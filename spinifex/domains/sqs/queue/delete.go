@@ -6,6 +6,13 @@ import (
 	"fmt"
 )
 
+// DeleteQueue is the DeleteQueue action: it succeeds once the durable
+// deletion intent is recorded, leaving every message for background cleanup.
+func (s *Store) DeleteQueue(ctx context.Context, account, region, name string) error {
+	_, err := s.MarkDeleting(ctx, account, region, name)
+	return err
+}
+
 // MarkDeleting records DeleteQueue's durable intent: one compare-and-swap of
 // the pinned active queue to deleting with requestedAt and generation + 1.
 // It removes nothing; reservation, purge and removal follow separately.

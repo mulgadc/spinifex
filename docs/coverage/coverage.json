@@ -4078,6 +4078,7 @@
           "CreateQueue",
           "DeleteMessage",
           "DeleteMessageBatch",
+          "DeleteQueue",
           "GetQueueAttributes",
           "GetQueueUrl",
           "ListQueueTags",
@@ -4095,6 +4096,7 @@
           "CreateQueue",
           "DeleteMessage",
           "DeleteMessageBatch",
+          "DeleteQueue",
           "GetQueueAttributes",
           "GetQueueUrl",
           "ListQueueTags",
@@ -4111,7 +4113,6 @@
         "missing": [
           "AddPermission",
           "CancelMessageMoveTask",
-          "DeleteQueue",
           "ListDeadLetterSourceQueues",
           "ListMessageMoveTasks",
           "PurgeQueue",

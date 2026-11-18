@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"regexp"
 	"strings"
 	"sync"
@@ -445,23 +446,37 @@ func (r *Relay) Receive(ctx context.Context, in message.ReceiveInput) ([]message
 	return out, nil
 }
 
-// ack accepts only the empty object the worker answers a settled call with.
-func ack(raw json.RawMessage, err error) error {
+// ack accepts only the empty object the worker answers a settled call with;
+// any other output is the caller's unavailable error.
+func ack(raw json.RawMessage, err, unavailable error) error {
 	if err != nil {
 		return err
 	}
 	if string(raw) != "{}" {
-		return message.ErrUnavailable
+		return unavailable
 	}
 	return nil
 }
 
 func (r *Relay) Delete(ctx context.Context, in message.DeleteInput) error {
-	return ack(r.call(ctx, OpDeleteMessage, in, message.ErrUnavailable))
+	raw, err := r.call(ctx, OpDeleteMessage, in, message.ErrUnavailable)
+	return ack(raw, err, message.ErrUnavailable)
 }
 
 func (r *Relay) ChangeVisibility(ctx context.Context, in message.ChangeVisibilityInput) error {
-	return ack(r.call(ctx, OpChangeVisibility, in, message.ErrUnavailable))
+	raw, err := r.call(ctx, OpChangeVisibility, in, message.ErrUnavailable)
+	return ack(raw, err, message.ErrUnavailable)
+}
+
+// DeleteQueue reports a worker fault as unavailable: a worker without the
+// operation and one that failed answer alike, and either may be retried.
+func (r *Relay) DeleteQueue(ctx context.Context, account, region, name string) error {
+	raw, err := r.call(ctx, OpDeleteQueue, nameInput{account, region, name}, queue.ErrUnavailable)
+	if errors.Is(err, errWorkerFault) {
+		slog.WarnContext(ctx, "SQS DeleteQueue: the worker may lack the operation or have failed", "sqs.queue_name", name, "cloud.account.id", account)
+		return queue.ErrUnavailable
+	}
+	return ack(raw, err, queue.ErrUnavailable)
 }
 
 // sentAttributesMD5 is the digest the worker must return for in's attributes,

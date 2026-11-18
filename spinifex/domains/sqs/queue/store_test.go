@@ -33,6 +33,8 @@ type faultKV struct {
 	onCreate func(key string, value []byte) (uint64, error, bool)
 	onUpdate func(key string, value []byte, rev uint64) (uint64, error, bool)
 	onKeys   func(filter string) ([]string, error, bool)
+	// stallKeys listings block until their context ends.
+	stallKeys int
 }
 
 func (f *faultKV) get(ctx context.Context, key string) ([]byte, uint64, error) {
@@ -74,7 +76,15 @@ func (f *faultKV) update(ctx context.Context, key string, value []byte, rev uint
 func (f *faultKV) keys(ctx context.Context, filter string) ([]string, error) {
 	f.mu.Lock()
 	hook := f.onKeys
+	stall := f.stallKeys > 0
+	if stall {
+		f.stallKeys--
+	}
 	f.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if hook != nil {
 		if k, err, ok := hook(filter); ok {
 			return k, err
@@ -88,6 +98,7 @@ func (f *faultKV) delete(ctx context.Context, key string, rev uint64) error {
 }
 
 type fixture struct {
+	js    jetstream.JetStream
 	store *Store
 	fault *faultKV
 	kv    jetstream.KeyValue
@@ -103,7 +114,7 @@ func newFixture(t *testing.T) *fixture {
 	require.NoError(t, err)
 	kv, err := js.KeyValue(ctx, Bucket)
 	require.NoError(t, err)
-	f := &fixture{store: s, kv: kv, now: time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)}
+	f := &fixture{js: js, store: s, kv: kv, now: time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)}
 	f.fault = &faultKV{real: s.kv}
 	s.kv = f.fault
 	s.Now = func() time.Time { return f.now }

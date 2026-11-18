@@ -12,6 +12,7 @@ import (
 
 	sqsjs "github.com/mulgadc/spinifex/spinifex/domains/sqs/message/jetstream"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -74,6 +75,8 @@ func (k jsKV) delete(ctx context.Context, key string, rev uint64) error {
 // stale read or an ambiguous write grants nothing.
 type Store struct {
 	kv kvOps
+	// watch is the bucket the cleanup loop watches for changes.
+	watch *kvstore.Bucket
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 	// MessageStreams and StateBuckets are the shard counts new queues are
@@ -88,7 +91,12 @@ func Open(ctx context.Context, js jetstream.JetStream, messageStreams, stateBuck
 	if err != nil {
 		return nil, err
 	}
-	return &Store{kv: jsKV{js: js, kv: kv}, MessageStreams: messageStreams, StateBuckets: stateBuckets}, nil
+	return &Store{
+		kv:             jsKV{js: js, kv: kv},
+		watch:          kvstore.NewOpenBucket(js, kv, kvstore.Config{Name: Bucket, AttachOnly: true}),
+		MessageStreams: messageStreams,
+		StateBuckets:   stateBuckets,
+	}, nil
 }
 
 func recordKey(account, queueID string) string { return "q." + account + "." + queueID }

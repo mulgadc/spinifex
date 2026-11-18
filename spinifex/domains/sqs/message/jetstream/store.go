@@ -365,45 +365,75 @@ func (s *Store) DeleteThrough(ctx context.Context, ns message.Namespace, pos mes
 }
 
 // Count reports the namespace's stored messages, from the stream's
-// per-subject state, and its live state records, from its state bucket.
+// per-subject state, and its live state records in every existing state
+// bucket, so a record outside the recorded bucket still counts.
 func (s *Store) Count(ctx context.Context, ns message.Namespace) (message.Usage, error) {
 	stream, err := s.stream(ctx, ns)
 	if err != nil {
 		return message.Usage{}, err
 	}
+	shards, err := s.namespaceStateShards(ctx, ns)
+	if err != nil {
+		return message.Usage{}, fmt.Errorf("count state %s: %w", ns.Queue, err)
+	}
 	info, err := stream.Info(ctx, jsapi.WithSubjectFilter(Subject(ns)))
 	if err != nil {
 		return message.Usage{}, fmt.Errorf("count messages %s: %w", ns.Queue, err)
 	}
-	keys, err := s.liveStateKeys(ctx, ns.StateShard, statePrefix(ns)+".")
-	if err != nil {
-		return message.Usage{}, fmt.Errorf("count state %s: %w", ns.Queue, err)
+	var states uint64
+	for _, shard := range shards {
+		keys, err := s.liveStateKeys(ctx, shard, statePrefix(ns)+".")
+		if err != nil {
+			return message.Usage{}, fmt.Errorf("count state %s: %w", ns.Queue, err)
+		}
+		states += uint64(len(keys))
 	}
-	return message.Usage{Messages: info.State.Subjects[Subject(ns)], States: uint64(len(keys))}, nil
+	return message.Usage{Messages: info.State.Subjects[Subject(ns)], States: states}, nil
 }
 
-// DeleteNamespace purges the namespace's subject from its message stream
-// and its key prefix from its state bucket, markers included. Both purges
-// are subject-scoped, so neighbours are untouched and a repeat is a no-op.
-// Both resources are resolved before either purge, so a wrong allocation
-// fails without deleting anything.
+// DeleteNamespace purges the namespace's subject and its key prefix in every
+// existing state bucket; a repeat is a no-op. Every resource is resolved
+// first, so a bad allocation or partial listing deletes nothing.
 func (s *Store) DeleteNamespace(ctx context.Context, ns message.Namespace) error {
 	stream, err := s.stream(ctx, ns)
 	if err != nil {
 		return err
 	}
-	bucket := BucketName(ns.StateShard)
-	state, err := s.js.Stream(ctx, "KV_"+bucket)
+	shards, err := s.namespaceStateShards(ctx, ns)
 	if err != nil {
-		return fmt.Errorf("open state bucket %s: %w", bucket, err)
+		return err
+	}
+	states := make([]jsapi.Stream, 0, len(shards))
+	for _, shard := range shards {
+		state, err := s.js.Stream(ctx, "KV_"+BucketName(shard))
+		if err != nil {
+			return fmt.Errorf("open state bucket %s: %w", BucketName(shard), err)
+		}
+		states = append(states, state)
 	}
 	if err := stream.Purge(ctx, jsapi.WithPurgeSubject(Subject(ns))); err != nil {
 		return fmt.Errorf("purge messages %s: %w", ns.Queue, err)
 	}
-	if err := state.Purge(ctx, jsapi.WithPurgeSubject("$KV."+bucket+"."+statePrefix(ns)+".>")); err != nil {
-		return fmt.Errorf("purge state %s: %w", ns.Queue, err)
+	for i, state := range states {
+		bucket := BucketName(shards[i])
+		if err := state.Purge(ctx, jsapi.WithPurgeSubject("$KV."+bucket+"."+statePrefix(ns)+".>")); err != nil {
+			return fmt.Errorf("purge state %s in %s: %w", ns.Queue, bucket, err)
+		}
 	}
 	return nil
+}
+
+// namespaceStateShards lists every existing state shard, refusing a
+// namespace whose recorded bucket is not among them.
+func (s *Store) namespaceStateShards(ctx context.Context, ns message.Namespace) ([]message.Shard, error) {
+	shards, err := s.stateShards(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(shards, ns.StateShard) {
+		return nil, fmt.Errorf("open state bucket %s: %w", BucketName(ns.StateShard), jsapi.ErrBucketNotFound)
+	}
+	return shards, nil
 }
 
 // Limits reports the configured duplicate window and the stream backstop.

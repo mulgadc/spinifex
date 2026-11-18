@@ -163,3 +163,29 @@ func TestMarkDeletingUnknownOutcomeFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+// DeleteQueue's intent alone reserves the name: a create is refused until
+// the reservation period ends, then succeeds under a fresh queue ID while the
+// deleting record remains for cleanup.
+func TestDeleteQueueReservesTheNameUntilItsIntentLapses(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	old, err := create(f, "orders", nil)
+	require.NoError(t, err)
+	require.NoError(t, f.store.DeleteQueue(ctx, acct, region, "orders"))
+	deletedAt := f.now
+
+	f.now = deletedAt.Add(ReservationPeriod - time.Millisecond)
+	_, err = create(f, "orders", nil)
+	require.ErrorIs(t, err, ErrQueueDeletedRecently)
+
+	f.now = deletedAt.Add(ReservationPeriod)
+	fresh, err := create(f, "orders", nil)
+	require.NoError(t, err)
+	assert.NotEqual(t, old.QueueID, fresh.QueueID)
+	got, err := f.store.Resolve(ctx, acct, region, "orders")
+	require.NoError(t, err)
+	assert.Equal(t, fresh.QueueID, got.QueueID)
+	stored, _ := f.record(t, old.QueueID)
+	assert.Equal(t, StateDeleting, stored.State, "the old record stays for its cleanup")
+}

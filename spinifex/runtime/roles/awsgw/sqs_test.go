@@ -36,7 +36,7 @@ func TestSQSRegistration_ServesTheProfiledActionsBesideTheWorker(t *testing.T) {
 	require.Contains(t, inv, sqsawsapi.ServiceName)
 	assert.ElementsMatch(t, []string{
 		"ChangeMessageVisibility", "ChangeMessageVisibilityBatch", "CreateQueue", "DeleteMessage",
-		"DeleteMessageBatch", "GetQueueAttributes", "GetQueueUrl", "ListQueueTags", "ListQueues",
+		"DeleteMessageBatch", "DeleteQueue", "GetQueueAttributes", "GetQueueUrl", "ListQueueTags", "ListQueues",
 		"ReceiveMessage", "SendMessage", "SendMessageBatch", "SetQueueAttributes", "TagQueue", "UntagQueue",
 	}, inv[sqsawsapi.ServiceName].Registered)
 }

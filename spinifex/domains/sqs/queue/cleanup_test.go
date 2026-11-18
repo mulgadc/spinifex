@@ -442,3 +442,49 @@ func TestCleanerRunStopsOnCancel(t *testing.T) {
 		t.Fatal("the loop did not return after cancellation")
 	}
 }
+
+// stallingPurger holds DeleteNamespace until its context ends, first running
+// entered if set.
+type stallingPurger struct {
+	*sqsjs.Store
+
+	entered func()
+}
+
+func (p stallingPurger) DeleteNamespace(ctx context.Context, _ message.Namespace) error {
+	if p.entered != nil {
+		p.entered()
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// An attempt that runs out of time still records why the queue is retained,
+// on a budget of its own; a stopped worker records nothing.
+func TestCleanerRecordsATimedOutAttempt(t *testing.T) {
+	t.Run("attempt limit reached", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		t0 := f.now
+		q, _ := f.deletingQueue(t, "orders")
+		f.now = t0.Add(ReservationPeriod)
+		c := f.cleaner(stallingPurger{Store: f.msgs})
+		c.AttemptLimit = 50 * time.Millisecond
+		pass(t, c)
+		r, _ := f.record(t, q.QueueID)
+		assert.Equal(t, StateDeleting, r.State)
+		assert.Equal(t, RetainedStoreUnavailable, r.Deletion.RetainedReason)
+	})
+	t.Run("worker stopped", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		t0 := f.now
+		q, _ := f.deletingQueue(t, "orders")
+		f.now = t0.Add(ReservationPeriod)
+		_, before := f.record(t, q.QueueID)
+		ctx, stop := context.WithCancel(context.Background())
+		c := f.cleaner(stallingPurger{Store: f.msgs, entered: stop})
+		_, _ = c.Pass(ctx)
+		r, after := f.record(t, q.QueueID)
+		assert.Equal(t, before, after, "nothing is written once the worker stops")
+		assert.Empty(t, r.Deletion.RetainedReason)
+	})
+}

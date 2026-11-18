@@ -189,3 +189,41 @@ func TestDeleteQueueReservesTheNameUntilItsIntentLapses(t *testing.T) {
 	stored, _ := f.record(t, old.QueueID)
 	assert.Equal(t, StateDeleting, stored.State, "the old record stays for its cleanup")
 }
+
+// A deletion whose reply was lost after cleanup had already reserved the name
+// is settled from the pinned record, so the committed delete still succeeds.
+func TestMarkDeletingReplyLostAfterTheNameWasReserved(t *testing.T) {
+	f := newCleanupFixture(t)
+	q, err := create(f.fixture, "orders", nil)
+	require.NoError(t, err)
+	f.fault.onUpdate = func(key string, value []byte, rev uint64) (uint64, error, bool) {
+		f.fault.onUpdate = nil
+		_, err := f.fault.real.update(context.Background(), key, value, rev)
+		require.NoError(t, err)
+		pass(t, f.cleaner(nil))
+		b, _ := f.binding(t, "orders")
+		require.Equal(t, BindingReserved, b.State, "cleanup reserved the name before the settle")
+		return 0, errLostReply, true
+	}
+	r, err := markDeleting(f.fixture, "orders")
+	require.NoError(t, err)
+	assert.Equal(t, q.QueueID, r.QueueID)
+	assert.Equal(t, StateDeleting, r.State)
+	stored, _ := f.record(t, q.QueueID)
+	assert.Equal(t, uint64(2), stored.Generation)
+}
+
+// A settle that cannot read the pinned record does not know the outcome.
+func TestMarkDeletingReplyLostWithTheRecordGoneIsUnknown(t *testing.T) {
+	f := newFixture(t)
+	q, err := create(f, "orders", nil)
+	require.NoError(t, err)
+	f.fault.onUpdate = func(key string, value []byte, rev uint64) (uint64, error, bool) {
+		f.fault.onUpdate = nil
+		require.NoError(t, f.kv.Purge(context.Background(), recordKey(acct, q.QueueID)))
+		return 0, errLostReply, true
+	}
+	_, err = markDeleting(f, "orders")
+	assert.ErrorIs(t, err, ErrUnavailable)
+	assert.NotErrorIs(t, err, ErrQueueDoesNotExist)
+}

@@ -32,9 +32,9 @@ type Purger interface {
 	Count(ctx context.Context, ns message.Namespace) (message.Usage, error)
 }
 
-// Cleaner purges the messages of deleting queues once their name reservation
-// has passed. It keeps every deleting record and binding: removing them
-// waits for a design that fences a write landing after the purge.
+// Cleaner purges a deleting queue once its name reservation has passed, then
+// removes its record; the reserved binding stays until a new queue takes the
+// name. A send delayed past the purge can leave data under the removed ID.
 type Cleaner struct {
 	Queues   *Store
 	Messages Purger
@@ -115,7 +115,8 @@ func splitRecordKey(key string) (account, queueID string, ok bool) {
 }
 
 // clean advances one queue: it reserves the name, waits out the reservation,
-// then purges and counts. It returns when the queue next needs a pass.
+// purges, counts, and removes the record read. It returns when the queue next
+// needs a pass.
 func (c *Cleaner) clean(ctx context.Context, account, queueID string) (time.Duration, error) {
 	r, rev, err := c.Queues.readRecord(ctx, account, queueID)
 	switch {
@@ -147,7 +148,11 @@ func (c *Cleaner) clean(ctx context.Context, account, queueID string) (time.Dura
 		return 0, c.retain(ctx, &r, rev, RetainedCountNotZero,
 			fmt.Errorf("%d messages and %d states remain", usage.Messages, usage.States))
 	}
-	return 0, c.retain(ctx, &r, rev, "", nil)
+	if err := c.Queues.kv.delete(ctx, recordKey(account, queueID), rev); err != nil {
+		return 0, c.retain(ctx, &r, rev, RetainedStoreUnavailable,
+			fmt.Errorf("%w: remove the record of queue %s: %w", ErrUnavailable, queueID, err))
+	}
+	return 0, nil
 }
 
 // cleanable refuses a deleting record that does not prove the deletion of

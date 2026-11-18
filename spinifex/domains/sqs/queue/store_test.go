@@ -33,6 +33,7 @@ type faultKV struct {
 	onCreate func(key string, value []byte) (uint64, error, bool)
 	onUpdate func(key string, value []byte, rev uint64) (uint64, error, bool)
 	onKeys   func(filter string) ([]string, error, bool)
+	onDelete func(key string, rev uint64) (error, bool)
 	// stallKeys listings block until their context ends.
 	stallKeys int
 }
@@ -94,6 +95,14 @@ func (f *faultKV) keys(ctx context.Context, filter string) ([]string, error) {
 }
 
 func (f *faultKV) delete(ctx context.Context, key string, rev uint64) error {
+	f.mu.Lock()
+	hook := f.onDelete
+	f.mu.Unlock()
+	if hook != nil {
+		if err, ok := hook(key, rev); ok {
+			return err
+		}
+	}
 	return f.real.delete(ctx, key, rev)
 }
 

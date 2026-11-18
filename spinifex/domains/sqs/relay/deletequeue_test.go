@@ -337,3 +337,66 @@ func errorCode(t *testing.T, err error) string {
 	require.True(t, ok, "unresolved error %v", err)
 	return c
 }
+
+// Through the public adapter: a deleted queue is absent at once and its name is
+// refused for 60 seconds; cleanup then removes the record and messages, and the
+// queue created next under that name is a new queue that cleanup keeps.
+func TestDeleteQueue_CleanupRemovesTheRecordAndFreesTheName(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	ctx := callCtx(t)
+	owners := ownersOn(t, js)
+	qs := owners.Queues.(*queue.Store)
+	t0 := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
+	var offset atomic.Int64
+	qs.Now = func() time.Time { return t0.Add(time.Duration(offset.Load())) }
+	r := &relay.Relay{}
+	runWorker(t, r, execute(owners))
+	msgs, err := sqsjs.New(ctx, js, sqsjs.DefaultConfig(1))
+	require.NoError(t, err)
+	cleaner := &queue.Cleaner{Queues: qs, Messages: msgs}
+	count := func(rec queue.Record) message.Usage {
+		u, err := msgs.Count(ctx, rec.Namespace())
+		require.NoError(t, err)
+		return u
+	}
+	send := func(name string) {
+		_, err := r.Send(ctx, message.SendInput{Account: acct, Region: region, Queue: name, Sender: "AIDAALICE", Body: []byte("m")})
+		require.NoError(t, err)
+	}
+
+	old, err := r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+	require.NoError(t, err)
+	send("orders")
+	w, err := dispatchDelete(ctx, t, r, "orders")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, w.Code)
+	_, err = r.Resolve(ctx, acct, region, "orders")
+	require.ErrorIs(t, err, queue.ErrQueueDoesNotExist, "absent at once")
+
+	offset.Store(int64(queue.ReservationPeriod - time.Millisecond))
+	_, err = cleaner.Pass(ctx)
+	require.NoError(t, err)
+	_, err = r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+	require.ErrorIs(t, err, queue.ErrQueueDeletedRecently)
+	assert.Equal(t, message.Usage{Messages: 1}, count(old), "nothing is purged before 60 seconds")
+
+	offset.Store(int64(queue.ReservationPeriod))
+	_, err = cleaner.Pass(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, message.Usage{}, count(old))
+	kv, err := js.KeyValue(ctx, queue.Bucket)
+	require.NoError(t, err)
+	_, err = kv.Get(ctx, "q."+acct+"."+old.QueueID)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "the record is removed")
+
+	fresh, err := r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+	require.NoError(t, err)
+	assert.NotEqual(t, old.QueueID, fresh.QueueID)
+	send("orders")
+	_, err = cleaner.Pass(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, message.Usage{Messages: 1}, count(fresh))
+	got, err := r.Resolve(ctx, acct, region, "orders")
+	require.NoError(t, err)
+	assert.Equal(t, fresh.QueueID, got.QueueID)
+}

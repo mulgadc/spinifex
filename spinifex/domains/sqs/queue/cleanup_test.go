@@ -10,6 +10,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/message"
 	sqsjs "github.com/mulgadc/spinifex/spinifex/domains/sqs/message/jetstream"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -85,8 +86,8 @@ func pass(t *testing.T, c *Cleaner) time.Duration {
 }
 
 // Cleanup reserves the name at once but purges nothing until the 60-second
-// reservation has passed; then it purges the queue and keeps its deleting
-// record and binding for finalization.
+// reservation has passed; then it purges the queue and removes its record,
+// and the name is taken by a new queue under a new ID.
 func TestCleanerPurgesOnlyAfterTheReservation(t *testing.T) {
 	f := newCleanupFixture(t)
 	t0 := f.now
@@ -99,15 +100,121 @@ func TestCleanerPurgesOnlyAfterTheReservation(t *testing.T) {
 	b, _ := f.binding(t, "orders")
 	assert.Equal(t, BindingReserved, b.State)
 	assert.True(t, b.ReuseAfter.Equal(t0.Add(ReservationPeriod)))
+	_, err := create(f.fixture, "orders", nil)
+	require.ErrorIs(t, err, ErrQueueDeletedRecently)
 
 	f.now = t0.Add(ReservationPeriod)
 	assert.Zero(t, pass(t, c))
 	assert.Equal(t, message.Usage{}, f.usage(t, q.Namespace()))
-	stored, _ := f.record(t, q.QueueID)
-	assert.Equal(t, StateDeleting, stored.State, "the record stays for finalization")
-	assert.Empty(t, stored.Deletion.RetainedReason)
+	f.requireRemoved(t, q.QueueID)
 	b, _ = f.binding(t, "orders")
-	assert.Equal(t, q.QueueID, b.QueueID, "the binding stays")
+	assert.Equal(t, BindingReserved, b.State, "the binding stays reserved")
+
+	fresh, err := create(f.fixture, "orders", nil)
+	require.NoError(t, err)
+	assert.NotEqual(t, q.QueueID, fresh.QueueID)
+	fpos := f.seed(t, fresh.Namespace(), "fresh")
+	pass(t, c)
+	f.requireIntact(t, fresh.Namespace(), fpos, "fresh")
+	r, err := f.store.Resolve(context.Background(), acct, region, "orders")
+	require.NoError(t, err)
+	assert.Equal(t, fresh.QueueID, r.QueueID)
+}
+
+// requireRemoved proves the queue record reads as absent.
+func (f *cleanupFixture) requireRemoved(t *testing.T, queueID string) {
+	t.Helper()
+	_, err := f.kv.Get(context.Background(), recordKey(acct, queueID))
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+	assert.NotContains(t, f.keys(t, "q."), recordKey(acct, queueID))
+}
+
+// The record is removed only at the revision cleanup read. A refused or
+// conflicting removal leaves the stored record; a later pass re-verifies it.
+func TestCleanerRemovesOnlyTheRecordItRead(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		hook    func(f *cleanupFixture, q Record) func(string, uint64) (error, bool)
+		removed bool
+		reason  string
+	}{
+		"store refuses": {
+			hook: func(*cleanupFixture, Record) func(string, uint64) (error, bool) {
+				return func(string, uint64) (error, bool) { return errors.New("stream unavailable"), true }
+			},
+			reason: RetainedStoreUnavailable,
+		},
+		"reply lost after the removal applied": {
+			hook: func(f *cleanupFixture, _ Record) func(string, uint64) (error, bool) {
+				return func(key string, rev uint64) (error, bool) {
+					if err := f.fault.real.delete(ctx, key, rev); err != nil {
+						return err, true
+					}
+					return errors.New("nats: timeout"), true
+				}
+			},
+			removed: true,
+		},
+		"record moved before removal": {
+			hook: func(f *cleanupFixture, q Record) func(string, uint64) (error, bool) {
+				return func(key string, rev uint64) (error, bool) {
+					f.rewrite(t, q.QueueID, func(r *Record) { r.Deletion.LastCheck = f.now.Add(time.Second) })
+					return f.fault.real.delete(ctx, key, rev), true
+				}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCleanupFixture(t)
+			q, _ := f.deletingQueue(t, "orders")
+			f.now = f.now.Add(ReservationPeriod)
+			f.fault.mu.Lock()
+			f.fault.onDelete = tc.hook(f, q)
+			f.fault.mu.Unlock()
+			c := f.cleaner(nil)
+			c.ErrorRetry = time.Second
+			pass(t, c)
+			f.fault.mu.Lock()
+			f.fault.onDelete = nil
+			f.fault.mu.Unlock()
+			if tc.removed {
+				f.requireRemoved(t, q.QueueID)
+				return
+			}
+			r, _ := f.record(t, q.QueueID)
+			assert.Equal(t, StateDeleting, r.State, "the record is not removed")
+			assert.Equal(t, tc.reason, r.Deletion.RetainedReason)
+
+			pass(t, c)
+			f.requireRemoved(t, q.QueueID)
+		})
+	}
+}
+
+// A record rewritten to a newer generation before removal is refused at the
+// stale revision, and the newer record, no longer cleanable, is never removed.
+func TestCleanerNeverRemovesANewerRecord(t *testing.T) {
+	ctx := context.Background()
+	f := newCleanupFixture(t)
+	q, _ := f.deletingQueue(t, "orders")
+	f.now = f.now.Add(ReservationPeriod)
+	f.fault.mu.Lock()
+	f.fault.onDelete = func(key string, rev uint64) (error, bool) {
+		f.rewrite(t, q.QueueID, func(r *Record) { r.Generation++ })
+		return f.fault.real.delete(ctx, key, rev), true
+	}
+	f.fault.mu.Unlock()
+	c := f.cleaner(nil)
+	c.ErrorRetry = time.Second
+	pass(t, c)
+	f.fault.mu.Lock()
+	f.fault.onDelete = nil
+	f.fault.mu.Unlock()
+	_, rev := f.record(t, q.QueueID)
+
+	assert.Equal(t, time.Second, pass(t, c), "the newer record is retried, not removed")
+	_, after := f.record(t, q.QueueID)
+	assert.Equal(t, rev, after)
 }
 
 // A neighbouring queue and a queue recreated under the deleted name keep
@@ -188,7 +295,7 @@ func (p failingPurger) DeleteNamespace(context.Context, message.Namespace) error
 
 // A failure is recorded once as the retained reason; repeating it leaves the
 // record's revision alone, so the watch does not wake the loop. A restarted
-// cleaner takes the same path and finishes, clearing the reason.
+// cleaner takes the same path and finishes, removing the record.
 func TestCleanerRetainsAFailureOnceAndFinishesAfterRestart(t *testing.T) {
 	f := newCleanupFixture(t)
 	t0 := f.now
@@ -219,33 +326,32 @@ func TestCleanerRetainsAFailureOnceAndFinishesAfterRestart(t *testing.T) {
 	}
 
 	pass(t, f.cleaner(nil))
-	r, _ := f.record(t, q.QueueID)
-	assert.Equal(t, StateDeleting, r.State)
-	assert.Empty(t, r.Deletion.RetainedReason)
 	assert.Equal(t, message.Usage{}, f.usage(t, q.Namespace()))
+	f.requireRemoved(t, q.QueueID)
 }
 
-// A write for the deleted queue's ID landing after zero was observed is
-// removed by a later pass; the replacement queue and the record stay.
-func TestCleanerRemovesALateWriteAfterZero(t *testing.T) {
+// A write for the deleted queue's ID landing after the record was removed is
+// not cleaned: it stays stored under that ID, unreachable by the name, and the
+// queue that took the name is unaffected. This is the known limitation.
+func TestCleanerLeavesAWriteLandingAfterRemoval(t *testing.T) {
 	f := newCleanupFixture(t)
 	t0 := f.now
 	old, _ := f.deletingQueue(t, "orders")
 	f.now = t0.Add(ReservationPeriod)
+	c := f.cleaner(nil)
+	pass(t, c)
+	f.requireRemoved(t, old.QueueID)
 	fresh, err := create(f.fixture, "orders", nil)
 	require.NoError(t, err)
 	fpos := f.seed(t, fresh.Namespace(), "fresh")
-	c := f.cleaner(nil)
-	pass(t, c)
-	require.Equal(t, message.Usage{}, f.usage(t, old.Namespace()))
 
 	f.seed(t, old.Namespace(), "late")
-	require.Equal(t, message.Usage{Messages: 1, States: 1}, f.usage(t, old.Namespace()))
 	pass(t, c)
-	assert.Equal(t, message.Usage{}, f.usage(t, old.Namespace()))
+	assert.Equal(t, message.Usage{Messages: 1, States: 1}, f.usage(t, old.Namespace()))
 	f.requireIntact(t, fresh.Namespace(), fpos, "fresh")
-	r, _ := f.record(t, old.QueueID)
-	assert.Equal(t, StateDeleting, r.State)
+	r, err := f.store.Resolve(context.Background(), acct, region, "orders")
+	require.NoError(t, err)
+	assert.Equal(t, fresh.QueueID, r.QueueID)
 }
 
 // A queue listing that stalls past its bound cleans nothing; the same

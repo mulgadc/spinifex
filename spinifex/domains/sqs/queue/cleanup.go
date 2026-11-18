@@ -26,6 +26,10 @@ const (
 	DefaultCleanupResync  = time.Minute
 )
 
+// retainLimit bounds recording why a queue is retained, on a budget of its own
+// so an attempt that ran out of time can still record it.
+const retainLimit = 5 * time.Second
+
 // Purger removes and counts a queue's messages and state.
 type Purger interface {
 	DeleteNamespace(ctx context.Context, ns message.Namespace) error
@@ -84,9 +88,7 @@ func (c *Cleaner) Pass(ctx context.Context) (time.Duration, error) {
 			slog.WarnContext(ctx, "SQS cleanup: skipping a malformed queue record key", "key", key)
 			continue
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, limitOr(c.AttemptLimit, DefaultAttemptLimit))
-		next, err := c.clean(attemptCtx, account, queueID)
-		cancel()
+		next, err := c.clean(ctx, account, queueID)
 		if err != nil {
 			slog.WarnContext(ctx, "SQS cleanup: queue not cleaned; retrying", "sqs.queue_id", queueID, "cloud.account.id", account, "err", err)
 			next = c.retry()
@@ -115,10 +117,12 @@ func splitRecordKey(key string) (account, queueID string, ok bool) {
 }
 
 // clean advances one queue: it reserves the name, waits out the reservation,
-// purges, counts, and removes the record read. It returns when the queue next
-// needs a pass.
+// purges, counts, and removes the record read, all within one attempt limit.
+// It returns when the queue next needs a pass.
 func (c *Cleaner) clean(ctx context.Context, account, queueID string) (time.Duration, error) {
-	r, rev, err := c.Queues.readRecord(ctx, account, queueID)
+	attempt, cancel := context.WithTimeout(ctx, limitOr(c.AttemptLimit, DefaultAttemptLimit))
+	defer cancel()
+	r, rev, err := c.Queues.readRecord(attempt, account, queueID)
 	switch {
 	case errors.Is(err, jetstream.ErrKeyNotFound):
 		return 0, nil
@@ -130,17 +134,17 @@ func (c *Cleaner) clean(ctx context.Context, account, queueID string) (time.Dura
 	if err := r.cleanable(account, queueID); err != nil {
 		return 0, err
 	}
-	if err := c.Queues.Reserve(ctx, account, queueID); err != nil {
+	if err := c.Queues.Reserve(attempt, account, queueID); err != nil {
 		return 0, c.retain(ctx, &r, rev, RetainedStoreUnavailable, err)
 	}
 	if wait := r.Deletion.RequestedAt.Add(ReservationPeriod).Sub(c.Queues.now()); wait > 0 {
 		return wait, nil
 	}
 	ns := r.Namespace()
-	if err := c.Messages.DeleteNamespace(ctx, ns); err != nil {
+	if err := c.Messages.DeleteNamespace(attempt, ns); err != nil {
 		return 0, c.retain(ctx, &r, rev, RetainedStoreUnavailable, err)
 	}
-	usage, err := c.Messages.Count(ctx, ns)
+	usage, err := c.Messages.Count(attempt, ns)
 	if err != nil {
 		return 0, c.retain(ctx, &r, rev, RetainedStoreUnavailable, err)
 	}
@@ -148,7 +152,7 @@ func (c *Cleaner) clean(ctx context.Context, account, queueID string) (time.Dura
 		return 0, c.retain(ctx, &r, rev, RetainedCountNotZero,
 			fmt.Errorf("%d messages and %d states remain", usage.Messages, usage.States))
 	}
-	if err := c.Queues.kv.delete(ctx, recordKey(account, queueID), rev); err != nil {
+	if err := c.Queues.kv.delete(attempt, recordKey(account, queueID), rev); err != nil {
 		return 0, c.retain(ctx, &r, rev, RetainedStoreUnavailable,
 			fmt.Errorf("%w: remove the record of queue %s: %w", ErrUnavailable, queueID, err))
 	}
@@ -173,11 +177,13 @@ func (r *Record) cleanable(account, queueID string) error {
 	return nil
 }
 
-// retain records why cleanup stopped, or clears the reason once it reached
-// zero, by compare-and-swap at the revision read. An unchanged reason is not
-// rewritten, so the watch is not woken by the loop's own retries.
+// retain records why cleanup stopped by compare-and-swap at the revision read.
+// An unchanged reason is not rewritten, so the watch is not woken by the
+// loop's own retries.
 func (c *Cleaner) retain(ctx context.Context, r *Record, rev uint64, reason string, cause error) error {
 	if r.Deletion.RetainedReason != reason {
+		ctx, cancel := context.WithTimeout(ctx, retainLimit)
+		defer cancel()
 		next := *r
 		d := *r.Deletion
 		d.RetainedReason, d.LastCheck = reason, c.Queues.now().UTC()

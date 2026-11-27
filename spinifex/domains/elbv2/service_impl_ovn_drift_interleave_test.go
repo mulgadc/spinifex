@@ -170,6 +170,7 @@ type stageLoop struct {
 
 func (h *ovnCreateHarness) stageLoop(src reconcile.NLBSource, obs reconcile.NLBObserver, store kvsync.KVStore) stageLoop {
 	lease := reconcile.NewLeaderLease(store, reconcile.KeyVPCDReconcile, "vpcd-a")
+	h.warmSync()
 	trigger, stop := h.drift(networkReconciler(h.t, &reconcile.NLBStage{Source: src, Observer: obs}), lease)
 	return stageLoop{lease: lease, trigger: trigger, stop: stop}
 }

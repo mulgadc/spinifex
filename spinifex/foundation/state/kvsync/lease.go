@@ -356,14 +356,15 @@ type SequenceReader interface {
 	LastSequence(ctx context.Context, key string) (uint64, error)
 }
 
-// StreamReader is a store whose stream leader reports when the stream that
-// holds its keys was created.
+// StreamReader is a store that reports, from a fresh STREAM.INFO read, when the
+// stream that holds its keys was created.
 type StreamReader interface {
 	StreamCreated(ctx context.Context) (StreamStamp, error)
 }
 
-// StreamStamp names a stream and the creation time its leader reported. Two
-// stamps match on the name and the same instant; a match proves no identity.
+// StreamStamp names a stream and the creation time a fresh STREAM.INFO read
+// reported. Two stamps match on the name and the same instant; a match proves
+// no identity.
 type StreamStamp struct {
 	Stream  string
 	Created time.Time
@@ -371,11 +372,12 @@ type StreamStamp struct {
 
 // Matches reports whether s is a sampled stamp that equals o.
 func (s StreamStamp) Matches(o StreamStamp) bool {
-	return !s.Created.IsZero() && s.Stream == o.Stream && s.Created.Equal(o.Created)
+	return s.Stream != "" && !s.Created.IsZero() && s.Stream == o.Stream && s.Created.Equal(o.Created)
 }
 
-// StreamStamp samples the store's stream at its leader. A store that cannot
-// answer, or a stream it does not find, is ErrUnavailable.
+// StreamStamp takes a fresh sample of the store's stream. A store that cannot
+// answer, a stream it does not find, or a sample with no name or creation time
+// is ErrUnavailable.
 func (l *Lease) StreamStamp(ctx context.Context) (StreamStamp, error) {
 	reader, ok := l.store.(StreamReader)
 	if !ok {
@@ -385,8 +387,8 @@ func (l *Lease) StreamStamp(ctx context.Context) (StreamStamp, error) {
 	if err != nil {
 		return StreamStamp{}, fmt.Errorf("kvsync: stream of %s: %w: %w", l.key, ErrUnavailable, err)
 	}
-	if stamp.Created.IsZero() {
-		return StreamStamp{}, fmt.Errorf("kvsync: stream of %s: no creation time: %w", l.key, ErrUnavailable)
+	if stamp.Stream == "" || stamp.Created.IsZero() {
+		return StreamStamp{}, fmt.Errorf("kvsync: stream of %s: no stream name or creation time: %w", l.key, ErrUnavailable)
 	}
 	return stamp, nil
 }
@@ -402,7 +404,7 @@ func (l *Lease) ConfirmHeld(ctx context.Context, tok Token) error {
 // samples of the stream that must match stamp, so a stream recreated since the
 // grant, with a changed creation time, is ErrLost.
 func (l *Lease) ConfirmHeldOn(ctx context.Context, tok Token, stamp StreamStamp) error {
-	if stamp.Created.IsZero() {
+	if stamp.Stream == "" || stamp.Created.IsZero() {
 		return fmt.Errorf("kvsync: confirm %s: no stream stamp: %w", l.key, ErrUnavailable)
 	}
 	return l.confirm(ctx, tok, func() error {

@@ -41,9 +41,9 @@ func OpenSyncBucket(js jetstream.JetStream) *Bucket {
 	})
 }
 
-// StreamCreated reports the name and creation time of the bucket's stream, as
-// its leader answers STREAM.INFO. It neither opens nor creates the bucket, so a
-// missing stream is an error, not a new one.
+// StreamCreated reports the name and creation time of the bucket's stream from a
+// fresh STREAM.INFO read, which the server routes to the stream leader once one
+// is assigned. It never opens or creates the bucket, and a missing stream is an error.
 func (b *Bucket) StreamCreated(ctx context.Context) (kvsync.StreamStamp, error) {
 	b.mu.Lock()
 	js := b.js
@@ -59,7 +59,11 @@ func (b *Bucket) StreamCreated(ctx context.Context) (kvsync.StreamStamp, error) 
 	if err != nil {
 		return kvsync.StreamStamp{}, fmt.Errorf("kvstore: stream info %s: %w", name, err)
 	}
-	return kvsync.StreamStamp{Stream: name, Created: stream.CachedInfo().Created}, nil
+	info := stream.CachedInfo()
+	if info == nil || info.Config.Name != name {
+		return kvsync.StreamStamp{}, fmt.Errorf("kvstore: stream info %s: the response names another stream", name)
+	}
+	return kvsync.StreamStamp{Stream: info.Config.Name, Created: info.Created}, nil
 }
 
 // Load returns the value and revision of key, with an error that is both

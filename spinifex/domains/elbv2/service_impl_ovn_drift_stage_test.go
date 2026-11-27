@@ -51,6 +51,14 @@ var _ reconcile.NLBObserver = (*nlbRecorder)(nil)
 
 func (r *nlbRecorder) ObserveNLB(_ context.Context, c reconcile.NLBCandidate) { r.seen <- c }
 
+// warmSync opens the sync bucket, as the daemon's earlier lease users have by
+// the time the selected stage runs, so its first pass is not the cold one.
+func (h *ovnCreateHarness) warmSync() {
+	h.t.Helper()
+	_, err := kvstore.OpenSyncBucket(h.js).KV(h.t.Context())
+	require.NoError(h.t, err)
+}
+
 // networkReconciler is the concrete network reconciler over an in-memory OVN,
 // with the load balancer stage selected.
 func networkReconciler(t *testing.T, stage *reconcile.NLBStage) reconcile.Reconciler {
@@ -83,6 +91,7 @@ func TestOVNFixtureProjection_ElectedDriftPassObservesTheCandidate(t *testing.T)
 	obs := &nlbRecorder{seen: make(chan reconcile.NLBCandidate, 4)}
 	src := &fixtureNLBSource{svc: h.svc, arn: p.root.LoadBalancerArn, accountID: testAccountID}
 	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(h.js), reconcile.KeyVPCDReconcile, "vpcd-a")
+	h.warmSync()
 	trigger, _ := h.drift(networkReconciler(t, &reconcile.NLBStage{Source: src, Observer: obs}), lease)
 	trigger <- struct{}{}
 

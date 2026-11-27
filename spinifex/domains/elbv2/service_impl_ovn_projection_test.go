@@ -1,8 +1,15 @@
+//test:in-package — the tests call the unexported projectOVNFixture and rewrite owner records
+//through the package ovnCreateHarness.
+
 package elbv2
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,6 +44,20 @@ func (h *ovnCreateHarness) projected(reserve bool) projected {
 	return p
 }
 
+// fixtureDigest is the SHA-256 of the listener snapshot the owner persists,
+// written out from the listener and group identities, ports and one or more
+// sorted targets.
+func fixtureDigest(listenerArn string, port int64, groupArn string, groupPort int64, targets ...fixtureTarget) string {
+	parts := make([]string, 0, len(targets))
+	for _, t := range targets {
+		parts = append(parts, fmt.Sprintf(`{"instanceId":%q,"port":%d}`, t.InstanceID, t.Port))
+	}
+	doc := fmt.Sprintf(`{"listenerArn":%q,"port":%d,"targetGroupArn":%q,"targetPort":%d,"targets":[%s]}`,
+		listenerArn, port, groupArn, groupPort, strings.Join(parts, ","))
+	sum := sha256.Sum256([]byte(doc))
+	return hex.EncodeToString(sum[:])
+}
+
 // requireReadOnly asserts the calls since the last take only read, and that
 // no owner, slot, parent or IPAM entry changed since before.
 func (h *ovnCreateHarness) requireReadOnly(ipamKV *vipIPAMKV, before map[string]map[string]uint64) {
@@ -65,18 +86,21 @@ func TestOVNFixtureProjection_ReadsCoherentCopyAfterReopen(t *testing.T) {
 	ipamKV := h.openVIPs()
 	before := h.readOnlyState()
 
+	listenerArn := h.owner("ovn-nlb").Listener.ListenerArn
+	pair := []fixtureTarget{tuple(targetID(1), 8080), tuple(targetID(2), 9000)}
+	digest := fixtureDigest(listenerArn, 80, p.tgArn, 8080, pair...)
+
 	got, err := h.svc.projectOVNFixture(t.Context(), p.root.LoadBalancerArn, testAccountID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	assert.Len(t, got.Digest, 64)
 	assert.Equal(t, ovnFixtureCandidate{
 		AccountID: testAccountID, Region: fixtureRegion,
 		LoadBalancerID: p.root.LoadBalancerID, LoadBalancerArn: p.root.LoadBalancerArn,
 		VpcID: h.vpcID, SubnetID: h.subnetID, OwnerRevision: 3,
 		AllocationToken: p.root.LoadBalancerID, VIP: "10.81.1.4",
-		ListenerArn: h.owner("ovn-nlb").Listener.ListenerArn, ListenerPort: 80,
-		TargetGroupArn: p.tgArn, TargetPort: 8080, Digest: got.Digest,
-		Targets:        []fixtureTarget{tuple(targetID(1), 8080), tuple(targetID(2), 9000)},
+		ListenerArn: listenerArn, ListenerPort: 80,
+		TargetGroupArn: p.tgArn, TargetPort: 8080, Digest: digest,
+		Targets:        pair,
 		SecurityGroups: []string{h.groups[0]},
 	}, *got)
 	assert.Equal(t, p.vip, got.VIP)
@@ -91,13 +115,14 @@ func TestOVNFixtureProjection_ReadsCoherentCopyAfterReopen(t *testing.T) {
 	assert.Equal(t, tuple(targetID(1), 8080), again.Targets[0], "a change to the copy does not reach the next view")
 	assert.Equal(t, []string{h.groups[0]}, again.SecurityGroups)
 	assert.Equal(t, "10.81.1.4", again.VIP)
-	digest := again.Digest
+	assert.Equal(t, digest, again.Digest)
 
 	require.NoError(t, h.register(p.tgArn, tuple(h.running(3), 0)))
 	edited, err := h.svc.projectOVNFixture(t.Context(), p.root.LoadBalancerArn, testAccountID)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(4), edited.OwnerRevision)
 	assert.NotEqual(t, digest, edited.Digest, "a target edit changes the digest")
+	assert.Equal(t, fixtureDigest(listenerArn, 80, p.tgArn, 8080, append(slices.Clone(pair), tuple(targetID(3), 8080))...), edited.Digest)
 	assert.Len(t, edited.Targets, 3)
 
 	require.NoError(t, h.deregister(p.tgArn, tuple(targetID(3), 0)))
@@ -106,6 +131,17 @@ func TestOVNFixtureProjection_ReadsCoherentCopyAfterReopen(t *testing.T) {
 	assert.Equal(t, uint64(5), restored.OwnerRevision)
 	assert.Equal(t, digest, restored.Digest, "the digest follows the snapshot, not the revision")
 	assert.Equal(t, again.Targets, restored.Targets)
+
+	h.rewrite(KVBucketELBv2, LBNameKey(p.root.Name, testAccountID), func(v map[string]any) {
+		v["listener"].(map[string]any)["port"] = 81
+	})
+	relistened, err := h.svc.projectOVNFixture(t.Context(), p.root.LoadBalancerArn, testAccountID)
+	require.NoError(t, err)
+	require.NotNil(t, relistened)
+	assert.Equal(t, int64(81), relistened.ListenerPort)
+	assert.Equal(t, pair, relistened.Targets, "the edit leaves the targets as they were")
+	assert.NotEqual(t, digest, relistened.Digest, "a listener edit changes the digest")
+	assert.Equal(t, fixtureDigest(listenerArn, 81, p.tgArn, 8080, pair...), relistened.Digest)
 }
 
 // replaceRoot rewrites the sealed owner at root's name as another load balancer

@@ -1,3 +1,6 @@
+//test:in-package — the resync pass runs through the package ovnCreateHarness and stageLoop,
+//which read the unexported projectOVNFixture.
+
 package elbv2
 
 import (

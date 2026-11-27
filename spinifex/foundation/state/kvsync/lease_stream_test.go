@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// streamAnswers answers every StreamCreated with stamp and err.
+// streamAnswers answers each StreamCreated with stamp and err.
 type streamAnswers struct {
 	*kvstore.Bucket
 
@@ -131,6 +131,7 @@ func TestLease_ConfirmHeldOnRechecksTheAcquisitionAfterTheTrailingSample(t *test
 	l := kvsync.NewLease(store, leaseKey, "node-a", confirmTTL)
 	tok, err := l.TryLock(t.Context())
 	require.NoError(t, err)
+	t.Cleanup(func() { l.Unlock(context.Background(), tok) })
 	stamp, err := l.StreamStamp(t.Context())
 	require.NoError(t, err)
 	seq, err := store.Bucket.LastSequence(t.Context(), leaseKey)

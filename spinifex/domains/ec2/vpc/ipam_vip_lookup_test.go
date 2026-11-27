@@ -1,3 +1,6 @@
+//test:in-package — the lookup uses the package IPAM fixtures laggingIPAM, putIPAMRow and
+//committedIPAMRow, which reach the unexported IPAM store.
+
 package vpc
 
 import (

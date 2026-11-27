@@ -1,3 +1,6 @@
+//test:in-package — the stage source reads the unexported projectOVNFixture through the
+//package ovnCreateHarness and its operation recorder.
+
 package elbv2
 
 import (

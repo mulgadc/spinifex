@@ -1,3 +1,6 @@
+//test:in-package — the fixture wraps the unexported vpcKV and subnetKV handles that
+//OpenParents opens, and shares ipamTestJS with the package tests.
+
 package vpc
 
 import (

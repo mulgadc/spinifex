@@ -169,7 +169,6 @@ func TestNLBStage_NoAuthorityOutsideTheElectedPass(t *testing.T) {
 // Incomplete input keeps the ordinary stages' effects and reports the pass
 // incomplete, so the drift loop backs off.
 func TestNLBStage_IncompleteInputKeepsOrdinaryWork(t *testing.T) {
-	t.Parallel()
 	_, js := nlbJetStream(t)
 	cases := map[string]*nlbSource{
 		"unreadable": steady(nil, errors.New("injected owner failure")),
@@ -209,7 +208,6 @@ func TestNLBStage_IncompleteInputKeepsOrdinaryWork(t *testing.T) {
 type syncOnly struct{ kvsync.KVStore }
 
 func TestNLBStage_ConfirmsThePassAcquisition(t *testing.T) {
-	t.Parallel()
 	_, js := nlbJetStream(t)
 
 	t.Run("current", func(t *testing.T) {
@@ -315,7 +313,6 @@ func (s *sequenceHook) LastSequence(ctx context.Context, key string) (uint64, er
 // A source that hands out one object it keeps changing cannot pass the
 // comparison, or change the value after the comparison.
 func TestNLBStage_ComparesAndDeliversIndependentSamples(t *testing.T) {
-	t.Parallel()
 	_, js := nlbJetStream(t)
 
 	t.Run("changed in place on the re-read", func(t *testing.T) {

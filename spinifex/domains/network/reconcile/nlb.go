@@ -53,8 +53,8 @@ func (c NLBCandidate) equal(o NLBCandidate) bool {
 }
 
 // NLBSource reads the one mapping a stage is configured for. nil with no error
-// is a known missing or pending mapping; an error is unavailable or
-// contradictory evidence, which leaves the stage incomplete.
+// is a known missing or pending mapping; an error leaves the stage incomplete.
+// A returned value must not change while the stage reads and copies it.
 type NLBSource interface {
 	NLBCandidate(ctx context.Context) (*NLBCandidate, error)
 }
@@ -96,13 +96,15 @@ type electedReconciler interface {
 
 var _ electedReconciler = (*reconciler)(nil)
 
+// reconcileElected is the drift pass under auth, the elected acquisition that
+// alone runs the network load balancer stage.
 func (r *reconciler) reconcileElected(ctx context.Context, intent IntentState, auth passAuthority) error {
 	return r.reconcile(ctx, intent, true, &auth)
 }
 
-// applyNLB re-reads the candidate immediately before it observes it and then
-// confirms the pass acquisition at the lease leader. A changed candidate or an
-// unconfirmed acquisition observes nothing and leaves the stage incomplete.
+// applyNLB copies two samples of the candidate, compares them and confirms the
+// pass acquisition at the lease leader before it gives the checked copy. A
+// difference or an unconfirmed acquisition records nothing.
 func (r *reconciler) applyNLB(ctx context.Context, auth *passAuthority, res *passResult) {
 	if r.nlb == nil || auth == nil {
 		return
@@ -115,18 +117,24 @@ func (r *reconciler) applyNLB(ctx context.Context, auth *passAuthority, res *pas
 	if first == nil {
 		return
 	}
+	sampled := first.clone()
 	again, err := r.nlb.Source.NLBCandidate(ctx)
-	switch {
-	case err != nil:
-		res.fail(classNLB, first.LoadBalancerID, err)
+	if err != nil {
+		res.fail(classNLB, sampled.LoadBalancerID, err)
 		return
-	case again == nil || !first.equal(*again):
-		res.fail(classNLB, first.LoadBalancerID, errNLBChanged)
+	}
+	if again == nil {
+		res.fail(classNLB, sampled.LoadBalancerID, errNLBChanged)
+		return
+	}
+	checked := again.clone()
+	if !sampled.equal(checked) {
+		res.fail(classNLB, sampled.LoadBalancerID, errNLBChanged)
 		return
 	}
 	if err := auth.confirm(ctx); err != nil {
-		res.fail(classNLB, first.LoadBalancerID, fmt.Errorf("confirm pass acquisition: %w", err))
+		res.fail(classNLB, sampled.LoadBalancerID, fmt.Errorf("confirm pass acquisition: %w", err))
 		return
 	}
-	r.nlb.Observer.ObserveNLB(ctx, again.clone())
+	r.nlb.Observer.ObserveNLB(ctx, checked)
 }

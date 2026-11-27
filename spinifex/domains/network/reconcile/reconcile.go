@@ -377,8 +377,7 @@ func (r *reconciler) ReconcileHostEIPs(ctx context.Context) error {
 // the pass that follows the window where a KV watch (UpdatesOnly) and a
 // fire-and-forget vpc.delete-nat both miss a change, so it is exactly the pass
 // that must repair one — and skipping it leaves a released public address still
-// delivering to a guest until the resync. auth is the elected acquisition of a
-// drift pass, which alone runs the network load balancer stage.
+// delivering to a guest until the resync.
 func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTopology bool, auth *passAuthority) error {
 	actual, err := scanActual(ctx, r.ovn)
 	if err != nil {

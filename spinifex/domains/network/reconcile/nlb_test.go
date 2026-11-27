@@ -299,3 +299,50 @@ func TestNLBStage_IdleResyncReadsTheNewerSnapshotAfterRestart(t *testing.T) {
 	got := restarted.await(t)
 	assert.Equal(t, *nlbCandidate(4), got)
 }
+
+// sequenceHook calls before immediately ahead of the leader sequence read.
+type sequenceHook struct {
+	*kvstore.Bucket
+
+	before func()
+}
+
+func (s *sequenceHook) LastSequence(ctx context.Context, key string) (uint64, error) {
+	s.before()
+	return s.Bucket.LastSequence(ctx, key)
+}
+
+// A source that hands out one object it keeps changing cannot pass the
+// comparison, or change the value after the comparison.
+func TestNLBStage_ComparesAndDeliversIndependentSamples(t *testing.T) {
+	t.Parallel()
+	_, js := nlbJetStream(t)
+
+	t.Run("changed in place on the re-read", func(t *testing.T) {
+		shared, obs := nlbCandidate(3), newNLBRecorder()
+		src := &nlbSource{next: func(call int) (*NLBCandidate, error) {
+			if call == 2 {
+				shared.Targets[0].Port = 1
+			}
+			return shared, nil
+		}}
+		r := nlbReconciler(t, src, obs)
+		auth := heldAuthority(t, NewLeaderLease(kvstore.OpenSyncBucket(js), "test.nlb.in-place", "node-1"))
+		require.ErrorIs(t, r.reconcileElected(t.Context(), freshIntent(t), auth), ErrPassIncomplete)
+		assert.Empty(t, obs.observed())
+	})
+
+	t.Run("changed during the lease check", func(t *testing.T) {
+		shared, obs := nlbCandidate(3), newNLBRecorder()
+		r := nlbReconciler(t, &nlbSource{next: func(int) (*NLBCandidate, error) { return shared, nil }}, obs)
+		store := &sequenceHook{Bucket: kvstore.OpenSyncBucket(js), before: func() {
+			shared.OwnerRevision = 4
+			shared.Targets[0].Port = 1
+			shared.SecurityGroups[0] = "sg-0123456789abcdef0"
+		}}
+		auth := heldAuthority(t, NewLeaderLease(store, "test.nlb.during-check", "node-1"))
+		require.NoError(t, r.reconcileElected(t.Context(), freshIntent(t), auth))
+		require.Len(t, obs.observed(), 1)
+		assert.Equal(t, *nlbCandidate(3), obs.observed()[0], "the observer gets the compared copy")
+	})
+}

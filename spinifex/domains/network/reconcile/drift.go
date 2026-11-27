@@ -179,7 +179,6 @@ func (tm driftTiming) nextBackoff(current time.Duration, err error) time.Duratio
 // runDriftCycle is one pass body, split out so tests can drive it directly.
 // Returns the reconcile outcome so the caller can size the next wait; a cycle
 // this node did not win the election for returns nil and the election's revisit.
-// A reconciler that can use the pass acquisition receives the one just won.
 func runDriftCycle(ctx context.Context, rec Reconciler, lease *kvsync.Lease, js jetstream.JetStream, localAZ string) (time.Duration, error) {
 	tok, release, retry, elected := electPass(ctx, lease)
 	if !elected {

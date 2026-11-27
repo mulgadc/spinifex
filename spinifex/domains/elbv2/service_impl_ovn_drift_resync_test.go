@@ -1,6 +1,10 @@
 package elbv2
 
 import (
+	"bytes"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,9 +18,48 @@ import (
 // could only come from startup, a watched write or an incomplete-pass retry.
 const idleControlWindow = 8 * time.Second
 
-// A target edit sealed before a restart reaches the stage on the idle resync
-// of a new loop over the reopened stores, with no trigger and no watched write.
-// It changes the package resync interval, so it must not run in parallel.
+// lockedLog is a log sink the loop can write while the test reads it.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// driftPasses returns the trigger of each completed drift loop pass so far.
+func (l *lockedLog) driftPasses() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, line := range strings.Split(l.buf.String(), "\n") {
+		if !strings.Contains(line, `msg="reconcile pass complete"`) || !strings.Contains(line, "loop=vpcd/drift ") {
+			continue
+		}
+		_, after, _ := strings.Cut(line, " trigger=")
+		trigger, _, _ := strings.Cut(after, " ")
+		out = append(out, trigger)
+	}
+	return out
+}
+
+// captureDriftLog sends the default logger to a new sink at debug level until
+// the test ends.
+func captureDriftLog(t *testing.T) *lockedLog {
+	t.Helper()
+	l := &lockedLog{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(l, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return l
+}
+
+// A target edit sealed before a restart reaches the stage over the reopened
+// stores in the first pass after the startup seed, and the loop logs that pass
+// as the resync. It changes package defaults, so it is serial.
 func TestOVNFixtureDriftStage_IdleResyncObservesThePersistedEdit(t *testing.T) {
 	saved := reconcile.DriftInterval
 	t.Cleanup(func() { reconcile.DriftInterval = saved })
@@ -52,12 +95,22 @@ func TestOVNFixtureDriftStage_IdleResyncObservesThePersistedEdit(t *testing.T) {
 	b.stop()
 	obs.requireNone(t)
 
+	logs := captureDriftLog(t)
 	reconcile.DriftInterval = 300 * time.Millisecond
 	resync := newHeldSource(reopened, 0)
-	c := h.stageLoop(resync, obs, kvstore.OpenSyncBucket(h.js))
-	got := obs.await(t, intentDeadline)
+	held := newHoldingRecorder()
+	held.hold = make(chan struct{})
+	c := h.stageLoop(resync, held, kvstore.OpenSyncBucket(h.js))
+	got := held.await(t, intentDeadline)
 	assert.Equal(t, *want, got, "the resync gives the persisted edit")
+	assert.Equal(t, []string{"startup"}, logs.driftPasses(), "only the startup seed completed before the observation")
+	close(held.hold)
+	require.Eventually(t, func() bool { return len(logs.driftPasses()) >= 2 }, intentDeadline, 10*time.Millisecond,
+		"the observing pass completes")
 	c.stop()
+	assert.Equal(t, "resync", logs.driftPasses()[1], "the observing pass was the resync")
+	assert.NotContains(t, logs.driftPasses(), "change", "no watched write woke the loop")
+	assert.NotContains(t, logs.driftPasses(), "deadline", "no retry deadline woke the loop")
 	assert.GreaterOrEqual(t, resync.count(), 2, "the resync pass read the stores")
 	h.requireOnlyReads()
 	assert.Zero(t, ipamKV.writeCount(), "the stage writes no IPAM")

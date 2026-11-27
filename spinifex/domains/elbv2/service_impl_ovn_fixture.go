@@ -34,6 +34,8 @@ type ovnFixture struct {
 	instances projection.NamedInstanceLookup
 	// vips reserves the private load balancer addresses. Nil refuses reservation.
 	vips *ec2vpc.IPAM
+	// leaderParents reads parents at the leader for projection. Nil refuses it.
+	leaderParents ovnLeaderParents
 }
 
 // lbNameProblem applies AWS's load balancer name rules. It returns the reason

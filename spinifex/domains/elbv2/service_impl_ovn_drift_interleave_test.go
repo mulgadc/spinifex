@@ -19,8 +19,8 @@ import (
 // follows the loop's backoff floor after an incomplete pass.
 const nextPassDeadline = 20 * time.Second
 
-// heldSource blocks the read numbered holdAt until resume closes, after it
-// closes reached, and counts every read.
+// heldSource blocks the read numbered holdAt until resume closes or the pass
+// ends, after it closes reached, and counts every read.
 type heldSource struct {
 	inner   *fixtureNLBSource
 	holdAt  int
@@ -44,7 +44,11 @@ func (s *heldSource) NLBCandidate(ctx context.Context) (*reconcile.NLBCandidate,
 	s.mu.Unlock()
 	if call == s.holdAt {
 		close(s.reached)
-		<-s.resume
+		select {
+		case <-s.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return s.inner.NLBCandidate(ctx)
 }
@@ -77,6 +81,12 @@ func (s *sequenceStore) LastSequence(ctx context.Context, key string) (uint64, e
 	return s.Bucket.LastSequence(ctx, key)
 }
 
+// sequenceRead is one leader sequence read that a hook reports to the test.
+type sequenceRead struct {
+	seq uint64
+	err error
+}
+
 func (s *sequenceStore) readCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -84,7 +94,7 @@ func (s *sequenceStore) readCount() int {
 }
 
 // holdingRecorder records each observation and, when hold is set, blocks the
-// observing pass until hold closes.
+// observing pass until hold closes or the pass ends.
 type holdingRecorder struct {
 	seen chan reconcile.NLBCandidate
 	hold chan struct{}
@@ -96,10 +106,17 @@ func newHoldingRecorder() *holdingRecorder {
 	return &holdingRecorder{seen: make(chan reconcile.NLBCandidate, 8)}
 }
 
-func (r *holdingRecorder) ObserveNLB(_ context.Context, c reconcile.NLBCandidate) {
-	r.seen <- c
+func (r *holdingRecorder) ObserveNLB(ctx context.Context, c reconcile.NLBCandidate) {
+	select {
+	case r.seen <- c:
+	case <-ctx.Done():
+		return
+	}
 	if r.hold != nil {
-		<-r.hold
+		select {
+		case <-r.hold:
+		case <-ctx.Done():
+		}
 	}
 }
 
@@ -215,15 +232,21 @@ func TestOVNFixtureDriftStage_AdoptedLeaseRefusesTheEarlierPass(t *testing.T) {
 	ctx := t.Context()
 	leader := kvstore.OpenSyncBucket(h.js)
 	storeA := &sequenceStore{Bucket: kvstore.OpenSyncBucket(h.js)}
-	checking, resumeA := make(chan uint64, 1), make(chan struct{})
-	checked := make(chan uint64, 1)
+	checking, resumeA := make(chan sequenceRead, 1), make(chan struct{})
+	checked := make(chan sequenceRead, 1)
 	storeA.hook = func(ctx context.Context, key string) (uint64, error) {
 		held, err := storeA.Bucket.LastSequence(ctx, key)
-		require.NoError(t, err)
-		checking <- held
-		<-resumeA
+		checking <- sequenceRead{held, err}
+		if err != nil {
+			return 0, err
+		}
+		select {
+		case <-resumeA:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
 		seq, err := storeA.Bucket.LastSequence(ctx, key)
-		checked <- seq
+		checked <- sequenceRead{seq, err}
 		return seq, err
 	}
 	obsA := newHoldingRecorder()
@@ -231,7 +254,9 @@ func TestOVNFixtureDriftStage_AdoptedLeaseRefusesTheEarlierPass(t *testing.T) {
 	a.trigger <- struct{}{}
 	var grantA uint64
 	select {
-	case grantA = <-checking:
+	case read := <-checking:
+		require.NoError(t, read.err, "the leader sequence at A's check")
+		grantA = read.seq
 	case <-time.After(intentDeadline):
 		t.Fatal("A did not reach its lease check")
 	}
@@ -258,8 +283,9 @@ func TestOVNFixtureDriftStage_AdoptedLeaseRefusesTheEarlierPass(t *testing.T) {
 
 	close(resumeA)
 	select {
-	case seq := <-checked:
-		assert.Equal(t, grantB, seq, "A checked while B held its grant")
+	case read := <-checked:
+		require.NoError(t, read.err)
+		assert.Equal(t, grantB, read.seq, "A checked while B held its grant")
 	case <-time.After(intentDeadline):
 		t.Fatal("A did not finish its lease check")
 	}

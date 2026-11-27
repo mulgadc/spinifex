@@ -5,6 +5,7 @@ package reconcile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 	"github.com/nats-io/nats.go"
@@ -358,4 +360,80 @@ func TestNLBStage_ComparesAndDeliversIndependentSamples(t *testing.T) {
 		require.Len(t, obs.observed(), 1)
 		assert.Equal(t, *nlbCandidate(3), obs.observed()[0], "the observer gets the compared copy")
 	})
+}
+
+// ovnState is a detached copy of the in-memory OVN rows and write counters.
+type ovnState struct {
+	rows     string
+	routers  []string
+	counters map[string]int
+}
+
+func snapshotOVN(t *testing.T, m *mock.Client) ovnState {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	rows, err := json.Marshal(map[string]any{
+		"switches": m.Switches, "ports": m.Ports, "routers": m.Routers, "routerPorts": m.RouterPorts,
+		"dhcp": m.DHCPOpts, "nats": m.NATs, "routes": m.StaticRoutes, "policies": m.LRPolicies,
+		"portGroups": m.PortGroups, "acls": m.ACLs, "chassis": m.GatewayChassis, "addressSets": m.AddressSets,
+	})
+	assert.NoError(t, err)
+	routers := make([]string, 0, len(m.Routers))
+	for name := range m.Routers {
+		routers = append(routers, name)
+	}
+	return ovnState{rows: string(rows), routers: routers, counters: map[string]int{
+		"UpdateLogicalSwitchPort": m.UpdateLogicalSwitchPortCalls, "UpdateLogicalRouterPort": m.UpdateLogicalRouterPortCalls,
+		"SetGatewayChassis": m.SetGatewayChassisCalls, "DeleteGatewayChassis": m.DeleteGatewayChassisCalls,
+		"UpdateGatewayChassisPriority": m.UpdateGatewayChassisPriorityCalls, "AddACL": m.AddACLCalls,
+		"ClearACL": m.ClearACLCalls, "ReplaceACL": m.ReplaceACLCalls, "EnsurePeeringLink": m.EnsurePeeringLinkCalls,
+		"EnsureTransitGatewayLink": m.EnsureTransitGatewayLinkWrites,
+	}}
+}
+
+// The stage leaves the OVN as the ordinary stages left it, from its first read
+// to the end of the pass, whether it observes or refuses the candidate.
+func TestNLBStage_LeavesTheOVNAsTheOrdinaryStagesLeftIt(t *testing.T) {
+	cases := map[string]struct {
+		second     *NLBCandidate
+		incomplete bool
+		observed   int
+	}{
+		"accepted":              {second: nlbCandidate(3), observed: 1},
+		"changed second sample": {second: nlbCandidate(4), incomplete: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, js := nlbJetStream(t)
+			warmSync(t, js)
+			seedKV(t, js, ec2vpc.KVBucketVPCs, "000000000001.vpc-state", ec2vpc.VPCRecord{
+				VpcId: "vpc-state", CidrBlock: "10.9.0.0/16", AZ: "us-east-1a", VNI: 109,
+			})
+			r, m := newTestReconciler(t)
+			var base ovnState
+			src := &nlbSource{next: func(call int) (*NLBCandidate, error) {
+				if call == 1 {
+					base = snapshotOVN(t, m)
+					return nlbCandidate(3), nil
+				}
+				return tc.second, nil
+			}}
+			obs := newNLBRecorder()
+			r.nlb = &NLBStage{Source: src, Observer: obs}
+
+			_, err := runDriftCycle(t.Context(), r, vpcdLease(js, "node-1"), js, "us-east-1a")
+			if tc.incomplete {
+				require.ErrorIs(t, err, ErrPassIncomplete)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Len(t, obs.observed(), tc.observed)
+			assert.Equal(t, 2, src.count())
+			assert.Contains(t, base.routers, "vpc-vpc-state", "the ordinary stages ran before the first read")
+			final := snapshotOVN(t, m)
+			assert.Equal(t, base.rows, final.rows, "the stage writes no OVN row")
+			assert.Equal(t, base.counters, final.counters, "the stage makes no counted OVN write")
+		})
+	}
 }

@@ -64,7 +64,7 @@ func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID
 	if err != nil {
 		return nil, fmt.Errorf("%w: read owner of %s: %w", errOVNProjectionIncomplete, arn, err)
 	}
-	if owner == nil || !owner.Sealed {
+	if owner == nil {
 		return nil, nil
 	}
 	root := owner.Root
@@ -78,7 +78,7 @@ func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID
 		root.VpcId == "" || len(root.Subnets) != 1 || root.Subnets[0] == "" {
 		return nil, fmt.Errorf("%w: %s is not an internal IPv4 OVN network load balancer in one subnet", errOVNProjectionIncomplete, root.LoadBalancerArn)
 	}
-	if root.LoadBalancerArn != arn {
+	if !owner.Sealed || root.LoadBalancerArn != arn {
 		return nil, nil
 	}
 	if owner.Listener == nil {

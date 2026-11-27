@@ -167,6 +167,43 @@ func TestOVNFixtureProjection_PendingIsNoCandidate(t *testing.T) {
 			got, err := h.svc.projectOVNFixture(t.Context(), arn, testAccountID)
 			require.NoError(t, err)
 			assert.Nil(t, got)
+			if name == "unsealed owner" {
+				assert.Zero(t, ipamKV.readCount(), "a pending owner reads no reservation")
+			}
+			h.requireReadOnly(ipamKV, before)
+		})
+	}
+}
+
+// An unsealed owner whose root contradicts its key, account or fixture
+// profile is incomplete, not pending, and reads no reservation.
+func TestOVNFixtureProjection_ContradictoryPendingIsIncomplete(t *testing.T) {
+	cases := map[string]func(root *LoadBalancerRecord, r map[string]any){
+		"root names another load balancer": func(_ *LoadBalancerRecord, r map[string]any) { r["name"] = "other-nlb" },
+		"root names another account":       func(_ *LoadBalancerRecord, r map[string]any) { r["account_id"] = otherAccountID },
+		"root ARN in another Region": func(root *LoadBalancerRecord, r map[string]any) {
+			r["load_balancer_arn"] = resourcearn.FormatELBv2LoadBalancer("us-east-1", testAccountID, root.Name, root.LoadBalancerID, LoadBalancerTypeNetwork)
+		},
+		"dualstack address type": func(_ *LoadBalancerRecord, r map[string]any) { r["ip_address_type"] = "dualstack" },
+		"internet-facing scheme": func(_ *LoadBalancerRecord, r map[string]any) { r["scheme"] = SchemeInternetFacing },
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newOVNCreateHarness(t)
+			h.sealedOVN("ovn-nlb")
+			root := h.owner("ovn-nlb").Root
+			h.rewrite(KVBucketELBv2, LBNameKey(root.Name, testAccountID), func(v map[string]any) {
+				delete(v, "sealed")
+				edit(root, v["root"].(map[string]any))
+			})
+			h.restart()
+			ipamKV := h.openVIPs()
+			before := h.readOnlyState()
+
+			got, err := h.svc.projectOVNFixture(t.Context(), root.LoadBalancerArn, testAccountID)
+			require.ErrorIs(t, err, errOVNProjectionIncomplete)
+			assert.Nil(t, got)
+			assert.Zero(t, ipamKV.readCount())
 			h.requireReadOnly(ipamKV, before)
 		})
 	}

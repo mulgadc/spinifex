@@ -55,7 +55,7 @@ func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID
 	if s.ovn == nil || s.ovn.vips == nil || s.ovn.leaderParents == nil {
 		return nil, fmt.Errorf("%w: no owner, parent or address reader", errOVNProjectionIncomplete)
 	}
-	name, err := s.ovnProjectionName(arn, accountID)
+	name, _, err := s.ovnProjectionIdentity(arn, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -68,17 +68,18 @@ func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID
 		return nil, nil
 	}
 	root := owner.Root
-	if root.Name != name || root.AccountID != accountID ||
+	storedName, storedID, err := s.ovnProjectionIdentity(root.LoadBalancerArn, accountID)
+	if err != nil || storedName != name || storedID != root.LoadBalancerID || root.Name != name || root.AccountID != accountID ||
 		root.LoadBalancerArn != resourcearn.FormatELBv2LoadBalancer(s.region, accountID, root.Name, root.LoadBalancerID, root.Type) {
 		return nil, fmt.Errorf("%w: owner %s holds root %s that contradicts its key", errOVNProjectionIncomplete, key, root.LoadBalancerArn)
-	}
-	if root.LoadBalancerArn != arn {
-		return nil, nil
 	}
 	if root.Realization != realizationOVN || root.Type != LoadBalancerTypeNetwork ||
 		root.Scheme != SchemeInternal || root.IPAddressType != IPAddressTypeIPv4 ||
 		root.VpcId == "" || len(root.Subnets) != 1 || root.Subnets[0] == "" {
-		return nil, fmt.Errorf("%w: %s is not an internal IPv4 OVN network load balancer in one subnet", errOVNProjectionIncomplete, arn)
+		return nil, fmt.Errorf("%w: %s is not an internal IPv4 OVN network load balancer in one subnet", errOVNProjectionIncomplete, root.LoadBalancerArn)
+	}
+	if root.LoadBalancerArn != arn {
+		return nil, nil
 	}
 	if owner.Listener == nil {
 		return nil, nil
@@ -123,18 +124,18 @@ func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID
 	}, nil
 }
 
-// ovnProjectionName returns the load balancer name an ARN names in this region
-// and account. Any other ARN is an error, raised before any read.
-func (s *ELBv2ServiceImpl) ovnProjectionName(arn, accountID string) (string, error) {
+// ovnProjectionIdentity returns the load balancer name and ID an ARN names in
+// this region and account. Any other ARN is an error, raised before any read.
+func (s *ELBv2ServiceImpl) ovnProjectionIdentity(arn, accountID string) (string, string, error) {
 	parsed, ok := resourcearn.ParseELBv2(arn)
 	if ok && parsed.Kind == resourcearn.ELBv2LoadBalancer && parsed.Region == s.region && parsed.AccountID == accountID {
 		parts := strings.Split(parsed.Resource, "/")
 		if len(parts) == 3 && parts[0] == resourcearn.ELBv2LBPathSegment(LoadBalancerTypeNetwork) &&
 			parts[2] != "" && lbNameProblem(parts[1]) == "" {
-			return parts[1], nil
+			return parts[1], parts[2], nil
 		}
 	}
-	return "", fmt.Errorf("%w: %q is not a network load balancer ARN of this account and region", errOVNProjectionIncomplete, arn)
+	return "", "", fmt.Errorf("%w: %q is not a network load balancer ARN of this account and region", errOVNProjectionIncomplete, arn)
 }
 
 // leaderParentCIDR is parentCIDR answered by the leader: the VPC and subnet

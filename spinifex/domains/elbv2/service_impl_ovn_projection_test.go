@@ -108,6 +108,21 @@ func TestOVNFixtureProjection_ReadsCoherentCopyAfterReopen(t *testing.T) {
 	assert.Equal(t, again.Targets, restored.Targets)
 }
 
+// replaceRoot rewrites the sealed owner at root's name as another load balancer
+// with ID next, whose ARN and listener agree with it, then applies edit.
+func (h *ovnCreateHarness) replaceRoot(root *LoadBalancerRecord, next string, edit func(root map[string]any)) {
+	h.t.Helper()
+	nextArn := resourcearn.FormatELBv2LoadBalancer(fixtureRegion, testAccountID, root.Name, next, LoadBalancerTypeNetwork)
+	h.rewrite(KVBucketELBv2, LBNameKey(root.Name, testAccountID), func(v map[string]any) {
+		v["ownerId"] = next
+		r := v["root"].(map[string]any)
+		r["load_balancer_id"], r["load_balancer_arn"] = next, nextArn
+		l := v["listener"].(map[string]any)
+		l["listenerArn"] = strings.Replace(l["listenerArn"].(string), root.LoadBalancerID, next, 1)
+		edit(r)
+	})
+}
+
 // A known missing, replaced, unsealed, listenerless or unreserved mapping is
 // no candidate and no error.
 func TestOVNFixtureProjection_PendingIsNoCandidate(t *testing.T) {
@@ -119,15 +134,7 @@ func TestOVNFixtureProjection_PendingIsNoCandidate(t *testing.T) {
 			return resourcearn.FormatELBv2LoadBalancer(fixtureRegion, testAccountID, "absent-nlb", root.LoadBalancerID, LoadBalancerTypeNetwork)
 		}},
 		"replaced at the name": {true, true, func(h *ovnCreateHarness, root *LoadBalancerRecord) string {
-			const next = "0123456789abcdef"
-			nextArn := resourcearn.FormatELBv2LoadBalancer(fixtureRegion, testAccountID, root.Name, next, LoadBalancerTypeNetwork)
-			h.rewrite(KVBucketELBv2, LBNameKey(root.Name, testAccountID), func(v map[string]any) {
-				v["ownerId"] = next
-				r := v["root"].(map[string]any)
-				r["load_balancer_id"], r["load_balancer_arn"] = next, nextArn
-				l := v["listener"].(map[string]any)
-				l["listenerArn"] = strings.Replace(l["listenerArn"].(string), root.LoadBalancerID, next, 1)
-			})
+			h.replaceRoot(root, "0123456789abcdef", func(map[string]any) {})
 			return root.LoadBalancerArn
 		}},
 		"unsealed owner": {false, false, func(h *ovnCreateHarness, root *LoadBalancerRecord) string {
@@ -237,6 +244,14 @@ func TestOVNFixtureProjection_IncompleteBeforeReservationRead(t *testing.T) {
 			h.rewriteRoot(root.Name, func(r map[string]any) {
 				r["load_balancer_arn"] = resourcearn.FormatELBv2LoadBalancer("us-east-1", testAccountID, root.Name, root.LoadBalancerID, LoadBalancerTypeNetwork)
 			})
+			return root.LoadBalancerArn, testAccountID
+		}},
+		"replacement with an invalid profile": {setup: func(h *ovnCreateHarness, root *LoadBalancerRecord) (string, string) {
+			h.replaceRoot(root, "0123456789abcdef", func(r map[string]any) { r["ip_address_type"] = "dualstack" })
+			return root.LoadBalancerArn, testAccountID
+		}},
+		"replacement with an extra path segment": {setup: func(h *ovnCreateHarness, root *LoadBalancerRecord) (string, string) {
+			h.replaceRoot(root, "0123456789abcdef/extra", func(map[string]any) {})
 			return root.LoadBalancerArn, testAccountID
 		}},
 		"application type": {setup: func(h *ovnCreateHarness, root *LoadBalancerRecord) (string, string) {

@@ -108,18 +108,29 @@ func nlbReconciler(t *testing.T, src NLBSource, obs NLBObserver) *reconciler {
 	return r
 }
 
-// heldAuthority wins lease and returns the authority of that acquisition.
+// heldAuthority wins lease and returns the authority of that acquisition,
+// bound to the sync stream it landed on.
 func heldAuthority(t *testing.T, lease *kvsync.Lease) passAuthority {
 	t.Helper()
 	tok, err := lease.TryLock(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(func() { lease.Unlock(context.Background(), tok) })
-	return passAuthority{lease: lease, token: tok}
+	stamp, err := lease.StreamStamp(t.Context())
+	require.NoError(t, err)
+	return passAuthority{lease: lease, token: tok, stream: stamp}
+}
+
+// warmSync opens the sync bucket as an earlier lease user on the node would.
+func warmSync(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	_, err := kvstore.OpenSyncBucket(js).KV(t.Context())
+	require.NoError(t, err)
 }
 
 func TestNLBStage_ElectedDriftPassObservesTheConfirmedCandidate(t *testing.T) {
 	t.Parallel()
 	_, js := nlbJetStream(t)
+	warmSync(t, js)
 	src, obs := steady(nlbCandidate(3), nil), newNLBRecorder()
 
 	_, err := runDriftCycle(t.Context(), nlbReconciler(t, src, obs), vpcdLease(js, "node-1"), js, "us-east-1a")
@@ -244,8 +255,13 @@ func TestNLBStage_ConfirmsThePassAcquisition(t *testing.T) {
 	t.Run("no leader authority", func(t *testing.T) {
 		obs := newNLBRecorder()
 		r := nlbReconciler(t, steady(nlbCandidate(3), nil), obs)
-		auth := heldAuthority(t, NewLeaderLease(&syncOnly{KVStore: kvstore.OpenSyncBucket(js)}, "test.nlb.unavailable", "node-1"))
-		err := r.reconcileElected(t.Context(), freshIntent(t), auth)
+		lease := NewLeaderLease(&syncOnly{KVStore: kvstore.OpenSyncBucket(js)}, "test.nlb.unavailable", "node-1")
+		tok, err := lease.TryLock(t.Context())
+		require.NoError(t, err)
+		t.Cleanup(func() { lease.Unlock(context.Background(), tok) })
+		stamp, err := kvstore.OpenSyncBucket(js).StreamCreated(t.Context())
+		require.NoError(t, err)
+		err = r.reconcileElected(t.Context(), freshIntent(t), passAuthority{lease: lease, token: tok, stream: stamp})
 		require.ErrorIs(t, err, ErrPassIncomplete)
 		assert.Empty(t, obs.observed())
 	})

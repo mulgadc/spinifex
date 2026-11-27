@@ -77,14 +77,36 @@ const classNLB = "nlb"
 // errNLBChanged reports a candidate that differed between its two reads.
 var errNLBChanged = errors.New("reconcile: load balancer candidate changed during the pass")
 
-// passAuthority is the acquisition an elected drift pass runs under.
+// passAuthority is the acquisition an elected drift pass runs under, and the
+// sync stream sampled on both sides of its grant, or why none matched.
 type passAuthority struct {
-	lease *kvsync.Lease
-	token kvsync.Token
+	lease   *kvsync.Lease
+	token   kvsync.Token
+	stream  kvsync.StreamStamp
+	unbound error
 }
 
 func (a passAuthority) confirm(ctx context.Context) error {
-	return a.lease.ConfirmHeld(ctx, a.token)
+	if a.unbound != nil {
+		return a.unbound
+	}
+	return a.lease.ConfirmHeldOn(ctx, a.token, a.stream)
+}
+
+// bindStream gives the stamp sampled before the grant when a fresh sample after
+// it matches, or the reason the grant cannot be bound to one stream.
+func bindStream(ctx context.Context, lease *kvsync.Lease, before kvsync.StreamStamp, beforeErr error) (kvsync.StreamStamp, error) {
+	if beforeErr != nil {
+		return kvsync.StreamStamp{}, fmt.Errorf("sample the sync stream before the grant: %w", beforeErr)
+	}
+	after, err := lease.StreamStamp(ctx)
+	if err != nil {
+		return kvsync.StreamStamp{}, fmt.Errorf("sample the sync stream after the grant: %w", err)
+	}
+	if !before.Matches(after) {
+		return kvsync.StreamStamp{}, fmt.Errorf("sync stream %s replaced around the grant: %w", before.Stream, kvsync.ErrLost)
+	}
+	return before, nil
 }
 
 // electedReconciler is a Reconciler whose drift pass can use the acquisition
@@ -92,9 +114,14 @@ func (a passAuthority) confirm(ctx context.Context) error {
 type electedReconciler interface {
 	Reconciler
 	reconcileElected(ctx context.Context, intent IntentState, auth passAuthority) error
+	// selectsNLB reports whether the pass runs the load balancer stage, the
+	// only reader of the sync stream samples.
+	selectsNLB() bool
 }
 
 var _ electedReconciler = (*reconciler)(nil)
+
+func (r *reconciler) selectsNLB() bool { return r.nlb != nil }
 
 // reconcileElected is the drift pass under auth, the elected acquisition that
 // alone runs the network load balancer stage.

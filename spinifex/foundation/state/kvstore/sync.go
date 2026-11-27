@@ -14,6 +14,7 @@ import (
 var (
 	_ kvsync.KVStore        = (*Bucket)(nil)
 	_ kvsync.SequenceReader = (*Bucket)(nil)
+	_ kvsync.StreamReader   = (*Bucket)(nil)
 )
 
 // syncBucket holds every kvsync lock key, namespaced by the key itself.
@@ -38,6 +39,27 @@ func OpenSyncBucket(js jetstream.JetStream) *Bucket {
 			return WriteVersion(ctx, kv, syncBucketVersion)
 		},
 	})
+}
+
+// StreamCreated reports the name and creation time of the bucket's stream, as
+// its leader answers STREAM.INFO. It neither opens nor creates the bucket, so a
+// missing stream is an error, not a new one.
+func (b *Bucket) StreamCreated(ctx context.Context) (kvsync.StreamStamp, error) {
+	b.mu.Lock()
+	js := b.js
+	b.mu.Unlock()
+	if js == nil {
+		if b.cfg.Missing == "" {
+			return kvsync.StreamStamp{}, errors.New("kvstore: no JetStream client configured")
+		}
+		return kvsync.StreamStamp{}, errors.New(b.cfg.Missing)
+	}
+	name := "KV_" + b.cfg.Name
+	stream, err := js.Stream(ctx, name)
+	if err != nil {
+		return kvsync.StreamStamp{}, fmt.Errorf("kvstore: stream info %s: %w", name, err)
+	}
+	return kvsync.StreamStamp{Stream: name, Created: stream.CachedInfo().Created}, nil
 }
 
 // Load returns the value and revision of key, with an error that is both

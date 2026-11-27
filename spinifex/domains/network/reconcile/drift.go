@@ -180,19 +180,32 @@ func (tm driftTiming) nextBackoff(current time.Duration, err error) time.Duratio
 // Returns the reconcile outcome so the caller can size the next wait; a cycle
 // this node did not win the election for returns nil and the election's revisit.
 func runDriftCycle(ctx context.Context, rec Reconciler, lease *kvsync.Lease, js jetstream.JetStream, localAZ string) (time.Duration, error) {
+	// Only the load balancer stage reads the sync stream samples, so a pass
+	// without it takes none.
+	elect, isElected := rec.(electedReconciler)
+	stage := isElected && elect.selectsNLB()
+	var before kvsync.StreamStamp
+	var beforeErr error
+	if stage {
+		before, beforeErr = lease.StreamStamp(ctx)
+	}
 	tok, release, retry, elected := electPass(ctx, lease)
 	if !elected {
 		return retry, nil
 	}
 	defer release()
+	auth := passAuthority{lease: lease, token: tok}
+	if stage {
+		auth.stream, auth.unbound = bindStream(ctx, lease, before, beforeErr)
+	}
 
 	intent, err := LoadIntentFromKV(ctx, js, localAZ)
 	if err != nil {
 		slog.Warn("reconcile/drift: load intent failed", "err", err)
 		return 0, err
 	}
-	if elect, ok := rec.(electedReconciler); ok {
-		err = elect.reconcileElected(ctx, intent, passAuthority{lease: lease, token: tok})
+	if isElected {
+		err = elect.reconcileElected(ctx, intent, auth)
 	} else {
 		err = rec.Reconcile(ctx, intent)
 	}

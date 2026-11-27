@@ -38,7 +38,7 @@ func (l *lockedLog) driftPasses() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []string
-	for _, line := range strings.Split(l.buf.String(), "\n") {
+	for line := range strings.SplitSeq(l.buf.String(), "\n") {
 		if !strings.Contains(line, `msg="reconcile pass complete"`) || !strings.Contains(line, "loop=vpcd/drift ") {
 			continue
 		}
@@ -65,7 +65,7 @@ func captureDriftLog(t *testing.T) *lockedLog {
 // as the resync. It changes package defaults, so it is serial.
 func TestOVNFixtureDriftStage_IdleResyncObservesThePersistedEdit(t *testing.T) {
 	saved := reconcile.DriftInterval
-	t.Cleanup(func() { reconcile.DriftInterval = saved })
+	t.Cleanup(func() { reconcile.DriftInterval = saved }) //nolint:reassign // restoring the resync interval captured above
 
 	h := newOVNCreateHarness(t)
 	p := h.projected(true)
@@ -90,7 +90,7 @@ func TestOVNFixtureDriftStage_IdleResyncObservesThePersistedEdit(t *testing.T) {
 	require.Len(t, want.Targets, 3)
 	h.takeOps()
 
-	reconcile.DriftInterval = time.Hour
+	reconcile.DriftInterval = time.Hour //nolint:reassign // test-local resync interval, restored in cleanup; the test is serial
 	idle := newHeldSource(reopened, 0)
 	b := h.stageLoop(idle, obs, kvstore.OpenSyncBucket(h.js))
 	assert.Never(t, func() bool { return idle.count() > 0 }, idleControlWindow, 50*time.Millisecond,
@@ -99,7 +99,7 @@ func TestOVNFixtureDriftStage_IdleResyncObservesThePersistedEdit(t *testing.T) {
 	obs.requireNone(t)
 
 	logs := captureDriftLog(t)
-	reconcile.DriftInterval = 300 * time.Millisecond
+	reconcile.DriftInterval = 300 * time.Millisecond //nolint:reassign // test-local resync interval, restored in cleanup; the test is serial
 	resync := newHeldSource(reopened, 0)
 	held := newHoldingRecorder()
 	held.hold = make(chan struct{})

@@ -394,6 +394,7 @@ func snapshotOVN(t *testing.T, m *mock.Client) ovnState {
 // The stage leaves the OVN as the ordinary stages left it, from its first read
 // to the end of the pass, whether it observes or refuses the candidate.
 func TestNLBStage_LeavesTheOVNAsTheOrdinaryStagesLeftIt(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		second     *NLBCandidate
 		incomplete bool

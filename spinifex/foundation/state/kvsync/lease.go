@@ -349,3 +349,53 @@ func (g *LeaseGroup) Forget(name string) {
 		l.Unlock(context.Background(), Token{Holder: l.holder, Generation: a.gen})
 	}
 }
+
+// SequenceReader is a store whose stream leader reports the newest sequence on
+// a literal key, including a delete marker, or zero when none exists.
+type SequenceReader interface {
+	LastSequence(ctx context.Context, key string) (uint64, error)
+}
+
+// ConfirmHeld reports nil only while tok is this Lease's current acquisition,
+// locally valid, and the leader's newest write on the key is that acquisition's
+// last landed one. A store that cannot answer from its leader is ErrUnavailable.
+func (l *Lease) ConfirmHeld(ctx context.Context, tok Token) error {
+	a, rev, err := l.validAcquisition(tok)
+	if err != nil {
+		return err
+	}
+	reader, ok := l.store.(SequenceReader)
+	if !ok {
+		return fmt.Errorf("kvsync: confirm %s: no leader sequence: %w", l.key, ErrUnavailable)
+	}
+	seq, err := reader.LastSequence(ctx, l.key)
+	if err != nil {
+		return fmt.Errorf("kvsync: confirm %s: %w: %w", l.key, ErrUnavailable, err)
+	}
+	if seq != rev {
+		return fmt.Errorf("kvsync: confirm %s: leader is at %d, not %d: %w", l.key, seq, rev, ErrLost)
+	}
+	again, againRev, err := l.validAcquisition(tok)
+	if err != nil {
+		return err
+	}
+	if again != a || againRev != rev {
+		return fmt.Errorf("kvsync: confirm %s: acquisition moved during the check: %w", l.key, ErrLost)
+	}
+	return nil
+}
+
+// validAcquisition returns tok's acquisition and its last landed revision while
+// it is current and within two thirds of the ttl of that write's send.
+func (l *Lease) validAcquisition(tok Token) (*acquisition, uint64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.cur
+	if a == nil || tok.Holder != l.holder || tok.Generation != a.gen {
+		return nil, 0, fmt.Errorf("kvsync: confirm %s: not the current acquisition: %w", l.key, ErrLost)
+	}
+	if time.Since(a.landed) >= 2*l.ttl/3 {
+		return nil, 0, fmt.Errorf("kvsync: confirm %s: acquisition is past its validity: %w", l.key, ErrLost)
+	}
+	return a, a.rev, nil
+}

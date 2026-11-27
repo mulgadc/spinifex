@@ -1,0 +1,301 @@
+//test:in-package — the stage takes the unexported pass authority, and the
+//drift tests drive runDriftCycle and driftLoop with compressed timings.
+
+package reconcile
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// nlbSource answers each read from next, and counts the reads.
+type nlbSource struct {
+	mu    sync.Mutex
+	next  func(call int) (*NLBCandidate, error)
+	calls int
+}
+
+func (s *nlbSource) NLBCandidate(context.Context) (*NLBCandidate, error) {
+	s.mu.Lock()
+	s.calls++
+	call, next := s.calls, s.next
+	s.mu.Unlock()
+	return next(call)
+}
+
+func (s *nlbSource) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func steady(c *NLBCandidate, err error) *nlbSource {
+	return &nlbSource{next: func(int) (*NLBCandidate, error) { return c, err }}
+}
+
+// nlbRecorder keeps every observed candidate and signals each one.
+type nlbRecorder struct {
+	mu   sync.Mutex
+	seen []NLBCandidate
+	ch   chan NLBCandidate
+}
+
+func newNLBRecorder() *nlbRecorder { return &nlbRecorder{ch: make(chan NLBCandidate, 16)} }
+
+func (o *nlbRecorder) ObserveNLB(_ context.Context, c NLBCandidate) {
+	o.mu.Lock()
+	o.seen = append(o.seen, c)
+	o.mu.Unlock()
+	o.ch <- c
+}
+
+func (o *nlbRecorder) observed() []NLBCandidate {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]NLBCandidate(nil), o.seen...)
+}
+
+func (o *nlbRecorder) await(t *testing.T) NLBCandidate {
+	t.Helper()
+	select {
+	case c := <-o.ch:
+		return c
+	case <-time.After(5 * time.Second):
+		t.Fatal("no candidate was observed")
+		return NLBCandidate{}
+	}
+}
+
+func nlbCandidate(revision uint64) *NLBCandidate {
+	return &NLBCandidate{
+		AccountID: "000000000001", Region: "ap-southeast-2", LoadBalancerID: "0123456789abcdef",
+		VpcID: "vpc-0a1b2c3d4e5f60718", SubnetID: "subnet-0a1b2c3d4e5f60718", OwnerRevision: revision,
+		AllocationToken: "0123456789abcdef", VIP: "10.81.1.4",
+		ListenerArn:    "arn:aws:elasticloadbalancing:ap-southeast-2:000000000001:listener/net/ovn-nlb/0123456789abcdef/fedcba9876543210",
+		ListenerPort:   80,
+		TargetGroupArn: "arn:aws:elasticloadbalancing:ap-southeast-2:000000000001:targetgroup/ovn-tg/0123456789abcdef",
+		TargetPort:     8080, Digest: "digest-" + string(rune('a'+revision)),
+		Targets:        []NLBTarget{{InstanceID: "i-00000000000000001", Port: 8080}},
+		SecurityGroups: []string{"sg-0a1b2c3d4e5f60718"},
+	}
+}
+
+// nlbJetStream is a server whose empty intent is complete, so only the stage
+// under test can leave a pass incomplete.
+func nlbJetStream(t *testing.T) (*nats.Conn, jetstream.JetStream) {
+	t.Helper()
+	_, nc, js := testutil.StartTestJetStream(t)
+	createIntentBucket(t, js, ec2vpc.KVBucketVPCs)
+	return nc, js
+}
+
+func nlbReconciler(t *testing.T, src NLBSource, obs NLBObserver) *reconciler {
+	t.Helper()
+	r, _ := newTestReconciler(t)
+	r.nlb = &NLBStage{Source: src, Observer: obs}
+	return r
+}
+
+// heldAuthority wins lease and returns the authority of that acquisition.
+func heldAuthority(t *testing.T, lease *kvsync.Lease) passAuthority {
+	t.Helper()
+	tok, err := lease.TryLock(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { lease.Unlock(context.Background(), tok) })
+	return passAuthority{lease: lease, token: tok}
+}
+
+func TestNLBStage_ElectedDriftPassObservesTheConfirmedCandidate(t *testing.T) {
+	t.Parallel()
+	_, js := nlbJetStream(t)
+	src, obs := steady(nlbCandidate(3), nil), newNLBRecorder()
+
+	_, err := runDriftCycle(t.Context(), nlbReconciler(t, src, obs), vpcdLease(js, "node-1"), js, "us-east-1a")
+	require.NoError(t, err)
+	require.Len(t, obs.observed(), 1)
+	assert.Equal(t, *nlbCandidate(3), obs.observed()[0])
+	assert.Equal(t, 2, src.count(), "one read and one re-read before the observation")
+}
+
+func TestNLBStage_MissingCandidateObservesNothing(t *testing.T) {
+	t.Parallel()
+	_, js := nlbJetStream(t)
+	src, obs := steady(nil, nil), newNLBRecorder()
+
+	_, err := runDriftCycle(t.Context(), nlbReconciler(t, src, obs), vpcdLease(js, "node-1"), js, "us-east-1a")
+	require.NoError(t, err, "a known missing candidate is not an incomplete pass")
+	assert.Empty(t, obs.observed())
+	assert.Equal(t, 1, src.count())
+}
+
+func TestNLBStage_ElectionLoserNeverReads(t *testing.T) {
+	t.Parallel()
+	_, js := nlbJetStream(t)
+	release, ok := AcquireLeader(t.Context(), vpcdLease(js, "other-node"))
+	require.True(t, ok)
+	defer release()
+	src, obs := steady(nlbCandidate(3), nil), newNLBRecorder()
+
+	_, err := runDriftCycle(t.Context(), nlbReconciler(t, src, obs), vpcdLease(js, "node-1"), js, "us-east-1a")
+	require.NoError(t, err)
+	assert.Zero(t, src.count())
+	assert.Empty(t, obs.observed())
+}
+
+// Startup and the other unelected entry points carry no pass acquisition.
+func TestNLBStage_NoAuthorityOutsideTheElectedPass(t *testing.T) {
+	t.Parallel()
+	src, obs := steady(nlbCandidate(3), nil), newNLBRecorder()
+	r := nlbReconciler(t, src, obs)
+
+	require.NoError(t, r.Reconcile(t.Context(), freshIntent(t)))
+	require.NoError(t, r.ReconcileApplyOnly(t.Context(), freshIntent(t)))
+	assert.Zero(t, src.count())
+	assert.Empty(t, obs.observed())
+}
+
+// Incomplete input keeps the ordinary stages' effects and reports the pass
+// incomplete, so the drift loop backs off.
+func TestNLBStage_IncompleteInputKeepsOrdinaryWork(t *testing.T) {
+	t.Parallel()
+	_, js := nlbJetStream(t)
+	cases := map[string]*nlbSource{
+		"unreadable": steady(nil, errors.New("injected owner failure")),
+		"changed between reads": {next: func(call int) (*NLBCandidate, error) {
+			return nlbCandidate(uint64(2 + call)), nil
+		}},
+		"gone on the re-read": {next: func(call int) (*NLBCandidate, error) {
+			if call == 1 {
+				return nlbCandidate(3), nil
+			}
+			return nil, nil
+		}},
+		"re-read fails": {next: func(call int) (*NLBCandidate, error) {
+			if call == 1 {
+				return nlbCandidate(3), nil
+			}
+			return nil, errors.New("injected re-read failure")
+		}},
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			obs := newNLBRecorder()
+			r, m := newTestReconciler(t)
+			r.nlb = &NLBStage{Source: src, Observer: obs}
+			intent := freshIntent(t)
+
+			err := r.reconcileElected(t.Context(), intent, heldAuthority(t, NewLeaderLease(kvstore.OpenSyncBucket(js), KeyVPCDReconcile, "node-"+name)))
+			require.ErrorIs(t, err, ErrPassIncomplete)
+			assert.Contains(t, m.Routers, "vpc-"+intent.VPCs["vpc-a"].VPCID, "the VPC stage still ran")
+			assert.Empty(t, obs.observed())
+			assert.Equal(t, 5*time.Millisecond, shrunkDriftTiming(time.Second, 5*time.Millisecond).nextBackoff(0, err))
+		})
+	}
+}
+
+// syncOnly hides the leader sequence read of the bucket.
+type syncOnly struct{ kvsync.KVStore }
+
+func TestNLBStage_ConfirmsThePassAcquisition(t *testing.T) {
+	t.Parallel()
+	_, js := nlbJetStream(t)
+
+	t.Run("current", func(t *testing.T) {
+		obs := newNLBRecorder()
+		r := nlbReconciler(t, steady(nlbCandidate(3), nil), obs)
+		auth := heldAuthority(t, NewLeaderLease(kvstore.OpenSyncBucket(js), "test.nlb.current", "node-1"))
+		require.NoError(t, r.reconcileElected(t.Context(), freshIntent(t), auth))
+		assert.Len(t, obs.observed(), 1)
+	})
+
+	t.Run("earlier acquisition", func(t *testing.T) {
+		obs := newNLBRecorder()
+		r := nlbReconciler(t, steady(nlbCandidate(3), nil), obs)
+		lease := NewLeaderLease(kvstore.OpenSyncBucket(js), "test.nlb.stale", "node-1")
+		old, err := lease.TryLock(t.Context())
+		require.NoError(t, err)
+		lease.Unlock(t.Context(), old)
+		heldAuthority(t, lease)
+		err = r.reconcileElected(t.Context(), freshIntent(t), passAuthority{lease: lease, token: old})
+		require.ErrorIs(t, err, ErrPassIncomplete)
+		assert.Empty(t, obs.observed())
+	})
+
+	t.Run("adopted by another process", func(t *testing.T) {
+		obs := newNLBRecorder()
+		r := nlbReconciler(t, steady(nlbCandidate(3), nil), obs)
+		auth := heldAuthority(t, NewLeaderLease(kvstore.OpenSyncBucket(js), "test.nlb.adopted", "node-1"))
+		heldAuthority(t, NewLeaderLease(kvstore.OpenSyncBucket(js), "test.nlb.adopted", "node-1"))
+		err := r.reconcileElected(t.Context(), freshIntent(t), auth)
+		require.ErrorIs(t, err, ErrPassIncomplete)
+		assert.Empty(t, obs.observed())
+	})
+
+	t.Run("no leader authority", func(t *testing.T) {
+		obs := newNLBRecorder()
+		r := nlbReconciler(t, steady(nlbCandidate(3), nil), obs)
+		auth := heldAuthority(t, NewLeaderLease(&syncOnly{KVStore: kvstore.OpenSyncBucket(js)}, "test.nlb.unavailable", "node-1"))
+		err := r.reconcileElected(t.Context(), freshIntent(t), auth)
+		require.ErrorIs(t, err, ErrPassIncomplete)
+		assert.Empty(t, obs.observed())
+	})
+}
+
+// runNLBLoop runs the drift loop on tm with a lease of its own and returns a
+// stop that waits for the loop to return.
+func runNLBLoop(t *testing.T, rec Reconciler, nc *nats.Conn, startup error, tm driftTiming) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	lease := vpcdLease(testutil.NewJetStream(t, nc), "node-1")
+	go func() {
+		defer close(done)
+		driftLoop(ctx, rec, nc, lease, "us-east-1a", startup, nil, tm)
+	}()
+	stop := sync.OnceFunc(func() { cancel(); <-done })
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestNLBStage_IncompleteInputRequeuesOnTheBackoff(t *testing.T) {
+	t.Parallel()
+	nc, _ := nlbJetStream(t)
+	src := steady(nil, errors.New("injected owner failure"))
+	runNLBLoop(t, nlbReconciler(t, src, newNLBRecorder()), nc, incompleteErr(), shrunkDriftTiming(10*time.Second, time.Millisecond))
+
+	deadline := time.Now().Add(5 * time.Second)
+	for src.count() < 4 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	assert.GreaterOrEqual(t, src.count(), 4, "an incomplete stage requeues on the backoff, not the resync")
+}
+
+// With no trigger and no intent change, the resync alone reads the newer
+// snapshot after a restart.
+func TestNLBStage_IdleResyncReadsTheNewerSnapshotAfterRestart(t *testing.T) {
+	t.Parallel()
+	nc, _ := nlbJetStream(t)
+	tm := shrunkDriftTiming(50*time.Millisecond, time.Millisecond)
+
+	obs := newNLBRecorder()
+	stop := runNLBLoop(t, nlbReconciler(t, steady(nlbCandidate(3), nil), obs), nc, nil, tm)
+	assert.Equal(t, uint64(3), obs.await(t).OwnerRevision)
+	stop()
+
+	restarted := newNLBRecorder()
+	runNLBLoop(t, nlbReconciler(t, steady(nlbCandidate(4), nil), restarted), nc, nil, tm)
+	got := restarted.await(t)
+	assert.Equal(t, *nlbCandidate(4), got)
+}

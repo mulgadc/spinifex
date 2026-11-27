@@ -11,7 +11,10 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-var _ kvsync.KVStore = (*Bucket)(nil)
+var (
+	_ kvsync.KVStore        = (*Bucket)(nil)
+	_ kvsync.SequenceReader = (*Bucket)(nil)
+)
 
 // syncBucket holds every kvsync lock key, namespaced by the key itself.
 const (

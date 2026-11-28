@@ -55,7 +55,7 @@ type realEngine struct {
 	failNext bool
 }
 
-func (e *realEngine) start(_, pidPath string) error {
+func (e *realEngine) start(_, pidPath string, _ bool) error {
 	if readPID(pidPath) > 0 {
 		return nil // a live engine reloads in place
 	}

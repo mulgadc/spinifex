@@ -30,7 +30,7 @@ func newEngineFixture(t *testing.T) *engineFixture {
 	a.localConfigHash = "h1"
 	a.nowFn = func() time.Time { return f.now }
 	a.engineAliveFn = func(string) bool { return f.alive }
-	a.reloadFn = func(_, _ string) error {
+	a.reloadFn = func(_, _ string, _ bool) error {
 		f.starts++
 		if !f.startOK {
 			return errors.New("haproxy: cannot bind socket")
@@ -145,7 +145,7 @@ func TestSuperviseEngine_NginxUsesItsOwnPaths(t *testing.T) {
 	var gotPID string
 	f.agent.engineAliveFn = func(pidPath string) bool { gotPID = pidPath; return f.alive }
 	nginxStarts := 0
-	f.agent.reloadNginxFn = func(_, _ string) error { nginxStarts++; f.alive = true; return nil }
+	f.agent.reloadNginxFn = func(_, _ string, _ bool) error { nginxStarts++; f.alive = true; return nil }
 
 	f.alive = false
 	f.supervise()
@@ -235,7 +235,7 @@ func TestTick_RestartComesBeforeProbesAndTheGateway(t *testing.T) {
 	f.agent.gatewayURL = gw.URL
 	f.agent.engine = EngineNginx
 	nginxStarts := 0
-	f.agent.reloadNginxFn = func(_, _ string) error { nginxStarts++; f.alive = true; return nil }
+	f.agent.reloadNginxFn = func(_, _ string, _ bool) error { nginxStarts++; f.alive = true; return nil }
 	startsAtProbe, startsAtBeat := -1, -1
 	f.agent.probeFn = func([]HealthTarget) []ServerStatus { startsAtProbe = nginxStarts; return nil }
 	gw.onBeat = func() { startsAtBeat = nginxStarts }
@@ -267,9 +267,14 @@ type configRecorder struct {
 	f        *engineFixture
 	certPath string
 	started  []string
+	mayStart []bool
 }
 
-func (c *configRecorder) start(configPath, _ string) error {
+func (c *configRecorder) start(configPath, _ string, mayStart bool) error {
+	c.mayStart = append(c.mayStart, mayStart)
+	if !mayStart && !c.f.alive {
+		return errEngineNotRunning
+	}
 	b, err := os.ReadFile(configPath)
 	if err != nil {
 		return err
@@ -412,5 +417,67 @@ func TestApply_FailedConfigWritePutsBackTheCerts(t *testing.T) {
 	f.agent.tick()
 	if b, _ := os.ReadFile(certPath); string(b) != "GOOD-CERT" {
 		t.Fatalf("cert after a failed config write = %q, want the last applied", b)
+	}
+}
+
+// After the first apply, a config update only reloads: if the engine died after
+// the tick's check, the reload must not start it on the new files.
+func TestApply_ConfigUpdateOnlyReloads(t *testing.T) {
+	f := newEngineFixture(t)
+	f.agent.engine = ""
+	f.agent.localConfigHash = ""
+	gw := newEngineGateway(t, "h1", "frontend fe good\n")
+	f.agent.gatewayURL = gw.URL
+	rec := &configRecorder{f: f, certPath: filepath.Join(t.TempDir(), "none.pem")}
+	f.agent.reloadFn = rec.start
+	f.agent.tick()
+
+	gw.serve("h2", "frontend fe next\n", "")
+	f.advance(5 * time.Second)
+	f.agent.tick()
+	if len(rec.mayStart) != 2 || !rec.mayStart[0] || rec.mayStart[1] {
+		t.Fatalf("mayStart per apply = %v, want [true false]", rec.mayStart)
+	}
+}
+
+func TestReloadHAProxy_NeverStartsWhenOnlyAReloadIsAllowed(t *testing.T) {
+	pid := filepath.Join(t.TempDir(), "haproxy.pid") // no engine: no PID file
+	if err := reloadHAProxy("/nonexistent.cfg", pid, false); !errors.Is(err, errEngineNotRunning) {
+		t.Fatalf("reload of a stopped engine = %v, want errEngineNotRunning", err)
+	}
+	if err := reloadNginx("/nonexistent.conf", pid, false); !errors.Is(err, errEngineNotRunning) {
+		t.Fatalf("nginx reload of a stopped engine = %v, want errEngineNotRunning", err)
+	}
+}
+
+// A certificate that exists but cannot be read stops the apply before any file
+// is written, so a rollback can never remove it.
+func TestApply_UnreadableCertAbortsBeforeWriting(t *testing.T) {
+	f := newEngineFixture(t)
+	f.agent.engine = ""
+	f.agent.localConfigHash = ""
+	f.agent.certDir = t.TempDir()
+	good := filepath.Join(f.agent.certDir, "lb-test-a.pem")
+	gw := newEngineGateway(t, "h1", "")
+	gw.serve("h1", "frontend fe good\n", certMember(good, "GOOD-CERT"))
+	f.agent.gatewayURL = gw.URL
+	rec := &configRecorder{f: f, certPath: good}
+	f.agent.reloadFn = rec.start
+	f.agent.tick()
+
+	unreadable := filepath.Join(f.agent.certDir, "lb-test-b.pem")
+	if err := os.Mkdir(unreadable, 0o700); err != nil { // reading it fails, and not as missing
+		t.Fatal(err)
+	}
+	gw.serve("h2", "frontend fe next\n", certMember(good, "NEW-CERT")+certMember(unreadable, "B"))
+	f.advance(5 * time.Second)
+	f.agent.tick()
+	cfg, _ := os.ReadFile(f.agent.configPath)
+	cert, _ := os.ReadFile(good)
+	if string(cfg) != "frontend fe good\n" || string(cert) != "GOOD-CERT" || f.agent.localConfigHash != "h1" {
+		t.Fatalf("config %q, cert %q, hash %q: an unreadable cert must stop the apply before it writes", cfg, cert, f.agent.localConfigHash)
+	}
+	if fi, err := os.Stat(unreadable); err != nil || !fi.IsDir() {
+		t.Fatalf("the unreadable path was changed: %v", err)
 	}
 }

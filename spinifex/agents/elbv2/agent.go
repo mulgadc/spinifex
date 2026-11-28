@@ -4,6 +4,7 @@
 package elbv2
 
 import (
+	"io/fs"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -96,8 +97,8 @@ type Agent struct {
 	firstHeartbeatOK bool
 
 	// For testing: override the reload functions (HAProxy / nginx).
-	reloadFn      func(configPath, pidPath string) error
-	reloadNginxFn func(configPath, pidPath string) error
+	reloadFn      reloadFunc
+	reloadNginxFn reloadFunc
 	// For testing: override the stats query function.
 	statsFn func(socketPath string) ([]ServerStatus, error)
 	// For testing: override the active health prober (nginx/NLB).
@@ -347,7 +348,7 @@ func (a *Agent) superviseEngine() {
 
 	a.noteRestartAttempt(now)
 	slog.Warn("Restarting data-plane engine", "engine", a.engine, "attempt", a.restartAttempts)
-	if err := start(configPath, pidPath); err != nil {
+	if err := start(configPath, pidPath, true); err != nil {
 		slog.Error("Data-plane engine restart failed", "engine", a.engine, "attempt", a.restartAttempts, "err", err)
 		return
 	}
@@ -407,9 +408,15 @@ type configResponse struct {
 	HealthTargets []HealthTarget `xml:"GetLBConfigResult>HealthTargets>member"`
 }
 
+// reloadFunc applies configPath to the engine. With mayStart false it only
+// reloads a running engine and returns errEngineNotRunning instead of starting one.
+type reloadFunc func(configPath, pidPath string, mayStart bool) error
+
+var errEngineNotRunning = errors.New("engine is not running")
+
 // enginePaths returns the data-plane file paths and reload function for the
 // given engine, defaulting to HAProxy when the gateway omits Engine.
-func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string, reload func(string, string) error) {
+func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string, reload reloadFunc) {
 	if engine == EngineNginx {
 		return NginxConfigPath, NginxPIDPath, NginxCertDir, a.reloadNginxFn
 	}
@@ -482,7 +489,10 @@ func (a *Agent) fetchAndApplyConfig() error {
 	// Cert files must land before the config that references them (via
 	// `ssl crt` / `ssl_certificate`), otherwise the engine fails to
 	// start/reload on a missing path.
-	prevCerts := snapshotCertFiles(certDir, resp.CertFiles)
+	prevCerts, err := snapshotCertFiles(certDir, resp.CertFiles)
+	if err != nil {
+		return fmt.Errorf("read current cert files: %w", err)
+	}
 	if err := a.writeCertFiles(certDir, resp.CertFiles); err != nil {
 		restoreCertFiles(prevCerts)
 		return fmt.Errorf("write cert files: %w", err)
@@ -493,7 +503,10 @@ func (a *Agent) fetchAndApplyConfig() error {
 		return fmt.Errorf("write config: %w", err)
 	}
 
-	if err := reload(configPath, pidPath); err != nil {
+	// Only the first apply of an engine may start it; an update reloads, so an
+	// engine that died meanwhile is restarted from the last applied config.
+	mayStart := engine != a.engine || a.appliedConfig == ""
+	if err := reload(configPath, pidPath, mayStart); err != nil {
 		// Put back the config the engine last accepted, so a later restart of
 		// this engine does not start from the one it just refused.
 		if engine == a.engine && a.appliedConfig != "" {
@@ -613,8 +626,9 @@ func (a *Agent) writeCertFiles(certDir string, certs []certFile) error {
 }
 
 // snapshotCertFiles records the current content of each delivered cert path
-// under certDir, nil for a path that does not exist yet.
-func snapshotCertFiles(certDir string, certs []certFile) map[string][]byte {
+// under certDir, nil for a path that does not exist yet. Any other read error
+// fails, so a rollback never removes a certificate it could not read.
+func snapshotCertFiles(certDir string, certs []certFile) (map[string][]byte, error) {
 	prev := make(map[string][]byte, len(certs))
 	for _, c := range certs {
 		clean := filepath.Clean(c.Path)
@@ -622,13 +636,16 @@ func snapshotCertFiles(certDir string, certs []certFile) map[string][]byte {
 			continue // writeCertFiles refuses it before writing anything
 		}
 		b, err := os.ReadFile(clean)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			prev[clean] = nil
 			continue
 		}
+		if err != nil {
+			return nil, err
+		}
 		prev[clean] = b
 	}
-	return prev
+	return prev, nil
 }
 
 // restoreCertFiles puts back what snapshotCertFiles recorded, so the config the
@@ -703,12 +720,14 @@ func WriteConfig(path, content string) error {
 // reloadHAProxy starts or reloads the HAProxy process.
 // If HAProxy is running (PID file exists and process alive), it does a
 // graceful reload with -sf. Otherwise it starts a fresh instance.
-func reloadHAProxy(configPath, pidPath string) error {
+func reloadHAProxy(configPath, pidPath string, mayStart bool) error {
+	oldPID := readPID(pidPath)
+	if oldPID == 0 && !mayStart {
+		return errEngineNotRunning
+	}
 	// Ensure the stats socket directory exists (the config may reference
 	// /tmp/spinifex-haproxy/ which doesn't exist on fresh Alpine VMs).
 	_ = os.MkdirAll("/tmp/spinifex-haproxy", 0o750)
-
-	oldPID := readPID(pidPath)
 
 	var cmd *exec.Cmd
 	if oldPID > 0 {
@@ -727,7 +746,11 @@ func reloadHAProxy(configPath, pidPath string) error {
 
 // reloadNginx validates then starts or reloads nginx for the NLB data plane.
 // `nginx -t` fails closed before any reload (a bad config never replaces a good one).
-func reloadNginx(configPath, pidPath string) error {
+func reloadNginx(configPath, pidPath string, mayStart bool) error {
+	running := readPID(pidPath) > 0
+	if !running && !mayStart {
+		return errEngineNotRunning
+	}
 	// Pre-create runtime dirs; stripped Alpine microvms may not have them.
 	for _, dir := range []string{filepath.Dir(pidPath), "/var/lib/nginx", "/var/lib/nginx/tmp", "/var/log/nginx"} {
 		_ = os.MkdirAll(dir, 0o750)
@@ -739,7 +762,7 @@ func reloadNginx(configPath, pidPath string) error {
 	}
 
 	var cmd *exec.Cmd
-	if readPID(pidPath) > 0 {
+	if running {
 		cmd = exec.Command("nginx", "-s", "reload", "-c", configPath)
 	} else {
 		cmd = exec.Command("nginx", "-c", configPath)

@@ -1598,3 +1598,51 @@ func TestLoadIntentFromKV_AnUnparsableNATRouteDrivesNoSNAT(t *testing.T) {
 		t.Errorf("a NAT route with an unparsable destination produced %d SNAT specs, want 0: %#v", len(intent.NATGWs), intent.NATGWs)
 	}
 }
+
+// A pass that starts from complete intent stops at the first re-read that finds
+// intent partial, so no later stage creates or replaces anything.
+func TestS7_APartialReReadStopsEveryLaterStage(t *testing.T) {
+	t.Parallel()
+	const live = "198.51.100.5"
+	js := startKV(t)
+	natgwFixture(t, live).seed(t, js)
+	r, m := newTestReconciler(t)
+	ctx := t.Context()
+	intent, err := LoadIntentFromKV(ctx, js, "us-east-1a")
+	if err != nil {
+		t.Fatalf("LoadIntentFromKV: %v", err)
+	}
+	if intent.TopologyIncomplete != nil {
+		t.Fatalf("fixture intent is partial: %v", intent.TopologyIncomplete)
+	}
+	r.reloadIntent = func(context.Context) (IntentState, error) {
+		fresh := intent
+		fresh.TopologyIncomplete = errors.New("a record became unreadable mid-pass")
+		return fresh, nil
+	}
+
+	err = r.Reconcile(ctx, intent)
+
+	if !errors.Is(err, ErrPassIncomplete) {
+		t.Errorf("Reconcile = %v, want ErrPassIncomplete", err)
+	}
+	if findNATByExternal(m, "snat", live) != nil {
+		t.Errorf("a stage after the partial re-read still created the NAT gateway snat row")
+	}
+}
+
+// AssociateAddress stores the private address the caller names, so one that does
+// not parse is tenant input: the address matches nothing and reconcile goes on.
+func TestLoadIntentFromKV_AnEIPWithAnUnparsablePrivateAddressDoesNotStopReconcile(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	f := twoVPCFixture(t)
+	f.set(ec2eip.KVBucketEIPs, "acct.eipalloc-b", mustJSON(t, ec2eip.EIPRecord{
+		AllocationId: "eipalloc-b", PublicIp: "203.0.113.21", State: "associated",
+		ENIId: "eni-b", VpcId: "vpc-b", PrivateIp: "10.1.1.999",
+	}))
+	f.seed(t, js)
+	if _, err := partialLoad(t, js); err != nil {
+		t.Errorf("one tenant's EIP with an unparsable private address made intent partial for every tenant: %v", err)
+	}
+}

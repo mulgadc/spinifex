@@ -1422,6 +1422,38 @@ func TestLoadIntentFromKV_ARecordMissingARequiredFieldIsPartial(t *testing.T) {
 		{"NAT gateway with no state", ec2natgw.KVBucketNatGateways, "acct.nat-1", func(t *testing.T) []byte {
 			return mustJSON(t, ec2natgw.NatGatewayRecord{NatGatewayId: "nat-1", VpcId: "vpc-a", SubnetId: "subnet-a", PublicIp: "198.51.100.5"})
 		}},
+		{"subnet with no zone", ec2vpc.KVBucketSubnets, "acct.subnet-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24"})
+		}},
+		{"SG rule with no peer", ec2vpc.KVBucketSecurityGroups, "acct.sg-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2vpc.SecurityGroupRecord{GroupId: "sg-a", VpcId: "vpc-a",
+				IngressRules: []ec2vpc.SGRule{{IpProtocol: "tcp", FromPort: 22, ToPort: 22}}})
+		}},
+		{"SG rule with a bad CIDR", ec2vpc.KVBucketSecurityGroups, "acct.sg-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2vpc.SecurityGroupRecord{GroupId: "sg-a", VpcId: "vpc-a",
+				EgressRules: []ec2vpc.SGRule{{IpProtocol: "-1", CidrIp: "0.0.0.0/99"}}})
+		}},
+		{"SG rule with no protocol", ec2vpc.KVBucketSecurityGroups, "acct.sg-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2vpc.SecurityGroupRecord{GroupId: "sg-a", VpcId: "vpc-a",
+				IngressRules: []ec2vpc.SGRule{{CidrIp: "10.0.0.0/8"}}})
+		}},
+		{"ENI with no subnet", ec2vpc.KVBucketENIs, "acct.eni-a", func(t *testing.T) []byte {
+			return mustJSON(t, eniRecord("eni-a", "", "vpc-a", "10.0.1.10", "02:00:00:00:00:0a", "sg-a", ""))
+		}},
+		{"associated EIP with no ENI", ec2eip.KVBucketEIPs, "acct.eipalloc-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2eip.EIPRecord{AllocationId: "eipalloc-a", State: "associated", PublicIp: "203.0.113.20", PrivateIp: "10.0.1.10", VpcId: "vpc-a"})
+		}},
+		{"associated EIP with a bad MAC", ec2eip.KVBucketEIPs, "acct.eipalloc-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2eip.EIPRecord{AllocationId: "eipalloc-a", State: "associated", PublicIp: "203.0.113.20", PrivateIp: "10.0.1.10", VpcId: "vpc-a",
+				ENIId: "eni-a", MacAddress: "not-a-mac"})
+		}},
+		{"route with no target", ec2routetable.KVBucketRouteTables, "acct.rtb-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2routetable.RouteTableRecord{RouteTableId: "rtb-a", VpcId: "vpc-a", IsMain: true,
+				Routes: []ec2routetable.RouteRecord{{DestinationCidrBlock: "0.0.0.0/0"}}})
+		}},
+		{"available attachment with no subnet", ec2projection.TransitGatewayAttachmentBucket, "000000000001.tgw-attach-0123", func(*testing.T) []byte {
+			return []byte(`{"id":"tgw-attach-0123","account_id":"000000000001","transit_gateway_id":"tgw-0123","vpc_id":"vpc-a","state":"available","link_prefix":"169.254.193.0/30"}`)
+		}},
 		{"route table association with no subnet", ec2routetable.KVBucketRouteTables, "acct.rtb-a", func(t *testing.T) []byte {
 			return mustJSON(t, ec2routetable.RouteTableRecord{RouteTableId: "rtb-a", VpcId: "vpc-a",
 				Associations: []ec2routetable.AssociationRecord{{AssociationId: "rtbassoc-a"}}})
@@ -1437,5 +1469,79 @@ func TestLoadIntentFromKV_ARecordMissingARequiredFieldIsPartial(t *testing.T) {
 				t.Errorf("%s read as complete intent", tc.name)
 			}
 		})
+	}
+}
+
+// peeringFixture is two VPCs with one subnet each, joined by an active
+// connection, each main table routing the other VPC's range over it.
+func peeringFixture(t *testing.T, rec ec2vpcpeering.PeeringRecord) kvFixture {
+	t.Helper()
+	f := kvFixture{}
+	f.set(ec2vpc.KVBucketVPCs, "acct.vpc-a", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", VNI: 100}))
+	f.set(ec2vpc.KVBucketVPCs, "acct.vpc-b", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-b", CidrBlock: "10.1.0.0/16", VNI: 101}))
+	f.set(ec2vpc.KVBucketSubnets, "acct.subnet-a", mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a"}))
+	f.set(ec2vpc.KVBucketSubnets, "acct.subnet-b", mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-b", VpcId: "vpc-b", CidrBlock: "10.1.1.0/24", AvailabilityZone: "us-east-1a"}))
+	f.set(ec2routetable.KVBucketRouteTables, "acct.rtb-a", mustJSON(t, ec2routetable.RouteTableRecord{RouteTableId: "rtb-a", VpcId: "vpc-a", IsMain: true,
+		Routes: []ec2routetable.RouteRecord{{DestinationCidrBlock: "10.1.0.0/16", VpcPeeringConnectionId: rec.ID}}}))
+	f.set(ec2routetable.KVBucketRouteTables, "acct.rtb-b", mustJSON(t, ec2routetable.RouteTableRecord{RouteTableId: "rtb-b", VpcId: "vpc-b", IsMain: true,
+		Routes: []ec2routetable.RouteRecord{{DestinationCidrBlock: "10.0.0.0/16", VpcPeeringConnectionId: rec.ID}}}))
+	f.set(ec2projection.PeeringBucket, "pcx."+rec.ID, mustJSON(t, rec))
+	return f
+}
+
+// A connection whose range or link address no longer parses must not let the
+// pass replace its live reroute with a drop policy.
+func TestS7_PeeringRerouteSurvivesAMalformedConnection(t *testing.T) {
+	t.Parallel()
+	good := peeringRec(testPcx, ec2vpcpeering.StateActive, "vpc-a", "10.0.0.0/16", "vpc-b", "10.1.0.0/16")
+	cases := map[string]func(ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord{
+		"accepter range does not parse": func(r ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord { r.AccepterCIDR = "10.1.0.0/99"; return r },
+		"link prefix does not parse":    func(r ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord { r.LinkPrefix = "not-a-prefix"; return r },
+	}
+	for name, corrupt := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			js := startKV(t)
+			peeringFixture(t, good).seed(t, js)
+			r, m := newTestReconciler(t)
+			(&peeringRecorder{}).wire(r)
+			r.reloadIntent = kvLoader(js)
+			convergeFromKV(t, r, js)
+			if got := peeringRows(m, "vpc-vpc-a", policy.PeeringRerouteRole); got != 1 {
+				t.Fatalf("reroutes after converging = %d, want 1", got)
+			}
+
+			putRaw(t, js, ec2projection.PeeringBucket, "pcx."+testPcx, mustJSON(t, corrupt(good)))
+			intent, err := LoadIntentFromKV(t.Context(), js, "us-east-1a")
+			if err != nil {
+				t.Fatalf("LoadIntentFromKV: %v", err)
+			}
+			err = r.Reconcile(t.Context(), intent)
+
+			if got := peeringRows(m, "vpc-vpc-a", policy.PeeringRerouteRole); got != 1 {
+				t.Errorf("live reroute replaced: %d reroutes, want 1", got)
+			}
+			if got := peeringRows(m, "vpc-vpc-a", policy.PeeringRouteDropRole); got != 0 {
+				t.Errorf("drop policy installed over the live reroute: %d", got)
+			}
+			if !errors.Is(err, ErrPassIncomplete) {
+				t.Errorf("Reconcile = %v, want ErrPassIncomplete", err)
+			}
+		})
+	}
+}
+
+// An available attachment's link prefix is what puts it in the link set. One
+// that no longer parses would drop the attachment and its routes.
+func TestLoadIntentFromKV_AnAvailableAttachmentWithABadLinkPrefixIsPartial(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	twoVPCFixture(t).seed(t, js)
+	putRaw(t, js, ec2projection.TransitGatewayBucket, "000000000001.tgw-0123",
+		[]byte(`{"id":"tgw-0123","account_id":"000000000001","state":"available"}`))
+	putRaw(t, js, ec2projection.TransitGatewayAttachmentBucket, "000000000001.tgw-attach-0123",
+		[]byte(`{"id":"tgw-attach-0123","account_id":"000000000001","transit_gateway_id":"tgw-0123","vpc_id":"vpc-a","subnet_ids":["subnet-a"],"state":"available","link_prefix":"not-a-prefix"}`))
+	if _, err := partialLoad(t, js); err == nil {
+		t.Errorf("an available attachment with a bad link prefix read as complete intent")
 	}
 }

@@ -28,14 +28,14 @@ func usableVPC(r *ec2vpc.VPCRecord) error {
 	return nil
 }
 
+// usableSubnet allows an empty zone: CreateSubnet stores the zone the caller
+// names, and a subnet with none only gets no zone-filtered reroute.
 func usableSubnet(r *ec2vpc.SubnetRecord) error {
 	switch {
 	case r.SubnetId == "" || r.VpcId == "":
 		return errors.New("no subnet or VPC ID")
 	case !validPrefix(r.CidrBlock):
 		return errors.New("CIDR does not parse")
-	case r.AvailabilityZone == "":
-		return errors.New("no zone")
 	}
 	return nil
 }

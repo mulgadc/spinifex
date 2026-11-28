@@ -8,12 +8,13 @@ import (
 // LBAgentHeartbeatInput is sent by the LB agent on each heartbeat tick,
 // including its health report so the daemon can update target health.
 //
-// InstanceID and NICs are optional: an older agent sends neither.
+// InstanceID, NICs and EngineRunning are optional: an older agent sends none.
 type LBAgentHeartbeatInput struct {
-	LBID       *string                `locationName:"LBID" type:"string"`
-	Servers    []*LBAgentServerStatus `locationName:"Servers" type:"list"`
-	InstanceID *string                `locationName:"InstanceID" type:"string"`
-	NICs       []*LBAgentNICStatus    `locationName:"NICs" type:"list"`
+	LBID          *string                `locationName:"LBID" type:"string"`
+	Servers       []*LBAgentServerStatus `locationName:"Servers" type:"list"`
+	InstanceID    *string                `locationName:"InstanceID" type:"string"`
+	NICs          []*LBAgentNICStatus    `locationName:"NICs" type:"list"`
+	EngineRunning *bool                  `locationName:"EngineRunning" type:"boolean"`
 }
 
 // LBAgentNICStatus is the gateway probe result and interface counters of one

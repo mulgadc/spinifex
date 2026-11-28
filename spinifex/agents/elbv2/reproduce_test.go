@@ -48,15 +48,20 @@ func runEngineHelper(addr, pidPath string) {
 // realEngine starts helper processes as the agent's engine, the way haproxy -D
 // starts and leaves a PID file. It reaps each one so a killed engine is gone.
 type realEngine struct {
-	t      *testing.T
-	addr   string
-	exited chan struct{}
-	cmd    *exec.Cmd
+	t        *testing.T
+	addr     string
+	exited   chan struct{}
+	cmd      *exec.Cmd
+	failNext bool
 }
 
 func (e *realEngine) start(_, pidPath string) error {
 	if readPID(pidPath) > 0 {
 		return nil // a live engine reloads in place
+	}
+	if e.failNext {
+		e.failNext = false
+		return fmt.Errorf("engine helper: cannot allocate memory")
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
 	cmd.Env = append(os.Environ(), engineHelperEnv+"="+e.addr, "SPX_LBAGENT_TEST_ENGINE_PID="+pidPath)
@@ -71,7 +76,7 @@ func (e *realEngine) start(_, pidPath string) error {
 	if err != nil || line != "ready\n" {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return fmt.Errorf("engine helper did not start: %q %v", line, err)
+		return fmt.Errorf("engine helper did not start: %q: %w", line, err)
 	}
 	exited := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(exited) }()
@@ -99,10 +104,11 @@ func TestEngineKilledIsRestartedAndServesAgain(t *testing.T) {
 	addr := probe.Addr().String()
 	probe.Close()
 
-	gw := fakeGateway(t, "hash-1", "frontend fe\n  bind "+addr+"\n", "active")
-	defer gw.Close()
+	gw := newEngineGateway(t, "hash-1", "frontend fe\n  bind "+addr+"\n")
 	agent := newTestAgent(t, gw.URL)
 	agent.pidPath = filepath.Join(t.TempDir(), "haproxy.pid")
+	now := time.Date(2026, 11, 28, 9, 49, 0, 0, time.UTC)
+	agent.nowFn = func() time.Time { return now }
 	engine := &realEngine{t: t, addr: addr}
 	agent.reloadFn = engine.start
 
@@ -119,8 +125,23 @@ func TestEngineKilledIsRestartedAndServesAgain(t *testing.T) {
 		t.Fatal("the listener still accepts after the engine was killed")
 	}
 
+	engine.failNext = true // the first restart fails, as under memory pressure
+	now = now.Add(pollInterval)
 	agent.tick()
+	if engine.serves() {
+		t.Fatal("the listener accepts although the restart failed")
+	}
+
+	now = now.Add(pollInterval)
+	agent.tick() // reports the engine down, then restarts it
 	if !engine.serves() {
 		t.Fatal("the listener refuses connections after the engine was killed: lb-agent did not restart it")
+	}
+
+	now = now.Add(pollInterval)
+	agent.tick()
+	want := []string{"|", "false|i-test", "false|i-test", "true|i-test"}
+	if got := gw.heartbeats(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("heartbeats sent EngineRunning|InstanceID %v, want %v", got, want)
 	}
 }

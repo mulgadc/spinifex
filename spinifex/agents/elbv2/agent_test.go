@@ -157,6 +157,7 @@ func newTestAgent(t *testing.T, gwURL string) *Agent {
 	agent.pidPath = filepath.Join(dir, "haproxy.pid")
 	agent.reloadFn = func(_, _ string) error { return nil }
 	agent.statsFn = func(_ string) ([]ServerStatus, error) { return nil, nil }
+	agent.instanceIDFn = func() (string, error) { return "i-test", nil }
 	return agent
 }
 

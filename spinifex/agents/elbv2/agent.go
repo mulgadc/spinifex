@@ -56,6 +56,13 @@ const (
 	// fingerprint of a genuinely network-blackholed agent — failures escalate
 	// to ERROR so the serial-console telemetry still surfaces them.
 	registrationGrace = 60 * time.Second
+
+	// engineRestartBase and engineRestartMax bound the delay between attempts
+	// to start an exited data-plane engine. engineStableAfter is how long it
+	// must stay up after a restart before the delay goes back to zero.
+	engineRestartBase = pollInterval
+	engineRestartMax  = 60 * time.Second
+	engineStableAfter = 2 * time.Minute
 )
 
 // Data-plane engine names (duplicated from domains/elbv2 to avoid an import cycle).
@@ -95,6 +102,19 @@ type Agent struct {
 	statsFn func(socketPath string) ([]ServerStatus, error)
 	// For testing: override the active health prober (nginx/NLB).
 	probeFn func(targets []HealthTarget) []ServerStatus
+
+	// Engine supervision, touched only from the poll goroutine. nowFn and
+	// engineAliveFn are overridable in tests.
+	nowFn           func() time.Time
+	engineAliveFn   func(pidPath string) bool
+	appliedConfig   string // config text of the last successful apply
+	engineDown      bool
+	restartAttempts int
+	restartDelay    time.Duration
+	nextRestart     time.Time
+	lastRestart     time.Time
+	// attemptedThisTick stops a restart in the tick a config apply started it.
+	attemptedThisTick bool
 
 	// Data-path probe: netcfg and sysfs locations, the ARP exchange, the
 	// instance ID lookup and per-NIC miss counters (overridable in tests).
@@ -163,6 +183,8 @@ func New(lbID, gatewayURL, accessKey, secretKey, region string) (*Agent, error) 
 		reloadNginxFn: reloadNginx,
 		statsFn:       queryHAProxyStats,
 		probeFn:       probeHealthTargets,
+		nowFn:         time.Now,
+		engineAliveFn: func(pidPath string) bool { return readPID(pidPath) > 0 },
 		netcfgPath:    netcfgPath,
 		sysNetDir:     sysClassNet,
 		probeWait:     probeWait,
@@ -213,6 +235,12 @@ func (a *Agent) tick() {
 	default:
 	}
 
+	// Supervision runs after the heartbeat and any config apply on every path,
+	// so a gateway outage never stops the engine from being restarted.
+	a.attemptedThisTick = false
+	a.engineExited() // so this heartbeat already reports an engine that exited
+	defer a.superviseEngine()
+
 	// nginx (NLB) has no per-server stats socket — the agent actively probes
 	// the delivered health targets instead of reading HAProxy stats.
 	var servers []ServerStatus
@@ -226,7 +254,7 @@ func (a *Agent) tick() {
 		}
 	}
 
-	resp, err := a.sendHeartbeat(servers, a.dataPathEvidence())
+	resp, err := a.sendHeartbeat(servers, a.dataPathEvidence(a.engine != ""), a.engineState())
 	if err != nil {
 		// Include the dial target so the serial console disambiguates a
 		// transport failure (never reached AWSGW — "send request: dial ...")
@@ -265,12 +293,102 @@ func (a *Agent) tick() {
 	slog.Debug("Heartbeat OK", "status", resp.Status, "configHash", resp.ConfigHash)
 
 	if resp.ConfigHash != "" && resp.ConfigHash != a.localConfigHash {
+		// With the engine down, an apply starts it, so it is a restart attempt
+		// and waits for the same backoff.
+		if a.engineExited() {
+			now := a.nowFn()
+			if now.Before(a.nextRestart) {
+				slog.Info("Config update waits for the engine restart backoff", "remote", resp.ConfigHash)
+				return
+			}
+			a.noteRestartAttempt(now)
+		}
 		slog.Info("Config hash changed", "remote", resp.ConfigHash, "local", a.localConfigHash)
 		if err := a.fetchAndApplyConfig(); err != nil {
 			slog.Error("Config update failed", "err", err)
 			return
 		}
 	}
+}
+
+// engineState is the EngineRunning heartbeat value: empty until a config has
+// started the engine, then "true" or "false".
+func (a *Agent) engineState() string {
+	if a.engine == "" {
+		return ""
+	}
+	return strconv.FormatBool(!a.engineDown)
+}
+
+// superviseEngine starts the data-plane engine again when its process has
+// exited, for example after the guest kernel killed it for memory. Attempts
+// never stop; the delay between them doubles from engineRestartBase to
+// engineRestartMax and resets once the engine stays up for engineStableAfter.
+func (a *Agent) superviseEngine() {
+	if a.engine == "" {
+		return
+	}
+	select {
+	case <-a.stopCh:
+		return
+	default:
+	}
+	configPath, pidPath, _, start := a.enginePaths(a.engine)
+	now := a.nowFn()
+	if a.engineAliveFn(pidPath) {
+		if a.engineDown {
+			slog.Warn("Data-plane engine running again", "engine", a.engine, "attempts", a.restartAttempts)
+			a.engineDown = false
+		}
+		if a.restartAttempts > 0 && now.Sub(a.lastRestart) >= engineStableAfter {
+			a.restartDelay = 0
+			a.restartAttempts = 0
+			a.nextRestart = time.Time{}
+		}
+		return
+	}
+	a.engineExited()
+	if a.attemptedThisTick || now.Before(a.nextRestart) {
+		return
+	}
+
+	a.noteRestartAttempt(now)
+	slog.Warn("Restarting data-plane engine", "engine", a.engine, "attempt", a.restartAttempts)
+	if err := start(configPath, pidPath); err != nil {
+		slog.Error("Data-plane engine restart failed", "engine", a.engine, "attempt", a.restartAttempts, "err", err)
+		return
+	}
+	if a.engineAliveFn(pidPath) {
+		a.engineDown = false
+		slog.Warn("Data-plane engine restarted", "engine", a.engine, "attempt", a.restartAttempts)
+	}
+}
+
+// engineExited reports whether an engine was started and is not alive now, and
+// marks it down, logging that once.
+func (a *Agent) engineExited() bool {
+	if a.engine == "" {
+		return false
+	}
+	if a.engineDown {
+		return true
+	}
+	_, pidPath, _, _ := a.enginePaths(a.engine)
+	if a.engineAliveFn(pidPath) {
+		return false
+	}
+	a.engineDown = true
+	slog.Error("Data-plane engine is not running", "engine", a.engine, "pidPath", pidPath)
+	return true
+}
+
+// noteRestartAttempt counts one start attempt and schedules the next one.
+func (a *Agent) noteRestartAttempt(now time.Time) {
+	a.restartAttempts++
+	a.attemptedThisTick = true
+	a.lastRestart = now
+	a.nextRestart = now.Add(a.restartDelay)
+	a.restartDelay = min(max(2*a.restartDelay, engineRestartBase), engineRestartMax)
 }
 
 // heartbeatResponse is the parsed XML response from LBAgentHeartbeat.
@@ -307,7 +425,7 @@ func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string,
 }
 
 // sendHeartbeat sends a heartbeat with health report to the gateway.
-func (a *Agent) sendHeartbeat(servers []ServerStatus, ev dataPathEvidence) (*heartbeatResponse, error) {
+func (a *Agent) sendHeartbeat(servers []ServerStatus, ev dataPathEvidence, engine string) (*heartbeatResponse, error) {
 	params := url.Values{}
 	params.Set("Action", "LBAgentHeartbeat")
 	params.Set("Version", "2015-12-01")
@@ -320,6 +438,9 @@ func (a *Agent) sendHeartbeat(servers []ServerStatus, ev dataPathEvidence) (*hea
 		params.Set("Servers.member."+idx+".Status", s.Status)
 	}
 	ev.addTo(params)
+	if engine != "" {
+		params.Set("EngineRunning", engine)
+	}
 
 	body, err := a.signedPost(params)
 	if err != nil {
@@ -372,6 +493,13 @@ func (a *Agent) fetchAndApplyConfig() error {
 	}
 
 	if err := reload(configPath, pidPath); err != nil {
+		// Put back the config the engine last accepted, so a later restart of
+		// this engine does not start from the one it just refused.
+		if engine == a.engine && a.appliedConfig != "" {
+			if werr := WriteConfig(configPath, a.appliedConfig); werr != nil {
+				slog.Error("Failed to restore the last applied config", "engine", engine, "err", werr)
+			}
+		}
 		return fmt.Errorf("reload %s: %w", engine, err)
 	}
 
@@ -386,6 +514,7 @@ func (a *Agent) fetchAndApplyConfig() error {
 	}
 
 	a.engine = engine
+	a.appliedConfig = resp.ConfigText
 	a.healthTargets = resp.HealthTargets
 	a.localConfigHash = resp.ConfigHash
 	slog.Info("Config applied", "engine", engine, "hash", resp.ConfigHash, "healthTargets", len(resp.HealthTargets))

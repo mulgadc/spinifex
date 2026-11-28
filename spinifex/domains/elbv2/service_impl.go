@@ -1200,6 +1200,7 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 	}
 
 	s.recordDataPathEvidence(ctx, lb, input)
+	s.recordEngineState(ctx, lb, input)
 
 	// Process health report directly — no JSON round-trip needed.
 	if len(input.Servers) > 0 && !activationLost {
@@ -2001,6 +2002,9 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	}
 	if err := s.store.DeleteLBHealth(ctx, lb.LoadBalancerID); err != nil {
 		slog.WarnContext(ctx, "DeleteLoadBalancer: failed to delete data-path evidence", "lbId", lb.LoadBalancerID, "err", err)
+	}
+	if err := s.store.DeleteLBEngine(ctx, lb.LoadBalancerID); err != nil {
+		slog.WarnContext(ctx, "DeleteLoadBalancer: failed to delete engine state", "lbId", lb.LoadBalancerID, "err", err)
 	}
 
 	// Release the name claim so the name is reusable. Idempotent on a missing
@@ -3638,7 +3642,7 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 	if r.StateReason != "" {
 		lb.State.Reason = aws.String(r.StateReason)
 	}
-	if s.impairedByEvidence(ctx, r) {
+	if s.impairedByEvidence(ctx, r) || s.engineDownForCurrentVM(ctx, r) {
 		lb.State.Code = aws.String(StateActiveImpaired)
 	}
 

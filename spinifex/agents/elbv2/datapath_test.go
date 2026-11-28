@@ -337,7 +337,7 @@ func TestDataPathEvidence_InstanceIDRetriedUntilKnown(t *testing.T) {
 	ticks := func(n int) string {
 		var id string
 		for range n {
-			id = a.dataPathEvidence().InstanceID
+			id = a.dataPathEvidence(false).InstanceID
 		}
 		return id
 	}

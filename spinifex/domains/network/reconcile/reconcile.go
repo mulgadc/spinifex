@@ -296,11 +296,19 @@ type passFailure struct {
 // continued past them still reports itself as incomplete to the drift loop.
 type passResult struct {
 	failures []passFailure
+	// halted is set when a re-read finds intent partial; no later stage runs.
+	halted bool
 }
 
 // fail records that id in class did not converge.
 func (p *passResult) fail(class, id string, err error) {
 	p.failures = append(p.failures, passFailure{class: class, id: id, err: err})
+}
+
+// halt records the failure and stops the pass after the current stage.
+func (p *passResult) halt(class, id string, err error) {
+	p.fail(class, id, err)
+	p.halted = true
 }
 
 // summaryKV renders per-class failure counts as slog key/values, class-sorted so
@@ -408,27 +416,11 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 	)
 
 	res := &passResult{}
-	r.applyVPCs(ctx, intent, actual, res)
-	r.applySubnets(ctx, intent, actual, res)
-	r.applySGs(ctx, intent, actual, pruneTopology, res)
-	r.applyPorts(ctx, intent, actual, pruneTopology, res)
-	r.applyIGWs(ctx, intent, actual, res)
-	r.applyEIPs(ctx, intent, actual, res)
-	r.pruneOrphanEIPs(ctx, intent, res)
-	r.applyNATGWs(ctx, intent, actual, res)
-	r.applyIGWRoutes(ctx, intent, actual, res)
-	r.applyNATGWRoutes(ctx, intent, actual, res)
-	deliver := r.applyPeeringLinks(ctx, intent, actual, res)
-	r.applyPeeringRoutes(ctx, intent, actual, deliver, res)
-	tgwDeliver, tgwPending := r.applyTransitGateways(ctx, intent, actual, res)
-	unsynced := r.applyTGWRoutes(ctx, intent, actual, tgwDeliver, res)
-	r.confirmTGWLinks(ctx, intent, tgwPending, unsynced, res)
-	if pruneTopology {
-		r.prunePeeringOrphans(ctx, intent, res)
-		r.pruneTGWOrphans(ctx, intent, res)
+	r.applyStages(ctx, intent, actual, pruneTopology, res)
+	if res.halted {
+		slog.Error("reconcile: a re-read found intent incomplete; the pass stopped", res.summaryKV()...)
+		return fmt.Errorf("reconcile: stopped mid-pass: %w", ErrPassIncomplete)
 	}
-	r.applyDropGates(ctx, intent, actual, res)
-	r.applyPublicInstanceEgress(ctx, intent, actual, res)
 
 	if len(res.failures) == 0 {
 		slog.Info("reconcile: complete", "converged", true)
@@ -436,4 +428,46 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 	}
 	slog.Warn("reconcile: pass incomplete", res.summaryKV()...)
 	return fmt.Errorf("reconcile: %d resource(s) unconverged: %w", len(res.failures), ErrPassIncomplete)
+}
+
+// applyStages runs the pass in order and stops after any stage whose re-read
+// found intent partial, because each later stage can replace live state.
+func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual ActualState, pruneTopology bool, res *passResult) {
+	var deliver, tgwDeliver, unsynced map[string]bool
+	var tgwPending []string
+	stages := []func(){
+		func() { r.applyVPCs(ctx, intent, actual, res) },
+		func() { r.applySubnets(ctx, intent, actual, res) },
+		func() { r.applySGs(ctx, intent, actual, pruneTopology, res) },
+		func() { r.applyPorts(ctx, intent, actual, pruneTopology, res) },
+		func() { r.applyIGWs(ctx, intent, actual, res) },
+		func() { r.applyEIPs(ctx, intent, actual, res) },
+		func() { r.pruneOrphanEIPs(ctx, intent, res) },
+		func() { r.applyNATGWs(ctx, intent, actual, res) },
+		func() { r.applyIGWRoutes(ctx, intent, actual, res) },
+		func() { r.applyNATGWRoutes(ctx, intent, actual, res) },
+		func() { deliver = r.applyPeeringLinks(ctx, intent, actual, res) },
+		func() { r.applyPeeringRoutes(ctx, intent, actual, deliver, res) },
+		func() { tgwDeliver, tgwPending = r.applyTransitGateways(ctx, intent, actual, res) },
+		func() { unsynced = r.applyTGWRoutes(ctx, intent, actual, tgwDeliver, res) },
+		func() { r.confirmTGWLinks(ctx, intent, tgwPending, unsynced, res) },
+		func() {
+			if pruneTopology {
+				r.prunePeeringOrphans(ctx, intent, res)
+			}
+		},
+		func() {
+			if pruneTopology {
+				r.pruneTGWOrphans(ctx, intent, res)
+			}
+		},
+		func() { r.applyDropGates(ctx, intent, actual, res) },
+		func() { r.applyPublicInstanceEgress(ctx, intent, actual, res) },
+	}
+	for _, stage := range stages {
+		stage()
+		if res.halted {
+			return
+		}
+	}
 }

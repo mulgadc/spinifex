@@ -305,7 +305,7 @@ func (r *reconciler) applySGs(ctx context.Context, intent IntentState, actual Ac
 	// The pass gate saw complete intent, but this later read may not be.
 	if err := fresh.TopologyIncomplete; err != nil {
 		slog.Error("reconcile/apply: refusing orphan port group sweep against partial intent", "err", err)
-		res.fail(classSG, "orphan-prune", err)
+		res.halt(classSG, "orphan-prune", err)
 		return
 	}
 
@@ -483,7 +483,7 @@ func (r *reconciler) pruneOrphanPorts(ctx context.Context, intent IntentState, r
 	}
 	if err := fresh.TopologyIncomplete; err != nil {
 		slog.Error("reconcile/apply: refusing orphan ENI port sweep against partial intent", "err", err)
-		res.fail(classPort, "orphan-prune", err)
+		res.halt(classPort, "orphan-prune", err)
 		return
 	}
 	// Local OVS is the one liveness signal that does not come through the KV read
@@ -1016,7 +1016,7 @@ func (r *reconciler) pruneOrphanEIPs(ctx context.Context, intent IntentState, re
 	// The NAT sweep also removes host bindings, so this guards both.
 	if err := fresh.TopologyIncomplete; err != nil {
 		slog.Error("reconcile/apply: refusing orphan EIP sweep against partial intent", "err", err)
-		res.fail(classEIP, "orphan-prune", err)
+		res.halt(classEIP, "orphan-prune", err)
 		return
 	}
 	r.addLive(live, fresh)

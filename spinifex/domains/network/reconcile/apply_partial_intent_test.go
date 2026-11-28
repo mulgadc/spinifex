@@ -1285,6 +1285,21 @@ func TestLoadIntentFromKV_AnUnparsableRouteDoesNotStopReconcile(t *testing.T) {
 	}
 }
 
+// CreateSubnet stores the zone the caller names, an empty one included, so a
+// subnet with no zone is tenant input and must not stop reconcile for others.
+func TestLoadIntentFromKV_ASubnetWithNoZoneDoesNotStopReconcile(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	f := twoVPCFixture(t)
+	f.set(ec2vpc.KVBucketSubnets, "acct.subnet-b", mustJSON(t, ec2vpc.SubnetRecord{
+		SubnetId: "subnet-b", VpcId: "vpc-b", CidrBlock: "10.1.1.0/24",
+	}))
+	f.seed(t, js)
+	if _, err := partialLoad(t, js); err != nil {
+		t.Errorf("one tenant's subnet with no zone made intent partial for every tenant: %v", err)
+	}
+}
+
 // failingScanOVN fails every listing, so a pass that reads OVN at all fails
 // with a scan error instead of the incomplete-intent one.
 type failingScanOVN struct {
@@ -1421,9 +1436,6 @@ func TestLoadIntentFromKV_ARecordMissingARequiredFieldIsPartial(t *testing.T) {
 		}},
 		{"NAT gateway with no state", ec2natgw.KVBucketNatGateways, "acct.nat-1", func(t *testing.T) []byte {
 			return mustJSON(t, ec2natgw.NatGatewayRecord{NatGatewayId: "nat-1", VpcId: "vpc-a", SubnetId: "subnet-a", PublicIp: "198.51.100.5"})
-		}},
-		{"subnet with no zone", ec2vpc.KVBucketSubnets, "acct.subnet-a", func(t *testing.T) []byte {
-			return mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24"})
 		}},
 		{"SG rule with no peer", ec2vpc.KVBucketSecurityGroups, "acct.sg-a", func(t *testing.T) []byte {
 			return mustJSON(t, ec2vpc.SecurityGroupRecord{GroupId: "sg-a", VpcId: "vpc-a",

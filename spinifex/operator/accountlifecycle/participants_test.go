@@ -33,6 +33,8 @@ type fakeParticipant struct {
 	inventories int
 	commandErr  error
 	mutate      func(*accountlifecyclev1.InventoryReply)
+	reply       func(pass int, r *accountlifecyclev1.TerminateReply)
+	deadlines   []time.Time
 	order       *[]string
 }
 
@@ -53,19 +55,26 @@ func (f *fakeParticipant) Inventory(_ context.Context, req accountlifecyclev1.In
 	return reply, nil
 }
 
-func (f *fakeParticipant) Terminate(_ context.Context, req accountlifecyclev1.TerminateRequest) (*accountlifecyclev1.TerminateReply, error) {
+func (f *fakeParticipant) Terminate(ctx context.Context, req accountlifecyclev1.TerminateRequest) (*accountlifecyclev1.TerminateReply, error) {
 	f.commands++
+	if d, ok := ctx.Deadline(); ok {
+		f.deadlines = append(f.deadlines, d)
+	}
 	if f.order != nil {
 		*f.order = append(*f.order, "participant")
 	}
 	if f.commandErr != nil {
 		return nil, f.commandErr
 	}
-	return &accountlifecyclev1.TerminateReply{
+	reply := &accountlifecyclev1.TerminateReply{
 		AccountID: req.AccountID, Participant: migrationv1.ParticipantName,
 		DeclarationVersion: migrationv1.DeclarationVersion, ContractVersion: accountlifecyclev1.ContractVersion,
 		Classes: classes(accountlifecyclev1.StatusPresent),
-	}, nil
+	}
+	if f.reply != nil {
+		f.reply(f.commands, reply)
+	}
+	return reply, nil
 }
 
 // fakeTime is the engine clock; each wait advances it instead of sleeping.
@@ -137,6 +146,72 @@ func TestS7_BlockedParticipantKeepsTheAccount(t *testing.T) {
 	assert.Zero(t, reaper.deletesAttempted, "no legacy stage runs after a blocked participant")
 	assert.False(t, clock.now.Before(start.Add(migrationv1.DrainBudget)), "the budget is spent before blocking")
 	assert.Equal(t, "drain-budget-exhausted", result.Participants[0].Reason)
+}
+
+// Verifies: ADR-0003:S7. A command reply that reports an incomplete class or
+// a blocked item is never clean, even when the inventory then reads clean, so
+// a failed cleanup keeps the account TERMINATING until a later pass succeeds.
+func TestS7_IncompleteOrBlockedCommandReplyIsNeverClean(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mark   func(r *accountlifecyclev1.TerminateReply)
+		reason string
+	}{
+		"incomplete class": {func(r *accountlifecyclev1.TerminateReply) {
+			r.Classes[1].Status, r.Classes[1].Reasons = accountlifecyclev1.StatusIncomplete, []string{accountlifecyclev1.ReasonStoreError}
+		}, "command-incomplete"},
+		"blocked item": {func(r *accountlifecyclev1.TerminateReply) {
+			r.Blocked = []accountlifecyclev1.BlockedItem{{Class: "copy-task", Reason: accountlifecyclev1.ReasonOwnerNotStopped, Count: 1}}
+		}, "command-blocked"},
+	} {
+		t.Run(name+" until the budget ends", func(t *testing.T) {
+			accounts := newFakeAccounts()
+			p := &fakeParticipant{cleanAfter: 1, reply: func(_ int, r *accountlifecyclev1.TerminateReply) { tc.mark(r) }}
+			reaper := &fakeReaper{kind: "vpc", stage: StageNetwork, resources: []Resource{{Kind: "vpc", ID: "vpc-1"}}}
+			e, _ := participantEngine(t, accounts, p, reaper)
+
+			result, err := e.Teardown(t.Context(), request())
+			require.ErrorIs(t, err, ErrParticipantBlocked)
+			assert.False(t, accounts.deleted)
+			assert.Zero(t, reaper.deletesAttempted, "no legacy stage runs")
+			assert.Equal(t, []string{AccountStatusTerminating}, accounts.statuses)
+			assert.Equal(t, tc.reason, result.Participants[0].Reason)
+			assert.Greater(t, p.commands, 1, "the command is repeated within the budget")
+		})
+		t.Run(name+" then clean", func(t *testing.T) {
+			accounts := newFakeAccounts()
+			p := &fakeParticipant{cleanAfter: 1, reply: func(pass int, r *accountlifecyclev1.TerminateReply) {
+				if pass < 3 {
+					tc.mark(r)
+				}
+			}}
+			e, _ := participantEngine(t, accounts, p)
+
+			result, err := e.Teardown(t.Context(), request())
+			require.NoError(t, err)
+			assert.True(t, accounts.deleted)
+			assert.Equal(t, 3, result.Participants[0].Passes)
+		})
+	}
+}
+
+// The phase never runs past the drain budget: the last wait is cut to what
+// remains, and every call carries a deadline no later than the budget.
+func TestParticipantPassesAndWaitsStayInsideTheBudget(t *testing.T) {
+	accounts := newFakeAccounts()
+	p := &fakeParticipant{}
+	e, clock := participantEngine(t, accounts, p)
+	e.Timeouts.DrainPoll = 50 * time.Second
+	start := clock.now
+	realStart := time.Now()
+
+	_, err := e.Teardown(t.Context(), request())
+	require.ErrorIs(t, err, ErrParticipantBlocked)
+	assert.Equal(t, start.Add(migrationv1.DrainBudget), clock.now, "waits of 50s, 50s and 20s end on the budget")
+	assert.Equal(t, 3, p.commands)
+	require.Len(t, p.deadlines, 3)
+	for _, d := range p.deadlines {
+		assert.False(t, d.After(realStart.Add(migrationv1.DrainBudget).Add(time.Second)), "a pass deadline is inside the budget")
+	}
 }
 
 func TestParticipantWithoutResponderBlocks(t *testing.T) {

@@ -167,30 +167,40 @@ func allClean(classes []accountlifecyclev1.ClassReport) bool {
 	return len(classes) > 0
 }
 
+// commandNotClean names why a command reply forbids a clean pass: a class it
+// could not read completely, or an item it reports blocked.
+func commandNotClean(reply *accountlifecyclev1.TerminateReply) string {
+	for _, c := range reply.Classes {
+		if c.Status == accountlifecyclev1.StatusIncomplete {
+			return "command-incomplete"
+		}
+	}
+	if len(reply.Blocked) > 0 {
+		return "command-blocked"
+	}
+	return ""
+}
+
 // runParticipant repeats the command and the inventory until every class is
-// clean or the participant's drain budget ends.
+// clean or the participant's drain budget ends. Each pass and each wait is
+// bounded by what remains of the budget.
 func (e *Engine) runParticipant(ctx context.Context, p Participant, req Request) ParticipantResult {
 	deadline := e.clock()().Add(p.Declaration.DrainBudget)
 	var res ParticipantResult
 	for pass := 1; ; pass++ {
-		res = ParticipantResult{Participant: p.Declaration.Name, Passes: pass}
-		reply, err := p.Client.Terminate(ctx, accountlifecyclev1.TerminateRequest{AccountID: req.AccountID})
-		switch {
-		case err != nil:
-			res.Reason = "command-unanswered"
-		default:
-			if reason := participantReplyError(p.Declaration, req.AccountID, reply.AccountID, reply.Participant,
-				reply.DeclarationVersion, reply.ContractVersion, reply.Classes); reason != "" {
-				res.Reason = reason
-				break
-			}
-			res.Blocked = reply.Blocked
-			read := readParticipant(ctx, p, req.AccountID)
-			read.Passes, read.Blocked = pass, reply.Blocked
-			res = read
-		}
+		passCtx, cancel := context.WithTimeout(ctx, deadline.Sub(e.clock()()))
+		res = e.participantPass(passCtx, p, req.AccountID)
+		cancel()
+		res.Passes = pass
 		if res.Clean {
 			return res
+		}
+		remaining := deadline.Sub(e.clock()())
+		if remaining > 0 {
+			if err := e.waitFn()(ctx, min(e.drainPoll(), remaining)); err != nil {
+				res.Reason = "cancelled"
+				return res
+			}
 		}
 		if !e.clock()().Before(deadline) {
 			if res.Reason == "" {
@@ -198,11 +208,31 @@ func (e *Engine) runParticipant(ctx context.Context, p Participant, req Request)
 			}
 			return res
 		}
-		if err := e.waitFn()(ctx, e.drainPoll()); err != nil {
-			res.Reason = "cancelled"
-			return res
-		}
 	}
+}
+
+// participantPass sends the command once and then reads the inventory. A
+// command reply with an incomplete class or a blocked item is never clean,
+// whatever the inventory then reads.
+func (e *Engine) participantPass(ctx context.Context, p Participant, accountID string) ParticipantResult {
+	res := ParticipantResult{Participant: p.Declaration.Name}
+	reply, err := p.Client.Terminate(ctx, accountlifecyclev1.TerminateRequest{AccountID: accountID})
+	if err != nil {
+		res.Reason = "command-unanswered"
+		return res
+	}
+	if reason := participantReplyError(p.Declaration, accountID, reply.AccountID, reply.Participant,
+		reply.DeclarationVersion, reply.ContractVersion, reply.Classes); reason != "" {
+		res.Reason = reason
+		return res
+	}
+	read := readParticipant(ctx, p, accountID)
+	read.Blocked = reply.Blocked
+	if reason := commandNotClean(reply); reason != "" {
+		read.Clean, read.Reason = false, reason
+		read.Classes = reply.Classes
+	}
+	return read
 }
 
 // runParticipants is the participant phase: each participant in order, and a

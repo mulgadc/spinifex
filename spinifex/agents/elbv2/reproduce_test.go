@@ -133,14 +133,14 @@ func TestEngineKilledIsRestartedAndServesAgain(t *testing.T) {
 	}
 
 	now = now.Add(pollInterval)
-	agent.tick() // reports the engine down, then restarts it
+	agent.tick() // restarts the engine before the heartbeat
 	if !engine.serves() {
 		t.Fatal("the listener refuses connections after the engine was killed: lb-agent did not restart it")
 	}
 
 	now = now.Add(pollInterval)
 	agent.tick()
-	want := []string{"|", "false|i-test", "false|i-test", "true|i-test"}
+	want := []string{"|", "false|i-test", "true|i-test", "true|i-test"}
 	if got := gw.heartbeats(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("heartbeats sent EngineRunning|InstanceID %v, want %v", got, want)
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -45,7 +46,6 @@ func (f *engineFixture) advance(d time.Duration) { f.now = f.now.Add(d) }
 
 // supervise runs the supervision step as a new tick does.
 func (f *engineFixture) supervise() {
-	f.agent.attemptedThisTick = false
 	f.agent.superviseEngine()
 }
 
@@ -159,10 +159,12 @@ func TestSuperviseEngine_NginxUsesItsOwnPaths(t *testing.T) {
 type engineGateway struct {
 	*httptest.Server
 
-	mu    sync.Mutex
-	beats []string
-	hash  string
-	text  string
+	mu     sync.Mutex
+	beats  []string
+	hash   string
+	text   string
+	certs  string // GetLBConfig CertFiles members
+	onBeat func()
 }
 
 func newEngineGateway(t *testing.T, hash, text string) *engineGateway {
@@ -174,20 +176,23 @@ func newEngineGateway(t *testing.T, hash, text string) *engineGateway {
 		defer g.mu.Unlock()
 		switch r.FormValue("Action") {
 		case "LBAgentHeartbeat":
+			if g.onBeat != nil {
+				g.onBeat()
+			}
 			g.beats = append(g.beats, r.FormValue("EngineRunning")+"|"+r.FormValue("InstanceID"))
 			fmt.Fprintf(w, `<LBAgentHeartbeatResponse><LBAgentHeartbeatResult><Status>active</Status><ConfigHash>%s</ConfigHash></LBAgentHeartbeatResult></LBAgentHeartbeatResponse>`, g.hash)
 		case "GetLBConfig":
-			fmt.Fprintf(w, `<GetLBConfigResponse><GetLBConfigResult><ConfigText>%s</ConfigText><ConfigHash>%s</ConfigHash></GetLBConfigResult></GetLBConfigResponse>`, g.text, g.hash)
+			fmt.Fprintf(w, `<GetLBConfigResponse><GetLBConfigResult><ConfigText>%s</ConfigText><ConfigHash>%s</ConfigHash><CertFiles>%s</CertFiles></GetLBConfigResult></GetLBConfigResponse>`, g.text, g.hash, g.certs)
 		}
 	}))
 	t.Cleanup(g.Close)
 	return g
 }
 
-func (g *engineGateway) serve(hash, text string) {
+func (g *engineGateway) serve(hash, text, certs string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.hash, g.text = hash, text
+	g.hash, g.text, g.certs = hash, text, certs
 }
 
 func (g *engineGateway) heartbeats() []string {
@@ -207,16 +212,34 @@ func TestTick_HeartbeatReportsEngineState(t *testing.T) {
 
 	f.alive = false
 	f.startOK = false
-	f.agent.tick() // reports down; the restart after the heartbeat fails
+	f.agent.tick() // the restart fails, so the heartbeat reports down
 	f.startOK = true
 	f.advance(5 * time.Second)
-	f.agent.tick() // reports down; the restart after the heartbeat succeeds
+	f.agent.tick() // the restart succeeds before the heartbeat
 	f.advance(5 * time.Second)
 	f.agent.tick()
 
-	want := []string{"|", "false|i-test", "false|i-test", "true|i-test"}
+	want := []string{"|", "false|i-test", "true|i-test", "true|i-test"}
 	if got := gw.heartbeats(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("heartbeats sent EngineRunning|InstanceID %v, want %v", got, want)
+	}
+}
+
+func TestTick_RestartComesBeforeProbesAndTheGateway(t *testing.T) {
+	gw := newEngineGateway(t, "h1", "")
+	f := newEngineFixture(t)
+	f.agent.gatewayURL = gw.URL
+	f.agent.engine = EngineNginx
+	nginxStarts := 0
+	f.agent.reloadNginxFn = func(_, _ string) error { nginxStarts++; f.alive = true; return nil }
+	startsAtProbe, startsAtBeat := -1, -1
+	f.agent.probeFn = func([]HealthTarget) []ServerStatus { startsAtProbe = nginxStarts; return nil }
+	gw.onBeat = func() { startsAtBeat = nginxStarts }
+
+	f.alive = false
+	f.agent.tick()
+	if startsAtProbe != 1 || startsAtBeat != 1 {
+		t.Fatalf("starts seen by the target probe %d and the heartbeat %d, want 1 and 1", startsAtProbe, startsAtBeat)
 	}
 }
 
@@ -234,62 +257,86 @@ func TestTick_SupervisesWhenTheGatewayIsDown(t *testing.T) {
 	}
 }
 
+// configRecorder is a start function that records the config and cert it
+// started with and refuses any config that contains "bad".
+type configRecorder struct {
+	f        *engineFixture
+	certPath string
+	started  []string
+}
+
+func (c *configRecorder) start(configPath, _ string) error {
+	b, err := os.ReadFile(configPath)
+	if err != nil {
+		return err
+	}
+	cert, _ := os.ReadFile(c.certPath)
+	c.started = append(c.started, string(b)+"+"+string(cert))
+	if strings.Contains(string(b), "bad") {
+		return errors.New("haproxy: config error")
+	}
+	c.f.alive = true
+	return nil
+}
+
+func certMember(path, pem string) string {
+	return "<member><Path>" + path + "</Path><PEM>" + pem + "</PEM></member>"
+}
+
+// The gateway keeps offering the refused config while the engine dies.
 func TestApply_RejectedConfigThenEngineDeathRestartsTheLastApplied(t *testing.T) {
-	good := "frontend fe\n  bind :80\n"
-	gw := newEngineGateway(t, "h1", good)
 	f := newEngineFixture(t)
 	f.agent.engine = ""
 	f.agent.localConfigHash = ""
+	f.agent.certDir = t.TempDir()
+	certPath := filepath.Join(f.agent.certDir, "lb-test-lst.pem")
+	good, goodCert := "frontend fe good\n", "GOOD-CERT"
+	gw := newEngineGateway(t, "h1", good)
+	gw.serve("h1", good, certMember(certPath, goodCert))
 	f.agent.gatewayURL = gw.URL
-	var started []string
-	f.agent.reloadFn = func(configPath, _ string) error {
-		b, err := os.ReadFile(configPath)
-		if err != nil {
-			return err
-		}
-		started = append(started, string(b))
-		if strings.Contains(string(b), "bad") {
-			return errors.New("haproxy: config error")
-		}
-		f.alive = true
-		return nil
-	}
+	rec := &configRecorder{f: f, certPath: certPath}
+	f.agent.reloadFn = rec.start
 
-	f.agent.tick() // applies the good config
-	gw.serve("h2", "bad config\n")
+	f.agent.tick() // applies the good config and cert
+	gw.serve("h2", "bad config\n", certMember(certPath, "NEW-CERT"))
 	f.advance(5 * time.Second)
 	f.agent.tick() // the engine refuses the update and keeps serving the good one
-	if b, _ := os.ReadFile(f.agent.configPath); string(b) != "frontend fe\n  bind :80\n" {
+	if b, _ := os.ReadFile(f.agent.configPath); string(b) != good {
 		t.Fatalf("config on disk after a refused update = %q, want the last applied", b)
 	}
-
-	gw.serve("h1", good) // the gateway no longer offers the bad config
-	f.alive = false      // the guest kernel kills the engine
-	f.advance(5 * time.Second)
-	f.agent.tick()
-	if f.agent.engineDown {
-		t.Fatalf("engine still down; start attempts saw %q", started)
+	if b, _ := os.ReadFile(certPath); string(b) != goodCert {
+		t.Fatalf("cert on disk after a refused update = %q, want the last applied", b)
 	}
-	if last := started[len(started)-1]; strings.Contains(last, "bad") {
-		t.Fatalf("restart used the refused config %q", last)
+
+	f.alive = false // the guest kernel kills the engine
+	for range 3 {
+		f.advance(5 * time.Second)
+		f.agent.tick()
+		if f.agent.engineDown {
+			t.Fatalf("engine still down; start attempts saw %q", rec.started)
+		}
+	}
+	restart := rec.started[2]
+	if restart != good+"+"+goodCert {
+		t.Fatalf("restart started with %q, want the last applied config and cert", restart)
 	}
 }
 
-func TestApply_WaitsForTheRestartBackoffWhileTheEngineIsDown(t *testing.T) {
+func TestApply_NoConfigApplyWhileTheEngineIsDown(t *testing.T) {
 	gw := newEngineGateway(t, "h1", "")
 	f := newEngineFixture(t)
 	f.agent.gatewayURL = gw.URL
 	f.startOK = false
 	f.alive = false
 
-	// Each tick has a new config, so an apply is due whenever the backoff allows.
+	// Each tick offers a new config; only restarts on the backoff start the engine.
 	var attempts []int
 	for sec, n := 0, 0; sec <= 60; sec, n = sec+5, n+1 {
-		gw.serve(fmt.Sprintf("h%d", n+2), "frontend fe\n")
+		gw.serve(fmt.Sprintf("h%d", n+2), "frontend fe\n", "")
 		before := f.starts
 		f.agent.tick()
 		if f.starts > before+1 {
-			t.Fatalf("at %ds a config apply and a restart both started the engine", sec)
+			t.Fatalf("at %ds the engine was started more than once", sec)
 		}
 		if f.starts > before {
 			attempts = append(attempts, sec)
@@ -299,5 +346,8 @@ func TestApply_WaitsForTheRestartBackoffWhileTheEngineIsDown(t *testing.T) {
 	want := []int{0, 5, 10, 20, 40}
 	if fmt.Sprint(attempts) != fmt.Sprint(want) {
 		t.Fatalf("start attempts at %v s, want %v s", attempts, want)
+	}
+	if f.agent.localConfigHash != "h1" {
+		t.Fatalf("localConfigHash = %q, a config was applied while the engine was down", f.agent.localConfigHash)
 	}
 }

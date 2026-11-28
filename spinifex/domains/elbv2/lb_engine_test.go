@@ -98,6 +98,24 @@ func TestLBEngine_OnlyTheCurrentVMCounts(t *testing.T) {
 	assert.Equal(t, healthInst, rec.InstanceID)
 }
 
+func TestLBEngine_StaleHeartbeatFromTheOldVMKeepsTheNewVMsState(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	lb := seedHealthLB(t, svc)
+	stale := *lb // what an old-VM heartbeat read before the relaunch
+	stale.InstanceID = "i-oldvm"
+
+	engineBeat(t, svc, healthInst, aws.Bool(false)) // the current VM reports down
+	svc.recordEngineState(context.Background(), &stale, &LBAgentHeartbeatInput{
+		LBID: aws.String(healthLBID), InstanceID: aws.String("i-oldvm"), EngineRunning: aws.Bool(false),
+	})
+
+	rec, err := svc.store.GetLBEngine(context.Background(), healthLBID)
+	require.NoError(t, err)
+	assert.Equal(t, healthInst, rec.InstanceID, "the stale heartbeat must not take the record")
+	assert.Equal(t, StateActiveImpaired, describeCode(t, svc, lb))
+}
+
 func TestLBEngine_WritesOnlyOnChange(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)

@@ -2084,7 +2084,7 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	result := make([]*elbv2.LoadBalancer, 0)
+	matched := make([]*LoadBalancerRecord, 0)
 	for _, lb := range allLBs {
 		if lb.AccountID != accountID {
 			continue
@@ -2095,13 +2095,13 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		if len(nameFilter) > 0 && !nameFilter[lb.Name] {
 			continue
 		}
-		result = append(result, s.lbRecordToSDK(ctx, lb))
+		matched = append(matched, lb)
 	}
 
 	// AWS fails the whole call when any requested ARN or name is unknown.
 	if len(arnFilter) > 0 {
-		for _, lb := range result {
-			delete(arnFilter, aws.StringValue(lb.LoadBalancerArn))
+		for _, lb := range matched {
+			delete(arnFilter, lb.LoadBalancerArn)
 		}
 		if len(arnFilter) > 0 {
 			return nil, awserrors.Errorf(awserrors.ErrorELBv2LoadBalancerNotFound,
@@ -2109,8 +2109,8 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 	if len(nameFilter) > 0 {
-		for _, lb := range result {
-			delete(nameFilter, aws.StringValue(lb.LoadBalancerName))
+		for _, lb := range matched {
+			delete(nameFilter, lb.Name)
 		}
 		var missing []string
 		for _, name := range aws.StringValueSlice(input.Names) {
@@ -2125,12 +2125,17 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.LoadBalancer) int {
-		return strings.Compare(aws.StringValue(a.LoadBalancerName), aws.StringValue(b.LoadBalancerName))
+	// Project only the page: the projection reads health keys for each LB.
+	slices.SortFunc(matched, func(a, b *LoadBalancerRecord) int {
+		return strings.Compare(a.Name, b.Name)
 	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	pageRecs, nextMarker, err := pageResults(matched, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
+	}
+	page := make([]*elbv2.LoadBalancer, 0, len(pageRecs))
+	for _, lb := range pageRecs {
+		page = append(page, s.lbRecordToSDK(ctx, lb))
 	}
 
 	return &elbv2.DescribeLoadBalancersOutput{

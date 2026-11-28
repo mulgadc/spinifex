@@ -90,6 +90,18 @@ func (s *ELBv2ServiceImpl) recordEngineState(ctx context.Context, lb *LoadBalanc
 		if !changed {
 			return false, nil
 		}
+		// A record of another VM may be the replacement's: a heartbeat that
+		// read the LB before a relaunch must not overwrite it.
+		if cur.InstanceID != "" && cur.InstanceID != lb.InstanceID {
+			fresh, err := s.store.GetLoadBalancer(ctx, lb.LoadBalancerID)
+			if err != nil {
+				return false, err
+			}
+			if fresh == nil || fresh.InstanceID != lb.InstanceID {
+				changed = false
+				return false, nil
+			}
+		}
 		cur.InstanceID = lb.InstanceID
 		cur.DownSince = time.Time{}
 		if down {

@@ -113,8 +113,6 @@ type Agent struct {
 	restartDelay    time.Duration
 	nextRestart     time.Time
 	lastRestart     time.Time
-	// attemptedThisTick stops a restart in the tick a config apply started it.
-	attemptedThisTick bool
 
 	// Data-path probe: netcfg and sysfs locations, the ARP exchange, the
 	// instance ID lookup and per-NIC miss counters (overridable in tests).
@@ -237,9 +235,8 @@ func (a *Agent) tick() {
 
 	// Supervision runs after the heartbeat and any config apply on every path,
 	// so a gateway outage never stops the engine from being restarted.
-	a.attemptedThisTick = false
-	a.engineExited() // so this heartbeat already reports an engine that exited
-	defer a.superviseEngine()
+	// Before probes and the gateway call, so neither delays a due restart.
+	a.superviseEngine()
 
 	// nginx (NLB) has no per-server stats socket — the agent actively probes
 	// the delivered health targets instead of reading HAProxy stats.
@@ -293,15 +290,11 @@ func (a *Agent) tick() {
 	slog.Debug("Heartbeat OK", "status", resp.Status, "configHash", resp.ConfigHash)
 
 	if resp.ConfigHash != "" && resp.ConfigHash != a.localConfigHash {
-		// With the engine down, an apply starts it, so it is a restart attempt
-		// and waits for the same backoff.
-		if a.engineExited() {
-			now := a.nowFn()
-			if now.Before(a.nextRestart) {
-				slog.Info("Config update waits for the engine restart backoff", "remote", resp.ConfigHash)
-				return
-			}
-			a.noteRestartAttempt(now)
+		// A down engine is restarted from the last applied config first; a new
+		// config is applied only to a running engine.
+		if a.engineDown {
+			slog.Info("Config update waits for the engine to run", "remote", resp.ConfigHash)
+			return
 		}
 		slog.Info("Config hash changed", "remote", resp.ConfigHash, "local", a.localConfigHash)
 		if err := a.fetchAndApplyConfig(); err != nil {
@@ -348,7 +341,7 @@ func (a *Agent) superviseEngine() {
 		return
 	}
 	a.engineExited()
-	if a.attemptedThisTick || now.Before(a.nextRestart) {
+	if now.Before(a.nextRestart) {
 		return
 	}
 
@@ -385,7 +378,6 @@ func (a *Agent) engineExited() bool {
 // noteRestartAttempt counts one start attempt and schedules the next one.
 func (a *Agent) noteRestartAttempt(now time.Time) {
 	a.restartAttempts++
-	a.attemptedThisTick = true
 	a.lastRestart = now
 	a.nextRestart = now.Add(a.restartDelay)
 	a.restartDelay = min(max(2*a.restartDelay, engineRestartBase), engineRestartMax)
@@ -484,7 +476,9 @@ func (a *Agent) fetchAndApplyConfig() error {
 	// Cert files must land before the config that references them (via
 	// `ssl crt` / `ssl_certificate`), otherwise the engine fails to
 	// start/reload on a missing path.
+	prevCerts := snapshotCertFiles(certDir, resp.CertFiles)
 	if err := a.writeCertFiles(certDir, resp.CertFiles); err != nil {
+		restoreCertFiles(prevCerts)
 		return fmt.Errorf("write cert files: %w", err)
 	}
 
@@ -496,6 +490,7 @@ func (a *Agent) fetchAndApplyConfig() error {
 		// Put back the config the engine last accepted, so a later restart of
 		// this engine does not start from the one it just refused.
 		if engine == a.engine && a.appliedConfig != "" {
+			restoreCertFiles(prevCerts)
 			if werr := WriteConfig(configPath, a.appliedConfig); werr != nil {
 				slog.Error("Failed to restore the last applied config", "engine", engine, "err", werr)
 			}
@@ -608,6 +603,44 @@ func (a *Agent) writeCertFiles(certDir string, certs []certFile) error {
 		slog.Info("Wrote TLS cert", "path", clean, "bytes", len(c.PEM))
 	}
 	return nil
+}
+
+// snapshotCertFiles records the current content of each delivered cert path
+// under certDir, nil for a path that does not exist yet.
+func snapshotCertFiles(certDir string, certs []certFile) map[string][]byte {
+	prev := make(map[string][]byte, len(certs))
+	for _, c := range certs {
+		clean := filepath.Clean(c.Path)
+		if clean != filepath.Join(certDir, filepath.Base(clean)) {
+			continue // writeCertFiles refuses it before writing anything
+		}
+		b, err := os.ReadFile(clean)
+		if err != nil {
+			prev[clean] = nil
+			continue
+		}
+		prev[clean] = b
+	}
+	return prev
+}
+
+// restoreCertFiles puts back what snapshotCertFiles recorded, so the config the
+// engine last accepted keeps the certificates it was applied with.
+func restoreCertFiles(prev map[string][]byte) {
+	for path, b := range prev {
+		var err error
+		if b == nil {
+			err = os.Remove(path)
+			if os.IsNotExist(err) {
+				err = nil
+			}
+		} else {
+			err = os.WriteFile(path, b, 0o600)
+		}
+		if err != nil {
+			slog.Error("Failed to restore TLS cert", "path", path, "err", err)
+		}
+	}
 }
 
 // pruneCertFiles removes .pem files under certDir that are not in the delivered

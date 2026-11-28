@@ -30,6 +30,9 @@ type PeeringConnection struct {
 	CleanupPending bool // deleted, and its link not yet confirmed gone
 	// Status is the record's AWS state, so a caller can refuse one that has none.
 	Status string
+	// LinkPrefix is the stored link /30, so a caller can tell one that did not
+	// parse from one not assigned yet.
+	LinkPrefix string
 }
 
 // LoadPeering reads every live connection. Any read failure, a missing bucket
@@ -60,6 +63,7 @@ func connection(rec *ec2vpcpeering.PeeringRecord) PeeringConnection {
 		Active:         rec.Status == ec2vpcpeering.StateActive,
 		CleanupPending: rec.CleanupPending,
 		Status:         rec.Status,
+		LinkPrefix:     rec.LinkPrefix,
 	}
 	c.RequesterCIDR, _ = netip.ParsePrefix(rec.RequesterCIDR)
 	c.AccepterCIDR, _ = netip.ParsePrefix(rec.AccepterCIDR)

@@ -49,6 +49,9 @@ type TransitGatewayAttachment struct {
 	CleanupPending bool
 	// State is the record's AWS state, so a caller can refuse one that has none.
 	State string
+	// LinkPrefix is the stored link /30, so a caller can tell one that did not
+	// parse from one not assigned yet.
+	LinkPrefix string
 }
 
 // LoadTransitGateways reads every live Transit Gateway and attachment. Any
@@ -94,7 +97,8 @@ func attachment(rec *ec2tgw.AttachmentRecord) TransitGatewayAttachment {
 		Available: rec.State == ec2tgw.StateAvailable,
 		CleanupPending: rec.State == ec2tgw.StateDeleting || rec.State == ec2tgw.StateDeleted ||
 			rec.State == ec2tgw.StateFailed,
-		State: rec.State,
+		State:      rec.State,
+		LinkPrefix: rec.LinkPrefix,
 	}
 	if rec.LinkPrefix != "" {
 		a.VPCAddr, a.TGWAddr, _ = ec2tgw.LinkAddresses(rec.LinkPrefix)

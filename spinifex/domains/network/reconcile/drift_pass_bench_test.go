@@ -89,7 +89,7 @@ func seedDriftFixture(b *testing.B, js jetstream.JetStream, vpcs, enis int) {
 	for v := range vpcs {
 		vpc, subnet, sg := fmt.Sprintf("vpc-%04d", v), fmt.Sprintf("subnet-%04d", v), fmt.Sprintf("sg-%04d", v)
 		benchPut(b, vpcKV, "acct."+vpc, ec2vpc.VPCRecord{VpcId: vpc, CidrBlock: fmt.Sprintf("10.%d.0.0/16", v), VNI: int64(100 + v)})
-		benchPut(b, subnetKV, "acct."+subnet, ec2vpc.SubnetRecord{SubnetId: subnet, VpcId: vpc, CidrBlock: fmt.Sprintf("10.%d.0.0/20", v)})
+		benchPut(b, subnetKV, "acct."+subnet, ec2vpc.SubnetRecord{SubnetId: subnet, VpcId: vpc, CidrBlock: fmt.Sprintf("10.%d.0.0/20", v), AvailabilityZone: "us-east-1a"})
 		benchPut(b, sgKV, "acct."+sg, ec2vpc.SecurityGroupRecord{GroupId: sg, VpcId: vpc})
 	}
 	for e := range enis {

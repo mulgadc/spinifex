@@ -247,21 +247,7 @@ func matchesLocalAZ(vpcAZ, localAZ string) bool {
 
 func keyIsVersion(key string) bool { return key == kvstore.VersionKey }
 
-// blankAssociation reports an association that names neither a subnet nor the
-// main table. Ignored, its subnet would fall back to the main table's routes.
-func blankAssociation(assocs []ec2routetable.AssociationRecord) bool {
-	for _, a := range assocs {
-		if a.SubnetId == "" && !a.Main {
-			return true
-		}
-	}
-	return false
-}
 
-func validAddr(s string) bool {
-	_, err := netip.ParseAddr(s)
-	return err == nil
-}
 
 // requiredBuckets are created by their EC2 services at start, so one that is
 // missing later is lost state, and intent without it is partial.
@@ -333,22 +319,17 @@ func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out m
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// filters below would read it as another VPC's or a detached one.
-		if rec.VpcId == "" {
-			slog.Debug("reconcile/intent: record names no identity", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableVPC(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
 		if !matchesLocalAZ(rec.AZ, localAZ) {
 			continue
 		}
-		prefix, err := netip.ParsePrefix(rec.CidrBlock)
-		if err != nil {
-			slog.Debug("reconcile/intent: VPC CIDR parse failed", "vpc_id", rec.VpcId, "cidr", rec.CidrBlock, "err", err)
-			skips.add(key)
-			continue
-		}
+		prefix := netip.MustParsePrefix(rec.CidrBlock) // checked by usableVPC
 		out[rec.VpcId] = topology.VPCSpec{
 			VPCID: rec.VpcId,
 			CIDR:  prefix,
@@ -388,22 +369,17 @@ func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[stri
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// filters below would read it as another VPC's or a detached one.
-		if rec.SubnetId == "" || rec.VpcId == "" {
-			slog.Debug("reconcile/intent: record names no identity", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableSubnet(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
 		if _, ok := localVPCs[rec.VpcId]; !ok {
 			continue
 		}
-		prefix, err := netip.ParsePrefix(rec.CidrBlock)
-		if err != nil {
-			slog.Debug("reconcile/intent: subnet CIDR parse failed", "subnet_id", rec.SubnetId, "cidr", rec.CidrBlock, "err", err)
-			skips.add(key)
-			continue
-		}
+		prefix := netip.MustParsePrefix(rec.CidrBlock) // checked by usableSubnet
 		out[rec.SubnetId] = topology.SubnetSpec{
 			SubnetID: rec.SubnetId,
 			VPCID:    rec.VpcId,
@@ -443,10 +419,10 @@ func loadSGs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]s
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// filters below would read it as another VPC's or a detached one.
-		if rec.GroupId == "" || rec.VpcId == "" {
-			slog.Debug("reconcile/intent: record names no identity", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableSG(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
@@ -492,37 +468,25 @@ func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs map[string
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// locality filter below would read it as another AZ's.
-		if rec.NetworkInterfaceId == "" || rec.VpcId == "" || len(rec.SecurityGroupIds) == 0 {
-			slog.Debug("reconcile/intent: ENI record names no ENI, VPC or security group", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableENI(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
 		if _, ok := localVPCs[rec.VpcId]; !ok {
 			continue
 		}
-		addr, err := netip.ParseAddr(rec.PrivateIpAddress)
-		if err != nil {
-			slog.Debug("reconcile/intent: ENI IP parse failed", "eni", rec.NetworkInterfaceId, "ip", rec.PrivateIpAddress, "err", err)
-			skips.add(key)
-			continue
-		}
-		mac, err := net.ParseMAC(rec.MacAddress)
-		if err != nil {
-			slog.Debug("reconcile/intent: ENI MAC parse failed", "eni", rec.NetworkInterfaceId, "mac", rec.MacAddress, "err", err)
-			skips.add(key)
-			continue
-		}
+		// usableENI has checked the addresses and the MAC.
+		addr := netip.MustParseAddr(rec.PrivateIpAddress)
+		mac, _ := net.ParseMAC(rec.MacAddress)
 		// PublicIP (auto-assigned or ELB) marks the ENI for drop-gate exemption;
 		// zero when absent. User EIPs come from the EIP bucket instead. A bad
 		// address keeps the ENI, so its private port is still repaired.
 		var publicIP netip.Addr
 		if rec.PublicIpAddress != "" {
-			if publicIP, err = netip.ParseAddr(rec.PublicIpAddress); err != nil {
-				slog.Debug("reconcile/intent: ENI public IP parse failed", "eni", rec.NetworkInterfaceId, "ip", rec.PublicIpAddress, "err", err)
-				skips.add(key)
-			}
+			publicIP = netip.MustParseAddr(rec.PublicIpAddress)
 		}
 		out[rec.NetworkInterfaceId] = topology.PortSpec{
 			PortID:       rec.NetworkInterfaceId,
@@ -630,10 +594,10 @@ func loadIGWs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// filters below would read it as another VPC's or a detached one.
-		if rec.InternetGatewayId == "" || rec.State == "" {
-			slog.Debug("reconcile/intent: record names no identity", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableIGW(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
@@ -682,29 +646,19 @@ func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// filters below would read it as another VPC's or a detached one.
-		if rec.AllocationId == "" || rec.State == "" {
-			slog.Debug("reconcile/intent: record names no identity", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableEIP(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
 		// A NAT gateway's address has no private IP; its snat comes from the
-		// NAT gateway record. Any other associated EIP must name all three.
+		// NAT gateway record.
 		if !strings.EqualFold(rec.State, "associated") || rec.NatGatewayId != "" {
 			continue
 		}
-		if rec.VpcId == "" {
-			slog.Debug("reconcile/intent: associated EIP names no VPC", "key", key)
-			skips.add(key)
-			continue
-		}
 		if _, ok := localVPCs[rec.VpcId]; !ok {
-			continue
-		}
-		if !validAddr(rec.PublicIp) || !validAddr(rec.PrivateIp) {
-			slog.Debug("reconcile/intent: EIP address parse failed", "key", key, "public_ip", rec.PublicIp, "private_ip", rec.PrivateIp)
-			skips.add(key)
 			continue
 		}
 		spec := policy.EIPSpec{
@@ -753,10 +707,10 @@ func loadRouteTables(ctx context.Context, js jetstream.JetStream, localVPCs map[
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// filters below would read it as another VPC's or a detached one.
-		if rec.RouteTableId == "" || rec.VpcId == "" || blankAssociation(rec.Associations) {
-			slog.Debug("reconcile/intent: record names no identity", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableRouteTable(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
@@ -812,27 +766,17 @@ func loadNATGWs(
 			skips.add(key)
 			continue
 		}
-		// A record that decodes to no identity is present but unusable; the
-		// filters below would read it as another VPC's or a detached one.
-		if rec.NatGatewayId == "" || rec.State == "" {
-			slog.Debug("reconcile/intent: record names no identity", "key", key)
+		// The filters below would read an unusable record as another VPC's, or
+		// a detached or unassociated one; it makes intent incomplete instead.
+		if err := usableNATGW(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
 			continue
 		}
 		if !strings.EqualFold(rec.State, "available") {
 			continue
 		}
-		if rec.VpcId == "" {
-			slog.Debug("reconcile/intent: available NAT GW names no VPC", "key", key)
-			skips.add(key)
-			continue
-		}
 		if _, ok := localVPCs[rec.VpcId]; !ok {
-			continue
-		}
-		if !validAddr(rec.PublicIp) {
-			slog.Debug("reconcile/intent: NAT GW public IP parse failed", "key", key, "public_ip", rec.PublicIp)
-			skips.add(key)
 			continue
 		}
 

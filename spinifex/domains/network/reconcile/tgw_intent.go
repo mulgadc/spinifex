@@ -91,15 +91,15 @@ func loadTransitGateways(ctx context.Context, js jetstream.JetStream, vpcs map[s
 	}
 	// A record with no ID or account is present but unusable; read as live it
 	// would leave the real router or link off the live set for the sweep.
-	for _, gw := range gws {
-		if gw.ID == "" || gw.AccountID == "" || gw.State == "" {
-			out.TGWIncomplete = fmt.Errorf("transit gateway record %q names no ID, account or state", gw.ID)
+	for i := range gws {
+		if err := usableTransitGateway(&gws[i]); err != nil {
+			out.TGWIncomplete = fmt.Errorf("transit gateway record %q: %w", gws[i].ID, err)
 			return out
 		}
 	}
-	for _, a := range atts {
-		if a.ID == "" || a.AccountID == "" || a.TransitGatewayID == "" || a.VpcID == "" || a.State == "" {
-			out.TGWIncomplete = fmt.Errorf("transit gateway attachment record %q names no ID, account, gateway, VPC or state", a.ID)
+	for i := range atts {
+		if err := usableAttachment(&atts[i]); err != nil {
+			out.TGWIncomplete = fmt.Errorf("transit gateway attachment record %q: %w", atts[i].ID, err)
 			return out
 		}
 	}

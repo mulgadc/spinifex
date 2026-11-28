@@ -67,8 +67,8 @@ func twoVPCFixture(t *testing.T) kvFixture {
 	f := kvFixture{}
 	f.set(ec2vpc.KVBucketVPCs, "acct.vpc-a", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", VNI: 100}))
 	f.set(ec2vpc.KVBucketVPCs, "acct.vpc-b", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-b", CidrBlock: "10.1.0.0/16", VNI: 101}))
-	f.set(ec2vpc.KVBucketSubnets, "acct.subnet-a", mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24"}))
-	f.set(ec2vpc.KVBucketSubnets, "acct.subnet-b", mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-b", VpcId: "vpc-b", CidrBlock: "10.1.1.0/24"}))
+	f.set(ec2vpc.KVBucketSubnets, "acct.subnet-a", mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a"}))
+	f.set(ec2vpc.KVBucketSubnets, "acct.subnet-b", mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-b", VpcId: "vpc-b", CidrBlock: "10.1.1.0/24", AvailabilityZone: "us-east-1a"}))
 	f.set(ec2vpc.KVBucketSecurityGroups, "acct.sg-a", mustJSON(t, ec2vpc.SecurityGroupRecord{GroupId: "sg-a", VpcId: "vpc-a"}))
 	f.set(ec2vpc.KVBucketSecurityGroups, "acct.sg-b", mustJSON(t, ec2vpc.SecurityGroupRecord{GroupId: "sg-b", VpcId: "vpc-b"}))
 	f.set(ec2vpc.KVBucketENIs, "acct.eni-a", mustJSON(t, eniRecord("eni-a", "subnet-a", "vpc-a", "10.0.1.10", "02:00:00:00:00:0a", "sg-a", "")))
@@ -1510,6 +1510,7 @@ func TestS7_PeeringRerouteSurvivesAMalformedConnection(t *testing.T) {
 			if got := peeringRows(m, "vpc-vpc-a", policy.PeeringRerouteRole); got != 1 {
 				t.Fatalf("reroutes after converging = %d, want 1", got)
 			}
+			dropsBefore := peeringRows(m, "vpc-vpc-a", policy.PeeringRouteDropRole)
 
 			putRaw(t, js, ec2projection.PeeringBucket, "pcx."+testPcx, mustJSON(t, corrupt(good)))
 			intent, err := LoadIntentFromKV(t.Context(), js, "us-east-1a")
@@ -1521,8 +1522,8 @@ func TestS7_PeeringRerouteSurvivesAMalformedConnection(t *testing.T) {
 			if got := peeringRows(m, "vpc-vpc-a", policy.PeeringRerouteRole); got != 1 {
 				t.Errorf("live reroute replaced: %d reroutes, want 1", got)
 			}
-			if got := peeringRows(m, "vpc-vpc-a", policy.PeeringRouteDropRole); got != 0 {
-				t.Errorf("drop policy installed over the live reroute: %d", got)
+			if got := peeringRows(m, "vpc-vpc-a", policy.PeeringRouteDropRole); got != dropsBefore {
+				t.Errorf("drop policies changed on a malformed connection: %d, want %d", got, dropsBefore)
 			}
 			if !errors.Is(err, ErrPassIncomplete) {
 				t.Errorf("Reconcile = %v, want ErrPassIncomplete", err)

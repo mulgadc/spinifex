@@ -62,8 +62,8 @@ func TestSuperviseEngine_RestartsHAProxyAfterItExits(t *testing.T) {
 	if f.starts != 1 {
 		t.Fatalf("starts = %d after the engine exited, want 1", f.starts)
 	}
-	if f.agent.engineDown || f.agent.engineState() != "true" {
-		t.Fatalf("engine reported down after a successful restart: %q", f.agent.engineState())
+	if f.agent.engineDown {
+		t.Fatal("engine reported down after a successful restart")
 	}
 }
 
@@ -72,8 +72,8 @@ func TestSuperviseEngine_NoEngineBeforeFirstConfig(t *testing.T) {
 	f.agent.engine = ""
 	f.alive = false
 	f.supervise()
-	if f.starts != 0 || f.agent.engineState() != "" {
-		t.Fatalf("starts = %d, state %q; an agent with no applied config must not start an engine", f.starts, f.agent.engineState())
+	if f.starts != 0 || f.agent.engineDown {
+		t.Fatalf("starts = %d, down %v; an agent with no applied config must not start an engine", f.starts, f.agent.engineDown)
 	}
 }
 
@@ -90,8 +90,8 @@ func TestSuperviseEngine_FailedStartsBackOffAndNeverStop(t *testing.T) {
 		if f.starts > before {
 			attempts = append(attempts, sec)
 		}
-		if f.agent.engineState() != "false" {
-			t.Fatalf("at %ds the engine is down but reports %q", sec, f.agent.engineState())
+		if !f.agent.engineDown {
+			t.Fatalf("at %ds the engine is down but is not marked down", sec)
 		}
 		f.advance(5 * time.Second)
 	}
@@ -160,7 +160,6 @@ type engineGateway struct {
 	*httptest.Server
 
 	mu       sync.Mutex
-	beats    []string
 	hash     string
 	text     string
 	certs    string // GetLBConfig CertFiles members
@@ -180,7 +179,6 @@ func newEngineGateway(t *testing.T, hash, text string) *engineGateway {
 			if g.onBeat != nil {
 				g.onBeat()
 			}
-			g.beats = append(g.beats, r.FormValue("EngineRunning")+"|"+r.FormValue("InstanceID"))
 			fmt.Fprintf(w, `<LBAgentHeartbeatResponse><LBAgentHeartbeatResult><Status>active</Status><ConfigHash>%s</ConfigHash></LBAgentHeartbeatResult></LBAgentHeartbeatResponse>`, g.hash)
 		case "GetLBConfig":
 			if g.onConfig != nil {
@@ -197,36 +195,6 @@ func (g *engineGateway) serve(hash, text, certs string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.hash, g.text, g.certs = hash, text, certs
-}
-
-func (g *engineGateway) heartbeats() []string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return append([]string(nil), g.beats...)
-}
-
-func TestTick_HeartbeatReportsEngineState(t *testing.T) {
-	gw := newEngineGateway(t, "h1", "")
-	f := newEngineFixture(t)
-	f.agent.gatewayURL = gw.URL
-
-	f.agent.engine = ""
-	f.agent.tick() // no config applied yet: no engine state
-	f.agent.engine = EngineHAProxy
-
-	f.alive = false
-	f.startOK = false
-	f.agent.tick() // the restart fails, so the heartbeat reports down
-	f.startOK = true
-	f.advance(5 * time.Second)
-	f.agent.tick() // the restart succeeds before the heartbeat
-	f.advance(5 * time.Second)
-	f.agent.tick()
-
-	want := []string{"|", "false|i-test", "true|i-test", "true|i-test"}
-	if got := gw.heartbeats(); fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("heartbeats sent EngineRunning|InstanceID %v, want %v", got, want)
-	}
 }
 
 func TestTick_RestartComesBeforeProbesAndTheGateway(t *testing.T) {

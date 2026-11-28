@@ -46,10 +46,9 @@ func (e dataPathEvidence) addTo(params url.Values) {
 
 // dataPathEvidence gathers the probe results and instance ID for one heartbeat.
 // Neither step can fail the heartbeat: missing evidence is simply omitted.
-// needID asks for the instance ID even with no NIC to report.
-func (a *Agent) dataPathEvidence(needID bool) dataPathEvidence {
+func (a *Agent) dataPathEvidence() dataPathEvidence {
 	nics := a.probeNICs()
-	if len(nics) == 0 && !needID {
+	if len(nics) == 0 {
 		return dataPathEvidence{}
 	}
 	if a.instanceID == "" {

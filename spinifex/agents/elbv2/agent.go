@@ -252,7 +252,7 @@ func (a *Agent) tick() {
 		}
 	}
 
-	resp, err := a.sendHeartbeat(servers, a.dataPathEvidence(a.engine != ""), a.engineState())
+	resp, err := a.sendHeartbeat(servers, a.dataPathEvidence())
 	if err != nil {
 		// Include the dial target so the serial console disambiguates a
 		// transport failure (never reached AWSGW — "send request: dial ...")
@@ -303,15 +303,6 @@ func (a *Agent) tick() {
 			return
 		}
 	}
-}
-
-// engineState is the EngineRunning heartbeat value: empty until a config has
-// started the engine, then "true" or "false".
-func (a *Agent) engineState() string {
-	if a.engine == "" {
-		return ""
-	}
-	return strconv.FormatBool(!a.engineDown)
 }
 
 // superviseEngine starts the data-plane engine again when its process has
@@ -424,7 +415,7 @@ func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string,
 }
 
 // sendHeartbeat sends a heartbeat with health report to the gateway.
-func (a *Agent) sendHeartbeat(servers []ServerStatus, ev dataPathEvidence, engine string) (*heartbeatResponse, error) {
+func (a *Agent) sendHeartbeat(servers []ServerStatus, ev dataPathEvidence) (*heartbeatResponse, error) {
 	params := url.Values{}
 	params.Set("Action", "LBAgentHeartbeat")
 	params.Set("Version", "2015-12-01")
@@ -437,9 +428,6 @@ func (a *Agent) sendHeartbeat(servers []ServerStatus, ev dataPathEvidence, engin
 		params.Set("Servers.member."+idx+".Status", s.Status)
 	}
 	ev.addTo(params)
-	if engine != "" {
-		params.Set("EngineRunning", engine)
-	}
 
 	body, err := a.signedPost(params)
 	if err != nil {

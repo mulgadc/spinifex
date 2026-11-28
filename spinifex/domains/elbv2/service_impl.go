@@ -1200,7 +1200,6 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 	}
 
 	s.recordDataPathEvidence(ctx, lb, input)
-	s.recordEngineState(ctx, lb, input)
 
 	// Process health report directly — no JSON round-trip needed.
 	if len(input.Servers) > 0 && !activationLost {
@@ -2003,9 +2002,6 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	if err := s.store.DeleteLBHealth(ctx, lb.LoadBalancerID); err != nil {
 		slog.WarnContext(ctx, "DeleteLoadBalancer: failed to delete data-path evidence", "lbId", lb.LoadBalancerID, "err", err)
 	}
-	if err := s.store.DeleteLBEngine(ctx, lb.LoadBalancerID); err != nil {
-		slog.WarnContext(ctx, "DeleteLoadBalancer: failed to delete engine state", "lbId", lb.LoadBalancerID, "err", err)
-	}
 
 	// Release the name claim so the name is reusable. Idempotent on a missing
 	// key, so a delete that races the record removal still converges.
@@ -2084,7 +2080,7 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	matched := make([]*LoadBalancerRecord, 0)
+	result := make([]*elbv2.LoadBalancer, 0)
 	for _, lb := range allLBs {
 		if lb.AccountID != accountID {
 			continue
@@ -2095,13 +2091,13 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		if len(nameFilter) > 0 && !nameFilter[lb.Name] {
 			continue
 		}
-		matched = append(matched, lb)
+		result = append(result, s.lbRecordToSDK(ctx, lb))
 	}
 
 	// AWS fails the whole call when any requested ARN or name is unknown.
 	if len(arnFilter) > 0 {
-		for _, lb := range matched {
-			delete(arnFilter, lb.LoadBalancerArn)
+		for _, lb := range result {
+			delete(arnFilter, aws.StringValue(lb.LoadBalancerArn))
 		}
 		if len(arnFilter) > 0 {
 			return nil, awserrors.Errorf(awserrors.ErrorELBv2LoadBalancerNotFound,
@@ -2109,8 +2105,8 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 	if len(nameFilter) > 0 {
-		for _, lb := range matched {
-			delete(nameFilter, lb.Name)
+		for _, lb := range result {
+			delete(nameFilter, aws.StringValue(lb.LoadBalancerName))
 		}
 		var missing []string
 		for _, name := range aws.StringValueSlice(input.Names) {
@@ -2125,17 +2121,12 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	// Project only the page: the projection reads health keys for each LB.
-	slices.SortFunc(matched, func(a, b *LoadBalancerRecord) int {
-		return strings.Compare(a.Name, b.Name)
+	slices.SortFunc(result, func(a, b *elbv2.LoadBalancer) int {
+		return strings.Compare(aws.StringValue(a.LoadBalancerName), aws.StringValue(b.LoadBalancerName))
 	})
-	pageRecs, nextMarker, err := pageResults(matched, input.Marker, input.PageSize)
+	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
-	}
-	page := make([]*elbv2.LoadBalancer, 0, len(pageRecs))
-	for _, lb := range pageRecs {
-		page = append(page, s.lbRecordToSDK(ctx, lb))
 	}
 
 	return &elbv2.DescribeLoadBalancersOutput{
@@ -3647,7 +3638,7 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 	if r.StateReason != "" {
 		lb.State.Reason = aws.String(r.StateReason)
 	}
-	if s.impairedByEvidence(ctx, r) || s.engineDownForCurrentVM(ctx, r) {
+	if s.impairedByEvidence(ctx, r) {
 		lb.State.Code = aws.String(StateActiveImpaired)
 	}
 

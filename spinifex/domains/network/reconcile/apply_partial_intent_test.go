@@ -1434,6 +1434,9 @@ func TestLoadIntentFromKV_ARecordMissingARequiredFieldIsPartial(t *testing.T) {
 		{"EIP with no state", ec2eip.KVBucketEIPs, "acct.eipalloc-a", func(t *testing.T) []byte {
 			return mustJSON(t, ec2eip.EIPRecord{AllocationId: "eipalloc-a", PublicIp: "203.0.113.20", ENIId: "eni-a", PrivateIp: "10.0.1.10", VpcId: "vpc-a"})
 		}},
+		{"EIP with an unknown state", ec2eip.KVBucketEIPs, "acct.eipalloc-a", func(t *testing.T) []byte {
+			return mustJSON(t, ec2eip.EIPRecord{AllocationId: "eipalloc-a", PublicIp: "203.0.113.20", ENIId: "eni-a", PrivateIp: "10.0.1.10", VpcId: "vpc-a", State: "assoc1ated"})
+		}},
 		{"NAT gateway with no state", ec2natgw.KVBucketNatGateways, "acct.nat-1", func(t *testing.T) []byte {
 			return mustJSON(t, ec2natgw.NatGatewayRecord{NatGatewayId: "nat-1", VpcId: "vpc-a", SubnetId: "subnet-a", PublicIp: "198.51.100.5"})
 		}},
@@ -1562,5 +1565,36 @@ func TestLoadIntentFromKV_AnAvailableAttachmentWithABadLinkPrefixIsPartial(t *te
 		[]byte(`{"id":"tgw-attach-0123","account_id":"000000000001","transit_gateway_id":"tgw-0123","vpc_id":"vpc-a","subnet_ids":["subnet-a"],"state":"available","link_prefix":"not-a-prefix"}`))
 	if _, err := partialLoad(t, js); err == nil {
 		t.Errorf("an available attachment with a bad link prefix read as complete intent")
+	}
+}
+
+// A NAT gateway route whose destination does not parse matches nothing, so it
+// creates no subnet SNAT rule and does not stop reconcile.
+func TestLoadIntentFromKV_AnUnparsableNATRouteDrivesNoSNAT(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
+		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-local", CidrBlock: "172.31.0.0/16", AZ: "us-east-1a"}),
+	})
+	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
+		"acct/subnet-pub":  mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-pub", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a"}),
+		"acct/subnet-priv": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-priv", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20", AvailabilityZone: "us-east-1a"}),
+	})
+	testutil.SeedKV(t, js, ec2natgw.KVBucketNatGateways, map[string][]byte{
+		"acct/nat-1": mustJSON(t, ec2natgw.NatGatewayRecord{NatGatewayId: "nat-1", VpcId: "vpc-local", SubnetId: "subnet-pub", PublicIp: "203.0.113.50", State: "available"}),
+	})
+	testutil.SeedKV(t, js, ec2routetable.KVBucketRouteTables, map[string][]byte{
+		"acct/rtb-priv": mustJSON(t, ec2routetable.RouteTableRecord{
+			RouteTableId: "rtb-priv", VpcId: "vpc-local",
+			Routes:       []ec2routetable.RouteRecord{{DestinationCidrBlock: "not-a-cidr", NatGatewayId: "nat-1", State: "active"}},
+			Associations: []ec2routetable.AssociationRecord{{AssociationId: "rtbassoc-x", SubnetId: "subnet-priv"}},
+		}),
+	})
+	intent, err := LoadIntentFromKV(context.Background(), js, "us-east-1a")
+	if err != nil {
+		t.Fatalf("LoadIntentFromKV: %v", err)
+	}
+	if len(intent.NATGWs) != 0 {
+		t.Errorf("a NAT route with an unparsable destination produced %d SNAT specs, want 0: %#v", len(intent.NATGWs), intent.NATGWs)
 	}
 }

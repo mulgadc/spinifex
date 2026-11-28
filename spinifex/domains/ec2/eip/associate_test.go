@@ -137,6 +137,22 @@ func TestEIP_AssociateRejectsAMalformedPrivateIPOverride(t *testing.T) {
 	assert.Nil(t, addr.AssociationId)
 }
 
+// A malformed override is decided from the request alone, so it is refused
+// before the allocation or the instance's ENI is looked up.
+func TestEIP_AssociateRejectsAMalformedOverrideBeforeAnyLookup(t *testing.T) {
+	t.Parallel()
+	svc, _, _ := setupTestEIP(t)
+
+	_, err := svc.AssociateAddress(context.Background(), &ec2.AssociateAddressInput{
+		AllocationId:     aws.String("eipalloc-0000000000000dead"),
+		InstanceId:       aws.String("i-0000000000000dead"),
+		PrivateIpAddress: aws.String("10.0.1.999"),
+	}, testAccountID)
+	require.Error(t, err)
+	code, _ := awserrors.ResolveErrorCode(err)
+	assert.Equal(t, awserrors.ErrorInvalidParameterValue, code)
+}
+
 func TestEIP_AssociateByNetworkInterfaceID_NotFound(t *testing.T) {
 	t.Parallel()
 	svc, _, _ := setupTestEIP(t)

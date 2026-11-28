@@ -1599,34 +1599,71 @@ func TestLoadIntentFromKV_AnUnparsableNATRouteDrivesNoSNAT(t *testing.T) {
 	}
 }
 
-// A pass that starts from complete intent stops at the first re-read that finds
-// intent partial, so no later stage creates or replaces anything.
-func TestS7_APartialReReadStopsEveryLaterStage(t *testing.T) {
+// A pass that starts from complete intent stops at the first re-read that is
+// partial or fails, so no later sweep re-reads and no later stage creates anything.
+func TestS7_AFailedReReadStopsEveryLaterStage(t *testing.T) {
 	t.Parallel()
-	const live = "198.51.100.5"
-	js := startKV(t)
-	natgwFixture(t, live).seed(t, js)
-	r, m := newTestReconciler(t)
-	ctx := t.Context()
-	intent, err := LoadIntentFromKV(ctx, js, "us-east-1a")
-	if err != nil {
-		t.Fatalf("LoadIntentFromKV: %v", err)
-	}
-	if intent.TopologyIncomplete != nil {
-		t.Fatalf("fixture intent is partial: %v", intent.TopologyIncomplete)
-	}
-	r.reloadIntent = func(context.Context) (IntentState, error) {
-		fresh := intent
+	partial := func(fresh IntentState) (IntentState, error) {
 		fresh.TopologyIncomplete = errors.New("a record became unreadable mid-pass")
 		return fresh, nil
 	}
-
-	err = r.Reconcile(ctx, intent)
-
-	if !errors.Is(err, ErrPassIncomplete) {
-		t.Errorf("Reconcile = %v, want ErrPassIncomplete", err)
+	readErr := func(IntentState) (IntentState, error) {
+		return IntentState{}, errors.New("kv read failed mid-pass")
 	}
-	if findNATByExternal(m, "snat", live) != nil {
-		t.Errorf("a stage after the partial re-read still created the NAT gateway snat row")
+	cases := []struct {
+		name      string
+		applyOnly bool
+		failOn    int
+		fail      func(IntentState) (IntentState, error)
+	}{
+		{"sg sweep partial", false, 1, partial},
+		{"port sweep partial", false, 2, partial},
+		{"eip sweep partial", false, 3, partial},
+		{"sg sweep read error", false, 1, readErr},
+		{"port sweep read error", false, 2, readErr},
+		{"eip sweep read error", false, 3, readErr},
+		{"apply-only eip sweep partial", true, 1, partial},
+		{"apply-only eip sweep read error", true, 1, readErr},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const live = "198.51.100.5"
+			js := startKV(t)
+			natgwFixture(t, live).seed(t, js)
+			r, m := newTestReconciler(t)
+			ctx := t.Context()
+			intent, err := LoadIntentFromKV(ctx, js, "us-east-1a")
+			if err != nil {
+				t.Fatalf("LoadIntentFromKV: %v", err)
+			}
+			if intent.TopologyIncomplete != nil {
+				t.Fatalf("fixture intent is partial: %v", intent.TopologyIncomplete)
+			}
+			reads := 0
+			r.reloadIntent = func(context.Context) (IntentState, error) {
+				reads++
+				if reads == tc.failOn {
+					return tc.fail(intent)
+				}
+				return intent, nil
+			}
+
+			if tc.applyOnly {
+				err = r.ReconcileApplyOnly(ctx, intent)
+			} else {
+				err = r.Reconcile(ctx, intent)
+			}
+
+			if !errors.Is(err, ErrPassIncomplete) {
+				t.Errorf("pass = %v, want ErrPassIncomplete", err)
+			}
+			if reads != tc.failOn {
+				t.Errorf("intent re-read %d times, want %d: a sweep after the failed re-read ran", reads, tc.failOn)
+			}
+			if findNATByExternal(m, "snat", live) != nil {
+				t.Errorf("a stage after the failed re-read still created the NAT gateway snat row")
+			}
+		})
 	}
 }

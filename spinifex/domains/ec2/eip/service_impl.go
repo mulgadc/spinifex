@@ -1,6 +1,7 @@
 package eip
 
 import (
+	"net/netip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -259,7 +260,11 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 
 	// Allow override of private IP if specified.
 	if input.PrivateIpAddress != nil && *input.PrivateIpAddress != "" {
-		privateIP = *input.PrivateIpAddress
+		addr, err := netip.ParseAddr(*input.PrivateIpAddress)
+		if err != nil || !addr.Is4() {
+			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Invalid value '%s' for PrivateIpAddress", *input.PrivateIpAddress)
+		}
+		privateIP = addr.String()
 	}
 
 	associationID := awsidentifiers.GenerateResourceID("eipassoc")

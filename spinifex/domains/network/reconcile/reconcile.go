@@ -176,6 +176,9 @@ type Config struct {
 	// TransitGateways reports Transit Gateway realization. Optional: the zero
 	// value changes no record and lets every link deliver.
 	TransitGateways TransitGatewayHooks
+	// NLB is the network load balancer stage of an elected drift pass.
+	// Optional: nil runs no such stage.
+	NLB *NLBStage
 }
 
 type reconciler struct {
@@ -203,6 +206,7 @@ type reconciler struct {
 	markPeeringActive  func(ctx context.Context, pcxID string, generation int64) error
 	markPeeringCleaned func(ctx context.Context, pcxID string) error
 	tgwHooks           TransitGatewayHooks
+	nlb                *NLBStage
 
 	// Guest ports that burned their convergence deadline, so a port whose guest
 	// is gone stops paying the full nudge sequence every cycle.
@@ -244,6 +248,8 @@ func New(cfg Config) (Reconciler, error) {
 		return nil, errors.New("reconcile: Topology manager required")
 	case cfg.NodeHostname == "":
 		return nil, errors.New("reconcile: NodeHostname required")
+	case cfg.NLB != nil && (cfg.NLB.Source == nil || cfg.NLB.Observer == nil):
+		return nil, errors.New("reconcile: NLB stage needs a source and an observer")
 	}
 	dnsServer := cfg.DNSServer
 	if dnsServer == "" {
@@ -282,6 +288,7 @@ func New(cfg Config) (Reconciler, error) {
 		markPeeringActive:  cfg.MarkPeeringActive,
 		markPeeringCleaned: cfg.MarkPeeringCleaned,
 		tgwHooks:           cfg.TransitGateways,
+		nlb:                cfg.NLB,
 	}, nil
 }
 
@@ -343,12 +350,12 @@ const (
 // Per-stage errors are logged and the pass continues; a scan failure is returned
 // as-is and an unconverged resource surfaces as ErrPassIncomplete.
 func (r *reconciler) Reconcile(ctx context.Context, intent IntentState) error {
-	return r.reconcile(ctx, intent, true)
+	return r.reconcile(ctx, intent, true, nil)
 }
 
 // ReconcileApplyOnly is documented on the Reconciler interface.
 func (r *reconciler) ReconcileApplyOnly(ctx context.Context, intent IntentState) error {
-	return r.reconcile(ctx, intent, false)
+	return r.reconcile(ctx, intent, false, nil)
 }
 
 // ReconcileHostEIPs is documented on the Reconciler interface. Intent is
@@ -371,7 +378,7 @@ func (r *reconciler) ReconcileHostEIPs(ctx context.Context) error {
 // fire-and-forget vpc.delete-nat both miss a change, so it is exactly the pass
 // that must repair one — and skipping it leaves a released public address still
 // delivering to a guest until the resync.
-func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTopology bool) error {
+func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTopology bool, auth *passAuthority) error {
 	actual, err := scanActual(ctx, r.ovn)
 	if err != nil {
 		return fmt.Errorf("scan actual OVN state: %w", err)
@@ -417,6 +424,7 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 	}
 	r.applyDropGates(ctx, intent, actual, res)
 	r.applyPublicInstanceEgress(ctx, intent, actual, res)
+	r.applyNLB(ctx, auth, res)
 
 	if len(res.failures) == 0 {
 		slog.Info("reconcile: complete", "converged", true)

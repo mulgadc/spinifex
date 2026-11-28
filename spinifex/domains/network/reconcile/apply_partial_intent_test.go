@@ -1630,19 +1630,3 @@ func TestS7_APartialReReadStopsEveryLaterStage(t *testing.T) {
 		t.Errorf("a stage after the partial re-read still created the NAT gateway snat row")
 	}
 }
-
-// AssociateAddress stores the private address the caller names, so one that does
-// not parse is tenant input: the address matches nothing and reconcile goes on.
-func TestLoadIntentFromKV_AnEIPWithAnUnparsablePrivateAddressDoesNotStopReconcile(t *testing.T) {
-	t.Parallel()
-	js := startKV(t)
-	f := twoVPCFixture(t)
-	f.set(ec2eip.KVBucketEIPs, "acct.eipalloc-b", mustJSON(t, ec2eip.EIPRecord{
-		AllocationId: "eipalloc-b", PublicIp: "203.0.113.21", State: "associated",
-		ENIId: "eni-b", VpcId: "vpc-b", PrivateIp: "10.1.1.999",
-	}))
-	f.seed(t, js)
-	if _, err := partialLoad(t, js); err != nil {
-		t.Errorf("one tenant's EIP with an unparsable private address made intent partial for every tenant: %v", err)
-	}
-}

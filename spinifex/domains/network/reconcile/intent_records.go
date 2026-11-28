@@ -90,6 +90,9 @@ func usableEIP(r *ec2eip.EIPRecord) error {
 	if r.AllocationId == "" || r.State == "" {
 		return errors.New("no allocation ID or state")
 	}
+	if !strings.EqualFold(r.State, "allocated") && !strings.EqualFold(r.State, "associated") {
+		return errors.New("unknown state")
+	}
 	if !strings.EqualFold(r.State, "associated") || r.NatGatewayId != "" {
 		return nil
 	}

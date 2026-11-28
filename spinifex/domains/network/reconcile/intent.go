@@ -784,7 +784,7 @@ func loadNATGWs(
 				continue
 			}
 			if !slices.ContainsFunc(rt.Routes, func(r ec2routetable.RouteRecord) bool {
-				return r.NatGatewayId == rec.NatGatewayId
+				return r.NatGatewayId == rec.NatGatewayId && validPrefix(r.DestinationCidrBlock)
 			}) {
 				continue
 			}

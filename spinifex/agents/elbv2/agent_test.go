@@ -155,8 +155,9 @@ func newTestAgent(t *testing.T, gwURL string) *Agent {
 	dir := t.TempDir()
 	agent.configPath = filepath.Join(dir, "haproxy.cfg")
 	agent.pidPath = filepath.Join(dir, "haproxy.pid")
-	agent.reloadFn = func(_, _ string) error { return nil }
+	agent.reloadFn = func(_, _ string, _ bool) error { return nil }
 	agent.statsFn = func(_ string) ([]ServerStatus, error) { return nil, nil }
+	agent.instanceIDFn = func() (string, error) { return "i-test", nil }
 	return agent
 }
 
@@ -184,7 +185,7 @@ func TestHeartbeat_ConfigChange(t *testing.T) {
 	agent.localConfigHash = "hash-old"
 
 	reloadCalled := false
-	agent.reloadFn = func(_, _ string) error {
+	agent.reloadFn = func(_, _ string, _ bool) error {
 		reloadCalled = true
 		return nil
 	}
@@ -279,7 +280,7 @@ func TestHeartbeat_ReloadError(t *testing.T) {
 	defer gw.Close()
 
 	agent := newTestAgent(t, gw.URL)
-	agent.reloadFn = func(_, _ string) error {
+	agent.reloadFn = func(_, _ string, _ bool) error {
 		return fmt.Errorf("haproxy binary not found")
 	}
 
@@ -355,14 +356,14 @@ func TestHeartbeat_StatsError(t *testing.T) {
 func TestEnginePaths_Nginx(t *testing.T) {
 	agent := newTestAgent(t, "http://example.invalid")
 	var nginxCalled, haproxyCalled bool
-	agent.reloadNginxFn = func(_, _ string) error { nginxCalled = true; return nil }
-	agent.reloadFn = func(_, _ string) error { haproxyCalled = true; return nil }
+	agent.reloadNginxFn = func(_, _ string, _ bool) error { nginxCalled = true; return nil }
+	agent.reloadFn = func(_, _ string, _ bool) error { haproxyCalled = true; return nil }
 
 	cfg, pid, certDir, reload := agent.enginePaths(EngineNginx)
 	if cfg != NginxConfigPath || pid != NginxPIDPath || certDir != NginxCertDir {
 		t.Errorf("nginx paths = %q,%q,%q want %q,%q,%q", cfg, pid, certDir, NginxConfigPath, NginxPIDPath, NginxCertDir)
 	}
-	_ = reload("", "")
+	_ = reload("", "", true)
 	if !nginxCalled || haproxyCalled {
 		t.Errorf("nginx engine routed to wrong reload (nginx=%v haproxy=%v)", nginxCalled, haproxyCalled)
 	}
@@ -371,8 +372,8 @@ func TestEnginePaths_Nginx(t *testing.T) {
 func TestEnginePaths_HAProxyDefault(t *testing.T) {
 	agent := newTestAgent(t, "http://example.invalid")
 	var nginxCalled, haproxyCalled bool
-	agent.reloadNginxFn = func(_, _ string) error { nginxCalled = true; return nil }
-	agent.reloadFn = func(_, _ string) error { haproxyCalled = true; return nil }
+	agent.reloadNginxFn = func(_, _ string, _ bool) error { nginxCalled = true; return nil }
+	agent.reloadFn = func(_, _ string, _ bool) error { haproxyCalled = true; return nil }
 
 	// Both explicit haproxy and an empty engine fall through to HAProxy.
 	for _, engine := range []string{EngineHAProxy, ""} {
@@ -380,7 +381,7 @@ func TestEnginePaths_HAProxyDefault(t *testing.T) {
 		if cfg != agent.configPath || pid != agent.pidPath || certDir != agent.certDir {
 			t.Errorf("engine %q paths = %q,%q,%q want haproxy defaults", engine, cfg, pid, certDir)
 		}
-		_ = reload("", "")
+		_ = reload("", "", true)
 	}
 	if nginxCalled || !haproxyCalled {
 		t.Errorf("haproxy/empty engine routed to wrong reload (nginx=%v haproxy=%v)", nginxCalled, haproxyCalled)

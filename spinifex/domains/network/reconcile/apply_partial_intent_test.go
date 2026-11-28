@@ -1494,9 +1494,15 @@ func peeringFixture(t *testing.T, rec ec2vpcpeering.PeeringRecord) kvFixture {
 func TestS7_PeeringRerouteSurvivesAMalformedConnection(t *testing.T) {
 	t.Parallel()
 	good := peeringRec(testPcx, ec2vpcpeering.StateActive, "vpc-a", "10.0.0.0/16", "vpc-b", "10.1.0.0/16")
-	cases := map[string]func(ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord{
-		"accepter range does not parse": func(r ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord { r.AccepterCIDR = "10.1.0.0/99"; return r },
-		"link prefix does not parse":    func(r ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord { r.LinkPrefix = "not-a-prefix"; return r },
+	type corruption func(ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord
+	cases := map[string]corruption{}
+	cases["accepter range does not parse"] = func(r ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord {
+		r.AccepterCIDR = "10.1.0.0/99"
+		return r
+	}
+	cases["link prefix does not parse"] = func(r ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord {
+		r.LinkPrefix = "not-a-prefix"
+		return r
 	}
 	for name, corrupt := range cases {
 		t.Run(name, func(t *testing.T) {

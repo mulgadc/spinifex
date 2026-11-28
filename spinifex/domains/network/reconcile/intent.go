@@ -247,8 +247,6 @@ func matchesLocalAZ(vpcAZ, localAZ string) bool {
 
 func keyIsVersion(key string) bool { return key == kvstore.VersionKey }
 
-
-
 // requiredBuckets are created by their EC2 services at start, so one that is
 // missing later is lost state, and intent without it is partial.
 var requiredBuckets = map[string]bool{

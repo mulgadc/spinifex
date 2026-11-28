@@ -116,6 +116,27 @@ func TestEIP_AssociateByNetworkInterfaceID_PrivateIPOverride(t *testing.T) {
 	assert.Equal(t, *eni.NetworkInterfaceId, *addr.NetworkInterfaceId)
 }
 
+// A private address override that does not parse is refused before anything is
+// stored, as AWS answers InvalidParameterValue.
+func TestEIP_AssociateRejectsAMalformedPrivateIPOverride(t *testing.T) {
+	t.Parallel()
+	svc, _, vpcSvc := setupTestEIP(t)
+	eni := createAssocENI(t, vpcSvc)
+	allocID, _ := allocateEIP(t, svc)
+
+	_, err := svc.AssociateAddress(context.Background(), &ec2.AssociateAddressInput{
+		AllocationId:       aws.String(allocID),
+		NetworkInterfaceId: eni.NetworkInterfaceId,
+		PrivateIpAddress:   aws.String("10.0.1.999"),
+	}, testAccountID)
+	require.Error(t, err)
+	code, _ := awserrors.ResolveErrorCode(err)
+	assert.Equal(t, awserrors.ErrorInvalidParameterValue, code)
+
+	addr := describeEIP(t, svc, allocID)
+	assert.Nil(t, addr.AssociationId)
+}
+
 func TestEIP_AssociateByNetworkInterfaceID_NotFound(t *testing.T) {
 	t.Parallel()
 	svc, _, _ := setupTestEIP(t)

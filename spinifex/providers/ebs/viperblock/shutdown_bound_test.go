@@ -116,3 +116,38 @@ func TestShutdownSeesAConnectionThatArrivesDuringAnEarlierDetach(t *testing.T) {
 		t.Error("nbdkit killed for a guest that connected during an earlier detach")
 	}
 }
+
+// The same property through Config.Shutdown and the real probe: the first ss
+// lists no client, every later one lists a client on the second volume's
+// socket. A shutdown that read the socket table once, before the first detach,
+// would kill the second nbdkit.
+func TestShutdownProbesEachSocketAfterItsDetach(t *testing.T) {
+	captureLogs(t)
+	second := filepath.Join(t.TempDir(), "nbd-second.sock")
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "ss.calls")
+	script := "#!/bin/sh\n" +
+		"if [ -f " + calls + " ]; then\n" +
+		"  echo 'u_str ESTAB 0 0 " + second + " 1 * 2'\n" +
+		"fi\n" +
+		"echo run >> " + calls + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "ss"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ss: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := &Config{}
+	for i, sock := range []string{filepath.Join(t.TempDir(), "nbd-first.sock"), second} {
+		name := "vol-probe" + string(rune('a'+i)) + "001"
+		cfg.MountedVolumes = append(cfg.MountedVolumes, MountedVolume{
+			Name: name, PID: startSleeper(t), VB: createTestVBWithState(t, name), Socket: sock,
+		})
+	}
+	secondPID := cfg.MountedVolumes[1].PID
+
+	cfg.Shutdown()
+
+	if !alive(secondPID) {
+		t.Error("nbdkit killed for a guest that connected after the first volume's check")
+	}
+}

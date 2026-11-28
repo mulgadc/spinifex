@@ -159,12 +159,13 @@ func TestSuperviseEngine_NginxUsesItsOwnPaths(t *testing.T) {
 type engineGateway struct {
 	*httptest.Server
 
-	mu     sync.Mutex
-	beats  []string
-	hash   string
-	text   string
-	certs  string // GetLBConfig CertFiles members
-	onBeat func()
+	mu       sync.Mutex
+	beats    []string
+	hash     string
+	text     string
+	certs    string // GetLBConfig CertFiles members
+	onBeat   func()
+	onConfig func()
 }
 
 func newEngineGateway(t *testing.T, hash, text string) *engineGateway {
@@ -182,6 +183,9 @@ func newEngineGateway(t *testing.T, hash, text string) *engineGateway {
 			g.beats = append(g.beats, r.FormValue("EngineRunning")+"|"+r.FormValue("InstanceID"))
 			fmt.Fprintf(w, `<LBAgentHeartbeatResponse><LBAgentHeartbeatResult><Status>active</Status><ConfigHash>%s</ConfigHash></LBAgentHeartbeatResult></LBAgentHeartbeatResponse>`, g.hash)
 		case "GetLBConfig":
+			if g.onConfig != nil {
+				g.onConfig()
+			}
 			fmt.Fprintf(w, `<GetLBConfigResponse><GetLBConfigResult><ConfigText>%s</ConfigText><ConfigHash>%s</ConfigHash><CertFiles>%s</CertFiles></GetLBConfigResult></GetLBConfigResponse>`, g.text, g.hash, g.certs)
 		}
 	}))
@@ -349,5 +353,64 @@ func TestApply_NoConfigApplyWhileTheEngineIsDown(t *testing.T) {
 	}
 	if f.agent.localConfigHash != "h1" {
 		t.Fatalf("localConfigHash = %q, a config was applied while the engine was down", f.agent.localConfigHash)
+	}
+}
+
+func TestApply_EngineExitDuringTheTickIsNotStartedWithTheNewConfig(t *testing.T) {
+	for _, stage := range []string{"heartbeat", "config fetch"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newEngineFixture(t)
+			f.agent.engine = ""
+			f.agent.localConfigHash = ""
+			gw := newEngineGateway(t, "h1", "frontend fe good\n")
+			f.agent.gatewayURL = gw.URL
+			rec := &configRecorder{f: f, certPath: filepath.Join(t.TempDir(), "none.pem")}
+			f.agent.reloadFn = rec.start
+			f.agent.tick() // applies h1
+
+			gw.serve("h2", "frontend fe next\n", "")
+			die := func() { f.alive = false }
+			if stage == "heartbeat" {
+				gw.onBeat = die
+			} else {
+				gw.onConfig = die
+			}
+			f.advance(5 * time.Second)
+			f.agent.tick()
+			if len(rec.started) != 1 || f.agent.localConfigHash != "h1" {
+				t.Fatalf("starts %q, hash %q: the new config started an engine that exited mid-tick", rec.started, f.agent.localConfigHash)
+			}
+
+			gw.onBeat, gw.onConfig = nil, nil
+			f.advance(5 * time.Second)
+			f.agent.tick() // restarts from h1, then applies h2 to the running engine
+			if rec.started[1] != "frontend fe good\n+" {
+				t.Fatalf("restart started with %q, want the last applied config", rec.started[1])
+			}
+		})
+	}
+}
+
+func TestApply_FailedConfigWritePutsBackTheCerts(t *testing.T) {
+	f := newEngineFixture(t)
+	f.agent.engine = ""
+	f.agent.localConfigHash = ""
+	f.agent.certDir = t.TempDir()
+	certPath := filepath.Join(f.agent.certDir, "lb-test-lst.pem")
+	gw := newEngineGateway(t, "h1", "")
+	gw.serve("h1", "frontend fe good\n", certMember(certPath, "GOOD-CERT"))
+	f.agent.gatewayURL = gw.URL
+	rec := &configRecorder{f: f, certPath: certPath}
+	f.agent.reloadFn = rec.start
+	f.agent.tick()
+
+	gw.serve("h2", "frontend fe next\n", certMember(certPath, "NEW-CERT"))
+	if err := os.Mkdir(f.agent.configPath+".tmp", 0o700); err != nil { // the config write now fails
+		t.Fatal(err)
+	}
+	f.advance(5 * time.Second)
+	f.agent.tick()
+	if b, _ := os.ReadFile(certPath); string(b) != "GOOD-CERT" {
+		t.Fatalf("cert after a failed config write = %q, want the last applied", b)
 	}
 }

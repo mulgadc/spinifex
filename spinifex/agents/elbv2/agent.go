@@ -292,7 +292,7 @@ func (a *Agent) tick() {
 	if resp.ConfigHash != "" && resp.ConfigHash != a.localConfigHash {
 		// A down engine is restarted from the last applied config first; a new
 		// config is applied only to a running engine.
-		if a.engineDown {
+		if a.engineExited() {
 			slog.Info("Config update waits for the engine to run", "remote", resp.ConfigHash)
 			return
 		}
@@ -473,6 +473,12 @@ func (a *Agent) fetchAndApplyConfig() error {
 	}
 	configPath, pidPath, certDir, reload := a.enginePaths(engine)
 
+	// After the first apply, a reload goes only to a running engine: one that
+	// exited while this config was fetched restarts from the last applied first.
+	if engine == a.engine && a.appliedConfig != "" && a.engineExited() {
+		return fmt.Errorf("%s is not running; it restarts from the last applied config first", engine)
+	}
+
 	// Cert files must land before the config that references them (via
 	// `ssl crt` / `ssl_certificate`), otherwise the engine fails to
 	// start/reload on a missing path.
@@ -483,6 +489,7 @@ func (a *Agent) fetchAndApplyConfig() error {
 	}
 
 	if err := WriteConfig(configPath, resp.ConfigText); err != nil {
+		restoreCertFiles(prevCerts)
 		return fmt.Errorf("write config: %w", err)
 	}
 

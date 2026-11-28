@@ -1,13 +1,13 @@
 package eip
 
 import (
-	"net/netip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/tagmirror"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"time"
 

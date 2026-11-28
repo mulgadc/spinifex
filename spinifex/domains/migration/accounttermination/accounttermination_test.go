@@ -27,22 +27,34 @@ func (m terminating) AccountTerminating(_ context.Context, id string) (bool, err
 	return m[id], nil
 }
 
-// objects records every prefix deleted; failNext fails that many calls.
+// objects records every prefix deleted; failNext fails that many calls, and
+// failOn fails each call for that one prefix.
 type objects struct {
 	mu       sync.Mutex
 	deleted  []string
+	calls    int
 	failNext int
+	failOn   string
 }
 
 func (o *objects) DeletePrefix(_ context.Context, prefix string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.failNext > 0 {
-		o.failNext--
+	o.calls++
+	if o.failNext > 0 || prefix == o.failOn {
+		if o.failNext > 0 {
+			o.failNext--
+		}
 		return errors.New("object store unavailable")
 	}
 	o.deleted = append(o.deleted, prefix)
 	return nil
+}
+
+func (o *objects) callCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.calls
 }
 
 func (o *objects) prefixes() []string {
@@ -83,7 +95,7 @@ func newNode(t *testing.T, js jetstream.JetStream, id string) *node {
 	var err error
 	n.exec, err = executor.New(js, id, n.objs, n.sess)
 	require.NoError(t, err)
-	n.part, err = New(js, terminating{acct: true}, n.exec, n.sess, func() time.Time { return t0 })
+	n.part, err = New(js, terminating{acct: true}, n.sess, func() time.Time { return t0 })
 	require.NoError(t, err)
 	return n
 }
@@ -173,8 +185,10 @@ func TestS7_TerminationDrainsEveryRecord(t *testing.T) {
 	require.NoError(t, err)
 
 	reply := terminate(t, n.part)
-	assert.True(t, allClean(reply.Classes), "%+v", reply.Classes)
+	assert.False(t, allClean(reply.Classes), "the command deletes nothing")
 	assert.Empty(t, reply.Blocked)
+	require.NoError(t, n.exec.Sweep(t.Context(), t0))
+	assert.True(t, allClean(terminate(t, n.part).Classes))
 	assert.True(t, bucketGone(t, js))
 	assert.ElementsMatch(t, []string{
 		"migration/111122223333/connection/c-1/", "migration/111122223333/connection/c-2/",
@@ -194,8 +208,9 @@ func TestS7_TerminationDrainsEveryRecord(t *testing.T) {
 	require.NoError(t, err, "another account's record is untouched")
 }
 
-// Verifies: ADR-0003:S8. The command marks and returns while an executor
-// still owns a job; it never waits for that executor.
+// Verifies: ADR-0003:S8. The command seals and returns: it marks, drains and
+// deletes nothing, and reports a job owner that has not stopped. The executor
+// sweeps do the cleanup, and later passes report it until clean.
 func TestS8_TerminationReturnsBeforeTheOwnerDrains(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	a, b := newNode(t, js, "n1"), newNode(t, js, "n2")
@@ -204,23 +219,38 @@ func TestS8_TerminationReturnsBeforeTheOwnerDrains(t *testing.T) {
 
 	reply := terminate(t, a.part)
 	assert.Equal(t, []accountlifecyclev1.BlockedItem{{Class: "copy-task", Reason: accountlifecyclev1.ReasonOwnerNotStopped, Count: 1}}, reply.Blocked)
+	assert.Zero(t, a.objs.callCount(), "the command deletes no object")
+	l, err := s.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, l.Entries, 2, "the command deletes no record")
+	for _, e := range l.Entries {
+		assert.False(t, e.Record.DeleteRequested, "the command marks no record")
+	}
+	sealed, err := admission.NewSeals(js).Sealed(t.Context(), acct)
+	require.NoError(t, err)
+	assert.True(t, sealed, "the seal is the recorded obligation")
+
+	require.NoError(t, a.exec.Sweep(t.Context(), t0))
+	assert.True(t, recordGone(t, js, "connection", "c-1"))
 	inv := inventory(t, a.part)
 	assert.Equal(t, accountlifecyclev1.StatusPresent, inv["copy-task"].Status)
 	assert.Equal(t, 1, inv["copy-task"].Remaining)
 	assert.Equal(t, accountlifecyclev1.StatusPresent, inv["connection"].Status, "the bucket is not clean until it is gone")
 	assert.Zero(t, inv["connection"].Remaining)
-
 	e, err := s.Get(t.Context(), "copy-task", "ct-1")
 	require.NoError(t, err)
 	assert.True(t, e.Record.DeleteRequested)
 	assert.NotContains(t, a.objs.prefixes(), "migration/111122223333/copy-task/ct-1/", "nothing of an owned record is deleted")
+	assert.NotEmpty(t, terminate(t, a.part).Blocked)
 
 	_, err = s.RecordStopped(t.Context(), "copy-task", "ct-1", "n2")
 	require.NoError(t, err)
 	require.NoError(t, b.exec.Sweep(t.Context(), t0))
 	assert.True(t, recordGone(t, js, "copy-task", "ct-1"), "the next sweep deletes once the owner stopped")
 
-	assert.True(t, allClean(terminate(t, a.part).Classes))
+	reply = terminate(t, a.part)
+	assert.True(t, allClean(reply.Classes))
+	assert.Empty(t, reply.Blocked)
 	assert.True(t, bucketGone(t, js))
 }
 
@@ -232,8 +262,9 @@ func TestS7_InterruptedDeleteResumes(t *testing.T) {
 	s := seed(t, js, store.Record{Kind: "assessment", ID: "a-1"}, store.Record{Kind: "assessment", ID: "a-2"})
 	a.objs.failNext = 1
 
-	reply := terminate(t, a.part)
-	assert.False(t, allClean(reply.Classes))
+	assert.False(t, allClean(terminate(t, a.part).Classes))
+	require.Error(t, a.exec.Sweep(t.Context(), t0))
+	assert.False(t, allClean(terminate(t, a.part).Classes))
 	l, err := s.List(t.Context())
 	require.NoError(t, err)
 	require.Len(t, l.Entries, 1, "one record lost its object delete and stays")
@@ -283,9 +314,7 @@ func TestDrain_StaleOwnClaimIsStoppedAndDeleted(t *testing.T) {
 
 func TestTerminate_RefusesAnAccountNotTerminating(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
-	exec, err := executor.New(js, "n1", &objects{}, nil)
-	require.NoError(t, err)
-	p, err := New(js, terminating{}, exec, nil, nil)
+	p, err := New(js, terminating{}, nil, nil)
 	require.NoError(t, err)
 	s := seed(t, js, store.Record{Kind: "connection", ID: "c-1"})
 
@@ -325,8 +354,8 @@ func TestInventory_NeverReportsCleanForAnUnreadableScan(t *testing.T) {
 	assert.Equal(t, accountlifecyclev1.StatusIncomplete, inv["assessment"].Status)
 	assert.Equal(t, []string{accountlifecyclev1.ReasonUnreadableRecord}, inv["assessment"].Reasons)
 
-	reply := terminate(t, n.part)
-	assert.False(t, allClean(reply.Classes), "an unreadable record keeps the bucket")
+	require.NoError(t, n.exec.Sweep(t.Context(), t0))
+	assert.False(t, allClean(terminate(t, n.part).Classes), "an unreadable record keeps the bucket")
 	assert.False(t, bucketGone(t, js))
 
 	_, err = kv.Put(t.Context(), "bundle.b-1", []byte("{}"))
@@ -342,6 +371,8 @@ func TestS7_SweepRetiresARecordWrittenAfterTheAccountWasRetired(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	n := newNode(t, js, "n1")
 	seed(t, js, store.Record{Kind: "connection", ID: "c-1"})
+	terminate(t, n.part)
+	require.NoError(t, n.exec.Sweep(t.Context(), t0))
 	require.True(t, allClean(terminate(t, n.part).Classes))
 	require.True(t, bucketGone(t, js))
 
@@ -360,15 +391,23 @@ func TestS7_SweepRetiresARecordWrittenAfterTheAccountWasRetired(t *testing.T) {
 	require.NoError(t, err, "a sweep never retires an account that is not sealed")
 }
 
-// A failed object delete is never clean, even when the bucket is gone.
-func TestTerminate_FailedPrefixDeleteWithNoBucketIsNotClean(t *testing.T) {
+// Verifies: ADR-0003:S7. A failed delete of the account's objects keeps the
+// bucket, so the account is not clean until a later sweep removes both.
+func TestS7_FailedAccountPrefixDeleteKeepsTheBucket(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	n := newNode(t, js, "n1")
-	n.objs.failNext = 1
-	reply := terminate(t, n.part)
-	for _, c := range reply.Classes {
-		assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status)
-	}
+	seed(t, js, store.Record{Kind: "connection", ID: "c-1"})
+	n.objs.failOn = executor.AccountPrefix(acct)
+
+	terminate(t, n.part)
+	require.Error(t, n.exec.Sweep(t.Context(), t0))
+	assert.True(t, recordGone(t, js, "connection", "c-1"))
+	assert.False(t, bucketGone(t, js), "the bucket outlives a failed object delete")
+	assert.False(t, allClean(terminate(t, n.part).Classes))
+
+	n.objs.failOn = ""
+	require.NoError(t, n.exec.Sweep(t.Context(), t0))
+	assert.True(t, bucketGone(t, js))
 	assert.True(t, allClean(terminate(t, n.part).Classes))
 	assert.Contains(t, n.objs.prefixes(), "migration/111122223333/")
 }

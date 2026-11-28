@@ -275,7 +275,7 @@ func TestTerminationMidRollingUpgradeStillDrains(t *testing.T) {
 
 	upgraded, err := executor.New(js, "n2", executor.NoObjects{}, nil)
 	require.NoError(t, err)
-	part, err := accounttermination.New(js, terminatingAccount{}, upgraded, nil, nil)
+	part, err := accounttermination.New(js, terminatingAccount{}, nil, nil)
 	require.NoError(t, err)
 	serveMigration(t, nc, part)
 
@@ -291,10 +291,11 @@ func TestTerminationMidRollingUpgradeStillDrains(t *testing.T) {
 		clock.waits++
 		clock.now = clock.now.Add(d)
 		if clock.waits == 2 {
-			_, err := s.RecordStopped(context.Background(), "copy-task", "ct-1", "n3")
-			return err
+			if _, err := s.RecordStopped(context.Background(), "copy-task", "ct-1", "n3"); err != nil {
+				return err
+			}
 		}
-		return nil
+		return upgraded.Sweep(context.Background(), clock.now)
 	}
 
 	result, err := e.Teardown(t.Context(), request())

@@ -10,7 +10,6 @@ import (
 	operatorv1 "github.com/mulgadc/spinifex/contracts/operator/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/accountcleanup"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/executor"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -148,9 +147,7 @@ func newDeleteAccountGateway(t *testing.T) Deps {
 	// drains clean, as on a cluster where every node runs this release.
 	js, err := jetstream.New(nc)
 	require.NoError(t, err)
-	exec, err := executor.New(js, "node-1", executor.NoObjects{}, nil)
-	require.NoError(t, err)
-	participant, err := accounttermination.New(js, iamdomain.NewAccountStatusReader(js), exec, nil, time.Now)
+	participant, err := accounttermination.New(js, iamdomain.NewAccountStatusReader(js), nil, time.Now)
 	require.NoError(t, err)
 	serveMigrationParticipant(t, nc, participant)
 	require.NoError(t, nc.Flush())

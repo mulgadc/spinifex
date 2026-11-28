@@ -117,7 +117,7 @@ func (x *Executor) Sweep(ctx context.Context, now time.Time) error {
 			continue
 		}
 		if sealed {
-			_, err = x.Retire(ctx, account, now)
+			err = x.Retire(ctx, account, now)
 		} else {
 			_, err = x.Drain(ctx, account)
 		}
@@ -130,21 +130,21 @@ func (x *Executor) Sweep(ctx context.Context, now time.Time) error {
 
 // Retire is one termination pass over a sealed account: it marks every record
 // for deletion, drains what no executor holds, and removes the account's
-// objects and bucket once the bucket holds nothing. It returns what waits.
-func (x *Executor) Retire(ctx context.Context, account string, now time.Time) (map[string]int, error) {
+// objects and then its bucket once the bucket holds nothing.
+func (x *Executor) Retire(ctx context.Context, account string, now time.Time) error {
 	s, err := store.Open(ctx, x.js, account)
 	if errors.Is(err, store.ErrNotFound) {
 		if err := x.objects.DeletePrefix(ctx, AccountPrefix(account)); err != nil {
-			return nil, fmt.Errorf("delete account objects: %w", err)
+			return fmt.Errorf("delete account objects: %w", err)
 		}
-		return nil, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	listing, err := s.List(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var errs []error
 	for _, e := range listing.Entries {
@@ -155,25 +155,24 @@ func (x *Executor) Retire(ctx context.Context, account string, now time.Time) (m
 			errs = append(errs, err)
 		}
 	}
-	res, err := x.Drain(ctx, account)
-	if err != nil {
+	if _, err := x.Drain(ctx, account); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
-		return res.Waiting, errors.Join(errs...)
+		return errors.Join(errs...)
 	}
 
 	after, err := s.List(ctx)
 	if err != nil {
-		return res.Waiting, err
+		return err
 	}
 	if len(after.Entries) > 0 || after.Unknown > 0 || after.UnreadableCount() > 0 {
-		return res.Waiting, nil
+		return nil
 	}
 	if err := x.objects.DeletePrefix(ctx, AccountPrefix(account)); err != nil {
-		return res.Waiting, fmt.Errorf("delete account objects: %w", err)
+		return fmt.Errorf("delete account objects: %w", err)
 	}
-	return res.Waiting, store.DeleteBucket(ctx, x.js, account)
+	return store.DeleteBucket(ctx, x.js, account)
 }
 
 // DrainResult is what one drain pass left, per kind.

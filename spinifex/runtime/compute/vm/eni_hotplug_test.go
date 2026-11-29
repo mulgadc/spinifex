@@ -79,6 +79,10 @@ func TestHotPlugENI_OffloadPolicySuppression(t *testing.T) {
 		{"off policy, running QEMU predates a property", suppression, []string{"csum", "ctrl_guest_offloads", "mac", "netdev"},
 			[]string{"csum", "ctrl_guest_offloads"},
 			[]string{"guest_csum", "gso", "guest_tso4", "guest_tso6", "guest_ecn", "guest_ufo", "guest_uso4", "guest_uso6", "host_tso4", "host_tso6", "host_ecn", "host_ufo", "host_uso"}},
+		// A capability query that cannot run keeps the full canonical set:
+		// if the running process rejects a property, device_add fails loudly
+		// and the pipeline rolls back, which beats silent offloads.
+		{"off policy, capability query fails", suppression, nil, wantSuppression, nil},
 		{"default policy", nil, nil, nil, []string{"csum", "guest_csum", "ctrl_guest_offloads"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

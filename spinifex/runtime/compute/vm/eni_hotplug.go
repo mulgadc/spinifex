@@ -121,13 +121,14 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 	// through device-list-properties — the running process's capabilities are
 	// the truth for this VM, whether it predates an upgrade or a rollback. A
 	// nil policy — the default — passes no properties; a capability check
-	// that cannot run keeps the startup probe's set for this architecture,
-	// which itself failed closed.
+	// that cannot run keeps the full canonical set (fail closed): if the
+	// running process rejects a property, the device_add failure path rolls
+	// the hot-plug back loudly rather than leaving offloads enabled silently.
 	var offloadSuppression []string
 	if s := m.deps.GuestOffloadSuppression; s != nil {
-		offloadSuppression = s.forArch(instance.Config.Architecture).PCI
+		offloadSuppression = guestOffloadSuppressionProps
 		if accepted, err := dc.DeviceListProperties("virtio-net-pci"); err != nil {
-			slog.Warn("ENI hot-plug: cannot read the running QEMU's device properties; keeping the probed suppression set",
+			slog.Warn("ENI hot-plug: cannot read the running QEMU's device properties; keeping the full suppression set",
 				"instance", instance.ID, "err", err)
 		} else {
 			acceptedSet := make(map[string]bool, len(accepted))

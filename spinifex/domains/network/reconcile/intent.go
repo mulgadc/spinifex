@@ -617,8 +617,11 @@ func loadIGWs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as detached; it makes intent
+		// incomplete instead.
 		if err := usableIGW(&rec); err != nil {
 			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)

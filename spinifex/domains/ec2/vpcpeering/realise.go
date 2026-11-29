@@ -24,9 +24,15 @@ func ListRecords(ctx context.Context, live jetstream.KeyValue) ([]PeeringRecord,
 		if err != nil {
 			return nil, err
 		}
-		if rec != nil {
-			out = append(out, *rec)
+		if rec == nil {
+			continue
 		}
+		// A record naming another connection has lost its identity; read as it
+		// is, the connection its key stands for would look gone.
+		if rec.ID != id {
+			return nil, fmt.Errorf("peering record %s names %s", id, rec.ID)
+		}
+		out = append(out, *rec)
 	}
 	return out, nil
 }

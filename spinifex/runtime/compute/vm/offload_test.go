@@ -4,9 +4,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,8 +17,9 @@ import (
 // suppresses every checksum and segmentation offload on emitted virtio-net
 // devices, in both directions, and closes the control channel so a guest
 // cannot re-enable anything. The canonical set is the one the plan verified
-// against QEMU 8.2.2 on both device models; ProbeGuestOffloadSuppression
-// filters it per binary and model to what the installed QEMU accepts.
+// against QEMU 8.2.2 on both device models; the probe filters it per binary
+// and model to what the installed QEMU accepts, and re-probes when the
+// executable changes.
 var wantSuppression = []string{
 	"csum", "guest_csum", "gso", "guest_tso4", "guest_tso6", "guest_ecn",
 	"guest_ufo", "guest_uso4", "guest_uso6",
@@ -25,9 +27,53 @@ var wantSuppression = []string{
 	"ctrl_guest_offloads",
 }
 
-// suppressionFor builds an OffloadSuppression carrying one arch's sets.
-func suppressionFor(arch string, pci, mmio []string) *OffloadSuppression {
-	return NewOffloadSuppression(map[string]ModelSets{arch: {PCI: pci, MMIO: mmio}})
+// fullHelp renders the -device help output of a QEMU that accepts the whole
+// canonical set; partialHelp drops the UDP-segmentation properties, the shape
+// of an older QEMU.
+func fullHelp() string {
+	var b strings.Builder
+	for _, prop := range wantSuppression {
+		b.WriteString("  " + prop + "=<bool> - on/off (default: true)\n")
+	}
+	return b.String()
+}
+
+func partialHelp() string {
+	var b strings.Builder
+	for _, prop := range wantSuppression {
+		if prop == "guest_uso4" || prop == "guest_uso6" || prop == "host_uso" {
+			continue
+		}
+		b.WriteString("  " + prop + "=<bool> - on/off (default: true)\n")
+	}
+	return b.String()
+}
+
+// suppressionFor builds an OffloadSuppression whose cache serves sets probed
+// from a fake QEMU binary whose help output the test controls, and counts
+// probe invocations so tests can pin the cache's refresh behavior.
+func suppressionFor(t *testing.T, pciHelp, mmioHelp string) (*OffloadSuppression, *int) {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "qemu-fake")
+	script := "#!/bin/sh\ncase \"$2\" in\n  virtio-net-pci,help) printf '%b' " + strconv.Quote(pciHelp) + " ;;\n  virtio-net-device,help) printf '%b' " + strconv.Quote(mmioHelp) + " ;;\n  *) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldResolve := resolveQEMUBinary
+	resolveQEMUBinary = func(string) (string, error) { return bin, nil }
+	t.Cleanup(func() { resolveQEMUBinary = oldResolve })
+
+	probes := 0
+	oldProbe := probeBinary
+	probeBinary = func(binary string) ModelSets {
+		probes++
+		return probeBinaryImpl(binary)
+	}
+	t.Cleanup(func() { probeBinary = oldProbe })
+
+	s := NewOffloadSuppression()
+	s.forArch("x86_64") // prime the cache with the fake binary's identity
+	return s, &probes
 }
 
 // testdataFile reads a captured fixture from the package's testdata directory.
@@ -40,12 +86,10 @@ func testdataFile(name string) (string, error) {
 // string: with the suppression set, every offload property is offered as off,
 // on both the PCI and the MMIO model.
 func TestNetDevice_OffPolicySuppressesEveryOffload(t *testing.T) {
-	s := suppressionFor("x86_64", wantSuppression, wantSuppression)
-	for _, tc := range []struct{ machineType, arch string }{
-		{"q35", "x86_64"}, {"microvm", "x86_64"},
-	} {
-		t.Run(tc.machineType, func(t *testing.T) {
-			d := NetDevice(tc.machineType, "net0", "02:00:00:aa:bb:cc", 1, 0, tc.arch, s)
+	s, _ := suppressionFor(t, fullHelp(), fullHelp())
+	for _, machineType := range []string{"q35", "microvm"} {
+		t.Run(machineType, func(t *testing.T) {
+			d := NetDevice(machineType, "net0", "02:00:00:aa:bb:cc", 1, 0, "x86_64", s)
 			for _, prop := range wantSuppression {
 				assert.Contains(t, d.Value, ","+prop+"=off",
 					"the guest must not be offered %s", prop)
@@ -56,22 +100,32 @@ func TestNetDevice_OffPolicySuppressesEveryOffload(t *testing.T) {
 
 // TestNetDevice_PerModelAndBinarySets pins the per-binary, per-model
 // contract: a property the installed QEMU only supports on one model stays
-// suppressed on that model and is absent from the other, and a binary that
-// was not probed gets the full canonical set rather than an empty emission.
+// suppressed on that model and is absent from the other, and an architecture
+// whose binary cannot be resolved gets the full canonical set rather than an
+// empty emission.
 func TestNetDevice_PerModelAndBinarySets(t *testing.T) {
-	s := suppressionFor("x86_64", []string{"csum", "host_uso"}, []string{"csum"})
+	s, _ := suppressionFor(t, fullHelp(), partialHelp())
 	pci := NetDevice("q35", "net0", "", 0, 0, "x86_64", s)
-	assert.Contains(t, pci.Value, ",host_uso=off", "the PCI model keeps what its binary supports")
-	assert.NotContains(t, pci.Value, "guest_csum=off", "only the probed set is emitted")
+	for _, prop := range wantSuppression {
+		assert.Contains(t, pci.Value, ","+prop+"=off", "the PCI model keeps what its binary supports")
+	}
 	mmio := NetDevice("microvm", "net0", "", 0, 0, "x86_64", s)
 	assert.NotContains(t, mmio.Value, "host_uso=off", "the MMIO model drops what it lacks")
 	assert.Contains(t, mmio.Value, ",csum=off")
 
-	// An arm64 binary that was never probed: fail closed to the full set.
+	// An arm64 binary that cannot resolve: fail closed to the full set.
+	oldResolve := resolveQEMUBinary
+	resolveQEMUBinary = func(arch string) (string, error) {
+		if arch == "arm64" {
+			return "", errors.New("no arm64 qemu")
+		}
+		return oldResolve(arch)
+	}
+	t.Cleanup(func() { resolveQEMUBinary = oldResolve })
 	arm := NetDevice("q35", "net0", "", 0, 0, "arm64", s)
 	for _, prop := range wantSuppression {
 		assert.Contains(t, arm.Value, ","+prop+"=off",
-			"an unprobed binary must get the full suppression set, not a partial one")
+			"an unresolvable binary must get the full suppression set, not a partial one")
 	}
 }
 
@@ -100,75 +154,61 @@ func TestFilterSuppressionProps(t *testing.T) {
 		"QEMU 8.2.2 accepts the full canonical set on the PCI model")
 	assert.Equal(t, wantSuppression, filterSuppressionProps(deviceHelp),
 		"QEMU 8.2.2 accepts the full canonical set on the MMIO model")
-
-	// An older QEMU without UDP segmentation: the set shrinks, order holds.
-	var older strings.Builder
-	for _, prop := range wantSuppression {
-		if prop == "guest_uso4" || prop == "guest_uso6" || prop == "host_uso" {
-			continue
-		}
-		older.WriteString("  " + prop + "=<bool> - on/off (default: true)\n")
-	}
 	assert.Equal(t, []string{
 		"csum", "guest_csum", "gso", "guest_tso4", "guest_tso6", "guest_ecn",
 		"guest_ufo", "host_tso4", "host_tso6", "host_ecn", "host_ufo",
 		"ctrl_guest_offloads",
-	}, filterSuppressionProps(older.String()))
+	}, filterSuppressionProps(partialHelp()))
 }
 
-// TestOffloadSuppressionFromHelps pins the per-binary filter and its
-// fail-closed shape: divergent models keep what each supports, and help
-// output that names none of the canonical properties is unrecognized — the
-// caller keeps the full set for that binary rather than silently suppressing
-// nothing.
-func TestOffloadSuppressionFromHelps(t *testing.T) {
-	pciHelp, err := testdataFile("virtio-net-pci-help.txt")
-	require.NoError(t, err)
-	deviceHelp, err := testdataFile("virtio-net-device-help.txt")
-	require.NoError(t, err)
+// TestOffloadSuppression_RefreshesWhenExecutableChanges pins the identity
+// cache: an unchanged executable reuses its probed sets, and a package change
+// — size or mtime — re-probes on the next emission.
+func TestOffloadSuppression_RefreshesWhenExecutableChanges(t *testing.T) {
+	s, probes := suppressionFor(t, fullHelp(), fullHelp())
 
-	sets, ok := offloadSuppressionFromHelps(pciHelp, deviceHelp)
-	require.True(t, ok)
+	sets := s.forArch("x86_64")
 	assert.Equal(t, wantSuppression, sets.PCI)
-	assert.Equal(t, wantSuppression, sets.MMIO)
+	assert.Equal(t, 1, *probes, "the primed cache serves the first emission")
 
-	// The MMIO model of an older QEMU lacks UDP segmentation; the PCI model
-	// keeps it.
-	var olderMMIO strings.Builder
-	for _, prop := range wantSuppression {
-		if prop == "guest_uso4" || prop == "guest_uso6" || prop == "host_uso" {
-			continue
-		}
-		olderMMIO.WriteString("  " + prop + "=<bool> - on/off (default: true)\n")
-	}
-	sets, ok = offloadSuppressionFromHelps(pciHelp, olderMMIO.String())
-	require.True(t, ok)
-	assert.Contains(t, sets.PCI, "host_uso", "the PCI model keeps what it supports")
-	assert.NotContains(t, sets.MMIO, "host_uso", "the MMIO model drops what it lacks")
+	// Same executable: no re-probe.
+	s.forArch("x86_64")
+	assert.Equal(t, 1, *probes)
 
-	// Unrecognized help output on one model fails that binary's probe closed.
-	sets, ok = offloadSuppressionFromHelps(pciHelp, "virtio-net-device options:\n")
-	require.False(t, ok, "an empty recognized set is a probe failure, not an empty contract")
-	assert.Equal(t, wantSuppression, sets.PCI, "the full set survives the failure")
-	assert.Equal(t, wantSuppression, sets.MMIO)
+	// A package change: the binary's mtime moves, the next emission re-probes.
+	bin, err := resolveQEMUBinary("x86_64")
+	require.NoError(t, err)
+	future := time.Now().Add(time.Hour)
+	require.NoError(t, os.Chtimes(bin, future, future))
+	s.forArch("x86_64")
+	assert.Equal(t, 2, *probes, "a changed executable must be re-probed")
 }
 
-// TestProbeGuestOffloadSuppression_FailClosed pins the probe's failure shape:
-// a host where no QEMU binary resolves keeps the full canonical set for every
-// arch (forArch's default) rather than silently emitting offload-capable
-// devices, and the probe is cached so later callers reuse the first result.
-func TestProbeGuestOffloadSuppression_FailClosed(t *testing.T) {
-	oldOnce, oldResolve := guestOffloadProbeOnce, resolveQEMUBinary
-	guestOffloadProbeOnce = sync.Once{}
-	resolveQEMUBinary = func(string) (string, error) { return "", errors.New("no qemu on this host") }
-	t.Cleanup(func() { guestOffloadProbeOnce, resolveQEMUBinary = oldOnce, oldResolve })
+// TestProbeBinary_PerModelFallback pins the per-model fallback: a model whose
+// help cannot be read keeps the full canonical set for that model alone, and
+// the model that probed cleanly keeps its filtered set.
+func TestProbeBinary_PerModelFallback(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "qemu-fake")
+	script := "#!/bin/sh\ncase \"$2\" in\n  virtio-net-pci,help) printf '%b' " + strconv.Quote(partialHelp()) + " ;;\n  *) exit 1 ;;\nesac\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
 
-	probed := ProbeGuestOffloadSuppression()
-	assert.Equal(t, fullModelSets(), probed.forArch("x86_64"))
-	assert.Equal(t, fullModelSets(), probed.forArch("arm64"))
-	// Second call returns the cached result: the probe ran once.
-	resolveQEMUBinary = func(string) (string, error) { return "", errors.New("still no qemu") }
-	assert.Equal(t, probed, ProbeGuestOffloadSuppression())
+	sets := probeBinaryImpl(bin)
+	assert.NotContains(t, sets.PCI, "host_uso", "the PCI model keeps its filtered set")
+	assert.Equal(t, guestOffloadSuppressionProps, sets.MMIO,
+		"the failed MMIO probe keeps the full set for that model alone")
+}
+
+// TestOffloadSuppression_NoBinaryFailsClosed pins the fail-closed shape: an
+// architecture whose QEMU cannot be resolved or stat'd emits the full
+// canonical set.
+func TestOffloadSuppression_NoBinaryFailsClosed(t *testing.T) {
+	oldResolve := resolveQEMUBinary
+	resolveQEMUBinary = func(string) (string, error) { return "", errors.New("no qemu on this host") }
+	t.Cleanup(func() { resolveQEMUBinary = oldResolve })
+
+	s := NewOffloadSuppression()
+	assert.Equal(t, fullModelSets(), s.forArch("x86_64"))
+	assert.Equal(t, fullModelSets(), s.forArch("arm64"))
 }
 
 // TestReapplyGuestOffloadPolicy_RestartedDirectBoot pins the restart
@@ -182,7 +222,10 @@ func TestReapplyGuestOffloadPolicy_RestartedDirectBoot(t *testing.T) {
 
 	// Policy off: a plain saved string gains the full set; a stale one is
 	// rebuilt to the same shape.
-	mgr := NewManagerWithDeps(Deps{GuestOffloadSuppression: suppressionFor("x86_64", wantSuppression, wantSuppression)})
+	mgr := NewManagerWithDeps(Deps{GuestOffloadSuppression: func() *OffloadSuppression {
+		s, _ := suppressionFor(t, fullHelp(), fullHelp())
+		return s
+	}()})
 	cfg := Config{Architecture: "x86_64", Devices: []Device{{Value: plain}, {Value: blk}}}
 	mgr.reapplyGuestOffloadPolicy(&cfg)
 	for _, prop := range wantSuppression {

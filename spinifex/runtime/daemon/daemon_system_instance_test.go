@@ -255,8 +255,10 @@ func TestBuildNICNetdevs_TwoNICs(t *testing.T) {
 }
 
 // TestBuildNICNetdevs_OffloadPolicySuppression threads the knob: the
-// system-VM path emits the suppression set on every NIC device when the
-// policy is off, and nothing beside today's emission when it is on.
+// system-VM path emits the fail-closed canonical suppression set on every
+// NIC device when the policy is off (whatever the local QEMU probe finds —
+// an unresolvable binary and a QEMU 8.2.2 both yield the full canonical
+// set), and nothing beside today's emission when it is on.
 func TestBuildNICNetdevs_OffloadPolicySuppression(t *testing.T) {
 	t.Parallel()
 	input := &elbv2domain.SystemInstanceInput{
@@ -266,13 +268,13 @@ func TestBuildNICNetdevs_OffloadPolicySuppression(t *testing.T) {
 			{MAC: "02:aa:bb:cc:dd:02", IsDefault: false},
 		},
 	}
-	suppression := vm.NewOffloadSuppression(map[string]vm.ModelSets{"x86_64": {PCI: []string{"csum", "guest_csum", "ctrl_guest_offloads"}, MMIO: []string{"csum", "guest_csum", "ctrl_guest_offloads"}}})
+	suppression := vm.NewOffloadSuppression()
 	res := buildNICNetdevs("i-test7", input, vm.MicroVMMachineType(), "x86_64", 0, suppression)
 	require.Len(t, res.devices, 2)
 	for _, d := range res.devices {
-		assert.Contains(t, d.Value, ",csum=off")
-		assert.Contains(t, d.Value, ",guest_csum=off")
-		assert.Contains(t, d.Value, ",ctrl_guest_offloads=off")
+		for _, prop := range []string{"csum", "guest_csum", "gso", "ctrl_guest_offloads"} {
+			assert.Contains(t, d.Value, ","+prop+"=off", "the fail-closed set suppresses %s", prop)
+		}
 	}
 
 	on := buildNICNetdevs("i-test8", input, vm.MicroVMMachineType(), "x86_64", 0, nil)

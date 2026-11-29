@@ -1291,14 +1291,18 @@ func (d *Daemon) guestOverlayMTU() int {
 	return topology.SubnetMTU(d.clusterConfig.Network.UnderlayMTU, d.clusterConfig.Network.IPSecEnabled)
 }
 
-// guestOffloadSuppression resolves the network.guest_offloads knob and probes
-// the installed QEMU once (vm.ProbeGuestOffloadSuppression), returning the
-// suppression property set appended to every emitted virtio-net device. An
-// empty result means the policy is on: devices emit exactly as before, which
-// requires a host kernel carrying upstream 6785011f8b16 on the TAP path.
+// guestOffloadSuppression resolves the network.guest_offloads knob and
+// returns the probe cache whose sets the emission sites resolve per
+// architecture. The cache primes both known architectures now so the probe
+// result is logged at startup, and re-probes automatically whenever the
+// QEMU executable changes. A nil result means the policy is on: devices
+// emit exactly as before, which requires a host kernel carrying upstream
+// 6785011f8b16 on the TAP path.
 func (d *Daemon) guestOffloadSuppression() *vm.OffloadSuppression {
 	if d.clusterConfig == nil || d.clusterConfig.Network.ResolvedGuestOffloads() != config.GuestOffloadsOff {
 		return nil
 	}
-	return vm.ProbeGuestOffloadSuppression()
+	s := vm.NewOffloadSuppression()
+	s.Prime("x86_64", "arm64")
+	return s
 }

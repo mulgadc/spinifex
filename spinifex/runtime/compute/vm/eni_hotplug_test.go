@@ -61,9 +61,7 @@ func newHotPlugTestVMWithPlumber(t *testing.T, slots int) (*Manager, *VM, *StubD
 // device_add map carries the probed PCI suppression set as false; with the
 // default policy — nil deps — it carries none of it.
 func TestHotPlugENI_OffloadPolicySuppression(t *testing.T) {
-	suppression := NewOffloadSuppression(map[string]ModelSets{
-		"x86_64": {PCI: []string{"csum", "guest_csum", "ctrl_guest_offloads"}, MMIO: []string{"csum"}},
-	})
+	suppression, _ := suppressionFor(t, fullHelp(), fullHelp())
 	for _, tc := range []struct {
 		name      string
 		suppress  *OffloadSuppression

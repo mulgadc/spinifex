@@ -2,6 +2,7 @@ package vm
 
 import (
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -28,39 +29,14 @@ type ModelSets struct {
 	MMIO []string // for virtio-net-device emissions
 }
 
-// OffloadSuppression carries the probed suppression sets per installed QEMU
-// binary: the set used at emission is the one probed from the binary that
-// will actually create the NIC, so a property an older binary lacks weakens
-// only that binary's guests, never a newer binary's. A nil OffloadSuppression
-// — the policy default — emits today's devices unchanged.
-type OffloadSuppression struct {
-	byArch map[string]ModelSets
-}
-
-// forArch returns the per-model suppression sets for the QEMU binary that
-// resolves for this architecture. An architecture whose binary was not
-// probed — absent, or appearing after the probe — gets the full canonical
-// set: fail closed rather than emit offload-capable devices unverified.
-func (s *OffloadSuppression) forArch(arch string) ModelSets {
-	if s != nil {
-		if sets, ok := s.byArch[arch]; ok {
-			return sets
-		}
-	}
-	return ModelSets{PCI: guestOffloadSuppressionProps, MMIO: guestOffloadSuppressionProps}
-}
-
-// NewOffloadSuppression builds a suppression from per-arch per-model sets.
-// The daemon uses the probed form; this constructor exists for callers that
-// assemble sets directly, such as tests.
-func NewOffloadSuppression(byArch map[string]ModelSets) *OffloadSuppression {
-	return &OffloadSuppression{byArch: byArch}
-}
-
 // fullModelSets returns the canonical contract for both device models.
 func fullModelSets() ModelSets {
 	return ModelSets{PCI: guestOffloadSuppressionProps, MMIO: guestOffloadSuppressionProps}
 }
+
+// probeBinary is the seam tests reseat to count or stub probes; the real
+// implementation execs -device help for both models.
+var probeBinary = probeBinaryImpl
 
 // filterSuppressionProps returns the canonical properties a `-device
 // <model>,help` output accepts, in canonical order.
@@ -85,81 +61,112 @@ func deviceHelpAccepts(help, prop string) bool {
 	return false
 }
 
-// offloadSuppressionFromHelps filters one binary's help outputs per model and
-// fails closed: help output that names none of the canonical properties is
-// unrecognized, not an empty contract, so the second return is false and the
-// caller keeps the full set for that binary.
-func offloadSuppressionFromHelps(pciHelp, mmioHelp string) (ModelSets, bool) {
-	sets := ModelSets{
-		PCI:  filterSuppressionProps(pciHelp),
-		MMIO: filterSuppressionProps(mmioHelp),
-	}
-	if len(sets.PCI) == 0 || len(sets.MMIO) == 0 {
-		return fullModelSets(), false
-	}
-	return sets, true
+// binaryIdentity identifies one QEMU executable for the probe cache: path,
+// size and modification time. A package change alters at least one.
+type binaryIdentity struct {
+	path  string
+	size  int64
+	mtime int64
 }
 
-// The probe runs once per process: QEMU does not change under a running
-// daemon, and the result feeds every emission site from daemon startup
-// through hot-plug. guestOffloadProbe is the seam tests reseat.
-var (
-	guestOffloadProbeOnce sync.Once
-	guestOffloadProbeSet  *OffloadSuppression
-	guestOffloadProbe     = probeGuestOffloadSuppression
-)
-
-// ProbeGuestOffloadSuppression returns the per-binary, per-model offload
-// suppression sets the installed QEMU binaries accept, probed once per
-// process and logged. A probe that cannot run — no QEMU binary, an exec
-// failure, or help output that names none of the canonical properties —
-// keeps the full canonical set for that binary: an unprobed host gets the
-// strict set rather than a silently offered offload.
-func ProbeGuestOffloadSuppression() *OffloadSuppression {
-	guestOffloadProbeOnce.Do(func() { guestOffloadProbeSet = guestOffloadProbe() })
-	return guestOffloadProbeSet
+func identifyBinary(path string) (binaryIdentity, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return binaryIdentity{}, err
+	}
+	return binaryIdentity{path: path, size: info.Size(), mtime: info.ModTime().UnixNano()}, nil
 }
 
-func probeGuestOffloadSuppression() *OffloadSuppression {
-	s := &OffloadSuppression{byArch: map[string]ModelSets{}}
-	for _, arch := range []string{"x86_64", "arm64"} {
-		binary, err := resolveQEMUBinary(arch)
-		if err != nil {
-			continue // that arch's QEMU is not installed; its guests get the full set
-		}
-		pci, err := exec.Command(binary, "-device", "virtio-net-pci,help").Output()
-		if err != nil {
-			slog.Warn("guest offload probe: QEMU device help failed; keeping the full suppression set for this binary",
-				"qemu", binary, "model", "virtio-net-pci", "err", err)
-			continue
-		}
-		mmio, err := exec.Command(binary, "-device", "virtio-net-device,help").Output()
-		if err != nil {
-			slog.Warn("guest offload probe: QEMU device help failed; keeping the full suppression set for this binary",
-				"qemu", binary, "model", "virtio-net-device", "err", err)
-			continue
-		}
-		sets, ok := offloadSuppressionFromHelps(string(pci), string(mmio))
-		if !ok {
-			slog.Warn("guest offload probe: device help named none of the canonical properties; keeping the full suppression set for this binary",
-				"qemu", binary)
-			s.byArch[arch] = sets
-			continue
-		}
-		if len(sets.PCI) < len(guestOffloadSuppressionProps) || len(sets.MMIO) < len(guestOffloadSuppressionProps) {
-			slog.Info("guest offload probe: QEMU accepts a reduced suppression set",
-				"qemu", binary, "pci", len(sets.PCI), "mmio", len(sets.MMIO),
-				"canonical", len(guestOffloadSuppressionProps))
-		}
-		s.byArch[arch] = sets
+// OffloadSuppression caches the probed suppression sets per architecture,
+// keyed by the resolved QEMU executable's identity: a package change makes
+// the next emission re-probe that binary, so launches never carry a stale set
+// across an upgrade or a downgrade. A nil OffloadSuppression — the policy
+// default — emits today's devices unchanged.
+type OffloadSuppression struct {
+	mu     sync.Mutex
+	byArch map[string]cachedSets
+}
+
+type cachedSets struct {
+	identity binaryIdentity
+	sets     ModelSets
+}
+
+// NewOffloadSuppression returns an empty probe cache; emission populates it
+// per architecture from the resolved QEMU binary, and Prime logs the probe at
+// daemon startup.
+func NewOffloadSuppression() *OffloadSuppression {
+	return &OffloadSuppression{byArch: map[string]cachedSets{}}
+}
+
+// Prime probes the given architectures now, so the probe result is logged at
+// daemon startup; later emissions reuse the cached sets until the executable
+// changes.
+func (s *OffloadSuppression) Prime(archs ...string) {
+	for _, arch := range archs {
+		s.forArch(arch)
 	}
-	if len(s.byArch) == 0 {
-		slog.Warn("guest offload probe: no QEMU binary probed; every arch keeps the full suppression set")
+}
+
+// forArch returns the per-model suppression sets for the QEMU binary that
+// resolves for this architecture, re-probing when the executable changed
+// since the last probe. An architecture whose binary cannot be resolved or
+// stat'd gets the full canonical set: fail closed rather than emit
+// offload-capable devices unverified.
+func (s *OffloadSuppression) forArch(arch string) ModelSets {
+	binary, err := resolveQEMUBinary(arch)
+	if err != nil {
+		return fullModelSets()
+	}
+	identity, err := identifyBinary(binary)
+	if err != nil {
+		return fullModelSets()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cached, ok := s.byArch[arch]; ok && cached.identity == identity {
+		return cached.sets
+	}
+	sets := probeBinary(binary)
+	s.byArch[arch] = cachedSets{identity: identity, sets: sets}
+	return sets
+}
+
+// probeBinary probes one QEMU executable's two device models independently: a
+// model whose help cannot be read — an exec failure, or output naming none of
+// the canonical properties — keeps the full canonical set for that model
+// alone, and the model that probed cleanly keeps its filtered set.
+func probeBinaryImpl(binary string) ModelSets {
+	sets := ModelSets{PCI: guestOffloadSuppressionProps, MMIO: guestOffloadSuppressionProps}
+	for _, model := range []struct {
+		name  string
+		props *[]string
+	}{
+		{"virtio-net-pci", &sets.PCI},
+		{"virtio-net-device", &sets.MMIO},
+	} {
+		out, err := exec.Command(binary, "-device", model.name+",help").Output()
+		if err != nil {
+			slog.Warn("guest offload probe: QEMU device help failed; keeping the full suppression set for this model",
+				"qemu", binary, "model", model.name, "err", err)
+			continue
+		}
+		filtered := filterSuppressionProps(string(out))
+		if len(filtered) == 0 {
+			slog.Warn("guest offload probe: device help named none of the canonical properties; keeping the full suppression set for this model",
+				"qemu", binary, "model", model.name)
+			continue
+		}
+		*model.props = filtered
+	}
+	if len(sets.PCI) == len(guestOffloadSuppressionProps) && len(sets.MMIO) == len(guestOffloadSuppressionProps) {
+		slog.Info("guest offload probe: QEMU accepts the full suppression set on both device models", "qemu", binary)
 	} else {
-		slog.Info("guest offload probe: suppression sets recorded per installed binary",
-			"binaries", len(s.byArch))
+		slog.Info("guest offload probe: QEMU accepts a reduced suppression set",
+			"qemu", binary, "pci", len(sets.PCI), "mmio", len(sets.MMIO),
+			"canonical", len(guestOffloadSuppressionProps))
 	}
-	return s
+	return sets
 }
 
 // virtioNetDeviceArgs builds the QMP device_add argument map for a

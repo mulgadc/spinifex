@@ -163,6 +163,7 @@ func (s *OffloadSuppression) forArch(arch string) ModelSets {
 func probeBinaryImpl(ctx context.Context, binary string) (ModelSets, error) {
 	sets := ModelSets{PCI: guestOffloadSuppressionProps, MMIO: guestOffloadSuppressionProps}
 	timedOut := false
+	verified := 0
 	for _, model := range []struct {
 		name  string
 		props *[]string
@@ -193,13 +194,18 @@ func probeBinaryImpl(ctx context.Context, binary string) (ModelSets, error) {
 			continue
 		}
 		*model.props = filtered
+		verified++
 	}
-	if len(sets.PCI) == len(guestOffloadSuppressionProps) && len(sets.MMIO) == len(guestOffloadSuppressionProps) {
+	switch {
+	case verified == 2 && len(sets.PCI) == len(guestOffloadSuppressionProps) && len(sets.MMIO) == len(guestOffloadSuppressionProps):
 		slog.Info("guest offload probe: QEMU accepts the full suppression set on both device models", "qemu", binary)
-	} else {
+	case verified == 2:
 		slog.Info("guest offload probe: QEMU accepts a reduced suppression set",
 			"qemu", binary, "pci", len(sets.PCI), "mmio", len(sets.MMIO),
 			"canonical", len(guestOffloadSuppressionProps))
+	default:
+		slog.Warn("guest offload probe: probe incomplete; unverified models keep the unverified full canonical set",
+			"qemu", binary, "verified", verified)
 	}
 	if timedOut {
 		return sets, ctx.Err()

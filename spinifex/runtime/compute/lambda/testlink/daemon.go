@@ -437,6 +437,14 @@ func (d *Daemon) run(ctx context.Context, req Request, code []byte, lib *os.File
 	if expired(hardDeadline) {
 		return refused(ErrDeadlineExpired.Error()), d.release(a), marker
 	}
+	// Firecracker builds its own virtio-net device on the tap; the offload
+	// suppression in this repository applies to the QEMU emission paths only,
+	// so under guest_offloads = "off" a Firecracker launch would boot the
+	// exact exposure the policy closes. Refuse it until the backend can
+	// enforce the contract.
+	if d.Firecracker != "" && d.GuestOffloadSuppression != nil {
+		return refused("guest_offloads = off cannot be enforced on the Firecracker backend; remove the firecracker binary or set guest_offloads = on"), d.release(a), marker
+	}
 	var cmd *exec.Cmd
 	var hk *hardKill
 	var fcAck *net.UnixConn

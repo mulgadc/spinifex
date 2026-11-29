@@ -2,6 +2,7 @@ package s3gates
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"testing"
 
@@ -53,15 +54,15 @@ func TestOrder(t *testing.T) {
 }
 
 func TestWriteRead(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gates.json")
+	path := filepath.Join(t.TempDir(), "s3gates", "gates.json")
 
-	got, err := Read(path)
+	got, err := Read(path, "")
 	require.NoError(t, err, "a missing list is an empty list")
 	require.Empty(t, got)
 
 	want := []string{"https://10.10.8.4:8443", "https://[fd00::5]:8443"}
 	require.NoError(t, Write(path, want))
-	got, err = Read(path)
+	got, err = Read(path, "")
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 
@@ -70,6 +71,36 @@ func TestWriteRead(t *testing.T) {
 	require.Equal(t, os.FileMode(fileMode), info.Mode().Perm())
 
 	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
-	_, err = Read(path)
+	_, err = Read(path, "")
 	require.Error(t, err)
+}
+
+// A list another member of the group could have replaced is refused.
+func TestReadRefusesAnUntrustedList(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "s3gates")
+	path := filepath.Join(dir, "gates.json")
+	require.NoError(t, Write(path, []string{"https://10.10.8.4:8443"}))
+	me, err := user.Current()
+	require.NoError(t, err)
+
+	_, err = Read(path, me.Username)
+	require.NoError(t, err, "a list owned by its expected writer must be read")
+
+	require.NoError(t, os.Chmod(dir, 0o770))
+	_, err = Read(path, "")
+	require.Error(t, err, "a group-writable directory must be refused")
+	require.NoError(t, os.Chmod(dir, dirMode))
+
+	require.NoError(t, os.Chmod(path, 0o660))
+	_, err = Read(path, "")
+	require.Error(t, err, "a group-writable file must be refused")
+	require.NoError(t, os.Chmod(path, fileMode))
+
+	_, err = Read(path, "root")
+	require.Error(t, err, "a list not owned by the expected writer must be refused")
+
+	link := filepath.Join(dir, "link.json")
+	require.NoError(t, os.Symlink(path, link))
+	_, err = Read(link, "")
+	require.Error(t, err, "a symlink must be refused")
 }

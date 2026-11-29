@@ -2,6 +2,7 @@ package viperblock
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"testing"
 
@@ -13,8 +14,10 @@ import (
 // Every backend this service builds carries the daemon's peer gate list, and
 // a missing or unreadable list leaves it on the local gate only.
 func TestVolumeS3ConfigFallbackHosts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gates.json")
-	cfg := &Config{S3Host: "0.0.0.0:8443", S3GateListPath: path}
+	path := filepath.Join(t.TempDir(), "s3gates", "gates.json")
+	me, err := user.Current()
+	require.NoError(t, err)
+	cfg := &Config{S3Host: "0.0.0.0:8443", S3GateListPath: path, S3GateListOwner: me.Username}
 
 	assert.Empty(t, cfg.volumeS3Config("vol-1").FallbackHosts, "no list must mean no fallback")
 

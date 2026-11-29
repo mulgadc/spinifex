@@ -34,7 +34,7 @@ const (
 	gateTookOverLog = "S3 gate took over"
 
 	// gateListPath is where the daemon renders the peer gate list.
-	gateListPath = "/run/spinifex/predastore-gates.json"
+	gateListPath = "/run/spinifex/s3gates/predastore-gates.json"
 
 	// midFaultFile is written and fsynced while the gate is frozen, and
 	// verified after the thaw.
@@ -112,7 +112,11 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 	if consoleErr != nil {
 		t.Logf("console unavailable (guest evidence only): %v", consoleErr)
 	}
-	assertNoCorruption(t, console+"\n"+bestEffort(tgt, "sudo dmesg | tail -n 400"), instanceID, fix)
+	kernel, err := harness.GuestExecTimeout(tgt, "sudo dmesg", guestAnswerBound)
+	if err != nil {
+		t.Fatalf("collect the guest kernel log after the outage: %v\n%s", err, kernel)
+	}
+	assertNoCorruption(t, console+"\n"+kernel, instanceID, fix)
 	assertStillWritable(t, tgt, dev)
 	assertWorkloadIntegrity(t, tgt, digest)
 
@@ -232,7 +236,11 @@ func observeGateOutage(t *testing.T, fix *Fixture, instanceID string, tgt harnes
 			digest = writeMidFaultFile(t, tgt)
 		}
 		last := strings.TrimSpace(bestEffort(tgt, "tail -n 1 "+progressLog))
-		t.Logf("during local gate outage: last_write=%s instance_state=%s", last, instanceStateOf(fix, instanceID))
+		state := instanceStateOf(fix, instanceID)
+		t.Logf("during local gate outage: last_write=%s instance_state=%s", last, state)
+		if state != "running" {
+			t.Errorf("instance %s was %q during the local gate outage, want running", instanceID, state)
+		}
 	}
 	return digest
 }

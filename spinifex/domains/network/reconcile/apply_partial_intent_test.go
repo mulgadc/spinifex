@@ -1667,3 +1667,68 @@ func TestS7_AFailedReReadStopsEveryLaterStage(t *testing.T) {
 		})
 	}
 }
+
+// A keyed record that names a different resource than its key stands for has
+// lost its identity, and must not let a sweep take the resource the key names.
+func TestS7_DriftPassKeepsAGuestPortWhenItsENIRecordNamesAnotherENI(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	twoVPCFixture(t).seed(t, js)
+	r, m := newTestReconciler(t)
+	r.reloadIntent = kvLoader(js)
+	r.localPorts = noLocalTaps
+	convergeFromKV(t, r, js)
+
+	putRaw(t, js, ec2vpc.KVBucketENIs, "acct.eni-a",
+		mustJSON(t, eniRecord("eni-z", "subnet-a", "vpc-a", "10.0.1.10", "02:00:00:00:00:0a", "sg-a", "")))
+	intent, err := LoadIntentFromKV(t.Context(), js, "us-east-1a")
+	if err != nil {
+		t.Fatalf("LoadIntentFromKV: %v", err)
+	}
+	err = r.Reconcile(t.Context(), intent)
+
+	if !hasPort(m, "eni-a") {
+		t.Errorf("drift pass deleted port-eni-a, whose record names eni-z")
+	}
+	if !errors.Is(err, ErrPassIncomplete) {
+		t.Errorf("Reconcile = %v, want ErrPassIncomplete", err)
+	}
+}
+
+// A record whose owner is known and in another AZ is that AZ's to repair: a bad
+// field in it must not stop reconcile here.
+func TestLoadIntentFromKV_ABadFieldInAnotherAZsRecordDoesNotStopThisAZ(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, bucket, key string
+		rec               any
+	}{
+		{"vpc cidr", ec2vpc.KVBucketVPCs, "acct.vpc-g",
+			ec2vpc.VPCRecord{VpcId: "vpc-g", CidrBlock: "bad", AZ: "us-east-1b"}},
+		{"subnet cidr", ec2vpc.KVBucketSubnets, "acct.subnet-f",
+			ec2vpc.SubnetRecord{SubnetId: "subnet-f", VpcId: "vpc-f", CidrBlock: "bad"}},
+		{"sg rule", ec2vpc.KVBucketSecurityGroups, "acct.sg-f",
+			ec2vpc.SecurityGroupRecord{GroupId: "sg-f", VpcId: "vpc-f", IngressRules: []ec2vpc.SGRule{{IpProtocol: "tcp"}}}},
+		{"eni address", ec2vpc.KVBucketENIs, "acct.eni-f",
+			eniRecord("eni-f", "subnet-f", "vpc-f", "10.9.1.999", "02:00:00:00:00:0f", "sg-f", "")},
+		{"route table target", ec2routetable.KVBucketRouteTables, "acct.rtb-f",
+			ec2routetable.RouteTableRecord{RouteTableId: "rtb-f", VpcId: "vpc-f", Routes: []ec2routetable.RouteRecord{{DestinationCidrBlock: "0.0.0.0/0"}}}},
+		{"eip address", ec2eip.KVBucketEIPs, "acct.eipalloc-f",
+			ec2eip.EIPRecord{AllocationId: "eipalloc-f", State: "associated", VpcId: "vpc-f", ENIId: "eni-f", PublicIp: "198.51.100.9", PrivateIp: "bad"}},
+		{"nat gateway address", ec2natgw.KVBucketNatGateways, "acct.nat-f",
+			ec2natgw.NatGatewayRecord{NatGatewayId: "nat-f", State: "available", VpcId: "vpc-f", PublicIp: "bad"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			js := startKV(t)
+			f := twoVPCFixture(t)
+			f.set(ec2vpc.KVBucketVPCs, "acct.vpc-f", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-f", CidrBlock: "10.9.0.0/16", AZ: "us-east-1b"}))
+			f.seed(t, js)
+			putRaw(t, js, tc.bucket, tc.key, mustJSON(t, tc.rec))
+			if _, err := partialLoad(t, js); err != nil {
+				t.Errorf("a bad field in another AZ's %s stopped this AZ: %v", tc.name, err)
+			}
+		})
+	}
+}

@@ -441,15 +441,21 @@ func (d *Daemon) run(ctx context.Context, req Request, code []byte, lib *os.File
 	// suppression in this repository applies to the QEMU emission paths only,
 	// so under guest_offloads = "off" a Firecracker launch would boot the
 	// exact exposure the policy closes. Refuse it until the backend can
-	// enforce the contract.
-	if d.Firecracker != "" && d.GuestOffloadSuppression != nil {
-		return refused("guest_offloads = off cannot be enforced on the Firecracker backend; remove the firecracker binary or set guest_offloads = on"), d.release(a), marker
-	}
 	var cmd *exec.Cmd
 	var hk *hardKill
 	var fcAck *net.UnixConn
 	fc := &vmHandle{fd: -1}
-	if d.Firecracker == "" {
+	// Firecracker builds its own virtio-net device on the tap; the offload
+	// suppression applies to the QEMU emission paths only. Under
+	// guest_offloads = "off" the launch selects the QEMU backend — which
+	// enforces the policy — rather than refusing the invocation, keeping the
+	// policy's availability guarantee: the whole VM API surface keeps working.
+	useFirecracker := d.Firecracker != "" && d.GuestOffloadSuppression == nil
+	if !useFirecracker {
+		if d.Firecracker != "" {
+			slog.Warn("Lambda test link: guest_offloads = off is not enforceable on the Firecracker backend; launching under QEMU",
+				"attempt", req.AttemptID)
+		}
 		// Re-apply the offload policy at the last moment: the NIC arguments
 		// were rendered earlier, and a QEMU package change in between would
 		// leave them probed from an executable this launch no longer runs.

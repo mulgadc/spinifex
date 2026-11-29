@@ -65,3 +65,18 @@ func TestLoadPeering_MapsRecords(t *testing.T) {
 		t.Errorf("pcx-2 = %+v, want cleanup pending, unlinked, no link address outside the link range", c)
 	}
 }
+
+// A record that names another connection than its key has lost its identity;
+// read as it is, the key's link would look gone and be removed.
+func TestLoadPeering_ARecordNamingAnotherConnectionIsAnError(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	testutil.SeedKV(t, js, PeeringBucket, map[string][]byte{
+		"pcx.pcx-1": mustJSON(t, ec2vpcpeering.PeeringRecord{
+			ID: "pcx-9", Status: ec2vpcpeering.StateActive,
+			RequesterVpcID: "vpc-a", AccepterVpcID: "vpc-b",
+		}),
+	})
+	if conns, err := LoadPeering(context.Background(), js); err == nil {
+		t.Fatalf("LoadPeering = %+v, nil; want an error for the record naming pcx-9 under pcx-1", conns)
+	}
+}

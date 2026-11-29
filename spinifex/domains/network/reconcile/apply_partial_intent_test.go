@@ -1715,6 +1715,8 @@ func TestLoadIntentFromKV_ABadFieldInAnotherAZsRecordDoesNotStopThisAZ(t *testin
 			ec2routetable.RouteTableRecord{RouteTableId: "rtb-f", VpcId: "vpc-f", Routes: []ec2routetable.RouteRecord{{DestinationCidrBlock: "0.0.0.0/0"}}}},
 		{"eip address", ec2eip.KVBucketEIPs, "acct.eipalloc-f",
 			ec2eip.EIPRecord{AllocationId: "eipalloc-f", State: "associated", VpcId: "vpc-f", ENIId: "eni-f", PublicIp: "198.51.100.9", PrivateIp: "bad"}},
+		{"igw state", ec2igw.KVBucketIGW, "acct.igw-f",
+			ec2igw.IGWRecord{InternetGatewayId: "igw-f", VpcId: "vpc-f"}},
 		{"nat gateway address", ec2natgw.KVBucketNatGateways, "acct.nat-f",
 			ec2natgw.NatGatewayRecord{NatGatewayId: "nat-f", State: "available", VpcId: "vpc-f", PublicIp: "bad"}},
 	}

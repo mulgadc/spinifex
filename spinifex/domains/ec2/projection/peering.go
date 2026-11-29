@@ -55,6 +55,18 @@ func LoadPeering(ctx context.Context, js jetstream.JetStream) ([]PeeringConnecti
 	return out, nil
 }
 
+// peeringStatuses are the states the peering store writes.
+var peeringStatuses = map[string]bool{
+	ec2vpcpeering.StateInitiatingRequest: true, ec2vpcpeering.StatePendingAcceptance: true,
+	ec2vpcpeering.StateProvisioning: true, ec2vpcpeering.StateActive: true,
+	ec2vpcpeering.StateFailed: true, ec2vpcpeering.StateRejected: true,
+	ec2vpcpeering.StateExpired: true, ec2vpcpeering.StateDeleted: true,
+	ec2vpcpeering.StateDeleting: true,
+}
+
+// KnownPeeringStatus reports whether status is one the peering store writes.
+func KnownPeeringStatus(status string) bool { return peeringStatuses[status] }
+
 func connection(rec *ec2vpcpeering.PeeringRecord) PeeringConnection {
 	c := PeeringConnection{
 		ID: rec.ID, RequesterVPC: rec.RequesterVpcID, AccepterVPC: rec.AccepterVpcID,

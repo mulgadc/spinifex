@@ -12,7 +12,6 @@ import (
 	ec2projection "github.com/mulgadc/spinifex/spinifex/domains/ec2/projection"
 	ec2routetable "github.com/mulgadc/spinifex/spinifex/domains/ec2/routetable"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
-	ec2vpcpeering "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcpeering"
 )
 
 // The usable* checks hold, for each record kind, every field an apply stage
@@ -144,21 +143,12 @@ func usableNATGW(r *ec2natgw.NatGatewayRecord) error {
 	return nil
 }
 
-// peeringStates are the states the peering store writes.
-var peeringStates = map[string]bool{
-	ec2vpcpeering.StateInitiatingRequest: true, ec2vpcpeering.StatePendingAcceptance: true,
-	ec2vpcpeering.StateProvisioning: true, ec2vpcpeering.StateActive: true,
-	ec2vpcpeering.StateFailed: true, ec2vpcpeering.StateRejected: true,
-	ec2vpcpeering.StateExpired: true, ec2vpcpeering.StateDeleted: true,
-	ec2vpcpeering.StateDeleting: true,
-}
-
 // peeringIdentity holds what every AZ reads from a connection, its own or not.
 func peeringIdentity(c *ec2projection.PeeringConnection) error {
 	switch {
 	case c.ID == "" || c.RequesterVPC == "" || c.AccepterVPC == "" || c.Status == "":
 		return errors.New("no ID, endpoint VPC or status")
-	case !peeringStates[c.Status]:
+	case !ec2projection.KnownPeeringStatus(c.Status):
 		return errors.New("unknown status")
 	}
 	return nil

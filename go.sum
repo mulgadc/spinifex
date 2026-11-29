@@ -307,8 +307,8 @@ github.com/mulgadc/northstar v1.26.1-0.20261125045204-8f755735f80a h1:AMsbdua8hd
 github.com/mulgadc/northstar v1.26.1-0.20261125045204-8f755735f80a/go.mod h1:JWfsXXizwtpsmFRVllF4otJMVDoOBdUk0nnKbDwj+Xw=
 github.com/mulgadc/predastore v1.26.1-0.20261128135001-4a552578f77a h1:W36FVjeClATcc5fLhqH04tYe9Zeaf5N8k4BshP3v+20=
 github.com/mulgadc/predastore v1.26.1-0.20261128135001-4a552578f77a/go.mod h1:g2cWn/25vvQQ6tXmgzDB7qaBlJ8s/vlL/D4l1XnEI3w=
-github.com/mulgadc/viperblock v1.26.1-0.20261129050412-547f01516349 h1:2TUTETOst/NX223/VGx7RoCOo7ghU+b/q/2mKjzekmo=
-github.com/mulgadc/viperblock v1.26.1-0.20261129050412-547f01516349/go.mod h1:FXot7vPE64HRw+bFNjs+srCgE8aXQUii+iw3hslR7nA=
+github.com/mulgadc/viperblock v1.26.1-0.20261129052952-58314f43af82 h1:SPHi0b9C/kjwco4kYrRhOTx2fXH56r8+yHWRZsQ2CZ0=
+github.com/mulgadc/viperblock v1.26.1-0.20261129052952-58314f43af82/go.mod h1:FXot7vPE64HRw+bFNjs+srCgE8aXQUii+iw3hslR7nA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/nats-io/jwt/v2 v2.8.3 h1:pqImTmlqH2zPHKNdRXO0YRyWif2diGRlrtLFJ2RxM2I=

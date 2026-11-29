@@ -233,6 +233,8 @@ func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
 	if !eligible {
 		return false
 	}
+	var reason *ec2.StateReason
+	m.Inspect(instance, func(v *VM) { reason = v.Instance.StateReason })
 	if err := m.transitionWithPrecheck(instance, StatePending); err != nil {
 		slog.Error("Could not move an isolation-fenced instance to pending", "instanceId", instance.ID, "err", err)
 		return false
@@ -241,6 +243,8 @@ func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
 		if err := m.Run(context.Background(), instance); err != nil {
 			slog.Error("Restart of an isolation-fenced instance failed; the next reconcile tries again",
 				"instanceId", instance.ID, "err", err)
+			// The launch clears the reason before it can fail; the next pass needs it.
+			m.Inspect(instance, func(v *VM) { v.Instance.StateReason = reason })
 			if terr := m.transitionWithPrecheck(instance, StateError); terr != nil {
 				slog.Error("Could not return a failed restart to error", "instanceId", instance.ID, "err", terr)
 			}

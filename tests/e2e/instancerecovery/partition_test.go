@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/mulgadc/spinifex/tests/e2e/harness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -270,6 +271,14 @@ func requireRecordFollowsTheGuest(t *testing.T, fix *Fixture, victim harness.Nod
 			"%s reads %q (reason %q) %d samples after %s rejoined, but a survivor runs it; "+
 				"the rejoining node's record write replaced the survivor's\n%s",
 			instanceID, state, reason, samples, victim.Name,
+			lazyWhy(func() string { return partitionWhy(t, victim, instanceID) }))
+		code := ""
+		if inst := describeInstance(t, fix, instanceID); inst.StateReason != nil {
+			code = aws.StringValue(inst.StateReason.Code)
+		}
+		require.Emptyf(t, code,
+			"%s reads running with reason %q, left by the rejoining node's copy, %d samples after %s rejoined\n%s",
+			instanceID, code, samples, victim.Name,
 			lazyWhy(func() string { return partitionWhy(t, victim, instanceID) }))
 		if time.Now().After(deadline) {
 			break

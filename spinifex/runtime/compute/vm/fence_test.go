@@ -4,9 +4,11 @@ package vm
 //(instance status, StateReason, the local VM map) with no exported surface.
 
 import (
-	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"os/exec"
 	"testing"
 	"time"
+
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -275,4 +277,29 @@ func TestForgetSuperseded_ReleasesTheInstanceTopics(t *testing.T) {
 	m.ForgetSuperseded(instance)
 
 	assert.Equal(t, []string{"i-moved"}, down)
+}
+
+// A restart that fails keeps the isolation reason, so the next reconcile pass
+// finds the guest and tries again.
+func TestRelaunchIsolationFenced_FailedLaunchKeepsTheReason(t *testing.T) {
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	instance := vmUsingVolume("i-lb", "vol-unused")
+	instance.EBSRequests.Requests = nil
+	instance.Status = StateRunning
+	m.Insert(instance)
+	stubGuest(t, "i-lb")
+	require.Equal(t, "i-lb", m.FenceIsolated(t.Context(), instance, "cut off"))
+	m.goroutineWg.Wait()
+	require.True(t, IsolationFenced(instance.Instance))
+
+	live := exec.Command("sleep", "300")
+	require.NoError(t, live.Start())
+	t.Cleanup(func() { _ = live.Process.Kill(); _ = live.Wait() })
+	require.NoError(t, hostprocess.WritePidFile("i-lb", live.Process.Pid))
+
+	require.True(t, m.RelaunchIsolationFenced(instance))
+	m.goroutineWg.Wait()
+
+	assert.Equal(t, StateError, m.Status(instance))
+	assert.True(t, IsolationFenced(instance.Instance), "the next pass needs the reason")
 }

@@ -1,18 +1,21 @@
 package vm
 
 import (
+	"os"
 	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/internal/testkit/deadpid"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// errorStateVM is an instance in StateError holding one data volume, with a
-// QMP client that records whether anything was sent to it.
+// errorStateVM is an instance in StateError holding a root and a data volume,
+// with a QMP client that records whether anything was sent to it.
 func errorStateVM(t *testing.T, reason string) (*VM, *atomic.Bool) {
 	t.Helper()
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
@@ -44,9 +47,11 @@ func errorStateVM(t *testing.T, reason string) (*VM, *atomic.Bool) {
 }
 
 // A fenced instance shows stopped, and AWS detaches from a stopped instance.
-// This node's copy is stale, so the export goes without a seal.
-func TestDetachVolume_FencedInstance_AbandonsWithoutSeal(t *testing.T) {
+// No guest runs, so nothing is unplugged; the export goes through the same
+// unpublish a terminate of a fenced instance uses.
+func TestDetachVolume_FencedInstance_Detaches(t *testing.T) {
 	v, qmpCalled := errorStateVM(t, fenceStateReasonCode)
+	require.NoError(t, hostprocess.WritePidFile(v.ID, deadpid.PID))
 	mounter := &fakeVolumeMounter{}
 	updater := &fakeVolumeStateUpdater{}
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: updater})
@@ -55,9 +60,9 @@ func TestDetachVolume_FencedInstance_AbandonsWithoutSeal(t *testing.T) {
 	device, err := m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
 	require.NoError(t, err)
 	assert.Equal(t, "/dev/sdf", device)
-	assert.False(t, qmpCalled.Load(), "no guest runs in StateError, so nothing is unplugged")
-	assert.Empty(t, mounter.unmountedOne, "a seal would publish the stale copy over the lease winner's")
-	assert.Equal(t, []string{"vol-1"}, mounter.abandonedOne)
+	assert.False(t, qmpCalled.Load(), "no guest runs in a fenced instance, so nothing is unplugged")
+	assert.Equal(t, []string{"vol-1"}, mounter.unmountedOne)
+	assert.Empty(t, mounter.abandoned)
 
 	calls := updater.snapshot()
 	require.Len(t, calls, 1)
@@ -74,26 +79,25 @@ func TestDetachVolume_FencedInstance_AbandonsWithoutSeal(t *testing.T) {
 	})
 }
 
-// An instance in StateError that no fence stopped was last written by this
-// node, so its export is sealed as a running detach seals it.
-func TestDetachVolume_ErrorStateNotFenced_Seals(t *testing.T) {
-	v, qmpCalled := errorStateVM(t, "Server.RecoveryFailed")
+// The fence kills its guest after it records the state, so a guest whose
+// process is still alive refuses the detach until the kill lands.
+func TestDetachVolume_FencedInstance_LiveGuestRefused(t *testing.T) {
+	v, qmpCalled := errorStateVM(t, fenceStateReasonCode)
+	require.NoError(t, hostprocess.WritePidFile(v.ID, os.Getpid()))
 	mounter := &fakeVolumeMounter{}
-	updater := &fakeVolumeStateUpdater{}
-	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: updater})
+	m := NewManagerWithDeps(Deps{VolumeMounter: mounter})
 	m.Insert(v)
 
 	_, err := m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrInvalidTransition)
 	assert.False(t, qmpCalled.Load())
-	assert.Equal(t, []string{"vol-1"}, mounter.unmountedOne)
-	assert.Empty(t, mounter.abandonedOne)
+	assert.Empty(t, mounter.unmountedOne)
 }
 
 // A failed release keeps the volume attached, as a failed seal does.
 func TestDetachVolume_FencedInstance_ReleaseFailureKeepsAttachment(t *testing.T) {
 	v, _ := errorStateVM(t, fenceStateReasonCode)
-	mounter := &fakeVolumeMounter{abandonErr: assert.AnError}
+	mounter := &fakeVolumeMounter{unmountOneErr: assert.AnError}
 	updater := &fakeVolumeStateUpdater{}
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: updater})
 	m.Insert(v)
@@ -105,7 +109,7 @@ func TestDetachVolume_FencedInstance_ReleaseFailureKeepsAttachment(t *testing.T)
 	m.Inspect(got, func(v *VM) { assert.Len(t, v.EBSRequests.Requests, 2) })
 }
 
-// The boot volume stays undetachable whatever the state.
+// The boot volume stays undetachable on a fenced instance.
 func TestDetachVolume_FencedInstance_RootStillRefused(t *testing.T) {
 	v, _ := errorStateVM(t, fenceStateReasonCode)
 	m := NewManagerWithDeps(Deps{VolumeMounter: &fakeVolumeMounter{}})
@@ -113,4 +117,33 @@ func TestDetachVolume_FencedInstance_RootStillRefused(t *testing.T) {
 
 	_, err := m.DetachVolume(t.Context(), "i-1", "vol-root", "", false)
 	require.ErrorIs(t, err, ErrVolumeNotDetachable)
+}
+
+// A StateError instance no fence stopped can be relaunched by the recovery
+// retry, so its detach stays refused.
+func TestDetachVolume_ErrorStateNotFenced_Refused(t *testing.T) {
+	v, _ := errorStateVM(t, "Server.RecoveryFailed")
+	mounter := &fakeVolumeMounter{}
+	m := NewManagerWithDeps(Deps{VolumeMounter: mounter})
+	m.Insert(v)
+
+	_, err := m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+	require.ErrorIs(t, err, ErrInvalidTransition)
+	assert.Empty(t, mounter.unmountedOne)
+}
+
+// A fence stops the guest for one volume. A second data volume is still
+// exported here and can hold the only current writes, so its detach goes
+// through the sealing unpublish, never the unsealed abandon.
+func TestDetachVolume_FencedInstance_SecondVolumeIsSealed(t *testing.T) {
+	v, _ := errorStateVM(t, fenceStateReasonCode)
+	v.EBSRequests.Requests = append(v.EBSRequests.Requests, EBSRequest{Name: "vol-2", DeviceName: "/dev/sdg"})
+	mounter := &fakeVolumeMounter{}
+	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: &fakeVolumeStateUpdater{}})
+	m.Insert(v)
+
+	_, err := m.DetachVolume(t.Context(), "i-1", "vol-2", "", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vol-2"}, mounter.unmountedOne)
+	assert.Empty(t, mounter.abandoned)
 }

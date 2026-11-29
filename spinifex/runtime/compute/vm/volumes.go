@@ -308,9 +308,21 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 		return "", ErrInstanceNotFound
 	}
 
-	if status := m.Status(instance); status != StateRunning {
+	// A fenced instance shows stopped, and AWS detaches from a stopped
+	// instance. The fence records the state before it kills the guest, so the
+	// guest must be proven gone first.
+	status := m.Status(instance)
+	fenced := false
+	if status == StateError {
+		m.Inspect(instance, func(v *VM) { fenced = VolumeFenced(v.Instance) })
+	}
+	if status != StateRunning && !fenced {
 		return "", fmt.Errorf("%w: cannot detach from instance %s in state %s",
 			ErrInvalidTransition, id, status)
+	}
+	if fenced && !qemuProvenGone(instance.ID) {
+		return "", fmt.Errorf("%w: fenced instance %s may still have a guest process",
+			ErrInvalidTransition, id)
 	}
 
 	// Serialize against concurrent attach/detach on this instance's PCIe ports.
@@ -364,7 +376,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	// context deadline above cannot interrupt a plain-mutex QMP path, so a
 	// provably-gone process must bypass it rather than wait on it. A missing PID
 	// file is ambiguous (not provably dead), so the normal QMP path still runs.
-	if !qemuConfirmedDead(instance.ID) {
+	if !fenced && !qemuConfirmedDead(instance.ID) {
 		// device_del is idempotent on DeviceNotFound so a second AWS-CLI
 		// retry can drive blockdev-del to completion when a prior detach left
 		// the guest device gone but the block node intact.

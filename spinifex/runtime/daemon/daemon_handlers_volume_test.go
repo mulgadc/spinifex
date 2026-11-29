@@ -466,3 +466,36 @@ func TestAttachVolume_RefusesACreatingVolume(t *testing.T) {
 	assert.Equal(t, "creating", meta.State)
 	assert.Empty(t, meta.AttachedInstance)
 }
+
+// A fenced record can outlive a takeover. Its node refuses the detach when the
+// cluster record names another owner, and lets its own instance through.
+func TestFencedDetachRefusal_ChecksTheClusterOwner(t *testing.T) {
+	d := createFullTestDaemonWithJetStream(t, privateJSNATSURL(t))
+	fencedReason := &ec2.StateReason{Code: aws.String("Server.VolumeFenced")}
+
+	cases := []struct {
+		name, id, owner string
+		reason          *ec2.StateReason
+		want            string
+	}{
+		{"fenced, owned elsewhere", "i-fenced-moved", "other-node", fencedReason, awserrors.ErrorIncorrectInstanceState},
+		{"fenced, owned here", "i-fenced-here", d.node, fencedReason, ""},
+		{"not fenced", "i-not-fenced", "other-node", nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := &vm.VM{
+				ID:        tc.id,
+				Status:    vm.StateError,
+				AccountID: testAccountID,
+				Instance:  &ec2.Instance{StateReason: tc.reason},
+			}
+			record := inst.Record()
+			record.Status.LastNode = tc.owner
+			require.NoError(t, d.jsManager.WriteInstanceRecord(tc.id, record))
+			d.vmMgr.Insert(inst)
+
+			assert.Equal(t, tc.want, d.fencedDetachRefusal(t.Context(), inst))
+		})
+	}
+}

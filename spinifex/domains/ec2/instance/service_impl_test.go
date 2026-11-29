@@ -4073,6 +4073,22 @@ func TestStopOrTerminateInstance_AlreadyStoppedIsNoOp(t *testing.T) {
 	}
 }
 
+// A StateError instance no fence stopped can be relaunched by the recovery
+// retry, so a stop that reported success would be wrong; it stays refused.
+func TestStopOrTerminateInstance_ErrorStateNotFencedRefused(t *testing.T) {
+	id := "i-recovery-failed"
+	inst := &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String("Server.RecoveryFailed")}}
+	mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: vm.StateError, Instance: inst}})
+	v, _ := mgr.Get(id)
+	svc := &InstanceServiceImpl{vmMgr: mgr}
+	err := svc.StopOrTerminateInstance(context.Background(), v, ec2v1.EC2InstanceCommand{
+		ID:         id,
+		Attributes: ec2v1.EC2CommandAttributes{StopInstance: true},
+	})
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorIncorrectInstanceState, err.Error())
+}
+
 // A stop of an instance shutting down is still refused.
 func TestStopOrTerminateInstance_InvalidTransition(t *testing.T) {
 	id := "i-shutting-down"

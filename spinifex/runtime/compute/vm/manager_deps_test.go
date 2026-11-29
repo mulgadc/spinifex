@@ -136,7 +136,6 @@ type fakeVolumeMounter struct {
 	mounted, unmounted       []string
 	mountedOne, unmountedOne []string
 	abandoned                []string
-	abandonedOne             []string
 	abandonErr               error
 	mountErr                 error
 	mountOneErr              error
@@ -205,14 +204,6 @@ func (f *fakeVolumeMounter) UnmountOne(_ context.Context, _ string, req EBSReque
 	f.mu.Lock()
 	f.unmountedOne = append(f.unmountedOne, req.Name)
 	err := f.unmountOneErr
-	f.mu.Unlock()
-	return err
-}
-
-func (f *fakeVolumeMounter) AbandonOne(_ context.Context, _ string, req EBSRequest, _ string) error {
-	f.mu.Lock()
-	f.abandonedOne = append(f.abandonedOne, req.Name)
-	err := f.abandonErr
 	f.mu.Unlock()
 	return err
 }

@@ -56,6 +56,72 @@ func newHotPlugTestVMWithPlumber(t *testing.T, slots int) (*Manager, *VM, *StubD
 	return mgr, v, stub, plumber
 }
 
+// TestHotPlugENI_OffloadPolicySuppression pins the hot-plug half of the
+// offload contract through the real pipeline: with the policy off, the
+// device_add map carries the probed PCI suppression set as false; with the
+// default policy — nil deps — it carries none of it.
+func TestHotPlugENI_OffloadPolicySuppression(t *testing.T) {
+	suppression := NewOffloadSuppression(map[string]ModelSets{
+		"x86_64": {PCI: []string{"csum", "guest_csum", "ctrl_guest_offloads"}, MMIO: []string{"csum"}},
+	})
+	for _, tc := range []struct {
+		name      string
+		suppress  *OffloadSuppression
+		wantFalse []string
+		absent    []string
+	}{
+		{"off policy", suppression, []string{"csum", "guest_csum", "ctrl_guest_offloads"}, []string{"gso", "host_tso4"}},
+		{"default policy", nil, nil, []string{"csum", "guest_csum", "ctrl_guest_offloads"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := NewManagerWithDeps(Deps{NetworkPlumber: &fakeNetworkPlumber{}, GuestOffloadSuppression: tc.suppress})
+			stub := NewStubDeviceController()
+			v := &VM{
+				ID:        "i-test",
+				Status:    StateRunning,
+				QMPClient: &qmp.QMPClient{},
+				Config:    Config{Architecture: "x86_64"},
+				ENIRequests: ENIRequests{
+					AvailableSlots:  []int{1},
+					AttachedByENIID: map[string]int{},
+				},
+			}
+			mgr.Insert(v)
+			origFactory := newDeviceController
+			newDeviceController = func(*VM) DeviceController { return stub }
+			origSleep := eniPipelineSleep
+			eniPipelineSleep = func(time.Duration) {}
+			t.Cleanup(func() {
+				newDeviceController = origFactory
+				eniPipelineSleep = origSleep
+			})
+
+			if _, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01"); err != nil {
+				t.Fatalf("HotPlugENI: %v", err)
+			}
+			var deviceArgs map[string]any
+			for _, c := range stub.Calls() {
+				if c.Execute == "device_add" {
+					deviceArgs = c.Args
+				}
+			}
+			if deviceArgs == nil {
+				t.Fatalf("no device_add call; calls=%+v", stub.Calls())
+			}
+			for _, prop := range tc.wantFalse {
+				if got, ok := deviceArgs[prop]; !ok || got != false {
+					t.Errorf("deviceArgs[%s] = %v ok=%v, want false: %s must be suppressed on the hot-plugged NIC", prop, got, ok, prop)
+				}
+			}
+			for _, prop := range tc.absent {
+				if _, ok := deviceArgs[prop]; ok {
+					t.Errorf("deviceArgs[%s] present: %s must not be touched under this policy", prop, prop)
+				}
+			}
+		})
+	}
+}
+
 func TestHotPlugENI_SuccessPath(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 2)
 

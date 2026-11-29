@@ -32,7 +32,7 @@ require (
 	github.com/mulgadc/bluebottle v1.26.1-0.20261125044928-fca9b34556dd
 	github.com/mulgadc/northstar v1.26.1-0.20261125045204-8f755735f80a
 	github.com/mulgadc/predastore v1.26.1-0.20261128135001-4a552578f77a
-	github.com/mulgadc/viperblock v1.26.1-0.20261128152550-2616b948f86d
+	github.com/mulgadc/viperblock v1.26.1-0.20261129050412-547f01516349
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.4.17

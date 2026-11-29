@@ -392,11 +392,11 @@ func applyConfigUpdate(ctx context.Context, vb *viperblock.VB, volumeConfig json
 func (cfg *Config) volumeS3Config(volumeName string) s3.S3Config {
 	cfg.s3HTTPClientOnce.Do(func() { cfg.s3HTTPClient = s3.NewHTTPClient() })
 	return s3.S3Config{
-		VolumeName: volumeName,
-		Bucket:     cfg.Bucket,
-		Region:     cfg.Region,
-		AccessKey:  cfg.AccessKey,
-		SecretKey:  cfg.SecretKey,
+		VolumeName:    volumeName,
+		Bucket:        cfg.Bucket,
+		Region:        cfg.Region,
+		AccessKey:     cfg.AccessKey,
+		SecretKey:     cfg.SecretKey,
 		Host:          netaddr.DialTarget(cfg.S3Host),
 		FallbackHosts: cfg.s3FallbackHosts(),
 		HTTPClient:    cfg.s3HTTPClient,

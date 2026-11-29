@@ -1,0 +1,111 @@
+package snapshot
+
+import (
+	"testing"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const fencedList = `["` + ebsmetadata.SnapshotIndexDeleteFence + `"]`
+
+func (f *pendingFixture) markVolumeDeleting() {
+	f.t.Helper()
+	volume, err := f.metadata.GetVolume(f.t.Context(), testAccountID, pendingVolumeID)
+	require.NoError(f.t, err)
+	volume.State = string(ebsprovider.VolumeStateDeleting)
+	require.NoError(f.t, f.metadata.PutVolume(f.t.Context(), volume))
+}
+
+func (f *pendingFixture) fenceVolume() {
+	f.t.Helper()
+	_, err := f.refs.Put(f.t.Context(), pendingVolumeID, []byte(fencedList))
+	require.NoError(f.t, err)
+}
+
+func (f *pendingFixture) assertNoSnapshotTaken() {
+	f.t.Helper()
+	assert.Zerof(f.t, f.provider.creates, "ADR-0003:S2: no provider snapshot may be taken of a volume being deleted (snapshot/service_impl.go createSnapshot)")
+	for _, doc := range f.docs() {
+		assert.Truef(f.t, doc.Hidden(), "ADR-0003:S2: a refused snapshot leaves no visible document, found %s", doc.SnapshotID)
+	}
+	ids, _ := ebsmetadata.SnapshotIDsOf(f.refsOf(pendingVolumeID))
+	assert.Emptyf(f.t, ids, "ADR-0003:S2: a refused snapshot leaves no index entry")
+}
+
+// Verifies: ADR-0003:S2. A delete "prevents new dependants": once DeleteVolume
+// has recorded the volume deleting, the reclaim reaper deletes its chunks, so
+// a snapshot taken then would name data that is about to go.
+func TestS2_CreateSnapshotRefusesADeletingVolume(t *testing.T) {
+	f := newPendingFixture(t)
+	f.markVolumeDeleting()
+
+	_, err := f.create(f.node(nodeA))
+	require.Errorf(t, err, "ADR-0003:S2: CreateSnapshot must refuse a deleting volume (snapshot/service_impl.go CreateSnapshot: refuse State==deleting)")
+	code, _ := clientErrorDetail(t, err)
+	assert.Equal(t, awserrors.ErrorIncorrectState, code)
+	f.assertNoSnapshotTaken()
+}
+
+// Verifies: ADR-0003:S2. DeleteVolume fences the volume's index key after
+// CreateSnapshot read the volume as available: the reference write sees the
+// fence, and the snapshot backs out before the provider is called.
+func TestS2_CreateSnapshotBacksOutOfAFencedVolume(t *testing.T) {
+	f := newPendingFixture(t)
+	svc := f.node(nodeA)
+	svc.crashAt = func(step createStep) bool {
+		if step == stepRecorded {
+			f.fenceVolume()
+		}
+		return false
+	}
+
+	_, err := f.create(svc)
+	require.Errorf(t, err, "ADR-0003:S2: the reference write must refuse a fenced key (snapshot/service_impl.go addSnapshotRef)")
+	code, _ := clientErrorDetail(t, err)
+	assert.Equal(t, awserrors.ErrorIncorrectState, code)
+	f.assertNoSnapshotTaken()
+	_, fenced := ebsmetadata.SnapshotIDsOf(f.refsOf(pendingVolumeID))
+	assert.True(t, fenced, "the fence stays for the reclaim reaper")
+}
+
+// Verifies: ADR-0003:S2. A create that crashed before its reference leaves a
+// pending document; once the volume is fenced the reaper marks it error and
+// never repeats the create.
+func TestS2_PendingSnapshotOfAFencedVolumeErrors(t *testing.T) {
+	f := newPendingFixture(t)
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-fenced0000001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, false)
+	f.fenceVolume()
+
+	f.sweep(f.node(nodeA))
+	doc, ok := f.doc("snap-fenced0000001")
+	require.True(t, ok)
+	assert.Equalf(t, snapshotStateError, doc.State, "ADR-0003:S2: a snapshot of a fenced volume can never be restorable (snapshot/pending_reaper.go repeat)")
+	assert.Zerof(t, f.provider.creates, "ADR-0003:S2: the reaper must not repeat a create on a fenced volume")
+}
+
+// Verifies: ADR-0003:S2. The reclaim reaper has deleted the volume and its
+// fence before a pending snapshot of it is recovered: the repeat cannot make
+// a snapshot of a volume the provider no longer holds, and it errors.
+func TestS2_PendingSnapshotOfAReclaimedVolumeErrors(t *testing.T) {
+	f := newPendingFixture(t)
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-reclaimed00001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, false)
+	require.NoError(t, f.metadata.DeleteVolume(t.Context(), testAccountID, pendingVolumeID))
+	require.NoError(t, f.mem.DeleteVolume(t.Context(), ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: pendingVolumeID}))
+
+	f.sweep(f.node(nodeA))
+	doc, ok := f.doc("snap-reclaimed00001")
+	require.True(t, ok)
+	assert.Equal(t, snapshotStateError, doc.State)
+	_, held := f.mem.Snapshot("snap-reclaimed00001")
+	assert.Falsef(t, held, "ADR-0003:S2: no provider snapshot of a reclaimed volume exists")
+}

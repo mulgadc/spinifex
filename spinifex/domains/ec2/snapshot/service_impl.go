@@ -426,6 +426,18 @@ func (s *SnapshotServiceImpl) createSnapshot(ctx context.Context, doc ebsmetadat
 	if crash(stepReferenced) {
 		return nil, errCreateCrashed
 	}
+	// A reclaim that finished before the reference write left no fence to
+	// refuse it, and removed the volume first, so the source is read again.
+	if gone, err := s.sourceGone(ctx, doc); err != nil || gone {
+		slog.WarnContext(ctx, "CreateSnapshot refused: its volume is gone or being deleted", "snapshotId", snapshotID, "volumeId", volumeID, "err", err)
+		if s.rollBackCreate(ctx, doc, crash) {
+			return nil, errCreateCrashed
+		}
+		if err != nil {
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		return nil, errors.New(awserrors.ErrorIncorrectState)
+	}
 	if hooks.Recorded != nil {
 		if err := hooks.Recorded(ctx); err != nil {
 			slog.ErrorContext(ctx, "CreateSnapshot failed to record the image beside its snapshot", "snapshotId", snapshotID, "err", err)
@@ -1238,6 +1250,24 @@ func (s *SnapshotServiceImpl) CopySnapshot(ctx context.Context, input *ec2.CopyS
 
 // addSnapshotRef adds snapshotID to the volume's snapshot list in KV.
 // Uses CAS (Create/Update with revision) to prevent lost updates under concurrency.
+// sourceGone reports a source volume whose chunks are going or gone: its
+// document is deleting, or it has no document and the provider holds no such
+// volume. A volume with no document that the provider holds is not gone.
+func (s *SnapshotServiceImpl) sourceGone(ctx context.Context, doc ebsmetadata.Snapshot) (bool, error) {
+	volume, err := s.metadata.GetVolume(ctx, doc.OwnerID, doc.VolumeID)
+	if err == nil {
+		return volume.State == string(ebsprovider.VolumeStateDeleting), nil
+	}
+	if !objectstore.IsNoSuchKeyError(err) {
+		return false, err
+	}
+	_, err = s.provider.GetVolume(ctx, ebsprovider.GetVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: doc.VolumeID})
+	if errors.Is(err, ebsprovider.ErrNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
 // errVolumeDeleting is a reference refused because DeleteVolume has fenced the
 // volume's index key: the volume's chunks are about to be deleted.
 var errVolumeDeleting = errors.New("the volume is being deleted")

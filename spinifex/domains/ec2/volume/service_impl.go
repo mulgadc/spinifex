@@ -1424,6 +1424,17 @@ func (s *VolumeServiceImpl) DeleteVolume(ctx context.Context, input *ec2.DeleteV
 	return &ec2.DeleteVolumeOutput{}, nil
 }
 
+// firstSnapshotID returns the first snapshot ID in a volume's index list,
+// without copying it; the delete decision needs only one.
+func firstSnapshotID(list []string) (string, bool) {
+	for _, id := range list {
+		if id != ebsmetadata.SnapshotIndexDeleteFence {
+			return id, true
+		}
+	}
+	return "", false
+}
+
 // fenceAttempts bounds the compare-and-set retries of fenceVolumeForDelete.
 const fenceAttempts = 8
 
@@ -1450,11 +1461,10 @@ func (s *VolumeServiceImpl) fenceVolumeForDelete(ctx context.Context, accountID,
 				return errors.New(awserrors.ErrorServerInternal)
 			}
 		}
-		ids, fenced := ebsmetadata.SnapshotIDsOf(list)
-		if len(ids) > 0 {
-			return s.snapshotInUseError(ctx, accountID, volumeID, ids)
+		if first, ok := firstSnapshotID(list); ok {
+			return s.snapshotInUseError(ctx, accountID, volumeID, first)
 		}
-		if fenced {
+		if ebsmetadata.HasDeleteFence(list) {
 			return nil
 		}
 		value, err := json.Marshal(append(list, ebsmetadata.SnapshotIndexDeleteFence))
@@ -1501,12 +1511,12 @@ func (s *VolumeServiceImpl) unfenceDeletedVolume(ctx context.Context, volumeID s
 
 // snapshotInUseError is the VolumeInUse refusal for a volume that has
 // snapshots, naming one only when the caller owns it.
-func (s *VolumeServiceImpl) snapshotInUseError(ctx context.Context, accountID, volumeID string, snapshots []string) error {
-	slog.ErrorContext(ctx, "DeleteVolume blocked: volume has snapshots", "volumeId", volumeID, "snapshots", len(snapshots))
+func (s *VolumeServiceImpl) snapshotInUseError(ctx context.Context, accountID, volumeID string, first string) error {
+	slog.ErrorContext(ctx, "DeleteVolume blocked: volume has snapshots", "volumeId", volumeID, "snapshot", first)
 	// The metadata read sees only the caller's prefix, so a snapshot is named
 	// only when the caller owns it and DescribeSnapshots would show it.
-	if snap, err := s.metadata.GetSnapshot(ctx, accountID, snapshots[0]); err == nil && !snap.Hidden() {
-		return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because snapshot '%s' depends on it", volumeID, snapshots[0])
+	if snap, err := s.metadata.GetSnapshot(ctx, accountID, first); err == nil && !snap.Hidden() {
+		return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because snapshot '%s' depends on it", volumeID, first)
 	}
 	return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because a snapshot depends on it", volumeID)
 }

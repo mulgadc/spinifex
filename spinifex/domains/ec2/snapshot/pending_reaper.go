@@ -449,7 +449,7 @@ func (r *PendingSnapshotReaper) write(ctx context.Context, doc ebsmetadata.Snaps
 // cannot be missed. gone means the snapshot can never be restorable and holds
 // no reference; ok is false when a read failed and the sweep should retry.
 func (r *PendingSnapshotReaper) secureSource(ctx context.Context, doc ebsmetadata.Snapshot) (gone, ok bool) {
-	gone, err := r.sourceGone(ctx, doc)
+	gone, err := r.svc.sourceGone(ctx, doc)
 	if err == nil && !gone {
 		switch rerr := r.svc.ensureSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID); {
 		case errors.Is(rerr, errVolumeDeleting):
@@ -457,7 +457,7 @@ func (r *PendingSnapshotReaper) secureSource(ctx context.Context, doc ebsmetadat
 		case rerr != nil:
 			err = rerr
 		default:
-			gone, err = r.sourceGone(ctx, doc)
+			gone, err = r.svc.sourceGone(ctx, doc)
 			if err == nil && gone {
 				err = r.svc.removeSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID)
 			}
@@ -473,24 +473,6 @@ func (r *PendingSnapshotReaper) secureSource(ctx context.Context, doc ebsmetadat
 			"snapshotId", doc.SnapshotID, "volumeId", doc.VolumeID)
 	}
 	return gone, true
-}
-
-// sourceGone reports a source volume whose chunks are going or gone: its
-// document is deleting, or it has no document and the provider holds no such
-// volume. A volume with no document that the provider holds is not gone.
-func (r *PendingSnapshotReaper) sourceGone(ctx context.Context, doc ebsmetadata.Snapshot) (bool, error) {
-	volume, err := r.svc.metadata.GetVolume(ctx, doc.OwnerID, doc.VolumeID)
-	if err == nil {
-		return volume.State == string(ebsprovider.VolumeStateDeleting), nil
-	}
-	if !objectstore.IsNoSuchKeyError(err) {
-		return false, err
-	}
-	_, err = r.svc.provider.GetVolume(ctx, ebsprovider.GetVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: doc.VolumeID})
-	if errors.Is(err, ebsprovider.ErrNotFound) {
-		return true, nil
-	}
-	return false, err
 }
 
 // dropRefIfDeleted removes doc's reference again when its document is gone: a

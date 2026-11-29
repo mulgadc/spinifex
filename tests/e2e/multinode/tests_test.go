@@ -107,6 +107,12 @@ func TestMultinodeVPCPeering(t *testing.T) {
 	runMultinodeVPCPeering(t, requireMultiNodeFixture(t))
 }
 
+// TestMultinodeNetworkPartialIntentKeepsGuest is sequential: it damages one
+// ENI record, which stops every vpcd pass in the AZ until it is restored.
+func TestMultinodeNetworkPartialIntentKeepsGuest(t *testing.T) {
+	runNetworkPartialIntentKeepsGuest(t, requireMultiNodeFixture(t))
+}
+
 // TestMultinodeVPCGatewayEndpoint is sequential: it reuses the spread topology
 // (10.100.0.0/16 and the nat-spread placement group) that TestMultinodeSpread owns.
 func TestMultinodeVPCGatewayEndpoint(t *testing.T) {

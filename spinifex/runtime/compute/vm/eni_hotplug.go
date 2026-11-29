@@ -117,11 +117,12 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 	// hot-plugged NIC gets the same contract a launched one does.
 	// Step 3: QMP device_add. The offload suppression set rides along: a
 	// hot-plugged NIC gets the same contract a launched one does. The set is
-	// filtered to what the RUNNING QEMU accepts — a surviving VM across a
-	// QEMU upgrade runs a process that predates the newly probed properties,
-	// and a property it cannot accept would fail the hot-plug. A nil policy —
-	// the default — passes no properties; a capability check that cannot run
-	// keeps the probed set, whose own probe already failed closed.
+	// the full canonical contract filtered to what the RUNNING QEMU reports
+	// through device-list-properties — the running process's capabilities are
+	// the truth for this VM, whether it predates an upgrade or a rollback. A
+	// nil policy — the default — passes no properties; a capability check
+	// that cannot run keeps the startup probe's set for this architecture,
+	// which itself failed closed.
 	var offloadSuppression []string
 	if s := m.deps.GuestOffloadSuppression; s != nil {
 		offloadSuppression = s.forArch(instance.Config.Architecture).PCI
@@ -133,8 +134,8 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 			for _, p := range accepted {
 				acceptedSet[p] = true
 			}
-			filtered := make([]string, 0, len(offloadSuppression))
-			for _, prop := range offloadSuppression {
+			filtered := make([]string, 0, len(guestOffloadSuppressionProps))
+			for _, prop := range guestOffloadSuppressionProps {
 				if acceptedSet[prop] {
 					filtered = append(filtered, prop)
 				}

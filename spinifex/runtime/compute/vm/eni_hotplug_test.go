@@ -71,8 +71,14 @@ func TestHotPlugENI_OffloadPolicySuppression(t *testing.T) {
 		wantFalse []string
 		absent    []string
 	}{
-		{"off policy, running QEMU accepts all", suppression, []string{"csum", "guest_csum", "ctrl_guest_offloads", "mac", "netdev"}, []string{"csum", "guest_csum", "ctrl_guest_offloads"}, []string{"gso", "host_tso4"}},
-		{"off policy, running QEMU predates a property", suppression, []string{"csum", "ctrl_guest_offloads", "mac", "netdev"}, []string{"csum", "ctrl_guest_offloads"}, []string{"guest_csum", "gso"}},
+		// A running process that accepts everything gets the full canonical set.
+		{"off policy, running QEMU accepts all", suppression,
+			append(append([]string{}, wantSuppression...), "mac", "netdev"), wantSuppression, nil},
+		// A rollback: the running process only knows the stable core, so the
+		// filter derives exactly what it can honor from the full contract.
+		{"off policy, running QEMU predates a property", suppression, []string{"csum", "ctrl_guest_offloads", "mac", "netdev"},
+			[]string{"csum", "ctrl_guest_offloads"},
+			[]string{"guest_csum", "gso", "guest_tso4", "guest_tso6", "guest_ecn", "guest_ufo", "guest_uso4", "guest_uso6", "host_tso4", "host_tso6", "host_ecn", "host_ufo", "host_uso"}},
 		{"default policy", nil, nil, nil, []string{"csum", "guest_csum", "ctrl_guest_offloads"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

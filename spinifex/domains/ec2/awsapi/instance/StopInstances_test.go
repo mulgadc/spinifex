@@ -223,3 +223,29 @@ func TestStopInstances_MixedBatchWithUnknownIDFails(t *testing.T) {
 	assert.EqualError(t, err, "The instance ID 'i-587b21c4147f9d9d8' does not exist: "+awserrors.ErrorInvalidInstanceIDNotFound)
 	assert.Nil(t, output)
 }
+
+// An owner holding an instance that shows stopped (a fence leaves it in its
+// running set) answers previousStatus stopped, and AWS reports a no-op.
+func TestStopInstances_OwnerReportsAlreadyStopped(t *testing.T) {
+	t.Parallel()
+	_, nc := startTestNATSServer(t)
+
+	instanceID := "i-0f1e2d3c4b5a69788"
+	_, err := nc.Subscribe("ec2.cmd."+instanceID, func(msg *nats.Msg) {
+		_ = msg.Respond([]byte(`{"status":"stopped","previousStatus":"stopped","instanceId":"` + instanceID + `"}`))
+	})
+	require.NoError(t, err)
+
+	output, err := StopInstances(context.Background(), &ec2.StopInstancesInput{
+		InstanceIds: []*string{aws.String(instanceID)},
+	}, nc, "123456789012")
+
+	require.NoError(t, err)
+	require.Len(t, output.StoppingInstances, 1)
+	sc := output.StoppingInstances[0]
+	assert.Equal(t, instanceID, *sc.InstanceId)
+	assert.Equal(t, int64(80), *sc.CurrentState.Code)
+	assert.Equal(t, "stopped", *sc.CurrentState.Name)
+	assert.Equal(t, int64(80), *sc.PreviousState.Code)
+	assert.Equal(t, "stopped", *sc.PreviousState.Name)
+}

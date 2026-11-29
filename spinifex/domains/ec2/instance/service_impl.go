@@ -1349,6 +1349,10 @@ func terminationProtectedError(instanceID string) error {
 		"The instance '%s' may not be terminated. Modify its 'disableApiTermination' instance attribute and try again.", instanceID)
 }
 
+// ErrInstanceAlreadyStopped is StopOrTerminateInstance's answer for a stop of
+// an instance the API shows as stopped, which AWS reports as a no-op success.
+var ErrInstanceAlreadyStopped = errors.New("instance is already stopped")
+
 // StopOrTerminateInstance handles an ec2.cmd stop or terminate. Validates the
 // transition synchronously, then dispatches Stop/Terminate in a goroutine.
 func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, instance *vm.VM, command ec2v1.EC2InstanceCommand) error {

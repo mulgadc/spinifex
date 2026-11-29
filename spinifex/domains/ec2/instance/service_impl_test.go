@@ -4049,9 +4049,34 @@ func TestStopOrTerminateInstance_TerminateIdempotent(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Every status the API shows as stopped answers a stop with the no-op
+// sentinel, as AWS does, and leaves the record as it was.
+func TestStopOrTerminateInstance_AlreadyStoppedIsNoOp(t *testing.T) {
+	for _, status := range []vm.InstanceState{vm.StateStopped, vm.StateError} {
+		t.Run(string(status), func(t *testing.T) {
+			id := "i-stopped"
+			inst := &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String("Server.VolumeFenced")}}
+			mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: status, DesiredState: vm.DesiredRunning, Instance: inst}})
+			v, _ := mgr.Get(id)
+			svc := &InstanceServiceImpl{vmMgr: mgr}
+			err := svc.StopOrTerminateInstance(context.Background(), v, ec2v1.EC2InstanceCommand{
+				ID:         id,
+				Attributes: ec2v1.EC2CommandAttributes{StopInstance: true},
+			})
+			require.ErrorIs(t, err, ErrInstanceAlreadyStopped)
+			mgr.Inspect(v, func(v *vm.VM) {
+				assert.Equal(t, status, v.Status)
+				assert.Equal(t, vm.DesiredRunning, v.DesiredState, "a no-op stop must not change the desired state")
+				assert.True(t, vm.VolumeFenced(v.Instance), "a no-op stop must keep the fence reason")
+			})
+		})
+	}
+}
+
+// A stop of an instance shutting down is still refused.
 func TestStopOrTerminateInstance_InvalidTransition(t *testing.T) {
-	id := "i-stopped"
-	mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: vm.StateStopped}})
+	id := "i-shutting-down"
+	mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: vm.StateShuttingDown}})
 	v, _ := mgr.Get(id)
 	svc := &InstanceServiceImpl{vmMgr: mgr}
 	err := svc.StopOrTerminateInstance(context.Background(), v, ec2v1.EC2InstanceCommand{

@@ -228,13 +228,15 @@ func TestOffloadSuppression_ProbeTimeoutFailsClosed(t *testing.T) {
 	s := NewOffloadSuppression()
 	assert.Equal(t, fullModelSets(), s.forArch("x86_64"), "a stalled probe keeps the full set")
 
-	// The timeout is not cached: the next emission probes again (and stalls
-	// again), so the sets are never pinned to a failed probe.
-	assert.Equal(t, fullModelSets(), s.forArch("x86_64"))
+	// The timeout result is cached for this executable's identity: every NIC
+	// of a launch reuses one resolution instead of stalling once per NIC,
+	// and the fallback is the strictest set, so caching it only ever
+	// over-suppresses. A changed executable re-probes.
 	s.mu.Lock()
-	_, cached := s.byArch["x86_64"]
+	cached, ok := s.byArch["x86_64"]
 	s.mu.Unlock()
-	assert.False(t, cached, "a timed-out probe must not be cached")
+	assert.True(t, ok, "the timed-out probe is cached for this identity")
+	assert.Equal(t, fullModelSets(), cached.sets)
 }
 
 // TestProbeBinary_TimeoutKeepsCompletedModel pins the timeout shape: a model

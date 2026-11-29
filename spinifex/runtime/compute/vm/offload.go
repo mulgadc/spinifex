@@ -142,11 +142,12 @@ func (s *OffloadSuppression) forArch(arch string) ModelSets {
 	sets, err := probeBinary(ctx, binary)
 	if err != nil {
 		// Models whose probes completed keep their results; the timed-out
-		// model carries the full canonical set. Not cached: the next
-		// emission retries instead of pinning a stalled probe.
+		// model carries the full canonical set. The result is cached for
+		// this executable's identity: every NIC of a launch reuses one
+		// resolution, the fallback is the strictest set so caching it only
+		// ever over-suppresses, and a changed executable re-probes.
 		slog.Warn("guest offload probe: QEMU device help did not answer in time; incomplete models keep the full suppression set",
 			"qemu", binary, "timeout", guestOffloadProbeTimeout, "err", err)
-		return sets
 	}
 	s.mu.Lock()
 	s.byArch[arch] = cachedSets{identity: identity, sets: sets}
@@ -169,7 +170,11 @@ func probeBinaryImpl(ctx context.Context, binary string) (ModelSets, error) {
 		{"virtio-net-pci", &sets.PCI},
 		{"virtio-net-device", &sets.MMIO},
 	} {
-		out, err := exec.CommandContext(ctx, binary, "-device", model.name+",help").Output()
+		cmd := exec.CommandContext(ctx, binary, "-device", model.name+",help")
+		// A wrapper that spawns a child holding stdout must not keep Output
+		// waiting past the deadline: bound the post-kill wait.
+		cmd.WaitDelay = 2 * time.Second
+		out, err := cmd.Output()
 		if err != nil {
 			if ctx.Err() != nil {
 				// This model's probe did not complete: it keeps the full

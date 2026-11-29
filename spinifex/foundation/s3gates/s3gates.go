@@ -104,7 +104,7 @@ func Write(path string, gates []string) error {
 // Read returns the list at path. A missing file is an empty list: the node
 // then uses its own gate only.
 func Read(path string) ([]string, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // path is a fixed runtime path or a test's temp file
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

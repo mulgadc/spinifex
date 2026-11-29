@@ -43,9 +43,9 @@ type NBDKitConfig struct {
 	// fallback_hosts. Empty omits the parameter.
 	FallbackHosts []string `json:"fallback_hosts"`
 
-	CacheSize  int    `json:"cache_size"`
-	ShardWAL   bool   `json:"shardwal"` // Enable sharded WAL (default false)
-	UseTCP     bool   `json:"use_tcp"`  // If true, use TCP transport; otherwise use Unix socket
+	CacheSize int  `json:"cache_size"`
+	ShardWAL  bool `json:"shardwal"` // Enable sharded WAL (default false)
+	UseTCP    bool `json:"use_tcp"`  // If true, use TCP transport; otherwise use Unix socket
 
 	// EncryptionKeyFile is the path to the shared AES-256 master key. When set,
 	// it is forwarded to the viperblock plugin so encrypted volumes open with

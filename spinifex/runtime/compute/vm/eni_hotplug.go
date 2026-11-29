@@ -115,7 +115,7 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 
 	// Step 3: QMP device_add. The offload suppression set rides along: a
 	// hot-plugged NIC gets the same contract a launched one does.
-	deviceArgs := virtioNetDeviceArgs(deviceID, busID, netdevID, mac, queues, m.deps.GuestOffloadSuppression.pciSet())
+	deviceArgs := virtioNetDeviceArgs(deviceID, busID, netdevID, mac, queues, m.deps.GuestOffloadSuppression.forArch(instance.Config.Architecture).PCI)
 	if err := dc.DeviceAdd(deviceArgs); err != nil {
 		_ = dc.NetdevDel(netdevID)
 		m.cleanupENITap(instance.ID, eniID, tapName)

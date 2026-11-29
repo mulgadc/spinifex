@@ -227,7 +227,7 @@ func TestBuildNICNetdevs_SingleNIC(t *testing.T) {
 			{MAC: "02:aa:bb:cc:dd:01", IsDefault: true},
 		},
 	}
-	res := buildNICNetdevs("i-test", input, vm.MicroVMMachineType(), 0, nil)
+	res := buildNICNetdevs("i-test", input, vm.MicroVMMachineType(), "x86_64", 0, nil)
 	require.Len(t, res.netdevs, 1)
 	require.Len(t, res.devices, 1)
 	assert.Contains(t, res.netdevs[0].Value, "tap,id=net0,")
@@ -245,7 +245,7 @@ func TestBuildNICNetdevs_TwoNICs(t *testing.T) {
 			{MAC: "02:aa:bb:cc:dd:02", IsDefault: false},
 		},
 	}
-	res := buildNICNetdevs("i-test2", input, vm.MicroVMMachineType(), 0, nil)
+	res := buildNICNetdevs("i-test2", input, vm.MicroVMMachineType(), "x86_64", 0, nil)
 	require.Len(t, res.netdevs, 2)
 	require.Len(t, res.devices, 2)
 	assert.Contains(t, res.netdevs[0].Value, "id=net0,")
@@ -266,8 +266,8 @@ func TestBuildNICNetdevs_OffloadPolicySuppression(t *testing.T) {
 			{MAC: "02:aa:bb:cc:dd:02", IsDefault: false},
 		},
 	}
-	suppression := &vm.OffloadSuppression{PCI: []string{"csum", "guest_csum", "ctrl_guest_offloads"}, MMIO: []string{"csum", "guest_csum", "ctrl_guest_offloads"}}
-	res := buildNICNetdevs("i-test7", input, vm.MicroVMMachineType(), 0, suppression)
+	suppression := vm.NewOffloadSuppression(map[string]vm.ModelSets{"x86_64": {PCI: []string{"csum", "guest_csum", "ctrl_guest_offloads"}, MMIO: []string{"csum", "guest_csum", "ctrl_guest_offloads"}}})
+	res := buildNICNetdevs("i-test7", input, vm.MicroVMMachineType(), "x86_64", 0, suppression)
 	require.Len(t, res.devices, 2)
 	for _, d := range res.devices {
 		assert.Contains(t, d.Value, ",csum=off")
@@ -275,7 +275,7 @@ func TestBuildNICNetdevs_OffloadPolicySuppression(t *testing.T) {
 		assert.Contains(t, d.Value, ",ctrl_guest_offloads=off")
 	}
 
-	on := buildNICNetdevs("i-test8", input, vm.MicroVMMachineType(), 0, nil)
+	on := buildNICNetdevs("i-test8", input, vm.MicroVMMachineType(), "x86_64", 0, nil)
 	require.Len(t, on.devices, 2)
 	assert.NotContains(t, on.devices[0].Value, "csum=off")
 }
@@ -283,7 +283,7 @@ func TestBuildNICNetdevs_OffloadPolicySuppression(t *testing.T) {
 func TestBuildNICNetdevs_EmptyNICs(t *testing.T) {
 	t.Parallel()
 	input := &elbv2domain.SystemInstanceInput{ENIID: "eni-empty"}
-	res := buildNICNetdevs("i-empty", input, vm.MicroVMMachineType(), 0, nil)
+	res := buildNICNetdevs("i-empty", input, vm.MicroVMMachineType(), "x86_64", 0, nil)
 	assert.Empty(t, res.netdevs)
 	assert.Empty(t, res.devices)
 }
@@ -298,7 +298,7 @@ func TestBuildNICNetdevs_UnprovisionedMgmtNIC_Skipped(t *testing.T) {
 			{MAC: ""},
 		},
 	}
-	res := buildNICNetdevs("i-test3", input, vm.MicroVMMachineType(), 0, nil)
+	res := buildNICNetdevs("i-test3", input, vm.MicroVMMachineType(), "x86_64", 0, nil)
 	require.Len(t, res.netdevs, 1)
 	require.Len(t, res.devices, 1)
 	assert.Contains(t, res.netdevs[0].Value, "id=net0,")
@@ -315,7 +315,7 @@ func TestBuildNICNetdevs_ProvisionedMgmtNIC_Included(t *testing.T) {
 			{MAC: "02:aa:bb:cc:dd:02"},
 		},
 	}
-	res := buildNICNetdevs("i-test4", input, vm.MicroVMMachineType(), 0, nil)
+	res := buildNICNetdevs("i-test4", input, vm.MicroVMMachineType(), "x86_64", 0, nil)
 	require.Len(t, res.netdevs, 2)
 	require.Len(t, res.devices, 2)
 	assert.Contains(t, res.netdevs[0].Value, "id=net0,")
@@ -339,7 +339,7 @@ func TestBuildNICNetdevs_UnprovisionedMgmtNIC_ExtraENIUnaffected(t *testing.T) {
 			{MAC: "02:aa:bb:cc:dd:03"},
 		},
 	}
-	res := buildNICNetdevs("i-test5", input, vm.MicroVMMachineType(), 0, nil)
+	res := buildNICNetdevs("i-test5", input, vm.MicroVMMachineType(), "x86_64", 0, nil)
 	require.Len(t, res.netdevs, 2)
 	require.Len(t, res.devices, 2)
 	assert.Contains(t, res.netdevs[0].Value, "id=net0,")

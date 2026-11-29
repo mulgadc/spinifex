@@ -633,7 +633,7 @@ func (d *Daemon) prepare(req Request, code []byte, dir, tap, mac, ip string) (*v
 		NetDevs:      []vm.NetDev{vm.TapNetDev("net0", tap, 1)},
 	})
 	cfg.BIOS, cfg.KernelImage, cfg.Initrd = sealedFirmware, sealedKernel, sealedInitrd
-	cfg.Devices = append(cfg.Devices, vm.NetDevice(cfg.MachineType, "net0", mac, 1, d.MTU, d.GuestOffloadSuppression))
+	cfg.Devices = append(cfg.Devices, vm.NetDevice(cfg.MachineType, "net0", mac, 1, d.MTU, cfg.Architecture, d.GuestOffloadSuppression))
 	cfg.Drives = append(cfg.Drives, vm.Drive{File: diskPath, Format: "raw", If: "none", ID: "pkg", ReadOnly: true})
 	blk := "virtio-blk-pci,drive=pkg"
 	if vm.IsMMIO(cfg.MachineType) {

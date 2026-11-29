@@ -115,8 +115,8 @@ function Node({
       }}
       type="button"
     >
-      <span className="flex items-center justify-between gap-2">
-        <span className="flex min-w-0 items-center gap-2">
+      <span className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <span className="flex min-w-24 flex-1 items-center gap-2">
           <kind.icon
             aria-hidden
             className="size-4 shrink-0 text-muted-foreground"

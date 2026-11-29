@@ -10,6 +10,7 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import {
+  CUTOVER_ITEMS,
   type MigrationFlow,
   STEPS,
   type StepId,
@@ -52,6 +53,15 @@ const SUMMARIES: Partial<
     assessment?.VerdictBanner ?? assessment?.StatusMessage,
   generate: ({ bundle }) => bundle && `Bundle ${bundle.Status}`,
   copy: ({ copy }) => copy && `${copy.StatusMessage} (${copy.Progress}%)`,
+  apply: ({ local }) => (local.applied ? "Marked as applied" : undefined),
+  verify: ({ local }) => (local.verified ? "Checks passed" : undefined),
+  cutover: ({ local }) => {
+    const marked = CUTOVER_ITEMS.filter((item) => local.cutover[item]).length
+
+    return marked > 0
+      ? `${marked} of ${CUTOVER_ITEMS.length} items done`
+      : undefined
+  },
 }
 
 export function OverviewPage() {

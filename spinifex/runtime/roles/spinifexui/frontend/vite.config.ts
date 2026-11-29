@@ -9,7 +9,7 @@ import react from "@vitejs/plugin-react"
 import { cn as cnTables } from "cn/vite"
 import { createLogger, defineConfig, type Plugin } from "vite"
 
-import { buildOutDir, migrationFlagOn, recordBuild } from "./build-flags"
+import { buildOutDir, migrationFlagOn, recordBuild } from "./build-flags.ts"
 
 // React Compiler emits a Todo diagnostic per function it cannot compile. Those
 // are its own unimplemented syntax, not defects here, and they bury the build

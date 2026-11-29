@@ -3,12 +3,12 @@
 package ebsmetadata
 
 import (
-	"slices"
 	"encoding/json"
 	"errors"
 	"fmt"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"slices"
 	"strings"
 	"time"
 )

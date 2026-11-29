@@ -1249,7 +1249,7 @@ func (s *SnapshotServiceImpl) addSnapshotRef(ctx context.Context, volumeID, snap
 	}
 
 	err := s.snapRefs.Upsert(ctx, volumeID, func(snapshots *[]string) (bool, error) {
-		if _, fenced := ebsmetadata.SnapshotIDsOf(*snapshots); fenced {
+		if ebsmetadata.HasDeleteFence(*snapshots) {
 			return false, errVolumeDeleting
 		}
 		*snapshots = append(*snapshots, snapshotID)
@@ -1273,7 +1273,7 @@ func (s *SnapshotServiceImpl) ensureSnapshotRef(ctx context.Context, volumeID, s
 		if slices.Contains(*snapshots, snapshotID) {
 			return false, nil
 		}
-		if _, fenced := ebsmetadata.SnapshotIDsOf(*snapshots); fenced {
+		if ebsmetadata.HasDeleteFence(*snapshots) {
 			return false, errVolumeDeleting
 		}
 		*snapshots = append(*snapshots, snapshotID)

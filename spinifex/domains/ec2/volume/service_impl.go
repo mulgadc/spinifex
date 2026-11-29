@@ -30,6 +30,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	awstags "github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go"
@@ -1468,20 +1469,13 @@ func (s *VolumeServiceImpl) fenceVolumeForDelete(ctx context.Context, accountID,
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, jetstream.ErrKeyExists) && !isRevisionConflict(err) {
+		if !kvstore.IsRevisionConflict(err) {
 			slog.ErrorContext(ctx, "fenceVolumeForDelete: KV write failed", "volumeId", volumeID, "err", err)
 			return errors.New(awserrors.ErrorServerInternal)
 		}
 	}
 	slog.ErrorContext(ctx, "fenceVolumeForDelete: index key kept changing", "volumeId", volumeID)
 	return errors.New(awserrors.ErrorServerInternal)
-}
-
-// isRevisionConflict reports a KV update refused because the key moved on
-// since the revision it was based on.
-func isRevisionConflict(err error) bool {
-	var apiErr *jetstream.APIError
-	return errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence
 }
 
 // unfenceDeletedVolume drops volumeID's index key once the volume is gone, if

@@ -135,3 +135,19 @@ func TestS2_TerminateCompletesADeleteInProgress(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, volumeStateDeleting, meta.State)
 }
+
+// Verifies: ADR-0003:S2. The same race on an existing, empty index key: the
+// fence's Update loses on revision, is read again, and the delete is refused.
+func TestS2_DeleteVolumeRefusesASnapshotRecordedOnAnExistingKey(t *testing.T) {
+	svc, kv := fenceTestService(t)
+	_, err := kv.Put(context.Background(), "vol-existing00000", []byte(`[]`))
+	require.NoError(t, err)
+	svc.snapshotKV = &lateSnapshotKV{KeyValue: kv}
+	seedVolume(t, svc, "vol-existing00000", "available", "")
+
+	_, err = svc.DeleteVolume(context.Background(), &ec2.DeleteVolumeInput{VolumeId: aws.String("vol-existing00000")}, testVolAccountID)
+	require.Error(t, err)
+	code, _, ok := awserrors.ResolveErrorDetail(err)
+	require.True(t, ok)
+	assert.Equalf(t, awserrors.ErrorVolumeInUse, code, "ADR-0003:S2: a lost compare-and-set is read again, not an internal error")
+}

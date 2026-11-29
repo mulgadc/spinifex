@@ -3,6 +3,7 @@
 package ebsmetadata
 
 import (
+	"slices"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,6 +99,11 @@ type Snapshot struct {
 // snapshot-index list before it records the delete. It is never a snapshot ID,
 // and a writer that finds it adds no snapshot of the volume.
 const SnapshotIndexDeleteFence = "!deleting"
+
+// HasDeleteFence reports a volume's index list that carries the delete fence.
+func HasDeleteFence(list []string) bool {
+	return slices.Contains(list, SnapshotIndexDeleteFence)
+}
 
 // SnapshotIDsOf returns the snapshot IDs in a volume's index list, without the
 // delete fence, and whether the fence is present.

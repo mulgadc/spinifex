@@ -109,3 +109,43 @@ func TestS2_PendingSnapshotOfAReclaimedVolumeErrors(t *testing.T) {
 	_, held := f.mem.Snapshot("snap-reclaimed00001")
 	assert.Falsef(t, held, "ADR-0003:S2: no provider snapshot of a reclaimed volume exists")
 }
+
+// Verifies: ADR-0003:S2. The provider reports a completed snapshot whose
+// source volume was reclaimed: recovery marks it error, not completed.
+func TestS2_RecoveredSnapshotOfAReclaimedVolumeIsNotCompleted(t *testing.T) {
+	f := newPendingFixture(t)
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-reclaimedok01", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, false)
+	providerSnapshot(f, "snap-reclaimedok01")
+	require.NoError(t, f.metadata.DeleteVolume(t.Context(), testAccountID, pendingVolumeID))
+	require.NoError(t, f.mem.DeleteVolume(t.Context(), ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: pendingVolumeID}))
+
+	f.sweep(f.node(nodeA))
+	doc, ok := f.doc("snap-reclaimedok01")
+	require.True(t, ok)
+	assert.Equalf(t, snapshotStateError, doc.State, "ADR-0003:S2: a snapshot whose source chunks are gone is never completed (snapshot/pending_reaper.go write)")
+	ids, _ := ebsmetadata.SnapshotIDsOf(f.refsOf(pendingVolumeID))
+	assert.Empty(t, ids)
+}
+
+// Verifies: ADR-0003:S2. Recovery on a volume recorded deleting before fences
+// existed marks the snapshot error without adding a reference, so the
+// volume's reclaim is not held up.
+func TestS2_RecoveryOnADeletingVolumeAddsNoReference(t *testing.T) {
+	f := newPendingFixture(t)
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-unfenced00001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, false)
+	f.markVolumeDeleting()
+
+	f.sweep(f.node(nodeA))
+	doc, ok := f.doc("snap-unfenced00001")
+	require.True(t, ok)
+	assert.Equal(t, snapshotStateError, doc.State)
+	ids, _ := ebsmetadata.SnapshotIDsOf(f.refsOf(pendingVolumeID))
+	assert.Emptyf(t, ids, "ADR-0003:S2: an error snapshot of a deleting volume must not block its reclaim")
+	assert.Zero(t, f.provider.creates)
+}

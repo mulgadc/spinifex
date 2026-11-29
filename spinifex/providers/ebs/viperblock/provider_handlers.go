@@ -294,6 +294,8 @@ func handleProviderCapabilities(ctx context.Context, msg *nats.Msg) {
 		Versioned:        v,
 		ContractVersions: ebsprovider.SupportedSchemaVersions(),
 		Capabilities: ebsprovider.Capabilities{
+			// A snapshot freezes a map of the source volume's chunks; it copies none.
+			SnapshotDependsOnSource: true,
 			// Every snapshot freezes the live checkpoint rather than
 			// depending on a guest-coordinated quiesce.
 			CrashConsistentSnapshot: true,

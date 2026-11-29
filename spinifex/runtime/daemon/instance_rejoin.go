@@ -143,22 +143,18 @@ func (d *Daemon) checkIsolation(ctx context.Context, now time.Time) int {
 // would take over from this node.
 func (d *Daemon) isolationFenceCandidate(instance *vm.VM) bool {
 	var (
-		status  vm.InstanceState
-		volumes int
-		record  *vm.InstanceRecord
+		status    vm.InstanceState
+		volumes   int
+		claimable bool
 	)
 	d.vmMgr.Inspect(instance, func(v *vm.VM) {
 		status = v.Status
 		v.EBSRequests.Mu.Lock()
 		volumes = len(v.EBSRequests.Requests)
 		v.EBSRequests.Mu.Unlock()
-		record = v.Record()
+		claimable = recoverableFrom(v, d.node)
 	})
-	if status != vm.StateRunning || volumes > 0 {
-		return false
-	}
-	record.Status.LastNode = d.node
-	return recoverable(record)
+	return status == vm.StateRunning && volumes == 0 && claimable
 }
 
 // startAssignmentReconcile runs the rejoin reconcile on a timer and whenever a
@@ -203,19 +199,19 @@ func (d *Daemon) reconcileAssignments(now time.Time) (forgotten, relaunched int)
 			continue
 		}
 
-		record, err := d.jsManager.LoadInstanceRecord(instance.ID)
+		assignment, err := d.jsManager.AssignmentOf(instance.ID)
 		if err != nil {
 			slog.Debug("Assignment reconcile could not read a record; keeping the local copy",
 				"instanceId", instance.ID, "err", err)
 			continue
 		}
-		if heldElsewhere(record, d.node) {
+		if assignment.HeldElsewhere(d.node) {
 			if d.forgetIfStillElsewhere(instance) {
 				forgotten++
 			}
 			continue
 		}
-		if isolated && status == vm.StateError && d.relaunchIfStillHere(instance, record, now) {
+		if isolated && status == vm.StateError && d.relaunchIfStillHere(instance, assignment, now) {
 			relaunched++
 		}
 	}
@@ -230,15 +226,15 @@ func (d *Daemon) reconcileAssignments(now time.Time) (forgotten, relaunched int)
 // forgetIfStillElsewhere reads the record a second time and checks the local
 // entry is still this VM before it tears the copy down.
 func (d *Daemon) forgetIfStillElsewhere(instance *vm.VM) bool {
-	record, err := d.jsManager.LoadInstanceRecord(instance.ID)
-	if err != nil || !heldElsewhere(record, d.node) {
+	assignment, err := d.jsManager.AssignmentOf(instance.ID)
+	if err != nil || !assignment.HeldElsewhere(d.node) {
 		return false
 	}
-	if current, ok := d.vmMgr.Get(instance.ID); !ok || current != instance {
+	if !d.vmMgr.ClaimSuperseded(instance) {
 		return false
 	}
 	slog.Warn("Conflict: the record assigns this instance to another node, so the local copy is being stopped",
-		"instanceId", instance.ID, "owner", record.Status.LastNode, "node", d.node)
+		"instanceId", instance.ID, "owner", assignment.Node, "node", d.node)
 	d.vmMgr.ForgetSuperseded(instance)
 	return true
 }
@@ -246,10 +242,8 @@ func (d *Daemon) forgetIfStillElsewhere(instance *vm.VM) bool {
 // relaunchIfStillHere restarts a guest the isolation fence stopped, after a
 // compare-and-set that requires the record to name this node. A survivor's
 // claim that read the record before that write then fails its own.
-func (d *Daemon) relaunchIfStillHere(instance *vm.VM, record *vm.InstanceRecord, now time.Time) bool {
-	if record == nil || record.Status.LastNode != d.node ||
-		record.Spec.DesiredState != vm.DesiredRunning || record.Metadata.MarkedForDeletion() ||
-		record.Status.Status == vm.StateTerminated || record.Status.Status == vm.StateShuttingDown {
+func (d *Daemon) relaunchIfStillHere(instance *vm.VM, assignment Assignment, now time.Time) bool {
+	if !assignment.Present || assignment.Node != d.node || !assignment.DesiredRunning || assignment.Terminal {
 		return false
 	}
 	if d.rejoin.confirmedRun(now) < isolationRelaunchAfter {

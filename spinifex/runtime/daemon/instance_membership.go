@@ -98,3 +98,41 @@ func recoverable(record *vm.InstanceRecord) bool {
 func storageFaulted(record *vm.InstanceRecord) bool {
 	return !record.Status.Health.IOErrorSince.IsZero()
 }
+
+// Assignment is the part of an instance's canonical record that decides which
+// node may keep a local copy of it.
+type Assignment struct {
+	Present        bool
+	Node           string
+	DesiredRunning bool
+	Terminal       bool
+}
+
+// HeldElsewhere reports whether the record assigns the instance to a node other
+// than nodeID.
+func (a Assignment) HeldElsewhere(nodeID string) bool {
+	return a.Present && a.Node != "" && nodeID != "" && a.Node != nodeID
+}
+
+// AssignmentOf reads the assignment of one instance. An absent record is a
+// zero Assignment and no error.
+func (m *JetStreamManager) AssignmentOf(instanceID string) (Assignment, error) {
+	record, err := m.LoadInstanceRecord(instanceID)
+	if err != nil || record == nil {
+		return Assignment{}, err
+	}
+	return Assignment{
+		Present:        true,
+		Node:           record.Status.LastNode,
+		DesiredRunning: record.Spec.DesiredState == vm.DesiredRunning && !record.Metadata.MarkedForDeletion(),
+		Terminal:       record.Status.Status == vm.StateTerminated || record.Status.Status == vm.StateShuttingDown,
+	}, nil
+}
+
+// recoverableFrom reports whether survivors would take v over from nodeID if
+// nodeID stopped heartbeating. The caller holds the manager lock for v.
+func recoverableFrom(v *vm.VM, nodeID string) bool {
+	record := v.Record()
+	record.Status.LastNode = nodeID
+	return recoverable(record)
+}

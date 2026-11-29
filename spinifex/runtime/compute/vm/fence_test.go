@@ -189,3 +189,23 @@ func TestRelaunchIsolationFenced_OnlyForAnIsolationFence(t *testing.T) {
 	assert.False(t, m.RelaunchIsolationFenced(volumeFenced))
 	assert.True(t, VolumeFenced(volumeFenced.Instance), "a volume fence stays for the operator")
 }
+
+// The teardown claim takes only a settled copy that is still the manager's
+// entry, and a claimed copy cannot be restarted.
+func TestClaimSuperseded(t *testing.T) {
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	running := &VM{ID: "i-run", Status: StateRunning}
+	booting := &VM{ID: "i-boot", Status: StatePending}
+	replaced := &VM{ID: "i-new", Status: StateRunning}
+	for _, v := range []*VM{running, booting, replaced} {
+		m.Insert(v)
+	}
+
+	assert.True(t, m.ClaimSuperseded(running))
+	assert.Equal(t, StateShuttingDown, m.Status(running))
+	assert.False(t, m.ClaimSuperseded(running), "a claimed copy is not claimed twice")
+	assert.False(t, m.ClaimSuperseded(booting), "a launch in flight is left alone")
+	assert.False(t, m.ClaimSuperseded(&VM{ID: "i-new", Status: StateRunning}),
+		"a stale pointer must not claim the replacement")
+	assert.Equal(t, StateRunning, m.Status(replaced))
+}

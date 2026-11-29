@@ -26,10 +26,10 @@ type lateSnapshotKV struct {
 }
 
 func (k *lateSnapshotKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
-	entry, err := k.KeyValue.Get(ctx, key) //nolint:staticcheck // the embedded Get, not this override
+	entry, err := k.KeyValue.Get(ctx, key)
 	k.gets++
 	if k.gets == 1 {
-		if _, perr := k.KeyValue.Put(ctx, key, []byte(`["snap-late"]`)); perr != nil {
+		if _, perr := k.Put(ctx, key, []byte(`["snap-late"]`)); perr != nil {
 			return nil, perr
 		}
 	}

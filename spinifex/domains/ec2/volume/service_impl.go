@@ -1505,7 +1505,6 @@ func (s *VolumeServiceImpl) unfenceDeletedVolume(ctx context.Context, volumeID s
 	}
 }
 
-
 // snapshotInUseError is the VolumeInUse refusal for a volume that has
 // snapshots, naming one only when the caller owns it.
 func (s *VolumeServiceImpl) snapshotInUseError(ctx context.Context, accountID, volumeID string, snapshots []string) error {
@@ -1517,7 +1516,6 @@ func (s *VolumeServiceImpl) snapshotInUseError(ctx context.Context, accountID, v
 	}
 	return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because a snapshot depends on it", volumeID)
 }
-
 
 // ApplyRecordTags mirrors CreateTags into the owning volume's tags.json so
 // DescribeVolumes observes tags added after create. Non-vol ids, volumes absent

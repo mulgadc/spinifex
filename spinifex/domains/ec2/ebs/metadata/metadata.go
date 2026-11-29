@@ -8,7 +8,6 @@ import (
 	"fmt"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
-	"slices"
 	"strings"
 	"time"
 )
@@ -101,8 +100,10 @@ type Snapshot struct {
 const SnapshotIndexDeleteFence = "!deleting"
 
 // HasDeleteFence reports a volume's index list that carries the delete fence.
+// The fence is written only on a list with no snapshot IDs, and no ID is added
+// after it, so a fenced list holds the fence alone.
 func HasDeleteFence(list []string) bool {
-	return slices.Contains(list, SnapshotIndexDeleteFence)
+	return len(list) == 1 && list[0] == SnapshotIndexDeleteFence
 }
 
 // SnapshotIDsOf returns the snapshot IDs in a volume's index list, without the

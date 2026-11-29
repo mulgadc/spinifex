@@ -816,6 +816,15 @@ func (m *Manager) shutdownQEMU(instance *VM) {
 // cleanupTapDevices removes the primary VPC tap, every extra ENI tap, and
 // the management TAP/IP allocation. Errors are logged and tolerated.
 func (m *Manager) cleanupTapDevices(instance *VM) {
+	m.cleanupVPCTaps(instance)
+	if m.deps.InstanceCleaner != nil {
+		m.deps.InstanceCleaner.CleanupMgmtNetwork(instance)
+	}
+}
+
+// cleanupVPCTaps removes the primary and extra ENI taps, whose iface-id claims
+// the OVN port binding, and leaves the management tap and its address.
+func (m *Manager) cleanupVPCTaps(instance *VM) {
 	if instance.ENIId != "" && m.deps.NetworkPlumber != nil {
 		// Detach the primary ENI's IMDS datapath before removing its tap, the
 		// inverse of the launch-time attach-after-SetupTap order. Both run under
@@ -827,10 +836,6 @@ func (m *Manager) cleanupTapDevices(instance *VM) {
 		}
 		unlock()
 		m.cleanupExtraENITaps(instance)
-	}
-
-	if m.deps.InstanceCleaner != nil {
-		m.deps.InstanceCleaner.CleanupMgmtNetwork(instance)
 	}
 }
 

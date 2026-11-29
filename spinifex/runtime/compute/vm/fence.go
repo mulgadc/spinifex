@@ -62,7 +62,7 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 	if instance == nil {
 		return ""
 	}
-	return m.fenceLocal(ctx, instance, fenceStateReasonCode, reason,
+	return m.fenceLocal(ctx, instance, fenceStateReasonCode, reason, m.cleanupTapDevices,
 		"Instance fenced: another node owns its volume, so the guest is being stopped here",
 		"volumeId", volumeID)
 }
@@ -74,13 +74,16 @@ func (m *Manager) FenceIsolated(ctx context.Context, instance *VM, reason string
 	if instance == nil {
 		return ""
 	}
-	return m.fenceLocal(ctx, instance, isolationFenceStateReasonCode, reason,
+	// The management tap and address stay: a restart here reuses them, and the
+	// rejoin teardown releases them if the guest moved.
+	return m.fenceLocal(ctx, instance, isolationFenceStateReasonCode, reason, m.cleanupVPCTaps,
 		"Instance fenced: this node is cut off from the cluster, so the guest is being stopped here")
 }
 
-// fenceLocal kills a guest, removes its taps and leaves it in StateError with
+// fenceLocal kills a guest, runs cleanupTaps and leaves it in StateError with
 // code as its reason. Its volumes, ENIs and addresses are left to the owner.
-func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason, msg string, attrs ...any) string {
+func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason string,
+	cleanupTaps func(*VM), msg string, attrs ...any) string {
 	skip := false
 	var observed InstanceState
 	m.Inspect(instance, func(v *VM) {
@@ -113,7 +116,7 @@ func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason, ms
 	m.goroutineWg.Go(func() {
 		m.killFencedQEMU(ctx, instance)
 		m.dropUEFIWriter(instance.ID, "fence", true)
-		m.cleanupTapDevices(instance)
+		cleanupTaps(instance)
 		m.Inspect(instance, func(v *VM) { v.LastNode = m.deps.NodeID })
 		if err := m.writeRunningState(); err != nil {
 			slog.ErrorContext(ctx, "FenceVolume: failed to persist state after fencing",

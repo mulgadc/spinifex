@@ -14,6 +14,7 @@ import (
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
+	"github.com/mulgadc/spinifex/spinifex/foundation/s3gates"
 	"log/slog"
 	"maps"
 	"net"
@@ -2137,6 +2138,9 @@ func (d *Daemon) startCluster() error {
 	// ovn-controller registering its chassis, and blocking startup on that would
 	// hold up every service below.
 	go host.MaintainFirewall(d.ctx, d.configPath, d.clusterConfig)
+
+	// Before any mount below: viperblockd reads this list when it mounts.
+	d.writeS3GateList(s3gates.DefaultPath)
 
 	// Write service manifest so other nodes know what this node runs
 	if d.jsManager != nil {

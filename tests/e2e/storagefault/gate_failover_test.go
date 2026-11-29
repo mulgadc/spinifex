@@ -157,13 +157,15 @@ func reattachVolume(t *testing.T, fix *Fixture, tgt harness.SSHTarget, volID, in
 // progressLoop writes and fsyncs a small file on the volume, then reads back
 // the verifiable region uncached, and records the time once both complete.
 // A failed step is named on stderr, which the writer keeps in progressErr.
+// The read drops the file's cached pages first, so it reaches the volume; it
+// does not use O_DIRECT, which the guest's block device refuses.
 func progressLoop(runtime time.Duration) string {
 	return fmt.Sprintf(
 		"echo $$ > %s; end=$(( $(date +%%s) + %d )); i=0; "+
 			"while [ \"$(date +%%s)\" -lt $end ]; do "+
 			"if ! dd if=/dev/urandom of=%s/progress.$((i%%8)) bs=1M count=4 oflag=direct conv=fsync status=none; then echo \"write $i failed\" >&2; "+
-			"elif ! dd if=%s of=/dev/null bs=1M count=16 skip=$(( (i*16) %% %d )) iflag=direct status=none; then echo \"read $i failed\" >&2; "+
-			"else date +%%s.%%N >> %s; fi; i=$((i+1)); done",
+			"elif ! { dd if=%[4]s iflag=nocache count=0 status=none && dd if=%[4]s of=/dev/null bs=1M count=16 skip=$(( (i*16) %% %[5]d )) status=none; }; then echo \"read $i failed\" >&2; "+
+			"else date +%%s.%%N >> %[6]s; fi; i=$((i+1)); done",
 		progressPID, int(runtime.Seconds()), faultMount, verifyFile, verifyMiB, progressLog)
 }
 

@@ -266,7 +266,7 @@ func TestBuildNICNetdevs_OffloadPolicySuppression(t *testing.T) {
 			{MAC: "02:aa:bb:cc:dd:02", IsDefault: false},
 		},
 	}
-	suppression := []string{"csum", "guest_csum", "ctrl_guest_offloads"}
+	suppression := &vm.OffloadSuppression{PCI: []string{"csum", "guest_csum", "ctrl_guest_offloads"}, MMIO: []string{"csum", "guest_csum", "ctrl_guest_offloads"}}
 	res := buildNICNetdevs("i-test7", input, vm.MicroVMMachineType(), 0, suppression)
 	require.Len(t, res.devices, 2)
 	for _, d := range res.devices {

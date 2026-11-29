@@ -60,11 +60,12 @@ type Deps struct {
 	// option so a guest that never takes a lease still gets the ceiling.
 	GuestMTU int
 
-	// GuestOffloadSuppression is the probed guest_offloads=off property set
-	// appended to every emitted virtio-net device (SEC-021). Empty — the
-	// default policy — keeps today's offload-capable emission, which requires
-	// a host kernel carrying upstream 6785011f8b16 on the TAP path.
-	GuestOffloadSuppression []string
+	// GuestOffloadSuppression is the probed per-model guest_offloads=off
+	// property set appended to every emitted virtio-net device (SEC-021).
+	// nil — the default policy — keeps today's offload-capable emission,
+	// which requires a host kernel carrying upstream 6785011f8b16 on the
+	// TAP path.
+	GuestOffloadSuppression *OffloadSuppression
 
 	// DevNetworking enables the user-mode dev NIC (SSH hostfwd) on top of
 	// the VPC tap NIC. Mirrors Daemon.config.Daemon.DevNetworking.

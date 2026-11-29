@@ -76,11 +76,12 @@ const NICRxQueueSize = 1024
 // silently drops the NIC back to fewer queues, so it is derived here rather
 // than passed in. MMIO machines have no MSI-X and are left single-queue.
 //
-// offloadSuppression carries the probed guest_offloads=off property set
-// (vm.ProbeGuestOffloadSuppression): every property is offered to the guest
-// as off, closing the guest-controlled checksum path to the host kernel
-// (SEC-021). nil emits today's device unchanged — the default policy.
-func NetDevice(machineType, netdev, mac string, queues, mtu int, offloadSuppression []string) Device {
+// offloadSuppression carries the probed per-model guest_offloads=off
+// property sets (vm.ProbeGuestOffloadSuppression): the set for this device's
+// model is offered to the guest as off, closing the guest-controlled checksum
+// path to the host kernel (SEC-021). nil emits today's device unchanged —
+// the default policy.
+func NetDevice(machineType, netdev, mac string, queues, mtu int, offloadSuppression *OffloadSuppression) Device {
 	var b strings.Builder
 	if IsMMIO(machineType) {
 		b.WriteString("virtio-net-device")
@@ -100,7 +101,13 @@ func NetDevice(machineType, netdev, mac string, queues, mtu int, offloadSuppress
 			fmt.Fprintf(&b, ",mq=on,vectors=%d", 2*queues+2)
 		}
 	}
-	for _, prop := range offloadSuppression {
+	var suppression []string
+	if IsMMIO(machineType) {
+		suppression = offloadSuppression.mmioSet()
+	} else {
+		suppression = offloadSuppression.pciSet()
+	}
+	for _, prop := range suppression {
 		fmt.Fprintf(&b, ",%s=off", prop)
 	}
 	return Device{Value: b.String()}

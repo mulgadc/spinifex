@@ -968,7 +968,7 @@ type nicNetdevResult struct {
 // net1 = mgmt (if present), net2+ = extra ENIs. Extra ENIs beyond the primary
 // are only included when corresponding ExtraENIs entries exist. A gap at
 // net1 (single-node hosts with no br-mgmt) is expected and fine for QEMU.
-func buildNICNetdevs(instanceID string, input *elbv2domain.SystemInstanceInput, machineType string, guestMTU int, offloadSuppression []string) nicNetdevResult {
+func buildNICNetdevs(instanceID string, input *elbv2domain.SystemInstanceInput, machineType string, guestMTU int, offloadSuppression *vm.OffloadSuppression) nicNetdevResult {
 	var res nicNetdevResult
 
 	for i, nic := range input.NICs {

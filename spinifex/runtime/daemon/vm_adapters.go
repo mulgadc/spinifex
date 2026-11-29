@@ -1296,7 +1296,7 @@ func (d *Daemon) guestOverlayMTU() int {
 // suppression property set appended to every emitted virtio-net device. An
 // empty result means the policy is on: devices emit exactly as before, which
 // requires a host kernel carrying upstream 6785011f8b16 on the TAP path.
-func (d *Daemon) guestOffloadSuppression() []string {
+func (d *Daemon) guestOffloadSuppression() *vm.OffloadSuppression {
 	if d.clusterConfig == nil || d.clusterConfig.Network.ResolvedGuestOffloads() != config.GuestOffloadsOff {
 		return nil
 	}

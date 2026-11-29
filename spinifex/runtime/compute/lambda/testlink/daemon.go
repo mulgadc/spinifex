@@ -86,9 +86,10 @@ type Daemon struct {
 	// SDKEndpoint and SDKCA are public gateway connection settings for the guest.
 	SDKEndpoint string
 	SDKCA       []byte
-	// GuestOffloadSuppression is the probed guest_offloads=off property set
-	// applied to the test-link NIC, same contract as the VM lifecycle path.
-	GuestOffloadSuppression []string
+	// GuestOffloadSuppression is the probed per-model guest_offloads=off
+	// property set applied to the test-link NIC, same contract as the VM
+	// lifecycle path.
+	GuestOffloadSuppression *vm.OffloadSuppression
 	// Image is the prepared runtime image every launch boots; the daemon
 	// prepares it once before serving and keeps it open for its whole life.
 	Image *Image

@@ -123,6 +123,10 @@ func (d *Daemon) handleDetachVolume(ctx context.Context, msg *nats.Msg, command 
 		return respondErrorOutcome(d.node, msg, awserrors.ErrorInvalidParameterValue)
 	}
 
+	if code := d.fencedDetachRefusal(ctx, instance); code != "" {
+		return respondErrorOutcome(d.node, msg, code)
+	}
+
 	deviceName, err := d.vmMgr.DetachVolume(
 		ctx,
 		instance.ID,
@@ -144,6 +148,29 @@ func (d *Daemon) handleDetachVolume(ctx context.Context, msg *nats.Msg, command 
 
 	d.respondWithVolumeAttachment(msg, command.DetachVolumeData.VolumeID, command.ID, deviceName, "detaching")
 	return outcomeSuccess
+}
+
+// fencedDetachRefusal returns the error code that refuses a detach from a
+// fenced instance this node no longer owns, or "" to go on. A fenced record can
+// outlive a takeover, and its detach would clear the new owner's attachment.
+func (d *Daemon) fencedDetachRefusal(ctx context.Context, instance *vm.VM) string {
+	fenced := false
+	d.vmMgr.Inspect(instance, func(v *vm.VM) { fenced = vm.VolumeFenced(v.Instance) })
+	if !fenced || d.jsManager == nil {
+		return ""
+	}
+	owner, found, err := d.jsManager.InstanceLastNode(instance.ID)
+	if err != nil {
+		slog.ErrorContext(ctx, "DetachVolume: cannot read the owner of a fenced instance, refusing",
+			"instanceId", instance.ID, "err", err)
+		return awserrors.ErrorInternalError
+	}
+	if !found || owner != d.node {
+		slog.WarnContext(ctx, "DetachVolume: fenced instance is owned by another node, refusing",
+			"instanceId", instance.ID, "owner", owner, "node", d.node)
+		return awserrors.ErrorIncorrectInstanceState
+	}
+	return ""
 }
 
 // volumeAttachedError is AWS's VolumeInUse refusal to attach a volume that is

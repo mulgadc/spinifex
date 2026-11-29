@@ -391,7 +391,7 @@ func TestRunHostIngress_IntentWriteConvergesEveryNodeWithoutLeaseOrEvent(t *test
 			t.Fatalf("create %s: %v", bucket, err)
 		}
 	}
-	put(t, vpcs, "acct/vpc-1", ec2vpc.VPCRecord{VpcId: "vpc-1", CidrBlock: "10.1.0.0/16"})
+	put(t, vpcs, "acct.vpc-1", ec2vpc.VPCRecord{VpcId: "vpc-1", CidrBlock: "10.1.0.0/16"})
 	release, elected := reconcile.AcquireLeader(ctx, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), reconcile.KeyVPCDReconcile, "node-elsewhere"))
 	if !elected {
 		t.Fatal("could not take the drift lease for another node")
@@ -449,7 +449,7 @@ func TestRunHostIngress_IntentWriteConvergesEveryNodeWithoutLeaseOrEvent(t *test
 			t.FailNow()
 		}
 		if !now.Before(nextPut) {
-			put(t, igws, "acct/igw-1", ec2igw.IGWRecord{InternetGatewayId: "igw-1", VpcId: "vpc-1", State: "available"})
+			put(t, igws, "acct.igw-1", ec2igw.IGWRecord{InternetGatewayId: "igw-1", VpcId: "vpc-1", State: "available"})
 			nextPut = now.Add(500 * time.Millisecond)
 		}
 		time.Sleep(10 * time.Millisecond)

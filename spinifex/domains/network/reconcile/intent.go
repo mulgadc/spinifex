@@ -317,14 +317,14 @@ func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out m
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
+		// Another AZ's VPC is skipped before its fields are checked; one with no
+		// ID is unusable and makes intent incomplete.
+		if rec.VpcId != "" && !matchesLocalAZ(rec.AZ, localAZ) {
+			continue
+		}
 		if err := usableVPC(&rec); err != nil {
 			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
-			continue
-		}
-		if !matchesLocalAZ(rec.AZ, localAZ) {
 			continue
 		}
 		prefix := netip.MustParsePrefix(rec.CidrBlock) // checked by usableVPC
@@ -367,14 +367,14 @@ func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[stri
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
 		if err := usableSubnet(&rec); err != nil {
 			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
-			continue
-		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
 			continue
 		}
 		prefix := netip.MustParsePrefix(rec.CidrBlock) // checked by usableSubnet
@@ -417,14 +417,19 @@ func loadSGs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]s
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
-		if err := usableSG(&rec); err != nil {
-			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+		if !keyNames(key, rec.GroupId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
 			skips.add(key)
 			continue
 		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
+		if err := usableSG(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
 		out[rec.GroupId] = policy.SGSpec{
@@ -466,14 +471,19 @@ func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs map[string
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
-		if err := usableENI(&rec); err != nil {
-			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+		if !keyNames(key, rec.NetworkInterfaceId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
 			skips.add(key)
 			continue
 		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
+		if err := usableENI(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
 		// usableENI has checked the addresses and the MAC.
@@ -644,8 +654,16 @@ func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
+		if !keyNames(key, rec.AllocationId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
+		if strings.EqualFold(rec.State, "associated") && rec.NatGatewayId == "" && foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as unassociated; it makes intent
+		// incomplete instead.
 		if err := usableEIP(&rec); err != nil {
 			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
@@ -705,14 +723,14 @@ func loadRouteTables(ctx context.Context, js jetstream.JetStream, localVPCs map[
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
 		if err := usableRouteTable(&rec); err != nil {
 			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)
-			continue
-		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
 			continue
 		}
 		out = append(out, rec)
@@ -764,8 +782,11 @@ func loadNATGWs(
 			skips.add(key)
 			continue
 		}
-		// The filters below would read an unusable record as another VPC's, or
-		// a detached or unassociated one; it makes intent incomplete instead.
+		if strings.EqualFold(rec.State, "available") && foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as unavailable; it makes intent
+		// incomplete instead.
 		if err := usableNATGW(&rec); err != nil {
 			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
 			skips.add(key)

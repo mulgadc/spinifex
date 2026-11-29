@@ -179,6 +179,23 @@ func usableAttachment(a *ec2projection.TransitGatewayAttachment) error {
 	return nil
 }
 
+// keyNames reports whether a record's ID is the resource its account-scoped key
+// stands for. A record that names another resource has lost its identity.
+func keyNames(key, id string) bool {
+	return id != "" && (key == id || strings.HasSuffix(key, "."+id))
+}
+
+// foreign reports a record whose VPC is known and not in this AZ. Loaders test it
+// before the usable* checks, so a bad field in another AZ's record does not stop
+// this AZ; a record with no VPC is still checked and makes intent incomplete.
+func foreign(localVPCs map[string]struct{}, vpcID string) bool {
+	if vpcID == "" {
+		return false
+	}
+	_, ok := localVPCs[vpcID]
+	return !ok
+}
+
 func validAddr(s string) bool {
 	_, err := netip.ParseAddr(s)
 	return err == nil

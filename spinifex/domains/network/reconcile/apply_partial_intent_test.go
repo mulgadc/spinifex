@@ -1574,17 +1574,17 @@ func TestLoadIntentFromKV_AnUnparsableNATRouteDrivesNoSNAT(t *testing.T) {
 	t.Parallel()
 	js := startKV(t)
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-local", CidrBlock: "172.31.0.0/16", AZ: "us-east-1a"}),
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-local", CidrBlock: "172.31.0.0/16", AZ: "us-east-1a"}),
 	})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
-		"acct/subnet-pub":  mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-pub", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a"}),
-		"acct/subnet-priv": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-priv", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20", AvailabilityZone: "us-east-1a"}),
+		"acct.subnet-pub":  mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-pub", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a"}),
+		"acct.subnet-priv": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-priv", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20", AvailabilityZone: "us-east-1a"}),
 	})
 	testutil.SeedKV(t, js, ec2natgw.KVBucketNatGateways, map[string][]byte{
-		"acct/nat-1": mustJSON(t, ec2natgw.NatGatewayRecord{NatGatewayId: "nat-1", VpcId: "vpc-local", SubnetId: "subnet-pub", PublicIp: "203.0.113.50", State: "available"}),
+		"acct.nat-1": mustJSON(t, ec2natgw.NatGatewayRecord{NatGatewayId: "nat-1", VpcId: "vpc-local", SubnetId: "subnet-pub", PublicIp: "203.0.113.50", State: "available"}),
 	})
 	testutil.SeedKV(t, js, ec2routetable.KVBucketRouteTables, map[string][]byte{
-		"acct/rtb-priv": mustJSON(t, ec2routetable.RouteTableRecord{
+		"acct.rtb-priv": mustJSON(t, ec2routetable.RouteTableRecord{
 			RouteTableId: "rtb-priv", VpcId: "vpc-local",
 			Routes:       []ec2routetable.RouteRecord{{DestinationCidrBlock: "not-a-cidr", NatGatewayId: "nat-1", State: "active"}},
 			Associations: []ec2routetable.AssociationRecord{{AssociationId: "rtbassoc-x", SubnetId: "subnet-priv"}},

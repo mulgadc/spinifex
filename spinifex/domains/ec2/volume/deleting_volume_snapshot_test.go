@@ -21,11 +21,12 @@ import (
 // read and its compare-and-set would.
 type lateSnapshotKV struct {
 	jetstream.KeyValue
+
 	gets int
 }
 
 func (k *lateSnapshotKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
-	entry, err := k.KeyValue.Get(ctx, key)
+	entry, err := k.KeyValue.Get(ctx, key) //nolint:staticcheck // the embedded Get, not this override
 	k.gets++
 	if k.gets == 1 {
 		if _, perr := k.KeyValue.Put(ctx, key, []byte(`["snap-late"]`)); perr != nil {

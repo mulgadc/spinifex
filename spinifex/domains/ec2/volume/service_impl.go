@@ -1456,7 +1456,10 @@ func (s *VolumeServiceImpl) fenceVolumeForDelete(ctx context.Context, accountID,
 		if fenced {
 			return nil
 		}
-		value, _ := json.Marshal(append(list, ebsmetadata.SnapshotIndexDeleteFence))
+		value, err := json.Marshal(append(list, ebsmetadata.SnapshotIndexDeleteFence))
+		if err != nil {
+			return errors.New(awserrors.ErrorServerInternal)
+		}
 		if entry == nil {
 			_, err = s.snapshotKV.Create(ctx, volumeID, value)
 		} else {
@@ -1502,27 +1505,9 @@ func (s *VolumeServiceImpl) unfenceDeletedVolume(ctx context.Context, volumeID s
 	}
 }
 
-// checkVolumeHasNoSnapshots checks if a volume has dependent snapshots
-// using the JetStream KV index.
-func (s *VolumeServiceImpl) checkVolumeHasNoSnapshots(ctx context.Context, accountID, volumeID string) error {
-	if s.snapshotKV == nil {
-		slog.ErrorContext(ctx, "checkVolumeHasNoSnapshots: snapshotKV is nil", "volumeId", volumeID)
-		return errors.New(awserrors.ErrorServerInternal)
-	}
 
-	snapshots, err := s.volumeSnapshotsKV(ctx, volumeID)
-	if err != nil {
-		slog.ErrorContext(ctx, "checkVolumeHasNoSnapshots: KV lookup failed", "volumeId", volumeID, "err", err)
-		return errors.New(awserrors.ErrorServerInternal)
-	}
-	if ids, _ := ebsmetadata.SnapshotIDsOf(snapshots); len(ids) > 0 {
-		return s.snapshotInUseError(ctx, accountID, volumeID, ids)
-	}
-	return nil
-}
-
-// snapshotInUseError is the VolumeInUse refusal for a volume whose snapshots
-// are snapshots.
+// snapshotInUseError is the VolumeInUse refusal for a volume that has
+// snapshots, naming one only when the caller owns it.
 func (s *VolumeServiceImpl) snapshotInUseError(ctx context.Context, accountID, volumeID string, snapshots []string) error {
 	slog.ErrorContext(ctx, "DeleteVolume blocked: volume has snapshots", "volumeId", volumeID, "snapshots", len(snapshots))
 	// The metadata read sees only the caller's prefix, so a snapshot is named
@@ -1533,24 +1518,6 @@ func (s *VolumeServiceImpl) snapshotInUseError(ctx context.Context, accountID, v
 	return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because a snapshot depends on it", volumeID)
 }
 
-// volumeSnapshotsKV returns the snapshot IDs the JetStream KV index records
-// against volumeID.
-func (s *VolumeServiceImpl) volumeSnapshotsKV(ctx context.Context, volumeID string) ([]string, error) {
-	entry, err := s.snapshotKV.Get(ctx, volumeID)
-	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	var snapshots []string
-	if err := json.Unmarshal(entry.Value(), &snapshots); err != nil {
-		return nil, err
-	}
-
-	return snapshots, nil
-}
 
 // ApplyRecordTags mirrors CreateTags into the owning volume's tags.json so
 // DescribeVolumes observes tags added after create. Non-vol ids, volumes absent

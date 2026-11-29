@@ -94,8 +94,6 @@ type Snapshot struct {
 	TombstonedAt time.Time `json:"tombstoned_at,omitzero"`
 }
 
-// Hidden reports a snapshot a customer has deleted: it is absent to every
-// request, and only the reaper still acts on its document.
 // SnapshotIndexDeleteFence is the entry DeleteVolume writes into a volume's
 // snapshot-index list before it records the delete. It is never a snapshot ID,
 // and a writer that finds it adds no snapshot of the volume.
@@ -114,6 +112,8 @@ func SnapshotIDsOf(list []string) (ids []string, fenced bool) {
 	return ids, fenced
 }
 
+// Hidden reports a snapshot a customer has deleted: it is absent to every
+// request, and only the reaper still acts on its document.
 func (s Snapshot) Hidden() bool {
 	return s.DeleteRequested || !s.TombstonedAt.IsZero()
 }

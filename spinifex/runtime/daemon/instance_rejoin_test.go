@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -199,7 +198,7 @@ func TestReassertAssignmentRefusesAnotherNodesRecord(t *testing.T) {
 	m, _ := newFaultInjectedJSM(t)
 	putRecord(t, m, "i-1", "node-2", vm.StateRunning)
 	err := m.ReassertAssignment("i-1", "node-1")
-	assert.True(t, errors.Is(err, errRecordHeldElsewhere), "got %v", err)
+	assert.ErrorIs(t, err, errRecordHeldElsewhere)
 	assert.Equal(t, "node-2", recordOwner(t, m, "i-1"))
 }
 

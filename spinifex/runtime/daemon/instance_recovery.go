@@ -160,6 +160,7 @@ type instanceRecovery struct {
 	startedAt   time.Time
 	settledOnce bool
 	staleOnce   map[string]int
+	staleOwner  map[string]string
 	backoff     map[string]recoveryBackoff
 }
 
@@ -373,6 +374,13 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		// two are a condition that outlived a pass.
 		id := record.Metadata.Name
 		seen[id] = struct{}{}
+		if r.staleOwner == nil {
+			r.staleOwner = map[string]string{}
+		}
+		if r.staleOwner[id] != owner {
+			r.staleOnce[id] = 0
+			r.staleOwner[id] = owner
+		}
 		passes := r.staleOnce[id] + 1
 		if passes < stalePassesNeeded(record) {
 			continue
@@ -383,6 +391,7 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 	for id := range r.staleOnce {
 		if _, still := seen[id]; !still {
 			delete(r.staleOnce, id)
+			delete(r.staleOwner, id)
 		}
 	}
 	for id := range seen {

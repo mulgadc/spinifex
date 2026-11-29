@@ -4,6 +4,7 @@ package vm
 //(instance status, StateReason, the local VM map) with no exported surface.
 
 import (
+	"errors"
 	"os/exec"
 	"testing"
 	"time"
@@ -348,6 +349,33 @@ func TestStart_RefusesAnIsolationFencedInstance(t *testing.T) {
 	err := m.Start(t.Context(), "i-lb")
 
 	require.ErrorIs(t, err, ErrInvalidTransition)
+	assert.Equal(t, StateError, m.Status(instance))
+	assert.True(t, IsolationFenced(instance.Instance))
+}
+
+// A pending transition whose journal write fails leaves the guest in error
+// with its reason, so the next reconcile pass still finds it.
+func TestRelaunchIsolationFenced_FailedPendingWriteKeepsTheGuestEligible(t *testing.T) {
+	failPending := false
+	m := NewManagerWithDeps(Deps{NodeID: "node-a",
+		TransitionState: func(v *VM, s InstanceState) error {
+			v.Status = s
+			if s == StatePending && failPending {
+				return errors.New("journal write failed")
+			}
+			return nil
+		}})
+	instance := vmUsingVolume("i-lb", "vol-unused")
+	instance.EBSRequests.Requests = nil
+	instance.Status = StateRunning
+	m.Insert(instance)
+	stubGuest(t, "i-lb")
+	require.Equal(t, "i-lb", m.FenceIsolated(t.Context(), instance, "cut off"))
+	m.goroutineWg.Wait()
+	failPending = true
+
+	assert.False(t, m.RelaunchIsolationFenced(instance))
+
 	assert.Equal(t, StateError, m.Status(instance))
 	assert.True(t, IsolationFenced(instance.Instance))
 }

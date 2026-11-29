@@ -238,6 +238,12 @@ func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
 	m.Inspect(instance, func(v *VM) { reason = v.Instance.StateReason })
 	if err := m.transitionWithPrecheck(instance, StatePending); err != nil {
 		slog.Error("Could not move an isolation-fenced instance to pending", "instanceId", instance.ID, "err", err)
+		// The local status can change before the journal write fails; the next pass needs error.
+		m.Inspect(instance, func(v *VM) {
+			if v.Status == StatePending {
+				v.Status = StateError
+			}
+		})
 		return false
 	}
 	m.goroutineWg.Go(func() {

@@ -381,3 +381,16 @@ func TestReconcileReleasesTheCommandSubscription(t *testing.T) {
 	require.Equal(t, 1, forgotten)
 	assert.False(t, sub.IsValid(), "the former node must stop answering the instance's command topic")
 }
+
+// Stale passes count for one owner. An instance that moved to another node
+// that is also stale starts its count again.
+func TestStalePassesRestartWhenTheOwnerChanges(t *testing.T) {
+	t.Parallel()
+	r := recoveryFixture("node-3")
+	records := []*vm.InstanceRecord{runningOn("i-1", "node-1")}
+	assert.Empty(t, r.selectCandidates(records, stale), "one stale pass on node-1")
+
+	records = []*vm.InstanceRecord{runningOn("i-1", "node-2")}
+	assert.Empty(t, r.selectCandidates(records, stale), "the first stale pass on the new owner")
+	assert.Len(t, r.selectCandidates(records, stale), 1, "the second stale pass on the new owner")
+}

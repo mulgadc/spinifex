@@ -38,6 +38,12 @@ const recoveryPassInterval = 15 * time.Second
 // recovering guests from nodes that are merely still booting.
 const recoverySettleWindow = 5 * time.Minute
 
+// recoveryVolumelessPasses is how many consecutive stale passes a candidate
+// without a volume needs. No lease holds such a guest back, so the wait is what
+// gives its owner time to stop it first: the earliest claim is four passes
+// after NodeStaleAfter, well after isolationFenceAfter.
+const recoveryVolumelessPasses = 5
+
 // recoveryMinimumNodes is the cluster size below which recovery cannot mean
 // anything: on one or two nodes there is either nowhere to move a guest to, or
 // no KV quorum left to move it with.
@@ -121,7 +127,7 @@ func (d *Daemon) startInstanceRecovery() {
 		daemon:    d,
 		liveness:  liveness,
 		startedAt: time.Now(),
-		staleOnce: map[string]struct{}{},
+		staleOnce: map[string]int{},
 		backoff:   map[string]recoveryBackoff{},
 	}
 
@@ -153,7 +159,7 @@ type instanceRecovery struct {
 
 	startedAt   time.Time
 	settledOnce bool
-	staleOnce   map[string]struct{}
+	staleOnce   map[string]int
 	backoff     map[string]recoveryBackoff
 }
 
@@ -367,7 +373,8 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		// two are a condition that outlived a pass.
 		id := record.Metadata.Name
 		seen[id] = struct{}{}
-		if _, twice := r.staleOnce[id]; !twice {
+		passes := r.staleOnce[id] + 1
+		if passes < stalePassesNeeded(record) {
 			continue
 		}
 		out = append(out, recoveryCandidate{record: record, from: owner})
@@ -379,7 +386,7 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		}
 	}
 	for id := range seen {
-		r.staleOnce[id] = struct{}{}
+		r.staleOnce[id]++
 	}
 
 	// Every survivor derives the same candidates, so a shared order would have
@@ -390,6 +397,15 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		return cmp.Compare(r.preference(a.record.Metadata.Name), r.preference(b.record.Metadata.Name))
 	})
 	return out
+}
+
+// stalePassesNeeded is two for a guest a volume lease fences, and more for one
+// without a volume, whose only fence is its owner's own clock.
+func stalePassesNeeded(record *vm.InstanceRecord) int {
+	if len(record.Status.EBSRequests) == 0 {
+		return recoveryVolumelessPasses
+	}
+	return 2
 }
 
 // preference orders one node's candidates differently from every other node's.
@@ -428,6 +444,15 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 			attribute.String("recovery.to", r.daemon.node),
 		))
 	defer span.End()
+
+	// A pass that spent minutes on launches must not claim from an owner that
+	// has come back in the meantime.
+	if state := r.liveness.State(ctx, candidate.from); state != instancecache.NodeStale {
+		slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner is no longer stale",
+			"instanceId", id, "from", candidate.from)
+		delete(r.staleOnce, id)
+		return
+	}
 
 	instance, err := r.daemon.jsManager.ClaimRecoverableInstance(id, candidate.from, r.daemon.node)
 	if err != nil {

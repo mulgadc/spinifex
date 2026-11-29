@@ -39,6 +39,17 @@ func runsOn(record *vm.InstanceRecord, nodeID string) bool {
 	return record.Status.LastNode == nodeID && !operatorStopped(record)
 }
 
+// heldElsewhere reports whether a record assigns its instance to a node other
+// than nodeID. Such a record refuses nodeID's writes, and nodeID must not keep
+// a local copy of the instance.
+func heldElsewhere(record *vm.InstanceRecord, nodeID string) bool {
+	if record == nil || nodeID == "" {
+		return false
+	}
+	owner := record.Status.LastNode
+	return owner != "" && owner != nodeID
+}
+
 // recoverable reports whether a record is one another node may take over when
 // the node named on it stops heartbeating.
 //

@@ -768,7 +768,7 @@ func (m *Manager) ForgetSuperseded(instance *VM) {
 	}
 
 	m.deallocateResources(instance)
-	m.Delete(instance.ID)
+	m.DeleteIf(instance.ID, instance)
 }
 
 // shutdownQEMU takes the guest process down and nothing else. Separated from

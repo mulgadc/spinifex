@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"hash/fnv"
 	"log/slog"
 	"sync"
@@ -35,6 +36,9 @@ type RunningSetResult struct {
 	Written int // records published, whether new, changed or retried after a failure
 	Retired int // instances released from the digest, whether deleted or handed over
 	Failed  int // records this pass could not publish or settle
+	// Superseded lists instances whose record names another node, so this
+	// node's write was refused and its local copy is no longer the assignment.
+	Superseded []string
 }
 
 // WriteRunningSet reconciles this node's running instances onto the
@@ -88,7 +92,15 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 		// A failed write forgets its digest as well as its record, so the next
 		// state write repeats the attempt rather than reading the failure as
 		// already written.
-		if err := m.records.Replace(context.Background(), instanceRecordKey(id), record); err != nil {
+		superseded, err := m.writeOwnRecord(nodeID, id, record)
+		if superseded {
+			slog.Warn("Refused to write an instance record that names another node",
+				"instanceId", id, "node", nodeID)
+			delete(m.running.digest, id)
+			result.Superseded = append(result.Superseded, id)
+			continue
+		}
+		if err != nil {
 			slog.Error("Could not write an instance record", "instanceId", id, "err", err)
 			delete(m.running.digest, id)
 			result.Failed++
@@ -110,6 +122,26 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 		result.Failed++
 	}
 	return result
+}
+
+// errRecordHeldElsewhere refuses a write over a record that names another node.
+var errRecordHeldElsewhere = errors.New("instance record names another node")
+
+// writeOwnRecord writes record only at a revision whose record names nodeID or
+// is absent. A queued write from a node that was cut off therefore cannot land
+// over the record of the node that took the instance over.
+func (m *JetStreamManager) writeOwnRecord(nodeID, id string, record *vm.InstanceRecord) (superseded bool, err error) {
+	err = m.records.Upsert(context.Background(), instanceRecordKey(id), func(current *vm.InstanceRecord) (bool, error) {
+		if heldElsewhere(current, nodeID) {
+			return false, errRecordHeldElsewhere
+		}
+		*current = *record
+		return true, nil
+	})
+	if errors.Is(err, errRecordHeldElsewhere) {
+		return true, nil
+	}
+	return false, err
 }
 
 // retireRecord drops the record of an instance that has left nodeID's running

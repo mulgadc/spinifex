@@ -16,6 +16,19 @@ import (
 // recover the guest" from "another node owns this guest's disks now".
 const fenceStateReasonCode = "Server.VolumeFenced"
 
+// isolationFenceStateReasonCode is the StateReason of a guest without a volume
+// that its node stopped because the node could not confirm it still holds it.
+const isolationFenceStateReasonCode = "Server.IsolationFenced"
+
+// IsolationFenced reports whether a projection is of a guest the isolation
+// fence stopped. Restore leaves such a guest for the rejoin reconcile.
+func IsolationFenced(projection *ec2.Instance) bool {
+	if projection == nil || projection.StateReason == nil {
+		return false
+	}
+	return aws.StringValue(projection.StateReason.Code) == isolationFenceStateReasonCode
+}
+
 // VolumeFenced reports whether this is the record of an instance a fence
 // stopped. It reads the projection because that is where the fence writes the
 // reason, and both the node's own VM and the cluster record carry one.
@@ -49,7 +62,25 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 	if instance == nil {
 		return ""
 	}
+	return m.fenceLocal(ctx, instance, fenceStateReasonCode, reason,
+		"Instance fenced: another node owns its volume, so the guest is being stopped here",
+		"volumeId", volumeID)
+}
 
+// FenceIsolated stops a guest without a volume because this node has not been
+// able to confirm its place in the cluster for longer than survivors wait
+// before they may relaunch it. Same narrow teardown as FenceVolume.
+func (m *Manager) FenceIsolated(ctx context.Context, instance *VM, reason string) string {
+	if instance == nil {
+		return ""
+	}
+	return m.fenceLocal(ctx, instance, isolationFenceStateReasonCode, reason,
+		"Instance fenced: this node is cut off from the cluster, so the guest is being stopped here")
+}
+
+// fenceLocal kills a guest, removes its taps and leaves it in StateError with
+// code as its reason. Its volumes, ENIs and addresses are left to the owner.
+func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason, msg string, attrs ...any) string {
 	skip := false
 	var observed InstanceState
 	m.Inspect(instance, func(v *VM) {
@@ -60,14 +91,14 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 		}
 		if v.Instance != nil {
 			v.Instance.StateReason = &ec2.StateReason{
-				Code:    aws.String(fenceStateReasonCode),
+				Code:    aws.String(code),
 				Message: aws.String(reason),
 			}
 		}
 	})
 	if skip {
-		slog.InfoContext(ctx, "FenceVolume: instance already in a terminal state",
-			"instanceId", instance.ID, "volumeId", volumeID, "status", string(observed))
+		slog.InfoContext(ctx, "Fence: instance already in a terminal state",
+			append([]any{"instanceId", instance.ID, "status", string(observed)}, attrs...)...)
 		return instance.ID
 	}
 
@@ -77,8 +108,7 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 			return instance.ID
 		}
 	}
-	slog.ErrorContext(ctx, "Instance fenced: another node owns its volume, so the guest is being stopped here",
-		"instanceId", instance.ID, "volumeId", volumeID, "reason", reason)
+	slog.ErrorContext(ctx, msg, append([]any{"instanceId", instance.ID, "reason", reason}, attrs...)...)
 
 	m.goroutineWg.Go(func() {
 		m.killFencedQEMU(ctx, instance)
@@ -139,4 +169,25 @@ func (m *Manager) instanceUsingVolume(volumeID string) *VM {
 		}
 	})
 	return found
+}
+
+// RelaunchIsolationFenced restarts in place a guest the isolation fence stopped.
+// The caller has shown that the canonical record still assigns it here. Reports
+// whether a restart was started.
+func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
+	cleared := false
+	m.UpdateState(instance.ID, func(v *VM) {
+		if v.Status != StateError || !IsolationFenced(v.Instance) {
+			return
+		}
+		v.Instance.StateReason = nil
+		cleared = true
+	})
+	if !cleared {
+		return false
+	}
+	// The fence kept the admission; the restart takes it again.
+	m.deallocateResources(instance)
+	m.goroutineWg.Go(func() { m.RestartCrashedInstance(instance) })
+	return true
 }

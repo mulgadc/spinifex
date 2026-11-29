@@ -158,3 +158,34 @@ func TestInstanceUsingVolume_MatchesOnAnyAttachedVolume(t *testing.T) {
 	assert.Equal(t, instance, m.instanceUsingVolume("vol-root"))
 	assert.Nil(t, m.instanceUsingVolume("vol-absent"))
 }
+
+// A guest the isolation fence stopped is left for the rejoin reconcile: a
+// restore that relaunched it could run it beside the survivor that now holds it.
+func TestResumeRecoveryFailed_RefusesAnIsolationFencedInstance(t *testing.T) {
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	instance := vmUsingVolume("i-lb", "vol-unused")
+	instance.EBSRequests.Requests = nil
+	instance.Status = StateRunning
+	m.Insert(instance)
+
+	require.Equal(t, "i-lb", m.FenceIsolated(t.Context(), instance, "cut off"))
+	m.goroutineWg.Wait()
+	require.Equal(t, StateError, m.Status(instance))
+	require.True(t, IsolationFenced(instance.Instance))
+
+	assert.False(t, m.resumeRecoveryFailed(instance))
+	assert.Equal(t, StateError, m.Status(instance))
+}
+
+// The rejoin restart clears the reason only for a guest the isolation fence
+// stopped, so it cannot restart a volume fence or an ordinary failure.
+func TestRelaunchIsolationFenced_OnlyForAnIsolationFence(t *testing.T) {
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	volumeFenced := vmUsingVolume("i-vol", "vol-1")
+	m.Insert(volumeFenced)
+	m.FenceVolume(t.Context(), "vol-1", "lease moved")
+	m.goroutineWg.Wait()
+
+	assert.False(t, m.RelaunchIsolationFenced(volumeFenced))
+	assert.True(t, VolumeFenced(volumeFenced.Instance), "a volume fence stays for the operator")
+}

@@ -166,6 +166,10 @@ var _ ec2igw.GatePublisher = (*ec2routetable.RouteTableServiceImpl)(nil)
 
 // Daemon represents the main daemon service.
 type Daemon struct {
+	// rejoin holds the heartbeat confirmation times that the isolation fence
+	// and the rejoin reconcile decide on.
+	rejoin rejoinState
+
 	node              string
 	clusterConfig     *config.ClusterConfig
 	config            *config.Config
@@ -2761,6 +2765,8 @@ func (d *Daemon) startCluster() error {
 	d.startHeartbeat()
 	d.startRecordRepair()
 	d.startInstanceRecovery()
+	d.startAssignmentReconcile()
+	d.startIsolationFence()
 	d.vmMgr.StartPendingWatchdog(d.ctx)
 	// ovs-vswitchd keeps br-imds flows only in memory and nothing else restores
 	// them, so a restart would leave every guest on this node without a network.
@@ -2959,6 +2965,9 @@ func (d *Daemon) initJetStream() error {
 		attempt++
 		var err error
 		d.jsManager, err = NewJetStreamManager(d.natsConn)
+		if err == nil {
+			d.jsManager.SetClaimant(d.node)
+		}
 		if err == nil {
 			err = d.jsManager.InitKVBucket()
 		}
@@ -3472,6 +3481,9 @@ func (d *Daemon) persistState(nodeID string, vms map[string]*vm.VM) error {
 		kvStart := time.Now()
 		d.jsManager.WriteNodeMarkerBestEffort(nodeID, kvSyncTimeout)
 		res := d.jsManager.WriteRunningSet(nodeID, d.config.AZ, vms)
+		if len(res.Superseded) > 0 {
+			d.rejoin.signal()
+		}
 		// The digest guard means only changed records are written, so the KV
 		// write's cost tracks that count, not the whole set the local write
 		// rewrites.

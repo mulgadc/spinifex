@@ -75,10 +75,14 @@ func usableENI(r *ec2vpc.ENIRecord) error {
 	return nil
 }
 
-// usableIGW allows an empty VPC ID: that is a detached gateway.
+// usableIGW allows an empty VPC ID: that is a detached gateway. Every writer
+// stores the state "available", so any other value is damage.
 func usableIGW(r *ec2igw.IGWRecord) error {
-	if r.InternetGatewayId == "" || r.State == "" {
+	switch {
+	case r.InternetGatewayId == "" || r.State == "":
 		return errors.New("no gateway ID or state")
+	case !strings.EqualFold(r.State, "available"):
+		return errors.New("unknown state")
 	}
 	return nil
 }
@@ -139,12 +143,23 @@ func usableNATGW(r *ec2natgw.NatGatewayRecord) error {
 	return nil
 }
 
-// usablePeering requires a linked connection's ranges and link addresses,
-// which are what its routes and link are built from.
-func usablePeering(c *ec2projection.PeeringConnection) error {
+// peeringIdentity holds what every AZ reads from a connection, its own or not.
+func peeringIdentity(c *ec2projection.PeeringConnection) error {
 	switch {
 	case c.ID == "" || c.RequesterVPC == "" || c.AccepterVPC == "" || c.Status == "":
 		return errors.New("no ID, endpoint VPC or status")
+	case !ec2projection.KnownPeeringStatus(c.Status):
+		return errors.New("unknown status")
+	}
+	return nil
+}
+
+// usablePeering requires a linked connection's ranges and link addresses,
+// which are what its routes and link are built from.
+func usablePeering(c *ec2projection.PeeringConnection) error {
+	switch err := peeringIdentity(c); {
+	case err != nil:
+		return err
 	case c.LinkPrefix != "" && (!c.RequesterAddr.Is4() || !c.AccepterAddr.Is4()):
 		return errors.New("link prefix does not parse")
 	case c.Linked && (!c.RequesterCIDR.IsValid() || !c.AccepterCIDR.IsValid()):
@@ -162,13 +177,21 @@ func usableTransitGateway(gw *ec2projection.TransitGateway) error {
 	return nil
 }
 
+// attachmentIdentity holds what every AZ reads from an attachment, its own or not.
+func attachmentIdentity(a *ec2projection.TransitGatewayAttachment) error {
+	if a.ID == "" || a.AccountID == "" || a.TransitGatewayID == "" || a.VpcID == "" || a.State == "" {
+		return errors.New("no ID, account, gateway, VPC or state")
+	}
+	return nil
+}
+
 // usableAttachment allows a pending attachment with no link prefix: the
 // reconciler has not taken its link yet.
 func usableAttachment(a *ec2projection.TransitGatewayAttachment) error {
 	linked := a.VPCAddr.Is4() && a.TGWAddr.Is4()
-	switch {
-	case a.ID == "" || a.AccountID == "" || a.TransitGatewayID == "" || a.VpcID == "" || a.State == "":
-		return errors.New("no ID, account, gateway, VPC or state")
+	switch err := attachmentIdentity(a); {
+	case err != nil:
+		return err
 	case a.LinkPrefix != "" && !linked:
 		return errors.New("link prefix does not parse")
 	case a.Available && !linked:
@@ -185,9 +208,9 @@ func keyNames(key, id string) bool {
 	return id != "" && (key == id || strings.HasSuffix(key, "."+id))
 }
 
-// foreign reports a record whose VPC is known and not in this AZ. Loaders test it
-// before the usable* checks, so a bad field in another AZ's record does not stop
-// this AZ; a record with no VPC is still checked and makes intent incomplete.
+// foreign reports a record whose VPC is set and not local. Loaders test it before
+// the usable* checks, so a bad field in another AZ's record does not stop this
+// AZ; a record with no VPC is still checked and makes intent incomplete.
 func foreign(localVPCs map[string]struct{}, vpcID string) bool {
 	if vpcID == "" {
 		return false

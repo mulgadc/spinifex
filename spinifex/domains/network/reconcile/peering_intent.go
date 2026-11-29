@@ -71,7 +71,17 @@ func loadPeering(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs 
 	// A record with no ID is present but unusable; read as live under "", it
 	// would leave the real connection off the live set for the sweep.
 	for i := range conns {
-		if err := usablePeering(&conns[i]); err != nil {
+		// A connection wholly in another AZ gets only the identity check: its
+		// links are that AZ's to build, and its ID stays live below.
+		check := usablePeering
+		_, reqHere := vpcIDs[conns[i].RequesterVPC]
+		_, accHere := vpcIDs[conns[i].AccepterVPC]
+		_, reqLocal := localVPCs[conns[i].RequesterVPC]
+		_, accLocal := localVPCs[conns[i].AccepterVPC]
+		if reqHere && accHere && !reqLocal && !accLocal {
+			check = peeringIdentity
+		}
+		if err := check(&conns[i]); err != nil {
 			out.PeeringIncomplete = fmt.Errorf("peering record %q: %w", conns[i].ID, err)
 			return out
 		}

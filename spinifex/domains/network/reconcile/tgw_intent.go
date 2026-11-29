@@ -98,7 +98,14 @@ func loadTransitGateways(ctx context.Context, js jetstream.JetStream, vpcs map[s
 		}
 	}
 	for i := range atts {
-		if err := usableAttachment(&atts[i]); err != nil {
+		// An attachment whose VPC is another AZ's gets only the identity check:
+		// its link is that AZ's to build, and its ID stays live.
+		check := usableAttachment
+		_, here := vpcIDs[atts[i].VpcID]
+		if _, local := vpcs[atts[i].VpcID]; here && !local {
+			check = attachmentIdentity
+		}
+		if err := check(&atts[i]); err != nil {
 			out.TGWIncomplete = fmt.Errorf("transit gateway attachment record %q: %w", atts[i].ID, err)
 			return out
 		}

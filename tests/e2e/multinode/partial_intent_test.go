@@ -125,8 +125,9 @@ func runNetworkPartialIntentKeepsGuest(t *testing.T, fix *Fixture) {
 		defer cancel()
 		_, _ = nbctl(ctx, "--if-exists lsp-del "+orphanPort)
 	})
+	// Single quotes keep the remote shell from stripping the key's quotes.
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	_, err = nbctl(ctx, fmt.Sprintf(`lsp-add %s %s -- set logical_switch_port %s external_ids:"spinifex:eni_id"=%s external_ids:"spinifex:subnet_id"=%s`,
+	_, err = nbctl(ctx, fmt.Sprintf(`lsp-add %s %s -- set logical_switch_port %s 'external_ids:"spinifex:eni_id"=%s' 'external_ids:"spinifex:subnet_id"=%s'`,
 		topology.SubnetSwitch(subnetID), orphanPort, orphanPort, orphanENI, subnetID))
 	cancel()
 	require.NoError(t, err, "add orphan port %s", orphanPort)

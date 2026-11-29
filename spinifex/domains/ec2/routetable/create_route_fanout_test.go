@@ -14,6 +14,7 @@ import (
 // countingSubnets counts every read of the subnet bucket.
 type countingSubnets struct {
 	jetstream.KeyValue
+
 	reads atomic.Int64
 }
 

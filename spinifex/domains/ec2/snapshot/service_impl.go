@@ -1268,6 +1268,21 @@ func (s *SnapshotServiceImpl) sourceGone(ctx context.Context, doc ebsmetadata.Sn
 	return false, err
 }
 
+// hasSnapshotRef reports whether volumeID's index already names snapshotID.
+func (s *SnapshotServiceImpl) hasSnapshotRef(ctx context.Context, volumeID, snapshotID string) (bool, error) {
+	if s.snapRefs == nil {
+		return false, nil
+	}
+	list, _, err := s.snapRefs.Get(ctx, volumeID)
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(*list, snapshotID), nil
+}
+
 // errVolumeDeleting is a reference refused because DeleteVolume has fenced the
 // volume's index key: the volume's chunks are about to be deleted.
 var errVolumeDeleting = errors.New("the volume is being deleted")

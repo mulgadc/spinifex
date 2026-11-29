@@ -77,6 +77,7 @@ func TestS2_CreateSnapshotBacksOutOfAFencedVolume(t *testing.T) {
 // never repeats the create.
 func TestS2_PendingSnapshotOfAFencedVolumeErrors(t *testing.T) {
 	f := newPendingFixture(t)
+	f.dependentProvider()
 	f.seedDoc(ebsmetadata.Snapshot{
 		SnapshotID: "snap-fenced0000001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
 		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
@@ -136,6 +137,7 @@ func TestS2_RecoveredSnapshotOfAReclaimedVolumeIsNotCompleted(t *testing.T) {
 // volume's reclaim is not held up.
 func TestS2_RecoveryOnADeletingVolumeAddsNoReference(t *testing.T) {
 	f := newPendingFixture(t)
+	f.dependentProvider()
 	f.seedDoc(ebsmetadata.Snapshot{
 		SnapshotID: "snap-unfenced00001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
 		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,

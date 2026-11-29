@@ -235,7 +235,7 @@ func (r *PendingSnapshotReaper) repeat(ctx context.Context, current ebsmetadata.
 	// reference goes back before the call, so a DeleteVolume either sees it or
 	// has fenced the volume, and then the snapshot errors.
 	if deleting {
-		return r.write(ctx, current, markSnapshotError)
+		return r.refuseRepeat(ctx, current)
 	}
 	gone, err := r.svc.sourceGone(ctx, current)
 	if err != nil {
@@ -244,7 +244,7 @@ func (r *PendingSnapshotReaper) repeat(ctx context.Context, current ebsmetadata.
 	// A gone source gains no reference; the provider refuses the repeat.
 	if err := r.ensureRefUnlessGone(ctx, current, gone); err != nil {
 		if errors.Is(err, errVolumeDeleting) {
-			return r.write(ctx, current, markSnapshotError)
+			return r.refuseRepeat(ctx, current)
 		}
 		slog.WarnContext(ctx, "pending-snapshot: volume reference not restored before the repeat, retrying next sweep",
 			"snapshotId", current.SnapshotID, "volumeId", current.VolumeID, "err", err)
@@ -458,6 +458,19 @@ func (r *PendingSnapshotReaper) write(ctx context.Context, doc ebsmetadata.Snaps
 	return ok
 }
 
+// refuseRepeat settles a pending snapshot whose source is being deleted
+// without a new create. An earlier, unanswered create on an independent
+// provider may still be accepted, so that snapshot stays pending.
+func (r *PendingSnapshotReaper) refuseRepeat(ctx context.Context, current ebsmetadata.Snapshot) bool {
+	if current.AmbiguousCreate {
+		dependent, err := r.dependsOnSource(ctx)
+		if err != nil || !dependent {
+			return false
+		}
+	}
+	return r.write(ctx, current, markSnapshotError)
+}
+
 // ensureRefUnlessGone restores doc's reference unless its source is gone.
 func (r *PendingSnapshotReaper) ensureRefUnlessGone(ctx context.Context, doc ebsmetadata.Snapshot, gone bool) error {
 	if gone {
@@ -498,6 +511,12 @@ func (r *PendingSnapshotReaper) dependsOnSource(ctx context.Context) (bool, erro
 // cannot be missed. gone means the snapshot can never be restorable and holds
 // no reference; ok is false when a read failed and the sweep should retry.
 func (r *PendingSnapshotReaper) secureSource(ctx context.Context, doc ebsmetadata.Snapshot) (gone, ok bool) {
+	// A reference already held blocks the volume's reclaim, so its data stays.
+	if held, err := r.svc.hasSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID); err != nil {
+		return false, false
+	} else if held {
+		return false, true
+	}
 	gone, err := r.svc.sourceGone(ctx, doc)
 	if err == nil && !gone {
 		switch rerr := r.svc.ensureSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID); {

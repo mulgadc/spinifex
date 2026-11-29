@@ -92,15 +92,17 @@ type lbVMWatch struct {
 	done     chan struct{}
 	finished chan struct{}
 
-	mu       sync.Mutex
-	worst    []string
-	samples  int
-	failures int
+	mu         sync.Mutex
+	worst      []string
+	samples    int
+	failures   int
+	unobserved int
+	silent     map[string]int
 }
 
 func newLBVMWatch(t *testing.T, fix *Fixture, instanceID string) *lbVMWatch {
 	t.Helper()
-	w := &lbVMWatch{done: make(chan struct{}), finished: make(chan struct{})}
+	w := &lbVMWatch{done: make(chan struct{}), finished: make(chan struct{}), silent: map[string]int{}}
 	go func() {
 		defer close(w.finished)
 		ticker := time.NewTicker(lbVMPollInterval)
@@ -110,9 +112,15 @@ func newLBVMWatch(t *testing.T, fix *Fixture, instanceID string) *lbVMWatch {
 			case <-w.done:
 				return
 			case <-ticker.C:
-				hosting := harness.InstanceHostingNodes(t, fix.Cluster, instanceID, nil)
+				hosting, unanswered := harness.InstanceHostingNodesObserved(fix.Cluster, instanceID)
 				w.mu.Lock()
 				w.samples++
+				if len(unanswered) > 0 {
+					w.unobserved++
+					for _, name := range unanswered {
+						w.silent[name]++
+					}
+				}
 				if len(hosting) > 1 {
 					w.failures++
 					if len(hosting) > len(w.worst) {
@@ -138,7 +146,13 @@ func (w *lbVMWatch) requireNeverTwoCopies(t *testing.T) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	require.Positivef(t, w.samples, "the two-copies watch took no samples, so it proved nothing")
-	harness.Detail(t, "two_copies_samples", fmt.Sprintf("%d", w.samples))
+	harness.Detail(t, "two_copies_samples", fmt.Sprintf("%d", w.samples),
+		"two_copies_unobserved", fmt.Sprintf("%d", w.unobserved))
+	// A sample missing a node cannot show two copies, so too many of them would
+	// pass the watch without evidence. One in twenty allows for SSH noise.
+	require.LessOrEqualf(t, w.unobserved*20, w.samples,
+		"%d of %d samples missed a node (%v), so the watch cannot show the LB VM never ran twice",
+		w.unobserved, w.samples, w.silent)
 	require.Zerof(t, w.failures,
 		"the load balancer ran on more than one node in %d of %d samples, worst case %v; "+
 			"two LB VMs with one MAC address split the data path",

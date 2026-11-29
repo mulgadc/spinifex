@@ -149,3 +149,25 @@ func TestS2_RecoveryOnADeletingVolumeAddsNoReference(t *testing.T) {
 	assert.Emptyf(t, ids, "ADR-0003:S2: an error snapshot of a deleting volume must not block its reclaim")
 	assert.Zero(t, f.provider.creates)
 }
+
+// Verifies: ADR-0003:S2. CreateSnapshot read the volume before its delete,
+// and the reclaim finished, removing the volume and its fence, before the
+// reference write. The write finds no fence, so the source is checked again
+// after it, and the snapshot backs out before the provider is called.
+func TestS2_CreateSnapshotAfterItsVolumeIsReclaimedBacksOut(t *testing.T) {
+	f := newPendingFixture(t)
+	svc := f.node(nodeA)
+	svc.crashAt = func(step createStep) bool {
+		if step == stepRecorded {
+			require.NoError(t, f.metadata.DeleteVolume(t.Context(), testAccountID, pendingVolumeID))
+			require.NoError(t, f.mem.DeleteVolume(t.Context(), ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: pendingVolumeID}))
+		}
+		return false
+	}
+
+	_, err := f.create(svc)
+	require.Errorf(t, err, "ADR-0003:S2: a reference added after the volume was reclaimed must not admit the snapshot (snapshot/service_impl.go createSnapshot)")
+	code, _ := clientErrorDetail(t, err)
+	assert.Equal(t, awserrors.ErrorIncorrectState, code)
+	f.assertNoSnapshotTaken()
+}

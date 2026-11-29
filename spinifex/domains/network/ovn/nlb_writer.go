@@ -110,6 +110,23 @@ func (w *NLBWriter) ReadRouter(ctx context.Context, uuid string) (*NLBRouter, er
 	return r, nil
 }
 
+// ReadRouters returns, from the server, every router named name. Router names
+// have no unique index, so a caller must handle more than one row.
+func (w *NLBWriter) ReadRouters(ctx context.Context, name string) ([]NLBRouter, error) {
+	rows, err := w.selectRows(ctx, "Logical_Router",
+		ovsdb.Condition{Column: "name", Function: ovsdb.ConditionEqual, Value: name})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NLBRouter, len(rows))
+	for i, row := range rows {
+		if err := w.decode("Logical_Router", row, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // ReadLoadBalancers returns, from the server, every load balancer whose
 // external IDs map key to value.
 func (w *NLBWriter) ReadLoadBalancers(ctx context.Context, key, value string) ([]NLBLoadBalancer, error) {

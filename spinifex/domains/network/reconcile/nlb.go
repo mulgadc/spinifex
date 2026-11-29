@@ -65,10 +65,12 @@ type NLBObserver interface {
 }
 
 // NLBStage is the optional network load balancer stage of an elected drift
-// pass. It observes a candidate and makes no OVN, address or owner change.
+// pass. The observer only records a candidate; the writer, when set, realizes
+// it on the Northbound server. Neither changes an address or the owner.
 type NLBStage struct {
 	Source   NLBSource
 	Observer NLBObserver
+	Writer   NLBWriter
 }
 
 // classNLB names the network load balancer stage in the pass summary.
@@ -163,5 +165,24 @@ func (r *reconciler) applyNLB(ctx context.Context, auth *passAuthority, res *pas
 		res.fail(classNLB, sampled.LoadBalancerID, fmt.Errorf("confirm pass acquisition: %w", err))
 		return
 	}
-	r.nlb.Observer.ObserveNLB(ctx, checked)
+	if r.nlb.Observer != nil {
+		r.nlb.Observer.ObserveNLB(ctx, checked)
+	}
+	if r.nlb.Writer == nil {
+		return
+	}
+	recheck := func(ctx context.Context) error {
+		again, err := r.nlb.Source.NLBCandidate(ctx)
+		if err != nil {
+			return err
+		}
+		if again == nil || !checked.equal(again.clone()) {
+			return errNLBChanged
+		}
+		return auth.confirm(ctx)
+	}
+	grant := NLBGrant{Token: auth.token, Stream: auth.stream}
+	if err := r.nlb.Writer.WriteNLB(ctx, checked.clone(), grant, recheck); err != nil {
+		res.fail(classNLB, sampled.LoadBalancerID, err)
+	}
 }

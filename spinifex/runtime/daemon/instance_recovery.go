@@ -446,15 +446,18 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	defer span.End()
 
 	// A pass that spent minutes on launches must not claim from an owner that
-	// has come back in the meantime.
-	if state := r.liveness.State(ctx, candidate.from); state != instancecache.NodeStale {
+	// has come back in the meantime, so liveness is read again after the record.
+	ownerStale := func() bool {
+		if r.liveness.State(ctx, candidate.from) == instancecache.NodeStale {
+			return true
+		}
 		slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner is no longer stale",
 			"instanceId", id, "from", candidate.from)
 		delete(r.staleOnce, id)
-		return
+		return false
 	}
 
-	instance, err := r.daemon.jsManager.ClaimRecoverableInstance(id, candidate.from, r.daemon.node)
+	instance, err := r.daemon.jsManager.ClaimRecoverableInstance(id, candidate.from, r.daemon.node, ownerStale)
 	if err != nil {
 		if !errors.Is(err, vm.ErrRecoveryClaimLost) {
 			slog.WarnContext(ctx, "Instance recovery could not claim an instance", "instanceId", id, "err", err)

@@ -70,14 +70,51 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 // FenceIsolated stops a guest without a volume because this node has not been
 // able to confirm its place in the cluster for longer than survivors wait
 // before they may relaunch it. Same narrow teardown as FenceVolume.
+//
+// The kill comes before any state write, because a write to a cluster this
+// node cannot reach can wait, and the guest must stop before a survivor may
+// start it. The reason is set first so the crash handler leaves the exit alone.
 func (m *Manager) FenceIsolated(ctx context.Context, instance *VM, reason string) string {
 	if instance == nil {
 		return ""
 	}
+	marked := false
+	m.Inspect(instance, func(v *VM) {
+		if v.Status != StateRunning || v.Instance == nil || IsolationFenced(v.Instance) {
+			return
+		}
+		v.Instance.StateReason = &ec2.StateReason{
+			Code:    aws.String(isolationFenceStateReasonCode),
+			Message: aws.String(reason),
+		}
+		marked = true
+	})
+	if !marked {
+		return ""
+	}
+	if !m.killFencedQEMU(ctx, instance) {
+		// Cleared so the next check tries the kill again.
+		m.Inspect(instance, func(v *VM) { v.Instance.StateReason = nil })
+		return ""
+	}
+	slog.ErrorContext(ctx, "Instance fenced: this node is cut off from the cluster, so the guest is being stopped here",
+		"instanceId", instance.ID, "reason", reason)
+
 	// The management tap and address stay: a restart here reuses them, and the
 	// rejoin teardown releases them if the guest moved.
-	return m.fenceLocal(ctx, instance, isolationFenceStateReasonCode, reason, m.cleanupVPCTaps,
-		"Instance fenced: this node is cut off from the cluster, so the guest is being stopped here")
+	m.goroutineWg.Go(func() {
+		if err := m.transitionWithPrecheck(instance, StateError); err != nil {
+			slog.ErrorContext(ctx, "FenceIsolated transition failed", "instanceId", instance.ID, "err", err)
+		}
+		m.dropUEFIWriter(instance.ID, "fence", true)
+		m.cleanupVPCTaps(instance)
+		m.Inspect(instance, func(v *VM) { v.LastNode = m.deps.NodeID })
+		if err := m.writeRunningState(); err != nil {
+			slog.ErrorContext(ctx, "FenceIsolated: failed to persist state after fencing",
+				"instanceId", instance.ID, "err", err)
+		}
+	})
+	return instance.ID
 }
 
 // fenceLocal kills a guest, runs cleanupTaps and leaves it in StateError with
@@ -129,32 +166,34 @@ func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason str
 // fencedQEMUKillTimeout bounds the wait for a SIGKILLed fenced guest to exit.
 const fencedQEMUKillTimeout = 10 * time.Second
 
-// killFencedQEMU ends a fenced guest without a powerdown. Its disk is gone, so a
+// killFencedQEMU ends a fenced guest without a powerdown, and reports whether
+// the guest is gone. Its disk is gone, so a
 // graceful shutdown has nothing to flush to, and while it waits the guest's taps
 // and process outlive its ownership as a survivor starts it again.
-func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) {
+func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
 	pid, err := hostprocess.ReadPidFile(instance.ID)
 	if err != nil || pid <= 0 {
 		// No PID to kill, so ask QEMU itself; quit skips the guest's shutdown.
-		if instance.QMPClient != nil {
+		if instance.QMPClient != nil && instance.QMPClient.Conn != nil {
 			if _, qerr := sendQMPCommandWithTimeout(ctx, instance.QMPClient,
 				qmp.QMPCommand{Execute: "quit"}, instance.ID, qmpCommandTimeout); qerr != nil {
 				slog.WarnContext(ctx, "FenceVolume: QMP quit failed (VM may already be stopped)",
 					"instanceId", instance.ID, "err", qerr)
 			}
 		}
-		return
+		return true
 	}
 	if hostprocess.ProcessExited(pid) {
 		_ = hostprocess.RemovePidFile(instance.ID)
-		return
+		return true
 	}
 	if err := hostprocess.ForceKillProcess(pid, fencedQEMUKillTimeout); err != nil {
 		slog.ErrorContext(ctx, "FenceVolume: failed to kill the fenced guest",
 			"instanceId", instance.ID, "pid", pid, "err", err)
-		return
+		return false
 	}
 	_ = hostprocess.RemovePidFile(instance.ID)
+	return true
 }
 
 // instanceUsingVolume returns the local instance holding volumeID, or nil. The

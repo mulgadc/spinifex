@@ -68,7 +68,7 @@ func TestAWriteRetriedAfterAClaimDoesNotReplaceIt(t *testing.T) {
 	require.Equal(t, 1, m.WriteRunningSet("node-1", "", set).Failed, "the fence cannot be written while cut off")
 	f.setFail("Update", false)
 
-	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2")
+	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2", nil)
 	require.NoError(t, err)
 
 	got := m.WriteRunningSet("node-1", "", set)
@@ -276,4 +276,57 @@ func TestAClaimStopsWhenTheOwnerIsLiveAgain(t *testing.T) {
 
 	assert.Equal(t, "node-dead", s.load(t, "i-1").Status.LastNode)
 	assertVMNotPresent(t, d, "i-1")
+}
+
+// A survivor's claim reads liveness after the record, so an owner that comes
+// back between the two loses nothing; and a rejoin that reasserts between the
+// read and the CAS makes the claim's CAS fail.
+func TestAClaimIsBoundToTheRevisionItRead(t *testing.T) {
+	t.Parallel()
+	m, _ := newFaultInjectedJSM(t)
+	putRecord(t, m, "i-1", "node-1", vm.StateError)
+
+	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2", func() bool { return false })
+	require.ErrorIs(t, err, vm.ErrRecoveryClaimLost)
+	assert.Equal(t, "node-1", recordOwner(t, m, "i-1"))
+
+	_, err = m.ClaimRecoverableInstance("i-1", "node-1", "node-2", func() bool {
+		require.NoError(t, m.ReassertAssignment("i-1", "node-1"))
+		return true
+	})
+	require.ErrorIs(t, err, vm.ErrRecoveryClaimLost, "the rejoined node's reassert must win")
+	assert.Equal(t, "node-1", recordOwner(t, m, "i-1"))
+}
+
+func TestReassertAssignmentRefusesAnInstanceNobodyWantsRunning(t *testing.T) {
+	t.Parallel()
+	m, _ := newFaultInjectedJSM(t)
+	record := runningOn("i-1", "node-1")
+	record.Spec.DesiredState = vm.DesiredStopped
+	require.NoError(t, m.records.Set(context.Background(), instanceRecordKey("i-1"), record))
+
+	assert.ErrorIs(t, m.ReassertAssignment("i-1", "node-1"), errAssignmentNotRunnable)
+}
+
+// A survivor that hands the instance back while this node gives up its copy
+// must not see the record deleted by this node's next running-set write.
+func TestAHandbackDuringTheTeardownKeepsTheRecord(t *testing.T) {
+	s := newRecoveryStore(t)
+	d, _ := recoveryDaemon(t, s)
+	local := &vm.VM{ID: "i-1", Status: vm.StateRunning, DesiredState: vm.DesiredRunning}
+	require.Equal(t, 1, s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{"i-1": local}).Written)
+	d.vmMgr.Insert(local)
+
+	_, err := s.m.ClaimRecoverableInstance("i-1", d.node, "node-3", nil)
+	require.NoError(t, err)
+	forgotten, _ := d.reconcileAssignments(time.Now())
+	require.Equal(t, 1, forgotten)
+
+	require.NoError(t, s.m.ReleaseRecoveredInstance("i-1", "node-3", d.node))
+	s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{})
+
+	record, err := s.m.LoadInstanceRecord("i-1")
+	require.NoError(t, err)
+	require.NotNil(t, record, "the canonical record must survive a handback")
+	assert.Equal(t, d.node, record.Status.LastNode)
 }

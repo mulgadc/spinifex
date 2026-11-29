@@ -111,6 +111,13 @@ func (m *Manager) HandleCrash(instance *VM, waitErr error) {
 			"instance", instance.ID, "status", status)
 		return
 	}
+	isolated := false
+	m.Inspect(instance, func(v *VM) { isolated = IsolationFenced(v.Instance) })
+	if isolated {
+		slog.Info("QEMU exited because the isolation fence stopped it, skipping crash handler",
+			"instance", instance.ID)
+		return
+	}
 
 	if m.deps.ShutdownSignal != nil && m.deps.ShutdownSignal() {
 		slog.Debug("QEMU exited during coordinated shutdown, skipping crash handler",
@@ -239,6 +246,10 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 	m.UpdateState(instance.ID, func(v *VM) {
 		if v.Status != StateError {
 			skipReason = fmt.Sprintf("not in error state (%s)", v.Status)
+			return
+		}
+		if v.superseded.Load() {
+			skipReason = "another node holds it"
 			return
 		}
 		if m.deps.ShutdownSignal != nil && m.deps.ShutdownSignal() {

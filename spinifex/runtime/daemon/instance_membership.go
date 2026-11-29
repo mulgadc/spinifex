@@ -129,10 +129,17 @@ func (m *JetStreamManager) AssignmentOf(instanceID string) (Assignment, error) {
 	}, nil
 }
 
-// recoverableFrom reports whether survivors would take v over from nodeID if
-// nodeID stopped heartbeating. The caller holds the manager lock for v.
-func recoverableFrom(v *vm.VM, nodeID string) bool {
+// isolationFenceable reports whether v is a running guest with no volume that
+// survivors would take over from nodeID if nodeID stopped heartbeating. The
+// caller holds the manager lock for v.
+func isolationFenceable(v *vm.VM, nodeID string) bool {
+	if v.Status != vm.StateRunning || vm.IsolationFenced(v.Instance) {
+		return false
+	}
 	record := v.Record()
+	if len(record.Status.EBSRequests) > 0 {
+		return false
+	}
 	record.Status.LastNode = nodeID
 	return recoverable(record)
 }

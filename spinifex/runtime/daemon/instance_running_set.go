@@ -124,6 +124,14 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 	return result
 }
 
+// ForgetPublished drops an instance from the digest without retiring its
+// record, for a local copy given up because another node holds the record.
+func (m *JetStreamManager) ForgetPublished(instanceID string) {
+	m.running.mu.Lock()
+	defer m.running.mu.Unlock()
+	delete(m.running.digest, instanceID)
+}
+
 // errRecordHeldElsewhere refuses a write over a record that names another node.
 var errRecordHeldElsewhere = errors.New("instance record names another node")
 

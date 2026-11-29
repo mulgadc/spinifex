@@ -716,7 +716,10 @@ func (m *JetStreamManager) ClaimStoppedInstance(instanceID string) (*vm.VM, erro
 // Ownership is not permission to write. The volume leases still decide whether
 // the guest can actually move, and a claimant that cannot open them hands the
 // record back with ReleaseRecoveredInstance.
-func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string) (*vm.VM, error) {
+//
+// ownerStale is asked after the read and before the CAS, so the claim is bound
+// to a revision read before the owner was last seen stale.
+func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string, ownerStale func() bool) (*vm.VM, error) {
 	if m.records == nil {
 		return nil, errors.New("KV bucket not initialized")
 	}
@@ -730,6 +733,9 @@ func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string)
 		return nil, err
 	}
 	if record.Status.LastNode != from || !recoverable(record) {
+		return nil, vm.ErrRecoveryClaimLost
+	}
+	if ownerStale != nil && !ownerStale() {
 		return nil, vm.ErrRecoveryClaimLost
 	}
 
@@ -747,6 +753,9 @@ func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string)
 	return vm.VMFromRecord(&claimed), nil
 }
 
+// errAssignmentNotRunnable refuses a restart of an instance nobody wants running.
+var errAssignmentNotRunnable = errors.New("instance record does not want the instance running")
+
 // ReassertAssignment moves the record of an instance this node holds to
 // pending, under a compare-and-set that requires the record to name nodeID. A
 // claim that read the record before this write then fails its own CAS.
@@ -757,6 +766,10 @@ func (m *JetStreamManager) ReassertAssignment(instanceID, nodeID string) error {
 	return m.records.Mutate(context.Background(), instanceRecordKey(instanceID), func(record *vm.InstanceRecord) (bool, error) {
 		if record.Status.LastNode != nodeID {
 			return false, errRecordHeldElsewhere
+		}
+		if record.Spec.DesiredState != vm.DesiredRunning || record.Metadata.MarkedForDeletion() ||
+			record.Status.Status == vm.StateTerminated || record.Status.Status == vm.StateShuttingDown {
+			return false, errAssignmentNotRunnable
 		}
 		record.Status.Status = vm.StatePending
 		return true, nil

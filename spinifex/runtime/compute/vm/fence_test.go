@@ -191,7 +191,7 @@ func TestRelaunchIsolationFenced_OnlyForAnIsolationFence(t *testing.T) {
 }
 
 // The teardown claim takes only a settled copy that is still the manager's
-// entry, and a claimed copy cannot be restarted.
+// entry, and it changes no state the journal records.
 func TestClaimSuperseded(t *testing.T) {
 	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
 	running := &VM{ID: "i-run", Status: StateRunning}
@@ -202,10 +202,44 @@ func TestClaimSuperseded(t *testing.T) {
 	}
 
 	assert.True(t, m.ClaimSuperseded(running))
-	assert.Equal(t, StateShuttingDown, m.Status(running))
+	assert.Equal(t, StateRunning, m.Status(running), "the claim is not a persisted state")
 	assert.False(t, m.ClaimSuperseded(running), "a claimed copy is not claimed twice")
 	assert.False(t, m.ClaimSuperseded(booting), "a launch in flight is left alone")
 	assert.False(t, m.ClaimSuperseded(&VM{ID: "i-new", Status: StateRunning}),
 		"a stale pointer must not claim the replacement")
 	assert.Equal(t, StateRunning, m.Status(replaced))
+}
+
+// Restore folds the cluster's copy over the journal, but the cluster could not
+// hear about an isolation fence, so the local marker wins.
+func TestAdoptClusterState_KeepsAnIsolationFence(t *testing.T) {
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	fenced := &VM{ID: "i-lb", Status: StateError, Instance: &ec2.Instance{
+		StateReason: &ec2.StateReason{Code: aws.String(isolationFenceStateReasonCode)}}}
+	plain := &VM{ID: "i-web", Status: StateError}
+	m.Insert(fenced)
+	m.Insert(plain)
+
+	m.AdoptClusterState(map[string]*VM{
+		"i-lb":  {ID: "i-lb", Status: StateRunning},
+		"i-web": {ID: "i-web", Status: StateRunning},
+	})
+
+	got, _ := m.Get("i-lb")
+	assert.Same(t, fenced, got)
+	web, _ := m.Get("i-web")
+	assert.Equal(t, StateRunning, web.Status, "an entry without the fence still takes the cluster's copy")
+}
+
+// A crash restart refuses a copy the rejoin teardown has claimed.
+func TestRestartCrashedInstance_RefusesAClaimedCopy(t *testing.T) {
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	failed := &VM{ID: "i-err", Status: StateError}
+	m.Insert(failed)
+	require.True(t, m.ClaimSuperseded(failed))
+
+	m.RestartCrashedInstance(failed)
+
+	assert.Equal(t, StateError, m.Status(failed))
+	assert.Zero(t, failed.Health.RestartCount, "a refused restart spends nothing")
 }

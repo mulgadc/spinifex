@@ -127,34 +127,32 @@ func (d *Daemon) checkIsolation(ctx context.Context, now time.Time) int {
 		return 0
 	}
 	reason := fmt.Sprintf("this node could not confirm its heartbeat for %s, so a survivor may run the instance", gap.Round(time.Second))
-	fenced := 0
+	var (
+		fenced atomic.Int64
+		wg     sync.WaitGroup
+	)
+	// Each kill waits up to isolationKillBound, so they run at once rather
+	// than one after another.
 	for _, instance := range d.vmMgr.Snapshot() {
 		if !d.isolationFenceCandidate(instance) {
 			continue
 		}
-		if d.vmMgr.FenceIsolated(ctx, instance, reason) != "" {
-			fenced++
-		}
+		wg.Go(func() {
+			if d.vmMgr.FenceIsolated(ctx, instance, reason) != "" {
+				fenced.Add(1)
+			}
+		})
 	}
-	return fenced
+	wg.Wait()
+	return int(fenced.Load())
 }
 
 // isolationFenceCandidate is a running guest with no volume that recovery
 // would take over from this node.
 func (d *Daemon) isolationFenceCandidate(instance *vm.VM) bool {
-	var (
-		status    vm.InstanceState
-		volumes   int
-		claimable bool
-	)
-	d.vmMgr.Inspect(instance, func(v *vm.VM) {
-		status = v.Status
-		v.EBSRequests.Mu.Lock()
-		volumes = len(v.EBSRequests.Requests)
-		v.EBSRequests.Mu.Unlock()
-		claimable = recoverableFrom(v, d.node)
-	})
-	return status == vm.StateRunning && volumes == 0 && claimable
+	fenceable := false
+	d.vmMgr.Inspect(instance, func(v *vm.VM) { fenceable = isolationFenceable(v, d.node) })
+	return fenceable
 }
 
 // startAssignmentReconcile runs the rejoin reconcile on a timer and whenever a
@@ -236,6 +234,9 @@ func (d *Daemon) forgetIfStillElsewhere(instance *vm.VM) bool {
 	slog.Warn("Conflict: the record assigns this instance to another node, so the local copy is being stopped",
 		"instanceId", instance.ID, "owner", assignment.Node, "node", d.node)
 	d.vmMgr.ForgetSuperseded(instance)
+	// Out of the digest without a retire: the record may name this node again
+	// after a handback, and a retire would then delete it.
+	d.jsManager.ForgetPublished(instance.ID)
 	return true
 }
 

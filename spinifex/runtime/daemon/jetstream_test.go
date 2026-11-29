@@ -1971,7 +1971,7 @@ func TestJetStreamManager_NilGuards(t *testing.T) {
 		"WriteNodeMarker":       func() error { return m.WriteNodeMarker("n") },
 		"ClaimStoppedInstance":  func() error { _, err := m.ClaimStoppedInstance("i-1"); return err },
 		"ClaimRecoverableInstance": func() error {
-			_, err := m.ClaimRecoverableInstance("i-1", "a", "b")
+			_, err := m.ClaimRecoverableInstance("i-1", "a", "b", nil)
 			return err
 		},
 		"ReleaseRecoveredInstance": func() error { return m.ReleaseRecoveredInstance("i-1", "a", "b") },
@@ -2100,7 +2100,7 @@ func TestJetStreamManager_InstanceRecordKVErrors(t *testing.T) {
 
 		_, err := m.ClaimStoppedInstance("i-stopped")
 		require.ErrorIs(t, err, errInjected)
-		_, err = m.ClaimRecoverableInstance("i-run", "node-1", "node-2")
+		_, err = m.ClaimRecoverableInstance("i-run", "node-1", "node-2", nil)
 		require.ErrorIs(t, err, errInjected)
 		require.ErrorIs(t, m.ReleaseRecoveredInstance("i-run", "node-2", "node-1"), errInjected)
 		_, err = m.AbandonRecovery("i-run", "node-1", "code", "reason")
@@ -2114,7 +2114,7 @@ func TestJetStreamManager_InstanceRecordKVErrors(t *testing.T) {
 		_, err := m.ClaimStoppedInstance("i-stopped")
 		require.ErrorIs(t, err, errInjected)
 		assert.NotErrorIs(t, err, vm.ErrStoppedInstanceClaimed)
-		_, err = m.ClaimRecoverableInstance("i-run", "node-1", "node-2")
+		_, err = m.ClaimRecoverableInstance("i-run", "node-1", "node-2", nil)
 		require.ErrorIs(t, err, errInjected)
 		assert.NotErrorIs(t, err, vm.ErrRecoveryClaimLost)
 

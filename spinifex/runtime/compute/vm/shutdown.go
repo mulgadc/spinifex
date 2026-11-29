@@ -928,9 +928,9 @@ func (m *Manager) writeRunningState() error {
 	return err
 }
 
-// ClaimSuperseded marks a settled local copy as shutting down under the manager
-// lock, if the entry for its ID is still this VM. A launch or restart then
-// refuses it, so ForgetSuperseded cannot overlap one. Reports the claim.
+// ClaimSuperseded claims a settled local copy for the rejoin teardown under the
+// manager lock, if the entry for its ID is still this VM. A crash restart then
+// refuses it. The claim is not persisted. Reports the claim.
 func (m *Manager) ClaimSuperseded(instance *VM) bool {
 	claimed := false
 	m.UpdateState(instance.ID, func(v *VM) {
@@ -939,8 +939,7 @@ func (m *Manager) ClaimSuperseded(instance *VM) bool {
 		}
 		switch v.Status {
 		case StateRunning, StateStopped, StateError:
-			v.Status = StateShuttingDown
-			claimed = true
+			claimed = v.superseded.CompareAndSwap(false, true)
 		default:
 		}
 	})

@@ -142,6 +142,7 @@ func TestEIP_AssociateRejectsAMalformedPrivateIPOverride(t *testing.T) {
 // countingVPC counts ENI lookups, so a test can show a request made none.
 type countingVPC struct {
 	ec2vpc.VPCService
+
 	describes atomic.Int32
 }
 

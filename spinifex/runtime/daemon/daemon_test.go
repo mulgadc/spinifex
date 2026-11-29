@@ -3557,8 +3557,8 @@ func TestVolumeMounterAdapter_Mount_RollbackFailurePropagates(t *testing.T) {
 }
 
 // TestStopTerminate_IncorrectInstanceState verifies that stopping an already-stopped
-// instance or terminating an already-terminated instance returns IncorrectInstanceState
-// instead of ServerInternal.
+// instance is a no-op success and terminating an already-terminated instance
+// returns IncorrectInstanceState instead of ServerInternal.
 func TestStopTerminate_IncorrectInstanceState(t *testing.T) {
 	natsURL := sharedNATSURL
 	daemon := createTestDaemon(t, natsURL)
@@ -3596,8 +3596,9 @@ func TestStopTerminate_IncorrectInstanceState(t *testing.T) {
 			5*time.Second,
 		)
 		require.NoError(t, err)
-		assert.Contains(t, string(resp.Data), "IncorrectInstanceState")
-		assert.NotContains(t, string(resp.Data), "ServerInternal")
+		// AWS answers a stop of a stopped instance with a stopped-to-stopped success.
+		assert.Contains(t, string(resp.Data), `"previousStatus":"stopped"`)
+		assert.NotContains(t, string(resp.Data), "IncorrectInstanceState")
 	})
 
 	t.Run("TerminateAlreadyTerminatedInstance", func(t *testing.T) {

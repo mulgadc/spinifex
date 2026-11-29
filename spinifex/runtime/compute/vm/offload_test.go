@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -65,9 +66,9 @@ func suppressionFor(t *testing.T, pciHelp, mmioHelp string) (*OffloadSuppression
 
 	probes := 0
 	oldProbe := probeBinary
-	probeBinary = func(binary string) ModelSets {
+	probeBinary = func(ctx context.Context, binary string) (ModelSets, error) {
 		probes++
-		return probeBinaryImpl(binary)
+		return probeBinaryImpl(ctx, binary)
 	}
 	t.Cleanup(func() { probeBinary = oldProbe })
 
@@ -192,7 +193,8 @@ func TestProbeBinary_PerModelFallback(t *testing.T) {
 	script := "#!/bin/sh\ncase \"$2\" in\n  virtio-net-pci,help) printf '%b' " + strconv.Quote(partialHelp()) + " ;;\n  *) exit 1 ;;\nesac\n"
 	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
 
-	sets := probeBinaryImpl(bin)
+	sets, err := probeBinaryImpl(context.Background(), bin)
+	require.NoError(t, err)
 	assert.NotContains(t, sets.PCI, "host_uso", "the PCI model keeps its filtered set")
 	assert.Equal(t, guestOffloadSuppressionProps, sets.MMIO,
 		"the failed MMIO probe keeps the full set for that model alone")
@@ -209,6 +211,30 @@ func TestOffloadSuppression_NoBinaryFailsClosed(t *testing.T) {
 	s := NewOffloadSuppression()
 	assert.Equal(t, fullModelSets(), s.forArch("x86_64"))
 	assert.Equal(t, fullModelSets(), s.forArch("arm64"))
+}
+
+// TestOffloadSuppression_ProbeTimeoutFailsClosed pins the deadline: a QEMU
+// whose help never answers returns the full canonical set without caching it,
+// so the next emission retries instead of inheriting a stalled probe.
+func TestOffloadSuppression_ProbeTimeoutFailsClosed(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "qemu-stalled")
+	script := "#!/bin/sh\nsleep 30\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+	oldResolve, oldTimeout := resolveQEMUBinary, guestOffloadProbeTimeout
+	resolveQEMUBinary = func(string) (string, error) { return bin, nil }
+	guestOffloadProbeTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { resolveQEMUBinary, guestOffloadProbeTimeout = oldResolve, oldTimeout })
+
+	s := NewOffloadSuppression()
+	assert.Equal(t, fullModelSets(), s.forArch("x86_64"), "a stalled probe keeps the full set")
+
+	// The timeout is not cached: the next emission probes again (and stalls
+	// again), so the sets are never pinned to a failed probe.
+	assert.Equal(t, fullModelSets(), s.forArch("x86_64"))
+	s.mu.Lock()
+	_, cached := s.byArch["x86_64"]
+	s.mu.Unlock()
+	assert.False(t, cached, "a timed-out probe must not be cached")
 }
 
 // TestReapplyGuestOffloadPolicy_RestartedDirectBoot pins the restart

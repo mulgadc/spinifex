@@ -59,7 +59,7 @@ guest_offloads = "off"
 
 `off` exists for kernels whose fix status is not yet vendor-confirmed: distro kernels backport the fix under older version numbers, so no version check can prove its presence, and patching lands on the operator's schedule (certification windows, vendor SLAs, customer-pinned kernels). With `off` the guest-controlled TAP path is closed on day one and the whole VM API surface keeps working; once the running hosts are confirmed patched, turn the knob back and reclaim the performance.
 
-The daemon probes the installed QEMU's device capability set once at startup and filters the suppression properties to what it accepts, so an older QEMU gets the stable core set instead of a device that fails to create. The probe result is logged at startup.
+The daemon probes the installed QEMU's device capability set at startup and filters the suppression properties to what it accepts, so an older QEMU gets the stable core set instead of a device that fails to create. The probe result is logged at startup. The probe cache is keyed by the QEMU executable's identity — path, size and modification time — so a QEMU package upgrade or downgrade makes the next launch re-probe that binary; the probe runs under a deadline, and a probe that cannot finish keeps the full set rather than a silently reduced one.
 
 Paths that bypass the host kernel stack are **not affected by this knob**: SR-IOV, `vfio-pci` and BlueField DPU offload never feed guest frames through the kernel IP stack that CVE-2026-99999 lives in.
 

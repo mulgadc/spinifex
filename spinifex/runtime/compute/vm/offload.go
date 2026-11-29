@@ -1,11 +1,13 @@
 package vm
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 // guestOffloadSuppressionProps is the canonical SEC-021 suppression contract:
@@ -108,11 +110,18 @@ func (s *OffloadSuppression) Prime(archs ...string) {
 	}
 }
 
+// guestOffloadProbeTimeout bounds one probe: a QEMU whose -device help never
+// answers must not hold up a launch, and the full-set fallback covers it. A
+// var so tests can shorten it.
+var guestOffloadProbeTimeout = 10 * time.Second
+
 // forArch returns the per-model suppression sets for the QEMU binary that
 // resolves for this architecture, re-probing when the executable changed
 // since the last probe. An architecture whose binary cannot be resolved or
 // stat'd gets the full canonical set: fail closed rather than emit
-// offload-capable devices unverified.
+// offload-capable devices unverified. The probe runs without the cache lock
+// and under a deadline, so a stalled QEMU never holds up other launches; a
+// timed-out probe is not cached, so the next emission retries.
 func (s *OffloadSuppression) forArch(arch string) ModelSets {
 	binary, err := resolveQEMUBinary(arch)
 	if err != nil {
@@ -123,20 +132,31 @@ func (s *OffloadSuppression) forArch(arch string) ModelSets {
 		return fullModelSets()
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if cached, ok := s.byArch[arch]; ok && cached.identity == identity {
+	cached, ok := s.byArch[arch]
+	s.mu.Unlock()
+	if ok && cached.identity == identity {
 		return cached.sets
 	}
-	sets := probeBinary(binary)
+	ctx, cancel := context.WithTimeout(context.Background(), guestOffloadProbeTimeout)
+	defer cancel()
+	sets, err := probeBinary(ctx, binary)
+	if err != nil {
+		slog.Warn("guest offload probe: QEMU device help did not answer in time; keeping the full suppression set",
+			"qemu", binary, "timeout", guestOffloadProbeTimeout, "err", err)
+		return fullModelSets()
+	}
+	s.mu.Lock()
 	s.byArch[arch] = cachedSets{identity: identity, sets: sets}
+	s.mu.Unlock()
 	return sets
 }
 
 // probeBinary probes one QEMU executable's two device models independently: a
 // model whose help cannot be read — an exec failure, or output naming none of
 // the canonical properties — keeps the full canonical set for that model
-// alone, and the model that probed cleanly keeps its filtered set.
-func probeBinaryImpl(binary string) ModelSets {
+// alone, and the model that probed cleanly keeps its filtered set. The
+// context bounds the whole probe.
+func probeBinaryImpl(ctx context.Context, binary string) (ModelSets, error) {
 	sets := ModelSets{PCI: guestOffloadSuppressionProps, MMIO: guestOffloadSuppressionProps}
 	for _, model := range []struct {
 		name  string
@@ -145,8 +165,11 @@ func probeBinaryImpl(binary string) ModelSets {
 		{"virtio-net-pci", &sets.PCI},
 		{"virtio-net-device", &sets.MMIO},
 	} {
-		out, err := exec.Command(binary, "-device", model.name+",help").Output()
+		out, err := exec.CommandContext(ctx, binary, "-device", model.name+",help").Output()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ModelSets{}, ctx.Err()
+			}
 			slog.Warn("guest offload probe: QEMU device help failed; keeping the full suppression set for this model",
 				"qemu", binary, "model", model.name, "err", err)
 			continue
@@ -166,7 +189,7 @@ func probeBinaryImpl(binary string) ModelSets {
 			"qemu", binary, "pci", len(sets.PCI), "mmio", len(sets.MMIO),
 			"canonical", len(guestOffloadSuppressionProps))
 	}
-	return sets
+	return sets, nil
 }
 
 // virtioNetDeviceArgs builds the QMP device_add argument map for a

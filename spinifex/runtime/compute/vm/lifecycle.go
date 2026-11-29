@@ -395,11 +395,9 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 
 	if instance.DirectBoot {
 		// Direct-boot (microvm) path: NetDevs and Devices are already set in
-		// the pre-built Config. Re-apply the current offload policy first: a
-		// VM launched before the policy changed restarts with its saved NIC
-		// arguments otherwise, and the documented rollout says the policy
-		// applies at device creation — a restart creates a new device.
-		m.reapplyGuestOffloadPolicy(&instance.Config)
+		// the pre-built Config — including a restarted VM's saved NIC
+		// arguments, which the offload policy re-applies just before the
+		// command is built, below.
 		// Only create host-side tap devices for VPC ENIs
 		// so the kernel tap interfaces exist before QEMU opens them.
 		if instance.ENIId != "" && m.deps.NetworkPlumber != nil {
@@ -606,6 +604,14 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	processChan := make(chan int, 1)
 	exitChan := make(chan int, 1)
 	startupConfirmed := make(chan bool, 1)
+
+	// Re-apply the offload policy at the last moment before the command is
+	// built: the NIC arguments were rendered earlier in this function, and a
+	// QEMU package change in between would otherwise leave them probed from
+	// an executable this launch no longer runs. The rewrite is idempotent and
+	// identity-checks the executable at this instant, shrinking the window
+	// between the probe and the exec to the command build itself.
+	m.reapplyGuestOffloadPolicy(launchCfg)
 
 	go func() {
 		cmd, err := launchCfg.Execute()

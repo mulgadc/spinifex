@@ -1732,3 +1732,32 @@ func TestLoadIntentFromKV_ABadFieldInAnotherAZsRecordDoesNotStopThisAZ(t *testin
 		})
 	}
 }
+
+// A record of any kind whose ID is not the one its key names has lost its
+// identity, so intent is incomplete and no sweep reads the key's resource as gone.
+func TestLoadIntentFromKV_ARecordNamingAnotherResourceIsPartial(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		bucket, key string
+		rec         any
+	}{
+		{ec2vpc.KVBucketVPCs, "acct.vpc-a", ec2vpc.VPCRecord{VpcId: "vpc-z", CidrBlock: "10.0.0.0/16"}},
+		{ec2vpc.KVBucketSubnets, "acct.subnet-a", ec2vpc.SubnetRecord{SubnetId: "subnet-z", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24"}},
+		{ec2vpc.KVBucketSecurityGroups, "acct.sg-a", ec2vpc.SecurityGroupRecord{GroupId: "sg-z", VpcId: "vpc-a"}},
+		{ec2igw.KVBucketIGW, "acct.igw-a", ec2igw.IGWRecord{InternetGatewayId: "igw-z", VpcId: "vpc-a", State: "available"}},
+		{ec2eip.KVBucketEIPs, "acct.eipalloc-a", ec2eip.EIPRecord{AllocationId: "eipalloc-z", State: "allocated"}},
+		{ec2routetable.KVBucketRouteTables, "acct.rtb-a", ec2routetable.RouteTableRecord{RouteTableId: "rtb-z", VpcId: "vpc-a"}},
+		{ec2natgw.KVBucketNatGateways, "acct.nat-a", ec2natgw.NatGatewayRecord{NatGatewayId: "nat-z", State: "pending"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.bucket, func(t *testing.T) {
+			t.Parallel()
+			js := startKV(t)
+			twoVPCFixture(t).seed(t, js)
+			putRaw(t, js, tc.bucket, tc.key, mustJSON(t, tc.rec))
+			if _, err := partialLoad(t, js); err == nil {
+				t.Errorf("a %s record under %s naming another resource read as complete intent", tc.bucket, tc.key)
+			}
+		})
+	}
+}

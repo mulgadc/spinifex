@@ -184,6 +184,24 @@ func (p ExternalPool) hasExoscaleKeys() bool {
 // cluster runs under until an operator raises the fabric and says so.
 const DefaultUnderlayMTU = 1500
 
+// The network.guest_offloads values. On is the default: devices emit exactly
+// as before, and the operator takes responsibility for a kernel carrying
+// 6785011f8b16. Off closes the guest-controlled TAP checksum path on day one,
+// independent of the host kernel's patch state.
+const (
+	GuestOffloadsOn  = "on"
+	GuestOffloadsOff = "off"
+)
+
+// ResolvedGuestOffloads returns the guest_offloads value, "on" when the key
+// is absent.
+func (n NetworkConfig) ResolvedGuestOffloads() string {
+	if n.GuestOffloads == "" {
+		return GuestOffloadsOn
+	}
+	return n.GuestOffloads
+}
+
 // NetworkConfig holds cluster-wide external network settings.
 type NetworkConfig struct {
 	ExternalMode  string         `mapstructure:"external_mode"`  // "pool", "nat" or "" (disabled)
@@ -195,6 +213,15 @@ type NetworkConfig struct {
 	// OVN network rides the same tunnels. Raise it only after verifying the switch
 	// end to end; overstating it blackholes large frames silently.
 	UnderlayMTU int `mapstructure:"underlay_mtu"`
+	// GuestOffloads controls whether virtio-net checksum and segmentation
+	// offload is offered to guests on kernel TAP paths. "on" (default) emits
+	// today's devices and requires a host kernel carrying upstream
+	// 6785011f8b16 on the TAP path; "off" suppresses every offload property on
+	// emitted virtio-net devices so guest frames reach the host IP stack
+	// without guest-controlled checksum metadata (SEC-021). Paths that bypass
+	// the host kernel stack — SR-IOV, vfio-pci, BlueField DPU offload — are
+	// untouched. See docs/compute/vpc-networking/README.md.
+	GuestOffloads string `mapstructure:"guest_offloads"`
 	// FirewallEnabled toggles the host firewall that scopes cluster ports to cluster
 	// members. Three-state on purpose: nil means the install path decides, via the
 	// mode file setup.sh writes. An explicit false tears down an existing policy.
@@ -1010,6 +1037,9 @@ func validateEBSOCI(cc *ClusterConfig) error {
 }
 
 func validateClusterConfig(cc *ClusterConfig) error {
+	if v := cc.Network.GuestOffloads; v != "" && v != GuestOffloadsOn && v != GuestOffloadsOff {
+		return fmt.Errorf("config: [network] guest_offloads must be %q or %q, got %q", GuestOffloadsOn, GuestOffloadsOff, v)
+	}
 	if viper.IsSet("network.external_dhcp") {
 		return fmt.Errorf("config: [network] external_dhcp is no longer supported; remove the key (static WAN-pool allocation only)")
 	}

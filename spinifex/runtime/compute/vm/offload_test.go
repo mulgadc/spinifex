@@ -1,8 +1,10 @@
 package vm
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -80,6 +82,22 @@ func TestFilterSuppressionProps(t *testing.T) {
 		"guest_ufo", "host_tso4", "host_tso6", "host_ecn", "host_ufo",
 		"ctrl_guest_offloads",
 	}, filterSuppressionProps(older, older))
+}
+
+// TestProbeGuestOffloadSuppression_FailClosed pins the probe's failure shape:
+// a host where no QEMU binary resolves keeps the full canonical set rather
+// than silently emitting offload-capable devices, and the probe is cached so
+// later callers reuse the first result.
+func TestProbeGuestOffloadSuppression_FailClosed(t *testing.T) {
+	oldOnce, oldResolve := guestOffloadProbeOnce, resolveQEMUBinary
+	guestOffloadProbeOnce = sync.Once{}
+	resolveQEMUBinary = func(string) (string, error) { return "", errors.New("no qemu on this host") }
+	t.Cleanup(func() { guestOffloadProbeOnce, resolveQEMUBinary = oldOnce, oldResolve })
+
+	assert.Equal(t, guestOffloadSuppressionProps, ProbeGuestOffloadSuppression())
+	// Second call returns the cached result: the probe ran once.
+	resolveQEMUBinary = func(string) (string, error) { return "", errors.New("still no qemu") }
+	assert.Equal(t, guestOffloadSuppressionProps, ProbeGuestOffloadSuppression())
 }
 
 // TestVirtioNetDeviceArgs_SuppressesOffloads pins the QMP hot-plug contract:

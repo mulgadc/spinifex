@@ -113,18 +113,9 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 		return HotPlugENIResult{}, fmt.Errorf("QMP netdev_add: %w", err)
 	}
 
-	// Step 3: QMP device_add.
-	deviceArgs := map[string]any{
-		"driver": "virtio-net-pci",
-		"id":     deviceID,
-		"bus":    busID,
-		"netdev": netdevID,
-		"mac":    mac,
-	}
-	if queues > 1 {
-		deviceArgs["mq"] = true
-		deviceArgs["vectors"] = 2*queues + 2
-	}
+	// Step 3: QMP device_add. The offload suppression set rides along: a
+	// hot-plugged NIC gets the same contract a launched one does.
+	deviceArgs := virtioNetDeviceArgs(deviceID, busID, netdevID, mac, queues, m.deps.GuestOffloadSuppression)
 	if err := dc.DeviceAdd(deviceArgs); err != nil {
 		_ = dc.NetdevDel(netdevID)
 		m.cleanupENITap(instance.ID, eniID, tapName)

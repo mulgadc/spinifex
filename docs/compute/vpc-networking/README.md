@@ -43,6 +43,28 @@ Spinifex maps AWS VPC concepts directly to OVN constructs:
 
 Cross-host traffic uses **Geneve tunnels** (UDP 6081) over the management/overlay NIC. Each host runs `ovn-controller` which programs OpenFlow rules on `br-int` (the integration bridge where all VM TAP devices connect).
 
+## Guest Offloads (`network.guest_offloads`)
+
+Virtio-net checksum and segmentation offload is why guest networking is cheap on ConnectX-5 and BlueField hardware: the guest hands the host kernel large segmentation work and pre-computed checksum metadata, and the host IP stack processes it on the TAP path. That same metadata is guest-controlled input to the host kernel, which is the precondition of CVE-2026-99999 (host memory disclosure and root on KVM hosts, fixed upstream in `6785011f8b16`). This knob makes that trade an explicit operator decision.
+
+| Value | Behavior |
+| --- | --- |
+| `on` (default) | Devices emit exactly as they always have. **Requires a host kernel carrying upstream `6785011f8b16` on the TAP path.** |
+| `off` | Every checksum and segmentation offload property is offered to the guest as off — `csum`, `guest_csum`, `gso`, `guest_tso4`, `guest_tso6`, `guest_ecn`, `guest_ufo`, `guest_uso4`, `guest_uso6`, `host_tso4`, `host_tso6`, `host_ecn`, `host_ufo`, `host_uso` — plus `ctrl_guest_offloads=off`, so a guest cannot re-enable anything through the virtio control channel. Guest frames reach the host IP stack without guest-controlled checksum metadata. |
+
+```toml
+[network]
+guest_offloads = "off"
+```
+
+`off` exists for kernels whose fix status is not yet vendor-confirmed: distro kernels backport the fix under older version numbers, so no version check can prove its presence, and patching lands on the operator's schedule (certification windows, vendor SLAs, customer-pinned kernels). With `off` the guest-controlled TAP path is closed on day one and the whole VM API surface keeps working; once the running hosts are confirmed patched, turn the knob back and reclaim the performance.
+
+The daemon probes the installed QEMU's device capability set once at startup and filters the suppression properties to what it accepts, so an older QEMU gets the stable core set instead of a device that fails to create. The probe result is logged at startup.
+
+Paths that bypass the host kernel stack are **not affected by this knob**: SR-IOV, `vfio-pci` and BlueField DPU offload never feed guest frames through the kernel IP stack that CVE-2026-99999 lives in.
+
+**Rollout:** the policy applies when a device is created — launch and ENI hot-plug. Guests running across the upgrade keep their negotiated features until a stop and start; there are no automatic restarts. To verify a running guest, compare `ethtool -k eth0` inside it before and after a stop/start: with `off`, every checksum and segmentation offload reads `off` and `ethtool -K eth0 <feature> on` is refused.
+
 ## Overlay Encryption (IPsec)
 
 **IPsec is off by default for a new install.** Pass `spx admin init --ipsec=true` (or `install-node.sh --ipsec on`) and Spinifex encrypts the Geneve overlay with OVN native IPsec — ESP transport mode, `rfc4106(gcm(aes))` 128, authenticated with each node's certificate under the cluster CA. Every packet between two instances on different hosts is then encrypted on the wire. An existing cluster keeps the setting it was installed with.

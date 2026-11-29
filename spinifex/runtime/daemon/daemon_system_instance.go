@@ -949,7 +949,7 @@ func (d *Daemon) buildDirectBootConfig(instanceID string, input *elbv2domain.Sys
 
 	// Wire netdevs and devices for each NIC in declaration order.
 	// Tap device creation happens later in startQEMU (host-side only here).
-	allNICs := buildNICNetdevs(instanceID, input, vm.MicroVMMachineType(), d.guestOverlayMTU())
+	allNICs := buildNICNetdevs(instanceID, input, vm.MicroVMMachineType(), d.guestOverlayMTU(), d.guestOffloadSuppression())
 	spec.NetDevs = allNICs.netdevs
 	spec.Devices = allNICs.devices
 
@@ -968,7 +968,7 @@ type nicNetdevResult struct {
 // net1 = mgmt (if present), net2+ = extra ENIs. Extra ENIs beyond the primary
 // are only included when corresponding ExtraENIs entries exist. A gap at
 // net1 (single-node hosts with no br-mgmt) is expected and fine for QEMU.
-func buildNICNetdevs(instanceID string, input *elbv2domain.SystemInstanceInput, machineType string, guestMTU int) nicNetdevResult {
+func buildNICNetdevs(instanceID string, input *elbv2domain.SystemInstanceInput, machineType string, guestMTU int, offloadSuppression []string) nicNetdevResult {
 	var res nicNetdevResult
 
 	for i, nic := range input.NICs {
@@ -981,7 +981,7 @@ func buildNICNetdevs(instanceID string, input *elbv2domain.SystemInstanceInput, 
 		// Single-queue, matching the taps the direct-boot path pre-creates.
 		// vhost still applies: it is the datapath, not the queue count.
 		res.netdevs = append(res.netdevs, vm.TapNetDev(netID, tapName, 1))
-		res.devices = append(res.devices, vm.NetDevice(machineType, netID, nic.MAC, 1, guestMTU))
+		res.devices = append(res.devices, vm.NetDevice(machineType, netID, nic.MAC, 1, guestMTU, offloadSuppression))
 	}
 
 	return res

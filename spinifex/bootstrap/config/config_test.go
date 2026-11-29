@@ -501,6 +501,50 @@ external_interface = "enp0s3"
 	assert.Equal(t, "enp0s3", n.VPCD.ExternalInterface)
 }
 
+// TestLoadConfig_GuestOffloads covers the network.guest_offloads knob: absent
+// resolves to "on", both values load, and anything else is refused at load.
+func TestLoadConfig_GuestOffloads(t *testing.T) {
+	resetViper(t)
+	dir := t.TempDir()
+
+	writeConfig := func(name, value string) string {
+		path := filepath.Join(dir, "spinifex-"+name+".toml")
+		toml := `
+node = "n1"
+
+[network]
+` + value + `
+[nodes.n1]
+region = "us-east-1"
+
+[nodes.n1.vpcd]
+ovn_nb_addr = "tcp:127.0.0.1:6641"
+external_interface = "enp0s3"
+`
+		require.NoError(t, os.WriteFile(path, []byte(toml), 0600))
+		return path
+	}
+
+	// Absent key resolves to the default.
+	cfg, err := LoadConfig(writeConfig("absent", ""))
+	require.NoError(t, err)
+	assert.Equal(t, GuestOffloadsOn, cfg.Network.ResolvedGuestOffloads())
+
+	// Both values load.
+	cfg, err = LoadConfig(writeConfig("on", `guest_offloads = "on"`))
+	require.NoError(t, err)
+	assert.Equal(t, GuestOffloadsOn, cfg.Network.ResolvedGuestOffloads())
+
+	cfg, err = LoadConfig(writeConfig("off", `guest_offloads = "off"`))
+	require.NoError(t, err)
+	assert.Equal(t, GuestOffloadsOff, cfg.Network.GuestOffloads)
+	assert.Equal(t, GuestOffloadsOff, cfg.Network.ResolvedGuestOffloads())
+
+	// Anything else is refused at load.
+	_, err = LoadConfig(writeConfig("bogus", `guest_offloads = "sometimes"`))
+	require.ErrorContains(t, err, "guest_offloads")
+}
+
 func TestLoadConfig_NetworkIPSecEnabledDefaultsTrue(t *testing.T) {
 	resetViper(t)
 	dir := t.TempDir()

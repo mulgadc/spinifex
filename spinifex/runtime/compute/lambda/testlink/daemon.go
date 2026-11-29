@@ -86,6 +86,9 @@ type Daemon struct {
 	// SDKEndpoint and SDKCA are public gateway connection settings for the guest.
 	SDKEndpoint string
 	SDKCA       []byte
+	// GuestOffloadSuppression is the probed guest_offloads=off property set
+	// applied to the test-link NIC, same contract as the VM lifecycle path.
+	GuestOffloadSuppression []string
 	// Image is the prepared runtime image every launch boots; the daemon
 	// prepares it once before serving and keeps it open for its whole life.
 	Image *Image
@@ -629,7 +632,7 @@ func (d *Daemon) prepare(req Request, code []byte, dir, tap, mac, ip string) (*v
 		NetDevs:      []vm.NetDev{vm.TapNetDev("net0", tap, 1)},
 	})
 	cfg.BIOS, cfg.KernelImage, cfg.Initrd = sealedFirmware, sealedKernel, sealedInitrd
-	cfg.Devices = append(cfg.Devices, vm.NetDevice(cfg.MachineType, "net0", mac, 1, d.MTU))
+	cfg.Devices = append(cfg.Devices, vm.NetDevice(cfg.MachineType, "net0", mac, 1, d.MTU, d.GuestOffloadSuppression))
 	cfg.Drives = append(cfg.Drives, vm.Drive{File: diskPath, Format: "raw", If: "none", ID: "pkg", ReadOnly: true})
 	blk := "virtio-blk-pci,drive=pkg"
 	if vm.IsMMIO(cfg.MachineType) {

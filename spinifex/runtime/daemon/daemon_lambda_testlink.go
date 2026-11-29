@@ -89,15 +89,16 @@ func (d *Daemon) startLambdaTestLink() {
 	}
 	imageDir := filepath.Join(microvmDir, "lambda-testlink")
 	tl := &testlink.Daemon{
-		Node:        d.node,
-		Grants:      grants,
-		Taps:        taps,
-		IPs:         d.mgmtIPAllocator,
-		Bridge:      d.mgmtBridgeName(),
-		HostIP:      d.mgmtBridgeIP,
-		WorkDir:     workDir,
-		SDKEndpoint: sdkEndpoint,
-		SDKCA:       sdkCA,
+		Node:                    d.node,
+		Grants:                  grants,
+		Taps:                    taps,
+		IPs:                     d.mgmtIPAllocator,
+		Bridge:                  d.mgmtBridgeName(),
+		HostIP:                  d.mgmtBridgeIP,
+		GuestOffloadSuppression: d.guestOffloadSuppression(),
+		WorkDir:                 workDir,
+		SDKEndpoint:             sdkEndpoint,
+		SDKCA:                   sdkCA,
 
 		Initializer:       filepath.Join(imageDir, "hardkill.so"),
 		InitializerSHA256: lambdaHardKillSHA256,

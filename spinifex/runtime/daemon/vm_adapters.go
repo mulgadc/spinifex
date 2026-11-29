@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
 	"slices"
@@ -892,6 +893,7 @@ func (d *Daemon) buildVMManagerDeps() vm.Deps {
 		CrashHandler:               d.vmMgr.HandleCrash,
 		TransitionState:            d.TransitionState,
 		GuestMTU:                   d.guestOverlayMTU(),
+		GuestOffloadSuppression:    d.guestOffloadSuppression(),
 		DevNetworking:              d.config.Daemon.DevNetworking,
 		BindHost:                   d.config.Host,
 		DetachDelay:                d.detachDelay,
@@ -1287,4 +1289,16 @@ func (d *Daemon) guestOverlayMTU() int {
 		return 0
 	}
 	return topology.SubnetMTU(d.clusterConfig.Network.UnderlayMTU, d.clusterConfig.Network.IPSecEnabled)
+}
+
+// guestOffloadSuppression resolves the network.guest_offloads knob and probes
+// the installed QEMU once (vm.ProbeGuestOffloadSuppression), returning the
+// suppression property set appended to every emitted virtio-net device. An
+// empty result means the policy is on: devices emit exactly as before, which
+// requires a host kernel carrying upstream 6785011f8b16 on the TAP path.
+func (d *Daemon) guestOffloadSuppression() []string {
+	if d.clusterConfig == nil || d.clusterConfig.Network.ResolvedGuestOffloads() != config.GuestOffloadsOff {
+		return nil
+	}
+	return vm.ProbeGuestOffloadSuppression()
 }

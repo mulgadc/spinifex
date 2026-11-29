@@ -65,6 +65,13 @@ func (r *VolumeReclaimReaper) Sweep(ctx context.Context) (int, error) {
 		if meta.State != volumeStateDeleting {
 			continue
 		}
+		// The fence is written again by compare-and-set, which also covers a
+		// volume recorded deleting before fences existed; a snapshot keeps it.
+		if err := r.svc.fenceVolumeForDelete(ctx, meta.TenantID, meta.VolumeID); err != nil {
+			slog.WarnContext(ctx, "volume-reclaim: kept a deleting volume a snapshot names, or whose index cannot be read",
+				"volumeId", meta.VolumeID, "accountId", meta.TenantID, "err", err)
+			continue
+		}
 
 		if err := r.svc.provider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{
 			Versioned: ebsprovider.NewVersioned(),
@@ -84,6 +91,8 @@ func (r *VolumeReclaimReaper) Sweep(ctx context.Context) (int, error) {
 				"volumeId", meta.VolumeID, "accountId", meta.TenantID, "err", err)
 			continue
 		}
+
+		r.svc.unfenceDeletedVolume(ctx, meta.VolumeID)
 
 		slog.InfoContext(ctx, "volume-reclaim: deletion complete",
 			"volumeId", meta.VolumeID, "accountId", meta.TenantID)

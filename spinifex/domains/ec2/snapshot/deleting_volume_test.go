@@ -222,3 +222,40 @@ func TestS2_RecoveryRestoresNoReferenceWithoutTheClaim(t *testing.T) {
 	ids, _ := ebsmetadata.SnapshotIDsOf(f.refsOf(pendingVolumeID))
 	assert.Emptyf(t, ids, "ADR-0003:S2: recovery restores a reference only under the snapshot's claim (snapshot/pending_reaper.go settle)")
 }
+
+// Verifies: ADR-0003:S2. An independent provider may still accept an earlier,
+// unanswered create; a fenced source blocks a new create but leaves the
+// snapshot pending for the provider's answer.
+func TestS2_IndependentAmbiguousCreateOnAFencedSourceStaysPending(t *testing.T) {
+	f := newPendingFixture(t)
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-latecreate001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, false)
+	f.fenceVolume()
+
+	f.sweep(f.node(nodeA))
+	doc, ok := f.doc("snap-latecreate001")
+	require.True(t, ok)
+	assert.Equal(t, snapshotStatePending, doc.State)
+	assert.Zero(t, f.provider.creates)
+}
+
+// Verifies: ADR-0003:S2. A deleting volume whose snapshot already holds its
+// reference keeps its data, because the reference blocks reclaim; recovery
+// follows the provider rather than marking the snapshot error.
+func TestS2_RecoveryWithAnExistingReferenceFollowsTheProvider(t *testing.T) {
+	f := newPendingFixture(t)
+	f.dependentProvider()
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-heldref000001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, true)
+	providerSnapshot(f, "snap-heldref000001")
+	f.markVolumeDeleting()
+
+	f.sweep(f.node(nodeA))
+	doc, ok := f.doc("snap-heldref000001")
+	require.True(t, ok)
+	assert.Equal(t, ebsmetadata.SnapshotStateCompleted, doc.State)
+}

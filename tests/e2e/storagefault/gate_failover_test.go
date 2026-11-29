@@ -105,9 +105,8 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 		t.Errorf("instance %s is %q after the local gate outage, want running", instanceID, state)
 	}
 	requireLeaseUnchanged(t, fix, volID, leaseBefore)
-	requireGateLogged(t, fix, *hostNode, freezeStart, freezeEnd, gateRolloverLog)
-	requireGateLogged(t, fix, *hostNode, freezeStart, freezeEnd, gateTookOverLog)
-	assertMidFaultFile(t, tgt, midDigest)
+	requireGateLogged(t, fix, *hostNode, volID, freezeStart, freezeEnd, gateRolloverLog)
+	requireGateLogged(t, fix, *hostNode, volID, freezeStart, freezeEnd, gateTookOverLog)
 
 	console, consoleErr := harness.InstanceConsole(fix.AWS, instanceID)
 	if consoleErr != nil {
@@ -116,6 +115,33 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 	assertNoCorruption(t, console+"\n"+bestEffort(tgt, "sudo dmesg | tail -n 400"), instanceID, fix)
 	assertStillWritable(t, tgt, dev)
 	assertWorkloadIntegrity(t, tgt, digest)
+
+	harness.Step(t, "reopening the volume and verifying the file written during the outage")
+	reattachVolume(t, fix, tgt, volID, instanceID)
+	assertMidFaultFile(t, tgt, midDigest)
+}
+
+// reattachVolume stops the load, detaches the volume so its engine closes,
+// and attaches and mounts it again, so later reads come from a fresh open.
+func reattachVolume(t *testing.T, fix *Fixture, tgt harness.SSHTarget, volID, instanceID string) {
+	t.Helper()
+	bestEffort(tgt, fmt.Sprintf("sudo kill $(cat %s) $(cat %s) 2>/dev/null; sudo pkill -x dd 2>/dev/null; true", loadPID, progressPID))
+	for range 15 {
+		if !loadRunning(t, tgt) && !pidAlive(tgt, progressPID) {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if out, err := harness.GuestExecTimeout(tgt, "sync && sudo umount "+faultMount, 3*time.Minute); err != nil {
+		t.Fatalf("unmount before reopen: %v\n%s", err, out)
+	}
+	harness.DetachVolumeWait(t, fix.AWS, volID)
+	before := harness.GuestDiskSet(t, tgt)
+	harness.AttachVolumeWait(t, fix.AWS, volID, instanceID, faultDevice)
+	dev := harness.WaitForNewGuestDisk(t, tgt, before, 90*time.Second)
+	if out, err := harness.GuestExecTimeout(tgt, fmt.Sprintf("sudo mount /dev/%s %s", dev, faultMount), 3*time.Minute); err != nil {
+		t.Fatalf("mount after reopen: %v\n%s", err, out)
+	}
 }
 
 // progressLoop writes and fsyncs a small file on the volume, then reads back
@@ -253,12 +279,12 @@ func hostFile(t *testing.T, fix *Fixture, node harness.Node, path string) string
 
 // requireGateLogged proves the guest kept writing because viperblock moved to
 // another gate, and not because its cache absorbed the load.
-func requireGateLogged(t *testing.T, fix *Fixture, node harness.Node, since, until time.Time, line string) {
+func requireGateLogged(t *testing.T, fix *Fixture, node harness.Node, volID string, since, until time.Time, line string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := fmt.Sprintf("sudo journalctl -u %s --since @%d --until @%d --no-pager -o cat | grep -c %q || true",
-		viperblockUnit, since.Unix()-5, until.Unix(), line)
+	cmd := fmt.Sprintf("sudo journalctl -u %s --since @%d --until @%d --no-pager -o cat | grep -F %q | grep -cF %q || true",
+		viperblockUnit, since.Unix(), until.Unix(), line, volID)
 	out, err := fix.SSH.Run(ctx, node, cmd)
 	if err != nil {
 		t.Errorf("read the %s journal on %s: %v\n%s", viperblockUnit, node.Name, err, out)
@@ -267,7 +293,7 @@ func requireGateLogged(t *testing.T, fix *Fixture, node harness.Node, since, unt
 	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
 	harness.Detail(t, "log", line, "lines", strconv.Itoa(n))
 	if n == 0 {
-		t.Errorf("viperblock on %s logged no %q while its local gate was frozen", node.Name, line)
+		t.Errorf("viperblock on %s logged no %q for %s while its local gate was frozen", node.Name, line, volID)
 	}
 }
 

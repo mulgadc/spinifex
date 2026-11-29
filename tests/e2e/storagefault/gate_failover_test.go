@@ -27,6 +27,11 @@ const (
 	// write. It is on tmpfs, so writing it never waits for the volume.
 	progressLog = "/tmp/gate-progress.log"
 	progressPID = "/tmp/gate-progress.pid"
+	progressErr = "/tmp/gate-progress.err"
+
+	// progressStartWait bounds the wait for the writer's first completed
+	// write, before any fault: without one, the outage measures nothing.
+	progressStartWait = 90 * time.Second
 
 	// gateRolloverLog is the line viperblock writes when it leaves a gate, and
 	// gateTookOverLog the line for the first PUT a fallback gate served.
@@ -77,7 +82,7 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 	harness.Step(t, "writing the %d MiB verifiable region and flushing it", verifyMiB)
 	digest := writeVerifiableRegion(t, tgt)
 
-	loadRuntime := loadSettle + gateOutageHold + recoverySettle
+	loadRuntime := loadSettle + progressStartWait + gateOutageHold + recoverySettle
 	harness.Step(t, "starting sustained load and a progress writer for %s", loadRuntime)
 	startLoad(t, tgt, loadRuntime)
 	startProgressWriter(t, tgt, loadRuntime)
@@ -85,6 +90,7 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 	if !loadRunning(t, tgt) {
 		t.Fatalf("the load exited before the fault: %s", loadLogTail(t, tgt))
 	}
+	requireProgress(t, tgt)
 	leaseBefore := requireLease(t, fix, volID)
 
 	frozen := []harness.Node{*hostNode}
@@ -150,23 +156,43 @@ func reattachVolume(t *testing.T, fix *Fixture, tgt harness.SSHTarget, volID, in
 
 // progressLoop writes and fsyncs a small file on the volume, then reads back
 // the verifiable region uncached, and records the time once both complete.
+// A failed step is named on stderr, which the writer keeps in progressErr.
 func progressLoop(runtime time.Duration) string {
 	return fmt.Sprintf(
-		"end=$(( $(date +%%s) + %d )); i=0; "+
+		"echo $$ > %s; end=$(( $(date +%%s) + %d )); i=0; "+
 			"while [ \"$(date +%%s)\" -lt $end ]; do "+
-			"dd if=/dev/urandom of=%s/progress.$((i%%8)) bs=1M count=4 oflag=direct conv=fsync status=none && "+
-			"dd if=%s of=/dev/null bs=1M count=16 skip=$(( (i*16) %% %d )) iflag=direct status=none && "+
-			"date +%%s.%%N >> %s; i=$((i+1)); done",
-		int(runtime.Seconds()), faultMount, verifyFile, verifyMiB, progressLog)
+			"if ! dd if=/dev/urandom of=%s/progress.$((i%%8)) bs=1M count=4 oflag=direct conv=fsync status=none; then echo \"write $i failed\" >&2; "+
+			"elif ! dd if=%s of=/dev/null bs=1M count=16 skip=$(( (i*16) %% %d )) iflag=direct status=none; then echo \"read $i failed\" >&2; "+
+			"else date +%%s.%%N >> %s; fi; i=$((i+1)); done",
+		progressPID, int(runtime.Seconds()), faultMount, verifyFile, verifyMiB, progressLog)
 }
 
+// startProgressWriter runs the writer as the login user, not through sudo:
+// the mount is world-writable, and a detached sudo child depends on how the
+// image's sudo handles the session ending.
 func startProgressWriter(t *testing.T, tgt harness.SSHTarget, runtime time.Duration) {
 	t.Helper()
-	cmd := fmt.Sprintf("sudo rm -f %s %s; sudo setsid bash -c 'echo $$ > %s; %s' >/dev/null 2>&1 </dev/null &",
-		progressPID, progressLog, progressPID, progressLoop(runtime))
+	cmd := fmt.Sprintf("sudo rm -f %s %s %s; setsid nohup bash -c '%s' >%s 2>&1 </dev/null &",
+		progressPID, progressLog, progressErr, progressLoop(runtime), progressErr)
 	if out, err := harness.GuestExec(tgt, cmd); err != nil {
 		t.Fatalf("start progress writer: %v\n%s", err, out)
 	}
+}
+
+// requireProgress waits for the writer's first completed write, so a writer
+// that never ran fails here with its own errors instead of as an outage.
+func requireProgress(t *testing.T, tgt harness.SSHTarget) {
+	t.Helper()
+	deadline := time.Now().Add(progressStartWait)
+	for time.Now().Before(deadline) {
+		if strings.Contains(bestEffort(tgt, fmt.Sprintf("test -s %s && echo STARTED", progressLog)), "STARTED") {
+			return
+		}
+		time.Sleep(rootWritePoll)
+	}
+	t.Fatalf("the progress writer completed no write in %s before the fault (alive=%t):\n%s",
+		progressStartWait, pidAlive(tgt, progressPID),
+		bestEffort(tgt, fmt.Sprintf("tail -n 20 %s; ls -la %s /tmp", progressErr, faultMount)))
 }
 
 // maxProgressGap returns the longest wait between completed writes inside the

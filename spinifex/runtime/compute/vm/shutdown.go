@@ -768,7 +768,11 @@ func (m *Manager) ForgetSuperseded(instance *VM) {
 	}
 
 	m.deallocateResources(instance)
-	m.DeleteIf(instance.ID, instance)
+	if m.DeleteIf(instance.ID, instance) && m.deps.Hooks.OnInstanceDown != nil {
+		// The per-instance topics go too, or Start and Stop for the instance
+		// keep reaching this node and get InvalidInstanceID.NotFound.
+		m.deps.Hooks.OnInstanceDown(instance.ID)
+	}
 }
 
 // shutdownQEMU takes the guest process down and nothing else. Separated from

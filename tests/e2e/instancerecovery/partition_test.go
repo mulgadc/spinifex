@@ -139,6 +139,8 @@ func runInstancePartitionRecovery(t *testing.T, fix *Fixture) {
 		"%s went back to %s, so the rejoining node relaunched it rather than forgetting it",
 		instanceID, victim.Name)
 
+	requireRecordFollowsTheGuest(t, fix, victim, instanceID)
+
 	// Last, because it covers the whole run including the heal. Nothing above
 	// could have seen a second writer that appeared between its own samples.
 	watch.stop()
@@ -246,4 +248,33 @@ func partitionWhy(t *testing.T, victim harness.Node, instanceID string) string {
 		fmt.Fprintf(&b, "         %s: %s\n%s\n", victim.Name, query, strings.TrimSpace(out))
 	}
 	return b.String()
+}
+
+// recordHoldBudget is how long the API state is held after the heal. Two record
+// repair sweeps (60s each) fit in it, so a write the rejoining node queued while
+// it was cut off has had time to land before the check ends.
+const recordHoldBudget = 150 * time.Second
+
+// requireRecordFollowsTheGuest is the API half of the rejoin. The rejoining node
+// fenced its copy while it was cut off and could not write that; a later write
+// of it must not replace the record of the survivor that runs the guest now.
+func requireRecordFollowsTheGuest(t *testing.T, fix *Fixture, victim harness.Node, instanceID string) {
+	t.Helper()
+	harness.Step(t, "DescribeInstances must report %s running for %s after the heal", instanceID, recordHoldBudget)
+	deadline := time.Now().Add(recordHoldBudget)
+	samples := 0
+	for {
+		state, reason := instanceState(t, fix, instanceID)
+		samples++
+		require.Equalf(t, "running", state,
+			"%s reads %q (reason %q) %d samples after %s rejoined, but a survivor runs it; "+
+				"the rejoining node's record write replaced the survivor's\n%s",
+			instanceID, state, reason, samples, victim.Name,
+			lazyWhy(func() string { return partitionWhy(t, victim, instanceID) }))
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Second)
+	}
+	harness.Detail(t, "record_hold_samples", fmt.Sprintf("%d", samples))
 }

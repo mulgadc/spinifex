@@ -86,6 +86,14 @@ func StopInstances(ctx context.Context, input *ec2.StopInstancesInput, natsConn 
 
 		slog.InfoContext(ctx, "StopInstances: Command sent successfully", "instance_id", instanceID, "response", string(msg.Data))
 
+		// The owner says the instance was already stopped, as a fence leaves it.
+		var reply struct {
+			PreviousStatus string `json:"previousStatus"`
+		}
+		if json.Unmarshal(msg.Data, &reply) == nil && reply.PreviousStatus == "stopped" {
+			stateChanges = append(stateChanges, newStateChange(instanceID, 80, "stopped", 80, "stopped"))
+			continue
+		}
 		stateChanges = append(stateChanges, newStateChange(instanceID, 64, "stopping", 16, "running"))
 	}
 

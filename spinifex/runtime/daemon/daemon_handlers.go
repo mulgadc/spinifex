@@ -295,6 +295,13 @@ func (d *Daemon) dispatchEC2Command(msg *nats.Msg) (string, string) {
 		}
 		opCtx, opSpan := startOpSpan(ctx, opName, instance.ID)
 		err := d.instanceService.StopOrTerminateInstance(opCtx, instance, command)
+		if errors.Is(err, ec2instance.ErrInstanceAlreadyStopped) {
+			endOpSpan(opSpan, nil)
+			if err := msg.Respond(fmt.Appendf(nil, `{"status":"stopped","previousStatus":"stopped","instanceId":"%s"}`, instance.ID)); err != nil {
+				slog.ErrorContext(ctx, "Failed to respond to NATS request", "err", err)
+			}
+			return name, outcomeSuccess
+		}
 		endOpSpan(opSpan, err)
 		if err != nil {
 			natsmsg.MarkSpanError(span, err)

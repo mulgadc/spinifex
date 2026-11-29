@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 )
 
 // blockdevDelMaxAttempts caps the bounded retry on "node is in use" as a
@@ -308,7 +310,15 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 		return "", ErrInstanceNotFound
 	}
 
-	if status := m.Status(instance); status != StateRunning {
+	// A fenced instance shows stopped, and AWS detaches from a stopped
+	// instance. The fence records the state before it kills the guest, so the
+	// guest is proven gone below, before anything is released.
+	status := m.Status(instance)
+	fenced := false
+	if status == StateError {
+		m.Inspect(instance, func(v *VM) { fenced = VolumeFenced(v.Instance) })
+	}
+	if status != StateRunning && !fenced {
 		return "", fmt.Errorf("%w: cannot detach from instance %s in state %s",
 			ErrInvalidTransition, id, status)
 	}
@@ -342,6 +352,11 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 			ErrVolumeDeviceMismatch, device, ebsReq.DeviceName)
 	}
 
+	if fenced && !fencedGuestGone(ctx, instance) {
+		return "", fmt.Errorf("%w: fenced instance %s may still have a guest process",
+			ErrInvalidTransition, id)
+	}
+
 	// Bound the ctx-driven portion of the hot-unplug chain so a wedged-but-
 	// responsive QEMU cannot stack per-step QMP timeouts into an unbounded hang
 	// that pins attachMu forever. The volume seal below is not bound by it and
@@ -364,7 +379,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	// context deadline above cannot interrupt a plain-mutex QMP path, so a
 	// provably-gone process must bypass it rather than wait on it. A missing PID
 	// file is ambiguous (not provably dead), so the normal QMP path still runs.
-	if !qemuConfirmedDead(instance.ID) {
+	if !fenced && !qemuConfirmedDead(instance.ID) {
 		// device_del is idempotent on DeviceNotFound so a second AWS-CLI
 		// retry can drive blockdev-del to completion when a prior detach left
 		// the guest device gone but the block node intact.
@@ -471,6 +486,28 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 
 	slog.InfoContext(ctx, "Volume detached successfully", "volumeId", volumeID, "instanceId", instance.ID)
 	return ebsReq.DeviceName, nil
+}
+
+// fencedGuestProbeTimeout bounds the QMP probe of a fenced guest with no PID file.
+const fencedGuestProbeTimeout = 2 * time.Second
+
+// fencedGuestGone reports whether a fenced instance's QEMU has exited. With no
+// PID file, as the fence's QMP quit path leaves it, the guest counts as gone
+// only when its QMP socket no longer answers.
+func fencedGuestGone(ctx context.Context, instance *VM) bool {
+	pid, err := hostprocess.ReadPidFile(instance.ID)
+	if err == nil {
+		return hostprocess.ProcessExited(pid)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if instance.QMPClient == nil {
+		return true
+	}
+	_, err = sendQMPCommandWithTimeout(ctx, instance.QMPClient,
+		qmp.QMPCommand{Execute: "query-status"}, instance.ID, fencedGuestProbeTimeout)
+	return err != nil && !strings.HasPrefix(err.Error(), "QMP error:")
 }
 
 // waitForDeviceDeletedEvent blocks until QEMU emits a DEVICE_DELETED event

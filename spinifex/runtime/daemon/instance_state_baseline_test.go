@@ -223,7 +223,7 @@ func TestCurrentBehaviour_GenerationAcrossKVWriters(t *testing.T) {
 			}},
 		{name: "ClaimRecoverableInstance", seed: running, preserved: true,
 			write: func(t *testing.T, m *daemon.JetStreamManager) {
-				_, err := m.ClaimRecoverableInstance("i-g", "node-1", "node-2")
+				_, err := m.ClaimRecoverableInstance("i-g", "node-1", "node-2", nil)
 				require.NoError(t, err)
 			}},
 		{name: "AbandonRecovery", seed: running, preserved: true,

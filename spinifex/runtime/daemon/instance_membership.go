@@ -39,6 +39,17 @@ func runsOn(record *vm.InstanceRecord, nodeID string) bool {
 	return record.Status.LastNode == nodeID && !operatorStopped(record)
 }
 
+// heldElsewhere reports whether a record assigns its instance to a node other
+// than nodeID. Such a record refuses nodeID's writes, and nodeID must not keep
+// a local copy of the instance.
+func heldElsewhere(record *vm.InstanceRecord, nodeID string) bool {
+	if record == nil || nodeID == "" {
+		return false
+	}
+	owner := record.Status.LastNode
+	return owner != "" && owner != nodeID
+}
+
 // recoverable reports whether a record is one another node may take over when
 // the node named on it stops heartbeating.
 //
@@ -86,4 +97,49 @@ func recoverable(record *vm.InstanceRecord) bool {
 // then pauses too.
 func storageFaulted(record *vm.InstanceRecord) bool {
 	return !record.Status.Health.IOErrorSince.IsZero()
+}
+
+// Assignment is the part of an instance's canonical record that decides which
+// node may keep a local copy of it.
+type Assignment struct {
+	Present        bool
+	Node           string
+	DesiredRunning bool
+	Terminal       bool
+}
+
+// HeldElsewhere reports whether the record assigns the instance to a node other
+// than nodeID.
+func (a Assignment) HeldElsewhere(nodeID string) bool {
+	return a.Present && a.Node != "" && nodeID != "" && a.Node != nodeID
+}
+
+// AssignmentOf reads the assignment of one instance. An absent record is a
+// zero Assignment and no error.
+func (m *JetStreamManager) AssignmentOf(instanceID string) (Assignment, error) {
+	record, err := m.LoadInstanceRecord(instanceID)
+	if err != nil || record == nil {
+		return Assignment{}, err
+	}
+	return Assignment{
+		Present:        true,
+		Node:           record.Status.LastNode,
+		DesiredRunning: record.Spec.DesiredState == vm.DesiredRunning && !record.Metadata.MarkedForDeletion(),
+		Terminal:       record.Status.Status == vm.StateTerminated || record.Status.Status == vm.StateShuttingDown,
+	}, nil
+}
+
+// isolationFenceable reports whether v is a running guest with no volume that
+// survivors would take over from nodeID if nodeID stopped heartbeating. The
+// caller holds the manager lock for v.
+func isolationFenceable(v *vm.VM, nodeID string) bool {
+	if v.Status != vm.StateRunning || vm.IsolationFenced(v.Instance) {
+		return false
+	}
+	record := v.Record()
+	if len(record.Status.EBSRequests) > 0 {
+		return false
+	}
+	record.Status.LastNode = nodeID
+	return recoverable(record)
 }

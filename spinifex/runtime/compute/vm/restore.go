@@ -274,6 +274,11 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 			"instance", instance.ID, "lastNode", instance.LastNode)
 		return false
 	}
+	if IsolationFenced(instance.Instance) {
+		slog.Warn("Instance was stopped while this node was cut off; the rejoin reconcile decides whether it runs here",
+			"instance", instance.ID)
+		return false
+	}
 	if !rollRestartWindow(instance, time.Now()) {
 		return false
 	}

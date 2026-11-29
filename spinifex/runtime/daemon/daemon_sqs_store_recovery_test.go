@@ -50,7 +50,7 @@ func TestSQSStoreIsNeverRecoveredOntoAnotherNode(t *testing.T) {
 
 	assert.Equal(t, 1, r.backoff["i-ordinary"].attempts, "the pass still attempts ordinary instances")
 
-	_, err := s.m.ClaimRecoverableInstance("i-sqs-store", "node-dead", d.node)
+	_, err := s.m.ClaimRecoverableInstance("i-sqs-store", "node-dead", d.node, nil)
 	require.ErrorIs(t, err, vm.ErrRecoveryClaimLost, "the claim itself refuses, not only candidate selection")
 	assert.Equal(t, "node-dead", s.load(t, "i-sqs-store").Status.LastNode)
 }

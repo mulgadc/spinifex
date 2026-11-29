@@ -1321,6 +1321,9 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 			slog.WarnContext(ctx, "StartInstance: instance not found in manager",
 				"instanceId", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInvalidInstanceIDNotFound)
+		case errors.Is(err, vm.ErrInvalidTransition):
+			slog.WarnContext(ctx, "StartInstance: refused", "instanceId", command.ID, "err", err)
+			return errors.New(awserrors.ErrorIncorrectInstanceState)
 		default:
 			// A volume held elsewhere is the caller's 400, not a fault on this node.
 			if refusal := volumeHeldElsewhereError(err); refusal != nil {

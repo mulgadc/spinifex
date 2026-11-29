@@ -147,3 +147,10 @@ func requireFixture(t *testing.T) *Fixture {
 func TestALBSurvivesItsHostFailing(t *testing.T) {
 	runALBSurvivesItsHostFailing(t, requireFixture(t))
 }
+
+// TestALBSurvivesItsHostPartitioned cuts the load balancer's node off the
+// cluster's NATS rather than stopping it, so its daemon keeps running and must
+// itself give up the LB VM that a survivor relaunched.
+func TestALBSurvivesItsHostPartitioned(t *testing.T) {
+	runALBSurvivesItsHostPartitioned(t, requireFixture(t))
+}

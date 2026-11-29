@@ -149,6 +149,10 @@ type VM struct {
 	// waiter reports a crash only while it is current; a reboot clears it.
 	qemuPID atomic.Int64 `json:"-"`
 
+	// superseded is the in-memory claim of the rejoin teardown. It is never
+	// persisted, so a crash during the teardown leaves the journal unchanged.
+	superseded atomic.Bool `json:"-"`
+
 	// DesiredState is the state this instance has been asked to be in, as
 	// opposed to Status, which is the state it is observed to be in.
 	DesiredState DesiredState `json:"desired_state,omitempty"`

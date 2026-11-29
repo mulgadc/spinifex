@@ -1292,17 +1292,20 @@ func (d *Daemon) guestOverlayMTU() int {
 }
 
 // guestOffloadSuppression resolves the network.guest_offloads knob and
-// returns the probe cache whose sets the emission sites resolve per
-// architecture. The cache primes both known architectures now so the probe
-// result is logged at startup, and re-probes automatically whenever the
-// QEMU executable changes. A nil result means the policy is on: devices
-// emit exactly as before, which requires a host kernel carrying upstream
-// 6785011f8b16 on the TAP path.
+// returns the daemon's one probe cache, built on first use and reused by
+// every emission site — the manager deps, system-VM NICs and the test link —
+// so a system VM's creation never re-runs the QEMU capability probes. The
+// cache primes both known architectures at first use, logging the probe at
+// startup, and re-probes automatically whenever the QEMU executable changes.
+// A nil result means the policy is on: devices emit exactly as before, which
+// requires a host kernel carrying upstream 6785011f8b16 on the TAP path.
 func (d *Daemon) guestOffloadSuppression() *vm.OffloadSuppression {
 	if d.clusterConfig == nil || d.clusterConfig.Network.ResolvedGuestOffloads() != config.GuestOffloadsOff {
 		return nil
 	}
-	s := vm.NewOffloadSuppression()
-	s.Prime("x86_64", "arm64")
-	return s
+	d.guestOffloadsOnce.Do(func() {
+		d.guestOffloads = vm.NewOffloadSuppression()
+		d.guestOffloads.Prime("x86_64", "arm64")
+	})
+	return d.guestOffloads
 }

@@ -166,9 +166,16 @@ var _ ec2igw.GatePublisher = (*ec2routetable.RouteTableServiceImpl)(nil)
 
 // Daemon represents the main daemon service.
 type Daemon struct {
-	node              string
-	clusterConfig     *config.ClusterConfig
-	config            *config.Config
+	node          string
+	clusterConfig *config.ClusterConfig
+	config        *config.Config
+
+	// guestOffloads is the daemon's one offload probe cache, built on first
+	// use when network.guest_offloads is off and reused by every emission
+	// site: the manager deps, system-VM NICs and the test link.
+	guestOffloadsOnce sync.Once
+	guestOffloads     *vm.OffloadSuppression
+
 	natsConn          *nats.Conn
 	resourceMgr       *ResourceManager
 	instanceService   *ec2instance.InstanceServiceImpl

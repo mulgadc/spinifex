@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/tagmirror"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -214,6 +215,16 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
+	// A malformed override is refused from the request alone, before any lookup.
+	var overrideIP string
+	if input.PrivateIpAddress != nil && *input.PrivateIpAddress != "" {
+		addr, err := netip.ParseAddr(*input.PrivateIpAddress)
+		if err != nil || !addr.Is4() {
+			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Invalid value '%s' for PrivateIpAddress", *input.PrivateIpAddress)
+		}
+		overrideIP = addr.String()
+	}
+
 	allocID := *input.AllocationId
 	key := kvstore.AccountKey(accountID, allocID)
 
@@ -257,9 +268,8 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
-	// Allow override of private IP if specified.
-	if input.PrivateIpAddress != nil && *input.PrivateIpAddress != "" {
-		privateIP = *input.PrivateIpAddress
+	if overrideIP != "" {
+		privateIP = overrideIP
 	}
 
 	associationID := awsidentifiers.GenerateResourceID("eipassoc")

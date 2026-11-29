@@ -298,8 +298,14 @@ func (r *reconciler) applySGs(ctx context.Context, intent IntentState, actual Ac
 	// the VPC. Union a re-read into the keep set; skip the sweep if it fails.
 	fresh, err := r.reloadForPrune(ctx)
 	if err != nil {
-		slog.Warn("reconcile/apply: fresh intent re-read failed; skipping orphan port group prune", "err", err)
-		res.fail(classSG, "orphan-prune", err)
+		slog.Error("reconcile/apply: fresh intent re-read failed; stopping the pass before the orphan port group prune", "err", err)
+		res.halt(classSG, "orphan-prune", err)
+		return
+	}
+	// The pass gate saw complete intent, but this later read may not be.
+	if err := fresh.TopologyIncomplete; err != nil {
+		slog.Error("reconcile/apply: refusing orphan port group sweep against partial intent", "err", err)
+		res.halt(classSG, "orphan-prune", err)
 		return
 	}
 
@@ -471,8 +477,13 @@ func (r *reconciler) pruneOrphanPorts(ctx context.Context, intent IntentState, r
 	// it. Reading first leaves a window where a new ENI is listed but unknown.
 	fresh, err := r.reloadForPrune(ctx)
 	if err != nil {
-		slog.Warn("reconcile/apply: fresh intent re-read failed; skipping orphan ENI port prune", "err", err)
-		res.fail(classPort, "orphan-prune", err)
+		slog.Error("reconcile/apply: fresh intent re-read failed; stopping the pass before the orphan ENI port prune", "err", err)
+		res.halt(classPort, "orphan-prune", err)
+		return
+	}
+	if err := fresh.TopologyIncomplete; err != nil {
+		slog.Error("reconcile/apply: refusing orphan ENI port sweep against partial intent", "err", err)
+		res.halt(classPort, "orphan-prune", err)
 		return
 	}
 	// Local OVS is the one liveness signal that does not come through the KV read
@@ -998,8 +1009,14 @@ func (r *reconciler) pruneOrphanEIPs(ctx context.Context, intent IntentState, re
 	r.addLive(live, intent)
 	fresh, err := r.reloadForPrune(ctx)
 	if err != nil {
-		slog.Warn("reconcile/apply: fresh intent re-read failed; skipping orphan EIP prune", "err", err)
-		res.fail(classEIP, "orphan-prune", err)
+		slog.Error("reconcile/apply: fresh intent re-read failed; stopping the pass before the orphan EIP prune", "err", err)
+		res.halt(classEIP, "orphan-prune", err)
+		return
+	}
+	// The NAT sweep also removes host bindings, so this guards both.
+	if err := fresh.TopologyIncomplete; err != nil {
+		slog.Error("reconcile/apply: refusing orphan EIP sweep against partial intent", "err", err)
+		res.halt(classEIP, "orphan-prune", err)
 		return
 	}
 	r.addLive(live, fresh)

@@ -43,6 +43,34 @@ type IntentState struct {
 	// IdlePorts maps a public-IP guest LSP to its instance when that instance is
 	// stopped or terminated. Its port has no tap, so the datapath probe skips it.
 	IdlePorts map[string]string
+	// TopologyIncomplete is non-nil when a topology record was skipped because
+	// it did not decode or a field did not parse. Intent then lacks a resource
+	// that exists, so no path may remove or replace live state against it.
+	TopologyIncomplete error
+}
+
+// skipLog collects the keys of records a topology loader could not use.
+type skipLog struct {
+	count int
+	keys  []string
+}
+
+// maxSkipKeys bounds the keys named in TopologyIncomplete, so a bucket of bad
+// records still makes one short log line.
+const maxSkipKeys = 3
+
+func (l *skipLog) add(key string) {
+	l.count++
+	if len(l.keys) < maxSkipKeys {
+		l.keys = append(l.keys, key)
+	}
+}
+
+func (l *skipLog) err() error {
+	if l.count == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d topology record(s) or bucket(s) unusable, first %s", l.count, strings.Join(l.keys, ", "))
 }
 
 // The instance record space the daemon owns. Duplicated rather than imported
@@ -88,33 +116,34 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 		IdlePorts:   make(map[string]string),
 	}
 
-	localVPCs, vpcIDs, err := loadVPCs(ctx, js, localAZ, intent.VPCs)
+	skips := &skipLog{}
+	localVPCs, vpcIDs, err := loadVPCs(ctx, js, localAZ, intent.VPCs, skips)
 	if err != nil {
 		return IntentState{}, err
 	}
 	subnetAZs := map[string]string{}
-	if err := loadSubnets(ctx, js, localVPCs, intent.Subnets, subnetAZs); err != nil {
+	if err := loadSubnets(ctx, js, localVPCs, intent.Subnets, subnetAZs, skips); err != nil {
 		return IntentState{}, err
 	}
-	if err := loadSGs(ctx, js, localVPCs, intent.SGs); err != nil {
+	if err := loadSGs(ctx, js, localVPCs, intent.SGs, skips); err != nil {
 		return IntentState{}, err
 	}
 	portInstances := make(map[string]string)
-	if err := loadPorts(ctx, js, localVPCs, intent.Ports, portInstances); err != nil {
+	if err := loadPorts(ctx, js, localVPCs, intent.Ports, portInstances, skips); err != nil {
 		return IntentState{}, err
 	}
-	if err := loadIGWs(ctx, js, localVPCs, intent.IGWs); err != nil {
+	if err := loadIGWs(ctx, js, localVPCs, intent.IGWs, skips); err != nil {
 		return IntentState{}, err
 	}
-	if err := loadEIPs(ctx, js, localVPCs, intent.EIPs); err != nil {
+	if err := loadEIPs(ctx, js, localVPCs, intent.EIPs, skips); err != nil {
 		return IntentState{}, err
 	}
 	loadIdlePorts(ctx, js, intent, portInstances)
-	routeTables, err := loadRouteTables(ctx, js, localVPCs)
+	routeTables, err := loadRouteTables(ctx, js, localVPCs, skips)
 	if err != nil {
 		return IntentState{}, err
 	}
-	if err := loadNATGWs(ctx, js, localVPCs, intent.Subnets, routeTables, intent.NATGWs); err != nil {
+	if err := loadNATGWs(ctx, js, localVPCs, intent.Subnets, routeTables, intent.NATGWs, skips); err != nil {
 		return IntentState{}, err
 	}
 	loadSubnetEgressRoutes(localVPCs, intent.Subnets, routeTables, intent.IGWRoutes, intent.NATGWRoutes)
@@ -123,6 +152,12 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 	intent.TransitGatewayIntent = loadTransitGateways(ctx, js, intent.VPCs, vpcIDs, subnetAZs)
 	intent.TGWRoutes = loadTGWRoutes(intent.VPCs, intent.Subnets, routeTables)
 	loadSubnetDropGates(localVPCs, intent.Subnets, intent.IGWs, intent.IGWRoutes, intent.NATGWRoutes, intent.DropGates)
+	// A failed peering or Transit Gateway read leaves the same gap: their
+	// sweeps would remove live routers, links and routes it did not name.
+	intent.TopologyIncomplete = errors.Join(skips.err(), intent.PeeringIncomplete, intent.TGWIncomplete)
+	if intent.TopologyIncomplete != nil {
+		slog.Warn("reconcile/intent: intent is incomplete; no live state will be removed", "err", intent.TopologyIncomplete)
+	}
 
 	return intent, nil
 }
@@ -147,6 +182,8 @@ func loadSubnetEgressRoutes(
 			}
 			prefix, err := netip.ParsePrefix(r.DestinationCidrBlock)
 			if err != nil {
+				// Tenant input, not corruption: a prefix that does not parse
+				// matches nothing, and must not stop reconcile for every tenant.
 				slog.Warn("reconcile/intent: route CIDR parse failed",
 					"route_table_id", rt.RouteTableId, "cidr", r.DestinationCidrBlock, "err", err)
 				continue
@@ -210,14 +247,43 @@ func matchesLocalAZ(vpcAZ, localAZ string) bool {
 
 func keyIsVersion(key string) bool { return key == kvstore.VersionKey }
 
+// requiredBuckets are created by their EC2 services at start, so one that is
+// missing later is lost state, and intent without it is partial.
+var requiredBuckets = map[string]bool{
+	ec2vpc.KVBucketVPCs: true, ec2vpc.KVBucketSubnets: true,
+	ec2vpc.KVBucketSecurityGroups: true, ec2vpc.KVBucketENIs: true,
+	ec2igw.KVBucketIGW: true, ec2eip.KVBucketEIPs: true,
+	ec2routetable.KVBucketRouteTables: true, ec2natgw.KVBucketNatGateways: true,
+}
+
+// openBucket opens a topology bucket. Only an optional bucket that does not
+// exist reads as empty; any other failure fails the read, since an empty
+// answer would let the sweeps remove everything the bucket holds.
+func openBucket(ctx context.Context, js jetstream.JetStream, bucket string, skips *skipLog) (jetstream.KeyValue, bool, error) {
+	kv, err := js.KeyValue(ctx, bucket)
+	if errors.Is(err, jetstream.ErrBucketNotFound) {
+		slog.Debug("reconcile/intent: bucket not available, skipping", "bucket", bucket)
+		if requiredBuckets[bucket] {
+			skips.add("bucket " + bucket)
+		}
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("open bucket %s: %w", bucket, err)
+	}
+	return kv, true, nil
+}
+
 // loadVPCs fills out with this AZ's VPCs and returns their IDs, and the ID of
 // every VPC with a key in any AZ, readable or not; nil if the bucket is absent.
-func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out map[string]topology.VPCSpec) (map[string]struct{}, map[string]struct{}, error) {
+func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out map[string]topology.VPCSpec, skips *skipLog) (map[string]struct{}, map[string]struct{}, error) {
 	localVPCs := make(map[string]struct{})
 
-	kv, err := js.KeyValue(ctx, ec2vpc.KVBucketVPCs)
+	kv, ok, err := openBucket(ctx, js, ec2vpc.KVBucketVPCs, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: VPC bucket not available, skipping", "err", err)
+		return nil, nil, err
+	}
+	if !ok {
 		return localVPCs, nil, nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -247,17 +313,26 @@ func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out m
 		}
 		var rec ec2vpc.VPCRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: VPC unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: VPC unmarshal failed", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
-		if !matchesLocalAZ(rec.AZ, localAZ) {
+		if !keyNames(key, rec.VpcId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
 			continue
 		}
-		prefix, err := netip.ParsePrefix(rec.CidrBlock)
-		if err != nil {
-			slog.Warn("reconcile/intent: VPC CIDR parse failed", "vpc_id", rec.VpcId, "cidr", rec.CidrBlock, "err", err)
+		// Another AZ's VPC is skipped before its fields are checked; one with no
+		// ID is unusable and makes intent incomplete.
+		if rec.VpcId != "" && !matchesLocalAZ(rec.AZ, localAZ) {
 			continue
 		}
+		if err := usableVPC(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
+			continue
+		}
+		prefix := netip.MustParsePrefix(rec.CidrBlock) // checked by usableVPC
 		out[rec.VpcId] = topology.VPCSpec{
 			VPCID: rec.VpcId,
 			CIDR:  prefix,
@@ -268,10 +343,12 @@ func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out m
 	return localVPCs, vpcIDs, nil
 }
 
-func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]topology.SubnetSpec, azs map[string]string) error {
-	kv, err := js.KeyValue(ctx, ec2vpc.KVBucketSubnets)
+func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]topology.SubnetSpec, azs map[string]string, skips *skipLog) error {
+	kv, ok, err := openBucket(ctx, js, ec2vpc.KVBucketSubnets, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: subnet bucket not available, skipping", "err", err)
+		return err
+	}
+	if !ok {
 		return nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -291,17 +368,26 @@ func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[stri
 		}
 		var rec ec2vpc.SubnetRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: subnet unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: subnet unmarshal failed", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
+		if !keyNames(key, rec.SubnetId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
 			continue
 		}
-		prefix, err := netip.ParsePrefix(rec.CidrBlock)
-		if err != nil {
-			slog.Warn("reconcile/intent: subnet CIDR parse failed", "subnet_id", rec.SubnetId, "cidr", rec.CidrBlock, "err", err)
+		if foreign(localVPCs, rec.VpcId) {
 			continue
 		}
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
+		if err := usableSubnet(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
+			continue
+		}
+		prefix := netip.MustParsePrefix(rec.CidrBlock) // checked by usableSubnet
 		out[rec.SubnetId] = topology.SubnetSpec{
 			SubnetID: rec.SubnetId,
 			VPCID:    rec.VpcId,
@@ -312,10 +398,12 @@ func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[stri
 	return nil
 }
 
-func loadSGs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]policy.SGSpec) error {
-	kv, err := js.KeyValue(ctx, ec2vpc.KVBucketSecurityGroups)
+func loadSGs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]policy.SGSpec, skips *skipLog) error {
+	kv, ok, err := openBucket(ctx, js, ec2vpc.KVBucketSecurityGroups, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: SG bucket not available, skipping", "err", err)
+		return err
+	}
+	if !ok {
 		return nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -335,10 +423,23 @@ func loadSGs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]s
 		}
 		var rec ec2vpc.SecurityGroupRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: SG unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: SG unmarshal failed", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
+		if !keyNames(key, rec.GroupId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
+		if err := usableSG(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
 		out[rec.GroupId] = policy.SGSpec{
@@ -351,10 +452,12 @@ func loadSGs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]s
 	return nil
 }
 
-func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]topology.PortSpec, instances map[string]string) error {
-	kv, err := js.KeyValue(ctx, ec2vpc.KVBucketENIs)
+func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]topology.PortSpec, instances map[string]string, skips *skipLog) error {
+	kv, ok, err := openBucket(ctx, js, ec2vpc.KVBucketENIs, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: ENI bucket not available, skipping", "err", err)
+		return err
+	}
+	if !ok {
 		return nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -374,25 +477,35 @@ func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs map[string
 		}
 		var rec ec2vpc.ENIRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: ENI unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: ENI unmarshal failed", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
+		if !keyNames(key, rec.NetworkInterfaceId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
 			continue
 		}
-		addr, err := netip.ParseAddr(rec.PrivateIpAddress)
-		if err != nil {
-			slog.Warn("reconcile/intent: ENI IP parse failed", "eni", rec.NetworkInterfaceId, "ip", rec.PrivateIpAddress, "err", err)
+		if foreign(localVPCs, rec.VpcId) {
 			continue
 		}
-		mac, err := net.ParseMAC(rec.MacAddress)
-		if err != nil {
-			slog.Warn("reconcile/intent: ENI MAC parse failed", "eni", rec.NetworkInterfaceId, "mac", rec.MacAddress, "err", err)
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
+		if err := usableENI(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
+		// usableENI has checked the addresses and the MAC.
+		addr := netip.MustParseAddr(rec.PrivateIpAddress)
+		mac, _ := net.ParseMAC(rec.MacAddress)
 		// PublicIP (auto-assigned or ELB) marks the ENI for drop-gate exemption;
-		// zero/invalid when absent. User EIPs come from the EIP bucket instead.
-		publicIP, _ := netip.ParseAddr(rec.PublicIpAddress)
+		// zero when absent. User EIPs come from the EIP bucket instead. A bad
+		// address keeps the ENI, so its private port is still repaired.
+		var publicIP netip.Addr
+		if rec.PublicIpAddress != "" {
+			publicIP = netip.MustParseAddr(rec.PublicIpAddress)
+		}
 		out[rec.NetworkInterfaceId] = topology.PortSpec{
 			PortID:       rec.NetworkInterfaceId,
 			SubnetID:     rec.SubnetId,
@@ -470,10 +583,12 @@ func instanceHasNoTap(rec *vm.InstanceRecord) bool {
 	return false
 }
 
-func loadIGWs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]external.IGWSpec) error {
-	kv, err := js.KeyValue(ctx, ec2igw.KVBucketIGW)
+func loadIGWs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]external.IGWSpec, skips *skipLog) error {
+	kv, ok, err := openBucket(ctx, js, ec2igw.KVBucketIGW, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: IGW bucket not available, skipping", "err", err)
+		return err
+	}
+	if !ok {
 		return nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -493,7 +608,23 @@ func loadIGWs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 		}
 		var rec ec2igw.IGWRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: IGW unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: IGW unmarshal failed", "key", key, "err", err)
+			skips.add(key)
+			continue
+		}
+		if !keyNames(key, rec.InternetGatewayId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as detached; it makes intent
+		// incomplete instead.
+		if err := usableIGW(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
 		if rec.VpcId == "" || !strings.EqualFold(rec.State, "available") {
@@ -512,10 +643,12 @@ func loadIGWs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 	return nil
 }
 
-func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]policy.EIPSpec) error {
-	kv, err := js.KeyValue(ctx, ec2eip.KVBucketEIPs)
+func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]policy.EIPSpec, skips *skipLog) error {
+	kv, ok, err := openBucket(ctx, js, ec2eip.KVBucketEIPs, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: EIP bucket not available, skipping", "err", err)
+		return err
+	}
+	if !ok {
 		return nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -535,10 +668,28 @@ func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 		}
 		var rec ec2eip.EIPRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: EIP unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: EIP unmarshal failed", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
-		if !strings.EqualFold(rec.State, "associated") || rec.VpcId == "" || rec.PublicIp == "" || rec.PrivateIp == "" {
+		if !keyNames(key, rec.AllocationId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
+		if strings.EqualFold(rec.State, "associated") && rec.NatGatewayId == "" && foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as unassociated; it makes intent
+		// incomplete instead.
+		if err := usableEIP(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
+			continue
+		}
+		// A NAT gateway's address has no private IP; its snat comes from the
+		// NAT gateway record.
+		if !strings.EqualFold(rec.State, "associated") || rec.NatGatewayId != "" {
 			continue
 		}
 		if _, ok := localVPCs[rec.VpcId]; !ok {
@@ -560,10 +711,12 @@ func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 }
 
 // loadRouteTables snapshots every local-VPC route table.
-func loadRouteTables(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}) ([]ec2routetable.RouteTableRecord, error) {
-	kv, err := js.KeyValue(ctx, ec2routetable.KVBucketRouteTables)
+func loadRouteTables(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, skips *skipLog) ([]ec2routetable.RouteTableRecord, error) {
+	kv, ok, err := openBucket(ctx, js, ec2routetable.KVBucketRouteTables, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: route table bucket not available, skipping", "err", err)
+		return nil, err
+	}
+	if !ok {
 		return nil, nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -584,10 +737,23 @@ func loadRouteTables(ctx context.Context, js jetstream.JetStream, localVPCs map[
 		}
 		var rec ec2routetable.RouteTableRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: route table unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: route table unmarshal failed", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
-		if _, ok := localVPCs[rec.VpcId]; !ok {
+		if !keyNames(key, rec.RouteTableId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
+		if foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as another VPC's; it makes intent
+		// incomplete instead.
+		if err := usableRouteTable(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
 		out = append(out, rec)
@@ -609,10 +775,13 @@ func loadNATGWs(
 	subnets map[string]topology.SubnetSpec,
 	routeTables []ec2routetable.RouteTableRecord,
 	out map[string]policy.NATGWSpec,
+	skips *skipLog,
 ) error {
-	kv, err := js.KeyValue(ctx, ec2natgw.KVBucketNatGateways)
+	kv, ok, err := openBucket(ctx, js, ec2natgw.KVBucketNatGateways, skips)
 	if err != nil {
-		slog.Debug("reconcile/intent: NAT GW bucket not available, skipping", "err", err)
+		return err
+	}
+	if !ok {
 		return nil
 	}
 	keys, err := kv.Keys(ctx)
@@ -632,10 +801,26 @@ func loadNATGWs(
 		}
 		var rec ec2natgw.NatGatewayRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			slog.Warn("reconcile/intent: NAT GW unmarshal failed", "key", key, "err", err)
+			slog.Debug("reconcile/intent: NAT GW unmarshal failed", "key", key, "err", err)
+			skips.add(key)
 			continue
 		}
-		if !strings.EqualFold(rec.State, "available") || rec.VpcId == "" || rec.PublicIp == "" {
+		if !keyNames(key, rec.NatGatewayId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
+		if strings.EqualFold(rec.State, "available") && foreign(localVPCs, rec.VpcId) {
+			continue
+		}
+		// An unusable record would read as unavailable; it makes intent
+		// incomplete instead.
+		if err := usableNATGW(&rec); err != nil {
+			slog.Debug("reconcile/intent: unusable record", "key", key, "err", err)
+			skips.add(key)
+			continue
+		}
+		if !strings.EqualFold(rec.State, "available") {
 			continue
 		}
 		if _, ok := localVPCs[rec.VpcId]; !ok {
@@ -648,7 +833,7 @@ func loadNATGWs(
 				continue
 			}
 			if !slices.ContainsFunc(rt.Routes, func(r ec2routetable.RouteRecord) bool {
-				return r.NatGatewayId == rec.NatGatewayId
+				return r.NatGatewayId == rec.NatGatewayId && validPrefix(r.DestinationCidrBlock)
 			}) {
 				continue
 			}

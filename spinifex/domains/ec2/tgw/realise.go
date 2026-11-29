@@ -14,24 +14,34 @@ import (
 var errAbsent = errors.New("tgw: record absent")
 
 // listRecords reads every live record in kv. It is for background passes
-// only: the reconciler, the sweep and the rollback drain.
-func listRecords[T any](ctx context.Context, kv jetstream.KeyValue) ([]T, error) {
+// only: the reconciler, the sweep and the rollback drain. A non-nil identity
+// makes a record that names another resource than its key an error.
+func listRecords[T any](ctx context.Context, kv jetstream.KeyValue, identity func(*T) (accountID, id string)) ([]T, error) {
 	keys, err := allKeys(ctx, kv)
 	if err != nil {
 		return nil, err
 	}
 	var out []T
 	for _, key := range keys {
-		if _, _, ok := recordID(key); !ok {
+		accountID, id, ok := recordID(key)
+		if !ok {
 			continue
 		}
 		rec, _, err := getJSON[T](ctx, kv, key)
 		if err != nil {
 			return nil, err
 		}
-		if rec != nil {
-			out = append(out, *rec)
+		if rec == nil {
+			continue
 		}
+		// A record naming another resource has lost its identity; read as it
+		// is, the resource its key stands for would look gone.
+		if identity != nil {
+			if a, i := identity(rec); a != accountID || i != id {
+				return nil, fmt.Errorf("record %s names %s.%s", key, a, i)
+			}
+		}
+		out = append(out, *rec)
 	}
 	return out, nil
 }
@@ -39,11 +49,11 @@ func listRecords[T any](ctx context.Context, kv jetstream.KeyValue) ([]T, error)
 // ListRecords reads every record in the two live buckets, for network's
 // projection. It never creates a bucket.
 func ListRecords(ctx context.Context, tgws, atts jetstream.KeyValue) ([]TransitGatewayRecord, []AttachmentRecord, error) {
-	gws, err := listRecords[TransitGatewayRecord](ctx, tgws)
+	gws, err := listRecords(ctx, tgws, func(r *TransitGatewayRecord) (string, string) { return r.AccountID, r.ID })
 	if err != nil {
 		return nil, nil, fmt.Errorf("list %s: %w", KVBucketTransitGateways, err)
 	}
-	as, err := listRecords[AttachmentRecord](ctx, atts)
+	as, err := listRecords(ctx, atts, func(r *AttachmentRecord) (string, string) { return r.AccountID, r.ID })
 	if err != nil {
 		return nil, nil, fmt.Errorf("list %s: %w", KVBucketAttachments, err)
 	}
@@ -315,7 +325,7 @@ func CountLive(ctx context.Context, js jetstream.JetStream) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("open %s: %w", KVBucketTransitGateways, err)
 	}
-	recs, err := listRecords[TransitGatewayRecord](ctx, kv)
+	recs, err := listRecords[TransitGatewayRecord](ctx, kv, nil)
 	if err != nil {
 		return 0, err
 	}

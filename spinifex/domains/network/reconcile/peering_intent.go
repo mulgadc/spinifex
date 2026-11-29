@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 
@@ -67,6 +68,14 @@ func loadPeering(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs 
 		out.PeeringIncomplete = err
 		return out
 	}
+	// A record with no ID is present but unusable; read as live under "", it
+	// would leave the real connection off the live set for the sweep.
+	for i := range conns {
+		if err := usablePeering(&conns[i]); err != nil {
+			out.PeeringIncomplete = fmt.Errorf("peering record %q: %w", conns[i].ID, err)
+			return out
+		}
+	}
 	for _, c := range conns {
 		out.PeeringLive[c.ID] = struct{}{}
 		if !c.Linked && !c.CleanupPending {
@@ -84,10 +93,6 @@ func loadPeering(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs 
 			continue
 		}
 		if !reqLocal || !accLocal {
-			continue
-		}
-		if !c.RequesterCIDR.IsValid() || !c.AccepterCIDR.IsValid() || !c.RequesterAddr.Is4() || !c.AccepterAddr.Is4() {
-			slog.Warn("reconcile/intent: peering connection lacks a range or link address", "vpc_peering_connection_id", c.ID)
 			continue
 		}
 		spec := topology.PeeringLinkSpec{

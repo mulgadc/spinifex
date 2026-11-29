@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -87,6 +88,20 @@ func loadTransitGateways(ctx context.Context, js jetstream.JetStream, vpcs map[s
 	if err != nil {
 		out.TGWIncomplete = err
 		return out
+	}
+	// A record with no ID or account is present but unusable; read as live it
+	// would leave the real router or link off the live set for the sweep.
+	for i := range gws {
+		if err := usableTransitGateway(&gws[i]); err != nil {
+			out.TGWIncomplete = fmt.Errorf("transit gateway record %q: %w", gws[i].ID, err)
+			return out
+		}
+	}
+	for i := range atts {
+		if err := usableAttachment(&atts[i]); err != nil {
+			out.TGWIncomplete = fmt.Errorf("transit gateway attachment record %q: %w", atts[i].ID, err)
+			return out
+		}
 	}
 	classifyTransitGateways(&out, gws, atts, vpcs, vpcIDs)
 	return out

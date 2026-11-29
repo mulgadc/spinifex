@@ -261,3 +261,18 @@ func TestFenceIsolated_UnprovableStopIsRetried(t *testing.T) {
 	assert.Equal(t, StateRunning, m.Status(instance))
 	assert.False(t, IsolationFenced(instance.Instance))
 }
+
+// A copy given up because another node holds the instance must stop answering
+// its per-instance command topic, or lifecycle calls keep reaching this node.
+func TestForgetSuperseded_ReleasesTheInstanceTopics(t *testing.T) {
+	var down []string
+	m := NewManagerWithDeps(Deps{NodeID: "node-a", Hooks: ManagerHooks{
+		OnInstanceDown: func(id string) { down = append(down, id) },
+	}})
+	instance := &VM{ID: "i-moved", Status: StateError}
+	m.Insert(instance)
+
+	m.ForgetSuperseded(instance)
+
+	assert.Equal(t, []string{"i-moved"}, down)
+}

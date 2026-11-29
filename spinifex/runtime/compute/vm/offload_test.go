@@ -171,6 +171,38 @@ func TestProbeGuestOffloadSuppression_FailClosed(t *testing.T) {
 	assert.Equal(t, probed, ProbeGuestOffloadSuppression())
 }
 
+// TestReapplyGuestOffloadPolicy_RestartedDirectBoot pins the restart
+// contract: a direct-boot VM's saved NIC arguments are rewritten with the
+// current policy — stale suppression entries stripped, the current set
+// applied, non-NIC devices and the on-policy emission untouched.
+func TestReapplyGuestOffloadPolicy_RestartedDirectBoot(t *testing.T) {
+	staleOff := "virtio-net-pci,netdev=net0,mac=02:00:00:aa:bb:cc,csum=off,gso=off"
+	plain := "virtio-net-pci,netdev=net0,mac=02:00:00:aa:bb:cc"
+	blk := "virtio-blk-pci,drive=pkg"
+
+	// Policy off: a plain saved string gains the full set; a stale one is
+	// rebuilt to the same shape.
+	mgr := NewManagerWithDeps(Deps{GuestOffloadSuppression: suppressionFor("x86_64", wantSuppression, wantSuppression)})
+	cfg := Config{Architecture: "x86_64", Devices: []Device{{Value: plain}, {Value: blk}}}
+	mgr.reapplyGuestOffloadPolicy(&cfg)
+	for _, prop := range wantSuppression {
+		assert.Contains(t, cfg.Devices[0].Value, ","+prop+"=off")
+	}
+	assert.Equal(t, blk, cfg.Devices[1].Value, "non-NIC devices are untouched")
+
+	cfg = Config{Architecture: "x86_64", Devices: []Device{{Value: staleOff}}}
+	mgr.reapplyGuestOffloadPolicy(&cfg)
+	assert.NotContains(t, cfg.Devices[0].Value, "csum=off,csum=off", "stale entries are not doubled")
+	assert.Equal(t, strings.Count(cfg.Devices[0].Value, "=off"), len(wantSuppression),
+		"the rebuilt string carries exactly the current set")
+
+	// Policy on after off: a stale string is stripped clean.
+	mgrOn := NewManagerWithDeps(Deps{})
+	cfg = Config{Architecture: "x86_64", Devices: []Device{{Value: staleOff}}}
+	mgrOn.reapplyGuestOffloadPolicy(&cfg)
+	assert.Equal(t, plain, cfg.Devices[0].Value, "the on-policy emission is today's device")
+}
+
 // TestVirtioNetDeviceArgs_SuppressesOffloads pins the QMP hot-plug contract:
 // the device_add map carries every suppression property as false, keeps the
 // multiqueue arguments, and emits none of it when the policy is on.

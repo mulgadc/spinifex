@@ -395,7 +395,12 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 
 	if instance.DirectBoot {
 		// Direct-boot (microvm) path: NetDevs and Devices are already set in
-		// the pre-built Config. Only create host-side tap devices for VPC ENIs
+		// the pre-built Config. Re-apply the current offload policy first: a
+		// VM launched before the policy changed restarts with its saved NIC
+		// arguments otherwise, and the documented rollout says the policy
+		// applies at device creation — a restart creates a new device.
+		m.reapplyGuestOffloadPolicy(&instance.Config)
+		// Only create host-side tap devices for VPC ENIs
 		// so the kernel tap interfaces exist before QEMU opens them.
 		if instance.ENIId != "" && m.deps.NetworkPlumber != nil {
 			// Primary tap goes on br-imds (so its egress meets the IMDS demux

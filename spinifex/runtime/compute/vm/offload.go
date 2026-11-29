@@ -184,3 +184,46 @@ func virtioNetDeviceArgs(deviceID, busID, netdevID, mac string, queues int, supp
 	}
 	return args
 }
+
+// reapplyGuestOffloadPolicy rewrites a saved direct-boot Config's virtio-net
+// device strings with the current offload policy: suppression entries an
+// earlier policy left on the saved strings are stripped and the current
+// policy's set is applied, so a VM restarted after the policy changed creates
+// its NICs under the policy in force rather than the arguments it was born
+// with. A nil policy strips only — the on-policy emission.
+func (m *Manager) reapplyGuestOffloadPolicy(cfg *Config) {
+	for i, dev := range cfg.Devices {
+		if !isVirtioNetDevice(dev.Value) {
+			continue
+		}
+		cfg.Devices[i].Value = applyOffloadSuppression(dev.Value, cfg.Architecture, m.deps.GuestOffloadSuppression)
+	}
+}
+
+// isVirtioNetDevice reports whether a device string is an emitted virtio-net
+// NIC, in either transport.
+func isVirtioNetDevice(value string) bool {
+	return strings.HasPrefix(value, "virtio-net-pci,") || strings.HasPrefix(value, "virtio-net-device,")
+}
+
+// applyOffloadSuppression rewrites one device string: every canonical offload
+// property the saved string carries at off is stripped, then the current
+// policy's set for the device's model is appended. The model comes from the
+// string's own driver, so one helper covers both transports.
+func applyOffloadSuppression(value, arch string, s *OffloadSuppression) string {
+	for _, prop := range guestOffloadSuppressionProps {
+		value = strings.ReplaceAll(value, ","+prop+"=off", "")
+	}
+	if s == nil {
+		return value
+	}
+	sets := s.forArch(arch)
+	props := sets.PCI
+	if strings.HasPrefix(value, "virtio-net-device,") {
+		props = sets.MMIO
+	}
+	for _, prop := range props {
+		value += "," + prop + "=off"
+	}
+	return value
+}

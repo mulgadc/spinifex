@@ -317,6 +317,11 @@ func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out m
 			skips.add(key)
 			continue
 		}
+		if !keyNames(key, rec.VpcId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
 		// Another AZ's VPC is skipped before its fields are checked; one with no
 		// ID is unusable and makes intent incomplete.
 		if rec.VpcId != "" && !matchesLocalAZ(rec.AZ, localAZ) {
@@ -364,6 +369,11 @@ func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[stri
 		var rec ec2vpc.SubnetRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			slog.Debug("reconcile/intent: subnet unmarshal failed", "key", key, "err", err)
+			skips.add(key)
+			continue
+		}
+		if !keyNames(key, rec.SubnetId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
 			skips.add(key)
 			continue
 		}
@@ -602,6 +612,11 @@ func loadIGWs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 			skips.add(key)
 			continue
 		}
+		if !keyNames(key, rec.InternetGatewayId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
 		// The filters below would read an unusable record as another VPC's, or
 		// a detached or unassociated one; it makes intent incomplete instead.
 		if err := usableIGW(&rec); err != nil {
@@ -723,6 +738,11 @@ func loadRouteTables(ctx context.Context, js jetstream.JetStream, localVPCs map[
 			skips.add(key)
 			continue
 		}
+		if !keyNames(key, rec.RouteTableId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
+			skips.add(key)
+			continue
+		}
 		if foreign(localVPCs, rec.VpcId) {
 			continue
 		}
@@ -779,6 +799,11 @@ func loadNATGWs(
 		var rec ec2natgw.NatGatewayRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			slog.Debug("reconcile/intent: NAT GW unmarshal failed", "key", key, "err", err)
+			skips.add(key)
+			continue
+		}
+		if !keyNames(key, rec.NatGatewayId) {
+			slog.Debug("reconcile/intent: record names another resource", "key", key)
 			skips.add(key)
 			continue
 		}

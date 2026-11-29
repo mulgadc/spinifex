@@ -28,8 +28,17 @@ const (
 	progressLog = "/tmp/gate-progress.log"
 	progressPID = "/tmp/gate-progress.pid"
 
-	// gateRolloverLog is the line viperblock writes when it leaves a gate.
+	// gateRolloverLog is the line viperblock writes when it leaves a gate, and
+	// gateTookOverLog the line for the first PUT a fallback gate served.
 	gateRolloverLog = "S3 gate unavailable, rolling over"
+	gateTookOverLog = "S3 gate took over"
+
+	// gateListPath is where the daemon renders the peer gate list.
+	gateListPath = "/run/spinifex/predastore-gates.json"
+
+	// midFaultFile is written and fsynced while the gate is frozen, and
+	// verified after the thaw.
+	midFaultFile = faultMount + "/mid-fault.dat"
 
 	// viperblockUnit runs every nbdkit on a host; nbdkit logs to its journal.
 	viperblockUnit = "spinifex-viperblock"
@@ -62,7 +71,8 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 	quiesceWorkload(t, tgt)
 	t.Cleanup(func() { bestEffort(tgt, fmt.Sprintf("sudo kill $(cat %s) 2>/dev/null; true", progressPID)) })
 
-	harness.Detail(t, "instance", instanceID, "volume", volID, "guest_device", dev, "host_node", hostNode.Name)
+	harness.Detail(t, "instance", instanceID, "volume", volID, "guest_device", dev, "host_node", hostNode.Name,
+		"gate_list", hostFile(t, fix, *hostNode, gateListPath))
 
 	harness.Step(t, "writing the %d MiB verifiable region and flushing it", verifyMiB)
 	digest := writeVerifiableRegion(t, tgt)
@@ -81,7 +91,7 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 	harness.Step(t, "freezing predastore on %s, the guest's own host, for %s", hostNode.Name, gateOutageHold)
 	freezeStart := time.Now()
 	freezePredastore(t, fix, frozen)
-	observeGateOutage(t, fix, instanceID, tgt)
+	midDigest := observeGateOutage(t, fix, instanceID, tgt)
 	freezeEnd := time.Now()
 	thawPredastore(t, fix, frozen)
 
@@ -95,7 +105,9 @@ func TestGuestRidesThroughLocalGateOutage(t *testing.T) {
 		t.Errorf("instance %s is %q after the local gate outage, want running", instanceID, state)
 	}
 	requireLeaseUnchanged(t, fix, volID, leaseBefore)
-	requireRolloverLogged(t, fix, *hostNode, freezeStart)
+	requireGateLogged(t, fix, *hostNode, freezeStart, freezeEnd, gateRolloverLog)
+	requireGateLogged(t, fix, *hostNode, freezeStart, freezeEnd, gateTookOverLog)
+	assertMidFaultFile(t, tgt, midDigest)
 
 	console, consoleErr := harness.InstanceConsole(fix.AWS, instanceID)
 	if consoleErr != nil {
@@ -181,33 +193,81 @@ func largestGap(stamps []time.Time, from, to time.Time) time.Duration {
 	return max(worst, to.Sub(prev))
 }
 
-func observeGateOutage(t *testing.T, fix *Fixture, instanceID string, tgt harness.SSHTarget) {
+// observeGateOutage logs progress through the outage, and at its midpoint
+// writes and fsyncs a file whose digest it returns.
+func observeGateOutage(t *testing.T, fix *Fixture, instanceID string, tgt harness.SSHTarget) string {
 	t.Helper()
 	deadline := time.Now().Add(gateOutageHold)
+	midpoint := time.Now().Add(gateOutageHold / 2)
+	var digest string
 	for time.Now().Before(deadline) {
 		time.Sleep(15 * time.Second)
+		if digest == "" && time.Now().After(midpoint) {
+			digest = writeMidFaultFile(t, tgt)
+		}
 		last := strings.TrimSpace(bestEffort(tgt, "tail -n 1 "+progressLog))
 		t.Logf("during local gate outage: last_write=%s instance_state=%s", last, instanceStateOf(fix, instanceID))
 	}
+	return digest
 }
 
-// requireRolloverLogged proves the guest kept writing because viperblock
-// moved to another gate, and not because its cache absorbed the load.
-func requireRolloverLogged(t *testing.T, fix *Fixture, node harness.Node, since time.Time) {
+func writeMidFaultFile(t *testing.T, tgt harness.SSHTarget) string {
+	t.Helper()
+	cmd := fmt.Sprintf("sudo dd if=/dev/urandom of=%s bs=1M count=32 oflag=direct conv=fsync status=none && sudo sha256sum %s | cut -d' ' -f1",
+		midFaultFile, midFaultFile)
+	out, err := harness.GuestExecTimeout(tgt, cmd, gateMaxWriteGap)
+	digest := strings.TrimSpace(out)
+	if err != nil || len(digest) != sha256HexLen {
+		t.Errorf("could not write and fsync a file within %s while the local gate was frozen: %v\n%s", gateMaxWriteGap, err, out)
+		return ""
+	}
+	return digest
+}
+
+func assertMidFaultFile(t *testing.T, tgt harness.SSHTarget, want string) {
+	t.Helper()
+	if want == "" {
+		return
+	}
+	out, err := harness.GuestExecTimeout(tgt,
+		fmt.Sprintf("sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches' && sudo sha256sum %s | cut -d' ' -f1", midFaultFile), 5*time.Minute)
+	if err != nil {
+		t.Errorf("read back the file written during the outage: %v\n%s", err, out)
+		return
+	}
+	if got := strings.TrimSpace(out); got != want {
+		t.Errorf("the file fsynced during the outage reads back as %s, want %s", got, want)
+	}
+}
+
+func hostFile(t *testing.T, fix *Fixture, node harness.Node, path string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := fix.SSH.Run(ctx, node, "sudo cat "+path)
+	if err != nil {
+		return fmt.Sprintf("unreadable: %v", err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// requireGateLogged proves the guest kept writing because viperblock moved to
+// another gate, and not because its cache absorbed the load.
+func requireGateLogged(t *testing.T, fix *Fixture, node harness.Node, since, until time.Time, line string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := fmt.Sprintf("sudo journalctl -u %s --since @%d --no-pager -o cat | grep -c %q || true",
-		viperblockUnit, since.Unix()-5, gateRolloverLog)
+	cmd := fmt.Sprintf("sudo journalctl -u %s --since @%d --until @%d --no-pager -o cat | grep -c %q || true",
+		viperblockUnit, since.Unix()-5, until.Unix(), line)
 	out, err := fix.SSH.Run(ctx, node, cmd)
 	if err != nil {
 		t.Errorf("read the %s journal on %s: %v\n%s", viperblockUnit, node.Name, err, out)
 		return
 	}
 	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
-	harness.Detail(t, "rollover_log_lines", strconv.Itoa(n))
+	harness.Detail(t, "log", line, "lines", strconv.Itoa(n))
 	if n == 0 {
-		t.Errorf("viperblock on %s logged no %q while its local gate was frozen", node.Name, gateRolloverLog)
+		t.Errorf("viperblock on %s logged no %q while its local gate was frozen", node.Name, line)
 	}
 }
 

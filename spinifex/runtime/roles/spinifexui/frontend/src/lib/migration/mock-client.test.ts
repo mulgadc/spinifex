@@ -1,0 +1,444 @@
+import { beforeEach, describe, expect, it } from "vitest"
+
+import { SignedFetchError } from "@/lib/signed-fetch"
+
+import {
+  BUNDLE_MS,
+  CHECK_MS,
+  createMockMigrationClient,
+  DISCOVERY_MS,
+  type MockMigrationClient,
+  sampleConnectionCode,
+} from "./mock-client"
+import { SPIKE_FIXTURE } from "./spike-fixture"
+
+const ROLE = "arn:aws:iam::000000000000:role/spinifex-migration-copy"
+
+const NO_MAPPINGS = { Regions: {}, AvailabilityZones: {}, InstanceTypes: {} }
+
+let clock = 0
+let client: MockMigrationClient
+
+function tick(ms: number) {
+  clock += ms
+}
+
+async function connectionsOf(source: MockMigrationClient) {
+  const { Connections } = await source.DescribeConnections({})
+
+  return Connections
+}
+
+async function assessmentOf(id: string) {
+  const { Assessments } = await client.DescribeAssessments({
+    AssessmentIds: [id],
+  })
+
+  return Assessments[0]
+}
+
+async function copyTaskOf(id: string) {
+  const { CopyTasks } = await client.DescribeCopyTasks({ CopyTaskIds: [id] })
+
+  return CopyTasks[0]
+}
+
+async function connected(): Promise<string> {
+  const { Connection } = await client.CreateConnection({
+    Name: "spinny-shop",
+    ClientToken: "conn-token",
+  })
+
+  await client.VerifyConnection({
+    ConnectionId: Connection.ConnectionId,
+    ConnectionCode: sampleConnectionCode(Connection.ConnectionId),
+  })
+
+  return Connection.ConnectionId
+}
+
+async function assessed(): Promise<{ connectionId: string; id: string }> {
+  const connectionId = await connected()
+
+  const { AssessmentId } = await client.StartAssessment({
+    ConnectionId: connectionId,
+    Regions: ["us-east-1"],
+    ClientToken: "asmt-token",
+  })
+
+  tick(DISCOVERY_MS + CHECK_MS)
+
+  return { connectionId, id: AssessmentId }
+}
+
+describe("createMockMigrationClient", () => {
+  beforeEach(() => {
+    clock = 1_000_000
+    client = createMockMigrationClient({ now: () => clock })
+  })
+
+  describe("connections", () => {
+    it("takes the account and the Region from the pasted code", async () => {
+      const id = await connected()
+      const { Connections } = await client.DescribeConnections({})
+
+      expect(Connections).toHaveLength(1)
+      expect(Connections[0]).toMatchObject({
+        ConnectionId: id,
+        Status: "active",
+        AwsAccountId: SPIKE_FIXTURE.Source.AwsAccountId,
+        Region: SPIKE_FIXTURE.Source.Region,
+      })
+    })
+
+    it("returns the same connection for a repeated client token", async () => {
+      const first = await client.CreateConnection({
+        Name: "a",
+        ClientToken: "t",
+      })
+
+      const second = await client.CreateConnection({
+        Name: "a",
+        ClientToken: "t",
+      })
+
+      expect(second.Connection.ConnectionId).toBe(first.Connection.ConnectionId)
+      await expect(connectionsOf(client)).resolves.toHaveLength(1)
+    })
+
+    it.each([
+      ["a code without the prefix", () => "not-a-code"],
+      ["a damaged code", () => "spxmig1.!!!"],
+      [
+        "ARNs from two accounts",
+        (id: string) =>
+          sampleConnectionCode(id, {
+            anchor: "111111111111",
+            roles: "222222222222",
+          }),
+      ],
+      [
+        "a code for another connection",
+        () => sampleConnectionCode("conn-other"),
+      ],
+    ])("refuses %s", async (_, code) => {
+      const { Connection } = await client.CreateConnection({
+        Name: "a",
+        ClientToken: "t",
+      })
+
+      const verify = client.VerifyConnection({
+        ConnectionId: Connection.ConnectionId,
+        ConnectionCode: code(Connection.ConnectionId),
+      })
+
+      await expect(verify).rejects.toBeInstanceOf(SignedFetchError)
+      await expect(verify).rejects.toMatchObject({
+        name: "InvalidConnectionCode",
+      })
+    })
+
+    it("refuses a code from a second account once bound", async () => {
+      const id = await connected()
+
+      const verify = client.VerifyConnection({
+        ConnectionId: id,
+        ConnectionCode: sampleConnectionCode(id, {
+          anchor: "333333333333",
+          roles: "333333333333",
+        }),
+      })
+
+      await expect(verify).rejects.toBeInstanceOf(SignedFetchError)
+      await expect(verify).rejects.toMatchObject({ name: "ConnectionBound" })
+    })
+  })
+
+  describe("assessments", () => {
+    it("refuses to start on a connection that is not verified", async () => {
+      const { Connection } = await client.CreateConnection({
+        Name: "a",
+        ClientToken: "t",
+      })
+
+      const start = client.StartAssessment({
+        ConnectionId: Connection.ConnectionId,
+        Regions: ["us-east-1"],
+        ClientToken: "s",
+      })
+
+      await expect(start).rejects.toBeInstanceOf(SignedFetchError)
+      await expect(start).rejects.toMatchObject({ name: "ConnectionNotActive" })
+    })
+
+    it("moves through discovery and check to a verdict as time passes", async () => {
+      const connectionId = await connected()
+
+      const { AssessmentId } = await client.StartAssessment({
+        ConnectionId: connectionId,
+        Regions: ["us-east-1"],
+        ClientToken: "s",
+      })
+
+      const read = async () => await assessmentOf(AssessmentId)
+
+      await expect(read()).resolves.toMatchObject({
+        Stage: "discovery",
+        Progress: 0,
+      })
+      const discovering = await read()
+
+      expect(discovering?.Verdict).toBeUndefined()
+
+      tick(DISCOVERY_MS)
+      await expect(read()).resolves.toMatchObject({
+        Stage: "check",
+        Status: "running",
+      })
+
+      tick(CHECK_MS)
+
+      await expect(read()).resolves.toMatchObject({
+        Stage: "complete",
+        Status: "succeeded",
+        Progress: 100,
+        Verdict: SPIKE_FIXTURE.Verdict.Verdict,
+        VerdictBanner: SPIKE_FIXTURE.Verdict.Banner,
+      })
+    })
+
+    it("returns no resources during discovery and pages them after", async () => {
+      const connectionId = await connected()
+
+      const { AssessmentId } = await client.StartAssessment({
+        ConnectionId: connectionId,
+        Regions: ["us-east-1"],
+        ClientToken: "s",
+      })
+
+      const early = await client.GetAssessmentResults({ AssessmentId })
+
+      expect(early.Resources).toStrictEqual([])
+
+      tick(DISCOVERY_MS + CHECK_MS)
+
+      const first = await client.GetAssessmentResults({
+        AssessmentId,
+        MaxResults: 10,
+      })
+
+      expect(first.Resources).toHaveLength(10)
+      expect(first.NextToken).toBe("10")
+
+      const ids = new Set(first.Resources.map((r) => r.AwsId))
+
+      expect(first.Links.every((l) => ids.has(l.From))).toBeTruthy()
+
+      const rest = await client.GetAssessmentResults({
+        AssessmentId,
+        NextToken: first.NextToken,
+        MaxResults: 1000,
+      })
+
+      expect(rest.NextToken).toBeUndefined()
+      expect(first.Resources.length + rest.Resources.length).toBe(
+        SPIKE_FIXTURE.Resources.length,
+      )
+    })
+
+    it("refuses a bundle before the assessment completes", async () => {
+      const connectionId = await connected()
+
+      const { AssessmentId } = await client.StartAssessment({
+        ConnectionId: connectionId,
+        Regions: ["us-east-1"],
+        ClientToken: "s",
+      })
+
+      const generate = client.GenerateBundle({
+        AssessmentId,
+        TargetBucketS3Uri: "s3://spinny-shop-migration",
+        Mappings: NO_MAPPINGS,
+        ClientToken: "b",
+      })
+
+      await expect(generate).rejects.toBeInstanceOf(SignedFetchError)
+      await expect(generate).rejects.toMatchObject({
+        name: "AssessmentNotComplete",
+      })
+    })
+
+    it("refuses a bundle when the verdict is blocked", async () => {
+      client = createMockMigrationClient({
+        now: () => clock,
+        fixture: {
+          ...SPIKE_FIXTURE,
+          Verdict: { Verdict: "blocked", Banner: "Blocked." },
+        },
+      })
+
+      const { id } = await assessed()
+
+      const generate = client.GenerateBundle({
+        AssessmentId: id,
+        TargetBucketS3Uri: "s3://spinny-shop-migration",
+        Mappings: NO_MAPPINGS,
+        ClientToken: "b",
+      })
+
+      await expect(generate).rejects.toBeInstanceOf(SignedFetchError)
+      await expect(generate).rejects.toMatchObject({
+        name: "AssessmentBlocked",
+      })
+    })
+
+    it("finishes a bundle with the bundle and DIFFERENCES.md objects", async () => {
+      const { id } = await assessed()
+
+      await client.GenerateBundle({
+        AssessmentId: id,
+        TargetBucketS3Uri: "s3://spinny-shop-migration/",
+        Mappings: NO_MAPPINGS,
+        ClientToken: "b",
+      })
+
+      tick(BUNDLE_MS)
+
+      const assessment = await assessmentOf(id)
+
+      const bundle = assessment?.Bundles[0]
+
+      expect(bundle?.Status).toBe("succeeded")
+      expect(bundle?.DifferencesS3Uri).toMatch(
+        /^s3:\/\/spinny-shop-migration\/spinny-shop-bndl-\w+\/DIFFERENCES\.md$/u,
+      )
+
+      const differences = await client.GetBundleObject({
+        S3Uri: bundle?.DifferencesS3Uri ?? "",
+      })
+
+      expect(differences.Body).toContain("# DIFFERENCES")
+    })
+  })
+
+  describe("copy tasks", () => {
+    it("counts blocks up to the total and gives each root volume an AMI", async () => {
+      const { connectionId, id } = await assessed()
+
+      const { CopyTaskId } = await client.CreateCopyTask({
+        ConnectionId: connectionId,
+        AssessmentId: id,
+        ServiceRoleArn: ROLE,
+        Pass: "initial",
+        Volumes: [],
+        Buckets: [],
+        ClientToken: "c",
+      })
+
+      const read = async () => await copyTaskOf(CopyTaskId)
+
+      tick(2000)
+      const running = await read()
+
+      expect(running?.Status).toBe("running")
+      expect(
+        running?.Volumes.every((v) => v.ImageId === undefined),
+      ).toBeTruthy()
+      expect(running?.ResultsS3Uri).toBeUndefined()
+
+      tick(3_600_000)
+      const done = await read()
+
+      expect(done?.Status).toBe("succeeded")
+
+      for (const volume of done?.Volumes ?? []) {
+        expect(volume.BlocksChecked).toBe(volume.BlocksTotal)
+        expect(volume.MiBps).toBe(0)
+        expect(volume.ImageId !== undefined).toBe(volume.Root)
+      }
+
+      expect(done?.Buckets[0]?.ObjectsCopied).toBe(
+        SPIKE_FIXTURE.Bucket.ObjectsTotal,
+      )
+
+      const results = await client.GetBundleObject({
+        S3Uri: done?.ResultsS3Uri ?? "",
+      })
+
+      expect(results.Body).toContain('"copied_volume_ids"')
+    })
+
+    it("keeps the cancelled progress and stops the clock", async () => {
+      const { connectionId, id } = await assessed()
+
+      const { CopyTaskId } = await client.CreateCopyTask({
+        ConnectionId: connectionId,
+        AssessmentId: id,
+        ServiceRoleArn: ROLE,
+        Pass: "initial",
+        Volumes: [],
+        Buckets: [],
+        ClientToken: "c",
+      })
+
+      tick(2000)
+      const { CopyTask } = await client.CancelCopyTask({ CopyTaskId })
+
+      expect(CopyTask.Status).toBe("cancelled")
+
+      tick(3_600_000)
+
+      const later = await copyTaskOf(CopyTaskId)
+
+      expect(later?.Progress).toBe(CopyTask.Progress)
+    })
+
+    it("refuses a service role that is not an IAM role ARN", async () => {
+      const { connectionId, id } = await assessed()
+
+      const create = client.CreateCopyTask({
+        ConnectionId: connectionId,
+        AssessmentId: id,
+        ServiceRoleArn: "spinifex-migration-copy",
+        Pass: "initial",
+        Volumes: [],
+        Buckets: [],
+        ClientToken: "c",
+      })
+
+      await expect(create).rejects.toBeInstanceOf(SignedFetchError)
+      await expect(create).rejects.toMatchObject({
+        name: "ValidationException",
+      })
+    })
+  })
+
+  describe("storage", () => {
+    it("keeps the records across clients until reset", async () => {
+      const store = new Map<string, string>()
+
+      const storage = {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value)
+        },
+        removeItem: (key: string) => {
+          store.delete(key)
+        },
+      }
+
+      client = createMockMigrationClient({ now: () => clock, storage })
+      await connected()
+
+      const reloaded = createMockMigrationClient({ now: () => clock, storage })
+
+      await expect(connectionsOf(reloaded)).resolves.toHaveLength(1)
+
+      reloaded.reset()
+
+      const fresh = createMockMigrationClient({ now: () => clock, storage })
+
+      await expect(connectionsOf(fresh)).resolves.toHaveLength(0)
+    })
+  })
+})

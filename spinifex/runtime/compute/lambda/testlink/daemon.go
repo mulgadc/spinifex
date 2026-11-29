@@ -442,6 +442,10 @@ func (d *Daemon) run(ctx context.Context, req Request, code []byte, lib *os.File
 	var fcAck *net.UnixConn
 	fc := &vmHandle{fd: -1}
 	if d.Firecracker == "" {
+		// Re-apply the offload policy at the last moment: the NIC arguments
+		// were rendered earlier, and a QEMU package change in between would
+		// leave them probed from an executable this launch no longer runs.
+		vm.ReapplyGuestOffloadPolicy(cfg, d.GuestOffloadSuppression)
 		if cmd, err = cfg.Execute(); err != nil {
 			return refused("VM command build failed"), d.release(a), marker
 		}

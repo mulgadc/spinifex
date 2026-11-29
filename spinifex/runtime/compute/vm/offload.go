@@ -141,9 +141,12 @@ func (s *OffloadSuppression) forArch(arch string) ModelSets {
 	defer cancel()
 	sets, err := probeBinary(ctx, binary)
 	if err != nil {
-		slog.Warn("guest offload probe: QEMU device help did not answer in time; keeping the full suppression set",
+		// Models whose probes completed keep their results; the timed-out
+		// model carries the full canonical set. Not cached: the next
+		// emission retries instead of pinning a stalled probe.
+		slog.Warn("guest offload probe: QEMU device help did not answer in time; incomplete models keep the full suppression set",
 			"qemu", binary, "timeout", guestOffloadProbeTimeout, "err", err)
-		return fullModelSets()
+		return sets
 	}
 	s.mu.Lock()
 	s.byArch[arch] = cachedSets{identity: identity, sets: sets}
@@ -158,6 +161,7 @@ func (s *OffloadSuppression) forArch(arch string) ModelSets {
 // context bounds the whole probe.
 func probeBinaryImpl(ctx context.Context, binary string) (ModelSets, error) {
 	sets := ModelSets{PCI: guestOffloadSuppressionProps, MMIO: guestOffloadSuppressionProps}
+	timedOut := false
 	for _, model := range []struct {
 		name  string
 		props *[]string
@@ -168,7 +172,10 @@ func probeBinaryImpl(ctx context.Context, binary string) (ModelSets, error) {
 		out, err := exec.CommandContext(ctx, binary, "-device", model.name+",help").Output()
 		if err != nil {
 			if ctx.Err() != nil {
-				return ModelSets{}, ctx.Err()
+				// This model's probe did not complete: it keeps the full
+				// canonical set, and the completed model keeps its result.
+				timedOut = true
+				continue
 			}
 			slog.Warn("guest offload probe: QEMU device help failed; keeping the full suppression set for this model",
 				"qemu", binary, "model", model.name, "err", err)
@@ -188,6 +195,9 @@ func probeBinaryImpl(ctx context.Context, binary string) (ModelSets, error) {
 		slog.Info("guest offload probe: QEMU accepts a reduced suppression set",
 			"qemu", binary, "pci", len(sets.PCI), "mmio", len(sets.MMIO),
 			"canonical", len(guestOffloadSuppressionProps))
+	}
+	if timedOut {
+		return sets, ctx.Err()
 	}
 	return sets, nil
 }
@@ -215,19 +225,25 @@ func virtioNetDeviceArgs(deviceID, busID, netdevID, mac string, queues int, supp
 	return args
 }
 
-// reapplyGuestOffloadPolicy rewrites a saved direct-boot Config's virtio-net
-// device strings with the current offload policy: suppression entries an
-// earlier policy left on the saved strings are stripped and the current
-// policy's set is applied, so a VM restarted after the policy changed creates
-// its NICs under the policy in force rather than the arguments it was born
-// with. A nil policy strips only — the on-policy emission.
-func (m *Manager) reapplyGuestOffloadPolicy(cfg *Config) {
+// ReapplyGuestOffloadPolicy rewrites a Config's virtio-net device strings
+// with the current offload policy: suppression entries an earlier policy left
+// on the strings are stripped and the current policy's set is applied, so a
+// launch or restart creates its NICs under the policy in force rather than
+// the arguments the strings were born with. A nil policy strips only — the
+// on-policy emission. Launch paths outside the manager, such as the test
+// link, call this at the last moment before the command is built.
+func ReapplyGuestOffloadPolicy(cfg *Config, s *OffloadSuppression) {
 	for i, dev := range cfg.Devices {
 		if !isVirtioNetDevice(dev.Value) {
 			continue
 		}
-		cfg.Devices[i].Value = applyOffloadSuppression(dev.Value, cfg.Architecture, m.deps.GuestOffloadSuppression)
+		cfg.Devices[i].Value = applyOffloadSuppression(dev.Value, cfg.Architecture, s)
 	}
+}
+
+// reapplyGuestOffloadPolicy applies the manager's policy to a launch config.
+func (m *Manager) reapplyGuestOffloadPolicy(cfg *Config) {
+	ReapplyGuestOffloadPolicy(cfg, m.deps.GuestOffloadSuppression)
 }
 
 // isVirtioNetDevice reports whether a device string is an emitted virtio-net

@@ -237,6 +237,23 @@ func TestOffloadSuppression_ProbeTimeoutFailsClosed(t *testing.T) {
 	assert.False(t, cached, "a timed-out probe must not be cached")
 }
 
+// TestProbeBinary_TimeoutKeepsCompletedModel pins the timeout shape: a model
+// whose help answers before the deadline keeps its filtered set while the
+// stalled model carries the full canonical set, and the caller marks the
+// probe timed out so it is not cached.
+func TestProbeBinary_TimeoutKeepsCompletedModel(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "qemu-half-stalled")
+	script := "#!/bin/sh\ncase \"$2\" in\n  virtio-net-pci,help) printf '%b' " + strconv.Quote(partialHelp()) + " ;;\n  *) sleep 30 ;;\nesac\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	sets, err := probeBinaryImpl(ctx, bin)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotContains(t, sets.PCI, "host_uso", "the completed PCI model keeps its filtered set")
+	assert.Equal(t, guestOffloadSuppressionProps, sets.MMIO, "the stalled MMIO model keeps the full set")
+}
+
 // TestReapplyGuestOffloadPolicy_RestartedDirectBoot pins the restart
 // contract: a direct-boot VM's saved NIC arguments are rewritten with the
 // current policy — stale suppression entries stripped, the current set

@@ -321,7 +321,7 @@ func (h *ovnCreateHarness) restart() {
 	if h.instance == nil {
 		h.instance = newFakeInstances()
 	}
-	svc.ovn = &ovnFixture{owners: owners, parents: parents, groups: ec2vpc.NewGroupLookup(h.sgKV), instances: h.instance}
+	svc.ovn = &ovnFixture{owners: owners, parents: parents, groups: ec2vpc.NewGroupLookup(h.sgKV), instances: h.instance, leaderParents: parents.Leader(h.js)}
 	h.vpcs.SetDependencyCheck(ovnDependencyKind, owners.vpcBlocksDeletion)
 	h.vpcs.SetSubnetDependencyCheck(ovnDependencyKind, owners.subnetBlocksDeletion)
 	h.svc = svc

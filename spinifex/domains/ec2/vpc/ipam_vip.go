@@ -192,3 +192,24 @@ func vipEntryAt(record *IPAMRecord, subnetId, ip, token string) (int, error) {
 	}
 	return found, nil
 }
+
+// LookupVIP returns the private load balancer address token holds in the
+// subnet at the leader, or "" when it holds none. It never writes; a row that
+// contradicts the request or itself is ErrIPAMInconsistent.
+func (m *IPAM) LookupVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	prefix, err := vipRequestPrefix(subnetId, cidrBlock, token)
+	if err != nil {
+		return "", err
+	}
+	record, _, err := m.leaderGet(ctx, subnetId)
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := checkVIPRow(record, subnetId, prefix); err != nil {
+		return "", err
+	}
+	return vipHeldBy(record, prefix, token)
+}

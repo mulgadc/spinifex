@@ -26,6 +26,14 @@ import (
 func startKV(t *testing.T) jetstream.JetStream {
 	t.Helper()
 	_, _, js := testutil.StartTestJetStream(t)
+	seedTopologyBuckets(t, js)
+	return js
+}
+
+// seedTopologyBuckets creates every bucket the intent loader reads, so a test
+// starts from complete, empty intent.
+func seedTopologyBuckets(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
 	for bucket := range requiredBuckets {
 		testutil.SeedKV(t, js, bucket, nil)
 	}
@@ -34,7 +42,6 @@ func startKV(t *testing.T) jetstream.JetStream {
 	for _, bucket := range []string{ec2projection.PeeringBucket, ec2projection.TransitGatewayBucket, ec2projection.TransitGatewayAttachmentBucket} {
 		testutil.SeedKV(t, js, bucket, nil)
 	}
-	return js
 }
 
 func TestMatchesLocalAZ(t *testing.T) {

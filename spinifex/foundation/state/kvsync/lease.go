@@ -349,3 +349,126 @@ func (g *LeaseGroup) Forget(name string) {
 		l.Unlock(context.Background(), Token{Holder: l.holder, Generation: a.gen})
 	}
 }
+
+// SequenceReader is a store whose stream leader reports the newest sequence on
+// a literal key, including a delete marker, or zero when none exists.
+type SequenceReader interface {
+	LastSequence(ctx context.Context, key string) (uint64, error)
+}
+
+// StreamReader is a store that reports, from a fresh STREAM.INFO read, when the
+// stream that holds its keys was created.
+type StreamReader interface {
+	StreamCreated(ctx context.Context) (StreamStamp, error)
+}
+
+// StreamStamp names a stream and the creation time a fresh STREAM.INFO read
+// reported. Two stamps match on the name and the same instant; a match proves
+// no identity.
+type StreamStamp struct {
+	Stream  string
+	Created time.Time
+}
+
+// Matches reports whether s is a sampled stamp that equals o.
+func (s StreamStamp) Matches(o StreamStamp) bool {
+	return s.Stream != "" && !s.Created.IsZero() && s.Stream == o.Stream && s.Created.Equal(o.Created)
+}
+
+// StreamStamp takes a fresh sample of the store's stream. A store that cannot
+// answer, a stream it does not find, or a sample with no name or creation time
+// is ErrUnavailable.
+func (l *Lease) StreamStamp(ctx context.Context) (StreamStamp, error) {
+	reader, ok := l.store.(StreamReader)
+	if !ok {
+		return StreamStamp{}, fmt.Errorf("kvsync: stream of %s: no stream reader: %w", l.key, ErrUnavailable)
+	}
+	stamp, err := reader.StreamCreated(ctx)
+	if err != nil {
+		return StreamStamp{}, fmt.Errorf("kvsync: stream of %s: %w: %w", l.key, ErrUnavailable, err)
+	}
+	if stamp.Stream == "" || stamp.Created.IsZero() {
+		return StreamStamp{}, fmt.Errorf("kvsync: stream of %s: no stream name or creation time: %w", l.key, ErrUnavailable)
+	}
+	return stamp, nil
+}
+
+// ConfirmHeld reports nil only while tok is this Lease's current acquisition,
+// locally valid, and the leader's newest write on the key is that acquisition's
+// last landed one. A store that cannot answer from its leader is ErrUnavailable.
+func (l *Lease) ConfirmHeld(ctx context.Context, tok Token) error {
+	return l.confirm(ctx, tok, nil)
+}
+
+// ConfirmHeldOn is ConfirmHeld with the leader sequence read between two fresh
+// samples of the stream that must match stamp, so a stream recreated since the
+// grant, with a changed creation time, is ErrLost.
+func (l *Lease) ConfirmHeldOn(ctx context.Context, tok Token, stamp StreamStamp) error {
+	if stamp.Stream == "" || stamp.Created.IsZero() {
+		return fmt.Errorf("kvsync: confirm %s: no stream stamp: %w", l.key, ErrUnavailable)
+	}
+	return l.confirm(ctx, tok, func() error {
+		now, err := l.StreamStamp(ctx)
+		if err != nil {
+			return err
+		}
+		if !stamp.Matches(now) {
+			return fmt.Errorf("kvsync: confirm %s: stream %s replaced since the grant: %w", l.key, stamp.Stream, ErrLost)
+		}
+		return nil
+	})
+}
+
+// confirm checks the acquisition locally, then at the leader, then locally
+// again after the last response. sample, when set, runs on each side of the
+// sequence read.
+func (l *Lease) confirm(ctx context.Context, tok Token, sample func() error) error {
+	a, rev, err := l.validAcquisition(tok)
+	if err != nil {
+		return err
+	}
+	reader, ok := l.store.(SequenceReader)
+	if !ok {
+		return fmt.Errorf("kvsync: confirm %s: no leader sequence: %w", l.key, ErrUnavailable)
+	}
+	if sample != nil {
+		if err := sample(); err != nil {
+			return err
+		}
+	}
+	seq, err := reader.LastSequence(ctx, l.key)
+	if err != nil {
+		return fmt.Errorf("kvsync: confirm %s: %w: %w", l.key, ErrUnavailable, err)
+	}
+	if seq != rev {
+		return fmt.Errorf("kvsync: confirm %s: leader is at %d, not %d: %w", l.key, seq, rev, ErrLost)
+	}
+	if sample != nil {
+		if err := sample(); err != nil {
+			return err
+		}
+	}
+	again, againRev, err := l.validAcquisition(tok)
+	if err != nil {
+		return err
+	}
+	if again != a || againRev != rev {
+		return fmt.Errorf("kvsync: confirm %s: acquisition moved during the check: %w", l.key, ErrLost)
+	}
+	return nil
+}
+
+// validAcquisition returns tok's acquisition and its last landed revision while
+// it is current and within two thirds of the ttl of that write's send.
+func (l *Lease) validAcquisition(tok Token) (*acquisition, uint64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.cur
+	if a == nil || tok.Holder != l.holder || tok.Generation != a.gen {
+		return nil, 0, fmt.Errorf("kvsync: confirm %s: not the current acquisition: %w", l.key, ErrLost)
+	}
+	if time.Since(a.landed) >= 2*l.ttl/3 {
+		return nil, 0, fmt.Errorf("kvsync: confirm %s: acquisition is past its validity: %w", l.key, ErrLost)
+	}
+	return a, a.rev, nil
+}

@@ -708,9 +708,9 @@ func (s *RouteTableServiceImpl) DescribeRouteTables(ctx context.Context, input *
 // inside, one of the VPC's CIDR blocks (the table's local routes). AWS allows
 // only an interface or instance there, which Spinifex does not route to.
 func checkRouteOutsideVPC(record *RouteTableRecord, destCidr string) error {
-	dest, parseErr := netip.ParsePrefix(destCidr)
-	if parseErr != nil {
-		return nil //nolint:nilerr // an unparseable destination is not a VPC-range conflict
+	dest, err := validDestination(destCidr)
+	if err != nil {
+		return err
 	}
 	for _, r := range record.Routes {
 		if r.GatewayId != "local" {
@@ -726,6 +726,17 @@ func checkRouteOutsideVPC(record *RouteTableRecord, destCidr string) error {
 		}
 	}
 	return nil
+}
+
+// validDestination parses a route destination, which must be an IPv4 CIDR. A
+// stored one that does not parse matches nothing in the network loader.
+func validDestination(destCidr string) (netip.Prefix, error) {
+	dest, err := netip.ParsePrefix(destCidr)
+	if err != nil || !dest.Addr().Is4() {
+		return netip.Prefix{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"Value (%s) for parameter destinationCidrBlock is invalid. This is not a valid CIDR block.", destCidr)
+	}
+	return dest, nil
 }
 
 func rtbNotFoundError(id string) error {
@@ -1005,6 +1016,9 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		}
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+	if _, err := validDestination(destCidr); err != nil {
+		return nil, err
 	}
 
 	err = s.mutateRouteTableCAS(ctx, accountID, rtbID, func(rec *RouteTableRecord) (bool, error) {

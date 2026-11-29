@@ -122,14 +122,14 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 		return IntentState{}, err
 	}
 	subnetAZs := map[string]string{}
-	if err := loadSubnets(ctx, js, localVPCs, intent.Subnets, subnetAZs, skips); err != nil {
+	if err := loadSubnets(ctx, js, localVPCs, vpcIDs, intent.Subnets, subnetAZs, skips); err != nil {
 		return IntentState{}, err
 	}
 	if err := loadSGs(ctx, js, localVPCs, intent.SGs, skips); err != nil {
 		return IntentState{}, err
 	}
 	portInstances := make(map[string]string)
-	if err := loadPorts(ctx, js, localVPCs, intent.Ports, portInstances, skips); err != nil {
+	if err := loadPorts(ctx, js, localVPCs, vpcIDs, intent.Ports, portInstances, skips); err != nil {
 		return IntentState{}, err
 	}
 	if err := loadIGWs(ctx, js, localVPCs, intent.IGWs, skips); err != nil {
@@ -343,7 +343,7 @@ func loadVPCs(ctx context.Context, js jetstream.JetStream, localAZ string, out m
 	return localVPCs, vpcIDs, nil
 }
 
-func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]topology.SubnetSpec, azs map[string]string, skips *skipLog) error {
+func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs map[string]struct{}, out map[string]topology.SubnetSpec, azs map[string]string, skips *skipLog) error {
 	kv, ok, err := openBucket(ctx, js, ec2vpc.KVBucketSubnets, skips)
 	if err != nil {
 		return err
@@ -378,6 +378,12 @@ func loadSubnets(ctx context.Context, js jetstream.JetStream, localVPCs map[stri
 			continue
 		}
 		if foreign(localVPCs, rec.VpcId) {
+			// DeleteVpc refuses while subnets remain, so a subnet naming a VPC with
+			// no record is lost state.
+			if _, known := vpcIDs[rec.VpcId]; !known {
+				slog.Debug("reconcile/intent: record names a VPC with no record", "key", key)
+				skips.add(key)
+			}
 			continue
 		}
 		// An unusable record would read as another VPC's; it makes intent
@@ -452,7 +458,7 @@ func loadSGs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]s
 	return nil
 }
 
-func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, out map[string]topology.PortSpec, instances map[string]string, skips *skipLog) error {
+func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs map[string]struct{}, out map[string]topology.PortSpec, instances map[string]string, skips *skipLog) error {
 	kv, ok, err := openBucket(ctx, js, ec2vpc.KVBucketENIs, skips)
 	if err != nil {
 		return err
@@ -487,6 +493,12 @@ func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs map[string
 			continue
 		}
 		if foreign(localVPCs, rec.VpcId) {
+			// An attached ENI cannot outlive its subnet, so one naming a VPC with no
+			// record is lost state; an unattached one can, after a normal teardown.
+			if _, known := vpcIDs[rec.VpcId]; !known && rec.InstanceId != "" {
+				slog.Debug("reconcile/intent: record names a VPC with no record", "key", key)
+				skips.add(key)
+			}
 			continue
 		}
 		// An unusable record would read as another VPC's; it makes intent

@@ -215,9 +215,10 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
-	// A malformed override is refused from the request alone, before any lookup.
+	// A malformed override, an empty one included, is refused from the request
+	// alone, before any lookup.
 	var overrideIP string
-	if input.PrivateIpAddress != nil && *input.PrivateIpAddress != "" {
+	if input.PrivateIpAddress != nil {
 		addr, err := netip.ParseAddr(*input.PrivateIpAddress)
 		if err != nil || !addr.Is4() {
 			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Invalid value '%s' for PrivateIpAddress", *input.PrivateIpAddress)
@@ -268,8 +269,11 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
-	if overrideIP != "" {
-		privateIP = overrideIP
+	// An ENI holds one private address; an override naming any other would
+	// publish a NAT rule for an address no guest answers on.
+	if overrideIP != "" && overrideIP != privateIP {
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"The private IP address %s is not assigned to network interface %s", overrideIP, eniID)
 	}
 
 	associationID := awsidentifiers.GenerateResourceID("eipassoc")

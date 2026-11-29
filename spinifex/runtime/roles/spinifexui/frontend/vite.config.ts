@@ -7,7 +7,9 @@ import { tanstackRouter } from "@tanstack/router-plugin/vite"
 import basicSsl from "@vitejs/plugin-basic-ssl"
 import react from "@vitejs/plugin-react"
 import { cn as cnTables } from "cn/vite"
-import { createLogger, defineConfig } from "vite"
+import { createLogger, defineConfig, type Plugin } from "vite"
+
+import { buildOutDir, migrationFlagOn, recordBuild } from "./build-flags"
 
 // React Compiler emits a Todo diagnostic per function it cannot compile. Those
 // are its own unimplemented syntax, not defects here, and they bury the build
@@ -45,59 +47,79 @@ const consoleProxy = {
   ...(clusterCa !== undefined && { ca: clusterCa }),
 }
 
-export default defineConfig(({ mode }) => ({
-  customLogger: logger,
-  envDir: "../",
-  server: {
-    proxy: { "^/(?:api|proxy|branding)/": consoleProxy },
-  },
-  build: {
-    target: "es2023",
-    chunkSizeWarningLimit: 1500,
-  },
-  plugins: [
-    basicSsl(),
-    tanstackRouter({
-      target: "react",
-      autoCodeSplitting: true,
-      routeFileIgnorePattern: "\\.test\\.(ts|tsx)$",
-    }),
-    react({ compiler: mode !== "test" }),
-    tailwindcss(),
-    // Compiles merge tables for only the classes we use, into src/lib.
-    cnTables({
-      content: ["src/**/*.{ts,tsx}"],
-      out: "src/lib/cn-tables.gen.ts",
-    }),
-  ],
-  resolve: {
-    alias: {
-      "@": fileURLToPath(new URL("src", import.meta.url)),
-      // class-variance-authority imports clsx; cn exports a drop-in clsx.
-      clsx: "cn",
+const envDir = "../"
+
+// Records which flag value built dist/, for the cluster build's rebuild check.
+function buildFlagsStamp(flagOn: boolean, outDir: string): Plugin {
+  return {
+    name: "spinifex-build-flags",
+    apply: "build",
+    closeBundle() {
+      recordBuild(fileURLToPath(new URL(".", import.meta.url)), outDir, flagOn)
     },
-  },
-  test: {
-    globals: true,
-    environment: "happy-dom",
-    setupFiles: "./src/test/setup.ts",
-    clearMocks: true,
-    pool: "threads",
-    coverage: {
-      include: ["src/**/*.{ts,tsx}"],
-      exclude: [
-        "src/components/ui/**",
-        "src/layouts/**",
-        "src/routes/*.{ts,tsx}",
-        "src/routes/**/!(-components)/*.{ts,tsx}",
-        "src/test/**",
-        "src/**/*.test.*",
-        "src/main.tsx",
-        "src/routeTree.gen.ts",
-      ],
-      thresholds: {
-        lines: 70,
+  }
+}
+
+export default defineConfig(({ mode }) => {
+  const flagOn = migrationFlagOn(mode, envDir)
+  const outDir = buildOutDir(flagOn, process.env)
+
+  return {
+    customLogger: logger,
+    envDir,
+    server: {
+      proxy: { "^/(?:api|proxy|branding)/": consoleProxy },
+    },
+    build: {
+      target: "es2023",
+      chunkSizeWarningLimit: 1500,
+      outDir,
+    },
+    plugins: [
+      basicSsl(),
+      buildFlagsStamp(flagOn, outDir),
+      tanstackRouter({
+        target: "react",
+        autoCodeSplitting: true,
+        routeFileIgnorePattern: "\\.test\\.(ts|tsx)$",
+      }),
+      react({ compiler: mode !== "test" }),
+      tailwindcss(),
+      // Compiles merge tables for only the classes we use, into src/lib.
+      cnTables({
+        content: ["src/**/*.{ts,tsx}"],
+        out: "src/lib/cn-tables.gen.ts",
+      }),
+    ],
+    resolve: {
+      alias: {
+        "@": fileURLToPath(new URL("src", import.meta.url)),
+        // class-variance-authority imports clsx; cn exports a drop-in clsx.
+        clsx: "cn",
       },
     },
-  },
-}))
+    test: {
+      globals: true,
+      environment: "happy-dom",
+      setupFiles: "./src/test/setup.ts",
+      clearMocks: true,
+      pool: "threads",
+      coverage: {
+        include: ["src/**/*.{ts,tsx}"],
+        exclude: [
+          "src/components/ui/**",
+          "src/layouts/**",
+          "src/routes/*.{ts,tsx}",
+          "src/routes/**/!(-components)/*.{ts,tsx}",
+          "src/test/**",
+          "src/**/*.test.*",
+          "src/main.tsx",
+          "src/routeTree.gen.ts",
+        ],
+        thresholds: {
+          lines: 70,
+        },
+      },
+    },
+  }
+})

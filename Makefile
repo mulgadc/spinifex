@@ -53,7 +53,17 @@ else
   _RUNSH = echo "-- $$t"; sh "$$t" || exit 1
 endif
 
-build: go_build build-installer build-lb-agent generate-aws-model-coverage
+UI_PREVIEW_MARKER := spinifex/runtime/roles/spinifexui/frontend/dist/PREVIEW-BUILD
+
+build: check-ui-preview go_build build-installer build-lb-agent generate-aws-model-coverage
+
+# A flag-on UI build in dist/ must not reach a plain build of spx.
+check-ui-preview:
+	@if [ -f "$(UI_PREVIEW_MARKER)" ] && [ "$(SPINIFEXUI_ALLOW_PREVIEW)" != "true" ]; then \
+		echo "ERROR: $(UI_PREVIEW_MARKER) is present: dist/ holds a preview UI build."; \
+		echo "Run 'pnpm build' in the frontend directory without VITE_FEATURE_AWS_MIGRATION first."; \
+		exit 1; \
+	fi
 
 # Build spinifex-ui frontend (requires pnpm)
 build-ui:
@@ -653,7 +663,7 @@ distro-arm64:
 distro-clean:
 	rm -rf dist/
 
-.PHONY: test-package-check build build-lambda-testlink build-lambda-testlink-image build-ui test-ui-e2e ui-e2e-container ui-baselines build-installer build-lb-agent build-ecs-agent build-system-image build-eks-node-image import-eks-node-image publish-eks-node-image build-ecs-node-image import-ecs-node-image build-rds-postgres-image import-rds-postgres-image build-rds-mariadb-image import-rds-mariadb-image build-microvm-image build-sqs-worker-microvm-image build-lambda-runtime-microvm-image install-microvm install-sqs-worker-microvm deploy deploy-verify go_build preflight test test-cover test-cover-pkgs list-test-pkgs test-race test-race-pkgs diff-coverage bench fuzz test-actions test-images test-build-scripts test-harness test-integration test-gated generate-aws-model-coverage aws-model-coverage diagrams diagrams-check test-segscan-oracle \
+.PHONY: test-package-check check-ui-preview build build-lambda-testlink build-lambda-testlink-image build-ui test-ui-e2e ui-e2e-container ui-baselines build-installer build-lb-agent build-ecs-agent build-system-image build-eks-node-image import-eks-node-image publish-eks-node-image build-ecs-node-image import-ecs-node-image build-rds-postgres-image import-rds-postgres-image build-rds-mariadb-image import-rds-mariadb-image build-microvm-image build-sqs-worker-microvm-image build-lambda-runtime-microvm-image install-microvm install-sqs-worker-microvm deploy deploy-verify go_build preflight test test-cover test-cover-pkgs list-test-pkgs test-race test-race-pkgs diff-coverage bench fuzz test-actions test-images test-build-scripts test-harness test-integration test-gated generate-aws-model-coverage aws-model-coverage diagrams diagrams-check test-segscan-oracle \
 	deploy reinstall clean \
 	install-system install-go install-aws quickinstall \
 	lint fix govulncheck nilaway \

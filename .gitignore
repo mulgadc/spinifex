@@ -43,6 +43,7 @@ Thumbs.db
 
 # Environment
 .env
+.env*.local
 .venv/
 .cache/
 

@@ -1037,6 +1037,11 @@ func validateEBSOCI(cc *ClusterConfig) error {
 }
 
 func validateClusterConfig(cc *ClusterConfig) error {
+	// An explicit empty value is a mistake, not the default: refuse it so a
+	// half-edited config never silently enables offloads.
+	if viper.IsSet("network.guest_offloads") && viper.GetString("network.guest_offloads") == "" {
+		return fmt.Errorf("config: [network] guest_offloads is empty; set it to %q or %q, or remove the key", GuestOffloadsOn, GuestOffloadsOff)
+	}
 	if v := cc.Network.GuestOffloads; v != "" && v != GuestOffloadsOn && v != GuestOffloadsOff {
 		return fmt.Errorf("config: [network] guest_offloads must be %q or %q, got %q", GuestOffloadsOn, GuestOffloadsOff, v)
 	}

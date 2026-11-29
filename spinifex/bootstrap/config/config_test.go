@@ -540,7 +540,11 @@ external_interface = "enp0s3"
 	assert.Equal(t, GuestOffloadsOff, cfg.Network.GuestOffloads)
 	assert.Equal(t, GuestOffloadsOff, cfg.Network.ResolvedGuestOffloads())
 
-	// Anything else is refused at load.
+	// Anything else is refused at load — including an explicit empty value,
+	// which must never silently resolve to the default.
+	_, err = LoadConfig(writeConfig("empty", `guest_offloads = ""`))
+	require.ErrorContains(t, err, "guest_offloads")
+
 	_, err = LoadConfig(writeConfig("bogus", `guest_offloads = "sometimes"`))
 	require.ErrorContains(t, err, "guest_offloads")
 }

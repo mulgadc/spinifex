@@ -96,11 +96,19 @@ func nlbStamp(scope, allocation string, revision uint64, tok kvsync.Token, strea
 
 // routerStamp is the parsed stamp of a service router.
 type routerStamp struct {
-	scope, allocation string
-	revision          uint64
-	generation        uint64
-	stream            kvsync.StreamStamp
-	withdrawn         bool
+	scope, allocation, holder, state string
+	revision, generation             uint64
+	stream                           kvsync.StreamStamp
+}
+
+// seed reports an unwritten router: no owner revision and no grant holder.
+func (s routerStamp) seed() bool {
+	return s.revision == 0 && s.generation == 0 && s.holder == ""
+}
+
+// realized reports a router stamped by a write.
+func (s routerStamp) realized() bool {
+	return s.revision > 0 && s.generation > 0 && s.holder != ""
 }
 
 func parseRouterStamp(ids map[string]string) (routerStamp, error) {
@@ -112,7 +120,7 @@ func parseRouterStamp(ids map[string]string) (routerStamp, error) {
 			return s, fmt.Errorf("router stamp has no %s", k)
 		}
 	}
-	s.scope, s.allocation = ids[nlbKeyScope], ids[nlbKeyAllocation]
+	s.scope, s.allocation, s.holder, s.state = ids[nlbKeyScope], ids[nlbKeyAllocation], ids[nlbKeyGrantHolder], ids[nlbKeyState]
 	if s.revision, err = strconv.ParseUint(ids[nlbKeyOwnerRevision], 10, 64); err != nil {
 		return s, fmt.Errorf("router stamp owner revision: %w", err)
 	}
@@ -123,7 +131,6 @@ func parseRouterStamp(ids map[string]string) (routerStamp, error) {
 	if s.stream.Created, err = time.Parse(time.RFC3339Nano, ids[nlbKeyStreamCreated]); err != nil {
 		return s, fmt.Errorf("router stamp stream creation: %w", err)
 	}
-	s.withdrawn = ids[nlbKeyState] == nlbStateWithdrawn
 	return s, nil
 }
 
@@ -175,23 +182,35 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: %w", ErrNLBEvidence, err)
-	case prior.withdrawn:
+	case prior.state == nlbStateWithdrawn:
 		return fmt.Errorf("%w: service router is withdrawn", ErrNLBEvidence)
+	case prior.state != "":
+		return fmt.Errorf("%w: service router state %q is not known", ErrNLBEvidence, prior.state)
 	case prior.scope != scope || prior.allocation != c.AllocationToken:
 		return fmt.Errorf("%w: service router belongs to another mapping or allocation", ErrNLBEvidence)
-	case prior.stream.Stream != grant.Stream.Stream || !prior.stream.Created.Equal(grant.Stream.Created):
+	case !grant.Stream.Matches(prior.stream):
 		return fmt.Errorf("%w: service router records another sync stream", ErrNLBEvidence)
-	case c.OwnerRevision < prior.revision:
-		return fmt.Errorf("%w: owner revision %d is older than %d", ErrNLBOlder, c.OwnerRevision, prior.revision)
 	case len(owned) > 1:
 		return fmt.Errorf("%w: %d load balancers carry the mapping scope", ErrNLBEvidence, len(owned))
 	}
 
+	// A seed has no effect; a realized stamp has exactly its attached effect.
 	var current *ovn.NLBLoadBalancer
-	if len(owned) == 1 {
+	switch {
+	case prior.seed():
+		if len(owned) != 0 || len(router.LoadBalancer) != 0 {
+			return fmt.Errorf("%w: unwritten service router already holds a load balancer", ErrNLBEvidence)
+		}
+	case prior.realized():
+		if len(owned) != 1 {
+			return fmt.Errorf("%w: written service router has no owned load balancer", ErrNLBEvidence)
+		}
 		lb := owned[0]
 		if !slices.Equal(router.LoadBalancer, []string{lb.UUID}) {
 			return fmt.Errorf("%w: service router does not hold exactly the owned load balancer", ErrNLBEvidence)
+		}
+		if c.OwnerRevision < prior.revision {
+			return fmt.Errorf("%w: owner revision %d is older than %d", ErrNLBOlder, c.OwnerRevision, prior.revision)
 		}
 		if c.OwnerRevision == prior.revision && lb.ExternalIDs[nlbKeyDigest] != c.Digest {
 			return fmt.Errorf("%w: owner revision %d has another digest", ErrNLBEvidence, c.OwnerRevision)
@@ -200,8 +219,8 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 			return nil
 		}
 		current = &lb
-	} else if len(router.LoadBalancer) != 0 {
-		return fmt.Errorf("%w: service router already holds a load balancer", ErrNLBEvidence)
+	default:
+		return fmt.Errorf("%w: service router stamp is partial", ErrNLBEvidence)
 	}
 	if grant.Token.Generation <= prior.generation {
 		return fmt.Errorf("%w: grant %d is not newer than %d", ErrNLBOlder, grant.Token.Generation, prior.generation)

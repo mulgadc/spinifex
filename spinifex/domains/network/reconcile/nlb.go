@@ -132,8 +132,8 @@ func (r *reconciler) reconcileElected(ctx context.Context, intent IntentState, a
 }
 
 // applyNLB copies two samples of the candidate, compares them and confirms the
-// pass acquisition at the lease leader before it gives the checked copy. A
-// difference or an unconfirmed acquisition records nothing.
+// pass acquisition before each consumer gets its own checked copy. A difference
+// or an unconfirmed acquisition records nothing.
 func (r *reconciler) applyNLB(ctx context.Context, auth *passAuthority, res *passResult) {
 	if r.nlb == nil || auth == nil {
 		return
@@ -166,7 +166,7 @@ func (r *reconciler) applyNLB(ctx context.Context, auth *passAuthority, res *pas
 		return
 	}
 	if r.nlb.Observer != nil {
-		r.nlb.Observer.ObserveNLB(ctx, checked)
+		r.nlb.Observer.ObserveNLB(ctx, checked.clone())
 	}
 	if r.nlb.Writer == nil {
 		return

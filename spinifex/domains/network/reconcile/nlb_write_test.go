@@ -214,6 +214,29 @@ func TestNLBStage_ObserverAndWriterBothRun(t *testing.T) {
 	assert.Equal(t, []NLBCandidate{*nlbCandidate(3)}, w.got)
 }
 
+// editingObserver changes the slices of each candidate it receives.
+type editingObserver struct{}
+
+func (editingObserver) ObserveNLB(_ context.Context, c NLBCandidate) {
+	c.Targets[0].Port = 9999
+	c.SecurityGroups[0] = "sg-edited"
+}
+
+func TestNLBStage_ObserverEditCannotChangeTheWrite(t *testing.T) {
+	t.Parallel()
+	_, js := nlbJetStream(t)
+	warmSync(t, js)
+	w := &recordingWriter{}
+	r, _ := newTestReconciler(t)
+	r.nlb = &NLBStage{Source: steady(nlbCandidate(3), nil), Observer: editingObserver{}, Writer: w}
+
+	_, err := runDriftCycle(t.Context(), r, vpcdLease(js, "node-1"), js, "us-east-1a")
+	require.NoError(t, err)
+	require.Len(t, w.got, 1)
+	assert.Equal(t, *nlbCandidate(3), w.got[0], "the writer gets the checked candidate")
+	require.NoError(t, w.results[0], "the recheck compares the checked candidate")
+}
+
 // The guarded writer prepares from its reads and refuses evidence it cannot
 // order after, before it rechecks or submits anything.
 func TestGuardedNLBWriter_Decisions(t *testing.T) {
@@ -291,6 +314,20 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 			return rx
 		}(), c, grant, ErrNLBEvidence, false},
 		{"grant not newer than the stamp", written(40, effect(c.Digest, "10.81.1.99")), c, grant, ErrNLBOlder, false},
+		{"realized stamp with its load balancer and attachment missing", func() *fakeReceiver {
+			rx := written(30, effect(c.Digest, testBackend))
+			rx.routers[0].LoadBalancer, rx.lbs = nil, nil
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"effect attached to a seeded router", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.routers[0].LoadBalancer = []string{"lb-1"}
+			rx.lbs = []ovn.NLBLoadBalancer{effect(c.Digest, "10.81.1.99")}
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"seed stamp with a grant holder", editStamp(seededReceiver(c, testStream), func(m map[string]string) { m[nlbKeyGrantHolder] = "node-1" }), c, grant, ErrNLBEvidence, false},
+		{"owner revision without a grant", editStamp(seededReceiver(c, testStream), func(m map[string]string) { m[nlbKeyOwnerRevision] = "3" }), c, grant, ErrNLBEvidence, false},
+		{"unrecognized router state", editStamp(seededReceiver(c, testStream), func(m map[string]string) { m[nlbKeyState] = "draining" }), c, grant, ErrNLBEvidence, false},
 		{"target without a backend address", seededReceiver(c, testStream), func() NLBCandidate {
 			o := c.clone()
 			o.Targets = append(o.Targets, NLBTarget{InstanceID: "i-00000000000000009", Port: 8080})

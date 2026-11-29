@@ -1017,10 +1017,10 @@ func TestPendingSnapshotReaper_RepeatHandleAndReference(t *testing.T) {
 			wantState: ebsmetadata.SnapshotStateCompleted, wantRefs: []string{id}},
 		{name: "a gone volume document sends no handle, and the provider holds the volume", setup: deleteVolumeDoc,
 			wantCalls: 1, wantState: ebsmetadata.SnapshotStateCompleted, wantRefs: []string{id}},
-		{name: "a gone volume document sends no handle, and the provider answers not_found", setup: func(f *pendingFixture) {
+		{name: "a volume gone from the document store and the provider is not asked again, and gains no reference", setup: func(f *pendingFixture) {
 			deleteVolumeDoc(f)
 			require.NoError(f.t, f.mem.DeleteVolume(f.t.Context(), ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: pendingVolumeID}))
-		}, wantCalls: 1, wantState: snapshotStateError, wantRefs: []string{id}},
+		}, wantState: snapshotStateError},
 		{name: "an unreadable volume document is retried", setup: func(f *pendingFixture) { f.store.failVolumeGet = true },
 			wantState: snapshotStatePending},
 		{name: "a reference that cannot be restored leaves the document pending", setup: func(f *pendingFixture) { providerSnapshot(f, id) },

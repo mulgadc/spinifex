@@ -1,0 +1,75 @@
+package s3gates
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestOrder(t *testing.T) {
+	gates := []Gate{{Addr: "10.10.8.4", Port: 8443}, {Addr: "10.10.8.5", Port: 8443}}
+	cases := []struct {
+		name  string
+		peers []Peer
+		self  []string
+		want  []string
+	}{
+		{
+			name:  "peer stanzas name only the advertise address: LAN tier only",
+			peers: []Peer{{Host: "192.168.1.14"}, {Host: "192.168.1.15"}},
+			want:  []string{"https://10.10.8.4:8443", "https://10.10.8.5:8443"},
+		},
+		{
+			name: "split LAN and WAN: LAN first, then the WAN of each mapped peer",
+			peers: []Peer{
+				{Host: "10.10.8.5", Advertise: "192.168.1.15"},
+				{Host: "10.10.8.4", Advertise: "192.168.1.14"},
+			},
+			want: []string{"https://10.10.8.4:8443", "https://10.10.8.5:8443", "https://192.168.1.14:8443", "https://192.168.1.15:8443"},
+		},
+		{
+			name:  "a NATS-only peer maps to no gate and is not listed",
+			peers: []Peer{{Host: "10.10.8.9", Advertise: "192.168.1.19"}, {Host: "10.10.8.4", Advertise: "192.168.1.14"}},
+			want:  []string{"https://10.10.8.4:8443", "https://10.10.8.5:8443", "https://192.168.1.14:8443"},
+		},
+		{
+			name:  "single-homed peers: nothing to add after the LAN tier",
+			peers: []Peer{{Host: "10.10.8.4"}, {Host: "10.10.8.5", Advertise: "10.10.8.5"}},
+			want:  []string{"https://10.10.8.4:8443", "https://10.10.8.5:8443"},
+		},
+		{
+			name: "this node's own addresses are never listed",
+			self: []string{"10.10.8.5"},
+			want: []string{"https://10.10.8.4:8443"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, Order(gates, c.peers, c.self))
+		})
+	}
+}
+
+func TestWriteRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gates.json")
+
+	got, err := Read(path)
+	require.NoError(t, err, "a missing list is an empty list")
+	require.Empty(t, got)
+
+	want := []string{"https://10.10.8.4:8443", "https://[fd00::5]:8443"}
+	require.NoError(t, Write(path, want))
+	got, err = Read(path)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(fileMode), info.Mode().Perm())
+
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
+	_, err = Read(path)
+	require.Error(t, err)
+}

@@ -5,6 +5,7 @@
 package viperblock
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
+	"github.com/mulgadc/spinifex/spinifex/foundation/s3gates"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
@@ -182,6 +184,10 @@ type Config struct {
 	// EncryptionKeyFile is the path to the shared AES-256 master key for at-rest
 	// encryption. Empty → cleartext mode (legacy).
 	EncryptionKeyFile string
+
+	// S3GateListPath is the peer gate list the daemon renders. Empty means
+	// s3gates.DefaultPath.
+	S3GateListPath string
 
 	masterKey *masterkey.Key
 
@@ -386,14 +392,27 @@ func applyConfigUpdate(ctx context.Context, vb *viperblock.VB, volumeConfig json
 func (cfg *Config) volumeS3Config(volumeName string) s3.S3Config {
 	cfg.s3HTTPClientOnce.Do(func() { cfg.s3HTTPClient = s3.NewHTTPClient() })
 	return s3.S3Config{
-		VolumeName: volumeName,
-		Bucket:     cfg.Bucket,
-		Region:     cfg.Region,
-		AccessKey:  cfg.AccessKey,
-		SecretKey:  cfg.SecretKey,
-		Host:       netaddr.DialTarget(cfg.S3Host),
-		HTTPClient: cfg.s3HTTPClient,
+		VolumeName:    volumeName,
+		Bucket:        cfg.Bucket,
+		Region:        cfg.Region,
+		AccessKey:     cfg.AccessKey,
+		SecretKey:     cfg.SecretKey,
+		Host:          netaddr.DialTarget(cfg.S3Host),
+		FallbackHosts: cfg.s3FallbackHosts(),
+		HTTPClient:    cfg.s3HTTPClient,
 	}
+}
+
+// s3FallbackHosts reads the peer gates this node fails over to. It is read
+// at each use so a list the daemon rewrites applies to the next mount.
+func (cfg *Config) s3FallbackHosts() []string {
+	path := cmp.Or(cfg.S3GateListPath, s3gates.DefaultPath)
+	gates, err := s3gates.Read(path)
+	if err != nil {
+		slog.Warn("S3 gate list unreadable; volumes use the local gate only", "path", path, "err", err)
+		return nil
+	}
+	return gates
 }
 
 // volumeVBConfig builds the engine and backend config for one volume. Shared

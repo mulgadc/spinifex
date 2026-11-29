@@ -1763,3 +1763,165 @@ func TestLoadIntentFromKV_ARecordNamingAnotherResourceIsPartial(t *testing.T) {
 		})
 	}
 }
+
+// A subnet, or an ENI attached to an instance, whose VPC has no record is lost
+// state: the API refuses DeleteVpc while subnets remain, and an attached ENI
+// cannot outlive its subnet. An unattached ENI can, after a normal teardown.
+func TestLoadIntentFromKV_AnOwnerWithNoVPCRecord(t *testing.T) {
+	t.Parallel()
+	attached := eniRecord("eni-z", "subnet-a", "vpc-gone", "10.0.1.20", "02:00:00:00:00:1a", "sg-a", "")
+	unattached := attached
+	unattached.InstanceId, unattached.Status = "", "available"
+	cases := []struct {
+		name, bucket, key string
+		rec               any
+		partial           bool
+	}{
+		{"subnet", ec2vpc.KVBucketSubnets, "acct.subnet-z", ec2vpc.SubnetRecord{SubnetId: "subnet-z", VpcId: "vpc-gone", CidrBlock: "10.9.1.0/24"}, true},
+		{"attached eni", ec2vpc.KVBucketENIs, "acct.eni-z", attached, true},
+		{"unattached eni", ec2vpc.KVBucketENIs, "acct.eni-z", unattached, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			js := startKV(t)
+			twoVPCFixture(t).seed(t, js)
+			putRaw(t, js, tc.bucket, tc.key, mustJSON(t, tc.rec))
+			_, err := partialLoad(t, js)
+			if got := err != nil; got != tc.partial {
+				t.Errorf("intent incomplete = %v, want %v (%v)", got, tc.partial, err)
+			}
+		})
+	}
+}
+
+// An attached ENI whose VPC reference no longer names a VPC must not let the
+// sweep take its live port.
+func TestS7_DriftPassKeepsAnAttachedGuestPortWhenItsVPCHasNoRecord(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	twoVPCFixture(t).seed(t, js)
+	r, m := newTestReconciler(t)
+	r.reloadIntent = kvLoader(js)
+	r.localPorts = noLocalTaps
+	convergeFromKV(t, r, js)
+
+	putRaw(t, js, ec2vpc.KVBucketENIs, "acct.eni-a",
+		mustJSON(t, eniRecord("eni-a", "subnet-a", "vpc-gone", "10.0.1.10", "02:00:00:00:00:0a", "sg-a", "")))
+	intent, err := LoadIntentFromKV(t.Context(), js, "us-east-1a")
+	if err != nil {
+		t.Fatalf("LoadIntentFromKV: %v", err)
+	}
+	err = r.Reconcile(t.Context(), intent)
+
+	if !hasPort(m, "eni-a") {
+		t.Errorf("drift pass deleted port-eni-a, whose record names a VPC with no record")
+	}
+	if !errors.Is(err, ErrPassIncomplete) {
+		t.Errorf("Reconcile = %v, want ErrPassIncomplete", err)
+	}
+}
+
+// A link wholly in another AZ is that AZ's to repair: a bad link field in it
+// must not stop this AZ, and its ID stays live so no sweep here removes it.
+func TestLoadIntentFromKV_AMalformedLinkWhollyInAnotherAZDoesNotStopThisAZ(t *testing.T) {
+	t.Parallel()
+	foreignVPCs := func(f kvFixture) {
+		f.set(ec2vpc.KVBucketVPCs, "acct.vpc-f1", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-f1", CidrBlock: "10.8.0.0/16", AZ: "us-east-1b"}))
+		f.set(ec2vpc.KVBucketVPCs, "acct.vpc-f2", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-f2", CidrBlock: "10.9.0.0/16", AZ: "us-east-1b"}))
+	}
+	t.Run("peering", func(t *testing.T) {
+		t.Parallel()
+		js := startKV(t)
+		f := twoVPCFixture(t)
+		foreignVPCs(f)
+		f.set(ec2projection.PeeringBucket, "pcx.pcx-f", mustJSON(t, peeringRec("pcx-f", ec2vpcpeering.StateActive, "vpc-f1", "bad", "vpc-f2", "10.9.0.0/16")))
+		f.seed(t, js)
+		intent, err := partialLoad(t, js)
+		if err != nil {
+			t.Fatalf("a malformed peering link in another AZ stopped this AZ: %v", err)
+		}
+		if _, ok := intent.PeeringLive["pcx-f"]; !ok {
+			t.Errorf("the foreign connection left the live set, so a sweep here could remove it")
+		}
+	})
+	t.Run("transit gateway attachment", func(t *testing.T) {
+		t.Parallel()
+		js := startKV(t)
+		f := twoVPCFixture(t)
+		foreignVPCs(f)
+		f.set(ec2projection.TransitGatewayAttachmentBucket, "000000000001.tgw-attach-f",
+			[]byte(`{"id":"tgw-attach-f","account_id":"000000000001","transit_gateway_id":"tgw-0123","vpc_id":"vpc-f1","state":"available","link_prefix":"bad","subnet_ids":["subnet-f"]}`))
+		f.seed(t, js)
+		intent, err := partialLoad(t, js)
+		if err != nil {
+			t.Fatalf("a malformed attachment link in another AZ stopped this AZ: %v", err)
+		}
+		if _, ok := intent.TGWLive["tgw-attach-f"]; !ok {
+			t.Errorf("the foreign attachment left the live set, so a sweep here could remove it")
+		}
+	})
+	t.Run("local peering still checked", func(t *testing.T) {
+		t.Parallel()
+		js := startKV(t)
+		f := twoVPCFixture(t)
+		f.set(ec2projection.PeeringBucket, "pcx.pcx-l", mustJSON(t, peeringRec("pcx-l", ec2vpcpeering.StateActive, "vpc-a", "bad", "vpc-b", "10.1.0.0/16")))
+		f.seed(t, js)
+		if _, err := partialLoad(t, js); err == nil {
+			t.Errorf("a malformed local peering link read as complete intent")
+		}
+	})
+}
+
+// A lifecycle state no writer stores is unusable: read as it is, an IGW reads
+// as detached and a connection as unlinked, and their routes are removed.
+func TestLoadIntentFromKV_AnUnknownLifecycleStateIsPartial(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, bucket, key string
+		raw               []byte
+	}{
+		{"igw", ec2igw.KVBucketIGW, "acct.igw-a", mustJSON(t, ec2igw.IGWRecord{InternetGatewayId: "igw-a", VpcId: "vpc-a", State: "attaching-ish"})},
+		{"peering", ec2projection.PeeringBucket, "pcx.pcx-a", mustJSON(t, peeringRec("pcx-a", "half-open", "vpc-a", "10.0.0.0/16", "vpc-b", "10.1.0.0/16"))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			js := startKV(t)
+			twoVPCFixture(t).seed(t, js)
+			putRaw(t, js, tc.bucket, tc.key, tc.raw)
+			if _, err := partialLoad(t, js); err == nil {
+				t.Errorf("a %s record with an unknown state read as complete intent", tc.name)
+			}
+		})
+	}
+}
+
+// An IGW whose state no writer stores must not let host ingress remove its route.
+func TestS7_HostIngressKeepsTheRouteOfAnIGWWithAnUnknownState(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	f := kvFixture{}
+	f.set(ec2vpc.KVBucketVPCs, "acct.vpc-a", mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-a", CidrBlock: "10.0.0.0/16"}))
+	f.set(ec2igw.KVBucketIGW, "acct.igw-a", mustJSON(t, ec2igw.IGWRecord{InternetGatewayId: "igw-a", VpcId: "vpc-a", State: "available"}))
+	f.seed(t, js)
+	m := mock.New()
+	seedGatewayLRP(t, m, "vpc-a", "100.127.0.10")
+	routes := &hostRouteTable{routes: map[string]string{}}
+	h := &HostIngress{OVN: m, Routes: routes, LoadIntent: kvLoader(js)}
+	if _, err := h.Pass(t.Context()); err != nil {
+		t.Fatalf("converging pass: %v", err)
+	}
+	before, _ := routes.List(t.Context())
+	if len(before) == 0 {
+		t.Fatalf("the converging pass installed no route to protect")
+	}
+
+	putRaw(t, js, ec2igw.KVBucketIGW, "acct.igw-a",
+		mustJSON(t, ec2igw.IGWRecord{InternetGatewayId: "igw-a", VpcId: "vpc-a", State: "attaching-ish"}))
+	_, _ = h.Pass(t.Context())
+
+	if after, _ := routes.List(t.Context()); !maps.Equal(after, before) {
+		t.Errorf("host ingress routes changed after the IGW state became unknown: before %v, after %v", before, after)
+	}
+}

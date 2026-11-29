@@ -800,11 +800,9 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 			Origin:               "CreateRoute",
 		}
 
-		// Publish vpc.add-igw-route events for each subnet associated with this
-		// route table so the network subscriber installs per-subnet egress policies.
-		publish = func(rec *RouteTableRecord) {
-			s.publishIGWRouteEvents(ctx, accountID, networkv1.IGWRouteAddSubject, rec, igwRecord.VpcId, igwID, destCidr)
-		}
+		// Reconcile installs each subnet's reroute and lifts its drop gate from
+		// the stored table, so the request does no per-subnet work.
+		publish = func(*RouteTableRecord) {}
 
 	case input.NatGatewayId != nil && *input.NatGatewayId != "":
 		natgwID := *input.NatGatewayId
@@ -892,7 +890,7 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 
 	// Re-evaluate per-subnet gate decision now that the new route is in KV.
 	// publishSubnetEgressGateDecisionForRT skips when natsConn is nil.
-	if destCidr == "0.0.0.0/0" {
+	if destCidr == "0.0.0.0/0" && route.NatGatewayId != "" {
 		s.publishSubnetEgressGateDecisionForRT(ctx, accountID, record, destCidr)
 	}
 

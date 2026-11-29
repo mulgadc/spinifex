@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/tests/e2e/harness"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
@@ -30,12 +32,20 @@ const incompleteIntentLog = "reconcile: intent is incomplete"
 // on a short backoff, so passes arrive well inside it.
 const partialIntentPassBudget = 4 * time.Minute
 
+// poisonBytes is the value written over the ENI record; it does not decode.
+var poisonBytes = []byte("{not json")
+
 // runNetworkPartialIntentKeepsGuest damages one attached ENI record and shows
-// the guest keeps private and public reachability while vpcd passes run on a
-// node that does not host it, then restores the exact bytes and shows that the
-// orphan sweep resumes. No record is deleted; the instance ends through the API.
+// the guest keeps private and public reachability, and a stamped orphan port
+// survives, while vpcd passes stop on the damage, including one on a node that
+// does not host the guest. It then restores the exact bytes and shows the sweep
+// removes the orphan. No record is deleted; the instances end through the API.
 func runNetworkPartialIntentKeepsGuest(t *testing.T, fix *Fixture) {
-	pair := launchCrossNodePair(t, fix, "partial-intent")
+	if os.Getenv("SPINIFEX_E2E_DISPOSABLE") != "1" {
+		t.Skip("damages a live ENI record, which stops vpcd reconcile for the whole AZ; " +
+			"runs only on a cluster built and destroyed for this job (SPINIFEX_E2E_DISPOSABLE=1)")
+	}
+	pair := launchCrossNodePairOr(t, fix, "partial-intent", t.Fatalf)
 	target, host := pair.dst.id, pair.dst.node
 	ssh := harness.NewPeerSSH()
 
@@ -49,69 +59,49 @@ func runNetworkPartialIntentKeepsGuest(t *testing.T, fix *Fixture) {
 		"private_ip", pair.dstPrivateIP, "public_ip", publicIP)
 
 	before := describeENI(t, fix, eniID)
+	ownerID := aws.StringValue(before.OwnerId)
+	require.NotEmpty(t, ownerID, "ENI %s has no OwnerId", eniID)
+	key := kvstore.AccountKey(ownerID, eniID)
 	harness.GuestSSHReady(t, publicIP, 22, "ubuntu", pair.keyPath,
 		harness.WithTimeout(3*time.Minute), harness.WithPoll(3*time.Second))
 	requireReachable(t, pair, publicIP, "before the record is damaged")
 
 	harness.Step(t, "save the ENI record and damage it")
 	kv := eniBucket(t, fix)
-	key := eniKey(t, kv, eniID)
 	entry, err := kv.Get(t.Context(), key)
 	require.NoError(t, err, "read ENI record %s", key)
 	saved := append([]byte(nil), entry.Value()...)
 	savedSum := sha256Hex(saved)
 	t.Logf("evidence: ENI record %s revision %d sha256 %s bytes %s", key, entry.Revision(), savedSum, saved)
 
+	cursors := vpcdCursors(t, fix, ssh)
+	poisonRev, err := kv.Update(t.Context(), key, poisonBytes, entry.Revision())
+	require.NoError(t, err, "damage ENI record %s at revision %d", key, entry.Revision())
+	t.Logf("evidence: wrote poison at revision %d", poisonRev)
 	restored := false
-	restore := func() {
+	t.Cleanup(func() {
 		if restored {
 			return
 		}
-		_, err := kv.Put(context.Background(), key, saved)
-		require.NoError(t, err, "restore ENI record %s", key)
-		restored = true
-	}
-	t.Cleanup(func() {
-		if !restored {
-			restore()
-			t.Logf("cleanup restored ENI record %s", key)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cur, err := kv.Get(ctx, key)
+		if err != nil {
+			t.Logf("cleanup: ENI record %s not readable (%v); not writing", key, err)
+			return
 		}
+		if string(cur.Value()) != string(poisonBytes) {
+			t.Logf("cleanup: ENI record %s changed since the damage (revision %d); not writing", key, cur.Revision())
+			return
+		}
+		if _, err := kv.Update(ctx, key, saved, cur.Revision()); err != nil {
+			t.Errorf("cleanup: restore ENI record %s at revision %d: %v", key, cur.Revision(), err)
+			return
+		}
+		t.Logf("cleanup: restored ENI record %s", key)
 	})
 
-	damagedAt := time.Now().Add(-2 * time.Second)
-	_, err = kv.Put(t.Context(), key, []byte("{not json"))
-	require.NoError(t, err, "damage ENI record %s", key)
-
-	harness.Step(t, "wait for two incomplete passes, one on a node that does not host %s", target)
-	harness.EventuallyErr(t, func() error {
-		counts := incompletePasses(t, fix, ssh, damagedAt)
-		t.Logf("evidence: incomplete passes since damage: %v", counts)
-		total, elsewhere := 0, 0
-		for name, n := range counts {
-			total += n
-			if name != host.Name {
-				elsewhere += n
-			}
-		}
-		if total < 2 || elsewhere < 1 {
-			return fmt.Errorf("incomplete passes total=%d on other nodes=%d, want >=2 and >=1", total, elsewhere)
-		}
-		return nil
-	}, partialIntentPassBudget, 5*time.Second)
-	requireReachable(t, pair, publicIP, "while the record is damaged")
-	dumpVPCDLines(t, fix, ssh, damagedAt)
-
-	harness.Step(t, "restore the saved bytes")
-	restore()
-	got, err := kv.Get(t.Context(), key)
-	require.NoError(t, err, "re-read ENI record %s", key)
-	gotSum := sha256Hex(got.Value())
-	t.Logf("evidence: restored ENI record revision %d sha256 %s", got.Revision(), gotSum)
-	require.Equal(t, savedSum, gotSum, "restored record must match the saved bytes")
-	requireSameENI(t, before, describeENI(t, fix, eniID))
-	requireReachable(t, pair, publicIP, "after the record is restored")
-
-	harness.Step(t, "add a stamped orphan port and wait for the sweep to remove it")
+	harness.Step(t, "add a stamped orphan port while the record is damaged")
 	orphanENI := "eni-e2eorphan" + randomHex(t, 4)
 	orphanPort := topology.Port(orphanENI)
 	db := nbEndpointList(fix.Cluster.Nodes)
@@ -119,6 +109,12 @@ func runNetworkPartialIntentKeepsGuest(t *testing.T, fix *Fixture) {
 	nbctl := func(ctx context.Context, args string) (string, error) {
 		out, err := ssh.Run(ctx, runner.Addr, fmt.Sprintf("sudo ovn-nbctl --db=%s --timeout=20 %s", db, args))
 		return strings.TrimSpace(string(out)), err
+	}
+	orphanPresent := func() (bool, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		out, err := nbctl(ctx, "--bare --columns=name find logical_switch_port name="+orphanPort)
+		return out != "", err
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -133,14 +129,48 @@ func runNetworkPartialIntentKeepsGuest(t *testing.T, fix *Fixture) {
 	require.NoError(t, err, "add orphan port %s", orphanPort)
 	t.Logf("evidence: added orphan port %s on %s", orphanPort, topology.SubnetSwitch(subnetID))
 
+	harness.Step(t, "wait for two incomplete passes naming %s, one on a node that does not host %s", key, target)
 	harness.EventuallyErr(t, func() error {
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		out, err := nbctl(ctx, "--bare --columns=name find logical_switch_port name="+orphanPort)
+		counts := incompletePasses(t, fix, ssh, cursors, key)
+		t.Logf("evidence: incomplete passes naming %s since the damage: %v", key, counts)
+		total, elsewhere := 0, 0
+		for name, n := range counts {
+			total += n
+			if name != host.Name {
+				elsewhere += n
+			}
+		}
+		if total < 2 || elsewhere < 1 {
+			return fmt.Errorf("incomplete passes total=%d on other nodes=%d, want >=2 and >=1", total, elsewhere)
+		}
+		return nil
+	}, partialIntentPassBudget, 5*time.Second)
+	present, err := orphanPresent()
+	require.NoError(t, err, "look up orphan port %s", orphanPort)
+	require.True(t, present, "orphan port %s must survive passes on partial intent", orphanPort)
+	t.Logf("evidence: orphan port %s still present after the incomplete passes", orphanPort)
+	requireReachable(t, pair, publicIP, "while the record is damaged")
+	dumpVPCDLines(t, fix, ssh, cursors)
+
+	harness.Step(t, "restore the saved bytes")
+	restoreRev, err := kv.Update(t.Context(), key, saved, poisonRev)
+	require.NoError(t, err, "restore ENI record %s at revision %d", key, poisonRev)
+	restored = true
+	got, err := kv.Get(t.Context(), key)
+	require.NoError(t, err, "re-read ENI record %s", key)
+	gotSum := sha256Hex(got.Value())
+	t.Logf("evidence: restored ENI record at revision %d, read back revision %d sha256 %s", restoreRev, got.Revision(), gotSum)
+	require.Equal(t, savedSum, gotSum, "restored record must match the saved bytes")
+	requireSameENI(t, before, describeENI(t, fix, eniID))
+	requireReachable(t, pair, publicIP, "after the record is restored")
+
+	harness.Step(t, "wait for the sweep to remove the orphan port")
+	harness.EventuallyErr(t, func() error {
+		present, err := orphanPresent()
 		if err != nil {
 			return err
 		}
-		if out != "" {
+		if present {
 			return fmt.Errorf("orphan port %s still present", orphanPort)
 		}
 		return nil
@@ -208,30 +238,33 @@ func eniBucket(t *testing.T, fix *Fixture) jetstream.KeyValue {
 	return kv
 }
 
-// eniKey finds the account-scoped key of eniID; the test does not know the account.
-func eniKey(t *testing.T, kv jetstream.KeyValue, eniID string) string {
+// vpcdCursors records each node's vpcd journal cursor, so later reads see only
+// what vpcd logged after the damage.
+func vpcdCursors(t *testing.T, fix *Fixture, ssh *harness.PeerSSH) map[string]string {
 	t.Helper()
-	keys, err := kv.Keys(t.Context())
-	require.NoError(t, err, "list ENI keys")
-	var found []string
-	for _, k := range keys {
-		if strings.HasSuffix(k, "."+eniID) {
-			found = append(found, k)
-		}
+	cursors := map[string]string{}
+	for _, n := range fix.Cluster.Nodes {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		out, err := ssh.Run(ctx, n.Addr, "sudo journalctl -u spinifex-vpcd --no-pager -n 0 --show-cursor")
+		cancel()
+		require.NoError(t, err, "vpcd journal cursor on %s", n.Name)
+		_, c, ok := strings.Cut(strings.TrimSpace(string(out)), "-- cursor: ")
+		require.True(t, ok, "no journal cursor on %s: %q", n.Name, out)
+		cursors[n.Name] = c
 	}
-	require.Len(t, found, 1, "ENI %s keys: %v", eniID, found)
-	return found[0]
+	return cursors
 }
 
-// incompletePasses counts, per node, the vpcd passes since since that stopped on partial intent.
-func incompletePasses(t *testing.T, fix *Fixture, ssh *harness.PeerSSH, since time.Time) map[string]int {
+// incompletePasses counts, per node, the vpcd passes after cursors that stopped
+// on partial intent naming key. The log names only the first unusable key.
+func incompletePasses(t *testing.T, fix *Fixture, ssh *harness.PeerSSH, cursors map[string]string, key string) map[string]int {
 	t.Helper()
 	counts := map[string]int{}
 	for _, n := range fix.Cluster.Nodes {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		out, err := ssh.Run(ctx, n.Addr, fmt.Sprintf(
-			"sudo journalctl -u spinifex-vpcd --no-pager -o cat --since @%d | grep -c %q || true",
-			since.Unix(), incompleteIntentLog))
+			"sudo journalctl -u spinifex-vpcd --no-pager -o cat --after-cursor '%s' | grep -F %q | grep -cF %q || true",
+			cursors[n.Name], incompleteIntentLog, "first "+key))
 		cancel()
 		if err != nil {
 			t.Logf("journal on %s: %v", n.Name, err)
@@ -245,13 +278,13 @@ func incompletePasses(t *testing.T, fix *Fixture, ssh *harness.PeerSSH, since ti
 	return counts
 }
 
-func dumpVPCDLines(t *testing.T, fix *Fixture, ssh *harness.PeerSSH, since time.Time) {
+func dumpVPCDLines(t *testing.T, fix *Fixture, ssh *harness.PeerSSH, cursors map[string]string) {
 	t.Helper()
 	for _, n := range fix.Cluster.Nodes {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		out, _ := ssh.Run(ctx, n.Addr, fmt.Sprintf(
-			"sudo journalctl -u spinifex-vpcd --no-pager --since @%d | grep -E 'incomplete|orphan|pass' | tail -20 || true",
-			since.Unix()))
+			"sudo journalctl -u spinifex-vpcd --no-pager --after-cursor '%s' | grep -E 'incomplete|orphan|pass' | tail -20 || true",
+			cursors[n.Name]))
 		cancel()
 		t.Logf("evidence: vpcd on %s:\n%s", n.Name, out)
 	}

@@ -156,6 +156,13 @@ type crossNodePair struct {
 // the pair still depends on the default SG self-ingress. Skips if colocated.
 func launchCrossNodePair(t *testing.T, fix *Fixture, runnerSGPrefix string) crossNodePair {
 	t.Helper()
+	return launchCrossNodePairOr(t, fix, runnerSGPrefix, t.Skipf)
+}
+
+// launchCrossNodePairOr is launchCrossNodePair with the colocated outcome given
+// by the caller, for a test that must fail rather than skip.
+func launchCrossNodePairOr(t *testing.T, fix *Fixture, runnerSGPrefix string, colocated func(format string, args ...any)) crossNodePair {
+	t.Helper()
 
 	vpcID, defSGID, subnetID := harness.DiscoverDefaultVPC(t, fix.AWS)
 	instType, arch := harness.DiscoverNanoInstanceType(t, fix.Harness)
@@ -189,7 +196,7 @@ func launchCrossNodePair(t *testing.T, fix *Fixture, runnerSGPrefix string) cros
 		for _, in := range instances {
 			placements = append(placements, in.id+"@"+in.node.Name)
 		}
-		t.Skipf("could not place two instances on distinct nodes (got %v); scheduler colocated", placements)
+		colocated("could not place two instances on distinct nodes (got %v); scheduler colocated", placements)
 	}
 	src, dst := instances[srcIdx], instances[dstIdx]
 	harness.Detail(t, "src", src.id, "src_node", src.node.Name, "dst", dst.id, "dst_node", dst.node.Name)

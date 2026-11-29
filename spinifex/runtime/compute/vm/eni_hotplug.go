@@ -141,7 +141,15 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 					filtered = append(filtered, prop)
 				}
 			}
-			offloadSuppression = filtered
+			// A successful response that names none of the canonical
+			// properties cannot be trusted to describe the device: keep the
+			// full suppression set rather than hot-plug with QEMU defaults.
+			if len(filtered) > 0 {
+				offloadSuppression = filtered
+			} else {
+				slog.Warn("ENI hot-plug: the running QEMU's property list names none of the canonical properties; keeping the full suppression set",
+					"instance", instance.ID)
+			}
 		}
 	}
 	deviceArgs := virtioNetDeviceArgs(deviceID, busID, netdevID, mac, queues, offloadSuppression)

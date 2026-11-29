@@ -612,7 +612,12 @@ func (d *Daemon) prepare(req Request, code []byte, dir, tap, mac, ip string) (*v
 		entries["test-sdk-ca"] = d.SDKCA
 	}
 	netcfgBytes := fmt.Appendf(nil, "NIC0_MAC=%s\nNIC0_CIDR=%s/24\nNIC0_DEFAULT=0\n", mac, ip)
-	if d.Firecracker != "" {
+	// The backend selection must match the launch's: under guest_offloads =
+	// "off" the QEMU backend is selected even with a Firecracker binary
+	// installed, so prepare builds the QEMU config the launch will run — a
+	// nil config here would dereference in the launch's QEMU fallback.
+	useFirecracker := d.Firecracker != "" && d.GuestOffloadSuppression == nil
+	if useFirecracker {
 		archive := make(map[string][]byte, len(entries)+1)
 		for name, value := range entries {
 			archive[lambdav1.FwCfgPrefix+name] = value

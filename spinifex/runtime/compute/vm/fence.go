@@ -174,12 +174,17 @@ func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
 	pid, err := hostprocess.ReadPidFile(instance.ID)
 	if err != nil || pid <= 0 {
 		// No PID to kill, so ask QEMU itself; quit skips the guest's shutdown.
-		if instance.QMPClient != nil && instance.QMPClient.Conn != nil {
-			if _, qerr := sendQMPCommandWithTimeout(ctx, instance.QMPClient,
-				qmp.QMPCommand{Execute: "quit"}, instance.ID, qmpCommandTimeout); qerr != nil {
-				slog.WarnContext(ctx, "FenceVolume: QMP quit failed (VM may already be stopped)",
-					"instanceId", instance.ID, "err", qerr)
-			}
+		// Without a PID, only an answered quit shows the guest is going.
+		if instance.QMPClient == nil || instance.QMPClient.Conn == nil {
+			slog.WarnContext(ctx, "Fence: no PID file and no QMP connection, so the guest cannot be shown stopped",
+				"instanceId", instance.ID)
+			return false
+		}
+		if _, qerr := sendQMPCommandWithTimeout(ctx, instance.QMPClient,
+			qmp.QMPCommand{Execute: "quit"}, instance.ID, qmpCommandTimeout); qerr != nil {
+			slog.WarnContext(ctx, "FenceVolume: QMP quit failed (VM may already be stopped)",
+				"instanceId", instance.ID, "err", qerr)
+			return false
 		}
 		return true
 	}
@@ -216,20 +221,36 @@ func (m *Manager) instanceUsingVolume(volumeID string) *VM {
 // RelaunchIsolationFenced restarts in place a guest the isolation fence stopped.
 // The caller has shown that the canonical record still assigns it here. Reports
 // whether a restart was started.
+//
+// The guest keeps the admission the fence left it, and keeps its reason until
+// the launch succeeds, so a failed launch returns it to StateError and the next
+// reconcile pass tries again.
 func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
-	cleared := false
-	m.UpdateState(instance.ID, func(v *VM) {
-		if v.Status != StateError || !IsolationFenced(v.Instance) {
-			return
-		}
-		v.Instance.StateReason = nil
-		cleared = true
+	eligible := false
+	m.Inspect(instance, func(v *VM) {
+		eligible = v.Status == StateError && IsolationFenced(v.Instance) && !v.superseded.Load()
 	})
-	if !cleared {
+	if !eligible {
 		return false
 	}
-	// The fence kept the admission; the restart takes it again.
-	m.deallocateResources(instance)
-	m.goroutineWg.Go(func() { m.RestartCrashedInstance(instance) })
+	if err := m.transitionWithPrecheck(instance, StatePending); err != nil {
+		slog.Error("Could not move an isolation-fenced instance to pending", "instanceId", instance.ID, "err", err)
+		return false
+	}
+	m.goroutineWg.Go(func() {
+		if err := m.Run(context.Background(), instance); err != nil {
+			slog.Error("Restart of an isolation-fenced instance failed; the next reconcile tries again",
+				"instanceId", instance.ID, "err", err)
+			if terr := m.transitionWithPrecheck(instance, StateError); terr != nil {
+				slog.Error("Could not return a failed restart to error", "instanceId", instance.ID, "err", terr)
+			}
+			return
+		}
+		m.Inspect(instance, func(v *VM) {
+			if IsolationFenced(v.Instance) {
+				v.Instance.StateReason = nil
+			}
+		})
+	})
 	return true
 }

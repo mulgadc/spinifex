@@ -193,7 +193,7 @@ func (d *Daemon) reconcileAssignments(now time.Time) (forgotten, relaunched int)
 			status = v.Status
 			isolated = vm.IsolationFenced(v.Instance)
 		})
-		if status != vm.StateRunning && status != vm.StateStopped && status != vm.StateError {
+		if status != vm.StateRunning && status != vm.StateError {
 			continue
 		}
 
@@ -233,10 +233,11 @@ func (d *Daemon) forgetIfStillElsewhere(instance *vm.VM) bool {
 	}
 	slog.Warn("Conflict: the record assigns this instance to another node, so the local copy is being stopped",
 		"instanceId", instance.ID, "owner", assignment.Node, "node", d.node)
-	d.vmMgr.ForgetSuperseded(instance)
-	// Out of the digest without a retire: the record may name this node again
-	// after a handback, and a retire would then delete it.
+	// Out of the digest before the copy leaves the map, and the writer skips a
+	// claimed copy, so no write in between can retire a record that a handback
+	// made name this node again.
 	d.jsManager.ForgetPublished(instance.ID)
+	d.vmMgr.ForgetSuperseded(instance)
 	return true
 }
 

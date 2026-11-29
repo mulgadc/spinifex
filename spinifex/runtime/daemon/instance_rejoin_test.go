@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -221,6 +223,11 @@ func TestCheckIsolationStopsOnlyRecoverableGuestsWithoutAVolume(t *testing.T) {
 	for _, v := range []*vm.VM{lb, withVolume, sqs, stopped} {
 		d.vmMgr.Insert(v)
 	}
+	guest := exec.Command("sleep", "300")
+	require.NoError(t, guest.Start())
+	t.Cleanup(func() { _ = guest.Process.Kill() })
+	go func() { _ = guest.Wait() }()
+	require.NoError(t, hostprocess.WritePidFile("i-lb", guest.Process.Pid))
 
 	now := time.Now()
 	assert.Zero(t, d.checkIsolation(t.Context(), now), "no heartbeat confirmed yet is startup, not isolation")
@@ -230,6 +237,7 @@ func TestCheckIsolationStopsOnlyRecoverableGuestsWithoutAVolume(t *testing.T) {
 
 	d.rejoin.confirmedAt.Store(now.Add(-isolationFenceAfter).UnixNano())
 	assert.Equal(t, 1, d.checkIsolation(t.Context(), now))
+	assert.True(t, hostprocess.ProcessExited(guest.Process.Pid), "the guest is killed before the check returns")
 	d.vmMgr.WaitForBackgroundWork()
 
 	assert.Equal(t, vm.StateError, d.vmMgr.Status(lb))
@@ -329,4 +337,25 @@ func TestAHandbackDuringTheTeardownKeepsTheRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, record, "the canonical record must survive a handback")
 	assert.Equal(t, d.node, record.Status.LastNode)
+}
+
+// A write that lands while the copy is claimed but still in the map must
+// neither publish it nor, once it is gone, retire a record a handback returned.
+func TestAWriteDuringTheTeardownSkipsTheClaimedCopy(t *testing.T) {
+	s := newRecoveryStore(t)
+	d, _ := recoveryDaemon(t, s)
+	local := &vm.VM{ID: "i-1", Status: vm.StateRunning, DesiredState: vm.DesiredRunning}
+	require.Equal(t, 1, s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{"i-1": local}).Written)
+	d.vmMgr.Insert(local)
+	_, err := s.m.ClaimRecoverableInstance("i-1", d.node, "node-3", nil)
+	require.NoError(t, err)
+
+	require.True(t, d.vmMgr.ClaimSuperseded(local))
+	require.NoError(t, s.m.ReleaseRecoveredInstance("i-1", "node-3", d.node))
+	s.m.ForgetPublished("i-1")
+	got := s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{"i-1": local})
+	assert.Zero(t, got.Written, "a claimed copy is not published")
+
+	assert.Zero(t, s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{}).Retired)
+	assert.Equal(t, d.node, s.load(t, "i-1").Status.LastNode, "the record a handback returned survives")
 }

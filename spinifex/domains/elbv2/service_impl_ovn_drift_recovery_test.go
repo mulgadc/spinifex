@@ -23,6 +23,7 @@ import (
 // successful result, as a reply dropped after the commit would.
 type lostResult struct {
 	*gatedReceiver
+
 	dropped atomic.Bool
 }
 
@@ -100,9 +101,9 @@ func TestOVNFixtureDriftWrite_APIEditReturnsWhileTheWriterIsHeld(t *testing.T) {
 	h.restart()
 	h.openVIPs()
 	reopened := &fixtureNLBSource{svc: h.svc, arn: p.root.LoadBalancerArn, accountID: testAccountID}
-	want, err := reopened.NLBCandidate(t.Context())
+	reopenedCandidate, err := reopened.NLBCandidate(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, sealed, want, "the reopened stores hold the sealed edit")
+	require.Equal(t, sealed, reopenedCandidate, "the reopened stores hold the sealed edit")
 	h.takeOps()
 
 	logs := captureDriftLog(t)
@@ -126,7 +127,7 @@ func TestOVNFixtureDriftWrite_APIEditReturnsWhileTheWriterIsHeld(t *testing.T) {
 	assert.Empty(t, logs.failedPasses())
 	assert.Equal(t, 1, rxB.applied(), "one write of the sealed revision")
 
-	got := lab.requireWritten(lab.connect(), want, resB.grant, firstBackends+",10.81.1.23:8080")
+	got := lab.requireWritten(lab.connect(), reopenedCandidate, resB.grant, firstBackends+",10.81.1.23:8080")
 	assert.Greater(t, resB.grant.Token.Generation, resA.grant.Token.Generation)
 	assert.Equal(t, earlier.Routers[0].UUID, got.Routers[0].UUID, "the same service router")
 	assert.Equal(t, earlier.LBs[0].UUID, got.LBs[0].UUID, "the same load balancer row")

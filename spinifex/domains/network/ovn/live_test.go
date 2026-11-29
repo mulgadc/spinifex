@@ -209,7 +209,7 @@ func TestClassifyNLBResults(t *testing.T) {
 				t.Fatalf("classifyNLBResults = %v, want %v", got, tt.want)
 			}
 			for _, other := range []error{ErrNLBStaleAuthority, ErrNLBEffectDrift, ErrNLBWriteRejected, ErrNLBWriteUnknown} {
-				if other != tt.want && errors.Is(got, other) {
+				if !errors.Is(other, tt.want) && errors.Is(got, other) {
 					t.Fatalf("classifyNLBResults = %v, also matches %v", got, other)
 				}
 			}

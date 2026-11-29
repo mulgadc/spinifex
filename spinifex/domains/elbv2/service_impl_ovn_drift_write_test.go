@@ -38,6 +38,7 @@ var fixtureBackends = map[string]string{
 // the first pass when later is set.
 type gatedReceiver struct {
 	*ovn.NLBWriter
+
 	holdRead, holdApply bool
 	later               bool
 	reached, resume     chan struct{}

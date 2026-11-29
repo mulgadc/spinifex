@@ -345,7 +345,7 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 			if tt.want != nil {
 				require.ErrorIs(t, err, tt.want)
 				for _, other := range []error{ErrNLBEvidence, ErrNLBOlder} {
-					if other != tt.want {
+					if !errors.Is(other, tt.want) {
 						require.NotErrorIs(t, err, other)
 					}
 				}

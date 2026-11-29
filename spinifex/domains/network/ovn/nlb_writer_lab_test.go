@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"slices"
@@ -165,12 +166,14 @@ type labSnapshot struct {
 // snapshot reads every router and load balancer of this case from the server.
 func (l *nlbLab) snapshot() labSnapshot {
 	var s labSnapshot
+	scoped := map[string][]ovsdb.Row{}
 	for _, table := range []string{"Logical_Router", "Load_Balancer"} {
 		res := l.must([]ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: table, Where: []ovsdb.Condition{}}})
 		for _, row := range res[0].Rows {
 			if name, _ := row["name"].(string); !strings.HasPrefix(name, l.prefix) {
 				continue
 			}
+			scoped[table] = append(scoped[table], row)
 			m, err := l.dbm.NewModel(table)
 			require.NoError(l.t, err)
 			info, err := l.dbm.NewModelInfo(m)
@@ -187,7 +190,7 @@ func (l *nlbLab) snapshot() labSnapshot {
 	}
 	slices.SortFunc(s.Routers, func(a, b ovn.NLBRouter) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(s.LBs, func(a, b ovn.NLBLoadBalancer) int { return strings.Compare(a.UUID, b.UUID) })
-	b, err := json.Marshal(s)
+	b, err := json.Marshal(scoped)
 	require.NoError(l.t, err)
 	l.t.Logf("snapshot %s", b)
 	return s
@@ -199,7 +202,7 @@ func (l *nlbLab) refused(wr ovn.NLBWrite, want error) {
 	_, err := l.apply(wr)
 	require.ErrorIs(l.t, err, want)
 	for _, other := range []error{ovn.ErrNLBStaleAuthority, ovn.ErrNLBEffectDrift, ovn.ErrNLBWriteRejected, ovn.ErrNLBWriteUnknown} {
-		if other != want {
+		if !errors.Is(other, want) {
 			require.NotErrorIs(l.t, err, other)
 		}
 	}

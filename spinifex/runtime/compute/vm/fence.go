@@ -99,6 +99,8 @@ func (m *Manager) FenceIsolated(ctx context.Context, instance *VM, reason string
 	}
 	slog.ErrorContext(ctx, "Instance fenced: this node is cut off from the cluster, so the guest is being stopped here",
 		"instanceId", instance.ID, "reason", reason)
+	// Before the state write, which can wait on a cluster this node cannot reach.
+	m.cleanupVPCTaps(instance)
 
 	// The management tap and address stay: a restart here reuses them, and the
 	// rejoin teardown releases them if the guest moved.
@@ -107,7 +109,6 @@ func (m *Manager) FenceIsolated(ctx context.Context, instance *VM, reason string
 			slog.ErrorContext(ctx, "FenceIsolated transition failed", "instanceId", instance.ID, "err", err)
 		}
 		m.dropUEFIWriter(instance.ID, "fence", true)
-		m.cleanupVPCTaps(instance)
 		m.Inspect(instance, func(v *VM) { v.LastNode = m.deps.NodeID })
 		if err := m.writeRunningState(); err != nil {
 			slog.ErrorContext(ctx, "FenceIsolated: failed to persist state after fencing",

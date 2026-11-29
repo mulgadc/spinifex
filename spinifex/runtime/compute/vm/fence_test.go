@@ -303,3 +303,51 @@ func TestRelaunchIsolationFenced_FailedLaunchKeepsTheReason(t *testing.T) {
 	assert.Equal(t, StateError, m.Status(instance))
 	assert.True(t, IsolationFenced(instance.Instance), "the next pass needs the reason")
 }
+
+// The VPC taps go before the state write, which can wait on a cluster this
+// node cannot reach, so the old host stops claiming the OVN port first.
+func TestFenceIsolated_RemovesVPCTapsBeforeTheStateWrite(t *testing.T) {
+	plumber := &fakeNetworkPlumber{}
+	tapsAtWrite := -1
+	m := NewManagerWithDeps(Deps{NodeID: "node-a", NetworkPlumber: plumber,
+		TransitionState: func(v *VM, s InstanceState) error {
+			if s == StateError {
+				plumber.mu.Lock()
+				tapsAtWrite = len(plumber.cleanupCalls)
+				plumber.mu.Unlock()
+			}
+			v.Status = s
+			return nil
+		}})
+	instance := vmUsingVolume("i-lb", "vol-unused")
+	instance.EBSRequests.Requests = nil
+	instance.Status = StateRunning
+	instance.ENIId = "eni-lb"
+	m.Insert(instance)
+	stubGuest(t, "i-lb")
+
+	require.Equal(t, "i-lb", m.FenceIsolated(t.Context(), instance, "cut off"))
+	m.goroutineWg.Wait()
+
+	assert.Equal(t, 1, tapsAtWrite, "the tap must be gone when the state write starts")
+	assert.Equal(t, StateError, m.Status(instance))
+}
+
+// An ordinary start must not relaunch a guest the isolation fence stopped:
+// only the rejoin reconcile knows whether the record still assigns it here.
+func TestStart_RefusesAnIsolationFencedInstance(t *testing.T) {
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	instance := vmUsingVolume("i-lb", "vol-unused")
+	instance.EBSRequests.Requests = nil
+	instance.Status = StateRunning
+	m.Insert(instance)
+	stubGuest(t, "i-lb")
+	require.Equal(t, "i-lb", m.FenceIsolated(t.Context(), instance, "cut off"))
+	m.goroutineWg.Wait()
+
+	err := m.Start(t.Context(), "i-lb")
+
+	require.ErrorIs(t, err, ErrInvalidTransition)
+	assert.Equal(t, StateError, m.Status(instance))
+	assert.True(t, IsolationFenced(instance.Instance))
+}

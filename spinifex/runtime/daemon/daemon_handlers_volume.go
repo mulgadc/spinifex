@@ -165,7 +165,7 @@ func (d *Daemon) fencedDetachRefusal(ctx context.Context, instance *vm.VM) strin
 			"instanceId", instance.ID, "err", err)
 		return awserrors.ErrorInternalError
 	}
-	if found && owner != d.node {
+	if !found || owner != d.node {
 		slog.WarnContext(ctx, "DetachVolume: fenced instance is owned by another node, refusing",
 			"instanceId", instance.ID, "owner", owner, "node", d.node)
 		return awserrors.ErrorIncorrectInstanceState

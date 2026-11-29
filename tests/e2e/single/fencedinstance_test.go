@@ -3,6 +3,7 @@
 package single
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,13 +75,15 @@ func runFencedInstanceAPIParity(t *testing.T, fix *Fixture) {
 	stopOut, err := fix.AWS.EC2.StopInstances(&ec2.StopInstancesInput{
 		InstanceIds: []*string{aws.String(instanceID)},
 	})
-	require.NoError(t, err, "AWS answers StopInstances on a stopped instance with success, not IncorrectInstanceState")
-	require.Len(t, stopOut.StoppingInstances, 1, "one state change per instance")
-	change := stopOut.StoppingInstances[0]
-	assert.Equal(t, "stopped", aws.StringValue(change.PreviousState.Name), "PreviousState")
-	assert.Equal(t, int64(80), aws.Int64Value(change.PreviousState.Code), "PreviousState code")
-	assert.Equal(t, "stopped", aws.StringValue(change.CurrentState.Name), "CurrentState")
-	assert.Equal(t, int64(80), aws.Int64Value(change.CurrentState.Code), "CurrentState code")
+	// assert, not require: a stop failure must not hide the detach result below.
+	if assert.NoError(t, err, "AWS answers StopInstances on a stopped instance with success, not IncorrectInstanceState") &&
+		assert.Len(t, stopOut.StoppingInstances, 1, "one state change per instance") {
+		change := stopOut.StoppingInstances[0]
+		assert.Equal(t, "stopped", aws.StringValue(change.PreviousState.Name), "PreviousState")
+		assert.Equal(t, int64(80), aws.Int64Value(change.PreviousState.Code), "PreviousState code")
+		assert.Equal(t, "stopped", aws.StringValue(change.CurrentState.Name), "CurrentState")
+		assert.Equal(t, int64(80), aws.Int64Value(change.CurrentState.Code), "CurrentState code")
+	}
 
 	after := describeSingletonInstance(t, fix, instanceID)
 	assert.Equal(t, "stopped", aws.StringValue(after.State.Name), "the no-op stop must leave the instance stopped")
@@ -152,7 +155,10 @@ func forgeVolumeLease(t *testing.T, kv jetstream.KeyValue, volumeID string) {
 // forged owner, so it never removes a lease a node took afterwards.
 func clearForgedVolumeLease(t *testing.T, kv jetstream.KeyValue, volumeID string) {
 	t.Helper()
-	entry, err := kv.Get(t.Context(), volumeID)
+	// Runs from t.Cleanup too, where t.Context() is already cancelled.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	entry, err := kv.Get(ctx, volumeID)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return
 	}
@@ -164,7 +170,7 @@ func clearForgedVolumeLease(t *testing.T, kv jetstream.KeyValue, volumeID string
 	if json.Unmarshal(entry.Value(), &rec) != nil || rec.Owner != fenceForgedOwner {
 		return
 	}
-	if err := kv.Delete(t.Context(), volumeID, jetstream.LastRevision(entry.Revision())); err != nil {
+	if err := kv.Delete(ctx, volumeID, jetstream.LastRevision(entry.Revision())); err != nil {
 		t.Errorf("clear the forged lease of %s: %v", volumeID, err)
 	}
 }

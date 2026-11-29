@@ -97,6 +97,7 @@ func TestDetachVolume_FencedInstance_LiveGuestRefused(t *testing.T) {
 // A failed release keeps the volume attached, as a failed seal does.
 func TestDetachVolume_FencedInstance_ReleaseFailureKeepsAttachment(t *testing.T) {
 	v, _ := errorStateVM(t, fenceStateReasonCode)
+	require.NoError(t, hostprocess.WritePidFile(v.ID, deadpid.PID))
 	mounter := &fakeVolumeMounter{unmountOneErr: assert.AnError}
 	updater := &fakeVolumeStateUpdater{}
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: updater})
@@ -138,6 +139,7 @@ func TestDetachVolume_ErrorStateNotFenced_Refused(t *testing.T) {
 func TestDetachVolume_FencedInstance_SecondVolumeIsSealed(t *testing.T) {
 	v, _ := errorStateVM(t, fenceStateReasonCode)
 	v.EBSRequests.Requests = append(v.EBSRequests.Requests, EBSRequest{Name: "vol-2", DeviceName: "/dev/sdg"})
+	require.NoError(t, hostprocess.WritePidFile(v.ID, deadpid.PID))
 	mounter := &fakeVolumeMounter{}
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: &fakeVolumeStateUpdater{}})
 	m.Insert(v)
@@ -146,4 +148,31 @@ func TestDetachVolume_FencedInstance_SecondVolumeIsSealed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"vol-2"}, mounter.unmountedOne)
 	assert.Empty(t, mounter.abandoned)
+}
+
+// The fence's QMP quit path leaves no PID file. A guest whose QMP still answers
+// is alive, so the detach waits for it.
+func TestDetachVolume_FencedInstance_NoPIDFileButQMPAnswersRefused(t *testing.T) {
+	v, qmpCalled := errorStateVM(t, fenceStateReasonCode)
+	mounter := &fakeVolumeMounter{}
+	m := NewManagerWithDeps(Deps{VolumeMounter: mounter})
+	m.Insert(v)
+
+	_, err := m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+	require.ErrorIs(t, err, ErrInvalidTransition)
+	assert.True(t, qmpCalled.Load(), "with no PID file the guest is probed over QMP")
+	assert.Empty(t, mounter.unmountedOne)
+}
+
+// With no PID file and a QMP socket that no longer answers, the guest is gone.
+func TestDetachVolume_FencedInstance_NoPIDFileAndQMPGoneDetaches(t *testing.T) {
+	v, _ := errorStateVM(t, fenceStateReasonCode)
+	v.QMPClient = &qmp.QMPClient{}
+	mounter := &fakeVolumeMounter{}
+	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: &fakeVolumeStateUpdater{}})
+	m.Insert(v)
+
+	_, err := m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vol-1"}, mounter.unmountedOne)
 }

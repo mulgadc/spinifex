@@ -67,15 +67,20 @@ func TestHotPlugENI_OffloadPolicySuppression(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		suppress  *OffloadSuppression
+		runningQ  []string // what the running QEMU's device-list-properties reports; nil exercises the fallback
 		wantFalse []string
 		absent    []string
 	}{
-		{"off policy", suppression, []string{"csum", "guest_csum", "ctrl_guest_offloads"}, []string{"gso", "host_tso4"}},
-		{"default policy", nil, nil, []string{"csum", "guest_csum", "ctrl_guest_offloads"}},
+		{"off policy, running QEMU accepts all", suppression, []string{"csum", "guest_csum", "ctrl_guest_offloads", "mac", "netdev"}, []string{"csum", "guest_csum", "ctrl_guest_offloads"}, []string{"gso", "host_tso4"}},
+		{"off policy, running QEMU predates a property", suppression, []string{"csum", "ctrl_guest_offloads", "mac", "netdev"}, []string{"csum", "ctrl_guest_offloads"}, []string{"guest_csum", "gso"}},
+		{"default policy", nil, nil, nil, []string{"csum", "guest_csum", "ctrl_guest_offloads"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := NewManagerWithDeps(Deps{NetworkPlumber: &fakeNetworkPlumber{}, GuestOffloadSuppression: tc.suppress})
 			stub := NewStubDeviceController()
+			if tc.runningQ != nil {
+				stub.SetDeviceListProperties(tc.runningQ)
+			}
 			v := &VM{
 				ID:        "i-test",
 				Status:    StateRunning,

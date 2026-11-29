@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"sync"
@@ -19,6 +20,10 @@ type DeviceController interface {
 	NetdevAdd(args map[string]any) error
 	NetdevDel(netdevID string) error
 	QueryPCI() ([]PCIDevice, error)
+	// DeviceListProperties returns the property names the RUNNING QEMU's
+	// device model accepts for typename, so a hot-plug never sends a
+	// property the surviving process predates.
+	DeviceListProperties(typename string) ([]string, error)
 }
 
 // PCIDevice is the trimmed projection of QEMU's query-pci response used by
@@ -114,6 +119,30 @@ type pciBusInfo struct {
 	Devices []pciDeviceInfo `json:"devices"`
 }
 
+// DeviceListProperties issues device-list-properties for typename and returns
+// the property names the running QEMU accepts — the runtime capability check
+// the hot-plug suppression filter needs.
+func (c *QMPDeviceController) DeviceListProperties(typename string) ([]string, error) {
+	resp, err := sendQMPCommand(c.commandContext(), c.client, qmp.QMPCommand{
+		Execute:   "device-list-properties",
+		Arguments: map[string]any{"typename": typename},
+	}, c.instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("device-list-properties: %w", err)
+	}
+	var props []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(resp.Return, &props); err != nil {
+		return nil, fmt.Errorf("parse device-list-properties response: %w", err)
+	}
+	out := make([]string, 0, len(props))
+	for _, p := range props {
+		out = append(out, p.Name)
+	}
+	return out, nil
+}
+
 type pciDeviceInfo struct {
 	Bus       int    `json:"bus"`
 	Slot      int    `json:"slot"`
@@ -139,11 +168,12 @@ func appendPCIDevices(dst []PCIDevice, devs []pciDeviceInfo) []PCIDevice {
 // calls, enforces duplicate/unknown-id errors like real QEMU, and supports
 // one-shot failure injection via SetFailNext.
 type StubDeviceController struct {
-	mu       sync.Mutex
-	devices  map[string]map[string]any
-	netdevs  map[string]map[string]any
-	calls    []StubCall
-	failNext map[string]error
+	mu        sync.Mutex
+	devices   map[string]map[string]any
+	netdevs   map[string]map[string]any
+	calls     []StubCall
+	failNext  map[string]error
+	listProps []string
 }
 
 // StubCall records one DeviceController invocation with a shallow copy of Args.
@@ -293,4 +323,29 @@ func (s *StubDeviceController) QueryPCI() ([]PCIDevice, error) {
 		out = append(out, PCIDevice{QDevID: id})
 	}
 	return out, nil
+}
+
+// DeviceListProperties returns the stub's configured property list. Tests set
+// it with SetDeviceListProperties; the default is an error, matching a QMP
+// connection that cannot answer.
+func (s *StubDeviceController) DeviceListProperties(typename string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, StubCall{Execute: "device-list-properties"})
+	if err := s.consumeFailure("device-list-properties"); err != nil {
+		return nil, err
+	}
+	if s.listProps == nil {
+		return nil, errors.New("stub has no device-list-properties configured")
+	}
+	out := make([]string, len(s.listProps))
+	copy(out, s.listProps)
+	return out, nil
+}
+
+// SetDeviceListProperties primes the stub's device-list-properties response.
+func (s *StubDeviceController) SetDeviceListProperties(props []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listProps = props
 }

@@ -116,11 +116,31 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 	// Step 3: QMP device_add. The offload suppression set rides along: a
 	// hot-plugged NIC gets the same contract a launched one does.
 	// Step 3: QMP device_add. The offload suppression set rides along: a
-	// hot-plugged NIC gets the same contract a launched one does. A nil
-	// policy — the default — passes no properties.
+	// hot-plugged NIC gets the same contract a launched one does. The set is
+	// filtered to what the RUNNING QEMU accepts — a surviving VM across a
+	// QEMU upgrade runs a process that predates the newly probed properties,
+	// and a property it cannot accept would fail the hot-plug. A nil policy —
+	// the default — passes no properties; a capability check that cannot run
+	// keeps the probed set, whose own probe already failed closed.
 	var offloadSuppression []string
 	if s := m.deps.GuestOffloadSuppression; s != nil {
 		offloadSuppression = s.forArch(instance.Config.Architecture).PCI
+		if accepted, err := dc.DeviceListProperties("virtio-net-pci"); err != nil {
+			slog.Warn("ENI hot-plug: cannot read the running QEMU's device properties; keeping the probed suppression set",
+				"instance", instance.ID, "err", err)
+		} else {
+			acceptedSet := make(map[string]bool, len(accepted))
+			for _, p := range accepted {
+				acceptedSet[p] = true
+			}
+			filtered := make([]string, 0, len(offloadSuppression))
+			for _, prop := range offloadSuppression {
+				if acceptedSet[prop] {
+					filtered = append(filtered, prop)
+				}
+			}
+			offloadSuppression = filtered
+		}
 	}
 	deviceArgs := virtioNetDeviceArgs(deviceID, busID, netdevID, mac, queues, offloadSuppression)
 	if err := dc.DeviceAdd(deviceArgs); err != nil {

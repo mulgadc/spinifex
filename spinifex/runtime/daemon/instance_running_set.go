@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 )
 
@@ -68,7 +69,7 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 	}
 
 	for id, instance := range vms {
-		if instance == nil {
+		if instance == nil || instance.Superseded() {
 			continue
 		}
 		// Ownership is stamped here rather than taken from the instance. This
@@ -138,17 +139,23 @@ var errRecordHeldElsewhere = errors.New("instance record names another node")
 // writeOwnRecord writes record only at a revision whose record names nodeID or
 // is absent. A queued write from a node that was cut off therefore cannot land
 // over the record of the node that took the instance over.
+//
+// One conditional write per call: a revision conflict is returned, and the
+// next pass reads again rather than retrying this snapshot over the change.
 func (m *JetStreamManager) writeOwnRecord(nodeID, id string, record *vm.InstanceRecord) (superseded bool, err error) {
-	err = m.records.Upsert(context.Background(), instanceRecordKey(id), func(current *vm.InstanceRecord) (bool, error) {
-		if heldElsewhere(current, nodeID) {
-			return false, errRecordHeldElsewhere
-		}
-		*current = *record
-		return true, nil
-	})
-	if errors.Is(err, errRecordHeldElsewhere) {
+	ctx := context.Background()
+	key := instanceRecordKey(id)
+	current, rev, err := m.records.Get(ctx, key)
+	switch {
+	case errors.Is(err, kvstore.ErrNotFound):
+		_, err = m.records.Create(ctx, key, record)
+		return false, err
+	case err != nil:
+		return false, err
+	case heldElsewhere(current, nodeID):
 		return true, nil
 	}
+	_, err = m.records.CompareAndSet(ctx, key, record, rev)
 	return false, err
 }
 

@@ -116,6 +116,10 @@ type uefiPrecheck struct {
 // launchStillValid returns true when status is still pending/stopped/provisioning.
 // Returns false if a concurrent terminate took ownership; launch must bail.
 func (m *Manager) launchStillValid(instance *VM) bool {
+	if instance.superseded.Load() {
+		slog.Info("Launch aborted: another node holds the instance", "instanceId", instance.ID)
+		return false
+	}
 	status := m.Status(instance)
 	if status == StatePending || status == StateStopped || status == StateProvisioning {
 		return true

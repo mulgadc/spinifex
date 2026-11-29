@@ -4,6 +4,7 @@ package vm
 //(instance status, StateReason, the local VM map) with no exported surface.
 
 import (
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"testing"
 	"time"
 
@@ -167,8 +168,10 @@ func TestResumeRecoveryFailed_RefusesAnIsolationFencedInstance(t *testing.T) {
 	instance.EBSRequests.Requests = nil
 	instance.Status = StateRunning
 	m.Insert(instance)
+	guest := stubGuest(t, "i-lb")
 
 	require.Equal(t, "i-lb", m.FenceIsolated(t.Context(), instance, "cut off"))
+	require.True(t, hostprocess.ProcessExited(guest.Process.Pid), "the fence kills before it returns")
 	m.goroutineWg.Wait()
 	require.Equal(t, StateError, m.Status(instance))
 	require.True(t, IsolationFenced(instance.Instance))
@@ -242,4 +245,19 @@ func TestRestartCrashedInstance_RefusesAClaimedCopy(t *testing.T) {
 
 	assert.Equal(t, StateError, m.Status(failed))
 	assert.Zero(t, failed.Health.RestartCount, "a refused restart spends nothing")
+}
+
+// A guest the fence cannot show stopped keeps running state and no reason, so
+// the next check tries again rather than treating it as fenced.
+func TestFenceIsolated_UnprovableStopIsRetried(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
+	instance := vmUsingVolume("i-lb", "vol-unused")
+	instance.EBSRequests.Requests = nil
+	instance.Status = StateRunning
+	m.Insert(instance)
+
+	assert.Empty(t, m.FenceIsolated(t.Context(), instance, "cut off"))
+	assert.Equal(t, StateRunning, m.Status(instance))
+	assert.False(t, IsolationFenced(instance.Instance))
 }

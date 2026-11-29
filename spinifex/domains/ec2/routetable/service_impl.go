@@ -890,7 +890,7 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 
 	// Re-evaluate per-subnet gate decision now that the new route is in KV.
 	// publishSubnetEgressGateDecisionForRT skips when natsConn is nil.
-	if destCidr == "0.0.0.0/0" && route.NatGatewayId != "" {
+	if destCidr == "0.0.0.0/0" && !strings.HasPrefix(route.GatewayId, "igw-") {
 		s.publishSubnetEgressGateDecisionForRT(ctx, accountID, record, destCidr)
 	}
 

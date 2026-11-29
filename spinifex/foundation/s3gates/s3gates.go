@@ -9,16 +9,23 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
+	"syscall"
 )
 
-// DefaultPath is on tmpfs in a directory group spinifex can read, so the
-// daemon can write it and viperblockd can read it.
-const DefaultPath = "/run/spinifex/predastore-gates.json"
+// DefaultPath is on tmpfs in a directory only the daemon can write and group
+// spinifex, which viperblockd is in, can read.
+const DefaultPath = "/run/spinifex/s3gates/predastore-gates.json"
 
-// fileMode lets group spinifex, which viperblockd runs in, read the list.
-const fileMode = 0o640
+// DefaultOwner is the user the daemon runs as, the only writer of the list.
+const DefaultOwner = "spinifex-daemon"
+
+const (
+	fileMode = 0o640
+	dirMode  = 0o750
+)
 
 // Gate is a peer predastore host that runs an S3 gate: the address other
 // hosts dial on the cluster plane, and the gate's port.
@@ -73,11 +80,19 @@ type file struct {
 	Gates []string `json:"gates"`
 }
 
-// Write replaces the list at path atomically.
+// Write replaces the list at path atomically, in a directory it makes
+// writable by its owner only.
 func Write(path string, gates []string) error {
 	data, err := json.Marshal(file{Gates: gates})
 	if err != nil {
 		return fmt.Errorf("encode S3 gate list: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return fmt.Errorf("write S3 gate list: %w", err)
+	}
+	if err := os.Chmod(dir, dirMode); err != nil {
+		return fmt.Errorf("write S3 gate list: %w", err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".s3gates-*")
 	if err != nil {
@@ -102,12 +117,19 @@ func Write(path string, gates []string) error {
 }
 
 // Read returns the list at path. A missing file is an empty list: the node
-// then uses its own gate only.
-func Read(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
+// then uses its own gate only. The file and its directory must be owned by
+// owner (unchecked when empty) and writable by nobody else.
+func Read(path, owner string) ([]string, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
+	if err := checkWriter(filepath.Dir(path), owner, true); err != nil {
+		return nil, err
+	}
+	if err := checkWriter(path, owner, false); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read S3 gate list: %w", err)
 	}
@@ -116,4 +138,31 @@ func Read(path string) ([]string, error) {
 		return nil, fmt.Errorf("decode S3 gate list %s: %w", path, err)
 	}
 	return f.Gates, nil
+}
+
+// checkWriter refuses a path that is a symlink, of the wrong type, writable by
+// group or others, or not owned by owner.
+func checkWriter(path, owner string, wantDir bool) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("check S3 gate list: %w", err)
+	}
+	if info.IsDir() != wantDir || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("S3 gate list path %s has the wrong type", path)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("S3 gate list path %s is writable by group or others", path)
+	}
+	if owner == "" {
+		return nil
+	}
+	u, err := user.Lookup(owner)
+	if err != nil {
+		return fmt.Errorf("look up S3 gate list owner %s: %w", owner, err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || strconv.FormatUint(uint64(st.Uid), 10) != u.Uid {
+		return fmt.Errorf("S3 gate list path %s is not owned by %s", path, owner)
+	}
+	return nil
 }

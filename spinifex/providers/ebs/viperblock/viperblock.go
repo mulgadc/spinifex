@@ -185,9 +185,10 @@ type Config struct {
 	// encryption. Empty → cleartext mode (legacy).
 	EncryptionKeyFile string
 
-	// S3GateListPath is the peer gate list the daemon renders. Empty means
-	// s3gates.DefaultPath.
-	S3GateListPath string
+	// S3GateListPath is the peer gate list the daemon renders, and
+	// S3GateListOwner its only allowed writer. Empty means the defaults.
+	S3GateListPath  string
+	S3GateListOwner string
 
 	masterKey *masterkey.Key
 
@@ -407,7 +408,7 @@ func (cfg *Config) volumeS3Config(volumeName string) s3.S3Config {
 // at each use so a list the daemon rewrites applies to the next mount.
 func (cfg *Config) s3FallbackHosts() []string {
 	path := cmp.Or(cfg.S3GateListPath, s3gates.DefaultPath)
-	gates, err := s3gates.Read(path)
+	gates, err := s3gates.Read(path, cmp.Or(cfg.S3GateListOwner, s3gates.DefaultOwner))
 	if err != nil {
 		slog.Warn("S3 gate list unreadable; volumes use the local gate only", "path", path, "err", err)
 		return nil

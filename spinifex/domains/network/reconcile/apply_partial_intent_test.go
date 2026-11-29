@@ -1519,6 +1519,10 @@ func TestS7_PeeringRerouteSurvivesAMalformedConnection(t *testing.T) {
 		r.LinkPrefix = "not-a-prefix"
 		return r
 	}
+	cases["status is unknown"] = func(r ec2vpcpeering.PeeringRecord) ec2vpcpeering.PeeringRecord {
+		r.Status = "half-open"
+		return r
+	}
 	for name, corrupt := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1764,21 +1768,28 @@ func TestLoadIntentFromKV_ARecordNamingAnotherResourceIsPartial(t *testing.T) {
 	}
 }
 
-// A subnet, or an ENI attached to an instance, whose VPC has no record is lost
-// state: the API refuses DeleteVpc while subnets remain, and an attached ENI
-// cannot outlive its subnet. An unattached ENI can, after a normal teardown.
+// An ENI that shows any sign of a live attachment cannot outlive its subnet, so
+// one naming a VPC with no record is lost state. An unattached ENI can, after a
+// normal teardown, and a subnet can, after a create that raced DeleteVpc;
+// neither drives a delete, so both are skipped.
 func TestLoadIntentFromKV_AnOwnerWithNoVPCRecord(t *testing.T) {
 	t.Parallel()
 	attached := eniRecord("eni-z", "subnet-a", "vpc-gone", "10.0.1.20", "02:00:00:00:00:1a", "sg-a", "")
 	unattached := attached
 	unattached.InstanceId, unattached.Status = "", "available"
+	inUseOnly := unattached
+	inUseOnly.Status = "in-use"
+	attachmentOnly := unattached
+	attachmentOnly.AttachmentId = "eni-attach-0123"
 	cases := []struct {
 		name, bucket, key string
 		rec               any
 		partial           bool
 	}{
-		{"subnet", ec2vpc.KVBucketSubnets, "acct.subnet-z", ec2vpc.SubnetRecord{SubnetId: "subnet-z", VpcId: "vpc-gone", CidrBlock: "10.9.1.0/24"}, true},
-		{"attached eni", ec2vpc.KVBucketENIs, "acct.eni-z", attached, true},
+		{"subnet", ec2vpc.KVBucketSubnets, "acct.subnet-z", ec2vpc.SubnetRecord{SubnetId: "subnet-z", VpcId: "vpc-gone", CidrBlock: "10.9.1.0/24"}, false},
+		{"eni with an instance", ec2vpc.KVBucketENIs, "acct.eni-z", attached, true},
+		{"eni in use only", ec2vpc.KVBucketENIs, "acct.eni-z", inUseOnly, true},
+		{"eni with an attachment ID only", ec2vpc.KVBucketENIs, "acct.eni-z", attachmentOnly, true},
 		{"unattached eni", ec2vpc.KVBucketENIs, "acct.eni-z", unattached, false},
 	}
 	for _, tc := range cases {

@@ -8,6 +8,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	"github.com/nats-io/nats.go"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
@@ -358,4 +360,24 @@ func TestAWriteDuringTheTeardownSkipsTheClaimedCopy(t *testing.T) {
 
 	assert.Zero(t, s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{}).Retired)
 	assert.Equal(t, d.node, s.load(t, "i-1").Status.LastNode, "the record a handback returned survives")
+}
+
+// After the rejoin teardown the former node no longer answers ec2.cmd.<id>, so
+// a Start or Stop reaches the node that holds the instance, or the stopped path.
+func TestReconcileReleasesTheCommandSubscription(t *testing.T) {
+	s := newRecoveryStore(t)
+	d, _ := recoveryDaemon(t, s)
+	d.vmMgr.SetDeps(vm.Deps{NodeID: d.node, Hooks: vm.ManagerHooks{OnInstanceDown: d.onInstanceDownHook()}})
+	s.put(t, "i-moved", "node-3", "")
+	d.vmMgr.Insert(&vm.VM{ID: "i-moved", Status: vm.StateError})
+
+	sub, err := d.natsConn.Subscribe(ec2v1.InstanceCommandSubject("i-moved"), func(*nats.Msg) {})
+	require.NoError(t, err)
+	d.mu.Lock()
+	d.natsSubscriptions["i-moved"] = sub
+	d.mu.Unlock()
+
+	forgotten, _ := d.reconcileAssignments(time.Now())
+	require.Equal(t, 1, forgotten)
+	assert.False(t, sub.IsValid(), "the former node must stop answering the instance's command topic")
 }

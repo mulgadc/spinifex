@@ -152,6 +152,48 @@ describe("createMockMigrationClient", () => {
       await expect(verify).rejects.toBeInstanceOf(SignedFetchError)
       await expect(verify).rejects.toMatchObject({ name: "ConnectionBound" })
     })
+
+    it("binds a discovery-only code and then adds the data role", async () => {
+      const { Connection } = await client.CreateConnection({
+        Name: "a",
+        ClientToken: "t",
+      })
+
+      const id = Connection.ConnectionId
+
+      const first = await client.VerifyConnection({
+        ConnectionId: id,
+        ConnectionCode: sampleConnectionCode(id, undefined, {
+          discoveryOnly: true,
+        }),
+      })
+
+      expect(first.Connection.Status).toBe("active")
+      expect(first.Connection.DataRoleArn).toBeUndefined()
+
+      const second = await client.VerifyConnection({
+        ConnectionId: id,
+        ConnectionCode: sampleConnectionCode(id),
+      })
+
+      expect(second.Connection.DiscoveryRoleArn).toBe(
+        first.Connection.DiscoveryRoleArn,
+      )
+      expect(second.Connection.DataRoleArn).toMatch(/SpinifexMigrationData-/u)
+    })
+
+    it("refuses a code that replaces the bound discovery role", async () => {
+      const id = await connected()
+
+      const verify = client.VerifyConnection({
+        ConnectionId: id,
+        ConnectionCode: sampleConnectionCode(id, undefined, {
+          discoveryRole: `Other-${id}`,
+        }),
+      })
+
+      await expect(verify).rejects.toMatchObject({ name: "ConnectionBound" })
+    })
   })
 
   describe("assessments", () => {
@@ -317,7 +359,7 @@ describe("createMockMigrationClient", () => {
         S3Uri: bundle?.DifferencesS3Uri ?? "",
       })
 
-      expect(differences.Body).toContain("# DIFFERENCES")
+      await expect(differences.Body.text()).resolves.toContain("# DIFFERENCES")
     })
   })
 
@@ -365,7 +407,10 @@ describe("createMockMigrationClient", () => {
         S3Uri: done?.ResultsS3Uri ?? "",
       })
 
-      expect(results.Body).toContain('"copied_volume_ids"')
+      await expect(results.Body.text()).resolves.toContain(
+        '"copied_volume_ids"',
+      )
+      expect(results.FileName).not.toMatch(/\.tfvars(?:\.json)?$/u)
     })
 
     it("keeps the cancelled progress and stops the clock", async () => {

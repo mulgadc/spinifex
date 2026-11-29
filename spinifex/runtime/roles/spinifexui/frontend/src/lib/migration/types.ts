@@ -229,7 +229,7 @@ export interface DescribeCopyTasksOutput {
 
 export interface BundleObject {
   FileName: string
-  Body: string
+  Body: Blob
 }
 
 export type CheckStatus = "passed" | "failed" | "pending"

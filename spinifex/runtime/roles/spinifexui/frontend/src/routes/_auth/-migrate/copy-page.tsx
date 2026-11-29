@@ -144,7 +144,7 @@ function Running({ task }: { task: CopyTask }) {
               variant="outline"
             >
               <Download data-icon="inline-start" />
-              Download copy-results.auto.tfvars.json (sample)
+              Download copy results (mock sample)
             </Button>
             <Button
               onClick={() => {

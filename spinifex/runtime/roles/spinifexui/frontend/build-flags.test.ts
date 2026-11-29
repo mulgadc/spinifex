@@ -7,12 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
   buildOutDir,
+  checkOutDir,
   MIGRATION_FLAG,
   migrationFlagOn,
   PREVIEW_MARKER,
   recordBuild,
   STAMP_PATH,
 } from "./build-flags"
+import { MOCK_STORAGE_KEY } from "./src/lib/migration/mock-client"
 
 let dir = ""
 
@@ -59,7 +61,36 @@ describe("build flags", () => {
     })
   })
 
+  describe("checkOutDir", () => {
+    it.each(["dist", "./dist/", "absolute"])(
+      "refuses a preview into dist/ named %s without the opt-in",
+      (outDir) => {
+        const target = outDir === "absolute" ? path.join(dir, "dist") : outDir
+
+        expect(() => {
+          checkOutDir(dir, target, true, {})
+        }).toThrow(/SPINIFEXUI_PREVIEW_INTO_DIST/u)
+      },
+    )
+
+    it("allows dist/ for a default build or with the opt-in", () => {
+      expect(() => {
+        checkOutDir(dir, "dist", false, {})
+        checkOutDir(dir, "dist", true, { SPINIFEXUI_PREVIEW_INTO_DIST: "true" })
+        checkOutDir(dir, "dist-preview", true, {})
+      }).not.toThrow()
+    })
+  })
+
   describe("recordBuild", () => {
+    it("marks a preview dist/ named by its absolute path", async () => {
+      await mkdir(path.join(dir, "dist"))
+
+      recordBuild(dir, path.join(dir, "dist"), true)
+
+      expect(existsSync(path.join(dir, "dist", PREVIEW_MARKER))).toBeTruthy()
+    })
+
     it("stamps the flag value and marks a preview dist/", async () => {
       await mkdir(path.join(dir, "dist"))
 
@@ -87,5 +118,17 @@ describe("build flags", () => {
 
       expect(existsSync(path.join(dir, STAMP_PATH))).toBeFalsy()
     })
+  })
+
+  it("guards spx with the string that only a preview bundle holds", () => {
+    const guard = readFileSync(
+      path.join(
+        import.meta.dirname,
+        "../../../../../scripts/check-ui-preview.sh",
+      ),
+      "utf-8",
+    )
+
+    expect(guard).toContain(`SENTINEL=${MOCK_STORAGE_KEY}\n`)
   })
 })

@@ -108,7 +108,7 @@ export function stepsReachable(
   }
 }
 
-const LOCAL_KEY = "spinifex-migration-flow"
+export const LOCAL_FLOW_KEY = "spinifex-migration-flow"
 const EMPTY: LocalFlow = { applied: false, verified: false, cutover: {} }
 const listeners = new Set<() => void>()
 let cached: { raw: string | null; value: LocalFlow } | undefined
@@ -130,7 +130,7 @@ function parseLocal(raw: string): LocalFlow {
 }
 
 function readLocal(): LocalFlow {
-  const raw = sessionStorage.getItem(LOCAL_KEY)
+  const raw = sessionStorage.getItem(LOCAL_FLOW_KEY)
 
   if (cached?.raw === raw) {
     return cached.value
@@ -144,7 +144,7 @@ function readLocal(): LocalFlow {
 }
 
 export function updateLocalFlow(change: (flow: LocalFlow) => LocalFlow) {
-  sessionStorage.setItem(LOCAL_KEY, JSON.stringify(change(readLocal())))
+  sessionStorage.setItem(LOCAL_FLOW_KEY, JSON.stringify(change(readLocal())))
 
   for (const listener of listeners) {
     listener()
@@ -152,7 +152,7 @@ export function updateLocalFlow(change: (flow: LocalFlow) => LocalFlow) {
 }
 
 export function resetLocalFlow() {
-  sessionStorage.removeItem(LOCAL_KEY)
+  sessionStorage.removeItem(LOCAL_FLOW_KEY)
 
   for (const listener of listeners) {
     listener()

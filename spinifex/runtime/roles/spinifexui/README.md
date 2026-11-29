@@ -73,8 +73,8 @@ When the flag is off, which is the default, the build has no migration route, na
 - **Cluster build:** set the Ansible variable `spinifexui_aws_migration=true` (mulga `ansible/README.md`).
   The role builds the preview into `dist/`, builds `spx`, and then builds the default `dist/` again.
 
-A flag-on build into `dist/` writes `dist/PREVIEW-BUILD`.
-`make build` stops while this file is present, unless `SPINIFEXUI_ALLOW_PREVIEW=true` is set.
+A flag-on build into `dist/` needs `SPINIFEXUI_PREVIEW_INTO_DIST=true`, also with `--outDir`, and writes `dist/PREVIEW-BUILD`.
+`scripts/check-ui-preview.sh` stops `make go_build`, `make build` and the distro image build when `dist/` holds this file or the preview code, unless `SPINIFEXUI_ALLOW_PREVIEW=true` is set.
 Never commit a flag-on `dist/`; run `pnpm build` without the flag to restore it.
 
 ## Branding route

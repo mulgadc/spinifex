@@ -53,17 +53,13 @@ else
   _RUNSH = echo "-- $$t"; sh "$$t" || exit 1
 endif
 
-UI_PREVIEW_MARKER := spinifex/runtime/roles/spinifexui/frontend/dist/PREVIEW-BUILD
+UI_DIST := spinifex/runtime/roles/spinifexui/frontend/dist
 
-build: check-ui-preview go_build build-installer build-lb-agent generate-aws-model-coverage
+build: go_build build-installer build-lb-agent generate-aws-model-coverage
 
 # A flag-on UI build in dist/ must not reach a plain build of spx.
 check-ui-preview:
-	@if [ -f "$(UI_PREVIEW_MARKER)" ] && [ "$(SPINIFEXUI_ALLOW_PREVIEW)" != "true" ]; then \
-		echo "ERROR: $(UI_PREVIEW_MARKER) is present: dist/ holds a preview UI build."; \
-		echo "Run 'pnpm build' in the frontend directory without VITE_FEATURE_AWS_MIGRATION first."; \
-		exit 1; \
-	fi
+	@scripts/check-ui-preview.sh $(UI_DIST)
 
 # Build spinifex-ui frontend (requires pnpm)
 build-ui:
@@ -88,7 +84,7 @@ VERSION ?= $(shell git describe --tags --always --dirty --exclude '*-dev')
 COMMIT  ?= $(shell git rev-parse --short HEAD)
 LDFLAGS := -s -w -X github.com/mulgadc/spinifex/spinifex/operator/cli.Version=$(VERSION) -X github.com/mulgadc/spinifex/spinifex/operator/cli.Commit=$(COMMIT)
 
-go_build:
+go_build: check-ui-preview
 	@echo -e "\n....Building $(GO_PROJECT_NAME)"
 	go build $(GO_BUILD_MOD) -ldflags "$(LDFLAGS)" -o ./bin/$(GO_PROJECT_NAME) cmd/spinifex/main.go
 

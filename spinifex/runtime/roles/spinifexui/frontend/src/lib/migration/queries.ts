@@ -276,9 +276,7 @@ export function useDownload() {
     mutationFn: async (s3Uri: string) => {
       const object = await client.GetBundleObject({ S3Uri: s3Uri })
 
-      const url = URL.createObjectURL(
-        new Blob([object.Body], { type: "text/plain" }),
-      )
+      const url = URL.createObjectURL(object.Body)
 
       const anchor = document.createElement("a")
 

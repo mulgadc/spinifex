@@ -35,7 +35,9 @@ const FINAL_PASS_BLOCKS = 0.04
 const FOOTPRINT = 1.3
 const TARGET_FREE_GIB = 129
 const MAX_RESULTS = 100
-const STORAGE_KEY = "spinifex-migration-mock"
+
+// scripts/check-ui-preview.sh finds a preview bundle by this string.
+export const MOCK_STORAGE_KEY = "spinifex-migration-mock"
 
 const INSTANCE_SIZES = new Map([
   ["t3.micro", { vcpus: 2, memoryGiB: 1 }],
@@ -100,7 +102,7 @@ function isMockState(value: unknown): value is MockState {
 }
 
 function loadState(storage: KeyValueStore | undefined): MockState {
-  const stored = storage?.getItem(STORAGE_KEY)
+  const stored = storage?.getItem(MOCK_STORAGE_KEY)
 
   if (!stored) {
     return emptyState()
@@ -139,6 +141,13 @@ function fraction(elapsed: number, duration: number): number {
   return Math.min(1, Math.max(0, elapsed / duration))
 }
 
+export const MOCK_COPY_RESULTS_NAME =
+  "copy-results.MOCK-SAMPLE-DO-NOT-APPLY.json"
+
+function textBlob(text: string): Blob {
+  return new Blob([text], { type: "text/plain" })
+}
+
 function base64UrlEncode(text: string): string {
   return btoa(text)
     .replaceAll("+", "-")
@@ -155,7 +164,7 @@ interface CodeBody {
   TrustAnchorArn: string
   ProfileArn: string
   DiscoveryRoleArn: string
-  DataRoleArn: string
+  DataRoleArn?: string
 }
 
 function isCodeBody(value: unknown): value is CodeBody {
@@ -166,7 +175,7 @@ function isCodeBody(value: unknown): value is CodeBody {
     "TrustAnchorArn" in value &&
     "ProfileArn" in value &&
     "DiscoveryRoleArn" in value &&
-    "DataRoleArn" in value
+    (!("DataRoleArn" in value) || typeof value.DataRoleArn === "string")
   )
 }
 
@@ -174,6 +183,7 @@ function isCodeBody(value: unknown): value is CodeBody {
 export function sampleConnectionCode(
   connectionId: string,
   accounts?: { anchor: string; roles: string },
+  options?: { discoveryOnly?: boolean; discoveryRole?: string },
 ): string {
   const anchor = accounts?.anchor ?? SPIKE_FIXTURE.Source.AwsAccountId
   const roles = accounts?.roles ?? SPIKE_FIXTURE.Source.AwsAccountId
@@ -183,8 +193,10 @@ export function sampleConnectionCode(
     Region: region,
     TrustAnchorArn: `arn:aws:rolesanywhere:${region}:${anchor}:trust-anchor/4f1c2a9e-0b7d-4c55-9e1a-6a2f3c8d1e70`,
     ProfileArn: `arn:aws:rolesanywhere:${region}:${anchor}:profile/9a3e7b12-5c44-4f0a-8d6b-2e1f0c9a7b31`,
-    DiscoveryRoleArn: `arn:aws:iam::${roles}:role/SpinifexMigrationDiscovery-${connectionId}`,
-    DataRoleArn: `arn:aws:iam::${roles}:role/SpinifexMigrationData-${connectionId}`,
+    DiscoveryRoleArn: `arn:aws:iam::${roles}:role/${options?.discoveryRole ?? `SpinifexMigrationDiscovery-${connectionId}`}`,
+    ...(options?.discoveryOnly !== true && {
+      DataRoleArn: `arn:aws:iam::${roles}:role/SpinifexMigrationData-${connectionId}`,
+    }),
   }
 
   return CONNECTION_CODE_PREFIX + base64UrlEncode(JSON.stringify(body))
@@ -344,7 +356,7 @@ export function createMockMigrationClient(
   let state = loadState(storage)
 
   function save() {
-    storage?.setItem(STORAGE_KEY, JSON.stringify(state))
+    storage?.setItem(MOCK_STORAGE_KEY, JSON.stringify(state))
   }
 
   function byToken(token: string): string | undefined {
@@ -599,7 +611,7 @@ export function createMockMigrationClient(
         body.TrustAnchorArn,
         body.ProfileArn,
         body.DiscoveryRoleArn,
-        body.DataRoleArn,
+        ...(body.DataRoleArn === undefined ? [] : [body.DataRoleArn]),
       ]
 
       const accounts = [...new Set(arns.map(arnAccount))]
@@ -633,11 +645,24 @@ export function createMockMigrationClient(
         )
       }
 
+      // The first verification binds the discovery role; a later code may
+      // add a data role but never replace that binding.
+      if (
+        connection.DiscoveryRoleArn !== undefined &&
+        connection.DiscoveryRoleArn !== body.DiscoveryRoleArn
+      ) {
+        refuse(
+          "VerifyConnection",
+          "ConnectionBound",
+          `the connection is bound to role ${connection.DiscoveryRoleArn}`,
+        )
+      }
+
       connection.Status = "active"
       connection.AwsAccountId = account
       connection.Region = body.Region
       connection.DiscoveryRoleArn = body.DiscoveryRoleArn
-      connection.DataRoleArn = body.DataRoleArn
+      connection.DataRoleArn = body.DataRoleArn ?? connection.DataRoleArn
       save()
 
       return await Promise.resolve({ Connection: { ...connection } })
@@ -847,23 +872,25 @@ export function createMockMigrationClient(
       const name = S3Uri.split("/").at(-1) ?? "object"
 
       if (name === "DIFFERENCES.md") {
-        return { FileName: name, Body: differencesMarkdown(fixture) }
+        return { FileName: name, Body: textBlob(differencesMarkdown(fixture)) }
       }
 
+      // The sample keeps a name that OpenTofu does not load by itself, so it
+      // cannot become live input to an apply.
       if (name === "copy-results.auto.tfvars.json") {
         const task = state.copyTasks
           .map((t) => copyTaskView(t))
           .find((t) => t.ResultsS3Uri === S3Uri)
 
         return {
-          FileName: name,
-          Body: task ? copyResultsJson(task) : "{}",
+          FileName: MOCK_COPY_RESULTS_NAME,
+          Body: textBlob(task ? copyResultsJson(task) : "{}"),
         }
       }
 
       return await Promise.resolve({
         FileName: "spinny-shop-bundle-sample.txt",
-        Body: bundleSample(fixture),
+        Body: textBlob(bundleSample(fixture)),
       })
     },
 
@@ -917,7 +944,7 @@ export function createMockMigrationClient(
 
     reset() {
       state = emptyState()
-      storage?.removeItem(STORAGE_KEY)
+      storage?.removeItem(MOCK_STORAGE_KEY)
     },
   }
 

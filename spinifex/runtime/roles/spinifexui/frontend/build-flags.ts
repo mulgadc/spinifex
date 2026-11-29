@@ -24,22 +24,45 @@ export function buildOutDir(
     : "dist"
 }
 
-// After a build into dist/: the stamp names the flag value that built it, and
-// a flag-on dist/ gets the marker that stops a plain make build.
+function isEmbeddedDist(root: string, outDir: string): boolean {
+  return path.resolve(root, outDir) === path.resolve(root, "dist")
+}
+
+// Checks Vite's resolved output path, so an --outDir override cannot put a
+// preview into dist/ without the cluster build's opt-in.
+export function checkOutDir(
+  root: string,
+  outDir: string,
+  flagOn: boolean,
+  env: Record<string, string | undefined>,
+) {
+  if (
+    flagOn &&
+    isEmbeddedDist(root, outDir) &&
+    env.SPINIFEXUI_PREVIEW_INTO_DIST !== "true"
+  ) {
+    throw new Error(
+      `${MIGRATION_FLAG}=true builds into dist-preview/; dist/ needs SPINIFEXUI_PREVIEW_INTO_DIST=true`,
+    )
+  }
+}
+
+// After a build into dist/: a flag-on build gets the marker first, then the
+// stamp names the flag value that built it.
 export function recordBuild(root: string, outDir: string, flagOn: boolean) {
-  if (outDir !== "dist") {
+  if (!isEmbeddedDist(root, outDir)) {
     return
+  }
+
+  if (flagOn) {
+    writeFileSync(
+      path.join(root, "dist", PREVIEW_MARKER),
+      "This dist/ holds the Migrate from AWS preview. Do not commit or ship it.\n",
+    )
   }
 
   const stamp = path.join(root, STAMP_PATH)
 
   mkdirSync(path.dirname(stamp), { recursive: true })
   writeFileSync(stamp, `aws_migration=${String(flagOn)}\n`)
-
-  if (flagOn) {
-    writeFileSync(
-      path.join(root, outDir, PREVIEW_MARKER),
-      "This dist/ holds the Migrate from AWS preview. Do not commit or ship it.\n",
-    )
-  }
 }

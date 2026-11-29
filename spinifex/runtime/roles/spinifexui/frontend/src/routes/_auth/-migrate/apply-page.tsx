@@ -18,7 +18,7 @@ import { NeedsStep } from "./-components/needs-step"
 import { PreviewText } from "./-components/preview-text"
 
 const COMMANDS = `# In the bundle directory, with your Spinifex credentials:
-cp ~/Downloads/copy-results.auto.tfvars.json .
+# Put the copy-results.auto.tfvars.json of your copy task here.
 tofu init
 tofu plan
 tofu apply`

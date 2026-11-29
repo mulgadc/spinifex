@@ -1,5 +1,6 @@
 /// <reference types="vitest/config" />
 import { readFileSync } from "node:fs"
+import path from "node:path"
 import { fileURLToPath, URL } from "node:url"
 
 import tailwindcss from "@tailwindcss/vite"
@@ -9,7 +10,12 @@ import react from "@vitejs/plugin-react"
 import { cn as cnTables } from "cn/vite"
 import { createLogger, defineConfig, type Plugin } from "vite"
 
-import { buildOutDir, migrationFlagOn, recordBuild } from "./build-flags.ts"
+import {
+  buildOutDir,
+  checkOutDir,
+  migrationFlagOn,
+  recordBuild,
+} from "./build-flags.ts"
 
 // React Compiler emits a Todo diagnostic per function it cannot compile. Those
 // are its own unimplemented syntax, not defects here, and they bury the build
@@ -49,13 +55,21 @@ const consoleProxy = {
 
 const envDir = "../"
 
-// Records which flag value built dist/, for the cluster build's rebuild check.
-function buildFlagsStamp(flagOn: boolean, outDir: string): Plugin {
+// Refuses a preview into dist/ without the opt-in, and records which flag
+// value built dist/ for the cluster build's rebuild check.
+function buildFlagsStamp(flagOn: boolean): Plugin {
+  const root = fileURLToPath(new URL(".", import.meta.url))
+  let outDir = "dist"
+
   return {
     name: "spinifex-build-flags",
     apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir)
+      checkOutDir(root, outDir, flagOn, process.env)
+    },
     closeBundle() {
-      recordBuild(fileURLToPath(new URL(".", import.meta.url)), outDir, flagOn)
+      recordBuild(root, outDir, flagOn)
     },
   }
 }
@@ -77,7 +91,7 @@ export default defineConfig(({ mode }) => {
     },
     plugins: [
       basicSsl(),
-      buildFlagsStamp(flagOn, outDir),
+      buildFlagsStamp(flagOn),
       tanstackRouter({
         target: "react",
         autoCodeSplitting: true,

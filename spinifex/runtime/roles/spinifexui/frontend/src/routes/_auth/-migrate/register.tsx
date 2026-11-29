@@ -8,7 +8,7 @@ import type { ReactNode } from "react"
 
 import { MigrationClientContext } from "@/lib/migration/queries"
 
-import { migrationClient } from "./-components/client"
+import { useMigrationSessionClient } from "./-components/client"
 import { ApplyPage } from "./apply-page"
 import { AssessmentPage } from "./assessment-page"
 import { ConnectPage } from "./connect-page"
@@ -19,6 +19,8 @@ import { OverviewPage } from "./overview-page"
 import { VerifyPage } from "./verify-page"
 
 function MigrateArea() {
+  const migrationClient = useMigrationSessionClient()
+
   return (
     <MigrationClientContext value={migrationClient}>
       <Outlet />

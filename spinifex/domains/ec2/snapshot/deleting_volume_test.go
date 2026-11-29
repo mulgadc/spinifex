@@ -114,6 +114,7 @@ func TestS2_PendingSnapshotOfAReclaimedVolumeErrors(t *testing.T) {
 // source volume was reclaimed: recovery marks it error, not completed.
 func TestS2_RecoveredSnapshotOfAReclaimedVolumeIsNotCompleted(t *testing.T) {
 	f := newPendingFixture(t)
+	f.dependentProvider()
 	f.seedDoc(ebsmetadata.Snapshot{
 		SnapshotID: "snap-reclaimedok01", VolumeID: pendingVolumeID, OwnerID: testAccountID,
 		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
@@ -170,4 +171,54 @@ func TestS2_CreateSnapshotAfterItsVolumeIsReclaimedBacksOut(t *testing.T) {
 	code, _ := clientErrorDetail(t, err)
 	assert.Equal(t, awserrors.ErrorIncorrectState, code)
 	f.assertNoSnapshotTaken()
+}
+
+// dependentProvider makes the fixture's provider one whose snapshots name the
+// source volume's data, as viperblock's do. Call before f.node.
+func (f *pendingFixture) dependentProvider() {
+	f.t.Helper()
+	mem := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{SnapshotDependsOnSource: true})
+	_, err := mem.CreateVolume(f.t.Context(), ebsprovider.CreateVolumeRequest{
+		Versioned: ebsprovider.NewVersioned(), VolumeID: pendingVolumeID,
+		CapacityRange: ebsprovider.CapacityRange{RequiredBytes: 4 << 30},
+	})
+	require.NoError(f.t, err)
+	f.mem, f.provider = mem, &scriptedProvider{MemoryProvider: mem}
+}
+
+// Verifies: ADR-0003:S2. A provider whose backups are independent copies (OCI,
+// qemu-nbd) still holds a usable backup after its source is deleted, so
+// recovery completes it.
+func TestS2_RecoveredBackupOfAnIndependentProviderStaysCompleted(t *testing.T) {
+	f := newPendingFixture(t)
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-independent01", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, false)
+	providerSnapshot(f, "snap-independent01")
+	require.NoError(t, f.metadata.DeleteVolume(t.Context(), testAccountID, pendingVolumeID))
+	require.NoError(t, f.mem.DeleteVolume(t.Context(), ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: pendingVolumeID}))
+
+	f.sweep(f.node(nodeA))
+	doc, ok := f.doc("snap-independent01")
+	require.True(t, ok)
+	assert.Equalf(t, ebsmetadata.SnapshotStateCompleted, doc.State, "Q-66: an independent provider's completed backup survives its source (snapshot/pending_reaper.go)")
+	ids, _ := ebsmetadata.SnapshotIDsOf(f.refsOf(pendingVolumeID))
+	assert.Empty(t, ids, "a gone source gains no reference")
+}
+
+// Verifies: ADR-0003:S2. While a create holds the snapshot's claim, recovery
+// restores no reference: the create's rollback could remove the document,
+// and a reference left behind would block DeleteVolume for good.
+func TestS2_RecoveryRestoresNoReferenceWithoutTheClaim(t *testing.T) {
+	f := newPendingFixture(t)
+	f.seedDoc(ebsmetadata.Snapshot{
+		SnapshotID: "snap-claimheld0001", VolumeID: pendingVolumeID, OwnerID: testAccountID,
+		State: snapshotStatePending, VolumeSize: 4, AmbiguousCreate: true,
+	}, false)
+	f.holdClaim(nodeB, "snap-claimheld0001")
+
+	f.sweep(f.node(nodeA))
+	ids, _ := ebsmetadata.SnapshotIDsOf(f.refsOf(pendingVolumeID))
+	assert.Emptyf(t, ids, "ADR-0003:S2: recovery restores a reference only under the snapshot's claim (snapshot/pending_reaper.go settle)")
 }

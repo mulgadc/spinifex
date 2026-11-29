@@ -1936,3 +1936,26 @@ func TestS7_HostIngressKeepsTheRouteOfAnIGWWithAnUnknownState(t *testing.T) {
 		t.Errorf("host ingress routes changed after the IGW state became unknown: before %v, after %v", before, after)
 	}
 }
+
+// An attached ENI whose VPC has no record is lost state for the AZ its subnet
+// is in; another AZ, which reads the same bucket, keeps reconciling.
+func TestLoadIntentFromKV_AnENIWithNoVPCRecordStopsOnlyItsSubnetsAZ(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		zone    string
+		partial bool
+	}{{"us-east-1a", true}, {"us-east-1b", false}, {"", true}} {
+		t.Run("subnet zone "+tc.zone, func(t *testing.T) {
+			t.Parallel()
+			js := startKV(t)
+			f := twoVPCFixture(t)
+			f.set(ec2vpc.KVBucketSubnets, "acct.subnet-z", mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-z", VpcId: "vpc-gone", CidrBlock: "10.9.1.0/24", AvailabilityZone: tc.zone}))
+			f.set(ec2vpc.KVBucketENIs, "acct.eni-z", mustJSON(t, eniRecord("eni-z", "subnet-z", "vpc-gone", "10.9.1.20", "02:00:00:00:00:1a", "sg-a", "")))
+			f.seed(t, js)
+			_, err := partialLoad(t, js)
+			if got := err != nil; got != tc.partial {
+				t.Errorf("intent incomplete in us-east-1a = %v, want %v (%v)", got, tc.partial, err)
+			}
+		})
+	}
+}

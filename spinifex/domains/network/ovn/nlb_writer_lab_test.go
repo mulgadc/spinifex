@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -163,17 +165,82 @@ type labSnapshot struct {
 	LBs     []ovn.NLBLoadBalancer
 }
 
-// snapshot reads every router and load balancer of this case from the server.
+// labRows holds every raw row of this case by table and _uuid, with each set
+// sorted, so two reads of the same server state are equal.
+type labRows map[string]map[string]ovsdb.Row
+
+// rows reads every column of the scoped rows, including _version, and logs them.
+func (l *nlbLab) rows() labRows {
+	out := labRows{}
+	for _, table := range []string{"Logical_Router", "Load_Balancer"} {
+		out[table] = map[string]ovsdb.Row{}
+		res := l.must([]ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: table, Where: []ovsdb.Condition{}}})
+		for _, row := range res[0].Rows {
+			if name, _ := row["name"].(string); !strings.HasPrefix(name, l.prefix) {
+				continue
+			}
+			norm := ovsdb.Row{}
+			for col, v := range row {
+				if set, ok := v.(ovsdb.OvsSet); ok {
+					elems := slices.Clone(set.GoSet)
+					slices.SortFunc(elems, func(a, b any) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+					v = ovsdb.OvsSet{GoSet: elems}
+				}
+				norm[col] = v
+			}
+			id, ok := row["_uuid"].(ovsdb.UUID)
+			require.True(l.t, ok, "%s row has no _uuid", table)
+			out[table][id.GoUUID] = norm
+		}
+	}
+	b, err := json.Marshal(out)
+	require.NoError(l.t, err)
+	l.t.Logf("rows %s", b)
+	return out
+}
+
+// changed names each row that differs between two reads, with its changed
+// columns, or "added" or "removed".
+func changed(before, after labRows) map[string][]string {
+	out := map[string][]string{}
+	for table, rows := range after {
+		for id, row := range rows {
+			prev, ok := before[table][id]
+			if !ok {
+				out[table+" "+id] = []string{"added"}
+				continue
+			}
+			var cols []string
+			for col, v := range row {
+				if !reflect.DeepEqual(prev[col], v) {
+					cols = append(cols, col)
+				}
+			}
+			if len(cols) > 0 {
+				slices.Sort(cols)
+				out[table+" "+id] = cols
+			}
+		}
+	}
+	for table, rows := range before {
+		for id := range rows {
+			if _, ok := after[table][id]; !ok {
+				out[table+" "+id] = []string{"removed"}
+			}
+		}
+	}
+	return out
+}
+
+// snapshot decodes every router and load balancer of this case.
 func (l *nlbLab) snapshot() labSnapshot {
 	var s labSnapshot
-	scoped := map[string][]ovsdb.Row{}
 	for _, table := range []string{"Logical_Router", "Load_Balancer"} {
 		res := l.must([]ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: table, Where: []ovsdb.Condition{}}})
 		for _, row := range res[0].Rows {
 			if name, _ := row["name"].(string); !strings.HasPrefix(name, l.prefix) {
 				continue
 			}
-			scoped[table] = append(scoped[table], row)
 			m, err := l.dbm.NewModel(table)
 			require.NoError(l.t, err)
 			info, err := l.dbm.NewModelInfo(m)
@@ -190,15 +257,13 @@ func (l *nlbLab) snapshot() labSnapshot {
 	}
 	slices.SortFunc(s.Routers, func(a, b ovn.NLBRouter) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(s.LBs, func(a, b ovn.NLBLoadBalancer) int { return strings.Compare(a.UUID, b.UUID) })
-	b, err := json.Marshal(scoped)
-	require.NoError(l.t, err)
-	l.t.Logf("snapshot %s", b)
 	return s
 }
 
-// refused applies a held write and requires err and an unchanged server state.
+// refused applies a held write and requires err and every scoped row, with all
+// its columns and _version, unchanged.
 func (l *nlbLab) refused(wr ovn.NLBWrite, want error) {
-	before := l.snapshot()
+	before := l.rows()
 	_, err := l.apply(wr)
 	require.ErrorIs(l.t, err, want)
 	for _, other := range []error{ovn.ErrNLBStaleAuthority, ovn.ErrNLBEffectDrift, ovn.ErrNLBWriteRejected, ovn.ErrNLBWriteUnknown} {
@@ -206,7 +271,7 @@ func (l *nlbLab) refused(wr ovn.NLBWrite, want error) {
 			require.NotErrorIs(l.t, err, other)
 		}
 	}
-	require.Equal(l.t, before, l.snapshot(), "a refused write changed the server")
+	require.Equal(l.t, before, l.rows(), "a refused write changed the server")
 }
 
 func (l *nlbLab) control(s labSnapshot) (ovn.NLBRouter, ovn.NLBLoadBalancer) {
@@ -364,4 +429,68 @@ func TestNLBWriterLabHeldUpdateAfterWitnessOnlyAdvance(t *testing.T) {
 
 	l.refused(held, ovn.ErrNLBStaleAuthority)
 	l.requireEffect(uuid, "10.4.1.21:80", 4, 1)
+}
+
+// Each case changes one guarded column after the write is prepared. Only that
+// column and the row version change, and the receiver then refuses the write
+// and changes nothing.
+func TestNLBWriterLabSingleGuardField(t *testing.T) {
+	cases := []struct {
+		name          string
+		create        bool
+		table, column string
+		want          error
+		edit          func(l *nlbLab, held ovn.NLBWrite) []ovsdb.Operation
+	}{
+		{"router name", false, "Logical_Router", "name", ovn.ErrNLBStaleAuthority, func(l *nlbLab, _ ovn.NLBWrite) []ovsdb.Operation {
+			r := &ovn.NLBRouter{UUID: l.router, Name: l.prefix + "svc-renamed"}
+			ops, err := l.raw.Where(r).Update(r, &r.Name)
+			require.NoError(l.t, err)
+			return ops
+		}},
+		{"router attachment", true, "Logical_Router", "load_balancer", ovn.ErrNLBStaleAuthority, func(l *nlbLab, _ ovn.NLBWrite) []ovsdb.Operation {
+			_, ctrlLB := l.control(l.snapshot())
+			r := &ovn.NLBRouter{UUID: l.router}
+			ops, err := l.raw.Where(r).Mutate(r, model.Mutation{Field: &r.LoadBalancer, Mutator: ovsdb.MutateOperationInsert, Value: []string{ctrlLB.UUID}})
+			require.NoError(l.t, err)
+			return ops
+		}},
+		{"load balancer protocol", false, "Load_Balancer", "protocol", ovn.ErrNLBEffectDrift, func(l *nlbLab, held ovn.NLBWrite) []ovsdb.Operation {
+			udp := "udp"
+			lb := &ovn.NLBLoadBalancer{UUID: held.Current.UUID, Protocol: &udp}
+			ops, err := l.raw.Where(lb).Update(lb, &lb.Protocol)
+			require.NoError(l.t, err)
+			return ops
+		}},
+		{"load balancer external IDs", false, "Load_Balancer", "external_ids", ovn.ErrNLBEffectDrift, func(l *nlbLab, held ovn.NLBWrite) []ovsdb.Operation {
+			lb := &ovn.NLBLoadBalancer{UUID: held.Current.UUID, ExternalIDs: map[string]string{labScopeKey: l.scope, labDigestKey: "digest-other"}}
+			ops, err := l.raw.Where(lb).Update(lb, &lb.ExternalIDs)
+			require.NoError(l.t, err)
+			return ops
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newNLBLab(t, "field")
+			held := l.prepare(2, 1, "10.4.1.31:80")
+			if tc.create {
+				require.Nil(t, held.Current)
+			} else {
+				_, err := l.apply(held)
+				require.NoError(t, err)
+				held = l.prepare(3, 2, "10.4.1.32:80")
+				require.NotNil(t, held.Current)
+			}
+			row := l.router
+			if tc.table == "Load_Balancer" {
+				row = held.Current.UUID
+			}
+
+			before := l.rows()
+			l.must(tc.edit(l, held))
+			require.Equal(t, map[string][]string{tc.table + " " + row: {"_version", tc.column}}, changed(before, l.rows()),
+				"the edit changed only %s", tc.column)
+			l.refused(held, tc.want)
+		})
+	}
 }

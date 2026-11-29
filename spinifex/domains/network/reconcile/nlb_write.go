@@ -135,11 +135,8 @@ func parseRouterStamp(ids map[string]string) (routerStamp, error) {
 }
 
 // compile gives the load balancer for c: one IPv4 TCP VIP to every admitted
-// target at its port, in target order.
+// target at its port, in target order, and no VIP when no target is admitted.
 func (w *GuardedNLBWriter) compile(scope string, c NLBCandidate) (ovn.NLBLoadBalancer, error) {
-	if len(c.Targets) == 0 {
-		return ovn.NLBLoadBalancer{}, fmt.Errorf("%w: no admitted targets", ErrNLBEvidence)
-	}
 	backends := make([]string, 0, len(c.Targets))
 	for _, t := range c.Targets {
 		ip, ok := w.Backends[t.InstanceID]
@@ -148,10 +145,14 @@ func (w *GuardedNLBWriter) compile(scope string, c NLBCandidate) (ovn.NLBLoadBal
 		}
 		backends = append(backends, ip+":"+strconv.FormatInt(t.Port, 10))
 	}
+	vips := map[string]string{}
+	if len(backends) > 0 {
+		vips[c.VIP+":"+strconv.FormatInt(c.ListenerPort, 10)] = strings.Join(backends, ",")
+	}
 	protocol := "tcp"
 	return ovn.NLBLoadBalancer{
 		Name:        scope,
-		Vips:        map[string]string{c.VIP + ":" + strconv.FormatInt(c.ListenerPort, 10): strings.Join(backends, ",")},
+		Vips:        vips,
 		Protocol:    &protocol,
 		ExternalIDs: map[string]string{nlbKeyScope: scope, nlbKeyDigest: c.Digest},
 	}, nil
@@ -208,6 +209,9 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		lb := owned[0]
 		if !slices.Equal(router.LoadBalancer, []string{lb.UUID}) {
 			return fmt.Errorf("%w: service router does not hold exactly the owned load balancer", ErrNLBEvidence)
+		}
+		if lb.ExternalIDs[nlbKeyDigest] == "" {
+			return fmt.Errorf("%w: owned load balancer has no digest", ErrNLBEvidence)
 		}
 		if c.OwnerRevision < prior.revision {
 			return fmt.Errorf("%w: owner revision %d is older than %d", ErrNLBOlder, c.OwnerRevision, prior.revision)

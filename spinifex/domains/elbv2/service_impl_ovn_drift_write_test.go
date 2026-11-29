@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"maps"
 	"os"
 	"strconv"
 	"sync"
@@ -236,7 +237,11 @@ func (l *nlbLab) requireWritten(r *ovn.NLBWriter, c *reconcile.NLBCandidate, gra
 	assert.Equal(t, grant.Token.Holder, ids["spinifex:nlb_grant_holder"])
 	assert.Equal(t, uintString(grant.Token.Generation), ids["spinifex:nlb_grant_generation"])
 	assert.Equal(t, uintString(c.OwnerRevision), ids["spinifex:nlb_owner_revision"])
-	assert.Equal(t, map[string]string{c.VIP + ":80": backends}, s.LBs[0].Vips)
+	if backends == "" {
+		assert.Empty(t, s.LBs[0].Vips)
+	} else {
+		assert.Equal(t, map[string]string{c.VIP + ":80": backends}, s.LBs[0].Vips)
+	}
 	assert.Equal(t, c.Digest, s.LBs[0].ExternalIDs["spinifex:nlb_digest"])
 	require.Len(t, s.Control, 1)
 	require.Len(t, s.CtrlLBs, 1)
@@ -452,5 +457,53 @@ func TestOVNFixtureDriftWrite_EffectDriftIsIncompleteAndRepaired(t *testing.T) {
 	assert.Equal(t, 2, rxA.applied())
 	repaired := lab.requireWritten(rxA.NLBWriter, c, retry.grant, firstBackends)
 	assert.Equal(t, written.LBs[0].UUID, repaired.LBs[0].UUID, "the same load balancer row")
+	a.stop()
+}
+
+// Deregistering every target seals an empty set. The next pass empties the
+// VIPs of the same load balancer, keeps the attachment and allocation,
+// advances the stamp, and a further pass finds the empty effect present.
+func TestOVNFixtureDriftWrite_DeregisterLastTargetEmptiesTheSameLB(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	p, src, c := h.writeFixture()
+	lab.seed(c)
+	rx := lab.receiver()
+	w, a := h.writerLoop(src, rx)
+	a.trigger <- struct{}{}
+	first := w.await(t, intentDeadline, "the first write")
+	require.NoError(t, first.err)
+	written := lab.requireWritten(rx.NLBWriter, c, first.grant, firstBackends)
+
+	require.NoError(t, h.deregister(p.tgArn, tuple(targetID(1), 8080), tuple(targetID(2), 9000)))
+	empty, err := src.NLBCandidate(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, empty)
+	require.Equal(t, c.OwnerRevision+1, empty.OwnerRevision)
+	require.Empty(t, empty.Targets)
+
+	a.trigger <- struct{}{}
+	second := w.await(t, nextPassDeadline, "the pass after the last deregistration")
+	require.NoError(t, second.err)
+	assert.Equal(t, 2, rx.applied())
+	emptied := lab.requireWritten(rx.NLBWriter, empty, second.grant, "")
+	assert.Equal(t, written.Routers[0].UUID, emptied.Routers[0].UUID, "the same service router")
+	assert.Equal(t, written.LBs[0].UUID, emptied.LBs[0].UUID, "the same load balancer row")
+	stamp := maps.Clone(written.Routers[0].ExternalIDs)
+	stamp["spinifex:nlb_owner_revision"] = uintString(empty.OwnerRevision)
+	stamp["spinifex:nlb_grant_holder"] = second.grant.Token.Holder
+	stamp["spinifex:nlb_grant_generation"] = uintString(second.grant.Token.Generation)
+	assert.Equal(t, stamp, emptied.Routers[0].ExternalIDs, "only the revision and the grant advance")
+	assert.Equal(t, map[string]string{"spinifex:nlb_scope": lab.scope, "spinifex:nlb_digest": empty.Digest}, emptied.LBs[0].ExternalIDs)
+	require.NotNil(t, emptied.LBs[0].Protocol)
+	assert.Equal(t, "tcp", *emptied.LBs[0].Protocol)
+	assert.Equal(t, written.Control, emptied.Control)
+	assert.Equal(t, written.CtrlLBs, emptied.CtrlLBs)
+
+	a.trigger <- struct{}{}
+	third := w.await(t, nextPassDeadline, "the converged pass")
+	require.NoError(t, third.err)
+	assert.Equal(t, 2, rx.applied(), "the empty effect is present, so nothing is submitted")
+	assert.Equal(t, emptied, lab.state(rx.NLBWriter))
 	a.stop()
 }

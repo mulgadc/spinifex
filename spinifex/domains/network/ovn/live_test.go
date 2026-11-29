@@ -1,8 +1,12 @@
 package ovn
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,12 +134,20 @@ func TestTransactOps_FailedResults(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ensureNamedRowOps: %v", err)
 		}
+		logs := captureSlog(t)
 		err = cli.transactOps(ctx, ops)
 		if err == nil {
 			t.Fatal("transactOps succeeded, want the probe to report the row already exists")
 		}
 		if errors.Is(err, ErrNLBStaleAuthority) || errors.Is(err, ErrNLBEffectDrift) {
 			t.Fatalf("ensure collision reported as a guarded NLB outcome: %v", err)
+		}
+		out := logs.String()
+		if n := strings.Count(out, ensureProbeLine); n != 1 || !strings.Contains(out, ensureProbeLine+` index=0 op="wait on Logical_Router"`) {
+			t.Fatalf("want one collision line for op 0, got %d:\n%s", n, out)
+		}
+		if strings.Contains(out, operationFailedLine) {
+			t.Fatalf("ensure collision logged as an operation failure:\n%s", out)
 		}
 	})
 
@@ -150,10 +162,50 @@ func TestTransactOps_FailedResults(t *testing.T) {
 			}
 			ops = append(ops, createOps...)
 		}
+		logs := captureSlog(t)
 		if err := cli.transactOps(ctx, ops); err == nil {
 			t.Fatal("transactOps succeeded, want a constraint violation")
 		}
+		out := logs.String()
+		if strings.Contains(out, ensureProbeLine) {
+			t.Fatalf("constraint violation logged as an ensure collision:\n%s", out)
+		}
+		if !strings.Contains(out, operationFailedLine) {
+			t.Fatalf("constraint violation not logged as an operation failure:\n%s", out)
+		}
 	})
+}
+
+const (
+	ensureProbeLine     = `msg="OVSDB ensure probe found existing row"`
+	operationFailedLine = `msg="OVSDB operation failed"`
+)
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// captureSlog sends the default logger to a buffer at debug level until the
+// test ends. No other test in this package runs in parallel or sets it.
+func captureSlog(t *testing.T) *lockedBuffer {
+	buf := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
 }
 
 // TestClassifyNLBResults pins the guarded write outcome to the index of the

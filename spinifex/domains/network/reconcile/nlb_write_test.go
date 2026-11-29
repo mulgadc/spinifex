@@ -262,6 +262,13 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 			lbs:     []ovn.NLBLoadBalancer{lb},
 		}
 	}
+	// empty is c with no targets, sealed at the same revision with its own digest.
+	empty := c.clone()
+	empty.Targets, empty.Digest = nil, "digest-empty"
+	emptyLB := effect(empty.Digest, testBackend)
+	emptyLB.Vips = map[string]string{}
+	noDigest := effect(c.Digest, testBackend)
+	delete(noDigest.ExternalIDs, nlbKeyDigest)
 	editStamp := func(rx *fakeReceiver, edit func(map[string]string)) *fakeReceiver {
 		ids := maps.Clone(rx.routers[0].ExternalIDs)
 		edit(ids)
@@ -328,6 +335,11 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 		{"seed stamp with a grant holder", editStamp(seededReceiver(c, testStream), func(m map[string]string) { m[nlbKeyGrantHolder] = "node-1" }), c, grant, ErrNLBEvidence, false},
 		{"owner revision without a grant", editStamp(seededReceiver(c, testStream), func(m map[string]string) { m[nlbKeyOwnerRevision] = "3" }), c, grant, ErrNLBEvidence, false},
 		{"unrecognized router state", editStamp(seededReceiver(c, testStream), func(m map[string]string) { m[nlbKeyState] = "draining" }), c, grant, ErrNLBEvidence, false},
+		{"update to an empty target set", written(30, effect(nlbCandidate(2).Digest, testBackend)), empty, grant, nil, true},
+		{"create with an empty first snapshot", seededReceiver(c, testStream), empty, grant, nil, true},
+		{"empty target set already present", written(30, emptyLB), empty, grant, nil, false},
+		{"newer candidate over an attached load balancer with no digest", written(30, noDigest), *nlbCandidate(4), grant, ErrNLBEvidence, false},
+		{"same revision over an attached load balancer with no digest", written(30, noDigest), c, grant, ErrNLBEvidence, false},
 		{"target without a backend address", seededReceiver(c, testStream), func() NLBCandidate {
 			o := c.clone()
 			o.Targets = append(o.Targets, NLBTarget{InstanceID: "i-00000000000000009", Port: 8080})
@@ -362,9 +374,13 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 			assert.Equal(t, 1, rechecks)
 			wr := writes[0]
 			assert.Equal(t, before.routers[0], wr.Router, "the write is guarded by the router as read")
-			assert.Equal(t, nlbStamp(name, c.AllocationToken, c.OwnerRevision, grant.Token, testStream), wr.Stamp)
-			assert.Equal(t, map[string]string{"10.81.1.4:80": testBackend + ":8080"}, wr.Effect.Vips)
-			assert.Equal(t, map[string]string{nlbKeyScope: name, nlbKeyDigest: c.Digest}, wr.Effect.ExternalIDs)
+			assert.Equal(t, nlbStamp(name, c.AllocationToken, tt.cand.OwnerRevision, grant.Token, testStream), wr.Stamp)
+			wantVips := map[string]string{"10.81.1.4:80": testBackend + ":8080"}
+			if len(tt.cand.Targets) == 0 {
+				wantVips = map[string]string{}
+			}
+			assert.Equal(t, wantVips, wr.Effect.Vips)
+			assert.Equal(t, map[string]string{nlbKeyScope: name, nlbKeyDigest: tt.cand.Digest}, wr.Effect.ExternalIDs)
 			if len(before.lbs) == 0 {
 				assert.Nil(t, wr.Current)
 			} else {

@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/ulikunitz/xz"
 )
 
 // SEC-021 requires the host kernel to carry upstream commit 6785011f8b16: on
@@ -254,22 +255,23 @@ var readBootBinary = os.ReadFile
 // kernelVersionLine matches the version line embedded in a kernel image.
 var kernelVersionLine = regexp.MustCompile(`Linux version [ -~]{10,300}`)
 
-// gzipMagic and zstdMagic are the stream magics a kernel image's compressed
-// payload starts with: gzip on arm64 EFI stubs and older x86 builds, Zstandard
-// on Ubuntu's amd64 builds.
+// gzipMagic, zstdMagic and xzMagic are the stream magics a kernel image's
+// compressed payload starts with: gzip on arm64 EFI stubs and older x86
+// builds, Zstandard on Ubuntu's amd64 builds, XZ on Debian 13's amd64 builds.
 var (
 	gzipMagic = []byte{0x1f, 0x8b}
 	zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
+	xzMagic   = []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00}
 )
 
 // bootVersionLines extracts every version line a kernel image embeds. The
 // shapes vary: an arm64 EFI stub is a gzip stream from byte 0; an x86
 // bzImage carries only a short release string uncompressed in its setup
 // header and the full banner inside its compressed payload — gzip on some
-// builds, Zstandard on Ubuntu's amd64 builds — and an image can carry more
-// than one copy. The scan therefore reads the raw bytes and decompresses
-// every gzip and zstd stream in the image. A nil return means no readable
-// version line.
+// builds, Zstandard on Ubuntu's amd64 builds, XZ on Debian 13's amd64
+// builds — and an image can carry more than one copy. The scan therefore
+// reads the raw bytes and decompresses every gzip, zstd and xz stream in
+// the image. A nil return means no readable version line.
 func bootVersionLines(b []byte) []string {
 	seen := make(map[string]bool)
 	var out []string
@@ -285,10 +287,11 @@ func bootVersionLines(b []byte) []string {
 	add(b)
 	for _, form := range []struct {
 		magic []byte
-		gzip  bool
+		kind  int
 	}{
-		{gzipMagic, true},
-		{zstdMagic, false},
+		{gzipMagic, gzipForm},
+		{zstdMagic, zstdForm},
+		{xzMagic, xzForm},
 	} {
 		for at := 0; ; {
 			i := bytes.Index(b[at:], form.magic)
@@ -296,7 +299,7 @@ func bootVersionLines(b []byte) []string {
 				break
 			}
 			at += i
-			if data := decompressMember(b[at:], form.gzip); len(data) > 0 {
+			if data := decompressMember(b[at:], form.kind); len(data) > 0 {
 				add(data)
 			}
 			at += len(form.magic)
@@ -305,12 +308,19 @@ func bootVersionLines(b []byte) []string {
 	return out
 }
 
+// The compressed-stream forms a kernel image's payload can take.
+const (
+	gzipForm = iota
+	zstdForm
+	xzForm
+)
+
 // decompressMember decodes one compressed stream from the start of b and
 // returns whatever decoded before the stream ended or the image bytes after
 // it confused the reader: a kernel image carries one payload per magic, and
 // the bytes following it are not another member of the same kind.
-func decompressMember(b []byte, gzipForm bool) []byte {
-	if gzipForm {
+func decompressMember(b []byte, form int) []byte {
+	if form == gzipForm {
 		zr, err := gzip.NewReader(bytes.NewReader(b))
 		if err != nil {
 			return nil
@@ -325,12 +335,26 @@ func decompressMember(b []byte, gzipForm bool) []byte {
 		}
 		return data
 	}
-	zr, err := zstd.NewReader(bytes.NewReader(b))
+	if form == zstdForm {
+		zr, err := zstd.NewReader(bytes.NewReader(b))
+		if err != nil {
+			return nil
+		}
+		defer zr.Close()
+		data, err := io.ReadAll(zr)
+		if err != nil && len(data) == 0 {
+			return nil
+		}
+		return data
+	}
+	// XZ: Debian 13's amd64 builds compress the payload with it. The reader
+	// consumes concatenated members until the trailing image bytes stop it;
+	// whatever decoded before that is the banner's home.
+	xr, err := xz.NewReader(bytes.NewReader(b))
 	if err != nil {
 		return nil
 	}
-	defer zr.Close()
-	data, err := io.ReadAll(zr)
+	data, err := io.ReadAll(xr)
 	if err != nil && len(data) == 0 {
 		return nil
 	}

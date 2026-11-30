@@ -13,6 +13,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/ulikunitz/xz"
 )
 
 // kernelFixture builds a root whose /proc reports the given kernel release,
@@ -610,6 +611,25 @@ func TestBootVersionLines_ZstdPayload(t *testing.T) {
 
 	lines := bootVersionLines(image)
 	assert.Contains(t, lines, line, "the banner comes out of the zstd payload")
+}
+
+func TestBootVersionLines_XzPayload(t *testing.T) {
+	// Debian 13's amd64 builds compress the payload with XZ: the banner sits
+	// in an xz stream inside the image, not a gzip or zstd frame.
+	line := fixtureVersionLine("6.12.113-amd64")
+	var payload bytes.Buffer
+	xw, err := xz.NewWriter(&payload)
+	require.NoError(t, err)
+	_, err = xw.Write([]byte(strings.Repeat("\x00", 512) + line + "\n"))
+	require.NoError(t, err)
+	require.NoError(t, xw.Close())
+
+	image := append([]byte("MZ\x00\x00short-6.12.113-amd64"), xzMagic...)
+	image = append(image, payload.Bytes()...)
+	image = append(image, bytes.Repeat([]byte{0x00, 0xff}, 64)...)
+
+	lines := bootVersionLines(image)
+	assert.Contains(t, lines, line, "the banner comes out of the xz payload")
 }
 
 func TestBootVersionLines_NoLine(t *testing.T) {

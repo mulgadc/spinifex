@@ -635,21 +635,36 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			processChan <- 0
 			return
 		}
-		stderr, err := cmd.StderrPipe()
+
+		// The stderr pipe is owned here, not by exec.Cmd: StderrPipe closes
+		// its read end at Wait, which can drop data the child wrote but the
+		// scanner has not read yet — including the wrapper diagnostic a
+		// pre-exec failure depends on. An os.Pipe whose write end the parent
+		// closes after Start drains fully: EOF arrives when the child exits
+		// and its copy closes, so the reader sees every line before done.
+		stderrR, stderrW, err := os.Pipe()
 		if err != nil {
 			slog.Error("Failed to pipe STDERR VM", "err", err)
 			processChan <- 0
 			return
 		}
+		cmd.Stderr = stderrW
 
 		if err := cmd.Start(); err != nil {
 			slog.Error("Failed to start VM", "err", err)
+			_ = stderrW.Close()
+			_ = stderrR.Close()
 			processChan <- 0
 			return
 		}
 
 		slog.Info("VM started successfully", "pid", cmd.Process.Pid)
 		instance.qemuPID.Store(int64(cmd.Process.Pid))
+
+		// The parent's write-end copy closes now: the child holds its own
+		// dup, so the reader sees EOF only when the child exits, after every
+		// line it wrote has drained.
+		_ = stderrW.Close()
 
 		oomScore := guestOOMScore(instance.ManagedBy)
 		if err := hostprocess.SetOOMScore(cmd.Process.Pid, oomScore); err != nil {
@@ -663,7 +678,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			}
 		}()
 		go func() {
-			scanner := bufio.NewScanner(stderr)
+			scanner := bufio.NewScanner(stderrR)
 			slog.Info("QEMU stderr reader started")
 			for scanner.Scan() {
 				line := scanner.Text()
@@ -676,6 +691,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 				slog.Log(context.Background(), qemuStderrLevel(line), "[qemu-stderr]", "line", line)
 			}
 			close(wrapperDone)
+			_ = stderrR.Close()
 		}()
 
 		processChan <- cmd.Process.Pid

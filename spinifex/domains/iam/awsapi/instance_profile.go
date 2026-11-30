@@ -52,7 +52,7 @@ func ListInstanceProfiles(accountID string, input *iam.ListInstanceProfilesInput
 	if err != nil {
 		return nil, err
 	}
-	out.InstanceProfiles, out.Marker = paginate(p, out.InstanceProfiles, instanceProfileKey)
+	out.InstanceProfiles, out.Marker = pageByKey(p, out.InstanceProfiles, instanceProfileKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	encodeInstanceProfileDocuments(out.InstanceProfiles...)
 	return out, nil
@@ -108,7 +108,7 @@ func ListInstanceProfilesForRole(accountID string, input *iam.ListInstanceProfil
 	if err != nil {
 		return nil, err
 	}
-	out.InstanceProfiles, out.Marker = paginate(p, out.InstanceProfiles, instanceProfileKey)
+	out.InstanceProfiles, out.Marker = pageByKey(p, out.InstanceProfiles, instanceProfileKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	encodeInstanceProfileDocuments(out.InstanceProfiles...)
 	return out, nil
@@ -178,7 +178,7 @@ func ListInstanceProfileTags(accountID string, input *iam.ListInstanceProfileTag
 	if err != nil {
 		return nil, err
 	}
-	out.Tags, out.Marker = paginate(p, out.Tags, tagKey)
+	out.Tags, out.Marker = pageByKey(p, out.Tags, tagKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

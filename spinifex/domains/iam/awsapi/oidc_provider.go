@@ -84,7 +84,7 @@ func ListOpenIDConnectProviderTags(accountID string, input *iam.ListOpenIDConnec
 	if err != nil {
 		return nil, err
 	}
-	out.Tags, out.Marker = paginate(p, out.Tags, tagKey)
+	out.Tags, out.Marker = pageByKey(p, out.Tags, tagKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

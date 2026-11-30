@@ -1,6 +1,7 @@
 package awsapi_test
 
 import (
+	"encoding/base64"
 	"fmt"
 	"testing"
 
@@ -98,7 +99,7 @@ func TestListUsers_ExactFitIsNotTruncated(t *testing.T) {
 	assert.Nil(t, out.Marker)
 }
 
-// The marker names the last user returned, so the next page neither repeats nor
+// The marker names the next user to return, so the next page neither repeats nor
 // skips a user when the list changes around the boundary between calls.
 func TestListUsers_MarkerSurvivesChangesBetweenPages(t *testing.T) {
 	svc := &listStub{users: []string{"a", "b", "c", "d"}}
@@ -109,6 +110,47 @@ func TestListUsers_MarkerSurvivesChangesBetweenPages(t *testing.T) {
 	second := listUsers(t, svc, first.Marker, 2)
 	assert.Equal(t, []string{"c", "d"}, userNames(second.Users))
 	assert.False(t, aws.BoolValue(second.IsTruncated))
+}
+
+// Deleting the user the marker resumes at, between pages, skips no other user.
+func TestListUsers_DeletionBetweenPagesSkipsNothing(t *testing.T) {
+	svc := &listStub{users: []string{"a", "b", "c", "d", "e"}}
+	first := listUsers(t, svc, nil, 2)
+	require.Equal(t, []string{"a", "b"}, userNames(first.Users))
+
+	svc.users = []string{"a", "d", "e"}
+	second := listUsers(t, svc, first.Marker, 2)
+	assert.Equal(t, []string{"d", "e"}, userNames(second.Users))
+	assert.Nil(t, second.Marker)
+}
+
+func TestListPolicyVersions_DeletionBetweenPagesSkipsNothing(t *testing.T) {
+	svc := &listStub{versions: []string{"v1", "v2", "v3", "v4"}}
+	input := &iam.ListPolicyVersionsInput{PolicyArn: aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"), MaxItems: aws.Int64(2)}
+	first, err := iamawsapi.ListPolicyVersions(testAccountID, input, svc)
+	require.NoError(t, err)
+	require.Len(t, first.Versions, 2)
+
+	svc.versions = []string{"v1", "v3", "v4"}
+	input.Marker = first.Marker
+	second, err := iamawsapi.ListPolicyVersions(testAccountID, input, svc)
+	require.NoError(t, err)
+	require.Len(t, second.Versions, 1)
+	assert.Equal(t, "v1", aws.StringValue(second.Versions[0].VersionId))
+}
+
+// A marker of the earlier format, the bare base64 of the last key returned, is
+// refused with the error AWS gives a marker it did not issue.
+func TestList_RefusesEarlierMarkerFormat(t *testing.T) {
+	svc := &listStub{users: []string{"a", "b", "c"}, versions: []string{"v1", "v2", "v3"}}
+	_, err := iamawsapi.ListUsers(testAccountID, &iam.ListUsersInput{Marker: aws.String(base64.RawURLEncoding.EncodeToString([]byte("a")))}, svc)
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationError), "got %v", err)
+	assert.Zero(t, svc.calls)
+
+	_, err = iamawsapi.ListPolicyVersions(testAccountID, &iam.ListPolicyVersionsInput{PolicyArn: aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"), Marker: aws.String(base64.RawURLEncoding.EncodeToString([]byte("v3")))}, svc)
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationError), "got %v", err)
 }
 
 func TestListUsers_RejectsBadPagingBeforeListing(t *testing.T) {

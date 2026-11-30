@@ -132,3 +132,17 @@ func TestSanitizeName(t *testing.T) {
 	assert.Equal(t, "spinny-web-1", sanitizeName("spinny web/1"))
 	assert.Equal(t, "instance", sanitizeName(""))
 }
+
+func TestWriteProjectMakesSubdirectoriesAndStaysInside(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeProject(dir, map[string][]byte{"main.tf": []byte("a"), "user-data/web.sh": []byte("b")}); err != nil {
+		t.Fatalf("writeProject: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "user-data", "web.sh"))
+	if err != nil || string(got) != "b" {
+		t.Fatalf("user-data/web.sh = %q, %v", got, err)
+	}
+	if err := writeProject(dir, map[string][]byte{"../escape.tf": []byte("x")}); err == nil {
+		t.Fatal("writeProject accepted a name outside the project")
+	}
+}

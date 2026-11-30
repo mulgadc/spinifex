@@ -486,6 +486,23 @@ func (s *Service) copyBucket(ctx context.Context, m *Migration, i int, rec conne
 	return nil
 }
 
+// writeProject writes the files under dir, with their subdirectories.
+func writeProject(dir string, files map[string][]byte) error {
+	for name, body := range files {
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("project file %q is outside the project", name)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return fmt.Errorf("write %s: %w", name, err)
+		}
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			return fmt.Errorf("write %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // apply writes the project with the copy results and runs OpenTofu as the
 // account that started the migration.
 func (s *Service) apply(ctx context.Context, m *Migration, proj *generate.Project, results generate.CopyResults, lc localCredentials, src *discover.Map) error {
@@ -497,10 +514,8 @@ func (s *Service) apply(ctx context.Context, m *Migration, proj *generate.Projec
 		return fmt.Errorf("project directory: %w", err)
 	}
 	proj.Files["copy-results.auto.tfvars.json"] = generate.CopyResultsFile(results)
-	for name, body := range proj.Files {
-		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
-			return fmt.Errorf("write %s: %w", name, err)
-		}
+	if err := writeProject(dir, proj.Files); err != nil {
+		return err
 	}
 	if err := s.Store.PutProject(ctx, m.AccountID, m.MigrationID, proj.Files); err != nil {
 		return err

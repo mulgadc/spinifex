@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/md5"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +24,7 @@ import (
 func kernelFixture(t *testing.T, release, id, versionID string, dpkg ...string) string {
 	t.Helper()
 	root := t.TempDir()
+	stubLockPackageDB(t)
 	stubProcVersion(t, fixtureVersionLine(release))
 	if release != "" {
 		writeKernelFile(t, root, "proc/sys/kernel/osrelease", release)
@@ -49,6 +49,14 @@ func kernelFixture(t *testing.T, release, id, versionID string, dpkg ...string) 
 // the stubbed /proc/version reports: the same build, by construction.
 func fixtureVersionLine(release string) string {
 	return "Linux version " + release + " (fixture@example) #1-Fixture SMP PREEMPT_DYNAMIC Thu Jan  1 00:00:00 UTC 2026"
+}
+
+// stubLockPackageDB replaces the dpkg-lock seam for one test.
+func stubLockPackageDB(t *testing.T) {
+	t.Helper()
+	old := lockPackageDB
+	lockPackageDB = func() (func(), error) { return func() {}, nil }
+	t.Cleanup(func() { lockPackageDB = old })
 }
 
 // stubProcVersion pins the running-kernel version line for one test.
@@ -337,25 +345,17 @@ func TestCheckHostKernel_BootedBuildIdentity(t *testing.T) {
 	// gate refuses until the host reboots into the installed build.
 	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
 		"linux-image-6.8.0-52-generic=6.8.0-53.55")
-	stubProcVersion(t, fixtureVersionLine("6.8.0-52-generic-stale"))
+	// The stale image shares the release, compiler and build flags; only the
+	// build timestamp differs, which is exactly the mismatch the identity
+	// check exists to catch.
+	stale := strings.Replace(fixtureVersionLine("6.8.0-52-generic"),
+		"Thu Jan  1 00:00:00 UTC 2026", "Sat Mar 14 09:26:53 UTC 2025", 1)
+	stubProcVersion(t, stale)
 	r = checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, "the booted build is not the installed build")
 
-	// A build whose version line cannot be extracted fails closed.
-	restoreExtract := onDiskBuildVersions
-	onDiskBuildVersions = func(string) ([]string, error) {
-		return nil, errors.New("the boot binary carries no readable version line")
-	}
-	t.Cleanup(func() { onDiskBuildVersions = restoreExtract })
-	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-52.53")
-	r = checkHostKernel(root)
-	assert.Equal(t, Failed, r.Status)
-	assert.Contains(t, r.Detail, "cannot identify the on-disk build")
-
 	// No md5sums record, no identity: fail closed.
-	onDiskBuildVersions = restoreExtract
 	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
 		"linux-image-6.8.0-52-generic=6.8.0-52.53")
 	require.NoError(t, os.Remove(filepath.Join(root, "var/lib/dpkg/info/linux-image-6.8.0-52-generic.md5sums")))
@@ -409,17 +409,14 @@ func TestOnDiskBuildVersion_GzipStream(t *testing.T) {
 	_, err := zw.Write([]byte(strings.Repeat("\x00", 4096) + line + "\n"))
 	require.NoError(t, err)
 	require.NoError(t, zw.Close())
-	path := filepath.Join(t.TempDir(), "vmlinuz")
-	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o600))
 
-	lines, err := onDiskBuildVersions(path)
-	require.NoError(t, err)
+	lines := bootVersionLines(buf.Bytes())
 	assert.Contains(t, lines, line)
 }
 
 func TestBuildLineMatches(t *testing.T) {
 	running := "Linux version 6.17.0-1022-nvidia (buildd@example) (gcc-13) #22-Ubuntu SMP PREEMPT_DYNAMIC Wed May 27 19:31:58 UTC 2026"
-	// An embedded copy carrying a distro suffix /proc/version omits is the
+	// An embedded copy carrying a distro annotation after the stamp is the
 	// same build.
 	assert.True(t, buildLineMatches([]string{
 		running + " (Ubuntu 6.17.0-1022.22-nvidia 6.17.13)",
@@ -428,8 +425,23 @@ func TestBuildLineMatches(t *testing.T) {
 	assert.False(t, buildLineMatches([]string{
 		"Linux version 6.17.0-1022-nvidia (buildd@example) (gcc-13) #22-Ubuntu SMP PREEMPT_DYNAMIC Sat Mar 14 09:26:53 UTC 2026 (Ubuntu 6.17.0-1022.21-nvidia)",
 	}, running))
-	// A short shared head is not an identity.
-	assert.False(t, buildLineMatches([]string{"Linux version 6.17.0-1022-nvidia"}, running))
+	// A banner that ends before its stamp, or carries a blank where the
+	// stamp belongs, is not an identity — the shape of Ubuntu's date-less
+	// embedded copy beside the complete one.
+	assert.False(t, buildLineMatches([]string{
+		"Linux version 6.17.0-1022-nvidia (buildd@example) (gcc-13) #22-Ubuntu SMP PREEMPT_DYNAMIC  (Ubuntu 6.17.0-1022.21-nvidia)",
+	}, running))
+	assert.False(t, buildLineMatches([]string{
+		"Linux version 6.17.0-1022-nvidia (buildd@example) (gcc-13)",
+	}, running))
+	// A running line with no stamp cannot be matched at all.
+	assert.False(t, buildLineMatches([]string{running}, "Linux version 6.17.0-1022-nvidia"))
+}
+
+func TestBootVersionLines_NoLine(t *testing.T) {
+	// An image without a readable version line extracts nothing, which the
+	// identity check treats as a refusal.
+	assert.Nil(t, bootVersionLines([]byte("not a kernel image")))
 }
 
 func TestCheckHostKernel_InCheckHostAt(t *testing.T) {

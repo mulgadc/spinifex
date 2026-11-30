@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"crypto/md5"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // SEC-021 requires the host kernel to carry upstream commit 6785011f8b16: on
@@ -207,35 +207,48 @@ var procVersion = func() (string, error) {
 // kernelVersionLine matches the version line embedded in a kernel image.
 var kernelVersionLine = regexp.MustCompile(`Linux version [ -~]{10,300}`)
 
-// onDiskBuildVersions extracts every version line the boot binary embeds:
-// the image may be a gzip stream from byte 0 (arm64 EFI stubs) or carry the
+// bootVersionLines extracts every version line a kernel image embeds: the
+// image may be a gzip stream from byte 0 (arm64 EFI stubs) or carry the
 // strings uncompressed in its setup region (x86 bzImage), and an image can
 // carry more than one copy — Ubuntu's build embeds one with the build date
-// blanked beside one complete. A var so tests can stub the extraction.
-var onDiskBuildVersions = func(path string) ([]string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+// blanked beside the complete one. A nil return means the image carried no
+// readable version line.
+func bootVersionLines(b []byte) []string {
 	data := b
 	if len(b) > 2 && b[0] == 0x1f && b[1] == 0x8b {
 		zr, err := gzip.NewReader(bytes.NewReader(b))
 		if err != nil {
-			return nil, fmt.Errorf("the boot binary is a gzip stream that does not decompress (%v)", err)
+			return nil
 		}
 		data, err = io.ReadAll(zr)
 		if err != nil {
-			return nil, fmt.Errorf("the boot binary's gzip stream ends early (%v)", err)
+			return nil
 		}
 	}
 	var out []string
 	for _, m := range kernelVersionLine.FindAll(data, -1) {
 		out = append(out, strings.TrimSpace(string(m)))
 	}
-	if len(out) == 0 {
-		return nil, errors.New("the boot binary carries no readable version line")
+	return out
+}
+
+// lockPackageDB takes dpkg's database lock without blocking, so the version
+// and checksum reads see one consistent state: a concurrent install, upgrade
+// or downgrade fails the check instead of mixing evidence from two states. A
+// var so tests run without the host's dpkg lock.
+var lockPackageDB = func() (func(), error) {
+	f, err := os.OpenFile("/var/lib/dpkg/lock", os.O_RDONLY, 0)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the dpkg lock (%v)", err)
 	}
-	return out, nil
+	if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &syscall.Flock_t{Type: syscall.F_RDLCK}); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another package operation holds the dpkg lock; re-run when it finishes")
+	}
+	return func() {
+		_ = syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &syscall.Flock_t{Type: syscall.F_UNLCK})
+		_ = f.Close()
+	}, nil
 }
 
 // bootedBuildIdentified ties dpkg package evidence to the booted build. The
@@ -250,6 +263,15 @@ var onDiskBuildVersions = func(path string) ([]string, error) {
 // that cannot be identified fails closed: the running kernel, not the
 // newest installed one, is what the gate is about.
 func bootedBuildIdentified(root, pkg, rel string) error {
+	// One consistent package-database state for every read: a concurrent
+	// install, upgrade or downgrade fails the check instead of mixing the
+	// version of one build with the checksum or image of another.
+	unlock, err := lockPackageDB()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	want := ""
 	if f, err := os.Open(filepath.Join(root, "var/lib/dpkg/info", pkg+".md5sums")); err == nil {
 		sc := bufio.NewScanner(f)
@@ -271,52 +293,59 @@ func bootedBuildIdentified(root, pkg, rel string) error {
 		return fmt.Errorf("the installed package records no md5 for the boot binary")
 	}
 	binPath := filepath.Join(root, "boot/vmlinuz-"+rel)
-	bin, err := os.Open(binPath)
+	b, err := os.ReadFile(binPath)
 	if err != nil {
 		if os.IsPermission(err) {
 			return fmt.Errorf("the boot binary is root-only, so the booted-build identity needs root; run the gate as root")
 		}
 		return fmt.Errorf("cannot read the on-disk boot binary (%v)", err)
 	}
-	sum := md5.New()
-	if _, err := io.Copy(sum, bin); err != nil {
-		bin.Close()
-		return fmt.Errorf("cannot hash the on-disk boot binary (%v)", err)
-	}
-	bin.Close()
-	if hex.EncodeToString(sum.Sum(nil)) != want {
+	// The hash and the build identity come from the same bytes, so an image
+	// replaced between two reads cannot split the evidence.
+	sum := md5.Sum(b)
+	if hex.EncodeToString(sum[:]) != want {
 		return fmt.Errorf("the on-disk boot binary does not match the installed package")
 	}
 	running, err := procVersion()
 	if err != nil {
 		return fmt.Errorf("cannot read the running kernel's version line (%v)", err)
 	}
-	onDisk, err := onDiskBuildVersions(binPath)
-	if err != nil {
-		if os.IsPermission(err) {
-			return fmt.Errorf("the boot binary is root-only, so the booted-build identity needs root; run the gate as root")
-		}
-		return fmt.Errorf("cannot identify the on-disk build (%v)", err)
-	}
-	if !buildLineMatches(onDisk, running) {
+	if !buildLineMatches(bootVersionLines(b), running) {
 		return fmt.Errorf("the booted build is not the installed build (the boot binary embeds no version line matching /proc/version); reboot into the installed build and re-run")
 	}
 	return nil
 }
 
-// buildLineMatches reports whether the running version line identifies one of
-// the boot binary's embedded copies. An embedded copy may carry a distro
-// suffix /proc/version omits — Ubuntu's images append the package version —
-// so one line matching the other as a prefix is the same build, while two
-// builds of one release diverge at their build stamps. The floor keeps a
-// short shared head from counting as an identity.
+// buildStamp splits a version line at its build stamp: everything from the
+// last " #" to the end. The head names the release, compiler and build
+// flags; the stamp names the build.
+func buildStamp(line string) (head, stamp string, ok bool) {
+	i := strings.LastIndex(line, " #")
+	if i == -1 {
+		return "", "", false
+	}
+	return line[:i], line[i+1:], true
+}
+
+// buildLineMatches reports whether the running version line identifies one
+// of the boot binary's embedded copies. The part before the stamp — release,
+// compiler, build flags — must be identical, and the embedded stamp must
+// carry the running stamp in full: only a trailing package annotation after
+// the stamp may differ (Ubuntu's images append the package version). A
+// banner that ends before its stamp, or carries a blank where the stamp
+// belongs, is not an identity, so a stale image sharing the release,
+// compiler and flags still refuses.
 func buildLineMatches(embedded []string, running string) bool {
+	rhead, rstamp, ok := buildStamp(running)
+	if !ok || len(rstamp) < 20 {
+		return false
+	}
 	for _, line := range embedded {
-		shorter, longer := line, running
-		if len(shorter) > len(longer) {
-			shorter, longer = longer, shorter
+		ehead, estamp, ok := buildStamp(line)
+		if !ok {
+			continue
 		}
-		if len(shorter) >= 60 && (strings.HasPrefix(longer, shorter) || strings.HasPrefix(shorter, longer)) {
+		if ehead == rhead && strings.HasPrefix(estamp, rstamp) {
 			return true
 		}
 	}

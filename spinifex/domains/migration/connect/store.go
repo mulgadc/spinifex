@@ -41,6 +41,7 @@ type Record struct {
 	TrustAnchorARN     string `json:"trustAnchorArn,omitempty"`
 	ProfileARN         string `json:"profileArn,omitempty"`
 	DiscoveryRoleARN   string `json:"discoveryRoleArn,omitempty"`
+	DataRoleARN        string `json:"dataRoleArn,omitempty"`
 	CallerARN          string `json:"callerArn,omitempty"`
 	VerifiedAt         int64  `json:"verifiedAt,omitempty"`
 }

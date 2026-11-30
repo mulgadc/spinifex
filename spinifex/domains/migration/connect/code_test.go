@@ -76,13 +76,15 @@ func TestDecodeCode(t *testing.T) {
 	}
 }
 
-// The stack output is a CloudFormation Fn::Base64 of this exact JSON shape.
+// The stack output is a CloudFormation Fn::Base64 of this exact JSON shape,
+// with both role ARNs.
 func TestDecodeCode_StackOutputShape(t *testing.T) {
 	c := testCode()
-	body := `{"r":"` + c.Region + `","ta":"` + c.TrustAnchorARN + `","p":"` + c.ProfileARN + `","d":"` + c.DiscoveryRoleARN + `"}`
+	c.DataRoleARN = "arn:aws:iam::" + testAWSAccount + ":role/" + connect.DataRolePrefix + testConnectionID
+	body := `{"r":"` + c.Region + `","ta":"` + c.TrustAnchorARN + `","p":"` + c.ProfileARN + `","d":"` + c.DiscoveryRoleARN + `","x":"` + c.DataRoleARN + `"}`
 	got, err := connect.DecodeCode(connect.CodePrefix + base64.StdEncoding.EncodeToString([]byte(body)))
 	require.NoError(t, err)
 	assert.Equal(t, testAWSAccount, got.AccountID)
 	assert.Equal(t, c.DiscoveryRoleARN, got.DiscoveryRoleARN)
-	assert.Empty(t, got.DataRoleARN)
+	assert.Equal(t, c.DataRoleARN, got.DataRoleARN)
 }

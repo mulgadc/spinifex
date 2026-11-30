@@ -53,25 +53,37 @@ func TestRenderTemplate_SubjectConditions(t *testing.T) {
 
 	assert.Nil(t, findOptional(&doc, "Parameters"), "the template must need no parameters")
 
-	stmt := find(t, &doc, "Resources", "DiscoveryRole", "Properties", "AssumeRolePolicyDocument", "Statement").Content[0]
-	assert.Equal(t, "rolesanywhere.amazonaws.com", find(t, stmt, "Principal", "Service").Value)
-	var actions []string
-	for _, a := range find(t, stmt, "Action").Content {
-		actions = append(actions, a.Value)
+	// Both roles trust only this connection's certificate through this anchor.
+	for _, role := range []string{"DiscoveryRole", "DataRole"} {
+		t.Run(role, func(t *testing.T) {
+			stmt := find(t, &doc, "Resources", role, "Properties", "AssumeRolePolicyDocument", "Statement").Content[0]
+			assert.Equal(t, "rolesanywhere.amazonaws.com", find(t, stmt, "Principal", "Service").Value)
+			var actions []string
+			for _, a := range find(t, stmt, "Action").Content {
+				actions = append(actions, a.Value)
+			}
+			assert.ElementsMatch(t, []string{"sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"}, actions)
+
+			source := find(t, stmt, "Condition", "ArnEquals", "aws:SourceArn")
+			assert.Equal(t, "!GetAtt", source.Tag)
+			assert.Equal(t, "TrustAnchor.TrustAnchorArn", source.Value)
+
+			eq := find(t, stmt, "Condition", "StringEquals")
+			assert.Equal(t, "spx-"+testConnectionID, find(t, eq, "aws:PrincipalTag/x509Subject/CN").Value)
+			assert.Equal(t, testSpinifexAccount, find(t, eq, "aws:PrincipalTag/x509Subject/OU").Value)
+			assert.Equal(t, "!!str", find(t, eq, "aws:PrincipalTag/x509Subject/OU").ShortTag(), "the account must stay a string")
+			assert.Equal(t, "spinifex-migration-"+ca.ClusterID, find(t, eq, "aws:PrincipalTag/x509Subject/O").Value)
+			assert.NotEmpty(t, find(t, &doc, "Resources", role, "Properties", "Description").Value, "the AWS console shows what the role is for")
+		})
 	}
-	assert.ElementsMatch(t, []string{"sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"}, actions)
-
-	source := find(t, stmt, "Condition", "ArnEquals", "aws:SourceArn")
-	assert.Equal(t, "!GetAtt", source.Tag)
-	assert.Equal(t, "TrustAnchor.TrustAnchorArn", source.Value)
-
-	eq := find(t, stmt, "Condition", "StringEquals")
-	assert.Equal(t, "spx-"+testConnectionID, find(t, eq, "aws:PrincipalTag/x509Subject/CN").Value)
-	assert.Equal(t, testSpinifexAccount, find(t, eq, "aws:PrincipalTag/x509Subject/OU").Value)
-	assert.Equal(t, "!!str", find(t, eq, "aws:PrincipalTag/x509Subject/OU").ShortTag(), "the account must stay a string")
-	assert.Equal(t, "spinifex-migration-"+ca.ClusterID, find(t, eq, "aws:PrincipalTag/x509Subject/O").Value)
 
 	assert.Equal(t, connect.DiscoveryRolePrefix+testConnectionID, find(t, &doc, "Resources", "DiscoveryRole", "Properties", "RoleName").Value)
+	assert.Equal(t, connect.DataRolePrefix+testConnectionID, find(t, &doc, "Resources", "DataRole", "Properties", "RoleName").Value)
+	var profileRoles []string
+	for _, r := range find(t, &doc, "Resources", "Profile", "Properties", "RoleArns").Content {
+		profileRoles = append(profileRoles, r.Value)
+	}
+	assert.Equal(t, []string{"DiscoveryRole.Arn", "DataRole.Arn"}, profileRoles)
 	assert.Equal(t, "CERTIFICATE_BUNDLE", find(t, &doc, "Resources", "TrustAnchor", "Properties", "Source", "SourceType").Value)
 	assert.Equal(t, "900", find(t, &doc, "Resources", "Profile", "Properties", "DurationSeconds").Value)
 
@@ -85,7 +97,59 @@ func TestRenderTemplate_SubjectConditions(t *testing.T) {
 	outputs := find(t, &doc, "Outputs")
 	assert.Len(t, outputs.Content, 2, "one output")
 	assert.Contains(t, body, `"`+connect.CodePrefix+`"`)
-	assert.Contains(t, body, `{"r":"${AWS::Region}","ta":"${TrustAnchor.TrustAnchorArn}","p":"${Profile.ProfileArn}","d":"${DiscoveryRole.Arn}"}`)
+	assert.Contains(t, body, `{"r":"${AWS::Region}","ta":"${TrustAnchor.TrustAnchorArn}","p":"${Profile.ProfileArn}","d":"${DiscoveryRole.Arn}","x":"${DataRole.Arn}"}`)
+}
+
+// The data role may read snapshots and objects, and may create and delete only
+// the snapshots tagged with its own connection ID.
+func TestRenderTemplate_DataRolePolicy(t *testing.T) {
+	body, _, _ := renderTestTemplate(t)
+	var doc yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(body), &doc))
+	stmts := find(t, &doc, "Resources", "DataRole", "Properties", "Policies").Content[0]
+	stmts = find(t, stmts, "PolicyDocument", "Statement")
+
+	values := func(n *yaml.Node) []string {
+		if n.Kind == yaml.ScalarNode {
+			return []string{n.Value}
+		}
+		var out []string
+		for _, c := range n.Content {
+			out = append(out, c.Value)
+		}
+		return out
+	}
+	bySid := map[string]*yaml.Node{}
+	var allowed []string
+	for _, st := range stmts.Content {
+		assert.Equal(t, "Allow", find(t, st, "Effect").Value)
+		bySid[find(t, st, "Sid").Value] = st
+		allowed = append(allowed, values(find(t, st, "Action"))...)
+	}
+	assert.ElementsMatch(t, []string{
+		"ebs:ListSnapshotBlocks", "ebs:GetSnapshotBlock",
+		"ec2:CreateSnapshot", "ec2:CreateSnapshot", "ec2:CreateTags", "ec2:DeleteSnapshot", "ec2:DescribeSnapshots",
+		"s3:GetObject", "s3:GetObjectTagging", "s3:ListBucket", "s3:GetBucketLocation",
+	}, allowed, "no write action beyond the tagged snapshots")
+
+	cases := []struct {
+		sid, resource, condKey, condValue string
+	}{
+		{"SnapshotFromVolume", "arn:aws:ec2:*:*:volume/*", "", ""},
+		{"SnapshotTagged", "arn:aws:ec2:*::snapshot/*", "aws:RequestTag/" + connect.SnapshotTagKey, testConnectionID},
+		{"TagOnCreateOnly", "arn:aws:ec2:*::snapshot/*", "ec2:CreateAction", "CreateSnapshot"},
+		{"DeleteOwnSnapshots", "arn:aws:ec2:*::snapshot/*", "aws:ResourceTag/" + connect.SnapshotTagKey, testConnectionID},
+	}
+	for _, c := range cases {
+		st, ok := bySid[c.sid]
+		require.True(t, ok, c.sid)
+		assert.Equal(t, []string{c.resource}, values(find(t, st, "Resource")), c.sid)
+		if c.condKey == "" {
+			assert.Nil(t, findOptional(st, "Condition"), c.sid)
+			continue
+		}
+		assert.Equal(t, c.condValue, find(t, st, "Condition", "StringEquals", c.condKey).Value, c.sid)
+	}
 }
 
 // A certificate from the issuer carries the subject that the trust policy

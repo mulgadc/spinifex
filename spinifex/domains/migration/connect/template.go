@@ -10,8 +10,14 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
 
-// DiscoveryRolePrefix names the read-only role; the connection ID follows.
-const DiscoveryRolePrefix = "SpinifexMigrationDiscovery-"
+// Role name prefixes; the connection ID follows.
+const (
+	DiscoveryRolePrefix = "SpinifexMigrationDiscovery-"
+	DataRolePrefix      = "SpinifexMigrationData-"
+)
+
+// SnapshotTagKey marks the snapshots that the data role makes and may delete.
+const SnapshotTagKey = "spinifex-migration"
 
 // TemplateInput is everything one connection's template bakes in.
 type TemplateInput struct {
@@ -24,9 +30,10 @@ type TemplateInput struct {
 // subject check or the PEM encoder has already restricted.
 var connectTemplate = template.Must(template.New("connect").Parse(`AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Spinifex migration connection {{.ConnectionID}}. Grants Spinifex read-only
-  discovery access through IAM Roles Anywhere. Paste the ConnectionCode output
-  into the Spinifex console. Delete the stack to revoke access.
+  Spinifex migration connection {{.ConnectionID}}. Grants Spinifex two
+  read-only roles through IAM Roles Anywhere: discovery, and data copy that may
+  only create and delete its own tagged snapshots. Paste the ConnectionCode
+  output into the Spinifex console. Delete the stack to revoke access.
 Resources:
   TrustAnchor:
     Type: AWS::RolesAnywhere::TrustAnchor
@@ -42,7 +49,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: "{{.RoleName}}"
-      Description: "Spinifex migration read-only discovery for connection {{.ConnectionID}}"
+      Description: "Spinifex migration discovery for connection {{.ConnectionID}}: read-only describe of EC2, ELB, Auto Scaling, IAM and S3 configuration"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -123,6 +130,78 @@ Resources:
                   - s3:GetBucketPolicy
                   - s3:GetBucketAcl
                 Resource: "*"
+  DataRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "{{.DataRoleName}}"
+      Description: "Spinifex migration data copy for connection {{.ConnectionID}}: reads EBS snapshots and S3 objects; creates and deletes only snapshots tagged {{.TagKey}}={{.ConnectionID}}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: rolesanywhere.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+              - sts:SetSourceIdentity
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt TrustAnchor.TrustAnchorArn
+              StringEquals:
+                aws:PrincipalTag/x509Subject/CN: "{{.CN}}"
+                aws:PrincipalTag/x509Subject/OU: "{{.OU}}"
+                aws:PrincipalTag/x509Subject/O: "{{.O}}"
+      Policies:
+        - PolicyName: data-copy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EbsDirectRead
+                Effect: Allow
+                Action:
+                  - ebs:ListSnapshotBlocks
+                  - ebs:GetSnapshotBlock
+                Resource: "*"
+              - Sid: SnapshotFromVolume
+                Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: "arn:aws:ec2:*:*:volume/*"
+              - Sid: SnapshotTagged
+                Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: "arn:aws:ec2:*::snapshot/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/{{.TagKey}}: "{{.ConnectionID}}"
+              - Sid: TagOnCreateOnly
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "arn:aws:ec2:*::snapshot/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: CreateSnapshot
+              - Sid: DeleteOwnSnapshots
+                Effect: Allow
+                Action: ec2:DeleteSnapshot
+                Resource: "arn:aws:ec2:*::snapshot/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/{{.TagKey}}: "{{.ConnectionID}}"
+              - Sid: SnapshotRead
+                Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
+              - Sid: S3Read
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectTagging
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - "arn:aws:s3:::*"
+                  - "arn:aws:s3:::*/*"
   Profile:
     Type: AWS::RolesAnywhere::Profile
     Properties:
@@ -131,13 +210,14 @@ Resources:
       DurationSeconds: {{.Duration}}
       RoleArns:
         - !GetAtt DiscoveryRole.Arn
+        - !GetAtt DataRole.Arn
 Outputs:
   ConnectionCode:
     Description: Paste this value into the Spinifex console.
     Value: !Join
       - ""
       - - "{{.Prefix}}"
-        - Fn::Base64: !Sub '{"r":"${AWS::Region}","ta":"${TrustAnchor.TrustAnchorArn}","p":"${Profile.ProfileArn}","d":"${DiscoveryRole.Arn}"}'
+        - Fn::Base64: !Sub '{"r":"${AWS::Region}","ta":"${TrustAnchor.TrustAnchorArn}","p":"${Profile.ProfileArn}","d":"${DiscoveryRole.Arn}","x":"${DataRole.Arn}"}'
 `))
 
 // RenderTemplate returns the CloudFormation template for one connection.
@@ -161,6 +241,8 @@ func RenderTemplate(in TemplateInput) (string, error) {
 	err = connectTemplate.Execute(&out, map[string]any{
 		"ConnectionID": in.ConnectionID,
 		"RoleName":     DiscoveryRolePrefix + in.ConnectionID,
+		"DataRoleName": DataRolePrefix + in.ConnectionID,
+		"TagKey":       SnapshotTagKey,
 		"IndentedPEM":  strings.TrimSuffix(indented.String(), "\n"),
 		"CN":           name.CommonName,
 		"OU":           first(name.OrganizationalUnit),

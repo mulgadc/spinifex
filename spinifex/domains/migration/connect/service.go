@@ -169,9 +169,9 @@ func (s *Service) Delete(ctx context.Context, accountID, connectionID string) (R
 	}
 }
 
-// Verify decodes the pasted code, opens a Roles Anywhere session for the
-// discovery role and checks sts:GetCallerIdentity. The first success binds the
-// AWS account and role; a later code must name the same ones.
+// Verify decodes the pasted code, then opens a Roles Anywhere session for the
+// discovery role and the data role and checks sts:GetCallerIdentity for each.
+// The first success binds the AWS account and roles; later codes must match.
 func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted string) (Record, error) {
 	r, _, err := s.Store.Get(ctx, accountID, connectionID)
 	if err != nil {
@@ -187,6 +187,12 @@ func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted st
 	if RoleName(code.DiscoveryRoleARN) != DiscoveryRolePrefix+connectionID {
 		return Record{}, refused("the code was made for another connection, not %s", connectionID)
 	}
+	if code.DataRoleARN == "" {
+		return Record{}, refused("the code has no data-copy role; download the template again, update the stack with it, and paste the new ConnectionCode")
+	}
+	if RoleName(code.DataRoleARN) != DataRolePrefix+connectionID {
+		return Record{}, refused("the data-copy role in the code was made for another connection, not %s", connectionID)
+	}
 	if err := checkBinding(r, code); err != nil {
 		return Record{}, err
 	}
@@ -197,21 +203,12 @@ func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted st
 	if err != nil {
 		return Record{}, fmt.Errorf("issue migration certificate: %w", err)
 	}
-	session, err := s.Sessions.CreateSession(ctx, cert, issuer.SessionRequest{
-		TrustAnchorARN: code.TrustAnchorARN, ProfileARN: code.ProfileARN, RoleARN: code.DiscoveryRoleARN,
-	})
-	if err != nil {
-		if apiErr, ok := errors.AsType[*issuer.APIError](err); ok {
-			return Record{}, &AWSError{Step: "IAM Roles Anywhere CreateSession", StatusCode: apiErr.StatusCode, Code: apiErr.Code, Message: apiErr.Message}
-		}
-		return Record{}, fmt.Errorf("%w: IAM Roles Anywhere: %w", ErrUnreachable, err)
-	}
-	ident, err := s.Identity.GetCallerIdentity(ctx, code.Region, session)
+	ident, err := s.checkRole(ctx, cert, code, code.DiscoveryRoleARN, "discovery role")
 	if err != nil {
 		return Record{}, err
 	}
-	if ident.Account != code.AccountID || !strings.Contains(ident.ARN, ":assumed-role/"+RoleName(code.DiscoveryRoleARN)+"/") {
-		return Record{}, refused("AWS reports identity %s, which is not the discovery role of the code", ident.ARN)
+	if _, err := s.checkRole(ctx, cert, code, code.DataRoleARN, "data-copy role"); err != nil {
+		return Record{}, err
 	}
 
 	for {
@@ -231,6 +228,7 @@ func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted st
 		r.TrustAnchorARN = code.TrustAnchorARN
 		r.ProfileARN = code.ProfileARN
 		r.DiscoveryRoleARN = code.DiscoveryRoleARN
+		r.DataRoleARN = code.DataRoleARN
 		r.CallerARN = ident.ARN[:strings.LastIndex(ident.ARN, "/")]
 		r.VerifiedAt = s.now().UnixMilli()
 		err = s.Store.Update(ctx, r, rev)
@@ -244,12 +242,40 @@ func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted st
 	}
 }
 
+// checkRole opens a session for one role of the code and checks that AWS
+// reports that role in the code's account.
+func (s *Service) checkRole(ctx context.Context, cert *issuer.ClientCertificate, code Code, roleARN, label string) (CallerIdentity, error) {
+	session, err := s.Sessions.CreateSession(ctx, cert, issuer.SessionRequest{
+		TrustAnchorARN: code.TrustAnchorARN, ProfileARN: code.ProfileARN, RoleARN: roleARN,
+	})
+	if err != nil {
+		if apiErr, ok := errors.AsType[*issuer.APIError](err); ok {
+			return CallerIdentity{}, &AWSError{Step: "IAM Roles Anywhere CreateSession for the " + label, StatusCode: apiErr.StatusCode, Code: apiErr.Code, Message: apiErr.Message}
+		}
+		return CallerIdentity{}, fmt.Errorf("%w: IAM Roles Anywhere: %w", ErrUnreachable, err)
+	}
+	ident, err := s.Identity.GetCallerIdentity(ctx, code.Region, session)
+	if err != nil {
+		if awsErr, ok := errors.AsType[*AWSError](err); ok {
+			awsErr.Step += " for the " + label
+		}
+		return CallerIdentity{}, err
+	}
+	if ident.Account != code.AccountID || !strings.Contains(ident.ARN, ":assumed-role/"+RoleName(roleARN)+"/") {
+		return CallerIdentity{}, refused("AWS reports identity %s, which is not the %s of the code", ident.ARN, label)
+	}
+	return ident, nil
+}
+
 func checkBinding(r Record, code Code) error {
 	if r.AwsAccountID != "" && r.AwsAccountID != code.AccountID {
 		return refused("the connection is bound to AWS account %s; the code names %s", r.AwsAccountID, code.AccountID)
 	}
 	if r.DiscoveryRoleARN != "" && r.DiscoveryRoleARN != code.DiscoveryRoleARN {
 		return refused("the connection is bound to role %s; the code names %s", r.DiscoveryRoleARN, code.DiscoveryRoleARN)
+	}
+	if r.DataRoleARN != "" && r.DataRoleARN != code.DataRoleARN {
+		return refused("the connection is bound to data-copy role %s; the code names %s", r.DataRoleARN, code.DataRoleARN)
 	}
 	return nil
 }

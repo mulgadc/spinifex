@@ -64,9 +64,11 @@ func TestLoadOrCreateCA(t *testing.T) {
 	require.Error(t, err, "another master key must not open the CA")
 }
 
+// fakeSessions fails the roles named in fail and carries the role ARN in the
+// session token, so fakeIdentity can answer for the role that was assumed.
 type fakeSessions struct {
 	mu   sync.Mutex
-	err  error
+	fail map[string]error
 	reqs []issuer.SessionRequest
 	cert *issuer.ClientCertificate
 }
@@ -76,23 +78,32 @@ func (f *fakeSessions) CreateSession(_ context.Context, cert *issuer.ClientCerti
 	defer f.mu.Unlock()
 	f.reqs = append(f.reqs, req)
 	f.cert = cert
-	if f.err != nil {
-		return issuer.Session{}, f.err
+	if err := f.fail[connect.RoleName(req.RoleARN)]; err != nil {
+		return issuer.Session{}, err
 	}
-	return issuer.Session{AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "s", SessionToken: "t", Expiration: time.Now().Add(15 * time.Minute)}, nil
+	return issuer.Session{AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "s", SessionToken: req.RoleARN, Expiration: time.Now().Add(15 * time.Minute)}, nil
 }
 
+func (f *fakeSessions) roles() []string {
+	out := make([]string, 0, len(f.reqs))
+	for _, r := range f.reqs {
+		out = append(out, connect.RoleName(r.RoleARN))
+	}
+	return out
+}
+
+// fakeIdentity reports the assumed role of the session in account.
 type fakeIdentity struct {
-	ident connect.CallerIdentity
-	err   error
+	account string
+	fail    map[string]error
 }
 
-func (f *fakeIdentity) GetCallerIdentity(context.Context, string, issuer.Session) (connect.CallerIdentity, error) {
-	return f.ident, f.err
-}
-
-func assumed(account, connectionID string) connect.CallerIdentity {
-	return connect.CallerIdentity{Account: account, ARN: "arn:aws:sts::" + account + ":assumed-role/" + connect.DiscoveryRolePrefix + connectionID + "/CN=spx-" + connectionID}
+func (f *fakeIdentity) GetCallerIdentity(_ context.Context, _ string, s issuer.Session) (connect.CallerIdentity, error) {
+	role := connect.RoleName(s.SessionToken)
+	if err := f.fail[role]; err != nil {
+		return connect.CallerIdentity{}, err
+	}
+	return connect.CallerIdentity{Account: f.account, ARN: "arn:aws:sts::" + f.account + ":assumed-role/" + role + "/CN=spx"}, nil
 }
 
 func newTestService(t *testing.T) (*connect.Service, *fakeSessions, *fakeIdentity) {
@@ -107,13 +118,18 @@ func newTestService(t *testing.T) (*connect.Service, *fakeSessions, *fakeIdentit
 	return &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss, Sessions: sessions, Identity: ident}, sessions, ident
 }
 
-func codeFor(account, connectionID string) string {
-	return connect.EncodeCode(connect.Code{
+func codeStruct(account, connectionID string) connect.Code {
+	return connect.Code{
 		Region:           testRegion,
 		TrustAnchorARN:   "arn:aws:rolesanywhere:" + testRegion + ":" + account + ":trust-anchor/ta1",
 		ProfileARN:       "arn:aws:rolesanywhere:" + testRegion + ":" + account + ":profile/p1",
 		DiscoveryRoleARN: "arn:aws:iam::" + account + ":role/" + connect.DiscoveryRolePrefix + connectionID,
-	})
+		DataRoleARN:      "arn:aws:iam::" + account + ":role/" + connect.DataRolePrefix + connectionID,
+	}
+}
+
+func codeFor(account, connectionID string) string {
+	return connect.EncodeCode(codeStruct(account, connectionID))
 }
 
 func TestServiceCreate(t *testing.T) {
@@ -163,41 +179,72 @@ func TestServiceVerify(t *testing.T) {
 		assert.Empty(t, sessions.reqs)
 	})
 
-	t.Run("AWS refusal is shown", func(t *testing.T) {
-		sessions.err = &issuer.APIError{StatusCode: http.StatusForbidden, Code: "AccessDeniedException", Message: "Unable to assume role for arn"}
-		defer func() { sessions.err = nil }()
+	t.Run("a code without the data-copy role is refused before AWS is called", func(t *testing.T) {
+		c := codeStruct(testAWSAccount, id)
+		c.DataRoleARN = ""
+		_, err := svc.Verify(ctx, testSpinifexAccount, id, connect.EncodeCode(c))
+		require.ErrorIs(t, err, connect.ErrRefused)
+		assert.Contains(t, err.Error(), "update the stack")
+		assert.Empty(t, sessions.reqs)
+	})
+
+	t.Run("a data-copy role of another connection is refused", func(t *testing.T) {
+		c := codeStruct(testAWSAccount, id)
+		c.DataRoleARN = "arn:aws:iam::" + testAWSAccount + ":role/" + connect.DataRolePrefix + "conn-ffffffffffff"
+		_, err := svc.Verify(ctx, testSpinifexAccount, id, connect.EncodeCode(c))
+		require.ErrorIs(t, err, connect.ErrRefused)
+		assert.Empty(t, sessions.reqs)
+	})
+
+	ident.account = testAWSAccount
+	refusal := &issuer.APIError{StatusCode: http.StatusForbidden, Code: "AccessDeniedException", Message: "Unable to assume role for arn"}
+	for _, role := range []string{connect.DiscoveryRolePrefix + id, connect.DataRolePrefix + id} {
+		t.Run("AWS refusal of "+role+" is shown", func(t *testing.T) {
+			sessions.fail = map[string]error{role: refusal}
+			defer func() { sessions.fail = nil }()
+			_, err := svc.Verify(ctx, testSpinifexAccount, id, codeFor(testAWSAccount, id))
+			awsErr, ok := errors.AsType[*connect.AWSError](err)
+			require.True(t, ok, "got %v", err)
+			assert.Equal(t, http.StatusForbidden, awsErr.StatusCode)
+			assert.Contains(t, awsErr.Error(), "Unable to assume role")
+			got, _ := svc.Get(ctx, testSpinifexAccount, id)
+			assert.Equal(t, connect.StatusPending, got.Status)
+		})
+	}
+
+	t.Run("a failed data-role identity check is shown", func(t *testing.T) {
+		ident.fail = map[string]error{connect.DataRolePrefix + id: &connect.AWSError{Step: "STS GetCallerIdentity", Code: "ExpiredToken", Message: "token expired"}}
+		defer func() { ident.fail = nil }()
 		_, err := svc.Verify(ctx, testSpinifexAccount, id, codeFor(testAWSAccount, id))
 		awsErr, ok := errors.AsType[*connect.AWSError](err)
 		require.True(t, ok, "got %v", err)
-		assert.Equal(t, http.StatusForbidden, awsErr.StatusCode)
-		assert.Contains(t, awsErr.Error(), "Unable to assume role")
+		assert.Contains(t, awsErr.Error(), "data-copy role")
 		got, _ := svc.Get(ctx, testSpinifexAccount, id)
 		assert.Equal(t, connect.StatusPending, got.Status)
 	})
 
 	t.Run("identity of another account refused", func(t *testing.T) {
-		ident.ident = assumed(otherAWSAccount, id)
+		ident.account = otherAWSAccount
+		defer func() { ident.account = testAWSAccount }()
 		_, err := svc.Verify(ctx, testSpinifexAccount, id, codeFor(testAWSAccount, id))
 		require.ErrorIs(t, err, connect.ErrRefused)
 	})
 
-	t.Run("success binds the account", func(t *testing.T) {
-		ident.ident = assumed(testAWSAccount, id)
+	t.Run("success checks both roles and binds them", func(t *testing.T) {
+		sessions.reqs = nil
 		got, err := svc.Verify(ctx, testSpinifexAccount, id, codeFor(testAWSAccount, id))
 		require.NoError(t, err)
 		assert.Equal(t, connect.StatusActive, got.Status)
 		assert.Equal(t, testAWSAccount, got.AwsAccountID)
 		assert.Equal(t, testRegion, got.Region)
+		assert.Equal(t, "arn:aws:iam::"+testAWSAccount+":role/"+connect.DataRolePrefix+id, got.DataRoleARN)
 		assert.Equal(t, "arn:aws:sts::"+testAWSAccount+":assumed-role/"+connect.DiscoveryRolePrefix+id, got.CallerARN)
-
-		last := sessions.reqs[len(sessions.reqs)-1]
-		assert.Equal(t, "arn:aws:iam::"+testAWSAccount+":role/"+connect.DiscoveryRolePrefix+id, last.RoleARN)
+		assert.Equal(t, []string{connect.DiscoveryRolePrefix + id, connect.DataRolePrefix + id}, sessions.roles())
 		assert.Equal(t, "spx-"+id, sessions.cert.Certificate.Subject.CommonName)
 		assert.Equal(t, []string{testSpinifexAccount}, sessions.cert.Certificate.Subject.OrganizationalUnit)
 	})
 
 	t.Run("a code for another account cannot replace the binding", func(t *testing.T) {
-		ident.ident = assumed(otherAWSAccount, id)
 		n := len(sessions.reqs)
 		_, err := svc.Verify(ctx, testSpinifexAccount, id, codeFor(otherAWSAccount, id))
 		require.ErrorIs(t, err, connect.ErrRefused)
@@ -209,7 +256,6 @@ func TestServiceVerify(t *testing.T) {
 	t.Run("deleted connection refused", func(t *testing.T) {
 		_, err := svc.Delete(ctx, testSpinifexAccount, id)
 		require.NoError(t, err)
-		ident.ident = assumed(testAWSAccount, id)
 		_, err = svc.Verify(ctx, testSpinifexAccount, id, codeFor(testAWSAccount, id))
 		require.ErrorIs(t, err, connect.ErrRefused)
 	})

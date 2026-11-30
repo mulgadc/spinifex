@@ -22,6 +22,7 @@ type Connection struct {
 	TrustAnchorArn     string `json:"TrustAnchorArn,omitempty"`
 	ProfileArn         string `json:"ProfileArn,omitempty"`
 	DiscoveryRoleArn   string `json:"DiscoveryRoleArn,omitempty"`
+	DataRoleArn        string `json:"DataRoleArn,omitempty"`
 	CallerArn          string `json:"CallerArn,omitempty"`
 	VerifiedAt         int64  `json:"VerifiedAt,omitempty"`
 }
@@ -45,6 +46,7 @@ func toWire(r connect.Record) Connection {
 		TrustAnchorArn:     r.TrustAnchorARN,
 		ProfileArn:         r.ProfileARN,
 		DiscoveryRoleArn:   r.DiscoveryRoleARN,
+		DataRoleArn:        r.DataRoleARN,
 		CallerArn:          r.CallerARN,
 		VerifiedAt:         r.VerifiedAt,
 	}

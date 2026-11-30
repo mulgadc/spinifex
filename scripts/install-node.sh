@@ -340,11 +340,16 @@ for i in $(seq 0 $((N - 1))); do
 
     # The host gate runs before this script changes anything: an unverified
     # kernel (SEC-021) or a failing host asset must stop cluster formation
-    # here, not after OVN is reconfigured.
-    if ! ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight --quiet" 2>/dev/null; then
+    # here, not after OVN is reconfigured. The kernel row must be present in
+    # the output: an older spx predates the gate and would return success
+    # without checking anything, leaving its init and join free to form the
+    # cluster on an unverified host.
+    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight" 2>/dev/null) ||
         fail "$host: host preflight failed — run 'sudo spx admin preflight' on it
        for the failing row (an unverified host kernel is one it names)."
-    fi
+    echo "$preflight_out" | grep -q 'host-kernel' ||
+        fail "$host: its spx predates the kernel gate (the preflight output
+       carries no host-kernel row) — update spx on it before forming a cluster."
 
     version=$(out "$host" "spx version 2>/dev/null | head -1")
     version="${version//[$'\r\n']/}"

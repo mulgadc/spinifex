@@ -238,8 +238,12 @@ func bootVersionLines(b []byte) []string {
 		if err != nil {
 			continue
 		}
+		// One member per match: the default multistream reader treats the
+		// image bytes after the embedded member as another member and can
+		// error past the decoded banner, discarding it.
+		zr.Multistream(false)
 		data, err := io.ReadAll(zr)
-		if err != nil {
+		if err != nil && len(data) == 0 {
 			continue
 		}
 		add(data)

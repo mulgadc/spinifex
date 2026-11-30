@@ -463,6 +463,9 @@ func TestBootVersionLines_X86BzImage(t *testing.T) {
 
 	image := append([]byte("MZ\x00\x00short-6.8.0-52-generic"), 0x1f, 0x8b)
 	image = append(image, payload.Bytes()...)
+	// Trailing image bytes after the member: the reader must stop at the
+	// member's end, not treat them as another gzip stream.
+	image = append(image, bytes.Repeat([]byte{0x00, 0xff}, 64)...)
 
 	lines := bootVersionLines(image)
 	assert.Contains(t, lines, line, "the full banner comes from the compressed payload")

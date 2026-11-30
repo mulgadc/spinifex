@@ -3,11 +3,13 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"hash/fnv"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 )
 
@@ -35,6 +37,9 @@ type RunningSetResult struct {
 	Written int // records published, whether new, changed or retried after a failure
 	Retired int // instances released from the digest, whether deleted or handed over
 	Failed  int // records this pass could not publish or settle
+	// Superseded lists instances whose record names another node, so this
+	// node's write was refused and its local copy is no longer the assignment.
+	Superseded []string
 }
 
 // WriteRunningSet reconciles this node's running instances onto the
@@ -64,7 +69,7 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 	}
 
 	for id, instance := range vms {
-		if instance == nil {
+		if instance == nil || instance.Superseded() {
 			continue
 		}
 		// Ownership is stamped here rather than taken from the instance. This
@@ -88,7 +93,15 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 		// A failed write forgets its digest as well as its record, so the next
 		// state write repeats the attempt rather than reading the failure as
 		// already written.
-		if err := m.records.Replace(context.Background(), instanceRecordKey(id), record); err != nil {
+		superseded, err := m.writeOwnRecord(nodeID, id, record)
+		if superseded {
+			slog.Warn("Refused to write an instance record that names another node",
+				"instanceId", id, "node", nodeID)
+			delete(m.running.digest, id)
+			result.Superseded = append(result.Superseded, id)
+			continue
+		}
+		if err != nil {
 			slog.Error("Could not write an instance record", "instanceId", id, "err", err)
 			delete(m.running.digest, id)
 			result.Failed++
@@ -110,6 +123,40 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 		result.Failed++
 	}
 	return result
+}
+
+// ForgetPublished drops an instance from the digest without retiring its
+// record, for a local copy given up because another node holds the record.
+func (m *JetStreamManager) ForgetPublished(instanceID string) {
+	m.running.mu.Lock()
+	defer m.running.mu.Unlock()
+	delete(m.running.digest, instanceID)
+}
+
+// errRecordHeldElsewhere refuses a write over a record that names another node.
+var errRecordHeldElsewhere = errors.New("instance record names another node")
+
+// writeOwnRecord writes record only at a revision whose record names nodeID or
+// is absent. A queued write from a node that was cut off therefore cannot land
+// over the record of the node that took the instance over.
+//
+// One conditional write per call: a revision conflict is returned, and the
+// next pass reads again rather than retrying this snapshot over the change.
+func (m *JetStreamManager) writeOwnRecord(nodeID, id string, record *vm.InstanceRecord) (superseded bool, err error) {
+	ctx := context.Background()
+	key := instanceRecordKey(id)
+	current, rev, err := m.records.Get(ctx, key)
+	switch {
+	case errors.Is(err, kvstore.ErrNotFound):
+		_, err = m.records.Create(ctx, key, record)
+		return false, err
+	case err != nil:
+		return false, err
+	case heldElsewhere(current, nodeID):
+		return true, nil
+	}
+	_, err = m.records.CompareAndSet(ctx, key, record, rev)
+	return false, err
 }
 
 // retireRecord drops the record of an instance that has left nodeID's running

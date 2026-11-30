@@ -21,6 +21,7 @@ func TestNameHelpers(t *testing.T) {
 		{"SecurityGroupPortGroup", SecurityGroupPortGroup("sg-abc-123"), "sg_abc_123"},
 		{"TransitSwitch", TransitSwitch("az-1", "vpc-abc"), "ts-az-1-vpc-abc"},
 		{"TransitRouterPort", TransitRouterPort("az-1", "vpc-abc"), "trp-az-1-vpc-abc"},
+		{"NLBServiceRouter", NLBServiceRouter("000000000001", "vpc-abc", "subnet-1", "10.0.1.4"), "nlb-000000000001-vpc-abc-subnet-1-10.0.1.4"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

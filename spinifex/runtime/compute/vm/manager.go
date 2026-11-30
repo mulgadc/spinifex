@@ -56,10 +56,6 @@ type Deps struct {
 	// persists the resulting running-state snapshot.
 	TransitionState func(*VM, InstanceState) error
 
-	// MultiqueueNICs gives each guest NIC one queue pair per vCPU. Follows
-	// network.ipsec_enabled inverted: see NICQueues for why the two are tied.
-	MultiqueueNICs bool
-
 	// GuestMTU is the overlay MTU advertised to guests, mirroring the DHCP
 	// option so a guest that never takes a lease still gets the ceiling.
 	GuestMTU int
@@ -309,10 +305,19 @@ func (m *Manager) Replace(vms map[string]*VM) {
 // AdoptClusterState folds the cluster's published snapshot over the running
 // set, keeping records the cluster has no copy of. Used by Restore: an entry
 // only this node holds is a record to republish, not one to delete.
+//
+// A local entry the isolation fence stopped is kept over the cluster's copy:
+// the cluster could not hear about the fence, and its older running record
+// would let restore relaunch the guest before the rejoin reconcile decides.
 func (m *Manager) AdoptClusterState(vms map[string]*VM) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	maps.Copy(m.vms, vms)
+	for id, v := range vms {
+		if local, ok := m.vms[id]; ok && IsolationFenced(local.Instance) {
+			continue
+		}
+		m.vms[id] = v
+	}
 }
 
 // WaitForBackgroundWork blocks until all goroutines started by MarkFailed and

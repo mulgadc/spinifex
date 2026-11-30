@@ -64,7 +64,7 @@ func ListUsers(accountID string, input *iam.ListUsersInput, svc iamdomain.IAMSer
 	if err != nil {
 		return nil, err
 	}
-	out.Users, out.Marker = paginate(p, out.Users, userKey)
+	out.Users, out.Marker = pageByKey(p, out.Users, userKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -148,7 +148,7 @@ func ListUserPolicies(accountID string, input *iam.ListUserPoliciesInput, svc ia
 	if err != nil {
 		return nil, err
 	}
-	out.PolicyNames, out.Marker = paginate(p, out.PolicyNames, aws.StringValue)
+	out.PolicyNames, out.Marker = pageByKey(p, out.PolicyNames, aws.StringValue)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -191,7 +191,7 @@ func ListUserTags(accountID string, input *iam.ListUserTagsInput, svc iamdomain.
 	if err != nil {
 		return nil, err
 	}
-	out.Tags, out.Marker = paginate(p, out.Tags, tagKey)
+	out.Tags, out.Marker = pageByKey(p, out.Tags, tagKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

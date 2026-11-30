@@ -21,6 +21,9 @@ const (
 	minResourcesPerPage     = 1
 	maxResourcesPerPage     = 100
 	defaultResourcesPerPage = maxResourcesPerPage
+	maxResourceARNs         = 100
+	minResourceARNLength    = 1
+	maxResourceARNLength    = 1011
 )
 
 // Aggregator serves GetResources over the owner listers the composition root
@@ -46,6 +49,13 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 		}
 	}
 
+	arns, err := resourceARNSet(&input)
+	if err != nil {
+		return nil, err
+	}
+	if arns != nil {
+		return a.getResourcesByARN(ctx, accountID, arns)
+	}
 	size, lister, inner, err := a.parsePage(input.PaginationToken, input.ResourcesPerPage)
 	if err != nil {
 		return nil, err
@@ -79,6 +89,65 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 	out := &rgt.GetResourcesOutput{ResourceTagMappingList: filterByTags(mappings, input.TagFilters)}
 	out.PaginationToken = aws.String(next) // AWS expects empty string, not nil, on last page
 	return out, nil
+}
+
+// getResourcesByARN returns the listed resources that arns names, in lister
+// order and in one response, since AWS refuses paging with ResourceARNList.
+// It stops listing once every named ARN is found.
+func (a *Aggregator) getResourcesByARN(ctx context.Context, accountID string, arns map[string]bool) (any, error) {
+	var mappings []*rgt.ResourceTagMapping
+	for _, l := range a.listers {
+		token := ""
+		for len(mappings) < len(arns) {
+			resources, next, err := l.ListTagged(ctx, accountID, nil, ListPage{Token: token, Limit: maxResourcesPerPage})
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range resources {
+				if arns[r.ARN] {
+					mappings = append(mappings, &rgt.ResourceTagMapping{
+						ResourceARN: aws.String(r.ARN),
+						Tags:        tagMapToRGT(r.Tags),
+					})
+				}
+			}
+			if next == "" {
+				break
+			}
+			token = next
+		}
+	}
+	return &rgt.GetResourcesOutput{ResourceTagMappingList: mappings, PaginationToken: aws.String("")}, nil
+}
+
+// resourceARNSet returns the ARNs ResourceARNList names, or nil when it is not
+// set. AWS refuses the list together with a filter or a pagination parameter.
+func resourceARNSet(input *rgt.GetResourcesInput) (map[string]bool, error) {
+	if input.ResourceARNList == nil {
+		return nil, nil
+	}
+	if len(input.ResourceARNList) == 0 || len(input.ResourceARNList) > maxResourceARNs {
+		return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+			"ResourceARNList must contain between 1 and %d ARNs", maxResourceARNs)
+	}
+	if input.TagFilters != nil || input.ResourceTypeFilters != nil {
+		return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+			"ResourceARNList cannot be specified with TagFilters or ResourceTypeFilters")
+	}
+	if aws.StringValue(input.PaginationToken) != "" || input.ResourcesPerPage != nil || input.TagsPerPage != nil {
+		return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+			"ResourceARNList cannot be specified with ResourcesPerPage, TagsPerPage or PaginationToken")
+	}
+	set := make(map[string]bool, len(input.ResourceARNList))
+	for _, arn := range input.ResourceARNList {
+		v := aws.StringValue(arn)
+		if len(v) < minResourceARNLength || len(v) > maxResourceARNLength {
+			return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+				"each ResourceARNList entry must be %d to %d characters", minResourceARNLength, maxResourceARNLength)
+		}
+		set[v] = true
+	}
+	return set, nil
 }
 
 // parsePage checks ResourcesPerPage and decodes the token into the lister to

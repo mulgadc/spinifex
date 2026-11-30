@@ -43,10 +43,12 @@ func (d *Daemon) startHeartbeat() {
 
 // publishHeartbeat builds and writes a heartbeat entry to KV.
 func (d *Daemon) publishHeartbeat() {
+	sent := time.Now()
 	h := d.buildHeartbeat()
 	if err := d.jsManager.WriteHeartbeat(h); err != nil {
 		slog.Warn("Failed to publish heartbeat", "error", err)
 	} else {
+		d.rejoin.confirmed(sent)
 		slog.Debug("Heartbeat published", "node", h.Node, "vms", h.VMCount)
 	}
 }

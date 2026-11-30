@@ -4373,6 +4373,36 @@ func TestDispatchEC2Command_StartRunningInstance(t *testing.T) {
 	assert.Equal(t, vm.StateRunning, status)
 }
 
+// Stopping an instance a fence stopped succeeds without touching it, and the
+// reply says it was already stopped so the gateway can report stopped to stopped.
+func TestDispatchEC2Command_StopFencedInstance(t *testing.T) {
+	d := createTestDaemon(t, sharedNATSURL)
+	instanceID := "i-p1-stop-fenced"
+	d.vmMgr.Insert(&vm.VM{
+		ID:           instanceID,
+		InstanceType: getTestInstanceType(t),
+		Status:       vm.StateError,
+		DesiredState: vm.DesiredRunning,
+		Instance:     &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String("Server.VolumeFenced")}},
+		AccountID:    testAccountID,
+	})
+
+	body, err := json.Marshal(ec2v1.EC2InstanceCommand{ID: instanceID, Attributes: ec2v1.EC2CommandAttributes{StopInstance: true}})
+	require.NoError(t, err)
+	reply := requestHandler(t, d.natsConn, "ec2.cmd.p1-stop-fenced", d.handleEC2Events, testAccountID, body)
+
+	var out struct {
+		Status         string `json:"status"`
+		PreviousStatus string `json:"previousStatus"`
+	}
+	require.NoError(t, json.Unmarshal(reply.Data, &out), string(reply.Data))
+	assert.Equal(t, "stopped", out.PreviousStatus, string(reply.Data))
+	assert.Equal(t, "stopped", out.Status)
+	var status vm.InstanceState
+	d.vmMgr.UpdateState(instanceID, func(v *vm.VM) { status = v.Status })
+	assert.Equal(t, vm.StateError, status)
+}
+
 // A requester that has gone away cannot be answered, but the admitted reboot
 // still counts as a success rather than an error.
 func TestDispatchEC2Command_RebootWithoutReplySubject(t *testing.T) {

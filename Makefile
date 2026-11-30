@@ -176,7 +176,7 @@ import-rds-mariadb-image: ## Build + register the rds-mariadb AMI (requires a ru
 
 MICROVM_OUT_DIR := build/microvm
 MICROVM_ARTIFACTS := $(MICROVM_OUT_DIR)/vmlinuz $(MICROVM_OUT_DIR)/initramfs.cpio.gz
-MICROVM_INPUTS := scripts/build-microvm-image.sh $(MICROVM_OUT_DIR)/init.sh $(MICROVM_OUT_DIR)/inittab bin/lb-agent
+MICROVM_INPUTS := scripts/build-microvm-image.sh scripts/lib/microvm-image.sh $(MICROVM_OUT_DIR)/init.sh $(MICROVM_OUT_DIR)/inittab bin/lb-agent
 
 # Grouped target — script writes both files in one run.
 $(MICROVM_ARTIFACTS) &: $(MICROVM_INPUTS)

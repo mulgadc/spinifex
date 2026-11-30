@@ -61,7 +61,7 @@ func seedOverlappingTenants(t *testing.T, js jetstream.JetStream, publicA string
 			VpcId: vpcID, CidrBlock: "172.31.0.0/16", AZ: "us-east-1a", VNI: 100,
 		})
 		seedKV(t, js, ec2vpc.KVBucketSubnets, tenant.acct+"."+subnetID, ec2vpc.SubnetRecord{
-			SubnetId: subnetID, VpcId: vpcID, CidrBlock: "172.31.0.0/20",
+			SubnetId: subnetID, VpcId: vpcID, CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a",
 		})
 		seedKV(t, js, ec2vpc.KVBucketSecurityGroups, tenant.acct+"."+sgID, ec2vpc.SecurityGroupRecord{
 			GroupId: sgID, VpcId: vpcID,

@@ -766,6 +766,7 @@ func (s *InstanceServiceImpl) PrepareRunInstances(ctx context.Context, input *ec
 	// Each Allocate is atomic; under contention we may get fewer than
 	// allocatableCount — the < minCount branch below rolls back.
 	var allocatedCount int
+	var lastAllocErr error
 	for i := 0; i < launchCount; i++ {
 		var allocErr error
 		if reservationID == "" {
@@ -775,6 +776,7 @@ func (s *InstanceServiceImpl) PrepareRunInstances(ctx context.Context, input *ec
 		}
 		if allocErr != nil {
 			slog.ErrorContext(ctx, "PrepareRunInstances: allocate failed mid-allocation", "allocated", allocatedCount, "err", allocErr)
+			lastAllocErr = allocErr
 			break
 		}
 		allocatedCount++
@@ -788,7 +790,9 @@ func (s *InstanceServiceImpl) PrepareRunInstances(ctx context.Context, input *ec
 			}
 		}
 		errCode := awserrors.ErrorInsufficientInstanceCapacity
-		if reservationID != "" {
+		// A reservation with free slots can still meet a node that has no room for the
+		// volume: that is the node's capacity, not the reservation's.
+		if reservationID != "" && (lastAllocErr == nil || lastAllocErr.Error() != awserrors.ErrorInsufficientInstanceCapacity) {
 			errCode = awserrors.ErrorReservationCapacityExceeded
 		}
 		slog.ErrorContext(ctx, "PrepareRunInstances: insufficient capacity after allocation", "allocated", allocatedCount, "minCount", minCount)
@@ -814,6 +818,7 @@ func (s *InstanceServiceImpl) PrepareRunInstances(ctx context.Context, input *ec
 			}
 			continue
 		}
+		s.resourceMgr.BindExport(instance.ID)
 		instance.BootMode = amiMeta.BootMode
 
 		// Stamped at launch so DescribeInstances keeps reporting the AMI's platform
@@ -1300,6 +1305,7 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 			slog.ErrorContext(ctx, "StartInstance: failed to allocate resources", "id", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInsufficientInstanceCapacity)
 		}
+		s.resourceMgr.BindExport(instance.ID)
 	}
 
 	// Clear the stop intent before launch; a stale DesiredStopped would cause
@@ -1315,6 +1321,9 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 			slog.WarnContext(ctx, "StartInstance: instance not found in manager",
 				"instanceId", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInvalidInstanceIDNotFound)
+		case errors.Is(err, vm.ErrInvalidTransition):
+			slog.WarnContext(ctx, "StartInstance: refused", "instanceId", command.ID, "err", err)
+			return errors.New(awserrors.ErrorIncorrectInstanceState)
 		default:
 			// A volume held elsewhere is the caller's 400, not a fault on this node.
 			if refusal := volumeHeldElsewhereError(err); refusal != nil {
@@ -1343,6 +1352,10 @@ func terminationProtectedError(instanceID string) error {
 		"The instance '%s' may not be terminated. Modify its 'disableApiTermination' instance attribute and try again.", instanceID)
 }
 
+// ErrInstanceAlreadyStopped is StopOrTerminateInstance's answer for a stop of
+// an instance the API shows as stopped, which AWS reports as a no-op success.
+var ErrInstanceAlreadyStopped = errors.New("instance is already stopped")
+
 // StopOrTerminateInstance handles an ec2.cmd stop or terminate. Validates the
 // transition synchronously, then dispatches Stop/Terminate in a goroutine.
 func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, instance *vm.VM, command ec2v1.EC2InstanceCommand) error {
@@ -1359,8 +1372,8 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 	// Single lock acquisition covers protection check, idempotency, transition
 	// validation, and attribute stamp to prevent races with ModifyInstanceAttribute.
 	var (
-		protected, raced, stateMismatch bool
-		currentState                    vm.InstanceState
+		protected, raced, stateMismatch, alreadyStopped bool
+		currentState                                    vm.InstanceState
 	)
 	ok := s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) {
 		currentState = v.Status
@@ -1370,6 +1383,12 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 		}
 		if isTerminate && v.Status == vm.StateShuttingDown {
 			raced = true
+			return
+		}
+		// A fenced instance shows stopped, and AWS answers a stop of a stopped
+		// instance with success. The record is left alone so the fence reason stays.
+		if !isTerminate && (v.Status == vm.StateStopped || (v.Status == vm.StateError && vm.VolumeFenced(v.Instance))) {
+			alreadyStopped = true
 			return
 		}
 		if !vm.IsValidTransition(v.Status, initialState) {
@@ -1412,6 +1431,11 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 		slog.WarnContext(ctx, "StopOrTerminateInstance: instance has termination protection",
 			"instanceId", instance.ID)
 		return terminationProtectedError(instance.ID)
+	}
+	if alreadyStopped {
+		slog.InfoContext(ctx, "StopOrTerminateInstance: instance already stopped, stop is a no-op",
+			"instanceId", instance.ID, "currentState", string(currentState))
+		return ErrInstanceAlreadyStopped
 	}
 	if raced {
 		// Idempotent: a concurrent terminate is already in progress.
@@ -2919,6 +2943,7 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 		undo()
 		return s.capacityRefusal(ctx, instance)
 	}
+	s.resourceMgr.BindExport(instance.ID)
 
 	// Add to local map + clear the stop intent before launch.
 	instance.DesiredState = vm.DesiredRunning

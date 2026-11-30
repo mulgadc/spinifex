@@ -142,6 +142,11 @@ type Capabilities struct {
 	// caller can tell a copy it cannot have from one that failed.
 	SnapshotCopy bool `json:"snapshot_copy"`
 
+	// SnapshotDependsOnSource advertises that a snapshot names its source
+	// volume's data rather than holding a copy, so it is unrestorable once
+	// that volume is gone. A provider that does not send it is independent.
+	SnapshotDependsOnSource bool `json:"snapshot_depends_on_source"`
+
 	// OwnerRouting advertises that CreateSnapshot, CopySnapshot, ExpandVolume
 	// and GetVolume are answered directly by a volume's mounting node over
 	// its OwnerSubject when one exists, instead of always fanning out to the

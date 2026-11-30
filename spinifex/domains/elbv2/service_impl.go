@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +32,7 @@ import (
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
@@ -143,6 +143,9 @@ type ELBv2ServiceImpl struct {
 	// at shutdown to avoid blocking Close on a multi-minute boot. Exposed via
 	// WaitLaunches so tests can join the background launch deterministically.
 	launchWG sync.WaitGroup
+
+	// ovn selects the OVN create path; nil keeps the appliance path.
+	ovn *ovnFixture
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -1348,6 +1351,9 @@ func isCompatibleProtocol(listenerProto, tgProto string) bool {
 // need the LB's front-end address before proceeding — e.g. EKS, which bakes the
 // IP into the control-plane apiserver cert SAN — must use CreateLoadBalancerSync.
 func (s *ELBv2ServiceImpl) CreateLoadBalancer(ctx context.Context, input *elbv2.CreateLoadBalancerInput, accountID string) (*elbv2.CreateLoadBalancerOutput, error) {
+	if s.ovn != nil {
+		return s.createOVNFixtureLoadBalancer(ctx, input, accountID)
+	}
 	return s.createLoadBalancer(ctx, input, accountID, false, nil)
 }
 
@@ -1907,6 +1913,11 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	if input.LoadBalancerArn == nil || *input.LoadBalancerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
+	if s.ovn != nil {
+		if err := s.refuseOVNFixtureDelete(ctx, *input.LoadBalancerArn, accountID); err != nil {
+			return nil, err
+		}
+	}
 
 	lb, err := s.store.GetLoadBalancerByArn(ctx, *input.LoadBalancerArn)
 	if err != nil {
@@ -2045,6 +2056,9 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 	if (input.PageSize != nil || aws.StringValue(input.Marker) != "") && (len(input.Names) > 0 || len(input.LoadBalancerArns) > 0) {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Pagination is not supported when specifying load balancers")
 	}
+	if s.ovn != nil {
+		return s.describeOVNFixtureLoadBalancer(ctx, input, accountID)
+	}
 
 	allLBs, err := s.store.ListLoadBalancers(ctx)
 	if err != nil {
@@ -2107,10 +2121,9 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.LoadBalancer) int {
-		return strings.Compare(aws.StringValue(a.LoadBalancerName), aws.StringValue(b.LoadBalancerName))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(lb *elbv2.LoadBalancer) string {
+		return aws.StringValue(lb.LoadBalancerName)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2302,6 +2315,9 @@ func (s *ELBv2ServiceImpl) createdTGToSDK(r *TargetGroupRecord) *elbv2.TargetGro
 }
 
 func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.ModifyTargetGroupInput, accountID string) (*elbv2.ModifyTargetGroupOutput, error) {
+	if s.ovn != nil {
+		return nil, refuseOVNFixtureGroupChange("ModifyTargetGroup")
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2370,6 +2386,9 @@ func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.M
 }
 
 func (s *ELBv2ServiceImpl) DeleteTargetGroup(ctx context.Context, input *elbv2.DeleteTargetGroupInput, accountID string) (*elbv2.DeleteTargetGroupOutput, error) {
+	if s.ovn != nil {
+		return nil, refuseOVNFixtureGroupChange("DeleteTargetGroup")
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2509,10 +2528,9 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 		}
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.TargetGroup) int {
-		return strings.Compare(aws.StringValue(a.TargetGroupName), aws.StringValue(b.TargetGroupName))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(tg *elbv2.TargetGroup) string {
+		return aws.StringValue(tg.TargetGroupName) + " " + aws.StringValue(tg.TargetGroupArn)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2523,19 +2541,10 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 	}, nil
 }
 
-// pageResults slices one page out of a stably ordered result. The marker is
-// an opaque offset and AWS allows a PageSize of 1 to 400; without one the
-// whole result is returned so internal callers that never page see everything.
-func pageResults[T any](items []T, marker *string, pageSize *int64) ([]T, *string, error) {
-	start := 0
-	if aws.StringValue(marker) != "" {
-		n, err := strconv.Atoi(*marker)
-		if err != nil || n < 0 {
-			return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker Id: %s", *marker)
-		}
-		start = min(n, len(items))
-	}
-	size := len(items)
+// PageResults returns the page of items that marker and pageSize select, in
+// key order. AWS allows a PageSize of 1 to 400; without one the whole result is
+// returned. A marker resumes at a key, so a deletion between pages skips nothing.
+func PageResults[T any](items []T, key func(T) string, marker *string, pageSize *int64) ([]T, *string, error) {
 	if pageSize != nil {
 		switch {
 		case *pageSize < 1:
@@ -2543,13 +2552,16 @@ func pageResults[T any](items []T, marker *string, pageSize *int64) ([]T, *strin
 		case *pageSize > 400:
 			return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "1 validation error detected: Value '%d' at 'pageSize' failed to satisfy constraint: Member must have value less than or equal to 400", *pageSize)
 		}
-		size = int(*pageSize)
 	}
-	end := start + size
-	if end >= len(items) {
-		return items[start:], nil, nil
+	from, err := paging.DecodeToken(aws.StringValue(marker))
+	if err != nil {
+		return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker Id: %s", aws.StringValue(marker))
 	}
-	return items[start:end], aws.String(strconv.Itoa(end)), nil
+	page, next := paging.Page(items, key, paging.Request{Limit: int(aws.Int64Value(pageSize)), From: from})
+	if next == "" {
+		return page, nil, nil
+	}
+	return page, aws.String(next), nil
 }
 
 // --- Target registration ---
@@ -2587,6 +2599,9 @@ func (s *ELBv2ServiceImpl) updateTargetGroupCAS(ctx context.Context, arn, accoun
 }
 
 func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.RegisterTargetsInput, accountID string) (*elbv2.RegisterTargetsOutput, error) {
+	if s.ovn != nil {
+		return s.registerOVNFixtureTargets(ctx, input, accountID)
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2676,6 +2691,9 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 }
 
 func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.DeregisterTargetsInput, accountID string) (*elbv2.DeregisterTargetsOutput, error) {
+	if s.ovn != nil {
+		return s.deregisterOVNFixtureTargets(ctx, input, accountID)
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2983,6 +3001,9 @@ func buildListenerCertificates(protocol string, in []*elbv2.Certificate, sslPoli
 }
 
 func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.CreateListenerInput, accountID string) (*elbv2.CreateListenerOutput, error) {
+	if s.ovn != nil {
+		return s.createOVNFixtureListener(ctx, input, accountID)
+	}
 	if input.LoadBalancerArn == nil || *input.LoadBalancerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -3189,6 +3210,11 @@ func (s *ELBv2ServiceImpl) deleteListenerCascade(ctx context.Context, listener *
 func (s *ELBv2ServiceImpl) DeleteListener(ctx context.Context, input *elbv2.DeleteListenerInput, accountID string) (*elbv2.DeleteListenerOutput, error) {
 	if input.ListenerArn == nil || *input.ListenerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	if s.ovn != nil {
+		if err := s.refuseOVNFixtureListenerDelete(ctx, *input.ListenerArn, accountID); err != nil {
+			return nil, err
+		}
 	}
 
 	listener, err := s.store.GetListenerByArn(ctx, *input.ListenerArn)
@@ -3437,10 +3463,9 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2ListenerNotFound, "One or more listeners not found")
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.Listener) int {
-		return strings.Compare(aws.StringValue(a.ListenerArn), aws.StringValue(b.ListenerArn))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(l *elbv2.Listener) string {
+		return aws.StringValue(l.ListenerArn)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}

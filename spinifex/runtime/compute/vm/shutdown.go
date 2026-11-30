@@ -768,7 +768,11 @@ func (m *Manager) ForgetSuperseded(instance *VM) {
 	}
 
 	m.deallocateResources(instance)
-	m.Delete(instance.ID)
+	if m.DeleteIf(instance.ID, instance) && m.deps.Hooks.OnInstanceDown != nil {
+		// The per-instance topics go too, or Start and Stop for the instance
+		// keep reaching this node and get InvalidInstanceID.NotFound.
+		m.deps.Hooks.OnInstanceDown(instance.ID)
+	}
 }
 
 // shutdownQEMU takes the guest process down and nothing else. Separated from
@@ -816,6 +820,15 @@ func (m *Manager) shutdownQEMU(instance *VM) {
 // cleanupTapDevices removes the primary VPC tap, every extra ENI tap, and
 // the management TAP/IP allocation. Errors are logged and tolerated.
 func (m *Manager) cleanupTapDevices(instance *VM) {
+	m.cleanupVPCTaps(instance)
+	if m.deps.InstanceCleaner != nil {
+		m.deps.InstanceCleaner.CleanupMgmtNetwork(instance)
+	}
+}
+
+// cleanupVPCTaps removes the primary and extra ENI taps, whose iface-id claims
+// the OVN port binding, and leaves the management tap and its address.
+func (m *Manager) cleanupVPCTaps(instance *VM) {
 	if instance.ENIId != "" && m.deps.NetworkPlumber != nil {
 		// Detach the primary ENI's IMDS datapath before removing its tap, the
 		// inverse of the launch-time attach-after-SetupTap order. Both run under
@@ -827,10 +840,6 @@ func (m *Manager) cleanupTapDevices(instance *VM) {
 		}
 		unlock()
 		m.cleanupExtraENITaps(instance)
-	}
-
-	if m.deps.InstanceCleaner != nil {
-		m.deps.InstanceCleaner.CleanupMgmtNetwork(instance)
 	}
 }
 
@@ -921,4 +930,27 @@ func (m *Manager) writeRunningState() error {
 		err = m.deps.StateStore.SaveRunningState(m.deps.NodeID, vms)
 	})
 	return err
+}
+
+// Superseded reports whether the rejoin teardown has claimed this copy.
+func (v *VM) Superseded() bool { return v.superseded.Load() }
+
+// ClaimSuperseded claims a settled local copy for the rejoin teardown under the
+// manager lock, if the entry for its ID is still this VM. A crash restart then
+// refuses it. The claim is not persisted. Reports the claim.
+func (m *Manager) ClaimSuperseded(instance *VM) bool {
+	claimed := false
+	m.UpdateState(instance.ID, func(v *VM) {
+		if v != instance {
+			return
+		}
+		// Stopped is left out: a launch from stopped keeps that status while
+		// it runs, so a claim could not tell the two apart.
+		switch v.Status {
+		case StateRunning, StateError:
+			claimed = v.superseded.CompareAndSwap(false, true)
+		default:
+		}
+	})
+	return claimed
 }

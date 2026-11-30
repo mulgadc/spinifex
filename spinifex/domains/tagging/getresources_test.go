@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -159,6 +160,14 @@ func TestGetResources_TagFiltersApplyToEachPage(t *testing.T) {
 	assert.Empty(t, aws.StringValue(last.PaginationToken))
 }
 
+func arnsOf(mappings []*rgt.ResourceTagMapping) []string {
+	out := make([]string, 0, len(mappings))
+	for _, m := range mappings {
+		out = append(out, aws.StringValue(m.ResourceARN))
+	}
+	return out
+}
+
 // AWS accepts ResourcesPerPage of 1 to 100 and reports out-of-range or
 // malformed pagination input as InvalidParameterException.
 func TestGetResources_RejectsInvalidPagingAsInvalidParameterException(t *testing.T) {
@@ -175,6 +184,70 @@ func TestGetResources_RejectsInvalidPagingAsInvalidParameterException(t *testing
 	for name, input := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, err := agg.GetResources(context.Background(), testAccountID, mustJSON(t, input))
+			code, ok := awserrors.ResolveErrorCode(err)
+			require.True(t, ok, "error %v carries no AWS code", err)
+			assert.Equal(t, "InvalidParameterException", code)
+		})
+	}
+}
+
+func TestGetResources_ResourceARNListNarrowsResult(t *testing.T) {
+	agg := NewAggregator(&fakeLister{out: []TaggedResource{
+		{ARN: "arn:a", Tags: map[string]string{"k": "1"}},
+		{ARN: "arn:b", Tags: map[string]string{"k": "2"}},
+		{ARN: "arn:c", Tags: map[string]string{"k": "3"}},
+	}})
+	body := mustJSON(t, rgt.GetResourcesInput{
+		ResourceARNList: aws.StringSlice([]string{"arn:c", "arn:a", "arn:missing", strings.Repeat("a", maxResourceARNLength)}),
+	})
+	out, err := agg.GetResources(context.Background(), testAccountID, body)
+	require.NoError(t, err)
+	res, ok := out.(*rgt.GetResourcesOutput)
+	require.True(t, ok)
+	assert.Equal(t, []string{"arn:a", "arn:c"}, arnsOf(res.ResourceTagMappingList))
+	assert.Empty(t, aws.StringValue(res.PaginationToken))
+}
+
+// A ResourceARNList request takes no token, so it reads the listers past one
+// page until it finds every named ARN, and then stops.
+func TestGetResources_ResourceARNListWalksListerPagesAndStopsWhenFound(t *testing.T) {
+	var out []TaggedResource
+	for i := range 250 {
+		out = append(out, TaggedResource{ARN: "arn:" + strconv.Itoa(i)})
+	}
+	ec2 := &fakeLister{out: out}
+	agg := NewAggregator(ec2)
+
+	body := mustJSON(t, rgt.GetResourcesInput{ResourceARNList: aws.StringSlice([]string{"arn:0", "arn:120"})})
+	res, err := agg.GetResources(context.Background(), testAccountID, body)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"arn:0", "arn:120"}, arnsOf(res.(*rgt.GetResourcesOutput).ResourceTagMappingList))
+	assert.Equal(t, 2*maxResourcesPerPage, ec2.read, "the walk stops after the page that holds the last named ARN")
+}
+
+// AWS refuses ResourceARNList with a filter or a pagination parameter, outside
+// 1-100 entries, or with an entry outside 1-1011 characters, as InvalidParameterException.
+func TestGetResources_ResourceARNListRefusedCombinations(t *testing.T) {
+	arns := aws.StringSlice([]string{"arn:a"})
+	tooMany := make([]*string, maxResourceARNs+1)
+	for i := range tooMany {
+		tooMany[i] = aws.String("arn:x")
+	}
+	cases := map[string]rgt.GetResourcesInput{
+		"with TagFilters":          {ResourceARNList: arns, TagFilters: []*rgt.TagFilter{tagFilter("k")}},
+		"with ResourceTypeFilters": {ResourceARNList: arns, ResourceTypeFilters: aws.StringSlice([]string{"ec2"})},
+		"with ResourcesPerPage":    {ResourceARNList: arns, ResourcesPerPage: aws.Int64(10)},
+		"with TagsPerPage":         {ResourceARNList: arns, TagsPerPage: aws.Int64(100)},
+		"with PaginationToken":     {ResourceARNList: arns, PaginationToken: aws.String(paging.EncodeToken("arn:a"))},
+		"empty list":               {ResourceARNList: []*string{}},
+		"above 100 ARNs":           {ResourceARNList: tooMany},
+		"empty ARN":                {ResourceARNList: aws.StringSlice([]string{"arn:a", ""})},
+		"null ARN":                 {ResourceARNList: []*string{nil}},
+		"ARN above 1011 chars":     {ResourceARNList: aws.StringSlice([]string{strings.Repeat("a", maxResourceARNLength+1)})},
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := NewAggregator(&fakeLister{}).GetResources(context.Background(), testAccountID, mustJSON(t, in))
 			code, ok := awserrors.ResolveErrorCode(err)
 			require.True(t, ok, "error %v carries no AWS code", err)
 			assert.Equal(t, "InvalidParameterException", code)

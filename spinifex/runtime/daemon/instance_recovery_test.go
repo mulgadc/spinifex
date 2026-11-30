@@ -34,7 +34,7 @@ import (
 func recoveryFixture(self string) *instanceRecovery {
 	return &instanceRecovery{
 		daemon:    &Daemon{node: self},
-		staleOnce: map[string]struct{}{},
+		staleOnce: map[string]int{},
 		backoff:   map[string]recoveryBackoff{},
 	}
 }
@@ -43,7 +43,10 @@ func runningOn(id, node string) *vm.InstanceRecord {
 	return &vm.InstanceRecord{
 		Metadata: resource.Metadata{Name: id, AccountID: "111122223333"},
 		Spec:     vm.InstanceSpec{InstanceType: "t3.micro", DesiredState: vm.DesiredRunning},
-		Status:   vm.InstanceStatus{Status: vm.StateRunning, LastNode: node},
+		Status: vm.InstanceStatus{
+			Status: vm.StateRunning, LastNode: node,
+			EBSRequests: []vm.EBSRequest{{Name: "vol-" + id}},
+		},
 	}
 }
 

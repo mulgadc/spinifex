@@ -6,8 +6,10 @@ package eip
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,8 +98,8 @@ func TestEIP_AssociateByNetworkInterfaceID(t *testing.T) {
 		"the MAC must come from the looked-up ENI, or the NAT rule ARPs for the wrong host")
 }
 
-// An explicit PrivateIpAddress overrides the ENI's primary address; the rest of
-// the ENI's identity still has to come from the lookup.
+// An explicit PrivateIpAddress the ENI holds is accepted; the rest of the
+// ENI's identity still has to come from the lookup.
 func TestEIP_AssociateByNetworkInterfaceID_PrivateIPOverride(t *testing.T) {
 	t.Parallel()
 	svc, _, vpcSvc := setupTestEIP(t)
@@ -107,13 +109,108 @@ func TestEIP_AssociateByNetworkInterfaceID_PrivateIPOverride(t *testing.T) {
 	_, err := svc.AssociateAddress(context.Background(), &ec2.AssociateAddressInput{
 		AllocationId:       aws.String(allocID),
 		NetworkInterfaceId: eni.NetworkInterfaceId,
-		PrivateIpAddress:   aws.String("10.0.1.99"),
+		PrivateIpAddress:   eni.PrivateIpAddress,
 	}, testAccountID)
 	require.NoError(t, err)
 
 	addr := describeEIP(t, svc, allocID)
-	assert.Equal(t, "10.0.1.99", *addr.PrivateIpAddress)
+	assert.Equal(t, *eni.PrivateIpAddress, *addr.PrivateIpAddress)
 	assert.Equal(t, *eni.NetworkInterfaceId, *addr.NetworkInterfaceId)
+}
+
+// An override the ENI does not hold would publish a NAT rule for an address no
+// guest answers on, so it is refused before anything is stored, by either form.
+func TestEIP_AssociateRejectsAnOverrideTheENIDoesNotHold(t *testing.T) {
+	t.Parallel()
+	for _, byInstance := range []bool{false, true} {
+		t.Run(fmt.Sprintf("instance=%v", byInstance), func(t *testing.T) {
+			t.Parallel()
+			svc, _, vpcSvc := setupTestEIP(t)
+			eni := createAssocENI(t, vpcSvc)
+			_, err := vpcSvc.AttachENI(testAccountID, *eni.NetworkInterfaceId, "i-0123456789abcdef0", 0)
+			require.NoError(t, err)
+			allocID, _ := allocateEIP(t, svc)
+			require.NotEqual(t, "10.0.1.99", *eni.PrivateIpAddress)
+
+			in := &ec2.AssociateAddressInput{AllocationId: aws.String(allocID), PrivateIpAddress: aws.String("10.0.1.99")}
+			if byInstance {
+				in.InstanceId = aws.String("i-0123456789abcdef0")
+			} else {
+				in.NetworkInterfaceId = eni.NetworkInterfaceId
+			}
+			_, err = svc.AssociateAddress(context.Background(), in, testAccountID)
+			require.Error(t, err)
+			code, _ := awserrors.ResolveErrorCode(err)
+			assert.Equal(t, awserrors.ErrorInvalidParameterValue, code)
+			assert.Nil(t, describeEIP(t, svc, allocID).AssociationId)
+		})
+	}
+}
+
+// A private address override that does not parse is refused before anything is
+// stored; InvalidParameterValue is Spinifex's code, as AWS documents none.
+func TestEIP_AssociateRejectsAMalformedPrivateIPOverride(t *testing.T) {
+	t.Parallel()
+	svc, _, vpcSvc := setupTestEIP(t)
+	eni := createAssocENI(t, vpcSvc)
+	allocID, _ := allocateEIP(t, svc)
+
+	_, err := svc.AssociateAddress(context.Background(), &ec2.AssociateAddressInput{
+		AllocationId:       aws.String(allocID),
+		NetworkInterfaceId: eni.NetworkInterfaceId,
+		PrivateIpAddress:   aws.String("10.0.1.999"),
+	}, testAccountID)
+	require.Error(t, err)
+	code, _ := awserrors.ResolveErrorCode(err)
+	assert.Equal(t, awserrors.ErrorInvalidParameterValue, code)
+
+	addr := describeEIP(t, svc, allocID)
+	assert.Nil(t, addr.AssociationId)
+}
+
+// countingVPC counts ENI lookups, so a test can show a request made none.
+type countingVPC struct {
+	ec2vpc.VPCService
+
+	describes atomic.Int32
+}
+
+func (c *countingVPC) DescribeNetworkInterfaces(ctx context.Context, in *ec2.DescribeNetworkInterfacesInput, accountID string) (*ec2.DescribeNetworkInterfacesOutput, error) {
+	c.describes.Add(1)
+	return c.VPCService.DescribeNetworkInterfaces(ctx, in, accountID)
+}
+
+// An override that is not an IPv4 address is decided from the request alone, so
+// it is refused before the allocation or any ENI is looked up.
+func TestEIP_AssociateRejectsAMalformedOverrideBeforeAnyLookup(t *testing.T) {
+	t.Parallel()
+	for _, override := range []string{"10.0.1.999", "fd00::1", ""} {
+		for _, byInstance := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s instance=%v", override, byInstance), func(t *testing.T) {
+				t.Parallel()
+				svc, _, vpcSvc := setupTestEIP(t)
+				eni := createAssocENI(t, vpcSvc)
+				_, err := vpcSvc.AttachENI(testAccountID, *eni.NetworkInterfaceId, "i-0123456789abcdef0", 0)
+				require.NoError(t, err)
+				allocID, _ := allocateEIP(t, svc)
+				counter := &countingVPC{VPCService: vpcSvc}
+				svc.vpcService = counter
+
+				in := &ec2.AssociateAddressInput{AllocationId: aws.String(allocID), PrivateIpAddress: aws.String(override)}
+				if byInstance {
+					in.InstanceId = aws.String("i-0123456789abcdef0")
+				} else {
+					in.NetworkInterfaceId = eni.NetworkInterfaceId
+				}
+				_, err = svc.AssociateAddress(context.Background(), in, testAccountID)
+				require.Error(t, err)
+				code, _ := awserrors.ResolveErrorCode(err)
+				assert.Equal(t, awserrors.ErrorInvalidParameterValue, code)
+				assert.Zero(t, counter.describes.Load(), "an ENI was looked up for a request refused on its own input")
+				assert.Nil(t, describeEIP(t, svc, allocID).AssociationId)
+			})
+		}
+	}
 }
 
 func TestEIP_AssociateByNetworkInterfaceID_NotFound(t *testing.T) {

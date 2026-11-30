@@ -198,6 +198,7 @@ func TestCurrentBehaviour_Tagging_GetResourcesPaginationValidation(t *testing.T)
 		`{"ResourcesPerPage":500,"ResourceTypeFilters":["ec2"]}`,
 		`{"ResourcesPerPage":0,"ResourceTypeFilters":["ec2"]}`,
 		`{"ResourcesPerPage":9223372036854775807,"PaginationToken":"1","ResourceTypeFilters":["ec2"]}`,
+		`{"PaginationToken":"1","ResourceTypeFilters":["ec2"]}`,
 	} {
 		_, err := getResources(t, agg, body)
 		code, ok := awserrors.ResolveErrorCode(err)

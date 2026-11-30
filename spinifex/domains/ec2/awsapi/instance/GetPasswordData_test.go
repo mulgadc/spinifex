@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/lifecycle/idempotency"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -179,4 +180,50 @@ func TestGetPasswordData_MalformedResponse(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, output)
 	assert.Contains(t, err.Error(), "failed to unmarshal response")
+}
+
+// TestDaemonErrorKeepsMessage asserts that both per-instance reads return the
+// daemon's error message with its code, not the code's default text.
+func TestDaemonErrorKeepsMessage(t *testing.T) {
+	t.Parallel()
+	_, nc := startTestNATSServer(t)
+
+	const msg = "instance i-msg is not a Windows instance"
+	for _, action := range []string{"GetPasswordData", "GetConsoleOutput"} {
+		sub, err := nc.Subscribe("ec2.i-msg."+action, func(m *nats.Msg) {
+			require.NoError(t, m.Respond(awserrors.GenerateErrorPayloadWithMessage(awserrors.ErrorOperationNotPermitted, msg)))
+		})
+		require.NoError(t, err)
+		defer sub.Unsubscribe()
+	}
+
+	_, pwErr := GetPasswordData(context.Background(), &ec2.GetPasswordDataInput{InstanceId: aws.String("i-msg")}, nc, "123456789012")
+	_, coErr := GetConsoleOutput(context.Background(), &ec2.GetConsoleOutputInput{InstanceId: aws.String("i-msg")}, nc, "123456789012")
+
+	for _, err := range []error{pwErr, coErr} {
+		code, message, ok := awserrors.ResolveErrorDetail(err)
+		require.True(t, ok, "error %v carries no AWS code", err)
+		assert.Equal(t, awserrors.ErrorOperationNotPermitted, code)
+		assert.Equal(t, msg, message)
+	}
+}
+
+// TestGetPasswordData_ForwardsIdempotencyKey asserts the caller's retry token
+// reaches the daemon as a request header.
+func TestGetPasswordData_ForwardsIdempotencyKey(t *testing.T) {
+	t.Parallel()
+	_, nc := startTestNATSServer(t)
+
+	got := make(chan string, 1)
+	sub, err := nc.Subscribe("ec2.i-key.GetPasswordData", func(m *nats.Msg) {
+		got <- m.Header.Get(idempotency.KeyHeader)
+		require.NoError(t, m.Respond([]byte(`{}`)))
+	})
+	require.NoError(t, err)
+	defer sub.Unsubscribe()
+
+	ctx := idempotency.WithKey(context.Background(), "retry-token-1")
+	_, err = GetPasswordData(ctx, &ec2.GetPasswordDataInput{InstanceId: aws.String("i-key")}, nc, "123456789012")
+	require.NoError(t, err)
+	assert.Equal(t, "retry-token-1", <-got)
 }

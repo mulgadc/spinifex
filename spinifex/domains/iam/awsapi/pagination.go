@@ -2,7 +2,6 @@ package awsapi
 
 import (
 	"cmp"
-	"encoding/base64"
 	"slices"
 	"strconv"
 	"strings"
@@ -10,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
 // AWS's page size when MaxItems is omitted, and the largest MaxItems it accepts.
@@ -18,66 +18,57 @@ const (
 	maxMaxItems     = 1000
 )
 
-// pager is a validated Marker/MaxItems pair. Pages are cut in the gateway, after
-// the service has filtered, so in-process callers of the service still see the
-// whole list.
-type pager struct {
-	after    string
-	resuming bool
-	size     int
-}
-
-// newPager validates the request before the service runs, so a bad Marker or
-// MaxItems fails the call whatever the listed entity's state.
-func newPager(marker *string, maxItems *int64) (pager, error) {
-	p := pager{size: defaultMaxItems}
+// newPager validates Marker and MaxItems before the service runs, so a bad
+// value fails the call whatever the listed entity's state. Pages are cut in the
+// gateway, after the service has filtered.
+func newPager(marker *string, maxItems *int64) (paging.Request, error) {
+	req := paging.Request{Limit: defaultMaxItems}
 	if maxItems != nil {
 		n := *maxItems
 		if n < 1 {
-			return pager{}, awserrors.Errorf(awserrors.ErrorValidationError,
+			return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationError,
 				"1 validation error detected: Value '%d' at 'maxItems' failed to satisfy constraint: Member must have value greater than or equal to 1", n)
 		}
 		if n > maxMaxItems {
-			return pager{}, awserrors.Errorf(awserrors.ErrorValidationError,
+			return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationError,
 				"1 validation error detected: Value '%d' at 'maxItems' failed to satisfy constraint: Member must have value less than or equal to %d", n, maxMaxItems)
 		}
-		p.size = int(n)
+		req.Limit = int(n)
 	}
 	if marker != nil {
-		after, err := base64.RawURLEncoding.DecodeString(*marker)
-		if err != nil || len(after) == 0 {
-			return pager{}, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker.")
+		from, err := paging.DecodeToken(*marker)
+		if err != nil || from == "" {
+			return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker.")
 		}
-		p.after, p.resuming = string(after), true
+		req.From = from
 	}
-	return p, nil
+	return req, nil
 }
 
-// paginate sorts items by key and returns the page after the marker, with the
-// marker for the next page, nil when this page is the last.
-func paginate[T any](p pager, items []T, key func(T) string) ([]T, *string) {
-	return paginateFunc(p, items, key, strings.Compare)
+// pageByKey cuts the page req selects from items sorted by key, with the marker for
+// the next page, nil when this page is the last.
+func pageByKey[T any](req paging.Request, items []T, key func(T) string) ([]T, *string) {
+	out, next := paging.Page(items, key, req)
+	if next == "" {
+		return out, nil
+	}
+	return out, aws.String(next)
 }
 
-// paginateFunc is paginate for a list whose order is not ascending by key. The
-// marker holds the last key returned rather than an offset, so a page boundary
-// survives entries being added or removed between calls.
-func paginateFunc[T any](p pager, items []T, key func(T) string, cmp func(a, b string) int) ([]T, *string) {
+// paginateFunc pages a list whose order is not ascending by key. Like
+// paging.Page it resumes at the first key not before the marker's, so deleting
+// the item a marker names skips nothing.
+func paginateFunc[T any](req paging.Request, items []T, key func(T) string, cmp func(a, b string) int) ([]T, *string) {
 	slices.SortStableFunc(items, func(a, b T) int { return cmp(key(a), key(b)) })
 	start := 0
-	if p.resuming {
-		i, found := slices.BinarySearchFunc(items, p.after, func(item T, after string) int { return cmp(key(item), after) })
-		if found {
-			i++
-		}
-		start = i
+	if req.From != "" {
+		start, _ = slices.BinarySearchFunc(items, req.From, func(item T, from string) int { return cmp(key(item), from) })
 	}
-	end := min(start+p.size, len(items))
-	page := items[start:end]
-	if end == len(items) {
-		return page, nil
+	rest := items[start:]
+	if len(rest) <= req.Limit {
+		return rest, nil
 	}
-	return page, aws.String(base64.RawURLEncoding.EncodeToString([]byte(key(page[len(page)-1]))))
+	return rest[:req.Limit], aws.String(paging.EncodeToken(key(rest[req.Limit])))
 }
 
 // Sort keys. A managed policy's name is unique only within its account, so the

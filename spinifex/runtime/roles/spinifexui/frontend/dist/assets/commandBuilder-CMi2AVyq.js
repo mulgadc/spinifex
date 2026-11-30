@@ -1,0 +1,1 @@
+import{N as e,ct as t}from"./fetch-http-handler-BVSTGnbT.js";import{X as n}from"./aws-client-DPMuUtXe.js";var r=e(n,`AmazonRDSv19`,`RDSClient`,t),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

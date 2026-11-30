@@ -11,7 +11,11 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-var _ kvsync.KVStore = (*Bucket)(nil)
+var (
+	_ kvsync.KVStore        = (*Bucket)(nil)
+	_ kvsync.SequenceReader = (*Bucket)(nil)
+	_ kvsync.StreamReader   = (*Bucket)(nil)
+)
 
 // syncBucket holds every kvsync lock key, namespaced by the key itself.
 const (
@@ -35,6 +39,31 @@ func OpenSyncBucket(js jetstream.JetStream) *Bucket {
 			return WriteVersion(ctx, kv, syncBucketVersion)
 		},
 	})
+}
+
+// StreamCreated reports the name and creation time of the bucket's stream from a
+// fresh STREAM.INFO read, which the server routes to the stream leader once one
+// is assigned. It never opens or creates the bucket, and a missing stream is an error.
+func (b *Bucket) StreamCreated(ctx context.Context) (kvsync.StreamStamp, error) {
+	b.mu.Lock()
+	js := b.js
+	b.mu.Unlock()
+	if js == nil {
+		if b.cfg.Missing == "" {
+			return kvsync.StreamStamp{}, errors.New("kvstore: no JetStream client configured")
+		}
+		return kvsync.StreamStamp{}, errors.New(b.cfg.Missing)
+	}
+	name := "KV_" + b.cfg.Name
+	stream, err := js.Stream(ctx, name)
+	if err != nil {
+		return kvsync.StreamStamp{}, fmt.Errorf("kvstore: stream info %s: %w", name, err)
+	}
+	info := stream.CachedInfo()
+	if info == nil || info.Config.Name != name {
+		return kvsync.StreamStamp{}, fmt.Errorf("kvstore: stream info %s: the response names another stream", name)
+	}
+	return kvsync.StreamStamp{Stream: info.Config.Name, Created: info.Created}, nil
 }
 
 // Load returns the value and revision of key, with an error that is both

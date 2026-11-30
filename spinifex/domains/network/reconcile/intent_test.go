@@ -12,6 +12,7 @@ import (
 	ec2eip "github.com/mulgadc/spinifex/spinifex/domains/ec2/eip"
 	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
 	ec2natgw "github.com/mulgadc/spinifex/spinifex/domains/ec2/natgw"
+	ec2projection "github.com/mulgadc/spinifex/spinifex/domains/ec2/projection"
 	ec2routetable "github.com/mulgadc/spinifex/spinifex/domains/ec2/routetable"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
@@ -20,11 +21,27 @@ import (
 )
 
 // startKV returns a jetstream handle onto an embedded server, used both to seed
-// the control-plane buckets and to load intent through them.
+// the control-plane buckets and to load intent through them. It creates every
+// topology bucket, as the EC2 services do at start.
 func startKV(t *testing.T) jetstream.JetStream {
 	t.Helper()
 	_, _, js := testutil.StartTestJetStream(t)
+	seedTopologyBuckets(t, js)
 	return js
+}
+
+// seedTopologyBuckets creates every bucket the intent loader reads, so a test
+// starts from complete, empty intent.
+func seedTopologyBuckets(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	for bucket := range requiredBuckets {
+		testutil.SeedKV(t, js, bucket, nil)
+	}
+	// vpcd opens the peering and Transit Gateway stores at start, which
+	// creates their buckets.
+	for _, bucket := range []string{ec2projection.PeeringBucket, ec2projection.TransitGatewayBucket, ec2projection.TransitGatewayAttachmentBucket} {
+		testutil.SeedKV(t, js, bucket, nil)
+	}
 }
 
 func TestMatchesLocalAZ(t *testing.T) {
@@ -59,9 +76,9 @@ func TestLoadIntentFromKV_AZFilter(t *testing.T) {
 		VpcId: "vpc-legacy", CidrBlock: "10.2.0.0/16", State: "available", VNI: 102, CreatedAt: time.Now(),
 	}
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/" + localVPC.VpcId:   mustJSON(t, localVPC),
-		"acct/" + foreignVPC.VpcId: mustJSON(t, foreignVPC),
-		"acct/" + legacyVPC.VpcId:  mustJSON(t, legacyVPC),
+		"acct." + localVPC.VpcId:   mustJSON(t, localVPC),
+		"acct." + foreignVPC.VpcId: mustJSON(t, foreignVPC),
+		"acct." + legacyVPC.VpcId:  mustJSON(t, legacyVPC),
 	})
 
 	intent, err := LoadIntentFromKV(context.Background(), js, "us-east-1a")
@@ -85,20 +102,20 @@ func TestLoadIntentFromKV_TransitiveSubnetFilter(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a", CreatedAt: time.Now(),
 		}),
-		"acct/vpc-foreign": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-foreign": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-foreign", CidrBlock: "10.1.0.0/16", AZ: "us-east-1b", CreatedAt: time.Now(),
 		}),
 	})
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
-		"acct/subnet-local": mustJSON(t, ec2vpc.SubnetRecord{
-			SubnetId: "subnet-local", VpcId: "vpc-local", CidrBlock: "10.0.1.0/24",
+		"acct.subnet-local": mustJSON(t, ec2vpc.SubnetRecord{
+			SubnetId: "subnet-local", VpcId: "vpc-local", CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a",
 		}),
-		"acct/subnet-foreign": mustJSON(t, ec2vpc.SubnetRecord{
-			SubnetId: "subnet-foreign", VpcId: "vpc-foreign", CidrBlock: "10.1.1.0/24",
+		"acct.subnet-foreign": mustJSON(t, ec2vpc.SubnetRecord{
+			SubnetId: "subnet-foreign", VpcId: "vpc-foreign", CidrBlock: "10.1.1.0/24", AvailabilityZone: "us-east-1a",
 		}),
 	})
 
@@ -123,19 +140,19 @@ func TestLoadIntentFromKV_PortSuppressDHCP(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-a": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-a": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a", CreatedAt: time.Now(),
 		}),
 	})
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketENIs, map[string][]byte{
-		"acct/eni-static": mustJSON(t, ec2vpc.ENIRecord{
-			NetworkInterfaceId: "eni-static", SubnetId: "subnet-a", VpcId: "vpc-a",
+		"acct.eni-static": mustJSON(t, ec2vpc.ENIRecord{
+			SecurityGroupIds: []string{"sg-a"}, NetworkInterfaceId: "eni-static", SubnetId: "subnet-a", VpcId: "vpc-a",
 			PrivateIpAddress: "10.0.1.10", MacAddress: "02:00:00:00:00:01",
 			SuppressDHCP: true, CreatedAt: time.Now(),
 		}),
-		"acct/eni-dhcp": mustJSON(t, ec2vpc.ENIRecord{
-			NetworkInterfaceId: "eni-dhcp", SubnetId: "subnet-a", VpcId: "vpc-a",
+		"acct.eni-dhcp": mustJSON(t, ec2vpc.ENIRecord{
+			SecurityGroupIds: []string{"sg-a"}, NetworkInterfaceId: "eni-dhcp", SubnetId: "subnet-a", VpcId: "vpc-a",
 			PrivateIpAddress: "10.0.1.11", MacAddress: "02:00:00:00:00:02",
 			CreatedAt: time.Now(),
 		}),
@@ -168,16 +185,16 @@ func TestLoadIntentFromKV_EIPStateFilter(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2eip.KVBucketEIPs, map[string][]byte{
-		"acct/eipassoc-a": mustJSON(t, ec2eip.EIPRecord{
+		"acct.eipalloc-a": mustJSON(t, ec2eip.EIPRecord{
 			AllocationId: "eipalloc-a", PublicIp: "203.0.113.10", PrivateIp: "10.0.1.5",
-			VpcId: "vpc-local", State: "associated",
+			VpcId: "vpc-local", State: "associated", ENIId: "eni-a",
 		}),
-		"acct/eipassoc-b": mustJSON(t, ec2eip.EIPRecord{
+		"acct.eipalloc-b": mustJSON(t, ec2eip.EIPRecord{
 			AllocationId: "eipalloc-b", PublicIp: "203.0.113.11", PrivateIp: "10.0.1.6",
 			VpcId: "vpc-local", State: "allocated", // not associated → excluded
 		}),
@@ -201,15 +218,15 @@ func TestLoadIntentFromKV_IGWAttachedFilter(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2igw.KVBucketIGW, map[string][]byte{
-		"acct/igw-attached": mustJSON(t, ec2igw.IGWRecord{
+		"acct.igw-attached": mustJSON(t, ec2igw.IGWRecord{
 			InternetGatewayId: "igw-attached", VpcId: "vpc-local", State: "available",
 		}),
-		"acct/igw-detached": mustJSON(t, ec2igw.IGWRecord{
+		"acct.igw-detached": mustJSON(t, ec2igw.IGWRecord{
 			InternetGatewayId: "igw-detached", VpcId: "", State: "available",
 		}),
 	})
@@ -225,9 +242,9 @@ func TestLoadIntentFromKV_IGWAttachedFilter(t *testing.T) {
 	}
 	// RecordKey is the only address the pass has to confirm the attachment
 	// against; dropping it silently stops every confirmation forever.
-	if spec.RecordKey != "acct/igw-attached" {
+	if spec.RecordKey != "acct.igw-attached" {
 		t.Errorf("RecordKey = %q, want %q — without it no attach is ever confirmed and "+
-			"DescribeInternetGateways reports every gateway as detached", spec.RecordKey, "acct/igw-attached")
+			"DescribeInternetGateways reports every gateway as detached", spec.RecordKey, "acct.igw-attached")
 	}
 	if len(intent.IGWs) != 1 {
 		t.Errorf("got %d IGWs, want 1 (detached should be excluded)", len(intent.IGWs))
@@ -243,12 +260,12 @@ func TestLoadIntentFromKV_PendingIGWStillEntersIntent(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2igw.KVBucketIGW, map[string][]byte{
-		"acct/igw-pending": mustJSON(t, ec2igw.IGWRecord{
+		"acct.igw-pending": mustJSON(t, ec2igw.IGWRecord{
 			InternetGatewayId: "igw-pending", VpcId: "vpc-local",
 			State: "available", AttachState: "pending",
 		}),
@@ -278,22 +295,22 @@ func TestLoadIntentFromKV_NATGWUsesAssociatedSubnet(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "172.31.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
-		"acct/subnet-pub":  mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-pub", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20"}),
-		"acct/subnet-priv": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-priv", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20"}),
+		"acct.subnet-pub":  mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-pub", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a"}),
+		"acct.subnet-priv": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-priv", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20", AvailabilityZone: "us-east-1a"}),
 	})
 	testutil.SeedKV(t, js, ec2natgw.KVBucketNatGateways, map[string][]byte{
-		"acct/nat-1": mustJSON(t, ec2natgw.NatGatewayRecord{
+		"acct.nat-1": mustJSON(t, ec2natgw.NatGatewayRecord{
 			NatGatewayId: "nat-1", VpcId: "vpc-local", SubnetId: "subnet-pub",
 			PublicIp: "203.0.113.50", State: "available",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2routetable.KVBucketRouteTables, map[string][]byte{
-		"acct/rtb-priv": mustJSON(t, ec2routetable.RouteTableRecord{
+		"acct.rtb-priv": mustJSON(t, ec2routetable.RouteTableRecord{
 			RouteTableId: "rtb-priv", VpcId: "vpc-local",
 			Routes: []ec2routetable.RouteRecord{
 				{DestinationCidrBlock: "0.0.0.0/0", NatGatewayId: "nat-1", State: "active"},
@@ -330,15 +347,15 @@ func TestLoadIntentFromKV_NATGWNoAssociationSkips(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "172.31.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
-		"acct/subnet-pub": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-pub", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20"}),
+		"acct.subnet-pub": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-pub", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a"}),
 	})
 	testutil.SeedKV(t, js, ec2natgw.KVBucketNatGateways, map[string][]byte{
-		"acct/nat-orphan": mustJSON(t, ec2natgw.NatGatewayRecord{
+		"acct.nat-orphan": mustJSON(t, ec2natgw.NatGatewayRecord{
 			NatGatewayId: "nat-orphan", VpcId: "vpc-local", SubnetId: "subnet-pub",
 			PublicIp: "203.0.113.51", State: "available",
 		}),
@@ -374,26 +391,26 @@ func TestLoadIntentFromKV_IGWRoutesFanOutMainRT(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "172.31.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
-		"acct/subnet-implicit": mustJSON(t, ec2vpc.SubnetRecord{
-			SubnetId: "subnet-implicit", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20",
+		"acct.subnet-implicit": mustJSON(t, ec2vpc.SubnetRecord{
+			SubnetId: "subnet-implicit", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a",
 		}),
-		"acct/subnet-explicit": mustJSON(t, ec2vpc.SubnetRecord{
-			SubnetId: "subnet-explicit", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20",
+		"acct.subnet-explicit": mustJSON(t, ec2vpc.SubnetRecord{
+			SubnetId: "subnet-explicit", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20", AvailabilityZone: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2routetable.KVBucketRouteTables, map[string][]byte{
-		"acct/rtb-main": mustJSON(t, ec2routetable.RouteTableRecord{
+		"acct.rtb-main": mustJSON(t, ec2routetable.RouteTableRecord{
 			RouteTableId: "rtb-main", VpcId: "vpc-local", IsMain: true,
 			Routes: []ec2routetable.RouteRecord{
 				{DestinationCidrBlock: "0.0.0.0/0", GatewayId: "igw-1", State: "active"},
 			},
 		}),
-		"acct/rtb-explicit": mustJSON(t, ec2routetable.RouteTableRecord{
+		"acct.rtb-explicit": mustJSON(t, ec2routetable.RouteTableRecord{
 			RouteTableId: "rtb-explicit", VpcId: "vpc-local",
 			Associations: []ec2routetable.AssociationRecord{
 				{AssociationId: "rtbassoc-x", SubnetId: "subnet-explicit"},
@@ -427,25 +444,25 @@ func TestLoadIntentFromKV_DropGatesForUnroutedSubnetWithIGW(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "172.31.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
-		"acct/subnet-routed": mustJSON(t, ec2vpc.SubnetRecord{
-			SubnetId: "subnet-routed", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20",
+		"acct.subnet-routed": mustJSON(t, ec2vpc.SubnetRecord{
+			SubnetId: "subnet-routed", VpcId: "vpc-local", CidrBlock: "172.31.0.0/20", AvailabilityZone: "us-east-1a",
 		}),
-		"acct/subnet-isolated": mustJSON(t, ec2vpc.SubnetRecord{
-			SubnetId: "subnet-isolated", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20",
+		"acct.subnet-isolated": mustJSON(t, ec2vpc.SubnetRecord{
+			SubnetId: "subnet-isolated", VpcId: "vpc-local", CidrBlock: "172.31.16.0/20", AvailabilityZone: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2igw.KVBucketIGW, map[string][]byte{
-		"acct/igw-1": mustJSON(t, ec2igw.IGWRecord{
+		"acct.igw-1": mustJSON(t, ec2igw.IGWRecord{
 			InternetGatewayId: "igw-1", VpcId: "vpc-local", State: "available",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2routetable.KVBucketRouteTables, map[string][]byte{
-		"acct/rtb-main": mustJSON(t, ec2routetable.RouteTableRecord{
+		"acct.rtb-main": mustJSON(t, ec2routetable.RouteTableRecord{
 			RouteTableId: "rtb-main", VpcId: "vpc-local", IsMain: true,
 			Associations: []ec2routetable.AssociationRecord{
 				{AssociationId: "rtbassoc-r", SubnetId: "subnet-routed"},
@@ -454,7 +471,7 @@ func TestLoadIntentFromKV_DropGatesForUnroutedSubnetWithIGW(t *testing.T) {
 				{DestinationCidrBlock: "0.0.0.0/0", GatewayId: "igw-1", State: "active"},
 			},
 		}),
-		"acct/rtb-isolated": mustJSON(t, ec2routetable.RouteTableRecord{
+		"acct.rtb-isolated": mustJSON(t, ec2routetable.RouteTableRecord{
 			RouteTableId: "rtb-isolated", VpcId: "vpc-local",
 			Associations: []ec2routetable.AssociationRecord{
 				{AssociationId: "rtbassoc-i", SubnetId: "subnet-isolated"},
@@ -484,13 +501,13 @@ func TestLoadIntentFromKV_NoDropGateWithoutIGW(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-air-gapped": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-air-gapped": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-air-gapped", CidrBlock: "10.99.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
-		"acct/subnet-local": mustJSON(t, ec2vpc.SubnetRecord{
-			SubnetId: "subnet-local", VpcId: "vpc-air-gapped", CidrBlock: "10.99.1.0/24",
+		"acct.subnet-local": mustJSON(t, ec2vpc.SubnetRecord{
+			SubnetId: "subnet-local", VpcId: "vpc-air-gapped", CidrBlock: "10.99.1.0/24", AvailabilityZone: "us-east-1a",
 		}),
 	})
 
@@ -512,12 +529,12 @@ func TestLoadIntentFromKV_SGRuleFieldMapping(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-local", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a",
 		}),
 	})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketSecurityGroups, map[string][]byte{
-		"acct/sg-app": mustJSON(t, ec2vpc.SecurityGroupRecord{
+		"acct.sg-app": mustJSON(t, ec2vpc.SecurityGroupRecord{
 			GroupId: "sg-app", GroupName: "app", VpcId: "vpc-local",
 			IngressRules: []ec2vpc.SGRule{
 				{RuleId: "sgr-1", IpProtocol: "tcp", FromPort: 443, ToPort: 443, CidrIp: "0.0.0.0/0"},
@@ -527,7 +544,7 @@ func TestLoadIntentFromKV_SGRuleFieldMapping(t *testing.T) {
 				{RuleId: "sgr-3", IpProtocol: "-1", FromPort: -1, ToPort: -1, CidrIp: "0.0.0.0/0"},
 			},
 		}),
-		"acct/sg-empty": mustJSON(t, ec2vpc.SecurityGroupRecord{
+		"acct.sg-empty": mustJSON(t, ec2vpc.SecurityGroupRecord{
 			GroupId: "sg-empty", GroupName: "empty", VpcId: "vpc-local",
 		}),
 	})
@@ -579,28 +596,28 @@ func TestLoadIntentFromKV_IdlePortsFromInstanceState(t *testing.T) {
 	js := startKV(t)
 
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-a": mustJSON(t, ec2vpc.VPCRecord{
+		"acct.vpc-a": mustJSON(t, ec2vpc.VPCRecord{
 			VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a", CreatedAt: time.Now(),
 		}),
 	})
 	eni := func(id, ip, publicIP, instanceID string) []byte {
 		return mustJSON(t, ec2vpc.ENIRecord{
-			NetworkInterfaceId: id, SubnetId: "subnet-a", VpcId: "vpc-a",
+			SecurityGroupIds: []string{"sg-a"}, NetworkInterfaceId: id, SubnetId: "subnet-a", VpcId: "vpc-a",
 			PrivateIpAddress: ip, MacAddress: "02:00:00:00:00:" + ip[len(ip)-2:],
 			PublicIpAddress: publicIP, InstanceId: instanceID, Status: "in-use", CreatedAt: time.Now(),
 		})
 	}
 	testutil.SeedKV(t, js, ec2vpc.KVBucketENIs, map[string][]byte{
-		"acct/eni-stopped": eni("eni-stopped", "10.0.1.11", "192.0.2.11", "i-stopped"),
-		"acct/eni-term":    eni("eni-term", "10.0.1.12", "192.0.2.12", "i-term"),
-		"acct/eni-drain":   eni("eni-drain", "10.0.1.13", "192.0.2.13", "i-drain"),
-		"acct/eni-running": eni("eni-running", "10.0.1.14", "192.0.2.14", "i-running"),
-		"acct/eni-gone":    eni("eni-gone", "10.0.1.15", "192.0.2.15", "i-gone"),
-		"acct/eni-eip":     eni("eni-eip", "10.0.1.16", "", "i-eip"),
-		"acct/eni-private": eni("eni-private", "10.0.1.17", "", "i-private"),
+		"acct.eni-stopped": eni("eni-stopped", "10.0.1.11", "192.0.2.11", "i-stopped"),
+		"acct.eni-term":    eni("eni-term", "10.0.1.12", "192.0.2.12", "i-term"),
+		"acct.eni-drain":   eni("eni-drain", "10.0.1.13", "192.0.2.13", "i-drain"),
+		"acct.eni-running": eni("eni-running", "10.0.1.14", "192.0.2.14", "i-running"),
+		"acct.eni-gone":    eni("eni-gone", "10.0.1.15", "192.0.2.15", "i-gone"),
+		"acct.eni-eip":     eni("eni-eip", "10.0.1.16", "", "i-eip"),
+		"acct.eni-private": eni("eni-private", "10.0.1.17", "", "i-private"),
 	})
 	testutil.SeedKV(t, js, ec2eip.KVBucketEIPs, map[string][]byte{
-		"acct/eipassoc-a": mustJSON(t, ec2eip.EIPRecord{
+		"acct.eipalloc-a": mustJSON(t, ec2eip.EIPRecord{
 			AllocationId: "eipalloc-a", PublicIp: "203.0.113.16", PrivateIp: "10.0.1.16",
 			VpcId: "vpc-a", ENIId: "eni-eip", State: "associated",
 		}),
@@ -686,8 +703,8 @@ func TestLoadIntentFromKV_PoisonRecordIsSkippedNotFatal(t *testing.T) {
 		VpcId: "vpc-good", CidrBlock: "10.0.0.0/16", State: "available", VNI: 100, AZ: "us-east-1a", CreatedAt: time.Now(),
 	}
 	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
-		"acct/vpc-good":   mustJSON(t, good),
-		"acct/vpc-poison": []byte("{not json"),
+		"acct.vpc-good":   mustJSON(t, good),
+		"acct.vpc-poison": []byte("{not json"),
 	})
 
 	intent, err := LoadIntentFromKV(context.Background(), js, "us-east-1a")
@@ -712,14 +729,14 @@ func TestLoadIntentFromKV_ENIsFollowTheirVPC(t *testing.T) {
 	vpc := ec2vpc.VPCRecord{
 		VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", State: "available", VNI: 100, AZ: "us-east-1a", CreatedAt: time.Now(),
 	}
-	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{"acct/vpc-a": mustJSON(t, vpc)})
+	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{"acct.vpc-a": mustJSON(t, vpc)})
 	testutil.SeedKV(t, js, ec2vpc.KVBucketENIs, map[string][]byte{
-		"acct/eni-local": mustJSON(t, ec2vpc.ENIRecord{
-			NetworkInterfaceId: "eni-local", VpcId: "vpc-a", SubnetId: "subnet-a",
+		"acct.eni-local": mustJSON(t, ec2vpc.ENIRecord{
+			SecurityGroupIds: []string{"sg-a"}, NetworkInterfaceId: "eni-local", VpcId: "vpc-a", SubnetId: "subnet-a",
 			PrivateIpAddress: "10.0.1.10", MacAddress: "02:00:00:00:00:01",
 		}),
-		"acct/eni-foreign": mustJSON(t, ec2vpc.ENIRecord{
-			NetworkInterfaceId: "eni-foreign", VpcId: "vpc-absent", SubnetId: "subnet-z",
+		"acct.eni-foreign": mustJSON(t, ec2vpc.ENIRecord{
+			SecurityGroupIds: []string{"sg-a"}, NetworkInterfaceId: "eni-foreign", VpcId: "vpc-absent", SubnetId: "subnet-z",
 			PrivateIpAddress: "10.9.1.10", MacAddress: "02:00:00:00:00:02",
 		}),
 	})

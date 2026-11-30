@@ -140,10 +140,9 @@ func driftPass(rec Reconciler, lease *kvsync.Lease, js jetstream.JetStream, loca
 			backoff = tm.nextBackoff(0, startup)
 			return backoff, nil
 		}
-		// A change-driven pass is a repair check, not the apply path: the event
-		// subscriber has already applied the change, so coalescing a burst behind
-		// the floor the ladder starts at costs a scan nothing it would have
-		// found. Without it a launch storm scans continuously.
+		// A change-driven pass mostly repairs what an event already applied, and
+		// it alone applies a new internet gateway route. The floor coalesces a
+		// burst so a launch storm does not scan continuously.
 		if wait := time.Until(lastPass.Add(tm.base)); wait > 0 {
 			return wait, nil
 		}

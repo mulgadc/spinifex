@@ -105,6 +105,23 @@ func (r *PendingSnapshotReaper) settle(ctx context.Context, doc ebsmetadata.Snap
 	if doc.DeleteRequested {
 		return r.underClaim(ctx, doc, nil)
 	}
+	// The reference is secured, under the snapshot's claim, before the provider
+	// is read, so the volume cannot be reclaimed while the outcome is unknown.
+	going, ok := r.secureUnderClaim(ctx, doc)
+	if !ok {
+		return false
+	}
+	if going {
+		dependent, err := r.dependsOnSource(ctx)
+		if err != nil {
+			return false
+		}
+		if dependent {
+			return r.underClaim(ctx, doc, func(current ebsmetadata.Snapshot) bool { return r.write(ctx, current, markSnapshotError) })
+		}
+	} else {
+		defer r.dropRefIfDeleted(ctx, doc)
+	}
 	ref, found, err := r.providerSnapshot(ctx, doc)
 	if err != nil {
 		return false
@@ -210,8 +227,27 @@ func (r *PendingSnapshotReaper) follow(ctx context.Context, doc ebsmetadata.Snap
 // snapshot it does not hold. Absence alone settles nothing, because a call the
 // creating request sent may still be accepted; the repeat returns that snapshot or makes it.
 func (r *PendingSnapshotReaper) repeat(ctx context.Context, current ebsmetadata.Snapshot) bool {
-	handle, ok := r.volumeHandle(ctx, current)
+	handle, deleting, ok := r.volumeHandle(ctx, current)
 	if !ok {
+		return false
+	}
+	// A repeat on a volume being deleted would snapshot chunks about to go. The
+	// reference goes back before the call, so a DeleteVolume either sees it or
+	// has fenced the volume, and then the snapshot errors.
+	if deleting {
+		return r.refuseRepeat(ctx, current)
+	}
+	gone, err := r.svc.sourceGone(ctx, current)
+	if err != nil {
+		return false
+	}
+	// A gone source gains no reference; the provider refuses the repeat.
+	if err := r.ensureRefUnlessGone(ctx, current, gone); err != nil {
+		if errors.Is(err, errVolumeDeleting) {
+			return r.refuseRepeat(ctx, current)
+		}
+		slog.WarnContext(ctx, "pending-snapshot: volume reference not restored before the repeat, retrying next sweep",
+			"snapshotId", current.SnapshotID, "volumeId", current.VolumeID, "err", err)
 		return false
 	}
 	// The flag goes on before the call, so a crash once it is sent leaves it.
@@ -381,29 +417,35 @@ func (r *PendingSnapshotReaper) amiStateFromSnapshot(ctx context.Context, ami eb
 // volumeHandle is the provider handle of doc's source volume, which the
 // repeat sends as the request did. A volume document that is gone gives no
 // handle, and the provider answers for the volume; one unreadable is retried.
-func (r *PendingSnapshotReaper) volumeHandle(ctx context.Context, doc ebsmetadata.Snapshot) (string, bool) {
+func (r *PendingSnapshotReaper) volumeHandle(ctx context.Context, doc ebsmetadata.Snapshot) (handle string, deleting, ok bool) {
 	volume, err := r.svc.metadata.GetVolume(ctx, doc.OwnerID, doc.VolumeID)
 	if err == nil {
-		return volume.ProviderHandle, true
+		return volume.ProviderHandle, volume.State == string(ebsprovider.VolumeStateDeleting), true
 	}
 	if objectstore.IsNoSuchKeyError(err) {
-		return "", true
+		return "", false, true
 	}
 	slog.WarnContext(ctx, "pending-snapshot: source volume document unreadable, retrying next sweep",
 		"snapshotId", doc.SnapshotID, "volumeId", doc.VolumeID, "err", err)
-	return "", false
+	return "", false, false
 }
 
 // write applies mutate to doc's current document while it is still pending,
 // under a claim the caller holds. A request that crashed between its document
-// and its reference left the reference missing, so it is restored first.
+// and its reference left the reference missing, so it is restored first,
+// unless the source volume is going, when the snapshot is marked error instead.
 func (r *PendingSnapshotReaper) write(ctx context.Context, doc ebsmetadata.Snapshot, mutate func(*ebsmetadata.Snapshot)) bool {
-	if err := r.svc.ensureSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID); err != nil {
-		slog.WarnContext(ctx, "pending-snapshot: volume reference not restored, retrying next sweep",
-			"snapshotId", doc.SnapshotID, "volumeId", doc.VolumeID, "err", err)
+	going, ok := r.secureSource(ctx, doc)
+	if !ok {
 		return false
 	}
-	defer r.dropRefIfDeleted(ctx, doc)
+	if !going {
+		defer r.dropRefIfDeleted(ctx, doc)
+	} else if dependent, err := r.dependsOnSource(ctx); err != nil {
+		return false
+	} else if dependent {
+		mutate = markSnapshotError
+	}
 	written, ok, err := r.svc.updatePending(ctx, doc.OwnerID, doc.SnapshotID, mutate)
 	if err != nil {
 		slog.WarnContext(ctx, "pending-snapshot: document write failed, retrying next sweep",
@@ -414,6 +456,91 @@ func (r *PendingSnapshotReaper) write(ctx context.Context, doc ebsmetadata.Snaps
 		slog.InfoContext(ctx, "pending-snapshot: settled", "snapshotId", doc.SnapshotID, "state", written.State)
 	}
 	return ok
+}
+
+// refuseRepeat settles a pending snapshot whose source is being deleted
+// without a new create. An earlier, unanswered create on an independent
+// provider may still be accepted, so that snapshot stays pending.
+func (r *PendingSnapshotReaper) refuseRepeat(ctx context.Context, current ebsmetadata.Snapshot) bool {
+	if current.AmbiguousCreate {
+		dependent, err := r.dependsOnSource(ctx)
+		if err != nil || !dependent {
+			return false
+		}
+	}
+	return r.write(ctx, current, markSnapshotError)
+}
+
+// ensureRefUnlessGone restores doc's reference unless its source is gone.
+func (r *PendingSnapshotReaper) ensureRefUnlessGone(ctx context.Context, doc ebsmetadata.Snapshot, gone bool) error {
+	if gone {
+		return nil
+	}
+	return r.svc.ensureSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID)
+}
+
+// secureUnderClaim runs secureSource under doc's claim on a fresh read of the
+// document, so a create's rollback cannot remove the document between the two
+// and leave a reference behind. ok is false when the claim or read failed, or
+// the document is no longer an unmarked pending one.
+func (r *PendingSnapshotReaper) secureUnderClaim(ctx context.Context, doc ebsmetadata.Snapshot) (going, ok bool) {
+	withClaim(ctx, doc.SnapshotID, r.svc.claims.take, func() bool {
+		current, err := r.svc.metadata.GetSnapshot(ctx, doc.OwnerID, doc.SnapshotID)
+		if err != nil || current.DeleteRequested || current.Tombstoned() || current.State != snapshotStatePending {
+			return false
+		}
+		going, ok = r.secureSource(ctx, current)
+		return ok
+	})
+	return going, ok
+}
+
+// dependsOnSource reports whether the provider's snapshots name their source
+// volume's data, so a snapshot whose source is gone is unrestorable.
+func (r *PendingSnapshotReaper) dependsOnSource(ctx context.Context) (bool, error) {
+	caps, err := r.svc.provider.GetCapabilities(ctx, ebsprovider.GetCapabilitiesRequest{Versioned: ebsprovider.NewVersioned()})
+	if err != nil {
+		slog.WarnContext(ctx, "pending-snapshot: provider capabilities unreadable, retrying next sweep", "err", err)
+		return false, err
+	}
+	return caps.Capabilities.SnapshotDependsOnSource, nil
+}
+
+// secureSource restores doc's index reference unless its source volume is
+// going, and then checks the source again, so a reclaim between the two
+// cannot be missed. gone means the snapshot can never be restorable and holds
+// no reference; ok is false when a read failed and the sweep should retry.
+func (r *PendingSnapshotReaper) secureSource(ctx context.Context, doc ebsmetadata.Snapshot) (gone, ok bool) {
+	// A reference already held blocks the volume's reclaim, so its data stays.
+	if held, err := r.svc.hasSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID); err != nil {
+		return false, false
+	} else if held {
+		return false, true
+	}
+	gone, err := r.svc.sourceGone(ctx, doc)
+	if err == nil && !gone {
+		switch rerr := r.svc.ensureSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID); {
+		case errors.Is(rerr, errVolumeDeleting):
+			return true, true
+		case rerr != nil:
+			err = rerr
+		default:
+			gone, err = r.svc.sourceGone(ctx, doc)
+			if err == nil && gone {
+				err = r.svc.removeSnapshotRef(ctx, doc.VolumeID, doc.SnapshotID)
+			}
+		}
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "pending-snapshot: source volume or reference unreadable, retrying next sweep",
+			"snapshotId", doc.SnapshotID, "volumeId", doc.VolumeID, "err", err)
+		return false, false
+	}
+	if gone {
+		slog.WarnContext(ctx, "pending-snapshot: its volume is being deleted or is gone, marking the snapshot error",
+			"snapshotId", doc.SnapshotID, "volumeId", doc.VolumeID)
+	}
+	return gone, true
 }
 
 // dropRefIfDeleted removes doc's reference again when its document is gone: a

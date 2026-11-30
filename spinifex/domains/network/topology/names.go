@@ -56,3 +56,9 @@ func TransitSwitch(azID, vpcID string) string { return "ts-" + azID + "-" + vpcI
 
 // TransitRouterPort is the OVN-IC transit router port name.
 func TransitRouterPort(azID, vpcID string) string { return "trp-" + azID + "-" + vpcID }
+
+// NLBServiceRouter is the isolated OVN router that holds one internal NLB
+// mapping's load balancer. The name scopes it to the account, VPC, subnet and VIP.
+func NLBServiceRouter(accountID, vpcID, subnetID, vip string) string {
+	return "nlb-" + accountID + "-" + vpcID + "-" + subnetID + "-" + vip
+}

@@ -214,3 +214,9 @@ func TestNegativeErrorPaths(t *testing.T) {
 func TestSGPolicyDatapath(t *testing.T) {
 	runSGPolicyDatapath(t, requireSingleNodeFixture(t))
 }
+
+// TestFencedInstanceAPIParity fences a dedicated guest through its volume
+// lease, then stops it again and detaches its volume as AWS allows.
+func TestFencedInstanceAPIParity(t *testing.T) {
+	runFencedInstanceAPIParity(t, requireSingleNodeFixture(t))
+}

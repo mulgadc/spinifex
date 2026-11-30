@@ -11,6 +11,11 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	ec2eip "github.com/mulgadc/spinifex/spinifex/domains/ec2/eip"
+	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
+	ec2natgw "github.com/mulgadc/spinifex/spinifex/domains/ec2/natgw"
+	ec2projection "github.com/mulgadc/spinifex/spinifex/domains/ec2/projection"
+	ec2routetable "github.com/mulgadc/spinifex/spinifex/domains/ec2/routetable"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
@@ -207,6 +212,16 @@ func (s *contenderStore) CompareAndSwap(ctx context.Context, key string, value [
 // drift runs the real drift loop for rec under lease and returns its trigger
 // and a stop that waits for the loop to return.
 func (h *ovnCreateHarness) drift(rec reconcile.Reconciler, lease *kvsync.Lease) (chan<- struct{}, func()) {
+	// EC2 and vpcd create every topology bucket at start; the intent read
+	// treats a missing one as incomplete and changes nothing.
+	for _, bucket := range []string{
+		ec2vpc.KVBucketSecurityGroups, ec2vpc.KVBucketENIs, ec2igw.KVBucketIGW, ec2eip.KVBucketEIPs,
+		ec2routetable.KVBucketRouteTables, ec2natgw.KVBucketNatGateways,
+		ec2projection.PeeringBucket, ec2projection.TransitGatewayBucket, ec2projection.TransitGatewayAttachmentBucket,
+	} {
+		_, err := h.js.CreateOrUpdateKeyValue(h.t.Context(), jetstream.KeyValueConfig{Bucket: bucket})
+		require.NoError(h.t, err)
+	}
 	vpc, _, err := h.svc.ovn.parents.VPC(h.t.Context(), testAccountID, h.vpcID)
 	require.NoError(h.t, err)
 	require.NotNil(h.t, vpc)

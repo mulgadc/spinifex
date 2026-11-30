@@ -92,7 +92,13 @@ type JetStreamManager struct {
 	uefiStores    *uefistore.Store                  // spinifex-uefi-stores
 	obs           KVSyncObserver
 	running       runningSetState
+	// claimant is the node a start claim assigns the record to. Empty leaves
+	// LastNode alone, which is what a CLI-side manager wants.
+	claimant string
 }
+
+// SetClaimant names the node this manager claims stopped instances for.
+func (m *JetStreamManager) SetClaimant(nodeID string) { m.claimant = nodeID }
 
 // checkNodeStateVersion reports whether a node record read from KV is one this
 // binary can parse. Version 0 predates record versioning and reads as current;
@@ -657,9 +663,10 @@ func (m *JetStreamManager) DeleteStoppedInstance(instanceID string) error {
 // nobody asked to be stopped, and reports the claim lost — so exactly one
 // caller can win, which is the property the delete had.
 //
-// LastNode is left alone. The claimant has not run the instance yet, and the
-// node that last did is the one that should recover it if this launch never
-// happens.
+// LastNode moves to the claimant in the same write, because the claimant is the
+// node that launches and a record that names another node refuses its writes.
+// The returned VM keeps the previous LastNode, so a failed start writes the
+// stopped record back naming the node that may hold unsealed writes.
 func (m *JetStreamManager) ClaimStoppedInstance(instanceID string) (*vm.VM, error) {
 	if m.records == nil {
 		return nil, errors.New("KV bucket not initialized")
@@ -679,6 +686,10 @@ func (m *JetStreamManager) ClaimStoppedInstance(instanceID string) (*vm.VM, erro
 
 	claimed := *record
 	claimed.Spec.DesiredState = vm.DesiredRunning
+	previous := claimed.Status.LastNode
+	if m.claimant != "" {
+		claimed.Status.LastNode = m.claimant
+	}
 	if _, err := m.records.CompareAndSet(context.Background(), key, &claimed, rev); err != nil {
 		if errors.Is(err, kvstore.ErrConflict) {
 			return nil, vm.ErrStoppedInstanceClaimed
@@ -688,7 +699,9 @@ func (m *JetStreamManager) ClaimStoppedInstance(instanceID string) (*vm.VM, erro
 	m.drainFrozenKey(m.stopped, StoppedInstancePrefix+instanceID)
 
 	slog.Debug("Claimed stopped instance from JetStream KV", "instanceId", instanceID)
-	return vm.VMFromRecord(&claimed), nil
+	instance := vm.VMFromRecord(&claimed)
+	instance.LastNode = previous
+	return instance, nil
 }
 
 // ClaimRecoverableInstance takes an instance off a node that has stopped
@@ -703,7 +716,10 @@ func (m *JetStreamManager) ClaimStoppedInstance(instanceID string) (*vm.VM, erro
 // Ownership is not permission to write. The volume leases still decide whether
 // the guest can actually move, and a claimant that cannot open them hands the
 // record back with ReleaseRecoveredInstance.
-func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string) (*vm.VM, error) {
+//
+// ownerStale is asked after the read and before the CAS, so the claim is bound
+// to a revision read before the owner was last seen stale.
+func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string, ownerStale func() bool) (*vm.VM, error) {
 	if m.records == nil {
 		return nil, errors.New("KV bucket not initialized")
 	}
@@ -719,6 +735,9 @@ func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string)
 	if record.Status.LastNode != from || !recoverable(record) {
 		return nil, vm.ErrRecoveryClaimLost
 	}
+	if ownerStale != nil && !ownerStale() {
+		return nil, vm.ErrRecoveryClaimLost
+	}
 
 	claimed := *record
 	claimed.Status.LastNode = to
@@ -732,6 +751,29 @@ func (m *JetStreamManager) ClaimRecoverableInstance(instanceID, from, to string)
 	slog.Info("Claimed an instance from a node that stopped heartbeating",
 		"instanceId", instanceID, "from", from, "to", to)
 	return vm.VMFromRecord(&claimed), nil
+}
+
+// errAssignmentNotRunnable refuses a restart of an instance nobody wants running.
+var errAssignmentNotRunnable = errors.New("instance record does not want the instance running")
+
+// ReassertAssignment moves the record of an instance this node holds to
+// pending, under a compare-and-set that requires the record to name nodeID. A
+// claim that read the record before this write then fails its own CAS.
+func (m *JetStreamManager) ReassertAssignment(instanceID, nodeID string) error {
+	if m.records == nil {
+		return errors.New("KV bucket not initialized")
+	}
+	return m.records.Mutate(context.Background(), instanceRecordKey(instanceID), func(record *vm.InstanceRecord) (bool, error) {
+		if record.Status.LastNode != nodeID {
+			return false, errRecordHeldElsewhere
+		}
+		if record.Spec.DesiredState != vm.DesiredRunning || record.Metadata.MarkedForDeletion() ||
+			record.Status.Status == vm.StateTerminated || record.Status.Status == vm.StateShuttingDown {
+			return false, errAssignmentNotRunnable
+		}
+		record.Status.Status = vm.StatePending
+		return true, nil
+	})
 }
 
 // ReleaseRecoveredInstance hands a claimed record back to the node it was taken

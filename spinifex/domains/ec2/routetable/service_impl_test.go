@@ -952,25 +952,21 @@ func receiveIGWRouteEvent(t *testing.T, sub *nats.Subscription, wantCidr string)
 	return evt.SubnetId, evt.InternetGatewayId, evt.DestinationCidr
 }
 
-// TestCreateRoute_IGW_PublishesAddIGWRouteForAssociatedSubnets covers the
-// CreateRoute(IGW) flow: emits one vpc.add-igw-route event per associated
-// subnet so the network subscriber installs per-subnet egress policies.
-func TestCreateRoute_IGW_PublishesAddIGWRouteForAssociatedSubnets(t *testing.T) {
+// TestCreateRoute_IGW_OnAssociatedTablePublishesNoEvent: an internet gateway
+// route on an explicitly associated table is stored and nothing is published;
+// reconcile installs the subnet's reroute.
+func TestCreateRoute_IGW_OnAssociatedTablePublishesNoEvent(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
-	sub, err := svc.natsConn.SubscribeSync("vpc.add-igw-route")
-	require.NoError(t, err)
-	defer func() { _ = sub.Unsubscribe() }()
-
 	rtbID := createTestRtb(t, svc)
-
-	// Associate subnet FIRST, then CreateRoute — exercises the "route after
-	// association" leg.
-	_, err = svc.AssociateRouteTable(t.Context(), &ec2.AssociateRouteTableInput{
+	_, err := svc.AssociateRouteTable(t.Context(), &ec2.AssociateRouteTableInput{
 		RouteTableId: aws.String(rtbID),
 		SubnetId:     aws.String("subnet-priv1"),
 	}, testAccountID)
 	require.NoError(t, err)
+	sub, err := svc.natsConn.SubscribeSync("vpc.>")
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
 
 	_, err = svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
 		RouteTableId:         aws.String(rtbID),
@@ -979,9 +975,7 @@ func TestCreateRoute_IGW_PublishesAddIGWRouteForAssociatedSubnets(t *testing.T) 
 	}, testAccountID)
 	require.NoError(t, err)
 
-	subnetID, igwID, _ := receiveIGWRouteEvent(t, sub, "0.0.0.0/0")
-	assert.Equal(t, "subnet-priv1", subnetID)
-	assert.Equal(t, "igw-test1", igwID)
+	assertNoEvents(t, svc, sub, "an internet gateway route publishes no event")
 }
 
 // TestAssociateRouteTable_PublishesAddIGWRouteForExistingRoute covers the terraform
@@ -1102,63 +1096,6 @@ func drainIGWSubnets(t *testing.T, svc *RouteTableServiceImpl, sub *nats.Subscri
 	return got
 }
 
-// TestCreateRoute_IGW_OnMainRT_FansOutToImplicitSubnets verifies CreateRoute(IGW) on
-// the main RT emits one vpc.add-igw-route per implicit-main subnet.
-func TestCreateRoute_IGW_OnMainRT_FansOutToImplicitSubnets(t *testing.T) {
-	t.Parallel()
-	svc := setupTestService(t)
-	sub, err := svc.natsConn.SubscribeSync("vpc.add-igw-route")
-	require.NoError(t, err)
-	defer func() { _ = sub.Unsubscribe() }()
-
-	mainRT, err := svc.CreateRouteTableForVPC("vpc-test1", "10.0.0.0/16", testAccountID, true, "")
-	require.NoError(t, err)
-
-	_, err = svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
-		RouteTableId:         aws.String(mainRT.RouteTableId),
-		DestinationCidrBlock: aws.String("0.0.0.0/0"),
-		GatewayId:            aws.String("igw-test1"),
-	}, testAccountID)
-	require.NoError(t, err)
-
-	got := drainIGWSubnets(t, svc, sub, 4)
-	assert.True(t, got["subnet-test1"], "implicit main-RT subnet must receive add event")
-	assert.True(t, got["subnet-priv1"], "implicit main-RT subnet must receive add event")
-	assert.Len(t, got, 2)
-}
-
-// TestCreateRoute_IGW_OnMainRT_SkipsExplicitlyAssociatedSubnets ensures a
-// subnet with an explicit non-main RT association does NOT receive the main
-// RT's IGW route event — its effective route table is the explicit one.
-func TestCreateRoute_IGW_OnMainRT_SkipsExplicitlyAssociatedSubnets(t *testing.T) {
-	t.Parallel()
-	svc := setupTestService(t)
-	sub, err := svc.natsConn.SubscribeSync("vpc.add-igw-route")
-	require.NoError(t, err)
-	defer func() { _ = sub.Unsubscribe() }()
-
-	mainRT, err := svc.CreateRouteTableForVPC("vpc-test1", "10.0.0.0/16", testAccountID, true, "")
-	require.NoError(t, err)
-
-	customRtbID := createTestRtb(t, svc)
-	_, err = svc.AssociateRouteTable(t.Context(), &ec2.AssociateRouteTableInput{
-		RouteTableId: aws.String(customRtbID),
-		SubnetId:     aws.String("subnet-priv1"),
-	}, testAccountID)
-	require.NoError(t, err)
-
-	_, err = svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
-		RouteTableId:         aws.String(mainRT.RouteTableId),
-		DestinationCidrBlock: aws.String("0.0.0.0/0"),
-		GatewayId:            aws.String("igw-test1"),
-	}, testAccountID)
-	require.NoError(t, err)
-
-	got := drainIGWSubnets(t, svc, sub, 4)
-	assert.True(t, got["subnet-test1"], "implicit subnet must receive add event")
-	assert.False(t, got["subnet-priv1"], "explicitly-associated subnet must NOT receive main-RT event")
-}
-
 // TestAssociateRouteTable_RemovesMainRTRoutesForJoiningSubnet verifies that the main
 // RT's per-subnet rules are torn down when a subnet joins an explicit non-main RT.
 func TestAssociateRouteTable_RemovesMainRTRoutesForJoiningSubnet(t *testing.T) {
@@ -1220,36 +1157,6 @@ func drainGateSubnets(t *testing.T, svc *RouteTableServiceImpl, sub *nats.Subscr
 		got[evt.SubnetId] = evt.DestinationCidr
 	}
 	return got
-}
-
-// TestCreateRoute_IGW_PublishesUngateForAssociatedSubnets: adding an IGW default route
-// to a table must flip associated subnets to "egress allowed" (ungate).
-func TestCreateRoute_IGW_PublishesUngateForAssociatedSubnets(t *testing.T) {
-	t.Parallel()
-	svc := setupTestService(t)
-	ungate, err := svc.natsConn.SubscribeSync("vpc.ungate-subnet-egress")
-	require.NoError(t, err)
-	defer func() { _ = ungate.Unsubscribe() }()
-
-	rtbID := createTestRtb(t, svc)
-	_, err = svc.AssociateRouteTable(t.Context(), &ec2.AssociateRouteTableInput{
-		RouteTableId: aws.String(rtbID),
-		SubnetId:     aws.String("subnet-priv1"),
-	}, testAccountID)
-	require.NoError(t, err)
-	// Drain Associate-time gate event (gate, no egress yet).
-	drainEvents(t, svc, ungate)
-
-	_, err = svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
-		RouteTableId:         aws.String(rtbID),
-		DestinationCidrBlock: aws.String("0.0.0.0/0"),
-		GatewayId:            aws.String("igw-test1"),
-	}, testAccountID)
-	require.NoError(t, err)
-
-	subnetID, dest := receiveGateEvent(t, ungate)
-	assert.Equal(t, "subnet-priv1", subnetID)
-	assert.Equal(t, "0.0.0.0/0", dest)
 }
 
 // TestDeleteRoute_IGW_PublishesGateForAssociatedSubnets: removing the IGW
@@ -1402,29 +1309,6 @@ func TestCreateRoute_NonDefaultPrefix_NoGateEvent(t *testing.T) {
 
 	assertNoEvents(t, svc, gate, "non-default prefix must not emit a gate event")
 	assertNoEvents(t, svc, ungate, "non-default prefix must not emit an ungate event")
-}
-
-// TestCreateRoute_IGW_OnMainRT_FansOutGateToImplicitSubnets: when the main
-// RT acquires an IGW default route, implicit-main subnets receive ungate.
-func TestCreateRoute_IGW_OnMainRT_FansOutUngateToImplicitSubnets(t *testing.T) {
-	t.Parallel()
-	svc := setupTestService(t)
-	ungate, err := svc.natsConn.SubscribeSync("vpc.ungate-subnet-egress")
-	require.NoError(t, err)
-	defer func() { _ = ungate.Unsubscribe() }()
-
-	mainRT, err := svc.CreateRouteTableForVPC("vpc-test1", "10.0.0.0/16", testAccountID, true, "")
-	require.NoError(t, err)
-	_, err = svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
-		RouteTableId:         aws.String(mainRT.RouteTableId),
-		DestinationCidrBlock: aws.String("0.0.0.0/0"),
-		GatewayId:            aws.String("igw-test1"),
-	}, testAccountID)
-	require.NoError(t, err)
-
-	got := drainGateSubnets(t, svc, ungate, 3)
-	assert.Equal(t, "0.0.0.0/0", got["subnet-test1"])
-	assert.Equal(t, "0.0.0.0/0", got["subnet-priv1"])
 }
 
 func TestDisassociateRouteTable_RestoresMainRTRoutesForDepartingSubnet(t *testing.T) {

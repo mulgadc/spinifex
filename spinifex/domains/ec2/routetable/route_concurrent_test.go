@@ -202,7 +202,7 @@ func (kv *eventsAtWrite) Update(ctx context.Context, key string, value []byte, l
 }
 
 // TestCreateRoute_PublishesAddEventBeforeWrite checks that CreateRoute still
-// publishes the add event before it writes the route.
+// publishes the NAT gateway add event before it writes the route.
 func TestCreateRoute_PublishesAddEventBeforeWrite(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
@@ -213,7 +213,7 @@ func TestCreateRoute_PublishesAddEventBeforeWrite(t *testing.T) {
 	}, testAccountID)
 	require.NoError(t, err)
 
-	sub, err := svc.natsConn.SubscribeSync("vpc.add-igw-route")
+	sub, err := svc.natsConn.SubscribeSync("vpc.add-nat-gateway")
 	require.NoError(t, err)
 	defer func() { _ = sub.Unsubscribe() }()
 	kv := &eventsAtWrite{KeyValue: svc.rtbKV, t: t, svc: svc, sub: sub}
@@ -222,7 +222,7 @@ func TestCreateRoute_PublishesAddEventBeforeWrite(t *testing.T) {
 	_, err = svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
 		RouteTableId:         aws.String(rtbID),
 		DestinationCidrBlock: aws.String("0.0.0.0/0"),
-		GatewayId:            aws.String("igw-test1"),
+		NatGatewayId:         aws.String("nat-test1"),
 	}, testAccountID)
 	require.NoError(t, err)
 	require.Equal(t, []int{1}, kv.queued, "the add event must be queued before the single record write")

@@ -99,7 +99,7 @@ func nlbCandidate(revision uint64) *NLBCandidate {
 func nlbJetStream(t *testing.T) (*nats.Conn, jetstream.JetStream) {
 	t.Helper()
 	_, nc, js := testutil.StartTestJetStream(t)
-	createIntentBucket(t, js, ec2vpc.KVBucketVPCs)
+	seedTopologyBuckets(t, js)
 	return nc, js
 }
 

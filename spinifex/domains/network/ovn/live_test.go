@@ -1,7 +1,12 @@
 package ovn
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,8 +134,20 @@ func TestTransactOps_FailedResults(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ensureNamedRowOps: %v", err)
 		}
-		if err := cli.transactOps(ctx, ops); err == nil {
+		logs := captureSlog(t)
+		err = cli.transactOps(ctx, ops)
+		if err == nil {
 			t.Fatal("transactOps succeeded, want the probe to report the row already exists")
+		}
+		if errors.Is(err, ErrNLBStaleAuthority) || errors.Is(err, ErrNLBEffectDrift) {
+			t.Fatalf("ensure collision reported as a guarded NLB outcome: %v", err)
+		}
+		out := logs.String()
+		if n := strings.Count(out, ensureProbeLine); n != 1 || !strings.Contains(out, ensureProbeLine+` index=0 op="wait on Logical_Router"`) {
+			t.Fatalf("want one collision line for op 0, got %d:\n%s", n, out)
+		}
+		if strings.Contains(out, operationFailedLine) {
+			t.Fatalf("ensure collision logged as an operation failure:\n%s", out)
 		}
 	})
 
@@ -145,8 +162,109 @@ func TestTransactOps_FailedResults(t *testing.T) {
 			}
 			ops = append(ops, createOps...)
 		}
+		logs := captureSlog(t)
 		if err := cli.transactOps(ctx, ops); err == nil {
 			t.Fatal("transactOps succeeded, want a constraint violation")
 		}
+		out := logs.String()
+		if strings.Contains(out, ensureProbeLine) {
+			t.Fatalf("constraint violation logged as an ensure collision:\n%s", out)
+		}
+		if !strings.Contains(out, operationFailedLine) {
+			t.Fatalf("constraint violation not logged as an operation failure:\n%s", out)
+		}
 	})
+}
+
+const (
+	ensureProbeLine     = `msg="OVSDB ensure probe found existing row"`
+	operationFailedLine = `msg="OVSDB operation failed"`
+)
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// captureSlog sends the default logger to a buffer at debug level until the
+// test ends. No other test in this package runs in parallel or sets it.
+func captureSlog(t *testing.T) *lockedBuffer {
+	buf := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+// TestClassifyNLBResults pins the guarded write outcome to the index of the
+// first failed result: a router guard timeout, an update guard timeout and
+// any other failure must stay distinct.
+func TestClassifyNLBResults(t *testing.T) {
+	create := []ovsdb.Operation{
+		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
+		{Op: ovsdb.OperationInsert, Table: "Load_Balancer"},
+		{Op: ovsdb.OperationMutate, Table: "Logical_Router"},
+		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
+	}
+	update := []ovsdb.Operation{
+		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
+		{Op: ovsdb.OperationWait, Table: "Load_Balancer"},
+		{Op: ovsdb.OperationUpdate, Table: "Load_Balancer"},
+		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
+	}
+	failAt := func(n, i int, msg string) []ovsdb.OperationResult {
+		res := make([]ovsdb.OperationResult, n)
+		res[i] = ovsdb.OperationResult{Error: msg, Details: `"where" clause test failed`}
+		return res
+	}
+	uuid := ovsdb.UUID{GoUUID: "6f2c8a1e-0d4b-4c55-9a7e-3b1f0c2d4e5f"}
+
+	tests := []struct {
+		name    string
+		results []ovsdb.OperationResult
+		ops     []ovsdb.Operation
+		update  bool
+		want    error
+	}{
+		{"create committed", []ovsdb.OperationResult{{}, {UUID: uuid}, {Count: 1}, {Count: 1}}, create, false, nil},
+		{"router guard timed out on create", failAt(4, 0, "timed out"), create, false, ErrNLBStaleAuthority},
+		{"router guard timed out on update", failAt(4, 0, "timed out"), update, true, ErrNLBStaleAuthority},
+		{"load balancer guard timed out", failAt(4, 1, "timed out"), update, true, ErrNLBEffectDrift},
+		{"second op timed out on create is not drift", failAt(4, 1, "timed out"), create, false, ErrNLBWriteRejected},
+		{"router guard failed for another reason", failAt(4, 0, "syntax error"), update, true, ErrNLBWriteRejected},
+		{"effect operation rejected", failAt(4, 2, "constraint violation"), update, true, ErrNLBWriteRejected},
+		{"commit rejected after every op", append(make([]ovsdb.OperationResult, 4), ovsdb.OperationResult{Error: "referential integrity violation"}), create, false, ErrNLBWriteRejected},
+		{"reply shorter than the transaction", make([]ovsdb.OperationResult, 2), create, false, ErrNLBWriteUnknown},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := classifyNLBResults(tt.results, tt.ops, tt.update)
+			if tt.want == nil {
+				if got != nil {
+					t.Fatalf("classifyNLBResults = %v, want nil", got)
+				}
+				return
+			}
+			if !errors.Is(got, tt.want) {
+				t.Fatalf("classifyNLBResults = %v, want %v", got, tt.want)
+			}
+			for _, other := range []error{ErrNLBStaleAuthority, ErrNLBEffectDrift, ErrNLBWriteRejected, ErrNLBWriteUnknown} {
+				if !errors.Is(other, tt.want) && errors.Is(got, other) {
+					t.Fatalf("classifyNLBResults = %v, also matches %v", got, other)
+				}
+			}
+		})
+	}
 }

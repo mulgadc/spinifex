@@ -248,8 +248,8 @@ func New(cfg Config) (Reconciler, error) {
 		return nil, errors.New("reconcile: Topology manager required")
 	case cfg.NodeHostname == "":
 		return nil, errors.New("reconcile: NodeHostname required")
-	case cfg.NLB != nil && (cfg.NLB.Source == nil || cfg.NLB.Observer == nil):
-		return nil, errors.New("reconcile: NLB stage needs a source and an observer")
+	case cfg.NLB != nil && (cfg.NLB.Source == nil || (cfg.NLB.Observer == nil && cfg.NLB.Writer == nil)):
+		return nil, errors.New("reconcile: NLB stage needs a source and an observer or a writer")
 	}
 	dnsServer := cfg.DNSServer
 	if dnsServer == "" {
@@ -303,11 +303,19 @@ type passFailure struct {
 // continued past them still reports itself as incomplete to the drift loop.
 type passResult struct {
 	failures []passFailure
+	// halted is set when a re-read fails or finds intent partial; no later stage runs.
+	halted bool
 }
 
 // fail records that id in class did not converge.
 func (p *passResult) fail(class, id string, err error) {
 	p.failures = append(p.failures, passFailure{class: class, id: id, err: err})
+}
+
+// halt records the failure and stops the pass after the current stage.
+func (p *passResult) halt(class, id string, err error) {
+	p.fail(class, id, err)
+	p.halted = true
 }
 
 // summaryKV renders per-class failure counts as slog key/values, class-sorted so
@@ -369,6 +377,11 @@ func (r *reconciler) ReconcileHostEIPs(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("re-read intent for host EIP pass: %w", err)
 	}
+	// A bind replaces an address's route and rules, and partial intent can hold
+	// a stale address, so the pass binds and removes nothing until it heals.
+	if partial := intent.TopologyIncomplete; partial != nil {
+		return fmt.Errorf("host EIP pass left every binding as it is: %w: %w", ErrPassIncomplete, partial)
+	}
 	return r.nat.BindHostEIPs(ctx, r.hostBindSpecs(intent))
 }
 
@@ -379,6 +392,13 @@ func (r *reconciler) ReconcileHostEIPs(ctx context.Context) error {
 // that must repair one — and skipping it leaves a released public address still
 // delivering to a guest until the resync.
 func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTopology bool, auth *passAuthority) error {
+	// Partial intent lacks resources that exist, and every stage can remove or
+	// replace live state from what is missing, so no stage runs until it heals.
+	if partial := intent.TopologyIncomplete; partial != nil {
+		slog.Error("reconcile: intent is incomplete; changing nothing until the record is repaired",
+			"unconverged", 1, "intent", 1, "err", partial)
+		return fmt.Errorf("reconcile: nothing applied: %w: %w", ErrPassIncomplete, partial)
+	}
 	actual, err := scanActual(ctx, r.ovn)
 	if err != nil {
 		return fmt.Errorf("scan actual OVN state: %w", err)
@@ -403,13 +423,37 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 	)
 
 	res := &passResult{}
+	r.applyStages(ctx, intent, actual, pruneTopology, auth, res)
+	if res.halted {
+		slog.Error("reconcile: a re-read failed or found intent incomplete; the pass stopped", res.summaryKV()...)
+		return fmt.Errorf("reconcile: stopped mid-pass: %w", ErrPassIncomplete)
+	}
+
+	if len(res.failures) == 0 {
+		slog.Info("reconcile: complete", "converged", true)
+		return nil
+	}
+	slog.Warn("reconcile: pass incomplete", res.summaryKV()...)
+	return fmt.Errorf("reconcile: %d resource(s) unconverged: %w", len(res.failures), ErrPassIncomplete)
+}
+
+// applyStages runs the pass in order. Only the SG, port and EIP sweeps re-read
+// intent, and a failed re-read halts the pass, so each of them is followed by a
+// check that keeps every later stage from changing live state.
+func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual ActualState, pruneTopology bool, auth *passAuthority, res *passResult) {
 	r.applyVPCs(ctx, intent, actual, res)
 	r.applySubnets(ctx, intent, actual, res)
-	r.applySGs(ctx, intent, actual, pruneTopology, res)
-	r.applyPorts(ctx, intent, actual, pruneTopology, res)
+	if r.applySGs(ctx, intent, actual, pruneTopology, res); res.halted {
+		return
+	}
+	if r.applyPorts(ctx, intent, actual, pruneTopology, res); res.halted {
+		return
+	}
 	r.applyIGWs(ctx, intent, actual, res)
 	r.applyEIPs(ctx, intent, actual, res)
-	r.pruneOrphanEIPs(ctx, intent, res)
+	if r.pruneOrphanEIPs(ctx, intent, res); res.halted {
+		return
+	}
 	r.applyNATGWs(ctx, intent, actual, res)
 	r.applyIGWRoutes(ctx, intent, actual, res)
 	r.applyNATGWRoutes(ctx, intent, actual, res)
@@ -425,11 +469,4 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 	r.applyDropGates(ctx, intent, actual, res)
 	r.applyPublicInstanceEgress(ctx, intent, actual, res)
 	r.applyNLB(ctx, auth, res)
-
-	if len(res.failures) == 0 {
-		slog.Info("reconcile: complete", "converged", true)
-		return nil
-	}
-	slog.Warn("reconcile: pass incomplete", res.summaryKV()...)
-	return fmt.Errorf("reconcile: %d resource(s) unconverged: %w", len(res.failures), ErrPassIncomplete)
 }

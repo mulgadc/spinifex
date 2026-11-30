@@ -249,8 +249,9 @@ func (s *SnapshotServiceImpl) CreateSnapshot(ctx context.Context, input *ec2.Cre
 	if volume.CapacityGiB == 0 {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	// A volume still being prepared has no settled contents to capture.
-	if volume.State == string(ebsprovider.VolumeStateCreating) {
+	// A volume still being prepared has no settled contents to capture, and
+	// one being deleted is about to lose the chunks a snapshot would name.
+	if volume.State == string(ebsprovider.VolumeStateCreating) || volume.State == string(ebsprovider.VolumeStateDeleting) {
 		return nil, errors.New(awserrors.ErrorIncorrectState)
 	}
 
@@ -417,10 +418,25 @@ func (s *SnapshotServiceImpl) createSnapshot(ctx context.Context, doc ebsmetadat
 		if s.rollBackCreate(ctx, doc, crash) {
 			return nil, errCreateCrashed
 		}
+		if errors.Is(err, errVolumeDeleting) {
+			return nil, errors.New(awserrors.ErrorIncorrectState)
+		}
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	if crash(stepReferenced) {
 		return nil, errCreateCrashed
+	}
+	// A reclaim that finished before the reference write left no fence to
+	// refuse it, and removed the volume first, so the source is read again.
+	if gone, err := s.sourceGone(ctx, doc); err != nil || gone {
+		slog.WarnContext(ctx, "CreateSnapshot refused: its volume is gone or being deleted", "snapshotId", snapshotID, "volumeId", volumeID, "err", err)
+		if s.rollBackCreate(ctx, doc, crash) {
+			return nil, errCreateCrashed
+		}
+		if err != nil {
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		return nil, errors.New(awserrors.ErrorIncorrectState)
 	}
 	if hooks.Recorded != nil {
 		if err := hooks.Recorded(ctx); err != nil {
@@ -1234,6 +1250,43 @@ func (s *SnapshotServiceImpl) CopySnapshot(ctx context.Context, input *ec2.CopyS
 
 // addSnapshotRef adds snapshotID to the volume's snapshot list in KV.
 // Uses CAS (Create/Update with revision) to prevent lost updates under concurrency.
+// sourceGone reports a source volume whose chunks are going or gone: its
+// document is deleting, or it has no document and the provider holds no such
+// volume. A volume with no document that the provider holds is not gone.
+func (s *SnapshotServiceImpl) sourceGone(ctx context.Context, doc ebsmetadata.Snapshot) (bool, error) {
+	volume, err := s.metadata.GetVolume(ctx, doc.OwnerID, doc.VolumeID)
+	if err == nil {
+		return volume.State == string(ebsprovider.VolumeStateDeleting), nil
+	}
+	if !objectstore.IsNoSuchKeyError(err) {
+		return false, err
+	}
+	_, err = s.provider.GetVolume(ctx, ebsprovider.GetVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: doc.VolumeID})
+	if errors.Is(err, ebsprovider.ErrNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
+// hasSnapshotRef reports whether volumeID's index already names snapshotID.
+func (s *SnapshotServiceImpl) hasSnapshotRef(ctx context.Context, volumeID, snapshotID string) (bool, error) {
+	if s.snapRefs == nil {
+		return false, nil
+	}
+	list, _, err := s.snapRefs.Get(ctx, volumeID)
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(*list, snapshotID), nil
+}
+
+// errVolumeDeleting is a reference refused because DeleteVolume has fenced the
+// volume's index key: the volume's chunks are about to be deleted.
+var errVolumeDeleting = errors.New("the volume is being deleted")
+
 func (s *SnapshotServiceImpl) addSnapshotRef(ctx context.Context, volumeID, snapshotID string) error {
 	if s.snapRefs == nil {
 		slog.Debug("addSnapshotRef: snapshotKV is nil, skipping", "volumeId", volumeID, "snapshotId", snapshotID)
@@ -1241,6 +1294,9 @@ func (s *SnapshotServiceImpl) addSnapshotRef(ctx context.Context, volumeID, snap
 	}
 
 	err := s.snapRefs.Upsert(ctx, volumeID, func(snapshots *[]string) (bool, error) {
+		if ebsmetadata.HasDeleteFence(*snapshots) {
+			return false, errVolumeDeleting
+		}
 		*snapshots = append(*snapshots, snapshotID)
 		return true, nil
 	})
@@ -1261,6 +1317,9 @@ func (s *SnapshotServiceImpl) ensureSnapshotRef(ctx context.Context, volumeID, s
 	err := s.snapRefs.Upsert(ctx, volumeID, func(snapshots *[]string) (bool, error) {
 		if slices.Contains(*snapshots, snapshotID) {
 			return false, nil
+		}
+		if ebsmetadata.HasDeleteFence(*snapshots) {
+			return false, errVolumeDeleting
 		}
 		*snapshots = append(*snapshots, snapshotID)
 		return true, nil
@@ -1365,7 +1424,8 @@ func (s *SnapshotServiceImpl) volumeHasSnapshots(ctx context.Context, volumeID s
 		return false, fmt.Errorf("volumeHasSnapshots: failed to get KV key %s: %w", volumeID, err)
 	}
 
-	return len(*snapshots) > 0, nil
+	ids, _ := ebsmetadata.SnapshotIDsOf(*snapshots)
+	return len(ids) > 0, nil
 }
 
 // ApplyRecordTags mirrors CreateTags into the owning snapshot metadata so

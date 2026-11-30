@@ -93,6 +93,12 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
 	}
+	// Only the rejoin reconcile may restart it: it checks the record still assigns it here.
+	isolated := false
+	m.Inspect(instance, func(v *VM) { isolated = IsolationFenced(v.Instance) })
+	if isolated {
+		return fmt.Errorf("%w: %s was stopped by the isolation fence", ErrInvalidTransition, id)
+	}
 	rec, err := m.checkUEFIVarStore(ctx, instance)
 	if err != nil {
 		return err
@@ -116,6 +122,10 @@ type uefiPrecheck struct {
 // launchStillValid returns true when status is still pending/stopped/provisioning.
 // Returns false if a concurrent terminate took ownership; launch must bail.
 func (m *Manager) launchStillValid(instance *VM) bool {
+	if instance.superseded.Load() {
+		slog.Info("Launch aborted: another node holds the instance", "instanceId", instance.ID)
+		return false
+	}
 	status := m.Status(instance)
 	if status == StatePending || status == StateStopped || status == StateProvisioning {
 		return true

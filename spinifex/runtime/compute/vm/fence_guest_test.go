@@ -14,8 +14,10 @@ func stubGuest(t *testing.T, id string) *exec.Cmd {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	cmd := exec.Command("sleep", "300")
 	require.NoError(t, cmd.Start())
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	go func() { _ = cmd.Wait() }()
+	// One reaper, so ProcessExited sees the kill and cleanup does not race a second Wait.
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-exited })
 	require.NoError(t, hostprocess.WritePidFile(id, cmd.Process.Pid))
 	return cmd
 }

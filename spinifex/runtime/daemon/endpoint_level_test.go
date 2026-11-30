@@ -43,6 +43,7 @@ func TestAdvertisedFeatureLevel_FollowsLocalVpcd(t *testing.T) {
 		noMig   bool
 	}{
 		{"ready", &ready, advertised, config.DefaultMgmtBridgeIP, featurelevel.Build, false},
+		{"vpcd still runs the previous build", with(func(s *projection.EndpointProxyStatus) { s.Build = featurelevel.Migration - 1 }), advertised, config.DefaultMgmtBridgeIP, featurelevel.Migration - 1, false},
 		{"ready but the migration participant is not running", &ready, advertised, config.DefaultMgmtBridgeIP, featurelevel.Migration - 1, true},
 		{"no capture", with(func(s *projection.EndpointProxyStatus) { s.ProbePassed = false }), advertised, config.DefaultMgmtBridgeIP, below, false},
 		{"gate without endpoint policies", with(func(s *projection.EndpointProxyStatus) { s.GateContract = 1 }), advertised, config.DefaultMgmtBridgeIP, below, false},

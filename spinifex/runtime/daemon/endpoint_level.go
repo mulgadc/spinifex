@@ -20,7 +20,7 @@ const endpointProxyStatusWait = 2 * time.Second
 // advertisedFeatureLevel is the level this node's heartbeat reports: below 2
 // until its vpcd can capture and render prefix-list peers, its gate serves
 // endpoint proxies and enforces their policies, and its prefix-list entry is
-// the gossiped one.
+// the gossiped one. It is never above the build of the local vpcd.
 func (d *Daemon) advertisedFeatureLevel() int {
 	parent := d.ctx
 	if parent == nil {
@@ -35,6 +35,9 @@ func (d *Daemon) advertisedFeatureLevel() int {
 		st.Build < featurelevel.GatewayEndpoints || !agree {
 		level = featurelevel.GatewayEndpoints - 1
 	}
+	// A running vpcd that predates this daemon stops once the record passes
+	// its build, so never advertise above the local vpcd.
+	level = min(level, max(st.Build, featurelevel.Baseline))
 	level = d.capMigrationLevel(level)
 	if prev := d.advertisedLevel.Swap(int64(level)); prev != int64(level) {
 		slog.Info("Feature level advertised", "level", level, "build", featurelevel.Build,

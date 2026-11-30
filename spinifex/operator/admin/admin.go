@@ -165,6 +165,13 @@ type ConfigSettings struct {
 	// lives in exactly one credential and one code path.
 	TeardownAccessKey string
 	TeardownSecretKey string
+	// TeardownPolicyEnforced gates the teardown grant's activation: the
+	// wildcard grant renders only when the deployment's predastore enforces
+	// service-account policies tied to authorized teardowns — without that
+	// enforcement the grant would be cross-account deletion no teardown
+	// decision governs. The installer flag turns it on with the enforcing
+	// build.
+	TeardownPolicyEnforced bool
 
 	// PoolDNSServers are the host-detected upstream DNS servers northstar forwards
 	// recursive queries to, rendered into northstar.toml's [recursion] nameservers.
@@ -1062,7 +1069,7 @@ func PredastoreTopology(nodes []formation.PredastoreNodeConfig) []PredastoreClus
 // system key write access to it, and adds the read-only entry the resolver
 // authenticates with. A zero value omits all three, yielding a config no
 // northstar service can use.
-func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.PredastoreNodeConfig, accessKey, secretKey, teardownAccessKey, teardownSecretKey, region, natsToken, configDir, dataDir, bindIP string, compactionIntervalSeconds int, northstar NorthstarCredentials) (string, error) {
+func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.PredastoreNodeConfig, accessKey, secretKey, teardownAccessKey, teardownSecretKey string, teardownPolicyEnforced bool, region, natsToken, configDir, dataDir, bindIP string, compactionIntervalSeconds int, northstar NorthstarCredentials) (string, error) {
 	if len(nodes) < 2 {
 		return "", fmt.Errorf("multi-node predastore requires at least 2 nodes, got %d", len(nodes))
 	}
@@ -1074,6 +1081,7 @@ func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.Pre
 		SecretKey                 string
 		TeardownAccessKey         string
 		TeardownSecretKey         string
+		TeardownPolicyEnforced    bool
 		Region                    string
 		NatsToken                 string
 		ConfigDir                 string
@@ -1088,8 +1096,9 @@ func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.Pre
 		Nodes: nodes, ClusterNodes: PredastoreTopology(nodes),
 		AccessKey: accessKey, SecretKey: secretKey,
 		TeardownAccessKey: teardownAccessKey, TeardownSecretKey: teardownSecretKey,
-		Region:    region,
-		NatsToken: natsToken, ConfigDir: configDir,
+		TeardownPolicyEnforced: teardownPolicyEnforced,
+		Region:                 region,
+		NatsToken:              natsToken, ConfigDir: configDir,
 		PredastoreDataDir:         PredastoreDataDir(dataDir),
 		BindIP:                    bindIP,
 		CompactionIntervalSeconds: compactionIntervalSeconds,

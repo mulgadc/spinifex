@@ -168,6 +168,13 @@ type SharedCredentials struct {
 	// entry at all, rather than one holding a key no predastore recognises.
 	TeardownAccessKey string `json:"teardown_access_key,omitempty"`
 	TeardownSecretKey string `json:"teardown_secret_key,omitempty"`
+
+	// TeardownPolicyEnforced is the cluster-wide choice that activates the
+	// teardown grant: the credential renders into a node's predastore config
+	// only when the deployment's predastore enforces service-account policies
+	// tied to authorized teardowns, so the choice travels with the
+	// credentials rather than being made per node.
+	TeardownPolicyEnforced bool `json:"teardown_policy_enforced,omitempty"`
 }
 
 // FormationServer is a lightweight HTTPS server that coordinates cluster formation.

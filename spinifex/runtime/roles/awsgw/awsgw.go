@@ -737,14 +737,18 @@ func launchService(config *config.ClusterConfig) error {
 	// Set once the gateway is composed, so status reports the registry it serves.
 	var composedServices *dispatch.Registry
 	// The bucket reaper's store. The teardown pair is the only cross-account
-	// grant the node's predastore config carries, so the reaper holds its own
-	// store built from them and the shared store keeps to the system key's
-	// own-account work. A config predating the pair has no teardown keys: the
-	// reaper falls back to the system store and says so — under an enforcing
-	// gate that fallback fails with AccessDenied, which is the config being
-	// out of date, not a transient error.
+	// grant the node's predastore config carries, and it renders only when
+	// the deployment turned the enforcement gate on — the gate that ties
+	// each mutation to an authorized teardown. The reaper holds its own
+	// store built from the pair only then; the shared store keeps to the
+	// system key's own-account work. A config predating the pair, or one
+	// whose deployment has not turned the gate on, runs the reaper on the
+	// system store with a warning: under an enforcing gate that fallback
+	// fails with AccessDenied, which is the config being out of date or the
+	// choice not yet made, not a transient error.
 	teardownStore := objStore
-	if nodeConfig.Predastore.TeardownAccessKey != "" && nodeConfig.Predastore.TeardownSecretKey != "" {
+	if nodeConfig.Predastore.TeardownEnforced &&
+		nodeConfig.Predastore.TeardownAccessKey != "" && nodeConfig.Predastore.TeardownSecretKey != "" {
 		teardownStore = objectstore.NewS3ObjectStoreFromConfig(
 			netaddr.DialTarget(nodeConfig.Predastore.Host),
 			nodeConfig.Predastore.Region,
@@ -752,7 +756,7 @@ func launchService(config *config.ClusterConfig) error {
 			nodeConfig.Predastore.TeardownSecretKey,
 		)
 	} else {
-		slog.Warn("awsgw: no account-teardown credentials in this node's config; the bucket reaper runs on the system key — re-render the config to scope it")
+		slog.Warn("awsgw: the account-teardown grant is not active in this node's config; the bucket reaper runs on the system key — render the grant with the enforcement gate on to scope it")
 	}
 	operatorAdminDeps := operatorDeps(iamService, config, operatoradmin.Deps{
 		Version:     version,

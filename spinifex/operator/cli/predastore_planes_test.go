@@ -92,7 +92,7 @@ func TestPredastoreMultiNodeTemplateSplitsThePlanes(t *testing.T) {
 	t.Parallel()
 
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", "ap-southeast-2", "tok",
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok",
 		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
@@ -114,7 +114,7 @@ func TestPredastoreTemplatesBindOnlyTheGate(t *testing.T) {
 	t.Parallel()
 
 	multinode, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", "ap-southeast-2", "tok",
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok",
 		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
@@ -142,7 +142,7 @@ func TestPredastoreTemplatesServeTheEndpointListener(t *testing.T) {
 	t.Parallel()
 
 	multinode, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", "ap-southeast-2", "tok",
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok",
 		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)

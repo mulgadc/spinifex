@@ -89,15 +89,20 @@ policy = [
 {{- end}}
 ]
 
-{{- if .TeardownAccessKey}}
+{{- if and .TeardownAccessKey .TeardownPolicyEnforced}}
 
 # Account teardown's credential, and the only cross-account grant in this
 # config: the bucket reaper lists what an account owns, then empties and
 # deletes its buckets — current objects, retained versions, delete markers
 # and staged multipart uploads included. It is held by the teardown path
-# alone and used for no other work; refusing it against any account not
-# being removed is predastore's gate's work when it enforces service-account
-# policies.
+# alone and used for no other work.
+#
+# The grant renders only when this deployment's predastore enforces
+# service-account policies tied to authorized teardowns — refusing the
+# credential against any account not being removed is that gate's work. A
+# gate that does not tie each mutation to an authorized teardown must not
+# carry this grant: cross-account deletion with no teardown decision
+# governing it is not a configuration this template produces.
 [[auth]]
 access_key_id = "{{.TeardownAccessKey}}"
 secret_access_key = "{{.TeardownSecretKey}}"

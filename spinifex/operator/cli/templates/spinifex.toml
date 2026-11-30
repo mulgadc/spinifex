@@ -200,9 +200,12 @@ accesskey = "{{.AccessKey}}"
 secretkey = "{{.SecretKey}}"
 # The account-teardown pair: the only cross-account grant the node's
 # predastore config carries, held by the bucket reaper and used for no other
-# work. Empty on a node whose config predates the pair.
+# work. Empty on a node whose config predates the pair. The flag mirrors the
+# deployment's choice that activates the grant: the gateway builds the
+# reaper's store from the pair only when the grant was rendered.
 teardownaccesskey = "{{.TeardownAccessKey}}"
 teardownsecretkey = "{{.TeardownSecretKey}}"
+teardown_enforced = {{.TeardownPolicyEnforced}}
 {{- if gt .PredastoreHostID 0}}
 host_id = {{.PredastoreHostID}}
 {{- end}}

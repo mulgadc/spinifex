@@ -937,18 +937,66 @@ var launchComm = func(pid int) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-// frozenLaunchComm stops the launch so its program cannot change, reads
-// what the kernel records at its pid, and reports whether that program is
-// still the wrapper chain — which means QEMU was never exec'd, whatever the
-// exec-status marker written before it says. A process the kernel no longer
-// records, or one already at QEMU, reports false and leaves the decision to
-// the marker.
+// launchStopConfirm bounds how long the stop confirmation waits: a stop
+// signal is accepted, not delivered, and the confirmation is near-instant on
+// a live process. A launch that has not stopped within it — already dead, or
+// wedged — leaves the decision to the marker.
+var launchStopConfirm = 50 * time.Millisecond
+
+// procState reads the process state letter from /proc/<pid>/status: T for
+// stopped, Z for zombie, R, S or D otherwise; a var so tests can stand in
+// for /proc.
+var procState = func(pid int) (string, error) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "State:"); ok {
+			fields := strings.Fields(v)
+			if len(fields) > 0 {
+				return fields[0], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no State field in /proc/%d/status", pid)
+}
+
+// frozenLaunchComm stops the launch, waits until the kernel reports it
+// stopped, then reads what the kernel records at its pid and reports whether
+// that program is still the wrapper chain — which means QEMU was never
+// exec'd, whatever the exec-status marker written before it says.
+//
+// The confirmation is the point: a stop signal being accepted is not the
+// process being stopped, and a name read before the stop took could see the
+// shell while the launch then exec'd QEMU and wrote UEFI variables — a
+// rollback authorized on that name would discard writes a guest that ran
+// made. A launch the kernel no longer records, one already at QEMU, or one
+// that never confirms stopped reports false and leaves the decision to the
+// marker.
 func frozenLaunchComm(pid int) (string, bool) {
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return "", false
 	}
-	_ = proc.Signal(syscall.SIGSTOP)
+	if err := proc.Signal(syscall.SIGSTOP); err != nil {
+		return "", false
+	}
+	deadline := time.Now().Add(launchStopConfirm)
+	for {
+		state, err := procState(pid)
+		if err != nil {
+			// Died before stopping: the exit status and the marker decide.
+			return "", false
+		}
+		if state == "T" {
+			break
+		}
+		if time.Now().After(deadline) {
+			return "", false
+		}
+		time.Sleep(time.Millisecond)
+	}
 	name, err := launchComm(pid)
 	if err != nil {
 		return "", false

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -81,4 +82,36 @@ func TestFrozenLaunchComm(t *testing.T) {
 	_, _ = done.Process.Wait()
 	_, killed = frozenLaunchComm(done.Process.Pid)
 	assert.False(t, killed)
+}
+
+// TestFrozenLaunchComm_RequiresConfirmedStop pins the confirmation: a stop
+// signal being accepted is not the process being stopped, and a name read
+// before the stop took could authorize a rollback for a launch that then
+// exec'd QEMU. Until the kernel reports state T, the name is not evidence.
+func TestFrozenLaunchComm_RequiresConfirmedStop(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "30")
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+
+	oldConfirm := launchStopConfirm
+	launchStopConfirm = 20 * time.Millisecond
+	t.Cleanup(func() { launchStopConfirm = oldConfirm })
+
+	states := []string{"R", "S", "R"}
+	oldState := procState
+	procState = func(int) (string, error) {
+		if len(states) == 0 {
+			return "", errors.New("still running")
+		}
+		s := states[0]
+		states = states[1:]
+		return s, nil
+	}
+	t.Cleanup(func() { procState = oldState })
+
+	_, killed := frozenLaunchComm(cmd.Process.Pid)
+	assert.False(t, killed, "a launch that never confirms stopped leaves the decision to the marker")
 }

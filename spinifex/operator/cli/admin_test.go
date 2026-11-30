@@ -324,7 +324,7 @@ func TestPredastoreMultinodeTemplate_NatsURLLoopbackShim(t *testing.T) {
 		{ID: 3, Host: "10.0.0.3"},
 	}
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, nodes, "AK", "SK", "TK", "TSK", "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "0.0.0.0", 0, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, nodes, "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "0.0.0.0", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	assert.Contains(t, content, `nats_url = "nats://localhost:4222"`)
@@ -332,7 +332,7 @@ func TestPredastoreMultinodeTemplate_NatsURLLoopbackShim(t *testing.T) {
 
 	// Specific bind IP → stays as-is.
 	content2, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, nodes, "AK", "SK", "TK", "TSK", "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "10.11.12.1", 0, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, nodes, "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "10.11.12.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	assert.Contains(t, content2, `nats_url = "nats://10.11.12.1:4222"`)
@@ -853,7 +853,7 @@ func (c predastoreBucketAuth) hasBucket(name string) bool {
 // them.
 func TestPredastoreMultinodeTemplate_NorthstarProvisioned(t *testing.T) {
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
 		admin.NorthstarCredentials{AccessKey: "NSAK", SecretKey: "NSSK", Bucket: admin.NorthstarBucketName},
 	)
 	require.NoError(t, err)
@@ -915,7 +915,7 @@ func TestPredastoreMultinodeTemplate_NorthstarProvisioned(t *testing.T) {
 // zone bucket.
 func TestPredastoreMultinodeTemplate_NorthstarOmittedWithoutCredentials(t *testing.T) {
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
 		admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
@@ -1127,7 +1127,7 @@ func TestPredastoreTemplates_UnsetCompactionEmitsNoBlock(t *testing.T) {
 		"unset single-node tail changed: %q", single[len(single)-40:])
 
 	multi, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	assert.NotContains(t, multi, "[compaction]")
@@ -1148,7 +1148,7 @@ func TestPredastoreTemplates_SetCompactionEmitsParseableBlock(t *testing.T) {
 	assert.Equal(t, interval, singleCfg.Compaction.IntervalSeconds)
 
 	multi, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", interval, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", interval, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	var multiCfg compactionConfig
@@ -1821,4 +1821,28 @@ func TestAdminInitFlag_IPSecDefaultRendersExplicitFalse(t *testing.T) {
 	raw, err := os.ReadFile(renderSpinifexToml(t, admin.ConfigSettings{IPSecEnabled: v}))
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "ipsec_enabled = false")
+}
+
+// The teardown grant's activation is gated: with the pair rendered but the
+// enforcement gate off, the config carries no cross-account grant at all —
+// cross-account deletion with no teardown decision governing it is not a
+// configuration the template produces.
+func TestPredastoreMultinodeTemplate_TeardownGrantGatedOnEnforcement(t *testing.T) {
+	content, err := admin.GenerateMultiNodePredastoreConfig(
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", false, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
+		admin.NorthstarCredentials{},
+	)
+	require.NoError(t, err)
+
+	var cfg predastoreBucketAuth
+	require.NoError(t, toml.Unmarshal([]byte(content), &cfg))
+
+	assert.Len(t, cfg.Auth, 1, "only the system key renders with the gate off")
+	for _, auth := range cfg.Auth {
+		if auth.AccessKeyID == "TK" {
+			t.Fatal("the teardown credential must not render with the enforcement gate off")
+		}
+	}
+	_, ok := cfg.policyFor("AK", "predastore")
+	assert.True(t, ok, "the system key's own-bucket grant is not gated")
 }

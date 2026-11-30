@@ -127,6 +127,13 @@ func reexecSeeded(t *testing.T, prefix ...string) {
 	// traversable without being listable: the switched identity reaches the
 	// copied binary but cannot enumerate anything else in the tree.
 	dir := t.TempDir()
+	// The testing framework creates the base directory 0700, so the switched
+	// identity could not traverse to the copied binary; both levels become
+	// traversable without being listable, and t.TempDir removes both at
+	// cleanup.
+	if err := os.Chmod(filepath.Dir(dir), 0o711); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(dir, 0o711); err != nil {
 		t.Fatal(err)
 	}

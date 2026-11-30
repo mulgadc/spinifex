@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -669,8 +670,18 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			slog.Error("VM process exited", "instance", instance.ID, "err", waitErr)
 		}
 
+		// The real exit status survives to the startup race: a pre-exec
+		// wrapper failure (setpriv exits 126 or 127 without having exec'd
+		// QEMU) must reach the not-started classification, while a QEMU that
+		// exec'd and exited keeps the may-have-run semantics.
+		code := 0
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			code = exitErr.ExitCode()
+		}
+
 		select {
-		case exitChan <- 1:
+		case exitChan <- code:
 		default:
 		}
 
@@ -709,9 +720,19 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			break
 		}
 		select {
-		case exitErr := <-exitChan:
+		case code := <-exitChan:
 			startupConfirmed <- false
-			errorMsg := fmt.Errorf("qemu exited during startup (code=%d)", exitErr)
+			if code == 126 || code == 127 {
+				// The wrapper failed before QEMU exec'd: no guest can have
+				// run, so the not-started classification holds and the UEFI
+				// rollback runs. setpriv's own diagnostic — a rejected
+				// privilege change or a missing QEMU — is on the instance's
+				// console log stderr stream.
+				errorMsg := fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d); the wrapper's diagnostic is on the instance's console log", errQEMUNotStarted, code)
+				slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
+				return errorMsg
+			}
+			errorMsg := fmt.Errorf("qemu exited during startup (code=%d)", code)
 			slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
 			return errorMsg
 		case <-timeoutTimer.C:

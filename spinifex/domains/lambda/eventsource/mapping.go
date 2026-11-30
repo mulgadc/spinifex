@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -53,15 +54,18 @@ type Mapping struct {
 }
 
 // Store reads and writes mappings in KVBucket.
-type Store struct{ kv jetstream.KeyValue }
+type Store struct {
+	js jetstream.JetStream
+	kv jetstream.KeyValue
+}
 
 // Open returns the store, creating its bucket on first use.
-func Open(ctx context.Context, js jetstream.KeyValueManager) (*Store, error) {
+func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	kv, err := kvstore.GetOrCreateBucket(ctx, js, KVBucket, 1)
 	if err != nil {
 		return nil, fmt.Errorf("eventsource: open bucket: %w", err)
 	}
-	return &Store{kv: kv}, nil
+	return &Store{js: js, kv: kv}, nil
 }
 
 func key(uuid string) string { return "esm." + uuid }
@@ -129,6 +133,70 @@ func (s *Store) List(ctx context.Context) ([]Entry, error) {
 		out = append(out, Entry{Mapping: m, Revision: e.Revision()})
 	}
 	return out, nil
+}
+
+// Page bounds: a page returns at most MaxPage mappings and examines at most
+// maxPageScan stream sequences, whatever each one holds.
+const (
+	MaxPage     = 100
+	maxPageScan = 200
+)
+
+// Page returns up to maxItems mappings that match, in stream order after
+// sequence after. Each step is one leader get of an exact sequence, so a page
+// costs at most its scan bound whatever the bucket holds. next is the last
+// sequence examined, or 0 when the page reached the stream end it read.
+func (s *Store) Page(ctx context.Context, after uint64, maxItems int, match func(Mapping) bool) (out []Entry, next uint64, err error) {
+	if maxItems < 1 || maxItems > MaxPage {
+		return nil, 0, fmt.Errorf("eventsource: page size %d is not between 1 and %d", maxItems, MaxPage)
+	}
+	stream := "KV_" + KVBucket
+	info, err := s.js.Stream(ctx, stream)
+	if err != nil {
+		return nil, 0, fmt.Errorf("eventsource: page: %w", err)
+	}
+	state := info.CachedInfo().State
+	if state.FirstSeq > 0 {
+		after = max(after, state.FirstSeq-1)
+	}
+	prefix := "$KV." + KVBucket + "." + key("")
+	out = []Entry{}
+	for gets := 0; gets < maxPageScan && after < state.LastSeq; gets++ {
+		seq := after + 1
+		m, err := kvstore.LeaderMsgGet(ctx, s.js, stream, kvstore.MsgGetRequest{Seq: seq})
+		if errors.Is(err, jetstream.ErrMsgNotFound) {
+			after = seq
+			continue
+		}
+		if err != nil {
+			return nil, 0, fmt.Errorf("eventsource: page: %w", err)
+		}
+		if m.Sequence != seq {
+			return nil, 0, fmt.Errorf("eventsource: page: %w", jetstream.ErrInvalidJetStreamResponse)
+		}
+		if op := m.Header.Get("KV-Operation"); !strings.HasPrefix(m.Subject, prefix) || op == "DEL" || op == "PURGE" {
+			after = seq
+			continue
+		}
+		rec, err := decode(m.Data)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !match(rec) {
+			after = seq
+			continue
+		}
+		if len(out) == maxItems {
+			// A full page reached a mapping it cannot return; the marker stays before it.
+			break
+		}
+		out = append(out, Entry{Mapping: rec, Revision: seq})
+		after = seq
+	}
+	if after >= state.LastSeq {
+		return out, 0, nil
+	}
+	return out, after, nil
 }
 
 // Update replaces the mapping only if it is still at revision.

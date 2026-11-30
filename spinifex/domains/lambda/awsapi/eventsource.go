@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +29,7 @@ type MappingStore interface {
 	Create(ctx context.Context, m eventsource.Mapping) error
 	Get(ctx context.Context, uuid string) (eventsource.Mapping, uint64, error)
 	List(ctx context.Context) ([]eventsource.Entry, error)
+	Page(ctx context.Context, after uint64, maxItems int, match func(eventsource.Mapping) bool) ([]eventsource.Entry, uint64, error)
 	Update(ctx context.Context, m eventsource.Mapping, revision uint64) (uint64, error)
 }
 
@@ -270,8 +275,110 @@ func (d Deps) deleteEventSourceMapping(ctx context.Context, c *call) (reply, err
 	return reply{}, serviceError("the mapping changed concurrently; retry the request")
 }
 
-// listEventSourceMappings is refused: the mapping store can only be listed
-// whole, and a request must not wait on the whole inventory.
-func (d Deps) listEventSourceMappings(_ context.Context, _ *call) (reply, error) {
-	return reply{}, invalid("ListEventSourceMappings is not supported in this build; use GetEventSourceMapping with the mapping UUID")
+// mappingCursor is the decoded marker: the last stream sequence a page
+// examined, bound to the account, Region and filters it was issued for.
+type mappingCursor struct {
+	Version      int    `json:"v"`
+	AccountID    string `json:"a"`
+	Region       string `json:"r"`
+	FunctionName string `json:"f,omitempty"`
+	SourceARN    string `json:"e,omitempty"`
+	After        uint64 `json:"s"`
+}
+
+var sourceARNRE = regexp.MustCompile(`^arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\-])+:([a-z]{2}(-gov)?-[a-z]+-\d{1})?:(\d{12})?:(.*)$`)
+
+// listEventSourceMappings pages the caller's mappings in store order. Pages
+// hold at most eventsource.MaxPage mappings, and may be short or empty while
+// a NextMarker remains, since each page also bounds its store scan.
+func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, error) {
+	cur := mappingCursor{Version: 1, AccountID: c.AccountID, Region: c.Region}
+	qualifier := ""
+	if v, ok, err := singleQuery(c, "FunctionName", "functionName"); err != nil {
+		return reply{}, err
+	} else if ok {
+		name, q, err := resolveFunctionName(c.Region, c.AccountID, v)
+		if err != nil {
+			return reply{}, err
+		}
+		cur.FunctionName, qualifier = name, q
+		if q != "" {
+			cur.FunctionName = name + ":" + q
+		}
+	}
+	if v, ok, err := singleQuery(c, "EventSourceArn", "eventSourceArn"); err != nil {
+		return reply{}, err
+	} else if ok {
+		if !sourceARNRE.MatchString(v) {
+			return reply{}, invalid("1 validation error detected: Value '%s' at 'eventSourceArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\\-])+:([a-z]{2}(-gov)?-[a-z]+-\\d{1})?:(\\d{12})?:(.*)", v)
+		}
+		cur.SourceARN = v
+	}
+	maxItems := 100
+	if v, ok, err := singleQuery(c, "MaxItems", "maxItems"); err != nil {
+		return reply{}, err
+	} else if ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > maxListItems {
+			return reply{}, invalid("MaxItems must be between 1 and %d", maxListItems)
+		}
+		maxItems = n
+	}
+	maxItems = min(maxItems, eventsource.MaxPage)
+	marker, _, err := singleQuery(c, "Marker", "marker")
+	if err != nil {
+		return reply{}, err
+	}
+	if marker != "" {
+		if cur.After, err = decodeMappingCursor(marker, cur); err != nil {
+			return reply{}, err
+		}
+	}
+	store, err := d.mappings(ctx)
+	if err != nil {
+		return reply{}, err
+	}
+	match := func(m eventsource.Mapping) bool {
+		return m.AccountID == c.AccountID && m.Region == c.Region &&
+			(cur.FunctionName == "" || (qualifier == "" && m.FunctionName == cur.FunctionName)) &&
+			(cur.SourceARN == "" || m.EventSourceARN == cur.SourceARN)
+	}
+	page, next, err := store.Page(ctx, cur.After, maxItems, match)
+	if err != nil {
+		slog.ErrorContext(ctx, "Lambda: list event-source mappings failed", "err", err)
+		return reply{}, serviceError("the event-source mappings could not be listed; retry the request")
+	}
+	out := &lambda.ListEventSourceMappingsOutput{EventSourceMappings: make([]*lambda.EventSourceMappingConfiguration, 0, len(page))}
+	for _, e := range page {
+		out.EventSourceMappings = append(out.EventSourceMappings, mappingShape(e.Mapping, e.Mapping.State))
+	}
+	if next != 0 {
+		cur.After = next
+		data, err := json.Marshal(cur)
+		if err != nil {
+			return reply{}, err
+		}
+		out.NextMarker = aws.String(base64.RawURLEncoding.EncodeToString(data))
+	}
+	return reply{Status: http.StatusOK, Body: out}, nil
+}
+
+// decodeMappingCursor returns the marker's sequence; a marker issued for
+// another account, Region or filter is refused.
+func decodeMappingCursor(marker string, want mappingCursor) (uint64, error) {
+	bad := invalid("Invalid marker: %s", marker)
+	data, err := base64.RawURLEncoding.DecodeString(marker)
+	if err != nil {
+		return 0, bad
+	}
+	var got mappingCursor
+	if err := json.Unmarshal(data, &got); err != nil || got.After == 0 || got.After == math.MaxUint64 {
+		return 0, bad
+	}
+	after := got.After
+	got.After = 0
+	if got != want {
+		return 0, bad
+	}
+	return after, nil
 }

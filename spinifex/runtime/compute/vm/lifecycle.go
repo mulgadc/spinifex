@@ -753,13 +753,12 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		select {
 		case code := <-exitChan:
 			startupConfirmed <- false
-			// The wrapper's stderr may still be draining when Wait returns;
-			// give the reader a moment, then take whatever diagnostic has
-			// landed.
-			select {
-			case <-wrapperDone:
-			case <-time.After(500 * time.Millisecond):
-			}
+			// The reader always terminates once the child is reaped: its
+			// write end closed at Start and the child's closes at exit, so
+			// EOF is guaranteed and the wait cannot hang. Waiting without a
+			// deadline means a confirmed wrapper exit is never classified
+			// before its diagnostic has drained.
+			<-wrapperDone
 			diag := ""
 			select {
 			case d := <-wrapperDiag:

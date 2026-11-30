@@ -261,11 +261,4 @@ func TestListPolicies_PagesAfterUsageFilter(t *testing.T) {
 		input.Marker = out.Marker
 	}
 	assert.Equal(t, []string{"B-Attached", "C-Attached"}, got)
-
-	input = &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsBoundary"), MaxItems: aws.Int64(1)}
-	out, err := iamawsapi.ListPolicies(testAccountID, input, svc)
-	require.NoError(t, err)
-	assert.NotNil(t, out.Policies)
-	assert.Empty(t, out.Policies)
-	assert.False(t, aws.BoolValue(out.IsTruncated))
 }

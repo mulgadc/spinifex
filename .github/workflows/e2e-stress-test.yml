@@ -141,7 +141,8 @@ jobs:
           persist-credentials: false
           path: mulga
 
-      # A nightly the operator already disabled is not held, so release never enables it.
+      # A nightly the operator already disabled is not held, so release never enables it,
+      # but its unfinished runs must still stop before the stage starts.
       - name: Hold the nightly and wait for its cancelled runs to stop
         id: hold
         env:
@@ -150,11 +151,12 @@ jobs:
           wf=repos/mulgadc/spinifex/actions/workflows/e2e-nightly.yml
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           state=$(gh api "$wf" --jq .state)
-          if [ "$state" != active ]; then
-            echo "the E2E nightly is $state: not held"; echo "held=false" >> "$GITHUB_OUTPUT"; exit 0
+          if [ "$state" = active ]; then
+            echo "held=true" >> "$GITHUB_OUTPUT"
+            mulga/scripts/e2e-loadtest/nightly.sh hold
+          else
+            echo "the E2E nightly is $state: not held"; echo "held=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "held=true" >> "$GITHUB_OUTPUT"
-          mulga/scripts/e2e-loadtest/nightly.sh hold
           # Every run that is not finished counts, queued and waiting ones too.
           for _ in $(seq 60); do
             n=0
@@ -361,14 +363,17 @@ jobs:
           persist-credentials: false
           path: mulga
 
-      # A re-run of failed jobs keeps an earlier attempt's hold output; that hold was released
-      # already, and the operator may have disabled the nightly since, so it is left alone.
+      # A re-run keeps an earlier attempt's hold. Release it only if no release since that
+      # attempt succeeded; after one, the operator may have disabled the nightly again.
       - name: Release the nightly
         env:
           GH_TOKEN: ${{ github.token }}
           HOLD_ATTEMPT: ${{ needs.hold.outputs.attempt }}
         run: |
-          if [ "$HOLD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
-            echo "the nightly hold is from attempt '$HOLD_ATTEMPT', not $GITHUB_RUN_ATTEMPT: not releasing"; exit 0
+          done=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq "[.jobs[] | select(.name == \"Release the E2E nightly\" and .conclusion == \"success\" and .run_attempt >= ${HOLD_ATTEMPT:-0})] | length" \
+            | awk '{n += $1} END {print n + 0}')
+          if [ "$done" != 0 ]; then
+            echo "the hold from attempt '$HOLD_ATTEMPT' was released already: not releasing"; exit 0
           fi
           mulga/scripts/e2e-loadtest/nightly.sh release

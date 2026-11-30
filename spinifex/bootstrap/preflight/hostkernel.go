@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // SEC-021 requires the host kernel to carry upstream commit 6785011f8b16: on
@@ -208,15 +210,22 @@ var procVersion = func() (string, error) {
 // kernelVersionLine matches the version line embedded in a kernel image.
 var kernelVersionLine = regexp.MustCompile(`Linux version [ -~]{10,300}`)
 
+// gzipMagic and zstdMagic are the stream magics a kernel image's compressed
+// payload starts with: gzip on arm64 EFI stubs and older x86 builds, Zstandard
+// on Ubuntu's amd64 builds.
+var (
+	gzipMagic = []byte{0x1f, 0x8b}
+	zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
+)
+
 // bootVersionLines extracts every version line a kernel image embeds. The
 // shapes vary: an arm64 EFI stub is a gzip stream from byte 0; an x86
 // bzImage carries only a short release string uncompressed in its setup
-// header and the full banner inside its compressed payload; and an image
-// can carry more than one copy — Ubuntu's build embeds one with the build
-// date blanked beside the complete one. The scan therefore reads the raw
-// bytes and decompresses every gzip stream in the image, which covers both
-// shapes and the embedded payload. A nil return means no readable version
-// line.
+// header and the full banner inside its compressed payload — gzip on some
+// builds, Zstandard on Ubuntu's amd64 builds — and an image can carry more
+// than one copy. The scan therefore reads the raw bytes and decompresses
+// every gzip and zstd stream in the image. A nil return means no readable
+// version line.
 func bootVersionLines(b []byte) []string {
 	seen := make(map[string]bool)
 	var out []string
@@ -230,13 +239,37 @@ func bootVersionLines(b []byte) []string {
 		}
 	}
 	add(b)
-	for i := 0; i+2 <= len(b); i++ {
-		if b[i] != 0x1f || b[i+1] != 0x8b {
-			continue
+	for _, form := range []struct {
+		magic []byte
+		gzip  bool
+	}{
+		{gzipMagic, true},
+		{zstdMagic, false},
+	} {
+		for at := 0; ; {
+			i := bytes.Index(b[at:], form.magic)
+			if i == -1 {
+				break
+			}
+			at += i
+			if data := decompressMember(b[at:], form.gzip); len(data) > 0 {
+				add(data)
+			}
+			at += len(form.magic)
 		}
-		zr, err := gzip.NewReader(bytes.NewReader(b[i:]))
+	}
+	return out
+}
+
+// decompressMember decodes one compressed stream from the start of b and
+// returns whatever decoded before the stream ended or the image bytes after
+// it confused the reader: a kernel image carries one payload per magic, and
+// the bytes following it are not another member of the same kind.
+func decompressMember(b []byte, gzipForm bool) []byte {
+	if gzipForm {
+		zr, err := gzip.NewReader(bytes.NewReader(b))
 		if err != nil {
-			continue
+			return nil
 		}
 		// One member per match: the default multistream reader treats the
 		// image bytes after the embedded member as another member and can
@@ -244,11 +277,20 @@ func bootVersionLines(b []byte) []string {
 		zr.Multistream(false)
 		data, err := io.ReadAll(zr)
 		if err != nil && len(data) == 0 {
-			continue
+			return nil
 		}
-		add(data)
+		return data
 	}
-	return out
+	zr, err := zstd.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil
+	}
+	defer zr.Close()
+	data, err := io.ReadAll(zr)
+	if err != nil && len(data) == 0 {
+		return nil
+	}
+	return data
 }
 
 // lockPackageDB takes dpkg's database lock without blocking, so the version

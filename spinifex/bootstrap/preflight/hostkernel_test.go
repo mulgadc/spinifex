@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -469,6 +470,27 @@ func TestBootVersionLines_X86BzImage(t *testing.T) {
 
 	lines := bootVersionLines(image)
 	assert.Contains(t, lines, line, "the full banner comes from the compressed payload")
+}
+
+func TestBootVersionLines_ZstdPayload(t *testing.T) {
+	// Ubuntu's amd64 builds compress the payload with Zstandard: the banner
+	// sits in a zstd frame inside the image, not a gzip stream.
+	line := fixtureVersionLine("6.8.0-52-generic")
+	var payload bytes.Buffer
+	zw, err := zstd.NewWriter(&payload)
+	require.NoError(t, err)
+	_, err = zw.Write([]byte(strings.Repeat("\x00", 512) + line + "\n"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	image := append([]byte("MZ\x00\x00short-6.8.0-52-generic"), zstdMagic...)
+	image = append(image, payload.Bytes()...)
+	// Trailing image bytes after the frame: the reader must stop at the
+	// frame's end, not error past the decoded banner.
+	image = append(image, bytes.Repeat([]byte{0x00, 0xff}, 64)...)
+
+	lines := bootVersionLines(image)
+	assert.Contains(t, lines, line, "the banner comes out of the zstd payload")
 }
 
 func TestBootVersionLines_NoLine(t *testing.T) {

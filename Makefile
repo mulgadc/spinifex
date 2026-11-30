@@ -513,14 +513,17 @@ deploy: build
 			echo "  or:"; \
 			echo "    make reinstall"; \
 			echo "  Set SKIP_ASSET_PREFLIGHT=1 to bypass for a deliberate binary-only push."; \
+			echo "  A failed host-kernel row is the SEC-021 kernel gate: update and reboot"; \
+			echo "  into a supported kernel, or rerun with ALLOW_UNVERIFIED_KERNEL=1."; \
 			exit 1; \
 		fi; \
 	else \
 		echo "[deploy] SKIP_ASSET_PREFLIGHT=1 — skipping host-asset preflight; the kernel gate still runs"; \
 		if ! sudo ./bin/spx admin preflight --only-kernel $(KERNEL_OVERRIDE); then \
 			echo "[deploy] the kernel gate failed: the host kernel does not verify as carrying"; \
-			echo "  the SEC-021 fix. Update and reboot into a supported kernel, or pass the"; \
-			echo "  override to a manual preflight; /usr/local/bin/spx was not replaced."; \
+			echo "  the SEC-021 fix. Update and reboot into a supported kernel, or rerun"; \
+			echo "  'make deploy ALLOW_UNVERIFIED_KERNEL=1' to record the operator's decision;"; \
+			echo "  /usr/local/bin/spx was not replaced."; \
 			exit 1; \
 		fi; \
 	fi

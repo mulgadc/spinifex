@@ -612,6 +612,11 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	processChan := make(chan int, 1)
 	exitChan := make(chan int, 1)
 	startupConfirmed := make(chan bool, 1)
+	// The cause of a launch that never started a process travels here, so
+	// the caller receives the reason — a missing wrapper, a failed pipe —
+	// and not a generic failure; the deferred wrap still classifies it as
+	// not-started, which keeps the UEFI rollback.
+	startErr := make(chan error, 1)
 	// The wrapper's own diagnostic is the positive evidence that a launch
 	// failure happened before QEMU exec'd: setpriv prefixes every failure it
 	// reports with its name, and QEMU's stderr never carries that prefix.
@@ -625,6 +630,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		cmd, err := launchCfg.Execute()
 		if err != nil {
 			slog.Error("Failed to execute VM", "err", err)
+			startErr <- err
 			processChan <- 0
 			return
 		}
@@ -632,6 +638,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			slog.Error("Failed to pipe STDOUT VM", "err", err)
+			startErr <- err
 			processChan <- 0
 			return
 		}
@@ -645,6 +652,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		stderrR, stderrW, err := os.Pipe()
 		if err != nil {
 			slog.Error("Failed to pipe STDERR VM", "err", err)
+			startErr <- err
 			processChan <- 0
 			return
 		}
@@ -654,6 +662,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			slog.Error("Failed to start VM", "err", err)
 			_ = stderrW.Close()
 			_ = stderrR.Close()
+			startErr <- err
 			processChan <- 0
 			return
 		}
@@ -732,7 +741,10 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 
 	pid := <-processChan
 	if pid == 0 {
-		return fmt.Errorf("failed to start qemu")
+		// The cause — a missing wrapper, a failed pipe — reaches the caller
+		// wrapped as not-started by the defer above, so the UEFI rollback
+		// runs and the log names the reason.
+		return <-startErr
 	}
 	started = true
 
@@ -753,17 +765,26 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		select {
 		case code := <-exitChan:
 			startupConfirmed <- false
-			// The reader always terminates once the child is reaped: its
-			// write end closed at Start and the child's closes at exit, so
-			// EOF is guaranteed and the wait cannot hang. Waiting without a
-			// deadline means a confirmed wrapper exit is never classified
-			// before its diagnostic has drained.
-			<-wrapperDone
+			// The reader usually terminates right after the child is
+			// reaped: the parent's write end closed at Start and the
+			// child's closes at exit. A descendant that inherited stderr
+			// can hold it open past the child, so the drain is bounded by
+			// the startup deadline — past it, the classification falls back
+			// to may-have-run rather than outwaiting the request.
 			diag := ""
 			select {
 			case d := <-wrapperDiag:
 				diag = d
 			default:
+				select {
+				case <-wrapperDone:
+					select {
+					case d := <-wrapperDiag:
+						diag = d
+					default:
+					}
+				case <-timeoutTimer.C:
+				}
 			}
 			errorMsg := wrapperExitError(code, diag)
 			slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)

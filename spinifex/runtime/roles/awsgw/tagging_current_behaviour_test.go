@@ -162,10 +162,9 @@ func TestCurrentBehaviour_Tagging_GetResourcesOmitsResourceWhoseTagsWereAllRemov
 	assert.Empty(t, page.ResourceTagMappingList)
 }
 
-// The pagination token is an offset into the result set recomputed on every
-// call. A resource tagged between two page reads that sorts ahead of the
-// offset shifts the set, so the second page repeats the first page's resource.
-func TestCurrentBehaviour_Tagging_GetResourcesOffsetTokenRepeatsAfterInterleavedWrite(t *testing.T) {
+// The pagination token resumes at the ARN it names. A resource tagged between
+// two page reads that sorts ahead of the token does not repeat the first page.
+func TestCurrentBehaviour_Tagging_GetResourcesTokenResumesByARNAfterInterleavedWrite(t *testing.T) {
 	t.Parallel()
 	agg, tags := newTaggingCBAggregator(t)
 
@@ -174,17 +173,18 @@ func TestCurrentBehaviour_Tagging_GetResourcesOffsetTokenRepeatsAfterInterleaved
 	first, err := getResources(t, agg, `{"ResourceTypeFilters":["ec2"],"ResourcesPerPage":1}`)
 	require.NoError(t, err)
 	require.Len(t, first.ResourceTagMappingList, 1)
-	require.Equal(t, "1", first.PaginationToken)
+	require.NotEmpty(t, first.PaginationToken)
 
 	createTags(t, tags, []string{"sg-0000000000000000a"}, map[string]string{"env": "prod"})
 
-	second, err := getResources(t, agg, `{"ResourceTypeFilters":["ec2"],"ResourcesPerPage":1,"PaginationToken":"1"}`)
+	second, err := getResources(t, agg, `{"ResourceTypeFilters":["ec2"],"ResourcesPerPage":1,"PaginationToken":"`+first.PaginationToken+`"}`)
 	require.NoError(t, err)
 	require.Len(t, second.ResourceTagMappingList, 1)
-	assert.Equal(t, pageARNs(first), pageARNs(second), "the second page repeats the first")
+	assert.NotEqual(t, pageARNs(first), pageARNs(second), "the second page must not repeat the first")
+	assert.Contains(t, second.ResourceTagMappingList[0].ResourceARN, "sg-0000000000000000c")
 }
 
-// A token that is not a non-negative integer, and a page size outside 1 to
+// A token this service did not issue, and a page size outside 1 to
 // 100, are both refused with InvalidParameterException, as AWS does.
 func TestCurrentBehaviour_Tagging_GetResourcesPaginationValidation(t *testing.T) {
 	t.Parallel()
@@ -196,6 +196,7 @@ func TestCurrentBehaviour_Tagging_GetResourcesPaginationValidation(t *testing.T)
 		`{"ResourcesPerPage":500,"ResourceTypeFilters":["ec2"]}`,
 		`{"ResourcesPerPage":0,"ResourceTypeFilters":["ec2"]}`,
 		`{"ResourcesPerPage":9223372036854775807,"PaginationToken":"1","ResourceTypeFilters":["ec2"]}`,
+		`{"PaginationToken":"1","ResourceTypeFilters":["ec2"]}`,
 	} {
 		_, err := getResources(t, agg, body)
 		code, ok := awserrors.ResolveErrorCode(err)

@@ -23,6 +23,7 @@ import (
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/domains/tagging"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/audit"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
 	"github.com/stretchr/testify/assert"
@@ -178,7 +179,8 @@ func TestTaggingPipeline_GetResources_GoldenPagination(t *testing.T) {
 	resp := doRequest(app, signTaggingRequest(t, taggingTargetPrefix+"GetResources", body))
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.JSONEq(t, `{"PaginationToken":"1","ResourceTagMappingList":[`+
+	next := paging.EncodeToken("arn:aws:ec2:" + gwfix.Region + ":" + authzAccountID + ":volume/vol-1")
+	assert.JSONEq(t, `{"PaginationToken":"`+next+`","ResourceTagMappingList":[`+
 		`{"ResourceARN":"arn:aws:ec2:`+gwfix.Region+`:`+authzAccountID+`:instance/i-1","Tags":[{"Key":"env","Value":"dev"}]}]}`,
 		readBody(t, resp))
 }

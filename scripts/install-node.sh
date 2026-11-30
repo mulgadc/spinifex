@@ -366,6 +366,14 @@ for i in $(seq 0 $((N - 1))); do
        carries no host-kernel row) — update spx on it before forming a cluster."
     }
 
+    # The override can let preflight succeed on an unverified kernel; the
+    # decision must be visible per node, not buried in a table nobody re-reads.
+    kernel_warning=$(echo "$preflight_out" | grep 'host-kernel' | grep 'Warning' || true)
+    if [ -n "$kernel_warning" ]; then
+        log "WARNING: $host proceeds on an unverified host kernel (--allow-unverified-kernel):"
+        printf '%s\n' "$kernel_warning" | sed 's/^/    /'
+    fi
+
     version=$(out "$host" "spx version 2>/dev/null | head -1")
     version="${version//[$'\r\n']/}"
     versions+="${version}"$'\n'

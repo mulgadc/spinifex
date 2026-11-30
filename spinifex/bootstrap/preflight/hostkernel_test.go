@@ -156,6 +156,11 @@ func TestRpmVersionCompare(t *testing.T) {
 		{"2.1", "2.1.1", -1},
 		{"1.02", "1.2", 0}, // equal numerically despite the leading zero
 		{"a1", "a2", -1},
+		{"6.12.0-100.12.1~rc1.el10uek", "6.12.0-100.12.1", -1},
+		{"1.0~rc1", "1.0", -1},
+		{"1.0", "1.0~rc1", 1},
+		{"6.12.0-100.12.2", "6.12.0-100.12.1~rc1", 1},
+		{"1.0.", "1.0-", 0}, // separators only, both exhausted
 	} {
 		got := rpmVersionCompare(tc.a, tc.b)
 		assert.Equal(t, tc.want, sign(got), "compare(%s, %s)", tc.a, tc.b)

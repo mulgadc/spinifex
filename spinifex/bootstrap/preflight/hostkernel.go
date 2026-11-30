@@ -897,25 +897,49 @@ func compareNumeric(a, b string) int {
 	return strings.Compare(a, b)
 }
 
-// rpmVersionCompare orders two RPM versions by rpmvercmp: segments split on
-// non-alphanumerics, compared pairwise — numeric segments numerically,
-// alphabetic lexically, numeric beating alphabetic — and the version with
-// more segments left wins when the shared prefix is equal.
+// rpmVersionCompare orders two RPM versions by rpmvercmp's rules: the
+// strings are walked segment by segment — each segment a maximal run of
+// digits (compared numerically) or of letters (compared lexically), with
+// digits beating letters — separators are skipped, and '~' sorts below
+// everything, including the end of the version, so a prerelease of the
+// floor build ("...1~rc1") orders below the floor. The version with
+// segments remaining wins when the shared prefix is equal.
 func rpmVersionCompare(a, b string) int {
-	as, bs := rpmSegments(a), rpmSegments(b)
-	for i := 0; i < len(as) && i < len(bs); i++ {
-		sa, sb := as[i], bs[i]
-		if sa == sb {
+	for a != "" || b != "" {
+		a = skipRpmSeparators(a)
+		b = skipRpmSeparators(b)
+		// A '~' sorts below everything: a prerelease is below the final
+		// release and below a version that has run out of segments.
+		if strings.HasPrefix(a, "~") || strings.HasPrefix(b, "~") {
+			if !strings.HasPrefix(a, "~") {
+				return 1
+			}
+			if !strings.HasPrefix(b, "~") {
+				return -1
+			}
+			a, b = a[1:], b[1:]
 			continue
 		}
-		aNum, bNum := isDigitByte(sa[0]), isDigitByte(sb[0])
-		switch {
-		case aNum && !bNum:
+		if a == "" || b == "" {
+			if a == "" && b == "" {
+				return 0
+			}
+			if a == "" {
+				return -1
+			}
 			return 1
-		case !aNum && bNum:
+		}
+		if isDigitByte(a[0]) != isDigitByte(b[0]) {
+			// A numeric segment beats an alphabetic one.
+			if isDigitByte(a[0]) {
+				return 1
+			}
 			return -1
-		case aNum && bNum:
-			ca, cb := strings.TrimLeft(sa, "0"), strings.TrimLeft(sb, "0")
+		}
+		if isDigitByte(a[0]) {
+			da, ra := takeDigits(a)
+			db, rb := takeDigits(b)
+			ca, cb := strings.TrimLeft(da, "0"), strings.TrimLeft(db, "0")
 			if len(ca) != len(cb) {
 				if len(ca) < len(cb) {
 					return -1
@@ -925,36 +949,43 @@ func rpmVersionCompare(a, b string) int {
 			if c := strings.Compare(ca, cb); c != 0 {
 				return c
 			}
-		default:
-			if c := strings.Compare(sa, sb); c != 0 {
+			a, b = ra, rb
+		} else {
+			la, ra := takeAlphas(a)
+			lb, rb := takeAlphas(b)
+			if c := strings.Compare(la, lb); c != 0 {
 				return c
 			}
+			a, b = ra, rb
 		}
-	}
-	if len(as) != len(bs) {
-		if len(as) < len(bs) {
-			return -1
-		}
-		return 1
 	}
 	return 0
 }
 
-// rpmSegments splits an RPM version into its alphanumeric segments.
-func rpmSegments(v string) []string {
-	var out []string
-	start := -1
-	for i := 0; i <= len(v); i++ {
-		alnum := i < len(v) && (isDigitByte(v[i]) || isAlphaByte(v[i]))
-		if alnum && start == -1 {
-			start = i
-		}
-		if !alnum && start != -1 {
-			out = append(out, v[start:i])
-			start = -1
-		}
+// skipRpmSeparators drops the characters rpmvercmp ignores between segments:
+// everything non-alphanumeric except '~', which is a version marker.
+func skipRpmSeparators(v string) string {
+	for v != "" && !isDigitByte(v[0]) && !isAlphaByte(v[0]) && v[0] != '~' {
+		v = v[1:]
 	}
-	return out
+	return v
+}
+
+// takeDigits and takeAlphas split a maximal segment of their class.
+func takeDigits(v string) (head, rest string) {
+	i := 0
+	for i < len(v) && isDigitByte(v[i]) {
+		i++
+	}
+	return v[:i], v[i:]
+}
+
+func takeAlphas(v string) (head, rest string) {
+	i := 0
+	for i < len(v) && isAlphaByte(v[i]) {
+		i++
+	}
+	return v[:i], v[i:]
 }
 
 func isDigitByte(c byte) bool { return c >= '0' && c <= '9' }

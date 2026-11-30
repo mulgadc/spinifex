@@ -19,6 +19,7 @@ const (
 // selinuxHost is one host state: the enforce file, the config, the module
 // store entry and the labels fileLabel returns, keyed by host path.
 type selinuxHost struct {
+	osID    string            // os-release ID; "" means ol
 	enforce string            // "" leaves selinuxfs unmounted
 	config  string            // "" writes no /etc/selinux/config
 	module  string            // policy type whose store holds the module; "" for none
@@ -38,6 +39,11 @@ func (h selinuxHost) build(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
+	id := h.osID
+	if id == "" {
+		id = "ol"
+	}
+	write(osRelease, "NAME=\"test\"\nID=\""+id+"\"\n")
 	if h.enforce != "" {
 		write(selinuxEnforce, h.enforce)
 	}
@@ -87,6 +93,17 @@ func TestCheckHostAt_SELinuxSkippedWithoutSELinux(t *testing.T) {
 	root := selinuxHost{}.build(t)
 	if got := selinuxResults(CheckHostAt(root)); len(got) != 0 {
 		t.Fatalf("a host with no SELinux got selinux results: %+v", got)
+	}
+}
+
+// The installer loads the module only on Oracle Linux, so preflight must not
+// fail a Debian or Ubuntu host that runs SELinux without it.
+func TestCheckHostAt_SELinuxSkippedOffOracleLinux(t *testing.T) {
+	for _, id := range []string{"debian", "ubuntu", "rhel"} {
+		root := selinuxHost{osID: id, enforce: "1", config: "SELINUX=enforcing\n"}.build(t)
+		if got := selinuxResults(CheckHostAt(root)); len(got) != 0 {
+			t.Errorf("%s with SELinux enforcing got selinux results: %+v", id, got)
+		}
 	}
 }
 

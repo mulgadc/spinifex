@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	osRelease      = "/etc/os-release"
 	selinuxEnforce = "/sys/fs/selinux/enforce"
 	selinuxConfig  = "/etc/selinux/config"
 	// selinuxModulesDir is the policy store semodule writes; %s is the policy
@@ -52,8 +53,12 @@ var fileLabel = func(path string) (string, error) {
 }
 
 // checkSELinux reports the SELinux mode, the Spinifex module and the labels it
-// sets. A host with no SELinux at all, as on Debian and Ubuntu, gets no result.
+// sets. The installer loads the module only on Oracle Linux, so another OS, or
+// a host with no SELinux at all, gets no result.
 func checkSELinux(root string) []Result {
+	if osReleaseID(root) != "ol" {
+		return nil
+	}
 	mode, err := os.ReadFile(filepath.Join(root, selinuxEnforce))
 	if errors.Is(err, fs.ErrNotExist) {
 		if _, cerr := os.Stat(filepath.Join(root, selinuxConfig)); cerr != nil {
@@ -129,24 +134,35 @@ func checkSELinuxModule(root string) Result {
 	return Result{Path: dir, Kind: "selinux", Status: OK}
 }
 
+// osReleaseID returns ID from os-release, or "" when the file or key is absent.
+func osReleaseID(root string) string {
+	return configValue(filepath.Join(root, osRelease), "ID", "")
+}
+
 // selinuxPolicyType reads SELINUXTYPE from the config, as libselinux does,
 // and falls back to the targeted policy.
 func selinuxPolicyType(root string) string {
-	f, err := os.Open(filepath.Join(root, selinuxConfig))
+	return configValue(filepath.Join(root, selinuxConfig), "SELINUXTYPE", "targeted")
+}
+
+// configValue returns the last non-empty KEY=value in a shell-style file, with
+// quotes removed, or def when the file or key is absent.
+func configValue(path, key, def string) string {
+	f, err := os.Open(path)
 	if err != nil {
-		return "targeted"
+		return def
 	}
 	defer func() { _ = f.Close() }()
-	policy := "targeted"
+	val := def
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), "SELINUXTYPE="); ok {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), key+"="); ok {
 			if v = strings.Trim(v, `"'`); v != "" {
-				policy = v
+				val = v
 			}
 		}
 	}
-	return policy
+	return val
 }
 
 func checkSELinuxLabel(root string, l selinuxLabel) (Result, bool) {

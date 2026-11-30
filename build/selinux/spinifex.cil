@@ -12,7 +12,3 @@
 ; ovs-monitor-ipsec runs certutil and pk12util in openvswitch_t to load the
 ; node certificates into the libreswan NSS database in /var/lib/ipsec/nss.
 (allow openvswitch_t ipsec_key_file_t (dir (getattr)))
-
-; The ovn-controller log-level hook runs ovs-appctl in openvswitch_t, and
-; ovn-controller itself runs unconfined, so the hook connects across domains.
-(allow openvswitch_t unconfined_service_t (unix_stream_socket (connectto)))

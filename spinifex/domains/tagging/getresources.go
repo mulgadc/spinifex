@@ -6,13 +6,12 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	rgt "github.com/aws/aws-sdk-go/service/resourcegroupstaggingapi"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
 // ResourcesPerPage bounds, from the AWS API reference; the default applies
@@ -21,6 +20,9 @@ const (
 	minResourcesPerPage     = 1
 	maxResourcesPerPage     = 100
 	defaultResourcesPerPage = maxResourcesPerPage
+	maxResourceARNs         = 100
+	minResourceARNLength    = 1
+	maxResourceARNLength    = 1011
 )
 
 // Aggregator serves GetResources over the owner listers the composition root
@@ -35,8 +37,8 @@ func NewAggregator(listers ...TaggedLister) *Aggregator {
 }
 
 // GetResources implements the RGT GetResources call, aggregating the account's
-// listed resources with type and tag filtering. Pagination uses an opaque
-// integer offset into a deterministically ARN-sorted result set.
+// listed resources with type, tag or ARN filtering. Pages are ARN-sorted and a
+// PaginationToken resumes at the first ARN not below the one it names.
 func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []byte) (any, error) {
 	var input rgt.GetResourcesInput
 	if len(body) > 0 {
@@ -45,6 +47,10 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 		}
 	}
 
+	arns, err := resourceARNSet(&input)
+	if err != nil {
+		return nil, err
+	}
 	typeFilters := lowerStringSlice(input.ResourceTypeFilters)
 
 	var mappings []*rgt.ResourceTagMapping
@@ -54,6 +60,9 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 			return nil, err
 		}
 		for _, r := range resources {
+			if arns != nil && !arns[r.ARN] {
+				continue
+			}
 			mappings = append(mappings, &rgt.ResourceTagMapping{
 				ResourceARN: aws.String(r.ARN),
 				Tags:        tagMapToRGT(r.Tags),
@@ -63,11 +72,6 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 
 	mappings = filterByTags(mappings, input.TagFilters)
 
-	// Sort by ARN before pagination.
-	sort.Slice(mappings, func(i, j int) bool {
-		return aws.StringValue(mappings[i].ResourceARN) < aws.StringValue(mappings[j].ResourceARN)
-	})
-
 	page, next, err := paginate(mappings, input.PaginationToken, input.ResourcesPerPage)
 	if err != nil {
 		return nil, err
@@ -76,6 +80,36 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 	out := &rgt.GetResourcesOutput{ResourceTagMappingList: page}
 	out.PaginationToken = aws.String(next) // AWS expects empty string, not nil, on last page
 	return out, nil
+}
+
+// resourceARNSet returns the ARNs ResourceARNList names, or nil when it is not
+// set. AWS refuses the list together with a filter or a pagination parameter.
+func resourceARNSet(input *rgt.GetResourcesInput) (map[string]bool, error) {
+	if input.ResourceARNList == nil {
+		return nil, nil
+	}
+	if len(input.ResourceARNList) == 0 || len(input.ResourceARNList) > maxResourceARNs {
+		return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+			"ResourceARNList must contain between 1 and %d ARNs", maxResourceARNs)
+	}
+	if input.TagFilters != nil || input.ResourceTypeFilters != nil {
+		return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+			"ResourceARNList cannot be specified with TagFilters or ResourceTypeFilters")
+	}
+	if aws.StringValue(input.PaginationToken) != "" || input.ResourcesPerPage != nil || input.TagsPerPage != nil {
+		return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+			"ResourceARNList cannot be specified with ResourcesPerPage, TagsPerPage or PaginationToken")
+	}
+	set := make(map[string]bool, len(input.ResourceARNList))
+	for _, arn := range input.ResourceARNList {
+		v := aws.StringValue(arn)
+		if len(v) < minResourceARNLength || len(v) > maxResourceARNLength {
+			return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+				"each ResourceARNList entry must be %d to %d characters", minResourceARNLength, maxResourceARNLength)
+		}
+		set[v] = true
+	}
+	return set, nil
 }
 
 // filterByTags keeps resources matching every TagFilter (AND semantics).
@@ -119,8 +153,8 @@ func matchesAllTagFilters(tags []*rgt.Tag, filters []*rgt.TagFilter) bool {
 	return true
 }
 
-// paginate slices a page from the sorted mappings and returns the page and the
-// next token (empty when exhausted).
+// paginate sorts the mappings by ARN and returns the page the token and size
+// select, plus the next token (empty when exhausted).
 func paginate(mappings []*rgt.ResourceTagMapping, token *string, perPage *int64) ([]*rgt.ResourceTagMapping, string, error) {
 	size := defaultResourcesPerPage
 	if perPage != nil {
@@ -130,24 +164,14 @@ func paginate(mappings []*rgt.ResourceTagMapping, token *string, perPage *int64)
 		}
 		size = int(*perPage)
 	}
-
-	start := 0
-	if token != nil && *token != "" {
-		n, err := strconv.Atoi(*token)
-		if err != nil || n < 0 {
-			return nil, "", awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter, "PaginationToken is not valid")
-		}
-		start = n
+	from, err := paging.DecodeToken(aws.StringValue(token))
+	if err != nil {
+		return nil, "", awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter, "PaginationToken is not valid")
 	}
-	if start > len(mappings) {
-		start = len(mappings)
-	}
-
-	end := start + size
-	if end >= len(mappings) {
-		return mappings[start:], "", nil
-	}
-	return mappings[start:end], strconv.Itoa(end), nil
+	page, next := paging.Page(mappings, func(m *rgt.ResourceTagMapping) string {
+		return aws.StringValue(m.ResourceARN)
+	}, paging.Request{Limit: size, From: from})
+	return page, next, nil
 }
 
 func tagMapToRGT(tags map[string]string) []*rgt.Tag {

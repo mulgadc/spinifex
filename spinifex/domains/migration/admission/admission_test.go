@@ -8,7 +8,6 @@ import (
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/store"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,18 +25,6 @@ func (m terminating) AccountTerminating(_ context.Context, id string) (bool, err
 	return m[id], nil
 }
 
-// levelGate returns a real feature-level gate over a record at level.
-func levelGate(t *testing.T, js jetstream.JetStream, record string) *featurelevel.Gate {
-	t.Helper()
-	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "cluster-config-test", History: 1})
-	require.NoError(t, err)
-	if record != "" {
-		_, err = kv.Create(t.Context(), featurelevel.Key, []byte(record))
-		require.NoError(t, err)
-	}
-	return featurelevel.NewGate(featurelevel.NewStore(kv))
-}
-
 func connection(id string) store.Record {
 	return store.Record{Kind: "connection", ID: id, AccountID: acct}
 }
@@ -52,51 +39,18 @@ func bucketExists(t *testing.T, js jetstream.KeyValueManager) bool {
 	return true
 }
 
-func TestCreate_AdmittedAtTheMigrationLevel(t *testing.T) {
+func TestCreate_AdmittedForAnUnsealedAccount(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
-	g := NewGate(js, levelGate(t, js, `{"level":4}`), clock)
-
-	offered, err := g.Offered(t.Context())
-	require.NoError(t, err)
-	assert.True(t, offered)
-	e, err := g.Create(t.Context(), connection("c-1"))
+	e, err := NewGate(js, clock).Create(t.Context(), connection("c-1"))
 	require.NoError(t, err)
 	assert.NotZero(t, e.Revision)
 	assert.False(t, e.Record.DeleteRequested)
 }
 
-// Verifies: ADR-0014:S7. A cluster where some node has not reported the
-// release with the participant refuses creation and writes nothing.
-func TestS7_MixedVersionClusterRefusesCreation(t *testing.T) {
-	for name, record := range map[string]string{
-		"no level recorded":              "",
-		"a node still runs the previous": `{"level":3}`,
-		"rollback below migration":       `{"level":4,"hold":{"held":true,"level":3},"rollback":{"target":3,"prior_hold":{"held":false,"level":0}}}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, _, js := testutil.StartTestJetStream(t)
-			g := NewGate(js, levelGate(t, js, record), clock)
-
-			offered, err := g.Offered(t.Context())
-			require.NoError(t, err)
-			assert.False(t, offered, "the API is not exposed")
-			_, err = g.Create(t.Context(), connection("c-1"))
-			require.ErrorIs(t, err, ErrNotOffered)
-			assert.False(t, bucketExists(t, js), "a refused create writes nothing")
-		})
-	}
-}
-
-func TestCreate_NoLevelGateRefuses(t *testing.T) {
-	_, _, js := testutil.StartTestJetStream(t)
-	_, err := NewGate(js, nil, clock).Create(t.Context(), connection("c-1"))
-	require.ErrorIs(t, err, ErrNotOffered)
-}
-
 // Verifies: ADR-0014:S4. After the seal, creation refuses and writes nothing.
 func TestS4_CreationRefusedAfterSeal(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
-	g := NewGate(js, levelGate(t, js, `{"level":4}`), clock)
+	g := NewGate(js, clock)
 	require.NoError(t, NewSeals(js).Seal(t.Context(), terminating{acct: true}, acct, t0))
 
 	_, err := g.Create(t.Context(), connection("c-1"))
@@ -166,11 +120,10 @@ func (k *sealingKV) Create(ctx context.Context, key string, value []byte, opts .
 // record the termination pass misses: it refuses and marks its own record.
 func TestS4_CreateThatRacesTheSealMarksItsRecord(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
-	level := levelGate(t, js, `{"level":4}`)
 	racing := &sealOnCreate{KeyValueManager: js, seal: func() {
 		require.NoError(t, NewSeals(js).Seal(context.Background(), terminating{acct: true}, acct, t0))
 	}}
-	g := NewGate(racing, level, clock)
+	g := NewGate(racing, clock)
 
 	_, err := g.Create(t.Context(), connection("c-1"))
 	require.ErrorIs(t, err, ErrAccountSealed)

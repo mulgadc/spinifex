@@ -1,6 +1,5 @@
 // Package admission decides whether a migration record may be created: the
-// cluster feature level must show every node runs the termination participant,
-// and the account must not be sealed by account termination.
+// account must not be sealed by account termination.
 package admission
 
 import (
@@ -12,7 +11,6 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/store"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -21,20 +19,8 @@ import (
 // each account's own bucket, so a seal is never removed by the drain.
 const SealBucket = "spinifex-migration-seals"
 
-var (
-	// ErrNotOffered refuses creation while some node may lack the participant.
-	ErrNotOffered = errors.New("migration is not offered until every node runs this release")
-	// ErrAccountSealed refuses creation for an account under termination.
-	ErrAccountSealed = errors.New("account is sealed for migration by account termination")
-)
-
-// LevelAdmitter is the cluster feature-level gate.
-type LevelAdmitter interface {
-	Admit(ctx context.Context, n int) (done func(), ok bool, err error)
-	Active(ctx context.Context, n int) (bool, error)
-}
-
-var _ LevelAdmitter = (*featurelevel.Gate)(nil)
+// ErrAccountSealed refuses creation for an account under termination.
+var ErrAccountSealed = errors.New("account is sealed for migration by account termination")
 
 // TerminationChecker reports whether IAM holds the account as TERMINATING.
 type TerminationChecker interface {
@@ -110,44 +96,22 @@ var ErrNotTerminating = errors.New("account is not TERMINATING")
 
 // Gate admits migration record creation.
 type Gate struct {
-	level LevelAdmitter
 	seals *Seals
 	js    jetstream.KeyValueManager
 	now   func() time.Time
 }
 
 // NewGate returns the create gate. now is the clock.
-func NewGate(js jetstream.KeyValueManager, level LevelAdmitter, now func() time.Time) *Gate {
+func NewGate(js jetstream.KeyValueManager, now func() time.Time) *Gate {
 	if now == nil {
 		now = time.Now
 	}
-	return &Gate{level: level, seals: NewSeals(js), js: js, now: now}
+	return &Gate{seals: NewSeals(js), js: js, now: now}
 }
 
-// Offered reports whether the migration API may be exposed: the feature level
-// that every node runs the participant and the executor is active.
-func (g *Gate) Offered(ctx context.Context) (bool, error) {
-	if g.level == nil {
-		return false, ErrNotOffered
-	}
-	return g.level.Active(ctx, featurelevel.Migration)
-}
-
-// Create writes a new record if the feature level admits it and the account
-// is not sealed. The seal is checked again after the write: a record that
+// Create writes a new record if the account is not sealed. The seal is checked again after the write: a record that
 // raced a confirmed seal is marked for deletion, so the next sweep drains it.
 func (g *Gate) Create(ctx context.Context, rec store.Record) (store.Entry, error) {
-	if g.level == nil {
-		return store.Entry{}, ErrNotOffered
-	}
-	done, ok, err := g.level.Admit(ctx, featurelevel.Migration)
-	defer done()
-	if err != nil {
-		return store.Entry{}, fmt.Errorf("read feature level: %w", err)
-	}
-	if !ok {
-		return store.Entry{}, ErrNotOffered
-	}
 	if err := g.refuseSealed(ctx, rec.AccountID); err != nil {
 		return store.Entry{}, err
 	}

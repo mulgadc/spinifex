@@ -12,7 +12,6 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/admission"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/executor"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/store"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -557,15 +556,11 @@ func (k cancellingKV) Create(ctx context.Context, key string, value []byte, opts
 // the record, so no sweep deletes a record of an account that is not sealed.
 func TestS7_UnreadSealAfterCreateKeepsTheRecord(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
-	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "cluster-config-test", History: 1})
-	require.NoError(t, err)
-	_, err = kv.Create(t.Context(), featurelevel.Key, []byte(`{"level":4}`))
-	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	g := admission.NewGate(cancelOnCreate{JetStream: js, cancel: cancel}, featurelevel.NewGate(featurelevel.NewStore(kv)), func() time.Time { return t0 })
+	g := admission.NewGate(cancelOnCreate{JetStream: js, cancel: cancel}, func() time.Time { return t0 })
 
-	_, err = g.Create(ctx, store.Record{Kind: "connection", ID: "c-1", AccountID: acct})
+	_, err := g.Create(ctx, store.Record{Kind: "connection", ID: "c-1", AccountID: acct})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, admission.ErrAccountSealed)
 

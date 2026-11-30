@@ -388,29 +388,3 @@ func (s *Store) mutate(ctx context.Context, kind, id string, f func(*Record) (bo
 	}
 	return Entry{}, ErrConflict
 }
-
-// CountAll counts every migration record across the cluster. An empty bucket
-// holds nothing to drain and counts as none. A failed read is an error, never
-// a lower count.
-func CountAll(ctx context.Context, js jetstream.KeyValueManager) (int, error) {
-	accounts, err := AccountIDs(ctx, js)
-	if err != nil {
-		return 0, err
-	}
-	total := 0
-	for _, account := range accounts {
-		s, err := Open(ctx, js, account)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		l, err := s.List(ctx)
-		if err != nil {
-			return 0, err
-		}
-		total += len(l.Entries) + l.Unknown + l.UnreadableCount()
-	}
-	return total, nil
-}

@@ -77,8 +77,8 @@ func TestDispatch_CreateConnection(t *testing.T) {
 	w, err := invoke(t, awsapi.Deps{Connections: f}, "CreateConnection", `{"Name":"aws-account","ClientToken":"t"}`, false)
 	require.NoError(t, err)
 	var out struct {
-		Connection   awsapi.Connection
-		TemplateBody string
+		Connection   awsapi.Connection `json:"Connection"`
+		TemplateBody string            `json:"TemplateBody"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
 	assert.Equal(t, "conn-1", out.Connection.ConnectionId)
@@ -91,7 +91,9 @@ func TestDispatch_CreateConnection(t *testing.T) {
 func TestDispatch_DescribeConnectionsNewestFirst(t *testing.T) {
 	w, err := invoke(t, awsapi.Deps{Connections: &fakeConnections{}}, "DescribeConnections", ``, false)
 	require.NoError(t, err)
-	var out struct{ Connections []awsapi.Connection }
+	var out struct {
+		Connections []awsapi.Connection `json:"Connections"`
+	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
 	require.Len(t, out.Connections, 2)
 	assert.Equal(t, "conn-new", out.Connections[0].ConnectionId)

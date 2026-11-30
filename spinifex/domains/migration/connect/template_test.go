@@ -1,7 +1,6 @@
 package connect_test
 
 import (
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"crypto/x509"
 	"encoding/pem"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
 

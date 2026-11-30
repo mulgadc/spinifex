@@ -3,7 +3,6 @@ package connect_test
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -46,7 +45,7 @@ func TestSTSReader(t *testing.T) {
 		require.ErrorAs(t, err, &awsErr)
 		assert.Equal(t, http.StatusForbidden, awsErr.StatusCode)
 		assert.Equal(t, "ExpiredToken", awsErr.Code)
-		assert.True(t, strings.Contains(awsErr.Error(), "expired"))
+		assert.Contains(t, awsErr.Error(), "expired")
 		assert.NotContains(t, awsErr.Error(), "secret")
 	})
 

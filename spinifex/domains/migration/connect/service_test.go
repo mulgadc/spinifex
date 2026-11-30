@@ -1,7 +1,6 @@
 package connect_test
 
 import (
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -16,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
 

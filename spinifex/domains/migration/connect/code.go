@@ -108,8 +108,9 @@ func DecodeCode(code string) (Code, error) {
 
 // EncodeCode is the inverse of DecodeCode, as the stack output builds it.
 func EncodeCode(c Code) string {
-	raw, _ := json.Marshal(codeBody{Region: c.Region, TrustAnchor: c.TrustAnchorARN,
-		Profile: c.ProfileARN, Discovery: c.DiscoveryRoleARN, Data: c.DataRoleARN})
+	body := codeBody{Region: c.Region, TrustAnchor: c.TrustAnchorARN,
+		Profile: c.ProfileARN, Discovery: c.DiscoveryRoleARN, Data: c.DataRoleARN}
+	raw, _ := json.Marshal(body) //nolint:errchkjson // A struct of strings cannot fail to marshal.
 	return CodePrefix + base64.StdEncoding.EncodeToString(raw)
 }
 

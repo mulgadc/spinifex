@@ -167,14 +167,15 @@ var (
 		sc := bufio.NewScanner(f)
 		// One stanza at a time: a removed package keeps its status record
 		// and its checksum files, so the version counts only from a stanza
-		// whose status says the package is installed — a residual record
-		// from a removed package must not vouch for the build that replaced
-		// it.
+		// whose status says the package's files are in use — installed, or
+		// held at an installed state, which is an operator's deliberate pin
+		// of a patched build. A residual record from a removed package must
+		// not vouch for the build that replaced it.
 		current, version, status := "", "", ""
 		installedVersion := func() (string, bool) {
 			fields := strings.Fields(status)
 			if current == pkg && version != "" && len(fields) >= 3 &&
-				fields[0] == "install" && fields[2] == "installed" {
+				(fields[0] == "install" || fields[0] == "hold") && fields[2] == "installed" {
 				return version, true
 			}
 			return "", false

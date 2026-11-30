@@ -99,15 +99,27 @@ func RequireVerifiedKernel(cmd *cobra.Command) error {
 
 // downgradeUnverifiedKernel applies the operator's --allow-unverified-kernel
 // decision to the kernel rows: a failed kernel check becomes a warning naming
-// the recorded decision.
+// the recorded decision, and a warning the check could not verify at its own
+// privilege records the decision too, so a run that proceeds on the override
+// says so in its row either way.
 func downgradeUnverifiedKernel(results []preflight.Result) {
 	if !allowUnverifiedKernel {
 		return
 	}
 	for i := range results {
-		if results[i].Kind == "host-kernel" && results[i].Status == preflight.Failed {
+		if results[i].Kind != "host-kernel" {
+			continue
+		}
+		switch results[i].Status {
+		case preflight.Failed:
 			results[i].Status = preflight.Warning
 			results[i].Detail += " (proceeding unsupported: --allow-unverified-kernel)"
+		case preflight.Warning:
+			// A warning the check could not verify at its own privilege —
+			// the boot image unreadable below root — records the operator's
+			// decision too: a run that proceeds on the override must say so
+			// in the row, or the gate passes with nothing recording it.
+			results[i].Detail += " (proceeding on the operator's override: --allow-unverified-kernel)"
 		}
 	}
 }

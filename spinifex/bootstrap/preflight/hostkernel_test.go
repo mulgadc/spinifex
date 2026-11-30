@@ -46,6 +46,17 @@ func kernelFixture(t *testing.T, release, id, versionID string, dpkg ...string) 
 	return root
 }
 
+// kernelFixtureWithStatus is kernelFixture with the dpkg stanza's Status
+// line under the test's control: hold states, removed states.
+func kernelFixtureWithStatus(t *testing.T, release, id, versionID, dpkg, status string) string {
+	t.Helper()
+	root := kernelFixture(t, release, id, versionID, dpkg)
+	name, version, _ := strings.Cut(dpkg, "=")
+	writeKernelFile(t, root, "var/lib/dpkg/status",
+		"Package: "+name+"\nStatus: "+status+"\nVersion: "+version+"\n\n")
+	return root
+}
+
 // fixtureVersionLine is the version line a fixture kernel image embeds and
 // the stubbed /proc/version reports: the same build, by construction.
 func fixtureVersionLine(release string) string {
@@ -400,6 +411,17 @@ func TestCheckHostKernel_RemovedSignedPackageDoesNotMaskUnsigned(t *testing.T) {
 	r := checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
 	assert.Contains(t, r.Detail, "linux-image-unsigned-"+rel+" 6.8.0-149.149")
+}
+
+func TestCheckHostKernel_HeldPatchedKernelVerifies(t *testing.T) {
+	// A held kernel is an operator's deliberate pin of an installed build:
+	// its files are in use exactly as an installed one's are, so holding a
+	// patched kernel must not force the unsupported override. Build
+	// verification is the checksum and boot-identity checks' work either way.
+	root := kernelFixtureWithStatus(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-149.149", "hold ok installed")
+	r := checkHostKernel(root)
+	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
 }
 
 func TestCheckHostKernel_MissingOSRelease(t *testing.T) {

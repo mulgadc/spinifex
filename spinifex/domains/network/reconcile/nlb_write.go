@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 )
@@ -56,17 +57,21 @@ type NLBWriter interface {
 // writes through.
 type NLBReceiver interface {
 	ReadRouters(ctx context.Context, name string) ([]ovn.NLBRouter, error)
+	ReadSwitches(ctx context.Context, name string) ([]nbdb.LogicalSwitch, error)
 	ReadLoadBalancers(ctx context.Context, key, value string) ([]ovn.NLBLoadBalancer, error)
+	ReadGraph(ctx context.Context, key, value string) (ovn.NLBGraph, error)
 	Apply(ctx context.Context, wr ovn.NLBWrite) (string, error)
 }
 
 var _ NLBReceiver = (*ovn.NLBWriter)(nil)
 
 // GuardedNLBWriter writes one TCP load balancer on the mapping's isolated
-// service router. Backends gives each admitted instance its IPv4 address.
+// service router and closes the router's topology to the target switch.
+// Backends gives each admitted instance its IPv4 address.
 type GuardedNLBWriter struct {
 	Receiver NLBReceiver
 	Backends map[string]string
+	Topology NLBTopologyInput
 }
 
 var _ NLBWriter = (*GuardedNLBWriter)(nil)
@@ -163,6 +168,9 @@ func (w *GuardedNLBWriter) compile(scope string, c NLBCandidate) (ovn.NLBLoadBal
 // when the exact effect is already present.
 func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant NLBGrant, recheck func(context.Context) error) error {
 	scope := nlbScope(c)
+	if err := w.Topology.validate(); err != nil {
+		return err
+	}
 	effect, err := w.compile(scope, c)
 	if err != nil {
 		return err
@@ -194,6 +202,19 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	case len(owned) > 1:
 		return fmt.Errorf("%w: %d load balancers carry the mapping scope", ErrNLBEvidence, len(owned))
 	}
+	parents, err := w.readParents(ctx, c)
+	if err != nil {
+		return err
+	}
+	graph, err := w.Receiver.ReadGraph(ctx, nlbKeyScope, scope)
+	if err != nil {
+		return fmt.Errorf("read owned topology: %w", err)
+	}
+	topo := w.closedTopology(scope, c)
+	present, err := topologyPresent(topo, graph, router, parents)
+	if err != nil {
+		return err
+	}
 
 	// A seed has no effect; a realized stamp has exactly its attached effect.
 	var current *ovn.NLBLoadBalancer
@@ -201,6 +222,9 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	case prior.seed():
 		if len(owned) != 0 || len(router.LoadBalancer) != 0 {
 			return fmt.Errorf("%w: unwritten service router already holds a load balancer", ErrNLBEvidence)
+		}
+		if present {
+			return fmt.Errorf("%w: unwritten service router already holds a topology", ErrNLBEvidence)
 		}
 	case prior.realized():
 		if len(owned) != 1 {
@@ -219,7 +243,7 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		if c.OwnerRevision == prior.revision && lb.ExternalIDs[nlbKeyDigest] != c.Digest {
 			return fmt.Errorf("%w: owner revision %d has another digest", ErrNLBEvidence, c.OwnerRevision)
 		}
-		if c.OwnerRevision == prior.revision && nlbEffectMatches(lb, effect) {
+		if c.OwnerRevision == prior.revision && nlbEffectMatches(lb, effect) && present {
 			return nil
 		}
 		current = &lb
@@ -235,6 +259,9 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		Stamp:   nlbStamp(scope, c.AllocationToken, c.OwnerRevision, grant.Token, grant.Stream),
 		Current: current,
 		Effect:  effect,
+	}
+	if !present {
+		wr.Topology, wr.TenantRouter, wr.TargetSwitch = &topo, &parents.tenant, &parents.target
 	}
 	if err := recheck(ctx); err != nil {
 		return fmt.Errorf("recheck before the write: %w", err)

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -19,18 +20,23 @@ var (
 	ErrNLBStaleAuthority = errors.New("ovn: NLB router witness changed after it was read")
 	// ErrNLBEffectDrift: the owned load balancer no longer matches the prepared row.
 	ErrNLBEffectDrift = errors.New("ovn: owned NLB load balancer changed after it was read")
+	// ErrNLBParentChanged: a shared tenant router or target switch no longer
+	// matches the prepared row.
+	ErrNLBParentChanged = errors.New("ovn: NLB shared parent changed after it was read")
 	// ErrNLBWriteRejected: the server refused an operation other than a guard.
 	ErrNLBWriteRejected = errors.New("ovn: NLB write rejected")
 	// ErrNLBWriteUnknown: no complete reply arrived, so the write may have committed.
 	ErrNLBWriteUnknown = errors.New("ovn: NLB write outcome unknown")
 )
 
-// NLBRouter is the guarded writer's view of a Logical_Router. The router is
-// the witness: its UUID, name, external IDs and load balancers are compared.
+// NLBRouter is the guarded writer's view of a Logical_Router. The service
+// router is the witness, and the tenant router is a shared parent.
 type NLBRouter struct {
 	UUID         string            `ovsdb:"_uuid"`
 	Name         string            `ovsdb:"name"`
 	LoadBalancer []string          `ovsdb:"load_balancer"`
+	Ports        []string          `ovsdb:"ports"`
+	StaticRoutes []string          `ovsdb:"static_routes"`
 	ExternalIDs  map[string]string `ovsdb:"external_ids"`
 }
 
@@ -43,13 +49,55 @@ type NLBLoadBalancer struct {
 	ExternalIDs map[string]string `ovsdb:"external_ids"`
 }
 
-// NLBDatabaseModel is the two-table model of the guarded NLB writer. It is
-// separate from nbdb.FullDatabaseModel, so ordinary clients keep their schema.
+// NLBDatabaseModel is the model of the guarded NLB writer. It is separate
+// from nbdb.FullDatabaseModel, so ordinary clients keep their schema.
 func NLBDatabaseModel() (model.ClientDBModel, error) {
 	return model.NewClientDBModel("OVN_Northbound", map[string]model.Model{
-		"Logical_Router": &NLBRouter{},
-		"Load_Balancer":  &NLBLoadBalancer{},
+		"Logical_Router":              &NLBRouter{},
+		"Load_Balancer":               &NLBLoadBalancer{},
+		"Logical_Switch":              &nbdb.LogicalSwitch{},
+		"Logical_Switch_Port":         &nbdb.LogicalSwitchPort{},
+		"Logical_Router_Port":         &nbdb.LogicalRouterPort{},
+		"Logical_Router_Static_Route": &nbdb.LogicalRouterStaticRoute{},
+		"Gateway_Chassis":             &nbdb.GatewayChassis{},
 	})
+}
+
+// NLBRouterPort is an owned router port and its one gateway chassis, if any.
+type NLBRouterPort struct {
+	Port    nbdb.LogicalRouterPort
+	Gateway *nbdb.GatewayChassis
+}
+
+// NLBTopology is the closed service topology of one mapping: a transit switch
+// between the tenant and service routers, and the service router's port on
+// the target switch. Rows carry no UUIDs or references; Apply links them.
+type NLBTopology struct {
+	Transit nbdb.LogicalSwitch
+	// TransitPorts are the transit switch's router-type ports.
+	TransitPorts []nbdb.LogicalSwitchPort
+	// TenantPort joins the tenant router to the transit switch.
+	TenantPort NLBRouterPort
+	// ServicePorts are the service router's transit and target ports.
+	ServicePorts []NLBRouterPort
+	// TargetPort is the target switch's router-type port to the service router.
+	TargetPort nbdb.LogicalSwitchPort
+	// Routes are the service router's static routes.
+	Routes []nbdb.LogicalRouterStaticRoute
+}
+
+// NLBGraph is every row of the owned topology tables that a scope tags.
+type NLBGraph struct {
+	Switches     []nbdb.LogicalSwitch
+	SwitchPorts  []nbdb.LogicalSwitchPort
+	RouterPorts  []nbdb.LogicalRouterPort
+	Gateways     []nbdb.GatewayChassis
+	StaticRoutes []nbdb.LogicalRouterStaticRoute
+}
+
+// Empty reports a graph with no rows.
+func (g NLBGraph) Empty() bool {
+	return len(g.Switches)+len(g.SwitchPorts)+len(g.RouterPorts)+len(g.Gateways)+len(g.StaticRoutes) == 0
 }
 
 // NLBWrite is one prepared guarded write. Router and Current are the rows as
@@ -62,6 +110,11 @@ type NLBWrite struct {
 	Current *NLBLoadBalancer
 	// Effect is the wanted name, VIPs, protocol and external IDs.
 	Effect NLBLoadBalancer
+	// Topology, when set, is created with the write. TenantRouter and
+	// TargetSwitch are then its shared parents as read, compared in the transaction.
+	Topology     *NLBTopology
+	TenantRouter *NLBRouter
+	TargetSwitch *nbdb.LogicalSwitch
 }
 
 // NLBWriter sends guarded NLB writes over its own Northbound connection.
@@ -147,6 +200,54 @@ func (w *NLBWriter) ReadLoadBalancers(ctx context.Context, key, value string) ([
 	return out, nil
 }
 
+// ReadSwitches returns, from the server, every switch named name.
+func (w *NLBWriter) ReadSwitches(ctx context.Context, name string) ([]nbdb.LogicalSwitch, error) {
+	return readAll[nbdb.LogicalSwitch](ctx, w, "Logical_Switch",
+		ovsdb.Condition{Column: "name", Function: ovsdb.ConditionEqual, Value: name})
+}
+
+// ReadGraph returns, from the server, every owned topology row whose external
+// IDs map key to value.
+func (w *NLBWriter) ReadGraph(ctx context.Context, key, value string) (NLBGraph, error) {
+	cond := ovsdb.Condition{
+		Column:   "external_ids",
+		Function: ovsdb.ConditionIncludes,
+		Value:    ovsdb.OvsMap{GoMap: map[any]any{key: value}},
+	}
+	var g NLBGraph
+	var err error
+	if g.Switches, err = readAll[nbdb.LogicalSwitch](ctx, w, "Logical_Switch", cond); err != nil {
+		return NLBGraph{}, err
+	}
+	if g.SwitchPorts, err = readAll[nbdb.LogicalSwitchPort](ctx, w, "Logical_Switch_Port", cond); err != nil {
+		return NLBGraph{}, err
+	}
+	if g.RouterPorts, err = readAll[nbdb.LogicalRouterPort](ctx, w, "Logical_Router_Port", cond); err != nil {
+		return NLBGraph{}, err
+	}
+	if g.Gateways, err = readAll[nbdb.GatewayChassis](ctx, w, "Gateway_Chassis", cond); err != nil {
+		return NLBGraph{}, err
+	}
+	if g.StaticRoutes, err = readAll[nbdb.LogicalRouterStaticRoute](ctx, w, "Logical_Router_Static_Route", cond); err != nil {
+		return NLBGraph{}, err
+	}
+	return g, nil
+}
+
+func readAll[T any](ctx context.Context, w *NLBWriter, table string, cond ovsdb.Condition) ([]T, error) {
+	rows, err := w.selectRows(ctx, table, cond)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]T, len(rows))
+	for i, row := range rows {
+		if err := w.decode(table, row, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func (w *NLBWriter) selectRows(ctx context.Context, table string, cond ovsdb.Condition) ([]ovsdb.Row, error) {
 	op := ovsdb.Operation{Op: ovsdb.OperationSelect, Table: table, Where: []ovsdb.Condition{cond}}
 	results, err := w.client.Transact(ctx, op)
@@ -184,7 +285,7 @@ func (w *NLBWriter) Apply(ctx context.Context, wr NLBWrite) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrNLBWriteUnknown, err)
 	}
-	if err := classifyNLBResults(results, ops, wr.Current != nil); err != nil {
+	if err := classifyNLBResults(results, ops, guardLayout(wr)); err != nil {
 		return "", err
 	}
 	if wr.Current != nil {
@@ -200,32 +301,48 @@ func (w *NLBWriter) Apply(ctx context.Context, wr NLBWrite) (string, error) {
 // nlbEffectNamedUUID names the inserted load balancer inside its transaction.
 const nlbEffectNamedUUID = "nlb_effect"
 
-// guardedOps compiles wr. Operation 0 waits on the exact router; an update's
-// operation 1 waits on the exact owned load balancer. Effects come after both.
+// nlbLayout gives the guard positions of a compiled write: operation 0 is the
+// router witness, then the owned load balancer on an update, then the parents.
+type nlbLayout struct {
+	lbGuard bool
+	parents int
+}
+
+func guardLayout(wr NLBWrite) nlbLayout {
+	l := nlbLayout{lbGuard: wr.Current != nil}
+	if wr.Topology != nil {
+		l.parents = 2
+	}
+	return l
+}
+
+// guardedOps compiles wr. Every guard comes before every effect, and the
+// router stamp is the last operation.
 func (w *NLBWriter) guardedOps(wr NLBWrite) ([]ovsdb.Operation, error) {
 	if wr.Router.UUID == "" || len(wr.Stamp) == 0 {
 		return nil, errors.New("ovn: NLB write needs the router UUID and a stamp")
 	}
-	timeout := 0
-	router := &NLBRouter{
-		UUID:         wr.Router.UUID,
-		Name:         wr.Router.Name,
-		LoadBalancer: slices.Clone(wr.Router.LoadBalancer),
-		ExternalIDs:  maps.Clone(wr.Router.ExternalIDs),
+	if wr.Topology != nil && (wr.TenantRouter == nil || wr.TenantRouter.UUID == "" ||
+		wr.TargetSwitch == nil || wr.TargetSwitch.UUID == "") {
+		return nil, errors.New("ovn: NLB topology write needs the tenant router and target switch as read")
 	}
-	ops, err := w.client.Where(router).Wait(ovsdb.WaitConditionEqual, &timeout, router,
-		&router.Name, &router.ExternalIDs, &router.LoadBalancer)
+	immediate := 0
+	router := cloneNLBRouter(wr.Router)
+	ops, err := w.client.Where(router).Wait(ovsdb.WaitConditionEqual, &immediate, router,
+		&router.Name, &router.ExternalIDs, &router.LoadBalancer, &router.Ports, &router.StaticRoutes)
 	if err != nil {
 		return nil, fmt.Errorf("NLB router guard: %w", err)
 	}
 
 	effect := wr.Effect
+	var effects []ovsdb.Operation
+	var attach []model.Mutation
 	if wr.Current != nil {
 		if !slices.Contains(wr.Router.LoadBalancer, wr.Current.UUID) {
 			return nil, errors.New("ovn: NLB update target is not attached to the router")
 		}
 		cur := *wr.Current
-		guard, err := w.client.Where(&cur).Wait(ovsdb.WaitConditionEqual, &timeout, &cur,
+		guard, err := w.client.Where(&cur).Wait(ovsdb.WaitConditionEqual, &immediate, &cur,
 			&cur.Vips, &cur.Protocol, &cur.ExternalIDs)
 		if err != nil {
 			return nil, fmt.Errorf("NLB load balancer guard: %w", err)
@@ -236,21 +353,34 @@ func (w *NLBWriter) guardedOps(wr NLBWrite) ([]ovsdb.Operation, error) {
 			return nil, fmt.Errorf("NLB load balancer update: %w", err)
 		}
 		ops = append(ops, guard...)
-		ops = append(ops, update...)
+		effects = append(effects, update...)
 	} else {
 		effect.UUID = nlbEffectNamedUUID
 		create, err := w.client.Create(&effect)
 		if err != nil {
 			return nil, fmt.Errorf("NLB load balancer insert: %w", err)
 		}
-		attach, err := w.client.Where(router).Mutate(router, model.Mutation{
+		effects = append(effects, create...)
+		attach = append(attach, model.Mutation{
 			Field: &router.LoadBalancer, Mutator: ovsdb.MutateOperationInsert, Value: []string{nlbEffectNamedUUID},
 		})
+	}
+
+	if wr.Topology != nil {
+		guards, created, mutations, err := w.topologyOps(router, *wr.Topology, wr.TenantRouter, wr.TargetSwitch, &immediate)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, guards...)
+		effects = append(effects, created...)
+		attach = append(attach, mutations...)
+	}
+	if len(attach) > 0 {
+		m, err := w.client.Where(router).Mutate(router, attach...)
 		if err != nil {
 			return nil, fmt.Errorf("NLB router attach: %w", err)
 		}
-		ops = append(ops, create...)
-		ops = append(ops, attach...)
+		effects = append(effects, m...)
 	}
 
 	stamped := &NLBRouter{UUID: wr.Router.UUID, ExternalIDs: maps.Clone(wr.Stamp)}
@@ -258,21 +388,146 @@ func (w *NLBWriter) guardedOps(wr NLBWrite) ([]ovsdb.Operation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("NLB router stamp: %w", err)
 	}
+	ops = append(ops, effects...)
 	return append(ops, stamp...), nil
+}
+
+func cloneNLBRouter(r NLBRouter) *NLBRouter {
+	return &NLBRouter{
+		UUID:         r.UUID,
+		Name:         r.Name,
+		LoadBalancer: slices.Clone(r.LoadBalancer),
+		Ports:        slices.Clone(r.Ports),
+		StaticRoutes: slices.Clone(r.StaticRoutes),
+		ExternalIDs:  maps.Clone(r.ExternalIDs),
+	}
+}
+
+// topologyOps compiles the closed topology: a guard on each shared parent, the
+// owned rows linked by named UUIDs, one exact element insert into each parent,
+// and the witness mutations that attach the service router's rows.
+func (w *NLBWriter) topologyOps(witness *NLBRouter, t NLBTopology, tenant *NLBRouter, target *nbdb.LogicalSwitch,
+	immediate *int) (guards, created []ovsdb.Operation, attach []model.Mutation, err error) {
+	ten := cloneNLBRouter(*tenant)
+	g, err := w.client.Where(ten).Wait(ovsdb.WaitConditionEqual, immediate, ten, &ten.Name, &ten.ExternalIDs, &ten.Ports)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("NLB tenant router guard: %w", err)
+	}
+	guards = append(guards, g...)
+	sw := &nbdb.LogicalSwitch{UUID: target.UUID, Name: target.Name, Ports: slices.Clone(target.Ports),
+		ExternalIDs: maps.Clone(target.ExternalIDs)}
+	g, err = w.client.Where(sw).Wait(ovsdb.WaitConditionEqual, immediate, sw, &sw.Name, &sw.ExternalIDs, &sw.Ports)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("NLB target switch guard: %w", err)
+	}
+	guards = append(guards, g...)
+
+	n := 0
+	named := func(kind string) string {
+		n++
+		return fmt.Sprintf("nlb_%s_%d", kind, n)
+	}
+	create := func(m model.Model) error {
+		ops, err := w.client.Create(m)
+		if err != nil {
+			return fmt.Errorf("NLB topology insert: %w", err)
+		}
+		created = append(created, ops...)
+		return nil
+	}
+	routerPort := func(p NLBRouterPort) (string, error) {
+		port := p.Port
+		port.UUID, port.GatewayChassis = named("lrp"), nil
+		if p.Gateway != nil {
+			gc := *p.Gateway
+			gc.UUID = named("gc")
+			if err := create(&gc); err != nil {
+				return "", err
+			}
+			port.GatewayChassis = []string{gc.UUID}
+		}
+		return port.UUID, create(&port)
+	}
+	switchPort := func(p nbdb.LogicalSwitchPort) (string, error) {
+		p.UUID = named("lsp")
+		return p.UUID, create(&p)
+	}
+
+	tenantPort, err := routerPort(t.TenantPort)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var servicePorts []string
+	for _, p := range t.ServicePorts {
+		id, err := routerPort(p)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		servicePorts = append(servicePorts, id)
+	}
+	transit := t.Transit
+	transit.UUID, transit.Ports = named("ls"), nil
+	for _, p := range t.TransitPorts {
+		id, err := switchPort(p)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		transit.Ports = append(transit.Ports, id)
+	}
+	if err := create(&transit); err != nil {
+		return nil, nil, nil, err
+	}
+	targetPort, err := switchPort(t.TargetPort)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var routes []string
+	for _, r := range t.Routes {
+		r.UUID = named("route")
+		if err := create(&r); err != nil {
+			return nil, nil, nil, err
+		}
+		routes = append(routes, r.UUID)
+	}
+
+	m, err := w.client.Where(ten).Mutate(ten, model.Mutation{
+		Field: &ten.Ports, Mutator: ovsdb.MutateOperationInsert, Value: []string{tenantPort}})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("NLB tenant router attach: %w", err)
+	}
+	created = append(created, m...)
+	m, err = w.client.Where(sw).Mutate(sw, model.Mutation{
+		Field: &sw.Ports, Mutator: ovsdb.MutateOperationInsert, Value: []string{targetPort}})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("NLB target switch attach: %w", err)
+	}
+	created = append(created, m...)
+	attach = []model.Mutation{
+		{Field: &witness.Ports, Mutator: ovsdb.MutateOperationInsert, Value: servicePorts},
+		{Field: &witness.StaticRoutes, Mutator: ovsdb.MutateOperationInsert, Value: routes},
+	}
+	return guards, created, attach, nil
 }
 
 // classifyNLBResults maps a transaction reply to a guarded write outcome by
 // the index of the first failed result, never by the operation's type alone.
-func classifyNLBResults(results []ovsdb.OperationResult, ops []ovsdb.Operation, update bool) error {
+func classifyNLBResults(results []ovsdb.OperationResult, ops []ovsdb.Operation, l nlbLayout) error {
+	lb := 0
+	if l.lbGuard {
+		lb = 1
+	}
 	for i, r := range results {
 		if r.Error == "" {
 			continue
 		}
+		wait := r.Error == waitTimedOutError
 		switch {
-		case i == 0 && r.Error == waitTimedOutError:
+		case i == 0 && wait:
 			return ErrNLBStaleAuthority
-		case update && i == 1 && r.Error == waitTimedOutError:
+		case l.lbGuard && i == 1 && wait:
 			return ErrNLBEffectDrift
+		case i > lb && i <= lb+l.parents && wait:
+			return ErrNLBParentChanged
 		case i >= len(ops):
 			return fmt.Errorf("%w: commit: %s: %s", ErrNLBWriteRejected, r.Error, r.Details)
 		default:

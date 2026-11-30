@@ -15,6 +15,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/mulgadc/spinifex/internal/ecrauth"
+	"github.com/mulgadc/spinifex/internal/gwsign"
 	"github.com/mulgadc/spinifex/internal/stsauth"
 )
 
@@ -257,7 +258,7 @@ func (c *credEndpoint) client() (*http.Client, error) {
 	if c.httpClient != nil {
 		return c.httpClient, nil
 	}
-	hc, err := ecrauth.GatewayHTTPClient(c.caPath)
+	hc, err := gwsign.GatewayHTTPClient(c.caPath, ecrauth.GatewayTimeout)
 	if err != nil {
 		return nil, err
 	}

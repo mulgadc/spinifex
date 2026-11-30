@@ -13,7 +13,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +23,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	"github.com/mulgadc/spinifex/internal/gwsign"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
 )
 
@@ -245,32 +245,17 @@ func (c *Client) CompleteWork(ctx context.Context, id string, result []byte) (st
 }
 
 func decodeResult(action string, body []byte, out any) error {
-	want := action + "Result"
-	dec := xml.NewDecoder(bytes.NewReader(body))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return fmt.Errorf("spinifex-sqs %s: response carries no <%s>", action, want)
-		}
-		if start, ok := tok.(xml.StartElement); ok && start.Name.Local == want {
-			if err := dec.DecodeElement(out, &start); err != nil {
-				return fmt.Errorf("spinifex-sqs %s: decode response: %w", action, err)
-			}
-			return nil
-		}
+	if err := gwsign.DecodeQueryResult(body, action, out); err != nil {
+		return fmt.Errorf("spinifex-sqs %s: decode response: %w", action, err)
 	}
+	return nil
 }
 
 // The error body is not echoed: only the parsed code is kept.
 func parseError(action string, status int, body []byte) error {
-	var env struct {
-		Error struct {
-			Code string `xml:"Code"`
-		} `xml:"Error"`
-	}
 	code := fmt.Sprintf("HTTP%d", status)
-	if xml.Unmarshal(body, &env) == nil && env.Error.Code != "" {
-		code = env.Error.Code
+	if parsed, _, ok := gwsign.ParseQueryError(body); ok {
+		code = parsed
 	}
 	return &APIError{Action: action, StatusCode: status, Code: code}
 }

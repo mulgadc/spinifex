@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -84,24 +82,5 @@ func TestGetAuthorizationToken_ServerError(t *testing.T) {
 	srv := gatewayStub(t, "", "", http.StatusInternalServerError)
 	if _, err := GetAuthorizationToken("us-east-1", srv.URL, clientTrusting(srv), "AKIA", "secret", ""); err == nil {
 		t.Fatal("expected error on gateway 500")
-	}
-}
-
-func TestGatewayHTTPClient(t *testing.T) {
-	// Empty CA path: system trust store, no error.
-	if _, err := GatewayHTTPClient(""); err != nil {
-		t.Fatalf("empty CA path: %v", err)
-	}
-	// Missing file: error.
-	if _, err := GatewayHTTPClient(filepath.Join(t.TempDir(), "nope.pem")); err == nil {
-		t.Fatal("expected error for missing CA file")
-	}
-	// Garbage PEM: error.
-	bad := filepath.Join(t.TempDir(), "bad.pem")
-	if err := os.WriteFile(bad, []byte("not a cert"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := GatewayHTTPClient(bad); err == nil {
-		t.Fatal("expected error for CA file with no certificates")
 	}
 }

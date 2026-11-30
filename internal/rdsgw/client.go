@@ -8,21 +8,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
-	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
-	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/internal/gwsign"
 )
 
@@ -63,30 +57,16 @@ func New(baseURL, caPath string, signer *gwsign.Signer, region string, timeout t
 		timeout = defaultTimeout
 	}
 
-	tlsCfg := &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: tlsconfig.Curves,
-	}
-	if caPath != "" {
-		pem, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, fmt.Errorf("rdsgw: read gateway CA %q: %w", caPath, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("rdsgw: gateway CA %q has no usable certificates", caPath)
-		}
-		tlsCfg.RootCAs = pool
+	httpClient, err := gwsign.GatewayHTTPClient(caPath, timeout)
+	if err != nil {
+		return nil, fmt.Errorf("rdsgw: %w", err)
 	}
 
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		signer:  signer,
-		region:  region,
-		httpClient: &http.Client{
-			Timeout:   timeout,
-			Transport: &http.Transport{TLSClientConfig: tlsCfg, MaxIdleConns: 2, IdleConnTimeout: 30 * time.Second},
-		},
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		signer:     signer,
+		region:     region,
+		httpClient: httpClient,
 	}, nil
 }
 
@@ -104,15 +84,6 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("rds %s: %s (%s, HTTP %d)", e.Action, e.Message, e.Code, e.StatusCode)
 	}
 	return fmt.Sprintf("rds %s: %s (HTTP %d)", e.Action, e.Code, e.StatusCode)
-}
-
-// Mirrors the IAM-style error envelope the gateway's query services return.
-type errorResponse struct {
-	XMLName xml.Name `xml:"ErrorResponse"`
-	Error   struct {
-		Code    string `xml:"Code"`
-		Message string `xml:"Message"`
-	} `xml:"Error"`
 }
 
 // Call POSTs action and decodes its <ActionResult> into out, which may be nil.
@@ -152,39 +123,19 @@ func (c *Client) Call(ctx context.Context, action string, params url.Values, out
 	if out == nil {
 		return nil
 	}
-	if err := decodeResult(respBody, action, out); err != nil {
+	if err := gwsign.DecodeQueryResult(respBody, action, out); err != nil {
 		return fmt.Errorf("decode %s response: %w", action, err)
 	}
 	return nil
-}
-
-// Scans for the <ActionResult> element rather than declaring the envelope as a
-// type, since the wrapper names are per-action.
-func decodeResult(body []byte, action string, out any) error {
-	want := action + "Result"
-	dec := xml.NewDecoder(bytes.NewReader(body))
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("response carries no <%s> element", want)
-		}
-		if err != nil {
-			return err
-		}
-		if start, ok := tok.(xml.StartElement); ok && start.Name.Local == want {
-			return dec.DecodeElement(out, &start)
-		}
-	}
 }
 
 // A body that is not the expected envelope still yields an APIError with the
 // status and raw text, so a proxy failing ahead of the gateway is reported.
 func parseAPIError(action string, status int, body []byte) error {
 	apiErr := &APIError{Action: action, StatusCode: status}
-	var envelope errorResponse
-	if err := xml.Unmarshal(body, &envelope); err == nil && envelope.Error.Code != "" {
-		apiErr.Code = envelope.Error.Code
-		apiErr.Message = envelope.Error.Message
+	if code, message, ok := gwsign.ParseQueryError(body); ok {
+		apiErr.Code = code
+		apiErr.Message = message
 		return apiErr
 	}
 	apiErr.Code = fmt.Sprintf("HTTP%d", status)

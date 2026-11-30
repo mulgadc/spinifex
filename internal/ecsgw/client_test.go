@@ -27,7 +27,6 @@ func newTestClient(t *testing.T, srv *httptest.Server) *Client {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	c.httpClient = srv.Client()
 	return c
 }
 

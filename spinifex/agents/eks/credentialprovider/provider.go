@@ -22,6 +22,7 @@ import (
 
 	"github.com/mulgadc/spinifex/internal/ecrauth"
 	"github.com/mulgadc/spinifex/internal/guestenv"
+	"github.com/mulgadc/spinifex/internal/gwsign"
 	"github.com/mulgadc/spinifex/internal/imdscreds"
 )
 
@@ -72,7 +73,7 @@ type config struct {
 func Main(in io.Reader, out io.Writer) int {
 	cfg := loadConfig(defaultEnvFile)
 
-	httpClient, err := ecrauth.GatewayHTTPClient(cfg.GatewayCA)
+	httpClient, err := gwsign.GatewayHTTPClient(cfg.GatewayCA, ecrauth.GatewayTimeout)
 	if err != nil {
 		slog.Error("ecr-credential-provider: build gateway client", "err", err)
 		emitEmpty(out)

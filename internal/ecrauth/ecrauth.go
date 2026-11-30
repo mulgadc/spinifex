@@ -6,12 +6,9 @@
 package ecrauth
 
 import (
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -19,12 +16,14 @@ import (
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/ecr"
-	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 )
 
 // defaultRegion is used when the caller supplies no region; SigV4 still needs a
 // scope and the gateway does not enforce a specific value.
 const defaultRegion = "us-east-1"
+
+// GatewayTimeout bounds one GetAuthorizationToken call to the gateway.
+const GatewayTimeout = 15 * time.Second
 
 // Token is the decoded result of GetAuthorizationToken: Basic-auth parts plus
 // the registry proxy host and token expiry.
@@ -80,30 +79,6 @@ func GetAuthorizationToken(region, gatewayURL string, httpClient *http.Client, a
 		tok.ExpiresAt = aws.TimeValue(data.ExpiresAt)
 	}
 	return tok, nil
-}
-
-// GatewayHTTPClient builds an HTTP client trusting the gateway CA at caPath.
-// When caPath is empty it relies on the system trust store.
-func GatewayHTTPClient(caPath string) (*http.Client, error) {
-	tlsCfg := &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: tlsconfig.Curves,
-	}
-	if caPath != "" {
-		pem, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, fmt.Errorf("read gateway CA %q: %w", caPath, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("gateway CA %q has no usable certificates", caPath)
-		}
-		tlsCfg.RootCAs = pool
-	}
-	return &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg, MaxIdleConns: 2, IdleConnTimeout: 30 * time.Second},
-	}, nil
 }
 
 // HostFromImage returns the host[:port] portion of an image ref or URL. It strips

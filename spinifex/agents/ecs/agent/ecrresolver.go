@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/mulgadc/spinifex/internal/ecrauth"
+	"github.com/mulgadc/spinifex/internal/gwsign"
 	"github.com/mulgadc/spinifex/spinifex/agents/ecs/runtime"
 )
 
@@ -53,7 +54,7 @@ func (e *ecrResolver) client() (*http.Client, error) {
 	if e.httpClient != nil {
 		return e.httpClient, nil
 	}
-	c, err := ecrauth.GatewayHTTPClient(e.caPath)
+	c, err := gwsign.GatewayHTTPClient(e.caPath, ecrauth.GatewayTimeout)
 	if err != nil {
 		return nil, err
 	}

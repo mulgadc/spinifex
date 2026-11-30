@@ -219,12 +219,47 @@ type Listing struct {
 	Unknown    int
 }
 
-// List reads every record. A failed key listing is an error.
-func (s *Store) List(ctx context.Context) (Listing, error) {
-	keys, err := kvstore.Keys(ctx, s.kv)
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return Listing{Unreadable: map[string]int{}}, nil
+// ErrIncompleteScan is a key scan that ended before the server marked the
+// end of the bucket's keys. Its keys are never treated as the whole bucket.
+var ErrIncompleteScan = errors.New("migration key scan ended before the end of the bucket")
+
+// keyListTimeout bounds one key scan.
+const keyListTimeout = 5 * time.Second
+
+// listKeys returns every key of kv. Only the server's end marker proves the
+// list complete: a watch that closes first is an error, never a shorter list.
+func listKeys(ctx context.Context, kv jetstream.KeyValue) ([]string, error) {
+	listCtx, cancel := context.WithTimeout(ctx, keyListTimeout)
+	defer cancel()
+	w, err := kv.WatchAll(listCtx, jetstream.IgnoreDeletes(), jetstream.MetaOnly())
+	if err != nil {
+		return nil, err
 	}
+	defer func() { _ = w.Stop() }()
+	seen := map[string]bool{}
+	var keys []string
+	for {
+		select {
+		case e, open := <-w.Updates():
+			if !open {
+				return nil, ErrIncompleteScan
+			}
+			if e == nil {
+				return keys, nil
+			}
+			if !seen[e.Key()] {
+				seen[e.Key()] = true
+				keys = append(keys, e.Key())
+			}
+		case <-listCtx.Done():
+			return nil, listCtx.Err()
+		}
+	}
+}
+
+// List reads every record. A failed or incomplete key scan is an error.
+func (s *Store) List(ctx context.Context) (Listing, error) {
+	keys, err := listKeys(ctx, s.kv)
 	if err != nil {
 		return Listing{}, fmt.Errorf("list migration records: %w", err)
 	}

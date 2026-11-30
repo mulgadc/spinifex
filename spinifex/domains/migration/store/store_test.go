@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -192,4 +193,47 @@ func TestAccountIDs_ListsOnlyMigrationBuckets(t *testing.T) {
 	got, err = AccountIDs(t.Context(), js)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"444455556666"}, got)
+}
+
+// interruptedKV is a bucket whose key watch closes before the end marker, as
+// when its subscription is lost part way.
+type interruptedKV struct{ jetstream.KeyValue }
+
+type closedWatcher struct{ ch chan jetstream.KeyValueEntry }
+
+func (w closedWatcher) Updates() <-chan jetstream.KeyValueEntry { return w.ch }
+func (closedWatcher) Stop() error                              { return nil }
+
+func (interruptedKV) WatchAll(context.Context, ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	ch := make(chan jetstream.KeyValueEntry)
+	close(ch)
+	return closedWatcher{ch: ch}, nil
+}
+
+func TestList_InterruptedKeyScanIsAnErrorNotAnEmptyBucket(t *testing.T) {
+	s := newStore(t)
+	_, err := s.Create(t.Context(), Record{Kind: "connection", ID: "c-1", AccountID: acct})
+	require.NoError(t, err)
+
+	cut := &Store{accountID: acct, kv: interruptedKV{s.kv}}
+	_, err = cut.List(t.Context())
+	require.ErrorIs(t, err, ErrIncompleteScan)
+
+	l, err := s.List(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, l.Entries, 1)
+}
+
+func TestList_EmptyBucketIsCompleteAndEmpty(t *testing.T) {
+	s := newStore(t)
+	l, err := s.List(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, l.Entries)
+
+	_, err = s.Create(t.Context(), Record{Kind: "connection", ID: "c-1", AccountID: acct})
+	require.NoError(t, err)
+	require.NoError(t, s.kv.Delete(t.Context(), Key("connection", "c-1")))
+	l, err = s.List(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, l.Entries, "a deleted key is not listed")
 }

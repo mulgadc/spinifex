@@ -460,3 +460,54 @@ func TestRun_SweepsOncePerTickAndStopsWithItsContext(t *testing.T) {
 	assert.GreaterOrEqual(t, n.sess.sweeps, 1)
 	assert.LessOrEqual(t, n.sess.sweeps, 2)
 }
+
+// cutJS hands out the account bucket with a key watch that closes before the
+// end marker; every other bucket is the real one.
+type cutJS struct{ jetstream.JetStream }
+
+type cutKV struct{ jetstream.KeyValue }
+
+type closedWatcher struct{ ch chan jetstream.KeyValueEntry }
+
+func (w closedWatcher) Updates() <-chan jetstream.KeyValueEntry { return w.ch }
+func (closedWatcher) Stop() error                              { return nil }
+
+func (cutKV) WatchAll(context.Context, ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	ch := make(chan jetstream.KeyValueEntry)
+	close(ch)
+	return closedWatcher{ch: ch}, nil
+}
+
+func (j cutJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	kv, err := j.JetStream.KeyValue(ctx, bucket)
+	if err != nil || bucket != store.BucketName(acct) {
+		return kv, err
+	}
+	return cutKV{kv}, nil
+}
+
+// Verifies: ADR-0003:S7. A key scan that ends early never counts as an empty
+// bucket: the sweep deletes no record, no object and not the bucket, and the
+// account is not clean.
+func TestS7_InterruptedKeyScanDeletesNothing(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	s := seed(t, js, store.Record{Kind: "copy-task", ID: "ct-1"})
+	claimed(t, s, "copy-task", "ct-1", "n2")
+	require.NoError(t, admission.NewSeals(js).Seal(t.Context(), terminating{acct: true}, acct, t0))
+
+	objs := &objects{}
+	exec, err := executor.New(cutJS{js}, "n1", objs, nil)
+	require.NoError(t, err)
+	require.Error(t, exec.Sweep(t.Context(), t0))
+	assert.Zero(t, objs.callCount(), "no prefix is deleted")
+	assert.False(t, bucketGone(t, js))
+	e, err := s.Get(t.Context(), "copy-task", "ct-1")
+	require.NoError(t, err, "the owned record survives")
+	assert.False(t, e.Record.DeleteRequested)
+
+	p, err := New(cutJS{js}, terminating{acct: true}, nil, func() time.Time { return t0 })
+	require.NoError(t, err)
+	reply, err := p.Inventory(t.Context(), &accountlifecyclev1.InventoryRequest{AccountID: acct}, "")
+	require.NoError(t, err)
+	assert.False(t, allClean(reply.Classes))
+}

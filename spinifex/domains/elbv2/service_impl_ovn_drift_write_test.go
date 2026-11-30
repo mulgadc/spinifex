@@ -32,20 +32,53 @@ import (
 // ordinary network stages stay on the in-memory mock either way.
 const nlbLabEnv = "SPINIFEX_OVN_NLB_NB"
 
+// SPINIFEX_OVN_NLB_GATEWAY names the gateway chassis of the closed topology
+// when the lab server has real chassis; the default binds to no chassis.
+const nlbGatewayEnv = "SPINIFEX_OVN_NLB_GATEWAY"
+
 // fixtureBackends is the fixed address of each fixture instance.
 var fixtureBackends = map[string]string{
 	targetID(1): "10.81.1.21", targetID(2): "10.81.1.22", targetID(3): "10.81.1.23",
 }
 
+// splitBackends is the fixed address of each fixture instance in the distinct
+// backend subnet.
+var splitBackends = map[string]string{
+	targetID(1): "10.81.2.21", targetID(2): "10.81.2.22", targetID(3): "10.81.2.23",
+}
+
+// fixturePlan is where the fixture's targets live: the mapped subnet, or a
+// distinct subnet of the same VPC when the harness names a backend subnet.
+// gateway is the tenant router's address on it, and leg the service router's.
+type fixturePlan struct {
+	subnet       string
+	gateway, leg netip.Prefix
+	backends     map[string]string
+}
+
+func (h *ovnCreateHarness) plan() fixturePlan {
+	if h.backendSubnet == "" || h.backendSubnet == h.subnetID {
+		return fixturePlan{subnet: h.subnetID, gateway: netip.MustParsePrefix("10.81.1.1/24"),
+			leg: netip.MustParsePrefix("10.81.1.250/24"), backends: fixtureBackends}
+	}
+	return fixturePlan{subnet: h.backendSubnet, gateway: netip.MustParsePrefix("10.81.2.1/24"),
+		leg: netip.MustParsePrefix("10.81.2.250/24"), backends: splitBackends}
+}
+
 // fixtureTopology is the closed-topology input of the fixture: its VPC prefix, the
 // targets' subnet, a fixed transit /30 and one gateway chassis.
 func fixtureTopology(h *ovnCreateHarness) reconcile.NLBTopologyInput {
+	gateway := os.Getenv(nlbGatewayEnv)
+	if gateway == "" {
+		gateway = "nlbfx-gateway-1"
+	}
+	p := h.plan()
 	return reconcile.NLBTopologyInput{
-		TargetSubnetID: h.subnetID,
+		TargetSubnetID: p.subnet,
 		TransitTenant:  netip.MustParsePrefix("169.254.250.1/30"),
 		TransitService: netip.MustParsePrefix("169.254.250.2/30"),
-		TargetLeg:      netip.MustParsePrefix("10.81.1.250/24"),
-		GatewayChassis: "nlbfx-gateway-1",
+		TargetLeg:      p.leg,
+		GatewayChassis: gateway,
 		ReturnPrefixes: []netip.Prefix{netip.MustParsePrefix("10.81.0.0/16")},
 	}
 }
@@ -197,9 +230,10 @@ func (l *nlbLab) create(m model.Model) []ovsdb.Operation {
 }
 
 // seed pre-establishes the empty service router of c on the current sync
-// stream, the tenant router with its tagged subnet port and an unrelated route, the
-// mapped subnet's switch with its router port and an instance port, and an
-// unrelated control router with its own load balancer.
+// stream, the tenant router with its tagged subnet ports and an unrelated
+// route, the mapped subnet's switch with its proxy ARP router port and an
+// instance port, the backend subnet's switch and router port when the plan
+// names a distinct one, and an unrelated control router with its own load balancer.
 func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 	t := l.h.t
 	t.Helper()
@@ -220,21 +254,32 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 		ExternalIDs: map[string]string{"owner": l.control}})...)
 
 	l.topo = fixtureTopology(l.h)
-	subnet := l.topo.TargetSubnetID
-	require.Equal(t, c.SubnetID, subnet, "the fixture targets share the mapped subnet")
-	l.tenant, l.target, l.mapped = topology.VPCRouter(c.VpcID), topology.SubnetSwitch(subnet), topology.SubnetSwitchRouterPort(subnet)
-	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetRouterPort(subnet),
-		MAC: "0a:00:00:00:51:01", Networks: []string{"10.81.1.1/24"},
-		ExternalIDs: map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID}})...)
-	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254"})...)
-	ops = append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: []string{"ten_port"}, StaticRoutes: []string{"ten_route"},
-		ExternalIDs: map[string]string{"spinifex:vpc_id": c.VpcID}})...)
+	mapped, subnet := c.SubnetID, l.topo.TargetSubnetID
+	l.tenant, l.target, l.mapped = topology.VPCRouter(c.VpcID), topology.SubnetSwitch(subnet), topology.SubnetSwitchRouterPort(mapped)
+	subnetIDs := func(subnet string) map[string]string {
+		return map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID}
+	}
+	tenantPorts := []string{"ten_port"}
+	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetRouterPort(mapped),
+		MAC: "0a:00:00:00:51:01", Networks: []string{"10.81.1.1/24"}, ExternalIDs: subnetIDs(mapped)})...)
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "mapped_port", Name: l.mapped, Type: "router", Addresses: []string{"router"},
-		Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet), "arp_proxy": "10.81.1.77"}})...)
-	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "tgt_port", Name: "nlbfx-port-" + subnet,
+		Options: map[string]string{"router-port": topology.SubnetRouterPort(mapped), "arp_proxy": "10.81.1.77"}})...)
+	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "tgt_port", Name: "nlbfx-port-" + mapped,
 		Addresses: []string{"0a:00:00:00:51:15 10.81.1.21"}})...)
-	l.must(append(ops, l.create(&ovn.NLBSwitch{UUID: "tgt", Name: l.target, Ports: []string{"mapped_port", "tgt_port"},
-		ExternalIDs: map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID}})...)...)
+	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "mapped_sw", Name: topology.SubnetSwitch(mapped), Ports: []string{"mapped_port", "tgt_port"},
+		ExternalIDs: subnetIDs(mapped)})...)
+	if subnet != mapped {
+		p := l.h.plan()
+		tenantPorts = append(tenantPorts, "backend_port")
+		ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "backend_port", Name: topology.SubnetRouterPort(subnet),
+			MAC: "0a:00:00:00:52:01", Networks: []string{p.gateway.String()}, ExternalIDs: subnetIDs(subnet)})...)
+		ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "backend_lsp", Name: topology.SubnetSwitchRouterPort(subnet), Type: "router",
+			Addresses: []string{"router"}, Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet)}})...)
+		ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "backend_sw", Name: l.target, Ports: []string{"backend_lsp"}, ExternalIDs: subnetIDs(subnet)})...)
+	}
+	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254"})...)
+	l.must(append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: tenantPorts, StaticRoutes: []string{"ten_route"},
+		ExternalIDs: map[string]string{"spinifex:vpc_id": c.VpcID}})...)...)
 }
 
 func (l *nlbLab) connect() *ovn.NLBWriter {
@@ -389,7 +434,7 @@ func (h *ovnCreateHarness) writerLoop(src reconcile.NLBSource, rx reconcile.NLBR
 
 // policyLoop is writerLoop with the guarded writer's policy input set.
 func (h *ovnCreateHarness) policyLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver, policy *reconcile.NLBPolicyInput) (*resultWriter, stageLoop) {
-	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: fixtureBackends, Topology: fixtureTopology(h), Policy: policy},
+	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: h.plan().backends, Topology: fixtureTopology(h), Policy: policy},
 		results: make(chan writeResult, 8)}
 	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(h.js), reconcile.KeyVPCDReconcile, "vpcd-a")
 	h.warmSync()

@@ -80,7 +80,7 @@ func instanceNIC(eni, vpc, subnet string, index int64) *ec2.InstanceNetworkInter
 }
 
 // running records a running instance of the test account with its primary
-// interface in the fixture VPC, and returns its ID.
+// interface in the fixture VPC, in the plan's subnet, and returns its ID.
 func (h *ovnCreateHarness) running(n int) string {
 	id := targetID(n)
 	eni := fmt.Sprintf("eni-%017x", n)
@@ -88,7 +88,7 @@ func (h *ovnCreateHarness) running(n int) string {
 	h.instance.vms[id] = &vm.VM{
 		ID: id, AccountID: testAccountID, Status: vm.StateRunning, ENIId: eni,
 		Instance: &ec2.Instance{InstanceId: aws.String(id), NetworkInterfaces: []*ec2.InstanceNetworkInterface{
-			instanceNIC(eni, h.vpcID, h.subnetID, 0),
+			instanceNIC(eni, h.vpcID, h.plan().subnet, 0),
 		}},
 	}
 	h.instance.mu.Unlock()

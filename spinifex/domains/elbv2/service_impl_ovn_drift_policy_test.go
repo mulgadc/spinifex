@@ -21,8 +21,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// policyIP is the address of the one target that the policy cases use, in
+// the plan's backend subnet.
+func (l *nlbLab) policyIP() string { return l.h.plan().backends[targetID(1)] }
+
 // policyBackend is the one target tuple that the policy cases use.
-const policyBackend = "10.81.1.21:8080"
+func (l *nlbLab) policyBackend() string { return l.policyIP() + ":8080" }
 
 // policyLab is the target ENI's port and its security group's port group,
 // which already holds an ordinary default-deny ACL.
@@ -48,8 +52,9 @@ func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
 
 	ops := l.create(&ovn.NLBACL{UUID: "base", Direction: "to-lport", Priority: 900, Match: "outport == @" + pl.pg, Action: "drop",
 		ExternalIDs: map[string]string{"owner": l.control}})
+	addr := "0a:00:00:00:51:21 " + l.policyIP()
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "eni", Name: topology.Port(pl.eni),
-		Addresses: []string{"0a:00:00:00:51:21 10.81.1.21"}, PortSecurity: []string{"0a:00:00:00:51:21 10.81.1.21"},
+		Addresses: []string{addr}, PortSecurity: []string{addr},
 		ExternalIDs: map[string]string{"spinifex:eni_id": pl.eni, "spinifex:subnet_id": l.topo.TargetSubnetID, "spinifex:vpc_id": c.VpcID}})...)
 	ops = append(ops, l.create(&nbdb.PortGroup{UUID: "pg", Name: pl.pg, Ports: []string{"eni"}, ACLs: []string{"base"}})...)
 	sw := &ovn.NLBSwitch{UUID: targetUUID}
@@ -72,7 +77,7 @@ func (l *nlbLab) policyInput(c *reconcile.NLBCandidate, pl policyLab) *reconcile
 		NLBGroup:       c.SecurityGroups[0],
 		TargetGroup:    pl.group,
 		TargetENI:      pl.eni,
-		Outbound:       netip.MustParsePrefix("10.81.1.21/32"),
+		Outbound:       netip.MustParsePrefix(l.policyIP() + "/32"),
 		OutboundPort:   8080,
 		Label:          1,
 	}
@@ -141,7 +146,7 @@ func (l *nlbLab) requirePolicy(r *ovn.NLBWriter, s labState, c *reconcile.NLBCan
 		"drop":  {Direction: "from-lport", Priority: 1000, Match: tenant, Action: "drop", ExternalIDs: tags},
 		"allow": {Direction: "from-lport", Priority: 1100, Action: "allow", ExternalIDs: tags, Match: tenant + " && ip4.src == 10.81.0.0/16 && tcp && tcp.dst == 80"},
 		"allow-related": {Direction: "to-lport", Priority: 1000, Action: "allow-related", Label: 1, ExternalIDs: tags,
-			Match: fmt.Sprintf(`outport == @%s && inport == "lsp-%s-tgt" && ip4.dst == 10.81.1.21 && tcp && tcp.dst == 8080`, pl.pg, l.scope)},
+			Match: fmt.Sprintf(`outport == @%s && inport == "lsp-%s-tgt" && ip4.dst == %s && tcp && tcp.dst == 8080`, pl.pg, l.scope, l.policyIP())},
 	}
 	got := map[string]ovn.NLBACL{}
 	for _, a := range g.ACLs {
@@ -188,7 +193,7 @@ func TestOVNFixtureDriftPolicy_FirstPassInstallsThePolicy(t *testing.T) {
 	first := w.await(t, intentDeadline, "the first elected pass")
 	require.NoError(t, first.err)
 	assert.Equal(t, 1, rx.applied(), "one transaction realizes the topology and the policy")
-	written := lab.requireWritten(rx.NLBWriter, c, first.grant, policyBackend)
+	written := lab.requireWritten(rx.NLBWriter, c, first.grant, lab.policyBackend())
 	lab.requirePolicy(rx.NLBWriter, written, c, pl)
 	assert.Equal(t, []string{written.Graph.Policies[0].UUID}, written.Tenant[0].Policies, "the tenant router gains only the return policy")
 	assert.Equal(t, []string{written.Graph.QoS[0].UUID}, written.Target[0].QoSRules, "the target switch gains only the reply mark")
@@ -218,7 +223,7 @@ func TestOVNFixtureDriftPolicy_AdoptsTheClosedTopology(t *testing.T) {
 	res0 := w0.await(t, intentDeadline, "the pass without the policy")
 	require.NoError(t, res0.err)
 	a0.stop()
-	closed := lab.requireWritten(plain.NLBWriter, c, res0.grant, policyBackend)
+	closed := lab.requireWritten(plain.NLBWriter, c, res0.grant, lab.policyBackend())
 	require.True(t, closed.Graph.PolicyEmpty())
 	require.Empty(t, closed.Graph.Switches[0].ACLs)
 
@@ -228,7 +233,7 @@ func TestOVNFixtureDriftPolicy_AdoptsTheClosedTopology(t *testing.T) {
 	res := w.await(t, nextPassDeadline, "the pass with the policy")
 	require.NoError(t, res.err)
 	assert.Equal(t, 1, rx.applied())
-	got := lab.requireWritten(rx.NLBWriter, c, res.grant, policyBackend)
+	got := lab.requireWritten(rx.NLBWriter, c, res.grant, lab.policyBackend())
 	lab.requirePolicy(rx.NLBWriter, got, c, pl)
 	assert.Equal(t, closed.Graph.SwitchPorts, got.Graph.SwitchPorts, "the topology rows are adopted")
 	assert.Equal(t, closed.Graph.RouterPorts, got.Graph.RouterPorts)
@@ -376,7 +381,7 @@ func TestOVNFixtureDriftPolicy_SharedPolicyChangeAbortsTheWrite(t *testing.T) {
 			retry := wA.await(t, nextPassDeadline, "A's retry after the incomplete pass")
 			require.NoError(t, retry.err)
 			assert.Equal(t, 2, rxA.applied())
-			written := lab.requireWritten(rxA.NLBWriter, c, retry.grant, policyBackend)
+			written := lab.requireWritten(rxA.NLBWriter, c, retry.grant, lab.policyBackend())
 			lab.requirePolicy(rxA.NLBWriter, written, c, pl)
 			assert.Subset(t, lab.group(rxA.NLBWriter, pl).ACLs, editedGroup.ACLs, "the group keeps its rules")
 			assert.Subset(t, written.Target[0].QoSRules, edited.Target[0].QoSRules, "the target switch keeps its reply marks")
@@ -431,4 +436,77 @@ func TestOVNFixtureDriftPolicy_RefusesAStalePolicy(t *testing.T) {
 			a.stop()
 		})
 	}
+}
+
+// A load balancer whose VIP is in one subnet reaches targets in another
+// subnet of the same VPC: the policy selects the backend subnet's switch,
+// ENI and router port, and the mapped subnet's rows stay as seeded.
+func TestOVNFixtureDriftPolicy_DistinctBackendSubnet(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	h.backendSubnet = h.subnet2ID
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	require.Equal(t, h.subnetID, c.SubnetID, "the VIP is from the mapped subnet")
+	require.True(t, netip.MustParsePrefix("10.81.1.0/24").Contains(netip.MustParseAddr(c.VIP)), "VIP %s", c.VIP)
+	require.Equal(t, h.subnet2ID, lab.topo.TargetSubnetID, "the targets are in the backend subnet")
+	require.NotEqual(t, lab.mapped, topology.SubnetSwitchRouterPort(lab.topo.TargetSubnetID))
+	in := lab.policyInput(c, pl)
+	t.Logf("fixture inputs: vpc=%s mapped_subnet=%s (10.81.1.0/24) backend_subnet=%s (10.81.2.0/24) vip=%s backend=%s target_eni=%s target_group=%s nlb_group=%s label=%d",
+		c.VpcID, c.SubnetID, lab.topo.TargetSubnetID, c.VIP, lab.policyBackend(), in.TargetENI, in.TargetGroup, in.NLBGroup, in.Label)
+	t.Logf("fixture topology: transit_tenant=%s transit_service=%s target_leg=%s gateway_chassis=%s return_prefixes=%v",
+		lab.topo.TransitTenant, lab.topo.TransitService, lab.topo.TargetLeg, lab.topo.GatewayChassis, lab.topo.ReturnPrefixes)
+
+	mappedBefore := lab.rawRows("Logical_Switch", "name", topology.SubnetSwitch(c.SubnetID))
+	mappedPortsBefore := lab.rawRows("Logical_Switch_Port", "name", lab.mapped)
+	require.Len(t, mappedBefore, 1)
+	rx := lab.receiver()
+	w, a := h.policyLoop(src, rx, in)
+	a.trigger <- struct{}{}
+	first := w.await(t, intentDeadline, "the first elected pass")
+	require.NoError(t, first.err)
+	assert.Equal(t, 1, rx.applied(), "one transaction realizes the topology and the policy")
+	written := lab.requireWritten(rx.NLBWriter, c, first.grant, lab.policyBackend())
+	lab.requirePolicy(rx.NLBWriter, written, c, pl)
+
+	assert.Equal(t, topology.SubnetSwitch(h.subnet2ID), written.Target[0].Name, "the backend subnet's switch holds the target leg and the mark")
+	eni := lab.rawRows("Logical_Switch_Port", "name", topology.Port(pl.eni))
+	require.Len(t, eni, 1)
+	assert.Equal(t, h.subnet2ID, eni[0]["external_ids"].(ovsdb.OvsMap).GoMap["spinifex:subnet_id"])
+	assert.Equal(t, fmt.Sprintf(`inport == "rtr-%s" && pkt.mark == 1`, h.subnet2ID), written.Graph.Policies[0].Match)
+	backendLSP := lab.rawRows("Logical_Switch_Port", "name", topology.SubnetSwitchRouterPort(h.subnet2ID))
+	require.Len(t, backendLSP, 1)
+	assert.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"router-port": "rtr-" + h.subnet2ID}}, backendLSP[0]["options"], "no proxy ARP entry on the backend subnet")
+	mappedAfter := lab.rawRows("Logical_Switch", "name", topology.SubnetSwitch(c.SubnetID))
+	require.Len(t, mappedAfter, 1)
+	assert.Equal(t, mappedBefore[0]["ports"], mappedAfter[0]["ports"], "the mapped subnet's switch gains no port")
+	assert.Equal(t, mappedBefore[0]["acls"], mappedAfter[0]["acls"])
+	assert.Equal(t, mappedBefore[0]["qos_rules"], mappedAfter[0]["qos_rules"])
+	assert.Equal(t, mappedPortsBefore, lab.rawRows("Logical_Switch_Port", "name", lab.mapped), "the mapped router port is unchanged")
+
+	for _, x := range written.Graph.ACLs {
+		t.Logf("installed ACL: direction=%s priority=%d action=%s label=%d match=%s", x.Direction, x.Priority, x.Action, x.Label, x.Match)
+	}
+	for _, x := range written.Graph.QoS {
+		t.Logf("installed QoS on %s: direction=%s priority=%d action=%v match=%s", written.Target[0].Name, x.Direction, x.Priority, x.Action, x.Match)
+	}
+	for _, x := range written.Graph.Policies {
+		t.Logf("installed tenant policy on %s: priority=%d action=%s nexthops=%v match=%s", lab.tenant, x.Priority, x.Action, x.Nexthops, x.Match)
+	}
+	for _, x := range written.Graph.RouterPorts {
+		t.Logf("installed router port: name=%s networks=%v gateway_chassis=%d", x.Name, x.Networks, len(x.GatewayChassis))
+	}
+	for _, x := range written.Graph.StaticRoutes {
+		t.Logf("installed service route: prefix=%s nexthop=%s", x.IPPrefix, x.Nexthop)
+	}
+	t.Logf("installed LB vips: %v", written.LBs[0].Vips)
+
+	a.trigger <- struct{}{}
+	again := w.await(t, nextPassDeadline, "the converged pass")
+	require.NoError(t, again.err)
+	assert.Equal(t, 1, rx.applied(), "the converged pass submits nothing")
+	assert.Equal(t, written, lab.state(rx.NLBWriter))
+	a.stop()
 }

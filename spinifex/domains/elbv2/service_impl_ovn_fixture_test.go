@@ -238,6 +238,8 @@ type ovnCreateHarness struct {
 	groups                         []string
 	foreignVPCGroup                string
 	otherSubnet, otherGroup        string
+	// backendSubnet, when set, holds the instances that running records.
+	backendSubnet string
 }
 
 func newOVNCreateHarness(t *testing.T) *ovnCreateHarness {

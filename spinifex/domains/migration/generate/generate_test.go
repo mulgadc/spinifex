@@ -1,0 +1,104 @@
+package generate_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover/discovertest"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func opts() generate.Options {
+	ep := "https://192.168.0.15:9999"
+	return generate.Options{MigrationID: "mig-1", AccountID: "000000000002", Region: "ap-southeast-2",
+		Endpoints:       generate.Endpoints{EC2: ep, ELBv2: ep, IAM: ep, STS: ep, S3: "https://192.168.0.15:8443"},
+		GuestS3Endpoint: "https://192.168.0.15:8443", CAPEM: []byte("-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n"),
+		CidrMap:         map[string]string{"203.0.113.7/32": "192.168.1.33/32"}, AZMap: map[string]string{"ap-southeast-2a": "ap-southeast-2a"}}
+}
+
+func shop(t *testing.T) (*discover.Map, *generate.Project) {
+	t.Helper()
+	m := discovertest.Shop()
+	discover.Assess(m, discover.Destination{AccountID: "000000000002", AvailabilityZones: []string{"ap-southeast-2a"}})
+	p, err := generate.Generate(m, opts())
+	require.NoError(t, err)
+	return m, p
+}
+
+func TestGenerateShop(t *testing.T) {
+	_, p := shop(t)
+	main := string(p.Files["main.tf"])
+
+	assert.Contains(t, main, `ec2   = "https://192.168.0.15:9999"`)
+	assert.Contains(t, main, `ami                    = var.copy_results.root_ami["aws_instance.shop_web_1"]`)
+	assert.Contains(t, main, "import {\n  to = aws_ebs_volume.shop_db_data\n  id = var.copy_results.volumes[\"aws_ebs_volume.shop_db_data\"]\n}")
+	assert.Contains(t, main, "import {\n  to = aws_s3_bucket.shop_assets\n  id = \"shop-assets\"\n}")
+	assert.Contains(t, main, `cidr_ipv4         = "192.168.1.33/32"`, "mapped admin CIDR")
+	assert.Contains(t, main, `"arn:aws:s3:::shop-assets/*"`)
+	assert.Contains(t, main, `description = "web $${tier}"`, "interpolation in a value is escaped")
+	assert.Contains(t, main, "enable_cross_zone_load_balancing = true")
+	assert.Contains(t, main, "deregistration_delay = 30")
+	assert.Contains(t, main, `resource "aws_lb_target_group_attachment" "shop_web_tg_shop_web_1"`)
+
+	for _, gone := range []string{`"default"`, "aws_s3_bucket_public_access_block", "aws_s3_bucket_server_side_encryption_configuration",
+		"aws_s3_bucket_ownership_controls", "rtb-main", ":111122223333:"} {
+		assert.NotContains(t, main, gone)
+	}
+	assert.Equal(t, 2, strings.Count(main, `resource "aws_route_table" `), "main table with only the local route is skipped")
+}
+
+func TestGenerateCopyPlan(t *testing.T) {
+	_, p := shop(t)
+	byAddr := map[string]generate.CopyItem{}
+	for _, c := range p.CopyPlan {
+		byAddr[c.Address] = c
+	}
+	require.Len(t, p.CopyPlan, 5)
+	assert.True(t, byAddr["aws_instance.shop_db"].Root)
+	assert.Equal(t, "vol-dbroot", byAddr["aws_instance.shop_db"].SourceVolumeID)
+	assert.Equal(t, "vol-dbdata", byAddr["aws_ebs_volume.shop_db_data"].SourceVolumeID)
+	assert.Equal(t, "/dev/sdf", byAddr["aws_ebs_volume.shop_db_data"].Device)
+	assert.Equal(t, "shop-assets", byAddr["aws_s3_bucket.shop_assets"].SourceBucket)
+}
+
+func TestGenerateUserDataPointsAppAtSpinifex(t *testing.T) {
+	_, p := shop(t)
+	web := string(p.Files["user-data/shop_web_1.sh"])
+	assert.Contains(t, web, `p = "/etc/shop/shop.json"`)
+	assert.Contains(t, web, `s3_endpoint`)
+	assert.Contains(t, web, `https://192.168.0.15:8443`)
+	assert.Contains(t, web, "/etc/spinifex-migration/ca.pem")
+	assert.NotContains(t, web, "db_host", "private IPs are kept, so the db host is not rewritten")
+	assert.Contains(t, web, "systemctl restart shop.service")
+
+	db := string(p.Files["user-data/shop_db.sh"])
+	assert.NotContains(t, db, "python3", "no config file to update")
+	assert.Contains(t, db, "systemctl start --no-block spinifex-migration-settle.service", "waits for the data volume")
+}
+
+func TestGenerateRefusesBlocked(t *testing.T) {
+	m := discovertest.Shop()
+	m.ByID()["arn:aws:s3:::shop-assets"].Bucket.HasPolicy = true
+	discover.Assess(m, discover.Destination{AvailabilityZones: []string{"ap-southeast-2a"}})
+	_, err := generate.Generate(m, opts())
+	require.ErrorIs(t, err, generate.ErrBlocked)
+	assert.Contains(t, err.Error(), "bucket policy")
+}
+
+func TestGenerateUnresolvedReference(t *testing.T) {
+	m := discovertest.Shop()
+	m.ByID()["i-web1"].Instance.SubnetID = "subnet-gone"
+	discover.Assess(m, discover.Destination{AvailabilityZones: []string{"ap-southeast-2a"}})
+	_, err := generate.Generate(m, opts())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "subnet-gone")
+}
+
+func TestCopyResultsFile(t *testing.T) {
+	out := string(generate.CopyResultsFile(generate.CopyResults{RootAMI: map[string]string{"aws_instance.a": "ami-1"}}))
+	assert.Contains(t, out, `"aws_instance.a": "ami-1"`)
+	assert.Contains(t, out, `"volumes": {}`)
+}

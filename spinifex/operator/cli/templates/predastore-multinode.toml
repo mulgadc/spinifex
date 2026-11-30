@@ -78,8 +78,20 @@ account_id = "000000000000"
 access_key_id = "{{.AccessKey}}"
 secret_access_key = "{{.SecretKey}}"
 account_id = "000000000000"
-# No policy list: the system key must reach every account's buckets, and an
-# entry without a policy is the documented unrestricted form.
+# The system key is delegated exactly two scopes: the system account's own
+# buckets it maintains, and the account-teardown sweep's cross-account
+# actions — the bucket reaper lists what an account owns, then empties and
+# deletes its buckets, current objects, retained versions, delete markers
+# and staged multipart uploads included. Nothing outside those actions, on
+# any bucket, is granted: a service credential carries explicitly delegated
+# management actions, never ambient tenant authority.
+policy = [
+  { bucket = "predastore", actions = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListAllMyBuckets"] },
+{{- if .NorthstarAccessKey}}
+  { bucket = "{{.NorthstarBucket}}", actions = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"] },
+{{- end}}
+  { bucket = "*", actions = ["s3:ListAllMyBuckets", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads", "s3:AbortMultipartUpload", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:DeleteBucket"] },
+]
 {{- if .NorthstarAccessKey}}
 
 # Bucket-scoped, read-only credentials for the northstar service (isolation

@@ -2,9 +2,11 @@ package vm
 
 import (
 	"errors"
+	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestWrapperExitError_Classification pins the startup-exit classification:
@@ -42,4 +44,41 @@ func TestWrapperExitError_Classification(t *testing.T) {
 func TestWrapperExitError_ErrorsAs(t *testing.T) {
 	err := wrapperExitError(127, "setpriv: apply capabilities: Operation not permitted", true)
 	assert.True(t, errors.Is(errors.Join(errors.New("launch failed"), err), errQEMUNotStarted))
+}
+
+// TestFrozenLaunchComm pins the kill-time evidence: a launch frozen at the
+// wrapper has not exec'd QEMU — the stop is what keeps the kernel's record
+// of the program at the pid from changing between the read and the kill —
+// and a launch already at its final program, or one the kernel no longer
+// records, reports false so the exec-status marker decides.
+func TestFrozenLaunchComm(t *testing.T) {
+	start := func(argv ...string) *exec.Cmd {
+		cmd := exec.Command(argv[0], argv[1:]...)
+		require.NoError(t, cmd.Start())
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		})
+		return cmd
+	}
+
+	// The wrapper chain's shell names: the script's shell forks for the
+	// external command it runs and waits, so the launch process is still the
+	// shell — under whatever name this distro's /bin/sh resolves to.
+	name, killed := frozenLaunchComm(start("/bin/sh", "-c", "sleep 30; true").Process.Pid)
+	assert.True(t, killed, "a launch frozen at the shell has not exec'd: %q", name)
+	assert.Contains(t, []string{"sh", "dash", "bash"}, name)
+
+	name, killed = frozenLaunchComm(start("/bin/bash", "-c", "sleep 30").Process.Pid)
+	assert.True(t, killed, "a launch frozen at bash has not exec'd: %q", name)
+
+	name, killed = frozenLaunchComm(start("/bin/sleep", "30").Process.Pid)
+	assert.False(t, killed, "a launch already at its final program is the marker's to vouch for: %q", name)
+
+	// A pid the kernel no longer records — already reaped — leaves the
+	// decision to the marker rather than claiming evidence it does not have.
+	done := start("/bin/true")
+	_, _ = done.Process.Wait()
+	_, killed = frozenLaunchComm(done.Process.Pid)
+	assert.False(t, killed)
 }

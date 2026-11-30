@@ -34,7 +34,19 @@ const (
 	volumeWait    = 10 * time.Minute
 	copyWorkers   = 16
 	objectWorkers = 8
+	waitMaxDelay  = 15 * time.Second
+	writeSlots    = 2
 )
+
+// fastPoll caps the backoff of an SDK waiter so a finished snapshot is seen soon.
+func fastPoll[T any](o *T) {
+	switch w := any(o).(type) {
+	case *ec2.SnapshotCompletedWaiterOptions:
+		w.MaxDelay = waitMaxDelay
+	case *ec2.VolumeAvailableWaiterOptions:
+		w.MinDelay, w.MaxDelay = 2*time.Second, waitMaxDelay
+	}
+}
 
 func (s *Service) localEC2(lc localCredentials) *ec2.Client {
 	return ec2.NewFromConfig(s.localConfig(lc), func(o *ec2.Options) { o.BaseEndpoint = aws.String(s.Config.Endpoints.EC2) })
@@ -191,7 +203,7 @@ func (s *Service) copyAll(ctx context.Context, m *Migration, a *Assessment, rec 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	errs := make([]error, len(m.Volumes)+len(m.Buckets))
-	sem := make(chan struct{}, 2)
+	sem := make(chan struct{}, writeSlots)
 	byID := a.Map.ByID()
 	for i := range m.Buckets {
 		wg.Go(func() {
@@ -204,9 +216,7 @@ func (s *Service) copyAll(ctx context.Context, m *Migration, a *Assessment, rec 
 	}
 	for i := range m.Volumes {
 		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			vid, ami, err := s.copyVolume(ctx, m, i, rec, lc)
+			vid, ami, err := s.copyVolume(ctx, m, i, rec, lc, sem)
 			errs[len(m.Buckets)+i] = err
 			if err != nil {
 				return
@@ -260,7 +270,7 @@ func (s *Service) setCopyProgress(m *Migration) {
 
 // copyVolume snapshots the AWS volume, writes its blocks into a new Spinifex
 // volume and, for a root, registers an AMI from it.
-func (s *Service) copyVolume(ctx context.Context, m *Migration, i int, rec connect.Record, lc localCredentials) (volumeID, imageID string, err error) {
+func (s *Service) copyVolume(ctx context.Context, m *Migration, i int, rec connect.Record, lc localCredentials, sem chan struct{}) (volumeID, imageID string, err error) {
 	v := m.Volumes[i]
 	set := func(fn func(*VolumeCopy)) {
 		s.update(m, func(m *Migration) { fn(&m.Volumes[i]); s.setCopyProgress(m) })
@@ -293,9 +303,15 @@ func (s *Service) copyVolume(ctx context.Context, m *Migration, i int, rec conne
 		}
 	}()
 	set(func(v *VolumeCopy) { v.SourceSnapshotID = snapID })
-	if err := ec2.NewSnapshotCompletedWaiter(src).Wait(ctx, &ec2.DescribeSnapshotsInput{SnapshotIds: []string{snapID}}, snapshotWait); err != nil {
+	if err := ec2.NewSnapshotCompletedWaiter(src, fastPoll).Wait(ctx, &ec2.DescribeSnapshotsInput{SnapshotIds: []string{snapID}}, snapshotWait); err != nil {
 		return "", "", fmt.Errorf("wait for AWS snapshot %s: %w", snapID, err)
 	}
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+	defer func() { <-sem }()
 
 	dst := s.localEC2(lc)
 	tags := []ec2types.Tag{{Key: aws.String("Name"), Value: aws.String(v.Name)},
@@ -308,7 +324,7 @@ func (s *Service) copyVolume(ctx context.Context, m *Migration, i int, rec conne
 	}
 	volumeID = aws.ToString(vol.VolumeId)
 	set(func(v *VolumeCopy) { v.TargetVolumeID = volumeID })
-	if err := ec2.NewVolumeAvailableWaiter(dst).Wait(ctx, &ec2.DescribeVolumesInput{VolumeIds: []string{volumeID}}, volumeWait); err != nil {
+	if err := ec2.NewVolumeAvailableWaiter(dst, fastPoll).Wait(ctx, &ec2.DescribeVolumesInput{VolumeIds: []string{volumeID}}, volumeWait); err != nil {
 		return volumeID, "", fmt.Errorf("wait for Spinifex volume %s: %w", volumeID, err)
 	}
 	if err := s.writeBlocks(ctx, m.AccountID, volumeID, snapID, ebs.NewFromConfig(awsCfg), set); err != nil {
@@ -379,7 +395,7 @@ func (s *Service) registerRoot(ctx context.Context, dst *ec2.Client, m *Migratio
 		return "", "", fmt.Errorf("snapshot Spinifex volume %s: %w", volumeID, err)
 	}
 	snapID := aws.ToString(sn.SnapshotId)
-	if err := ec2.NewSnapshotCompletedWaiter(dst).Wait(ctx, &ec2.DescribeSnapshotsInput{SnapshotIds: []string{snapID}}, snapshotWait); err != nil {
+	if err := ec2.NewSnapshotCompletedWaiter(dst, fastPoll).Wait(ctx, &ec2.DescribeSnapshotsInput{SnapshotIds: []string{snapID}}, snapshotWait); err != nil {
 		return "", "", fmt.Errorf("wait for Spinifex snapshot %s: %w", snapID, err)
 	}
 	device := v.Device

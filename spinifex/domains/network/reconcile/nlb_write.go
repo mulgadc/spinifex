@@ -57,21 +57,25 @@ type NLBWriter interface {
 // writes through.
 type NLBReceiver interface {
 	ReadRouters(ctx context.Context, name string) ([]ovn.NLBRouter, error)
-	ReadSwitches(ctx context.Context, name string) ([]nbdb.LogicalSwitch, error)
+	ReadSwitches(ctx context.Context, name string) ([]ovn.NLBSwitch, error)
 	ReadLoadBalancers(ctx context.Context, key, value string) ([]ovn.NLBLoadBalancer, error)
 	ReadGraph(ctx context.Context, key, value string) (ovn.NLBGraph, error)
+	ReadSwitchPorts(ctx context.Context, name string) ([]nbdb.LogicalSwitchPort, error)
+	ReadPortGroups(ctx context.Context, name string) ([]nbdb.PortGroup, error)
 	Apply(ctx context.Context, wr ovn.NLBWrite) (string, error)
 }
 
 var _ NLBReceiver = (*ovn.NLBWriter)(nil)
 
 // GuardedNLBWriter writes one TCP load balancer on the mapping's isolated
-// service router and closes the router's topology to the target switch.
-// Backends gives each admitted instance its IPv4 address.
+// service router, closes the router's topology to the target switch and
+// installs the path's policy when Policy is set. Without it the writer
+// refuses any policy row. Backends gives each admitted instance its IPv4 address.
 type GuardedNLBWriter struct {
 	Receiver NLBReceiver
 	Backends map[string]string
 	Topology NLBTopologyInput
+	Policy   *NLBPolicyInput
 }
 
 var _ NLBWriter = (*GuardedNLBWriter)(nil)
@@ -171,6 +175,11 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	if err := w.Topology.validate(); err != nil {
 		return err
 	}
+	if w.Policy != nil {
+		if err := w.Policy.validate(c, w.Backends); err != nil {
+			return err
+		}
+	}
 	effect, err := w.compile(scope, c)
 	if err != nil {
 		return err
@@ -215,6 +224,21 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	if err != nil {
 		return err
 	}
+	var transit *ovn.NLBSwitch
+	if present {
+		transit = &graph.Switches[0]
+	}
+	var policy ovn.NLBPolicy
+	installed := true
+	switch {
+	case w.Policy != nil:
+		policy = w.servicePolicy(scope, c)
+		if installed, err = policyPresent(policy, graph, parents, transit); err != nil {
+			return err
+		}
+	case !graph.PolicyEmpty() || (transit != nil && len(transit.ACLs) != 0):
+		return fmt.Errorf("%w: policy rows exist without a policy input", ErrNLBEvidence)
+	}
 
 	// A seed has no effect; a realized stamp has exactly its attached effect.
 	var current *ovn.NLBLoadBalancer
@@ -243,7 +267,7 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		if c.OwnerRevision == prior.revision && lb.ExternalIDs[nlbKeyDigest] != c.Digest {
 			return fmt.Errorf("%w: owner revision %d has another digest", ErrNLBEvidence, c.OwnerRevision)
 		}
-		if c.OwnerRevision == prior.revision && nlbEffectMatches(lb, effect) && present {
+		if c.OwnerRevision == prior.revision && nlbEffectMatches(lb, effect) && present && installed {
 			return nil
 		}
 		current = &lb
@@ -260,8 +284,14 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		Current: current,
 		Effect:  effect,
 	}
+	if !present || !installed {
+		wr.TenantRouter, wr.TargetSwitch = &parents.tenant, &parents.target
+	}
 	if !present {
-		wr.Topology, wr.TenantRouter, wr.TargetSwitch = &topo, &parents.tenant, &parents.target
+		wr.Topology = &topo
+	}
+	if !installed {
+		wr.Policy, wr.TargetGroup, wr.Transit = &policy, &parents.group, transit
 	}
 	if err := recheck(ctx); err != nil {
 		return fmt.Errorf("recheck before the write: %w", err)

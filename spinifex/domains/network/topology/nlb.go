@@ -1,8 +1,10 @@
 package topology
 
 import (
+	"fmt"
 	"maps"
 	"net/netip"
+	"strconv"
 
 	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
@@ -57,7 +59,7 @@ func NLBClosedTopology(spec NLBTopologySpec) ovn.NLBTopology {
 		}
 	}
 	t := ovn.NLBTopology{
-		Transit:      nbdb.LogicalSwitch{Name: NLBTransitSwitch(spec.Scope), ExternalIDs: maps.Clone(spec.Tags)},
+		Transit:      ovn.NLBSwitch{Name: NLBTransitSwitch(spec.Scope), ExternalIDs: maps.Clone(spec.Tags)},
 		TransitPorts: []nbdb.LogicalSwitchPort{switchPort(tenant), switchPort(service)},
 		TenantPort:   routerPort(tenant, spec.TransitTenant, true),
 		ServicePorts: []ovn.NLBRouterPort{routerPort(service, spec.TransitService, true), routerPort(target, spec.TargetLeg, false)},
@@ -71,4 +73,59 @@ func NLBClosedTopology(spec NLBTopologySpec) ovn.NLBTopology {
 		})
 	}
 	return t
+}
+
+// Priorities of the policy rows of a mapping. The listener allow is above the
+// VIP drop on the transit switch, and the target ingress is at the tenant allow tier.
+const (
+	NLBTransitDropPriority   = 1000
+	NLBTransitAllowPriority  = 1100
+	NLBTargetIngressPriority = 1000
+	NLBReplyMarkPriority     = 100
+	NLBReturnPolicyPriority  = 100
+)
+
+// NLBPolicySpec is the policy of one mapping's closed path: the listener's one
+// IPv4 source prefix, the one authorized backend tuple, the target's port
+// group and port, and the label that marks the target's replies.
+type NLBPolicySpec struct {
+	Scope          string
+	Tags           map[string]string
+	VIP            netip.Addr
+	ListenerPort   int64
+	Source         netip.Prefix
+	Backend        netip.Addr
+	BackendPort    int64
+	TargetGroup    string
+	TargetPort     string
+	TargetSubnetID string
+	ServiceTransit netip.Addr
+	Label          int
+}
+
+// NLBServicePolicy gives the policy rows of spec. The transit switch drops the
+// VIP from the tenant unless the listener rule allows it. The target ingress
+// admits only the service port and labels the connection; the target switch
+// marks its labelled replies, and the tenant router returns them to the service router.
+func NLBServicePolicy(spec NLBPolicySpec) ovn.NLBPolicy {
+	tenant := fmt.Sprintf("inport == %q && ip4.dst == %s", NLBSwitchPort(NLBTenantTransitPort(spec.Scope)), spec.VIP)
+	label := strconv.Itoa(spec.Label)
+	return ovn.NLBPolicy{
+		TransitACLs: []ovn.NLBACL{
+			{Direction: "from-lport", Priority: NLBTransitDropPriority, Match: tenant, Action: "drop",
+				ExternalIDs: maps.Clone(spec.Tags)},
+			{Direction: "from-lport", Priority: NLBTransitAllowPriority, Action: "allow", ExternalIDs: maps.Clone(spec.Tags),
+				Match: fmt.Sprintf("%s && ip4.src == %s && tcp && tcp.dst == %d", tenant, spec.Source, spec.ListenerPort)},
+		},
+		TargetACL: ovn.NLBACL{Direction: "to-lport", Priority: NLBTargetIngressPriority, Action: "allow-related",
+			Label: spec.Label, ExternalIDs: maps.Clone(spec.Tags),
+			Match: fmt.Sprintf("outport == @%s && inport == %q && ip4.dst == %s && tcp && tcp.dst == %d",
+				spec.TargetGroup, NLBSwitchPort(NLBServiceTargetPort(spec.Scope)), spec.Backend, spec.BackendPort)},
+		Mark: ovn.NLBQoS{Direction: "from-lport", Priority: NLBReplyMarkPriority, Action: map[string]int{"mark": spec.Label},
+			ExternalIDs: maps.Clone(spec.Tags),
+			Match:       fmt.Sprintf("inport == %q && ct.est && ct.rpl && ct_label.label == %s", spec.TargetPort, label)},
+		Return: nbdb.LogicalRouterPolicy{Priority: NLBReturnPolicyPriority, Action: "reroute", Nexthops: []string{spec.ServiceTransit.String()},
+			ExternalIDs: maps.Clone(spec.Tags),
+			Match:       fmt.Sprintf("inport == %q && pkt.mark == %s", SubnetRouterPort(spec.TargetSubnetID), label)},
+	}
 }

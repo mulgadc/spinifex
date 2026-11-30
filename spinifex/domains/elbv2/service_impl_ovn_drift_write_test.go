@@ -232,7 +232,7 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 		Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet), "arp_proxy": "10.81.1.77"}})...)
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "tgt_port", Name: "nlbfx-port-" + subnet,
 		Addresses: []string{"0a:00:00:00:51:15 10.81.1.21"}})...)
-	l.must(append(ops, l.create(&nbdb.LogicalSwitch{UUID: "tgt", Name: l.target, Ports: []string{"mapped_port", "tgt_port"},
+	l.must(append(ops, l.create(&ovn.NLBSwitch{UUID: "tgt", Name: l.target, Ports: []string{"mapped_port", "tgt_port"},
 		ExternalIDs: map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID}})...)...)
 }
 
@@ -254,7 +254,7 @@ type labState struct {
 	LBs     []ovn.NLBLoadBalancer
 	Graph   ovn.NLBGraph
 	Tenant  []ovn.NLBRouter
-	Target  []nbdb.LogicalSwitch
+	Target  []ovn.NLBSwitch
 	Control []ovn.NLBRouter
 	CtrlLBs []ovn.NLBLoadBalancer
 }
@@ -383,7 +383,12 @@ func (l *nlbLab) driftLB(uuid string) {
 // writerLoop is one drift loop of the concrete reconciler with only the
 // guarded writer selected, under a vpcd-a lease on its own sync handle.
 func (h *ovnCreateHarness) writerLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver) (*resultWriter, stageLoop) {
-	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: fixtureBackends, Topology: fixtureTopology(h)},
+	return h.policyLoop(src, rx, nil)
+}
+
+// policyLoop is writerLoop with the guarded writer's policy input set.
+func (h *ovnCreateHarness) policyLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver, policy *reconcile.NLBPolicyInput) (*resultWriter, stageLoop) {
+	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: fixtureBackends, Topology: fixtureTopology(h), Policy: policy},
 		results: make(chan writeResult, 8)}
 	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(h.js), reconcile.KeyVPCDReconcile, "vpcd-a")
 	h.warmSync()

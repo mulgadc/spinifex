@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,7 +28,9 @@ import (
 type fakeReceiver struct {
 	mu       sync.Mutex
 	routers  []ovn.NLBRouter
-	switches []nbdb.LogicalSwitch
+	switches []ovn.NLBSwitch
+	ports    []nbdb.LogicalSwitchPort
+	groups   []nbdb.PortGroup
 	lbs      []ovn.NLBLoadBalancer
 	graph    ovn.NLBGraph
 	applyErr error
@@ -63,11 +66,11 @@ func (f *fakeReceiver) ReadLoadBalancers(_ context.Context, key, value string) (
 	return out, nil
 }
 
-func (f *fakeReceiver) ReadSwitches(_ context.Context, name string) ([]nbdb.LogicalSwitch, error) {
+func (f *fakeReceiver) ReadSwitches(_ context.Context, name string) ([]ovn.NLBSwitch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
-	var out []nbdb.LogicalSwitch
+	var out []ovn.NLBSwitch
 	for _, s := range f.switches {
 		if s.Name == name {
 			out = append(out, s)
@@ -76,17 +79,44 @@ func (f *fakeReceiver) ReadSwitches(_ context.Context, name string) ([]nbdb.Logi
 	return out, nil
 }
 
+func (f *fakeReceiver) ReadSwitchPorts(_ context.Context, name string) ([]nbdb.LogicalSwitchPort, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	return named(f.ports, func(r nbdb.LogicalSwitchPort) string { return r.Name }, name), nil
+}
+
+func (f *fakeReceiver) ReadPortGroups(_ context.Context, name string) ([]nbdb.PortGroup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	return named(f.groups, func(r nbdb.PortGroup) string { return r.Name }, name), nil
+}
+
+func named[T any](rows []T, name func(T) string, want string) []T {
+	var out []T
+	for _, r := range rows {
+		if name(r) == want {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (f *fakeReceiver) ReadGraph(_ context.Context, key, value string) (ovn.NLBGraph, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
 	g := f.graph
 	return ovn.NLBGraph{
-		Switches:     tagged(g.Switches, func(r nbdb.LogicalSwitch) map[string]string { return r.ExternalIDs }, key, value),
+		Switches:     tagged(g.Switches, func(r ovn.NLBSwitch) map[string]string { return r.ExternalIDs }, key, value),
 		SwitchPorts:  tagged(g.SwitchPorts, func(r nbdb.LogicalSwitchPort) map[string]string { return r.ExternalIDs }, key, value),
 		RouterPorts:  tagged(g.RouterPorts, func(r nbdb.LogicalRouterPort) map[string]string { return r.ExternalIDs }, key, value),
 		Gateways:     tagged(g.Gateways, func(r nbdb.GatewayChassis) map[string]string { return r.ExternalIDs }, key, value),
 		StaticRoutes: tagged(g.StaticRoutes, func(r nbdb.LogicalRouterStaticRoute) map[string]string { return r.ExternalIDs }, key, value),
+		ACLs:         tagged(g.ACLs, func(r ovn.NLBACL) map[string]string { return r.ExternalIDs }, key, value),
+		QoS:          tagged(g.QoS, func(r ovn.NLBQoS) map[string]string { return r.ExternalIDs }, key, value),
+		Policies:     tagged(g.Policies, func(r nbdb.LogicalRouterPolicy) map[string]string { return r.ExternalIDs }, key, value),
 	}, nil
 }
 
@@ -129,19 +159,75 @@ var testTopology = NLBTopologyInput{
 	ReturnPrefixes: []netip.Prefix{netip.MustParsePrefix("10.81.0.0/16")},
 }
 
+const (
+	testTargetENI   = "eni-0a1b2c3d4e5f60719"
+	testTargetGroup = "sg-0a1b2c3d4e5f60720"
+)
+
+// testPolicy is the policy input of the test candidates: the target
+// at testBackend port 8080 behind group testTargetGroup.
+func testPolicy(c NLBCandidate) *NLBPolicyInput {
+	return &NLBPolicyInput{
+		AccountID: c.AccountID, VpcID: c.VpcID, SubnetID: c.SubnetID, VIP: c.VIP,
+		ListenerSource: netip.MustParsePrefix("10.81.0.0/16"),
+		NLBGroup:       c.SecurityGroups[0],
+		TargetGroup:    testTargetGroup,
+		TargetENI:      testTargetENI,
+		Outbound:       netip.MustParsePrefix(testBackend + "/32"),
+		OutboundPort:   8080,
+		Label:          1,
+	}
+}
+
 // withParents adds the tenant router of c and the target switch, each with
-// one port the mapping does not own.
+// one port the mapping does not own, and the target ENI's port in its group.
 func withParents(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
 	rx.routers = append(rx.routers, ovn.NLBRouter{UUID: "tenant-uuid", Name: topology.VPCRouter(c.VpcID),
-		Ports: []string{"tenant-port"}, ExternalIDs: map[string]string{keyVPCID: c.VpcID}})
-	rx.switches = append(rx.switches, nbdb.LogicalSwitch{UUID: "target-uuid", Name: topology.SubnetSwitch(testTargetSubnet),
-		Ports: []string{"target-port"}, ExternalIDs: map[string]string{keySubnetID: testTargetSubnet, keyVPCID: c.VpcID}})
+		Ports: []string{"tenant-port"}, Policies: []string{"tenant-policy"}, ExternalIDs: map[string]string{keyVPCID: c.VpcID}})
+	rx.switches = append(rx.switches, ovn.NLBSwitch{UUID: "target-uuid", Name: topology.SubnetSwitch(testTargetSubnet),
+		Ports: []string{"target-port", "eni-port"}, QoSRules: []string{"target-qos"},
+		ExternalIDs: map[string]string{keySubnetID: testTargetSubnet, keyVPCID: c.VpcID}})
+	rx.ports = append(rx.ports, nbdb.LogicalSwitchPort{UUID: "eni-port", Name: topology.Port(testTargetENI),
+		Addresses:   []string{"0a:00:00:00:51:21 " + testBackend},
+		ExternalIDs: map[string]string{keyENIID: testTargetENI, keySubnetID: testTargetSubnet, keyVPCID: c.VpcID}})
+	rx.groups = append(rx.groups, nbdb.PortGroup{UUID: "group-uuid", Name: topology.SecurityGroupPortGroup(testTargetGroup),
+		Ports: []string{"eni-port"}, ACLs: []string{"group-acl"}})
 	return rx
 }
 
-// realize gives rx the closed topology of c exactly as a committed write
-// leaves it: rows 0 and 1 of rx.routers are the service and tenant routers.
+// realize gives rx the closed topology and policy of c exactly as a committed
+// write leaves them.
 func realize(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
+	return realizePolicy(realizeTopology(rx, c), c)
+}
+
+// realizePolicy adds the policy of c to a realized topology as a committed
+// write leaves it.
+func realizePolicy(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
+	want := guardedWriter(rx).servicePolicy(nlbScope(c), c)
+	for i, a := range want.TransitACLs {
+		a.UUID = fmt.Sprintf("transit-acl-%d", i)
+		rx.graph.ACLs = append(rx.graph.ACLs, a)
+		rx.graph.Switches[0].ACLs = append(rx.graph.Switches[0].ACLs, a.UUID)
+	}
+	acl := want.TargetACL
+	acl.UUID = "target-acl"
+	rx.graph.ACLs = append(rx.graph.ACLs, acl)
+	rx.groups[0].ACLs = append(slices.Clone(rx.groups[0].ACLs), acl.UUID)
+	q := want.Mark
+	q.UUID = "mark-qos"
+	rx.graph.QoS = []ovn.NLBQoS{q}
+	rx.switches[0].QoSRules = append(slices.Clone(rx.switches[0].QoSRules), q.UUID)
+	r := want.Return
+	r.UUID = "return-policy"
+	rx.graph.Policies = []nbdb.LogicalRouterPolicy{r}
+	rx.routers[1].Policies = append(slices.Clone(rx.routers[1].Policies), r.UUID)
+	return rx
+}
+
+// realizeTopology gives rx the closed topology of c exactly as a committed write
+// leaves it: rows 0 and 1 of rx.routers are the service and tenant routers.
+func realizeTopology(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
 	want := guardedWriter(rx).closedTopology(nlbScope(c), c)
 	n := 0
 	uuid := func() string {
@@ -171,7 +257,7 @@ func realize(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
 		transit.Ports = append(transit.Ports, lsp(p))
 	}
 	transit.UUID = uuid()
-	g.Switches = []nbdb.LogicalSwitch{transit}
+	g.Switches = []ovn.NLBSwitch{transit}
 	svc, ten := &rx.routers[0], &rx.routers[1]
 	ten.Ports = append(slices.Clone(ten.Ports), lrp(want.TenantPort))
 	svc.Ports = slices.Clone(svc.Ports)
@@ -197,7 +283,8 @@ func seededReceiver(c NLBCandidate, stream kvsync.StreamStamp) *fakeReceiver {
 }
 
 func guardedWriter(rx NLBReceiver) *GuardedNLBWriter {
-	return &GuardedNLBWriter{Receiver: rx, Backends: map[string]string{"i-00000000000000001": testBackend}, Topology: testTopology}
+	return &GuardedNLBWriter{Receiver: rx, Backends: map[string]string{"i-00000000000000001": testBackend}, Topology: testTopology,
+		Policy: testPolicy(*nlbCandidate(3))}
 }
 
 // recordingWriter keeps what the stage hands it and answers with err after
@@ -475,7 +562,7 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 		{"seeded router with the topology present", realize(seededReceiver(c, testStream), c), c, grant, ErrNLBEvidence, false},
 		{"seeded router with one stray scoped row", func() *fakeReceiver {
 			rx := seededReceiver(c, testStream)
-			rx.graph.Switches = []nbdb.LogicalSwitch{{UUID: "stray", Name: topology.NLBTransitSwitch(name),
+			rx.graph.Switches = []ovn.NLBSwitch{{UUID: "stray", Name: topology.NLBTransitSwitch(name),
 				ExternalIDs: map[string]string{nlbKeyScope: name, nlbKeyAllocation: c.AllocationToken}}}
 			return rx
 		}(), c, grant, ErrNLBEvidence, false},
@@ -536,6 +623,66 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 			dst := "dst-ip"
 			rx.graph.StaticRoutes[0].Policy = &dst
 		}), c, grant, nil, false},
+		{"exact topology without its policy", realizeTopology(stamped(30, effect(c.Digest, testBackend)), c), c, grant, nil, true},
+		{"exact topology without its policy under the same grant", realizeTopology(stamped(40, effect(c.Digest, testBackend)), c), c, grant, ErrNLBOlder, false},
+		{"policy without its reply mark", exact(func(rx *fakeReceiver) { rx.graph.QoS = nil }), c, grant, ErrNLBEvidence, false},
+		{"policy without its return policy", exact(func(rx *fakeReceiver) { rx.graph.Policies = nil }), c, grant, ErrNLBEvidence, false},
+		{"foreign ACL on the transit switch", exact(func(rx *fakeReceiver) {
+			rx.graph.Switches[0].ACLs = append(rx.graph.Switches[0].ACLs, "foreign-acl")
+		}), c, grant, ErrNLBEvidence, false},
+		{"foreign ACL on the transit switch of a topology without policy", func() *fakeReceiver {
+			rx := realizeTopology(stamped(30, effect(c.Digest, testBackend)), c)
+			rx.graph.Switches[0].ACLs = []string{"foreign-acl"}
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"reply mark not on the target switch", exact(func(rx *fakeReceiver) { rx.switches[0].QoSRules = []string{"target-qos"} }), c, grant, ErrNLBEvidence, false},
+		{"service ingress not in the target group", exact(func(rx *fakeReceiver) { rx.groups[0].ACLs = []string{"group-acl"} }), c, grant, ErrNLBEvidence, false},
+		{"return policy not on the tenant router", exact(func(rx *fakeReceiver) { rx.routers[1].Policies = []string{"tenant-policy"} }), c, grant, ErrNLBEvidence, false},
+		{"service ingress with another label", exact(func(rx *fakeReceiver) { rx.graph.ACLs[2].Label = 2 }), c, grant, ErrNLBEvidence, false},
+		{"stateless service ingress", exact(func(rx *fakeReceiver) { rx.graph.ACLs[2].Action = "allow" }), c, grant, ErrNLBEvidence, false},
+		{"listener allow on another port", exact(func(rx *fakeReceiver) {
+			rx.graph.ACLs[1].Match = strings.Replace(rx.graph.ACLs[1].Match, "tcp.dst == 80", "tcp.dst == 81", 1)
+		}), c, grant, ErrNLBEvidence, false},
+		{"reply mark with another value", exact(func(rx *fakeReceiver) { rx.graph.QoS[0].Action = map[string]int{"mark": 2} }), c, grant, ErrNLBEvidence, false},
+		{"return policy with the single nexthop column", exact(func(rx *fakeReceiver) {
+			hop := testTopology.TransitService.Addr().String()
+			rx.graph.Policies[0].Nexthop = &hop
+		}), c, grant, ErrNLBEvidence, false},
+		{"policy rows without the topology", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.graph.Policies = []nbdb.LogicalRouterPolicy{{UUID: "stray", ExternalIDs: map[string]string{nlbKeyScope: name, nlbKeyAllocation: c.AllocationToken}}}
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"no target port group", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.groups = nil
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"target port outside its group", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.groups[0].Ports = nil
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"target port off the target switch", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.switches[0].Ports = []string{"target-port"}
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"target port without the backend address", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.ports[0].Addresses = []string{"0a:00:00:00:51:21 10.81.1.99"}
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"target port of another ENI", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.ports[0].ExternalIDs = map[string]string{keyENIID: "eni-other", keySubnetID: testTargetSubnet, keyVPCID: c.VpcID}
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
+		{"two target ports", func() *fakeReceiver {
+			rx := seededReceiver(c, testStream)
+			rx.ports = append(rx.ports, rx.ports[0])
+			return rx
+		}(), c, grant, ErrNLBEvidence, false},
 		{"target without a backend address", seededReceiver(c, testStream), func() NLBCandidate {
 			o := c.clone()
 			o.Targets = append(o.Targets, NLBTarget{InstanceID: "i-00000000000000009", Port: 8080})
@@ -583,12 +730,26 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 				require.NotNil(t, wr.Current)
 				assert.Equal(t, before.lbs[0], *wr.Current, "an update is guarded by the load balancer as read")
 			}
-			if !before.graph.Empty() {
+			if !before.graph.TopologyEmpty() && !before.graph.PolicyEmpty() {
 				assert.Nil(t, wr.Topology, "an exact topology is not written again")
+				assert.Nil(t, wr.Policy, "an exact policy is not written again")
+				assert.Nil(t, wr.TenantRouter)
+				assert.Nil(t, wr.TargetSwitch)
 				return
 			}
-			require.NotNil(t, wr.Topology)
-			assert.Equal(t, guardedWriter(tt.rx).closedTopology(name, tt.cand), *wr.Topology)
+			if before.graph.TopologyEmpty() {
+				require.NotNil(t, wr.Topology)
+				assert.Equal(t, guardedWriter(tt.rx).closedTopology(name, tt.cand), *wr.Topology)
+				assert.Nil(t, wr.Transit, "the transit switch is created with its rules")
+			} else {
+				assert.Nil(t, wr.Topology, "an exact topology is not written again")
+				require.NotNil(t, wr.Transit)
+				assert.Equal(t, before.graph.Switches[0], *wr.Transit, "the adopted transit switch is guarded as read")
+			}
+			require.NotNil(t, wr.Policy)
+			assert.Equal(t, guardedWriter(tt.rx).servicePolicy(name, tt.cand), *wr.Policy)
+			require.NotNil(t, wr.TargetGroup)
+			assert.Equal(t, before.groups[0], *wr.TargetGroup, "the target port group is guarded as read")
 			require.NotNil(t, wr.TenantRouter)
 			require.NotNil(t, wr.TargetSwitch)
 			assert.Equal(t, before.routers[1], *wr.TenantRouter, "the tenant router is guarded as read")
@@ -608,7 +769,7 @@ func setLSP(rx *fakeReceiver, name string, edit func(*nbdb.LogicalSwitchPort)) {
 
 func receiverRows(f *fakeReceiver) fakeReceiver {
 	return fakeReceiver{routers: slices.Clone(f.routers), switches: slices.Clone(f.switches),
-		lbs: slices.Clone(f.lbs), graph: f.graph}
+		ports: slices.Clone(f.ports), groups: slices.Clone(f.groups), lbs: slices.Clone(f.lbs), graph: f.graph}
 }
 
 // An invalid topology input is refused before any read or write.
@@ -650,6 +811,104 @@ func TestGuardedNLBWriter_RefusesInvalidTopologyInput(t *testing.T) {
 			require.ErrorIs(t, err, ErrNLBEvidence)
 			assert.Empty(t, rx.writes())
 			assert.Zero(t, rx.reads, "the input is refused before any receiver read")
+		})
+	}
+}
+
+// A policy input that is not tied to the candidate, or that lacks the exact
+// outbound permission to its one target, is refused before any read or write.
+func TestGuardedNLBWriter_RefusesInvalidPolicyInput(t *testing.T) {
+	c := *nlbCandidate(3)
+	grant := NLBGrant{Token: kvsync.Token{Holder: "node-1", Generation: 40}, Stream: testStream}
+	pfx := netip.MustParsePrefix
+	tests := []struct {
+		name string
+		edit func(*NLBPolicyInput)
+	}{
+		{"no outbound permission", func(in *NLBPolicyInput) { in.Outbound, in.OutboundPort = netip.Prefix{}, 0 }},
+		{"outbound permission to another address", func(in *NLBPolicyInput) { in.Outbound = pfx("10.81.1.22/32") }},
+		{"outbound permission to the target's subnet", func(in *NLBPolicyInput) { in.Outbound = pfx("10.81.1.0/24") }},
+		{"outbound permission to another port", func(in *NLBPolicyInput) { in.OutboundPort = 8081 }},
+		{"outbound permission to an IPv6 address", func(in *NLBPolicyInput) { in.Outbound = pfx("fd00::21/128") }},
+		{"another account", func(in *NLBPolicyInput) { in.AccountID = "000000000002" }},
+		{"another VPC", func(in *NLBPolicyInput) { in.VpcID = "vpc-other" }},
+		{"another mapping", func(in *NLBPolicyInput) { in.SubnetID = "subnet-other" }},
+		{"another VIP", func(in *NLBPolicyInput) { in.VIP = "10.81.1.5" }},
+		{"group the load balancer does not hold", func(in *NLBPolicyInput) { in.NLBGroup = "sg-other" }},
+		{"no target group", func(in *NLBPolicyInput) { in.TargetGroup = "" }},
+		{"no target ENI", func(in *NLBPolicyInput) { in.TargetENI = "" }},
+		{"no listener source", func(in *NLBPolicyInput) { in.ListenerSource = netip.Prefix{} }},
+		{"IPv6 listener source", func(in *NLBPolicyInput) { in.ListenerSource = pfx("fd00::/64") }},
+		{"listener source with host bits", func(in *NLBPolicyInput) { in.ListenerSource = pfx("10.81.1.7/16") }},
+		{"zero reply label", func(in *NLBPolicyInput) { in.Label = 0 }},
+		{"reply label wider than 32 bits", func(in *NLBPolicyInput) { in.Label = 1 << 32 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rx := seededReceiver(c, testStream)
+			w := guardedWriter(rx)
+			tt.edit(w.Policy)
+			err := w.WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil })
+			require.ErrorIs(t, err, ErrNLBEvidence)
+			assert.Empty(t, rx.writes())
+			assert.Zero(t, rx.reads, "the input is refused before any receiver read")
+		})
+	}
+}
+
+// Without a policy input the writer closes the topology only, and refuses any
+// policy row it finds, so a policy is never left half managed.
+func TestGuardedNLBWriter_WithoutPolicyInput(t *testing.T) {
+	c := *nlbCandidate(3)
+	grant := NLBGrant{Token: kvsync.Token{Holder: "node-1", Generation: 40}, Stream: testStream}
+	noPolicy := func(rx *fakeReceiver) *GuardedNLBWriter {
+		w := guardedWriter(rx)
+		w.Policy = nil
+		return w
+	}
+	t.Run("topology only", func(t *testing.T) {
+		rx := seededReceiver(c, testStream)
+		require.NoError(t, noPolicy(rx).WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil }))
+		require.Len(t, rx.writes(), 1)
+		wr := rx.writes()[0]
+		require.NotNil(t, wr.Topology)
+		assert.Nil(t, wr.Policy)
+		assert.Nil(t, wr.TargetGroup)
+		assert.Nil(t, wr.Transit)
+	})
+	written := func() *fakeReceiver {
+		name, _ := NLBServiceRouterSeed(c, testStream)
+		tcp := "tcp"
+		lb := ovn.NLBLoadBalancer{UUID: "lb-1", Name: name, Vips: map[string]string{"10.81.1.4:80": testBackend + ":8080"}, Protocol: &tcp,
+			ExternalIDs: map[string]string{nlbKeyScope: name, nlbKeyDigest: c.Digest}}
+		ids := nlbStamp(name, c.AllocationToken, c.OwnerRevision, kvsync.Token{Holder: "node-1", Generation: 30}, testStream)
+		return withParents(&fakeReceiver{
+			routers: []ovn.NLBRouter{{UUID: "router-uuid", Name: name, LoadBalancer: []string{lb.UUID}, ExternalIDs: ids}},
+			lbs:     []ovn.NLBLoadBalancer{lb},
+		}, c)
+	}
+	t.Run("exact topology is skipped", func(t *testing.T) {
+		rx := realizeTopology(written(), c)
+		require.NoError(t, noPolicy(rx).WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil }))
+		assert.Empty(t, rx.writes())
+	})
+	for name, rx := range map[string]*fakeReceiver{
+		"policy rows present": realize(written(), c),
+		"a rule on the transit": func() *fakeReceiver {
+			rx := realizeTopology(written(), c)
+			rx.graph.Switches[0].ACLs = []string{"acl"}
+			return rx
+		}(),
+		"a stray scoped reply mark": func() *fakeReceiver {
+			rx := realizeTopology(written(), c)
+			rx.graph.QoS = []ovn.NLBQoS{{UUID: "q", ExternalIDs: map[string]string{nlbKeyScope: nlbScope(c)}}}
+			return rx
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := noPolicy(rx).WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil })
+			require.ErrorIs(t, err, ErrNLBEvidence)
+			assert.Empty(t, rx.writes())
 		})
 	}
 }

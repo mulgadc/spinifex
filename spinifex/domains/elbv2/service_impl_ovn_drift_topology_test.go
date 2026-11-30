@@ -119,7 +119,7 @@ func TestOVNFixtureDriftWrite_SharedParentChangeAbortsTheWrite(t *testing.T) {
 			} else {
 				port := &nbdb.LogicalSwitchPort{UUID: "edit", Name: "nlbfx-edit-" + lab.scope, Addresses: []string{"0a:00:00:00:51:16 10.81.1.22"}}
 				ops = lab.create(port)
-				sw := &nbdb.LogicalSwitch{UUID: seeded.Target[0].UUID}
+				sw := &ovn.NLBSwitch{UUID: seeded.Target[0].UUID}
 				m, err := lab.raw.Where(sw).Mutate(sw, model.Mutation{Field: &sw.Ports, Mutator: ovsdb.MutateOperationInsert, Value: []string{"edit"}})
 				require.NoError(t, err)
 				ops = append(ops, m...)
@@ -165,7 +165,7 @@ func TestOVNFixtureDriftWrite_TakenTransitNameRefusesTheWrite(t *testing.T) {
 	wA, a := h.writerLoop(src, rxA)
 	a.trigger <- struct{}{}
 	awaitClosed(t, rxA.reached, "A's submission")
-	lab.must(lab.create(&nbdb.LogicalSwitch{UUID: "foreign", Name: lab.scope + "-transit",
+	lab.must(lab.create(&ovn.NLBSwitch{UUID: "foreign", Name: lab.scope + "-transit",
 		ExternalIDs: map[string]string{"owner": lab.control}})...)
 
 	close(rxA.resume)

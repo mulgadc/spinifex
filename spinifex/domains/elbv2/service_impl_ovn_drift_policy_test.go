@@ -1,0 +1,338 @@
+//test:in-package — the policy cases drive the elected writer through the
+//package ovnCreateHarness and the lab helpers of the drift write cases.
+
+package elbv2
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"net/netip"
+	"testing"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
+	"github.com/ovn-kubernetes/libovsdb/model"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// policyBackend is the one target tuple of the policy cases.
+const policyBackend = "10.81.1.21:8080"
+
+// policyLab is the target ENI's port and its security group's port group,
+// which already holds an ordinary default-deny ACL.
+type policyLab struct {
+	eni, group, pg string
+	port, base     string
+}
+
+// seedPolicy adds the target ENI's port to the target switch and a port group
+// for the target's security group, with random names so runs do not collide.
+func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
+	t := l.h.t
+	t.Helper()
+	b := make([]byte, 4)
+	_, err := rand.Read(b)
+	require.NoError(t, err)
+	suffix := hex.EncodeToString(b)
+	pl := policyLab{eni: "eni-nlbfx" + suffix, group: "sg-nlbfx" + suffix}
+	pl.pg = topology.SecurityGroupPortGroup(pl.group)
+	target := l.rawRows("Logical_Switch", "name", l.target)
+	require.Len(t, target, 1)
+	targetUUID := target[0]["_uuid"].(ovsdb.UUID).GoUUID
+
+	ops := l.create(&ovn.NLBACL{UUID: "base", Direction: "to-lport", Priority: 900, Match: "outport == @" + pl.pg, Action: "drop",
+		ExternalIDs: map[string]string{"owner": l.control}})
+	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "eni", Name: topology.Port(pl.eni),
+		Addresses: []string{"0a:00:00:00:51:21 10.81.1.21"}, PortSecurity: []string{"0a:00:00:00:51:21 10.81.1.21"},
+		ExternalIDs: map[string]string{"spinifex:eni_id": pl.eni, "spinifex:subnet_id": l.topo.TargetSubnetID, "spinifex:vpc_id": c.VpcID}})...)
+	ops = append(ops, l.create(&nbdb.PortGroup{UUID: "pg", Name: pl.pg, Ports: []string{"eni"}, ACLs: []string{"base"}})...)
+	sw := &ovn.NLBSwitch{UUID: targetUUID}
+	m, err := l.raw.Where(sw).Mutate(sw, model.Mutation{Field: &sw.Ports, Mutator: ovsdb.MutateOperationInsert, Value: []string{"eni"}})
+	require.NoError(t, err)
+	res := l.must(append(ops, m...)...)
+	pl.base, pl.port = res[0].UUID.GoUUID, res[1].UUID.GoUUID
+	return pl
+}
+
+// policyInput is the fixed policy evidence of c: clients from the VPC prefix,
+// the load balancer's own group, and outbound permission to the one target.
+func (l *nlbLab) policyInput(c *reconcile.NLBCandidate, pl policyLab) *reconcile.NLBPolicyInput {
+	require.NotEmpty(l.h.t, c.SecurityGroups)
+	return &reconcile.NLBPolicyInput{
+		AccountID: c.AccountID, VpcID: c.VpcID, SubnetID: c.SubnetID, VIP: c.VIP,
+		ListenerSource: netip.MustParsePrefix("10.81.0.0/16"),
+		NLBGroup:       c.SecurityGroups[0],
+		TargetGroup:    pl.group,
+		TargetENI:      pl.eni,
+		Outbound:       netip.MustParsePrefix("10.81.1.21/32"),
+		OutboundPort:   8080,
+		Label:          1,
+	}
+}
+
+// oneTarget deregisters the second fixture target and returns the sealed
+// candidate with the one target that the policy authorizes.
+func (h *ovnCreateHarness) oneTarget(p projected, src *fixtureNLBSource) *reconcile.NLBCandidate {
+	require.NoError(h.t, h.deregister(p.tgArn, tuple(targetID(2), 9000)))
+	c, err := src.NLBCandidate(h.t.Context())
+	require.NoError(h.t, err)
+	require.NotNil(h.t, c)
+	require.Equal(h.t, []reconcile.NLBTarget{{InstanceID: targetID(1), Port: 8080}}, c.Targets)
+	return c
+}
+
+func (l *nlbLab) group(r *ovn.NLBWriter, pl policyLab) nbdb.PortGroup {
+	groups, err := r.ReadPortGroups(l.h.t.Context(), pl.pg)
+	require.NoError(l.h.t, err)
+	require.Len(l.h.t, groups, 1)
+	return groups[0]
+}
+
+// requireClosedVIP asserts that the VIP has no route on the tenant router and
+// no proxy ARP entry on the mapped subnet's router port.
+func (l *nlbLab) requireClosedVIP(c *reconcile.NLBCandidate) {
+	t := l.h.t
+	t.Helper()
+	tenant := l.rawRows("Logical_Router", "name", l.tenant)
+	require.Len(t, tenant, 1)
+	for _, id := range rawSet(tenant[0]["static_routes"]) {
+		route := l.rawRows("Logical_Router_Static_Route", "_uuid", id)
+		require.Len(t, route, 1)
+		assert.NotContains(t, []any{c.VIP, c.VIP + "/32"}, route[0]["ip_prefix"], "no exact VIP route on the tenant router")
+	}
+	mapped := l.rawRows("Logical_Switch_Port", "name", l.mapped)
+	require.Len(t, mapped, 1)
+	assert.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"router-port": "rtr-" + c.SubnetID, "arp_proxy": "10.81.1.77"}},
+		mapped[0]["options"], "the VIP is not in the mapped router port's proxy ARP entry")
+}
+
+// requirePolicy asserts the installed policy of c: the transit drop and
+// listener allow on the transit switch only, the labelled service ingress in
+// the target's port group, the reply mark on the target switch and the return
+// policy on the tenant router, each tagged and each referenced once.
+func (l *nlbLab) requirePolicy(r *ovn.NLBWriter, s labState, c *reconcile.NLBCandidate, pl policyLab) {
+	t := l.h.t
+	t.Helper()
+	tags := map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_allocation": c.AllocationToken}
+	g := s.Graph
+	require.Len(t, g.ACLs, 3)
+	require.Len(t, g.QoS, 1)
+	require.Len(t, g.Policies, 1)
+	tenant := fmt.Sprintf(`inport == "lsp-%s-ten" && ip4.dst == %s`, l.scope, c.VIP)
+	want := map[string]ovn.NLBACL{
+		"drop":  {Direction: "from-lport", Priority: 1000, Match: tenant, Action: "drop", ExternalIDs: tags},
+		"allow": {Direction: "from-lport", Priority: 1100, Action: "allow", ExternalIDs: tags, Match: tenant + " && ip4.src == 10.81.0.0/16 && tcp && tcp.dst == 80"},
+		"allow-related": {Direction: "to-lport", Priority: 1000, Action: "allow-related", Label: 1, ExternalIDs: tags,
+			Match: fmt.Sprintf(`outport == @%s && inport == "lsp-%s-tgt" && ip4.dst == 10.81.1.21 && tcp && tcp.dst == 8080`, pl.pg, l.scope)},
+	}
+	got := map[string]ovn.NLBACL{}
+	for _, a := range g.ACLs {
+		got[a.Action] = a
+		a.UUID = ""
+		assert.Equal(t, want[a.Action], a, "the %s rule", a.Action)
+	}
+	require.Len(t, got, 3)
+	require.Len(t, g.Switches, 1)
+	assert.ElementsMatch(t, []string{got["drop"].UUID, got["allow"].UUID}, g.Switches[0].ACLs, "the transit switch holds only its two rules")
+	group := l.group(r, pl)
+	assert.Contains(t, group.ACLs, got["allow-related"].UUID)
+	assert.Contains(t, group.ACLs, pl.base, "the ordinary default deny stays")
+	assert.Equal(t, []string{pl.port}, group.Ports, "the group membership is unchanged")
+
+	mark := g.QoS[0]
+	assert.Equal(t, ovn.NLBQoS{UUID: mark.UUID, Direction: "from-lport", Priority: 100, Action: map[string]int{"mark": 1}, ExternalIDs: tags,
+		Match: fmt.Sprintf(`inport == "port-%s" && ct.est && ct.rpl && ct_label.label == 1`, pl.eni)}, mark)
+	require.Len(t, s.Target, 1)
+	assert.Contains(t, s.Target[0].QoSRules, mark.UUID)
+
+	ret := g.Policies[0]
+	assert.Equal(t, nbdb.LogicalRouterPolicy{UUID: ret.UUID, Priority: 100, Action: "reroute", Nexthops: []string{"169.254.250.2"}, Options: map[string]string{},
+		ExternalIDs: tags, Match: fmt.Sprintf(`inport == "rtr-%s" && pkt.mark == 1`, l.topo.TargetSubnetID)}, ret)
+	require.Len(t, s.Tenant, 1)
+	assert.Contains(t, s.Tenant[0].Policies, ret.UUID)
+	l.requireClosedVIP(c)
+}
+
+// The first elected pass closes the topology and installs its policy in one
+// transaction, the VIP stays closed, and the next pass submits nothing.
+func TestOVNFixtureDriftPolicy_FirstPassInstallsThePolicy(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	lab.requireClosedVIP(c)
+	rx := lab.receiver()
+	w, a := h.policyLoop(src, rx, lab.policyInput(c, pl))
+
+	a.trigger <- struct{}{}
+	first := w.await(t, intentDeadline, "the first elected pass")
+	require.NoError(t, first.err)
+	assert.Equal(t, 1, rx.applied(), "one transaction realizes the topology and the policy")
+	written := lab.requireWritten(rx.NLBWriter, c, first.grant, policyBackend)
+	lab.requirePolicy(rx.NLBWriter, written, c, pl)
+	assert.Equal(t, []string{written.Graph.Policies[0].UUID}, written.Tenant[0].Policies, "the tenant router gains only the return policy")
+	assert.Equal(t, []string{written.Graph.QoS[0].UUID}, written.Target[0].QoSRules, "the target switch gains only the reply mark")
+	assert.Len(t, lab.group(rx.NLBWriter, pl).ACLs, 2, "the group gains only the service ingress")
+
+	a.trigger <- struct{}{}
+	again := w.await(t, nextPassDeadline, "the converged pass")
+	require.NoError(t, again.err)
+	assert.Equal(t, 1, rx.applied(), "the converged pass submits nothing")
+	assert.Equal(t, written, lab.state(rx.NLBWriter))
+	a.stop()
+}
+
+// A later pass with the policy adopts the topology an earlier pass closed:
+// it adds only the policy and keeps every topology row.
+func TestOVNFixtureDriftPolicy_AdoptsTheClosedTopology(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+
+	plain := lab.receiver()
+	w0, a0 := h.writerLoop(src, plain)
+	a0.trigger <- struct{}{}
+	res0 := w0.await(t, intentDeadline, "the pass without the policy")
+	require.NoError(t, res0.err)
+	a0.stop()
+	closed := lab.requireWritten(plain.NLBWriter, c, res0.grant, policyBackend)
+	require.True(t, closed.Graph.PolicyEmpty())
+	require.Empty(t, closed.Graph.Switches[0].ACLs)
+
+	rx := lab.receiver()
+	w, a := h.policyLoop(src, rx, lab.policyInput(c, pl))
+	a.trigger <- struct{}{}
+	res := w.await(t, nextPassDeadline, "the pass with the policy")
+	require.NoError(t, res.err)
+	assert.Equal(t, 1, rx.applied())
+	got := lab.requireWritten(rx.NLBWriter, c, res.grant, policyBackend)
+	lab.requirePolicy(rx.NLBWriter, got, c, pl)
+	assert.Equal(t, closed.Graph.SwitchPorts, got.Graph.SwitchPorts, "the topology rows are adopted")
+	assert.Equal(t, closed.Graph.RouterPorts, got.Graph.RouterPorts)
+	assert.Equal(t, closed.Graph.Gateways, got.Graph.Gateways)
+	assert.Equal(t, closed.Graph.StaticRoutes, got.Graph.StaticRoutes)
+	assert.Equal(t, closed.Graph.Switches[0].UUID, got.Graph.Switches[0].UUID)
+	assert.Equal(t, closed.Graph.Switches[0].Ports, got.Graph.Switches[0].Ports)
+	assert.Equal(t, closed.Routers[0].Ports, got.Routers[0].Ports)
+	assert.Equal(t, closed.LBs[0].UUID, got.LBs[0].UUID)
+	a.stop()
+}
+
+// A policy input without the exact outbound permission to the one target is
+// refused before any receiver read, so nothing changes and the VIP stays closed.
+func TestOVNFixtureDriftPolicy_RefusesWithoutTheExactOutboundPermission(t *testing.T) {
+	for name, edit := range map[string]func(*reconcile.NLBPolicyInput){
+		"another address": func(in *reconcile.NLBPolicyInput) { in.Outbound = netip.MustParsePrefix("10.81.1.22/32") },
+		"another port":    func(in *reconcile.NLBPolicyInput) { in.OutboundPort = 9000 },
+		"a wider prefix":  func(in *reconcile.NLBPolicyInput) { in.Outbound = netip.MustParsePrefix("10.81.1.0/24") },
+		"no permission":   func(in *reconcile.NLBPolicyInput) { in.Outbound, in.OutboundPort = netip.Prefix{}, 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newOVNCreateHarness(t)
+			lab := newNLBLab(h)
+			p, src, _ := h.writeFixture()
+			c := h.oneTarget(p, src)
+			lab.seed(c)
+			pl := lab.seedPolicy(c)
+			seeded := lab.state(lab.connect())
+			group := lab.group(lab.connect(), pl)
+			in := lab.policyInput(c, pl)
+			edit(in)
+			rx := lab.receiver()
+			w, a := h.policyLoop(src, rx, in)
+			a.trigger <- struct{}{}
+			res := w.await(t, intentDeadline, "the refused pass")
+			require.ErrorIs(t, res.err, reconcile.ErrNLBEvidence)
+			assert.ErrorContains(t, res.err, "outbound permission")
+			assert.Zero(t, rx.applied())
+			assert.Equal(t, seeded, lab.state(rx.NLBWriter), "the witness, parents, scoped rows and control rows are unchanged")
+			assert.True(t, seeded.Graph.Empty())
+			assert.Equal(t, group, lab.group(rx.NLBWriter, pl))
+			lab.requireClosedVIP(c)
+			a.stop()
+		})
+	}
+}
+
+// A shared policy parent changes after A prepared its write. The receiver
+// refuses the whole transaction, the change stays, and the retry installs the
+// policy beside it.
+func TestOVNFixtureDriftPolicy_SharedPolicyChangeAbortsTheWrite(t *testing.T) {
+	for _, parent := range []string{"target port group", "target switch reply marks", "tenant router policies"} {
+		t.Run(parent, func(t *testing.T) {
+			h := newOVNCreateHarness(t)
+			lab := newNLBLab(h)
+			p, src, _ := h.writeFixture()
+			c := h.oneTarget(p, src)
+			lab.seed(c)
+			pl := lab.seedPolicy(c)
+			seeded := lab.state(lab.connect())
+
+			rxA := lab.receiver()
+			rxA.holdApply = true
+			wA, a := h.policyLoop(src, rxA, lab.policyInput(c, pl))
+			a.trigger <- struct{}{}
+			awaitClosed(t, rxA.reached, "A's submission")
+
+			owner := map[string]string{"owner": lab.control}
+			var ops []ovsdb.Operation
+			switch parent {
+			case "target port group":
+				ops = lab.create(&ovn.NLBACL{UUID: "edit", Direction: "to-lport", Priority: 1000, Action: "allow-related",
+					Match: "outport == @" + pl.pg + " && ip4.src == 10.81.2.0/24", ExternalIDs: owner})
+				row := &nbdb.PortGroup{UUID: lab.group(lab.connect(), pl).UUID}
+				m, err := lab.raw.Where(row).Mutate(row, model.Mutation{Field: &row.ACLs, Mutator: ovsdb.MutateOperationInsert, Value: []string{"edit"}})
+				require.NoError(t, err)
+				ops = append(ops, m...)
+			case "target switch reply marks":
+				ops = lab.create(&ovn.NLBQoS{UUID: "edit", Direction: "from-lport", Priority: 50, Match: "ip4", Action: map[string]int{"dscp": 10},
+					ExternalIDs: owner})
+				row := &ovn.NLBSwitch{UUID: seeded.Target[0].UUID}
+				m, err := lab.raw.Where(row).Mutate(row, model.Mutation{Field: &row.QoSRules, Mutator: ovsdb.MutateOperationInsert, Value: []string{"edit"}})
+				require.NoError(t, err)
+				ops = append(ops, m...)
+			default:
+				ops = lab.create(&nbdb.LogicalRouterPolicy{UUID: "edit", Priority: 50, Match: "ip4.src == 10.81.2.0/24", Action: "allow",
+					ExternalIDs: owner})
+				row := &ovn.NLBRouter{UUID: seeded.Tenant[0].UUID}
+				m, err := lab.raw.Where(row).Mutate(row, model.Mutation{Field: &row.Policies, Mutator: ovsdb.MutateOperationInsert, Value: []string{"edit"}})
+				require.NoError(t, err)
+				ops = append(ops, m...)
+			}
+			lab.must(ops...)
+			edited := lab.state(rxA.NLBWriter)
+			editedGroup := lab.group(rxA.NLBWriter, pl)
+
+			close(rxA.resume)
+			resA := wA.await(t, intentDeadline, "A's held write")
+			require.ErrorIs(t, resA.err, ovn.ErrNLBParentChanged)
+			for _, other := range []error{ovn.ErrNLBStaleAuthority, ovn.ErrNLBEffectDrift, ovn.ErrNLBNameTaken, ovn.ErrNLBWriteUnknown} {
+				require.NotErrorIs(t, resA.err, other)
+			}
+			assert.Equal(t, edited, lab.state(rxA.NLBWriter), "the refused write changed nothing")
+			assert.Equal(t, editedGroup, lab.group(rxA.NLBWriter, pl))
+			assert.True(t, edited.Graph.Empty(), "no scoped topology or policy row exists")
+			lab.requireClosedVIP(c)
+
+			retry := wA.await(t, nextPassDeadline, "A's retry after the incomplete pass")
+			require.NoError(t, retry.err)
+			assert.Equal(t, 2, rxA.applied())
+			written := lab.requireWritten(rxA.NLBWriter, c, retry.grant, policyBackend)
+			lab.requirePolicy(rxA.NLBWriter, written, c, pl)
+			assert.Subset(t, lab.group(rxA.NLBWriter, pl).ACLs, editedGroup.ACLs, "the group keeps its rules")
+			assert.Subset(t, written.Target[0].QoSRules, edited.Target[0].QoSRules, "the target switch keeps its reply marks")
+			assert.Subset(t, written.Tenant[0].Policies, edited.Tenant[0].Policies, "the tenant router keeps its policies")
+			a.stop()
+		})
+	}
+}

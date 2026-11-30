@@ -64,11 +64,13 @@ func (in NLBTopologyInput) validate() error {
 // nlbParents are the shared tenant router and target switch as read.
 type nlbParents struct {
 	tenant ovn.NLBRouter
-	target nbdb.LogicalSwitch
+	target ovn.NLBSwitch
+	group  nbdb.PortGroup
 }
 
 // readParents reads the mapping's tenant router and the target's subnet switch
 // by their ordinary names, and refuses anything but one row of each identity.
+// With a policy input it then reads the target's port group and port.
 func (w *GuardedNLBWriter) readParents(ctx context.Context, c NLBCandidate) (nlbParents, error) {
 	routers, err := w.Receiver.ReadRouters(ctx, topology.VPCRouter(c.VpcID))
 	if err != nil {
@@ -85,7 +87,13 @@ func (w *GuardedNLBWriter) readParents(ctx context.Context, c NLBCandidate) (nlb
 	if len(switches) != 1 || switches[0].ExternalIDs[keySubnetID] != subnet || switches[0].ExternalIDs[keyVPCID] != c.VpcID {
 		return nlbParents{}, fmt.Errorf("%w: no single target switch of %s in %s", ErrNLBEvidence, subnet, c.VpcID)
 	}
-	return nlbParents{tenant: routers[0], target: switches[0]}, nil
+	p := nlbParents{tenant: routers[0], target: switches[0]}
+	if w.Policy != nil {
+		if err := w.readPolicyParents(ctx, c, &p); err != nil {
+			return nlbParents{}, err
+		}
+	}
+	return p, nil
 }
 
 func (w *GuardedNLBWriter) closedTopology(scope string, c NLBCandidate) ovn.NLBTopology {
@@ -104,7 +112,7 @@ func (w *GuardedNLBWriter) closedTopology(scope string, c NLBCandidate) ovn.NLBT
 // row, reference and attachment matches, false when no part exists. Any other
 // state is evidence the writer cannot order after.
 func topologyPresent(want ovn.NLBTopology, g ovn.NLBGraph, witness ovn.NLBRouter, p nlbParents) (bool, error) {
-	if g.Empty() && len(witness.Ports) == 0 && len(witness.StaticRoutes) == 0 {
+	if g.TopologyEmpty() && len(witness.Ports) == 0 && len(witness.StaticRoutes) == 0 {
 		return false, nil
 	}
 	if err := topologyExact(want, g, witness, p); err != nil {

@@ -244,7 +244,20 @@ func TestClassifyNLBResults(t *testing.T) {
 		{Op: ovsdb.OperationUpdate, Table: "Load_Balancer"},
 		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
 	}
+	// adopt guards the witness, the load balancer, the tenant router, the target
+	// switch, the port group and the adopted transit switch.
+	adopt := []ovsdb.Operation{
+		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
+		{Op: ovsdb.OperationWait, Table: "Load_Balancer"},
+		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
+		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
+		{Op: ovsdb.OperationWait, Table: "Port_Group"},
+		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
+		{Op: ovsdb.OperationInsert, Table: "ACL"},
+		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
+	}
 	var (
+		onAdopt  = nlbLayout{lbGuard: true, parents: 4}
 		onCreate = nlbLayout{}
 		onUpdate = nlbLayout{lbGuard: true}
 		onTopo   = nlbLayout{parents: 2, absent: 1}
@@ -284,6 +297,9 @@ func TestClassifyNLBResults(t *testing.T) {
 		{"last parent guard after the load balancer", failAt(7, 3, "timed out"), both, onBoth, ErrNLBParentChanged},
 		{"name guard after the load balancer and parents", failAt(7, 4, "timed out"), both, onBoth, ErrNLBNameTaken},
 		{"parent guard failed for another reason", failAt(7, 2, "syntax error"), both, onBoth, ErrNLBWriteRejected},
+		{"port group guard timed out", failAt(8, 4, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
+		{"adopted transit switch guard timed out", failAt(8, 5, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
+		{"first policy insert after the guards timed out is not a guard", failAt(8, 6, "timed out"), adopt, onAdopt, ErrNLBWriteRejected},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

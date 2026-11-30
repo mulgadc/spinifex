@@ -287,9 +287,9 @@ type mappingCursor struct {
 
 var sourceARNRE = regexp.MustCompile(`^arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\-])+:([a-z]{2}(-gov)?-[a-z]+-\d{1})?:(\d{12})?:(.*)$`)
 
-// listEventSourceMappings pages the caller's mappings in store order. Pages
-// hold at most eventsource.MaxPage mappings, and may be short or empty while
-// a NextMarker remains, since each page also bounds its store scan.
+// listEventSourceMappings pages the caller's mappings in store order, and
+// refuses an EventSourceArn that create refuses. Pages hold at most
+// eventsource.MaxPage mappings and may be short or empty while a NextMarker remains.
 func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, error) {
 	cur := mappingCursor{Version: 1, AccountID: c.AccountID, Region: c.Region}
 	if v, ok, err := singleQuery(c, "FunctionName", "functionName"); err != nil {
@@ -309,6 +309,9 @@ func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, erro
 	} else if ok {
 		if !sourceARNRE.MatchString(v) {
 			return reply{}, invalid("1 validation error detected: Value '%s' at 'eventSourceArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\\-])+:([a-z]{2}(-gov)?-[a-z]+-\\d{1})?:(\\d{12})?:(.*)", v)
+		}
+		if err := checkQueueARN(c.Region, c.AccountID, v); err != nil {
+			return reply{}, err
 		}
 		cur.SourceARN = v
 	}

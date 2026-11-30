@@ -241,6 +241,9 @@ func TestEventSourceMapping_ListRefusesBadMarkerAndMaxItems(t *testing.T) {
 		"MaxItems=10001",
 		"MaxItems=x",
 		"EventSourceArn=orders",
+		"EventSourceArn=" + url.QueryEscape("arn:aws:kinesis:"+gwtest.Region+":"+gwtest.AccountID+":stream/s"),
+		"EventSourceArn=" + url.QueryEscape(queueARN+".fifo"),
+		"EventSourceArn=" + url.QueryEscape("arn:aws:sqs:"+gwtest.Region+":210987654321:orders"),
 		"FunctionName=bad%20name",
 	} {
 		_, err := listMappings(t, e, q)

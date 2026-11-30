@@ -76,6 +76,10 @@ var distroKernelFloors = []distroKernelFloor{
 		reference: "Ubuntu security tracker, linux (noble) CVE-2026-99999",
 	},
 	{
+		distro: "ubuntu", series: "24.04", kernel: "6.17", version: "6.17.0-1022.22",
+		reference: "Ubuntu security tracker, linux-nvidia-6.17 (noble) CVE-2026-99999",
+	},
+	{
 		distro: "ubuntu", series: "22.04", kernel: "6.8", version: "6.8.0-52.53~22.04.1",
 		reference: "Ubuntu security tracker, linux-hwe-6.8 (jammy) CVE-2026-99999",
 	},

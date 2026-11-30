@@ -55,7 +55,7 @@ func (p *Participant) Inventory(ctx context.Context, req *accountlifecyclev1.Inv
 	if err := checkAccount(req.AccountID); err != nil {
 		return nil, err
 	}
-	classes, _ := p.read(ctx, req.AccountID)
+	classes := p.read(ctx, req.AccountID)
 	return &accountlifecyclev1.InventoryReply{
 		AccountID: req.AccountID, Participant: migrationv1.ParticipantName,
 		DeclarationVersion: migrationv1.DeclarationVersion, ContractVersion: accountlifecyclev1.ContractVersion,
@@ -63,9 +63,9 @@ func (p *Participant) Inventory(ctx context.Context, req *accountlifecyclev1.Inv
 	}, nil
 }
 
-// Terminate seals the account and returns what remains. The seal is the
-// cleanup obligation: every node's executor sweep retires each sealed account,
-// so the command marks, drains and deletes nothing. The engine repeats it.
+// Terminate seals the account and returns. The seal is the cleanup
+// obligation: every node's executor sweep retires each sealed account. The
+// command reads no record; the engine reads the inventory after it.
 func (p *Participant) Terminate(ctx context.Context, req *accountlifecyclev1.TerminateRequest, _ string) (*accountlifecyclev1.TerminateReply, error) {
 	if err := checkAccount(req.AccountID); err != nil {
 		return nil, err
@@ -80,35 +80,48 @@ func (p *Participant) Terminate(ctx context.Context, req *accountlifecyclev1.Ter
 	if p.cache != nil {
 		p.cache.DropAccount(account)
 	}
-	classes, blocked := p.read(ctx, account)
 	return &accountlifecyclev1.TerminateReply{
 		AccountID: account, Participant: migrationv1.ParticipantName,
 		DeclarationVersion: migrationv1.DeclarationVersion, ContractVersion: accountlifecyclev1.ContractVersion,
-		Classes: classes, Blocked: blocked,
+		Classes: p.presence(ctx, account),
 	}, nil
 }
 
-// read builds the class reports and the records whose owner has not stopped.
-// A store failure, an unreadable record or a key of no declared kind makes a
-// class incomplete, never clean.
-func (p *Participant) read(ctx context.Context, account string) ([]accountlifecyclev1.ClassReport, []accountlifecyclev1.BlockedItem) {
+// presence reports every class from the bucket's existence alone: clean when
+// the bucket is gone, present while it exists, and incomplete when unknown.
+func (p *Participant) presence(ctx context.Context, account string) []accountlifecyclev1.ClassReport {
+	_, err := store.Open(ctx, p.js, account)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return allClasses(accountlifecyclev1.StatusClean)
+	case err != nil:
+		slog.WarnContext(ctx, "Migration bucket read failed", "accountID", account, "err", err)
+		return allClasses(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
+	}
+	return allClasses(accountlifecyclev1.StatusPresent, accountlifecyclev1.ReasonDraining)
+}
+
+// read builds the class reports. A store failure, an unreadable record or a
+// key of no declared kind makes a class incomplete, never clean. A class with
+// a job owner that has not stopped names that reason.
+func (p *Participant) read(ctx context.Context, account string) []accountlifecyclev1.ClassReport {
 	all := allClasses
 
 	s, err := store.Open(ctx, p.js, account)
 	if errors.Is(err, store.ErrNotFound) {
-		return all(accountlifecyclev1.StatusClean), nil
+		return all(accountlifecyclev1.StatusClean)
 	}
 	if err != nil {
 		slog.WarnContext(ctx, "Migration inventory read failed", "accountID", account, "err", err)
-		return all(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError), nil
+		return all(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
 	}
 	listing, err := s.List(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "Migration inventory read failed", "accountID", account, "err", err)
-		return all(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError), nil
+		return all(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
 	}
 	if listing.Unknown > 0 {
-		return all(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonUnreadableRecord), nil
+		return all(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonUnreadableRecord)
 	}
 
 	kinds := store.Kinds()
@@ -120,21 +133,19 @@ func (p *Participant) read(ctx context.Context, account string) ([]accountlifecy
 			running[e.Record.Kind]++
 		}
 	}
-	var blocked []accountlifecyclev1.BlockedItem
 	for _, kind := range kinds {
 		r := accountlifecyclev1.ClassReport{Class: kind, Remaining: counts[kind], Status: accountlifecyclev1.StatusPresent}
 		switch {
 		case listing.Unreadable[kind] > 0:
 			r.Status, r.Reasons = accountlifecyclev1.StatusIncomplete, []string{accountlifecyclev1.ReasonUnreadableRecord}
+		case running[kind] > 0:
+			r.Reasons = []string{accountlifecyclev1.ReasonOwnerNotStopped}
 		case counts[kind] == 0:
 			r.Reasons = []string{accountlifecyclev1.ReasonDraining}
 		}
 		out = append(out, r)
-		if n := running[kind]; n > 0 {
-			blocked = append(blocked, accountlifecyclev1.BlockedItem{Class: kind, Reason: accountlifecyclev1.ReasonOwnerNotStopped, Count: n})
-		}
 	}
-	return out, blocked
+	return out
 }
 
 // allClasses reports every owned class with one status.

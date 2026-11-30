@@ -219,7 +219,10 @@ func TestS8_TerminationReturnsBeforeTheOwnerDrains(t *testing.T) {
 	claimed(t, s, "copy-task", "ct-1", "n2")
 
 	reply := terminate(t, a.part)
-	assert.Equal(t, []accountlifecyclev1.BlockedItem{{Class: "copy-task", Reason: accountlifecyclev1.ReasonOwnerNotStopped, Count: 1}}, reply.Blocked)
+	assert.Empty(t, reply.Blocked)
+	for _, c := range reply.Classes {
+		assert.Equal(t, accountlifecyclev1.StatusPresent, c.Status, "the bucket still exists")
+	}
 	assert.Zero(t, a.objs.callCount(), "the command deletes no object")
 	l, err := s.List(t.Context())
 	require.NoError(t, err)
@@ -242,7 +245,7 @@ func TestS8_TerminationReturnsBeforeTheOwnerDrains(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, e.Record.DeleteRequested)
 	assert.NotContains(t, a.objs.prefixes(), "migration/111122223333/copy-task/ct-1/", "nothing of an owned record is deleted")
-	assert.NotEmpty(t, terminate(t, a.part).Blocked)
+	assert.Equal(t, []string{accountlifecyclev1.ReasonOwnerNotStopped}, inv["copy-task"].Reasons)
 
 	_, err = s.RecordStopped(t.Context(), "copy-task", "ct-1", "n2")
 	require.NoError(t, err)
@@ -573,4 +576,47 @@ func TestS7_UnreadSealAfterCreateKeepsTheRecord(t *testing.T) {
 	e, err := s.Get(t.Context(), "connection", "c-1")
 	require.NoError(t, err, "the record survives the sweep")
 	assert.False(t, e.Record.DeleteRequested)
+}
+
+// scanCountingJS counts the key scans of the account bucket.
+type scanCountingJS struct {
+	jetstream.JetStream
+
+	scans *int
+}
+
+type scanCountingKV struct {
+	jetstream.KeyValue
+
+	scans *int
+}
+
+func (j scanCountingJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	kv, err := j.JetStream.KeyValue(ctx, bucket)
+	if err != nil || bucket != store.BucketName(acct) {
+		return kv, err
+	}
+	return scanCountingKV{KeyValue: kv, scans: j.scans}, nil
+}
+
+func (k scanCountingKV) WatchAll(ctx context.Context, opts ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	*k.scans++
+	return k.KeyValue.WatchAll(ctx, opts...)
+}
+
+// Verifies: ADR-0003:S8. The command does no work that grows with the
+// account: it never scans the records, and the inventory route does.
+func TestS8_TerminateNeverScansTheRecords(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	seed(t, js, store.Record{Kind: "connection", ID: "c-1"}, store.Record{Kind: "assessment", ID: "a-1"})
+	var scans int
+	p, err := New(scanCountingJS{JetStream: js, scans: &scans}, terminating{acct: true}, nil, func() time.Time { return t0 })
+	require.NoError(t, err)
+
+	reply := terminate(t, p)
+	assert.Zero(t, scans, "the command lists no key")
+	assert.False(t, allClean(reply.Classes))
+
+	inventory(t, p)
+	assert.Equal(t, 1, scans, "the inventory lists the keys")
 }

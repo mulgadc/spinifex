@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -77,7 +78,13 @@ func TestBuildDirectBootConfig_ArgvUnchanged(t *testing.T) {
 			require.NoError(t, err)
 			cmd, err := cfg.Execute()
 			require.NoError(t, err)
-			assert.Equal(t, c.want(run), cmd.Args[1:])
+			// QEMU execs through the setpriv wrapper: the argv after the
+			// wrapper's "--" and the resolved QEMU binary is the guest argv,
+			// and the wrapper flags are pinned beside it.
+			sep := slices.Index(cmd.Args, "--")
+			require.NotEqual(t, -1, sep)
+			assert.Equal(t, []string{"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs"}, cmd.Args[1:sep])
+			assert.Equal(t, c.want(run), cmd.Args[sep+2:])
 			for _, e := range cfg.FwCfg {
 				assert.NoError(t, os.Remove(e.File))
 			}

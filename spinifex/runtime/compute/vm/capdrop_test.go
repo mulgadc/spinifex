@@ -123,11 +123,10 @@ func passwordlessSudo() bool {
 func reexecSeeded(t *testing.T, prefix ...string) {
 	t.Helper()
 
-	dir, err := os.MkdirTemp("", "capdrop-reexec-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	// t.TempDir keeps the cleanup, and the explicit 0711 makes the directory
+	// traversable without being listable: the switched identity reaches the
+	// copied binary but cannot enumerate anything else in the tree.
+	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o711); err != nil {
 		t.Fatal(err)
 	}
@@ -203,12 +202,12 @@ func parseCapabilityMasks(f *os.File) (map[string]uint64, error) {
 	for scanner.Scan() {
 		line := scanner.Text()
 		for _, field := range []string{"CapInh", "CapPrm", "CapEff", "CapAmb"} {
-			if strings.HasPrefix(line, field+":") {
-				v, err := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, field+":")), 16, 64)
+			if v, ok := strings.CutPrefix(line, field+":"); ok {
+				n, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
 				if err != nil {
 					return nil, err
 				}
-				masks[field] = v
+				masks[field] = n
 			}
 		}
 	}

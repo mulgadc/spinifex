@@ -512,6 +512,15 @@ func SetKVMAvailableForTest(tb testing.TB, present bool) {
 }
 
 func (cfg *Config) Execute() (*exec.Cmd, error) {
+	// Fail fast on the wrapper before any argv work: a missing setpriv is a
+	// pre-process error that the caller already wraps with
+	// errQEMUNotStarted, keeping the UEFI rollback semantics, and the
+	// failure's meaning (nothing exec'd) survives the arg building below.
+	setpriv, err := exec.LookPath("setpriv")
+	if err != nil {
+		return nil, fmt.Errorf("resolve setpriv: %w", err)
+	}
+
 	args := []string{}
 
 	// debug-threads=on makes QEMU name its threads after what they do, so a
@@ -709,7 +718,18 @@ func (cfg *Config) Execute() (*exec.Cmd, error) {
 
 	slog.Info("Executing QEMU command:", "cmd", qemuBinary, "args", args)
 
-	cmd := exec.Command(qemuBinary, args...)
+	// QEMU is exec'd through setpriv with every ambient and inheritable
+	// capability cleared and no-new-privs set: the exec'd QEMU starts with
+	// no capabilities — with no file capabilities on the qemu binaries,
+	// clearing ambient and inheritable leaves the child's permitted set
+	// empty, and NNP blocks any later gain through exec. The bounding set is
+	// left untouched: with permitted empty and NNP set it cannot be
+	// exercised, and the daemon could not drop it. setpriv changes no
+	// descriptors, so image and hard-kill fds and ExtraFiles pass through
+	// exec unchanged, and NNP does not affect fds.
+	cmd := exec.Command(setpriv, append([]string{
+		"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs", "--", qemuBinary,
+	}, args...)...)
 
 	//cmd.Stdout = os.Stdout
 	//cmd.Stderr = os.Stderr

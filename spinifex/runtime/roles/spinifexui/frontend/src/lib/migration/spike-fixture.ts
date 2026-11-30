@@ -896,7 +896,7 @@ export const SPIKE_FIXTURE: SpikeFixture = {
         "ownership controls BucketOwnerEnforced: target answers An error occurred (NotImplemented) when calling the PutBucketOwnershipControls operation: The ownershipControls sub-reso; BucketOwnerEnforced is the AWS default",
         "object tags are not copied: target answers An error occurred (NotImplemented) when calling the PutObjectTagging operation: The tagging sub-resource is not implemen",
         "objects copied without create-only writes: If-None-Match answers An error occurred (NotImplemented) when calling the PutObject operation: Conditional writes and deletes are not implemen",
-        "one managed pass after writes stop, in the copy task, into a bucket that the task creates; stage full adopts it with an import block",
+        "one managed pass in the copy task, into a bucket that the task creates; the apply adopts it with an import block",
       ],
       Evidence: ["out/03-probe-s3.txt"],
     },

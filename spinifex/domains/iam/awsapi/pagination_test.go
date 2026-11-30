@@ -292,7 +292,7 @@ func TestListPolicies_PagesAfterUsageFilter(t *testing.T) {
 // A Marker that decodes but names no version would match no position, so the
 // page walk would end early with IsTruncated=false.
 func TestListPolicyVersions_RejectsMarkerThatIsNotAVersion(t *testing.T) {
-	for _, marker := range []string{"Zm9v", "djA", "MQ"} { // "foo", "v0", "1"
+	for _, marker := range []string{"Zm9v", "djA", "MQ", "djAx"} { // "foo", "v0", "1", "v01"
 		t.Run(marker, func(t *testing.T) {
 			svc := &listStub{versions: []string{"v1", "v2"}}
 			_, err := iamawsapi.ListPolicyVersions(testAccountID, &iam.ListPolicyVersionsInput{PolicyArn: aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"), Marker: aws.String(marker)}, svc)

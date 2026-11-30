@@ -3,7 +3,7 @@ package awsapi
 import (
 	"errors"
 	"fmt"
-	"strings"
+	"strconv"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/iam"
@@ -70,7 +70,7 @@ func ListPolicyVersions(accountID string, input *iam.ListPolicyVersionsInput, sv
 	if err != nil {
 		return nil, err
 	}
-	if p.resuming && (!strings.HasPrefix(p.after, "v") || versionNumber(p.after) < 1) {
+	if n := versionNumber(p.after); p.resuming && (n < 1 || p.after != "v"+strconv.Itoa(n)) {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker.")
 	}
 	out, err := svc.ListPolicyVersions(accountID, input)

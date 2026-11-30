@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -293,7 +292,6 @@ var sourceARNRE = regexp.MustCompile(`^arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\-])+:(
 // a NextMarker remains, since each page also bounds its store scan.
 func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, error) {
 	cur := mappingCursor{Version: 1, AccountID: c.AccountID, Region: c.Region}
-	qualifier := ""
 	if v, ok, err := singleQuery(c, "FunctionName", "functionName"); err != nil {
 		return reply{}, err
 	} else if ok {
@@ -301,7 +299,7 @@ func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, erro
 		if err != nil {
 			return reply{}, err
 		}
-		cur.FunctionName, qualifier = name, q
+		cur.FunctionName = name
 		if q != "" {
 			cur.FunctionName = name + ":" + q
 		}
@@ -340,7 +338,7 @@ func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, erro
 	}
 	match := func(m eventsource.Mapping) bool {
 		return m.AccountID == c.AccountID && m.Region == c.Region &&
-			(cur.FunctionName == "" || (qualifier == "" && m.FunctionName == cur.FunctionName)) &&
+			(cur.FunctionName == "" || m.FunctionName == cur.FunctionName) &&
 			(cur.SourceARN == "" || m.EventSourceARN == cur.SourceARN)
 	}
 	page, next, err := store.Page(ctx, cur.After, maxItems, match)
@@ -372,7 +370,7 @@ func decodeMappingCursor(marker string, want mappingCursor) (uint64, error) {
 		return 0, bad
 	}
 	var got mappingCursor
-	if err := json.Unmarshal(data, &got); err != nil || got.After == 0 || got.After == math.MaxUint64 {
+	if err := json.Unmarshal(data, &got); err != nil || got.After == 0 {
 		return 0, bad
 	}
 	after := got.After

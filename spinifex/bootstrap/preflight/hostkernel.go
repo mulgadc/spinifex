@@ -133,7 +133,13 @@ var (
 	osReleaseAt = func(root string) (id, versionID string, err error) {
 		f, err := os.Open(filepath.Join(root, "etc/os-release"))
 		if err != nil {
-			return "", "", err
+			// systemd's second location: /usr/lib/os-release carries the same
+			// fields on images that ship no /etc copy, so an unreadable /etc
+			// path is not yet an unreadable host.
+			f, err = os.Open(filepath.Join(root, "usr/lib/os-release"))
+			if err != nil {
+				return "", "", err
+			}
 		}
 		defer f.Close()
 		sc := bufio.NewScanner(f)
@@ -471,6 +477,15 @@ func checkHostKernel(root string) Result {
 
 	id, versionID, osErr := osReleaseAt(root)
 
+	// A host whose OS release cannot be read is a kernel the check cannot
+	// place: fail closed before the ladder runs, because a distro build
+	// below its package floor would otherwise pass on its base release. The
+	// ladder is the evidence only for a host whose distro is identified and
+	// uncovered by the floor table.
+	if osErr != nil {
+		return kernelUnverified(rel, fmt.Sprintf("cannot read the OS release (%v)", osErr))
+	}
+
 	// Debian-family kernels: the package version carries the upstream
 	// release, so the upstream floors verify it directly.
 	if id == "debian" {
@@ -492,9 +507,6 @@ func checkHostKernel(root string) Result {
 				Status: OK,
 				Detail: fmt.Sprintf("upstream %s is at or after the %s-series fix floor %s, carrying upstream %s", rel, series, floor, kernelFixCommit),
 			}
-		}
-		if osErr != nil {
-			return kernelUnverified(rel, fmt.Sprintf("cannot read the OS release (%v)", osErr))
 		}
 		series, ok := upstreamSeries(rel)
 		if !ok {

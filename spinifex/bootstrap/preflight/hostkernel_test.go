@@ -179,9 +179,9 @@ func sign(i int) int {
 }
 
 func TestCheckHostKernel_UpstreamRelease(t *testing.T) {
-	// A mainline or upstream-stable release verifies on its own, without any
-	// distro evidence at all.
-	root := kernelFixture(t, "6.12.113", "", "")
+	// A mainline or upstream-stable release verifies on its own, on a distro
+	// no floor table covers: the ladder is the evidence exactly there.
+	root := kernelFixture(t, "6.12.113", "fedora", "41")
 	r := checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
 	assert.Equal(t, "host-kernel", r.Kind)
@@ -355,10 +355,32 @@ func TestCheckHostKernel_ReleaseCandidateFailsClosed(t *testing.T) {
 	// A release candidate is below its final release whatever its numbers
 	// say: 7.3.0-rc1 does not carry a fix that landed in 7.3.0, so it fails
 	// the upstream ladder and looks for distro evidence.
-	root := kernelFixture(t, "7.3.0-rc1", "", "")
+	root := kernelFixture(t, "7.3.0-rc1", "fedora", "41")
 	r := checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, kernelFixCommit)
+}
+
+func TestCheckHostKernel_MissingOSRelease(t *testing.T) {
+	// A host whose OS release is unreadable is a kernel the check cannot
+	// place: it fails closed before the ladder runs, because a distro build
+	// below its package floor would otherwise pass on its base release —
+	// even one whose base string reads past the mainline floor.
+	root := kernelFixture(t, "7.4.1-custom", "", "")
+	r := checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status, "detail: %s", r.Detail)
+	assert.Contains(t, r.Detail, "cannot read the OS release")
+}
+
+func TestCheckHostKernel_OsReleaseFallback(t *testing.T) {
+	// Images that ship no /etc/os-release carry the same fields at systemd's
+	// second location: the distro is identified from there and the check
+	// proceeds — here to the ladder, on a distro no floor table covers.
+	root := kernelFixture(t, "7.4.1-custom", "", "")
+	writeKernelFile(t, root, "usr/lib/os-release", "ID=arch\nVERSION_ID=rolling\n")
+	r := checkHostKernel(root)
+	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
+	assert.Contains(t, r.Detail, "7.4-series fix floor 7.3")
 }
 
 func TestCheckHostKernel_MissingPackage(t *testing.T) {

@@ -55,7 +55,7 @@ func ListRoles(accountID string, input *iam.ListRolesInput, svc iamdomain.IAMSer
 	if err != nil {
 		return nil, err
 	}
-	out.Roles, out.Marker = paginate(p, out.Roles, roleKey)
+	out.Roles, out.Marker = pageByKey(p, out.Roles, roleKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	encodeRoleDocuments(out.Roles...)
 	return out, nil
@@ -155,7 +155,7 @@ func ListAttachedRolePolicies(accountID string, input *iam.ListAttachedRolePolic
 	if err != nil {
 		return nil, err
 	}
-	out.AttachedPolicies, out.Marker = paginate(p, out.AttachedPolicies, attachedPolicyKey)
+	out.AttachedPolicies, out.Marker = pageByKey(p, out.AttachedPolicies, attachedPolicyKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -221,7 +221,7 @@ func ListRolePolicies(accountID string, input *iam.ListRolePoliciesInput, svc ia
 	if err != nil {
 		return nil, err
 	}
-	out.PolicyNames, out.Marker = paginate(p, out.PolicyNames, aws.StringValue)
+	out.PolicyNames, out.Marker = pageByKey(p, out.PolicyNames, aws.StringValue)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -264,7 +264,7 @@ func ListRoleTags(accountID string, input *iam.ListRoleTagsInput, svc iamdomain.
 	if err != nil {
 		return nil, err
 	}
-	out.Tags, out.Marker = paginate(p, out.Tags, tagKey)
+	out.Tags, out.Marker = pageByKey(p, out.Tags, tagKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

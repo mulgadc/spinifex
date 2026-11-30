@@ -32,7 +32,7 @@ func ListAccessKeys(accountID string, input *iam.ListAccessKeysInput, svc iamdom
 	if err != nil {
 		return nil, err
 	}
-	out.AccessKeyMetadata, out.Marker = paginate(p, out.AccessKeyMetadata, accessKeyKey)
+	out.AccessKeyMetadata, out.Marker = pageByKey(p, out.AccessKeyMetadata, accessKeyKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

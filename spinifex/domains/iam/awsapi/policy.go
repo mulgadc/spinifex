@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/iam"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
 // The model's arnType length bounds.
@@ -130,7 +131,7 @@ func ListPolicies(accountID string, input *iam.ListPoliciesInput, svc iamdomain.
 	if err != nil {
 		return nil, err
 	}
-	out.Policies, out.Marker = paginate(p, out.Policies, policyKey)
+	out.Policies, out.Marker = pageByKey(p, out.Policies, policyKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -183,7 +184,7 @@ type policyEntity struct {
 	user  *iam.PolicyUser
 }
 
-func pageEntitiesForPolicy(p pager, out *iam.ListEntitiesForPolicyOutput) {
+func pageEntitiesForPolicy(p paging.Request, out *iam.ListEntitiesForPolicyOutput) {
 	all := make([]policyEntity, 0, len(out.PolicyGroups)+len(out.PolicyRoles)+len(out.PolicyUsers))
 	for _, g := range out.PolicyGroups {
 		all = append(all, policyEntity{key: iam.EntityTypeGroup + "\x00" + aws.StringValue(g.GroupName), group: g})
@@ -195,7 +196,7 @@ func pageEntitiesForPolicy(p pager, out *iam.ListEntitiesForPolicyOutput) {
 		all = append(all, policyEntity{key: iam.EntityTypeUser + "\x00" + aws.StringValue(u.UserName), user: u})
 	}
 
-	page, marker := paginate(p, all, func(e policyEntity) string { return e.key })
+	page, marker := pageByKey(p, all, func(e policyEntity) string { return e.key })
 	out.PolicyGroups, out.PolicyRoles, out.PolicyUsers = []*iam.PolicyGroup{}, []*iam.PolicyRole{}, []*iam.PolicyUser{}
 	for _, e := range page {
 		switch {
@@ -254,7 +255,7 @@ func ListAttachedUserPolicies(accountID string, input *iam.ListAttachedUserPolic
 	if err != nil {
 		return nil, err
 	}
-	out.AttachedPolicies, out.Marker = paginate(p, out.AttachedPolicies, attachedPolicyKey)
+	out.AttachedPolicies, out.Marker = pageByKey(p, out.AttachedPolicies, attachedPolicyKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -297,7 +298,7 @@ func ListPolicyTags(accountID string, input *iam.ListPolicyTagsInput, svc iamdom
 	if err != nil {
 		return nil, err
 	}
-	out.Tags, out.Marker = paginate(p, out.Tags, tagKey)
+	out.Tags, out.Marker = pageByKey(p, out.Tags, tagKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

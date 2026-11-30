@@ -140,8 +140,11 @@ func TestEventSourceMapping_ConcurrentDuplicateCreatesYieldOneMapping(t *testing
 }
 
 type mappingPage struct {
-	EventSourceMappings []struct{ UUID, FunctionArn, EventSourceArn string }
-	NextMarker          string
+	EventSourceMappings []struct {
+		FunctionArn    string `json:"FunctionArn"`
+		EventSourceArn string `json:"EventSourceArn"`
+	} `json:"EventSourceMappings"`
+	NextMarker string `json:"NextMarker"`
 }
 
 func listMappings(t *testing.T, e *env, query string) (mappingPage, error) {

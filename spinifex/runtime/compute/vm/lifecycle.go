@@ -612,6 +612,14 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	processChan := make(chan int, 1)
 	exitChan := make(chan int, 1)
 	startupConfirmed := make(chan bool, 1)
+	// The wrapper's own diagnostic is the positive evidence that a launch
+	// failure happened before QEMU exec'd: setpriv prefixes every failure it
+	// reports with its name, and QEMU's stderr never carries that prefix.
+	// The stderr reader sends the first diagnostic line here and closes done
+	// when the stream ends, so the startup race reads it after the child is
+	// reaped and the stream has drained.
+	wrapperDiag := make(chan string, 1)
+	wrapperDone := make(chan struct{})
 
 	go func() {
 		cmd, err := launchCfg.Execute()
@@ -659,8 +667,15 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			slog.Info("QEMU stderr reader started")
 			for scanner.Scan() {
 				line := scanner.Text()
+				if strings.HasPrefix(line, "setpriv:") {
+					select {
+					case wrapperDiag <- line:
+					default:
+					}
+				}
 				slog.Log(context.Background(), qemuStderrLevel(line), "[qemu-stderr]", "line", line)
 			}
+			close(wrapperDone)
 		}()
 
 		processChan <- cmd.Process.Pid
@@ -722,17 +737,20 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		select {
 		case code := <-exitChan:
 			startupConfirmed <- false
-			if code == 126 || code == 127 {
-				// The wrapper failed before QEMU exec'd: no guest can have
-				// run, so the not-started classification holds and the UEFI
-				// rollback runs. setpriv's own diagnostic — a rejected
-				// privilege change or a missing QEMU — is on the instance's
-				// console log stderr stream.
-				errorMsg := fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d); the wrapper's diagnostic is on the instance's console log", errQEMUNotStarted, code)
-				slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
-				return errorMsg
+			// The wrapper's stderr may still be draining when Wait returns;
+			// give the reader a moment, then take whatever diagnostic has
+			// landed.
+			select {
+			case <-wrapperDone:
+			case <-time.After(500 * time.Millisecond):
 			}
-			errorMsg := fmt.Errorf("qemu exited during startup (code=%d)", code)
+			diag := ""
+			select {
+			case d := <-wrapperDiag:
+				diag = d
+			default:
+			}
+			errorMsg := wrapperExitError(code, diag)
 			slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
 			return errorMsg
 		case <-timeoutTimer.C:
@@ -753,6 +771,19 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	}
 
 	return nil
+}
+
+// wrapperExitError classifies a startup exit. A wrapper diagnostic on
+// stderr is positive evidence the failure was setpriv's, before QEMU exec'd:
+// no guest can have run, so the error carries errQEMUNotStarted and the UEFI
+// rollback runs. QEMU's own exit codes stay on the may-have-run path, since
+// once setpriv execs, the status belongs to QEMU and could belong to a guest
+// that already wrote pending state.
+func wrapperExitError(code int, diag string) error {
+	if diag != "" {
+		return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d): %s", errQEMUNotStarted, code, diag)
+	}
+	return fmt.Errorf("qemu exited during startup (code=%d)", code)
 }
 
 // findFreePort is a var so tests can swap in a stub to reach callers' failure

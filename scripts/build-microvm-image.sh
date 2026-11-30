@@ -165,10 +165,6 @@ for kver_dir in "$CHROOT_DIR/lib/modules"/*/; do
 done
 
 microvm_strip_rootfs
-# lb-agent is the one binary outside the library's strip paths.
-find "$CHROOT_DIR/usr/local/bin" -type f 2>/dev/null | while read -r bin; do
-    strip --strip-all "$bin" 2>/dev/null || true
-done
 microvm_stage_kernel
 microvm_pack_initramfs
 

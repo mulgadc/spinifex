@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
 const testAccountID = "123456789012"
@@ -89,26 +90,8 @@ func TestPaginate(t *testing.T) {
 		mapping("arn:0"), mapping("arn:1"), mapping("arn:2"), mapping("arn:3"), mapping("arn:4"),
 	}
 
-	// First page of 2, expect a next token.
-	page, next, err := paginate(all, nil, aws.Int64(2))
-	require.NoError(t, err)
-	assert.Len(t, page, 2)
-	assert.Equal(t, "2", next)
-
-	// Follow the token to the middle page.
-	page, next, err = paginate(all, aws.String("2"), aws.Int64(2))
-	require.NoError(t, err)
-	assert.Len(t, page, 2)
-	assert.Equal(t, "4", next)
-
-	// Last partial page: no next token.
-	page, next, err = paginate(all, aws.String("4"), aws.Int64(2))
-	require.NoError(t, err)
-	assert.Len(t, page, 1)
-	assert.Empty(t, next)
-
 	// Default page size returns everything in one page.
-	page, next, err = paginate(all, nil, nil)
+	page, next, err := paginate(all, nil, nil)
 	require.NoError(t, err)
 	assert.Len(t, page, 5)
 	assert.Empty(t, next)
@@ -117,12 +100,40 @@ func TestPaginate(t *testing.T) {
 	page, next, err = paginate(all, nil, aws.Int64(1))
 	require.NoError(t, err)
 	assert.Len(t, page, 1)
-	assert.Equal(t, "1", next)
+	assert.NotEmpty(t, next)
 
 	page, next, err = paginate(all, nil, aws.Int64(100))
 	require.NoError(t, err)
 	assert.Len(t, page, 5)
 	assert.Empty(t, next)
+}
+
+// A token resumes at the first ARN not below the one it names, so deleting a
+// resource between pages neither skips nor repeats a result.
+func TestPaginate_WalkSurvivesDeletionBetweenPages(t *testing.T) {
+	all := []*rgt.ResourceTagMapping{
+		mapping("arn:4"), mapping("arn:0"), mapping("arn:3"), mapping("arn:1"), mapping("arn:2"),
+	}
+
+	page, next, err := paginate(all, nil, aws.Int64(2))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"arn:0", "arn:1"}, arnsOf(page))
+	require.NotEmpty(t, next)
+
+	// arn:1 (already returned) and arn:2 (the next page's first item) go away.
+	remaining := []*rgt.ResourceTagMapping{mapping("arn:4"), mapping("arn:0"), mapping("arn:3")}
+	page, next, err = paginate(remaining, aws.String(next), aws.Int64(2))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"arn:3", "arn:4"}, arnsOf(page))
+	assert.Empty(t, next)
+}
+
+func arnsOf(mappings []*rgt.ResourceTagMapping) []string {
+	out := make([]string, 0, len(mappings))
+	for _, m := range mappings {
+		out = append(out, aws.StringValue(m.ResourceARN))
+	}
+	return out
 }
 
 // AWS accepts ResourcesPerPage of 1 to 100 and reports out-of-range or
@@ -140,6 +151,7 @@ func TestPaginate_RejectsInvalidInputAsInvalidParameterException(t *testing.T) {
 		"max int64 page with offset": {token: aws.String("1"), perPage: aws.Int64(math.MaxInt64)},
 		"non-numeric token":          {token: aws.String("not-a-number")},
 		"negative token":             {token: aws.String("-1")},
+		"forged offset token":        {token: aws.String("999999")},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -172,13 +184,14 @@ func TestGetResources_MergesFiltersSortsPaginates(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, res.ResourceTagMappingList, 1)
 	assert.Equal(t, "arn:ec2:b", aws.StringValue(res.ResourceTagMappingList[0].ResourceARN))
-	assert.Equal(t, "1", aws.StringValue(res.PaginationToken))
+	token := aws.StringValue(res.PaginationToken)
+	require.NotEmpty(t, token)
 
 	// Follow the token: last page, arn:elb:c, empty token.
 	body = mustJSON(t, rgt.GetResourcesInput{
 		TagFilters:       []*rgt.TagFilter{tagFilter("elbv2.k8s.aws/cluster", "prod")},
 		ResourcesPerPage: aws.Int64(1),
-		PaginationToken:  aws.String("1"),
+		PaginationToken:  aws.String(token),
 	})
 	out, err = agg.GetResources(context.Background(), testAccountID, body)
 	require.NoError(t, err)
@@ -187,6 +200,50 @@ func TestGetResources_MergesFiltersSortsPaginates(t *testing.T) {
 	require.Len(t, res.ResourceTagMappingList, 1)
 	assert.Equal(t, "arn:elb:c", aws.StringValue(res.ResourceTagMappingList[0].ResourceARN))
 	assert.Empty(t, aws.StringValue(res.PaginationToken))
+}
+
+func TestGetResources_ResourceARNListNarrowsResult(t *testing.T) {
+	agg := NewAggregator(&fakeLister{out: []TaggedResource{
+		{ARN: "arn:a", Tags: map[string]string{"k": "1"}},
+		{ARN: "arn:b", Tags: map[string]string{"k": "2"}},
+		{ARN: "arn:c", Tags: map[string]string{"k": "3"}},
+	}})
+	body := mustJSON(t, rgt.GetResourcesInput{
+		ResourceARNList: aws.StringSlice([]string{"arn:c", "arn:a", "arn:missing"}),
+	})
+	out, err := agg.GetResources(context.Background(), testAccountID, body)
+	require.NoError(t, err)
+	res, ok := out.(*rgt.GetResourcesOutput)
+	require.True(t, ok)
+	assert.Equal(t, []string{"arn:a", "arn:c"}, arnsOf(res.ResourceTagMappingList))
+	assert.Empty(t, aws.StringValue(res.PaginationToken))
+}
+
+// AWS refuses ResourceARNList with a filter or a pagination parameter, and
+// outside its 1-100 length, as InvalidParameterException.
+func TestGetResources_ResourceARNListRefusedCombinations(t *testing.T) {
+	arns := aws.StringSlice([]string{"arn:a"})
+	tooMany := make([]*string, maxResourceARNs+1)
+	for i := range tooMany {
+		tooMany[i] = aws.String("arn:x")
+	}
+	cases := map[string]rgt.GetResourcesInput{
+		"with TagFilters":          {ResourceARNList: arns, TagFilters: []*rgt.TagFilter{tagFilter("k")}},
+		"with ResourceTypeFilters": {ResourceARNList: arns, ResourceTypeFilters: aws.StringSlice([]string{"ec2"})},
+		"with ResourcesPerPage":    {ResourceARNList: arns, ResourcesPerPage: aws.Int64(10)},
+		"with TagsPerPage":         {ResourceARNList: arns, TagsPerPage: aws.Int64(100)},
+		"with PaginationToken":     {ResourceARNList: arns, PaginationToken: aws.String(paging.EncodeToken("arn:a"))},
+		"empty list":               {ResourceARNList: []*string{}},
+		"above 100 ARNs":           {ResourceARNList: tooMany},
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := NewAggregator(&fakeLister{}).GetResources(context.Background(), testAccountID, mustJSON(t, in))
+			code, ok := awserrors.ResolveErrorCode(err)
+			require.True(t, ok, "error %v carries no AWS code", err)
+			assert.Equal(t, "InvalidParameterException", code)
+		})
+	}
 }
 
 func TestGetResources_ResourceTypeFiltersLowercasedAndPassed(t *testing.T) {

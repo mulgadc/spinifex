@@ -127,9 +127,9 @@ describe("LifecyclePolicyEditor", () => {
       seed(POLICY),
     )
     fireEvent.click(screen.getByRole("button", { name: "Preview" }))
-    await waitFor(() =>
-      expect(screen.getByText(/1 image would expire/)).toBeInTheDocument(),
-    )
+    await waitFor(() => {
+      expect(screen.getByText(/1 image would expire/)).toBeInTheDocument()
+    })
     expect(send.mock.calls[0]![0].input).toStrictEqual({ repositoryName: REPO })
     expect(screen.getByText("old")).toBeInTheDocument()
   })

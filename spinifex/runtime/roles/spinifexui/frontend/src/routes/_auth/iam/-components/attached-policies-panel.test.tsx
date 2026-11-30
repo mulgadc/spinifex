@@ -133,11 +133,11 @@ describe("AttachedPoliciesPanel", () => {
       UserName: NAME,
       PolicyArn: AVAILABLE_ARN,
     })
-    await waitFor(() =>
+    await waitFor(() => {
       expect(
         screen.queryByText("Select a policy to attach:"),
-      ).not.toBeInTheDocument(),
-    )
+      ).not.toBeInTheDocument()
+    })
   })
 
   it("detaches a policy via DetachUserPolicy", async () => {
@@ -202,9 +202,9 @@ describe("AttachedPoliciesPanel", () => {
     await expect(
       screen.findByText("Failed to detach policy"),
     ).resolves.toBeInTheDocument()
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Detach" })).toBeEnabled(),
-    )
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Detach" })).toBeEnabled()
+    })
   })
 
   it("attaches via AttachRolePolicy for a role", async () => {

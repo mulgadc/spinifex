@@ -614,10 +614,12 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		}
 	}
 
-	// The launch's retained process handle, not its bare pid: a handle pins
+	// The launch's retained identity, not its bare pid: the handle pins
 	// every later signal to the launch it belongs to, where a fresh
-	// FindProcess on a reused pid could signal a replacement process.
-	processChan := make(chan *os.Process, 1)
+	// FindProcess on a reused pid could signal a replacement process, and
+	// the start time the kernel recorded at birth is what tells a later
+	// /proc read at that pid whether it still describes the launch.
+	processChan := make(chan *launchIdentity, 1)
 	exitChan := make(chan int, 1)
 	startupConfirmed := make(chan bool, 1)
 	// The cause of a launch that never started a process travels here, so
@@ -711,7 +713,15 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			_ = stderrR.Close()
 		}()
 
-		processChan <- cmd.Process
+		// The start time is read at birth: it is the identity the kill-time
+		// state read is validated against, and a read this early cannot fail
+		// while the process exists. A failure is carried as zero ticks,
+		// which refuses the kill-time override for lack of identity.
+		startTicks, tickErr := procStartTicks(cmd.Process.Pid)
+		if tickErr != nil {
+			slog.Warn("Cannot read the launch's start time; the kill-time state read will not override the marker", "err", tickErr)
+		}
+		processChan <- &launchIdentity{proc: cmd.Process, startTicks: startTicks}
 
 		waitErr := cmd.Wait()
 		if waitErr != nil {
@@ -747,8 +757,8 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		m.HandleQEMUExit(instance, waitErr)
 	}()
 
-	launchProc := <-processChan
-	if launchProc == nil {
+	launchID := <-processChan
+	if launchID == nil {
 		// The cause — a missing wrapper, a failed pipe — reaches the caller
 		// wrapped as not-started by the defer above, so the UEFI rollback
 		// runs and the log names the reason.
@@ -871,12 +881,12 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			// signals go through the retained handle: a launch the launcher
 			// already reaped reports ErrProcessDone instead of letting a
 			// signal reach a replacement process on a reused pid.
-			name, killedBeforeExec := frozenLaunchComm(launchProc)
+			name, killedBeforeExec := frozenLaunchComm(launchID)
 			if killedBeforeExec {
 				slog.Warn("The launch was killed before QEMU exec'd; the exec-status marker does not stand for a started QEMU",
 					"instance", instance.ID, "process", name)
 			}
-			_ = launchProc.Signal(syscall.SIGKILL)
+			_ = launchID.proc.Signal(syscall.SIGKILL)
 			// The kill makes the launcher's Wait return and its exit
 			// status land on exitChan shortly, so the same launch-status
 			// check a raced exit gets decides here too: a wrapper that
@@ -917,6 +927,36 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 // evidence the failure happened before QEMU ran.
 func wrapperDiagLine(line string) bool {
 	return strings.HasPrefix(line, "setpriv:") || strings.HasPrefix(line, "spx-launch:")
+}
+
+// launchIdentity is the launch's retained handle and the start time the
+// kernel recorded for it at birth. Together they are the evidence that a
+// later /proc read at that pid still describes the launch and not a
+// replacement process the kernel reused the pid for.
+type launchIdentity struct {
+	proc       *os.Process
+	startTicks uint64
+}
+
+// procStartTicks reads the kernel's start time for a pid — field 22 of
+// /proc/<pid>/stat, after the comm that can contain spaces and parens; a var
+// so tests can stand in for /proc.
+var procStartTicks = func(pid int) (uint64, error) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, err
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i == -1 {
+		return 0, fmt.Errorf("no comm field in /proc/%d/stat", pid)
+	}
+	fields := strings.Fields(s[i+1:])
+	// The fields after the comm start at field 3, so field 22 is index 19.
+	if len(fields) < 20 {
+		return 0, fmt.Errorf("short /proc/%d/stat", pid)
+	}
+	return strconv.ParseUint(fields[19], 10, 64)
 }
 
 // wrapperCommNames are the comm values of the wrapper chain between setpriv
@@ -980,15 +1020,30 @@ var procState = func(pid int) (string, error) {
 // between the stop and the kill. A launch the kernel no longer records, one
 // already at QEMU, or one that never confirms stopped reports false and
 // leaves the decision to the marker.
-func frozenLaunchComm(proc *os.Process) (string, bool) {
-	if err := proc.Signal(syscall.SIGSTOP); err != nil {
+func frozenLaunchComm(launch *launchIdentity) (string, bool) {
+	if err := launch.proc.Signal(syscall.SIGSTOP); err != nil {
 		// Reaped already, or gone: the exit status and the marker decide,
 		// and no signal has reached anything but this launch.
 		return "", false
 	}
+	// The stop is accepted; now confirm the process at this pid is still the
+	// launch the stop belongs to. A child the kernel killed and reaped after
+	// the stop — the OOM killer takes stopped processes — frees the pid for
+	// reuse, and a name read past that would classify a replacement shell as
+	// the launcher and discard a guest's pending writes on the rollback. The
+	// birth start time is the identity that survives reuse: a mismatch, an
+	// unreadable record, or a birth read that failed leaves the decision to
+	// the marker.
+	if launch.startTicks == 0 {
+		return "", false
+	}
+	ticks, err := procStartTicks(launch.proc.Pid)
+	if err != nil || ticks != launch.startTicks {
+		return "", false
+	}
 	deadline := time.Now().Add(launchStopConfirm)
 	for {
-		state, err := procState(proc.Pid)
+		state, err := procState(launch.proc.Pid)
 		if err != nil {
 			// Died before stopping: the exit status and the marker decide.
 			return "", false
@@ -1001,7 +1056,7 @@ func frozenLaunchComm(proc *os.Process) (string, bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	name, err := launchComm(proc.Pid)
+	name, err := launchComm(launch.proc.Pid)
 	if err != nil {
 		return "", false
 	}

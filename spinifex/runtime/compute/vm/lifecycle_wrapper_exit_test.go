@@ -53,35 +53,44 @@ func TestWrapperExitError_ErrorsAs(t *testing.T) {
 // and a launch already at its final program, or one the kernel no longer
 // records, reports false so the exec-status marker decides.
 func TestFrozenLaunchComm(t *testing.T) {
-	start := func(argv ...string) *exec.Cmd {
+	start := func(argv ...string) *launchIdentity {
 		cmd := exec.Command(argv[0], argv[1:]...)
 		require.NoError(t, cmd.Start())
 		t.Cleanup(func() {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 		})
-		return cmd
+		ticks, err := procStartTicks(cmd.Process.Pid)
+		require.NoError(t, err)
+		return &launchIdentity{proc: cmd.Process, startTicks: ticks}
 	}
 
 	// The wrapper chain's shell names: the script's shell forks for the
 	// external command it runs and waits, so the launch process is still the
 	// shell — under whatever name this distro's /bin/sh resolves to.
-	name, killed := frozenLaunchComm(start("/bin/sh", "-c", "sleep 30; true").Process)
+	name, killed := frozenLaunchComm(start("/bin/sh", "-c", "sleep 30; true"))
 	assert.True(t, killed, "a launch frozen at the shell has not exec'd: %q", name)
 	assert.Contains(t, []string{"sh", "dash", "bash"}, name)
 
-	name, killed = frozenLaunchComm(start("/bin/bash", "-c", "sleep 30").Process)
+	name, killed = frozenLaunchComm(start("/bin/bash", "-c", "sleep 30"))
 	assert.True(t, killed, "a launch frozen at bash has not exec'd: %q", name)
 
-	name, killed = frozenLaunchComm(start("/bin/sleep", "30").Process)
+	name, killed = frozenLaunchComm(start("/bin/sleep", "30"))
 	assert.False(t, killed, "a launch already at its final program is the marker's to vouch for: %q", name)
 
 	// A pid the kernel no longer records — already reaped — leaves the
 	// decision to the marker rather than claiming evidence it does not have.
 	done := start("/bin/true")
-	_, _ = done.Process.Wait()
-	_, killed = frozenLaunchComm(done.Process)
+	_, _ = done.proc.Wait()
+	_, killed = frozenLaunchComm(done)
 	assert.False(t, killed, "a reaped handle signals nothing and reads nothing")
+
+	// A /proc record whose start time differs from the birth record is a
+	// replacement process the kernel reused the pid for: the name it carries
+	// is not the launch's and must not override the marker.
+	replaced := start("/bin/sleep", "30")
+	_, killed = frozenLaunchComm(&launchIdentity{proc: replaced.proc, startTicks: replaced.startTicks + 1000})
+	assert.False(t, killed, "a start-time mismatch is a reused pid, not the launch")
 }
 
 // TestFrozenLaunchComm_RequiresConfirmedStop pins the confirmation: a stop
@@ -95,6 +104,9 @@ func TestFrozenLaunchComm_RequiresConfirmedStop(t *testing.T) {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	})
+	ticks, err := procStartTicks(cmd.Process.Pid)
+	require.NoError(t, err)
+	launch := &launchIdentity{proc: cmd.Process, startTicks: ticks}
 
 	oldConfirm := launchStopConfirm
 	launchStopConfirm = 20 * time.Millisecond
@@ -112,6 +124,6 @@ func TestFrozenLaunchComm_RequiresConfirmedStop(t *testing.T) {
 	}
 	t.Cleanup(func() { procState = oldState })
 
-	_, killed := frozenLaunchComm(cmd.Process)
+	_, killed := frozenLaunchComm(launch)
 	assert.False(t, killed, "a launch that never confirms stopped leaves the decision to the marker")
 }

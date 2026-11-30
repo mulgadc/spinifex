@@ -207,6 +207,10 @@ var procVersion = func() (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+// readBootBinary reads the on-disk boot image; a var so tests can simulate
+// the privilege limits of a check run below the image's owner.
+var readBootBinary = os.ReadFile
+
 // kernelVersionLine matches the version line embedded in a kernel image.
 var kernelVersionLine = regexp.MustCompile(`Linux version [ -~]{10,300}`)
 
@@ -312,6 +316,14 @@ var lockPackageDB = func() (func(), error) {
 	}, nil
 }
 
+// errBootBinaryUnreadable marks that the boot binary cannot be read at the
+// check's privilege: the booted-build identity needs the capability to read
+// a root-only image, so the package version is not verified here. The
+// install and deploy gates run with root, where the full identity chain
+// applies; a check run at a lower privilege reports what it could verify
+// and names the privilege limit.
+var errBootBinaryUnreadable = errors.New("the boot binary is root-only, so the booted-build identity could not be verified at this privilege; run the gate as root")
+
 // errNoDpkgPackage marks that the dpkg database has no version for the
 // running kernel's package, distinct from an identity failure: the signed
 // and unsigned candidates are tried in turn, and only a missing version
@@ -371,10 +383,10 @@ func verifiedDpkgVersion(root, pkg, rel string) (string, error) {
 		return "", fmt.Errorf("the installed package records no md5 for the boot binary")
 	}
 	binPath := filepath.Join(root, "boot/vmlinuz-"+rel)
-	b, err := os.ReadFile(binPath)
+	b, err := readBootBinary(binPath)
 	if err != nil {
 		if os.IsPermission(err) {
-			return "", fmt.Errorf("the boot binary is root-only, so the booted-build identity needs root; run the gate as root")
+			return "", errBootBinaryUnreadable
 		}
 		return "", fmt.Errorf("cannot read the on-disk boot binary (%v)", err)
 	}
@@ -498,6 +510,9 @@ func checkHostKernel(root string) Result {
 		return kernelUnverified(rel, noFloorRecorded(id, versionID, series, family))
 	}
 	if err != nil {
+		if errors.Is(err, errBootBinaryUnreadable) {
+			return kernelUnverifiedWarning(rel, err.Error())
+		}
 		return kernelUnverified(rel, err.Error())
 	}
 	if !hasFloor {
@@ -564,6 +579,9 @@ func checkDebianKernel(root, rel string) Result {
 	if err != nil {
 		if errors.Is(err, errNoDpkgPackage) {
 			return kernelUnverified(rel, fmt.Sprintf("no package version for the running kernel %s in the dpkg database", rel))
+		}
+		if errors.Is(err, errBootBinaryUnreadable) {
+			return kernelUnverifiedWarning(rel, err.Error())
 		}
 		return kernelUnverified(rel, err.Error())
 	}
@@ -748,6 +766,20 @@ func kernelUnverified(rel, why string) Result {
 		Kind:   "host-kernel",
 		Status: Failed,
 		Detail: fmt.Sprintf("kernel %s: %s; spinifex requires a host kernel carrying upstream %s (SEC-021) — update and reboot into a supported kernel, see %s", rel, why, kernelFixCommit, kernelFixDoc),
+	}
+}
+
+// kernelUnverifiedWarning is the Warning result for a kernel the check could
+// not verify at its own privilege: the install and deploy gates run with
+// root, where the full identity chain applies, and a check run below that
+// reports what it verified and names the privilege limit instead of
+// reporting a failure that has not been established.
+func kernelUnverifiedWarning(rel, why string) Result {
+	return Result{
+		Path:   kernelReleasePath,
+		Kind:   "host-kernel",
+		Status: Warning,
+		Detail: fmt.Sprintf("kernel %s: %s — the install and deploy gates verify it with root; run 'sudo spx admin preflight' to re-verify", rel, why),
 	}
 }
 

@@ -355,12 +355,16 @@ for i in $(seq 0 $((N - 1))); do
     # cluster on an unverified host.
     kernel_override=""
     [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && kernel_override="--allow-unverified-kernel"
-    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight $kernel_override" 2>/dev/null) ||
-        fail "$host: host preflight failed — run 'sudo spx admin preflight' on it
-       for the failing row (an unverified host kernel is one it names)."
-    echo "$preflight_out" | grep -q 'host-kernel' ||
+    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight $kernel_override" 2>&1) || {
+        printf '%s\n' "$preflight_out" | sed 's/^/    /'
+        fail "$host: host preflight failed — the failing row is named in the table above
+       (an unverified host kernel is one it names)."
+    }
+    echo "$preflight_out" | grep -q 'host-kernel' || {
+        printf '%s\n' "$preflight_out" | sed 's/^/    /'
         fail "$host: its spx predates the kernel gate (the preflight output
        carries no host-kernel row) — update spx on it before forming a cluster."
+    }
 
     version=$(out "$host" "spx version 2>/dev/null | head -1")
     version="${version//[$'\r\n']/}"

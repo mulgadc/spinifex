@@ -499,6 +499,24 @@ func TestBootVersionLines_NoLine(t *testing.T) {
 	assert.Nil(t, bootVersionLines([]byte("not a kernel image")))
 }
 
+func TestCheckHostKernel_UnreadableBootImageWarns(t *testing.T) {
+	// A check run below the boot image's owner cannot tie the package
+	// version to the booted build: it reports a warning naming the privilege
+	// limit rather than a failure that has not been established. The
+	// install and deploy gates run with root, where the chain applies; the
+	// daemon's unit carries CAP_DAC_OVERRIDE, so its startup check reads the
+	// image and verifies.
+	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-52-generic=6.8.0-52.53")
+	old := readBootBinary
+	readBootBinary = func(string) ([]byte, error) { return nil, os.ErrPermission }
+	t.Cleanup(func() { readBootBinary = old })
+	r := checkHostKernel(root)
+	assert.Equal(t, Warning, r.Status)
+	assert.Contains(t, r.Detail, "could not be verified at this privilege")
+	assert.Contains(t, r.Detail, "sudo spx admin preflight")
+}
+
 func TestCheckHostKernel_InCheckHostAt(t *testing.T) {
 	// The kernel check rides the host-asset check: a patched kernel shows OK
 	// alongside the assets, an unverified one fails the run.

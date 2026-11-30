@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -251,26 +252,43 @@ var lockPackageDB = func() (func(), error) {
 	}, nil
 }
 
-// bootedBuildIdentified ties dpkg package evidence to the booted build. The
-// binary package name is ABI-stable, so a security update can change the
-// package version under the same name the running kernel was installed as —
-// the database then describes the newest installed build, not the running
-// one — and a bootloader can boot a stale image that shares the release
-// name. The chain has two links: the on-disk boot binary is the package's
-// build, its md5 matching the package's md5sums; and the booted build is the
-// on-disk build, the version line embedded in the binary matching
-// /proc/version's, which the running kernel wrote about itself. Anything
-// that cannot be identified fails closed: the running kernel, not the
-// newest installed one, is what the gate is about.
-func bootedBuildIdentified(root, pkg, rel string) error {
-	// One consistent package-database state for every read: a concurrent
-	// install, upgrade or downgrade fails the check instead of mixing the
-	// version of one build with the checksum or image of another.
+// errNoDpkgPackage marks that the dpkg database has no version for the
+// running kernel's package, distinct from an identity failure: the signed
+// and unsigned candidates are tried in turn, and only a missing version
+// falls through.
+var errNoDpkgPackage = errors.New("no package version for the running kernel in the dpkg database")
+
+// verifiedDpkgVersion returns the installed package's version for the
+// running kernel, with the evidence tied to the booted build under one
+// consistent package-database lock: the version, the checksum and the image
+// identity are read in one locked state, so a concurrent install, upgrade
+// or downgrade fails the check instead of mixing the version of one build
+// with the checksum or image of another. The dpkg binary package name is
+// ABI-stable, so a security update can change the version under the same
+// name the running kernel was installed as — the database then describes
+// the newest installed build, not the running one — and a bootloader can
+// boot a stale image that shares the release name. The chain has two links:
+// the on-disk boot binary is the package's build, its md5 matching the
+// package's md5sums; and the booted build is the on-disk build, the version
+// line embedded in the binary matching /proc/version's, which the running
+// kernel wrote about itself. Anything that cannot be identified fails
+// closed: the running kernel, not the newest installed one, is what the
+// gate is about.
+func verifiedDpkgVersion(root, pkg, rel string) (string, error) {
+	// One consistent package-database state for every read.
 	unlock, err := lockPackageDB()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer unlock()
+
+	version, err := dpkgVersionAt(root, pkg)
+	if err != nil {
+		return "", fmt.Errorf("cannot read the dpkg database (%v)", err)
+	}
+	if version == "" {
+		return "", fmt.Errorf("%w: %s", errNoDpkgPackage, pkg)
+	}
 
 	want := ""
 	if f, err := os.Open(filepath.Join(root, "var/lib/dpkg/info", pkg+".md5sums")); err == nil {
@@ -284,36 +302,36 @@ func bootedBuildIdentified(root, pkg, rel string) error {
 		}
 		f.Close()
 		if sc.Err() != nil {
-			return fmt.Errorf("cannot read the installed package's md5sums (%v)", sc.Err())
+			return "", fmt.Errorf("cannot read the installed package's md5sums (%v)", sc.Err())
 		}
 	} else {
-		return fmt.Errorf("cannot read the installed package's md5sums (%v)", err)
+		return "", fmt.Errorf("cannot read the installed package's md5sums (%v)", err)
 	}
 	if want == "" {
-		return fmt.Errorf("the installed package records no md5 for the boot binary")
+		return "", fmt.Errorf("the installed package records no md5 for the boot binary")
 	}
 	binPath := filepath.Join(root, "boot/vmlinuz-"+rel)
 	b, err := os.ReadFile(binPath)
 	if err != nil {
 		if os.IsPermission(err) {
-			return fmt.Errorf("the boot binary is root-only, so the booted-build identity needs root; run the gate as root")
+			return "", fmt.Errorf("the boot binary is root-only, so the booted-build identity needs root; run the gate as root")
 		}
-		return fmt.Errorf("cannot read the on-disk boot binary (%v)", err)
+		return "", fmt.Errorf("cannot read the on-disk boot binary (%v)", err)
 	}
 	// The hash and the build identity come from the same bytes, so an image
 	// replaced between two reads cannot split the evidence.
 	sum := md5.Sum(b)
 	if hex.EncodeToString(sum[:]) != want {
-		return fmt.Errorf("the on-disk boot binary does not match the installed package")
+		return "", fmt.Errorf("the on-disk boot binary does not match the installed package")
 	}
 	running, err := procVersion()
 	if err != nil {
-		return fmt.Errorf("cannot read the running kernel's version line (%v)", err)
+		return "", fmt.Errorf("cannot read the running kernel's version line (%v)", err)
 	}
 	if !buildLineMatches(bootVersionLines(b), running) {
-		return fmt.Errorf("the booted build is not the installed build (the boot binary embeds no version line matching /proc/version); reboot into the installed build and re-run")
+		return "", fmt.Errorf("the booted build is not the installed build (the boot binary embeds no version line matching /proc/version); reboot into the installed build and re-run")
 	}
-	return nil
+	return version, nil
 }
 
 // buildStamp splits a version line at its build stamp: everything from the
@@ -482,15 +500,11 @@ func findDistroFloor(id, versionID, series, family string) (distroKernelFloor, b
 // does not bump the upstream version is invisible to this evidence, and the
 // refusal names what would make it verifiable.
 func checkDebianKernel(root, rel string) Result {
-	pkg, err := dpkgVersionAt(root, "linux-image-"+rel)
-	if err != nil || pkg == "" {
-		return kernelUnverified(rel, fmt.Sprintf("no package version for the running kernel %s in the dpkg database", rel))
-	}
-	// The same-ABI update hole applies here too: a Debian security update
-	// changes the source version under the binary package name the running
-	// kernel was installed as, so the version is about the booted build only
-	// when the identity chain holds.
-	if err := bootedBuildIdentified(root, "linux-image-"+rel, rel); err != nil {
+	pkg, err := verifiedDpkgVersion(root, "linux-image-"+rel, rel)
+	if err != nil {
+		if errors.Is(err, errNoDpkgPackage) {
+			return kernelUnverified(rel, fmt.Sprintf("no package version for the running kernel %s in the dpkg database", rel))
+		}
 		return kernelUnverified(rel, err.Error())
 	}
 	upstream, ok := upstreamPart(pkg)
@@ -516,17 +530,14 @@ func installedKernelPackage(root, rel, id string) (name, version string, err err
 	switch id {
 	case "ubuntu":
 		for _, candidate := range []string{"linux-image-" + rel, "linux-image-unsigned-" + rel} {
-			if v, err := dpkgVersionAt(root, candidate); err == nil && v != "" {
-				// The dpkg binary package name is ABI-stable, so a security
-				// update can change the version under the name the running
-				// kernel was installed as. The evidence is about the booted
-				// build only when the identity holds; see
-				// bootedBuildIdentified.
-				if err := bootedBuildIdentified(root, candidate, rel); err != nil {
-					return "", "", err
-				}
-				return candidate, v, nil
+			v, err := verifiedDpkgVersion(root, candidate, rel)
+			if errors.Is(err, errNoDpkgPackage) {
+				continue
 			}
+			if err != nil {
+				return "", "", err
+			}
+			return candidate, v, nil
 		}
 		return "", "", fmt.Errorf("no package for the running kernel %s in the dpkg database", rel)
 	case "ol":

@@ -319,6 +319,7 @@ func TestCheckHostKernel_MissingPackage(t *testing.T) {
 	// A distro-managed kernel with no package entry cannot be verified: the
 	// package version is the evidence, so its absence fails closed.
 	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04")
+	writeKernelFile(t, root, "var/lib/dpkg/status", "")
 	r := checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, "no package for the running kernel")

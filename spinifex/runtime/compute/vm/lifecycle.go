@@ -766,11 +766,8 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	// is observed from. deadlineExpired says the startup deadline already
 	// fired and was consumed by the outer select — the classifier must not
 	// wait on the drained timer, or a descendant holding stderr open would
-	// hang the timeout path. killedBeforeExec says the launch was killed
-	// while the kernel still recorded the launch shell — the exec never
-	// completed, whatever the marker says, since the kill can land between
-	// the marker's rename and the exec.
-	classifyLaunchExit := func(code int, deadlineExpired, killedBeforeExec bool) error {
+	// hang the timeout path.
+	classifyLaunchExit := func(code int, deadlineExpired bool) error {
 		// The reader usually terminates right after the child is
 		// reaped: the parent's write end closed at Start and the
 		// child's closes at exit. A descendant that inherited stderr
@@ -805,15 +802,17 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		// marker and the exit stays ambiguous on the may-have-run path.
 		// The wrapper's own diagnostic, when the bounded stderr drain
 		// caught it, names the cause.
-		wrapperNeverExeced := killedBeforeExec
+		wrapperNeverExeced := false
 		if instance.Config.QMPSocket != "" {
 			_, statErr := os.Stat(instance.Config.QMPSocket + ".execed")
 			switch {
 			case statErr == nil:
 				// The marker is present: the launch belonged to QEMU
-				// from the moment the shell wrote it — unless the
-				// kernel recorded the launch shell at the kill, which
-				// means the exec never completed.
+				// from the moment the shell wrote it, and the kill in
+				// the timeout branch can land between the rename and
+				// the exec — a process-name read cannot close that
+				// window, so a present marker keeps the may-have-run
+				// path and the guest's pending writes.
 			case errors.Is(statErr, os.ErrNotExist):
 				// Definitively absent: the shell never completed its
 				// write, so QEMU was never exec'd. The script's control
@@ -827,6 +826,10 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 				slog.Warn("Cannot read the exec-status marker; treating the launch as possibly run",
 					"instance", instance.ID, "err", statErr)
 			}
+			// The marker's purpose is served once it is read: remove it so
+			// a classified launch leaves nothing behind for the runtime
+			// directory to accumulate.
+			_ = os.Remove(instance.Config.QMPSocket + ".execed")
 		}
 		errorMsg := wrapperExitError(code, diag, wrapperNeverExeced)
 		slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
@@ -836,6 +839,10 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	for {
 		if _, err := os.Stat(instance.Config.QMPSocket); err == nil {
 			startupConfirmed <- true
+			// Startup succeeded: the marker's evidence was consumed and the
+			// instance is running, so nothing of the launch needs to be
+			// left in the runtime directory.
+			_ = os.Remove(instance.Config.QMPSocket + ".execed")
 			slog.Info("QEMU started successfully and is running",
 				"console_log", instance.Config.ConsoleLogPath,
 				"serial_socket", instance.Config.SerialSocket)
@@ -844,44 +851,24 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		select {
 		case code := <-exitChan:
 			startupConfirmed <- false
-			return classifyLaunchExit(code, false, false)
+			return classifyLaunchExit(code, false)
 		case <-timeoutTimer.C:
 			startupConfirmed <- false
-			// The launch state at the kill decides whether the exec
-			// completed: the marker proves the shell reached its write, but
-			// the kill can land in the window between the rename and the
-			// exec, leaving a marker for a launch that never started QEMU.
-			// The kernel's own record of the process — fresh, not a sampled
-			// cache — settles it: a process still named like the launch
-			// shell has not exec'd, and a process named QEMU has. The read
-			// is synchronous with the kill, so the only staleness is the
-			// read-to-kill window, and its failure mode is conservative: a
-			// QEMU exec'd in that window is microseconds old, has no vCPUs
-			// and has written nothing.
-			launchState := ""
-			if comm, readErr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm"); readErr == nil {
-				launchState = strings.TrimSpace(string(comm))
-			}
-			killedBeforeExec := launchState == "sh" || launchState == "bash"
-			if killedBeforeExec {
-				slog.Warn("The launch was killed before QEMU exec'd; the exec-status marker does not stand for a started QEMU",
-					"instance", instance.ID, "process", launchState)
-			}
 			if proc, findErr := os.FindProcess(pid); findErr == nil {
 				_ = proc.Signal(syscall.SIGKILL)
 			}
 			// The kill makes the launcher's Wait return and its exit
 			// status land on exitChan shortly, so the same launch-status
-			// check a raced exit gets decides here too: a wrapper that
-			// failed before exec must still roll back, and the timeout
-			// must not mask it. A launch that had run — the marker
-			// present — keeps the timeout error and preserves the
-			// guest's pending writes. The deadline is passed as already
-			// expired, so the classifier never waits on the drained
-			// timer.
+			// check a raced exit gets decides here too: a marker absent
+			// at exit still means the exec never happened and the
+			// rollback runs. A marker present keeps the may-have-run
+			// path — the kill can land between the marker's rename and
+			// the exec, and a process-name read cannot close that window
+			// without opening a worse one, so the conservative direction
+			// is the marker's alone: preserve the guest's pending writes.
 			select {
 			case code := <-exitChan:
-				if err := classifyLaunchExit(code, true, killedBeforeExec); errors.Is(err, errQEMUNotStarted) {
+				if err := classifyLaunchExit(code, true); errors.Is(err, errQEMUNotStarted) {
 					return err
 				}
 				return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)

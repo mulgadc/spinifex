@@ -344,6 +344,35 @@ func TestDescribeSSLPolicies_EmptyName(t *testing.T) {
 	assert.EqualError(t, err, awserrors.ErrorInvalidParameterValue)
 }
 
+func TestDescribeSSLPolicies_Pages(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	ctx := context.Background()
+
+	input := &elbv2.DescribeSSLPoliciesInput{PageSize: aws.Int64(1)}
+	var seen []string
+	for range len(sslPolicyOrder) {
+		out, err := svc.DescribeSSLPolicies(ctx, input, testAccountID)
+		require.NoError(t, err)
+		require.Len(t, out.SslPolicies, 1)
+		seen = append(seen, aws.StringValue(out.SslPolicies[0].Name))
+		if out.NextMarker == nil {
+			break
+		}
+		input.Marker = out.NextMarker
+	}
+	assert.Equal(t, sslPolicyOrder, seen)
+
+	for input, msg := range map[*elbv2.DescribeSSLPoliciesInput]string{
+		{PageSize: aws.Int64(0)}:   "1 validation error detected: Value '0' at 'pageSize' failed to satisfy constraint: Member must have value greater than or equal to 1",
+		{PageSize: aws.Int64(401)}: "1 validation error detected: Value '401' at 'pageSize' failed to satisfy constraint: Member must have value less than or equal to 400",
+		{Marker: aws.String("1")}:  "Invalid Marker Id: 1",
+	} {
+		_, err := svc.DescribeSSLPolicies(ctx, input, testAccountID)
+		assertELBv2Error(t, err, awserrors.ErrorValidationError, msg)
+	}
+}
+
 func TestDescribeSSLPolicies(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)

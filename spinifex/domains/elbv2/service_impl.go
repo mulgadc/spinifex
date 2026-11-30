@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +32,7 @@ import (
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
@@ -2107,10 +2107,9 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.LoadBalancer) int {
-		return strings.Compare(aws.StringValue(a.LoadBalancerName), aws.StringValue(b.LoadBalancerName))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(lb *elbv2.LoadBalancer) string {
+		return aws.StringValue(lb.LoadBalancerName)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2509,10 +2508,9 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 		}
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.TargetGroup) int {
-		return strings.Compare(aws.StringValue(a.TargetGroupName), aws.StringValue(b.TargetGroupName))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(tg *elbv2.TargetGroup) string {
+		return aws.StringValue(tg.TargetGroupName)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2523,19 +2521,10 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 	}, nil
 }
 
-// pageResults slices one page out of a stably ordered result. The marker is
-// an opaque offset and AWS allows a PageSize of 1 to 400; without one the
-// whole result is returned so internal callers that never page see everything.
-func pageResults[T any](items []T, marker *string, pageSize *int64) ([]T, *string, error) {
-	start := 0
-	if aws.StringValue(marker) != "" {
-		n, err := strconv.Atoi(*marker)
-		if err != nil || n < 0 {
-			return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker Id: %s", *marker)
-		}
-		start = min(n, len(items))
-	}
-	size := len(items)
+// PageResults returns the page of items that marker and pageSize select, in
+// key order. AWS allows a PageSize of 1 to 400; without one the whole result is
+// returned. A marker resumes at a key, so a deletion between pages skips nothing.
+func PageResults[T any](items []T, key func(T) string, marker *string, pageSize *int64) ([]T, *string, error) {
 	if pageSize != nil {
 		switch {
 		case *pageSize < 1:
@@ -2543,13 +2532,16 @@ func pageResults[T any](items []T, marker *string, pageSize *int64) ([]T, *strin
 		case *pageSize > 400:
 			return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "1 validation error detected: Value '%d' at 'pageSize' failed to satisfy constraint: Member must have value less than or equal to 400", *pageSize)
 		}
-		size = int(*pageSize)
 	}
-	end := start + size
-	if end >= len(items) {
-		return items[start:], nil, nil
+	from, err := paging.DecodeToken(aws.StringValue(marker))
+	if err != nil {
+		return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker Id: %s", aws.StringValue(marker))
 	}
-	return items[start:end], aws.String(strconv.Itoa(end)), nil
+	page, next := paging.Page(items, key, paging.Request{Limit: int(aws.Int64Value(pageSize)), From: from})
+	if next == "" {
+		return page, nil, nil
+	}
+	return page, aws.String(next), nil
 }
 
 // --- Target registration ---
@@ -3437,10 +3429,9 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2ListenerNotFound, "One or more listeners not found")
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.Listener) int {
-		return strings.Compare(aws.StringValue(a.ListenerArn), aws.StringValue(b.ListenerArn))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(l *elbv2.Listener) string {
+		return aws.StringValue(l.ListenerArn)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}

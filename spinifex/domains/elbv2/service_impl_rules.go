@@ -291,7 +291,7 @@ func (s *ELBv2ServiceImpl) DescribeRules(ctx context.Context, input *elbv2.Descr
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
-	page, nextMarker, err := pageResults(out.Rules, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(out.Rules, rulePageKey, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -732,4 +732,14 @@ func defaultRuleFromListener(l *ListenerRecord) *elbv2.Rule {
 		rule.Actions = append(rule.Actions, listenerActionToSDK(a))
 	}
 	return rule
+}
+
+// rulePageKey orders rules by priority, with the default rule last, so that a
+// marker resumes at a priority. The ARN keeps keys unique.
+func rulePageKey(r *elbv2.Rule) string {
+	priority := aws.StringValue(r.Priority)
+	if n, err := strconv.Atoi(priority); err == nil {
+		priority = fmt.Sprintf("%05d", n)
+	}
+	return priority + "/" + aws.StringValue(r.RuleArn)
 }

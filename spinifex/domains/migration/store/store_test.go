@@ -202,7 +202,7 @@ type interruptedKV struct{ jetstream.KeyValue }
 type closedWatcher struct{ ch chan jetstream.KeyValueEntry }
 
 func (w closedWatcher) Updates() <-chan jetstream.KeyValueEntry { return w.ch }
-func (closedWatcher) Stop() error { return nil }
+func (closedWatcher) Stop() error                               { return nil }
 
 func (interruptedKV) WatchAll(context.Context, ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
 	ch := make(chan jetstream.KeyValueEntry)

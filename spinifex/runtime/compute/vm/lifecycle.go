@@ -763,8 +763,11 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	// error, shared by the raced-exit branch and the timeout branch: the
 	// exec-status marker and the wrapper's diagnostic decide, so a wrapper
 	// that failed before exec classifies as not-started wherever the exit
-	// is observed from.
-	classifyLaunchExit := func(code int) error {
+	// is observed from. deadlineExpired says the startup deadline already
+	// fired and was consumed by the outer select — the classifier must not
+	// wait on the drained timer, or a descendant holding stderr open would
+	// hang the timeout path.
+	classifyLaunchExit := func(code int, deadlineExpired bool) error {
 		// The reader usually terminates right after the child is
 		// reaped: the parent's write end closed at Start and the
 		// child's closes at exit. A descendant that inherited stderr
@@ -776,14 +779,16 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		case d := <-wrapperDiag:
 			diag = d
 		default:
-			select {
-			case <-wrapperDone:
+			if !deadlineExpired {
 				select {
-				case d := <-wrapperDiag:
-					diag = d
-				default:
+				case <-wrapperDone:
+					select {
+					case d := <-wrapperDiag:
+						diag = d
+					default:
+					}
+				case <-timeoutTimer.C:
 				}
-			case <-timeoutTimer.C:
 			}
 		}
 		// The exec-status marker is the classification evidence: the
@@ -834,7 +839,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		select {
 		case code := <-exitChan:
 			startupConfirmed <- false
-			return classifyLaunchExit(code)
+			return classifyLaunchExit(code, false)
 		case <-timeoutTimer.C:
 			startupConfirmed <- false
 			if proc, findErr := os.FindProcess(pid); findErr == nil {
@@ -846,10 +851,12 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			// failed before exec must still roll back, and the timeout
 			// must not mask it. A launch that had run — the marker
 			// present — keeps the timeout error and preserves the
-			// guest's pending writes.
+			// guest's pending writes. The deadline is passed as already
+			// expired, so the classifier never waits on the drained
+			// timer.
 			select {
 			case code := <-exitChan:
-				if err := classifyLaunchExit(code); errors.Is(err, errQEMUNotStarted) {
+				if err := classifyLaunchExit(code, true); errors.Is(err, errQEMUNotStarted) {
 					return err
 				}
 				return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)

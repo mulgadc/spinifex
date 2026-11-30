@@ -169,6 +169,8 @@ func TestExecStatusScript(t *testing.T) {
 		require.NoError(t, err, "the exec did not land on the binary")
 		_, err = os.Stat(marker)
 		require.NoError(t, err, "the marker precedes the exec")
+		_, err = os.Stat(marker + ".partial")
+		assert.True(t, os.IsNotExist(err), "no partial survives a completed write")
 	})
 
 	t.Run("missing binary exits its code before the marker", func(t *testing.T) {
@@ -213,7 +215,42 @@ func TestExecStatusScript(t *testing.T) {
 		var exitErr *exec.ExitError
 		require.ErrorAs(t, err, &exitErr)
 		assert.Equal(t, execStatusMarkerWriteFailed, exitErr.ExitCode())
+		_, statErr := os.Stat(filepath.Join(dir, "no-such-dir", "m.execed.partial"))
+		assert.True(t, os.IsNotExist(statErr), "no partial survives a failed write")
 	})
+}
+
+// TestExecute_StaleMarkerRemoval pins that a stale exec-status marker the
+// launcher cannot remove fails the command build: a marker left behind would
+// make a later pre-exec failure look like a launch that ran, and the pre-exec
+// rollback would be skipped.
+func TestExecute_StaleMarkerRemoval(t *testing.T) {
+	dir := t.TempDir()
+	qmp := filepath.Join(dir, "stuck.sock")
+	// A non-empty directory at the marker path cannot be removed by
+	// os.Remove, which is the error the build must surface.
+	marker := qmp + ".execed"
+	require.NoError(t, os.Mkdir(marker, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(marker, "occupied"), []byte("x"), 0o644))
+
+	old := resolveQEMUBinary
+	resolveQEMUBinary = func(arch string) (string, error) { return "/bin/true", nil }
+	t.Cleanup(func() { resolveQEMUBinary = old })
+
+	cfg := Config{
+		Name:         "capdrop-test",
+		MachineType:  "pc",
+		CPUType:      "base",
+		CPUCount:     1,
+		Memory:       128,
+		Architecture: "x86_64",
+		KernelImage:  "/dev/null", // the marker check runs before any argv work
+		QMPSocket:    qmp,
+	}
+	cmd, err := cfg.Execute()
+	assert.Nil(t, cmd)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exec-status marker")
 }
 
 // passwordlessSudo reports whether sudo can run a command without a password

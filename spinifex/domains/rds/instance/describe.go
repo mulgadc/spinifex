@@ -30,6 +30,10 @@ func (s *Service) DescribeDBInstances(ctx context.Context, input *rds.DescribeDB
 	if err != nil {
 		return nil, err
 	}
+	// A named item skips the page cut, not the paging checks.
+	if _, err := pageRequest(input.MaxRecords, input.Marker); err != nil {
+		return nil, err
+	}
 	if id := aws.StringValue(input.DBInstanceIdentifier); id != "" {
 		rec, _, err := s.getDBInstance(ctx, kv, id)
 		if err != nil {

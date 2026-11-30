@@ -64,6 +64,10 @@ func (s *Service) DescribeDBSubnetGroups(ctx context.Context, input *rds.Describ
 	if input == nil {
 		input = &rds.DescribeDBSubnetGroupsInput{}
 	}
+	// A named item skips the page cut, not the paging checks.
+	if _, err := pageRequest(input.MaxRecords, input.Marker); err != nil {
+		return nil, err
+	}
 	if name := aws.StringValue(input.DBSubnetGroupName); name != "" {
 		rec, err := s.subnetGroups().Get(ctx, accountID, name)
 		if err != nil {

@@ -53,7 +53,7 @@ type NLBWriter interface {
 	WriteNLB(ctx context.Context, c NLBCandidate, grant NLBGrant, recheck func(context.Context) error) error
 }
 
-// NLBReceiver is the guarded Northbound connection the writer reads and
+// NLBReceiver is the guarded Northbound connection that the writer reads and
 // writes through.
 type NLBReceiver interface {
 	ReadRouters(ctx context.Context, name string) ([]ovn.NLBRouter, error)
@@ -61,6 +61,7 @@ type NLBReceiver interface {
 	ReadLoadBalancers(ctx context.Context, key, value string) ([]ovn.NLBLoadBalancer, error)
 	ReadGraph(ctx context.Context, key, value string) (ovn.NLBGraph, error)
 	ReadSwitchPorts(ctx context.Context, name string) ([]nbdb.LogicalSwitchPort, error)
+	ReadRouterPorts(ctx context.Context, name string) ([]nbdb.LogicalRouterPort, error)
 	ReadPortGroups(ctx context.Context, name string) ([]nbdb.PortGroup, error)
 	Apply(ctx context.Context, wr ovn.NLBWrite) (string, error)
 }
@@ -292,6 +293,7 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	}
 	if !installed {
 		wr.Policy, wr.TargetGroup, wr.Transit = &policy, &parents.group, transit
+		wr.TargetPort, wr.ReturnPort = &parents.port, &parents.ret
 	}
 	if err := recheck(ctx); err != nil {
 		return fmt.Errorf("recheck before the write: %w", err)

@@ -61,16 +61,20 @@ func (in NLBTopologyInput) validate() error {
 	return nil
 }
 
-// nlbParents are the shared tenant router and target switch as read.
+// nlbParents are the shared tenant router and target switch as read and, with
+// a policy input, the target's port group and ENI port and the tenant router's
+// port on the target subnet.
 type nlbParents struct {
 	tenant ovn.NLBRouter
 	target ovn.NLBSwitch
 	group  nbdb.PortGroup
+	port   nbdb.LogicalSwitchPort
+	ret    nbdb.LogicalRouterPort
 }
 
 // readParents reads the mapping's tenant router and the target's subnet switch
 // by their ordinary names, and refuses anything but one row of each identity.
-// With a policy input it then reads the target's port group and port.
+// With a policy input, it then reads the target's port group and ports.
 func (w *GuardedNLBWriter) readParents(ctx context.Context, c NLBCandidate) (nlbParents, error) {
 	routers, err := w.Receiver.ReadRouters(ctx, topology.VPCRouter(c.VpcID))
 	if err != nil {

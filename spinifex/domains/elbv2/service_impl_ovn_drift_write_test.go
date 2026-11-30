@@ -197,7 +197,7 @@ func (l *nlbLab) create(m model.Model) []ovsdb.Operation {
 }
 
 // seed pre-establishes the empty service router of c on the current sync
-// stream, the tenant router with its subnet port and an unrelated route, the
+// stream, the tenant router with its tagged subnet port and an unrelated route, the
 // mapped subnet's switch with its router port and an instance port, and an
 // unrelated control router with its own load balancer.
 func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
@@ -224,7 +224,8 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 	require.Equal(t, c.SubnetID, subnet, "the fixture targets share the mapped subnet")
 	l.tenant, l.target, l.mapped = topology.VPCRouter(c.VpcID), topology.SubnetSwitch(subnet), topology.SubnetSwitchRouterPort(subnet)
 	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetRouterPort(subnet),
-		MAC: "0a:00:00:00:51:01", Networks: []string{"10.81.1.1/24"}})...)
+		MAC: "0a:00:00:00:51:01", Networks: []string{"10.81.1.1/24"},
+		ExternalIDs: map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID}})...)
 	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254"})...)
 	ops = append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: []string{"ten_port"}, StaticRoutes: []string{"ten_route"},
 		ExternalIDs: map[string]string{"spinifex:vpc_id": c.VpcID}})...)

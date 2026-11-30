@@ -10,36 +10,47 @@ import (
 	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 )
 
 // Identity key of an ordinary ENI port.
 const keyENIID = "spinifex:eni_id"
 
-// NLBPolicyInput is the explicit policy evidence of the selected mapping. It
-// names the mapping it belongs to, the listener's one IPv4 source prefix, the
+// NLBPolicyInput is the explicit policy evidence of one sealed snapshot of the
+// selected mapping. It names the mapping, allocation, listener, owner revision
+// and digest it was prepared for, the listener's one IPv4 source prefix, the
 // NLB security group that the target's group references, the target ENI, the
 // NLB's outbound permission to the target and the label of the target's replies.
 type NLBPolicyInput struct {
-	AccountID      string
-	VpcID          string
-	SubnetID       string
-	VIP            string
-	ListenerSource netip.Prefix
-	NLBGroup       string
-	TargetGroup    string
-	TargetENI      string
-	Outbound       netip.Prefix
-	OutboundPort   int64
-	Label          int
+	AccountID       string
+	VpcID           string
+	SubnetID        string
+	VIP             string
+	AllocationToken string
+	ListenerArn     string
+	OwnerRevision   uint64
+	Digest          string
+	ListenerSource  netip.Prefix
+	NLBGroup        string
+	TargetGroup     string
+	TargetENI       string
+	Outbound        netip.Prefix
+	OutboundPort    int64
+	Label           int
 }
 
-// validate ties the input to c. The outbound permission is one IPv4 /32 and
-// port, and must be exactly the admitted target's address and port when c has one.
+// validate ties the input to the sealed snapshot c. The outbound permission is
+// one IPv4 /32 and port, and must be exactly the admitted target's address and
+// port when c has one.
 func (in NLBPolicyInput) validate(c NLBCandidate, backends map[string]string) error {
 	switch {
 	case in.AccountID != c.AccountID || in.VpcID != c.VpcID || in.SubnetID != c.SubnetID || in.VIP != c.VIP:
 		return fmt.Errorf("%w: policy input belongs to another mapping", ErrNLBEvidence)
+	case in.AllocationToken != c.AllocationToken:
+		return fmt.Errorf("%w: policy input belongs to another allocation of the VIP", ErrNLBEvidence)
+	case in.ListenerArn != c.ListenerArn || in.OwnerRevision != c.OwnerRevision || in.Digest != c.Digest:
+		return fmt.Errorf("%w: policy input is for owner revision %d, candidate is at %d", ErrNLBEvidence, in.OwnerRevision, c.OwnerRevision)
 	case !slices.Contains(c.SecurityGroups, in.NLBGroup):
 		return fmt.Errorf("%w: policy input group %q is not a load balancer security group", ErrNLBEvidence, in.NLBGroup)
 	case in.TargetGroup == "" || in.TargetENI == "":
@@ -90,7 +101,8 @@ func (w *GuardedNLBWriter) servicePolicy(scope string, c NLBCandidate) ovn.NLBPo
 }
 
 // readPolicyParents reads the target's port group and port, and refuses a port
-// that is not the target ENI's one port on the target switch and in the group.
+// that is not the target ENI's one enabled port on the target switch and in the
+// group. It then reads the tenant router's port that the return policy names.
 func (w *GuardedNLBWriter) readPolicyParents(ctx context.Context, c NLBCandidate, p *nlbParents) error {
 	name := topology.SecurityGroupPortGroup(w.Policy.TargetGroup)
 	groups, err := w.Receiver.ReadPortGroups(ctx, name)
@@ -118,9 +130,37 @@ func (w *GuardedNLBWriter) readPolicyParents(ctx context.Context, c NLBCandidate
 		return fmt.Errorf("%w: target port is not in the target port group", ErrNLBEvidence)
 	case !slices.ContainsFunc(port.Addresses, func(a string) bool { return slices.Contains(strings.Fields(a), backend) }):
 		return fmt.Errorf("%w: target port does not hold the backend address", ErrNLBEvidence)
+	case !portEnabled(port):
+		return fmt.Errorf("%w: target port is disabled", ErrNLBEvidence)
 	}
-	p.group = groups[0]
+	ret, err := w.readReturnPort(ctx, c, p.tenant)
+	if err != nil {
+		return err
+	}
+	p.group, p.port, p.ret = groups[0], port, ret
 	return nil
+}
+
+// readReturnPort reads the ordinary router port of the target subnet and
+// refuses one that is not an attachment of the tenant router.
+func (w *GuardedNLBWriter) readReturnPort(ctx context.Context, c NLBCandidate, tenant ovn.NLBRouter) (nbdb.LogicalRouterPort, error) {
+	subnet := w.Topology.TargetSubnetID
+	name := topology.SubnetRouterPort(subnet)
+	ports, err := w.Receiver.ReadRouterPorts(ctx, name)
+	if err != nil {
+		return nbdb.LogicalRouterPort{}, fmt.Errorf("read tenant return port: %w", err)
+	}
+	if len(ports) != 1 {
+		return nbdb.LogicalRouterPort{}, fmt.Errorf("%w: %d router ports named %s", ErrNLBEvidence, len(ports), name)
+	}
+	ret := ports[0]
+	switch {
+	case ret.ExternalIDs[keySubnetID] != subnet || ret.ExternalIDs[keyVPCID] != c.VpcID:
+		return nbdb.LogicalRouterPort{}, fmt.Errorf("%w: tenant return port identity differs", ErrNLBEvidence)
+	case !slices.Contains(tenant.Ports, ret.UUID):
+		return nbdb.LogicalRouterPort{}, fmt.Errorf("%w: tenant return port is not on the tenant router", ErrNLBEvidence)
+	}
+	return ret, nil
 }
 
 // policyPresent reports whether want is exactly realized: true when every row

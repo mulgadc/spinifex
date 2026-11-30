@@ -20,8 +20,8 @@ var (
 	ErrNLBStaleAuthority = errors.New("ovn: NLB router witness changed after it was read")
 	// ErrNLBEffectDrift: the owned load balancer no longer matches the prepared row.
 	ErrNLBEffectDrift = errors.New("ovn: owned NLB load balancer changed after it was read")
-	// ErrNLBParentChanged: a shared tenant router or target switch no longer
-	// matches the prepared row.
+	// ErrNLBParentChanged: a shared row the write attaches to or depends on no
+	// longer matches the prepared row. The error names the row.
 	ErrNLBParentChanged = errors.New("ovn: NLB shared parent changed after it was read")
 	// ErrNLBNameTaken: another row took the name of an owned row that the
 	// write creates.
@@ -136,11 +136,14 @@ type NLBWrite struct {
 	Topology     *NLBTopology
 	TenantRouter *NLBRouter
 	TargetSwitch *NLBSwitch
-	// Policy, when set, is created with the write. TargetGroup is the target's
-	// port group as read, and Transit is the transit switch as read when the
-	// write does not create it. Both are compared in the transaction.
+	// Policy, when set, is created with the write. TargetGroup, TargetPort and
+	// ReturnPort are the target's port group, its ENI port and the tenant router's
+	// target subnet port as read; Transit is the transit switch as read when the
+	// write does not create it. Each is compared in the transaction.
 	Policy      *NLBPolicy
 	TargetGroup *nbdb.PortGroup
+	TargetPort  *nbdb.LogicalSwitchPort
+	ReturnPort  *nbdb.LogicalRouterPort
 	Transit     *NLBSwitch
 }
 
@@ -276,6 +279,12 @@ func (w *NLBWriter) ReadSwitchPorts(ctx context.Context, name string) ([]nbdb.Lo
 		ovsdb.Condition{Column: "name", Function: ovsdb.ConditionEqual, Value: name})
 }
 
+// ReadRouterPorts returns, from the server, every router port named name.
+func (w *NLBWriter) ReadRouterPorts(ctx context.Context, name string) ([]nbdb.LogicalRouterPort, error) {
+	return readAll[nbdb.LogicalRouterPort](ctx, w, "Logical_Router_Port",
+		ovsdb.Condition{Column: "name", Function: ovsdb.ConditionEqual, Value: name})
+}
+
 // ReadPortGroups returns, from the server, every port group named name.
 func (w *NLBWriter) ReadPortGroups(ctx context.Context, name string) ([]nbdb.PortGroup, error) {
 	return readAll[nbdb.PortGroup](ctx, w, "Port_Group",
@@ -350,23 +359,23 @@ func (w *NLBWriter) Apply(ctx context.Context, wr NLBWrite) (string, error) {
 const nlbEffectNamedUUID = "nlb_effect"
 
 // nlbLayout gives the guard positions of a compiled write: operation 0 is the
-// router witness, then the owned load balancer on an update, then the shared
-// or adopted rows the write attaches to, then the absence of each new name.
+// router witness, then the owned load balancer on an update, then the named
+// shared or adopted rows the write depends on, then the absence of each new name.
 type nlbLayout struct {
 	lbGuard bool
-	parents int
+	parents []string
 	absent  int
 }
 
 func guardLayout(wr NLBWrite) nlbLayout {
 	l := nlbLayout{lbGuard: wr.Current != nil}
 	if wr.Topology != nil || wr.Policy != nil {
-		l.parents = 2
+		l.parents = []string{"tenant router", "target switch"}
 	}
 	if wr.Policy != nil {
-		l.parents++
+		l.parents = append(l.parents, "target port group", "target port", "tenant return port")
 		if wr.Topology == nil {
-			l.parents++
+			l.parents = append(l.parents, "transit switch")
 		}
 	}
 	if wr.Topology != nil {
@@ -382,8 +391,9 @@ func checkNLBWrite(wr NLBWrite) error {
 	case (wr.Topology != nil || wr.Policy != nil) && (wr.TenantRouter == nil || wr.TenantRouter.UUID == "" ||
 		wr.TargetSwitch == nil || wr.TargetSwitch.UUID == ""):
 		return errors.New("ovn: NLB topology or policy write needs the tenant router and target switch as read")
-	case wr.Policy != nil && (wr.TargetGroup == nil || wr.TargetGroup.UUID == ""):
-		return errors.New("ovn: NLB policy write needs the target port group as read")
+	case wr.Policy != nil && (wr.TargetGroup == nil || wr.TargetGroup.UUID == "" || wr.TargetPort == nil ||
+		wr.TargetPort.UUID == "" || wr.ReturnPort == nil || wr.ReturnPort.UUID == ""):
+		return errors.New("ovn: NLB policy write needs the target port group, target port and tenant return port as read")
 	case wr.Policy != nil && wr.Topology == nil && (wr.Transit == nil || wr.Transit.UUID == ""):
 		return errors.New("ovn: NLB policy write needs the transit switch as read")
 	}
@@ -476,7 +486,7 @@ func (w *NLBWriter) guardedOps(wr NLBWrite) ([]ovsdb.Operation, error) {
 }
 
 // sharedGuards compares, in guardLayout order, each row the write attaches to
-// and, for a new topology, the absence of the transit name.
+// or depends on and, for a new topology, the absence of the transit name.
 func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation, error) {
 	if wr.Topology == nil && wr.Policy == nil {
 		return nil, nil
@@ -504,6 +514,15 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		if err := wait("target port group", pg, &pg.Name, &pg.ExternalIDs, &pg.Ports, &pg.ACLs); err != nil {
 			return nil, err
 		}
+		tp := cloneLSP(*wr.TargetPort)
+		if err := wait("target port", tp, &tp.Name, &tp.Type, &tp.ExternalIDs, &tp.Addresses, &tp.Enabled); err != nil {
+			return nil, err
+		}
+		rp := &nbdb.LogicalRouterPort{UUID: wr.ReturnPort.UUID, Name: wr.ReturnPort.Name, Networks: slices.Clone(wr.ReturnPort.Networks),
+			ExternalIDs: maps.Clone(wr.ReturnPort.ExternalIDs)}
+		if err := wait("tenant return port", rp, &rp.Name, &rp.ExternalIDs, &rp.Networks); err != nil {
+			return nil, err
+		}
 		if wr.Topology == nil {
 			ts := cloneNLBSwitch(*wr.Transit)
 			if err := wait("transit switch", ts, &ts.Name, &ts.ExternalIDs, &ts.Ports, &ts.ACLs); err != nil {
@@ -523,6 +542,19 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		guards = append(guards, g...)
 	}
 	return guards, nil
+}
+
+func cloneLSP(p nbdb.LogicalSwitchPort) *nbdb.LogicalSwitchPort {
+	return &nbdb.LogicalSwitchPort{UUID: p.UUID, Name: p.Name, Type: p.Type, Addresses: slices.Clone(p.Addresses),
+		Enabled: clonePtr(p.Enabled), ExternalIDs: maps.Clone(p.ExternalIDs)}
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func cloneNLBRouter(r NLBRouter) *NLBRouter {
@@ -633,7 +665,7 @@ func (w *NLBWriter) topologyOps(witness *NLBRouter, t NLBTopology, tenant *NLBRo
 // classifyNLBResults maps a transaction reply to a guarded write outcome by
 // the index of the first failed result, never by the operation's type alone.
 func classifyNLBResults(results []ovsdb.OperationResult, ops []ovsdb.Operation, l nlbLayout) error {
-	lb := 0
+	lb, parents := 0, len(l.parents)
 	if l.lbGuard {
 		lb = 1
 	}
@@ -647,9 +679,9 @@ func classifyNLBResults(results []ovsdb.OperationResult, ops []ovsdb.Operation, 
 			return ErrNLBStaleAuthority
 		case l.lbGuard && i == 1 && wait:
 			return ErrNLBEffectDrift
-		case i > lb && i <= lb+l.parents && wait:
-			return ErrNLBParentChanged
-		case i > lb+l.parents && i <= lb+l.parents+l.absent && wait:
+		case i > lb && i <= lb+parents && wait:
+			return fmt.Errorf("%w: %s", ErrNLBParentChanged, l.parents[i-lb-1])
+		case i > lb+parents && i <= lb+parents+l.absent && wait:
 			return ErrNLBNameTaken
 		case i >= len(ops):
 			return fmt.Errorf("%w: commit: %s: %s", ErrNLBWriteRejected, r.Error, r.Details)

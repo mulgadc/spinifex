@@ -245,23 +245,27 @@ func TestClassifyNLBResults(t *testing.T) {
 		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
 	}
 	// adopt guards the witness, the load balancer, the tenant router, the target
-	// switch, the port group and the adopted transit switch.
+	// switch, the port group, the target port, the tenant return port and the
+	// adopted transit switch.
 	adopt := []ovsdb.Operation{
 		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
 		{Op: ovsdb.OperationWait, Table: "Load_Balancer"},
 		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
 		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
 		{Op: ovsdb.OperationWait, Table: "Port_Group"},
+		{Op: ovsdb.OperationWait, Table: "Logical_Switch_Port"},
+		{Op: ovsdb.OperationWait, Table: "Logical_Router_Port"},
 		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
 		{Op: ovsdb.OperationInsert, Table: "ACL"},
 		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
 	}
 	var (
-		onAdopt  = nlbLayout{lbGuard: true, parents: 4}
+		parents  = []string{"tenant router", "target switch"}
+		onAdopt  = nlbLayout{lbGuard: true, parents: []string{"tenant router", "target switch", "target port group", "target port", "tenant return port", "transit switch"}}
 		onCreate = nlbLayout{}
 		onUpdate = nlbLayout{lbGuard: true}
-		onTopo   = nlbLayout{parents: 2, absent: 1}
-		onBoth   = nlbLayout{lbGuard: true, parents: 2, absent: 1}
+		onTopo   = nlbLayout{parents: parents, absent: 1}
+		onBoth   = nlbLayout{lbGuard: true, parents: parents, absent: 1}
 	)
 	failAt := func(n, i int, msg string) []ovsdb.OperationResult {
 		res := make([]ovsdb.OperationResult, n)
@@ -297,9 +301,11 @@ func TestClassifyNLBResults(t *testing.T) {
 		{"last parent guard after the load balancer", failAt(7, 3, "timed out"), both, onBoth, ErrNLBParentChanged},
 		{"name guard after the load balancer and parents", failAt(7, 4, "timed out"), both, onBoth, ErrNLBNameTaken},
 		{"parent guard failed for another reason", failAt(7, 2, "syntax error"), both, onBoth, ErrNLBWriteRejected},
-		{"port group guard timed out", failAt(8, 4, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
-		{"adopted transit switch guard timed out", failAt(8, 5, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
-		{"first policy insert after the guards timed out is not a guard", failAt(8, 6, "timed out"), adopt, onAdopt, ErrNLBWriteRejected},
+		{"port group guard timed out", failAt(10, 4, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
+		{"target port guard timed out", failAt(10, 5, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
+		{"tenant return port guard timed out", failAt(10, 6, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
+		{"adopted transit switch guard timed out", failAt(10, 7, "timed out"), adopt, onAdopt, ErrNLBParentChanged},
+		{"first policy insert after the guards timed out is not a guard", failAt(10, 8, "timed out"), adopt, onAdopt, ErrNLBWriteRejected},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -319,5 +325,11 @@ func TestClassifyNLBResults(t *testing.T) {
 				}
 			}
 		})
+	}
+	for i, name := range onAdopt.parents {
+		got := classifyNLBResults(failAt(10, 2+i, "timed out"), adopt, onAdopt)
+		if want := ErrNLBParentChanged.Error() + ": " + name; got == nil || got.Error() != want {
+			t.Fatalf("guard %d: classifyNLBResults = %v, want %q", 2+i, got, want)
+		}
 	}
 }

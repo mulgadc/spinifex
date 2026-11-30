@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
@@ -20,7 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// policyBackend is the one target tuple of the policy cases.
+// policyBackend is the one target tuple that the policy cases use.
 const policyBackend = "10.81.1.21:8080"
 
 // policyLab is the target ENI's port and its security group's port group,
@@ -59,12 +60,14 @@ func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
 	return pl
 }
 
-// policyInput is the fixed policy evidence of c: clients from the VPC prefix,
-// the load balancer's own group, and outbound permission to the one target.
+// policyInput is the fixed policy evidence of the sealed candidate c: clients
+// from the VPC prefix, the load balancer's own group, and outbound permission
+// to the one target.
 func (l *nlbLab) policyInput(c *reconcile.NLBCandidate, pl policyLab) *reconcile.NLBPolicyInput {
 	require.NotEmpty(l.h.t, c.SecurityGroups)
 	return &reconcile.NLBPolicyInput{
 		AccountID: c.AccountID, VpcID: c.VpcID, SubnetID: c.SubnetID, VIP: c.VIP,
+		AllocationToken: c.AllocationToken, ListenerArn: c.ListenerArn, OwnerRevision: c.OwnerRevision, Digest: c.Digest,
 		ListenerSource: netip.MustParsePrefix("10.81.0.0/16"),
 		NLBGroup:       c.SecurityGroups[0],
 		TargetGroup:    pl.group,
@@ -84,6 +87,16 @@ func (h *ovnCreateHarness) oneTarget(p projected, src *fixtureNLBSource) *reconc
 	require.NotNil(h.t, c)
 	require.Equal(h.t, []reconcile.NLBTarget{{InstanceID: targetID(1), Port: 8080}}, c.Targets)
 	return c
+}
+
+// ports returns the target ENI's port and the tenant router's target subnet
+// port as the server holds them.
+func (l *nlbLab) ports(pl policyLab) []ovsdb.Row {
+	eni := l.rawRows("Logical_Switch_Port", "name", topology.Port(pl.eni))
+	ret := l.rawRows("Logical_Router_Port", "name", topology.SubnetRouterPort(l.topo.TargetSubnetID))
+	require.Len(l.h.t, eni, 1)
+	require.Len(l.h.t, ret, 1)
+	return append(eni, ret...)
 }
 
 func (l *nlbLab) group(r *ovn.NLBWriter, pl policyLab) nbdb.PortGroup {
@@ -265,10 +278,17 @@ func TestOVNFixtureDriftPolicy_RefusesWithoutTheExactOutboundPermission(t *testi
 }
 
 // A shared policy parent changes after A prepared its write. The receiver
-// refuses the whole transaction, the change stays, and the retry installs the
-// policy beside it.
+// refuses the whole transaction and names the row, and only the change stays.
+// The retry installs the policy beside it, or refuses a target port that no
+// longer holds the backend address.
 func TestOVNFixtureDriftPolicy_SharedPolicyChangeAbortsTheWrite(t *testing.T) {
-	for _, parent := range []string{"target port group", "target switch reply marks", "tenant router policies"} {
+	for parent, guard := range map[string]string{
+		"target port group":           "target port group",
+		"target switch reply marks":   "target switch",
+		"tenant router policies":      "tenant router",
+		"target port backend address": "target port",
+		"tenant return port networks": "tenant return port",
+	} {
 		t.Run(parent, func(t *testing.T) {
 			h := newOVNCreateHarness(t)
 			lab := newNLBLab(h)
@@ -301,6 +321,16 @@ func TestOVNFixtureDriftPolicy_SharedPolicyChangeAbortsTheWrite(t *testing.T) {
 				m, err := lab.raw.Where(row).Mutate(row, model.Mutation{Field: &row.QoSRules, Mutator: ovsdb.MutateOperationInsert, Value: []string{"edit"}})
 				require.NoError(t, err)
 				ops = append(ops, m...)
+			case "target port backend address":
+				row := &nbdb.LogicalSwitchPort{UUID: pl.port, Addresses: []string{"0a:00:00:00:51:21 10.81.1.99"}}
+				m, err := lab.raw.Where(row).Update(row, &row.Addresses)
+				require.NoError(t, err)
+				ops = m
+			case "tenant return port networks":
+				row := &nbdb.LogicalRouterPort{UUID: lab.ports(pl)[1]["_uuid"].(ovsdb.UUID).GoUUID, Networks: []string{"10.81.1.1/24", "10.81.9.1/24"}}
+				m, err := lab.raw.Where(row).Update(row, &row.Networks)
+				require.NoError(t, err)
+				ops = m
 			default:
 				ops = lab.create(&nbdb.LogicalRouterPolicy{UUID: "edit", Priority: 50, Match: "ip4.src == 10.81.2.0/24", Action: "allow",
 					ExternalIDs: owner})
@@ -309,20 +339,39 @@ func TestOVNFixtureDriftPolicy_SharedPolicyChangeAbortsTheWrite(t *testing.T) {
 				require.NoError(t, err)
 				ops = append(ops, m...)
 			}
+			unchanged := lab.ports(pl)
 			lab.must(ops...)
 			edited := lab.state(rxA.NLBWriter)
 			editedGroup := lab.group(rxA.NLBWriter, pl)
+			editedPorts := lab.ports(pl)
+			if guard == "target port" || guard == "tenant return port" {
+				require.NotEqual(t, unchanged, editedPorts, "the edit is in place")
+				assert.Equal(t, seeded, edited, "the edit leaves every reference set unchanged")
+			}
 
 			close(rxA.resume)
 			resA := wA.await(t, intentDeadline, "A's held write")
 			require.ErrorIs(t, resA.err, ovn.ErrNLBParentChanged)
+			assert.True(t, strings.HasSuffix(resA.err.Error(), ": "+guard), "the refusal names the %s: %v", guard, resA.err)
 			for _, other := range []error{ovn.ErrNLBStaleAuthority, ovn.ErrNLBEffectDrift, ovn.ErrNLBNameTaken, ovn.ErrNLBWriteUnknown} {
 				require.NotErrorIs(t, resA.err, other)
 			}
 			assert.Equal(t, edited, lab.state(rxA.NLBWriter), "the refused write changed nothing")
 			assert.Equal(t, editedGroup, lab.group(rxA.NLBWriter, pl))
+			assert.Equal(t, editedPorts, lab.ports(pl), "only the independent edit stays")
 			assert.True(t, edited.Graph.Empty(), "no scoped topology or policy row exists")
 			lab.requireClosedVIP(c)
+
+			if parent == "target port backend address" {
+				retry := wA.await(t, nextPassDeadline, "A's retry after the incomplete pass")
+				require.ErrorIs(t, retry.err, reconcile.ErrNLBEvidence)
+				assert.ErrorContains(t, retry.err, "does not hold the backend address")
+				assert.Equal(t, 1, rxA.applied(), "the retry submits nothing")
+				assert.Equal(t, edited, lab.state(rxA.NLBWriter))
+				lab.requireClosedVIP(c)
+				a.stop()
+				return
+			}
 
 			retry := wA.await(t, nextPassDeadline, "A's retry after the incomplete pass")
 			require.NoError(t, retry.err)
@@ -332,6 +381,53 @@ func TestOVNFixtureDriftPolicy_SharedPolicyChangeAbortsTheWrite(t *testing.T) {
 			assert.Subset(t, lab.group(rxA.NLBWriter, pl).ACLs, editedGroup.ACLs, "the group keeps its rules")
 			assert.Subset(t, written.Target[0].QoSRules, edited.Target[0].QoSRules, "the target switch keeps its reply marks")
 			assert.Subset(t, written.Tenant[0].Policies, edited.Tenant[0].Policies, "the tenant router keeps its policies")
+			a.stop()
+		})
+	}
+}
+
+// A policy input prepared for another allocation of the same VIP, or for an
+// earlier sealed snapshot of the listener, is refused before the receiver is
+// read, so nothing changes and the VIP stays closed.
+func TestOVNFixtureDriftPolicy_RefusesAStalePolicy(t *testing.T) {
+	for _, name := range []string{"a reused VIP address", "a later owner revision"} {
+		t.Run(name, func(t *testing.T) {
+			h := newOVNCreateHarness(t)
+			lab := newNLBLab(h)
+			p, src, _ := h.writeFixture()
+			c := h.oneTarget(p, src)
+			lab.seed(c)
+			pl := lab.seedPolicy(c)
+			in := lab.policyInput(c, pl)
+			want := "another allocation"
+			if name == "a reused VIP address" {
+				in.AllocationToken += "-reused"
+			} else {
+				require.NoError(t, h.deregister(p.tgArn, tuple(targetID(1), 8080)))
+				later, err := src.NLBCandidate(t.Context())
+				require.NoError(t, err)
+				require.NotNil(t, later)
+				require.Greater(t, later.OwnerRevision, c.OwnerRevision)
+				require.Equal(t, c.AllocationToken, later.AllocationToken)
+				want = fmt.Sprintf("is for owner revision %d", c.OwnerRevision)
+			}
+			seeded := lab.state(lab.connect())
+			group, ports := lab.group(lab.connect(), pl), lab.ports(pl)
+			rx := lab.receiver()
+			w, a := h.policyLoop(src, rx, in)
+			a.trigger <- struct{}{}
+			res := w.await(t, intentDeadline, "the refused pass")
+			require.ErrorIs(t, res.err, reconcile.ErrNLBEvidence)
+			assert.ErrorContains(t, res.err, want)
+			rx.mu.Lock()
+			reads := rx.reads
+			rx.mu.Unlock()
+			assert.Zero(t, reads, "the service router is not read")
+			assert.Zero(t, rx.applied())
+			assert.Equal(t, seeded, lab.state(rx.NLBWriter))
+			assert.Equal(t, group, lab.group(rx.NLBWriter, pl))
+			assert.Equal(t, ports, lab.ports(pl))
+			lab.requireClosedVIP(c)
 			a.stop()
 		})
 	}

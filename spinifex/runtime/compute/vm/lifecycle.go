@@ -614,7 +614,10 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		}
 	}
 
-	processChan := make(chan int, 1)
+	// The launch's retained process handle, not its bare pid: a handle pins
+	// every later signal to the launch it belongs to, where a fresh
+	// FindProcess on a reused pid could signal a replacement process.
+	processChan := make(chan *os.Process, 1)
 	exitChan := make(chan int, 1)
 	startupConfirmed := make(chan bool, 1)
 	// The cause of a launch that never started a process travels here, so
@@ -636,7 +639,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		if err != nil {
 			slog.Error("Failed to execute VM", "err", err)
 			startErr <- err
-			processChan <- 0
+			processChan <- nil
 			return
 		}
 
@@ -644,7 +647,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		if err != nil {
 			slog.Error("Failed to pipe STDOUT VM", "err", err)
 			startErr <- err
-			processChan <- 0
+			processChan <- nil
 			return
 		}
 
@@ -658,7 +661,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		if err != nil {
 			slog.Error("Failed to pipe STDERR VM", "err", err)
 			startErr <- err
-			processChan <- 0
+			processChan <- nil
 			return
 		}
 		cmd.Stderr = stderrW
@@ -668,7 +671,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			_ = stderrW.Close()
 			_ = stderrR.Close()
 			startErr <- err
-			processChan <- 0
+			processChan <- nil
 			return
 		}
 
@@ -708,7 +711,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			_ = stderrR.Close()
 		}()
 
-		processChan <- cmd.Process.Pid
+		processChan <- cmd.Process
 
 		waitErr := cmd.Wait()
 		if waitErr != nil {
@@ -744,8 +747,8 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		m.HandleQEMUExit(instance, waitErr)
 	}()
 
-	pid := <-processChan
-	if pid == 0 {
+	launchProc := <-processChan
+	if launchProc == nil {
 		// The cause — a missing wrapper, a failed pipe — reaches the caller
 		// wrapped as not-started by the defer above, so the UEFI rollback
 		// runs and the log names the reason.
@@ -864,15 +867,16 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			// never ran QEMU carries its marker down the writeback path. A
 			// launch frozen at the wrapper has not exec'd, whatever the
 			// marker says; a launch already at QEMU, or one whose state
-			// cannot be read, leaves the decision to the marker.
-			name, killedBeforeExec := frozenLaunchComm(pid)
+			// cannot be read, leaves the decision to the marker. Both
+			// signals go through the retained handle: a launch the launcher
+			// already reaped reports ErrProcessDone instead of letting a
+			// signal reach a replacement process on a reused pid.
+			name, killedBeforeExec := frozenLaunchComm(launchProc)
 			if killedBeforeExec {
 				slog.Warn("The launch was killed before QEMU exec'd; the exec-status marker does not stand for a started QEMU",
 					"instance", instance.ID, "process", name)
 			}
-			if proc, findErr := os.FindProcess(pid); findErr == nil {
-				_ = proc.Signal(syscall.SIGKILL)
-			}
+			_ = launchProc.Signal(syscall.SIGKILL)
 			// The kill makes the launcher's Wait return and its exit
 			// status land on exitChan shortly, so the same launch-status
 			// check a raced exit gets decides here too: a wrapper that
@@ -962,29 +966,29 @@ var procState = func(pid int) (string, error) {
 	return "", fmt.Errorf("no State field in /proc/%d/status", pid)
 }
 
-// frozenLaunchComm stops the launch, waits until the kernel reports it
-// stopped, then reads what the kernel records at its pid and reports whether
-// that program is still the wrapper chain — which means QEMU was never
-// exec'd, whatever the exec-status marker written before it says.
+// frozenLaunchComm stops the launch through its retained process handle,
+// waits until the kernel reports it stopped, then reads what the kernel
+// records at its pid and reports whether that program is still the wrapper
+// chain — which means QEMU was never exec'd, whatever the exec-status marker
+// written before it says.
 //
-// The confirmation is the point: a stop signal being accepted is not the
-// process being stopped, and a name read before the stop took could see the
-// shell while the launch then exec'd QEMU and wrote UEFI variables — a
-// rollback authorized on that name would discard writes a guest that ran
-// made. A launch the kernel no longer records, one already at QEMU, or one
-// that never confirms stopped reports false and leaves the decision to the
-// marker.
-func frozenLaunchComm(pid int) (string, bool) {
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return "", false
-	}
+// The handle is the point: a signal through a fresh FindProcess could reach
+// a replacement process once the kernel reuses the pid, while a handle whose
+// child the launcher already reaped reports ErrProcessDone instead of
+// signalling anything. A confirmed stop keeps the child ours until the kill
+// — a stopped process is not reaped by Wait, so the pid cannot be reused
+// between the stop and the kill. A launch the kernel no longer records, one
+// already at QEMU, or one that never confirms stopped reports false and
+// leaves the decision to the marker.
+func frozenLaunchComm(proc *os.Process) (string, bool) {
 	if err := proc.Signal(syscall.SIGSTOP); err != nil {
+		// Reaped already, or gone: the exit status and the marker decide,
+		// and no signal has reached anything but this launch.
 		return "", false
 	}
 	deadline := time.Now().Add(launchStopConfirm)
 	for {
-		state, err := procState(pid)
+		state, err := procState(proc.Pid)
 		if err != nil {
 			// Died before stopping: the exit status and the marker decide.
 			return "", false
@@ -997,7 +1001,7 @@ func frozenLaunchComm(pid int) (string, bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	name, err := launchComm(pid)
+	name, err := launchComm(proc.Pid)
 	if err != nil {
 		return "", false
 	}

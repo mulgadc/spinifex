@@ -66,22 +66,22 @@ func TestFrozenLaunchComm(t *testing.T) {
 	// The wrapper chain's shell names: the script's shell forks for the
 	// external command it runs and waits, so the launch process is still the
 	// shell — under whatever name this distro's /bin/sh resolves to.
-	name, killed := frozenLaunchComm(start("/bin/sh", "-c", "sleep 30; true").Process.Pid)
+	name, killed := frozenLaunchComm(start("/bin/sh", "-c", "sleep 30; true").Process)
 	assert.True(t, killed, "a launch frozen at the shell has not exec'd: %q", name)
 	assert.Contains(t, []string{"sh", "dash", "bash"}, name)
 
-	name, killed = frozenLaunchComm(start("/bin/bash", "-c", "sleep 30").Process.Pid)
+	name, killed = frozenLaunchComm(start("/bin/bash", "-c", "sleep 30").Process)
 	assert.True(t, killed, "a launch frozen at bash has not exec'd: %q", name)
 
-	name, killed = frozenLaunchComm(start("/bin/sleep", "30").Process.Pid)
+	name, killed = frozenLaunchComm(start("/bin/sleep", "30").Process)
 	assert.False(t, killed, "a launch already at its final program is the marker's to vouch for: %q", name)
 
 	// A pid the kernel no longer records — already reaped — leaves the
 	// decision to the marker rather than claiming evidence it does not have.
 	done := start("/bin/true")
 	_, _ = done.Process.Wait()
-	_, killed = frozenLaunchComm(done.Process.Pid)
-	assert.False(t, killed)
+	_, killed = frozenLaunchComm(done.Process)
+	assert.False(t, killed, "a reaped handle signals nothing and reads nothing")
 }
 
 // TestFrozenLaunchComm_RequiresConfirmedStop pins the confirmation: a stop
@@ -112,6 +112,6 @@ func TestFrozenLaunchComm_RequiresConfirmedStop(t *testing.T) {
 	}
 	t.Cleanup(func() { procState = oldState })
 
-	_, killed := frozenLaunchComm(cmd.Process.Pid)
+	_, killed := frozenLaunchComm(cmd.Process)
 	assert.False(t, killed, "a launch that never confirms stopped leaves the decision to the marker")
 }

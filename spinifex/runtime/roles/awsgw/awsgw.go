@@ -736,30 +736,18 @@ func launchService(config *config.ClusterConfig) error {
 	sqsControlPlane := sqsRegistrations(sqsRelay, registryHost, registryPort)
 	// Set once the gateway is composed, so status reports the registry it serves.
 	var composedServices *dispatch.Registry
-	// The bucket reaper's store. The pair lives in the gateway-only
-	// credential file — never the shared configuration — and the reaper's
-	// store is built from it only when the deployment turned the enforcement
-	// gate on AND the local predastore asserts it enforces service-account
-	// policies tied to authorized teardowns: a rendered file is not
-	// verification, and a build that ignores service-account policies must
-	// not see the credential loaded. Otherwise the reaper runs on the system
-	// store with a warning: under an enforcing gate that fallback fails with
-	// AccessDenied, which is the config being out of date, the choice not
-	// yet made, or the build not asserting enforcement — not a transient
-	// error.
-	teardownStore := objStore
+	// The reaper's store is resolved lazily: on the teardown path, with the
+	// enforcement assertion re-checked and retried, so a slow predastore
+	// start or a transient blip does not pin the reaper to the system
+	// credential for the gateway's whole life. The pair lives in the
+	// gateway-only credential file — never the shared configuration — and a
+	// resolution whose enforcement never verifies fails the teardown with
+	// the cause: the conservative direction, rather than silently deleting
+	// through the unscoped system credential. A config with the gate off has
+	// no credential to resolve and keeps the system store, warned once here.
+	teardownStore := accountlifecycle.BucketStore(objStore)
 	if nodeConfig.Predastore.TeardownEnforced && nodeConfig.Predastore.TeardownCredentialsFile != "" {
-		if err := verifyTeardownEnforcement(janitorCtx, predastoreAdminURL(nodeConfig), rootCAs); err != nil {
-			slog.Warn("awsgw: the deployment declares teardown policy enforcement but the local predastore does not assert it; the bucket reaper runs on the system key", "err", err)
-		} else if accessKey, secretKey, credErr := readTeardownCredentials(nodeConfig.Predastore.TeardownCredentialsFile); credErr != nil {
-			slog.Warn("awsgw: cannot read the account-teardown credential file; the bucket reaper runs on the system key", "err", credErr)
-		} else {
-			teardownStore = objectstore.NewS3ObjectStoreFromConfig(
-				netaddr.DialTarget(nodeConfig.Predastore.Host),
-				nodeConfig.Predastore.Region,
-				accessKey, secretKey,
-			)
-		}
+		teardownStore = newTeardownStoreSource(nodeConfig, rootCAs, objStore)
 	} else {
 		slog.Warn("awsgw: the account-teardown grant is not active in this node's config; the bucket reaper runs on the system key — render the grant with the enforcement gate on to scope it")
 	}

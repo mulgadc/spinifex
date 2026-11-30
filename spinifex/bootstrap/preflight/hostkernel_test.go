@@ -199,9 +199,25 @@ func TestCheckHostKernel_UpstreamRelease(t *testing.T) {
 	assert.Equal(t, "host-kernel", r.Kind)
 	assert.Contains(t, r.Detail, "6.12-series fix floor 6.12.113")
 
-	root = kernelFixture(t, "7.4.1-custom", "arch", "rolling")
+	root = kernelFixture(t, "7.4.1-custom", "ubuntu", "24.04")
+	// A real host's dpkg database exists with other packages' records; the
+	// running kernel's is simply not among them.
+	writeKernelFile(t, root, "var/lib/dpkg/status", "Package: libc6\nStatus: install ok installed\nVersion: 2.36-9\n\n")
 	r = checkHostKernel(root)
-	assert.Equal(t, OK, r.Status, "a release past the mainline floor verifies without a package db, on a distro no floor table covers")
+	assert.Equal(t, OK, r.Status, "a self-built kernel past the mainline floor verifies from its release: no package records, and its release string is honest about an rc build")
+}
+
+func TestCheckHostKernel_PackagelessDistroBuildLadders(t *testing.T) {
+	// A distro build whose package records are gone has only its release
+	// string, and the ladder reads it like any self-built kernel: the
+	// residual risk is a distro build whose package was removed to dodge the
+	// floor, which the record below owns — package evidence is still the
+	// requirement wherever a package exists.
+	root := kernelFixture(t, "7.3.0-9-generic", "ubuntu", "26.10")
+	writeKernelFile(t, root, "var/lib/dpkg/status", "")
+	r := checkHostKernel(root)
+	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
+	assert.Contains(t, r.Detail, "no distro package records")
 }
 
 func TestCheckHostKernel_DistroBuildRequiresPackageEvidence(t *testing.T) {
@@ -448,8 +464,9 @@ func TestCheckHostKernel_OsReleaseFallback(t *testing.T) {
 }
 
 func TestCheckHostKernel_MissingPackage(t *testing.T) {
-	// A distro-managed kernel with no package entry cannot be verified: the
-	// package version is the evidence, so its absence fails closed.
+	// A distro-managed kernel below the ladder with no package entry cannot
+	// be verified: the release predates every floor, so the absence of
+	// package records leaves nothing to vouch for it.
 	root := kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04")
 	writeKernelFile(t, root, "var/lib/dpkg/status", "")
 	r := checkHostKernel(root)

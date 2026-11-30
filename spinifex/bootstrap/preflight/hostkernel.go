@@ -394,6 +394,14 @@ var errBootBinaryUnreadable = errors.New("the boot binary is root-only, so the b
 // falls through.
 var errNoDpkgPackage = errors.New("no package version for the running kernel in the dpkg database")
 
+// errNoPackageRecords marks that the distro's package database has no record
+// of the running kernel at all — neither candidate package exists. On a
+// distro whose builds are packaged that is a self-built kernel, and its
+// release string is the honest evidence: an rc-based build reports -rc in
+// its release, so the upstream ladder verifies it where a distro build's
+// string cannot be trusted to.
+var errNoPackageRecords = errors.New("no package records for the running kernel")
+
 // verifiedDpkgVersion returns the installed package's version for the
 // running kernel, with the evidence tied to the booted build under one
 // consistent package-database lock: the version, the checksum and the image
@@ -591,14 +599,31 @@ func checkHostKernel(root string) Result {
 		}
 	}
 	floor, hasFloor := findDistroFloor(id, versionID, series, family)
-	if err != nil && !hasFloor {
-		// No package db for this distro and no recorded floor: the missing
-		// floor is the actionable gap, not the lookup.
-		return kernelUnverified(rel, noFloorRecorded(id, versionID, series, family))
-	}
 	if err != nil {
 		if errors.Is(err, errBootBinaryUnreadable) {
 			return kernelUnverifiedWarning(rel, err.Error())
+		}
+		// No package records at all: a self-built kernel on a distro whose
+		// builds are packaged. Its release string is the honest evidence —
+		// an rc-based build reports -rc in its release and the ladder
+		// refuses it — so the upstream ladder verifies what a distro build's
+		// string cannot be trusted to. A kernel that keeps its package is
+		// still held to the floor: package evidence is the distro build's
+		// requirement, and this path is only for the package-less.
+		if errors.Is(err, errNoPackageRecords) {
+			if ok, ladderSeries, ladderFloor := upstreamCarriesFix(rel); ok {
+				return Result{
+					Path:   kernelReleasePath,
+					Kind:   "host-kernel",
+					Status: OK,
+					Detail: fmt.Sprintf("upstream %s is at or after the %s-series fix floor %s, carrying upstream %s (no distro package records; verified from the release)", rel, ladderSeries, ladderFloor, kernelFixCommit),
+				}
+			}
+		}
+		if !hasFloor {
+			// No package db for this distro and no recorded floor: the
+			// missing floor is the actionable gap, not the lookup.
+			return kernelUnverified(rel, noFloorRecorded(id, versionID, series, family))
 		}
 		return kernelUnverified(rel, err.Error())
 	}
@@ -682,6 +707,19 @@ func checkDebianKernel(root, rel string) Result {
 	pkg, err := verifiedDpkgVersion(root, "linux-image-"+rel, rel)
 	if err != nil {
 		if errors.Is(err, errNoDpkgPackage) {
+			// No package records: a self-built kernel on Debian. Its release
+			// string is the honest evidence — an rc-based build reports -rc
+			// in its release and the ladder refuses it — so the upstream
+			// ladder verifies what a distro build's string cannot be
+			// trusted to.
+			if ok, series, floor := upstreamCarriesFix(rel); ok {
+				return Result{
+					Path:   kernelReleasePath,
+					Kind:   "host-kernel",
+					Status: OK,
+					Detail: fmt.Sprintf("upstream %s is at or after the %s-series fix floor %s, carrying upstream %s (no distro package records; verified from the release)", rel, series, floor, kernelFixCommit),
+				}
+			}
 			return kernelUnverified(rel, fmt.Sprintf("no package version for the running kernel %s in the dpkg database", rel))
 		}
 		if errors.Is(err, errBootBinaryUnreadable) {
@@ -724,7 +762,7 @@ func installedKernelPackage(root, rel, id string) (name, version string, err err
 			}
 			return candidate, v, nil
 		}
-		return "", "", fmt.Errorf("no package for the running kernel %s in the dpkg database", rel)
+		return "", "", fmt.Errorf("%w: no package for the running kernel %s in the dpkg database", errNoPackageRecords, rel)
 	case "ol":
 		// The rpm identity is build-accurate without further checks: a
 		// kernel's uname carries the package's VERSION-RELEASE, and every
@@ -740,7 +778,7 @@ func installedKernelPackage(root, rel, id string) (name, version string, err err
 				return k.name, k.version, nil
 			}
 		}
-		return "", "", fmt.Errorf("no installed rpm kernel matches the running kernel %s", rel)
+		return "", "", fmt.Errorf("%w: no installed rpm kernel matches the running kernel %s", errNoPackageRecords, rel)
 	default:
 		return "", "", fmt.Errorf("no package evidence for distro %q", id)
 	}

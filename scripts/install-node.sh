@@ -355,10 +355,14 @@ for i in $(seq 0 $((N - 1))); do
     # cluster on an unverified host.
     kernel_override=""
     [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && kernel_override="--allow-unverified-kernel"
-    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight $kernel_override" 2>&1) || {
+    # The kernel gate alone: cluster formation is gated on the SEC-021
+    # kernel requirement, not on this node's asset state — a stale service
+    # binary or helper is the deploy gate's business, and must not stop
+    # forming a cluster whose hosts deploy separately.
+    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight --only-kernel $kernel_override" 2>&1) || {
         printf '%s\n' "$preflight_out" | sed 's/^/    /'
-        fail "$host: host preflight failed — the failing row is named in the table above
-       (an unverified host kernel is one it names)."
+        fail "$host: the kernel gate failed — the row above names what the check
+       could not verify (an unverified host kernel is one it names)."
     }
     echo "$preflight_out" | grep -q 'host-kernel' || {
         printf '%s\n' "$preflight_out" | sed 's/^/    /'

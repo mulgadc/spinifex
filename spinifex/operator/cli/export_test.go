@@ -235,6 +235,8 @@ var AccountDeleteCmd = accountDeleteCmd
 var (
 	AdminPreflightCmd = adminPreflightCmd
 	RunAdminPreflight = runAdminPreflight
+	AdminInitCmd      = adminInitCmd
+	AdminJoinCmd      = adminJoinCmd
 )
 
 // StubPreflightChecks replaces the full and asset-only host checks and returns
@@ -243,4 +245,12 @@ func StubPreflightChecks(full, assets func() []preflight.Result) func() {
 	origFull, origAssets := checkHost, checkHostAssets
 	checkHost, checkHostAssets = full, assets
 	return func() { checkHost, checkHostAssets = origFull, origAssets }
+}
+
+// StubKernelCheck replaces the focused kernel check and returns the function
+// that restores it.
+func StubKernelCheck(f func() preflight.Result) func() {
+	orig := checkKernel
+	checkKernel = f
+	return func() { checkKernel = orig }
 }

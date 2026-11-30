@@ -66,6 +66,26 @@ This guide installs Spinifex on a single server using the binary installer. For 
 >
 > **Setup references:** [VPC Networking → Bridge Setup](/docs/vpc-networking#bridge-setup-physical-network-wiring) for the topology.
 
+> [!IMPORTANT]
+> **Prerequisite — a supported host kernel.**
+>
+> The host kernel must carry upstream commit `6785011f8b16` (SEC-021): on a vhost tap, the checksum and segmentation metadata a guest supplies is guest-controlled input to the host IP stack, and that commit closes the bug that turns it into host memory disclosure. `spx admin init`, `spx admin join` and `spx admin preflight` verify the running kernel and refuse one they cannot verify.
+>
+> A kernel release alone cannot prove a backport — distros ship fixes under older version numbers — so the check verifies either the kernel's own release against the upstream fix floors, or the running kernel's **package version** against the floors recorded from each distro's security advisory. The floors are data in the check; updating one is a reviewed change.
+>
+> **Supported kernels (package-version floors):**
+>
+> | Distro | Release | Kernel series | First fixed package | Upstream floor |
+> |---|---|---|---|---|
+> | Ubuntu | 26.04 | 6.18 | `linux-image` ≥ 6.18.0-5.9 | 6.18.57 |
+> | Ubuntu | 24.04 | 6.8 | `linux-image` ≥ 6.8.0-52.53 | — |
+> | Ubuntu | 22.04 | 5.15 | `linux-image` ≥ 5.15.0-151.161 | 5.15.223 |
+> | Ubuntu | 22.04 (HWE) | 6.8 | `linux-image` ≥ 6.8.0-52.53~22.04.1 | — |
+> | Debian | 13 | 6.12 | package ≥ 6.12.113-1 | 6.12.113 |
+> | Oracle Linux | 10 (UEK R8) | 6.12 | `kernel-uek` ≥ 6.12.0-100.12.1 | 6.12.113 |
+>
+> "Upstream floor" is the upstream stable release that first carried the fix — a kernel whose own release is at or after it verifies without package evidence (a self-built or mainline kernel qualifies this way). Debian floors are read from the package version's upstream part. On an unrecognized distro or an unverifiable kernel, the check fails with what it needs; `--allow-unverified-kernel` records an operator's explicit decision to proceed unsupported, and the daemon logs the unverified state at every startup.
+
 ## Instructions
 
 ## Step 1. Install Spinifex

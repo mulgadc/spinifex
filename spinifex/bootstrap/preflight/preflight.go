@@ -1,6 +1,10 @@
 // Package preflight verifies a host's managed helper scripts and sudoers
 // grants — which a binary-swap deploy does not ship — against what this
 // build of spinifex expects, comparing content so a stale asset is caught.
+// It also verifies host facts the services depend on: that the QEMU binary
+// can boot the machine types this build launches, the host network and DNS
+// plumbing, the node firewall policy, and that the running kernel carries
+// the upstream fix SEC-021 requires on the TAP path.
 package preflight
 
 import (
@@ -63,7 +67,7 @@ func (s Status) String() string {
 // Result is the outcome of checking one managed asset against this build's manifest.
 type Result struct {
 	Path   string
-	Kind   string // "helper" | "sudoers-grant" | "service" | "qemu" | "firmware" | "hostnet" | "host-firewall" | "host-dns"
+	Kind   string // "helper" | "sudoers-grant" | "service" | "qemu" | "firmware" | "hostnet" | "host-firewall" | "host-dns" | "host-kernel"
 	Status Status
 	Detail string
 }
@@ -111,6 +115,7 @@ func checkHostAt(root string, runningBinaries bool) []Result {
 	results = append(results, checkHostnet(root))
 	results = append(results, checkHostFirewalls(root)...)
 	results = append(results, checkHostDNS(root))
+	results = append(results, checkHostKernel(root))
 	return results
 }
 

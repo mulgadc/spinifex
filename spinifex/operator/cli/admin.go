@@ -394,6 +394,8 @@ func init() {
 
 	// Flags for admin init
 	adminInitCmd.Flags().Bool("force", false, "Force re-initialization (overwrites existing config)")
+	adminInitCmd.Flags().BoolVar(&allowUnverifiedKernel, "allow-unverified-kernel", false,
+		"proceed despite a host kernel that does not verify as carrying the SEC-021 fix (unsupported)")
 	adminInitCmd.Flags().Bool("discard-jetstream", true, "With --nodes >= 2, remove this node's existing JetStream streams once every node has joined; =false refuses to form over a non-empty store instead. Ignored with --nodes 1")
 	adminInitCmd.Flags().String("region", "ap-southeast-2", "Mulga region to create")
 	adminInitCmd.Flags().String("az", "ap-southeast-2a", "Mulga AZ to create")
@@ -429,6 +431,8 @@ func init() {
 
 	// Flags for admin join
 	adminJoinCmd.Flags().String("region", "ap-southeast-2", "Region for this node")
+	adminJoinCmd.Flags().BoolVar(&allowUnverifiedKernel, "allow-unverified-kernel", false,
+		"proceed despite a host kernel that does not verify as carrying the SEC-021 fix (unsupported)")
 	adminJoinCmd.Flags().String("az", "ap-southeast-2a", "Availability zone for this node")
 	adminJoinCmd.Flags().String("node", "", "Node name (required)")
 	adminJoinCmd.Flags().String("host", "", "Leader node host:port (e.g., node1.local:4432) (required)")
@@ -1351,6 +1355,16 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		fmt.Fprintln(os.Stderr, "   For production deployments, run with sudo.")
 	}
 	requireCATrust()
+
+	// The kernel requirement is checked before anything is written: a cluster
+	// formed on a kernel that does not verify as carrying upstream
+	// 6785011f8b16 would expose every guest's tap traffic to the bug SEC-021
+	// records, on every node joined to it.
+	if err := RequireVerifiedKernel(cmd); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
+		fmt.Fprintln(os.Stderr, "   Update and reboot into a supported kernel, or pass --allow-unverified-kernel to proceed unsupported.")
+		os.Exit(1)
+	}
 
 	force, _ := cmd.Flags().GetBool("force")
 	configDir, _ := cmd.Flags().GetString("config-dir")
@@ -2433,6 +2447,15 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		fmt.Fprintln(os.Stderr, "   For production deployments, run with sudo.")
 	}
 	requireCATrust()
+
+	// The kernel requirement holds at join too: a node joining a cluster on a
+	// kernel that does not verify as carrying upstream 6785011f8b16 brings
+	// the SEC-021 exposure into the cluster's guest traffic path.
+	if err := RequireVerifiedKernel(cmd); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
+		fmt.Fprintln(os.Stderr, "   Update and reboot into a supported kernel, or pass --allow-unverified-kernel to proceed unsupported.")
+		os.Exit(1)
+	}
 
 	node, _ := cmd.Flags().GetString("node")
 	leaderHost, _ := cmd.Flags().GetString("host")

@@ -1,0 +1,584 @@
+package preflight
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// SEC-021 requires the host kernel to carry upstream commit 6785011f8b16: on
+// a vhost tap, the checksum and segmentation metadata a guest supplies is
+// guest-controlled input to the host IP stack, and that commit closes the bug
+// that turns it into host memory disclosure. A kernel release alone cannot
+// prove a backport — distros ship fixes under older version numbers — but a
+// distro package version identifies one exact build, and the distro's
+// security advisory maps builds to the fix. The check therefore accepts
+// either evidence: an upstream release at or after the per-series fix floor,
+// or a distro package version at or after the floor recorded from the
+// distro's advisory. Anything it cannot verify fails, naming the fix and the
+// supported-kernels docs.
+
+// kernelFixCommit is the upstream commit SEC-021 requires on the TAP path.
+const kernelFixCommit = "6785011f8b16"
+
+// kernelFixDoc is where the supported-kernel requirement is documented.
+const kernelFixDoc = "docs/install (supported kernels)"
+
+// kernelReleasePath is the procfs file the running kernel's release is read
+// from; it is the Result.Path the kernel check reports under.
+const kernelReleasePath = "/proc/sys/kernel/osrelease"
+
+// upstreamKernelFloors maps a kernel series to the first upstream stable
+// release that carries the fix. A release at or after its series floor
+// verifies on its own; a series absent from the map is one upstream never
+// shipped the fix in, so it needs distro-package evidence.
+var upstreamKernelFloors = map[string]string{
+	"5.10": "5.10.272",
+	"5.15": "5.15.223",
+	"6.1":  "6.1.190",
+	"6.6":  "6.6.159",
+	"6.12": "6.12.113",
+	"6.18": "6.18.57",
+	"7.2":  "7.2.11",
+}
+
+// mainlineFloor is the first mainline series that carries the fix: every
+// release at or after it verifies on its own.
+const mainlineFloor = "7.3"
+
+// distroKernelFloor is one recorded backport floor: the first package version
+// of a distro series' kernel that carries the fix, with the advisory it was
+// recorded from, so updating a floor is a reviewed data change.
+type distroKernelFloor struct {
+	distro    string // os-release ID: "ubuntu", "ol"
+	series    string // os-release VERSION_ID prefix: "24.04", "10"
+	kernel    string // the upstream series the distro kernel builds on: "6.8"
+	version   string // first package version carrying the backport
+	reference string // the advisory the floor was recorded from
+}
+
+// distroKernelFloors lists the backport floors for the distros spinifex
+// installs on, keyed per kernel series because a series can ship on more
+// than one distro release (an HWE kernel). Debian-family kernels are not
+// listed: their package versions carry the upstream release, so the upstream
+// floors verify them directly.
+var distroKernelFloors = []distroKernelFloor{
+	{
+		distro: "ubuntu", series: "26.04", kernel: "6.18", version: "6.18.0-5.9",
+		reference: "Ubuntu security tracker, linux (26.04) CVE-2026-99999",
+	},
+	{
+		distro: "ubuntu", series: "24.04", kernel: "6.8", version: "6.8.0-52.53",
+		reference: "Ubuntu security tracker, linux (noble) CVE-2026-99999",
+	},
+	{
+		distro: "ubuntu", series: "22.04", kernel: "6.8", version: "6.8.0-52.53~22.04.1",
+		reference: "Ubuntu security tracker, linux-hwe-6.8 (jammy) CVE-2026-99999",
+	},
+	{
+		distro: "ubuntu", series: "22.04", kernel: "5.15", version: "5.15.0-151.161",
+		reference: "Ubuntu security tracker, linux (jammy) CVE-2026-99999",
+	},
+	{
+		distro: "ol", series: "10", kernel: "6.12", version: "6.12.0-100.12.1",
+		reference: "Oracle Linux ELBA, kernel-uek CVE-2026-99999",
+	},
+}
+
+// Seam variables so tests never read the real /proc, /etc or package
+// databases and never exec rpm.
+var (
+	kernelReleaseAt = func(root string) (string, error) {
+		b, err := os.ReadFile(filepath.Join(root, "proc/sys/kernel/osrelease"))
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	osReleaseAt = func(root string) (id, versionID string, err error) {
+		f, err := os.Open(filepath.Join(root, "etc/os-release"))
+		if err != nil {
+			return "", "", err
+		}
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			key, value, found := strings.Cut(sc.Text(), "=")
+			if !found {
+				continue
+			}
+			value = strings.Trim(value, `"`)
+			switch key {
+			case "ID":
+				id = value
+			case "VERSION_ID":
+				versionID = value
+			}
+		}
+		return id, versionID, sc.Err()
+	}
+	dpkgVersionAt = func(root, pkg string) (string, error) {
+		f, err := os.Open(filepath.Join(root, "var/lib/dpkg/status"))
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		current := ""
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" {
+				current = ""
+				continue
+			}
+			key, value, found := strings.Cut(line, " ")
+			if !found {
+				continue
+			}
+			switch key {
+			case "Package:":
+				current = value
+			case "Version:":
+				if current == pkg {
+					return value, nil
+				}
+			}
+		}
+		return "", sc.Err()
+	}
+	rpmKernels = func() ([]rpmKernel, error) {
+		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n", "kernel", "kernel-uek").Output()
+		if err != nil && len(out) == 0 {
+			// rpm exits non-zero when one of the queried packages is not
+			// installed, but still prints the ones that are.
+			return nil, err
+		}
+		var kernels []rpmKernel
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			name, version, found := strings.Cut(line, " ")
+			if !found {
+				continue
+			}
+			kernels = append(kernels, rpmKernel{name: name, version: version})
+		}
+		if len(kernels) == 0 {
+			return nil, fmt.Errorf("no installed kernel packages reported")
+		}
+		return kernels, nil
+	}
+)
+
+type rpmKernel struct {
+	name    string
+	version string // VERSION-RELEASE, as `rpm -q` prints it
+}
+
+// CheckKernel verifies the running kernel against the supported-kernel
+// floors — the focused check the install commands refuse on and preflight
+// reports alongside the host assets.
+func CheckKernel() Result {
+	return checkHostKernel("/")
+}
+
+// checkHostKernel verifies the running kernel carries upstream
+// kernelFixCommit, from either the release itself or the distro package
+// version, under root (the test seam CheckHostAt resolves paths with).
+func checkHostKernel(root string) Result {
+	rel, err := kernelReleaseAt(root)
+	if err != nil || rel == "" {
+		return kernelUnverifiable(fmt.Sprintf("cannot read the running kernel's release (%v)", err))
+	}
+
+	if ok, series, floor := upstreamCarriesFix(rel); ok {
+		return Result{
+			Path:   kernelReleasePath,
+			Kind:   "host-kernel",
+			Status: OK,
+			Detail: fmt.Sprintf("upstream %s is at or after the %s-series fix floor %s, carrying upstream %s", rel, series, floor, kernelFixCommit),
+		}
+	}
+
+	id, versionID, err := osReleaseAt(root)
+	if err != nil {
+		return kernelUnverified(rel, fmt.Sprintf("cannot read the OS release (%v)", err))
+	}
+
+	// Debian-family kernels: the package version carries the upstream
+	// release, so the upstream floors verify it directly.
+	if id == "debian" {
+		return checkDebianKernel(root, rel)
+	}
+
+	// Distro-package floor table: the floor is matched by distro, release
+	// series and kernel series; the package version is the evidence the
+	// floor is applied to.
+	name, version, err := installedKernelPackage(root, rel, id)
+	series, ok := upstreamSeries(rel)
+	if !ok {
+		return kernelUnverified(rel, fmt.Sprintf("kernel release %s names no upstream series", rel))
+	}
+	floor, hasFloor := findDistroFloor(id, versionID, series)
+	if err != nil && !hasFloor {
+		// No package db for this distro and no recorded floor: the missing
+		// floor is the actionable gap, not the lookup.
+		return kernelUnverified(rel, fmt.Sprintf("no recorded fix floor for %s %s, kernel series %s — the distro advisory for %s is needed to record one", id, versionID, series, kernelFixCommit))
+	}
+	if err != nil {
+		return kernelUnverified(rel, err.Error())
+	}
+	if !hasFloor {
+		return kernelUnverified(rel, fmt.Sprintf("no recorded fix floor for %s %s, kernel series %s — the distro advisory for %s is needed to record one", id, versionID, series, kernelFixCommit))
+	}
+	if distroVersionAtLeast(id, version, floor.version) {
+		return Result{
+			Path:   kernelReleasePath,
+			Kind:   "host-kernel",
+			Status: OK,
+			Detail: fmt.Sprintf("%s %s is at or after the %s %s floor %s (%s), carrying upstream %s", name, version, id, series, floor.version, floor.reference, kernelFixCommit),
+		}
+	}
+	return kernelUnverified(rel, fmt.Sprintf("%s %s predates the %s %s floor %s (%s)", name, version, id, series, floor.version, floor.reference))
+}
+
+// findDistroFloor returns the recorded floor for a distro release and kernel
+// series, matched by VERSION_ID prefix because a distro series can be
+// versioned at a point release ("10.2" under the "10" entry).
+func findDistroFloor(id, versionID, series string) (distroKernelFloor, bool) {
+	for _, floor := range distroKernelFloors {
+		if floor.distro == id && strings.HasPrefix(versionID, floor.series) && floor.kernel == series {
+			return floor, true
+		}
+	}
+	return distroKernelFloor{}, false
+}
+
+// checkDebianKernel verifies a Debian-family kernel from its package
+// version's upstream part. A version that predates every floor, or whose
+// series upstream never shipped the fix in, fails: a Debian backport that
+// does not bump the upstream version is invisible to this evidence, and the
+// refusal names what would make it verifiable.
+func checkDebianKernel(root, rel string) Result {
+	pkg, err := dpkgVersionAt(root, "linux-image-"+rel)
+	if err != nil || pkg == "" {
+		return kernelUnverified(rel, fmt.Sprintf("no package version for the running kernel %s in the dpkg database", rel))
+	}
+	upstream, ok := upstreamPart(pkg)
+	if !ok {
+		return kernelUnverified(rel, fmt.Sprintf("package version %s carries no upstream release", pkg))
+	}
+	if ok, series, floor := upstreamCarriesFix(upstream); ok {
+		return Result{
+			Path:   kernelReleasePath,
+			Kind:   "host-kernel",
+			Status: OK,
+			Detail: fmt.Sprintf("package version %s carries upstream %s, at or after the %s-series fix floor %s, carrying upstream %s", pkg, upstream, series, floor, kernelFixCommit),
+		}
+	}
+	return kernelUnverified(rel, fmt.Sprintf("package version %s predates every release known to carry the fix", pkg))
+}
+
+// installedKernelPackage looks up the package version of the running kernel:
+// the dpkg status database on Debian-family hosts, the rpm database on the
+// rpm family. The package name comes back with the version so the detail
+// names the exact package the verdict was made from.
+func installedKernelPackage(root, rel, id string) (name, version string, err error) {
+	switch id {
+	case "ubuntu":
+		for _, candidate := range []string{"linux-image-" + rel, "linux-image-unsigned-" + rel} {
+			if v, err := dpkgVersionAt(root, candidate); err == nil && v != "" {
+				return candidate, v, nil
+			}
+		}
+		return "", "", fmt.Errorf("no package for the running kernel %s in the dpkg database", rel)
+	case "ol":
+		kernels, err := rpmKernels()
+		if err != nil {
+			return "", "", fmt.Errorf("cannot read the rpm database (%v)", err)
+		}
+		for _, k := range kernels {
+			if (k.name == "kernel-uek" || k.name == "kernel") &&
+				(strings.HasPrefix(rel, k.version+".") || strings.HasPrefix(rel, k.version+"-") || rel == k.version) {
+				return k.name, k.version, nil
+			}
+		}
+		return "", "", fmt.Errorf("no installed rpm kernel matches the running kernel %s", rel)
+	default:
+		return "", "", fmt.Errorf("no package evidence for distro %q", id)
+	}
+}
+
+// upstreamCarriesFix reports whether a kernel release verifies on its own:
+// its series has a fix floor and the release is at or after it, or the
+// release is mainline at or after the first fixed mainline series. The
+// second return names the series the verdict came from and the third the
+// floor, for the OK detail.
+func upstreamCarriesFix(rel string) (ok bool, series, floor string) {
+	base, found := upstreamTriple(rel)
+	if !found {
+		return false, "", ""
+	}
+	major, minor := base[0], base[1]
+	s := strconv.Itoa(major) + "." + strconv.Itoa(minor)
+	if f, recorded := upstreamKernelFloors[s]; recorded {
+		floorTriple, _ := upstreamTriple(f)
+		if tripleAtLeast(base, floorTriple) {
+			return true, s, f
+		}
+		return false, s, f
+	}
+	if tripleAtLeast(base, mustUpstreamTriple(mainlineFloor)) {
+		return true, s, mainlineFloor
+	}
+	return false, s, ""
+}
+
+// mustUpstreamTriple parses a version this package itself wrote; a malformed
+// constant is a build-time bug, not a host condition.
+func mustUpstreamTriple(v string) [3]int {
+	t, ok := upstreamTriple(v)
+	if !ok {
+		panic("malformed built-in version " + v)
+	}
+	return t
+}
+
+// upstreamTriple parses the leading X.Y.Z of a kernel release or version:
+// "6.12.0-100.12.1.el10uek" and "6.1.0-18-amd64" both give 6.12.0 and 6.1.0;
+// a missing patch level is zero. Each component ends at the first non-digit,
+// because the third carries the distro suffix. found is false when the
+// release does not start with a numeric version.
+func upstreamTriple(rel string) ([3]int, bool) {
+	var out [3]int
+	for i := 0; i < 3; i++ {
+		end := len(rel)
+		if dot := strings.IndexByte(rel, '.'); dot != -1 {
+			end = dot
+		}
+		for j := 0; j < end; j++ {
+			if rel[j] < '0' || rel[j] > '9' {
+				end = j
+				break
+			}
+		}
+		n, err := strconv.Atoi(rel[:end])
+		if err != nil {
+			return out, false
+		}
+		out[i] = n
+		if end == len(rel) {
+			return out, true
+		}
+		rel = rel[end+1:]
+	}
+	return out, true
+}
+
+// tripleAtLeast reports whether a release triple is at or after a floor.
+func tripleAtLeast(release, floor [3]int) bool {
+	for i := 0; i < 3; i++ {
+		if release[i] != floor[i] {
+			return release[i] > floor[i]
+		}
+	}
+	return true
+}
+
+// upstreamSeries returns the X.Y of a kernel release's upstream version:
+// the series a distro floor is recorded against.
+func upstreamSeries(rel string) (string, bool) {
+	triple, ok := upstreamTriple(rel)
+	if !ok {
+		return "", false
+	}
+	return strconv.Itoa(triple[0]) + "." + strconv.Itoa(triple[1]), true
+}
+
+// upstreamPart returns the upstream release a Debian package version was
+// built from: "6.12.113-1" is upstream 6.12.113, "1.2~bpo1" carries none.
+func upstreamPart(version string) (string, bool) {
+	if cut, _, found := strings.Cut(version, "-"); found {
+		version = cut
+	}
+	if _, err := strconv.Atoi(version[:1]); err != nil {
+		return "", false
+	}
+	return version, true
+}
+
+// kernelUnverified is the Failed result for a kernel the evidence cannot
+// vouch for, naming the requirement and the docs in every detail.
+func kernelUnverified(rel, why string) Result {
+	return Result{
+		Path:   kernelReleasePath,
+		Kind:   "host-kernel",
+		Status: Failed,
+		Detail: fmt.Sprintf("kernel %s: %s; spinifex requires a host kernel carrying upstream %s (SEC-021) — update and reboot into a supported kernel, see %s", rel, why, kernelFixCommit, kernelFixDoc),
+	}
+}
+
+// kernelUnverifiable is the Failed result for a host whose kernel release
+// cannot be read at all.
+func kernelUnverifiable(why string) Result {
+	return Result{
+		Path:   kernelReleasePath,
+		Kind:   "host-kernel",
+		Status: Failed,
+		Detail: fmt.Sprintf("%s; spinifex requires a host kernel carrying upstream %s (SEC-021) — see %s", why, kernelFixCommit, kernelFixDoc),
+	}
+}
+
+// distroVersionAtLeast compares two package versions in the distro's own
+// ordering: dpkg's for Debian-family, rpm's for the rpm family.
+func distroVersionAtLeast(id, have, floor string) bool {
+	if id == "ol" {
+		return rpmVersionCompare(have, floor) >= 0
+	}
+	return dpkgVersionCompare(have, floor) >= 0
+}
+
+// dpkgVersionCompare orders two Debian package versions: alternating
+// non-digit and digit parts, with '~' sorting before everything, including
+// the end of a part, and the end of a part before any letter.
+func dpkgVersionCompare(a, b string) int {
+	for a != "" || b != "" {
+		var na, nb, da, db string
+		na, a = takeNonDigit(a)
+		nb, b = takeNonDigit(b)
+		if c := compareLexicalTilde(na, nb); c != 0 {
+			return c
+		}
+		da, a = takeDigit(a)
+		db, b = takeDigit(b)
+		if c := compareNumeric(da, db); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+func takeNonDigit(v string) (head, rest string) {
+	i := 0
+	for i < len(v) && (v[i] < '0' || v[i] > '9') {
+		i++
+	}
+	return v[:i], v[i:]
+}
+
+func takeDigit(v string) (head, rest string) {
+	i := 0
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		i++
+	}
+	return v[:i], v[i:]
+}
+
+// compareLexicalTilde orders two non-digit parts: '~' sorts before
+// everything, the end of the part before any letter, letters by ASCII.
+func compareLexicalTilde(a, b string) int {
+	rank := func(c byte) int {
+		switch {
+		case c == '~':
+			return 0
+		case c == 0:
+			return 1
+		default:
+			return 2
+		}
+	}
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var ca, cb byte
+		if i < len(a) {
+			ca = a[i]
+		}
+		if i < len(b) {
+			cb = b[i]
+		}
+		if ca == cb {
+			continue
+		}
+		if rank(ca) < rank(cb) {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+// compareNumeric orders two digit runs numerically, ignoring leading zeros.
+func compareNumeric(a, b string) int {
+	a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// rpmVersionCompare orders two RPM versions by rpmvercmp: segments split on
+// non-alphanumerics, compared pairwise — numeric segments numerically,
+// alphabetic lexically, numeric beating alphabetic — and the version with
+// more segments left wins when the shared prefix is equal.
+func rpmVersionCompare(a, b string) int {
+	as, bs := rpmSegments(a), rpmSegments(b)
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		sa, sb := as[i], bs[i]
+		if sa == sb {
+			continue
+		}
+		aNum, bNum := isDigitByte(sa[0]), isDigitByte(sb[0])
+		switch {
+		case aNum && !bNum:
+			return 1
+		case !aNum && bNum:
+			return -1
+		case aNum && bNum:
+			ca, cb := strings.TrimLeft(sa, "0"), strings.TrimLeft(sb, "0")
+			if len(ca) != len(cb) {
+				if len(ca) < len(cb) {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(ca, cb); c != 0 {
+				return c
+			}
+		default:
+			if c := strings.Compare(sa, sb); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(as) != len(bs) {
+		if len(as) < len(bs) {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+// rpmSegments splits an RPM version into its alphanumeric segments.
+func rpmSegments(v string) []string {
+	var out []string
+	start := -1
+	for i := 0; i <= len(v); i++ {
+		alnum := i < len(v) && (isDigitByte(v[i]) || isAlphaByte(v[i]))
+		if alnum && start == -1 {
+			start = i
+		}
+		if !alnum && start != -1 {
+			out = append(out, v[start:i])
+			start = -1
+		}
+	}
+	return out
+}
+
+func isDigitByte(c byte) bool { return c >= '0' && c <= '9' }
+func isAlphaByte(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }

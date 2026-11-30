@@ -42,6 +42,11 @@
 #                            (default: off). Joining nodes take it from the first
 #                            host; pass on for any fabric you do not trust.
 #   --wipe                   Reset every host to its pre-install state first.
+#   --allow-unverified-kernel
+#                            Forward the kernel override to preflight, init and
+#                            join: form the cluster on a host whose kernel does
+#                            not verify as carrying the SEC-021 fix. Unsupported;
+#                            the unverified state stays logged at every startup.
 #                            Destroys all data on ALL hosts, including the first.
 #                            Confirmed separately from --yes; unattended runs
 #                            must set SPX_WIPE_CONFIRM=wipe.
@@ -108,6 +113,7 @@ TOKEN_TTL="30m"
 IPSEC="off"
 RUN_SMOKE=false
 WIPE=false
+ALLOW_UNVERIFIED_KERNEL=false
 MANAGE_FIREWALL=true
 ASSUME_YES=false
 DRY_RUN=false
@@ -161,6 +167,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --smoke)        RUN_SMOKE=true; shift ;;
         --wipe)         WIPE=true; shift ;;
+        --allow-unverified-kernel) ALLOW_UNVERIFIED_KERNEL=true; shift ;;
         --no-firewall)  MANAGE_FIREWALL=false; shift ;;
         --yes|-y)   ASSUME_YES=true; shift ;;
         --dry-run)  DRY_RUN=true; shift ;;
@@ -281,7 +288,9 @@ out() {
 # stdin and is read after sudo has logged its command, so sudo's log never holds it. The other
 # values are positional arguments of a literal script, never spliced into it.
 remote_join_cmd() {
-    local script='exec spx admin join --force --node "$1" --bind "$2" --cluster-bind "$2" --advertise "$3" --host "$4" --token "$(cat)" --region "$5" --az "$6"'
+    local script='exec spx admin join --force'
+    [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && script+=' --allow-unverified-kernel'
+    script+=' --node "$1" --bind "$2" --cluster-bind "$2" --advertise "$3" --host "$4" --token "$(cat)" --region "$5" --az "$6"'
     printf 'sudo bash -c %q _ %q %q %q %q %q %q' "$script" "$@"
 }
 
@@ -344,7 +353,9 @@ for i in $(seq 0 $((N - 1))); do
     # the output: an older spx predates the gate and would return success
     # without checking anything, leaving its init and join free to form the
     # cluster on an unverified host.
-    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight" 2>/dev/null) ||
+    kernel_override=""
+    [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && kernel_override="--allow-unverified-kernel"
+    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight $kernel_override" 2>/dev/null) ||
         fail "$host: host preflight failed — run 'sudo spx admin preflight' on it
        for the failing row (an unverified host kernel is one it names)."
     echo "$preflight_out" | grep -q 'host-kernel' ||
@@ -701,6 +712,7 @@ log "initializing ${HOSTS[0]} as ${NODE_NAMES[0]} (waiting for $((N - 1)) node(s
 # init blocks in a formation server until every node has joined, so it runs
 # detached and the token is read back out of its output.
 on "${HOSTS[0]}" "sudo rm -f $INIT_LOG; \
+    [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && init_args+=(--allow-unverified-kernel)
     sudo setsid ${INIT_ENV}sh -c 'umask 077; spx admin init ${init_args[*]} >$INIT_LOG 2>&1' </dev/null >/dev/null 2>&1 & \
     exit 0" || fail "${HOSTS[0]}: could not start spx admin init"
 

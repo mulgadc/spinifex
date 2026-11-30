@@ -12,6 +12,7 @@ import (
 var (
 	adminPreflightQuiet               bool
 	adminPreflightSkipRunningBinaries bool
+	adminPreflightOnlyKernel          bool
 	allowUnverifiedKernel             bool
 )
 
@@ -43,7 +44,8 @@ requires a host kernel carrying upstream 6785011f8b16 (SEC-021), verified
 from the kernel's own release or the distro package version, since a kernel
 release alone cannot prove a backport. --allow-unverified-kernel downgrades
 a failed kernel check to a warning, recording the operator's decision to
-proceed unsupported.
+proceed unsupported, and --only-kernel runs that gate alone — a deploy that
+skips the asset checks still verifies the kernel.
 
 On x86_64 it checks that the QEMU binary the daemon will run has the microvm
 machine type, and that the microvm firmware is installed: load balancers boot
@@ -74,6 +76,8 @@ func init() {
 		"leave out the check for services running a replaced binary (for a gate run before a binary swap)")
 	adminPreflightCmd.Flags().BoolVar(&allowUnverifiedKernel, "allow-unverified-kernel", false,
 		"downgrade a failed kernel check to a warning and continue (unsupported: the host kernel does not verify as carrying the SEC-021 fix)")
+	adminPreflightCmd.Flags().BoolVar(&adminPreflightOnlyKernel, "only-kernel", false,
+		"run only the kernel gate, skipping every host-asset check (for deploys that skip asset preflight)")
 }
 
 // RequireVerifiedKernel refuses a command when the host kernel does not
@@ -93,20 +97,33 @@ func RequireVerifiedKernel(cmd *cobra.Command) error {
 	return fmt.Errorf("this host's kernel does not verify against the supported-kernel floors: %s", r.Detail)
 }
 
-func runAdminPreflight(_ *cobra.Command, _ []string) error {
-	check := checkHost
-	if adminPreflightSkipRunningBinaries {
-		check = checkHostAssets
+// downgradeUnverifiedKernel applies the operator's --allow-unverified-kernel
+// decision to the kernel rows: a failed kernel check becomes a warning naming
+// the recorded decision.
+func downgradeUnverifiedKernel(results []preflight.Result) {
+	if !allowUnverifiedKernel {
+		return
 	}
-	results := check()
-	if allowUnverifiedKernel {
-		for i := range results {
-			if results[i].Kind == "host-kernel" && results[i].Status == preflight.Failed {
-				results[i].Status = preflight.Warning
-				results[i].Detail += " (proceeding unsupported: --allow-unverified-kernel)"
-			}
+	for i := range results {
+		if results[i].Kind == "host-kernel" && results[i].Status == preflight.Failed {
+			results[i].Status = preflight.Warning
+			results[i].Detail += " (proceeding unsupported: --allow-unverified-kernel)"
 		}
 	}
+}
+
+func runAdminPreflight(_ *cobra.Command, _ []string) error {
+	var results []preflight.Result
+	if adminPreflightOnlyKernel {
+		results = []preflight.Result{checkKernel()}
+	} else {
+		check := checkHost
+		if adminPreflightSkipRunningBinaries {
+			check = checkHostAssets
+		}
+		results = check()
+	}
+	downgradeUnverifiedKernel(results)
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "PATH\tKIND\tSTATUS\tDETAIL")
@@ -119,6 +136,9 @@ func runAdminPreflight(_ *cobra.Command, _ []string) error {
 	w.Flush()
 
 	if preflight.HasProblem(results) {
+		if adminPreflightOnlyKernel {
+			return fmt.Errorf("the kernel gate failed — see the row above")
+		}
 		return fmt.Errorf("host-asset preflight found problems — see table above")
 	}
 	return nil

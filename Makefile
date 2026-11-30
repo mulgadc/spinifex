@@ -512,7 +512,13 @@ deploy: build
 			exit 1; \
 		fi; \
 	else \
-		echo "[deploy] SKIP_ASSET_PREFLIGHT=1 — skipping host-asset preflight"; \
+		echo "[deploy] SKIP_ASSET_PREFLIGHT=1 — skipping host-asset preflight; the kernel gate still runs"; \
+		if ! sudo ./bin/spx admin preflight --only-kernel; then \
+			echo "[deploy] the kernel gate failed: the host kernel does not verify as carrying"; \
+			echo "  the SEC-021 fix. Update and reboot into a supported kernel, or pass the"; \
+			echo "  override to a manual preflight; /usr/local/bin/spx was not replaced."; \
+			exit 1; \
+		fi; \
 	fi
 	sudo install -m 755 bin/spx /usr/local/bin/spx
 	sudo systemctl daemon-reload

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 
@@ -30,6 +31,7 @@ func (f *fakeSnap) ListSnapshotBlocks(_ context.Context, in *ebs.ListSnapshotBlo
 	for i := range f.blocks {
 		idx = append(idx, i)
 	}
+	slices.Sort(idx)
 	start := 0
 	if in.NextToken != nil {
 		start = int(aws.ToString(in.NextToken)[0] - '0')

@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // DefaultPath is on tmpfs in a directory only the daemon can write and group
@@ -117,37 +120,53 @@ func Write(path string, gates []string) error {
 }
 
 // Read returns the list at path. A missing file is an empty list: the node
-// then uses its own gate only. The file and its directory must be owned by
-// owner (unchecked when empty) and writable by nobody else.
+// then uses its own gate only. The directory and file are checked on the
+// handles they are read through: owned by owner (unchecked when empty) and
+// writable by nobody else.
 func Read(path, owner string) ([]string, error) {
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	dir, err := os.OpenFile(filepath.Dir(path), os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err := checkWriter(filepath.Dir(path), owner, true); err != nil {
+	if err != nil {
+		return nil, fmt.Errorf("check S3 gate list: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+	if err := checkOpen(dir, owner, true); err != nil {
 		return nil, err
 	}
-	if err := checkWriter(path, owner, false); err != nil {
+	fd, err := unix.Openat(int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("check S3 gate list %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+	if err := checkOpen(f, owner, false); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("read S3 gate list: %w", err)
 	}
-	var f file
-	if err := json.Unmarshal(data, &f); err != nil {
+	var lf file
+	if err := json.Unmarshal(data, &lf); err != nil {
 		return nil, fmt.Errorf("decode S3 gate list %s: %w", path, err)
 	}
-	return f.Gates, nil
+	return lf.Gates, nil
 }
 
-// checkWriter refuses a path that is a symlink, of the wrong type, writable by
-// group or others, or not owned by owner.
-func checkWriter(path, owner string, wantDir bool) error {
-	info, err := os.Lstat(path)
+// checkOpen refuses an open file of the wrong type, writable by group or
+// others, or not owned by owner.
+func checkOpen(f *os.File, owner string, wantDir bool) error {
+	path := f.Name()
+	info, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("check S3 gate list: %w", err)
 	}
-	if info.IsDir() != wantDir || info.Mode()&os.ModeSymlink != 0 {
+	if info.IsDir() != wantDir || !(wantDir || info.Mode().IsRegular()) {
 		return fmt.Errorf("S3 gate list path %s has the wrong type", path)
 	}
 	if info.Mode().Perm()&0o022 != 0 {

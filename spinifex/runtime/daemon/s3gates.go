@@ -18,7 +18,8 @@ func (d *Daemon) writeS3GateList(path string) {
 	cfgPath := predastoreConfigPath(d.configPath)
 	pcfg, err := pds.LoadConfig(cfgPath)
 	if err != nil {
-		slog.Warn("S3 gate list not written; viperblock uses its own gate only", "config", cfgPath, "err", err)
+		// The load error can quote an access key ID, so it is not logged.
+		slog.Warn("S3 gate list not written: predastore config did not load; viperblock uses its own gate only", "config", cfgPath)
 		return
 	}
 	gates := s3GateList(pcfg, pds.HostID(d.config.Predastore.HostID), d.clusterConfig, d.config)

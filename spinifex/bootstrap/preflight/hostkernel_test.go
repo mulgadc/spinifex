@@ -225,6 +225,17 @@ func TestCheckHostKernel_UbuntuHWE(t *testing.T) {
 	assert.Equal(t, Failed, r.Status)
 }
 
+func TestCheckHostKernel_DebianPrereleaseFails(t *testing.T) {
+	// A Debian prerelease orders below the final whatever its numbers say:
+	// 7.3~rc1-1 does not carry a fix that landed in 7.3, so it refuses
+	// instead of passing the 7.3 floor.
+	root := kernelFixture(t, "7.3.0-rc1-amd64", "debian", "13",
+		"linux-image-7.3.0-rc1-amd64=7.3~rc1-1")
+	r := checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, "is a prerelease; the fix floors are final releases")
+}
+
 func TestCheckHostKernel_DebianUpstreamPart(t *testing.T) {
 	// Debian-family kernels are verified from their package version's
 	// upstream part against the upstream floors.

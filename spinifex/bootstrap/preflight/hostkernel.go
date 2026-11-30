@@ -509,6 +509,9 @@ func checkDebianKernel(root, rel string) Result {
 	}
 	upstream, ok := upstreamPart(pkg)
 	if !ok {
+		if strings.Contains(pkg, "~") {
+			return kernelUnverified(rel, fmt.Sprintf("package version %s is a prerelease; the fix floors are final releases", pkg))
+		}
 		return kernelUnverified(rel, fmt.Sprintf("package version %s carries no upstream release", pkg))
 	}
 	if ok, series, floor := upstreamCarriesFix(upstream); ok {
@@ -660,10 +663,16 @@ func upstreamSeries(rel string) (string, bool) {
 }
 
 // upstreamPart returns the upstream release a Debian package version was
-// built from: "6.12.113-1" is upstream 6.12.113, "1.2~bpo1" carries none.
+// built from: "6.12.113-1" is upstream 6.12.113, "1.2~bpo1" carries none. A
+// prerelease — Debian marks one with '~', which orders below the final — is
+// not an upstream release and carries no floor: "7.3~rc1-1" is below 7.3,
+// whatever its numbers say.
 func upstreamPart(version string) (string, bool) {
 	if cut, _, found := strings.Cut(version, "-"); found {
 		version = cut
+	}
+	if strings.Contains(version, "~") {
+		return "", false
 	}
 	if _, err := strconv.Atoi(version[:1]); err != nil {
 		return "", false

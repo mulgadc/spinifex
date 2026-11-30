@@ -6,11 +6,15 @@
 package ecsgw
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
-	"github.com/mulgadc/spinifex/internal/eksgw"
 	"github.com/mulgadc/spinifex/internal/gwsign"
 )
 
@@ -22,7 +26,10 @@ const targetPrefix = "AmazonEC2ContainerServiceV20141113."
 // Client posts SigV4-signed AWS JSON 1.1 requests to the gateway for service
 // "ecs". One client is reused for register/heartbeat/state/poll.
 type Client struct {
-	gw *eksgw.Client
+	baseURL    string
+	signer     *gwsign.Signer
+	region     string
+	httpClient *http.Client
 }
 
 // New builds a client. caPath optionally pins the gateway TLS CA; empty relies on
@@ -31,11 +38,30 @@ type Client struct {
 // timeout bounds a single call — callers needing a long-poll pass a larger value
 // than the default register/heartbeat timeout.
 func New(baseURL, caPath string, signer *gwsign.Signer, region string, timeout time.Duration) (*Client, error) {
-	gw, err := eksgw.NewSigned(baseURL, caPath, signer, "ecs", region, timeout)
+	if baseURL == "" {
+		return nil, fmt.Errorf("ecsgw: baseURL is required")
+	}
+	if signer == nil {
+		return nil, fmt.Errorf("ecsgw: signer is required")
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	httpClient, err := gwsign.GatewayHTTPClient(caPath, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("ecsgw: %w", err)
 	}
-	return &Client{gw: gw}, nil
+
+	return &Client{
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		signer:     signer,
+		region:     region,
+		httpClient: httpClient,
+	}, nil
 }
 
 // Call SigV4-signs and POSTs body under X-Amz-Target "<prefix><action>" to the
@@ -43,5 +69,27 @@ func New(baseURL, caPath string, signer *gwsign.Signer, region string, timeout t
 // and the signer emits X-Amz-Security-Token for instance-role (temporary)
 // creds, so the gateway's ASIA path verifies them. No retry; callers wrap.
 func (c *Client) Call(action string, body []byte) ([]byte, error) {
-	return c.gw.Do(http.MethodPost, "/", body, http.Header{"X-Amz-Target": {targetPrefix + action}})
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+"/", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	req.Header.Set("X-Amz-Target", targetPrefix+action)
+
+	sum := sha256.Sum256(body)
+	if err := c.signer.Sign(req, hex.EncodeToString(sum[:]), "ecs", c.region); err != nil {
+		return nil, fmt.Errorf("sign request: %w", err)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("gateway returned %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return respBody, nil
 }

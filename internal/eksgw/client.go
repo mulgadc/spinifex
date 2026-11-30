@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -18,11 +17,10 @@ import (
 	"github.com/mulgadc/spinifex/internal/gwsign"
 )
 
-// Client posts SigV4-signed requests to the AWS gateway for one service.
+// Client posts SigV4-signed requests to the AWS gateway for the "eks" service.
 type Client struct {
 	baseURL    string
 	signer     *gwsign.Signer
-	service    string
 	region     string
 	httpClient *http.Client
 }
@@ -59,36 +57,14 @@ func New(baseURL, caPath, accessKey, secretKey, region string) (*Client, error) 
 		signer = s
 	}
 
-	c, err := NewSigned(baseURL, caPath, signer, "eks", region, 0)
+	httpClient, err := gwsign.GatewayHTTPClient(caPath, 10*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("eksgw: %w", err)
 	}
-	return c, nil
-}
 
-// NewSigned builds a client that signs with signer for service. timeout bounds
-// one call and defaults to 10s. Errors carry no prefix; callers add their own.
-func NewSigned(baseURL, caPath string, signer *gwsign.Signer, service, region string, timeout time.Duration) (*Client, error) {
-	if baseURL == "" {
-		return nil, fmt.Errorf("baseURL is required")
-	}
-	if signer == nil {
-		return nil, fmt.Errorf("signer is required")
-	}
-	if region == "" {
-		region = "us-east-1"
-	}
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	httpClient, err := gwsign.GatewayHTTPClient(caPath, timeout)
-	if err != nil {
-		return nil, err
-	}
 	return &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		signer:     signer,
-		service:    service,
 		region:     region,
 		httpClient: httpClient,
 	}, nil
@@ -128,19 +104,17 @@ func warmIMDSCredentials(s *gwsign.Signer) error {
 // Post SigV4-signs and sends body to path, returning the response body on 2xx.
 // Errors include the gateway status and body. No retry; callers wrap as needed.
 func (c *Client) Post(path string, body []byte) ([]byte, error) {
-	return c.Do(http.MethodPost, path, body, nil)
+	return c.do(http.MethodPost, path, body)
 }
 
 // Get SigV4-signs and sends a single GET to path (e.g.
 // "/clusters/alpha/internal-addons?accountId=..."). Same contract as Post: 2xx
 // body or an error carrying the gateway status. No retry.
 func (c *Client) Get(path string) ([]byte, error) {
-	return c.Do(http.MethodGet, path, nil, nil)
+	return c.do(http.MethodGet, path, nil)
 }
 
-// Do SigV4-signs and sends one request with the extra headers in header.
-// Same contract as Post: 2xx body or an error with the gateway status.
-func (c *Client) Do(method, path string, body []byte, header http.Header) ([]byte, error) {
+func (c *Client) do(method, path string, body []byte) ([]byte, error) {
 	req, err := http.NewRequest(method, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -148,10 +122,9 @@ func (c *Client) Do(method, path string, body []byte, header http.Header) ([]byt
 	if body != nil {
 		req.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	}
-	maps.Copy(req.Header, header)
 
 	sum := sha256.Sum256(body)
-	if err := c.signer.Sign(req, hex.EncodeToString(sum[:]), c.service, c.region); err != nil {
+	if err := c.signer.Sign(req, hex.EncodeToString(sum[:]), "eks", c.region); err != nil {
 		return nil, fmt.Errorf("sign request: %w", err)
 	}
 

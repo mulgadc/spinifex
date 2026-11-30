@@ -162,9 +162,10 @@ func TestCurrentBehaviour_Tagging_GetResourcesOmitsResourceWhoseTagsWereAllRemov
 	assert.Empty(t, page.ResourceTagMappingList)
 }
 
-// The pagination token resumes at the ARN it names. A resource tagged between
-// two page reads that sorts ahead of the token does not repeat the first page.
-func TestCurrentBehaviour_Tagging_GetResourcesTokenResumesByARNAfterInterleavedWrite(t *testing.T) {
+// The pagination token resumes at the next resource ID, not at an offset. A
+// resource tagged between two page reads that sorts ahead of the token is not
+// returned, and the second page does not repeat the first.
+func TestCurrentBehaviour_Tagging_GetResourcesTokenResumesByResourceAfterInterleavedWrite(t *testing.T) {
 	t.Parallel()
 	agg, tags := newTaggingCBAggregator(t)
 
@@ -179,13 +180,14 @@ func TestCurrentBehaviour_Tagging_GetResourcesTokenResumesByARNAfterInterleavedW
 
 	second, err := getResources(t, agg, `{"ResourceTypeFilters":["ec2"],"ResourcesPerPage":1,"PaginationToken":"`+first.PaginationToken+`"}`)
 	require.NoError(t, err)
-	require.Len(t, second.ResourceTagMappingList, 1)
-	assert.NotEqual(t, pageARNs(first), pageARNs(second), "the second page must not repeat the first")
-	assert.Contains(t, second.ResourceTagMappingList[0].ResourceARN, "sg-0000000000000000c")
+	prefix := "arn:aws:ec2:" + authzRegion + ":" + authzAccountID + ":security-group/"
+	assert.Equal(t, []string{prefix + "sg-0000000000000000b"}, pageARNs(first))
+	assert.Equal(t, []string{prefix + "sg-0000000000000000c"}, pageARNs(second))
+	assert.Empty(t, second.PaginationToken)
 }
 
-// A token this service did not issue, and a page size outside 1 to
-// 100, are both refused with InvalidParameterException, as AWS does.
+// A token GetResources did not issue, and a page size outside 1 to 100, are
+// both refused with InvalidParameterException, as AWS does.
 func TestCurrentBehaviour_Tagging_GetResourcesPaginationValidation(t *testing.T) {
 	t.Parallel()
 	agg, tags := newTaggingCBAggregator(t)

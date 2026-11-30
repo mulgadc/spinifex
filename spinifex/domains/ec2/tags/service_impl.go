@@ -25,6 +25,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsfilters "github.com/mulgadc/spinifex/spinifex/foundation/aws/filters"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
@@ -69,6 +70,8 @@ type TagsServiceImpl struct {
 // an ID with no record is left out of the result.
 type VolumeTagReader interface {
 	VolumeTags(ctx context.Context, accountID string, volumeIDs []string) (map[string]map[string]string, error)
+	// VolumeIDs lists the account's volume IDs without reading a record.
+	VolumeIDs(ctx context.Context, accountID string) ([]string, error)
 }
 
 // SetVolumeTagReader makes DescribeTags take its volume rows from r instead of
@@ -345,82 +348,62 @@ var describeTagsValidFilters = map[string]bool{
 	"tag-value":     true,
 }
 
-// DescribeTags returns tags matching the specified awsfilters.
+// DescribeTags returns the tag rows matching the filters, ordered by resource
+// ID then key. With MaxResults, one page reads at most MaxResults resources'
+// tags, and NextToken resumes at the first row it did not return.
 func (s *TagsServiceImpl) DescribeTags(ctx context.Context, input *ec2.DescribeTagsInput, accountID string) (*ec2.DescribeTagsOutput, error) {
-	var filters map[string][]string
-	if input != nil {
-		var err error
-		filters, err = awsfilters.ParseFilters(input.Filters, describeTagsValidFilters)
-		if err != nil {
-			slog.WarnContext(ctx, "DescribeTags: invalid filter", "err", err)
-			return nil, err
-		}
+	if input == nil {
+		input = &ec2.DescribeTagsInput{}
+	}
+	filters, err := awsfilters.ParseFilters(input.Filters, describeTagsValidFilters)
+	if err != nil {
+		slog.WarnContext(ctx, "DescribeTags: invalid filter", "err", err)
+		return nil, err
+	}
+	// The gateway checks the MaxResults range; only the token is checked here.
+	page, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	if err != nil {
+		return nil, err
+	}
+	limit := int(aws.Int64Value(input.MaxResults))
+
+	slog.InfoContext(ctx, "DescribeTags request", "maxResults", limit)
+
+	ids, listedVolumes, listed, err := s.describeCandidates(ctx, accountID, filters, limit > 0)
+	if err != nil {
+		slog.ErrorContext(ctx, "DescribeTags failed to list tagged resources", "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
-	slog.InfoContext(ctx, "DescribeTags request")
-
-	var tags []*ec2.TagDescription
-
-	// A request for exact volume IDs only, as Terraform sends, needs no scan
-	// of the tag store: its rows come from the volume records.
-	var resourceIDs []string
-	if s.volumes == nil || !exactVolumeIDsOnly(filters["resource-id"]) {
-		var err error
-		resourceIDs, err = s.taggedResourceIDs(ctx, accountID)
-		if err != nil {
-			slog.ErrorContext(ctx, "DescribeTags failed to list tagged resources", "err", err)
-			return nil, errors.New(awserrors.ErrorServerInternal)
-		}
+	fromID, fromKey, _ := strings.Cut(page.From, rowKeySeparator)
+	start, _ := slices.BinarySearch(ids, fromID)
+	ids = ids[start:]
+	var next *string
+	if limit > 0 && len(ids) > limit {
+		next = aws.String(ResourcePageToken(ids[limit]))
+		ids = ids[:limit]
 	}
 
-	volumeTags, err := s.describeVolumeTags(ctx, accountID, filters)
+	tagsByID, err := s.readDescribeTags(ctx, accountID, ids, listedVolumes, listed)
 	if err != nil {
 		slog.ErrorContext(ctx, "DescribeTags failed to read volume tags", "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if s.volumes != nil {
-		resourceIDs = slices.DeleteFunc(resourceIDs, isVolumeID)
-		for id := range volumeTags {
-			resourceIDs = append(resourceIDs, id)
-		}
-		slices.Sort(resourceIDs)
-	}
 
-	for _, resourceID := range resourceIDs {
+	var tags []*ec2.TagDescription
+rows:
+	for _, resourceID := range ids {
 		resourceType := describeTagsResourceType(resourceID)
-
-		if !awsfilters.MatchesAny(filters["resource-id"], resourceID) {
-			continue
-		}
-		if !awsfilters.MatchesAny(filters["resource-type"], resourceType) {
-			continue
-		}
-
-		resourceTags, ok := volumeTags[resourceID]
-		if !ok {
-			resourceTags, err = s.getResourceTags(ctx, accountID, resourceID)
-			if err != nil {
-				slog.WarnContext(ctx, "DescribeTags failed to get tags", "resourceId", resourceID, "err", err)
+		resourceTags := tagsByID[resourceID]
+		for _, key := range slices.Sorted(maps.Keys(resourceTags)) {
+			value := resourceTags[key]
+			if (resourceID == fromID && key < fromKey) || !rowMatchesFilters(filters, key, value) {
 				continue
 			}
-		}
-
-		for key, value := range resourceTags {
-			if !awsfilters.MatchesAny(filters["key"], key) {
-				continue
+			if limit > 0 && len(tags) == limit {
+				next = aws.String(paging.EncodeToken(resourceID + rowKeySeparator + key))
+				break rows
 			}
-			if !awsfilters.MatchesAny(filters["value"], value) {
-				continue
-			}
-			// On DescribeTags, AWS applies tag-key and tag-value to each tag row,
-			// exactly as it applies key and value.
-			if !awsfilters.MatchesAny(filters["tag-key"], key) || !awsfilters.MatchesAny(filters["tag-value"], value) {
-				continue
-			}
-			if !rowMatchesTagFilters(filters, key, value) {
-				continue
-			}
-
 			tags = append(tags, &ec2.TagDescription{
 				ResourceId:   aws.String(resourceID),
 				ResourceType: aws.String(resourceType),
@@ -432,9 +415,27 @@ func (s *TagsServiceImpl) DescribeTags(ctx context.Context, input *ec2.DescribeT
 
 	slog.InfoContext(ctx, "DescribeTags completed", "count", len(tags))
 
-	return &ec2.DescribeTagsOutput{
-		Tags: tags,
-	}, nil
+	return &ec2.DescribeTagsOutput{Tags: tags, NextToken: next}, nil
+}
+
+// rowKeySeparator joins a resource ID and a tag key in a page token. It sorts
+// before every character an ID can hold, so the joined keys keep row order.
+const rowKeySeparator = "\x00"
+
+// ResourcePageToken is the DescribeTags NextToken that resumes at the first
+// row of resourceID, so a caller can page by whole resources.
+func ResourcePageToken(resourceID string) string {
+	return paging.EncodeToken(resourceID + rowKeySeparator)
+}
+
+// rowMatchesFilters applies the row filters to one tag. On DescribeTags, AWS
+// applies tag-key and tag-value to each tag row, exactly as key and value.
+func rowMatchesFilters(filters map[string][]string, key, value string) bool {
+	return awsfilters.MatchesAny(filters["key"], key) &&
+		awsfilters.MatchesAny(filters["value"], value) &&
+		awsfilters.MatchesAny(filters["tag-key"], key) &&
+		awsfilters.MatchesAny(filters["tag-value"], value) &&
+		rowMatchesTagFilters(filters, key, value)
 }
 
 func isVolumeID(resourceID string) bool {
@@ -443,9 +444,11 @@ func isVolumeID(resourceID string) bool {
 
 const filterWildcards = `*?\`
 
-func exactVolumeIDsOnly(ids []string) bool {
+// exactResourceIDs reports whether every resource-id filter value names one
+// resource the tag store can hold, so the request needs no listing.
+func exactResourceIDs(ids []string) bool {
 	return len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool {
-		return strings.ContainsAny(id, filterWildcards) || !isVolumeID(id)
+		return strings.ContainsAny(id, filterWildcards) || !taggableIDShape.MatchString(id)
 	})
 }
 
@@ -459,32 +462,86 @@ func mayMatchVolumeID(pattern string) bool {
 	return strings.HasPrefix(lit, "vol-") || strings.HasPrefix("vol-", lit)
 }
 
-// describeVolumeTags reads the volume rows DescribeTags can return. Exact
-// resource-id filters are point reads; any other filter lists the account.
-func (s *TagsServiceImpl) describeVolumeTags(ctx context.Context, accountID string, filters map[string][]string) (map[string]map[string]string, error) {
-	if s.volumes == nil || !awsfilters.MatchesAny(filters["resource-type"], "volume") {
-		return nil, nil
+// describeCandidates returns the sorted IDs that pass the resource-id and
+// resource-type filters, from keys only. Exact IDs need no listing. An
+// unpaged listing reads the volume records whole and returns their tags.
+func (s *TagsServiceImpl) describeCandidates(ctx context.Context, accountID string, filters map[string][]string, paged bool) (ids []string, volumeTags map[string]map[string]string, listed bool, err error) {
+	patterns := filters["resource-id"]
+	if exactResourceIDs(patterns) {
+		ids = slices.Clone(patterns)
+	} else {
+		listed = true
+		if ids, err = s.taggedResourceIDs(ctx, accountID); err != nil {
+			return nil, nil, false, err
+		}
+		if s.volumes != nil {
+			ids = slices.DeleteFunc(ids, isVolumeID)
+			wantVolumes := awsfilters.MatchesAny(filters["resource-type"], "volume") &&
+				(len(patterns) == 0 || slices.ContainsFunc(patterns, mayMatchVolumeID))
+			switch {
+			case wantVolumes && paged:
+				volumeIDs, verr := s.volumes.VolumeIDs(ctx, accountID)
+				if verr != nil {
+					return nil, nil, false, verr
+				}
+				ids = append(ids, volumeIDs...)
+			case wantVolumes:
+				if volumeTags, err = s.volumes.VolumeTags(ctx, accountID, nil); err != nil {
+					return nil, nil, false, err
+				}
+				ids = slices.AppendSeq(ids, maps.Keys(volumeTags))
+			}
+		}
 	}
-	ids, exact := filters["resource-id"]
-	if !exact {
-		return s.volumes.VolumeTags(ctx, accountID, nil)
-	}
+	ids = slices.DeleteFunc(ids, func(id string) bool {
+		return !awsfilters.MatchesAny(patterns, id) ||
+			!awsfilters.MatchesAny(filters["resource-type"], describeTagsResourceType(id))
+	})
+	slices.Sort(ids)
+	return slices.Compact(ids), volumeTags, listed, nil
+}
+
+// readDescribeTags reads the tags of ids. Volume IDs come from volumeTags
+// when the listing already read them, else from one batch of point reads.
+func (s *TagsServiceImpl) readDescribeTags(ctx context.Context, accountID string, ids []string, volumeTags map[string]map[string]string, listed bool) (map[string]map[string]string, error) {
+	out := make(map[string]map[string]string, len(ids))
 	var volumeIDs []string
 	for _, id := range ids {
-		if strings.ContainsAny(id, filterWildcards) {
-			if mayMatchVolumeID(id) {
-				return s.volumes.VolumeTags(ctx, accountID, nil)
+		if s.volumes != nil && isVolumeID(id) {
+			if volumeTags == nil {
+				volumeIDs = append(volumeIDs, id)
+			} else if t, ok := volumeTags[id]; ok {
+				out[id] = t
 			}
 			continue
 		}
-		if isVolumeID(id) && taggableIDShape.MatchString(id) {
-			volumeIDs = append(volumeIDs, id)
+		t, err := s.getResourceTags(ctx, accountID, id)
+		if err != nil {
+			slog.WarnContext(ctx, "DescribeTags failed to get tags", "resourceId", id, "err", err)
+			continue
 		}
+		out[id] = t
 	}
 	if len(volumeIDs) == 0 {
-		return nil, nil
+		return out, nil
 	}
-	return s.volumes.VolumeTags(ctx, accountID, volumeIDs)
+	read, err := s.volumes.VolumeTags(ctx, accountID, volumeIDs)
+	if err != nil && listed {
+		// A listing skips a record it cannot read, as a whole-account read does.
+		read = make(map[string]map[string]string)
+		for _, id := range volumeIDs {
+			t, verr := s.volumes.VolumeTags(ctx, accountID, []string{id})
+			if verr != nil {
+				slog.WarnContext(ctx, "DescribeTags skipped an unreadable volume", "resourceId", id, "err", verr)
+				continue
+			}
+			maps.Copy(read, t)
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	maps.Copy(out, read)
+	return out, nil
 }
 
 // rowMatchesTagFilters applies each tag:<key> filter to one tag row, as

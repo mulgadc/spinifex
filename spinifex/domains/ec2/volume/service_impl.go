@@ -1051,19 +1051,31 @@ func (s *VolumeServiceImpl) VolumeTags(ctx context.Context, accountID string, vo
 		}
 		return out, nil
 	}
-	for _, id := range volumeIDs {
-		meta, err := s.metadata.GetVolume(ctx, accountID, id)
-		if objectstore.IsNoSuchKeyError(err) {
+	results := ebsmetadata.FetchByIDs(ctx, volumeIDs, func(ctx context.Context, id string) (ebsmetadata.Volume, error) {
+		return s.metadata.GetVolume(ctx, accountID, id)
+	})
+	for i, r := range results {
+		if objectstore.IsNoSuchKeyError(r.Err) {
 			continue
 		}
-		if err != nil {
-			return nil, fmt.Errorf("get volume %s: %w", id, err)
+		if r.Err != nil {
+			return nil, fmt.Errorf("get volume %s: %w", volumeIDs[i], r.Err)
 		}
-		if len(meta.Tags) > 0 {
-			out[meta.VolumeID] = meta.Tags
+		if len(r.Document.Tags) > 0 {
+			out[r.Document.VolumeID] = r.Document.Tags
 		}
 	}
 	return out, nil
+}
+
+// VolumeIDs returns the IDs of the account's volume records from the key
+// listing alone, so a paged reader can then read only the records it returns.
+func (s *VolumeServiceImpl) VolumeIDs(ctx context.Context, accountID string) ([]string, error) {
+	ids, err := s.metadata.ListVolumeIDs(ctx, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list volume ids: %w", err)
+	}
+	return ids, nil
 }
 
 // GetVolumeMetadata reads the control-plane document for a volume. It is the

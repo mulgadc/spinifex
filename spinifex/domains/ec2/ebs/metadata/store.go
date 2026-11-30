@@ -131,6 +131,29 @@ func (s *Store) ListVolumesPartial(ctx context.Context, accountID string) ([]Vol
 	return volumes, unreadable, err
 }
 
+// ListVolumeIDs returns the IDs of one account's volume documents from the key
+// listing alone, without reading any document.
+func (s *Store) ListVolumeIDs(ctx context.Context, accountID string) ([]string, error) {
+	if s == nil || s.objects == nil {
+		return nil, errors.New("metadata store is not configured")
+	}
+	prefix, err := accountPrefix(volumePrefix, accountID)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := listKeys(ctx, s.objects, s.bucket, prefix)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if id := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json"); id != "" && !strings.Contains(id, "/") {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
 func (s *Store) listVolumeDocuments(ctx context.Context, accountID string, skipCorrupt bool) ([]Volume, error) {
 	if s == nil || s.objects == nil {
 		return nil, errors.New("metadata store is not configured")

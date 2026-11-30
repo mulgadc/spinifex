@@ -81,6 +81,10 @@ func TestValidateMaxResults_EveryRangeAtBothBounds(t *testing.T) {
 			{4, awserrors.ErrorInvalidParameter, "1 validation error detected: Value '4' at 'maxResults' failed to satisfy constraint: Member must have value greater than or equal to 5"},
 			{1001, awserrors.ErrorInvalidParameter, "1 validation error detected: Value '1001' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 1000"},
 		}},
+		"DescribeTags": {[]int64{5, 1000}, []refusal{
+			{4, awserrors.ErrorInvalidParameterValue, "Value ( 4 ) for parameter maxResults is invalid. Expecting a value greater than 5."},
+			{1001, awserrors.ErrorInvalidParameterValue, "Value ( 1001 ) for parameter maxResults is invalid. Expecting a value less than 1000."},
+		}},
 		"DescribePrincipalIdFormat": {[]int64{1, 1000}, []refusal{
 			{0, awserrors.ErrorInvalidParameterValue, "Value ( 0 ) for parameter maxResults is invalid. Expecting a value between 1 and 1000."},
 			{1001, awserrors.ErrorInvalidParameterValue, "Value ( 1001 ) for parameter maxResults is invalid. Expecting a value between 1 and 1000."},

@@ -13,6 +13,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/reqctx"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,9 +41,17 @@ type fakeTaggedLister struct {
 	calls     int
 }
 
-func (f *fakeTaggedLister) ListTagged(_ context.Context, _ string, _ map[string]bool) ([]tagging.TaggedResource, error) {
+func (f *fakeTaggedLister) ListTagged(_ context.Context, _ string, _ map[string]bool, page tagging.ListPage) ([]tagging.TaggedResource, string, error) {
 	f.calls++
-	return f.resources, f.err
+	if f.err != nil {
+		return nil, "", f.err
+	}
+	start, _ := strconv.Atoi(page.Token)
+	end := min(start+page.Limit, len(f.resources))
+	if end == len(f.resources) {
+		return f.resources[start:end], "", nil
+	}
+	return f.resources[start:end], strconv.Itoa(end), nil
 }
 
 // taggingPipelineApp wires SigV4AuthMiddleware -> Request as SetupRoutes does,
@@ -150,11 +159,11 @@ func TestTaggingPipeline_GetResources_GoldenAllResources(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, envelope.JSONContentType, resp.Header.Get("Content-Type"))
-	// Results come back sorted by ARN, not in lister order.
+	// Results come back in lister order, so that each page lists only itself.
 	assert.JSONEq(t, `{"PaginationToken":"","ResourceTagMappingList":[`+
+		`{"ResourceARN":"arn:aws:elasticloadbalancing:`+gwfix.Region+`:`+authzAccountID+`:loadbalancer/app/web/1","Tags":[{"Key":"env","Value":"prod"},{"Key":"team","Value":"a"}]},`+
 		`{"ResourceARN":"arn:aws:ec2:`+gwfix.Region+`:`+authzAccountID+`:instance/i-1","Tags":[{"Key":"env","Value":"dev"}]},`+
-		`{"ResourceARN":"arn:aws:ec2:`+gwfix.Region+`:`+authzAccountID+`:volume/vol-1","Tags":[]},`+
-		`{"ResourceARN":"arn:aws:elasticloadbalancing:`+gwfix.Region+`:`+authzAccountID+`:loadbalancer/app/web/1","Tags":[{"Key":"env","Value":"prod"},{"Key":"team","Value":"a"}]}]}`,
+		`{"ResourceARN":"arn:aws:ec2:`+gwfix.Region+`:`+authzAccountID+`:volume/vol-1","Tags":[]}]}`,
 		readBody(t, resp))
 }
 
@@ -179,9 +188,8 @@ func TestTaggingPipeline_GetResources_GoldenPagination(t *testing.T) {
 	resp := doRequest(app, signTaggingRequest(t, taggingTargetPrefix+"GetResources", body))
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	next := paging.EncodeToken("arn:aws:ec2:" + gwfix.Region + ":" + authzAccountID + ":volume/vol-1")
-	assert.JSONEq(t, `{"PaginationToken":"`+next+`","ResourceTagMappingList":[`+
-		`{"ResourceARN":"arn:aws:ec2:`+gwfix.Region+`:`+authzAccountID+`:instance/i-1","Tags":[{"Key":"env","Value":"dev"}]}]}`,
+	assert.JSONEq(t, `{"PaginationToken":"`+paging.EncodeToken("1:")+`","ResourceTagMappingList":[`+
+		`{"ResourceARN":"arn:aws:elasticloadbalancing:`+gwfix.Region+`:`+authzAccountID+`:loadbalancer/app/web/1","Tags":[{"Key":"env","Value":"prod"},{"Key":"team","Value":"a"}]}]}`,
 		readBody(t, resp))
 }
 

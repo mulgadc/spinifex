@@ -12,6 +12,8 @@ import (
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/tagging"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/nats-io/nats.go"
 )
 
@@ -37,16 +39,54 @@ func newEC2IndexLister(nc *nats.Conn, region string) *ec2IndexLister {
 	return &ec2IndexLister{svc: ec2tags.NewNATSTagsService(nc), region: region}
 }
 
-func (l *ec2IndexLister) ListTagged(ctx context.Context, accountID string, typeFilters map[string]bool) ([]tagging.TaggedResource, error) {
+// ec2PageRows is the DescribeTags MaxResults one GetResources page asks for:
+// rows for limit+1 resources of 50 tags, never fewer than two such resources,
+// and never more than DescribeTags allows.
+func ec2PageRows(limit int) int {
+	return min(1000, max(100, (limit+1)*50))
+}
+
+// ListTagged reads one DescribeTags page and returns only whole resources: a
+// resource the row limit may have cut short is left for the next page.
+func (l *ec2IndexLister) ListTagged(ctx context.Context, accountID string, typeFilters map[string]bool, page tagging.ListPage) ([]tagging.TaggedResource, string, error) {
 	filters, admits := ec2ResourceTypeFilters(typeFilters)
 	if !admits {
-		return nil, nil
+		return nil, "", nil
 	}
-	out, err := l.svc.DescribeTags(ctx, &ec2.DescribeTagsInput{Filters: filters}, accountID)
+	rows := ec2PageRows(page.Limit)
+	in := &ec2.DescribeTagsInput{Filters: filters, MaxResults: aws.Int64(int64(rows))}
+	if page.Token != "" {
+		in.NextToken = aws.String(page.Token)
+	}
+	out, err := l.svc.DescribeTags(ctx, in, accountID)
 	if err != nil {
-		return nil, err
+		if code, _ := awserrors.ResolveErrorCode(err); code == awserrors.ErrorInvalidParameterValue && page.Token != "" {
+			return nil, "", awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter, "PaginationToken is not valid")
+		}
+		return nil, "", err
 	}
-	return ec2TaggedResources(out.Tags, l.region, accountID, typeFilters), nil
+
+	var ids []string
+	for _, td := range out.Tags {
+		if id := aws.StringValue(td.ResourceId); id != "" && (len(ids) == 0 || ids[len(ids)-1] != id) {
+			ids = append(ids, id)
+		}
+	}
+	next := aws.StringValue(out.NextToken)
+	cut := ""
+	switch {
+	case len(ids) > page.Limit:
+		cut = ids[page.Limit]
+	case next != "" && len(out.Tags) == rows && len(ids) > 1:
+		cut = ids[len(ids)-1]
+	}
+	tags := out.Tags
+	if cut != "" {
+		next = ec2tags.ResourcePageToken(cut)
+		end := slices.IndexFunc(tags, func(td *ec2.TagDescription) bool { return aws.StringValue(td.ResourceId) == cut })
+		tags = tags[:end]
+	}
+	return ec2TaggedResources(tags, l.region, accountID, typeFilters), next, nil
 }
 
 // ec2ResourceTypeFilters turns GetResources type filters into a DescribeTags
@@ -69,14 +109,17 @@ func ec2ResourceTypeFilters(typeFilters map[string]bool) ([]*ec2.Filter, bool) {
 	return []*ec2.Filter{{Name: aws.String("resource-type"), Values: aws.StringSlice(types)}}, true
 }
 
-// ec2TaggedResources groups tag descriptions by resource ID and keeps those
-// whose "ec2:<type>" passes typeFilters. The type comes from the first stored
-// tag record for the ID, and an empty ID is skipped.
+// ec2TaggedResources groups tag descriptions by resource ID, in the order the
+// IDs first appear, and keeps those whose "ec2:<type>" passes typeFilters. The
+// type comes from the first stored tag record for the ID, and an empty ID is
+// skipped.
 func ec2TaggedResources(tagDescriptions []*ec2.TagDescription, region, accountID string, typeFilters map[string]bool) []tagging.TaggedResource {
 	type resourceTags struct {
+		id       string
 		fullType string
 		tags     map[string]string
 	}
+	var order []*resourceTags
 	byResource := make(map[string]*resourceTags)
 	for _, td := range tagDescriptions {
 		id := aws.StringValue(td.ResourceId)
@@ -85,18 +128,19 @@ func ec2TaggedResources(tagDescriptions []*ec2.TagDescription, region, accountID
 		}
 		rt := byResource[id]
 		if rt == nil {
-			rt = &resourceTags{fullType: "ec2:" + aws.StringValue(td.ResourceType), tags: map[string]string{}}
+			rt = &resourceTags{id: id, fullType: "ec2:" + aws.StringValue(td.ResourceType), tags: map[string]string{}}
 			byResource[id] = rt
+			order = append(order, rt)
 		}
 		rt.tags[aws.StringValue(td.Key)] = aws.StringValue(td.Value)
 	}
 
 	var out []tagging.TaggedResource
-	for id, rt := range byResource {
+	for _, rt := range order {
 		if !tagging.MatchesType(typeFilters, rt.fullType) {
 			continue
 		}
-		out = append(out, tagging.TaggedResource{ARN: ec2ARN(region, accountID, rt.fullType, id), Tags: rt.tags})
+		out = append(out, tagging.TaggedResource{ARN: ec2ARN(region, accountID, rt.fullType, rt.id), Tags: rt.tags})
 	}
 	return out
 }
@@ -120,18 +164,24 @@ func newELBv2Lister(nc *nats.Conn) *elbv2Lister {
 	return &elbv2Lister{svc: elbv2domain.NewNATSELBv2Service(nc)}
 }
 
-func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilters map[string]bool) ([]tagging.TaggedResource, error) {
+// ListTagged lists the ARNs, then reads tags only for the page's ARNs, in ARN
+// order. The token is the ARN the next page starts at.
+func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilters map[string]bool, page tagging.ListPage) ([]tagging.TaggedResource, string, error) {
 	wantLB := tagging.MatchesType(typeFilters, "elasticloadbalancing:loadbalancer")
 	wantTG := tagging.MatchesType(typeFilters, "elasticloadbalancing:targetgroup")
 	if !wantLB && !wantTG {
-		return nil, nil
+		return nil, "", nil
+	}
+	from, err := paging.DecodeToken(page.Token)
+	if err != nil {
+		return nil, "", awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter, "PaginationToken is not valid")
 	}
 
 	var arns []string
 	if wantLB {
 		lbs, err := l.svc.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{}, accountID)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		for _, lb := range lbs.LoadBalancers {
 			if lb.LoadBalancerArn != nil {
@@ -142,7 +192,7 @@ func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilt
 	if wantTG {
 		tgs, err := l.svc.DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{}, accountID)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		for _, tg := range tgs.TargetGroups {
 			if tg.TargetGroupArn != nil {
@@ -150,8 +200,9 @@ func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilt
 			}
 		}
 	}
+	arns, next := paging.Page(arns, func(a string) string { return a }, paging.Request{Limit: page.Limit, From: from})
 	if len(arns) == 0 {
-		return nil, nil
+		return nil, next, nil
 	}
 
 	out := make([]tagging.TaggedResource, 0, len(arns))
@@ -161,7 +212,7 @@ func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilt
 			ResourceArns: aws.StringSlice(arns[start:end]),
 		}, accountID)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		for _, td := range tagsOut.TagDescriptions {
 			tags := make(map[string]string, len(td.Tags))
@@ -171,5 +222,5 @@ func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilt
 			out = append(out, tagging.TaggedResource{ARN: aws.StringValue(td.ResourceArn), Tags: tags})
 		}
 	}
-	return out, nil
+	return out, next, nil
 }

@@ -2,28 +2,30 @@ package pipeline
 
 import (
 	"encoding/xml"
-	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
-	elbv2awsapi "github.com/mulgadc/spinifex/spinifex/domains/elbv2/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"testing"
 )
 
-// The service must accept the paging parameters the model defines and still
-// answer with the whole list.
-func TestELBv2DescribeAccountLimitsAcceptsPaging(t *testing.T) {
+// The gateway forwards PageSize, so one limit comes back with a marker to the
+// rest, and a marker the service did not issue is refused.
+func TestELBv2DescribeAccountLimitsPages(t *testing.T) {
 	t.Parallel()
 	gw, account := quotaTestGateway(t)
 
-	body, err := serveAccountLimits(t, gw, account, "Action=DescribeAccountLimits&Marker=2&PageSize=1")
+	body, err := serveAccountLimits(t, gw, account, "Action=DescribeAccountLimits&PageSize=1")
 	require.NoError(t, err)
 
 	var decoded accountLimitsResponse
 	require.NoError(t, xml.Unmarshal(body, &decoded))
-	assert.Len(t, decoded.Limits, len(elbv2awsapi.DescribeAccountLimits(&elbv2.DescribeAccountLimitsInput{}, 2).Limits))
-	assert.NotContains(t, string(body), "NextMarker")
+	assert.Len(t, decoded.Limits, 1)
+	assert.Contains(t, string(body), "NextMarker")
+
+	_, err = serveAccountLimits(t, gw, account, "Action=DescribeAccountLimits&Marker=2")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), awserrors.ErrorValidationError)
 }
 
 // A disabled quota means "not enforced", not "nothing permitted", so the entries

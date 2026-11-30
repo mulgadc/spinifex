@@ -23,7 +23,7 @@ func ListAccountAliases(accountID string, input *iam.ListAccountAliasesInput, sv
 	if err != nil {
 		return nil, err
 	}
-	out.AccountAliases, out.Marker = paginate(p, out.AccountAliases, aws.StringValue)
+	out.AccountAliases, out.Marker = pageByKey(p, out.AccountAliases, aws.StringValue)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

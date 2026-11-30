@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -125,19 +126,21 @@ func TestDescribeEvents_PagesOldestFirst(t *testing.T) {
 	t.Parallel()
 	svc := newTestService(t)
 	now := time.Now().UTC()
-	seedEvent(t, svc, EventSourceTypeDBInstance, testDBID, now.Add(-3*time.Minute), "first")
-	seedEvent(t, svc, EventSourceTypeDBInstance, testDBID, now.Add(-2*time.Minute), "second")
-	seedEvent(t, svc, EventSourceTypeDBInstance, testDBID, now.Add(-time.Minute), "third")
+	var messages []string
+	for i := range 21 {
+		messages = append(messages, fmt.Sprintf("event-%02d", i))
+		seedEvent(t, svc, EventSourceTypeDBInstance, testDBID, now.Add(time.Duration(i-30)*time.Minute), messages[i])
+	}
 
-	first, err := svc.DescribeEvents(t.Context(), &rds.DescribeEventsInput{MaxRecords: aws.Int64(2)}, testAccountID)
+	first, err := svc.DescribeEvents(t.Context(), &rds.DescribeEventsInput{MaxRecords: aws.Int64(20)}, testAccountID)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"first", "second"}, messagesOf(first.Events))
+	assert.Equal(t, messages[:20], messagesOf(first.Events))
 	require.NotNil(t, first.Marker)
 
 	rest, err := svc.DescribeEvents(t.Context(),
-		&rds.DescribeEventsInput{MaxRecords: aws.Int64(2), Marker: first.Marker}, testAccountID)
+		&rds.DescribeEventsInput{MaxRecords: aws.Int64(20), Marker: first.Marker}, testAccountID)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"third"}, messagesOf(rest.Events))
+	assert.Equal(t, messages[20:], messagesOf(rest.Events))
 	assert.Nil(t, rest.Marker)
 }
 

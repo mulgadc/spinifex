@@ -14,6 +14,7 @@ import (
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
+	"github.com/mulgadc/spinifex/spinifex/foundation/s3gates"
 	"log/slog"
 	"maps"
 	"net"
@@ -125,10 +126,24 @@ type ResourceManager struct {
 	// reservations: in-memory capacity reservations owned by this node, keyed
 	// by id. Mutated together with reservedCR* under mu.
 	reservations map[string]*capacityReservation
-	// nbdkitMainMiB / nbdkitAuxMiB: per-volume nbdkit memory charged at
-	// admission so nbdkit backing a guest's volumes is accounted explicitly.
+	// nbdkitMainMiB: the nbdkit memory charged at admission for a guest's root
+	// volume. The UEFI store is an object, so a guest has no second nbdkit.
 	nbdkitMainMiB int
-	nbdkitAuxMiB  int
+	// exports: root volumes admitted on this node, each charged nbdkitMainMiB
+	// against viperblock's cgroup limit by exportGate; pending holds the admission
+	// times of those too recent to show in the cgroup's reading.
+	exports int
+	pending []time.Time
+	// bound holds the pending charges bound to an instance ID, by admission time,
+	// until that instance's drive opens or it can no longer open one.
+	bound map[string]time.Time
+	// exportLive reports whether instance id can still open a drive here, and whether
+	// the VM manager knows it at all. nil disables the sweep of bound charges.
+	exportLive func(id string) (live, known bool)
+	// readViperblockMem reads viperblock's cgroup limit and use; nil or a failed
+	// read leaves the export gate open.
+	readViperblockMem func() (limitMiB, currentMiB int64, ok bool)
+
 	instanceTypes map[string]*ec2.InstanceTypeInfo
 	gpuManager    *gpu.Manager // nil if GPU passthrough is disabled or no GPUs present
 
@@ -152,6 +167,10 @@ var _ ec2igw.GatePublisher = (*ec2routetable.RouteTableServiceImpl)(nil)
 
 // Daemon represents the main daemon service.
 type Daemon struct {
+	// rejoin holds the heartbeat confirmation times that the isolation fence
+	// and the rejoin reconcile decide on.
+	rejoin rejoinState
+
 	node              string
 	clusterConfig     *config.ClusterConfig
 	config            *config.Config
@@ -575,7 +594,7 @@ func NewResourceManager(gpuModels []instancetypes.GPUModel, migProfiles []instan
 		memReader = readMemAvailableGB
 	}
 
-	nbdkitMainMiB, nbdkitAuxMiB := resolveNbdkitCharge(os.Getenv)
+	nbdkitMainMiB := resolveNbdkitCharge(os.Getenv)
 
 	return &ResourceManager{
 		hostVCPU:           hostVCPU,
@@ -583,10 +602,10 @@ func NewResourceManager(gpuModels []instancetypes.GPUModel, migProfiles []instan
 		reservedVCPU:       reservedVCPU,
 		reservedMem:        reservedMem,
 		nbdkitMainMiB:      nbdkitMainMiB,
-		nbdkitAuxMiB:       nbdkitAuxMiB,
 		instanceTypes:      instanceTypes,
 		gpuManager:         gpuMgr,
 		readMemAvailableGB: memReader,
+		readViperblockMem:  readViperblockMemMiB,
 		reservations:       make(map[string]*capacityReservation),
 	}, nil
 }
@@ -610,8 +629,7 @@ func instanceTypeMemoryMiB(it *ec2.InstanceTypeInfo) int64 {
 // instanceMemChargeMiB is the full per-instance memory charge: guest -m plus
 // nbdkit processes for its volumes. All admission gates use this value.
 func (rm *ResourceManager) instanceMemChargeMiB(it *ec2.InstanceTypeInfo) int64 {
-	return instanceTypeMemoryMiB(it) +
-		nbdkitChargeMiB(defaultMainVolumes, defaultAuxVolumes, rm.nbdkitMainMiB, rm.nbdkitAuxMiB)
+	return instanceTypeMemoryMiB(it) + int64(rm.nbdkitMainMiB)
 }
 
 // GetInstanceTypeInfos returns all instance types as ec2.InstanceTypeInfo for AWS API compatibility.
@@ -671,6 +689,7 @@ func (rm *ResourceManager) GetInstanceTypeAvailability() []ec2instance.InstanceT
 			))
 		}
 
+		count = int64(rm.exportGate(int(count)))
 		if count <= 0 {
 			continue
 		}
@@ -748,6 +767,9 @@ func (rm *ResourceManager) GetResourceStats() (totalVCPU int, totalMemGB float64
 		if instancetypes.IsGPUType(it) {
 			typeCap.Available = min(typeCap.Available, rm.admissibleGPUInstances(name))
 		}
+		// The scheduler places launches from this figure, so it carries the viperblock
+		// limit too; otherwise a full node keeps being chosen and refuses at allocate.
+		typeCap.Available = rm.exportGate(typeCap.Available)
 		caps = append(caps, typeCap)
 	}
 	return totalVCPU, totalMemGB, reservedVCPU, reservedMemGB, allocVCPU, allocMemGB, caps
@@ -1230,6 +1252,7 @@ func (d *Daemon) subscribeAll() error {
 			natsSub{"ecs.DeregisterTaskDefinition", handleNATSRequest(d.node, d.ecsService.DeregisterTaskDefinition), "spinifex-workers"},
 			natsSub{"ecs.DescribeTaskDefinition", handleNATSRequest(d.node, d.ecsService.DescribeTaskDefinition), "spinifex-workers"},
 			natsSub{"ecs.ListTaskDefinitions", handleNATSRequest(d.node, d.ecsService.ListTaskDefinitions), "spinifex-workers"},
+			natsSub{"ecs.ListTaskDefinitionFamilies", handleNATSRequest(d.node, d.ecsService.ListTaskDefinitionFamilies), "spinifex-workers"},
 			natsSub{"ecs.RegisterContainerInstance", handleNATSRequest(d.node, d.ecsService.RegisterContainerInstance), "spinifex-workers"},
 			natsSub{"ecs.DeregisterContainerInstance", handleNATSRequest(d.node, d.ecsService.DeregisterContainerInstance), "spinifex-workers"},
 			natsSub{"ecs.UpdateContainerInstancesState", handleNATSRequest(d.node, d.ecsService.UpdateContainerInstancesState), "spinifex-workers"},
@@ -2120,6 +2143,9 @@ func (d *Daemon) startCluster() error {
 	// hold up every service below.
 	go host.MaintainFirewall(d.ctx, d.configPath, d.clusterConfig)
 
+	// Before any mount below: viperblockd reads this list when it mounts.
+	d.writeS3GateList(s3gates.DefaultPath)
+
 	// Write service manifest so other nodes know what this node runs
 	if d.jsManager != nil {
 		if err := d.jsManager.WriteServiceManifest(
@@ -2733,10 +2759,18 @@ func (d *Daemon) startCluster() error {
 
 	// Initialize per-instance-type NATS subscriptions for capacity-aware routing.
 	d.resourceMgr.initSubscriptions(d.natsConn, d.handleEC2RunInstances, d.handleSystemLaunchInstance, d.node)
+	if d.ctx != nil && d.resourceMgr.readViperblockMem != nil {
+		d.resourceMgr.mu.Lock()
+		d.resourceMgr.exportLive = d.instanceCanOpenExport
+		d.resourceMgr.mu.Unlock()
+		go d.resourceMgr.resyncSubscriptions(d.ctx, exportResync)
+	}
 
 	d.startHeartbeat()
 	d.startRecordRepair()
 	d.startInstanceRecovery()
+	d.startAssignmentReconcile()
+	d.startIsolationFence()
 	d.vmMgr.StartPendingWatchdog(d.ctx)
 	// ovs-vswitchd keeps br-imds flows only in memory and nothing else restores
 	// them, so a restart would leave every guest on this node without a network.
@@ -2935,6 +2969,9 @@ func (d *Daemon) initJetStream() error {
 		attempt++
 		var err error
 		d.jsManager, err = NewJetStreamManager(d.natsConn)
+		if err == nil {
+			d.jsManager.SetClaimant(d.node)
+		}
 		if err == nil {
 			err = d.jsManager.InitKVBucket()
 		}
@@ -3448,6 +3485,9 @@ func (d *Daemon) persistState(nodeID string, vms map[string]*vm.VM) error {
 		kvStart := time.Now()
 		d.jsManager.WriteNodeMarkerBestEffort(nodeID, kvSyncTimeout)
 		res := d.jsManager.WriteRunningSet(nodeID, d.config.AZ, vms)
+		if len(res.Superseded) > 0 {
+			d.rejoin.signal()
+		}
 		// The digest guard means only changed records are written, so the KV
 		// write's cost tracks that count, not the whole set the local write
 		// rewrites.
@@ -3652,7 +3692,7 @@ func (rm *ResourceManager) canAllocate(instanceType *ec2.InstanceTypeInfo, count
 // admission never advertises more instances than there are GPU slots to
 // back them.
 func (rm *ResourceManager) canAllocateLocked(instanceType *ec2.InstanceTypeInfo, count int) int {
-	n, _ := rm.admitLocked(instanceType, count)
+	n, _ := rm.admitLocked(instanceType, count, true)
 	return n
 }
 
@@ -3660,14 +3700,15 @@ func (rm *ResourceManager) canAllocateLocked(instanceType *ec2.InstanceTypeInfo,
 func (rm *ResourceManager) admit(instanceType *ec2.InstanceTypeInfo, count int) (int, string) {
 	rm.mu.RLock()
 	defer rm.mu.RUnlock()
-	return rm.admitLocked(instanceType, count)
+	return rm.admitLocked(instanceType, count, true)
 }
 
 // admitLocked returns the admission count and which gate bound it. A refusal
 // that names its gate is the difference between "the node is full" and "the
 // host is short of free memory right now", which have different fixes and are
 // otherwise indistinguishable from InsufficientInstanceCapacity.
-func (rm *ResourceManager) admitLocked(instanceType *ec2.InstanceTypeInfo, count int) (int, string) {
+// exports false skips the viperblock gate, for a guest this node already serves.
+func (rm *ResourceManager) admitLocked(instanceType *ec2.InstanceTypeInfo, count int, exports bool) (int, string) {
 	instanceTypeName := ""
 	if instanceType.InstanceType != nil {
 		instanceTypeName = *instanceType.InstanceType
@@ -3688,10 +3729,16 @@ func (rm *ResourceManager) admitLocked(instanceType *ec2.InstanceTypeInfo, count
 		availGPU, requiresGPU,
 	)
 	n := rm.liveMemGate(budget, instanceType)
+	gate := "budget"
 	if n < budget {
-		return n, "live-memory"
+		gate = "live-memory"
 	}
-	return n, "budget"
+	if exports {
+		if m := rm.exportGate(n); m < n {
+			return m, "viperblock-memory"
+		}
+	}
+	return n, gate
 }
 
 // admissibleGPUInstances returns how many instances of a GPU type the free pool
@@ -3732,8 +3779,19 @@ func (rm *ResourceManager) liveMemGate(n int, instanceType *ec2.InstanceTypeInfo
 // lock and then both commit, overcommitting the host. Multi-instance launch
 // paths loop on allocate per VM, relying on this per-call atomicity.
 func (rm *ResourceManager) allocate(instanceType *ec2.InstanceTypeInfo) error {
+	return rm.allocateGated(instanceType, true)
+}
+
+// allocateAdopted reserves for a guest restored on startup that already runs here: it
+// is counted and never refused, by any gate.
+func (rm *ResourceManager) allocateAdopted(instanceType *ec2.InstanceTypeInfo) error {
+	return rm.allocateGated(instanceType, false)
+}
+
+func (rm *ResourceManager) allocateGated(instanceType *ec2.InstanceTypeInfo, exports bool) error {
 	rm.mu.Lock()
-	if rm.canAllocateLocked(instanceType, 1) < 1 {
+	// An adopted guest already runs here, so it is counted and never refused.
+	if n, _ := rm.admitLocked(instanceType, 1, exports); exports && n < 1 {
 		rm.mu.Unlock()
 		instanceTypeName := ""
 		if instanceType.InstanceType != nil {
@@ -3745,6 +3803,12 @@ func (rm *ResourceManager) allocate(instanceType *ec2.InstanceTypeInfo) error {
 	memoryGB := float64(rm.instanceMemChargeMiB(instanceType)) / 1024.0
 	rm.allocatedVCPU += int(vCPUs)
 	rm.allocatedMem += memoryGB
+	if exports {
+		rm.exportAdmitted(time.Now())
+	} else {
+		// An adopted guest's export is already open and in memory.current: counted, not pending.
+		rm.exports++
+	}
 	rm.mu.Unlock()
 
 	rm.updateInstanceSubscriptions()
@@ -3758,6 +3822,7 @@ func (rm *ResourceManager) deallocate(instanceType *ec2.InstanceTypeInfo) {
 	memoryGB := float64(rm.instanceMemChargeMiB(instanceType)) / 1024.0
 	rm.allocatedVCPU -= int(vCPUs)
 	rm.allocatedMem -= memoryGB
+	rm.exportReleased()
 	rm.mu.Unlock()
 
 	rm.updateInstanceSubscriptions()
@@ -3826,7 +3891,12 @@ func (rm *ResourceManager) updateInstanceSubscriptions() {
 	rm.subsMu.Lock()
 	defer rm.subsMu.Unlock()
 
-	for typeName, typeInfo := range rm.instanceTypes {
+	// A copy under rm.mu: a GPU reload rewrites the map while the resync timer runs.
+	rm.mu.RLock()
+	types := maps.Clone(rm.instanceTypes)
+	rm.mu.RUnlock()
+
+	for typeName, typeInfo := range types {
 		fits, gate := rm.admit(typeInfo, 1)
 		canFit := fits >= 1
 

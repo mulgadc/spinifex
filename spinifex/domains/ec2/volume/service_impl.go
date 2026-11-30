@@ -29,6 +29,7 @@ import (
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	awstags "github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -378,11 +379,12 @@ var describeVolumesValidFilters = map[string]bool{
 	"tag-value":              true,
 }
 
-// The ranges are the botocore model's: 5 to 500 for DescribeVolumes and
-// DescribeVolumesModifications, 5 to 1000 for DescribeVolumeStatus.
+// The ranges are 5 to 500 for DescribeVolumes and DescribeVolumesModifications
+// and 5 to 1000 for DescribeVolumeStatus. DescribeVolumes caps a larger value at
+// 500, because the AWS CLI sends 1000 by default.
 var describeVolumesPaging = paging.EC2{
 	MaxResults: 500,
-	TooLarge:   "Value ( %d ) for parameter maxResults is invalid. Expecting a value less than or equal to 500.",
+	Clamp:      true,
 	TooSmall:   "Value ( %d ) for parameter maxResults is invalid. Expecting a value greater than 5.",
 	WithIDs:    "The parameter volumeIdSet cannot be used with the parameter maxResults",
 }
@@ -805,8 +807,8 @@ func (s *VolumeServiceImpl) DescribeVolumesModifications(ctx context.Context, in
 				continue
 			}
 			if results[i].err != nil {
-				slog.ErrorContext(ctx, "DescribeVolumesModifications volume not found", "volumeId", *vid, "err", results[i].err)
-				return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
+				slog.ErrorContext(ctx, "DescribeVolumesModifications volume read failed", "volumeId", *vid, "err", results[i].err)
+				return nil, results[i].err
 			}
 		}
 		seen := make(map[string]bool, len(results))
@@ -857,36 +859,30 @@ func pageVolumeModifications(ctx context.Context, mods []*ec2.VolumeModification
 }
 
 // volumeModificationResult bundles a per-ID lookup result so the fast path
-// can preserve input ordering and surface errors after the parallel fan-out.
+// can preserve input ordering and surface errors after the bounded fan-out.
 type volumeModificationResult struct {
 	modification *ec2.VolumeModification
 	err          error
 }
 
-// fetchVolumeModificationsByIDs reads each requested volume's document in
-// parallel, returning results positionally aligned with volumeIDs.
-// Cross-tenant volumes surface as InvalidVolume.NotFound.
+// fetchVolumeModificationsByIDs reads each requested volume's document through
+// fetchVolumeMetasByIDs, returning results positionally aligned with volumeIDs.
+// A read the deadline stopped is ServerInternal; every other failure, including
+// a cross-tenant volume, is InvalidVolume.NotFound.
 func (s *VolumeServiceImpl) fetchVolumeModificationsByIDs(ctx context.Context, volumeIDs []*string, accountID string) []volumeModificationResult {
-	results := make([]volumeModificationResult, len(volumeIDs))
-	var wg sync.WaitGroup
-
-	for i, volumeID := range volumeIDs {
-		if volumeID == nil {
-			continue
+	metas := s.fetchVolumeMetasByIDs(ctx, volumeIDs, accountID)
+	results := make([]volumeModificationResult, len(metas))
+	for i, r := range metas {
+		switch {
+		case r.absent:
+		case r.unread:
+			results[i] = volumeModificationResult{err: r.err}
+		case r.err != nil:
+			results[i] = volumeModificationResult{err: errors.New(awserrors.ErrorInvalidVolumeNotFound)}
+		default:
+			results[i] = volumeModificationResult{modification: ebsModificationToEC2(r.meta.VolumeID, r.meta.Modification)}
 		}
-		wg.Add(1)
-		go func(idx int, volID string) {
-			defer wg.Done()
-			meta, err := s.metadata.GetVolume(ctx, accountID, volID)
-			if err != nil || meta.TenantID != accountID {
-				results[idx] = volumeModificationResult{err: errors.New(awserrors.ErrorInvalidVolumeNotFound)}
-				return
-			}
-			results[idx] = volumeModificationResult{modification: ebsModificationToEC2(meta.VolumeID, meta.Modification)}
-		}(i, *volumeID)
 	}
-
-	wg.Wait()
 	return results
 }
 
@@ -916,19 +912,31 @@ func (s *VolumeServiceImpl) fetchVolumesByIDs(ctx context.Context, volumeIDs []*
 }
 
 // volumeMetaResult bundles a per-ID document lookup. absent marks a nil entry
-// in the requested IDs, which is neither a document nor an error.
+// in the requested IDs, which is neither a document nor an error. unread marks
+// an ID the deadline stopped, which says nothing about whether it exists.
 type volumeMetaResult struct {
 	meta   ebsmetadata.Volume
 	absent bool
+	unread bool
 	err    error
 }
 
-// fetchVolumeMetasByIDs reads each requested volume's document in parallel,
-// returning results positionally aligned with volumeIDs. A missing document or
-// a cross-tenant volume both surface as InvalidVolume.NotFound; any other store
-// error surfaces as ErrorServerInternal.
+// describeByIDsBudget bounds the reads of one explicit-ID describe. It ends
+// inside the gateway's 30-second reply timeout, so a request that cannot finish
+// fails here and stops loading the store instead of reading on for no one.
+const describeByIDsBudget = 25 * time.Second
+
+// fetchVolumeMetasByIDs reads each requested volume's document, at most
+// FetchConcurrency at once, returning results positionally aligned with
+// volumeIDs. A missing document or a cross-tenant volume both surface as
+// InvalidVolume.NotFound; any other store error, and every ID left unread when
+// the deadline passes, surfaces as ErrorServerInternal.
 func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs []*string, accountID string) []volumeMetaResult {
+	ctx, cancel := context.WithTimeout(ctx, describeByIDsBudget)
+	defer cancel()
+
 	results := make([]volumeMetaResult, len(volumeIDs))
+	slots := make(chan struct{}, ebsmetadata.FetchConcurrency)
 	var wg sync.WaitGroup
 
 	for i, id := range volumeIDs {
@@ -936,14 +944,32 @@ func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs
 			results[i] = volumeMetaResult{absent: true}
 			continue
 		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		// select picks either ready case, so the deadline is checked again.
+		if ctx.Err() != nil {
+			results[i] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
+			continue
+		}
 		wg.Add(1)
 		go func(idx int, volID string) {
 			defer wg.Done()
+			defer func() { <-slots }()
+			// The worker can start after the deadline the dispatcher checked.
+			if ctx.Err() != nil {
+				results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
+				return
+			}
 			meta, err := s.metadata.GetVolume(ctx, accountID, volID)
 			if err != nil {
-				if objectstore.IsNoSuchKeyError(err) {
+				switch {
+				case objectstore.IsNoSuchKeyError(err):
 					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorInvalidVolumeNotFound)}
-				} else {
+				case ctx.Err() != nil:
+					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
+				default:
 					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal)}
 				}
 				return
@@ -1025,19 +1051,31 @@ func (s *VolumeServiceImpl) VolumeTags(ctx context.Context, accountID string, vo
 		}
 		return out, nil
 	}
-	for _, id := range volumeIDs {
-		meta, err := s.metadata.GetVolume(ctx, accountID, id)
-		if objectstore.IsNoSuchKeyError(err) {
+	results := ebsmetadata.FetchByIDs(ctx, volumeIDs, func(ctx context.Context, id string) (ebsmetadata.Volume, error) {
+		return s.metadata.GetVolume(ctx, accountID, id)
+	})
+	for i, r := range results {
+		if objectstore.IsNoSuchKeyError(r.Err) {
 			continue
 		}
-		if err != nil {
-			return nil, fmt.Errorf("get volume %s: %w", id, err)
+		if r.Err != nil {
+			return nil, fmt.Errorf("get volume %s: %w", volumeIDs[i], r.Err)
 		}
-		if len(meta.Tags) > 0 {
-			out[meta.VolumeID] = meta.Tags
+		if len(r.Document.Tags) > 0 {
+			out[r.Document.VolumeID] = r.Document.Tags
 		}
 	}
 	return out, nil
+}
+
+// VolumeIDs returns the IDs of the account's volume records from the key
+// listing alone, so a paged reader can then read only the records it returns.
+func (s *VolumeServiceImpl) VolumeIDs(ctx context.Context, accountID string) ([]string, error) {
+	ids, err := s.metadata.ListVolumeIDs(ctx, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list volume ids: %w", err)
+	}
+	return ids, nil
 }
 
 // GetVolumeMetadata reads the control-plane document for a volume. It is the
@@ -1380,7 +1418,8 @@ func (s *VolumeServiceImpl) DeleteVolume(ctx context.Context, input *ec2.DeleteV
 
 	// Snapshot-backed clones read chunk files from the source volume's S3
 	// prefix, so deleting a volume that still has snapshots would break them.
-	if err := s.checkVolumeHasNoSnapshots(ctx, accountID, volumeID); err != nil {
+	// The fence also stops any snapshot recorded after this point.
+	if err := s.fenceVolumeForDelete(ctx, accountID, volumeID); err != nil {
 		return nil, err
 	}
 
@@ -1397,48 +1436,101 @@ func (s *VolumeServiceImpl) DeleteVolume(ctx context.Context, input *ec2.DeleteV
 	return &ec2.DeleteVolumeOutput{}, nil
 }
 
-// checkVolumeHasNoSnapshots checks if a volume has dependent snapshots
-// using the JetStream KV index.
-func (s *VolumeServiceImpl) checkVolumeHasNoSnapshots(ctx context.Context, accountID, volumeID string) error {
-	if s.snapshotKV == nil {
-		slog.ErrorContext(ctx, "checkVolumeHasNoSnapshots: snapshotKV is nil", "volumeId", volumeID)
-		return errors.New(awserrors.ErrorServerInternal)
+// firstSnapshotID returns the first snapshot ID in a volume's index list,
+// without copying it; the delete decision needs only one.
+func firstSnapshotID(list []string) (string, bool) {
+	for _, id := range list {
+		if id != ebsmetadata.SnapshotIndexDeleteFence {
+			return id, true
+		}
 	}
-
-	snapshots, err := s.volumeSnapshotsKV(ctx, volumeID)
-	if err != nil {
-		slog.ErrorContext(ctx, "checkVolumeHasNoSnapshots: KV lookup failed", "volumeId", volumeID, "err", err)
-		return errors.New(awserrors.ErrorServerInternal)
-	}
-	if len(snapshots) == 0 {
-		return nil
-	}
-	slog.ErrorContext(ctx, "DeleteVolume blocked: volume has snapshots", "volumeId", volumeID, "snapshots", len(snapshots))
-	// The metadata read sees only the caller's prefix, so a snapshot is named
-	// only when the caller owns it and DescribeSnapshots would show it.
-	if snap, err := s.metadata.GetSnapshot(ctx, accountID, snapshots[0]); err == nil && !snap.Hidden() {
-		return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because snapshot '%s' depends on it", volumeID, snapshots[0])
-	}
-	return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because a snapshot depends on it", volumeID)
+	return "", false
 }
 
-// volumeSnapshotsKV returns the snapshot IDs the JetStream KV index records
-// against volumeID.
-func (s *VolumeServiceImpl) volumeSnapshotsKV(ctx context.Context, volumeID string) ([]string, error) {
+// fenceAttempts bounds the compare-and-set retries of fenceVolumeForDelete.
+const fenceAttempts = 8
+
+// fenceVolumeForDelete writes the delete fence into volumeID's snapshot-index
+// key by compare-and-set, refusing with VolumeInUse if the key names a
+// snapshot. A stale read fails the compare and is read again.
+func (s *VolumeServiceImpl) fenceVolumeForDelete(ctx context.Context, accountID, volumeID string) error {
+	if s.snapshotKV == nil {
+		slog.ErrorContext(ctx, "fenceVolumeForDelete: snapshotKV is nil", "volumeId", volumeID)
+		return errors.New(awserrors.ErrorServerInternal)
+	}
+	for range fenceAttempts {
+		entry, err := s.snapshotKV.Get(ctx, volumeID)
+		var list []string
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound):
+			entry = nil
+		case err != nil:
+			slog.ErrorContext(ctx, "fenceVolumeForDelete: KV lookup failed", "volumeId", volumeID, "err", err)
+			return errors.New(awserrors.ErrorServerInternal)
+		default:
+			if err := json.Unmarshal(entry.Value(), &list); err != nil {
+				slog.ErrorContext(ctx, "fenceVolumeForDelete: KV value unreadable", "volumeId", volumeID, "err", err)
+				return errors.New(awserrors.ErrorServerInternal)
+			}
+		}
+		if first, ok := firstSnapshotID(list); ok {
+			return s.snapshotInUseError(ctx, accountID, volumeID, first)
+		}
+		if ebsmetadata.HasDeleteFence(list) {
+			return nil
+		}
+		value, err := json.Marshal(append(list, ebsmetadata.SnapshotIndexDeleteFence))
+		if err != nil {
+			return errors.New(awserrors.ErrorServerInternal)
+		}
+		if entry == nil {
+			_, err = s.snapshotKV.Create(ctx, volumeID, value)
+		} else {
+			_, err = s.snapshotKV.Update(ctx, volumeID, value, entry.Revision())
+		}
+		if err == nil {
+			return nil
+		}
+		if !kvstore.IsRevisionConflict(err) {
+			slog.ErrorContext(ctx, "fenceVolumeForDelete: KV write failed", "volumeId", volumeID, "err", err)
+			return errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+	slog.ErrorContext(ctx, "fenceVolumeForDelete: index key kept changing", "volumeId", volumeID)
+	return errors.New(awserrors.ErrorServerInternal)
+}
+
+// unfenceDeletedVolume drops volumeID's index key once the volume is gone, if
+// it holds only the delete fence.
+func (s *VolumeServiceImpl) unfenceDeletedVolume(ctx context.Context, volumeID string) {
+	if s.snapshotKV == nil {
+		return
+	}
 	entry, err := s.snapshotKV.Get(ctx, volumeID)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return nil, nil
+		return
+	}
+	var list []string
+	if json.Unmarshal(entry.Value(), &list) != nil {
+		return
+	}
+	if ids, fenced := ebsmetadata.SnapshotIDsOf(list); fenced && len(ids) == 0 {
+		if err := s.snapshotKV.Delete(ctx, volumeID, jetstream.LastRevision(entry.Revision())); err != nil {
+			slog.WarnContext(ctx, "volume-reclaim: delete fence not removed", "volumeId", volumeID, "err", err)
 		}
-		return nil, err
 	}
+}
 
-	var snapshots []string
-	if err := json.Unmarshal(entry.Value(), &snapshots); err != nil {
-		return nil, err
+// snapshotInUseError is the VolumeInUse refusal for a volume that has
+// snapshots, naming one only when the caller owns it.
+func (s *VolumeServiceImpl) snapshotInUseError(ctx context.Context, accountID, volumeID string, first string) error {
+	slog.ErrorContext(ctx, "DeleteVolume blocked: volume has snapshots", "volumeId", volumeID, "snapshot", first)
+	// The metadata read sees only the caller's prefix, so a snapshot is named
+	// only when the caller owns it and DescribeSnapshots would show it.
+	if snap, err := s.metadata.GetSnapshot(ctx, accountID, first); err == nil && !snap.Hidden() {
+		return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because snapshot '%s' depends on it", volumeID, first)
 	}
-
-	return snapshots, nil
+	return awserrors.Errorf(awserrors.ErrorVolumeInUse, "The volume '%s' cannot be deleted because a snapshot depends on it", volumeID)
 }
 
 // ApplyRecordTags mirrors CreateTags into the owning volume's tags.json so

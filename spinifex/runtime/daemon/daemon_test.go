@@ -128,6 +128,9 @@ func createTestDaemon(t *testing.T, natsURL string) *Daemon {
 
 	daemon, err := NewDaemon(clusterCfg)
 	require.NoError(t, err)
+	// The viperblock gate reads the host's own cgroup; a test daemon must not depend on
+	// the machine it runs on. Tests of the gate set their own reader.
+	daemon.resourceMgr.readViperblockMem = nil
 
 	// Connect to NATS
 	nc, err := nats.Connect(natsURL)
@@ -246,6 +249,7 @@ func TestResourceManager(t *testing.T) {
 		rm, err := NewResourceManager(nil, nil, nil)
 		require.NoError(t, err)
 		rm.readMemAvailableGB = nil // accounting test: decrement must track allocations, not live /proc
+		rm.readViperblockMem = nil
 
 		// Find a .micro instance type
 		var microType *ec2.InstanceTypeInfo
@@ -863,6 +867,7 @@ func TestCanAllocate_CountEdgeCases(t *testing.T) {
 		rm.reservedVCPU = 0
 		rm.reservedMem = 0
 		rm.readMemAvailableGB = nil // accounting test: pin to synthetic host, not live /proc
+		rm.readViperblockMem = nil
 		rm.mu.Unlock()
 
 		initial := rm.canAllocate(microType, 100)
@@ -917,6 +922,7 @@ func TestCanAllocate_CountEdgeCases(t *testing.T) {
 		rm.reservedVCPU = 0
 		rm.reservedMem = 0
 		rm.readMemAvailableGB = nil // accounting test: pin to synthetic host, not live /proc
+		rm.readViperblockMem = nil
 		rm.mu.Unlock()
 
 		initialMicro := rm.canAllocate(microType, 100)
@@ -997,6 +1003,7 @@ func TestAllocate_NoOvercommitUnderContention(t *testing.T) {
 	rm.allocatedVCPU = 0
 	rm.allocatedMem = 0
 	rm.readMemAvailableGB = nil // accounting test: pin to synthetic host, not live /proc
+	rm.readViperblockMem = nil
 	rm.mu.Unlock()
 
 	require.Equal(t, capacityFor, rm.canAllocate(microType, goroutines),
@@ -3550,8 +3557,8 @@ func TestVolumeMounterAdapter_Mount_RollbackFailurePropagates(t *testing.T) {
 }
 
 // TestStopTerminate_IncorrectInstanceState verifies that stopping an already-stopped
-// instance or terminating an already-terminated instance returns IncorrectInstanceState
-// instead of ServerInternal.
+// instance is a no-op success and terminating an already-terminated instance
+// returns IncorrectInstanceState instead of ServerInternal.
 func TestStopTerminate_IncorrectInstanceState(t *testing.T) {
 	natsURL := sharedNATSURL
 	daemon := createTestDaemon(t, natsURL)
@@ -3589,8 +3596,9 @@ func TestStopTerminate_IncorrectInstanceState(t *testing.T) {
 			5*time.Second,
 		)
 		require.NoError(t, err)
-		assert.Contains(t, string(resp.Data), "IncorrectInstanceState")
-		assert.NotContains(t, string(resp.Data), "ServerInternal")
+		// AWS answers a stop of a stopped instance with a stopped-to-stopped success.
+		assert.Contains(t, string(resp.Data), `"previousStatus":"stopped"`)
+		assert.NotContains(t, string(resp.Data), "IncorrectInstanceState")
 	})
 
 	t.Run("TerminateAlreadyTerminatedInstance", func(t *testing.T) {

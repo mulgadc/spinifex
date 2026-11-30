@@ -617,8 +617,8 @@ var describeRouteTablesValidFilters = map[string]bool{
 
 // DescribeRouteTables lists route tables, optionally filtered.
 func (s *RouteTableServiceImpl) DescribeRouteTables(ctx context.Context, input *ec2.DescribeRouteTablesInput, accountID string) (*ec2.DescribeRouteTablesOutput, error) {
-	// Validated but not paged: AWS's paging of DescribeRouteTables is unobserved.
-	if _, err := describeRouteTablesPaging.Parse(input.MaxResults, input.NextToken, len(input.RouteTableIds)); err != nil {
+	pageReq, err := describeRouteTablesPaging.Parse(input.MaxResults, input.NextToken, len(input.RouteTableIds))
+	if err != nil {
 		return nil, err
 	}
 
@@ -693,8 +693,11 @@ func (s *RouteTableServiceImpl) DescribeRouteTables(ctx context.Context, input *
 		}
 	}
 
+	routeTables, nextToken := paging.EC2Page(routeTables, func(r *ec2.RouteTable) string { return *r.RouteTableId }, pageReq)
+
 	return &ec2.DescribeRouteTablesOutput{
 		RouteTables: routeTables,
+		NextToken:   nextToken,
 	}, nil
 }
 
@@ -705,9 +708,9 @@ func (s *RouteTableServiceImpl) DescribeRouteTables(ctx context.Context, input *
 // inside, one of the VPC's CIDR blocks (the table's local routes). AWS allows
 // only an interface or instance there, which Spinifex does not route to.
 func checkRouteOutsideVPC(record *RouteTableRecord, destCidr string) error {
-	dest, parseErr := netip.ParsePrefix(destCidr)
-	if parseErr != nil {
-		return nil //nolint:nilerr // an unparseable destination is not a VPC-range conflict
+	dest, err := validDestination(destCidr)
+	if err != nil {
+		return err
 	}
 	for _, r := range record.Routes {
 		if r.GatewayId != "local" {
@@ -723,6 +726,17 @@ func checkRouteOutsideVPC(record *RouteTableRecord, destCidr string) error {
 		}
 	}
 	return nil
+}
+
+// validDestination parses a route destination, which must be an IPv4 CIDR. A
+// stored one that does not parse matches nothing in the network loader.
+func validDestination(destCidr string) (netip.Prefix, error) {
+	dest, err := netip.ParsePrefix(destCidr)
+	if err != nil || !dest.Addr().Is4() {
+		return netip.Prefix{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"Value (%s) for parameter destinationCidrBlock is invalid. This is not a valid CIDR block.", destCidr)
+	}
+	return dest, nil
 }
 
 func rtbNotFoundError(id string) error {
@@ -786,11 +800,9 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 			Origin:               "CreateRoute",
 		}
 
-		// Publish vpc.add-igw-route events for each subnet associated with this
-		// route table so the network subscriber installs per-subnet egress policies.
-		publish = func(rec *RouteTableRecord) {
-			s.publishIGWRouteEvents(ctx, accountID, networkv1.IGWRouteAddSubject, rec, igwRecord.VpcId, igwID, destCidr)
-		}
+		// Reconcile installs each subnet's reroute and lifts its drop gate from
+		// the stored table, so the request does no per-subnet work.
+		publish = func(*RouteTableRecord) {}
 
 	case input.NatGatewayId != nil && *input.NatGatewayId != "":
 		natgwID := *input.NatGatewayId
@@ -878,7 +890,7 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 
 	// Re-evaluate per-subnet gate decision now that the new route is in KV.
 	// publishSubnetEgressGateDecisionForRT skips when natsConn is nil.
-	if destCidr == "0.0.0.0/0" {
+	if destCidr == "0.0.0.0/0" && !strings.HasPrefix(route.GatewayId, "igw-") {
 		s.publishSubnetEgressGateDecisionForRT(ctx, accountID, record, destCidr)
 	}
 
@@ -1002,6 +1014,9 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		}
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+	if _, err := validDestination(destCidr); err != nil {
+		return nil, err
 	}
 
 	err = s.mutateRouteTableCAS(ctx, accountID, rtbID, func(rec *RouteTableRecord) (bool, error) {

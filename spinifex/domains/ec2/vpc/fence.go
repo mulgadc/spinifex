@@ -61,6 +61,51 @@ func (p *Parents) TouchSubnet(ctx context.Context, accountID, subnetID string, r
 	return touchAt(ctx, p.subnetKV, kvstore.AccountKey(accountID, subnetID), rev)
 }
 
+// ErrInvalidParentKey means a parent read named an ID that is not one literal
+// KV key, so no read was made.
+var ErrInvalidParentKey = errors.New("vpc: parent key is not a literal key")
+
+// LeaderParents reads VPC and subnet records at the stream leader, for a caller
+// that must not act on a lagging replica's older view. It never writes, and
+// it never creates a bucket on recovery.
+type LeaderParents struct {
+	vpcs    *kvstore.Store[VPCRecord]
+	subnets *kvstore.Store[SubnetRecord]
+}
+
+// Leader returns the leader reader over p's already-open buckets. js answers
+// the leader reads.
+func (p *Parents) Leader(js jetstream.JetStream) *LeaderParents {
+	return &LeaderParents{
+		vpcs:    kvstore.Over[VPCRecord](js, p.vpcKV, kvstore.Config{Name: p.vpcKV.Bucket(), History: 10, AttachOnly: true}),
+		subnets: kvstore.Over[SubnetRecord](js, p.subnetKV, kvstore.Config{Name: p.subnetKV.Bucket(), History: 10, AttachOnly: true}),
+	}
+}
+
+// VPC reads accountID's VPC and its revision at the leader; nil when absent.
+func (p *LeaderParents) VPC(ctx context.Context, accountID, vpcID string) (*VPCRecord, uint64, error) {
+	return leaderParent(ctx, p.vpcs, kvstore.AccountKey(accountID, vpcID))
+}
+
+// Subnet reads accountID's subnet and its revision at the leader; nil when absent.
+func (p *LeaderParents) Subnet(ctx context.Context, accountID, subnetID string) (*SubnetRecord, uint64, error) {
+	return leaderParent(ctx, p.subnets, kvstore.AccountKey(accountID, subnetID))
+}
+
+func leaderParent[T any](ctx context.Context, s *kvstore.Store[T], key string) (*T, uint64, error) {
+	if !validLiteralKVKey(key) {
+		return nil, 0, fmt.Errorf("%w: %q", ErrInvalidParentKey, key)
+	}
+	v, rev, err := s.LeaderGet(ctx, key)
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("leader read %s: %w", key, err)
+	}
+	return v, rev, nil
+}
+
 func readParent[T any](ctx context.Context, kv jetstream.KeyValue, key string) (*T, uint64, error) {
 	entry, err := kv.Get(ctx, key)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -56,6 +57,13 @@ const (
 	// fingerprint of a genuinely network-blackholed agent — failures escalate
 	// to ERROR so the serial-console telemetry still surfaces them.
 	registrationGrace = 60 * time.Second
+
+	// engineRestartBase and engineRestartMax bound the delay between attempts
+	// to start an exited data-plane engine. engineStableAfter is how long it
+	// must stay up after a restart before the delay goes back to zero.
+	engineRestartBase = pollInterval
+	engineRestartMax  = 60 * time.Second
+	engineStableAfter = 2 * time.Minute
 )
 
 // Data-plane engine names (duplicated from domains/elbv2 to avoid an import cycle).
@@ -89,12 +97,23 @@ type Agent struct {
 	firstHeartbeatOK bool
 
 	// For testing: override the reload functions (HAProxy / nginx).
-	reloadFn      func(configPath, pidPath string) error
-	reloadNginxFn func(configPath, pidPath string) error
+	reloadFn      reloadFunc
+	reloadNginxFn reloadFunc
 	// For testing: override the stats query function.
 	statsFn func(socketPath string) ([]ServerStatus, error)
 	// For testing: override the active health prober (nginx/NLB).
 	probeFn func(targets []HealthTarget) []ServerStatus
+
+	// Engine supervision, touched only from the poll goroutine. nowFn and
+	// engineAliveFn are overridable in tests.
+	nowFn           func() time.Time
+	engineAliveFn   func(pidPath string) bool
+	appliedConfig   string // config text of the last successful apply
+	engineDown      bool
+	restartAttempts int
+	restartDelay    time.Duration
+	nextRestart     time.Time
+	lastRestart     time.Time
 
 	// Data-path probe: netcfg and sysfs locations, the ARP exchange, the
 	// instance ID lookup and per-NIC miss counters (overridable in tests).
@@ -163,6 +182,8 @@ func New(lbID, gatewayURL, accessKey, secretKey, region string) (*Agent, error) 
 		reloadNginxFn: reloadNginx,
 		statsFn:       queryHAProxyStats,
 		probeFn:       probeHealthTargets,
+		nowFn:         time.Now,
+		engineAliveFn: func(pidPath string) bool { return readPID(pidPath) > 0 },
 		netcfgPath:    netcfgPath,
 		sysNetDir:     sysClassNet,
 		probeWait:     probeWait,
@@ -212,6 +233,11 @@ func (a *Agent) tick() {
 		return
 	default:
 	}
+
+	// Supervision runs after the heartbeat and any config apply on every path,
+	// so a gateway outage never stops the engine from being restarted.
+	// Before probes and the gateway call, so neither delays a due restart.
+	a.superviseEngine()
 
 	// nginx (NLB) has no per-server stats socket — the agent actively probes
 	// the delivered health targets instead of reading HAProxy stats.
@@ -265,12 +291,88 @@ func (a *Agent) tick() {
 	slog.Debug("Heartbeat OK", "status", resp.Status, "configHash", resp.ConfigHash)
 
 	if resp.ConfigHash != "" && resp.ConfigHash != a.localConfigHash {
+		// A down engine is restarted from the last applied config first; a new
+		// config is applied only to a running engine.
+		if a.engineExited() {
+			slog.Info("Config update waits for the engine to run", "remote", resp.ConfigHash)
+			return
+		}
 		slog.Info("Config hash changed", "remote", resp.ConfigHash, "local", a.localConfigHash)
 		if err := a.fetchAndApplyConfig(); err != nil {
 			slog.Error("Config update failed", "err", err)
 			return
 		}
 	}
+}
+
+// superviseEngine starts the data-plane engine again when its process has
+// exited, for example after the guest kernel killed it for memory. Attempts
+// never stop; the delay between them doubles from engineRestartBase to
+// engineRestartMax and resets once the engine stays up for engineStableAfter.
+func (a *Agent) superviseEngine() {
+	if a.engine == "" {
+		return
+	}
+	select {
+	case <-a.stopCh:
+		return
+	default:
+	}
+	configPath, pidPath, _, start := a.enginePaths(a.engine)
+	now := a.nowFn()
+	if a.engineAliveFn(pidPath) {
+		if a.engineDown {
+			slog.Warn("Data-plane engine running again", "engine", a.engine, "attempts", a.restartAttempts)
+			a.engineDown = false
+		}
+		if a.restartAttempts > 0 && now.Sub(a.lastRestart) >= engineStableAfter {
+			a.restartDelay = 0
+			a.restartAttempts = 0
+			a.nextRestart = time.Time{}
+		}
+		return
+	}
+	a.engineExited()
+	if now.Before(a.nextRestart) {
+		return
+	}
+
+	a.noteRestartAttempt(now)
+	slog.Warn("Restarting data-plane engine", "engine", a.engine, "attempt", a.restartAttempts)
+	if err := start(configPath, pidPath, true); err != nil {
+		slog.Error("Data-plane engine restart failed", "engine", a.engine, "attempt", a.restartAttempts, "err", err)
+		return
+	}
+	if a.engineAliveFn(pidPath) {
+		a.engineDown = false
+		slog.Warn("Data-plane engine restarted", "engine", a.engine, "attempt", a.restartAttempts)
+	}
+}
+
+// engineExited reports whether an engine was started and is not alive now, and
+// marks it down, logging that once.
+func (a *Agent) engineExited() bool {
+	if a.engine == "" {
+		return false
+	}
+	if a.engineDown {
+		return true
+	}
+	_, pidPath, _, _ := a.enginePaths(a.engine)
+	if a.engineAliveFn(pidPath) {
+		return false
+	}
+	a.engineDown = true
+	slog.Error("Data-plane engine is not running", "engine", a.engine, "pidPath", pidPath)
+	return true
+}
+
+// noteRestartAttempt counts one start attempt and schedules the next one.
+func (a *Agent) noteRestartAttempt(now time.Time) {
+	a.restartAttempts++
+	a.lastRestart = now
+	a.nextRestart = now.Add(a.restartDelay)
+	a.restartDelay = min(max(2*a.restartDelay, engineRestartBase), engineRestartMax)
 }
 
 // heartbeatResponse is the parsed XML response from LBAgentHeartbeat.
@@ -297,9 +399,15 @@ type configResponse struct {
 	HealthTargets []HealthTarget `xml:"GetLBConfigResult>HealthTargets>member"`
 }
 
+// reloadFunc applies configPath to the engine. With mayStart false it only
+// reloads a running engine and returns errEngineNotRunning instead of starting one.
+type reloadFunc func(configPath, pidPath string, mayStart bool) error
+
+var errEngineNotRunning = errors.New("engine is not running")
+
 // enginePaths returns the data-plane file paths and reload function for the
 // given engine, defaulting to HAProxy when the gateway omits Engine.
-func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string, reload func(string, string) error) {
+func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string, reload reloadFunc) {
 	if engine == EngineNginx {
 		return NginxConfigPath, NginxPIDPath, NginxCertDir, a.reloadNginxFn
 	}
@@ -360,18 +468,41 @@ func (a *Agent) fetchAndApplyConfig() error {
 	}
 	configPath, pidPath, certDir, reload := a.enginePaths(engine)
 
+	// After the first apply, a reload goes only to a running engine: one that
+	// exited while this config was fetched restarts from the last applied first.
+	if engine == a.engine && a.appliedConfig != "" && a.engineExited() {
+		return fmt.Errorf("%s is not running; it restarts from the last applied config first", engine)
+	}
+
 	// Cert files must land before the config that references them (via
 	// `ssl crt` / `ssl_certificate`), otherwise the engine fails to
 	// start/reload on a missing path.
+	prevCerts, err := snapshotCertFiles(certDir, resp.CertFiles)
+	if err != nil {
+		return fmt.Errorf("read current cert files: %w", err)
+	}
 	if err := a.writeCertFiles(certDir, resp.CertFiles); err != nil {
+		restoreCertFiles(prevCerts)
 		return fmt.Errorf("write cert files: %w", err)
 	}
 
 	if err := WriteConfig(configPath, resp.ConfigText); err != nil {
+		restoreCertFiles(prevCerts)
 		return fmt.Errorf("write config: %w", err)
 	}
 
-	if err := reload(configPath, pidPath); err != nil {
+	// Only the first apply of an engine may start it; an update reloads, so an
+	// engine that died meanwhile is restarted from the last applied config.
+	mayStart := engine != a.engine || a.appliedConfig == ""
+	if err := reload(configPath, pidPath, mayStart); err != nil {
+		// Put back the config the engine last accepted, so a later restart of
+		// this engine does not start from the one it just refused.
+		if engine == a.engine && a.appliedConfig != "" {
+			restoreCertFiles(prevCerts)
+			if werr := WriteConfig(configPath, a.appliedConfig); werr != nil {
+				slog.Error("Failed to restore the last applied config", "engine", engine, "err", werr)
+			}
+		}
 		return fmt.Errorf("reload %s: %w", engine, err)
 	}
 
@@ -386,6 +517,7 @@ func (a *Agent) fetchAndApplyConfig() error {
 	}
 
 	a.engine = engine
+	a.appliedConfig = resp.ConfigText
 	a.healthTargets = resp.HealthTargets
 	a.localConfigHash = resp.ConfigHash
 	slog.Info("Config applied", "engine", engine, "hash", resp.ConfigHash, "healthTargets", len(resp.HealthTargets))
@@ -481,6 +613,48 @@ func (a *Agent) writeCertFiles(certDir string, certs []certFile) error {
 	return nil
 }
 
+// snapshotCertFiles records the current content of each delivered cert path
+// under certDir, nil for a path that does not exist yet. Any other read error
+// fails, so a rollback never removes a certificate it could not read.
+func snapshotCertFiles(certDir string, certs []certFile) (map[string][]byte, error) {
+	prev := make(map[string][]byte, len(certs))
+	for _, c := range certs {
+		clean := filepath.Clean(c.Path)
+		if clean != filepath.Join(certDir, filepath.Base(clean)) {
+			continue // writeCertFiles refuses it before writing anything
+		}
+		b, err := os.ReadFile(clean)
+		if errors.Is(err, fs.ErrNotExist) {
+			prev[clean] = nil
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		prev[clean] = b
+	}
+	return prev, nil
+}
+
+// restoreCertFiles puts back what snapshotCertFiles recorded, so the config the
+// engine last accepted keeps the certificates it was applied with.
+func restoreCertFiles(prev map[string][]byte) {
+	for path, b := range prev {
+		var err error
+		if b == nil {
+			err = os.Remove(path)
+			if os.IsNotExist(err) {
+				err = nil
+			}
+		} else {
+			err = os.WriteFile(path, b, 0o600)
+		}
+		if err != nil {
+			slog.Error("Failed to restore TLS cert", "path", path, "err", err)
+		}
+	}
+}
+
 // pruneCertFiles removes .pem files under certDir that are not in the delivered
 // set. An LB VM hosts exactly one load balancer, so every PEM there belongs to
 // this agent and anything undelivered is stale. Scoped to .pem so it cannot
@@ -534,12 +708,14 @@ func WriteConfig(path, content string) error {
 // reloadHAProxy starts or reloads the HAProxy process.
 // If HAProxy is running (PID file exists and process alive), it does a
 // graceful reload with -sf. Otherwise it starts a fresh instance.
-func reloadHAProxy(configPath, pidPath string) error {
+func reloadHAProxy(configPath, pidPath string, mayStart bool) error {
+	oldPID := readPID(pidPath)
+	if oldPID == 0 && !mayStart {
+		return errEngineNotRunning
+	}
 	// Ensure the stats socket directory exists (the config may reference
 	// /tmp/spinifex-haproxy/ which doesn't exist on fresh Alpine VMs).
 	_ = os.MkdirAll("/tmp/spinifex-haproxy", 0o750)
-
-	oldPID := readPID(pidPath)
 
 	var cmd *exec.Cmd
 	if oldPID > 0 {
@@ -558,7 +734,11 @@ func reloadHAProxy(configPath, pidPath string) error {
 
 // reloadNginx validates then starts or reloads nginx for the NLB data plane.
 // `nginx -t` fails closed before any reload (a bad config never replaces a good one).
-func reloadNginx(configPath, pidPath string) error {
+func reloadNginx(configPath, pidPath string, mayStart bool) error {
+	running := readPID(pidPath) > 0
+	if !running && !mayStart {
+		return errEngineNotRunning
+	}
 	// Pre-create runtime dirs; stripped Alpine microvms may not have them.
 	for _, dir := range []string{filepath.Dir(pidPath), "/var/lib/nginx", "/var/lib/nginx/tmp", "/var/log/nginx"} {
 		_ = os.MkdirAll(dir, 0o750)
@@ -570,7 +750,7 @@ func reloadNginx(configPath, pidPath string) error {
 	}
 
 	var cmd *exec.Cmd
-	if readPID(pidPath) > 0 {
+	if running {
 		cmd = exec.Command("nginx", "-s", "reload", "-c", configPath)
 	} else {
 		cmd = exec.Command("nginx", "-c", configPath)

@@ -202,6 +202,38 @@ func TestDescribeTargetGroups_PageSize(t *testing.T) {
 	}
 }
 
+// A marker resumes at a target group's name, so deleting a group already shown
+// skips nothing, and a marker the service did not issue is refused.
+func TestDescribeTargetGroups_MarkerResumesByKey(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	ctx := context.Background()
+
+	arns := map[string]string{}
+	for _, name := range []string{"key-a", "key-b", "key-c"} {
+		out, err := svc.CreateTargetGroup(ctx, &elbv2.CreateTargetGroupInput{Name: aws.String(name)}, testAccountID)
+		require.NoError(t, err)
+		arns[name] = *out.TargetGroups[0].TargetGroupArn
+	}
+
+	first, err := svc.DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{PageSize: aws.Int64(1)}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, first.TargetGroups, 1)
+	assert.Equal(t, "key-a", *first.TargetGroups[0].TargetGroupName)
+	require.NotNil(t, first.NextMarker)
+
+	_, err = svc.DeleteTargetGroup(ctx, &elbv2.DeleteTargetGroupInput{TargetGroupArn: aws.String(arns["key-a"])}, testAccountID)
+	require.NoError(t, err)
+
+	second, err := svc.DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{PageSize: aws.Int64(1), Marker: first.NextMarker}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, second.TargetGroups, 1)
+	assert.Equal(t, "key-b", *second.TargetGroups[0].TargetGroupName)
+
+	_, err = svc.DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{Marker: aws.String("999999")}, testAccountID)
+	assertELBv2Error(t, err, awserrors.ErrorValidationError, "Invalid Marker Id: 999999")
+}
+
 func assertELBv2Error(t *testing.T, err error, code, msg string) {
 	t.Helper()
 	gotCode, gotMsg, ok := awserrors.ResolveErrorDetail(err)

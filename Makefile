@@ -176,7 +176,7 @@ import-rds-mariadb-image: ## Build + register the rds-mariadb AMI (requires a ru
 
 MICROVM_OUT_DIR := build/microvm
 MICROVM_ARTIFACTS := $(MICROVM_OUT_DIR)/vmlinuz $(MICROVM_OUT_DIR)/initramfs.cpio.gz
-MICROVM_INPUTS := scripts/build-microvm-image.sh $(MICROVM_OUT_DIR)/init.sh $(MICROVM_OUT_DIR)/inittab bin/lb-agent
+MICROVM_INPUTS := scripts/build-microvm-image.sh scripts/lib/microvm-image.sh $(MICROVM_OUT_DIR)/init.sh $(MICROVM_OUT_DIR)/inittab bin/lb-agent
 
 # Grouped target — script writes both files in one run.
 $(MICROVM_ARTIFACTS) &: $(MICROVM_INPUTS)
@@ -302,7 +302,7 @@ NODE_SCRIPTS := scripts/setup.sh scripts/setup-ovn.sh scripts/install-node.sh sc
 # suite rather than the first, and -Otarget keeps each suite's output together.
 SHELL_SUITES := $(addprefix shell-suite/,$(sort $(shell find build/scripts -name '*_test.sh'; \
 	find scripts -maxdepth 1 -name '*_test.sh'; find scripts/lib scripts/appliance -name '*_test.sh'; \
-	find scripts/terraform/latitude-spx scripts/terraform/oci-spx .github/scripts -maxdepth 1 -name '*_test.sh')))
+	find scripts/terraform/latitude-spx scripts/terraform/oci-spx scripts/terraform/vultr-spx .github/scripts -maxdepth 1 -name '*_test.sh')))
 .PHONY: $(SHELL_SUITES)
 $(SHELL_SUITES): shell-suite/%:
 	@t=$*; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; $(_RUNSH)

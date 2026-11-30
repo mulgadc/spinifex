@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/tagmirror"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsfilters "github.com/mulgadc/spinifex/spinifex/foundation/aws/filters"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	awstags "github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/migrate"
@@ -213,6 +215,17 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
+	// A malformed override, an empty one included, is refused from the request
+	// alone, before any lookup.
+	var overrideIP string
+	if input.PrivateIpAddress != nil {
+		addr, err := netip.ParseAddr(*input.PrivateIpAddress)
+		if err != nil || !addr.Is4() {
+			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Invalid value '%s' for PrivateIpAddress", *input.PrivateIpAddress)
+		}
+		overrideIP = addr.String()
+	}
+
 	allocID := *input.AllocationId
 	key := kvstore.AccountKey(accountID, allocID)
 
@@ -256,9 +269,11 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
-	// Allow override of private IP if specified.
-	if input.PrivateIpAddress != nil && *input.PrivateIpAddress != "" {
-		privateIP = *input.PrivateIpAddress
+	// An ENI holds one private address; an override naming any other would
+	// publish a NAT rule for an address no guest answers on.
+	if overrideIP != "" && overrideIP != privateIP {
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"The private IP address %s is not assigned to network interface %s", overrideIP, eniID)
 	}
 
 	associationID := awsidentifiers.GenerateResourceID("eipassoc")
@@ -711,14 +726,23 @@ func addressMatchesFilters(record *EIPRecord, filters map[string][]string) bool 
 // DescribeAddressesAttribute returns per-EIP attributes. PtrRecord is always nil
 // (no reverse-DNS support). Returns an empty list, not an error, for missing IDs.
 func (s *EIPServiceImpl) DescribeAddressesAttribute(ctx context.Context, input *ec2.DescribeAddressesAttributeInput, accountID string) (*ec2.DescribeAddressesAttributeOutput, error) {
+	// The gateway checks the MaxResults range; Parse here checks only the token.
+	pageReq, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	if err != nil {
+		return nil, err
+	}
+	pageReq.Limit = int(aws.Int64Value(input.MaxResults))
+
 	var addresses []*ec2.AddressAttribute
 
 	if len(input.AllocationIds) > 0 {
-		// Direct lookups by requested IDs.
+		// Direct lookups by requested IDs; a repeated ID would stall the page token.
+		seen := map[string]bool{}
 		for _, id := range input.AllocationIds {
-			if id == nil {
+			if id == nil || seen[*id] {
 				continue
 			}
+			seen[*id] = true
 			key := kvstore.AccountKey(accountID, *id)
 			entry, err := s.eipKV.Get(ctx, key)
 			if err != nil {
@@ -765,10 +789,13 @@ func (s *EIPServiceImpl) DescribeAddressesAttribute(ctx context.Context, input *
 		}
 	}
 
+	addresses, nextToken := paging.EC2Page(addresses, func(a *ec2.AddressAttribute) string { return *a.AllocationId }, pageReq)
+
 	slog.InfoContext(ctx, "DescribeAddressesAttribute completed", "count", len(addresses), "accountID", accountID)
 
 	return &ec2.DescribeAddressesAttributeOutput{
 		Addresses: addresses,
+		NextToken: nextToken,
 	}, nil
 }
 

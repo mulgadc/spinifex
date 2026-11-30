@@ -44,7 +44,7 @@ func TestScenario_LoadIntentFromKV_Live(t *testing.T) {
 		VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", VNI: 100,
 	})
 	seedKV(t, js, vpc.KVBucketSubnets, "subnet-a", vpc.SubnetRecord{
-		SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24",
+		SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a",
 	})
 	seedKV(t, js, vpc.KVBucketSecurityGroups, "sg-a", vpc.SecurityGroupRecord{
 		GroupId: "sg-a", VpcId: "vpc-a",

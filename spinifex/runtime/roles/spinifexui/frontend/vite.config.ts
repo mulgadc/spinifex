@@ -80,6 +80,9 @@ export default defineConfig(({ mode }) => ({
   test: {
     globals: true,
     environment: "happy-dom",
+    environmentOptions: {
+      happyDOM: { settings: { handleDisabledFileLoadingAsSuccess: true } },
+    },
     setupFiles: "./src/test/setup.ts",
     clearMocks: true,
     pool: "threads",

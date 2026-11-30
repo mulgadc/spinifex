@@ -32,7 +32,7 @@ func GetGroup(accountID string, input *iam.GetGroupInput, svc iamdomain.IAMServi
 	if err != nil {
 		return nil, err
 	}
-	out.Users, out.Marker = paginate(p, out.Users, userKey)
+	out.Users, out.Marker = pageByKey(p, out.Users, userKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -51,7 +51,7 @@ func ListGroups(accountID string, input *iam.ListGroupsInput, svc iamdomain.IAMS
 	if err != nil {
 		return nil, err
 	}
-	out.Groups, out.Marker = paginate(p, out.Groups, groupKey)
+	out.Groups, out.Marker = pageByKey(p, out.Groups, groupKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -105,7 +105,7 @@ func ListGroupsForUser(accountID string, input *iam.ListGroupsForUserInput, svc 
 	if err != nil {
 		return nil, err
 	}
-	out.Groups, out.Marker = paginate(p, out.Groups, groupKey)
+	out.Groups, out.Marker = pageByKey(p, out.Groups, groupKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -154,7 +154,7 @@ func ListAttachedGroupPolicies(accountID string, input *iam.ListAttachedGroupPol
 	if err != nil {
 		return nil, err
 	}
-	out.AttachedPolicies, out.Marker = paginate(p, out.AttachedPolicies, attachedPolicyKey)
+	out.AttachedPolicies, out.Marker = pageByKey(p, out.AttachedPolicies, attachedPolicyKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -220,7 +220,7 @@ func ListGroupPolicies(accountID string, input *iam.ListGroupPoliciesInput, svc 
 	if err != nil {
 		return nil, err
 	}
-	out.PolicyNames, out.Marker = paginate(p, out.PolicyNames, aws.StringValue)
+	out.PolicyNames, out.Marker = pageByKey(p, out.PolicyNames, aws.StringValue)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

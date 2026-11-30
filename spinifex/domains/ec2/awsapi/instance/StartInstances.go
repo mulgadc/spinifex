@@ -164,23 +164,9 @@ func startStoppedInstance(ctx context.Context, natsConn *nats.Conn, instanceID, 
 // which names the node holding the volume, and wrapping ErrVolumeHeldElsewhere
 // when the reply's header says that is why the start was refused.
 func startRefusalError(responseError ec2.ResponseError, header nats.Header) error {
-	err := startRefusalCodeError(responseError)
+	err := awserrors.ResponseErrorToError(responseError)
 	if header.Get(natsmsg.VolumeHeldElsewhereHeader) == "true" {
 		return fmt.Errorf("%w: %w", ec2v1.ErrVolumeHeldElsewhere, err)
 	}
 	return err
-}
-
-func startRefusalCodeError(responseError ec2.ResponseError) error {
-	var code, message string
-	if responseError.Code != nil {
-		code = *responseError.Code
-	}
-	if responseError.Message != nil {
-		message = *responseError.Message
-	}
-	if message == "" || message == code {
-		return errors.New(code)
-	}
-	return awserrors.Errorf(code, "%s", message)
 }

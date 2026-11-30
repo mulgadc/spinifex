@@ -10,12 +10,13 @@ import (
 	ec2tgw "github.com/mulgadc/spinifex/spinifex/domains/ec2/tgw"
 )
 
-// With neither bucket there is nothing to realise, and no error.
-func TestLoadTransitGateways_NoBucket(t *testing.T) {
+// vpcd creates both buckets at start, so a missing one is lost state. Read as
+// empty, it would let network remove every live router and link.
+func TestLoadTransitGateways_NoBucketIsAnError(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	gws, atts, err := LoadTransitGateways(context.Background(), js)
-	if err != nil || len(gws) != 0 || len(atts) != 0 {
-		t.Fatalf("LoadTransitGateways = %+v, %+v, %v; want empty, nil", gws, atts, err)
+	if err == nil {
+		t.Fatalf("LoadTransitGateways = %+v, %+v, nil; want an error for the missing buckets", gws, atts)
 	}
 }
 
@@ -62,5 +63,30 @@ func TestLoadTransitGateways_MapsRecords(t *testing.T) {
 	}
 	if !byAtt["tgw-attach-2"].CleanupPending || byAtt["tgw-attach-2"].VPCAddr.IsValid() {
 		t.Errorf("failed attachment = %+v, want cleanup pending and no link", byAtt["tgw-attach-2"])
+	}
+}
+
+// A gateway or attachment record that names another resource than its key has
+// lost its identity; read as it is, the key's resource would look gone.
+func TestLoadTransitGateways_ARecordNamingAnotherResourceIsAnError(t *testing.T) {
+	cases := map[string]struct{ gw, att []byte }{
+		"gateway id": {
+			gw:  mustJSON(t, ec2tgw.TransitGatewayRecord{ID: "tgw-9", AccountID: "111", State: ec2tgw.StateAvailable}),
+			att: mustJSON(t, ec2tgw.AttachmentRecord{ID: "tgw-attach-1", AccountID: "111", TransitGatewayID: "tgw-1", VpcID: "vpc-a"}),
+		},
+		"attachment account": {
+			gw:  mustJSON(t, ec2tgw.TransitGatewayRecord{ID: "tgw-1", AccountID: "111", State: ec2tgw.StateAvailable}),
+			att: mustJSON(t, ec2tgw.AttachmentRecord{ID: "tgw-attach-1", AccountID: "222", TransitGatewayID: "tgw-1", VpcID: "vpc-a"}),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, _, js := testutil.StartTestJetStream(t)
+			testutil.SeedKV(t, js, TransitGatewayBucket, map[string][]byte{"111.tgw-1": tc.gw})
+			testutil.SeedKV(t, js, TransitGatewayAttachmentBucket, map[string][]byte{"111.tgw-attach-1": tc.att})
+			if _, _, err := LoadTransitGateways(context.Background(), js); err == nil {
+				t.Fatalf("LoadTransitGateways read a record naming another resource than its key")
+			}
+		})
 	}
 }

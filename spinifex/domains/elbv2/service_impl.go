@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +32,7 @@ import (
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
@@ -143,6 +143,9 @@ type ELBv2ServiceImpl struct {
 	// at shutdown to avoid blocking Close on a multi-minute boot. Exposed via
 	// WaitLaunches so tests can join the background launch deterministically.
 	launchWG sync.WaitGroup
+
+	// ovn selects the OVN create path; nil keeps the appliance path.
+	ovn *ovnFixture
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -1144,34 +1147,40 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
 
-	// First heartbeat: transition provisioning → active
-	stateChanged := false
-	if lb.State == StateProvisioning {
-		lb.State = StateActive
-		lb.StateReason = ""
-		stateChanged = true
-		slog.InfoContext(ctx, "LB transitioned to active via heartbeat", "lbId", lbID)
-	}
-
 	now := time.Now().UTC()
 	heartbeatStale := now.Sub(lb.LastHeartbeat) >= heartbeatPersistInterval
 	lb.LastHeartbeat = now
 
 	// Both writes touch only the fields this heartbeat owns, under CAS, so a
 	// concurrent config re-render of the same LB is never rolled back.
+	activationLost := false
 	switch {
-	case stateChanged:
-		if _, err := s.store.UpdateLoadBalancer(ctx, lbID, func(rec *LoadBalancerRecord) (bool, error) {
-			if rec.State == StateProvisioning {
+	case lb.State == StateProvisioning:
+		// First heartbeat: transition provisioning → active.
+		activated := false
+		committed, err := s.store.UpdateLoadBalancer(ctx, lbID, func(rec *LoadBalancerRecord) (bool, error) {
+			activated = rec.State == StateProvisioning
+			if activated {
 				rec.State = StateActive
 				rec.StateReason = ""
 				rec.ActiveSince = now
 			}
 			rec.LastHeartbeat = now
 			return true, nil
-		}); err != nil {
+		})
+		if err != nil {
 			slog.ErrorContext(ctx, "LBAgentHeartbeat: failed to persist activation", "lbId", lbID, "err", err)
 			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		lb = committed
+		// A concurrent timeout can win the CAS; then report it and apply neither
+		// config nor target health from this heartbeat.
+		if lb.State != StateActive {
+			activationLost = true
+			break
+		}
+		if activated {
+			slog.InfoContext(ctx, "LB transitioned to active via heartbeat", "lbId", lbID)
 		}
 		// Build data-plane config on activation: reactive calls during create
 		// no-op while InstanceID is empty, so we build it now from existing listeners/targets.
@@ -1193,7 +1202,7 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 	s.recordDataPathEvidence(ctx, lb, input)
 
 	// Process health report directly — no JSON round-trip needed.
-	if len(input.Servers) > 0 {
+	if len(input.Servers) > 0 && !activationLost {
 		s.hc.handleHealthReportDirect(ctx, input.toHealthReport())
 	}
 
@@ -1342,6 +1351,9 @@ func isCompatibleProtocol(listenerProto, tgProto string) bool {
 // need the LB's front-end address before proceeding — e.g. EKS, which bakes the
 // IP into the control-plane apiserver cert SAN — must use CreateLoadBalancerSync.
 func (s *ELBv2ServiceImpl) CreateLoadBalancer(ctx context.Context, input *elbv2.CreateLoadBalancerInput, accountID string) (*elbv2.CreateLoadBalancerOutput, error) {
+	if s.ovn != nil {
+		return s.createOVNFixtureLoadBalancer(ctx, input, accountID)
+	}
 	return s.createLoadBalancer(ctx, input, accountID, false, nil)
 }
 
@@ -1830,57 +1842,48 @@ func (s *ELBv2ServiceImpl) markLBFailed(ctx context.Context, lbArn, reason strin
 	}
 }
 
-// reapStuckProvisioningLBs marks failed any LB that has sat in provisioning past
-// lbProvisioningTimeout without a single lb-agent heartbeat. Such an LB launched
-// its VM but the agent never reached the daemon, so it would otherwise wedge in
-// provisioning forever. Synchronous; caller supplies now for testability.
+// reapStuckProvisioningLBs marks failed each appliance LB that has sat in
+// provisioning past lbProvisioningTimeout without an lb-agent heartbeat. It
+// keeps the VM and ENIs for an explicit delete. Caller supplies now for tests.
 func (s *ELBv2ServiceImpl) reapStuckProvisioningLBs(ctx context.Context, now time.Time) {
 	lbs, err := s.store.ListLoadBalancers(ctx)
 	if err != nil {
 		slog.Error("ELBv2 lifecycle reaper: failed to list load balancers", "err", err)
 		return
 	}
+	reason := fmt.Sprintf("lb-agent did not heartbeat within %s of provisioning", lbProvisioningTimeout)
 	for _, lb := range lbs {
-		if lb == nil || lb.State != StateProvisioning {
+		if lb == nil || !provisioningTimedOut(lb, now) {
 			continue
 		}
-		if !lb.LastHeartbeat.IsZero() || lb.CreatedAt.IsZero() {
+		failed := false
+		_, err := s.store.UpdateLoadBalancer(ctx, lb.LoadBalancerID, func(rec *LoadBalancerRecord) (bool, error) {
+			failed = provisioningTimedOut(rec, now)
+			if failed {
+				rec.State = StateFailed
+				rec.StateReason = reason
+			}
+			return failed, nil
+		})
+		switch {
+		case errors.Is(err, ErrLoadBalancerNotFound):
 			continue
-		}
-		if now.Sub(lb.CreatedAt) < lbProvisioningTimeout {
+		case err != nil:
+			slog.Error("ELBv2 lifecycle reaper: failed to mark LB failed", "lbId", lb.LoadBalancerID, "err", err)
 			continue
+		case failed:
+			slog.Warn("ELBv2 lifecycle reaper: LB stuck in provisioning, marked failed",
+				"lbArn", lb.LoadBalancerArn, "lbId", lb.LoadBalancerID,
+				"instanceId", lb.InstanceID, "createdAt", lb.CreatedAt)
 		}
-		reason := fmt.Sprintf("lb-agent did not heartbeat within %s of provisioning", lbProvisioningTimeout)
-		slog.Warn("ELBv2 lifecycle reaper: LB stuck in provisioning, marking failed",
-			"lbArn", lb.LoadBalancerArn, "lbId", lb.LoadBalancerID,
-			"instanceId", lb.InstanceID, "createdAt", lb.CreatedAt)
-		s.markLBFailed(ctx, lb.LoadBalancerArn, reason)
-		s.releaseFailedLBVM(ctx, lb)
 	}
 }
 
-// releaseFailedLBVM stops the failed LB's own managed VM and detaches its ENIs,
-// so a failed LB holds no running capacity. The ENIs stay on the record for
-// DeleteLoadBalancer to remove. A VM that cannot be stopped keeps its ENIs
-// attached, since detaching under a running guest would only hide the leak.
-func (s *ELBv2ServiceImpl) releaseFailedLBVM(ctx context.Context, lb *LoadBalancerRecord) {
-	if lb.InstanceID == "" || s.InstanceLauncher == nil {
-		return
-	}
-	if err := s.InstanceLauncher.TerminateSystemInstance(lb.InstanceID); err != nil {
-		slog.Error("ELBv2 lifecycle reaper: failed to terminate failed LB VM",
-			"lbId", lb.LoadBalancerID, "instanceId", lb.InstanceID, "err", err)
-		return
-	}
-	if s.VPCService == nil {
-		return
-	}
-	for _, eniID := range lb.ENIs {
-		if err := s.VPCService.DetachENI(ctx, lb.AccountID, eniID); err != nil && !awserrors.IsNotFound(err) {
-			slog.Warn("ELBv2 lifecycle reaper: failed to detach failed LB ENI",
-				"lbId", lb.LoadBalancerID, "eniId", eniID, "err", err)
-		}
-	}
+// provisioningTimedOut reports whether an appliance LB has gone past
+// lbProvisioningTimeout in provisioning with no heartbeat.
+func provisioningTimedOut(lb *LoadBalancerRecord, now time.Time) bool {
+	return lb.Realization == "" && lb.State == StateProvisioning && lb.LastHeartbeat.IsZero() &&
+		!lb.CreatedAt.IsZero() && now.Sub(lb.CreatedAt) >= lbProvisioningTimeout
 }
 
 // StartLifecycleReaper runs reapStuckProvisioningLBs on a ticker until the
@@ -1909,6 +1912,11 @@ func (s *ELBv2ServiceImpl) StartLifecycleReaper(ctx context.Context) {
 func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.DeleteLoadBalancerInput, accountID string) (*elbv2.DeleteLoadBalancerOutput, error) {
 	if input.LoadBalancerArn == nil || *input.LoadBalancerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	if s.ovn != nil {
+		if err := s.refuseOVNFixtureDelete(ctx, *input.LoadBalancerArn, accountID); err != nil {
+			return nil, err
+		}
 	}
 
 	lb, err := s.store.GetLoadBalancerByArn(ctx, *input.LoadBalancerArn)
@@ -2048,6 +2056,9 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 	if (input.PageSize != nil || aws.StringValue(input.Marker) != "") && (len(input.Names) > 0 || len(input.LoadBalancerArns) > 0) {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Pagination is not supported when specifying load balancers")
 	}
+	if s.ovn != nil {
+		return s.describeOVNFixtureLoadBalancer(ctx, input, accountID)
+	}
 
 	allLBs, err := s.store.ListLoadBalancers(ctx)
 	if err != nil {
@@ -2110,10 +2121,9 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.LoadBalancer) int {
-		return strings.Compare(aws.StringValue(a.LoadBalancerName), aws.StringValue(b.LoadBalancerName))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(lb *elbv2.LoadBalancer) string {
+		return aws.StringValue(lb.LoadBalancerName)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2305,6 +2315,9 @@ func (s *ELBv2ServiceImpl) createdTGToSDK(r *TargetGroupRecord) *elbv2.TargetGro
 }
 
 func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.ModifyTargetGroupInput, accountID string) (*elbv2.ModifyTargetGroupOutput, error) {
+	if s.ovn != nil {
+		return nil, refuseOVNFixtureGroupChange("ModifyTargetGroup")
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2373,6 +2386,9 @@ func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.M
 }
 
 func (s *ELBv2ServiceImpl) DeleteTargetGroup(ctx context.Context, input *elbv2.DeleteTargetGroupInput, accountID string) (*elbv2.DeleteTargetGroupOutput, error) {
+	if s.ovn != nil {
+		return nil, refuseOVNFixtureGroupChange("DeleteTargetGroup")
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2512,10 +2528,9 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 		}
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.TargetGroup) int {
-		return strings.Compare(aws.StringValue(a.TargetGroupName), aws.StringValue(b.TargetGroupName))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(tg *elbv2.TargetGroup) string {
+		return aws.StringValue(tg.TargetGroupName) + " " + aws.StringValue(tg.TargetGroupArn)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2526,19 +2541,10 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 	}, nil
 }
 
-// pageResults slices one page out of a stably ordered result. The marker is
-// an opaque offset and AWS allows a PageSize of 1 to 400; without one the
-// whole result is returned so internal callers that never page see everything.
-func pageResults[T any](items []T, marker *string, pageSize *int64) ([]T, *string, error) {
-	start := 0
-	if aws.StringValue(marker) != "" {
-		n, err := strconv.Atoi(*marker)
-		if err != nil || n < 0 {
-			return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker Id: %s", *marker)
-		}
-		start = min(n, len(items))
-	}
-	size := len(items)
+// PageResults returns the page of items that marker and pageSize select, in
+// key order. AWS allows a PageSize of 1 to 400; without one the whole result is
+// returned. A marker resumes at a key, so a deletion between pages skips nothing.
+func PageResults[T any](items []T, key func(T) string, marker *string, pageSize *int64) ([]T, *string, error) {
 	if pageSize != nil {
 		switch {
 		case *pageSize < 1:
@@ -2546,13 +2552,16 @@ func pageResults[T any](items []T, marker *string, pageSize *int64) ([]T, *strin
 		case *pageSize > 400:
 			return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "1 validation error detected: Value '%d' at 'pageSize' failed to satisfy constraint: Member must have value less than or equal to 400", *pageSize)
 		}
-		size = int(*pageSize)
 	}
-	end := start + size
-	if end >= len(items) {
-		return items[start:], nil, nil
+	from, err := paging.DecodeToken(aws.StringValue(marker))
+	if err != nil {
+		return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker Id: %s", aws.StringValue(marker))
 	}
-	return items[start:end], aws.String(strconv.Itoa(end)), nil
+	page, next := paging.Page(items, key, paging.Request{Limit: int(aws.Int64Value(pageSize)), From: from})
+	if next == "" {
+		return page, nil, nil
+	}
+	return page, aws.String(next), nil
 }
 
 // --- Target registration ---
@@ -2590,6 +2599,9 @@ func (s *ELBv2ServiceImpl) updateTargetGroupCAS(ctx context.Context, arn, accoun
 }
 
 func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.RegisterTargetsInput, accountID string) (*elbv2.RegisterTargetsOutput, error) {
+	if s.ovn != nil {
+		return s.registerOVNFixtureTargets(ctx, input, accountID)
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2679,6 +2691,9 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 }
 
 func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.DeregisterTargetsInput, accountID string) (*elbv2.DeregisterTargetsOutput, error) {
+	if s.ovn != nil {
+		return s.deregisterOVNFixtureTargets(ctx, input, accountID)
+	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2986,6 +3001,9 @@ func buildListenerCertificates(protocol string, in []*elbv2.Certificate, sslPoli
 }
 
 func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.CreateListenerInput, accountID string) (*elbv2.CreateListenerOutput, error) {
+	if s.ovn != nil {
+		return s.createOVNFixtureListener(ctx, input, accountID)
+	}
 	if input.LoadBalancerArn == nil || *input.LoadBalancerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -3192,6 +3210,11 @@ func (s *ELBv2ServiceImpl) deleteListenerCascade(ctx context.Context, listener *
 func (s *ELBv2ServiceImpl) DeleteListener(ctx context.Context, input *elbv2.DeleteListenerInput, accountID string) (*elbv2.DeleteListenerOutput, error) {
 	if input.ListenerArn == nil || *input.ListenerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	if s.ovn != nil {
+		if err := s.refuseOVNFixtureListenerDelete(ctx, *input.ListenerArn, accountID); err != nil {
+			return nil, err
+		}
 	}
 
 	listener, err := s.store.GetListenerByArn(ctx, *input.ListenerArn)
@@ -3440,10 +3463,9 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2ListenerNotFound, "One or more listeners not found")
 	}
 
-	slices.SortFunc(result, func(a, b *elbv2.Listener) int {
-		return strings.Compare(aws.StringValue(a.ListenerArn), aws.StringValue(b.ListenerArn))
-	})
-	page, nextMarker, err := pageResults(result, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults(result, func(l *elbv2.Listener) string {
+		return aws.StringValue(l.ListenerArn)
+	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}

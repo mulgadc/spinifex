@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -113,7 +115,7 @@ func init() {
 
 // gpuNodeStatus queries NATS and returns the NodeStatusResponse for the target node.
 func gpuNodeStatus(targetNode string) (*clusterv1.NodeStatusResponse, error) {
-	cfg, nc, err := loadConfigAndConnect()
+	cfg, nc, err := loadConfigAndConnectFn()
 	if err != nil {
 		return nil, err
 	}
@@ -123,13 +125,13 @@ func gpuNodeStatus(targetNode string) (*clusterv1.NodeStatusResponse, error) {
 		targetNode = cfg.Node
 	}
 
-	responses, err := collectResponses(nc, clusterv1.NodeStatusSubject, 3*time.Second)
+	frames, _, err := natsmsg.Gather(context.Background(), nc, clusterv1.NodeStatusSubject, nil, natsmsg.GatherOpts{Timeout: 3 * time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("collect node status: %w", err)
 	}
-	for _, raw := range responses {
+	for _, frame := range frames {
 		var resp clusterv1.NodeStatusResponse
-		if err := json.Unmarshal(raw, &resp); err != nil {
+		if err := json.Unmarshal(frame.Data, &resp); err != nil {
 			continue
 		}
 		if resp.Node == targetNode {

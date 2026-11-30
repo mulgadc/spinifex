@@ -26,6 +26,13 @@ vi.mock("@/lib/aws-client", async () => {
   return mockAwsClients(mockSend)
 })
 
+// The route tree also makes console-only calls. Refuse them, as for a session
+// without the grant, so nothing leaves the test.
+vi.mock("@/lib/signed-fetch", () => ({
+  signedFetch: vi.fn().mockRejectedValue(new Error("not authorized")),
+  signedAdminFetch: vi.fn().mockRejectedValue(new Error("not authorized")),
+}))
+
 vi.mock("@/lib/sts", () => ({
   getStsClient: () => ({
     send: vi.fn().mockResolvedValue({

@@ -614,6 +614,17 @@ func (a *resourceControllerAdapter) Allocate(instanceType string) error {
 	return a.rm.allocate(it)
 }
 
+func (a *resourceControllerAdapter) AllocateAdopted(instanceType string) error {
+	it := a.rm.instanceTypes[instanceType]
+	if it == nil {
+		return fmt.Errorf("instance type %s not found", instanceType)
+	}
+	return a.rm.allocateAdopted(it)
+}
+
+func (a *resourceControllerAdapter) BindExport(id string)   { a.rm.BindExport(id) }
+func (a *resourceControllerAdapter) ExportOpened(id string) { a.rm.ExportOpened(id) }
+
 func (a *resourceControllerAdapter) Deallocate(instanceType string) {
 	it := a.rm.instanceTypes[instanceType]
 	if it == nil {
@@ -880,7 +891,6 @@ func (d *Daemon) buildVMManagerDeps() vm.Deps {
 		ShutdownSignal:             d.shuttingDown.Load,
 		CrashHandler:               d.vmMgr.HandleCrash,
 		TransitionState:            d.TransitionState,
-		MultiqueueNICs:             d.clusterConfig != nil && !d.clusterConfig.Network.IPSecEnabled,
 		GuestMTU:                   d.guestOverlayMTU(),
 		DevNetworking:              d.config.Daemon.DevNetworking,
 		BindHost:                   d.config.Host,

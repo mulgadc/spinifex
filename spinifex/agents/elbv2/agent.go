@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -25,7 +24,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/internal/gwsign"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
@@ -135,16 +133,9 @@ func New(lbID, gatewayURL, accessKey, secretKey, region string) (*Agent, error) 
 	}
 
 	// Use system CA trust store (deployment CA provisioned via fw_cfg on the microvm).
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion:       tls.VersionTLS13,
-				CurvePreferences: tlsconfig.Curves,
-			},
-			MaxIdleConns:    2,
-			IdleConnTimeout: 30 * time.Second,
-		},
+	client, err := gwsign.GatewayHTTPClient("", 10*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("gateway client: %w", err)
 	}
 
 	return &Agent{

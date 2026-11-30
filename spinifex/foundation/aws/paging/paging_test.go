@@ -83,7 +83,7 @@ func TestDecodeToken_RefusesATokenFromAnotherOperation(t *testing.T) {
 }
 
 func TestDecodeToken_RefusesAVersionOneToken(t *testing.T) {
-	v1 := base64.RawURLEncoding.EncodeToString([]byte("spx-page-v1:b"))
+	v1 := base64.RawURLEncoding.EncodeToString([]byte("spx-page-v1:ListThings:b"))
 	_, err := paging.DecodeToken("ListThings", v1)
 	assert.ErrorIs(t, err, paging.ErrInvalidToken)
 }

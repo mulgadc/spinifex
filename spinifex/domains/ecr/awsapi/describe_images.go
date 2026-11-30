@@ -47,7 +47,7 @@ func DescribeImages(ctx context.Context, catalog ImageCatalog, accountID string,
 	if err := validateImageIDs(req.ImageIDs, false); err != nil {
 		return nil, err
 	}
-	page, err := parsePage("DescribeImages", req.MaxResults, req.NextToken, "imageIds", len(req.ImageIDs))
+	page, err := parsePage("ecr:DescribeImages", req.MaxResults, req.NextToken, "imageIds", len(req.ImageIDs))
 	if err != nil {
 		return nil, err
 	}

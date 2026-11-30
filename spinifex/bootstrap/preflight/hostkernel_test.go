@@ -1,10 +1,13 @@
 package preflight
 
 import (
+	"crypto/md5"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -12,26 +15,44 @@ import (
 
 // kernelFixture builds a root whose /proc reports the given kernel release,
 // with the given os-release ID and VERSION_ID, and the given dpkg package
-// entries ("name=version"). An empty release writes no osrelease file, the
-// unreadable-host case.
+// entries ("name=version"). Each dpkg entry carries the full booted-build
+// identity: an md5sums entry for the boot binary, a matching on-disk
+// boot/vmlinuz-<release>, and a .list install record older than the (stubbed)
+// boot time. An empty release writes no osrelease file, the unreadable-host
+// case.
 func kernelFixture(t *testing.T, release, id, versionID string, dpkg ...string) string {
 	t.Helper()
 	root := t.TempDir()
+	stubBootTime(t, 1_700_000_000)
 	if release != "" {
 		writeKernelFile(t, root, "proc/sys/kernel/osrelease", release)
 	}
 	if id != "" {
 		writeKernelFile(t, root, "etc/os-release", "ID="+id+"\nVERSION_ID="+versionID+"\n")
 	}
-	if len(dpkg) > 0 {
-		var b strings.Builder
-		for _, entry := range dpkg {
-			name, version, _ := strings.Cut(entry, "=")
-			b.WriteString("Package: " + name + "\nStatus: install ok installed\nVersion: " + version + "\n\n")
-		}
-		writeKernelFile(t, root, "var/lib/dpkg/status", b.String())
+	for _, entry := range dpkg {
+		name, version, _ := strings.Cut(entry, "=")
+		writeKernelFile(t, root, "var/lib/dpkg/status",
+			"Package: "+name+"\nStatus: install ok installed\nVersion: "+version+"\n\n")
+		body := "fake-kernel-binary-" + release
+		sum := fmt.Sprintf("%x", md5.Sum([]byte(body)))
+		writeKernelFile(t, root, "var/lib/dpkg/info/"+name+".md5sums",
+			sum+"  boot/vmlinuz-"+release+"\n")
+		writeKernelFile(t, root, "boot/vmlinuz-"+release, body)
+		list := filepath.Join(root, "var/lib/dpkg/info/"+name+".list")
+		require.NoError(t, os.WriteFile(list, nil, 0o644))
+		before := time.Unix(1_700_000_000-3600, 0)
+		require.NoError(t, os.Chtimes(list, before, before))
 	}
 	return root
+}
+
+// stubBootTime pins the boot-time seam for one test.
+func stubBootTime(t *testing.T, btime int64) {
+	t.Helper()
+	old := bootTime
+	bootTime = func() (int64, error) { return btime, nil }
+	t.Cleanup(func() { bootTime = old })
 }
 
 func writeKernelFile(t *testing.T, root, path, content string) {
@@ -289,6 +310,78 @@ func TestCheckHostKernel_MissingPackage(t *testing.T) {
 	r := checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, "no package for the running kernel")
+}
+
+func TestCheckHostKernel_BootedBuildIdentity(t *testing.T) {
+	// The dpkg package name is ABI-stable, so the evidence is about the
+	// booted build only when the identity holds: the on-disk boot binary
+	// matches the package's md5sums and the package predates this boot.
+	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-52-generic=6.8.0-52.53")
+	r := checkHostKernel(root)
+	assert.Equal(t, OK, r.Status, "the full identity chain verifies: %s", r.Detail)
+
+	// An on-disk binary that the package does not vouch for fails closed.
+	body := "tampered-binary"
+	writeKernelFile(t, root, "boot/vmlinuz-6.8.0-52-generic", body)
+	r = checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, "does not match the installed package")
+
+	// A package installed after this boot means the running kernel predates
+	// the installed build: the gate refuses until the host reboots into it.
+	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-52-generic=6.8.0-53.55")
+	list := filepath.Join(root, "var/lib/dpkg/info/linux-image-6.8.0-52-generic.list")
+	after := time.Unix(1_700_000_000+100, 0)
+	require.NoError(t, os.Chtimes(list, after, after))
+	r = checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, "reboot into the installed build")
+
+	// No md5sums record, no identity: fail closed.
+	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-52-generic=6.8.0-52.53")
+	require.NoError(t, os.Remove(filepath.Join(root, "var/lib/dpkg/info/linux-image-6.8.0-52-generic.md5sums")))
+	r = checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, "cannot read the installed package's md5sums")
+}
+
+func TestCheckHostKernel_RpmEvidenceStaysOnTheBootedBuild(t *testing.T) {
+	// rpm builds coexist under distinct VERSION-RELEASEs and the uname names
+	// one of them: an installed newer build never vouches for the running
+	// older one.
+	stubRPMKernels(t, []rpmKernel{
+		{name: "kernel-uek", version: "6.12.0-100.11.1.el10uek"},
+		{name: "kernel-uek", version: "6.12.0-100.12.1.el10uek"},
+	})
+	root := kernelFixture(t, "6.12.0-100.11.1.el10uek.x86_64", "ol", "10.2")
+	r := checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, "6.12.0-100.11.1.el10uek predates")
+}
+
+func TestUpstreamTriple_LocalSuffixIsNotPatchLevel(t *testing.T) {
+	// The third number counts only when a dot separates it: a dash-separated
+	// third number is a local suffix on the base series, so
+	// "6.12-113-custom" is upstream 6.12.0, not 6.12.113.
+	for rel, want := range map[string][3]int{
+		"6.12.113":         {6, 12, 113},
+		"6.12.113-1":       {6, 12, 113},
+		"6.12.113-custom":  {6, 12, 113},
+		"6.12-113-custom":  {6, 12, 0},
+		"6.12.0-100.12.1":  {6, 12, 0},
+		"5.15.223":         {5, 15, 223},
+		"6.8.0-52-generic": {6, 8, 0},
+		"6.1.0-18-amd64":   {6, 1, 0},
+	} {
+		got, ok := upstreamTriple(rel)
+		require.True(t, ok, "release %s", rel)
+		assert.Equal(t, want, got, "release %s", rel)
+	}
+	_, ok := upstreamTriple("not-a-version")
+	assert.False(t, ok)
 }
 
 func TestCheckHostKernel_InCheckHostAt(t *testing.T) {

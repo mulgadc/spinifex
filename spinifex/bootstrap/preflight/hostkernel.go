@@ -2,7 +2,10 @@ package preflight
 
 import (
 	"bufio"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -160,6 +163,20 @@ var (
 		}
 		return "", sc.Err()
 	}
+	bootTime = func() (int64, error) {
+		f, err := os.Open("/proc/stat")
+		if err != nil {
+			return 0, err
+		}
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			if _, v, found := strings.Cut(sc.Text(), "btime "); found {
+				return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			}
+		}
+		return 0, sc.Err()
+	}
 	rpmKernels = func() ([]rpmKernel, error) {
 		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n", "kernel", "kernel-uek").Output()
 		if err != nil && len(out) == 0 {
@@ -185,6 +202,63 @@ var (
 type rpmKernel struct {
 	name    string
 	version string // VERSION-RELEASE, as `rpm -q` prints it
+}
+
+// bootedBuildIdentified ties dpkg package evidence to the booted build. The
+// binary package name is ABI-stable, so a security update can change the
+// package version under the same name the running kernel was installed as;
+// the version in the database is then about the newest installed build, not
+// the running one. The evidence is about the booted build when the on-disk
+// boot binary is the package's build — its md5 matches the package's
+// md5sums — and the package was installed before this boot — dpkg's .list
+// mtime against the kernel's btime. Anything that cannot be identified
+// fails closed: the running kernel, not the newest installed one, is what
+// the gate is about.
+func bootedBuildIdentified(root, pkg, rel string) error {
+	want := ""
+	if f, err := os.Open(filepath.Join(root, "var/lib/dpkg/info", pkg+".md5sums")); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			sum, path, found := strings.Cut(sc.Text(), "  ")
+			if found && path == "boot/vmlinuz-"+rel {
+				want = sum
+				break
+			}
+		}
+		f.Close()
+		if sc.Err() != nil {
+			return fmt.Errorf("cannot read the installed package's md5sums (%v)", sc.Err())
+		}
+	} else {
+		return fmt.Errorf("cannot read the installed package's md5sums (%v)", err)
+	}
+	if want == "" {
+		return fmt.Errorf("the installed package records no md5 for the boot binary")
+	}
+	bin, err := os.Open(filepath.Join(root, "boot/vmlinuz-"+rel))
+	if err != nil {
+		return fmt.Errorf("cannot read the on-disk boot binary (%v)", err)
+	}
+	defer bin.Close()
+	sum := md5.New()
+	if _, err := io.Copy(sum, bin); err != nil {
+		return fmt.Errorf("cannot hash the on-disk boot binary (%v)", err)
+	}
+	if hex.EncodeToString(sum.Sum(nil)) != want {
+		return fmt.Errorf("the on-disk boot binary does not match the installed package")
+	}
+	list, err := os.Stat(filepath.Join(root, "var/lib/dpkg/info", pkg+".list"))
+	if err != nil {
+		return fmt.Errorf("cannot read the package's install record (%v)", err)
+	}
+	btime, err := bootTime()
+	if err != nil {
+		return fmt.Errorf("cannot read the boot time (%v)", err)
+	}
+	if list.ModTime().Unix() > btime {
+		return fmt.Errorf("the package changed after this boot; reboot into the installed build and re-run")
+	}
+	return nil
 }
 
 // CheckKernel verifies the running kernel against the supported-kernel
@@ -345,11 +419,23 @@ func installedKernelPackage(root, rel, id string) (name, version string, err err
 	case "ubuntu":
 		for _, candidate := range []string{"linux-image-" + rel, "linux-image-unsigned-" + rel} {
 			if v, err := dpkgVersionAt(root, candidate); err == nil && v != "" {
+				// The dpkg binary package name is ABI-stable, so a security
+				// update can change the version under the name the running
+				// kernel was installed as. The evidence is about the booted
+				// build only when the identity holds; see
+				// bootedBuildIdentified.
+				if err := bootedBuildIdentified(root, candidate, rel); err != nil {
+					return "", "", err
+				}
 				return candidate, v, nil
 			}
 		}
 		return "", "", fmt.Errorf("no package for the running kernel %s in the dpkg database", rel)
 	case "ol":
+		// The rpm identity is build-accurate without further checks: a
+		// kernel's uname carries the package's VERSION-RELEASE, and every
+		// installed build coexists under its own, so the prefix match ties
+		// the evidence to the booted build or fails closed.
 		kernels, err := rpmKernels()
 		if err != nil {
 			return "", "", fmt.Errorf("cannot read the rpm database (%v)", err)
@@ -410,12 +496,20 @@ func mustUpstreamTriple(v string) [3]int {
 
 // upstreamTriple parses the leading X.Y.Z of a kernel release or version:
 // "6.12.0-100.12.1.el10uek" and "6.1.0-18-amd64" both give 6.12.0 and 6.1.0;
-// a missing patch level is zero. Each component ends at the first non-digit,
-// because the third carries the distro suffix. found is false when the
-// release does not start with a numeric version.
+// a missing patch level is zero. A component counts only when a dot
+// separates it — the third number in "6.12-113-custom" follows a dash, so it
+// is a local suffix and the upstream version is 6.12.0 — and each component
+// ends at its first non-digit. found is false when the release does not
+// start with a numeric version.
 func upstreamTriple(rel string) ([3]int, bool) {
 	var out [3]int
 	for i := 0; i < 3; i++ {
+		if i > 0 {
+			if rel == "" || rel[0] != '.' {
+				return out, true
+			}
+			rel = rel[1:]
+		}
 		end := len(rel)
 		if dot := strings.IndexByte(rel, '.'); dot != -1 {
 			end = dot
@@ -431,10 +525,7 @@ func upstreamTriple(rel string) ([3]int, bool) {
 			return out, false
 		}
 		out[i] = n
-		if end == len(rel) {
-			return out, true
-		}
-		rel = rel[end+1:]
+		rel = rel[end:]
 	}
 	return out, true
 }

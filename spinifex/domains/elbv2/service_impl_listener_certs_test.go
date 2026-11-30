@@ -2,6 +2,7 @@ package elbv2
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -349,7 +350,9 @@ func TestDescribeSSLPolicies_Pages(t *testing.T) {
 	svc := setupTestService(t)
 	ctx := context.Background()
 
-	input := &elbv2.DescribeSSLPoliciesInput{PageSize: aws.Int64(1)}
+	// A repeated name is listed once, or the marker would name it forever.
+	names := aws.StringSlice(append(slices.Clone(sslPolicyOrder), sslPolicyOrder...))
+	input := &elbv2.DescribeSSLPoliciesInput{Names: names, PageSize: aws.Int64(1)}
 	var seen []string
 	for range len(sslPolicyOrder) {
 		out, err := svc.DescribeSSLPolicies(ctx, input, testAccountID)

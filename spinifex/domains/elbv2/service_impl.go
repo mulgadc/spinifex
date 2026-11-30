@@ -2509,7 +2509,7 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 	}
 
 	page, nextMarker, err := PageResults(result, func(tg *elbv2.TargetGroup) string {
-		return aws.StringValue(tg.TargetGroupName)
+		return aws.StringValue(tg.TargetGroupName) + " " + aws.StringValue(tg.TargetGroupArn)
 	}, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err

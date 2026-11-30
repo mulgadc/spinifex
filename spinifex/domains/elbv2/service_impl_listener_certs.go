@@ -199,7 +199,9 @@ func (s *ELBv2ServiceImpl) DescribeSSLPolicies(ctx context.Context, input *elbv2
 			if !isKnownSslPolicy(*n) {
 				return nil, errors.New(awserrors.ErrorELBv2SSLPolicyNotFound)
 			}
-			names = append(names, *n)
+			if !slices.Contains(names, *n) {
+				names = append(names, *n)
+			}
 		}
 	} else {
 		names = sslPolicyOrder

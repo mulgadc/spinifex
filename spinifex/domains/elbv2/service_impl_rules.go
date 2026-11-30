@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -258,7 +259,7 @@ func (s *ELBv2ServiceImpl) DescribeRules(ctx context.Context, input *elbv2.Descr
 
 	case len(input.RuleArns) > 0:
 		for _, arnPtr := range input.RuleArns {
-			if arnPtr == nil || *arnPtr == "" {
+			if arnPtr == nil || *arnPtr == "" || slices.ContainsFunc(out.Rules, func(r *elbv2.Rule) bool { return aws.StringValue(r.RuleArn) == *arnPtr }) {
 				continue
 			}
 			r, err := s.store.GetRuleByArn(ctx, *arnPtr)

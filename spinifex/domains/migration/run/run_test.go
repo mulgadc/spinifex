@@ -1,0 +1,134 @@
+package run
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+)
+
+const planLines = `{"@level":"info","@message":"aws_vpc.shop: Plan to create","type":"planned_change","change":{"resource":{"addr":"aws_vpc.shop","resource_type":"aws_vpc","resource_name":"shop"},"action":"create"}}
+{"@level":"info","@message":"aws_ebs_volume.data: Plan to import","type":"planned_change","change":{"resource":{"addr":"aws_ebs_volume.data","resource_type":"aws_ebs_volume","resource_name":"data"},"action":"noop","importing":{"id":"vol-1"}}}
+{"@level":"info","@message":"Plan: 1 to import, 1 to add, 0 to change, 0 to destroy.","type":"change_summary","changes":{"add":1,"change":0,"import":1,"remove":0,"operation":"plan"}}`
+
+const applyLines = `{"@level":"info","@message":"aws_vpc.shop: Creation complete","type":"apply_complete","hook":{"resource":{"addr":"aws_vpc.shop","resource_type":"aws_vpc","resource_name":"shop"},"action":"create"}}
+not json at all
+{"@level":"error","@message":"Error: boom","type":"diagnostic","diagnostic":{"severity":"error","summary":"boom","detail":"it broke"}}
+{"@level":"info","@message":"aws_ebs_volume.data: Import complete","type":"apply_complete","hook":{"resource":{"addr":"aws_ebs_volume.data","resource_type":"aws_ebs_volume","resource_name":"data"},"action":"import"}}`
+
+func feed(s *Service, m *Migration, lines string, kinds map[string]generate.Planned, actions map[string]string) {
+	for _, l := range strings.Split(lines, "\n") {
+		if e, ok := parseEvent(l); ok {
+			s.onEvent(m, e, kinds, actions)
+		}
+	}
+}
+
+func TestOnEventTracksPlanAndApply(t *testing.T) {
+	s := &Service{}
+	m := &Migration{}
+	kinds := map[string]generate.Planned{"aws_vpc.shop": {Address: "aws_vpc.shop", Kind: "vpc", Name: "shop-vpc"}}
+	actions := map[string]string{}
+
+	feed(s, m, planLines, kinds, actions)
+	require.NotNil(t, m.Plan)
+	assert.Equal(t, PlanCounts{Add: 1, Import: 1}, *m.Plan)
+	assert.Equal(t, 2, m.Planned)
+	assert.Equal(t, "import", actions["aws_ebs_volume.data"])
+
+	feed(s, m, applyLines, kinds, actions)
+	require.Len(t, m.Applied, 2)
+	assert.Equal(t, AppliedResource{Address: "aws_vpc.shop", Kind: "vpc", Name: "shop-vpc", Action: "create", State: "created"}, m.Applied[0])
+	assert.Equal(t, AppliedResource{Address: "aws_ebs_volume.data", Kind: "aws_ebs_volume", Name: "data", Action: "import", State: "adopted"}, m.Applied[1])
+	assert.Equal(t, 100, m.Progress)
+	assert.Contains(t, m.Log, "error: boom: it broke")
+}
+
+func TestCopyProgressWeighsEachItem(t *testing.T) {
+	m := &Migration{
+		Volumes: []VolumeCopy{{Status: StatusSucceeded}, {Status: StatusRunning, BlocksTotal: 100, BlocksChecked: 50}},
+		Buckets: []BucketCopy{{Status: StatusRunning, ObjectsTotal: 10, ObjectsCopied: 0}},
+	}
+	(&Service{}).setCopyProgress(m)
+	// (1 + 0.95*0.5 + 0) / 3 of the 60 copy points.
+	assert.Equal(t, 29, m.Progress)
+}
+
+func TestLogKeepsTheLastLines(t *testing.T) {
+	m := &Migration{}
+	for i := range maxLog + 5 {
+		m.logLine(strings.Repeat("x", i))
+	}
+	assert.Len(t, m.Log, maxLog)
+	assert.Len(t, m.Log[0], 5)
+}
+
+func TestStoreRoundTrip(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
+	st := &Store{KV: kv}
+	ctx := t.Context()
+
+	require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: "asmt-1", AccountID: "000000000001", Status: StatusRunning}))
+	require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: "asmt-2", AccountID: "000000000002", Status: StatusRunning}))
+	got, err := st.ListAssessments(ctx, "000000000001")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "asmt-1", got[0].AssessmentID)
+	_, err = st.GetAssessment(ctx, "000000000002", "asmt-1")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	require.NoError(t, st.PutProject(ctx, "000000000001", "mig-1", map[string][]byte{"main.tf": []byte("x")}))
+	files, err := st.GetProject(ctx, "000000000001", "mig-1")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("x"), files["main.tf"])
+
+	id, err := st.ClaimToken(ctx, "000000000001", "tok with spaces", "mig-1")
+	require.NoError(t, err)
+	assert.Equal(t, "mig-1", id)
+	id, err = st.ClaimToken(ctx, "000000000001", "tok with spaces", "mig-2")
+	require.NoError(t, err)
+	assert.Equal(t, "mig-1", id)
+
+	none, err := st.ListMigrations(ctx, "000000000003")
+	require.NoError(t, err)
+	assert.Empty(t, none)
+}
+
+func TestExecRunnerStreamsLinesAndReportsFailure(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tofu")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho \"out $1\"\necho \"err $FOO\" >&2\n[ \"$1\" = ok ]\n"), 0o700))
+	r := &ExecRunner{Path: bin}
+	var lines []string
+	require.NoError(t, r.Run(t.Context(), dir, []string{"FOO=bar"}, func(s string) { lines = append(lines, s) }, "ok"))
+	assert.ElementsMatch(t, []string{"out ok", "err bar"}, lines)
+
+	err := r.Run(t.Context(), dir, []string{"FOO=baz"}, func(string) {}, "plan")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "err baz")
+}
+
+func TestStateFileAttrs(t *testing.T) {
+	raw := `{"resources":[{"type":"aws_instance","name":"web","instances":[{"attributes":{"id":"i-1"}},{"attributes":{"id":"i-2"}}]},{"type":"aws_vpc","name":"v","instances":[{"attributes":{"id":"vpc-1"}}]}]}`
+	var st stateFile
+	require.NoError(t, json.Unmarshal([]byte(raw), &st))
+	in := st.attrs("aws_instance")
+	require.Len(t, in, 2)
+	assert.Equal(t, "i-2", str(in[1], "id"))
+	assert.Empty(t, st.attrs("aws_lb"))
+}
+
+func TestSanitizeName(t *testing.T) {
+	assert.Equal(t, "spinny-web-1", sanitizeName("spinny web/1"))
+	assert.Equal(t, "instance", sanitizeName(""))
+}

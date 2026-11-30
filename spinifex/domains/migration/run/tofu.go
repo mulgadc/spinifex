@@ -1,0 +1,162 @@
+package run
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+)
+
+// Runner runs one OpenTofu command in dir and passes each output line to line.
+type Runner interface {
+	Run(ctx context.Context, dir string, env []string, line func(string), args ...string) error
+}
+
+// ErrNoTofu means no OpenTofu binary is installed on this node.
+var ErrNoTofu = errors.New("OpenTofu is not installed on this node: install the tofu binary in /usr/local/bin or /usr/bin")
+
+// ExecRunner runs the tofu binary.
+type ExecRunner struct {
+	// Path is the binary. Empty means search the usual places.
+	Path string
+}
+
+var _ Runner = (*ExecRunner)(nil)
+
+// FindTofu returns the tofu binary path, or "" when none is installed.
+func FindTofu() string {
+	if p := os.Getenv("SPINIFEX_MIGRATION_TOFU"); p != "" {
+		return p
+	}
+	if p, err := exec.LookPath("tofu"); err == nil {
+		return p
+	}
+	for _, p := range []string{"/usr/local/bin/tofu", "/usr/bin/tofu"} {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// Run runs tofu with args.
+func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line func(string), args ...string) error {
+	path := r.Path
+	if path == "" {
+		path = FindTofu()
+	}
+	if path == "" {
+		return ErrNoTofu
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start tofu: %w", err)
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var tail []string
+	read := func(rd io.Reader, keep bool) {
+		defer wg.Done()
+		sc := bufio.NewScanner(rd)
+		sc.Buffer(make([]byte, 64<<10), 4<<20)
+		for sc.Scan() {
+			mu.Lock()
+			line(sc.Text())
+			if keep {
+				tail = append(tail, sc.Text())
+				if len(tail) > 20 {
+					tail = tail[1:]
+				}
+			}
+			mu.Unlock()
+		}
+	}
+	wg.Add(2)
+	go read(stdout, false)
+	go read(stderr, true)
+	wg.Wait()
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("tofu %s: %w: %s", args[0], err, strings.Join(tail, " "))
+	}
+	return nil
+}
+
+// event is the part of an OpenTofu machine-readable line the job reads.
+type event struct {
+	Level   string `json:"@level"`
+	Message string `json:"@message"`
+	Type    string `json:"type"`
+	Change  *struct {
+		Resource  eventResource `json:"resource"`
+		Action    string        `json:"action"`
+		Importing *struct {
+			ID string `json:"id"`
+		} `json:"importing"`
+	} `json:"change"`
+	Hook *struct {
+		Resource eventResource `json:"resource"`
+		Action   string        `json:"action"`
+	} `json:"hook"`
+	Changes *struct {
+		Add       int    `json:"add"`
+		Change    int    `json:"change"`
+		Import    int    `json:"import"`
+		Remove    int    `json:"remove"`
+		Operation string `json:"operation"`
+	} `json:"changes"`
+	Diagnostic *struct {
+		Severity string `json:"severity"`
+		Summary  string `json:"summary"`
+		Detail   string `json:"detail"`
+	} `json:"diagnostic"`
+}
+
+type eventResource struct {
+	Addr         string `json:"addr"`
+	ResourceType string `json:"resource_type"`
+	ResourceName string `json:"resource_name"`
+}
+
+func parseEvent(s string) (event, bool) {
+	var e event
+	if !strings.HasPrefix(strings.TrimSpace(s), "{") {
+		return e, false
+	}
+	if err := json.Unmarshal([]byte(s), &e); err != nil {
+		return e, false
+	}
+	return e, true
+}
+
+// stateOf is what the console shows once a resource of the type exists.
+func stateOf(tfType string) string {
+	switch tfType {
+	case "aws_instance":
+		return "running"
+	case "aws_ebs_volume":
+		return "available"
+	case "aws_volume_attachment":
+		return "attached"
+	case "aws_lb", "aws_nat_gateway":
+		return "active"
+	case "aws_s3_bucket":
+		return "adopted"
+	}
+	return "created"
+}

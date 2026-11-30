@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
@@ -41,6 +42,7 @@ var _ Connections = (*connect.Service)(nil)
 // Deps are what the registration dispatches to.
 type Deps struct {
 	Connections Connections
+	Jobs        Jobs
 }
 
 type handler func(ctx context.Context, d Deps, accountID string, body []byte) (any, error)
@@ -51,7 +53,17 @@ var actions = map[string]handler{
 	"VerifyConnection":      verifyConnection,
 	"DescribeConnections":   describeConnections,
 	"DeleteConnection":      deleteConnection,
+	"StartAssessment":       startAssessment,
+	"DescribeAssessments":   describeAssessments,
+	"GetAssessmentResults":  getAssessmentResults,
+	"StartMigration":        startMigration,
+	"DescribeMigrations":    describeMigrations,
+	"GetMigrationFile":      getMigrationFile,
+	"VerifyMigration":       verifyMigration,
 }
+
+var jobActions = map[string]bool{"StartAssessment": true, "DescribeAssessments": true, "GetAssessmentResults": true,
+	"StartMigration": true, "DescribeMigrations": true, "GetMigrationFile": true, "VerifyMigration": true}
 
 // NewRegistration returns the spinifex-migration registration.
 func NewRegistration(deps Deps) dispatch.Registration {
@@ -80,6 +92,11 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 	if d.Connections == nil {
 		return awserrors.Errorf(awserrors.ErrorServiceUnavailable, "AWS migration is not available on this gateway")
 	}
+	if jobActions[action] {
+		if err := requireJobs(d); err != nil {
+			return err
+		}
+	}
 	body, err := dispatch.ReadBoundedBody(r)
 	if err != nil {
 		return err
@@ -88,7 +105,7 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 	if err := inv.Authorize(ServiceName, action, []string{resource}, nil); err != nil {
 		return err
 	}
-	out, err := h(r.Context(), d, inv.AccountID, body)
+	out, err := h(withActor(r.Context(), inv.Actor), d, inv.AccountID, body)
 	if err != nil {
 		return toAWSError(r.Context(), action, err)
 	}
@@ -105,6 +122,10 @@ func toAWSError(ctx context.Context, action string, err error) error {
 		return awserrors.Errorf(awserrors.ErrorValidationException, "%s", awsErr.Error())
 	}
 	switch {
+	case errors.Is(err, run.ErrNotFound):
+		return awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The job does not exist.")
+	case errors.Is(err, run.ErrRefused):
+		return awserrors.Errorf(awserrors.ErrorValidationException, "%s", err.Error())
 	case errors.Is(err, connect.ErrNotFound):
 		return awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The connection does not exist.")
 	case errors.Is(err, connect.ErrInvalidCode), errors.Is(err, connect.ErrRefused):

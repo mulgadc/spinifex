@@ -16,8 +16,10 @@ func TestMigrationRegistration(t *testing.T) {
 	_, err := rand.Read(key)
 	require.NoError(t, err)
 
-	deps := migrationRegistration(t.Context(), js, key)
+	deps := migrationRegistration(t.Context(), js, key, migrationEnv{})
 	require.NotNil(t, deps.Connections)
+	// Without the cluster endpoints the jobs stay off.
+	assert.Nil(t, deps.Jobs)
 
 	r, err := deps.Connections.Create(t.Context(), "000000000001", "aws-account", "")
 	require.NoError(t, err)
@@ -29,5 +31,5 @@ func TestMigrationRegistration(t *testing.T) {
 	other := make([]byte, 32)
 	_, err = rand.Read(other)
 	require.NoError(t, err)
-	assert.Nil(t, migrationRegistration(t.Context(), js, other).Connections)
+	assert.Nil(t, migrationRegistration(t.Context(), js, other, migrationEnv{}).Connections)
 }

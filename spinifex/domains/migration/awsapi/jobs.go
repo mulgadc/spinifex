@@ -1,0 +1,474 @@
+package awsapi
+
+import (
+	"archive/zip"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
+)
+
+// Jobs is the assessment and migration service the actions call.
+type Jobs interface {
+	StartAssessment(ctx context.Context, p run.Principal, connectionID, selector, clientToken string) (string, error)
+	GetAssessment(ctx context.Context, accountID, id string) (*run.Assessment, error)
+	ListAssessments(ctx context.Context, accountID string) ([]run.Assessment, error)
+	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
+	GetMigration(ctx context.Context, accountID, id string) (*run.Migration, error)
+	ListMigrations(ctx context.Context, accountID string) ([]run.Migration, error)
+	Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error)
+	Verify(ctx context.Context, p run.Principal, migrationID string) ([]run.Check, error)
+}
+
+var _ Jobs = (*run.Service)(nil)
+
+type actorKey struct{}
+
+func withActor(ctx context.Context, f dispatch.ActorFunc) context.Context {
+	return context.WithValue(ctx, actorKey{}, f)
+}
+
+func principal(ctx context.Context, accountID string) (run.Principal, error) {
+	f, _ := ctx.Value(actorKey{}).(dispatch.ActorFunc)
+	if f == nil {
+		return run.Principal{}, awserrors.Errorf(awserrors.ErrorInternalError, "caller identity unavailable")
+	}
+	a, err := f()
+	if err != nil {
+		return run.Principal{}, err
+	}
+	return run.Principal{AccountID: accountID, PrincipalType: a.PrincipalType, UserName: a.UserName, RoleARN: a.PrincipalARN}, nil
+}
+
+func requireJobs(d Deps) error {
+	if d.Jobs == nil {
+		return awserrors.Errorf(awserrors.ErrorServiceUnavailable, "AWS migration jobs are not available on this gateway")
+	}
+	return nil
+}
+
+// AssessedResource is the wire form of one resource and its verdict.
+type AssessedResource struct {
+	AwsId            string
+	Kind             string
+	TerraformType    string
+	Name             *string
+	Region           *string
+	AvailabilityZone *string
+	Attributes       map[string]string
+	Status           string
+	Differences      []string
+	Evidence         []string
+}
+
+// ResourceLink is the wire form of a typed link.
+type ResourceLink struct {
+	From   string
+	To     string
+	Type   string
+	Detail string `json:",omitempty"`
+}
+
+// Assessment is the wire form of an assessment.
+type Assessment struct {
+	AssessmentId     string
+	ConnectionId     string
+	Regions          []string
+	Selector         string
+	Status           string
+	Progress         int
+	StatusMessage    string
+	CreatedAt        int64
+	Stage            string
+	DiscoveredCounts map[string]int
+	ResourcesChecked int
+	Verdict          string            `json:",omitempty"`
+	VerdictBanner    string            `json:",omitempty"`
+	ResourceCounts   map[string]int    `json:",omitempty"`
+	Blockers         []Blocker         `json:",omitempty"`
+	AvailabilityZone map[string]string `json:"AvailabilityZoneMap,omitempty"`
+	Bundles          []any
+}
+
+// Blocker is one resource that stops the migration.
+type Blocker struct {
+	AwsId   string
+	Setting string
+}
+
+func assessmentWire(a *run.Assessment) Assessment {
+	w := Assessment{AssessmentId: a.AssessmentID, ConnectionId: a.ConnectionID, Regions: []string{a.Region}, Selector: a.Selector,
+		Status: a.Status, StatusMessage: a.StatusMessage, CreatedAt: a.CreatedAt, Stage: a.Stage,
+		DiscoveredCounts: a.DiscoveredCount, Bundles: []any{}}
+	if w.DiscoveredCounts == nil {
+		w.DiscoveredCounts = map[string]int{}
+	}
+	switch a.Stage {
+	case run.StageDiscovery:
+		w.Progress = 30
+	case run.StageCheck:
+		w.Progress = 80
+	case run.StageComplete:
+		w.Progress = 100
+	}
+	if a.Map != nil {
+		w.ResourcesChecked = len(a.Map.Resources)
+	}
+	if a.Summary != nil {
+		w.Verdict, w.VerdictBanner, w.AvailabilityZone = a.Summary.Verdict, a.Summary.Banner, a.Summary.AZMap
+		w.ResourceCounts = map[string]int{discover.StatusSupported: 0, discover.StatusWithDifferences: 0, discover.StatusNotSupported: 0}
+		maps.Copy(w.ResourceCounts, a.Summary.Counts)
+		for _, r := range a.Map.Resources {
+			if r.Status == discover.StatusNotSupported {
+				setting := ""
+				if len(r.Differences) > 0 {
+					setting = r.Differences[0]
+				}
+				w.Blockers = append(w.Blockers, Blocker{AwsId: r.AwsID, Setting: setting})
+			}
+		}
+	}
+	return w
+}
+
+func snake(s string) string {
+	var b strings.Builder
+	for i, r := range s {
+		if unicode.IsUpper(r) {
+			if i > 0 {
+				b.WriteByte('_')
+			}
+			b.WriteRune(unicode.ToLower(r))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// attributes flattens the typed attributes of a resource to the scalar
+// fields the console lists. Policy documents and keys are left out.
+func attributes(r discover.Resource) map[string]string {
+	out := map[string]string{}
+	typed := map[string]any{}
+	raw, _ := json.Marshal(r)
+	_ = json.Unmarshal(raw, &typed)
+	skip := map[string]bool{"document": true, "assume_role_policy": true, "public_key": true, "user_data": true}
+	for k, v := range typed {
+		obj, ok := v.(map[string]any)
+		if !ok || k == "tags" || k == "other" {
+			continue
+		}
+		for fk, fv := range obj {
+			key := snake(fk)
+			if skip[key] {
+				continue
+			}
+			switch x := fv.(type) {
+			case string:
+				if x != "" {
+					out[key] = x
+				}
+			case bool:
+				out[key] = fmt.Sprint(x)
+			case float64:
+				out[key] = fmt.Sprint(x)
+			case []any:
+				var parts []string
+				for _, e := range x {
+					if s, ok := e.(string); ok {
+						parts = append(parts, s)
+					}
+				}
+				if len(parts) > 0 {
+					out[key] = strings.Join(parts, ", ")
+				}
+			}
+		}
+	}
+	maps.Copy(out, r.Other)
+	if r.Volume != nil {
+		out["size"], out["type"] = fmt.Sprint(r.Volume.SizeGiB), r.Volume.VolumeType
+	}
+	if r.Subnet != nil {
+		out["availability_zone"] = r.AvailabilityZone
+	}
+	return out
+}
+
+func resourceWire(r discover.Resource, region string) AssessedResource {
+	w := AssessedResource{AwsId: r.AwsID, Kind: r.Kind, TerraformType: r.TerraformType, Attributes: attributes(r),
+		Status: r.Status, Differences: r.Differences, Evidence: r.Evidence}
+	if r.Name != "" {
+		w.Name = &r.Name
+	}
+	if r.AvailabilityZone != "" {
+		w.AvailabilityZone = &r.AvailabilityZone
+	}
+	if region != "" && r.Kind != discover.KindRole && r.Kind != discover.KindRolePolicy && r.Kind != discover.KindManagedPolicy && r.Kind != discover.KindInstanceProfile {
+		w.Region = &region
+	}
+	if w.Differences == nil {
+		w.Differences = []string{}
+	}
+	if w.Evidence == nil {
+		w.Evidence = []string{}
+	}
+	if w.Status == "" {
+		w.Status = discover.StatusSupported
+	}
+	return w
+}
+
+func startAssessment(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct {
+		ConnectionId string
+		Regions      []string
+		Selector     string
+		ClientToken  string
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := required("ConnectionId", in.ConnectionId); err != nil {
+		return nil, err
+	}
+	p, err := principal(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	id, err := d.Jobs.StartAssessment(ctx, p, in.ConnectionId, in.Selector, in.ClientToken)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"AssessmentId": id}, nil
+}
+
+func describeAssessments(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct{ AssessmentIds []string }
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	all, err := d.Jobs.ListAssessments(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(all, func(a, b run.Assessment) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
+	out := []Assessment{}
+	for i := range all {
+		if len(in.AssessmentIds) > 0 && !slices.Contains(in.AssessmentIds, all[i].AssessmentID) {
+			continue
+		}
+		out = append(out, assessmentWire(&all[i]))
+	}
+	return map[string]any{"Assessments": out}, nil
+}
+
+func getAssessmentResults(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct {
+		AssessmentId string
+		Filter       string
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := required("AssessmentId", in.AssessmentId); err != nil {
+		return nil, err
+	}
+	a, err := d.Jobs.GetAssessment(ctx, accountID, in.AssessmentId)
+	if err != nil {
+		return nil, err
+	}
+	res, links := []AssessedResource{}, []ResourceLink{}
+	if a.Map != nil {
+		for _, r := range a.Map.Resources {
+			if in.Filter != "" && r.Status != in.Filter {
+				continue
+			}
+			res = append(res, resourceWire(r, a.Map.Source.Region))
+		}
+		for _, l := range a.Map.Links {
+			links = append(links, ResourceLink{From: l.From, To: l.To, Type: l.Type, Detail: l.Detail})
+		}
+	}
+	return map[string]any{"Resources": res, "Links": links}, nil
+}
+
+func startMigration(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct {
+		AssessmentId string
+		ClientToken  string
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := required("AssessmentId", in.AssessmentId); err != nil {
+		return nil, err
+	}
+	p, err := principal(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	id, err := d.Jobs.StartMigration(ctx, p, in.AssessmentId, in.ClientToken)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"MigrationId": id}, nil
+}
+
+// fileURI names a generated file for the console's download call.
+func fileURI(migrationID, name string) string {
+	return "spinifex-migration://" + migrationID + "/" + name
+}
+
+func migrationWire(m *run.Migration) map[string]any {
+	vols := []map[string]any{}
+	for _, v := range m.Volumes {
+		w := map[string]any{"SourceVolumeId": v.SourceVolumeID, "SourceSnapshotId": v.SourceSnapshotID, "Name": v.Name,
+			"InstanceName": v.InstanceName, "TargetAddress": v.Address, "Device": v.Device, "SizeGiB": v.SizeGiB, "Root": v.Root,
+			"Status": v.Status, "BlocksTotal": v.BlocksTotal, "BlocksChecked": v.BlocksChecked, "BlocksZero": v.BlocksZero,
+			"BlocksMismatched": v.BlocksMismatched, "MiBps": v.MiBps}
+		if v.TargetVolumeID != "" {
+			w["TargetVolumeId"] = v.TargetVolumeID
+		}
+		if v.ImageID != "" {
+			w["ImageId"], w["ImageName"] = v.ImageID, v.ImageName
+		}
+		if v.Error != "" {
+			w["StatusMessage"] = v.Error
+		}
+		vols = append(vols, w)
+	}
+	buckets := []map[string]any{}
+	for _, b := range m.Buckets {
+		w := map[string]any{"SourceBucket": b.SourceBucket, "TargetBucket": b.TargetBucket, "TargetAddress": b.Address, "Status": b.Status,
+			"ObjectsTotal": b.ObjectsTotal, "ObjectsCopied": b.ObjectsCopied, "BytesCopied": b.BytesCopied, "Conflicts": 0,
+			"TagsNotCopied": b.TagsNotCopied}
+		if b.Error != "" {
+			w["StatusMessage"] = b.Error
+		}
+		buckets = append(buckets, w)
+	}
+	copyStatus, copyProgress := run.StatusRunning, min(100, m.Progress*100/60)
+	if m.Phase != run.PhaseCopy {
+		copyStatus, copyProgress = run.StatusSucceeded, 100
+	} else if m.Status == run.StatusFailed {
+		copyStatus = run.StatusFailed
+	}
+	cp := map[string]any{"CopyTaskId": m.MigrationID + "-copy", "ConnectionId": m.ConnectionID, "AssessmentId": m.AssessmentID,
+		"ServiceRoleArn": "", "Pass": "initial", "Status": copyStatus, "Progress": copyProgress, "StatusMessage": "",
+		"CreatedAt": m.CreatedAt, "Volumes": vols, "Buckets": buckets}
+	if copyStatus == run.StatusSucceeded {
+		cp["ResultsS3Uri"] = fileURI(m.MigrationID, "copy-results.auto.tfvars.json")
+	}
+	bundle := map[string]any{"BundleId": m.MigrationID + "-project", "Status": run.StatusSucceeded, "Progress": 100,
+		"TargetBucketS3Uri": "", "BundleS3Uri": fileURI(m.MigrationID, "project.zip"),
+		"DifferencesS3Uri": fileURI(m.MigrationID, "DIFFERENCES.md")}
+	applied := []map[string]any{}
+	for _, a := range m.Applied {
+		applied = append(applied, map[string]any{"Address": a.Address, "Kind": a.Kind, "Name": a.Name, "Action": a.Action, "State": a.State})
+	}
+	w := map[string]any{"MigrationId": m.MigrationID, "AssessmentId": m.AssessmentID, "ConnectionId": m.ConnectionID,
+		"Status": m.Status, "Phase": m.Phase, "Progress": m.Progress, "StatusMessage": m.StatusMessage, "CreatedAt": m.CreatedAt,
+		"Copy": cp, "Bundle": bundle, "Applied": applied, "Planned": m.Planned, "Differences": m.Differences, "Log": m.Log}
+	if m.Plan != nil {
+		w["Plan"] = map[string]int{"Add": m.Plan.Add, "Import": m.Plan.Import, "Change": m.Plan.Change, "Destroy": m.Plan.Destroy}
+	}
+	if m.Endpoint != "" {
+		w["Endpoint"] = m.Endpoint
+	}
+	return w
+}
+
+func describeMigrations(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct{ MigrationIds []string }
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	all, err := d.Jobs.ListMigrations(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(all, func(a, b run.Migration) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
+	out := []map[string]any{}
+	for i := range all {
+		if len(in.MigrationIds) > 0 && !slices.Contains(in.MigrationIds, all[i].MigrationID) {
+			continue
+		}
+		out = append(out, migrationWire(&all[i]))
+	}
+	return map[string]any{"Migrations": out}, nil
+}
+
+func getMigrationFile(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct {
+		MigrationId string
+		FileName    string
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := required("MigrationId", in.MigrationId); err != nil {
+		return nil, err
+	}
+	files, err := d.Jobs.Project(ctx, accountID, in.MigrationId)
+	if err != nil {
+		return nil, err
+	}
+	name := in.FileName
+	if name == "" || name == "project.zip" {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, n := range slices.Sorted(maps.Keys(files)) {
+			w, err := zw.Create("spinifex-migration-" + in.MigrationId + "/" + n)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := w.Write(files[n]); err != nil {
+				return nil, err
+			}
+		}
+		if err := zw.Close(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"FileName": "spinifex-migration-" + in.MigrationId + ".zip", "Body": buf.Bytes()}, nil
+	}
+	b, ok := files[name]
+	if !ok {
+		return nil, awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The migration has no file %s.", name)
+	}
+	return map[string]any{"FileName": name, "Body": b}, nil
+}
+
+func verifyMigration(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct{ MigrationId string }
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := required("MigrationId", in.MigrationId); err != nil {
+		return nil, err
+	}
+	p, err := principal(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	checks, err := d.Jobs.Verify(ctx, p, in.MigrationId)
+	if err != nil {
+		return nil, err
+	}
+	out := []map[string]string{}
+	for _, c := range checks {
+		out = append(out, map[string]string{"Id": c.ID, "Label": c.Label, "Status": c.Status, "Detail": c.Detail})
+	}
+	return map[string]any{"Checks": out}, nil
+}

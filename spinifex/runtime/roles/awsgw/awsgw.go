@@ -728,7 +728,12 @@ func launchService(config *config.ClusterConfig) error {
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
 	})
-	migrationControlPlane := migrationawsapi.NewRegistration(migrationRegistration(janitorCtx, js, masterKey))
+	migrationControlPlane := migrationawsapi.NewRegistration(migrationRegistration(janitorCtx, js, masterKey, migrationEnv{
+		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,
+		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
+		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
+		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
+	}))
 	stsDeps := stsawsapi.Deps{STS: stsService, IAM: iamService}
 	stsControlPlane := stsawsapi.NewRegistration(stsDeps)
 	// The relay hands queued SQS work to the worker polling this gateway; the

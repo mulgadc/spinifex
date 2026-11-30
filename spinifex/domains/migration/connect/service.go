@@ -144,6 +144,20 @@ func (s *Service) Get(ctx context.Context, accountID, connectionID string) (Reco
 	return r, err
 }
 
+// CheckActive refuses a connection that may no longer reach AWS.
+func (s *Service) CheckActive(ctx context.Context, accountID, connectionID string) error {
+	r, err := s.Get(ctx, accountID, connectionID)
+	if err != nil {
+		return err
+	}
+	if r.Status != StatusActive {
+		return issuer.ErrConnectionNotActive
+	}
+	return nil
+}
+
+var _ issuer.StateChecker = (*Service)(nil)
+
 // List reads every connection of the account.
 func (s *Service) List(ctx context.Context, accountID string) ([]Record, error) {
 	return s.Store.List(ctx, accountID)

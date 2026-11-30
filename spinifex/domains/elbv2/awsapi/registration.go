@@ -201,7 +201,7 @@ var actions = map[string]action{
 			}
 			loadBalancers = limit
 		}
-		return DescribeAccountLimits(input, loadBalancers), nil
+		return DescribeAccountLimits(input, loadBalancers)
 	}),
 	"DescribeListenerAttributes": {
 		parse: handler[DescribeListenerAttributesInput](nil).parse,

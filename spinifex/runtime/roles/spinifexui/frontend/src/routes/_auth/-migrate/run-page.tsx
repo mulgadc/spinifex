@@ -50,8 +50,13 @@ const PHASES: { id: Exclude<MigrationPhase, "complete">; label: string }[] = [
   { id: "apply", label: "Create resources" },
 ]
 
-function percent(done: number, total: number): number {
-  return total === 0 ? 100 : Math.round((done / total) * 100)
+// An empty total reads as done only when the copy has succeeded.
+function percent(done: number, total: number, status: string): number {
+  if (total === 0) {
+    return status === "succeeded" ? 100 : 0
+  }
+
+  return Math.round((done / total) * 100)
 }
 
 function Done({ children }: { children: ReactNode }) {
@@ -148,7 +153,7 @@ function VolumeRow({
       </div>
       <Progress
         aria-label={`${volume.Name} copy`}
-        value={percent(volume.BlocksChecked, volume.BlocksTotal)}
+        value={percent(volume.BlocksChecked, volume.BlocksTotal, volume.Status)}
       />
       {result}
     </li>
@@ -172,7 +177,11 @@ function BucketRow({ bucket }: { bucket: BucketCopy }) {
       </div>
       <Progress
         aria-label={`${bucket.SourceBucket} copy`}
-        value={percent(bucket.ObjectsCopied, bucket.ObjectsTotal)}
+        value={percent(
+          bucket.ObjectsCopied,
+          bucket.ObjectsTotal,
+          bucket.Status,
+        )}
       />
       {bucket.Status === "succeeded" ? (
         <Done>Copied to {bucket.TargetBucket}</Done>

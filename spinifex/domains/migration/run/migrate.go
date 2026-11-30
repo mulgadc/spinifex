@@ -111,8 +111,7 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 			return bound, nil
 		}
 	}
-	proj, err := generate.Generate(a.Map, generate.Options{MigrationID: id, AccountID: p.AccountID, Region: s.Config.Region,
-		Endpoints: s.Config.Endpoints, GuestS3Endpoint: s.Config.GuestS3Endpoint, CAPEM: s.Config.CAPEM, AZMap: a.Summary.AZMap})
+	proj, err := s.generate(a, p.AccountID, id)
 	if err != nil {
 		return "", refused("%s", err.Error())
 	}
@@ -147,11 +146,90 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 	}
 	s.live[p.AccountID+"/"+id] = m
 	s.mu.Unlock()
-	go s.runMigration(m, a, rec, proj, lc)
+	go s.runMigration(m, func(ctx context.Context) error { return s.migrate(ctx, m, a, rec, proj, lc) })
 	return id, nil
 }
 
-func (s *Service) runMigration(m *Migration, a *Assessment, rec connect.Record, proj *generate.Project, lc localCredentials) {
+func (s *Service) generate(a *Assessment, accountID, id string) (*generate.Project, error) {
+	return generate.Generate(a.Map, generate.Options{MigrationID: id, AccountID: accountID, Region: s.Config.Region,
+		Endpoints: s.Config.Endpoints, GuestS3Endpoint: s.Config.GuestS3Endpoint, CAPEM: s.Config.CAPEM, AZMap: a.Summary.AZMap})
+}
+
+// RetryMigration runs the plan and the apply of a failed migration again in its
+// project directory and state, with the data it already copied.
+func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID string) error {
+	m, err := s.Store.GetMigration(ctx, p.AccountID, migrationID)
+	if err != nil {
+		return err
+	}
+	if m.Status != StatusFailed {
+		return refused("migration %s has not failed", migrationID)
+	}
+	results, ok := copiedResults(m)
+	if !ok {
+		return refused("migration %s did not finish its copy; start a new migration", migrationID)
+	}
+	a, err := s.Store.GetAssessment(ctx, p.AccountID, m.AssessmentID)
+	if err != nil {
+		return err
+	}
+	if a.Map == nil || a.Summary == nil {
+		return refused("assessment %s is not complete", m.AssessmentID)
+	}
+	proj, err := s.generate(a, p.AccountID, migrationID)
+	if err != nil {
+		return refused("%s", err.Error())
+	}
+	lc, err := s.mintLocal(p)
+	if err != nil {
+		return err
+	}
+	key := p.AccountID + "/" + migrationID
+	s.mu.Lock()
+	if s.live == nil {
+		s.live = map[string]*Migration{}
+	}
+	if s.live[key] != nil {
+		s.mu.Unlock()
+		return refused("migration %s is running", migrationID)
+	}
+	m.Status, m.Phase, m.StatusMessage, m.FinishedAt = StatusRunning, PhasePlan, "Planning the generated project", 0
+	s.live[key] = m
+	s.mu.Unlock()
+	if err := s.Store.PutMigration(ctx, m); err != nil {
+		s.mu.Lock()
+		delete(s.live, key)
+		s.mu.Unlock()
+		return err
+	}
+	go s.runMigration(m, func(ctx context.Context) error { return s.apply(ctx, m, proj, results, lc, a.Map) })
+	return nil
+}
+
+// copiedResults returns the copy results of a migration whose every copy succeeded.
+func copiedResults(m *Migration) (generate.CopyResults, bool) {
+	r := generate.CopyResults{RootAMI: map[string]string{}, Volumes: map[string]string{}}
+	for _, b := range m.Buckets {
+		if b.Status != StatusSucceeded {
+			return r, false
+		}
+	}
+	for _, v := range m.Volumes {
+		switch {
+		case v.Status != StatusSucceeded:
+			return r, false
+		case v.Root && v.ImageID != "":
+			r.RootAMI[v.Address] = v.ImageID
+		case !v.Root && v.TargetVolumeID != "":
+			r.Volumes[v.Address] = v.TargetVolumeID
+		default:
+			return r, false
+		}
+	}
+	return r, true
+}
+
+func (s *Service) runMigration(m *Migration, work func(context.Context) error) {
 	ctx, cancel := context.WithTimeout(s.background(), 12*time.Hour)
 	defer cancel()
 	defer func() {
@@ -172,7 +250,7 @@ func (s *Service) runMigration(m *Migration, a *Assessment, rec connect.Record, 
 			}
 		}
 	}()
-	err := s.migrate(ctx, m, a, rec, proj, lc)
+	err := work(ctx)
 	close(stop)
 	s.update(m, func(m *Migration) {
 		m.FinishedAt = s.now().UnixMilli()

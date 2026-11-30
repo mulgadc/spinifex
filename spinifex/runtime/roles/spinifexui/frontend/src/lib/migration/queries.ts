@@ -167,6 +167,17 @@ export function useStartMigration() {
   })
 }
 
+export function useRetryMigration() {
+  const client = useMigrationClient()
+  const invalidate = useInvalidate()
+
+  return useMutation({
+    mutationFn: async (migrationId: string) =>
+      await client.RetryMigration({ MigrationId: migrationId }),
+    onSuccess: invalidate,
+  })
+}
+
 export function useConnections() {
   return useQuery(connectionsQueryOptions(useMigrationClient()))
 }

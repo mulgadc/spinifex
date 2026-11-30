@@ -335,6 +335,10 @@ export interface StartMigrationInput {
   ClientToken: string
 }
 
+export interface RetryMigrationInput {
+  MigrationId: string
+}
+
 export interface DescribeMigrationsInput {
   MigrationIds?: string[]
   NextToken?: string

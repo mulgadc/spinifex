@@ -57,6 +57,7 @@ var actions = map[string]handler{
 	"DescribeAssessments":   describeAssessments,
 	"GetAssessmentResults":  getAssessmentResults,
 	"StartMigration":        startMigration,
+	"RetryMigration":        retryMigration,
 	"DescribeMigrations":    describeMigrations,
 	"GetMigrationFile":      getMigrationFile,
 	"VerifyMigration":       verifyMigration,

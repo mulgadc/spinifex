@@ -1270,6 +1270,17 @@ export function createMockMigrationClient(
       return await Promise.resolve({ MigrationId: id })
     },
 
+    async RetryMigration({ MigrationId }) {
+      // Sample runs never fail, so there is nothing to retry.
+      return await Promise.reject(
+        new SignedFetchError(
+          `RetryMigration failed: 400 - migration ${MigrationId} has not failed`,
+          "MigrationNotFailed",
+          400,
+        ),
+      )
+    },
+
     async DescribeMigrations({ MigrationIds }) {
       const runs = state.migrations.filter(
         (m) => !MigrationIds || MigrationIds.includes(m.MigrationId),

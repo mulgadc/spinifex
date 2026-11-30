@@ -17,6 +17,7 @@ import type {
   GetAssessmentResultsInput,
   GetAssessmentResultsOutput,
   StartAssessmentInput,
+  RetryMigrationInput,
   StartMigrationInput,
   WorkloadCheck,
 } from "./types"
@@ -71,6 +72,10 @@ export interface CopyTaskActions {
 export interface MigrationRunActions {
   StartMigration: (
     input: StartMigrationInput,
+  ) => Promise<{ MigrationId: string }>
+  // Runs the plan and the apply of a failed run again, with its copied data.
+  RetryMigration: (
+    input: RetryMigrationInput,
   ) => Promise<{ MigrationId: string }>
   DescribeMigrations: (
     input: DescribeMigrationsInput,

@@ -24,6 +24,7 @@ type Jobs interface {
 	GetAssessment(ctx context.Context, accountID, id string) (*run.Assessment, error)
 	ListAssessments(ctx context.Context, accountID string) ([]run.Assessment, error)
 	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
+	RetryMigration(ctx context.Context, p run.Principal, migrationID string) error
 	GetMigration(ctx context.Context, accountID, id string) (*run.Migration, error)
 	ListMigrations(ctx context.Context, accountID string) ([]run.Migration, error)
 	Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error)
@@ -324,6 +325,24 @@ func startMigration(ctx context.Context, d Deps, accountID string, body []byte) 
 		return nil, err
 	}
 	return map[string]string{"MigrationId": id}, nil
+}
+
+func retryMigration(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct{ MigrationId string }
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := required("MigrationId", in.MigrationId); err != nil {
+		return nil, err
+	}
+	p, err := principal(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.Jobs.RetryMigration(ctx, p, in.MigrationId); err != nil {
+		return nil, err
+	}
+	return map[string]string{"MigrationId": in.MigrationId}, nil
 }
 
 // fileURI names a generated file for the console's download call.

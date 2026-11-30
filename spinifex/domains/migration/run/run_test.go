@@ -146,3 +146,26 @@ func TestWriteProjectMakesSubdirectoriesAndStaysInside(t *testing.T) {
 		t.Fatal("writeProject accepted a name outside the project")
 	}
 }
+
+func TestCopiedResultsNeedsEveryCopy(t *testing.T) {
+	m := &Migration{
+		Buckets: []BucketCopy{{Address: "aws_s3_bucket.a", Status: StatusSucceeded}},
+		Volumes: []VolumeCopy{
+			{CopyItem: generate.CopyItem{Address: "aws_instance.web", Root: true}, Status: StatusSucceeded, ImageID: "ami-1"},
+			{CopyItem: generate.CopyItem{Address: "aws_ebs_volume.data"}, Status: StatusSucceeded, TargetVolumeID: "vol-1"},
+		},
+	}
+	r, ok := copiedResults(m)
+	require.True(t, ok)
+	assert.Equal(t, map[string]string{"aws_instance.web": "ami-1"}, r.RootAMI)
+	assert.Equal(t, map[string]string{"aws_ebs_volume.data": "vol-1"}, r.Volumes)
+
+	m.Volumes[1].Status = StatusFailed
+	_, ok = copiedResults(m)
+	assert.False(t, ok, "a failed volume copy cannot be retried from the apply")
+
+	m.Volumes[1].Status = StatusSucceeded
+	m.Volumes[0].ImageID = ""
+	_, ok = copiedResults(m)
+	assert.False(t, ok, "a root without its AMI cannot be retried from the apply")
+}

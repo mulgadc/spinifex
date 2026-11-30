@@ -25,6 +25,7 @@ import type { MigrationFlow } from "@/lib/migration/flow"
 import {
   useAssessmentResults,
   useDownload,
+  useRetryMigration,
   useStartMigration,
 } from "@/lib/migration/queries"
 import type {
@@ -346,8 +347,12 @@ function Downloads({ run }: { run: MigrationRun }) {
   )
 }
 
+// A run that failed after its copy keeps its data and retries from the plan.
 function Failed({ run }: { run: MigrationRun }) {
   const start = useStartMigration()
+  const retry = useRetryMigration()
+  const copied = run.Phase === "plan" || run.Phase === "apply"
+  const action = copied ? retry : start
 
   return (
     <div className="flex flex-col gap-2" data-testid="migration-failed">
@@ -355,14 +360,18 @@ function Failed({ run }: { run: MigrationRun }) {
         error={new Error(run.StatusMessage)}
         msg="The migration stopped"
       />
-      {start.error && (
-        <ErrorBanner error={start.error} msg="Could not start the migration" />
+      {action.error && (
+        <ErrorBanner error={action.error} msg="Could not start the migration" />
       )}
       <div>
         <Button
-          disabled={start.isPending}
+          disabled={action.isPending}
           onClick={() => {
-            start.mutate(run.AssessmentId)
+            if (copied) {
+              retry.mutate(run.MigrationId)
+            } else {
+              start.mutate(run.AssessmentId)
+            }
           }}
           variant="outline"
         >

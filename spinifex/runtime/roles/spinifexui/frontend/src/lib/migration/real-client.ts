@@ -100,6 +100,8 @@ export const realAssessmentActions: AssessmentActions = {
 export const realMigrationActions: MigrationRunActions = {
   StartMigration: async (input) =>
     await call("StartMigration", JSON.stringify(input)),
+  RetryMigration: async (input) =>
+    await call("RetryMigration", JSON.stringify(input)),
   DescribeMigrations: async (input) =>
     await call("DescribeMigrations", JSON.stringify(input)),
 }

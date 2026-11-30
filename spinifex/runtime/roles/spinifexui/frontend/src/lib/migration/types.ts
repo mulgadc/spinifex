@@ -18,17 +18,27 @@ export interface Connection {
   Name: string
   Status: ConnectionStatus
   CreatedAt: number
-  QuickCreateUrl: string
-  TemplateUrl: string
   CertificateSubject: string
-  // Proposal: the stack sends its ARNs to a one-time upload URL, and Spinifex
-  // polls for them; this says how far that has gone.
+  // The AWS console page where the customer uploads the template.
+  CreateStackUrl: string
+  // The name the console saves the connection's template under.
+  TemplateFileName: string
+  // Mock only: the stand-in AWS page plays the stack creation.
   SetupStage?: "waiting-for-stack" | "stack-creating" | "verifying"
   // Bound by the first successful verification, from the connection code.
   AwsAccountId?: string
   Region?: string
+  TrustAnchorArn?: string
+  ProfileArn?: string
   DiscoveryRoleArn?: string
   DataRoleArn?: string
+  CallerArn?: string
+}
+
+// A connection with the CloudFormation template made for it.
+export interface ConnectionTemplate {
+  Connection: Connection
+  TemplateBody: string
 }
 
 export interface CreateConnectionInput {

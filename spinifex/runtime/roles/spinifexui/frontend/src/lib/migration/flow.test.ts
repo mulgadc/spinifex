@@ -19,8 +19,8 @@ function connection(id: string, status: Connection["Status"]): Connection {
     Name: id,
     Status: status,
     CreatedAt: 0,
-    TemplateUrl: "",
-    QuickCreateUrl: "",
+    CreateStackUrl: "",
+    TemplateFileName: "",
     CertificateSubject: "",
   }
 }

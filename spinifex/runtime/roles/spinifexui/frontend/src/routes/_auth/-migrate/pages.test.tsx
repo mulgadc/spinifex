@@ -22,7 +22,7 @@ import { MigrationClientContext } from "@/lib/migration/queries"
 import { SPIKE_FIXTURE } from "@/lib/migration/spike-fixture"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
-import { ConnectPage } from "./connect-page"
+import { CONNECT_INSTRUCTIONS, ConnectPage } from "./connect-page"
 import { DiscoverPage } from "./discover-page"
 import { ResultPage } from "./result-page"
 import { RunPage } from "./run-page"
@@ -75,19 +75,34 @@ describe("migration pages", () => {
   })
 
   describe("ConnectPage", () => {
-    it("waits for the stack with no code to paste, then shows the account", async () => {
+    it("downloads the template, opens the AWS console and asks for the code", async () => {
       const user = userEvent.setup()
-      const view = renderPage(<ConnectPage />)
 
+      const tab: Pick<Window, "close" | "opener"> & {
+        location: { href: string }
+      } = { location: { href: "" }, opener: {}, close: vi.fn() }
+
+      vi.spyOn(window, "open").mockReturnValue(
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: the page uses only these fields
+        tab as Window,
+      )
+
+      const createUrl = vi
+        .spyOn(URL, "createObjectURL")
+        .mockReturnValue("blob:template")
+
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(vi.fn())
+
+      const click = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(vi.fn())
+
+      renderPage(<ConnectPage />)
       await user.click(await screen.findByTestId("connect-aws"))
 
       await expect(
-        screen.findByText(/Waiting for the stack/u),
+        screen.findByText(CONNECT_INSTRUCTIONS),
       ).resolves.toBeInTheDocument()
-      expect(screen.queryByLabelText("Connection code")).not.toBeInTheDocument()
-      expect(screen.queryByLabelText(/account id/iu)).not.toBeInTheDocument()
-
-      view.unmount()
 
       const { Connections } = await client.DescribeConnections({})
       const [pending] = Connections
@@ -96,30 +111,25 @@ describe("migration pages", () => {
         throw new Error("Connect made no connection")
       }
 
-      client.stackCreated(pending.ConnectionId)
-      clock += STACK_CREATE_MS + VERIFY_MS
-      renderPage(<ConnectPage />)
-
-      const card = await screen.findByTestId("connected")
-
-      expect(card).toHaveTextContent(
-        `${SPIKE_FIXTURE.Source.AwsAccountId.replaceAll(/(?<group>\d{4})(?=\d)/gu, "$<group>-")}, ${SPIKE_FIXTURE.Source.Region}`,
+      expect(click).toHaveBeenCalledOnce()
+      expect(click.mock.contexts[0]).toHaveProperty(
+        "download",
+        `spinifex-migration-connect-${pending.ConnectionId}.yaml`,
       )
+      expect(createUrl).toHaveBeenCalledOnce()
+      expect(tab.location.href).toBe(pending.CreateStackUrl)
+      expect(tab.opener).toBeNull()
+      expect(screen.getByLabelText("Connection code")).toBeInTheDocument()
     })
 
-    it("keeps the pasted code as a fallback that refuses a damaged code", async () => {
+    it("shows the reason when the code is refused", async () => {
       const user = userEvent.setup()
 
       await client.CreateConnection({ Name: "spinny-shop", ClientToken: "c" })
       renderPage(<ConnectPage />)
 
-      await user.click(
-        await screen.findByRole("button", {
-          name: /Paste a connection code/u,
-        }),
-      )
       await user.type(
-        screen.getByLabelText("Connection code"),
+        await screen.findByLabelText("Connection code"),
         "spxmig1.damaged",
       )
       await user.click(screen.getByRole("button", { name: "Verify code" }))
@@ -127,10 +137,11 @@ describe("migration pages", () => {
       await expect(
         screen.findByText("The code was not accepted"),
       ).resolves.toBeInTheDocument()
+      expect(screen.getByText(/the connection code is damaged/u)).toBeVisible()
       expect(screen.queryByTestId("connected")).not.toBeInTheDocument()
     })
 
-    it("accepts the sample code through the fallback", async () => {
+    it("turns green with the account of the code", async () => {
       const user = userEvent.setup()
 
       const { Connection } = await client.CreateConnection({
@@ -139,20 +150,21 @@ describe("migration pages", () => {
       })
 
       renderPage(<ConnectPage />)
-      await user.click(
-        await screen.findByRole("button", {
-          name: /Paste a connection code/u,
-        }),
-      )
       await user.type(
-        screen.getByLabelText("Connection code"),
+        await screen.findByLabelText("Connection code"),
         sampleConnectionCode(Connection.ConnectionId),
       )
       await user.click(screen.getByRole("button", { name: "Verify code" }))
 
-      await expect(
-        screen.findByTestId("connected"),
-      ).resolves.toBeInTheDocument()
+      const card = await screen.findByTestId("connected")
+
+      expect(card).toHaveTextContent(
+        `${SPIKE_FIXTURE.Source.AwsAccountId.replaceAll(/(?<group>\d{4})(?=\d)/gu, "$<group>-")}, ${SPIKE_FIXTURE.Source.Region}`,
+      )
+      expect(screen.getByTestId("live-badge")).toBeInTheDocument()
+      expect(
+        screen.getByText(/next steps of this preview show sample data/u),
+      ).toBeVisible()
     })
   })
 

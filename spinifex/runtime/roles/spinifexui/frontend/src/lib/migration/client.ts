@@ -1,6 +1,7 @@
 import type {
   BundleObject,
   Connection,
+  ConnectionTemplate,
   CopyTask,
   CreateConnectionInput,
   CreateCopyTaskInput,
@@ -25,7 +26,10 @@ import type {
 export interface ConnectionActions {
   CreateConnection: (
     input: CreateConnectionInput,
-  ) => Promise<{ Connection: Connection }>
+  ) => Promise<ConnectionTemplate>
+  GetConnectionTemplate: (input: {
+    ConnectionId: string
+  }) => Promise<ConnectionTemplate>
   VerifyConnection: (input: {
     ConnectionId: string
     ConnectionCode: string
@@ -33,6 +37,9 @@ export interface ConnectionActions {
   DescribeConnections: (
     input: DescribeConnectionsInput,
   ) => Promise<DescribeConnectionsOutput>
+  DeleteConnection: (input: {
+    ConnectionId: string
+  }) => Promise<{ Connection: Connection }>
 }
 
 export interface AssessmentActions {

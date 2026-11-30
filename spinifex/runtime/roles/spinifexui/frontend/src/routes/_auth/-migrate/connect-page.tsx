@@ -2,8 +2,8 @@ import {
   ArrowRight,
   CircleCheck,
   Cloud,
+  Download,
   ExternalLink,
-  LoaderCircle,
 } from "lucide-react"
 import { useState } from "react"
 
@@ -19,8 +19,9 @@ import {
 } from "@/components/ui/card"
 import { Field } from "@/components/ui/field"
 import { Textarea } from "@/components/ui/textarea"
-import { sampleConnectionCode } from "@/lib/migration/mock-client"
 import {
+  saveTextFile,
+  useConnectionTemplate,
   useCreateConnection,
   useVerifyConnection,
 } from "@/lib/migration/queries"
@@ -34,21 +35,21 @@ export function formatAccount(id: string | undefined): string {
   return id?.replaceAll(/(?<group>\d{4})(?=\d)/gu, "$<group>-") ?? ""
 }
 
-const SETUP_TEXT: Record<NonNullable<Connection["SetupStage"]>, string> = {
-  "waiting-for-stack":
-    "Waiting for the stack. Choose Create stack in the AWS tab; this card updates by itself.",
-  "stack-creating": "AWS is creating the stack.",
-  verifying: "Verifying read-only access.",
-}
+export const CONNECT_INSTRUCTIONS =
+  "Upload the downloaded template, create the stack, then paste the ConnectionCode output here."
 
 function PasteCode({ connection }: { connection: Connection }) {
   const [code, setCode] = useState("")
   const verify = useVerifyConnection()
 
   return (
-    <div className="flex flex-col gap-3 border-t pt-4" data-testid="paste-code">
+    <div className="flex flex-col gap-3" data-testid="paste-code">
       {verify.error && (
-        <ErrorBanner error={verify.error} msg="The code was not accepted" />
+        <ErrorBanner
+          className="mb-0"
+          error={verify.error}
+          msg="The code was not accepted"
+        />
       )}
       <Field>
         <FieldLabel id="connection-code" label="Connection code" />
@@ -58,14 +59,15 @@ function PasteCode({ connection }: { connection: Connection }) {
           onChange={(event) => {
             setCode(event.target.value)
           }}
-          placeholder="From the stack's Outputs tab, key ConnectionCode"
+          placeholder="spxmig1. ... (stack Outputs tab, key ConnectionCode)"
           rows={3}
           value={code}
           variant="code"
         />
       </Field>
-      <div className="flex flex-wrap gap-2">
+      <div>
         <Button
+          data-testid="verify-code"
           disabled={code.trim() === "" || verify.isPending}
           onClick={() => {
             verify.mutate({
@@ -75,17 +77,7 @@ function PasteCode({ connection }: { connection: Connection }) {
           }}
           size="sm"
         >
-          Verify code
-        </Button>
-        <Button
-          onClick={() => {
-            setCode(sampleConnectionCode(connection.ConnectionId))
-            verify.reset()
-          }}
-          size="sm"
-          variant="outline"
-        >
-          Fill sample code (mock)
+          {verify.isPending ? "Verifying with AWS..." : "Verify code"}
         </Button>
       </div>
     </div>
@@ -93,46 +85,66 @@ function PasteCode({ connection }: { connection: Connection }) {
 }
 
 function Waiting({ connection }: { connection: Connection }) {
-  const [paste, setPaste] = useState(false)
-  const stage = connection.SetupStage ?? "waiting-for-stack"
+  const template = useConnectionTemplate()
 
   return (
-    <div className="flex flex-col gap-3">
-      <div
-        className="flex items-center gap-2 text-sm"
-        data-testid="connect-waiting"
-      >
-        <LoaderCircle
-          aria-hidden
-          className="size-4 animate-spin text-muted-foreground"
-        />
-        {SETUP_TEXT[stage]}
-      </div>
+    <div className="flex flex-col gap-4" data-testid="connect-waiting">
+      <p className="text-sm">{CONNECT_INSTRUCTIONS}</p>
+      <ol className="list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
+        <li>
+          In the AWS tab, choose <strong>Upload a template file</strong> and
+          select <code>{connection.TemplateFileName}</code>.
+        </li>
+        <li>
+          Choose <strong>Next</strong>, enter a stack name, accept that the
+          stack creates IAM resources, and choose <strong>Submit</strong>.
+        </li>
+        <li>
+          When the stack is <strong>CREATE_COMPLETE</strong>, open its{" "}
+          <strong>Outputs</strong> tab and copy the{" "}
+          <strong>ConnectionCode</strong> value.
+        </li>
+      </ol>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-        {stage === "waiting-for-stack" && (
-          <a
-            className="inline-flex items-center gap-1 text-muted-foreground underline-offset-4 hover:underline"
-            href={connection.QuickCreateUrl}
-            rel="opener"
-            target="_blank"
-          >
-            <ExternalLink aria-hidden className="size-3" />
-            Open the AWS page again
-          </a>
-        )}
-        {!paste && (
-          <button
-            className="text-muted-foreground underline-offset-4 hover:underline"
-            onClick={() => {
-              setPaste(true)
-            }}
-            type="button"
-          >
-            Can&apos;t connect automatically? Paste a connection code
-          </button>
-        )}
+        <button
+          className="inline-flex items-center gap-1 text-muted-foreground underline-offset-4 hover:underline"
+          data-testid="download-template"
+          disabled={template.isPending}
+          onClick={() => {
+            template.mutate(connection.ConnectionId, {
+              onSuccess: (out) => {
+                saveTextFile(out.Connection.TemplateFileName, out.TemplateBody)
+              },
+            })
+          }}
+          type="button"
+        >
+          <Download aria-hidden className="size-3" />
+          Download the template again
+        </button>
+        <a
+          className="inline-flex items-center gap-1 text-muted-foreground underline-offset-4 hover:underline"
+          href={connection.CreateStackUrl}
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          <ExternalLink aria-hidden className="size-3" />
+          Open the AWS console again
+        </a>
       </div>
-      {paste && <PasteCode connection={connection} />}
+      {template.error && (
+        <ErrorBanner
+          className="mb-0"
+          error={template.error}
+          msg="Could not read the template"
+        />
+      )}
+      <div className="border-t pt-4">
+        <PasteCode connection={connection} />
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Spinifex signs in to AWS as {connection.CertificateSubject}.
+      </p>
     </div>
   )
 }
@@ -141,22 +153,33 @@ function Connected({ connection }: { connection: Connection }) {
   const navigate = useMigrateNavigate()
 
   return (
-    <div
-      className="flex flex-wrap items-center justify-between gap-4"
-      data-testid="connected"
-    >
-      <div className="flex items-center gap-2 rounded-md bg-success-subtle px-3 py-2 text-sm font-medium text-success-foreground">
-        <CircleCheck aria-hidden className="size-4" />
-        Connected: {formatAccount(connection.AwsAccountId)}, {connection.Region}
-      </div>
-      <Button
-        onClick={() => {
-          navigate("/migrate/discover")
-        }}
+    <div className="flex flex-col gap-3">
+      <div
+        className="flex flex-wrap items-center justify-between gap-4"
+        data-testid="connected"
       >
-        Continue
-        <ArrowRight data-icon="inline-end" />
-      </Button>
+        <div className="flex items-center gap-2 rounded-md bg-success-subtle px-3 py-2 text-sm font-medium text-success-foreground">
+          <CircleCheck aria-hidden className="size-4" />
+          Connected: {formatAccount(connection.AwsAccountId)},{" "}
+          {connection.Region}
+        </div>
+        <Button
+          onClick={() => {
+            navigate("/migrate/discover")
+          }}
+        >
+          Continue
+          <ArrowRight data-icon="inline-end" />
+        </Button>
+      </div>
+      {connection.CallerArn && (
+        <p className="text-xs text-muted-foreground">
+          AWS confirmed the identity {connection.CallerArn}.
+        </p>
+      )}
+      <p className="text-xs text-muted-foreground">
+        The next steps of this preview show sample data, not this account.
+      </p>
     </div>
   )
 }
@@ -165,14 +188,17 @@ function Start() {
   const create = useCreateConnection()
 
   // The tab opens inside the click, so the browser does not block it, and
-  // goes to the stack page once the connection exists.
+  // goes to the AWS page once the template is saved.
   function connect() {
     const tab = window.open("", "_blank")
 
     create.mutate("aws-account", {
-      onSuccess: ({ Connection: created }) => {
+      onSuccess: ({ Connection: created, TemplateBody }) => {
+        saveTextFile(created.TemplateFileName, TemplateBody)
+
         if (tab) {
-          tab.location.href = created.QuickCreateUrl
+          tab.opener = null
+          tab.location.href = created.CreateStackUrl
         }
       },
       onError: () => {
@@ -191,8 +217,8 @@ function Start() {
       )}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <p className="text-sm text-muted-foreground">
-          A new tab opens AWS, where one CloudFormation stack grants read-only
-          access.
+          Spinifex downloads a CloudFormation template and opens the AWS
+          console. One stack grants read-only access.
         </p>
         <Button
           data-testid="connect-aws"
@@ -221,7 +247,7 @@ export function ConnectPage() {
                 Connect AWS account
               </CardTitle>
               <CardDescription>
-                Read-only. No access keys. Revoke at any time.
+                Read-only. No access keys. Delete the stack to revoke.
               </CardDescription>
             </CardHeader>
             <CardContent>

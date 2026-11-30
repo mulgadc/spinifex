@@ -48,8 +48,10 @@ async function activeConnection(source: MockMigrationClient): Promise<string> {
 function connectionGroup(source: MockMigrationClient): ConnectionActions {
   return {
     CreateConnection: source.CreateConnection,
+    GetConnectionTemplate: source.GetConnectionTemplate,
     VerifyConnection: source.VerifyConnection,
     DescribeConnections: source.DescribeConnections,
+    DeleteConnection: source.DeleteConnection,
   }
 }
 

@@ -111,6 +111,9 @@ export type MockMigrationClient = MigrationClient & {
   reset: () => void
   // Stands in for the stack's upload of its ARNs, which AWS does in the real flow.
   stackCreated: (connectionId: string) => void
+  // Copies a connection that the backend owns, so that the later mocked
+  // steps can run from it.
+  adoptConnection: (connection: Connection) => void
 }
 
 function emptyState(): MockState {
@@ -213,6 +216,16 @@ function isCodeBody(value: unknown): value is CodeBody {
     "DiscoveryRoleArn" in value &&
     (!("DataRoleArn" in value) || typeof value.DataRoleArn === "string")
   )
+}
+
+function mockTemplate(connectionId: string): string {
+  return [
+    "# Mock template from the Spinifex console preview. Do not create it in AWS.",
+    'AWSTemplateFormatVersion: "2010-09-09"',
+    `Description: Mock connection ${connectionId}`,
+    "Resources: {}",
+    "",
+  ].join("\n")
 }
 
 // A connection code as the stack output would hold it, for the mock only.
@@ -807,7 +820,12 @@ export function createMockMigrationClient(
       const existing = byToken(ClientToken)
 
       if (existing) {
-        return { Connection: findConnection("CreateConnection", existing) }
+        const connection = findConnection("CreateConnection", existing)
+
+        return {
+          Connection: connection,
+          TemplateBody: mockTemplate(connection.ConnectionId),
+        }
       }
 
       const id = newId("conn")
@@ -817,10 +835,9 @@ export function createMockMigrationClient(
         Name,
         Status: "pending",
         CreatedAt: now(),
-        TemplateUrl:
-          "https://<template-bucket>.s3.amazonaws.com/spinifex-migration/connect-v1.yaml",
-        // The mock opens its own stand-in for the AWS quick-create page.
-        QuickCreateUrl: `/migrate/aws-stack?connection=${id}`,
+        // The mock opens its own stand-in for the AWS create-stack page.
+        CreateStackUrl: `/migrate/aws-stack?connection=${id}`,
+        TemplateFileName: `spinifex-migration-connect-${id}.yaml`,
         CertificateSubject: `CN=spx-${id}, OU=<spinifex-account>, O=spinifex-migration-<cluster-id>`,
       }
 
@@ -828,7 +845,28 @@ export function createMockMigrationClient(
       remember(ClientToken, id)
       save()
 
-      return await Promise.resolve({ Connection: connection })
+      return await Promise.resolve({
+        Connection: connection,
+        TemplateBody: mockTemplate(id),
+      })
+    },
+
+    async GetConnectionTemplate({ ConnectionId }) {
+      const connection = findConnection("GetConnectionTemplate", ConnectionId)
+
+      return await Promise.resolve({
+        Connection: { ...connection },
+        TemplateBody: mockTemplate(ConnectionId),
+      })
+    },
+
+    async DeleteConnection({ ConnectionId }) {
+      const connection = findConnection("DeleteConnection", ConnectionId)
+
+      connection.Status = "deleted"
+      save()
+
+      return await Promise.resolve({ Connection: { ...connection } })
     },
 
     async VerifyConnection({ ConnectionId, ConnectionCode }) {
@@ -1240,6 +1278,20 @@ export function createMockMigrationClient(
       return await Promise.resolve({
         Migrations: runs.map((m) => migrationView(m)),
       })
+    },
+
+    adoptConnection(connection) {
+      const index = state.connections.findIndex(
+        (c) => c.ConnectionId === connection.ConnectionId,
+      )
+
+      if (index === -1) {
+        state.connections.push({ ...connection })
+      } else {
+        state.connections[index] = { ...connection }
+      }
+
+      save()
     },
 
     stackCreated(connectionId) {

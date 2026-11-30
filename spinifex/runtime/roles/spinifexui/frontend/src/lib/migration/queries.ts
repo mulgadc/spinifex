@@ -71,9 +71,10 @@ export function connectionsQueryOptions(client: MigrationClient) {
 
       return newestFirst(connections)
     },
-    // A pending connection turns active once its stack has sent its ARNs.
+    // Only the mock's stand-in stack turns a connection active by itself; a
+    // real one turns active when the customer pastes the code.
     refetchInterval: (query) =>
-      query.state.data?.[0]?.Status === "pending" ? POLL_MS : false,
+      query.state.data?.[0]?.SetupStage === undefined ? false : POLL_MS,
   })
 }
 
@@ -245,6 +246,26 @@ export function useCreateConnection() {
       }),
     onSuccess: invalidate,
   })
+}
+
+export function useConnectionTemplate() {
+  const client = useMigrationClient()
+
+  return useMutation({
+    mutationFn: async (connectionId: string) =>
+      await client.GetConnectionTemplate({ ConnectionId: connectionId }),
+  })
+}
+
+// Saves text as a file in the browser.
+export function saveTextFile(fileName: string, text: string): void {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/yaml" }))
+  const anchor = document.createElement("a")
+
+  anchor.href = url
+  anchor.download = fileName
+  anchor.click()
+  URL.revokeObjectURL(url)
 }
 
 export function useVerifyConnection() {

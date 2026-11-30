@@ -4,6 +4,7 @@ import { z } from "zod"
 
 import { getCredentials } from "@/lib/auth"
 import {
+  type ConnectionActions,
   createMigrationClient,
   type MigrationClient,
 } from "@/lib/migration/client"
@@ -15,7 +16,9 @@ import {
   type MockMigrationClient,
 } from "@/lib/migration/mock-client"
 import { migrationKeys } from "@/lib/migration/queries"
+import { realConnectionActions } from "@/lib/migration/real-client"
 import { claimStorage, sessionTag } from "@/lib/migration/session-scope"
+import type { Connection } from "@/lib/migration/types"
 
 interface SessionClient {
   tag: string
@@ -25,8 +28,39 @@ interface SessionClient {
 
 let current: SessionClient | undefined
 
-// Every action is mocked until a backend slice passes its real group here.
-// The mock and the flow state belong to one signed-in session.
+// The connection actions are real. Each connection the backend returns is
+// copied into the mock, so the later steps run on sample data from it.
+export function connectionGroup(
+  mock: MockMigrationClient,
+  real: ConnectionActions,
+): ConnectionActions {
+  function adopt(connections: Connection[]) {
+    for (const connection of connections) {
+      mock.adoptConnection(connection)
+    }
+  }
+
+  return {
+    ...real,
+    async VerifyConnection(input) {
+      const out = await real.VerifyConnection(input)
+
+      adopt([out.Connection])
+
+      return out
+    },
+    async DescribeConnections(input) {
+      const out = await real.DescribeConnections(input)
+
+      adopt(out.Connections)
+
+      return out
+    },
+  }
+}
+
+// Every other action is mocked until a backend slice passes its real group
+// here. The mock and the flow state belong to one signed-in session.
 function forSession(): SessionClient {
   const tag = sessionTag(getCredentials()?.accessKeyId)
 
@@ -37,7 +71,13 @@ function forSession(): SessionClient {
 
     const mock = createMockMigrationClient({ storage: sessionStorage })
 
-    current = { tag, mock, client: createMigrationClient(mock, {}) }
+    current = {
+      tag,
+      mock,
+      client: createMigrationClient(mock, {
+        connection: connectionGroup(mock, realConnectionActions),
+      }),
+    }
   }
 
   return current
@@ -51,7 +91,18 @@ export function useResetMock(): () => Promise<void> {
   const queryClient = useQueryClient()
 
   return async () => {
-    forSession().mock.reset()
+    const { client, mock } = forSession()
+    const { Connections } = await client.DescribeConnections({})
+
+    // Start over ends the Spinifex side of every open connection. The stack
+    // in AWS stays until the customer deletes it.
+    await Promise.all(
+      Connections.filter((c) => c.Status !== "deleted").map(
+        async (c) =>
+          await client.DeleteConnection({ ConnectionId: c.ConnectionId }),
+      ),
+    )
+    mock.reset()
     resetLocalFlow()
     await queryClient.invalidateQueries({ queryKey: migrationKeys.all })
   }

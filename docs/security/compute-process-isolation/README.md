@@ -67,10 +67,10 @@ launch without a daemon restart.
 ## When existing guests receive the protection
 
 The guarantee applies to QEMU processes launched after the upgrade. Guests
-running across a daemon-only restart keep their capability sets until they
-are stopped and started: `KillMode=process` means the daemon's restart does
-not signal guest QEMU processes, and there are no automatic restarts
-(ADR-0003:S7). Stop and start the guest to move it under the wrapper.
+running across it keep their capability sets until their next stop and
+start: `KillMode=process` means the daemon's restart does not signal guest
+QEMU processes, and there are no automatic restarts (ADR-0003:S7) — the
+timing of any restart stays with the operator.
 
 ## Verifying a running guest
 

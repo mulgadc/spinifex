@@ -2,7 +2,6 @@ package volume
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
@@ -66,18 +65,7 @@ func AttachVolume(ctx context.Context, input *ec2.AttachVolumeInput, natsConn *n
 		},
 	}
 
-	jsonData, err := json.Marshal(command)
-	if err != nil {
-		slog.ErrorContext(ctx, "AttachVolume: Failed to marshal command", "err", err)
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	subject := ec2v1.InstanceCommandSubject(instanceID)
-	reqMsg := nats.NewMsg(subject)
-	reqMsg.Data = jsonData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 30*time.Second)
+	resp, err := natsmsg.NATSRequest[ec2.VolumeAttachment](ctx, natsConn, ec2v1.InstanceCommandSubject(instanceID), command, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: NATS request failed", "instanceId", instanceID, "volumeId", volumeID, "err", err)
 		if errors.Is(err, nats.ErrNoResponders) {
@@ -86,18 +74,12 @@ func AttachVolume(ctx context.Context, input *ec2.AttachVolumeInput, natsConn *n
 			}
 			return output, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", instanceID)
 		}
+		if _, ok := awserrors.ResolveErrorCode(err); ok {
+			return output, err
+		}
 		return output, errors.New(awserrors.ErrorServerInternal)
 	}
-
-	responseError, err := awserrors.ValidateErrorPayload(msg.Data)
-	if err != nil {
-		return output, awserrors.ResponseErrorToError(responseError)
-	}
-
-	if err := json.Unmarshal(msg.Data, &output); err != nil {
-		slog.ErrorContext(ctx, "AttachVolume: Failed to unmarshal response", "err", err)
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
+	output = *resp
 
 	slog.InfoContext(ctx, "AttachVolume completed", "instanceId", instanceID, "volumeId", volumeID)
 	return output, nil
@@ -127,26 +109,8 @@ func isStoppedInstance(ctx context.Context, instanceID string, natsConn *nats.Co
 	input := &ec2.DescribeInstancesInput{
 		InstanceIds: []*string{aws.String(instanceID)},
 	}
-	reqData, err := json.Marshal(input)
+	output, err := natsmsg.NATSRequest[ec2.DescribeInstancesOutput](ctx, natsConn, "ec2.DescribeStoppedInstances", input, 3*time.Second, accountID)
 	if err != nil {
-		return false
-	}
-
-	reqMsg := nats.NewMsg("ec2.DescribeStoppedInstances")
-	reqMsg.Data = reqData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 3*time.Second)
-	if err != nil {
-		return false
-	}
-
-	if _, err := awserrors.ValidateErrorPayload(msg.Data); err != nil {
-		return false
-	}
-
-	var output ec2.DescribeInstancesOutput
-	if err := json.Unmarshal(msg.Data, &output); err != nil {
 		return false
 	}
 

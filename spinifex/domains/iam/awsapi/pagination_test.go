@@ -7,6 +7,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/mulgadc/spinifex/internal/testkit"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -263,4 +264,26 @@ func TestListEntitiesForPolicy_PagesAcrossAllThreeLists(t *testing.T) {
 	require.Len(t, second.PolicyUsers, 1)
 	assert.False(t, aws.BoolValue(second.IsTruncated))
 	assert.Nil(t, second.Marker)
+}
+
+// Paging before the usage filter would return a truncated first page.
+func TestListPolicies_PagesAfterUsageFilter(t *testing.T) {
+	_, nc, _ := testutil.StartTestJetStream(t)
+	masterKey, err := iamdomain.GenerateMasterKey()
+	require.NoError(t, err)
+	svc, err := iamdomain.NewIAMServiceImpl(t.Context(), nc, masterKey)
+	require.NoError(t, err)
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ec2:DescribeInstances","Resource":"*"}]}`
+	for _, name := range []string{"A", "B", "C"} {
+		_, err = svc.CreatePolicy(testAccountID, &iam.CreatePolicyInput{PolicyName: aws.String(name), PolicyDocument: aws.String(doc)})
+		require.NoError(t, err)
+	}
+
+	input := &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsBoundary"), MaxItems: aws.Int64(1)}
+	out, err := iamawsapi.ListPolicies(testAccountID, input, svc)
+	require.NoError(t, err)
+	assert.NotNil(t, out.Policies)
+	assert.Empty(t, out.Policies)
+	assert.False(t, aws.BoolValue(out.IsTruncated))
+	assert.Nil(t, out.Marker)
 }

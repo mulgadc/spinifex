@@ -164,12 +164,21 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 		wr := NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Topology: &topo, TenantRouter: tenant, TargetSwitch: target}
 		ops, err := w.guardedOps(wr)
 		require.NoError(t, err)
-		require.Equal(t, nlbLayout{parents: 2}, guardLayout(wr))
+		require.Equal(t, nlbLayout{parents: 2, absent: 1}, guardLayout(wr))
 
 		requireWait(t, ops[0], "Logical_Router", seed.UUID, witnessCols...)
 		requireWait(t, ops[1], "Logical_Router", tenant.UUID, "name", "external_ids", "ports")
 		requireWait(t, ops[2], "Logical_Switch", target.UUID, "name", "external_ids", "ports")
-		for _, op := range ops[3:] {
+		free := ops[3]
+		require.Equal(t, ovsdb.OperationWait, free.Op)
+		require.Equal(t, "Logical_Switch", free.Table)
+		require.Equal(t, []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: "s-transit"}}, free.Where)
+		require.Equal(t, string(ovsdb.WaitConditionNotEqual), free.Until)
+		require.NotNil(t, free.Timeout)
+		require.Zero(t, *free.Timeout)
+		require.Equal(t, []string{"name"}, free.Columns)
+		require.Equal(t, []ovsdb.Row{{"name": "s-transit"}}, free.Rows, "the wait fails while any row holds the transit name")
+		for _, op := range ops[4:] {
 			require.NotEqual(t, ovsdb.OperationWait, op.Op, "no guard follows an effect")
 		}
 		inserted := map[string]int{}

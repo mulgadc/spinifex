@@ -23,6 +23,9 @@ var (
 	// ErrNLBParentChanged: a shared tenant router or target switch no longer
 	// matches the prepared row.
 	ErrNLBParentChanged = errors.New("ovn: NLB shared parent changed after it was read")
+	// ErrNLBNameTaken: another row took the name of an owned row that the
+	// write creates.
+	ErrNLBNameTaken = errors.New("ovn: NLB owned row name is taken")
 	// ErrNLBWriteRejected: the server refused an operation other than a guard.
 	ErrNLBWriteRejected = errors.New("ovn: NLB write rejected")
 	// ErrNLBWriteUnknown: no complete reply arrived, so the write may have committed.
@@ -302,16 +305,18 @@ func (w *NLBWriter) Apply(ctx context.Context, wr NLBWrite) (string, error) {
 const nlbEffectNamedUUID = "nlb_effect"
 
 // nlbLayout gives the guard positions of a compiled write: operation 0 is the
-// router witness, then the owned load balancer on an update, then the parents.
+// router witness, then the owned load balancer on an update, then the parents,
+// then the absence of each name the write creates.
 type nlbLayout struct {
 	lbGuard bool
 	parents int
+	absent  int
 }
 
 func guardLayout(wr NLBWrite) nlbLayout {
 	l := nlbLayout{lbGuard: wr.Current != nil}
 	if wr.Topology != nil {
-		l.parents = 2
+		l.parents, l.absent = 2, 1
 	}
 	return l
 }
@@ -421,6 +426,14 @@ func (w *NLBWriter) topologyOps(witness *NLBRouter, t NLBTopology, tenant *NLBRo
 		return nil, nil, nil, fmt.Errorf("NLB target switch guard: %w", err)
 	}
 	guards = append(guards, g...)
+	// No unique index covers switch names, so the transit name must be free at commit.
+	free := &nbdb.LogicalSwitch{Name: t.Transit.Name}
+	g, err = w.client.WhereAll(free, model.Condition{Field: &free.Name, Function: ovsdb.ConditionEqual, Value: t.Transit.Name}).
+		Wait(ovsdb.WaitConditionNotEqual, immediate, free, &free.Name)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("NLB transit name guard: %w", err)
+	}
+	guards = append(guards, g...)
 
 	n := 0
 	named := func(kind string) string {
@@ -528,6 +541,8 @@ func classifyNLBResults(results []ovsdb.OperationResult, ops []ovsdb.Operation, 
 			return ErrNLBEffectDrift
 		case i > lb && i <= lb+l.parents && wait:
 			return ErrNLBParentChanged
+		case i > lb+l.parents && i <= lb+l.parents+l.absent && wait:
+			return ErrNLBNameTaken
 		case i >= len(ops):
 			return fmt.Errorf("%w: commit: %s: %s", ErrNLBWriteRejected, r.Error, r.Details)
 		default:

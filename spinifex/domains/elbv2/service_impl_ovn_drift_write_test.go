@@ -159,6 +159,7 @@ type nlbLab struct {
 	topo     reconcile.NLBTopologyInput
 	tenant   string
 	target   string
+	mapped   string
 	done     chan struct{}
 }
 
@@ -196,8 +197,9 @@ func (l *nlbLab) create(m model.Model) []ovsdb.Operation {
 }
 
 // seed pre-establishes the empty service router of c on the current sync
-// stream, the tenant router and target switch with one ordinary port each,
-// and an unrelated control router with its own load balancer.
+// stream, the tenant router with its subnet port and an unrelated route, the
+// mapped subnet's switch with its router port and an instance port, and an
+// unrelated control router with its own load balancer.
 func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 	t := l.h.t
 	t.Helper()
@@ -219,14 +221,18 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 
 	l.topo = fixtureTopology(l.h)
 	subnet := l.topo.TargetSubnetID
-	l.tenant, l.target = topology.VPCRouter(c.VpcID), topology.SubnetSwitch(subnet)
-	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetSwitchRouterPort(subnet),
+	require.Equal(t, c.SubnetID, subnet, "the fixture targets share the mapped subnet")
+	l.tenant, l.target, l.mapped = topology.VPCRouter(c.VpcID), topology.SubnetSwitch(subnet), topology.SubnetSwitchRouterPort(subnet)
+	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetRouterPort(subnet),
 		MAC: "0a:00:00:00:51:01", Networks: []string{"10.81.1.1/24"}})...)
-	ops = append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: []string{"ten_port"},
+	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254"})...)
+	ops = append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: []string{"ten_port"}, StaticRoutes: []string{"ten_route"},
 		ExternalIDs: map[string]string{"spinifex:vpc_id": c.VpcID}})...)
+	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "mapped_port", Name: l.mapped, Type: "router", Addresses: []string{"router"},
+		Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet), "arp_proxy": "10.81.1.77"}})...)
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "tgt_port", Name: "nlbfx-port-" + subnet,
 		Addresses: []string{"0a:00:00:00:51:15 10.81.1.21"}})...)
-	l.must(append(ops, l.create(&nbdb.LogicalSwitch{UUID: "tgt", Name: l.target, Ports: []string{"tgt_port"},
+	l.must(append(ops, l.create(&nbdb.LogicalSwitch{UUID: "tgt", Name: l.target, Ports: []string{"mapped_port", "tgt_port"},
 		ExternalIDs: map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID}})...)...)
 }
 
@@ -354,7 +360,12 @@ func (l *nlbLab) requireTopology(s labState, c *reconcile.NLBCandidate) {
 
 	require.Len(t, s.Tenant, 1)
 	assert.Contains(t, s.Tenant[0].Ports, lrp[ten].UUID)
-	assert.Empty(t, s.Tenant[0].StaticRoutes, "no VIP route on the tenant router")
+	require.Len(t, s.Tenant[0].StaticRoutes, 1, "the tenant router keeps only its seeded route, so no VIP route")
+	for _, prefix := range []string{c.VIP, c.VIP + "/32"} {
+		for _, r := range l.rawRows("Logical_Router_Static_Route", "ip_prefix", prefix) {
+			assert.NotContains(t, s.Tenant[0].StaticRoutes, r["_uuid"].(ovsdb.UUID).GoUUID, "no exact VIP route on the tenant router")
+		}
+	}
 	require.Len(t, s.Target, 1)
 	assert.Contains(t, s.Target[0].Ports, lsp[topology.NLBSwitchPort(tgt)].UUID)
 }

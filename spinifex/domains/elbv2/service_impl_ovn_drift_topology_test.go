@@ -43,10 +43,25 @@ func TestOVNFixtureDriftWrite_FirstPassClosesTheServiceTopology(t *testing.T) {
 	lab := newNLBLab(h)
 	_, src, c := h.writeFixture()
 	lab.seed(c)
+	mapped := lab.rawRows("Logical_Switch_Port", "name", lab.mapped)
+	require.Len(t, mapped, 1)
 	w, a := h.writerLoop(src, lab.receiver())
 	a.trigger <- struct{}{}
 	require.NoError(t, w.await(t, intentDeadline, "the first elected pass").err)
 	a.stop()
+
+	// The mapped subnet's router port is the ARP publication surface; this stage leaves it as seeded.
+	after := lab.rawRows("Logical_Switch_Port", "name", lab.mapped)
+	require.Len(t, after, 1)
+	assert.Equal(t, mapped[0]["options"], after[0]["options"], "the mapped router port options are unchanged")
+	assert.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"router-port": "rtr-" + c.SubnetID, "arp_proxy": "10.81.1.77"}}, after[0]["options"])
+	tenant := lab.rawRows("Logical_Router", "name", "vpc-"+c.VpcID)
+	require.Len(t, tenant, 1)
+	for _, id := range rawSet(tenant[0]["static_routes"]) {
+		route := lab.rawRows("Logical_Router_Static_Route", "_uuid", id)
+		require.Len(t, route, 1)
+		assert.NotContains(t, []any{c.VIP, c.VIP + "/32"}, route[0]["ip_prefix"], "no exact VIP route on the tenant router")
+	}
 
 	svc := lab.rawRows("Logical_Router", "name", lab.scope)
 	require.Len(t, svc, 1)
@@ -133,4 +148,41 @@ func TestOVNFixtureDriftWrite_SharedParentChangeAbortsTheWrite(t *testing.T) {
 			a.stop()
 		})
 	}
+}
+
+// A foreign row takes the transit switch name after A prepared its write. No
+// unique index covers switch names, so only the transaction's absence guard
+// refuses it: the witness, the parents and the control rows stay as they were.
+func TestOVNFixtureDriftWrite_TakenTransitNameRefusesTheWrite(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	_, src, c := h.writeFixture()
+	lab.seed(c)
+	seeded := lab.state(lab.connect())
+
+	rxA := lab.receiver()
+	rxA.holdApply = true
+	wA, a := h.writerLoop(src, rxA)
+	a.trigger <- struct{}{}
+	awaitClosed(t, rxA.reached, "A's submission")
+	lab.must(lab.create(&nbdb.LogicalSwitch{UUID: "foreign", Name: lab.scope + "-transit",
+		ExternalIDs: map[string]string{"owner": lab.control}})...)
+
+	close(rxA.resume)
+	resA := wA.await(t, intentDeadline, "A's held write")
+	require.ErrorIs(t, resA.err, ovn.ErrNLBNameTaken)
+	for _, other := range []error{ovn.ErrNLBStaleAuthority, ovn.ErrNLBEffectDrift, ovn.ErrNLBParentChanged, ovn.ErrNLBWriteUnknown} {
+		require.NotErrorIs(t, resA.err, other)
+	}
+	assert.Equal(t, seeded, lab.state(rxA.NLBWriter), "the witness, parents, scoped rows and control rows are unchanged")
+	foreign := lab.rawRows("Logical_Switch", "name", lab.scope+"-transit")
+	require.Len(t, foreign, 1, "only the foreign row holds the transit name")
+	assert.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"owner": lab.control}}, foreign[0]["external_ids"])
+	assert.Empty(t, rawSet(foreign[0]["ports"]))
+
+	retry := wA.await(t, nextPassDeadline, "A's retry after the incomplete pass")
+	require.ErrorIs(t, retry.err, ovn.ErrNLBNameTaken, "the retry is refused while the name is taken")
+	assert.Equal(t, 2, rxA.applied())
+	assert.Equal(t, seeded, lab.state(rxA.NLBWriter))
+	a.stop()
 }

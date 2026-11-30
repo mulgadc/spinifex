@@ -33,22 +33,29 @@ type NLBTopologyInput struct {
 
 func (in NLBTopologyInput) validate() error {
 	tt, ts := in.TransitTenant, in.TransitService
+	usable := func(p netip.Prefix) bool {
+		host := p.Masked().Addr().Next()
+		return p.Addr() == host || p.Addr() == host.Next()
+	}
 	switch {
 	case in.TargetSubnetID == "":
 		return fmt.Errorf("%w: topology input has no target subnet", ErrNLBEvidence)
 	case in.GatewayChassis == "":
 		return fmt.Errorf("%w: topology input has no gateway chassis", ErrNLBEvidence)
 	case !tt.IsValid() || !ts.IsValid() || !tt.Addr().Is4() || !ts.Addr().Is4() || tt.Bits() != 30 || ts.Bits() != 30 ||
-		tt.Masked() != ts.Masked() || tt.Addr() == ts.Addr() || tt.Addr() == tt.Masked().Addr() || ts.Addr() == ts.Masked().Addr():
-		return fmt.Errorf("%w: transit addresses must be two host addresses of one IPv4 /30", ErrNLBEvidence)
+		tt.Masked() != ts.Masked() || tt.Addr() == ts.Addr() || !usable(tt) || !usable(ts):
+		return fmt.Errorf("%w: transit addresses must be the two usable host addresses of one IPv4 /30", ErrNLBEvidence)
 	case !in.TargetLeg.IsValid() || !in.TargetLeg.Addr().Is4():
 		return fmt.Errorf("%w: target leg must be an IPv4 interface address", ErrNLBEvidence)
 	case len(in.ReturnPrefixes) == 0:
 		return fmt.Errorf("%w: topology input has no return prefix", ErrNLBEvidence)
 	}
-	for _, p := range in.ReturnPrefixes {
+	for i, p := range in.ReturnPrefixes {
 		if !p.IsValid() || !p.Addr().Is4() || p != p.Masked() {
 			return fmt.Errorf("%w: return prefix %s is not an IPv4 network", ErrNLBEvidence, p)
+		}
+		if slices.Contains(in.ReturnPrefixes[:i], p) {
+			return fmt.Errorf("%w: return prefix %s is repeated", ErrNLBEvidence, p)
 		}
 	}
 	return nil
@@ -126,7 +133,7 @@ func topologyExact(want ovn.NLBTopology, g ovn.NLBGraph, witness ovn.NLBRouter, 
 	}
 	for _, w := range wantLSPs {
 		got, ok := lsps[w.Name]
-		if !ok || got.Type != w.Type || !slices.Equal(got.Addresses, w.Addresses) ||
+		if !ok || got.Type != w.Type || !slices.Equal(got.Addresses, w.Addresses) || !portEnabled(got) ||
 			!maps.Equal(got.Options, w.Options) || !maps.Equal(got.ExternalIDs, w.ExternalIDs) {
 			return fmt.Errorf("switch port %s differs", w.Name)
 		}
@@ -139,7 +146,7 @@ func topologyExact(want ovn.NLBTopology, g ovn.NLBGraph, witness ovn.NLBRouter, 
 	for _, w := range wantLRPs {
 		got, ok := lrps[w.Port.Name]
 		if !ok || got.MAC != w.Port.MAC || !slices.Equal(got.Networks, w.Port.Networks) ||
-			!maps.Equal(got.ExternalIDs, w.Port.ExternalIDs) || got.Peer != nil {
+			!maps.Equal(got.Options, w.Port.Options) || !maps.Equal(got.ExternalIDs, w.Port.ExternalIDs) || got.Peer != nil {
 			return fmt.Errorf("router port %s differs", w.Port.Name)
 		}
 		if w.Gateway == nil {
@@ -189,7 +196,7 @@ func topologyExact(want ovn.NLBTopology, g ovn.NLBGraph, witness ovn.NLBRouter, 
 	for _, w := range want.Routes {
 		i := slices.IndexFunc(g.StaticRoutes, func(r nbdb.LogicalRouterStaticRoute) bool {
 			return r.IPPrefix == w.IPPrefix && r.Nexthop == w.Nexthop && r.OutputPort == nil &&
-				maps.Equal(r.ExternalIDs, w.ExternalIDs)
+				routePolicy(r) == routePolicy(w) && maps.Equal(r.ExternalIDs, w.ExternalIDs)
 		})
 		if i < 0 {
 			return fmt.Errorf("return route %s differs", w.IPPrefix)
@@ -200,6 +207,17 @@ func topologyExact(want ovn.NLBTopology, g ovn.NLBGraph, witness ovn.NLBRouter, 
 		return fmt.Errorf("service router routes differ")
 	}
 	return nil
+}
+
+// portEnabled is the effective enabled state: OVN treats an empty value as enabled.
+func portEnabled(p nbdb.LogicalSwitchPort) bool { return p.Enabled == nil || *p.Enabled }
+
+// routePolicy is the effective policy: OVN treats an empty value as dst-ip.
+func routePolicy(r nbdb.LogicalRouterStaticRoute) string {
+	if r.Policy == nil {
+		return "dst-ip"
+	}
+	return *r.Policy
 }
 
 func byName[T any](rows []T, name func(T) string) (map[string]T, error) {

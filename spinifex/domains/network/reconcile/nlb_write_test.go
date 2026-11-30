@@ -32,6 +32,7 @@ type fakeReceiver struct {
 	graph    ovn.NLBGraph
 	applyErr error
 	applied  []ovn.NLBWrite
+	reads    int
 }
 
 var _ NLBReceiver = (*fakeReceiver)(nil)
@@ -39,6 +40,7 @@ var _ NLBReceiver = (*fakeReceiver)(nil)
 func (f *fakeReceiver) ReadRouters(_ context.Context, name string) ([]ovn.NLBRouter, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	var out []ovn.NLBRouter
 	for _, r := range f.routers {
 		if r.Name == name {
@@ -51,6 +53,7 @@ func (f *fakeReceiver) ReadRouters(_ context.Context, name string) ([]ovn.NLBRou
 func (f *fakeReceiver) ReadLoadBalancers(_ context.Context, key, value string) ([]ovn.NLBLoadBalancer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	var out []ovn.NLBLoadBalancer
 	for _, lb := range f.lbs {
 		if lb.ExternalIDs[key] == value {
@@ -63,6 +66,7 @@ func (f *fakeReceiver) ReadLoadBalancers(_ context.Context, key, value string) (
 func (f *fakeReceiver) ReadSwitches(_ context.Context, name string) ([]nbdb.LogicalSwitch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	var out []nbdb.LogicalSwitch
 	for _, s := range f.switches {
 		if s.Name == name {
@@ -75,6 +79,7 @@ func (f *fakeReceiver) ReadSwitches(_ context.Context, name string) ([]nbdb.Logi
 func (f *fakeReceiver) ReadGraph(_ context.Context, key, value string) (ovn.NLBGraph, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	g := f.graph
 	return ovn.NLBGraph{
 		Switches:     tagged(g.Switches, func(r nbdb.LogicalSwitch) map[string]string { return r.ExternalIDs }, key, value),
@@ -253,7 +258,7 @@ func TestNLBStage_WriterGetsTheConfirmedCandidateAndGrant(t *testing.T) {
 // leaves the elected pass incomplete.
 func TestNLBStage_WriterRefusalLeavesThePassIncomplete(t *testing.T) {
 	t.Parallel()
-	for _, refusal := range []error{ovn.ErrNLBStaleAuthority, ovn.ErrNLBEffectDrift, ovn.ErrNLBWriteUnknown} {
+	for _, refusal := range []error{ovn.ErrNLBStaleAuthority, ovn.ErrNLBEffectDrift, ovn.ErrNLBParentChanged, ovn.ErrNLBNameTaken, ovn.ErrNLBWriteUnknown} {
 		t.Run(refusal.Error(), func(t *testing.T) {
 			t.Parallel()
 			_, js := nlbJetStream(t)
@@ -508,6 +513,29 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 			rx.switches[0].ExternalIDs = map[string]string{keySubnetID: testTargetSubnet, keyVPCID: "vpc-other"}
 			return rx
 		}(), c, grant, ErrNLBEvidence, false},
+		{"disabled service transit switch port", exact(func(rx *fakeReceiver) {
+			off := false
+			setLSP(rx, topology.NLBSwitchPort(topology.NLBServiceTransitPort(name)), func(p *nbdb.LogicalSwitchPort) { p.Enabled = &off })
+		}), c, grant, ErrNLBEvidence, false},
+		{"explicitly enabled switch port is exact", exact(func(rx *fakeReceiver) {
+			on := true
+			setLSP(rx, topology.NLBSwitchPort(topology.NLBServiceTransitPort(name)), func(p *nbdb.LogicalSwitchPort) { p.Enabled = &on })
+		}), c, grant, nil, false},
+		{"changed router port options", exact(func(rx *fakeReceiver) {
+			for i := range rx.graph.RouterPorts {
+				if rx.graph.RouterPorts[i].Name == topology.NLBServiceTransitPort(name) {
+					rx.graph.RouterPorts[i].Options = map[string]string{"gateway_mtu": "1400"}
+				}
+			}
+		}), c, grant, ErrNLBEvidence, false},
+		{"source-policy return route", exact(func(rx *fakeReceiver) {
+			src := "src-ip"
+			rx.graph.StaticRoutes[0].Policy = &src
+		}), c, grant, ErrNLBEvidence, false},
+		{"explicit destination-policy return route is exact", exact(func(rx *fakeReceiver) {
+			dst := "dst-ip"
+			rx.graph.StaticRoutes[0].Policy = &dst
+		}), c, grant, nil, false},
 		{"target without a backend address", seededReceiver(c, testStream), func() NLBCandidate {
 			o := c.clone()
 			o.Targets = append(o.Targets, NLBTarget{InstanceID: "i-00000000000000009", Port: 8080})
@@ -569,6 +597,15 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 	}
 }
 
+// setLSP edits the graph's switch port named name.
+func setLSP(rx *fakeReceiver, name string, edit func(*nbdb.LogicalSwitchPort)) {
+	for i := range rx.graph.SwitchPorts {
+		if rx.graph.SwitchPorts[i].Name == name {
+			edit(&rx.graph.SwitchPorts[i])
+		}
+	}
+}
+
 func receiverRows(f *fakeReceiver) fakeReceiver {
 	return fakeReceiver{routers: slices.Clone(f.routers), switches: slices.Clone(f.switches),
 		lbs: slices.Clone(f.lbs), graph: f.graph}
@@ -591,12 +628,17 @@ func TestGuardedNLBWriter_RefusesInvalidTopologyInput(t *testing.T) {
 		{"transit ends in two networks", func(in *NLBTopologyInput) { in.TransitService = pfx("169.254.250.6/30") }},
 		{"both transit ends on one address", func(in *NLBTopologyInput) { in.TransitService = in.TransitTenant }},
 		{"transit end on the network address", func(in *NLBTopologyInput) { in.TransitTenant = pfx("169.254.250.0/30") }},
+		{"tenant transit end on the broadcast address", func(in *NLBTopologyInput) { in.TransitTenant = pfx("169.254.250.3/30") }},
+		{"service transit end on the broadcast address", func(in *NLBTopologyInput) { in.TransitService = pfx("169.254.250.3/30") }},
 		{"IPv6 transit", func(in *NLBTopologyInput) {
 			in.TransitTenant, in.TransitService = pfx("fd00::1/126"), pfx("fd00::2/126")
 		}},
 		{"no target leg", func(in *NLBTopologyInput) { in.TargetLeg = netip.Prefix{} }},
 		{"no return prefix", func(in *NLBTopologyInput) { in.ReturnPrefixes = nil }},
 		{"return prefix with host bits", func(in *NLBTopologyInput) { in.ReturnPrefixes = []netip.Prefix{pfx("10.81.1.7/16")} }},
+		{"repeated return prefix", func(in *NLBTopologyInput) {
+			in.ReturnPrefixes = []netip.Prefix{pfx("10.81.0.0/16"), pfx("10.82.0.0/16"), pfx("10.81.0.0/16")}
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -607,6 +649,7 @@ func TestGuardedNLBWriter_RefusesInvalidTopologyInput(t *testing.T) {
 			err := w.WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil })
 			require.ErrorIs(t, err, ErrNLBEvidence)
 			assert.Empty(t, rx.writes())
+			assert.Zero(t, rx.reads, "the input is refused before any receiver read")
 		})
 	}
 }

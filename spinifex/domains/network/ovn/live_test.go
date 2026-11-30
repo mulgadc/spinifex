@@ -224,19 +224,22 @@ func TestClassifyNLBResults(t *testing.T) {
 		{Op: ovsdb.OperationUpdate, Table: "Load_Balancer"},
 		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
 	}
-	// topology guards the witness, then the tenant router and target switch.
+	// topology guards the witness, the tenant router, the target switch and
+	// the free transit name.
 	topology := []ovsdb.Operation{
 		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
 		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
 		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
+		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
 		{Op: ovsdb.OperationInsert, Table: "Load_Balancer"},
 		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
 	}
-	// both waits on the witness, the load balancer, then the two parents.
+	// both guards the witness, the load balancer, the two parents and the name.
 	both := []ovsdb.Operation{
 		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
 		{Op: ovsdb.OperationWait, Table: "Load_Balancer"},
 		{Op: ovsdb.OperationWait, Table: "Logical_Router"},
+		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
 		{Op: ovsdb.OperationWait, Table: "Logical_Switch"},
 		{Op: ovsdb.OperationUpdate, Table: "Load_Balancer"},
 		{Op: ovsdb.OperationUpdate, Table: "Logical_Router"},
@@ -244,8 +247,8 @@ func TestClassifyNLBResults(t *testing.T) {
 	var (
 		onCreate = nlbLayout{}
 		onUpdate = nlbLayout{lbGuard: true}
-		onTopo   = nlbLayout{parents: 2}
-		onBoth   = nlbLayout{lbGuard: true, parents: 2}
+		onTopo   = nlbLayout{parents: 2, absent: 1}
+		onBoth   = nlbLayout{lbGuard: true, parents: 2, absent: 1}
 	)
 	failAt := func(n, i int, msg string) []ovsdb.OperationResult {
 		res := make([]ovsdb.OperationResult, n)
@@ -270,12 +273,17 @@ func TestClassifyNLBResults(t *testing.T) {
 		{"effect operation rejected", failAt(4, 2, "constraint violation"), update, onUpdate, ErrNLBWriteRejected},
 		{"commit rejected after every op", append(make([]ovsdb.OperationResult, 4), ovsdb.OperationResult{Error: "referential integrity violation"}), create, onCreate, ErrNLBWriteRejected},
 		{"reply shorter than the transaction", make([]ovsdb.OperationResult, 2), create, onCreate, ErrNLBWriteUnknown},
-		{"tenant router guard timed out", failAt(5, 1, "timed out"), topology, onTopo, ErrNLBParentChanged},
-		{"target switch guard timed out", failAt(5, 2, "timed out"), topology, onTopo, ErrNLBParentChanged},
-		{"first effect after the parents timed out is not a guard", failAt(5, 3, "timed out"), topology, onTopo, ErrNLBWriteRejected},
-		{"load balancer guard before the parents", failAt(6, 1, "timed out"), both, onBoth, ErrNLBEffectDrift},
-		{"last parent guard after the load balancer", failAt(6, 3, "timed out"), both, onBoth, ErrNLBParentChanged},
-		{"parent guard failed for another reason", failAt(6, 2, "syntax error"), both, onBoth, ErrNLBWriteRejected},
+		{"tenant router guard timed out", failAt(6, 1, "timed out"), topology, onTopo, ErrNLBParentChanged},
+		{"target switch guard timed out", failAt(6, 2, "timed out"), topology, onTopo, ErrNLBParentChanged},
+		{"transit name taken", failAt(6, 3, "timed out"), topology, onTopo, ErrNLBNameTaken},
+		{"first effect after the guards timed out is not a guard", failAt(6, 4, "timed out"), topology, onTopo, ErrNLBWriteRejected},
+		{"name guard failed for another reason", failAt(6, 3, "syntax error"), topology, onTopo, ErrNLBWriteRejected},
+		{"topology committed", make([]ovsdb.OperationResult, 6), topology, onTopo, nil},
+		{"topology reply shorter than the transaction", make([]ovsdb.OperationResult, 3), topology, onTopo, ErrNLBWriteUnknown},
+		{"load balancer guard before the parents", failAt(7, 1, "timed out"), both, onBoth, ErrNLBEffectDrift},
+		{"last parent guard after the load balancer", failAt(7, 3, "timed out"), both, onBoth, ErrNLBParentChanged},
+		{"name guard after the load balancer and parents", failAt(7, 4, "timed out"), both, onBoth, ErrNLBNameTaken},
+		{"parent guard failed for another reason", failAt(7, 2, "syntax error"), both, onBoth, ErrNLBWriteRejected},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -289,7 +297,7 @@ func TestClassifyNLBResults(t *testing.T) {
 			if !errors.Is(got, tt.want) {
 				t.Fatalf("classifyNLBResults = %v, want %v", got, tt.want)
 			}
-			for _, other := range []error{ErrNLBStaleAuthority, ErrNLBEffectDrift, ErrNLBParentChanged, ErrNLBWriteRejected, ErrNLBWriteUnknown} {
+			for _, other := range []error{ErrNLBStaleAuthority, ErrNLBEffectDrift, ErrNLBParentChanged, ErrNLBNameTaken, ErrNLBWriteRejected, ErrNLBWriteUnknown} {
 				if !errors.Is(other, tt.want) && errors.Is(got, other) {
 					t.Fatalf("classifyNLBResults = %v, also matches %v", got, other)
 				}

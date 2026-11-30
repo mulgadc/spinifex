@@ -2,18 +2,18 @@ import { FlaskConical, PlugZap } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 
-// The connect step talks to AWS for real; every later step still runs on
-// the mock client with the spinny-shop sample data.
+// Connect, Discover and Migrate act on the real AWS account and this
+// cluster; the cutover checklist is still a preview.
 export function MockBadge({ live }: { live: boolean }) {
   if (live) {
     return (
       <Badge
         data-testid="live-badge"
-        title="This step creates a real connection to your AWS account."
+        title="This step uses your real AWS account and this Spinifex cluster."
         variant="outline"
       >
         <PlugZap data-icon="inline-start" />
-        Live AWS connection
+        Live AWS account
       </Badge>
     )
   }
@@ -21,11 +21,11 @@ export function MockBadge({ live }: { live: boolean }) {
   return (
     <Badge
       data-testid="mock-badge"
-      title="Sample data. This step does not read your AWS account yet; it shows the spinny-shop sample workload. Nothing here changes AWS or Spinifex."
+      title="Preview. This checklist records your own progress; it does not change AWS or Spinifex."
       variant="outline"
     >
       <FlaskConical data-icon="inline-start" />
-      Sample data, not your account
+      Preview checklist
     </Badge>
   )
 }

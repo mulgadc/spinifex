@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { migrationError } from "./real-client"
+import { migrationError, parseFileUri } from "./real-client"
 
 describe("migrationError", () => {
   it("keeps the code and the text that AWS returned", () => {
@@ -35,5 +35,20 @@ describe("migrationError", () => {
 
     expect(err.name).toBe("SignedFetchError")
     expect(err.message).toBe("Bad Gateway")
+  })
+})
+
+describe("parseFileUri", () => {
+  it("names the migration and the file", () => {
+    expect(
+      parseFileUri("spinifex-migration://mig-1/DIFFERENCES.md"),
+    ).toStrictEqual({
+      MigrationId: "mig-1",
+      FileName: "DIFFERENCES.md",
+    })
+  })
+
+  it("refuses another scheme", () => {
+    expect(parseFileUri("s3://bucket/key")).toBeUndefined()
   })
 })

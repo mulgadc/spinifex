@@ -16,7 +16,12 @@ import {
   type MockMigrationClient,
 } from "@/lib/migration/mock-client"
 import { migrationKeys } from "@/lib/migration/queries"
-import { realConnectionActions } from "@/lib/migration/real-client"
+import {
+  realAssessmentActions,
+  realConnectionActions,
+  realMigrationActions,
+  realWorkloadReads,
+} from "@/lib/migration/real-client"
 import { claimStorage, sessionTag } from "@/lib/migration/session-scope"
 import type { Connection } from "@/lib/migration/types"
 
@@ -59,8 +64,8 @@ export function connectionGroup(
   }
 }
 
-// Every other action is mocked until a backend slice passes its real group
-// here. The mock and the flow state belong to one signed-in session.
+// Connect, Discover and Migrate are real; the copy-task actions of the
+// cutover are still mocked. The mock and the flow state belong to one signed-in session.
 function forSession(): SessionClient {
   const tag = sessionTag(getCredentials()?.accessKeyId)
 
@@ -76,6 +81,9 @@ function forSession(): SessionClient {
       mock,
       client: createMigrationClient(mock, {
         connection: connectionGroup(mock, realConnectionActions),
+        assessment: realAssessmentActions,
+        migration: realMigrationActions,
+        workload: realWorkloadReads,
       }),
     }
   }

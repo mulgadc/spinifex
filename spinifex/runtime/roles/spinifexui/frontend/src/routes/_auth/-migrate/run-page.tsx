@@ -337,6 +337,33 @@ function Downloads({ run }: { run: MigrationRun }) {
   )
 }
 
+function Failed({ run }: { run: MigrationRun }) {
+  const start = useStartMigration()
+
+  return (
+    <div className="flex flex-col gap-2" data-testid="migration-failed">
+      <ErrorBanner
+        error={new Error(run.StatusMessage)}
+        msg="The migration stopped"
+      />
+      {start.error && (
+        <ErrorBanner error={start.error} msg="Could not start the migration" />
+      )}
+      <div>
+        <Button
+          disabled={start.isPending}
+          onClick={() => {
+            start.mutate(run.AssessmentId)
+          }}
+          variant="outline"
+        >
+          Try again
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 function Running({ run }: { run: MigrationRun }) {
   const navigate = useMigrateNavigate()
   const complete = run.Status === "succeeded"
@@ -356,6 +383,7 @@ function Running({ run }: { run: MigrationRun }) {
           </div>
         </CardContent>
       </Card>
+      {run.Status === "failed" && <Failed run={run} />}
       <DataCards run={run} />
       <Resources run={run} />
       <p className="text-xs text-muted-foreground">

@@ -171,9 +171,7 @@ describe("migration pages", () => {
       expect(roles).toHaveTextContent(
         `SpinifexMigrationData-${Connection.ConnectionId}`,
       )
-      expect(
-        screen.getByText(/next steps of this preview show sample data/u),
-      ).toBeVisible()
+      expect(screen.getByText(/Discover reads this account/u)).toBeVisible()
     })
 
     it("asks to update the stack when the connection has no data-copy role", async () => {

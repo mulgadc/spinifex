@@ -31,7 +31,7 @@ export function MigratePage({
           <h1 className="text-2xl font-semibold tracking-tight">
             Migrate from AWS
           </h1>
-          <MockBadge live={step === "connect"} />
+          <MockBadge live={step !== "result"} />
           <Button
             data-testid="reset-mock"
             title="Ends the Spinifex side of the connection. Delete the stack in AWS to remove its access."

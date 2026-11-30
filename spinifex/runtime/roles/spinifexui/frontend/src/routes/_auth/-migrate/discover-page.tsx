@@ -10,6 +10,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
 import { isVerdictReady } from "@/lib/migration/mock-client"
 import {
   useAssessmentResults,
@@ -37,8 +38,15 @@ const COUNTERS = [
 
 const DRAW_MS = 3000
 
-function StartCard({ connection }: { connection: Connection }) {
+function StartCard({
+  connection,
+  failed,
+}: {
+  connection: Connection
+  failed?: string
+}) {
   const start = useStartAssessment()
+  const [selector, setSelector] = useState("")
 
   return (
     <Card className="max-w-2xl">
@@ -57,6 +65,24 @@ function StartCard({ connection }: { connection: Connection }) {
           {start.error && (
             <ErrorBanner error={start.error} msg="Could not start the scan" />
           )}
+          {failed !== undefined && (
+            <ErrorBanner error={new Error(failed)} msg="The last scan failed" />
+          )}
+          <label className="flex max-w-sm flex-col gap-1 text-xs">
+            <span className="text-muted-foreground">
+              Workload tag (optional, Key=Value). Empty reads every VPC that is
+              not a default VPC.
+            </span>
+            <Input
+              data-testid="selector"
+              onChange={(e) => {
+                setSelector(e.target.value)
+              }}
+              placeholder="Project=spinny-outfitters"
+              value={selector}
+              variant="code"
+            />
+          </label>
           <div>
             <Button
               data-testid="enumerate"
@@ -65,6 +91,8 @@ function StartCard({ connection }: { connection: Connection }) {
                 start.mutate({
                   ConnectionId: connection.ConnectionId,
                   Regions: connection.Region ? [connection.Region] : [],
+                  Selector:
+                    selector.trim() === "" ? undefined : selector.trim(),
                 })
               }}
             >
@@ -259,8 +287,13 @@ export function DiscoverPage() {
           )
         }
 
-        if (!assessment) {
-          return <StartCard connection={connection} />
+        if (!assessment || assessment.Status === "failed") {
+          return (
+            <StartCard
+              connection={connection}
+              failed={assessment?.StatusMessage}
+            />
+          )
         }
 
         return assessment.Stage === "discovery" ? (

@@ -14,6 +14,7 @@ import type {
   CopyTask,
   CreateCopyTaskInput,
   GenerateBundleInput,
+  StartAssessmentInput,
   MigrationRun,
   ResourceLink,
 } from "./types"
@@ -286,7 +287,7 @@ export function useStartAssessment() {
   const invalidate = useInvalidate()
 
   return useMutation({
-    mutationFn: async (input: { ConnectionId: string; Regions: string[] }) =>
+    mutationFn: async (input: Omit<StartAssessmentInput, "ClientToken">) =>
       await client.StartAssessment({
         ...input,
         ClientToken: crypto.randomUUID(),

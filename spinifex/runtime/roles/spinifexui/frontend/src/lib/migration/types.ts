@@ -133,6 +133,8 @@ export interface Assessment {
 export interface StartAssessmentInput {
   ConnectionId: string
   Regions: string[]
+  // Limits discovery to resources with one tag, as Key=Value.
+  Selector?: string
   ClientToken: string
 }
 

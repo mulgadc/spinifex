@@ -273,7 +273,7 @@ function Connected({ connection }: { connection: Connection }) {
         </ul>
       )}
       <p className="text-xs text-muted-foreground">
-        The next steps of this preview show sample data, not this account.
+        Discover reads this account; Migrate copies its data into Spinifex.
       </p>
     </div>
   )

@@ -766,8 +766,11 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	// is observed from. deadlineExpired says the startup deadline already
 	// fired and was consumed by the outer select — the classifier must not
 	// wait on the drained timer, or a descendant holding stderr open would
-	// hang the timeout path.
-	classifyLaunchExit := func(code int, deadlineExpired bool) error {
+	// hang the timeout path. killedBeforeExec says the launch was killed
+	// while the kernel still recorded the launch shell — the exec never
+	// completed, whatever the marker says, since the kill can land between
+	// the marker's rename and the exec.
+	classifyLaunchExit := func(code int, deadlineExpired, killedBeforeExec bool) error {
 		// The reader usually terminates right after the child is
 		// reaped: the parent's write end closed at Start and the
 		// child's closes at exit. A descendant that inherited stderr
@@ -802,13 +805,15 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		// marker and the exit stays ambiguous on the may-have-run path.
 		// The wrapper's own diagnostic, when the bounded stderr drain
 		// caught it, names the cause.
-		wrapperNeverExeced := false
+		wrapperNeverExeced := killedBeforeExec
 		if instance.Config.QMPSocket != "" {
 			_, statErr := os.Stat(instance.Config.QMPSocket + ".execed")
 			switch {
 			case statErr == nil:
 				// The marker is present: the launch belonged to QEMU
-				// from the moment the shell wrote it.
+				// from the moment the shell wrote it — unless the
+				// kernel recorded the launch shell at the kill, which
+				// means the exec never completed.
 			case errors.Is(statErr, os.ErrNotExist):
 				// Definitively absent: the shell never completed its
 				// write, so QEMU was never exec'd. The script's control
@@ -842,6 +847,26 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			return classifyLaunchExit(code, false)
 		case <-timeoutTimer.C:
 			startupConfirmed <- false
+			// The launch state at the kill decides whether the exec
+			// completed: the marker proves the shell reached its write, but
+			// the kill can land in the window between the rename and the
+			// exec, leaving a marker for a launch that never started QEMU.
+			// The kernel's own record of the process — fresh, not a sampled
+			// cache — settles it: a process still named like the launch
+			// shell has not exec'd, and a process named QEMU has. The read
+			// is synchronous with the kill, so the only staleness is the
+			// read-to-kill window, and its failure mode is conservative: a
+			// QEMU exec'd in that window is microseconds old, has no vCPUs
+			// and has written nothing.
+			launchState := ""
+			if comm, readErr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm"); readErr == nil {
+				launchState = strings.TrimSpace(string(comm))
+			}
+			killedBeforeExec := launchState == "sh" || launchState == "bash"
+			if killedBeforeExec {
+				slog.Warn("The launch was killed before QEMU exec'd; the exec-status marker does not stand for a started QEMU",
+					"instance", instance.ID, "process", launchState)
+			}
 			if proc, findErr := os.FindProcess(pid); findErr == nil {
 				_ = proc.Signal(syscall.SIGKILL)
 			}
@@ -856,7 +881,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			// timer.
 			select {
 			case code := <-exitChan:
-				if err := classifyLaunchExit(code, true); errors.Is(err, errQEMUNotStarted) {
+				if err := classifyLaunchExit(code, true, killedBeforeExec); errors.Is(err, errQEMUNotStarted) {
 					return err
 				}
 				return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)

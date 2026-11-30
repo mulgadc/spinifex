@@ -74,8 +74,11 @@ timing of any restart stays with the operator.
 
 ## Verifying a running guest
 
-A guest QEMU process under the wrapper reads zero in every capability field
-of `/proc/<pid>/status`. Reference output for a guest-facing QEMU process:
+A guest QEMU process under the wrapper reads zero in the four capability
+fields the wrapper clears — `CapInh`, `CapPrm`, `CapEff` and `CapAmb` — of
+`/proc/<pid>/status`. `CapBnd` is untouched by design: with permitted empty
+and `no-new-privs` set the bounding set cannot be exercised. Reference
+output for a guest-facing QEMU process:
 
 ```
 CapInh:  0000000000000000

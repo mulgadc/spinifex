@@ -43,15 +43,21 @@ var (
 // have been waited out, rather than waiting for the loop's next resync. The
 // release survives a cancelled ctx.
 func ElectPass(ctx context.Context, lease *kvsync.Lease) (release func(), revisit time.Duration, ok bool) {
+	_, release, revisit, ok = electPass(ctx, lease)
+	return release, revisit, ok
+}
+
+// electPass is ElectPass that also returns the token of the acquisition won.
+func electPass(ctx context.Context, lease *kvsync.Lease) (kvsync.Token, func(), time.Duration, bool) {
 	tok, err := lease.TryLock(ctx)
 	if err != nil {
 		logFailure(ctx, lease, err)
 		if _, held := errors.AsType[*kvsync.HeldError](err); held {
-			return nil, takeoverRetry, false
+			return kvsync.Token{}, nil, takeoverRetry, false
 		}
-		return nil, 0, false
+		return kvsync.Token{}, nil, 0, false
 	}
-	return func() { lease.Unlock(ctx, tok) }, 0, true
+	return tok, func() { lease.Unlock(ctx, tok) }, 0, true
 }
 
 // AcquireLeaderAtStart is AcquireLeader for a one-shot election at start,

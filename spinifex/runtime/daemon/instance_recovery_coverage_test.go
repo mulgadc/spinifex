@@ -100,13 +100,15 @@ func recoveryDaemon(t *testing.T, s *recoveryStore) (*Daemon, *instanceRecovery)
 	d.instanceService = ec2instance.NewInstanceServiceImpl(d.config, d.resourceMgr.instanceTypes, d.natsConn, s.objects, d.vmMgr, d.resourceMgr, nil)
 	d.predastoreHealth.at = time.Now()
 	d.predastoreHealth.result = predastoreHealthOK
+	// The claim reads the owner's liveness again, so the owner has to be stale.
+	s.beat(t, "node-dead", time.Now().Add(-time.Hour))
 
 	return d, &instanceRecovery{
 		daemon:      d,
 		liveness:    s.liveness,
 		startedAt:   time.Now(),
 		settledOnce: true,
-		staleOnce:   map[string]struct{}{},
+		staleOnce:   map[string]int{},
 		backoff:     map[string]recoveryBackoff{},
 	}
 }
@@ -235,7 +237,7 @@ func TestRecoveryAttemptFailureAndBudget(t *testing.T) {
 		_, r := recoveryDaemon(t, s)
 		s.put(t, "i-budget", "node-dead", "zz9.none")
 		r.backoff["i-budget"] = recoveryBackoff{attempts: recoveryMaxAttempts - 1}
-		r.staleOnce["i-budget"] = struct{}{}
+		r.staleOnce["i-budget"] = 1
 
 		r.attempt(t.Context(), recoveryCandidate{record: s.load(t, "i-budget"), from: "node-dead"})
 
@@ -267,7 +269,7 @@ func TestRecoveryAttemptSucceeds(t *testing.T) {
 
 	s.put(t, "i-recovered", "node-dead", schedulableType(t, d))
 	r.backoff["i-recovered"] = recoveryBackoff{attempts: 2}
-	r.staleOnce["i-recovered"] = struct{}{}
+	r.staleOnce["i-recovered"] = 1
 
 	r.attempt(t.Context(), recoveryCandidate{record: s.load(t, "i-recovered"), from: "node-dead"})
 
@@ -295,7 +297,7 @@ func TestAbandonOutcomes(t *testing.T) {
 		r.daemon.jsManager = s.m
 		s.put(t, "i-moved", "node-3", "t3.micro")
 		r.backoff["i-moved"] = recoveryBackoff{attempts: recoveryMaxAttempts}
-		r.staleOnce["i-moved"] = struct{}{}
+		r.staleOnce["i-moved"] = 1
 
 		r.abandon(t.Context(), "i-moved", "node-dead", recoveryFaultUnknown, cause, recoveryMaxAttempts)
 

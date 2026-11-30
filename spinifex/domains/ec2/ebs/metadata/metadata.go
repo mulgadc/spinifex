@@ -94,6 +94,31 @@ type Snapshot struct {
 	TombstonedAt time.Time `json:"tombstoned_at,omitzero"`
 }
 
+// SnapshotIndexDeleteFence is the entry DeleteVolume writes into a volume's
+// snapshot-index list before it records the delete. It is never a snapshot ID,
+// and a writer that finds it adds no snapshot of the volume.
+const SnapshotIndexDeleteFence = "!deleting"
+
+// HasDeleteFence reports a volume's index list that carries the delete fence.
+// The fence is written only on a list with no snapshot IDs, and no ID is added
+// after it, so a fenced list holds the fence alone.
+func HasDeleteFence(list []string) bool {
+	return len(list) == 1 && list[0] == SnapshotIndexDeleteFence
+}
+
+// SnapshotIDsOf returns the snapshot IDs in a volume's index list, without the
+// delete fence, and whether the fence is present.
+func SnapshotIDsOf(list []string) (ids []string, fenced bool) {
+	for _, id := range list {
+		if id == SnapshotIndexDeleteFence {
+			fenced = true
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids, fenced
+}
+
 // Hidden reports a snapshot a customer has deleted: it is absent to every
 // request, and only the reaper still acts on its document.
 func (s Snapshot) Hidden() bool {

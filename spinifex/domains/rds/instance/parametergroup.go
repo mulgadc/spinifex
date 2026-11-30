@@ -115,6 +115,10 @@ func (s *Service) DescribeDBParameterGroups(ctx context.Context, input *rds.Desc
 			}
 		}
 	}
+	// A named item skips the page cut, not the paging checks.
+	if _, err := pageRequest("DescribeDBParameterGroups", input.MaxRecords, input.Marker); err != nil {
+		return nil, err
+	}
 	if name := aws.StringValue(input.DBParameterGroupName); name != "" {
 		rec, err := s.parameterGroups().Get(ctx, accountID, name)
 		if err != nil {

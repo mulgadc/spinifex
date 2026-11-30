@@ -140,6 +140,32 @@ func TestPrepareRunInstances_StampsPlatformDetailsAndUsageOperation(t *testing.T
 	assert.Equal(t, aws.TimeValue(got.LaunchTime), aws.TimeValue(got.UsageOperationUpdateTime))
 }
 
+// Each launched instance takes its allocation's pending viperblock charge under its own ID.
+func TestPrepareRunInstances_BindsEachExportToItsInstance(t *testing.T) {
+	types, _ := defaultPrepareInstanceTypes()
+	prov := &fakeResourceCapacityProvider{
+		instanceTypes: types,
+		canAllocFn:    func(_ *ec2.InstanceTypeInfo, count int) int { return count },
+	}
+	svc := &InstanceServiceImpl{
+		config:        &config.Config{},
+		instanceTypes: types,
+		amiLoader:     &fakeAMILoader{byID: map[string]ebsmetadata.AMI{"ami-1": {ImageOwnerAlias: "acc"}}},
+		resourceMgr:   prov,
+	}
+
+	reservation, _, _, err := svc.PrepareRunInstances(context.Background(), &ec2.RunInstancesInput{
+		InstanceType: aws.String("t3.micro"),
+		ImageId:      aws.String("ami-1"),
+		MinCount:     aws.Int64(2),
+		MaxCount:     aws.Int64(2),
+	}, "acc", "")
+	require.NoError(t, err)
+	require.Len(t, reservation.Instances, 2)
+	want := []string{aws.StringValue(reservation.Instances[0].InstanceId), aws.StringValue(reservation.Instances[1].InstanceId)}
+	assert.ElementsMatch(t, want, prov.boundExports)
+}
+
 func TestRunInstance_RootDeviceFieldsPopulated(t *testing.T) {
 	svc := &InstanceServiceImpl{
 		instanceTypes: map[string]*ec2.InstanceTypeInfo{"t3.micro": {InstanceType: aws.String("t3.micro")}},
@@ -754,6 +780,7 @@ type fakeResourceCapacityProvider struct {
 	// call Allocate/Deallocate from multiple goroutines race-free.
 	mu             sync.Mutex
 	types          []*ec2.InstanceTypeInfo
+	boundExports   []string
 	supportedTypes []*ec2.InstanceTypeInfo
 	gotShowCap     bool
 	calls          int
@@ -826,6 +853,12 @@ func (f *fakeResourceCapacityProvider) AllocateFromReservation(_, _ string, it *
 	}
 	f.reservationAllocated = append(f.reservationAllocated, it)
 	return nil
+}
+
+func (f *fakeResourceCapacityProvider) BindExport(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.boundExports = append(f.boundExports, id)
 }
 
 func (f *fakeResourceCapacityProvider) ReleaseToReservation(_ string, it *ec2.InstanceTypeInfo) {
@@ -3816,6 +3849,35 @@ func TestPrepareRunInstances_ReservationExceeded(t *testing.T) {
 	assert.Empty(t, prov.reservationAllocated, "nothing allocated when below MinCount")
 }
 
+// A reservation with free slots on a node with no room for the root volume is the
+// node's capacity: the caller gets InsufficientInstanceCapacity, not
+// ReservationCapacityExceeded, and nothing stays consumed.
+func TestPrepareRunInstances_ReservationOnAFullNodeIsInsufficientCapacity(t *testing.T) {
+	types, _ := defaultPrepareInstanceTypes()
+	prov := &fakeResourceCapacityProvider{
+		instanceTypes:       types,
+		reservationAvailFn:  func(_, _ string, _ *ec2.InstanceTypeInfo) int { return 2 },
+		reservationAllocErr: errors.New(awserrors.ErrorInsufficientInstanceCapacity),
+	}
+	svc := &InstanceServiceImpl{
+		config:        &config.Config{},
+		instanceTypes: types,
+		amiLoader: &fakeAMILoader{byID: map[string]ebsmetadata.AMI{
+			"ami-1": {ImageOwnerAlias: "acc"},
+		}},
+		resourceMgr: prov,
+	}
+	_, _, _, err := svc.PrepareRunInstances(context.Background(), &ec2.RunInstancesInput{
+		InstanceType: aws.String("t3.micro"),
+		ImageId:      aws.String("ami-1"),
+		MinCount:     aws.Int64(1),
+		MaxCount:     aws.Int64(1),
+	}, "acc", "cr-123")
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error())
+	assert.Empty(t, prov.reservationAllocated)
+}
+
 // Invariant guardrail: a mid-launch failure on the reservation path must return
 // every consumed slot to the reservation (reservationReleased == reservationAllocated)
 // and never leak one onto the general pool (Deallocate untouched). Each per-instance
@@ -3987,9 +4049,50 @@ func TestStopOrTerminateInstance_TerminateIdempotent(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Every status the API shows as stopped answers a stop with the no-op
+// sentinel, as AWS does, and leaves the record as it was.
+func TestStopOrTerminateInstance_AlreadyStoppedIsNoOp(t *testing.T) {
+	for _, status := range []vm.InstanceState{vm.StateStopped, vm.StateError} {
+		t.Run(string(status), func(t *testing.T) {
+			id := "i-stopped"
+			inst := &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String("Server.VolumeFenced")}}
+			mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: status, DesiredState: vm.DesiredRunning, Instance: inst}})
+			v, _ := mgr.Get(id)
+			svc := &InstanceServiceImpl{vmMgr: mgr}
+			err := svc.StopOrTerminateInstance(context.Background(), v, ec2v1.EC2InstanceCommand{
+				ID:         id,
+				Attributes: ec2v1.EC2CommandAttributes{StopInstance: true},
+			})
+			require.ErrorIs(t, err, ErrInstanceAlreadyStopped)
+			mgr.Inspect(v, func(v *vm.VM) {
+				assert.Equal(t, status, v.Status)
+				assert.Equal(t, vm.DesiredRunning, v.DesiredState, "a no-op stop must not change the desired state")
+				assert.True(t, vm.VolumeFenced(v.Instance), "a no-op stop must keep the fence reason")
+			})
+		})
+	}
+}
+
+// A StateError instance no fence stopped can be relaunched by the recovery
+// retry, so a stop that reported success would be wrong; it stays refused.
+func TestStopOrTerminateInstance_ErrorStateNotFencedRefused(t *testing.T) {
+	id := "i-recovery-failed"
+	inst := &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String("Server.RecoveryFailed")}}
+	mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: vm.StateError, Instance: inst}})
+	v, _ := mgr.Get(id)
+	svc := &InstanceServiceImpl{vmMgr: mgr}
+	err := svc.StopOrTerminateInstance(context.Background(), v, ec2v1.EC2InstanceCommand{
+		ID:         id,
+		Attributes: ec2v1.EC2CommandAttributes{StopInstance: true},
+	})
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorIncorrectInstanceState, err.Error())
+}
+
+// A stop of an instance shutting down is still refused.
 func TestStopOrTerminateInstance_InvalidTransition(t *testing.T) {
-	id := "i-stopped"
-	mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: vm.StateStopped}})
+	id := "i-shutting-down"
+	mgr := mgrWith(map[string]*vm.VM{id: {ID: id, Status: vm.StateShuttingDown}})
 	v, _ := mgr.Get(id)
 	svc := &InstanceServiceImpl{vmMgr: mgr}
 	err := svc.StopOrTerminateInstance(context.Background(), v, ec2v1.EC2InstanceCommand{

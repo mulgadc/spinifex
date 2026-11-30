@@ -24,7 +24,7 @@ func GetGroup(accountID string, input *iam.GetGroupInput, svc iamdomain.IAMServi
 	if input.GroupName == nil || *input.GroupName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("GetGroup", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +32,7 @@ func GetGroup(accountID string, input *iam.GetGroupInput, svc iamdomain.IAMServi
 	if err != nil {
 		return nil, err
 	}
-	out.Users, out.Marker = paginate(p, out.Users, userKey)
+	out.Users, out.Marker = pageByKey(p, out.Users, userKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -43,7 +43,7 @@ func ListGroups(accountID string, input *iam.ListGroupsInput, svc iamdomain.IAMS
 	if err := validatePathPrefix(input.PathPrefix, identityPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListGroups", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +51,7 @@ func ListGroups(accountID string, input *iam.ListGroupsInput, svc iamdomain.IAMS
 	if err != nil {
 		return nil, err
 	}
-	out.Groups, out.Marker = paginate(p, out.Groups, groupKey)
+	out.Groups, out.Marker = pageByKey(p, out.Groups, groupKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -97,7 +97,7 @@ func ListGroupsForUser(accountID string, input *iam.ListGroupsForUserInput, svc 
 	if input.UserName == nil || *input.UserName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListGroupsForUser", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +105,7 @@ func ListGroupsForUser(accountID string, input *iam.ListGroupsForUserInput, svc 
 	if err != nil {
 		return nil, err
 	}
-	out.Groups, out.Marker = paginate(p, out.Groups, groupKey)
+	out.Groups, out.Marker = pageByKey(p, out.Groups, groupKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -146,7 +146,7 @@ func ListAttachedGroupPolicies(accountID string, input *iam.ListAttachedGroupPol
 	if err := validatePathPrefix(input.PathPrefix, policyPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListAttachedGroupPolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +154,7 @@ func ListAttachedGroupPolicies(accountID string, input *iam.ListAttachedGroupPol
 	if err != nil {
 		return nil, err
 	}
-	out.AttachedPolicies, out.Marker = paginate(p, out.AttachedPolicies, attachedPolicyKey)
+	out.AttachedPolicies, out.Marker = pageByKey(p, out.AttachedPolicies, attachedPolicyKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -212,7 +212,7 @@ func ListGroupPolicies(accountID string, input *iam.ListGroupPoliciesInput, svc 
 	if input.GroupName == nil || *input.GroupName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListGroupPolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +220,7 @@ func ListGroupPolicies(accountID string, input *iam.ListGroupPoliciesInput, svc 
 	if err != nil {
 		return nil, err
 	}
-	out.PolicyNames, out.Marker = paginate(p, out.PolicyNames, aws.StringValue)
+	out.PolicyNames, out.Marker = pageByKey(p, out.PolicyNames, aws.StringValue)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

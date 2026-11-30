@@ -140,10 +140,9 @@ func driftPass(rec Reconciler, lease *kvsync.Lease, js jetstream.JetStream, loca
 			backoff = tm.nextBackoff(0, startup)
 			return backoff, nil
 		}
-		// A change-driven pass is a repair check, not the apply path: the event
-		// subscriber has already applied the change, so coalescing a burst behind
-		// the floor the ladder starts at costs a scan nothing it would have
-		// found. Without it a launch storm scans continuously.
+		// A change-driven pass mostly repairs what an event already applied, and
+		// it alone applies a new internet gateway route. The floor coalesces a
+		// burst so a launch storm does not scan continuously.
 		if wait := time.Until(lastPass.Add(tm.base)); wait > 0 {
 			return wait, nil
 		}
@@ -180,18 +179,36 @@ func (tm driftTiming) nextBackoff(current time.Duration, err error) time.Duratio
 // Returns the reconcile outcome so the caller can size the next wait; a cycle
 // this node did not win the election for returns nil and the election's revisit.
 func runDriftCycle(ctx context.Context, rec Reconciler, lease *kvsync.Lease, js jetstream.JetStream, localAZ string) (time.Duration, error) {
-	release, retry, elected := ElectPass(ctx, lease)
+	// Only the load balancer stage reads the sync stream samples, so a pass
+	// without it takes none.
+	elect, isElected := rec.(electedReconciler)
+	stage := isElected && elect.selectsNLB()
+	var before kvsync.StreamStamp
+	var beforeErr error
+	if stage {
+		before, beforeErr = lease.StreamStamp(ctx)
+	}
+	tok, release, retry, elected := electPass(ctx, lease)
 	if !elected {
 		return retry, nil
 	}
 	defer release()
+	auth := passAuthority{lease: lease, token: tok}
+	if stage {
+		auth.stream, auth.unbound = bindStream(ctx, lease, before, beforeErr)
+	}
 
 	intent, err := LoadIntentFromKV(ctx, js, localAZ)
 	if err != nil {
 		slog.Warn("reconcile/drift: load intent failed", "err", err)
 		return 0, err
 	}
-	if err := rec.Reconcile(ctx, intent); err != nil {
+	if isElected {
+		err = elect.reconcileElected(ctx, intent, auth)
+	} else {
+		err = rec.Reconcile(ctx, intent)
+	}
+	if err != nil {
 		slog.Warn("reconcile/drift: reconcile failed", "err", err)
 		return 0, err
 	}

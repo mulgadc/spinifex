@@ -56,6 +56,27 @@ func InstanceHostingNodes(t *testing.T, c *Cluster, instanceID string, skip []st
 	return hosting
 }
 
+// InstanceHostingNodesObserved is InstanceHostingNodes that also names every
+// node that did not answer, so a caller can treat a missing observation as
+// missing evidence rather than as a node without the guest.
+func InstanceHostingNodesObserved(c *Cluster, instanceID string) (hosting []Node, unanswered []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ssh := NewPeerSSH()
+	for i := range c.Nodes {
+		n := c.Nodes[i]
+		out, err := runPSGrep(ctx, ssh, n, instanceID)
+		if err != nil {
+			unanswered = append(unanswered, n.Name)
+			continue
+		}
+		if strings.Contains(out, instanceID) {
+			hosting = append(hosting, n)
+		}
+	}
+	return hosting, unanswered
+}
+
 // runPSGrep runs the ps+grep pipeline on a node and returns combined output.
 func runPSGrep(ctx context.Context, ssh *PeerSSH, n Node, instanceID string) (string, error) {
 	cmd := fmt.Sprintf("ps auxw | grep %q | grep -E %s | grep -v grep", instanceID, ShellQuote(hostos.QEMUProcessPattern))

@@ -64,6 +64,9 @@ func (d *Daemon) repairInstanceRecords() {
 	d.vmMgr.View(func(vms map[string]*vm.VM) {
 		result = d.jsManager.WriteRunningSet(d.node, d.config.AZ, vms)
 	})
+	if len(result.Superseded) > 0 {
+		d.rejoin.signal()
+	}
 
 	if result.Written == 0 && result.Retired == 0 && result.Failed == 0 {
 		return

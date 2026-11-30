@@ -466,3 +466,78 @@ func TestAttachVolume_RefusesACreatingVolume(t *testing.T) {
 	assert.Equal(t, "creating", meta.State)
 	assert.Empty(t, meta.AttachedInstance)
 }
+
+// A fenced record can outlive a takeover. Its node refuses the detach when the
+// cluster record names another owner, and lets its own instance through.
+func TestFencedDetachRefusal_ChecksTheClusterOwner(t *testing.T) {
+	d := createFullTestDaemonWithJetStream(t, privateJSNATSURL(t))
+	fencedReason := &ec2.StateReason{Code: aws.String("Server.VolumeFenced")}
+
+	cases := []struct {
+		name, id, owner string
+		reason          *ec2.StateReason
+		want            string
+	}{
+		{"fenced, owned elsewhere", "i-fenced-moved", "other-node", fencedReason, awserrors.ErrorIncorrectInstanceState},
+		{"fenced, owned here", "i-fenced-here", d.node, fencedReason, ""},
+		{"fenced, no cluster record", "i-fenced-unknown", "", fencedReason, awserrors.ErrorIncorrectInstanceState},
+		{"not fenced", "i-not-fenced", "other-node", nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := &vm.VM{
+				ID:        tc.id,
+				Status:    vm.StateError,
+				AccountID: testAccountID,
+				Instance:  &ec2.Instance{StateReason: tc.reason},
+			}
+			if tc.owner != "" {
+				record := inst.Record()
+				record.Status.LastNode = tc.owner
+				require.NoError(t, d.jsManager.WriteInstanceRecord(tc.id, record))
+			}
+			d.vmMgr.Insert(inst)
+
+			assert.Equal(t, tc.want, d.fencedDetachRefusal(t.Context(), inst))
+		})
+	}
+}
+
+// Through the handler: a fenced instance another node owns keeps its volume.
+func TestDetachVolume_FencedInstanceOwnedElsewhereRefused(t *testing.T) {
+	d := createFullTestDaemonWithJetStream(t, privateJSNATSURL(t))
+	instanceID := "i-fenced-taken-over"
+	inst := &vm.VM{
+		ID:           instanceID,
+		Status:       vm.StateError,
+		AccountID:    testAccountID,
+		InstanceType: getTestInstanceType(t),
+		Instance:     &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String("Server.VolumeFenced")}},
+		EBSRequests:  vm.EBSRequests{Requests: []vm.EBSRequest{{Name: "vol-kept", DeviceName: "/dev/sdf"}}},
+	}
+	record := inst.Record()
+	record.Status.LastNode = "other-node"
+	require.NoError(t, d.jsManager.WriteInstanceRecord(instanceID, record))
+	d.vmMgr.Insert(inst)
+
+	sub, err := d.natsConn.Subscribe("ec2.cmd."+instanceID, d.handleEC2Events)
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
+
+	body, err := json.Marshal(ec2v1.EC2InstanceCommand{
+		ID:               instanceID,
+		Attributes:       ec2v1.EC2CommandAttributes{DetachVolume: true},
+		DetachVolumeData: &ec2v1.DetachVolumeData{VolumeID: "vol-kept"},
+	})
+	require.NoError(t, err)
+	resp, err := natsRequest(d.natsConn, "ec2.cmd."+instanceID, body, 5*time.Second)
+	require.NoError(t, err)
+	assert.Contains(t, string(resp.Data), awserrors.ErrorIncorrectInstanceState)
+
+	got, ok := d.vmMgr.Get(instanceID)
+	require.True(t, ok)
+	d.vmMgr.Inspect(got, func(v *vm.VM) {
+		require.Len(t, v.EBSRequests.Requests, 1, "a refused detach must leave the volume on the record")
+		assert.Equal(t, "vol-kept", v.EBSRequests.Requests[0].Name)
+	})
+}

@@ -107,6 +107,11 @@ type ENIRecord struct {
 // counts. A detached/available ENI is not a live ref: it is itself deletable
 // and reaped by the GC backstop, so it never pins its subnet.
 func eniIsLiveAttachment(r *ENIRecord) bool {
+	return r.LiveAttachment()
+}
+
+// LiveAttachment reports whether any attachment field shows the ENI attached.
+func (r *ENIRecord) LiveAttachment() bool {
 	return r.Status == "in-use" || r.InstanceId != "" || r.AttachmentId != ""
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/tagmirror"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -214,6 +215,17 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
+	// A malformed override, an empty one included, is refused from the request
+	// alone, before any lookup.
+	var overrideIP string
+	if input.PrivateIpAddress != nil {
+		addr, err := netip.ParseAddr(*input.PrivateIpAddress)
+		if err != nil || !addr.Is4() {
+			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Invalid value '%s' for PrivateIpAddress", *input.PrivateIpAddress)
+		}
+		overrideIP = addr.String()
+	}
+
 	allocID := *input.AllocationId
 	key := kvstore.AccountKey(accountID, allocID)
 
@@ -257,9 +269,11 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 
-	// Allow override of private IP if specified.
-	if input.PrivateIpAddress != nil && *input.PrivateIpAddress != "" {
-		privateIP = *input.PrivateIpAddress
+	// An ENI holds one private address; an override naming any other would
+	// publish a NAT rule for an address no guest answers on.
+	if overrideIP != "" && overrideIP != privateIP {
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"The private IP address %s is not assigned to network interface %s", overrideIP, eniID)
 	}
 
 	associationID := awsidentifiers.GenerateResourceID("eipassoc")

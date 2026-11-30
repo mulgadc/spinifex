@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
@@ -85,36 +86,6 @@ func loadConfigAndConnect() (*config.ClusterConfig, *nats.Conn, error) {
 	return cfg, nc, nil
 }
 
-// collectResponses publishes to a fan-out topic and collects all responses within the timeout.
-func collectResponses(nc *nats.Conn, topic string, timeout time.Duration) ([][]byte, error) {
-	inbox := nats.NewInbox()
-	sub, err := nc.SubscribeSync(inbox)
-	if err != nil {
-		return nil, fmt.Errorf("failed to subscribe to inbox: %w", err)
-	}
-	defer sub.Unsubscribe()
-
-	if err := nc.PublishRequest(topic, inbox, nil); err != nil {
-		return nil, fmt.Errorf("failed to publish request: %w", err)
-	}
-	nc.Flush()
-
-	var responses [][]byte
-	deadline := time.Now().Add(timeout)
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			break
-		}
-		msg, err := sub.NextMsg(remaining)
-		if err != nil {
-			break // timeout or other error — done collecting
-		}
-		responses = append(responses, msg.Data)
-	}
-	return responses, nil
-}
-
 func formatUptime(seconds int64) string {
 	if seconds <= 0 {
 		return "-"
@@ -169,7 +140,7 @@ func runGetNodes(cmd *cobra.Command, args []string) {
 	defer nc.Close()
 
 	timeout, _ := cmd.Flags().GetDuration("timeout")
-	responses, err := collectResponses(nc, clusterv1.NodeStatusSubject, timeout)
+	frames, _, err := natsmsg.Gather(context.Background(), nc, clusterv1.NodeStatusSubject, nil, natsmsg.GatherOpts{Timeout: timeout})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
@@ -177,9 +148,9 @@ func runGetNodes(cmd *cobra.Command, args []string) {
 
 	// Parse responses into a map by node name
 	respondedNodes := make(map[string]clusterv1.NodeStatusResponse)
-	for _, data := range responses {
+	for _, frame := range frames {
 		var resp clusterv1.NodeStatusResponse
-		if err := json.Unmarshal(data, &resp); err != nil {
+		if err := json.Unmarshal(frame.Data, &resp); err != nil {
 			continue
 		}
 		respondedNodes[resp.Node] = resp
@@ -249,7 +220,7 @@ func runGetVMs(cmd *cobra.Command, args []string) {
 	defer nc.Close()
 
 	timeout, _ := cmd.Flags().GetDuration("timeout")
-	responses, err := collectResponses(nc, clusterv1.NodeVMsSubject, timeout)
+	frames, _, err := natsmsg.Gather(context.Background(), nc, clusterv1.NodeVMsSubject, nil, natsmsg.GatherOpts{Timeout: timeout})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
@@ -263,9 +234,9 @@ func runGetVMs(cmd *cobra.Command, args []string) {
 	}
 
 	var allVMs []vmRow
-	for _, data := range responses {
+	for _, frame := range frames {
 		var resp clusterv1.NodeVMsResponse
-		if err := json.Unmarshal(data, &resp); err != nil {
+		if err := json.Unmarshal(frame.Data, &resp); err != nil {
 			continue
 		}
 		for _, v := range resp.VMs {

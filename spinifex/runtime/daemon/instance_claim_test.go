@@ -30,7 +30,7 @@ func TestClaimRecoverableInstance_TakesOwnership(t *testing.T) {
 	m := newRecordManager(t)
 	require.NoError(t, m.WriteInstanceRecord("i-1", recoverableRecord("i-1", "node-1")))
 
-	claimed, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2")
+	claimed, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2", nil)
 	require.NoError(t, err)
 	require.NotNil(t, claimed)
 	assert.Equal(t, "i-1", claimed.ID)
@@ -55,7 +55,7 @@ func TestClaimRecoverableInstance_OnlyOneSurvivorWins(t *testing.T) {
 	)
 	for _, claimant := range []string{"node-2", "node-3", "node-4"} {
 		wg.Go(func() {
-			if _, err := m.ClaimRecoverableInstance("i-1", "node-1", claimant); err == nil {
+			if _, err := m.ClaimRecoverableInstance("i-1", "node-1", claimant, nil); err == nil {
 				mu.Lock()
 				winners = append(winners, claimant)
 				mu.Unlock()
@@ -78,7 +78,7 @@ func TestClaimRecoverableInstance_LostWhenTheOwnerAlreadyMoved(t *testing.T) {
 	m := newRecordManager(t)
 	require.NoError(t, m.WriteInstanceRecord("i-1", recoverableRecord("i-1", "node-3")))
 
-	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2")
+	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2", nil)
 	assert.ErrorIs(t, err, vm.ErrRecoveryClaimLost)
 }
 
@@ -86,7 +86,7 @@ func TestClaimRecoverableInstance_LostWhenTheRecordIsGone(t *testing.T) {
 	t.Parallel()
 	m := newRecordManager(t)
 
-	_, err := m.ClaimRecoverableInstance("i-never-written", "node-1", "node-2")
+	_, err := m.ClaimRecoverableInstance("i-never-written", "node-1", "node-2", nil)
 	assert.ErrorIs(t, err, vm.ErrRecoveryClaimLost)
 }
 
@@ -111,7 +111,7 @@ func TestClaimRecoverableInstance_RefusesAnInstanceNobodyWantsRunning(t *testing
 	require.NoError(t, m.WriteInstanceRecord("i-paused", paused))
 
 	for _, id := range []string{"i-stopped", "i-terminating", "i-paused"} {
-		_, err := m.ClaimRecoverableInstance(id, "node-1", "node-2")
+		_, err := m.ClaimRecoverableInstance(id, "node-1", "node-2", nil)
 		assert.ErrorIsf(t, err, vm.ErrRecoveryClaimLost, "%s should not be claimable", id)
 	}
 }
@@ -123,7 +123,7 @@ func TestReleaseRecoveredInstance_HandsTheRecordBack(t *testing.T) {
 	m := newRecordManager(t)
 	require.NoError(t, m.WriteInstanceRecord("i-1", recoverableRecord("i-1", "node-1")))
 
-	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2")
+	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2", nil)
 	require.NoError(t, err)
 
 	require.NoError(t, m.ReleaseRecoveredInstance("i-1", "node-2", "node-1"))
@@ -163,7 +163,7 @@ func TestClaimAndRelease_RefuseWithoutABucket(t *testing.T) {
 	t.Parallel()
 	m := &daemon.JetStreamManager{}
 
-	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2")
+	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2", nil)
 	assert.Error(t, err)
 	assert.NotErrorIs(t, err, vm.ErrRecoveryClaimLost,
 		"an uninitialised bucket is a fault here, not an ordinary lost race")

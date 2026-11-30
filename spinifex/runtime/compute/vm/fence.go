@@ -16,6 +16,19 @@ import (
 // recover the guest" from "another node owns this guest's disks now".
 const fenceStateReasonCode = "Server.VolumeFenced"
 
+// isolationFenceStateReasonCode is the StateReason of a guest without a volume
+// that its node stopped because the node could not confirm it still holds it.
+const isolationFenceStateReasonCode = "Server.IsolationFenced"
+
+// IsolationFenced reports whether a projection is of a guest the isolation
+// fence stopped. Restore leaves such a guest for the rejoin reconcile.
+func IsolationFenced(projection *ec2.Instance) bool {
+	if projection == nil || projection.StateReason == nil {
+		return false
+	}
+	return aws.StringValue(projection.StateReason.Code) == isolationFenceStateReasonCode
+}
+
 // VolumeFenced reports whether this is the record of an instance a fence
 // stopped. It reads the projection because that is where the fence writes the
 // reason, and both the node's own VM and the cluster record carry one.
@@ -49,7 +62,66 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 	if instance == nil {
 		return ""
 	}
+	return m.fenceLocal(ctx, instance, fenceStateReasonCode, reason, m.cleanupTapDevices,
+		"Instance fenced: another node owns its volume, so the guest is being stopped here",
+		"volumeId", volumeID)
+}
 
+// FenceIsolated stops a guest without a volume because this node has not been
+// able to confirm its place in the cluster for longer than survivors wait
+// before they may relaunch it. Same narrow teardown as FenceVolume.
+//
+// The kill comes before any state write, because a write to a cluster this
+// node cannot reach can wait, and the guest must stop before a survivor may
+// start it. The reason is set first so the crash handler leaves the exit alone.
+func (m *Manager) FenceIsolated(ctx context.Context, instance *VM, reason string) string {
+	if instance == nil {
+		return ""
+	}
+	marked := false
+	m.Inspect(instance, func(v *VM) {
+		if v.Status != StateRunning || v.Instance == nil || IsolationFenced(v.Instance) {
+			return
+		}
+		v.Instance.StateReason = &ec2.StateReason{
+			Code:    aws.String(isolationFenceStateReasonCode),
+			Message: aws.String(reason),
+		}
+		marked = true
+	})
+	if !marked {
+		return ""
+	}
+	if !m.killFencedQEMU(ctx, instance) {
+		// Cleared so the next check tries the kill again.
+		m.Inspect(instance, func(v *VM) { v.Instance.StateReason = nil })
+		return ""
+	}
+	slog.ErrorContext(ctx, "Instance fenced: this node is cut off from the cluster, so the guest is being stopped here",
+		"instanceId", instance.ID, "reason", reason)
+	// Before the state write, which can wait on a cluster this node cannot reach.
+	m.cleanupVPCTaps(instance)
+
+	// The management tap and address stay: a restart here reuses them, and the
+	// rejoin teardown releases them if the guest moved.
+	m.goroutineWg.Go(func() {
+		if err := m.transitionWithPrecheck(instance, StateError); err != nil {
+			slog.ErrorContext(ctx, "FenceIsolated transition failed", "instanceId", instance.ID, "err", err)
+		}
+		m.dropUEFIWriter(instance.ID, "fence", true)
+		m.Inspect(instance, func(v *VM) { v.LastNode = m.deps.NodeID })
+		if err := m.writeRunningState(); err != nil {
+			slog.ErrorContext(ctx, "FenceIsolated: failed to persist state after fencing",
+				"instanceId", instance.ID, "err", err)
+		}
+	})
+	return instance.ID
+}
+
+// fenceLocal kills a guest, runs cleanupTaps and leaves it in StateError with
+// code as its reason. Its volumes, ENIs and addresses are left to the owner.
+func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason string,
+	cleanupTaps func(*VM), msg string, attrs ...any) string {
 	skip := false
 	var observed InstanceState
 	m.Inspect(instance, func(v *VM) {
@@ -60,14 +132,14 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 		}
 		if v.Instance != nil {
 			v.Instance.StateReason = &ec2.StateReason{
-				Code:    aws.String(fenceStateReasonCode),
+				Code:    aws.String(code),
 				Message: aws.String(reason),
 			}
 		}
 	})
 	if skip {
-		slog.InfoContext(ctx, "FenceVolume: instance already in a terminal state",
-			"instanceId", instance.ID, "volumeId", volumeID, "status", string(observed))
+		slog.InfoContext(ctx, "Fence: instance already in a terminal state",
+			append([]any{"instanceId", instance.ID, "status", string(observed)}, attrs...)...)
 		return instance.ID
 	}
 
@@ -77,13 +149,12 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 			return instance.ID
 		}
 	}
-	slog.ErrorContext(ctx, "Instance fenced: another node owns its volume, so the guest is being stopped here",
-		"instanceId", instance.ID, "volumeId", volumeID, "reason", reason)
+	slog.ErrorContext(ctx, msg, append([]any{"instanceId", instance.ID, "reason", reason}, attrs...)...)
 
 	m.goroutineWg.Go(func() {
 		m.killFencedQEMU(ctx, instance)
 		m.dropUEFIWriter(instance.ID, "fence", true)
-		m.cleanupTapDevices(instance)
+		cleanupTaps(instance)
 		m.Inspect(instance, func(v *VM) { v.LastNode = m.deps.NodeID })
 		if err := m.writeRunningState(); err != nil {
 			slog.ErrorContext(ctx, "FenceVolume: failed to persist state after fencing",
@@ -96,32 +167,39 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 // fencedQEMUKillTimeout bounds the wait for a SIGKILLed fenced guest to exit.
 const fencedQEMUKillTimeout = 10 * time.Second
 
-// killFencedQEMU ends a fenced guest without a powerdown. Its disk is gone, so a
+// killFencedQEMU ends a fenced guest without a powerdown, and reports whether
+// the guest is gone. Its disk is gone, so a
 // graceful shutdown has nothing to flush to, and while it waits the guest's taps
 // and process outlive its ownership as a survivor starts it again.
-func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) {
+func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
 	pid, err := hostprocess.ReadPidFile(instance.ID)
 	if err != nil || pid <= 0 {
 		// No PID to kill, so ask QEMU itself; quit skips the guest's shutdown.
-		if instance.QMPClient != nil {
-			if _, qerr := sendQMPCommandWithTimeout(ctx, instance.QMPClient,
-				qmp.QMPCommand{Execute: "quit"}, instance.ID, qmpCommandTimeout); qerr != nil {
-				slog.WarnContext(ctx, "FenceVolume: QMP quit failed (VM may already be stopped)",
-					"instanceId", instance.ID, "err", qerr)
-			}
+		// Without a PID, only an answered quit shows the guest is going.
+		if instance.QMPClient == nil || instance.QMPClient.Conn == nil {
+			slog.WarnContext(ctx, "Fence: no PID file and no QMP connection, so the guest cannot be shown stopped",
+				"instanceId", instance.ID)
+			return false
 		}
-		return
+		if _, qerr := sendQMPCommandWithTimeout(ctx, instance.QMPClient,
+			qmp.QMPCommand{Execute: "quit"}, instance.ID, qmpCommandTimeout); qerr != nil {
+			slog.WarnContext(ctx, "FenceVolume: QMP quit failed (VM may already be stopped)",
+				"instanceId", instance.ID, "err", qerr)
+			return false
+		}
+		return true
 	}
 	if hostprocess.ProcessExited(pid) {
 		_ = hostprocess.RemovePidFile(instance.ID)
-		return
+		return true
 	}
 	if err := hostprocess.ForceKillProcess(pid, fencedQEMUKillTimeout); err != nil {
 		slog.ErrorContext(ctx, "FenceVolume: failed to kill the fenced guest",
 			"instanceId", instance.ID, "pid", pid, "err", err)
-		return
+		return false
 	}
 	_ = hostprocess.RemovePidFile(instance.ID)
+	return true
 }
 
 // instanceUsingVolume returns the local instance holding volumeID, or nil. The
@@ -139,4 +217,51 @@ func (m *Manager) instanceUsingVolume(volumeID string) *VM {
 		}
 	})
 	return found
+}
+
+// RelaunchIsolationFenced restarts in place a guest the isolation fence stopped.
+// The caller has shown that the canonical record still assigns it here. Reports
+// whether a restart was started.
+//
+// The guest keeps the admission the fence left it, and keeps its reason until
+// the launch succeeds, so a failed launch returns it to StateError and the next
+// reconcile pass tries again.
+func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
+	eligible := false
+	m.Inspect(instance, func(v *VM) {
+		eligible = v.Status == StateError && IsolationFenced(v.Instance) && !v.superseded.Load()
+	})
+	if !eligible {
+		return false
+	}
+	var reason *ec2.StateReason
+	m.Inspect(instance, func(v *VM) { reason = v.Instance.StateReason })
+	if err := m.transitionWithPrecheck(instance, StatePending); err != nil {
+		slog.Error("Could not move an isolation-fenced instance to pending", "instanceId", instance.ID, "err", err)
+		// The local status can change before the journal write fails; the next pass needs error.
+		m.Inspect(instance, func(v *VM) {
+			if v.Status == StatePending {
+				v.Status = StateError
+			}
+		})
+		return false
+	}
+	m.goroutineWg.Go(func() {
+		if err := m.Run(context.Background(), instance); err != nil {
+			slog.Error("Restart of an isolation-fenced instance failed; the next reconcile tries again",
+				"instanceId", instance.ID, "err", err)
+			// The launch clears the reason before it can fail; the next pass needs it.
+			m.Inspect(instance, func(v *VM) { v.Instance.StateReason = reason })
+			if terr := m.transitionWithPrecheck(instance, StateError); terr != nil {
+				slog.Error("Could not return a failed restart to error", "instanceId", instance.ID, "err", terr)
+			}
+			return
+		}
+		m.Inspect(instance, func(v *VM) {
+			if IsolationFenced(v.Instance) {
+				v.Instance.StateReason = nil
+			}
+		})
+	})
+	return true
 }

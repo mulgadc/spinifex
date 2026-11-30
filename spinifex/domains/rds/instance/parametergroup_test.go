@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	rdsengine "github.com/mulgadc/spinifex/spinifex/domains/rds/engine"
 	"github.com/mulgadc/spinifex/spinifex/domains/rds/parametergroup"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -631,7 +633,7 @@ func TestDescribeDBParameters_FiltersOnSource(t *testing.T) {
 	assert.Len(t, defaults.Parameters, len(enginePostgres.CatalogParameterNames())-1)
 }
 
-// AWS's observed first page of a fresh postgres18 group at MaxRecords 20: twenty
+// The first page of a fresh postgres18 group at MaxRecords 20 is twenty
 // parameters by name, and a Marker that resumes at the twenty-first.
 func TestDescribeDBParameters_PagesByName(t *testing.T) {
 	t.Parallel()
@@ -649,7 +651,7 @@ func TestDescribeDBParameters_PagesByName(t *testing.T) {
 		require.NoError(t, err)
 		if page == 0 {
 			require.Len(t, out.Parameters, 20)
-			require.NotNil(t, out.Marker)
+			assert.Equal(t, paging.EncodeToken("DescribeDBParameters", catalog[20]), aws.StringValue(out.Marker))
 		}
 		for _, p := range out.Parameters {
 			listed = append(listed, aws.StringValue(p.ParameterName))
@@ -680,17 +682,22 @@ func TestDescribeDBParameterGroups_RefusesAMarkerFromDescribeDBParameters(t *tes
 func TestDescribeDBParameterGroups_PagesByName(t *testing.T) {
 	t.Parallel()
 	h := newCreateHarness(t, testBaseDomain)
-	_, err := h.svc.CreateDBParameterGroup(t.Context(), parameterGroupInput("alpha"), testAccountID)
-	require.NoError(t, err)
+	var created []string
+	for i := range 19 {
+		name := fmt.Sprintf("alpha-%02d", i)
+		_, err := h.svc.CreateDBParameterGroup(t.Context(), parameterGroupInput(name), testAccountID)
+		require.NoError(t, err)
+		created = append(created, name)
+	}
 
 	first, err := h.svc.DescribeDBParameterGroups(t.Context(),
-		&rds.DescribeDBParameterGroupsInput{MaxRecords: aws.Int64(2)}, testAccountID)
+		&rds.DescribeDBParameterGroupsInput{MaxRecords: aws.Int64(20)}, testAccountID)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"alpha", testDefaultMariaDB}, parameterGroupNames(first))
+	assert.Equal(t, append(created, testDefaultMariaDB), parameterGroupNames(first))
 	require.NotNil(t, first.Marker)
 
 	rest, err := h.svc.DescribeDBParameterGroups(t.Context(),
-		&rds.DescribeDBParameterGroupsInput{MaxRecords: aws.Int64(2), Marker: first.Marker}, testAccountID)
+		&rds.DescribeDBParameterGroupsInput{MaxRecords: aws.Int64(20), Marker: first.Marker}, testAccountID)
 	require.NoError(t, err)
 	assert.Equal(t, []string{testDefaultPG}, parameterGroupNames(rest))
 	assert.Nil(t, rest.Marker)

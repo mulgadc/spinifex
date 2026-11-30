@@ -5,6 +5,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 )
 
 // DefaultLoadBalancerLimit is what the load balancer entries report when no
@@ -38,7 +39,7 @@ var staticLimits = []struct {
 // DescribeAccountLimits reports the ELBv2 limits in force for one account.
 // loadBalancerLimit is resolved from the account quota service by the dispatch
 // layer, which is where that dependency lives without an import cycle.
-func DescribeAccountLimits(input *elbv2.DescribeAccountLimitsInput, loadBalancerLimit int) elbv2.DescribeAccountLimitsOutput {
+func DescribeAccountLimits(input *elbv2.DescribeAccountLimitsInput, loadBalancerLimit int) (*elbv2.DescribeAccountLimitsOutput, error) {
 	limits := make([]*elbv2.Limit, 0, len(staticLimits)+2)
 
 	// ALBs and NLBs draw on one enforced pool, so both report the same number
@@ -51,9 +52,13 @@ func DescribeAccountLimits(input *elbv2.DescribeAccountLimitsInput, loadBalancer
 		limits = append(limits, accountLimit(limit.name, limit.maximum))
 	}
 
-	// The list is short and fixed, so Marker and PageSize are accepted and the
-	// whole list is returned on one page, with no NextMarker to follow.
-	return elbv2.DescribeAccountLimitsOutput{Limits: limits}
+	page, nextMarker, err := elbv2domain.PageResults("DescribeAccountLimits", limits, func(l *elbv2.Limit) string {
+		return aws.StringValue(l.Name)
+	}, input.Marker, input.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	return &elbv2.DescribeAccountLimitsOutput{Limits: page, NextMarker: nextMarker}, nil
 }
 
 // accountLimit renders one entry. A negative maximum is the quota service's

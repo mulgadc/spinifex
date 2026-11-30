@@ -1666,16 +1666,11 @@ func (s *IAMServiceImpl) ListPolicies(accountID string, input *iam.ListPoliciesI
 		}
 
 		// ListPolicies carries neither Tags nor Description.
+		// Every managed policy can be a permissions policy, so PermissionsPolicy
+		// keeps unattached ones; OnlyAttached alone filters on attachment.
 		out := policyToSDK(&policy, attachCounts[policy.ARN])
-		switch usageFilter {
-		case iam.PolicyUsageTypePermissionsPolicy:
-			if aws.Int64Value(out.AttachmentCount) == 0 {
-				continue
-			}
-		case iam.PolicyUsageTypePermissionsBoundary:
-			if aws.Int64Value(out.PermissionsBoundaryUsageCount) == 0 {
-				continue
-			}
+		if usageFilter == iam.PolicyUsageTypePermissionsBoundary && aws.Int64Value(out.PermissionsBoundaryUsageCount) == 0 {
+			continue
 		}
 		policies = append(policies, out)
 	}

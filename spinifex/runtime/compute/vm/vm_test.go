@@ -30,6 +30,8 @@ func qemuFromCmd(t *testing.T, cmd *exec.Cmd) (path string, args []string) {
 	rest := cmd.Args[sep+1:]
 	if len(rest) > 2 && rest[0] == "/bin/sh" && rest[1] == "-c" {
 		assert.Contains(t, rest[2], "execed", "the shell writes the exec-status marker before exec'ing QEMU")
+		assert.Contains(t, rest[2], `exec "$@"`, "the shell execs the binary itself, not a second shell with the binary as a script")
+		assert.NotContains(t, rest[2], `exec "$0"`, "exec $0 would run the binary as a shell script")
 		require.Equal(t, "sh", rest[3], "the shell's $0 keeps the script's word references intact")
 		return rest[4], rest[5:]
 	}

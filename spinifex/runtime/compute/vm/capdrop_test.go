@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const seededCap = "net_raw"
@@ -42,6 +45,25 @@ func TestQEMULaunchDropsChildCapabilities(t *testing.T) {
 		return
 	}
 
+	// Both launch shapes measure the same property: the exec'd child holds
+	// no capabilities. The QMP branch adds the exec-status shell between
+	// setpriv and QEMU, so its regression covers that shell's exec too — a
+	// launch that exec'd a second shell instead of the binary never signals
+	// the stand-in's readiness and fails here.
+	t.Run("plain", func(t *testing.T) {
+		measureDroppedCaps(t, false)
+	})
+	t.Run("qmp", func(t *testing.T) {
+		measureDroppedCaps(t, true)
+	})
+}
+
+// measureDroppedCaps launches a stand-in through the same Config.Execute path
+// the daemon uses — through the QMP branch's exec-status shell when withQMP —
+// and asserts the exec'd child reads zero on every capability field.
+func measureDroppedCaps(t *testing.T, withQMP bool) {
+	t.Helper()
+
 	// A script stands in for the QEMU binary: it signals that the exec has
 	// landed, then stays alive long enough for the masks to be read. Under
 	// the wrapper the pid belongs to setpriv until the exec happens, so
@@ -69,6 +91,15 @@ func TestQEMULaunchDropsChildCapabilities(t *testing.T) {
 		Architecture: "x86_64",
 		KernelImage:  "/dev/null", // the stand-in script ignores QEMU arguments
 	}
+	var execMarker string
+	if withQMP {
+		// The exec-status marker is written beside the QMP socket before the
+		// exec, so once the stand-in's own readiness signal has appeared the
+		// marker must exist: its absence would mean the launch exec'd
+		// something other than the shell's contract ordered.
+		cfg.QMPSocket = filepath.Join(dir, "qmp.sock")
+		execMarker = cfg.QMPSocket + ".execed"
+	}
 	cmd, err := cfg.Execute()
 	if err != nil {
 		t.Fatalf("build launch command: %v", err)
@@ -93,6 +124,12 @@ func TestQEMULaunchDropsChildCapabilities(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
+	if execMarker != "" {
+		if _, err := os.Stat(execMarker); err != nil {
+			t.Errorf("the exec-status marker is absent after the exec landed: %v", err)
+		}
+	}
+
 	masks, err := procCapabilityMasks(cmd.Process.Pid)
 	if err != nil {
 		t.Fatal(err)
@@ -105,6 +142,54 @@ func TestQEMULaunchDropsChildCapabilities(t *testing.T) {
 			t.Errorf("launched child holds capabilities: %s=%#x (want 0)", field, masks[field])
 		}
 	}
+}
+
+// TestExecStatusScript pins the launch shell's contract by running it: the
+// exec lands on the binary itself — with the binary and its arguments as the
+// positional parameters, exec "$@" replaces the shell with the binary — every
+// pre-exec failure exits its dedicated code with the cause on stderr, and the
+// marker is written only after the binary is known executable.
+func TestExecStatusScript(t *testing.T) {
+	dir := t.TempDir()
+
+	// Each case builds its own script with a fresh marker path: a marker
+	// written by one case must never vouch for another.
+	scriptFor := func(marker string) string { return execStatusScript(marker) }
+
+	t.Run("exec lands on the binary", func(t *testing.T) {
+		// The stand-in is /bin/sh itself, invoked with -c: exec "$@" must
+		// replace the shell with that command. An exec "$0" "$@" form would
+		// run a second shell with /bin/sh as a script — an ELF — and the
+		// signal would never be written.
+		marker := filepath.Join(dir, "qmp.sock.execed")
+		sig := filepath.Join(dir, "sig")
+		cmd := exec.Command("/bin/sh", "-c", scriptFor(marker), "sh", "/bin/sh", "-c", "echo ran > '"+sig+"'")
+		require.NoError(t, cmd.Run())
+		_, err := os.Stat(sig)
+		require.NoError(t, err, "the exec did not land on the binary")
+		_, err = os.Stat(marker)
+		require.NoError(t, err, "the marker precedes the exec")
+	})
+
+	t.Run("missing binary exits its code before the marker", func(t *testing.T) {
+		marker := filepath.Join(dir, "absent-binary.execed")
+		cmd := exec.Command("/bin/sh", "-c", scriptFor(marker), "sh", filepath.Join(dir, "absent"))
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, execStatusQEMUBinaryInvalid, exitErr.ExitCode())
+		_, statErr := os.Stat(marker)
+		assert.True(t, os.IsNotExist(statErr), "no marker for a launch that never exec'd")
+	})
+
+	t.Run("unwritable marker exits its code", func(t *testing.T) {
+		blocked := execStatusScript(filepath.Join(dir, "no-such-dir", "m.execed"))
+		cmd := exec.Command("/bin/sh", "-c", blocked, "sh", "/bin/sh")
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, execStatusMarkerWriteFailed, exitErr.ExitCode())
+	})
 }
 
 // passwordlessSudo reports whether sudo can run a command without a password

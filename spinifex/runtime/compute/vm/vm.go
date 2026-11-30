@@ -731,8 +731,7 @@ func (cfg *Config) Execute() (*exec.Cmd, error) {
 	if cfg.QMPSocket != "" {
 		marker := cfg.QMPSocket + ".execed"
 		_ = os.Remove(marker)
-		script := "echo execed > '" + strings.ReplaceAll(marker, "'", `'\''`) + "'; exec \"$0\" \"$@\""
-		execPrefix = []string{"--", "/bin/sh", "-c", script, "sh", qemuBinary}
+		execPrefix = []string{"--", "/bin/sh", "-c", execStatusScript(marker), "sh", qemuBinary}
 	}
 	wrapperArgs := append([]string{
 		"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs",
@@ -743,4 +742,37 @@ func (cfg *Config) Execute() (*exec.Cmd, error) {
 	//cmd.Stderr = os.Stderr
 
 	return cmd, nil
+}
+
+// Exit codes the exec-status script's own pre-exec failures use. A shell
+// only produces them from these branches of the launch script, so they are
+// positive evidence QEMU was never exec'd — not a heuristic on an exit
+// status QEMU could also produce.
+const (
+	// execStatusQEMUBinaryInvalid is the code for a QEMU binary that is
+	// missing or not executable, reported before the marker is written.
+	execStatusQEMUBinaryInvalid = 91
+	// execStatusMarkerWriteFailed is the code for a marker write that
+	// failed — a full filesystem, an absent directory — before QEMU could
+	// be exec'd.
+	execStatusMarkerWriteFailed = 92
+)
+
+// execStatusScript builds the shell that sits between setpriv and QEMU on a
+// launch with a QMP socket: validate the QEMU binary, write the exec-status
+// marker beside the socket, then exec QEMU with the remaining arguments.
+//
+// The ordering is the contract the exit classification rests on: a marker
+// absent at exit means the script never completed the write, so QEMU was
+// never exec'd; every pre-exec failure — a rejected privilege change that
+// setpriv reports before running this script, an invalid QEMU binary, a
+// failed marker write — exits a dedicated code with its cause on stderr.
+// The binary is $1 and the dummy name $0 is not part of $@, so exec "$@"
+// lands on the binary itself; exec "$0" "$@" would run a second shell with
+// the binary as a script.
+func execStatusScript(marker string) string {
+	q := strings.ReplaceAll(marker, "'", `'\''`)
+	return `[ -x "$1" ] || { echo "spx-launch: the QEMU binary is missing or not executable: $1" >&2; exit 91; }
+echo execed > '` + q + `' || { echo "spx-launch: could not write the exec-status marker" >&2; exit 92; }
+exec "$@"`
 }

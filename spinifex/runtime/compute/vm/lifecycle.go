@@ -691,7 +691,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			slog.Info("QEMU stderr reader started")
 			for scanner.Scan() {
 				line := scanner.Text()
-				if strings.HasPrefix(line, "setpriv:") {
+				if wrapperDiagLine(line) {
 					select {
 					case wrapperDiag <- line:
 					default:
@@ -825,15 +825,26 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	return nil
 }
 
+// wrapperDiagLine reports whether a stderr line is one of the launch
+// wrapper's own diagnostics: setpriv prefixes every failure it reports with
+// its name, and the exec-status script prefixes its pre-exec failures — an
+// invalid QEMU binary, a failed marker write — with spx-launch. QEMU's
+// stderr never carries either prefix, so a captured line is positive
+// evidence the failure happened before QEMU ran.
+func wrapperDiagLine(line string) bool {
+	return strings.HasPrefix(line, "setpriv:") || strings.HasPrefix(line, "spx-launch:")
+}
+
 // wrapperExitError classifies a startup exit. The exec-status marker is the
-// deterministic evidence: the shell between setpriv and QEMU writes it after
-// setpriv's privilege setup succeeded and before it execs QEMU, so a launch
-// whose marker is absent at exit never reached QEMU's exec — no guest can
-// have run, the error carries errQEMUNotStarted, and the UEFI rollback runs.
-// An exit that cannot be tied to the wrapper — no marker configured, or one
-// present — stays on the may-have-run path, preserving every pending write;
-// the wrapper's own diagnostic, when the stderr drain caught it, names the
-// cause.
+// deterministic evidence: the shell between setpriv and QEMU validates the
+// QEMU binary, writes the marker, then execs QEMU — every pre-exec failure
+// (a setpriv rejection, an invalid binary, a failed marker write) exits a
+// dedicated code before QEMU could start, so a marker absent at exit is
+// positive evidence the guest never ran and the error carries
+// errQEMUNotStarted for the UEFI rollback. An exit that cannot be tied to
+// the wrapper — no marker configured, or one present — stays on the
+// may-have-run path, preserving every pending write; the wrapper's own
+// diagnostic, when the stderr drain caught it, names the cause.
 func wrapperExitError(code int, diag string, wrapperNeverExeced bool) error {
 	if !wrapperNeverExeced {
 		return fmt.Errorf("qemu exited during startup (code=%d)", code)

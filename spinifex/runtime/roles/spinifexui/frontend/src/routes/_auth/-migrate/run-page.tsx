@@ -40,6 +40,7 @@ import { cn } from "@/lib/utils"
 import { useMigrateNavigate } from "./-components/links"
 import { MigratePage } from "./-components/migrate-page"
 import { NeedsStep } from "./-components/needs-step"
+import { DataRoleUpdate, needsDataRole } from "./connect-page"
 
 const MIB = 1024 * 1024
 
@@ -439,11 +440,19 @@ function Body({ flow }: { flow: MigrationFlow }) {
     )
   }
 
-  return migration ? (
-    <Running run={migration} />
-  ) : (
-    <StartCard assessment={assessment} />
-  )
+  if (migration) {
+    return <Running run={migration} />
+  }
+
+  if (flow.connection && needsDataRole(flow.connection)) {
+    return (
+      <div className="max-w-2xl">
+        <DataRoleUpdate connection={flow.connection} />
+      </div>
+    )
+  }
+
+  return <StartCard assessment={assessment} />
 }
 
 export function RunPage() {

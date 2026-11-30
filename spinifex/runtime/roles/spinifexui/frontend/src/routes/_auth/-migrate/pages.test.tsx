@@ -22,7 +22,7 @@ import { MigrationClientContext } from "@/lib/migration/queries"
 import { SPIKE_FIXTURE } from "@/lib/migration/spike-fixture"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
-import { CONNECT_INSTRUCTIONS, ConnectPage } from "./connect-page"
+import { CONNECT_INSTRUCTIONS, ConnectPage, ROLES_NOTE } from "./connect-page"
 import { DiscoverPage } from "./discover-page"
 import { ResultPage } from "./result-page"
 import { RunPage } from "./run-page"
@@ -98,6 +98,7 @@ describe("migration pages", () => {
         .mockImplementation(vi.fn())
 
       renderPage(<ConnectPage />)
+      await expect(screen.findByText(ROLES_NOTE)).resolves.toBeVisible()
       await user.click(await screen.findByTestId("connect-aws"))
 
       await expect(
@@ -162,9 +163,37 @@ describe("migration pages", () => {
         `${SPIKE_FIXTURE.Source.AwsAccountId.replaceAll(/(?<group>\d{4})(?=\d)/gu, "$<group>-")}, ${SPIKE_FIXTURE.Source.Region}`,
       )
       expect(screen.getByTestId("live-badge")).toBeInTheDocument()
+
+      const roles = screen.getByTestId("verified-roles")
+
+      expect(roles).toHaveTextContent(/Discovery role verified by AWS/u)
+      expect(roles).toHaveTextContent(/Data copy role verified by AWS/u)
+      expect(roles).toHaveTextContent(
+        `SpinifexMigrationData-${Connection.ConnectionId}`,
+      )
       expect(
         screen.getByText(/next steps of this preview show sample data/u),
       ).toBeVisible()
+    })
+
+    it("asks to update the stack when the connection has no data-copy role", async () => {
+      const id = await connected()
+      const { Connections } = await client.DescribeConnections({})
+      const [connection] = Connections
+
+      if (!connection) {
+        throw new Error("no connection")
+      }
+
+      client.adoptConnection({ ...connection, DataRoleArn: undefined })
+      renderPage(<ConnectPage />)
+
+      const panel = await screen.findByTestId("data-role-update")
+
+      expect(panel).toHaveTextContent(/no data-copy role yet/u)
+      expect(within(panel).getByLabelText("Connection code")).toBeVisible()
+      expect(screen.queryByTestId("verified-roles")).not.toBeInTheDocument()
+      expect(id).toBe(connection.ConnectionId)
     })
   })
 
@@ -213,6 +242,50 @@ describe("migration pages", () => {
         screen.getByText(/Matched by Terraform resource address/u),
       ).toBeInTheDocument()
       expect(screen.queryByText(/terraform apply/u)).not.toBeInTheDocument()
+    })
+  })
+
+  describe("RunPage without a data-copy role", () => {
+    it("offers the updated template instead of the raw error", async () => {
+      const user = userEvent.setup()
+
+      await assessed()
+
+      const { Connections } = await client.DescribeConnections({})
+      const [connection] = Connections
+
+      if (!connection) {
+        throw new Error("no connection")
+      }
+
+      client.adoptConnection({ ...connection, DataRoleArn: undefined })
+
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:template")
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(vi.fn())
+
+      const click = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(vi.fn())
+
+      renderPage(<RunPage />)
+
+      await expect(
+        screen.findByTestId("data-role-update"),
+      ).resolves.toBeInTheDocument()
+      expect(screen.queryByTestId("start-migration")).not.toBeInTheDocument()
+      expect(screen.queryByText(/DataRoleMissing/u)).not.toBeInTheDocument()
+
+      await user.click(
+        screen.getByRole("button", { name: /Download updated template/u }),
+      )
+
+      await vi.waitFor(() => {
+        expect(click).toHaveBeenCalledOnce()
+      })
+      expect(click.mock.contexts[0]).toHaveProperty(
+        "download",
+        connection.TemplateFileName,
+      )
     })
   })
 

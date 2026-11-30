@@ -4,6 +4,7 @@ import {
   Cloud,
   Download,
   ExternalLink,
+  TriangleAlert,
 } from "lucide-react"
 import { useState } from "react"
 
@@ -38,7 +39,19 @@ export function formatAccount(id: string | undefined): string {
 export const CONNECT_INSTRUCTIONS =
   "Upload the downloaded template, create the stack, then paste the ConnectionCode output here."
 
-function PasteCode({ connection }: { connection: Connection }) {
+export const ROLES_NOTE =
+  "The stack creates two read-only roles: discovery, and data copy that may only create and delete its own tagged snapshots."
+
+// The AWS console list of stacks, where the customer chooses Update.
+export const STACKS_URL =
+  "https://console.aws.amazon.com/cloudformation/home#/stacks"
+
+// A connection made before the stack had a data-copy role.
+export function needsDataRole(connection: Connection | undefined): boolean {
+  return connection?.Status === "active" && !connection.DataRoleArn
+}
+
+export function PasteCode({ connection }: { connection: Connection }) {
   const [code, setCode] = useState("")
   const verify = useVerifyConnection()
 
@@ -149,6 +162,85 @@ function Waiting({ connection }: { connection: Connection }) {
   )
 }
 
+function VerifiedRole({ label, arn }: { label: string; arn?: string }) {
+  return (
+    <li className="flex items-center gap-1.5 text-muted-foreground">
+      <CircleCheck aria-hidden className="size-3 text-success-foreground" />
+      <span className="font-medium text-foreground">{label} role</span> verified
+      by AWS: <code className="break-all">{arn}</code>
+    </li>
+  )
+}
+
+// Shown when a connection has only the discovery role: the customer updates
+// the existing stack with the new template and pastes the new code.
+export function DataRoleUpdate({ connection }: { connection: Connection }) {
+  const template = useConnectionTemplate()
+
+  return (
+    <div
+      className="flex flex-col gap-3 rounded-md border border-warning-border bg-warning-subtle p-4"
+      data-testid="data-role-update"
+    >
+      <p className="flex items-center gap-2 text-sm font-medium">
+        <TriangleAlert aria-hidden className="size-4 text-warning-foreground" />
+        This connection has no data-copy role yet
+      </p>
+      <p className="text-sm text-muted-foreground">
+        The stack was made from an older template that created only the
+        discovery role. Update the stack with the new template; it adds the
+        data-copy role and keeps the discovery role.
+      </p>
+      <ol className="list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
+        <li>Download the updated template.</li>
+        <li>
+          In the AWS console, select the stack, choose <strong>Update</strong>,
+          then <strong>Replace existing template</strong>, and upload{" "}
+          <code>{connection.TemplateFileName}</code>.
+        </li>
+        <li>
+          When the stack is <strong>UPDATE_COMPLETE</strong>, copy the new{" "}
+          <strong>ConnectionCode</strong> output and paste it below.
+        </li>
+      </ol>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
+          data-testid="download-updated-template"
+          disabled={template.isPending}
+          onClick={() => {
+            template.mutate(connection.ConnectionId, {
+              onSuccess: (out) => {
+                saveTextFile(out.Connection.TemplateFileName, out.TemplateBody)
+              },
+            })
+          }}
+          size="sm"
+        >
+          <Download data-icon="inline-start" />
+          Download updated template
+        </Button>
+        <a
+          className="inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:underline"
+          href={STACKS_URL}
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          <ExternalLink aria-hidden className="size-3" />
+          Open the AWS stacks
+        </a>
+      </div>
+      {template.error && (
+        <ErrorBanner
+          className="mb-0"
+          error={template.error}
+          msg="Could not read the template"
+        />
+      )}
+      <PasteCode connection={connection} />
+    </div>
+  )
+}
+
 function Connected({ connection }: { connection: Connection }) {
   const navigate = useMigrateNavigate()
 
@@ -172,10 +264,13 @@ function Connected({ connection }: { connection: Connection }) {
           <ArrowRight data-icon="inline-end" />
         </Button>
       </div>
-      {connection.CallerArn && (
-        <p className="text-xs text-muted-foreground">
-          AWS confirmed the identity {connection.CallerArn}.
-        </p>
+      {needsDataRole(connection) ? (
+        <DataRoleUpdate connection={connection} />
+      ) : (
+        <ul className="space-y-1 text-xs" data-testid="verified-roles">
+          <VerifiedRole arn={connection.DiscoveryRoleArn} label="Discovery" />
+          <VerifiedRole arn={connection.DataRoleArn} label="Data copy" />
+        </ul>
       )}
       <p className="text-xs text-muted-foreground">
         The next steps of this preview show sample data, not this account.
@@ -228,6 +323,9 @@ function Start() {
           Connect
         </Button>
       </div>
+      <p className="text-xs text-muted-foreground" data-testid="roles-note">
+        {ROLES_NOTE}
+      </p>
     </div>
   )
 }

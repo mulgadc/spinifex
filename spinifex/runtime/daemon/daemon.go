@@ -224,11 +224,9 @@ type Daemon struct {
 	cancel        context.CancelFunc
 	shutdownWg    sync.WaitGroup
 
-	// The migration executor and termination participant. migrationReady is
-	// set once both run, and gates the advertised feature level.
+	// The migration executor and termination participant.
 	migrationExecutor    *migrationexecutor.Executor
 	migrationParticipant *migrationtermination.Participant
-	migrationReady       atomic.Bool
 
 	// recoveryRetryWg tracks the post-restore retry loop, which writes the
 	// local state file when it finishes. Tests wait on it before cleanup.

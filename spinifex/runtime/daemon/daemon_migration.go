@@ -10,7 +10,6 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/admission"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/executor"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -44,10 +43,9 @@ func (d *Daemon) migrationSubs() []natsSub {
 	}
 }
 
-// startMigrationExecutor runs the executor sweep on a timer and then marks
-// this node ready to advertise the migration feature level.
+// startMigrationExecutor runs the executor sweep on a timer.
 func (d *Daemon) startMigrationExecutor() {
-	if d.migrationExecutor == nil || d.migrationParticipant == nil {
+	if d.migrationExecutor == nil {
 		return
 	}
 	exec := d.migrationExecutor
@@ -56,14 +54,4 @@ func (d *Daemon) startMigrationExecutor() {
 		defer ticker.Stop()
 		exec.Run(d.ctx, ticker.C)
 	})
-	d.migrationReady.Store(true)
-}
-
-// capMigrationLevel keeps the advertised level below migration until this
-// node serves the participant and runs the executor.
-func (d *Daemon) capMigrationLevel(level int) int {
-	if !d.migrationReady.Load() {
-		return min(level, featurelevel.Migration-1)
-	}
-	return level
 }

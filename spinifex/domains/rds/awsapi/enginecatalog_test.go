@@ -6,6 +6,7 @@ package awsapi
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/xml"
 	"testing"
 
@@ -259,30 +260,32 @@ func TestDescribeCatalogs_RejectMalformedFilters(t *testing.T) {
 	}
 }
 
-// Following each Marker returns the whole catalog once, in the unpaged order,
-// with the Marker surviving the XML round trip.
-func TestDescribeOrderableDBInstanceOptions_PagesTheCatalog(t *testing.T) {
+// The smallest page AWS accepts holds the whole catalog, so it carries no Marker.
+func TestDescribeOrderableDBInstanceOptions_FitsTheCatalogOnOnePage(t *testing.T) {
 	t.Parallel()
 	nc := newStubbedNATS(t)
-	var classes []string
-	marker := ""
-	for {
-		query := map[string]string{"Action": "DescribeOrderableDBInstanceOptions", "Engine": "postgres", "MaxRecords": "2"}
-		if marker != "" {
-			query["Marker"] = marker
-		}
-		body, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", query, nc, testCaller, testEnv)
-		require.NoError(t, err)
-		var out rds.DescribeOrderableDBInstanceOptionsOutput
-		require.NoError(t, xmlutil.UnmarshalXML(&out, xml.NewDecoder(bytes.NewReader(body)),
-			"DescribeOrderableDBInstanceOptionsResult"))
-		require.LessOrEqual(t, len(out.OrderableDBInstanceOptions), 2)
-		classes = append(classes, classNames(out.OrderableDBInstanceOptions)...)
-		if marker = aws.StringValue(out.Marker); marker == "" {
-			break
+	query := map[string]string{"Action": "DescribeOrderableDBInstanceOptions", "Engine": "postgres", "MaxRecords": "20"}
+	body, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", query, nc, testCaller, testEnv)
+	require.NoError(t, err)
+	var out rds.DescribeOrderableDBInstanceOptionsOutput
+	require.NoError(t, xmlutil.UnmarshalXML(&out, xml.NewDecoder(bytes.NewReader(body)),
+		"DescribeOrderableDBInstanceOptionsResult"))
+	assert.Equal(t, rdsengine.SupportedInstanceClasses(), classNames(out.OrderableDBInstanceOptions))
+	assert.Nil(t, out.Marker)
+}
+
+func TestDescribeCatalogs_RejectMaxRecordsOutside20To100(t *testing.T) {
+	t.Parallel()
+	nc := newStubbedNATS(t)
+	for _, action := range []string{"DescribeDBEngineVersions", "DescribeOrderableDBInstanceOptions"} {
+		for _, maxRecords := range []string{"19", "101"} {
+			_, err := Dispatch(t.Context(), action, "", map[string]string{
+				"Action": action, "Engine": "postgres", "MaxRecords": maxRecords,
+			}, nc, testCaller, testEnv)
+			require.Error(t, err, "%s MaxRecords %s", action, maxRecords)
+			assert.Contains(t, err.Error(), awserrors.ErrorInvalidParameterValue)
 		}
 	}
-	assert.Equal(t, rdsengine.SupportedInstanceClasses(), classes)
 }
 
 func TestDescribeCatalogs_RejectAMarkerTheyDidNotIssue(t *testing.T) {
@@ -292,7 +295,7 @@ func TestDescribeCatalogs_RejectAMarkerTheyDidNotIssue(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			t.Parallel()
 			_, err := Dispatch(t.Context(), action, "", map[string]string{
-				"Action": action, "Engine": "postgres", "Marker": "page-two",
+				"Action": action, "Engine": "postgres", "Marker": base64.StdEncoding.EncodeToString([]byte("postgres")),
 			}, nc, testCaller, testEnv)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), awserrors.ErrorInvalidParameterValue)

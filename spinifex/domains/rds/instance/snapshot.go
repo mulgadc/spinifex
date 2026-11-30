@@ -240,6 +240,10 @@ func (s *Service) DescribeDBSnapshots(ctx context.Context, input *rds.DescribeDB
 		return nil, err
 	}
 
+	// A named item skips the page cut, not the paging checks.
+	if _, err := pageRequest(input.MaxRecords, input.Marker); err != nil {
+		return nil, err
+	}
 	if id := aws.StringValue(input.DBSnapshotIdentifier); id != "" {
 		rec, _, err := s.getDBSnapshot(ctx, kv, id)
 		if err != nil {

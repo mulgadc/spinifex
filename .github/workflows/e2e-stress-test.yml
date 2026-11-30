@@ -153,12 +153,16 @@ jobs:
           fi
           echo "held=true" >> "$GITHUB_OUTPUT"
           mulga/scripts/e2e-loadtest/nightly.sh hold
+          # Every run that is not finished counts, queued and waiting ones too.
           for _ in $(seq 60); do
-            n=$(gh api "$wf/runs?status=in_progress&per_page=1" --jq .total_count)
+            n=0
+            for st in requested queued pending waiting in_progress; do
+              n=$((n + $(gh api "$wf/runs?status=$st&per_page=1" --jq .total_count)))
+            done
             [ "$n" = 0 ] && exit 0
             sleep 10
           done
-          echo "::error::$n E2E nightly runs still in progress 10 minutes after the cancel"; exit 1
+          echo "::error::$n E2E nightly runs not finished 10 minutes after the cancel"; exit 1
 
   stress:
     name: Stress stage ${{ inputs.stage }}
@@ -275,7 +279,7 @@ jobs:
             exit
           fi
           # A fault stage keeps its stacks; with teardown, the checked resilience teardown runs after it.
-          export RESILIENCE_ARTIFACT_OUT="$STRESS_OUT/resilience-artifact.tgz"
+          export RESILIENCE_ARTIFACT_OUT="$STRESS_OUT/resilience-artifact.tgz" FAULT_STAGE_HELD_FILE="$STRESS_OUT/lock-held"
           if [ -n "$ACCEPT" ]; then export TEARDOWN_ACCEPT="$ACCEPT" TEARDOWN_ACCEPT_REASON="$ACCEPT_REASON"; fi
           if [ "$ACCEPT_WITNESS" = true ]; then export TEARDOWN_ACCEPT_WITNESS_LOSS=1; fi
           fs=(--schedule "$SCHEDULE")
@@ -283,13 +287,15 @@ jobs:
           scripts/e2e-loadtest/fault-stage.sh run "${fs[@]}" -- "${args[@]}"
 
       # After a cancel or a failure the fault runner's trap may not have finished: restore every
-      # fault kind on casuarina, and keep the cluster lock if that is not confirmed.
+      # fault kind on casuarina, and keep the cluster lock if that is not confirmed. Only an attempt
+      # that held the lock cleans up, so a refused run never touches an earlier run's evidence.
       - name: Clean up the fault host
         if: always() && inputs.fault_schedule != 'none'
         working-directory: mulga
         env:
           STAGE: ${{ inputs.stage }}
         run: |
+          if [ ! -f "$STRESS_OUT/lock-held" ]; then echo "this attempt never held the cluster lock: nothing to clean"; exit 0; fi
           export PATH="$HOME/bin:$PATH" RESILIENCE_ARTIFACT_OUT="$STRESS_OUT/resilience-artifact.tgz"
           scripts/e2e-loadtest/fault-stage.sh cleanup "$STAGE"
 

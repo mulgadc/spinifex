@@ -69,6 +69,8 @@ func TestUpstreamCarriesFix(t *testing.T) {
 		{"6.18.0-5.9", false, "6.18", "6.18.57"},
 		{"6.18.57", true, "6.18", "6.18.57"},
 		{"6.19.0", false, "6.19", ""},
+		{"7.3.0-rc1", false, "", ""},
+		{"6.12.113-rc0", false, "", ""},
 	} {
 		ok, series, floor := upstreamCarriesFix(tc.rel)
 		assert.Equal(t, tc.ok, ok, "release %s", tc.rel)
@@ -97,6 +99,9 @@ func TestDpkgVersionCompare(t *testing.T) {
 		{"6.12.113-1", "6.12.113-1", 0},
 		{"2.0", "10.0", -1},
 		{"1.10", "1.9", 1},
+		{"6.8.0+52.53", "6.8.0-52.53", -1},
+		{"1.0a", "1.0+", -1},
+		{"1.0sprite", "1.0+sprite", -1},
 	} {
 		got := dpkgVersionCompare(tc.a, tc.b)
 		assert.Equal(t, tc.want, sign(got), "compare(%s, %s)", tc.a, tc.b)
@@ -162,7 +167,7 @@ func TestCheckHostKernel_UbuntuFloor(t *testing.T) {
 		"linux-image-6.8.0-52-generic=6.8.0-51.52")
 	r = checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
-	assert.Contains(t, r.Detail, "predates the ubuntu 6.8 floor 6.8.0-52.53")
+	assert.Contains(t, r.Detail, "predates the ubuntu generic floor 6.8.0-52.53")
 	assert.Contains(t, r.Detail, kernelFixCommit)
 }
 
@@ -218,7 +223,7 @@ func TestCheckHostKernel_OracleUEK(t *testing.T) {
 	stubRPMKernels(t, []rpmKernel{{name: "kernel-uek", version: "6.12.0-100.11.1.el10uek"}})
 	r = checkHostKernel(oldRoot)
 	assert.Equal(t, Failed, r.Status)
-	assert.Contains(t, r.Detail, "predates the ol 6.12 floor")
+	assert.Contains(t, r.Detail, "predates the ol kernel-uek floor")
 
 	// An installed kernel that does not match the running one fails the
 	// lookup rather than verifying the wrong package.
@@ -226,6 +231,29 @@ func TestCheckHostKernel_OracleUEK(t *testing.T) {
 	r = checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, "no installed rpm kernel matches")
+}
+
+func TestCheckHostKernel_FloorMatchesKernelFlavor(t *testing.T) {
+	// The floor speaks for the kernel family its advisory covered: the noble
+	// NVIDIA 6.17 floor does not verify a generic 6.17 kernel, and the UEK
+	// floor does not verify the RHCK.
+	root := kernelFixture(t, "6.17.0-1022-nvidia", "ubuntu", "24.04",
+		"linux-image-6.17.0-1022-nvidia=6.17.0-1022.22")
+	r := checkHostKernel(root)
+	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
+
+	generic := kernelFixture(t, "6.17.0-9-generic", "ubuntu", "24.04",
+		"linux-image-6.17.0-9-generic=6.17.0-9.10")
+	r = checkHostKernel(generic)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, "flavor generic")
+
+	rhck := kernelFixture(t, "5.14.0-1.el10.x86_64", "ol", "10.2")
+	stubRPMKernels(t, []rpmKernel{{name: "kernel", version: "5.14.0-1.el10"}})
+	r = checkHostKernel(rhck)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, "flavor kernel",
+		"the RHCK is its own rpm family, and no floor is recorded for it")
 }
 
 func TestCheckHostKernel_UnreadableRelease(t *testing.T) {
@@ -241,7 +269,17 @@ func TestCheckHostKernel_UnknownDistro(t *testing.T) {
 	root := kernelFixture(t, "6.18.0-5.9-arch", "arch", "rolling")
 	r := checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
-	assert.Contains(t, r.Detail, "no recorded fix floor for arch rolling, kernel series 6.18")
+	assert.Contains(t, r.Detail, "no recorded fix floor for arch rolling, kernel series 6.18, flavor arch")
+}
+
+func TestCheckHostKernel_ReleaseCandidateFailsClosed(t *testing.T) {
+	// A release candidate is below its final release whatever its numbers
+	// say: 7.3.0-rc1 does not carry a fix that landed in 7.3.0, so it fails
+	// the upstream ladder and looks for distro evidence.
+	root := kernelFixture(t, "7.3.0-rc1", "", "")
+	r := checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status)
+	assert.Contains(t, r.Detail, kernelFixCommit)
 }
 
 func TestCheckHostKernel_MissingPackage(t *testing.T) {

@@ -51,44 +51,50 @@ var upstreamKernelFloors = map[string]string{
 const mainlineFloor = "7.3"
 
 // distroKernelFloor is one recorded backport floor: the first package version
-// of a distro series' kernel that carries the fix, with the advisory it was
-// recorded from, so updating a floor is a reviewed data change.
+// of a distro series' kernel flavor that carries the fix, with the advisory
+// it was recorded from, so updating a floor is a reviewed data change. The
+// flavor is the kernel family the advisory covers — Ubuntu's flavors are
+// separate source packages with their own versioning (generic, nvidia,
+// lowlatency), and Oracle's separates UEK from the RHCK — so a floor never
+// speaks for a family its advisory did not cover.
 type distroKernelFloor struct {
 	distro    string // os-release ID: "ubuntu", "ol"
 	series    string // os-release VERSION_ID prefix: "24.04", "10"
 	kernel    string // the upstream series the distro kernel builds on: "6.8"
+	flavor    string // the kernel flavor the advisory covers: "generic", "nvidia", "el10uek"
 	version   string // first package version carrying the backport
 	reference string // the advisory the floor was recorded from
 }
 
 // distroKernelFloors lists the backport floors for the distros spinifex
-// installs on, keyed per kernel series because a series can ship on more
-// than one distro release (an HWE kernel). Debian-family kernels are not
-// listed: their package versions carry the upstream release, so the upstream
-// floors verify them directly.
+// installs on, keyed per kernel series and flavor, because a series can ship
+// on more than one distro release (an HWE kernel) and a release can carry
+// more than one kernel family. Debian-family kernels are not listed: their
+// package versions carry the upstream release, so the upstream floors
+// verify them directly.
 var distroKernelFloors = []distroKernelFloor{
 	{
-		distro: "ubuntu", series: "26.04", kernel: "6.18", version: "6.18.0-5.9",
+		distro: "ubuntu", series: "26.04", kernel: "6.18", flavor: "generic", version: "6.18.0-5.9",
 		reference: "Ubuntu security tracker, linux (26.04) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "24.04", kernel: "6.8", version: "6.8.0-52.53",
+		distro: "ubuntu", series: "24.04", kernel: "6.8", flavor: "generic", version: "6.8.0-52.53",
 		reference: "Ubuntu security tracker, linux (noble) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "24.04", kernel: "6.17", version: "6.17.0-1022.22",
+		distro: "ubuntu", series: "24.04", kernel: "6.17", flavor: "nvidia", version: "6.17.0-1022.22",
 		reference: "Ubuntu security tracker, linux-nvidia-6.17 (noble) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "22.04", kernel: "6.8", version: "6.8.0-52.53~22.04.1",
+		distro: "ubuntu", series: "22.04", kernel: "6.8", flavor: "generic", version: "6.8.0-52.53~22.04.1",
 		reference: "Ubuntu security tracker, linux-hwe-6.8 (jammy) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "22.04", kernel: "5.15", version: "5.15.0-151.161",
+		distro: "ubuntu", series: "22.04", kernel: "5.15", flavor: "generic", version: "5.15.0-151.161",
 		reference: "Ubuntu security tracker, linux (jammy) CVE-2026-99999",
 	},
 	{
-		distro: "ol", series: "10", kernel: "6.12", version: "6.12.0-100.12.1",
+		distro: "ol", series: "10", kernel: "6.12", flavor: "kernel-uek", version: "6.12.0-100.12.1",
 		reference: "Oracle Linux ELBA, kernel-uek CVE-2026-99999",
 	},
 }
@@ -218,42 +224,87 @@ func checkHostKernel(root string) Result {
 	}
 
 	// Distro-package floor table: the floor is matched by distro, release
-	// series and kernel series; the package version is the evidence the
-	// floor is applied to.
+	// series, kernel series and kernel flavor — the family the floor's
+	// advisory covers — and the package version is the evidence the floor is
+	// applied to.
 	name, version, err := installedKernelPackage(root, rel, id)
 	series, ok := upstreamSeries(rel)
 	if !ok {
 		return kernelUnverified(rel, fmt.Sprintf("kernel release %s names no upstream series", rel))
 	}
-	floor, hasFloor := findDistroFloor(id, versionID, series)
+	family := kernelFlavor(rel)
+	switch {
+	case id == "ol" && err == nil:
+		// On the rpm family the advisory covers a package family, not a
+		// uname suffix: the matched kernel-uek or kernel package names the
+		// family the floor speaks for.
+		family = name
+	case id == "ol":
+		// The lookup failed, but the release suffix still names the family
+		// the rpm database would have matched: UEK unames carry *uek.
+		if strings.Contains(family, "uek") {
+			family = "kernel-uek"
+		} else {
+			family = "kernel"
+		}
+	}
+	floor, hasFloor := findDistroFloor(id, versionID, series, family)
 	if err != nil && !hasFloor {
 		// No package db for this distro and no recorded floor: the missing
 		// floor is the actionable gap, not the lookup.
-		return kernelUnverified(rel, fmt.Sprintf("no recorded fix floor for %s %s, kernel series %s — the distro advisory for %s is needed to record one", id, versionID, series, kernelFixCommit))
+		return kernelUnverified(rel, noFloorRecorded(id, versionID, series, family))
 	}
 	if err != nil {
 		return kernelUnverified(rel, err.Error())
 	}
 	if !hasFloor {
-		return kernelUnverified(rel, fmt.Sprintf("no recorded fix floor for %s %s, kernel series %s — the distro advisory for %s is needed to record one", id, versionID, series, kernelFixCommit))
+		return kernelUnverified(rel, noFloorRecorded(id, versionID, series, family))
 	}
 	if distroVersionAtLeast(id, version, floor.version) {
 		return Result{
 			Path:   kernelReleasePath,
 			Kind:   "host-kernel",
 			Status: OK,
-			Detail: fmt.Sprintf("%s %s is at or after the %s %s floor %s (%s), carrying upstream %s", name, version, id, series, floor.version, floor.reference, kernelFixCommit),
+			Detail: fmt.Sprintf("%s %s is at or after the %s %s floor %s (%s), carrying upstream %s", name, version, id, family, floor.version, floor.reference, kernelFixCommit),
 		}
 	}
-	return kernelUnverified(rel, fmt.Sprintf("%s %s predates the %s %s floor %s (%s)", name, version, id, series, floor.version, floor.reference))
+	return kernelUnverified(rel, fmt.Sprintf("%s %s predates the %s %s floor %s (%s)", name, version, id, family, floor.version, floor.reference))
 }
 
-// findDistroFloor returns the recorded floor for a distro release and kernel
-// series, matched by VERSION_ID prefix because a distro series can be
-// versioned at a point release ("10.2" under the "10" entry).
-func findDistroFloor(id, versionID, series string) (distroKernelFloor, bool) {
+// kernelFlavor returns the kernel family a release was built for: the
+// release's last dash-separated field with a trailing arch component
+// stripped. Ubuntu flavors are separate source packages with their own
+// versioning, and Oracle's UEK is a different kernel family from the RHCK,
+// so a floor recorded for one family never speaks for another.
+func kernelFlavor(rel string) string {
+	i := strings.LastIndexByte(rel, '-')
+	flavor := rel[i+1:]
+	if j := strings.LastIndexByte(flavor, '.'); j != -1 && isArch(flavor[j+1:]) {
+		flavor = flavor[:j]
+	}
+	return flavor
+}
+
+// isArch reports whether a release suffix names a machine architecture.
+func isArch(s string) bool {
+	switch s {
+	case "x86_64", "i686", "aarch64", "arm64", "armv7l", "riscv64", "ppc64le", "ppc64", "s390x":
+		return true
+	}
+	return false
+}
+
+// noFloorRecorded is the refusal detail for a kernel family no floor covers.
+func noFloorRecorded(id, versionID, series, family string) string {
+	return fmt.Sprintf("no recorded fix floor for %s %s, kernel series %s, flavor %s — the distro advisory for %s is needed to record one", id, versionID, series, family, kernelFixCommit)
+}
+
+// findDistroFloor returns the recorded floor for a distro release, kernel
+// series and flavor, matched by VERSION_ID prefix because a distro series
+// can be versioned at a point release ("10.2" under the "10" entry).
+func findDistroFloor(id, versionID, series, family string) (distroKernelFloor, bool) {
 	for _, floor := range distroKernelFloors {
-		if floor.distro == id && strings.HasPrefix(versionID, floor.series) && floor.kernel == series {
+		if floor.distro == id && strings.HasPrefix(versionID, floor.series) && floor.kernel == series && floor.flavor == family {
 			return floor, true
 		}
 	}
@@ -321,6 +372,13 @@ func installedKernelPackage(root, rel, id string) (name, version string, err err
 // second return names the series the verdict came from and the third the
 // floor, for the OK detail.
 func upstreamCarriesFix(rel string) (ok bool, series, floor string) {
+	// A release candidate is below its final release whatever its numbers
+	// say: 7.3.0-rc1 does not carry a fix that landed in 7.3.0. A prerelease
+	// fails the upstream ladder and looks for distro evidence like any other
+	// kernel the floors do not cover.
+	if strings.Contains(rel, "-rc") {
+		return false, "", ""
+	}
 	base, found := upstreamTriple(rel)
 	if !found {
 		return false, "", ""
@@ -480,8 +538,10 @@ func takeDigit(v string) (head, rest string) {
 	return v[:i], v[i:]
 }
 
-// compareLexicalTilde orders two non-digit parts: '~' sorts before
-// everything, the end of the part before any letter, letters by ASCII.
+// compareLexicalTilde orders two non-digit parts by dpkg's rule: '~' sorts
+// before everything, the end of the part before anything but '~', letters
+// sort before non-letters, and same-class characters compare by ASCII — so
+// "6.8.0+52.53" orders below "6.8.0-52.53", as dpkg orders it.
 func compareLexicalTilde(a, b string) int {
 	rank := func(c byte) int {
 		switch {
@@ -489,8 +549,10 @@ func compareLexicalTilde(a, b string) int {
 			return 0
 		case c == 0:
 			return 1
-		default:
+		case isAlphaByte(c):
 			return 2
+		default:
+			return 3
 		}
 	}
 	for i := 0; i < len(a) || i < len(b); i++ {
@@ -502,9 +564,19 @@ func compareLexicalTilde(a, b string) int {
 			cb = b[i]
 		}
 		if ca == cb {
+			if ca == 0 {
+				return 0
+			}
 			continue
 		}
-		if rank(ca) < rank(cb) {
+		ra, rb := rank(ca), rank(cb)
+		if ra != rb {
+			if ra < rb {
+				return -1
+			}
+			return 1
+		}
+		if ca < cb {
 			return -1
 		}
 		return 1

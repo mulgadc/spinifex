@@ -49,7 +49,6 @@ func pageRequest(scope string, maxRecords *int64, marker *string) (paging.Reques
 	}
 	return req, nil
 }
-}
 
 func pageKey(fields ...string) string {
 	return strings.Join(fields, pageKeySeparator)

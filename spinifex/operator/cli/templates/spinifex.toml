@@ -198,14 +198,16 @@ region = "{{.Region}}"
 bucket = "predastore"
 accesskey = "{{.AccessKey}}"
 secretkey = "{{.SecretKey}}"
-# The account-teardown pair: the only cross-account grant the node's
-# predastore config carries, held by the bucket reaper and used for no other
-# work. Empty on a node whose config predates the pair. The flag mirrors the
-# deployment's choice that activates the grant: the gateway builds the
-# reaper's store from the pair only when the grant was rendered.
-teardownaccesskey = "{{.TeardownAccessKey}}"
-teardownsecretkey = "{{.TeardownSecretKey}}"
+# The account-teardown grant's state: the credential itself lives in the
+# gateway-only file below, not in this shared configuration every service
+# reads. teardown_enforced is the deployment's choice that activates the
+# grant, and teardown_credentials_file names the gateway-only file holding
+# the pair — empty when the choice is off, and the gateway builds the
+# reaper's store from the pair only when the file is named and the local
+# predastore asserts it enforces service-account policies tied to authorized
+# teardowns.
 teardown_enforced = {{.TeardownPolicyEnforced}}
+teardown_credentials_file = "{{.TeardownCredentialsFile}}"
 {{- if gt .PredastoreHostID 0}}
 host_id = {{.PredastoreHostID}}
 {{- end}}

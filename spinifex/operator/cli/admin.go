@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path"
 	"path/filepath"
 	"slices"
@@ -69,6 +70,9 @@ var predastoreTomlTemplate string
 
 //go:embed templates/nats.conf
 var natsConfTemplate string
+
+//go:embed templates/teardown-credentials.toml
+var teardownCredentialsTemplate string
 
 //go:embed templates/predastore-multinode.toml
 var predastoreMultiNodeTemplate string
@@ -2035,9 +2039,10 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		NorthstarConfigPath:     northstarConfigPath,
 		PoolDNSServers:          dnsServers,
 
-		TeardownAccessKey:      teardownAccessKey,
-		TeardownSecretKey:      teardownSecretKey,
-		TeardownPolicyEnforced: teardownPolicyEnforced,
+		TeardownAccessKey:       teardownAccessKey,
+		TeardownSecretKey:       teardownSecretKey,
+		TeardownPolicyEnforced:  teardownPolicyEnforced,
+		TeardownCredentialsFile: teardownCredentialsPath(dirs, teardownPolicyEnforced),
 	}
 
 	// Print external networking summary
@@ -2349,9 +2354,10 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
 
-		TeardownAccessKey:      teardownAccessKey,
-		TeardownSecretKey:      teardownSecretKey,
-		TeardownPolicyEnforced: teardownPolicyEnforced,
+		TeardownAccessKey:       teardownAccessKey,
+		TeardownSecretKey:       teardownSecretKey,
+		TeardownPolicyEnforced:  teardownPolicyEnforced,
+		TeardownCredentialsFile: teardownCredentialsPath(dirs, teardownPolicyEnforced),
 
 		// Multi-endpoint OVN NB/SB list across the RAFT quorum; the init node's
 		// own address leads, the rest provide failover.
@@ -2936,9 +2942,10 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
 
-		TeardownAccessKey:      creds.TeardownAccessKey,
-		TeardownSecretKey:      creds.TeardownSecretKey,
-		TeardownPolicyEnforced: creds.TeardownPolicyEnforced,
+		TeardownAccessKey:       creds.TeardownAccessKey,
+		TeardownSecretKey:       creds.TeardownSecretKey,
+		TeardownPolicyEnforced:  creds.TeardownPolicyEnforced,
+		TeardownCredentialsFile: teardownCredentialsPath(dirs, creds.TeardownPolicyEnforced),
 
 		// Multi-endpoint OVN NB/SB list across the RAFT quorum so the client
 		// fails over instead of pinning to a single init node.
@@ -3407,7 +3414,52 @@ func generateAndWriteConfigs(dirs configDirs, spinifexTomlPath string, settings 
 			Name: filepath.Join(dirs.Predastore, "predastore.toml"), Path: filepath.Join(dirs.Predastore, "predastore.toml"), Template: predastoreTomlTemplate,
 		})
 	}
+	if err := writeTeardownCredentials(dirs, settings); err != nil {
+		return err
+	}
 	return admin.GenerateConfigFiles(configs, settings)
+}
+
+// teardownCredentialsPath names the gateway-only file the teardown pair
+// renders into when the enforcement gate is on, and is empty otherwise: the
+// shared configuration carries the path, never the credential.
+func teardownCredentialsPath(dirs configDirs, enforced bool) string {
+	if !enforced {
+		return ""
+	}
+	return filepath.Join(dirs.AWSGW, "teardown-credentials.toml")
+}
+
+// writeTeardownCredentials renders the account-teardown pair into the
+// gateway's own credential file when the deployment turned the enforcement
+// gate on: 0600 and owned by the gateway user, so the cross-account deletion
+// credential is readable by the one service that runs teardowns and not by
+// the services that read the shared configuration. Without the gate no file
+// is written and spinifex.toml names none.
+func writeTeardownCredentials(dirs configDirs, settings admin.ConfigSettings) error {
+	if settings.TeardownCredentialsFile == "" {
+		return nil
+	}
+	if err := admin.GenerateConfigFile(settings.TeardownCredentialsFile, teardownCredentialsTemplate, settings); err != nil {
+		return fmt.Errorf("render the teardown credential file: %w", err)
+	}
+	gw, err := user.Lookup("spinifex-gw")
+	if err != nil {
+		// No gateway user on this host: the file stays root-owned at 0600,
+		// which the gateway cannot read, so the reaper will fall back with
+		// a warning rather than fail silently later.
+		fmt.Fprintf(os.Stderr, "⚠️  no spinifex-gw user to own %s; the gateway will not read it\n", settings.TeardownCredentialsFile)
+		return nil
+	}
+	uid, uerr := strconv.Atoi(gw.Uid)
+	gid, gerr := strconv.Atoi(gw.Gid)
+	if uerr != nil || gerr != nil {
+		return fmt.Errorf("resolve the spinifex-gw uid/gid: %w", errors.Join(uerr, gerr))
+	}
+	if err := os.Chown(settings.TeardownCredentialsFile, uid, gid); err != nil {
+		return fmt.Errorf("chown %s to the gateway user: %w", settings.TeardownCredentialsFile, err)
+	}
+	return nil
 }
 
 // hostDNSParams derives the resolver target from the settings just rendered into

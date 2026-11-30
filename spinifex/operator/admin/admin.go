@@ -172,6 +172,11 @@ type ConfigSettings struct {
 	// decision governs. The installer flag turns it on with the enforcing
 	// build.
 	TeardownPolicyEnforced bool
+	// TeardownCredentialsFile is the gateway-only file the pair renders
+	// into, named in spinifex.toml so the gateway can load it. Empty when
+	// the gate is off: the shared configuration never carries the pair
+	// itself, only this path.
+	TeardownCredentialsFile string
 
 	// PoolDNSServers are the host-detected upstream DNS servers northstar forwards
 	// recursive queries to, rendered into northstar.toml's [recursion] nameservers.

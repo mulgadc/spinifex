@@ -154,6 +154,12 @@ var ec2MaxResultsRanges = map[string]maxResultsRange{
 		return "Maximum results allowed are between 1 and 200"
 	}},
 	"DescribeNatGateways": {5, 1000, awserrors.ErrorInvalidParameter, natGatewaysMaxResultsMessage},
+	"DescribeTags": {5, 1000, awserrors.ErrorInvalidParameterValue, func(n int64) string {
+		if n < 5 {
+			return fmt.Sprintf("Value ( %d ) for parameter maxResults is invalid. Expecting a value greater than 5.", n)
+		}
+		return fmt.Sprintf("Value ( %d ) for parameter maxResults is invalid. Expecting a value less than 1000.", n)
+	}},
 	"DescribePrincipalIdFormat": {1, 1000, awserrors.ErrorInvalidParameterValue, func(n int64) string {
 		return fmt.Sprintf("Value ( %d ) for parameter maxResults is invalid. Expecting a value between 1 and 1000.", n)
 	}},

@@ -1041,6 +1041,16 @@ func (s *VolumeServiceImpl) VolumeTags(ctx context.Context, accountID string, vo
 	return out, nil
 }
 
+// VolumeIDs returns the IDs of the account's volume records from the key
+// listing alone, so a paged reader can then read only the records it returns.
+func (s *VolumeServiceImpl) VolumeIDs(ctx context.Context, accountID string) ([]string, error) {
+	ids, err := s.metadata.ListVolumeIDs(ctx, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list volume ids: %w", err)
+	}
+	return ids, nil
+}
+
 // GetVolumeMetadata reads the control-plane document for a volume. It is the
 // ownership and attachment record the daemon validates attach/detach against.
 func (s *VolumeServiceImpl) GetVolumeMetadata(accountID, volumeID string) (ebsmetadata.Volume, error) {

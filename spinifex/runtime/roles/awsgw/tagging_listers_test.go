@@ -36,6 +36,9 @@ const (
 	foreignAccount = "444455556666"
 )
 
+// fullPage asks a lister for the largest page GetResources does.
+var fullPage = tagging.ListPage{Limit: 100}
+
 func serveSubject(t *testing.T, nc *nats.Conn, subject string, fn func(*nats.Msg)) {
 	t.Helper()
 	sub, err := nc.Subscribe(subject, fn)
@@ -108,7 +111,7 @@ func TestEC2IndexLister_ListsCallerIndexEntriesAsRegionalARNs(t *testing.T) {
 	require.NoError(t, svc.PutResourceTags(t.Context(), listerAccount, "not-a-real-id", map[string]string{"env": "orphan"}))
 	seedEC2Tags(t, svc, foreignAccount, []string{"sg-0000000000000000f"}, map[string]string{"env": "other"})
 
-	got, err := newEC2IndexLister(nc, listerRegion).ListTagged(t.Context(), listerAccount, nil)
+	got, _, err := newEC2IndexLister(nc, listerRegion).ListTagged(t.Context(), listerAccount, nil, fullPage)
 	require.NoError(t, err)
 
 	// Unresolved IDs are listed: an unrecognised prefix as type "unknown", a
@@ -142,7 +145,7 @@ func TestEC2IndexLister_TypeFilters(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(tc.filters), func(t *testing.T) {
 			t.Parallel()
-			got, err := lister.ListTagged(t.Context(), listerAccount, tc.filters)
+			got, _, err := lister.ListTagged(t.Context(), listerAccount, tc.filters, fullPage)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, sortedARNs(got))
 		})
@@ -155,12 +158,12 @@ func TestEC2IndexLister_ReturnsFreshTagMapsPerCall(t *testing.T) {
 	seedEC2Tags(t, svc, listerAccount, []string{"sg-0000000000000000a"}, map[string]string{"env": "prod"})
 	lister := newEC2IndexLister(nc, listerRegion)
 
-	first, err := lister.ListTagged(t.Context(), listerAccount, nil)
+	first, _, err := lister.ListTagged(t.Context(), listerAccount, nil, fullPage)
 	require.NoError(t, err)
 	require.Len(t, first, 1)
 	first[0].Tags["env"] = "mutated"
 
-	second, err := lister.ListTagged(t.Context(), listerAccount, nil)
+	second, _, err := lister.ListTagged(t.Context(), listerAccount, nil, fullPage)
 	require.NoError(t, err)
 	require.Len(t, second, 1)
 	assert.Equal(t, map[string]string{"env": "prod"}, second[0].Tags)
@@ -171,7 +174,7 @@ func TestEC2IndexLister_PropagatesOwnerError(t *testing.T) {
 	_, nc, _ := testutil.StartTestJetStream(t)
 	failSubject(t, nc, "ec2.DescribeTags", errors.New(awserrors.ErrorServerInternal))
 
-	got, err := newEC2IndexLister(nc, listerRegion).ListTagged(t.Context(), listerAccount, nil)
+	got, _, err := newEC2IndexLister(nc, listerRegion).ListTagged(t.Context(), listerAccount, nil, fullPage)
 	require.EqualError(t, err, awserrors.ErrorServerInternal)
 	assert.Nil(t, got)
 }
@@ -289,7 +292,7 @@ func TestELBv2Lister_ListsCallerLoadBalancersAndTargetGroupsTaggedOrNot(t *testi
 	f.putLB(t, foreignAccount, "foreign", "00000000000000c1", map[string]string{"env": "other"})
 	f.putTG(t, foreignAccount, "foreign-tg", "00000000000000c2", nil)
 
-	got, err := newELBv2Lister(f.nc).ListTagged(t.Context(), listerAccount, nil)
+	got, _, err := newELBv2Lister(f.nc).ListTagged(t.Context(), listerAccount, nil, fullPage)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]map[string]string{
 		taggedLB:   {"env": "prod", "team": "web"},
@@ -318,7 +321,7 @@ func TestELBv2Lister_TypeFilters(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(tc.filters), func(t *testing.T) {
 			before, _ := f.calls()
-			got, err := lister.ListTagged(t.Context(), listerAccount, tc.filters)
+			got, _, err := lister.ListTagged(t.Context(), listerAccount, tc.filters, fullPage)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, sortedARNs(got))
 			after, _ := f.calls()
@@ -336,7 +339,7 @@ func TestELBv2Lister_BatchesDescribeTagsByTwenty(t *testing.T) {
 	}
 	slices.Sort(want)
 
-	got, err := newELBv2Lister(f.nc).ListTagged(t.Context(), listerAccount, map[string]bool{"elasticloadbalancing:loadbalancer": true})
+	got, _, err := newELBv2Lister(f.nc).ListTagged(t.Context(), listerAccount, map[string]bool{"elasticloadbalancing:loadbalancer": true}, fullPage)
 	require.NoError(t, err)
 	assert.Equal(t, want, sortedARNs(got))
 	_, batches := f.calls()
@@ -368,7 +371,7 @@ func TestELBv2Lister_PropagatesOwnerErrors(t *testing.T) {
 				serveSubject(t, nc, s, h)
 			}
 
-			got, err := newELBv2Lister(nc).ListTagged(t.Context(), listerAccount, nil)
+			got, _, err := newELBv2Lister(nc).ListTagged(t.Context(), listerAccount, nil, fullPage)
 			require.EqualError(t, err, awserrors.ErrorServerInternal)
 			assert.Nil(t, got)
 		})
@@ -383,6 +386,10 @@ func (unreadableVolumes) VolumeTags(context.Context, string, []string) (map[stri
 	return nil, errors.New("volume store unavailable")
 }
 
+func (unreadableVolumes) VolumeIDs(context.Context, string) ([]string, error) {
+	return nil, errors.New("volume store unavailable")
+}
+
 func TestEC2IndexLister_InstanceOnlyRequestDoesNotReadVolumes(t *testing.T) {
 	t.Parallel()
 	nc, svc := newEC2IndexFixture(t)
@@ -390,16 +397,55 @@ func TestEC2IndexLister_InstanceOnlyRequestDoesNotReadVolumes(t *testing.T) {
 	svc.SetVolumeTagReader(unreadableVolumes{})
 	lister := newEC2IndexLister(nc, listerRegion)
 
-	got, err := lister.ListTagged(t.Context(), listerAccount, map[string]bool{"ec2:instance": true})
+	got, _, err := lister.ListTagged(t.Context(), listerAccount, map[string]bool{"ec2:instance": true}, fullPage)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]map[string]string{
 		"arn:aws:ec2:" + listerRegion + ":" + listerAccount + ":instance/i-0000000000000000a": {"env": "prod"},
 	}, byARN(t, got))
 
-	got, err = lister.ListTagged(t.Context(), listerAccount, map[string]bool{"elasticloadbalancing": true})
+	got, _, err = lister.ListTagged(t.Context(), listerAccount, map[string]bool{"elasticloadbalancing": true}, fullPage)
 	require.NoError(t, err)
 	assert.Empty(t, got, "a request for no EC2 type sends no DescribeTags")
 
-	_, err = lister.ListTagged(t.Context(), listerAccount, nil)
+	_, _, err = lister.ListTagged(t.Context(), listerAccount, nil, fullPage)
 	require.Error(t, err, "an unfiltered request does read the volume records")
+}
+
+// A page returns whole resources only: whether the resource limit or the
+// DescribeTags row limit ends the page, every resource arrives once with all
+// of its tags.
+func TestEC2IndexLister_PagesReturnWholeResourcesOnce(t *testing.T) {
+	t.Parallel()
+	nc, svc := newEC2IndexFixture(t)
+	full := make(map[string]string, 45)
+	for i := range 45 {
+		full[fmt.Sprintf("k%02d", i)] = "v"
+	}
+	for i := range 25 {
+		seedEC2Tags(t, svc, listerAccount, []string{fmt.Sprintf("sg-%017d", i)}, full)
+	}
+	lister := newEC2IndexLister(nc, listerRegion)
+
+	for _, limit := range []int{2, 100} {
+		page := tagging.ListPage{Limit: limit}
+		seen := map[string]map[string]string{}
+		for range 30 {
+			got, next, err := lister.ListTagged(t.Context(), listerAccount, nil, page)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(got), limit)
+			for arn, tags := range byARN(t, got) {
+				_, dup := seen[arn]
+				require.False(t, dup, "limit %d lists %s twice", limit, arn)
+				seen[arn] = tags
+			}
+			if next == "" {
+				break
+			}
+			page.Token = next
+		}
+		require.Len(t, seen, 25, "limit %d", limit)
+		for arn, tags := range seen {
+			assert.Equal(t, full, tags, "limit %d: %s", limit, arn)
+		}
+	}
 }

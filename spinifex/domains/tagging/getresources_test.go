@@ -1,4 +1,4 @@
-//test:in-package — filterByTags, paginate and tagMapToRGT are unexported
+//test:in-package — filterByTags and tagMapToRGT are unexported
 // helpers of the aggregator and are tested directly.
 
 package tagging
@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -15,23 +16,37 @@ import (
 	"github.com/stretchr/testify/require"
 
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
 const testAccountID = "123456789012"
 
-// fakeLister returns canned resources so GetResources can be exercised without
-// a NATS backend.
+// fakeLister pages canned resources by an index token so GetResources can be
+// exercised without a NATS backend. read counts the resources it returned.
 type fakeLister struct {
 	out       []TaggedResource
 	err       error
 	gotFilter map[string]bool
+	read      int
 }
 
 var _ TaggedLister = (*fakeLister)(nil)
 
-func (f *fakeLister) ListTagged(_ context.Context, _ string, typeFilters map[string]bool) ([]TaggedResource, error) {
+func (f *fakeLister) ListTagged(_ context.Context, _ string, typeFilters map[string]bool, page ListPage) ([]TaggedResource, string, error) {
 	f.gotFilter = typeFilters
-	return f.out, f.err
+	if f.err != nil {
+		return nil, "", f.err
+	}
+	start := 0
+	if page.Token != "" {
+		start, _ = strconv.Atoi(page.Token)
+	}
+	end := min(start+page.Limit, len(f.out))
+	f.read += end - start
+	if end == len(f.out) {
+		return f.out[start:end], "", nil
+	}
+	return f.out[start:end], strconv.Itoa(end), nil
 }
 
 func mustJSON(t *testing.T, v any) []byte {
@@ -84,109 +99,87 @@ func TestFilterByTags(t *testing.T) {
 	assert.Empty(t, filterByTags(in, []*rgt.TagFilter{tagFilter("missing")}))
 }
 
-func TestPaginate(t *testing.T) {
-	all := []*rgt.ResourceTagMapping{
-		mapping("arn:0"), mapping("arn:1"), mapping("arn:2"), mapping("arn:3"), mapping("arn:4"),
+func getPage(t *testing.T, agg *Aggregator, input rgt.GetResourcesInput) *rgt.GetResourcesOutput {
+	t.Helper()
+	out, err := agg.GetResources(context.Background(), testAccountID, mustJSON(t, input))
+	require.NoError(t, err)
+	res, ok := out.(*rgt.GetResourcesOutput)
+	require.True(t, ok)
+	return res
+}
+
+func pageARNs(res *rgt.GetResourcesOutput) []string {
+	var arns []string
+	for _, m := range res.ResourceTagMappingList {
+		arns = append(arns, aws.StringValue(m.ResourceARN))
 	}
+	return arns
+}
 
-	// First page of 2, expect a next token.
-	page, next, err := paginate(all, nil, aws.Int64(2))
-	require.NoError(t, err)
-	assert.Len(t, page, 2)
-	assert.Equal(t, "2", next)
+// Each page asks the listers for at most ResourcesPerPage resources, so a
+// walk reads every resource once rather than once per page.
+func TestGetResources_PagesWithoutRereadingTheListers(t *testing.T) {
+	elbv2 := &fakeLister{out: []TaggedResource{{ARN: "arn:elb:a"}, {ARN: "arn:elb:b"}, {ARN: "arn:elb:c"}}}
+	ec2 := &fakeLister{out: []TaggedResource{{ARN: "arn:ec2:a"}, {ARN: "arn:ec2:b"}}}
+	agg := NewAggregator(elbv2, ec2)
 
-	// Follow the token to the middle page.
-	page, next, err = paginate(all, aws.String("2"), aws.Int64(2))
-	require.NoError(t, err)
-	assert.Len(t, page, 2)
-	assert.Equal(t, "4", next)
+	input := rgt.GetResourcesInput{ResourcesPerPage: aws.Int64(2)}
+	var pages [][]string
+	for range 10 {
+		res := getPage(t, agg, input)
+		pages = append(pages, pageARNs(res))
+		if aws.StringValue(res.PaginationToken) == "" {
+			break
+		}
+		input.PaginationToken = res.PaginationToken
+	}
+	assert.Equal(t, [][]string{{"arn:elb:a", "arn:elb:b"}, {"arn:elb:c", "arn:ec2:a"}, {"arn:ec2:b"}}, pages)
+	assert.Equal(t, 3, elbv2.read, "each ELBv2 resource is read once")
+	assert.Equal(t, 2, ec2.read, "each EC2 resource is read once")
+}
 
-	// Last partial page: no next token.
-	page, next, err = paginate(all, aws.String("4"), aws.Int64(2))
-	require.NoError(t, err)
-	assert.Len(t, page, 1)
-	assert.Empty(t, next)
+// The tag filters apply to the page the listers returned, so a page can be
+// short while the token says more remain.
+func TestGetResources_TagFiltersApplyToEachPage(t *testing.T) {
+	ec2 := &fakeLister{out: []TaggedResource{
+		{ARN: "arn:ec2:a", Tags: map[string]string{"env": "dev"}},
+		{ARN: "arn:ec2:b", Tags: map[string]string{"env": "prod"}},
+		{ARN: "arn:ec2:c", Tags: map[string]string{"env": "prod"}},
+	}}
+	agg := NewAggregator(ec2)
+	input := rgt.GetResourcesInput{TagFilters: []*rgt.TagFilter{tagFilter("env", "prod")}, ResourcesPerPage: aws.Int64(2)}
 
-	// Default page size returns everything in one page.
-	page, next, err = paginate(all, nil, nil)
-	require.NoError(t, err)
-	assert.Len(t, page, 5)
-	assert.Empty(t, next)
+	first := getPage(t, agg, input)
+	assert.Equal(t, []string{"arn:ec2:b"}, pageARNs(first))
+	require.NotEmpty(t, aws.StringValue(first.PaginationToken))
 
-	// The page-size bounds themselves are accepted.
-	page, next, err = paginate(all, nil, aws.Int64(1))
-	require.NoError(t, err)
-	assert.Len(t, page, 1)
-	assert.Equal(t, "1", next)
-
-	page, next, err = paginate(all, nil, aws.Int64(100))
-	require.NoError(t, err)
-	assert.Len(t, page, 5)
-	assert.Empty(t, next)
+	input.PaginationToken = first.PaginationToken
+	last := getPage(t, agg, input)
+	assert.Equal(t, []string{"arn:ec2:c"}, pageARNs(last))
+	assert.Empty(t, aws.StringValue(last.PaginationToken))
 }
 
 // AWS accepts ResourcesPerPage of 1 to 100 and reports out-of-range or
 // malformed pagination input as InvalidParameterException.
-func TestPaginate_RejectsInvalidInputAsInvalidParameterException(t *testing.T) {
-	all := []*rgt.ResourceTagMapping{mapping("arn:0"), mapping("arn:1")}
-
-	cases := map[string]struct {
-		token   *string
-		perPage *int64
-	}{
-		"zero page size":             {perPage: aws.Int64(0)},
-		"negative page size":         {perPage: aws.Int64(-1)},
-		"page size above 100":        {perPage: aws.Int64(101)},
-		"max int64 page with offset": {token: aws.String("1"), perPage: aws.Int64(math.MaxInt64)},
-		"non-numeric token":          {token: aws.String("not-a-number")},
-		"negative token":             {token: aws.String("-1")},
+func TestGetResources_RejectsInvalidPagingAsInvalidParameterException(t *testing.T) {
+	agg := NewAggregator(&fakeLister{}, &fakeLister{})
+	cases := map[string]rgt.GetResourcesInput{
+		"zero page size":          {ResourcesPerPage: aws.Int64(0)},
+		"negative page size":      {ResourcesPerPage: aws.Int64(-1)},
+		"page size above 100":     {ResourcesPerPage: aws.Int64(101)},
+		"max int64 page size":     {ResourcesPerPage: aws.Int64(math.MaxInt64)},
+		"token it did not issue":  {PaginationToken: aws.String("1")},
+		"lister past the last":    {PaginationToken: aws.String(paging.EncodeToken("2:"))},
+		"lister index not number": {PaginationToken: aws.String(paging.EncodeToken("x:"))},
 	}
-	for name, tc := range cases {
+	for name, input := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := paginate(all, tc.token, tc.perPage)
+			_, err := agg.GetResources(context.Background(), testAccountID, mustJSON(t, input))
 			code, ok := awserrors.ResolveErrorCode(err)
 			require.True(t, ok, "error %v carries no AWS code", err)
 			assert.Equal(t, "InvalidParameterException", code)
 		})
 	}
-}
-func TestGetResources_MergesFiltersSortsPaginates(t *testing.T) {
-	elbv2 := &fakeLister{out: []TaggedResource{
-		{ARN: "arn:elb:c", Tags: map[string]string{"elbv2.k8s.aws/cluster": "prod"}},
-		{ARN: "arn:elb:a", Tags: map[string]string{"elbv2.k8s.aws/cluster": "dev"}},
-	}}
-	ec2 := &fakeLister{out: []TaggedResource{
-		{ARN: "arn:ec2:b", Tags: map[string]string{"elbv2.k8s.aws/cluster": "prod"}},
-	}}
-	agg := NewAggregator(elbv2, ec2)
-
-	// Tag-filter to prod + page size 1: two matches (arn:ec2:b, arn:elb:c),
-	// ARN-sorted, first page returns arn:ec2:b with a next token.
-	body := mustJSON(t, rgt.GetResourcesInput{
-		TagFilters:       []*rgt.TagFilter{tagFilter("elbv2.k8s.aws/cluster", "prod")},
-		ResourcesPerPage: aws.Int64(1),
-	})
-	out, err := agg.GetResources(context.Background(), testAccountID, body)
-	require.NoError(t, err)
-	res, ok := out.(*rgt.GetResourcesOutput)
-	require.True(t, ok)
-	require.Len(t, res.ResourceTagMappingList, 1)
-	assert.Equal(t, "arn:ec2:b", aws.StringValue(res.ResourceTagMappingList[0].ResourceARN))
-	assert.Equal(t, "1", aws.StringValue(res.PaginationToken))
-
-	// Follow the token: last page, arn:elb:c, empty token.
-	body = mustJSON(t, rgt.GetResourcesInput{
-		TagFilters:       []*rgt.TagFilter{tagFilter("elbv2.k8s.aws/cluster", "prod")},
-		ResourcesPerPage: aws.Int64(1),
-		PaginationToken:  aws.String("1"),
-	})
-	out, err = agg.GetResources(context.Background(), testAccountID, body)
-	require.NoError(t, err)
-	res, ok = out.(*rgt.GetResourcesOutput)
-	require.True(t, ok)
-	require.Len(t, res.ResourceTagMappingList, 1)
-	assert.Equal(t, "arn:elb:c", aws.StringValue(res.ResourceTagMappingList[0].ResourceARN))
-	assert.Empty(t, aws.StringValue(res.PaginationToken))
 }
 
 func TestGetResources_ResourceTypeFiltersLowercasedAndPassed(t *testing.T) {

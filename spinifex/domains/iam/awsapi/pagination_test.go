@@ -11,6 +11,7 @@ import (
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -292,10 +293,10 @@ func TestListPolicies_PagesAfterUsageFilter(t *testing.T) {
 // A Marker that decodes but names no version would match no position, so the
 // page walk would end early with IsTruncated=false.
 func TestListPolicyVersions_RejectsMarkerThatIsNotAVersion(t *testing.T) {
-	for _, marker := range []string{"Zm9v", "djA", "MQ", "djAx"} { // "foo", "v0", "1", "v01"
-		t.Run(marker, func(t *testing.T) {
+	for _, key := range []string{"foo", "v0", "1", "v01"} {
+		t.Run(key, func(t *testing.T) {
 			svc := &listStub{versions: []string{"v1", "v2"}}
-			_, err := iamawsapi.ListPolicyVersions(testAccountID, &iam.ListPolicyVersionsInput{PolicyArn: aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"), Marker: aws.String(marker)}, svc)
+			_, err := iamawsapi.ListPolicyVersions(testAccountID, &iam.ListPolicyVersionsInput{PolicyArn: aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"), Marker: aws.String(paging.EncodeToken(key))}, svc)
 			require.Error(t, err)
 			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationError), "got %v", err)
 			assert.Zero(t, svc.calls)

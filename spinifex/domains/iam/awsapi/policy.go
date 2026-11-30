@@ -70,7 +70,7 @@ func ListPolicyVersions(accountID string, input *iam.ListPolicyVersionsInput, sv
 	if err != nil {
 		return nil, err
 	}
-	if n := versionNumber(p.after); p.resuming && (n < 1 || p.after != "v"+strconv.Itoa(n)) {
+	if n := versionNumber(p.From); p.From != "" && (n < 1 || p.From != "v"+strconv.Itoa(n)) {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker.")
 	}
 	out, err := svc.ListPolicyVersions(accountID, input)

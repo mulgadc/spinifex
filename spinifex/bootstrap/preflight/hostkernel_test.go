@@ -187,9 +187,29 @@ func TestCheckHostKernel_UpstreamRelease(t *testing.T) {
 	assert.Equal(t, "host-kernel", r.Kind)
 	assert.Contains(t, r.Detail, "6.12-series fix floor 6.12.113")
 
-	root = kernelFixture(t, "7.4.1-custom", "ubuntu", "24.04")
+	root = kernelFixture(t, "7.4.1-custom", "arch", "rolling")
 	r = checkHostKernel(root)
-	assert.Equal(t, OK, r.Status, "a release past the mainline floor verifies without a package db")
+	assert.Equal(t, OK, r.Status, "a release past the mainline floor verifies without a package db, on a distro no floor table covers")
+}
+
+func TestCheckHostKernel_DistroBuildRequiresPackageEvidence(t *testing.T) {
+	// Ubuntu's 26.10 7.3 builds branch from the 7.3 rc series while their
+	// release strings read 7.3.0: the mainline floor cannot tell a build from
+	// before the fix landed from one after it. The package version against
+	// the advisory's first fixed build is the evidence, and the ladder never
+	// accepts a distro build — a kernel numbered below the advisory floor
+	// refuses however its base string reads.
+	root := kernelFixture(t, "7.3.0-9-generic", "ubuntu", "26.10",
+		"linux-image-7.3.0-9-generic=7.3.0-9.9")
+	r := checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status, "the mainline floor must not accept a distro build: detail %s", r.Detail)
+	assert.Contains(t, r.Detail, "predates the ubuntu generic floor 7.3.0-10.10")
+
+	fixed := kernelFixture(t, "7.3.0-10-generic", "ubuntu", "26.10",
+		"linux-image-7.3.0-10-generic=7.3.0-10.10")
+	r = checkHostKernel(fixed)
+	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
+	assert.Contains(t, r.Detail, "7.3.0-10.10")
 }
 
 func TestCheckHostKernel_UbuntuFloor(t *testing.T) {

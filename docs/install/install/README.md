@@ -79,6 +79,7 @@ This guide installs Spinifex on a single server using the binary installer. For 
 >
 > | Distro | Release | Kernel series | First fixed package | Upstream floor |
 > |---|---|---|---|---|
+> | Ubuntu | 26.10 | 7.3 | `linux-image` ≥ 7.3.0-10.10 | — |
 > | Ubuntu | 26.04 | 7.0 | `linux-image` ≥ 7.0.0-43.43 | — |
 > | Ubuntu | 24.04 | 6.8 | `linux-image` ≥ 6.8.0-149.149 | — |
 > | Ubuntu | 24.04 (NVIDIA) | 6.8 | `linux-image` ≥ 6.8.0-1067.70 | — |

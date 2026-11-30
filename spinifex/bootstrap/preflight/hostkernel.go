@@ -87,6 +87,10 @@ type distroKernelFloor struct {
 // verify them directly.
 var distroKernelFloors = []distroKernelFloor{
 	{
+		distro: "ubuntu", series: "26.10", kernel: "7.3", flavor: "generic", version: "7.3.0-10.10",
+		reference: "Ubuntu security tracker, linux (26.10) CVE-2026-99999",
+	},
+	{
 		distro: "ubuntu", series: "26.04", kernel: "7.0", flavor: "generic", version: "7.0.0-43.43",
 		reference: "Ubuntu security tracker, linux (resolute) CVE-2026-99999",
 	},
@@ -465,24 +469,38 @@ func checkHostKernel(root string) Result {
 		return kernelUnverifiable(fmt.Sprintf("cannot read the running kernel's release (%v)", err))
 	}
 
-	if ok, series, floor := upstreamCarriesFix(rel); ok {
-		return Result{
-			Path:   kernelReleasePath,
-			Kind:   "host-kernel",
-			Status: OK,
-			Detail: fmt.Sprintf("upstream %s is at or after the %s-series fix floor %s, carrying upstream %s", rel, series, floor, kernelFixCommit),
-		}
-	}
-
-	id, versionID, err := osReleaseAt(root)
-	if err != nil {
-		return kernelUnverified(rel, fmt.Sprintf("cannot read the OS release (%v)", err))
-	}
+	id, versionID, osErr := osReleaseAt(root)
 
 	// Debian-family kernels: the package version carries the upstream
 	// release, so the upstream floors verify it directly.
 	if id == "debian" {
 		return checkDebianKernel(root, rel)
+	}
+
+	// The upstream ladder is the evidence only where no distro floor table
+	// covers the host: a distro build's release string hides its rc ancestry
+	// — Ubuntu's 26.10 7.3 builds branch from the 7.3 rc series while their
+	// releases read 7.3.0 — so a build below the advisory's first fixed
+	// package can pass a mainline-floor check on its base string alone. A
+	// distro with a floor table is asked for package evidence instead, and
+	// the ladder never accepts one of its builds.
+	if !hasFloorTable(id) {
+		if ok, series, floor := upstreamCarriesFix(rel); ok {
+			return Result{
+				Path:   kernelReleasePath,
+				Kind:   "host-kernel",
+				Status: OK,
+				Detail: fmt.Sprintf("upstream %s is at or after the %s-series fix floor %s, carrying upstream %s", rel, series, floor, kernelFixCommit),
+			}
+		}
+		if osErr != nil {
+			return kernelUnverified(rel, fmt.Sprintf("cannot read the OS release (%v)", osErr))
+		}
+		series, ok := upstreamSeries(rel)
+		if !ok {
+			return kernelUnverified(rel, fmt.Sprintf("kernel release %s names no upstream series", rel))
+		}
+		return kernelUnverified(rel, noFloorRecorded(id, versionID, series, kernelFlavor(rel)))
 	}
 
 	// Distro-package floor table: the floor is matched by distro, release
@@ -576,6 +594,21 @@ func findDistroFloor(id, versionID, series, family string) (distroKernelFloor, b
 		}
 	}
 	return distroKernelFloor{}, false
+}
+
+// hasFloorTable reports whether a distro's kernels are packaged against the
+// recorded floor table. On these distros the package version is the only
+// evidence accepted: a distro build's release string hides its rc ancestry —
+// a build numbered 7.3.0-9 can branch from the 7.3 rc series while the
+// mainline floor reads its base string as past the fix — so the upstream
+// ladder never accepts one of their builds, and the ladder verifies only
+// where no table covers the distro at all.
+func hasFloorTable(id string) bool {
+	switch id {
+	case "ubuntu", "ol":
+		return true
+	}
+	return false
 }
 
 // checkDebianKernel verifies a Debian-family kernel from its package

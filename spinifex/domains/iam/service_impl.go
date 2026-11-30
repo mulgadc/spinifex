@@ -1632,6 +1632,7 @@ func (s *IAMServiceImpl) ListPolicies(accountID string, input *iam.ListPoliciesI
 	pathPrefix := aws.StringValue(input.PathPrefix)
 	scope := aws.StringValue(input.Scope)
 	onlyAttached := aws.BoolValue(input.OnlyAttached)
+	usageFilter := aws.StringValue(input.PolicyUsageFilter)
 	policies := []*iam.Policy{}
 	for _, key := range keys {
 		if key == kvstore.VersionKey {
@@ -1665,7 +1666,18 @@ func (s *IAMServiceImpl) ListPolicies(accountID string, input *iam.ListPoliciesI
 		}
 
 		// ListPolicies carries neither Tags nor Description.
-		policies = append(policies, policyToSDK(&policy, attachCounts[policy.ARN]))
+		out := policyToSDK(&policy, attachCounts[policy.ARN])
+		switch usageFilter {
+		case iam.PolicyUsageTypePermissionsPolicy:
+			if aws.Int64Value(out.AttachmentCount) == 0 {
+				continue
+			}
+		case iam.PolicyUsageTypePermissionsBoundary:
+			if aws.Int64Value(out.PermissionsBoundaryUsageCount) == 0 {
+				continue
+			}
+		}
+		policies = append(policies, out)
 	}
 
 	return &iam.ListPoliciesOutput{

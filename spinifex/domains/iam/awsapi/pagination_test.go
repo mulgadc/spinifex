@@ -6,6 +6,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/mulgadc/spinifex/internal/testkit"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -221,4 +222,50 @@ func TestListEntitiesForPolicy_PagesAcrossAllThreeLists(t *testing.T) {
 	require.Len(t, second.PolicyUsers, 1)
 	assert.False(t, aws.BoolValue(second.IsTruncated))
 	assert.Nil(t, second.Marker)
+}
+
+// "A-Unattached" sorts first, so a page cut before the usage filter would
+// return it or a short first page.
+func TestListPolicies_PagesAfterUsageFilter(t *testing.T) {
+	_, nc, _ := testutil.StartTestJetStream(t)
+	masterKey, err := iamdomain.GenerateMasterKey()
+	require.NoError(t, err)
+	svc, err := iamdomain.NewIAMServiceImpl(t.Context(), nc, masterKey)
+	require.NoError(t, err)
+	_, err = svc.CreateUser(testAccountID, &iam.CreateUserInput{UserName: aws.String("pager")})
+	require.NoError(t, err)
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ec2:DescribeInstances","Resource":"*"}]}`
+	for _, name := range []string{"A-Unattached", "B-Attached", "C-Attached", "D-Unattached"} {
+		created, err := svc.CreatePolicy(testAccountID, &iam.CreatePolicyInput{PolicyName: aws.String(name), PolicyDocument: aws.String(doc)})
+		require.NoError(t, err)
+		if name[2:] == "Attached" {
+			_, err = svc.AttachUserPolicy(testAccountID, &iam.AttachUserPolicyInput{UserName: aws.String("pager"), PolicyArn: created.Policy.Arn})
+			require.NoError(t, err)
+		}
+	}
+
+	input := &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsPolicy"), Scope: aws.String("Local"), MaxItems: aws.Int64(1)}
+	got := []string{}
+	for {
+		out, err := iamawsapi.ListPolicies(testAccountID, input, svc)
+		require.NoError(t, err)
+		if aws.BoolValue(out.IsTruncated) {
+			require.Len(t, out.Policies, 1)
+		}
+		for _, p := range out.Policies {
+			got = append(got, aws.StringValue(p.PolicyName))
+		}
+		if out.Marker == nil {
+			break
+		}
+		input.Marker = out.Marker
+	}
+	assert.Equal(t, []string{"B-Attached", "C-Attached"}, got)
+
+	input = &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsBoundary"), MaxItems: aws.Int64(1)}
+	out, err := iamawsapi.ListPolicies(testAccountID, input, svc)
+	require.NoError(t, err)
+	assert.NotNil(t, out.Policies)
+	assert.Empty(t, out.Policies)
+	assert.False(t, aws.BoolValue(out.IsTruncated))
 }

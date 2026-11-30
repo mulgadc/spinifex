@@ -1676,6 +1676,10 @@ func TestListPolicies_Filters(t *testing.T) {
 		{"only attached false", &iam.ListPoliciesInput{OnlyAttached: aws.Bool(false)}, []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}},
 		{"only attached under path", &iam.ListPoliciesInput{PathPrefix: aws.String("/team/"), OnlyAttached: aws.Bool(true)}, []string{}},
 		{"local under path", &iam.ListPoliciesInput{Scope: aws.String("Local"), PathPrefix: aws.String("/team/")}, []string{"TeamPolicy"}},
+		{"permissions policy", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsPolicy")}, []string{"AttachedPolicy"}},
+		{"permissions boundary", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsBoundary")}, []string{}},
+		{"permissions policy only attached", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsPolicy"), OnlyAttached: aws.Bool(true)}, []string{"AttachedPolicy"}},
+		{"permissions boundary only attached", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsBoundary"), OnlyAttached: aws.Bool(true)}, []string{}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

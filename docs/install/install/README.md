@@ -75,17 +75,20 @@ This guide installs Spinifex on a single server using the binary installer. For 
 >
 > **Supported kernels (package-version floors):**
 >
+> Every floor below is the first fixed package version the distro's own security advisory publishes for that kernel family (Ubuntu: [CVE-2026-99999](https://ubuntu.com/security/CVE-2026-99999); Oracle Linux: [ELSA-2026-500572](https://linux.oracle.com/errata/ELSA-2026-500572.html)). A kernel family the advisory does not fix has no floor and is refused — notably Ubuntu's `linux-nvidia-6.17` on 24.04, which the tracker records as end of life with no fix.
+>
 > | Distro | Release | Kernel series | First fixed package | Upstream floor |
 > |---|---|---|---|---|
-> | Ubuntu | 26.04 | 6.18 | `linux-image` ≥ 6.18.0-5.9 | 6.18.57 |
-> | Ubuntu | 24.04 | 6.8 | `linux-image` ≥ 6.8.0-52.53 | — |
-> | Ubuntu | 24.04 (NVIDIA) | 6.17 | `linux-image-6.17.0-1022-nvidia` ≥ 6.17.0-1022.22 | — |
-> | Ubuntu | 22.04 | 5.15 | `linux-image` ≥ 5.15.0-151.161 | 5.15.223 |
-> | Ubuntu | 22.04 (HWE) | 6.8 | `linux-image` ≥ 6.8.0-52.53~22.04.1 | — |
+> | Ubuntu | 26.04 | 7.0 | `linux-image` ≥ 7.0.0-43.43 | — |
+> | Ubuntu | 24.04 | 6.8 | `linux-image` ≥ 6.8.0-149.149 | — |
+> | Ubuntu | 24.04 (NVIDIA) | 6.8 | `linux-image` ≥ 6.8.0-1067.70 | — |
+> | Ubuntu | 24.04 (HWE) | 7.0 | `linux-image` ≥ 7.0.0-43.43~24.04.1 | — |
+> | Ubuntu | 22.04 | 5.15 | `linux-image` ≥ 5.15.0-203.213 | 5.15.223 |
+> | Ubuntu | 22.04 (HWE) | 6.8 | `linux-image` ≥ 6.8.0-149.149~22.04.1 | — |
 > | Debian | 13 | 6.12 | package ≥ 6.12.113-1 | 6.12.113 |
-> | Oracle Linux | 10 (UEK R8) | 6.12 | `kernel-uek` ≥ 6.12.0-100.12.1 | 6.12.113 |
+> | Oracle Linux | 10 (UEK R8) | 6.12 | `kernel-uek` ≥ 6.12.0-208.112.5 | 6.12.113 |
 >
-> "Upstream floor" is the upstream stable release that first carried the fix — a kernel whose own release is at or after it verifies without package evidence (a self-built or mainline kernel qualifies this way). Debian floors are read from the package version's upstream part. On an unrecognized distro or an unverifiable kernel, the check fails with what it needs; `--allow-unverified-kernel` records an operator's explicit decision to proceed unsupported, and the daemon logs the unverified state at every startup.
+> "Upstream floor" is the upstream stable release that first carried the fix — a kernel whose own release is at or after it verifies without package evidence (a self-built or mainline kernel qualifies this way; the verified upstream floors are 5.10.272, 5.15.223, 6.1.190, 6.6.159, 6.12.113, 6.18.57, 7.2.11, mainline ≥ 7.3). Debian floors are read from the package version's upstream part. On an unrecognized distro or an unverifiable kernel, the check fails with what it needs; `--allow-unverified-kernel` records an operator's explicit decision to proceed unsupported, and the daemon logs the unverified state at every startup.
 
 ## Instructions
 

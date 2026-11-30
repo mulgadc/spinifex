@@ -79,33 +79,40 @@ type distroKernelFloor struct {
 // distroKernelFloors lists the backport floors for the distros spinifex
 // installs on, keyed per kernel series and flavor, because a series can ship
 // on more than one distro release (an HWE kernel) and a release can carry
-// more than one kernel family. Debian-family kernels are not listed: their
+// more than one kernel family. Every entry is the first fixed package
+// version the distro's own advisory publishes, verified against that
+// advisory when it was recorded; a family the advisory does not fix has no
+// entry and fails closed. Debian-family kernels are not listed: their
 // package versions carry the upstream release, so the upstream floors
 // verify them directly.
 var distroKernelFloors = []distroKernelFloor{
 	{
-		distro: "ubuntu", series: "26.04", kernel: "6.18", flavor: "generic", version: "6.18.0-5.9",
-		reference: "Ubuntu security tracker, linux (26.04) CVE-2026-99999",
+		distro: "ubuntu", series: "26.04", kernel: "7.0", flavor: "generic", version: "7.0.0-43.43",
+		reference: "Ubuntu security tracker, linux (resolute) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "24.04", kernel: "6.8", flavor: "generic", version: "6.8.0-52.53",
+		distro: "ubuntu", series: "24.04", kernel: "6.8", flavor: "generic", version: "6.8.0-149.149",
 		reference: "Ubuntu security tracker, linux (noble) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "24.04", kernel: "6.17", flavor: "nvidia", version: "6.17.0-1022.22",
-		reference: "Ubuntu security tracker, linux-nvidia-6.17 (noble) CVE-2026-99999",
+		distro: "ubuntu", series: "24.04", kernel: "6.8", flavor: "nvidia", version: "6.8.0-1067.70",
+		reference: "Ubuntu security tracker, linux-nvidia (noble) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "22.04", kernel: "6.8", flavor: "generic", version: "6.8.0-52.53~22.04.1",
-		reference: "Ubuntu security tracker, linux-hwe-6.8 (jammy) CVE-2026-99999",
+		distro: "ubuntu", series: "24.04", kernel: "7.0", flavor: "generic", version: "7.0.0-43.43~24.04.1",
+		reference: "Ubuntu security tracker, linux-hwe-7.0 (noble) CVE-2026-99999",
 	},
 	{
-		distro: "ubuntu", series: "22.04", kernel: "5.15", flavor: "generic", version: "5.15.0-151.161",
+		distro: "ubuntu", series: "22.04", kernel: "5.15", flavor: "generic", version: "5.15.0-203.213",
 		reference: "Ubuntu security tracker, linux (jammy) CVE-2026-99999",
 	},
 	{
-		distro: "ol", series: "10", kernel: "6.12", flavor: "kernel-uek", version: "6.12.0-100.12.1",
-		reference: "Oracle Linux ELBA, kernel-uek CVE-2026-99999",
+		distro: "ubuntu", series: "22.04", kernel: "6.8", flavor: "generic", version: "6.8.0-149.149~22.04.1",
+		reference: "Ubuntu security tracker, linux-hwe-6.8 (jammy) CVE-2026-99999",
+	},
+	{
+		distro: "ol", series: "10", kernel: "6.12", flavor: "kernel-uek", version: "6.12.0-208.112.5",
+		reference: "Oracle Linux ELSA-2026-500572, kernel-uek CVE-2026-99999",
 	},
 }
 
@@ -552,9 +559,11 @@ func isArch(s string) bool {
 	return false
 }
 
-// noFloorRecorded is the refusal detail for a kernel family no floor covers.
+// noFloorRecorded is the refusal detail for a kernel family no floor covers:
+// either the advisory records no fix for the family — the direction is
+// always fail closed — or a fixed build exists that has not been recorded.
 func noFloorRecorded(id, versionID, series, family string) string {
-	return fmt.Sprintf("no recorded fix floor for %s %s, kernel series %s, flavor %s — the distro advisory for %s is needed to record one", id, versionID, series, family, kernelFixCommit)
+	return fmt.Sprintf("no recorded fix floor for %s %s, kernel series %s, flavor %s — the distro's advisory for %s records either no fix for this kernel family or a build that has not been recorded; move to a supported kernel, see %s", id, versionID, series, family, kernelFixCommit, kernelFixDoc)
 }
 
 // findDistroFloor returns the recorded floor for a distro release, kernel

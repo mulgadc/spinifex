@@ -99,7 +99,7 @@ func TestUpstreamCarriesFix(t *testing.T) {
 		{"7.2.10", false, "7.2", "7.2.11"},
 		{"7.3.0", true, "7.3", "7.3"},
 		{"7.4.1-custom", true, "7.4", "7.3"},
-		{"6.8.0-52-generic", false, "6.8", ""},
+		{"6.8.0-149-generic", false, "6.8", ""},
 		{"6.18.0-5.9", false, "6.18", "6.18.57"},
 		{"6.18.57", true, "6.18", "6.18.57"},
 		{"6.19.0", false, "6.19", ""},
@@ -126,14 +126,14 @@ func TestDpkgVersionCompare(t *testing.T) {
 		{"1.0~rc1", "1.0", -1},
 		{"1.0", "1.0a", -1},
 		{"1.0a", "1.0~rc1", 1},
-		{"6.8.0-52.53", "6.8.0-52.53~22.04.1", 1},
-		{"6.8.0-53.55~22.04.2", "6.8.0-52.53~22.04.1", 1},
-		{"5.15.0-151.161", "5.15.0-151.160", 1},
-		{"5.15.0-151.161", "5.15.0-152.161", -1},
+		{"6.8.0-149.149", "6.8.0-149.149~22.04.1", 1},
+		{"6.8.0-150.150~22.04.2", "6.8.0-149.149~22.04.1", 1},
+		{"5.15.0-203.213", "5.15.0-203.212", 1},
+		{"5.15.0-203.213", "5.15.0-204.214", -1},
 		{"6.12.113-1", "6.12.113-1", 0},
 		{"2.0", "10.0", -1},
 		{"1.10", "1.9", 1},
-		{"6.8.0+52.53", "6.8.0-52.53", -1},
+		{"6.8.0+149.149", "6.8.0-149.149", -1},
 		{"1.0a", "1.0+", -1},
 		{"1.0sprite", "1.0+sprite", -1},
 	} {
@@ -148,18 +148,18 @@ func TestRpmVersionCompare(t *testing.T) {
 		a, b string
 		want int
 	}{
-		{"6.12.0-100.12.1.el10uek", "6.12.0-100.12.1", 1},
-		{"6.12.0-100.11.1.el10uek", "6.12.0-100.12.1", -1},
-		{"6.12.0-100.12.1.el10uek", "6.12.0-100.12.1.el10uek", 0},
+		{"6.12.0-208.112.5.el10uek", "6.12.0-208.112.5", 1},
+		{"6.12.0-207.111.5.el10uek", "6.12.0-208.112.5", -1},
+		{"6.12.0-208.112.5.el10uek", "6.12.0-208.112.5.el10uek", 0},
 		{"1.0", "1.0.1", -1},
 		{"1.0", "1.0a", -1},
 		{"2.1", "2.1.1", -1},
 		{"1.02", "1.2", 0}, // equal numerically despite the leading zero
 		{"a1", "a2", -1},
-		{"6.12.0-100.12.1~rc1.el10uek", "6.12.0-100.12.1", -1},
+		{"6.12.0-208.112.5~rc1.el10uek", "6.12.0-208.112.5", -1},
 		{"1.0~rc1", "1.0", -1},
 		{"1.0", "1.0~rc1", 1},
-		{"6.12.0-100.12.2", "6.12.0-100.12.1~rc1", 1},
+		{"6.12.0-208.112.6", "6.12.0-208.112.5~rc1", 1},
 		{"1.0.", "1.0-", 0}, // separators only, both exhausted
 	} {
 		got := rpmVersionCompare(tc.a, tc.b)
@@ -195,37 +195,37 @@ func TestCheckHostKernel_UpstreamRelease(t *testing.T) {
 func TestCheckHostKernel_UbuntuFloor(t *testing.T) {
 	// Ubuntu 24.04: the package version identifies the exact build, and the
 	// recorded floor is the advisory's first fixed one.
-	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-52.53")
+	root := kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-149.149")
 	r := checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
-	assert.Contains(t, r.Detail, "linux-image-6.8.0-52-generic 6.8.0-52.53")
+	assert.Contains(t, r.Detail, "linux-image-6.8.0-149-generic 6.8.0-149.149")
 	assert.Contains(t, r.Detail, "CVE-2026-99999")
 
-	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-51.52")
+	root = kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-148.148")
 	r = checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
-	assert.Contains(t, r.Detail, "predates the ubuntu generic floor 6.8.0-52.53")
+	assert.Contains(t, r.Detail, "predates the ubuntu generic floor 6.8.0-149.149")
 	assert.Contains(t, r.Detail, kernelFixCommit)
 }
 
 func TestCheckHostKernel_UbuntuHWE(t *testing.T) {
 	// Ubuntu 22.04 running the HWE 6.8 kernel: the floor carries the jammy
 	// backport suffix, and dpkg ordering reads it below the plain build.
-	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "22.04",
-		"linux-image-6.8.0-52-generic=6.8.0-52.53~22.04.1")
+	root := kernelFixture(t, "6.8.0-149-generic", "ubuntu", "22.04",
+		"linux-image-6.8.0-149-generic=6.8.0-149.149~22.04.1")
 	r := checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
 	assert.Contains(t, r.Detail, "linux-hwe-6.8")
 
 	// A jammy 5.15 GA kernel finds the 5.15 floor, not the 6.8 one.
-	root = kernelFixture(t, "5.15.0-151-generic", "ubuntu", "22.04",
-		"linux-image-5.15.0-151-generic=5.15.0-151.161")
+	root = kernelFixture(t, "5.15.0-203-generic", "ubuntu", "22.04",
+		"linux-image-5.15.0-203-generic=5.15.0-203.213")
 	r = checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
 
-	root = kernelFixture(t, "5.15.0-151-generic", "ubuntu", "22.04",
+	root = kernelFixture(t, "5.15.0-203-generic", "ubuntu", "22.04",
 		"linux-image-5.15.0-151-generic=5.15.0-150.160")
 	r = checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
@@ -261,16 +261,16 @@ func TestCheckHostKernel_DebianUpstreamPart(t *testing.T) {
 func TestCheckHostKernel_OracleUEK(t *testing.T) {
 	// Oracle Linux: the running kernel is matched against the rpm database by
 	// VERSION-RELEASE, and compared with rpmvercmp against the UEK floor.
-	stubRPMKernels(t, []rpmKernel{{name: "kernel-uek", version: "6.12.0-100.12.1.el10uek"}})
-	root := kernelFixture(t, "6.12.0-100.12.1.el10uek.x86_64", "ol", "10.2")
+	stubRPMKernels(t, []rpmKernel{{name: "kernel-uek", version: "6.12.0-208.112.5.el10uek"}})
+	root := kernelFixture(t, "6.12.0-208.112.5.el10uek.x86_64", "ol", "10.2")
 	r := checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
-	assert.Contains(t, r.Detail, "kernel-uek 6.12.0-100.12.1.el10uek")
-	assert.Contains(t, r.Detail, "Oracle Linux ELBA")
+	assert.Contains(t, r.Detail, "kernel-uek 6.12.0-208.112.5.el10uek")
+	assert.Contains(t, r.Detail, "ELSA-2026-500572")
 
 	// An installed build below the floor fails, with the floor named.
-	oldRoot := kernelFixture(t, "6.12.0-100.11.1.el10uek.x86_64", "ol", "10.2")
-	stubRPMKernels(t, []rpmKernel{{name: "kernel-uek", version: "6.12.0-100.11.1.el10uek"}})
+	oldRoot := kernelFixture(t, "6.12.0-207.111.4.el10uek.x86_64", "ol", "10.2")
+	stubRPMKernels(t, []rpmKernel{{name: "kernel-uek", version: "6.12.0-207.111.4.el10uek"}})
 	r = checkHostKernel(oldRoot)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, "predates the ol kernel-uek floor")
@@ -284,13 +284,22 @@ func TestCheckHostKernel_OracleUEK(t *testing.T) {
 }
 
 func TestCheckHostKernel_FloorMatchesKernelFlavor(t *testing.T) {
-	// The floor speaks for the kernel family its advisory covered: the noble
-	// NVIDIA 6.17 floor does not verify a generic 6.17 kernel, and the UEK
-	// floor does not verify the RHCK.
-	root := kernelFixture(t, "6.17.0-1022-nvidia", "ubuntu", "24.04",
-		"linux-image-6.17.0-1022-nvidia=6.17.0-1022.22")
+	// The floor speaks for the kernel family its advisory covered, and a
+	// family the advisory does not fix has no entry at all: the tracker
+	// records linux-nvidia-6.17 on noble as end of life with no fix, so a
+	// 6.17 nvidia kernel refuses whatever its build, and the fixed
+	// linux-nvidia 6.8 family verifies at its own floor.
+	root := kernelFixture(t, "6.8.0-1067-nvidia", "ubuntu", "24.04",
+		"linux-image-6.8.0-1067-nvidia=6.8.0-1067.70")
 	r := checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
+
+	unfixed := kernelFixture(t, "6.17.0-1022-nvidia", "ubuntu", "24.04",
+		"linux-image-6.17.0-1022-nvidia=6.17.0-1022.22")
+	r = checkHostKernel(unfixed)
+	assert.Equal(t, Failed, r.Status,
+		"the tracker records linux-nvidia-6.17 on noble as end of life with no fix")
+	assert.Contains(t, r.Detail, "flavor nvidia")
 
 	generic := kernelFixture(t, "6.17.0-9-generic", "ubuntu", "24.04",
 		"linux-image-6.17.0-9-generic=6.17.0-9.10")
@@ -335,7 +344,7 @@ func TestCheckHostKernel_ReleaseCandidateFailsClosed(t *testing.T) {
 func TestCheckHostKernel_MissingPackage(t *testing.T) {
 	// A distro-managed kernel with no package entry cannot be verified: the
 	// package version is the evidence, so its absence fails closed.
-	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04")
+	root := kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04")
 	writeKernelFile(t, root, "var/lib/dpkg/status", "")
 	r := checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
@@ -346,14 +355,14 @@ func TestCheckHostKernel_BootedBuildIdentity(t *testing.T) {
 	// The dpkg package name is ABI-stable, so the evidence is about the
 	// booted build only when the identity holds: the on-disk boot binary
 	// matches the package's md5sums and the package predates this boot.
-	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-52.53")
+	root := kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-149.149")
 	r := checkHostKernel(root)
 	assert.Equal(t, OK, r.Status, "the full identity chain verifies: %s", r.Detail)
 
 	// An on-disk binary that the package does not vouch for fails closed.
 	body := "tampered-binary"
-	writeKernelFile(t, root, "boot/vmlinuz-6.8.0-52-generic", body)
+	writeKernelFile(t, root, "boot/vmlinuz-6.8.0-149-generic", body)
 	r = checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, "does not match the installed package")
@@ -361,12 +370,12 @@ func TestCheckHostKernel_BootedBuildIdentity(t *testing.T) {
 	// A bootloader that boots a stale image sharing the release name: the
 	// running kernel's version line differs from the on-disk build's, so the
 	// gate refuses until the host reboots into the installed build.
-	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-53.55")
+	root = kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-150.150")
 	// The stale image shares the release, compiler and build flags; only the
 	// build timestamp differs, which is exactly the mismatch the identity
 	// check exists to catch.
-	stale := strings.Replace(fixtureVersionLine("6.8.0-52-generic"),
+	stale := strings.Replace(fixtureVersionLine("6.8.0-149-generic"),
 		"Thu Jan  1 00:00:00 UTC 2026", "Sat Mar 14 09:26:53 UTC 2025", 1)
 	stubProcVersion(t, stale)
 	r = checkHostKernel(root)
@@ -374,9 +383,9 @@ func TestCheckHostKernel_BootedBuildIdentity(t *testing.T) {
 	assert.Contains(t, r.Detail, "the booted build is not the installed build")
 
 	// No md5sums record, no identity: fail closed.
-	root = kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-52.53")
-	require.NoError(t, os.Remove(filepath.Join(root, "var/lib/dpkg/info/linux-image-6.8.0-52-generic.md5sums")))
+	root = kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-149.149")
+	require.NoError(t, os.Remove(filepath.Join(root, "var/lib/dpkg/info/linux-image-6.8.0-149-generic.md5sums")))
 	r = checkHostKernel(root)
 	assert.Equal(t, Failed, r.Status)
 	assert.Contains(t, r.Detail, "cannot read the installed package's md5sums")
@@ -388,7 +397,7 @@ func TestCheckHostKernel_RpmEvidenceStaysOnTheBootedBuild(t *testing.T) {
 	// older one.
 	stubRPMKernels(t, []rpmKernel{
 		{name: "kernel-uek", version: "6.12.0-100.11.1.el10uek"},
-		{name: "kernel-uek", version: "6.12.0-100.12.1.el10uek"},
+		{name: "kernel-uek", version: "6.12.0-208.112.5.el10uek"},
 	})
 	root := kernelFixture(t, "6.12.0-100.11.1.el10uek.x86_64", "ol", "10.2")
 	r := checkHostKernel(root)
@@ -401,14 +410,14 @@ func TestUpstreamTriple_LocalSuffixIsNotPatchLevel(t *testing.T) {
 	// third number is a local suffix on the base series, so
 	// "6.12-113-custom" is upstream 6.12.0, not 6.12.113.
 	for rel, want := range map[string][3]int{
-		"6.12.113":         {6, 12, 113},
-		"6.12.113-1":       {6, 12, 113},
-		"6.12.113-custom":  {6, 12, 113},
-		"6.12-113-custom":  {6, 12, 0},
-		"6.12.0-100.12.1":  {6, 12, 0},
-		"5.15.223":         {5, 15, 223},
-		"6.8.0-52-generic": {6, 8, 0},
-		"6.1.0-18-amd64":   {6, 1, 0},
+		"6.12.113":          {6, 12, 113},
+		"6.12.113-1":        {6, 12, 113},
+		"6.12.113-custom":   {6, 12, 113},
+		"6.12-113-custom":   {6, 12, 0},
+		"6.12.0-208.112.5":  {6, 12, 0},
+		"5.15.223":          {5, 15, 223},
+		"6.8.0-149-generic": {6, 8, 0},
+		"6.1.0-18-amd64":    {6, 1, 0},
 	} {
 		got, ok := upstreamTriple(rel)
 		require.True(t, ok, "release %s", rel)
@@ -437,7 +446,7 @@ func TestBuildLineMatches(t *testing.T) {
 	// An embedded copy carrying a distro annotation after the stamp is the
 	// same build.
 	assert.True(t, buildLineMatches([]string{
-		running + " (Ubuntu 6.17.0-1022.22-nvidia 6.17.13)",
+		running + " (Ubuntu 6.8.0-149.149-nvidia 6.8.13)",
 	}, running))
 	// A different build of the same release diverges at the stamp.
 	assert.False(t, buildLineMatches([]string{
@@ -460,14 +469,14 @@ func TestBootVersionLines_X86BzImage(t *testing.T) {
 	// An x86 bzImage carries only a short release string uncompressed in its
 	// setup header and the full banner inside its compressed payload: the
 	// banner must come out of the embedded gzip stream.
-	line := fixtureVersionLine("6.8.0-52-generic")
+	line := fixtureVersionLine("6.8.0-149-generic")
 	var payload bytes.Buffer
 	zw := gzip.NewWriter(&payload)
 	_, err := zw.Write([]byte(strings.Repeat("\x00", 512) + line + "\n"))
 	require.NoError(t, err)
 	require.NoError(t, zw.Close())
 
-	image := append([]byte("MZ\x00\x00short-6.8.0-52-generic"), 0x1f, 0x8b)
+	image := append([]byte("MZ\x00\x00short-6.8.0-149-generic"), 0x1f, 0x8b)
 	image = append(image, payload.Bytes()...)
 	// Trailing image bytes after the member: the reader must stop at the
 	// member's end, not treat them as another gzip stream.
@@ -480,7 +489,7 @@ func TestBootVersionLines_X86BzImage(t *testing.T) {
 func TestBootVersionLines_ZstdPayload(t *testing.T) {
 	// Ubuntu's amd64 builds compress the payload with Zstandard: the banner
 	// sits in a zstd frame inside the image, not a gzip stream.
-	line := fixtureVersionLine("6.8.0-52-generic")
+	line := fixtureVersionLine("6.8.0-149-generic")
 	var payload bytes.Buffer
 	zw, err := zstd.NewWriter(&payload)
 	require.NoError(t, err)
@@ -488,7 +497,7 @@ func TestBootVersionLines_ZstdPayload(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, zw.Close())
 
-	image := append([]byte("MZ\x00\x00short-6.8.0-52-generic"), zstdMagic...)
+	image := append([]byte("MZ\x00\x00short-6.8.0-149-generic"), zstdMagic...)
 	image = append(image, payload.Bytes()...)
 	// Trailing image bytes after the frame: the reader must stop at the
 	// frame's end, not error past the decoded banner.
@@ -511,8 +520,8 @@ func TestCheckHostKernel_UnreadableBootImageWarns(t *testing.T) {
 	// install and deploy gates run with root, where the chain applies; the
 	// daemon's unit carries CAP_DAC_OVERRIDE, so its startup check reads the
 	// image and verifies.
-	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-52.53")
+	root := kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-149.149")
 	old := readBootBinary
 	readBootBinary = func(string) ([]byte, error) { return nil, os.ErrPermission }
 	t.Cleanup(func() { readBootBinary = old })
@@ -525,8 +534,8 @@ func TestCheckHostKernel_UnreadableBootImageWarns(t *testing.T) {
 func TestCheckHostKernel_InCheckHostAt(t *testing.T) {
 	// The kernel check rides the host-asset check: a patched kernel shows OK
 	// alongside the assets, an unverified one fails the run.
-	root := kernelFixture(t, "6.8.0-52-generic", "ubuntu", "24.04",
-		"linux-image-6.8.0-52-generic=6.8.0-52.53")
+	root := kernelFixture(t, "6.8.0-149-generic", "ubuntu", "24.04",
+		"linux-image-6.8.0-149-generic=6.8.0-149.149")
 	results := CheckHostAt(root)
 	r := findResult(t, results, kernelReleasePath)
 	assert.Equal(t, OK, r.Status)

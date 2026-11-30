@@ -2,7 +2,6 @@ package vpc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
@@ -54,38 +53,19 @@ func AttachNetworkInterface(ctx context.Context, input *ec2.AttachNetworkInterfa
 		},
 	}
 
-	jsonData, err := json.Marshal(command)
-	if err != nil {
-		slog.ErrorContext(ctx, "AttachNetworkInterface: marshal command failed", "err", err)
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	reqMsg := nats.NewMsg(ec2v1.InstanceCommandSubject(instanceID))
-	reqMsg.Data = jsonData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 30*time.Second)
+	resp, err := natsmsg.NATSRequest[ec2.AttachNetworkInterfaceOutput](ctx, natsConn, ec2v1.InstanceCommandSubject(instanceID), command, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "AttachNetworkInterface: NATS request failed",
 			"instanceId", instanceID, "eniId", eniID, "err", err)
 		if errors.Is(err, nats.ErrNoResponders) {
 			return output, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", instanceID)
 		}
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	responseError, err := awserrors.ValidateErrorPayload(msg.Data)
-	if err != nil {
-		if text := aws.StringValue(responseError.Message); text != "" {
-			return output, awserrors.Errorf(*responseError.Code, "%s", text)
+		if _, ok := awserrors.ResolveErrorCode(err); ok {
+			return output, err
 		}
-		return output, errors.New(*responseError.Code)
-	}
-
-	if err := json.Unmarshal(msg.Data, &output); err != nil {
-		slog.ErrorContext(ctx, "AttachNetworkInterface: unmarshal response failed", "err", err)
 		return output, errors.New(awserrors.ErrorServerInternal)
 	}
+	output = *resp
 
 	slog.InfoContext(ctx, "AttachNetworkInterface completed",
 		"instanceId", instanceID, "eniId", eniID,

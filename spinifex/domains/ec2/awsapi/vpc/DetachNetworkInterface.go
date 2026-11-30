@@ -2,7 +2,6 @@ package vpc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
@@ -55,35 +54,19 @@ func DetachNetworkInterface(ctx context.Context, input *ec2.DetachNetworkInterfa
 		},
 	}
 
-	jsonData, err := json.Marshal(command)
-	if err != nil {
-		slog.ErrorContext(ctx, "DetachNetworkInterface: marshal command failed", "err", err)
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	reqMsg := nats.NewMsg(ec2v1.InstanceCommandSubject(instanceID))
-	reqMsg.Data = jsonData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 30*time.Second)
+	resp, err := natsmsg.NATSRequest[ec2.DetachNetworkInterfaceOutput](ctx, natsConn, ec2v1.InstanceCommandSubject(instanceID), command, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "DetachNetworkInterface: NATS request failed",
 			"instanceId", instanceID, "attachmentId", attachmentID, "err", err)
 		if errors.Is(err, nats.ErrNoResponders) {
 			return output, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", instanceID)
 		}
+		if _, ok := awserrors.ResolveErrorCode(err); ok {
+			return output, err
+		}
 		return output, errors.New(awserrors.ErrorServerInternal)
 	}
-
-	responseError, err := awserrors.ValidateErrorPayload(msg.Data)
-	if err != nil {
-		return output, awserrors.ResponseErrorToError(responseError)
-	}
-
-	if err := json.Unmarshal(msg.Data, &output); err != nil {
-		slog.ErrorContext(ctx, "DetachNetworkInterface: unmarshal response failed", "err", err)
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
+	output = *resp
 
 	slog.InfoContext(ctx, "DetachNetworkInterface completed",
 		"instanceId", instanceID, "attachmentId", attachmentID)
@@ -93,24 +76,11 @@ func DetachNetworkInterface(ctx context.Context, input *ec2.DetachNetworkInterfa
 // resolveAttachmentInstance fans out DescribeNetworkInterfaces to find the instance
 // owning attachmentID; returns InvalidAttachmentID.NotFound when no match.
 func resolveAttachmentInstance(ctx context.Context, natsConn *nats.Conn, accountID, attachmentID string) (string, error) {
-	input := &ec2.DescribeNetworkInterfacesInput{}
-	reqData, err := json.Marshal(input)
+	desc, err := natsmsg.NATSRequest[ec2.DescribeNetworkInterfacesOutput](ctx, natsConn, "ec2.DescribeNetworkInterfaces", &ec2.DescribeNetworkInterfacesInput{}, 10*time.Second, accountID)
 	if err != nil {
-		return "", errors.New(awserrors.ErrorServerInternal)
-	}
-	reqMsg := nats.NewMsg("ec2.DescribeNetworkInterfaces")
-	reqMsg.Data = reqData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 10*time.Second)
-	if err != nil {
-		return "", errors.New(awserrors.ErrorServerInternal)
-	}
-	if _, err := awserrors.ValidateErrorPayload(msg.Data); err != nil {
-		return "", errors.New(awserrors.ErrorInvalidAttachmentIDNotFound)
-	}
-	var desc ec2.DescribeNetworkInterfacesOutput
-	if err := json.Unmarshal(msg.Data, &desc); err != nil {
+		if _, ok := awserrors.ResolveErrorCode(err); ok {
+			return "", errors.New(awserrors.ErrorInvalidAttachmentIDNotFound)
+		}
 		return "", errors.New(awserrors.ErrorServerInternal)
 	}
 	for _, ni := range desc.NetworkInterfaces {

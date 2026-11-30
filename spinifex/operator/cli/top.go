@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"maps"
 	"os"
 	"slices"
@@ -43,16 +45,16 @@ func runTopNodes(cmd *cobra.Command, args []string) {
 	defer nc.Close()
 
 	timeout, _ := cmd.Flags().GetDuration("timeout")
-	responses, err := collectResponses(nc, clusterv1.NodeStatusSubject, timeout)
+	frames, _, err := natsmsg.Gather(context.Background(), nc, clusterv1.NodeStatusSubject, nil, natsmsg.GatherOpts{Timeout: timeout})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 
 	respondedNodes := make(map[string]clusterv1.NodeStatusResponse)
-	for _, data := range responses {
+	for _, frame := range frames {
 		var resp clusterv1.NodeStatusResponse
-		if err := json.Unmarshal(data, &resp); err != nil {
+		if err := json.Unmarshal(frame.Data, &resp); err != nil {
 			continue
 		}
 		respondedNodes[resp.Node] = resp

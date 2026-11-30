@@ -75,16 +75,17 @@ timing of any restart stays with the operator.
 ## Verifying a running guest
 
 A guest QEMU process under the wrapper reads zero in every capability field
-of `/proc/<pid>/status`:
+of `/proc/<pid>/status`. Reference output for a guest-facing QEMU process:
 
-```bash
-pid=$(pgrep -f "qemu-system.*guest=<instance-id>" | head -1)
-grep -E '^Cap(Inh|Prm|Eff|Amb)' /proc/$pid/status
-# CapInh:  0000000000000000
-# CapPrm:  0000000000000000
-# CapEff:  0000000000000000
-# CapAmb:  0000000000000000
 ```
+CapInh:  0000000000000000
+CapPrm:  0000000000000000
+CapEff:  0000000000000000
+CapAmb:  0000000000000000
+```
+
+A process that predates the upgrade reads non-zero masks — typically the
+daemon's ambient set — until its next stop and start.
 
 A process that predates the upgrade reads non-zero masks — typically the
 daemon's ambient set — until it is stopped and started. The regression

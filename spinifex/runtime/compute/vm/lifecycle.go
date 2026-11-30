@@ -786,16 +786,23 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 				case <-timeoutTimer.C:
 				}
 			}
-			// The wrapper's own diagnostic is the only positive evidence
-			// of a pre-exec failure, and it cannot be stale: setpriv writes
-			// it only before it execs, and once it execs, nothing named
-			// setpriv exists to write one. A QEMU that exec'd — ran the
-			// guest or died in argument parsing — never produces one, so
-			// ambiguous exits stay on the may-have-run path and keep every
-			// pending write. The drain is bounded by the startup deadline;
-			// a diagnostic stuck behind a descendant holding stderr falls
-			// toward preserving writes.
-			errorMsg := wrapperExitError(code, diag)
+			// The exec-status marker is the classification evidence: the
+			// shell between setpriv and QEMU writes it after setpriv's
+			// privilege setup succeeded and before it execs QEMU. A launch
+			// whose marker is absent at exit never reached QEMU's exec, so
+			// no guest can have run and the not-started classification
+			// holds — no QEMU exit path touches the file, and a stale
+			// marker was removed before the command was built. Without a
+			// QMP socket there is no marker and the exit stays ambiguous on
+			// the may-have-run path. The wrapper's own diagnostic, when the
+			// bounded stderr drain caught it, names the cause.
+			wrapperNeverExeced := false
+			if instance.Config.QMPSocket != "" {
+				if _, err := os.Stat(instance.Config.QMPSocket + ".execed"); err != nil {
+					wrapperNeverExeced = true
+				}
+			}
+			errorMsg := wrapperExitError(code, diag, wrapperNeverExeced)
 			slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
 			return errorMsg
 		case <-timeoutTimer.C:
@@ -818,19 +825,23 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	return nil
 }
 
-// wrapperExitError classifies a startup exit. The wrapper's own diagnostic
-// is the positive evidence of a pre-exec failure, and it cannot be stale:
-// setpriv writes it only before it execs, and once it execs, nothing named
-// setpriv exists to write one. A diagnostic puts the exit on the
-// not-started path — no guest can have run, so the error carries
-// errQEMUNotStarted and the UEFI rollback runs. An exit without one is
-// ambiguous — QEMU exec'd, ran the guest or died in argument parsing — and
-// stays on the may-have-run path, preserving every pending write.
-func wrapperExitError(code int, diag string) error {
-	if diag == "" {
+// wrapperExitError classifies a startup exit. The exec-status marker is the
+// deterministic evidence: the shell between setpriv and QEMU writes it after
+// setpriv's privilege setup succeeded and before it execs QEMU, so a launch
+// whose marker is absent at exit never reached QEMU's exec — no guest can
+// have run, the error carries errQEMUNotStarted, and the UEFI rollback runs.
+// An exit that cannot be tied to the wrapper — no marker configured, or one
+// present — stays on the may-have-run path, preserving every pending write;
+// the wrapper's own diagnostic, when the stderr drain caught it, names the
+// cause.
+func wrapperExitError(code int, diag string, wrapperNeverExeced bool) error {
+	if !wrapperNeverExeced {
 		return fmt.Errorf("qemu exited during startup (code=%d)", code)
 	}
-	return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d): %s", errQEMUNotStarted, code, diag)
+	if diag != "" {
+		return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d): %s", errQEMUNotStarted, code, diag)
+	}
+	return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d)", errQEMUNotStarted, code)
 }
 
 // findFreePort is a var so tests can swap in a stub to reach callers' failure

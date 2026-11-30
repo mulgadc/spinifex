@@ -15,18 +15,25 @@ import (
 
 // qemuFromCmd splits a built command into the wrapper form the plan pins:
 // Args[0] is setpriv, the flags before "--" are the wrapper's, and what
-// follows is the QEMU binary and its own arguments. The returned path is the
-// resolved QEMU binary and args are QEMU's arguments, so assertions keep the
-// pre-wrapper shape.
+// follows is the launch — either the QEMU binary and its own arguments
+// directly, or the exec-status shell (/bin/sh -c <script> sh) that writes
+// the marker and execs QEMU. The returned path is the resolved QEMU binary
+// and args are QEMU's arguments, so assertions keep the pre-wrapper shape.
 func qemuFromCmd(t *testing.T, cmd *exec.Cmd) (path string, args []string) {
 	t.Helper()
 	require.NotEmpty(t, cmd.Args)
 	sep := slices.Index(cmd.Args, "--")
-	require.NotEqual(t, -1, sep, "the setpriv wrapper separates itself from QEMU with --")
+	require.NotEqual(t, -1, sep, "the setpriv wrapper separates itself from the launch with --")
 	assert.Equal(t, "setpriv", filepath.Base(cmd.Args[0]), "QEMU execs through the setpriv wrapper")
 	assert.Equal(t, []string{"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs"}, cmd.Args[1:sep],
 		"the wrapper clears ambient and inheritable capabilities and sets no-new-privs")
-	return cmd.Args[sep+1], cmd.Args[sep+2:]
+	rest := cmd.Args[sep+1:]
+	if len(rest) > 2 && rest[0] == "/bin/sh" && rest[1] == "-c" {
+		assert.Contains(t, rest[2], "execed", "the shell writes the exec-status marker before exec'ing QEMU")
+		require.Equal(t, "sh", rest[3], "the shell's $0 keeps the script's word references intact")
+		return rest[4], rest[5:]
+	}
+	return rest[0], rest[1:]
 }
 
 func TestExecute(t *testing.T) {

@@ -718,18 +718,26 @@ func (cfg *Config) Execute() (*exec.Cmd, error) {
 
 	slog.Info("Executing QEMU command:", "cmd", qemuBinary, "args", args)
 
-	// QEMU is exec'd through setpriv with every ambient and inheritable
-	// capability cleared and no-new-privs set: the exec'd QEMU starts with
-	// no capabilities — with no file capabilities on the qemu binaries,
-	// clearing ambient and inheritable leaves the child's permitted set
-	// empty, and NNP blocks any later gain through exec. The bounding set is
-	// left untouched: with permitted empty and NNP set it cannot be
-	// exercised, and the daemon could not drop it. setpriv changes no
-	// descriptors, so image and hard-kill fds and ExtraFiles pass through
-	// exec unchanged, and NNP does not affect fds.
-	cmd := exec.Command(setpriv, append([]string{
-		"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs", "--", qemuBinary,
-	}, args...)...)
+	// The exec-status marker is the deterministic pre-exec evidence: the
+	// shell between setpriv and QEMU writes it after setpriv's privilege
+	// setup succeeded and before it execs QEMU, so a launch whose marker is
+	// absent at exit never reached QEMU's exec, and one whose marker is
+	// present belongs to QEMU from that moment on — no QEMU exit path, clean
+	// or killed, touches the file. It sits beside the QMP socket and is
+	// removed before the command is built, so a previous launch's marker can
+	// never vouch for this one. Launches without a QMP socket keep the plain
+	// wrapper form and classify ambiguously.
+	execPrefix := []string{"--", qemuBinary}
+	if cfg.QMPSocket != "" {
+		marker := cfg.QMPSocket + ".execed"
+		_ = os.Remove(marker)
+		script := "echo execed > '" + strings.ReplaceAll(marker, "'", `'\''`) + "'; exec \"$0\" \"$@\""
+		execPrefix = []string{"--", "/bin/sh", "-c", script, "sh", qemuBinary}
+	}
+	wrapperArgs := append([]string{
+		"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs",
+	}, execPrefix...)
+	cmd := exec.Command(setpriv, append(wrapperArgs, args...)...)
 
 	//cmd.Stdout = os.Stdout
 	//cmd.Stderr = os.Stderr

@@ -1,10 +1,10 @@
 package connect_test
 
 import (
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"encoding/base64"
 	"testing"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

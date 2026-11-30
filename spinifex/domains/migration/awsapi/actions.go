@@ -10,20 +10,20 @@ import (
 
 // Connection is the wire form of a connection record.
 type Connection struct {
-	ConnectionId       string
-	Name               string
-	Status             string
-	CreatedAt          int64
-	CertificateSubject string
-	CreateStackUrl     string
-	TemplateFileName   string
-	AwsAccountId       string `json:",omitempty"`
-	Region             string `json:",omitempty"`
-	TrustAnchorArn     string `json:",omitempty"`
-	ProfileArn         string `json:",omitempty"`
-	DiscoveryRoleArn   string `json:",omitempty"`
-	CallerArn          string `json:",omitempty"`
-	VerifiedAt         int64  `json:",omitempty"`
+	ConnectionId       string `json:"ConnectionId"`
+	Name               string `json:"Name"`
+	Status             string `json:"Status"`
+	CreatedAt          int64  `json:"CreatedAt"`
+	CertificateSubject string `json:"CertificateSubject"`
+	CreateStackUrl     string `json:"CreateStackUrl"`
+	TemplateFileName   string `json:"TemplateFileName"`
+	AwsAccountId       string `json:"AwsAccountId,omitempty"`
+	Region             string `json:"Region,omitempty"`
+	TrustAnchorArn     string `json:"TrustAnchorArn,omitempty"`
+	ProfileArn         string `json:"ProfileArn,omitempty"`
+	DiscoveryRoleArn   string `json:"DiscoveryRoleArn,omitempty"`
+	CallerArn          string `json:"CallerArn,omitempty"`
+	VerifiedAt         int64  `json:"VerifiedAt,omitempty"`
 }
 
 // TemplateFileName is the name the console saves a template under.

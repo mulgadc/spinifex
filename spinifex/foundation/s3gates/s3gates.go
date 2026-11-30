@@ -83,8 +83,9 @@ type file struct {
 	Gates []string `json:"gates"`
 }
 
-// Write replaces the list at path atomically, in a directory it makes
-// writable by its owner only.
+// Write replaces the list at path atomically, in a directory that is owned by
+// the caller and writable by its owner only. The directory mode is never
+// changed, so a substituted entry cannot get wider access.
 func Write(path string, gates []string) error {
 	data, err := json.Marshal(file{Gates: gates})
 	if err != nil {
@@ -94,8 +95,8 @@ func Write(path string, gates []string) error {
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return fmt.Errorf("write S3 gate list: %w", err)
 	}
-	if err := os.Chmod(dir, dirMode); err != nil {
-		return fmt.Errorf("write S3 gate list: %w", err)
+	if err := checkOwnDir(dir); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".s3gates-*")
 	if err != nil {
@@ -156,6 +157,25 @@ func Read(path, owner string) ([]string, error) {
 		return nil, fmt.Errorf("decode S3 gate list %s: %w", path, err)
 	}
 	return lf.Gates, nil
+}
+
+// checkOwnDir refuses dir unless it is a real directory, not a symlink,
+// owned by this process and writable by nobody else.
+func checkOwnDir(dir string) error {
+	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("write S3 gate list: %w", err)
+	}
+	defer func() { _ = d.Close() }()
+	info, err := d.Stat()
+	if err != nil {
+		return fmt.Errorf("write S3 gate list: %w", err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() || info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("S3 gate list directory %s is not owned by this process or is writable by others", dir)
+	}
+	return nil
 }
 
 // checkOpen refuses an open file of the wrong type, writable by group or

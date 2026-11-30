@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"errors"
 	"log/slog"
+	"os"
 
 	pds "github.com/mulgadc/predastore"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
@@ -20,11 +22,13 @@ func (d *Daemon) writeS3GateList(path string) {
 	if err != nil {
 		// The load error can quote an access key ID, so it is not logged.
 		slog.Warn("S3 gate list not written: predastore config did not load; viperblock uses its own gate only", "config", cfgPath)
+		removeStaleS3GateList(path)
 		return
 	}
 	gates := s3GateList(pcfg, pds.HostID(d.config.Predastore.HostID), d.clusterConfig, d.config)
 	if err := s3gates.Write(path, gates); err != nil {
 		slog.Warn("S3 gate list not written; viperblock uses its own gate only", "path", path, "err", err)
+		removeStaleS3GateList(path)
 		return
 	}
 	slog.Info("Wrote the S3 gate list for viperblock failover", "path", path, "gates", gates)
@@ -64,4 +68,12 @@ func s3GateList(pcfg *pds.Config, self pds.HostID, cluster *config.ClusterConfig
 		selfAddrs = []string{node.Host, node.AdvertiseIP}
 	}
 	return s3gates.Order(gates, peers, selfAddrs)
+}
+
+// removeStaleS3GateList drops a list an earlier start wrote, so new mounts do
+// not route to peers this start could not confirm.
+func removeStaleS3GateList(path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("Stale S3 gate list not removed", "path", path, "err", err)
+	}
 }

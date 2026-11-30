@@ -104,3 +104,25 @@ func TestReadRefusesAnUntrustedList(t *testing.T) {
 	_, err = Read(link, "")
 	require.Error(t, err, "a symlink must be refused")
 }
+
+// Write never changes a directory's mode: a symlinked or group-writable
+// directory is refused and keeps the mode it had.
+func TestWriteRefusesAnUntrustedDirectory(t *testing.T) {
+	base := t.TempDir()
+	private := filepath.Join(base, "private")
+	require.NoError(t, os.Mkdir(private, 0o700))
+	link := filepath.Join(base, "s3gates")
+	require.NoError(t, os.Symlink(private, link))
+	require.Error(t, Write(filepath.Join(link, "gates.json"), []string{"https://10.10.8.4:8443"}))
+	info, err := os.Stat(private)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), info.Mode().Perm(), "the symlink target's mode must not change")
+
+	open := filepath.Join(base, "open")
+	require.NoError(t, os.Mkdir(open, 0o750))
+	require.NoError(t, os.Chmod(open, 0o770))
+	require.Error(t, Write(filepath.Join(open, "gates.json"), []string{"https://10.10.8.4:8443"}))
+	info, err = os.Stat(open)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o770), info.Mode().Perm())
+}

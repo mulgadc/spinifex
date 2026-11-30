@@ -1,11 +1,15 @@
 package daemon
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	pds "github.com/mulgadc/predastore"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	"github.com/mulgadc/spinifex/spinifex/foundation/s3gates"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestS3GateList(t *testing.T) {
@@ -43,4 +47,19 @@ func TestS3GateList(t *testing.T) {
 		"https://10.10.8.4:8443", "https://10.10.8.5:8443",
 		"https://192.168.1.14:8443", "https://192.168.1.15:8443",
 	}, s3GateList(pcfg, 2, split, self))
+}
+
+// A start that cannot render the list removes the one an earlier start wrote,
+// so new mounts do not route to peers that may have left.
+func TestWriteS3GateListRemovesStaleList(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s3gates", "predastore-gates.json")
+	require.NoError(t, s3gates.Write(path, []string{"https://10.10.8.9:8443"}))
+
+	d := &Daemon{config: &config.Config{}, configPath: filepath.Join(dir, "spinifex.toml")}
+	d.config.Predastore.HostID = 1
+	d.writeS3GateList(path)
+	_, err := os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

@@ -844,7 +844,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		select {
 		case code := <-exitChan:
 			startupConfirmed <- false
-			return classifyLaunchExit(code, false)
+			return classifyLaunchExit(code, false, false)
 		case <-timeoutTimer.C:
 			startupConfirmed <- false
 			// The launch state at the kill decides whether the exec

@@ -450,6 +450,24 @@ func TestBuildLineMatches(t *testing.T) {
 	assert.False(t, buildLineMatches([]string{running}, "Linux version 6.17.0-1022-nvidia"))
 }
 
+func TestBootVersionLines_X86BzImage(t *testing.T) {
+	// An x86 bzImage carries only a short release string uncompressed in its
+	// setup header and the full banner inside its compressed payload: the
+	// banner must come out of the embedded gzip stream.
+	line := fixtureVersionLine("6.8.0-52-generic")
+	var payload bytes.Buffer
+	zw := gzip.NewWriter(&payload)
+	_, err := zw.Write([]byte(strings.Repeat("\x00", 512) + line + "\n"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	image := append([]byte("MZ\x00\x00short-6.8.0-52-generic"), 0x1f, 0x8b)
+	image = append(image, payload.Bytes()...)
+
+	lines := bootVersionLines(image)
+	assert.Contains(t, lines, line, "the full banner comes from the compressed payload")
+}
+
 func TestBootVersionLines_NoLine(t *testing.T) {
 	// An image without a readable version line extracts nothing, which the
 	// identity check treats as a refusal.

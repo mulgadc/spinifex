@@ -341,7 +341,7 @@ for i in $(seq 0 $((N - 1))); do
     # The host gate runs before this script changes anything: an unverified
     # kernel (SEC-021) or a failing host asset must stop cluster formation
     # here, not after OVN is reconfigured.
-    if ! ssh "${SSH_OPTS[@]}" "$host" "sudo /usr/local/bin/spx admin preflight --quiet" 2>/dev/null; then
+    if ! ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight --quiet" 2>/dev/null; then
         fail "$host: host preflight failed — run 'sudo spx admin preflight' on it
        for the failing row (an unverified host kernel is one it names)."
     fi

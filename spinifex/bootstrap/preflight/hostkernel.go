@@ -208,27 +208,41 @@ var procVersion = func() (string, error) {
 // kernelVersionLine matches the version line embedded in a kernel image.
 var kernelVersionLine = regexp.MustCompile(`Linux version [ -~]{10,300}`)
 
-// bootVersionLines extracts every version line a kernel image embeds: the
-// image may be a gzip stream from byte 0 (arm64 EFI stubs) or carry the
-// strings uncompressed in its setup region (x86 bzImage), and an image can
-// carry more than one copy — Ubuntu's build embeds one with the build date
-// blanked beside the complete one. A nil return means the image carried no
-// readable version line.
+// bootVersionLines extracts every version line a kernel image embeds. The
+// shapes vary: an arm64 EFI stub is a gzip stream from byte 0; an x86
+// bzImage carries only a short release string uncompressed in its setup
+// header and the full banner inside its compressed payload; and an image
+// can carry more than one copy — Ubuntu's build embeds one with the build
+// date blanked beside the complete one. The scan therefore reads the raw
+// bytes and decompresses every gzip stream in the image, which covers both
+// shapes and the embedded payload. A nil return means no readable version
+// line.
 func bootVersionLines(b []byte) []string {
-	data := b
-	if len(b) > 2 && b[0] == 0x1f && b[1] == 0x8b {
-		zr, err := gzip.NewReader(bytes.NewReader(b))
-		if err != nil {
-			return nil
-		}
-		data, err = io.ReadAll(zr)
-		if err != nil {
-			return nil
+	seen := make(map[string]bool)
+	var out []string
+	add := func(data []byte) {
+		for _, m := range kernelVersionLine.FindAll(data, -1) {
+			line := strings.TrimSpace(string(m))
+			if line != "" && !seen[line] {
+				seen[line] = true
+				out = append(out, line)
+			}
 		}
 	}
-	var out []string
-	for _, m := range kernelVersionLine.FindAll(data, -1) {
-		out = append(out, strings.TrimSpace(string(m)))
+	add(b)
+	for i := 0; i+2 <= len(b); i++ {
+		if b[i] != 0x1f || b[i+1] != 0x8b {
+			continue
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(b[i:]))
+		if err != nil {
+			continue
+		}
+		data, err := io.ReadAll(zr)
+		if err != nil {
+			continue
+		}
+		add(data)
 	}
 	return out
 }

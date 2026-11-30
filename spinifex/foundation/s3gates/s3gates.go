@@ -166,7 +166,7 @@ func checkOpen(f *os.File, owner string, wantDir bool) error {
 	if err != nil {
 		return fmt.Errorf("check S3 gate list: %w", err)
 	}
-	if info.IsDir() != wantDir || !(wantDir || info.Mode().IsRegular()) {
+	if info.IsDir() != wantDir || (!wantDir && !info.Mode().IsRegular()) {
 		return fmt.Errorf("S3 gate list path %s has the wrong type", path)
 	}
 	if info.Mode().Perm()&0o022 != 0 {

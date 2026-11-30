@@ -612,6 +612,12 @@ type PredastoreConfig struct {
 	AccessKey string `json:"AccessKey" mapstructure:"accesskey"`
 	SecretKey string `json:"SecretKey" mapstructure:"secretkey"`
 	BaseDir   string `json:"BaseDir" mapstructure:"base_dir"`
+	// TeardownAccessKey/TeardownSecretKey are the account-teardown pair: the
+	// only cross-account grant the node's predastore config carries, held by
+	// the bucket reaper and used for no other work. Empty on a node whose
+	// config predates the pair.
+	TeardownAccessKey string `json:"TeardownAccessKey" mapstructure:"teardownaccesskey"`
+	TeardownSecretKey string `json:"TeardownSecretKey" mapstructure:"teardownsecretkey"`
 	// HostID is which [[host]] of the predastore topology this node runs;
 	// unset means the node runs the whole topology in one process.
 	HostID int `json:"HostID" mapstructure:"host_id"`

@@ -1855,6 +1855,21 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		Bucket:    admin.NorthstarBucketName,
 	}
 
+	// Generate the account-teardown pair: the only cross-account grant the
+	// rendered predastore config carries. Cluster-wide like the northstar
+	// pair, because any node's gateway may run an account teardown and each
+	// node's predastore only honours the keys rendered into its own config.
+	teardownAccessKey, err := awscredentials.GenerateAWSAccessKey()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error generating teardown access key: %v\n", err)
+		os.Exit(1)
+	}
+	teardownSecretKey, err := awscredentials.GenerateAWSSecretKey()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error generating teardown secret key: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Determine if this is a multi-node formation. Operator intent comes from
 	// --nodes, not from whether --bind was left at the 0.0.0.0 default.
 	isMultiNode := nodes >= 2
@@ -1885,7 +1900,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		runAdminInitMultiNode(cmd, accessKey, secretKey, accountID, adminAccessKey, adminSecretKey,
 			masterKey, viperblockKey, natsToken, clusterName,
 			configDir, spxRoot, certPath, region, az, node, bindIP, advertiseIP, clusterBind, email,
-			port, nodes, formationTimeoutStr, tokenTTLStr, services, nameserver, networkConfig, northstarCreds, ebsChoice)
+			port, nodes, formationTimeoutStr, tokenTTLStr, services, nameserver, networkConfig, northstarCreds, teardownAccessKey, teardownSecretKey, ebsChoice)
 		return
 	}
 
@@ -1939,7 +1954,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		}
 
 		// Generate multi-node predastore.toml
-		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
+		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, teardownAccessKey, teardownSecretKey, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error generating multi-node predastore config: %v\n", err)
 			os.Exit(1)
@@ -2014,6 +2029,9 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
 		PoolDNSServers:          dnsServers,
+
+		TeardownAccessKey: teardownAccessKey,
+		TeardownSecretKey: teardownSecretKey,
 	}
 
 	// Print external networking summary
@@ -2098,7 +2116,7 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 	masterKey, viperblockKey []byte, natsToken, clusterName,
 	configDir, spxRoot, certPath, region, az, node, bindIP, advertiseIP, clusterBind, email string,
 	port, expectedNodes int, formationTimeoutStr, tokenTTLStr string, services []string, nameserver bool, networkConfig *formation.NetworkConfig,
-	northstarCreds admin.NorthstarCredentials, ebsChoice nodeEBS) {
+	northstarCreds admin.NorthstarCredentials, teardownAccessKey, teardownSecretKey string, ebsChoice nodeEBS) {
 	formationTimeout, err := time.ParseDuration(formationTimeoutStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Error: Invalid --formation-timeout: %v\n", err)
@@ -2156,6 +2174,12 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 		// endpoint. The bucket is a constant, so it is derived node-side.
 		NorthstarAccessKey: northstarCreds.AccessKey,
 		NorthstarSecretKey: northstarCreds.SecretKey,
+
+		// The only cross-account grant the rendered predastore config
+		// carries: the bucket reaper's pair, held by the teardown path and
+		// used for no other work.
+		TeardownAccessKey: teardownAccessKey,
+		TeardownSecretKey: teardownSecretKey,
 	}
 
 	fs := formation.NewFormationServer(expectedNodes, creds, string(caCertData), string(caKeyData), networkConfig, joinToken, tokenTTL)
@@ -2254,7 +2278,7 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 	predastoreHostID := 1
 	hasPredastoreConfig := len(predastoreNodes) >= 2
 	if hasPredastoreConfig {
-		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
+		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, teardownAccessKey, teardownSecretKey, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error generating multi-node predastore config: %v\n", err)
 			os.Exit(1)
@@ -2315,6 +2339,9 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 		NorthstarDefaultDomain:  admin.NorthstarDefaultDomain,
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
+
+		TeardownAccessKey: teardownAccessKey,
+		TeardownSecretKey: teardownSecretKey,
 
 		// Multi-endpoint OVN NB/SB list across the RAFT quorum; the init node's
 		// own address leads, the rest provide failover.
@@ -2839,7 +2866,7 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 	hasPredastoreConfig := len(predastoreNodes) >= 2
 
 	if hasPredastoreConfig {
-		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, creds.AccessKey, creds.SecretKey, creds.Region, creds.NatsToken, configDir, dataDir, bindIP, compactionInterval,
+		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, creds.AccessKey, creds.SecretKey, creds.TeardownAccessKey, creds.TeardownSecretKey, creds.Region, creds.NatsToken, configDir, dataDir, bindIP, compactionInterval,
 			northstarCreds)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error generating multi-node predastore config: %v\n", err)
@@ -2898,6 +2925,9 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		NorthstarDefaultDomain:  admin.NorthstarDefaultDomain,
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
+
+		TeardownAccessKey: creds.TeardownAccessKey,
+		TeardownSecretKey: creds.TeardownSecretKey,
 
 		// Multi-endpoint OVN NB/SB list across the RAFT quorum so the client
 		// fails over instead of pinning to a single init node.

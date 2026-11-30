@@ -736,6 +736,24 @@ func launchService(config *config.ClusterConfig) error {
 	sqsControlPlane := sqsRegistrations(sqsRelay, registryHost, registryPort)
 	// Set once the gateway is composed, so status reports the registry it serves.
 	var composedServices *dispatch.Registry
+	// The bucket reaper's store. The teardown pair is the only cross-account
+	// grant the node's predastore config carries, so the reaper holds its own
+	// store built from them and the shared store keeps to the system key's
+	// own-account work. A config predating the pair has no teardown keys: the
+	// reaper falls back to the system store and says so — under an enforcing
+	// gate that fallback fails with AccessDenied, which is the config being
+	// out of date, not a transient error.
+	teardownStore := objStore
+	if nodeConfig.Predastore.TeardownAccessKey != "" && nodeConfig.Predastore.TeardownSecretKey != "" {
+		teardownStore = objectstore.NewS3ObjectStoreFromConfig(
+			netaddr.DialTarget(nodeConfig.Predastore.Host),
+			nodeConfig.Predastore.Region,
+			nodeConfig.Predastore.TeardownAccessKey,
+			nodeConfig.Predastore.TeardownSecretKey,
+		)
+	} else {
+		slog.Warn("awsgw: no account-teardown credentials in this node's config; the bucket reaper runs on the system key — re-render the config to scope it")
+	}
 	operatorAdminDeps := operatorDeps(iamService, config, operatoradmin.Deps{
 		Version:     version,
 		Commit:      commit,
@@ -749,7 +767,7 @@ func launchService(config *config.ClusterConfig) error {
 		NetworkTests:           operatoradmin.NewKVNetworkTests(js),
 		Quota:                  quotaSvc,
 		Branding:               branding,
-		BucketStore:            objStore,
+		BucketStore:            teardownStore,
 		SignupMaxAccounts:      signupMaxAccounts,
 		Region:                 nodeConfig.Region,
 		SQSWorkerPolling:       sqsRelay.WorkerPresent,

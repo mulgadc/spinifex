@@ -158,6 +158,14 @@ type ConfigSettings struct {
 	NorthstarInternalDomain string // AWS-parity private zone (default "compute.internal")
 	NorthstarConfigPath     string // path to northstar.toml, rendered into spinifex.toml
 
+	// Account-teardown credentials: the only cross-account grant predastore's
+	// config carries. The bucket reaper holds them and does no other work
+	// with them; the shared system key reaches the system account's own
+	// buckets and never a tenant's, so the power to delete across accounts
+	// lives in exactly one credential and one code path.
+	TeardownAccessKey string
+	TeardownSecretKey string
+
 	// PoolDNSServers are the host-detected upstream DNS servers northstar forwards
 	// recursive queries to, rendered into northstar.toml's [recursion] nameservers.
 	PoolDNSServers []string
@@ -1054,7 +1062,7 @@ func PredastoreTopology(nodes []formation.PredastoreNodeConfig) []PredastoreClus
 // system key write access to it, and adds the read-only entry the resolver
 // authenticates with. A zero value omits all three, yielding a config no
 // northstar service can use.
-func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.PredastoreNodeConfig, accessKey, secretKey, region, natsToken, configDir, dataDir, bindIP string, compactionIntervalSeconds int, northstar NorthstarCredentials) (string, error) {
+func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.PredastoreNodeConfig, accessKey, secretKey, teardownAccessKey, teardownSecretKey, region, natsToken, configDir, dataDir, bindIP string, compactionIntervalSeconds int, northstar NorthstarCredentials) (string, error) {
 	if len(nodes) < 2 {
 		return "", fmt.Errorf("multi-node predastore requires at least 2 nodes, got %d", len(nodes))
 	}
@@ -1064,6 +1072,8 @@ func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.Pre
 		ClusterNodes              []PredastoreClusterNode
 		AccessKey                 string
 		SecretKey                 string
+		TeardownAccessKey         string
+		TeardownSecretKey         string
 		Region                    string
 		NatsToken                 string
 		ConfigDir                 string
@@ -1076,7 +1086,9 @@ func GenerateMultiNodePredastoreConfig(templateStr string, nodes []formation.Pre
 		AdminPort                 int
 	}{
 		Nodes: nodes, ClusterNodes: PredastoreTopology(nodes),
-		AccessKey: accessKey, SecretKey: secretKey, Region: region,
+		AccessKey: accessKey, SecretKey: secretKey,
+		TeardownAccessKey: teardownAccessKey, TeardownSecretKey: teardownSecretKey,
+		Region:    region,
 		NatsToken: natsToken, ConfigDir: configDir,
 		PredastoreDataDir:         PredastoreDataDir(dataDir),
 		BindIP:                    bindIP,

@@ -198,6 +198,11 @@ region = "{{.Region}}"
 bucket = "predastore"
 accesskey = "{{.AccessKey}}"
 secretkey = "{{.SecretKey}}"
+# The account-teardown pair: the only cross-account grant the node's
+# predastore config carries, held by the bucket reaper and used for no other
+# work. Empty on a node whose config predates the pair.
+teardownaccesskey = "{{.TeardownAccessKey}}"
+teardownsecretkey = "{{.TeardownSecretKey}}"
 {{- if gt .PredastoreHostID 0}}
 host_id = {{.PredastoreHostID}}
 {{- end}}

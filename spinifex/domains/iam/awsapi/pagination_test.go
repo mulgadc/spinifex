@@ -99,7 +99,7 @@ func TestListUsers_ExactFitIsNotTruncated(t *testing.T) {
 	assert.Nil(t, out.Marker)
 }
 
-// The marker names the last user returned, so the next page neither repeats nor
+// The marker names the next user to return, so the next page neither repeats nor
 // skips a user when the list changes around the boundary between calls.
 func TestListUsers_MarkerSurvivesChangesBetweenPages(t *testing.T) {
 	svc := &listStub{users: []string{"a", "b", "c", "d"}}

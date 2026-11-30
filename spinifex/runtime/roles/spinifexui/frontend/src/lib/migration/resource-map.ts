@@ -164,6 +164,27 @@ export function buildResourceMap(
   }
 }
 
+// The resources in the order the map draws them: each VPC from the top, then
+// the regional column.
+export function mapOrder(model: ResourceMapModel): string[] {
+  return [
+    ...model.vpcs.flatMap((group) => [
+      group.vpc.AwsId,
+      ...group.gateways.map((g) => g.AwsId),
+      ...group.zones.flatMap((zone) =>
+        zone.subnets.flatMap((subnet) => [
+          subnet.subnet.AwsId,
+          ...subnet.members.flatMap((m) => [
+            m.resource.AwsId,
+            ...m.volumes.map((v) => v.resource.AwsId),
+          ]),
+        ]),
+      ),
+    ]),
+    ...model.regional.map((r) => r.AwsId),
+  ]
+}
+
 export interface ResourceLinkView {
   direction: "to" | "from"
   type: string

@@ -3,14 +3,15 @@ import { describe, expect, it } from "vitest"
 import {
   CUTOVER_ITEMS,
   currentFlow,
+  currentStep,
   type LocalFlow,
   STEPS,
   stepsDone,
   stepsReachable,
 } from "./flow"
-import type { Assessment, Connection, CopyTask } from "./types"
+import type { Assessment, Connection, MigrationRun } from "./types"
 
-const LOCAL: LocalFlow = { applied: false, verified: false, cutover: {} }
+const LOCAL: LocalFlow = { cutover: {} }
 
 function connection(id: string, status: Connection["Status"]): Connection {
   return {
@@ -39,6 +40,7 @@ function assessment(
     StatusMessage: "",
     Stage: "complete",
     DiscoveredCounts: {},
+    ResourcesChecked: 0,
     Bundles: [
       {
         BundleId: "bndl-1",
@@ -51,20 +53,38 @@ function assessment(
   }
 }
 
-function copy(assessmentId: string, status: CopyTask["Status"]): CopyTask {
+function run(assessmentId: string, status: MigrationRun["Status"]) {
+  const [bundle] = assessment(assessmentId, "conn-new", "ready").Bundles
+
+  if (!bundle) {
+    throw new Error("fixture has no bundle")
+  }
+
   return {
-    CopyTaskId: "copy-1",
-    ConnectionId: "conn-new",
+    MigrationId: "mig-1",
     AssessmentId: assessmentId,
-    ServiceRoleArn: "",
-    Pass: "initial",
+    ConnectionId: "conn-new",
     Status: status,
+    Phase: status === "succeeded" ? "complete" : "copy",
     Progress: 0,
     StatusMessage: "",
     CreatedAt: 0,
-    Volumes: [],
-    Buckets: [],
-  }
+    Copy: {
+      CopyTaskId: "copy-1",
+      ConnectionId: "conn-new",
+      AssessmentId: assessmentId,
+      ServiceRoleArn: "",
+      Pass: "initial",
+      Status: status,
+      Progress: 0,
+      StatusMessage: "",
+      CreatedAt: 0,
+      Volumes: [],
+      Buckets: [],
+    },
+    Bundle: bundle,
+    Applied: [],
+  } satisfies MigrationRun
 }
 
 describe("currentFlow", () => {
@@ -90,7 +110,7 @@ describe("stepsDone and stepsReachable", () => {
     )
   })
 
-  it("stops at assess while the verdict is blocked", () => {
+  it("stops at discover while the verdict is blocked", () => {
     const flow = currentFlow(
       [connection("conn-new", "active")],
       [assessment("asmt", "conn-new", "blocked")],
@@ -98,21 +118,34 @@ describe("stepsDone and stepsReachable", () => {
       LOCAL,
     )
 
-    expect(stepsReachable(stepsDone(flow)).generate).toBeFalsy()
+    expect(stepsReachable(stepsDone(flow)).migrate).toBeFalsy()
+    expect(currentStep(flow).id).toBe("discover")
   })
 
-  it("opens cut over after the copy, apply and verify", () => {
+  it("keeps the customer on migrate until the run succeeds", () => {
+    const flow = currentFlow(
+      [connection("conn-new", "active")],
+      [assessment("asmt", "conn-new", "ready")],
+      [run("asmt", "running")],
+      LOCAL,
+    )
+
+    expect(stepsReachable(stepsDone(flow)).result).toBeFalsy()
+    expect(currentStep(flow).id).toBe("migrate")
+  })
+
+  it("opens cut over after the migration run", () => {
     const flow = currentFlow(
       [connection("conn-new", "active")],
       [assessment("asmt", "conn-new", "ready-with-differences")],
-      [copy("asmt", "succeeded")],
-      { applied: true, verified: true, cutover: {} },
+      [run("asmt", "succeeded")],
+      LOCAL,
     )
 
     const done = stepsDone(flow)
 
-    expect(stepsReachable(done).cutover).toBeTruthy()
-    expect(done.cutover).toBeFalsy()
+    expect(stepsReachable(done).result).toBeTruthy()
+    expect(done.result).toBeFalsy()
 
     const all = stepsDone({
       ...flow,
@@ -122,6 +155,6 @@ describe("stepsDone and stepsReachable", () => {
       },
     })
 
-    expect(all.cutover).toBeTruthy()
+    expect(all.result).toBeTruthy()
   })
 })

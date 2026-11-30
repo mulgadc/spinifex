@@ -1,4 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query"
+import { useEffect } from "react"
+import { z } from "zod"
 
 import { getCredentials } from "@/lib/auth"
 import {
@@ -8,6 +10,7 @@ import {
 import { LOCAL_FLOW_KEY, resetLocalFlow } from "@/lib/migration/flow"
 import {
   createMockMigrationClient,
+  MOCK_STACK_CHANNEL,
   MOCK_STORAGE_KEY,
   type MockMigrationClient,
 } from "@/lib/migration/mock-client"
@@ -52,4 +55,29 @@ export function useResetMock(): () => Promise<void> {
     resetLocalFlow()
     await queryClient.invalidateQueries({ queryKey: migrationKeys.all })
   }
+}
+
+const stackSignal = z.object({ connectionId: z.string() })
+
+// The stand-in AWS page says on a channel that the stack exists; the mock
+// then plays the upload and verification that Spinifex does in the real flow.
+export function useMockStackSignal(): void {
+  const queryClient = useQueryClient()
+
+  useEffect(() => {
+    const channel = new BroadcastChannel(MOCK_STACK_CHANNEL)
+
+    channel.addEventListener("message", (event: MessageEvent<unknown>) => {
+      const signal = stackSignal.safeParse(event.data)
+
+      if (signal.success) {
+        forSession().mock.stackCreated(signal.data.connectionId)
+        void queryClient.invalidateQueries({ queryKey: migrationKeys.all })
+      }
+    })
+
+    return () => {
+      channel.close()
+    }
+  }, [queryClient])
 }

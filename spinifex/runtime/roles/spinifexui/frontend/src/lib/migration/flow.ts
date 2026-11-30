@@ -1,45 +1,35 @@
 import { useSyncExternalStore } from "react"
 import { z } from "zod"
 
-import type { Assessment, Bundle, Connection, CopyTask } from "./types"
+import type { Assessment, Connection, MigrationRun } from "./types"
 
 export const STEPS = [
   { id: "connect", label: "Connect", path: "/migrate/connect" },
-  { id: "assess", label: "Assess", path: "/migrate/assessment" },
-  { id: "generate", label: "Generate", path: "/migrate/generate" },
-  { id: "copy", label: "Copy data", path: "/migrate/copy" },
-  { id: "apply", label: "Apply", path: "/migrate/apply" },
-  { id: "verify", label: "Verify", path: "/migrate/verify" },
-  { id: "cutover", label: "Cut over", path: "/migrate/cutover" },
+  { id: "discover", label: "Discover", path: "/migrate/discover" },
+  { id: "migrate", label: "Migrate", path: "/migrate/run" },
+  { id: "result", label: "Cut over", path: "/migrate/result" },
 ] as const
 
 export type StepId = (typeof STEPS)[number]["id"]
 
-export type MigratePath = "/migrate" | (typeof STEPS)[number]["path"]
+export type MigratePath =
+  | "/migrate"
+  | "/migrate/aws-stack"
+  | (typeof STEPS)[number]["path"]
 
-export const CUTOVER_ITEMS = [
-  "stop-writes",
-  "final-sync",
-  "check-again",
-  "switch-dns",
-  "retire-aws",
-] as const
+export const CUTOVER_ITEMS = ["final-sync", "switch-dns", "retire-aws"] as const
 
 export type CutoverItem = (typeof CUTOVER_ITEMS)[number]
 
-// Steps the customer confirms in the console, with no API action behind them.
+// Cutover steps the customer confirms in the console, with no API action.
 export interface LocalFlow {
-  applied: boolean
-  verified: boolean
   cutover: Partial<Record<CutoverItem, boolean>>
 }
 
 export interface MigrationFlow {
   connection?: Connection
   assessment?: Assessment
-  bundle?: Bundle
-  copy?: CopyTask
-  finalCopy?: CopyTask
+  migration?: MigrationRun
   local: LocalFlow
 }
 
@@ -48,7 +38,7 @@ export interface MigrationFlow {
 export function currentFlow(
   connections: Connection[],
   assessments: Assessment[],
-  copyTasks: CopyTask[],
+  migrations: MigrationRun[],
   local: LocalFlow,
 ): MigrationFlow {
   const [connection] = connections
@@ -57,33 +47,25 @@ export function currentFlow(
     (a) => a.ConnectionId === connection?.ConnectionId,
   )
 
-  const forAssessment = copyTasks.filter(
-    (t) => t.AssessmentId === assessment?.AssessmentId,
-  )
-
   return {
     connection,
     assessment,
-    bundle: assessment?.Bundles.at(-1),
-    copy: forAssessment.find((t) => t.Pass === "initial"),
-    finalCopy: forAssessment.find((t) => t.Pass === "final"),
+    migration: migrations.find(
+      (m) => m.AssessmentId === assessment?.AssessmentId,
+    ),
     local,
   }
 }
 
 export function stepsDone(flow: MigrationFlow): Record<StepId, boolean> {
-  const { assessment, local } = flow
-  const copied = flow.copy?.Status === "succeeded"
+  const { assessment } = flow
 
   return {
     connect: flow.connection?.Status === "active",
-    assess:
+    discover:
       assessment?.Status === "succeeded" && assessment.Verdict !== "blocked",
-    generate: flow.bundle?.Status === "succeeded",
-    copy: copied,
-    apply: copied && local.applied,
-    verify: copied && local.applied && local.verified,
-    cutover: CUTOVER_ITEMS.every((item) => local.cutover[item] === true),
+    migrate: flow.migration?.Status === "succeeded",
+    result: CUTOVER_ITEMS.every((item) => flow.local.cutover[item] === true),
   }
 }
 
@@ -99,23 +81,25 @@ export function stepsReachable(
 
   return {
     connect: open("connect"),
-    assess: open("assess"),
-    generate: open("generate"),
-    copy: open("copy"),
-    apply: open("apply"),
-    verify: open("verify"),
-    cutover: open("cutover"),
+    discover: open("discover"),
+    migrate: open("migrate"),
+    result: open("result"),
   }
 }
 
+// The first step that is not done, where /migrate sends the customer.
+export function currentStep(flow: MigrationFlow): (typeof STEPS)[number] {
+  const done = stepsDone(flow)
+
+  return STEPS.find((step) => !done[step.id]) ?? STEPS[3]
+}
+
 export const LOCAL_FLOW_KEY = "spinifex-migration-flow"
-const EMPTY: LocalFlow = { applied: false, verified: false, cutover: {} }
+const EMPTY: LocalFlow = { cutover: {} }
 const listeners = new Set<() => void>()
 let cached: { raw: string | null; value: LocalFlow } | undefined
 
 const localSchema = z.object({
-  applied: z.boolean(),
-  verified: z.boolean(),
   cutover: z.partialRecord(z.enum(CUTOVER_ITEMS), z.boolean()),
 })
 

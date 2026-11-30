@@ -2,35 +2,50 @@ import type { ReactNode } from "react"
 
 import { PanelSpinner } from "@/components/detail-panel"
 import { ErrorBanner } from "@/components/error-banner"
-import { PageHeading } from "@/components/page-heading"
+import { Button } from "@/components/ui/button"
 import type { MigrationFlow, StepId } from "@/lib/migration/flow"
 
-import { MockBanner } from "./mock-banner"
+import { useResetMock } from "./client"
+import { useMigrateNavigate } from "./links"
+import { MockBadge } from "./mock-banner"
 import { StepList } from "./step-list"
 import { useMigrationFlow } from "./use-flow"
 
-// The frame of every migration page: heading, mock notice and step list, then
-// the page body once the current migration has loaded.
+// The frame of every migration step: title, steps and the mock marker, then
+// the step once the current migration has loaded.
 export function MigratePage({
-  title,
-  subtitle,
   step,
-  actions,
   children,
 }: {
-  title: string
-  subtitle?: string
-  step?: StepId
-  actions?: ReactNode
+  step: StepId
   children: (flow: MigrationFlow) => ReactNode
 }) {
   const { flow, isPending, error } = useMigrationFlow()
+  const reset = useResetMock()
+  const navigate = useMigrateNavigate()
 
   return (
     <>
-      <PageHeading actions={actions} subtitle={subtitle} title={title} />
-      <MockBanner />
-      <StepList current={step} flow={flow} />
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <div className="flex items-center gap-3">
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Migrate from AWS
+          </h1>
+          <MockBadge />
+          <Button
+            data-testid="reset-mock"
+            onClick={async () => {
+              await reset()
+              navigate("/migrate/connect")
+            }}
+            size="xs"
+            variant="ghost"
+          >
+            Start over
+          </Button>
+        </div>
+        <StepList current={step} flow={flow} />
+      </div>
       {error && (
         <ErrorBanner error={error} msg="Could not read the migration" />
       )}

@@ -14,6 +14,7 @@ import type {
   CopyTask,
   CreateCopyTaskInput,
   GenerateBundleInput,
+  MigrationRun,
   ResourceLink,
 } from "./types"
 
@@ -40,6 +41,7 @@ export const migrationKeys = {
   results: (id: string, stage: string) =>
     ["migration", "assessments", id, "results", stage] as const,
   copyTasks: ["migration", "copy-tasks"] as const,
+  migrations: ["migration", "runs"] as const,
   checks: (id: string) => ["migration", "checks", id] as const,
 }
 
@@ -69,6 +71,9 @@ export function connectionsQueryOptions(client: MigrationClient) {
 
       return newestFirst(connections)
     },
+    // A pending connection turns active once its stack has sent its ARNs.
+    refetchInterval: (query) =>
+      query.state.data?.[0]?.Status === "pending" ? POLL_MS : false,
   })
 }
 
@@ -117,6 +122,46 @@ export function copyTasksQueryOptions(client: MigrationClient) {
     },
     refetchInterval: (query) =>
       query.state.data?.some((t) => running(t.Status)) ? POLL_MS : false,
+  })
+}
+
+export function migrationsQueryOptions(client: MigrationClient) {
+  return queryOptions({
+    queryKey: migrationKeys.migrations,
+    queryFn: async () => {
+      const runs: MigrationRun[] = []
+      let nextToken: string | undefined
+
+      do {
+        // oxlint-disable-next-line no-await-in-loop
+        const page = await client.DescribeMigrations({ NextToken: nextToken })
+
+        runs.push(...page.Migrations)
+        nextToken = page.NextToken
+      } while (nextToken)
+
+      return newestFirst(runs)
+    },
+    refetchInterval: (query) =>
+      query.state.data?.some((m) => running(m.Status)) ? POLL_MS : false,
+  })
+}
+
+export function useMigrations() {
+  return useQuery(migrationsQueryOptions(useMigrationClient()))
+}
+
+export function useStartMigration() {
+  const client = useMigrationClient()
+  const invalidate = useInvalidate()
+
+  return useMutation({
+    mutationFn: async (assessmentId: string) =>
+      await client.StartMigration({
+        AssessmentId: assessmentId,
+        ClientToken: crypto.randomUUID(),
+      }),
+    onSuccess: invalidate,
   })
 }
 

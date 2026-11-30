@@ -11,6 +11,9 @@ import type {
   CopyPass,
   CopyTask,
   JobStatus,
+  MigrationPhase,
+  MigrationRun,
+  PlannedResource,
   ResourceStatus,
   SpikeFixture,
   Verdict,
@@ -20,12 +23,20 @@ import type {
 
 export const CONNECTION_CODE_PREFIX = "spxmig1."
 
+// The stand-in AWS page tells the console tab on this channel that the
+// customer created the stack.
+export const MOCK_STACK_CHANNEL = "spinifex-migration-mock-stack"
+
 // Job lengths, shortened from the spike so one walkthrough takes about a minute.
+export const STACK_CREATE_MS = 6000
+export const VERIFY_MS = 2000
 export const DISCOVERY_MS = 8000
-export const CHECK_MS = 4000
+export const CHECK_MS = 5000
 export const BUNDLE_MS = 3000
-const COPY_SCALE = 0.25
-const S3_COPY_MS = 10_000
+export const PLAN_MS = 2500
+export const APPLY_MS = 12_000
+const COPY_SCALE = 0.12
+const S3_COPY_MS = 9000
 const FINAL_PASS_SCALE = 0.1
 
 // The share of blocks that changed on AWS between the two passes.
@@ -69,10 +80,22 @@ interface StoredCopyTask {
   CancelledAt?: number
 }
 
+interface StoredMigration {
+  MigrationId: string
+  AssessmentId: string
+  ConnectionId: string
+  CreatedAt: number
+  BundleId: string
+  CopyTaskId: string
+}
+
 interface MockState {
   connections: Connection[]
+  // When the customer created the stack, by connection ID.
+  stacks: Record<string, number>
   assessments: StoredAssessment[]
   copyTasks: StoredCopyTask[]
+  migrations: StoredMigration[]
   tokens: Record<string, string>
 }
 
@@ -84,10 +107,21 @@ export interface MockOptions {
   fixture?: SpikeFixture
 }
 
-export type MockMigrationClient = MigrationClient & { reset: () => void }
+export type MockMigrationClient = MigrationClient & {
+  reset: () => void
+  // Stands in for the stack's upload of its ARNs, which AWS does in the real flow.
+  stackCreated: (connectionId: string) => void
+}
 
 function emptyState(): MockState {
-  return { connections: [], assessments: [], copyTasks: [], tokens: {} }
+  return {
+    connections: [],
+    stacks: {},
+    assessments: [],
+    copyTasks: [],
+    migrations: [],
+    tokens: {},
+  }
 }
 
 function isMockState(value: unknown): value is MockState {
@@ -97,6 +131,8 @@ function isMockState(value: unknown): value is MockState {
     "connections" in value &&
     "assessments" in value &&
     "copyTasks" in value &&
+    "stacks" in value &&
+    "migrations" in value &&
     "tokens" in value
   )
 }
@@ -319,6 +355,89 @@ function bundleSample(fixture: SpikeFixture): string {
   ].join("\n")
 }
 
+// The apply order: what a resource needs is created before it.
+const APPLY_ORDER = [
+  "vpc",
+  "internet_gateway",
+  "subnet",
+  "route_table",
+  "eip",
+  "nat_gateway",
+  "security_group",
+  "security_group_rule",
+  "iam_policy",
+  "iam_role",
+  "instance_profile",
+  "key_pair",
+  "instance",
+  "ebs_volume",
+  "target_group",
+  "load_balancer",
+  "listener",
+  "s3_bucket",
+]
+
+const APPLIED_STATE = new Map([
+  ["vpc", "available"],
+  ["subnet", "available"],
+  ["nat_gateway", "available"],
+  ["instance", "running"],
+  ["load_balancer", "active"],
+  ["ebs_volume", "attached"],
+  ["s3_bucket", "imported"],
+])
+
+function rank(kind: string): number {
+  const index = APPLY_ORDER.indexOf(kind)
+
+  return index === -1 ? APPLY_ORDER.length : index
+}
+
+function slug(name: string): string {
+  return name.replaceAll(/[^a-zA-Z0-9]+/gu, "_").replaceAll(/^_+|_+$/gu, "")
+}
+
+// The generated project: every resource except the source image and the root
+// volumes, which become the copied images. Copied data is imported.
+export function plannedResources(fixture: SpikeFixture): PlannedResource[] {
+  const roots = new Set(
+    fixture.Volumes.filter((v) => v.Root).map((v) => v.SourceVolumeId),
+  )
+
+  const copied = new Map(fixture.Volumes.map((v) => [v.SourceVolumeId, v]))
+
+  return fixture.Resources.filter(
+    (r) => r.Kind !== "ami" && !roots.has(r.AwsId),
+  )
+    .toSorted((a, b) => rank(a.Kind) - rank(b.Kind))
+    .map((r) => {
+      const imported = r.Kind === "ebs_volume" || r.Kind === "s3_bucket"
+
+      const address =
+        copied.get(r.AwsId)?.TargetAddress ??
+        (r.Kind === "s3_bucket"
+          ? fixture.Bucket.TargetAddress
+          : `${r.TerraformType}.${slug(r.Name ?? r.AwsId)}`)
+
+      return {
+        Address: address,
+        Kind: r.Kind,
+        Name: r.Name ?? r.AwsId,
+        Action: imported ? "import" : "create",
+        State: APPLIED_STATE.get(r.Kind) ?? "created",
+      }
+    })
+}
+
+function copyDurationMs(fixture: SpikeFixture): number {
+  return Math.max(
+    S3_COPY_MS,
+    ...fixture.Volumes.map((v) => v.Seconds * 1000 * COPY_SCALE),
+  )
+}
+
+const MOCK_ENDPOINT = "spinny-shop-7c41e2d09b.elb.spx3.net"
+
 function copyResultsJson(task: CopyTask): string {
   return JSON.stringify(
     {
@@ -409,6 +528,9 @@ export function createMockMigrationClient(
           kind,
           Math.round(total * discovered),
         ]),
+      ),
+      ResourcesChecked: Math.round(
+        fixture.Resources.length * fraction(elapsed - DISCOVERY_MS, CHECK_MS),
       ),
       Bundles: stored.Bundles.map((bundle) => bundleView(bundle)),
     }
@@ -568,11 +690,116 @@ export function createMockMigrationClient(
     )
   }
 
+  // Once the stack exists, Spinifex reads the ARNs it uploaded and verifies
+  // them, as VerifyConnection does for a pasted code.
+  function settle(connection: Connection): Connection {
+    if (connection.Status !== "pending") {
+      delete connection.SetupStage
+
+      return connection
+    }
+
+    const created = state.stacks[connection.ConnectionId]
+
+    if (created === undefined) {
+      connection.SetupStage = "waiting-for-stack"
+
+      return connection
+    }
+
+    const elapsed = now() - created
+
+    if (elapsed < STACK_CREATE_MS) {
+      connection.SetupStage = "stack-creating"
+    } else if (elapsed < STACK_CREATE_MS + VERIFY_MS) {
+      connection.SetupStage = "verifying"
+    } else {
+      const body = decodeCode(sampleConnectionCode(connection.ConnectionId))
+
+      connection.Status = "active"
+      connection.AwsAccountId = arnAccount(body.DiscoveryRoleArn)
+      connection.Region = body.Region
+      connection.DiscoveryRoleArn = body.DiscoveryRoleArn
+      connection.DataRoleArn = body.DataRoleArn
+      delete connection.SetupStage
+      save()
+    }
+
+    return connection
+  }
+
   function findConnection(action: string, id: string): Connection {
-    return (
+    return settle(
       state.connections.find((c) => c.ConnectionId === id) ??
-      notFound(action, id)
+        notFound(action, id),
     )
+  }
+
+  function migrationView(stored: StoredMigration): MigrationRun {
+    const assessment = findAssessment("DescribeMigrations", stored.AssessmentId)
+
+    const bundle =
+      assessment.Bundles.find((b) => b.BundleId === stored.BundleId) ??
+      notFound("DescribeMigrations", stored.BundleId)
+
+    const task =
+      state.copyTasks.find((t) => t.CopyTaskId === stored.CopyTaskId) ??
+      notFound("DescribeMigrations", stored.CopyTaskId)
+
+    const planned = plannedResources(fixture)
+    const copyMs = copyDurationMs(fixture)
+    const elapsed = now() - stored.CreatedAt
+    const applied = fraction(elapsed - copyMs - PLAN_MS, APPLY_MS)
+    let phase: MigrationPhase = "complete"
+
+    if (elapsed < copyMs) {
+      phase = "copy"
+    } else if (elapsed < copyMs + PLAN_MS) {
+      phase = "plan"
+    } else if (applied < 1) {
+      phase = "apply"
+    }
+
+    const progress =
+      fraction(elapsed, copyMs) * 0.6 +
+      fraction(elapsed - copyMs, PLAN_MS) * 0.05 +
+      applied * 0.35
+
+    const run: MigrationRun = {
+      MigrationId: stored.MigrationId,
+      AssessmentId: stored.AssessmentId,
+      ConnectionId: stored.ConnectionId,
+      Status: phase === "complete" ? "succeeded" : "running",
+      Phase: phase,
+      Progress: Math.round(progress * 100),
+      StatusMessage: {
+        copy: "Copying data from AWS",
+        plan: "Planning the generated project",
+        apply: "Creating resources on Spinifex",
+        complete: "Migration complete",
+      }[phase],
+      CreatedAt: stored.CreatedAt,
+      Copy: copyTaskView(task),
+      Bundle: bundleView(bundle),
+      Applied: planned.slice(0, Math.round(planned.length * applied)),
+    }
+
+    if (phase !== "copy") {
+      const imports = planned.filter((r) => r.Action === "import").length
+
+      run.Plan = {
+        Add: planned.length - imports,
+        Import: imports,
+        Change: 0,
+        Destroy: 0,
+      }
+    }
+
+    if (phase === "complete") {
+      run.Endpoint = MOCK_ENDPOINT
+    }
+
+    return run
   }
 
   const client: MockMigrationClient = {
@@ -592,7 +819,8 @@ export function createMockMigrationClient(
         CreatedAt: now(),
         TemplateUrl:
           "https://<template-bucket>.s3.amazonaws.com/spinifex-migration/connect-v1.yaml",
-        QuickCreateUrl: `https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=<template-url>&stackName=spinifex-migration-${id}`,
+        // The mock opens its own stand-in for the AWS quick-create page.
+        QuickCreateUrl: `/migrate/aws-stack?connection=${id}`,
         CertificateSubject: `CN=spx-${id}, OU=<spinifex-account>, O=spinifex-migration-<cluster-id>`,
       }
 
@@ -674,7 +902,7 @@ export function createMockMigrationClient(
       )
 
       return await Promise.resolve({
-        Connections: connections.map((c) => ({ ...c })),
+        Connections: connections.map((c) => ({ ...settle(c) })),
       })
     },
 
@@ -940,6 +1168,89 @@ export function createMockMigrationClient(
       ]
 
       return await Promise.resolve({ Checks: checks })
+    },
+
+    async StartMigration({ AssessmentId, ClientToken }) {
+      const existing = byToken(ClientToken)
+
+      if (existing) {
+        return { MigrationId: existing }
+      }
+
+      const assessment = findAssessment("StartMigration", AssessmentId)
+      const view = assessmentView(assessment)
+
+      if (view.Status !== "succeeded" || !isVerdictReady(view.Verdict)) {
+        refuse(
+          "StartMigration",
+          "AssessmentNotReady",
+          `assessment ${AssessmentId} is not ready to migrate`,
+        )
+      }
+
+      const connection = findConnection("StartMigration", view.ConnectionId)
+
+      if (connection.DataRoleArn === undefined) {
+        refuse(
+          "StartMigration",
+          "DataRoleMissing",
+          "the connection has no data-copy role; update the stack",
+        )
+      }
+
+      const created = now()
+      const bundleId = newId("bndl")
+      const copyTaskId = newId("copy")
+      const id = newId("mig")
+
+      assessment.Bundles.push({
+        BundleId: bundleId,
+        TargetBucketS3Uri: "s3://spinny-shop-migration/",
+        CreatedAt: created,
+        Token: ClientToken,
+      })
+      state.copyTasks.push({
+        CopyTaskId: copyTaskId,
+        ConnectionId: connection.ConnectionId,
+        AssessmentId,
+        ServiceRoleArn:
+          "arn:aws:iam::000000000000:role/spinifex-migration-copy",
+        Pass: "initial",
+        CreatedAt: created,
+      })
+      state.migrations.push({
+        MigrationId: id,
+        AssessmentId,
+        ConnectionId: connection.ConnectionId,
+        CreatedAt: created,
+        BundleId: bundleId,
+        CopyTaskId: copyTaskId,
+      })
+      remember(ClientToken, id)
+      save()
+
+      return await Promise.resolve({ MigrationId: id })
+    },
+
+    async DescribeMigrations({ MigrationIds }) {
+      const runs = state.migrations.filter(
+        (m) => !MigrationIds || MigrationIds.includes(m.MigrationId),
+      )
+
+      return await Promise.resolve({
+        Migrations: runs.map((m) => migrationView(m)),
+      })
+    },
+
+    stackCreated(connectionId) {
+      const known = state.connections.some(
+        (c) => c.ConnectionId === connectionId,
+      )
+
+      if (known && state.stacks[connectionId] === undefined) {
+        state.stacks[connectionId] = now()
+        save()
+      }
     },
 
     reset() {

@@ -4,39 +4,62 @@ import {
   Outlet,
   Route,
 } from "@tanstack/react-router"
-import type { ReactNode } from "react"
+import { type ReactNode, useEffect } from "react"
 
+import { currentStep } from "@/lib/migration/flow"
 import { MigrationClientContext } from "@/lib/migration/queries"
 
-import { useMigrationSessionClient } from "./-components/client"
-import { ApplyPage } from "./apply-page"
-import { AssessmentPage } from "./assessment-page"
+import {
+  useMigrationSessionClient,
+  useMockStackSignal,
+} from "./-components/client"
+import { useMigrateNavigate } from "./-components/links"
+import { useMigrationFlow } from "./-components/use-flow"
+import { AwsStackPage } from "./aws-stack-page"
 import { ConnectPage } from "./connect-page"
-import { CopyPage } from "./copy-page"
-import { CutoverPage } from "./cutover-page"
-import { GeneratePage } from "./generate-page"
-import { OverviewPage } from "./overview-page"
-import { VerifyPage } from "./verify-page"
+import { DiscoverPage } from "./discover-page"
+import { ResultPage } from "./result-page"
+import { RunPage } from "./run-page"
+
+function StackSignal() {
+  useMockStackSignal()
+
+  return null
+}
+
+// /migrate opens the first step that is not done.
+function ResumePage() {
+  const { flow, isPending } = useMigrationFlow()
+  const navigate = useMigrateNavigate()
+  const target = isPending ? undefined : currentStep(flow).path
+
+  useEffect(() => {
+    if (target) {
+      navigate(target)
+    }
+  }, [navigate, target])
+
+  return null
+}
 
 function MigrateArea() {
   const migrationClient = useMigrationSessionClient()
 
   return (
     <MigrationClientContext value={migrationClient}>
+      <StackSignal />
       <Outlet />
     </MigrationClientContext>
   )
 }
 
 const PAGES: { path: string; title: string; component: () => ReactNode }[] = [
-  { path: "/", title: "Migrate from AWS", component: OverviewPage },
+  { path: "/", title: "Migrate from AWS", component: ResumePage },
   { path: "connect", title: "Connect", component: ConnectPage },
-  { path: "assessment", title: "Assess", component: AssessmentPage },
-  { path: "generate", title: "Generate", component: GeneratePage },
-  { path: "copy", title: "Copy data", component: CopyPage },
-  { path: "apply", title: "Apply", component: ApplyPage },
-  { path: "verify", title: "Verify", component: VerifyPage },
-  { path: "cutover", title: "Cut over", component: CutoverPage },
+  { path: "aws-stack", title: "Quick create stack", component: AwsStackPage },
+  { path: "discover", title: "Discover", component: DiscoverPage },
+  { path: "run", title: "Migrate", component: RunPage },
+  { path: "result", title: "Cut over", component: ResultPage },
 ]
 
 export function migrationRoute(auth: AnyRoute): AnyRoute {

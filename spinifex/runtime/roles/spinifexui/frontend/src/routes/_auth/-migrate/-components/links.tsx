@@ -1,5 +1,5 @@
 import { Link, type LinkProps, useNavigate } from "@tanstack/react-router"
-import type { ReactNode } from "react"
+import { type ReactNode, useCallback } from "react"
 
 import type { MigratePath } from "@/lib/migration/flow"
 
@@ -29,7 +29,10 @@ export function MigrateLink({
 export function useMigrateNavigate(): (to: MigratePath) => void {
   const navigate = useNavigate()
 
-  return (to) => {
-    void navigate({ to: routeTo(to) })
-  }
+  return useCallback(
+    (to) => {
+      void navigate({ to: routeTo(to) })
+    },
+    [navigate],
+  )
 }

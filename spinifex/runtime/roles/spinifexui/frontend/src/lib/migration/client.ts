@@ -10,10 +10,13 @@ import type {
   DescribeConnectionsOutput,
   DescribeCopyTasksInput,
   DescribeCopyTasksOutput,
+  DescribeMigrationsInput,
+  DescribeMigrationsOutput,
   GenerateBundleInput,
   GetAssessmentResultsInput,
   GetAssessmentResultsOutput,
   StartAssessmentInput,
+  StartMigrationInput,
   WorkloadCheck,
 } from "./types"
 
@@ -57,6 +60,16 @@ export interface CopyTaskActions {
   }>
 }
 
+// Proposal: the one-button run of copy then apply.
+export interface MigrationRunActions {
+  StartMigration: (
+    input: StartMigrationInput,
+  ) => Promise<{ MigrationId: string }>
+  DescribeMigrations: (
+    input: DescribeMigrationsInput,
+  ) => Promise<DescribeMigrationsOutput>
+}
+
 // Not migration actions: a bundle object is an S3 GetObject on the customer's
 // bucket, and the checks compose existing EC2, ELBv2 and S3 reads.
 export interface WorkloadReads {
@@ -69,6 +82,7 @@ export interface WorkloadReads {
 export type MigrationClient = ConnectionActions &
   AssessmentActions &
   CopyTaskActions &
+  MigrationRunActions &
   WorkloadReads
 
 // A group moves to the backend whole, so a record and the reads that follow
@@ -77,6 +91,7 @@ export interface RealGroups {
   connection?: ConnectionActions
   assessment?: AssessmentActions
   copyTask?: CopyTaskActions
+  migration?: MigrationRunActions
   workload?: WorkloadReads
 }
 
@@ -89,6 +104,7 @@ export function createMigrationClient(
     ...real.connection,
     ...real.assessment,
     ...real.copyTask,
+    ...real.migration,
     ...real.workload,
   }
 }

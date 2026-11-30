@@ -15,8 +15,8 @@ function Marker({ index, done }: { index: number; done: boolean }) {
   return (
     <span
       className={cn(
-        "flex size-5 items-center justify-center rounded-md border text-xs",
-        done && "border-success-border text-success",
+        "flex size-5 items-center justify-center rounded-full border text-xs",
+        done && "border-success-border bg-success-subtle text-success",
       )}
     >
       {done ? <Check aria-hidden className="size-3" /> : index + 1}
@@ -24,20 +24,20 @@ function Marker({ index, done }: { index: number; done: boolean }) {
   )
 }
 
-// The seven steps of a migration. A step not reached yet shows, but is not a
+// The four steps of a migration. A step not reached yet shows, but is not a
 // link, so the customer cannot skip ahead of the data it needs.
 export function StepList({
   flow,
   current,
 }: {
   flow: MigrationFlow
-  current?: StepId
+  current: StepId
 }) {
   const done = stepsDone(flow)
   const reachable = stepsReachable(done)
 
   return (
-    <nav aria-label="Migration steps" className="mb-6">
+    <nav aria-label="Migration steps">
       <ol className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
         {STEPS.map((step, index) => {
           const label = (

@@ -21,6 +21,9 @@ export interface Connection {
   QuickCreateUrl: string
   TemplateUrl: string
   CertificateSubject: string
+  // Proposal: the stack sends its ARNs to a one-time upload URL, and Spinifex
+  // polls for them; this says how far that has gone.
+  SetupStage?: "waiting-for-stack" | "stack-creating" | "verifying"
   // Bound by the first successful verification, from the connection code.
   AwsAccountId?: string
   Region?: string
@@ -107,6 +110,8 @@ export interface Assessment {
   // Proposal: which stage of the job runs, and what discovery has found.
   Stage: AssessmentStage
   DiscoveredCounts: Record<string, number>
+  // Proposal: how many resources the compatibility check has marked so far.
+  ResourcesChecked: number
   Verdict?: Verdict
   VerdictBanner?: string
   ResourceCounts?: Record<ResourceStatus, number>
@@ -281,4 +286,49 @@ export interface SpikeFixture {
     BytesTotal: number
     Seconds: number
   }
+}
+
+// Proposal: one run that copies the data, then applies the generated project
+// on this cluster. The backend design has the customer apply it.
+export type MigrationPhase = "copy" | "plan" | "apply" | "complete"
+
+export interface PlannedResource {
+  Address: string
+  Kind: string
+  Name: string
+  Action: "create" | "import"
+  // The state the console shows once the resource exists, such as "running".
+  State: string
+}
+
+export interface MigrationRun {
+  MigrationId: string
+  AssessmentId: string
+  ConnectionId: string
+  Status: JobStatus
+  Phase: MigrationPhase
+  Progress: number
+  StatusMessage: string
+  CreatedAt: number
+  Copy: CopyTask
+  Bundle: Bundle
+  Plan?: { Add: number; Import: number; Change: number; Destroy: number }
+  // The resources of the plan that exist so far, in apply order.
+  Applied: PlannedResource[]
+  Endpoint?: string
+}
+
+export interface StartMigrationInput {
+  AssessmentId: string
+  ClientToken: string
+}
+
+export interface DescribeMigrationsInput {
+  MigrationIds?: string[]
+  NextToken?: string
+}
+
+export interface DescribeMigrationsOutput {
+  Migrations: MigrationRun[]
+  NextToken?: string
 }

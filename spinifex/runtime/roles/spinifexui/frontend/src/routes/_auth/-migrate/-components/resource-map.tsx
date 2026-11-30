@@ -75,10 +75,19 @@ function detail(resource: AssessedResource): string {
 
 interface MapProps {
   model: ResourceMapModel
-  // Badges show only once the compatibility check has finished.
-  checked: boolean
+  // The map draws node by node, and each node gets its badge once the
+  // compatibility check has reached it.
+  isShown: (id: string) => boolean
+  isChecked: (id: string) => boolean
   selected?: string
   onSelect: (id: string) => void
+}
+
+function reveal(shown: boolean): string {
+  return cn(
+    "transition-opacity duration-300",
+    shown ? "opacity-100" : "pointer-events-none opacity-0",
+  )
 }
 
 function Node({
@@ -93,7 +102,8 @@ function Node({
   className?: string
 }) {
   const kind = { icon: ICONS.get(resource.Kind) ?? Box }
-  const differs = props.checked && resource.Status !== "supported"
+  const checked = props.isChecked(resource.AwsId)
+  const differs = checked && resource.Status !== "supported"
 
   return (
     <button
@@ -107,6 +117,7 @@ function Node({
           resource.Status === "not-supported" &&
           "border-danger-border bg-danger-subtle",
         props.selected === resource.AwsId && "ring-2 ring-ring/40",
+        reveal(props.isShown(resource.AwsId)),
         className,
       )}
       data-map-node={resource.AwsId}
@@ -125,7 +136,7 @@ function Node({
             {displayName(resource)}
           </span>
         </span>
-        {props.checked && <ResourceStatusBadge status={resource.Status} />}
+        {checked && <ResourceStatusBadge status={resource.Status} />}
       </span>
       <span className="text-xs text-muted-foreground">{detail(resource)}</span>
       {children}
@@ -206,7 +217,10 @@ export function ResourceMap(props: MapProps) {
                       key={subnet.subnet.AwsId}
                     >
                       <button
-                        className="flex flex-wrap items-center justify-between gap-2 text-left text-xs"
+                        className={cn(
+                          "flex flex-wrap items-center justify-between gap-2 text-left text-xs",
+                          reveal(props.isShown(subnet.subnet.AwsId)),
+                        )}
                         data-map-node={subnet.subnet.AwsId}
                         onClick={() => {
                           props.onSelect(subnet.subnet.AwsId)
@@ -219,7 +233,7 @@ export function ResourceMap(props: MapProps) {
                             {subnet.subnet.Attributes.cidr_block}
                           </span>
                         </span>
-                        {props.checked && (
+                        {props.isChecked(subnet.subnet.AwsId) && (
                           <ResourceStatusBadge status={subnet.subnet.Status} />
                         )}
                       </button>

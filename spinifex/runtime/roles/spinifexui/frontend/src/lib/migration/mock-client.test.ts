@@ -8,7 +8,10 @@ import {
   createMockMigrationClient,
   DISCOVERY_MS,
   type MockMigrationClient,
+  plannedResources,
   sampleConnectionCode,
+  STACK_CREATE_MS,
+  VERIFY_MS,
 } from "./mock-client"
 import { SPIKE_FIXTURE } from "./spike-fixture"
 
@@ -484,6 +487,105 @@ describe("createMockMigrationClient", () => {
       const fresh = createMockMigrationClient({ now: () => clock, storage })
 
       await expect(connectionsOf(fresh)).resolves.toHaveLength(0)
+    })
+  })
+
+  describe("automatic connect", () => {
+    it("binds the account only after the stack exists and is verified", async () => {
+      const { Connection } = await client.CreateConnection({
+        Name: "spinny-shop",
+        ClientToken: "auto",
+      })
+
+      const id = Connection.ConnectionId
+
+      tick(STACK_CREATE_MS * 10)
+      await expect(connectionsOf(client)).resolves.toMatchObject([
+        { Status: "pending", SetupStage: "waiting-for-stack" },
+      ])
+
+      client.stackCreated(id)
+      tick(STACK_CREATE_MS)
+      await expect(connectionsOf(client)).resolves.toMatchObject([
+        { Status: "pending", SetupStage: "verifying" },
+      ])
+
+      tick(VERIFY_MS)
+      await expect(connectionsOf(client)).resolves.toMatchObject([
+        {
+          Status: "active",
+          AwsAccountId: SPIKE_FIXTURE.Source.AwsAccountId,
+        },
+      ])
+    })
+
+    it("ignores a stack signal for an unknown connection", async () => {
+      client.stackCreated("conn-unknown")
+
+      await expect(connectionsOf(client)).resolves.toHaveLength(0)
+    })
+  })
+
+  describe("StartMigration", () => {
+    it("refuses an assessment that has not finished", async () => {
+      const connectionId = await connected()
+
+      const { AssessmentId } = await client.StartAssessment({
+        ConnectionId: connectionId,
+        Regions: ["ap-southeast-2"],
+        ClientToken: "early",
+      })
+
+      await expect(
+        client.StartMigration({ AssessmentId, ClientToken: "m" }),
+      ).rejects.toThrow(/not ready to migrate/u)
+    })
+
+    it("copies, plans, then creates every planned resource once", async () => {
+      const { id } = await assessed()
+
+      const { MigrationId } = await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+      })
+
+      const again = await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+      })
+
+      expect(again.MigrationId).toBe(MigrationId)
+
+      const runOf = async () => {
+        const { Migrations } = await client.DescribeMigrations({
+          MigrationIds: [MigrationId],
+        })
+
+        return Migrations[0]
+      }
+
+      await expect(runOf()).resolves.toMatchObject({
+        Phase: "copy",
+        Applied: [],
+      })
+      const copying = await runOf()
+
+      expect(copying?.Plan).toBeUndefined()
+
+      tick(3_600_000)
+
+      const done = await runOf()
+      const planned = plannedResources(SPIKE_FIXTURE)
+
+      expect(done).toMatchObject({ Status: "succeeded", Phase: "complete" })
+      expect(done?.Applied.map((r) => r.Address)).toStrictEqual(
+        planned.map((r) => r.Address),
+      )
+      expect(new Set(planned.map((r) => r.Address)).size).toBe(planned.length)
+      expect(
+        done?.Copy.Volumes.every((v) => v.Status === "succeeded"),
+      ).toBeTruthy()
+      expect(done?.Endpoint).toBeDefined()
     })
   })
 })

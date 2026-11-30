@@ -141,5 +141,16 @@ func runAdminPreflight(_ *cobra.Command, _ []string) error {
 		}
 		return fmt.Errorf("host-asset preflight found problems — see table above")
 	}
+	// The kernel gate is strict even where the row is only a warning: a
+	// kernel the check could not verify at this privilege — the boot image
+	// unreadable below root — must not pass a gate run without the
+	// operator's override, because this run did not establish the
+	// requirement. The daemon's startup loop reports the same row as a
+	// warning, which is the honest status there; a gate refuses.
+	for _, r := range results {
+		if r.Kind == "host-kernel" && r.Status == preflight.Warning && !allowUnverifiedKernel {
+			return fmt.Errorf("the kernel gate could not verify this host's kernel at this privilege — see the row above; run with root, or pass --allow-unverified-kernel")
+		}
+	}
 	return nil
 }

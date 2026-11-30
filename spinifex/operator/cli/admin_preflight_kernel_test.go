@@ -77,3 +77,27 @@ func TestAdminPreflight_KernelDowngradedUnderFlag(t *testing.T) {
 	t.Cleanup(func() { _ = cli.AdminPreflightCmd.Flags().Set("allow-unverified-kernel", "false") })
 	require.NoError(t, cli.RunAdminPreflight(cli.AdminPreflightCmd, nil))
 }
+
+// TestAdminPreflight_UnverifiableKernelFailsTheGate pins the gate's strictness
+// on a kernel the run could not verify at its own privilege — the boot image
+// unreadable below root: the row is a Warning (the honest status for the
+// daemon's startup log), but a gate run fails on it without the operator's
+// override, because the run did not establish the requirement.
+func TestAdminPreflight_UnverifiableKernelFailsTheGate(t *testing.T) {
+	unverifiable := preflight.Result{
+		Path: "/proc/sys/kernel/osrelease", Kind: "host-kernel", Status: preflight.Warning,
+		Detail: "kernel 6.8.0-52-generic: the boot binary is root-only, so the booted-build identity could not be verified at this privilege",
+	}
+	restore := cli.StubKernelCheck(func() preflight.Result { return unverifiable })
+	defer restore()
+	// The gate-only mode is what a deploy's asset-skip branch runs, and it
+	// reads the focused kernel check this test stubs.
+	require.NoError(t, cli.AdminPreflightCmd.Flags().Set("only-kernel", "true"))
+	t.Cleanup(func() { _ = cli.AdminPreflightCmd.Flags().Set("only-kernel", "false") })
+
+	require.Error(t, cli.RunAdminPreflight(cli.AdminPreflightCmd, nil))
+
+	require.NoError(t, cli.AdminPreflightCmd.Flags().Set("allow-unverified-kernel", "true"))
+	t.Cleanup(func() { _ = cli.AdminPreflightCmd.Flags().Set("allow-unverified-kernel", "false") })
+	require.NoError(t, cli.RunAdminPreflight(cli.AdminPreflightCmd, nil))
+}

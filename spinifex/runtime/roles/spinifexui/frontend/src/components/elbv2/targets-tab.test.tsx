@@ -126,9 +126,9 @@ describe("TargetsTab", () => {
       />,
       { wrapper: createWrapper(queryClient) },
     )
-    await waitFor(() =>
-      expect(screen.getByLabelText("Deregister i-aaa")).toBeInTheDocument(),
-    )
+    await waitFor(() => {
+      expect(screen.getByLabelText("Deregister i-aaa")).toBeInTheDocument()
+    })
     await user.click(screen.getByLabelText("Deregister i-aaa"))
     expect(
       screen.getByText(/Deregister i-aaa:80 from this target group/),

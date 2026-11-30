@@ -21,6 +21,8 @@ const (
 	maxResourcesPerPage     = 100
 	defaultResourcesPerPage = maxResourcesPerPage
 	maxResourceARNs         = 100
+	minResourceARNLength    = 1
+	maxResourceARNLength    = 1011
 )
 
 // Aggregator serves GetResources over the owner listers the composition root
@@ -100,7 +102,12 @@ func resourceARNSet(input *rgt.GetResourcesInput) (map[string]bool, error) {
 	}
 	set := make(map[string]bool, len(input.ResourceARNList))
 	for _, arn := range input.ResourceARNList {
-		set[aws.StringValue(arn)] = true
+		v := aws.StringValue(arn)
+		if len(v) < minResourceARNLength || len(v) > maxResourceARNLength {
+			return nil, awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter,
+				"each ResourceARNList entry must be %d to %d characters", minResourceARNLength, maxResourceARNLength)
+		}
+		set[v] = true
 	}
 	return set, nil
 }

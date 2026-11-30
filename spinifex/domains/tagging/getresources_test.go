@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -209,7 +210,7 @@ func TestGetResources_ResourceARNListNarrowsResult(t *testing.T) {
 		{ARN: "arn:c", Tags: map[string]string{"k": "3"}},
 	}})
 	body := mustJSON(t, rgt.GetResourcesInput{
-		ResourceARNList: aws.StringSlice([]string{"arn:c", "arn:a", "arn:missing"}),
+		ResourceARNList: aws.StringSlice([]string{"arn:c", "arn:a", "arn:missing", strings.Repeat("a", maxResourceARNLength)}),
 	})
 	out, err := agg.GetResources(context.Background(), testAccountID, body)
 	require.NoError(t, err)
@@ -219,8 +220,8 @@ func TestGetResources_ResourceARNListNarrowsResult(t *testing.T) {
 	assert.Empty(t, aws.StringValue(res.PaginationToken))
 }
 
-// AWS refuses ResourceARNList with a filter or a pagination parameter, and
-// outside its 1-100 length, as InvalidParameterException.
+// AWS refuses ResourceARNList with a filter or a pagination parameter, outside
+// 1-100 entries, or with an entry outside 1-1011 characters, as InvalidParameterException.
 func TestGetResources_ResourceARNListRefusedCombinations(t *testing.T) {
 	arns := aws.StringSlice([]string{"arn:a"})
 	tooMany := make([]*string, maxResourceARNs+1)
@@ -235,6 +236,9 @@ func TestGetResources_ResourceARNListRefusedCombinations(t *testing.T) {
 		"with PaginationToken":     {ResourceARNList: arns, PaginationToken: aws.String(paging.EncodeToken("arn:a"))},
 		"empty list":               {ResourceARNList: []*string{}},
 		"above 100 ARNs":           {ResourceARNList: tooMany},
+		"empty ARN":                {ResourceARNList: aws.StringSlice([]string{"arn:a", ""})},
+		"null ARN":                 {ResourceARNList: []*string{nil}},
+		"ARN above 1011 chars":     {ResourceARNList: aws.StringSlice([]string{strings.Repeat("a", maxResourceARNLength+1)})},
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {

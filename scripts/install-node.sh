@@ -42,14 +42,14 @@
 #                            (default: off). Joining nodes take it from the first
 #                            host; pass on for any fabric you do not trust.
 #   --wipe                   Reset every host to its pre-install state first.
+#                            Destroys all data on ALL hosts, including the first.
+#                            Confirmed separately from --yes; unattended runs
+#                            must set SPX_WIPE_CONFIRM=wipe.
 #   --allow-unverified-kernel
 #                            Forward the kernel override to preflight, init and
 #                            join: form the cluster on a host whose kernel does
 #                            not verify as carrying the SEC-021 fix. Unsupported;
 #                            the unverified state stays logged at every startup.
-#                            Destroys all data on ALL hosts, including the first.
-#                            Confirmed separately from --yes; unattended runs
-#                            must set SPX_WIPE_CONFIRM=wipe.
 #   --smoke                  Run smoke-test.sh --create-vpc on the first host
 #   --no-firewall            Leave the host firewall alone, for debugging
 #   --yes                    Skip the confirmation prompt
@@ -709,10 +709,14 @@ redact_tokens() { sed -E 's/spx_join_[A-Za-z0-9_-]+/spx_join_[redacted]/g'; }
 
 log "initializing ${HOSTS[0]} as ${NODE_NAMES[0]} (waiting for $((N - 1)) node(s) to join)"
 
+# The override joins the local argv array before the SSH command is built:
+# appended inside the remote script it would run on the host, where the
+# flag is unset and init could still refuse after the gate had accepted it.
+[ "$ALLOW_UNVERIFIED_KERNEL" = true ] && init_args+=(--allow-unverified-kernel)
+
 # init blocks in a formation server until every node has joined, so it runs
 # detached and the token is read back out of its output.
 on "${HOSTS[0]}" "sudo rm -f $INIT_LOG; \
-    [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && init_args+=(--allow-unverified-kernel)
     sudo setsid ${INIT_ENV}sh -c 'umask 077; spx admin init ${init_args[*]} >$INIT_LOG 2>&1' </dev/null >/dev/null 2>&1 & \
     exit 0" || fail "${HOSTS[0]}: could not start spx admin init"
 

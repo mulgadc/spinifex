@@ -280,6 +280,8 @@ jobs:
         run: |
           export PATH="$HOME/bin:$PATH" SITE_CRAWLER_REPO="$HOME/site-crawler.git"
           export MONGO_DUMP_PATH="$HOME/metatrail/metatrail-v2" ARTIFACT_OUT="$STRESS_OUT/stress-artifact.tgz"
+          # The metatrail restore builds its post-restore indexes, as the recorded stages did.
+          export MONGO_CACHE_GB=16 MONGO_POST_INDEXES=1
           args=(--stage "$STAGE" --accounts "$ACCOUNTS" --metatrail-accounts "$MT" --nginx "$NGINX" --rds "$RDS")
           [ "$RESET" = true ] && args+=(--reset --layout "$LAYOUT")
           [ "$BENCH" = true ] && args+=(--bench)
@@ -359,7 +361,14 @@ jobs:
           persist-credentials: false
           path: mulga
 
+      # A re-run of failed jobs keeps an earlier attempt's hold output; that hold was released
+      # already, and the operator may have disabled the nightly since, so it is left alone.
       - name: Release the nightly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: mulga/scripts/e2e-loadtest/nightly.sh release
+          HOLD_ATTEMPT: ${{ needs.hold.outputs.attempt }}
+        run: |
+          if [ "$HOLD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "the nightly hold is from attempt '$HOLD_ATTEMPT', not $GITHUB_RUN_ATTEMPT: not releasing"; exit 0
+          fi
+          mulga/scripts/e2e-loadtest/nightly.sh release

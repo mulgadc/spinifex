@@ -23,13 +23,17 @@ const (
 )
 
 // listCursor is the decoded marker: the last stream sequence a page examined,
-// bound to the account and Region it was issued for.
+// bound to the action, account and Region it was issued for.
 type listCursor struct {
 	Version   int    `json:"v"`
+	Action    string `json:"o"`
 	AccountID string `json:"a"`
 	Region    string `json:"r"`
 	After     uint64 `json:"s"`
 }
+
+// The action a ListFunctions marker names, so another list's marker is refused.
+const listCursorAction = "ListFunctions"
 
 func encodeCursor(c listCursor) (string, error) {
 	data, err := json.Marshal(c)
@@ -49,7 +53,7 @@ func decodeCursor(marker, accountID, region string) (uint64, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return 0, bad
 	}
-	if c.Version != 1 || c.AccountID != accountID || c.Region != region || c.After == 0 || c.After == math.MaxUint64 {
+	if c.Version != 1 || c.Action != listCursorAction || c.AccountID != accountID || c.Region != region || c.After == 0 || c.After == math.MaxUint64 {
 		return 0, bad
 	}
 	return c.After, nil
@@ -121,7 +125,7 @@ func (s *MetaService) List(ctx context.Context, req *ListRequest, accountID stri
 	if after >= state.LastSeq {
 		return out, nil
 	}
-	if out.NextMarker, err = encodeCursor(listCursor{Version: 1, AccountID: accountID, Region: req.Region, After: after}); err != nil {
+	if out.NextMarker, err = encodeCursor(listCursor{Version: 1, Action: listCursorAction, AccountID: accountID, Region: req.Region, After: after}); err != nil {
 		return nil, err
 	}
 	return out, nil

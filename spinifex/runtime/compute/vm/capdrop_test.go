@@ -182,6 +182,30 @@ func TestExecStatusScript(t *testing.T) {
 		assert.True(t, os.IsNotExist(statErr), "no marker for a launch that never exec'd")
 	})
 
+	t.Run("a failed exec removes the marker with its cause", func(t *testing.T) {
+		// An executable file whose interpreter is missing passes the -x
+		// check and fails at exec: the marker must come off and the cause
+		// reach stderr, on both shells the wrapper can run — dash runs the
+		// EXIT trap on a failed exec, bash needs execfail to return.
+		badInterp := filepath.Join(dir, "bad-interp")
+		require.NoError(t, os.WriteFile(badInterp, []byte("#!/nonexistent-interpreter\n"), 0o755))
+		for _, sh := range []string{"/bin/sh", "/bin/bash"} {
+			if _, err := os.Stat(sh); err != nil {
+				continue
+			}
+			marker := filepath.Join(dir, "failed-exec.execed")
+			scr := execStatusScript(marker)
+			cmd := exec.Command(sh, "-c", scr, "sh", badInterp)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr, "%s", out)
+			assert.Contains(t, []int{126, 127}, exitErr.ExitCode(), "%s: %s", sh, out)
+			assert.Contains(t, string(out), "could not exec the QEMU binary", "%s: the cause reaches stderr", sh)
+			_, statErr := os.Stat(marker)
+			assert.True(t, os.IsNotExist(statErr), "%s: no marker survives a failed exec", sh)
+		}
+	})
+
 	t.Run("unwritable marker exits its code", func(t *testing.T) {
 		blocked := execStatusScript(filepath.Join(dir, "no-such-dir", "m.execed"))
 		cmd := exec.Command("/bin/sh", "-c", blocked, "sh", "/bin/sh")

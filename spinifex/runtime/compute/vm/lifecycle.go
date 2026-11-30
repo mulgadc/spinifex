@@ -798,8 +798,23 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			// bounded stderr drain caught it, names the cause.
 			wrapperNeverExeced := false
 			if instance.Config.QMPSocket != "" {
-				if _, err := os.Stat(instance.Config.QMPSocket + ".execed"); err != nil {
+				_, statErr := os.Stat(instance.Config.QMPSocket + ".execed")
+				switch {
+				case statErr == nil:
+					// The marker is present: the launch belonged to QEMU
+					// from the moment the shell wrote it.
+				case errors.Is(statErr, os.ErrNotExist):
+					// Definitively absent: the shell never completed its
+					// write, so QEMU was never exec'd. The script's control
+					// flow makes this positive evidence, and every pre-exec
+					// failure it can produce leaves the cause on stderr.
 					wrapperNeverExeced = true
+				default:
+					// The lookup itself failed — an unreadable directory, a
+					// dying filesystem. The launch status is ambiguous, so
+					// pending writes are preserved rather than rolled back.
+					slog.Warn("Cannot read the exec-status marker; treating the launch as possibly run",
+						"instance", instance.ID, "err", statErr)
 				}
 			}
 			errorMsg := wrapperExitError(code, diag, wrapperNeverExeced)

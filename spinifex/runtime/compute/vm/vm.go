@@ -766,13 +766,21 @@ const (
 // absent at exit means the script never completed the write, so QEMU was
 // never exec'd; every pre-exec failure — a rejected privilege change that
 // setpriv reports before running this script, an invalid QEMU binary, a
-// failed marker write — exits a dedicated code with its cause on stderr.
-// The binary is $1 and the dummy name $0 is not part of $@, so exec "$@"
-// lands on the binary itself; exec "$0" "$@" would run a second shell with
-// the binary as a script.
+// failed marker write, a failed exec — exits a dedicated code with its cause
+// on stderr and leaves no marker. A failed exec is caught on both shells the
+// wrapper can run: where execfail is supported (bash) the failed exec
+// returns and the catch runs; elsewhere (dash) the shell exits and the EXIT
+// trap removes the marker. The binary is $1 and the dummy name $0 is not
+// part of $@, so exec "$@" lands on the binary itself; exec "$0" "$@" would
+// run a second shell with the binary as a script.
 func execStatusScript(marker string) string {
 	q := strings.ReplaceAll(marker, "'", `'\''`)
-	return `[ -x "$1" ] || { echo "spx-launch: the QEMU binary is missing or not executable: $1" >&2; exit 91; }
-echo execed > '` + q + `' || { echo "spx-launch: could not write the exec-status marker" >&2; exit 92; }
+	return `m='` + q + `'
+[ -x "$1" ] || { echo "spx-launch: the QEMU binary is missing or not executable: $1" >&2; exit 91; }
+echo execed > "$m" || { echo "spx-launch: could not write the exec-status marker" >&2; exit 92; }
+if command -v shopt >/dev/null 2>&1 && shopt -s execfail 2>/dev/null; then
+	exec "$@" || { rm -f "$m"; echo "spx-launch: could not exec the QEMU binary: $1" >&2; exit 127; }
+fi
+trap 'rm -f "$m"; echo "spx-launch: could not exec the QEMU binary: $1" >&2' EXIT
 exec "$@"`
 }

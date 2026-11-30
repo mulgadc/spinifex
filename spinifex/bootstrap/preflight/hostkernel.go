@@ -2,13 +2,17 @@ package preflight
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -163,20 +167,6 @@ var (
 		}
 		return "", sc.Err()
 	}
-	bootTime = func() (int64, error) {
-		f, err := os.Open("/proc/stat")
-		if err != nil {
-			return 0, err
-		}
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			if _, v, found := strings.Cut(sc.Text(), "btime "); found {
-				return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			}
-		}
-		return 0, sc.Err()
-	}
 	rpmKernels = func() ([]rpmKernel, error) {
 		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n", "kernel", "kernel-uek").Output()
 		if err != nil && len(out) == 0 {
@@ -204,16 +194,61 @@ type rpmKernel struct {
 	version string // VERSION-RELEASE, as `rpm -q` prints it
 }
 
+// procVersion reads the running kernel's version line — the identity the
+// running build wrote about itself; a var so tests run without /proc.
+var procVersion = func() (string, error) {
+	b, err := os.ReadFile("/proc/version")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// kernelVersionLine matches the version line embedded in a kernel image.
+var kernelVersionLine = regexp.MustCompile(`Linux version [ -~]{10,300}`)
+
+// onDiskBuildVersions extracts every version line the boot binary embeds:
+// the image may be a gzip stream from byte 0 (arm64 EFI stubs) or carry the
+// strings uncompressed in its setup region (x86 bzImage), and an image can
+// carry more than one copy — Ubuntu's build embeds one with the build date
+// blanked beside one complete. A var so tests can stub the extraction.
+var onDiskBuildVersions = func(path string) ([]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	data := b
+	if len(b) > 2 && b[0] == 0x1f && b[1] == 0x8b {
+		zr, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			return nil, fmt.Errorf("the boot binary is a gzip stream that does not decompress (%v)", err)
+		}
+		data, err = io.ReadAll(zr)
+		if err != nil {
+			return nil, fmt.Errorf("the boot binary's gzip stream ends early (%v)", err)
+		}
+	}
+	var out []string
+	for _, m := range kernelVersionLine.FindAll(data, -1) {
+		out = append(out, strings.TrimSpace(string(m)))
+	}
+	if len(out) == 0 {
+		return nil, errors.New("the boot binary carries no readable version line")
+	}
+	return out, nil
+}
+
 // bootedBuildIdentified ties dpkg package evidence to the booted build. The
 // binary package name is ABI-stable, so a security update can change the
-// package version under the same name the running kernel was installed as;
-// the version in the database is then about the newest installed build, not
-// the running one. The evidence is about the booted build when the on-disk
-// boot binary is the package's build — its md5 matches the package's
-// md5sums — and the package was installed before this boot — dpkg's .list
-// mtime against the kernel's btime. Anything that cannot be identified
-// fails closed: the running kernel, not the newest installed one, is what
-// the gate is about.
+// package version under the same name the running kernel was installed as —
+// the database then describes the newest installed build, not the running
+// one — and a bootloader can boot a stale image that shares the release
+// name. The chain has two links: the on-disk boot binary is the package's
+// build, its md5 matching the package's md5sums; and the booted build is the
+// on-disk build, the version line embedded in the binary matching
+// /proc/version's, which the running kernel wrote about itself. Anything
+// that cannot be identified fails closed: the running kernel, not the
+// newest installed one, is what the gate is about.
 func bootedBuildIdentified(root, pkg, rel string) error {
 	want := ""
 	if f, err := os.Open(filepath.Join(root, "var/lib/dpkg/info", pkg+".md5sums")); err == nil {
@@ -235,30 +270,57 @@ func bootedBuildIdentified(root, pkg, rel string) error {
 	if want == "" {
 		return fmt.Errorf("the installed package records no md5 for the boot binary")
 	}
-	bin, err := os.Open(filepath.Join(root, "boot/vmlinuz-"+rel))
+	binPath := filepath.Join(root, "boot/vmlinuz-"+rel)
+	bin, err := os.Open(binPath)
 	if err != nil {
+		if os.IsPermission(err) {
+			return fmt.Errorf("the boot binary is root-only, so the booted-build identity needs root; run the gate as root")
+		}
 		return fmt.Errorf("cannot read the on-disk boot binary (%v)", err)
 	}
-	defer bin.Close()
 	sum := md5.New()
 	if _, err := io.Copy(sum, bin); err != nil {
+		bin.Close()
 		return fmt.Errorf("cannot hash the on-disk boot binary (%v)", err)
 	}
+	bin.Close()
 	if hex.EncodeToString(sum.Sum(nil)) != want {
 		return fmt.Errorf("the on-disk boot binary does not match the installed package")
 	}
-	list, err := os.Stat(filepath.Join(root, "var/lib/dpkg/info", pkg+".list"))
+	running, err := procVersion()
 	if err != nil {
-		return fmt.Errorf("cannot read the package's install record (%v)", err)
+		return fmt.Errorf("cannot read the running kernel's version line (%v)", err)
 	}
-	btime, err := bootTime()
+	onDisk, err := onDiskBuildVersions(binPath)
 	if err != nil {
-		return fmt.Errorf("cannot read the boot time (%v)", err)
+		if os.IsPermission(err) {
+			return fmt.Errorf("the boot binary is root-only, so the booted-build identity needs root; run the gate as root")
+		}
+		return fmt.Errorf("cannot identify the on-disk build (%v)", err)
 	}
-	if list.ModTime().Unix() > btime {
-		return fmt.Errorf("the package changed after this boot; reboot into the installed build and re-run")
+	if !buildLineMatches(onDisk, running) {
+		return fmt.Errorf("the booted build is not the installed build (the boot binary embeds no version line matching /proc/version); reboot into the installed build and re-run")
 	}
 	return nil
+}
+
+// buildLineMatches reports whether the running version line identifies one of
+// the boot binary's embedded copies. An embedded copy may carry a distro
+// suffix /proc/version omits — Ubuntu's images append the package version —
+// so one line matching the other as a prefix is the same build, while two
+// builds of one release diverge at their build stamps. The floor keeps a
+// short shared head from counting as an identity.
+func buildLineMatches(embedded []string, running string) bool {
+	for _, line := range embedded {
+		shorter, longer := line, running
+		if len(shorter) > len(longer) {
+			shorter, longer = longer, shorter
+		}
+		if len(shorter) >= 60 && (strings.HasPrefix(longer, shorter) || strings.HasPrefix(shorter, longer)) {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckKernel verifies the running kernel against the supported-kernel
@@ -394,6 +456,13 @@ func checkDebianKernel(root, rel string) Result {
 	pkg, err := dpkgVersionAt(root, "linux-image-"+rel)
 	if err != nil || pkg == "" {
 		return kernelUnverified(rel, fmt.Sprintf("no package version for the running kernel %s in the dpkg database", rel))
+	}
+	// The same-ABI update hole applies here too: a Debian security update
+	// changes the source version under the binary package name the running
+	// kernel was installed as, so the version is about the booted build only
+	// when the identity chain holds.
+	if err := bootedBuildIdentified(root, "linux-image-"+rel, rel); err != nil {
+		return kernelUnverified(rel, err.Error())
 	}
 	upstream, ok := upstreamPart(pkg)
 	if !ok {

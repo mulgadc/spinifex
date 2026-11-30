@@ -12,6 +12,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/admission"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/executor"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/store"
+	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -510,4 +511,66 @@ func TestS7_InterruptedKeyScanDeletesNothing(t *testing.T) {
 	reply, err := p.Inventory(t.Context(), &accountlifecyclev1.InventoryRequest{AccountID: acct}, "")
 	require.NoError(t, err)
 	assert.False(t, allClean(reply.Classes))
+}
+
+// cancelOnCreate cancels the request just after the account record is written,
+// so the second seal check cannot read the seal.
+type cancelOnCreate struct {
+	jetstream.JetStream
+
+	cancel context.CancelFunc
+}
+
+type cancellingKV struct {
+	jetstream.KeyValue
+
+	cancel context.CancelFunc
+}
+
+func (c cancelOnCreate) wrap(bucket string, kv jetstream.KeyValue, err error) (jetstream.KeyValue, error) {
+	if err != nil || bucket != store.BucketName(acct) {
+		return kv, err
+	}
+	return cancellingKV{KeyValue: kv, cancel: c.cancel}, nil
+}
+
+func (c cancelOnCreate) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	kv, err := c.JetStream.KeyValue(ctx, bucket)
+	return c.wrap(bucket, kv, err)
+}
+
+func (c cancelOnCreate) CreateKeyValue(ctx context.Context, cfg jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
+	kv, err := c.JetStream.CreateKeyValue(ctx, cfg)
+	return c.wrap(cfg.Bucket, kv, err)
+}
+
+func (k cancellingKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	rev, err := k.KeyValue.Create(ctx, key, value, opts...)
+	k.cancel()
+	return rev, err
+}
+
+// Verifies: ADR-0003:S7. A seal check that fails after the write never marks
+// the record, so no sweep deletes a record of an account that is not sealed.
+func TestS7_UnreadSealAfterCreateKeepsTheRecord(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "cluster-config-test", History: 1})
+	require.NoError(t, err)
+	_, err = kv.Create(t.Context(), featurelevel.Key, []byte(`{"level":4}`))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	g := admission.NewGate(cancelOnCreate{JetStream: js, cancel: cancel}, featurelevel.NewGate(featurelevel.NewStore(kv)), func() time.Time { return t0 })
+
+	_, err = g.Create(ctx, store.Record{Kind: "connection", ID: "c-1", AccountID: acct})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, admission.ErrAccountSealed)
+
+	n := newNode(t, js, "n1")
+	require.NoError(t, n.exec.Sweep(t.Context(), t0))
+	s, err := store.Open(t.Context(), js, acct)
+	require.NoError(t, err)
+	e, err := s.Get(t.Context(), "connection", "c-1")
+	require.NoError(t, err, "the record survives the sweep")
+	assert.False(t, e.Record.DeleteRequested)
 }

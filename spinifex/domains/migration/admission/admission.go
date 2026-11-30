@@ -135,7 +135,7 @@ func (g *Gate) Offered(ctx context.Context) (bool, error) {
 
 // Create writes a new record if the feature level admits it and the account
 // is not sealed. The seal is checked again after the write: a record that
-// raced a seal is marked for deletion, so the next termination pass drains it.
+// raced a confirmed seal is marked for deletion, so the next sweep drains it.
 func (g *Gate) Create(ctx context.Context, rec store.Record) (store.Entry, error) {
 	if g.level == nil {
 		return store.Entry{}, ErrNotOffered
@@ -163,8 +163,11 @@ func (g *Gate) Create(ctx context.Context, rec store.Record) (store.Entry, error
 	}
 
 	if err := g.refuseSealed(ctx, rec.AccountID); err != nil {
-		// The mark outlives a cancelled request; a sweep also retires every
-		// record of a sealed account, so a lost mark leaves nothing behind.
+		if !errors.Is(err, ErrAccountSealed) {
+			// Only a confirmed seal marks the record. A sweep retires every
+			// record of an account sealed later, so an unread seal loses nothing.
+			return store.Entry{}, fmt.Errorf("read migration seal after create: %w", err)
+		}
 		markCtx := context.WithoutCancel(ctx)
 		if _, markErr := s.MarkDeleteRequested(markCtx, rec.Kind, rec.ID, g.now()); markErr != nil {
 			return store.Entry{}, errors.Join(err, fmt.Errorf("mark raced record: %w", markErr))

@@ -128,7 +128,7 @@ func (s *SpotInstanceServiceImpl) DescribeSpotInstanceRequests(ctx context.Conte
 		slog.WarnContext(ctx, "DescribeSpotInstanceRequests: invalid filter", "err", err)
 		return nil, err
 	}
-	page, err := describeSpotRequestsPaging.Parse(input.MaxResults, input.NextToken, 0)
+	page, err := describeSpotRequestsPaging.Parse("DescribeSpotInstanceRequests", input.MaxResults, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -175,7 +175,7 @@ func (s *Service) ListContainerInstances(ctx context.Context, input *ecs.ListCon
 	if status != "" && !instanceListStatuses[status] {
 		return nil, errors.New(awserrors.ErrorECSInvalidParameter)
 	}
-	req, err := parseListPage(input.MaxResults, input.NextToken, listPageMax, listPageMax)
+	req, err := parseListPage("ListContainerInstances", input.MaxResults, input.NextToken, listPageMax, listPageMax)
 	if err != nil {
 		return nil, err
 	}

@@ -713,7 +713,7 @@ func addressMatchesFilters(record *EIPRecord, filters map[string][]string) bool 
 // (no reverse-DNS support). Returns an empty list, not an error, for missing IDs.
 func (s *EIPServiceImpl) DescribeAddressesAttribute(ctx context.Context, input *ec2.DescribeAddressesAttributeInput, accountID string) (*ec2.DescribeAddressesAttributeOutput, error) {
 	// The gateway checks the MaxResults range; Parse here checks only the token.
-	pageReq, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	pageReq, err := paging.EC2{}.Parse("DescribeAddressesAttribute", nil, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

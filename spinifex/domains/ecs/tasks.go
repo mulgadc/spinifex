@@ -326,7 +326,7 @@ func (s *Service) DescribeTasks(ctx context.Context, input *ecs.DescribeTasksInp
 // call does not hand back every task the cluster has ever run.
 func (s *Service) ListTasks(ctx context.Context, input *ecs.ListTasksInput, accountID string) (*ecs.ListTasksOutput, error) {
 	cluster := ClusterShortName(aws.StringValue(input.Cluster))
-	req, err := parseListPage(input.MaxResults, input.NextToken, listPageMax, listPageMax)
+	req, err := parseListPage("ListTasks", input.MaxResults, input.NextToken, listPageMax, listPageMax)
 	if err != nil {
 		return nil, err
 	}

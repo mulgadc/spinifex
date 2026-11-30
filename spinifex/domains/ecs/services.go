@@ -358,7 +358,7 @@ func (s *Service) DescribeServices(ctx context.Context, input *ecs.DescribeServi
 // ListServices returns one page of the ARNs of the services in a cluster.
 func (s *Service) ListServices(ctx context.Context, input *ecs.ListServicesInput, accountID string) (*ecs.ListServicesOutput, error) {
 	cluster := ClusterShortName(aws.StringValue(input.Cluster))
-	req, err := parseListPage(input.MaxResults, input.NextToken, listServicesPageDefault, listPageMax)
+	req, err := parseListPage("ListServices", input.MaxResults, input.NextToken, listServicesPageDefault, listPageMax)
 	if err != nil {
 		return nil, err
 	}

@@ -160,7 +160,7 @@ func (s *EgressOnlyIGWServiceImpl) DescribeEgressOnlyInternetGateways(ctx contex
 	var egressOnlyIGWs []*ec2.EgressOnlyInternetGateway
 
 	// The gateway refuses an out-of-range MaxResults with this action's own text.
-	pageReq, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	pageReq, err := paging.EC2{}.Parse("DescribeEgressOnlyInternetGateways", nil, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

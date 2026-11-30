@@ -1,7 +1,6 @@
 package instance
 
 import (
-	"encoding/base64"
 	"fmt"
 	"slices"
 	"testing"
@@ -29,7 +28,7 @@ func walkPages(t *testing.T, items []string, maxRecords int64) [][]string {
 	var pages [][]string
 	var marker *string
 	for {
-		page, next, err := Page(items, identity, aws.Int64(maxRecords), marker)
+		page, next, err := Page("DescribeDBInstances", items, identity, aws.Int64(maxRecords), marker)
 		require.NoError(t, err)
 		pages = append(pages, page)
 		if next == nil {
@@ -51,28 +50,38 @@ func TestPage_WalksEveryItemOnceInOrder(t *testing.T) {
 	assert.Equal(t, items, slices.Concat(pages...))
 }
 
-// AWS's marker is base64 of the next row's name, and the last page carries none.
-func TestPage_MarkerNamesTheNextItem(t *testing.T) {
+// The Marker resumes at the next item, and the last page carries none.
+func TestPage_MarkerResumesAtTheNextItem(t *testing.T) {
 	t.Parallel()
 	items := pageNames(25)
-	_, next, err := Page(items, identity, aws.Int64(20), nil)
+	_, next, err := Page("DescribeDBInstances", items, identity, aws.Int64(20), nil)
 	require.NoError(t, err)
-	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("item-020")), aws.StringValue(next))
 
-	last, next, err := Page(items, identity, aws.Int64(20), next)
+	last, next, err := Page("DescribeDBInstances", items, identity, aws.Int64(20), next)
 	require.NoError(t, err)
 	assert.Equal(t, items[20:], last)
 	assert.Nil(t, next)
 }
 
+func TestPage_RefusesAMarkerFromAnotherOperation(t *testing.T) {
+	t.Parallel()
+	_, next, err := Page("DescribeDBSnapshots", pageNames(25), identity, aws.Int64(20), nil)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+
+	_, _, err = Page("DescribeDBInstances", pageNames(25), identity, aws.Int64(20), next)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), awserrors.ErrorInvalidParameterValue)
+}
+
 func TestPage_ResumesPastAnItemDeletedBetweenPages(t *testing.T) {
 	t.Parallel()
 	items := pageNames(30)
-	_, marker, err := Page(items, identity, aws.Int64(10), nil)
+	_, marker, err := Page("DescribeDBInstances", items, identity, aws.Int64(10), nil)
 	require.NoError(t, err)
 
 	remaining := slices.Delete(slices.Clone(items), 10, 11)
-	page, _, err := Page(remaining, identity, aws.Int64(10), marker)
+	page, _, err := Page("DescribeDBInstances", remaining, identity, aws.Int64(10), marker)
 	require.NoError(t, err)
 	assert.Equal(t, items[11:21], page)
 }
@@ -81,7 +90,7 @@ func TestPage_ClampsAnUnsetOrOutOfRangeMaxRecordsToTheDefault(t *testing.T) {
 	t.Parallel()
 	items := pageNames(defaultMaxRecords + 5)
 	for _, maxRecords := range []*int64{nil, aws.Int64(0), aws.Int64(-1), aws.Int64(500)} {
-		page, next, err := Page(items, identity, maxRecords, nil)
+		page, next, err := Page("DescribeDBInstances", items, identity, maxRecords, nil)
 		require.NoError(t, err)
 		assert.Len(t, page, defaultMaxRecords)
 		assert.NotNil(t, next)
@@ -90,7 +99,7 @@ func TestPage_ClampsAnUnsetOrOutOfRangeMaxRecordsToTheDefault(t *testing.T) {
 
 func TestPage_RejectsAMarkerItDidNotIssue(t *testing.T) {
 	t.Parallel()
-	_, _, err := Page(pageNames(5), identity, nil, aws.String("not base64!"))
+	_, _, err := Page("DescribeDBInstances", pageNames(5), identity, nil, aws.String("not base64!"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), awserrors.ErrorInvalidParameterValue)
 }

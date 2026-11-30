@@ -151,7 +151,7 @@ func DescribeAggregateIdFormat(_ *ec2.DescribeAggregateIdFormatInput) (*ec2.Desc
 // action. The account root is the only principal, so one page holds it all.
 // The gateway checks MaxResults; any valid token resumes at the one principal.
 func DescribePrincipalIdFormat(input *ec2.DescribePrincipalIdFormatInput, accountID string) (*ec2.DescribePrincipalIdFormatOutput, error) {
-	if _, err := paging.DecodeToken(aws.StringValue(input.NextToken)); err != nil {
+	if _, err := paging.DecodeToken("DescribePrincipalIdFormat", aws.StringValue(input.NextToken)); err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", aws.StringValue(input.NextToken))
 	}

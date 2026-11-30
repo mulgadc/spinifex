@@ -585,7 +585,7 @@ func (s *SnapshotServiceImpl) describeSnapshots(ctx context.Context, input *ec2.
 		return nil, err
 	}
 
-	pageReq, err := describeSnapshotsPaging.Parse(input.MaxResults, input.NextToken, len(input.SnapshotIds))
+	pageReq, err := describeSnapshotsPaging.Parse("DescribeSnapshots", input.MaxResults, input.NextToken, len(input.SnapshotIds))
 	if err != nil {
 		return nil, err
 	}

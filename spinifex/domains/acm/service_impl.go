@@ -626,11 +626,11 @@ func parseListCertificatesPage(input *acm.ListCertificatesInput) (paging.Request
 				"1 validation error detected: Value '%d' at 'maxItems' failed to satisfy constraint: Member must have value less than or equal to %d", n, maxListCertificatesItems)
 		}
 	}
-	from, err := paging.DecodeToken(aws.StringValue(input.NextToken))
+	req, err := paging.NewRequest("ListCertificates", int(aws.Int64Value(input.MaxItems)), aws.StringValue(input.NextToken))
 	if err != nil {
 		return paging.Request{}, awserrors.Errorf(awserrors.ErrorACMInvalidArgs, "The NextToken is not valid.")
 	}
-	return paging.Request{Limit: int(aws.Int64Value(input.MaxItems)), From: from}, nil
+	return req, nil
 }
 
 // defaultKeyTypes are the only key types AWS lists when Includes.keyTypes is unset.

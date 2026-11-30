@@ -556,7 +556,7 @@ var describeNetworkInterfacesValidFilters = map[string]bool{
 
 // DescribeNetworkInterfaces lists ENIs with optional awsfilters.
 func (s *VPCServiceImpl) DescribeNetworkInterfaces(ctx context.Context, input *ec2.DescribeNetworkInterfacesInput, accountID string) (*ec2.DescribeNetworkInterfacesOutput, error) {
-	pageReq, err := describeNetworkInterfacesPaging.Parse(input.MaxResults, input.NextToken, len(input.NetworkInterfaceIds))
+	pageReq, err := describeNetworkInterfacesPaging.Parse("DescribeNetworkInterfaces", input.MaxResults, input.NextToken, len(input.NetworkInterfaceIds))
 	if err != nil {
 		return nil, err
 	}

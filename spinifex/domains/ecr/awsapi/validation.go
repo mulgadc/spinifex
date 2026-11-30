@@ -180,7 +180,7 @@ const defaultMaxResults = 100
 // parsePage refuses a maxResults outside 1-1000, maxResults or nextToken sent
 // with the explicit ID list idsField names (when ids is non-zero), and a token
 // Spinifex did not issue. It returns the page they select.
-func parsePage(maxResults *int64, nextToken *string, idsField string, ids int) (paging.Request, error) {
+func parsePage(scope string, maxResults *int64, nextToken *string, idsField string, ids int) (paging.Request, error) {
 	switch {
 	case maxResults == nil:
 	case *maxResults < minMaxResults:
@@ -195,15 +195,15 @@ func parsePage(maxResults *int64, nextToken *string, idsField string, ids int) (
 		}
 		return paging.Request{}, nil
 	}
-	from, err := paging.DecodeToken(aws.StringValue(nextToken))
-	if err != nil {
-		return paging.Request{}, awserrors.Errorf(awserrors.ErrorECRInvalidParameter, "Invalid parameter at 'nextToken': the token is not valid")
-	}
 	limit := defaultMaxResults
 	if maxResults != nil {
 		limit = int(*maxResults)
 	}
-	return paging.Request{Limit: limit, From: from}, nil
+	req, err := paging.NewRequest(scope, limit, aws.StringValue(nextToken))
+	if err != nil {
+		return paging.Request{}, awserrors.Errorf(awserrors.ErrorECRInvalidParameter, "Invalid parameter at 'nextToken': the token is not valid")
+	}
+	return req, nil
 }
 
 // exclusionFilter is one imageTagMutabilityExclusionFilters member.

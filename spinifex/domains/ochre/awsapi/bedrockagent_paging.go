@@ -35,7 +35,7 @@ func decodeBedrockAgentBody(body []byte, input any) error {
 
 // parseBedrockAgentPage validates maxResults against 1-1000 and nextToken, and
 // returns the page they select.
-func parseBedrockAgentPage(maxResults *int64, nextToken *string) (paging.Request, error) {
+func parseBedrockAgentPage(scope string, maxResults *int64, nextToken *string) (paging.Request, error) {
 	limit := int64(bedrockAgentMaxResults)
 	if maxResults != nil {
 		limit = *maxResults
@@ -44,11 +44,11 @@ func parseBedrockAgentPage(maxResults *int64, nextToken *string) (paging.Request
 				"1 validation error detected: Value '%d' at 'maxResults' failed to satisfy constraint: Member must have value between 1 and %d", limit, bedrockAgentMaxResults)
 		}
 	}
-	from, err := paging.DecodeToken(aws.StringValue(nextToken))
+	req, err := paging.NewRequest(scope, int(limit), aws.StringValue(nextToken))
 	if err != nil {
 		return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationException, "The nextToken %q is not valid.", aws.StringValue(nextToken))
 	}
-	return paging.Request{Limit: int(limit), From: from}, nil
+	return req, nil
 }
 
 // createdKey orders records by creation time, then id.

@@ -271,7 +271,7 @@ func (s *Service) DescribeDBSnapshots(ctx context.Context, input *rds.DescribeDB
 		}
 		snapshots = append(snapshots, s.projectDescribedDBSnapshot(&rec))
 	}
-	snapshots, next, err := Page(snapshots, dbSnapshotPageKey, input.MaxRecords, input.Marker)
+	snapshots, next, err := Page("DescribeDBSnapshots", snapshots, dbSnapshotPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

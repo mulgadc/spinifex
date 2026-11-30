@@ -159,7 +159,7 @@ func DescribeIamInstanceProfileAssociations(ctx context.Context, input *ec2.Desc
 	if input.MaxResults != nil {
 		maxResults = aws.Int64(min(max(*input.MaxResults, 5), 1000))
 	}
-	page, err := describeAssociationsPaging.Parse(maxResults, input.NextToken, 0)
+	page, err := describeAssociationsPaging.Parse("DescribeIamInstanceProfileAssociations", maxResults, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

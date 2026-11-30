@@ -80,7 +80,7 @@ func (s *Service) DescribeDBSubnetGroups(ctx context.Context, input *rds.Describ
 	for i := range recs {
 		groups = append(groups, s.projectSubnetGroup(&recs[i]))
 	}
-	groups, next, err := Page(groups, subnetGroupPageKey, input.MaxRecords, input.Marker)
+	groups, next, err := Page("DescribeDBSubnetGroups", groups, subnetGroupPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

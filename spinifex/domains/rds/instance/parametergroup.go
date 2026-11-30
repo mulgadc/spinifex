@@ -135,7 +135,7 @@ func (s *Service) DescribeDBParameterGroups(ctx context.Context, input *rds.Desc
 	for i := range recs {
 		groups = append(groups, s.projectParameterGroupRecord(&recs[i]))
 	}
-	groups, next, err := Page(groups, parameterGroupPageKey, input.MaxRecords, input.Marker)
+	groups, next, err := Page("DescribeDBParameterGroups", groups, parameterGroupPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +293,7 @@ func (s *Service) DescribeDBParameters(ctx context.Context, input *rds.DescribeD
 		}
 		out.Parameters = append(out.Parameters, projectParameter(spec, value, override.ApplyMethod, isOverride))
 	}
-	out.Parameters, out.Marker, err = Page(out.Parameters, parameterPageKey, input.MaxRecords, input.Marker)
+	out.Parameters, out.Marker, err = Page("DescribeDBParameters", out.Parameters, parameterPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

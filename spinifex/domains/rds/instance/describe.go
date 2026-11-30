@@ -66,7 +66,7 @@ func (s *Service) DescribeDBInstances(ctx context.Context, input *rds.DescribeDB
 		}
 		instances = append(instances, s.projectDBInstance(&rec))
 	}
-	instances, next, err := Page(instances, dbInstancePageKey, input.MaxRecords, input.Marker)
+	instances, next, err := Page("DescribeDBInstances", instances, dbInstancePageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

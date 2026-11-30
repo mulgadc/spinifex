@@ -120,6 +120,18 @@ func TestDescribeAddonVersions_RejectsForeignToken(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorEKSInvalidParameter, awserrors.ValidErrorCodeFromError(err))
 }
 
+func TestListClusters_RefusesATokenFromDescribeAddonVersions(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	seedTestCluster(t, svc, "c1")
+	versions := describeVersions(t, svc, &eks.DescribeAddonVersionsInput{MaxResults: aws.Int64(1)})
+	require.NotNil(t, versions.NextToken)
+
+	_, err := svc.ListClusters(context.Background(), &eks.ListClustersInput{NextToken: versions.NextToken}, testAccountID)
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorEKSInvalidParameter, awserrors.ValidErrorCodeFromError(err))
+}
+
 // Every add-on carries the descriptive fields the data source and console read.
 func TestDescribeAddonVersions_CarriesAddonAndVersionMetadata(t *testing.T) {
 	t.Parallel()

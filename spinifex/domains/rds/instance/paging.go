@@ -1,8 +1,6 @@
 package instance
 
 import (
-	"encoding/base64"
-	"fmt"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -18,31 +16,21 @@ const defaultMaxRecords = 100
 // so a key compares field by field exactly as the fields do.
 const pageKeySeparator = "\x00"
 
-// Page returns one page of items, sorted by key. The Marker is base64 of the next item's key, as AWS
-// issues it; a resume starts at the first key not below it, so that item's deletion skips nothing.
-// MaxRecords outside 1-100 is 100.
-func Page[T any](items []T, key func(T) string, maxRecords *int64, marker *string) ([]T, *string, error) {
-	req := paging.Request{Limit: defaultMaxRecords}
-	if encoded := aws.StringValue(marker); encoded != "" {
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			return nil, nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
-				"Marker %q was not issued by this service", encoded)
-		}
-		req.From = string(decoded)
-	}
+// Page returns one page of the items operation scope lists, sorted by key. A
+// resume starts at the first key not below the Marker's, so that item's deletion
+// skips nothing. A Marker another operation issued is refused. MaxRecords outside 1-100 is 100.
+func Page[T any](scope string, items []T, key func(T) string, maxRecords *int64, marker *string) ([]T, *string, error) {
+	limit := defaultMaxRecords
 	if requested := aws.Int64Value(maxRecords); requested > 0 && requested < defaultMaxRecords {
-		req.Limit = int(requested)
+		limit = int(requested)
 	}
-	page, token := paging.Page(items, key, req)
-	if token == "" {
-		return page, nil, nil
-	}
-	next, err := paging.DecodeToken(token)
+	req, err := paging.NewRequest(scope, limit, aws.StringValue(marker))
 	if err != nil {
-		return nil, nil, fmt.Errorf("re-encode page marker: %w", err)
+		return nil, nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"Marker %q was not issued by this service", aws.StringValue(marker))
 	}
-	return page, aws.String(base64.StdEncoding.EncodeToString([]byte(next))), nil
+	page, next := paging.EC2Page(items, key, req)
+	return page, next, nil
 }
 
 func pageKey(fields ...string) string {

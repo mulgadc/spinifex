@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -626,16 +625,6 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	// reaped and the stream has drained.
 	wrapperDiag := make(chan string, 1)
 	wrapperDone := make(chan struct{})
-	// The last observed executable name is the exec-status evidence: a
-	// wrapper that never exec'd stays "setpriv" for its whole life, while
-	// the exec'd QEMU is sampled as "qemu-*" — and any QEMU that lives long
-	// enough to write anything as the guest lives far longer than one
-	// sampling interval, so an exit sampled as setpriv cannot have written
-	// pending state. An exit too fast to sample at all stays ambiguous and
-	// keeps the may-have-run classification.
-	samplerStop := make(chan struct{})
-	var lastComm atomic.Value
-	defer close(samplerStop)
 
 	go func() {
 		cmd, err := launchCfg.Execute()
@@ -685,22 +674,6 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		// dup, so the reader sees EOF only when the child exits, after every
 		// line it wrote has drained.
 		_ = stderrW.Close()
-
-		go func() {
-			commPath := "/proc/" + strconv.Itoa(cmd.Process.Pid) + "/comm"
-			for {
-				b, err := os.ReadFile(commPath)
-				if err != nil {
-					return // the process is gone; the last sample stands
-				}
-				lastComm.Store(strings.TrimSpace(string(b)))
-				select {
-				case <-samplerStop:
-					return
-				case <-time.After(10 * time.Millisecond):
-				}
-			}
-		}()
 
 		oomScore := guestOOMScore(instance.ManagedBy)
 		if err := hostprocess.SetOOMScore(cmd.Process.Pid, oomScore); err != nil {
@@ -813,16 +786,16 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 				case <-timeoutTimer.C:
 				}
 			}
-			// The exec-status evidence is the last observed executable
-			// name: a process still named setpriv at exit never exec'd
-			// QEMU, so no guest can have run and the not-started
-			// classification holds — QEMU's own socket cleanup on a clean
-			// post-run exit cannot reach this path, and an exit too fast
-			// to sample stays ambiguous on the may-have-run path, keeping
-			// every pending write.
-			comm, _ := lastComm.Load().(string)
-			wrapperNeverExeced := comm == "setpriv"
-			errorMsg := wrapperExitError(code, diag, wrapperNeverExeced)
+			// The wrapper's own diagnostic is the only positive evidence
+			// of a pre-exec failure, and it cannot be stale: setpriv writes
+			// it only before it execs, and once it execs, nothing named
+			// setpriv exists to write one. A QEMU that exec'd — ran the
+			// guest or died in argument parsing — never produces one, so
+			// ambiguous exits stay on the may-have-run path and keep every
+			// pending write. The drain is bounded by the startup deadline;
+			// a diagnostic stuck behind a descendant holding stderr falls
+			// toward preserving writes.
+			errorMsg := wrapperExitError(code, diag)
 			slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
 			return errorMsg
 		case <-timeoutTimer.C:
@@ -845,22 +818,19 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	return nil
 }
 
-// wrapperExitError classifies a startup exit. The classification rests on
-// positive exec-status evidence — the last observed executable name was
-// still the wrapper's, or its own diagnostic reached us — so the error
-// carries errQEMUNotStarted and the UEFI rollback runs. An exit that cannot
-// be tied to the wrapper — QEMU exec'd and exited, its socket cleanup done
-// or not — stays on the may-have-run path, preserving every pending write;
-// the wrapper's own diagnostic, when the stderr drain caught it, names the
-// cause.
-func wrapperExitError(code int, diag string, wrapperNeverExeced bool) error {
-	if !wrapperNeverExeced {
+// wrapperExitError classifies a startup exit. The wrapper's own diagnostic
+// is the positive evidence of a pre-exec failure, and it cannot be stale:
+// setpriv writes it only before it execs, and once it execs, nothing named
+// setpriv exists to write one. A diagnostic puts the exit on the
+// not-started path — no guest can have run, so the error carries
+// errQEMUNotStarted and the UEFI rollback runs. An exit without one is
+// ambiguous — QEMU exec'd, ran the guest or died in argument parsing — and
+// stays on the may-have-run path, preserving every pending write.
+func wrapperExitError(code int, diag string) error {
+	if diag == "" {
 		return fmt.Errorf("qemu exited during startup (code=%d)", code)
 	}
-	if diag != "" {
-		return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d): %s", errQEMUNotStarted, code, diag)
-	}
-	return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d)", errQEMUNotStarted, code)
+	return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d): %s", errQEMUNotStarted, code, diag)
 }
 
 // findFreePort is a var so tests can swap in a stub to reach callers' failure

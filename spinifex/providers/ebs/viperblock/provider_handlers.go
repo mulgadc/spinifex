@@ -1765,6 +1765,7 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		PluginPath:        cfg.PluginPath,
 		BaseDir:           cfg.BaseDir,
 		Host:              netaddr.DialTarget(cfg.S3Host),
+		FallbackHosts:     cfg.s3FallbackHosts(),
 		Verbose:           false,
 		Size:              safecast.Uint64ToInt64(vb.GetVolumeSize()),
 		Volume:            volumeName,

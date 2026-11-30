@@ -66,6 +66,31 @@ This guide installs Spinifex on a single server using the binary installer. For 
 >
 > **Setup references:** [VPC Networking → Bridge Setup](/docs/vpc-networking#bridge-setup-physical-network-wiring) for the topology.
 
+> [!IMPORTANT]
+> **Prerequisite — a supported host kernel.**
+>
+> The host kernel must carry upstream commit `6785011f8b16` (SEC-021): on a vhost tap, the checksum and segmentation metadata a guest supplies is guest-controlled input to the host IP stack, and that commit closes the bug that turns it into host memory disclosure. `spx admin init`, `spx admin join` and `spx admin preflight` verify the running kernel and refuse one they cannot verify.
+>
+> A kernel release alone cannot prove a backport — distros ship fixes under older version numbers — so the check verifies either the kernel's own release against the upstream fix floors, or the running kernel's **package version** against the floors recorded from each distro's security advisory. The floors are data in the check; updating one is a reviewed change.
+>
+> **Supported kernels (package-version floors):**
+>
+> Every floor below is the first fixed package version the distro's own security advisory publishes for that kernel family (Ubuntu: [CVE-2026-99999](https://ubuntu.com/security/CVE-2026-99999); Oracle Linux: [ELSA-2026-500572](https://linux.oracle.com/errata/ELSA-2026-500572.html)). A kernel family the advisory does not fix has no floor and is refused — notably Ubuntu's `linux-nvidia-6.17` on 24.04, which the tracker records as end of life with no fix.
+>
+> | Distro | Release | Kernel series | First fixed package | Upstream floor |
+> |---|---|---|---|---|
+> | Ubuntu | 26.10 | 7.3 | `linux-image` ≥ 7.3.0-10.10 | — |
+> | Ubuntu | 26.04 | 7.0 | `linux-image` ≥ 7.0.0-43.43 | — |
+> | Ubuntu | 24.04 | 6.8 | `linux-image` ≥ 6.8.0-149.149 | — |
+> | Ubuntu | 24.04 (NVIDIA) | 6.8 | `linux-image` ≥ 6.8.0-1067.70 | — |
+> | Ubuntu | 24.04 (HWE) | 7.0 | `linux-image` ≥ 7.0.0-43.43~24.04.1 | — |
+> | Ubuntu | 22.04 | 5.15 | `linux-image` ≥ 5.15.0-203.213 | 5.15.223 |
+> | Ubuntu | 22.04 (HWE) | 6.8 | `linux-image` ≥ 6.8.0-149.149~22.04.1 | — |
+> | Debian | 13 | 6.12 | package ≥ 6.12.113-1 | 6.12.113 |
+> | Oracle Linux | 10 (UEK R8) | 6.12 | `kernel-uek` ≥ 6.12.0-208.112.5 | 6.12.113 |
+>
+> "Upstream floor" is the upstream stable release that first carried the fix (the verified floors are 5.10.272, 5.15.223, 6.1.190, 6.6.159, 6.12.113, 6.18.57, 7.2.11, mainline ≥ 7.3, corroborated by the Debian tracker's 7.3-rc7 note). Release-only verification applies on a distro **no floor table covers** — an identified but unfloored distro, or a kernel whose release string is honest about an rc build. Ubuntu, Oracle Linux and Debian require package evidence even for a self-built kernel, because a distro build's release string hides its rc ancestry; a self-built kernel on those distros needs `--allow-unverified-kernel` to record the operator's decision. Debian floors are read from the package version's upstream part. On an unrecognized distro or an unverifiable kernel, the check fails with what it needs; `--allow-unverified-kernel` records an operator's explicit decision to proceed unsupported, and the daemon logs the unverified state at every startup.
+
 ## Instructions
 
 ## Step 1. Install Spinifex

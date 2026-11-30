@@ -60,6 +60,8 @@ uname -r                       # 6.12.0-...el10uek.x86_64
 grep -c -w avx2 /proc/cpuinfo  # non-zero
 ```
 
+The running kernel must also carry upstream `6785011f8b16` (SEC-021): `spx admin init` and `spx admin preflight` verify the installed `kernel-uek` version against the recorded floor (≥ 6.12.0-208.112.5, ELSA-2026-500572, the advisory that first shipped the fix) and refuse a host they cannot verify. Keep the kernel updated with the rest of the packages above; see [Single-Node Install → Prerequisites](/docs/install#prerequisite--a-supported-host-kernel) for the full requirement.
+
 ### Set SELinux permissive
 
 ```bash

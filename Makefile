@@ -493,6 +493,10 @@ fuzz:
 # firmware check needs them, so a rejected deploy may already have replaced them.
 # The gate runs the new bin/spx without the running-binary check, since every
 # service is on the old build until the restart; deploy-verify runs it after.
+# ALLOW_UNVERIFIED_KERNEL=1 forwards the kernel override to both preflight runs
+# in this recipe, recording the operator's decision to deploy on a host whose
+# kernel does not verify as carrying the SEC-021 fix. Unsupported.
+KERNEL_OVERRIDE := $(if $(filter 1,$(ALLOW_UNVERIFIED_KERNEL)),--allow-unverified-kernel,)
 deploy: build
 	@if [ -f $(MICROVM_OUT_DIR)/vmlinuz ]; then \
 		$(MAKE) install-microvm; \
@@ -500,7 +504,7 @@ deploy: build
 		echo "[deploy] microvm artifacts absent — run 'make install-microvm' for first-time setup"; \
 	fi
 	@if [ "$${SKIP_ASSET_PREFLIGHT:-}" != "1" ]; then \
-		if ! sudo ./bin/spx admin preflight --skip-running-binaries; then \
+		if ! sudo ./bin/spx admin preflight --skip-running-binaries $(KERNEL_OVERRIDE); then \
 			echo ""; \
 			echo "[deploy] host-asset preflight failed: this node's helper scripts, sudoers"; \
 			echo "  grants, QEMU or microvm firmware don't match the binary being deployed."; \
@@ -509,10 +513,19 @@ deploy: build
 			echo "  or:"; \
 			echo "    make reinstall"; \
 			echo "  Set SKIP_ASSET_PREFLIGHT=1 to bypass for a deliberate binary-only push."; \
+			echo "  A failed host-kernel row is the SEC-021 kernel gate: update and reboot"; \
+			echo "  into a supported kernel, or rerun with ALLOW_UNVERIFIED_KERNEL=1."; \
 			exit 1; \
 		fi; \
 	else \
-		echo "[deploy] SKIP_ASSET_PREFLIGHT=1 — skipping host-asset preflight"; \
+		echo "[deploy] SKIP_ASSET_PREFLIGHT=1 — skipping host-asset preflight; the kernel gate still runs"; \
+		if ! sudo ./bin/spx admin preflight --only-kernel $(KERNEL_OVERRIDE); then \
+			echo "[deploy] the kernel gate failed: the host kernel does not verify as carrying"; \
+			echo "  the SEC-021 fix. Update and reboot into a supported kernel, or rerun"; \
+			echo "  'make deploy ALLOW_UNVERIFIED_KERNEL=1' to record the operator's decision;"; \
+			echo "  /usr/local/bin/spx was not replaced."; \
+			exit 1; \
+		fi; \
 	fi
 	sudo install -m 755 bin/spx /usr/local/bin/spx
 	sudo systemctl daemon-reload
@@ -527,7 +540,7 @@ deploy: build
 # Full preflight against the installed spx: after a restart, a Stale service row
 # means that service is still executing a replaced binary.
 deploy-verify:
-	@if ! sudo /usr/local/bin/spx admin preflight; then \
+	@if ! sudo /usr/local/bin/spx admin preflight $(KERNEL_OVERRIDE); then \
 		echo ""; \
 		echo "[deploy-verify] preflight against the installed spx found problems (table above)."; \
 		echo "  A Stale service row is still executing a replaced binary: restart spinifex.target,"; \

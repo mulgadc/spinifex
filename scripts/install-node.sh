@@ -45,6 +45,11 @@
 #                            Destroys all data on ALL hosts, including the first.
 #                            Confirmed separately from --yes; unattended runs
 #                            must set SPX_WIPE_CONFIRM=wipe.
+#   --allow-unverified-kernel
+#                            Forward the kernel override to preflight, init and
+#                            join: form the cluster on a host whose kernel does
+#                            not verify as carrying the SEC-021 fix. Unsupported;
+#                            the unverified state stays logged at every startup.
 #   --smoke                  Run smoke-test.sh --create-vpc on the first host
 #   --no-firewall            Leave the host firewall alone, for debugging
 #   --yes                    Skip the confirmation prompt
@@ -108,6 +113,7 @@ TOKEN_TTL="30m"
 IPSEC="off"
 RUN_SMOKE=false
 WIPE=false
+ALLOW_UNVERIFIED_KERNEL=false
 MANAGE_FIREWALL=true
 ASSUME_YES=false
 DRY_RUN=false
@@ -161,6 +167,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --smoke)        RUN_SMOKE=true; shift ;;
         --wipe)         WIPE=true; shift ;;
+        --allow-unverified-kernel) ALLOW_UNVERIFIED_KERNEL=true; shift ;;
         --no-firewall)  MANAGE_FIREWALL=false; shift ;;
         --yes|-y)   ASSUME_YES=true; shift ;;
         --dry-run)  DRY_RUN=true; shift ;;
@@ -281,7 +288,9 @@ out() {
 # stdin and is read after sudo has logged its command, so sudo's log never holds it. The other
 # values are positional arguments of a literal script, never spliced into it.
 remote_join_cmd() {
-    local script='exec spx admin join --force --node "$1" --bind "$2" --cluster-bind "$2" --advertise "$3" --host "$4" --token "$(cat)" --region "$5" --az "$6"'
+    local script='exec spx admin join --force'
+    [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && script+=' --allow-unverified-kernel'
+    script+=' --node "$1" --bind "$2" --cluster-bind "$2" --advertise "$3" --host "$4" --token "$(cat)" --region "$5" --az "$6"'
     printf 'sudo bash -c %q _ %q %q %q %q %q %q' "$script" "$@"
 }
 
@@ -337,6 +346,37 @@ for i in $(seq 0 $((N - 1))); do
     ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "test -x $SETUP_OVN" 2>/dev/null ||
         fail "$host: $SETUP_OVN is missing — this node predates the clustered-OVN
        installer. Update it before forming a cluster."
+
+    # The host gate runs before this script changes anything: an unverified
+    # kernel (SEC-021) or a failing host asset must stop cluster formation
+    # here, not after OVN is reconfigured. The kernel row must be present in
+    # the output: an older spx predates the gate and would return success
+    # without checking anything, leaving its init and join free to form the
+    # cluster on an unverified host.
+    kernel_override=""
+    [ "$ALLOW_UNVERIFIED_KERNEL" = true ] && kernel_override="--allow-unverified-kernel"
+    # The kernel gate alone: cluster formation is gated on the SEC-021
+    # kernel requirement, not on this node's asset state — a stale service
+    # binary or helper is the deploy gate's business, and must not stop
+    # forming a cluster whose hosts deploy separately.
+    preflight_out=$(ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "sudo /usr/local/bin/spx admin preflight --only-kernel $kernel_override" 2>&1) || {
+        printf '%s\n' "$preflight_out" | sed 's/^/    /'
+        fail "$host: the kernel gate failed — the row above names what the check
+       could not verify (an unverified host kernel is one it names)."
+    }
+    echo "$preflight_out" | grep -q 'host-kernel' || {
+        printf '%s\n' "$preflight_out" | sed 's/^/    /'
+        fail "$host: its spx predates the kernel gate (the preflight output
+       carries no host-kernel row) — update spx on it before forming a cluster."
+    }
+
+    # The override can let preflight succeed on an unverified kernel; the
+    # decision must be visible per node, not buried in a table nobody re-reads.
+    kernel_warning=$(echo "$preflight_out" | grep 'host-kernel' | grep 'Warning' || true)
+    if [ -n "$kernel_warning" ]; then
+        log "WARNING: $host proceeds on an unverified host kernel (--allow-unverified-kernel):"
+        printf '%s\n' "$kernel_warning" | sed 's/^/    /'
+    fi
 
     version=$(out "$host" "spx version 2>/dev/null | head -1")
     version="${version//[$'\r\n']/}"
@@ -684,6 +724,11 @@ INIT_LOG=/var/log/spx-init.log
 redact_tokens() { sed -E 's/spx_join_[A-Za-z0-9_-]+/spx_join_[redacted]/g'; }
 
 log "initializing ${HOSTS[0]} as ${NODE_NAMES[0]} (waiting for $((N - 1)) node(s) to join)"
+
+# The override joins the local argv array before the SSH command is built:
+# appended inside the remote script it would run on the host, where the
+# flag is unset and init could still refuse after the gate had accepted it.
+[ "$ALLOW_UNVERIFIED_KERNEL" = true ] && init_args+=(--allow-unverified-kernel)
 
 # init blocks in a formation server until every node has joined, so it runs
 # detached and the token is read back out of its output.

@@ -222,6 +222,14 @@ func TestClassifyRestoredInstances_SurvivingQEMUIsAdopted(t *testing.T) {
 	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
 	m, _, rc := classifyTestManager(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	orig := attachQMPForReconnect
+	t.Cleanup(func() { attachQMPForReconnect = orig })
+	var attached []string
+	attachQMPForReconnect = func(_ *Manager, v *VM) error {
+		attached = append(attached, v.ID)
+		fakeAttachQMP(t, v)
+		return nil
+	}
 	v := &VM{ID: "i-survived", Status: StateRunning, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
 	require.NoError(t, hostprocess.WritePidFile(v.ID, spawnLiveChild(t)))
 	m.Replace(map[string]*VM{v.ID: v})
@@ -229,6 +237,8 @@ func TestClassifyRestoredInstances_SurvivingQEMUIsAdopted(t *testing.T) {
 	m.classifyRestoredInstances()
 
 	assert.Equal(t, 1, rc.adoptedCount("t3.micro"), "a surviving guest must be adopted")
+	assert.Equal(t, []string{v.ID}, attached, "an adopted guest must be reconnected once")
+	assert.Equal(t, StateRunning, m.Status(v), "an adopted guest must stay running, not be marked recovery-failed")
 	bound, _ := rc.exportCalls()
 	assert.Empty(t, bound, "an adopted export is open, so it has no pending charge to bind")
 }

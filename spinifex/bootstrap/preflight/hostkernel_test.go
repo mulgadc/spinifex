@@ -361,6 +361,47 @@ func TestCheckHostKernel_ReleaseCandidateFailsClosed(t *testing.T) {
 	assert.Contains(t, r.Detail, kernelFixCommit)
 }
 
+func TestCheckHostKernel_NoDistroID(t *testing.T) {
+	// An OS release that names no distro cannot place the kernel: it fails
+	// closed before the ladder, or a distro build below its package floor
+	// passes on its base release.
+	root := kernelFixture(t, "7.3.0-9-generic", "", "")
+	writeKernelFile(t, root, "etc/os-release", "VERSION_ID=26.10\n")
+	r := checkHostKernel(root)
+	assert.Equal(t, Failed, r.Status, "detail: %s", r.Detail)
+	assert.Contains(t, r.Detail, "names no distro")
+}
+
+func TestCheckHostKernel_RemovedSignedPackageDoesNotMaskUnsigned(t *testing.T) {
+	// A switch to the unsigned kernel leaves the signed package's status
+	// record and checksum files behind: the version counts only from a
+	// stanza whose status says installed, so the residual record cannot
+	// send verification to the removed package's files.
+	rel := "6.8.0-149-generic"
+	root := kernelFixture(t, rel, "ubuntu", "24.04",
+		"linux-image-unsigned-"+rel+"=6.8.0-149.149")
+
+	// The removed signed package's residual record, with a version below
+	// the floor and a checksum file that does not match the boot binary:
+	// verification that consulted it would fail here.
+	body := fixtureVersionLine(rel) + "\n"
+	sum := fmt.Sprintf("%x", md5.Sum([]byte(body)))
+	b, err := os.ReadFile(filepath.Join(root, "var/lib/dpkg/info/linux-image-unsigned-"+rel+".md5sums"))
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(b), sum+"  "),
+		"the unsigned package's checksum file must match the boot binary the fixture wrote")
+	status, err := os.ReadFile(filepath.Join(root, "var/lib/dpkg/status"))
+	require.NoError(t, err)
+	writeKernelFile(t, root, "var/lib/dpkg/status",
+		"Package: linux-image-"+rel+"\nStatus: deinstall ok config-files\nVersion: 6.8.0-148.148\n\n"+string(status))
+	writeKernelFile(t, root, "var/lib/dpkg/info/linux-image-"+rel+".md5sums",
+		strings.Repeat("0", 32)+"  boot/vmlinuz-"+rel+"\n")
+
+	r := checkHostKernel(root)
+	assert.Equal(t, OK, r.Status, "detail: %s", r.Detail)
+	assert.Contains(t, r.Detail, "linux-image-unsigned-"+rel+" 6.8.0-149.149")
+}
+
 func TestCheckHostKernel_MissingOSRelease(t *testing.T) {
 	// A host whose OS release is unreadable is a kernel the check cannot
 	// place: it fails closed before the ladder runs, because a distro build

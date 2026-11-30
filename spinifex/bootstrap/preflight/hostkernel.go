@@ -165,11 +165,27 @@ var (
 		}
 		defer f.Close()
 		sc := bufio.NewScanner(f)
-		current := ""
+		// One stanza at a time: a removed package keeps its status record
+		// and its checksum files, so the version counts only from a stanza
+		// whose status says the package is installed — a residual record
+		// from a removed package must not vouch for the build that replaced
+		// it.
+		current, version, status := "", "", ""
+		installedVersion := func() (string, bool) {
+			fields := strings.Fields(status)
+			if current == pkg && version != "" && len(fields) >= 3 &&
+				fields[0] == "install" && fields[2] == "installed" {
+				return version, true
+			}
+			return "", false
+		}
 		for sc.Scan() {
 			line := sc.Text()
 			if line == "" {
-				current = ""
+				if v, ok := installedVersion(); ok {
+					return v, nil
+				}
+				current, version, status = "", "", ""
 				continue
 			}
 			key, value, found := strings.Cut(line, " ")
@@ -180,12 +196,18 @@ var (
 			case "Package:":
 				current = value
 			case "Version:":
-				if current == pkg {
-					return value, nil
-				}
+				version = value
+			case "Status:":
+				status = value
 			}
 		}
-		return "", sc.Err()
+		if err := sc.Err(); err != nil {
+			return "", err
+		}
+		if v, ok := installedVersion(); ok {
+			return v, nil
+		}
+		return "", nil
 	}
 	rpmKernels = func() ([]rpmKernel, error) {
 		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n", "kernel", "kernel-uek").Output()
@@ -477,13 +499,16 @@ func checkHostKernel(root string) Result {
 
 	id, versionID, osErr := osReleaseAt(root)
 
-	// A host whose OS release cannot be read is a kernel the check cannot
-	// place: fail closed before the ladder runs, because a distro build
-	// below its package floor would otherwise pass on its base release. The
-	// ladder is the evidence only for a host whose distro is identified and
-	// uncovered by the floor table.
+	// A host whose OS release cannot be read, or that names no distro, is a
+	// kernel the check cannot place: fail closed before the ladder runs,
+	// because a distro build below its package floor would otherwise pass on
+	// its base release. The ladder is the evidence only for a host whose
+	// distro is identified and uncovered by the floor table.
 	if osErr != nil {
 		return kernelUnverified(rel, fmt.Sprintf("cannot read the OS release (%v)", osErr))
+	}
+	if id == "" {
+		return kernelUnverified(rel, "the OS release names no distro (no ID); the check cannot place this kernel")
 	}
 
 	// Debian-family kernels: the package version carries the upstream

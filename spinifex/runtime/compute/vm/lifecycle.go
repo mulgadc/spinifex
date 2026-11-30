@@ -326,6 +326,11 @@ func (m *Manager) markAttachedVolumesInUse(instance *VM) error {
 const (
 	nbdReadyTimeout    = 5 * time.Second
 	qemuStartupTimeout = 5 * time.Second
+	// launcherReapGrace bounds how long the timeout path waits for the
+	// killed launch's exit status before falling back to the timeout error:
+	// a SIGKILLed child is reaped in milliseconds, and the grace exists so
+	// the timeout never hangs the request.
+	launcherReapGrace = 5 * time.Second
 )
 
 // waitForNBDReady is a test seam over nbd.WaitForNBDReady.
@@ -754,6 +759,70 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	defer timeoutTimer.Stop()
 	pollTicker := time.NewTicker(20 * time.Millisecond)
 	defer pollTicker.Stop()
+	// classifyLaunchExit turns a launcher exit status into the startup
+	// error, shared by the raced-exit branch and the timeout branch: the
+	// exec-status marker and the wrapper's diagnostic decide, so a wrapper
+	// that failed before exec classifies as not-started wherever the exit
+	// is observed from.
+	classifyLaunchExit := func(code int) error {
+		// The reader usually terminates right after the child is
+		// reaped: the parent's write end closed at Start and the
+		// child's closes at exit. A descendant that inherited stderr
+		// can hold it open past the child, so the drain is bounded by
+		// the startup deadline — the classification below does not
+		// depend on it.
+		diag := ""
+		select {
+		case d := <-wrapperDiag:
+			diag = d
+		default:
+			select {
+			case <-wrapperDone:
+				select {
+				case d := <-wrapperDiag:
+					diag = d
+				default:
+				}
+			case <-timeoutTimer.C:
+			}
+		}
+		// The exec-status marker is the classification evidence: the
+		// shell between setpriv and QEMU writes it after setpriv's
+		// privilege setup succeeded and before it execs QEMU. A launch
+		// whose marker is absent at exit never reached QEMU's exec, so
+		// no guest can have run and the not-started classification
+		// holds — no QEMU exit path touches the file, a stale marker
+		// was removed before the command was built, and the script's
+		// own exec failure removes it. Without a QMP socket there is no
+		// marker and the exit stays ambiguous on the may-have-run path.
+		// The wrapper's own diagnostic, when the bounded stderr drain
+		// caught it, names the cause.
+		wrapperNeverExeced := false
+		if instance.Config.QMPSocket != "" {
+			_, statErr := os.Stat(instance.Config.QMPSocket + ".execed")
+			switch {
+			case statErr == nil:
+				// The marker is present: the launch belonged to QEMU
+				// from the moment the shell wrote it.
+			case errors.Is(statErr, os.ErrNotExist):
+				// Definitively absent: the shell never completed its
+				// write, so QEMU was never exec'd. The script's control
+				// flow makes this positive evidence, and every pre-exec
+				// failure it can produce leaves the cause on stderr.
+				wrapperNeverExeced = true
+			default:
+				// The lookup itself failed — an unreadable directory, a
+				// dying filesystem. The launch status is ambiguous, so
+				// pending writes are preserved rather than rolled back.
+				slog.Warn("Cannot read the exec-status marker; treating the launch as possibly run",
+					"instance", instance.ID, "err", statErr)
+			}
+		}
+		errorMsg := wrapperExitError(code, diag, wrapperNeverExeced)
+		slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
+		return errorMsg
+	}
+
 	for {
 		if _, err := os.Stat(instance.Config.QMPSocket); err == nil {
 			startupConfirmed <- true
@@ -765,67 +834,28 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		select {
 		case code := <-exitChan:
 			startupConfirmed <- false
-			// The reader usually terminates right after the child is
-			// reaped: the parent's write end closed at Start and the
-			// child's closes at exit. A descendant that inherited stderr
-			// can hold it open past the child, so the drain is bounded by
-			// the startup deadline — the classification below does not
-			// depend on it.
-			diag := ""
-			select {
-			case d := <-wrapperDiag:
-				diag = d
-			default:
-				select {
-				case <-wrapperDone:
-					select {
-					case d := <-wrapperDiag:
-						diag = d
-					default:
-					}
-				case <-timeoutTimer.C:
-				}
-			}
-			// The exec-status marker is the classification evidence: the
-			// shell between setpriv and QEMU writes it after setpriv's
-			// privilege setup succeeded and before it execs QEMU. A launch
-			// whose marker is absent at exit never reached QEMU's exec, so
-			// no guest can have run and the not-started classification
-			// holds — no QEMU exit path touches the file, and a stale
-			// marker was removed before the command was built. Without a
-			// QMP socket there is no marker and the exit stays ambiguous on
-			// the may-have-run path. The wrapper's own diagnostic, when the
-			// bounded stderr drain caught it, names the cause.
-			wrapperNeverExeced := false
-			if instance.Config.QMPSocket != "" {
-				_, statErr := os.Stat(instance.Config.QMPSocket + ".execed")
-				switch {
-				case statErr == nil:
-					// The marker is present: the launch belonged to QEMU
-					// from the moment the shell wrote it.
-				case errors.Is(statErr, os.ErrNotExist):
-					// Definitively absent: the shell never completed its
-					// write, so QEMU was never exec'd. The script's control
-					// flow makes this positive evidence, and every pre-exec
-					// failure it can produce leaves the cause on stderr.
-					wrapperNeverExeced = true
-				default:
-					// The lookup itself failed — an unreadable directory, a
-					// dying filesystem. The launch status is ambiguous, so
-					// pending writes are preserved rather than rolled back.
-					slog.Warn("Cannot read the exec-status marker; treating the launch as possibly run",
-						"instance", instance.ID, "err", statErr)
-				}
-			}
-			errorMsg := wrapperExitError(code, diag, wrapperNeverExeced)
-			slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
-			return errorMsg
+			return classifyLaunchExit(code)
 		case <-timeoutTimer.C:
 			startupConfirmed <- false
 			if proc, findErr := os.FindProcess(pid); findErr == nil {
 				_ = proc.Signal(syscall.SIGKILL)
 			}
-			return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)
+			// The kill makes the launcher's Wait return and its exit
+			// status land on exitChan shortly, so the same launch-status
+			// check a raced exit gets decides here too: a wrapper that
+			// failed before exec must still roll back, and the timeout
+			// must not mask it. A launch that had run — the marker
+			// present — keeps the timeout error and preserves the
+			// guest's pending writes.
+			select {
+			case code := <-exitChan:
+				if err := classifyLaunchExit(code); errors.Is(err, errQEMUNotStarted) {
+					return err
+				}
+				return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)
+			case <-time.After(launcherReapGrace):
+				return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)
+			}
 		case <-pollTicker.C:
 		}
 	}

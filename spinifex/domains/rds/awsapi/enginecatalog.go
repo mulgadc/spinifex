@@ -72,7 +72,7 @@ func DescribeDBEngineVersions(ctx context.Context, input *rds.DescribeDBEngineVe
 	// DefaultOnly, IncludeAll, ListSupportedCharacterSets and ListSupportedTimezones
 	// are accepted and not read: each is an identity on a catalog of one available
 	// version per engine with no character-set or timezone list to populate.
-	versions, marker, err := rdsinstance.Page(rdsinstance.EngineVersions(filter),
+	versions, marker, err := rdsinstance.Page("DescribeDBEngineVersions", rdsinstance.EngineVersions(filter),
 		rdsinstance.EngineVersionPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
@@ -131,7 +131,7 @@ func DescribeOrderableDBInstanceOptions(ctx context.Context, input *rds.Describe
 	if err != nil {
 		return nil, err
 	}
-	options, marker, err := rdsinstance.Page(rdsinstance.OrderableOptions(filter, rdsSizing, runnable),
+	options, marker, err := rdsinstance.Page("DescribeOrderableDBInstanceOptions", rdsinstance.OrderableOptions(filter, rdsSizing, runnable),
 		rdsinstance.OrderableOptionPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err

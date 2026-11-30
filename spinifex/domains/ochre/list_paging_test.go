@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/bedrock"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -105,6 +106,7 @@ func TestListGuardrails_RejectsBadPaging(t *testing.T) {
 	store := newGuardrailTestStore(t)
 	for _, input := range []*bedrock.ListGuardrailsInput{
 		{NextToken: aws.String("not-a-token")},
+		{NextToken: aws.String(paging.EncodeToken("ListProvisionedModelThroughputs", "p1"))},
 		{MaxResults: aws.Int64(0)},
 		{MaxResults: aws.Int64(1001)},
 	} {
@@ -178,6 +180,7 @@ func TestListProvisionedModelThroughputs_RejectsBadInput(t *testing.T) {
 	store := newProvisionedTestStore(t, newStubEndpointProvisioner())
 	for _, input := range []*bedrock.ListProvisionedModelThroughputsInput{
 		{NextToken: aws.String("not-a-token")},
+		{NextToken: aws.String(paging.EncodeToken("ListGuardrails", "g1"))},
 		{MaxResults: aws.Int64(0)},
 		{MaxResults: aws.Int64(1001)},
 		{SortBy: aws.String("Name")},

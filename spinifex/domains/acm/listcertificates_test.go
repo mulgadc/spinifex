@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/acm"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -169,6 +170,7 @@ func TestListCertificates_RefusesBadPageInput(t *testing.T) {
 		{"zero MaxItems", &acm.ListCertificatesInput{MaxItems: aws.Int64(0)}, awserrors.ErrorValidationException},
 		{"MaxItems above 1000", &acm.ListCertificatesInput{MaxItems: aws.Int64(1001)}, awserrors.ErrorValidationException},
 		{"token we did not issue", &acm.ListCertificatesInput{NextToken: aws.String("not-a-token")}, awserrors.ErrorACMInvalidArgs},
+		{"token another operation issued", &acm.ListCertificatesInput{NextToken: aws.String(paging.EncodeToken("ListTaskDefinitionFamilies", "a"))}, awserrors.ErrorACMInvalidArgs},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

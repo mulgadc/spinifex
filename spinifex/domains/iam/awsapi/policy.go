@@ -66,7 +66,7 @@ func ListPolicyVersions(accountID string, input *iam.ListPolicyVersionsInput, sv
 	if input.PolicyArn == nil || *input.PolicyArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListPolicyVersions", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func ListPolicyVersions(accountID string, input *iam.ListPolicyVersionsInput, sv
 	if err != nil {
 		return nil, err
 	}
-	out.Versions, out.Marker = paginateFunc(p, out.Versions, policyVersionKey, newestVersionFirst)
+	out.Versions, out.Marker = paginateFunc("ListPolicyVersions", p, out.Versions, policyVersionKey, newestVersionFirst)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }
@@ -127,7 +127,7 @@ func ListPolicies(accountID string, input *iam.ListPoliciesInput, svc iamdomain.
 	if err := validatePathPrefix(input.PathPrefix, policyPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListPolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +167,7 @@ func ListEntitiesForPolicy(accountID string, input *iam.ListEntitiesForPolicyInp
 	if err := validatePathPrefix(input.PathPrefix, entityPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListEntitiesForPolicy", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +251,7 @@ func ListAttachedUserPolicies(accountID string, input *iam.ListAttachedUserPolic
 	if err := validatePathPrefix(input.PathPrefix, policyPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListAttachedUserPolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +294,7 @@ func ListPolicyTags(accountID string, input *iam.ListPolicyTagsInput, svc iamdom
 	if input.PolicyArn == nil || *input.PolicyArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListPolicyTags", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}

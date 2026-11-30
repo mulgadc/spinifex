@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
 func describeTG(t *testing.T, svc *ELBv2ServiceImpl, arn string) *elbv2.TargetGroup {
@@ -232,6 +233,14 @@ func TestDescribeTargetGroups_MarkerResumesByKey(t *testing.T) {
 
 	_, err = svc.DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{Marker: aws.String("999999")}, testAccountID)
 	assertELBv2Error(t, err, awserrors.ErrorValidationError, "Invalid Marker Id: 999999")
+}
+
+func TestDescribeTargetGroups_RefusesAMarkerFromDescribeLoadBalancers(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	marker := paging.EncodeToken("DescribeLoadBalancers", "key-a")
+	_, err := svc.DescribeTargetGroups(context.Background(), &elbv2.DescribeTargetGroupsInput{Marker: aws.String(marker)}, testAccountID)
+	assertELBv2Error(t, err, awserrors.ErrorValidationError, "Invalid Marker Id: "+marker)
 }
 
 func assertELBv2Error(t *testing.T, err error, code, msg string) {

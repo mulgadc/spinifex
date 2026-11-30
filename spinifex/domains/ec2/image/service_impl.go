@@ -161,7 +161,7 @@ func (s *ImageServiceImpl) DescribeImages(ctx context.Context, input *ec2.Descri
 		return nil, err
 	}
 
-	pageReq, err := describeImagesPaging.Parse(input.MaxResults, input.NextToken, len(input.ImageIds))
+	pageReq, err := describeImagesPaging.Parse("DescribeImages", input.MaxResults, input.NextToken, len(input.ImageIds))
 	if err != nil {
 		return nil, err
 	}

@@ -123,6 +123,24 @@ func TestDescribeVpcs_RejectsATokenItDidNotIssue(t *testing.T) {
 	assert.Equal(t, "Value ( garbage ) for parameter NextToken is invalid. The token is invalid.", message)
 }
 
+func TestDescribeVpcs_RefusesATokenFromDescribeSubnets(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	vpcID := createTestVPC(t, svc, "10.0.0.0/16")
+	for i := range 6 {
+		createTestSubnet(t, svc, vpcID, fmt.Sprintf("10.0.%d.0/24", i))
+	}
+	subnets, err := svc.DescribeSubnets(context.Background(), &ec2.DescribeSubnetsInput{MaxResults: aws.Int64(5)}, testAccountID)
+	require.NoError(t, err)
+	require.NotNil(t, subnets.NextToken)
+
+	_, err = svc.DescribeVpcs(context.Background(), &ec2.DescribeVpcsInput{NextToken: subnets.NextToken}, testAccountID)
+	code, message, ok := awserrors.ResolveErrorDetail(err)
+	require.True(t, ok, "err = %v", err)
+	assert.Equal(t, awserrors.ErrorInvalidParameterValue, code)
+	assert.Equal(t, "Value ( "+*subnets.NextToken+" ) for parameter NextToken is invalid. The token is invalid.", message)
+}
+
 // TestNetworkDescribes_PagingErrors pins each operation to the code and message
 // AWS returns, which differ in wording and casing between operations.
 func TestNetworkDescribes_PagingErrors(t *testing.T) {

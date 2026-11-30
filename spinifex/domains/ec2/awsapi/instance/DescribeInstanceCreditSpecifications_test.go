@@ -64,7 +64,7 @@ func TestDescribeInstanceCreditSpecifications_NextTokenResumesListing(t *testing
 	t.Parallel()
 	out, err := DescribeInstanceCreditSpecifications(&ec2.DescribeInstanceCreditSpecificationsInput{
 		InstanceIds: []*string{aws.String("i-aaa"), aws.String("i-bbb"), aws.String("i-ccc")},
-		NextToken:   aws.String(paging.EncodeToken("i-bbb")),
+		NextToken:   aws.String(paging.EncodeToken("DescribeInstanceCreditSpecifications", "i-bbb")),
 	})
 	require.NoError(t, err)
 	require.Len(t, out.InstanceCreditSpecifications, 2)

@@ -214,7 +214,7 @@ var describeIGWValidFilters = map[string]bool{
 func (s *IGWServiceImpl) DescribeInternetGateways(ctx context.Context, input *ec2.DescribeInternetGatewaysInput, accountID string) (*ec2.DescribeInternetGatewaysOutput, error) {
 	var igws []*ec2.InternetGateway
 
-	pageReq, err := describeIGWPaging.Parse(input.MaxResults, input.NextToken, len(input.InternetGatewayIds))
+	pageReq, err := describeIGWPaging.Parse("DescribeInternetGateways", input.MaxResults, input.NextToken, len(input.InternetGatewayIds))
 	if err != nil {
 		return nil, err
 	}

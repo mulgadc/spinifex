@@ -22,7 +22,7 @@ func GetSecurityGroupsForVpc(ctx context.Context, input *ec2.GetSecurityGroupsFo
 		return output, errors.New(awserrors.ErrorMissingParameter)
 	}
 	// A raw query request skips the SDK's range check, so refuse it here.
-	if _, err := ec2vpc.GetSecurityGroupsForVpcPaging.Parse(input.MaxResults, input.NextToken, 0); err != nil {
+	if _, err := ec2vpc.GetSecurityGroupsForVpcPaging.Parse("GetSecurityGroupsForVpc", input.MaxResults, input.NextToken, 0); err != nil {
 		return output, err
 	}
 	svc := ec2vpc.NewNATSVPCService(natsConn)

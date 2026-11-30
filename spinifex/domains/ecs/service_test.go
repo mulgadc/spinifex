@@ -1123,6 +1123,21 @@ func TestService_ListTaskDefinitionFamilies_PageWalk(t *testing.T) {
 	assert.Nil(t, all.NextToken)
 }
 
+func TestService_ListTaskDefinitionFamilies_RefusesATokenFromAnotherOperation(t *testing.T) {
+	t.Parallel()
+	svc, _ := newTestService(t)
+	for _, f := range []string{"app-a", "app-b"} {
+		registerTaskDef(t, svc, f, 128, 256)
+	}
+	defs, err := svc.ListTaskDefinitions(context.Background(), &ecs.ListTaskDefinitionsInput{MaxResults: aws.Int64(1)}, testAccountID)
+	require.NoError(t, err)
+	require.NotNil(t, defs.NextToken)
+
+	_, err = svc.ListTaskDefinitionFamilies(context.Background(), &ecs.ListTaskDefinitionFamiliesInput{NextToken: defs.NextToken}, testAccountID)
+	code, _ := awserrors.ResolveErrorCode(err)
+	assert.Equal(t, awserrors.ErrorECSInvalidParameter, code)
+}
+
 func TestService_ListTaskDefinitionFamilies_RefusesBadPaging(t *testing.T) {
 	t.Parallel()
 	svc, _ := newTestService(t)

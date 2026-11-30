@@ -56,7 +56,7 @@ func ListUsers(accountID string, input *iam.ListUsersInput, svc iamdomain.IAMSer
 	if err := validatePathPrefix(input.PathPrefix, identityPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListUsers", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +140,7 @@ func ListUserPolicies(accountID string, input *iam.ListUserPoliciesInput, svc ia
 	if input.UserName == nil || *input.UserName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListUserPolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func ListUserTags(accountID string, input *iam.ListUserTagsInput, svc iamdomain.
 	if input.UserName == nil || *input.UserName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListUserTags", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}

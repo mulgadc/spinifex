@@ -780,7 +780,7 @@ func SupportsDescribeVpcsFilter(name string) bool {
 func (s *VPCServiceImpl) DescribeVpcs(ctx context.Context, input *ec2.DescribeVpcsInput, accountID string) (*ec2.DescribeVpcsOutput, error) {
 	var vpcs []*ec2.Vpc
 
-	pageReq, err := describeVpcsPaging.Parse(input.MaxResults, input.NextToken, len(input.VpcIds))
+	pageReq, err := describeVpcsPaging.Parse("DescribeVpcs", input.MaxResults, input.NextToken, len(input.VpcIds))
 	if err != nil {
 		return nil, err
 	}
@@ -1192,7 +1192,7 @@ func (s *VPCServiceImpl) clearRouteTableAssociationsForSubnet(ctx context.Contex
 func (s *VPCServiceImpl) DescribeSubnets(ctx context.Context, input *ec2.DescribeSubnetsInput, accountID string) (*ec2.DescribeSubnetsOutput, error) {
 	var subnets []*ec2.Subnet
 
-	pageReq, err := describeSubnetsPaging.Parse(input.MaxResults, input.NextToken, len(input.SubnetIds))
+	pageReq, err := describeSubnetsPaging.Parse("DescribeSubnets", input.MaxResults, input.NextToken, len(input.SubnetIds))
 	if err != nil {
 		return nil, err
 	}

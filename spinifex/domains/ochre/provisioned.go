@@ -297,7 +297,7 @@ func ListProvisionedModelThroughputs(ctx context.Context, accountID string, stor
 	if input == nil {
 		input = &bedrock.ListProvisionedModelThroughputsInput{}
 	}
-	req, err := bedrockPageRequest(input.MaxResults, input.NextToken)
+	req, err := bedrockPageRequest("ListProvisionedModelThroughputs", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}

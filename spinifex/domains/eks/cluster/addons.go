@@ -34,7 +34,7 @@ func (s *EKSServiceImpl) ListAddons(ctx context.Context, input *eks.ListAddonsIn
 	for _, rec := range recs {
 		names = append(names, rec.AddonName)
 	}
-	page, next, err := pageEKSList(names, func(n string) string { return n }, input.MaxResults, input.NextToken)
+	page, next, err := pageEKSList("ListAddons", names, func(n string) string { return n }, input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +68,7 @@ func (s *EKSServiceImpl) DescribeAddonVersions(_ context.Context, input *eks.Des
 		}
 		matched = append(matched, spec)
 	}
-	page, next, err := pageEKSList(matched, func(sp addon.Spec) string { return sp.Name }, input.MaxResults, input.NextToken)
+	page, next, err := pageEKSList("DescribeAddonVersions", matched, func(sp addon.Spec) string { return sp.Name }, input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -90,34 +90,24 @@ const maxListPage = 100
 
 // pageEKSList returns the page of items a list call's maxResults and nextToken
 // select, sorted by key, and the token for the next page or nil on the last.
-func pageEKSList[T any](items []T, key func(T) string, maxResults *int64, token *string) ([]T, *string, error) {
-	from, err := decodeEKSToken(token)
+// A token another operation issued is refused.
+func pageEKSList[T any](scope string, items []T, key func(T) string, maxResults *int64, token *string) ([]T, *string, error) {
+	req, err := paging.NewRequest(scope, maxListPage, aws.StringValue(token))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, awserrors.Errorf(awserrors.ErrorEKSInvalidParameter, "nextToken is not valid")
 	}
-	limit := maxListPage
 	if maxResults != nil {
 		if *maxResults < 1 || *maxResults > maxListPage {
 			return nil, nil, awserrors.Errorf(awserrors.ErrorEKSInvalidParameter,
 				"maxResults must be between 1 and %d", maxListPage)
 		}
-		limit = int(*maxResults)
+		req.Limit = int(*maxResults)
 	}
-	page, next := paging.Page(items, key, paging.Request{Limit: limit, From: from})
+	page, next := paging.Page(items, key, req)
 	if next == "" {
 		return page, nil, nil
 	}
 	return page, &next, nil
-}
-
-// decodeEKSToken returns the key a nextToken resumes at, rejecting any token
-// this service did not issue.
-func decodeEKSToken(token *string) (string, error) {
-	from, err := paging.DecodeToken(aws.StringValue(token))
-	if err != nil {
-		return "", awserrors.Errorf(awserrors.ErrorEKSInvalidParameter, "nextToken is not valid")
-	}
-	return from, nil
 }
 
 // validateAddonServiceAccountRoleArn rejects a non-empty value that is not

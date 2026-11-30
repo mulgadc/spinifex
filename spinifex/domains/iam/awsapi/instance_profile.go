@@ -44,7 +44,7 @@ func ListInstanceProfiles(accountID string, input *iam.ListInstanceProfilesInput
 	if err := validatePathPrefix(input.PathPrefix, identityPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListInstanceProfiles", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func ListInstanceProfilesForRole(accountID string, input *iam.ListInstanceProfil
 	if input.RoleName == nil || *input.RoleName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListInstanceProfilesForRole", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +170,7 @@ func ListInstanceProfileTags(accountID string, input *iam.ListInstanceProfileTag
 	if input.InstanceProfileName == nil || *input.InstanceProfileName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListInstanceProfileTags", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}

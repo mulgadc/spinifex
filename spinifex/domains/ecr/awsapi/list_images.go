@@ -48,7 +48,7 @@ func ListImages(ctx context.Context, catalog ImageCatalog, accountID string, bod
 	if err := ValidateRepositoryScope(req.RepositoryName, req.RegistryID, accountID); err != nil {
 		return nil, err
 	}
-	page, err := parsePage(req.MaxResults, req.NextToken, "", 0)
+	page, err := parsePage("ListImages", req.MaxResults, req.NextToken, "", 0)
 	if err != nil {
 		return nil, err
 	}

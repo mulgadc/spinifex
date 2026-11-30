@@ -221,7 +221,7 @@ func (s *Service) DescribeEvents(ctx context.Context, input *rds.DescribeEventsI
 	slices.SortFunc(events, func(a, b Event) int {
 		return strings.Compare(eventPageKey(a), eventPageKey(b))
 	})
-	events, marker, err := Page(events, eventPageKey, input.MaxRecords, input.Marker)
+	events, marker, err := Page("DescribeEvents", events, eventPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

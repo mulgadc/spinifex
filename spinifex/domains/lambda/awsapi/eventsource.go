@@ -275,9 +275,10 @@ func (d Deps) deleteEventSourceMapping(ctx context.Context, c *call) (reply, err
 }
 
 // mappingCursor is the decoded marker: the last stream sequence a page
-// examined, bound to the account, Region and filters it was issued for.
+// examined, bound to the action, account, Region and filters it was issued for.
 type mappingCursor struct {
 	Version      int    `json:"v"`
+	Action       string `json:"o"`
 	AccountID    string `json:"a"`
 	Region       string `json:"r"`
 	FunctionName string `json:"f,omitempty"`
@@ -291,7 +292,7 @@ var sourceARNRE = regexp.MustCompile(`^arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\-])+:(
 // refuses an EventSourceArn that create refuses. Pages hold at most
 // eventsource.MaxPage mappings and may be short or empty while a NextMarker remains.
 func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, error) {
-	cur := mappingCursor{Version: 1, AccountID: c.AccountID, Region: c.Region}
+	cur := mappingCursor{Version: 1, Action: "ListEventSourceMappings", AccountID: c.AccountID, Region: c.Region}
 	if v, ok, err := singleQuery(c, "FunctionName", "functionName"); err != nil {
 		return reply{}, err
 	} else if ok {
@@ -365,7 +366,7 @@ func (d Deps) listEventSourceMappings(ctx context.Context, c *call) (reply, erro
 }
 
 // decodeMappingCursor returns the marker's sequence; a marker issued for
-// another account, Region or filter is refused.
+// another action, account, Region or filter is refused.
 func decodeMappingCursor(marker string, want mappingCursor) (uint64, error) {
 	bad := invalid("Invalid marker: %s", marker)
 	data, err := base64.RawURLEncoding.DecodeString(marker)

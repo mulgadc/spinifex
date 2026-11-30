@@ -24,7 +24,7 @@ func GetGroup(accountID string, input *iam.GetGroupInput, svc iamdomain.IAMServi
 	if input.GroupName == nil || *input.GroupName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("GetGroup", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +43,7 @@ func ListGroups(accountID string, input *iam.ListGroupsInput, svc iamdomain.IAMS
 	if err := validatePathPrefix(input.PathPrefix, identityPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListGroups", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,7 @@ func ListGroupsForUser(accountID string, input *iam.ListGroupsForUserInput, svc 
 	if input.UserName == nil || *input.UserName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListGroupsForUser", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func ListAttachedGroupPolicies(accountID string, input *iam.ListAttachedGroupPol
 	if err := validatePathPrefix(input.PathPrefix, policyPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListAttachedGroupPolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +212,7 @@ func ListGroupPolicies(accountID string, input *iam.ListGroupPoliciesInput, svc 
 	if input.GroupName == nil || *input.GroupName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListGroupPolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}

@@ -175,7 +175,7 @@ func (s *ELBv2ServiceImpl) DescribeListenerCertificates(ctx context.Context, inp
 		return nil, errors.New(awserrors.ErrorELBv2ListenerNotFound)
 	}
 
-	page, nextMarker, err := PageResults(listenerCertsToSDK(listener.Certificates), certPageKey, input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults("DescribeListenerCertificates", listenerCertsToSDK(listener.Certificates), certPageKey, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +225,7 @@ func (s *ELBv2ServiceImpl) DescribeSSLPolicies(ctx context.Context, input *elbv2
 	if input != nil {
 		marker, pageSize = input.Marker, input.PageSize
 	}
-	page, nextMarker, err := PageResults(policies, func(p *elbv2.SslPolicy) string {
+	page, nextMarker, err := PageResults("DescribeSSLPolicies", policies, func(p *elbv2.SslPolicy) string {
 		return aws.StringValue(p.Name)
 	}, marker, pageSize)
 	if err != nil {

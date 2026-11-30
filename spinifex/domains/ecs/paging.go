@@ -16,7 +16,7 @@ const (
 
 // parseListPage validates a call's maxResults against 1-ceiling and its
 // nextToken, and returns the page they select; an omitted maxResults is def.
-func parseListPage(maxResults *int64, nextToken *string, def, ceiling int64) (paging.Request, error) {
+func parseListPage(scope string, maxResults *int64, nextToken *string, def, ceiling int64) (paging.Request, error) {
 	limit := def
 	if maxResults != nil {
 		limit = *maxResults
@@ -25,11 +25,11 @@ func parseListPage(maxResults *int64, nextToken *string, def, ceiling int64) (pa
 				"maxResults must be between 1 and %d.", ceiling)
 		}
 	}
-	from, err := paging.DecodeToken(aws.StringValue(nextToken))
+	req, err := paging.NewRequest(scope, int(limit), aws.StringValue(nextToken))
 	if err != nil {
 		return paging.Request{}, awserrors.Errorf(awserrors.ErrorECSInvalidParameter, "Invalid token %s", aws.StringValue(nextToken))
 	}
-	return paging.Request{Limit: int(limit), From: from}, nil
+	return req, nil
 }
 
 func identity(s string) string { return s }

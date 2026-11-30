@@ -452,7 +452,7 @@ var describeNatGatewaysValidFilters = map[string]bool{
 // DescribeNatGateways lists NAT Gateways, optionally filtered.
 func (s *NatGatewayServiceImpl) DescribeNatGateways(ctx context.Context, input *ec2.DescribeNatGatewaysInput, accountID string) (*ec2.DescribeNatGatewaysOutput, error) {
 	// The gateway refuses an out-of-range MaxResults with this action's own text.
-	pageReq, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	pageReq, err := paging.EC2{}.Parse("DescribeNatGateways", nil, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

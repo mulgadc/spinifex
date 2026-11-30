@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/eks"
 	"github.com/mulgadc/spinifex/spinifex/domains/eks/addon"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -118,6 +119,21 @@ func TestDescribeAddonVersions_RejectsForeignToken(t *testing.T) {
 		&eks.DescribeAddonVersionsInput{NextToken: aws.String(token)}, testAccountID)
 	require.Error(t, err)
 	assert.Equal(t, awserrors.ErrorEKSInvalidParameter, awserrors.ValidErrorCodeFromError(err))
+}
+
+func TestListClusters_RefusesATokenFromDescribeAddonVersions(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	seedTestCluster(t, svc, "c1")
+	versions := describeVersions(t, svc, &eks.DescribeAddonVersionsInput{MaxResults: aws.Int64(1)})
+	require.NotNil(t, versions.NextToken)
+
+	// ECS ListClusters issues the second token.
+	for _, token := range []*string{versions.NextToken, aws.String(paging.EncodeToken("ListClusters", "c1"))} {
+		_, err := svc.ListClusters(context.Background(), &eks.ListClustersInput{NextToken: token}, testAccountID)
+		require.Error(t, err)
+		assert.Equal(t, awserrors.ErrorEKSInvalidParameter, awserrors.ValidErrorCodeFromError(err))
+	}
 }
 
 // Every add-on carries the descriptive fields the data source and console read.

@@ -116,7 +116,7 @@ func ValidateDescribeInstancesInput(input *ec2.DescribeInstancesInput) error {
 // caller that does not supply one leaves at 0 — never complete, so the
 // assertion is never made.
 func DescribeInstancesChecked(ctx context.Context, input *ec2.DescribeInstancesInput, natsConn *nats.Conn, expectedNodes int, nodeIDs []string, accountID string, opts ...DescribeOption) (*ec2.DescribeInstancesOutput, error) {
-	pageReq, err := describeInstancesPaging.Parse(input.MaxResults, input.NextToken, len(input.InstanceIds))
+	pageReq, err := describeInstancesPaging.Parse("DescribeInstances", input.MaxResults, input.NextToken, len(input.InstanceIds))
 	if err != nil {
 		return nil, err
 	}

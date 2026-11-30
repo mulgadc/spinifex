@@ -241,7 +241,7 @@ func (s *Service) DescribeDBSnapshots(ctx context.Context, input *rds.DescribeDB
 	}
 
 	// A named item skips the page cut, not the paging checks.
-	if _, err := pageRequest(input.MaxRecords, input.Marker); err != nil {
+	if _, err := pageRequest("DescribeDBSnapshots", input.MaxRecords, input.Marker); err != nil {
 		return nil, err
 	}
 	if id := aws.StringValue(input.DBSnapshotIdentifier); id != "" {
@@ -275,7 +275,7 @@ func (s *Service) DescribeDBSnapshots(ctx context.Context, input *rds.DescribeDB
 		}
 		snapshots = append(snapshots, s.projectDescribedDBSnapshot(&rec))
 	}
-	snapshots, next, err := Page(snapshots, dbSnapshotPageKey, input.MaxRecords, input.Marker)
+	snapshots, next, err := Page("DescribeDBSnapshots", snapshots, dbSnapshotPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

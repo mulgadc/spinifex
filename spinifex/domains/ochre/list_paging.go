@@ -15,21 +15,15 @@ const maxBedrockListResults = 1000
 
 // bedrockPageRequest validates a list call's maxResults and nextToken. An
 // absent maxResults asks for every remaining item.
-func bedrockPageRequest(maxResults *int64, nextToken *string) (paging.Request, error) {
-	var req paging.Request
-	if maxResults != nil {
-		n := *maxResults
-		if n < 1 || n > maxBedrockListResults {
-			return req, awserrors.Errorf(awserrors.ErrorValidationException,
-				"maxResults must be between 1 and %d", maxBedrockListResults)
-		}
-		req.Limit = int(n)
+func bedrockPageRequest(scope string, maxResults *int64, nextToken *string) (paging.Request, error) {
+	if n := aws.Int64Value(maxResults); maxResults != nil && (n < 1 || n > maxBedrockListResults) {
+		return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationException,
+			"maxResults must be between 1 and %d", maxBedrockListResults)
 	}
-	from, err := paging.DecodeToken(aws.StringValue(nextToken))
+	req, err := paging.NewRequest(scope, int(aws.Int64Value(maxResults)), aws.StringValue(nextToken))
 	if err != nil {
-		return req, awserrors.Errorf(awserrors.ErrorValidationException, "invalid nextToken")
+		return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationException, "invalid nextToken")
 	}
-	req.From = from
 	return req, nil
 }
 

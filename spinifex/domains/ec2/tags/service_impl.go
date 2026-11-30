@@ -361,7 +361,7 @@ func (s *TagsServiceImpl) DescribeTags(ctx context.Context, input *ec2.DescribeT
 		return nil, err
 	}
 	// The gateway checks the MaxResults range; only the token is checked here.
-	page, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	page, err := paging.EC2{}.Parse("DescribeTags", nil, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +401,7 @@ rows:
 				continue
 			}
 			if limit > 0 && len(tags) == limit {
-				next = aws.String(paging.EncodeToken(resourceID + rowKeySeparator + key))
+				next = aws.String(paging.EncodeToken("DescribeTags", resourceID+rowKeySeparator+key))
 				break rows
 			}
 			tags = append(tags, &ec2.TagDescription{
@@ -425,7 +425,7 @@ const rowKeySeparator = "\x00"
 // ResourcePageToken is the DescribeTags NextToken that resumes at the first
 // row of resourceID, so a caller can page by whole resources.
 func ResourcePageToken(resourceID string) string {
-	return paging.EncodeToken(resourceID + rowKeySeparator)
+	return paging.EncodeToken("DescribeTags", resourceID+rowKeySeparator)
 }
 
 // rowMatchesFilters applies the row filters to one tag. On DescribeTags, AWS

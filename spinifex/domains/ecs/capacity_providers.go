@@ -90,7 +90,7 @@ func (s *Service) CreateCapacityProvider(ctx context.Context, input *ecs.CreateC
 // DescribeCapacityProviders returns the named providers, or one page of every
 // provider in the account when none are named. Unknown names surface as failures.
 func (s *Service) DescribeCapacityProviders(ctx context.Context, input *ecs.DescribeCapacityProvidersInput, accountID string) (*ecs.DescribeCapacityProvidersOutput, error) {
-	req, err := parseListPage(input.MaxResults, input.NextToken, capacityProvidersMax, capacityProvidersMax)
+	req, err := parseListPage("DescribeCapacityProviders", input.MaxResults, input.NextToken, capacityProvidersMax, capacityProvidersMax)
 	if err != nil {
 		return nil, err
 	}

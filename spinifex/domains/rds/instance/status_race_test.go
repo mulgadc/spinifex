@@ -35,19 +35,28 @@ func TestQ151_DeleteAcceptedDuringStopSurvivesTheStop(t *testing.T) {
 	h := newLifecycleHarness(t, false)
 	seedInstance(t, h.svc, availableRecord())
 
+	var deleted *rds.DeleteDBInstanceOutput
 	var deleteErr error
 	h.svc.deps.Instances = &duringStopCommander{fakeInstanceCommander: h.cmdr, hook: func() {
-		_, deleteErr = h.svc.DeleteDBInstance(t.Context(), skipFinalSnapshot(), testAccountID)
+		deleted, deleteErr = h.svc.DeleteDBInstance(t.Context(), skipFinalSnapshot(), testAccountID)
 	}}
 
-	_, _ = h.svc.StopDBInstance(t.Context(),
+	stopped, stopErr := h.svc.StopDBInstance(t.Context(),
 		&rds.StopDBInstanceInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
 	require.NoError(t, deleteErr, "the delete was accepted while the stop ran")
-
-	if h.recordExists(t, testDBID) {
-		assert.Equalf(t, StatusDeleting, h.record(t).Status,
-			"Q-151: the stop overwrote an accepted delete (lifecycle.go completeTransition: writes %s without checking the stored status)", StatusStopped)
+	assert.Equal(t, string(StatusDeleting), aws.StringValue(deleted.DBInstance.DBInstanceStatus))
+	if stopErr == nil {
+		assert.NotEqualf(t, string(StatusStopped), aws.StringValue(stopped.DBInstance.DBInstanceStatus),
+			"Q-151: the stop answered stopped for an instance the customer was told is deleting (lifecycle.go StopDBInstance)")
 	}
+
+	described, err := h.svc.DescribeDBInstances(t.Context(),
+		&rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
+	require.NoError(t, err, "the accepted delete is still describable before the reconciler finishes it")
+	require.Len(t, described.DBInstances, 1)
+	assert.Equalf(t, string(StatusDeleting), aws.StringValue(described.DBInstances[0].DBInstanceStatus),
+		"Q-151: the stop overwrote an accepted delete (lifecycle.go completeTransition: writes %s without checking the stored status)", StatusStopped)
+
 	h.convergeDelete(t)
 	assert.Falsef(t, h.recordExists(t, testDBID),
 		"Q-151: the accepted delete was never finished (lifecycle.go completeTransition: the delete obligation was lost)")

@@ -90,7 +90,7 @@ func within(path, dir string) bool {
 
 // readCacheCapMB is the cap a volume of sizeBytes asks for.
 func readCacheCapMB(sizeBytes uint64) int64 {
-	mb := int64(sizeBytes>>20) * readCacheVolumePct / 100 //nolint:gosec // volume sizes are far below 2^63
+	mb := int64(sizeBytes>>20) * readCacheVolumePct / 100
 	return min(max(mb, readCacheMinMB), readCacheMaxMB)
 }
 
@@ -130,7 +130,7 @@ func (cfg *Config) reserveReadCache(ctx context.Context, volumeName string, size
 	cfg.readCacheMu.Lock()
 	defer cfg.readCacheMu.Unlock()
 	used, cached := cfg.readCacheCommittedMB(root, volumeName)
-	budget := int64(total>>20)*readCacheSharePct/100 - used //nolint:gosec // filesystem sizes are far below 2^63
+	budget := int64(total>>20)*readCacheSharePct/100 - used
 	mb := min(readCacheCapMB(sizeBytes), budget)
 	if mb < readCacheFloorMB || cached >= readCacheMaxVolumes {
 		slog.InfoContext(ctx, "read cache: no budget left, mounting without it", "volume", volumeName, "budget_mb", budget, "volumes", cached)

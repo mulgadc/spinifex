@@ -50,7 +50,8 @@ type NBDKitConfig struct {
 	// are sent only when the directory is set and the cap is above zero.
 	ReadCacheDir string `json:"read_cache_dir"`
 	ReadCacheMB  int64  `json:"read_cache_mb"`
-	UseTCP    bool `json:"use_tcp"`  // If true, use TCP transport; otherwise use Unix socket
+
+	UseTCP bool `json:"use_tcp"` // If true, use TCP transport; otherwise use Unix socket
 
 	// EncryptionKeyFile is the path to the shared AES-256 master key. When set,
 	// it is forwarded to the viperblock plugin so encrypted volumes open with

@@ -188,11 +188,11 @@ func rebuildMountedVolume(ctx context.Context, cfg *Config, nc *nats.Conn, disc 
 	ownerSubs := subscribeOwnerSubjects(ctx, cfg, nc, disc.Volume)
 
 	return MountedVolume{
-		Name:      disc.Volume,
-		Port:      disc.Port,
-		Socket:    disc.Socket,
-		NBDURI:    nbdURI,
-		PID:       disc.PID,
+		Name:        disc.Volume,
+		Port:        disc.Port,
+		Socket:      disc.Socket,
+		NBDURI:      nbdURI,
+		PID:         disc.PID,
 		VB:          vb,
 		OwnerSubs:   ownerSubs,
 		Lease:       lease,

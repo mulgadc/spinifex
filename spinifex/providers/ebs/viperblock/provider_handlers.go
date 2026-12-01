@@ -1869,13 +1869,13 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 
 	cfg.mu.Lock()
 	cfg.MountedVolumes = append(cfg.MountedVolumes, MountedVolume{
-		Name:      volumeName,
-		Port:      nbdPort,
-		Socket:    nbdSocket,
-		NBDURI:    nbdURI,
-		PID:       pid,
-		VB:        vb,
-		OwnerSubs: ownerSubs,
+		Name:        volumeName,
+		Port:        nbdPort,
+		Socket:      nbdSocket,
+		NBDURI:      nbdURI,
+		PID:         pid,
+		VB:          vb,
+		OwnerSubs:   ownerSubs,
 		ReadOnly:    readOnly,
 		Lease:       lease,
 		ReadCacheMB: readCacheMB,

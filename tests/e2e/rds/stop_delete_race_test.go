@@ -69,11 +69,19 @@ func TestStopThenDeleteKeepsTheDelete(t *testing.T) {
 		assert.NotEqual(t, harness.DBInstanceStopped, aws.StringValue(stop.out.DBInstance.DBInstanceStatus),
 			"the stop answered stopped for an instance the customer was told is deleting")
 	}
-	if current, err := harness.DescribeDBInstance(f.AWS, id); err == nil {
-		assert.Equal(t, "deleting", aws.StringValue(current.DBInstanceStatus),
+	// Every observation until the record goes must be deleting: on dev the stop
+	// lands stopped and the instance stays, which fails here or in the wait.
+	harness.Phase(t, "Watching %q until the delete removes it", id)
+	goneBy := time.Now().Add(stopWindowTimeout)
+	for {
+		current, err := harness.DescribeDBInstance(f.AWS, id)
+		if err != nil {
+			require.True(t, harness.ErrorCodeIs(err, "DBInstanceNotFound"), "describe-db-instances: %v", err)
+			break
+		}
+		require.Equal(t, "deleting", aws.StringValue(current.DBInstanceStatus),
 			"the stop overwrote the accepted delete")
-	} else {
-		require.True(t, harness.ErrorCodeIs(err, "DBInstanceNotFound"), "describe-db-instances: %v", err)
+		require.True(t, time.Now().Before(goneBy), "the accepted delete never finished")
+		time.Sleep(500 * time.Millisecond)
 	}
-	harness.WaitForDBInstanceGone(t, f.AWS, id)
 }

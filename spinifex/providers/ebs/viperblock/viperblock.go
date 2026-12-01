@@ -195,6 +195,9 @@ type Config struct {
 	readCacheReserved map[string]int64
 	// readCacheStatfs is statfs on the cache root; tests replace it.
 	readCacheStatfs func(path string) (total uint64, err error)
+	// readCacheAcct is the background loop's latest accounts; nil until its
+	// first pass.
+	readCacheAcct *readCacheAccounts
 
 	// EncryptionKeyFile is the path to the shared AES-256 master key for at-rest
 	// encryption. Empty → cleartext mode (legacy).
@@ -869,7 +872,7 @@ func (cfg *Config) Run(nc *nats.Conn) error {
 	}
 
 	cfg.RecoverMountedVolumes(context.Background(), nc)
-	cfg.startReadCacheSweeper(context.Background())
+	cfg.startReadCacheLoop(context.Background())
 
 	slog.Info("Waiting for EBS events", "node", cfg.NodeName)
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,19 +19,32 @@ import (
 // Read cache sizing. A volume's cap is 25% of its size, between 1 GiB and
 // 16 GiB, within 20% of the cache filesystem shared by every volume.
 const (
-	readCacheRootName   = "viperblock-read-cache"
-	readCacheMarker     = ".read-cache"
-	readCacheUsage      = ".usage"
-	readCacheTrash      = ".trash-"
-	readCacheSharePct   = 20
-	readCacheVolumePct  = 25
-	readCacheMinMB      = 1024
-	readCacheMaxMB      = 16 * 1024
-	readCacheFloorMB    = 256
-	readCacheMaxVolumes = 256
-	readCacheSweepEvery = time.Hour
-	readCacheIdleAge    = 6 * time.Hour
+	readCacheRootName     = "viperblock-read-cache"
+	readCacheMarker       = ".read-cache"
+	readCacheUsage        = ".usage"
+	readCacheTrash        = ".trash-"
+	readCacheSharePct     = 20
+	readCacheVolumePct    = 25
+	readCacheMinMB        = 1024
+	readCacheMaxMB        = 16 * 1024
+	readCacheFloorMB      = 256
+	readCacheMaxVolumes   = 256
+	readCacheAccountEvery = time.Minute
+	readCacheSweepEvery   = time.Hour
+	readCacheIdleAge      = 6 * time.Hour
 )
+
+var (
+	readCacheSubdir   = regexp.MustCompile(`^[0-9a-f]{2}$`)
+	readCacheUnitName = regexp.MustCompile(`^[0-9a-f]+-[0-9]+(\.tmp)?$`)
+)
+
+// readCacheAccounts is the background view of what the cache root holds and
+// which nbdkit processes run with a cache, so a mount never scans either.
+type readCacheAccounts struct {
+	usageMB map[string]int64 // usage mark of each cache directory
+	liveMB  map[string]int64 // cap of each running nbdkit with a cache
+}
 
 // readCacheRoot is the directory that holds one cache directory per volume.
 // It is always a readCacheRootName child, a name no volume ID can have.
@@ -45,9 +59,9 @@ func (cfg *Config) readCacheRoot() string {
 	return filepath.Join(base, readCacheRootName)
 }
 
-// checkReadCacheRoot refuses a root that is a symbolic link, or whose parent
-// is inside base_dir or wal_base_dir without being one of them: there it
-// could be a volume's state directory.
+// checkReadCacheRoot refuses a root that is a symbolic link, that is or
+// contains base_dir or wal_base_dir, or whose parent is inside one of them
+// without being it: there it could be a volume's state directory.
 func (cfg *Config) checkReadCacheRoot(root string) error {
 	fi, err := os.Lstat(root)
 	if err != nil {
@@ -56,10 +70,11 @@ func (cfg *Config) checkReadCacheRoot(root string) error {
 	if !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
 		return fmt.Errorf("read cache root %s is not a plain directory", root)
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(root))
+	resolved, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return err
 	}
+	parent := filepath.Dir(resolved)
 	var bases []string
 	for _, base := range []string{cfg.BaseDir, cfg.WALBaseDir} {
 		if base == "" {
@@ -69,10 +84,15 @@ func (cfg *Config) checkReadCacheRoot(root string) error {
 		if err != nil {
 			b = filepath.Clean(base)
 		}
+		if within(b, resolved) {
+			return fmt.Errorf("read cache root %s is or contains %s", resolved, b)
+		}
+		bases = append(bases, b)
+	}
+	for _, b := range bases {
 		if parent == b {
 			return nil
 		}
-		bases = append(bases, b)
 	}
 	for _, b := range bases {
 		if within(parent, b) {
@@ -103,18 +123,15 @@ func statfsTotal(path string) (uint64, error) {
 }
 
 // reserveReadCache decides a mounting volume's read cache and holds its cap
-// in the budget until releaseReadCache. An empty directory means no cache.
+// in the budget until releaseReadCache. It works from the accounts the
+// background loop keeps and does no scan. An empty directory means no cache.
 func (cfg *Config) reserveReadCache(ctx context.Context, volumeName string, sizeBytes uint64, readOnly bool) (string, int64) {
 	if !cfg.ReadCache || cfg.masterKey == nil || readOnly || isAuxVolume(volumeName) {
 		return "", 0
 	}
 	root := cfg.readCacheRoot()
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		slog.WarnContext(ctx, "read cache: cannot make root, mounting without it", "root", root, "err", err)
-		return "", 0
-	}
 	if err := cfg.checkReadCacheRoot(root); err != nil {
-		slog.WarnContext(ctx, "read cache: unsafe root, mounting without it", "err", err)
+		slog.InfoContext(ctx, "read cache: root not ready, mounting without it", "err", err)
 		return "", 0
 	}
 	statfs := cfg.readCacheStatfs
@@ -129,7 +146,11 @@ func (cfg *Config) reserveReadCache(ctx context.Context, volumeName string, size
 
 	cfg.readCacheMu.Lock()
 	defer cfg.readCacheMu.Unlock()
-	used, cached := cfg.readCacheCommittedMB(root, volumeName)
+	if cfg.readCacheAcct == nil {
+		slog.InfoContext(ctx, "read cache: accounts not ready, mounting without it", "volume", volumeName)
+		return "", 0
+	}
+	used, cached := cfg.readCacheChargedMB(volumeName)
 	budget := int64(total>>20)*readCacheSharePct/100 - used
 	mb := min(readCacheCapMB(sizeBytes), budget)
 	if mb < readCacheFloorMB || cached >= readCacheMaxVolumes {
@@ -151,39 +172,102 @@ func (cfg *Config) releaseReadCache(volumeName string) {
 	cfg.readCacheMu.Unlock()
 }
 
-// readCacheCommittedMB sums the caps of mounted and reserved volumes and the
-// usage marks of kept caches. It lists only the root and reads only each
-// cache's usage file, so its cost does not grow with a cache's size.
-// Caller holds readCacheMu.
-func (cfg *Config) readCacheCommittedMB(root, exclude string) (usedMB int64, cached int) {
-	live := map[string]bool{exclude: true}
+// readCacheChargedMB charges every volume but exclude the larger of the bytes
+// its cache directory holds and the cap it runs with, so kept files count
+// until they are gone. Caller holds readCacheMu.
+func (cfg *Config) readCacheChargedMB(exclude string) (usedMB int64, cached int) {
+	charge := map[string]int64{}
+	capOf := map[string]int64{}
+	for name, mb := range cfg.readCacheAcct.usageMB {
+		charge[name] = mb
+	}
+	for name, mb := range cfg.readCacheAcct.liveMB {
+		capOf[name] = max(capOf[name], mb)
+	}
 	cfg.mu.Lock()
 	for _, mv := range cfg.MountedVolumes {
-		if mv.ReadCacheMB > 0 && mv.Name != exclude {
-			usedMB += mv.ReadCacheMB
-			cached++
-		}
-		live[mv.Name] = true
+		capOf[mv.Name] = max(capOf[mv.Name], mv.ReadCacheMB)
 	}
 	cfg.mu.Unlock()
 	for name, mb := range cfg.readCacheReserved {
-		if name != exclude {
-			usedMB += mb
+		capOf[name] = max(capOf[name], mb)
+	}
+	for name, mb := range capOf {
+		charge[name] = max(charge[name], mb)
+		if mb > 0 && name != exclude {
 			cached++
 		}
-		live[name] = true
+	}
+	for name, mb := range charge {
+		if name != exclude {
+			usedMB += mb
+		}
+	}
+	return usedMB, cached
+}
+
+// startReadCacheLoop keeps the accounts and removes kept caches of volumes not
+// in use here: all of them at start, then hourly those idle for
+// readCacheIdleAge. It runs in its own goroutine, so no reply waits for it.
+func (cfg *Config) startReadCacheLoop(ctx context.Context) {
+	if !cfg.ReadCache {
+		return
+	}
+	go func() {
+		cfg.sweepReadCache(ctx, 0)
+		cfg.refreshReadCacheAccounts(ctx)
+		account := time.NewTicker(readCacheAccountEvery)
+		sweep := time.NewTicker(readCacheSweepEvery)
+		defer account.Stop()
+		defer sweep.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-account.C:
+				cfg.refreshReadCacheAccounts(ctx)
+			case <-sweep.C:
+				cfg.sweepReadCache(ctx, readCacheIdleAge)
+				cfg.refreshReadCacheAccounts(ctx)
+			}
+		}
+	}()
+}
+
+// liveReadCaches returns every volume a running nbdkit serves, adopted by this
+// daemon or not, with the read cache cap it started with (0 for none).
+func (cfg *Config) liveReadCaches() map[string]int64 {
+	live := map[string]int64{}
+	for _, disc := range scanNbdkitProcs(cfg.procScanRoot()) {
+		live[disc.Volume] = max(live[disc.Volume], disc.ReadCacheMB)
+	}
+	return live
+}
+
+// refreshReadCacheAccounts reads each cache directory's usage mark and the
+// running nbdkit processes, then publishes both for reserveReadCache.
+func (cfg *Config) refreshReadCacheAccounts(ctx context.Context) {
+	acct := &readCacheAccounts{usageMB: map[string]int64{}, liveMB: cfg.liveReadCaches()}
+	root := cfg.readCacheRoot()
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		slog.WarnContext(ctx, "read cache: cannot make root", "root", root, "err", err)
+		return
+	}
+	if err := cfg.checkReadCacheRoot(root); err != nil {
+		slog.WarnContext(ctx, "read cache: unsafe root, cache off", "err", err)
+		return
 	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
-		return usedMB, cached
+		return
 	}
 	defer r.Close()
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return usedMB, cached
+		return
 	}
 	for _, e := range entries {
-		if !e.IsDir() || live[e.Name()] {
+		if !e.IsDir() {
 			continue
 		}
 		b, err := r.ReadFile(filepath.Join(e.Name(), readCacheUsage))
@@ -191,37 +275,75 @@ func (cfg *Config) readCacheCommittedMB(root, exclude string) (usedMB int64, cac
 			continue
 		}
 		n, _ := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		usedMB += (max(n, 0) + 1<<20 - 1) >> 20
+		acct.usageMB[e.Name()] = (max(n, 0) + 1<<20 - 1) >> 20
 	}
-	return usedMB, cached
+	cfg.readCacheMu.Lock()
+	cfg.readCacheAcct = acct
+	cfg.readCacheMu.Unlock()
 }
 
-// startReadCacheSweeper removes kept caches of volumes not mounted here: all
-// of them at start, then hourly those idle for readCacheIdleAge. It runs in
-// its own goroutine, so no reply waits for it.
-func (cfg *Config) startReadCacheSweeper(ctx context.Context) {
-	if !cfg.ReadCache {
-		return
+// ownedReadCache reports whether a root child holds only what the plugin
+// writes: the marker, the usage files and hash directories of unit files.
+func ownedReadCache(r *os.Root, name string) bool {
+	if m, err := r.Lstat(filepath.Join(name, readCacheMarker)); err != nil || !m.Mode().IsRegular() {
+		return false
 	}
-	go func() {
-		cfg.sweepReadCache(ctx, 0)
-		t := time.NewTicker(readCacheSweepEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				cfg.sweepReadCache(ctx, readCacheIdleAge)
+	d, err := r.Open(name)
+	if err != nil {
+		return false
+	}
+	entries, err := d.ReadDir(-1)
+	_ = d.Close()
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		n := e.Name()
+		switch {
+		case e.Type().IsRegular() && (n == readCacheMarker || n == readCacheUsage || n == readCacheUsage+".tmp"):
+		case e.IsDir() && readCacheSubdir.MatchString(n):
+			if !ownedUnitDir(r, filepath.Join(name, n)) {
+				return false
 			}
+		default:
+			return false
 		}
-	}()
+	}
+	return true
 }
 
-// sweepReadCache removes each direct child of the cache root that is a real
-// directory holding the cache marker, whose volume is neither mounted nor
-// mounting, and whose usage file is older than minAge. It works inside an
-// os.Root and never follows a symbolic link out of the root.
+func ownedUnitDir(r *os.Root, dir string) bool {
+	d, err := r.Open(dir)
+	if err != nil {
+		return false
+	}
+	entries, err := d.ReadDir(-1)
+	_ = d.Close()
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !readCacheUnitName.MatchString(e.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
+// idleSince is when a cache was last written: its usage file, or its marker
+// when it has no usage file.
+func idleSince(r *os.Root, name string) (time.Time, bool) {
+	for _, f := range []string{readCacheUsage, readCacheMarker} {
+		if fi, err := r.Lstat(filepath.Join(name, f)); err == nil {
+			return fi.ModTime(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// sweepReadCache removes each root child that the plugin owns, whose volume is
+// not mounted, mounting or served by any running nbdkit, and that has been idle
+// at least minAge. A child is renamed under the lock and removed after it.
 func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int {
 	root := cfg.readCacheRoot()
 	if err := cfg.checkReadCacheRoot(root); err != nil {
@@ -239,27 +361,26 @@ func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int
 	if err != nil {
 		return 0
 	}
-	removed := 0
+	live := cfg.liveReadCaches()
 	var trash []string
 	for _, e := range entries {
 		name := e.Name()
-		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
+		if !e.IsDir() || !ownedReadCache(r, name) {
 			continue
 		}
 		if strings.HasPrefix(name, readCacheTrash) {
 			trash = append(trash, name)
 			continue
 		}
-		if m, err := r.Lstat(filepath.Join(name, readCacheMarker)); err != nil || !m.Mode().IsRegular() {
+		if _, ok := live[name]; ok {
 			continue
 		}
 		if minAge > 0 {
-			u, err := r.Lstat(filepath.Join(name, readCacheUsage))
-			if err != nil || time.Since(u.ModTime()) < minAge {
+			since, ok := idleSince(r, name)
+			if !ok || time.Since(since) < minAge {
 				continue
 			}
 		}
-		// Renamed under the lock, so a mount cannot start on it; removed after.
 		cfg.readCacheMu.Lock()
 		_, reserved := cfg.readCacheReserved[name]
 		_, mounted := findMountedVolume(cfg, name)
@@ -271,6 +392,7 @@ func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int
 		}
 		cfg.readCacheMu.Unlock()
 	}
+	removed := 0
 	for _, t := range trash {
 		if err := r.RemoveAll(t); err != nil {
 			slog.WarnContext(ctx, "read cache: sweep could not remove a cache", "dir", t, "err", err)
@@ -279,7 +401,7 @@ func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int
 		removed++
 	}
 	if removed > 0 {
-		slog.InfoContext(ctx, "read cache: removed caches of volumes not mounted here", "count", removed)
+		slog.InfoContext(ctx, "read cache: removed caches of volumes not in use here", "count", removed)
 	}
 	return removed
 }

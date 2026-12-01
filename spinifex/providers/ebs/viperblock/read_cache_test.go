@@ -14,18 +14,21 @@ import (
 
 const rcGiB = uint64(1) << 30
 
-// readCacheConfig is a node with the cache on, a key, and a cache filesystem
-// of totalGiB.
+// readCacheConfig is a node with the cache on, a key, an empty process table
+// and a cache filesystem of totalGiB, with its accounts taken once.
 func readCacheConfig(t *testing.T, totalGiB uint64) *Config {
 	t.Helper()
 	base := t.TempDir()
-	return &Config{
+	cfg := &Config{
 		BaseDir:         base,
 		WALBaseDir:      filepath.Join(base, "wal"),
 		ReadCache:       true,
 		masterKey:       testMasterKey(t),
+		procRoot:        t.TempDir(),
 		readCacheStatfs: func(string) (uint64, error) { return totalGiB * rcGiB, nil },
 	}
+	cfg.refreshReadCacheAccounts(t.Context())
+	return cfg
 }
 
 // keptCache makes a cache directory as a previous mount leaves it.
@@ -35,10 +38,17 @@ func keptCache(t *testing.T, root, volume string, usage int64, age time.Duration
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "ab"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, readCacheMarker), nil, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, readCacheUsage), []byte(strconv.FormatInt(usage, 10)), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "ab", "unit-262144"), []byte("x"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ab", "6b23302d-262144"), []byte("x"), 0o600))
 	old := time.Now().Add(-age)
 	require.NoError(t, os.Chtimes(filepath.Join(dir, readCacheUsage), old, old))
+	require.NoError(t, os.Chtimes(filepath.Join(dir, readCacheMarker), old, old))
 	return dir
+}
+
+func liveNbdkit(t *testing.T, cfg *Config, pid int, volume string, capMB int64) {
+	t.Helper()
+	writeProcFixture(t, cfg.procRoot, pid, nbdkitComm, []string{"nbdkit", "--unix", "/run/" + volume + ".sock",
+		"/p/" + vbPluginSuffix, "volume=" + volume, "read_cache_mb=" + strconv.FormatInt(capMB, 10)})
 }
 
 func TestReadCacheCapMB(t *testing.T) {
@@ -58,10 +68,11 @@ func TestReserveReadCacheOnlyForEncryptedWritableMainVolumes(t *testing.T) {
 	assert.Equal(t, int64(5120), mb)
 
 	for name, mut := range map[string]func(*Config) (string, bool){
-		"off":        func(c *Config) (string, bool) { c.ReadCache = false; return "vol-b", false },
-		"cleartext":  func(c *Config) (string, bool) { c.masterKey = nil; return "vol-b", false },
-		"read-only":  func(c *Config) (string, bool) { return "vol-b", true },
-		"efi volume": func(c *Config) (string, bool) { return "vol-b-efi", false },
+		"off":             func(c *Config) (string, bool) { c.ReadCache = false; return "vol-b", false },
+		"cleartext":       func(c *Config) (string, bool) { c.masterKey = nil; return "vol-b", false },
+		"read-only":       func(c *Config) (string, bool) { return "vol-b", true },
+		"efi volume":      func(c *Config) (string, bool) { return "vol-b-efi", false },
+		"no accounts yet": func(c *Config) (string, bool) { c.readCacheAcct = nil; return "vol-b", false },
 	} {
 		c := readCacheConfig(t, 1000)
 		volume, ro := mut(c)
@@ -74,9 +85,8 @@ func TestReserveReadCacheOnlyForEncryptedWritableMainVolumes(t *testing.T) {
 func TestReserveReadCacheStaysWithinTheBudget(t *testing.T) {
 	ctx := t.Context()
 	cfg := readCacheConfig(t, 100) // budget 20 GiB
-	root := cfg.readCacheRoot()
-	require.NoError(t, os.MkdirAll(root, 0o700))
-	keptCache(t, root, "vol-kept", 3<<30, time.Minute) // kept bytes count
+	keptCache(t, cfg.readCacheRoot(), "vol-kept", 3<<30, time.Minute)
+	cfg.refreshReadCacheAccounts(ctx)
 
 	cfg.MountedVolumes = []MountedVolume{{Name: "vol-m", ReadCacheMB: 8192}}
 	_, mb := cfg.reserveReadCache(ctx, "vol-a", 100*rcGiB, false)
@@ -88,6 +98,21 @@ func TestReserveReadCacheStaysWithinTheBudget(t *testing.T) {
 	cfg.releaseReadCache("vol-a")
 	_, mb = cfg.reserveReadCache(ctx, "vol-b", 100*rcGiB, false)
 	assert.Positive(t, mb, "a failed mount gives its reservation back")
+}
+
+// TestReserveReadCacheChargesKeptBytesOfMountedVolumes covers a read-only
+// mount with kept files and a writable mount whose cap is smaller than the
+// files it kept: both are charged their files until those are gone.
+func TestReserveReadCacheChargesKeptBytesOfMountedVolumes(t *testing.T) {
+	ctx := t.Context()
+	cfg := readCacheConfig(t, 100) // budget 20 GiB
+	root := cfg.readCacheRoot()
+	keptCache(t, root, "vol-ro", 6<<30, time.Minute)
+	keptCache(t, root, "vol-small", 8<<30, time.Minute)
+	cfg.refreshReadCacheAccounts(ctx)
+	cfg.MountedVolumes = []MountedVolume{{Name: "vol-ro", ReadOnly: true}, {Name: "vol-small", ReadCacheMB: 1024}}
+	_, mb := cfg.reserveReadCache(ctx, "vol-a", 100*rcGiB, false)
+	assert.Equal(t, int64(20480-6144-8192), mb)
 }
 
 func TestReserveReadCacheConcurrentMountsShareOneBudget(t *testing.T) {
@@ -109,16 +134,15 @@ func TestReserveReadCacheConcurrentMountsShareOneBudget(t *testing.T) {
 	assert.Positive(t, total)
 }
 
-// TestReserveReadCacheDoesNotListCacheDirectories pins that the mount reads
-// only each kept cache's usage file. A cache directory that cannot be listed
-// does not stop or slow the decision.
-func TestReserveReadCacheDoesNotListCacheDirectories(t *testing.T) {
+// TestReserveReadCacheDoesNotScan pins that a mount reads no directory and no
+// process table: with the root unlistable it decides from the accounts.
+func TestReserveReadCacheDoesNotScan(t *testing.T) {
 	cfg := readCacheConfig(t, 100)
-	root := cfg.readCacheRoot()
-	require.NoError(t, os.MkdirAll(root, 0o700))
-	dir := keptCache(t, root, "vol-kept", 2<<30, time.Minute)
-	require.NoError(t, os.Chmod(filepath.Join(dir, "ab"), 0))
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "ab"), 0o700) })
+	keptCache(t, cfg.readCacheRoot(), "vol-kept", 2<<30, time.Minute)
+	cfg.refreshReadCacheAccounts(t.Context())
+	require.NoError(t, os.Chmod(cfg.readCacheRoot(), 0))
+	t.Cleanup(func() { _ = os.Chmod(cfg.readCacheRoot(), 0o700) })
+	cfg.procRoot = filepath.Join(t.TempDir(), "missing")
 
 	begin := time.Now()
 	_, mb := cfg.reserveReadCache(t.Context(), "vol-a", 100*rcGiB, false)
@@ -140,6 +164,7 @@ func TestReadCacheRootCheck(t *testing.T) {
 	} {
 		cfg := readCacheConfig(t, 1000)
 		cfg.ReadCacheDir = c.dir(cfg.BaseDir)
+		cfg.refreshReadCacheAccounts(ctx)
 		dir, _ := cfg.reserveReadCache(ctx, "vol-a", 20*rcGiB, false)
 		assert.Equal(t, c.safe, dir != "", name)
 	}
@@ -154,10 +179,18 @@ func TestReadCacheRootCheck(t *testing.T) {
 	assert.Zero(t, cfg.sweepReadCache(ctx, 0))
 }
 
-// TestSweepReadCacheKeepsVolumeState sets the cache root on the volume state
-// directories and checks that an unmounted volume's unsealed WAL survives.
+// TestSweepReadCacheKeepsVolumeState checks that an unmounted volume's
+// unsealed WAL survives the sweep: beside the cache root, inside a root that
+// overlaps wal_base_dir, in a directory with an old marker, and in an
+// unmarked trash directory.
 func TestSweepReadCacheKeepsVolumeState(t *testing.T) {
 	ctx := t.Context()
+	unsealed := func(dir string) string {
+		wal := filepath.Join(dir, "wal", "chunks", "wal.00000001.bin")
+		require.NoError(t, os.MkdirAll(filepath.Dir(wal), 0o700))
+		require.NoError(t, os.WriteFile(wal, []byte("unsealed"), 0o600))
+		return wal
+	}
 	for _, where := range []string{"base_dir", "wal_base_dir"} {
 		cfg := readCacheConfig(t, 1000)
 		stateDir := cfg.BaseDir
@@ -165,9 +198,7 @@ func TestSweepReadCacheKeepsVolumeState(t *testing.T) {
 			stateDir = cfg.WALBaseDir
 		}
 		cfg.ReadCacheDir = stateDir
-		wal := filepath.Join(stateDir, "vol-a", "wal", "chunks", "wal.00000001.bin")
-		require.NoError(t, os.MkdirAll(filepath.Dir(wal), 0o700))
-		require.NoError(t, os.WriteFile(wal, []byte("unsealed"), 0o600))
+		beside := unsealed(filepath.Join(stateDir, "vol-a"))
 
 		root := cfg.readCacheRoot()
 		require.NoError(t, os.MkdirAll(root, 0o700))
@@ -175,26 +206,62 @@ func TestSweepReadCacheKeepsVolumeState(t *testing.T) {
 		keptCache(t, root, "vol-mounted", 1<<20, time.Minute)
 		require.NoError(t, os.MkdirAll(filepath.Join(root, "no-marker"), 0o700))
 		require.NoError(t, os.Symlink(filepath.Join(stateDir, "vol-a"), filepath.Join(root, "vol-link")))
+		marked := keptCache(t, root, "vol-old", 1<<20, time.Minute)
+		inMarked := unsealed(marked)
+		trash := filepath.Join(root, readCacheTrash+"x")
+		inTrash := unsealed(trash)
 		cfg.MountedVolumes = []MountedVolume{{Name: "vol-mounted"}}
 
 		assert.Equal(t, 1, cfg.sweepReadCache(ctx, 0), where)
-		assert.FileExists(t, wal, where)
+		assert.FileExists(t, beside, where)
+		assert.FileExists(t, inMarked, "a marked directory with other files is not a cache: "+where)
+		assert.FileExists(t, inTrash, "an unmarked trash directory stays: "+where)
 		assert.NoDirExists(t, filepath.Join(root, "vol-a"), where)
 		assert.DirExists(t, filepath.Join(root, "vol-mounted"), where)
 		assert.DirExists(t, filepath.Join(root, "no-marker"), where)
-		assert.FileExists(t, filepath.Join(root, "vol-link", "wal", "chunks", "wal.00000001.bin"), where)
 	}
+
+	// wal_base_dir is itself a former cache root.
+	cfg := readCacheConfig(t, 1000)
+	parent := t.TempDir()
+	cfg.WALBaseDir = filepath.Join(parent, readCacheRootName)
+	cfg.ReadCacheDir = parent
+	wal := unsealed(filepath.Join(cfg.WALBaseDir, "vol-a"))
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.WALBaseDir, "vol-a", readCacheMarker), nil, 0o600))
+	assert.Zero(t, cfg.sweepReadCache(ctx, 0))
+	assert.FileExists(t, wal)
+	dir, _ := cfg.reserveReadCache(ctx, "vol-b", 20*rcGiB, false)
+	assert.Empty(t, dir, "a root equal to wal_base_dir is refused")
+}
+
+// TestSweepReadCacheSparesALiveExport keeps the cache of a volume that a
+// running nbdkit serves although this daemon did not adopt it, and charges
+// its cap in the budget.
+func TestSweepReadCacheSparesALiveExport(t *testing.T) {
+	ctx := t.Context()
+	cfg := readCacheConfig(t, 100)
+	root := cfg.readCacheRoot()
+	keptCache(t, root, "vol-live", 1<<20, 7*time.Hour)
+	liveNbdkit(t, cfg, 4242, "vol-live", 8192)
+	assert.Zero(t, cfg.sweepReadCache(ctx, 0))
+	assert.DirExists(t, filepath.Join(root, "vol-live"))
+
+	cfg.refreshReadCacheAccounts(ctx)
+	_, mb := cfg.reserveReadCache(ctx, "vol-a", 100*rcGiB, false)
+	assert.Equal(t, int64(20480-8192), mb)
 }
 
 func TestSweepReadCacheIdleAge(t *testing.T) {
 	cfg := readCacheConfig(t, 1000)
 	root := cfg.readCacheRoot()
-	require.NoError(t, os.MkdirAll(root, 0o700))
 	keptCache(t, root, "vol-recent", 1<<20, time.Hour)
 	keptCache(t, root, "vol-idle", 1<<20, 7*time.Hour)
-	assert.Equal(t, 1, cfg.sweepReadCache(t.Context(), readCacheIdleAge))
+	noUsage := keptCache(t, root, "vol-no-usage", 1<<20, 7*time.Hour)
+	require.NoError(t, os.Remove(filepath.Join(noUsage, readCacheUsage)))
+	assert.Equal(t, 2, cfg.sweepReadCache(t.Context(), readCacheIdleAge))
 	assert.DirExists(t, filepath.Join(root, "vol-recent"))
 	assert.NoDirExists(t, filepath.Join(root, "vol-idle"))
+	assert.NoDirExists(t, noUsage, "a cache with no usage file ages by its marker")
 }
 
 func TestParseNbdkitCmdlineReadsReadCacheCap(t *testing.T) {

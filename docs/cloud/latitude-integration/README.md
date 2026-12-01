@@ -84,7 +84,7 @@ You need:
 The API keys page in the latitude.sh dashboard:
 
 <p align="center">
-  <img src="../../.github/assets/images/latitude/latitude-api-keys.png" alt="latitude.sh API Keys page, showing a list of API keys" width="900">
+  <img src="../../../.github/assets/images/latitude/latitude-api-keys.png" alt="latitude.sh API Keys page, showing a list of API keys" width="900">
 </p>
 <p align="center"><em>Create a latitude.sh API key in the dashboard.</em></p>
 
@@ -117,7 +117,7 @@ OpenTofu or Terraform creates a project, an SSH key, the server and one Elastic 
 The script then installs Spinifex on the server over SSH and starts it.
 
 <p align="center">
-  <img src="../../.github/assets/diagrams/latitude-deployment.svg" alt="Spinifex on latitude.sh: deploy-latitude.sh calls the latitude.sh API to create a project, a bare-metal server and an Elastic IP, then installs Spinifex on the node over SSH; the Elastic IP routes customer traffic to a guest in a public subnet on the node" width="900">
+  <img src="../../../.github/assets/diagrams/latitude-deployment.svg" alt="Spinifex on latitude.sh: deploy-latitude.sh calls the latitude.sh API to create a project, a bare-metal server and an Elastic IP, then installs Spinifex on the node over SSH; the Elastic IP routes customer traffic to a guest in a public subnet on the node" width="900">
 </p>
 <p align="center"><em>One bare-metal node, with an Elastic IP routed to a guest in a public subnet.</em></p>
 
@@ -170,14 +170,14 @@ In the latitude.sh dashboard, the server is in the project `spinifex-default`, u
 It is the server that runs Spinifex, and the AWS workloads you create on it run inside it.
 
 <p align="center">
-  <img src="../../.github/assets/images/latitude/latitude-servers.png" alt="latitude.sh project Servers page, showing the Spinifex node" width="900">
+  <img src="../../../.github/assets/images/latitude/latitude-servers.png" alt="latitude.sh project Servers page, showing the Spinifex node" width="900">
 </p>
 <p align="center"><em>The Spinifex node in the latitude.sh dashboard.</em></p>
 
 The Elastic IP is under **Network**, then **IP addresses**:
 
 <p align="center">
-  <img src="../../.github/assets/images/latitude/latitude-elastic-ip.png" alt="latitude.sh Elastic IPs page, showing the address the deployment created" width="900">
+  <img src="../../../.github/assets/images/latitude/latitude-elastic-ip.png" alt="latitude.sh Elastic IPs page, showing the address the deployment created" width="900">
 </p>
 <p align="center"><em>The Elastic IP the deployment created, which Spinifex hands to your first public instance.</em></p>
 
@@ -208,7 +208,7 @@ aws_access_key_id = <access-key>
 aws_secret_access_key = <secret-key>
 ```
 
-The browser must trust the cluster's certificate authority before the console login works, as [Setting Up Your Cluster](../admin/setting-up-your-cluster/README.md#trust-the-self-signed-certificate-required) explains.
+The browser must trust the cluster's certificate authority before the console login works, as [Setting Up Your Cluster](../../admin/setting-up-your-cluster/README.md#trust-the-self-signed-certificate-required) explains.
 The deploy already saved the CA as `~/.spinifex/latitude-default-ca.pem`, which you can import instead of downloading it.
 
 Use these to sign in to the web console at the `console` address the deploy printed, `https://<node1 address>:3000/`.
@@ -223,7 +223,7 @@ aws ec2 describe-instance-types
 If this returns a list of available instance types, your installation is working.
 
 <p align="center">
-  <img src="../../.github/assets/images/latitude/spinifex-console.png" alt="Spinifex Web UI" width="900">
+  <img src="../../../.github/assets/images/latitude/spinifex-console.png" alt="Spinifex Web UI" width="900">
 </p>
 <p align="center"><em>The Spinifex web console, on port 3000 of the node.</em></p>
 
@@ -266,7 +266,7 @@ When it finishes, it prints `public_ip`, which equals the deploy's `elastic_ip`,
 Open `web_url` in a browser, or fetch it with `curl`, and the page reads "Hello from Spinifex!".
 
 <p align="center">
-  <img src="../../.github/assets/images/latitude/spinifex-instance-topology.png" alt="Spinifex console topology view of the website instance in its VPC, with its public address" width="900">
+  <img src="../../../.github/assets/images/latitude/spinifex-instance-topology.png" alt="Spinifex console topology view of the website instance in its VPC, with its public address" width="900">
 </p>
 <p align="center"><em>The website instance in its VPC, as the Spinifex console shows it.</em></p>
 

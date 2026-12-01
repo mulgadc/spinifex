@@ -85,7 +85,7 @@ You need:
 The API key page, with the key and the temporary `0.0.0.0/0` entry in its access control list:
 
 <p align="center">
-  <img src="../../.github/assets/images/vultr/vultr-api-keys.png" alt="Vultr API Access page, showing an API key and an access control list that allows 0.0.0.0/0" width="900">
+  <img src="../../../.github/assets/images/vultr/vultr-api-keys.png" alt="Vultr API Access page, showing an API key and an access control list that allows 0.0.0.0/0" width="900">
 </p>
 <p align="center"><em>Create a Vultr API key in the web console, with 0.0.0.0/0 allowed until the deploy finishes.</em></p>
 
@@ -123,7 +123,7 @@ OpenTofu or Terraform creates a private Vultr VPC and the nodes.
 The script then installs Spinifex on every node over SSH and forms the cluster.
 
 <p align="center">
-  <img src="../../.github/assets/diagrams/vultr-deployment.svg" alt="Spinifex on Vultr: deploy-vultr.sh builds a Vultr VPC with one or three nodes, which cluster over the private network, call the Vultr API for reserved IPs, and run EC2, load balancers, EKS, ECS, RDS, S3, EBS and IAM across the fleet" width="900">
+  <img src="../../../.github/assets/diagrams/vultr-deployment.svg" alt="Spinifex on Vultr: deploy-vultr.sh builds a Vultr VPC with one or three nodes, which cluster over the private network, call the Vultr API for reserved IPs, and run EC2, load balancers, EKS, ECS, RDS, S3, EBS and IAM across the fleet" width="900">
 </p>
 <p align="center"><em>One node or three in a private Vultr VPC, running AWS services across the fleet.</em></p>
 
@@ -189,7 +189,7 @@ Each is named `spinifex-<deployment>-nodeN` and tagged `spinifex` and `deploymen
 These are the servers that run Spinifex, and the AWS workloads and services you create on it run inside them.
 
 <p align="center">
-  <img src="../../.github/assets/images/vultr/vultr-instances.png" alt="Vultr Instances page, showing Spinifex nodes named spinifex-deployment-nodeN with the spinifex and deployment tags" width="900">
+  <img src="../../../.github/assets/images/vultr/vultr-instances.png" alt="Vultr Instances page, showing Spinifex nodes named spinifex-deployment-nodeN with the spinifex and deployment tags" width="900">
 </p>
 <p align="center"><em>Spinifex nodes in the Vultr console, tagged with their deployment.</em></p>
 
@@ -255,7 +255,7 @@ The same profile is set up on node 1, if you prefer to work from there:
 If this returns a list of available instance types, your installation is working.
 
 <p align="center">
-  <img src="../../.github/assets/dashboard.webp" alt="Spinifex Web UI" width="900">
+  <img src="../../../.github/assets/dashboard.webp" alt="Spinifex Web UI" width="900">
 </p>
 <p align="center"><em>The Spinifex web console, on port 3000 of node 1.</em></p>
 

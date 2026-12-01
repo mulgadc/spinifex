@@ -73,7 +73,7 @@ Nodes run **Ubuntu 26.04**, resolved at plan time as the newest Canonical platfo
 
 **Terraform creates the OCI infrastructure:** the VCN, block volumes and both VNICs per node. The `validate-topology.sh` driver then waits for cloud-init, installs Spinifex, forms the cluster, configures the allocator and verifies it. That separation matters when a run needs to resume after a host-side failure.
 
-What sits underneath is in [Architecture and Operations](../oci-architecture/README.md), which also carries the IAM policy, the quotas, every variable and the troubleshooting.
+What sits underneath is in [Architecture and Operations](oci-architecture/README.md), which also carries the IAM policy, the quotas, every variable and the troubleshooting.
 
 ## Prerequisites
 
@@ -84,7 +84,7 @@ What sits underneath is in [Architecture and Operations](../oci-architecture/REA
 | **A runtime credential for the nodes**     | Separate from the above, and the subject of step 2: either an instance principal or a scoped API key. Without one a node comes up healthy and still cannot give any guest a public address |
 | **Terraform or OpenTofu, `git`, Python 3** | On your workstation. The Python helper is standard library only, so there is nothing to `pip install`                                                                                      |
 
-Check two quotas before you start, because both refuse at apply time rather than at plan time. **Reserved public IPs** are capped at 50 per region across the whole tenancy, and the **compute limit for your shape** starts at zero for bare metal on many new tenancies. [Quotas](../oci-architecture/README.md#quotas) has the commands.
+Check two quotas before you start, because both refuse at apply time rather than at plan time. **Reserved public IPs** are capped at 50 per region across the whole tenancy, and the **compute limit for your shape** starts at zero for bare metal on many new tenancies. [Quotas](oci-architecture/README.md#quotas) has the commands.
 
 An instance-principal deployment also needs capacity for **one additional OCI Dynamic Group**. Dynamic Groups are tenancy-wide Identity objects; the first-run command creates one named `<deployment_name>-nodes` and its policy.
 
@@ -192,7 +192,7 @@ export OCI_CLI_PROFILE=customprofile
 
 Spinifex calls the OCI API at runtime to register each guest's public address, so every node needs a credential that can manage private and public IPs in your compartment.
 
-There are two ways to provide OCI API access to Spinifex, and they differ in who has to authorise them rather than in what Spinifex is allowed to do. Both grant [the same four permissions](../oci-architecture/README.md#the-iam-policy).
+There are two ways to provide OCI API access to Spinifex, and they differ in who has to authorise them rather than in what Spinifex is allowed to do. Both grant [the same four permissions](oci-architecture/README.md#the-iam-policy).
 
 |                    | [2.1 Instance principal](#21-instance-principal-preferred) | [2.2 OCI IAM user](#22-oci-iam-user-with-scoped-permissions) |
 | ------------------ | ---------------------------------------------------------- | ------------------------------------------------------------ |
@@ -283,7 +283,7 @@ An email will be sent to the designated `$ADMIN_EMAIL` defined, you are required
 
 #### Grant the group its four permissions
 
-Spinifex calls [ten operations](../oci-architecture/README.md#the-iam-policy), and these four statements are what authorise them. This attaches the policy to `$CID`, the compartment you are deploying into.
+Spinifex calls [ten operations](oci-architecture/README.md#the-iam-policy), and these four statements are what authorise them. This attaches the policy to `$CID`, the compartment you are deploying into.
 
 ```bash
 oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
@@ -445,7 +445,7 @@ grep compartment_ocid terraform.auto.tfvars
 
 `--topology vm-single`, `vm-multi`, and `bm` select the default node count and compute shape. Values in `terraform.auto.tfvars` intentionally override those defaults. `compute_ocpus` and `compute_memory_in_gbs` size a VM flex shape and are ignored on a fixed bare-metal one.
 
-[Every Terraform variable](../oci-architecture/README.md#every-terraform-variable) has the full list.
+[Every Terraform variable](oci-architecture/README.md#every-terraform-variable) has the full list.
 
 > [!NOTE]
 > **Leave `node_client_cidr_allow_list` at its `0.0.0.0/0` default for now.** It is an OCI security-list rule covering the whole public subnet, and your guests' public addresses cross it too, so narrowing it to your own address cuts internet access to every guest rather than just to the node. [Harden it before production](#harden-it-before-production) locks the node down in the layer that can tell the two apart.
@@ -505,7 +505,7 @@ For the API-key path from [section 2.2](#22-advanced-oci-iam-user-with-scoped-pe
 
 ### Install Spinifex on existing OCI infrastructure
 
-Use this path when your team has already applied the [Terraform-only OCI configuration](../../scripts/terraform/oci-spx/README.md) and wants the validation driver to install and verify Spinifex without creating, changing, or destroying the OCI infrastructure.
+Use this path when your team has already applied the [Terraform-only OCI configuration](../../../scripts/terraform/oci-spx/README.md) and wants the validation driver to install and verify Spinifex without creating, changing, or destroying the OCI infrastructure.
 
 The Terraform apply must have produced its normal `hosts_file`, `compute_shape`, and `instance_principal` outputs. Its default local state file is `scripts/terraform/oci-spx/terraform.tfstate`.
 
@@ -646,7 +646,7 @@ ssh -i ~/.ssh/oci-spx ubuntu@"$(head -1 .validate-vm-multi/hosts)" \
 If this returns a list of available instance types, your installation is working.
 
 <p align="center">
-  <img src="../../.github/assets/dashboard.webp" alt="Spinifex Web UI" width="900">
+  <img src="../../../.github/assets/dashboard.webp" alt="Spinifex Web UI" width="900">
 </p>
 
 
@@ -660,7 +660,7 @@ Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import a
 
 ## Harden it before production
 
-The deployment comes up usable, not locked down. Three layers filter traffic here and the first job is telling them apart, which [Firewalls, in all three layers](../oci-architecture/README.md#firewalls-in-all-three-layers) does in full. The short version:
+The deployment comes up usable, not locked down. Three layers filter traffic here and the first job is telling them apart, which [Firewalls, in all three layers](oci-architecture/README.md#firewalls-in-all-three-layers) does in full. The short version:
 
 **1. Arm the Spinifex host firewall.** It is installed but not armed on this path. Arming it gives you the proper policy: the public plane open, the cluster plane scoped to peers only, and SSH scoped to a list you own.
 
@@ -714,7 +714,7 @@ provider "aws" {
 
 > **Use the node's private address, not its public one.** The node certificate carries no SAN for the public address, because that address is never on the wire: OCI NATs it to a private one. A call to `https://<public IP>:9999` fails TLS verification with _hostname doesn't match_. Run Terraform from a node, or from anything else inside the VCN.
 
-The [Terraform workbooks](../terraform-workbooks/nginx-alb/README.md) we ship are the worked examples. `e2e-cloudvendor-nightly` runs them on a single VM, on three VMs and on bare metal, publishing a table per topology on its own run page, so read that for the build you are installing.
+The [Terraform workbooks](../../terraform-workbooks/nginx-alb/README.md) we ship are the worked examples. `e2e-cloudvendor-nightly` runs them on a single VM, on three VMs and on bare metal, publishing a table per topology on its own run page, so read that for the build you are installing.
 
 **Oracle Linux guests.** Four Oracle Linux images are in the catalog, so you can run the distro your Oracle support contract covers:
 
@@ -909,13 +909,13 @@ Sweep everything tagged `spinifex-cluster=<cluster ID>` in the compartment after
 
 The deploy stops at the first failure and names the log it wrote, all under `.validate-<topology>/`. Add `--keep-on-fail` to leave a failed deployment up so you can log in and look. **It keeps billing** until you run `--destroy-only`.
 
-[Troubleshooting](../oci-architecture/README.md#troubleshooting) covers the symptoms worth knowing in advance, several of which point at the wrong layer on first reading:
+[Troubleshooting](oci-architecture/README.md#troubleshooting) covers the symptoms worth knowing in advance, several of which point at the wrong layer on first reading:
 
-- [If a deploy stage fails](../oci-architecture/README.md#if-a-deploy-stage-fails), and which log holds the answer
-- [A guest's public address is unreachable](../oci-architecture/README.md#a-guests-public-address-is-unreachable)
-- [A node that was fine and then was not](../oci-architecture/README.md#a-node-that-was-fine-and-then-was-not), where one command answers all of it
-- [Guests cannot reach instance metadata](../oci-architecture/README.md#guests-cannot-reach-instance-metadata), because OCI and AWS guests want the same address
-- [Addresses and quotas](../oci-architecture/README.md#addresses-and-quotas), including why a detached address still bills
+- [If a deploy stage fails](oci-architecture/README.md#if-a-deploy-stage-fails), and which log holds the answer
+- [A guest's public address is unreachable](oci-architecture/README.md#a-guests-public-address-is-unreachable)
+- [A node that was fine and then was not](oci-architecture/README.md#a-node-that-was-fine-and-then-was-not), where one command answers all of it
+- [Guests cannot reach instance metadata](oci-architecture/README.md#guests-cannot-reach-instance-metadata), because OCI and AWS guests want the same address
+- [Addresses and quotas](oci-architecture/README.md#addresses-and-quotas), including why a detached address still bills
 
 **The driver stops with `could not read the formation state of <host>` or `the hosts disagree`.**
 It stopped before it changed a host.
@@ -930,4 +930,4 @@ The node did not write `/var/lib/cloud/instance/boot-finished` within 20 minutes
 Log in and run `cloud-init status --long` to find the module that failed.
 Set `OCI_CLOUD_INIT_TIMEOUT` to a number of seconds to change the limit.
 
-Installing by hand instead of with Terraform is [Deploying without Terraform](../oci-architecture/README.md#deploying-without-terraform).
+Installing by hand instead of with Terraform is [Deploying without Terraform](oci-architecture/README.md#deploying-without-terraform).

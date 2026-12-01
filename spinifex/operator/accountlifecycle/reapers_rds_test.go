@@ -292,3 +292,78 @@ func TestRDSGroupsAreReapedAfterInstances(t *testing.T) {
 	assert.Equal(t, StagePlatform, reapers[indexOfKind(reapers, "rds-subnet-group")].Stage())
 	assert.Equal(t, StagePlatform, reapers[indexOfKind(reapers, "rds-parameter-group")].Stage())
 }
+
+// The server answers 100 records when none are asked for, so a listing that
+// stops at the first page hides the rest of the account from teardown.
+func TestRDSReapersListEveryPage(t *testing.T) {
+	fake := newFakeRDS(t)
+	fake.reply("rds.DescribeDBInstances",
+		rds.DescribeDBInstancesOutput{
+			DBInstances: []*rds.DBInstance{{DBInstanceIdentifier: aws.String("a"), DBInstanceStatus: aws.String("available")}},
+			Marker:      aws.String("m1"),
+		},
+		rds.DescribeDBInstancesOutput{
+			DBInstances: []*rds.DBInstance{{DBInstanceIdentifier: aws.String("b"), DBInstanceStatus: aws.String("available")}},
+		})
+	fake.reply("rds.DescribeDBSubnetGroups",
+		rds.DescribeDBSubnetGroupsOutput{
+			DBSubnetGroups: []*rds.DBSubnetGroup{{DBSubnetGroupName: aws.String("a")}},
+			Marker:         aws.String("m1"),
+		},
+		rds.DescribeDBSubnetGroupsOutput{DBSubnetGroups: []*rds.DBSubnetGroup{{DBSubnetGroupName: aws.String("b")}}})
+	// A first page of only engine defaults must not read as drained.
+	fake.reply("rds.DescribeDBParameterGroups",
+		rds.DescribeDBParameterGroupsOutput{
+			DBParameterGroups: []*rds.DBParameterGroup{{DBParameterGroupName: aws.String("default.postgres16")}},
+			Marker:            aws.String("m1"),
+		},
+		rds.DescribeDBParameterGroupsOutput{DBParameterGroups: []*rds.DBParameterGroup{{DBParameterGroupName: aws.String("b")}}})
+
+	instances, subnets, params := newRDSReapers(fake.nc)
+	ctx := testCtx(t)
+
+	found, err := instances.List(ctx, "000000000042")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, resourceIDs(found))
+	var instReq rds.DescribeDBInstancesInput
+	fake.requestAt(t, "rds.DescribeDBInstances", 1, &instReq)
+	assert.Equal(t, "m1", aws.StringValue(instReq.Marker))
+
+	found, err = subnets.List(ctx, "000000000042")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, resourceIDs(found))
+	var subnetReq rds.DescribeDBSubnetGroupsInput
+	fake.requestAt(t, "rds.DescribeDBSubnetGroups", 1, &subnetReq)
+	assert.Equal(t, "m1", aws.StringValue(subnetReq.Marker))
+
+	found, err = params.List(ctx, "000000000042")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b"}, resourceIDs(found))
+	var paramReq rds.DescribeDBParameterGroupsInput
+	fake.requestAt(t, "rds.DescribeDBParameterGroups", 1, &paramReq)
+	assert.Equal(t, "m1", aws.StringValue(paramReq.Marker))
+}
+
+// A page that fails after an earlier one succeeded fails the whole listing, so
+// a partial inventory is never offered to the drain loop as complete.
+func TestRDSInstanceReaperFailsOnALatePageError(t *testing.T) {
+	fake := newFakeRDS(t)
+	fake.reply("rds.DescribeDBInstances", rds.DescribeDBInstancesOutput{
+		DBInstances: []*rds.DBInstance{{DBInstanceIdentifier: aws.String("a"), DBInstanceStatus: aws.String("available")}},
+		Marker:      aws.String("m1"),
+	})
+	fake.failNext("rds.DescribeDBInstances", "", "InternalFailure")
+
+	instances, _, _ := newRDSReapers(fake.nc)
+	_, err := instances.List(testCtx(t), "000000000042")
+	require.Error(t, err)
+	assert.Len(t, fake.called(), 2, "the second page was asked for")
+}
+
+func resourceIDs(resources []Resource) []string {
+	ids := make([]string, 0, len(resources))
+	for _, r := range resources {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}

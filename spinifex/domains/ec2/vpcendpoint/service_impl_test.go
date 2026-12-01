@@ -623,3 +623,20 @@ func TestDescribeServices_RefusesForeignToken(t *testing.T) {
 	require.NoError(t, err, "the model sets no MaxResults range")
 	assert.Len(t, out.ServiceDetails, 1)
 }
+
+// AWS answers a MaxResults above 1000 with at most 1000 items, not an error.
+// The account quota keeps the listing far below 1000.
+func TestDescribe_AcceptsMaxResultsAbove1000(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ids := []string{f.create(t), f.create(t), f.create(t)}
+
+	out, err := f.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{MaxResults: aws.Int64(2000)}, testAccount)
+	require.NoError(t, err)
+	var got []string
+	for _, e := range out.VpcEndpoints {
+		got = append(got, aws.StringValue(e.VpcEndpointId))
+	}
+	assert.ElementsMatch(t, ids, got)
+	assert.Nil(t, out.NextToken)
+}

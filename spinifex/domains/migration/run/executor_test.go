@@ -418,6 +418,7 @@ func TestStaleFlushNeverErasesTheStoredPlan(t *testing.T) {
 // slowBlocks holds the first write until it is released and counts the writes that reach it.
 type slowBlocks struct {
 	datacopy.BlockTarget
+
 	mu      sync.Mutex
 	writes  int
 	entered chan struct{}

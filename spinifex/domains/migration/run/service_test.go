@@ -8,13 +8,13 @@ import (
 	"time"
 
 	awsv1 "github.com/aws/aws-sdk-go/aws"
+	v1sts "github.com/aws/aws-sdk-go/service/sts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
-	v1sts "github.com/aws/aws-sdk-go/service/sts"
 )
 
 // connectionStore serves one active connection.

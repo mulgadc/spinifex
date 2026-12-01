@@ -60,31 +60,11 @@ spx admin images list
 ```
 
 ```
-NAME                           │ DISTRO │ VERSION │ ARCH   │ BOOT
-─────────────────────────────────────────────────────────────────
-alpine-3.24.3-arm64            │ alpine │ 3.24.3  │ arm64  │ uefi
-alpine-3.24.3-x86_64           │ alpine │ 3.24.3  │ x86_64 │ uefi
-debian-13-arm64                │ debian │ 13      │ arm64  │ uefi
-debian-13-x86_64               │ debian │ 13      │ x86_64 │ uefi
-oracle-10.1-arm64              │ oracle │ 10.1    │ arm64  │ uefi
-oracle-10.1-x86_64             │ oracle │ 10.1    │ x86_64 │ uefi
-oracle-9.8-arm64               │ oracle │ 9.8     │ arm64  │ uefi
-oracle-9.8-x86_64              │ oracle │ 9.8     │ x86_64 │ uefi
-rocky-10-arm64                 │ rocky  │ 10      │ arm64  │ uefi
-rocky-10-x86_64                │ rocky  │ 10      │ x86_64 │ uefi
-spinifex-ecs-node              │ alpine │ 3.21.7  │ x86_64 │ bios
-spinifex-ecs-node-gpu          │ ubuntu │ 26.04   │ x86_64 │ uefi
-spinifex-eks-node              │ alpine │ 3.21.7  │ x86_64 │ bios
-spinifex-eks-node-gpu          │ ubuntu │ 26.04   │ x86_64 │ uefi
-spinifex-rds-mariadb           │ alpine │ 3.24.1  │ x86_64 │ bios
-spinifex-rds-postgres          │ alpine │ 3.24.1  │ x86_64 │ bios
-ubuntu-26.04-amd-gpu-x86_64    │ ubuntu │ 26.04   │ x86_64 │ uefi
-ubuntu-26.04-arm64             │ ubuntu │ 26.04   │ arm64  │ uefi
-ubuntu-26.04-nvidia-gpu-x86_64 │ ubuntu │ 26.04   │ x86_64 │ uefi
-ubuntu-26.04-x86_64            │ ubuntu │ 26.04   │ x86_64 │ uefi
-
-To install a selected image as an AMI use:
-spx admin images import --name <image-name>
+NAME                    | DISTRO | VERSION | ARCH   | BOOT
+debian-13-arm64         | debian | 13      | arm64  | uefi
+debian-13-x86_64        | debian | 13      | x86_64 | uefi
+ubuntu-26.04-arm64      | ubuntu | 26.04   | arm64  | uefi
+ubuntu-26.04-x86_64     | ubuntu | 26.04   | x86_64 | uefi
 ```
 
 ```bash

@@ -1,0 +1,256 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+)
+
+// connectionStore serves one active connection.
+type connectionStore struct{}
+
+func (connectionStore) Get(context.Context, string, string) (connect.Record, error) {
+	return connect.Record{ConnectionID: "conn-1", AccountID: testAccount, Status: connect.StatusActive, Region: "ap-southeast-2",
+		DataRoleARN: "arn:aws:iam::1:role/data"}, nil
+}
+
+// recordingTofu counts the OpenTofu runs.
+type recordingTofu struct {
+	mu   sync.Mutex
+	runs []string
+	fail error
+}
+
+func (r *recordingTofu) Run(_ context.Context, _ string, _ []string, _ func(string), args ...string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.runs = append(r.runs, args[0])
+	return r.fail
+}
+
+func (r *recordingTofu) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.runs)
+}
+
+func newService(t *testing.T, h *harness, node string) (*Service, *recordingTofu) {
+	t.Helper()
+	tofu := &recordingTofu{}
+	return &Service{Store: h.store, Connections: connectionStore{}, Local: fakeSessions{}, Tofu: tofu, NodeID: node,
+		Background: t.Context(), Now: h.clock.Now, Config: Config{Region: "ap-southeast-2", WorkDir: t.TempDir()}}, tofu
+}
+
+var principal = Principal{AccountID: testAccount, PrincipalType: "user", UserName: "u"}
+
+func completeAssessment(t *testing.T, h *harness) {
+	t.Helper()
+	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, ConnectionID: "conn-1",
+		Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady}}))
+}
+
+func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, _ := newService(t, h, "gw-1")
+
+	id, err := svc.StartMigration(t.Context(), principal, "asmt-1", "")
+	require.NoError(t, err)
+
+	m, err := h.store.GetMigration(t.Context(), testAccount, id)
+	require.NoError(t, err)
+	assert.Equal(t, CopyRequested, m.CopyState)
+	assert.Equal(t, "gw-1", m.ApplyNode)
+	require.NotNil(t, m.Principal)
+	assert.Equal(t, "u", m.Principal.UserName)
+	assert.Empty(t, m.Volumes, "the project is not generated in the request")
+	assert.Equal(t, 0, h.vols.createdCount())
+	proj, err := h.store.GetProject(t.Context(), testAccount, id)
+	require.Error(t, err)
+	assert.Empty(t, proj)
+}
+
+func TestStartMigrationClientTokenGivesOneRecord(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, _ := newService(t, h, "gw-1")
+
+	// An earlier request bound the token and stopped before it wrote the record.
+	bound, err := h.store.ClaimToken(t.Context(), testAccount, "tok", "mig-bound")
+	require.NoError(t, err)
+	require.Equal(t, "mig-bound", bound)
+
+	id, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
+	require.NoError(t, err)
+	assert.Equal(t, "mig-bound", id)
+	m, err := h.store.GetMigration(t.Context(), testAccount, id)
+	require.NoError(t, err)
+	assert.Equal(t, CopyRequested, m.CopyState)
+
+	again, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
+	require.NoError(t, err)
+	assert.Equal(t, id, again)
+	all, err := h.store.ListMigrations(t.Context(), testAccount)
+	require.NoError(t, err)
+	assert.Len(t, all, 1)
+}
+
+func TestGetMigrationShowsExecutorProgressFromTheRecord(t *testing.T) {
+	h := newHarness(t)
+	h.request(func(m *Migration) {
+		m.Progress = 33
+		m.Volumes = []VolumeCopy{{Name: "v", BlocksChecked: 5}}
+	})
+	svc, _ := newService(t, h, "gw-1")
+
+	got, err := svc.GetMigration(t.Context(), testAccount, testMigID)
+	require.NoError(t, err)
+	assert.Equal(t, 33, got.Progress)
+	assert.Equal(t, int64(5), got.Volumes[0].BlocksChecked)
+}
+
+func copiedRecord(h *harness, mutate ...func(*Migration)) {
+	h.request(append([]func(*Migration){func(m *Migration) {
+		m.CopyState, m.PlanStored = CopyCopied, true
+		m.Progress = 60
+		m.CopyResults = &generate.CopyResults{RootAMI: map[string]string{}, Volumes: map[string]string{}}
+		m.ApplyNode = "gw-1"
+	}}, mutate...)...)
+}
+
+func waitFor(t *testing.T, h *harness, what string, cond func(*Migration) bool) *Migration {
+	t.Helper()
+	require.Eventually(t, func() bool { return cond(h.record()) }, 10*time.Second, 10*time.Millisecond, what)
+	return h.record()
+}
+
+func TestApplyWatcherAppliesACopiedRecordWhenItHoldsTheSession(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, tofu := newService(t, h, "gw-1")
+	svc.hold(testAccount, testMigID, localCredentials{})
+	copiedRecord(h)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go svc.RunApplyWatcher(ctx)
+
+	m := waitFor(t, h, "the apply ends", func(m *Migration) bool { return m.Status == StatusSucceeded })
+	assert.Equal(t, PhaseComplete, m.Phase)
+	assert.True(t, m.ApplyStarted)
+	assert.Equal(t, 3, tofu.count())
+}
+
+func TestApplyWatcherMarksCopiedRecordFailedWithoutASession(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, tofu := newService(t, h, "gw-1")
+	copiedRecord(h)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go svc.RunApplyWatcher(ctx)
+
+	m := waitFor(t, h, "the record fails", func(m *Migration) bool { return m.Status == StatusFailed })
+	assert.Equal(t, "The copy is complete. Retry the migration to apply.", m.StatusMessage)
+	assert.Equal(t, 0, tofu.count())
+}
+
+func TestApplyWatcherIgnoresARecordOfAnotherGateway(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, tofu := newService(t, h, "gw-2")
+	copiedRecord(h)
+
+	svc.scanApplies(t.Context(), true)
+
+	assert.Equal(t, StatusRunning, h.record().Status)
+	assert.Equal(t, 0, tofu.count())
+}
+
+func TestApplyWatcherEndsAnApplyThatARestartLost(t *testing.T) {
+	for _, phase := range []string{PhasePlan, PhaseApply} {
+		t.Run(phase, func(t *testing.T) {
+			h := newHarness(t)
+			svc, _ := newService(t, h, "gw-1")
+			copiedRecord(h, func(m *Migration) { m.Phase = phase })
+
+			svc.scanApplies(t.Context(), true)
+
+			m := h.record()
+			assert.Equal(t, StatusFailed, m.Status)
+			assert.Equal(t, "The gateway restarted during apply. Retry the migration.", m.StatusMessage)
+		})
+	}
+}
+
+func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
+	failedApply := func(m *Migration) {
+		m.Status, m.Phase, m.ApplyStarted, m.ApplyNode = StatusFailed, PhaseApply, true, "gw-1"
+		m.Volumes = []VolumeCopy{{Status: StatusSucceeded, TargetVolumeID: "vol-1", CopyItem: generate.CopyItem{Address: "aws_ebs_volume.d"}}}
+	}
+	t.Run("another gateway after the apply started", func(t *testing.T) {
+		h := newHarness(t)
+		completeAssessment(t, h)
+		svc, tofu := newService(t, h, "gw-2")
+		copiedRecord(h, failedApply)
+
+		err := svc.RetryMigration(t.Context(), principal, testMigID)
+
+		require.ErrorIs(t, err, ErrRefused)
+		assert.Contains(t, err.Error(), "gateway on node gw-1")
+		assert.Equal(t, StatusFailed, h.record().Status)
+		assert.Equal(t, 0, tofu.count())
+	})
+	t.Run("same gateway", func(t *testing.T) {
+		h := newHarness(t)
+		completeAssessment(t, h)
+		svc, tofu := newService(t, h, "gw-1")
+		copiedRecord(h, failedApply)
+
+		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+		waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status == StatusSucceeded })
+		assert.Equal(t, 3, tofu.count())
+	})
+	t.Run("another gateway before the apply started", func(t *testing.T) {
+		h := newHarness(t)
+		completeAssessment(t, h)
+		svc, _ := newService(t, h, "gw-2")
+		copiedRecord(h, failedApply, func(m *Migration) { m.ApplyStarted = false })
+
+		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+		m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status == StatusSucceeded })
+		assert.Equal(t, "gw-2", m.ApplyNode)
+	})
+	t.Run("not failed", func(t *testing.T) {
+		h := newHarness(t)
+		svc, _ := newService(t, h, "gw-1")
+		copiedRecord(h)
+
+		require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID), ErrRefused)
+	})
+}
+
+func TestApplyFailureShowsTheError(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, tofu := newService(t, h, "gw-1")
+	tofu.fail = errors.New("tofu exploded")
+	svc.hold(testAccount, testMigID, localCredentials{})
+	copiedRecord(h)
+
+	svc.scanApplies(t.Context(), false)
+
+	m := waitFor(t, h, "the apply fails", func(m *Migration) bool { return m.Status == StatusFailed })
+	assert.Equal(t, "tofu exploded", m.StatusMessage)
+	assert.NotZero(t, m.FinishedAt)
+}

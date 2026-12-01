@@ -57,7 +57,7 @@ func TestCopyProgressWeighsEachItem(t *testing.T) {
 		Volumes: []VolumeCopy{{Status: StatusSucceeded}, {Status: StatusRunning, BlocksTotal: 100, BlocksChecked: 50}},
 		Buckets: []BucketCopy{{Status: StatusRunning, ObjectsTotal: 10, ObjectsCopied: 0}},
 	}
-	(&Service{}).setCopyProgress(m)
+	m.setCopyProgress()
 	// (1 + 0.95*0.5 + 0) / 3 of the 60 copy points.
 	assert.Equal(t, 29, m.Progress)
 }

@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,17 +14,12 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ebs"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/smithy-go"
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/datacopy"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // TagKey marks every AWS snapshot and Spinifex resource a migration makes.
@@ -78,8 +74,8 @@ func (s *Service) localZones(ctx context.Context, lc localCredentials) ([]string
 	return azs, nil
 }
 
-// StartMigration generates the project, records the job and runs the copy
-// and the apply in the background.
+// StartMigration records the copy obligation and returns. The daemon executor
+// copies the data, and the apply watcher then applies the project.
 func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID, clientToken string) (string, error) {
 	a, err := s.Store.GetAssessment(ctx, p.AccountID, assessmentID)
 	if err != nil {
@@ -107,52 +103,51 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 		if err != nil {
 			return "", err
 		}
-		if bound != id {
-			return bound, nil
-		}
-	}
-	proj, err := s.generate(a, p.AccountID, id)
-	if err != nil {
-		return "", refused("%s", err.Error())
+		id = bound
 	}
 	lc, err := s.mintLocal(p)
 	if err != nil {
 		return "", err
 	}
-	if err := s.Store.PutProject(ctx, p.AccountID, id, proj.Files); err != nil {
-		return "", err
-	}
-	byID := a.Map.ByID()
 	m := &Migration{MigrationID: id, AccountID: p.AccountID, AssessmentID: assessmentID, ConnectionID: rec.ConnectionID,
-		Status: StatusRunning, Phase: PhaseCopy, StatusMessage: "Copying data from AWS", CreatedAt: s.now().UnixMilli(),
-		Planned: len(proj.Resources), Differences: proj.Differences, Applied: []AppliedResource{}}
-	for _, it := range proj.CopyPlan {
-		if it.SourceBucket != "" {
-			m.Buckets = append(m.Buckets, BucketCopy{Address: it.Address, SourceBucket: it.SourceBucket, TargetBucket: it.SourceBucket, Status: "pending"})
-			continue
-		}
-		name := it.SourceVolumeID
-		if r := byID[it.SourceVolumeID]; r != nil && r.Name != "" {
-			name = r.Name
-		}
-		m.Volumes = append(m.Volumes, VolumeCopy{CopyItem: it, Name: name, Status: "pending"})
-	}
-	if err := s.Store.PutMigration(ctx, m); err != nil {
+		Status: StatusRunning, Phase: PhaseCopy, StatusMessage: "Waiting for a node to copy the data", CreatedAt: s.now().UnixMilli(),
+		Applied: []AppliedResource{}, CopyState: CopyRequested, Principal: &p, ApplyNode: s.NodeID}
+	if err := s.Store.CreateMigration(ctx, m); err != nil && !errors.Is(err, ErrExists) {
 		return "", err
 	}
-	s.mu.Lock()
-	if s.live == nil {
-		s.live = map[string]*Migration{}
-	}
-	s.live[p.AccountID+"/"+id] = m
-	s.mu.Unlock()
-	go s.runMigration(m, func(ctx context.Context) error { return s.migrate(ctx, m, a, rec, proj, lc) })
+	s.hold(p.AccountID, id, lc)
 	return id, nil
 }
 
+// GenerateProject makes the project of an assessment. The executor and the
+// apply use the same generation.
+func GenerateProject(cfg Config, a *Assessment, accountID, id string) (*generate.Project, error) {
+	return generate.Generate(a.Map, generate.Options{MigrationID: id, AccountID: accountID, Region: cfg.Region,
+		Endpoints: cfg.Endpoints, GuestS3Endpoint: cfg.GuestS3Endpoint, CAPEM: cfg.CAPEM, AZMap: a.Summary.AZMap})
+}
+
 func (s *Service) generate(a *Assessment, accountID, id string) (*generate.Project, error) {
-	return generate.Generate(a.Map, generate.Options{MigrationID: id, AccountID: accountID, Region: s.Config.Region,
-		Endpoints: s.Config.Endpoints, GuestS3Endpoint: s.Config.GuestS3Endpoint, CAPEM: s.Config.CAPEM, AZMap: a.Summary.AZMap})
+	return GenerateProject(s.Config, a, accountID, id)
+}
+
+func heldKey(accountID, id string) string { return accountID + "/" + id }
+
+// hold keeps the caller session of a migration in memory for its apply.
+func (s *Service) hold(accountID, id string, lc localCredentials) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.held == nil {
+		s.held = map[string]localCredentials{}
+	}
+	s.held[heldKey(accountID, id)] = lc
+}
+
+func (s *Service) take(accountID, id string) (localCredentials, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lc, ok := s.held[heldKey(accountID, id)]
+	delete(s.held, heldKey(accountID, id))
+	return lc, ok
 }
 
 // RetryMigration runs the plan and the apply of a failed migration again in its
@@ -164,6 +159,9 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 	}
 	if m.Status != StatusFailed {
 		return refused("migration %s has not failed", migrationID)
+	}
+	if err := s.applyHere(m); err != nil {
+		return err
 	}
 	results, ok := copiedResults(m)
 	if !ok {
@@ -184,25 +182,32 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 	if err != nil {
 		return err
 	}
-	key := p.AccountID + "/" + migrationID
-	s.mu.Lock()
-	if s.live == nil {
-		s.live = map[string]*Migration{}
-	}
-	if s.live[key] != nil {
-		s.mu.Unlock()
-		return refused("migration %s is running", migrationID)
-	}
-	m.Status, m.Phase, m.StatusMessage, m.FinishedAt = StatusRunning, PhasePlan, "Planning the generated project", 0
-	s.live[key] = m
-	s.mu.Unlock()
-	if err := s.Store.PutMigration(ctx, m); err != nil {
-		s.mu.Lock()
-		delete(s.live, key)
-		s.mu.Unlock()
+	cur, err := s.Store.UpdateMigration(ctx, p.AccountID, migrationID, func(cur *Migration) error {
+		if cur.Status != StatusFailed {
+			return refused("migration %s is running", migrationID)
+		}
+		if err := s.applyHere(cur); err != nil {
+			return err
+		}
+		cur.Status, cur.Phase, cur.StatusMessage, cur.FinishedAt = StatusRunning, PhasePlan, "Planning the generated project", 0
+		if !cur.ApplyStarted {
+			cur.ApplyNode = s.NodeID
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	go s.runMigration(m, func(ctx context.Context) error { return s.apply(ctx, m, proj, results, lc, a.Map) })
+	go s.runApply(cur, a, proj, results, lc)
+	return nil
+}
+
+// applyHere refuses a retry on a gateway that does not hold the OpenTofu
+// state of the migration.
+func (s *Service) applyHere(m *Migration) error {
+	if m.ApplyStarted && m.ApplyNode != s.NodeID {
+		return refused("Retry this migration through the gateway on node %s; its OpenTofu state is there.", m.ApplyNode)
+	}
 	return nil
 }
 
@@ -229,273 +234,6 @@ func copiedResults(m *Migration) (generate.CopyResults, bool) {
 	return r, true
 }
 
-func (s *Service) runMigration(m *Migration, work func(context.Context) error) {
-	ctx, cancel := context.WithTimeout(s.background(), 12*time.Hour)
-	defer cancel()
-	defer func() {
-		s.mu.Lock()
-		delete(s.live, m.AccountID+"/"+m.MigrationID)
-		s.mu.Unlock()
-	}()
-	stop := make(chan struct{})
-	go func() {
-		t := time.NewTicker(2 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-				s.persist(ctx, m)
-			}
-		}
-	}()
-	err := work(ctx)
-	close(stop)
-	s.update(m, func(m *Migration) {
-		m.FinishedAt = s.now().UnixMilli()
-		if err != nil {
-			m.Status, m.StatusMessage = StatusFailed, err.Error()
-			return
-		}
-		m.Status, m.Phase, m.Progress, m.StatusMessage = StatusSucceeded, PhaseComplete, 100, "Migration complete"
-	})
-	if err != nil {
-		slog.WarnContext(ctx, "migration failed", "migrationId", m.MigrationID, "err", err)
-	}
-	s.persist(ctx, m)
-}
-
-func (s *Service) migrate(ctx context.Context, m *Migration, a *Assessment, rec connect.Record, proj *generate.Project, lc localCredentials) error {
-	results, err := s.copyAll(ctx, m, a, rec, lc)
-	if err != nil {
-		return err
-	}
-	return s.apply(ctx, m, proj, results, lc, a.Map)
-}
-
-// copyAll copies the buckets and the volumes, then returns the IDs the
-// project imports.
-func (s *Service) copyAll(ctx context.Context, m *Migration, a *Assessment, rec connect.Record, lc localCredentials) (generate.CopyResults, error) {
-	results := generate.CopyResults{RootAMI: map[string]string{}, Volumes: map[string]string{}}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	errs := make([]error, len(m.Volumes)+len(m.Buckets))
-	sem := make(chan struct{}, writeSlots)
-	byID := a.Map.ByID()
-	for i := range m.Buckets {
-		wg.Go(func() {
-			loc := ""
-			if r := byID[m.Buckets[i].SourceBucket]; r != nil && r.Bucket != nil {
-				loc = r.Bucket.Location
-			}
-			errs[i] = s.copyBucket(ctx, m, i, rec, loc, lc)
-		})
-	}
-	for i := range m.Volumes {
-		wg.Go(func() {
-			vid, ami, err := s.copyVolume(ctx, m, i, rec, lc, sem)
-			errs[len(m.Buckets)+i] = err
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			if ami != "" {
-				results.RootAMI[m.Volumes[i].Address] = ami
-			} else {
-				results.Volumes[m.Volumes[i].Address] = vid
-			}
-			mu.Unlock()
-		})
-	}
-	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
-		return results, fmt.Errorf("copy: %w", err)
-	}
-	s.update(m, func(m *Migration) { m.Progress = 60 })
-	return results, nil
-}
-
-func (s *Service) setCopyProgress(m *Migration) {
-	var parts []float64
-	for _, v := range m.Volumes {
-		f := 0.0
-		if v.Status == StatusSucceeded {
-			f = 1
-		} else if v.BlocksTotal > 0 {
-			f = 0.95 * float64(v.BlocksChecked) / float64(v.BlocksTotal)
-		}
-		parts = append(parts, f)
-	}
-	for _, b := range m.Buckets {
-		f := 0.0
-		if b.Status == StatusSucceeded {
-			f = 1
-		} else if b.ObjectsTotal > 0 {
-			f = float64(b.ObjectsCopied) / float64(b.ObjectsTotal)
-		}
-		parts = append(parts, f)
-	}
-	if len(parts) == 0 {
-		return
-	}
-	sum := 0.0
-	for _, f := range parts {
-		sum += f
-	}
-	m.Progress = int(60 * sum / float64(len(parts)))
-}
-
-// copyVolume snapshots the AWS volume, writes its blocks into a new Spinifex
-// volume and, for a root, registers an AMI from it.
-func (s *Service) copyVolume(ctx context.Context, m *Migration, i int, rec connect.Record, lc localCredentials, sem chan struct{}) (volumeID, imageID string, err error) {
-	v := m.Volumes[i]
-	set := func(fn func(*VolumeCopy)) {
-		s.update(m, func(m *Migration) { fn(&m.Volumes[i]); s.setCopyProgress(m) })
-	}
-	defer func() {
-		if err != nil {
-			set(func(v *VolumeCopy) { v.Status, v.Error = StatusFailed, err.Error() })
-			err = fmt.Errorf("volume %s: %w", v.SourceVolumeID, err)
-		}
-	}()
-	set(func(v *VolumeCopy) { v.Status = StatusRunning })
-	awsCfg := s.awsConfig(rec, rec.DataRoleARN, "")
-	src := ec2.NewFromConfig(awsCfg)
-	snap, err := src.CreateSnapshot(ctx, &ec2.CreateSnapshotInput{
-		VolumeId:    aws.String(v.SourceVolumeID),
-		Description: aws.String("Spinifex migration " + m.MigrationID + " " + v.Address),
-		TagSpecifications: []ec2types.TagSpecification{{ResourceType: ec2types.ResourceTypeSnapshot,
-			Tags: []ec2types.Tag{{Key: aws.String(TagKey), Value: aws.String(rec.ConnectionID)},
-				{Key: aws.String("spinifex-migration-id"), Value: aws.String(m.MigrationID)}}}},
-	})
-	if err != nil {
-		return "", "", fmt.Errorf("create AWS snapshot: %w", err)
-	}
-	snapID := aws.ToString(snap.SnapshotId)
-	defer func() {
-		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		if _, derr := src.DeleteSnapshot(dctx, &ec2.DeleteSnapshotInput{SnapshotId: aws.String(snapID)}); derr != nil {
-			slog.WarnContext(ctx, "delete AWS migration snapshot", "snapshotId", snapID, "err", derr)
-		}
-	}()
-	set(func(v *VolumeCopy) { v.SourceSnapshotID = snapID })
-	if err := ec2.NewSnapshotCompletedWaiter(src, fastPoll).Wait(ctx, &ec2.DescribeSnapshotsInput{SnapshotIds: []string{snapID}}, snapshotWait); err != nil {
-		return "", "", fmt.Errorf("wait for AWS snapshot %s: %w", snapID, err)
-	}
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
-		return "", "", ctx.Err()
-	}
-	defer func() { <-sem }()
-
-	dst := s.localEC2(lc)
-	tags := []ec2types.Tag{{Key: aws.String("Name"), Value: aws.String(v.Name)},
-		{Key: aws.String(TagKey), Value: aws.String(m.MigrationID)},
-		{Key: aws.String("source-volume"), Value: aws.String(v.SourceVolumeID)}}
-	vol, err := dst.CreateVolume(ctx, &ec2.CreateVolumeInput{AvailabilityZone: aws.String(v.AZ), Size: aws.Int32(v.SizeGiB),
-		VolumeType: ec2types.VolumeTypeGp3, TagSpecifications: []ec2types.TagSpecification{{ResourceType: ec2types.ResourceTypeVolume, Tags: tags}}})
-	if err != nil {
-		return "", "", fmt.Errorf("create Spinifex volume: %w", err)
-	}
-	volumeID = aws.ToString(vol.VolumeId)
-	set(func(v *VolumeCopy) { v.TargetVolumeID = volumeID })
-	if err := ec2.NewVolumeAvailableWaiter(dst, fastPoll).Wait(ctx, &ec2.DescribeVolumesInput{VolumeIds: []string{volumeID}}, volumeWait); err != nil {
-		return volumeID, "", fmt.Errorf("wait for Spinifex volume %s: %w", volumeID, err)
-	}
-	if err := s.writeBlocks(ctx, m.AccountID, volumeID, snapID, ebs.NewFromConfig(awsCfg), set); err != nil {
-		return volumeID, "", err
-	}
-	if !v.Root {
-		set(func(v *VolumeCopy) { v.Status = StatusSucceeded })
-		return volumeID, "", nil
-	}
-	imageID, name, err := s.registerRoot(ctx, dst, m, v, volumeID, tags)
-	if err != nil {
-		return volumeID, "", err
-	}
-	set(func(v *VolumeCopy) { v.ImageID, v.ImageName, v.Status = imageID, name, StatusSucceeded })
-	return volumeID, imageID, nil
-}
-
-func (s *Service) writeBlocks(ctx context.Context, accountID, volumeID, snapID string, reader datacopy.SnapshotReader, set func(func(*VolumeCopy))) (err error) {
-	uri, err := s.Volumes.Publish(ctx, accountID, volumeID)
-	if err != nil {
-		return fmt.Errorf("publish Spinifex volume %s: %w", volumeID, err)
-	}
-	defer func() {
-		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
-		if uerr := s.Volumes.Unpublish(uctx, accountID, volumeID); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("unpublish Spinifex volume %s: %w", volumeID, uerr))
-		}
-	}()
-	nbd, err := datacopy.DialNBD(ctx, uri)
-	if err != nil {
-		return fmt.Errorf("open Spinifex volume %s: %w", volumeID, err)
-	}
-	defer func() { _ = nbd.Close() }()
-	start := time.Now()
-	var mu sync.Mutex
-	last := time.Time{}
-	st, err := datacopy.BlockCopy{Source: reader, Target: nbd, Workers: copyWorkers, Attempts: 4,
-		Progress: func(st datacopy.BlockStats) {
-			mu.Lock()
-			defer mu.Unlock()
-			if time.Since(last) < 500*time.Millisecond && st.Done < st.Listed {
-				return
-			}
-			last = time.Now()
-			rate := float64(st.BytesDone) / (1 << 20) / max(time.Since(start).Seconds(), 0.001)
-			set(func(v *VolumeCopy) {
-				v.BlocksTotal, v.BlocksChecked, v.BlocksZero, v.BytesDone, v.MiBps = st.Listed, st.Done, st.ZeroSkipped, st.BytesDone, rate
-			})
-		}}.Run(ctx, snapID)
-	set(func(v *VolumeCopy) {
-		v.BlocksTotal, v.BlocksChecked, v.BlocksZero, v.BytesDone, v.MiBps = st.Listed, st.Done, st.ZeroSkipped, st.BytesDone, 0
-	})
-	if err != nil {
-		return fmt.Errorf("copy blocks: %w", err)
-	}
-	if err := nbd.Flush(); err != nil {
-		return fmt.Errorf("flush Spinifex volume %s: %w", volumeID, err)
-	}
-	return nil
-}
-
-func (s *Service) registerRoot(ctx context.Context, dst *ec2.Client, m *Migration, v VolumeCopy, volumeID string, tags []ec2types.Tag) (string, string, error) {
-	sn, err := dst.CreateSnapshot(ctx, &ec2.CreateSnapshotInput{VolumeId: aws.String(volumeID),
-		Description:       aws.String("migrated root of " + v.InstanceName),
-		TagSpecifications: []ec2types.TagSpecification{{ResourceType: ec2types.ResourceTypeSnapshot, Tags: tags}}})
-	if err != nil {
-		return "", "", fmt.Errorf("snapshot Spinifex volume %s: %w", volumeID, err)
-	}
-	snapID := aws.ToString(sn.SnapshotId)
-	if err := ec2.NewSnapshotCompletedWaiter(dst, fastPoll).Wait(ctx, &ec2.DescribeSnapshotsInput{SnapshotIds: []string{snapID}}, snapshotWait); err != nil {
-		return "", "", fmt.Errorf("wait for Spinifex snapshot %s: %w", snapID, err)
-	}
-	device := v.Device
-	if device == "" {
-		device = "/dev/sda1"
-	}
-	arch := ec2types.ArchitectureValuesX8664
-	if v.Architecture == "arm64" {
-		arch = ec2types.ArchitectureValuesArm64
-	}
-	name := sanitizeName(v.InstanceName) + "-root-" + m.MigrationID
-	im, err := dst.RegisterImage(ctx, &ec2.RegisterImageInput{Name: aws.String(name), Architecture: arch,
-		RootDeviceName: aws.String(device), VirtualizationType: aws.String("hvm"), EnaSupport: aws.Bool(true),
-		Description: aws.String("Root volume of " + v.InstanceName + " copied from AWS"),
-		BlockDeviceMappings: []ec2types.BlockDeviceMapping{{DeviceName: aws.String(device), Ebs: &ec2types.EbsBlockDevice{
-			SnapshotId: aws.String(snapID), VolumeSize: aws.Int32(v.SizeGiB), VolumeType: ec2types.VolumeTypeGp3, DeleteOnTermination: aws.Bool(true)}}}})
-	if err != nil {
-		return "", "", fmt.Errorf("register AMI from %s: %w", snapID, err)
-	}
-	return aws.ToString(im.ImageId), name, nil
-}
-
 func sanitizeName(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -512,81 +250,189 @@ func sanitizeName(s string) string {
 	return b.String()
 }
 
-// copyBucket creates the Spinifex bucket and copies every object into it.
-func (s *Service) copyBucket(ctx context.Context, m *Migration, i int, rec connect.Record, location string, lc localCredentials) (err error) {
-	b := m.Buckets[i]
-	set := func(fn func(*BucketCopy)) {
-		s.update(m, func(m *Migration) { fn(&m.Buckets[i]); s.setCopyProgress(m) })
-	}
-	defer func() {
-		if err != nil {
-			set(func(b *BucketCopy) { b.Status, b.Error = StatusFailed, err.Error() })
-			err = fmt.Errorf("bucket %s: %w", b.SourceBucket, err)
-		}
-	}()
-	set(func(b *BucketCopy) { b.Status = StatusRunning })
-	dst := s.localS3(lc)
-	_, err = dst.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(b.TargetBucket),
-		CreateBucketConfiguration: &s3types.CreateBucketConfiguration{LocationConstraint: s3types.BucketLocationConstraint(s.Config.Region)}})
-	if err != nil {
-		var ae smithy.APIError
-		if errors.As(err, &ae) && (ae.ErrorCode() == "BucketAlreadyOwnedByYou" || ae.ErrorCode() == "BucketAlreadyExists") {
-			return fmt.Errorf("the Spinifex bucket %s exists already; delete it or choose another account", b.TargetBucket)
-		}
-		return fmt.Errorf("create Spinifex bucket: %w", err)
-	}
-	src := s3.NewFromConfig(s.awsConfig(rec, rec.DataRoleARN, location))
-	var mu sync.Mutex
-	last := time.Time{}
-	st, err := datacopy.ObjectCopy{Source: src, Target: dst, Workers: objectWorkers, Progress: func(st datacopy.ObjectStats) {
-		mu.Lock()
-		defer mu.Unlock()
-		if time.Since(last) < 500*time.Millisecond && st.Done < st.Objects {
-			return
-		}
-		last = time.Now()
-		set(func(b *BucketCopy) {
-			b.ObjectsTotal, b.ObjectsCopied, b.BytesCopied = st.Objects, st.Done, st.BytesDone
-		})
-	}}.Run(ctx, b.SourceBucket, b.TargetBucket)
-	set(func(b *BucketCopy) {
-		b.ObjectsTotal, b.ObjectsCopied, b.BytesCopied, b.TagsNotCopied = st.Objects, st.Done, st.BytesDone, st.TagsNotCopied
-	})
-	if err != nil {
-		return err
-	}
-	if st.TagsNotCopied > 0 {
-		s.update(m, func(m *Migration) {
-			m.Differences = append(m.Differences, fmt.Sprintf("s3_bucket %s: %d object tag sets not copied, Spinifex does not store object tags", b.TargetBucket, st.TagsNotCopied))
-		})
-	}
-	set(func(b *BucketCopy) { b.Status = StatusSucceeded })
-	return nil
+// applyRun is the local copy of a record that an apply changes. The apply
+// owns these fields: the phase, the progress and the lines of its tofu runs.
+type applyRun struct {
+	s  *Service
+	mu sync.Mutex
+	m  *Migration
 }
 
-// writeProject writes the files under dir, with their subdirectories.
-func writeProject(dir string, files map[string][]byte) error {
-	for name, body := range files {
-		if !filepath.IsLocal(name) {
-			return fmt.Errorf("project file %q is outside the project", name)
+func (r *applyRun) update(fn func(*Migration)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fn(r.m)
+}
+
+// flush writes the apply fields on the newest record.
+func (r *applyRun) flush(ctx context.Context, final func(cur *Migration)) error {
+	r.mu.Lock()
+	snap := r.m.clone()
+	r.mu.Unlock()
+	_, err := r.s.Store.UpdateMigration(ctx, snap.AccountID, snap.MigrationID, func(cur *Migration) error {
+		cur.Phase, cur.StatusMessage, cur.Progress = snap.Phase, snap.StatusMessage, snap.Progress
+		cur.Applied, cur.Plan, cur.Planned, cur.Log = snap.Applied, snap.Plan, snap.Planned, snap.Log
+		cur.Endpoint, cur.ApplyStarted = snap.Endpoint, snap.ApplyStarted
+		if final != nil {
+			final(cur)
 		}
-		path := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return fmt.Errorf("write %s: %w", name, err)
+		return nil
+	})
+	return err
+}
+
+// runApply applies a project and writes its end.
+func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials) {
+	ctx, cancel := context.WithTimeout(s.background(), 12*time.Hour)
+	defer cancel()
+	r := &applyRun{s: s, m: m.clone()}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				if err := r.flush(ctx, nil); err != nil {
+					slog.WarnContext(ctx, "store migration progress", "migrationId", m.MigrationID, "err", err)
+				}
+			}
 		}
-		if err := os.WriteFile(path, body, 0o600); err != nil {
-			return fmt.Errorf("write %s: %w", name, err)
+	}()
+	err := s.apply(ctx, r, proj, results, lc, a.Map)
+	close(stop)
+	<-done
+	now := s.now().UnixMilli()
+	if err != nil {
+		slog.WarnContext(ctx, "migration apply failed", "migrationId", m.MigrationID, "err", err)
+	}
+	werr := r.flush(context.WithoutCancel(ctx), func(cur *Migration) {
+		cur.FinishedAt = now
+		if err != nil {
+			cur.Status, cur.StatusMessage = StatusFailed, err.Error()
+			return
+		}
+		cur.Status, cur.Phase, cur.Progress, cur.StatusMessage = StatusSucceeded, PhaseComplete, 100, "Migration complete"
+	})
+	if werr != nil {
+		slog.ErrorContext(ctx, "store migration end", "migrationId", m.MigrationID, "err", werr)
+	}
+}
+
+// failMigration ends a record in failed with a message.
+func (s *Service) failMigration(ctx context.Context, accountID, id, msg string) {
+	_, err := s.Store.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
+		cur.Status, cur.StatusMessage, cur.FinishedAt = StatusFailed, msg, s.now().UnixMilli()
+		return nil
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "store migration failure", "migrationId", id, "err", err)
+	}
+}
+
+// RunApplyWatcher applies the project of each migration that this gateway
+// records and whose copy is done. It also ends the applies that a restart lost.
+func (s *Service) RunApplyWatcher(ctx context.Context) {
+	w, err := s.Store.WatchMigrations(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "migration apply watcher unavailable", "err", err)
+		return
+	}
+	defer func() { _ = w.Stop() }()
+	s.scanApplies(ctx, true)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case e, ok := <-w.Updates():
+			if !ok {
+				return
+			}
+			if e == nil || e.Operation() != jetstream.KeyValuePut {
+				continue
+			}
+			var m Migration
+			if json.Unmarshal(e.Value(), &m) == nil {
+				s.dispatchApply(ctx, m, false)
+			}
 		}
 	}
-	return nil
+}
+
+func (s *Service) scanApplies(ctx context.Context, atStart bool) {
+	all, err := s.Store.ListAllMigrations(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "list migrations for the apply watcher", "err", err)
+		return
+	}
+	for _, m := range all {
+		s.dispatchApply(ctx, m, atStart)
+	}
+}
+
+// dispatchApply acts on one record that names this gateway. atStart is true
+// for the first scan, when no apply of this process can be running.
+func (s *Service) dispatchApply(ctx context.Context, m Migration, atStart bool) {
+	if m.ApplyNode != s.NodeID || m.Status != StatusRunning {
+		return
+	}
+	switch {
+	case atStart && (m.Phase == PhasePlan || m.Phase == PhaseApply):
+		s.failMigration(ctx, m.AccountID, m.MigrationID, "The gateway restarted during apply. Retry the migration.")
+	case m.CopyState == CopyCopied && m.Phase == PhaseCopy:
+		s.startApply(ctx, m)
+	}
+}
+
+// startApply takes the copy to the apply once, with a compare-and-swap on the phase.
+func (s *Service) startApply(ctx context.Context, m Migration) {
+	cur, err := s.Store.UpdateMigration(ctx, m.AccountID, m.MigrationID, func(cur *Migration) error {
+		if cur.ApplyNode != s.NodeID || cur.Status != StatusRunning || cur.Phase != PhaseCopy || cur.CopyState != CopyCopied {
+			return errNotClaimable
+		}
+		cur.Phase, cur.StatusMessage, cur.Progress = PhasePlan, "Planning the generated project", 60
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, errNotClaimable) {
+			slog.WarnContext(ctx, "start migration apply", "migrationId", m.MigrationID, "err", err)
+		}
+		return
+	}
+	lc, ok := s.take(cur.AccountID, cur.MigrationID)
+	if !ok || cur.CopyResults == nil {
+		s.failMigration(ctx, cur.AccountID, cur.MigrationID, "The copy is complete. Retry the migration to apply.")
+		return
+	}
+	a, err := s.Store.GetAssessment(ctx, cur.AccountID, cur.AssessmentID)
+	if err == nil && (a.Map == nil || a.Summary == nil) {
+		err = fmt.Errorf("assessment %s is not complete", cur.AssessmentID)
+	}
+	var proj *generate.Project
+	if err == nil {
+		proj, err = s.generate(a, cur.AccountID, cur.MigrationID)
+	}
+	if err != nil {
+		s.failMigration(ctx, cur.AccountID, cur.MigrationID, err.Error())
+		return
+	}
+	go s.runApply(cur, a, proj, *cur.CopyResults, lc)
 }
 
 // apply writes the project with the copy results and runs OpenTofu as the
 // account that started the migration.
-func (s *Service) apply(ctx context.Context, m *Migration, proj *generate.Project, results generate.CopyResults, lc localCredentials, src *discover.Map) error {
-	s.update(m, func(m *Migration) {
-		m.Phase, m.StatusMessage, m.Progress = PhasePlan, "Planning the generated project", 60
+func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project, results generate.CopyResults, lc localCredentials, src *discover.Map) error {
+	m := r.m
+	r.update(func(m *Migration) {
+		m.Phase, m.StatusMessage, m.Progress, m.ApplyStarted = PhasePlan, "Planning the generated project", 60, true
 	})
+	if err := r.flush(ctx, nil); err != nil {
+		return fmt.Errorf("record the apply start: %w", err)
+	}
 	dir := filepath.Join(s.Config.WorkDir, m.AccountID, m.MigrationID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("project directory: %w", err)
@@ -610,8 +456,8 @@ func (s *Service) apply(ctx context.Context, m *Migration, proj *generate.Projec
 		env = append(env, "AWS_CA_BUNDLE="+s.Config.CAPath)
 	}
 	kinds := map[string]generate.Planned{}
-	for _, r := range proj.Resources {
-		kinds[r.Address] = r
+	for _, p := range proj.Resources {
+		kinds[p.Address] = p
 	}
 	actions := map[string]string{}
 	handle := func(line string) {
@@ -619,7 +465,7 @@ func (s *Service) apply(ctx context.Context, m *Migration, proj *generate.Projec
 		if !ok {
 			return
 		}
-		s.update(m, func(m *Migration) { s.onEvent(m, e, kinds, actions) })
+		r.update(func(m *Migration) { s.onEvent(m, e, kinds, actions) })
 	}
 	if err := s.Tofu.Run(ctx, dir, env, handle, "init", "-input=false", "-no-color", "-json"); err != nil {
 		return err
@@ -627,14 +473,31 @@ func (s *Service) apply(ctx context.Context, m *Migration, proj *generate.Projec
 	if err := s.Tofu.Run(ctx, dir, env, handle, "plan", "-input=false", "-no-color", "-json", "-out=tfplan"); err != nil {
 		return err
 	}
-	s.update(m, func(m *Migration) {
+	r.update(func(m *Migration) {
 		m.Phase, m.StatusMessage, m.Progress = PhaseApply, "Creating resources on Spinifex", 65
 	})
 	if err := s.Tofu.Run(ctx, dir, env, handle, "apply", "-input=false", "-no-color", "-json", "tfplan"); err != nil {
 		return err
 	}
 	if ep := s.endpoint(ctx, lc, src); ep != "" {
-		s.update(m, func(m *Migration) { m.Endpoint = ep })
+		r.update(func(m *Migration) { m.Endpoint = ep })
+	}
+	return nil
+}
+
+// writeProject writes the files under dir, with their subdirectories.
+func writeProject(dir string, files map[string][]byte) error {
+	for name, body := range files {
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("project file %q is outside the project", name)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return fmt.Errorf("write %s: %w", name, err)
+		}
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			return fmt.Errorf("write %s: %w", name, err)
+		}
 	}
 	return nil
 }
@@ -706,3 +569,4 @@ func (s *Service) endpoint(ctx context.Context, lc localCredentials, src *discov
 	}
 	return aws.ToString(out.LoadBalancers[0].DNSName)
 }
+

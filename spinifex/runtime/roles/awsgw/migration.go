@@ -16,7 +16,6 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
-	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -56,6 +55,7 @@ func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKe
 		return deps
 	}
 	deps.Jobs = jobs
+	go jobs.RunApplyWatcher(ctx)
 	return deps
 }
 
@@ -103,7 +103,7 @@ func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyVa
 		Connections: svc,
 		AWS:         cache,
 		Local:       env.STS,
-		Volumes:     &providerVolumes{provider: ebsprovider.NewNATSProvider(env.NATS, 30*time.Second), nodeID: env.NodeID},
+		NodeID:      env.NodeID,
 		Tofu:        &run.ExecRunner{},
 		Background:  ctx,
 		Config: run.Config{
@@ -129,30 +129,4 @@ func migrationWorkDir(baseDir string) string {
 		return filepath.Join(baseDir, "migration")
 	}
 	return ""
-}
-
-// providerVolumes publishes a volume on this node through the EBS provider.
-type providerVolumes struct {
-	provider ebsprovider.EBSProvider
-	nodeID   string
-}
-
-var _ run.Volumes = (*providerVolumes)(nil)
-
-func (v *providerVolumes) Publish(ctx context.Context, accountID, volumeID string) (string, error) {
-	pub, err := v.provider.PublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.PublishVolumeRequest{
-		Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: v.nodeID})
-	if err != nil {
-		return "", err
-	}
-	if pub == nil || pub.Export.Kind != ebsprovider.ExportKindNBD || pub.Export.NBD == nil {
-		return "", fmt.Errorf("volume %s is not served over NBD", volumeID)
-	}
-	return pub.Export.NBD.NBDURI, nil
-}
-
-func (v *providerVolumes) Unpublish(ctx context.Context, accountID, volumeID string) error {
-	_, err := v.provider.UnpublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.UnpublishVolumeRequest{
-		Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, NodeID: v.nodeID})
-	return err
 }

@@ -44,12 +44,6 @@ type LocalSessions interface {
 	ContinueSession(accountID, principalType, userName, roleARN string) (*v1sts.Credentials, error)
 }
 
-// Volumes exposes a Spinifex volume on this node for the copy to write.
-type Volumes interface {
-	Publish(ctx context.Context, accountID, volumeID string) (nbdURI string, err error)
-	Unpublish(ctx context.Context, accountID, volumeID string) error
-}
-
 // Config is where the jobs reach Spinifex.
 type Config struct {
 	Region          string
@@ -70,16 +64,18 @@ type Service struct {
 	Connections Connections
 	AWS         AWSSessions
 	Local       LocalSessions
-	Volumes     Volumes
 	Tofu        Runner
 	Config      Config
 	Now         func() time.Time
+	// NodeID names this gateway. A migration records it as the node that applies.
+	NodeID string
 
 	// Background bounds every job; the gateway cancels it on exit.
 	Background context.Context
 
-	mu   sync.Mutex
-	live map[string]*Migration
+	mu sync.Mutex
+	// held are the caller sessions that this process opened for its applies.
+	held map[string]localCredentials
 }
 
 // ErrRefused means the request is not valid for the job's state.
@@ -149,17 +145,21 @@ func (p roleProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
 }
 
 func (s *Service) awsConfig(rec connect.Record, role, region string) aws.Config {
+	return awsConfigOf(s.Config, s.AWS, rec, role, region)
+}
+
+func awsConfigOf(c Config, sessions AWSSessions, rec connect.Record, role, region string) aws.Config {
 	if region == "" {
 		region = rec.Region
 	}
 	cfg := aws.Config{
 		Region: region,
-		Credentials: aws.NewCredentialsCache(roleProvider{aws: s.AWS, conn: issuerConnection(rec), role: role},
+		Credentials: aws.NewCredentialsCache(roleProvider{aws: sessions, conn: issuerConnection(rec), role: role},
 			func(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = issuer.RenewBefore }),
 		RetryMaxAttempts: 8,
 	}
-	if s.Config.AWSHTTP != nil {
-		cfg.HTTPClient = s.Config.AWSHTTP
+	if c.AWSHTTP != nil {
+		cfg.HTTPClient = c.AWSHTTP
 	}
 	return cfg
 }
@@ -180,14 +180,16 @@ func (s *Service) mintLocal(p Principal) (localCredentials, error) {
 	}}, nil
 }
 
-func (s *Service) localConfig(lc localCredentials) aws.Config {
+func (s *Service) localConfig(lc localCredentials) aws.Config { return localConfigOf(s.Config, lc) }
+
+func localConfigOf(c Config, lc localCredentials) aws.Config {
 	cfg := aws.Config{
-		Region:           s.Config.Region,
+		Region:           c.Region,
 		Credentials:      aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return lc.cred, nil }),
 		RetryMaxAttempts: 5,
 	}
-	if s.Config.HTTP != nil {
-		cfg.HTTPClient = s.Config.HTTP
+	if c.HTTP != nil {
+		cfg.HTTPClient = c.HTTP
 	}
 	return cfg
 }
@@ -282,69 +284,17 @@ func (s *Service) ListAssessments(ctx context.Context, accountID string) ([]Asse
 	return s.Store.ListAssessments(ctx, accountID)
 }
 
-// GetMigration reads a migration, from memory while it runs.
+// GetMigration reads a migration. The executor and the apply write its progress.
 func (s *Service) GetMigration(ctx context.Context, accountID, id string) (*Migration, error) {
-	if m := s.liveCopy(accountID, id); m != nil {
-		return m, nil
-	}
 	return s.Store.GetMigration(ctx, accountID, id)
 }
 
 // ListMigrations reads every migration of the account.
 func (s *Service) ListMigrations(ctx context.Context, accountID string) ([]Migration, error) {
-	out, err := s.Store.ListMigrations(ctx, accountID)
-	if err != nil {
-		return nil, err
-	}
-	for i := range out {
-		if m := s.liveCopy(accountID, out[i].MigrationID); m != nil {
-			out[i] = *m
-		}
-	}
-	return out, nil
+	return s.Store.ListMigrations(ctx, accountID)
 }
 
 // Project returns the generated files of a migration.
 func (s *Service) Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error) {
 	return s.Store.GetProject(ctx, accountID, migrationID)
-}
-
-func (s *Service) liveCopy(accountID, id string) *Migration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m, ok := s.live[accountID+"/"+id]
-	if !ok {
-		return nil
-	}
-	return cloneMigration(m)
-}
-
-func cloneMigration(m *Migration) *Migration {
-	c := *m
-	c.Volumes = append([]VolumeCopy(nil), m.Volumes...)
-	c.Buckets = append([]BucketCopy(nil), m.Buckets...)
-	c.Applied = append([]AppliedResource(nil), m.Applied...)
-	c.Log = append([]string(nil), m.Log...)
-	c.Differences = append([]string(nil), m.Differences...)
-	if m.Plan != nil {
-		p := *m.Plan
-		c.Plan = &p
-	}
-	return &c
-}
-
-// update changes the live record under the lock.
-func (s *Service) update(m *Migration, fn func(*Migration)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	fn(m)
-}
-
-func (s *Service) persist(ctx context.Context, m *Migration) {
-	s.mu.Lock()
-	c := cloneMigration(m)
-	s.mu.Unlock()
-	if err := s.Store.PutMigration(ctx, c); err != nil {
-		slog.WarnContext(ctx, "store migration progress", "migrationId", m.MigrationID, "err", err)
-	}
 }

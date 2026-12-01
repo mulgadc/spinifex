@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -75,12 +76,12 @@ func TestVolumeTags_SnapshotBackedCreateVolumeTagsReachDescribeTags(t *testing.T
 type countingStore struct {
 	*objectstore.MemoryObjectStore
 
-	volumeReads int
+	volumeReads atomic.Int64
 }
 
 func (c *countingStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
 	if strings.Contains(aws.StringValue(input.Key), "/ebsmetadata/v2/volumes/") {
-		c.volumeReads++
+		c.volumeReads.Add(1)
 	}
 	return c.MemoryObjectStore.GetObject(ctx, input)
 }
@@ -102,10 +103,10 @@ func TestVolumeTags_DescribeTagsPageReadsOnlyItsVolumeDocuments(t *testing.T) {
 	input := &ec2.DescribeTagsInput{MaxResults: aws.Int64(5)}
 	var seen []string
 	for range volumes {
-		store.volumeReads = 0
+		store.volumeReads.Store(0)
 		out, err := tags.DescribeTags(t.Context(), input, testVolAccountID)
 		require.NoError(t, err)
-		assert.LessOrEqual(t, store.volumeReads, 5, "a page reads at most MaxResults volume documents")
+		assert.LessOrEqual(t, store.volumeReads.Load(), int64(5), "a page reads at most MaxResults volume documents")
 		for _, tag := range out.Tags {
 			seen = append(seen, aws.StringValue(tag.ResourceId))
 		}

@@ -39,13 +39,16 @@ const nlbAckWaitEnv = "SPINIFEX_OVN_NLB_ACK_WAIT"
 // gateway of the fixture VPC and the witness port on its external switch.
 const nlbSNATEnv = "SPINIFEX_OVN_NLB_SNAT"
 
-// The routed client is in the backend subnet and reaches the VIP through the
-// tenant router. witnessMAC is the fixed MAC of the SNAT witness port.
-// The witness port is an ordinary VIF on the fixture's external switch.
+// The routed client is in its own subnet, apart from the mapped and backend
+// subnets, and reaches the VIP through the tenant router. witnessMAC is the
+// fixed MAC of the SNAT witness port, an ordinary VIF on the external switch.
 const (
-	routedClientMAC = "0a:00:00:00:52:31"
-	routedClientIP  = "10.81.2.31"
-	witnessMAC      = "0a:00:00:00:53:fe"
+	routedClientMAC  = "0a:00:00:00:54:31"
+	routedClientIP   = "10.81.3.31"
+	routedPrefixLen  = "/24"
+	routedGatewayMAC = "0a:00:00:00:54:01"
+	routedGatewayIP  = "10.81.3.1"
+	witnessMAC       = "0a:00:00:00:53:fe"
 )
 
 // packetPolicyID ties an observation to one candidate and its policy rows.
@@ -206,6 +209,11 @@ type packetFixture struct {
 	TargetGroup   string     `json:"target_group"`
 	MappedClient  string     `json:"mapped_client"`
 	RoutedClient  string     `json:"routed_client"`
+	RoutedSwitch  string     `json:"routed_switch"`
+	RoutedRouter  string     `json:"routed_router_port"`
+	RoutedMAC     string     `json:"routed_mac"`
+	RoutedIP      string     `json:"routed_ip"`
+	RoutedGateway string     `json:"routed_gateway"`
 	ExternalSW    string     `json:"external_switch"`
 	SNATPort      string     `json:"snat_port"`
 	WitnessPort   string     `json:"witness_port"`
@@ -215,7 +223,7 @@ type packetFixture struct {
 // markers are the names that make a Northbound row part of this fixture.
 func (f packetFixture) markers() []string {
 	return []string{f.Scope, f.Control, f.VPC, f.MappedSubnet, f.BackendSubnet, f.TargetENI,
-		strings.TrimPrefix(f.TargetGroup, "sg-"), f.RoutedClient, f.ExternalSW, f.SNATPort, f.WitnessPort}
+		strings.TrimPrefix(f.TargetGroup, "sg-"), f.RoutedClient, f.RoutedSwitch, f.RoutedRouter, f.ExternalSW, f.SNATPort, f.WitnessPort}
 }
 
 // packetFixture is the identity of the rows that this run writes, from the
@@ -232,13 +240,16 @@ func (l *nlbLab) packetFixture(c *reconcile.NLBCandidate, snat packetSNAT) packe
 		f.TargetENI, f.TargetPort, f.TargetGroup = eni, topology.Port(eni), l.policy.group
 		f.RoutedClient, f.ExternalSW, f.SNATPort = "nlbfx-client-"+suffix, "nlbfx-ext-"+suffix, "nlbfx-gw-"+suffix
 		f.WitnessPort = "nlbfx-wit-" + suffix
+		f.RoutedSwitch, f.RoutedRouter = "nlbfx-routed-"+suffix, "nlbfx-rtr-"+suffix
+		f.RoutedMAC, f.RoutedIP, f.RoutedGateway = routedClientMAC, routedClientIP+routedPrefixLen, routedGatewayIP
 	}
 	return f
 }
 
-// seedPacket adds the routed client to the backend switch and the ordinary
-// SNAT gateway of the tenant router on its own chassis. The external switch
-// has only the witness port and no localnet port, so no frame leaves OVN.
+// seedPacket adds the routed client on its own switch behind a tenant router
+// port, and the ordinary SNAT gateway of the tenant router on its own chassis.
+// The external switch has only the witness port and no localnet port, so no
+// frame leaves OVN.
 func (l *nlbLab) seedPacket(c *reconcile.NLBCandidate, snat packetSNAT) packetFixture {
 	t := l.h.t
 	t.Helper()
@@ -247,16 +258,16 @@ func (l *nlbLab) seedPacket(c *reconcile.NLBCandidate, snat packetSNAT) packetFi
 	f := l.packetFixture(c, snat)
 	f.Backend = l.policyBackend()
 	owner := map[string]string{"owner": l.control}
-	backend := l.rawRows("Logical_Switch", "name", l.target)
 	tenant := l.rawRows("Logical_Router", "name", l.tenant)
-	require.Len(t, backend, 1)
 	require.Len(t, tenant, 1)
 
 	ops := l.create(&nbdb.LogicalSwitchPort{UUID: "client", Name: f.RoutedClient, Addresses: []string{routedClientMAC + " " + routedClientIP},
 		ExternalIDs: owner})
-	ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Switch",
-		Where:     []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: backend[0]["_uuid"]}},
-		Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "client"}}}}}})
+	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "routed_lrp", Name: f.RoutedRouter, MAC: routedGatewayMAC,
+		Networks: []string{routedGatewayIP + routedPrefixLen}, ExternalIDs: owner})...)
+	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "routed_rp", Name: f.RoutedRouter + "-sw", Type: "router", Addresses: []string{"router"},
+		Options: map[string]string{"router-port": f.RoutedRouter}, ExternalIDs: owner})...)
+	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "routed_sw", Name: f.RoutedSwitch, Ports: []string{"routed_rp", "client"}, ExternalIDs: owner})...)
 	ops = append(ops, l.create(&nbdb.GatewayChassis{UUID: "snat_gc", Name: f.SNATPort + "-" + snat.Chassis, ChassisName: snat.Chassis, Priority: 1,
 		ExternalIDs: owner})...)
 	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "snat_lrp", Name: f.SNATPort, MAC: "0a:00:00:00:53:01",
@@ -273,7 +284,7 @@ func (l *nlbLab) seedPacket(c *reconcile.NLBCandidate, snat packetSNAT) packetFi
 		ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Router",
 			Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: tenant[0]["_uuid"]}},
 			Mutations: []ovsdb.Mutation{
-				{Column: "ports", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "snat_lrp"}}}},
+				{Column: "ports", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "snat_lrp"}, ovsdb.UUID{GoUUID: "routed_lrp"}}}},
 				{Column: "nat", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "snat"}}}},
 			}})
 	l.must(ops...)
@@ -619,6 +630,7 @@ func (f packetFixture) roots() []ownedRoot {
 	if f.BackendSubnet != "" {
 		byName("Logical_Switch", topology.SubnetSwitch(f.BackendSubnet))
 	}
+	byName("Logical_Switch", f.RoutedSwitch)
 	byName("Logical_Switch", f.ExternalSW)
 	if f.TargetGroup != "" {
 		byName("Port_Group", topology.SecurityGroupPortGroup(f.TargetGroup))
@@ -859,12 +871,65 @@ func TestOVNFixturePacket_CleanupKeepsAnUnsafeEndpoint(t *testing.T) {
 	left, lerr := lab.owned(t.Context(), f)
 	require.NoError(t, lerr)
 	assert.ElementsMatch(t, []string{"Logical_Switch_Port " + f.RoutedClient,
-		"Logical_Switch " + topology.SubnetSwitch(f.BackendSubnet), "Logical_Switch " + f.ExternalSW}, left,
+		"Logical_Switch " + f.RoutedSwitch, "Logical_Switch " + f.ExternalSW}, left,
 		"only the unsafe endpoint and the switches that hold it stay")
 
 	mutate(ovsdb.MutateOperationDelete)
 	require.NoError(t, lab.teardown(t.Context(), f))
 	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the second cleanup leaves the server as the baseline")
+}
+
+// The target's group holds the ordinary ARP allow above its unqualified
+// default deny, as every security group does, and the routed client is in its
+// own subnet behind a tenant router port, away from the backend's.
+func TestOVNFixturePacket_SeedsOrdinaryARPAllowAndRoutedSubnet(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	h.backendSubnet = h.subnet2ID
+	lab := newNLBLab(h)
+	snat := packetSNATFromEnv(t)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.cleanupPacket(c, snat)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	f := lab.seedPacket(c, snat)
+
+	acl := func(id string) string {
+		rows := lab.rawRows("ACL", "_uuid", ovsdb.UUID{GoUUID: id})
+		require.Len(t, rows, 1)
+		r := rows[0]
+		return fmt.Sprintf("%v %v %v %v name=%v", r["direction"], r["priority"], r["action"], r["match"], rawSet(r["name"]))
+	}
+	group := lab.rawRows("Port_Group", "name", pl.pg)
+	require.Len(t, group, 1)
+	assert.ElementsMatch(t, []any{ovsdb.UUID{GoUUID: pl.base}, ovsdb.UUID{GoUUID: pl.arp}}, rawSet(group[0]["acls"]))
+	assert.Equal(t, "to-lport 950 allow outport == @"+pl.pg+" && arp name=["+pl.pg+"-allow-arp-ingress]", acl(pl.arp),
+		"the ordinary ARP allow admits ARP only")
+	assert.Equal(t, "to-lport 900 drop outport == @"+pl.pg+" name=[]", acl(pl.base), "the default deny still governs IP ingress")
+	want := ordinaryARPIngress(t, pl.pg)
+	assert.False(t, want.Log, "the ordinary ARP allow is not logged")
+	assert.Equal(t, fmt.Sprintf("%s %d %s %s name=[%s]", want.Direction, want.Priority, want.Action, want.Match, want.Name), acl(pl.arp),
+		"the fixture row has the shape of the product's ARP allow")
+
+	held, err := lab.holders(t.Context(), f.RoutedClient)
+	require.NoError(t, err)
+	assert.Equal(t, []string{f.RoutedSwitch}, held, "the routed client is only on its own switch")
+	lrp := lab.rawRows("Logical_Router_Port", "name", f.RoutedRouter)
+	require.Len(t, lrp, 1)
+	tenant := lab.rawRows("Logical_Router", "name", lab.tenant)
+	require.Len(t, tenant, 1)
+	assert.Contains(t, rawSet(tenant[0]["ports"]), lrp[0]["_uuid"], "the tenant router connects the routed subnet")
+
+	// The observer configures the client from these fields, so they must agree with the rows.
+	client := netip.MustParsePrefix(f.RoutedIP)
+	gw := netip.MustParseAddr(f.RoutedGateway)
+	assert.Equal(t, []any{netip.PrefixFrom(gw, client.Bits()).String()}, rawSet(lrp[0]["networks"]))
+	port := lab.rawRows("Logical_Switch_Port", "name", f.RoutedClient)
+	require.Len(t, port, 1)
+	assert.Equal(t, []any{f.RoutedMAC + " " + client.Addr().String()}, rawSet(port[0]["addresses"]))
+	assert.True(t, client.Masked().Contains(gw), "the gateway is in the routed subnet")
+	backend := netip.MustParsePrefix(lab.policyIP() + "/24").Masked()
+	assert.False(t, client.Masked().Overlaps(backend), "the routed subnet %s is apart from the backend %s", client.Masked(), backend)
 }
 
 func TestPacketObservationFromAck(t *testing.T) {

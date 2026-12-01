@@ -13,6 +13,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/ovn-kubernetes/libovsdb/model"
@@ -29,10 +30,23 @@ func (l *nlbLab) policyIP() string { return l.h.plan().backends[targetID(1)] }
 func (l *nlbLab) policyBackend() string { return l.policyIP() + ":8080" }
 
 // policyLab is the target ENI's port and its security group's port group,
-// which already holds an ordinary default-deny ACL.
+// which already holds an ordinary default-deny ACL and the ordinary ARP allow.
 type policyLab struct {
-	eni, group, pg string
-	port, base     string
+	eni, group, pg  string
+	port, base, arp string
+}
+
+// ordinaryARPIngress is the to-lport ARP allow that every security group's
+// port group carries above its default deny.
+func ordinaryARPIngress(t *testing.T, pg string) ovn.ACLSpec {
+	t.Helper()
+	for _, a := range policy.InfrastructureACLs(pg) {
+		if a.Direction == "to-lport" && a.Priority == policy.ACLPriorityAllowARP {
+			return a
+		}
+	}
+	t.Fatalf("no to-lport ARP allow in the infrastructure ACLs of %s", pg)
+	return ovn.ACLSpec{}
 }
 
 // seedPolicy adds the target ENI's port to the target switch and a port group
@@ -57,12 +71,15 @@ func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "eni", Name: topology.Port(pl.eni),
 		Addresses: []string{addr}, PortSecurity: []string{addr},
 		ExternalIDs: map[string]string{"spinifex:eni_id": pl.eni, "spinifex:subnet_id": l.topo.TargetSubnetID, "spinifex:vpc_id": c.VpcID}})...)
-	ops = append(ops, l.create(&nbdb.PortGroup{UUID: "pg", Name: pl.pg, Ports: []string{"eni"}, ACLs: []string{"base"}})...)
+	arp := ordinaryARPIngress(t, pl.pg)
+	ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "ACL", UUIDName: "arp", Row: ovsdb.Row{
+		"direction": arp.Direction, "priority": arp.Priority, "match": arp.Match, "action": arp.Action, "name": arp.Name}})
+	ops = append(ops, l.create(&nbdb.PortGroup{UUID: "pg", Name: pl.pg, Ports: []string{"eni"}, ACLs: []string{"base", "arp"}})...)
 	sw := &ovn.NLBSwitch{UUID: targetUUID}
 	m, err := l.raw.Where(sw).Mutate(sw, model.Mutation{Field: &sw.Ports, Mutator: ovsdb.MutateOperationInsert, Value: []string{"eni"}})
 	require.NoError(t, err)
 	res := l.must(append(ops, m...)...)
-	pl.base, pl.port = res[0].UUID.GoUUID, res[1].UUID.GoUUID
+	pl.base, pl.port, pl.arp = res[0].UUID.GoUUID, res[1].UUID.GoUUID, res[2].UUID.GoUUID
 	return pl
 }
 
@@ -168,6 +185,7 @@ func (l *nlbLab) requirePolicyRows(r *ovn.NLBWriter, s labState, c *reconcile.NL
 	group := l.group(r, pl)
 	assert.Contains(t, group.ACLs, got["allow-related"].UUID)
 	assert.Contains(t, group.ACLs, pl.base, "the ordinary default deny stays")
+	assert.Contains(t, group.ACLs, pl.arp, "the ordinary ARP allow stays")
 	assert.Equal(t, []string{pl.port}, group.Ports, "the group membership is unchanged")
 
 	mark := g.QoS[0]
@@ -204,7 +222,9 @@ func TestOVNFixtureDriftPolicy_FirstPassInstallsThePolicy(t *testing.T) {
 	lab.requirePolicy(rx.NLBWriter, written, c, pl)
 	assert.Equal(t, []string{written.Graph.Policies[0].UUID}, written.Tenant[0].Policies, "the tenant router gains only the return policy")
 	assert.Equal(t, []string{written.Graph.QoS[0].UUID}, written.Target[0].QoSRules, "the target switch gains only the reply mark")
-	assert.Len(t, lab.group(rx.NLBWriter, pl).ACLs, 2, "the group gains only the service ingress")
+	acls := lab.group(rx.NLBWriter, pl).ACLs
+	assert.Len(t, acls, 3, "the group gains only the service ingress")
+	assert.Subset(t, acls, []string{pl.base, pl.arp}, "the group keeps the deny and the ARP allow")
 
 	a.trigger <- struct{}{}
 	again := w.await(t, nextPassDeadline, "the converged pass")

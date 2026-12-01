@@ -70,11 +70,14 @@ func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
 	addr := "0a:00:00:00:51:21 " + l.policyIP()
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "eni", Name: topology.Port(pl.eni),
 		Addresses: []string{addr}, PortSecurity: []string{addr},
-		ExternalIDs: map[string]string{"spinifex:eni_id": pl.eni, "spinifex:subnet_id": l.topo.TargetSubnetID, "spinifex:vpc_id": c.VpcID}})...)
+		ExternalIDs: map[string]string{"spinifex:eni_id": pl.eni, "spinifex:subnet_id": l.topo.TargetSubnetID, "spinifex:vpc_id": c.VpcID,
+			"owner": l.control}})...)
 	arp := ordinaryARPIngress(t, pl.pg)
 	ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "ACL", UUIDName: "arp", Row: ovsdb.Row{
-		"direction": arp.Direction, "priority": arp.Priority, "match": arp.Match, "action": arp.Action, "name": arp.Name}})
-	ops = append(ops, l.create(&nbdb.PortGroup{UUID: "pg", Name: pl.pg, Ports: []string{"eni"}, ACLs: []string{"base", "arp"}})...)
+		"direction": arp.Direction, "priority": arp.Priority, "match": arp.Match, "action": arp.Action, "name": arp.Name,
+		"external_ids": ovsdb.OvsMap{GoMap: map[any]any{"owner": l.control}}}})
+	ops = append(ops, l.create(&nbdb.PortGroup{UUID: "pg", Name: pl.pg, Ports: []string{"eni"}, ACLs: []string{"base", "arp"},
+		ExternalIDs: map[string]string{"owner": l.control}})...)
 	sw := &ovn.NLBSwitch{UUID: targetUUID}
 	m, err := l.raw.Where(sw).Mutate(sw, model.Mutation{Field: &sw.Ports, Mutator: ovsdb.MutateOperationInsert, Value: []string{"eni"}})
 	require.NoError(t, err)

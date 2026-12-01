@@ -222,6 +222,9 @@ type packetFixture struct {
 	SNATPort      string     `json:"snat_port"`
 	WitnessPort   string     `json:"witness_port"`
 	SNAT          packetSNAT `json:"snat"`
+	// Allocation and Digest are the writer's stamps on the rows it owns.
+	Allocation string `json:"-"`
+	Digest     string `json:"-"`
 	// Second is the test-owned second service ingress, when the case seeds it.
 	Second *packetSecond `json:"second,omitempty"`
 	// Overlap is the independent fixture with the same addresses, when posted.
@@ -271,7 +274,8 @@ func (f packetFixture) markers() []string {
 // stage that has not started are empty.
 func (l *nlbLab) packetFixture(c *reconcile.NLBCandidate, snat packetSNAT) packetFixture {
 	f := packetFixture{VPC: c.VpcID, MappedSubnet: c.SubnetID, BackendSubnet: l.topo.TargetSubnetID, VIP: c.VIP, Listener: 80,
-		Scope: l.scope, Control: l.control, Tenant: l.tenant, Gateway: l.topo.GatewayChassis, SNAT: snat}
+		Scope: l.scope, Control: l.control, Tenant: l.tenant, Gateway: l.topo.GatewayChassis, SNAT: snat,
+		Allocation: c.AllocationToken, Digest: c.Digest}
 	if f.Scope != "" {
 		f.MappedClient = "nlbfx-port-" + c.SubnetID
 	}
@@ -586,7 +590,25 @@ func (l *nlbLab) selectRows(ctx context.Context, table, column string, fn ovsdb.
 
 // holders returns the switches that hold a port with the given name.
 func (l *nlbLab) holders(ctx context.Context, name string) ([]string, error) {
-	ports, err := l.selectRows(ctx, "Logical_Switch_Port", "name", ovsdb.ConditionEqual, name)
+	return l.portHolders(ctx, []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: name}})
+}
+
+// selectWhere selects the rows of table that match every condition.
+func (l *nlbLab) selectWhere(ctx context.Context, table string, where []ovsdb.Condition) ([]ovsdb.Row, error) {
+	op := ovsdb.Operation{Op: ovsdb.OperationSelect, Table: table, Where: where}
+	res, err := l.raw.Transact(ctx, op)
+	if err == nil && res[0].Error != "" {
+		err = fmt.Errorf("%s: %s", res[0].Error, res[0].Details)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("select %s: %w", table, err)
+	}
+	return res[0].Rows, nil
+}
+
+// portHolders returns the switches that hold a port that matches where.
+func (l *nlbLab) portHolders(ctx context.Context, where []ovsdb.Condition) ([]string, error) {
+	ports, err := l.selectWhere(ctx, "Logical_Switch_Port", where)
 	if err != nil {
 		return nil, err
 	}
@@ -603,11 +625,29 @@ func (l *nlbLab) holders(ctx context.Context, name string) ([]string, error) {
 	return out, nil
 }
 
-// removeEndpoint detaches one test-owned endpoint port from its switch and
-// deletes the row explicitly, in its own transaction, and checks that the
-// port and every reference to it are gone.
-func (l *nlbLab) removeEndpoint(ctx context.Context, name string) error {
-	ports, err := l.selectRows(ctx, "Logical_Switch_Port", "name", ovsdb.ConditionEqual, name)
+// ownerOf is the condition that a row carries the given external IDs.
+func ownerOf(ids map[string]string) ovsdb.Condition {
+	m := map[any]any{}
+	for k, v := range ids {
+		m[k] = v
+	}
+	return ovsdb.Condition{Column: "external_ids", Function: ovsdb.ConditionIncludes, Value: ovsdb.OvsMap{GoMap: m}}
+}
+
+// present is an operation that aborts the transaction unless exactly the one
+// row with this name matches where.
+func present(table, name string, where []ovsdb.Condition) ovsdb.Operation {
+	zero := 0
+	return ovsdb.Operation{Op: ovsdb.OperationWait, Table: table, Where: where, Columns: []string{"name"}, Until: "==",
+		Rows: []ovsdb.Row{{"name": name}}, Timeout: &zero}
+}
+
+// removeEndpoint detaches the run's endpoint port from the run's switch that
+// holds it and deletes the port in one transaction. The transaction requires
+// the identity and owner of the port and its switch as they were read.
+func (l *nlbLab) removeEndpoint(ctx context.Context, ep ownedPort, owner map[string]string) error {
+	name := ep.name
+	ports, err := l.selectWhere(ctx, "Logical_Switch_Port", ep.where(owner))
 	if err != nil || len(ports) == 0 {
 		return err
 	}
@@ -623,25 +663,32 @@ func (l *nlbLab) removeEndpoint(ctx context.Context, name string) error {
 	if len(parents) != 1 {
 		return fmt.Errorf("endpoint %s: %d switches hold the port", name, len(parents))
 	}
-	ops := []ovsdb.Operation{{Op: ovsdb.OperationMutate, Table: "Logical_Switch",
-		Where:     []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: parents[0]["_uuid"]}},
-		Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: held}}},
-		{Op: ovsdb.OperationDelete, Table: "Logical_Switch_Port", Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id}}}}
+	if l.endpointRead != nil {
+		l.endpointRead()
+	}
+	port := append([]ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id}}, ep.where(owner)...)
+	parent := []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: parents[0]["_uuid"]},
+		{Column: "name", Function: ovsdb.ConditionEqual, Value: ep.parent},
+		{Column: "ports", Function: ovsdb.ConditionIncludes, Value: held}, ownerOf(owner)}
+	ops := []ovsdb.Operation{present("Logical_Switch_Port", name, port), present("Logical_Switch", ep.parent, parent),
+		{Op: ovsdb.OperationMutate, Table: "Logical_Switch", Where: parent,
+			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: held}}},
+		{Op: ovsdb.OperationDelete, Table: "Logical_Switch_Port", Where: port}}
 	res, err := l.raw.Transact(ctx, ops...)
 	if err == nil {
 		_, err = ovsdb.CheckOperationResults(res, ops)
 	}
 	if err != nil {
-		return fmt.Errorf("endpoint %s: %w", name, err)
+		return fmt.Errorf("endpoint %s on %s: %w", name, ep.parent, err)
 	}
-	if res[1].Count != 1 {
-		return fmt.Errorf("endpoint %s: the delete removed %d rows", name, res[1].Count)
+	if res[2].Count != 1 || res[3].Count != 1 {
+		return fmt.Errorf("endpoint %s: the transaction detached %d and deleted %d rows", name, res[2].Count, res[3].Count)
 	}
-	for _, chk := range []struct{ table, column string }{{"Logical_Switch_Port", "name"}, {"Logical_Switch", "ports"}, {"Port_Group", "ports"}} {
+	for _, chk := range []struct{ table, column string }{{"Logical_Switch_Port", "_uuid"}, {"Logical_Switch", "ports"}, {"Port_Group", "ports"}} {
 		var value any = held
 		fn := ovsdb.ConditionIncludes
-		if chk.column == "name" {
-			value, fn = name, ovsdb.ConditionEqual
+		if chk.column == "_uuid" {
+			value, fn = id, ovsdb.ConditionEqual
 		}
 		left, err := l.selectRows(ctx, chk.table, chk.column, fn, value)
 		if err != nil {
@@ -651,45 +698,56 @@ func (l *nlbLab) removeEndpoint(ctx context.Context, name string) error {
 			return fmt.Errorf("endpoint %s: %d %s rows still hold it", name, len(left), chk.table)
 		}
 	}
-	l.h.t.Logf("teardown: deleted endpoint %s from %s", name, parents[0]["name"])
+	l.h.t.Logf("teardown: deleted endpoint %s from %s", name, ep.parent)
 	return nil
 }
 
-// ownedRoot is one root row that the fixture owns, found by a column value.
+// ownedRoot is one root row that the run owns: its name and the external
+// IDs that the run or the guarded writer stamped on it at insertion.
 type ownedRoot struct {
-	table, column string
-	value         any
-	fn            ovsdb.ConditionFunction
+	table, name string
+	ids         map[string]string
 }
+
+func (r ownedRoot) where() []ovsdb.Condition {
+	return []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: r.name}, ownerOf(r.ids)}
+}
+
+func (r ownedRoot) String() string { return r.table + " " + r.name }
+
+// owner is the run's stamp on each row that the fixture inserts.
+func (f packetFixture) owner() map[string]string { return map[string]string{"owner": f.Control} }
 
 func (f packetFixture) roots() []ownedRoot {
 	var out []ownedRoot
-	byName := func(table, name string) {
+	add := func(table, name string, ids map[string]string) {
 		if name != "" {
-			out = append(out, ownedRoot{table, "name", name, ovsdb.ConditionEqual})
+			out = append(out, ownedRoot{table, name, ids})
 		}
 	}
-	byName("Logical_Router", f.Scope)
-	byName("Logical_Router", f.Tenant)
-	byName("Logical_Router", f.Control)
+	own := f.owner()
+	writer := map[string]string{"spinifex:nlb_scope": f.Scope, "spinifex:nlb_allocation": f.Allocation}
+	add("Logical_Router", f.Scope, writer)
+	add("Logical_Router", f.Tenant, own)
+	add("Logical_Router", f.Control, own)
 	if f.Scope != "" {
-		byName("Logical_Switch", topology.NLBTransitSwitch(f.Scope))
-		byName("Logical_Switch", topology.SubnetSwitch(f.MappedSubnet))
-		out = append(out, ownedRoot{"Load_Balancer", "external_ids", ovsdb.OvsMap{GoMap: map[any]any{"spinifex:nlb_scope": f.Scope}}, ovsdb.ConditionIncludes})
+		add("Logical_Switch", topology.NLBTransitSwitch(f.Scope), writer)
+		add("Logical_Switch", topology.SubnetSwitch(f.MappedSubnet), own)
+		add("Load_Balancer", f.Scope, map[string]string{"spinifex:nlb_scope": f.Scope, "spinifex:nlb_digest": f.Digest})
 	}
-	if f.BackendSubnet != "" {
-		byName("Logical_Switch", topology.SubnetSwitch(f.BackendSubnet))
+	if f.BackendSubnet != "" && f.BackendSubnet != f.MappedSubnet {
+		add("Logical_Switch", topology.SubnetSwitch(f.BackendSubnet), own)
 	}
-	byName("Logical_Switch", f.RoutedSwitch)
-	byName("Logical_Switch", f.ExternalSW)
+	add("Logical_Switch", f.RoutedSwitch, own)
+	add("Logical_Switch", f.ExternalSW, own)
 	if f.TargetGroup != "" {
-		byName("Port_Group", topology.SecurityGroupPortGroup(f.TargetGroup))
+		add("Port_Group", topology.SecurityGroupPortGroup(f.TargetGroup), own)
 	}
-	byName("Load_Balancer", f.Control)
+	add("Load_Balancer", f.Control, own)
 	if s := f.Second; s != nil {
-		byName("Logical_Router", s.Router)
-		byName("Logical_Switch", s.Transit)
-		byName("Load_Balancer", s.LB)
+		add("Logical_Router", s.Router, own)
+		add("Logical_Switch", s.Transit, own)
+		add("Load_Balancer", s.LB, own)
 	}
 	return out
 }
@@ -697,46 +755,56 @@ func (f packetFixture) roots() []ownedRoot {
 // owned lists the endpoint ports and root rows of f that the server still holds.
 func (l *nlbLab) owned(ctx context.Context, f packetFixture) ([]string, error) {
 	var left []string
-	for _, name := range f.endpoints() {
-		rows, err := l.selectRows(ctx, "Logical_Switch_Port", "name", ovsdb.ConditionEqual, name)
+	for _, ep := range f.endpoints() {
+		rows, err := l.selectWhere(ctx, "Logical_Switch_Port", ep.where(f.owner()))
 		if err != nil {
 			return nil, err
 		}
 		if len(rows) != 0 {
-			left = append(left, "Logical_Switch_Port "+name)
+			left = append(left, "Logical_Switch_Port "+ep.name)
 		}
 	}
 	for _, r := range f.roots() {
-		rows, err := l.selectRows(ctx, r.table, r.column, r.fn, r.value)
+		rows, err := l.selectWhere(ctx, r.table, r.where())
 		if err != nil {
 			return nil, err
 		}
 		if len(rows) != 0 {
-			left = append(left, fmt.Sprintf("%s %v", r.table, r.value))
+			left = append(left, r.String())
 		}
 	}
 	return left, nil
 }
 
-func (f packetFixture) endpoints() []string {
-	return slices.DeleteFunc([]string{f.TargetPort, f.MappedClient, f.RoutedClient, f.WitnessPort}, func(s string) bool { return s == "" })
+// ownedPort is an endpoint port that the run inserted and the switch that
+// the run inserted to hold it.
+type ownedPort struct{ name, parent string }
+
+func (p ownedPort) where(owner map[string]string) []ovsdb.Condition {
+	return []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: p.name}, ownerOf(owner)}
+}
+
+func (f packetFixture) endpoints() []ownedPort {
+	all := []ownedPort{{f.TargetPort, topology.SubnetSwitch(f.BackendSubnet)}, {f.MappedClient, topology.SubnetSwitch(f.MappedSubnet)},
+		{f.RoutedClient, f.RoutedSwitch}, {f.WitnessPort, f.ExternalSW}}
+	return slices.DeleteFunc(all, func(p ownedPort) bool { return p.name == "" })
 }
 
 // teardown removes each endpoint port first, then every root row that the
-// fixture owns. It keeps a switch that still holds an endpoint it could not
+// run owns, selected by name and owner stamp. It keeps a switch that still holds an endpoint it could not
 // remove, deletes the other roots, and then requires no other owned row.
 // It runs again from cleanup after a failure, and finds nothing.
 func (l *nlbLab) teardown(ctx context.Context, f packetFixture) error {
 	var errs []error
 	keep := map[string]bool{}
 	keepAll := false
-	for _, name := range f.endpoints() {
-		err := l.removeEndpoint(ctx, name)
+	for _, ep := range f.endpoints() {
+		err := l.removeEndpoint(ctx, ep, f.owner())
 		if err == nil {
 			continue
 		}
 		errs = append(errs, err)
-		held, herr := l.holders(ctx, name)
+		held, herr := l.portHolders(ctx, ep.where(f.owner()))
 		if herr != nil {
 			errs = append(errs, herr)
 			keepAll = true
@@ -748,12 +816,11 @@ func (l *nlbLab) teardown(ctx context.Context, f packetFixture) error {
 	var ops []ovsdb.Operation
 	var kept []string
 	for _, r := range f.roots() {
-		if r.table == "Logical_Switch" && (keepAll || keep[r.value.(string)]) {
-			kept = append(kept, fmt.Sprintf("%s %v", r.table, r.value))
+		if r.table == "Logical_Switch" && (keepAll || keep[r.name]) {
+			kept = append(kept, r.String())
 			continue
 		}
-		ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table,
-			Where: []ovsdb.Condition{{Column: r.column, Function: r.fn, Value: r.value}}})
+		ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table, Where: r.where()})
 	}
 	if len(ops) > 0 {
 		res, err := l.raw.Transact(ctx, ops...)
@@ -898,8 +965,9 @@ func (l *nlbLab) requireSecond(c *reconcile.NLBCandidate, f packetFixture) []pac
 // and gateway rows go with the rows that held them.
 func (l *nlbLab) removeSecond(ctx context.Context, f packetFixture) error {
 	s := f.Second
+	own := ownerOf(f.owner())
 	one := func(table, name string) (any, error) {
-		rows, err := l.selectRows(ctx, table, "name", ovsdb.ConditionEqual, name)
+		rows, err := l.selectWhere(ctx, table, []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: name}, own})
 		if err != nil {
 			return nil, err
 		}
@@ -916,7 +984,8 @@ func (l *nlbLab) removeSecond(ctx context.Context, f packetFixture) error {
 	if err != nil {
 		return err
 	}
-	routes, err := l.selectRows(ctx, "Logical_Router_Static_Route", "ip_prefix", ovsdb.ConditionEqual, s.VIP+"/32")
+	routes, err := l.selectWhere(ctx, "Logical_Router_Static_Route",
+		[]ovsdb.Condition{{Column: "ip_prefix", Function: ovsdb.ConditionEqual, Value: s.VIP + "/32"}, own})
 	if err != nil {
 		return err
 	}
@@ -925,15 +994,15 @@ func (l *nlbLab) removeSecond(ctx context.Context, f packetFixture) error {
 		vip = append(vip, r["_uuid"])
 	}
 	ops := []ovsdb.Operation{
-		{Op: ovsdb.OperationMutate, Table: "Logical_Router", Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: l.tenant}},
+		{Op: ovsdb.OperationMutate, Table: "Logical_Router", Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: l.tenant}, own},
 			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: ovsdb.OvsSet{GoSet: []any{ten}}},
 				{Column: "static_routes", Mutator: ovsdb.MutateOperationDelete, Value: ovsdb.OvsSet{GoSet: vip}}}},
-		{Op: ovsdb.OperationMutate, Table: "Logical_Switch", Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: l.target}},
+		{Op: ovsdb.OperationMutate, Table: "Logical_Switch", Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: l.target}, own},
 			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: ovsdb.OvsSet{GoSet: []any{leg}}}}},
 	}
 	for _, r := range f.roots() {
-		if v, ok := r.value.(string); ok && slices.Contains([]string{s.Router, s.Transit, s.LB}, v) {
-			ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table, Where: []ovsdb.Condition{{Column: r.column, Function: r.fn, Value: r.value}}})
+		if slices.Contains([]string{s.Router, s.Transit, s.LB}, r.name) {
+			ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table, Where: r.where()})
 		}
 	}
 	res, err := l.raw.Transact(ctx, ops...)
@@ -1242,6 +1311,166 @@ func TestOVNFixturePacket_CleanupAfterPartialSeed(t *testing.T) {
 			require.NoError(t, lab.teardown(t.Context(), f))
 			assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
 			require.NoError(t, lab.teardown(t.Context(), f), "a second cleanup finds nothing")
+		})
+	}
+}
+
+// foreignRoot is a root row that another owner holds under a name that a
+// packet run records.
+type foreignRoot struct {
+	table string
+	id    any
+}
+
+// seedForeign adds rows of another owner with the names that seedOps recorded
+// for c: a service router, transit switch and load balancer with the run's
+// scope and another allocation or digest, and a tenant router and subnet
+// switches with another owner. With port, the mapped switch also holds a port
+// with the mapped client's name. The cleanup of the case removes them by UUID.
+func (l *nlbLab) seedForeign(c *reconcile.NLBCandidate, port bool) []foreignRoot {
+	t := l.h.t
+	t.Helper()
+	b := make([]byte, 4)
+	_, err := rand.Read(b)
+	require.NoError(t, err)
+	other := "nlbfx-foreign-" + hex.EncodeToString(b)
+	owner := map[string]string{"owner": other}
+	stamp := map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_allocation": other}
+	tcp := "tcp"
+	ops := l.create(&ovn.NLBRouter{UUID: "svc", Name: l.scope, ExternalIDs: stamp})
+	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "transit", Name: topology.NLBTransitSwitch(l.scope), ExternalIDs: stamp})...)
+	ops = append(ops, l.create(&ovn.NLBLoadBalancer{UUID: "lb", Name: l.scope, Protocol: &tcp,
+		ExternalIDs: map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_digest": other}})...)
+	ops = append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, ExternalIDs: owner})...)
+	mapped := &ovn.NLBSwitch{UUID: "mapped", Name: topology.SubnetSwitch(c.SubnetID), ExternalIDs: owner}
+	if port {
+		ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "client", Name: "nlbfx-port-" + c.SubnetID, ExternalIDs: owner})...)
+		mapped.Ports = []string{"client"}
+	}
+	ops = append(ops, l.create(mapped)...)
+	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "target", Name: l.target, ExternalIDs: owner})...)
+	res := l.must(ops...)
+	var out []foreignRoot
+	for i, op := range ops {
+		if op.Table != "Logical_Switch_Port" {
+			out = append(out, foreignRoot{op.Table, res[i].UUID})
+		}
+	}
+	t.Cleanup(func() {
+		var del []ovsdb.Operation
+		for _, r := range out {
+			del = append(del, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table,
+				Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: r.id}}})
+		}
+		res, err := l.raw.Transact(context.Background(), del...)
+		if err == nil {
+			_, err = ovsdb.CheckOperationResults(res, del)
+		}
+		if err != nil {
+			t.Errorf("remove the foreign rows: %v", err)
+		}
+	})
+	return out
+}
+
+// Rows of another owner under the names that a run records stay: after a
+// seed transaction that fails, and after a seed that commits and loses its
+// reply. The cleanup removes only the rows that the run wrote.
+func TestOVNFixturePacket_CleanupKeepsForeignRows(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		name := "failed_seed"
+		if commit {
+			name = "lost_reply"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newOVNCreateHarness(t)
+			h.backendSubnet = h.subnet2ID
+			lab := newNLBLab(h)
+			snat := packetSNATFromEnv(t)
+			p, src, _ := h.writeFixture()
+			c := h.oneTarget(p, src)
+			ops := lab.seedOps(c)
+			foreign := lab.seedForeign(c, !commit)
+			before := lab.content(t.Context())
+			if commit {
+				lab.must(ops...)
+			} else {
+				ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationAbort})
+				res, err := lab.raw.Transact(t.Context(), ops...)
+				if err == nil {
+					_, err = ovsdb.CheckOperationResults(res, ops)
+				}
+				require.Error(t, err, "the seed transaction fails")
+				assert.Empty(t, lab.content(t.Context()).changes(before), "the failed seed writes nothing")
+			}
+			f := lab.packetFixture(c, snat)
+			require.NotEmpty(t, f.endpoints())
+			require.NoError(t, lab.teardown(t.Context(), f))
+			assert.Empty(t, lab.content(t.Context()).changes(before), "the cleanup removes only the rows of the run")
+			for _, r := range foreign {
+				assert.Len(t, lab.rawRows(r.table, "_uuid", r.id), 1, "the foreign %s stays", r.table)
+			}
+		})
+	}
+}
+
+// A switch that changes between the cleanup's read and its transaction keeps
+// the endpoint port: a new switch of another owner that takes the port, or
+// the same switch taken by another owner. The transaction requires the
+// switch and port identity and owner that it read.
+func TestOVNFixturePacket_EndpointCleanupKeepsAChangedParent(t *testing.T) {
+	for _, change := range []string{"replaced", "reowned"} {
+		t.Run(change, func(t *testing.T) {
+			h := newOVNCreateHarness(t)
+			h.backendSubnet = h.subnet2ID
+			lab := newNLBLab(h)
+			snat := packetSNATFromEnv(t)
+			baseline := lab.content(t.Context())
+			p, src, _ := h.writeFixture()
+			c := h.oneTarget(p, src)
+			lab.cleanupPacket(c, snat)
+			lab.seed(c)
+			lab.seedPolicy(c)
+			f := lab.seedPacket(c, snat)
+			witness := lab.rawRows("Logical_Switch_Port", "name", f.WitnessPort)
+			ext := lab.rawRows("Logical_Switch", "name", f.ExternalSW)
+			require.Len(t, witness, 1)
+			require.Len(t, ext, 1)
+			held := ovsdb.OvsSet{GoSet: []any{witness[0]["_uuid"]}}
+			byID := func(id any) []ovsdb.Condition {
+				return []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id}}
+			}
+			ids := func(owner string) ovsdb.OvsMap { return ovsdb.OvsMap{GoMap: map[any]any{"owner": owner}} }
+			holder := ext[0]["_uuid"]
+			lab.endpointRead = func() {
+				lab.endpointRead = nil
+				if change == "reowned" {
+					lab.must(ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: "Logical_Switch", Where: byID(holder),
+						Row: ovsdb.Row{"external_ids": ids("nlbfx-foreign")}})
+					return
+				}
+				res := lab.must(ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Switch", Where: byID(holder),
+					Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: held}}},
+					ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "Logical_Switch",
+						Row: ovsdb.Row{"name": f.ExternalSW, "ports": held, "external_ids": ids("nlbfx-foreign")}})
+				holder = res[1].UUID
+			}
+
+			err := lab.removeEndpoint(t.Context(), ownedPort{f.WitnessPort, f.ExternalSW}, f.owner())
+			require.ErrorContains(t, err, "endpoint "+f.WitnessPort+" on "+f.ExternalSW)
+			sw := lab.rawRows("Logical_Switch", "_uuid", holder)
+			require.Len(t, sw, 1)
+			assert.Contains(t, rawSet(sw[0]["ports"]), witness[0]["_uuid"], "the changed switch keeps the port")
+			assert.Len(t, lab.rawRows("Logical_Switch_Port", "_uuid", witness[0]["_uuid"]), 1, "the port stays")
+
+			if change == "reowned" {
+				lab.must(ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: "Logical_Switch", Where: byID(holder),
+					Row: ovsdb.Row{"external_ids": ids(f.Control)}})
+			} else {
+				lab.must(ovsdb.Operation{Op: ovsdb.OperationDelete, Table: "Logical_Switch", Where: byID(holder)})
+			}
+			require.NoError(t, lab.teardown(t.Context(), f))
+			assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
 		})
 	}
 }

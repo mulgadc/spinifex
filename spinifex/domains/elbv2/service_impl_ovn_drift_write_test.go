@@ -198,6 +198,8 @@ type nlbLab struct {
 	policy   policyLab
 	second   string
 	done     chan struct{}
+	// endpointRead runs in removeEndpoint after its reads, when set.
+	endpointRead func()
 }
 
 func newNLBLab(h *ovnCreateHarness) *nlbLab {
@@ -239,6 +241,13 @@ func (l *nlbLab) create(m model.Model) []ovsdb.Operation {
 // instance port, the backend subnet's switch and router port when the plan
 // names a distinct one, and an unrelated control router with its own load balancer.
 func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
+	l.h.t.Helper()
+	l.must(l.seedOps(c)...)
+}
+
+// seedOps records the names of the seed rows of c and returns the seed
+// transaction without running it. Each fixture row carries the run's owner.
+func (l *nlbLab) seedOps(c *reconcile.NLBCandidate) []ovsdb.Operation {
 	t := l.h.t
 	t.Helper()
 	l.h.warmSync()
@@ -261,7 +270,7 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 	mapped, subnet := c.SubnetID, l.topo.TargetSubnetID
 	l.tenant, l.target, l.mapped = topology.VPCRouter(c.VpcID), topology.SubnetSwitch(subnet), topology.SubnetSwitchRouterPort(mapped)
 	subnetIDs := func(subnet string) map[string]string {
-		return map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID}
+		return map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID, "owner": l.control}
 	}
 	tenantPorts := []string{"ten_port"}
 	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetRouterPort(mapped),
@@ -269,7 +278,7 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "mapped_port", Name: l.mapped, Type: "router", Addresses: []string{"router"},
 		Options: map[string]string{"router-port": topology.SubnetRouterPort(mapped), "arp_proxy": "10.81.1.77"}, ExternalIDs: subnetIDs(mapped)})...)
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "tgt_port", Name: "nlbfx-port-" + mapped,
-		Addresses: []string{"0a:00:00:00:51:15 10.81.1.21"}})...)
+		Addresses: []string{"0a:00:00:00:51:15 10.81.1.21"}, ExternalIDs: map[string]string{"owner": l.control}})...)
 	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "mapped_sw", Name: topology.SubnetSwitch(mapped), Ports: []string{"mapped_port", "tgt_port"},
 		ExternalIDs: subnetIDs(mapped)})...)
 	if subnet != mapped {
@@ -281,9 +290,10 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 			Addresses: []string{"router"}, Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet)}, ExternalIDs: subnetIDs(subnet)})...)
 		ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "backend_sw", Name: l.target, Ports: []string{"backend_lsp"}, ExternalIDs: subnetIDs(subnet)})...)
 	}
-	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254"})...)
-	l.must(append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: tenantPorts, StaticRoutes: []string{"ten_route"},
-		ExternalIDs: map[string]string{"spinifex:vpc_id": c.VpcID}})...)...)
+	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254",
+		ExternalIDs: map[string]string{"owner": l.control}})...)
+	return append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: tenantPorts, StaticRoutes: []string{"ten_route"},
+		ExternalIDs: map[string]string{"spinifex:vpc_id": c.VpcID, "owner": l.control}})...)
 }
 
 func (l *nlbLab) connect() *ovn.NLBWriter {

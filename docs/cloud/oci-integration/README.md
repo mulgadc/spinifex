@@ -281,9 +281,11 @@ An email will be sent to the designated `$ADMIN_EMAIL` defined, you are required
 > [!NOTE]
 > **If these fail with `NotAuthorizedOrNotFound`, you do not have identity rights in the tenancy**, which is normal when someone allocated you a compartment inside theirs. Ask whoever owns the tenancy to grant you the required permissions.
 
-#### Grant the group its four permissions
+#### Grant the group its six permissions
 
-The address allocator calls [twelve network operations](oci-architecture/README.md#the-iam-policy), and these four statements are what authorise them. This attaches the policy to `$CID`, the compartment you are deploying into.
+The first four statements authorise the [twelve network operations](oci-architecture/README.md#the-iam-policy) that the address allocator calls.
+The last two let the `ocibsd` EBS provider manage block volumes and attach them to the node.
+This attaches the policy to `$CID`, the compartment you are deploying into.
 
 ```bash
 oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
@@ -292,15 +294,16 @@ oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
       "Allow group SpinifexOperators to use vnics in compartment id '"$CID"'",
       "Allow group SpinifexOperators to manage private-ips in compartment id '"$CID"'",
       "Allow group SpinifexOperators to manage public-ips in compartment id '"$CID"'",
-      "Allow group SpinifexOperators to use subnets in compartment id '"$CID"'"
+      "Allow group SpinifexOperators to use subnets in compartment id '"$CID"'",
+      "Allow group SpinifexOperators to manage volume-family in compartment id '"$CID"'",
+      "Allow group SpinifexOperators to use instances in compartment id '"$CID"'"
     ]'
 ```
 
 > [!NOTE]
 > **If this fails with `NotAuthorizedOrNotFound`, confirm `$CID` is the compartment you are deploying into.** It is a `ocid1.compartment.oc1..` OCID, or your tenancy OCID if you deploy into the root compartment. An identity-domain OCID is a different resource and will not work here.
 
-EBS uses the `ocibsd` provider by default, and it needs two more statements for this group.
-Add the `manage volume-family` and `use instances` statements from [IAM policy](#iam-policy) before step 5, or `spx admin init` stops.
+Without the last two statements, `spx admin init` stops, because EBS uses the `ocibsd` provider by default.
 
 #### Upload the public key to that user
 
@@ -542,7 +545,8 @@ For existing infrastructure using the API-key path (`instance_principal = "off"`
     --skip-workload
 ```
 
-`--existing-state-file` puts the driver in existing-infrastructure mode: Terraform apply and destroy are skipped, and the hosts are always kept. Pass `--existing-hosts-file /path/to/hosts` instead when Terraform state is unavailable; the file must contain one public SSH IP address per line. With a hosts file, explicitly pass either `--instance-principal` or `--credential-hook` because the driver cannot infer the credential mode.
+`--existing-state-file` puts the driver in existing-infrastructure mode: Terraform apply and destroy are skipped, and the hosts are always kept. Pass `--existing-hosts-file /path/to/hosts` instead when Terraform state is unavailable; the file must contain one public SSH IP address per line.
+A hosts file works only with `--ebs-provider viperblockd`, because `ocibsd` reads the compartment and availability domain from the Terraform state. With a hosts file, explicitly pass either `--instance-principal` or `--credential-hook` because the driver cannot infer the credential mode.
 
 | Argument            | What to pass                                                                                                                                                                                                                            |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -839,7 +843,7 @@ To keep Viperblock on an OCI instance, name it before init:
 sudo env SPINIFEX_EBS_PROVIDER=viperblockd spx admin init <your usual flags>
 ```
 
-`validate-topology.sh` does this only with `--ebs-provider viperblockd`; by default every topology relies on detection and needs `--distro`. Build such nodes with `ebs_provider = "viperblockd"` in your tfvars, since the Terraform default is `ocibsd`.
+`validate-topology.sh` does this only with `--ebs-provider viperblockd`; by default every topology relies on detection. Build such nodes with `ebs_provider = "viperblockd"` in your tfvars, since the Terraform default is `ocibsd`.
 
 ### One availability domain per cluster
 
@@ -856,7 +860,7 @@ Allow dynamic-group <dynamic-group-name> to use instances in compartment id <com
 
 `manage volume-family` covers volumes, backups and attachments, and `use instances` covers attaching them to the node. The instance-principal policy that `--setup-instance-principal` or `setup-identity.sh` creates grants both by default, for a Dynamic Group matching `ALL {instance.compartment.id = '<compartment-ocid>'}`. Built with `--ebs-provider viperblockd` it grants neither, and because the policy is shared by every deployment in the compartment, that run removes them. A policy created while `viperblockd` was the default lacks them too, so `spx admin init` refuses the instance principal until `setup-identity.sh` is run again.
 
-For an API key, grant the same two verbs to the key user's group, alongside the four from [section 2.2](#grant-the-group-its-four-permissions):
+For an API key, [section 2.2](#grant-the-group-its-six-permissions) grants the same two verbs to the key user's group:
 
 ```text
 Allow group <group-name> to manage volume-family in compartment id <compartment-ocid>

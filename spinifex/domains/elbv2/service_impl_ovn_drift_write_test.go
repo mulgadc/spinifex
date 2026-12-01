@@ -195,6 +195,7 @@ type nlbLab struct {
 	tenant   string
 	target   string
 	mapped   string
+	policy   policyLab
 	done     chan struct{}
 }
 

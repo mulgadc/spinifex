@@ -46,6 +46,7 @@ func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
 	suffix := hex.EncodeToString(b)
 	pl := policyLab{eni: "eni-nlbfx" + suffix, group: "sg-nlbfx" + suffix}
 	pl.pg = topology.SecurityGroupPortGroup(pl.group)
+	l.policy = pl
 	target := l.rawRows("Logical_Switch", "name", l.target)
 	require.Len(t, target, 1)
 	targetUUID := target[0]["_uuid"].(ovsdb.UUID).GoUUID

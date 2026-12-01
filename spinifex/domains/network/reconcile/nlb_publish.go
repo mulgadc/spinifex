@@ -190,6 +190,10 @@ func NLBPolicyDigest(g ovn.NLBGraph) (string, error) {
 		return nil
 	}
 	for _, a := range g.ACLs {
+		// OVSDB has no nil map, so no options and empty options are one value.
+		if len(a.Options) == 0 {
+			a.Options = nil
+		}
 		if err := add("ACL", a); err != nil {
 			return "", err
 		}

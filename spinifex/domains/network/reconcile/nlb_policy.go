@@ -186,7 +186,8 @@ func policyExact(want ovn.NLBPolicy, g ovn.NLBGraph, p nlbParents, transit *ovn.
 	find := func(w ovn.NLBACL) (string, error) {
 		i := slices.IndexFunc(g.ACLs, func(a ovn.NLBACL) bool {
 			return a.Direction == w.Direction && a.Priority == w.Priority && a.Match == w.Match &&
-				a.Action == w.Action && a.Label == w.Label && maps.Equal(a.ExternalIDs, w.ExternalIDs)
+				a.Action == w.Action && a.Label == w.Label && a.Tier == w.Tier && maps.Equal(a.Options, w.Options) &&
+				maps.Equal(a.ExternalIDs, w.ExternalIDs)
 		})
 		if i < 0 {
 			return "", fmt.Errorf("ACL %q differs", w.Match)

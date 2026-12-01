@@ -77,9 +77,11 @@ func TestNLBWriterGuardedOps_Publication(t *testing.T) {
 			require.Equal(t, []ovsdb.Row{{"ip_prefix": prefix}}, op.Rows)
 			require.Zero(t, *op.Timeout)
 		}
-		aclCols := []string{"direction", "priority", "match", "action", "label", "external_ids"}
+		aclCols := []string{"direction", "priority", "match", "action", "label", "tier", "options", "external_ids"}
 		for i, a := range acls {
 			requireWait(t, ops[13+i], "ACL", a.UUID, aclCols...)
+			require.Equal(t, 0, ops[13+i].Rows[0]["tier"], "the guard requires tier 0")
+			require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{}}, ops[13+i].Rows[0]["options"], "the guard requires no options")
 		}
 		requireWait(t, ops[16], "QoS", qos.UUID, "direction", "priority", "match", "action", "external_ids")
 		requireWait(t, ops[17], "Logical_Router_Policy", ret.UUID, "priority", "match", "action", "nexthop", "nexthops", "options", "external_ids")

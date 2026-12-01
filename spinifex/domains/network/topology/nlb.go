@@ -107,18 +107,20 @@ type NLBPolicySpec struct {
 // VIP from the tenant unless the listener rule allows it. The target ingress
 // admits only the service port and labels the connection; the target switch
 // marks its labelled replies, and the tenant router returns them to the service router.
+// Each ACL is in tier 0 and has no options.
 func NLBServicePolicy(spec NLBPolicySpec) ovn.NLBPolicy {
 	tenant := fmt.Sprintf("inport == %q && ip4.dst == %s", NLBSwitchPort(NLBTenantTransitPort(spec.Scope)), spec.VIP)
 	label := strconv.Itoa(spec.Label)
 	return ovn.NLBPolicy{
 		TransitACLs: []ovn.NLBACL{
 			{Direction: "from-lport", Priority: NLBTransitDropPriority, Match: tenant, Action: "drop",
-				ExternalIDs: maps.Clone(spec.Tags)},
-			{Direction: "from-lport", Priority: NLBTransitAllowPriority, Action: "allow", ExternalIDs: maps.Clone(spec.Tags),
-				Match: fmt.Sprintf("%s && ip4.src == %s && tcp && tcp.dst == %d", tenant, spec.Source, spec.ListenerPort)},
+				Options: map[string]string{}, ExternalIDs: maps.Clone(spec.Tags)},
+			{Direction: "from-lport", Priority: NLBTransitAllowPriority, Action: "allow", Options: map[string]string{},
+				ExternalIDs: maps.Clone(spec.Tags),
+				Match:       fmt.Sprintf("%s && ip4.src == %s && tcp && tcp.dst == %d", tenant, spec.Source, spec.ListenerPort)},
 		},
 		TargetACL: ovn.NLBACL{Direction: "to-lport", Priority: NLBTargetIngressPriority, Action: "allow-related",
-			Label: spec.Label, ExternalIDs: maps.Clone(spec.Tags),
+			Label: spec.Label, Options: map[string]string{}, ExternalIDs: maps.Clone(spec.Tags),
 			Match: fmt.Sprintf("outport == @%s && inport == %q && ip4.dst == %s && tcp && tcp.dst == %d",
 				spec.TargetGroup, NLBSwitchPort(NLBServiceTargetPort(spec.Scope)), spec.Backend, spec.BackendPort)},
 		Mark: ovn.NLBQoS{Direction: "from-lport", Priority: NLBReplyMarkPriority, Action: map[string]int{"mark": spec.Label},

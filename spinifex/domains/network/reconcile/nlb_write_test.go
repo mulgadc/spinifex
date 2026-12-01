@@ -660,6 +660,11 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 		{"return policy not on the tenant router", exact(func(rx *fakeReceiver) { rx.routers[1].Policies = []string{"tenant-policy"} }), c, grant, ErrNLBEvidence, false},
 		{"service ingress with another label", exact(func(rx *fakeReceiver) { rx.graph.ACLs[2].Label = 2 }), c, grant, ErrNLBEvidence, false},
 		{"stateless service ingress", exact(func(rx *fakeReceiver) { rx.graph.ACLs[2].Action = "allow" }), c, grant, ErrNLBEvidence, false},
+		{"service ingress in another tier", exact(func(rx *fakeReceiver) { rx.graph.ACLs[2].Tier = 1 }), c, grant, ErrNLBEvidence, false},
+		{"listener allow with an option", exact(func(rx *fakeReceiver) {
+			rx.graph.ACLs[1].Options = map[string]string{"apply-after-lb": "true"}
+		}), c, grant, ErrNLBEvidence, false},
+		{"service ingress with empty options is exact", exact(func(rx *fakeReceiver) { rx.graph.ACLs[2].Options = map[string]string{} }), c, grant, nil, false},
 		{"listener allow on another port", exact(func(rx *fakeReceiver) {
 			rx.graph.ACLs[1].Match = strings.Replace(rx.graph.ACLs[1].Match, "tcp.dst == 80", "tcp.dst == 81", 1)
 		}), c, grant, ErrNLBEvidence, false},

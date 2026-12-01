@@ -170,10 +170,12 @@ func (l *nlbLab) requirePolicyRows(r *ovn.NLBWriter, s labState, c *reconcile.NL
 	require.Len(t, g.QoS, 1)
 	require.Len(t, g.Policies, 1)
 	tenant := fmt.Sprintf(`inport == "lsp-%s-ten" && ip4.dst == %s`, l.scope, c.VIP)
+	none := map[string]string{}
 	want := map[string]ovn.NLBACL{
-		"drop":  {Direction: "from-lport", Priority: 1000, Match: tenant, Action: "drop", ExternalIDs: tags},
-		"allow": {Direction: "from-lport", Priority: 1100, Action: "allow", ExternalIDs: tags, Match: tenant + " && ip4.src == 10.81.0.0/16 && tcp && tcp.dst == 80"},
-		"allow-related": {Direction: "to-lport", Priority: 1000, Action: "allow-related", Label: 1, ExternalIDs: tags,
+		"drop": {Direction: "from-lport", Priority: 1000, Match: tenant, Action: "drop", Tier: 0, Options: none, ExternalIDs: tags},
+		"allow": {Direction: "from-lport", Priority: 1100, Action: "allow", Tier: 0, Options: none, ExternalIDs: tags,
+			Match: tenant + " && ip4.src == 10.81.0.0/16 && tcp && tcp.dst == 80"},
+		"allow-related": {Direction: "to-lport", Priority: 1000, Action: "allow-related", Label: 1, Tier: 0, Options: none, ExternalIDs: tags,
 			Match: fmt.Sprintf(`outport == @%s && inport == "lsp-%s-tgt" && ip4.dst == %s && tcp && tcp.dst == 8080`, pl.pg, l.scope, l.policyIP())},
 	}
 	got := map[string]ovn.NLBACL{}

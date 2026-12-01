@@ -23,7 +23,8 @@ type NLBSwitch struct {
 }
 
 // NLBACL is the guarded writer's view of an ACL, with the label that a
-// stateful allow commits to the connection.
+// stateful allow commits to the connection, and the tier and options that
+// change where and how the ACL applies.
 type NLBACL struct {
 	UUID        string            `ovsdb:"_uuid"`
 	Direction   string            `ovsdb:"direction"`
@@ -31,6 +32,8 @@ type NLBACL struct {
 	Match       string            `ovsdb:"match"`
 	Action      string            `ovsdb:"action"`
 	Label       int               `ovsdb:"label"`
+	Tier        int               `ovsdb:"tier"`
+	Options     map[string]string `ovsdb:"options"`
 	ExternalIDs map[string]string `ovsdb:"external_ids"`
 }
 

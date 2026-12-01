@@ -85,8 +85,9 @@ func (w *NLBWriter) publishGuards(p NLBPublish, tenant *NLBRouter, wait func(str
 	}
 	for _, a := range p.ACLs {
 		acl := &NLBACL{UUID: a.UUID, Direction: a.Direction, Priority: a.Priority, Match: a.Match, Action: a.Action,
-			Label: a.Label, ExternalIDs: maps.Clone(a.ExternalIDs)}
-		if err := wait("installed policy", acl, &acl.Direction, &acl.Priority, &acl.Match, &acl.Action, &acl.Label, &acl.ExternalIDs); err != nil {
+			Label: a.Label, Tier: a.Tier, Options: maps.Clone(a.Options), ExternalIDs: maps.Clone(a.ExternalIDs)}
+		if err := wait("installed policy", acl, &acl.Direction, &acl.Priority, &acl.Match, &acl.Action, &acl.Label, &acl.Tier,
+			&acl.Options, &acl.ExternalIDs); err != nil {
 			return err
 		}
 	}

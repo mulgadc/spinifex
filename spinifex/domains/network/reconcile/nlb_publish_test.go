@@ -188,6 +188,25 @@ func TestGuardedNLBWriter_PublicationDecisions(t *testing.T) {
 		{"an earlier content of the same policy rows", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
 			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[1].Match += " && ip4.src == 10.81.1.0/24" })
 		}, "not of the installed policy", false},
+		{"an earlier tier of the same policy rows", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[2].Tier = 1 })
+		}, "not of the installed policy", false},
+		{"earlier options of the same policy rows", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[1].Options = map[string]string{"apply-after-lb": "true"} })
+		}, "not of the installed policy", false},
+		{"empty options observed as no options", edit(plain(), func(rx *fakeReceiver) { rx.graph.ACLs[0].Options = map[string]string{} }),
+			func(rx *fakeReceiver) *NLBPolicyObservation {
+				return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[0].Options = nil })
+			}, "", true},
+		{"a tier edit read before preparation", edit(plain(), func(rx *fakeReceiver) { rx.graph.ACLs[2].Tier = 1 }),
+			func(rx *fakeReceiver) *NLBPolicyObservation {
+				return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[2].Tier = 0 })
+			}, "owned policy is partial or differs", false},
+		{"an options edit read before preparation", edit(plain(), func(rx *fakeReceiver) {
+			rx.graph.ACLs[1].Options = map[string]string{"apply-after-lb": "true"}
+		}), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[1].Options = nil })
+		}, "owned policy is partial or differs", false},
 		{"an earlier content of the same mark", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
 			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.QoS[0].Action = map[string]int{"mark": 9} })
 		}, "not of the installed policy", false},

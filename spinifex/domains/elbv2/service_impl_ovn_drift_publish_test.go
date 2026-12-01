@@ -475,6 +475,81 @@ func TestOVNFixtureDriftPublish_InPlacePolicyEditRefusesTheEarlierObservation(t 
 	lab.withdrawVIP(published, c)
 }
 
+// updateListenerACL sets row on the installed listener allow outside the
+// writer and returns the row's UUID.
+func (l *nlbLab) updateListenerACL(s labState, row ovsdb.Row) string {
+	t := l.h.t
+	t.Helper()
+	var ids []string
+	for _, a := range s.Graph.ACLs {
+		if a.Action == "allow" && strings.Contains(a.Match, "ip4.src == ") {
+			ids = append(ids, a.UUID)
+		}
+	}
+	require.Len(t, ids, 1, "one installed ACL admits the listener source")
+	l.must(ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: "ACL", Row: row,
+		Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: ovsdb.UUID{GoUUID: ids[0]}}}})
+	return ids[0]
+}
+
+// An in-place edit of the listener allow's tier or options, before or after
+// the publication is prepared, refuses the publication with a typed error.
+// The refused pass leaves no VIP route, no proxy entry and no other change.
+func TestOVNFixtureDriftPublish_ACLTierOrOptionsEditRefusesThePublication(t *testing.T) {
+	edits := map[string]struct{ edit, undo ovsdb.Row }{
+		"tier": {ovsdb.Row{"tier": 1}, ovsdb.Row{"tier": 0}},
+		"options": {ovsdb.Row{"options": ovsdb.OvsMap{GoMap: map[any]any{"apply-after-lb": "true"}}},
+			ovsdb.Row{"options": ovsdb.OvsMap{GoMap: map[any]any{}}}},
+	}
+	for name, e := range edits {
+		for _, when := range []string{"before preparation", "after preparation"} {
+			t.Run(name+" "+when, func(t *testing.T) {
+				h := newOVNCreateHarness(t)
+				lab := newNLBLab(h)
+				p, src, _ := h.writeFixture()
+				c := h.oneTarget(p, src)
+				lab.seed(c)
+				pl := lab.seedPolicy(c)
+				installed := lab.installed(src, c, pl)
+				observed := lab.observe(c)
+
+				rx := lab.receiver()
+				rx.holdApply = when == "after preparation"
+				w, a := h.observedLoop(src, rx, lab.policyInput(c, pl), observed)
+				defer a.stop()
+				if when == "before preparation" {
+					lab.updateListenerACL(installed, e.edit)
+					a.trigger <- struct{}{}
+				} else {
+					a.trigger <- struct{}{}
+					awaitClosed(t, rx.reached, "the held publication")
+					lab.updateListenerACL(installed, e.edit)
+				}
+				edited := lab.content(t.Context())
+				if when == "after preparation" {
+					close(rx.resume)
+					res := w.await(t, intentDeadline, "the held publication")
+					require.ErrorIs(t, res.err, ovn.ErrNLBParentChanged)
+					assert.True(t, strings.HasSuffix(res.err.Error(), ": installed policy"), "the refusal names the installed policy: %v", res.err)
+				}
+				res := w.await(t, nextPassDeadline, "the pass after the edit")
+				require.ErrorIs(t, res.err, reconcile.ErrNLBEvidence)
+				applied := 0
+				if when == "after preparation" {
+					applied = 1
+				}
+				assert.Equal(t, applied, rx.applied(), "the pass after the edit submits nothing")
+				assert.Empty(t, lab.content(t.Context()).changes(edited), "the refused publication changes nothing")
+				assert.Empty(t, lab.vipRouteRows(c), "no route to the VIP")
+				assert.Equal(t, lab.proxyOptions(c, seedProxy), lab.mappedOptions(), "no proxy entry for the VIP")
+				lab.requireClosedVIP(c)
+				a.stop()
+				lab.updateListenerACL(installed, e.undo)
+			})
+		}
+	}
+}
+
 func policyUUIDs(g ovn.NLBGraph) []string {
 	var out []string
 	for _, a := range g.ACLs {

@@ -46,6 +46,8 @@ type fakeEC2 struct {
 	detachVolume    atomic.Int64
 	deleteVolume    atomic.Int64
 	deleteVolumeErr error
+	// refuseDetaches is how many DetachVolume calls are refused first.
+	refuseDetaches int64
 }
 
 func (f *fakeEC2) DescribeKeyPairs(in *ec2.DescribeKeyPairsInput) (*ec2.DescribeKeyPairsOutput, error) {
@@ -77,7 +79,10 @@ func (f *fakeEC2) DescribeVolumes(*ec2.DescribeVolumesInput) (*ec2.DescribeVolum
 }
 
 func (f *fakeEC2) DetachVolume(*ec2.DetachVolumeInput) (*ec2.VolumeAttachment, error) {
-	f.detachVolume.Add(1)
+	if f.detachVolume.Add(1) <= f.refuseDetaches {
+		return nil, awserr.New("IncorrectInstanceState",
+			"The instance is in an incorrect state for the requested action.", nil)
+	}
 	f.volMu.Lock()
 	defer f.volMu.Unlock()
 	f.volState = ec2.VolumeStateAvailable
@@ -299,6 +304,26 @@ func TestTeardownVolume_DetachesBeforeDeleting(t *testing.T) {
 	}
 	if got := ec2c.detachVolume.Load(); got != 1 {
 		t.Fatalf("DetachVolume calls = %d, want 1 (attached volume was not released)", got)
+	}
+	if got := ec2c.deleteVolume.Load(); got != 1 {
+		t.Fatalf("DeleteVolume calls = %d, want 1", got)
+	}
+}
+
+// TestTeardownVolume_RetriesRefusedDetach covers a fenced guest that is still
+// being killed: the API refuses the first forced detach, and teardown must send
+// it again rather than wait out the deadline and report a leak.
+func TestTeardownVolume_RetriesRefusedDetach(t *testing.T) {
+	orig := teardownPollInterval
+	teardownPollInterval = time.Millisecond
+	t.Cleanup(func() { teardownPollInterval = orig })
+	ec2c := &fakeEC2{volState: ec2.VolumeStateInUse, refuseDetaches: 1}
+
+	if err := teardownVolume(ec2c, "vol-fake"); err != nil {
+		t.Fatalf("teardownVolume err = %v, want nil", err)
+	}
+	if got := ec2c.detachVolume.Load(); got != 2 {
+		t.Fatalf("DetachVolume calls = %d, want 2 (refused detach was not sent again)", got)
 	}
 	if got := ec2c.deleteVolume.Load(); got != 1 {
 		t.Fatalf("DeleteVolume calls = %d, want 1", got)

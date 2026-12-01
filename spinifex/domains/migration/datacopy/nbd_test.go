@@ -3,17 +3,20 @@ package datacopy
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // fakeNBD serves one fixed-newstyle export from memory over a unix socket.
-func fakeNBD(t *testing.T, disk []byte, flags uint16) string {
+func fakeNBD(t *testing.T, disk []byte, flags uint16, onRead ...func()) string {
 	t.Helper()
 	sock := filepath.Join(t.TempDir(), "nbd.sock")
 	ln, err := net.Listen("unix", sock)
@@ -62,6 +65,9 @@ func fakeNBD(t *testing.T, disk []byte, flags uint16) string {
 				_, _ = io.ReadFull(conn, disk[off:off+uint64(n)])
 				_, _ = conn.Write(reply)
 			case nbdCmdRead:
+				for _, f := range onRead {
+					f()
+				}
 				_, _ = conn.Write(append(reply, disk[off:off+uint64(n)]...))
 			case nbdCmdFlush:
 				_, _ = conn.Write(reply)
@@ -104,4 +110,67 @@ func TestParseNBDURI(t *testing.T) {
 	assert.Equal(t, []string{"tcp", "10.0.0.1:10809"}, []string{n, a})
 	_, _, _, err = parseNBDURI("http://x")
 	assert.Error(t, err)
+}
+
+func TestNBDGateRefusesAWriteQueuedBehindARead(t *testing.T) {
+	disk := make([]byte, 1<<20)
+	inRead, releaseRead := make(chan struct{}), make(chan struct{})
+	c, err := DialNBD(context.Background(), fakeNBD(t, disk, 0, func() { close(inRead); <-releaseRead }))
+	require.NoError(t, err)
+	var stopped atomic.Bool
+	c.SetGate(func() error {
+		if stopped.Load() {
+			return errors.New("stopped")
+		}
+		return nil
+	})
+
+	readDone := make(chan error, 1)
+	go func() { _, err := c.ReadAt(make([]byte, 4), 0); readDone <- err }()
+	<-inRead
+	writeDone := make(chan error, 1)
+	go func() { _, err := c.WriteAt([]byte("late"), 8); writeDone <- err }()
+	stopped.Store(true)
+	close(releaseRead)
+
+	require.NoError(t, <-readDone)
+	require.ErrorContains(t, <-writeDone, "stopped")
+	assert.Equal(t, make([]byte, 4), disk[8:12], "the queued write never reached the export")
+}
+
+func TestNBDStalledCommandEndsAtItsLimit(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	c, err := DialNBD(context.Background(), fakeNBD(t, make([]byte, 4096), 0, func() { <-release }))
+	require.NoError(t, err)
+	c.limit = 50 * time.Millisecond
+
+	_, err = c.ReadAt(make([]byte, 4), 0)
+
+	var ne net.Error
+	require.ErrorAs(t, err, &ne)
+	assert.True(t, ne.Timeout())
+}
+
+func TestDialNBDEndsWhenThePeerStallsAndTheContextIsCancelled(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "stall.sock")
+	ln, err := net.Listen("unix", sock)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := DialNBD(ctx, "nbd+unix:///?socket="+sock); done <- err }()
+
+	peer := <-accepted
+	t.Cleanup(func() { _ = peer.Close() })
+	cancel()
+
+	require.ErrorIs(t, <-done, context.Canceled)
 }

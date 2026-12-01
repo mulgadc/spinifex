@@ -41,6 +41,9 @@ const (
 	nbdFlagSendFlush = 1 << 2
 )
 
+// nbdCommandLimit bounds one command, so a stalled server cannot hold a stop.
+const nbdCommandLimit = 2 * time.Minute
+
 // NBD is a client for one NBD export. Requests are sent one at a time.
 type NBD struct {
 	mu     sync.Mutex
@@ -48,6 +51,16 @@ type NBD struct {
 	size   uint64
 	flags  uint16
 	cookie uint64
+	gate   func() error
+	limit  time.Duration
+}
+
+// SetGate sets a check that runs under the command lock, right before each
+// command goes to the socket. A command whose gate fails is not sent.
+func (c *NBD) SetGate(gate func() error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gate = gate
 }
 
 // DialNBD connects to an export named by an nbd:// or nbd+unix:// URI and
@@ -62,11 +75,20 @@ func DialNBD(ctx context.Context, uri string) (*NBD, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nbd dial: %w", err)
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
+	dl := time.Now().Add(nbdCommandLimit)
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
 	}
-	c := &NBD{conn: conn}
-	if err := c.handshake(export); err != nil {
+	_ = conn.SetDeadline(dl)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	c := &NBD{conn: conn, limit: nbdCommandLimit}
+	err = c.handshake(export)
+	if !stop() {
+		// The context ended during the negotiation and closed the socket.
+		_ = conn.Close()
+		return nil, fmt.Errorf("nbd negotiation: %w", context.Cause(ctx))
+	}
+	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -174,6 +196,15 @@ func (c *NBD) Size() uint64 { return c.size }
 func (c *NBD) request(cmd uint16, off uint64, length uint32, data []byte, out []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gate != nil && cmd != nbdCmdDisc {
+		if err := c.gate(); err != nil {
+			return err
+		}
+	}
+	if c.limit > 0 {
+		_ = c.conn.SetDeadline(time.Now().Add(c.limit))
+		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+	}
 	c.cookie++
 	hdr := make([]byte, 0, 28+len(data))
 	hdr = binary.BigEndian.AppendUint32(hdr, nbdReqMagic)

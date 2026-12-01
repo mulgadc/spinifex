@@ -80,8 +80,7 @@ The VM itself never talks to the router's DHCP — it only sees its private VPC 
 
 **Use when:** You don't control a static IP block but the router's DHCP server has enough leases. Homelabs where you don't want to carve out a range. Environments where IPs are managed centrally by the network team's DHCP.
 
-**Requirement:** A `bind_bridge` setting that names the Linux bridge on the router's network.
-vpcd runs its own DHCP client on that bridge, so the host needs no DHCP client package.
+**Requirement:** A `bind_bridge` setting that names the Linux bridge on the router's network. vpcd runs its own DHCP client on that bridge, so the host needs no DHCP client package.
 
 ```toml
 [network]
@@ -134,10 +133,7 @@ All VMs share a single external IP for outbound SNAT. By default there are no pu
 > either allocate transit IPs for system instances or reject the feature at the
 > API level in nat mode.
 
-OVN SNATs each VPC to a transit address on `100.127.0.0/24`, the network between OVN and the host.
-The host then masquerades that network to the address of its uplink, so the uplink address is the single external IP that all VMs share.
-`setup-ovn.sh --nat-uplink` creates the transit network, and `spx admin init --external-mode=nat` writes its pool, `nat-transit`.
-You do not set `gateway_ip` for this mode, and `setup-ovn.sh` ignores `--dhcp` with `--nat-uplink`.
+OVN SNATs each VPC to a transit address on `100.127.0.0/24`, the network between OVN and the host. The host then masquerades that network to the address of its uplink, so the uplink address is the single external IP that all VMs share. `setup-ovn.sh --nat-uplink` creates the transit network, and `spx admin init --external-mode=nat` writes its pool, `nat-transit`. You do not set `gateway_ip` for this mode, and `setup-ovn.sh` ignores `--dhcp` with `--nat-uplink`.
 
 **Use when:** VMs only need outbound access (apt update, pulling images). Edge deployments behind ISP NAT. Single WAN IP available.
 

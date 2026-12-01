@@ -117,18 +117,11 @@ Deletion does not destroy a key:
 - `TerminateInstances` with the default `DeleteOnTermination=true` on root volumes sends the root volume through the same deletion.
 - `DeleteSnapshot` deletes the snapshot's objects from Predastore.
 
-Every volume and snapshot in a cluster is encrypted with AES-256-GCM under one key, `/etc/spinifex/viperblock/encryption.key`, and every node holds a copy.
-There is no per-volume key to delete.
-Thus a deleted volume's ciphertext stays readable to a person who has the drive and the keys in [§5](#5-key-destruction), until the space is reused.
-The API call is not cryptographic erase.
+Every volume and snapshot in a cluster is encrypted with AES-256-GCM under one key, `/etc/spinifex/viperblock/encryption.key`, and every node holds a copy. There is no per-volume key to delete. Thus a deleted volume's ciphertext stays readable to a person who has the drive and the keys in [§5](#5-key-destruction), until the space is reused. The API call is not cryptographic erase.
 
 ### 3.2 What Happens to the Physical Storage
 
-Predastore marks the shards of a deleted object as dead space.
-Compaction later moves the live data out of a mostly dead segment file and removes that file.
-Neither step overwrites the old bytes, so the encrypted shards stay on the drive until the filesystem reuses those blocks.
-Predastore also encrypts its shards with a per-node key, `/etc/spinifex/predastore/encryption.key`.
-The underlying drive still requires whole-drive sanitization when it eventually leaves the cluster — see [§4](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a).
+Predastore marks the shards of a deleted object as dead space. Compaction later moves the live data out of a mostly dead segment file and removes that file. Neither step overwrites the old bytes, so the encrypted shards stay on the drive until the filesystem reuses those blocks. Predastore also encrypts its shards with a per-node key, `/etc/spinifex/predastore/encryption.key`. The underlying drive still requires whole-drive sanitization when it eventually leaves the cluster — see [§4](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a).
 
 ## 4. Whole-Drive and Node Decommissioning: Before Disposal (MP.L1-3.8.3 [a])
 

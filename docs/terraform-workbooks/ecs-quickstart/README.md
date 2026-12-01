@@ -89,8 +89,7 @@ aws ecs describe-services --cluster ecs-quickstart --services ecs-quickstart-web
   --query 'services[0].[runningCount,desiredCount]'
 ```
 
-The ALB DNS name ends in `.elb.spx3.net` by default, and only the cluster nodes can resolve it.
-To get an address that you can use from all hosts, fetch its public IP and curl it:
+The ALB DNS name ends in `.elb.spx3.net` by default, and only the cluster nodes can resolve it. To get an address that you can use from all hosts, fetch its public IP and curl it:
 
 ```bash
 aws elbv2 describe-load-balancers --names ecs-quickstart-alb \

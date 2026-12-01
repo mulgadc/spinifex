@@ -299,8 +299,7 @@ In our run the destroy took about 1½ minutes, including both prompts, and left 
 
 ## Limits
 
-- **One node in this guide.** `deploy-latitude.sh up --nodes 3` builds three nodes, but this guide does not cover it.
-  It also needs a second, writable API key in `LATITUDESH_NODE_TOKEN`, which the deploy copies to each node.
+- **One node in this guide.** `deploy-latitude.sh up --nodes 3` builds three nodes, but this guide does not cover it. It also needs a second, writable API key in `LATITUDESH_NODE_TOKEN`, which the deploy copies to each node.
 - **One public address, so one public instance.** The deployment holds a single Elastic IP, and each instance in a public subnet needs one.
   A second public instance, or a load balancer that needs public addresses, has no address to take.
 - **Five Elastic IPs per team.** latitude.sh raises the limit on request to support.

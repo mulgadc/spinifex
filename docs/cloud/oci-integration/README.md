@@ -283,9 +283,7 @@ An email will be sent to the designated `$ADMIN_EMAIL` defined, you are required
 
 #### Grant the group its six permissions
 
-The first four statements authorise the [twelve network operations](oci-architecture/README.md#the-iam-policy) that the address allocator calls.
-The last two let the `ocibsd` EBS provider manage block volumes and attach them to the node.
-This attaches the policy to `$CID`, the compartment you are deploying into.
+The first four statements authorise the [twelve network operations](oci-architecture/README.md#the-iam-policy) that the address allocator calls. The last two let the `ocibsd` EBS provider manage block volumes and attach them to the node. This attaches the policy to `$CID`, the compartment you are deploying into.
 
 ```bash
 oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
@@ -545,8 +543,7 @@ For existing infrastructure using the API-key path (`instance_principal = "off"`
     --skip-workload
 ```
 
-`--existing-state-file` puts the driver in existing-infrastructure mode: Terraform apply and destroy are skipped, and the hosts are always kept. Pass `--existing-hosts-file /path/to/hosts` instead when Terraform state is unavailable; the file must contain one public SSH IP address per line.
-A hosts file works only with `--ebs-provider viperblockd`, because `ocibsd` reads the compartment and availability domain from the Terraform state. With a hosts file, explicitly pass either `--instance-principal` or `--credential-hook` because the driver cannot infer the credential mode.
+`--existing-state-file` puts the driver in existing-infrastructure mode: Terraform apply and destroy are skipped, and the hosts are always kept. Pass `--existing-hosts-file /path/to/hosts` instead when Terraform state is unavailable; the file must contain one public SSH IP address per line. A hosts file works only with `--ebs-provider viperblockd`, because `ocibsd` reads the compartment and availability domain from the Terraform state. With a hosts file, explicitly pass either `--instance-principal` or `--credential-hook` because the driver cannot infer the credential mode.
 
 | Argument            | What to pass                                                                                                                                                                                                                            |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -586,8 +583,7 @@ ocinet credential authorised to allocate
 OCI allocator ready
 ```
 
-`ocinet credential authorised to allocate` is the line to look for, and it is the line the driver waits for in the `spinifex-daemon` journal.
-It proves that the node authenticated to OCI and holds each permission an allocation needs, which is what allows a guest to receive a public address.
+`ocinet credential authorised to allocate` is the line to look for, and it is the line the driver waits for in the `spinifex-daemon` journal. It proves that the node authenticated to OCI and holds each permission an allocation needs, which is what allows a guest to receive a public address.
 
 `running the credential hook` is `spx-oci-config.sh`, and its own output is captured rather than printed. If the deploy stops there, read `credential-hook.log` in the state directory the driver names at startup — its `credential:` line says which credential went onto the nodes. On the instance-principal route those two lines are absent, because there is no handoff to make.
 

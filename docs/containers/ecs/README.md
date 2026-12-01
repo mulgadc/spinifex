@@ -54,20 +54,15 @@ A **task definition** describes one or more containers (image, CPU/memory, ports
 **Spinifex specifics**
 
 - **EC2 launch type only.** There is no Fargate-equivalent serverless capacity; you run and pay for the container instances. `RequiresCompatibilities` of `FARGATE` is not honoured.
-- **Network modes.** A task definition can use `awsvpc`, `bridge`, `host` or `none`, and `bridge` is the default, as on AWS.
-  In `awsvpc` mode each task gets its own ENI and private IP in your subnet, and the service's `network_configuration` selects the subnets and security groups.
-  Only `awsvpc` tasks register with a load balancer, so target groups must use `target_type = "ip"`.
-  AWS also registers `bridge` and `host` tasks by instance ID and host port; Spinifex does not.
-- **The container-instance image is fixed.** Instances must boot Spinifex's `spinifex-ecs-node` image (resolve it by the `spinifex:managed-by=ecs` tag) and carry the `ecsInstanceRole` instance profile.
-  For a GPU instance type, the console's **Provision capacity** action boots `spinifex-ecs-node-gpu`, which also carries the `gpu-vendor=nvidia` tag, and fails if that image is not imported.
+- **Network modes.** A task definition can use `awsvpc`, `bridge`, `host` or `none`, and `bridge` is the default, as on AWS. In `awsvpc` mode each task gets its own ENI and private IP in your subnet, and the service's `network_configuration` selects the subnets and security groups. Only `awsvpc` tasks register with a load balancer, so target groups must use `target_type = "ip"`. AWS also registers `bridge` and `host` tasks by instance ID and host port; Spinifex does not.
+- **The container-instance image is fixed.** Instances must boot Spinifex's `spinifex-ecs-node` image (resolve it by the `spinifex:managed-by=ecs` tag) and carry the `ecsInstanceRole` instance profile. For a GPU instance type, the console's **Provision capacity** action boots `spinifex-ecs-node-gpu`, which also carries the `gpu-vendor=nvidia` tag, and fails if that image is not imported.
 - **Task IAM roles via the credential endpoint.** A task with a `taskRoleArn` gets `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` injected; the agent serves short-lived credentials for that role at `169.254.170.2`, AWS-faithful — your container's SDK picks them up with no static keys.
 
 ### Limitations
 
 ECS v1 is deliberately minimal. Keep these in mind:
 
-- **No service discovery.** `serviceRegistries` / Cloud Map integration is not implemented — reach a service through its load balancer, not a DNS name.
-  `CreateService` with `serviceRegistries` fails with `InvalidParameterException`.
+- **No service discovery.** `serviceRegistries` / Cloud Map integration is not implemented — reach a service through its load balancer, not a DNS name. `CreateService` with `serviceRegistries` fails with `InvalidParameterException`.
 - **Only the `REPLICA` scheduling strategy.** `CreateService` with `schedulingStrategy` `DAEMON` fails with `InvalidParameterException`.
 - **Container logs are not kept.** The agent discards container stdout and stderr for every log driver (see [Logging](#logging)), and nothing is shipped to CloudWatch Logs. `RegisterTaskDefinition` accepts any driver and logs a warning that names each container whose driver is not `json-file`.
 - **No managed scaling.** `CreateCapacityProvider` and `PutClusterCapacityProviders` store their settings, but the scheduler does not use them and nothing scales. Capacity is the static total of your registered instances; you manage the instance count.
@@ -75,9 +70,7 @@ ECS v1 is deliberately minimal. Keep these in mind:
 
 ### Logging
 
-On AWS, the `json-file` driver keeps a container's stdout and stderr in a file on the container instance, and `awslogs` sends them to CloudWatch Logs.
-On Spinifex, the agent discards the stdout and stderr of each container, whatever the driver.
-No CloudWatch Logs path exists.
+On AWS, the `json-file` driver keeps a container's stdout and stderr in a file on the container instance, and `awslogs` sends them to CloudWatch Logs. On Spinifex, the agent discards the stdout and stderr of each container, whatever the driver. No CloudWatch Logs path exists.
 
 To find a task's containers, find the container instance running it (`aws ecs describe-tasks` → `containerInstanceArn` → the EC2 instance), then list the containerd containers on that host. Containers are in the `ecs` namespace, are named `{taskId}-{containerName}` and carry `mulga.ecs.*` labels:
 

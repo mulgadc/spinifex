@@ -84,8 +84,7 @@ One instance runs the control plane and every tenant guest. Customers reach the 
 
 Two things in that picture are the whole integration. The guest's private address (`10.0.1.4`) never leaves the host, because OVN and the host route both hold it. The address OCI delivers to is a **secondary private IP registered on VNIC 1**, appearing on `br-wan`, and the customer's public address (`150.230.13.131`) is a reserved public IP that OCI 1:1-NATs onto it upstream. `describe-instances` reports the public one while every datapath object holds the private one, which is why the two never appear together on the host.
 
-The third is storage. Every S3 object and the JetStream state live under `/var/lib/spinifex`, which is an **OCI block volume attached over iSCSI**, not the boot disk.
-With the default `ocibsd` EBS provider, each guest EBS volume is a separate OCI block volume, as [EBS on OCI Block Volumes](/docs/oci-integration#ebs-on-oci-block-volumes) describes. Size it for the guests you intend to run. A boot volume that quietly ends up carrying the stack is the most common way an install on OCI fails later rather than immediately.
+The third is storage. Every S3 object and the JetStream state live under `/var/lib/spinifex`, which is an **OCI block volume attached over iSCSI**, not the boot disk. With the default `ocibsd` EBS provider, each guest EBS volume is a separate OCI block volume, as [EBS on OCI Block Volumes](/docs/oci-integration#ebs-on-oci-block-volumes) describes. Size it for the guests you intend to run. A boot volume that quietly ends up carrying the stack is the most common way an install on OCI fails later rather than immediately.
 
 ### Three nodes: the same surface, distributed
 
@@ -182,8 +181,7 @@ Allow group SpinifexOperators to manage public-ips  in compartment <compartment-
 Allow group SpinifexOperators to use    subnets     in compartment <compartment-name>
 ```
 
-`instance-principal.tf` grants the dynamic group these same four statements, so an instance principal can allocate a public address exactly as an IAM user can.
-When `ebs_provider` is `ocibsd`, which is the default, it also grants `manage volume-family` and `use instances`. The two credential routes differ in who is authorised, never in what.
+`instance-principal.tf` grants the dynamic group these same four statements, so an instance principal can allocate a public address exactly as an IAM user can. When `ebs_provider` is `ocibsd`, which is the default, it also grants `manage volume-family` and `use instances`. The two credential routes differ in who is authorised, never in what.
 
 > [!IMPORTANT]
 > **Allocating one address needs permissions on three resource types, and a 404 names none of them.** `CreatePrivateIp` is checked against `PRIVATE_IP_CREATE`, `PRIVATE_IP_ASSIGN`, `VNIC_ASSIGN` and `SUBNET_ATTACH`, and `DeletePrivateIp` against `SUBNET_DETACH`. `VNIC_ASSIGN` lives in the vnics `use` verb, so `read vnics` is not enough; `SUBNET_ATTACH` and `SUBNET_DETACH` live in the subnets `use` verb, so a policy naming only vnics and IPs authorises nothing. Either omission fails every allocation with `NotAuthorizedOrNotFound` on a node that looks entirely healthy, and OCI uses that one error for "you may not" and "it is not there" alike, so it reads as a wrong compartment OCID rather than a missing verb.
@@ -192,8 +190,7 @@ To tell the two apart, make one call per permission class and see which is the f
 
 **Scope it to a compartment, not the tenancy.** `manage public-ips` at tenancy level lets a compromised node consume the whole regional reserved-public-IP quota.
 
-**Do not grant `manage vnics` or `manage instances`.** Spinifex never creates, attaches or deletes a VNIC. It only adds addresses to a VNIC that already exists, which `use` permits.
-The `ocibsd` provider attaches and detaches volumes on an instance, which `use instances` permits, and never creates, changes or terminates an instance. `manage` also permits VNIC lifecycle, which is strictly more than the integration can use.
+**Do not grant `manage vnics` or `manage instances`.** Spinifex never creates, attaches or deletes a VNIC. It only adds addresses to a VNIC that already exists, which `use` permits. The `ocibsd` provider attaches and detaches volumes on an instance, which `use instances` permits, and never creates, changes or terminates an instance. `manage` also permits VNIC lifecycle, which is strictly more than the integration can use.
 
 ## Quotas
 
@@ -457,9 +454,7 @@ The refusal has its own line, which names the verb:
     AssignPrivateIP requires SUBNET_ATTACH from that same verb: ... NotAuthorizedOrNotFound"
 ```
 
-On a cold cluster start you may instead see `OCI allocator reconcile deferred: bindings KV store not reachable` on some nodes.
-The daemon started before the JetStream KV was ready.
-It retries the startup reconcile with backoff, up to 30 seconds between attempts, so you do not need to restart anything.
+On a cold cluster start you may instead see `OCI allocator reconcile deferred: bindings KV store not reachable` on some nodes. The daemon started before the JetStream KV was ready. It retries the startup reconcile with backoff, up to 30 seconds between attempts, so you do not need to restart anything.
 
 ### Host
 

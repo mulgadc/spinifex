@@ -164,9 +164,7 @@ tofu apply -var server_count=3 -var placement_strategy=spread
 > **Note:** EC2 instances can take 30+ seconds to boot after apply, and Nginx installs after that.
 > If the ALB returns 5xx or HTTP is unreachable, wait and retry, since the target group health checks need a moment to mark the instances healthy once Nginx has installed.
 
-The ALB is internet-facing.
-Its DNS name ends in `.elb.spx3.net` by default, and only the cluster nodes can resolve it.
-To get an address that you can use from all hosts, fetch the ALB's public IP with the AWS CLI:
+The ALB is internet-facing. Its DNS name ends in `.elb.spx3.net` by default, and only the cluster nodes can resolve it. To get an address that you can use from all hosts, fetch the ALB's public IP with the AWS CLI:
 
 ```bash
 ALB_IP=$(aws elbv2 describe-load-balancers --names nginx-alb \

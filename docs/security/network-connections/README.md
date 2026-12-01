@@ -125,10 +125,7 @@ a single-NIC node every scope in this table lands on the public address, so **Cl
 **Encap** describe intent, not a guarantee. Verify with `ss -tulnp` against the node's actual
 addresses rather than assuming the classification holds.
 
-¹ **Formation port lifecycle.** The formation server listens on 4432 during `spx admin init` / `spx admin join` while a bootstrap token is outstanding, and stops once the cluster is formed (token TTL default 30 min, `--token-ttl`). The server presents the cluster CA certificate, and the joining node does not verify the certificate chain for this single dial. Authenticity rests on the operator supplying the leader address out-of-band plus possession of the bearer token.
-After formation, `spinifex-daemon` listens on the same port for the life of the node.
-The shipped host firewall opens 4432 to any source only for the formation window, and to peer nodes only at all other times.
-Document both uses in the security plan.
+¹ **Formation port lifecycle.** The formation server listens on 4432 during `spx admin init` / `spx admin join` while a bootstrap token is outstanding, and stops once the cluster is formed (token TTL default 30 min, `--token-ttl`). The server presents the cluster CA certificate, and the joining node does not verify the certificate chain for this single dial. Authenticity rests on the operator supplying the leader address out-of-band plus possession of the bearer token. After formation, `spinifex-daemon` listens on the same port for the life of the node. The shipped host firewall opens 4432 to any source only for the formation window, and to peer nodes only at all other times. Document both uses in the security plan.
 
 **Predastore ports.** A Predastore cluster is described in `/etc/spinifex/predastore/predastore.toml` as a set of `[[host]]` blocks — one per machine, each running a single process — with the nodes pinned to it declared under `[[host.node]]`. There are three roles: a `gate` serving the S3 API, a `blob` node holding erasure-coded object shards, and a `meta` node in the Raft quorum over global state. Ports must be unique within a host but are not unique across the cluster, so **every machine uses the same three ports** — 8443, 6660 and 7660. It is three fixed ports per machine, not a range, and adding machines does not widen it.
 
@@ -162,10 +159,7 @@ Spinifex nodes initiate a small, fixed set of outbound connections.
 
 Debian and Ubuntu hosts reach their distribution's own mirrors for the same purpose.
 
-**To peer nodes (cluster-internal):** NATS federation (4248), Predastore for S3 (8443), OVN NB/SB (6641/6642), northstar DNS forwarding (5300), and the Geneve/IPsec overlay (6081, 500, 4500, ESP) — see [§3](#3-cross-node-internal-connections) for encryption and verification of each. The daemon also polls local NATS monitoring at `127.0.0.1:8222/varz` (loopback HTTP).
-For Predastore health, the daemon queries the meta nodes on its own host over QUIC (7660) in a multi-node cluster.
-On a single-host install it reads the local admin listener's `/readyz` (8660), and if that fails it opens a TCP connection to the local gate (8443).
-The storage topology it reports comes from reading `predastore.toml`.
+**To peer nodes (cluster-internal):** NATS federation (4248), Predastore for S3 (8443), OVN NB/SB (6641/6642), northstar DNS forwarding (5300), and the Geneve/IPsec overlay (6081, 500, 4500, ESP) — see [§3](#3-cross-node-internal-connections) for encryption and verification of each. The daemon also polls local NATS monitoring at `127.0.0.1:8222/varz` (loopback HTTP). For Predastore health, the daemon queries the meta nodes on its own host over QUIC (7660) in a multi-node cluster. On a single-host install it reads the local admin listener's `/readyz` (8660), and if that fails it opens a TCP connection to the local gate (8443). The storage topology it reports comes from reading `predastore.toml`.
 
 **Update checks and metadata.** Spinifex does not check for updates and does not consume a cloud metadata service (`169.254.169.254` is served *by* the cluster to guest VMs). Node software updates come from the operator's OS package channel. The install-telemetry endpoint and the `iso.mulgadc.com` system images above are the only vendor-operated destinations contacted by a node; closed-egress deployments should disable telemetry and record the opt-out in the security plan.
 

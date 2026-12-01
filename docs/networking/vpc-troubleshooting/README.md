@@ -270,8 +270,7 @@ sudo systemctl start ovn-central ovn-controller
 
 **Symptom:** `setup-ovn.sh` exits with an error like "WAN interface 'eno1' (192.168.1.31) is a physical NIC. Cannot auto-create a bridge" and refuses to continue.
 
-**Cause:** Spinifex requires the WAN NIC to be enslaved to a Linux bridge (typically `br-wan`). Macvlan is no longer supported, and attaching the NIC directly to OVS would break SSH and any other host services using the NIC.
-The same error lists the other options: a dedicated WAN NIC with `--wan-bridge=br-wan --wan-iface=<nic>`, overlay-only networking, or routed `nat` mode with `--nat-uplink`.
+**Cause:** Spinifex requires the WAN NIC to be enslaved to a Linux bridge (typically `br-wan`). Macvlan is no longer supported, and attaching the NIC directly to OVS would break SSH and any other host services using the NIC. The same error lists the other options: a dedicated WAN NIC with `--wan-bridge=br-wan --wan-iface=<nic>`, overlay-only networking, or routed `nat` mode with `--nat-uplink`.
 
 **Fix:** Move the host IP and default route onto a Linux bridge. Example netplan:
 

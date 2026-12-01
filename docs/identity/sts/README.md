@@ -223,11 +223,7 @@ aws sts get-session-token --duration-seconds 3600
 }
 ```
 
-Duration runs from **900** to **129600** seconds (36 hours), defaulting to **43200** (12 hours).
-A value outside that range is rejected with `ValidationError`, as in AWS.
-Only long-lived IAM user credentials can call `get-session-token`.
-A call signed with temporary credentials returns `AccessDenied`.
-Use the credentials exactly as in [Using Temporary Credentials](#using-temporary-credentials); `get-caller-identity` keeps reporting your user ARN, since no role is involved.
+Duration runs from **900** to **129600** seconds (36 hours), defaulting to **43200** (12 hours). A value outside that range is rejected with `ValidationError`, as in AWS. Only long-lived IAM user credentials can call `get-session-token`. A call signed with temporary credentials returns `AccessDenied`. Use the credentials exactly as in [Using Temporary Credentials](#using-temporary-credentials); `get-caller-identity` keeps reporting your user ARN, since no role is involved.
 
 MFA (`--serial-number` / `--token-code`) is not supported and returns `InvalidParameterValue`.
 
@@ -295,10 +291,7 @@ aws iam create-role --role-name irsa-app \
   --assume-role-policy-document file:///tmp/irsa-trust.json
 ```
 
-The condition keys are the issuer URL (scheme stripped) followed by `:sub` or `:aud`.
-The condition operators `StringEquals` and `StringLike` are accepted. `StringLike` supports the `*` and `?` wildcards.
-`create-role` rejects any other operator with `MalformedPolicyDocument`.
-A condition key other than `:sub` or `:aud` is not rejected at `create-role`, but every exchange against that statement then fails with `AccessDenied`.
+The condition keys are the issuer URL (scheme stripped) followed by `:sub` or `:aud`. The condition operators `StringEquals` and `StringLike` are accepted. `StringLike` supports the `*` and `?` wildcards. `create-role` rejects any other operator with `MalformedPolicyDocument`. A condition key other than `:sub` or `:aud` is not rejected at `create-role`, but every exchange against that statement then fails with `AccessDenied`.
 
 ### Exchange the Token
 
@@ -335,9 +328,7 @@ Either gate can produce this. Both gates return the same message, which names th
 User: arn:aws:iam::000000000001:user/admin is not authorized to perform: sts:AssumeRole on resource: arn:aws:iam::000000000001:role/deploy
 ```
 
-The message does not tell you which gate failed.
-It can mean that your identity policy has no `sts:AssumeRole` grant on the role, that the role's trust policy does not allow your principal, or that the role does not exist.
-A missing role is deliberately indistinguishable from a denied one, matching AWS. Check who you are, that the role exists, what it trusts, and what you are granted:
+The message does not tell you which gate failed. It can mean that your identity policy has no `sts:AssumeRole` grant on the role, that the role's trust policy does not allow your principal, or that the role does not exist. A missing role is deliberately indistinguishable from a denied one, matching AWS. Check who you are, that the role exists, what it trusts, and what you are granted:
 
 ```bash
 aws sts get-caller-identity
@@ -365,9 +356,7 @@ You passed an MFA flag (`--serial-number` / `--token-code`) — MFA is not suppo
 
 ### ValidationError on Session Policies or Session Tags
 
-You passed `--policy` or `--policy-arns`, or `--tags` or `--transitive-tag-keys`.
-Session policies and session tags are not supported.
-Scope the role's own permissions instead.
+You passed `--policy` or `--policy-arns`, or `--tags` or `--transitive-tag-keys`. Session policies and session tags are not supported. Scope the role's own permissions instead.
 
 ### InvalidIdentityToken
 

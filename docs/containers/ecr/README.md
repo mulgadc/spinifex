@@ -55,8 +55,7 @@ Each repository holds image manifests and their layers. Images are stored in obj
 **Current limitations**
 
 - **Image scanning is not supported** — scan APIs return an explicit "operation not supported" error.
-- Deleting the last tag of an image leaves the image in the repository as an untagged image.
-  AWS deletes the image when its last tag is removed.
+- Deleting the last tag of an image leaves the image in the repository as an untagged image. AWS deletes the image when its last tag is removed.
 
 ## Prerequisites
 
@@ -293,7 +292,4 @@ docker buildx create --name spinifex --driver docker-container \
 
 **Image-scanning commands return an error.** Image scanning is not supported on Spinifex; the scan APIs intentionally reject these calls. Remove scan-on-push configuration from your tooling.
 
-**Deleting an image frees no space.**
-Deleting by tag removes only the tag, so the image and its layers stay as an untagged image.
-Delete the image by digest (`aws ecr batch-delete-image --image-ids imageDigest=<digest>`) to remove it and the layers that no other image in the account uses.
-Layer reclaim is best effort: if an object delete fails, the gateway logs a warning and the bytes stay.
+**Deleting an image frees no space.** Deleting by tag removes only the tag, so the image and its layers stay as an untagged image. Delete the image by digest (`aws ecr batch-delete-image --image-ids imageDigest=<digest>`) to remove it and the layers that no other image in the account uses. Layer reclaim is best effort: if an object delete fails, the gateway logs a warning and the bytes stay.

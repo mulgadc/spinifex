@@ -45,8 +45,7 @@ Every running guest VM can reach the Instance Metadata Service at `http://169.25
 
 IMDS answers questions a workload asks about itself: instance ID, instance type, private and public IPs, hostname, availability zone, security groups, the launch SSH key, user data, and — when the instance has an IAM instance profile — short-lived, auto-rotating role credentials.
 
-**IMDSv2 is the default.** Every read requires a session token obtained with a `PUT` request.
-A tokenless (IMDSv1-style) `GET` returns `401 Unauthorized` with an empty body, unless the instance has `HttpTokens=optional` (see [Enabling IMDSv1](#enabling-imdsv1)).
+**IMDSv2 is the default.** Every read requires a session token obtained with a `PUT` request. A tokenless (IMDSv1-style) `GET` returns `401 Unauthorized` with an empty body, unless the instance has `HttpTokens=optional` (see [Enabling IMDSv1](#enabling-imdsv1)).
 
 Requests are attributed to an instance by the network interface they arrive on and tokens are bound to that interface, so one instance can never read another's metadata or replay its tokens.
 
@@ -189,8 +188,7 @@ Credentials are ASIA-prefixed temporary STS credentials valid for **1 hour**, re
 aws sts get-caller-identity
 ```
 
-If the instance has no profile, `iam/` and `iam/info` return 404 and `iam/` is omitted from the `meta-data/` listing.
-`iam/security-credentials/` returns an empty listing.
+If the instance has no profile, `iam/` and `iam/info` return 404 and `iam/` is omitted from the `meta-data/` listing. `iam/security-credentials/` returns an empty listing.
 
 ## Instance Identity Document
 
@@ -216,8 +214,7 @@ curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
 }
 ```
 
-The signed forms (`signature`, `pkcs7`, `rsa2048`) currently return 404.
-They need a per-cluster signing key, which Spinifex does not supply yet.
+The signed forms (`signature`, `pkcs7`, `rsa2048`) currently return 404. They need a per-cluster signing key, which Spinifex does not supply yet.
 
 ## Metadata Options
 
@@ -262,10 +259,7 @@ Raise the hop limit above the default of 1 when containers on the instance need 
 
 ### Enabling IMDSv1
 
-Instances default to `HttpTokens=required`, so every read needs a token.
-The exception is an instance launched from a Windows image: if the launch does not set `HttpTokens`, it gets `optional`.
-An explicit `HttpTokens` value at launch always wins.
-Set `optional` to also serve untokened reads:
+Instances default to `HttpTokens=required`, so every read needs a token. The exception is an instance launched from a Windows image: if the launch does not set `HttpTokens`, it gets `optional`. An explicit `HttpTokens` value at launch always wins. Set `optional` to also serve untokened reads:
 
 ```bash
 aws ec2 run-instances \
@@ -337,9 +331,7 @@ aws ec2 modify-instance-metadata-options \
 
 ### UnsupportedOperation When Setting Metadata Options
 
-You attempted to disable the endpoint (`--http-endpoint disabled`), enable IPv6 (`--http-protocol-ipv6 enabled`), or enable instance tags in metadata (`--instance-metadata-tags enabled`).
-Spinifex does not support these settings.
-Only the hop limit and `HttpTokens` (`required` or `optional`) can be changed.
+You attempted to disable the endpoint (`--http-endpoint disabled`), enable IPv6 (`--http-protocol-ipv6 enabled`), or enable instance tags in metadata (`--instance-metadata-tags enabled`). Spinifex does not support these settings. Only the hop limit and `HttpTokens` (`required` or `optional`) can be changed.
 
 ### IAM Credentials Return 404, an Empty List, or "Code": "Failed"
 

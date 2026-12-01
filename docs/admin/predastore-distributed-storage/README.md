@@ -71,10 +71,7 @@ Ports have to be unique within a host but not across the cluster, so every machi
 
 Which transport a pair of nodes uses follows from where they sit, not from a mode flag. Nodes on the same machine talk over an in-process pipe and open no socket at all; nodes on different machines talk over QUIC, TLS 1.3, authenticated by the cluster CA. A single-server install is therefore one process that listens on 8443 for S3 and on 8474 for VPC endpoint traffic.
 
-A gate binds no Raft or shard listener.
-It has two ports: the S3 port, and an endpoint listener on TCP 8474.
-The endpoint listener accepts VPC gateway endpoint connections from the endpoint proxy on each node, over mutual TLS.
-It admits only a client certificate that the cluster CA issued.
+A gate binds no Raft or shard listener. It has two ports: the S3 port, and an endpoint listener on TCP 8474. The endpoint listener accepts VPC gateway endpoint connections from the endpoint proxy on each node, over mutual TLS. It admits only a client certificate that the cluster CA issued.
 
 ## The Configuration File
 

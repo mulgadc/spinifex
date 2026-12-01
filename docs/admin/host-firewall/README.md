@@ -87,9 +87,7 @@ Two of those are peer-scoped for reasons worth knowing. Outside a formation wind
 
 **The formation port needs nothing from you.** `spx admin init` opens 4432 to any source for the length of the formation window and closes it again afterwards, because a node dialling in to join is not a peer yet. It is one slot rather than a list, so it cannot be grown into a general-purpose hole. The handshake behind it is TLS 1.3 with a bearer token.
 
-Beyond those groups the policy accepts what the platform cannot work without: established and related connections, loopback, the ICMP types PMTUD needs under a Geneve overlay, broadcast DHCP replies for the uplink and external-pool leases, and guest traffic to the metadata and VPC DNS endpoints on `169.254.169.254` and `169.254.169.253`. The guest rules are scoped to those two addresses and their ports rather than accepting everything arriving on a guest port, which would expose every wildcard-bound host service to any tenant.
-One more guest rule accepts VPC gateway endpoint traffic.
-It accepts only packets that carry the mark that the endpoint proxy rule sets.
+Beyond those groups the policy accepts what the platform cannot work without: established and related connections, loopback, the ICMP types PMTUD needs under a Geneve overlay, broadcast DHCP replies for the uplink and external-pool leases, and guest traffic to the metadata and VPC DNS endpoints on `169.254.169.254` and `169.254.169.253`. The guest rules are scoped to those two addresses and their ports rather than accepting everything arriving on a guest port, which would expose every wildcard-bound host service to any tenant. One more guest rule accepts VPC gateway endpoint traffic. It accepts only packets that carry the mark that the endpoint proxy rule sets.
 
 ## Cluster Membership
 
@@ -109,9 +107,7 @@ One consequence matters in practice. **A node only recognises the members of the
 
 The binary installer defaults to off deliberately: it runs on servers that already have an operating system and services on them, and switching on a default-deny policy uninvited could cut off something Spinifex knows nothing about. The ISO is an appliance on hardware we define, so there the policy is the product.
 
-When firewalld or ufw is active, the installer stops and masks firewalld, or disables ufw, and arms the Spinifex policy in its place.
-The installer does not copy their rules.
-Put each restriction that you need again in `custom.nft`.
+When firewalld or ufw is active, the installer stops and masks firewalld, or disables ufw, and arms the Spinifex policy in its place. The installer does not copy their rules. Put each restriction that you need again in `custom.nft`.
 
 **For production, turn it on** — either at install time:
 

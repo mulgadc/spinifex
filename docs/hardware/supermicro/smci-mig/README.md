@@ -199,8 +199,7 @@ The demo uses the standard Spinifex NVIDIA GPU AMI (`ubuntu-26.04-nvidia-gpu-x86
 spx admin images import --name ubuntu-26.04-nvidia-gpu-x86_64 --ami-name ubuntu-26.04-nvidia-gpu-x86_64
 ```
 
-The `--ami-name` flag sets the AMI name that the next command filters on.
-Without it, the AMI name is `ami-ubuntu-26.04-x86_64`.
+The `--ami-name` flag sets the AMI name that the next command filters on. Without it, the AMI name is `ami-ubuntu-26.04-x86_64`.
 
 Confirm and set the AMI ID:
 ```bash
@@ -211,9 +210,7 @@ AMI_ID=$(aws ec2 describe-images \
 
 ### 7. Create VPC resources
 
-The VPC CIDR must not overlap the `192.168.10.0/24` external pool.
-An instance gets an address from the external pool only when its subnet has `--map-public-ip-on-launch` set.
-That address carries traffic only when the subnet has a default route to an internet gateway.
+The VPC CIDR must not overlap the `192.168.10.0/24` external pool. An instance gets an address from the external pool only when its subnet has `--map-public-ip-on-launch` set. That address carries traffic only when the subnet has a default route to an internet gateway.
 
 ```bash
 # Create VPC and subnet

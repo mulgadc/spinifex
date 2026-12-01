@@ -30,8 +30,7 @@ For a node on WiFi, WWAN or a cloud VNIC, use routed `nat` mode instead: see [Ex
 
 ## Bridge Setup: Physical Network Wiring
 
-The WAN NIC **must** be enslaved to a Linux bridge. This is a hard requirement — `setup-ovn.sh` will not move the NIC that carries the default route into OVS, and macvlan is no longer supported. The Linux bridge owns the host IP, default route, and any DHCP lease, so SSH and management traffic stay up while OVS/OVN are configured underneath.
-A dedicated WAN NIC that does not carry SSH or the default route is the only exception: `--wan-bridge=br-wan --wan-iface=<nic>` adds it directly to an OVS bridge `br-wan`, and the NIC then has no host IP.
+The WAN NIC **must** be enslaved to a Linux bridge. This is a hard requirement — `setup-ovn.sh` will not move the NIC that carries the default route into OVS, and macvlan is no longer supported. The Linux bridge owns the host IP, default route, and any DHCP lease, so SSH and management traffic stay up while OVS/OVN are configured underneath. A dedicated WAN NIC that does not carry SSH or the default route is the only exception: `--wan-bridge=br-wan --wan-iface=<nic>` adds it directly to an OVS bridge `br-wan`, and the NIC then has no host IP.
 
 The full datapath chain looks like this:
 
@@ -89,9 +88,7 @@ Every Spinifex node has three bridges in the datapath:
 | `br-ext` | OVS bridge   | `setup-ovn.sh`              | OVN external uplink (`localnet`)              | veth peer to `br-wan`        |
 | `br-int` | OVS bridge   | `setup-ovn.sh`              | VM overlay traffic (Geneve tunnels)           | VM TAP devices, tunnel ports |
 
-`br-wan` is provisioned by your distro's network configuration (cloud-init, netplan, systemd-networkd, ifupdown). `br-int` and `br-ext` are always created by `setup-ovn.sh`.
-`setup-ovn.sh` accepts a Linux bridge of any name, but vpcd expects the name `br-wan`.
-On a veth uplink, vpcd does not start if the master of `veth-wan-br` is not `br-wan`.
+`br-wan` is provisioned by your distro's network configuration (cloud-init, netplan, systemd-networkd, ifupdown). `br-int` and `br-ext` are always created by `setup-ovn.sh`. `setup-ovn.sh` accepts a Linux bridge of any name, but vpcd expects the name `br-wan`. On a veth uplink, vpcd does not start if the master of `veth-wan-br` is not `br-wan`.
 
 The link between `br-ext` and the VM datapath is logical, not physical: OVN's `localnet` port type maps the logical external switch to `br-ext` via `ovn-bridge-mappings`. Frames egressing a VM travel TAP → `br-int` → OVN pipeline → `br-ext` → veth → `br-wan` → physical NIC → wire.
 
@@ -173,8 +170,7 @@ external_interface = "br-wan"      # br-wan enslaving eth1
 external_interface = "br-wan"      # br-wan enslaving bond0
 ```
 
-`external_interface` is the **Linux bridge** that owns the WAN uplink on this node — not the physical NIC. The physical NIC lives underneath the bridge. `spx admin init` writes the interface that owns the default route. OVN only requires `ovn-bridge-mappings` to point at `br-ext`.
-The bridge name must be `br-wan` on every node, because vpcd checks the veth pair against that name.
+`external_interface` is the **Linux bridge** that owns the WAN uplink on this node — not the physical NIC. The physical NIC lives underneath the bridge. `spx admin init` writes the interface that owns the default route. OVN only requires `ovn-bridge-mappings` to point at `br-ext`. The bridge name must be `br-wan` on every node, because vpcd checks the veth pair against that name.
 
 ## Bridge Verification
 

@@ -119,9 +119,7 @@ spx top nodes
 
 ### GPU Instance Types
 
-GPU instance types are derived from detected hardware.
-The family follows the GPU model: for example `g5` for an A10G, `p4d` for an A100 40 GiB and `p5` for an H100.
-To list the GPU instance types that the cluster offers, including the `p` families and the Spinifex `gpu.*` family:
+GPU instance types are derived from detected hardware. The family follows the GPU model: for example `g5` for an A10G, `p4d` for an A100 40 GiB and `p5` for an H100. To list the GPU instance types that the cluster offers, including the `p` families and the Spinifex `gpu.*` family:
 
 ```bash
 aws ec2 describe-instance-types \
@@ -185,9 +183,7 @@ Passthrough cannot be disabled while GPU instances are running. Terminate all GP
 sudo spx admin gpu disable
 ```
 
-The command signals the daemon and waits for confirmation.
-The node then stops offering GPU instance types.
-Disable does not undo `setup`: the files that `setup` wrote in `/etc/modprobe.d` stay, so `vfio-pci` keeps the GPU after a reboot, and no `spx` command removes them.
+The command signals the daemon and waits for confirmation. The node then stops offering GPU instance types. Disable does not undo `setup`: the files that `setup` wrote in `/etc/modprobe.d` stay, so `vfio-pci` keeps the GPU after a reboot, and no `spx` command removes them.
 
 ## Troubleshooting
 

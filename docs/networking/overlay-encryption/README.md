@@ -90,8 +90,7 @@ ip xfrm state  | grep -c '^src'
 ip xfrm policy | grep -c '^src'
 ```
 
-**3. Clear the OVS flag by hand on every node.** The daemon sets `NB_Global.ipsec` to `false` when IPsec is off, but it never *clears* `other_config:ipsec_encapsulation`, which it previously set on each node.
-That key is left reading `true` — inert, because nothing is left to act on it, but it makes the node disagree with the config and misleads the next person to inspect it.
+**3. Clear the OVS flag by hand on every node.** The daemon sets `NB_Global.ipsec` to `false` when IPsec is off, but it never *clears* `other_config:ipsec_encapsulation`, which it previously set on each node. That key is left reading `true` — inert, because nothing is left to act on it, but it makes the node disagree with the config and misleads the next person to inspect it.
 
 ```bash
 # On every node:

@@ -39,8 +39,7 @@ resources:
 
 This is the second rung of the EKS ladder. It takes the cluster + demo app from [EKS Quickstart](/docs/eks-quickstart) and publishes the app the way you would in production: a Kubernetes `Ingress` reconciled by the **AWS Load Balancer Controller (LBC)** into an internet-facing **Application Load Balancer** that terminates TLS with an **ACM** certificate.
 
-To make room for an internet-facing ALB with private workers, the network grows from the quickstart's two public subnets to a public/private split: the ALB and a **NAT gateway** sit in the public subnets, the workers sit in the private subnets and reach ECR through the NAT.
-Spinifex always disables the K3s built-in traefik and servicelb, so the LBC owns ingress.
+To make room for an internet-facing ALB with private workers, the network grows from the quickstart's two public subnets to a public/private split: the ALB and a **NAT gateway** sit in the public subnets, the workers sit in the private subnets and reach ECR through the NAT. Spinifex always disables the K3s built-in traefik and servicelb, so the LBC owns ingress.
 
 The LBC is installed as a managed **addon** (`aws_eks_addon`). Spinifex wires the controller's AWS credentials and the cluster's ELB-eligible subnets at the node level and injects those subnets into the `alb` `IngressClassParams`, so the Ingress needs **no IRSA role and no subnet tags** — just `ingressClassName: alb` and a handful of annotations.
 
@@ -135,9 +134,7 @@ tofu apply
 
 ### Step 5. Open the Demo over HTTPS
 
-The LBC takes a minute or two to provision the ALB after the Ingress is created. The Ingress publishes the ALB's **DNS name**.
-By default, only the cluster nodes can resolve this name.
-To reach the ALB from all hosts without DNS or `/etc/hosts`, resolve the name to the ALB's public IP with `describe-load-balancers`:
+The LBC takes a minute or two to provision the ALB after the Ingress is created. The Ingress publishes the ALB's **DNS name**. By default, only the cluster nodes can resolve this name. To reach the ALB from all hosts without DNS or `/etc/hosts`, resolve the name to the ALB's public IP with `describe-load-balancers`:
 
 ```bash
 # Point kubectl at the cluster first (writes ~/.kube/config) — without this every

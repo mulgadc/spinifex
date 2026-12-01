@@ -8,7 +8,16 @@ vi.mock("@/lib/aws-client", async () => {
   return mockAwsClients(mockSend)
 })
 
+import {
+  DescribeDBInstancesCommand,
+  DescribeDBParameterGroupsCommand,
+  DescribeDBParametersCommand,
+  DescribeDBSnapshotsCommand,
+  DescribeDBSubnetGroupsCommand,
+} from "@aws-sdk/client-rds"
+
 import { callQueryFn, callRefetchInterval } from "@/test/query"
+import { createTestQueryClient } from "@/test/render"
 
 import {
   rdsAutomatedBackupsQueryOptions,
@@ -222,8 +231,10 @@ describe("rds poll cadence", () => {
   })
 })
 
-function expectSecondPageAsked() {
+function expectSecondPageAsked(command: new (...args: never[]) => object) {
   expect(mockSend).toHaveBeenCalledTimes(2)
+  expect(mockSend.mock.calls[0]?.[0]).toBeInstanceOf(command)
+  expect(mockSend.mock.calls[1]?.[0]).toBeInstanceOf(command)
   expect(mockSend.mock.calls[1]?.[0].input.Marker).toBe("m1")
 }
 
@@ -241,7 +252,7 @@ describe("rds list queries read every page", () => {
 
     const result = await callQueryFn(rdsDBInstancesQueryOptions)
 
-    expectSecondPageAsked()
+    expectSecondPageAsked(DescribeDBInstancesCommand)
 
     expect(
       result.DBInstances?.map((i) => i.DBInstanceIdentifier),
@@ -259,7 +270,7 @@ describe("rds list queries read every page", () => {
 
     const result = await callQueryFn(rdsSubnetGroupsQueryOptions)
 
-    expectSecondPageAsked()
+    expectSecondPageAsked(DescribeDBSubnetGroupsCommand)
 
     expect(
       result.DBSubnetGroups?.map((g) => g.DBSubnetGroupName),
@@ -277,7 +288,7 @@ describe("rds list queries read every page", () => {
 
     const result = await callQueryFn(rdsParameterGroupsQueryOptions)
 
-    expectSecondPageAsked()
+    expectSecondPageAsked(DescribeDBParameterGroupsCommand)
 
     expect(
       result.DBParameterGroups?.map((g) => g.DBParameterGroupName),
@@ -293,7 +304,7 @@ describe("rds list queries read every page", () => {
 
     const result = await callQueryFn(rdsParametersQueryOptions("orders-pg"))
 
-    expectSecondPageAsked()
+    expectSecondPageAsked(DescribeDBParametersCommand)
 
     expect(mockSend.mock.calls[1]?.[0].input.DBParameterGroupName).toBe(
       "orders-pg",
@@ -316,7 +327,7 @@ describe("rds list queries read every page", () => {
 
     const result = await callQueryFn(rdsDBSnapshotsQueryOptions)
 
-    expectSecondPageAsked()
+    expectSecondPageAsked(DescribeDBSnapshotsCommand)
 
     expect(
       result.DBSnapshots?.map((s) => s.DBSnapshotIdentifier),
@@ -336,7 +347,7 @@ describe("rds list queries read every page", () => {
       rdsInstanceDBSnapshotsQueryOptions("orders-db"),
     )
 
-    expectSecondPageAsked()
+    expectSecondPageAsked(DescribeDBSnapshotsCommand)
 
     expect(mockSend.mock.calls[1]?.[0].input.DBInstanceIdentifier).toBe(
       "orders-db",
@@ -345,5 +356,36 @@ describe("rds list queries read every page", () => {
     expect(
       result.DBSnapshots?.map((s) => s.DBSnapshotIdentifier),
     ).toStrictEqual(["a", "b"])
+  })
+
+  it("stops before the next page once the query is cancelled", async () => {
+    const controller = new AbortController()
+    mockSend.mockImplementationOnce(async () => {
+      controller.abort()
+
+      return await Promise.resolve({
+        DBSnapshots: [{ DBSnapshotIdentifier: "a" }],
+        Marker: "m1",
+      })
+    })
+
+    const { queryFn } = rdsDBSnapshotsQueryOptions
+
+    if (queryFn === undefined) {
+      throw new TypeError("rdsDBSnapshotsQueryOptions has no queryFn")
+    }
+
+    await expect(
+      queryFn({
+        client: createTestQueryClient(),
+        meta: undefined,
+        queryKey: rdsDBSnapshotsQueryOptions.queryKey,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("aborted")
+    expect(mockSend).toHaveBeenCalledOnce()
+    expect(mockSend.mock.calls[0]?.[1]).toStrictEqual({
+      abortSignal: controller.signal,
+    })
   })
 })

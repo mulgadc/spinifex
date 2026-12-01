@@ -9,6 +9,7 @@ import {
   DescribeEventsCommand,
   DescribeOrderableDBInstanceOptionsCommand,
   ListTagsForResourceCommand,
+  type RDSClient,
 } from "@aws-sdk/client-rds"
 import { queryOptions } from "@tanstack/react-query"
 
@@ -49,20 +50,23 @@ function isList(value: unknown): value is unknown[] {
 }
 
 // The backend answers 100 records a page when MaxRecords is unset, so a list
-// follows Marker to the last page and returns every item in one reply. The
-// first request carries no Marker field at all.
+// follows Marker to the last page. One client serves the whole walk, and a
+// cancelled query stops before it asks for the next page.
 async function readAllPages<T extends PageMarker>(
-  read: (page: PageMarker) => Promise<T>,
+  signal: AbortSignal,
+  read: (client: RDSClient, page: PageMarker) => Promise<T>,
   field: keyof T,
 ): Promise<T> {
+  const client = getRdsClient()
   let page: PageMarker = {}
   const items: unknown[] = []
   let last: T
 
   do {
+    signal.throwIfAborted()
     // Each page needs the marker the one before it returned.
     // oxlint-disable-next-line no-await-in-loop
-    last = await read(page)
+    last = await read(client, page)
     const list: unknown = last[field]
 
     if (isList(list)) {
@@ -85,10 +89,13 @@ function anySnapshotCreating(snapshots: { Status?: string }[]): boolean {
 
 export const rdsDBInstancesQueryOptions = queryOptions({
   queryKey: ["rds", "dbInstances"],
-  queryFn: async () =>
+  queryFn: async ({ signal }) =>
     await readAllPages(
-      async (page: PageMarker) =>
-        await getRdsClient().send(new DescribeDBInstancesCommand(page)),
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBInstancesCommand(page), {
+          abortSignal: signal,
+        }),
       "DBInstances",
     ),
   refetchInterval: (query) => {
@@ -123,10 +130,13 @@ export const rdsDBInstanceQueryOptions = (dbInstanceIdentifier: string) =>
 
 export const rdsSubnetGroupsQueryOptions = queryOptions({
   queryKey: ["rds", "subnetGroups"],
-  queryFn: async () =>
+  queryFn: async ({ signal }) =>
     await readAllPages(
-      async (page: PageMarker) =>
-        await getRdsClient().send(new DescribeDBSubnetGroupsCommand(page)),
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBSubnetGroupsCommand(page), {
+          abortSignal: signal,
+        }),
       "DBSubnetGroups",
     ),
 })
@@ -145,10 +155,13 @@ export const rdsSubnetGroupQueryOptions = (dbSubnetGroupName: string) =>
 
 export const rdsParameterGroupsQueryOptions = queryOptions({
   queryKey: ["rds", "parameterGroups"],
-  queryFn: async () =>
+  queryFn: async ({ signal }) =>
     await readAllPages(
-      async (page: PageMarker) =>
-        await getRdsClient().send(new DescribeDBParameterGroupsCommand(page)),
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBParameterGroupsCommand(page), {
+          abortSignal: signal,
+        }),
       "DBParameterGroups",
     ),
 })
@@ -170,14 +183,16 @@ export const rdsParameterGroupQueryOptions = (dbParameterGroupName: string) =>
 export const rdsParametersQueryOptions = (dbParameterGroupName: string) =>
   queryOptions({
     queryKey: ["rds", "parameters", dbParameterGroupName],
-    queryFn: async () =>
+    queryFn: async ({ signal }) =>
       await readAllPages(
-        async (page: PageMarker) =>
-          await getRdsClient().send(
+        signal,
+        async (client: RDSClient, page: PageMarker) =>
+          await client.send(
             new DescribeDBParametersCommand({
               DBParameterGroupName: dbParameterGroupName,
               ...page,
             }),
+            { abortSignal: signal },
           ),
         "Parameters",
       ),
@@ -206,10 +221,13 @@ export const rdsSnapshotEventsQueryOptions = (sourceIdentifier: string) =>
 
 export const rdsDBSnapshotsQueryOptions = queryOptions({
   queryKey: ["rds", "dbSnapshots"],
-  queryFn: async () =>
+  queryFn: async ({ signal }) =>
     await readAllPages(
-      async (page: PageMarker) =>
-        await getRdsClient().send(new DescribeDBSnapshotsCommand(page)),
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBSnapshotsCommand(page), {
+          abortSignal: signal,
+        }),
       "DBSnapshots",
     ),
   refetchInterval: (query) =>
@@ -241,14 +259,16 @@ export const rdsInstanceDBSnapshotsQueryOptions = (
 ) =>
   queryOptions({
     queryKey: ["rds", "dbSnapshots", "instance", dbInstanceIdentifier],
-    queryFn: async () =>
+    queryFn: async ({ signal }) =>
       await readAllPages(
-        async (page: PageMarker) =>
-          await getRdsClient().send(
+        signal,
+        async (client: RDSClient, page: PageMarker) =>
+          await client.send(
             new DescribeDBSnapshotsCommand({
               DBInstanceIdentifier: dbInstanceIdentifier,
               ...page,
             }),
+            { abortSignal: signal },
           ),
         "DBSnapshots",
       ),

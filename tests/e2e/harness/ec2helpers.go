@@ -341,8 +341,10 @@ func RegisterVolumeTeardown(t *testing.T, c *AWSClient, volID string) {
 const (
 	volumeTeardownTimeout   = 90 * time.Second
 	instanceTeardownTimeout = 3 * time.Minute
-	teardownPollInterval    = 2 * time.Second
 )
+
+// teardownPollInterval is a variable so unit tests can poll without waiting.
+var teardownPollInterval = 2 * time.Second
 
 // teardownVolume force-detaches volID if it is still attached, waits for it to
 // reach "available", then deletes it. It returns an error only when the volume
@@ -355,7 +357,7 @@ const (
 // express that dependency, so the teardown resolves it itself and works for any
 // creation order.
 func teardownVolume(ec2c ec2iface.EC2API, volID string) error {
-	forced := false
+	sent, refused := false, false
 	deadline := time.Now().Add(volumeTeardownTimeout)
 	for {
 		out, err := ec2c.DescribeVolumes(&ec2.DescribeVolumesInput{
@@ -382,10 +384,10 @@ func teardownVolume(ec2c ec2iface.EC2API, volID string) error {
 			}
 			return nil
 		default:
-			// Force, because by teardown the attaching guest is usually already
-			// terminating and there is nothing left to acknowledge a graceful
-			// detach. Issued once, then we wait for the state to settle.
-			if !forced {
+			// Force, because by teardown the guest is usually already terminating.
+			// Sent again only when the API refused it, as it does while a fenced
+			// guest is still being killed; an accepted detach is awaited.
+			if !sent || (refused && state == ec2.VolumeStateInUse) {
 				// Bound the call itself: the SDK's built-in retry (4 attempts
 				// against the gateway's 30s NATS budget) can burn ~119s on a
 				// slow detach, more than the whole deadline, leaving no time
@@ -395,16 +397,19 @@ func teardownVolume(ec2c ec2iface.EC2API, volID string) error {
 				// detach still leaves the poll loop below a chance to observe
 				// the volume settle.
 				detachCtx, cancel := context.WithDeadline(context.Background(), deadline)
-				_, _ = ec2c.DetachVolumeWithContext(detachCtx, &ec2.DetachVolumeInput{
+				_, detachErr := ec2c.DetachVolumeWithContext(detachCtx, &ec2.DetachVolumeInput{
 					VolumeId: aws.String(volID),
 					Force:    aws.Bool(true),
 				})
 				cancel()
-				forced = true
+				sent = true
+				refused = errCodeIs(detachErr, "IncorrectInstanceState")
 				if time.Now().After(deadline) {
 					return fmt.Errorf("volume %s still %s after %s, not deleted", volID, state, volumeTeardownTimeout)
 				}
-				continue
+				if !refused {
+					continue
+				}
 			}
 			if time.Now().After(deadline) {
 				return fmt.Errorf("volume %s still %s after %s, not deleted", volID, state, volumeTeardownTimeout)

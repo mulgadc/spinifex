@@ -189,10 +189,11 @@ func TestCrashAfterReleaseGoesOnToImageWithNoSecondWrite(t *testing.T) {
 func TestImagedVolumeFindsItsAMIInsteadOfRegisteringAnother(t *testing.T) {
 	h := newHarness(t)
 	h.vols.add("vol-old", "available", ownerTags("aws_instance.web"))
-	h.loc.images["web-root-"+testMigID] = "ami-existing"
-	h.resumed(h.volumeCopy("aws_instance.web", "vol-src1", true, func(v *VolumeCopy) {
-		v.Step, v.TargetVolumeID, v.RootSnapshotID = StepReleased, "vol-old", "snap-loc9"
-	}))
+	v := h.volumeCopy("aws_instance.web", "vol-src1", true, func(v *VolumeCopy) {
+		v.Step, v.TargetVolumeID, v.RootSnapshotID, v.InstanceID = StepReleased, "vol-old", "snap-loc9", "i-aaa"
+	})
+	h.loc.images[imageName(v, testMigID)] = fakeImage{id: "ami-existing", snapshot: "snap-loc9", owner: "self"}
+	h.resumed(v)
 	h.executor("node-b").Scan(t.Context())
 
 	m := h.record()
@@ -200,6 +201,41 @@ func TestImagedVolumeFindsItsAMIInsteadOfRegisteringAnother(t *testing.T) {
 	assert.Equal(t, "ami-existing", m.Volumes[0].ImageID)
 	assert.Equal(t, 0, h.loc.registeredCount())
 	assert.Equal(t, 0, h.loc.snapCount)
+}
+
+func TestImageReuseNeedsOwnerAndRootSnapshot(t *testing.T) {
+	v := func(inst string) VolumeCopy {
+		return VolumeCopy{CopyItem: generate.CopyItem{Address: "aws_instance." + inst, InstanceID: inst, InstanceName: "web", Root: true}}
+	}
+	t.Run("two instances with one display name get two names", func(t *testing.T) {
+		assert.NotEqual(t, imageName(v("i-aaa"), testMigID), imageName(v("i-bbb"), testMigID))
+	})
+	t.Run("the name stays within the registration limit", func(t *testing.T) {
+		long := v("i-aaa")
+		long.InstanceName = strings.Repeat("n", 200)
+		long.InstanceID = "i-" + strings.Repeat("a", 150)
+		assert.LessOrEqual(t, len(imageName(long, testMigID)), 128)
+	})
+	for name, tc := range map[string]struct {
+		img  fakeImage
+		want string
+	}{
+		"the root snapshot on a data device": {fakeImage{id: "ami-data", snapshot: "snap-1", owner: "self", device: "/dev/sdf"}, ""},
+		"same root snapshot":      {fakeImage{id: "ami-ok", snapshot: "snap-1", owner: "self"}, "ami-ok"},
+		"another root snapshot":   {fakeImage{id: "ami-other", snapshot: "snap-2", owner: "self"}, ""},
+		"an image of another owner": {fakeImage{id: "ami-foreign", snapshot: "snap-1", owner: "999999999999"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.loc.images[imageName(v("i-aaa"), testMigID)] = tc.img
+			tk := &task{e: h.executor("node-a"), id: testMigID, dst: LocalClients{EC2: h.loc, S3: h.loc}}
+			tk.ctx = t.Context()
+
+			got, err := tk.findImage(imageName(v("i-aaa"), testMigID), "snap-1")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestCopyDeniedCallerAllocatesNoVolume(t *testing.T) {
@@ -387,6 +423,30 @@ func TestFirstClaimWaitsForAnExecutorOfTheVolumeZone(t *testing.T) {
 	assert.Equal(t, CopyCopied, h.record().CopyState)
 }
 
+func TestWorkloadAcrossZonesFailsInsteadOfWaiting(t *testing.T) {
+	h := newHarness(t)
+	h.plan.CopyPlan[1].AZ = "az2"
+	h.request()
+	h.executor("node-a").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Contains(t, m.StatusMessage, "more than one availability zone")
+	assert.Equal(t, 0, h.vols.createdCount())
+}
+
+func TestForeignZoneNodeMakesThePlanOnce(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	foreign := h.executor("node-x")
+	foreign.Zone = "az9"
+	foreign.Scan(t.Context())
+	foreign.Scan(t.Context())
+
+	assert.Equal(t, int64(0), h.generated.Load(), "a node of another zone does not render the project")
+	assert.Equal(t, int64(1), h.placed.Load(), "a node that does not serve the zone does not repeat the check")
+}
+
 func TestStaleFlushNeverErasesTheStoredPlan(t *testing.T) {
 	h := newHarness(t)
 	h.request(func(m *Migration) {
@@ -488,12 +548,55 @@ func TestDeleteStopWithAnUnconfirmedExportIsNotDrained(t *testing.T) {
 	}
 
 	m := h.record()
-	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Contains(t, []string{CopyClaimed, CopyCopying}, m.CopyState, "an unconfirmed export is not a drained stop")
 	assert.Contains(t, m.StatusMessage, "not confirmed closed")
 	assert.Equal(t, "node-a", m.ClaimNode, "the claim stays while an export may be open")
 	for _, v := range m.Volumes {
 		if v.TargetVolumeID != "" {
 			assert.Equal(t, "creating", h.vols.state(v.TargetVolumeID))
+		}
+	}
+}
+
+func TestDeleteDuringNegotiationStillClosesTheExport(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	entered := make(chan struct{}, 1)
+	ex := h.executor("node-a")
+	ex.Dial = func(ctx context.Context, _ string) (BlockConn, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, context.Cause(ctx)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Scan(context.Background()) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not reach the dial")
+	}
+	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.DeleteRequested = true
+		return nil
+	})
+	require.NoError(t, err)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop did not end the stalled negotiation")
+	}
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Equal(t, "Stopped: delete requested", m.StatusMessage)
+	require.Positive(t, h.exp.publishes(), "the copy published an export before it dialled")
+	for _, e := range h.exp.log {
+		if rest, ok := strings.CutPrefix(e, "publish:"); ok {
+			vol := strings.TrimSuffix(rest, "@node-a")
+			assert.True(t, h.exp.logged("unpublish:"+vol+"@node-a"), "the export of %s is closed", vol)
 		}
 	}
 }

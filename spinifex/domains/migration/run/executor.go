@@ -123,6 +123,9 @@ type Executor struct {
 	// Zone is the availability zone of this node. The executor copies only
 	// migrations whose volumes are all in it.
 	Zone string
+	// Placement lists the zones of the volumes of an assessment. It is
+	// generate.CopyZones when nil.
+	Placement func(a *Assessment) []string
 	Now  func() time.Time
 	// FlushEvery is how often progress and the lease are written.
 	FlushEvery time.Duration
@@ -131,6 +134,8 @@ type Executor struct {
 
 	slotsOnce sync.Once
 	slots     chan struct{}
+	// elsewhere remembers requests whose volumes are in another zone, so a scan does not make their plan again.
+	elsewhere sync.Map
 }
 
 func (e *Executor) region() string { return e.Region }
@@ -203,16 +208,15 @@ func (e *Executor) Scan(ctx context.Context) {
 // process claims one migration and copies it.
 func (e *Executor) process(ctx context.Context, accountID, id string) {
 	start := e.now()
-	var pre *preparedPlan
 	if e.Zone != "" {
-		// A node that does not serve every volume zone leaves the first claim to one that does.
+		// A node that does not serve the volume zone leaves the first claim to one that does.
+		if _, skip := e.elsewhere.Load(heldKey(accountID, id, "")); skip {
+			return
+		}
 		if cur, err := e.Store.GetMigration(ctx, accountID, id); err == nil && !cur.PlanStored && cur.canClaim(start, e.Zone) == nil {
-			proj, plan, err := e.generatePlan(ctx, accountID, id, cur.AssessmentID)
-			if errors.Is(err, errWrongZone) {
+			if zones := e.placement(ctx, accountID, cur.AssessmentID); len(zones) == 1 && zones[0] != e.Zone {
+				e.elsewhere.Store(heldKey(accountID, id, ""), struct{}{})
 				return
-			}
-			if err == nil {
-				pre = &preparedPlan{assessmentID: cur.AssessmentID, proj: proj, plan: plan}
 			}
 		}
 	}
@@ -230,7 +234,7 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 		return
 	}
 	slog.InfoContext(ctx, "migration copy: claimed", "migrationId", id, "node", e.NodeID, "epoch", claimed.ClaimEpoch)
-	t := &task{e: e, base: ctx, accountID: accountID, id: id, node: e.NodeID, epoch: claimed.ClaimEpoch, m: claimed.clone(), pre: pre}
+	t := &task{e: e, base: ctx, accountID: accountID, id: id, node: e.NodeID, epoch: claimed.ClaimEpoch, m: claimed.clone()}
 	t.lastOK.Store(ms(start))
 	t.ctx, t.cancel = context.WithCancelCause(ctx)
 	defer t.cancel(nil)
@@ -273,8 +277,6 @@ type task struct {
 	m  *Migration
 	// wmu allows one record write at a time, so an older snapshot never lands after a newer one.
 	wmu sync.Mutex
-	// pre is the plan that the claim check made.
-	pre *preparedPlan
 
 	// lastOK is the start time of the newest record write that held the claim.
 	lastOK atomic.Int64
@@ -487,30 +489,31 @@ func (t *task) run() error {
 	return t.copyAll()
 }
 
-// preparedPlan is a project and copy plan made before the claim.
-type preparedPlan struct {
-	assessmentID string
-	proj         *generate.Project
-	plan         *copyPlan
+// placement lists the zones of the volumes of an assessment, or nil when they cannot be read.
+func (e *Executor) placement(ctx context.Context, accountID, assessmentID string) []string {
+	a, err := e.Store.GetAssessment(ctx, accountID, assessmentID)
+	if err != nil || a.Map == nil || a.Summary == nil {
+		return nil
+	}
+	if e.Placement != nil {
+		return e.Placement(a)
+	}
+	return generate.CopyZones(a.Map, a.Summary.AZMap)
 }
 
-// errWrongZone says that this node does not serve the zone of a volume.
-var errWrongZone = errors.New("the node does not serve the zone of a volume")
+var (
+	// errWrongZone says that this node does not serve the zone of a volume.
+	errWrongZone = errors.New("the node does not serve the zone of a volume")
+	// errMultiZone says that the volumes are in more than one zone. One executor copies a whole migration.
+	errMultiZone = errors.New("the volumes are in more than one availability zone")
+)
 
 // buildPlan generates the project and the copy plan of an assessment and
 // stores the project.
 func (t *task) buildPlan(m *Migration) (*copyPlan, error) {
-	var (
-		proj *generate.Project
-		plan *copyPlan
-	)
-	if t.pre != nil && t.pre.assessmentID == m.AssessmentID {
-		proj, plan = t.pre.proj, t.pre.plan
-	} else {
-		var err error
-		if proj, plan, err = t.e.generatePlan(t.ctx, t.accountID, t.id, m.AssessmentID); err != nil {
-			return nil, err
-		}
+	proj, plan, err := t.e.generatePlan(t.ctx, t.accountID, t.id, m.AssessmentID)
+	if err != nil {
+		return nil, err
 	}
 	if err := t.e.Store.PutProject(t.ctx, t.accountID, t.id, proj.Files); err != nil {
 		return nil, err
@@ -542,10 +545,19 @@ func (e *Executor) generatePlan(ctx context.Context, accountID, id, assessmentID
 		if r := byID[it.SourceVolumeID]; r != nil && r.Name != "" {
 			name = r.Name
 		}
-		if e.Zone != "" && it.AZ != e.Zone {
-			return nil, nil, fmt.Errorf("%w: volume %s is in zone %q, and this node serves zone %q", errWrongZone, it.SourceVolumeID, it.AZ, e.Zone)
-		}
 		plan.Volumes = append(plan.Volumes, VolumeCopy{CopyItem: it, Name: name, Status: "pending", Step: StepPending})
+	}
+	zones := map[string]struct{}{}
+	for _, v := range plan.Volumes {
+		zones[v.AZ] = struct{}{}
+	}
+	if len(zones) > 1 {
+		return nil, nil, fmt.Errorf("%w; one executor copies a whole migration, so migrate the workload of each zone on its own", errMultiZone)
+	}
+	for _, v := range plan.Volumes {
+		if e.Zone != "" && v.AZ != e.Zone {
+			return nil, nil, fmt.Errorf("%w: volume %s is in zone %q, and this node serves zone %q", errWrongZone, v.SourceVolumeID, v.AZ, e.Zone)
+		}
 	}
 	return proj, plan, nil
 }
@@ -580,19 +592,19 @@ func (t *task) finishFailed(cause error) {
 // target volume stays creating and a target bucket keeps its objects.
 func (t *task) finishStopped() {
 	_, err := t.write(true, false, func(cur, _ *Migration) error {
-		msg, open := "Stopped: delete requested", false
+		msg := "Stopped: delete requested"
 		for _, v := range cur.Volumes {
 			if v.Step == StepRetained {
-				msg += "; the export of volume " + v.SourceVolumeID + " is not confirmed closed"
-				open = true
+				// A closed export is the proof of a drained stop. Until a node confirms it, the record stays
+				// claimed and not terminal.
+				cur.StatusMessage = msg + "; the export of volume " + v.SourceVolumeID + " is not confirmed closed"
+				return nil
 			}
 		}
 		if err := cur.finishFailed(msg, t.e.now()); err != nil {
 			return err
 		}
-		if !open {
-			cur.ClaimNode = ""
-		}
+		cur.ClaimNode = ""
 		return nil
 	})
 	if err != nil && !errors.Is(err, errLostClaim) {

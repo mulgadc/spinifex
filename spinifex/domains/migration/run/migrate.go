@@ -77,14 +77,19 @@ func (s *Service) localZones(ctx context.Context, lc localCredentials) ([]string
 // StartMigration records the copy obligation and returns. The daemon executor
 // copies the data, and the apply watcher then applies the project.
 func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID, clientToken string) (string, error) {
-	a, err := s.Store.GetAssessment(ctx, p.AccountID, assessmentID)
+	a, err := s.Store.GetAdmission(ctx, p.AccountID, assessmentID)
+	if errors.Is(err, ErrNotFound) {
+		if _, gerr := s.Store.KV.Get(ctx, assessmentKey(p.AccountID, assessmentID)); gerr == nil {
+			return "", refused("assessment %s was made before this release; run a new assessment", assessmentID)
+		}
+	}
 	if err != nil {
 		return "", err
 	}
-	if a.Status != StatusSucceeded || a.Map == nil || a.Summary == nil {
+	if a.Status != StatusSucceeded || !a.Complete {
 		return "", refused("assessment %s is not complete", assessmentID)
 	}
-	if a.Summary.Verdict == discover.VerdictBlocked {
+	if a.Blocked {
 		return "", refused("assessment %s holds resources that Spinifex cannot create", assessmentID)
 	}
 	rec, err := s.activeConnection(ctx, p.AccountID, a.ConnectionID)
@@ -115,14 +120,17 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 	if err != nil {
 		return "", err
 	}
-	stored := s.holdNew(p.AccountID, id, lc)
+	token, err := newID("sess")
+	if err != nil {
+		return "", err
+	}
+	s.hold(p.AccountID, id, token, lc)
 	m := &Migration{MigrationID: id, AccountID: p.AccountID, AssessmentID: assessmentID, ConnectionID: rec.ConnectionID,
 		Status: StatusRunning, Phase: PhaseCopy, StatusMessage: "Waiting for a node to copy the data", CreatedAt: s.now().UnixMilli(),
-		Applied: []AppliedResource{}, CopyState: CopyRequested, Principal: &p, ApplyNode: s.NodeID}
+		Applied: []AppliedResource{}, CopyState: CopyRequested, Principal: &p, ApplyNode: s.NodeID, ApplyToken: token}
 	if err := s.Store.CreateMigration(ctx, m); err != nil {
-		if stored {
-			s.take(p.AccountID, id)
-		}
+		// The session of this request is dropped. The record keeps the session of the request that made it.
+		s.take(p.AccountID, id, token)
 		if errors.Is(err, ErrExists) {
 			return id, nil
 		}
@@ -142,37 +150,25 @@ func (s *Service) generate(a *Assessment, accountID, id string) (*generate.Proje
 	return GenerateProject(s.Config, a, accountID, id)
 }
 
-func heldKey(accountID, id string) string { return accountID + "/" + id }
+func heldKey(accountID, id, token string) string { return accountID + "/" + id + "/" + token }
 
-// hold keeps the caller session of a migration in memory for its apply.
-func (s *Service) hold(accountID, id string, lc localCredentials) {
+// hold keeps the caller session of one start request in memory for its apply.
+// The token names the request, so a request that loses the record cannot touch
+// the session of the request that made it.
+func (s *Service) hold(accountID, id, token string, lc localCredentials) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.held == nil {
 		s.held = map[string]localCredentials{}
 	}
-	s.held[heldKey(accountID, id)] = lc
+	s.held[heldKey(accountID, id, token)] = lc
 }
 
-// holdNew keeps lc unless a session is held already, and says whether it kept lc.
-func (s *Service) holdNew(accountID, id string, lc localCredentials) bool {
+func (s *Service) take(accountID, id, token string) (localCredentials, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.held == nil {
-		s.held = map[string]localCredentials{}
-	}
-	if _, ok := s.held[heldKey(accountID, id)]; ok {
-		return false
-	}
-	s.held[heldKey(accountID, id)] = lc
-	return true
-}
-
-func (s *Service) take(accountID, id string) (localCredentials, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	lc, ok := s.held[heldKey(accountID, id)]
-	delete(s.held, heldKey(accountID, id))
+	lc, ok := s.held[heldKey(accountID, id, token)]
+	delete(s.held, heldKey(accountID, id, token))
 	return lc, ok
 }
 
@@ -436,7 +432,7 @@ func (s *Service) startApply(ctx context.Context, m Migration) {
 		}
 		return
 	}
-	lc, ok := s.take(cur.AccountID, cur.MigrationID)
+	lc, ok := s.take(cur.AccountID, cur.MigrationID, cur.ApplyToken)
 	if !ok || cur.CopyResults == nil {
 		s.failMigration(ctx, cur.AccountID, cur.MigrationID, "The copy is complete. Retry the migration to apply.")
 		return
@@ -503,8 +499,22 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	if err := s.Tofu.Run(ctx, dir, env, handle, "init", "-input=false", "-no-color", "-json"); err != nil {
 		return err
 	}
+	r.update(func(m *Migration) { m.Plan = nil })
+	clear(actions)
 	if err := s.Tofu.Run(ctx, dir, env, handle, "plan", "-input=false", "-no-color", "-json", "-out=tfplan"); err != nil {
 		return err
+	}
+	destroys, summarised := 0, false
+	r.update(func(m *Migration) {
+		if m.Plan != nil {
+			destroys, summarised = m.Plan.Destroy, true
+		}
+	})
+	if !summarised {
+		return errors.New("the plan gave no summary, so it cannot be shown to keep every resource; no resource is changed")
+	}
+	if addrs := destructiveActions(actions); destroys > 0 || len(addrs) > 0 {
+		return fmt.Errorf("the saved plan would delete or replace %d resource(s) %v; no resource is changed", max(destroys, len(addrs)), addrs)
 	}
 	r.update(func(m *Migration) {
 		m.Phase, m.StatusMessage, m.Progress = PhaseApply, "Creating resources on Spinifex", 65
@@ -535,6 +545,19 @@ func writeProject(dir string, files map[string][]byte) error {
 	return nil
 }
 
+// destructiveActions lists the addresses whose planned action deletes or replaces the resource.
+func destructiveActions(actions map[string]string) []string {
+	var out []string
+	for addr, act := range actions {
+		switch act {
+		case "delete", "replace", "remove":
+			out = append(out, addr)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func (s *Service) onEvent(m *Migration, e event, kinds map[string]generate.Planned, actions map[string]string) {
 	if e.Diagnostic != nil && e.Diagnostic.Severity == "error" {
 		m.logLine("error: " + e.Diagnostic.Summary + ": " + e.Diagnostic.Detail)
@@ -552,7 +575,11 @@ func (s *Service) onEvent(m *Migration, e event, kinds map[string]generate.Plann
 		actions[e.Change.Resource.Addr] = act
 	case "change_summary":
 		if e.Changes != nil && e.Changes.Operation == "plan" {
-			m.Plan = &PlanCounts{Add: e.Changes.Add, Import: e.Changes.Import, Change: e.Changes.Change, Destroy: e.Changes.Remove}
+			if e.Changes.Remove == nil {
+				// A summary without a removal count proves nothing, so the apply guard sees no plan.
+				return
+			}
+			m.Plan = &PlanCounts{Add: e.Changes.Add, Import: e.Changes.Import, Change: e.Changes.Change, Destroy: *e.Changes.Remove}
 			m.Planned = e.Changes.Add + e.Changes.Import
 		}
 	case "apply_complete":

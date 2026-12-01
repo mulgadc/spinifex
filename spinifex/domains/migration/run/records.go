@@ -143,6 +143,7 @@ type Migration struct {
 	LeaseExpiresAt  int64                 `json:"leaseExpiresAt,omitempty"`
 	Principal       *Principal            `json:"principal,omitempty"`
 	ApplyNode       string                `json:"applyNode,omitempty"`
+	ApplyToken      string                `json:"applyToken,omitempty"`
 	ApplyStarted    bool                  `json:"applyStarted,omitempty"`
 	DeleteRequested bool                  `json:"deleteRequested,omitempty"`
 	PlanStored      bool                  `json:"planStored,omitempty"`
@@ -230,6 +231,7 @@ type Store struct {
 	KV jetstream.KeyValue
 }
 
+func admissionKey(accountID, id string) string  { return "admit." + accountID + "." + id }
 func assessmentKey(accountID, id string) string { return "assess." + accountID + "." + id }
 func migrationKey(accountID, id string) string  { return "mig." + accountID + "." + id }
 func projectKey(accountID, id string) string    { return "proj." + accountID + "." + id }
@@ -290,9 +292,34 @@ func list[T any](ctx context.Context, s *Store, prefix string) ([]T, error) {
 	return out, nil
 }
 
-// PutAssessment writes the record.
+// Admission is the small part of an assessment that a start request reads.
+// It does not grow with the discovered workload.
+type Admission struct {
+	AssessmentID string `json:"assessmentId"`
+	ConnectionID string `json:"connectionId"`
+	Status       string `json:"status"`
+	Complete     bool   `json:"complete"`
+	Blocked      bool   `json:"blocked"`
+}
+
+// PutAssessment writes the record and its admission record.
 func (s *Store) PutAssessment(ctx context.Context, a *Assessment) error {
-	return s.put(ctx, assessmentKey(a.AccountID, a.AssessmentID), a)
+	if err := s.put(ctx, assessmentKey(a.AccountID, a.AssessmentID), a); err != nil {
+		return err
+	}
+	adm := Admission{AssessmentID: a.AssessmentID, ConnectionID: a.ConnectionID, Status: a.Status,
+		Complete: a.Map != nil && a.Summary != nil, Blocked: a.Summary != nil && a.Summary.Verdict == discover.VerdictBlocked}
+	return s.put(ctx, admissionKey(a.AccountID, a.AssessmentID), adm)
+}
+
+// GetAdmission reads the admission record of an assessment. An assessment
+// stored before admission records existed has none, and ErrNotFound says so.
+func (s *Store) GetAdmission(ctx context.Context, accountID, id string) (*Admission, error) {
+	var adm Admission
+	if err := s.get(ctx, admissionKey(accountID, id), &adm); err != nil {
+		return nil, err
+	}
+	return &adm, nil
 }
 
 // GetAssessment reads one record.

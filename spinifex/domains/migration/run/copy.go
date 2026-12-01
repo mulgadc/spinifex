@@ -356,6 +356,9 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 	if err != nil {
 		return fmt.Errorf("open Spinifex volume %s: %w", v.TargetVolumeID, err)
 	}
+	if g, ok := conn.(interface{ SetGate(func() error) }); ok {
+		g.SetGate(t.guard)
+	}
 	start := time.Now()
 	var pmu sync.Mutex
 	last := time.Time{}
@@ -450,10 +453,10 @@ func (t *task) ensureImage(i int, v VolumeCopy) error {
 	if err := ec2.NewSnapshotCompletedWaiter(t.dst.EC2, fastPoll).Wait(t.ctx, &ec2.DescribeSnapshotsInput{SnapshotIds: []string{snapID}}, snapshotWait); err != nil {
 		return fmt.Errorf("wait for Spinifex snapshot %s: %w", snapID, err)
 	}
-	name := sanitizeName(v.InstanceName) + "-root-" + t.id
+	name := imageName(v, t.id)
 	imageID := v.ImageID
 	if imageID == "" {
-		found, err := t.findImage(name)
+		found, err := t.findImage(name, snapID)
 		if err != nil {
 			return err
 		}
@@ -484,16 +487,38 @@ func (t *task) ensureImage(i int, v VolumeCopy) error {
 	return t.setVolDurable(i, func(v *VolumeCopy) { v.ImageID, v.ImageName, v.Step = imageID, name, StepImaged })
 }
 
-// findImage returns the ID of the image of this migration with name, if any.
-func (t *task) findImage(name string) (string, error) {
+// imageName names the image of a root volume from the source instance, so two
+// instances with one display name get two names. It stays under the 128
+// characters that RegisterImage allows.
+func imageName(v VolumeCopy, migrationID string) string {
+	who := v.InstanceID
+	if who == "" {
+		who = v.Address
+	}
+	name := sanitizeName(who) + "-root-" + migrationID
+	if len(name) > 128 {
+		name = name[len(name)-128:]
+	}
+	return name
+}
+
+// findImage returns the ID of the image of this account with name whose root
+// disk is snapshot snapID, if any.
+func (t *task) findImage(name, snapID string) (string, error) {
 	out, err := t.dst.EC2.DescribeImages(t.ctx, &ec2.DescribeImagesInput{
+		Owners:  []string{"self"},
 		Filters: []ec2types.Filter{{Name: aws.String("name"), Values: []string{name}}}})
 	if err != nil {
 		return "", fmt.Errorf("look for AMI %s: %w", name, err)
 	}
 	for _, im := range out.Images {
-		if aws.ToString(im.Name) == name {
-			return aws.ToString(im.ImageId), nil
+		if aws.ToString(im.Name) != name {
+			continue
+		}
+		for _, bd := range im.BlockDeviceMappings {
+			if bd.Ebs != nil && aws.ToString(bd.DeviceName) == aws.ToString(im.RootDeviceName) && aws.ToString(bd.Ebs.SnapshotId) == snapID {
+				return aws.ToString(im.ImageId), nil
+			}
 		}
 	}
 	return "", nil

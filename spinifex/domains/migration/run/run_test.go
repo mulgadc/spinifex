@@ -118,6 +118,18 @@ func TestExecRunnerStreamsLinesAndReportsFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), "err baz")
 }
 
+func TestExecRunnerFailsOnOutputItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tofu")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nhead -c 5000000 /dev/zero | tr '\\0' x\necho\n"), 0o700))
+	r := &ExecRunner{Path: bin}
+
+	err := r.Run(t.Context(), dir, nil, func(string) {}, "plan")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read output")
+}
+
 func TestStateFileAttrs(t *testing.T) {
 	raw := `{"resources":[{"type":"aws_instance","name":"web","instances":[{"attributes":{"id":"i-1"}},{"attributes":{"id":"i-2"}}]},{"type":"aws_vpc","name":"v","instances":[{"attributes":{"id":"vpc-1"}}]}]}`
 	var st stateFile

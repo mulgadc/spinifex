@@ -271,6 +271,7 @@ func (s *Service) runAssessment(a *Assessment, rec connect.Record, sel discover.
 	a.Status, a.Stage, a.StatusMessage = StatusSucceeded, StageComplete, "Assessment complete"
 	if err := s.Store.PutAssessment(ctx, a); err != nil {
 		slog.ErrorContext(ctx, "store migration assessment", "assessmentId", a.AssessmentID, "err", err)
+		fail(fmt.Errorf("store the assessment: %w", err))
 	}
 }
 

@@ -224,6 +224,22 @@ func (g *gen) tags(r *discover.Resource) map[string]string {
 	return t
 }
 
+// CopyZones lists the destination zones of the volumes that a migration of m
+// copies, without rendering the project.
+func CopyZones(m *discover.Map, azmap map[string]string) []string {
+	g := &gen{opt: Options{AZMap: azmap}}
+	byID := m.ByID()
+	seen := map[string]struct{}{}
+	for _, r := range m.OfKind(discover.KindInstance) {
+		for _, b := range r.Instance.BlockDevices {
+			if v, ok := byID[b.VolumeID]; ok && v.Volume != nil {
+				seen[g.az(v.AvailabilityZone)] = struct{}{}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
 func (g *gen) az(src string) string {
 	if dst, ok := g.opt.AZMap[src]; ok {
 		return dst

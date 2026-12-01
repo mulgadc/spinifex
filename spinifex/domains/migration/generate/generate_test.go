@@ -103,3 +103,21 @@ func TestCopyResultsFile(t *testing.T) {
 	assert.Contains(t, out, `"aws_instance.a": "ami-1"`)
 	assert.Contains(t, out, `"volumes": {}`)
 }
+
+func TestCopyZonesMatchTheZonesOfTheCopyPlan(t *testing.T) {
+	m, p := shop(t)
+	want := map[string]struct{}{}
+	for _, c := range p.CopyPlan {
+		if c.SourceVolumeID != "" {
+			want[c.AZ] = struct{}{}
+		}
+	}
+	require.NotEmpty(t, want)
+
+	got := generate.CopyZones(m, opts().AZMap)
+
+	assert.Len(t, got, len(want))
+	for _, z := range got {
+		assert.Contains(t, want, z)
+	}
+}

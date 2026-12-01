@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -32,10 +33,13 @@ type recordingTofu struct {
 	fail error
 }
 
-func (r *recordingTofu) Run(_ context.Context, _ string, _ []string, _ func(string), args ...string) error {
+func (r *recordingTofu) Run(_ context.Context, _ string, _ []string, handle func(string), args ...string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.runs = append(r.runs, args[0])
+	if args[0] == "plan" && r.fail == nil {
+		handle(`{"type":"change_summary","changes":{"add":1,"remove":0,"operation":"plan"}}`)
+	}
 	return r.fail
 }
 
@@ -139,7 +143,7 @@ func TestApplyWatcherAppliesACopiedRecordWhenItHoldsTheSession(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, tofu := newService(t, h, "gw-1")
-	svc.hold(testAccount, testMigID, localCredentials{})
+	svc.hold(testAccount, testMigID, "", localCredentials{})
 	copiedRecord(h)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -247,7 +251,7 @@ func TestApplyFailureShowsTheError(t *testing.T) {
 	completeAssessment(t, h)
 	svc, tofu := newService(t, h, "gw-1")
 	tofu.fail = errors.New("tofu exploded")
-	svc.hold(testAccount, testMigID, localCredentials{})
+	svc.hold(testAccount, testMigID, "", localCredentials{})
 	copiedRecord(h)
 
 	svc.scanApplies(t.Context(), false)
@@ -281,12 +285,44 @@ func TestRepeatedStartKeepsTheApplySessionOfTheFirstCaller(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, id, again)
 
-	lc, ok := svc.take(testAccount, id)
-	require.True(t, ok)
-	assert.Equal(t, "first", lc.cred.AccessKeyID)
 	m, err := h.store.GetMigration(t.Context(), testAccount, id)
 	require.NoError(t, err)
+	lc, ok := svc.take(testAccount, id, m.ApplyToken)
+	require.True(t, ok)
+	assert.Equal(t, "first", lc.cred.AccessKeyID)
 	assert.Equal(t, "first", m.Principal.UserName)
+}
+
+func TestOverlappingStartsBindTheSessionOfTheRecordWinner(t *testing.T) {
+	for range 20 {
+		h := newHarness(t)
+		completeAssessment(t, h)
+		svc, _ := newService(t, h, "gw-1")
+		svc.Local = keyedSessions{}
+		var wg sync.WaitGroup
+		ids := make([]string, 4)
+		for i := range ids {
+			p := principal
+			p.UserName = "user" + string(rune('a'+i))
+			wg.Go(func() {
+				id, err := svc.StartMigration(t.Context(), p, "asmt-1", "tok")
+				require.NoError(t, err)
+				ids[i] = id
+			})
+		}
+		wg.Wait()
+		for _, id := range ids {
+			require.Equal(t, ids[0], id)
+		}
+		m, err := h.store.GetMigration(t.Context(), testAccount, ids[0])
+		require.NoError(t, err)
+		lc, ok := svc.take(testAccount, ids[0], m.ApplyToken)
+		require.True(t, ok, "the winner's session is held")
+		assert.Equal(t, m.Principal.UserName, lc.cred.AccessKeyID, "the apply runs as the caller of the stored record")
+		svc.mu.Lock()
+		assert.Empty(t, svc.held, "a losing request leaves no session behind")
+		svc.mu.Unlock()
+	}
 }
 
 func TestRetryRefusesAFailedRecordWhoseCopyNeverFinished(t *testing.T) {
@@ -316,4 +352,129 @@ func TestADR0003S8_RetryGeneratesTheProjectAfterItReturns(t *testing.T) {
 	m := waitFor(t, h, "the retry fails", func(m *Migration) bool { return m.Status == StatusFailed && m.Phase == PhasePlan })
 	assert.Contains(t, m.StatusMessage, "not complete")
 	assert.Equal(t, 0, tofu.count())
+}
+
+// scriptedTofu answers each OpenTofu command with the lines of its script.
+type scriptedTofu struct {
+	mu     sync.Mutex
+	runs   []string
+	script map[string][]string
+}
+
+func (r *scriptedTofu) Run(_ context.Context, _ string, _ []string, handle func(string), args ...string) error {
+	r.mu.Lock()
+	r.runs = append(r.runs, args[0])
+	lines := r.script[args[0]]
+	r.mu.Unlock()
+	for _, l := range lines {
+		handle(l)
+	}
+	return nil
+}
+
+func (r *scriptedTofu) ran(cmd string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.runs, cmd)
+}
+
+func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T) {
+	for name, lines := range map[string][]string{
+		"replace": {
+			`{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web"},"action":"replace"}}`,
+			`{"type":"change_summary","changes":{"add":1,"remove":1,"operation":"plan"}}`,
+		},
+		"delete": {
+			`{"type":"planned_change","change":{"resource":{"addr":"aws_ebs_volume.root"},"action":"delete"}}`,
+			`{"type":"change_summary","changes":{"add":0,"remove":1,"operation":"plan"}}`,
+		},
+		"summary only": {`{"type":"change_summary","changes":{"add":0,"remove":1,"operation":"plan"}}`},
+		"no summary":   {`{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web"},"action":"create"}}`},
+		"summary without a removal count": {`{"type":"change_summary","changes":{"add":1,"operation":"plan"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			completeAssessment(t, h)
+			svc, _ := newService(t, h, "gw-1")
+			tofu := &scriptedTofu{script: map[string][]string{"plan": lines}}
+			svc.Tofu = tofu
+			copiedRecord(h, func(m *Migration) {
+				m.Status, m.Phase, m.ApplyStarted, m.ApplyNode = StatusFailed, PhaseApply, true, "gw-1"
+				m.Volumes = []VolumeCopy{{Status: StatusSucceeded, TargetVolumeID: "vol-1", CopyItem: generate.CopyItem{Address: "aws_ebs_volume.d"}}}
+				m.Applied = []AppliedResource{{Address: "aws_instance.web", Kind: "instance", Action: "create", State: "running"}}
+			})
+
+			before := h.record().clone()
+			require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+			m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status == StatusFailed && m.Phase == PhasePlan })
+
+			tofu.mu.Lock()
+			assert.Equal(t, []string{"init", "plan"}, tofu.runs, "a plan that deletes or replaces is never applied, and nothing is destroyed")
+			tofu.mu.Unlock()
+			assert.Equal(t, before.Volumes, m.Volumes, "the copied volumes stay as they were")
+			assert.Equal(t, before.CopyResults, m.CopyResults, "the copy results that the instance and its data depend on stay")
+			assert.Equal(t, before.Applied, m.Applied, "the resources of the partial apply stay")
+			assert.Regexp(t, "delete or replace|no summary", m.StatusMessage)
+		})
+	}
+}
+
+func TestADR0003S8_StartReturnsWhileTheExecutorGenerates(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	h.request()
+	entered, release := make(chan struct{}), make(chan struct{})
+	ex := h.executor("node-a")
+	ex.Generate = func(*Assessment, string, string) (*generate.Project, error) {
+		close(entered)
+		<-release
+		p := h.plan
+		return &p, nil
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Scan(context.Background()) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the executor did not start to generate")
+	}
+	svc, _ := newService(t, h, "gw-1")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	id, err := svc.StartMigration(ctx, principal, "asmt-1", "")
+	close(release)
+	<-done
+
+	require.NoError(t, err)
+	assert.NotEmpty(t, id)
+}
+
+func TestStartRefusesAnAssessmentWithoutAnAdmissionRecord(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	require.NoError(t, h.store.KV.Delete(t.Context(), admissionKey(testAccount, "asmt-1")))
+	svc, _ := newService(t, h, "gw-1")
+
+	_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "")
+
+	require.ErrorIs(t, err, ErrRefused)
+	assert.Contains(t, err.Error(), "run a new assessment")
+}
+
+func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-big", AccountID: testAccount, ConnectionID: "conn-1",
+		Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictBlocked}}))
+	raw, err := h.store.KV.Get(t.Context(), admissionKey(testAccount, "asmt-big"))
+	require.NoError(t, err)
+	assert.Less(t, len(raw.Value()), 256, "the admission record has a fixed size")
+	// The full record is gone: admission still answers from its own record.
+	require.NoError(t, h.store.KV.Delete(t.Context(), assessmentKey(testAccount, "asmt-big")))
+	svc, _ := newService(t, h, "gw-1")
+
+	_, err = svc.StartMigration(t.Context(), principal, "asmt-big", "")
+	require.ErrorIs(t, err, ErrRefused)
+	assert.Contains(t, err.Error(), "cannot create")
 }

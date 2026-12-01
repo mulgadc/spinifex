@@ -346,10 +346,18 @@ type fakeLocal struct {
 	mu         sync.Mutex
 	dryRunErr  error
 	snapCount  int
-	images     map[string]string // name to id
+	images     map[string]fakeImage
 	registered int
 	bucketErr  error
 	objects    map[string]map[string][]byte
+}
+
+// fakeImage is an AMI of the fake gateway.
+type fakeImage struct {
+	id       string
+	snapshot string
+	owner    string
+	device   string
 }
 
 func (f *fakeLocal) CreateSnapshot(context.Context, *ec2.CreateSnapshotInput, ...func(*ec2.Options)) (*ec2.CreateSnapshotOutput, error) {
@@ -376,7 +384,13 @@ func (f *fakeLocal) RegisterImage(_ context.Context, in *ec2.RegisterImageInput,
 	defer f.mu.Unlock()
 	f.registered++
 	id := fmt.Sprintf("ami-t%d", f.registered)
-	f.images[aws.ToString(in.Name)] = id
+	snap, dev := "", ""
+	for _, bd := range in.BlockDeviceMappings {
+		if bd.Ebs != nil {
+			snap, dev = aws.ToString(bd.Ebs.SnapshotId), aws.ToString(bd.DeviceName)
+		}
+	}
+	f.images[aws.ToString(in.Name)] = fakeImage{id: id, snapshot: snap, owner: "self", device: dev}
 	return &ec2.RegisterImageOutput{ImageId: aws.String(id)}, nil
 }
 
@@ -384,9 +398,17 @@ func (f *fakeLocal) DescribeImages(_ context.Context, in *ec2.DescribeImagesInpu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := &ec2.DescribeImagesOutput{}
-	for name, id := range f.images {
+	for name, im := range f.images {
+		if len(in.Owners) > 0 && !slices.Contains(in.Owners, im.owner) {
+			continue
+		}
 		if len(in.Filters) == 1 && slices.Contains(in.Filters[0].Values, name) {
-			out.Images = append(out.Images, ec2types.Image{Name: aws.String(name), ImageId: aws.String(id)})
+			dev := im.device
+			if dev == "" {
+				dev = "/dev/sda1"
+			}
+			out.Images = append(out.Images, ec2types.Image{Name: aws.String(name), ImageId: aws.String(im.id), RootDeviceName: aws.String("/dev/sda1"),
+				BlockDeviceMappings: []ec2types.BlockDeviceMapping{{DeviceName: aws.String(dev), Ebs: &ec2types.EbsBlockDevice{SnapshotId: aws.String(im.snapshot)}}}})
 		}
 	}
 	return out, nil
@@ -470,6 +492,8 @@ type harness struct {
 	plan  generate.Project
 	// generated counts the calls of the project generator.
 	generated atomic.Int64
+	// placed counts the calls of the placement check.
+	placed atomic.Int64
 }
 
 func newHarness(t *testing.T) *harness {
@@ -481,7 +505,7 @@ func newHarness(t *testing.T) *harness {
 		vols: &fakeVolumes{vols: map[string]*fakeVol{}},
 		exp:  &fakeExports{failNode: map[string]error{}, targets: map[string]*memTarget{}},
 		aws:  &fakeAWS{snaps: map[string]bool{}, blocks: map[int32][]byte{}, buckets: map[string]map[string][]byte{}},
-		loc:  &fakeLocal{dryRunErr: &smithy.GenericAPIError{Code: "DryRunOperation"}, images: map[string]string{}, objects: map[string]map[string][]byte{}}}
+		loc:  &fakeLocal{dryRunErr: &smithy.GenericAPIError{Code: "DryRunOperation"}, images: map[string]fakeImage{}, objects: map[string]map[string][]byte{}}}
 	for i := range 4 {
 		h.aws.blocks[int32(i*2)] = bytes.Repeat([]byte{byte(i + 1)}, testBlock)
 	}
@@ -506,6 +530,16 @@ func (h *harness) executor(node string) *Executor {
 			h.generated.Add(1)
 			p := h.plan
 			return &p, nil
+		},
+		Placement: func(*Assessment) []string {
+			h.placed.Add(1)
+			var zones []string
+			for _, it := range h.plan.CopyPlan {
+				if it.AZ != "" && !slices.Contains(zones, it.AZ) {
+					zones = append(zones, it.AZ)
+				}
+			}
+			return zones
 		},
 		NodeID: node, Region: "ap-southeast-2", Zone: testZone, Now: h.clock.Now, FlushEvery: 20 * time.Millisecond}
 }

@@ -71,6 +71,7 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var tail []string
+	var scanErr error
 	read := func(rd io.Reader, keep bool) {
 		defer wg.Done()
 		sc := bufio.NewScanner(rd)
@@ -86,6 +87,13 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 			}
 			mu.Unlock()
 		}
+		if err := sc.Err(); err != nil {
+			// Drain the pipe, so the child does not block on a full pipe.
+			_, _ = io.Copy(io.Discard, rd)
+			mu.Lock()
+			scanErr = errors.Join(scanErr, err)
+			mu.Unlock()
+		}
 	}
 	wg.Add(2)
 	go read(stdout, false)
@@ -93,6 +101,9 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 	wg.Wait()
 	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("tofu %s: %w: %s", args[0], err, strings.Join(tail, " "))
+	}
+	if scanErr != nil {
+		return fmt.Errorf("tofu %s: read output: %w", args[0], scanErr)
 	}
 	return nil
 }
@@ -117,7 +128,7 @@ type event struct {
 		Add       int    `json:"add"`
 		Change    int    `json:"change"`
 		Import    int    `json:"import"`
-		Remove    int    `json:"remove"`
+		Remove    *int   `json:"remove"`
 		Operation string `json:"operation"`
 	} `json:"changes"`
 	Diagnostic *struct {

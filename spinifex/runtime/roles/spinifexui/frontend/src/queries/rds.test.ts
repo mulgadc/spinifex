@@ -221,3 +221,57 @@ describe("rds poll cadence", () => {
     ).toBe(5000)
   })
 })
+
+// The backend answers 100 records when MaxRecords is unset, so a list that
+// stops at the first reply hides everything past it.
+describe("rds list queries read every page", () => {
+  const lists = [
+    {
+      name: "dbInstances",
+      field: "DBInstances",
+      options: rdsDBInstancesQueryOptions,
+    },
+    {
+      name: "subnetGroups",
+      field: "DBSubnetGroups",
+      options: rdsSubnetGroupsQueryOptions,
+    },
+    {
+      name: "parameterGroups",
+      field: "DBParameterGroups",
+      options: rdsParameterGroupsQueryOptions,
+    },
+    {
+      name: "parameters",
+      field: "Parameters",
+      options: rdsParametersQueryOptions("orders-pg"),
+    },
+    {
+      name: "dbSnapshots",
+      field: "DBSnapshots",
+      options: rdsDBSnapshotsQueryOptions,
+    },
+    {
+      name: "instance dbSnapshots",
+      field: "DBSnapshots",
+      options: rdsInstanceDBSnapshotsQueryOptions("orders-db"),
+    },
+  ] as const
+
+  it.each(lists)(
+    "$name follows Marker to the last page",
+    async ({ field, options }) => {
+      mockSend.mockResolvedValueOnce({ [field]: [{ id: 1 }], Marker: "m1" })
+      mockSend.mockResolvedValueOnce({ [field]: [{ id: 2 }] })
+
+      const result = await callQueryFn(options)
+
+      expect(mockSend).toHaveBeenCalledTimes(2)
+      expect(mockSend.mock.calls[1]?.[0].input.Marker).toBe("m1")
+      expect((result as Record<string, unknown>)[field]).toStrictEqual([
+        { id: 1 },
+        { id: 2 },
+      ])
+    },
+  )
+})

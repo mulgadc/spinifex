@@ -47,7 +47,7 @@ external_mode = "pool"    # "pool", "nat", or "" (disabled)
 
 ## IP Pools: network.external_pools
 
-Each pool defines where external IPs come from. You can have one pool (homelab) or many (multi-region datacenter).
+Each pool defines where external IPs come from. Most clusters have one pool.
 
 ```toml
 [[network.external_pools]]
@@ -113,7 +113,9 @@ When an instance needs a public IP:
 1. **AZ-scoped pool first**: Pool with matching `region` + `az`
 2. **Region-scoped fallback**: Pool with matching `region`, no `az` (overflow)
 3. **Unscoped fallback**: Pool with no `region`/`az` (global, homelab configs)
-4. **Exhausted**: All pools full → `InsufficientAddressCapacity` error
+4. **No match**: No pool matches → `InsufficientAddressCapacity` error
+
+Spinifex selects one pool. When that pool is full, the allocation fails with `InsufficientAddressCapacity`; Spinifex does not try the next pool.
 
 `AllocateAddress` accepts optional pool name to target a specific block (maps to AWS `PublicIpv4Pool`).
 
@@ -285,42 +287,11 @@ prefix_len = 24
 external_interface = "br-wan"
 ```
 
-## Multi-Region (Multiple Pools)
+## Multiple Regions (Not Supported)
 
-```toml
-[network]
-external_mode = "pool"
-
-# US East — AZ-scoped
-[[network.external_pools]]
-name        = "us-east-1a"
-range_start = "203.0.113.2"
-range_end   = "203.0.113.254"
-gateway     = "203.0.113.1"
-prefix_len  = 24
-region      = "us-east-1"
-az          = "us-east-1a"
-
-# US East — overflow (any AZ in region)
-[[network.external_pools]]
-name        = "us-east-overflow"
-range_start = "192.0.2.2"
-range_end   = "192.0.3.254"
-gateway     = "192.0.2.1"
-prefix_len  = 23
-region      = "us-east-1"
-
-# EU West
-[[network.external_pools]]
-name        = "eu-west"
-range_start = "213.189.1.2"
-range_end   = "213.189.2.254"
-gateway     = "213.189.1.1"
-prefix_len  = 23
-region      = "eu-west-1"
-```
-
-Spinifex allocates from the correct pool based on where the instance launches. An instance in `us-east-1a` gets an IP from `us-east-1a` first; if exhausted, falls back to `us-east-overflow`.
+A Spinifex cluster has one region and one Availability Zone.
+Do not configure pools for more than one region: a cluster cannot launch instances in a second region, so those pools are never used.
+The `region` and `az` fields of a pool can only name the region and AZ of the cluster.
 
 ## Troubleshooting
 

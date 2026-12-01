@@ -43,6 +43,7 @@ The mode depends on what the uplink of the node accepts.
 Some upstream devices accept the frames of a new MAC address but do not forward the replies.
 In `pool` mode, the instance then has a public IP, the host sends each reply correctly, and the replies do not arrive.
 If you see this, use `nat` with a public pool.
+To confirm the cause, see [Public IP replies leave the host but do not arrive](/docs/vpc-troubleshooting#public-ip-replies-leave-the-host-but-do-not-arrive).
 
 ## `pool` — Full Public Networking (Recommended)
 
@@ -251,5 +252,6 @@ If you start with `nat` and later need public subnets: on a bridgeable uplink sw
 
 ## Troubleshooting
 
+- [Public IP replies leave the host but do not arrive](/docs/vpc-troubleshooting#public-ip-replies-leave-the-host-but-do-not-arrive): the upstream drops frames from the ENI MAC addresses. Use `nat` with a public pool.
 - [Instance has no public IP](/docs/vpc-troubleshooting#instance-has-no-public-ip): check the subnet, the IGW and the pool.
 - [Public IP not reachable from WAN](/docs/vpc-troubleshooting#public-ip-not-reachable-from-wan): check each layer in sequence.

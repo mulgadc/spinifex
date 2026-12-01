@@ -287,4 +287,5 @@ The most frequent ones:
 - [Instance has no public IP](/docs/vpc-troubleshooting#instance-has-no-public-ip)
 - [Instance has a public IP but no internet](/docs/vpc-troubleshooting#instance-has-public-ip-but-no-internet)
 - [Public IP not reachable from the WAN](/docs/vpc-troubleshooting#public-ip-not-reachable-from-wan)
+- [Public IP replies leave the host but do not arrive](/docs/vpc-troubleshooting#public-ip-replies-leave-the-host-but-do-not-arrive)
 - [Security group rules not taking effect](/docs/vpc-troubleshooting#security-group-rules-not-taking-effect)

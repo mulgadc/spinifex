@@ -1,7 +1,7 @@
 ---
 title: "VPC Network Troubleshooting"
 seoTitle: "VPC and OVN Network Troubleshooting Guide — Spinifex Docs"
-description: "Symptoms, causes and fixes for Spinifex VPC networking: missing public IPs, unreachable public IPs, OVN database faults, unbridged WAN NICs and stale ARP."
+description: "Symptoms, causes and fixes for Spinifex VPC networking: missing public IPs, unreachable instances, upstream MAC filtering, OVN database faults and stale ARP."
 category: "Compute"
 tags:
   - vpc
@@ -196,6 +196,7 @@ sudo tcpdump -i br-ext -n -e "host {public_ip}"
 ```
 
 If traffic arrives on the physical NIC but not br-wan, the NIC is not enslaved to the bridge. If it reaches br-wan but not br-ext, the veth pair between them is missing or down — re-run `setup-ovn.sh`.
+If replies leave the physical NIC but the remote host does not receive them, see [Public IP Replies Leave the Host but Do Not Arrive](#public-ip-replies-leave-the-host-but-do-not-arrive).
 
 ### 6. Use ovn-trace for pipeline debugging
 
@@ -209,6 +210,40 @@ sudo ovn-trace --ct=new ext-vpc-{vpcId} \
 ```
 
 The output shows every table the packet passes through and what action is taken. Look for `drop` actions or unexpected paths.
+
+### Public IP Replies Leave the Host but Do Not Arrive
+
+**Symptom:** In `pool` mode, an instance has a public IP or an Elastic IP, and its security group allows the traffic.
+A ping or SSH connection from another host on the LAN gets no reply.
+A capture on the host shows each reply leave the physical NIC:
+
+```bash
+sudo tcpdump -e -n -i {nic} "host {public_ip} and icmp"
+# The echo reply leaves {nic}. Its source MAC is the ENI MAC of the instance,
+# not the MAC of {nic}.
+```
+
+**Cause:** In `pool` mode, each public IP sends frames on the wire with the ENI MAC of its instance.
+The device upstream of the host drops frames from a MAC address that it did not assign or learn.
+Some home routers and access points do this, a switch port with port security or a MAC limit does this, and a cloud VNIC always does this.
+The host sends the reply correctly, so no log on the host shows the drop.
+
+To confirm the cause, run the same capture on the remote host.
+If the reply does not arrive there, the upstream device drops it.
+
+**Fix:** Use `nat` mode with a public pool.
+In this mode, the host answers for each public IP with its own MAC address, so the upstream device sees only the MAC of the host.
+The setup is in [Public IPs in NAT mode](/docs/external-connectivity-modes#public-ips-in-nat-mode-public-pool):
+
+```bash
+sudo /usr/local/share/spinifex/setup-ovn.sh --management --nat-uplink
+sudo spx admin init --external-mode=nat --external-source=dhcp \
+  --external-bind-bridge br-wan
+```
+
+Use `--external-pool` and `--external-gateway` instead of `--external-source=dhcp` for a static range.
+On a node that is already initialised, `spx admin init` needs `--force`, which overwrites `/etc/spinifex/spinifex.toml`.
+Make a copy of the file before you run it.
 
 ### OVN SB Commit Failure Loop
 

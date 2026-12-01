@@ -28,7 +28,7 @@ These steps build Spinifex from source and run it as a single-node cluster, foll
 
 - **Ubuntu 26.04** or **Debian 13**, on x86_64 or aarch64
 - A host with hardware virtualisation (KVM) and `sudo` access
-- The host's WAN interface enslaved to a Linux bridge named `br-wan`, with the host IP, default route and DHCP on the bridge rather than the bare NIC (see [VPC Networking → Bridge Setup](https://docs.mulgadc.com/docs/vpc-networking#bridge-setup-physical-network-wiring))
+- The host's WAN interface enslaved to a Linux bridge named `br-wan`, with the host IP, default route and DHCP on the bridge rather than the bare NIC (see [Host Network Setup → Bridge Setup](https://docs.mulgadc.com/docs/host-network-setup#bridge-setup-physical-network-wiring))
 
 Check the bridge before continuing:
 

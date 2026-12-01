@@ -100,7 +100,7 @@ prefix_len  = 24
 dns_servers = ["1.1.1.1", "8.8.8.8"]
 ```
 
-See the [VPC Networking](/docs/vpc-networking) guide for full configuration options. Then start the platform and confirm the node is ready:
+See the [Network Configuration Reference](/docs/network-configuration-reference) for full configuration options. Then start the platform and confirm the node is ready:
 
 ```bash
 sudo systemctl start spinifex.target

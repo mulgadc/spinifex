@@ -156,7 +156,7 @@ east-west guest traffic goes on the wire unencrypted.
 
 ### Disabling it for trusted links
 
-Only for topologies where the underlay is physically trusted — a single rack, a private VLAN, no untrusted tenant on the fabric. The trade-off, the topologies it does and does not apply to, and the same procedure in more detail are in the VPC networking guide: [Overlay Encryption (IPsec)](/docs/vpc-networking#overlay-encryption-ipsec).
+Only for topologies where the underlay is physically trusted — a single rack, a private VLAN, no untrusted tenant on the fabric. The trade-off, the topologies it does and does not apply to, and the same procedure in more detail are in the VPC networking guide: [Overlay Encryption (IPsec)](/docs/overlay-encryption).
 
 In `/etc/spinifex/spinifex.toml` on **every** node:
 

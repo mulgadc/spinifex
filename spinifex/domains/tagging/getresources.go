@@ -165,7 +165,7 @@ func (a *Aggregator) parsePage(token *string, perPage *int64) (size, lister int,
 		return size, 0, "", nil
 	}
 	invalid := awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter, "PaginationToken is not valid")
-	key, err := paging.DecodeToken(*token)
+	key, err := paging.DecodeToken("GetResources", *token)
 	if err != nil {
 		return 0, 0, "", invalid
 	}
@@ -178,7 +178,7 @@ func (a *Aggregator) parsePage(token *string, perPage *int64) (size, lister int,
 }
 
 func encodePageToken(lister int, inner string) string {
-	return paging.EncodeToken(strconv.Itoa(lister) + ":" + inner)
+	return paging.EncodeToken("GetResources", strconv.Itoa(lister)+":"+inner)
 }
 
 // filterByTags keeps resources matching every TagFilter (AND semantics).

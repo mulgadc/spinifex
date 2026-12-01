@@ -178,8 +178,9 @@ func TestGetResources_RejectsInvalidPagingAsInvalidParameterException(t *testing
 		"page size above 100":     {ResourcesPerPage: aws.Int64(101)},
 		"max int64 page size":     {ResourcesPerPage: aws.Int64(math.MaxInt64)},
 		"token it did not issue":  {PaginationToken: aws.String("1")},
-		"lister past the last":    {PaginationToken: aws.String(paging.EncodeToken("2:"))},
-		"lister index not number": {PaginationToken: aws.String(paging.EncodeToken("x:"))},
+		"lister past the last":    {PaginationToken: aws.String(paging.EncodeToken("GetResources", "2:"))},
+		"lister index not number": {PaginationToken: aws.String(paging.EncodeToken("GetResources", "x:"))},
+		"token of another action": {PaginationToken: aws.String(paging.EncodeToken("DescribeTags", "1:"))},
 	}
 	for name, input := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -238,7 +239,7 @@ func TestGetResources_ResourceARNListRefusedCombinations(t *testing.T) {
 		"with ResourceTypeFilters": {ResourceARNList: arns, ResourceTypeFilters: aws.StringSlice([]string{"ec2"})},
 		"with ResourcesPerPage":    {ResourceARNList: arns, ResourcesPerPage: aws.Int64(10)},
 		"with TagsPerPage":         {ResourceARNList: arns, TagsPerPage: aws.Int64(100)},
-		"with PaginationToken":     {ResourceARNList: arns, PaginationToken: aws.String(paging.EncodeToken("arn:a"))},
+		"with PaginationToken":     {ResourceARNList: arns, PaginationToken: aws.String(paging.EncodeToken("GetResources", "arn:a"))},
 		"empty list":               {ResourceARNList: []*string{}},
 		"above 100 ARNs":           {ResourceARNList: tooMany},
 		"empty ARN":                {ResourceARNList: aws.StringSlice([]string{"arn:a", ""})},

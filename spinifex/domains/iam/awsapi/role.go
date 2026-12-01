@@ -47,7 +47,7 @@ func ListRoles(accountID string, input *iam.ListRolesInput, svc iamdomain.IAMSer
 	if err := validatePathPrefix(input.PathPrefix, identityPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListRoles", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +147,7 @@ func ListAttachedRolePolicies(accountID string, input *iam.ListAttachedRolePolic
 	if err := validatePathPrefix(input.PathPrefix, policyPathPrefix); err != nil {
 		return nil, err
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListAttachedRolePolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func ListRolePolicies(accountID string, input *iam.ListRolePoliciesInput, svc ia
 	if input.RoleName == nil || *input.RoleName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListRolePolicies", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +256,7 @@ func ListRoleTags(accountID string, input *iam.ListRoleTagsInput, svc iamdomain.
 	if input.RoleName == nil || *input.RoleName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListRoleTags", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}

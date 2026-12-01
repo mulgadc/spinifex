@@ -19,37 +19,34 @@ const (
 // so a key compares field by field exactly as the fields do.
 const pageKeySeparator = "\x00"
 
-// Page returns one page of items, sorted by key, and the Marker for the next page.
-// A resume starts at the first key not below the Marker's, so that item's deletion skips nothing.
-func Page[T any](items []T, key func(T) string, maxRecords *int64, marker *string) ([]T, *string, error) {
-	req, err := pageRequest(maxRecords, marker)
+// Page returns one page of the items operation scope lists, sorted by key, and the
+// Marker for the next page. A resume starts at the first key not below the Marker's,
+// so that item's deletion skips nothing. A Marker another operation issued is refused.
+func Page[T any](scope string, items []T, key func(T) string, maxRecords *int64, marker *string) ([]T, *string, error) {
+	req, err := pageRequest(scope, maxRecords, marker)
 	if err != nil {
 		return nil, nil, err
 	}
-	page, token := paging.Page(items, key, req)
-	if token == "" {
-		return page, nil, nil
-	}
-	return page, aws.String(token), nil
+	page, next := paging.EC2Page(items, key, req)
+	return page, next, nil
 }
 
-// pageRequest refuses a MaxRecords outside 20-100 and a Marker this service did not issue.
-func pageRequest(maxRecords *int64, marker *string) (paging.Request, error) {
-	req := paging.Request{Limit: defaultMaxRecords}
+// pageRequest refuses a MaxRecords outside 20-100 and a Marker operation scope did not issue.
+func pageRequest(scope string, maxRecords *int64, marker *string) (paging.Request, error) {
+	limit := defaultMaxRecords
 	if maxRecords != nil {
 		requested := *maxRecords
 		if requested < minMaxRecords || requested > defaultMaxRecords {
 			return paging.Request{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 				"Invalid value for MaxRecords: %d. Valid values are between %d and %d.", requested, minMaxRecords, defaultMaxRecords)
 		}
-		req.Limit = int(requested)
+		limit = int(requested)
 	}
-	from, err := paging.DecodeToken(aws.StringValue(marker))
+	req, err := paging.NewRequest(scope, limit, aws.StringValue(marker))
 	if err != nil {
 		return paging.Request{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Marker %q was not issued by this service", aws.StringValue(marker))
 	}
-	req.From = from
 	return req, nil
 }
 

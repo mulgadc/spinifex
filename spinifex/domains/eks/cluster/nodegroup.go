@@ -977,7 +977,7 @@ func (s *EKSServiceImpl) listNodegroups(ctx context.Context, acctKV jetstream.Ke
 	for _, rec := range recs {
 		names = append(names, rec.Name)
 	}
-	page, next, err := pageEKSList(names, func(n string) string { return n }, input.MaxResults, input.NextToken)
+	page, next, err := pageEKSList("ListNodegroups", names, func(n string) string { return n }, input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}

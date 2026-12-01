@@ -446,7 +446,7 @@ func ListKnowledgeBases(ctx context.Context, accountID string, kb *ochrevector.K
 	if input == nil {
 		input = new(bedrockagent.ListKnowledgeBasesInput)
 	}
-	req, err := parseBedrockAgentPage(input.MaxResults, input.NextToken)
+	req, err := parseBedrockAgentPage("ListKnowledgeBases", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -645,7 +645,7 @@ func ListDataSources(ctx context.Context, accountID string, kb *ochrevector.KBSt
 	if input == nil || aws.StringValue(input.KnowledgeBaseId) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
-	req, err := parseBedrockAgentPage(input.MaxResults, input.NextToken)
+	req, err := parseBedrockAgentPage("ListDataSources", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -884,7 +884,7 @@ func ListIngestionJobs(ctx context.Context, accountID string, kb *ochrevector.KB
 	if input == nil || aws.StringValue(input.KnowledgeBaseId) == "" || aws.StringValue(input.DataSourceId) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
-	req, err := parseBedrockAgentPage(input.MaxResults, input.NextToken)
+	req, err := parseBedrockAgentPage("ListIngestionJobs", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}

@@ -188,7 +188,7 @@ func TestTaggingPipeline_GetResources_GoldenPagination(t *testing.T) {
 	resp := doRequest(app, signTaggingRequest(t, taggingTargetPrefix+"GetResources", body))
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.JSONEq(t, `{"PaginationToken":"`+paging.EncodeToken("1:")+`","ResourceTagMappingList":[`+
+	assert.JSONEq(t, `{"PaginationToken":"`+paging.EncodeToken("GetResources", "1:")+`","ResourceTagMappingList":[`+
 		`{"ResourceARN":"arn:aws:elasticloadbalancing:`+gwfix.Region+`:`+authzAccountID+`:loadbalancer/app/web/1","Tags":[{"Key":"env","Value":"prod"},{"Key":"team","Value":"a"}]}]}`,
 		readBody(t, resp))
 }

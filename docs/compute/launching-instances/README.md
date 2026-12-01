@@ -245,7 +245,7 @@ aws ec2 authorize-security-group-ingress \
   --group-id $SG_ID --protocol tcp --port 22 --cidr 0.0.0.0/0
 ```
 
-See [VPC Networking — Security Groups](/docs/vpc-networking#security-groups) for scoping rules to a trusted CIDR.
+See [Security Groups and Egress](/docs/security-groups) for scoping rules to a trusted CIDR.
 
 Verify the SSH key was specified correctly when launching:
 

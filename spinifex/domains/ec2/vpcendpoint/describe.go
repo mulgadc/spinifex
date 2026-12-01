@@ -56,7 +56,7 @@ func parseFilters(filters []*ec2.Filter, valid map[string]bool) (map[string][]st
 // account keys, so its cost is the caller's result set.
 func (s *ServiceImpl) DescribeVpcEndpoints(ctx context.Context, input *ec2.DescribeVpcEndpointsInput, accountID string) (*ec2.DescribeVpcEndpointsOutput, error) {
 	ids := awsidentifiers.Distinct(input.VpcEndpointIds)
-	pageReq, err := describePaging.Parse(input.MaxResults, input.NextToken, len(ids))
+	pageReq, err := describePaging.Parse("DescribeVpcEndpoints", input.MaxResults, input.NextToken, len(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +192,7 @@ func ServiceID(region string) string {
 // MaxResults has no range in the AWS model; a value above 1000 returns 1000.
 func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec2.DescribeVpcEndpointServicesInput, _ string) (*ec2.DescribeVpcEndpointServicesOutput, error) {
 	// One service fits any page, so a valid token needs no resume.
-	if _, err := paging.DecodeToken(aws.StringValue(input.NextToken)); err != nil {
+	if _, err := paging.DecodeToken("DescribeVpcEndpointServices", aws.StringValue(input.NextToken)); err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", aws.StringValue(input.NextToken))
 	}

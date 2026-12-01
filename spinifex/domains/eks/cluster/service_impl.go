@@ -1286,7 +1286,7 @@ func (s *EKSServiceImpl) DescribeCluster(ctx context.Context, input *eks.Describ
 func (s *EKSServiceImpl) ListClusters(ctx context.Context, input *eks.ListClustersInput, accountID string) (*eks.ListClustersOutput, error) {
 	acctKV, err := s.openAccountBucket(ctx, accountID)
 	if errors.Is(err, ErrClusterNotFound) {
-		if _, _, err := pageEKSList([]string(nil), func(n string) string { return n }, input.MaxResults, input.NextToken); err != nil {
+		if _, _, err := pageEKSList("eks:ListClusters", []string(nil), func(n string) string { return n }, input.MaxResults, input.NextToken); err != nil {
 			return nil, err
 		}
 		return &eks.ListClustersOutput{Clusters: []*string{}}, nil
@@ -1298,7 +1298,7 @@ func (s *EKSServiceImpl) ListClusters(ctx context.Context, input *eks.ListCluste
 	if err != nil {
 		return nil, eksReadUnavailableOr(err, "list cluster names")
 	}
-	page, next, err := pageEKSList(names, func(n string) string { return n }, input.MaxResults, input.NextToken)
+	page, next, err := pageEKSList("eks:ListClusters", names, func(n string) string { return n }, input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -1861,7 +1861,7 @@ func (s *EKSServiceImpl) ListAccessEntries(ctx context.Context, input *eks.ListA
 	for _, rec := range recs {
 		arns = append(arns, rec.PrincipalARN)
 	}
-	page, next, err := pageEKSList(arns, func(a string) string { return a }, input.MaxResults, input.NextToken)
+	page, next, err := pageEKSList("ListAccessEntries", arns, func(a string) string { return a }, input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -1985,7 +1985,7 @@ func (s *EKSServiceImpl) ListAssociatedAccessPolicies(ctx context.Context, input
 	for _, p := range rec.AssociatedPolicies {
 		policies = append(policies, associatedPolicyToAWS(p))
 	}
-	page, next, err := pageEKSList(policies, func(p *eks.AssociatedAccessPolicy) string { return aws.StringValue(p.PolicyArn) },
+	page, next, err := pageEKSList("ListAssociatedAccessPolicies", policies, func(p *eks.AssociatedAccessPolicy) string { return aws.StringValue(p.PolicyArn) },
 		input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
@@ -2002,7 +2002,7 @@ func (s *EKSServiceImpl) ListAccessPolicies(ctx context.Context, input *eks.List
 	if input == nil {
 		input = &eks.ListAccessPoliciesInput{}
 	}
-	arns, next, err := pageEKSList(slices.Collect(maps.Keys(access.SupportedPolicies)), func(a string) string { return a },
+	arns, next, err := pageEKSList("ListAccessPolicies", slices.Collect(maps.Keys(access.SupportedPolicies)), func(a string) string { return a },
 		input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err

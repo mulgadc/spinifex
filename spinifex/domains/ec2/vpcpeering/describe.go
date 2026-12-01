@@ -37,7 +37,7 @@ var describeValidFilters = map[string]bool{
 // account index in both buckets, so its cost is the caller's result set.
 func (s *ServiceImpl) DescribeVpcPeeringConnections(ctx context.Context, input *ec2.DescribeVpcPeeringConnectionsInput, accountID string) (*ec2.DescribeVpcPeeringConnectionsOutput, error) {
 	ids := awsidentifiers.Distinct(input.VpcPeeringConnectionIds)
-	pageReq, err := describePaging.Parse(input.MaxResults, input.NextToken, len(ids))
+	pageReq, err := describePaging.Parse("DescribeVpcPeeringConnections", input.MaxResults, input.NextToken, len(ids))
 	if err != nil {
 		return nil, err
 	}

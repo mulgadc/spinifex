@@ -83,7 +83,7 @@ var describePaging = paging.EC2{
 
 // DescribePrefixLists lists the S3 list with its CIDRs.
 func (s *ServiceImpl) DescribePrefixLists(ctx context.Context, input *ec2.DescribePrefixListsInput, _ string) (*ec2.DescribePrefixListsOutput, error) {
-	if _, err := describePaging.Parse(input.MaxResults, input.NextToken, len(input.PrefixListIds)); err != nil {
+	if _, err := describePaging.Parse("DescribePrefixLists", input.MaxResults, input.NextToken, len(input.PrefixListIds)); err != nil {
 		return nil, err
 	}
 	filters, err := awsfilters.ParseFilters(input.Filters, map[string]bool{"prefix-list-id": true, "prefix-list-name": true})
@@ -106,23 +106,23 @@ func (s *ServiceImpl) DescribePrefixLists(ctx context.Context, input *ec2.Descri
 }
 
 // smallPage validates the 1 to 100 MaxResults of the managed-list reads.
-func smallPage(maxResults *int64, nextToken *string) (paging.Request, error) {
+func smallPage(scope string, maxResults *int64, nextToken *string) (paging.Request, error) {
 	if maxResults != nil && (*maxResults < 1 || *maxResults > 100) {
 		return paging.Request{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Value ( %d ) for parameter maxResults is invalid. Expecting a value between 1 and 100.", *maxResults)
 	}
-	from, err := paging.DecodeToken(aws.StringValue(nextToken))
+	req, err := paging.NewRequest(scope, int(aws.Int64Value(maxResults)), aws.StringValue(nextToken))
 	if err != nil {
 		return paging.Request{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", aws.StringValue(nextToken))
 	}
-	return paging.Request{Limit: int(aws.Int64Value(maxResults)), From: from}, nil
+	return req, nil
 }
 
 // DescribeManagedPrefixLists lists the S3 list as AWS renders an AWS-managed
 // list: owned by AWS, with no version and no entry limit.
 func (s *ServiceImpl) DescribeManagedPrefixLists(_ context.Context, input *ec2.DescribeManagedPrefixListsInput, _ string) (*ec2.DescribeManagedPrefixListsOutput, error) {
-	if _, err := smallPage(input.MaxResults, input.NextToken); err != nil {
+	if _, err := smallPage("DescribeManagedPrefixLists", input.MaxResults, input.NextToken); err != nil {
 		return nil, err
 	}
 	filters, err := awsfilters.ParseFilters(input.Filters, map[string]bool{"prefix-list-id": true, "prefix-list-name": true, "owner-id": true})
@@ -161,7 +161,7 @@ func (s *ServiceImpl) GetManagedPrefixListEntries(ctx context.Context, input *ec
 	if input.TargetVersion != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorUnsupportedOperation, "Version is not supported for an AWS-managed prefix list.")
 	}
-	req, err := smallPage(input.MaxResults, input.NextToken)
+	req, err := smallPage("GetManagedPrefixListEntries", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}

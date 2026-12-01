@@ -2,6 +2,7 @@ package awsapi_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -233,8 +234,12 @@ func TestEventSourceMapping_ListRefusesBadMarkerAndMaxItems(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, page.NextMarker)
 
+	// A ListFunctions marker of the same account and Region, without filters.
+	functionsMarker := base64.RawURLEncoding.EncodeToString([]byte(
+		`{"v":1,"o":"ListFunctions","a":"` + gwtest.AccountID + `","r":"` + gwtest.Region + `","s":1}`))
 	for _, q := range []string{
 		"Marker=not-a-marker",
+		"Marker=" + functionsMarker,
 		"FunctionName=other&Marker=" + url.QueryEscape(page.NextMarker),
 		"Marker=" + url.QueryEscape(page.NextMarker),
 		"MaxItems=0",

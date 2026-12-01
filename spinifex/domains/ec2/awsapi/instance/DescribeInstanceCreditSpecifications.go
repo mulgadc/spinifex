@@ -22,7 +22,7 @@ func DescribeInstanceCreditSpecifications(input *ec2.DescribeInstanceCreditSpeci
 	if input == nil {
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
-	page, err := describeCreditSpecificationsPaging.Parse(input.MaxResults, input.NextToken, len(input.InstanceIds))
+	page, err := describeCreditSpecificationsPaging.Parse("DescribeInstanceCreditSpecifications", input.MaxResults, input.NextToken, len(input.InstanceIds))
 	if err != nil {
 		return nil, err
 	}

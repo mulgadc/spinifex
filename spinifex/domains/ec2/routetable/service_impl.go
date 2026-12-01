@@ -617,7 +617,7 @@ var describeRouteTablesValidFilters = map[string]bool{
 
 // DescribeRouteTables lists route tables, optionally filtered.
 func (s *RouteTableServiceImpl) DescribeRouteTables(ctx context.Context, input *ec2.DescribeRouteTablesInput, accountID string) (*ec2.DescribeRouteTablesOutput, error) {
-	pageReq, err := describeRouteTablesPaging.Parse(input.MaxResults, input.NextToken, len(input.RouteTableIds))
+	pageReq, err := describeRouteTablesPaging.Parse("DescribeRouteTables", input.MaxResults, input.NextToken, len(input.RouteTableIds))
 	if err != nil {
 		return nil, err
 	}

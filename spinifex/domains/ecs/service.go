@@ -360,7 +360,7 @@ func (s *Service) applyClusterCounts(ctx context.Context, kv jetstream.KeyValue,
 
 // ListClusters returns one page of the account's cluster ARNs.
 func (s *Service) ListClusters(ctx context.Context, input *ecs.ListClustersInput, accountID string) (*ecs.ListClustersOutput, error) {
-	req, err := parseListPage(input.MaxResults, input.NextToken, listPageMax, listPageMax)
+	req, err := parseListPage("ListClusters", input.MaxResults, input.NextToken, listPageMax, listPageMax)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +693,7 @@ func (s *Service) DescribeTaskDefinition(ctx context.Context, input *ecs.Describ
 // by status. Matching AWS, the status defaults to ACTIVE when unset, so
 // deregistered (INACTIVE) revisions drop off the default listing.
 func (s *Service) ListTaskDefinitions(ctx context.Context, input *ecs.ListTaskDefinitionsInput, accountID string) (*ecs.ListTaskDefinitionsOutput, error) {
-	req, err := parseListPage(input.MaxResults, input.NextToken, listPageMax, listPageMax)
+	req, err := parseListPage("ListTaskDefinitions", input.MaxResults, input.NextToken, listPageMax, listPageMax)
 	if err != nil {
 		return nil, err
 	}
@@ -720,19 +720,17 @@ const maxFamiliesPage = 100
 // ListTaskDefinitionFamilies returns one page of family names, sorted. Matching
 // AWS, an unset status lists every family, ACTIVE and INACTIVE alike.
 func (s *Service) ListTaskDefinitionFamilies(ctx context.Context, input *ecs.ListTaskDefinitionFamiliesInput, accountID string) (*ecs.ListTaskDefinitionFamiliesOutput, error) {
-	req := paging.Request{Limit: maxFamiliesPage}
+	limit := int64(maxFamiliesPage)
 	if input.MaxResults != nil {
-		n := aws.Int64Value(input.MaxResults)
-		if n < 1 || n > maxFamiliesPage {
+		limit = aws.Int64Value(input.MaxResults)
+		if limit < 1 || limit > maxFamiliesPage {
 			return nil, awserrors.Errorf(awserrors.ErrorECSInvalidParameter, "maxResults must be between 1 and %d.", maxFamiliesPage)
 		}
-		req.Limit = int(n)
 	}
-	from, err := paging.DecodeToken(aws.StringValue(input.NextToken))
+	req, err := paging.NewRequest("ListTaskDefinitionFamilies", int(limit), aws.StringValue(input.NextToken))
 	if err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorECSInvalidParameter, "Invalid nextToken.")
 	}
-	req.From = from
 	kv, err := s.bucket(ctx, accountID)
 	if err != nil {
 		return nil, err

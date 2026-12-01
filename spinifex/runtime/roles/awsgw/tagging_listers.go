@@ -172,7 +172,7 @@ func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilt
 	if !wantLB && !wantTG {
 		return nil, "", nil
 	}
-	from, err := paging.DecodeToken(page.Token)
+	req, err := paging.NewRequest("tagging:elbv2", page.Limit, page.Token)
 	if err != nil {
 		return nil, "", awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter, "PaginationToken is not valid")
 	}
@@ -200,7 +200,7 @@ func (l *elbv2Lister) ListTagged(ctx context.Context, accountID string, typeFilt
 			}
 		}
 	}
-	arns, next := paging.Page(arns, func(a string) string { return a }, paging.Request{Limit: page.Limit, From: from})
+	arns, next := paging.Page(arns, func(a string) string { return a }, req)
 	if len(arns) == 0 {
 		return nil, next, nil
 	}

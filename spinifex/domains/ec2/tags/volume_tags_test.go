@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -240,4 +241,11 @@ func TestDescribeTags_RefusesATokenItDidNotIssue(t *testing.T) {
 	svc, _ := volumeTagsService(t)
 	_, err := svc.DescribeTags(t.Context(), &ec2.DescribeTagsInput{NextToken: aws.String("garbage")}, testAccountID)
 	testutil.RequireAWSError(t, err, awserrors.ErrorInvalidParameterValue, "Value ( garbage ) for parameter NextToken is invalid. The token is invalid.")
+}
+
+func TestDescribeTags_RefusesATokenFromDescribeVolumes(t *testing.T) {
+	svc, _ := volumeTagsService(t)
+	token := paging.EncodeToken("DescribeVolumes", "vol-1")
+	_, err := svc.DescribeTags(t.Context(), &ec2.DescribeTagsInput{NextToken: aws.String(token)}, testAccountID)
+	testutil.RequireAWSError(t, err, awserrors.ErrorInvalidParameterValue, "Value ( "+token+" ) for parameter NextToken is invalid. The token is invalid.")
 }

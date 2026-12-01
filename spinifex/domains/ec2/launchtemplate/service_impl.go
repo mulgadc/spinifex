@@ -878,7 +878,7 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplates(ctx context.Context,
 		}
 	}
 
-	pageReq, err := parsePageToken(input.MaxResults, input.NextToken)
+	pageReq, err := parsePageToken("DescribeLaunchTemplates", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -946,8 +946,8 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplates(ctx context.Context,
 }
 
 // parsePageToken checks only NextToken: the gateway checks the MaxResults range.
-func parsePageToken(maxResults *int64, nextToken *string) (paging.Request, error) {
-	req, err := paging.EC2{}.Parse(nil, nextToken, 0)
+func parsePageToken(scope string, maxResults *int64, nextToken *string) (paging.Request, error) {
+	req, err := paging.EC2{}.Parse(scope, nil, nextToken, 0)
 	req.Limit = int(aws.Int64Value(maxResults))
 	return req, err
 }
@@ -995,7 +995,7 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplateVersions(ctx context.C
 		return nil, err
 	}
 
-	pageReq, err := parsePageToken(input.MaxResults, input.NextToken)
+	pageReq, err := parsePageToken("DescribeLaunchTemplateVersions", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -1024,7 +1024,7 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplateVersions(ctx context.C
 
 	// Paging sorts by key, so only a paged request reorders explicit Versions.
 	var nextToken *string
-	if pageReq != (paging.Request{}) {
+	if pageReq.Limit > 0 || pageReq.From != "" {
 		versions, nextToken = paging.EC2Page(versions, func(v *ec2.LaunchTemplateVersion) string {
 			return fmt.Sprintf("%020d", aws.Int64Value(v.VersionNumber))
 		}, pageReq)

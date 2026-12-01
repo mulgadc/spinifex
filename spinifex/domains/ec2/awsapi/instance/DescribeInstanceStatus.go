@@ -36,7 +36,7 @@ func DescribeInstanceStatus(ctx context.Context, input *ec2.DescribeInstanceStat
 	if input == nil {
 		input = &ec2.DescribeInstanceStatusInput{}
 	}
-	page, err := describeInstanceStatusPaging.Parse(input.MaxResults, input.NextToken, len(input.InstanceIds))
+	page, err := describeInstanceStatusPaging.Parse("DescribeInstanceStatus", input.MaxResults, input.NextToken, len(input.InstanceIds))
 	if err != nil {
 		return nil, err
 	}

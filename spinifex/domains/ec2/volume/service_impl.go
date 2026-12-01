@@ -415,7 +415,7 @@ func (s *VolumeServiceImpl) DescribeVolumes(ctx context.Context, input *ec2.Desc
 		slog.WarnContext(ctx, "DescribeVolumes: invalid filter", "err", err)
 		return nil, err
 	}
-	pageReq, err := describeVolumesPaging.Parse(input.MaxResults, input.NextToken, len(input.VolumeIds))
+	pageReq, err := describeVolumesPaging.Parse("DescribeVolumes", input.MaxResults, input.NextToken, len(input.VolumeIds))
 	if err != nil {
 		return nil, err
 	}
@@ -567,7 +567,7 @@ func (s *VolumeServiceImpl) DescribeVolumeStatus(ctx context.Context, input *ec2
 		slog.WarnContext(ctx, "DescribeVolumeStatus: invalid filter", "err", err)
 		return nil, err
 	}
-	pageReq, err := describeVolumeStatusPaging.Parse(input.MaxResults, input.NextToken, len(input.VolumeIds))
+	pageReq, err := describeVolumeStatusPaging.Parse("DescribeVolumeStatus", input.MaxResults, input.NextToken, len(input.VolumeIds))
 	if err != nil {
 		return nil, err
 	}
@@ -793,7 +793,7 @@ func (s *VolumeServiceImpl) DescribeVolumesModifications(ctx context.Context, in
 		return nil, err
 	}
 	// AWS documents no rule against MaxResults with VolumeIds here, so the IDs are paged too.
-	pageReq, err := describeVolumesModificationsPaging.Parse(input.MaxResults, input.NextToken, 0)
+	pageReq, err := describeVolumesModificationsPaging.Parse("DescribeVolumesModifications", input.MaxResults, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -52,7 +52,7 @@ func DescribeAccountLimits(input *elbv2.DescribeAccountLimitsInput, loadBalancer
 		limits = append(limits, accountLimit(limit.name, limit.maximum))
 	}
 
-	page, nextMarker, err := elbv2domain.PageResults(limits, func(l *elbv2.Limit) string {
+	page, nextMarker, err := elbv2domain.PageResults("DescribeAccountLimits", limits, func(l *elbv2.Limit) string {
 		return aws.StringValue(l.Name)
 	}, input.Marker, input.PageSize)
 	if err != nil {

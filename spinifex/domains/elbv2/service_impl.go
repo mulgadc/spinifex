@@ -2121,7 +2121,7 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 		}
 	}
 
-	page, nextMarker, err := PageResults(result, func(lb *elbv2.LoadBalancer) string {
+	page, nextMarker, err := PageResults("DescribeLoadBalancers", result, func(lb *elbv2.LoadBalancer) string {
 		return aws.StringValue(lb.LoadBalancerName)
 	}, input.Marker, input.PageSize)
 	if err != nil {
@@ -2528,7 +2528,7 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 		}
 	}
 
-	page, nextMarker, err := PageResults(result, func(tg *elbv2.TargetGroup) string {
+	page, nextMarker, err := PageResults("DescribeTargetGroups", result, func(tg *elbv2.TargetGroup) string {
 		return aws.StringValue(tg.TargetGroupName) + " " + aws.StringValue(tg.TargetGroupArn)
 	}, input.Marker, input.PageSize)
 	if err != nil {
@@ -2541,10 +2541,10 @@ func (s *ELBv2ServiceImpl) DescribeTargetGroups(ctx context.Context, input *elbv
 	}, nil
 }
 
-// PageResults returns the page of items that marker and pageSize select, in
-// key order. AWS allows a PageSize of 1 to 400; without one the whole result is
+// PageResults returns the page of the items operation scope lists that marker and
+// pageSize select, in key order. AWS allows a PageSize of 1 to 400; without one the whole result is
 // returned. A marker resumes at a key, so a deletion between pages skips nothing.
-func PageResults[T any](items []T, key func(T) string, marker *string, pageSize *int64) ([]T, *string, error) {
+func PageResults[T any](scope string, items []T, key func(T) string, marker *string, pageSize *int64) ([]T, *string, error) {
 	if pageSize != nil {
 		switch {
 		case *pageSize < 1:
@@ -2553,11 +2553,11 @@ func PageResults[T any](items []T, key func(T) string, marker *string, pageSize 
 			return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "1 validation error detected: Value '%d' at 'pageSize' failed to satisfy constraint: Member must have value less than or equal to 400", *pageSize)
 		}
 	}
-	from, err := paging.DecodeToken(aws.StringValue(marker))
+	req, err := paging.NewRequest(scope, int(aws.Int64Value(pageSize)), aws.StringValue(marker))
 	if err != nil {
 		return nil, nil, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker Id: %s", aws.StringValue(marker))
 	}
-	page, next := paging.Page(items, key, paging.Request{Limit: int(aws.Int64Value(pageSize)), From: from})
+	page, next := paging.Page(items, key, req)
 	if next == "" {
 		return page, nil, nil
 	}
@@ -3463,7 +3463,7 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2ListenerNotFound, "One or more listeners not found")
 	}
 
-	page, nextMarker, err := PageResults(result, func(l *elbv2.Listener) string {
+	page, nextMarker, err := PageResults("DescribeListeners", result, func(l *elbv2.Listener) string {
 		return aws.StringValue(l.ListenerArn)
 	}, input.Marker, input.PageSize)
 	if err != nil {

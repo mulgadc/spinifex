@@ -651,7 +651,7 @@ func TestDescribeDBParameters_PagesByName(t *testing.T) {
 		require.NoError(t, err)
 		if page == 0 {
 			require.Len(t, out.Parameters, 20)
-			assert.Equal(t, paging.EncodeToken(catalog[20]), aws.StringValue(out.Marker))
+			assert.Equal(t, paging.EncodeToken("DescribeDBParameters", catalog[20]), aws.StringValue(out.Marker))
 		}
 		for _, p := range out.Parameters {
 			listed = append(listed, aws.StringValue(p.ParameterName))
@@ -662,6 +662,21 @@ func TestDescribeDBParameters_PagesByName(t *testing.T) {
 		marker = out.Marker
 	}
 	assert.Equal(t, catalog, listed)
+}
+
+func TestDescribeDBParameterGroups_RefusesAMarkerFromDescribeDBParameters(t *testing.T) {
+	t.Parallel()
+	h := newCreateHarness(t, testBaseDomain)
+	params, err := h.svc.DescribeDBParameters(t.Context(), &rds.DescribeDBParametersInput{
+		DBParameterGroupName: aws.String(testDefaultPG), MaxRecords: aws.Int64(20),
+	}, testAccountID)
+	require.NoError(t, err)
+	require.NotNil(t, params.Marker)
+
+	_, err = h.svc.DescribeDBParameterGroups(t.Context(), &rds.DescribeDBParameterGroupsInput{Marker: params.Marker}, testAccountID)
+	code, _, ok := awserrors.ResolveErrorDetail(err)
+	require.True(t, ok, "err = %v", err)
+	assert.Equal(t, awserrors.ErrorInvalidParameterValue, code)
 }
 
 func TestDescribeDBParameterGroups_PagesByName(t *testing.T) {

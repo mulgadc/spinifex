@@ -51,7 +51,7 @@ func DescribeRepositories(ctx context.Context, store RepositoryStore, endpoint R
 		return nil, ConstraintError("RepositoryNameList", fmt.Sprintf("Must have length less than or equal to %d", maxRepositoryNameList))
 	}
 
-	page, err := parsePage(req.MaxResults, req.NextToken, "repositoryNames", len(req.RepositoryNames))
+	page, err := parsePage("DescribeRepositories", req.MaxResults, req.NextToken, "repositoryNames", len(req.RepositoryNames))
 	if err != nil {
 		return nil, err
 	}

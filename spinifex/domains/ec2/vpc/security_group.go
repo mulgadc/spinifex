@@ -616,7 +616,7 @@ var describeSecurityGroupsPaging = paging.EC2{
 func (s *VPCServiceImpl) DescribeSecurityGroups(ctx context.Context, input *ec2.DescribeSecurityGroupsInput, accountID string) (*ec2.DescribeSecurityGroupsOutput, error) {
 	groups := []*ec2.SecurityGroup{}
 
-	pageReq, err := describeSecurityGroupsPaging.Parse(input.MaxResults, input.NextToken, len(input.GroupIds))
+	pageReq, err := describeSecurityGroupsPaging.Parse("DescribeSecurityGroups", input.MaxResults, input.NextToken, len(input.GroupIds))
 	if err != nil {
 		return nil, err
 	}
@@ -772,7 +772,7 @@ func (s *VPCServiceImpl) GetSecurityGroupsForVpc(ctx context.Context, input *ec2
 	}
 	vpcID := *input.VpcId
 
-	pageReq, err := GetSecurityGroupsForVpcPaging.Parse(input.MaxResults, input.NextToken, 0)
+	pageReq, err := GetSecurityGroupsForVpcPaging.Parse("GetSecurityGroupsForVpc", input.MaxResults, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -901,7 +901,7 @@ func (s *VPCServiceImpl) DescribeSecurityGroupRules(ctx context.Context, input *
 	if input == nil {
 		input = &ec2.DescribeSecurityGroupRulesInput{}
 	}
-	pageReq, err := describeSecurityGroupRulesPaging.Parse(input.MaxResults, input.NextToken, len(input.SecurityGroupRuleIds))
+	pageReq, err := describeSecurityGroupRulesPaging.Parse("DescribeSecurityGroupRules", input.MaxResults, input.NextToken, len(input.SecurityGroupRuleIds))
 	if err != nil {
 		return nil, err
 	}

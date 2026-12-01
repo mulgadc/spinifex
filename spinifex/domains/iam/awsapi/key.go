@@ -24,7 +24,7 @@ func ListAccessKeys(accountID string, input *iam.ListAccessKeysInput, svc iamdom
 	if input.UserName == nil || *input.UserName == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListAccessKeys", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}

@@ -156,6 +156,14 @@ func TestList_RefusesEarlierMarkerFormat(t *testing.T) {
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationError), "got %v", err)
 }
 
+func TestListUsers_RefusesAMarkerFromAnotherOperation(t *testing.T) {
+	svc := &listStub{users: []string{"a", "b", "c"}}
+	_, err := iamawsapi.ListUsers(testAccountID, &iam.ListUsersInput{Marker: aws.String(paging.EncodeToken("ListRoles", "b"))}, svc)
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationError), "got %v", err)
+	assert.Zero(t, svc.calls)
+}
+
 func TestListUsers_RejectsBadPagingBeforeListing(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -296,7 +304,7 @@ func TestListPolicyVersions_RejectsMarkerThatIsNotAVersion(t *testing.T) {
 	for _, key := range []string{"foo", "v0", "1", "v01"} {
 		t.Run(key, func(t *testing.T) {
 			svc := &listStub{versions: []string{"v1", "v2"}}
-			_, err := iamawsapi.ListPolicyVersions(testAccountID, &iam.ListPolicyVersionsInput{PolicyArn: aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"), Marker: aws.String(paging.EncodeToken(key))}, svc)
+			_, err := iamawsapi.ListPolicyVersions(testAccountID, &iam.ListPolicyVersionsInput{PolicyArn: aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"), Marker: aws.String(paging.EncodeToken("ListPolicyVersions", key))}, svc)
 			require.Error(t, err)
 			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationError), "got %v", err)
 			assert.Zero(t, svc.calls)

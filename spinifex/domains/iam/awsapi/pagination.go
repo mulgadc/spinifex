@@ -18,11 +18,11 @@ const (
 	maxMaxItems     = 1000
 )
 
-// newPager validates Marker and MaxItems before the service runs, so a bad
-// value fails the call whatever the listed entity's state. Pages are cut in the
-// gateway, after the service has filtered.
-func newPager(marker *string, maxItems *int64) (paging.Request, error) {
-	req := paging.Request{Limit: defaultMaxItems}
+// newPager validates Marker and MaxItems for operation scope before the service
+// runs, so a bad value fails the call whatever the listed entity's state. Pages
+// are cut in the gateway, after the service has filtered.
+func newPager(scope string, marker *string, maxItems *int64) (paging.Request, error) {
+	limit := defaultMaxItems
 	if maxItems != nil {
 		n := *maxItems
 		if n < 1 {
@@ -33,14 +33,14 @@ func newPager(marker *string, maxItems *int64) (paging.Request, error) {
 			return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationError,
 				"1 validation error detected: Value '%d' at 'maxItems' failed to satisfy constraint: Member must have value less than or equal to %d", n, maxMaxItems)
 		}
-		req.Limit = int(n)
+		limit = int(n)
 	}
-	if marker != nil {
-		from, err := paging.DecodeToken(*marker)
-		if err != nil || from == "" {
-			return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker.")
-		}
-		req.From = from
+	if marker != nil && *marker == "" {
+		return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker.")
+	}
+	req, err := paging.NewRequest(scope, limit, aws.StringValue(marker))
+	if err != nil {
+		return paging.Request{}, awserrors.Errorf(awserrors.ErrorValidationError, "Invalid Marker.")
 	}
 	return req, nil
 }
@@ -58,7 +58,7 @@ func pageByKey[T any](req paging.Request, items []T, key func(T) string) ([]T, *
 // paginateFunc pages a list whose order is not ascending by key. Like
 // paging.Page it resumes at the first key not before the marker's, so deleting
 // the item a marker names skips nothing.
-func paginateFunc[T any](req paging.Request, items []T, key func(T) string, cmp func(a, b string) int) ([]T, *string) {
+func paginateFunc[T any](scope string, req paging.Request, items []T, key func(T) string, cmp func(a, b string) int) ([]T, *string) {
 	slices.SortStableFunc(items, func(a, b T) int { return cmp(key(a), key(b)) })
 	start := 0
 	if req.From != "" {
@@ -68,7 +68,7 @@ func paginateFunc[T any](req paging.Request, items []T, key func(T) string, cmp 
 	if len(rest) <= req.Limit {
 		return rest, nil
 	}
-	return rest[:req.Limit], aws.String(paging.EncodeToken(key(rest[req.Limit])))
+	return rest[:req.Limit], aws.String(paging.EncodeToken(scope, key(rest[req.Limit])))
 }
 
 // Sort keys. A managed policy's name is unique only within its account, so the

@@ -44,7 +44,7 @@ func DescribeCapacityReservations(ctx context.Context, input *ec2.DescribeCapaci
 	}
 
 	// The gateway checks the MaxResults range; Parse here checks only the token.
-	pageReq, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	pageReq, err := paging.EC2{}.Parse("DescribeCapacityReservations", nil, input.NextToken, 0)
 	if err != nil {
 		return output, err
 	}

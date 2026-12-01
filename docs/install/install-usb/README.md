@@ -211,4 +211,4 @@ The VM itself never talks to the router's DHCP — it only sees its private VPC 
 
 **Use when:** You don't control a static IP block but the router's DHCP server has enough leases. Homelabs where you don't want to carve out a range. Environments where IPs are managed centrally by the network team's DHCP.
 
-For further troubleshooting suggestions, refer to the [VPC Networking](/docs/vpc-networking) guide.
+For further troubleshooting suggestions, refer to [VPC Network Troubleshooting](/docs/vpc-troubleshooting).

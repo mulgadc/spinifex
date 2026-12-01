@@ -8,7 +8,16 @@ vi.mock("@/lib/aws-client", async () => {
   return mockAwsClients(mockSend)
 })
 
+import {
+  DescribeDBInstancesCommand,
+  DescribeDBParameterGroupsCommand,
+  DescribeDBParametersCommand,
+  DescribeDBSnapshotsCommand,
+  DescribeDBSubnetGroupsCommand,
+} from "@aws-sdk/client-rds"
+
 import { callQueryFn, callRefetchInterval } from "@/test/query"
+import { createTestQueryClient } from "@/test/render"
 
 import {
   rdsAutomatedBackupsQueryOptions,
@@ -219,5 +228,164 @@ describe("rds poll cadence", () => {
         DBSnapshots: [{ Status: "creating" }],
       }),
     ).toBe(5000)
+  })
+})
+
+function expectSecondPageAsked(command: new (...args: never[]) => object) {
+  expect(mockSend).toHaveBeenCalledTimes(2)
+  expect(mockSend.mock.calls[0]?.[0]).toBeInstanceOf(command)
+  expect(mockSend.mock.calls[1]?.[0]).toBeInstanceOf(command)
+  expect(mockSend.mock.calls[1]?.[0].input.Marker).toBe("m1")
+}
+
+// The backend answers 100 records when MaxRecords is unset, so a list that
+// stops at the first reply hides everything past it.
+describe("rds list queries read every page", () => {
+  it("dbInstances", async () => {
+    mockSend.mockResolvedValueOnce({
+      DBInstances: [{ DBInstanceIdentifier: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBInstances: [{ DBInstanceIdentifier: "b" }],
+    })
+
+    const result = await callQueryFn(rdsDBInstancesQueryOptions)
+
+    expectSecondPageAsked(DescribeDBInstancesCommand)
+
+    expect(
+      result.DBInstances?.map((i) => i.DBInstanceIdentifier),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("subnetGroups", async () => {
+    mockSend.mockResolvedValueOnce({
+      DBSubnetGroups: [{ DBSubnetGroupName: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBSubnetGroups: [{ DBSubnetGroupName: "b" }],
+    })
+
+    const result = await callQueryFn(rdsSubnetGroupsQueryOptions)
+
+    expectSecondPageAsked(DescribeDBSubnetGroupsCommand)
+
+    expect(
+      result.DBSubnetGroups?.map((g) => g.DBSubnetGroupName),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("parameterGroups", async () => {
+    mockSend.mockResolvedValueOnce({
+      DBParameterGroups: [{ DBParameterGroupName: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBParameterGroups: [{ DBParameterGroupName: "b" }],
+    })
+
+    const result = await callQueryFn(rdsParameterGroupsQueryOptions)
+
+    expectSecondPageAsked(DescribeDBParameterGroupsCommand)
+
+    expect(
+      result.DBParameterGroups?.map((g) => g.DBParameterGroupName),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("parameters", async () => {
+    mockSend.mockResolvedValueOnce({
+      Parameters: [{ ParameterName: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({ Parameters: [{ ParameterName: "b" }] })
+
+    const result = await callQueryFn(rdsParametersQueryOptions("orders-pg"))
+
+    expectSecondPageAsked(DescribeDBParametersCommand)
+
+    expect(mockSend.mock.calls[1]?.[0].input.DBParameterGroupName).toBe(
+      "orders-pg",
+    )
+
+    expect(result.Parameters?.map((p) => p.ParameterName)).toStrictEqual([
+      "a",
+      "b",
+    ])
+  })
+
+  it("dbSnapshots", async () => {
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "b" }],
+    })
+
+    const result = await callQueryFn(rdsDBSnapshotsQueryOptions)
+
+    expectSecondPageAsked(DescribeDBSnapshotsCommand)
+
+    expect(
+      result.DBSnapshots?.map((s) => s.DBSnapshotIdentifier),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("an instance's dbSnapshots", async () => {
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "b" }],
+    })
+
+    const result = await callQueryFn(
+      rdsInstanceDBSnapshotsQueryOptions("orders-db"),
+    )
+
+    expectSecondPageAsked(DescribeDBSnapshotsCommand)
+
+    expect(mockSend.mock.calls[1]?.[0].input.DBInstanceIdentifier).toBe(
+      "orders-db",
+    )
+
+    expect(
+      result.DBSnapshots?.map((s) => s.DBSnapshotIdentifier),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("stops before the next page once the query is cancelled", async () => {
+    const controller = new AbortController()
+    mockSend.mockImplementationOnce(async () => {
+      controller.abort()
+
+      return await Promise.resolve({
+        DBSnapshots: [{ DBSnapshotIdentifier: "a" }],
+        Marker: "m1",
+      })
+    })
+
+    const { queryFn } = rdsDBSnapshotsQueryOptions
+
+    if (queryFn === undefined) {
+      throw new TypeError("rdsDBSnapshotsQueryOptions has no queryFn")
+    }
+
+    await expect(
+      queryFn({
+        client: createTestQueryClient(),
+        meta: undefined,
+        queryKey: rdsDBSnapshotsQueryOptions.queryKey,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("aborted")
+    expect(mockSend).toHaveBeenCalledOnce()
+    expect(mockSend.mock.calls[0]?.[1]).toStrictEqual({
+      abortSignal: controller.signal,
+    })
   })
 })

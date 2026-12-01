@@ -9,6 +9,7 @@ import {
   DescribeEventsCommand,
   DescribeOrderableDBInstanceOptionsCommand,
   ListTagsForResourceCommand,
+  type RDSClient,
 } from "@aws-sdk/client-rds"
 import { queryOptions } from "@tanstack/react-query"
 
@@ -40,6 +41,44 @@ export type RdsEventSourceType =
   | typeof DB_INSTANCE_SOURCE_TYPE
   | typeof DB_SNAPSHOT_SOURCE_TYPE
 
+interface PageMarker {
+  Marker?: string
+}
+
+function isList(value: unknown): value is unknown[] {
+  return Array.isArray(value)
+}
+
+// The backend answers 100 records a page when MaxRecords is unset, so a list
+// follows Marker to the last page. One client serves the whole walk, and a
+// cancelled query stops before it asks for the next page.
+async function readAllPages<T extends PageMarker>(
+  signal: AbortSignal,
+  read: (client: RDSClient, page: PageMarker) => Promise<T>,
+  field: keyof T,
+): Promise<T> {
+  const client = getRdsClient()
+  let page: PageMarker = {}
+  const items: unknown[] = []
+  let last: T
+
+  do {
+    signal.throwIfAborted()
+    // Each page needs the marker the one before it returned.
+    // oxlint-disable-next-line no-await-in-loop
+    last = await read(client, page)
+    const list: unknown = last[field]
+
+    if (isList(list)) {
+      items.push(...list)
+    }
+
+    page = last.Marker ? { Marker: last.Marker } : {}
+  } while (page.Marker)
+
+  return { ...last, [field]: items }
+}
+
 // A snapshot is either being taken or finished, so the poll asks only whether
 // anything is still being taken.
 function anySnapshotCreating(snapshots: { Status?: string }[]): boolean {
@@ -50,11 +89,15 @@ function anySnapshotCreating(snapshots: { Status?: string }[]): boolean {
 
 export const rdsDBInstancesQueryOptions = queryOptions({
   queryKey: ["rds", "dbInstances"],
-  queryFn: async () => {
-    const command = new DescribeDBInstancesCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async ({ signal }) =>
+    await readAllPages(
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBInstancesCommand(page), {
+          abortSignal: signal,
+        }),
+      "DBInstances",
+    ),
   refetchInterval: (query) => {
     const instances = query.state.data?.DBInstances ?? []
 
@@ -87,11 +130,15 @@ export const rdsDBInstanceQueryOptions = (dbInstanceIdentifier: string) =>
 
 export const rdsSubnetGroupsQueryOptions = queryOptions({
   queryKey: ["rds", "subnetGroups"],
-  queryFn: async () => {
-    const command = new DescribeDBSubnetGroupsCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async ({ signal }) =>
+    await readAllPages(
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBSubnetGroupsCommand(page), {
+          abortSignal: signal,
+        }),
+      "DBSubnetGroups",
+    ),
 })
 
 export const rdsSubnetGroupQueryOptions = (dbSubnetGroupName: string) =>
@@ -108,11 +155,15 @@ export const rdsSubnetGroupQueryOptions = (dbSubnetGroupName: string) =>
 
 export const rdsParameterGroupsQueryOptions = queryOptions({
   queryKey: ["rds", "parameterGroups"],
-  queryFn: async () => {
-    const command = new DescribeDBParameterGroupsCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async ({ signal }) =>
+    await readAllPages(
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBParameterGroupsCommand(page), {
+          abortSignal: signal,
+        }),
+      "DBParameterGroups",
+    ),
 })
 
 export const rdsParameterGroupQueryOptions = (dbParameterGroupName: string) =>
@@ -127,18 +178,24 @@ export const rdsParameterGroupQueryOptions = (dbParameterGroupName: string) =>
     },
   })
 
-// Unfiltered: the whole set is one round trip, and every row already carries
-// the Source field the user-versus-engine-default filter reads.
+// Unfiltered: every row already carries the Source field the
+// user-versus-engine-default filter reads.
 export const rdsParametersQueryOptions = (dbParameterGroupName: string) =>
   queryOptions({
     queryKey: ["rds", "parameters", dbParameterGroupName],
-    queryFn: async () => {
-      const command = new DescribeDBParametersCommand({
-        DBParameterGroupName: dbParameterGroupName,
-      })
-
-      return await getRdsClient().send(command)
-    },
+    queryFn: async ({ signal }) =>
+      await readAllPages(
+        signal,
+        async (client: RDSClient, page: PageMarker) =>
+          await client.send(
+            new DescribeDBParametersCommand({
+              DBParameterGroupName: dbParameterGroupName,
+              ...page,
+            }),
+            { abortSignal: signal },
+          ),
+        "Parameters",
+      ),
   })
 
 export const rdsEventsQueryOptions = (
@@ -164,11 +221,15 @@ export const rdsSnapshotEventsQueryOptions = (sourceIdentifier: string) =>
 
 export const rdsDBSnapshotsQueryOptions = queryOptions({
   queryKey: ["rds", "dbSnapshots"],
-  queryFn: async () => {
-    const command = new DescribeDBSnapshotsCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async ({ signal }) =>
+    await readAllPages(
+      signal,
+      async (client: RDSClient, page: PageMarker) =>
+        await client.send(new DescribeDBSnapshotsCommand(page), {
+          abortSignal: signal,
+        }),
+      "DBSnapshots",
+    ),
   refetchInterval: (query) =>
     anySnapshotCreating(query.state.data?.DBSnapshots ?? [])
       ? TRANSITIONAL_POLL_MS
@@ -198,13 +259,19 @@ export const rdsInstanceDBSnapshotsQueryOptions = (
 ) =>
   queryOptions({
     queryKey: ["rds", "dbSnapshots", "instance", dbInstanceIdentifier],
-    queryFn: async () => {
-      const command = new DescribeDBSnapshotsCommand({
-        DBInstanceIdentifier: dbInstanceIdentifier,
-      })
-
-      return await getRdsClient().send(command)
-    },
+    queryFn: async ({ signal }) =>
+      await readAllPages(
+        signal,
+        async (client: RDSClient, page: PageMarker) =>
+          await client.send(
+            new DescribeDBSnapshotsCommand({
+              DBInstanceIdentifier: dbInstanceIdentifier,
+              ...page,
+            }),
+            { abortSignal: signal },
+          ),
+        "DBSnapshots",
+      ),
     refetchInterval: (query) =>
       anySnapshotCreating(query.state.data?.DBSnapshots ?? [])
         ? TRANSITIONAL_POLL_MS

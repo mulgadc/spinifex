@@ -21,10 +21,10 @@ import (
 
 // Principal is the Spinifex caller that started a job. The job acts as it.
 type Principal struct {
-	AccountID     string
-	PrincipalType string
-	UserName      string
-	RoleARN       string
+	AccountID     string `json:"accountId"`
+	PrincipalType string `json:"principalType,omitempty"`
+	UserName      string `json:"userName,omitempty"`
+	RoleARN       string `json:"roleArn,omitempty"`
 }
 
 // Connections reads the connection records.

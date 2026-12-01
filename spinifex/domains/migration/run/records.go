@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -70,6 +72,13 @@ type VolumeCopy struct {
 	ImageID          string  `json:"imageId,omitempty"`
 	ImageName        string  `json:"imageName,omitempty"`
 	Error            string  `json:"error,omitempty"`
+	// Step is where the executor is in this volume's copy.
+	Step string `json:"step,omitempty"`
+	// ExportNode is the node that published the target volume.
+	ExportNode     string `json:"exportNode,omitempty"`
+	RootSnapshotID string `json:"rootSnapshotId,omitempty"`
+	// Reason says why a volume is retained.
+	Reason string `json:"reason,omitempty"`
 }
 
 // BucketCopy is the progress of one bucket.
@@ -83,6 +92,8 @@ type BucketCopy struct {
 	BytesCopied   int64  `json:"bytesCopied"`
 	TagsNotCopied int64  `json:"tagsNotCopied"`
 	Error         string `json:"error,omitempty"`
+	// Created is true after CreateBucket returned success.
+	Created bool `json:"created,omitempty"`
 }
 
 // PlanCounts is the change summary of the plan.
@@ -122,6 +133,19 @@ type Migration struct {
 	Endpoint      string            `json:"endpoint,omitempty"`
 	Differences   []string          `json:"differences,omitempty"`
 	Log           []string          `json:"log,omitempty"`
+
+	// The fields below record the copy obligation. A record without CopyState
+	// is from the earlier prototype, and no executor takes it.
+	CopyState       string                `json:"copyState,omitempty"`
+	ClaimNode       string                `json:"claimNode,omitempty"`
+	ClaimEpoch      int64                 `json:"claimEpoch,omitempty"`
+	LeaseExpiresAt  int64                 `json:"leaseExpiresAt,omitempty"`
+	Principal       *Principal            `json:"principal,omitempty"`
+	ApplyNode       string                `json:"applyNode,omitempty"`
+	ApplyStarted    bool                  `json:"applyStarted,omitempty"`
+	DeleteRequested bool                  `json:"deleteRequested,omitempty"`
+	PlanStored      bool                  `json:"planStored,omitempty"`
+	CopyResults     *generate.CopyResults `json:"copyResults,omitempty"`
 }
 
 // maxLog bounds the tofu lines a record keeps.
@@ -134,8 +158,71 @@ func (m *Migration) logLine(s string) {
 	}
 }
 
+// setCopyProgress sets Progress from the share of each copy that is done.
+func (m *Migration) setCopyProgress() {
+	var parts []float64
+	for _, v := range m.Volumes {
+		f := 0.0
+		if v.Status == StatusSucceeded {
+			f = 1
+		} else if v.BlocksTotal > 0 {
+			f = 0.95 * float64(v.BlocksChecked) / float64(v.BlocksTotal)
+		}
+		parts = append(parts, f)
+	}
+	for _, b := range m.Buckets {
+		f := 0.0
+		if b.Status == StatusSucceeded {
+			f = 1
+		} else if b.ObjectsTotal > 0 {
+			f = float64(b.ObjectsCopied) / float64(b.ObjectsTotal)
+		}
+		parts = append(parts, f)
+	}
+	if len(parts) == 0 {
+		return
+	}
+	sum := 0.0
+	for _, f := range parts {
+		sum += f
+	}
+	m.Progress = int(60 * sum / float64(len(parts)))
+}
+
+// clone returns a copy that shares no slice or pointer with m.
+func (m *Migration) clone() *Migration {
+	c := *m
+	c.Volumes = slices.Clone(m.Volumes)
+	c.Buckets = slices.Clone(m.Buckets)
+	c.Applied = slices.Clone(m.Applied)
+	c.Log = slices.Clone(m.Log)
+	c.Differences = slices.Clone(m.Differences)
+	if m.Plan != nil {
+		p := *m.Plan
+		c.Plan = &p
+	}
+	if m.Principal != nil {
+		p := *m.Principal
+		c.Principal = &p
+	}
+	if m.CopyResults != nil {
+		r := generate.CopyResults{RootAMI: maps.Clone(m.CopyResults.RootAMI), Volumes: maps.Clone(m.CopyResults.Volumes)}
+		c.CopyResults = &r
+	}
+	return &c
+}
+
 // ErrNotFound means the account has no such job.
 var ErrNotFound = errors.New("job not found")
+
+// ErrExists means a record is there already.
+var ErrExists = errors.New("job exists")
+
+// ErrConflict means a record kept changing under a compare-and-swap write.
+var ErrConflict = errors.New("job record changed too often")
+
+// casAttempts bounds the retries of one compare-and-swap write.
+const casAttempts = 20
 
 // Store keeps the job records and generated projects in the migration bucket.
 type Store struct {
@@ -220,6 +307,81 @@ func (s *Store) ListAssessments(ctx context.Context, accountID string) ([]Assess
 // PutMigration writes the record.
 func (s *Store) PutMigration(ctx context.Context, m *Migration) error {
 	return s.put(ctx, migrationKey(m.AccountID, m.MigrationID), m)
+}
+
+// CreateMigration writes the first version of a record. It fails with
+// ErrExists when the record is there already.
+func (s *Store) CreateMigration(ctx context.Context, m *Migration) error {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("encode migration: %w", err)
+	}
+	if _, err := s.KV.Create(ctx, migrationKey(m.AccountID, m.MigrationID), raw); err != nil {
+		if errors.Is(err, jetstream.ErrKeyExists) {
+			return ErrExists
+		}
+		return fmt.Errorf("create migration: %w", err)
+	}
+	return nil
+}
+
+// UpdateMigration changes a record by compare-and-swap on its revision. fn
+// sees the newest record. If fn returns an error, nothing is written and the
+// error comes back. A lost race reads the record again and calls fn again.
+func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
+	key := migrationKey(accountID, id)
+	for range casAttempts {
+		e, err := s.KV.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", key, err)
+		}
+		var m Migration
+		if err := json.Unmarshal(e.Value(), &m); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", key, err)
+		}
+		if err := fn(&m); err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(&m)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s: %w", key, err)
+		}
+		if _, err := s.KV.Update(ctx, key, raw, e.Revision()); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return nil, fmt.Errorf("write %s: %w", key, err)
+		}
+		return &m, nil
+	}
+	return nil, fmt.Errorf("write %s: %w", key, ErrConflict)
+}
+
+// isRevisionConflict reports a compare-and-swap that lost to another writer.
+func isRevisionConflict(err error) bool {
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		return true
+	}
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence
+}
+
+// ListAllMigrations reads every migration record of every account.
+func (s *Store) ListAllMigrations(ctx context.Context) ([]Migration, error) {
+	return list[Migration](ctx, s, "mig")
+}
+
+// WatchMigrations reports a change to any migration record.
+func (s *Store) WatchMigrations(ctx context.Context) (jetstream.KeyWatcher, error) {
+	return s.KV.Watch(ctx, "mig.>", jetstream.UpdatesOnly())
+}
+
+// WatchMigration reports the record of one migration, then each change.
+func (s *Store) WatchMigration(ctx context.Context, accountID, id string) (jetstream.KeyWatcher, error) {
+	return s.KV.Watch(ctx, migrationKey(accountID, id))
 }
 
 // GetMigration reads one record.

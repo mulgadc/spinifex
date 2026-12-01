@@ -128,7 +128,7 @@ func TestRenderTemplate_DataRolePolicy(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{
 		"ebs:ListSnapshotBlocks", "ebs:GetSnapshotBlock",
-		"ec2:CreateSnapshot", "ec2:CreateSnapshot", "ec2:CreateTags", "ec2:DeleteSnapshot", "ec2:DescribeSnapshots",
+		"ec2:CreateSnapshot", "ec2:CreateSnapshot", "ec2:CreateTags", "ec2:DescribeSnapshots",
 		"s3:GetObject", "s3:GetObjectTagging", "s3:ListBucket", "s3:GetBucketLocation",
 	}, allowed, "no write action beyond the tagged snapshots")
 
@@ -138,8 +138,9 @@ func TestRenderTemplate_DataRolePolicy(t *testing.T) {
 		{"SnapshotFromVolume", "arn:aws:ec2:*:*:volume/*", "", ""},
 		{"SnapshotTagged", "arn:aws:ec2:*::snapshot/*", "aws:RequestTag/" + connect.SnapshotTagKey, testConnectionID},
 		{"TagOnCreateOnly", "arn:aws:ec2:*::snapshot/*", "ec2:CreateAction", "CreateSnapshot"},
-		{"DeleteOwnSnapshots", "arn:aws:ec2:*::snapshot/*", "aws:ResourceTag/" + connect.SnapshotTagKey, testConnectionID},
 	}
+	assert.NotContains(t, bySid, "DeleteOwnSnapshots")
+	assert.NotContains(t, allowed, "ec2:DeleteSnapshot", "the copy deletes nothing in AWS")
 	for _, c := range cases {
 		st, ok := bySid[c.sid]
 		require.True(t, ok, c.sid)

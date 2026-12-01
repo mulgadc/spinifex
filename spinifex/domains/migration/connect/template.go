@@ -181,13 +181,6 @@ Resources:
                 Condition:
                   StringEquals:
                     ec2:CreateAction: CreateSnapshot
-              - Sid: DeleteOwnSnapshots
-                Effect: Allow
-                Action: ec2:DeleteSnapshot
-                Resource: "arn:aws:ec2:*::snapshot/*"
-                Condition:
-                  StringEquals:
-                    aws:ResourceTag/{{.TagKey}}: "{{.ConnectionID}}"
               - Sid: SnapshotRead
                 Effect: Allow
                 Action: ec2:DescribeSnapshots

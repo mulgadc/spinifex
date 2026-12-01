@@ -45,6 +45,26 @@ type storedCA struct {
 	SealedKey string `json:"sealedKey"`
 }
 
+// ErrNoCA means no migration CA is stored yet.
+var ErrNoCA = errors.New("migration CA: none is stored")
+
+// LoadCA reads the CA from kv and never makes one, so a process that only
+// signs with the CA cannot start a second authority.
+func LoadCA(ctx context.Context, kv jetstream.KeyValue, masterKey []byte) (*CA, error) {
+	seal, err := masterkey.New(masterKey)
+	if err != nil {
+		return nil, fmt.Errorf("migration CA: %w", err)
+	}
+	entry, err := kv.Get(ctx, caKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, ErrNoCA
+	}
+	if err != nil {
+		return nil, fmt.Errorf("migration CA: read: %w", err)
+	}
+	return openCA(entry.Value(), seal)
+}
+
 // LoadOrCreateCA reads the CA from kv, or makes one if none is stored. The
 // key is sealed with the master key. The first writer wins a race, and the
 // other gateways read its CA.

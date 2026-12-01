@@ -64,6 +64,25 @@ func TestLoadOrCreateCA(t *testing.T) {
 	require.Error(t, err, "another master key must not open the CA")
 }
 
+func TestLoadCAReadsButNeverCreates(t *testing.T) {
+	kv := testBucket(t)
+	key := testMasterKey(t)
+	_, err := connect.LoadCA(t.Context(), kv, key)
+	require.ErrorIs(t, err, connect.ErrNoCA)
+	_, err = kv.Get(t.Context(), "ca")
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "LoadCA must not store a CA")
+
+	made, err := connect.LoadOrCreateCA(t.Context(), kv, key, time.Now())
+	require.NoError(t, err)
+	got, err := connect.LoadCA(t.Context(), kv, key)
+	require.NoError(t, err)
+	assert.Equal(t, made.Cert.Raw, got.Cert.Raw)
+	assert.True(t, made.Key().Equal(got.Key()))
+
+	_, err = connect.LoadCA(t.Context(), kv, testMasterKey(t))
+	require.Error(t, err, "another master key must not open the CA")
+}
+
 // fakeSessions fails the roles named in fail and carries the role ARN in the
 // session token, so fakeIdentity can answer for the role that was assumed.
 type fakeSessions struct {

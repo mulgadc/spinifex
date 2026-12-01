@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
@@ -750,6 +751,7 @@ func TestOVNFixturePacket_PublishProbeAndWithdraw(t *testing.T) {
 	snat := packetSNATFromEnv(t)
 	baseline := lab.content(t.Context())
 	ho.post("baseline", baseline)
+	enis := h.state(ec2vpc.KVBucketENIs)
 
 	p, src, _ := h.writeFixture()
 	c := h.oneTarget(p, src)
@@ -784,6 +786,7 @@ func TestOVNFixturePacket_PublishProbeAndWithdraw(t *testing.T) {
 	lab.requireEffect(rest, c, res.grant, lab.policyBackend())
 	assert.Equal(t, withoutStatus(installed).Graph, withoutStatus(rest).Graph, "the topology and policy rows are unchanged")
 	assert.Equal(t, installed.Tenant, rest.Tenant, "the tenant router gains only the VIP route")
+	requireNoAppliance(h, enis)
 	scoped := ho.compare("published", baseline, lab.content(t.Context()), f)
 	require.NotEmpty(t, scoped)
 	ho.post("published", map[string]any{"fixture": f, "observe": id})
@@ -984,4 +987,27 @@ func TestPacketDiffContent(t *testing.T) {
 	scoped, unrelated = diffContent(before, before, []string{"vpc-x"})
 	assert.Empty(t, scoped)
 	assert.Empty(t, unrelated)
+}
+
+// requireNoAppliance asserts that the OVN fixture, from create through its
+// publication, launched and terminated no appliance, wrote no ENI record and
+// left the accepted record without an appliance identity.
+func requireNoAppliance(h *ovnCreateHarness, enis map[string]uint64) {
+	t := h.t
+	t.Helper()
+	h.launcher.mu.Lock()
+	launched, terminated := len(h.launcher.launchCalls), len(h.launcher.terminateCalls)
+	h.launcher.mu.Unlock()
+	assert.Zero(t, launched, "no appliance launch")
+	assert.Zero(t, terminated, "no appliance termination")
+	assert.Equal(t, enis, h.state(ec2vpc.KVBucketENIs), "no ENI record is written or changed")
+	rec := h.owner("ovn-nlb").Root
+	require.NotNil(t, rec)
+	assert.Equal(t, realizationOVN, rec.Realization)
+	assert.Empty(t, rec.InstanceID)
+	assert.Empty(t, rec.ENIs)
+	assert.Empty(t, rec.CrossAccountENIs)
+	assert.Empty(t, rec.VPCIP)
+	assert.Empty(t, rec.NodeID)
+	assert.Empty(t, rec.NLBManagedSGID)
 }

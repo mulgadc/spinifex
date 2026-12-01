@@ -198,8 +198,9 @@ type nlbLab struct {
 	policy   policyLab
 	second   string
 	done     chan struct{}
-	// endpointRead runs in removeEndpoint after its reads, when set.
-	endpointRead func()
+	// afterRead runs once in a fixture removal after its reads and before its
+	// transaction, when set.
+	afterRead func()
 }
 
 func newNLBLab(h *ovnCreateHarness) *nlbLab {

@@ -4,6 +4,8 @@
 package elbv2
 
 import (
+	"context"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -123,31 +125,73 @@ func (l *nlbLab) requirePublished(s labState, c *reconcile.NLBCandidate, before 
 // withdrawVIP removes the exact VIP route and proxy ARP entry outside the
 // writer, as the lab teardown does.
 func (l *nlbLab) withdrawVIP(s labState, c *reconcile.NLBCandidate) {
-	t := l.h.t
-	t.Helper()
-	var route string
+	l.h.t.Helper()
+	require.NoError(l.h.t, l.tryWithdrawVIP(l.h.t.Context(), s, c))
+}
+
+// tryWithdrawVIP removes the writer's one VIP route of s from the run's tenant
+// router and the VIP from the run's mapped port proxy value in one
+// transaction, which requires the identity, owner and values that it read.
+func (l *nlbLab) tryWithdrawVIP(ctx context.Context, s labState, c *reconcile.NLBCandidate) error {
+	var routes []string
 	for _, r := range s.Graph.StaticRoutes {
 		if r.ExternalIDs["spinifex:nlb_role"] == "vip" {
-			route = r.UUID
+			routes = append(routes, r.UUID)
 		}
 	}
-	require.NotEmpty(t, route)
-	ten := &ovn.NLBRouter{UUID: s.Tenant[0].UUID}
-	ops, err := l.raw.Where(ten).Mutate(ten, model.Mutation{Field: &ten.StaticRoutes, Mutator: ovsdb.MutateOperationDelete, Value: []string{route}})
-	require.NoError(t, err)
-	rows := l.rawRows("Logical_Switch_Port", "name", l.mapped)
-	require.Len(t, rows, 1)
-	cur := rows[0]["options"].(ovsdb.OvsMap).GoMap["arp_proxy"].(string)
-	kept := slices.DeleteFunc(strings.Fields(cur), func(a string) bool { return a == c.VIP })
-	lsp := &nbdb.LogicalSwitchPort{UUID: rows[0]["_uuid"].(ovsdb.UUID).GoUUID}
-	proxy := []model.Mutation{{Field: &lsp.Options, Mutator: ovsdb.MutateOperationDelete, Value: map[string]string{"arp_proxy": cur}}}
-	if len(kept) > 0 {
-		proxy = append(proxy, model.Mutation{Field: &lsp.Options, Mutator: ovsdb.MutateOperationInsert,
-			Value: map[string]string{"arp_proxy": strings.Join(kept, " ")}})
+	if len(routes) != 1 || len(s.Tenant) != 1 {
+		return fmt.Errorf("withdraw %s: %d VIP routes and %d tenant routers in the state", c.VIP, len(routes), len(s.Tenant))
 	}
-	m, err := l.raw.Where(lsp).Mutate(lsp, proxy...)
-	require.NoError(t, err)
-	l.must(append(ops, m...)...)
+	route := ovsdb.UUID{GoUUID: routes[0]}
+	own := ownerOf(map[string]string{"owner": l.control})
+	byName := func(name string) ovsdb.Condition {
+		return ovsdb.Condition{Column: "name", Function: ovsdb.ConditionEqual, Value: name}
+	}
+	ports, err := l.selectWhere(ctx, "Logical_Switch_Port", []ovsdb.Condition{byName(l.mapped), own})
+	if err != nil {
+		return err
+	}
+	if len(ports) != 1 {
+		return fmt.Errorf("withdraw %s: %d ports of the run are named %s", c.VIP, len(ports), l.mapped)
+	}
+	cur, _ := ports[0]["options"].(ovsdb.OvsMap).GoMap["arp_proxy"].(string)
+	kept := strings.Fields(cur)
+	if !slices.Contains(kept, c.VIP) {
+		return fmt.Errorf("withdraw %s: the proxy value %q of %s has no VIP", c.VIP, cur, l.mapped)
+	}
+	kept = slices.DeleteFunc(kept, func(a string) bool { return a == c.VIP })
+	if l.afterRead != nil {
+		l.afterRead()
+	}
+	byID := func(id any) ovsdb.Condition { return ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id} }
+	held := ovsdb.OvsSet{GoSet: []any{route}}
+	routeAt := []ovsdb.Condition{byID(route), {Column: "ip_prefix", Function: ovsdb.ConditionEqual, Value: c.VIP + "/32"},
+		ownerOf(map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_allocation": c.AllocationToken, "spinifex:nlb_role": "vip"})}
+	tenant := []ovsdb.Condition{byID(ovsdb.UUID{GoUUID: s.Tenant[0].UUID}), byName(l.tenant),
+		{Column: "static_routes", Function: ovsdb.ConditionIncludes, Value: held}, own}
+	port := []ovsdb.Condition{byID(ports[0]["_uuid"]), byName(l.mapped),
+		{Column: "options", Function: ovsdb.ConditionIncludes, Value: ovsdb.OvsMap{GoMap: map[any]any{"arp_proxy": cur}}}, own}
+	proxy := []ovsdb.Mutation{{Column: "options", Mutator: ovsdb.MutateOperationDelete, Value: ovsdb.OvsMap{GoMap: map[any]any{"arp_proxy": cur}}}}
+	if len(kept) > 0 {
+		proxy = append(proxy, ovsdb.Mutation{Column: "options", Mutator: ovsdb.MutateOperationInsert,
+			Value: ovsdb.OvsMap{GoMap: map[any]any{"arp_proxy": strings.Join(kept, " ")}}})
+	}
+	ops := []ovsdb.Operation{present("Logical_Router_Static_Route", "ip_prefix", c.VIP+"/32", routeAt),
+		present("Logical_Router", "name", l.tenant, tenant), present("Logical_Switch_Port", "name", l.mapped, port),
+		{Op: ovsdb.OperationMutate, Table: "Logical_Router", Where: tenant,
+			Mutations: []ovsdb.Mutation{{Column: "static_routes", Mutator: ovsdb.MutateOperationDelete, Value: held}}},
+		{Op: ovsdb.OperationMutate, Table: "Logical_Switch_Port", Where: port, Mutations: proxy}}
+	res, err := l.raw.Transact(ctx, ops...)
+	if err == nil {
+		_, err = ovsdb.CheckOperationResults(res, ops)
+	}
+	if err != nil {
+		return fmt.Errorf("withdraw %s: %w", c.VIP, err)
+	}
+	if res[3].Count != 1 || res[4].Count != 1 {
+		return fmt.Errorf("withdraw %s: the transaction changed %d routers and %d ports", c.VIP, res[3].Count, res[4].Count)
+	}
+	return nil
 }
 
 // setProxy replaces the mapped port's proxy ARP value outside the writer.

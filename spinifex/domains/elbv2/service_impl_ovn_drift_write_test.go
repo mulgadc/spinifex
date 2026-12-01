@@ -196,6 +196,7 @@ type nlbLab struct {
 	target   string
 	mapped   string
 	policy   policyLab
+	second   string
 	done     chan struct{}
 }
 

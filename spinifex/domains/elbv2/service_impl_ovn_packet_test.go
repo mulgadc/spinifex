@@ -5,6 +5,8 @@ package elbv2
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,6 +82,7 @@ type packetAck struct {
 	OK       bool            `json:"ok"`
 	Evidence []string        `json:"evidence"`
 	Observed *packetPolicyID `json:"observed,omitempty"`
+	Overlap  *packetPolicyID `json:"overlap_observed,omitempty"`
 }
 
 // observationFromAck accepts an observe acknowledgement only for the exact
@@ -219,12 +222,48 @@ type packetFixture struct {
 	SNATPort      string     `json:"snat_port"`
 	WitnessPort   string     `json:"witness_port"`
 	SNAT          packetSNAT `json:"snat"`
+	// Second is the test-owned second service ingress, when the case seeds it.
+	Second *packetSecond `json:"second,omitempty"`
+	// Overlap is the independent fixture with the same addresses, when posted.
+	Overlap *packetFixture `json:"overlap,omitempty"`
+}
+
+// The second ingress uses its own VIP outside every fixture subnet, its own
+// transit network and its own leg on the backend switch.
+const (
+	secondVIP            = "10.81.9.102"
+	secondTransitTenant  = "169.254.251.1/30"
+	secondTransitService = "169.254.251.2/30"
+	secondLeg            = "10.81.2.251/24"
+)
+
+// packetSecond is the names of the test-owned second service ingress: a
+// service router with its own load balancer to the same backend, a transit
+// switch to the tenant router, and a leg on the backend switch.
+type packetSecond struct {
+	VIP         string `json:"vip"`
+	Backend     string `json:"backend"`
+	Router      string `json:"router"`
+	LB          string `json:"lb"`
+	Transit     string `json:"transit_switch"`
+	TenantPort  string `json:"tenant_port"`
+	ServicePort string `json:"service_port"`
+	Leg         string `json:"leg"`
+	LegPort     string `json:"leg_port"`
+}
+
+func (s *packetSecond) markers() []string {
+	if s == nil {
+		return nil
+	}
+	return []string{s.Router, s.LB, s.Transit, s.TenantPort, s.ServicePort, s.Leg, s.LegPort}
 }
 
 // markers are the names that make a Northbound row part of this fixture.
 func (f packetFixture) markers() []string {
-	return []string{f.Scope, f.Control, f.VPC, f.MappedSubnet, f.BackendSubnet, f.TargetENI,
-		strings.TrimPrefix(f.TargetGroup, "sg-"), f.RoutedClient, f.RoutedSwitch, f.RoutedRouter, f.ExternalSW, f.SNATPort, f.WitnessPort}
+	return append([]string{f.Scope, f.Control, f.VPC, f.MappedSubnet, f.BackendSubnet, f.TargetENI,
+		strings.TrimPrefix(f.TargetGroup, "sg-"), f.RoutedClient, f.RoutedSwitch, f.RoutedRouter, f.ExternalSW, f.SNATPort, f.WitnessPort},
+		f.Second.markers()...)
 }
 
 // packetFixture is the identity of the rows that this run writes, from the
@@ -243,6 +282,11 @@ func (l *nlbLab) packetFixture(c *reconcile.NLBCandidate, snat packetSNAT) packe
 		f.WitnessPort = "nlbfx-wit-" + suffix
 		f.RoutedSwitch, f.RoutedRouter = "nlbfx-routed-"+suffix, "nlbfx-rtr-"+suffix
 		f.RoutedMAC, f.RoutedIP, f.RoutedGateway = routedClientMAC, routedClientIP+routedPrefixLen, routedGatewayIP
+	}
+	if sfx := l.second; sfx != "" {
+		f.Second = &packetSecond{VIP: secondVIP, Backend: l.policyBackend(), Router: "nlbfx-svcb-" + sfx, LB: "nlbfx-lbb-" + sfx,
+			Transit: "nlbfx-xb-" + sfx, TenantPort: "nlbfx-tenb-" + sfx, ServicePort: "nlbfx-svcbx-" + sfx, Leg: "nlbfx-legb-" + sfx,
+			LegPort: "nlbfx-legb-" + sfx + "-sw"}
 	}
 	return f
 }
@@ -509,11 +553,16 @@ func diffContent(before, after nbContent, markers []string) (scoped, unrelated [
 	return scoped, unrelated
 }
 
-// compare records the scoped and unrelated changes since baseline. A dry run
-// on the disposable server requires no unrelated change.
-func (p *packetHandoff) compare(label string, baseline, now nbContent, f packetFixture) []nbChange {
+// compare records the scoped and unrelated changes since baseline, with the
+// rows of every fixture in fs as scoped. A dry run on the disposable server
+// requires no unrelated change.
+func (p *packetHandoff) compare(label string, baseline, now nbContent, fs ...packetFixture) []nbChange {
 	p.t.Helper()
-	scoped, unrelated := diffContent(baseline, now, f.markers())
+	var markers []string
+	for _, f := range fs {
+		markers = append(markers, f.markers()...)
+	}
+	scoped, unrelated := diffContent(baseline, now, markers)
 	p.t.Logf("%s: %d scoped and %d unrelated Northbound changes since the baseline", label, len(scoped), len(unrelated))
 	p.post("compare-"+label, map[string]any{"scoped": scoped, "unrelated": unrelated})
 	if !p.live() {
@@ -637,6 +686,11 @@ func (f packetFixture) roots() []ownedRoot {
 		byName("Port_Group", topology.SecurityGroupPortGroup(f.TargetGroup))
 	}
 	byName("Load_Balancer", f.Control)
+	if s := f.Second; s != nil {
+		byName("Logical_Router", s.Router)
+		byName("Logical_Switch", s.Transit)
+		byName("Load_Balancer", s.LB)
+	}
 	return out
 }
 
@@ -739,86 +793,429 @@ func (l *nlbLab) cleanupPacket(c *reconcile.NLBCandidate, snat packetSNAT) {
 	})
 }
 
-// The packet qualification of one fixed fixture with distinct mapped and
-// backend subnets: ordinary SNAT, closed policy, the observation of the
-// installed policy, one guarded publication, the probes, the scoped
-// withdrawal and the teardown, each compared with a complete baseline.
-func TestOVNFixturePacket_PublishProbeAndWithdraw(t *testing.T) {
+// planSecond records the names of the second service ingress before any
+// write, so the teardown removes its rows after a failure at any stage.
+func (l *nlbLab) planSecond() {
+	b := make([]byte, 4)
+	_, err := rand.Read(b)
+	require.NoError(l.h.t, err)
+	l.second = hex.EncodeToString(b)
+}
+
+// seedSecond adds a service router that balances its own VIP to the same
+// backend, with a transit, a tenant route and a leg on the backend switch.
+// It adds no policy row, so the target's group has no rule for the leg.
+func (l *nlbLab) seedSecond(f packetFixture) {
+	t := l.h.t
+	t.Helper()
+	s := f.Second
+	require.NotNil(t, s)
+	tenant := l.rawRows("Logical_Router", "name", l.tenant)
+	require.Len(t, tenant, 1)
+	target := l.rawRows("Logical_Switch", "name", l.target)
+	require.Len(t, target, 1)
+	owner := map[string]string{"owner": l.control}
+	gw, tcp := l.topo.GatewayChassis, "tcp"
+	ten, svc := netip.MustParsePrefix(secondTransitTenant), netip.MustParsePrefix(secondTransitService)
+
+	ops := l.create(&nbdb.GatewayChassis{UUID: "gc_ten", Name: s.TenantPort + "-" + gw, ChassisName: gw, Priority: topology.NLBGatewayPriority,
+		ExternalIDs: owner})
+	ops = append(ops, l.create(&nbdb.GatewayChassis{UUID: "gc_svc", Name: s.ServicePort + "-" + gw, ChassisName: gw,
+		Priority: topology.NLBGatewayPriority, ExternalIDs: owner})...)
+	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_lrp", Name: s.TenantPort, MAC: "0a:00:00:00:5b:01", Networks: []string{ten.String()},
+		GatewayChassis: []string{"gc_ten"}, ExternalIDs: owner})...)
+	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "svc_lrp", Name: s.ServicePort, MAC: "0a:00:00:00:5b:02", Networks: []string{svc.String()},
+		GatewayChassis: []string{"gc_svc"}, ExternalIDs: owner})...)
+	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "leg_lrp", Name: s.Leg, MAC: "0a:00:00:00:5b:fb", Networks: []string{secondLeg},
+		ExternalIDs: owner})...)
+	for _, p := range []struct{ uuid, name, peer string }{{"ten_sw", s.TenantPort + "-sw", s.TenantPort}, {"svc_sw", s.ServicePort + "-sw", s.ServicePort},
+		{"leg_sw", s.LegPort, s.Leg}} {
+		ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: p.uuid, Name: p.name, Type: "router", Addresses: []string{"router"},
+			Options: map[string]string{"router-port": p.peer}, ExternalIDs: owner})...)
+	}
+	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "transit", Name: s.Transit, Ports: []string{"ten_sw", "svc_sw"}, ExternalIDs: owner})...)
+	ops = append(ops, l.create(&ovn.NLBLoadBalancer{UUID: "lb", Name: s.LB, Vips: map[string]string{s.VIP + ":80": s.Backend},
+		Protocol: &tcp, ExternalIDs: owner})...)
+	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ret", IPPrefix: "10.81.0.0/16", Nexthop: ten.Addr().String(), ExternalIDs: owner})...)
+	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "vip", IPPrefix: s.VIP + "/32", Nexthop: svc.Addr().String(), ExternalIDs: owner})...)
+	ops = append(ops, l.create(&ovn.NLBRouter{UUID: "svc", Name: s.Router, Ports: []string{"svc_lrp", "leg_lrp"}, StaticRoutes: []string{"ret"},
+		LoadBalancer: []string{"lb"}, ExternalIDs: owner})...)
+	named := func(n string) ovsdb.OvsSet { return ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: n}}} }
+	ops = append(ops,
+		ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Router",
+			Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: tenant[0]["_uuid"]}},
+			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationInsert, Value: named("ten_lrp")},
+				{Column: "static_routes", Mutator: ovsdb.MutateOperationInsert, Value: named("vip")}}},
+		ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Switch",
+			Where:     []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: target[0]["_uuid"]}},
+			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationInsert, Value: named("leg_sw")}}})
+	l.must(ops...)
+}
+
+// requireSecond asserts the second path of f next to the published first
+// one, and returns the rows that the observer must find installed: the
+// second translation on the gateway and the target's default deny.
+func (l *nlbLab) requireSecond(c *reconcile.NLBCandidate, f packetFixture) []packetRow {
+	t := l.h.t
+	t.Helper()
+	s := f.Second
+	assert.Equal(t, l.proxyOptions(c, seedProxy+" "+c.VIP), l.mappedOptions(), "the second VIP is not in the proxy ARP value")
+	routes := l.rawRows("Logical_Router_Static_Route", "ip_prefix", s.VIP+"/32")
+	require.Len(t, routes, 1)
+	assert.Equal(t, strings.Split(secondTransitService, "/")[0], routes[0]["nexthop"])
+	tenant := l.rawRows("Logical_Router", "name", l.tenant)
+	require.Len(t, tenant, 1)
+	assert.Contains(t, rawSet(tenant[0]["static_routes"]), routes[0]["_uuid"])
+	assert.Len(t, rawSet(tenant[0]["static_routes"]), 3, "the seeded route, the first VIP route and the second VIP route")
+	assert.Len(t, l.vipRouteRows(c), 1, "the first VIP keeps its one route")
+
+	held, err := l.holders(l.h.t.Context(), s.LegPort)
+	require.NoError(t, err)
+	assert.Equal(t, []string{l.target}, held, "the second leg is on the backend switch")
+	group := l.rawRows("Port_Group", "name", l.policy.pg)
+	require.Len(t, group, 1)
+	var allows int
+	for _, id := range rawSet(group[0]["acls"]) {
+		acl := l.rawRows("ACL", "_uuid", id)
+		require.Len(t, acl, 1)
+		assert.NotContains(t, acl[0]["match"], s.LegPort, "no rule of the target's group names the second leg")
+		if acl[0]["action"] == "allow-related" {
+			allows++
+			assert.Contains(t, acl[0]["match"], `inport == "`+topology.NLBSwitchPort(topology.NLBServiceTargetPort(l.scope))+`"`,
+				"the one service allow names the first leg")
+		}
+	}
+	assert.Equal(t, 1, allows, "the target's group admits only the first service ingress")
+	return []packetRow{
+		{Table: "Load_Balancer", Datapath: s.Router, Priority: 120, Match: fmt.Sprintf("ip4.dst == %s && tcp && tcp.dst == 80", s.VIP),
+			Action: "ct_lb_mark(backends=" + s.Backend + ")", Role: "gateway"},
+		{Table: "ACL", Datapath: l.target, Direction: "to-lport", Priority: 900, Match: "outport == @" + l.policy.pg, Action: "drop", Role: "target"},
+	}
+}
+
+// removeSecond detaches the second path of f from the tenant router and the
+// backend switch and deletes its roots in one transaction. Its ports, routes
+// and gateway rows go with the rows that held them.
+func (l *nlbLab) removeSecond(ctx context.Context, f packetFixture) error {
+	s := f.Second
+	one := func(table, name string) (any, error) {
+		rows, err := l.selectRows(ctx, table, "name", ovsdb.ConditionEqual, name)
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) != 1 {
+			return nil, fmt.Errorf("%s %s: %d rows", table, name, len(rows))
+		}
+		return rows[0]["_uuid"], nil
+	}
+	ten, err := one("Logical_Router_Port", s.TenantPort)
+	if err != nil {
+		return err
+	}
+	leg, err := one("Logical_Switch_Port", s.LegPort)
+	if err != nil {
+		return err
+	}
+	routes, err := l.selectRows(ctx, "Logical_Router_Static_Route", "ip_prefix", ovsdb.ConditionEqual, s.VIP+"/32")
+	if err != nil {
+		return err
+	}
+	vip := make([]any, 0, len(routes))
+	for _, r := range routes {
+		vip = append(vip, r["_uuid"])
+	}
+	ops := []ovsdb.Operation{
+		{Op: ovsdb.OperationMutate, Table: "Logical_Router", Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: l.tenant}},
+			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: ovsdb.OvsSet{GoSet: []any{ten}}},
+				{Column: "static_routes", Mutator: ovsdb.MutateOperationDelete, Value: ovsdb.OvsSet{GoSet: vip}}}},
+		{Op: ovsdb.OperationMutate, Table: "Logical_Switch", Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: l.target}},
+			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: ovsdb.OvsSet{GoSet: []any{leg}}}}},
+	}
+	for _, r := range f.roots() {
+		if v, ok := r.value.(string); ok && slices.Contains([]string{s.Router, s.Transit, s.LB}, v) {
+			ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table, Where: []ovsdb.Condition{{Column: r.column, Function: r.fn, Value: r.value}}})
+		}
+	}
+	res, err := l.raw.Transact(ctx, ops...)
+	if err == nil {
+		_, err = ovsdb.CheckOperationResults(res, ops)
+	}
+	if err != nil {
+		return fmt.Errorf("remove the second path: %w", err)
+	}
+	for _, chk := range []struct{ table, name string }{{"Logical_Router_Port", s.TenantPort}, {"Logical_Router_Port", s.Leg},
+		{"Logical_Switch_Port", s.LegPort}, {"Logical_Router", s.Router}, {"Logical_Switch", s.Transit}, {"Load_Balancer", s.LB}} {
+		left, err := l.selectRows(ctx, chk.table, "name", ovsdb.ConditionEqual, chk.name)
+		if err != nil {
+			return err
+		}
+		if len(left) != 0 {
+			return fmt.Errorf("the second path keeps %s %s", chk.table, chk.name)
+		}
+	}
+	return nil
+}
+
+// packetRun is one normal-API fixture of a packet case and its stage state.
+type packetRun struct {
+	t         *testing.T
+	h         *ovnCreateHarness
+	lab       *nlbLab
+	snat      packetSNAT
+	src       *fixtureNLBSource
+	c         *reconcile.NLBCandidate
+	pl        policyLab
+	f         packetFixture
+	enis      map[string]uint64
+	installed labState
+	published labState
+	id        packetPolicyID
+	rows      []packetRow
+}
+
+// newPacketRun is a fixture in its own harness, with its own stores and
+// admission slot, and distinct mapped and backend subnets.
+func newPacketRun(t *testing.T) *packetRun {
 	h := newOVNCreateHarness(t)
 	h.backendSubnet = h.subnet2ID
-	lab := newNLBLab(h)
-	ho := newPacketHandoff(t)
-	snat := packetSNATFromEnv(t)
-	baseline := lab.content(t.Context())
-	ho.post("baseline", baseline)
-	enis := h.state(ec2vpc.KVBucketENIs)
+	return &packetRun{t: t, h: h, lab: newNLBLab(h), snat: packetSNATFromEnv(t)}
+}
 
-	p, src, _ := h.writeFixture()
-	c := h.oneTarget(p, src)
-	lab.cleanupPacket(c, snat)
-	lab.seed(c)
-	pl := lab.seedPolicy(c)
-	f := lab.seedPacket(c, snat)
-	ho.compare("seeded", baseline, lab.content(t.Context()), f)
-	ho.post("seeded", f)
-	ho.awaitOK("seeded")
+// seed creates the fixture through the normal API, registers its teardown
+// and seeds its Northbound rows. The ENI snapshot is taken before the create.
+func (r *packetRun) seed() {
+	r.enis = r.h.state(ec2vpc.KVBucketENIs)
+	p, src, _ := r.h.writeFixture()
+	r.src, r.c = src, r.h.oneTarget(p, src)
+	r.lab.cleanupPacket(r.c, r.snat)
+	r.lab.seed(r.c)
+	r.pl = r.lab.seedPolicy(r.c)
+	r.f = r.lab.seedPacket(r.c, r.snat)
+}
 
-	installed := lab.installed(src, c, pl)
-	ho.compare("installed", baseline, lab.content(t.Context()), f)
-	id, rows := lab.policyRequest(c, installed)
-	ho.post("observe", map[string]any{"observe": id, "rows": rows, "fixture": f})
-	dry := lab.observe(c)
-	ack := ho.await("observe", packetAck{Stage: "observe", OK: true, Evidence: []string{"dry run: the fixture's Northbound rows, no installed flows"},
-		Observed: &packetPolicyID{Scope: dry.Scope, AllocationToken: dry.AllocationToken, OwnerRevision: dry.OwnerRevision,
-			Digest: dry.Digest, Policy: dry.Policy}})
-	observed, err := observationFromAck(id, ack)
-	require.NoError(t, err)
+// install closes the topology and installs the policy with one elected pass.
+func (r *packetRun) install() {
+	r.installed = r.lab.installed(r.src, r.c, r.pl)
+	r.id, r.rows = r.lab.policyRequest(r.c, r.installed)
+}
 
-	rx := lab.receiver()
-	w, a := h.observedLoop(src, rx, lab.policyInput(c, pl), observed)
+// dryObserved is the fixture's own observation, the answer of a dry run.
+func (r *packetRun) dryObserved() *packetPolicyID {
+	o := r.lab.observe(r.c)
+	return &packetPolicyID{Scope: o.Scope, AllocationToken: o.AllocationToken, OwnerRevision: o.OwnerRevision, Digest: o.Digest, Policy: o.Policy}
+}
+
+// publish runs one guarded elected publication with the observation and
+// checks the VIP route, the responder and that no appliance was allocated.
+func (r *packetRun) publish(observed *reconcile.NLBPolicyObservation) {
+	t := r.t
+	t.Helper()
+	rx := r.lab.receiver()
+	w, a := r.h.observedLoop(r.src, rx, r.lab.policyInput(r.c, r.pl), observed)
 	a.trigger <- struct{}{}
 	res := w.await(t, intentDeadline, "the publishing pass")
 	require.NoError(t, res.err)
 	a.stop()
 	assert.Equal(t, 1, rx.applied(), "one transaction publishes the route and the responder")
-	published := lab.state(rx.NLBWriter)
-	rest := lab.requirePublished(published, c, seedProxy)
-	lab.requireEffect(rest, c, res.grant, lab.policyBackend())
-	assert.Equal(t, withoutStatus(installed).Graph, withoutStatus(rest).Graph, "the topology and policy rows are unchanged")
-	assert.Equal(t, installed.Tenant, rest.Tenant, "the tenant router gains only the VIP route")
-	requireNoAppliance(h, enis)
-	scoped := ho.compare("published", baseline, lab.content(t.Context()), f)
+	r.published = r.lab.state(rx.NLBWriter)
+	rest := r.lab.requirePublished(r.published, r.c, seedProxy)
+	r.lab.requireEffect(rest, r.c, res.grant, r.lab.policyBackend())
+	assert.Equal(t, withoutStatus(r.installed).Graph, withoutStatus(rest).Graph, "the topology and policy rows are unchanged")
+	assert.Equal(t, r.installed.Tenant, rest.Tenant, "the tenant router gains only the VIP route")
+	requireNoAppliance(r.h, r.enis)
+}
+
+// withdraw removes only the VIP route and responder, and keeps the unrelated
+// proxy entry and the ordinary tenant route.
+func (r *packetRun) withdraw() {
+	t, l := r.t, r.lab
+	t.Helper()
+	ordinary := l.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: l.tenantRoute(r.installed)})
+	l.withdrawVIP(r.published, r.c)
+	l.requireClosedVIP(r.c)
+	assert.Empty(t, l.vipRouteRows(r.c), "the withdrawal leaves no route row to the VIP")
+	assert.Equal(t, l.proxyOptions(r.c, seedProxy), l.mappedOptions(), "the unrelated proxy entry and the router port option stay")
+	assert.Equal(t, ordinary, l.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: l.tenantRoute(r.installed)}),
+		"the ordinary tenant route stays")
+	withdrawn := l.state(l.connect())
+	assert.Equal(t, r.published.Routers, withdrawn.Routers, "the withdrawal keeps the witness")
+	withdrawn.Routers = r.installed.Routers
+	assert.Equal(t, withoutStatus(r.installed), withoutStatus(withdrawn), "the withdrawal removes only the VIP route and responder")
+}
+
+// observeOne posts the observation request of r and returns the accepted observation.
+func (r *packetRun) observeOne(ho *packetHandoff) *reconcile.NLBPolicyObservation {
+	ho.post("observe", map[string]any{"observe": r.id, "rows": r.rows, "fixture": r.f})
+	ack := ho.await("observe", packetAck{Stage: "observe", OK: true, Evidence: []string{"dry run: the fixture's Northbound rows, no installed flows"},
+		Observed: r.dryObserved()})
+	observed, err := observationFromAck(r.id, ack)
+	require.NoError(r.t, err)
+	return observed
+}
+
+// The packet qualification of one fixed fixture with distinct mapped and
+// backend subnets: ordinary SNAT, closed policy, the observation of the
+// installed policy, one guarded publication, the probes, the scoped
+// withdrawal and the teardown, each compared with a complete baseline.
+func TestOVNFixturePacket_PublishProbeAndWithdraw(t *testing.T) {
+	r := newPacketRun(t)
+	ho := newPacketHandoff(t)
+	baseline := r.lab.content(t.Context())
+	ho.post("baseline", baseline)
+
+	r.seed()
+	ho.compare("seeded", baseline, r.lab.content(t.Context()), r.f)
+	ho.post("seeded", r.f)
+	ho.awaitOK("seeded")
+
+	r.install()
+	ho.compare("installed", baseline, r.lab.content(t.Context()), r.f)
+	r.publish(r.observeOne(ho))
+	scoped := ho.compare("published", baseline, r.lab.content(t.Context()), r.f)
 	require.NotEmpty(t, scoped)
-	ho.post("published", map[string]any{"fixture": f, "observe": id})
+	ho.post("published", map[string]any{"fixture": r.f, "observe": r.id})
 	ho.awaitOK("published")
 
-	ordinary := lab.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: lab.tenantRoute(installed)})
-	lab.withdrawVIP(published, c)
-	lab.requireClosedVIP(c)
-	assert.Empty(t, lab.vipRouteRows(c), "the withdrawal leaves no route row to the VIP")
-	assert.Equal(t, lab.proxyOptions(c, seedProxy), lab.mappedOptions(), "the unrelated proxy entry and the router port option stay")
-	assert.Equal(t, ordinary, lab.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: lab.tenantRoute(installed)}),
-		"the ordinary tenant route stays")
-	withdrawn := lab.state(rx.NLBWriter)
-	assert.Equal(t, published.Routers, withdrawn.Routers, "the withdrawal keeps the witness")
-	withdrawn.Routers = installed.Routers
-	assert.Equal(t, withoutStatus(installed), withoutStatus(withdrawn), "the withdrawal removes only the VIP route and responder")
-	ho.compare("withdrawn", baseline, lab.content(t.Context()), f)
-	ho.post("withdrawn", f)
+	r.withdraw()
+	ho.compare("withdrawn", baseline, r.lab.content(t.Context()), r.f)
+	ho.post("withdrawn", r.f)
 	ho.awaitOK("withdrawn")
 
-	require.NoError(t, lab.teardown(t.Context(), f))
-	final := lab.content(t.Context())
-	scoped = ho.compare("final", baseline, final, f)
+	require.NoError(t, r.lab.teardown(t.Context(), r.f))
+	scoped = ho.compare("final", baseline, r.lab.content(t.Context()), r.f)
 	assert.Empty(t, scoped, "the teardown leaves no fixture row and restores every touched row")
-	ho.post("done", map[string]any{"fixture": f, "scoped_changes": len(scoped)})
+	ho.post("done", map[string]any{"fixture": r.f, "scoped_changes": len(scoped)})
+}
+
+// A second, test-owned service ingress to the same backend is rejected at
+// the target's group check. The fixture admits one load balancer per VPC,
+// so the second path is seeded rows, removed before the withdrawal.
+func TestOVNFixturePacket_SecondIngressRejectedAtTarget(t *testing.T) {
+	r := newPacketRun(t)
+	ho := newPacketHandoff(t)
+	baseline := r.lab.content(t.Context())
+	ho.post("baseline", baseline)
+
+	r.lab.planSecond()
+	r.seed()
+	require.NotNil(t, r.f.Second, "the second path's names are recorded before the first write")
+	ho.compare("seeded", baseline, r.lab.content(t.Context()), r.f)
+	ho.post("seeded", r.f)
+	ho.awaitOK("seeded")
+
+	r.install()
+	ho.compare("installed", baseline, r.lab.content(t.Context()), r.f)
+	r.publish(r.observeOne(ho))
+	ho.compare("published", baseline, r.lab.content(t.Context()), r.f)
+
+	before := r.lab.content(t.Context())
+	r.lab.seedSecond(r.f)
+	second := r.lab.requireSecond(r.c, r.f)
+	ho.compare("second", baseline, r.lab.content(t.Context()), r.f)
+	ho.post("second", map[string]any{"rows": second, "fixture": r.f})
+	ho.awaitOK("second")
+	ho.post("published", map[string]any{"fixture": r.f, "observe": r.id})
+	ho.awaitOK("published")
+
+	require.NoError(t, r.lab.removeSecond(t.Context(), r.f))
+	scoped, _ := diffContent(before, r.lab.content(t.Context()), r.f.markers())
+	assert.Empty(t, scoped, "the removal of the second path restores every fixture row")
+	ho.compare("second-removed", baseline, r.lab.content(t.Context()), r.f)
+
+	r.withdraw()
+	ho.compare("withdrawn", baseline, r.lab.content(t.Context()), r.f)
+	ho.post("withdrawn", r.f)
+	ho.awaitOK("withdrawn")
+
+	require.NoError(t, r.lab.teardown(t.Context(), r.f))
+	scoped = ho.compare("final", baseline, r.lab.content(t.Context()), r.f)
+	assert.Empty(t, scoped, "the teardown leaves no fixture row and restores every touched row")
+	ho.post("done", map[string]any{"fixture": r.f, "scoped_changes": len(scoped)})
+}
+
+// Two independent normal-API fixtures in VPCs with identical addresses, VIPs,
+// MACs and transit networks are published at once. Each keeps its own rows,
+// and neither fixture's rows reference the other's.
+func TestOVNFixturePacket_OverlappingVPCsStayIsolated(t *testing.T) {
+	a, b := newPacketRun(t), newPacketRun(t)
+	ho := newPacketHandoff(t)
+	baseline := a.lab.content(t.Context())
+	ho.post("baseline", baseline)
+
+	a.seed()
+	b.seed()
+	both := func() packetFixture {
+		f := a.f
+		f.Overlap = &b.f
+		return f
+	}
+	ho.compare("seeded", baseline, a.lab.content(t.Context()), a.f, b.f)
+	ho.post("seeded", both())
+	ho.awaitOK("seeded")
+
+	a.install()
+	b.install()
+	ho.compare("installed", baseline, a.lab.content(t.Context()), a.f, b.f)
+	ho.post("observe", map[string]any{"observe": a.id, "rows": a.rows, "fixture": both(),
+		"overlap": map[string]any{"observe": b.id, "rows": b.rows}})
+	ack := ho.await("observe", packetAck{Stage: "observe", OK: true, Evidence: []string{"dry run: the fixtures' Northbound rows, no installed flows"},
+		Observed: a.dryObserved(), Overlap: b.dryObserved()})
+	observedA, err := observationFromAck(a.id, ack)
+	require.NoError(t, err)
+	observedB, err := observationFromAck(b.id, packetAck{Stage: ack.Stage, OK: ack.OK, Evidence: ack.Evidence, Observed: ack.Overlap})
+	require.NoError(t, err)
+	a.publish(observedA)
+	b.publish(observedB)
+
+	requireOverlapIsolated(t, baseline, a.lab.content(t.Context()), a, b)
+	ho.compare("published", baseline, a.lab.content(t.Context()), a.f, b.f)
+	ho.post("published", map[string]any{"fixture": both(), "observe": a.id, "overlap_observe": b.id})
+	ho.awaitOK("published")
+
+	a.withdraw()
+	b.withdraw()
+	ho.compare("withdrawn", baseline, a.lab.content(t.Context()), a.f, b.f)
+	ho.post("withdrawn", both())
+	ho.awaitOK("withdrawn")
+
+	require.NoError(t, a.lab.teardown(t.Context(), a.f))
+	require.NoError(t, b.lab.teardown(t.Context(), b.f))
+	scoped := ho.compare("final", baseline, a.lab.content(t.Context()), a.f, b.f)
+	assert.Empty(t, scoped, "the teardown leaves no row of either fixture")
+	ho.post("done", map[string]any{"fixture": both(), "scoped_changes": len(scoped)})
+}
+
+// requireOverlapIsolated asserts that the two published fixtures use the same
+// addresses in different datapaths, and that the rows each one changed are
+// disjoint, so no row of one references a row of the other.
+func requireOverlapIsolated(t *testing.T, baseline, now nbContent, a, b *packetRun) {
+	t.Helper()
+	assert.Equal(t, a.c.VIP, b.c.VIP, "the same VIP")
+	assert.Equal(t, a.lab.policyBackend(), b.lab.policyBackend(), "the same backend tuple")
+	assert.Equal(t, a.published.LBs[0].Vips, b.published.LBs[0].Vips, "the same translation")
+	assert.NotEqual(t, a.f.VPC, b.f.VPC)
+	for _, pair := range [][2]string{{a.f.Scope, b.f.Scope}, {a.f.Tenant, b.f.Tenant}, {a.lab.target, b.lab.target},
+		{a.lab.mapped, b.lab.mapped}, {a.f.TargetPort, b.f.TargetPort}, {a.f.MappedClient, b.f.MappedClient}, {a.f.RoutedClient, b.f.RoutedClient}} {
+		assert.NotEqual(t, pair[0], pair[1], "each fixture has its own datapaths and ports")
+	}
+	scopedA, _ := diffContent(baseline, now, a.f.markers())
+	scopedB, _ := diffContent(baseline, now, b.f.markers())
+	require.NotEmpty(t, scopedA)
+	require.NotEmpty(t, scopedB)
+	ids := map[string]bool{}
+	for _, ch := range scopedA {
+		ids[ch.UUID] = true
+	}
+	for _, ch := range scopedB {
+		assert.False(t, ids[ch.UUID], "%s %s belongs to both fixtures", ch.Table, ch.UUID)
+	}
 }
 
 // A run that stops after any seed stage leaves the server as it found it.
 // The cleanup uses only the names recorded before each transaction, never a
 // stage's return value, as after a lost reply.
 func TestOVNFixturePacket_CleanupAfterPartialSeed(t *testing.T) {
-	for _, stage := range []string{"seed", "policy", "packet"} {
+	for _, stage := range []string{"seed", "policy", "packet", "second"} {
 		t.Run(stage, func(t *testing.T) {
 			h := newOVNCreateHarness(t)
 			h.backendSubnet = h.subnet2ID
@@ -827,12 +1224,18 @@ func TestOVNFixturePacket_CleanupAfterPartialSeed(t *testing.T) {
 			baseline := lab.content(t.Context())
 			p, src, _ := h.writeFixture()
 			c := h.oneTarget(p, src)
+			if stage == "second" {
+				lab.planSecond()
+			}
 			lab.seed(c)
 			if stage != "seed" {
 				lab.seedPolicy(c)
 			}
-			if stage == "packet" {
+			if stage == "packet" || stage == "second" {
 				lab.seedPacket(c, snat)
+			}
+			if stage == "second" {
+				lab.seedSecond(lab.packetFixture(c, snat))
 			}
 			f := lab.packetFixture(c, snat)
 			require.NotEmpty(t, lab.content(t.Context()).changes(baseline), "the stage writes rows")

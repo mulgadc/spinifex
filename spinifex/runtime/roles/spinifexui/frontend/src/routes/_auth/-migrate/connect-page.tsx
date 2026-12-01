@@ -282,24 +282,24 @@ function Connected({ connection }: { connection: Connection }) {
 function Start() {
   const create = useCreateConnection()
 
-  // The tab opens inside the click, so the browser does not block it, and
-  // goes to the AWS page once the template is saved.
-  function connect() {
+  // The tab opens inside the click, so the browser does not block it. Await
+  // the mutation: the new connection unmounts this view, which drops mutate's
+  // per-call callbacks and would leave the tab blank.
+  async function connect() {
     const tab = window.open("", "_blank")
 
-    create.mutate("aws-account", {
-      onSuccess: ({ Connection: created, TemplateBody }) => {
-        saveTextFile(created.TemplateFileName, TemplateBody)
+    try {
+      const { Connection: created, TemplateBody } =
+        await create.mutateAsync("aws-account")
+      saveTextFile(created.TemplateFileName, TemplateBody)
 
-        if (tab) {
-          tab.opener = null
-          tab.location.href = created.CreateStackUrl
-        }
-      },
-      onError: () => {
-        tab?.close()
-      },
-    })
+      if (tab) {
+        tab.opener = null
+        tab.location.href = created.CreateStackUrl
+      }
+    } catch {
+      tab?.close()
+    }
   }
 
   return (
@@ -318,7 +318,7 @@ function Start() {
         <Button
           data-testid="connect-aws"
           disabled={create.isPending}
-          onClick={connect}
+          onClick={() => void connect()}
         >
           Connect
         </Button>

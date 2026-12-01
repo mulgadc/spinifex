@@ -44,6 +44,8 @@ type discoveredNbdkit struct {
 	// LeaseEpoch is the epoch the process launched with; an adopted nbdkit
 	// keeps writing under it.
 	LeaseEpoch uint64
+	// ReadCacheMB is the read cache cap the process launched with.
+	ReadCacheMB int64
 }
 
 // scanNbdkitProcs walks procRoot for nbdkit-comm processes, parsing each
@@ -93,7 +95,10 @@ func parseNbdkitCmdline(cmdline []byte) (disc discoveredNbdkit, ok bool) {
 		volume, isVolume := strings.CutPrefix(arg, "volume=")
 		baseDir, isBaseDir := strings.CutPrefix(arg, "base_dir=")
 		epoch, isEpoch := strings.CutPrefix(arg, "lease_epoch=")
+		cacheMB, isCacheMB := strings.CutPrefix(arg, "read_cache_mb=")
 		switch {
+		case isCacheMB:
+			disc.ReadCacheMB, _ = strconv.ParseInt(cacheMB, 10, 64)
 		case isEpoch:
 			disc.LeaseEpoch, _ = strconv.ParseUint(epoch, 10, 64)
 		case arg == "--unix" && i+1 < len(args):
@@ -188,9 +193,10 @@ func rebuildMountedVolume(ctx context.Context, cfg *Config, nc *nats.Conn, disc 
 		Socket:    disc.Socket,
 		NBDURI:    nbdURI,
 		PID:       disc.PID,
-		VB:        vb,
-		OwnerSubs: ownerSubs,
-		Lease:     lease,
+		VB:          vb,
+		OwnerSubs:   ownerSubs,
+		Lease:       lease,
+		ReadCacheMB: disc.ReadCacheMB,
 	}, nil
 }
 

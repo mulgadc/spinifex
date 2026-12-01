@@ -1712,6 +1712,9 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		return ebsResponse, err
 	}
 
+	readCacheDir, readCacheMB := cfg.reserveReadCache(ctx, volumeName, vb.GetVolumeSize(), readOnly)
+	defer cfg.releaseReadCache(volumeName)
+
 	useTCP := cfg.NBDTransport == NBDTransportTCP
 
 	var nbdURI string
@@ -1777,6 +1780,8 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		ShardWAL:          cfg.ShardWAL,
 		GCEnabled:         cfg.GCEnabled,
 		WALBaseDir:        cfg.WALBaseDir,
+		ReadCacheDir:      readCacheDir,
+		ReadCacheMB:       readCacheMB,
 		EncryptionKeyFile: cfg.EncryptionKeyFile,
 		ReadOnly:          readOnly,
 		Threads:           cfg.Threads,
@@ -1871,8 +1876,9 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		PID:       pid,
 		VB:        vb,
 		OwnerSubs: ownerSubs,
-		ReadOnly:  readOnly,
-		Lease:     lease,
+		ReadOnly:    readOnly,
+		Lease:       lease,
+		ReadCacheMB: readCacheMB,
 	})
 	cfg.mu.Unlock()
 

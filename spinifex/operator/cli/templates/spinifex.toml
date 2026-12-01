@@ -131,6 +131,16 @@ gc_enabled = true
 # this at its own device keeps that traffic out of the WAL's queue. Unset
 # keeps the WAL under base_dir.
 #wal_base_dir = "/var/lib/spinifex-wal"
+#
+# read_cache: keep the chunk data that encrypted volumes read on local disk,
+# so repeated reads do not go to predastore. Each volume gets 25% of its size,
+# from 1 GiB to 16 GiB, and all volumes together use at most 20% of the
+# filesystem. Default true; false turns it off on this node.
+#read_cache = true
+#
+# read_cache_dir: where the read cache lives, in a viperblock-read-cache
+# subdirectory. Unset uses wal_base_dir, or base_dir when that is unset.
+#read_cache_dir = "/var/lib/spinifex-cache"
 {{- if .EncryptionKeyFile}}
 encryption_key_file = "{{.EncryptionKeyFile}}"
 {{- end}}

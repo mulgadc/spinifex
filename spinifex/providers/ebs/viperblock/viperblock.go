@@ -114,6 +114,9 @@ type MountedVolume struct {
 	// Lease is the cluster-wide claim on this volume, held for as long as the
 	// export is up and given back when this entry leaves cfg.MountedVolumes.
 	Lease *volumeLease
+
+	// ReadCacheMB is the read cache cap nbdkit was started with; 0 is none.
+	ReadCacheMB int64
 }
 
 // leaseGeneration is the epoch this export writes under, or 0 for a mount that
@@ -180,6 +183,18 @@ type Config struct {
 	// BaseDir, so a WAL fsync is not queued behind the node's other IO.
 	// Empty keeps the WAL under BaseDir.
 	WALBaseDir string
+
+	// ReadCache gives each encrypted, writable main volume a local read cache
+	// under ReadCacheDir (or WALBaseDir, or BaseDir).
+	ReadCache    bool
+	ReadCacheDir string
+
+	// readCacheMu orders read cache budget decisions; readCacheReserved holds
+	// the caps of mounts that have not yet joined MountedVolumes.
+	readCacheMu       sync.Mutex
+	readCacheReserved map[string]int64
+	// readCacheStatfs is statfs on the cache root; tests replace it.
+	readCacheStatfs func(path string) (total uint64, err error)
 
 	// EncryptionKeyFile is the path to the shared AES-256 master key for at-rest
 	// encryption. Empty → cleartext mode (legacy).
@@ -847,13 +862,14 @@ func (cfg *Config) Run(nc *nats.Conn) error {
 	}
 
 	slog.Info("Viperblock config", "shardwal", cfg.ShardWAL, "gc_enabled", cfg.GCEnabled,
-		"nbdkit_threads", cfg.Threads, "cache_size_mb", cfg.CacheSizeMB)
+		"nbdkit_threads", cfg.Threads, "cache_size_mb", cfg.CacheSizeMB, "read_cache", cfg.ReadCache)
 
 	if err := cfg.InitLeases(context.Background(), nc); err != nil {
 		return err
 	}
 
 	cfg.RecoverMountedVolumes(context.Background(), nc)
+	cfg.startReadCacheSweeper(context.Background())
 
 	slog.Info("Waiting for EBS events", "node", cfg.NodeName)
 

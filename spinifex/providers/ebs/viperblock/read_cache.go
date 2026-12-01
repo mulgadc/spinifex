@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -89,10 +91,8 @@ func (cfg *Config) checkReadCacheRoot(root string) error {
 		}
 		bases = append(bases, b)
 	}
-	for _, b := range bases {
-		if parent == b {
-			return nil
-		}
+	if slices.Contains(bases, parent) {
+		return nil
 	}
 	for _, b := range bases {
 		if within(parent, b) {
@@ -176,11 +176,8 @@ func (cfg *Config) releaseReadCache(volumeName string) {
 // its cache directory holds and the cap it runs with, so kept files count
 // until they are gone. Caller holds readCacheMu.
 func (cfg *Config) readCacheChargedMB(exclude string) (usedMB int64, cached int) {
-	charge := map[string]int64{}
+	charge := maps.Clone(cfg.readCacheAcct.usageMB)
 	capOf := map[string]int64{}
-	for name, mb := range cfg.readCacheAcct.usageMB {
-		charge[name] = mb
-	}
 	for name, mb := range cfg.readCacheAcct.liveMB {
 		capOf[name] = max(capOf[name], mb)
 	}

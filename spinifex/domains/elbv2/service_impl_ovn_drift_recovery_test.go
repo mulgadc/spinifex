@@ -16,8 +16,8 @@ import (
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
-	"github.com/stretchr/testify/assert"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 

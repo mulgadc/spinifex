@@ -90,14 +90,10 @@ ip xfrm state  | grep -c '^src'
 ip xfrm policy | grep -c '^src'
 ```
 
-**3. Clear the OVN and OVS flags by hand.** The reconciler returns early when IPsec is disabled, so it stops requesting encryption but never *clears* what it previously set. `NB_Global.ipsec` and `other_config:ipsec_encapsulation` are left reading `true` — inert, because nothing is left to act on them, but they make the control plane disagree with the config and mislead the next person to inspect it.
+**3. Clear the OVS flag by hand on every node.** The daemon sets `NB_Global.ipsec` to `false` when IPsec is off, but it never *clears* `other_config:ipsec_encapsulation`, which it previously set on each node.
+That key is left reading `true` — inert, because nothing is left to act on it, but it makes the node disagree with the config and misleads the next person to inspect it.
 
 ```bash
-# Use the NB raft endpoints. The local unix socket fails with
-# "database connection failed" on a clustered deployment.
-NBDB='tcp:10.2.0.2:6641,tcp:10.2.0.3:6641,tcp:10.2.0.4:6641'
-ovn-nbctl --db="$NBDB" set NB_Global . ipsec=false
-
 # On every node:
 ovs-vsctl remove Open_vSwitch . other_config ipsec_encapsulation
 ```
@@ -109,6 +105,9 @@ This step is manual today. It should move into the reconciler so that disabling 
 **4. Verify.**
 
 ```bash
+# Use the NB raft endpoints. The local unix socket fails with
+# "database connection failed" on a clustered deployment.
+NBDB='tcp:10.2.0.2:6641,tcp:10.2.0.3:6641,tcp:10.2.0.4:6641'
 ovn-nbctl --db="$NBDB" get NB_Global . ipsec     # false
 ovs-vsctl get Open_vSwitch . other_config        # no ipsec_encapsulation key
 systemctl is-active openvswitch-ipsec            # inactive

@@ -125,7 +125,12 @@ aws ec2 modify-instance-attribute \
 
 ## Instance Metadata Options
 
-IMDSv2 is always enforced — `--http-tokens optional` and `--http-endpoint disabled` are rejected with `UnsupportedOperation`, matching AWS account-level IMDSv2 enforcement. The hop limit is adjustable (raise it for containerised workloads that reach IMDS through an extra network hop):
+An instance requires IMDSv2 by default.
+An instance launched from a Windows image permits IMDSv1 by default, because cloudbase-init cannot use IMDSv2 tokens.
+To permit IMDSv1 on one instance, set `--http-tokens optional` at launch or with `modify-instance-metadata-options`, as on AWS.
+AWS also accepts `--http-endpoint disabled`, `--http-protocol-ipv6 enabled` and `--instance-metadata-tags enabled`, but Spinifex rejects them with `UnsupportedOperation`.
+You can change the hop limit (1 to 64).
+Raise it for containerised workloads that reach IMDS through an extra network hop:
 
 ```bash
 aws ec2 modify-instance-metadata-options \
@@ -187,7 +192,9 @@ Known limits:
 
 ## Instance Types
 
-List instance types available on the current host. The catalog is generated from the host CPU (Intel, AMD, or ARM) and includes burstable (t-family), general purpose (m-family), compute optimised (c-family), and memory optimised (r-family) types.
+List the instance types that the nodes of the cluster offer.
+Each node generates its catalog from its CPU (Intel, AMD, or ARM), with burstable (t-family), general purpose (m-family), compute optimised (c-family), and memory optimised (r-family) types.
+A node with GPU passthrough enabled also offers GPU types (see [GPU Passthrough](/docs/gpu-passthrough)).
 
 ```bash
 aws ec2 describe-instance-types

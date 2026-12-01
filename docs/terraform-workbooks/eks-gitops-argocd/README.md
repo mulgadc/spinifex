@@ -64,8 +64,8 @@ Terraform manages the cluster, the addons, the ACM cert, and the HTTPS Ingress; 
 | VPC + subnets | `eks-gitops-*` | Public/private network (10.32.0.0/16) with a NAT gateway |
 | IAM Roles | `eks-gitops-cluster-role`, `-node-role`, `-viewer` | Control-plane, worker, and read-only viewer roles |
 | ECR Repository | `spinifex-demo` | Holds the demo image the workers pull |
-| EKS Cluster | `eks-gitops` | Public + private endpoints; `managed-ingress=false` |
-| Node Group | `workers` | `node_desired_size` `t3.large` worker(s) — 1 or 3 |
+| EKS Cluster | `eks-gitops` | Public + private endpoints |
+| Node Group | `workers` | `node_desired_size` `t3.medium` worker(s) — 1 or 3 |
 | Addons | `aws-load-balancer-controller`, `argocd`, `aws-ebs-csi-driver` | Ingress, GitOps delivery, persistent storage |
 | ACM Certificate | `eks-gitops-ingress` | Self-signed, imported; on the HTTPS listener |
 | Access Entry + Assoc. | `eks-gitops-viewer` → `AmazonEKSViewPolicy` | Read-only, cluster scope |
@@ -254,8 +254,6 @@ The LBC populates `status.loadBalancer` once it provisions the ALB. Check the ad
 kubectl describe ingress spinifex-demo
 kubectl -n kube-system logs deploy/aws-load-balancer-controller --tail=50
 ```
-
-Confirm the cluster carries `spinifex.io/managed-ingress = "false"` so the LBC owns ingress.
 
 If the controller logs show `FailedBuildModel ... DescribeAvailabilityZones ... 403 ... UnauthorizedOperation`, the node role is missing the LBC permissions. The controller runs with the node instance-profile credentials, so the `${var.cluster_name}-node-lbc` policy (`aws_iam_policy.node_lbc`) must be attached to the node role — re-run `tofu apply` on the parent module if it was provisioned before that policy existed.
 

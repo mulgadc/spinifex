@@ -100,12 +100,13 @@ aws iam create-role --role-name app-server \
           "Action": "sts:AssumeRole"
         }
       ]
-    },
-    "Description": "Role for app servers",
-    "MaxSessionDuration": 3600
+    }
   }
 }
 ```
+
+The `create-role` response does not include `Description` or `MaxSessionDuration`.
+Use `get-role` to see them.
 
 To let a user (rather than EC2) assume the role, trust an `AWS` principal instead:
 
@@ -122,7 +123,9 @@ To let a user (rather than EC2) assume the role, trust an `AWS` principal instea
 }
 ```
 
-**Trust policy validation:** Spinifex rejects `NotPrincipal`, `NotAction`, empty `Principal` blocks, and empty-string `Action` elements at write time with `MalformedPolicyDocument`. `Condition` blocks are rejected except the `StringEquals` form used for web identity federation.
+**Trust policy validation:** Spinifex rejects `NotPrincipal`, `NotAction`, empty `Principal` blocks, and empty-string `Action` elements at write time with `MalformedPolicyDocument`.
+A `Condition` block is accepted only on a statement whose `Action` is exactly `sts:AssumeRoleWithWebIdentity` (`StringEquals` or `StringLike`) or exactly `sts:AssumeRole` (`StringEquals` on `aws:SourceAccount` only).
+All other `Condition` blocks are rejected.
 
 ### Get, List, and Update Roles
 
@@ -204,7 +207,9 @@ aws iam remove-role-from-instance-profile \
 
 ## Launching an Instance with a Role
 
-Pass the profile by name (or ARN) at launch:
+Pass the profile by name (or ARN) at launch.
+If the profile contains a role, the caller needs `iam:PassRole` on that role, as in AWS.
+The same check applies to `associate-iam-instance-profile` and `replace-iam-instance-profile-association`.
 
 ```bash
 aws ec2 run-instances \
@@ -329,7 +334,7 @@ aws iam delete-role --role-name app-server
 
 ### MalformedPolicyDocument When Creating a Role
 
-The trust policy is invalid. In addition to the JSON checks that apply to all policies, trust policies must not use `NotPrincipal`, `NotAction`, an empty `Principal` block, or an empty-string `Action`. `Condition` blocks are rejected except `StringEquals` conditions used with web identity federation.
+The trust policy is invalid. In addition to the JSON checks that apply to all policies, trust policies must not use `NotPrincipal`, `NotAction`, an empty `Principal` block, or an empty-string `Action`. `Condition` blocks are rejected except on statements whose `Action` is exactly `sts:AssumeRoleWithWebIdentity` (`StringEquals` or `StringLike`) or exactly `sts:AssumeRole` (`StringEquals` on `aws:SourceAccount`).
 
 ### DeleteConflict When Deleting a Role
 

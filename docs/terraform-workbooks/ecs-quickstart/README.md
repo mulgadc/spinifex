@@ -89,7 +89,8 @@ aws ecs describe-services --cluster ecs-quickstart --services ecs-quickstart-web
   --query 'services[0].[runningCount,desiredCount]'
 ```
 
-The ALB DNS name ends in `.elb.spinifex.local` and does not resolve from your host. Fetch its public IP and curl it:
+The ALB DNS name ends in `.elb.spx3.net` by default, and only the cluster nodes can resolve it.
+To get an address that you can use from all hosts, fetch its public IP and curl it:
 
 ```bash
 aws elbv2 describe-load-balancers --names ecs-quickstart-alb \
@@ -125,8 +126,6 @@ tofu destroy -var 'gateway_url=https://<host-lan-ip>:9999'
 **Container instances never register.** The agent registers over the gateway, not a managed endpoint. Confirm `gateway_url` is the host's **LAN-reachable** IP (not `127.0.0.1`) and that `gateway_ca_cert_path` points at the real gateway CA. Because `cloud-init write_files` runs once per instance, a corrected user-data needs an instance **replacement** — `tofu apply -replace='aws_instance.node[0]'` — not an in-place modify.
 
 **`apply` fails resolving the AMI.** The `spinifex-ecs-node` image is not imported, or its `spinifex:managed-by=ecs` tag is missing. Re-run the `describe-images` check in Prerequisites.
-
-**`MissingParameter` on the instance.** The gateway's `RunInstances` requires a `KeyName`; the workbook generates a key pair for you, so this only appears if you have stripped that out.
 
 **Service `runningCount` stays below `desiredCount`.** No instance has free capacity, or tasks cannot pull the image. Confirm at least one `ACTIVE` container instance and that the subnets have an Internet Gateway route.
 

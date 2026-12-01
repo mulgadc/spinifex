@@ -37,8 +37,8 @@ resources:
 - [Approach](#approach)
 - [1. Media in Scope](#1-media-in-scope)
 - [2. Sanitization Method Selection](#2-sanitization-method-selection)
-- [3. Volume-Level Sanitization — Before Reuse (MP.L1-3.8.3 [b])](#3-volume-level-sanitization-before-reuse-mpl1-383-b)
-- [4. Whole-Drive and Node Decommissioning — Before Disposal (MP.L1-3.8.3 [a])](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a)
+- [3. Volume-Level Sanitization: Before Reuse (MP.L1-3.8.3 [b])](#3-volume-level-sanitization-before-reuse-mpl1-383-b)
+- [4. Whole-Drive and Node Decommissioning: Before Disposal (MP.L1-3.8.3 [a])](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a)
 - [5. Key Destruction](#5-key-destruction)
 - [6. Removable and Backup Media](#6-removable-and-backup-media)
 - [7. Evidence and Record Keeping](#7-evidence-and-record-keeping)
@@ -62,7 +62,7 @@ resources:
 
 NIST SP 800-88 Rev 1 defines three sanitization categories — **Clear**, **Purge**, and **Destroy** — chosen by the confidentiality of the data and whether the medium will leave the operator's control. Spinifex discharges MP.L1-3.8.3 along two tracks:
 
-1. **Volume-level sanitization** for EBS volumes and VM disks returning to the free pool. Handled in-platform by **cryptographic erase** — the per-volume data encryption key (DEK) is deleted, rendering the ciphertext in Predastore irrecoverable. This is the NIST SP 800-88 **Purge**-level method for encrypted media.
+1. **Volume-level deletion** for EBS volumes and VM disks returning to the free pool. Spinifex deletes the volume's objects from Predastore. All volumes are encrypted under one cluster-wide key and no per-volume key exists, so deletion is not cryptographic erase. See [§3](#3-volume-level-sanitization-before-reuse-mpl1-383-b).
 2. **Whole-drive sanitization** for physical media leaving a Spinifex node — drive replacement, node retirement, warranty return, resale, or destruction. The operator runs the sanitization; Spinifex does not and cannot reach the firmware commands required. This guide prescribes the method per media type and the records to keep.
 
 The key principle: every piece of media that ever held plaintext FCI (or keys that wrapped FCI ciphertext) must be sanitized to at least **Purge** before release for reuse, and to **Purge** or **Destroy** before leaving operator control. When in doubt, Destroy.
@@ -73,12 +73,12 @@ Any medium in any of these roles on a Spinifex node has held, or may have held, 
 
 | Medium | Typical hardware | Contents |
 |--------|------------------|----------|
-| Node system disk | NVMe/SATA SSD | `/etc/spinifex/master.key`, cluster CA key, per-node TLS keys, service configs, logs, journal, swap. |
-| Viperblock WAL device | NVMe/SATA SSD | Plaintext of in-flight block writes before chunking. High-churn, short residency, but FCI lands here. |
+| Node system disk | NVMe/SATA SSD | `/etc/spinifex/master.key`, the volume key (`/etc/spinifex/viperblock/encryption.key`), the Predastore key (`/etc/spinifex/predastore/encryption.key`), cluster CA key, per-node TLS keys, service configs, logs, journal, swap. |
+| Viperblock WAL device | NVMe/SATA SSD | Encrypted block writes that are not yet uploaded to Predastore. High-churn, short residency, but FCI lands here. |
 | Viperblock chunk cache / local backing | NVMe/SATA SSD or HDD | Encrypted volume chunks. |
 | Predastore object store | NVMe/SATA SSD or HDD | All S3 object data — AMIs, snapshots, user-uploaded artifacts, IAM state files, tenant data. |
-| NATS JetStream disk | NVMe/SATA SSD | IAM NATS token, cluster metadata, pending job state, NATS KV entries (including wrapped DEKs). |
-| Removable master-key media | USB flash token, HSM, smart card | Master encryption key (USB-mount path). Destroying this sanitizes every DEK-encrypted volume cluster-wide. |
+| NATS JetStream disk | NVMe/SATA SSD | IAM NATS token, cluster metadata, pending job state, NATS KV entries. |
+| Removable key media | USB flash token, HSM, smart card | A copy of a key file that the operator keeps off the node, for example a backup of the volume key. |
 | Backup media | LTO tape, removable HDD/SSD, off-site cloud backup | Any of the above, point-in-time. |
 | BMC / iDRAC / iLO storage | Embedded flash | Console recordings, SEL logs, BMC credentials, cached operator certificates. Sanitize via the BMC "Reset to defaults" / "Erase user data" command before disposal. |
 | Switch / router config storage | Embedded flash | Cluster VLAN, management IPs, ACLs. Operator network kit, out of Spinifex scope but noted for completeness. |
@@ -92,7 +92,7 @@ The method depends on (a) media type and (b) whether the media remains inside th
 
 | Scenario | Minimum method | Reference |
 |----------|----------------|-----------|
-| Encrypted volume returning to free pool, DEK deletable | **Cryptographic Erase** (Purge) via DEK deletion | [§3](#3-volume-level-sanitization-before-reuse-mpl1-383-b) |
+| Volume returning to free pool | No in-platform Purge. The API deletes the volume's objects, but the ciphertext stays on the drive. | [§3](#3-volume-level-sanitization-before-reuse-mpl1-383-b) |
 | SSD / NVMe leaving the node | **Cryptographic Erase** + **Purge** (SANITIZE block-erase or ATA Secure Erase) | [§4.1](#41-nvme-ssd) |
 | Magnetic HDD leaving the node, operational | **Purge** (single-pass overwrite with verify, or ATA Secure Erase on drives that support it) | [§4.3](#43-hdd) |
 | Magnetic HDD leaving the node, faulty (not writable) | **Destroy** (degauss followed by shred/incinerate) | [§4.3](#43-hdd) |
@@ -101,29 +101,36 @@ The method depends on (a) media type and (b) whether the media remains inside th
 | Optical write-once | **Destroy** (shred/incinerate) | [§6](#6-removable-and-backup-media) |
 | BMC / switch flash | Vendor "factory reset + erase user data"; Destroy chip if procedure is not available | [§1](#1-media-in-scope) |
 
-**Cryptographic erase is only valid when** the key was generated and handled under modern cryptographic hygiene (AES-256 or equivalent, key never exfiltrated, key store itself sanitized) and the encrypted data was not also written anywhere in plaintext. For Spinifex volumes these conditions hold.
+**Cryptographic erase is only valid when** the key was generated and handled under modern cryptographic hygiene (AES-256 or equivalent, key never exfiltrated, key store itself sanitized) and the encrypted data was not also written anywhere in plaintext. For Spinifex volumes, cryptographic erase is possible only when every copy of the cluster-wide volume key is destroyed (see [§5](#5-key-destruction)), which erases every volume of the cluster at once.
 
 **Self-encrypting drives (SEDs)** support a single-command cryptographic erase via the TCG Opal "RevertSP" / `sedutil-cli --revertNoErase` or the ATA `SECURITY ERASE UNIT ENHANCED` that triggers the on-drive MEK rotation. When using an SED as a node system or data disk, record the SED model and method in the decommissioning procedure.
 
-## 3. Volume-Level Sanitization — Before Reuse (MP.L1-3.8.3 [b])
+## 3. Volume-Level Sanitization: Before Reuse (MP.L1-3.8.3 [b])
 
 Applies to EBS volumes, AMIs, and snapshots whose underlying storage will be reused for a different tenant or workload.
 
-### 3.1 Cryptographic Erase via DEK Deletion
+### 3.1 Deletion of Volumes and Snapshots
 
-Deletion is sanitization:
+Deletion does not destroy a key:
 
-- `DeleteVolume` removes the wrapped DEK from NATS KV. The chunks in Predastore remain but are unrecoverable ciphertext. No further operator action is required.
-- `TerminateInstances` with the default `DeleteOnTermination=true` on root volumes performs the same cryptographic erase for the terminated instance's root.
-- `DeleteSnapshot` removes the snapshot's DEK wrapper; the underlying chunks become irrecoverable ciphertext.
+- `DeleteVolume` records the volume as `deleting` and returns. A reaper then removes the volume's local WAL directory and deletes the volume's objects from Predastore.
+- `TerminateInstances` with the default `DeleteOnTermination=true` on root volumes sends the root volume through the same deletion.
+- `DeleteSnapshot` deletes the snapshot's objects from Predastore.
 
-This is the sanitization-before-reuse path for every in-platform object. Operators do not need to take separate action — the API call is the sanitization.
+Every volume and snapshot in a cluster is encrypted with AES-256-GCM under one key, `/etc/spinifex/viperblock/encryption.key`, and every node holds a copy.
+There is no per-volume key to delete.
+Thus a deleted volume's ciphertext stays readable to a person who has the drive and the keys in [§5](#5-key-destruction), until the space is reused.
+The API call is not cryptographic erase.
 
 ### 3.2 What Happens to the Physical Storage
 
-Cryptographic erase leaves ciphertext chunks in Predastore. These chunks are eventually overwritten as new volumes reuse the space. For CMMC purposes, the ciphertext without the DEK satisfies Purge. The underlying drive still requires whole-drive sanitization when it eventually leaves the cluster — see [§4](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a).
+Predastore marks the shards of a deleted object as dead space.
+Compaction later moves the live data out of a mostly dead segment file and removes that file.
+Neither step overwrites the old bytes, so the encrypted shards stay on the drive until the filesystem reuses those blocks.
+Predastore also encrypts its shards with a per-node key, `/etc/spinifex/predastore/encryption.key`.
+The underlying drive still requires whole-drive sanitization when it eventually leaves the cluster — see [§4](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a).
 
-## 4. Whole-Drive and Node Decommissioning — Before Disposal (MP.L1-3.8.3 [a])
+## 4. Whole-Drive and Node Decommissioning: Before Disposal (MP.L1-3.8.3 [a])
 
 Applies when a physical drive — or a whole node — leaves the Spinifex cluster: drive swap, node retirement, warranty return, resale, recycling, destruction.
 
@@ -193,8 +200,8 @@ Third-party destruction vendors must provide a certificate of destruction listin
 
 When retiring a whole node:
 
-1. **Drain** — migrate or terminate all instances hosted on the node; confirm Predastore and Viperblock roles are reassigned if the node held one. Volume DEKs of terminated instances are already cryptographically erased per [§3.1](#31-cryptographic-erase-via-dek-deletion).
-2. **Deregister** — raise a change ticket; the operator removes the node from the cluster (`spx admin node remove`) so NATS routes, OVN chassis, and predastore distributed membership drop it.
+1. **Drain** — migrate or terminate all instances hosted on the node; confirm Predastore and Viperblock roles are reassigned if the node held one. Deleted volumes are not cryptographically erased; see [§3.1](#31-deletion-of-volumes-and-snapshots).
+2. **Deregister** — raise a change ticket. Spinifex has no command that removes a node from a formed cluster, so the NATS routes, OVN chassis and Predastore membership of the other nodes still name it. Record this in the ticket.
 3. **Stop services and unmount** — `systemctl stop 'spinifex-*'`, `nbdkit` sessions, OVN agent. Confirm `/run/spinifex/nbd/` is empty.
 4. **Destroy on-disk keys** — see [§5](#5-key-destruction). This is the single most important step: sanitization of volume data reduces to sanitization of keys once data is encrypted.
 5. **Sanitize each drive** by media type per [§4.1](#41-nvme-ssd) – [§4.3](#43-hdd). Every drive bay is sanitized, including any unpopulated cache or WAL devices.
@@ -204,18 +211,19 @@ When retiring a whole node:
 
 ## 5. Key Destruction
 
-Cryptographic erase relies on the key being unrecoverable. A drive that previously held `/etc/spinifex/master.key` must have that key destroyed — otherwise an attacker with both the drive image and the key recovers the cleartext even after "erase".
+Cryptographic erase relies on the key being unrecoverable. A drive that previously held a key file under `/etc/spinifex/` must have that key destroyed — otherwise an attacker with both the drive image and the key recovers the cleartext even after "erase".
 
 | Key | Location | Destruction |
 |-----|----------|-------------|
-| `/etc/spinifex/master.key` | Node system disk (every node) | Overwrite the file (`shred -u /etc/spinifex/master.key`) before the drive is sanitized, in addition to drive sanitization. Once the master key is gone cluster-wide, every DEK it wrapped is effectively destroyed. |
-| Cluster CA private key (`/etc/spinifex/ca.key`) | Leader node system disk | Same treatment. Loss of the CA key does not sanitize data, but prevents impersonation of the cluster identity post-disposal. |
+| `/etc/spinifex/master.key` | Node system disk (every node) | Overwrite the file (`shred -u /etc/spinifex/master.key`) before the drive is sanitized, in addition to drive sanitization. The master key seals control-plane secrets such as IAM secret access keys. It does not encrypt volume data. |
+| Volume key (`/etc/spinifex/viperblock/encryption.key`) | Node system disk (every node; one key for the whole cluster) | `shred -u` before drive sanitization. It encrypts every volume and snapshot in the cluster. Only when every copy is gone cluster-wide is the volume data cryptographically erased. |
+| Predastore key (`/etc/spinifex/predastore/encryption.key`) | Node system disk (one key per node) | `shred -u` before drive sanitization. It encrypts the Predastore shards stored on that node. |
+| Cluster CA private key (`/etc/spinifex/ca.key`) | Node system disk (every node; joining nodes receive a copy) | Same treatment. Loss of the CA key does not sanitize data, but prevents impersonation of the cluster identity post-disposal. |
 | Per-node TLS private key (`/etc/spinifex/server.key`) | Each node system disk | `shred -u` before drive sanitization. |
-| Wrapped DEKs in NATS KV | `/var/lib/spinifex/nats/` on NATS-carrying nodes | Deleted via the `DeleteVolume` API; the KV record is compacted. Sanitization of the NATS JetStream disk per [§4](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a) ensures no recoverable copies. |
 | Removable master-key media (USB) | USB flash token | Physically destroy the token when the cluster is decommissioned; alternatively retain inside a secured location as evidence of cluster-wide cryptographic erase. Do not reuse for another cluster without full sanitization (see [§6](#6-removable-and-backup-media)). |
 | Backup-copy keys | Any off-site or escrow copy | Destroy simultaneously with the primary. A surviving backup defeats the cryptographic erase. |
 
-If even one copy of the master key survives and the encrypted drives are recoverable, cryptographic erase has **not** been achieved. Track every key copy in the device register ([Physical Security Guide §5](/docs/physical-security-guide#5-manage-physical-access-devices-pel1-3105)).
+If even one copy of the volume key survives and the encrypted drives are recoverable, cryptographic erase has **not** been achieved. Track every key copy in the device register ([Physical Security Guide §5](/docs/physical-security-guide#5-manage-physical-access-devices-pel1-3105)).
 
 ## 6. Removable and Backup Media
 
@@ -237,7 +245,7 @@ For CMMC assessment, retain the following for at least three years (or longer wh
 - **Asset register** listing every drive and removable medium by serial number, media type, role in the cluster (system / WAL / chunk / predastore / NATS / backup), and in-service / decommissioned status.
 - **Decommissioning record** per drive or node with: date, operator, sanitization method, command output or tool report, verification result, final disposition (reuse / return / destroy), destination (e.g. "warranty RMA #12345", "shredder vendor X, CoD #6789").
 - **Certificates of destruction** from third-party vendors, reconciled against the asset register.
-- **Key-destruction record** confirming `master.key`, CA key, and per-node keys were shredded before drive sanitization.
+- **Key-destruction record** confirming `master.key`, the volume key, the Predastore key, CA key, and per-node keys were shredded before drive sanitization.
 - **Exceptions log** — faulty drives that could not be sanitized and were destroyed instead; any sanitize failures and their resolution.
 - **Annual attestation** from the operator confirming the procedures in this guide operated for the prior 12 months, signed by the named security owner.
 
@@ -248,10 +256,10 @@ Cross-reference each decommissioning record to the change ticket that drove the 
 Use this list to confirm a Spinifex deployment meets MP.L1-3.8.3:
 
 - Asset register enumerates every drive and removable medium by serial, media type, and role.
-- Every volume-producing path uses encryption so that `DeleteVolume` is sanitization.
+- Every node holds the volume key at `/etc/spinifex/viperblock/encryption.key`, so volume data is encrypted at rest. `DeleteVolume` is not sanitization; the drives are sanitized per [§4](#4-whole-drive-and-node-decommissioning-before-disposal-mpl1-383-a).
 - Node-decommissioning runbook exists and matches [§4.5](#45-node-decommissioning-runbook), including the drain → deregister → key-destroy → drive-sanitize sequence.
 - Sanitization method is pre-selected per media type per [§2](#2-sanitization-method-selection); tool availability (hdparm, nvme-cli, vendor ISOs, degausser, shredder or destruction vendor) is verified before a decommissioning begins.
-- `master.key`, CA key, and per-node TLS keys are shredded before the drive holding them is sanitized.
+- `master.key`, the volume key, the Predastore key, CA key, and per-node TLS keys are shredded before the drive holding them is sanitized.
 - Every backup copy of any key is destroyed at the same time as the primary; surviving backup copies are tracked and accounted for.
 - Removable media (USB, tape, optical) is destroyed rather than erased unless the medium is an SED with documented cryptographic erase.
 - Decommissioning records capture method, tool output, verification, final disposition, and operator; certificates of destruction are reconciled against the asset register.

@@ -45,7 +45,8 @@ Every running guest VM can reach the Instance Metadata Service at `http://169.25
 
 IMDS answers questions a workload asks about itself: instance ID, instance type, private and public IPs, hostname, availability zone, security groups, the launch SSH key, user data, and — when the instance has an IAM instance profile — short-lived, auto-rotating role credentials.
 
-**Spinifex is IMDSv2-only.** Every read requires a session token obtained with a `PUT` request. A tokenless (IMDSv1-style) `GET` returns `401 Unauthorized` with an empty body.
+**IMDSv2 is the default.** Every read requires a session token obtained with a `PUT` request.
+A tokenless (IMDSv1-style) `GET` returns `401 Unauthorized` with an empty body, unless the instance has `HttpTokens=optional` (see [Enabling IMDSv1](#enabling-imdsv1)).
 
 Requests are attributed to an instance by the network interface they arrive on and tokens are bound to that interface, so one instance can never read another's metadata or replay its tokens.
 
@@ -124,12 +125,12 @@ Commonly used paths under `/latest/meta-data/`:
 | `instance-life-cycle` | `spot` or `on-demand` |
 | `local-ipv4` | Primary private IP |
 | `public-ipv4` | Elastic/public IP; 404 when none |
-| `public-hostname` | Mirrors `public-ipv4`; 404 when no public IP |
+| `public-hostname` | `ec2-<dashed-ip>.<region>.compute.<base-domain>` when public DNS is configured, otherwise mirrors `public-ipv4`; 404 when no public IP |
 | `mac` | Primary interface MAC address |
 | `hostname`, `local-hostname` | `ip-<dashed-ip>.<region>.compute.internal` |
 | `security-groups` | Security group names, one per line |
 | `placement/availability-zone` | Availability zone |
-| `placement/region` | Region (AZ with trailing letter stripped) |
+| `placement/region` | The region of the cluster |
 | `services/domain`, `services/partition` | The cluster's configured services domain (default `services.internal`) / `aws` |
 | `public-keys/0/openssh-key` | Launch key pair's SSH public key; 404 if no key pair or the key was deleted |
 | `iam/info` | Instance profile ARN and ID; 404 if no profile |
@@ -188,7 +189,8 @@ Credentials are ASIA-prefixed temporary STS credentials valid for **1 hour**, re
 aws sts get-caller-identity
 ```
 
-If the instance has no profile, the whole `iam/` subtree returns 404 (and is omitted from the `meta-data/` listing).
+If the instance has no profile, `iam/` and `iam/info` return 404 and `iam/` is omitted from the `meta-data/` listing.
+`iam/security-credentials/` returns an empty listing.
 
 ## Instance Identity Document
 
@@ -214,7 +216,8 @@ curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
 }
 ```
 
-The signed forms (`signature`, `pkcs7`, `rsa2048`) currently return 404 — they require a per-cluster signing key and land with EKS IRSA support.
+The signed forms (`signature`, `pkcs7`, `rsa2048`) currently return 404.
+They need a per-cluster signing key, which Spinifex does not supply yet.
 
 ## Metadata Options
 
@@ -259,7 +262,10 @@ Raise the hop limit above the default of 1 when containers on the instance need 
 
 ### Enabling IMDSv1
 
-Instances default to `HttpTokens=required`, so every read needs a token. Set `optional` to also serve untokened reads:
+Instances default to `HttpTokens=required`, so every read needs a token.
+The exception is an instance launched from a Windows image: if the launch does not set `HttpTokens`, it gets `optional`.
+An explicit `HttpTokens` value at launch always wins.
+Set `optional` to also serve untokened reads:
 
 ```bash
 aws ec2 run-instances \
@@ -268,7 +274,7 @@ aws ec2 run-instances \
   --metadata-options "HttpTokens=optional"
 ```
 
-This exists for guest agents that cannot perform the IMDSv2 handshake. The main one is **cloudbase-init**, the standard Windows bootstrap agent, whose `EC2Service` has no token support in any released version — a Windows instance left at `required` gets 401 on every read and so never receives its hostname, injected administrator password or user-data.
+This exists for guest agents that cannot perform the IMDSv2 handshake. The main one is **cloudbase-init**, the standard Windows bootstrap agent, whose `EC2Service` has no token support in any released version — a Windows instance set to `required` gets 401 on every read and so never receives its hostname, injected administrator password or user-data.
 
 Prefer `required` everywhere else. IMDSv1 has no defence against a confused-deputy SSRF in a guest workload reaching the metadata endpoint on an attacker's behalf, which is the whole reason IMDSv2 binds tokens to the requesting interface.
 
@@ -331,7 +337,9 @@ aws ec2 modify-instance-metadata-options \
 
 ### UnsupportedOperation When Setting Metadata Options
 
-You attempted to relax IMDSv2 enforcement (`--http-tokens optional`) or disable the endpoint (`--http-endpoint disabled`). Neither is supported — the platform posture is fixed. Only the hop limit can be changed.
+You attempted to disable the endpoint (`--http-endpoint disabled`), enable IPv6 (`--http-protocol-ipv6 enabled`), or enable instance tags in metadata (`--instance-metadata-tags enabled`).
+Spinifex does not support these settings.
+Only the hop limit and `HttpTokens` (`required` or `optional`) can be changed.
 
 ### IAM Credentials Return 404, an Empty List, or "Code": "Failed"
 
@@ -366,7 +374,7 @@ ovs-vsctl list-ports br-int | grep imi-
 3. If the guest has lost all networking, not just IMDS, check whether `br-imds` still has its ports but no flows:
 
 ```bash
-sudo ovs-ofctl dump-flows br-imds | grep -c cookie=   # 7 per running instance
+sudo ovs-ofctl dump-flows br-imds | grep -c cookie=0xa1d5   # 7 per running instance
 journalctl -u spinifex-daemon | grep 'IMDS: per-tap datapath'
 ```
 

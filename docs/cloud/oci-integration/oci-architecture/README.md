@@ -84,7 +84,8 @@ One instance runs the control plane and every tenant guest. Customers reach the 
 
 Two things in that picture are the whole integration. The guest's private address (`10.0.1.4`) never leaves the host, because OVN and the host route both hold it. The address OCI delivers to is a **secondary private IP registered on VNIC 1**, appearing on `br-wan`, and the customer's public address (`150.230.13.131`) is a reserved public IP that OCI 1:1-NATs onto it upstream. `describe-instances` reports the public one while every datapath object holds the private one, which is why the two never appear together on the host.
 
-The third is storage. Every guest disk, every S3 object and the JetStream state all live under `/var/lib/spinifex`, which is an **OCI block volume attached over iSCSI**, not the boot disk. Size it for the guests you intend to run. A boot volume that quietly ends up carrying the stack is the most common way an install on OCI fails later rather than immediately.
+The third is storage. Every S3 object and the JetStream state live under `/var/lib/spinifex`, which is an **OCI block volume attached over iSCSI**, not the boot disk.
+With the default `ocibsd` EBS provider, each guest EBS volume is a separate OCI block volume, as [EBS on OCI Block Volumes](/docs/oci-integration#ebs-on-oci-block-volumes) describes. Size it for the guests you intend to run. A boot volume that quietly ends up carrying the stack is the most common way an install on OCI fails later rather than immediately.
 
 ### Three nodes: the same surface, distributed
 
@@ -154,7 +155,7 @@ Then set `instance_principal = "adopt"` in your tfvars and pass `--instance-prin
 
 ## The IAM policy
 
-Spinifex calls exactly ten operations, all of them in `spinifex/providers/cloud/oci/client.go`. Grant no more than these:
+The address allocator calls exactly twelve network operations, all of them in `spinifex/providers/cloud/oci/client.go`. Grant no more than these:
 
 | Operation                                  | Why                                                                              |
 | ------------------------------------------ | -------------------------------------------------------------------------------- |
@@ -167,6 +168,10 @@ Spinifex calls exactly ten operations, all of them in `spinifex/providers/cloud/
 | `DeletePublicIp`                           | Release it                                                                       |
 | `GetPublicIp` / `GetPublicIpByPrivateIpId` | Poll lifecycle state, and reconcile a private IP back to its public half         |
 | `UpdatePublicIp`                           | Attach and detach the public IP from a private IP                                |
+| `ListPublicIps`                            | The reconcile, which finds reserved public IPs that no binding claims            |
+| `GetSubnet`                                | The startup check that the credential holds `use subnets`                        |
+
+The `ocibsd` EBS provider makes its block volume calls in `spinifex/providers/cloud/oci/block.go`, and needs the two grants in [IAM policy](/docs/oci-integration#iam-policy).
 
 The matching policy, scoped to the one compartment Spinifex allocates in:
 
@@ -177,7 +182,8 @@ Allow group SpinifexOperators to manage public-ips  in compartment <compartment-
 Allow group SpinifexOperators to use    subnets     in compartment <compartment-name>
 ```
 
-`instance-principal.tf` grants the dynamic group these same four statements, so an instance principal can allocate a public address exactly as an IAM user can. The two credential routes differ in who is authorised, never in what.
+`instance-principal.tf` grants the dynamic group these same four statements, so an instance principal can allocate a public address exactly as an IAM user can.
+When `ebs_provider` is `ocibsd`, which is the default, it also grants `manage volume-family` and `use instances`. The two credential routes differ in who is authorised, never in what.
 
 > [!IMPORTANT]
 > **Allocating one address needs permissions on three resource types, and a 404 names none of them.** `CreatePrivateIp` is checked against `PRIVATE_IP_CREATE`, `PRIVATE_IP_ASSIGN`, `VNIC_ASSIGN` and `SUBNET_ATTACH`, and `DeletePrivateIp` against `SUBNET_DETACH`. `VNIC_ASSIGN` lives in the vnics `use` verb, so `read vnics` is not enough; `SUBNET_ATTACH` and `SUBNET_DETACH` live in the subnets `use` verb, so a policy naming only vnics and IPs authorises nothing. Either omission fails every allocation with `NotAuthorizedOrNotFound` on a node that looks entirely healthy, and OCI uses that one error for "you may not" and "it is not there" alike, so it reads as a wrong compartment OCID rather than a missing verb.
@@ -186,7 +192,8 @@ To tell the two apart, make one call per permission class and see which is the f
 
 **Scope it to a compartment, not the tenancy.** `manage public-ips` at tenancy level lets a compromised node consume the whole regional reserved-public-IP quota.
 
-**Do not grant `manage vnics` or `manage instances`.** Spinifex never creates, attaches or deletes a VNIC, and never touches an instance. It only adds addresses to a VNIC that already exists, which `use` permits. `manage` also permits VNIC lifecycle, which is strictly more than the integration can use.
+**Do not grant `manage vnics` or `manage instances`.** Spinifex never creates, attaches or deletes a VNIC. It only adds addresses to a VNIC that already exists, which `use` permits.
+The `ocibsd` provider attaches and detaches volumes on an instance, which `use instances` permits, and never creates, changes or terminates an instance. `manage` also permits VNIC lifecycle, which is strictly more than the integration can use.
 
 ## Quotas
 
@@ -313,14 +320,16 @@ All of these have defaults that build a working single node, except the first:
 | `public_subnet_cidr`          | `10.200.0.0/23`       | The subnet every node sits in, **on both VNICs**. Nodes serve the UI, the S3 gate and the AWS gateway directly, so they cannot live in a private subnet                                                                                              |
 | `node_client_cidr_allow_list` | `["0.0.0.0/0"]`       | OCI security-list ingress, **all protocols**, for the whole public subnet. Guest public addresses cross it too, so read [Firewalls](#firewalls-in-all-three-layers) before narrowing it                                                              |
 | `node_service_ports`          | `[3000, 8443, 9999]`  | Console, predastore gate, AWS gateway, opened in the host's iptables by cloud-init. SSH comes from the image's own rule                                                                                                                              |
-| `instance_principal`          | unset                 | `"adopt"` to authenticate the allocator as the instance rather than with a key file. Needs the tenancy dynamic group and policy to exist                                                                                                            |
+| `instance_principal`          | `off`                 | `"off"` for an API key. `"adopt"` to authenticate the allocator as the instance rather than with a key file, which needs the tenancy dynamic group and policy to exist. `"create"` also creates them, which needs a tenancy admin         |
+| `ebs_provider`                | `ocibsd`              | `ocibsd` or `viperblockd`. It decides only the volume grants in the node policy; `spx admin init` chooses the provider on the node                                                                                                                  |
+| `api_key_group_name`          | `spinifex-nodes`      | The IAM group that the `api_key_policy_statements` output names, for the API-key route                                                                                                                                                              |
 | `ubuntu_version`              | `26.04`               | Canonical platform image version. The newest image for the shape and region is resolved at plan time rather than pinned to a regional OCID                                                                                                           |
 | `wan_bridge_name`             | `br-wan`              | The Linux bridge built over the second VNIC                                                                                                                                                                                                          |
 | `wan_bridge_mtu`              | `9000`                | The OCI VCN carries 9000                                                                                                                                                                                                                             |
 
 **Six more exist and are not yours to set**: `tenancy_ocid`, `user_ocid`, `fingerprint`, `private_key`, `private_key_path` and `region`. `scripts/oci_env.py` fills them as `TF_VAR_*` from the profile in `~/.oci/config` on every `terraform` call the driver makes, so **the region you deploy into is the profile's region** and the credential never reaches a `.tfvars` file. Setting them by hand works, and is how a run with no config file at all would have to work, but then two sources disagree about which tenancy this is.
 
-The profile is resolved as `--oci-profile`, then `$OCI_CLI_PROFILE`, then the reference tenancy, then `DEFAULT`. A name passed explicitly and absent from the config is an error that lists the profiles present; only an unasked-for name falls through. CI takes a different route entirely, reading `OCI_TENANCY_OCID`, `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_PRIVATE_KEY` and `OCI_REGION` from the environment so a runner writes no key to disk. A partial set there is an error rather than a fallback, because half a credential means a secret failed to reach the job.
+The profile is resolved as `--oci-profile` or `$OCI_PROFILE`, then `$OCI_CLI_PROFILE`, then `DEFAULT`. A name passed explicitly and absent from the config is an error that lists the profiles present; only an unasked-for name falls through. CI takes a different route entirely, reading `OCI_TENANCY_OCID`, `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_PRIVATE_KEY` and `OCI_REGION` from the environment so a runner writes no key to disk. A partial set there is an error rather than a fallback, because half a credential means a secret failed to reach the job.
 
 ## The `oci` CLI
 
@@ -427,7 +436,7 @@ Three answers are worth knowing in advance, because each looks wrong and is not:
 **Confirm it came up**, which `spx get nodes` cannot tell you:
 
 ```bash
-sudo journalctl -u spinifex-vpcd --since -5m | grep -i ocinet
+sudo journalctl -u spinifex-daemon --since -5m | grep -i ocinet
 ```
 
 ```text
@@ -435,7 +444,7 @@ sudo journalctl -u spinifex-vpcd --since -5m | grep -i ocinet
   "vnic_id":"ocid1.vnic.oc1.ap-sydney-1.abzxsljrjwlf...kimuq","private_ip":"10.200.1.31","subnet":"10.200.0.0/23"
 "msg":"ocinet credential authorised to allocate","pool":"oci-public",
   "vnic_id":"ocid1.vnic.oc1.ap-sydney-1.abzxsljrjwlf...kimuq","compartment":"ocid1.compartment.oc1..aaaa"
-"msg":"OCI allocator ready","pool":"oci-public","collected":0,"stale_bindings":0,"skipped":1
+"msg":"OCI allocator ready","pool":"oci-public","collected":0,"stale_bindings":0,"orphaned_public_ips":0,"skipped":1
 ```
 
 **`credential authorised to allocate` is the line that matters, and `resolved the external VNIC` is not.** The authorisation line is logged after the node has made one real read in each permission class an allocation needs, so it proves the credential is accepted, the compartment is right and every verb in the policy is held. The resolution line above it comes from the instance metadata service and needs no IAM policy at all, so a node with a policy missing a verb logs it and still refuses every allocation.
@@ -448,7 +457,9 @@ The refusal has its own line, which names the verb:
     AssignPrivateIP requires SUBNET_ATTACH from that same verb: ... NotAuthorizedOrNotFound"
 ```
 
-On a cold cluster start you may instead see `OCI allocator reconcile failed … nats: no responders available for request` on some nodes. That is vpcd racing JetStream's KV at boot, where the startup reconcile is skipped and not retried. It is harmless on a new cluster where nothing has been allocated, and it is tracked; restart `spinifex-vpcd` on that node to run it.
+On a cold cluster start you may instead see `OCI allocator reconcile deferred: bindings KV store not reachable` on some nodes.
+The daemon started before the JetStream KV was ready.
+It retries the startup reconcile with backoff, up to 30 seconds between attempts, so you do not need to restart anything.
 
 ### Host
 

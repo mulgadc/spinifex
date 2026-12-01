@@ -46,7 +46,8 @@ curl -fsSLO "${BASE}/spinifex-${TAG}-linux-${ARCH}.tar.gz"
 curl -fsSLO "${BASE}/spinifex-${TAG}-linux-${ARCH}.tar.gz.sha256"
 curl -fsSLO "${BASE}/setup.sh"
 
-sha256sum -c "spinifex-${TAG}-linux-${ARCH}.tar.gz.sha256"
+echo "$(cut -d' ' -f1 "spinifex-${TAG}-linux-${ARCH}.tar.gz.sha256")  spinifex-${TAG}-linux-${ARCH}.tar.gz" \
+  | sha256sum -c
 ```
 
 ## Step 2. Stage Dependencies (on the connected machine)
@@ -56,13 +57,14 @@ Pre-download the APT packages installed by the production setup. `apt install --
 ```bash
 sudo apt update
 sudo apt install --download-only -y \
-  nbdkit nbdkit-plugin-dev pkg-config \
-  qemu-system-x86 qemu-utils \
-  ovmf qemu-efi-aarch64 \
-  libvirt-daemon-system libvirt-clients libvirt-dev \
-  ovn-central ovn-host openvswitch-switch \
-  dhcpcd-base make gcc jq curl iproute2 netcat-openbsd \
-  wget unzip xz-utils file
+  qemu-system-x86 \
+  nbdkit qemu-utils gdisk ovmf qemu-efi-aarch64 less \
+  libvirt-daemon-system libvirt-clients \
+  pciutils \
+  jq curl iproute2 iputils-arping ethtool netcat-openbsd wget unzip xz-utils file \
+  dmidecode iperf \
+  ovn-central ovn-host openvswitch-switch openvswitch-ipsec strongswan-charon dhcpcd-base \
+  chrony nftables
 ```
 
 Download AWS CLI v2:
@@ -108,7 +110,7 @@ sudo apt-get install -f --no-download   # resolve any leftover deps from local c
 
 cd /tmp && unzip /mnt/usb/aws/awscliv2.zip && sudo ./aws/install
 
-INSTALL_SPINIFEX_TARBALL=/mnt/usb/tarball/spinifex-*-linux-*.tar.gz \
+INSTALL_SPINIFEX_TARBALL=$(ls /mnt/usb/tarball/spinifex-*-linux-*.tar.gz) \
 INSTALL_SPINIFEX_SKIP_APT=1 \
 INSTALL_SPINIFEX_SKIP_AWS=1 \
 bash /mnt/usb/setup.sh

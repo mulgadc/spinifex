@@ -20,7 +20,7 @@ All configuration is read from the environment, so one image serves every tier:
 | `PORT` | listen port | default `8080` |
 | `DATA_DIR` | when set, the hit counter is persisted here and survives pod restarts | mounted **EBS-CSI PVC** in `eks-gitops-argocd` |
 
-When `DATA_DIR` points at a writable volume the page shows a **"persisted to EBS volume"** badge — the gitops workbook mounts a Viperblock-backed PersistentVolume there to demonstrate durable storage.
+When `DATA_DIR` is set, the page shows a **"persisted to EBS volume"** badge — the gitops workbook mounts a Viperblock-backed PersistentVolume there to demonstrate durable storage.
 
 ## Build and push to ECR
 

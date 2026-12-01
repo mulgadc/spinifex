@@ -77,6 +77,8 @@ Setup complete — reboot required.
   Then run: sudo spx admin gpu enable
 ```
 
+If no change needs a reboot, the command checks that `vfio_pci` is loaded and that each GPU is bound to it, then enables passthrough as `spx admin gpu enable` does.
+
 ### Enable Passthrough
 
 After setup and reboot, enable GPU passthrough:
@@ -99,7 +101,7 @@ spx admin gpu status
 spx admin gpu status --node <node-name>
 ```
 
-Output includes hardware detected, IOMMU state, vfio-pci binding, passthrough enabled/disabled, GPU pool allocation (`allocated/total`), and the GPU-capable EC2 instance types available on that node.
+Output includes hardware detected, IOMMU state, vfio-pci binding, passthrough enabled/disabled, GPU pool allocation (`allocated/total`), and, when passthrough is enabled, every instance type that node offers, GPU types included.
 
 **Cluster view:**
 
@@ -117,11 +119,13 @@ spx top nodes
 
 ### GPU Instance Types
 
-GPU instance types are derived from detected hardware. To list available GPU instance types on the current node:
+GPU instance types are derived from detected hardware.
+The family follows the GPU model: for example `g5` for an A10G, `p4d` for an A100 40 GiB and `p5` for an H100.
+To list the GPU instance types that the cluster offers, including the `p` families and the Spinifex `gpu.*` family:
 
 ```bash
 aws ec2 describe-instance-types \
-  --filters Name=instance-type,Values=g*
+  --filters 'Name=instance-type,Values=g*,p*'
 ```
 
 ### Launching GPU Instances
@@ -181,7 +185,9 @@ Passthrough cannot be disabled while GPU instances are running. Terminate all GP
 sudo spx admin gpu disable
 ```
 
-The command signals the daemon and waits for confirmation. The GPU is released back to the host kernel on the next reboot (the vfio-pci binding persists until `setup` is re-run without the blacklists).
+The command signals the daemon and waits for confirmation.
+The node then stops offering GPU instance types.
+Disable does not undo `setup`: the files that `setup` wrote in `/etc/modprobe.d` stay, so `vfio-pci` keeps the GPU after a reboot, and no `spx` command removes them.
 
 ## Troubleshooting
 

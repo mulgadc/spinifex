@@ -338,7 +338,7 @@ $(tofu -chdir=workbook output -raw gpu_verify_hint)
 
 All three routes share a single ALB via `alb.ingress.kubernetes.io/group.name`. Explicit `group.order` values (`/v1` = 10, `/stream` = 20, `/` = 100) ensure the dashboard's catch-all path evaluates last — without them, the LBC sorts Ingress resources alphabetically, which places the catch-all first and swallows the other routes.
 
-Retrieve the ALB IP (the DNS name `*.elb.spinifex.local` is a label, not a resolvable entry):
+Retrieve the ALB IP (the DNS name `*.elb.spx3.net` resolves only on the cluster nodes):
 
 ```bash
 $(tofu -chdir=workbook output -raw alb_ip_hint)

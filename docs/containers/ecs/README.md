@@ -54,8 +54,12 @@ A **task definition** describes one or more containers (image, CPU/memory, ports
 **Spinifex specifics**
 
 - **EC2 launch type only.** There is no Fargate-equivalent serverless capacity; you run and pay for the container instances. `RequiresCompatibilities` of `FARGATE` is not honoured.
-- **`awsvpc` network mode.** Each task gets its own ENI and private IP in your subnet. Target groups must use `target_type = "ip"`; the service's `network_configuration` selects the subnets and security groups.
+- **Network modes.** A task definition can use `awsvpc`, `bridge`, `host` or `none`, and `bridge` is the default, as on AWS.
+  In `awsvpc` mode each task gets its own ENI and private IP in your subnet, and the service's `network_configuration` selects the subnets and security groups.
+  Only `awsvpc` tasks register with a load balancer, so target groups must use `target_type = "ip"`.
+  AWS also registers `bridge` and `host` tasks by instance ID and host port; Spinifex does not.
 - **The container-instance image is fixed.** Instances must boot Spinifex's `spinifex-ecs-node` image (resolve it by the `spinifex:managed-by=ecs` tag) and carry the `ecsInstanceRole` instance profile.
+  For a GPU instance type, the console's **Provision capacity** action boots `spinifex-ecs-node-gpu`, which also carries the `gpu-vendor=nvidia` tag, and fails if that image is not imported.
 - **Task IAM roles via the credential endpoint.** A task with a `taskRoleArn` gets `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` injected; the agent serves short-lived credentials for that role at `169.254.170.2`, AWS-faithful — your container's SDK picks them up with no static keys.
 
 ### Limitations
@@ -63,24 +67,27 @@ A **task definition** describes one or more containers (image, CPU/memory, ports
 ECS v1 is deliberately minimal. Keep these in mind:
 
 - **No service discovery.** `serviceRegistries` / Cloud Map integration is not implemented — reach a service through its load balancer, not a DNS name.
-- **Only the `json-file` log driver is collected.** Container stdout/stderr is captured host-side on the container instance (see [Logging](#logging)); it is not shipped to CloudWatch Logs. Any other driver (e.g. `awslogs`) is accepted for parity but its logs are discarded — `RegisterTaskDefinition` logs a warning naming the container so the drop is not silent.
-- **No capacity providers or managed scaling.** Capacity is the static total of your registered instances; there is no scale-out/in or ASG binding — you manage the instance count.
-- **`secrets[]` are rejected.** A task definition that declares container `secrets[]` fails `RegisterTaskDefinition` with `InvalidParameterException` rather than running without the secrets it expects. Tags set via `TagResource` are not persisted, and health-check settings beyond the target group default are not forwarded.
+  `CreateService` with `serviceRegistries` fails with `InvalidParameterException`.
+- **Only the `REPLICA` scheduling strategy.** `CreateService` with `schedulingStrategy` `DAEMON` fails with `InvalidParameterException`.
+- **Container logs are not kept.** The agent discards container stdout and stderr for every log driver (see [Logging](#logging)), and nothing is shipped to CloudWatch Logs. `RegisterTaskDefinition` accepts any driver and logs a warning that names each container whose driver is not `json-file`.
+- **No managed scaling.** `CreateCapacityProvider` and `PutClusterCapacityProviders` store their settings, but the scheduler does not use them and nothing scales. Capacity is the static total of your registered instances; you manage the instance count.
+- **Some container settings are rejected.** A task definition that declares container `secrets[]`, `mountPoints`, `volumesFrom`, or `linuxParameters` `devices`, `initProcessEnabled`, `sharedMemorySize` or `tmpfs` fails `RegisterTaskDefinition` with `InvalidParameterException` rather than running without them. Health-check settings beyond the target group default are not forwarded.
 
 ### Logging
 
-Spinifex honours the host-side **`json-file`** log driver (the containerd default). A container's stdout/stderr is written on its container instance and retrievable there — no CloudWatch Logs path exists.
+On AWS, the `json-file` driver keeps a container's stdout and stderr in a file on the container instance, and `awslogs` sends them to CloudWatch Logs.
+On Spinifex, the agent discards the stdout and stderr of each container, whatever the driver.
+No CloudWatch Logs path exists.
 
-To read a task's logs, find the container instance running it (`aws ecs describe-tasks` → `containerInstanceArn` → the EC2 instance), then on that host inspect the containerd task output. Containers are named `{taskId}-{containerName}` and carry `mulga.ecs.*` labels:
+To find a task's containers, find the container instance running it (`aws ecs describe-tasks` → `containerInstanceArn` → the EC2 instance), then list the containerd containers on that host. Containers are in the `ecs` namespace, are named `{taskId}-{containerName}` and carry `mulga.ecs.*` labels:
 
 ```bash
 # On the container instance:
-ctr -n default containers ls                 # find {taskId}-{containerName}
-ctr -n default tasks ls
-journalctl -u containerd | grep <taskId>     # container stdout/stderr via the host journal
+ctr -n ecs containers ls                 # find {taskId}-{containerName}
+ctr -n ecs tasks ls
 ```
 
-A task definition may still declare `awslogs` (or any other driver) for AWS compatibility — Spinifex accepts it, warns at registration that the driver is not implemented, and falls back to the host-side `json-file` behaviour.
+A task definition may still declare `awslogs` (or any other driver) for AWS compatibility. Spinifex accepts it and warns at registration that the driver is not implemented.
 
 ### Deployments
 
@@ -281,8 +288,8 @@ tofu apply -var 'gateway_url=https://<host-lan-ip>:9999'
 
 **Service `runningCount` below `desiredCount`.** Either there is not enough capacity (see above), or tasks are failing to start — check the task's containers can pull their image (instances need an egress route) and that the image reference is valid.
 
-**Load balancer target unhealthy / app unreachable.** The target group must be `target_type = ip` (tasks register their ENI IP, not an instance ID). The ALB DNS name ends in `.elb.spinifex.local` and does not resolve from outside; fetch its public IP with `aws elbv2 describe-load-balancers` and curl that. Note health-check settings beyond the target group default are not forwarded.
+**Load balancer target unhealthy / app unreachable.** The target group must be `target_type = ip` (tasks register their ENI IP, not an instance ID). The ALB DNS name ends in `.elb.spx3.net` by default and resolves only on the cluster nodes; fetch its public IP with `aws elbv2 describe-load-balancers` and curl that. Note health-check settings beyond the target group default are not forwarded.
 
 **Container cannot assume its task role.** Confirm the task definition sets `taskRoleArn` and the role is trusted by `ecs-tasks.amazonaws.com`. The agent injects `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`; a container that overrides this variable, or an SDK too old to honour it, will not pick up the credentials.
 
-**Expected a feature that is missing.** ECS v1 omits service discovery, CloudWatch Logs (`awslogs`) shipping, and capacity providers / managed scaling. See the Limitations in the Overview.
+**Expected a feature that is missing.** ECS v1 omits service discovery, container log collection, CloudWatch Logs (`awslogs`) shipping, and managed scaling. See the Limitations in the Overview.

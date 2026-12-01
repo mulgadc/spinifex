@@ -141,7 +141,7 @@ sudo ovn-sbctl show
 # Look for: Chassis {name}
 
 # What vpcd scheduled as gateway chassis (must match SB chassis name)
-sudo ovn-nbctl list Logical_Router_Port gw-vpc-{vpcId} | grep gateway_chassis
+sudo ovn-nbctl list Logical_Router_Port gw-$VPC | grep gateway_chassis
 ```
 
 If these don't match, see "Chassis name mismatch" below.
@@ -203,8 +203,8 @@ If replies leave the physical NIC but the remote host does not receive them, see
 Simulate a packet through the entire OVN pipeline:
 
 ```bash
-sudo ovn-trace --ct=new ext-vpc-{vpcId} \
-  'inport=="ext-port-vpc-{vpcId}" && eth.dst==ff:ff:ff:ff:ff:ff && \
+sudo ovn-trace --ct=new ext-shared \
+  'inport=="ext-port-shared" && eth.dst==ff:ff:ff:ff:ff:ff && \
    arp.op==1 && arp.sha=={remote_mac} && arp.spa=={remote_ip} && \
    arp.tpa=={public_ip}'
 ```
@@ -268,9 +268,10 @@ sudo systemctl start ovn-central ovn-controller
 
 ### WAN NIC Not Enslaved to a Bridge
 
-**Symptom:** `setup-ovn.sh` exits with an error like "default route is on a physical NIC, not a bridge" and refuses to continue.
+**Symptom:** `setup-ovn.sh` exits with an error like "WAN interface 'eno1' (192.168.1.31) is a physical NIC. Cannot auto-create a bridge" and refuses to continue.
 
 **Cause:** Spinifex requires the WAN NIC to be enslaved to a Linux bridge (typically `br-wan`). Macvlan is no longer supported, and attaching the NIC directly to OVS would break SSH and any other host services using the NIC.
+The same error lists the other options: a dedicated WAN NIC with `--wan-bridge=br-wan --wan-iface=<nic>`, overlay-only networking, or routed `nat` mode with `--nat-uplink`.
 
 **Fix:** Move the host IP and default route onto a Linux bridge. Example netplan:
 
@@ -305,9 +306,12 @@ OVN sends periodic gratuitous ARPs from the chassis hosting the VM that will eve
 ### Security Group Rules Not Taking Effect
 
 ```bash
+# The port group name is the SG ID with "-" changed to "_"
+PG=${SG_ID//-/_}
+
 # Check port is in correct port group
-sudo ovn-nbctl pg-get-ports sg-$SG_ID
+sudo ovn-nbctl pg-get-ports $PG
 
 # Check ACLs
-sudo ovn-nbctl acl-list sg-$SG_ID
+sudo ovn-nbctl acl-list $PG
 ```

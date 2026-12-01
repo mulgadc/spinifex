@@ -25,8 +25,8 @@
 #   export AWS_PROFILE=spinifex
 #   tofu init && tofu apply
 #
-# After apply, fetch the ALB's public IP (the *.elb.spinifex.local DNS
-# name does not resolve from your host):
+# After apply, fetch the ALB's public IP (the *.elb.spx3.net DNS name
+# resolves only on the cluster nodes):
 #
 #   aws elbv2 describe-load-balancers --names nginx-alb \
 #     --query 'LoadBalancers[0].AvailabilityZones[].LoadBalancerAddresses[].IpAddress' \
@@ -426,8 +426,8 @@ output "note" {
     EC2 instances can take 30+ seconds to boot after apply, and Nginx installs
     after that — if HTTP is unreachable, wait and retry.
 
-    The ALB DNS name ends in .elb.spinifex.local and will not resolve from
-    your host, so fetch the ALB's public IP with:
+    The ALB DNS name ends in .elb.spx3.net and resolves only on the cluster
+    nodes, so fetch the ALB's public IP with:
 
       aws elbv2 describe-load-balancers --names nginx-alb \
         --query 'LoadBalancers[0].AvailabilityZones[].LoadBalancerAddresses[].IpAddress' \

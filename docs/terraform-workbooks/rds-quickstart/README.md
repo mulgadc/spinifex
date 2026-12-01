@@ -73,7 +73,7 @@ That holds for the instance, not just for the endpoint ENI. The DB VM has two fu
   ```
 
 - **An Ubuntu image** for the client VM, resolved here by a `*ubuntu-26.04*` / `*ubuntu-24.04*` name filter.
-- **Roughly 2 GiB of free guest memory** — one `db.t3.micro` DB VM plus one `t3.small` client.
+- **Roughly 3 GiB of free guest memory**: one `db.t3.micro` DB VM (1 GiB) and one `t3.small` client (2 GiB).
 
 ## Instructions
 
@@ -148,7 +148,7 @@ aws rds delete-db-instance --db-instance-identifier rds-quickstart \
 ## Things this workbook does deliberately
 
 - **`storage_encrypted = true` is set explicitly.** Storage is always encrypted, so the instance reports `true` whether or not you asked. The provider's attribute is optional but *not* computed, so leaving it out means the read-back carries a value your configuration does not — and every subsequent `plan` shows a change on an instance nothing has touched.
-- **`instance_class` and `engine_version` are literal.** `describe-db-engine-versions` and `describe-orderable-db-instance-options` are not implemented, so the `aws_rds_engine_version` and `aws_rds_orderable_db_instance` data sources are unavailable. `aws_db_instance` needs neither.
+- **`instance_class` and `engine_version` are literal.** The workbook does not use the `aws_rds_engine_version` or `aws_rds_orderable_db_instance` data sources, because `aws_db_instance` needs neither.
 - **A DB subnet group over one subnet.** AWS requires a DB subnet group to span two AZs. Spinifex is single-AZ — every subnet reports the same zone — so the group accepts any count, and a second private subnet here would buy nothing but a second CIDR.
 - **The password is written to `~/.pgpass`, not to the environment.** A `PGPASSWORD` in `/etc/profile.d` is readable by every user on the client and leaks into `ps` output.
 

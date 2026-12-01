@@ -192,7 +192,7 @@ export OCI_CLI_PROFILE=customprofile
 
 Spinifex calls the OCI API at runtime to register each guest's public address, so every node needs a credential that can manage private and public IPs in your compartment.
 
-There are two ways to provide OCI API access to Spinifex, and they differ in who has to authorise them rather than in what Spinifex is allowed to do. Both grant [the same four permissions](oci-architecture/README.md#the-iam-policy).
+There are two ways to provide OCI API access to Spinifex, and they differ in who has to authorise them rather than in what Spinifex is allowed to do. Both grant [the same four network permissions](oci-architecture/README.md#the-iam-policy), plus the two volume grants in [IAM policy](#iam-policy) when EBS uses `ocibsd`, which is the default.
 
 |                    | [2.1 Instance principal](#21-instance-principal-preferred) | [2.2 OCI IAM user](#22-advanced-oci-iam-user-with-scoped-permissions) |
 | ------------------ | ---------------------------------------------------------- | ------------------------------------------------------------ |
@@ -224,7 +224,7 @@ The Dynamic Group matches the target compartment, so it covers replacement nodes
 
 ### 2.2 Advanced: OCI IAM user with scoped permissions
 
-This route creates a dedicated OCI user holding only the four permissions Spinifex needs, and installs its key on each node. It needs identity rights in the tenancy but no tenancy-root rights, so it works in an allocated compartment.
+This route creates a dedicated OCI user holding only the permissions Spinifex needs, and installs its key on each node. It needs identity rights in the tenancy but no tenancy-root rights, so it works in an allocated compartment.
 
 Skip this section if you have enabled the instance principal authentication path.
 
@@ -283,7 +283,7 @@ An email will be sent to the designated `$ADMIN_EMAIL` defined, you are required
 
 #### Grant the group its four permissions
 
-Spinifex calls [ten operations](oci-architecture/README.md#the-iam-policy), and these four statements are what authorise them. This attaches the policy to `$CID`, the compartment you are deploying into.
+The address allocator calls [twelve network operations](oci-architecture/README.md#the-iam-policy), and these four statements are what authorise them. This attaches the policy to `$CID`, the compartment you are deploying into.
 
 ```bash
 oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
@@ -298,6 +298,9 @@ oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
 
 > [!NOTE]
 > **If this fails with `NotAuthorizedOrNotFound`, confirm `$CID` is the compartment you are deploying into.** It is a `ocid1.compartment.oc1..` OCID, or your tenancy OCID if you deploy into the root compartment. An identity-domain OCID is a different resource and will not work here.
+
+EBS uses the `ocibsd` provider by default, and it needs two more statements for this group.
+Add the `manage volume-family` and `use instances` statements from [IAM policy](#iam-policy) before step 5, or `spx admin init` stops.
 
 #### Upload the public key to that user
 
@@ -348,7 +351,7 @@ An empty response is a pass, because the permission is what is being tested rath
 **Do this before step 5.** confirm the new OCI account can correctly authenticate and issue the required API calls for Spinifex to function correctly once installed.
 
 > [!WARNING]
-> **Do not set `OCI_CLI_PROFILE=spinifex`.** That variable chooses the profile **Terraform** builds the infrastructure with, and this one cannot: creating a VCN, a subnet and instances is far outside the three grants above, so the apply fails on the first resource. The nodes find the `spinifex` profile by name without being told.
+> **Do not set `OCI_CLI_PROFILE=spinifex`.** That variable chooses the profile **Terraform** builds the infrastructure with, and this one cannot: creating a VCN, a subnet and instances is far outside the four grants above, so the apply fails on the first resource. The nodes find the `spinifex` profile by name without being told.
 
 #### Validate deployment
 
@@ -428,6 +431,8 @@ data_volume_vpus_per_gb = 60
 # OCI authentication mode used by the Spinifex public-IP allocator. "adopt" means
 # the Dynamic Group and policy already exist. The driver's --instance-principal
 # flag enforces this mode; do not set this to "create" in a normal deployment state.
+# For the API-key route in section 2.2, set "off" or remove this line. With "adopt"
+# the driver does not run the credential hook.
 instance_principal = "adopt"
 
 # OCI security-list sources allowed to reach the public subnet. These rules also
@@ -573,16 +578,18 @@ For an instance-principal deployment, the decisive lines on **each node** are:
 
 ```text
 ocinet resolved the external VNIC from its interface
+ocinet credential authorised to allocate
 OCI allocator ready
 ```
 
-`OCI allocator ready` is the line to look for. It proves that the node resolved its OCI VNIC and authenticated to OCI, which is what allows a guest to receive a public address.
+`ocinet credential authorised to allocate` is the line to look for, and it is the line the driver waits for in the `spinifex-daemon` journal.
+It proves that the node authenticated to OCI and holds each permission an allocation needs, which is what allows a guest to receive a public address.
 
 `running the credential hook` is `spx-oci-config.sh`, and its own output is captured rather than printed. If the deploy stops there, read `credential-hook.log` in the state directory the driver names at startup — its `credential:` line says which credential went onto the nodes. On the instance-principal route those two lines are absent, because there is no handoff to make.
 
 ### Access the Spinifex node
 
-The deploy's last line is the command to get in, so you can paste it straight back. The addresses are also on disk, one per line, which is what to read from a script:
+Near its end, the deploy prints the command to get in (`ssh in with:`), so you can paste it straight back. The addresses are also on disk, one per line, which is what to read from a script:
 
 ```bash
 cat .validate-vm-multi/hosts

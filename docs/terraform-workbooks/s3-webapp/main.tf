@@ -32,7 +32,7 @@
 #     (e.g. the host's br-wan IP, NOT localhost).
 #
 # Usage:
-#   cd spinifex/scripts/iac/aws/examples/03-s3-webapp
+#   cd spinifex/docs/terraform-workbooks/s3-webapp
 #   export AWS_PROFILE=spinifex
 #   tofu init && tofu apply
 #

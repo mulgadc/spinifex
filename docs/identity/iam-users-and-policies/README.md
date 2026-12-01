@@ -38,7 +38,9 @@ resources:
 
 Spinifex implements AWS-compatible IAM covering user management, access key lifecycle, policy CRUD, and policy attachment. Inline user policies (`put-user-policy`), user and policy tagging, [groups](/docs/iam-groups), and [roles and instance profiles](/docs/iam-roles-and-instance-profiles) are also supported. All IAM resources are scoped to the account that creates them — users in one account cannot see or modify resources in another.
 
-When you create an account with `spx admin account create`, Spinifex bootstraps a root user with an `AdministratorAccess` policy and writes the credentials to `~/.aws/credentials`. From there, you use the standard AWS CLI to manage additional users and permissions.
+When you create an account with `spx admin account create --name <name>`, Spinifex creates an IAM user named `admin` in the account and attaches an `AdministratorAccess` policy to it.
+The command writes the access key of the `admin` user to `~/.aws/credentials` and the endpoint settings to `~/.aws/config`, in the profile `spinifex-<name>`.
+From there, you use the standard AWS CLI to manage additional users and permissions.
 
 **How authentication works:** Every AWS CLI request is signed with SigV4 using an access key pair. The gateway verifies the signature, resolves the caller's account, and evaluates attached policies before routing the request. The root user (account `000000000000`) bypasses policy evaluation entirely.
 
@@ -101,7 +103,7 @@ aws iam list-users --path-prefix /developers/
 
 ### Delete a User
 
-Before deleting a user, remove all access keys and detach all policies:
+Before deleting a user, remove all access keys, detach all managed policies, delete all inline policies, and remove the user from all groups:
 
 ```bash
 # Remove access keys
@@ -112,6 +114,14 @@ aws iam delete-access-key --user-name alice --access-key-id AKIA...
 aws iam list-attached-user-policies --user-name alice
 aws iam detach-user-policy --user-name alice \
   --policy-arn arn:aws:iam::000000000001:policy/MyPolicy
+
+# Delete inline policies
+aws iam list-user-policies --user-name alice
+aws iam delete-user-policy --user-name alice --policy-name MyInlinePolicy
+
+# Leave groups
+aws iam list-groups-for-user --user-name alice
+aws iam remove-user-from-group --user-name alice --group-name developers
 
 # Now delete
 aws iam delete-user --user-name alice
@@ -365,7 +375,8 @@ aws iam list-policies
 
 ### Delete a Policy
 
-A policy must be detached from all users before it can be deleted:
+A policy must be detached from all users, groups, and roles before it can be deleted.
+If the policy has versions other than the default version, delete them first:
 
 ```bash
 aws iam delete-policy \
@@ -487,7 +498,7 @@ If the key was deleted, create a new one.
 
 ### DeleteConflict When Deleting a User
 
-The user still has access keys, attached policies, or [group memberships](/docs/iam-groups). Remove them first:
+The user still has access keys, attached policies, inline policies, or [group memberships](/docs/iam-groups). Remove them first:
 
 ```bash
 # Check for access keys
@@ -496,18 +507,30 @@ aws iam list-access-keys --user-name alice
 # Check for attached policies
 aws iam list-attached-user-policies --user-name alice
 
+# Check for inline policies
+aws iam list-user-policies --user-name alice
+
 # Check for group memberships
 aws iam list-groups-for-user --user-name alice
 ```
 
 ### DeleteConflict When Deleting a Policy
 
-The policy is still attached to one or more users. Detach it from all users before deleting:
+The policy is still attached to one or more users, groups, or roles, or it has versions other than the default version.
+Detach it from all entities and delete the other versions before deleting:
 
 ```bash
 # Find who has it attached, then detach
+aws iam list-entities-for-policy \
+  --policy-arn arn:aws:iam::000000000001:policy/MyPolicy
 aws iam detach-user-policy --user-name alice \
   --policy-arn arn:aws:iam::000000000001:policy/MyPolicy
+
+# Find and delete the non-default versions
+aws iam list-policy-versions \
+  --policy-arn arn:aws:iam::000000000001:policy/MyPolicy
+aws iam delete-policy-version \
+  --policy-arn arn:aws:iam::000000000001:policy/MyPolicy --version-id v2
 
 aws iam delete-policy \
   --policy-arn arn:aws:iam::000000000001:policy/MyPolicy
@@ -527,8 +550,11 @@ aws iam create-access-key --user-name alice
 
 The policy JSON is invalid. Check that:
 
-- `Version` is exactly `"2012-10-17"`
+- `Version` is `"2012-10-17"` or `"2008-10-17"`
 - At least one `Statement` exists
-- Each statement has `Effect` (`Allow`/`Deny`), `Action`, and `Resource`
-- The document is under 6144 bytes
+- Each statement has `Effect` (`Allow`/`Deny`), one of `Action` or `NotAction`, and one of `Resource` or `NotResource`
 - The JSON is well-formed (no trailing commas, correct quoting)
+
+A document that is too large returns `LimitExceeded`, not `MalformedPolicyDocument`.
+A managed policy can have a maximum of 6144 characters, not counting white space.
+The inline policies of one user can have a maximum of 2048 characters in total.

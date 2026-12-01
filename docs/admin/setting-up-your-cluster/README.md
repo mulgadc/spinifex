@@ -60,11 +60,31 @@ spx admin images list
 ```
 
 ```
-NAME                    | DISTRO | VERSION | ARCH   | BOOT
-debian-13-arm64         | debian | 13      | arm64  | uefi
-debian-13-x86_64        | debian | 13      | x86_64 | uefi
-ubuntu-26.04-arm64      | ubuntu | 26.04   | arm64  | uefi
-ubuntu-26.04-x86_64     | ubuntu | 26.04   | x86_64 | uefi
+NAME                           │ DISTRO │ VERSION │ ARCH   │ BOOT
+─────────────────────────────────────────────────────────────────
+alpine-3.24.3-arm64            │ alpine │ 3.24.3  │ arm64  │ uefi
+alpine-3.24.3-x86_64           │ alpine │ 3.24.3  │ x86_64 │ uefi
+debian-13-arm64                │ debian │ 13      │ arm64  │ uefi
+debian-13-x86_64               │ debian │ 13      │ x86_64 │ uefi
+oracle-10.1-arm64              │ oracle │ 10.1    │ arm64  │ uefi
+oracle-10.1-x86_64             │ oracle │ 10.1    │ x86_64 │ uefi
+oracle-9.8-arm64               │ oracle │ 9.8     │ arm64  │ uefi
+oracle-9.8-x86_64              │ oracle │ 9.8     │ x86_64 │ uefi
+rocky-10-arm64                 │ rocky  │ 10      │ arm64  │ uefi
+rocky-10-x86_64                │ rocky  │ 10      │ x86_64 │ uefi
+spinifex-ecs-node              │ alpine │ 3.21.7  │ x86_64 │ bios
+spinifex-ecs-node-gpu          │ ubuntu │ 26.04   │ x86_64 │ uefi
+spinifex-eks-node              │ alpine │ 3.21.7  │ x86_64 │ bios
+spinifex-eks-node-gpu          │ ubuntu │ 26.04   │ x86_64 │ uefi
+spinifex-rds-mariadb           │ alpine │ 3.24.1  │ x86_64 │ bios
+spinifex-rds-postgres          │ alpine │ 3.24.1  │ x86_64 │ bios
+ubuntu-26.04-amd-gpu-x86_64    │ ubuntu │ 26.04   │ x86_64 │ uefi
+ubuntu-26.04-arm64             │ ubuntu │ 26.04   │ arm64  │ uefi
+ubuntu-26.04-nvidia-gpu-x86_64 │ ubuntu │ 26.04   │ x86_64 │ uefi
+ubuntu-26.04-x86_64            │ ubuntu │ 26.04   │ x86_64 │ uefi
+
+To install a selected image as an AMI use:
+spx admin images import --name <image-name>
 ```
 
 ```bash
@@ -356,7 +376,7 @@ https://YOUR_NODE_IP:3000
 On first load, your browser will show a TLS warning — Spinifex generates a self-signed certificate at install time. This is expected.
 
 1. Accept the warning to reach the login page (exact wording varies by browser — e.g. Chrome: _Advanced → Proceed to ..._, Firefox: _Advanced → Accept the Risk and Continue_).
-2. On the login page, click **Download Certificate** and save `spinifex-ca.pem` to your machine.
+2. On the login page, click **Download CA Certificate** and save `spinifex-ca.pem` to your machine.
 3. Install the certificate as a **trusted root** on your workstation, following the steps for your platform below.
 4. Restart your browser and reload `https://YOUR_NODE_IP:3000`. The padlock should now show a valid certificate.
 

@@ -48,12 +48,15 @@ Each repository holds image manifests and their layers. Images are stored in obj
 - OCI 1.1 referrers — the referrers API, so cosign v3 signatures and other artifacts attached to an image can be listed (see [OCI referrers and image signing](#oci-referrers-and-image-signing)).
 - Token auth — `GetAuthorizationToken` plus bearer/basic auth on `/v2/`. A token is valid for 12 hours. One minted by an assumed-role session (an EKS node, for example) stays valid after that session expires and is checked against the live role on every request, so it stops working when the role is deleted or loses its ECR permissions.
 - Repository policies — set, get, and delete a repository policy document.
+- Tag immutability: on an `IMMUTABLE` repository, a push that moves an existing tag to a different digest fails, as on AWS.
+- Lifecycle policies: each gateway applies the stored policies once an hour and deletes the images that the rules expire.
+- Layer reclaim: deleting an image by digest also deletes the layers that no other image in the account uses.
 
 **Current limitations**
 
 - **Image scanning is not supported** — scan APIs return an explicit "operation not supported" error.
-- **No automatic garbage collection yet** — deleting images does not yet reclaim underlying blobs.
-- Lifecycle-policy enforcement and tag-immutability enforcement are not active.
+- Deleting the last tag of an image leaves the image in the repository as an untagged image.
+  AWS deletes the image when its last tag is removed.
 
 ## Prerequisites
 
@@ -290,4 +293,7 @@ docker buildx create --name spinifex --driver docker-container \
 
 **Image-scanning commands return an error.** Image scanning is not supported on Spinifex; the scan APIs intentionally reject these calls. Remove scan-on-push configuration from your tooling.
 
-**A pushed image still appears after deletion frees no space.** Garbage collection of unreferenced blobs is not yet automatic — deleting an image removes its manifest and tags but does not immediately reclaim the underlying layers.
+**Deleting an image frees no space.**
+Deleting by tag removes only the tag, so the image and its layers stay as an untagged image.
+Delete the image by digest (`aws ecr batch-delete-image --image-ids imageDigest=<digest>`) to remove it and the layers that no other image in the account uses.
+Layer reclaim is best effort: if an object delete fails, the gateway logs a warning and the bytes stay.

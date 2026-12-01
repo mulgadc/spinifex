@@ -5,7 +5,7 @@
 # key pair, cloud-init user-data, and EC2 instance provisioning.
 #
 # Usage:
-#   cd spinifex/scripts/iac/aws/examples/01-nginx-webserver
+#   cd spinifex/docs/terraform-workbooks/nginx-webserver
 #   export AWS_PROFILE=spinifex
 #   tofu init && tofu apply
 #

@@ -69,9 +69,12 @@ A **host** is one machine: one Predastore process owning that machine's data dir
 
 Ports have to be unique within a host but not across the cluster, so every machine uses the same three. That is why the port surface does not widen as the cluster grows — see [Network requirements](/docs/install-multi-node#network-requirements).
 
-Which transport a pair of nodes uses follows from where they sit, not from a mode flag. Nodes on the same machine talk over an in-process pipe and open no socket at all; nodes on different machines talk over QUIC, TLS 1.3, authenticated by the cluster CA. A single-server install is therefore one process listening on 8443 and nothing else.
+Which transport a pair of nodes uses follows from where they sit, not from a mode flag. Nodes on the same machine talk over an in-process pipe and open no socket at all; nodes on different machines talk over QUIC, TLS 1.3, authenticated by the cluster CA. A single-server install is therefore one process that listens on 8443 for S3 and on 8474 for VPC endpoint traffic.
 
-Nothing dials a gate, so a gate binds no cluster-plane listener. Its port is the S3 port and nothing more.
+A gate binds no Raft or shard listener.
+It has two ports: the S3 port, and an endpoint listener on TCP 8474.
+The endpoint listener accepts VPC gateway endpoint connections from the endpoint proxy on each node, over mutual TLS.
+It admits only a client certificate that the cluster CA issued.
 
 ## The Configuration File
 
@@ -87,6 +90,7 @@ addr = "10.2.0.2"                                        # what the other hosts 
 data_dir = "/var/lib/spinifex/predastore"
 tls_cert = "/etc/spinifex/server.pem"
 tls_key = "/etc/spinifex/server.key"
+tls_ca = "/etc/spinifex/ca.pem"                          # CA for endpoint proxy client certificates
 encryption_key = "/etc/spinifex/predastore/encryption.key"
 admin_port = 8660                                        # /healthz, /readyz, /repair
 
@@ -95,6 +99,7 @@ id = 1
 role = "gate"
 port = 8443
 bind_addr = "0.0.0.0"                                    # public plane; only a gate may set this
+endpoint_port = 8474                                     # VPC endpoint proxies, mutual TLS
 ```
 
 The two bind addresses are the point. `bind_addr` on the host is the cluster plane — Raft consensus and shard traffic listen there and nowhere else, at the address peers dial rather than a wildcard, so on a multi-homed machine replication never reaches the public interface. The gate binds the public plane separately, because S3 is meant to be reachable.
@@ -106,12 +111,12 @@ The erasure code is cluster configuration, not a per-request choice, and it is c
 | Servers | Code | What it survives |
 |---|---|---|
 | 1 | `RS(1,0)` | Nothing at this layer. One shard on one node; redundancy is the pool's job — ZFS raidz or a mirror under the data directory. |
-| 2 | `RS(1,1)` | One server's shards, but the metadata quorum has no majority to lose. |
+| 2 | Not supported | `spx admin init` refuses a two-server cluster, because the metadata quorum has no majority to lose. |
 | 3 or more | `RS(2,1)` | Any one server's shards, with the metadata quorum intact. |
 
 An object is encoded end to end into `K` data and `M` parity shards with no intermediate chunking. Each shard is roughly `⌈size / K⌉` bytes, and any `K` of the `K+M` shards rebuild the object.
 
-`data + parity` must not exceed the number of blob nodes, because a stripe is spread over distinct nodes and a narrower cluster would fail every write. `RS(2,1)` surviving the loss of any one server is the reason [three servers is the recommended minimum](/docs/install-multi-node).
+`data + parity` must not exceed the number of blob nodes, because a stripe is spread over distinct nodes and a narrower cluster would fail every write. `RS(2,1)` surviving the loss of any one server is the reason [three servers is the minimum for a multi-server cluster](/docs/install-multi-node).
 
 ## Placement
 

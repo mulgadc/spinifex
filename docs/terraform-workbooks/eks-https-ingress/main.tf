@@ -8,8 +8,6 @@
 # What it adds over the quickstart:
 #   * Public subnets for the ALB + a NAT gateway, private subnets for the workers.
 #   * The aws-load-balancer-controller addon, installed through the EKS API.
-#   * The cluster tag spinifex.io/managed-ingress = "false", which disables K3s'
-#     built-in traefik/servicelb so the LBC owns ingress (AWS parity).
 #   * A self-signed certificate imported into ACM and attached to the ALB's HTTPS
 #     listener via an Ingress annotation.
 #
@@ -382,9 +380,8 @@ resource "aws_ecr_repository" "demo" {
 # ---------------------------------------------------------------------------
 # EKS cluster — public + private endpoints, LBC-owned ingress
 #
-# The spinifex.io/managed-ingress = "false" tag disables K3s' built-in
-# traefik/servicelb so the AWS Load Balancer Controller owns ingress, matching
-# how ingress works on AWS EKS.
+# Spinifex always disables K3s' built-in traefik/servicelb, so the AWS Load
+# Balancer Controller owns ingress, as on AWS EKS.
 # ---------------------------------------------------------------------------
 
 resource "aws_eks_cluster" "this" {
@@ -407,8 +404,7 @@ resource "aws_eks_cluster" "this" {
   depends_on = [aws_iam_role_policy_attachment.cluster]
 
   tags = {
-    Name                          = var.cluster_name
-    "spinifex.io/managed-ingress" = "false"
+    Name = var.cluster_name
   }
 }
 
@@ -466,8 +462,8 @@ resource "aws_eks_addon" "lbc" {
 # ---------------------------------------------------------------------------
 # TLS — self-signed certificate imported into ACM
 #
-# Spinifex ACM supports ImportCertificate (not RequestCertificate), so the cert
-# is generated locally by the tls provider and imported. The workloads Ingress
+# This workbook generates a self-signed cert locally with the tls provider and
+# imports it. The workloads Ingress
 # attaches it to the ALB's HTTPS listener by ARN.
 # ---------------------------------------------------------------------------
 

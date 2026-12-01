@@ -54,7 +54,7 @@ cd spinifex
 ./scripts/clone-deps.sh
 ```
 
-This clones Predastore (S3) and Viperblock (EBS) alongside Spinifex.
+This clones Predastore (S3), Viperblock (EBS), Northstar (DNS) and Bluebottle (shared library) alongside Spinifex.
 
 ## Step 3. Development Initialisation
 

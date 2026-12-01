@@ -165,8 +165,12 @@ Open between all hosts:
 | UDP 6081 | Geneve tunnels |
 | UDP 500, 4500 and IP protocol 50 (ESP) | IPsec for the Geneve tunnels, while IPsec is on |
 | TCP 4222, 4248 | NATS |
+| TCP 4432 | Cluster formation, then the daemon cluster manager |
+| TCP and UDP 5300 | Internal DNS |
 | TCP 6641, 6642 | OVN northbound and southbound |
 | TCP 8443 | Predastore gate (S3 API) |
+| TCP 8474 | Predastore endpoint listener for VPC endpoints |
+| TCP 8660 | Predastore admin listener |
 | UDP 6660, 7660 | Object shards, metadata consensus |
 
 UDP 4500 carries the tunnel traffic only where IKE detects NAT between two nodes; otherwise it travels as ESP, on Oracle Linux as on Debian.
@@ -177,11 +181,11 @@ Open between the three OVN database servers (servers 1 to 3) only:
 |---|---|
 | TCP 6643, 6644 | OVN database clustering |
 
-Predastore uses the same three ports on every server, so the surface does not widen as the cluster grows. See [Predastore Distributed Storage](/docs/predastore-distributed-storage).
+Predastore uses the same ports on every server, so the surface does not widen as the cluster grows. See [Predastore Distributed Storage](/docs/predastore-distributed-storage).
 
 Those are the ports your **network** has to permit between the servers — switches, upstream firewalls, and anything else in the path.
 
-Spinifex's own **host** firewall is separate, and already carries this policy — see [Host Firewall](/docs/host-firewall). It ships armed on the ISO path and off on the binary installer path. Two things follow from that, both of which the ISO box in Step 2 acts on:
+Spinifex's own **host** firewall is separate, and already carries this policy — see [Host Firewall](/docs/host-firewall). It ships armed on the ISO path and off on the binary installer path, unless firewalld or ufw was active at install time. Two things follow from that, both of which the ISO box in Step 2 acts on:
 
 - **The formation port needs nothing from you.** `spx admin init` opens 4432 to any source for the length of the formation window and closes it again afterwards, because a node dialling in to join is not a peer yet. The handshake behind it is TLS 1.3 with a bearer token.
 - **The rest of the cluster plane is peer-scoped**, and that includes the OVN database ports Step 3 uses. Nodes that do not yet know each other cannot reach them, which is why an ISO-installed node has its firewall taken down before Step 3 and re-armed once the cluster is verified.
@@ -456,9 +460,9 @@ sudo spx admin kv replicas
 ```
 spinifex@node1:~$ sudo spx admin kv replicas
 BUCKET                         REPLICAS  WANT  ONLINE  STATUS  LEADER                HELD BY
-spinifex-cluster-state         3         3     3       ok      spinifex-nats-node1   spinifex-nats-node1,spinifex-nats-node2,spinifex-nats-node3
+spinifex-cluster-config        3         3     3       ok      spinifex-nats-node1   spinifex-nats-node1,spinifex-nats-node2,spinifex-nats-node3
 spinifex-dns-reconcile         3         3     3       ok      spinifex-nats-node2   spinifex-nats-node2,spinifex-nats-node1,spinifex-nats-node3
-spinifex-iam                   3         3     3       ok      spinifex-nats-node3   spinifex-nats-node3,spinifex-nats-node1,spinifex-nats-node2
+spinifex-iam-users             3         3     3       ok      spinifex-nats-node3   spinifex-nats-node3,spinifex-nats-node1,spinifex-nats-node2
 spinifex-instance-state        3         3     3       ok      spinifex-nats-node1   spinifex-nats-node1,spinifex-nats-node2,spinifex-nats-node3
 spinifex-quota-reconcile       3         3     3       ok      spinifex-nats-node2   spinifex-nats-node2,spinifex-nats-node3,spinifex-nats-node1
 spinifex-terminated-instances  3         3     3       ok      spinifex-nats-node3   spinifex-nats-node3,spinifex-nats-node2,spinifex-nats-node1
@@ -504,7 +508,7 @@ Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import a
 The init command must still be running when join executes. If init exited, re-run with `--force`.
 
 ```bash
-curl -sk https://$SPINIFEX_NODE1:4432/health
+curl -sk https://$SPINIFEX_NODE1:4432/formation/health
 ```
 
 A hang rather than a quick failure means packets are being dropped; a refused connection means nothing is listening.

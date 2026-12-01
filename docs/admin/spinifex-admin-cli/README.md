@@ -70,11 +70,11 @@ spx admin account list
 ```
 
 ```
-ACCOUNT ID     NAME                 STATUS     CREATED
-----------     ----                 ------     -------
-000000000000   system               ACTIVE     2026-07-03 02:17
-000000000001   spinifex             ACTIVE     2026-07-03 02:17
-000000000002   myteam               ACTIVE     2026-07-03 03:32
+ACCOUNT ID     NAME                           STATUS       CREATED
+----------     ----                           ------       -------
+000000000000   system                         ACTIVE       2026-07-03 02:17
+000000000001   spinifex                       ACTIVE       2026-07-03 02:17
+000000000002   myteam                         ACTIVE       2026-07-03 03:32
 ```
 
 Deleting an account, and creating or removing accounts from your own signup or provisioning system over the private admin API, are covered in [Account Management](https://github.com/mulgadc/spinifex/blob/main/docs/unpublished/admin/account-management/README.md).
@@ -88,10 +88,11 @@ spx get nodes
 ```
 
 ```
-NAME    STATUS    IP              REGION           AZ               UPTIME   VMs
-node1   Ready     127.0.0.1       ap-southeast-2   ap-southeast-2a  2m       0
-node2   Ready     127.0.0.2       ap-southeast-2   ap-southeast-2a  2m       0
-node3   Ready     127.0.0.3       ap-southeast-2   ap-southeast-2a  2m       0
+NAME  │ STATUS │ ROLES                                         │ IP        │ REGION         │ AZ              │ UPTIME │ VMs │ SERVICES
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+node1 │ Ready  │ nats:leader,ovn-nb:leader,ovn-sb:leader       │ 127.0.0.1 │ ap-southeast-2 │ ap-southeast-2a │ 2m     │ 0   │ nats,predastore,viperblock,daemon,awsgw,vpcd,ui
+node2 │ Ready  │ nats:follower,ovn-nb:follower,ovn-sb:follower │ 127.0.0.2 │ ap-southeast-2 │ ap-southeast-2a │ 2m     │ 0   │ nats,predastore,viperblock,daemon,awsgw,vpcd,ui
+node3 │ Ready  │ nats:follower,ovn-nb:follower,ovn-sb:follower │ 127.0.0.3 │ ap-southeast-2 │ ap-southeast-2a │ 2m     │ 0   │ nats,predastore,viperblock,daemon,awsgw,vpcd,ui
 ```
 
 ## Monitor Resources

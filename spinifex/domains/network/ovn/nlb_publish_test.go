@@ -35,6 +35,8 @@ func TestNLBWriterGuardedOps_Publication(t *testing.T) {
 	qos.UUID = "b0000000-0000-0000-0000-000000000000"
 	ret := policy.Return
 	ret.UUID = "c0000000-0000-0000-0000-000000000000"
+	mappedSwitch := NLBSwitch{UUID: "e0000000-0000-0000-0000-000000000002", Name: "subnet-subnet-m",
+		Ports: []string{"e0000000-0000-0000-0000-000000000001"}, ExternalIDs: map[string]string{"spinifex:subnet_id": "subnet-m"}}
 	mapped := nbdb.LogicalSwitchPort{UUID: "e0000000-0000-0000-0000-000000000001", Name: "rtr-port-subnet-m", Type: "router",
 		Addresses: []string{"router"}, Options: map[string]string{"router-port": "rtr-subnet-m", NLBProxyOption: "10.0.0.77"},
 		ExternalIDs: map[string]string{"spinifex:subnet_id": "subnet-m"}}
@@ -45,30 +47,44 @@ func TestNLBWriterGuardedOps_Publication(t *testing.T) {
 		return NLBWrite{Router: router, Stamp: map[string]string{"k": "new"}, Current: &cur, Effect: effect, TenantRouter: tenant,
 			TargetSwitch: target, TargetGroup: group, TargetPort: targetPort, ReturnPort: returnPort, Transit: transit, Publish: &p}
 	}
-	publish := NLBPublish{Route: route, MappedPort: mapped, Proxy: "10.0.0.77 10.0.0.9", MappedRouterPort: mappedRouter,
+	publish := NLBPublish{Route: route, MappedSwitch: mappedSwitch, MappedPort: mapped, Proxy: "10.0.0.77 10.0.0.9", MappedRouterPort: mappedRouter,
 		ACLs: acls, QoS: []NLBQoS{qos}, Policies: []nbdb.LogicalRouterPolicy{ret}}
 
-	t.Run("guards the policy parents, the mapped ports and each installed policy row before the publication", func(t *testing.T) {
+	t.Run("guards the policy parents, the mapped rows, the tenant routes and each installed policy row before the publication", func(t *testing.T) {
 		wr := write(publish)
 		ops, err := w.guardedOps(wr)
 		require.NoError(t, err)
 		require.Equal(t, nlbLayout{lbGuard: true, parents: []string{"tenant router", "target switch", "target port group", "target port",
-			"tenant return port", "transit switch", "mapped switch port", "mapped router port",
+			"tenant return port", "transit switch", "mapped switch", "mapped switch port", "mapped router port", "tenant route", "tenant route",
 			"installed policy", "installed policy", "installed policy", "installed policy", "installed policy"}}, guardLayout(wr))
 		requireWait(t, ops[0], "Logical_Router", router.UUID, witnessCols...)
 		requireWait(t, ops[2], "Logical_Router", tenant.UUID, "name", "external_ids", "ports", "policies", "static_routes")
 		requireWait(t, ops[7], "Logical_Switch", transit.UUID, "name", "external_ids", "ports", "acls")
-		requireWait(t, ops[8], "Logical_Switch_Port", mapped.UUID, "name", "type", "addresses", "options", "external_ids")
-		require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"router-port": "rtr-subnet-m", NLBProxyOption: "10.0.0.77"}}, ops[8].Rows[0]["options"])
-		requireWait(t, ops[9], "Logical_Router_Port", mappedRouter.UUID, "name", "external_ids", "networks")
+		requireWait(t, ops[8], "Logical_Switch", mappedSwitch.UUID, "name", "external_ids", "ports")
+		requireWait(t, ops[9], "Logical_Switch_Port", mapped.UUID, "name", "type", "addresses", "options", "external_ids", "enabled")
+		require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"router-port": "rtr-subnet-m", NLBProxyOption: "10.0.0.77"}}, ops[9].Rows[0]["options"])
+		requireWait(t, ops[10], "Logical_Router_Port", mappedRouter.UUID, "name", "external_ids", "networks")
+		for i, prefix := range []string{"10.0.0.9/32", "10.0.0.9"} {
+			op := ops[11+i]
+			require.Equal(t, ovsdb.OperationWait, op.Op)
+			require.Equal(t, "Logical_Router_Static_Route", op.Table)
+			require.Equal(t, string(ovsdb.WaitConditionNotEqual), op.Until, "no tenant route holds the VIP")
+			require.ElementsMatch(t, []ovsdb.Condition{
+				{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: ovsdb.UUID{GoUUID: tenant.StaticRoutes[0]}},
+				{Column: "ip_prefix", Function: ovsdb.ConditionEqual, Value: prefix},
+			}, op.Where)
+			require.Equal(t, []string{"ip_prefix"}, op.Columns)
+			require.Equal(t, []ovsdb.Row{{"ip_prefix": prefix}}, op.Rows)
+			require.Zero(t, *op.Timeout)
+		}
 		aclCols := []string{"direction", "priority", "match", "action", "label", "external_ids"}
 		for i, a := range acls {
-			requireWait(t, ops[10+i], "ACL", a.UUID, aclCols...)
+			requireWait(t, ops[13+i], "ACL", a.UUID, aclCols...)
 		}
-		requireWait(t, ops[13], "QoS", qos.UUID, "direction", "priority", "match", "action", "external_ids")
-		requireWait(t, ops[14], "Logical_Router_Policy", ret.UUID, "priority", "match", "action", "nexthop", "nexthops", "options", "external_ids")
+		requireWait(t, ops[16], "QoS", qos.UUID, "direction", "priority", "match", "action", "external_ids")
+		requireWait(t, ops[17], "Logical_Router_Policy", ret.UUID, "priority", "match", "action", "nexthop", "nexthops", "options", "external_ids")
 
-		effects := ops[15:]
+		effects := ops[18:]
 		for _, op := range effects {
 			require.NotEqual(t, ovsdb.OperationWait, op.Op, "no guard follows an effect")
 		}
@@ -120,6 +136,7 @@ func TestNLBWriterGuardedOps_Publication(t *testing.T) {
 		_, err = w.guardedOps(wr)
 		require.ErrorContains(t, err, "needs the realized load balancer, topology and policy")
 		for name, edit := range map[string]func(*NLBPublish){
+			"mapped switch":      func(p *NLBPublish) { p.MappedSwitch.UUID = "" },
 			"mapped port":        func(p *NLBPublish) { p.MappedPort.UUID = "" },
 			"mapped router port": func(p *NLBPublish) { p.MappedRouterPort.UUID = "" },
 			"responder":          func(p *NLBPublish) { p.Proxy = "" },
@@ -129,7 +146,7 @@ func TestNLBWriterGuardedOps_Publication(t *testing.T) {
 			p := publish
 			edit(&p)
 			_, err := w.guardedOps(write(p))
-			require.ErrorContains(t, err, "needs the mapped router ports and installed policy", name)
+			require.ErrorContains(t, err, "needs the mapped switch, router ports and installed policy", name)
 		}
 		wr = write(publish)
 		wr.Transit = nil

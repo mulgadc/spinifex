@@ -383,7 +383,10 @@ func guardLayout(wr NLBWrite) nlbLayout {
 		}
 	}
 	if wr.Publish != nil {
-		l.parents = append(l.parents, "mapped switch port", "mapped router port")
+		l.parents = append(l.parents, "mapped switch", "mapped switch port", "mapped router port")
+		for range 2 * len(wr.TenantRouter.StaticRoutes) {
+			l.parents = append(l.parents, "tenant route")
+		}
 		for range wr.Publish.rows() {
 			l.parents = append(l.parents, "installed policy")
 		}
@@ -412,8 +415,8 @@ func checkNLBWrite(wr NLBWrite) error {
 		switch {
 		case wr.Topology != nil || wr.Policy != nil || wr.Current == nil:
 			return errors.New("ovn: NLB publication needs the realized load balancer, topology and policy")
-		case p.MappedPort.UUID == "" || p.MappedRouterPort.UUID == "" || p.Proxy == "" || p.Route.IPPrefix == "" || p.rows() == 0:
-			return errors.New("ovn: NLB publication needs the mapped router ports and installed policy as read, a route and a responder")
+		case p.MappedSwitch.UUID == "" || p.MappedPort.UUID == "" || p.MappedRouterPort.UUID == "" || p.Proxy == "" || p.Route.IPPrefix == "" || p.rows() == 0:
+			return errors.New("ovn: NLB publication needs the mapped switch, router ports and installed policy as read, a route and a responder")
 		}
 	}
 	return nil
@@ -527,6 +530,15 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		guards = append(guards, g...)
 		return nil
 	}
+	// waitNone compares that no row matches conds with the value of field in row.
+	waitNone := func(what string, row model.Model, field any, conds ...model.Condition) error {
+		g, err := w.client.WhereAll(row, conds...).Wait(ovsdb.WaitConditionNotEqual, immediate, row, field)
+		if err != nil {
+			return fmt.Errorf("NLB %s guard: %w", what, err)
+		}
+		guards = append(guards, g...)
+		return nil
+	}
 	ten := cloneNLBRouter(*wr.TenantRouter)
 	tenantCols := []any{&ten.Name, &ten.ExternalIDs, &ten.Ports, &ten.Policies}
 	if wr.Publish != nil {
@@ -562,7 +574,7 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		}
 	}
 	if wr.Publish != nil {
-		if err := w.publishGuards(*wr.Publish, wait); err != nil {
+		if err := w.publishGuards(*wr.Publish, wr.TenantRouter, wait, waitNone); err != nil {
 			return nil, err
 		}
 	}
@@ -570,12 +582,9 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		// No unique index covers switch names, so the transit name must be free at commit.
 		name := wr.Topology.Transit.Name
 		free := &NLBSwitch{Name: name}
-		g, err := w.client.WhereAll(free, model.Condition{Field: &free.Name, Function: ovsdb.ConditionEqual, Value: name}).
-			Wait(ovsdb.WaitConditionNotEqual, immediate, free, &free.Name)
-		if err != nil {
-			return nil, fmt.Errorf("NLB transit name guard: %w", err)
+		if err := waitNone("transit name", free, &free.Name, model.Condition{Field: &free.Name, Function: ovsdb.ConditionEqual, Value: name}); err != nil {
+			return nil, err
 		}
-		guards = append(guards, g...)
 	}
 	return guards, nil
 }

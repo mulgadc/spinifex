@@ -4,6 +4,7 @@
 package elbv2
 
 import (
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -39,20 +40,24 @@ func (l *nlbLab) installed(src reconcile.NLBSource, c *reconcile.NLBCandidate, p
 }
 
 // observe is the fixture's observation of the policy that the server holds
-// for c: the sealed snapshot it was installed for and each installed row.
+// for c: the sealed snapshot it was installed for and the installed rows.
 func (l *nlbLab) observe(c *reconcile.NLBCandidate) *reconcile.NLBPolicyObservation {
+	return l.observeAs(c, func(*ovn.NLBGraph) {})
+}
+
+// observeAs is the observation of the installed rows after f edits a copy of them.
+func (l *nlbLab) observeAs(c *reconcile.NLBCandidate, f func(*ovn.NLBGraph)) *reconcile.NLBPolicyObservation {
 	t := l.h.t
 	t.Helper()
 	g := l.state(l.connect()).Graph
 	require.Len(t, g.ACLs, 3)
 	require.Len(t, g.QoS, 1)
 	require.Len(t, g.Policies, 1)
-	o := &reconcile.NLBPolicyObservation{Scope: l.scope, AllocationToken: c.AllocationToken, OwnerRevision: c.OwnerRevision, Digest: c.Digest}
-	for _, a := range g.ACLs {
-		o.PolicyRows = append(o.PolicyRows, a.UUID)
-	}
-	o.PolicyRows = append(o.PolicyRows, g.QoS[0].UUID, g.Policies[0].UUID)
-	return o
+	f(&g)
+	digest, err := reconcile.NLBPolicyDigest(g)
+	require.NoError(t, err)
+	return &reconcile.NLBPolicyObservation{Scope: l.scope, AllocationToken: c.AllocationToken, OwnerRevision: c.OwnerRevision,
+		Digest: c.Digest, Policy: digest}
 }
 
 // proxyOptions is the mapped router port's options with the proxy ARP value proxy.
@@ -199,14 +204,14 @@ func TestOVNFixtureDriftPublish_ObservedPolicyPublishesTheVIP(t *testing.T) {
 	a0.stop()
 
 	observed := lab.observe(c)
+	partial := lab.observeAs(c, func(g *ovn.NLBGraph) { g.ACLs = g.ACLs[1:] })
 	for name, edit := range map[string]func(*reconcile.NLBPolicyObservation){
 		"an earlier owner revision":       func(o *reconcile.NLBPolicyObservation) { o.OwnerRevision-- },
 		"another allocation":              func(o *reconcile.NLBPolicyObservation) { o.AllocationToken += "-reused" },
 		"another listener digest":         func(o *reconcile.NLBPolicyObservation) { o.Digest += "-earlier" },
-		"a policy row it did not observe": func(o *reconcile.NLBPolicyObservation) { o.PolicyRows = o.PolicyRows[1:] },
+		"a policy row it did not observe": func(o *reconcile.NLBPolicyObservation) { o.Policy = partial.Policy },
 	} {
 		o := *observed
-		o.PolicyRows = slices.Clone(observed.PolicyRows)
 		edit(&o)
 		rx := lab.receiver()
 		w, a := h.observedLoop(src, rx, in, &o)
@@ -352,4 +357,258 @@ func TestOVNFixtureDriftPublish_NewerPolicyRefusesTheStaleObservation(t *testing
 			lab.requireClosedVIP(c)
 		})
 	}
+}
+
+// editListenerSource edits the installed listener allow in place to admit
+// clients from to instead of from. The row keeps its UUID.
+func (l *nlbLab) editListenerSource(s labState, from, to string) {
+	t := l.h.t
+	t.Helper()
+	var ops []ovsdb.Operation
+	for _, a := range s.Graph.ACLs {
+		if !strings.Contains(a.Match, "ip4.src == "+from+" ") {
+			continue
+		}
+		acl := &ovn.NLBACL{UUID: a.UUID, Match: strings.Replace(a.Match, "ip4.src == "+from+" ", "ip4.src == "+to+" ", 1)}
+		u, err := l.raw.Where(acl).Update(acl, &acl.Match)
+		require.NoError(t, err)
+		ops = append(ops, u...)
+	}
+	require.Len(t, ops, 1, "one installed ACL admits the listener source")
+	l.must(ops...)
+}
+
+// An observation of the policy for one listener source does not publish
+// after the same rows are edited in place for another source, with the same
+// UUIDs, owner revision and listener digest. A fresh observation publishes.
+func TestOVNFixtureDriftPublish_InPlacePolicyEditRefusesTheEarlierObservation(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	installed := lab.installed(src, c, pl)
+	earlier := lab.observe(c)
+
+	lab.editListenerSource(installed, "10.81.0.0/16", "10.81.1.0/24")
+	edited := lab.state(lab.connect())
+	require.Equal(t, policyUUIDs(installed.Graph), policyUUIDs(edited.Graph), "the edit keeps each policy row's UUID")
+	require.NotEqual(t, installed.Graph.ACLs, edited.Graph.ACLs)
+	in := lab.policyInput(c, pl)
+	in.ListenerSource = netip.MustParsePrefix("10.81.1.0/24")
+
+	rx0 := lab.receiver()
+	w0, a0 := h.policyLoop(src, rx0, in)
+	a0.trigger <- struct{}{}
+	res0 := w0.await(t, intentDeadline, "the pass for the edited source without an observation")
+	require.NoError(t, res0.err)
+	assert.Zero(t, rx0.applied(), "the edited rows are the exact policy of the edited source")
+	a0.stop()
+
+	rx := lab.receiver()
+	w, a := h.observedLoop(src, rx, in, earlier)
+	a.trigger <- struct{}{}
+	res := w.await(t, intentDeadline, "the pass with the earlier observation")
+	require.ErrorIs(t, res.err, reconcile.ErrNLBEvidence)
+	assert.ErrorContains(t, res.err, "not of the installed policy")
+	assert.Zero(t, rx.applied(), "the earlier observation submits nothing")
+	assert.Equal(t, edited, lab.state(rx.NLBWriter))
+	assert.Empty(t, lab.vipRouteRows(c))
+	lab.requireClosedVIP(c)
+	a.stop()
+
+	rx2 := lab.receiver()
+	w2, a2 := h.observedLoop(src, rx2, in, lab.observe(c))
+	a2.trigger <- struct{}{}
+	res2 := w2.await(t, intentDeadline, "the pass with a fresh observation")
+	require.NoError(t, res2.err)
+	assert.Equal(t, 1, rx2.applied(), "a fresh observation of the edited policy publishes")
+	published := lab.state(rx2.NLBWriter)
+	rest := lab.requirePublished(published, c, seedProxy)
+	assert.Equal(t, edited.Graph, rest.Graph, "the publication keeps the edited policy rows")
+	a2.stop()
+	lab.withdrawVIP(published, c)
+}
+
+func policyUUIDs(g ovn.NLBGraph) []string {
+	var out []string
+	for _, a := range g.ACLs {
+		out = append(out, a.UUID)
+	}
+	for _, q := range g.QoS {
+		out = append(out, q.UUID)
+	}
+	for _, p := range g.Policies {
+		out = append(out, p.UUID)
+	}
+	return out
+}
+
+// moveMappedPort moves the mapped router switch port, with its UUID and
+// columns, from the mapped switch to a new switch that the fixture owns. The
+// returned function moves it back and deletes the new switch.
+func (l *nlbLab) moveMappedPort(c *reconcile.NLBCandidate) func() {
+	t := l.h.t
+	t.Helper()
+	mapped := l.rawRows("Logical_Switch", "name", topology.SubnetSwitch(c.SubnetID))
+	require.Len(t, mapped, 1)
+	port := l.rawRows("Logical_Switch_Port", "name", l.mapped)
+	require.Len(t, port, 1)
+	from, id := mapped[0]["_uuid"].(ovsdb.UUID).GoUUID, port[0]["_uuid"].(ovsdb.UUID).GoUUID
+	ops := l.create(&ovn.NLBSwitch{UUID: "moved", Name: l.control + "-moved", Ports: []string{id},
+		ExternalIDs: map[string]string{"owner": l.control}})
+	sw := &ovn.NLBSwitch{UUID: from}
+	m, err := l.raw.Where(sw).Mutate(sw, model.Mutation{Field: &sw.Ports, Mutator: ovsdb.MutateOperationDelete, Value: []string{id}})
+	require.NoError(t, err)
+	res := l.must(append(ops, m...)...)
+	to := res[0].UUID.GoUUID
+	return func() {
+		back, err := l.raw.Where(sw).Mutate(sw, model.Mutation{Field: &sw.Ports, Mutator: ovsdb.MutateOperationInsert, Value: []string{id}})
+		require.NoError(t, err)
+		del, err := l.raw.Where(&ovn.NLBSwitch{UUID: to}).Delete()
+		require.NoError(t, err)
+		l.must(append(del, back...)...)
+	}
+}
+
+// With distinct mapped and backend subnets, a move of the mapped router
+// switch port to another switch after preparation aborts the whole
+// publication, though the port keeps its UUID and columns.
+func TestOVNFixtureDriftPublish_MovedMappedPortAbortsThePublication(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	h.backendSubnet = h.subnet2ID
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	require.NotEqual(t, lab.target, topology.SubnetSwitch(c.SubnetID), "the target switch is not the mapped switch")
+	installed := lab.installed(src, c, pl)
+	portBefore := lab.rawRows("Logical_Switch_Port", "name", lab.mapped)
+
+	rx := lab.receiver()
+	rx.holdApply = true
+	w, a := h.observedLoop(src, rx, lab.policyInput(c, pl), lab.observe(c))
+	defer a.stop()
+	a.trigger <- struct{}{}
+	awaitClosed(t, rx.reached, "the held publication")
+	restore := lab.moveMappedPort(c)
+	moved := lab.state(rx.NLBWriter)
+	assert.Equal(t, installed, moved, "the move is outside the scoped rows and the parents the policy uses")
+	assert.Equal(t, portBefore, lab.rawRows("Logical_Switch_Port", "name", lab.mapped), "the port keeps its UUID and columns")
+	mappedSwitch := lab.rawRows("Logical_Switch", "name", topology.SubnetSwitch(c.SubnetID))
+
+	close(rx.resume)
+	res := w.await(t, intentDeadline, "the held publication")
+	require.ErrorIs(t, res.err, ovn.ErrNLBParentChanged)
+	assert.True(t, strings.HasSuffix(res.err.Error(), ": mapped switch"), "the refusal names the mapped switch: %v", res.err)
+	assert.Equal(t, moved, lab.state(rx.NLBWriter), "the refused write changed nothing")
+	assert.Empty(t, lab.vipRouteRows(c), "the refused write left no route to the VIP")
+	assert.Equal(t, lab.proxyOptions(c, seedProxy), lab.mappedOptions(), "the refused write left no responder")
+	assert.Equal(t, mappedSwitch, lab.rawRows("Logical_Switch", "name", topology.SubnetSwitch(c.SubnetID)))
+
+	retry := w.await(t, nextPassDeadline, "the retry after the incomplete pass")
+	require.ErrorIs(t, retry.err, reconcile.ErrNLBEvidence)
+	assert.ErrorContains(t, retry.err, "no single router switch port")
+	assert.Equal(t, 1, rx.applied(), "the retry submits nothing")
+	assert.Empty(t, lab.vipRouteRows(c))
+	restore()
+}
+
+// tenantRoute is the seeded unrelated route on the tenant router of s.
+func (l *nlbLab) tenantRoute(s labState) string {
+	l.h.t.Helper()
+	require.Len(l.h.t, s.Tenant, 1)
+	require.Len(l.h.t, s.Tenant[0].StaticRoutes, 1)
+	return s.Tenant[0].StaticRoutes[0]
+}
+
+// setRoutePrefix edits the prefix of route id in place.
+func (l *nlbLab) setRoutePrefix(id, prefix string) {
+	r := &nbdb.LogicalRouterStaticRoute{UUID: id, IPPrefix: prefix}
+	ops, err := l.raw.Where(r).Update(r, &r.IPPrefix)
+	require.NoError(l.h.t, err)
+	l.must(ops...)
+}
+
+// An unrelated route on the tenant router, edited in place to the VIP after
+// preparation, aborts the whole publication although the tenant router's
+// route set is unchanged.
+func TestOVNFixtureDriftPublish_TenantRouteEditedToTheVIPAbortsThePublication(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	installed := lab.installed(src, c, pl)
+	route := lab.tenantRoute(installed)
+
+	rx := lab.receiver()
+	rx.holdApply = true
+	w, a := h.observedLoop(src, rx, lab.policyInput(c, pl), lab.observe(c))
+	defer a.stop()
+	a.trigger <- struct{}{}
+	awaitClosed(t, rx.reached, "the held publication")
+	lab.setRoutePrefix(route, c.VIP+"/32")
+	edited := lab.state(rx.NLBWriter)
+	assert.Equal(t, installed, edited, "the tenant router keeps the same route set")
+
+	close(rx.resume)
+	res := w.await(t, intentDeadline, "the held publication")
+	require.ErrorIs(t, res.err, ovn.ErrNLBParentChanged)
+	assert.True(t, strings.HasSuffix(res.err.Error(), ": tenant route"), "the refusal names the tenant route: %v", res.err)
+	assert.Equal(t, edited, lab.state(rx.NLBWriter), "the refused write kept the witness, the load balancer and the policy")
+	rows := lab.vipRouteRows(c)
+	require.Len(t, rows, 1, "the refused write added no owned route")
+	assert.Equal(t, route, rows[0]["_uuid"].(ovsdb.UUID).GoUUID, "the only route to the VIP is the edited one")
+	assert.Equal(t, lab.proxyOptions(c, seedProxy), lab.mappedOptions(), "the refused write left no responder")
+
+	retry := w.await(t, nextPassDeadline, "the retry after the incomplete pass")
+	require.ErrorIs(t, retry.err, reconcile.ErrNLBEvidence)
+	assert.ErrorContains(t, retry.err, "foreign route to "+c.VIP+"/32")
+	assert.Equal(t, 1, rx.applied(), "the retry submits nothing")
+	lab.setRoutePrefix(route, "192.0.2.0/24")
+}
+
+// A route to the VIP on another tenant's router does not depend on this
+// publication: an in-place edit to the VIP after preparation lets it commit.
+func TestOVNFixtureDriftPublish_SamePrefixOnAnotherTenantStaysIndependent(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	lab.installed(src, c, pl)
+	other := &ovn.NLBRouter{UUID: "other", Name: lab.control + "-other", StaticRoutes: []string{"other_route"},
+		ExternalIDs: map[string]string{"owner": lab.control}}
+	res0 := lab.must(append(lab.create(&nbdb.LogicalRouterStaticRoute{UUID: "other_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254"}),
+		lab.create(other)...)...)
+	otherRoute, otherRouter := res0[0].UUID.GoUUID, res0[1].UUID.GoUUID
+	defer func() {
+		del, err := lab.raw.Where(&ovn.NLBRouter{UUID: otherRouter}).Delete()
+		require.NoError(t, err)
+		lab.must(del...)
+	}()
+
+	rx := lab.receiver()
+	rx.holdApply = true
+	w, a := h.observedLoop(src, rx, lab.policyInput(c, pl), lab.observe(c))
+	defer a.stop()
+	a.trigger <- struct{}{}
+	awaitClosed(t, rx.reached, "the held publication")
+	lab.setRoutePrefix(otherRoute, c.VIP+"/32")
+
+	close(rx.resume)
+	res := w.await(t, intentDeadline, "the held publication")
+	require.NoError(t, res.err)
+	assert.Equal(t, 1, rx.applied())
+	published := lab.state(rx.NLBWriter)
+	lab.requirePublished(published, c, seedProxy)
+	held := lab.rawRows("Logical_Router_Static_Route", "ip_prefix", c.VIP+"/32")
+	assert.True(t, slices.ContainsFunc(held, func(r ovsdb.Row) bool { return r["_uuid"].(ovsdb.UUID).GoUUID == otherRoute }),
+		"the other tenant keeps its route to the VIP")
+	lab.withdrawVIP(published, c)
 }

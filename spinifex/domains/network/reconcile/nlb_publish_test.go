@@ -62,8 +62,20 @@ func published(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
 
 // observed is the observation of the policy that rx holds for c.
 func observed(rx *fakeReceiver, c NLBCandidate) *NLBPolicyObservation {
+	return observedAs(rx, c, func(*ovn.NLBGraph) {})
+}
+
+// observedAs is the observation of the policy rows of rx after f edits a
+// copy of them.
+func observedAs(rx *fakeReceiver, c NLBCandidate, f func(*ovn.NLBGraph)) *NLBPolicyObservation {
+	g := ovn.NLBGraph{ACLs: slices.Clone(rx.graph.ACLs), QoS: slices.Clone(rx.graph.QoS), Policies: slices.Clone(rx.graph.Policies)}
+	f(&g)
+	digest, err := NLBPolicyDigest(g)
+	if err != nil {
+		panic(err)
+	}
 	return &NLBPolicyObservation{Scope: nlbScope(c), AllocationToken: c.AllocationToken, OwnerRevision: c.OwnerRevision,
-		Digest: c.Digest, PolicyRows: policyRows(rx.graph)}
+		Digest: c.Digest, Policy: digest}
 }
 
 func publisher(rx *fakeReceiver, o *NLBPolicyObservation) *GuardedNLBWriter {
@@ -99,6 +111,7 @@ func TestGuardedNLBWriter_PublishesTheObservedPolicy(t *testing.T) {
 				ExternalIDs: map[string]string{nlbKeyScope: nlbScope(c), nlbKeyAllocation: c.AllocationToken, nlbKeyRole: nlbRoleVIP}}, p.Route)
 			assert.Equal(t, tc.after, p.Proxy)
 			assert.Equal(t, tc.before, p.MappedPort.Options[ovn.NLBProxyOption])
+			assert.Equal(t, "mapped-switch", p.MappedSwitch.UUID)
 			assert.Equal(t, "mapped-port", p.MappedPort.UUID)
 			assert.Equal(t, "mapped-rport", p.MappedRouterPort.UUID)
 			assert.Equal(t, rx.graph.ACLs, p.ACLs)
@@ -159,17 +172,25 @@ func TestGuardedNLBWriter_PublicationDecisions(t *testing.T) {
 		{"another allocation", plain(), stale(func(o *NLBPolicyObservation) { o.AllocationToken += "-reused" }), "another allocation", false},
 		{"an earlier owner revision", plain(), stale(func(o *NLBPolicyObservation) { o.OwnerRevision-- }), "is for owner revision 2", false},
 		{"another digest", plain(), stale(func(o *NLBPolicyObservation) { o.Digest = "other" }), "is for owner revision", false},
-		{"no policy row", plain(), stale(func(o *NLBPolicyObservation) { o.PolicyRows = nil }), "each installed policy row once", false},
-		{"a repeated policy row", plain(), stale(func(o *NLBPolicyObservation) { o.PolicyRows[1] = o.PolicyRows[0] }), "each installed policy row once", false},
+		{"no observed policy", plain(), stale(func(o *NLBPolicyObservation) { o.Policy = "" }), "names no installed policy", false},
+		{"rows observed in another order", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { slices.Reverse(g.ACLs) })
+		}, "", true},
 		{"a newer policy on the same attachments", edit(plain(), func(rx *fakeReceiver) {
 			rx.graph.Policies[0].UUID = "return-policy-2"
 			rx.routers[1].Policies = []string{"tenant-policy", "return-policy-2"}
 		}), func(rx *fakeReceiver) *NLBPolicyObservation {
-			o := observed(rx, c)
-			o.PolicyRows[slices.Index(o.PolicyRows, "return-policy-2")] = "return-policy"
-			return o
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.Policies[0].UUID = "return-policy" })
 		}, "not of the installed policy", false},
-		{"a newer policy observed", plain(), stale(func(o *NLBPolicyObservation) { o.PolicyRows[0] = "transit-acl-9" }), "not of the installed policy", false},
+		{"a newer policy observed", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[0].UUID = "transit-acl-9" })
+		}, "not of the installed policy", false},
+		{"an earlier content of the same policy rows", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[1].Match += " && ip4.src == 10.81.1.0/24" })
+		}, "not of the installed policy", false},
+		{"an earlier content of the same mark", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.QoS[0].Action = map[string]int{"mark": 9} })
+		}, "not of the installed policy", false},
 		{"foreign route to the VIP /32", foreign("10.81.1.4/32", "10.81.1.254", true), current, "foreign route to 10.81.1.4/32", false},
 		{"foreign route to the bare VIP", foreign("10.81.1.4", "169.254.250.2", true), current, "foreign route to 10.81.1.4", false},
 		{"unattached route to the VIP", foreign("10.81.1.4/32", "10.81.1.254", false), current, "", true},
@@ -191,6 +212,7 @@ func TestGuardedNLBWriter_PublicationDecisions(t *testing.T) {
 			rx.ports = append(rx.ports, second)
 		}), current, "no single router switch port", false},
 		{"mapped switch port on another switch", edit(plain(), func(rx *fakeReceiver) { rx.switches[1].Ports = nil }), current, "no single router switch port", false},
+		{"disabled mapped switch port", withPort(func(p *nbdb.LogicalSwitchPort) { p.Enabled = new(bool) }), current, "no single router switch port", false},
 		{"mapped switch port to another router port", withPort(func(p *nbdb.LogicalSwitchPort) { p.Options["router-port"] = "rtr-other" }), current, "no single router switch port", false},
 		{"mapped switch port of another subnet", withPort(func(p *nbdb.LogicalSwitchPort) { p.ExternalIDs = map[string]string{keySubnetID: "other"} }), current, "no single router switch port", false},
 		{"mapped router port off the tenant router", edit(plain(), func(rx *fakeReceiver) {

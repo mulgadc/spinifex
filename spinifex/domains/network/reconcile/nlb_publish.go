@@ -2,6 +2,9 @@ package reconcile
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -21,19 +24,17 @@ const (
 
 // NLBPolicyObservation is evidence that the controllers installed the
 // prepared policy of one sealed snapshot. It names the mapping scope,
-// allocation, owner revision and digest it was observed for, and the UUID of
-// each installed policy row.
+// allocation, owner revision and digest it was observed for, and the
+// NLBPolicyDigest of the installed policy rows it observed.
 type NLBPolicyObservation struct {
 	Scope           string
 	AllocationToken string
 	OwnerRevision   uint64
 	Digest          string
-	PolicyRows      []string
+	Policy          string
 }
 
 func (o NLBPolicyObservation) validate(scope string, c NLBCandidate) error {
-	rows := slices.Clone(o.PolicyRows)
-	slices.Sort(rows)
 	switch {
 	case o.Scope != scope:
 		return fmt.Errorf("%w: policy observation belongs to another mapping", ErrNLBEvidence)
@@ -41,16 +42,17 @@ func (o NLBPolicyObservation) validate(scope string, c NLBCandidate) error {
 		return fmt.Errorf("%w: policy observation belongs to another allocation of the VIP", ErrNLBEvidence)
 	case o.OwnerRevision != c.OwnerRevision || o.Digest != c.Digest:
 		return fmt.Errorf("%w: policy observation is for owner revision %d, candidate is at %d", ErrNLBEvidence, o.OwnerRevision, c.OwnerRevision)
-	case len(rows) == 0 || rows[0] == "" || len(slices.Compact(rows)) != len(o.PolicyRows):
-		return fmt.Errorf("%w: policy observation does not name each installed policy row once", ErrNLBEvidence)
+	case o.Policy == "":
+		return fmt.Errorf("%w: policy observation names no installed policy", ErrNLBEvidence)
 	}
 	return nil
 }
 
-// nlbPublication is the VIP's publication as read: the mapped subnet's router
-// ports, the owned VIP route when the tenant router holds it, and the mapped
-// port's arp_proxy value with the VIP added.
+// nlbPublication is the VIP's publication as read: the mapped subnet's switch
+// and router ports, the owned VIP route when the tenant router holds it, and
+// the mapped port's arp_proxy value with the VIP added.
 type nlbPublication struct {
+	sw        ovn.NLBSwitch
 	port      nbdb.LogicalSwitchPort
 	router    nbdb.LogicalRouterPort
 	route     *nbdb.LogicalRouterStaticRoute
@@ -113,14 +115,15 @@ func (w *GuardedNLBWriter) readPublication(ctx context.Context, c NLBCandidate, 
 		return nlbPublication{}, fmt.Errorf("read mapped switch port: %w", err)
 	}
 	if len(switches) != 1 || !identity(switches[0].ExternalIDs) || len(lsps) != 1 || !identity(lsps[0].ExternalIDs) ||
-		lsps[0].Type != "router" || lsps[0].Options["router-port"] != lrps[0].Name || !slices.Contains(switches[0].Ports, lsps[0].UUID) {
+		lsps[0].Type != "router" || !portEnabled(lsps[0]) || lsps[0].Options["router-port"] != lrps[0].Name ||
+		!slices.Contains(switches[0].Ports, lsps[0].UUID) {
 		return nlbPublication{}, fmt.Errorf("%w: no single router switch port of mapped subnet %s", ErrNLBEvidence, c.SubnetID)
 	}
 	proxy, responder, err := proxyWith(lsps[0].Options, vip)
 	if err != nil {
 		return nlbPublication{}, err
 	}
-	pub := nlbPublication{port: lsps[0], router: lrps[0], responder: responder, proxy: proxy}
+	pub := nlbPublication{sw: switches[0], port: lsps[0], router: lrps[0], responder: responder, proxy: proxy}
 
 	for _, prefix := range []string{vip.String(), want.IPPrefix} {
 		routes, err := w.Receiver.ReadStaticRoutes(ctx, prefix)
@@ -174,17 +177,34 @@ func proxyWith(options map[string]string, vip netip.Addr) (string, bool, error) 
 	return old + " " + vip.String(), false, nil
 }
 
-// policyRows gives the UUID of each policy row of g.
-func policyRows(g ovn.NLBGraph) []string {
-	var out []string
+// NLBPolicyDigest is the canonical digest of the modeled contents of the ACL,
+// QoS and router policy rows of g, with their UUIDs. The row order does not change it.
+func NLBPolicyDigest(g ovn.NLBGraph) (string, error) {
+	var rows []string
+	add := func(table string, row any) error {
+		b, err := json.Marshal(row)
+		if err != nil {
+			return fmt.Errorf("NLB policy digest of %s: %w", table, err)
+		}
+		rows = append(rows, table+" "+string(b))
+		return nil
+	}
 	for _, a := range g.ACLs {
-		out = append(out, a.UUID)
+		if err := add("ACL", a); err != nil {
+			return "", err
+		}
 	}
 	for _, q := range g.QoS {
-		out = append(out, q.UUID)
+		if err := add("QoS", q); err != nil {
+			return "", err
+		}
 	}
 	for _, p := range g.Policies {
-		out = append(out, p.UUID)
+		if err := add("Logical_Router_Policy", p); err != nil {
+			return "", err
+		}
 	}
-	return out
+	slices.Sort(rows)
+	sum := sha256.Sum256([]byte(strings.Join(rows, "\n")))
+	return hex.EncodeToString(sum[:]), nil
 }

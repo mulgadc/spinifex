@@ -307,8 +307,15 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	if converged && !publish {
 		return nil
 	}
-	if publish && !sameSet(w.Observed.PolicyRows, policyRows(graph)) {
-		return fmt.Errorf("%w: policy observation is not of the installed policy", ErrNLBEvidence)
+	if publish {
+		// The observation binds the contents of each row, not only its UUID.
+		digest, err := NLBPolicyDigest(graph)
+		if err != nil {
+			return err
+		}
+		if w.Observed.Policy != digest {
+			return fmt.Errorf("%w: policy observation is not of the installed policy", ErrNLBEvidence)
+		}
 	}
 	if grant.Token.Generation <= prior.generation {
 		return fmt.Errorf("%w: grant %d is not newer than %d", ErrNLBOlder, grant.Token.Generation, prior.generation)
@@ -333,7 +340,7 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	if publish {
 		wr.TenantRouter, wr.TargetSwitch, wr.TargetGroup, wr.Transit = &parents.tenant, &parents.target, &parents.group, transit
 		wr.TargetPort, wr.ReturnPort = &parents.port, &parents.ret
-		wr.Publish = &ovn.NLBPublish{Route: w.vipRoute(scope, c), MappedPort: pub.port, Proxy: pub.proxy,
+		wr.Publish = &ovn.NLBPublish{Route: w.vipRoute(scope, c), MappedSwitch: pub.sw, MappedPort: pub.port, Proxy: pub.proxy,
 			MappedRouterPort: pub.router, ACLs: graph.ACLs, QoS: graph.QoS, Policies: graph.Policies}
 	}
 	if err := recheck(ctx); err != nil {

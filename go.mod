@@ -31,7 +31,7 @@ require (
 	github.com/minio/highwayhash v1.0.4
 	github.com/mulgadc/bluebottle v1.26.1-0.20261125044928-fca9b34556dd
 	github.com/mulgadc/northstar v1.26.1-0.20261125045204-8f755735f80a
-	github.com/mulgadc/predastore v1.26.1-0.20261128135001-4a552578f77a
+	github.com/mulgadc/predastore v1.26.1-0.20261201183022-534fddb8b04c
 	github.com/mulgadc/viperblock v1.26.1-0.20261130041201-8bfeec4cf1c6
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
@@ -178,7 +178,7 @@ require (
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.71.0 // indirect
 	github.com/prometheus/procfs v0.21.1 // indirect
-	github.com/quic-go/quic-go v0.65.0 // indirect
+	github.com/quic-go/quic-go v0.66.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/sagikazarmark/locafero v0.12.0 // indirect
 	github.com/sirupsen/logrus v1.10.2 // indirect

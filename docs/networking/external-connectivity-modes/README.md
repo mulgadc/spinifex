@@ -2,7 +2,7 @@
 title: "External Connectivity Modes"
 seoTitle: "VPC External Connectivity Modes and NAT — Spinifex Docs"
 description: "Choose how Spinifex VPC instances reach the outside world: pool mode with public IPs, routed nat mode for WiFi and cloud uplinks, or overlay-only networking."
-category: "Compute"
+category: "Networking"
 tags:
   - vpc
   - networking

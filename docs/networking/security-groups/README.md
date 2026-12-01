@@ -2,7 +2,7 @@
 title: "Security Groups and Egress"
 seoTitle: "VPC Security Groups and Egress Controls — Spinifex Docs"
 description: "How Spinifex enforces AWS security groups as OVN ACLs, blocks outbound SMTP by default, and protects the instance-to-host metadata and the VPC DNS plane."
-category: "Compute"
+category: "Networking"
 tags:
   - vpc
   - security-groups

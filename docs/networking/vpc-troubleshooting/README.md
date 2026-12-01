@@ -2,7 +2,7 @@
 title: "VPC Network Troubleshooting"
 seoTitle: "VPC and OVN Network Troubleshooting Guide — Spinifex Docs"
 description: "Symptoms, causes and fixes for Spinifex VPC networking: missing public IPs, unreachable instances, upstream MAC filtering, OVN database faults and stale ARP."
-category: "Compute"
+category: "Networking"
 tags:
   - vpc
   - networking

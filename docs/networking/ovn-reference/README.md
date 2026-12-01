@@ -2,7 +2,7 @@
 title: "OVN Reference"
 seoTitle: "OVN Topology and Debug Command Reference — Spinifex Docs"
 description: "The OVN objects Spinifex creates for internet gateways, public IPs and security groups, and the OVN, OVS, interface and capture commands to inspect each layer."
-category: "Compute"
+category: "Networking"
 tags:
   - vpc
   - ovn

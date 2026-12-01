@@ -2,7 +2,7 @@
 title: "Overlay Encryption (IPsec)"
 seoTitle: "VPC Overlay Encryption with OVN IPsec — Spinifex Docs"
 description: "When to turn on OVN native IPsec for the Spinifex Geneve overlay, what it costs in throughput and CPU, and the four steps to disable it on a running cluster."
-category: "Compute"
+category: "Networking"
 tags:
   - vpc
   - networking

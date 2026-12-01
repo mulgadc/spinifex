@@ -2,7 +2,7 @@
 title: "Network Configuration Reference"
 seoTitle: "VPC Network Configuration Reference — Spinifex Docs"
 description: "Every spinifex.toml network setting for VPC networking: external_mode, external IP pools, per-node vpcd settings, pool selection, IPAM storage, and examples."
-category: "Compute"
+category: "Networking"
 tags:
   - vpc
   - networking

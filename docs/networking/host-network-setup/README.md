@@ -2,7 +2,7 @@
 title: "Host Network Setup"
 seoTitle: "OVN Host Network and WAN Bridge Setup — Spinifex Docs"
 description: "Wire each Spinifex node for VPC networking: the br-wan Linux bridge, the br-ext and br-int OVS bridges, setup-ovn.sh, and the clustered OVN control plane."
-category: "Compute"
+category: "Networking"
 tags:
   - vpc
   - networking

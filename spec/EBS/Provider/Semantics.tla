@@ -30,6 +30,7 @@ SnapshotView(s) == [id        |-> s.id,
 Pages(S, tokens, startToken, maxResults) ==
   LET \* An omitted or oversized maxResults is clamped to the maximum.
       size      == IF maxResults <= 0 \/ maxResults > MaxListResults THEN MaxListResults ELSE maxResults
+
       Remaining == S \ Seen(startToken)
       Choices   == {p \in SUBSET Remaining : /\ Cardinality(p) <= size
                                              /\ Cardinality(p) < size => p = Remaining}

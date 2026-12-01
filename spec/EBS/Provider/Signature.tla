@@ -1,4 +1,4 @@
----- MODULE Types ----
+---- MODULE Signature ----
 
 EXTENDS Integers
 

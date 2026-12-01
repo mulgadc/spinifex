@@ -7,6 +7,21 @@ EXTENDS
   Functions,
   TLC
 
+\* The optional behaviour that the implementation advertises, which never changes.
+CONSTANT Capabilities
+
+ASSUME Capabilities \in [onlineExpansion         : BOOLEAN,
+                         sparseExtentReporting   : BOOLEAN,
+                         crashConsistentSnapshot : BOOLEAN,
+                         readOnlyPublish         : BOOLEAN,
+                         volumeEnumeration       : BOOLEAN,
+                         snapshotEnumeration     : BOOLEAN,
+                         snapshotCopy            : BOOLEAN,
+                         ownerRouting            : BOOLEAN,
+                         exclusion               : [scope           : {"none", "node", "cluster"},
+                                                    claimTtlSeconds : Nat,
+                                                    fencesLostClaim : BOOLEAN]]
+
 \* Every thread/process that may invoke the implementation's methods, and observe the results.
 CONSTANT Callers
 ASSUME Callers /= {}

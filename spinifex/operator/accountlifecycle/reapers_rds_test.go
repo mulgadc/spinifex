@@ -355,8 +355,9 @@ func TestRDSInstanceReaperFailsOnALatePageError(t *testing.T) {
 	fake.failNext("rds.DescribeDBInstances", "", "InternalFailure")
 
 	instances, _, _ := newRDSReapers(fake.nc)
-	_, err := instances.List(testCtx(t), "000000000042")
+	found, err := instances.List(testCtx(t), "000000000042")
 	require.Error(t, err)
+	assert.Nil(t, found, "a partial inventory is never returned")
 	assert.Len(t, fake.called(), 2, "the second page was asked for")
 }
 

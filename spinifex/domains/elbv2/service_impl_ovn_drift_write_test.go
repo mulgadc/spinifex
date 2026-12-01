@@ -265,7 +265,7 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetRouterPort(mapped),
 		MAC: "0a:00:00:00:51:01", Networks: []string{"10.81.1.1/24"}, ExternalIDs: subnetIDs(mapped)})...)
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "mapped_port", Name: l.mapped, Type: "router", Addresses: []string{"router"},
-		Options: map[string]string{"router-port": topology.SubnetRouterPort(mapped), "arp_proxy": "10.81.1.77"}})...)
+		Options: map[string]string{"router-port": topology.SubnetRouterPort(mapped), "arp_proxy": "10.81.1.77"}, ExternalIDs: subnetIDs(mapped)})...)
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "tgt_port", Name: "nlbfx-port-" + mapped,
 		Addresses: []string{"0a:00:00:00:51:15 10.81.1.21"}})...)
 	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "mapped_sw", Name: topology.SubnetSwitch(mapped), Ports: []string{"mapped_port", "tgt_port"},
@@ -276,7 +276,7 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 		ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "backend_port", Name: topology.SubnetRouterPort(subnet),
 			MAC: "0a:00:00:00:52:01", Networks: []string{p.gateway.String()}, ExternalIDs: subnetIDs(subnet)})...)
 		ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "backend_lsp", Name: topology.SubnetSwitchRouterPort(subnet), Type: "router",
-			Addresses: []string{"router"}, Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet)}})...)
+			Addresses: []string{"router"}, Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet)}, ExternalIDs: subnetIDs(subnet)})...)
 		ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "backend_sw", Name: l.target, Ports: []string{"backend_lsp"}, ExternalIDs: subnetIDs(subnet)})...)
 	}
 	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254"})...)
@@ -381,9 +381,14 @@ func TestNLBLabState_RowOrderIsCanonical(t *testing.T) {
 
 // requireWritten asserts the exact effect of c under grant and returns it.
 func (l *nlbLab) requireWritten(r *ovn.NLBWriter, c *reconcile.NLBCandidate, grant reconcile.NLBGrant, backends string) labState {
+	l.h.t.Helper()
+	return l.requireEffect(l.state(r), c, grant, backends)
+}
+
+// requireEffect asserts that s is the exact effect of c under grant.
+func (l *nlbLab) requireEffect(s labState, c *reconcile.NLBCandidate, grant reconcile.NLBGrant, backends string) labState {
 	t := l.h.t
 	t.Helper()
-	s := l.state(r)
 	require.Len(t, s.Routers, 1)
 	require.Len(t, s.LBs, 1)
 	assert.Equal(t, []string{s.LBs[0].UUID}, s.Routers[0].LoadBalancer)
@@ -487,8 +492,14 @@ func (h *ovnCreateHarness) writerLoop(src reconcile.NLBSource, rx reconcile.NLBR
 
 // policyLoop is writerLoop with the guarded writer's policy input set.
 func (h *ovnCreateHarness) policyLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver, policy *reconcile.NLBPolicyInput) (*resultWriter, stageLoop) {
-	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: h.plan().backends, Topology: fixtureTopology(h), Policy: policy},
-		results: make(chan writeResult, 8)}
+	return h.observedLoop(src, rx, policy, nil)
+}
+
+// observedLoop is policyLoop with the fixture's observation of the installed policy.
+func (h *ovnCreateHarness) observedLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver, policy *reconcile.NLBPolicyInput,
+	observed *reconcile.NLBPolicyObservation) (*resultWriter, stageLoop) {
+	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: h.plan().backends, Topology: fixtureTopology(h),
+		Policy: policy, Observed: observed}, results: make(chan writeResult, 8)}
 	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(h.js), reconcile.KeyVPCDReconcile, "vpcd-a")
 	h.warmSync()
 	trigger, stop := h.drift(networkReconciler(h.t, &reconcile.NLBStage{Source: src, Writer: w}), lease)

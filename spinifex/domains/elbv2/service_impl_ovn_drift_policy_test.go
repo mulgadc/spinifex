@@ -129,11 +129,18 @@ func (l *nlbLab) requireClosedVIP(c *reconcile.NLBCandidate) {
 		mapped[0]["options"], "the VIP is not in the mapped router port's proxy ARP entry")
 }
 
-// requirePolicy asserts the installed policy of c: the transit drop and
+// requirePolicy asserts the installed policy of c and that the VIP is closed.
+func (l *nlbLab) requirePolicy(r *ovn.NLBWriter, s labState, c *reconcile.NLBCandidate, pl policyLab) {
+	l.h.t.Helper()
+	l.requirePolicyRows(r, s, c, pl)
+	l.requireClosedVIP(c)
+}
+
+// requirePolicyRows asserts the installed policy of c: the transit drop and
 // listener allow on the transit switch only, the labelled service ingress in
 // the target's port group, the reply mark on the target switch and the return
 // policy on the tenant router, each tagged and each referenced once.
-func (l *nlbLab) requirePolicy(r *ovn.NLBWriter, s labState, c *reconcile.NLBCandidate, pl policyLab) {
+func (l *nlbLab) requirePolicyRows(r *ovn.NLBWriter, s labState, c *reconcile.NLBCandidate, pl policyLab) {
 	t := l.h.t
 	t.Helper()
 	tags := map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_allocation": c.AllocationToken}
@@ -173,7 +180,6 @@ func (l *nlbLab) requirePolicy(r *ovn.NLBWriter, s labState, c *reconcile.NLBCan
 		ExternalIDs: tags, Match: fmt.Sprintf(`inport == "rtr-%s" && pkt.mark == 1`, l.topo.TargetSubnetID)}, ret)
 	require.Len(t, s.Tenant, 1)
 	assert.Contains(t, s.Tenant[0].Policies, ret.UUID)
-	l.requireClosedVIP(c)
 }
 
 // The first elected pass closes the topology and installs its policy in one

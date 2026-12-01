@@ -32,6 +32,7 @@ type fakeReceiver struct {
 	ports    []nbdb.LogicalSwitchPort
 	rports   []nbdb.LogicalRouterPort
 	groups   []nbdb.PortGroup
+	routes   []nbdb.LogicalRouterStaticRoute
 	lbs      []ovn.NLBLoadBalancer
 	graph    ovn.NLBGraph
 	applyErr error
@@ -99,6 +100,13 @@ func (f *fakeReceiver) ReadPortGroups(_ context.Context, name string) ([]nbdb.Po
 	defer f.mu.Unlock()
 	f.reads++
 	return named(f.groups, func(r nbdb.PortGroup) string { return r.Name }, name), nil
+}
+
+func (f *fakeReceiver) ReadStaticRoutes(_ context.Context, prefix string) ([]nbdb.LogicalRouterStaticRoute, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	return named(f.routes, func(r nbdb.LogicalRouterStaticRoute) string { return r.IPPrefix }, prefix), nil
 }
 
 func named[T any](rows []T, name func(T) string, want string) []T {

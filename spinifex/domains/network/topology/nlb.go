@@ -129,3 +129,13 @@ func NLBServicePolicy(spec NLBPolicySpec) ovn.NLBPolicy {
 			Match:       fmt.Sprintf("inport == %q && pkt.mark == %s", SubnetRouterPort(spec.TargetSubnetID), label)},
 	}
 }
+
+// NLBVIPRoute is the tenant router's route to a published VIP: the VIP /32
+// through the service router's transit address.
+func NLBVIPRoute(vip, serviceTransit netip.Addr, tags map[string]string) nbdb.LogicalRouterStaticRoute {
+	return nbdb.LogicalRouterStaticRoute{
+		IPPrefix:    netip.PrefixFrom(vip, 32).String(),
+		Nexthop:     serviceTransit.String(),
+		ExternalIDs: maps.Clone(tags),
+	}
+}

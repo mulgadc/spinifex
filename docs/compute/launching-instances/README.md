@@ -40,8 +40,6 @@ resources:
 
 Spinifex provides EC2-compatible VM management built on QEMU/KVM. Instances support cloud-init, SSH key injection, VPC networking, and standard AWS lifecycle operations.
 
-## Instructions
-
 ## Prerequisites
 
 - A running Spinifex cluster (see [Setting Up Your Cluster](/docs/setting-up-your-cluster))
@@ -50,6 +48,8 @@ Spinifex provides EC2-compatible VM management built on QEMU/KVM. Instances supp
 ```bash
 export AWS_PROFILE=spinifex
 ```
+
+## Instructions
 
 ## Launch
 

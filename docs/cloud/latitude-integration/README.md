@@ -1,7 +1,7 @@
 ---
 title: "Spinifex on latitude.sh"
 seoTitle: "Run Spinifex on latitude.sh bare metal — Spinifex Docs"
-description: "Deploy Spinifex on a latitude.sh bare-metal server with one command, and run EC2, EBS, S3, VPC and more on a public latitude.sh Elastic IP."
+description: "Deploy Spinifex on a latitude.sh bare-metal server with a single command, and run EC2, EBS, S3, VPC and more behind a public latitude.sh Elastic IP address."
 category: "Cloud Install"
 tags:
   - install

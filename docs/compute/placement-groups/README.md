@@ -47,8 +47,6 @@ The `partition` strategy is not supported.
 - `describe-placement-groups` — Query groups with optional filters
 - `delete-placement-group` — Remove an empty group
 
-## Instructions
-
 ## Prerequisites
 
 - A running Spinifex cluster (see [Setting Up Your Cluster](/docs/setting-up-your-cluster))
@@ -57,6 +55,8 @@ The `partition` strategy is not supported.
 ```bash
 export AWS_PROFILE=spinifex
 ```
+
+## Instructions
 
 ## Create
 

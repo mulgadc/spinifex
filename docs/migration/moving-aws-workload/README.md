@@ -36,8 +36,6 @@ Spinifex provides drop-in compatibility with AWS APIs, making it possible to mig
 
 **Compatible Tools:** AWS CLI, AWS SDKs, Terraform, kubectl (via `aws eks get-token`), any S3-compatible client
 
-## Instructions
-
 ## Prerequisites
 
 - A running Spinifex cluster (see [Setting Up Your Cluster](/docs/setting-up-your-cluster))
@@ -46,6 +44,8 @@ Spinifex provides drop-in compatibility with AWS APIs, making it possible to mig
 ```bash
 export AWS_PROFILE=spinifex
 ```
+
+## Instructions
 
 ## Configure AWS CLI
 

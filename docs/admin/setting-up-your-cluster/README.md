@@ -1,7 +1,7 @@
 ---
 title: "Setting Up Your Cluster"
 seoTitle: "Set Up Your First Spinifex Cluster — Spinifex Docs"
-description: "Import an AMI and the RDS, ECS and EKS base images, create an SSH key pair and a VPC with a public subnet, then launch your first EC2 instance on a fresh Spinifex cluster."
+description: "Import an AMI and the RDS, ECS and EKS base images, create an SSH key pair and a VPC with a public subnet, then launch your first EC2 instance on a new cluster."
 category: "Admin"
 tags:
   - setup
@@ -38,8 +38,6 @@ resources:
 
 This guide walks through the first steps on a freshly installed cluster: importing an AMI and the system base images RDS, ECS and EKS need, creating an SSH key and a VPC with a public subnet, launching an instance, and connecting to it.
 
-## Instructions
-
 ## Prerequisites
 
 - Spinifex installed and running — see [Single-Node Install](/docs/install), [Multi-Node Install](/docs/install-multi-node), or [Source Install](/docs/install-source)
@@ -48,6 +46,8 @@ This guide walks through the first steps on a freshly installed cluster: importi
 ```bash
 export AWS_PROFILE=spinifex
 ```
+
+## Instructions
 
 ## 1. Import an AMI
 

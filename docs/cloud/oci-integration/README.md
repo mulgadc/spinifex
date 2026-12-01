@@ -194,7 +194,7 @@ Spinifex calls the OCI API at runtime to register each guest's public address, s
 
 There are two ways to provide OCI API access to Spinifex, and they differ in who has to authorise them rather than in what Spinifex is allowed to do. Both grant [the same four permissions](oci-architecture/README.md#the-iam-policy).
 
-|                    | [2.1 Instance principal](#21-instance-principal-preferred) | [2.2 OCI IAM user](#22-oci-iam-user-with-scoped-permissions) |
+|                    | [2.1 Instance principal](#21-instance-principal-preferred) | [2.2 OCI IAM user](#22-advanced-oci-iam-user-with-scoped-permissions) |
 | ------------------ | ---------------------------------------------------------- | ------------------------------------------------------------ |
 | **Key material**   | None. Each node authenticates as itself                    | A private key on every node, at `/etc/spinifex/oci/`         |
 | **Who can set up** | A tenancy admin, once per tenancy                          | Anyone with identity rights in the tenancy                   |
@@ -505,7 +505,7 @@ For the API-key path from [section 2.2](#22-advanced-oci-iam-user-with-scoped-pe
 
 ### Install Spinifex on existing OCI infrastructure
 
-Use this path when your team has already applied the [Terraform-only OCI configuration](../../../scripts/terraform/oci-spx/README.md) and wants the validation driver to install and verify Spinifex without creating, changing, or destroying the OCI infrastructure.
+Use this path when your team has already applied the [Terraform-only OCI configuration](https://github.com/mulgadc/spinifex/blob/main/scripts/terraform/oci-spx/README.md) and wants the validation driver to install and verify Spinifex without creating, changing, or destroying the OCI infrastructure.
 
 The Terraform apply must have produced its normal `hosts_file`, `compute_shape`, and `instance_principal` outputs. Its default local state file is `scripts/terraform/oci-spx/terraform.tfstate`.
 

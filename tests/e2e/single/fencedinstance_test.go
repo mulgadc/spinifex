@@ -115,19 +115,31 @@ func runFencedInstanceAPIParity(t *testing.T, fix *Fixture) {
 // fence gives while it still kills the guest. Any other error fails at once.
 func detachFencedVolume(t *testing.T, fix *Fixture, volumeID, instanceID string) {
 	t.Helper()
-	deadline := time.Now().Add(fencedDetachTimeout)
-	for refusals := 0; ; refusals++ {
-		_, err := fix.AWS.EC2.DetachVolume(&ec2.DetachVolumeInput{
+	ctx, cancel := context.WithTimeout(t.Context(), fencedDetachTimeout)
+	defer cancel()
+	refusals := 0
+	var lastRefusal error
+	for {
+		_, err := fix.AWS.EC2.DetachVolumeWithContext(ctx, &ec2.DetachVolumeInput{
 			VolumeId:   aws.String(volumeID),
 			InstanceId: aws.String(instanceID),
 		})
 		var aerr awserr.Error
-		if err == nil || !errors.As(err, &aerr) || aerr.Code() != "IncorrectInstanceState" || time.Now().After(deadline) {
-			harness.Detail(t, "detach_refusals", refusals)
-			require.NoError(t, err, "AWS detaches a volume from a stopped instance; a fenced instance shows stopped")
-			return
+		if errors.As(err, &aerr) && aerr.Code() == "IncorrectInstanceState" {
+			refusals++
+			lastRefusal = err
+			select {
+			case <-ctx.Done():
+				err = fmt.Errorf("still refused after %s: %w", fencedDetachTimeout, err)
+			case <-time.After(fencedDetachPoll):
+				continue
+			}
+		} else if err != nil && ctx.Err() != nil && lastRefusal != nil {
+			err = fmt.Errorf("%w (last refusal: %v)", err, lastRefusal)
 		}
-		time.Sleep(fencedDetachPoll)
+		harness.Detail(t, "detach_refusals", refusals)
+		require.NoError(t, err, "AWS detaches a volume from a stopped instance; a fenced instance shows stopped")
+		return
 	}
 }
 

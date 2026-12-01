@@ -357,7 +357,7 @@ var teardownPollInterval = 2 * time.Second
 // express that dependency, so the teardown resolves it itself and works for any
 // creation order.
 func teardownVolume(ec2c ec2iface.EC2API, volID string) error {
-	needDetach := true
+	sent, refused := false, false
 	deadline := time.Now().Add(volumeTeardownTimeout)
 	for {
 		out, err := ec2c.DescribeVolumes(&ec2.DescribeVolumesInput{
@@ -387,7 +387,7 @@ func teardownVolume(ec2c ec2iface.EC2API, volID string) error {
 			// Force, because by teardown the guest is usually already terminating.
 			// Sent again only when the API refused it, as it does while a fenced
 			// guest is still being killed; an accepted detach is awaited.
-			if needDetach {
+			if !sent || (refused && state == ec2.VolumeStateInUse) {
 				// Bound the call itself: the SDK's built-in retry (4 attempts
 				// against the gateway's 30s NATS budget) can burn ~119s on a
 				// slow detach, more than the whole deadline, leaving no time
@@ -402,11 +402,12 @@ func teardownVolume(ec2c ec2iface.EC2API, volID string) error {
 					Force:    aws.Bool(true),
 				})
 				cancel()
-				needDetach = detachErr != nil
+				sent = true
+				refused = errCodeIs(detachErr, "IncorrectInstanceState")
 				if time.Now().After(deadline) {
 					return fmt.Errorf("volume %s still %s after %s, not deleted", volID, state, volumeTeardownTimeout)
 				}
-				if !needDetach {
+				if !refused {
 					continue
 				}
 			}

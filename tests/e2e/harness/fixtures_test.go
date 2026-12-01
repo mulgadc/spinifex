@@ -48,6 +48,10 @@ type fakeEC2 struct {
 	deleteVolumeErr error
 	// refuseDetaches is how many DetachVolume calls are refused first.
 	refuseDetaches int64
+	// settleDescribes is how many describes still show in-use after an
+	// accepted detach, as a real detach takes time to finish.
+	settleDescribes int64
+	settling        int64
 }
 
 func (f *fakeEC2) DescribeKeyPairs(in *ec2.DescribeKeyPairsInput) (*ec2.DescribeKeyPairsOutput, error) {
@@ -73,8 +77,13 @@ func (f *fakeEC2) CreateVolume(*ec2.CreateVolumeInput) (*ec2.Volume, error) {
 func (f *fakeEC2) DescribeVolumes(*ec2.DescribeVolumesInput) (*ec2.DescribeVolumesOutput, error) {
 	f.volMu.Lock()
 	defer f.volMu.Unlock()
+	state := f.volState
+	if f.settling > 0 {
+		f.settling--
+		state = ec2.VolumeStateInUse
+	}
 	return &ec2.DescribeVolumesOutput{
-		Volumes: []*ec2.Volume{{VolumeId: aws.String("vol-fake"), State: aws.String(f.volState)}},
+		Volumes: []*ec2.Volume{{VolumeId: aws.String("vol-fake"), State: aws.String(state)}},
 	}, nil
 }
 
@@ -86,6 +95,7 @@ func (f *fakeEC2) DetachVolume(*ec2.DetachVolumeInput) (*ec2.VolumeAttachment, e
 	f.volMu.Lock()
 	defer f.volMu.Unlock()
 	f.volState = ec2.VolumeStateAvailable
+	f.settling = f.settleDescribes
 	return &ec2.VolumeAttachment{}, nil
 }
 
@@ -297,13 +307,14 @@ func newProcessFakeFixture() (*Fixture, *fakeEC2) {
 // while still attached. Teardown must release it rather than let DeleteVolume
 // fail with VolumeInUse and strand it.
 func TestTeardownVolume_DetachesBeforeDeleting(t *testing.T) {
-	ec2c := &fakeEC2{volState: ec2.VolumeStateInUse}
+	fastTeardownPoll(t)
+	ec2c := &fakeEC2{volState: ec2.VolumeStateInUse, settleDescribes: 1}
 
 	if err := teardownVolume(ec2c, "vol-fake"); err != nil {
 		t.Fatalf("teardownVolume err = %v, want nil", err)
 	}
 	if got := ec2c.detachVolume.Load(); got != 1 {
-		t.Fatalf("DetachVolume calls = %d, want 1 (attached volume was not released)", got)
+		t.Fatalf("DetachVolume calls = %d, want 1 (attached volume was not released, or an accepted detach was sent again)", got)
 	}
 	if got := ec2c.deleteVolume.Load(); got != 1 {
 		t.Fatalf("DeleteVolume calls = %d, want 1", got)
@@ -314,9 +325,7 @@ func TestTeardownVolume_DetachesBeforeDeleting(t *testing.T) {
 // being killed: the API refuses the first forced detach, and teardown must send
 // it again rather than wait out the deadline and report a leak.
 func TestTeardownVolume_RetriesRefusedDetach(t *testing.T) {
-	orig := teardownPollInterval
-	teardownPollInterval = time.Millisecond
-	t.Cleanup(func() { teardownPollInterval = orig })
+	fastTeardownPoll(t)
 	ec2c := &fakeEC2{volState: ec2.VolumeStateInUse, refuseDetaches: 1}
 
 	if err := teardownVolume(ec2c, "vol-fake"); err != nil {
@@ -328,6 +337,13 @@ func TestTeardownVolume_RetriesRefusedDetach(t *testing.T) {
 	if got := ec2c.deleteVolume.Load(); got != 1 {
 		t.Fatalf("DeleteVolume calls = %d, want 1", got)
 	}
+}
+
+// fastTeardownPoll makes teardownVolume poll without waiting.
+func fastTeardownPoll(t *testing.T) {
+	orig := teardownPollInterval
+	teardownPollInterval = time.Millisecond
+	t.Cleanup(func() { teardownPollInterval = orig })
 }
 
 // TestTeardownVolume_AvailableSkipsDetach verifies the common case costs no

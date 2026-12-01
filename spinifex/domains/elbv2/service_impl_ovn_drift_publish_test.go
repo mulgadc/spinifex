@@ -77,7 +77,7 @@ func (l *nlbLab) vipRouteRows(c *reconcile.NLBCandidate) []ovsdb.Row {
 	rows := append(l.rawRows("Logical_Router_Static_Route", "ip_prefix", c.VIP+"/32"),
 		l.rawRows("Logical_Router_Static_Route", "ip_prefix", c.VIP)...)
 	return slices.DeleteFunc(rows, func(r ovsdb.Row) bool {
-		return !slices.Contains(held, any(r["_uuid"])) && r["external_ids"].(ovsdb.OvsMap).GoMap["spinifex:nlb_scope"] != l.scope
+		return !slices.Contains(held, r["_uuid"]) && r["external_ids"].(ovsdb.OvsMap).GoMap["spinifex:nlb_scope"] != l.scope
 	})
 }
 

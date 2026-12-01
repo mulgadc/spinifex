@@ -1996,6 +1996,7 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 				}
 			}
 			cfg.mu.Unlock()
+			cfg.noteReadCacheDetach(matched.Name, matched.ReadCacheMB)
 
 			// The export is gone, so the volume may be opened elsewhere. A
 			// failed seal keeps the entry, and so keeps the lease, because the
@@ -2220,6 +2221,9 @@ func releaseStaleMount(ctx context.Context, cfg *Config, volumeName string) erro
 		}
 	}
 	cfg.mu.Unlock()
+	if found {
+		cfg.noteReadCacheDetach(matched.Name, matched.ReadCacheMB)
+	}
 	if !found {
 		return nil
 	}

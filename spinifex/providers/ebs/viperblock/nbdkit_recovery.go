@@ -52,11 +52,20 @@ type discoveredNbdkit struct {
 // survivor's cmdline for volume=<id> and its NBD endpoint (--unix <path> or
 // -p <port>; see nbd.buildArgs). procRoot lets tests use a fabricated dir.
 func scanNbdkitProcs(procRoot string) []discoveredNbdkit {
+	found, _ := scanNbdkitProcsChecked(procRoot)
+	return found
+}
+
+// scanNbdkitProcsChecked is scanNbdkitProcs that also reports whether the scan
+// saw every nbdkit process: false when the proc root cannot be listed or an
+// nbdkit's command line cannot be read.
+func scanNbdkitProcsChecked(procRoot string) ([]discoveredNbdkit, bool) {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		slog.Warn("recovery: failed to read proc root", "path", procRoot, "err", err)
-		return nil
+		return nil, false
 	}
+	complete := true
 
 	var found []discoveredNbdkit
 	for _, entry := range entries {
@@ -72,6 +81,7 @@ func scanNbdkitProcs(procRoot string) []discoveredNbdkit {
 
 		cmdline, err := os.ReadFile(filepath.Join(procRoot, entry.Name(), "cmdline"))
 		if err != nil {
+			complete = false
 			continue
 		}
 
@@ -82,7 +92,7 @@ func scanNbdkitProcs(procRoot string) []discoveredNbdkit {
 		disc.PID = pid
 		found = append(found, disc)
 	}
-	return found
+	return found, complete
 }
 
 // parseNbdkitCmdline extracts the volume ID and NBD endpoint from a nbdkit

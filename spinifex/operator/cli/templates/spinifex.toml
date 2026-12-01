@@ -135,7 +135,10 @@ gc_enabled = true
 # read_cache: keep the chunk data that encrypted volumes read on local disk,
 # so repeated reads do not go to predastore. Each volume gets 25% of its size,
 # from 1 GiB to 16 GiB, and all volumes together use at most 20% of the
-# filesystem. Default true; false turns it off on this node.
+# filesystem. Only encrypted, writable volumes get one. A volume's cache is
+# kept when it is detached, so a restart on this node starts warm. The daemon
+# removes the caches of volumes not in use here when it starts, and every hour
+# those idle for 6 hours. Default true; false turns it off on this node.
 #read_cache = true
 #
 # read_cache_dir: where the read cache lives, in a viperblock-read-cache

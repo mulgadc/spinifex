@@ -198,6 +198,11 @@ type Config struct {
 	// readCacheAcct is the background loop's latest accounts; nil until its
 	// first pass.
 	readCacheAcct *readCacheAccounts
+	// readCacheDetached carries caps of volumes that left MountedVolumes;
+	// readCacheSweeping marks caches the sweep is removing.
+	readCacheDetached  map[string]detachedCache
+	readCacheSweeping  map[string]bool
+	readCacheSweepHook func()
 
 	// EncryptionKeyFile is the path to the shared AES-256 master key for at-rest
 	// encryption. Empty → cleartext mode (legacy).

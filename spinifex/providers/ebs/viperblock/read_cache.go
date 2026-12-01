@@ -46,6 +46,28 @@ var (
 type readCacheAccounts struct {
 	usageMB map[string]int64 // usage mark of each cache directory
 	liveMB  map[string]int64 // cap of each running nbdkit with a cache
+	taken   time.Time        // when the pass began
+}
+
+// detachedCache is the cap of a volume that left MountedVolumes, charged until
+// an accounts pass that began after the detach has seen its files.
+type detachedCache struct {
+	mb int64
+	at time.Time
+}
+
+// noteReadCacheDetach carries a detached volume's cap until the accounts
+// have seen what it left on disk.
+func (cfg *Config) noteReadCacheDetach(volume string, capMB int64) {
+	if capMB <= 0 {
+		return
+	}
+	cfg.readCacheMu.Lock()
+	defer cfg.readCacheMu.Unlock()
+	if cfg.readCacheDetached == nil {
+		cfg.readCacheDetached = map[string]detachedCache{}
+	}
+	cfg.readCacheDetached[volume] = detachedCache{mb: capMB, at: time.Now()}
 }
 
 // readCacheRoot is the directory that holds one cache directory per volume.
@@ -150,6 +172,10 @@ func (cfg *Config) reserveReadCache(ctx context.Context, volumeName string, size
 		slog.InfoContext(ctx, "read cache: accounts not ready, mounting without it", "volume", volumeName)
 		return "", 0
 	}
+	if cfg.readCacheSweeping[volumeName] {
+		slog.InfoContext(ctx, "read cache: cache is being removed, mounting without it", "volume", volumeName)
+		return "", 0
+	}
 	used, cached := cfg.readCacheChargedMB(volumeName)
 	budget := int64(total>>20)*readCacheSharePct/100 - used
 	mb := min(readCacheCapMB(sizeBytes), budget)
@@ -188,6 +214,9 @@ func (cfg *Config) readCacheChargedMB(exclude string) (usedMB int64, cached int)
 	cfg.mu.Unlock()
 	for name, mb := range cfg.readCacheReserved {
 		capOf[name] = max(capOf[name], mb)
+	}
+	for name, d := range cfg.readCacheDetached {
+		capOf[name] = max(capOf[name], d.mb)
 	}
 	for name, mb := range capOf {
 		charge[name] = max(charge[name], mb)
@@ -232,19 +261,31 @@ func (cfg *Config) startReadCacheLoop(ctx context.Context) {
 }
 
 // liveReadCaches returns every volume a running nbdkit serves, adopted by this
-// daemon or not, with the read cache cap it started with (0 for none).
-func (cfg *Config) liveReadCaches() map[string]int64 {
+// daemon or not, with the read cache cap it started with (0 for none). ok is
+// false when the scan could not see every process.
+func (cfg *Config) liveReadCaches() (map[string]int64, bool) {
 	live := map[string]int64{}
-	for _, disc := range scanNbdkitProcs(cfg.procScanRoot()) {
+	found, ok := scanNbdkitProcsChecked(cfg.procScanRoot())
+	for _, disc := range found {
 		live[disc.Volume] = max(live[disc.Volume], disc.ReadCacheMB)
 	}
-	return live
+	return live, ok
 }
 
 // refreshReadCacheAccounts reads each cache directory's usage mark and the
 // running nbdkit processes, then publishes both for reserveReadCache.
 func (cfg *Config) refreshReadCacheAccounts(ctx context.Context) {
-	acct := &readCacheAccounts{usageMB: map[string]int64{}, liveMB: cfg.liveReadCaches()}
+	taken := time.Now()
+	live, ok := cfg.liveReadCaches()
+	if !ok {
+		// An incomplete view could miss a live export: admit no new cache.
+		slog.WarnContext(ctx, "read cache: process scan incomplete, no new caches until it is complete")
+		cfg.readCacheMu.Lock()
+		cfg.readCacheAcct = nil
+		cfg.readCacheMu.Unlock()
+		return
+	}
+	acct := &readCacheAccounts{usageMB: map[string]int64{}, liveMB: live, taken: taken}
 	root := cfg.readCacheRoot()
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		slog.WarnContext(ctx, "read cache: cannot make root", "root", root, "err", err)
@@ -276,6 +317,11 @@ func (cfg *Config) refreshReadCacheAccounts(ctx context.Context) {
 	}
 	cfg.readCacheMu.Lock()
 	cfg.readCacheAcct = acct
+	for name, d := range cfg.readCacheDetached {
+		if d.at.Before(taken) {
+			delete(cfg.readCacheDetached, name)
+		}
+	}
 	cfg.readCacheMu.Unlock()
 }
 
@@ -358,7 +404,11 @@ func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int
 	if err != nil {
 		return 0
 	}
-	live := cfg.liveReadCaches()
+	live, ok := cfg.liveReadCaches()
+	if !ok {
+		slog.WarnContext(ctx, "read cache: process scan incomplete, not sweeping")
+		return 0
+	}
 	var trash []string
 	for _, e := range entries {
 		name := e.Name()
@@ -378,15 +428,28 @@ func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int
 				continue
 			}
 		}
+		// A short claim keeps a mount off this cache while it is renamed; the
+		// mount lock is not held across the rename.
 		cfg.readCacheMu.Lock()
 		_, reserved := cfg.readCacheReserved[name]
 		_, mounted := findMountedVolume(cfg, name)
-		if !reserved && !mounted {
-			t := fmt.Sprintf("%s%s-%d", readCacheTrash, name, time.Now().UnixNano())
-			if err := r.Rename(name, t); err == nil {
-				trash = append(trash, t)
+		claim := !reserved && !mounted
+		if claim {
+			if cfg.readCacheSweeping == nil {
+				cfg.readCacheSweeping = map[string]bool{}
 			}
+			cfg.readCacheSweeping[name] = true
 		}
+		cfg.readCacheMu.Unlock()
+		if !claim {
+			continue
+		}
+		t := fmt.Sprintf("%s%s-%d", readCacheTrash, name, time.Now().UnixNano())
+		if err := cfg.renameForSweep(r, name, t); err == nil {
+			trash = append(trash, t)
+		}
+		cfg.readCacheMu.Lock()
+		delete(cfg.readCacheSweeping, name)
 		cfg.readCacheMu.Unlock()
 	}
 	removed := 0
@@ -401,4 +464,12 @@ func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int
 		slog.InfoContext(ctx, "read cache: removed caches of volumes not in use here", "count", removed)
 	}
 	return removed
+}
+
+// renameForSweep renames a cache out of the way; tests can hold it.
+func (cfg *Config) renameForSweep(r *os.Root, from, to string) error {
+	if cfg.readCacheSweepHook != nil {
+		cfg.readCacheSweepHook()
+	}
+	return r.Rename(from, to)
 }

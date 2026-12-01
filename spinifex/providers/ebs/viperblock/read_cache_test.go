@@ -269,3 +269,74 @@ func TestParseNbdkitCmdlineReadsReadCacheCap(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, int64(5120), disc.ReadCacheMB)
 }
+
+// TestReadCacheDetachedCapStaysChargedUntilSeen mounts, detaches and mounts
+// again before the next accounts pass: the first cap is still charged.
+func TestReadCacheDetachedCapStaysChargedUntilSeen(t *testing.T) {
+	ctx := t.Context()
+	cfg := readCacheConfig(t, 100) // budget 20 GiB
+	_, mb := cfg.reserveReadCache(ctx, "vol-a", 100*rcGiB, false)
+	require.Equal(t, int64(16384), mb)
+	cfg.MountedVolumes = []MountedVolume{{Name: "vol-a", ReadCacheMB: mb}}
+	cfg.releaseReadCache("vol-a")
+	cfg.MountedVolumes = nil
+	cfg.noteReadCacheDetach("vol-a", mb)
+
+	_, mb = cfg.reserveReadCache(ctx, "vol-b", 100*rcGiB, false)
+	assert.Equal(t, int64(4096), mb, "the detached cap is charged before a pass sees its files")
+	cfg.releaseReadCache("vol-b")
+
+	keptCache(t, cfg.readCacheRoot(), "vol-a", 2<<30, 0)
+	cfg.refreshReadCacheAccounts(ctx)
+	_, mb = cfg.reserveReadCache(ctx, "vol-b", 100*rcGiB, false)
+	assert.Equal(t, int64(16384), mb, "after the pass, the kept files are charged instead")
+}
+
+// TestReadCacheMountDuringASweepRename holds the sweep's rename: a mount of
+// another volume is decided at once, and the volume being removed gets none.
+func TestReadCacheMountDuringASweepRename(t *testing.T) {
+	ctx := t.Context()
+	cfg := readCacheConfig(t, 1000)
+	keptCache(t, cfg.readCacheRoot(), "vol-old", 1<<20, time.Minute)
+	entered, release := make(chan struct{}), make(chan struct{})
+	cfg.readCacheSweepHook = func() { close(entered); <-release }
+	done := make(chan int)
+	go func() { done <- cfg.sweepReadCache(ctx, 0) }()
+	<-entered
+
+	begin := time.Now()
+	dir, _ := cfg.reserveReadCache(ctx, "vol-new", 20*rcGiB, false)
+	assert.NotEmpty(t, dir)
+	dir, _ = cfg.reserveReadCache(ctx, "vol-old", 20*rcGiB, false)
+	assert.Empty(t, dir, "a cache being removed is not handed out")
+	assert.Less(t, time.Since(begin), time.Second)
+	close(release)
+	assert.Equal(t, 1, <-done)
+}
+
+// TestReadCacheIncompleteProcessScan treats a process table it cannot fully
+// read as unsafe: no sweep and no new cache.
+func TestReadCacheIncompleteProcessScan(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	ctx := t.Context()
+	cfg := readCacheConfig(t, 1000)
+	keptCache(t, cfg.readCacheRoot(), "vol-live", 1<<20, 7*time.Hour)
+	liveNbdkit(t, cfg, 4242, "vol-live", 8192)
+	cmdline := filepath.Join(cfg.procRoot, "4242", "cmdline")
+	require.NoError(t, os.Chmod(cmdline, 0))
+	t.Cleanup(func() { _ = os.Chmod(cmdline, 0o600) })
+
+	assert.Zero(t, cfg.sweepReadCache(ctx, 0))
+	assert.DirExists(t, filepath.Join(cfg.readCacheRoot(), "vol-live"))
+	cfg.refreshReadCacheAccounts(ctx)
+	dir, _ := cfg.reserveReadCache(ctx, "vol-a", 20*rcGiB, false)
+	assert.Empty(t, dir)
+
+	cfg.procRoot = filepath.Join(t.TempDir(), "missing")
+	assert.Zero(t, cfg.sweepReadCache(ctx, 0))
+	cfg.refreshReadCacheAccounts(ctx)
+	dir, _ = cfg.reserveReadCache(ctx, "vol-a", 20*rcGiB, false)
+	assert.Empty(t, dir)
+}

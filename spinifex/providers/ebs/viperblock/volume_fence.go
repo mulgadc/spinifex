@@ -283,6 +283,7 @@ func (cfg *Config) finishTeardown(ctx context.Context, matched MountedVolume, wh
 		}
 	}
 	cfg.mu.Unlock()
+	cfg.noteReadCacheDetach(matched.Name, matched.ReadCacheMB)
 
 	if matched.Socket != "" {
 		if err := os.Remove(matched.Socket); err != nil && !os.IsNotExist(err) {

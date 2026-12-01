@@ -40,6 +40,41 @@ export type RdsEventSourceType =
   | typeof DB_INSTANCE_SOURCE_TYPE
   | typeof DB_SNAPSHOT_SOURCE_TYPE
 
+interface PageMarker {
+  Marker?: string
+}
+
+function isList(value: unknown): value is unknown[] {
+  return Array.isArray(value)
+}
+
+// The backend answers 100 records a page when MaxRecords is unset, so a list
+// follows Marker to the last page and returns every item in one reply. The
+// first request carries no Marker field at all.
+async function readAllPages<T extends PageMarker>(
+  read: (page: PageMarker) => Promise<T>,
+  field: keyof T,
+): Promise<T> {
+  let page: PageMarker = {}
+  const items: unknown[] = []
+  let last: T
+
+  do {
+    // Each page needs the marker the one before it returned.
+    // oxlint-disable-next-line no-await-in-loop
+    last = await read(page)
+    const list: unknown = last[field]
+
+    if (isList(list)) {
+      items.push(...list)
+    }
+
+    page = last.Marker ? { Marker: last.Marker } : {}
+  } while (page.Marker)
+
+  return { ...last, [field]: items }
+}
+
 // A snapshot is either being taken or finished, so the poll asks only whether
 // anything is still being taken.
 function anySnapshotCreating(snapshots: { Status?: string }[]): boolean {
@@ -50,11 +85,12 @@ function anySnapshotCreating(snapshots: { Status?: string }[]): boolean {
 
 export const rdsDBInstancesQueryOptions = queryOptions({
   queryKey: ["rds", "dbInstances"],
-  queryFn: async () => {
-    const command = new DescribeDBInstancesCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async () =>
+    await readAllPages(
+      async (page: PageMarker) =>
+        await getRdsClient().send(new DescribeDBInstancesCommand(page)),
+      "DBInstances",
+    ),
   refetchInterval: (query) => {
     const instances = query.state.data?.DBInstances ?? []
 
@@ -87,11 +123,12 @@ export const rdsDBInstanceQueryOptions = (dbInstanceIdentifier: string) =>
 
 export const rdsSubnetGroupsQueryOptions = queryOptions({
   queryKey: ["rds", "subnetGroups"],
-  queryFn: async () => {
-    const command = new DescribeDBSubnetGroupsCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async () =>
+    await readAllPages(
+      async (page: PageMarker) =>
+        await getRdsClient().send(new DescribeDBSubnetGroupsCommand(page)),
+      "DBSubnetGroups",
+    ),
 })
 
 export const rdsSubnetGroupQueryOptions = (dbSubnetGroupName: string) =>
@@ -108,11 +145,12 @@ export const rdsSubnetGroupQueryOptions = (dbSubnetGroupName: string) =>
 
 export const rdsParameterGroupsQueryOptions = queryOptions({
   queryKey: ["rds", "parameterGroups"],
-  queryFn: async () => {
-    const command = new DescribeDBParameterGroupsCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async () =>
+    await readAllPages(
+      async (page: PageMarker) =>
+        await getRdsClient().send(new DescribeDBParameterGroupsCommand(page)),
+      "DBParameterGroups",
+    ),
 })
 
 export const rdsParameterGroupQueryOptions = (dbParameterGroupName: string) =>
@@ -127,18 +165,22 @@ export const rdsParameterGroupQueryOptions = (dbParameterGroupName: string) =>
     },
   })
 
-// Unfiltered: the whole set is one round trip, and every row already carries
-// the Source field the user-versus-engine-default filter reads.
+// Unfiltered: every row already carries the Source field the
+// user-versus-engine-default filter reads.
 export const rdsParametersQueryOptions = (dbParameterGroupName: string) =>
   queryOptions({
     queryKey: ["rds", "parameters", dbParameterGroupName],
-    queryFn: async () => {
-      const command = new DescribeDBParametersCommand({
-        DBParameterGroupName: dbParameterGroupName,
-      })
-
-      return await getRdsClient().send(command)
-    },
+    queryFn: async () =>
+      await readAllPages(
+        async (page: PageMarker) =>
+          await getRdsClient().send(
+            new DescribeDBParametersCommand({
+              DBParameterGroupName: dbParameterGroupName,
+              ...page,
+            }),
+          ),
+        "Parameters",
+      ),
   })
 
 export const rdsEventsQueryOptions = (
@@ -164,11 +206,12 @@ export const rdsSnapshotEventsQueryOptions = (sourceIdentifier: string) =>
 
 export const rdsDBSnapshotsQueryOptions = queryOptions({
   queryKey: ["rds", "dbSnapshots"],
-  queryFn: async () => {
-    const command = new DescribeDBSnapshotsCommand({})
-
-    return await getRdsClient().send(command)
-  },
+  queryFn: async () =>
+    await readAllPages(
+      async (page: PageMarker) =>
+        await getRdsClient().send(new DescribeDBSnapshotsCommand(page)),
+      "DBSnapshots",
+    ),
   refetchInterval: (query) =>
     anySnapshotCreating(query.state.data?.DBSnapshots ?? [])
       ? TRANSITIONAL_POLL_MS
@@ -198,13 +241,17 @@ export const rdsInstanceDBSnapshotsQueryOptions = (
 ) =>
   queryOptions({
     queryKey: ["rds", "dbSnapshots", "instance", dbInstanceIdentifier],
-    queryFn: async () => {
-      const command = new DescribeDBSnapshotsCommand({
-        DBInstanceIdentifier: dbInstanceIdentifier,
-      })
-
-      return await getRdsClient().send(command)
-    },
+    queryFn: async () =>
+      await readAllPages(
+        async (page: PageMarker) =>
+          await getRdsClient().send(
+            new DescribeDBSnapshotsCommand({
+              DBInstanceIdentifier: dbInstanceIdentifier,
+              ...page,
+            }),
+          ),
+        "DBSnapshots",
+      ),
     refetchInterval: (query) =>
       anySnapshotCreating(query.state.data?.DBSnapshots ?? [])
         ? TRANSITIONAL_POLL_MS

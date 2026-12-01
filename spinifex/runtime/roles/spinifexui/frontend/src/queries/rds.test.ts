@@ -222,25 +222,22 @@ describe("rds poll cadence", () => {
   })
 })
 
+function expectSecondPageAsked() {
+  expect(mockSend).toHaveBeenCalledTimes(2)
+  expect(mockSend.mock.calls[1]?.[0].input.Marker).toBe("m1")
+}
+
 // The backend answers 100 records when MaxRecords is unset, so a list that
 // stops at the first reply hides everything past it.
 describe("rds list queries read every page", () => {
-  function replyTwoPages(first: object, second: object) {
-    mockSend.mockResolvedValueOnce({ ...first, Marker: "m1" })
-    mockSend.mockResolvedValueOnce(second)
-  }
-
-  function expectSecondPageAsked() {
-    expect(mockSend).toHaveBeenCalledTimes(2)
-
-    expect(mockSend.mock.calls[1]?.[0].input.Marker).toBe("m1")
-  }
-
   it("dbInstances", async () => {
-    replyTwoPages(
-      { DBInstances: [{ DBInstanceIdentifier: "a" }] },
-      { DBInstances: [{ DBInstanceIdentifier: "b" }] },
-    )
+    mockSend.mockResolvedValueOnce({
+      DBInstances: [{ DBInstanceIdentifier: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBInstances: [{ DBInstanceIdentifier: "b" }],
+    })
 
     const result = await callQueryFn(rdsDBInstancesQueryOptions)
 
@@ -252,10 +249,13 @@ describe("rds list queries read every page", () => {
   })
 
   it("subnetGroups", async () => {
-    replyTwoPages(
-      { DBSubnetGroups: [{ DBSubnetGroupName: "a" }] },
-      { DBSubnetGroups: [{ DBSubnetGroupName: "b" }] },
-    )
+    mockSend.mockResolvedValueOnce({
+      DBSubnetGroups: [{ DBSubnetGroupName: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBSubnetGroups: [{ DBSubnetGroupName: "b" }],
+    })
 
     const result = await callQueryFn(rdsSubnetGroupsQueryOptions)
 
@@ -267,10 +267,13 @@ describe("rds list queries read every page", () => {
   })
 
   it("parameterGroups", async () => {
-    replyTwoPages(
-      { DBParameterGroups: [{ DBParameterGroupName: "a" }] },
-      { DBParameterGroups: [{ DBParameterGroupName: "b" }] },
-    )
+    mockSend.mockResolvedValueOnce({
+      DBParameterGroups: [{ DBParameterGroupName: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBParameterGroups: [{ DBParameterGroupName: "b" }],
+    })
 
     const result = await callQueryFn(rdsParameterGroupsQueryOptions)
 
@@ -282,10 +285,11 @@ describe("rds list queries read every page", () => {
   })
 
   it("parameters", async () => {
-    replyTwoPages(
-      { Parameters: [{ ParameterName: "a" }] },
-      { Parameters: [{ ParameterName: "b" }] },
-    )
+    mockSend.mockResolvedValueOnce({
+      Parameters: [{ ParameterName: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({ Parameters: [{ ParameterName: "b" }] })
 
     const result = await callQueryFn(rdsParametersQueryOptions("orders-pg"))
 
@@ -302,10 +306,13 @@ describe("rds list queries read every page", () => {
   })
 
   it("dbSnapshots", async () => {
-    replyTwoPages(
-      { DBSnapshots: [{ DBSnapshotIdentifier: "a" }] },
-      { DBSnapshots: [{ DBSnapshotIdentifier: "b" }] },
-    )
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "b" }],
+    })
 
     const result = await callQueryFn(rdsDBSnapshotsQueryOptions)
 
@@ -317,10 +324,13 @@ describe("rds list queries read every page", () => {
   })
 
   it("an instance's dbSnapshots", async () => {
-    replyTwoPages(
-      { DBSnapshots: [{ DBSnapshotIdentifier: "a" }] },
-      { DBSnapshots: [{ DBSnapshotIdentifier: "b" }] },
-    )
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "a" }],
+      Marker: "m1",
+    })
+    mockSend.mockResolvedValueOnce({
+      DBSnapshots: [{ DBSnapshotIdentifier: "b" }],
+    })
 
     const result = await callQueryFn(
       rdsInstanceDBSnapshotsQueryOptions("orders-db"),

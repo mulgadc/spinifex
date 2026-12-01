@@ -225,53 +225,115 @@ describe("rds poll cadence", () => {
 // The backend answers 100 records when MaxRecords is unset, so a list that
 // stops at the first reply hides everything past it.
 describe("rds list queries read every page", () => {
-  const lists = [
-    {
-      name: "dbInstances",
-      field: "DBInstances",
-      options: rdsDBInstancesQueryOptions,
-    },
-    {
-      name: "subnetGroups",
-      field: "DBSubnetGroups",
-      options: rdsSubnetGroupsQueryOptions,
-    },
-    {
-      name: "parameterGroups",
-      field: "DBParameterGroups",
-      options: rdsParameterGroupsQueryOptions,
-    },
-    {
-      name: "parameters",
-      field: "Parameters",
-      options: rdsParametersQueryOptions("orders-pg"),
-    },
-    {
-      name: "dbSnapshots",
-      field: "DBSnapshots",
-      options: rdsDBSnapshotsQueryOptions,
-    },
-    {
-      name: "instance dbSnapshots",
-      field: "DBSnapshots",
-      options: rdsInstanceDBSnapshotsQueryOptions("orders-db"),
-    },
-  ] as const
+  function replyTwoPages(first: object, second: object) {
+    mockSend.mockResolvedValueOnce({ ...first, Marker: "m1" })
+    mockSend.mockResolvedValueOnce(second)
+  }
 
-  it.each(lists)(
-    "$name follows Marker to the last page",
-    async ({ field, options }) => {
-      mockSend.mockResolvedValueOnce({ [field]: [{ id: 1 }], Marker: "m1" })
-      mockSend.mockResolvedValueOnce({ [field]: [{ id: 2 }] })
+  function expectSecondPageAsked() {
+    expect(mockSend).toHaveBeenCalledTimes(2)
 
-      const result = await callQueryFn(options)
+    expect(mockSend.mock.calls[1]?.[0].input.Marker).toBe("m1")
+  }
 
-      expect(mockSend).toHaveBeenCalledTimes(2)
-      expect(mockSend.mock.calls[1]?.[0].input.Marker).toBe("m1")
-      expect((result as Record<string, unknown>)[field]).toStrictEqual([
-        { id: 1 },
-        { id: 2 },
-      ])
-    },
-  )
+  it("dbInstances", async () => {
+    replyTwoPages(
+      { DBInstances: [{ DBInstanceIdentifier: "a" }] },
+      { DBInstances: [{ DBInstanceIdentifier: "b" }] },
+    )
+
+    const result = await callQueryFn(rdsDBInstancesQueryOptions)
+
+    expectSecondPageAsked()
+
+    expect(
+      result.DBInstances?.map((i) => i.DBInstanceIdentifier),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("subnetGroups", async () => {
+    replyTwoPages(
+      { DBSubnetGroups: [{ DBSubnetGroupName: "a" }] },
+      { DBSubnetGroups: [{ DBSubnetGroupName: "b" }] },
+    )
+
+    const result = await callQueryFn(rdsSubnetGroupsQueryOptions)
+
+    expectSecondPageAsked()
+
+    expect(
+      result.DBSubnetGroups?.map((g) => g.DBSubnetGroupName),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("parameterGroups", async () => {
+    replyTwoPages(
+      { DBParameterGroups: [{ DBParameterGroupName: "a" }] },
+      { DBParameterGroups: [{ DBParameterGroupName: "b" }] },
+    )
+
+    const result = await callQueryFn(rdsParameterGroupsQueryOptions)
+
+    expectSecondPageAsked()
+
+    expect(
+      result.DBParameterGroups?.map((g) => g.DBParameterGroupName),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("parameters", async () => {
+    replyTwoPages(
+      { Parameters: [{ ParameterName: "a" }] },
+      { Parameters: [{ ParameterName: "b" }] },
+    )
+
+    const result = await callQueryFn(rdsParametersQueryOptions("orders-pg"))
+
+    expectSecondPageAsked()
+
+    expect(mockSend.mock.calls[1]?.[0].input.DBParameterGroupName).toBe(
+      "orders-pg",
+    )
+
+    expect(result.Parameters?.map((p) => p.ParameterName)).toStrictEqual([
+      "a",
+      "b",
+    ])
+  })
+
+  it("dbSnapshots", async () => {
+    replyTwoPages(
+      { DBSnapshots: [{ DBSnapshotIdentifier: "a" }] },
+      { DBSnapshots: [{ DBSnapshotIdentifier: "b" }] },
+    )
+
+    const result = await callQueryFn(rdsDBSnapshotsQueryOptions)
+
+    expectSecondPageAsked()
+
+    expect(
+      result.DBSnapshots?.map((s) => s.DBSnapshotIdentifier),
+    ).toStrictEqual(["a", "b"])
+  })
+
+  it("an instance's dbSnapshots", async () => {
+    replyTwoPages(
+      { DBSnapshots: [{ DBSnapshotIdentifier: "a" }] },
+      { DBSnapshots: [{ DBSnapshotIdentifier: "b" }] },
+    )
+
+    const result = await callQueryFn(
+      rdsInstanceDBSnapshotsQueryOptions("orders-db"),
+    )
+
+    expectSecondPageAsked()
+
+    expect(mockSend.mock.calls[1]?.[0].input.DBInstanceIdentifier).toBe(
+      "orders-db",
+    )
+
+    expect(
+      result.DBSnapshots?.map((s) => s.DBSnapshotIdentifier),
+    ).toStrictEqual(["a", "b"])
+  })
 })

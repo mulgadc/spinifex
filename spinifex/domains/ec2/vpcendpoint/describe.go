@@ -16,9 +16,10 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
+// AWS answers a MaxResults above 1000 with a page of 1000, not an error.
 var describePaging = paging.EC2{
 	MaxResults: 1000,
-	TooLarge:   "Value ( %d ) for parameter maxResults is invalid. Expecting a value less than or equal to 1000.",
+	Clamp:      true,
 	TooSmall:   "Value ( %d ) for parameter maxResults is invalid. Expecting a value greater than or equal to 5.",
 	WithIDs:    "The parameter vpcEndpointIds cannot be used with the parameter maxResults",
 }

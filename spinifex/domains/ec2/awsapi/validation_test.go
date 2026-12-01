@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 
@@ -109,4 +110,15 @@ func TestValidateMaxResults_EveryRangeAtBothBounds(t *testing.T) {
 			testutil.RequireAWSError(t, validateMaxResults(action, withMaxResults(action, r.n)), r.code, r.msg)
 		}
 	}
+}
+
+// AWS caps a DescribeVpcEndpoints MaxResults above 1000 instead of refusing
+// it, so the gateway must pass the query value through to the service.
+func TestValidateMaxResults_PassesDescribeVpcEndpointsAbove1000(t *testing.T) {
+	handler, ok := ec2Actions["DescribeVpcEndpoints"]
+	require.True(t, ok)
+	input, err := handler.parse(map[string]string{"Action": "DescribeVpcEndpoints", "MaxResults": "2000"})
+	require.NoError(t, err)
+	require.Equal(t, int64(2000), aws.Int64Value(input.(*ec2.DescribeVpcEndpointsInput).MaxResults))
+	assert.NoError(t, validateMaxResults("DescribeVpcEndpoints", input))
 }

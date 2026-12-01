@@ -2,7 +2,9 @@ package vpcendpoint
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -622,4 +624,41 @@ func TestDescribeServices_RefusesForeignToken(t *testing.T) {
 	out, err := f.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{MaxResults: aws.Int64(2000)}, testAccount)
 	require.NoError(t, err, "the model sets no MaxResults range")
 	assert.Len(t, out.ServiceDetails, 1)
+}
+
+// AWS answers a MaxResults above 1000 with a page of 1000 and a token, not an
+// error. The account quota stops creates at 20, so the records past it are
+// copies of a created one written straight to the store.
+func TestDescribe_CapsMaxResultsAt1000(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	seed := f.create(t)
+	data, err := f.svc.kv.Get(t.Context(), recordKey(testAccount, seed))
+	require.NoError(t, err)
+	var rec EndpointRecord
+	require.NoError(t, json.Unmarshal(data.Value(), &rec))
+	const total = 1001
+	want := []string{seed}
+	for i := 1; i < total; i++ {
+		rec.ID = fmt.Sprintf("vpce-%017x", i)
+		copied, err := json.Marshal(rec)
+		require.NoError(t, err)
+		_, err = f.svc.kv.Put(t.Context(), recordKey(testAccount, rec.ID), copied)
+		require.NoError(t, err)
+		want = append(want, rec.ID)
+	}
+
+	first, err := f.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{MaxResults: aws.Int64(2000)}, testAccount)
+	require.NoError(t, err)
+	require.Len(t, first.VpcEndpoints, 1000)
+	require.NotNil(t, first.NextToken)
+	rest, err := f.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{MaxResults: aws.Int64(2000), NextToken: first.NextToken}, testAccount)
+	require.NoError(t, err)
+	assert.Nil(t, rest.NextToken)
+
+	var got []string
+	for _, e := range append(first.VpcEndpoints, rest.VpcEndpoints...) {
+		got = append(got, aws.StringValue(e.VpcEndpointId))
+	}
+	assert.ElementsMatch(t, want, got)
 }

@@ -64,7 +64,7 @@ This guide installs Spinifex on a single server using the binary installer. For 
 > - `ip -br link show br-wan` — bridge exists and is `UP`
 > - `ip route` — default route's `dev` is `br-wan`
 >
-> **Setup references:** [VPC Networking → Bridge Setup](/docs/vpc-networking#bridge-setup-physical-network-wiring) for the topology.
+> **Setup references:** [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for the topology.
 
 ## Instructions
 

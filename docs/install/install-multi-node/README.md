@@ -68,7 +68,7 @@ A Spinifex cluster distributes services across multiple servers for high availab
 | **Block storage** — Viperblock (EBS) | Volumes are stored in Predastore, so they inherit the same durability. |
 | **Cluster state** — NATS JetStream | Every key-value bucket is replicated onto all three nodes, so the control plane keeps its own state through the loss of any one. |
 
-On one or two servers none of that holds. OVN runs standalone on the first node, and the storage metadata quorum has no majority to lose. If that node goes down, running instances keep full networking — but nothing can *change*: no new VPCs, no launches, no security group edits. See [OVN control plane on multi-node clusters](/docs/vpc-networking#ovn-control-plane-on-multi-node-clusters).
+On one or two servers none of that holds. OVN runs standalone on the first node, and the storage metadata quorum has no majority to lose. If that node goes down, running instances keep full networking — but nothing can *change*: no new VPCs, no launches, no security group edits. See [OVN control plane on multi-node clusters](/docs/host-network-setup#ovn-control-plane-on-multi-node-clusters).
 
 Servers beyond the third run the full set of services — storage, gateway and networking agents — and add their capacity to the pool. What they do not do is join the OVN database cluster, which stays at three members, so write latency there stays flat as the cluster grows.
 
@@ -202,7 +202,7 @@ Spinifex's own **host** firewall is separate, and already carries this policy �
 > - `ip -br link show br-wan` — bridge exists and is `UP`
 > - `ip route` — default route's `dev` is `br-wan`
 >
-> See [VPC Networking → Bridge Setup](/docs/vpc-networking#bridge-setup-physical-network-wiring) for the topology.
+> See [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for the topology.
 
 ## Instructions
 

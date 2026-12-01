@@ -104,7 +104,7 @@ Then apply with `sudo netplan apply`. VMs, once provisioned, are reachable from 
 sysctl -w net.ipv4.ip_forward=1
 iptables -t nat -A POSTROUTING -s 192.168.10.0/24 -o br-wan -j MASQUERADE
 ```
-The exact process for this is described in the [VPC Networking](/docs/vpc-networking#host-local-subnet-no-upstream-router) guide.
+The exact process for this is described in the [Network Configuration Reference](/docs/network-configuration-reference#host-local-subnet-no-upstream-router).
 
 
 

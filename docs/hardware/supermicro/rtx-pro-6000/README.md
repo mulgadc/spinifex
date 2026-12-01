@@ -119,7 +119,7 @@ sudo systemctl restart spinifex.target
 sudo systemctl status spinifex.target
 ```
 
-See the [VPC Networking](/docs/vpc-networking) guide for full configuration options.
+See the [Network Configuration Reference](/docs/network-configuration-reference) for full configuration options.
 
 **3. Bind the GPUs to VFIO**
 

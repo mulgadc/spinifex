@@ -183,7 +183,7 @@ curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
   http://169.254.169.254/latest/meta-data/iam/security-credentials/
 
 # Confirm the resolved identity — expect assumed-role/s3-webapp-role/<instance-id>
-aws sts get-caller-identity --endpoint-url https://<predastore_host>
+aws sts get-caller-identity --endpoint-url https://<host-lan-ip>:9999
 ```
 
 If the role name is empty, the instance profile was not attached — confirm `iam_instance_profile` on the instance and that `iam:PassRole` is allowed for the operator.

@@ -52,7 +52,7 @@ Every VPC gets a default security group that:
 | Egress TCP/8443 to pl-1a2b3c4d  | `inport == @sg && ip4 && tcp.dst == 8443 && ip4.dst == $spx_pl_1a2b3c4d` |
 | Ingress ICMP from anywhere      | `outport == @sg && ip4 && icmp4`                                   |
 | Egress ALL to 0.0.0.0/0         | `inport == @sg && ip4`                                             |
-| Default deny inbound            | `outport == @sg && ip4` (priority 900, action=drop)                |
+| Default deny inbound            | `outport == @sg` (priority 900, action=drop)                       |
 
 ## Example: Allow SSH + HTTP
 
@@ -118,7 +118,7 @@ narrowly. Add every VPC ID you want exempt to the one list —
 `egress_block_exempt_vpcs = ["vpc-a", "vpc-b", ...]`; the match is by VPC ID, so
 one entry covers every security group in that VPC.
 
-### Multi-node clusters — keep the value identical on every node, and restart vpcd
+### Multi-node clusters: keep the value identical on every node, and restart vpcd
 
 `[network]` is a cluster-wide *setting*, but it physically lives in each node's
 own `spinifex.toml`, and there is no live distribution of it. Two properties of
@@ -180,6 +180,9 @@ the host firewall is on:
 | **Binary installer** (`curl \| bash`) or `setup.sh` | **off** | **exposed** |
 | **Binary installer with `--firewall=on`** | on | protected |
 
+The binary installer and `setup.sh` also arm the firewall when `firewalld` or `ufw` is active on the host, so that the Spinifex policy replaces it.
+A rerun without `--firewall` keeps the mode that the previous install recorded.
+
 The ISO ships the firewall armed, so ISO deployments are protected out of the box.
 **The binary installer ships it off** — deliberately, because it runs on servers
 that may already have services the installer knows nothing about, and a
@@ -215,7 +218,8 @@ On the hypervisor, the `ime-*` accept should be scoped, not blanket:
 ```bash
 sudo nft list chain inet spinifex_filter input | grep ime
 # Expect three rules naming 169.254.169.254 tcp dport 80 and 169.254.169.253
-# udp/tcp dport 53 — not a bare `iifname "ime-*" accept`.
+# udp/tcp dport 53, and one for the S3 endpoint proxy (meta mark 0x8473),
+# not a bare `iifname "ime-*" accept`.
 ```
 
 From an instance, the two service ports work and nothing else does:

@@ -198,7 +198,7 @@ aws iam delete-group --group-name developers
 
 ### DeleteConflict When Deleting a User
 
-Group membership counts as a subordinate entity, alongside access keys and attached policies. Find and leave the user's groups:
+Group membership counts as a subordinate entity, alongside access keys, attached policies, and inline policies. Find and leave the user's groups:
 
 ```bash
 aws iam list-groups-for-user --user-name carol

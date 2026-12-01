@@ -68,7 +68,9 @@ Instances get a private IP only. They can communicate with other instances in th
   <img src="../../../.github/assets/diagrams/vpc-private-subnet-flow.svg" alt="Private subnet — instance hits router, no default route, packet dropped" width="620">
 </p>
 
-Private subnet instances reach the internet only if their route table has a default route to the IGW (shared SNAT, outbound only — they share the gateway IP) or to a NAT gateway. With no default route, egress is dropped. Either way they cannot be reached from the WAN because they have no public IP.
+Private subnet instances reach the internet only if their route table has a default route to a NAT gateway, or, in `nat` mode only, to the IGW (shared SNAT, outbound only — they share the gateway IP).
+In `pool` mode, as on AWS, a default route to the IGW gives an instance with no public IP no internet access.
+With no default route, egress is dropped. Either way they cannot be reached from the WAN because they have no public IP.
 
 ## S3 From a Private Subnet (Gateway Endpoints)
 
@@ -164,7 +166,7 @@ Spinifex follows AWS route-table semantics: a subnet is only "public" if its eff
 | ------------------------ | --------------------------------- | ------------------------------ |
 | Private IP               | Yes                               | Yes                            |
 | Public IP                | No                                | Auto-assigned from pool        |
-| Outbound internet        | Only with a default route to IGW/NAT GW | Yes (own public IP via SNAT)   |
+| Outbound internet        | Only with a default route to a NAT GW (or to the IGW in `nat` mode) | Yes (own public IP via SNAT)   |
 | Inbound from WAN         | No                                | Yes (via 1:1 NAT to public IP) |
 | Instance sees public IP? | N/A                               | No — only sees private IP      |
 | Elastic IP support       | Only if explicitly associated     | Yes                            |
@@ -206,8 +208,9 @@ sudo setup-ovn.sh --wan-bridge=br-wan   # explicit
 ## 2. Configure External IP Pool
 
 ```bash
-spx admin init
-# Follow prompts — auto-detects NICs, suggests IP pool range
+spx admin init --external-pool 192.168.1.150-192.168.1.250
+# Detects the WAN interface and gateway from the default route.
+# Without --external-pool, public IPs come from the router's DHCP server.
 # Or edit spinifex.toml manually
 ```
 

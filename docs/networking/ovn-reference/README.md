@@ -31,30 +31,32 @@ The [Debugging Toolkit](#debugging-toolkit) gives the commands for each layer.
 ## IGW Attach Creates
 
 ```bash
-# External logical switch with localnet port
-ovn-nbctl ls-add ext-{vpcId}
-ovn-nbctl lsp-add ext-{vpcId} ext-localnet-{vpcId}
-ovn-nbctl lsp-set-type ext-localnet-{vpcId} localnet
-ovn-nbctl lsp-set-addresses ext-localnet-{vpcId} unknown
-ovn-nbctl lsp-set-options ext-localnet-{vpcId} network_name=external
+# One shared external switch with one localnet port, created once for all VPCs
+ovn-nbctl ls-add ext-shared
+ovn-nbctl lsp-add ext-shared ext-port-shared
+ovn-nbctl lsp-set-type ext-port-shared localnet
+ovn-nbctl lsp-set-addresses ext-port-shared unknown
+ovn-nbctl lsp-set-options ext-port-shared network_name=external
 
-# Gateway router port with real external IP
-ovn-nbctl lrp-add vpc-{vpcId} gw-{vpcId} {mac} 192.168.1.150/24
+# Gateway router port: link-local in pool mode,
+# a transit IP from the nat-transit pool in nat mode
+ovn-nbctl lrp-add vpc-{vpcId} gw-{vpcId} {mac} 169.254.0.1/30
 
-# Connect external switch to router
-ovn-nbctl lsp-add ext-{vpcId} ext-rtr-{vpcId}
-ovn-nbctl lsp-set-type ext-rtr-{vpcId} router
-ovn-nbctl lsp-set-options ext-rtr-{vpcId} router-port=gw-{vpcId}
+# Connect the shared external switch to the router
+ovn-nbctl lsp-add ext-shared gw-port-{vpcId}
+ovn-nbctl lsp-set-type gw-port-{vpcId} router
+ovn-nbctl lsp-set-addresses gw-port-{vpcId} router
+ovn-nbctl lsp-set-options gw-port-{vpcId} router-port=gw-{vpcId} nat-addresses=router
 
 # Gateway chassis HA
 ovn-nbctl lrp-set-gateway-chassis gw-{vpcId} chassis-1 20
 ovn-nbctl lrp-set-gateway-chassis gw-{vpcId} chassis-2 15
 
-# SNAT for all VPC traffic
-ovn-nbctl lr-nat-add vpc-{vpcId} snat 192.168.1.150 10.0.0.0/16
-
 # Default route to WAN
 ovn-nbctl lr-route-add vpc-{vpcId} 0.0.0.0/0 192.168.1.1
+
+# nat mode only: SNAT for all VPC traffic to the gateway transit IP
+ovn-nbctl lr-nat-add vpc-{vpcId} snat 100.127.0.16 10.0.0.0/16
 ```
 
 ## Per-Instance Public IP
@@ -70,23 +72,27 @@ With the WAN NIC on a Linux bridge wired to OVS via veth, OVS sees every frame o
 ## Security Group
 
 ```bash
-# Create port group
-ovn-nbctl pg-add sg-{groupId}
+# Create port group (the SG ID with "-" changed to "_")
+ovn-nbctl pg-add sg_{groupId}
 
 # Add VM ports
-ovn-nbctl pg-set-ports sg-{groupId} port-{eniId1} port-{eniId2}
+ovn-nbctl pg-set-ports sg_{groupId} port-{eniId1} port-{eniId2}
 
 # Allow SSH inbound (stateful)
-ovn-nbctl acl-add sg-{groupId} to-lport 1000 \
+ovn-nbctl acl-add sg_{groupId} to-lport 1000 \
   'outport == @sg_{groupId} && ip4 && tcp.dst == 22' allow-related
 
 # Allow all egress
-ovn-nbctl acl-add sg-{groupId} from-lport 1000 \
+ovn-nbctl acl-add sg_{groupId} from-lport 1000 \
   'inport == @sg_{groupId} && ip4' allow-related
 
 # Default deny inbound
-ovn-nbctl acl-add sg-{groupId} to-lport 900 \
-  'outport == @sg_{groupId} && ip4' drop
+ovn-nbctl acl-add sg_{groupId} to-lport 900 \
+  'outport == @sg_{groupId}' drop
+
+# Default deny outbound
+ovn-nbctl acl-add sg_{groupId} from-lport 800 \
+  'inport == @sg_{groupId}' drop
 ```
 
 ## Useful Debug Commands
@@ -111,10 +117,10 @@ sudo ovn-sbctl show
 sudo ovn-sbctl find Port_Binding type="" | grep -E "logical_port|chassis"
 
 # Check ACLs on a security group
-sudo ovn-nbctl acl-list sg-{groupId}
+sudo ovn-nbctl acl-list sg_{groupId}
 
 # Check port group membership
-sudo ovn-nbctl pg-get-ports sg-{groupId}
+sudo ovn-nbctl pg-get-ports sg_{groupId}
 ```
 
 ## Debugging Toolkit
@@ -140,13 +146,13 @@ sudo ovn-nbctl lr-nat-list vpc-{vpcId}
 sudo ovn-nbctl lr-route-list vpc-{vpcId}
 
 # Port details (check "up" field for DHCP status)
-sudo ovn-nbctl list Logical_Switch_Port port-eni-{eniId}
+sudo ovn-nbctl list Logical_Switch_Port port-{eniId}
 
 # Gateway chassis assignment
-sudo ovn-nbctl list Logical_Router_Port gw-vpc-{vpcId}
+sudo ovn-nbctl list Logical_Router_Port gw-{vpcId}
 
 # Localnet port options (network_name should be "external")
-sudo ovn-nbctl get Logical_Switch_Port ext-port-vpc-{vpcId} options
+sudo ovn-nbctl get Logical_Switch_Port ext-port-shared options
 ```
 
 ### OVN Southbound (runtime state)
@@ -162,8 +168,8 @@ sudo ovn-sbctl list Chassis
 sudo ovn-sbctl list MAC_Binding
 
 # Trace a packet through the OVN pipeline (invaluable for debugging)
-sudo ovn-trace ext-vpc-{vpcId} \
-  'inport=="ext-port-vpc-{vpcId}" && eth.dst==ff:ff:ff:ff:ff:ff && \
+sudo ovn-trace ext-shared \
+  'inport=="ext-port-shared" && eth.dst==ff:ff:ff:ff:ff:ff && \
    arp.op==1 && arp.spa==192.168.1.13 && arp.tpa==192.168.1.201'
 ```
 

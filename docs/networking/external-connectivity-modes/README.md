@@ -80,7 +80,7 @@ The VM itself never talks to the router's DHCP — it only sees its private VPC 
 
 **Use when:** You don't control a static IP block but the router's DHCP server has enough leases. Homelabs where you don't want to carve out a range. Environments where IPs are managed centrally by the network team's DHCP.
 
-**Requirement:** `dhclient` or `dhcpcd-base` installed on the host.
+**Requirement:** A `bind_bridge` setting that names the Linux bridge on the router's network. vpcd runs its own DHCP client on that bridge, so the host needs no DHCP client package.
 
 ```toml
 [network]
@@ -89,6 +89,7 @@ external_mode = "pool"
 [[network.external_pools]]
 name        = "wan"
 source      = "dhcp"              # "static" (default) or "dhcp"
+bind_bridge = "br-wan"            # Required with source = "dhcp"
 gateway     = "192.168.1.1"       # Router / next-hop IP
 prefix_len  = 24
 dns_servers = ["192.168.1.1", "8.8.8.8"]
@@ -110,7 +111,7 @@ Regardless of whether IPs come from a static range or DHCP, the OVN behavior is 
 | **Public IPs from**   | Admin-defined `range_start`..`range_end`     | Router's DHCP server                             |
 | **IP predictability** | You know the exact range                     | Router assigns whatever is available             |
 | **Setup effort**      | Must reserve range, shrink router DHCP scope | Just set `source = "dhcp"`                       |
-| **Dependency**        | None                                         | Requires `dhclient` on host, working router DHCP |
+| **Dependency**        | None                                         | Working router DHCP                              |
 | **Best for**          | Datacenters, ISP blocks, production          | Homelabs, dev environments, shared networks      |
 | **Capacity**          | Exact: `range_end - range_start` IPs         | Limited by router's DHCP pool size               |
 
@@ -132,7 +133,7 @@ All VMs share a single external IP for outbound SNAT. By default there are no pu
 > either allocate transit IPs for system instances or reject the feature at the
 > API level in nat mode.
 
-The `gateway_ip` is the IP that OVN uses for SNAT. You can set it statically or use `setup-ovn.sh --dhcp` to obtain one from the router. This is the router's DHCP — not Spinifex's internal OVN DHCP for VMs.
+OVN SNATs each VPC to a transit address on `100.127.0.0/24`, the network between OVN and the host. The host then masquerades that network to the address of its uplink, so the uplink address is the single external IP that all VMs share. `setup-ovn.sh --nat-uplink` creates the transit network, and `spx admin init --external-mode=nat` writes its pool, `nat-transit`. You do not set `gateway_ip` for this mode, and `setup-ovn.sh` ignores `--dhcp` with `--nat-uplink`.
 
 **Use when:** VMs only need outbound access (apt update, pulling images). Edge deployments behind ISP NAT. Single WAN IP available.
 
@@ -141,10 +142,14 @@ The `gateway_ip` is the IP that OVN uses for SNAT. You can set it statically or 
 external_mode = "nat"
 
 [[network.external_pools]]
-name       = "wan"
-gateway    = "192.168.1.1"
-gateway_ip = "192.168.1.100"     # Single IP for all VM outbound SNAT
-prefix_len = 24
+name               = "nat-transit"   # internal transit net (auto-generated)
+gateway            = "100.127.0.1"
+gw_lrp_range_start = "100.127.0.16"
+gw_lrp_range_end   = "100.127.0.254"
+prefix_len         = 24
+
+[nodes.<node>.vpcd]
+bridge_mode = "nat"
 ```
 
 ### Host access to instances (jumpbox pattern)
@@ -192,19 +197,24 @@ Resulting config:
 ```toml
 [network]
 external_mode = "nat"
-bridge_mode   = "nat"
 
 [[network.external_pools]]
-name       = "nat-transit"        # internal transit net (auto-generated)
-gateway    = "100.127.0.1"
-prefix_len = 24
+name               = "nat-transit"   # internal transit net (auto-generated)
+gateway            = "100.127.0.1"
+gw_lrp_range_start = "100.127.0.16"
+gw_lrp_range_end   = "100.127.0.254"
+prefix_len         = 24
 
 [[network.external_pools]]
 name        = "wan"               # public pool
+source      = "static"
 range_start = "192.168.1.150"
 range_end   = "192.168.1.250"
 gateway     = "192.168.1.1"
 prefix_len  = 24
+
+[nodes.<node>.vpcd]
+bridge_mode = "nat"
 ```
 
 ### NAT gateways in NAT mode

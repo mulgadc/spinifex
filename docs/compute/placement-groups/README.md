@@ -95,7 +95,7 @@ aws ec2 describe-placement-groups \
 
 ## Delete
 
-The group must have no running instances before it can be deleted:
+The group must hold no instances before it can be deleted. A stopped instance stays in its group, so terminate it first:
 
 ```bash
 aws ec2 terminate-instances --instance-ids $INSTANCE_ID
@@ -106,18 +106,19 @@ aws ec2 delete-placement-group --group-name my-spread-group
 
 ### InsufficientInstanceCapacity Error
 
-Not enough distinct physical hosts for a spread launch. Reduce `--count` or terminate existing instances to free host slots:
+Not enough distinct physical hosts for a spread launch. Reduce `--count` or terminate existing instances to free host slots. To see the nodes and their free capacity, run:
 
 ```bash
-spx admin nodes list
+spx top nodes
 ```
 
 ### Cannot Delete Placement Group
 
-The group still has running instances. Terminate them first:
+The group still holds instances, which includes stopped instances. Terminate them first. AWS accepts the `placement-group-name` filter on `describe-instances`, but Spinifex rejects it with `InvalidParameterValue`, so select the instances with a query:
 
 ```bash
 aws ec2 describe-instances \
-  --filters Name=placement-group-name,Values=my-spread-group
+  --query "Reservations[].Instances[?Placement.GroupName=='my-spread-group'].InstanceId" \
+  --output text
 aws ec2 terminate-instances --instance-ids $INSTANCE_ID
 ```

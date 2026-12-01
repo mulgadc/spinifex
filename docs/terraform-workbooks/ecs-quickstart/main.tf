@@ -18,8 +18,8 @@
 #   tofu init
 #   tofu apply -var 'gateway_url=https://<host-lan-ip>:9999'
 #
-# After apply, fetch the ALB's public IP (the *.elb.spinifex.local DNS name does
-# not resolve from your host) and curl it:
+# After apply, fetch the ALB's public IP (the *.elb.spx3.net DNS name resolves
+# only on the cluster nodes) and curl it:
 #
 #   aws elbv2 describe-load-balancers --names ecs-quickstart-alb \
 #     --query 'LoadBalancers[0].AvailabilityZones[].LoadBalancerAddresses[].IpAddress' \
@@ -496,8 +496,8 @@ output "note" {
         --services ${var.cluster_name}-web \
         --query 'services[0].[runningCount,desiredCount]'
 
-    The ALB DNS name ends in .elb.spinifex.local and will not resolve from your
-    host. Fetch its public IP and curl it:
+    The ALB DNS name ends in .elb.spx3.net and resolves only on the cluster
+    nodes. Fetch its public IP and curl it:
 
       aws elbv2 describe-load-balancers --names ${var.cluster_name}-alb \
         --query 'LoadBalancers[0].AvailabilityZones[].LoadBalancerAddresses[].IpAddress' \

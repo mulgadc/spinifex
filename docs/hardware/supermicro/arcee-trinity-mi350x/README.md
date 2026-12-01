@@ -86,7 +86,7 @@ GPU passthrough requires a host kernel and OS that supports vfio-pci. Ubuntu 24.
 - Host OS: **Ubuntu 24.04 LTS** (kernel 6.8+) or **Debian 13** (kernel 6.12+) — minimum for vfio-pci support
 - Spinifex installed and all services running (`systemctl status spinifex.target`)
 - GPU passthrough configured — `spx admin gpu setup` (reboot required) then `spx admin gpu enable`
-- AMD GPU AMI registered (`ami-ubuntu-amd-gpu`) — Ubuntu 26.04 LTS with ROCm-compatible kernel
+- AMD GPU AMI imported with `spx admin images import --name ubuntu-26.04-amd-gpu-x86_64 --ami-name ubuntu-26.04-amd-gpu-x86_64`. The image is Ubuntu 26.04 LTS with a ROCm-compatible kernel.
 - AWS CLI configured with `AWS_PROFILE=spinifex` pointing at the Spinifex endpoint
 - SSH key pair imported, VPC and security group created (see [Launching Instances](/docs/launching-instances))
 - Docker installed in the guest VM (included in the AMD GPU AMI)
@@ -114,10 +114,15 @@ aws ec2 describe-instance-types \
     --query 'InstanceTypes[?GpuInfo].[InstanceType,GpuInfo.Gpus[0].Count,GpuInfo.Gpus[0].Name]' \
     --output table
 
+# Find the ID of the AMD GPU AMI
+AMI_ID=$(aws ec2 describe-images \
+    --filters "Name=name,Values=ubuntu-26.04-amd-gpu-x86_64" \
+    --query 'Images[0].ImageId' --output text)
+
 # Launch a g7e.12xlarge with 800 GB disk
 # Spinifex atomically claims 2× MI350X via PCIe passthrough for this instance type
 INSTANCE_ID=$(aws ec2 run-instances \
-    --image-id ami-ubuntu-amd-gpu \
+    --image-id "$AMI_ID" \
     --instance-type g7e.12xlarge \
     --key-name spinifex-key \
     --subnet-id <subnet-id> \

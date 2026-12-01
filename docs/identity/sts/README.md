@@ -163,9 +163,10 @@ aws sts assume-role --role-arn arn:aws:iam::000000000001:role/deploy \
 
 ### Flags That Differ from AWS
 
-- `--external-id` and `--source-identity` are accepted and logged but **not enforced** — trust policies cannot carry the `Condition` blocks that would check them (see [Trust Policy Validation](#trust-policy-validation)). Do not rely on an external ID as a security boundary.
+- `--external-id` and `--source-identity` are accepted and logged but **not enforced** — trust policies cannot carry the `sts:ExternalId` or `sts:SourceIdentity` condition keys that would check them (see [Trust Policy Validation](#trust-policy-validation)). Do not rely on an external ID as a security boundary.
 - `--serial-number` / `--token-code` (MFA) are not supported and return `InvalidParameterValue`.
-- `--policy` / `--policy-arns` (session policies) are not supported and return `PackedPolicyTooLarge`.
+- `--policy` / `--policy-arns` (session policies) are not supported and return `ValidationError`.
+- `--tags` / `--transitive-tag-keys` (session tags) are not supported and return `ValidationError`.
 
 ## Using Temporary Credentials
 
@@ -222,7 +223,7 @@ aws sts get-session-token --duration-seconds 3600
 }
 ```
 
-Duration runs from **900** to **129600** seconds (36 hours), defaulting to **43200** (12 hours). Unlike `assume-role`, out-of-range values are **clamped, not rejected** — asking for 200000 seconds quietly returns a 36-hour session. Use the credentials exactly as in [Using Temporary Credentials](#using-temporary-credentials); `get-caller-identity` keeps reporting your user ARN, since no role is involved.
+Duration runs from **900** to **129600** seconds (36 hours), defaulting to **43200** (12 hours). A value outside that range is rejected with `ValidationError`, as in AWS. Only long-lived IAM user credentials can call `get-session-token`. A call signed with temporary credentials returns `AccessDenied`. Use the credentials exactly as in [Using Temporary Credentials](#using-temporary-credentials); `get-caller-identity` keeps reporting your user ARN, since no role is involved.
 
 MFA (`--serial-number` / `--token-code`) is not supported and returns `InvalidParameterValue`.
 
@@ -262,7 +263,7 @@ aws iam delete-open-id-connect-provider \
 
 ### The IRSA Trust Policy
 
-The role's trust policy names the provider as a `Federated` principal and pins the token's `sub` (the ServiceAccount) and `aud` claims with `StringEquals` — the one place a `Condition` block is allowed:
+The role's trust policy names the provider as a `Federated` principal and pins the token's `sub` (the ServiceAccount) and `aud` claims with `StringEquals`:
 
 ```bash
 cat > /tmp/irsa-trust.json << 'EOF'
@@ -290,7 +291,7 @@ aws iam create-role --role-name irsa-app \
   --assume-role-policy-document file:///tmp/irsa-trust.json
 ```
 
-The condition keys are the issuer URL (scheme stripped) followed by `:sub` or `:aud`. Only these two keys and only `StringEquals` are accepted — anything wider (`StringLike`, wildcards, other keys) is rejected at `create-role` with `MalformedPolicyDocument` rather than silently over-granting.
+The condition keys are the issuer URL (scheme stripped) followed by `:sub` or `:aud`. The condition operators `StringEquals` and `StringLike` are accepted. `StringLike` supports the `*` and `?` wildcards. `create-role` rejects any other operator with `MalformedPolicyDocument`. A condition key other than `:sub` or `:aud` is not rejected at `create-role`, but every exchange against that statement then fails with `AccessDenied`.
 
 ### Exchange the Token
 
@@ -301,7 +302,7 @@ aws sts assume-role-with-web-identity \
   --web-identity-token "$(cat /var/run/secrets/eks.amazonaws.com/serviceaccount/token)"
 ```
 
-The response has the same `Credentials` block as `assume-role`, plus the verified `SubjectFromWebIdentityToken`, `Provider`, and `Audience`. Duration runs 900–43200 seconds (default 3600), independent of the role's `MaxSessionDuration`.
+The response has the same `Credentials` block as `assume-role`, plus the verified `SubjectFromWebIdentityToken`, `Provider`, and `Audience`. Duration runs from 900 seconds to the smaller of the role's `MaxSessionDuration` and 43200 seconds (default 3600).
 
 For a token to be accepted it must be an ES256-signed JWT whose `iss` matches a registered OIDC provider in the role's account, whose `aud` contains `sts.amazonaws.com`, whose signature verifies against the cluster's published JWKS, and which has not expired — any failure returns `InvalidIdentityToken`. In-cluster, none of this is manual: pods with an annotated ServiceAccount get the token mounted and the AWS SDK performs the exchange automatically.
 
@@ -309,7 +310,9 @@ For a token to be accepted it must be an ES256-signed JWT whose `iss` matches a 
 
 Spinifex validates trust policies (`AssumeRolePolicyDocument`) more strictly than AWS, rejecting at write time with `MalformedPolicyDocument`:
 
-- `Condition` blocks anywhere **except** the `StringEquals` IRSA form on `sts:AssumeRoleWithWebIdentity` described above. This is why `--external-id` cannot be enforced.
+- `Condition` blocks on any statement whose `Action` is not exactly `sts:AssumeRoleWithWebIdentity` or exactly `sts:AssumeRole`.
+- On `sts:AssumeRoleWithWebIdentity`, any condition operator other than `StringEquals` and `StringLike`.
+- On `sts:AssumeRole`, any condition other than `StringEquals` on `aws:SourceAccount`. This is why `--external-id` cannot be enforced.
 - `NotPrincipal` and `NotAction` elements.
 - Empty `Principal` blocks and empty-string `Action` elements.
 
@@ -319,13 +322,13 @@ Everything the validator accepts is evaluated at assume time; explicit `Deny` st
 
 ### AccessDenied When Assuming a Role
 
-Either gate can produce this. A denial from your own identity policy names the principal, action and resource:
+Either gate can produce this. Both gates return the same message, which names the principal, action and resource:
 
 ```
 User: arn:aws:iam::000000000001:user/admin is not authorized to perform: sts:AssumeRole on resource: arn:aws:iam::000000000001:role/deploy
 ```
 
-A bare `AccessDenied` means the role's trust policy does not allow your principal, or the role does not exist — a missing role is deliberately indistinguishable from a denied one, matching AWS. Check who you are, that the role exists, what it trusts, and what you are granted:
+The message does not tell you which gate failed. It can mean that your identity policy has no `sts:AssumeRole` grant on the role, that the role's trust policy does not allow your principal, or that the role does not exist. A missing role is deliberately indistinguishable from a denied one, matching AWS. Check who you are, that the role exists, what it trusts, and what you are granted:
 
 ```bash
 aws sts get-caller-identity
@@ -345,15 +348,15 @@ aws iam get-role --role-name deploy --query 'Role.MaxSessionDuration'
 aws iam update-role --role-name deploy --max-session-duration 43200
 ```
 
-Note `get-session-token` never returns this — it clamps instead.
+`get-session-token` returns the same error for a value outside 900–129600.
 
 ### InvalidParameterValue
 
-You passed an MFA flag (`--serial-number` / `--token-code`) — MFA is not supported. `--tags` and `--transitive-tag-keys` on `assume-role` return the same error.
+You passed an MFA flag (`--serial-number` / `--token-code`) — MFA is not supported.
 
-### PackedPolicyTooLarge
+### ValidationError on Session Policies or Session Tags
 
-You passed `--policy` or `--policy-arns`. Session policies are not supported — scope the role's own permissions instead.
+You passed `--policy` or `--policy-arns`, or `--tags` or `--transitive-tag-keys`. Session policies and session tags are not supported. Scope the role's own permissions instead.
 
 ### InvalidIdentityToken
 

@@ -60,7 +60,7 @@ GPU passthrough requires a host kernel and OS that supports vfio-pci. Ubuntu 24.
 - Supermicro H14 with 8× AMD Instinct MI350X installed
 - Host OS: **Ubuntu 26.04 LTS** (kernel 6.8+) or **Debian 13** (kernel 6.12+) — minimum for vfio-pci support
 - Spinifex installed and all services running (`systemctl status spinifex.target`)
-- AMD GPU AMI registered (`ubuntu-26.04-amd-gpu-x86_64`) — Ubuntu 26.04 LTS with ROCm-compatible kernel
+- AMD GPU AMI imported with `spx admin images import --name ubuntu-26.04-amd-gpu-x86_64 --ami-name ubuntu-26.04-amd-gpu-x86_64`. The image is Ubuntu 26.04 LTS with a ROCm-compatible kernel.
 - AWS CLI configured with `AWS_PROFILE=spinifex` pointing at the Spinifex endpoint
 - SSH key pair imported into Spinifex, VPC and security group created (see [Launching Instances](/docs/launching-instances))
 
@@ -104,9 +104,14 @@ Six of the eight available MI350Xs are claimed here; the remaining two stay idle
 ```bash
 export AWS_PROFILE=spinifex
 
+# Find the ID of the AMD GPU AMI
+AMI_ID=$(aws ec2 describe-images \
+    --filters "Name=name,Values=ubuntu-26.04-amd-gpu-x86_64" \
+    --query 'Images[0].ImageId' --output text)
+
 # vm-yolo — YOLO11x object detection, 200 GB disk
 YOLO_ID=$(aws ec2 run-instances \
-    --image-id ami-ubuntu-amd-gpu \
+    --image-id "$AMI_ID" \
     --instance-type g7e.12xlarge \
     --key-name spinifex-key \
     --subnet-id <subnet-id> \
@@ -118,7 +123,7 @@ echo "vm-yolo launched: $YOLO_ID"
 
 # vm-vlm — Qwen3-VL 235B FP8, 600 GB disk for weights
 VLM_ID=$(aws ec2 run-instances \
-    --image-id ami-ubuntu-amd-gpu \
+    --image-id "$AMI_ID" \
     --instance-type g7e.12xlarge \
     --key-name spinifex-key \
     --subnet-id <subnet-id> \
@@ -130,7 +135,7 @@ echo "vm-vlm launched: $VLM_ID"
 
 # vm-chat — Llama 3.3 70B, 300 GB disk
 CHAT_ID=$(aws ec2 run-instances \
-    --image-id ami-ubuntu-amd-gpu \
+    --image-id "$AMI_ID" \
     --instance-type g7e.12xlarge \
     --key-name spinifex-key \
     --subnet-id <subnet-id> \

@@ -356,7 +356,7 @@ https://YOUR_NODE_IP:3000
 On first load, your browser will show a TLS warning — Spinifex generates a self-signed certificate at install time. This is expected.
 
 1. Accept the warning to reach the login page (exact wording varies by browser — e.g. Chrome: _Advanced → Proceed to ..._, Firefox: _Advanced → Accept the Risk and Continue_).
-2. On the login page, click **Download Certificate** and save `spinifex-ca.pem` to your machine.
+2. On the login page, click **Download CA Certificate** and save `spinifex-ca.pem` to your machine.
 3. Install the certificate as a **trusted root** on your workstation, following the steps for your platform below.
 4. Restart your browser and reload `https://YOUR_NODE_IP:3000`. The padlock should now show a valid certificate.
 

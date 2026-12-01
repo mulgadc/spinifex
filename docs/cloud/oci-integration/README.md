@@ -192,7 +192,7 @@ export OCI_CLI_PROFILE=customprofile
 
 Spinifex calls the OCI API at runtime to register each guest's public address, so every node needs a credential that can manage private and public IPs in your compartment.
 
-There are two ways to provide OCI API access to Spinifex, and they differ in who has to authorise them rather than in what Spinifex is allowed to do. Both grant [the same four permissions](oci-architecture/README.md#the-iam-policy).
+There are two ways to provide OCI API access to Spinifex, and they differ in who has to authorise them rather than in what Spinifex is allowed to do. Both grant [the same four network permissions](oci-architecture/README.md#the-iam-policy), plus the two volume grants in [IAM policy](#iam-policy) when EBS uses `ocibsd`, which is the default.
 
 |                    | [2.1 Instance principal](#21-instance-principal-preferred) | [2.2 OCI IAM user](#22-advanced-oci-iam-user-with-scoped-permissions) |
 | ------------------ | ---------------------------------------------------------- | ------------------------------------------------------------ |
@@ -224,7 +224,7 @@ The Dynamic Group matches the target compartment, so it covers replacement nodes
 
 ### 2.2 Advanced: OCI IAM user with scoped permissions
 
-This route creates a dedicated OCI user holding only the four permissions Spinifex needs, and installs its key on each node. It needs identity rights in the tenancy but no tenancy-root rights, so it works in an allocated compartment.
+This route creates a dedicated OCI user holding only the permissions Spinifex needs, and installs its key on each node. It needs identity rights in the tenancy but no tenancy-root rights, so it works in an allocated compartment.
 
 Skip this section if you have enabled the instance principal authentication path.
 
@@ -281,9 +281,9 @@ An email will be sent to the designated `$ADMIN_EMAIL` defined, you are required
 > [!NOTE]
 > **If these fail with `NotAuthorizedOrNotFound`, you do not have identity rights in the tenancy**, which is normal when someone allocated you a compartment inside theirs. Ask whoever owns the tenancy to grant you the required permissions.
 
-#### Grant the group its four permissions
+#### Grant the group its six permissions
 
-Spinifex calls [ten operations](oci-architecture/README.md#the-iam-policy), and these four statements are what authorise them. This attaches the policy to `$CID`, the compartment you are deploying into.
+The first four statements authorise the [twelve network operations](oci-architecture/README.md#the-iam-policy) that the address allocator calls. The last two let the `ocibsd` EBS provider manage block volumes and attach them to the node. This attaches the policy to `$CID`, the compartment you are deploying into.
 
 ```bash
 oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
@@ -292,12 +292,16 @@ oci iam policy create --compartment-id "$CID" --name SpinifexOperators \
       "Allow group SpinifexOperators to use vnics in compartment id '"$CID"'",
       "Allow group SpinifexOperators to manage private-ips in compartment id '"$CID"'",
       "Allow group SpinifexOperators to manage public-ips in compartment id '"$CID"'",
-      "Allow group SpinifexOperators to use subnets in compartment id '"$CID"'"
+      "Allow group SpinifexOperators to use subnets in compartment id '"$CID"'",
+      "Allow group SpinifexOperators to manage volume-family in compartment id '"$CID"'",
+      "Allow group SpinifexOperators to use instances in compartment id '"$CID"'"
     ]'
 ```
 
 > [!NOTE]
 > **If this fails with `NotAuthorizedOrNotFound`, confirm `$CID` is the compartment you are deploying into.** It is a `ocid1.compartment.oc1..` OCID, or your tenancy OCID if you deploy into the root compartment. An identity-domain OCID is a different resource and will not work here.
+
+Without the last two statements, `spx admin init` stops, because EBS uses the `ocibsd` provider by default.
 
 #### Upload the public key to that user
 
@@ -348,7 +352,7 @@ An empty response is a pass, because the permission is what is being tested rath
 **Do this before step 5.** confirm the new OCI account can correctly authenticate and issue the required API calls for Spinifex to function correctly once installed.
 
 > [!WARNING]
-> **Do not set `OCI_CLI_PROFILE=spinifex`.** That variable chooses the profile **Terraform** builds the infrastructure with, and this one cannot: creating a VCN, a subnet and instances is far outside the three grants above, so the apply fails on the first resource. The nodes find the `spinifex` profile by name without being told.
+> **Do not set `OCI_CLI_PROFILE=spinifex`.** That variable chooses the profile **Terraform** builds the infrastructure with, and this one cannot: creating a VCN, a subnet and instances is far outside the four grants above, so the apply fails on the first resource. The nodes find the `spinifex` profile by name without being told.
 
 #### Validate deployment
 
@@ -428,6 +432,8 @@ data_volume_vpus_per_gb = 60
 # OCI authentication mode used by the Spinifex public-IP allocator. "adopt" means
 # the Dynamic Group and policy already exist. The driver's --instance-principal
 # flag enforces this mode; do not set this to "create" in a normal deployment state.
+# For the API-key route in section 2.2, set "off" or remove this line. With "adopt"
+# the driver does not run the credential hook.
 instance_principal = "adopt"
 
 # OCI security-list sources allowed to reach the public subnet. These rules also
@@ -537,7 +543,7 @@ For existing infrastructure using the API-key path (`instance_principal = "off"`
     --skip-workload
 ```
 
-`--existing-state-file` puts the driver in existing-infrastructure mode: Terraform apply and destroy are skipped, and the hosts are always kept. Pass `--existing-hosts-file /path/to/hosts` instead when Terraform state is unavailable; the file must contain one public SSH IP address per line. With a hosts file, explicitly pass either `--instance-principal` or `--credential-hook` because the driver cannot infer the credential mode.
+`--existing-state-file` puts the driver in existing-infrastructure mode: Terraform apply and destroy are skipped, and the hosts are always kept. Pass `--existing-hosts-file /path/to/hosts` instead when Terraform state is unavailable; the file must contain one public SSH IP address per line. A hosts file works only with `--ebs-provider viperblockd`, because `ocibsd` reads the compartment and availability domain from the Terraform state. With a hosts file, explicitly pass either `--instance-principal` or `--credential-hook` because the driver cannot infer the credential mode.
 
 | Argument            | What to pass                                                                                                                                                                                                                            |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -573,16 +579,17 @@ For an instance-principal deployment, the decisive lines on **each node** are:
 
 ```text
 ocinet resolved the external VNIC from its interface
+ocinet credential authorised to allocate
 OCI allocator ready
 ```
 
-`OCI allocator ready` is the line to look for. It proves that the node resolved its OCI VNIC and authenticated to OCI, which is what allows a guest to receive a public address.
+`ocinet credential authorised to allocate` is the line to look for, and it is the line the driver waits for in the `spinifex-daemon` journal. It proves that the node authenticated to OCI and holds each permission an allocation needs, which is what allows a guest to receive a public address.
 
 `running the credential hook` is `spx-oci-config.sh`, and its own output is captured rather than printed. If the deploy stops there, read `credential-hook.log` in the state directory the driver names at startup — its `credential:` line says which credential went onto the nodes. On the instance-principal route those two lines are absent, because there is no handoff to make.
 
 ### Access the Spinifex node
 
-The deploy's last line is the command to get in, so you can paste it straight back. The addresses are also on disk, one per line, which is what to read from a script:
+Near its end, the deploy prints the command to get in (`ssh in with:`), so you can paste it straight back. The addresses are also on disk, one per line, which is what to read from a script:
 
 ```bash
 cat .validate-vm-multi/hosts
@@ -832,7 +839,7 @@ To keep Viperblock on an OCI instance, name it before init:
 sudo env SPINIFEX_EBS_PROVIDER=viperblockd spx admin init <your usual flags>
 ```
 
-`validate-topology.sh` does this only with `--ebs-provider viperblockd`; by default every topology relies on detection and needs `--distro`. Build such nodes with `ebs_provider = "viperblockd"` in your tfvars, since the Terraform default is `ocibsd`.
+`validate-topology.sh` does this only with `--ebs-provider viperblockd`; by default every topology relies on detection. Build such nodes with `ebs_provider = "viperblockd"` in your tfvars, since the Terraform default is `ocibsd`.
 
 ### One availability domain per cluster
 
@@ -849,7 +856,7 @@ Allow dynamic-group <dynamic-group-name> to use instances in compartment id <com
 
 `manage volume-family` covers volumes, backups and attachments, and `use instances` covers attaching them to the node. The instance-principal policy that `--setup-instance-principal` or `setup-identity.sh` creates grants both by default, for a Dynamic Group matching `ALL {instance.compartment.id = '<compartment-ocid>'}`. Built with `--ebs-provider viperblockd` it grants neither, and because the policy is shared by every deployment in the compartment, that run removes them. A policy created while `viperblockd` was the default lacks them too, so `spx admin init` refuses the instance principal until `setup-identity.sh` is run again.
 
-For an API key, grant the same two verbs to the key user's group, alongside the four from [section 2.2](#grant-the-group-its-four-permissions):
+For an API key, [section 2.2](#grant-the-group-its-six-permissions) grants the same two verbs to the key user's group:
 
 ```text
 Allow group <group-name> to manage volume-family in compartment id <compartment-ocid>

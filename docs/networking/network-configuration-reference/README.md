@@ -56,7 +56,7 @@ source      = "static"              # "static" (default) or "dhcp"
 range_start = "192.168.1.150"        # First allocatable IP (static source only)
 range_end   = "192.168.1.250"        # Last allocatable IP (static source only)
 gateway     = "192.168.1.1"          # WAN default gateway (next hop for 0.0.0.0/0)
-gateway_ip  = ""                     # OVN router SNAT address (defaults to range_start)
+gateway_ip  = ""                     # Address reserved in a static pool (defaults to range_start)
 prefix_len  = 24                     # Subnet mask length
 region      = ""                     # Scope to region (optional)
 az          = ""                     # Scope to AZ (optional)
@@ -68,11 +68,12 @@ dns_servers = ["8.8.8.8"]           # DNS for VMs (optional)
 | Field         | Required    | Description                                                                                                                                                            |
 | ------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`        | Yes         | Unique pool name. Referenced by `AllocateAddress` to target a specific pool.                                                                                           |
-| `source`      | No          | IP source: `"static"` (default) uses `range_start`/`range_end`. `"dhcp"` obtains IPs from the router's DHCP server on each VM launch.                                  |
-| `range_start` | Static only | First IP in the range. First IP is reserved for OVN gateway SNAT (unless `gateway_ip` overrides).                                                                      |
+| `source`      | No          | IP source: `"static"` (default) uses `range_start`/`range_end`. `"dhcp"` obtains IPs from the router's DHCP server on each VM launch. `"oci"`, `"exoscale"`, `"vultr"` and `"latitude"` get addresses from the API of that cloud provider. |
+| `bind_bridge` | DHCP only   | Linux bridge on which vpcd sends its DHCP requests (for example `br-wan`). Required with `source = "dhcp"`, and refused with any other source. |
+| `range_start` | Static only | First IP in the range. Spinifex reserves the first IP and does not give it to an instance, unless `gateway_ip` names a different address.                             |
 | `range_end`   | Static only | Last IP in the range.                                                                                                                                                  |
 | `gateway`     | Yes         | Physical router/switch — the WAN default gateway. OVN sets `0.0.0.0/0 → gateway`.                                                                                      |
-| `gateway_ip`  | NAT mode    | Static IP for OVN router SNAT. In pool mode, defaults to `range_start` (static) or first DHCP lease (dhcp). In NAT mode, this is the single external IP all VMs share. |
+| `gateway_ip`  | No          | Address that Spinifex reserves in a static pool and does not give to an instance. Defaults to `range_start`. In `nat` mode, VM egress uses the `nat-transit` pool and the uplink address of the host, not this address. |
 | `prefix_len`  | Yes         | Subnet mask for the external network (e.g., 24 = /24).                                                                                                                 |
 | `region`      | No          | Scopes pool to a region. Instances in this region prefer this pool.                                                                                                    |
 | `az`          | No          | Scopes pool to an AZ. More specific than region.                                                                                                                       |
@@ -88,7 +89,7 @@ Customer IP ranges rarely align to CIDR boundaries. A datacenter might have `203
 These are different things:
 
 - **`gateway`** = Your network's default gateway (e.g., 192.168.1.1). This is where OVN sends packets destined for the internet. It's your router.
-- **`gateway_ip`** = The IP that OVN uses for outbound SNAT. In pool mode, defaults to the first IP in the range. In NAT mode, set this explicitly. Must be on the same subnet as the gateway.
+- **`gateway_ip`** = An address that Spinifex reserves in a static pool and does not give to an instance. It defaults to the first IP in the range. In `nat` mode, OVN SNATs each VPC to an address from the `nat-transit` pool, and the host masquerades that pool to its uplink address.
 
 ## Per-Node: nodes.NAME.vpcd
 
@@ -104,7 +105,7 @@ external_interface = "br-wan"                 # WAN Linux bridge name
 | Field                | Description                                                                                                                                                                          |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `ovn_nb_addr` / `ovn_sb_addr` | OVN Northbound / Southbound DB endpoint(s). The NB and SB databases run clustered via OVSDB RAFT across the first three nodes (client ports 6641/6642, RAFT ports 6643/6644). Each node's config lists all three quorum endpoints so the loss of one DB node does not stall the control plane. A single `tcp:IP:6641` string remains valid for single-node dev. |
-| `external_interface` | Linux bridge that owns the WAN uplink on this node (e.g. `br-wan`, `br-public`). The physical NIC is enslaved to this bridge — not configured here. Different nodes may differ. |
+| `external_interface` | Linux bridge that owns the WAN uplink on this node (e.g. `br-wan`). The physical NIC is enslaved to this bridge — not configured here. vpcd expects the bridge name `br-wan`. |
 
 ## Pool Selection Logic
 
@@ -165,6 +166,7 @@ external_mode = "pool"
 [[network.external_pools]]
 name        = "wan"
 source      = "dhcp"
+bind_bridge = "br-wan"
 gateway     = "192.168.1.1"
 prefix_len  = 24
 dns_servers = ["192.168.1.1", "8.8.8.8"]
@@ -173,7 +175,7 @@ dns_servers = ["192.168.1.1", "8.8.8.8"]
 external_interface = "br-wan"
 ```
 
-**Setup:** No router changes needed. Spinifex requests IPs from the router's DHCP server when VMs launch and releases them on terminate. Requires `dhclient` on the host (`apt install isc-dhcp-client`).
+**Setup:** No router changes needed. Spinifex requests IPs from the router's DHCP server when VMs launch and releases them on terminate. vpcd runs its own DHCP client on `bind_bridge`, so the host needs no DHCP client package.
 
 ## Host-Local Subnet (No Upstream Router)
 
@@ -246,12 +248,12 @@ external_interface = "br-wan"      # br-wan enslaves eth1
 external_interface = "br-wan"      # br-wan enslaves eth1
 
 [nodes.dc3.vpcd]
-external_interface = "br-public"   # br-public enslaves eno1
+external_interface = "br-wan"      # br-wan enslaves eno1
 ```
 
 ## Enterprise On-Prem (VLAN)
 
-The Linux WAN bridge enslaves a VLAN sub-interface (e.g. `eth1.200`) instead of a raw NIC. From OVN's perspective nothing changes — `external_interface` still points at the bridge.
+The Linux WAN bridge `br-wan` enslaves a VLAN sub-interface (e.g. `eth1.200`) instead of a raw NIC. From OVN's perspective nothing changes — `external_interface` still points at the bridge.
 
 ```toml
 [network]
@@ -265,10 +267,10 @@ gateway     = "172.16.0.1"
 prefix_len  = 24
 
 [nodes.srv1.vpcd]
-external_interface = "br-dmz"      # br-dmz enslaves eth1.200
+external_interface = "br-wan"      # br-wan enslaves eth1.200
 
 [nodes.srv2.vpcd]
-external_interface = "br-dmz"      # br-dmz enslaves bond0.200
+external_interface = "br-wan"      # br-wan enslaves bond0.200
 ```
 
 ## Edge / Branch (Outbound Only)
@@ -278,14 +280,17 @@ external_interface = "br-dmz"      # br-dmz enslaves bond0.200
 external_mode = "nat"
 
 [[network.external_pools]]
-name       = "wan"
-gateway    = "10.0.0.1"
-gateway_ip = "10.0.0.50"
-prefix_len = 24
+name               = "nat-transit"
+gateway            = "100.127.0.1"
+gw_lrp_range_start = "100.127.0.16"
+gw_lrp_range_end   = "100.127.0.254"
+prefix_len         = 24
 
 [nodes.edge1.vpcd]
-external_interface = "br-wan"
+bridge_mode = "nat"
 ```
+
+**Setup:** Run `sudo setup-ovn.sh --management --nat-uplink`, then `spx admin init --external-mode=nat`, which writes this configuration.
 
 ## Multiple Regions (Not Supported)
 

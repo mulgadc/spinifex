@@ -32,7 +32,7 @@ resources:
 
 Spinifex provides drop-in compatibility with AWS APIs, making it possible to migrate existing workloads with minimal changes.
 
-**Supported Services:** EC2, VPC, EBS, S3, IAM, STS, ELBv2 (ALB/NLB), ACM, ECR, ECS, EKS
+**Supported Services:** EC2, VPC, EBS, S3, IAM, STS, ELBv2 (ALB/NLB), ACM, ECR, ECS, EKS, RDS, Route 53, SQS
 
 **Compatible Tools:** AWS CLI, AWS SDKs, Terraform, kubectl (via `aws eks get-token`), any S3-compatible client
 

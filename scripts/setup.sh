@@ -229,6 +229,10 @@ check_selinux_policy_type() {
     if [ "${now:-disabled}" = disabled ] && [ "${boot:-disabled}" = disabled ]; then
         return 0
     fi
+    # Labels cannot be set while SELinux is off, so services fail after the boot that enables it.
+    if [ "${now:-disabled}" = disabled ]; then
+        fatal "SELinux is disabled now, and SELINUX=$boot in $config enables it at the next boot. Run 'sudo touch /.autorelabel', reboot, then re-run this installer"
+    fi
     if [ "${type:-targeted}" != targeted ]; then
         fatal "SELinux uses the '$type' policy (SELINUXTYPE in $config). Spinifex supports only the targeted policy"
     fi

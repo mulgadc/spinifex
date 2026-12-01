@@ -137,6 +137,15 @@ else
     fail "main runs the systemd stage before the selinux stage (lines ${selinux_line:-none}, ${systemd_line:-none})"
 fi
 
+# Guest files get their labels at runtime, so no relabel may reset them.
+for re in '/run/spinifex/.+' '/var/lib/spinifex/uefi/.+'; do
+    if grep -qxF "(filecon \"$re\" any ())" "$BUILD/selinux/spinifex.cil"; then
+        pass "the module gives $re the <<none>> context"
+    else
+        fail "the module does not give $re the <<none>> context"
+    fi
+done
+
 mkdir -p "$TMP/empty"
 run_case nocil on "$TMP/empty" yes
 if [ "$RC" != 0 ] && printf '%s' "$OUT" | grep -q "no selinux/spinifex.cil"; then

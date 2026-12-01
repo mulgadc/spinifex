@@ -160,6 +160,13 @@ accepts "Oracle Linux with SELinux disabled"
 SELINUX_NOW=Disabled SELINUX_BOOT=none gate "$OL102"
 accepts "Oracle Linux with no SELinux config file"
 
+# A disabled host cannot take labels, so its services fail after the boot that enables SELinux.
+SELINUX_NOW=Disabled SELINUX_BOOT=enforcing gate "$OL102"
+rejects "Oracle Linux with SELinux disabled now but enforcing at next boot" "touch /.autorelabel"
+
+SELINUX_NOW=Disabled SELINUX_BOOT=permissive gate "$OL102"
+rejects "Oracle Linux with SELinux disabled now but permissive at next boot" "touch /.autorelabel"
+
 # Only the Oracle Linux gate reads the SELinux policy type.
 SELINUX_NOW=Enforcing SELINUX_BOOT=enforcing SELINUX_TYPE=mls gate 'ID=debian
 VERSION_ID="13"'

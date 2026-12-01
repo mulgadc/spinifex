@@ -6,6 +6,11 @@
 (filecon "/var/lib/spinifex/wait-for-nats\.sh" file (system_u object_r bin_t ((s0) (s0))))
 (filecon "/var/lib/spinifex/nats-js-watchdog\.sh" file (system_u object_r bin_t ((s0) (s0))))
 
+; Guest runtime, NBD and UEFI files get their labels at runtime. <<none>> keeps
+; restorecon and a full relabel from resetting them.
+(filecon "/run/spinifex/.+" any ())
+(filecon "/var/lib/spinifex/uefi/.+" any ())
+
 ; setup.sh creates the host swap file; swapon needs swapfile_t.
 (filecon "/swapfile" file (system_u object_r swapfile_t ((s0) (s0))))
 

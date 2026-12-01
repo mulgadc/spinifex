@@ -10,6 +10,7 @@ export interface MapMember {
   volumes: MapVolume[]
   // Names of the instances a load balancer reaches through its target groups.
   targets: string[]
+  targetIds: string[]
 }
 
 export interface MapSubnet {
@@ -90,15 +91,17 @@ export function buildResourceMap(
 
     const listeners = from("listener-of", resource.AwsId).map((l) => l.resource)
 
-    const targets = listeners
+    const reached = listeners
       .flatMap((l) => to("forwards", l.AwsId))
       .flatMap((tg) => to("targets", tg.AwsId))
-      .map((instance) => displayName(instance))
+
+    const targets = reached.map((instance) => displayName(instance))
 
     return {
       resource,
       volumes,
       targets: [...new Set(targets)].toSorted(),
+      targetIds: [...new Set(reached.map((instance) => instance.AwsId))],
     }
   }
 

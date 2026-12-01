@@ -232,6 +232,7 @@ function MapStep({ assessment }: { assessment: Assessment }) {
             <ResourceMap
               isChecked={(id) => at(id) < checked}
               isShown={(id) => at(id) < drawn}
+              links={links}
               model={model}
               onSelect={(id) => {
                 setPicked((current) => (current === id ? null : id))

@@ -9,6 +9,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
   return await mockRouter(importOriginal)
 })
 
+import { ThemeProvider } from "@/components/theme-provider"
 import {
   CHECK_MS,
   createMockMigrationClient,
@@ -35,7 +36,9 @@ let client: MockMigrationClient
 
 function renderPage(page: ReactElement) {
   return renderWithClient(
-    <MigrationClientContext value={client}>{page}</MigrationClientContext>,
+    <ThemeProvider>
+      <MigrationClientContext value={client}>{page}</MigrationClientContext>
+    </ThemeProvider>,
     createTestQueryClient(),
   )
 }

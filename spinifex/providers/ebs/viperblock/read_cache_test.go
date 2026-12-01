@@ -340,3 +340,16 @@ func TestReadCacheIncompleteProcessScan(t *testing.T) {
 	dir, _ = cfg.reserveReadCache(ctx, "vol-a", 20*rcGiB, false)
 	assert.Empty(t, dir)
 }
+
+// TestReadCacheDetachedCapStaysWhenUsageIsUnreadable keeps a detached cap
+// charged while its cache directory exists but its usage cannot be read.
+func TestReadCacheDetachedCapStaysWhenUsageIsUnreadable(t *testing.T) {
+	ctx := t.Context()
+	cfg := readCacheConfig(t, 100)
+	dir := keptCache(t, cfg.readCacheRoot(), "vol-a", 2<<30, 0)
+	require.NoError(t, os.Remove(filepath.Join(dir, readCacheUsage)))
+	cfg.noteReadCacheDetach("vol-a", 16384)
+	cfg.refreshReadCacheAccounts(ctx)
+	_, mb := cfg.reserveReadCache(ctx, "vol-b", 100*rcGiB, false)
+	assert.Equal(t, int64(4096), mb)
+}

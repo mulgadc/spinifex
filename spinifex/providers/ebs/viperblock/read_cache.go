@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -44,9 +43,10 @@ var (
 // readCacheAccounts is the background view of what the cache root holds and
 // which nbdkit processes run with a cache, so a mount never scans either.
 type readCacheAccounts struct {
-	usageMB map[string]int64 // usage mark of each cache directory
-	liveMB  map[string]int64 // cap of each running nbdkit with a cache
-	taken   time.Time        // when the pass began
+	usageMB      map[string]int64 // usage mark of each cache directory
+	usageMBTotal int64            // sum of usageMB, so a mount need not add it up
+	liveMB       map[string]int64 // cap of each running nbdkit with a cache
+	taken        time.Time        // when the pass began
 }
 
 // detachedCache is the cap of a volume that left MountedVolumes, charged until
@@ -200,16 +200,18 @@ func (cfg *Config) releaseReadCache(volumeName string) {
 
 // readCacheChargedMB charges every volume but exclude the larger of the bytes
 // its cache directory holds and the cap it runs with, so kept files count
-// until they are gone. Caller holds readCacheMu.
+// until they are gone. It starts from the pass's usage total and walks only
+// the volumes that have a cap. Caller holds readCacheMu.
 func (cfg *Config) readCacheChargedMB(exclude string) (usedMB int64, cached int) {
-	charge := maps.Clone(cfg.readCacheAcct.usageMB)
 	capOf := map[string]int64{}
 	for name, mb := range cfg.readCacheAcct.liveMB {
 		capOf[name] = max(capOf[name], mb)
 	}
 	cfg.mu.Lock()
 	for _, mv := range cfg.MountedVolumes {
-		capOf[mv.Name] = max(capOf[mv.Name], mv.ReadCacheMB)
+		if mv.ReadCacheMB > 0 {
+			capOf[mv.Name] = max(capOf[mv.Name], mv.ReadCacheMB)
+		}
 	}
 	cfg.mu.Unlock()
 	for name, mb := range cfg.readCacheReserved {
@@ -218,16 +220,14 @@ func (cfg *Config) readCacheChargedMB(exclude string) (usedMB int64, cached int)
 	for name, d := range cfg.readCacheDetached {
 		capOf[name] = max(capOf[name], d.mb)
 	}
+	usage := cfg.readCacheAcct.usageMB
+	usedMB = cfg.readCacheAcct.usageMBTotal - usage[exclude]
 	for name, mb := range capOf {
-		charge[name] = max(charge[name], mb)
-		if mb > 0 && name != exclude {
-			cached++
+		if name == exclude || mb <= 0 {
+			continue
 		}
-	}
-	for name, mb := range charge {
-		if name != exclude {
-			usedMB += mb
-		}
+		cached++
+		usedMB += max(0, mb-usage[name])
 	}
 	return usedMB, cached
 }
@@ -304,21 +304,28 @@ func (cfg *Config) refreshReadCacheAccounts(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	dirs := map[string]bool{}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
+		dirs[e.Name()] = true
 		b, err := r.ReadFile(filepath.Join(e.Name(), readCacheUsage))
 		if err != nil {
 			continue
 		}
 		n, _ := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		acct.usageMB[e.Name()] = (max(n, 0) + 1<<20 - 1) >> 20
+		mb := (max(n, 0) + 1<<20 - 1) >> 20
+		acct.usageMB[e.Name()] = mb
+		acct.usageMBTotal += mb
 	}
 	cfg.readCacheMu.Lock()
 	cfg.readCacheAcct = acct
+	// A detached cap is released only once this pass, begun after the detach,
+	// has charged the kept files or seen that there are none.
 	for name, d := range cfg.readCacheDetached {
-		if d.at.Before(taken) {
+		_, charged := acct.usageMB[name]
+		if d.at.Before(taken) && (charged || !dirs[name]) {
 			delete(cfg.readCacheDetached, name)
 		}
 	}

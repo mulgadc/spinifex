@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -468,7 +469,7 @@ type harness struct {
 	quota fakeQuota
 	plan  generate.Project
 	// generated counts the calls of the project generator.
-	generated int
+	generated atomic.Int64
 }
 
 func newHarness(t *testing.T) *harness {
@@ -502,7 +503,7 @@ func (h *harness) executor(node string) *Executor {
 			return h.exp.target(strings.TrimPrefix(uri, "mem://")), nil
 		},
 		Generate: func(*Assessment, string, string) (*generate.Project, error) {
-			h.generated++
+			h.generated.Add(1)
 			p := h.plan
 			return &p, nil
 		},

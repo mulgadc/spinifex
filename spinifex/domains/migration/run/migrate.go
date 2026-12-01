@@ -103,19 +103,31 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 		if err != nil {
 			return "", err
 		}
-		id = bound
+		if bound != id {
+			// A repeated request names the migration of the first one and leaves its apply session alone.
+			if _, err := s.Store.GetMigration(ctx, p.AccountID, bound); !errors.Is(err, ErrNotFound) {
+				return bound, err
+			}
+			id = bound
+		}
 	}
 	lc, err := s.mintLocal(p)
 	if err != nil {
 		return "", err
 	}
+	stored := s.holdNew(p.AccountID, id, lc)
 	m := &Migration{MigrationID: id, AccountID: p.AccountID, AssessmentID: assessmentID, ConnectionID: rec.ConnectionID,
 		Status: StatusRunning, Phase: PhaseCopy, StatusMessage: "Waiting for a node to copy the data", CreatedAt: s.now().UnixMilli(),
 		Applied: []AppliedResource{}, CopyState: CopyRequested, Principal: &p, ApplyNode: s.NodeID}
-	if err := s.Store.CreateMigration(ctx, m); err != nil && !errors.Is(err, ErrExists) {
+	if err := s.Store.CreateMigration(ctx, m); err != nil {
+		if stored {
+			s.take(p.AccountID, id)
+		}
+		if errors.Is(err, ErrExists) {
+			return id, nil
+		}
 		return "", err
 	}
-	s.hold(p.AccountID, id, lc)
 	return id, nil
 }
 
@@ -142,6 +154,20 @@ func (s *Service) hold(accountID, id string, lc localCredentials) {
 	s.held[heldKey(accountID, id)] = lc
 }
 
+// holdNew keeps lc unless a session is held already, and says whether it kept lc.
+func (s *Service) holdNew(accountID, id string, lc localCredentials) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.held == nil {
+		s.held = map[string]localCredentials{}
+	}
+	if _, ok := s.held[heldKey(accountID, id)]; ok {
+		return false
+	}
+	s.held[heldKey(accountID, id)] = lc
+	return true
+}
+
 func (s *Service) take(accountID, id string) (localCredentials, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -164,19 +190,8 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 		return err
 	}
 	results, ok := copiedResults(m)
-	if !ok {
+	if !ok || !m.PlanStored || m.CopyState != CopyCopied {
 		return refused("migration %s did not finish its copy; start a new migration", migrationID)
-	}
-	a, err := s.Store.GetAssessment(ctx, p.AccountID, m.AssessmentID)
-	if err != nil {
-		return err
-	}
-	if a.Map == nil || a.Summary == nil {
-		return refused("assessment %s is not complete", m.AssessmentID)
-	}
-	proj, err := s.generate(a, p.AccountID, migrationID)
-	if err != nil {
-		return refused("%s", err.Error())
 	}
 	lc, err := s.mintLocal(p)
 	if err != nil {
@@ -198,8 +213,26 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 	if err != nil {
 		return err
 	}
-	go s.runApply(cur, a, proj, results, lc)
+	go s.prepareApply(cur, results, lc)
 	return nil
+}
+
+// prepareApply loads the assessment and makes the project, off the request, and applies.
+func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc localCredentials) {
+	ctx := s.background()
+	a, err := s.Store.GetAssessment(ctx, m.AccountID, m.AssessmentID)
+	if err == nil && (a.Map == nil || a.Summary == nil) {
+		err = fmt.Errorf("assessment %s is not complete", m.AssessmentID)
+	}
+	var proj *generate.Project
+	if err == nil {
+		proj, err = s.generate(a, m.AccountID, m.MigrationID)
+	}
+	if err != nil {
+		s.failMigration(ctx, m.AccountID, m.MigrationID, err.Error())
+		return
+	}
+	s.runApply(m, a, proj, results, lc)
 }
 
 // applyHere refuses a retry on a gateway that does not hold the OpenTofu

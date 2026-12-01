@@ -359,7 +359,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 	start := time.Now()
 	var pmu sync.Mutex
 	last := time.Time{}
-	st, err := datacopy.BlockCopy{Source: t.src.EBS, Target: guardedBlocks{BlockTarget: conn, t: t}, Workers: copyWorkers, Attempts: 4,
+	st, err := datacopy.BlockCopy{Source: t.src.EBS, Target: &guardedBlocks{BlockTarget: conn, t: t}, Workers: copyWorkers, Attempts: 4,
 		Progress: func(st datacopy.BlockStats) {
 			pmu.Lock()
 			defer pmu.Unlock()
@@ -394,16 +394,22 @@ type guardedBlocks struct {
 	datacopy.BlockTarget
 
 	t *task
+	// mu makes the guard and the command one step, so no write starts after the guard refuses.
+	mu sync.Mutex
 }
 
-func (g guardedBlocks) WriteAt(p []byte, off int64) (int, error) {
+func (g *guardedBlocks) WriteAt(p []byte, off int64) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if err := g.t.guard(); err != nil {
 		return 0, err
 	}
 	return g.BlockTarget.WriteAt(p, off)
 }
 
-func (g guardedBlocks) Flush() error {
+func (g *guardedBlocks) Flush() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if err := g.t.guard(); err != nil {
 		return err
 	}

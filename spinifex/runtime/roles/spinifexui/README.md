@@ -62,7 +62,7 @@ The forwarder trusts the cluster CA at `/etc/spinifex/ca.pem`; set `SPINIFEX_CA`
 ## Preview: Migrate from AWS
 
 The **Migrate from AWS** area is a preview behind the build flag `VITE_FEATURE_AWS_MIGRATION`.
-It runs on mock data in the browser: it does not read or change AWS or Spinifex.
+Connect, Discover and Migrate call the gateway: they read the customer's AWS account and create Spinifex resources.
 When the flag is off, which is the default, the build has no migration route, nav entry or code.
 
 - **Dev server:** run `VITE_FEATURE_AWS_MIGRATION=true pnpm dev` in `frontend/`, or put `VITE_FEATURE_AWS_MIGRATION=true` in `spinifexui/.env.development.local`.

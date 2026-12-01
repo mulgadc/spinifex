@@ -7,12 +7,14 @@ import (
 	"testing"
 	"time"
 
+	awsv1 "github.com/aws/aws-sdk-go/aws"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+	v1sts "github.com/aws/aws-sdk-go/service/sts"
 )
 
 // connectionStore serves one active connection.
@@ -253,4 +255,65 @@ func TestApplyFailureShowsTheError(t *testing.T) {
 	m := waitFor(t, h, "the apply fails", func(m *Migration) bool { return m.Status == StatusFailed })
 	assert.Equal(t, "tofu exploded", m.StatusMessage)
 	assert.NotZero(t, m.FinishedAt)
+}
+
+// keyedSessions returns a session whose key is the user name.
+type keyedSessions struct{}
+
+func (keyedSessions) ContinueSession(_, _, userName, _ string) (*v1sts.Credentials, error) {
+	return &v1sts.Credentials{AccessKeyId: awsv1.String(userName), SecretAccessKey: awsv1.String("s"), SessionToken: awsv1.String("t"),
+		Expiration: awsv1.Time(time.Now().Add(time.Hour))}, nil
+}
+
+func TestRepeatedStartKeepsTheApplySessionOfTheFirstCaller(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, _ := newService(t, h, "gw-1")
+	svc.Local = keyedSessions{}
+
+	first := principal
+	first.UserName = "first"
+	other := principal
+	other.UserName = "other"
+	id, err := svc.StartMigration(t.Context(), first, "asmt-1", "tok")
+	require.NoError(t, err)
+	again, err := svc.StartMigration(t.Context(), other, "asmt-1", "tok")
+	require.NoError(t, err)
+	require.Equal(t, id, again)
+
+	lc, ok := svc.take(testAccount, id)
+	require.True(t, ok)
+	assert.Equal(t, "first", lc.cred.AccessKeyID)
+	m, err := h.store.GetMigration(t.Context(), testAccount, id)
+	require.NoError(t, err)
+	assert.Equal(t, "first", m.Principal.UserName)
+}
+
+func TestRetryRefusesAFailedRecordWhoseCopyNeverFinished(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, tofu := newService(t, h, "gw-1")
+	h.request(func(m *Migration) {
+		m.Status, m.CopyState, m.StatusMessage = StatusFailed, CopyFailed, "read the assessment: gone"
+	})
+
+	require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID), ErrRefused)
+	assert.Equal(t, 0, tofu.count())
+	assert.Equal(t, StatusFailed, h.record().Status)
+}
+
+func TestADR0003S8_RetryGeneratesTheProjectAfterItReturns(t *testing.T) {
+	h := newHarness(t)
+	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, ConnectionID: "conn-1",
+		Status: StatusSucceeded}))
+	svc, tofu := newService(t, h, "gw-1")
+	copiedRecord(h, func(m *Migration) {
+		m.Status, m.Phase, m.ApplyStarted, m.ApplyNode = StatusFailed, PhaseApply, true, "gw-1"
+		m.Volumes = []VolumeCopy{{Status: StatusSucceeded, TargetVolumeID: "vol-1", CopyItem: generate.CopyItem{Address: "aws_ebs_volume.d"}}}
+	})
+
+	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID), "an assessment that cannot generate is found after the request")
+	m := waitFor(t, h, "the retry fails", func(m *Migration) bool { return m.Status == StatusFailed && m.Phase == PhasePlan })
+	assert.Contains(t, m.StatusMessage, "not complete")
+	assert.Equal(t, 0, tofu.count())
 }

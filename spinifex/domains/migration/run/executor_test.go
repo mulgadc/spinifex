@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/datacopy"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
 
@@ -48,7 +49,7 @@ func TestExecutorCopiesAWholeMigration(t *testing.T) {
 	assert.NotEmpty(t, m.Volumes[0].ImageID)
 	assert.Equal(t, 1, h.loc.registeredCount())
 	require.NotNil(t, m.CopyResults)
-	assert.Equal(t, 1, h.generated)
+	assert.Equal(t, int64(1), h.generated.Load())
 }
 
 func TestExecutorOnlyOneOfTwoClaims(t *testing.T) {
@@ -63,7 +64,7 @@ func TestExecutorOnlyOneOfTwoClaims(t *testing.T) {
 	require.Equal(t, CopyCopied, m.CopyState)
 	assert.Equal(t, int64(1), m.ClaimEpoch)
 	assert.Equal(t, 2, h.vols.createdCount(), "one holder makes each volume once")
-	assert.Equal(t, 1, h.generated)
+	assert.Len(t, m.Volumes, 2)
 }
 
 func TestTakeoverOfClaimedRecordWithNoPlanGeneratesIt(t *testing.T) {
@@ -79,7 +80,7 @@ func TestTakeoverOfClaimedRecordWithNoPlanGeneratesIt(t *testing.T) {
 	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
 	assert.True(t, m.PlanStored)
 	assert.Equal(t, int64(2), m.ClaimEpoch)
-	assert.Equal(t, 1, h.generated)
+	assert.Equal(t, int64(1), h.generated.Load())
 }
 
 func TestTakeoverOfCopyingRecordKeepsStoredPlan(t *testing.T) {
@@ -93,7 +94,7 @@ func TestTakeoverOfCopyingRecordKeepsStoredPlan(t *testing.T) {
 
 	m := h.record()
 	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
-	assert.Equal(t, 0, h.generated, "a stored plan is not generated again")
+	assert.Equal(t, int64(0), h.generated.Load(), "a stored plan is not generated again")
 	assert.Equal(t, int64(2), m.ClaimEpoch)
 	assert.Len(t, m.Volumes, 1)
 }
@@ -367,5 +368,131 @@ func TestRunClaimsARecordThatArrivesWhileItWatches(t *testing.T) {
 	case <-stopped:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not stop with its context")
+	}
+}
+
+func TestFirstClaimWaitsForAnExecutorOfTheVolumeZone(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	foreign := h.executor("node-x")
+	foreign.Zone = "az9"
+	foreign.Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyRequested, m.CopyState, "a node of another zone leaves the request alone")
+	assert.Equal(t, int64(0), m.ClaimEpoch)
+	assert.Equal(t, StatusRunning, m.Status)
+
+	h.executor("node-a").Scan(t.Context())
+	assert.Equal(t, CopyCopied, h.record().CopyState)
+}
+
+func TestStaleFlushNeverErasesTheStoredPlan(t *testing.T) {
+	h := newHarness(t)
+	h.request(func(m *Migration) {
+		m.CopyState, m.ClaimNode, m.ClaimEpoch = CopyClaimed, "node-a", 1
+		m.LeaseExpiresAt = h.clock.Now().Add(time.Hour).UnixMilli()
+	})
+	tk := &task{e: h.executor("node-a"), base: t.Context(), accountID: testAccount, id: testMigID, node: "node-a", epoch: 1,
+		m: h.record().clone()}
+	tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
+	tk.lastOK.Store(ms(h.clock.Now()))
+	plan := &copyPlan{Planned: 2, Volumes: []VolumeCopy{h.volumeCopy("aws_ebs_volume.data", "vol-src2", false)}}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				_ = tk.flush()
+			}
+		})
+	}
+	require.NoError(t, tk.transition(func(cur *Migration) error { return cur.startCopying(plan) }))
+	wg.Wait()
+
+	m := h.record()
+	require.True(t, m.PlanStored)
+	assert.Len(t, m.Volumes, 1, "a flush that began before the plan landed does not overwrite it")
+}
+
+// slowBlocks holds the first write until it is released and counts the writes that reach it.
+type slowBlocks struct {
+	datacopy.BlockTarget
+	mu      sync.Mutex
+	writes  int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *slowBlocks) WriteAt(p []byte, _ int64) (int, error) {
+	s.mu.Lock()
+	s.writes++
+	first := s.writes == 1
+	s.mu.Unlock()
+	if first {
+		close(s.entered)
+		<-s.release
+	}
+	return len(p), nil
+}
+
+func TestQueuedBlockWriteIsRefusedAfterTheGuardStops(t *testing.T) {
+	h := newHarness(t)
+	tk := &task{e: h.executor("node-a"), node: "node-a", epoch: 1}
+	tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
+	tk.lastOK.Store(ms(h.clock.Now()))
+	under := &slowBlocks{entered: make(chan struct{}), release: make(chan struct{})}
+	g := &guardedBlocks{BlockTarget: under, t: tk}
+
+	firstDone := make(chan error, 1)
+	go func() { _, err := g.WriteAt([]byte{1}, 0); firstDone <- err }()
+	<-under.entered
+	queuedDone := make(chan error, 1)
+	go func() { _, err := g.WriteAt([]byte{2}, 1); queuedDone <- err }()
+
+	tk.latest.Store(&Migration{CopyState: CopyCopying, ClaimNode: "node-a", ClaimEpoch: 1, DeleteRequested: true})
+	close(under.release)
+
+	require.NoError(t, <-firstDone, "the write that began before the stop finishes")
+	require.ErrorIs(t, <-queuedDone, errDeleteStop)
+	under.mu.Lock()
+	defer under.mu.Unlock()
+	assert.Equal(t, 1, under.writes, "no queued write reaches the target after the stop")
+}
+
+func TestDeleteStopWithAnUnconfirmedExportIsNotDrained(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	h.exp.failNode["node-a"] = errors.New("node unreachable")
+	gate := &blockGate{pass: 1, blocked: make(chan struct{}, 1)}
+	h.aws.gate = gate
+	ex := h.executor("node-a")
+
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Scan(context.Background()) }()
+	select {
+	case <-gate.blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not reach the block gate")
+	}
+	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.DeleteRequested = true
+		return nil
+	})
+	require.NoError(t, err)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not stop after the delete request")
+	}
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Contains(t, m.StatusMessage, "not confirmed closed")
+	assert.Equal(t, "node-a", m.ClaimNode, "the claim stays while an export may be open")
+	for _, v := range m.Volumes {
+		if v.TargetVolumeID != "" {
+			assert.Equal(t, "creating", h.vols.state(v.TargetVolumeID))
+		}
 	}
 }

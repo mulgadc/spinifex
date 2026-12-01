@@ -203,6 +203,19 @@ func (e *Executor) Scan(ctx context.Context) {
 // process claims one migration and copies it.
 func (e *Executor) process(ctx context.Context, accountID, id string) {
 	start := e.now()
+	var pre *preparedPlan
+	if e.Zone != "" {
+		// A node that does not serve every volume zone leaves the first claim to one that does.
+		if cur, err := e.Store.GetMigration(ctx, accountID, id); err == nil && !cur.PlanStored && cur.canClaim(start, e.Zone) == nil {
+			proj, plan, err := e.generatePlan(ctx, accountID, id, cur.AssessmentID)
+			if errors.Is(err, errWrongZone) {
+				return
+			}
+			if err == nil {
+				pre = &preparedPlan{assessmentID: cur.AssessmentID, proj: proj, plan: plan}
+			}
+		}
+	}
 	claimed, err := e.Store.UpdateMigration(ctx, accountID, id, func(m *Migration) error {
 		if err := m.canClaim(start, e.Zone); err != nil {
 			return err
@@ -217,7 +230,7 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 		return
 	}
 	slog.InfoContext(ctx, "migration copy: claimed", "migrationId", id, "node", e.NodeID, "epoch", claimed.ClaimEpoch)
-	t := &task{e: e, base: ctx, accountID: accountID, id: id, node: e.NodeID, epoch: claimed.ClaimEpoch, m: claimed.clone()}
+	t := &task{e: e, base: ctx, accountID: accountID, id: id, node: e.NodeID, epoch: claimed.ClaimEpoch, m: claimed.clone(), pre: pre}
 	t.lastOK.Store(ms(start))
 	t.ctx, t.cancel = context.WithCancelCause(ctx)
 	defer t.cancel(nil)
@@ -258,6 +271,10 @@ type task struct {
 
 	mu sync.Mutex
 	m  *Migration
+	// wmu allows one record write at a time, so an older snapshot never lands after a newer one.
+	wmu sync.Mutex
+	// pre is the plan that the claim check made.
+	pre *preparedPlan
 
 	// lastOK is the start time of the newest record write that held the claim.
 	lastOK atomic.Int64
@@ -379,7 +396,9 @@ func ownedFields(cur, snap *Migration) {
 // write changes the record under the claim. fn runs on the newest record, after
 // the holder fields are applied. A lost claim or a delete request stops the
 // write and the task. stopping lets the final write of a delete stop go on.
-func (t *task) write(stopping bool, fn func(cur, snap *Migration) error) (*Migration, error) {
+func (t *task) write(stopping, adopt bool, fn func(cur, snap *Migration) error) (*Migration, error) {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	started := t.e.now()
 	snap := t.snapshot()
 	got, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
@@ -405,26 +424,25 @@ func (t *task) write(stopping bool, fn func(cur, snap *Migration) error) (*Migra
 		return nil, err
 	}
 	t.lastOK.Store(ms(started))
+	if adopt {
+		t.mu.Lock()
+		t.m = got.clone()
+		t.mu.Unlock()
+	}
 	return got, nil
 }
 
 // flush writes the local progress and renews the lease.
 func (t *task) flush() error {
-	_, err := t.write(false, nil)
+	_, err := t.write(false, false, nil)
 	return err
 }
 
 // transition writes a state change and takes the result as the local record.
 // Nothing else changes the local record while it runs.
 func (t *task) transition(fn func(cur *Migration) error) error {
-	got, err := t.write(false, func(cur, _ *Migration) error { return fn(cur) })
-	if err != nil {
-		return err
-	}
-	t.mu.Lock()
-	t.m = got.clone()
-	t.mu.Unlock()
-	return nil
+	_, err := t.write(false, true, func(cur, _ *Migration) error { return fn(cur) })
+	return err
 }
 
 func (e *Executor) generateProject(a *Assessment, accountID, id string) (*generate.Project, error) {
@@ -469,22 +487,49 @@ func (t *task) run() error {
 	return t.copyAll()
 }
 
+// preparedPlan is a project and copy plan made before the claim.
+type preparedPlan struct {
+	assessmentID string
+	proj         *generate.Project
+	plan         *copyPlan
+}
+
+// errWrongZone says that this node does not serve the zone of a volume.
+var errWrongZone = errors.New("the node does not serve the zone of a volume")
+
 // buildPlan generates the project and the copy plan of an assessment and
 // stores the project.
 func (t *task) buildPlan(m *Migration) (*copyPlan, error) {
-	a, err := t.e.Store.GetAssessment(t.ctx, t.accountID, m.AssessmentID)
-	if err != nil {
-		return nil, fmt.Errorf("read the assessment: %w", err)
-	}
-	if a.Map == nil || a.Summary == nil {
-		return nil, fmt.Errorf("assessment %s is not complete", m.AssessmentID)
-	}
-	proj, err := t.e.generateProject(a, t.accountID, t.id)
-	if err != nil {
-		return nil, fmt.Errorf("generate the project: %w", err)
+	var (
+		proj *generate.Project
+		plan *copyPlan
+	)
+	if t.pre != nil && t.pre.assessmentID == m.AssessmentID {
+		proj, plan = t.pre.proj, t.pre.plan
+	} else {
+		var err error
+		if proj, plan, err = t.e.generatePlan(t.ctx, t.accountID, t.id, m.AssessmentID); err != nil {
+			return nil, err
+		}
 	}
 	if err := t.e.Store.PutProject(t.ctx, t.accountID, t.id, proj.Files); err != nil {
 		return nil, err
+	}
+	return plan, nil
+}
+
+// generatePlan makes the project and the copy plan of a migration. It writes nothing.
+func (e *Executor) generatePlan(ctx context.Context, accountID, id, assessmentID string) (*generate.Project, *copyPlan, error) {
+	a, err := e.Store.GetAssessment(ctx, accountID, assessmentID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the assessment: %w", err)
+	}
+	if a.Map == nil || a.Summary == nil {
+		return nil, nil, fmt.Errorf("assessment %s is not complete", assessmentID)
+	}
+	proj, err := e.generateProject(a, accountID, id)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate the project: %w", err)
 	}
 	byID := a.Map.ByID()
 	plan := &copyPlan{Planned: len(proj.Resources), Differences: proj.Differences}
@@ -497,12 +542,12 @@ func (t *task) buildPlan(m *Migration) (*copyPlan, error) {
 		if r := byID[it.SourceVolumeID]; r != nil && r.Name != "" {
 			name = r.Name
 		}
-		if t.e.Zone != "" && it.AZ != t.e.Zone {
-			return nil, fmt.Errorf("volume %s is in zone %q, and this node serves zone %q", it.SourceVolumeID, it.AZ, t.e.Zone)
+		if e.Zone != "" && it.AZ != e.Zone {
+			return nil, nil, fmt.Errorf("%w: volume %s is in zone %q, and this node serves zone %q", errWrongZone, it.SourceVolumeID, it.AZ, e.Zone)
 		}
 		plan.Volumes = append(plan.Volumes, VolumeCopy{CopyItem: it, Name: name, Status: "pending", Step: StepPending})
 	}
-	return plan, nil
+	return proj, plan, nil
 }
 
 // finishCopied writes copied with the results.
@@ -534,11 +579,20 @@ func (t *task) finishFailed(cause error) {
 // finishStopped writes failed after a delete request. It deletes nothing: a
 // target volume stays creating and a target bucket keeps its objects.
 func (t *task) finishStopped() {
-	_, err := t.write(true, func(cur, _ *Migration) error {
-		if err := cur.finishFailed("Stopped: delete requested", t.e.now()); err != nil {
+	_, err := t.write(true, false, func(cur, _ *Migration) error {
+		msg, open := "Stopped: delete requested", false
+		for _, v := range cur.Volumes {
+			if v.Step == StepRetained {
+				msg += "; the export of volume " + v.SourceVolumeID + " is not confirmed closed"
+				open = true
+			}
+		}
+		if err := cur.finishFailed(msg, t.e.now()); err != nil {
 			return err
 		}
-		cur.ClaimNode = ""
+		if !open {
+			cur.ClaimNode = ""
+		}
 		return nil
 	})
 	if err != nil && !errors.Is(err, errLostClaim) {

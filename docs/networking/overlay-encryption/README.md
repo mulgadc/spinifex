@@ -64,8 +64,6 @@ The MTU row above is not a separate knob. It follows `ipsec_enabled` on its own,
 
 The queue-pair row was measured when multiqueue also followed `ipsec_enabled`. It no longer does: every guest NIC now has one queue pair per vCPU, up to 8, whether IPsec is on or off, as ENA sizes its queues by instance. Load balancer and worker VMs stay at one.
 
-Full analysis, including what does *not* fix it and the measurements behind each row: [Performance Tuning → IPsec on the overlay](/docs/performance-tuning#2-ipsec-on-the-overlay).
-
 ## Disabling it
 
 Four steps, and all four are required. The daemon owns step 2 but not step 3.
@@ -126,7 +124,7 @@ The guest MTU moves with the setting, but a running guest holds its DHCP lease f
 ## Containers and nested overlays inside a guest
 
 A Docker bridge, Kubernetes pod network or other overlay inside a guest defaults to an MTU of 1500, which is larger than the guest's 1408 or 1442.
-Downloads from the internet still work for TCP on the veth and routed uplinks, because vpcd clamps the TCP MSS on the host hop (see [Performance Tuning → MTU](/docs/performance-tuning#4-mtu)).
+Downloads from the internet still work for TCP on the veth and routed uplinks, because vpcd clamps the TCP MSS on the host hop.
 That was measured on a single node (env12) with a Docker container; it was not measured on a physical uplink or on a multi-node cluster.
 
 On a physical uplink there is no host hop to clamp, and UDP is never clamped, so set the inner MTU to the guest MTU.

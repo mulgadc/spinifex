@@ -99,7 +99,7 @@ Migrations modify config files on disk but do not restart running services, and 
 sudo systemctl restart spinifex.target
 ```
 
-A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/admin/host-lifecycle/README.md) for the full contract.
+A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/unpublished/admin/host-lifecycle/README.md) for the full contract.
 
 ## Checking for Unit Drift
 
@@ -151,7 +151,7 @@ Migrations edit config files on disk but the running daemons continue to use the
 sudo systemctl restart spinifex.target
 ```
 
-A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/admin/host-lifecycle/README.md) for the full contract.
+A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/unpublished/admin/host-lifecycle/README.md) for the full contract.
 
 ### A Node Answers Some Requests as if It Were Still on the Old Build
 

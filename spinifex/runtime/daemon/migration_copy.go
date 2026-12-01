@@ -1,0 +1,247 @@
+package daemon
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	toml "github.com/pelletier/go-toml/v2"
+	"github.com/mulgadc/bluebottle/pkg/masterkey"
+	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
+	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+const (
+	// migrationCopyAWSTimeout bounds one outbound call to AWS.
+	migrationCopyAWSTimeout = 15 * time.Second
+	// migrationCopyCallTimeout bounds one call of a copy, which can move a block or an object.
+	migrationCopyCallTimeout = 5 * time.Minute
+	// migrationCopyStartAttempts is how often the start-up waits for the cluster services.
+	migrationCopyStartAttempts = 6
+	migrationCopyStartBackoff  = 10 * time.Second
+	migrationExportTimeout     = 30 * time.Second
+)
+
+// startMigrationCopy runs the migration copy executor in the background. A
+// node that cannot build it still runs: it logs why and copies nothing.
+func (d *Daemon) startMigrationCopy() {
+	go func() {
+		var ex *run.Executor
+		var err error
+		for attempt := range migrationCopyStartAttempts {
+			if ex, err = d.buildMigrationExecutor(d.ctx); err == nil {
+				break
+			}
+			if errors.Is(err, errMigrationCopyUnavailable) || attempt == migrationCopyStartAttempts-1 {
+				break
+			}
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-time.After(migrationCopyStartBackoff):
+			}
+		}
+		if err != nil {
+			slog.WarnContext(d.ctx, "migration copy executor not started", "err", err)
+			return
+		}
+		ex.Run(d.ctx)
+	}()
+}
+
+// errMigrationCopyUnavailable marks a missing input that a retry does not supply.
+var errMigrationCopyUnavailable = errors.New("migration copy is unavailable on this node")
+
+// migrationExports publishes target volumes on this node through the EBS provider.
+type migrationExports struct {
+	provider ebsprovider.EBSProvider
+	nodeID   string
+}
+
+var _ run.Exports = (*migrationExports)(nil)
+
+func (e *migrationExports) Publish(ctx context.Context, accountID, volumeID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, migrationExportTimeout)
+	defer cancel()
+	pub, err := e.provider.PublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.PublishVolumeRequest{
+		Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: e.nodeID})
+	if err != nil {
+		return "", err
+	}
+	if pub == nil || pub.Export.Kind != ebsprovider.ExportKindNBD || pub.Export.NBD == nil {
+		return "", fmt.Errorf("volume %s is not served over NBD", volumeID)
+	}
+	return pub.Export.NBD.NBDURI, nil
+}
+
+func (e *migrationExports) Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error {
+	ctx, cancel := context.WithTimeout(ctx, migrationExportTimeout)
+	defer cancel()
+	_, err := e.provider.UnpublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.UnpublishVolumeRequest{
+		Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, NodeID: nodeID})
+	return err
+}
+
+// migrationQuota applies the CreateVolume quota of the EC2 action.
+type migrationQuota struct {
+	svc *admissionquota.Service
+	d   *Daemon
+}
+
+var _ run.VolumeQuota = migrationQuota{}
+
+func (q migrationQuota) EnforceVolumeCreate(ctx context.Context, accountID string, requestedGiB int) error {
+	return q.svc.EnforceVolumeCreate(ctx, q.d.natsConn, accountID, requestedGiB)
+}
+
+// migrationVolumes narrows the volume service to what the copy calls.
+type migrationVolumes struct{ run.VolumeService }
+
+// buildMigrationExecutor builds the executor from the node's services. It
+// loads the migration CA with the cluster master key and never creates it.
+func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, error) {
+	if d.natsConn == nil || d.volumeService == nil || d.ebsProvider == nil || d.config == nil {
+		return nil, fmt.Errorf("%w: cluster services are not ready", errMigrationCopyUnavailable)
+	}
+	masterKey, err := masterkey.ReadShared(filepath.Join(filepath.Dir(d.configPath), "master.key"))
+	if err != nil || len(masterKey) == 0 {
+		return nil, fmt.Errorf("%w: master key: %v", errMigrationCopyUnavailable, err)
+	}
+	gatewayURL := migrationEndpoint(d.config.AWSGW.Host, d.config.AdvertiseIP)
+	s3URL := migrationEndpoint(d.config.Predastore.Host, d.config.AdvertiseIP)
+	if gatewayURL == "" || s3URL == "" {
+		return nil, fmt.Errorf("%w: gateway or S3 endpoint unknown", errMigrationCopyUnavailable)
+	}
+	caPEM, err := os.ReadFile(d.config.NATS.CACert)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read cluster CA: %v", errMigrationCopyUnavailable, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("%w: cluster CA %s holds no certificate", errMigrationCopyUnavailable, d.config.NATS.CACert)
+	}
+	js, err := jetstream.New(d.natsConn)
+	if err != nil {
+		return nil, fmt.Errorf("jetstream: %w", err)
+	}
+	kv, err := connect.OpenBucket(ctx, js)
+	if err != nil {
+		return nil, fmt.Errorf("open migration bucket: %w", err)
+	}
+	ca, err := connect.LoadCA(ctx, kv, masterKey)
+	if err != nil {
+		return nil, fmt.Errorf("load migration CA: %w", err)
+	}
+	iss, err := issuer.New(ca.Cert, ca.Key(), ca.ClusterID, nil)
+	if err != nil {
+		return nil, fmt.Errorf("migration issuer: %w", err)
+	}
+	awsHTTP := &http.Client{Timeout: migrationCopyAWSTimeout}
+	conns := &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss,
+		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}}
+
+	iamSvc, err := iamdomain.NewIAMServiceWithRetry(ctx, d.natsConn, masterKey)
+	if err != nil {
+		return nil, fmt.Errorf("IAM service: %w", err)
+	}
+	sts, err := stsdomain.NewSTSServiceImpl(ctx, d.natsConn, iamSvc, masterKey, ekscluster.NewOIDCJWKSReader(js))
+	if err != nil {
+		return nil, fmt.Errorf("STS service: %w", err)
+	}
+	quota, err := d.migrationQuotaService(ctx, js)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg := run.Config{
+		Region: d.config.Region,
+		Endpoints: generate.Endpoints{EC2: gatewayURL, ELBv2: gatewayURL, IAM: gatewayURL,
+			STS: gatewayURL, S3: s3URL},
+		GuestS3Endpoint: s3URL,
+		CAPath:          d.config.NATS.CACert,
+		CAPEM:           caPEM,
+		HTTP: &http.Client{Timeout: migrationCopyCallTimeout, Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, MaxIdleConnsPerHost: 32}},
+		AWSHTTP: &http.Client{Timeout: migrationCopyCallTimeout, Transport: &http.Transport{MaxIdleConnsPerHost: 32}},
+	}
+	return &run.Executor{
+		Store:       &run.Store{KV: kv},
+		Connections: conns,
+		Local:       sts,
+		Clients:     run.Clients{Config: cfg, Sessions: issuer.NewCache(iss, conns.Sessions, conns, nil)},
+		Volumes:     migrationVolumes{d.volumeService},
+		Exports:     &migrationExports{provider: d.ebsProvider, nodeID: d.node},
+		Quota:       migrationQuota{svc: quota, d: d},
+		Dial:        run.DialNBD,
+		Generate: func(a *run.Assessment, accountID, id string) (*generate.Project, error) {
+			return run.GenerateProject(cfg, a, accountID, id)
+		},
+		NodeID: d.node,
+		Region: d.config.Region,
+		Zone:   d.config.AZ,
+	}, nil
+}
+
+// migrationQuotaService builds the quota check with the limits of awsgw.toml.
+// A missing file or an unset [quota] section gives the disabled check.
+func (d *Daemon) migrationQuotaService(ctx context.Context, js jetstream.JetStream) (*admissionquota.Service, error) {
+	var cfg struct {
+		Quota admissionquota.Limits `toml:"quota"`
+	}
+	path := filepath.Join(d.config.BaseDir, "config", "awsgw", "awsgw.toml")
+	if data, err := os.ReadFile(path); err == nil {
+		if err := toml.Unmarshal(data, &cfg); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+	}
+	var usage, overrides jetstream.KeyValue
+	if cfg.Quota.Enabled {
+		var err error
+		if usage, err = kvstore.GetOrCreateBucket(ctx, js, admissionquota.KVBucketAccountUsage, 1); err != nil {
+			return nil, fmt.Errorf("open account usage bucket: %w", err)
+		}
+		if overrides, err = kvstore.GetOrCreateBucket(ctx, js, admissionquota.KVBucketAccountQuota, 1); err != nil {
+			return nil, fmt.Errorf("open account quota bucket: %w", err)
+		}
+	}
+	svc := admissionquota.New(cfg.Quota, usage)
+	svc.SetOverrides(overrides)
+	return svc, nil
+}
+
+// migrationEndpoint is the https URL of a service host. A wildcard or loopback
+// bind takes the advertised address.
+func migrationEndpoint(hostPort, advertiseIP string) string {
+	host, port, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); host == "" || host == "localhost" || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified())) {
+		host = advertiseIP
+	}
+	if host == "" {
+		return ""
+	}
+	return "https://" + net.JoinHostPort(host, port)
+}
+
+var (
+	_ run.VolumeService = migrationVolumes{}
+)

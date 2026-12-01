@@ -1,11 +1,15 @@
 package datacopy
 
 import (
-	"bytes"
 	"context"
+	"crypto/md5" //nolint:gosec // S3 ETags are MD5
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -23,19 +27,25 @@ type ObjectSource interface {
 }
 
 // ObjectTarget is the part of the S3 client that writes the Spinifex bucket.
+// It has no multipart call: every object is one create-only PutObject.
 type ObjectTarget interface {
 	PutObject(ctx context.Context, in *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 	PutObjectTagging(ctx context.Context, in *s3.PutObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.PutObjectTaggingOutput, error)
-	CreateMultipartUpload(ctx context.Context, in *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error)
-	UploadPart(ctx context.Context, in *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error)
-	CompleteMultipartUpload(ctx context.Context, in *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error)
-	AbortMultipartUpload(ctx context.Context, in *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
 }
 
 var (
 	_ ObjectSource = (*s3.Client)(nil)
 	_ ObjectTarget = (*s3.Client)(nil)
 )
+
+// MaxSingleObject is the largest object one PutObject can carry.
+const MaxSingleObject = 5 << 30
+
+// maxNotes bounds the per-object differences a pass keeps.
+const maxNotes = 20
+
+// ErrConditionalUnsupported means the target cannot make a write create-only.
+var ErrConditionalUnsupported = errors.New("the target cannot evaluate If-None-Match, so a write cannot be create-only")
 
 // ObjectStats counts the progress of one bucket copy.
 type ObjectStats struct {
@@ -46,18 +56,26 @@ type ObjectStats struct {
 	ETagMatched   int64 `json:"etagMatched"`
 	TagsCopied    int64 `json:"tagsCopied"`
 	TagsNotCopied int64 `json:"tagsNotCopied"`
-	Multipart     int64 `json:"multipart"`
+	// Multipart counts objects that AWS uploaded in parts. Their ETag differs
+	// in Spinifex.
+	Multipart int64 `json:"multipart"`
+	// Conflicts counts keys that another writer made first; they stay as they are.
+	Conflicts int64 `json:"conflicts"`
+	// TooLarge counts objects above MaxSingleObject, which this pass does not copy.
+	TooLarge int64 `json:"tooLarge"`
+	// Notes names the first objects that differ, up to a bound.
+	Notes []string `json:"notes,omitempty"`
 }
 
-// ObjectCopy copies every current object of one bucket in one pass. Objects
-// above PartSize are sent as multipart uploads with the same part size the
-// AWS CLI uses, so the ETag of a CLI upload matches.
+// ObjectCopy copies every current object of one bucket in one pass. Each
+// object is one PutObject with If-None-Match, so no write replaces an object.
 type ObjectCopy struct {
-	Source   ObjectSource
-	Target   ObjectTarget
-	Workers  int
-	PartSize int64
-	Progress func(ObjectStats)
+	Source  ObjectSource
+	Target  ObjectTarget
+	Workers int
+	// MaxObject overrides MaxSingleObject.
+	MaxObject int64
+	Progress  func(ObjectStats)
 }
 
 type srcObject struct {
@@ -70,9 +88,9 @@ type srcObject struct {
 func (c ObjectCopy) Run(ctx context.Context, srcBucket, dstBucket string) (ObjectStats, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	part := c.PartSize
-	if part <= 0 {
-		part = 8 << 20
+	limit := c.MaxObject
+	if limit <= 0 {
+		limit = MaxSingleObject
 	}
 	var st ObjectStats
 	var objs []srcObject
@@ -94,15 +112,28 @@ func (c ObjectCopy) Run(ctx context.Context, srcBucket, dstBucket string) (Objec
 	st.Objects = int64(len(objs))
 
 	var (
-		done, bytesDone, etagOK, tagsOK, tagsNo, multi atomic.Int64
-		errOnce                                        sync.Once
-		firstErr                                       error
-		wg                                             sync.WaitGroup
+		done, bytesDone, etagOK, tagsOK, tagsNo, multi, conflicts, tooLarge atomic.Int64
+		notesMu                                                          sync.Mutex
+		notes                                                            []string
+		errOnce                                                          sync.Once
+		firstErr                                                         error
+		wg                                                               sync.WaitGroup
 	)
+	note := func(msg string) {
+		notesMu.Lock()
+		defer notesMu.Unlock()
+		if len(notes) < maxNotes {
+			notes = append(notes, msg)
+		}
+	}
 	snapshot := func() ObjectStats {
 		s := st
 		s.Done, s.BytesDone, s.ETagMatched = done.Load(), bytesDone.Load(), etagOK.Load()
 		s.TagsCopied, s.TagsNotCopied, s.Multipart = tagsOK.Load(), tagsNo.Load(), multi.Load()
+		s.Conflicts, s.TooLarge = conflicts.Load(), tooLarge.Load()
+		notesMu.Lock()
+		s.Notes = append([]string(nil), notes...)
+		notesMu.Unlock()
 		return s
 	}
 	jobs := make(chan srcObject)
@@ -111,21 +142,31 @@ func (c ObjectCopy) Run(ctx context.Context, srcBucket, dstBucket string) (Objec
 		go func() {
 			defer wg.Done()
 			for o := range jobs {
-				res, err := c.copyOne(ctx, srcBucket, dstBucket, o, part)
+				res, err := c.copyOne(ctx, srcBucket, dstBucket, o, limit)
 				if err != nil {
 					errOnce.Do(func() { firstErr = fmt.Errorf("object %s: %w", o.key, err); cancel() })
 					return
 				}
 				if res.multipart {
 					multi.Add(1)
+					note(fmt.Sprintf("%s: AWS uploaded it in parts, so its ETag differs in Spinifex; the content is the same", o.key))
 				}
-				if res.etagMatch {
-					etagOK.Add(1)
+				switch {
+				case res.conflict:
+					conflicts.Add(1)
+					note(o.key + ": another writer made the key first; the object is not replaced")
+				case res.tooLarge:
+					tooLarge.Add(1)
+					note(o.key + ": larger than 5 GiB; copy it with the customer-run copy")
+				default:
+					if res.etagMatch {
+						etagOK.Add(1)
+					}
+					tagsOK.Add(res.tagsCopied)
+					tagsNo.Add(res.tagsSkipped)
+					done.Add(1)
+					bytesDone.Add(o.size)
 				}
-				tagsOK.Add(res.tagsCopied)
-				tagsNo.Add(res.tagsSkipped)
-				done.Add(1)
-				bytesDone.Add(o.size)
 				if c.Progress != nil {
 					c.Progress(snapshot())
 				}
@@ -151,61 +192,62 @@ feed:
 type copied struct {
 	multipart   bool
 	etagMatch   bool
+	conflict    bool
+	tooLarge    bool
 	tagsCopied  int64
 	tagsSkipped int64
 }
 
-func (c ObjectCopy) copyOne(ctx context.Context, sb, db string, o srcObject, part int64) (copied, error) {
+// md5Reader counts and hashes the bytes that pass through it.
+type md5Reader struct {
+	r io.Reader
+	h hash.Hash
+	n int64
+}
+
+func (m *md5Reader) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	m.h.Write(p[:n])
+	m.n += int64(n)
+	return n, err
+}
+
+func (c ObjectCopy) copyOne(ctx context.Context, sb, db string, o srcObject, limit int64) (copied, error) {
 	var res copied
+	res.multipart = strings.Contains(o.etag, "-")
+	if o.size > limit {
+		res.tooLarge = true
+		return res, nil
+	}
 	g, err := c.Source.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(sb), Key: aws.String(o.key)})
 	if err != nil {
 		return res, fmt.Errorf("get: %w", err)
 	}
-	data, err := io.ReadAll(g.Body)
-	_ = g.Body.Close()
+	defer func() { _ = g.Body.Close() }()
+	body := &md5Reader{r: g.Body, h: md5.New()} //nolint:gosec // S3 ETags are MD5
+	length := o.size
+	if g.ContentLength != nil {
+		length = *g.ContentLength
+	}
+	p, err := c.Target.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(db), Key: aws.String(o.key), Body: body,
+		ContentLength: aws.Int64(length), IfNoneMatch: aws.String("*"), ContentType: g.ContentType, CacheControl: g.CacheControl,
+		ContentEncoding: g.ContentEncoding, ContentDisposition: g.ContentDisposition, Metadata: g.Metadata})
 	if err != nil {
-		return res, fmt.Errorf("read: %w", err)
+		switch {
+		case isPreconditionFailed(err):
+			res.conflict = true
+			return res, nil
+		case isNotImplemented(err):
+			return res, ErrConditionalUnsupported
+		}
+		return res, fmt.Errorf("put: %w", err)
 	}
-	if int64(len(data)) != o.size {
-		return res, fmt.Errorf("read %d bytes, listed %d", len(data), o.size)
+	if body.n != o.size {
+		return res, fmt.Errorf("read %d bytes, listed %d", body.n, o.size)
 	}
-	var etag string
-	if int64(len(data)) <= part {
-		p, err := c.Target.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(db), Key: aws.String(o.key), Body: bytes.NewReader(data),
-			ContentLength: aws.Int64(int64(len(data))), ContentType: g.ContentType, CacheControl: g.CacheControl,
-			ContentEncoding: g.ContentEncoding, ContentDisposition: g.ContentDisposition, Metadata: g.Metadata})
-		if err != nil {
-			return res, fmt.Errorf("put: %w", err)
-		}
-		etag = aws.ToString(p.ETag)
-	} else {
-		res.multipart = true
-		cu, err := c.Target.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(db), Key: aws.String(o.key),
-			ContentType: g.ContentType, CacheControl: g.CacheControl, Metadata: g.Metadata})
-		if err != nil {
-			return res, fmt.Errorf("create multipart: %w", err)
-		}
-		abort := func() {
-			_, _ = c.Target.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{Bucket: aws.String(db), Key: aws.String(o.key), UploadId: cu.UploadId})
-		}
-		var parts []s3types.CompletedPart
-		for i, off := int32(1), int64(0); off < int64(len(data)); i, off = i+1, off+part {
-			end := min(off+part, int64(len(data)))
-			up, err := c.Target.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(db), Key: aws.String(o.key), UploadId: cu.UploadId,
-				PartNumber: aws.Int32(i), Body: bytes.NewReader(data[off:end]), ContentLength: aws.Int64(end - off)})
-			if err != nil {
-				abort()
-				return res, fmt.Errorf("upload part %d: %w", i, err)
-			}
-			parts = append(parts, s3types.CompletedPart{ETag: up.ETag, PartNumber: aws.Int32(i)})
-		}
-		cm, err := c.Target.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(db), Key: aws.String(o.key),
-			UploadId: cu.UploadId, MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts}})
-		if err != nil {
-			abort()
-			return res, fmt.Errorf("complete multipart: %w", err)
-		}
-		etag = aws.ToString(cm.ETag)
+	etag := aws.ToString(p.ETag)
+	if sum := hex.EncodeToString(body.h.Sum(nil)); etag != "" && strings.Trim(etag, `"`) != sum {
+		return res, fmt.Errorf("target ETag %s differs from the MD5 %s of the streamed bytes", etag, sum)
 	}
 	res.etagMatch = etag != "" && etag == o.etag
 
@@ -226,11 +268,20 @@ func (c ObjectCopy) copyOne(ctx context.Context, sb, db string, o srcObject, par
 	return res, fmt.Errorf("put tagging: %w", err)
 }
 
+func isPreconditionFailed(err error) bool {
+	var ae smithy.APIError
+	if errors.As(err, &ae) && ae.ErrorCode() == "PreconditionFailed" {
+		return true
+	}
+	var re interface{ HTTPStatusCode() int }
+	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusPreconditionFailed
+}
+
 func isNotImplemented(err error) bool {
 	var ae smithy.APIError
 	if errors.As(err, &ae) && ae.ErrorCode() == "NotImplemented" {
 		return true
 	}
 	var re interface{ HTTPStatusCode() int }
-	return errors.As(err, &re) && re.HTTPStatusCode() == 501
+	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusNotImplemented
 }

@@ -163,7 +163,9 @@ func (l *nlbLab) tryWithdrawVIP(ctx context.Context, s labState, c *reconcile.NL
 	if l.afterRead != nil {
 		l.afterRead()
 	}
-	byID := func(id any) ovsdb.Condition { return ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id} }
+	byID := func(id any) ovsdb.Condition {
+		return ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id}
+	}
 	held := ovsdb.OvsSet{GoSet: []any{route}}
 	routeAt := []ovsdb.Condition{byID(route), {Column: "ip_prefix", Function: ovsdb.ConditionEqual, Value: c.VIP + "/32"},
 		ownerOf(map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_allocation": c.AllocationToken, "spinifex:nlb_role": "vip"})}

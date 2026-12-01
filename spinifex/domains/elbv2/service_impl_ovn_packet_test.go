@@ -996,8 +996,12 @@ func (l *nlbLab) removeSecond(ctx context.Context, f packetFixture) error {
 	if l.afterRead != nil {
 		l.afterRead()
 	}
-	byID := func(id any) ovsdb.Condition { return ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id} }
-	byName := func(name string) ovsdb.Condition { return ovsdb.Condition{Column: "name", Function: ovsdb.ConditionEqual, Value: name} }
+	byID := func(id any) ovsdb.Condition {
+		return ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id}
+	}
+	byName := func(name string) ovsdb.Condition {
+		return ovsdb.Condition{Column: "name", Function: ovsdb.ConditionEqual, Value: name}
+	}
 	guards := []ovsdb.Operation{present("Logical_Router_Port", "name", s.TenantPort, []ovsdb.Condition{byID(ten), byName(s.TenantPort), own}),
 		present("Logical_Switch_Port", "name", s.LegPort, []ovsdb.Condition{byID(leg), byName(s.LegPort), own})}
 	for _, id := range vip {

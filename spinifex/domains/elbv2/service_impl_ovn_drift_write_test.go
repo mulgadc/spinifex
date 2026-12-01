@@ -10,7 +10,9 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -323,7 +325,58 @@ func (l *nlbLab) state(r *ovn.NLBWriter) labState {
 	require.NoError(l.h.t, err)
 	s.CtrlLBs, err = r.ReadLoadBalancers(ctx, "owner", l.control)
 	require.NoError(l.h.t, err)
+	return s.canonical()
+}
+
+// canonical orders every row list of s by UUID. A Northbound server returns
+// table rows in no fixed order, and a clustered one returns them in another
+// order on each read; each row's columns are kept as read.
+func (s labState) canonical() labState {
+	router := func(r ovn.NLBRouter) string { return r.UUID }
+	lb := func(r ovn.NLBLoadBalancer) string { return r.UUID }
+	sw := func(r ovn.NLBSwitch) string { return r.UUID }
+	s.Routers, s.Tenant, s.Control = byUUID(s.Routers, router), byUUID(s.Tenant, router), byUUID(s.Control, router)
+	s.LBs, s.CtrlLBs = byUUID(s.LBs, lb), byUUID(s.CtrlLBs, lb)
+	s.Target = byUUID(s.Target, sw)
+	g := &s.Graph
+	g.Switches = byUUID(g.Switches, sw)
+	g.SwitchPorts = byUUID(g.SwitchPorts, func(r nbdb.LogicalSwitchPort) string { return r.UUID })
+	g.RouterPorts = byUUID(g.RouterPorts, func(r nbdb.LogicalRouterPort) string { return r.UUID })
+	g.Gateways = byUUID(g.Gateways, func(r nbdb.GatewayChassis) string { return r.UUID })
+	g.StaticRoutes = byUUID(g.StaticRoutes, func(r nbdb.LogicalRouterStaticRoute) string { return r.UUID })
+	g.ACLs = byUUID(g.ACLs, func(r ovn.NLBACL) string { return r.UUID })
+	g.QoS = byUUID(g.QoS, func(r ovn.NLBQoS) string { return r.UUID })
+	g.Policies = byUUID(g.Policies, func(r nbdb.LogicalRouterPolicy) string { return r.UUID })
 	return s
+}
+
+func byUUID[T any](rows []T, uuid func(T) string) []T {
+	out := slices.Clone(rows)
+	slices.SortFunc(out, func(a, b T) int { return strings.Compare(uuid(a), uuid(b)) })
+	return out
+}
+
+// The same router ports read in another order compare equal, and a changed
+// column, a lost row or another row UUID still compares unequal.
+func TestNLBLabState_RowOrderIsCanonical(t *testing.T) {
+	ten := nbdb.LogicalRouterPort{UUID: "15c98bbd", Name: "scope-ten", MAC: "02:b4:9e:a4:4f:ea",
+		Networks: []string{"169.254.250.1/30"}, GatewayChassis: []string{"5e5487e1"}}
+	tgt := nbdb.LogicalRouterPort{UUID: "af379135", Name: "scope-tgt", MAC: "02:48:4b:19:4f:51", Networks: []string{"10.81.2.250/24"}}
+	read := func(ports ...nbdb.LogicalRouterPort) labState {
+		return labState{Routers: []ovn.NLBRouter{{UUID: "82da9aee", Ports: []string{tgt.UUID, ten.UUID}}},
+			Graph: ovn.NLBGraph{RouterPorts: ports}}.canonical()
+	}
+	require.NotEqual(t, []nbdb.LogicalRouterPort{tgt, ten}, []nbdb.LogicalRouterPort{ten, tgt}, "the two reads differ only in row order")
+	first := read(tgt, ten)
+	assert.Equal(t, first, read(ten, tgt), "the same rows in another order compare equal")
+
+	moved := tgt
+	moved.Networks = []string{"10.81.2.251/24"}
+	assert.NotEqual(t, first, read(ten, moved), "a changed column still differs")
+	assert.NotEqual(t, first, read(ten), "a lost row still differs")
+	other := tgt
+	other.UUID = "0f000000"
+	assert.NotEqual(t, first, read(ten, other), "another row UUID still differs")
 }
 
 // requireWritten asserts the exact effect of c under grant and returns it.

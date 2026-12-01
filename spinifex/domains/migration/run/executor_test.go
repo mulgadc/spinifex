@@ -1,0 +1,352 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/smithy-go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+)
+
+func (h *harness) volumeCopy(addr, src string, root bool, mutate ...func(*VolumeCopy)) VolumeCopy {
+	v := VolumeCopy{CopyItem: generate.CopyItem{Address: addr, SourceVolumeID: src, SizeGiB: 1, Root: root, InstanceName: "web", AZ: testZone},
+		Name: addr, Status: StatusRunning}
+	for _, fn := range mutate {
+		fn(&v)
+	}
+	return v
+}
+
+func ownerTags(addr string) map[string]string {
+	return map[string]string{TagKey: testMigID, TagVolumeKey: addr}
+}
+
+func TestExecutorCopiesAWholeMigration(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	h.executor("node-a").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
+	require.True(t, m.PlanStored)
+	assert.Equal(t, 60, m.Progress)
+	assert.Equal(t, StatusRunning, m.Status)
+	require.Len(t, m.Volumes, 2)
+	for _, v := range m.Volumes {
+		assert.Equal(t, StepDone, v.Step)
+		assert.Equal(t, "available", h.vols.state(v.TargetVolumeID))
+		h.wantSourceContent(v.TargetVolumeID)
+		assert.True(t, h.exp.logged("unpublish:"+v.TargetVolumeID+"@node-a"))
+	}
+	assert.NotEmpty(t, m.Volumes[0].ImageID)
+	assert.Equal(t, 1, h.loc.registeredCount())
+	require.NotNil(t, m.CopyResults)
+	assert.Equal(t, 1, h.generated)
+}
+
+func TestExecutorOnlyOneOfTwoClaims(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	var wg sync.WaitGroup
+	for _, n := range []string{"node-a", "node-b"} {
+		wg.Go(func() { h.executor(n).Scan(t.Context()) })
+	}
+	wg.Wait()
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState)
+	assert.Equal(t, int64(1), m.ClaimEpoch)
+	assert.Equal(t, 2, h.vols.createdCount(), "one holder makes each volume once")
+	assert.Equal(t, 1, h.generated)
+}
+
+func TestTakeoverOfClaimedRecordWithNoPlanGeneratesIt(t *testing.T) {
+	h := newHarness(t)
+	h.request(func(m *Migration) {
+		m.CopyState, m.ClaimNode, m.ClaimEpoch = CopyClaimed, "node-old", 1
+		m.LeaseExpiresAt = h.clock.Now().UnixMilli()
+	})
+	h.expire()
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
+	assert.True(t, m.PlanStored)
+	assert.Equal(t, int64(2), m.ClaimEpoch)
+	assert.Equal(t, 1, h.generated)
+}
+
+func TestTakeoverOfCopyingRecordKeepsStoredPlan(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
+	h.aws.snaps["snap-old"] = true
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
+	assert.Equal(t, 0, h.generated, "a stored plan is not generated again")
+	assert.Equal(t, int64(2), m.ClaimEpoch)
+	assert.Len(t, m.Volumes, 1)
+}
+
+func TestResumeRewritesWritingVolumeFromBlockZero(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
+	h.aws.snaps["snap-old"] = true
+	stale := h.exp.target("vol-old")
+	for i := range stale.data {
+		stale.data[i] = 0xEE
+	}
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	require.Equal(t, CopyCopied, h.record().CopyState)
+	assert.True(t, h.exp.logged("unpublish:vol-old@node-old"), "the old export is closed on its node")
+	assert.True(t, h.exp.logged("publish:vol-old@node-b"))
+	assert.Equal(t, 0, h.aws.snapshotCalls(), "the first source snapshot is reused")
+	assert.Equal(t, 0, h.vols.createdCount(), "the partial volume is reused")
+	h.wantSourceContent("vol-old")
+}
+
+func TestResumeRetainsWritingVolumeWhenSourceSnapshotIsGone(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-gone", "vol-old", "node-old"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Equal(t, StepRetained, m.Volumes[0].Step)
+	assert.Equal(t, 0, h.exp.publishes())
+	assert.Equal(t, "creating", h.vols.state("vol-old"))
+	assert.Equal(t, 0, h.exp.target("vol-old").writeCount())
+}
+
+func TestResumeRetainsVolumeWhenOldNodeDoesNotConfirmClose(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
+	h.aws.snaps["snap-old"] = true
+	h.exp.failNode["node-old"] = errors.New("node unreachable")
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Equal(t, StepRetained, m.Volumes[0].Step)
+	assert.Contains(t, m.Volumes[0].Reason, "node-old")
+	assert.Equal(t, "creating", h.vols.state("vol-old"))
+	assert.Equal(t, 0, h.exp.publishes(), "nothing is published on the new node")
+}
+
+func TestResumeRetainsVolumeWithoutCreatorTags(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", map[string]string{TagKey: testMigID})
+	h.aws.snaps["snap-old"] = true
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID = StepWriting, "snap-old", "vol-old"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Equal(t, StepRetained, m.Volumes[0].Step)
+	assert.Equal(t, 0, h.exp.publishes())
+}
+
+func TestCrashAfterReleaseGoesOnToImageWithNoSecondWrite(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "available", ownerTags("aws_instance.web"))
+	h.aws.snaps["snap-old"] = true
+	h.resumed(h.volumeCopy("aws_instance.web", "vol-src1", true, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
+	assert.Equal(t, 0, h.exp.publishes())
+	assert.Equal(t, 0, h.exp.target("vol-old").writeCount())
+	assert.NotEmpty(t, m.Volumes[0].ImageID)
+	assert.Equal(t, 1, h.loc.registeredCount())
+}
+
+func TestImagedVolumeFindsItsAMIInsteadOfRegisteringAnother(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "available", ownerTags("aws_instance.web"))
+	h.loc.images["web-root-"+testMigID] = "ami-existing"
+	h.resumed(h.volumeCopy("aws_instance.web", "vol-src1", true, func(v *VolumeCopy) {
+		v.Step, v.TargetVolumeID, v.RootSnapshotID = StepReleased, "vol-old", "snap-loc9"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
+	assert.Equal(t, "ami-existing", m.Volumes[0].ImageID)
+	assert.Equal(t, 0, h.loc.registeredCount())
+	assert.Equal(t, 0, h.loc.snapCount)
+}
+
+func TestCopyDeniedCallerAllocatesNoVolume(t *testing.T) {
+	t.Run("iam", func(t *testing.T) {
+		h := newHarness(t)
+		h.loc.dryRunErr = &smithy.GenericAPIError{Code: "UnauthorizedOperation"}
+		h.request()
+		h.executor("node-a").Scan(t.Context())
+
+		require.Equal(t, CopyFailed, h.record().CopyState)
+		assert.Equal(t, 0, h.vols.createdCount())
+	})
+	t.Run("quota", func(t *testing.T) {
+		h := newHarness(t)
+		h.quota = fakeQuota{err: errors.New("VolumeLimitExceeded")}
+		h.request()
+		h.executor("node-a").Scan(t.Context())
+
+		m := h.record()
+		require.Equal(t, CopyFailed, m.CopyState)
+		assert.Contains(t, m.StatusMessage, "VolumeLimitExceeded")
+		assert.Equal(t, 0, h.vols.createdCount())
+	})
+}
+
+func TestBucketRunningAtTakeoverFailsWithoutNewWrites(t *testing.T) {
+	h := newHarness(t)
+	h.resumed()
+	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.Buckets = []BucketCopy{{Address: "aws_s3_bucket.b", SourceBucket: "b", TargetBucket: "b", Status: StatusRunning, Created: true}}
+		return nil
+	})
+	require.NoError(t, err)
+	h.aws.buckets["b"] = map[string][]byte{"k": []byte("v")}
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Equal(t, StatusFailed, m.Buckets[0].Status)
+	assert.Contains(t, m.Buckets[0].Error, "copy interrupted")
+	assert.Equal(t, 0, h.loc.objectCount())
+}
+
+func TestBucketAlreadyOwnedFailsTheBucket(t *testing.T) {
+	h := newHarness(t)
+	h.plan.CopyPlan = []generate.CopyItem{{Address: "aws_s3_bucket.b", SourceBucket: "b"}}
+	h.aws.buckets["b"] = map[string][]byte{"k": []byte("v")}
+	h.loc.bucketErr = &smithy.GenericAPIError{Code: "BucketAlreadyOwnedByYou"}
+	h.request()
+	h.executor("node-a").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Contains(t, m.Buckets[0].Error, "exists already")
+	assert.Equal(t, 0, h.loc.objectCount())
+}
+
+func TestBucketCopySucceeds(t *testing.T) {
+	h := newHarness(t)
+	h.plan.CopyPlan = []generate.CopyItem{{Address: "aws_s3_bucket.b", SourceBucket: "b"}}
+	h.aws.buckets["b"] = map[string][]byte{"k": []byte("hello"), "j": []byte("world")}
+	h.request()
+	h.executor("node-a").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
+	assert.Equal(t, StatusSucceeded, m.Buckets[0].Status)
+	assert.Equal(t, 2, h.loc.objectCount())
+}
+
+func TestADR0003S7_CopyNeverDeletesTargets(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	gate := &blockGate{pass: 1, blocked: make(chan struct{}, 1)}
+	h.aws.gate = gate
+	ex := h.executor("node-a")
+
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Scan(context.Background()) }()
+	select {
+	case <-gate.blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not reach the block gate")
+	}
+	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.DeleteRequested = true
+		return nil
+	})
+	require.NoError(t, err)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not stop after the delete request")
+	}
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	assert.Equal(t, "Stopped: delete requested", m.StatusMessage)
+	assert.Empty(t, m.ClaimNode)
+	for _, v := range m.Volumes {
+		if v.TargetVolumeID != "" {
+			assert.Equal(t, "creating", h.vols.state(v.TargetVolumeID), "a stopped copy leaves the volume creating")
+		}
+	}
+	for _, e := range h.exp.log {
+		if strings.HasPrefix(e, "publish:") {
+			vol := strings.TrimSuffix(strings.TrimPrefix(e, "publish:"), "@node-a")
+			assert.True(t, h.exp.logged("unpublish:"+vol+"@node-a"), "export of %s is closed", vol)
+		}
+	}
+}
+
+func TestGuardRefusesWriteAfterFence(t *testing.T) {
+	h := newHarness(t)
+	ex := h.executor("node-a")
+	tk := &task{e: ex, node: "node-a", epoch: 1}
+	tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
+	tk.lastOK.Store(ms(h.clock.Now()))
+
+	require.NoError(t, tk.check())
+	h.clock.Advance(leaseDuration - fenceMargin)
+	require.NoError(t, tk.check())
+	h.clock.Advance(time.Second)
+	require.ErrorIs(t, tk.check(), errFenced)
+	tk.lastOK.Store(ms(h.clock.Now()))
+	require.NoError(t, tk.check(), "a renew lifts the fence")
+}
+
+func TestGuardStopsHolderWhoseEpochChanged(t *testing.T) {
+	h := newHarness(t)
+	tk := &task{e: h.executor("node-a"), node: "node-a", epoch: 1}
+	tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
+	tk.lastOK.Store(ms(h.clock.Now()))
+	tk.latest.Store(&Migration{CopyState: CopyCopying, ClaimNode: "node-b", ClaimEpoch: 2})
+
+	require.ErrorIs(t, tk.check(), errLostClaim)
+	require.ErrorIs(t, context.Cause(tk.ctx), errLostClaim)
+}
+
+func TestHolderThatLostTheClaimWritesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.request(func(m *Migration) {
+		m.CopyState, m.ClaimNode, m.ClaimEpoch, m.PlanStored = CopyCopying, "node-b", 2, true
+		m.LeaseExpiresAt = h.clock.Now().Add(time.Hour).UnixMilli()
+	})
+	tk := &task{e: h.executor("node-a"), base: t.Context(), accountID: testAccount, id: testMigID, node: "node-a", epoch: 1, m: &Migration{Progress: 99}}
+	tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
+
+	require.ErrorIs(t, tk.flush(), errLostClaim)
+	assert.Equal(t, 0, h.record().Progress)
+}

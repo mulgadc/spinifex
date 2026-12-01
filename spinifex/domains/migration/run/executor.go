@@ -1,0 +1,559 @@
+package run
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	ec2v1 "github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/datacopy"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// VolumeService makes and releases the Spinifex target volumes. A volume made
+// by CreateVolumeForPreparation stays "creating", which no public caller can
+// attach, delete, modify or snapshot, until CompleteVolumePreparation.
+type VolumeService interface {
+	CreateVolumeForPreparation(ctx context.Context, input *ec2v1.CreateVolumeInput, accountID string) (*ec2v1.Volume, error)
+	CompleteVolumePreparation(ctx context.Context, accountID, volumeID string) error
+	DescribeVolumes(ctx context.Context, input *ec2v1.DescribeVolumesInput, accountID string) (*ec2v1.DescribeVolumesOutput, error)
+}
+
+// Exports publishes a Spinifex volume for the copy to write.
+type Exports interface {
+	// Publish exports the volume on this node and returns its NBD URI.
+	Publish(ctx context.Context, accountID, volumeID string) (nbdURI string, err error)
+	// Unpublish closes the export on nodeID and returns when that node says
+	// that it is closed.
+	Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error
+}
+
+// VolumeQuota is the volume quota check of the EC2 CreateVolume action.
+type VolumeQuota interface {
+	EnforceVolumeCreate(ctx context.Context, accountID string, requestedGiB int) error
+}
+
+// BlockConn is an open export of a volume.
+type BlockConn interface {
+	datacopy.BlockTarget
+	Close() error
+}
+
+// BlockDialer opens an export from its URI.
+type BlockDialer func(ctx context.Context, uri string) (BlockConn, error)
+
+// DialNBD opens an NBD export.
+func DialNBD(ctx context.Context, uri string) (BlockConn, error) {
+	return datacopy.DialNBD(ctx, uri)
+}
+
+// SourceEC2 is the part of the AWS EC2 client the copy uses.
+type SourceEC2 interface {
+	CreateSnapshot(ctx context.Context, in *ec2.CreateSnapshotInput, optFns ...func(*ec2.Options)) (*ec2.CreateSnapshotOutput, error)
+	DescribeSnapshots(ctx context.Context, in *ec2.DescribeSnapshotsInput, optFns ...func(*ec2.Options)) (*ec2.DescribeSnapshotsOutput, error)
+}
+
+// LocalEC2 is the part of the Spinifex EC2 client the copy uses.
+type LocalEC2 interface {
+	SourceEC2
+	CreateVolume(ctx context.Context, in *ec2.CreateVolumeInput, optFns ...func(*ec2.Options)) (*ec2.CreateVolumeOutput, error)
+	RegisterImage(ctx context.Context, in *ec2.RegisterImageInput, optFns ...func(*ec2.Options)) (*ec2.RegisterImageOutput, error)
+	DescribeImages(ctx context.Context, in *ec2.DescribeImagesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeImagesOutput, error)
+}
+
+// LocalS3 is the part of the Spinifex S3 client the copy uses.
+type LocalS3 interface {
+	datacopy.ObjectTarget
+	CreateBucket(ctx context.Context, in *s3.CreateBucketInput, optFns ...func(*s3.Options)) (*s3.CreateBucketOutput, error)
+}
+
+var (
+	_ SourceEC2 = (*ec2.Client)(nil)
+	_ LocalEC2  = (*ec2.Client)(nil)
+	_ LocalS3   = (*s3.Client)(nil)
+)
+
+// AWSClients reads the customer's AWS account with the data role.
+type AWSClients struct {
+	EC2 SourceEC2
+	EBS datacopy.SnapshotReader
+	// S3 returns a reader for the bucket location.
+	S3 func(location string) datacopy.ObjectSource
+}
+
+// LocalClients calls the Spinifex endpoints as the caller of the migration.
+type LocalClients struct {
+	EC2 LocalEC2
+	S3  LocalS3
+}
+
+// ClientFactory opens the AWS and Spinifex clients of one migration.
+type ClientFactory interface {
+	AWS(rec connect.Record) AWSClients
+	Local(lc localCredentials) LocalClients
+}
+
+// Executor runs the data copy of the migrations that other processes record.
+// One claim holds a whole migration. Many executors can run: the claim, by a
+// compare-and-swap on the record, decides which one copies.
+type Executor struct {
+	Store       *Store
+	Connections Connections
+	Local       LocalSessions
+	Clients     ClientFactory
+	Volumes     VolumeService
+	Exports     Exports
+	Quota       VolumeQuota
+	Dial        BlockDialer
+	// Generate makes the project of an assessment. It is the same generation
+	// that the apply uses.
+	Generate func(a *Assessment, accountID, migrationID string) (*generate.Project, error)
+	NodeID   string
+	Region   string
+	// Zone is the availability zone of this node. The executor copies only
+	// migrations whose volumes are all in it.
+	Zone string
+	Now  func() time.Time
+	// FlushEvery is how often progress and the lease are written.
+	FlushEvery time.Duration
+	// ScanEvery is how often the executor looks for work that a watch missed.
+	ScanEvery time.Duration
+
+	slotsOnce sync.Once
+	slots     chan struct{}
+}
+
+func (e *Executor) region() string { return e.Region }
+
+func (e *Executor) now() time.Time {
+	if e.Now == nil {
+		return time.Now()
+	}
+	return e.Now()
+}
+
+func (e *Executor) init() {
+	e.slotsOnce.Do(func() { e.slots = make(chan struct{}, writeSlots) })
+}
+
+// Run copies migrations until ctx ends. A watch of the migration records
+// wakes it, and a scan every ScanEvery finds what the watch missed and the
+// claims whose lease ended.
+func (e *Executor) Run(ctx context.Context) {
+	e.init()
+	poke := make(chan struct{}, 1)
+	if w, err := e.Store.WatchMigrations(ctx); err != nil {
+		slog.WarnContext(ctx, "migration copy: watch failed; scanning only", "err", err)
+	} else {
+		defer func() { _ = w.Stop() }()
+		go func() {
+			for range w.Updates() {
+				select {
+				case poke <- struct{}{}:
+				default:
+				}
+			}
+		}()
+	}
+	every := e.ScanEvery
+	if every <= 0 {
+		every = 30 * time.Second
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		e.Scan(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-poke:
+		case <-tick.C:
+		}
+	}
+}
+
+// Scan copies each migration that this executor can claim, one at a time.
+func (e *Executor) Scan(ctx context.Context) {
+	e.init()
+	all, err := e.Store.ListAllMigrations(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "migration copy: list records", "err", err)
+		return
+	}
+	for i := range all {
+		if ctx.Err() != nil {
+			return
+		}
+		if all[i].canClaim(e.now(), e.Zone) == nil {
+			e.process(ctx, all[i].AccountID, all[i].MigrationID)
+		}
+	}
+}
+
+// process claims one migration and copies it.
+func (e *Executor) process(ctx context.Context, accountID, id string) {
+	start := e.now()
+	claimed, err := e.Store.UpdateMigration(ctx, accountID, id, func(m *Migration) error {
+		if err := m.canClaim(start, e.Zone); err != nil {
+			return err
+		}
+		m.claim(e.NodeID, start)
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, errNotClaimable) && !errors.Is(err, ErrNotFound) && ctx.Err() == nil {
+			slog.WarnContext(ctx, "migration copy: claim failed", "migrationId", id, "err", err)
+		}
+		return
+	}
+	slog.InfoContext(ctx, "migration copy: claimed", "migrationId", id, "node", e.NodeID, "epoch", claimed.ClaimEpoch)
+	t := &task{e: e, base: ctx, accountID: accountID, id: id, node: e.NodeID, epoch: claimed.ClaimEpoch, m: claimed.clone()}
+	t.lastOK.Store(ms(start))
+	t.ctx, t.cancel = context.WithCancelCause(ctx)
+	defer t.cancel(nil)
+
+	var wg sync.WaitGroup
+	stopBg := make(chan struct{})
+	wg.Go(func() { t.watch(stopBg) })
+	wg.Go(func() { t.flushLoop(stopBg) })
+
+	err = t.run()
+	close(stopBg)
+	wg.Wait()
+	cause := context.Cause(t.ctx)
+	switch {
+	case ctx.Err() != nil:
+		// The daemon is stopping. The lease ends and another claim resumes.
+	case errors.Is(cause, errLostClaim), errors.Is(cause, errFenced):
+		slog.WarnContext(ctx, "migration copy: stopped", "migrationId", id, "reason", cause.Error())
+	case errors.Is(cause, errDeleteStop):
+		t.finishStopped()
+	case err != nil:
+		t.finishFailed(err)
+	default:
+		t.finishCopied()
+	}
+}
+
+// task is the copy of one claimed migration.
+type task struct {
+	e         *Executor
+	base      context.Context
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	accountID string
+	id        string
+	node      string
+	epoch     int64
+
+	mu sync.Mutex
+	m  *Migration
+
+	// lastOK is the start time of the newest record write that held the claim.
+	lastOK atomic.Int64
+	// latest is the newest record that the watch saw.
+	latest atomic.Pointer[Migration]
+
+	lc  localCredentials
+	rec connect.Record
+	src AWSClients
+	dst LocalClients
+}
+
+// snapshot returns a copy of the local record.
+func (t *task) snapshot() *Migration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.m.clone()
+}
+
+// check is the guard that runs before each write to Spinifex or the record
+// of an object or block. It fails after a delete request, a changed claim,
+// or a lease that is too old to write under.
+func (t *task) check() error {
+	if err := t.ctx.Err(); err != nil {
+		return context.Cause(t.ctx)
+	}
+	if cur := t.latest.Load(); cur != nil {
+		if cur.DeleteRequested {
+			t.cancel(errDeleteStop)
+			return errDeleteStop
+		}
+		if !cur.holds(t.node, t.epoch) {
+			t.cancel(errLostClaim)
+			return errLostClaim
+		}
+	}
+	if t.e.now().UnixMilli() > t.lastOK.Load()+(leaseDuration-fenceMargin).Milliseconds() {
+		return errFenced
+	}
+	return nil
+}
+
+// guard is check that waits out a lease that is too old to write under. The
+// flush loop renews it, or the claim moves and the wait ends.
+func (t *task) guard() error {
+	for {
+		err := t.check()
+		if !errors.Is(err, errFenced) {
+			return err
+		}
+		select {
+		case <-t.ctx.Done():
+			return context.Cause(t.ctx)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// watch follows the record, so a delete request or a new holder stops the
+// copy at once.
+func (t *task) watch(stop <-chan struct{}) {
+	w, err := t.e.Store.WatchMigration(t.base, t.accountID, t.id)
+	if err != nil {
+		slog.WarnContext(t.base, "migration copy: watch record", "migrationId", t.id, "err", err)
+		return
+	}
+	defer func() { _ = w.Stop() }()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.ctx.Done():
+			return
+		case e, ok := <-w.Updates():
+			if !ok {
+				return
+			}
+			if e == nil || e.Operation() != jetstream.KeyValuePut {
+				continue
+			}
+			var cur Migration
+			if json.Unmarshal(e.Value(), &cur) != nil {
+				continue
+			}
+			t.latest.Store(&cur)
+			_ = t.check()
+		}
+	}
+}
+
+// flushLoop writes progress and renews the lease.
+func (t *task) flushLoop(stop <-chan struct{}) {
+	every := t.e.FlushEvery
+	if every <= 0 {
+		every = 2 * time.Second
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.ctx.Done():
+			return
+		case <-tick.C:
+			if err := t.flush(); err != nil && t.ctx.Err() == nil {
+				slog.WarnContext(t.base, "migration copy: store progress", "migrationId", t.id, "err", err)
+			}
+		}
+	}
+}
+
+// ownedFields copies the fields that only the holder writes.
+func ownedFields(cur, snap *Migration) {
+	cur.Volumes, cur.Buckets = snap.Volumes, snap.Buckets
+	cur.Progress, cur.StatusMessage, cur.Differences = snap.Progress, snap.StatusMessage, snap.Differences
+}
+
+// write changes the record under the claim. fn runs on the newest record, after
+// the holder fields are applied. A lost claim or a delete request stops the
+// write and the task. stopping lets the final write of a delete stop go on.
+func (t *task) write(stopping bool, fn func(cur, snap *Migration) error) (*Migration, error) {
+	started := t.e.now()
+	snap := t.snapshot()
+	got, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
+		if !cur.holds(t.node, t.epoch) {
+			return errLostClaim
+		}
+		if cur.DeleteRequested && !stopping {
+			return errDeleteStop
+		}
+		ownedFields(cur, snap)
+		if fn != nil {
+			if err := fn(cur, snap); err != nil {
+				return err
+			}
+		}
+		cur.renew(started)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errLostClaim) || errors.Is(err, errDeleteStop) {
+			t.cancel(err)
+		}
+		return nil, err
+	}
+	t.lastOK.Store(ms(started))
+	return got, nil
+}
+
+// flush writes the local progress and renews the lease.
+func (t *task) flush() error {
+	_, err := t.write(false, nil)
+	return err
+}
+
+// transition writes a state change and takes the result as the local record.
+// Nothing else changes the local record while it runs.
+func (t *task) transition(fn func(cur *Migration) error) error {
+	got, err := t.write(false, func(cur, _ *Migration) error { return fn(cur) })
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.m = got.clone()
+	t.mu.Unlock()
+	return nil
+}
+
+func (e *Executor) generateProject(a *Assessment, accountID, id string) (*generate.Project, error) {
+	if e.Generate == nil {
+		return nil, errors.New("project generation is not configured")
+	}
+	return e.Generate(a, accountID, id)
+}
+
+// run connects the clients, stores the copy plan and copies.
+func (t *task) run() error {
+	m := t.snapshot()
+	if m.Principal == nil {
+		return errors.New("the record names no caller")
+	}
+	lc, err := mintLocal(t.e.Local, *m.Principal)
+	if err != nil {
+		return fmt.Errorf("open the caller session: %w", err)
+	}
+	rec, err := t.e.Connections.Get(t.ctx, t.accountID, m.ConnectionID)
+	if err != nil {
+		return fmt.Errorf("read the connection: %w", err)
+	}
+	if rec.DataRoleARN == "" {
+		return errors.New("the connection has no data-copy role")
+	}
+	t.lc, t.rec = lc, rec
+	t.src, t.dst = t.e.Clients.AWS(rec), t.e.Clients.Local(lc)
+
+	var plan *copyPlan
+	if !m.PlanStored {
+		if plan, err = t.buildPlan(m); err != nil {
+			return err
+		}
+	}
+	if err := t.transition(func(cur *Migration) error {
+		cur.Status, cur.Phase, cur.StatusMessage = StatusRunning, PhaseCopy, "Copying data from AWS"
+		return cur.startCopying(plan)
+	}); err != nil {
+		return err
+	}
+	return t.copyAll()
+}
+
+// buildPlan generates the project and the copy plan of an assessment and
+// stores the project.
+func (t *task) buildPlan(m *Migration) (*copyPlan, error) {
+	a, err := t.e.Store.GetAssessment(t.ctx, t.accountID, m.AssessmentID)
+	if err != nil {
+		return nil, fmt.Errorf("read the assessment: %w", err)
+	}
+	if a.Map == nil || a.Summary == nil {
+		return nil, fmt.Errorf("assessment %s is not complete", m.AssessmentID)
+	}
+	proj, err := t.e.generateProject(a, t.accountID, t.id)
+	if err != nil {
+		return nil, fmt.Errorf("generate the project: %w", err)
+	}
+	if err := t.e.Store.PutProject(t.ctx, t.accountID, t.id, proj.Files); err != nil {
+		return nil, err
+	}
+	byID := a.Map.ByID()
+	plan := &copyPlan{Planned: len(proj.Resources), Differences: proj.Differences}
+	for _, it := range proj.CopyPlan {
+		if it.SourceBucket != "" {
+			plan.Buckets = append(plan.Buckets, BucketCopy{Address: it.Address, SourceBucket: it.SourceBucket, TargetBucket: it.SourceBucket, Status: "pending"})
+			continue
+		}
+		name := it.SourceVolumeID
+		if r := byID[it.SourceVolumeID]; r != nil && r.Name != "" {
+			name = r.Name
+		}
+		if t.e.Zone != "" && it.AZ != t.e.Zone {
+			return nil, fmt.Errorf("volume %s is in zone %q, and this node serves zone %q", it.SourceVolumeID, it.AZ, t.e.Zone)
+		}
+		plan.Volumes = append(plan.Volumes, VolumeCopy{CopyItem: it, Name: name, Status: "pending", Step: StepPending})
+	}
+	return plan, nil
+}
+
+// finishCopied writes copied with the results.
+func (t *task) finishCopied() {
+	if err := t.transition(func(cur *Migration) error { return cur.finishCopied() }); err != nil {
+		if errors.Is(err, errDeleteStop) {
+			t.finishStopped()
+			return
+		}
+		slog.WarnContext(t.base, "migration copy: write copied", "migrationId", t.id, "err", err)
+		return
+	}
+	slog.InfoContext(t.base, "migration copy: copied", "migrationId", t.id)
+}
+
+// finishFailed writes failed with the error. Every volume and object stays.
+func (t *task) finishFailed(cause error) {
+	slog.WarnContext(t.base, "migration copy: failed", "migrationId", t.id, "err", cause)
+	err := t.transition(func(cur *Migration) error { return cur.finishFailed(cause.Error(), t.e.now()) })
+	if errors.Is(err, errDeleteStop) {
+		t.finishStopped()
+		return
+	}
+	if err != nil && !errors.Is(err, errLostClaim) {
+		slog.WarnContext(t.base, "migration copy: write failed", "migrationId", t.id, "err", err)
+	}
+}
+
+// finishStopped writes failed after a delete request. It deletes nothing: a
+// target volume stays creating and a target bucket keeps its objects.
+func (t *task) finishStopped() {
+	_, err := t.write(true, func(cur, _ *Migration) error {
+		if err := cur.finishFailed("Stopped: delete requested", t.e.now()); err != nil {
+			return err
+		}
+		cur.ClaimNode = ""
+		return nil
+	})
+	if err != nil && !errors.Is(err, errLostClaim) {
+		slog.WarnContext(t.base, "migration copy: write stopped", "migrationId", t.id, "err", err)
+	}
+}
+
+// mintLocal opens a Spinifex session that continues the caller's identity.
+func mintLocal(sessions LocalSessions, p Principal) (localCredentials, error) {
+	c, err := sessions.ContinueSession(p.AccountID, p.PrincipalType, p.UserName, p.RoleARN)
+	if err != nil {
+		return localCredentials{}, err
+	}
+	return localCredentials{cred: aws.Credentials{
+		AccessKeyID: aws.ToString(c.AccessKeyId), SecretAccessKey: aws.ToString(c.SecretAccessKey),
+		SessionToken: aws.ToString(c.SessionToken), CanExpire: true, Expires: aws.ToTime(c.Expiration), Source: "spinifex-migration",
+	}}, nil
+}

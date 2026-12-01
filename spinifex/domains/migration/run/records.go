@@ -263,7 +263,11 @@ func (s *Store) get(ctx context.Context, key string, v any) error {
 }
 
 func list[T any](ctx context.Context, s *Store, prefix string) ([]T, error) {
-	lister, err := s.KV.ListKeysFiltered(ctx, prefix+".*")
+	filter := prefix + ".*"
+	if prefix == "mig" {
+		filter = "mig.>"
+	}
+	lister, err := s.KV.ListKeysFiltered(ctx, filter)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrNoKeysFound) {
 			return nil, nil

@@ -350,3 +350,22 @@ func TestHolderThatLostTheClaimWritesNothing(t *testing.T) {
 	require.ErrorIs(t, tk.flush(), errLostClaim)
 	assert.Equal(t, 0, h.record().Progress)
 }
+
+func TestRunClaimsARecordThatArrivesWhileItWatches(t *testing.T) {
+	h := newHarness(t)
+	ex := h.executor("node-a")
+	ex.ScanEvery = time.Hour
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); ex.Run(ctx) }()
+
+	h.request()
+	waitFor(t, h, "the copy ends", func(m *Migration) bool { return m.CopyState == CopyCopied })
+
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop with its context")
+	}
+}

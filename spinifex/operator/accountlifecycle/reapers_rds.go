@@ -38,26 +38,33 @@ func (r *rdsInstanceReaper) Kind() string { return "rds-instance" }
 func (r *rdsInstanceReaper) Stage() Stage { return StageCompute }
 
 func (r *rdsInstanceReaper) List(ctx context.Context, accountID string) ([]Resource, error) {
-	out, err := r.svc.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{}, accountID)
-	if err != nil {
-		return nil, err
-	}
-
+	// The service answers 100 records a page, so every page is read; a failed
+	// page fails the listing rather than offering a partial one as complete.
 	var found []Resource
-	for _, instance := range out.DBInstances {
-		if instance == nil || instance.DBInstanceIdentifier == nil {
-			continue
+	input := &rds.DescribeDBInstancesInput{}
+	for {
+		out, err := r.svc.DescribeDBInstances(ctx, input, accountID)
+		if err != nil {
+			return nil, err
 		}
-		// A deleting instance still holds its VM, volume and ENI, so it stays
-		// in the listing until it is actually gone rather than being counted
-		// as drained the moment it was asked to go.
-		found = append(found, Resource{
-			Kind:   r.Kind(),
-			ID:     aws.StringValue(instance.DBInstanceIdentifier),
-			Detail: aws.StringValue(instance.DBInstanceStatus),
-		})
+		for _, instance := range out.DBInstances {
+			if instance == nil || instance.DBInstanceIdentifier == nil {
+				continue
+			}
+			// A deleting instance still holds its VM, volume and ENI, so it stays
+			// in the listing until it is actually gone rather than being counted
+			// as drained the moment it was asked to go.
+			found = append(found, Resource{
+				Kind:   r.Kind(),
+				ID:     aws.StringValue(instance.DBInstanceIdentifier),
+				Detail: aws.StringValue(instance.DBInstanceStatus),
+			})
+		}
+		if aws.StringValue(out.Marker) == "" {
+			return found, nil
+		}
+		input.Marker = out.Marker
 	}
-	return found, nil
 }
 
 // Delete always skips the final snapshot. The AWS-faithful default is to take
@@ -113,19 +120,24 @@ func (r *rdsSubnetGroupReaper) Kind() string { return "rds-subnet-group" }
 func (r *rdsSubnetGroupReaper) Stage() Stage { return StagePlatform }
 
 func (r *rdsSubnetGroupReaper) List(ctx context.Context, accountID string) ([]Resource, error) {
-	out, err := r.svc.DescribeDBSubnetGroups(ctx, &rds.DescribeDBSubnetGroupsInput{}, accountID)
-	if err != nil {
-		return nil, err
-	}
-
 	var found []Resource
-	for _, group := range out.DBSubnetGroups {
-		if group == nil || group.DBSubnetGroupName == nil {
-			continue
+	input := &rds.DescribeDBSubnetGroupsInput{}
+	for {
+		out, err := r.svc.DescribeDBSubnetGroups(ctx, input, accountID)
+		if err != nil {
+			return nil, err
 		}
-		found = append(found, Resource{Kind: r.Kind(), ID: aws.StringValue(group.DBSubnetGroupName)})
+		for _, group := range out.DBSubnetGroups {
+			if group == nil || group.DBSubnetGroupName == nil {
+				continue
+			}
+			found = append(found, Resource{Kind: r.Kind(), ID: aws.StringValue(group.DBSubnetGroupName)})
+		}
+		if aws.StringValue(out.Marker) == "" {
+			return found, nil
+		}
+		input.Marker = out.Marker
 	}
-	return found, nil
 }
 
 func (r *rdsSubnetGroupReaper) Delete(ctx context.Context, accountID string, resource Resource, _ bool) error {
@@ -143,23 +155,30 @@ func (r *rdsParameterGroupReaper) Kind() string { return "rds-parameter-group" }
 func (r *rdsParameterGroupReaper) Stage() Stage { return StagePlatform }
 
 func (r *rdsParameterGroupReaper) List(ctx context.Context, accountID string) ([]Resource, error) {
-	out, err := r.svc.DescribeDBParameterGroups(ctx, &rds.DescribeDBParameterGroupsInput{}, accountID)
-	if err != nil {
-		return nil, err
-	}
-
+	// Every page is read before the default groups are dropped, so a page of
+	// only defaults cannot read as drained.
 	var found []Resource
-	for _, group := range out.DBParameterGroups {
-		if group == nil || group.DBParameterGroupName == nil {
-			continue
+	input := &rds.DescribeDBParameterGroupsInput{}
+	for {
+		out, err := r.svc.DescribeDBParameterGroups(ctx, input, accountID)
+		if err != nil {
+			return nil, err
 		}
-		name := aws.StringValue(group.DBParameterGroupName)
-		if isRDSDefaultParameterGroup(name) {
-			continue
+		for _, group := range out.DBParameterGroups {
+			if group == nil || group.DBParameterGroupName == nil {
+				continue
+			}
+			name := aws.StringValue(group.DBParameterGroupName)
+			if isRDSDefaultParameterGroup(name) {
+				continue
+			}
+			found = append(found, Resource{Kind: r.Kind(), ID: name})
 		}
-		found = append(found, Resource{Kind: r.Kind(), ID: name})
+		if aws.StringValue(out.Marker) == "" {
+			return found, nil
+		}
+		input.Marker = out.Marker
 	}
-	return found, nil
 }
 
 func (r *rdsParameterGroupReaper) Delete(ctx context.Context, accountID string, resource Resource, _ bool) error {

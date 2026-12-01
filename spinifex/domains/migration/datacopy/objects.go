@@ -113,11 +113,11 @@ func (c ObjectCopy) Run(ctx context.Context, srcBucket, dstBucket string) (Objec
 
 	var (
 		done, bytesDone, etagOK, tagsOK, tagsNo, multi, conflicts, tooLarge atomic.Int64
-		notesMu                                                          sync.Mutex
-		notes                                                            []string
-		errOnce                                                          sync.Once
-		firstErr                                                         error
-		wg                                                               sync.WaitGroup
+		notesMu                                                             sync.Mutex
+		notes                                                               []string
+		errOnce                                                             sync.Once
+		firstErr                                                            error
+		wg                                                                  sync.WaitGroup
 	)
 	note := func(msg string) {
 		notesMu.Lock()
@@ -138,9 +138,7 @@ func (c ObjectCopy) Run(ctx context.Context, srcBucket, dstBucket string) (Objec
 	}
 	jobs := make(chan srcObject)
 	for range max(c.Workers, 1) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for o := range jobs {
 				res, err := c.copyOne(ctx, srcBucket, dstBucket, o, limit)
 				if err != nil {
@@ -171,7 +169,7 @@ func (c ObjectCopy) Run(ctx context.Context, srcBucket, dstBucket string) (Objec
 					c.Progress(snapshot())
 				}
 			}
-		}()
+		})
 	}
 feed:
 	for _, o := range objs {

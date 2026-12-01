@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
 )
 
 // Copy states of a migration record. The executor does every transition after
@@ -158,4 +157,3 @@ func (m *Migration) finishFailed(msg string, now time.Time) error {
 	m.Status, m.StatusMessage, m.FinishedAt = StatusFailed, msg, ms(now)
 	return nil
 }
-

@@ -11,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
@@ -302,8 +303,8 @@ func (g *gen) network() error {
 	for _, r := range g.m.OfKind(discover.KindVPC) {
 		g.resource(r, "aws_vpc", g.names[r.AwsID], body(
 			field{"cidr_block", quote(r.VPC.CidrBlock)},
-			field{"enable_dns_support", fmt.Sprint(r.VPC.EnableDNSSupport)},
-			field{"enable_dns_hostnames", fmt.Sprint(r.VPC.EnableDNSHostnames)},
+			field{"enable_dns_support", strconv.FormatBool(r.VPC.EnableDNSSupport)},
+			field{"enable_dns_hostnames", strconv.FormatBool(r.VPC.EnableDNSHostnames)},
 			field{"tags", tagsHCL(g.tags(r), 2)}))
 	}
 	var igwAddrs []string
@@ -323,7 +324,7 @@ func (g *gen) network() error {
 		g.resource(r, "aws_subnet", g.names[r.AwsID], body(
 			field{"vpc_id", vpc}, field{"cidr_block", quote(r.Subnet.CidrBlock)},
 			field{"availability_zone", quote(g.az(r.AvailabilityZone))},
-			field{"map_public_ip_on_launch", fmt.Sprint(r.Subnet.MapPublicIPOnLaunch)},
+			field{"map_public_ip_on_launch", strconv.FormatBool(r.Subnet.MapPublicIPOnLaunch)},
 			field{"tags", tagsHCL(g.tags(r), 2)}))
 	}
 	for _, r := range g.m.OfKind(discover.KindEIP) {
@@ -437,7 +438,7 @@ func (g *gen) securityGroups() error {
 		}
 		fs := []field{{"security_group_id", sg}, {"ip_protocol", quote(sr.Protocol)}}
 		if sr.Protocol != "-1" {
-			fs = append(fs, field{"from_port", fmt.Sprint(sr.FromPort)}, field{"to_port", fmt.Sprint(sr.ToPort)})
+			fs = append(fs, field{"from_port", strconv.Itoa(int(sr.FromPort))}, field{"to_port", strconv.Itoa(int(sr.ToPort))})
 		}
 		switch {
 		case sr.ReferencedGroupID != "":
@@ -494,7 +495,7 @@ func (g *gen) iam() error {
 		}
 		g.resource(r, "aws_iam_role", name, body(
 			field{"name", quote(r.Role.RoleName)}, field{"path", quote(r.Role.Path)},
-			field{"max_session_duration", fmt.Sprint(r.Role.MaxSessionDuration)}, field{"assume_role_policy", doc}))
+			field{"max_session_duration", strconv.Itoa(int(r.Role.MaxSessionDuration))}, field{"assume_role_policy", doc}))
 		for _, l := range g.m.Links {
 			if l.From != r.AwsID || l.Type != "attached" {
 				continue
@@ -553,7 +554,7 @@ func (g *gen) loadBalancers() error {
 		if err != nil {
 			return err
 		}
-		fs := []field{{"name", quote(tg.TGName)}, {"port", fmt.Sprint(tg.Port)}, {"protocol", quote(tg.Protocol)},
+		fs := []field{{"name", quote(tg.TGName)}, {"port", strconv.Itoa(int(tg.Port))}, {"protocol", quote(tg.Protocol)},
 			{"vpc_id", vpc}, {"target_type", quote(tg.TargetType)}}
 		if v := tg.Attributes["deregistration_delay.timeout_seconds"]; v != "" && v != "300" {
 			fs = append(fs, field{"deregistration_delay", v})
@@ -583,7 +584,7 @@ func (g *gen) loadBalancers() error {
 		if err != nil {
 			return err
 		}
-		fs := []field{{"name", quote(lb.LBName)}, {"internal", fmt.Sprint(lb.Scheme == "internal")},
+		fs := []field{{"name", quote(lb.LBName)}, {"internal", strconv.FormatBool(lb.Scheme == "internal")},
 			{"load_balancer_type", quote(lb.Type)}}
 		if len(lb.SecurityGroups) > 0 {
 			sgs, err := g.refs(lb.SecurityGroups, "id")
@@ -614,7 +615,7 @@ func (g *gen) loadBalancers() error {
 			return err
 		}
 		g.resource(r, "aws_lb_listener", fmt.Sprintf("%s_%s_%d", lbName, strings.ToLower(l.Protocol), l.Port), body(
-			field{"load_balancer_arn", "aws_lb." + lbName + ".arn"}, field{"port", fmt.Sprint(l.Port)},
+			field{"load_balancer_arn", "aws_lb." + lbName + ".arn"}, field{"port", strconv.Itoa(int(l.Port))},
 			field{"protocol", quote(l.Protocol)},
 			raw(fmt.Sprintf("  default_action {\n    type             = \"forward\"\n    target_group_arn = %s\n  }\n", tgRef))))
 	}
@@ -690,7 +691,7 @@ func (g *gen) instances() error {
 				InstanceID: r.AwsID, InstanceName: displayName(r), Device: b.DeviceName, AZ: g.az(v.AvailabilityZone)})
 			g.blocks = append(g.blocks, fmt.Sprintf("import {\n  to = %s\n  id = var.copy_results.volumes[%q]\n}\n", vaddr, vaddr))
 			g.resource(v, "aws_ebs_volume", vn, body(
-				field{"availability_zone", quote(g.az(v.AvailabilityZone))}, field{"size", fmt.Sprint(v.Volume.SizeGiB)},
+				field{"availability_zone", quote(g.az(v.AvailabilityZone))}, field{"size", strconv.Itoa(int(v.Volume.SizeGiB))},
 				field{"type", quote(v.Volume.VolumeType)}, field{"tags", tagsHCL(g.tags(v), 2)}))
 			g.resource(nil, "aws_volume_attachment", vn, body(
 				field{"device_name", quote(b.DeviceName)}, field{"volume_id", vaddr + ".id"}, field{"instance_id", addr + ".id"}))
@@ -709,7 +710,7 @@ func (g *gen) targets() error {
 			}
 			g.resource(nil, "aws_lb_target_group_attachment", g.names[r.AwsID]+"_"+g.names[t.ID], body(
 				field{"target_group_arn", "aws_lb_target_group." + g.names[r.AwsID] + ".arn"},
-				field{"target_id", "aws_instance." + g.names[t.ID] + ".id"}, field{"port", fmt.Sprint(t.Port)}))
+				field{"target_id", "aws_instance." + g.names[t.ID] + ".id"}, field{"port", strconv.Itoa(int(t.Port))}))
 		}
 	}
 	return nil
@@ -760,7 +761,7 @@ fi
 		if len(up) == 0 {
 			continue
 		}
-		j, _ := json.Marshal(up)
+		j, _ := json.Marshal(up) //nolint:errchkjson // a map of strings always encodes
 		fmt.Fprintf(&b, `python3 - <<'PY'
 import json, os
 p = %q
@@ -861,6 +862,6 @@ func CopyResultsFile(cr CopyResults) []byte {
 	if cr.Volumes == nil {
 		cr.Volumes = map[string]string{}
 	}
-	b, _ := json.MarshalIndent(map[string]CopyResults{"copy_results": cr}, "", "  ")
+	b, _ := json.MarshalIndent(map[string]CopyResults{"copy_results": cr}, "", "  ") //nolint:errchkjson // maps of strings always encode
 	return append(b, '\n')
 }

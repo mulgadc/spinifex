@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"time"
 
-	toml "github.com/pelletier/go-toml/v2"
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
 	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
@@ -26,6 +25,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/nats-io/nats.go/jetstream"
+	toml "github.com/pelletier/go-toml/v2"
 )
 
 const (
@@ -121,8 +121,11 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		return nil, fmt.Errorf("%w: cluster services are not ready", errMigrationCopyUnavailable)
 	}
 	masterKey, err := masterkey.ReadShared(filepath.Join(filepath.Dir(d.configPath), "master.key"))
-	if err != nil || len(masterKey) == 0 {
-		return nil, fmt.Errorf("%w: master key: %v", errMigrationCopyUnavailable, err)
+	if err != nil {
+		return nil, fmt.Errorf("%w: master key: %w", errMigrationCopyUnavailable, err)
+	}
+	if len(masterKey) == 0 {
+		return nil, fmt.Errorf("%w: master key is empty", errMigrationCopyUnavailable)
 	}
 	gatewayURL := migrationEndpoint(d.config.AWSGW.Host, d.config.AdvertiseIP)
 	s3URL := migrationEndpoint(d.config.Predastore.Host, d.config.AdvertiseIP)
@@ -131,7 +134,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 	}
 	caPEM, err := os.ReadFile(d.config.NATS.CACert)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read cluster CA: %v", errMigrationCopyUnavailable, err)
+		return nil, fmt.Errorf("%w: read cluster CA: %w", errMigrationCopyUnavailable, err)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {

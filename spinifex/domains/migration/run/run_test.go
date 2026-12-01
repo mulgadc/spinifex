@@ -25,7 +25,7 @@ not json at all
 {"@level":"info","@message":"aws_ebs_volume.data: Import complete","type":"apply_complete","hook":{"resource":{"addr":"aws_ebs_volume.data","resource_type":"aws_ebs_volume","resource_name":"data"},"action":"import"}}`
 
 func feed(s *Service, m *Migration, lines string, kinds map[string]generate.Planned, actions map[string]string) {
-	for _, l := range strings.Split(lines, "\n") {
+	for l := range strings.SplitSeq(lines, "\n") {
 		if e, ok := parseEvent(l); ok {
 			s.onEvent(m, e, kinds, actions)
 		}

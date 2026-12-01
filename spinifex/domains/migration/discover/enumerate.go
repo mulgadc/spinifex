@@ -157,8 +157,7 @@ func filter(name string, values ...string) ec2types.Filter {
 }
 
 func apiCode(err error) string {
-	var ae smithy.APIError
-	if errors.As(err, &ae) {
+	if ae, ok := errors.AsType[smithy.APIError](err); ok {
 		return ae.ErrorCode()
 	}
 	return ""

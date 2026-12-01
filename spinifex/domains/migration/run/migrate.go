@@ -569,4 +569,3 @@ func (s *Service) endpoint(ctx context.Context, lc localCredentials, src *discov
 	}
 	return aws.ToString(out.LoadBalancers[0].DNSName)
 }
-

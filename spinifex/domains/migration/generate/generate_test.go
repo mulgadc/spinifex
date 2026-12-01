@@ -16,7 +16,8 @@ func opts() generate.Options {
 	return generate.Options{MigrationID: "mig-1", AccountID: "000000000002", Region: "ap-southeast-2",
 		Endpoints:       generate.Endpoints{EC2: ep, ELBv2: ep, IAM: ep, STS: ep, S3: "https://192.168.0.15:8443"},
 		GuestS3Endpoint: "https://192.168.0.15:8443", CAPEM: []byte("-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n"),
-		CidrMap:         map[string]string{"203.0.113.7/32": "192.168.1.33/32"}, AZMap: map[string]string{"ap-southeast-2a": "ap-southeast-2a"}}
+		CidrMap: map[string]string{"203.0.113.7/32": "192.168.1.33/32"},
+		AZMap:   map[string]string{"ap-southeast-2a": "ap-southeast-2a"}}
 }
 
 func shop(t *testing.T) (*discover.Map, *generate.Project) {

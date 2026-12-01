@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -162,7 +163,7 @@ func snake(s string) string {
 func attributes(r discover.Resource) map[string]string {
 	out := map[string]string{}
 	typed := map[string]any{}
-	raw, _ := json.Marshal(r)
+	raw, _ := json.Marshal(r) //nolint:errchkjson // a plain struct of strings, numbers and slices always encodes
 	_ = json.Unmarshal(raw, &typed)
 	skip := map[string]bool{"document": true, "assume_role_policy": true, "public_key": true, "user_data": true}
 	for k, v := range typed {
@@ -181,7 +182,7 @@ func attributes(r discover.Resource) map[string]string {
 					out[key] = x
 				}
 			case bool:
-				out[key] = fmt.Sprint(x)
+				out[key] = strconv.FormatBool(x)
 			case float64:
 				out[key] = fmt.Sprint(x)
 			case []any:
@@ -199,7 +200,7 @@ func attributes(r discover.Resource) map[string]string {
 	}
 	maps.Copy(out, r.Other)
 	if r.Volume != nil {
-		out["size"], out["type"] = fmt.Sprint(r.Volume.SizeGiB), r.Volume.VolumeType
+		out["size"], out["type"] = strconv.Itoa(int(r.Volume.SizeGiB)), r.Volume.VolumeType
 	}
 	if r.Subnet != nil {
 		out["availability_zone"] = r.AvailabilityZone

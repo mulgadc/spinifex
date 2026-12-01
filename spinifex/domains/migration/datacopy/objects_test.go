@@ -3,7 +3,7 @@ package datacopy
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // S3 ETags are MD5
+	"crypto/md5"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -24,17 +24,17 @@ func etagOf(data []byte, part int64) string {
 		part = 1 << 62
 	}
 	if int64(len(data)) <= part {
-		s := md5.Sum(data) //nolint:gosec // S3 ETag
+		s := md5.Sum(data)
 		return `"` + hex.EncodeToString(s[:]) + `"`
 	}
 	var all []byte
 	n := 0
 	for off := int64(0); off < int64(len(data)); off += part {
-		s := md5.Sum(data[off:min(off+part, int64(len(data)))]) //nolint:gosec // S3 ETag
+		s := md5.Sum(data[off:min(off+part, int64(len(data)))])
 		all = append(all, s[:]...)
 		n++
 	}
-	s := md5.Sum(all) //nolint:gosec // S3 ETag
+	s := md5.Sum(all)
 	return fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(s[:]), n)
 }
 

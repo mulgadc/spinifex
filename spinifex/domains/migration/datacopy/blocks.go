@@ -112,9 +112,7 @@ func (c BlockCopy) Run(ctx context.Context, snapshotID string) (BlockStats, erro
 		errOnce.Do(func() { firstErr = err; cancel() })
 	}
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			back := make([]byte, st.BlockSize)
 			for b := range jobs {
 				data, err := c.getBlock(ctx, snapshotID, b)
@@ -144,7 +142,7 @@ func (c BlockCopy) Run(ctx context.Context, snapshotID string) (BlockStats, erro
 				bytesDone.Add(int64(len(data)))
 				report()
 			}
-		}()
+		})
 	}
 feed:
 	for _, b := range blocks {

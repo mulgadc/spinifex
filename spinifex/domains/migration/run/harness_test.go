@@ -3,7 +3,7 @@ package run
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // S3 ETags are MD5
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
@@ -406,7 +406,7 @@ func (f *fakeLocal) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...fun
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.objects[aws.ToString(in.Bucket)][aws.ToString(in.Key)] = b
-	sum := md5.Sum(b) //nolint:gosec // S3 ETags are MD5
+	sum := md5.Sum(b)
 	return &s3.PutObjectOutput{ETag: aws.String(fmt.Sprintf(`"%x"`, sum))}, nil
 }
 

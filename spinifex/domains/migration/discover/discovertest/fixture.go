@@ -17,8 +17,9 @@ func Shop() *discover.Map {
 				InstanceType: "t3.micro", ImageID: "ami-0aaa", SubnetID: "subnet-priv", VpcID: "vpc-1",
 				SecurityGroups: []string{"sg-web"}, PrivateIP: ip, RootDeviceName: "/dev/sda1",
 				InstanceProfileARN: "arn:aws:iam::111122223333:instance-profile/shop-web",
-				HTTPTokens: "required", HTTPHopLimit: 2, BlockDevices: bd, Architecture: "x86_64",
-				PlatformDetails: "Linux/UNIX", State: "running",
+				HTTPTokens:         "required", HTTPHopLimit: 2, BlockDevices: bd, Architecture: "x86_64",
+				PlatformDetails: "Linux/UNIX",
+				State:           "running",
 				UserData: discover.UserDataHints{Present: true,
 					ConfigFiles: []discover.ConfigFile{{Path: "/etc/shop/shop.json", Keys: []string{"bucket", "ca_bundle", "db_host", "region", "s3_endpoint"}}},
 					Units:       []string{"shop.service"}}}}
@@ -93,7 +94,7 @@ func Shop() *discover.Map {
 			{AwsID: "arn:aws:elasticloadbalancing:ap-southeast-2:111122223333:listener/net/shop/abc/l1", Kind: discover.KindListener,
 				TerraformType: "aws_lb_listener", Listener: &discover.Listener{
 					LoadBalancerARN: "arn:aws:elasticloadbalancing:ap-southeast-2:111122223333:loadbalancer/net/shop/abc",
-					Port: 80, Protocol: "TCP", DefaultActions: []discover.ListenerAction{{Type: "forward",
+					Port:            80, Protocol: "TCP", DefaultActions: []discover.ListenerAction{{Type: "forward",
 						TargetGroupARN: "arn:aws:elasticloadbalancing:ap-southeast-2:111122223333:targetgroup/shop-web/def"}}}},
 			{AwsID: "arn:aws:elasticloadbalancing:ap-southeast-2:111122223333:targetgroup/shop-web/def", Kind: discover.KindTargetGroup,
 				TerraformType: "aws_lb_target_group", Name: "shop-web", Tags: tags("shop-web-tg"), TargetGroup: &discover.TargetGroup{

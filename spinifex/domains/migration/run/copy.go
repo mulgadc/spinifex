@@ -392,6 +392,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 // guardedBlocks stops a block write that the guard refuses.
 type guardedBlocks struct {
 	datacopy.BlockTarget
+
 	t *task
 }
 
@@ -537,7 +538,9 @@ func (t *task) copyBucket(i int) (err error) {
 				return
 			}
 			last = time.Now()
-			t.setBucket(i, func(b *BucketCopy) { b.ObjectsTotal, b.ObjectsCopied, b.BytesCopied = st.Objects, st.Done, st.BytesDone })
+			t.setBucket(i, func(b *BucketCopy) {
+				b.ObjectsTotal, b.ObjectsCopied, b.BytesCopied = st.Objects, st.Done, st.BytesDone
+			})
 		}}.Run(t.ctx, b.SourceBucket, b.TargetBucket)
 	t.setBucket(i, func(b *BucketCopy) {
 		b.ObjectsTotal, b.ObjectsCopied, b.BytesCopied, b.TagsNotCopied = st.Objects, st.Done, st.BytesDone, st.TagsNotCopied
@@ -591,6 +594,7 @@ func (t *task) addDifferences(bucket string, st datacopy.ObjectStats) {
 // guardedObjects stops an object write that the guard refuses.
 type guardedObjects struct {
 	datacopy.ObjectTarget
+
 	t *task
 }
 
@@ -607,4 +611,3 @@ func (g guardedObjects) PutObjectTagging(ctx context.Context, in *s3.PutObjectTa
 	}
 	return g.ObjectTarget.PutObjectTagging(ctx, in, optFns...)
 }
-

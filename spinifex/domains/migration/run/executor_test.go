@@ -304,8 +304,8 @@ func TestADR0003S7_CopyNeverDeletesTargets(t *testing.T) {
 		}
 	}
 	for _, e := range h.exp.log {
-		if strings.HasPrefix(e, "publish:") {
-			vol := strings.TrimSuffix(strings.TrimPrefix(e, "publish:"), "@node-a")
+		if rest, ok := strings.CutPrefix(e, "publish:"); ok {
+			vol := strings.TrimSuffix(rest, "@node-a")
 			assert.True(t, h.exp.logged("unpublish:"+vol+"@node-a"), "export of %s is closed", vol)
 		}
 	}

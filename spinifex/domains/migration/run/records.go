@@ -59,6 +59,7 @@ type Assessment struct {
 // VolumeCopy is the progress of one EBS volume.
 type VolumeCopy struct {
 	generate.CopyItem
+
 	SourceSnapshotID string  `json:"sourceSnapshotId,omitempty"`
 	Name             string  `json:"name"`
 	Status           string  `json:"status"`

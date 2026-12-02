@@ -86,3 +86,19 @@ func TestCheckBucket(t *testing.T) {
 	require.ErrorIs(t, objectprovider.CheckKey(""), objectprovider.ErrInvalidArgument)
 	require.NoError(t, objectprovider.CheckKey("a/b..c/.d"), "dots inside a segment are safe")
 }
+
+func TestMemoryListingHoldsOnlyListingFields(t *testing.T) {
+	store := objectprovider.NewMemoryObjectStore("r")
+	_, err := store.CreateBucket(t.Context(), objectprovider.CreateBucketRequest{Bucket: "b"})
+	require.NoError(t, err)
+	_, err = store.PutObject(t.Context(), objectprovider.PutObjectRequest{
+		Bucket: "b", Key: "k", Body: bytes.NewReader([]byte("v")), Size: 1, ContentType: "text/plain", Metadata: map[string]string{"a": "b"},
+	})
+	require.NoError(t, err)
+	resp, err := store.ListObjects(t.Context(), objectprovider.ListObjectsRequest{Bucket: "b"})
+	require.NoError(t, err)
+	require.Len(t, resp.Objects, 1)
+	assert.Empty(t, resp.Objects[0].ContentType, "S3 listings carry no content type")
+	assert.Nil(t, resp.Objects[0].Metadata, "S3 listings carry no user metadata")
+	assert.Equal(t, int64(1), resp.Objects[0].Size)
+}

@@ -231,7 +231,8 @@ func (m *MemoryObjectStore) ListObjects(ctx context.Context, req ListObjectsRequ
 		if isPrefix {
 			resp.CommonPrefixes = append(resp.CommonPrefixes, entry)
 		} else {
-			resp.Objects = append(resp.Objects, b.objects[key].describe(key))
+			obj := b.objects[key]
+			resp.Objects = append(resp.Objects, Object{Key: key, Size: int64(len(obj.data)), ETag: obj.etag, LastModified: obj.modified})
 		}
 		last = entry
 	}

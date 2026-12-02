@@ -164,10 +164,14 @@ func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
 		return aws.Config{}, err
 	}
 	// No http.Client.Timeout: it includes the body read, so it fails a large
-	// transfer that makes progress. A span only when the caller has a trace.
-	awsCfg.HTTPClient = &http.Client{Transport: otelhttp.NewTransport(transport, otelhttp.WithFilter(func(r *http.Request) bool {
-		return trace.SpanFromContext(r.Context()).SpanContext().IsValid()
-	}))}
+	// transfer that makes progress. No redirect is followed, because it would
+	// send the signed headers to another origin. A span only with a trace.
+	awsCfg.HTTPClient = &http.Client{
+		Transport: otelhttp.NewTransport(transport, otelhttp.WithFilter(func(r *http.Request) bool {
+			return trace.SpanFromContext(r.Context()).SpanContext().IsValid()
+		})),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	return awsCfg, nil
 }
 

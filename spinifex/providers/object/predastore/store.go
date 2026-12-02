@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -143,7 +144,7 @@ func source(read StatusSource) StatusSource {
 // It needs no Predastore credentials. A read error is HealthUnavailable, and a
 // cluster that is not healthy is HealthDegraded.
 func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *objectprovider.Status {
-	status := &objectprovider.Status{Provider: "predastore", Endpoint: endpoint}
+	status := &objectprovider.Status{Provider: "predastore", Endpoint: withoutUserInfo(endpoint)}
 	start := time.Now()
 	cluster, err := source(read)(ctx)
 	status.Latency = time.Since(start)
@@ -163,6 +164,17 @@ func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *object
 	}
 	status.Details = clusterSections(cluster, health)
 	return status
+}
+
+// withoutUserInfo removes any user information from a URL endpoint, so that
+// a status never shows a credential.
+func withoutUserInfo(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.User == nil {
+		return endpoint
+	}
+	u.User = nil
+	return u.String()
 }
 
 // clusterSections formats cells as the storage status command prints them:

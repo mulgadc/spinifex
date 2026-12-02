@@ -11,18 +11,18 @@ import (
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 )
 
-// codeErrors maps S3 error codes to sentinels. A code not here falls back to
-// the HTTP status in mapError.
+// codeErrors maps S3 error codes to sentinels; other codes fall back to the
+// HTTP status. NotFound is a HEAD 404, which has no body. A conditional
+// request conflict is a concurrent operation on the key, not a refusal.
 var codeErrors = map[string]error{
-	"NoSuchKey": objectprovider.ErrNoSuchKey,
-	// A HEAD has no body, so a missing key arrives as a bare 404.
+	"NoSuchKey":                  objectprovider.ErrNoSuchKey,
 	"NotFound":                   objectprovider.ErrNoSuchKey,
 	"NoSuchBucket":               objectprovider.ErrNoSuchBucket,
 	"BucketAlreadyOwnedByYou":    objectprovider.ErrBucketAlreadyOwned,
 	"BucketAlreadyExists":        objectprovider.ErrBucketAlreadyExists,
 	"BucketNotEmpty":             objectprovider.ErrBucketNotEmpty,
 	"PreconditionFailed":         objectprovider.ErrPreconditionFailed,
-	"ConditionalRequestConflict": objectprovider.ErrPreconditionFailed,
+	"ConditionalRequestConflict": objectprovider.ErrUnavailable,
 	"InvalidArgument":            objectprovider.ErrInvalidArgument,
 	"InvalidBucketName":          objectprovider.ErrInvalidArgument,
 	"InvalidRequest":             objectprovider.ErrInvalidArgument,

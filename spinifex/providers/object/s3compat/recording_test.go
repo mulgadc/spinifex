@@ -175,7 +175,7 @@ func TestErrorMapping(t *testing.T) {
 		want   error
 	}{
 		{http.StatusPreconditionFailed, "PreconditionFailed", objectprovider.ErrPreconditionFailed},
-		{http.StatusConflict, "ConditionalRequestConflict", objectprovider.ErrPreconditionFailed},
+		{http.StatusConflict, "ConditionalRequestConflict", objectprovider.ErrUnavailable},
 		{http.StatusForbidden, "AccessDenied", objectprovider.ErrAccessDenied},
 		{http.StatusForbidden, "SomeOtherDenial", objectprovider.ErrAccessDenied},
 		{http.StatusNotFound, "NoSuchBucket", objectprovider.ErrNoSuchBucket},
@@ -382,4 +382,19 @@ func TestGetStatusResponseHeaderTimeoutIsUnavailable(t *testing.T) {
 	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, objectprovider.HealthUnavailable, status.Health, "%+v", status.Details)
+}
+
+func TestRedirectIsNotFollowed(t *testing.T) {
+	other, otherURL := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherURL+r.URL.Path, http.StatusTemporaryRedirect)
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+	_, err := store.HeadObject(t.Context(), objectprovider.HeadObjectRequest{Bucket: "b", Key: "k"})
+	require.Error(t, err)
+	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+	require.NoError(t, err)
+	assert.NotEqual(t, objectprovider.HealthHealthy, status.Health)
+	assert.Empty(t, other.all(), "signed headers must not reach another origin")
 }

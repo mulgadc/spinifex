@@ -203,3 +203,8 @@ func TestNewRefusesUserInfoInHost(t *testing.T) {
 	require.ErrorIs(t, err, objectprovider.ErrInvalidArgument)
 	assert.NotContains(t, err.Error(), "hunter2")
 }
+
+func TestReadStatusHidesUserInfo(t *testing.T) {
+	status := predastore.ReadStatus(t.Context(), "https://user:hunter2@gateway.example.test:8443", fixedSource(healthyCluster(), nil))
+	assert.Equal(t, "https://gateway.example.test:8443", status.Endpoint)
+}

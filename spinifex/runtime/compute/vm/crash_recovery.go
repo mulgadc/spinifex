@@ -168,6 +168,8 @@ func (m *Manager) HandleCrash(instance *VM, waitErr error) {
 				"instance", instance.ID, "err", err)
 		}
 	}
+	// QEMU has exited, so its pair is free and a restart allocates a new one.
+	m.retireGuest(instance.ID)
 
 	if err := m.writeRunningState(); err != nil {
 		slog.Error("Failed to persist state after crash handling",

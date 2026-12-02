@@ -81,7 +81,7 @@ else
     fail "did not install the module (rc $RC): $(cat "$CALLS") $OUT"
 fi
 for path in /var/lib/spinifex/wait-for-nats.sh /var/lib/spinifex/nats-js-watchdog.sh /swapfile /etc/ipsec.secrets \
-    /usr/local/bin/spx /run/spinifex /run/spinifex/nbd; do
+    /usr/local/bin/spx /run/spinifex /run/spinifex/nbd /var/lib/spinifex/uefi; do
     if grep '^restorecon -F -i ' "$CALLS" | tr ' ' '\n' | grep -qx "$path"; then
         pass "relabels $path"
     else
@@ -145,6 +145,35 @@ for re in '/run/spinifex/.+' '/var/lib/spinifex/uefi/.+'; do
         fail "the module does not give $re the <<none>> context"
     fi
 done
+
+# Guest QEMU in svirt_t needs these to reach its UEFI store and its volumes.
+for rule in '(filecon "/var/lib/spinifex/uefi" dir (system_u object_r virt_image_t ((s0) (s0))))' \
+    '(type spinifex_nbd_t)' \
+    '(roletype system_r spinifex_nbd_t)' \
+    '(allow unconfined_service_t spinifex_nbd_t (process (transition)))' \
+    '(allow unconfined_service_t spinifex_nbd_t (process2 (nnp_transition)))' \
+    '(allow spinifex_nbd_t bin_t (file (entrypoint)))' \
+    '(allow svirt_t spinifex_nbd_t (unix_stream_socket (connectto)))'; do
+    if grep -qxF "$rule" "$BUILD/selinux/spinifex.cil"; then
+        pass "the module has $rule"
+    else
+        fail "the module does not have $rule"
+    fi
+done
+
+# A guest may connect to nbdkit only, never to every unconfined service.
+if grep -q 'svirt_t unconfined_service_t (unix_stream_socket' "$BUILD/selinux/spinifex.cil"; then
+    fail "the module lets svirt_t connect to unconfined_service_t"
+else
+    pass "the module does not let svirt_t connect to unconfined_service_t"
+fi
+
+# The domain that viperblock puts on nbdkit is the one the module declares.
+if grep -qF '"system_u:system_r:spinifex_nbd_t:s0-s0:c0.c1023"' "$BUILD/../spinifex/runtime/host/selinux/selinux.go"; then
+    pass "viperblock starts nbdkit in the declared domain"
+else
+    fail "the nbdkit label in selinux.go does not name spinifex_nbd_t"
+fi
 
 mkdir -p "$TMP/empty"
 run_case nocil on "$TMP/empty" yes

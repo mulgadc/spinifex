@@ -279,6 +279,26 @@ jobs:
             "${RUNNER_TEMP}/spinifex-distro.tar.gz" \
             --test-tar "${RUNNER_TEMP}/spinifex-tests.tar"
 
+      # The Oracle Linux gold image boots enforcing. Each node records the cell
+      # start and samples the label of each guest QEMU for the gate below.
+      - name: SELinux cell start (Oracle Linux)
+        id: selinux_start
+        if: startsWith(matrix.host, 'oracle-')
+        working-directory: mulga/scripts/tofu-cluster
+        run: |
+          set -euo pipefail
+          INVENTORY=$(tofu output -json inventory)
+          SSH_KEY=$(echo "$INVENTORY" | jq -r '.ssh_key_path'); SSH_KEY="${SSH_KEY/#\~/$HOME}"
+          NODE_COUNT=$(echo "$INVENTORY" | jq -e '.nodes | length')
+          [ "$NODE_COUNT" -gt 0 ] || { echo "::error::inventory lists no nodes"; exit 1; }
+          CELL_SH="${GITHUB_WORKSPACE}/spinifex/.github/scripts/selinux-cell.sh"
+          for i in $(seq 0 $((NODE_COUNT - 1))); do
+            IP=$(echo "$INVENTORY" | jq -r ".nodes[$i].wan_ip")
+            ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i "$SSH_KEY" "tf-user@${IP}" \
+              'sudo mkdir -p /var/lib/spinifex-ci && sudo tee /var/lib/spinifex-ci/selinux-cell.sh >/dev/null &&
+               sudo bash /var/lib/spinifex-ci/selinux-cell.sh start' < "$CELL_SH"
+          done
+
       - name: Run Single Node E2E
         if: matrix.topo == 'single' && matrix.extra == '' && matrix.suite == ''
         working-directory: mulga/scripts/tofu-cluster
@@ -737,6 +757,50 @@ jobs:
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then echo "reboot: FAILED" >> "${ARTIFACT_DIR}/suite-status.txt"; fi
           exit $rc
+
+      # No denial from the cell start to the end of the workload, and each guest
+      # QEMU sampled ran in svirt_t with a pair of its own. dontaudit stays on.
+      - name: SELinux zero-AVC gate (Oracle Linux)
+        if: "!cancelled() && steps.selinux_start.outcome == 'success'"
+        working-directory: mulga/scripts/tofu-cluster
+        run: |
+          set -uo pipefail
+          mkdir -p "${ARTIFACT_DIR}"
+          INVENTORY=$(tofu output -json inventory) || { echo "::error::no tofu inventory; no node checked"; exit 1; }
+          SSH_KEY=$(echo "$INVENTORY" | jq -er '.ssh_key_path') || { echo "::error::inventory has no ssh_key_path"; exit 1; }
+          SSH_KEY="${SSH_KEY/#\~/$HOME}"
+          NODE_COUNT=$(echo "$INVENTORY" | jq -e '.nodes | length')
+          if ! [ "${NODE_COUNT:-0}" -gt 0 ] 2>/dev/null; then
+            echo "::error::inventory lists no nodes; no node checked"; exit 1
+          fi
+          FAIL=0
+          for i in $(seq 0 $((NODE_COUNT - 1))); do
+            IP=$(echo "$INVENTORY" | jq -er ".nodes[$i].wan_ip") || { echo "::error::node $i has no wan_ip"; FAIL=1; continue; }
+            ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i "$SSH_KEY" "tf-user@${IP}" \
+              'sudo bash /var/lib/spinifex-ci/selinux-cell.sh gate' 2>&1 | tee -a "${ARTIFACT_DIR}/selinux-gate.txt"
+            [ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1
+          done
+          exit $FAIL
+
+      # The probes cause denials on purpose, so they run after the gate's window
+      # closes and check the audit log holds only the denials they caused.
+      - name: SELinux guest isolation probes (Oracle Linux)
+        if: "!cancelled() && steps.selinux_start.outcome == 'success' && matrix.topo == 'single' && matrix.extra == '' && matrix.suite == ''"
+        working-directory: mulga/scripts/tofu-cluster
+        run: |
+          set -euo pipefail
+          INVENTORY=$(tofu output -json inventory)
+          WAN_IP=$(echo "$INVENTORY" | jq -r '.nodes[0].wan_ip')
+          SSH_KEY=$(echo "$INVENTORY" | jq -r '.ssh_key_path'); SSH_KEY="${SSH_KEY/#\~/$HOME}"
+          ssh -tt -o StrictHostKeyChecking=no -i "$SSH_KEY" tf-user@${WAN_IP} \
+            "set -u; mkdir -p '${ARTIFACT_DIR}'; cd \$HOME/e2e-tests/_bin; \
+             GITHUB_ACTIONS=true FORCE_COLOR=1 SPINIFEX_E2E=1 SPINIFEX_MODE=single SPINIFEX_E2E_SVIRT_ISOLATION=1 \
+               ARTIFACT_DIR='${ARTIFACT_DIR}' \
+               ./single.test -test.v -test.timeout=30m -test.run '^TestSELinuxGuestIsolation\$' \
+               2>&1 | tee '${ARTIFACT_DIR}/test-selinux-isolation.log'; \
+             rc=\${PIPESTATUS[0]}; \
+             if [ \$rc -ne 0 ]; then echo 'selinux-isolation: FAILED' >> '${ARTIFACT_DIR}/suite-status.txt'; fi; \
+             exit \$rc"
 
       - name: Sample runner-host load (after)
         if: always()

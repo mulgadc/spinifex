@@ -26,6 +26,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	"github.com/mulgadc/viperblock/types"
 	"github.com/mulgadc/viperblock/viperblock"
 	"github.com/mulgadc/viperblock/viperblock/backends/s3"
@@ -208,10 +209,18 @@ type Config struct {
 	// at a fabricated directory.
 	procRoot string
 
+	// labeler labels export sockets for the guest that opens them. Nil means
+	// the running kernel.
+	labeler selinux.Labeler
+
 	// terminateNbdkit overrides how a reaped nbdkit is sent SIGTERM. Nil means
 	// sigtermProcess. Tests whose /proc entries are fabricated inject here, so a
 	// fake PID never reaches a real process.
 	terminateNbdkit func(pid int) error
+
+	// killNbdkit overrides how unmount kills nbdkit and waits for its exit. Nil
+	// means hostprocess.ForceKillProcess. Tests inject a kill that fails.
+	killNbdkit func(pid int, wait time.Duration) error
 
 	// sealVolume overrides how a detached volume is sealed to predastore.
 	// Nil means sealVolumeVB, the real seal. Tests that need a seal to FAIL
@@ -356,6 +365,33 @@ func (cfg *Config) procScanRoot() string {
 		return "/proc"
 	}
 	return cfg.procRoot
+}
+
+// exportLabeler returns cfg.labeler, or the running kernel's.
+func (cfg *Config) exportLabeler() selinux.Labeler {
+	if cfg.labeler != nil {
+		return cfg.labeler
+	}
+	return selinux.Host{}
+}
+
+// startNbdkit starts nbdkit in its own SELinux domain where sVirt is active,
+// so guests may connect to it and to no other service.
+func (cfg *Config) startNbdkit(cmd *exec.Cmd) error {
+	l := cfg.exportLabeler()
+	if !l.Active() {
+		return cmd.Start()
+	}
+	return l.StartLabelled(cmd, selinux.NBDKitLabel)
+}
+
+// forceKill kills pid and waits for it to exit through cfg.killNbdkit, or the
+// real kill when none is set.
+func (cfg *Config) forceKill(pid int) error {
+	if cfg.killNbdkit != nil {
+		return cfg.killNbdkit(pid, cfg.exportKillWait())
+	}
+	return hostprocess.ForceKillProcess(pid, cfg.exportKillWait())
 }
 
 // terminateProcess sends pid SIGTERM through cfg.terminateNbdkit, or the real

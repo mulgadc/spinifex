@@ -3,7 +3,6 @@ package command_test
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,21 +16,21 @@ var policyOwners = map[string]bool{
 	filepath.Join("spinifex", "domains", "network", "host", "run.go"):       true,
 }
 
-// repoRoot walks up from this test file to the directory holding go.mod.
+// repoRoot walks up from the package directory to the directory holding go.mod.
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	_, self, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	dir := filepath.Dir(self)
+	dir := wd
 	for range 8 {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
 			return dir
 		}
 		dir = filepath.Dir(dir)
 	}
-	t.Fatalf("go.mod not found above %s", self)
+	t.Fatalf("go.mod not found above %s", wd)
 	return ""
 }
 

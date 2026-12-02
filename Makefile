@@ -278,8 +278,14 @@ install-microvm: $(MICROVM_ARTIFACTS) $(QBOOT_ARTIFACTS) ## Install microVM arti
 # -Otarget keeps each gate's output in one block instead of interleaving them.
 # The shell suites mostly wait rather than compute, so they run beside the -j2
 # Go gates instead of taking one of their two slots.
+# Without -trimpath, Go keys its cache on each package's absolute directory, so a
+# new worktree recompiles and retests everything. The effective GOFLAGS follows
+# it, so a saved or process -trimpath=false still turns it off.
+PREFLIGHT_GOFLAGS = $(strip -trimpath $(shell go env GOFLAGS))
+
 preflight:
-	@sh_log=$$(mktemp); trap 'rm -f "$$sh_log"' EXIT; \
+	@export GOFLAGS='$(PREFLIGHT_GOFLAGS)'; \
+	sh_log=$$(mktemp); trap 'rm -f "$$sh_log"' EXIT; \
 	$(MAKE) --no-print-directory QUIET=1 test-build-scripts > "$$sh_log" 2>&1 & sh_pid=$$!; \
 	$(MAKE) --no-print-directory -j2 -Otarget QUIET=1 lint govulncheck test-cover diff-coverage test-harness; go_rc=$$?; \
 	wait $$sh_pid; sh_rc=$$?; \

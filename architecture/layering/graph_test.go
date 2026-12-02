@@ -3,7 +3,6 @@
 package layering
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/build/constraint"
@@ -12,7 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,12 +49,12 @@ func shortName(full string) string {
 }
 
 func moduleRoot() (string, error) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		return "", errors.New("cannot locate test source")
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
 	}
-	// architecture/layering/graph_test.go -> module root.
-	return filepath.Abs(filepath.Join(filepath.Dir(file), "..", ".."))
+	// go test runs in architecture/layering; the module root is two up.
+	return filepath.Abs(filepath.Join(wd, "..", ".."))
 }
 
 // excludedTopDirs hold no production code: tests/ is test-only, docs/ only

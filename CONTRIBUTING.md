@@ -74,6 +74,8 @@ The web console additionally needs `pnpm` and the Node.js version pinned in `spi
 | `make test-integration` | Run the real gateway router against embedded NATS JetStream. |
 | `make preflight` | Run the pre-commit gate: lint, `govulncheck`, coverage, and manifest and script checks. Must pass. |
 
+`make preflight` runs Go with `-trimpath`, so worktrees at different paths share one build and test cache. Set `GOFLAGS=-trimpath=false` to turn it off. Under `-trimpath`, `runtime.Caller` gives a module path and not a file path, so a test finds its files from its working directory (`os.Getwd()`), which `go test` sets to the package directory.
+
 Follow the services with `journalctl -u 'spinifex-*' -f`.
 
 The web console lives in `spinifex/runtime/roles/spinifexui/frontend/` (`pnpm install`, `pnpm dev`, `pnpm lint`, `pnpm test`). `spx` embeds its checked-in `dist/`, so run `make build-ui` and commit the rebuilt `dist/` with your change.

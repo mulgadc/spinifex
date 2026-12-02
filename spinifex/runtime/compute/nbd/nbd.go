@@ -45,7 +45,13 @@ type NBDKitConfig struct {
 
 	CacheSize int  `json:"cache_size"`
 	ShardWAL  bool `json:"shardwal"` // Enable sharded WAL (default false)
-	UseTCP    bool `json:"use_tcp"`  // If true, use TCP transport; otherwise use Unix socket
+
+	// ReadCacheDir and ReadCacheMB give the plugin its local read cache. Both
+	// are sent only when the directory is set and the cap is above zero.
+	ReadCacheDir string `json:"read_cache_dir"`
+	ReadCacheMB  int64  `json:"read_cache_mb"`
+
+	UseTCP bool `json:"use_tcp"` // If true, use TCP transport; otherwise use Unix socket
 
 	// EncryptionKeyFile is the path to the shared AES-256 master key. When set,
 	// it is forwarded to the viperblock plugin so encrypted volumes open with
@@ -142,6 +148,9 @@ func (cfg *NBDKitConfig) buildArgs() ([]string, error) {
 	}
 	if cfg.WALBaseDir != "" {
 		pluginArgs = append(pluginArgs, fmt.Sprintf("wal_base_dir=%s", cfg.WALBaseDir))
+	}
+	if cfg.ReadCacheDir != "" && cfg.ReadCacheMB > 0 {
+		pluginArgs = append(pluginArgs, "read_cache_dir="+cfg.ReadCacheDir, fmt.Sprintf("read_cache_mb=%d", cfg.ReadCacheMB))
 	}
 	if len(cfg.FallbackHosts) > 0 {
 		pluginArgs = append(pluginArgs, "fallback_hosts="+strings.Join(cfg.FallbackHosts, ","))

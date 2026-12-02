@@ -336,6 +336,8 @@ var viperblockStartCmd = &cobra.Command{
 			gcEnabled = *nodeConfig.Viperblock.GCEnabled
 		}
 
+		readCache := nodeConfig.Viperblock.ReadCache == nil || *nodeConfig.Viperblock.ReadCache
+
 		encryptionKeyFile := nodeConfig.Viperblock.EncryptionKeyFile
 		if envKey := viper.GetString("viperblock-encryption-key-file"); envKey != "" {
 			encryptionKeyFile = envKey
@@ -360,6 +362,8 @@ var viperblockStartCmd = &cobra.Command{
 			ShardWAL:          shardWAL,
 			GCEnabled:         gcEnabled,
 			WALBaseDir:        nodeConfig.Viperblock.WALBaseDir,
+			ReadCache:         readCache,
+			ReadCacheDir:      nodeConfig.Viperblock.ReadCacheDir,
 			EncryptionKeyFile: encryptionKeyFile,
 			Threads:           nodeConfig.EBS.ResolvedThreads(),
 			CacheSizeMB:       nodeConfig.EBS.ResolvedCacheSizeMB(),

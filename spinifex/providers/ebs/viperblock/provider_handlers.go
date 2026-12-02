@@ -1712,6 +1712,9 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		return ebsResponse, err
 	}
 
+	readCacheDir, readCacheMB := cfg.reserveReadCache(ctx, volumeName, vb.GetVolumeSize(), readOnly)
+	defer cfg.releaseReadCache(volumeName)
+
 	useTCP := cfg.NBDTransport == NBDTransportTCP
 
 	var nbdURI string
@@ -1777,6 +1780,8 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		ShardWAL:          cfg.ShardWAL,
 		GCEnabled:         cfg.GCEnabled,
 		WALBaseDir:        cfg.WALBaseDir,
+		ReadCacheDir:      readCacheDir,
+		ReadCacheMB:       readCacheMB,
 		EncryptionKeyFile: cfg.EncryptionKeyFile,
 		ReadOnly:          readOnly,
 		Threads:           cfg.Threads,
@@ -1864,15 +1869,16 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 
 	cfg.mu.Lock()
 	cfg.MountedVolumes = append(cfg.MountedVolumes, MountedVolume{
-		Name:      volumeName,
-		Port:      nbdPort,
-		Socket:    nbdSocket,
-		NBDURI:    nbdURI,
-		PID:       pid,
-		VB:        vb,
-		OwnerSubs: ownerSubs,
-		ReadOnly:  readOnly,
-		Lease:     lease,
+		Name:        volumeName,
+		Port:        nbdPort,
+		Socket:      nbdSocket,
+		NBDURI:      nbdURI,
+		PID:         pid,
+		VB:          vb,
+		OwnerSubs:   ownerSubs,
+		ReadOnly:    readOnly,
+		Lease:       lease,
+		ReadCacheMB: readCacheMB,
 	})
 	cfg.mu.Unlock()
 
@@ -1982,6 +1988,9 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 		// caller seeing "not found" and mistaking a failed seal for a
 		// completed one.
 		if ebsResponse.Error == "" {
+			// The read cache lock spans the removal, so no mount is admitted
+			// between the volume leaving MountedVolumes and its cap moving.
+			cfg.readCacheMu.Lock()
 			cfg.mu.Lock()
 			for i, volume := range cfg.MountedVolumes {
 				if volume.Name == matched.Name {
@@ -1990,6 +1999,8 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 				}
 			}
 			cfg.mu.Unlock()
+			cfg.noteReadCacheDetachLocked(matched.Name, matched.ReadCacheMB)
+			cfg.readCacheMu.Unlock()
 
 			// The export is gone, so the volume may be opened elsewhere. A
 			// failed seal keeps the entry, and so keeps the lease, because the
@@ -2203,6 +2214,7 @@ func releaseStaleMount(ctx context.Context, cfg *Config, volumeName string) erro
 		return nil
 	}
 
+	cfg.readCacheMu.Lock()
 	cfg.mu.Lock()
 	var matched MountedVolume
 	found := false
@@ -2214,6 +2226,10 @@ func releaseStaleMount(ctx context.Context, cfg *Config, volumeName string) erro
 		}
 	}
 	cfg.mu.Unlock()
+	if found {
+		cfg.noteReadCacheDetachLocked(matched.Name, matched.ReadCacheMB)
+	}
+	cfg.readCacheMu.Unlock()
 	if !found {
 		return nil
 	}

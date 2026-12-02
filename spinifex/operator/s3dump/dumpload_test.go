@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -497,6 +500,91 @@ func TestLoadFailureReport(t *testing.T) {
 	assert.Equal(t, writtenKeys(&saved), writtenKeys(rep))
 	assert.Zero(t, dst.deletes.Load(), "a failed load deletes nothing")
 	assert.Len(t, contents(t, dst)["alpha"], 2)
+	require.Len(t, saved.Uncertain, 1, "the failed write is listed for the operator to check")
+	assert.NotContains(t, writtenKeys(&saved), saved.Uncertain[0].Bucket+"/"+saved.Uncertain[0].Key)
+}
+
+func TestLoadRefusesKeysThatLoseTheirSlash(t *testing.T) {
+	src := newStore()
+	mkBucket(t, src, "alpha")
+	put(t, src, "alpha", "dir/", nil, "", nil)
+	put(t, src, "alpha", "dir/file", []byte("x"), "", nil)
+	data := dump(t, src, dumpOpts("s3://alpha"), false)
+
+	dst := &hookStore{ObjectStore: newStore()}
+	_, err := load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{DropsTrailingSlash: true})
+	require.ErrorIs(t, err, s3dump.ErrTrailingSlash)
+	assert.Contains(t, err.Error(), "alpha/dir/")
+	assert.Zero(t, dst.creates.Load(), "the refusal comes before any write")
+	assert.Zero(t, dst.puts.Load())
+
+	exclude := []s3dump.FilterRule{{Action: s3dump.FilterExclude, Pattern: "*/"}}
+	_, err = load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{DropsTrailingSlash: true, Filters: exclude})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"dir/file"}, slices.Sorted(mapKeys(contents(t, dst)["alpha"])))
+}
+
+func TestLoadRefusesAManifestKeyThatDoesNotMatchItsRecord(t *testing.T) {
+	data := rewriteTar(t, singleBucket(t), func(name string, body []byte) ([]byte, bool) {
+		if name == "manifest.json" {
+			require.Equal(t, 1, bytes.Count(body, []byte(`"k3"`)))
+			body = bytes.Replace(body, []byte(`"k3"`), []byte(`"k9"`), 1)
+		}
+		return body, true
+	})
+	dst := newStore()
+	rep, err := load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{})
+	require.ErrorIs(t, err, s3dump.ErrCorrupt)
+	assert.Equal(t, []string{"alpha/k1", "alpha/k2"}, writtenKeys(rep))
+	assert.NotContains(t, contents(t, dst)["alpha"], "k9", "the body is not written under another key")
+}
+
+func TestLoadErrorHidesTheEndpointPath(t *testing.T) {
+	data := singleBucket(t)
+	errDown := errors.New("connection refused")
+	dst := &hookStore{ObjectStore: newStore(), onPut: func(_ int64, req objectprovider.PutObjectRequest) error {
+		return &url.Error{Op: "Put", URL: "https://user:pw@proxy.example:8443/tok3n/" + req.Bucket + "/" + req.Key + "?sig=s3cret", Err: errDown}
+	}}
+	rep, err := load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{ReportDir: t.TempDir()})
+	require.ErrorIs(t, err, errDown)
+	saved := readReport(t, rep)
+	for _, msg := range []string{err.Error(), saved.Error} {
+		assert.Contains(t, msg, "https://proxy.example:8443")
+		for _, secret := range []string{"tok3n", "s3cret", "pw@"} {
+			assert.NotContains(t, msg, secret)
+		}
+	}
+	var ue *url.Error
+	assert.ErrorAs(t, err, &ue, "callers can still inspect the transport error")
+}
+
+func TestContextReaderStopsABlockedRead(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	r := s3dump.NewContextReader(ctx, pr)
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Read(make([]byte, 10))
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the read did not stop when the context ended")
+	}
+}
+
+func TestContextReaderPassesData(t *testing.T) {
+	data := dump(t, sourceStore(t), dumpOpts("s3://"), true)
+	got, err := io.ReadAll(iotest.OneByteReader(s3dump.NewContextReader(t.Context(), bytes.NewReader(data))))
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
+	got, err = io.ReadAll(s3dump.NewContextReader(t.Context(), iotest.DataErrReader(bytes.NewReader(data))))
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
 }
 
 func TestLoadInterrupt(t *testing.T) {

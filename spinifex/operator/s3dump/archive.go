@@ -76,6 +76,8 @@ type ObjectInfo struct {
 type ObjectRecord struct {
 	ObjectInfo
 
+	Bucket string `json:"bucket"`
+	Key    string `json:"key"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
 }

@@ -19,6 +19,10 @@ import (
 // ErrConflict is returned when a target key exists and SkipExisting is off.
 var ErrConflict = errors.New("target objects exist")
 
+// ErrTrailingSlash is returned when the load selects a key that ends in "/"
+// and the store would write it under another key.
+var ErrTrailingSlash = errors.New("the store drops the final / of a key")
+
 // LoadOptions selects what a load writes and where.
 type LoadOptions struct {
 	Filters []FilterRule
@@ -31,6 +35,9 @@ type LoadOptions struct {
 	ReportDir string
 	// Now gives the report time. Nil uses time.Now.
 	Now func() time.Time
+	// DropsTrailingSlash is set for a store that writes the key "dir/" as
+	// "dir". Load then refuses a selected key that ends in "/".
+	DropsTrailingSlash bool
 }
 
 // LoadPlan is the result of pass 1: what pass 2 creates, writes and skips.
@@ -58,6 +65,9 @@ type LoadReport struct {
 	CreatedBuckets []string        `json:"created_buckets"`
 	Written        []WrittenObject `json:"written"`
 	Skipped        []SkippedKey    `json:"skipped"`
+	// Uncertain lists the writes that failed with no definite answer. The
+	// store can hold them, so check each one.
+	Uncertain []UncertainKey `json:"uncertain"`
 	// ReportPath is the file that the report was written to, if any.
 	ReportPath string `json:"-"`
 }
@@ -68,6 +78,12 @@ type WrittenObject struct {
 	Key       string `json:"key"`
 	ETag      string `json:"etag"`
 	VersionID string `json:"version_id,omitempty"`
+}
+
+// UncertainKey is one object whose write failed after the request was sent.
+type UncertainKey struct {
+	Bucket string `json:"bucket"`
+	Key    string `json:"key"`
 }
 
 // SkippedKey is one selected object that the load did not write.
@@ -139,6 +155,7 @@ func PlanLoad(ctx context.Context, store objectprovider.ObjectStore, ar *Reader,
 	}
 
 	var conflicts []PlannedObject
+	var slashKeys []string
 	for _, o := range m.Objects {
 		d, ok := dest[o.Bucket]
 		if !ok || !filter.Match(o.Bucket, o.Key) {
@@ -146,6 +163,10 @@ func PlanLoad(ctx context.Context, store objectprovider.ObjectStore, ar *Reader,
 		}
 		if err := objectprovider.CheckKey(o.Key); err != nil {
 			return nil, fmt.Errorf("object %d in bucket %s: %w", o.Index, o.Bucket, err)
+		}
+		if opts.DropsTrailingSlash && strings.HasSuffix(o.Key, "/") {
+			slashKeys = append(slashKeys, o.Bucket+"/"+o.Key)
+			continue
 		}
 		p := PlannedObject{Index: o.Index, SourceBucket: o.Bucket, Bucket: d, Key: o.Key, Size: o.Size}
 		if !missing[d] {
@@ -161,6 +182,10 @@ func PlanLoad(ctx context.Context, store objectprovider.ObjectStore, ar *Reader,
 			}
 		}
 		plan.Write = append(plan.Write, p)
+	}
+	if len(slashKeys) > 0 {
+		return nil, fmt.Errorf(`%w, so it cannot load %d keys (%s); leave them out with --exclude "*/"`,
+			ErrTrailingSlash, len(slashKeys), strings.Join(slashKeys[:min(len(slashKeys), 20)], " "))
 	}
 	if len(conflicts) > 0 && !opts.SkipExisting {
 		return nil, &ConflictError{Keys: conflicts}
@@ -276,8 +301,8 @@ func RunLoad(ctx context.Context, store objectprovider.ObjectStore, ar *Reader, 
 	if opts.Now != nil {
 		now = opts.Now
 	}
-	rep := &LoadReport{CreatedBuckets: []string{}, Written: []WrittenObject{}, Skipped: []SkippedKey{}}
-	err := runLoad(ctx, store, ar, plan, opts, rep)
+	rep := &LoadReport{CreatedBuckets: []string{}, Written: []WrittenObject{}, Skipped: []SkippedKey{}, Uncertain: []UncertainKey{}}
+	err := RedactError(runLoad(ctx, store, ar, plan, opts, rep))
 	rep.Time = now().UTC()
 	if err == nil {
 		rep.Complete = true
@@ -391,6 +416,7 @@ func loadObject(ctx context.Context, store objectprovider.ObjectStore, obj *Obje
 	case errors.Is(err, objectprovider.ErrPreconditionFailed):
 		return fmt.Errorf("put %s/%s: another client wrote it during the load: %w", p.Bucket, p.Key, err)
 	default:
+		rep.Uncertain = append(rep.Uncertain, UncertainKey{Bucket: p.Bucket, Key: p.Key})
 		return fmt.Errorf("put %s/%s: %w", p.Bucket, p.Key, err)
 	}
 }

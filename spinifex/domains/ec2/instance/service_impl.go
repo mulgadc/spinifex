@@ -3134,15 +3134,17 @@ func volumeHeldElsewhereError(err error) error {
 		awserrors.Errorf(awserrors.ErrorIncorrectState, "%s", err.Error()))
 }
 
-// restoreClaimedStoppedInstance writes instance back to the shared
-// stopped-instance store after a downstream failure that follows a
-// successful ClaimStoppedInstance (which already removed it), so the claim
-// does not silently lose the instance. Best-effort: the caller already has
-// an error to return, so a restore failure is logged, not surfaced — the
-// instance is still safely stopped in the local vm.Manager's view (it was
-// never inserted, or was removed again above).
+// restoreClaimedStoppedInstance makes a claimed instance claimable again after
+// a failed start. The caller already has an error to return, so a failure here
+// is logged.
 func (s *InstanceServiceImpl) restoreClaimedStoppedInstance(ctx context.Context, instance *vm.VM) {
-	if err := s.stoppedStore.WriteStoppedInstance(instance.ID, instance); err != nil {
+	err := s.stoppedStore.RestoreClaimedStoppedInstance(instance.ID, instance)
+	switch {
+	case err == nil:
+	case errors.Is(err, vm.ErrStoppedInstanceClaimed):
+		slog.WarnContext(ctx, "StartStoppedInstance: a newer claim holds the instance, write-back skipped",
+			"instanceId", instance.ID, "err", err)
+	default:
 		slog.ErrorContext(ctx, "StartStoppedInstance: failed to restore claimed instance to shared KV after downstream failure",
 			"instanceId", instance.ID, "err", err)
 	}

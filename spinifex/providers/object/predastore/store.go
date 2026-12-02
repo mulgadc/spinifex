@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
@@ -142,11 +141,11 @@ func source(read StatusSource) StatusSource {
 }
 
 // ReadStatus is the status of the cluster at endpoint, from one call to read.
-// It needs no Predastore credentials. A read error is HealthUnavailable, and a
-// cluster that is not healthy is HealthDegraded.
+// It needs no Predastore credentials. A read error is HealthUnavailable with a
+// fixed message, because the error text can hold a URL. A cluster that is not
+// healthy is HealthDegraded.
 func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *objectprovider.Status {
-	shown := displayEndpoint(endpoint)
-	status := &objectprovider.Status{Provider: "predastore", Endpoint: shown}
+	status := &objectprovider.Status{Provider: "predastore", Endpoint: displayEndpoint(endpoint)}
 	start := time.Now()
 	cluster, err := source(read)(ctx)
 	status.Latency = time.Since(start)
@@ -154,7 +153,7 @@ func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *object
 		status.Health = objectprovider.HealthUnavailable
 		status.Details = []objectprovider.StatusSection{{
 			Title:  "Error",
-			Fields: []objectprovider.StatusField{{Name: "Error", Value: strings.ReplaceAll(err.Error(), endpoint, shown)}},
+			Fields: []objectprovider.StatusField{{Name: "Error", Value: "the status source failed"}},
 		}}
 		return status
 	}

@@ -59,10 +59,11 @@ type Config struct {
 
 // Store is an ObjectStore over the S3 API.
 type Store struct {
-	client      *s3.Client
-	region      string
-	endpoint    string
-	idleTimeout time.Duration
+	client        *s3.Client
+	region        string
+	endpoint      string
+	idleTimeout   time.Duration
+	statusTimeout time.Duration
 }
 
 var _ objectprovider.ObjectStore = (*Store)(nil)
@@ -98,7 +99,11 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	if idle <= 0 {
 		idle = DefaultIdleTimeout
 	}
-	return &Store{client: client, region: cfg.Region, endpoint: endpoint, idleTimeout: idle}, nil
+	header := cfg.ResponseHeaderTimeout
+	if header <= 0 {
+		header = DefaultResponseHeaderTimeout
+	}
+	return &Store{client: client, region: cfg.Region, endpoint: endpoint, idleTimeout: idle, statusTimeout: header + idle}, nil
 }
 
 // normaliseEndpoint adds https to an endpoint with no scheme. It refuses user
@@ -445,21 +450,25 @@ func (s *Store) ListBuckets(ctx context.Context, req objectprovider.ListBucketsR
 // degraded when it answers with any other error.
 func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest) (*objectprovider.Status, error) {
 	status := &objectprovider.Status{Provider: "s3", Endpoint: s.endpoint, Health: objectprovider.HealthHealthy}
+	probeCtx, cancel := context.WithTimeout(ctx, s.statusTimeout)
+	defer cancel()
 	start := time.Now()
-	_, err := s.client.ListBuckets(ctx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)}, noRetry)
+	_, err := s.client.ListBuckets(probeCtx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)}, noRetry)
 	status.Latency = time.Since(start)
 	if err == nil {
 		return status, nil
 	}
 
-	mapped := mapError(ctx, err)
+	// The error text can hold a URL, so the status shows only a fixed message.
 	status.Health = objectprovider.HealthDegraded
-	if errors.Is(mapped, objectprovider.ErrUnavailable) || ctx.Err() != nil {
+	message := "the endpoint refused the status request"
+	if errors.Is(mapError(ctx, err), objectprovider.ErrUnavailable) || probeCtx.Err() != nil {
 		status.Health = objectprovider.HealthUnavailable
+		message = "the endpoint did not answer the status request"
 	}
 	status.Details = []objectprovider.StatusSection{{
 		Title:  "Error",
-		Fields: []objectprovider.StatusField{{Name: "Error", Value: err.Error()}},
+		Fields: []objectprovider.StatusField{{Name: "Error", Value: message}},
 	}}
 	return status, nil
 }

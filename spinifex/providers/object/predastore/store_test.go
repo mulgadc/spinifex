@@ -209,11 +209,11 @@ func TestReadStatusHidesEndpointCredentials(t *testing.T) {
 	status := predastore.ReadStatus(t.Context(), endpoint, fixedSource(healthyCluster(), nil))
 	assert.Equal(t, "https://gateway.example.test:8443/status", status.Endpoint)
 
-	failed := predastore.ReadStatus(t.Context(), endpoint, fixedSource(nil, errors.New("Get \""+endpoint+"\": connection refused")))
+	failed := predastore.ReadStatus(t.Context(), endpoint, fixedSource(nil, errors.New("Get \"https://user:xxxxx@gateway.example.test:8443/status?token=s3cret\": connection refused")))
 	assert.Equal(t, objectprovider.HealthUnavailable, failed.Health)
 	require.Len(t, failed.Details, 1)
 	detail := failed.Details[0].Fields[0].Value
-	assert.Contains(t, detail, "https://gateway.example.test:8443/status")
+	assert.Equal(t, "the status source failed", detail)
 	for _, secret := range []string{"hunter2", "s3cret", "frag"} {
 		assert.NotContains(t, detail, secret)
 		assert.NotContains(t, failed.Endpoint, secret)

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -400,6 +401,44 @@ func TestGetStatusResponseHeaderTimeoutIsUnavailable(t *testing.T) {
 	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, objectprovider.HealthUnavailable, status.Health, "%+v", status.Details)
+}
+
+func TestGetStatusStalledBodyIsUnavailable(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult>`)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{ResponseHeaderTimeout: 50 * time.Millisecond, IdleTimeout: 50 * time.Millisecond})
+
+	start := time.Now()
+	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, objectprovider.HealthUnavailable, status.Health)
+	assert.Less(t, time.Since(start), 5*time.Second, "the status probe must end at its own deadline")
+}
+
+func TestGetStatusErrorShowsNoErrorText(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>see https://leak.example.test/?token=s3cret</Message></Error>`)
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, objectprovider.HealthDegraded, status.Health)
+	require.Len(t, status.Details, 1)
+	detail := status.Details[0].Fields[0].Value
+	for _, leak := range []string{"s3cret", "leak.example.test", strings.TrimPrefix(endpoint, "http://")} {
+		assert.NotContains(t, detail, leak)
+	}
 }
 
 func TestRedirectIsNotFollowed(t *testing.T) {

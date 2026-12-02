@@ -38,13 +38,15 @@ const nlbHandoffEnv = "SPINIFEX_OVN_NLB_HANDOFF"
 // acknowledgement, as a Go duration. The default is 30m.
 const nlbAckWaitEnv = "SPINIFEX_OVN_NLB_ACK_WAIT"
 
-// SPINIFEX_OVN_NLB_SNAT is "chassis,external/len,witness": the ordinary SNAT
-// gateway of the fixture VPC and the witness port on its external switch.
+// SPINIFEX_OVN_NLB_SNAT is "chassis,external/len,next hop,witness": the ordinary
+// SNAT gateway of the fixture VPC, its default route's next hop on the
+// external switch, and the off-link witness behind that next hop.
 const nlbSNATEnv = "SPINIFEX_OVN_NLB_SNAT"
 
 // The routed client is in its own subnet, apart from the mapped and backend
 // subnets, and reaches the VIP through the tenant router. witnessMAC is the
-// fixed MAC of the SNAT witness port, an ordinary VIF on the external switch.
+// fixed MAC of the SNAT witness port, an ordinary VIF on the external switch
+// that holds the next hop.
 const (
 	routedClientMAC  = "0a:00:00:00:54:31"
 	routedClientIP   = "10.81.3.31"
@@ -75,14 +77,22 @@ type packetRow struct {
 	Role      string `json:"role"`
 }
 
-// packetAck is the observer's answer to one stage. Observed echoes the
-// policy identity of the observe stage.
+// packetRequest is one posted stage: a fresh request ID and the stage payload.
+type packetRequest struct {
+	RequestID string `json:"request_id"`
+	Stage     string `json:"stage"`
+	Payload   any    `json:"payload"`
+}
+
+// packetAck is the observer's answer to one stage. RequestID echoes the
+// request it answers, and Observed the policy identity of the observe stage.
 type packetAck struct {
-	Stage    string          `json:"stage"`
-	OK       bool            `json:"ok"`
-	Evidence []string        `json:"evidence"`
-	Observed *packetPolicyID `json:"observed,omitempty"`
-	Overlap  *packetPolicyID `json:"overlap_observed,omitempty"`
+	RequestID string          `json:"request_id"`
+	Stage     string          `json:"stage"`
+	OK        bool            `json:"ok"`
+	Evidence  []string        `json:"evidence"`
+	Observed  *packetPolicyID `json:"observed,omitempty"`
+	Overlap   *packetPolicyID `json:"overlap_observed,omitempty"`
 }
 
 // observationFromAck accepts an observe acknowledgement only for the exact
@@ -126,73 +136,154 @@ func newPacketHandoff(t *testing.T) *packetHandoff {
 
 func (p *packetHandoff) live() bool { return p.dir != "" }
 
-// post writes <stage>.json atomically. A dry run only logs the stage.
-func (p *packetHandoff) post(stage string, v any) {
+// newRequestID is 128 random bits, so no earlier answer can name the request.
+func newRequestID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// post writes <stage>.json atomically, with a fresh request ID and v as the
+// payload, and returns the ID. A dry run only logs the stage.
+func (p *packetHandoff) post(stage string, v any) string {
 	p.t.Helper()
-	b, err := json.MarshalIndent(v, "", "  ")
+	id, err := newRequestID()
+	require.NoError(p.t, err)
+	b, err := json.MarshalIndent(packetRequest{RequestID: id, Stage: stage, Payload: v}, "", "  ")
 	require.NoError(p.t, err)
 	if !p.live() {
-		p.t.Logf("dry run stage %s: %d bytes", stage, len(b))
-		return
+		p.t.Logf("dry run stage %s request %s: %d bytes", stage, id, len(b))
+		return id
 	}
 	path := filepath.Join(p.dir, stage+".json")
 	require.NoError(p.t, os.WriteFile(path+".tmp", append(b, '\n'), 0o600))
 	require.NoError(p.t, os.Rename(path+".tmp", path))
-	p.t.Logf("posted %s", path)
+	p.t.Logf("posted %s request %s", path, id)
+	return id
 }
 
-// await reads <stage>.ack.json. A dry run returns dry as the answer.
-func (p *packetHandoff) await(stage string, dry packetAck) packetAck {
-	p.t.Helper()
-	if !p.live() {
-		return dry
+// matchAck accepts an answer only for the stage and request ID that were posted.
+func matchAck(stage, id string, b []byte) (packetAck, error) {
+	var ack packetAck
+	if err := json.Unmarshal(b, &ack); err != nil {
+		return packetAck{}, err
 	}
-	path := filepath.Join(p.dir, stage+".ack.json")
-	deadline := time.Now().Add(p.wait)
-	tick := time.NewTicker(2 * time.Second)
+	switch {
+	case ack.RequestID == "":
+		return packetAck{}, errors.New("the acknowledgement names no request")
+	case ack.RequestID != id:
+		return packetAck{}, fmt.Errorf("the acknowledgement answers request %s, not %s", ack.RequestID, id)
+	case ack.Stage != stage:
+		return packetAck{}, fmt.Errorf("the acknowledgement is for stage %q, not %q", ack.Stage, stage)
+	}
+	return ack, nil
+}
+
+// readAck polls path until it holds the answer to request id. An answer to
+// another or no request never satisfies the wait, which ends after wait.
+func readAck(path, stage, id string, wait, every time.Duration) (packetAck, error) {
+	deadline := time.Now().Add(wait)
+	tick := time.NewTicker(every)
 	defer tick.Stop()
+	last := errors.New("no acknowledgement file")
 	for {
 		b, err := os.ReadFile(path)
-		if err == nil {
-			var ack packetAck
-			require.NoError(p.t, json.Unmarshal(b, &ack), path)
-			p.t.Logf("acknowledged %s: ok=%v evidence=%v", stage, ack.OK, ack.Evidence)
-			return ack
+		switch {
+		case err == nil:
+			ack, merr := matchAck(stage, id, b)
+			if merr == nil {
+				return ack, nil
+			}
+			last = merr
+		case !errors.Is(err, fs.ErrNotExist):
+			return packetAck{}, err
 		}
-		require.ErrorIs(p.t, err, fs.ErrNotExist)
 		if time.Now().After(deadline) {
-			p.t.Fatalf("no acknowledgement of %s at %s within %s", stage, path, p.wait)
+			return packetAck{}, fmt.Errorf("no acknowledgement of %s request %s at %s within %s: %w", stage, id, path, wait, last)
 		}
 		<-tick.C
 	}
 }
 
-// awaitOK fails the case unless the observer accepted the stage.
-func (p *packetHandoff) awaitOK(stage string) {
+// await reads the answer to request id from <stage>.ack.json. A dry run
+// answers with dry, under the same request check.
+func (p *packetHandoff) await(stage, id string, dry packetAck) packetAck {
 	p.t.Helper()
-	ack := p.await(stage, packetAck{Stage: stage, OK: true, Evidence: []string{"dry run"}})
-	require.Equal(p.t, stage, ack.Stage)
+	if !p.live() {
+		dry.RequestID = id
+		b, err := json.Marshal(dry)
+		require.NoError(p.t, err)
+		ack, err := matchAck(stage, id, b)
+		require.NoError(p.t, err)
+		return ack
+	}
+	ack, err := readAck(filepath.Join(p.dir, stage+".ack.json"), stage, id, p.wait, 2*time.Second)
+	require.NoError(p.t, err)
+	p.t.Logf("acknowledged %s request %s: ok=%v evidence=%v", stage, id, ack.OK, ack.Evidence)
+	return ack
+}
+
+// awaitOK fails the case unless the observer accepted request id of the stage.
+func (p *packetHandoff) awaitOK(stage, id string) {
+	p.t.Helper()
+	ack := p.await(stage, id, packetAck{Stage: stage, OK: true, Evidence: []string{"dry run"}})
 	require.True(p.t, ack.OK, "the observer refused %s: %v", stage, ack.Evidence)
 	require.NotEmpty(p.t, ack.Evidence, "the observer gave no evidence for %s", stage)
 }
 
-// packetSNAT is the ordinary SNAT gateway of the fixture VPC.
+// packetSNAT is the ordinary SNAT gateway of the fixture VPC. NextHop is the
+// on-link next hop of its default route, and Witness an off-link address that
+// only the default route reaches.
 type packetSNAT struct {
 	Chassis  string `json:"chassis"`
 	External string `json:"external"`
+	NextHop  string `json:"next_hop"`
 	Witness  string `json:"witness"`
+}
+
+// packetVPCCIDR is the fixture VPC's CIDR, the logical IP of its SNAT.
+const packetVPCCIDR = "10.81.0.0/16"
+
+// parsePacketSNAT reads "chassis,external/len,next hop,witness" and refuses a
+// next hop off the external network or a witness on it or in the VPC.
+func parsePacketSNAT(v string) (packetSNAT, error) {
+	f := strings.Split(v, ",")
+	if len(f) != 4 {
+		return packetSNAT{}, fmt.Errorf("%s needs chassis,external/len,next hop,witness: %q", nlbSNATEnv, v)
+	}
+	s := packetSNAT{Chassis: f[0], External: f[1], NextHop: f[2], Witness: f[3]}
+	ext, err := netip.ParsePrefix(s.External)
+	if err != nil {
+		return packetSNAT{}, err
+	}
+	hop, err := netip.ParseAddr(s.NextHop)
+	if err != nil {
+		return packetSNAT{}, err
+	}
+	wit, err := netip.ParseAddr(s.Witness)
+	if err != nil {
+		return packetSNAT{}, err
+	}
+	switch {
+	case !ext.Contains(hop) || hop == ext.Addr():
+		return packetSNAT{}, fmt.Errorf("the next hop %s is not another address on %s", hop, ext)
+	case ext.Contains(wit):
+		return packetSNAT{}, fmt.Errorf("the witness %s is on-link on %s, so the probe needs no default route", wit, ext)
+	case netip.MustParsePrefix(packetVPCCIDR).Contains(wit):
+		return packetSNAT{}, fmt.Errorf("the witness %s is in the VPC %s", wit, packetVPCCIDR)
+	}
+	return s, nil
 }
 
 func packetSNATFromEnv(t *testing.T) packetSNAT {
 	v := os.Getenv(nlbSNATEnv)
 	if v == "" {
-		v = "nlbfx-snat-1,198.51.100.10/24,198.51.100.1"
+		v = "nlbfx-snat-1,198.51.100.10/24,198.51.100.1,203.0.113.7"
 	}
-	f := strings.Split(v, ",")
-	require.Len(t, f, 3, nlbSNATEnv)
-	s := packetSNAT{Chassis: f[0], External: f[1], Witness: f[2]}
-	ext := netip.MustParsePrefix(s.External)
-	require.True(t, ext.Contains(netip.MustParseAddr(s.Witness)), "the witness is on the external network")
+	s, err := parsePacketSNAT(v)
+	require.NoError(t, err, nlbSNATEnv)
 	return s
 }
 
@@ -295,10 +386,9 @@ func (l *nlbLab) packetFixture(c *reconcile.NLBCandidate, snat packetSNAT) packe
 	return f
 }
 
-// seedPacket adds the routed client on its own switch behind a tenant router
-// port, and the ordinary SNAT gateway of the tenant router on its own chassis.
-// The external switch has only the witness port and no localnet port, so no
-// frame leaves OVN.
+// seedPacket adds the routed client behind a tenant router port, and the
+// internet gateway rows on the other chassis: gateway port, default route and
+// VPC SNAT. The external switch has only the witness port and no localnet.
 func (l *nlbLab) seedPacket(c *reconcile.NLBCandidate, snat packetSNAT) packetFixture {
 	t := l.h.t
 	t.Helper()
@@ -307,6 +397,8 @@ func (l *nlbLab) seedPacket(c *reconcile.NLBCandidate, snat packetSNAT) packetFi
 	f := l.packetFixture(c, snat)
 	f.Backend = l.policyBackend()
 	owner := map[string]string{"owner": l.control}
+	igw := map[string]string{"spinifex:vpc_id": c.VpcID, "spinifex:igw_id": "igw-" + strings.TrimPrefix(f.SNATPort, "nlbfx-gw-"),
+		"spinifex:role": "gateway", "owner": l.control}
 	tenant := l.rawRows("Logical_Router", "name", l.tenant)
 	require.Len(t, tenant, 1)
 
@@ -317,27 +409,96 @@ func (l *nlbLab) seedPacket(c *reconcile.NLBCandidate, snat packetSNAT) packetFi
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "routed_rp", Name: f.RoutedRouter + "-sw", Type: "router", Addresses: []string{"router"},
 		Options: map[string]string{"router-port": f.RoutedRouter}, ExternalIDs: owner})...)
 	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "routed_sw", Name: f.RoutedSwitch, Ports: []string{"routed_rp", "client"}, ExternalIDs: owner})...)
-	ops = append(ops, l.create(&nbdb.GatewayChassis{UUID: "snat_gc", Name: f.SNATPort + "-" + snat.Chassis, ChassisName: snat.Chassis, Priority: 1,
+	ops = append(ops, l.create(&nbdb.GatewayChassis{UUID: "snat_gc", Name: f.SNATPort + "-" + snat.Chassis, ChassisName: snat.Chassis, Priority: 20,
 		ExternalIDs: owner})...)
 	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "snat_lrp", Name: f.SNATPort, MAC: "0a:00:00:00:53:01",
-		Networks: []string{snat.External}, GatewayChassis: []string{"snat_gc"}, ExternalIDs: owner})...)
+		Networks: []string{snat.External}, GatewayChassis: []string{"snat_gc"}, ExternalIDs: igw})...)
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "snat_rp", Name: f.SNATPort + "-sw", Type: "router", Addresses: []string{"router"},
-		Options: map[string]string{"router-port": f.SNATPort}, ExternalIDs: owner})...)
-	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "witness", Name: f.WitnessPort, Addresses: []string{witnessMAC + " " + snat.Witness},
+		Options: map[string]string{"router-port": f.SNATPort, "nat-addresses": "router"}, ExternalIDs: igw})...)
+	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "witness", Name: f.WitnessPort, Addresses: []string{witnessMAC + " " + snat.NextHop},
 		ExternalIDs: owner})...)
 	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "snat_sw", Name: f.ExternalSW, Ports: []string{"snat_rp", "witness"}, ExternalIDs: owner})...)
-	ops = append(ops,
-		ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "NAT", UUIDName: "snat", Row: ovsdb.Row{"type": "snat",
-			"external_ip": netip.MustParsePrefix(snat.External).Addr().String(), "logical_ip": "10.81.0.0/16",
-			"gateway_port": ovsdb.UUID{GoUUID: "snat_lrp"}, "external_ids": ovsdb.OvsMap{GoMap: map[any]any{"owner": l.control}}}},
-		ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Router",
-			Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: tenant[0]["_uuid"]}},
-			Mutations: []ovsdb.Mutation{
-				{Column: "ports", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "snat_lrp"}, ovsdb.UUID{GoUUID: "routed_lrp"}}}},
-				{Column: "nat", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "snat"}}}},
-			}})
+	out := f.SNATPort
+	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "default_route", IPPrefix: "0.0.0.0/0", Nexthop: snat.NextHop,
+		OutputPort: &out, ExternalIDs: owner})...)
+	// The NLB client model has no NAT table, so the SNAT row is a raw insert.
+	natIDs, err := ovsdb.NewOvsMap(map[string]string{"spinifex:vpc_id": c.VpcID, "spinifex:role": "igw-default-snat", "owner": l.control})
+	require.NoError(t, err)
+	ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "NAT", UUIDName: "snat", Row: ovsdb.Row{
+		"type": "snat", "external_ip": netip.MustParsePrefix(snat.External).Addr().String(), "logical_ip": packetVPCCIDR, "external_ids": natIDs}})
+	ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Router",
+		Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: tenant[0]["_uuid"]}},
+		Mutations: []ovsdb.Mutation{
+			{Column: "ports", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "snat_lrp"}, ovsdb.UUID{GoUUID: "routed_lrp"}}}},
+			{Column: "static_routes", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "default_route"}}}},
+			{Column: "nat", Mutator: ovsdb.MutateOperationInsert, Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "snat"}}}},
+		}})
 	l.must(ops...)
 	return f
+}
+
+// routePrefix reads a route's prefix, where a bare address is a host route.
+func routePrefix(t *testing.T, s string) netip.Prefix {
+	if a, err := netip.ParseAddr(s); err == nil {
+		return netip.PrefixFrom(a, a.BitLen())
+	}
+	p, err := netip.ParsePrefix(s)
+	require.NoError(t, err)
+	return p
+}
+
+// packetGateway is the fixture's ordinary egress as read: the gateway
+// binding, the default route and the SNAT row, each as the server holds it.
+type packetGateway struct {
+	Binding, Route, NAT ovsdb.Row
+}
+
+// gateway reads the ordinary egress of f: one binding on the SNAT chassis, the
+// only tenant route to the off-link witness through the gateway port, and one
+// VPC SNAT with no gateway_port.
+func (l *nlbLab) gateway(f packetFixture) packetGateway {
+	t := l.h.t
+	t.Helper()
+	lrp := l.rawRows("Logical_Router_Port", "name", f.SNATPort)
+	require.Len(t, lrp, 1)
+	gcs := rawSet(lrp[0]["gateway_chassis"])
+	require.Len(t, gcs, 1, "one gateway binding")
+	gc := l.rawRows("Gateway_Chassis", "_uuid", gcs[0])
+	require.Len(t, gc, 1)
+	assert.Equal(t, f.SNAT.Chassis, gc[0]["chassis_name"], "the gateway is bound on the SNAT chassis")
+	assert.NotEqual(t, f.Gateway, gc[0]["chassis_name"], "the SNAT gateway is not the NLB gateway")
+	tenant := l.rawRows("Logical_Router", "name", f.Tenant)
+	require.Len(t, tenant, 1)
+	wit := netip.MustParseAddr(f.SNAT.Witness)
+	var routes []ovsdb.Row
+	for _, id := range rawSet(tenant[0]["static_routes"]) {
+		r := l.rawRows("Logical_Router_Static_Route", "_uuid", id)
+		require.Len(t, r, 1)
+		if routePrefix(t, fmt.Sprint(r[0]["ip_prefix"])).Contains(wit) {
+			routes = append(routes, r[0])
+		}
+	}
+	require.Len(t, routes, 1, "one tenant route reaches the witness")
+	route := routes[0]
+	assert.Equal(t, "0.0.0.0/0", route["ip_prefix"], "only the default route reaches the witness")
+	assert.Equal(t, f.SNAT.NextHop, route["nexthop"])
+	assert.Equal(t, []any{f.SNATPort}, rawSet(route["output_port"]), "the route leaves through the gateway port")
+	for _, id := range rawSet(tenant[0]["ports"]) {
+		p := l.rawRows("Logical_Router_Port", "_uuid", id)
+		require.Len(t, p, 1)
+		for _, n := range rawSet(p[0]["networks"]) {
+			assert.False(t, netip.MustParsePrefix(fmt.Sprint(n)).Contains(wit), "the witness is off-link from %s", p[0]["name"])
+		}
+	}
+	nats := rawSet(tenant[0]["nat"])
+	require.Len(t, nats, 1, "one SNAT on the tenant router")
+	nat := l.rawRows("NAT", "_uuid", nats[0])
+	require.Len(t, nat, 1)
+	assert.Equal(t, "snat", nat[0]["type"])
+	assert.Equal(t, netip.MustParsePrefix(f.SNAT.External).Addr().String(), nat[0]["external_ip"], "the translated source")
+	assert.Equal(t, packetVPCCIDR, nat[0]["logical_ip"])
+	assert.Empty(t, rawSet(nat[0]["gateway_port"]), "northd selects the gateway port")
+	return packetGateway{Binding: gc[0], Route: route, NAT: nat[0]}
 }
 
 // policyRequest is the identity and expected rows of the installed policy of
@@ -426,6 +587,10 @@ func (l *nlbLab) content(ctx context.Context) nbContent {
 			id := row["_uuid"].(ovsdb.UUID).GoUUID
 			delete(row, "_uuid")
 			delete(row, "_version")
+			if name == "Logical_Switch_Port" {
+				// ovn-northd sets the port status at any time, so it is not content.
+				delete(row, "up")
+			}
 			var refs []string
 			b, err := json.Marshal(canonValue(map[string]any(row), &refs))
 			require.NoError(t, err)
@@ -933,7 +1098,7 @@ func (l *nlbLab) requireSecond(c *reconcile.NLBCandidate, f packetFixture) []pac
 	tenant := l.rawRows("Logical_Router", "name", l.tenant)
 	require.Len(t, tenant, 1)
 	assert.Contains(t, rawSet(tenant[0]["static_routes"]), routes[0]["_uuid"])
-	assert.Len(t, rawSet(tenant[0]["static_routes"]), 3, "the seeded route, the first VIP route and the second VIP route")
+	assert.Len(t, rawSet(tenant[0]["static_routes"]), 4, "the seeded route, the default route, the first VIP route and the second VIP route")
 	assert.Len(t, l.vipRouteRows(c), 1, "the first VIP keeps its one route")
 
 	held, err := l.holders(l.h.t.Context(), s.LegPort)
@@ -1054,8 +1219,10 @@ type packetRun struct {
 	enis      map[string]uint64
 	installed labState
 	published labState
-	id        packetPolicyID
-	rows      []packetRow
+	// gateway is the ordinary egress as read before the first NLB write.
+	gateway packetGateway
+	id      packetPolicyID
+	rows    []packetRow
 }
 
 // newPacketRun is a fixture in its own harness, with its own stores and
@@ -1078,8 +1245,10 @@ func (r *packetRun) seed() {
 	r.f = r.lab.seedPacket(r.c, r.snat)
 }
 
-// install closes the topology and installs the policy with one elected pass.
+// install reads the ordinary egress, then closes the topology and installs
+// the policy with one elected pass.
 func (r *packetRun) install() {
+	r.gateway = r.lab.gateway(r.f)
 	r.installed = r.lab.installed(r.src, r.c, r.pl)
 	r.id, r.rows = r.lab.policyRequest(r.c, r.installed)
 }
@@ -1107,21 +1276,34 @@ func (r *packetRun) publish(observed *reconcile.NLBPolicyObservation) {
 	r.lab.requireEffect(rest, r.c, res.grant, r.lab.policyBackend())
 	assert.Equal(t, withoutStatus(r.installed).Graph, withoutStatus(rest).Graph, "the topology and policy rows are unchanged")
 	assert.Equal(t, r.installed.Tenant, rest.Tenant, "the tenant router gains only the VIP route")
+	assert.Equal(t, r.gateway, r.lab.gateway(r.f), "the gateway binding, default route and SNAT are as before the first NLB write")
 	requireNoAppliance(r.h, r.enis)
 }
 
+// ordinaryRoutes reads each tenant route of the installed state.
+func (r *packetRun) ordinaryRoutes() [][]ovsdb.Row {
+	r.t.Helper()
+	require.Len(r.t, r.installed.Tenant, 1)
+	var out [][]ovsdb.Row
+	for _, id := range r.installed.Tenant[0].StaticRoutes {
+		out = append(out, r.lab.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: id}))
+	}
+	return out
+}
+
 // withdraw removes only the VIP route and responder, and keeps the unrelated
-// proxy entry and the ordinary tenant route.
+// proxy entry, the ordinary tenant route and the default route.
 func (r *packetRun) withdraw() {
 	t, l := r.t, r.lab
 	t.Helper()
-	ordinary := l.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: l.tenantRoute(r.installed)})
+	ordinary := r.ordinaryRoutes()
+	require.Len(t, ordinary, 2, "the ordinary tenant route and the default route")
 	l.withdrawVIP(r.published, r.c)
 	l.requireClosedVIP(r.c)
 	assert.Empty(t, l.vipRouteRows(r.c), "the withdrawal leaves no route row to the VIP")
 	assert.Equal(t, l.proxyOptions(r.c, seedProxy), l.mappedOptions(), "the unrelated proxy entry and the router port option stay")
-	assert.Equal(t, ordinary, l.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: l.tenantRoute(r.installed)}),
-		"the ordinary tenant route stays")
+	assert.Equal(t, ordinary, r.ordinaryRoutes(), "the ordinary tenant route and the default route stay")
+	assert.Equal(t, r.gateway, l.gateway(r.f), "the withdrawal keeps the ordinary egress")
 	withdrawn := l.state(l.connect())
 	assert.Equal(t, r.published.Routers, withdrawn.Routers, "the withdrawal keeps the witness")
 	withdrawn.Routers = r.installed.Routers
@@ -1130,8 +1312,8 @@ func (r *packetRun) withdraw() {
 
 // observeOne posts the observation request of r and returns the accepted observation.
 func (r *packetRun) observeOne(ho *packetHandoff) *reconcile.NLBPolicyObservation {
-	ho.post("observe", map[string]any{"observe": r.id, "rows": r.rows, "fixture": r.f})
-	ack := ho.await("observe", packetAck{Stage: "observe", OK: true, Evidence: []string{"dry run: the fixture's Northbound rows, no installed flows"},
+	req := ho.post("observe", map[string]any{"observe": r.id, "rows": r.rows, "fixture": r.f})
+	ack := ho.await("observe", req, packetAck{Stage: "observe", OK: true, Evidence: []string{"dry run: the fixture's Northbound rows, no installed flows"},
 		Observed: r.dryObserved()})
 	observed, err := observationFromAck(r.id, ack)
 	require.NoError(r.t, err)
@@ -1150,21 +1332,18 @@ func TestOVNFixturePacket_PublishProbeAndWithdraw(t *testing.T) {
 
 	r.seed()
 	ho.compare("seeded", baseline, r.lab.content(t.Context()), r.f)
-	ho.post("seeded", r.f)
-	ho.awaitOK("seeded")
+	ho.awaitOK("seeded", ho.post("seeded", r.f))
 
 	r.install()
 	ho.compare("installed", baseline, r.lab.content(t.Context()), r.f)
 	r.publish(r.observeOne(ho))
 	scoped := ho.compare("published", baseline, r.lab.content(t.Context()), r.f)
 	require.NotEmpty(t, scoped)
-	ho.post("published", map[string]any{"fixture": r.f, "observe": r.id})
-	ho.awaitOK("published")
+	ho.awaitOK("published", ho.post("published", map[string]any{"fixture": r.f, "observe": r.id}))
 
 	r.withdraw()
 	ho.compare("withdrawn", baseline, r.lab.content(t.Context()), r.f)
-	ho.post("withdrawn", r.f)
-	ho.awaitOK("withdrawn")
+	ho.awaitOK("withdrawn", ho.post("withdrawn", r.f))
 
 	require.NoError(t, r.lab.teardown(t.Context(), r.f))
 	scoped = ho.compare("final", baseline, r.lab.content(t.Context()), r.f)
@@ -1185,8 +1364,7 @@ func TestOVNFixturePacket_SecondIngressRejectedAtTarget(t *testing.T) {
 	r.seed()
 	require.NotNil(t, r.f.Second, "the second path's names are recorded before the first write")
 	ho.compare("seeded", baseline, r.lab.content(t.Context()), r.f)
-	ho.post("seeded", r.f)
-	ho.awaitOK("seeded")
+	ho.awaitOK("seeded", ho.post("seeded", r.f))
 
 	r.install()
 	ho.compare("installed", baseline, r.lab.content(t.Context()), r.f)
@@ -1197,10 +1375,8 @@ func TestOVNFixturePacket_SecondIngressRejectedAtTarget(t *testing.T) {
 	r.lab.seedSecond(r.f)
 	second := r.lab.requireSecond(r.c, r.f)
 	ho.compare("second", baseline, r.lab.content(t.Context()), r.f)
-	ho.post("second", map[string]any{"rows": second, "fixture": r.f})
-	ho.awaitOK("second")
-	ho.post("published", map[string]any{"fixture": r.f, "observe": r.id})
-	ho.awaitOK("published")
+	ho.awaitOK("second", ho.post("second", map[string]any{"rows": second, "fixture": r.f}))
+	ho.awaitOK("published", ho.post("published", map[string]any{"fixture": r.f, "observe": r.id}))
 
 	require.NoError(t, r.lab.removeSecond(t.Context(), r.f))
 	scoped, _ := diffContent(before, r.lab.content(t.Context()), r.f.markers())
@@ -1209,8 +1385,7 @@ func TestOVNFixturePacket_SecondIngressRejectedAtTarget(t *testing.T) {
 
 	r.withdraw()
 	ho.compare("withdrawn", baseline, r.lab.content(t.Context()), r.f)
-	ho.post("withdrawn", r.f)
-	ho.awaitOK("withdrawn")
+	ho.awaitOK("withdrawn", ho.post("withdrawn", r.f))
 
 	require.NoError(t, r.lab.teardown(t.Context(), r.f))
 	scoped = ho.compare("final", baseline, r.lab.content(t.Context()), r.f)
@@ -1235,15 +1410,14 @@ func TestOVNFixturePacket_OverlappingVPCsStayIsolated(t *testing.T) {
 		return f
 	}
 	ho.compare("seeded", baseline, a.lab.content(t.Context()), a.f, b.f)
-	ho.post("seeded", both())
-	ho.awaitOK("seeded")
+	ho.awaitOK("seeded", ho.post("seeded", both()))
 
 	a.install()
 	b.install()
 	ho.compare("installed", baseline, a.lab.content(t.Context()), a.f, b.f)
-	ho.post("observe", map[string]any{"observe": a.id, "rows": a.rows, "fixture": both(),
+	req := ho.post("observe", map[string]any{"observe": a.id, "rows": a.rows, "fixture": both(),
 		"overlap": map[string]any{"observe": b.id, "rows": b.rows}})
-	ack := ho.await("observe", packetAck{Stage: "observe", OK: true, Evidence: []string{"dry run: the fixtures' Northbound rows, no installed flows"},
+	ack := ho.await("observe", req, packetAck{Stage: "observe", OK: true, Evidence: []string{"dry run: the fixtures' Northbound rows, no installed flows"},
 		Observed: a.dryObserved(), Overlap: b.dryObserved()})
 	observedA, err := observationFromAck(a.id, ack)
 	require.NoError(t, err)
@@ -1254,14 +1428,12 @@ func TestOVNFixturePacket_OverlappingVPCsStayIsolated(t *testing.T) {
 
 	requireOverlapIsolated(t, baseline, a.lab.content(t.Context()), a, b)
 	ho.compare("published", baseline, a.lab.content(t.Context()), a.f, b.f)
-	ho.post("published", map[string]any{"fixture": both(), "observe": a.id, "overlap_observe": b.id})
-	ho.awaitOK("published")
+	ho.awaitOK("published", ho.post("published", map[string]any{"fixture": both(), "observe": a.id, "overlap_observe": b.id}))
 
 	a.withdraw()
 	b.withdraw()
 	ho.compare("withdrawn", baseline, a.lab.content(t.Context()), a.f, b.f)
-	ho.post("withdrawn", both())
-	ho.awaitOK("withdrawn")
+	ho.awaitOK("withdrawn", ho.post("withdrawn", both()))
 
 	require.NoError(t, a.lab.teardown(t.Context(), a.f))
 	require.NoError(t, b.lab.teardown(t.Context(), b.f))
@@ -1719,6 +1891,83 @@ func TestPacketObservationFromAck(t *testing.T) {
 		ack.Evidence = slices.Clone(good.Evidence)
 		edit(&ack)
 		_, err := observationFromAck(want, ack)
+		assert.Error(t, err, name)
+	}
+}
+
+// Every awaited answer names the posted request: an earlier accepted answer
+// to the same stage, or one with no request, never satisfies the wait, and a
+// refusal of the current request stays a refusal.
+func TestPacketHandoffBindsTheAnswerToTheRequest(t *testing.T) {
+	dir := t.TempDir()
+	ho := &packetHandoff{t: t, dir: dir, wait: time.Minute}
+	first := ho.post("published", map[string]any{"n": 1})
+	current := ho.post("published", map[string]any{"n": 2})
+	require.Regexp(t, "^[0-9a-f]{32}$", current)
+	require.NotEqual(t, first, current, "each post has a fresh request ID")
+	var posted map[string]any
+	b, err := os.ReadFile(filepath.Join(dir, "published.json"))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &posted))
+	assert.Equal(t, map[string]any{"request_id": current, "stage": "published", "payload": map[string]any{"n": float64(2)}}, posted,
+		"the request file holds the ID and the original payload together")
+
+	path := filepath.Join(dir, "published.ack.json")
+	write := func(a packetAck) {
+		b, err := json.Marshal(a)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path+".tmp", b, 0o600))
+		require.NoError(t, os.Rename(path+".tmp", path))
+	}
+	accepted := packetAck{Stage: "published", OK: true, Evidence: []string{"probe replied"}}
+
+	for name, a := range map[string]packetAck{
+		"an earlier accepted answer": {RequestID: first, Stage: accepted.Stage, OK: true, Evidence: accepted.Evidence},
+		"an answer with no request":  {Stage: accepted.Stage, OK: true, Evidence: accepted.Evidence},
+		"another stage's answer":     {RequestID: current, Stage: "withdrawn", OK: true, Evidence: accepted.Evidence},
+	} {
+		write(a)
+		_, err := readAck(path, "published", current, 50*time.Millisecond, 5*time.Millisecond)
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "no acknowledgement of published request "+current, name)
+	}
+
+	write(packetAck{RequestID: first, Stage: accepted.Stage, OK: true, Evidence: accepted.Evidence})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-time.After(30 * time.Millisecond)
+		write(packetAck{RequestID: current, Stage: accepted.Stage, OK: true, Evidence: accepted.Evidence})
+	}()
+	got, err := readAck(path, "published", current, 5*time.Second, 5*time.Millisecond)
+	<-done
+	require.NoError(t, err, "the wait passes the stale answer and takes the current one")
+	assert.Equal(t, current, got.RequestID)
+	assert.True(t, got.OK)
+
+	write(packetAck{RequestID: current, Stage: "published", OK: false, Evidence: []string{"the observer failed"}})
+	got, err = readAck(path, "published", current, time.Second, 5*time.Millisecond)
+	require.NoError(t, err)
+	assert.False(t, got.OK, "a refusal of the current request stays a refusal")
+	_, err = observationFromAck(packetPolicyID{Scope: "s"}, packetAck{RequestID: current, Stage: "observe", OK: false, Evidence: got.Evidence})
+	require.ErrorContains(t, err, "observer refused")
+}
+
+// The witness is off-link, so only the default route reaches it, and the
+// next hop is another address on the gateway's network.
+func TestPacketSNATNeedsAnOffLinkWitness(t *testing.T) {
+	s, err := parsePacketSNAT("nlbfx-snat-1,198.51.100.10/24,198.51.100.1,203.0.113.7")
+	require.NoError(t, err)
+	assert.Equal(t, packetSNAT{Chassis: "nlbfx-snat-1", External: "198.51.100.10/24", NextHop: "198.51.100.1", Witness: "203.0.113.7"}, s)
+	for name, v := range map[string]string{
+		"the old on-link witness":       "nlbfx-snat-1,198.51.100.10/24,198.51.100.1",
+		"an on-link witness":            "nlbfx-snat-1,198.51.100.10/24,198.51.100.1,198.51.100.7",
+		"a witness in the VPC":          "nlbfx-snat-1,198.51.100.10/24,198.51.100.1,10.81.4.7",
+		"an off-link next hop":          "nlbfx-snat-1,198.51.100.10/24,203.0.113.1,203.0.113.7",
+		"the gateway as next hop":       "nlbfx-snat-1,198.51.100.10/24,198.51.100.10,203.0.113.7",
+		"a next hop that is no address": "nlbfx-snat-1,198.51.100.10/24,hop,203.0.113.7",
+	} {
+		_, err := parsePacketSNAT(v)
 		assert.Error(t, err, name)
 	}
 }

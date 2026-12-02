@@ -477,7 +477,12 @@ func (l *nlbLab) requireTopology(s labState, c *reconcile.NLBCandidate) {
 
 	require.Len(t, s.Tenant, 1)
 	assert.Contains(t, s.Tenant[0].Ports, lrp[ten].UUID)
-	require.Len(t, s.Tenant[0].StaticRoutes, 1, "the tenant router keeps only its seeded route, so no VIP route")
+	// A packet fixture also attaches its default route to the internet gateway.
+	seeded := slices.DeleteFunc(slices.Clone(s.Tenant[0].StaticRoutes), func(id string) bool {
+		rows := l.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: id})
+		return len(rows) == 1 && rows[0]["ip_prefix"] == "0.0.0.0/0"
+	})
+	require.Len(t, seeded, 1, "the tenant router keeps only its seeded routes, so no VIP route")
 	for _, prefix := range []string{c.VIP, c.VIP + "/32"} {
 		for _, r := range l.rawRows("Logical_Router_Static_Route", "ip_prefix", prefix) {
 			assert.NotContains(t, s.Tenant[0].StaticRoutes, r["_uuid"].(ovsdb.UUID).GoUUID, "no exact VIP route on the tenant router")

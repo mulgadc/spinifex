@@ -3,7 +3,6 @@ package run
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -372,12 +371,6 @@ func (r *scriptedTofu) Run(_ context.Context, _ string, _ []string, handle func(
 	return nil
 }
 
-func (r *scriptedTofu) ran(cmd string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Contains(r.runs, cmd)
-}
-
 func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T) {
 	for name, lines := range map[string][]string{
 		"replace": {
@@ -388,8 +381,8 @@ func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T)
 			`{"type":"planned_change","change":{"resource":{"addr":"aws_ebs_volume.root"},"action":"delete"}}`,
 			`{"type":"change_summary","changes":{"add":0,"remove":1,"operation":"plan"}}`,
 		},
-		"summary only": {`{"type":"change_summary","changes":{"add":0,"remove":1,"operation":"plan"}}`},
-		"no summary":   {`{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web"},"action":"create"}}`},
+		"summary only":                    {`{"type":"change_summary","changes":{"add":0,"remove":1,"operation":"plan"}}`},
+		"no summary":                      {`{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web"},"action":"create"}}`},
 		"summary without a removal count": {`{"type":"change_summary","changes":{"add":1,"operation":"plan"}}`},
 	} {
 		t.Run(name, func(t *testing.T) {

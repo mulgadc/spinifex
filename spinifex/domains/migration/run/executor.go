@@ -126,7 +126,7 @@ type Executor struct {
 	// Placement lists the zones of the volumes of an assessment. It is
 	// generate.CopyZones when nil.
 	Placement func(a *Assessment) []string
-	Now  func() time.Time
+	Now       func() time.Time
 	// FlushEvery is how often progress and the lease are written.
 	FlushEvery time.Duration
 	// ScanEvery is how often the executor looks for work that a watch missed.

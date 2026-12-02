@@ -221,9 +221,9 @@ func TestImageReuseNeedsOwnerAndRootSnapshot(t *testing.T) {
 		want string
 	}{
 		"the root snapshot on a data device": {fakeImage{id: "ami-data", snapshot: "snap-1", owner: "self", device: "/dev/sdf"}, ""},
-		"same root snapshot":      {fakeImage{id: "ami-ok", snapshot: "snap-1", owner: "self"}, "ami-ok"},
-		"another root snapshot":   {fakeImage{id: "ami-other", snapshot: "snap-2", owner: "self"}, ""},
-		"an image of another owner": {fakeImage{id: "ami-foreign", snapshot: "snap-1", owner: "999999999999"}, ""},
+		"same root snapshot":                 {fakeImage{id: "ami-ok", snapshot: "snap-1", owner: "self"}, "ami-ok"},
+		"another root snapshot":              {fakeImage{id: "ami-other", snapshot: "snap-2", owner: "self"}, ""},
+		"an image of another owner":          {fakeImage{id: "ami-foreign", snapshot: "snap-1", owner: "999999999999"}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)

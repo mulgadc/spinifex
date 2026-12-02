@@ -2856,10 +2856,9 @@ func (s *InstanceServiceImpl) StartStoppedInstance(ctx context.Context, input *S
 	// record's intent. Allocate after the claim still decides, and its undo
 	// covers capacity that goes in between.
 	if it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]; !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
-		// A start with no root volume fails on that, not on capacity. This
-		// copy of the record is discarded, so the reconcile changes nothing.
-		if err := s.reconcileStartVolumes(ctx, instance); err != nil {
-			return nil, err
+		// A start with no root volume fails on that, not on capacity.
+		if s.missingRootRequest(instance) {
+			return nil, noRootVolumeError(instance)
 		}
 		slog.WarnContext(ctx, "StartStoppedInstance: no capacity on this node, refusing before the claim",
 			"instanceId", instance.ID, "instanceType", instance.InstanceType)

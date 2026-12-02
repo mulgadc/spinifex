@@ -129,10 +129,6 @@ type StoppedInstanceStore interface {
 	// (re)launch the same stopped instance. Returns vm.ErrStoppedInstanceClaimed
 	// if a concurrent caller already claimed (or otherwise removed) the record.
 	ClaimStoppedInstance(instanceID string) (*vm.VM, error)
-	// RestoreClaimedStoppedInstance writes a claimed instance back as stopped
-	// after a failed start. It reports vm.ErrStoppedInstanceClaimed, and writes
-	// nothing, when a newer claim holds the record.
-	RestoreClaimedStoppedInstance(instanceID string, instance *vm.VM) error
 }
 
 // UEFIStoreMarker records a terminated instance's UEFI variable store for

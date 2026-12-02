@@ -2856,6 +2856,11 @@ func (s *InstanceServiceImpl) StartStoppedInstance(ctx context.Context, input *S
 	// record's intent. Allocate after the claim still decides, and its undo
 	// covers capacity that goes in between.
 	if it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]; !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
+		// A start with no root volume fails on that, not on capacity. This
+		// copy of the record is discarded, so the reconcile changes nothing.
+		if err := s.reconcileStartVolumes(ctx, instance); err != nil {
+			return nil, err
+		}
 		slog.WarnContext(ctx, "StartStoppedInstance: no capacity on this node, refusing before the claim",
 			"instanceId", instance.ID, "instanceType", instance.InstanceType)
 		return nil, s.capacityRefusal(ctx, instance)
@@ -3134,17 +3139,11 @@ func volumeHeldElsewhereError(err error) error {
 		awserrors.Errorf(awserrors.ErrorIncorrectState, "%s", err.Error()))
 }
 
-// restoreClaimedStoppedInstance makes a claimed instance claimable again after
-// a failed start. The caller already has an error to return, so a failure here
-// is logged.
+// restoreClaimedStoppedInstance writes a claimed instance back as stopped after
+// a failed start. It writes once: a retry after a write that landed could
+// overwrite a newer claim. The caller has an error to return, so this only logs.
 func (s *InstanceServiceImpl) restoreClaimedStoppedInstance(ctx context.Context, instance *vm.VM) {
-	err := s.stoppedStore.RestoreClaimedStoppedInstance(instance.ID, instance)
-	switch {
-	case err == nil:
-	case errors.Is(err, vm.ErrStoppedInstanceClaimed):
-		slog.WarnContext(ctx, "StartStoppedInstance: a newer claim holds the instance, write-back skipped",
-			"instanceId", instance.ID, "err", err)
-	default:
+	if err := s.stoppedStore.WriteStoppedInstance(instance.ID, instance); err != nil {
 		slog.ErrorContext(ctx, "StartStoppedInstance: failed to restore claimed instance to shared KV after downstream failure",
 			"instanceId", instance.ID, "err", err)
 	}

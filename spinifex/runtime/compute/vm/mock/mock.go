@@ -130,11 +130,6 @@ func (s *StateStore) WriteStoppedInstance(id string, v *vm.VM) error {
 	return nil
 }
 
-// RestoreClaimedStoppedInstance records the write-back like WriteStoppedInstance.
-func (s *StateStore) RestoreClaimedStoppedInstance(id string, v *vm.VM) error {
-	return s.WriteStoppedInstance(id, v)
-}
-
 func (s *StateStore) LoadStoppedInstance(id string) (*vm.VM, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

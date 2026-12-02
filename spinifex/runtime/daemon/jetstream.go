@@ -600,7 +600,14 @@ func (m *JetStreamManager) WriteStoppedInstance(instanceID string, instance *vm.
 		return errors.New("KV bucket not initialized")
 	}
 
-	if err := m.records.Replace(context.Background(), instanceRecordKey(instanceID), stoppedRecord(instance)); err != nil {
+	// The write stamps what it means rather than trusting the caller to have.
+	// Membership is a predicate over the record now, so an instance written
+	// here without both fields set would be stored and then not found — and the
+	// caller that forgot is not the one that discovers it.
+	record := instance.Record()
+	record.Status.Status = vm.StateStopped
+	record.Spec.DesiredState = vm.DesiredStopped
+	if err := m.records.Replace(context.Background(), instanceRecordKey(instanceID), record); err != nil {
 		return err
 	}
 
@@ -695,81 +702,6 @@ func (m *JetStreamManager) ClaimStoppedInstance(instanceID string) (*vm.VM, erro
 	instance := vm.VMFromRecord(&claimed)
 	instance.LastNode = previous
 	return instance, nil
-}
-
-// stoppedRecord stamps both stopped fields instead of trusting the caller.
-// Membership is a predicate over the record, so a record without both would be
-// stored and then not found.
-func stoppedRecord(instance *vm.VM) *vm.InstanceRecord {
-	record := instance.Record()
-	record.Status.Status = vm.StateStopped
-	record.Spec.DesiredState = vm.DesiredStopped
-	return record
-}
-
-// Bounds of the write-back of a claimed instance.
-const (
-	claimRestoreAttempts = 3
-	claimRestoreBackoff  = 200 * time.Millisecond
-)
-
-// RestoreClaimedStoppedInstance writes a claimed instance back as stopped after
-// a failed start, with retries. A failed write can land, so a retry never writes
-// over a newer claim: it reports vm.ErrStoppedInstanceClaimed instead.
-func (m *JetStreamManager) RestoreClaimedStoppedInstance(instanceID string, instance *vm.VM) error {
-	if m.records == nil {
-		return errors.New("KV bucket not initialized")
-	}
-	key := instanceRecordKey(instanceID)
-	record := stoppedRecord(instance)
-	return retryClaimRestore(instanceID, claimRestoreAttempts, claimRestoreBackoff, func(landedAt uint64) (uint64, error) {
-		return m.restoreClaimStep(key, record, landedAt)
-	})
-}
-
-// retryClaimRestore runs step until it succeeds, finds a newer claim, or uses
-// all attempts. landedAt is the revision a write that may have landed was made
-// against, or 0. A record past that revision that is not stopped is a new claim.
-func retryClaimRestore(instanceID string, attempts int, backoff time.Duration, step func(landedAt uint64) (uint64, error)) error {
-	var landedAt uint64
-	var err error
-	for attempt := range attempts {
-		if attempt > 0 {
-			time.Sleep(backoff * time.Duration(attempt))
-		}
-		landedAt, err = step(landedAt)
-		if err == nil || errors.Is(err, vm.ErrStoppedInstanceClaimed) {
-			return err
-		}
-		slog.Warn("Write-back of a claimed instance failed",
-			"instanceId", instanceID, "attempt", attempt+1, "of", attempts, "err", err)
-	}
-	return err
-}
-
-// restoreClaimStep is one attempt of RestoreClaimedStoppedInstance.
-func (m *JetStreamManager) restoreClaimStep(key string, record *vm.InstanceRecord, landedAt uint64) (uint64, error) {
-	ctx := context.Background()
-	current, rev, err := m.records.Get(ctx, key)
-	if err != nil {
-		if errors.Is(err, kvstore.ErrNotFound) {
-			return landedAt, fmt.Errorf("%w: record is gone", vm.ErrStoppedInstanceClaimed)
-		}
-		return landedAt, err
-	}
-	if operatorStopped(current) {
-		return landedAt, nil
-	}
-	if landedAt != 0 && rev != landedAt {
-		return landedAt, vm.ErrStoppedInstanceClaimed
-	}
-	if _, err := m.records.CompareAndSet(ctx, key, record, rev); err != nil {
-		if !errors.Is(err, kvstore.ErrConflict) {
-			landedAt = rev
-		}
-		return landedAt, err
-	}
-	return landedAt, nil
 }
 
 // ClaimRecoverableInstance takes an instance off a node that has stopped

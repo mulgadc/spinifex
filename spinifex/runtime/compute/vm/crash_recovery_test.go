@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/gpu"
 	"github.com/stretchr/testify/assert"
@@ -549,6 +550,7 @@ func TestRestartCrashedInstance_AllocateFailure(t *testing.T) {
 		ID:           "i-alloc-fail",
 		Status:       StateError,
 		InstanceType: "t3.micro",
+		Instance:     &ec2.Instance{},
 	}
 	m.Insert(instance)
 
@@ -557,6 +559,9 @@ func TestRestartCrashedInstance_AllocateFailure(t *testing.T) {
 	assert.Equal(t, StateError, m.Status(instance))
 	assert.Equal(t, 1, instance.Health.RestartCount,
 		"RestartCount is incremented before the allocate attempt")
+	require.NotNil(t, instance.Instance.StateReason, "a refused restart must say why the instance is stopped")
+	assert.Equal(t, "Server.InsufficientInstanceCapacity", aws.StringValue(instance.Instance.StateReason.Code))
+	assert.Contains(t, aws.StringValue(instance.Instance.StateReason.Message), "no capacity")
 }
 
 // TestRestartCrashedInstance_RefreshesLaunchTime guards the pending-watchdog
@@ -613,6 +618,7 @@ func TestRestartCrashedInstance_RunFailureRollback(t *testing.T) {
 		ID:           "i-rollback",
 		Status:       StateError,
 		InstanceType: "t3.micro",
+		Instance:     &ec2.Instance{},
 	}
 	m.Insert(instance)
 
@@ -631,6 +637,9 @@ func TestRestartCrashedInstance_RunFailureRollback(t *testing.T) {
 	assert.Equal(t, StateError, targets[1])
 	assert.Equal(t, StateError, m.Status(instance),
 		"instance must end in StateError after Run-failure rollback")
+	require.NotNil(t, instance.Instance.StateReason, "a failed relaunch must say why the instance is stopped")
+	assert.Equal(t, "Server.InternalError", aws.StringValue(instance.Instance.StateReason.Code))
+	assert.Contains(t, aws.StringValue(instance.Instance.StateReason.Message), "mount failed during restart")
 }
 
 // TestRestartCrashedInstance_RunFailureReleasesGPU is the regression test for

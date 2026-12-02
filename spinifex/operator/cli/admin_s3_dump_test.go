@@ -182,6 +182,9 @@ func TestS3DumpFiltersKeepTheirOrder(t *testing.T) {
 		{[]string{"--exclude", "*", "--include", "nested/*"}, "cli-order-src  2"},
 		{[]string{"--include", "nested/*", "--exclude", "*"}, "cli-order-src  0"},
 		{[]string{"--exclude", "*.txt", "--exclude", "*.log"}, "cli-order-src  3"},
+		{[]string{"--exclude", ""}, "cli-order-src  5"},
+		{[]string{"--exclude", "*", "--include", ""}, "cli-order-src  0"},
+		{nil, "cli-order-src  5"},
 	} {
 		stdout, _, err := p.run(nil, append([]string{"dump", "s3://cli-order-src", "--dry-run"}, tc.args...)...)
 		require.NoError(t, err)
@@ -209,7 +212,6 @@ func TestS3DumpLoadFlagErrors(t *testing.T) {
 	for name, args := range map[string][]string{
 		"bad source":    {"dump", "http://bucket"},
 		"bad rename":    {"load", "--rename", "nocolon", "-"},
-		"empty pattern": {"dump", "--exclude", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := cli.ExecuteRootStdio(append([]string{"admin", "s3"}, args...), strings.NewReader(""), io.Discard, io.Discard)

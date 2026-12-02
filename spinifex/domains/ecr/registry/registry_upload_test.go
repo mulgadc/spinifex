@@ -1,9 +1,11 @@
 package ecrregistry
 
 import (
+	"bytes"
 	"context"
 
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -158,19 +160,32 @@ func TestPatchUpload_ConcurrentNoCorruption(t *testing.T) {
 	}
 }
 
-// uploadReadFailStore wraps a MemoryObjectStore and, while failReads is set,
-// fails GetObject on staged upload bytes with a predastore 500.
+// uploadReadFailStore wraps a MemoryObjectStore. On staged upload bytes it fails
+// GetObject with a predastore 500 while failReads is set, and returns only the
+// first half of the body without an error while shortReads is set.
 type uploadReadFailStore struct {
 	*objectstore.MemoryObjectStore
 
-	failReads atomic.Bool
+	failReads  atomic.Bool
+	shortReads atomic.Bool
 }
 
 func (s *uploadReadFailStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
-	if s.failReads.Load() && strings.HasPrefix(aws.StringValue(input.Key), "uploads/") {
+	staged := strings.HasPrefix(aws.StringValue(input.Key), "uploads/")
+	if s.failReads.Load() && staged {
 		return nil, awserr.NewRequestFailure(awserr.New("InternalError", "predastore unavailable", nil), http.StatusInternalServerError, "req")
 	}
-	return s.MemoryObjectStore.GetObject(ctx, input)
+	out, err := s.MemoryObjectStore.GetObject(ctx, input)
+	if err != nil || !s.shortReads.Load() || !staged {
+		return out, err
+	}
+	body, err := io.ReadAll(out.Body)
+	_ = out.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	out.Body = io.NopCloser(bytes.NewReader(body[:len(body)/2]))
+	return out, nil
 }
 
 func startUploadWithChunk(t *testing.T, store *uploadReadFailStore, chunk []byte) (*Registry, string, string) {
@@ -259,4 +274,37 @@ func TestFinishUpload_StagedObjectMissing_PublishesNothing(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	w = do(reg, http.MethodHead, "/v2/team/app/blobs/"+dg, nil, nil)
 	assert.Equal(t, http.StatusNotFound, w.Code, "no blob may publish from missing staged bytes")
+}
+
+// TestPatchUpload_ShortPriorRead_KeepsAcknowledgedBytes proves a PATCH whose
+// read of the committed bytes returns too few bytes without an error answers
+// 5xx and changes nothing, so the acknowledged chunk still reaches the blob.
+func TestPatchUpload_ShortPriorRead_KeepsAcknowledgedBytes(t *testing.T) {
+	t.Parallel()
+	store := &uploadReadFailStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	reg, loc, uploadID := startUploadWithChunk(t, store, []byte("AAAA"))
+	before, beforeRev, err := reg.Meta.GetUpload(context.Background(), testAccount, uploadID)
+	require.NoError(t, err)
+
+	store.shortReads.Store(true)
+	w := do(reg, http.MethodPatch, loc, []byte("BBBB"), nil)
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	store.shortReads.Store(false)
+
+	after, afterRev, err := reg.Meta.GetUpload(context.Background(), testAccount, uploadID)
+	require.NoError(t, err)
+	assert.Equal(t, beforeRev, afterRev, "a short-read PATCH must not update the upload record")
+	assert.Equal(t, before.BytesKey, after.BytesKey)
+	prior, err := reg.readUploadBytesAt(context.Background(), after.BytesKey)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("AAAA"), prior, "the acknowledged chunk must survive")
+
+	w = do(reg, http.MethodPatch, loc, []byte("BBBB"), nil)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	dg := digestOf([]byte("AAAABBBB"))
+	w = do(reg, http.MethodPut, loc+"?digest="+dg, nil, nil)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	w = do(reg, http.MethodGet, "/v2/team/app/blobs/"+dg, nil, nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []byte("AAAABBBB"), w.Body.Bytes())
 }

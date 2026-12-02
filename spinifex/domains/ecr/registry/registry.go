@@ -332,7 +332,12 @@ func (reg *Registry) patchUpload(w http.ResponseWriter, r *http.Request, name, u
 		return
 	}
 
+	// A failed or short read keeps the record and the prior object, so the
+	// acknowledged bytes survive for a retry.
 	prior, err := reg.readUploadBytesAt(ctx, st.BytesKey)
+	if err == nil && int64(len(prior)) != st.CommittedBytes {
+		err = fmt.Errorf("read %d staged bytes, want %d", len(prior), st.CommittedBytes)
+	}
 	if err != nil {
 		reg.internal(ctx, w, "read committed chunk", err)
 		return

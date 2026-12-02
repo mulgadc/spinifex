@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -424,6 +425,54 @@ func TestReboot_AnswersBeforeTheGuestIsBack(t *testing.T) {
 	}
 	close(release)
 	r.m.WaitForBackgroundWork()
+}
+
+// A guest with no pair cannot start again on an sVirt host, so its reboot is
+// refused before the guest powers down, and its process and volumes stay.
+func TestReboot_GuestWithNoPairIsRefusedBeforePowerdown(t *testing.T) {
+	mounter := &fakeVolumeMounter{}
+	labels := selinux.NewAllocator(newOrderLabeler(), filepath.Join(t.TempDir(), "l"), t.TempDir(), nil)
+	r := newRebootRig(t, Deps{VolumeMounter: mounter, GuestLabels: labels}, "x", true)
+
+	err := r.m.Reboot(t.Context(), "i-1")
+	r.m.WaitForBackgroundWork()
+
+	require.ErrorIs(t, err, ErrInvalidTransition)
+	assert.Equal(t, 1, r.qemu.generation(), "the old QEMU keeps running")
+	assert.NotContains(t, r.qemu.log(), "1:system_powerdown")
+	assert.Zero(t, r.starts)
+	assert.Empty(t, mounter.mounted, "no volume is published again")
+	assert.Empty(t, mounter.unmounted, "no volume is unmounted")
+	assert.Equal(t, StateRunning, r.m.Status(r.vm))
+}
+
+// The pair stays held for the guest between its old and new QEMU, so an
+// allocation in that gap gets another pair and the new QEMU starts at the old one.
+func TestReboot_KeepsTheGuestsPair(t *testing.T) {
+	labels := selinux.NewAllocator(newOrderLabeler(), filepath.Join(t.TempDir(), "l"), t.TempDir(), nil)
+	pair, err := labels.Allocate("i-1")
+	require.NoError(t, err)
+	r := newRebootRig(t, Deps{GuestLabels: labels}, "x", true)
+	var other, atStart selinux.Pair
+	relaunch := startRelaunchedQEMU
+	startRelaunchedQEMU = func(m *Manager, v *VM) error {
+		var err error
+		if other, err = labels.Allocate("i-other"); err != nil {
+			return err
+		}
+		atStart, _ = labels.Held(v.ID)
+		return relaunch(m, v)
+	}
+	t.Cleanup(func() { startRelaunchedQEMU = relaunch })
+
+	r.reboot(t)
+
+	assert.Equal(t, 2, r.qemu.generation())
+	assert.Equal(t, pair, atStart, "the new QEMU starts at the held pair")
+	assert.NotEqual(t, pair, other, "the gap does not free the pair")
+	held, ok := labels.Held("i-1")
+	require.True(t, ok)
+	assert.Equal(t, pair, held)
 }
 
 func TestReboot_InstanceNotFound(t *testing.T) {

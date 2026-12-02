@@ -112,7 +112,7 @@ func runSELinuxGuestIsolation(t *testing.T, fix *Fixture) {
 	harness.Step(t, "launch guests A and B")
 	idA := launchBaselineInstance(t, fix, amiID, instType, keyName, vpc.SubnetID, []string{vpc.SGID})
 	idB := launchBaselineInstance(t, fix, amiID, instType, keyName, vpc.SubnetID, []string{vpc.SGID})
-	a, b := svirtGuestFiles(t, idA), svirtGuestFiles(t, idB)
+	a, b := svirtGuestFiles(t, idA, svirtQEMUPid(t, idA)), svirtGuestFiles(t, idB, svirtQEMUPid(t, idB))
 	harness.Detail(t, "guest_a", idA+" "+a.level)
 	harness.Detail(t, "guest_b", idB+" "+b.level)
 	require.NotEqual(t, a.level, b.level, "two guests share a category pair")
@@ -126,6 +126,16 @@ func runSELinuxGuestIsolation(t *testing.T, fix *Fixture) {
 	require.Equal(t, before, svirtFileLabels(t, a), "the installer changed the labels of a live guest")
 	svirtDiskIO(t, fix, idA, keyPath)
 
+	harness.Step(t, "reboot A; the new QEMU keeps A's pair and A's volume")
+	_, err := fix.AWS.EC2.RebootInstances(&ec2.RebootInstancesInput{InstanceIds: []*string{aws.String(idA)}})
+	require.NoError(t, err, "reboot-instances %s", idA)
+	rebooted := svirtGuestFiles(t, idA, svirtWaitForNewQEMU(t, idA, a.pid))
+	require.Equal(t, a.level, rebooted.level, "the reboot changed A's category pair")
+	require.Equal(t, a.files[0].path, rebooted.files[0].path, "the reboot changed A's volume export")
+	harness.WaitForInstanceState(t, fix.AWS, idA, "running")
+	svirtDiskIO(t, fix, idA, keyPath)
+	a = rebooted
+
 	harness.Step(t, "A's label opens A's files")
 	for _, f := range a.files {
 		require.Equalf(t, probeOpened, runProbe(t, probe, labelA, f), "%s %s at A's label", f.name, f.path)
@@ -136,7 +146,7 @@ func runSELinuxGuestIsolation(t *testing.T, fix *Fixture) {
 	}
 
 	harness.Step(t, "stop A and restart the daemon; A's old pair cannot open A's kept files")
-	_, err := fix.AWS.EC2.StopInstances(&ec2.StopInstancesInput{InstanceIds: []*string{aws.String(idA)}})
+	_, err = fix.AWS.EC2.StopInstances(&ec2.StopInstancesInput{InstanceIds: []*string{aws.String(idA)}})
 	require.NoError(t, err, "stop-instances %s", idA)
 	harness.WaitForInstanceState(t, fix.AWS, idA, "stopped")
 	restartSpinifexDaemon(t)
@@ -156,12 +166,10 @@ func runSELinuxGuestIsolation(t *testing.T, fix *Fixture) {
 
 // svirtGuestFiles reads the guest's label and the paths of its files from its
 // QEMU process.
-func svirtGuestFiles(t *testing.T, id string) svirtGuest {
+func svirtGuestFiles(t *testing.T, id string, pid int) svirtGuest {
 	t.Helper()
 	dir := filepath.Join(svirtRuntimeDir, "vm", id)
-	pidFile := filepath.Join(dir, id+".pid")
-	pid, err := strconv.Atoi(strings.TrimSpace(sudoOut(t, "cat", pidFile)))
-	require.NoError(t, err, "pidfile %s", pidFile)
+	pidFile := svirtPidFile(id)
 
 	label := strings.TrimRight(sudoOut(t, "cat", fmt.Sprintf("/proc/%d/attr/current", pid)), "\x00\n")
 	m := svirtLevelRe.FindStringSubmatch(label)
@@ -187,6 +195,38 @@ func svirtGuestFiles(t *testing.T, id string) svirtGuest {
 		require.NoErrorf(t, err, "guest %s %s %s is missing: %s", id, f.name, f.path, out)
 	}
 	return g
+}
+
+func svirtPidFile(id string) string {
+	return filepath.Join(svirtRuntimeDir, "vm", id, id+".pid")
+}
+
+// svirtQEMUPid reads the pid of the guest's QEMU from its pidfile.
+func svirtQEMUPid(t *testing.T, id string) int {
+	t.Helper()
+	pid, err := strconv.Atoi(strings.TrimSpace(sudoOut(t, "cat", svirtPidFile(id))))
+	require.NoError(t, err, "pidfile %s", svirtPidFile(id))
+	return pid
+}
+
+// svirtWaitForNewQEMU waits until the guest's pidfile names a live process
+// other than old, and returns its pid.
+func svirtWaitForNewQEMU(t *testing.T, id string, old int) int {
+	t.Helper()
+	var last string
+	deadline := time.Now().Add(5 * time.Minute)
+	for time.Now().Before(deadline) {
+		out, err := exec.Command("sudo", "-n", "cat", svirtPidFile(id)).Output()
+		last = strings.TrimSpace(string(out))
+		if pid, perr := strconv.Atoi(last); err == nil && perr == nil && pid != old {
+			if exec.Command("sudo", "-n", "test", "-e", fmt.Sprintf("/proc/%d", pid)).Run() == nil {
+				return pid
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	require.FailNowf(t, "no new QEMU", "guest %s pidfile still reads %q, old pid %d", id, last, old)
+	return 0
 }
 
 // svirtProbeBinary copies this binary to a file with the QEMU executable type,

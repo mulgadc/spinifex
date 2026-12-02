@@ -72,6 +72,14 @@ func (m *Manager) Reboot(ctx context.Context, id string) error {
 		return fmt.Errorf("%w: cannot reboot instance %s in state %s",
 			ErrInvalidTransition, id, status)
 	}
+	// The new QEMU starts at the guest's held pair. A guest with none cannot
+	// start again, so it is refused here, before it powers down.
+	if labels := m.deps.GuestLabels; labels.Active() {
+		if _, held := labels.Held(id); !held {
+			return fmt.Errorf("%w: instance %s runs with no SELinux pair; stop and start it to give it one",
+				ErrInvalidTransition, id)
+		}
+	}
 
 	// Claiming the flag tells the heartbeat to leave the guest alone while it
 	// is down, and serialises reboots, so a repeated request joins the one in

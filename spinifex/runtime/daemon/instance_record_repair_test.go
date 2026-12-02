@@ -115,7 +115,7 @@ func TestRepairInstanceRecords_HealthyNodeWritesNothing(t *testing.T) {
 	require.NoError(t, m.WriteNodeMarker("node-1"))
 
 	instance := &vm.VM{ID: "i-1", InstanceType: "t3.nano", Status: vm.StateRunning, LastNode: "node-1"}
-	first := m.WriteRunningSet("node-1", "us-east-1a", map[string]*vm.VM{instance.ID: instance})
+	first := m.WriteRunningSetOf("node-1", "us-east-1a", map[string]*vm.VM{instance.ID: instance})
 	require.Equal(t, 1, first.Written)
 
 	d := &Daemon{

@@ -131,7 +131,7 @@ const baselineRecord = `{"metadata":{"name":"i-0123456789abcdef0","account_id":"
 func TestCurrentBehaviour_RecordKeyAndWireForm(t *testing.T) {
 	t.Parallel()
 	m, nc := newRecordManagerConn(t)
-	m.WriteRunningSet("node-2", "us-east-1b", map[string]*vm.VM{"i-0123456789abcdef0": baselineVM()})
+	m.WriteRunningSetOf("node-2", "us-east-1b", map[string]*vm.VM{"i-0123456789abcdef0": baselineVM()})
 
 	kv := instanceStateKV(t, nc)
 	entry, err := kv.Get(t.Context(), "i.i-0123456789abcdef0")
@@ -243,7 +243,7 @@ func TestCurrentBehaviour_GenerationAcrossKVWriters(t *testing.T) {
 				require.NoError(t, err)
 				v := vm.VMFromRecord(r)
 				v.Health.RestartCount++
-				res := m.WriteRunningSet("node-1", "", map[string]*vm.VM{"i-g": v})
+				res := m.WriteRunningSetOf("node-1", "", map[string]*vm.VM{"i-g": v})
 				require.Equal(t, 1, res.Written)
 			}},
 		{name: "UpdateStoppedInstance", seed: stopped, preserved: false,

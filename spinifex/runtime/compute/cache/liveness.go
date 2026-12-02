@@ -76,8 +76,14 @@ func NewLiveness(js jetstream.JetStream, bucket kvstore.Config) *Liveness {
 // heartbeat at all is Unknown rather than Stale: it may simply never have
 // published one, which is not proof that it died.
 func (l *Liveness) State(ctx context.Context, node string) NodeState {
+	state, _ := l.Beat(ctx, node)
+	return state
+}
+
+// Beat is State with the timestamp the node wrote into its last heartbeat.
+func (l *Liveness) Beat(ctx context.Context, node string) (NodeState, time.Time) {
 	if l == nil || node == "" {
-		return NodeUnknown
+		return NodeUnknown, time.Time{}
 	}
 
 	l.mu.Lock()
@@ -85,12 +91,38 @@ func (l *Liveness) State(ctx context.Context, node string) NodeState {
 	l.refreshLocked(ctx)
 
 	if !l.readOK {
-		return NodeUnknown
+		return NodeUnknown, time.Time{}
 	}
 	written, ok := l.seen[node]
 	if !ok {
-		return NodeUnknown
+		return NodeUnknown, time.Time{}
 	}
+	return l.judgeLocked(written), written
+}
+
+// Read is Beat from one read of the node's heartbeat at the stream leader. It
+// bypasses the memo, so a caller that has just read a record sees a heartbeat
+// written before that read.
+func (l *Liveness) Read(ctx context.Context, node string) (NodeState, time.Time) {
+	if l == nil || node == "" {
+		return NodeUnknown, time.Time{}
+	}
+	b, _, err := l.store.LeaderGet(ctx, heartbeatPrefix+node)
+	if err != nil || b.Node != node {
+		return NodeUnknown, time.Time{}
+	}
+	written, err := time.Parse(time.RFC3339, b.Timestamp)
+	if err != nil {
+		return NodeUnknown, time.Time{}
+	}
+	written = written.UTC()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.judgeLocked(written), written
+}
+
+func (l *Liveness) judgeLocked(written time.Time) NodeState {
 	if l.now().UTC().Sub(written) > NodeStaleAfter {
 		return NodeStale
 	}

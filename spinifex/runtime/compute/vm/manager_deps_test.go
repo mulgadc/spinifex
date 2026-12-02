@@ -29,7 +29,9 @@ func newFakeStateStore() *fakeStateStore {
 	}
 }
 
-func (f *fakeStateStore) SaveRunningState(nodeID string, snap map[string]*VM) error {
+func (f *fakeStateStore) SaveRunningState(nodeID string, view func(func(map[string]*VM))) error {
+	var snap map[string]*VM
+	view(func(vms map[string]*VM) { snap = maps.Clone(vms) })
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.saveErr != nil {

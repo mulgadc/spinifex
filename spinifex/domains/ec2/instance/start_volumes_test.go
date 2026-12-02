@@ -10,6 +10,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+	vmmock "github.com/mulgadc/spinifex/spinifex/runtime/compute/vm/mock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -105,6 +106,28 @@ func TestReconcileStartVolumes_NoRootVolumeAttachedFailsTheStart(t *testing.T) {
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorInvalidParameterValue), "got %v", err)
 	assert.Contains(t, err.Error(), "Instance does not have a volume attached at root (/dev/sda1)")
 	assert.Equal(t, []string{"vol-data"}, requestedNames(inst), "a refused start changes nothing")
+}
+
+// A full node must not hide the missing root: the start fails on the root, as
+// it does on a node with room, and the record is not claimed.
+func TestStartStoppedInstance_NoRootOnAFullNodeIsInvalidParameterValue(t *testing.T) {
+	svc := startVolumesService(t, ebsmetadata.Volume{VolumeID: "vol-data", State: "in-use", AttachedInstance: "i-old"})
+	inst := startingInstance("i-old", "vol-root", "vol-data")
+	require.True(t, removeVolumeFromRecord(inst, "vol-root"))
+	inst.InstanceType = "t3.micro"
+	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{inst.ID: inst}}
+	svc.stoppedStore = store
+	svc.resourceMgr = &fakeResourceCapacityProvider{
+		instanceTypes: map[string]*ec2.InstanceTypeInfo{"t3.micro": {InstanceType: aws.String("t3.micro")}},
+		canAllocFn:    func(*ec2.InstanceTypeInfo, int) int { return 0 },
+	}
+	svc.vmMgr = vm.NewManager()
+
+	_, err := svc.StartStoppedInstance(context.Background(), &StartStoppedInstanceInput{InstanceID: inst.ID}, startVolumesAccount)
+
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorInvalidParameterValue), "got %v", err)
+	assert.Zero(t, store.ClaimAttempts, "the refusal must come before the claim")
 }
 
 // An instance stopped on an older build had its data volumes released to

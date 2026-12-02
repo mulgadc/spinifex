@@ -165,7 +165,8 @@ func TestInstanceUsingVolume_MatchesOnAnyAttachedVolume(t *testing.T) {
 
 // A guest the isolation fence stopped is left for the rejoin reconcile: a
 // restore that relaunched it could run it beside the survivor that now holds it.
-func TestResumeRecoveryFailed_RefusesAnIsolationFencedInstance(t *testing.T) {
+func TestRestore_HoldsAnIsolationFencedInstance(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	m := NewManagerWithDeps(Deps{NodeID: "node-a"})
 	instance := vmUsingVolume("i-lb", "vol-unused")
 	instance.EBSRequests.Requests = nil
@@ -179,8 +180,38 @@ func TestResumeRecoveryFailed_RefusesAnIsolationFencedInstance(t *testing.T) {
 	require.Equal(t, StateError, m.Status(instance))
 	require.True(t, IsolationFenced(instance.Instance))
 
-	assert.False(t, m.resumeRecoveryFailed(instance))
+	assert.Empty(t, m.classifyRestoredInstances())
 	assert.Equal(t, StateError, m.Status(instance))
+}
+
+// A state write between the fence's mark and its transition saves the marker
+// beside StateRunning. A restart must still leave the guest for the reconcile.
+func TestRestore_HoldsAnIsolationFencedInstanceSavedAsRunning(t *testing.T) {
+	m, _, rc := classifyTestManager(t)
+	instance := &VM{ID: "i-lb", Status: StateRunning, InstanceType: "t3.micro", Instance: &ec2.Instance{
+		StateReason: &ec2.StateReason{Code: aws.String(isolationFenceStateReasonCode)},
+	}}
+	m.Replace(map[string]*VM{instance.ID: instance})
+
+	assert.Empty(t, m.classifyRestoredInstances(), "a relaunch could run it beside the survivor that holds it")
+	assert.Equal(t, StateError, m.Status(instance), "the rejoin reconcile restarts only a guest in error")
+	assert.Equal(t, 1, rc.adopted["t3.micro"], "the restart or teardown that follows releases its slot")
+}
+
+// A restart after the marker was saved but before the fence removed the taps
+// must remove them, or the old binding blocks the replacement on a survivor.
+func TestRestore_RemovesTheVPCTapsOfAnIsolationFencedInstance(t *testing.T) {
+	m, _, _ := classifyTestManager(t)
+	plumber := &fakeNetworkPlumber{}
+	m.deps.NetworkPlumber = plumber
+	instance := &VM{ID: "i-lb", Status: StateRunning, InstanceType: "t3.micro", ENIId: "eni-lb",
+		ExtraENIs: []ExtraENI{{ENIID: "eni-lb-2"}},
+		Instance:  &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String(isolationFenceStateReasonCode)}}}
+	m.Replace(map[string]*VM{instance.ID: instance})
+
+	assert.Empty(t, m.classifyRestoredInstances())
+	assert.ElementsMatch(t, []string{TapDeviceName("eni-lb"), TapDeviceName("eni-lb-2")}, plumber.cleanupCalls)
+	assert.Equal(t, []string{"eni-lb"}, plumber.imdsDetachCalls)
 }
 
 // The rejoin restart clears the reason only for a guest the isolation fence

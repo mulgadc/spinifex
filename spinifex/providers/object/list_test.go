@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,20 +36,31 @@ func TestListAllReturnsBucketError(t *testing.T) {
 	require.ErrorIs(t, err, objectprovider.ErrNoSuchBucket)
 }
 
-// repeatingStore answers every page with the same continuation token.
-type repeatingStore struct {
+// cyclingStore answers each page with the next token of tokens, in a cycle.
+type cyclingStore struct {
 	*objectprovider.MemoryObjectStore
+
+	tokens []string
+	calls  int
 }
 
-var _ objectprovider.ObjectStore = repeatingStore{}
+var _ objectprovider.ObjectStore = (*cyclingStore)(nil)
 
-func (repeatingStore) ListObjects(context.Context, objectprovider.ListObjectsRequest) (*objectprovider.ListObjectsResponse, error) {
-	return &objectprovider.ListObjectsResponse{IsTruncated: true, NextContinuationToken: "same"}, nil
+func (s *cyclingStore) ListObjects(context.Context, objectprovider.ListObjectsRequest) (*objectprovider.ListObjectsResponse, error) {
+	token := s.tokens[s.calls%len(s.tokens)]
+	s.calls++
+	return &objectprovider.ListObjectsResponse{IsTruncated: true, NextContinuationToken: token}, nil
 }
 
-func TestListAllRefusesATokenThatDoesNotAdvance(t *testing.T) {
-	_, _, err := objectprovider.ListAll(t.Context(), repeatingStore{objectprovider.NewMemoryObjectStore("r")}, objectprovider.ListObjectsRequest{Bucket: "b"})
-	require.ErrorContains(t, err, "same continuation token")
+func TestListAllRefusesARepeatedToken(t *testing.T) {
+	for name, tokens := range map[string][]string{"same": {"same"}, "alternating": {"a", "b"}} {
+		t.Run(name, func(t *testing.T) {
+			store := &cyclingStore{MemoryObjectStore: objectprovider.NewMemoryObjectStore("r"), tokens: tokens}
+			_, _, err := objectprovider.ListAll(t.Context(), store, objectprovider.ListObjectsRequest{Bucket: "b"})
+			require.ErrorContains(t, err, "already used")
+			assert.Equal(t, len(tokens)+1, store.calls)
+		})
+	}
 }
 
 func TestListAllStopsOnCancelledContext(t *testing.T) {

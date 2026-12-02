@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
@@ -167,12 +168,15 @@ func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *object
 	return status
 }
 
-// displayEndpoint removes user information, the query and the fragment from a
-// URL endpoint, so that a status never shows a credential. A value that is not
-// a URL is shown only as "endpoint".
+// displayEndpoint removes user information, the query and the fragment from
+// the endpoint, so that a status never shows a credential. A value with no
+// scheme is read as https, and a value with no host is shown as "endpoint".
 func displayEndpoint(endpoint string) string {
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
 	u, err := url.Parse(endpoint)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return "endpoint"
 	}
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""

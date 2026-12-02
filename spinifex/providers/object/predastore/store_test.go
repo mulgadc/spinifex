@@ -204,6 +204,12 @@ func TestNewRefusesUserInfoInHost(t *testing.T) {
 	assert.NotContains(t, err.Error(), "hunter2")
 }
 
+func TestReadStatusHidesPasswordInEndpointWithNoScheme(t *testing.T) {
+	status := predastore.ReadStatus(t.Context(), "user:pass@host:8443", fixedSource(healthyCluster(), nil))
+	assert.Equal(t, "https://host:8443", status.Endpoint)
+	assert.NotContains(t, status.Endpoint, "pass")
+}
+
 func TestReadStatusHidesEndpointCredentials(t *testing.T) {
 	endpoint := "https://user:hunter2@gateway.example.test:8443/status?token=s3cret#frag"
 	status := predastore.ReadStatus(t.Context(), endpoint, fixedSource(healthyCluster(), nil))

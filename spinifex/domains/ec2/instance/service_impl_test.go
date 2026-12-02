@@ -3093,11 +3093,9 @@ func TestStartStoppedInstance_InstanceTypeUnknown(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error())
 	assert.Empty(t, prov.allocated, "no allocation should occur for unknown type")
 
-	// The claim removed the entry from KV before the instance-type check;
-	// the rollback must write it back so the instance is not lost.
-	assert.Contains(t, store.ClaimedStopped, id, "claim must run before the instance-type check")
-	require.NotNil(t, store.WroteStopped[id], "claimed instance must be restored to KV after a downstream failure")
-	assert.Equal(t, vm.StateStopped, store.WroteStopped[id].Status)
+	// A type this node does not offer is refused before the claim changes the record.
+	assert.Zero(t, store.ClaimAttempts, "the refusal must come before the claim")
+	assert.Contains(t, store.Stopped, id, "the instance stays claimable")
 }
 
 // A UEFI instance with no variable store pointer is refused before anything is
@@ -5925,4 +5923,46 @@ func TestPrepareRunInstances_ResponseIsProjectedInstance(t *testing.T) {
 	described := *out.Reservations[0].Instances[0]
 	described.StateReason = inst.StateReason
 	assert.Equal(t, inst, &described)
+}
+
+// flakyWriteBackStore fails the first write-back of a claimed instance.
+type flakyWriteBackStore struct {
+	*vmmock.StateStore
+
+	failures int
+}
+
+func (f *flakyWriteBackStore) WriteStoppedInstance(id string, v *vm.VM) error {
+	if f.failures > 0 {
+		f.failures--
+		return errors.New("kv timeout")
+	}
+	return f.StateStore.WriteStoppedInstance(id, v)
+}
+
+// A transient failure of the write-back must not leave the record claimed,
+// because no later StartInstances could take it.
+func TestStartStoppedInstance_WriteBackRetriesATransientFailure(t *testing.T) {
+	saved := restoreClaimBackoff
+	restoreClaimBackoff = 0
+	t.Cleanup(func() { restoreClaimBackoff = saved })
+	id := "i-flaky-restore"
+	itype := "t3.micro"
+	store := &flakyWriteBackStore{
+		StateStore: &vmmock.StateStore{Stopped: map[string]*vm.VM{
+			id: {ID: id, Status: vm.StateStopped, AccountID: "acc", InstanceType: itype},
+		}},
+		failures: 1,
+	}
+	prov := &fakeResourceCapacityProvider{
+		instanceTypes: map[string]*ec2.InstanceTypeInfo{itype: {InstanceType: aws.String(itype)}},
+		allocateErr:   errors.New("no capacity"),
+	}
+	svc := &InstanceServiceImpl{stoppedStore: store, resourceMgr: prov, vmMgr: vm.NewManager()}
+
+	_, err := svc.StartStoppedInstance(context.Background(), &StartStoppedInstanceInput{InstanceID: id}, "acc")
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error())
+	require.NotNil(t, store.WroteStopped[id], "the write-back is retried after a transient failure")
+	assert.Equal(t, vm.StateStopped, store.WroteStopped[id].Status)
 }

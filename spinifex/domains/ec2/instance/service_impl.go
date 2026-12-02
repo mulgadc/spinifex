@@ -2852,6 +2852,15 @@ func (s *InstanceServiceImpl) StartStoppedInstance(ctx context.Context, input *S
 		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", input.InstanceID)
 	}
 
+	// Refuse a start this node cannot place before the claim changes the
+	// record's intent. Allocate after the claim still decides, and its undo
+	// covers capacity that goes in between.
+	if it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]; !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
+		slog.WarnContext(ctx, "StartStoppedInstance: no capacity on this node, refusing before the claim",
+			"instanceId", instance.ID, "instanceType", instance.InstanceType)
+		return nil, s.capacityRefusal(ctx, instance)
+	}
+
 	// Atomic claim: at most one caller across the cluster can win this race
 	// — a forwarded call and this node's local fallback, or two nodes
 	// racing the same forwarded call, both pass the checks above, but only
@@ -3125,18 +3134,30 @@ func volumeHeldElsewhereError(err error) error {
 		awserrors.Errorf(awserrors.ErrorIncorrectState, "%s", err.Error()))
 }
 
-// restoreClaimedStoppedInstance writes instance back to the shared
-// stopped-instance store after a downstream failure that follows a
-// successful ClaimStoppedInstance (which already removed it), so the claim
-// does not silently lose the instance. Best-effort: the caller already has
-// an error to return, so a restore failure is logged, not surfaced — the
-// instance is still safely stopped in the local vm.Manager's view (it was
-// never inserted, or was removed again above).
+// restoreClaimAttempts bounds the write-back of a claimed instance. Vars so
+// tests do not wait on the backoff.
+var (
+	restoreClaimAttempts = 3
+	restoreClaimBackoff  = 200 * time.Millisecond
+)
+
+// restoreClaimedStoppedInstance writes a claimed instance back as stopped after
+// a failed start, so a later StartInstances can claim it again. It retries,
+// because no start can take a record left claimed; a final failure is logged.
 func (s *InstanceServiceImpl) restoreClaimedStoppedInstance(ctx context.Context, instance *vm.VM) {
-	if err := s.stoppedStore.WriteStoppedInstance(instance.ID, instance); err != nil {
-		slog.ErrorContext(ctx, "StartStoppedInstance: failed to restore claimed instance to shared KV after downstream failure",
-			"instanceId", instance.ID, "err", err)
+	var err error
+	for attempt := range restoreClaimAttempts {
+		if attempt > 0 {
+			time.Sleep(restoreClaimBackoff * time.Duration(attempt))
+		}
+		if err = s.stoppedStore.WriteStoppedInstance(instance.ID, instance); err == nil {
+			return
+		}
+		slog.WarnContext(ctx, "StartStoppedInstance: write-back of claimed instance failed, retrying",
+			"instanceId", instance.ID, "attempt", attempt+1, "err", err)
 	}
+	slog.ErrorContext(ctx, "StartStoppedInstance: failed to restore claimed instance to shared KV after downstream failure",
+		"instanceId", instance.ID, "err", err)
 }
 
 // TerminateStoppedInstance terminates a stopped instance: deletes its volumes,

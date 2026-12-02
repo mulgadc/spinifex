@@ -290,9 +290,8 @@ func TestStartInstancesRefusedWhenViperblockMemoryIsFull(t *testing.T) {
 	body, _ := json.Marshal(ec2instance.StartStoppedInstanceInput{InstanceID: v.ID})
 	reply := requestHandler(t, d.natsConn, "ec2.start.vbfull", asMsgHandler(d.handleEC2StartStoppedInstance), testAccountID, body)
 	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, decodeError(t, reply.Data)["Code"])
-	restored, ok := store.WroteStopped[v.ID]
-	require.True(t, ok, "a refused start writes the claimed instance back to the stopped store")
-	assert.Equal(t, vm.StateStopped, restored.Status, "it stays stopped, with its volume, for a retry")
+	assert.Zero(t, store.ClaimAttempts, "the refusal comes before the claim")
+	assert.Contains(t, store.Stopped, v.ID, "it stays stopped, with its volume, for a retry")
 }
 
 // The scheduler places launches from the node's census, so a full node must report no

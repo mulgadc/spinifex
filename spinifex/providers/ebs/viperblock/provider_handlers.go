@@ -1855,9 +1855,20 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 			slog.WarnContext(ctx, "Failed to chmod NBD socket", "socket", nbdSocket, "err", err)
 		}
 		// Only this process's user owns the socket, so only it can relabel it.
+		// An export it cannot label goes through unmount, which keeps the
+		// entry and the lease until nbdkit is known to have exited.
 		if err := selinux.LabelExport(cfg.exportLabeler(), nbdSocket, label); err != nil {
 			readySpan.End()
-			cfg.abortExport(ctx, pid, nbdSocket)
+			cfg.mu.Lock()
+			cfg.MountedVolumes = append(cfg.MountedVolumes, MountedVolume{
+				Name: volumeName, Socket: nbdSocket, NBDURI: nbdURI, PID: pid, VB: vb, ReadOnly: readOnly, Lease: lease,
+			})
+			cfg.mu.Unlock()
+			mounted = true
+			if _, uerr := unmountVolume(ctx, cfg, volumeName); uerr != nil {
+				slog.ErrorContext(ctx, "ebs.mount: cannot stop an export that failed its label; it stays registered",
+					"volume", volumeName, "err", uerr)
+			}
 			ebsResponse.Error = err.Error()
 			return ebsResponse, err
 		}
@@ -1947,7 +1958,7 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 		// did not take makes it a concurrent write to that directory. Fail the
 		// unmount instead: the entry stays mounted and a retry re-attempts
 		// both, which is what a failed seal already does.
-		if err := hostprocess.ForceKillProcess(matched.PID, cfg.exportKillWait()); err != nil {
+		if err := cfg.forceKill(matched.PID); err != nil {
 			slog.ErrorContext(ctx, "ebs.unmount: nbdkit did not exit, refusing to seal underneath a live writer",
 				"volume", matched.Name, "pid", matched.PID, "err", err)
 			ebsResponse.Error = fmt.Sprintf("kill nbdkit for %s: %v", matched.Name, err)

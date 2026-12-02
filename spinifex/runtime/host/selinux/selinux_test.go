@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,6 +21,8 @@ type fakeLabeler struct {
 	labels map[string]string
 	sets   []string
 	failOn map[string]bool
+	// readErr is the error FileLabel returns for a path.
+	readErr map[string]error
 }
 
 var _ Labeler = (*fakeLabeler)(nil)
@@ -33,6 +36,9 @@ func (f *fakeLabeler) Active() bool { return f.active }
 func (f *fakeLabeler) FileLabel(path string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.readErr[path]; err != nil {
+		return "", err
+	}
 	l, ok := f.labels[path]
 	if !ok {
 		return "", os.ErrNotExist
@@ -346,4 +352,57 @@ func TestPidPair(t *testing.T) {
 	assert.False(t, ok, "an unconfined process has no pair")
 	_, ok = PidPair(proc, 999)
 	assert.False(t, ok, "a gone process has no pair")
+}
+
+// A pair is free only when nothing carries it, so a label that cannot be read
+// fails the allocation; a file that is gone or has no label carries no pair.
+func TestAllocator_UnreadableInventoryFailsAllocation(t *testing.T) {
+	kept := Pair{Lo: 3, Hi: 4}
+	t.Run("retained file", func(t *testing.T) {
+		l := newFakeLabeler(true)
+		l.labels["/run/vm/i-old/vars.fd"] = ImageLabel(kept)
+		l.readErr = map[string]error{"/run/vm/i-old/vars.fd": &os.PathError{Op: "getxattr", Path: "vars.fd", Err: unix.EIO}}
+		a := newTestAllocator(t, l, procWith(t), Object{Path: "/run/vm/i-old/vars.fd", Owned: true})
+		_, err := a.Allocate("i-new")
+		require.ErrorIs(t, err, unix.EIO)
+		_, held := a.Held("i-new")
+		assert.False(t, held)
+	})
+	t.Run("live process", func(t *testing.T) {
+		proc := procWith(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(proc, "200", "attr", "current"), 0o755))
+		a := newTestAllocator(t, newFakeLabeler(true), proc)
+		_, err := a.Allocate("i-new")
+		require.ErrorContains(t, err, "process 200")
+	})
+	t.Run("gone or unlabelled files carry no pair", func(t *testing.T) {
+		l := newFakeLabeler(true)
+		l.readErr = map[string]error{"/run/vm/i-x/a": &os.PathError{Op: "getxattr", Path: "a", Err: unix.ENODATA}}
+		a := newTestAllocator(t, l, procWith(t),
+			Object{Path: "/run/vm/i-x/a", Owned: true}, Object{Path: "/run/vm/i-x/gone", Owned: true})
+		_, err := a.Allocate("i-new")
+		require.NoError(t, err)
+	})
+}
+
+// A lookup of a held pair answers while an allocation scans the node.
+func TestAllocator_HeldDoesNotWaitForAScan(t *testing.T) {
+	l := newFakeLabeler(true)
+	scanning, release := make(chan struct{}), make(chan struct{})
+	a := NewAllocator(l, filepath.Join(t.TempDir(), "pairs.lock"), procWith(t), func() []Object {
+		close(scanning)
+		<-release
+		return nil
+	})
+	a.held["i-running"] = Pair{Lo: 1, Hi: 2}
+	done := make(chan error, 1)
+	go func() { _, err := a.Allocate("i-new"); done <- err }()
+	<-scanning
+
+	p, ok := a.Held("i-running")
+	assert.True(t, ok)
+	assert.Equal(t, Pair{Lo: 1, Hi: 2}, p)
+
+	close(release)
+	require.NoError(t, <-done)
 }

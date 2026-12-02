@@ -163,5 +163,39 @@ func TestMountVolume_LabelFailureStopsTheNewExport(t *testing.T) {
 	label, err := cfg.labeler.FileLabel(mv.Socket)
 	require.NoError(t, err)
 	assert.Equal(t, guestLabel, label)
-	cfg.abortExport(context.Background(), mv.PID, mv.Socket)
+	_, err = unmountVolume(context.Background(), cfg, volumeName)
+	require.NoError(t, err)
+}
+
+// When the nbdkit of an export that failed its label cannot be killed, the
+// export stays registered and the lease stays held, so no other writer opens
+// the volume while that nbdkit may still write it.
+func TestMountVolume_LabelFailureKeepsTheLeaseWhenTheKillFails(t *testing.T) {
+	fakeNbdkit(t)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
+	_, natsURL := setupEmbeddedNATS(t)
+	cfg := setupTestConfig(t, natsURL)
+	cfg.labeler = &recordingLabeler{fail: true}
+	cfg.exportStopWait = 2 * time.Second
+	cfg.killNbdkit = func(int, time.Duration) error { return errors.New("kill refused") }
+	const volumeName = "vol-label05"
+	cfg.constructVB = func(context.Context, string) (*viperblock.VB, int, error) {
+		return createTestVBWithState(t, volumeName), 0, nil
+	}
+
+	_, err := mountVolume(context.Background(), cfg, nil, volumeName, false, guestLabel)
+	require.ErrorContains(t, err, "relabel refused")
+
+	mv, mounted := findMountedVolume(cfg, volumeName)
+	require.True(t, mounted, "the entry stays so a retry re-attempts the kill")
+	_, held := cfg.leases.currentOwner(t.Context(), volumeName)
+	assert.True(t, held, "the lease is not given back while nbdkit may still write")
+
+	cfg.killNbdkit = nil
+	_, err = unmountVolume(context.Background(), cfg, volumeName)
+	require.NoError(t, err)
+	assert.False(t, hostprocess.ProcessAlive(mv.PID))
+	_, held = cfg.leases.currentOwner(t.Context(), volumeName)
+	assert.False(t, held, "the lease goes back once nbdkit has exited")
 }

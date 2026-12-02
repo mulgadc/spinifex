@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"sync"
 	"testing"
 	"time"
@@ -323,6 +324,54 @@ func TestRetireGuest_KeepsTheDirOfALiveQEMU(t *testing.T) {
 	require.NoError(t, err)
 	_, err = os.Stat(instance.Config.QMPSocket)
 	assert.NoError(t, err, "the live guest keeps its sockets in %s", dir)
+}
+
+// The pidfile is what teardown takes as evidence of a live QEMU, so a pidfile
+// that cannot be read, or that names a process not proven gone, stays.
+func TestRetireGuest_KeepsThePidfileWhenExitIsNotProven(t *testing.T) {
+	cases := map[string]struct {
+		content string
+		probe   error
+	}{
+		"malformed pidfile":               {content: "not-a-pid\n", probe: syscall.ESRCH},
+		"process of another user (EPERM)": {content: "4242\n", probe: syscall.EPERM},
+		"live process":                    {content: "4242\n", probe: nil},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newGuestLabelFixture(t)
+			t.Cleanup(hostprocess.SetSignalProbe(func(int) error { return tc.probe }))
+			const id = "i-svirt-unproven"
+			_, err := f.alloc.Allocate(id)
+			require.NoError(t, err)
+			dir, err := hostprocess.GuestDir(id)
+			require.NoError(t, err)
+			require.NoError(t, os.MkdirAll(dir, 0o700))
+			pidFile := filepath.Join(dir, id+".pid")
+			require.NoError(t, os.WriteFile(pidFile, []byte(tc.content), 0o600))
+
+			f.m.retireGuest(id)
+
+			_, err = os.Stat(pidFile)
+			assert.NoError(t, err, "the pidfile survives")
+			_, held := f.alloc.Held(id)
+			assert.False(t, held, "the reservation goes; the live process keeps the pair in use")
+		})
+	}
+	t.Run("process proven gone", func(t *testing.T) {
+		f := newGuestLabelFixture(t)
+		t.Cleanup(hostprocess.SetSignalProbe(func(int) error { return syscall.ESRCH }))
+		const id = "i-svirt-gone"
+		dir, err := hostprocess.GuestDir(id)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, id+".pid"), []byte("4242\n"), 0o600))
+
+		f.m.retireGuest(id)
+
+		_, err = os.Stat(dir)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
 }
 
 func TestAttachVolume_LabelsTheExportBeforeBlockdevAdd(t *testing.T) {

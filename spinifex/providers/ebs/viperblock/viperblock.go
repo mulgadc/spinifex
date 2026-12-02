@@ -218,6 +218,10 @@ type Config struct {
 	// fake PID never reaches a real process.
 	terminateNbdkit func(pid int) error
 
+	// killNbdkit overrides how unmount kills nbdkit and waits for its exit. Nil
+	// means hostprocess.ForceKillProcess. Tests inject a kill that fails.
+	killNbdkit func(pid int, wait time.Duration) error
+
 	// sealVolume overrides how a detached volume is sealed to predastore.
 	// Nil means sealVolumeVB, the real seal. Tests that need a seal to FAIL
 	// inject here rather than pointing S3Host at an unreachable endpoint: the
@@ -371,16 +375,13 @@ func (cfg *Config) exportLabeler() selinux.Labeler {
 	return selinux.Host{}
 }
 
-// abortExport stops an nbdkit whose export cannot be published and removes its
-// socket, so no export is left that the provider does not track.
-func (cfg *Config) abortExport(ctx context.Context, pid int, socket string) {
-	hostprocess.TerminateProcess(pid, cfg.exportSealGrace())
-	if err := hostprocess.ForceKillProcess(pid, cfg.exportKillWait()); err != nil {
-		slog.ErrorContext(ctx, "ebs.mount: nbdkit of a failed publish did not exit", "pid", pid, "err", err)
+// forceKill kills pid and waits for it to exit through cfg.killNbdkit, or the
+// real kill when none is set.
+func (cfg *Config) forceKill(pid int) error {
+	if cfg.killNbdkit != nil {
+		return cfg.killNbdkit(pid, cfg.exportKillWait())
 	}
-	if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
-		slog.ErrorContext(ctx, "ebs.mount: cannot remove the socket of a failed publish", "socket", socket, "err", err)
-	}
+	return hostprocess.ForceKillProcess(pid, cfg.exportKillWait())
 }
 
 // terminateProcess sends pid SIGTERM through cfg.terminateNbdkit, or the real

@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -203,14 +204,19 @@ func (m *Manager) adoptGuestPair(id string, pid int) {
 }
 
 // retireGuest gives up the guest's pair and removes its runtime directory.
-// Release closes the files of a pair no live process holds, so the files of a
-// QEMU still exiting are closed by a later sweep, and its directory is kept.
+// The directory holds the pidfile that teardown takes as evidence of a live
+// QEMU, so it goes only when there is no pidfile or its process is gone.
 func (m *Manager) retireGuest(id string) {
 	if err := m.deps.GuestLabels.Release(id); err != nil {
 		slog.Warn("Failed to close the files of a released SELinux pair", "instanceId", id, "err", err)
 	}
-	if pid, err := hostprocess.ReadGuestPid(id); err == nil && hostprocess.ProcessAlive(pid) {
-		slog.Warn("QEMU still alive; keeping its runtime directory", "instanceId", id, "pid", pid)
+	pid, err := hostprocess.ReadGuestPid(id)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("Cannot read the QEMU pidfile; keeping its runtime directory", "instanceId", id, "err", err)
+		return
+	}
+	if err == nil && !hostprocess.ProcessExited(pid) {
+		slog.Warn("QEMU may still run; keeping its runtime directory", "instanceId", id, "pid", pid)
 		return
 	}
 	dir, err := hostprocess.GuestDir(id)

@@ -8,6 +8,9 @@
 #           SELINUX_ERR record from the cell start to now, and check the samples.
 #   pairs   Read samples on stdin. Each guest QEMU must run in svirt_t with a
 #           category pair that no other guest holds at the same time.
+#   abstract  Read `ss -xlpH` on stdin. No unconfined_service_t process may
+#           listen on an abstract stream socket: the policy lets svirt_t
+#           connect to any such socket, and an abstract one has no file check.
 #   sample  One sample (the sampler loop calls this).
 set -uo pipefail
 
@@ -15,6 +18,7 @@ STATE_DIR="${SELINUX_CELL_DIR:-/var/lib/spinifex-ci}"
 SAMPLES="$STATE_DIR/svirt-samples.log"
 SAMPLER_PID="$STATE_DIR/svirt-sampler.pid"
 CELL_START="$STATE_DIR/selinux-cell-start"
+PROC_ROOT="${SELINUX_CELL_PROC:-/proc}"
 INTERVAL="${SELINUX_CELL_INTERVAL:-5}"
 
 die() { echo "selinux-cell: $*" >&2; exit 1; }
@@ -57,6 +61,24 @@ pairs() {
             printf "%d samples, %d guest QEMU observations, all svirt_t with a pair of their own\n", samples, guests
             exit bad
         }'
+}
+
+abstract() {
+    local netid addr pid label rc=0 n=0
+    while read -r netid _ _ _ addr _ _ _ procs; do
+        case "$netid" in u_str | u_seq) ;; *) continue ;; esac
+        [[ "$addr" == @* ]] || continue
+        while read -r pid; do
+            label=$(tr -d '\0' <"$PROC_ROOT/$pid/attr/current" 2>/dev/null) || continue
+            n=$((n + 1))
+            if [[ "$label" == *:unconfined_service_t:* ]]; then
+                echo "pid $pid ($label) listens on the abstract socket $addr, which any guest may connect to"
+                rc=1
+            fi
+        done < <(grep -o 'pid=[0-9]*' <<<"$procs" | cut -d= -f2)
+    done
+    [ "$rc" -eq 0 ] && echo "$n abstract stream listeners, none in unconfined_service_t"
+    return "$rc"
 }
 
 start() {
@@ -107,6 +129,8 @@ gate() {
 
     out=$({ cat "$SAMPLES" 2>/dev/null || true; } | pairs 2>&1) || rc=1
     echo "$(hostname): $out"
+    out=$(ss -xlpH | abstract 2>&1) || rc=1
+    echo "$(hostname): $out"
     return "$rc"
 }
 
@@ -114,6 +138,7 @@ case "${1:-}" in
     start) start ;;
     gate) gate ;;
     pairs) pairs ;;
+    abstract) abstract ;;
     sample) sample ;;
-    *) die "usage: $0 start|gate|pairs|sample" ;;
+    *) die "usage: $0 start|gate|pairs|abstract|sample" ;;
 esac

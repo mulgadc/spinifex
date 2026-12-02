@@ -1,6 +1,7 @@
 package selinux
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -30,8 +31,11 @@ type Allocator struct {
 	objects  func() []Object
 	intn     func(int) int
 
-	mu   sync.Mutex
-	held map[string]Pair
+	// mu serialises allocation and the scans behind it. heldMu guards only
+	// held, so a lookup never waits for a scan.
+	mu     sync.Mutex
+	heldMu sync.Mutex
+	held   map[string]Pair
 }
 
 // NewAllocator returns an allocator. lockPath is the node-wide lock file, and
@@ -55,19 +59,23 @@ func (a *Allocator) Labeler() Labeler { return a.labeler }
 func (a *Allocator) Allocate(owner string) (Pair, error) {
 	var p Pair
 	err := a.locked(func() error {
-		delete(a.held, owner)
+		a.setHeld(owner, nil)
 		inUse, err := a.inUse()
 		if err != nil {
 			return err
 		}
-		for q := range a.sweep(inUse) {
+		carried, err := a.sweep(inUse)
+		if err != nil {
+			return err
+		}
+		for q := range carried {
 			inUse[q] = true
 		}
 		p, err = a.pick(inUse)
 		if err != nil {
 			return err
 		}
-		a.held[owner] = p
+		a.setHeld(owner, &p)
 		return nil
 	})
 	return p, err
@@ -77,6 +85,8 @@ func (a *Allocator) Allocate(owner string) (Pair, error) {
 // daemon restart. It fails when another owner holds p.
 func (a *Allocator) Adopt(owner string, p Pair) error {
 	return a.locked(func() error {
+		a.heldMu.Lock()
+		defer a.heldMu.Unlock()
 		for o, q := range a.held {
 			if q == p && o != owner {
 				return fmt.Errorf("pair %s is held by %s", p.Level(), o)
@@ -92,8 +102,8 @@ func (a *Allocator) Held(owner string) (Pair, bool) {
 	if !a.Active() {
 		return Pair{}, false
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.heldMu.Lock()
+	defer a.heldMu.Unlock()
 	p, ok := a.held[owner]
 	return p, ok
 }
@@ -102,7 +112,7 @@ func (a *Allocator) Held(owner string) (Pair, bool) {
 // nothing holds, so a pair is free only after its files are closed.
 func (a *Allocator) Release(owner string) error {
 	return a.locked(func() error {
-		delete(a.held, owner)
+		a.setHeld(owner, nil)
 		return a.sweepLocked()
 	})
 }
@@ -118,8 +128,19 @@ func (a *Allocator) sweepLocked() error {
 	if err != nil {
 		return err
 	}
-	a.sweep(inUse)
-	return nil
+	_, err = a.sweep(inUse)
+	return err
+}
+
+// setHeld records that owner holds p, or holds nothing when p is nil.
+func (a *Allocator) setHeld(owner string, p *Pair) {
+	a.heldMu.Lock()
+	defer a.heldMu.Unlock()
+	if p == nil {
+		delete(a.held, owner)
+		return
+	}
+	a.held[owner] = *p
 }
 
 // locked runs fn under the process mutex and an exclusive flock, so two
@@ -148,24 +169,29 @@ func (a *Allocator) inUse() (map[Pair]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.heldMu.Lock()
 	for _, p := range a.held {
 		live[p] = true
 	}
+	a.heldMu.Unlock()
 	return live, nil
 }
 
 // sweep closes each owned object whose pair is not in inUse and returns the
 // pairs that objects still carry: those it could not close, and those another
-// service owns.
-func (a *Allocator) sweep(inUse map[Pair]bool) map[Pair]bool {
+// service owns. A label it cannot read makes the inventory incomplete.
+func (a *Allocator) sweep(inUse map[Pair]bool) (map[Pair]bool, error) {
 	carried := make(map[Pair]bool)
 	if a.objects == nil {
-		return carried
+		return carried, nil
 	}
 	for _, o := range a.objects() {
 		label, err := a.labeler.FileLabel(o.Path)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENODATA) {
 			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read the SELinux label of %s: %w", o.Path, err)
 		}
 		_, p, ok := ParseLabel(label)
 		if !ok || inUse[p] {
@@ -185,7 +211,7 @@ func (a *Allocator) sweep(inUse map[Pair]bool) map[Pair]bool {
 			carried[p] = true
 		}
 	}
-	return carried
+	return carried, nil
 }
 
 // pick chooses a random pair not in used. A near-full node falls back to a scan.
@@ -208,7 +234,7 @@ func (a *Allocator) pick(used map[Pair]bool) (Pair, error) {
 }
 
 // LivePairs reads the pair of every process under procRoot. A process that
-// exits during the scan is skipped.
+// exits during the scan is skipped; one it cannot read fails the scan.
 func LivePairs(procRoot string) (map[Pair]bool, error) {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
@@ -220,8 +246,11 @@ func LivePairs(procRoot string) (map[Pair]bool, error) {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "attr", "current"))
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read the SELinux label of process %s: %w", e.Name(), err)
 		}
 		if _, p, ok := ParseLabel(string(data)); ok {
 			pairs[p] = true

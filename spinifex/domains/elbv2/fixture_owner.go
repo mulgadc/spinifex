@@ -110,6 +110,15 @@ func decodeFixtureOwner(raw []byte) (fixtureOwner, error) {
 	if err := json.Unmarshal(raw, &owner); err != nil {
 		return fixtureOwner{}, fmt.Errorf("%w: %w", errFixtureClaimMalformed, err)
 	}
+	// The mark is stored only as true, so null, false or any other value is
+	// malformed evidence and never reads as a live owner.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return fixtureOwner{}, fmt.Errorf("%w: %w", errFixtureClaimMalformed, err)
+	}
+	if mark, ok := fields["deleting"]; ok && string(mark) != "true" {
+		return fixtureOwner{}, fmt.Errorf("%w: deletion mark %s", errFixtureClaimMalformed, mark)
+	}
 	// base is the revision of the listener state, before any deletion mark.
 	base := owner.OwnerRevision
 	if owner.Deleting {

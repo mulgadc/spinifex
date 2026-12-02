@@ -405,8 +405,8 @@ func TestFixtureOwner_ApplianceStoreUnchanged(t *testing.T) {
 	require.NotNil(t, byName)
 	assert.Equal(t, lb.LoadBalancerID, byName.LoadBalancerID)
 
-	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID))
-	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID), "release stays idempotent")
+	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID, lb.LoadBalancerID))
+	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID, lb.LoadBalancerID), "release stays idempotent")
 }
 
 // Invalidation refuses a sealed root even at its current revision, and a seal

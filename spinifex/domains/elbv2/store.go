@@ -109,6 +109,24 @@ func LBNameKey(name, accountID string) string {
 	return KeyPrefixLBName + accountID + "." + name
 }
 
+// errLBNameRetained is ClaimLBName's answer for a sealed or marked fixture
+// owner, which holds its name at any age.
+var errLBNameRetained = errors.New("elbv2: LB name retained by a fixture owner")
+
+// fixtureRetained is true for a sealed fixture owner row, or any row that has
+// a deletion field, whatever its value.
+func fixtureRetained(raw []byte) bool {
+	var row map[string]json.RawMessage
+	if json.Unmarshal(raw, &row) != nil {
+		return false
+	}
+	if _, ok := row["deleting"]; ok {
+		return true
+	}
+	var sealed bool
+	return json.Unmarshal(row["sealed"], &sealed) == nil && sealed
+}
+
 // ClaimLBName atomically claims the LB name; ok=true means this caller owns it,
 // dup=true means it's unavailable (a live LB, or another claim within its TTL).
 // A claim past its TTL with no LB record is a crash orphan, reclaimed via CAS.
@@ -131,6 +149,9 @@ func (s *Store) ClaimLBName(ctx context.Context, name, accountID, lbID string) (
 				continue // raced vanish; retry the create
 			}
 			return false, false, fmt.Errorf("kv get %s: %w", key, gerr)
+		}
+		if fixtureRetained(entry.Value()) {
+			return false, false, errLBNameRetained
 		}
 		claim := decodeLBNameClaim(entry.Value())
 		if claim.OwnerID != "" && claim.OwnerID != lbID {
@@ -160,14 +181,31 @@ func (s *Store) ClaimLBName(ctx context.Context, name, accountID, lbID string) (
 	return false, false, fmt.Errorf("elbv2: claim LB name %s exhausted retries", name)
 }
 
-// ReleaseLBName deletes the name claim. A missing key is success (idempotent),
-// so create-rollback paths and DeleteLoadBalancer can call it unconditionally.
-func (s *Store) ReleaseLBName(ctx context.Context, name, accountID string) error {
+// ReleaseLBName deletes lbID's own name claim at the revision it read. A
+// missing key, a fixture row or another holder is success with no write, so a
+// late rollback or delete never removes a later owner's name.
+func (s *Store) ReleaseLBName(ctx context.Context, name, accountID, lbID string) error {
 	key := LBNameKey(name, accountID)
-	if err := s.kv.Delete(ctx, key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return fmt.Errorf("kv delete %s: %w", key, err)
+	for range maxLBNameClaimRetries {
+		entry, err := s.kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("kv get %s: %w", key, err)
+		}
+		if fixtureRetained(entry.Value()) || decodeLBNameClaim(entry.Value()).OwnerID != lbID {
+			return nil
+		}
+		derr := s.kv.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))
+		if derr == nil || errors.Is(derr, jetstream.ErrKeyNotFound) {
+			return nil
+		}
+		if !definiteKVConflict(derr) {
+			return fmt.Errorf("kv delete %s: %w", key, derr)
+		}
 	}
-	return nil
+	return fmt.Errorf("elbv2: release LB name %s exhausted retries", name)
 }
 
 // PutLoadBalancer stores a load balancer record.

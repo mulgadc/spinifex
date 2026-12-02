@@ -3,6 +3,7 @@ package elbv2
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -530,6 +531,9 @@ func TestFixtureOwnerDelete_DecodeShapes(t *testing.T) {
 		"marked at revision 1":          owner(1, true, true, nil),
 		"marked listenerless with edit": owner(3, true, true, nil),
 		"marked listener at revision 2": owner(2, true, true, l),
+		"null mark":                     []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"deleting":null`, 1)),
+		"false mark":                    []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"deleting":false`, 1)),
+		"string mark":                   []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"deleting":"true"`, 1)),
 	}
 	for name, raw := range malformed {
 		_, err := decodeFixtureOwner(raw)

@@ -1802,7 +1802,7 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 	go func() {
 		slog.Debug("Executing nbdkit")
 
-		cmd, err := nbdConfig.Execute()
+		cmd, err := nbdConfig.ExecuteWith(cfg.startNbdkit)
 		if err != nil {
 			slog.Error("Failed to execute nbdkit", "err", err)
 			// Signal error (no PID) to parent goroutine

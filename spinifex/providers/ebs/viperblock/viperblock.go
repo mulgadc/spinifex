@@ -375,6 +375,16 @@ func (cfg *Config) exportLabeler() selinux.Labeler {
 	return selinux.Host{}
 }
 
+// startNbdkit starts nbdkit in its own SELinux domain where sVirt is active,
+// so guests may connect to it and to no other service.
+func (cfg *Config) startNbdkit(cmd *exec.Cmd) error {
+	l := cfg.exportLabeler()
+	if !l.Active() {
+		return cmd.Start()
+	}
+	return l.StartLabelled(cmd, selinux.NBDKitLabel)
+}
+
 // forceKill kills pid and waits for it to exit through cfg.killNbdkit, or the
 // real kill when none is set.
 func (cfg *Config) forceKill(pid int) error {

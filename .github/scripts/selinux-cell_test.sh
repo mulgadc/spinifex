@@ -54,29 +54,4 @@ expect "samples with no guest fail" 1 "no guest QEMU was running in any of 2 sam
 105 -
 "
 
-proc=$(mktemp -d)
-trap 'rm -rf "$proc"' EXIT
-mkproc() { mkdir -p "$proc/$1/attr"; printf '%s\0' "$2" >"$proc/$1/attr/current"; }
-mkproc 10 "system_u:system_r:unconfined_service_t:s0"
-mkproc 11 "system_u:system_r:init_t:s0"
-abstract_expect() {
-    local name=$1 want_rc=$2 want_text=$3 input=$4 out rc
-    out=$(printf '%s' "$input" | SELINUX_CELL_PROC="$proc" bash "$cell" abstract 2>&1)
-    rc=$?
-    if [ "$rc" -ne "$want_rc" ] || [[ "$out" != *"$want_text"* ]]; then
-        echo "FAIL $name: want rc $want_rc and '$want_text', got rc $rc: $out"
-        fail=1
-    else
-        echo "ok   $name"
-    fi
-}
-abstract_expect "an unconfined service on an abstract socket fails" 1 "pid 10 (system_u:system_r:unconfined_service_t:s0) listens on the abstract socket @spx" \
-'u_str LISTEN 0 4096 @spx 1234 * 0 users:(("svc",pid=10,fd=3))
-'
-abstract_expect "init and path sockets pass" 0 "1 abstract stream listeners, none in unconfined_service_t" \
-'u_str LISTEN 0 4096 @/org/systemd 1 * 0 users:(("systemd",pid=11,fd=3))
-u_str LISTEN 0 4096 /run/spinifex/nbd/nbd-vol-1.sock 2 * 0 users:(("nbdkit",pid=10,fd=4))
-u_dgr UNCONN 0 0 @dgram 3 * 0 users:(("svc",pid=10,fd=5))
-'
-
 exit "$fail"

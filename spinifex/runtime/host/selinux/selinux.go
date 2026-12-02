@@ -24,6 +24,10 @@ const (
 	RunDirType  = "qemu_var_run_t"
 )
 
+// NBDKitLabel is the label nbdkit runs with. Guests may connect only to
+// sockets of this domain, which the Spinifex policy module defines.
+const NBDKitLabel = "system_u:system_r:spinifex_nbd_t:s0-s0:c0.c1023"
+
 // UEFIDirLabel is the label of the UEFI store directories, which svirt_t may
 // search but not write.
 const UEFIDirLabel = "system_u:object_r:virt_image_t:s0"

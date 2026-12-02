@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -23,14 +24,16 @@ import (
 
 // recordingLabeler records each relabel, and refuses every one when fail is set.
 type recordingLabeler struct {
-	mu   sync.Mutex
-	sets map[string]string
-	fail bool
+	mu       sync.Mutex
+	sets     map[string]string
+	fail     bool
+	inactive bool
+	started  []string
 }
 
 var _ selinux.Labeler = (*recordingLabeler)(nil)
 
-func (r *recordingLabeler) Active() bool { return true }
+func (r *recordingLabeler) Active() bool { return !r.inactive }
 func (r *recordingLabeler) FileLabel(path string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -51,7 +54,12 @@ func (r *recordingLabeler) SetFileLabel(path, label string) error {
 	r.sets[path] = label
 	return nil
 }
-func (r *recordingLabeler) StartLabelled(*exec.Cmd, string) error { return errors.New("not used") }
+func (r *recordingLabeler) StartLabelled(cmd *exec.Cmd, label string) error {
+	r.mu.Lock()
+	r.started = append(r.started, label)
+	r.mu.Unlock()
+	return cmd.Start()
+}
 
 var guestLabel = selinux.ImageLabel(selinux.Pair{Lo: 3, Hi: 7})
 
@@ -132,6 +140,61 @@ func shortRuntimeDir(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("XDG_RUNTIME_DIR", dir)
+}
+
+// Where sVirt is active, nbdkit starts in its own domain; elsewhere it starts
+// with no label change.
+func TestMountVolume_StartsNbdkitInItsDomain(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		t.Run("active "+strconv.FormatBool(active), func(t *testing.T) {
+			fakeNbdkit(t)
+			shortRuntimeDir(t)
+			hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
+			_, natsURL := setupEmbeddedNATS(t)
+			cfg := setupTestConfig(t, natsURL)
+			labels := &recordingLabeler{inactive: !active}
+			cfg.labeler = labels
+			cfg.exportStopWait = 2 * time.Second
+			const volumeName = "vol-label07"
+			cfg.constructVB = func(context.Context, string) (*viperblock.VB, int, error) {
+				return createTestVBWithState(t, volumeName), 0, nil
+			}
+
+			_, err := mountVolume(context.Background(), cfg, nil, volumeName, false, "")
+			require.NoError(t, err)
+			if active {
+				assert.Equal(t, []string{selinux.NBDKitLabel}, labels.started)
+			} else {
+				assert.Empty(t, labels.started)
+			}
+			_, err = unmountVolume(context.Background(), cfg, volumeName)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// A mount with no label, as an older daemon sends, publishes the export and
+// sets no label.
+func TestMountVolume_NoLabelSetsNone(t *testing.T) {
+	fakeNbdkit(t)
+	shortRuntimeDir(t)
+	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
+	_, natsURL := setupEmbeddedNATS(t)
+	cfg := setupTestConfig(t, natsURL)
+	labels := &recordingLabeler{fail: true}
+	cfg.labeler = labels
+	cfg.exportStopWait = 2 * time.Second
+	const volumeName = "vol-label06"
+	cfg.constructVB = func(context.Context, string) (*viperblock.VB, int, error) {
+		return createTestVBWithState(t, volumeName), 0, nil
+	}
+
+	resp, err := mountVolume(context.Background(), cfg, nil, volumeName, false, "")
+	require.NoError(t, err)
+	assert.True(t, resp.Mounted)
+	assert.Empty(t, labels.sets)
+	_, err = unmountVolume(context.Background(), cfg, volumeName)
+	require.NoError(t, err)
 }
 
 // A socket that cannot be labelled is not published: nbdkit is stopped, the

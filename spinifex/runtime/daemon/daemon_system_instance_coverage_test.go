@@ -394,11 +394,11 @@ func TestLaunchSystemInstance_EIPService(t *testing.T) {
 		assert.Empty(t, eip.released)
 	})
 
-	t.Run("allocation never visible fails after bounded retries and releases it", func(t *testing.T) {
+	t.Run("transient associate error fails after bounded retries and releases it", func(t *testing.T) {
 		var calls atomic.Int32
 		eip := &fakeEIPService{allocateOut: allocated, associateFn: func(*ec2.AssociateAddressInput, string) (*ec2.AssociateAddressOutput, error) {
 			calls.Add(1)
-			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", "eipalloc-1")
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}}
 		d.eipService = eip
 		_, err := d.LaunchSystemInstance(internetFacing(t))

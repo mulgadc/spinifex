@@ -390,9 +390,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 			ErrInvalidTransition, id)
 	}
 
-	if err := m.markDetaching(instance, volumeID); err != nil {
-		return "", err
-	}
+	markDetaching(instance, volumeID)
 
 	// Bound the ctx-driven portion of the hot-unplug chain so a wedged-but-
 	// responsive QEMU cannot stack per-step QMP timeouts into an unbounded hang
@@ -532,24 +530,14 @@ func (m *Manager) removeVolumeMapping(ctx context.Context, instance *VM, volumeI
 	}
 }
 
-// markDetaching records, before the first unplug step, that the guest may no
-// longer hold volumeID. A failed save clears the mark, so the saved state and
-// the memory both match the still-plugged disk.
-func (m *Manager) markDetaching(instance *VM, volumeID string) error {
-	setDetaching(instance, volumeID, true)
-	if err := m.writeRunningState(); err != nil {
-		setDetaching(instance, volumeID, false)
-		return fmt.Errorf("save the detaching mark of volume %s: %w", volumeID, err)
-	}
-	return nil
-}
-
-func setDetaching(instance *VM, volumeID string, detaching bool) {
+// markDetaching records in memory, before the first unplug step, that the
+// guest may no longer hold volumeID.
+func markDetaching(instance *VM, volumeID string) {
 	instance.EBSRequests.Mu.Lock()
 	defer instance.EBSRequests.Mu.Unlock()
 	for i := range instance.EBSRequests.Requests {
 		if instance.EBSRequests.Requests[i].Name == volumeID {
-			instance.EBSRequests.Requests[i].Detaching = detaching
+			instance.EBSRequests.Requests[i].Detaching = true
 		}
 	}
 }

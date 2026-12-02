@@ -113,7 +113,7 @@ func TestDetachVolume_FailedWriteKeepsTheMappingForTheRetry(t *testing.T) {
 // volume. The retry must not unplug or unpublish i-2's disk.
 func TestDetachVolume_RetryAfterALandedClearLeavesTheNewHolder(t *testing.T) {
 	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-2"), true)
-	markDetaching(t, r.m, "vol-1")
+	markForDetach(t, r.m, "vol-1")
 
 	device, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
 
@@ -150,23 +150,21 @@ func TestDetachVolume_NoMappingWritesNothing(t *testing.T) {
 	assert.Equal(t, "i-1", r.attached.attachmentOf("vol-1").InstanceID)
 }
 
-// A mark that was not saved is cleared, so the state a restart reads and the
-// memory both still match the plugged disk.
-func TestDetachVolume_UnsavedMarkUnplugsNothing(t *testing.T) {
+// The mark is kept in memory, so a failing state save neither blocks nor
+// fails the detach.
+func TestDetachVolume_FailingStateSaveDoesNotBlockTheDetach(t *testing.T) {
 	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1"), true)
-	saveErr := errors.New("disk full")
 	store := newFakeStateStore()
-	store.saveErr = saveErr
+	store.saveErr = errors.New("disk full")
 	r.m.deps.StateStore = store
 
-	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+	device, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
 
-	require.ErrorIs(t, err, saveErr)
-	r.requireUntouched(t)
-	req, mapped := r.mapping(t)
-	require.True(t, mapped)
-	assert.False(t, req.Detaching)
-	assert.True(t, holds(t, r.m, "i-1", "vol-1", "/dev/sdf"))
+	require.NoError(t, err)
+	assert.Equal(t, "/dev/sdf", device)
+	assert.Contains(t, r.qmp.executes(), "device_del")
+	assert.Equal(t, []string{"vol-1"}, r.mounter.unmountedOne)
+	assert.Empty(t, r.attached.attachmentOf("vol-1").InstanceID)
 }
 
 // A detach marks the mapping before its first unplug step, so a repeated
@@ -299,7 +297,7 @@ func TestAttachVolume_RepeatedAttachOfTheSameInstance(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "/dev/sdf", device)
 
-	markDetaching(t, r.m, "vol-1")
+	markForDetach(t, r.m, "vol-1")
 	_, err = r.m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
 	require.ErrorIs(t, err, ErrVolumeInUse)
 
@@ -362,11 +360,11 @@ func TestLaunch_DropsAMappingMarkedDetaching(t *testing.T) {
 	assert.Equal(t, []string{"vol-2"}, published)
 }
 
-func markDetaching(t *testing.T, m *Manager, volumeID string) {
+func markForDetach(t *testing.T, m *Manager, volumeID string) {
 	t.Helper()
 	instance, ok := m.Get("i-1")
 	require.True(t, ok)
-	require.NoError(t, m.markDetaching(instance, volumeID))
+	markDetaching(instance, volumeID)
 }
 
 func countOf(items []string, want string) int {

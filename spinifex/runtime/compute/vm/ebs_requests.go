@@ -34,8 +34,8 @@ type EBSRequest struct {
 	BlockDevice    string `json:"BlockDevice,omitempty"`
 	BlockSizeBytes uint64 `json:"BlockSizeBytes,omitempty"`
 	// Detaching marks a mapping whose detach began, so the guest may no
-	// longer hold the disk. A repeated attach does not confirm it.
-	Detaching bool `json:"Detaching,omitempty"`
+	// longer hold the disk. It lives in memory only and is never saved.
+	Detaching bool `json:"-"`
 }
 
 // volumeExportKind is how a volume's backing store reaches QEMU.

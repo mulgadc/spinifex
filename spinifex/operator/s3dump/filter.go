@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -129,8 +130,7 @@ func (f *Filter) Match(bucket, key string) bool {
 // key in it. It answers false when it cannot tell, so no bucket is lost.
 func (f *Filter) ExcludesBucket(bucket string) bool {
 	dir := bucket + "/"
-	for i := len(f.rules) - 1; i >= 0; i-- {
-		r := f.rules[i]
+	for _, r := range slices.Backward(f.rules) {
 		lit, rest := literalPrefix(r.glob)
 		if r.include {
 			if strings.HasPrefix(dir, lit) || strings.HasPrefix(lit, dir) {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
@@ -60,6 +61,22 @@ func NewService(store *Store) *Service {
 
 // Store returns the service's store, for the realizer and verifier.
 func (s *Service) Store() *Store { return s.store }
+
+// ServesFor reports whether account may publish records in the zone name: the
+// account owns the ACTIVE zone of that name, or the name belongs to the
+// platform. A store error answers false.
+func (s *Service) ServesFor(ctx context.Context, account, name string) bool {
+	name = normalizeName(name)
+	if s.Reserved != nil && s.Reserved(name) {
+		return true
+	}
+	zones, err := s.store.ListAccountZones(ctx, account)
+	if err != nil {
+		slog.WarnContext(ctx, "route53: zone lookup failed, treating as not served", "zone", name, "error", err)
+		return false
+	}
+	return slices.ContainsFunc(zones, func(z ZoneRecord) bool { return z.Name == name && z.State == StateActive })
+}
 
 func (s *Service) CreateHostedZone(ctx context.Context, in *route53.CreateHostedZoneInput, account string) (*route53.CreateHostedZoneOutput, error) {
 	ref := aws.StringValue(in.CallerReference)

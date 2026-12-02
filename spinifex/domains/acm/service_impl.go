@@ -80,17 +80,10 @@ type ACMServiceImpl struct {
 	// derived and no CA is wired.
 	TenantCA CertAuthority
 
-	// NorthstarHostsZone, when set, reports whether northstar hosts a zone
-	// covering domain — consulted once per requested domain (primary + every
-	// SAN) by deriveValidationMode. Wired by the daemon post-construction
-	// (mirroring CertMaterialUpdated below) to domains/dns.HostsZone. A func
-	// field stands in for a direct import of domains/dns, the same pattern
-	// CertMaterialUpdated uses for domains/elbv2, so this package and its
-	// tests stay decoupled from domains/dns's S3/northstar-config
-	// dependencies. Nil means "northstar hosts nothing" — the safe default for
-	// tests and any deployment that never wires it, so an unwired service can
-	// never accidentally select MANUAL_TXT for a zone it cannot actually see.
-	NorthstarHostsZone func(domain string) bool
+	// NorthstarHostsZone reports whether northstar serves a zone covering domain
+	// that account owns, or a platform zone. Wired by the daemon so acm stays
+	// free of dns and route53; nil means northstar hosts nothing.
+	NorthstarHostsZone func(ctx context.Context, account, domain string) bool
 
 	// CertMaterialUpdated, when set, is invoked after new certificate material
 	// is written under an existing ARN so the caller can re-render every load
@@ -159,13 +152,13 @@ func NewACMServiceImplWithNATS(ctx context.Context, cfg *config.Config, nc *nats
 // CNAME_DELEGATION is never selected here — it is deferred until northstar can
 // serve public authoritative queries, so northstar hosting the zone takes the
 // manual-TXT branch of that family for now.
-func (s *ACMServiceImpl) deriveValidationMode(domains []string) string {
+func (s *ACMServiceImpl) deriveValidationMode(ctx context.Context, account string, domains []string) string {
 	switch {
 	case s.TenantCA != nil && allAuthorized(s.TenantCA, domains):
 		return ValidationModePrivateCA
 	case s.dnsProviderConfigured:
 		return ValidationModeProviderAPI
-	case s.northstarHostsAll(domains):
+	case s.northstarHostsAll(ctx, account, domains):
 		return ValidationModeManualTXT
 	default:
 		return ValidationModePrivateCA
@@ -189,12 +182,12 @@ func allAuthorized(ca CertAuthority, domains []string) bool {
 // northstarHostsAll reports whether NorthstarHostsZone covers every domain in
 // domains. A nil NorthstarHostsZone (unwired service, or a test that never set
 // it) means northstar hosts nothing.
-func (s *ACMServiceImpl) northstarHostsAll(domains []string) bool {
+func (s *ACMServiceImpl) northstarHostsAll(ctx context.Context, account string, domains []string) bool {
 	if s.NorthstarHostsZone == nil || len(domains) == 0 {
 		return false
 	}
 	for _, d := range domains {
-		if !s.NorthstarHostsZone(d) {
+		if !s.NorthstarHostsZone(ctx, account, d) {
 			return false
 		}
 	}
@@ -338,7 +331,7 @@ func (s *ACMServiceImpl) RequestCertificate(ctx context.Context, input *acm.Requ
 	sans := aws.StringValueSlice(input.SubjectAlternativeNames)
 	allDomains := uniqueDomains(domain, sans)
 
-	mode := s.deriveValidationMode(allDomains)
+	mode := s.deriveValidationMode(ctx, accountID, allDomains)
 
 	// PRIVATE_CA has no ACME CA to prove domain control, so request-time
 	// authorization is read from the tenant CA's own name constraints — the

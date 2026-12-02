@@ -74,9 +74,10 @@ type ObjectInfo struct {
 // ObjectRecord follows each body: its size and SHA-256 as written, and the
 // object data.
 type ObjectRecord struct {
+	ObjectInfo
+
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
-	ObjectInfo
 }
 
 // End is the last entry: the count of object bodies and the skipped objects.

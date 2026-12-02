@@ -261,7 +261,8 @@ func classChunks(p []rune, i, j int) [][]rune {
 
 // classLiteral escapes r so that it is a literal in a character class.
 func classLiteral(r rune) string {
-	if r < 0x80 && !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9') {
+	alnum := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9'
+	if r < 0x80 && !alnum {
 		if r < 0x20 || r == 0x7f {
 			return fmt.Sprintf(`\x{%x}`, r)
 		}

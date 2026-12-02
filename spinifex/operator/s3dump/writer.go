@@ -51,7 +51,7 @@ func NewWriter(w io.Writer, m Manifest, compress bool) (*Writer, error) {
 	}
 	aw.tw = tar.NewWriter(w)
 	if err := aw.writeJSON(manifestName, m); err != nil {
-		aw.fail(err)
+		_ = aw.fail(err)
 		return nil, err
 	}
 	return aw, nil

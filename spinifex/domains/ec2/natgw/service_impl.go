@@ -128,7 +128,10 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 	// Validate subnet exists and get its VPC
 	subnetEntry, err := s.subnetKV.Get(ctx, kvstore.AccountKey(accountID, subnetID))
 	if err != nil {
-		return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var subnetRecord ec2vpc.SubnetRecord
 	if err := json.Unmarshal(subnetEntry.Value(), &subnetRecord); err != nil {
@@ -138,7 +141,10 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 	// Validate EIP exists and is not already associated
 	eipEntry, err := s.eipKV.Get(ctx, kvstore.AccountKey(accountID, allocID))
 	if err != nil {
-		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidElasticIpIDNotFound, "elasticIp", allocID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidElasticIpIDNotFound, "elasticIp", allocID)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var eipRecord ec2eip.EIPRecord
 	if err := json.Unmarshal(eipEntry.Value(), &eipRecord); err != nil {

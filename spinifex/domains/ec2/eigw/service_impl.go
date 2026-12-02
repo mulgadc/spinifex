@@ -92,6 +92,10 @@ func (s *EgressOnlyIGWServiceImpl) CreateEgressOnlyInternetGateway(ctx context.C
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	if _, err := s.vpcKV.Get(ctx, kvstore.AccountKey(accountID, *input.VpcId)); err != nil {
+		if !errors.Is(err, jetstream.ErrKeyNotFound) {
+			slog.ErrorContext(ctx, "CreateEgressOnlyInternetGateway: failed to read VPC", "vpcId", *input.VpcId, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 		slog.WarnContext(ctx, "CreateEgressOnlyInternetGateway: VPC not found for account", "vpcId", *input.VpcId, "accountID", accountID)
 		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidVpcIDNotFound, "vpc", *input.VpcId)
 	}

@@ -174,8 +174,9 @@ func (w *GuardedNLBWriter) compile(scope string, c NLBCandidate) (ovn.NLBLoadBal
 
 // WriteNLB prepares the write from live reads of the router and its owned load
 // balancer, refuses any evidence it cannot order after, and skips the write
-// when the exact effect is already present. It publishes the VIP only in a
-// pass that finds the rest of the effect exact and the VIP closed.
+// when the exact effect is already present. A topology or policy write needs
+// the VIP closed, and compares that read in its transaction. It publishes the
+// VIP only in a pass that finds the rest of the effect exact and the VIP closed.
 func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant NLBGrant, recheck func(context.Context) error) error {
 	scope := nlbScope(c)
 	if err := w.Topology.validate(); err != nil {
@@ -254,20 +255,24 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	case !graph.PolicyEmpty() || (transit != nil && len(transit.ACLs) != 0):
 		return fmt.Errorf("%w: policy rows exist without a policy input", ErrNLBEvidence)
 	}
+	// A topology or policy write first proves the exact VIP closed.
+	shaping := !present || !installed
 	var pub nlbPublication
 	switch {
-	case w.Observed != nil:
+	case w.Observed == nil && len(vipRoutes) != 0:
+		return fmt.Errorf("%w: VIP route exists without a policy observation", ErrNLBEvidence)
+	case w.Observed != nil || shaping:
 		if pub, err = w.readPublication(ctx, c, parents.tenant, w.vipRoute(scope, c), vipRoutes); err != nil {
 			return err
 		}
-		if !pub.closed() && !pub.published() {
-			return fmt.Errorf("%w: VIP publication is partial", ErrNLBEvidence)
-		}
-		if !pub.closed() && (!present || !installed) {
-			return fmt.Errorf("%w: VIP is published without the topology and policy", ErrNLBEvidence)
-		}
-	case len(vipRoutes) != 0:
-		return fmt.Errorf("%w: VIP route exists without a policy observation", ErrNLBEvidence)
+	}
+	switch {
+	case shaping && !pub.closed() && w.Observed == nil:
+		return fmt.Errorf("%w: VIP is not closed before the topology or policy write", ErrNLBEvidence)
+	case w.Observed != nil && !pub.closed() && !pub.published():
+		return fmt.Errorf("%w: VIP publication is partial", ErrNLBEvidence)
+	case shaping && !pub.closed():
+		return fmt.Errorf("%w: VIP is published without the topology and policy", ErrNLBEvidence)
 	}
 
 	// A seed has no effect; a realized stamp has exactly its attached effect.
@@ -327,8 +332,10 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		Current: current,
 		Effect:  effect,
 	}
-	if !present || !installed {
+	if shaping {
 		wr.TenantRouter, wr.TargetSwitch = &parents.tenant, &parents.target
+		wr.Closed = &ovn.NLBVIPClosure{Prefix: w.vipRoute(scope, c).IPPrefix, MappedSwitch: pub.sw, MappedPort: pub.port,
+			MappedRouterPort: pub.router}
 	}
 	if !present {
 		wr.Topology = &topo

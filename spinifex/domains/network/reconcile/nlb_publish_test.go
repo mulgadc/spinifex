@@ -5,7 +5,6 @@ package reconcile
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"strconv"
 	"testing"
@@ -30,14 +29,7 @@ func publishable(c NLBCandidate, options map[string]string) *fakeReceiver {
 		routers: []ovn.NLBRouter{{UUID: "router-uuid", Name: name, LoadBalancer: []string{lb.UUID}, ExternalIDs: ids}},
 		lbs:     []ovn.NLBLoadBalancer{lb},
 	}, c), c)
-	mapped := map[string]string{keySubnetID: c.SubnetID, keyVPCID: c.VpcID}
-	rx.rports = append(rx.rports, nbdb.LogicalRouterPort{UUID: "mapped-rport", Name: topology.SubnetRouterPort(c.SubnetID),
-		Networks: []string{"10.81.1.1/24"}, ExternalIDs: maps.Clone(mapped)})
-	rx.routers[1].Ports = append(slices.Clone(rx.routers[1].Ports), "mapped-rport")
-	rx.switches = append(rx.switches, ovn.NLBSwitch{UUID: "mapped-switch", Name: topology.SubnetSwitch(c.SubnetID),
-		Ports: []string{"mapped-port"}, ExternalIDs: maps.Clone(mapped)})
-	rx.ports = append(rx.ports, nbdb.LogicalSwitchPort{UUID: "mapped-port", Name: topology.SubnetSwitchRouterPort(c.SubnetID),
-		Type: "router", Addresses: []string{"router"}, Options: options, ExternalIDs: maps.Clone(mapped)})
+	rx.ports[len(rx.ports)-1].Options = options
 	return rx
 }
 
@@ -304,4 +296,119 @@ func TestGuardedNLBWriter_RepairDoesNotPublish(t *testing.T) {
 	require.Len(t, rx.writes(), 1)
 	assert.Nil(t, rx.writes()[0].Publish)
 	assert.NotNil(t, rx.writes()[0].Current)
+}
+
+// A topology or policy write first proves the exact VIP closed on the tenant
+// router and the mapped port, and carries that read to the receiver. A route
+// to the VIP elsewhere, or to another prefix, does not stop the write.
+func TestGuardedNLBWriter_ShapingNeedsTheClosedVIP(t *testing.T) {
+	c := *nlbCandidate(3)
+	grant := NLBGrant{Token: kvsync.Token{Holder: "node-1", Generation: 40}, Stream: testStream}
+	scope := nlbScope(c)
+	first := func() *fakeReceiver { return seededReceiver(c, testStream) }
+	// policyOnTopology is a realized load balancer and topology without the policy.
+	policyOnTopology := func() *fakeReceiver {
+		tcp := "tcp"
+		lb := ovn.NLBLoadBalancer{UUID: "lb-1", Name: scope, Vips: map[string]string{c.VIP + ":80": testBackend + ":8080"},
+			Protocol: &tcp, ExternalIDs: map[string]string{nlbKeyScope: scope, nlbKeyDigest: c.Digest}}
+		ids := nlbStamp(scope, c.AllocationToken, c.OwnerRevision, kvsync.Token{Holder: "node-1", Generation: 30}, testStream)
+		return realizeTopology(withParents(&fakeReceiver{
+			routers: []ovn.NLBRouter{{UUID: "router-uuid", Name: scope, LoadBalancer: []string{lb.UUID}, ExternalIDs: ids}},
+			lbs:     []ovn.NLBLoadBalancer{lb},
+		}, c), c)
+	}
+	route := func(prefix, nexthop string, ids map[string]string) nbdb.LogicalRouterStaticRoute {
+		return nbdb.LogicalRouterStaticRoute{UUID: "route-" + strconv.Itoa(len(prefix)) + nexthop, IPPrefix: prefix, Nexthop: nexthop, ExternalIDs: ids}
+	}
+	// attach puts r on the tenant router of rx, or only in the database.
+	attach := func(r nbdb.LogicalRouterStaticRoute, tenant bool) func(*fakeReceiver) {
+		return func(rx *fakeReceiver) {
+			rx.routes = append(rx.routes, r)
+			if r.ExternalIDs[nlbKeyScope] != "" {
+				rx.graph.StaticRoutes = append(slices.Clone(rx.graph.StaticRoutes), r)
+			}
+			if tenant {
+				rx.routers[1].StaticRoutes = append(slices.Clone(rx.routers[1].StaticRoutes), r.UUID)
+			}
+		}
+	}
+	proxy := func(value string) func(*fakeReceiver) {
+		return func(rx *fakeReceiver) { rx.ports[len(rx.ports)-1].Options = proxyOptions(c, value) }
+	}
+	owned := publisher(nil, nil).vipRoute(scope, c)
+	owned.UUID = "owned-vip"
+	bare := owned
+	bare.UUID, bare.ExternalIDs = "unstamped-vip", nil
+	tests := []struct {
+		name string
+		edit func(*fakeReceiver)
+		want string
+	}{
+		{"closed", func(*fakeReceiver) {}, ""},
+		{"foreign route to the bare VIP", attach(route(c.VIP, "10.81.1.9", nil), true), "foreign route to " + c.VIP},
+		{"foreign route to the VIP's /32", attach(route(c.VIP+"/32", "10.81.1.9", nil), true), "foreign route to " + c.VIP + "/32"},
+		{"exact VIP route without the writer's stamps", attach(bare, true), "foreign route"},
+		{"owned VIP route without an observation", attach(owned, true), "VIP route exists without a policy observation"},
+		{"VIP already in the mapped proxy", proxy("10.81.1.77 " + c.VIP), "VIP is not closed before the topology or policy write"},
+		{"mapped router port missing", func(rx *fakeReceiver) { rx.rports = rx.rports[:len(rx.rports)-1] }, "no single tenant router port"},
+		{"two mapped switch ports", func(rx *fakeReceiver) {
+			second := rx.ports[len(rx.ports)-1]
+			second.UUID = "mapped-port-2"
+			rx.ports = append(rx.ports, second)
+		}, "no single router switch port"},
+		{"ambiguous proxy value", proxy("10.81.1.77,10.81.1.78"), "ambiguous"},
+		{"another VPC's route to the VIP", attach(route(c.VIP+"/32", "10.99.0.1", nil), false), ""},
+		{"tenant route to another prefix", attach(route("10.81.9.0/24", "10.81.1.9", nil), true), ""},
+		{"proxy for other addresses", proxy("10.81.1.77 10.81.1.78"), ""},
+	}
+	for base, build := range map[string]func() *fakeReceiver{"first topology write": first, "policy on a closed topology": policyOnTopology} {
+		for _, tt := range tests {
+			t.Run(base+"/"+tt.name, func(t *testing.T) {
+				rx := build()
+				tt.edit(rx)
+				err := guardedWriter(rx).WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil })
+				if tt.want != "" {
+					require.ErrorIs(t, err, ErrNLBEvidence)
+					assert.ErrorContains(t, err, tt.want)
+					assert.Empty(t, rx.writes(), "a refused pass submits nothing")
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, rx.writes(), 1)
+				wr := rx.writes()[0]
+				assert.Nil(t, wr.Publish, "the closure check publishes nothing")
+				require.NotNil(t, wr.Closed)
+				assert.Equal(t, c.VIP+"/32", wr.Closed.Prefix)
+				assert.Equal(t, rx.switches[len(rx.switches)-1], wr.Closed.MappedSwitch)
+				assert.Equal(t, rx.ports[len(rx.ports)-1], wr.Closed.MappedPort, "the mapped port with its proxy options as read")
+				assert.Equal(t, rx.rports[len(rx.rports)-1], wr.Closed.MappedRouterPort)
+				assert.Equal(t, rx.routers[1], *wr.TenantRouter, "the tenant router with its routes as read")
+				if base == "first topology write" {
+					assert.NotNil(t, wr.Topology)
+				} else {
+					assert.Nil(t, wr.Topology)
+					assert.NotNil(t, wr.Policy)
+				}
+			})
+		}
+	}
+}
+
+// A write that changes only the load balancer carries no closure, and an
+// exact effect still skips the write without reading the mapped attachment.
+func TestGuardedNLBWriter_LoadBalancerWriteCarriesNoClosure(t *testing.T) {
+	c := *nlbCandidate(3)
+	grant := NLBGrant{Token: kvsync.Token{Holder: "node-1", Generation: 40}, Stream: testStream}
+	rx := publishable(c, proxyOptions(c, "10.81.1.4"))
+	require.NoError(t, guardedWriter(rx).WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil }),
+		"an exact effect needs no closure, even with the VIP in the proxy")
+	assert.Empty(t, rx.writes())
+
+	rx = publishable(c, proxyOptions(c))
+	rx.lbs[0].Vips = map[string]string{c.VIP + ":80": "10.81.1.99:8080"}
+	require.NoError(t, guardedWriter(rx).WriteNLB(t.Context(), c, grant, func(context.Context) error { return nil }))
+	require.Len(t, rx.writes(), 1)
+	assert.Nil(t, rx.writes()[0].Closed)
+	assert.Nil(t, rx.writes()[0].Topology)
+	assert.Nil(t, rx.writes()[0].Policy)
 }

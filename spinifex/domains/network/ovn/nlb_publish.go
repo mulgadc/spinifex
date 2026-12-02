@@ -19,6 +19,17 @@ const NLBProxyOption = "arp_proxy"
 // nlbVIPRouteNamedUUID names the inserted VIP route inside its transaction.
 const nlbVIPRouteNamedUUID = "nlb_vip_route"
 
+// NLBVIPClosure is the mapped subnet's router attachment as read when the VIP
+// is closed: no tenant route to Prefix and no VIP in the mapped port's proxy
+// value. A topology or policy write compares it and changes none of it.
+type NLBVIPClosure struct {
+	// Prefix is the owned VIP route's prefix.
+	Prefix           string
+	MappedSwitch     NLBSwitch
+	MappedPort       nbdb.LogicalSwitchPort
+	MappedRouterPort nbdb.LogicalRouterPort
+}
+
 // NLBPublish publishes the VIP of a closed path whose policy is installed: one
 // route on the tenant router and the VIP in the mapped router port's proxy ARP
 // addresses. Each row as read is compared in the same transaction.
@@ -48,33 +59,38 @@ func (w *NLBWriter) ReadStaticRoutes(ctx context.Context, prefix string) ([]nbdb
 		ovsdb.Condition{Column: "ip_prefix", Function: ovsdb.ConditionEqual, Value: prefix})
 }
 
-// vipPrefixes are the two prefix forms of the VIP that a tenant route can hold.
-func (p NLBPublish) vipPrefixes() []string {
-	return []string{p.Route.IPPrefix, strings.TrimSuffix(p.Route.IPPrefix, "/32")}
+// closure is the mapped attachment of p as read, before the publication.
+func (p NLBPublish) closure() NLBVIPClosure {
+	return NLBVIPClosure{Prefix: p.Route.IPPrefix, MappedSwitch: p.MappedSwitch, MappedPort: p.MappedPort,
+		MappedRouterPort: p.MappedRouterPort}
 }
 
-// publishGuards compares the mapped switch and router ports, the absence of
-// the VIP from each tenant route, and each installed policy row, in
-// guardLayout order.
-func (w *NLBWriter) publishGuards(p NLBPublish, tenant *NLBRouter, wait func(string, model.Model, ...any) error,
+// vipPrefixes are the two prefix forms of the VIP that a tenant route can hold.
+func (c NLBVIPClosure) vipPrefixes() []string {
+	return []string{c.Prefix, strings.TrimSuffix(c.Prefix, "/32")}
+}
+
+// closureGuards compares the mapped switch and router ports, with the proxy
+// options, and the absence of the VIP from each tenant route, in guardLayout order.
+func closureGuards(c NLBVIPClosure, tenant *NLBRouter, wait func(string, model.Model, ...any) error,
 	waitNone func(string, model.Model, any, ...model.Condition) error) error {
-	sw := cloneNLBSwitch(p.MappedSwitch)
+	sw := cloneNLBSwitch(c.MappedSwitch)
 	if err := wait("mapped switch", sw, &sw.Name, &sw.ExternalIDs, &sw.Ports); err != nil {
 		return err
 	}
-	lsp := cloneLSP(p.MappedPort)
-	lsp.Options = maps.Clone(p.MappedPort.Options)
+	lsp := cloneLSP(c.MappedPort)
+	lsp.Options = maps.Clone(c.MappedPort.Options)
 	if err := wait("mapped switch port", lsp, &lsp.Name, &lsp.Type, &lsp.Addresses, &lsp.Options, &lsp.ExternalIDs, &lsp.Enabled); err != nil {
 		return err
 	}
-	lrp := &nbdb.LogicalRouterPort{UUID: p.MappedRouterPort.UUID, Name: p.MappedRouterPort.Name,
-		Networks: slices.Clone(p.MappedRouterPort.Networks), ExternalIDs: maps.Clone(p.MappedRouterPort.ExternalIDs)}
+	lrp := &nbdb.LogicalRouterPort{UUID: c.MappedRouterPort.UUID, Name: c.MappedRouterPort.Name,
+		Networks: slices.Clone(c.MappedRouterPort.Networks), ExternalIDs: maps.Clone(c.MappedRouterPort.ExternalIDs)}
 	if err := wait("mapped router port", lrp, &lrp.Name, &lrp.ExternalIDs, &lrp.Networks); err != nil {
 		return err
 	}
 	// The tenant guard fixes the route set; these fix that no member holds the VIP.
 	for _, id := range tenant.StaticRoutes {
-		for _, prefix := range p.vipPrefixes() {
+		for _, prefix := range c.vipPrefixes() {
 			r := &nbdb.LogicalRouterStaticRoute{UUID: id, IPPrefix: prefix}
 			if err := waitNone("tenant route", r, &r.IPPrefix,
 				model.Condition{Field: &r.UUID, Function: ovsdb.ConditionEqual, Value: id},
@@ -82,6 +98,16 @@ func (w *NLBWriter) publishGuards(p NLBPublish, tenant *NLBRouter, wait func(str
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// publishGuards compares the closed mapped attachment and each installed
+// policy row, in guardLayout order.
+func (w *NLBWriter) publishGuards(p NLBPublish, tenant *NLBRouter, wait func(string, model.Model, ...any) error,
+	waitNone func(string, model.Model, any, ...model.Condition) error) error {
+	if err := closureGuards(p.closure(), tenant, wait, waitNone); err != nil {
+		return err
 	}
 	for _, a := range p.ACLs {
 		acl := &NLBACL{UUID: a.UUID, Direction: a.Direction, Priority: a.Priority, Match: a.Match, Action: a.Action,

@@ -197,8 +197,8 @@ func testPolicy(c NLBCandidate) *NLBPolicyInput {
 }
 
 // withParents adds the tenant router of c with its target subnet port, the
-// target switch with one port the mapping does not own, and the target ENI's
-// port in its group.
+// target switch with one port the mapping does not own, the target ENI's port
+// in its group, and the mapped subnet's router attachment with no proxy value.
 func withParents(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
 	rx.routers = append(rx.routers, ovn.NLBRouter{UUID: "tenant-uuid", Name: topology.VPCRouter(c.VpcID),
 		Ports: []string{"tenant-port"}, Policies: []string{"tenant-policy"}, ExternalIDs: map[string]string{keyVPCID: c.VpcID}})
@@ -212,6 +212,14 @@ func withParents(rx *fakeReceiver, c NLBCandidate) *fakeReceiver {
 		Networks: []string{"10.81.1.1/24"}, ExternalIDs: map[string]string{keySubnetID: testTargetSubnet, keyVPCID: c.VpcID}})
 	rx.groups = append(rx.groups, nbdb.PortGroup{UUID: "group-uuid", Name: topology.SecurityGroupPortGroup(testTargetGroup),
 		Ports: []string{"eni-port"}, ACLs: []string{"group-acl"}})
+	mapped := map[string]string{keySubnetID: c.SubnetID, keyVPCID: c.VpcID}
+	rx.rports = append(rx.rports, nbdb.LogicalRouterPort{UUID: "mapped-rport", Name: topology.SubnetRouterPort(c.SubnetID),
+		Networks: []string{"10.81.1.1/24"}, ExternalIDs: maps.Clone(mapped)})
+	rx.routers[len(rx.routers)-1].Ports = append(rx.routers[len(rx.routers)-1].Ports, "mapped-rport")
+	rx.switches = append(rx.switches, ovn.NLBSwitch{UUID: "mapped-switch", Name: topology.SubnetSwitch(c.SubnetID),
+		Ports: []string{"mapped-port"}, ExternalIDs: maps.Clone(mapped)})
+	rx.ports = append(rx.ports, nbdb.LogicalSwitchPort{UUID: "mapped-port", Name: topology.SubnetSwitchRouterPort(c.SubnetID),
+		Type: "router", Addresses: []string{"router"}, Options: proxyOptions(c), ExternalIDs: maps.Clone(mapped)})
 	return rx
 }
 
@@ -611,8 +619,9 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 		}(), c, grant, ErrNLBEvidence, false},
 		{"two target switches", func() *fakeReceiver {
 			rx := seededReceiver(c, testStream)
-			rx.switches = append(rx.switches, rx.switches[0])
-			rx.switches[1].UUID = "target-2"
+			second := rx.switches[0]
+			second.UUID = "target-2"
+			rx.switches = append(rx.switches, second)
 			return rx
 		}(), c, grant, ErrNLBEvidence, false},
 		{"target switch of another VPC", func() *fakeReceiver {
@@ -729,8 +738,9 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 		}(), c, grant, ErrNLBEvidence, false},
 		{"two tenant return ports", func() *fakeReceiver {
 			rx := seededReceiver(c, testStream)
-			rx.rports = append(rx.rports, rx.rports[0])
-			rx.rports[1].UUID = "tenant-port-2"
+			second := rx.rports[0]
+			second.UUID = "tenant-port-2"
+			rx.rports = append(rx.rports, second)
 			return rx
 		}(), c, grant, ErrNLBEvidence, false},
 		{"tenant return port of another VPC", func() *fakeReceiver {

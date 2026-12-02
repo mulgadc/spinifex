@@ -127,6 +127,44 @@ func nlbTestTopology() NLBTopology {
 	}
 }
 
+// nlbTestClosure is the closed attachment of VIP 10.0.0.9 on mapped subnet m,
+// whose port answers ARP for another address.
+func nlbTestClosure() *NLBVIPClosure {
+	ids := map[string]string{"spinifex:subnet_id": "subnet-m"}
+	return &NLBVIPClosure{Prefix: "10.0.0.9/32",
+		MappedSwitch: NLBSwitch{UUID: "e0000000-0000-0000-0000-000000000002", Name: "subnet-subnet-m",
+			Ports: []string{"e0000000-0000-0000-0000-000000000001"}, ExternalIDs: ids},
+		MappedPort: nbdb.LogicalSwitchPort{UUID: "e0000000-0000-0000-0000-000000000001", Name: "rtr-port-subnet-m", Type: "router",
+			Addresses: []string{"router"}, Options: map[string]string{"router-port": "rtr-subnet-m", NLBProxyOption: "10.0.0.77"}, ExternalIDs: ids},
+		MappedRouterPort: nbdb.LogicalRouterPort{UUID: "f0000000-0000-0000-0000-000000000001", Name: "rtr-subnet-m",
+			Networks: []string{"10.0.0.1/24"}, ExternalIDs: ids},
+	}
+}
+
+// requireClosureGuards checks that ops, from index i, compare the closed
+// attachment c and that no route of tenant holds the VIP in either form.
+func requireClosureGuards(t *testing.T, ops []ovsdb.Operation, i int, c *NLBVIPClosure, tenant *NLBRouter) {
+	t.Helper()
+	requireWait(t, ops[i], "Logical_Switch", c.MappedSwitch.UUID, "name", "external_ids", "ports")
+	requireWait(t, ops[i+1], "Logical_Switch_Port", c.MappedPort.UUID, "name", "type", "addresses", "options", "external_ids", "enabled")
+	require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"router-port": "rtr-subnet-m", NLBProxyOption: "10.0.0.77"}}, ops[i+1].Rows[0]["options"])
+	requireWait(t, ops[i+2], "Logical_Router_Port", c.MappedRouterPort.UUID, "name", "external_ids", "networks")
+	n := i + 3
+	for _, id := range tenant.StaticRoutes {
+		for _, prefix := range []string{"10.0.0.9/32", "10.0.0.9"} {
+			op := ops[n]
+			n++
+			require.Equal(t, "Logical_Router_Static_Route", op.Table)
+			require.Equal(t, string(ovsdb.WaitConditionNotEqual), op.Until, "no tenant route holds the VIP")
+			require.ElementsMatch(t, []ovsdb.Condition{
+				{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: ovsdb.UUID{GoUUID: id}},
+				{Column: "ip_prefix", Function: ovsdb.ConditionEqual, Value: prefix},
+			}, op.Where)
+			require.Zero(t, *op.Timeout)
+		}
+	}
+}
+
 func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 	w, _ := connectNLBTestWriter(t)
 	router := NLBRouter{UUID: "11111111-1111-1111-1111-111111111111", Name: "nlb-svc",
@@ -175,19 +213,22 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 		seed := router
 		seed.LoadBalancer = nil
 		tenant := &NLBRouter{UUID: "55555555-5555-5555-5555-555555555555", Name: "vpc-r", Ports: []string{"66666666-6666-6666-6666-666666666666"},
-			ExternalIDs: map[string]string{"spinifex:vpc_id": "vpc-1"}}
+			StaticRoutes: []string{"f0000000-0000-0000-0000-000000000002"}, ExternalIDs: map[string]string{"spinifex:vpc_id": "vpc-1"}}
 		target := &NLBSwitch{UUID: "77777777-7777-7777-7777-777777777777", Name: "subnet-s", Ports: []string{"88888888-8888-8888-8888-888888888888"},
 			ExternalIDs: map[string]string{"spinifex:subnet_id": "subnet-1"}}
 		topo := nlbTestTopology()
-		wr := NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Topology: &topo, TenantRouter: tenant, TargetSwitch: target}
+		closed := nlbTestClosure()
+		wr := NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Topology: &topo, TenantRouter: tenant, TargetSwitch: target, Closed: closed}
 		ops, err := w.guardedOps(wr)
 		require.NoError(t, err)
-		require.Equal(t, nlbLayout{parents: []string{"tenant router", "target switch"}, absent: 1}, guardLayout(wr))
+		require.Equal(t, nlbLayout{parents: []string{"tenant router", "target switch", "mapped switch", "mapped switch port",
+			"mapped router port", "tenant route", "tenant route"}, absent: 1}, guardLayout(wr))
 
 		requireWait(t, ops[0], "Logical_Router", seed.UUID, witnessCols...)
-		requireWait(t, ops[1], "Logical_Router", tenant.UUID, "name", "external_ids", "ports", "policies")
+		requireWait(t, ops[1], "Logical_Router", tenant.UUID, "name", "external_ids", "ports", "policies", "static_routes")
 		requireWait(t, ops[2], "Logical_Switch", target.UUID, "name", "external_ids", "ports", "qos_rules")
-		free := ops[3]
+		requireClosureGuards(t, ops, 3, closed, tenant)
+		free := ops[8]
 		require.Equal(t, ovsdb.OperationWait, free.Op)
 		require.Equal(t, "Logical_Switch", free.Table)
 		require.Equal(t, []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: "s-transit"}}, free.Where)
@@ -196,7 +237,7 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 		require.Zero(t, *free.Timeout)
 		require.Equal(t, []string{"name"}, free.Columns)
 		require.Equal(t, []ovsdb.Row{{"name": "s-transit"}}, free.Rows, "the wait fails while any row holds the transit name")
-		for _, op := range ops[4:] {
+		for _, op := range ops[9:] {
 			require.NotEqual(t, ovsdb.OperationWait, op.Op, "no guard follows an effect")
 		}
 		inserted := map[string]int{}
@@ -214,7 +255,7 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 				mutates[op.Where[0].Value.(ovsdb.UUID).GoUUID] = op.Mutations
 			}
 		}
-		require.Len(t, mutates, 3)
+		require.Len(t, mutates, 3, "the closed attachment and the tenant routes are compared, never changed")
 		for _, id := range []string{tenant.UUID, target.UUID} {
 			require.Len(t, mutates[id], 1)
 			require.Equal(t, "ports", mutates[id][0].Column)
@@ -233,8 +274,25 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 		require.Equal(t, ops[0].Where, last.Where)
 		require.Equal(t, ovsdb.Row{"external_ids": ovsdb.OvsMap{GoMap: map[any]any{"k": "new"}}}, last.Row)
 
-		_, err = w.guardedOps(NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Topology: &topo, TenantRouter: tenant})
+		_, err = w.guardedOps(NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Topology: &topo, TenantRouter: tenant, Closed: closed})
 		require.ErrorContains(t, err, "needs the tenant router and target switch")
+		_, err = w.guardedOps(NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Topology: &topo, TenantRouter: tenant, TargetSwitch: target})
+		require.ErrorContains(t, err, "needs the closed VIP's mapped attachment")
+		_, err = w.guardedOps(NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Closed: closed})
+		require.ErrorContains(t, err, "needs the closed VIP's mapped attachment", "a load balancer write carries no closure")
+		for name, edit := range map[string]func(*NLBVIPClosure){
+			"prefix":             func(c *NLBVIPClosure) { c.Prefix = "" },
+			"mapped switch":      func(c *NLBVIPClosure) { c.MappedSwitch.UUID = "" },
+			"mapped port":        func(c *NLBVIPClosure) { c.MappedPort.UUID = "" },
+			"mapped router port": func(c *NLBVIPClosure) { c.MappedRouterPort.UUID = "" },
+		} {
+			c := *nlbTestClosure()
+			edit(&c)
+			wr := wr
+			wr.Closed = &c
+			_, err = w.guardedOps(wr)
+			require.ErrorContains(t, err, "closed VIP needs the route prefix", name)
+		}
 	})
 
 	tenant := &NLBRouter{UUID: "55555555-5555-5555-5555-555555555555", Name: "vpc-r", Ports: []string{"66666666-6666-6666-6666-666666666666"},
@@ -250,6 +308,7 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 	targetPortCols := []string{"name", "type", "external_ids", "addresses", "enabled"}
 	returnPortCols := []string{"name", "external_ids", "networks"}
 	policyNames := []string{"tenant router", "target switch", "target port group", "target port", "tenant return port"}
+	closedNames := []string{"mapped switch", "mapped switch port", "mapped router port"}
 	// mutationsOf groups the mutations of ops by the UUID of the row they change.
 	mutationsOf := func(ops []ovsdb.Operation) map[string][]ovsdb.Mutation {
 		out := map[string][]ovsdb.Mutation{}
@@ -273,18 +332,20 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 		seed := router
 		seed.LoadBalancer = nil
 		topo, policy := nlbTestTopology(), nlbTestPolicy()
+		closed := nlbTestClosure()
 		wr := NLBWrite{Router: seed, Stamp: stamp, Effect: effect, Topology: &topo, TenantRouter: tenant, TargetSwitch: target,
-			Policy: &policy, TargetGroup: group, TargetPort: targetPort, ReturnPort: returnPort}
+			Policy: &policy, TargetGroup: group, TargetPort: targetPort, ReturnPort: returnPort, Closed: closed}
 		ops, err := w.guardedOps(wr)
 		require.NoError(t, err)
-		require.Equal(t, nlbLayout{parents: policyNames, absent: 1}, guardLayout(wr))
-		requireWait(t, ops[1], "Logical_Router", tenant.UUID, "name", "external_ids", "ports", "policies")
+		require.Equal(t, nlbLayout{parents: append(slices.Clone(policyNames), closedNames...), absent: 1}, guardLayout(wr))
+		requireWait(t, ops[1], "Logical_Router", tenant.UUID, "name", "external_ids", "ports", "policies", "static_routes")
 		requireWait(t, ops[2], "Logical_Switch", target.UUID, "name", "external_ids", "ports", "qos_rules")
 		requireWait(t, ops[3], "Port_Group", group.UUID, "name", "external_ids", "ports", "acls")
 		requireWait(t, ops[4], "Logical_Switch_Port", targetPort.UUID, targetPortCols...)
 		requireWait(t, ops[5], "Logical_Router_Port", returnPort.UUID, returnPortCols...)
-		require.Equal(t, string(ovsdb.WaitConditionNotEqual), ops[6].Until, "the transit name guard is last")
-		for _, op := range ops[7:] {
+		requireClosureGuards(t, ops, 6, closed, tenant)
+		require.Equal(t, string(ovsdb.WaitConditionNotEqual), ops[9].Until, "the transit name guard is last")
+		for _, op := range ops[10:] {
 			require.NotEqual(t, ovsdb.OperationWait, op.Op, "no guard follows an effect")
 		}
 		inserted := map[string]int{}
@@ -316,18 +377,20 @@ func TestNLBWriterGuardedOps_Composition(t *testing.T) {
 		transit := &NLBSwitch{UUID: "dddddddd-dddd-dddd-dddd-dddddddddddd", Name: "s-transit",
 			Ports: []string{"eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"}, ExternalIDs: map[string]string{"scope": "s"}}
 		cur := NLBLoadBalancer{UUID: router.LoadBalancer[0], Name: "s", Vips: effect.Vips, Protocol: nlbTestTCP()}
+		closed := nlbTestClosure()
 		wr := NLBWrite{Router: router, Stamp: stamp, Current: &cur, Effect: effect, TenantRouter: tenant, TargetSwitch: target,
-			Policy: &policy, TargetGroup: group, TargetPort: targetPort, ReturnPort: returnPort, Transit: transit}
+			Policy: &policy, TargetGroup: group, TargetPort: targetPort, ReturnPort: returnPort, Transit: transit, Closed: closed}
 		ops, err := w.guardedOps(wr)
 		require.NoError(t, err)
-		require.Equal(t, nlbLayout{lbGuard: true, parents: append(slices.Clone(policyNames), "transit switch")}, guardLayout(wr))
-		requireWait(t, ops[2], "Logical_Router", tenant.UUID, "name", "external_ids", "ports", "policies")
+		require.Equal(t, nlbLayout{lbGuard: true, parents: append(append(slices.Clone(policyNames), "transit switch"), closedNames...)}, guardLayout(wr))
+		requireWait(t, ops[2], "Logical_Router", tenant.UUID, "name", "external_ids", "ports", "policies", "static_routes")
 		requireWait(t, ops[3], "Logical_Switch", target.UUID, "name", "external_ids", "ports", "qos_rules")
 		requireWait(t, ops[4], "Port_Group", group.UUID, "name", "external_ids", "ports", "acls")
 		requireWait(t, ops[5], "Logical_Switch_Port", targetPort.UUID, targetPortCols...)
 		requireWait(t, ops[6], "Logical_Router_Port", returnPort.UUID, returnPortCols...)
 		requireWait(t, ops[7], "Logical_Switch", transit.UUID, "name", "external_ids", "ports", "acls")
-		for _, op := range ops[8:] {
+		requireClosureGuards(t, ops, 8, closed, tenant)
+		for _, op := range ops[11:] {
 			require.NotEqual(t, ovsdb.OperationWait, op.Op, "no guard follows an effect")
 		}
 		m := mutationsOf(ops)
@@ -441,6 +504,27 @@ func TestNLBWriterAppliesAndReadsTopology(t *testing.T) {
 	tenantID := create(&NLBRouter{Name: "vpc-r", ExternalIDs: map[string]string{"spinifex:vpc_id": "vpc-1"}})
 	targetID := create(&NLBSwitch{Name: "subnet-s", ExternalIDs: map[string]string{"spinifex:subnet_id": "subnet-1"}})
 	create(&NLBSwitch{Name: "unrelated", ExternalIDs: map[string]string{"scope": "other"}})
+	// The closed VIP's mapped attachment, which each write compares and keeps.
+	// Each port is created with the row that holds it, so it is not collected.
+	withParent := func(child, parent model.Model) (string, string) {
+		ops, err := w.client.Create(child)
+		require.NoError(t, err)
+		held, err := w.client.Create(parent)
+		require.NoError(t, err)
+		ops = append(ops, held...)
+		res, err := w.client.Transact(ctx, ops...)
+		require.NoError(t, err)
+		_, err = ovsdb.CheckOperationResults(res, ops)
+		require.NoError(t, err)
+		return res[0].UUID.GoUUID, res[1].UUID.GoUUID
+	}
+	closed := nlbTestClosure()
+	closed.MappedPort.UUID, closed.MappedSwitch.UUID = "mapped_port", "mapped_switch"
+	closed.MappedSwitch.Ports = []string{"mapped_port"}
+	closed.MappedPort.UUID, closed.MappedSwitch.UUID = withParent(&closed.MappedPort, &closed.MappedSwitch)
+	closed.MappedSwitch.Ports = []string{closed.MappedPort.UUID}
+	closed.MappedRouterPort.UUID = "mapped_rport"
+	closed.MappedRouterPort.UUID, _ = withParent(&closed.MappedRouterPort, &NLBRouter{Name: "vpc-m", Ports: []string{"mapped_rport"}})
 
 	empty, err := w.ReadGraph(ctx, "scope", "s")
 	require.NoError(t, err)
@@ -458,7 +542,7 @@ func TestNLBWriterAppliesAndReadsTopology(t *testing.T) {
 	effect := NLBLoadBalancer{Name: "s", Vips: map[string]string{"10.0.0.9:80": "10.0.1.4:8080"},
 		Protocol: nlbTestTCP(), ExternalIDs: map[string]string{"scope": "s"}}
 	_, err = w.Apply(ctx, NLBWrite{Router: *svc, Stamp: map[string]string{"gen": "1"}, Effect: effect,
-		Topology: &topo, TenantRouter: tenant, TargetSwitch: &switches[0]})
+		Topology: &topo, TenantRouter: tenant, TargetSwitch: &switches[0], Closed: closed})
 	require.NoError(t, err)
 
 	g, err := w.ReadGraph(ctx, "scope", "s")
@@ -512,7 +596,7 @@ func TestNLBWriterAppliesAndReadsTopology(t *testing.T) {
 	policy := nlbTestPolicy()
 	_, err = w.Apply(ctx, NLBWrite{Router: *svc, Stamp: map[string]string{"gen": "2"}, Current: &cur, Effect: effect,
 		TenantRouter: tenant, TargetSwitch: &switches[0], Policy: &policy, TargetGroup: &groups[0],
-		TargetPort: &ports[0], ReturnPort: &rports[0], Transit: &g.Switches[0]})
+		TargetPort: &ports[0], ReturnPort: &rports[0], Transit: &g.Switches[0], Closed: closed})
 	require.NoError(t, err)
 
 	g, err = w.ReadGraph(ctx, "scope", "s")
@@ -538,4 +622,9 @@ func TestNLBWriterAppliesAndReadsTopology(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{g.Policies[0].UUID}, tenant.Policies)
 	require.Equal(t, []string{byName["s-ten"]}, tenant.Ports, "the tenant router keeps its transit port")
+	require.Empty(t, tenant.StaticRoutes, "the closure adds no tenant route")
+	mapped, err := w.ReadSwitchPorts(ctx, closed.MappedPort.Name)
+	require.NoError(t, err)
+	require.Len(t, mapped, 1)
+	require.Equal(t, closed.MappedPort.Options, mapped[0].Options, "the closure keeps the proxy value")
 }

@@ -96,9 +96,7 @@ func newGuestLabelFixture(t *testing.T) *guestLabelFixture {
 		dataDir: t.TempDir(),
 		nbdDir:  shortTempDir(t),
 	}
-	f.alloc = selinux.NewAllocator(f.labels, filepath.Join(f.runDir, "svirt.lock"), t.TempDir(), func() []selinux.Object {
-		return guestLabelObjects(f.runDir, f.dataDir, f.nbdDir, filepath.Join(t.TempDir(), "none"))
-	})
+	f.alloc = newGuestLabels(f.labels, f.runDir, f.dataDir, t.TempDir(), f.nbdDir, filepath.Join(t.TempDir(), "none"))
 	m.deps.GuestLabels = f.alloc
 	return f
 }
@@ -256,7 +254,9 @@ func TestStartQEMU_RetiresTheFlatPidfile(t *testing.T) {
 	f := newGuestLabelFixture(t)
 	withFakeQEMU(t)
 	const id = "i-svirt-flat"
-	require.NoError(t, hostprocess.WritePidFile(id, 1))
+	exited := exec.Command("true")
+	require.NoError(t, exited.Run())
+	require.NoError(t, hostprocess.WritePidFile(id, exited.Process.Pid))
 	_, err := f.alloc.Allocate(id)
 	require.NoError(t, err)
 
@@ -265,7 +265,7 @@ func TestStartQEMU_RetiresTheFlatPidfile(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist, "a lookup must not fall back to the old pidfile")
 	pid, err := hostprocess.ReadGuestPid(id)
 	require.NoError(t, err)
-	assert.NotEqual(t, 1, pid)
+	assert.NotEqual(t, exited.Process.Pid, pid)
 }
 
 // After QEMU exits, the guest directory goes and each file it kept is closed
@@ -363,6 +363,18 @@ func TestGuestDir_KeepsThePidfileWhenExitIsNotProven(t *testing.T) {
 
 			_, err := os.Stat(pidFile)
 			assert.NoError(t, err, "the pidfile survives")
+		})
+		t.Run(name+"/relaunch with a flat pidfile", func(t *testing.T) {
+			f := newGuestLabelFixture(t)
+			t.Cleanup(hostprocess.SetSignalProbe(func(int) error { return tc.probe }))
+			const id = "i-svirt-flat-unproven"
+			pidFile := filepath.Join(f.runDir, id+".pid")
+			require.NoError(t, os.WriteFile(pidFile, []byte(tc.content), 0o600))
+
+			require.Error(t, f.m.prepareGuestDir(id, selinux.Pair{}, false))
+
+			_, err := os.Stat(pidFile)
+			assert.NoError(t, err, "the flat pidfile survives")
 		})
 	}
 	t.Run("process proven gone", func(t *testing.T) {
@@ -512,6 +524,26 @@ func TestRestore_SweepsBeforeAnyGuestStarts(t *testing.T) {
 	f.m.Restore()
 
 	assert.Contains(t, f.labels.label(console), selinux.ClosedLevel)
+}
+
+// A guest pidfile naming a live process that the scan cannot see stops the
+// startup sweep, so the files of a QEMU hidden from /proc keep their pair.
+func TestRestore_SweepKeepsTheFilesOfAHiddenQEMU(t *testing.T) {
+	f := newGuestLabelFixture(t)
+	const id = "i-hidden"
+	console := filepath.Join(f.runDir, "console-"+id+".log")
+	require.NoError(t, os.WriteFile(console, nil, 0o600))
+	guestLabel := selinux.ImageLabel(selinux.Pair{Lo: 1, Hi: 2})
+	require.NoError(t, f.labels.SetFileLabel(console, guestLabel))
+	pidFile := writeGuestPidfile(t, id, strconv.Itoa(os.Getpid())+"\n")
+	f.m.deps.ConsumeCleanShutdownMarker = func() bool { return true }
+
+	f.m.Restore()
+	assert.Equal(t, guestLabel, f.labels.label(console), "a live process the scan missed keeps its files")
+
+	require.NoError(t, os.Remove(pidFile))
+	require.NoError(t, f.m.deps.GuestLabels.Sweep())
+	assert.Contains(t, f.labels.label(console), selinux.ClosedLevel, "with no pidfile, the file is closed")
 }
 
 func TestPidFileOwners_ReadsGuestDirsAndTheFlatPath(t *testing.T) {

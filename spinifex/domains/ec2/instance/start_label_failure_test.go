@@ -146,7 +146,7 @@ func TestStartStoppedInstance_LabelFailureKeepsTheInstanceStopped(t *testing.T) 
 	labels := selinux.NewAllocator(host, filepath.Join(t.TempDir(), "pairs.lock"), t.TempDir(), nil)
 	states := &volumeStates{}
 	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "qemu-system-x86_64"), nil, 0o755)) //nolint:gosec // the QEMU lookup needs an executable
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "qemu-system-x86_64"), nil, 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	f.svc.vmMgr.SetDeps(vm.Deps{
 		VolumeMounter: mounter, GuestLabels: labels, VolumeStateUpdater: states,

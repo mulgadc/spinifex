@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
@@ -226,23 +228,29 @@ func (m *Manager) retireGuest(id string) {
 	}
 }
 
-// previousQEMUGone returns nil only when the guest directory has no pidfile or
-// its QEMU has exited. That pidfile is the proof of exit, so the directory is
-// removed only after this check.
+// previousQEMUGone returns nil only when each of the guest's pidfiles, in its
+// directory and at the flat path, is absent or names an exited QEMU. A launch
+// removes both, and a pidfile is the only proof of exit.
 func previousQEMUGone(id string) error {
 	dir, err := hostprocess.GuestDir(id)
 	if err != nil {
 		return err
 	}
-	pid, err := hostprocess.ReadPidFileFrom(dir, id)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	reads := []func() (int, error){
+		func() (int, error) { return hostprocess.ReadPidFileFrom(dir, id) },
+		func() (int, error) { return hostprocess.ReadPidFile(id) },
 	}
-	if err != nil {
-		return fmt.Errorf("cannot read the QEMU pidfile: %w", err)
-	}
-	if !hostprocess.ProcessExited(pid) {
-		return fmt.Errorf("QEMU pid %d may still run", pid)
+	for _, read := range reads {
+		pid, err := read()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot read the QEMU pidfile: %w", err)
+		}
+		if !hostprocess.ProcessExited(pid) {
+			return fmt.Errorf("QEMU pid %d may still run", pid)
+		}
 	}
 	return nil
 }
@@ -253,9 +261,20 @@ const iscsiByPath = "/dev/disk/by-path/*-iscsi-*"
 // NewGuestLabels returns the pair allocator for the guests on this node. Its
 // lock file is in runtimeDir, and dataDir holds the UEFI stores.
 func NewGuestLabels(l selinux.Labeler, runtimeDir, dataDir string) *selinux.Allocator {
-	return selinux.NewAllocator(l, filepath.Join(runtimeDir, "svirt.lock"), qemuProcRoot, func() []selinux.Object {
-		return guestLabelObjects(runtimeDir, dataDir, nbd.NBDSocketDir(), iscsiByPath)
+	return newGuestLabels(l, runtimeDir, dataDir, qemuProcRoot, nbd.NBDSocketDir(), iscsiByPath)
+}
+
+// newGuestLabels builds the allocator. A guest pidfile that names a live
+// process the scan did not see fails the scan, so the files of a QEMU hidden
+// from /proc are never taken as free.
+func newGuestLabels(l selinux.Labeler, runtimeDir, dataDir, procRoot, nbdDir, iscsiGlob string) *selinux.Allocator {
+	a := selinux.NewAllocator(l, filepath.Join(runtimeDir, "svirt.lock"), procRoot, func() []selinux.Object {
+		return guestLabelObjects(runtimeDir, dataDir, nbdDir, iscsiGlob)
 	})
+	a.SetScanCheck(func(seen map[int]bool) error {
+		return checkPidFilesVisible(runtimeDir, slices.Collect(maps.Keys(seen)))
+	})
+	return a
 }
 
 // guestLabelObjects lists every file that can carry a guest's pair. The daemon

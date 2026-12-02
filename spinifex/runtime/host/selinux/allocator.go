@@ -30,6 +30,8 @@ type Allocator struct {
 	procRoot string
 	objects  func() []Object
 	intn     func(int) int
+	// scanCheck, when set, gets the pids each process scan saw.
+	scanCheck func(seen map[int]bool) error
 
 	// mu serialises allocation and the scans behind it. heldMu guards only
 	// held, so a lookup never waits for a scan.
@@ -143,6 +145,12 @@ func (a *Allocator) setHeld(owner string, p *Pair) {
 	a.held[owner] = *p
 }
 
+// SetScanCheck makes each process scan pass the pids it saw to fn. An error
+// from fn fails the scan, so no pair counts as free. Call it before first use.
+func (a *Allocator) SetScanCheck(fn func(seen map[int]bool) error) {
+	a.scanCheck = fn
+}
+
 // locked runs fn under the process mutex and an exclusive flock, so two
 // daemons that share the lock file never give out the same pair. Where sVirt
 // is inactive it runs nothing, so every call is a no-op.
@@ -165,9 +173,14 @@ func (a *Allocator) locked(fn func() error) error {
 
 // inUse is every pair a live process or a reservation holds.
 func (a *Allocator) inUse() (map[Pair]bool, error) {
-	live, err := LivePairs(a.procRoot)
+	live, seen, err := livePairs(a.procRoot)
 	if err != nil {
 		return nil, err
+	}
+	if a.scanCheck != nil {
+		if err := a.scanCheck(seen); err != nil {
+			return nil, fmt.Errorf("the process scan is incomplete: %w", err)
+		}
 	}
 	a.heldMu.Lock()
 	for _, p := range a.held {
@@ -236,13 +249,21 @@ func (a *Allocator) pick(used map[Pair]bool) (Pair, error) {
 // LivePairs reads the pair of every process under procRoot. A process that
 // exits during the scan is skipped; one it cannot read fails the scan.
 func LivePairs(procRoot string) (map[Pair]bool, error) {
+	pairs, _, err := livePairs(procRoot)
+	return pairs, err
+}
+
+// livePairs is LivePairs, and also returns the pid of each process it read.
+func livePairs(procRoot string) (map[Pair]bool, map[int]bool, error) {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, fmt.Errorf("scan processes for SELinux pairs: %w", err)
+		return nil, nil, fmt.Errorf("scan processes for SELinux pairs: %w", err)
 	}
 	pairs := make(map[Pair]bool)
+	seen := make(map[int]bool)
 	for _, e := range entries {
-		if _, err := strconv.Atoi(e.Name()); err != nil {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "attr", "current"))
@@ -250,11 +271,12 @@ func LivePairs(procRoot string) (map[Pair]bool, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read the SELinux label of process %s: %w", e.Name(), err)
+			return nil, nil, fmt.Errorf("read the SELinux label of process %s: %w", e.Name(), err)
 		}
+		seen[pid] = true
 		if _, p, ok := ParseLabel(string(data)); ok {
 			pairs[p] = true
 		}
 	}
-	return pairs, nil
+	return pairs, seen, nil
 }

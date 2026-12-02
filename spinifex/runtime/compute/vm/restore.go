@@ -108,6 +108,10 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		instance.ENIRequests.Mu = sync.Mutex{}
 		instance.QMPClient = &qmp.QMPClient{}
 
+		if m.holdIsolationFenced(instance) {
+			continue
+		}
+
 		if instance.Status == StateTerminated {
 			if !m.MigrateTerminatedToKV(instance) {
 				// KV write failed — keep in local state so the next restart
@@ -274,11 +278,6 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 			"instance", instance.ID, "lastNode", instance.LastNode)
 		return false
 	}
-	if IsolationFenced(instance.Instance) {
-		slog.Warn("Instance was stopped while this node was cut off; the rejoin reconcile decides whether it runs here",
-			"instance", instance.ID)
-		return false
-	}
 	if !rollRestartWindow(instance, time.Now()) {
 		return false
 	}
@@ -287,6 +286,30 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 	slog.Info("Retrying recovery-failed instance",
 		"instance", instance.ID, "restartCount", instance.Health.RestartCount,
 		"failures", instance.Health.CrashCount, "lastReason", instance.Health.LastCrashReason)
+	return true
+}
+
+// holdIsolationFenced leaves a guest the isolation fence stopped in StateError
+// for the rejoin reconcile, whatever status the last state write caught it in.
+// A stop or terminate that came after the fence is not held.
+func (m *Manager) holdIsolationFenced(instance *VM) bool {
+	if !IsolationFenced(instance.Instance) || instance.DesiredState == DesiredStopped {
+		return false
+	}
+	switch instance.Status {
+	case StateRunning, StatePending, StateStopped, StateError:
+	default:
+		return false
+	}
+	if isInstanceProcessRunning(instance) && !killOrphanedQEMU(instance) {
+		return true
+	}
+	instance.Status = StateError
+	slog.Warn("Instance was stopped while this node was cut off; the rejoin reconcile decides whether it runs here",
+		"instance", instance.ID)
+	if m.deps.Hooks.OnInstanceRecovering != nil {
+		m.deps.Hooks.OnInstanceRecovering(instance)
+	}
 	return true
 }
 

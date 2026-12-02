@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/gpu"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -71,6 +72,30 @@ func TestScanAndMarkStuckPending_StuckPending_MarkedFailed(t *testing.T) {
 	terminated := rt.waitFor(v.ID, StateTerminated)
 	m.scanAndMarkStuckPending(now)
 
+	assertStuckMarkedFailed(t, m, rt, v, terminated)
+}
+
+// A GPU guest may wait far longer than the plain bound for QEMU to pin its RAM,
+// so the watchdog must wait out that allowance before it fails the launch.
+func TestScanAndMarkStuckPending_GPULaunchWithinGreetingAllowance(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	m, _, rt, _ := crashTestManager(t)
+
+	now := time.Now()
+	v := pendingInstance("i-gpu", StatePending, now)
+	v.GPUAttachments = []gpu.GPUAttachment{{PCIAddress: "0000:5e:00.0"}}
+	v.Config.Memory = 64 * 1024
+	require.Greater(t, qmpGreetingTimeout(v), PendingWatchdogTimeout,
+		"the guest must be one whose greeting allowance alone exceeds the plain bound")
+	m.Insert(v)
+
+	m.scanAndMarkStuckPending(now.Add(qmpGreetingTimeout(v) + time.Minute))
+	assert.Empty(t, rt.snapshot(),
+		"a GPU first launch still inside its QMP greeting allowance must not be marked failed")
+	assert.Equal(t, StatePending, m.Status(v))
+
+	terminated := rt.waitFor(v.ID, StateTerminated)
+	m.scanAndMarkStuckPending(now.Add(qmpGreetingTimeout(v) + PendingWatchdogTimeout))
 	assertStuckMarkedFailed(t, m, rt, v, terminated)
 }
 

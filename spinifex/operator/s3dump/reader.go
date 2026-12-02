@@ -164,7 +164,7 @@ func (o *Object) Verify() (*ObjectRecord, error) {
 	o.record, o.err = o.verify()
 	o.done = true
 	if o.err != nil {
-		o.r.fail(o.err)
+		_ = o.r.fail(o.err)
 	}
 	return o.record, o.err
 }

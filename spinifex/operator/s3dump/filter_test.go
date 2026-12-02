@@ -171,6 +171,7 @@ func TestParseSource(t *testing.T) {
 // a Predastore bucket and from the local tree, and requires the CLI to select
 // the same keys as our filter.
 func TestFilterMatchesAWSCLI(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("starts a Predastore fixture")
 	}

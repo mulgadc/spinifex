@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/mulgadc/spinifex/spinifex/domains/ecr"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
@@ -142,7 +145,8 @@ func TestPatchUpload_ConcurrentNoCorruption(t *testing.T) {
 		// digest, and require the stored blob to match exactly.
 		st, _, err := reg.Meta.GetUpload(context.Background(), testAccount, strings.TrimPrefix(loc, "/v2/"+repo+"/blobs/uploads/"))
 		require.NoError(t, err)
-		committed := reg.readUploadBytesAt(context.Background(), st.BytesKey)
+		committed, err := reg.readUploadBytesAt(context.Background(), st.BytesKey)
+		require.NoError(t, err)
 		dg := digestOf(committed)
 
 		w = do(reg, http.MethodPut, loc+"?digest="+dg, nil, nil)
@@ -152,4 +156,90 @@ func TestPatchUpload_ConcurrentNoCorruption(t *testing.T) {
 		require.Equal(t, http.StatusOK, w.Code)
 		assert.Equal(t, committed, w.Body.Bytes(), "stored bytes must equal the digest-verified bytes")
 	}
+}
+
+// uploadReadFailStore wraps a MemoryObjectStore and, while failReads is set,
+// fails GetObject on staged upload bytes with a predastore 500.
+type uploadReadFailStore struct {
+	*objectstore.MemoryObjectStore
+
+	failReads atomic.Bool
+}
+
+func (s *uploadReadFailStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	if s.failReads.Load() && strings.HasPrefix(aws.StringValue(input.Key), "uploads/") {
+		return nil, awserr.NewRequestFailure(awserr.New("InternalError", "predastore unavailable", nil), http.StatusInternalServerError, "req")
+	}
+	return s.MemoryObjectStore.GetObject(ctx, input)
+}
+
+func startUploadWithChunk(t *testing.T, store *uploadReadFailStore, chunk []byte) (*Registry, string, string) {
+	t.Helper()
+	reg := NewRegistry(store, newTestMetaStore(t), testAccount)
+	seedRepo(t, reg, "team/app")
+	w := do(reg, http.MethodPost, "/v2/team/app/blobs/uploads/", nil, nil)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	loc := w.Header().Get("Location")
+	w = do(reg, http.MethodPatch, loc, chunk, nil)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	return reg, loc, strings.TrimPrefix(loc, "/v2/team/app/blobs/uploads/")
+}
+
+// TestPatchUpload_PriorReadFailure_KeepsAcknowledgedBytes proves a PATCH whose
+// read of the committed bytes fails answers 5xx and changes nothing, so the
+// acknowledged chunk still reaches the final blob.
+func TestPatchUpload_PriorReadFailure_KeepsAcknowledgedBytes(t *testing.T) {
+	t.Parallel()
+	store := &uploadReadFailStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	reg, loc, uploadID := startUploadWithChunk(t, store, []byte("AAAA"))
+	before, beforeRev, err := reg.Meta.GetUpload(context.Background(), testAccount, uploadID)
+	require.NoError(t, err)
+
+	store.failReads.Store(true)
+	w := do(reg, http.MethodPatch, loc, []byte("BBBB"), nil)
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	store.failReads.Store(false)
+
+	after, afterRev, err := reg.Meta.GetUpload(context.Background(), testAccount, uploadID)
+	require.NoError(t, err)
+	assert.Equal(t, beforeRev, afterRev, "a failed PATCH must not update the upload record")
+	assert.Equal(t, before.BytesKey, after.BytesKey)
+	prior, err := reg.readUploadBytesAt(context.Background(), after.BytesKey)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("AAAA"), prior, "the acknowledged chunk must survive")
+
+	w = do(reg, http.MethodPatch, loc, []byte("BBBB"), nil)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	dg := digestOf([]byte("AAAABBBB"))
+	w = do(reg, http.MethodPut, loc+"?digest="+dg, nil, nil)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	w = do(reg, http.MethodGet, "/v2/team/app/blobs/"+dg, nil, nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []byte("AAAABBBB"), w.Body.Bytes())
+}
+
+// TestFinishUpload_PriorReadFailure_KeepsUpload proves a final PUT whose read of
+// the committed bytes fails publishes no blob and keeps the staged upload, so a
+// retry stores the full bytes.
+func TestFinishUpload_PriorReadFailure_KeepsUpload(t *testing.T) {
+	t.Parallel()
+	store := &uploadReadFailStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	reg, loc, uploadID := startUploadWithChunk(t, store, []byte("AAAA"))
+	dg := digestOf([]byte("AAAABBBB"))
+
+	store.failReads.Store(true)
+	w := do(reg, http.MethodPut, loc+"?digest="+dg, []byte("BBBB"), nil)
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	store.failReads.Store(false)
+
+	_, _, err := reg.Meta.GetUpload(context.Background(), testAccount, uploadID)
+	require.NoError(t, err, "a failed finalize must keep the staged upload")
+	w = do(reg, http.MethodHead, "/v2/team/app/blobs/"+dg, nil, nil)
+	assert.Equal(t, http.StatusNotFound, w.Code, "no blob may publish from a failed read")
+
+	w = do(reg, http.MethodPut, loc+"?digest="+dg, []byte("BBBB"), nil)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	w = do(reg, http.MethodGet, "/v2/team/app/blobs/"+dg, nil, nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []byte("AAAABBBB"), w.Body.Bytes())
 }

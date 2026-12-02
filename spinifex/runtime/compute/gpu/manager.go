@@ -185,7 +185,11 @@ func (m *Manager) Claim(instanceID, profileName string) (*GPUDevice, *MIGInstanc
 	for _, member := range members {
 		orig, err := bindVFIO(m.sysfsRoot, member.PCIAddress)
 		if err != nil {
-			rollbackFailed := false
+			rollbackFailed := errors.Is(err, errBindUnrestored)
+			if rollbackFailed {
+				slog.Error("GPU claim left a group member off its original driver — operator action required",
+					"gpu", entry.Device.PCIAddress, "addr", member.PCIAddress, "err", err)
+			}
 			for _, addr := range moved {
 				if rbErr := unbindVFIO(m.sysfsRoot, addr, drivers[addr]); rbErr != nil {
 					rollbackFailed = true

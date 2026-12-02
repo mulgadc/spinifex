@@ -59,7 +59,7 @@ func runS3Status(cmd *cobra.Command, _ []string) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), objectStatusTimeout)
 	defer cancel()
 
-	store, readErr, err := openObjectStore(ctx, cmd)
+	store, _, readErr, err := openObjectStore(ctx, cmd)
 	if err != nil {
 		return err
 	}
@@ -113,9 +113,10 @@ func displayEndpoint(endpoint string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-// openObjectStore builds the store that the s3 persistent flags select. For
-// this cluster, it also returns the last error of the status source.
-func openObjectStore(ctx context.Context, cmd *cobra.Command) (objectprovider.ObjectStore, func() error, error) {
+// openObjectStore builds the store that the s3 persistent flags select, with
+// the Region that it resolved. For this cluster, it also returns the last
+// error of the status source.
+func openObjectStore(ctx context.Context, cmd *cobra.Command) (objectprovider.ObjectStore, string, func() error, error) {
 	endpointURL, _ := cmd.Flags().GetString("endpoint-url")
 	region, _ := cmd.Flags().GetString("region")
 	caBundle, _ := cmd.Flags().GetString("ca-bundle")
@@ -125,23 +126,26 @@ func openObjectStore(ctx context.Context, cmd *cobra.Command) (objectprovider.Ob
 		if region == "" {
 			var err error
 			if region, err = profileRegion(ctx, profile); err != nil {
-				return nil, nil, err
+				return nil, "", nil, err
 			}
 		}
 		store, err := s3compat.New(ctx, s3compat.Config{Endpoint: endpointURL, Region: region, CABundle: caBundle, Profile: profile})
-		return store, nil, err
+		return store, region, nil, err
 	}
 
 	if profile != "" {
-		return nil, nil, errors.New("--profile applies only with --endpoint-url; this cluster's store uses the node's Predastore credentials")
+		return nil, "", nil, errors.New("--profile applies only with --endpoint-url; this cluster's store uses the node's Predastore credentials")
 	}
 	cfg, err := loadLocalConfig()
 	if err != nil {
-		return nil, nil, fmt.Errorf("no local node config (%w); pass --endpoint-url to use another store", err)
+		return nil, "", nil, fmt.Errorf("no local node config (%w); pass --endpoint-url to use another store", err)
 	}
 	node := cfg.Nodes[cfg.Node]
 	if !predastoreConfigured(node) {
-		return nil, nil, errors.New("this node's config sets no Predastore store; pass --endpoint-url to use another store")
+		return nil, "", nil, errors.New("this node's config sets no Predastore store; pass --endpoint-url to use another store")
+	}
+	if region == "" {
+		region = node.Predastore.Region
 	}
 	if caBundle == "" {
 		caBundle = nodeCABundle(cfg)
@@ -149,7 +153,7 @@ func openObjectStore(ctx context.Context, cmd *cobra.Command) (objectprovider.Ob
 	target := adminTarget{endpoint: localGatewayEndpoint(node), region: node.Region, caBundle: caBundle}
 	read, readErr := recordStatusError(gatewayStatusSource(target))
 	store, err := clusterObjectStore(ctx, node, region, caBundle, read)
-	return store, readErr, err
+	return store, region, readErr, err
 }
 
 // clusterObjectStore is this cluster's Predastore, as the node config sets it,

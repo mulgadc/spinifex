@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -85,23 +84,6 @@ func takeFilters(rules *[]s3dump.FilterRule) []s3dump.FilterRule {
 	return out
 }
 
-// objectStoreRegion is the Region that openObjectStore gives the store.
-func objectStoreRegion(ctx context.Context, cmd *cobra.Command) (string, error) {
-	region, _ := cmd.Flags().GetString("region")
-	if region != "" {
-		return region, nil
-	}
-	if endpointURL, _ := cmd.Flags().GetString("endpoint-url"); endpointURL != "" {
-		profile, _ := cmd.Flags().GetString("profile")
-		return profileRegion(ctx, profile)
-	}
-	cfg, err := loadLocalConfig()
-	if err != nil {
-		return "", err
-	}
-	return cfg.Nodes[cfg.Node].Predastore.Region, nil
-}
-
 func runS3Dump(cmd *cobra.Command, args []string) error {
 	filters := takeFilters(&dumpFilters)
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
@@ -124,11 +106,7 @@ func runS3Dump(cmd *cobra.Command, args []string) error {
 		return errors.New("stdout is a terminal; write the archive with -o <file> or a pipe")
 	}
 
-	store, _, err := openObjectStore(ctx, cmd)
-	if err != nil {
-		return err
-	}
-	region, err := objectStoreRegion(ctx, cmd)
+	store, region, _, err := openObjectStore(ctx, cmd)
 	if err != nil {
 		return err
 	}
@@ -215,7 +193,7 @@ func runS3Load(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	defer ar.Close()
-	store, _, err := openObjectStore(ctx, cmd)
+	store, _, _, err := openObjectStore(ctx, cmd)
 	if err != nil {
 		return err
 	}

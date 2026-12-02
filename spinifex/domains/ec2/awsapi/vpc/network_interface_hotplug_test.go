@@ -231,7 +231,7 @@ func TestDetachNetworkInterface_DescribeErrorResponse(t *testing.T) {
 	_, err = DetachNetworkInterface(context.Background(), &ec2.DetachNetworkInterfaceInput{
 		AttachmentId: aws.String("eni-attach-1"),
 	}, nc, testAccountID)
-	assert.EqualError(t, err, awserrors.ErrorInvalidAttachmentIDNotFound)
+	assert.EqualError(t, err, awserrors.ErrorServerInternal)
 }
 
 func TestDetachNetworkInterface_AttachmentWithoutInstance(t *testing.T) {

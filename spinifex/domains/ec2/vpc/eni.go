@@ -126,7 +126,7 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 	// Verify subnet exists and belongs to this account
 	subnetEntry, err := s.subnetKV.Get(ctx, kvstore.AccountKey(accountID, subnetId))
 	if err != nil {
-		return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		return nil, kvReadError(err, errors.New(awserrors.ErrorInvalidSubnetIDNotFound))
 	}
 
 	var subnet SubnetRecord
@@ -476,7 +476,7 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 
 	entry, err := s.eniKV.Get(ctx, key)
 	if err != nil {
-		return nil, eniNotFoundError(eniId)
+		return nil, kvReadError(err, eniNotFoundError(eniId))
 	}
 
 	var record ENIRecord
@@ -786,7 +786,7 @@ func (s *VPCServiceImpl) DetachENI(ctx context.Context, accountID, eniId string)
 	key := kvstore.AccountKey(accountID, eniId)
 	entry, err := s.eniKV.Get(ctx, key)
 	if err != nil {
-		return eniNotFoundError(eniId)
+		return kvReadError(err, eniNotFoundError(eniId))
 	}
 
 	var record ENIRecord
@@ -823,7 +823,7 @@ func (s *VPCServiceImpl) getENIRecord(ctx context.Context, accountID, eniId stri
 	key := kvstore.AccountKey(accountID, eniId)
 	entry, err := s.eniKV.Get(ctx, key)
 	if err != nil {
-		return ENIRecord{}, eniNotFoundError(eniId)
+		return ENIRecord{}, kvReadError(err, eniNotFoundError(eniId))
 	}
 	var record ENIRecord
 	if err := json.Unmarshal(entry.Value(), &record); err != nil {
@@ -877,7 +877,7 @@ func (s *VPCServiceImpl) casENI(ctx context.Context, key, eniId string, mutate f
 		}
 		entry, err := s.eniKV.Get(ctx, key)
 		if err != nil {
-			return eniNotFoundError(eniId)
+			return kvReadError(err, eniNotFoundError(eniId))
 		}
 		var record ENIRecord
 		if err := json.Unmarshal(entry.Value(), &record); err != nil {
@@ -1055,8 +1055,11 @@ func (s *VPCServiceImpl) findENIByAttachment(ctx context.Context, accountID, att
 			continue
 		}
 		entry, err := s.eniKV.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue // deleted after Keys()
+		}
 		if err != nil {
-			continue
+			return ENIRecord{}, &storeError{err}
 		}
 		var record ENIRecord
 		if err := json.Unmarshal(entry.Value(), &record); err != nil {
@@ -1297,7 +1300,7 @@ func (s *VPCServiceImpl) validateSGAttachment(ctx context.Context, accountID str
 	for _, sgId := range sgIds {
 		sgEntry, err := s.sgKV.Get(ctx, kvstore.AccountKey(accountID, sgId))
 		if err != nil {
-			return sgNotFoundError(sgId)
+			return kvReadError(err, sgNotFoundError(sgId))
 		}
 		var sg SecurityGroupRecord
 		if err := json.Unmarshal(sgEntry.Value(), &sg); err != nil {

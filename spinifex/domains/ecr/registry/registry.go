@@ -416,8 +416,12 @@ func (reg *Registry) finishUpload(w http.ResponseWriter, r *http.Request, name, 
 		return
 	}
 
-	// A failed read keeps the staged upload so the client can retry the PUT.
+	// A failed or short read keeps the staged upload so the client can retry the
+	// PUT; a concurrent PATCH can delete the object this record names.
 	assembled, err := reg.readUploadBytesAt(ctx, st.BytesKey)
+	if err == nil && int64(len(assembled)) != st.CommittedBytes {
+		err = fmt.Errorf("read %d staged bytes, want %d", len(assembled), st.CommittedBytes)
+	}
 	if err != nil {
 		reg.internal(ctx, w, "read committed chunk", err)
 		return

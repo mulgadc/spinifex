@@ -243,3 +243,20 @@ func TestFinishUpload_PriorReadFailure_KeepsUpload(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, []byte("AAAABBBB"), w.Body.Bytes())
 }
+
+// TestFinishUpload_StagedObjectMissing_PublishesNothing proves a final PUT that
+// finds the staged object gone, as after a concurrent PATCH, publishes no blob.
+func TestFinishUpload_StagedObjectMissing_PublishesNothing(t *testing.T) {
+	t.Parallel()
+	store := &uploadReadFailStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	reg, loc, uploadID := startUploadWithChunk(t, store, []byte("AAAA"))
+	st, _, err := reg.Meta.GetUpload(context.Background(), testAccount, uploadID)
+	require.NoError(t, err)
+	require.NoError(t, reg.deleteUploadBytesAt(context.Background(), st.BytesKey))
+
+	dg := digestOf([]byte("AAAABBBB"))
+	w := do(reg, http.MethodPut, loc+"?digest="+dg, []byte("BBBB"), nil)
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	w = do(reg, http.MethodHead, "/v2/team/app/blobs/"+dg, nil, nil)
+	assert.Equal(t, http.StatusNotFound, w.Code, "no blob may publish from missing staged bytes")
+}

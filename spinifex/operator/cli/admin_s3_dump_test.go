@@ -221,8 +221,8 @@ func TestS3LoadBucketCreationRefusedInUSEast1(t *testing.T) {
 func TestS3DumpLoadFlagErrors(t *testing.T) {
 	hideHostAWSConfig(t)
 	for name, args := range map[string][]string{
-		"bad source":    {"dump", "http://bucket"},
-		"bad rename":    {"load", "--rename", "nocolon", "-"},
+		"bad source": {"dump", "http://bucket"},
+		"bad rename": {"load", "--rename", "nocolon", "-"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := cli.ExecuteRootStdio(append([]string{"admin", "s3"}, args...), strings.NewReader(""), io.Discard, io.Discard)

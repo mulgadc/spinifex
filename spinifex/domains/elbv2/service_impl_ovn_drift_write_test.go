@@ -8,14 +8,19 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"maps"
+	"net/netip"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/model"
@@ -29,14 +34,60 @@ import (
 // ordinary network stages stay on the in-memory mock either way.
 const nlbLabEnv = "SPINIFEX_OVN_NLB_NB"
 
+// SPINIFEX_OVN_NLB_GATEWAY names the gateway chassis of the closed topology
+// when the lab server has real chassis; the default binds to no chassis.
+const nlbGatewayEnv = "SPINIFEX_OVN_NLB_GATEWAY"
+
 // fixtureBackends is the fixed address of each fixture instance.
 var fixtureBackends = map[string]string{
 	targetID(1): "10.81.1.21", targetID(2): "10.81.1.22", targetID(3): "10.81.1.23",
 }
 
+// splitBackends is the fixed address of each fixture instance in the distinct
+// backend subnet.
+var splitBackends = map[string]string{
+	targetID(1): "10.81.2.21", targetID(2): "10.81.2.22", targetID(3): "10.81.2.23",
+}
+
+// fixturePlan is where the fixture's targets live: the mapped subnet, or a
+// distinct subnet of the same VPC when the harness names a backend subnet.
+// gateway is the tenant router's address on it, and leg the service router's.
+type fixturePlan struct {
+	subnet       string
+	gateway, leg netip.Prefix
+	backends     map[string]string
+}
+
+func (h *ovnCreateHarness) plan() fixturePlan {
+	if h.backendSubnet == "" || h.backendSubnet == h.subnetID {
+		return fixturePlan{subnet: h.subnetID, gateway: netip.MustParsePrefix("10.81.1.1/24"),
+			leg: netip.MustParsePrefix("10.81.1.250/24"), backends: fixtureBackends}
+	}
+	return fixturePlan{subnet: h.backendSubnet, gateway: netip.MustParsePrefix("10.81.2.1/24"),
+		leg: netip.MustParsePrefix("10.81.2.250/24"), backends: splitBackends}
+}
+
+// fixtureTopology is the closed-topology input of the fixture: its VPC prefix, the
+// targets' subnet, a fixed transit /30 and one gateway chassis.
+func fixtureTopology(h *ovnCreateHarness) reconcile.NLBTopologyInput {
+	gateway := os.Getenv(nlbGatewayEnv)
+	if gateway == "" {
+		gateway = "nlbfx-gateway-1"
+	}
+	p := h.plan()
+	return reconcile.NLBTopologyInput{
+		TargetSubnetID: p.subnet,
+		TransitTenant:  netip.MustParsePrefix("169.254.250.1/30"),
+		TransitService: netip.MustParsePrefix("169.254.250.2/30"),
+		TargetLeg:      p.leg,
+		GatewayChassis: gateway,
+		ReturnPrefixes: []netip.Prefix{netip.MustParsePrefix("10.81.0.0/16")},
+	}
+}
+
 // gatedReceiver is a real guarded Northbound connection that can hold the
-// first witness read or the first submission, and holds every read after
-// the first pass when later is set.
+// first witness read or the first submission, and holds every witness read
+// after the first pass when later is set. Parent reads are not gated.
 type gatedReceiver struct {
 	*ovn.NLBWriter
 
@@ -46,6 +97,7 @@ type gatedReceiver struct {
 	done                <-chan struct{}
 
 	mu            sync.Mutex
+	witness       string
 	reads, writes int
 }
 
@@ -61,6 +113,13 @@ func (g *gatedReceiver) wait(ctx context.Context) {
 
 func (g *gatedReceiver) ReadRouters(ctx context.Context, name string) ([]ovn.NLBRouter, error) {
 	g.mu.Lock()
+	if g.witness == "" {
+		g.witness = name
+	}
+	if name != g.witness {
+		g.mu.Unlock()
+		return g.NLBWriter.ReadRouters(ctx, name)
+	}
 	g.reads++
 	n := g.reads
 	g.mu.Unlock()
@@ -132,7 +191,16 @@ type nlbLab struct {
 	raw      client.Client
 	scope    string
 	control  string
+	topo     reconcile.NLBTopologyInput
+	tenant   string
+	target   string
+	mapped   string
+	policy   policyLab
+	second   string
 	done     chan struct{}
+	// afterRead runs once in a fixture removal after its reads and before its
+	// transaction, when set.
+	afterRead func()
 }
 
 func newNLBLab(h *ovnCreateHarness) *nlbLab {
@@ -169,8 +237,18 @@ func (l *nlbLab) create(m model.Model) []ovsdb.Operation {
 }
 
 // seed pre-establishes the empty service router of c on the current sync
-// stream, and an unrelated control router with its own load balancer.
+// stream, the tenant router with its tagged subnet ports and an unrelated
+// route, the mapped subnet's switch with its proxy ARP router port and an
+// instance port, the backend subnet's switch and router port when the plan
+// names a distinct one, and an unrelated control router with its own load balancer.
 func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
+	l.h.t.Helper()
+	l.must(l.seedOps(c)...)
+}
+
+// seedOps records the names of the seed rows of c and returns the seed
+// transaction without running it. Each fixture row carries the run's owner.
+func (l *nlbLab) seedOps(c *reconcile.NLBCandidate) []ovsdb.Operation {
 	t := l.h.t
 	t.Helper()
 	l.h.warmSync()
@@ -186,8 +264,37 @@ func (l *nlbLab) seed(c *reconcile.NLBCandidate) {
 	ops := append(l.create(&ovn.NLBRouter{UUID: "svc", Name: name, ExternalIDs: ids}),
 		l.create(&ovn.NLBLoadBalancer{UUID: "ctrl_lb", Name: l.control, Vips: map[string]string{"10.9.9.9:80": "10.9.9.10:80"},
 			Protocol: &tcp, ExternalIDs: map[string]string{"owner": l.control}})...)
-	l.must(append(ops, l.create(&ovn.NLBRouter{UUID: "ctrl", Name: l.control, LoadBalancer: []string{"ctrl_lb"},
-		ExternalIDs: map[string]string{"owner": l.control}})...)...)
+	ops = append(ops, l.create(&ovn.NLBRouter{UUID: "ctrl", Name: l.control, LoadBalancer: []string{"ctrl_lb"},
+		ExternalIDs: map[string]string{"owner": l.control}})...)
+
+	l.topo = fixtureTopology(l.h)
+	mapped, subnet := c.SubnetID, l.topo.TargetSubnetID
+	l.tenant, l.target, l.mapped = topology.VPCRouter(c.VpcID), topology.SubnetSwitch(subnet), topology.SubnetSwitchRouterPort(mapped)
+	subnetIDs := func(subnet string) map[string]string {
+		return map[string]string{"spinifex:subnet_id": subnet, "spinifex:vpc_id": c.VpcID, "owner": l.control}
+	}
+	tenantPorts := []string{"ten_port"}
+	ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "ten_port", Name: topology.SubnetRouterPort(mapped),
+		MAC: "0a:00:00:00:51:01", Networks: []string{"10.81.1.1/24"}, ExternalIDs: subnetIDs(mapped)})...)
+	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "mapped_port", Name: l.mapped, Type: "router", Addresses: []string{"router"},
+		Options: map[string]string{"router-port": topology.SubnetRouterPort(mapped), "arp_proxy": "10.81.1.77"}, ExternalIDs: subnetIDs(mapped)})...)
+	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "tgt_port", Name: "nlbfx-port-" + mapped,
+		Addresses: []string{"0a:00:00:00:51:15 10.81.1.21"}, ExternalIDs: map[string]string{"owner": l.control}})...)
+	ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "mapped_sw", Name: topology.SubnetSwitch(mapped), Ports: []string{"mapped_port", "tgt_port"},
+		ExternalIDs: subnetIDs(mapped)})...)
+	if subnet != mapped {
+		p := l.h.plan()
+		tenantPorts = append(tenantPorts, "backend_port")
+		ops = append(ops, l.create(&nbdb.LogicalRouterPort{UUID: "backend_port", Name: topology.SubnetRouterPort(subnet),
+			MAC: "0a:00:00:00:52:01", Networks: []string{p.gateway.String()}, ExternalIDs: subnetIDs(subnet)})...)
+		ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "backend_lsp", Name: topology.SubnetSwitchRouterPort(subnet), Type: "router",
+			Addresses: []string{"router"}, Options: map[string]string{"router-port": topology.SubnetRouterPort(subnet)}, ExternalIDs: subnetIDs(subnet)})...)
+		ops = append(ops, l.create(&ovn.NLBSwitch{UUID: "backend_sw", Name: l.target, Ports: []string{"backend_lsp"}, ExternalIDs: subnetIDs(subnet)})...)
+	}
+	ops = append(ops, l.create(&nbdb.LogicalRouterStaticRoute{UUID: "ten_route", IPPrefix: "192.0.2.0/24", Nexthop: "10.81.1.254",
+		ExternalIDs: map[string]string{"owner": l.control}})...)
+	return append(ops, l.create(&ovn.NLBRouter{UUID: "ten", Name: l.tenant, Ports: tenantPorts, StaticRoutes: []string{"ten_route"},
+		ExternalIDs: map[string]string{"spinifex:vpc_id": c.VpcID, "owner": l.control}})...)
 }
 
 func (l *nlbLab) connect() *ovn.NLBWriter {
@@ -201,11 +308,14 @@ func (l *nlbLab) receiver() *gatedReceiver {
 	return &gatedReceiver{NLBWriter: l.connect(), reached: make(chan struct{}), resume: make(chan struct{}), done: l.done}
 }
 
-// labState is the service router, its scoped load balancers and the control
-// rows, as the server holds them.
+// labState is the service router, its scoped load balancers and topology,
+// the shared parents and the control rows, as the server holds them.
 type labState struct {
 	Routers []ovn.NLBRouter
 	LBs     []ovn.NLBLoadBalancer
+	Graph   ovn.NLBGraph
+	Tenant  []ovn.NLBRouter
+	Target  []ovn.NLBSwitch
 	Control []ovn.NLBRouter
 	CtrlLBs []ovn.NLBLoadBalancer
 }
@@ -218,18 +328,80 @@ func (l *nlbLab) state(r *ovn.NLBWriter) labState {
 	require.NoError(l.h.t, err)
 	s.LBs, err = r.ReadLoadBalancers(ctx, "spinifex:nlb_scope", l.scope)
 	require.NoError(l.h.t, err)
+	s.Graph, err = r.ReadGraph(ctx, "spinifex:nlb_scope", l.scope)
+	require.NoError(l.h.t, err)
+	s.Tenant, err = r.ReadRouters(ctx, l.tenant)
+	require.NoError(l.h.t, err)
+	s.Target, err = r.ReadSwitches(ctx, l.target)
+	require.NoError(l.h.t, err)
 	s.Control, err = r.ReadRouters(ctx, l.control)
 	require.NoError(l.h.t, err)
 	s.CtrlLBs, err = r.ReadLoadBalancers(ctx, "owner", l.control)
 	require.NoError(l.h.t, err)
+	return s.canonical()
+}
+
+// canonical orders every row list of s by UUID. A Northbound server returns
+// table rows in no fixed order, and a clustered one returns them in another
+// order on each read; each row's columns are kept as read.
+func (s labState) canonical() labState {
+	router := func(r ovn.NLBRouter) string { return r.UUID }
+	lb := func(r ovn.NLBLoadBalancer) string { return r.UUID }
+	sw := func(r ovn.NLBSwitch) string { return r.UUID }
+	s.Routers, s.Tenant, s.Control = byUUID(s.Routers, router), byUUID(s.Tenant, router), byUUID(s.Control, router)
+	s.LBs, s.CtrlLBs = byUUID(s.LBs, lb), byUUID(s.CtrlLBs, lb)
+	s.Target = byUUID(s.Target, sw)
+	g := &s.Graph
+	g.Switches = byUUID(g.Switches, sw)
+	g.SwitchPorts = byUUID(g.SwitchPorts, func(r nbdb.LogicalSwitchPort) string { return r.UUID })
+	g.RouterPorts = byUUID(g.RouterPorts, func(r nbdb.LogicalRouterPort) string { return r.UUID })
+	g.Gateways = byUUID(g.Gateways, func(r nbdb.GatewayChassis) string { return r.UUID })
+	g.StaticRoutes = byUUID(g.StaticRoutes, func(r nbdb.LogicalRouterStaticRoute) string { return r.UUID })
+	g.ACLs = byUUID(g.ACLs, func(r ovn.NLBACL) string { return r.UUID })
+	g.QoS = byUUID(g.QoS, func(r ovn.NLBQoS) string { return r.UUID })
+	g.Policies = byUUID(g.Policies, func(r nbdb.LogicalRouterPolicy) string { return r.UUID })
 	return s
+}
+
+func byUUID[T any](rows []T, uuid func(T) string) []T {
+	out := slices.Clone(rows)
+	slices.SortFunc(out, func(a, b T) int { return strings.Compare(uuid(a), uuid(b)) })
+	return out
+}
+
+// The same router ports read in another order compare equal, and a changed
+// column, a lost row or another row UUID still compares unequal.
+func TestNLBLabState_RowOrderIsCanonical(t *testing.T) {
+	ten := nbdb.LogicalRouterPort{UUID: "15c98bbd", Name: "scope-ten", MAC: "02:b4:9e:a4:4f:ea",
+		Networks: []string{"169.254.250.1/30"}, GatewayChassis: []string{"5e5487e1"}}
+	tgt := nbdb.LogicalRouterPort{UUID: "af379135", Name: "scope-tgt", MAC: "02:48:4b:19:4f:51", Networks: []string{"10.81.2.250/24"}}
+	read := func(ports ...nbdb.LogicalRouterPort) labState {
+		return labState{Routers: []ovn.NLBRouter{{UUID: "82da9aee", Ports: []string{tgt.UUID, ten.UUID}}},
+			Graph: ovn.NLBGraph{RouterPorts: ports}}.canonical()
+	}
+	require.NotEqual(t, []nbdb.LogicalRouterPort{tgt, ten}, []nbdb.LogicalRouterPort{ten, tgt}, "the two reads differ only in row order")
+	first := read(tgt, ten)
+	assert.Equal(t, first, read(ten, tgt), "the same rows in another order compare equal")
+
+	moved := tgt
+	moved.Networks = []string{"10.81.2.251/24"}
+	assert.NotEqual(t, first, read(ten, moved), "a changed column still differs")
+	assert.NotEqual(t, first, read(ten), "a lost row still differs")
+	other := tgt
+	other.UUID = "0f000000"
+	assert.NotEqual(t, first, read(ten, other), "another row UUID still differs")
 }
 
 // requireWritten asserts the exact effect of c under grant and returns it.
 func (l *nlbLab) requireWritten(r *ovn.NLBWriter, c *reconcile.NLBCandidate, grant reconcile.NLBGrant, backends string) labState {
+	l.h.t.Helper()
+	return l.requireEffect(l.state(r), c, grant, backends)
+}
+
+// requireEffect asserts that s is the exact effect of c under grant.
+func (l *nlbLab) requireEffect(s labState, c *reconcile.NLBCandidate, grant reconcile.NLBGrant, backends string) labState {
 	t := l.h.t
 	t.Helper()
-	s := l.state(r)
 	require.Len(t, s.Routers, 1)
 	require.Len(t, s.LBs, 1)
 	assert.Equal(t, []string{s.LBs[0].UUID}, s.Routers[0].LoadBalancer)
@@ -243,10 +415,81 @@ func (l *nlbLab) requireWritten(r *ovn.NLBWriter, c *reconcile.NLBCandidate, gra
 		assert.Equal(t, map[string]string{c.VIP + ":80": backends}, s.LBs[0].Vips)
 	}
 	assert.Equal(t, c.Digest, s.LBs[0].ExternalIDs["spinifex:nlb_digest"])
+	l.requireTopology(s, c)
 	require.Len(t, s.Control, 1)
 	require.Len(t, s.CtrlLBs, 1)
 	assert.Equal(t, []string{s.CtrlLBs[0].UUID}, s.Control[0].LoadBalancer)
 	return s
+}
+
+// requireTopology asserts the closed topology of c: every owned row tagged,
+// both transit ports on the one gateway chassis, the service router's ports
+// and return route, one element in each parent, and no VIP route or arp_proxy.
+func (l *nlbLab) requireTopology(s labState, c *reconcile.NLBCandidate) {
+	t := l.h.t
+	t.Helper()
+	g, in := s.Graph, l.topo
+	tags := map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_allocation": c.AllocationToken}
+	require.Len(t, g.Switches, 1)
+	require.Len(t, g.SwitchPorts, 3)
+	require.Len(t, g.RouterPorts, 3)
+	require.Len(t, g.Gateways, 2)
+	require.Len(t, g.StaticRoutes, 1)
+	lsp, lrp, gc := map[string]nbdb.LogicalSwitchPort{}, map[string]nbdb.LogicalRouterPort{}, map[string]nbdb.GatewayChassis{}
+	for _, p := range g.SwitchPorts {
+		assert.Equal(t, tags, p.ExternalIDs)
+		lsp[p.Name] = p
+	}
+	for _, p := range g.RouterPorts {
+		assert.Equal(t, tags, p.ExternalIDs)
+		lrp[p.Name] = p
+	}
+	for _, x := range g.Gateways {
+		assert.Equal(t, tags, x.ExternalIDs)
+		assert.Equal(t, in.GatewayChassis, x.ChassisName)
+		assert.Equal(t, topology.NLBGatewayPriority, x.Priority)
+		gc[x.UUID] = x
+	}
+	ten, svc, tgt := topology.NLBTenantTransitPort(l.scope), topology.NLBServiceTransitPort(l.scope), topology.NLBServiceTargetPort(l.scope)
+	assert.Equal(t, topology.NLBTransitSwitch(l.scope), g.Switches[0].Name)
+	assert.Equal(t, tags, g.Switches[0].ExternalIDs)
+	assert.ElementsMatch(t, []string{lsp[topology.NLBSwitchPort(ten)].UUID, lsp[topology.NLBSwitchPort(svc)].UUID}, g.Switches[0].Ports)
+	for name, net := range map[string]netip.Prefix{ten: in.TransitTenant, svc: in.TransitService, tgt: in.TargetLeg} {
+		require.Contains(t, lrp, name)
+		assert.Equal(t, []string{net.String()}, lrp[name].Networks)
+		assert.Nil(t, lrp[name].Peer)
+		assert.Equal(t, map[string]string{"router-port": name}, lsp[topology.NLBSwitchPort(name)].Options, "no arp_proxy")
+		assert.Equal(t, "router", lsp[topology.NLBSwitchPort(name)].Type)
+	}
+	for _, name := range []string{ten, svc} {
+		require.Len(t, lrp[name].GatewayChassis, 1, "%s redirects through one gateway chassis", name)
+		assert.Equal(t, name+"-"+in.GatewayChassis, gc[lrp[name].GatewayChassis[0]].Name)
+	}
+	assert.Empty(t, lrp[tgt].GatewayChassis)
+
+	require.Len(t, s.Routers, 1)
+	assert.ElementsMatch(t, []string{lrp[svc].UUID, lrp[tgt].UUID}, s.Routers[0].Ports)
+	assert.Equal(t, []string{g.StaticRoutes[0].UUID}, s.Routers[0].StaticRoutes)
+	route := g.StaticRoutes[0]
+	assert.Equal(t, in.ReturnPrefixes[0].String(), route.IPPrefix)
+	assert.Equal(t, in.TransitTenant.Addr().String(), route.Nexthop)
+	assert.Equal(t, tags, route.ExternalIDs)
+
+	require.Len(t, s.Tenant, 1)
+	assert.Contains(t, s.Tenant[0].Ports, lrp[ten].UUID)
+	// A packet fixture also attaches its default route to the internet gateway.
+	seeded := slices.DeleteFunc(slices.Clone(s.Tenant[0].StaticRoutes), func(id string) bool {
+		rows := l.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: id})
+		return len(rows) == 1 && rows[0]["ip_prefix"] == "0.0.0.0/0"
+	})
+	require.Len(t, seeded, 1, "the tenant router keeps only its seeded routes, so no VIP route")
+	for _, prefix := range []string{c.VIP, c.VIP + "/32"} {
+		for _, r := range l.rawRows("Logical_Router_Static_Route", "ip_prefix", prefix) {
+			assert.NotContains(t, s.Tenant[0].StaticRoutes, r["_uuid"].(ovsdb.UUID).GoUUID, "no exact VIP route on the tenant router")
+		}
+	}
+	require.Len(t, s.Target, 1)
+	assert.Contains(t, s.Target[0].Ports, lsp[topology.NLBSwitchPort(tgt)].UUID)
 }
 
 func uintString(v uint64) string { return strconv.FormatUint(v, 10) }
@@ -262,7 +505,19 @@ func (l *nlbLab) driftLB(uuid string) {
 // writerLoop is one drift loop of the concrete reconciler with only the
 // guarded writer selected, under a vpcd-a lease on its own sync handle.
 func (h *ovnCreateHarness) writerLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver) (*resultWriter, stageLoop) {
-	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: fixtureBackends}, results: make(chan writeResult, 8)}
+	return h.policyLoop(src, rx, nil)
+}
+
+// policyLoop is writerLoop with the guarded writer's policy input set.
+func (h *ovnCreateHarness) policyLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver, policy *reconcile.NLBPolicyInput) (*resultWriter, stageLoop) {
+	return h.observedLoop(src, rx, policy, nil)
+}
+
+// observedLoop is policyLoop with the fixture's observation of the installed policy.
+func (h *ovnCreateHarness) observedLoop(src reconcile.NLBSource, rx reconcile.NLBReceiver, policy *reconcile.NLBPolicyInput,
+	observed *reconcile.NLBPolicyObservation) (*resultWriter, stageLoop) {
+	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: h.plan().backends, Topology: fixtureTopology(h),
+		Policy: policy, Observed: observed}, results: make(chan writeResult, 8)}
 	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(h.js), reconcile.KeyVPCDReconcile, "vpcd-a")
 	h.warmSync()
 	trigger, stop := h.drift(networkReconciler(h.t, &reconcile.NLBStage{Source: src, Writer: w}), lease)
@@ -318,6 +573,7 @@ func TestOVNFixtureDriftWrite_TakeoverAfterTheFinalCheckIsRefused(t *testing.T) 
 	require.Len(t, empty.Routers, 1)
 	require.Empty(t, empty.Routers[0].LoadBalancer, "the attachment starts empty")
 	require.Empty(t, empty.LBs)
+	require.True(t, empty.Graph.Empty(), "the topology starts absent")
 
 	rxA := lab.receiver()
 	rxA.holdApply = true

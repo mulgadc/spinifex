@@ -17,6 +17,7 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit/recordingstore"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
+	ec2snapshot "github.com/mulgadc/spinifex/spinifex/domains/ec2/snapshot"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awstags "github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
@@ -32,6 +33,7 @@ const testAccountID = "000000000001"
 func setupTestImageService(t *testing.T) (*ImageServiceImpl, *objectstore.MemoryObjectStore) {
 	store := objectstore.NewMemoryObjectStore()
 	svc := NewImageServiceImplWithStore(store, testBucket)
+	svc.SetSnapshotCreator(ec2snapshot.NewSnapshotServiceImplWithStore(&config.Config{Predastore: config.PredastoreConfig{Bucket: testBucket}}, store, nil))
 	return svc, store
 }
 

@@ -287,7 +287,7 @@ func TestClassifyRestoredInstances_UnknownTypeMarkedUnschedulable(t *testing.T) 
 
 func TestClassifyRestoredInstances_StoppingFinalizesToStopped(t *testing.T) {
 	m, store, _ := classifyTestManager(t)
-	v := &VM{ID: "i-stopping", Status: StateStopping, InstanceType: "t3.micro"}
+	v := &VM{ID: "i-stopping", Status: StateStopping, InstanceType: "t3.micro", DesiredState: DesiredStopped}
 	m.Replace(map[string]*VM{v.ID: v})
 
 	toLaunch := m.classifyRestoredInstances()
@@ -295,6 +295,44 @@ func TestClassifyRestoredInstances_StoppingFinalizesToStopped(t *testing.T) {
 	assert.Empty(t, toLaunch)
 	assert.Equal(t, StateStopped, v.Status, "Stopping → Stopped finalisation when QEMU is gone")
 	assert.NotNil(t, store.stopped[v.ID])
+}
+
+// A drain stop cut short by the daemon restart leaves the instance Stopping with
+// no stop asked for. It must relaunch, never land in the customer-stopped bucket.
+func TestClassifyRestoredInstances_DrainStoppingRelaunches(t *testing.T) {
+	m, store, rc := classifyTestManager(t)
+	v := &VM{ID: "i-drain-stopping", Status: StateStopping, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+	m.Replace(map[string]*VM{v.ID: v})
+
+	toLaunch := m.classifyRestoredInstances()
+
+	require.Len(t, toLaunch, 1)
+	assert.Same(t, v, toLaunch[0])
+	assert.Equal(t, StatePending, v.Status)
+	assert.Nil(t, store.stopped[v.ID], "a drain stop must not be filed as a customer stop")
+	assert.Equal(t, 1, rc.allocateCount("t3.micro"), "a relaunch is admitted like a launch")
+	bound, _ := rc.exportCalls()
+	assert.Equal(t, []string{v.ID}, bound)
+}
+
+// A guest whose drain stop was still running at the restart may be powering off,
+// so it is not adopted: its QEMU is ended and the instance relaunched.
+func TestClassifyRestoredInstances_DrainStoppingWithLiveQEMURelaunches(t *testing.T) {
+	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
+	m, store, rc := classifyTestManager(t)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	v := &VM{ID: "i-drain-stopping-live", Status: StateStopping, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+	pid := spawnLiveChild(t)
+	require.NoError(t, hostprocess.WritePidFile(v.ID, pid))
+	m.Replace(map[string]*VM{v.ID: v})
+
+	toLaunch := m.classifyRestoredInstances()
+
+	require.Len(t, toLaunch, 1)
+	assert.Equal(t, StatePending, v.Status)
+	assert.True(t, hostprocess.ProcessExited(pid), "the half-stopped QEMU must be ended before the relaunch")
+	assert.Nil(t, store.stopped[v.ID])
+	assert.Zero(t, rc.adoptedCount("t3.micro"), "a relaunch is never adopted")
 }
 
 func TestClassifyRestoredInstances_ShuttingDownFinalizesToTerminated(t *testing.T) {
@@ -358,7 +396,7 @@ func TestClassifyRestoredInstances_StoppingWithLiveQEMUStops(t *testing.T) {
 	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
 	m, store, _ := classifyTestManager(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	v := &VM{ID: "i-stopping-live", Status: StateStopping, InstanceType: "t3.micro"}
+	v := &VM{ID: "i-stopping-live", Status: StateStopping, InstanceType: "t3.micro", DesiredState: DesiredStopped}
 	require.NoError(t, hostprocess.WritePidFile(v.ID, spawnLiveChild(t)))
 	m.Replace(map[string]*VM{v.ID: v})
 

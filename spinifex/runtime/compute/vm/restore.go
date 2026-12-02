@@ -141,6 +141,16 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 			instance.Status = StatePending
 		}
 
+		// A Stopping nobody asked for is a drain stop the restart cut short. Finish
+		// it so the guest is not adopted mid-shutdown, then relaunch it.
+		if instance.Status == StateStopping && instance.DesiredState != DesiredStopped {
+			if isInstanceProcessRunning(instance) && !killOrphanedQEMU(instance) {
+				continue
+			}
+			slog.Info("Instance was drain-stopping (not operator-stopped), relaunching", "instance", instance.ID)
+			instance.Status = StatePending
+		}
+
 		// A recovery-failed instance is retried while its restart window still
 		// allows one: the usual cause is a dependency that was not ready at
 		// boot, which is over by the next attempt. Once the budget is spent it

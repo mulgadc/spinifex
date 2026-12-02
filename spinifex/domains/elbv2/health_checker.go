@@ -64,8 +64,10 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 	// Collect changed TGs under the lock; persist outside to avoid holding it across KV I/O.
 	hc.mu.Lock()
 	var changedTGs []*TargetGroupRecord
+	var staleTGs []string
 	for _, tg := range tgs {
 		changed := false
+		stale := false
 		for i := range tg.Targets {
 			target := &tg.Targets[i]
 
@@ -73,19 +75,17 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 				continue
 			}
 
-			// HAProxy server name matches the sanitized target ID
-			srvName := sanitizeName("srv", target.Id)
-			healthy, exists := serverUp[srvName]
+			healthy, exists := serverUp[targetServerName(tg, *target)]
 			if !exists {
+				// An agent still on a config rendered before names carried the
+				// port reports the bare instance name; re-render so it converges.
+				if _, legacy := serverUp[sanitizeName("srv", target.Id)]; legacy {
+					stale = true
+				}
 				continue
 			}
 
-			port := target.Port
-			if port == 0 {
-				port = tg.Port
-			}
-
-			key := fmt.Sprintf("%s:%s:%d", tg.TargetGroupID, target.Id, port)
+			key := fmt.Sprintf("%s:%s:%d", tg.TargetGroupID, target.Id, resolvedTargetPort(tg, *target))
 			ctr, ok := hc.counters[key]
 			if !ok {
 				ctr = &targetCounter{}
@@ -115,9 +115,15 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 
 		if changed {
 			changedTGs = append(changedTGs, tg)
+		} else if stale {
+			staleTGs = append(staleTGs, tg.TargetGroupID)
 		}
 	}
 	hc.mu.Unlock()
+
+	if len(staleTGs) > 0 && hc.onChanged != nil {
+		hc.onChanged(ctx, staleTGs)
+	}
 
 	// Apply the new states field-by-field under CAS. A whole-record Put here
 	// would discard any target registered since this scan read the group, which
@@ -153,6 +159,20 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 	if len(persisted) > 0 && hc.onChanged != nil {
 		hc.onChanged(ctx, persisted)
 	}
+}
+
+// targetServerName is the agent-side server name of one target. It carries the
+// port, so one instance registered on two ports has two independent health states.
+func targetServerName(tg *TargetGroupRecord, t Target) string {
+	return fmt.Sprintf("%s_%d", sanitizeName("srv", t.Id), resolvedTargetPort(tg, t))
+}
+
+// resolvedTargetPort returns the target's port, or the group port when unset.
+func resolvedTargetPort(tg *TargetGroupRecord, t Target) int64 {
+	if t.Port == 0 {
+		return tg.Port
+	}
+	return t.Port
 }
 
 // evaluateHealth applies threshold logic to determine a target's new state.

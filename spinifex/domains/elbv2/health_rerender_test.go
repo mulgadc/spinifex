@@ -61,8 +61,8 @@ func rerenderReport(lbID, badStatus string) lbagent.HealthReport {
 	return lbagent.HealthReport{
 		LBID: lbID,
 		Servers: []lbagent.ServerStatus{
-			{Server: sanitizeName("srv", "i-ok"), Status: "UP"},
-			{Server: sanitizeName("srv", "i-bad"), Status: badStatus},
+			{Server: "srv_i-ok_5432", Status: "UP"},
+			{Server: "srv_i-bad_5432", Status: badStatus},
 		},
 	}
 }

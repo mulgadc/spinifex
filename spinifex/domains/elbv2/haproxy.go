@@ -226,7 +226,7 @@ func buildHAProxyConfig(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgB
 			if target.PrivateIP == "" || target.HealthState == TargetHealthDraining {
 				continue
 			}
-			name := sanitizeName("srv", target.Id)
+			name := targetServerName(tg, target)
 			backend.Servers = append(backend.Servers, HAProxyServer{
 				Name:          name,
 				Addr:          target.PrivateIP,

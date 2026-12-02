@@ -30,9 +30,9 @@ require (
 	github.com/miekg/dns v1.1.73
 	github.com/minio/highwayhash v1.0.4
 	github.com/mulgadc/bluebottle v1.27.0
-	github.com/mulgadc/northstar v1.26.1-0.20261125045204-8f755735f80a
+	github.com/mulgadc/northstar v1.27.0
 	github.com/mulgadc/predastore v1.27.0
-	github.com/mulgadc/viperblock v1.26.1-0.20261130041201-8bfeec4cf1c6
+	github.com/mulgadc/viperblock v1.27.0
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.4.17

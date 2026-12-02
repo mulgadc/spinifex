@@ -179,7 +179,10 @@ func (s *RouteTableServiceImpl) mutateRouteTableCAS(ctx context.Context, account
 func (s *RouteTableServiceImpl) getVPCCidr(ctx context.Context, accountID, vpcID string) (string, error) {
 	entry, err := s.vpcKV.Get(ctx, kvstore.AccountKey(accountID, vpcID))
 	if err != nil {
-		return "", awserrors.IDNotFound(awserrors.ErrorInvalidVpcIDNotFound, "vpc", vpcID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return "", awserrors.IDNotFound(awserrors.ErrorInvalidVpcIDNotFound, "vpc", vpcID)
+		}
+		return "", errors.New(awserrors.ErrorServerInternal)
 	}
 	var vpcRecord ec2vpc.VPCRecord
 	if err := json.Unmarshal(entry.Value(), &vpcRecord); err != nil {
@@ -781,7 +784,10 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 		// Verify IGW exists and is attached to the same VPC
 		igwEntry, err := s.igwKV.Get(ctx, kvstore.AccountKey(accountID, igwID))
 		if err != nil {
-			return nil, gatewayNotFoundError(igwID)
+			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+				return nil, gatewayNotFoundError(igwID)
+			}
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		var igwRecord ec2igw.IGWRecord
 		if err := json.Unmarshal(igwEntry.Value(), &igwRecord); err != nil {
@@ -809,7 +815,10 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 		// Verify NAT GW exists and belongs to the same VPC
 		natgwEntry, err := s.natgwKV.Get(ctx, kvstore.AccountKey(accountID, natgwID))
 		if err != nil {
-			return nil, errors.New(awserrors.ErrorInvalidNatGatewayIDNotFound)
+			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+				return nil, errors.New(awserrors.ErrorInvalidNatGatewayIDNotFound)
+			}
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		var natgwRecord struct {
 			NatGatewayId string `json:"nat_gateway_id"`
@@ -994,7 +1003,10 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		// AWS reports a missing gateway ahead of a missing route.
 		igwEntry, err := s.igwKV.Get(ctx, kvstore.AccountKey(accountID, igwID))
 		if err != nil {
-			return nil, gatewayNotFoundError(igwID)
+			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+				return nil, gatewayNotFoundError(igwID)
+			}
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		if err := json.Unmarshal(igwEntry.Value(), &igwRecord); err != nil {
 			return nil, errors.New(awserrors.ErrorServerInternal)
@@ -1075,7 +1087,10 @@ func (s *RouteTableServiceImpl) AssociateRouteTable(ctx context.Context, input *
 	// Verify subnet exists and belongs to the same VPC
 	subnetEntry, err := s.subnetKV.Get(ctx, kvstore.AccountKey(accountID, subnetID))
 	if err != nil {
-		return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var subnetRecord ec2vpc.SubnetRecord
 	if err := json.Unmarshal(subnetEntry.Value(), &subnetRecord); err != nil {

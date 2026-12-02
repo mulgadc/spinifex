@@ -2,6 +2,9 @@ package elbv2
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -238,6 +241,11 @@ type ovnCreateHarness struct {
 	groups                         []string
 	foreignVPCGroup                string
 	otherSubnet, otherGroup        string
+	// backendSubnet, when set, holds the instances that running records.
+	backendSubnet string
+	// eniRun makes the primary ENI IDs that running records unique to this
+	// harness, so overlapping fixture VPCs on one server share no port name.
+	eniRun string
 }
 
 func newOVNCreateHarness(t *testing.T) *ovnCreateHarness {
@@ -251,6 +259,7 @@ func newOVNCreateHarness(t *testing.T) *ovnCreateHarness {
 		t: t, nc: nc, js: js, vpcs: vpcs,
 		clock:    &testClock{t: time.Date(2026, 11, 26, 6, 0, 0, 0, time.UTC)},
 		launcher: &mockSystemInstanceLauncher{},
+		eniRun:   randomHex(t, 9),
 	}
 
 	h.vpcID, h.subnetID = h.network(testAccountID, "10.81")
@@ -291,6 +300,41 @@ func (h *ovnCreateHarness) group(accountID, vpcID, name string) string {
 	}, accountID)
 	require.NoError(h.t, err)
 	return aws.StringValue(out.GroupId)
+}
+
+// randomHex is n random lowercase hex digits.
+func randomHex(t *testing.T, n int) string {
+	t.Helper()
+	b := make([]byte, (n+1)/2)
+	_, err := rand.Read(b)
+	require.NoError(t, err)
+	return hex.EncodeToString(b)[:n]
+}
+
+// allowFrom authorizes TCP ingress to group at port from the members of source.
+func (h *ovnCreateHarness) allowFrom(accountID, group, source string, port int64) {
+	_, err := h.vpcs.AuthorizeSecurityGroupIngress(h.t.Context(), &ec2.AuthorizeSecurityGroupIngressInput{
+		GroupId: aws.String(group), IpPermissions: []*ec2.IpPermission{{IpProtocol: aws.String("tcp"),
+			FromPort: aws.Int64(port), ToPort: aws.Int64(port), UserIdGroupPairs: []*ec2.UserIdGroupPair{{GroupId: aws.String(source)}}}},
+	}, accountID)
+	require.NoError(h.t, err)
+}
+
+// securityGroup reads the one record of group in accountID's key space, or
+// nil when that key holds none.
+func (h *ovnCreateHarness) securityGroup(ctx context.Context, accountID, group string) (*ec2vpc.SecurityGroupRecord, error) {
+	entry, err := h.bucket(ec2vpc.KVBucketSecurityGroups).Get(ctx, kvstore.AccountKey(accountID, group))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var rec ec2vpc.SecurityGroupRecord
+	if err := json.Unmarshal(entry.Value(), &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }
 
 func (h *ovnCreateHarness) bucket(name string) jetstream.KeyValue {

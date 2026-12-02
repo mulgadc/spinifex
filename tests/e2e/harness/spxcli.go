@@ -84,6 +84,14 @@ func SpxRun(t *testing.T, wantErr bool, args ...string) string {
 	return out
 }
 
+// SpxCmd returns an unstarted `spx <args...>` command with the sanitized
+// environment, for a caller that connects stdin and stdout itself.
+func SpxCmd(args ...string) *exec.Cmd {
+	cmd := exec.Command(SpxBin(), args...)
+	cmd.Env = spxChildEnv()
+	return cmd
+}
+
 // SpxGetNodes runs `spx get nodes`.
 func SpxGetNodes(t *testing.T) string {
 	t.Helper()

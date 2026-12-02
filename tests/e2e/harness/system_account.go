@@ -31,20 +31,29 @@ type systemCredentials struct {
 // assertions still reports green.
 func SystemAWSClient(t *testing.T, env *Env) *AWSClient {
 	t.Helper()
+	accessKey, secretKey := SystemCredentials(t, env)
+	return NewAWSClientWithCreds(t, env, accessKey, secretKey)
+}
+
+// SystemCredentials returns the system account's access key and secret key.
+// The node's Predastore config holds the same keys, so a client built with
+// them sees the buckets that spx admin s3 sees on this node.
+func SystemCredentials(t *testing.T, env *Env) (string, string) {
+	t.Helper()
 	if env.ConfigDir == "" {
-		t.Fatalf("SystemAWSClient: no config dir located; set SPINIFEX_CONFIG_DIR")
+		t.Fatalf("SystemCredentials: no config dir located; set SPINIFEX_CONFIG_DIR")
 	}
 	path := filepath.Join(env.ConfigDir, systemCredentialsFile)
 	out, err := exec.Command("sudo", "-n", "cat", path).Output()
 	if err != nil {
-		t.Fatalf("SystemAWSClient: sudo -n cat %s: %v", path, err)
+		t.Fatalf("SystemCredentials: sudo -n cat %s: %v", path, err)
 	}
 	var creds systemCredentials
 	if err := json.Unmarshal(out, &creds); err != nil {
-		t.Fatalf("SystemAWSClient: parse %s: %v", path, err)
+		t.Fatalf("SystemCredentials: parse %s: %v", path, err)
 	}
 	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
-		t.Fatalf("SystemAWSClient: %s carries no credentials", path)
+		t.Fatalf("SystemCredentials: %s carries no credentials", path)
 	}
-	return NewAWSClientWithCreds(t, env, creds.AccessKeyID, creds.SecretAccessKey)
+	return creds.AccessKeyID, creds.SecretAccessKey
 }

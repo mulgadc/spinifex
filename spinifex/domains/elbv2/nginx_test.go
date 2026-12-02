@@ -174,8 +174,8 @@ func TestBuildNLBHealthTargets_Resolution(t *testing.T) {
 	require.Len(t, got, 2) // draining + no-IP excluded
 
 	// Sorted by server name for deterministic delivery.
-	assert.Equal(t, sanitizeName("srv", "i-1"), got[0].ServerName)
-	assert.Equal(t, sanitizeName("srv", "i-2"), got[1].ServerName)
+	assert.Equal(t, "srv_i-1_5432", got[0].ServerName)
+	assert.Equal(t, "srv_i-2_5432", got[1].ServerName)
 	assert.Equal(t, "10.0.1.10:5432", got[0].Address) // traffic-port -> target port
 	assert.Equal(t, ProtocolTCP, got[0].Protocol)
 }

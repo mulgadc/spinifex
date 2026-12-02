@@ -145,7 +145,8 @@ func TestStorageStatusSurfacesGatewayError(t *testing.T) {
 }
 
 // A failed call is a runtime failure, not a usage mistake: cobra must print
-// neither usage nor the error, which Execute already reports once.
+// neither usage nor the error, which Execute already reports once. Stderr
+// holds only the deprecation note.
 func TestStorageStatusCommandFailureIsNotAUsageError(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
@@ -154,11 +155,12 @@ func TestStorageStatusCommandFailureIsNotAUsageError(t *testing.T) {
 	srv := newAdminTestServer(t, http.StatusForbidden,
 		`<?xml version="1.0" encoding="UTF-8"?><Response><Errors><Error><Code>AccessDenied</Code><Message>no</Message></Error></Errors><RequestID>req-9</RequestID></Response>`, &got)
 
-	var stderr bytes.Buffer
-	err := cli.ExecuteRoot([]string{"admin", "storage", "status",
-		"--endpoint", srv.URL, "--region", "us-west-1", "--ca-bundle", writeServerCA(t, srv)}, &stderr)
+	var stdout, stderr bytes.Buffer
+	err := cli.ExecuteRootIO([]string{"admin", "storage", "status",
+		"--endpoint", srv.URL, "--region", "us-west-1", "--ca-bundle", writeServerCA(t, srv)}, &stdout, &stderr)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "AccessDenied")
 	assert.Equal(t, http.MethodPost, got.Method)
-	assert.Empty(t, stderr.String())
+	assert.Empty(t, stdout.String())
+	assert.Equal(t, storageDeprecationNote, stderr.String())
 }

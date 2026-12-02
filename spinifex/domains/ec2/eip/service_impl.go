@@ -230,8 +230,12 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 	key := kvstore.AccountKey(accountID, allocID)
 
 	entry, err := s.eipKV.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", allocID)
+	}
 	if err != nil {
-		return nil, errors.New(awserrors.ErrorInvalidAllocationIDNotFound)
+		slog.ErrorContext(ctx, "AssociateAddress: read EIP record failed", "allocationId", allocID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	var record EIPRecord

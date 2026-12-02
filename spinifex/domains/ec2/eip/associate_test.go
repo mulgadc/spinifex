@@ -18,6 +18,7 @@ import (
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -451,4 +452,50 @@ func TestEIP_AddressMembersMatchAWS(t *testing.T) {
 	require.NoError(t, err)
 	addr = describeEIP(t, svc, *alloc.AllocationId)
 	assert.Equal(t, unassociated, presentMembers(addr))
+}
+
+// getFailKV fails every Get with err, as a KV read that times out would.
+type getFailKV struct {
+	jetstream.KeyValue
+
+	err error
+}
+
+func (k getFailKV) Get(context.Context, string) (jetstream.KeyValueEntry, error) {
+	return nil, k.err
+}
+
+// Only an absent record is InvalidAllocationID.NotFound. A failed read of a
+// record that may exist is a server fault, so a caller can retry it instead
+// of treating its own allocation as gone.
+func TestEIP_AssociateReadErrors(t *testing.T) {
+	t.Parallel()
+	svc, _, vpcSvc := setupTestEIP(t)
+	eni := createAssocENI(t, vpcSvc)
+	allocID, _ := allocateEIP(t, svc)
+	realKV := svc.eipKV
+
+	cases := []struct {
+		name     string
+		allocID  string
+		kvErr    error
+		wantCode string
+	}{
+		{name: "absent", allocID: "eipalloc-0000000000000000a", wantCode: awserrors.ErrorInvalidAllocationIDNotFound},
+		{name: "malformed id", allocID: "eipalloc-*", wantCode: awserrors.ErrorInvalidAllocationIDNotFound},
+		{name: "read timeout", allocID: allocID, kvErr: context.DeadlineExceeded, wantCode: awserrors.ErrorServerInternal},
+	}
+	for _, tc := range cases {
+		svc.eipKV = realKV
+		if tc.kvErr != nil {
+			svc.eipKV = getFailKV{KeyValue: realKV, err: tc.kvErr}
+		}
+		_, err := svc.AssociateAddress(t.Context(), &ec2.AssociateAddressInput{
+			AllocationId:       aws.String(tc.allocID),
+			NetworkInterfaceId: eni.NetworkInterfaceId,
+		}, testAccountID)
+		code, ok := awserrors.ResolveErrorCode(err)
+		require.True(t, ok, "%s: %v", tc.name, err)
+		assert.Equal(t, tc.wantCode, code, tc.name)
+	}
 }

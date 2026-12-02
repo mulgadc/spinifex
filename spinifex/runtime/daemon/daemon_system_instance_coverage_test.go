@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -347,9 +350,19 @@ func TestLaunchSystemInstance_AutoCreateENI(t *testing.T) {
 	})
 }
 
+// shortenSystemEIPAssociateRetry keeps the launch's associate retry from
+// sleeping in tests.
+func shortenSystemEIPAssociateRetry(t *testing.T) {
+	t.Helper()
+	prev := systemEIPAssociateDelay
+	systemEIPAssociateDelay = 0
+	t.Cleanup(func() { systemEIPAssociateDelay = prev })
+}
+
 func TestLaunchSystemInstance_EIPService(t *testing.T) {
 	f := newSysInstFixture(t)
 	d := f.d
+	shortenSystemEIPAssociateRetry(t)
 
 	internetFacing := func(t *testing.T) *elbv2domain.SystemInstanceInput {
 		in := f.input(f.newENI(t))
@@ -367,6 +380,45 @@ func TestLaunchSystemInstance_EIPService(t *testing.T) {
 		_, err := d.LaunchSystemInstance(internetFacing(t))
 		require.ErrorIs(t, err, errInjected)
 		assert.Contains(t, err.Error(), "allocate public IP for internet-facing ALB")
+	})
+
+	t.Run("associate that first misses the new allocation succeeds", func(t *testing.T) {
+		sysInstLaunchRuns(d)
+		eip := missFirstAssociateEIP()
+		d.eipService = eip
+		in := internetFacing(t)
+		out, err := d.LaunchSystemInstance(in)
+		require.NoError(t, err)
+		assert.Equal(t, "203.0.113.1", out.PublicIP)
+		assert.Equal(t, "203.0.113.1", f.eniRecord(t, testAccountID, in.ENIID).PublicIpAddress)
+		assert.Empty(t, eip.released)
+	})
+
+	t.Run("allocation never visible fails after bounded retries and releases it", func(t *testing.T) {
+		var calls atomic.Int32
+		eip := &fakeEIPService{allocateOut: allocated, associateFn: func(*ec2.AssociateAddressInput, string) (*ec2.AssociateAddressOutput, error) {
+			calls.Add(1)
+			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", "eipalloc-1")
+		}}
+		d.eipService = eip
+		_, err := d.LaunchSystemInstance(internetFacing(t))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "associate public IP")
+		assert.Equal(t, int32(systemEIPAssociateAttempts), calls.Load())
+		assert.Equal(t, []string{"eipalloc-1"}, eip.released)
+	})
+
+	t.Run("associate on another ENI's missing record fails without retry", func(t *testing.T) {
+		var calls atomic.Int32
+		eip := &fakeEIPService{allocateOut: allocated, associateFn: func(*ec2.AssociateAddressInput, string) (*ec2.AssociateAddressOutput, error) {
+			calls.Add(1)
+			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidNetworkInterfaceIDNotFound, "network interface", "eni-x")
+		}}
+		d.eipService = eip
+		_, err := d.LaunchSystemInstance(internetFacing(t))
+		require.Error(t, err)
+		assert.Equal(t, int32(1), calls.Load(), "a terminal error other than the allocation's NotFound is not retried")
+		assert.Equal(t, []string{"eipalloc-1"}, eip.released)
 	})
 
 	for _, releaseErr := range []error{nil, errors.New("release failed")} {
@@ -413,6 +465,71 @@ func TestLaunchSystemInstance_EIPService(t *testing.T) {
 		assert.Equal(t, []string{"eipassoc-2"}, eip.disassociated)
 		assert.Equal(t, []string{"eipalloc-1"}, eip.released)
 	})
+}
+
+// missFirstAssociateEIP is an EIP service whose first associate of each new
+// allocation answers InvalidAllocationID.NotFound, as a KV read served by a
+// replica that has not yet applied the allocation's write does.
+func missFirstAssociateEIP() *fakeEIPService {
+	var mu sync.Mutex
+	seq := 0
+	seen := map[string]bool{}
+	return &fakeEIPService{
+		allocateFn: func(string) (*ec2.AllocateAddressOutput, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			seq++
+			return &ec2.AllocateAddressOutput{
+				AllocationId:   aws.String(fmt.Sprintf("eipalloc-%d", seq)),
+				PublicIp:       aws.String(fmt.Sprintf("203.0.113.%d", seq)),
+				PublicIpv4Pool: aws.String("wan"),
+			}, nil
+		},
+		associateFn: func(in *ec2.AssociateAddressInput, accountID string) (*ec2.AssociateAddressOutput, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			allocID := aws.StringValue(in.AllocationId)
+			if key := accountID + "/" + allocID; !seen[key] {
+				seen[key] = true
+				return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", allocID)
+			}
+			return &ec2.AssociateAddressOutput{AssociationId: aws.String("eipassoc-" + allocID)}, nil
+		},
+	}
+}
+
+// ALBs created at once in several accounts each allocate an address that the
+// first associate does not see yet. Every one must still be associated.
+func TestAssociateSystemEIP_ConcurrentAccountsMissNewAllocation(t *testing.T) {
+	d := &Daemon{eipService: missFirstAssociateEIP()}
+	shortenSystemEIPAssociateRetry(t)
+
+	accounts := []string{"000000000041", "000000000042", "000000000043", "000000000044",
+		"000000000045", "000000000046", "000000000047", "000000000048"}
+	assocIDs := make([]string, len(accounts))
+	errs := make([]error, len(accounts))
+	var wg sync.WaitGroup
+	for i, acct := range accounts {
+		wg.Go(func() {
+			alloc, err := d.eipService.AllocateAddress(context.Background(), &ec2.AllocateAddressInput{}, acct)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			out, err := d.associateSystemEIP(alloc.AllocationId, "eni-"+acct, acct)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			assocIDs[i] = aws.StringValue(out.AssociationId)
+		})
+	}
+	wg.Wait()
+
+	for i, acct := range accounts {
+		require.NoError(t, errs[i], "account %s", acct)
+		assert.NotEmpty(t, assocIDs[i], "account %s", acct)
+	}
 }
 
 func (f *sysInstFixture) externalIPAM(t *testing.T, pool external.ExternalPoolConfig) *ec2vpc.ExternalIPAM {

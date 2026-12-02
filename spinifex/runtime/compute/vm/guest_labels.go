@@ -64,6 +64,9 @@ func (m *Manager) prepareGuestDir(id string, p selinux.Pair, labelled bool) erro
 	if err != nil {
 		return err
 	}
+	if err := previousQEMUGone(id); err != nil {
+		return fmt.Errorf("clear guest directory: %w", err)
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("clear guest directory: %w", err)
 	}
@@ -210,13 +213,8 @@ func (m *Manager) retireGuest(id string) {
 	if err := m.deps.GuestLabels.Release(id); err != nil {
 		slog.Warn("Failed to close the files of a released SELinux pair", "instanceId", id, "err", err)
 	}
-	pid, err := hostprocess.ReadGuestPid(id)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("Cannot read the QEMU pidfile; keeping its runtime directory", "instanceId", id, "err", err)
-		return
-	}
-	if err == nil && !hostprocess.ProcessExited(pid) {
-		slog.Warn("QEMU may still run; keeping its runtime directory", "instanceId", id, "pid", pid)
+	if err := previousQEMUGone(id); err != nil {
+		slog.Warn("Keeping the guest runtime directory", "instanceId", id, "err", err)
 		return
 	}
 	dir, err := hostprocess.GuestDir(id)
@@ -226,6 +224,27 @@ func (m *Manager) retireGuest(id string) {
 	if err != nil {
 		slog.Warn("Failed to remove guest runtime directory", "instanceId", id, "err", err)
 	}
+}
+
+// previousQEMUGone returns nil only when the guest directory has no pidfile or
+// its QEMU has exited. That pidfile is the proof of exit, so the directory is
+// removed only after this check.
+func previousQEMUGone(id string) error {
+	dir, err := hostprocess.GuestDir(id)
+	if err != nil {
+		return err
+	}
+	pid, err := hostprocess.ReadPidFileFrom(dir, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot read the QEMU pidfile: %w", err)
+	}
+	if !hostprocess.ProcessExited(pid) {
+		return fmt.Errorf("QEMU pid %d may still run", pid)
+	}
+	return nil
 }
 
 // iscsiByPath matches the by-path links of iSCSI block exports.

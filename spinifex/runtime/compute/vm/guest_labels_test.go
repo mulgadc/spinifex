@@ -326,9 +326,9 @@ func TestRetireGuest_KeepsTheDirOfALiveQEMU(t *testing.T) {
 	assert.NoError(t, err, "the live guest keeps its sockets in %s", dir)
 }
 
-// The pidfile is what teardown takes as evidence of a live QEMU, so a pidfile
-// that cannot be read, or that names a process not proven gone, stays.
-func TestRetireGuest_KeepsThePidfileWhenExitIsNotProven(t *testing.T) {
+// Neither retiring a guest nor launching it again removes the pidfile of a
+// QEMU that is not proven gone, because that pidfile is the only proof of exit.
+func TestGuestDir_KeepsThePidfileWhenExitIsNotProven(t *testing.T) {
 	cases := map[string]struct {
 		content string
 		probe   error
@@ -338,17 +338,13 @@ func TestRetireGuest_KeepsThePidfileWhenExitIsNotProven(t *testing.T) {
 		"live process":                    {content: "4242\n", probe: nil},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+"/retire", func(t *testing.T) {
 			f := newGuestLabelFixture(t)
 			t.Cleanup(hostprocess.SetSignalProbe(func(int) error { return tc.probe }))
 			const id = "i-svirt-unproven"
 			_, err := f.alloc.Allocate(id)
 			require.NoError(t, err)
-			dir, err := hostprocess.GuestDir(id)
-			require.NoError(t, err)
-			require.NoError(t, os.MkdirAll(dir, 0o700))
-			pidFile := filepath.Join(dir, id+".pid")
-			require.NoError(t, os.WriteFile(pidFile, []byte(tc.content), 0o600))
+			pidFile := writeGuestPidfile(t, id, tc.content)
 
 			f.m.retireGuest(id)
 
@@ -357,21 +353,44 @@ func TestRetireGuest_KeepsThePidfileWhenExitIsNotProven(t *testing.T) {
 			_, held := f.alloc.Held(id)
 			assert.False(t, held, "the reservation goes; the live process keeps the pair in use")
 		})
+		t.Run(name+"/relaunch", func(t *testing.T) {
+			f := newGuestLabelFixture(t)
+			t.Cleanup(hostprocess.SetSignalProbe(func(int) error { return tc.probe }))
+			const id = "i-svirt-unproven"
+			pidFile := writeGuestPidfile(t, id, tc.content)
+
+			require.Error(t, f.m.prepareGuestDir(id, selinux.Pair{}, false))
+
+			_, err := os.Stat(pidFile)
+			assert.NoError(t, err, "the pidfile survives")
+		})
 	}
 	t.Run("process proven gone", func(t *testing.T) {
 		f := newGuestLabelFixture(t)
 		t.Cleanup(hostprocess.SetSignalProbe(func(int) error { return syscall.ESRCH }))
 		const id = "i-svirt-gone"
-		dir, err := hostprocess.GuestDir(id)
-		require.NoError(t, err)
-		require.NoError(t, os.MkdirAll(dir, 0o700))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, id+".pid"), []byte("4242\n"), 0o600))
+		pidFile := writeGuestPidfile(t, id, "4242\n")
 
+		require.NoError(t, f.m.prepareGuestDir(id, selinux.Pair{}, false))
+		_, err := os.Stat(pidFile)
+		require.ErrorIs(t, err, os.ErrNotExist, "a relaunch clears the old directory")
+
+		pidFile = writeGuestPidfile(t, id, "4242\n")
 		f.m.retireGuest(id)
-
-		_, err = os.Stat(dir)
+		_, err = os.Stat(filepath.Dir(pidFile))
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
+}
+
+// writeGuestPidfile writes a QEMU pidfile in the guest's runtime directory.
+func writeGuestPidfile(t *testing.T, id, content string) string {
+	t.Helper()
+	dir, err := hostprocess.GuestDir(id)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	pidFile := filepath.Join(dir, id+".pid")
+	require.NoError(t, os.WriteFile(pidFile, []byte(content), 0o600))
+	return pidFile
 }
 
 func TestAttachVolume_LabelsTheExportBeforeBlockdevAdd(t *testing.T) {

@@ -124,11 +124,21 @@ time.sleep(300)' "$sock"
 	return pidFile
 }
 
+// shortRuntimeDir sets a runtime dir short enough for a unix socket path,
+// which the long test names in t.TempDir() can exceed.
+func shortRuntimeDir(t *testing.T) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "vbl") //nolint:usetesting // t.TempDir() yields a path too long for the unix socket
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+}
+
 // A socket that cannot be labelled is not published: nbdkit is stopped, the
 // socket goes, the lease is given back and nothing is registered.
 func TestMountVolume_LabelFailureStopsTheNewExport(t *testing.T) {
 	pidFile := fakeNbdkit(t)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	shortRuntimeDir(t)
 	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
 	_, natsURL := setupEmbeddedNATS(t)
 	cfg := setupTestConfig(t, natsURL)
@@ -172,7 +182,7 @@ func TestMountVolume_LabelFailureStopsTheNewExport(t *testing.T) {
 // the volume while that nbdkit may still write it.
 func TestMountVolume_LabelFailureKeepsTheLeaseWhenTheKillFails(t *testing.T) {
 	fakeNbdkit(t)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	shortRuntimeDir(t)
 	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
 	_, natsURL := setupEmbeddedNATS(t)
 	cfg := setupTestConfig(t, natsURL)

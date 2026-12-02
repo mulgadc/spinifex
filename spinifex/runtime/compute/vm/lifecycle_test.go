@@ -18,6 +18,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/gpu"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -1976,6 +1977,18 @@ echo $$ >"$pidfile"
 while [ -e "$qmp" ]; do sleep 0.05; done
 `
 
+// endFakeQEMU ends the guest's fake QEMU, as a reboot ends the old process
+// before it starts the new one.
+func endFakeQEMU(t *testing.T, id string) {
+	t.Helper()
+	pid, err := hostprocess.ReadGuestPid(id)
+	require.NoError(t, err)
+	qmp, err := hostprocess.GuestSocket(id, "qmp-")
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(qmp))
+	require.Eventually(t, func() bool { return hostprocess.ProcessExited(pid) }, 5*time.Second, 10*time.Millisecond)
+}
+
 // withFakeQEMU points QEMU resolution at fakeQEMUScript and returns a reader
 // for the argv of every launch so far.
 func withFakeQEMU(t *testing.T) func() [][]string {
@@ -2070,6 +2083,7 @@ func TestStartQEMU_DirectBoot_LaunchesMountedDataVolumeWithoutSavingIt(t *testin
 
 	// A later launch from the same saved base, after the volume was remounted
 	// on a different endpoint.
+	endFakeQEMU(t, instance.ID)
 	instance.EBSRequests.Requests[0].NBDURI = second
 	require.NoError(t, m.startQEMU(instance))
 

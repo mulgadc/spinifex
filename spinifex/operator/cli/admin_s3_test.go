@@ -244,24 +244,34 @@ func TestStorageStatusOnNodeKeepsStdoutAndExitStatus(t *testing.T) {
 	assert.Empty(t, stderr.String())
 }
 
-// On a node, s3 status shows a fixed message for a gateway refusal and returns
-// the refusal itself as the error.
+// On a node, s3 status reports a gateway refusal by its code and HTTP status
+// only, because the message can hold a signed URL.
 func TestS3StatusOnNodeReturnsGatewayError(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
 
 	var got http.Request
 	srv := newAdminTestServer(t, http.StatusForbidden,
-		`<?xml version="1.0" encoding="UTF-8"?><Response><Errors><Error><Code>AccessDenied</Code><Message>no</Message></Error></Errors><RequestID>req-9</RequestID></Response>`, &got)
+		`<?xml version="1.0" encoding="UTF-8"?><Response><Errors><Error><Code>AccessDenied</Code><Message>see https://proxy.example/x?X-Amz-Signature=tok3n</Message></Error></Errors><RequestID>req-9</RequestID></Response>`, &got)
 	ca := writeServerCA(t, srv)
 	clusterNode(t, srv.URL, ca)
 
-	var stdout bytes.Buffer
-	err := cli.ExecuteRootIO([]string{"admin", "s3", "status", "--ca-bundle", ca}, &stdout, &bytes.Buffer{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unavailable")
-	assert.Contains(t, err.Error(), "AccessDenied")
+	var stdout, stderr bytes.Buffer
+	err := cli.ExecuteRootIO([]string{"admin", "s3", "status", "--ca-bundle", ca}, &stdout, &stderr)
+	require.EqualError(t, err, "object store health is unavailable: the gateway refused the status request with AccessDenied (HTTP 403)")
 	assert.Contains(t, stdout.String(), "Health:    unavailable\n")
+	assert.NotContains(t, stdout.String()+stderr.String(), "tok3n")
+}
+
+// A token in the endpoint path is not printed.
+func TestS3StatusEndpointShowsSchemeAndHostOnly(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	var stdout bytes.Buffer
+	err := cli.ExecuteRootIO([]string{"admin", "s3", "status", "--endpoint-url", "http://127.0.0.1:1/t0ken/", "--region", "us-west-2"}, &stdout, &bytes.Buffer{})
+	require.Error(t, err)
+	assert.Contains(t, stdout.String(), "Endpoint:  http://127.0.0.1:1\n")
+	assert.NotContains(t, stdout.String(), "t0ken")
 }
 
 func TestS3StatusEndpointURLUnreachableIsUnavailable(t *testing.T) {

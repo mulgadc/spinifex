@@ -9,9 +9,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 	"github.com/mulgadc/spinifex/spinifex/providers/object/conformance"
-	"github.com/mulgadc/spinifex/spinifex/providers/object/internal/objecttest"
 	"github.com/mulgadc/spinifex/spinifex/providers/object/predastore"
 	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
 	"github.com/stretchr/testify/assert"
@@ -45,7 +47,7 @@ func TestStoreConformanceAgainstPredastore(t *testing.T) {
 		StatusSource: fixedSource(healthyCluster(), nil),
 	})
 	require.NoError(t, err)
-	conformance.RunSuite(t, conformance.Harness{Store: store, MakeBucket: objecttest.MakeBucket(fx)})
+	conformance.RunSuite(t, conformance.Harness{Store: store, MakeBucket: makeBucket(fx)})
 }
 
 // TestGetStatusMakesNoS3Request points the store at an endpoint that records
@@ -169,4 +171,20 @@ func newStatusStore(t *testing.T, source predastore.StatusSource) *predastore.St
 	})
 	require.NoError(t, err)
 	return store
+}
+
+// makeBucket creates a bucket on the fixture with a plain S3 client. The
+// fixture Region is us-east-1, where the stores refuse CreateBucket.
+func makeBucket(fx *testpredastore.Fixture) func(t *testing.T, name string) {
+	client := s3.New(s3.Options{
+		Region:       fx.Region,
+		BaseEndpoint: aws.String("https://" + fx.Host),
+		UsePathStyle: true,
+		Credentials:  credentials.NewStaticCredentialsProvider(fx.AccessKey, fx.SecretKey, ""),
+	})
+	return func(t *testing.T, name string) {
+		t.Helper()
+		_, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String(name)})
+		require.NoError(t, err, "create bucket %s on the Predastore fixture", name)
+	}
 }

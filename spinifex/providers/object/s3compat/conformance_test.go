@@ -5,9 +5,11 @@ import (
 	"os"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 	"github.com/mulgadc/spinifex/spinifex/providers/object/conformance"
-	"github.com/mulgadc/spinifex/spinifex/providers/object/internal/objecttest"
 	"github.com/mulgadc/spinifex/spinifex/providers/object/s3compat"
 	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
 	"github.com/stretchr/testify/assert"
@@ -30,7 +32,7 @@ func fixtureStore(t *testing.T, secretKey string) (*s3compat.Store, *testpredast
 
 func TestStoreConformanceAgainstPredastore(t *testing.T) {
 	store, fx := fixtureStore(t, testpredastore.SecretKey)
-	conformance.RunSuite(t, conformance.Harness{Store: store, MakeBucket: objecttest.MakeBucket(fx)})
+	conformance.RunSuite(t, conformance.Harness{Store: store, MakeBucket: makeBucket(fx)})
 }
 
 func TestGetStatusClosedPortIsUnavailable(t *testing.T) {
@@ -73,4 +75,20 @@ func TestNewRefusesIncompleteConfig(t *testing.T) {
 	require.ErrorIs(t, err, objectprovider.ErrInvalidArgument)
 	_, err = s3compat.New(t.Context(), s3compat.Config{Region: "r", CABundle: t.TempDir() + "/absent.pem"})
 	require.ErrorContains(t, err, "read CA bundle")
+}
+
+// makeBucket creates a bucket on the fixture with a plain S3 client. The
+// fixture Region is us-east-1, where the stores refuse CreateBucket.
+func makeBucket(fx *testpredastore.Fixture) func(t *testing.T, name string) {
+	client := s3.New(s3.Options{
+		Region:       fx.Region,
+		BaseEndpoint: aws.String("https://" + fx.Host),
+		UsePathStyle: true,
+		Credentials:  credentials.NewStaticCredentialsProvider(fx.AccessKey, fx.SecretKey, ""),
+	})
+	return func(t *testing.T, name string) {
+		t.Helper()
+		_, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String(name)})
+		require.NoError(t, err, "create bucket %s on the Predastore fixture", name)
+	}
 }

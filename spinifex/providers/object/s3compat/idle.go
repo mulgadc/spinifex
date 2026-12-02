@@ -35,7 +35,7 @@ func (r *idleReader) Read(p []byte) (int, error) {
 	if n > 0 && !r.expired.Load() {
 		r.timer.Reset(r.timeout)
 	}
-	if err != nil && err != io.EOF && r.expired.Load() { //nolint:errorlint // io.EOF is returned unwrapped by contract
+	if err != nil && err != io.EOF && r.expired.Load() {
 		return n, fmt.Errorf("%w: no object data for %s: %w", objectprovider.ErrUnavailable, r.timeout, err)
 	}
 	return n, err

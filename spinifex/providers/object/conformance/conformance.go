@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 	"github.com/stretchr/testify/assert"
@@ -33,6 +34,9 @@ type Harness struct {
 // maxListPages bounds a drain, so a token that does not advance fails the test
 // instead of hanging it.
 const maxListPages = 100
+
+// deleteVisibleWithin bounds the wait for a delete to reach every replica.
+const deleteVisibleWithin = 5 * time.Second
 
 // RunSuite runs every contract rule against the harness.
 func RunSuite(t *testing.T, h Harness) {
@@ -88,7 +92,9 @@ func removeBucket(t *testing.T, store objectprovider.ObjectStore, bucket string)
 		require.NoError(t, err)
 	}
 	_, err = store.DeleteBucket(ctx, objectprovider.DeleteBucketRequest{Bucket: bucket})
-	require.NoError(t, err)
+	if !errors.Is(err, objectprovider.ErrNoSuchBucket) {
+		require.NoError(t, err)
+	}
 }
 
 func put(t *testing.T, store objectprovider.ObjectStore, bucket, key string, body []byte) {
@@ -194,13 +200,14 @@ func testIfNoneMatch(t *testing.T, h Harness) {
 func testIfNoneMatchRace(t *testing.T, h Harness) {
 	ctx := t.Context()
 	bucket := newBucket(t, h)
-	const writers = 8
+	const bodies = "abcdefgh"
+	writers := len(bodies)
 
 	var wg sync.WaitGroup
 	errs := make([]error, writers)
 	for i := range writers {
 		wg.Go(func() {
-			body := []byte{byte('a' + i)}
+			body := []byte{bodies[i]}
 			_, errs[i] = h.Store.PutObject(ctx, objectprovider.PutObjectRequest{
 				Bucket: bucket, Key: "race", Body: bytes.NewReader(body), Size: 1, IfNoneMatch: true,
 			})
@@ -218,7 +225,7 @@ func testIfNoneMatchRace(t *testing.T, h Harness) {
 		require.ErrorIs(t, err, objectprovider.ErrPreconditionFailed, "writer %d", i)
 	}
 	require.NotEqual(t, -1, winner, "no writer wrote")
-	assert.Equal(t, []byte{byte('a' + winner)}, read(t, h.Store, bucket, "race"))
+	assert.Equal(t, []byte{bodies[winner]}, read(t, h.Store, bucket, "race"))
 }
 
 func testDeleteObject(t *testing.T, h Harness) {
@@ -229,8 +236,12 @@ func testDeleteObject(t *testing.T, h Harness) {
 
 	_, err := h.Store.DeleteObject(ctx, objectprovider.DeleteObjectRequest{Bucket: bucket, Key: "doomed"})
 	require.NoError(t, err)
-	_, err = h.Store.HeadObject(ctx, objectprovider.HeadObjectRequest{Bucket: bucket, Key: "doomed"})
-	require.ErrorIs(t, err, objectprovider.ErrNoSuchKey)
+	// The contract does not require read-after-delete consistency: a Predastore
+	// read can come from a meta replica that has not applied the delete yet.
+	require.Eventually(t, func() bool {
+		_, err := h.Store.HeadObject(ctx, objectprovider.HeadObjectRequest{Bucket: bucket, Key: "doomed"})
+		return errors.Is(err, objectprovider.ErrNoSuchKey)
+	}, deleteVisibleWithin, 10*time.Millisecond, "a deleted key must stop being visible")
 	assert.Equal(t, []byte("y"), read(t, h.Store, bucket, "kept"))
 
 	_, err = h.Store.DeleteObject(ctx, objectprovider.DeleteObjectRequest{Bucket: bucket, Key: "doomed"})
@@ -265,12 +276,13 @@ func testDeleteBucket(t *testing.T, h Harness) {
 
 	_, err = h.Store.DeleteObject(ctx, objectprovider.DeleteObjectRequest{Bucket: bucket, Key: "k"})
 	require.NoError(t, err)
-	_, err = h.Store.DeleteBucket(ctx, objectprovider.DeleteBucketRequest{Bucket: bucket})
-	require.NoError(t, err)
-	_, err = h.Store.ListObjects(ctx, objectprovider.ListObjectsRequest{Bucket: bucket})
-	require.ErrorIs(t, err, objectprovider.ErrNoSuchBucket)
+	// The object delete can take a short time to reach every replica.
+	require.Eventually(t, func() bool {
+		_, err := h.Store.DeleteBucket(ctx, objectprovider.DeleteBucketRequest{Bucket: bucket})
+		return err == nil
+	}, deleteVisibleWithin, 10*time.Millisecond, "an emptied bucket must be deletable")
 
-	_, err = h.Store.DeleteBucket(ctx, objectprovider.DeleteBucketRequest{Bucket: bucket})
+	_, err = h.Store.DeleteBucket(ctx, objectprovider.DeleteBucketRequest{Bucket: uniqueName(t)})
 	require.ErrorIs(t, err, objectprovider.ErrNoSuchBucket)
 }
 

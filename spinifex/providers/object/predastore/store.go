@@ -95,6 +95,7 @@ type Config struct {
 // Store is a Predastore cluster.
 type Store struct {
 	*s3compat.Store
+
 	host   string
 	status StatusSource
 }
@@ -138,7 +139,7 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 			Title:  "Error",
 			Fields: []objectprovider.StatusField{{Name: "Error", Value: err.Error()}},
 		}}
-		return status, nil
+		return status, nil //nolint:nilerr // an unreachable store is a status, not an error
 	}
 
 	health := ClusterHealth(cluster.MetaNodes)

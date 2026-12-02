@@ -149,8 +149,8 @@ func newDeleteClusterFixture(t *testing.T, clusterName string) *deleteClusterFix
 	kv := f.kv
 
 	meta := sampleClusterMeta(clusterName)
-	meta.NLBArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/net/" + ClusterNLBName(clusterName) + "/lb-001"
-	meta.NLBTargetGroupArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + ClusterTargetGroupName(clusterName) + "/tg-001"
+	meta.NLBArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/net/" + ClusterNLBName(testAccountID, clusterName) + "/lb-001"
+	meta.NLBTargetGroupArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + ClusterTargetGroupName(testAccountID, clusterName) + "/tg-001"
 	meta.ControlPlaneENIIP = "10.0.1.42"
 	meta.ControlPlaneInstanceID = "i-aaa111"
 	meta.ControlPlaneENIID = "eni-aaa111"
@@ -328,7 +328,7 @@ func TestDeleteCluster_NLBFailureLeavesMetaAndDELETING(t *testing.T) {
 	f := newDeleteClusterFixture(t, "alpha")
 
 	// Seed the LB so delete is attempted, then force it to fail.
-	lbName := ClusterNLBName("alpha")
+	lbName := ClusterNLBName(testAccountID, "alpha")
 	f.nlb.lbByName[lbName] = &elbv2.LoadBalancer{
 		LoadBalancerArn:  aws.String("arn:lb"),
 		LoadBalancerName: aws.String(lbName),
@@ -596,7 +596,7 @@ func TestDeleteCluster_ManagedCPVPCAlreadyGoneClearsStateRecord(t *testing.T) {
 	// The CP VPC's own EC2 record is already gone: f.vpcMgr has nothing tagged
 	// for "alpha", so DeleteClusterCPVPC's describe-by-tag finds zero VPCs and
 	// converges to success. An unrelated NLB failure must still surface.
-	lbName := ClusterNLBName("alpha")
+	lbName := ClusterNLBName(testAccountID, "alpha")
 	f.nlb.lbByName[lbName] = &elbv2.LoadBalancer{
 		LoadBalancerArn:  aws.String("arn:lb"),
 		LoadBalancerName: aws.String(lbName),

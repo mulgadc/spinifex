@@ -79,9 +79,7 @@ func (s *Service) localZones(ctx context.Context, lc localCredentials) ([]string
 func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID, clientToken string) (string, error) {
 	a, err := s.Store.GetAdmission(ctx, p.AccountID, assessmentID)
 	if errors.Is(err, ErrNotFound) {
-		if _, gerr := s.Store.KV.Get(ctx, assessmentKey(p.AccountID, assessmentID)); gerr == nil {
-			return "", refused("assessment %s was made before this release; run a new assessment", assessmentID)
-		}
+		return "", refused("assessment %s has no admission record, for example because it was made before this release; run a new assessment", assessmentID)
 	}
 	if err != nil {
 		return "", err
@@ -545,17 +543,28 @@ func writeProject(dir string, files map[string][]byte) error {
 	return nil
 }
 
-// destructiveActions lists the addresses whose planned action deletes or replaces the resource.
+// destructiveActions lists the addresses whose planned action is not known to keep the resource.
 func destructiveActions(actions map[string]string) []string {
 	var out []string
 	for addr, act := range actions {
 		switch act {
-		case "delete", "replace", "remove":
+		case "noop", "create", "read", "update", "import", "move":
+		default:
+			// An unknown action fails closed.
 			out = append(out, addr)
 		}
 	}
 	slices.Sort(out)
 	return out
+}
+
+// importSafe is true for an action that keeps the resource it imports.
+func importSafe(act string) bool {
+	switch act {
+	case "noop", "create", "read", "update", "move":
+		return true
+	}
+	return false
 }
 
 func (s *Service) onEvent(m *Migration, e event, kinds map[string]generate.Planned, actions map[string]string) {
@@ -569,7 +578,7 @@ func (s *Service) onEvent(m *Migration, e event, kinds map[string]generate.Plann
 			return
 		}
 		act := e.Change.Action
-		if e.Change.Importing != nil || act == "import" {
+		if act == "import" || (e.Change.Importing != nil && importSafe(act)) {
 			act = "import"
 		}
 		actions[e.Change.Resource.Addr] = act

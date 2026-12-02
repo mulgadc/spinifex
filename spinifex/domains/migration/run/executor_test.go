@@ -600,3 +600,68 @@ func TestDeleteDuringNegotiationStillClosesTheExport(t *testing.T) {
 		}
 	}
 }
+
+func TestUnreadablePlacementLeavesTheClaimToTheNextScan(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	require.NoError(t, h.store.KV.Delete(t.Context(), assessmentKey(testAccount, "asmt-1")))
+	ex := h.executor("node-x")
+	ex.Zone, ex.Placement = "az9", nil
+	ex.Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyRequested, m.CopyState, "a node that cannot read the placement does not claim")
+	assert.Equal(t, int64(0), m.ClaimEpoch)
+	assert.Equal(t, StatusRunning, m.Status)
+}
+
+func TestWrongZoneAfterTheClaimReleasesTheClaim(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	foreign := h.executor("node-x")
+	foreign.Zone = "az9"
+	foreign.Placement = func(*Assessment) []string { return []string{"az9", testZone} }
+	foreign.Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyRequested, m.CopyState, "a wrong zone is not a failure of the migration")
+	assert.Empty(t, m.ClaimNode)
+	assert.Equal(t, StatusRunning, m.Status)
+
+	h.executor("node-a").Scan(t.Context())
+	assert.Equal(t, CopyCopied, h.record().CopyState)
+}
+
+func TestDeleteStopOnlyWaitsForAnExportThatMayBeOpen(t *testing.T) {
+	for name, tc := range map[string]struct {
+		open       bool
+		wantFailed bool
+	}{
+		"retained for another reason": {false, true},
+		"export not confirmed closed": {true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.request(func(m *Migration) {
+				m.CopyState, m.ClaimNode, m.ClaimEpoch, m.DeleteRequested = CopyCopying, "node-a", 1, true
+				m.LeaseExpiresAt = h.clock.Now().Add(time.Hour).UnixMilli()
+				m.Volumes = []VolumeCopy{{Step: StepRetained, Status: StatusFailed, ExportOpen: tc.open, Reason: "r",
+					CopyItem: generate.CopyItem{SourceVolumeID: "vol-src1"}}}
+			})
+			tk := &task{e: h.executor("node-a"), base: t.Context(), accountID: testAccount, id: testMigID, node: "node-a", epoch: 1,
+				m: h.record().clone()}
+			tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
+			tk.lastOK.Store(ms(h.clock.Now()))
+			tk.finishStopped()
+
+			m := h.record()
+			if tc.wantFailed {
+				assert.Equal(t, CopyFailed, m.CopyState)
+				assert.Empty(t, m.ClaimNode)
+			} else {
+				assert.Equal(t, CopyCopying, m.CopyState)
+				assert.Equal(t, "node-a", m.ClaimNode)
+			}
+		})
+	}
+}

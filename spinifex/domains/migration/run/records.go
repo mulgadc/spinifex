@@ -80,6 +80,8 @@ type VolumeCopy struct {
 	RootSnapshotID string `json:"rootSnapshotId,omitempty"`
 	// Reason says why a volume is retained.
 	Reason string `json:"reason,omitempty"`
+	// ExportOpen is true when a node did not confirm that it closed the export of the volume.
+	ExportOpen bool `json:"exportOpen,omitempty"`
 }
 
 // BucketCopy is the progress of one bucket.
@@ -309,7 +311,16 @@ func (s *Store) PutAssessment(ctx context.Context, a *Assessment) error {
 	}
 	adm := Admission{AssessmentID: a.AssessmentID, ConnectionID: a.ConnectionID, Status: a.Status,
 		Complete: a.Map != nil && a.Summary != nil, Blocked: a.Summary != nil && a.Summary.Verdict == discover.VerdictBlocked}
-	return s.put(ctx, admissionKey(a.AccountID, a.AssessmentID), adm)
+	var err error
+	for range 3 {
+		if err = s.put(ctx, admissionKey(a.AccountID, a.AssessmentID), adm); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return fmt.Errorf("the assessment %s is stored, but its admission record is not: %w", a.AssessmentID, err)
 }
 
 // GetAdmission reads the admission record of an assessment. An assessment

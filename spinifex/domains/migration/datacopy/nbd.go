@@ -53,6 +53,9 @@ type NBD struct {
 	cookie uint64
 	gate   func() error
 	limit  time.Duration
+	broken bool
+	// onWait is a test hook. It runs when a command has to wait for the command lock.
+	onWait func()
 }
 
 // SetGate sets a check that runs under the command lock, right before each
@@ -193,9 +196,25 @@ func (c *NBD) handshake(export string) error {
 // Size is the export size in bytes.
 func (c *NBD) Size() uint64 { return c.size }
 
+// errNBDBroken says that an earlier command left the connection out of step.
+var errNBDBroken = errors.New("nbd connection is broken by an earlier error")
+
+// nbdStatusError is an error code from the server. The connection stays in step after it.
+type nbdStatusError struct{ msg string }
+
+func (e *nbdStatusError) Error() string { return e.msg }
+
 func (c *NBD) request(cmd uint16, off uint64, length uint32, data []byte, out []byte) error {
-	c.mu.Lock()
+	if !c.mu.TryLock() {
+		if c.onWait != nil {
+			c.onWait()
+		}
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
+	if c.broken {
+		return errNBDBroken
+	}
 	if c.gate != nil && cmd != nbdCmdDisc {
 		if err := c.gate(); err != nil {
 			return err
@@ -205,6 +224,17 @@ func (c *NBD) request(cmd uint16, off uint64, length uint32, data []byte, out []
 		_ = c.conn.SetDeadline(time.Now().Add(c.limit))
 		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
 	}
+	err := c.exchange(cmd, off, length, data, out)
+	var st *nbdStatusError
+	if err != nil && !errors.As(err, &st) {
+		// The stream may hold a part of a command. Nothing else may use it.
+		c.broken = true
+		_ = c.conn.Close()
+	}
+	return err
+}
+
+func (c *NBD) exchange(cmd uint16, off uint64, length uint32, data []byte, out []byte) error {
 	c.cookie++
 	hdr := make([]byte, 0, 28+len(data))
 	hdr = binary.BigEndian.AppendUint32(hdr, nbdReqMagic)
@@ -231,7 +261,7 @@ func (c *NBD) request(cmd uint16, off uint64, length uint32, data []byte, out []
 		return errors.New("nbd reply: cookie mismatch")
 	}
 	if e := binary.BigEndian.Uint32(rep[4:8]); e != 0 {
-		return fmt.Errorf("nbd command %d at %d: error %d", cmd, off, e)
+		return &nbdStatusError{fmt.Sprintf("nbd command %d at %d: error %d", cmd, off, e)}
 	}
 	if out != nil {
 		if _, err := io.ReadFull(c.conn, out); err != nil {

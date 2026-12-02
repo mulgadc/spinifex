@@ -214,7 +214,12 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 			return
 		}
 		if cur, err := e.Store.GetMigration(ctx, accountID, id); err == nil && !cur.PlanStored && cur.canClaim(start, e.Zone) == nil {
-			if zones := e.placement(ctx, accountID, cur.AssessmentID); len(zones) == 1 && zones[0] != e.Zone {
+			zones, ok := e.placement(ctx, accountID, cur.AssessmentID)
+			if !ok {
+				// The placement is unknown. Leave the claim to the next scan.
+				return
+			}
+			if len(zones) == 1 && zones[0] != e.Zone {
 				e.elsewhere.Store(heldKey(accountID, id, ""), struct{}{})
 				return
 			}
@@ -255,10 +260,24 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 		slog.WarnContext(ctx, "migration copy: stopped", "migrationId", id, "reason", cause.Error())
 	case errors.Is(cause, errDeleteStop):
 		t.finishStopped()
+	case errors.Is(err, errWrongZone):
+		t.releaseClaim()
+		e.elsewhere.Store(heldKey(accountID, id, ""), struct{}{})
 	case err != nil:
 		t.finishFailed(err)
 	default:
 		t.finishCopied()
+	}
+}
+
+// releaseClaim gives the claim back before any work started, so a node of the right zone can take it.
+func (t *task) releaseClaim() {
+	_, err := t.write(true, false, func(cur, _ *Migration) error {
+		cur.CopyState, cur.ClaimNode = CopyRequested, ""
+		return nil
+	})
+	if err != nil && !errors.Is(err, errLostClaim) {
+		slog.WarnContext(t.base, "migration copy: release claim", "migrationId", t.id, "err", err)
 	}
 }
 
@@ -489,16 +508,17 @@ func (t *task) run() error {
 	return t.copyAll()
 }
 
-// placement lists the zones of the volumes of an assessment, or nil when they cannot be read.
-func (e *Executor) placement(ctx context.Context, accountID, assessmentID string) []string {
+// placement lists the zones of the volumes of an assessment. ok is false when they cannot be read.
+// An assessment with no volume has no zone and is ok.
+func (e *Executor) placement(ctx context.Context, accountID, assessmentID string) (zones []string, ok bool) {
 	a, err := e.Store.GetAssessment(ctx, accountID, assessmentID)
 	if err != nil || a.Map == nil || a.Summary == nil {
-		return nil
+		return nil, false
 	}
 	if e.Placement != nil {
-		return e.Placement(a)
+		return e.Placement(a), true
 	}
-	return generate.CopyZones(a.Map, a.Summary.AZMap)
+	return generate.CopyZones(a.Map, a.Summary.AZMap), true
 }
 
 var (
@@ -594,7 +614,7 @@ func (t *task) finishStopped() {
 	_, err := t.write(true, false, func(cur, _ *Migration) error {
 		msg := "Stopped: delete requested"
 		for _, v := range cur.Volumes {
-			if v.Step == StepRetained {
+			if v.Step == StepRetained && v.ExportOpen {
 				// A closed export is the proof of a drained stop. Until a node confirms it, the record stays
 				// claimed and not terminal.
 				cur.StatusMessage = msg + "; the export of volume " + v.SourceVolumeID + " is not confirmed closed"

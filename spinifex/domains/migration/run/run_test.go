@@ -181,3 +181,14 @@ func TestCopiedResultsNeedsEveryCopy(t *testing.T) {
 	_, ok = copiedResults(m)
 	assert.False(t, ok, "a root without its AMI cannot be retried from the apply")
 }
+
+func TestOnEventKeepsTheRawActionOfAnImportThatReplaces(t *testing.T) {
+	s := &Service{}
+	actions := map[string]string{}
+	feed(s, &Migration{}, `{"type":"planned_change","change":{"resource":{"addr":"aws_ebs_volume.data"},"action":"replace","importing":{"id":"vol-1"}}}
+{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web"},"action":"surprise"}}`, nil, actions)
+
+	assert.Equal(t, "replace", actions["aws_ebs_volume.data"])
+	assert.Equal(t, []string{"aws_ebs_volume.data", "aws_instance.web"}, destructiveActions(actions), "an import that replaces and an unknown action both fail closed")
+	assert.Empty(t, destructiveActions(map[string]string{"a": "noop", "b": "create", "c": "read", "d": "update", "e": "import", "f": "move"}))
+}

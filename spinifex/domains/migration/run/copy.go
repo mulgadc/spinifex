@@ -85,6 +85,12 @@ func (t *task) retain(i int, format string, args ...any) error {
 	return fmt.Errorf("volume %s is retained: %s", t.vol(i).SourceVolumeID, reason)
 }
 
+// retainOpen retains a volume whose export a node did not confirm closed.
+func (t *task) retainOpen(i int, format string, args ...any) error {
+	t.setVol(i, func(v *VolumeCopy) { v.ExportOpen = true })
+	return t.retain(i, format, args...)
+}
+
 // copyVolume takes a volume from its step to done. A resumed volume starts at
 // the step the record shows.
 func (t *task) copyVolume(i int) (err error) {
@@ -286,7 +292,7 @@ func (t *task) writeVolume(i int) error {
 	}
 	if v.ExportNode != "" {
 		if err := t.closeExport(v, v.ExportNode); err != nil {
-			return t.retain(i, "node %s did not confirm that it closed the export: %v", v.ExportNode, err)
+			return t.retainOpen(i, "node %s did not confirm that it closed the export: %v", v.ExportNode, err)
 		}
 	}
 	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode = t.node }); err != nil {
@@ -339,7 +345,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 	uri, err := t.e.Exports.Publish(t.ctx, t.accountID, v.TargetVolumeID)
 	if err != nil {
 		if uerr := t.closeExport(v, t.node); uerr != nil {
-			return t.retain(i, "publish outcome unknown and the export is not confirmed closed: %v", err)
+			return t.retainOpen(i, "publish outcome unknown and the export is not confirmed closed: %v", err)
 		}
 		return fmt.Errorf("publish Spinifex volume %s: %w", v.TargetVolumeID, err)
 	}
@@ -349,7 +355,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 			return
 		}
 		if uerr := t.closeExport(v, t.node); uerr != nil {
-			err = errors.Join(err, t.retain(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
+			err = errors.Join(err, t.retainOpen(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
 		}
 	}()
 	conn, err := t.e.Dial(t.ctx, uri)
@@ -386,7 +392,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 	}
 	if uerr := t.closeExport(v, t.node); uerr != nil {
 		closed = true
-		return errors.Join(err, t.retain(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
+		return errors.Join(err, t.retainOpen(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
 	}
 	closed = true
 	return err

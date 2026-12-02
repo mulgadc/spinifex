@@ -125,11 +125,14 @@ func TestNBDGateRefusesAWriteQueuedBehindARead(t *testing.T) {
 		return nil
 	})
 
+	waiting := make(chan struct{})
+	c.onWait = func() { close(waiting) }
 	readDone := make(chan error, 1)
 	go func() { _, err := c.ReadAt(make([]byte, 4), 0); readDone <- err }()
 	<-inRead
 	writeDone := make(chan error, 1)
 	go func() { _, err := c.WriteAt([]byte("late"), 8); writeDone <- err }()
+	<-waiting
 	stopped.Store(true)
 	close(releaseRead)
 
@@ -173,4 +176,21 @@ func TestDialNBDEndsWhenThePeerStallsAndTheContextIsCancelled(t *testing.T) {
 	cancel()
 
 	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+func TestNBDRefusesEveryCommandAfterAnIOError(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	disk := make([]byte, 4096)
+	c, err := DialNBD(context.Background(), fakeNBD(t, disk, 0, func() { <-release }))
+	require.NoError(t, err)
+	c.limit = 50 * time.Millisecond
+
+	_, err = c.ReadAt(make([]byte, 4), 0)
+	require.Error(t, err)
+
+	_, err = c.WriteAt([]byte("late"), 8)
+	require.ErrorIs(t, err, errNBDBroken)
+	assert.ErrorIs(t, c.request(nbdCmdDisc, 0, 0, nil, nil), errNBDBroken, "no disconnect goes onto a stream that is out of step")
+	assert.Equal(t, make([]byte, 4), disk[8:12])
 }

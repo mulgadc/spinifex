@@ -545,6 +545,7 @@ func TestRestartCrashedInstance_ShuttingDown(t *testing.T) {
 // SaveRunningState, so a test can tell what was persisted, not only what is in memory.
 type reasonRecordingStore struct {
 	*fakeStateStore
+
 	id    string
 	codes []string
 }

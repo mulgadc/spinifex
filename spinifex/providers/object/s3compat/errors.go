@@ -1,0 +1,81 @@
+package s3compat
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/smithy-go"
+	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
+)
+
+// codeErrors maps S3 error codes to sentinels. A code not here falls back to
+// the HTTP status in mapError.
+var codeErrors = map[string]error{
+	"NoSuchKey": objectprovider.ErrNoSuchKey,
+	// A HEAD has no body, so a missing key arrives as a bare 404.
+	"NotFound":                   objectprovider.ErrNoSuchKey,
+	"NoSuchBucket":               objectprovider.ErrNoSuchBucket,
+	"BucketAlreadyOwnedByYou":    objectprovider.ErrBucketAlreadyOwned,
+	"BucketAlreadyExists":        objectprovider.ErrBucketAlreadyExists,
+	"BucketNotEmpty":             objectprovider.ErrBucketNotEmpty,
+	"PreconditionFailed":         objectprovider.ErrPreconditionFailed,
+	"ConditionalRequestConflict": objectprovider.ErrPreconditionFailed,
+	"InvalidArgument":            objectprovider.ErrInvalidArgument,
+	"InvalidBucketName":          objectprovider.ErrInvalidArgument,
+	"InvalidRequest":             objectprovider.ErrInvalidArgument,
+	"KeyTooLongError":            objectprovider.ErrInvalidArgument,
+	"EntityTooLarge":             objectprovider.ErrInvalidArgument,
+	"AccessDenied":               objectprovider.ErrAccessDenied,
+	"InvalidAccessKeyId":         objectprovider.ErrAccessDenied,
+	"SignatureDoesNotMatch":      objectprovider.ErrAccessDenied,
+	"ExpiredToken":               objectprovider.ErrAccessDenied,
+	"NotImplemented":             objectprovider.ErrUnsupportedOperation,
+	"SlowDown":                   objectprovider.ErrUnavailable,
+	"ServiceUnavailable":         objectprovider.ErrUnavailable,
+	"InternalError":              objectprovider.ErrUnavailable,
+	"RequestTimeout":             objectprovider.ErrUnavailable,
+}
+
+// mapError wraps err with the matching sentinel and keeps err for its text.
+// A context error stays as it is: the caller stopped the request. An error
+// with no response, such as a refused connection, is ErrUnavailable.
+func mapError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if sentinel := sentinelOf(err); sentinel != nil {
+		return fmt.Errorf("%w: %w", sentinel, err)
+	}
+	return err
+}
+
+func sentinelOf(err error) error {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		if sentinel, known := codeErrors[apiErr.ErrorCode()]; known {
+			return sentinel
+		}
+	}
+	if _, ok := errors.AsType[smithy.InvalidParamsError](err); ok {
+		return objectprovider.ErrInvalidArgument
+	}
+	respErr, ok := errors.AsType[*awshttp.ResponseError](err)
+	if !ok {
+		return objectprovider.ErrUnavailable
+	}
+	switch status := respErr.HTTPStatusCode(); {
+	case status == 0: // the request got no response
+		return objectprovider.ErrUnavailable
+	case status == http.StatusPreconditionFailed:
+		return objectprovider.ErrPreconditionFailed
+	case status == http.StatusForbidden:
+		return objectprovider.ErrAccessDenied
+	case status == http.StatusNotImplemented:
+		return objectprovider.ErrUnsupportedOperation
+	case status >= http.StatusInternalServerError, status == http.StatusTooManyRequests:
+		return objectprovider.ErrUnavailable
+	}
+	return nil
+}

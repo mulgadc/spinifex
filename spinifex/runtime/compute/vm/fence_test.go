@@ -187,7 +187,7 @@ func TestRestore_HoldsAnIsolationFencedInstance(t *testing.T) {
 // A state write between the fence's mark and its transition saves the marker
 // beside StateRunning. A restart must still leave the guest for the reconcile.
 func TestRestore_HoldsAnIsolationFencedInstanceSavedAsRunning(t *testing.T) {
-	m, _, _ := classifyTestManager(t)
+	m, _, rc := classifyTestManager(t)
 	instance := &VM{ID: "i-lb", Status: StateRunning, InstanceType: "t3.micro", Instance: &ec2.Instance{
 		StateReason: &ec2.StateReason{Code: aws.String(isolationFenceStateReasonCode)},
 	}}
@@ -195,6 +195,7 @@ func TestRestore_HoldsAnIsolationFencedInstanceSavedAsRunning(t *testing.T) {
 
 	assert.Empty(t, m.classifyRestoredInstances(), "a relaunch could run it beside the survivor that holds it")
 	assert.Equal(t, StateError, m.Status(instance), "the rejoin reconcile restarts only a guest in error")
+	assert.Equal(t, 1, rc.adopted["t3.micro"], "the restart or teardown that follows releases its slot")
 }
 
 // The rejoin restart clears the reason only for a guest the isolation fence

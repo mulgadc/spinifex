@@ -305,6 +305,12 @@ func (m *Manager) holdIsolationFenced(instance *VM) bool {
 		return true
 	}
 	instance.Status = StateError
+	// Counted as the fence left it, since a rejoin restart or a teardown here releases it.
+	if m.deps.Resources != nil && instance.InstanceType != "" {
+		if err := m.deps.Resources.AllocateAdopted(instance.InstanceType); err != nil {
+			slog.Warn("Could not count a held isolation-fenced instance", "instance", instance.ID, "err", err)
+		}
+	}
 	slog.Warn("Instance was stopped while this node was cut off; the rejoin reconcile decides whether it runs here",
 		"instance", instance.ID)
 	if m.deps.Hooks.OnInstanceRecovering != nil {

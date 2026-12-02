@@ -127,7 +127,7 @@ CHASSIS_TIMEOUT=120
 
 # How long to wait for the OVN Northbound cluster to list all 3 servers, and the
 # pause between reads.
-NB_MEMBERS_TIMEOUT=120
+NB_MEMBERS_TIMEOUT=60
 NB_POLL_SLEEP=5
 
 # How many times to compare the nodes' JetStream digests, and the pause between.

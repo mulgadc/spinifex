@@ -550,11 +550,13 @@ type reasonRecordingStore struct {
 	codes []string
 }
 
-func (s *reasonRecordingStore) SaveRunningState(nodeID string, snap map[string]*VM) error {
-	if v, ok := snap[s.id]; ok && v.Instance != nil && v.Instance.StateReason != nil {
-		s.codes = append(s.codes, aws.StringValue(v.Instance.StateReason.Code))
-	}
-	return s.fakeStateStore.SaveRunningState(nodeID, snap)
+func (s *reasonRecordingStore) SaveRunningState(nodeID string, view func(func(map[string]*VM))) error {
+	view(func(snap map[string]*VM) {
+		if v, ok := snap[s.id]; ok && v.Instance != nil && v.Instance.StateReason != nil {
+			s.codes = append(s.codes, aws.StringValue(v.Instance.StateReason.Code))
+		}
+	})
+	return s.fakeStateStore.SaveRunningState(nodeID, view)
 }
 
 func allocateFailureManager(t *testing.T, id string) (*Manager, *reasonRecordingStore) {

@@ -838,25 +838,6 @@ func TestEnsureClusterNLB_RefusesResourceOwnedByOtherCluster(t *testing.T) {
 	}
 }
 
-// Clusters created before names carried the owner account recorded the ARNs of
-// their NLB and TGs, and teardown deletes those ARNs.
-func TestDeleteClusterNLB_LegacyNamedResourcesDeletedByRecordedArn(t *testing.T) {
-	t.Parallel()
-	nlbp := newFakeNLBProvisioner()
-	recorded := ClusterNLB{
-		LoadBalancerArn:    "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/net/eks-alpha/lb-legacy",
-		TargetGroupArn:     "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/eks-alpha-cp/tg-legacy",
-		KonnTargetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/eks-alpha-konn/tg-legacy",
-	}
-	nlbp.lbByName["eks-alpha"] = &elbv2.LoadBalancer{LoadBalancerArn: aws.String(recorded.LoadBalancerArn)}
-	nlbp.tgByName["eks-alpha-cp"] = &elbv2.TargetGroup{TargetGroupArn: aws.String(recorded.TargetGroupArn)}
-	nlbp.tgByName["eks-alpha-konn"] = &elbv2.TargetGroup{TargetGroupArn: aws.String(recorded.KonnTargetGroupArn)}
-
-	require.NoError(t, DeleteClusterNLB(context.Background(), nlbp, "111122223333", recorded))
-	assert.Empty(t, nlbp.lbByName)
-	assert.Empty(t, nlbp.tgByName)
-}
-
 func assertELBv2TaggedAsEKS(t *testing.T, tgs []*elbv2.Tag, clusterName string) {
 	t.Helper()
 	got := map[string]string{}

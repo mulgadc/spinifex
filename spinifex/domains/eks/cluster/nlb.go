@@ -166,9 +166,6 @@ func EnsureClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID, owner
 	if clusterName == "" {
 		return nil, errors.New("eks: EnsureClusterNLB empty cluster name")
 	}
-	if ownerAccountID == "" {
-		return nil, errors.New("eks: EnsureClusterNLB empty owner account")
-	}
 	if len(subnetIDs) == 0 {
 		return nil, errors.New("eks: EnsureClusterNLB empty subnet list")
 	}

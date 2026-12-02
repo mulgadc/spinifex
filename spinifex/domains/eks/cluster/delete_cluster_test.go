@@ -13,7 +13,6 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/eks"
-	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -327,12 +326,7 @@ func TestDeleteCluster_NLBFailureLeavesMetaAndDELETING(t *testing.T) {
 	t.Parallel()
 	f := newDeleteClusterFixture(t, "alpha")
 
-	// Seed the LB so delete is attempted, then force it to fail.
-	lbName := ClusterNLBName(testAccountID, "alpha")
-	f.nlb.lbByName[lbName] = &elbv2.LoadBalancer{
-		LoadBalancerArn:  aws.String("arn:lb"),
-		LoadBalancerName: aws.String(lbName),
-	}
+	// Force the recorded NLB delete to fail.
 	f.nlb.deleteLBErr = errors.New("elbv2 unavailable")
 
 	deleteAndSettle(t, f.svc, "alpha")
@@ -596,11 +590,6 @@ func TestDeleteCluster_ManagedCPVPCAlreadyGoneClearsStateRecord(t *testing.T) {
 	// The CP VPC's own EC2 record is already gone: f.vpcMgr has nothing tagged
 	// for "alpha", so DeleteClusterCPVPC's describe-by-tag finds zero VPCs and
 	// converges to success. An unrelated NLB failure must still surface.
-	lbName := ClusterNLBName(testAccountID, "alpha")
-	f.nlb.lbByName[lbName] = &elbv2.LoadBalancer{
-		LoadBalancerArn:  aws.String("arn:lb"),
-		LoadBalancerName: aws.String(lbName),
-	}
 	f.nlb.deleteLBErr = errors.New("elbv2 unavailable")
 
 	deleteAndSettle(t, f.svc, "alpha")

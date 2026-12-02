@@ -3,7 +3,6 @@ package nats
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"text/template"
@@ -21,9 +20,9 @@ import (
 // ensures the test always validates the real template.
 func templatePath(t *testing.T) string {
 	t.Helper()
-	_, thisFile, _, ok := runtime.Caller(0)
-	require.True(t, ok)
-	return filepath.Join(filepath.Dir(thisFile), "..", "..", "..", "..", "spinifex", "operator", "cli", "templates", "nats.conf")
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	return filepath.Join(wd, "..", "..", "..", "..", "spinifex", "operator", "cli", "templates", "nats.conf")
 }
 
 // TestRenderedConfig_EnforcesAuth renders the production nats.conf template,

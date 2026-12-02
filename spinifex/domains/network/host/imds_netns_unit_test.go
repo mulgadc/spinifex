@@ -3,20 +3,19 @@ package host_test
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
-// repoRoot resolves the spinifex module root from this file's location
+// repoRoot resolves the spinifex module root from the package directory
 // so systemd-unit invariant tests can read build/ artifacts.
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	root := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "..", ".."))
+	root := filepath.Clean(filepath.Join(wd, "..", "..", "..", ".."))
 	if _, err := os.Stat(filepath.Join(root, "build", "systemd")); err != nil {
 		t.Fatalf("could not locate build/systemd from %s: %v", root, err)
 	}

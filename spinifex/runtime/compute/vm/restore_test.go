@@ -631,7 +631,7 @@ func (finalizeRevertStateStore) WriteStoppedInstance(string, *VM) error {
 func (finalizeRevertStateStore) WriteTerminatedInstance(string, *VM) error {
 	return errors.New("terminated write failed")
 }
-func (finalizeRevertStateStore) SaveRunningState(string, map[string]*VM) error {
+func (finalizeRevertStateStore) SaveRunningState(string, func(func(map[string]*VM))) error {
 	return errors.New("save failed")
 }
 
@@ -1327,7 +1327,7 @@ type errStateStore struct {
 	*fakeStateStore
 }
 
-func (errStateStore) SaveRunningState(string, map[string]*VM) error {
+func (errStateStore) SaveRunningState(string, func(func(map[string]*VM))) error {
 	return errors.New("save failed")
 }
 

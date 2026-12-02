@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"os/exec"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +46,7 @@ func TestWriteRunningSetRefusesARecordAnotherNodeHolds(t *testing.T) {
 	putRecord(t, m, "i-drained", "node-2", vm.StateStopped)
 	putRecord(t, m, "i-mine", "node-1", vm.StateRunning)
 
-	got := m.WriteRunningSet("node-1", "", runningSetOf("i-moved", "i-drained", "i-mine", "i-new"))
+	got := m.WriteRunningSetOf("node-1", "", runningSetOf("i-moved", "i-drained", "i-mine", "i-new"))
 
 	assert.ElementsMatch(t, []string{"i-moved", "i-drained"}, got.Superseded)
 	assert.Equal(t, 2, got.Written, "its own record and an absent one are still written")
@@ -52,7 +55,7 @@ func TestWriteRunningSetRefusesARecordAnotherNodeHolds(t *testing.T) {
 	assert.Equal(t, "node-2", recordOwner(t, m, "i-drained"))
 	assert.Equal(t, "node-1", recordOwner(t, m, "i-new"))
 
-	again := m.WriteRunningSet("node-1", "", runningSetOf("i-moved", "i-drained", "i-mine", "i-new"))
+	again := m.WriteRunningSetOf("node-1", "", runningSetOf("i-moved", "i-drained", "i-mine", "i-new"))
 	assert.ElementsMatch(t, []string{"i-moved", "i-drained"}, again.Superseded,
 		"a refused write keeps no digest, so every pass reports it until the copy is gone")
 }
@@ -64,18 +67,18 @@ func TestAWriteRetriedAfterAClaimDoesNotReplaceIt(t *testing.T) {
 	m, f := newFaultInjectedJSM(t)
 	set := runningSetOf("i-1")
 	set["i-1"].DesiredState = vm.DesiredRunning
-	require.Equal(t, 1, m.WriteRunningSet("node-1", "", set).Written)
+	require.Equal(t, 1, m.WriteRunningSetOf("node-1", "", set).Written)
 
 	f.setFail("Update", true)
 	set["i-1"].Status = vm.StateError
 	set["i-1"].Instance = &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String("Server.VolumeFenced")}}
-	require.Equal(t, 1, m.WriteRunningSet("node-1", "", set).Failed, "the fence cannot be written while cut off")
+	require.Equal(t, 1, m.WriteRunningSetOf("node-1", "", set).Failed, "the fence cannot be written while cut off")
 	f.setFail("Update", false)
 
 	_, err := m.ClaimRecoverableInstance("i-1", "node-1", "node-2", nil)
 	require.NoError(t, err)
 
-	got := m.WriteRunningSet("node-1", "", set)
+	got := m.WriteRunningSetOf("node-1", "", set)
 	assert.Equal(t, []string{"i-1"}, got.Superseded)
 	record, err := m.LoadInstanceRecord("i-1")
 	require.NoError(t, err)
@@ -99,8 +102,8 @@ func TestAStartClaimAssignsTheRecordToTheClaimant(t *testing.T) {
 	assert.Equal(t, "node-1", claimed.LastNode, "the VM keeps the node that may hold unsealed writes")
 	assert.Equal(t, "node-2", recordOwner(t, m, "i-1"))
 
-	assert.Equal(t, 1, m.WriteRunningSet("node-2", "", runningSetOf("i-1")).Written)
-	assert.Equal(t, []string{"i-1"}, m.WriteRunningSet("node-1", "", runningSetOf("i-1")).Superseded)
+	assert.Equal(t, 1, m.WriteRunningSetOf("node-2", "", runningSetOf("i-1")).Written)
+	assert.Equal(t, []string{"i-1"}, m.WriteRunningSetOf("node-1", "", runningSetOf("i-1")).Superseded)
 }
 
 // The reconcile drops a settled local copy whose record names another node and
@@ -249,6 +252,73 @@ func TestCheckIsolationStopsOnlyRecoverableGuestsWithoutAVolume(t *testing.T) {
 	assert.Equal(t, vm.StateStopped, d.vmMgr.Status(stopped))
 }
 
+// stallingKV holds every Get once stalled, as a cluster this node cannot reach
+// would, until release is closed.
+type stallingKV struct {
+	jetstream.KeyValue
+
+	stalled atomic.Bool
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *stallingKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if s.stalled.Load() {
+		s.once.Do(func() { close(s.entered) })
+		<-s.release
+	}
+	return s.KeyValue.Get(ctx, key)
+}
+
+// A state write held on the cluster must not delay the isolation fence: the
+// guest is killed within isolationKillBound whatever the writer is doing.
+func TestIsolationFenceKillsWhileAStateWriteWaitsOnTheCluster(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	js, f := faultBucket(t)
+	kv := &stallingKV{KeyValue: f, entered: make(chan struct{}), release: make(chan struct{})}
+	m := &JetStreamManager{js: js, clusterKV: f}
+	m.setInstanceStateBucket(kvstore.NewOpenBucket(nil, kv, instanceStateConfig()))
+	d := createTestDaemon(t, sharedNATSURL)
+	d.jsManager = m
+
+	lb := &vm.VM{ID: "i-lb", Status: vm.StateRunning, DesiredState: vm.DesiredRunning,
+		Instance: &ec2.Instance{InstanceId: aws.String("i-lb")}}
+	d.vmMgr.Insert(lb)
+	guest := exec.Command("sleep", "300")
+	require.NoError(t, guest.Start())
+	t.Cleanup(func() { _ = guest.Process.Kill() })
+	go func() { _ = guest.Wait() }()
+	require.NoError(t, hostprocess.WritePidFile("i-lb", guest.Process.Pid))
+
+	release := sync.OnceFunc(func() { close(kv.release) })
+	t.Cleanup(release)
+	kv.stalled.Store(true)
+	written := make(chan error, 1)
+	go func() { written <- d.WriteState() }()
+	select {
+	case <-kv.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the state write never reached the cluster")
+	}
+
+	now := time.Now()
+	d.rejoin.confirmedAt.Store(now.Add(-isolationFenceAfter).UnixNano())
+	fenced := make(chan int, 1)
+	go func() { fenced <- d.checkIsolation(t.Context(), now) }()
+	select {
+	case n := <-fenced:
+		assert.Equal(t, 1, n)
+		assert.True(t, hostprocess.ProcessExited(guest.Process.Pid), "the guest is killed before the check returns")
+	case <-time.After(isolationKillBound):
+		t.Fatalf("the fence did not kill the guest within %s while a state write waited on the cluster", isolationKillBound)
+	}
+
+	release()
+	require.NoError(t, <-written)
+	d.vmMgr.WaitForBackgroundWork()
+}
+
 // The isolated node's latest stop must come well before a survivor's earliest
 // claim of the same guest, both measured from the last heartbeat.
 func TestIsolationFenceStopsBeforeASurvivorMayClaim(t *testing.T) {
@@ -324,7 +394,7 @@ func TestAHandbackDuringTheTeardownKeepsTheRecord(t *testing.T) {
 	s := newRecoveryStore(t)
 	d, _ := recoveryDaemon(t, s)
 	local := &vm.VM{ID: "i-1", Status: vm.StateRunning, DesiredState: vm.DesiredRunning}
-	require.Equal(t, 1, s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{"i-1": local}).Written)
+	require.Equal(t, 1, s.m.WriteRunningSetOf(d.node, "", map[string]*vm.VM{"i-1": local}).Written)
 	d.vmMgr.Insert(local)
 
 	_, err := s.m.ClaimRecoverableInstance("i-1", d.node, "node-3", nil)
@@ -333,7 +403,7 @@ func TestAHandbackDuringTheTeardownKeepsTheRecord(t *testing.T) {
 	require.Equal(t, 1, forgotten)
 
 	require.NoError(t, s.m.ReleaseRecoveredInstance("i-1", "node-3", d.node))
-	s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{})
+	s.m.WriteRunningSetOf(d.node, "", map[string]*vm.VM{})
 
 	record, err := s.m.LoadInstanceRecord("i-1")
 	require.NoError(t, err)
@@ -347,7 +417,7 @@ func TestAWriteDuringTheTeardownSkipsTheClaimedCopy(t *testing.T) {
 	s := newRecoveryStore(t)
 	d, _ := recoveryDaemon(t, s)
 	local := &vm.VM{ID: "i-1", Status: vm.StateRunning, DesiredState: vm.DesiredRunning}
-	require.Equal(t, 1, s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{"i-1": local}).Written)
+	require.Equal(t, 1, s.m.WriteRunningSetOf(d.node, "", map[string]*vm.VM{"i-1": local}).Written)
 	d.vmMgr.Insert(local)
 	_, err := s.m.ClaimRecoverableInstance("i-1", d.node, "node-3", nil)
 	require.NoError(t, err)
@@ -355,10 +425,10 @@ func TestAWriteDuringTheTeardownSkipsTheClaimedCopy(t *testing.T) {
 	require.True(t, d.vmMgr.ClaimSuperseded(local))
 	require.NoError(t, s.m.ReleaseRecoveredInstance("i-1", "node-3", d.node))
 	s.m.ForgetPublished("i-1")
-	got := s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{"i-1": local})
+	got := s.m.WriteRunningSetOf(d.node, "", map[string]*vm.VM{"i-1": local})
 	assert.Zero(t, got.Written, "a claimed copy is not published")
 
-	assert.Zero(t, s.m.WriteRunningSet(d.node, "", map[string]*vm.VM{}).Retired)
+	assert.Zero(t, s.m.WriteRunningSetOf(d.node, "", map[string]*vm.VM{}).Retired)
 	assert.Equal(t, d.node, s.load(t, "i-1").Status.LastNode, "the record a handback returned survives")
 }
 

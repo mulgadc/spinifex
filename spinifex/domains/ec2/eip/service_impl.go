@@ -178,7 +178,10 @@ func (s *EIPServiceImpl) ReleaseAddress(ctx context.Context, input *ec2.ReleaseA
 
 	entry, err := s.eipKV.Get(ctx, key)
 	if err != nil {
-		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", allocID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", allocID)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	var record EIPRecord
@@ -231,7 +234,10 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 
 	entry, err := s.eipKV.Get(ctx, key)
 	if err != nil {
-		return nil, errors.New(awserrors.ErrorInvalidAllocationIDNotFound)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return nil, errors.New(awserrors.ErrorInvalidAllocationIDNotFound)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	var record EIPRecord
@@ -634,8 +640,11 @@ func (s *EIPServiceImpl) DescribeAddresses(ctx context.Context, input *ec2.Descr
 
 		entry, err := s.eipKV.Get(ctx, k)
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to get EIP record", "key", k, "error", err)
-			continue
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue // deleted between Keys() and Get()
+			}
+			slog.ErrorContext(ctx, "Failed to get EIP record", "key", k, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record EIPRecord
@@ -875,7 +884,10 @@ func (s *EIPServiceImpl) findByAssociationID(ctx context.Context, accountID, ass
 
 		entry, err := s.eipKV.Get(ctx, k)
 		if err != nil {
-			continue
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue // deleted between Keys() and Get()
+			}
+			return nil, "", 0, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record EIPRecord

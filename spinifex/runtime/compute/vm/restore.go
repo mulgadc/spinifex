@@ -160,7 +160,11 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		// stays in StateError for the operator. Either way the per-instance
 		// command topic is bound, because an operator who cannot reach the
 		// instance cannot retry or terminate it either.
-		if instance.Status == StateError && instance.Health.LastCrashReason == drainAdmissionFailed {
+		// A refused drain relaunch is retried free of the crash budget: a full node
+		// says nothing about the guest, so capacity that returns must still relaunch it.
+		if reason, _ := recoveryFailureReason(instance); instance.Status == StateError && reason == drainAdmissionFailed {
+			slog.Info("Retrying drain relaunch the node could not admit", "instance", instance.ID)
+			instance.Status = StatePending
 			drainRelaunch = true
 		}
 		if instance.Status == StateError && !m.resumeRecoveryFailed(instance) {
@@ -325,7 +329,7 @@ func markUnschedulable(instance *VM, reason string) {
 }
 
 // drainAdmissionFailed is the recovery-failed reason for a drain relaunch the
-// node could not admit. A later restore retries it against the restart budget.
+// node could not admit. Every later restore retries it without spending restart budget.
 const drainAdmissionFailed = "drain_relaunch_admission_failed"
 
 // parkDrainRelaunch keeps a drain relaunch the node cannot admit as recovery-failed,
@@ -335,7 +339,6 @@ func (m *Manager) parkDrainRelaunch(instance *VM, err error) {
 	slog.Error("Failed to admit drain relaunch on startup, leaving it recovery-failed for a later restore",
 		"instanceId", instance.ID, "err", err)
 	instance.Status = StateError
-	recordCrash(instance, drainAdmissionFailed, time.Now())
 	if instance.Instance != nil {
 		instance.Instance.StateReason = &ec2.StateReason{}
 		instance.Instance.StateReason.SetCode("Server.InsufficientInstanceCapacity")

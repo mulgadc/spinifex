@@ -384,21 +384,24 @@ func TestClassifyRestoredInstances_DrainAdmissionFailureKeepsRelaunchIntent(t *t
 	}
 }
 
-// Each restore that cannot admit a drain relaunch spends restart budget, so a
-// node that never has room stops retrying and leaves the instance for an operator.
-func TestClassifyRestoredInstances_DrainAdmissionFailureIsBudgeted(t *testing.T) {
+// Capacity refusals never spend restart budget, so a drained instance refused on
+// more restores than the budget allows still relaunches once capacity returns.
+func TestClassifyRestoredInstances_DrainAdmissionFailureKeepsBudget(t *testing.T) {
 	m, store, rc := classifyTestManager(t)
 	rc.allocateErr = errors.New("no capacity")
-	v := &VM{ID: "i-drain-never-fits", Status: StateStopping, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+	v := &VM{ID: "i-drain-waits", Status: StateStopping, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
 	m.Replace(map[string]*VM{v.ID: v})
 
 	for range MaxRestartsInWindow + 2 {
 		assert.Empty(t, m.classifyRestoredInstances())
+		assert.Equal(t, StateError, v.Status)
 	}
-
-	assert.Equal(t, MaxRestartsInWindow+1, v.Health.CrashCount, "retries stop once the budget is spent")
-	assert.Equal(t, StateError, v.Status)
+	assert.Zero(t, v.Health.CrashCount, "a capacity refusal is not a crash")
 	assert.Nil(t, store.stopped[v.ID])
+
+	rc.allocateErr = nil
+	require.Len(t, m.classifyRestoredInstances(), 1, "capacity that returns relaunches the drained instance")
+	assert.Equal(t, StatePending, v.Status)
 }
 
 func TestClassifyRestoredInstances_ShuttingDownFinalizesToTerminated(t *testing.T) {

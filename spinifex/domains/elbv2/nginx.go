@@ -323,7 +323,7 @@ func parseLeafCert(combinedPEM string) *x509.Certificate {
 }
 
 // buildNLBHealthTargets returns backends the agent actively probes (nginx stream
-// has no built-in active probing). ServerName matches sanitizeName("srv", target.Id);
+// has no built-in active probing). ServerName is targetServerName;
 // sorted by name for deterministic delivery.
 func buildNLBHealthTargets(tgByArn map[string]*TargetGroupRecord) []HealthTargetSpec {
 	var out []HealthTargetSpec
@@ -334,7 +334,7 @@ func buildNLBHealthTargets(tgByArn map[string]*TargetGroupRecord) []HealthTarget
 				continue
 			}
 			out = append(out, HealthTargetSpec{
-				ServerName: sanitizeName("srv", t.Id),
+				ServerName: targetServerName(tg, t),
 				Address:    fmt.Sprintf("%s:%d", t.PrivateIP, nlbHealthCheckPort(tg, t)),
 				Protocol:   nlbHealthCheckProtocol(tg),
 				Path:       tg.HealthCheck.Path,

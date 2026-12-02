@@ -165,18 +165,19 @@ type VolumeDeleter interface {
 	DeleteVolume(ctx context.Context, input *ec2.DeleteVolumeInput, accountID string) (*ec2.DeleteVolumeOutput, error)
 
 	// DeleteVolumeOnTerminate deletes a DeleteOnTermination volume as part of
-	// an instance terminate: it clears any stale attachment (terminate
+	// instanceID's terminate: it clears that instance's attachment (terminate
 	// implies detach) before deleting, so a still-attached boot volume left
-	// over from Stop is not rejected by DeleteVolume's in-use guard. When owed
-	// names a publish, an unpublish obligation is recorded before the clear.
-	DeleteVolumeOnTerminate(ctx context.Context, volumeID, accountID string, owed OwedUnpublish) error
+	// over from Stop is not rejected by DeleteVolume's in-use guard. A volume
+	// attached elsewhere or already deleting is left alone. When owed names a
+	// publish, an unpublish obligation is recorded before the clear.
+	DeleteVolumeOnTerminate(ctx context.Context, volumeID, accountID, instanceID string, owed OwedUnpublish) error
 
-	// DetachVolumeOnTerminate clears a still-attached volume's attachment on
-	// terminate without deleting it, matching AWS semantics for a
-	// DeleteOnTermination=false volume: terminate still implies detach, it
-	// just leaves the volume behind as available rather than deleting it.
-	// When owed names a publish, an unpublish obligation is recorded first.
-	DetachVolumeOnTerminate(ctx context.Context, volumeID, accountID string, owed OwedUnpublish) error
+	// DetachVolumeOnTerminate clears instanceID's attachment on terminate
+	// without deleting the volume, matching AWS semantics for a
+	// DeleteOnTermination=false volume. A volume attached elsewhere or
+	// deleting is not changed. When owed names a publish, an unpublish
+	// obligation is recorded first.
+	DetachVolumeOnTerminate(ctx context.Context, volumeID, accountID, instanceID string, owed OwedUnpublish) error
 }
 
 // VolumeCreator creates the volumes a launch names beyond the root device, and

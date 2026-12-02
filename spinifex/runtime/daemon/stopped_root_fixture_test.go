@@ -32,7 +32,7 @@ func withBootVolume(v *vm.VM) *vm.VM {
 // a start finds the volume its record names.
 func seedBootVolume(t *testing.T, store objectstore.ObjectStore, bucket, accountID, instanceID string) {
 	t.Helper()
-	require.NoError(t, ebsmetadata.NewStore(store, bucket).PutVolume(t.Context(), ebsmetadata.Volume{
+	require.NoError(t, ebsmetadata.NewStore(store, bucket).CreateVolume(t.Context(), ebsmetadata.Volume{
 		VolumeID:         bootVolumeID(instanceID),
 		TenantID:         accountID,
 		State:            "in-use",

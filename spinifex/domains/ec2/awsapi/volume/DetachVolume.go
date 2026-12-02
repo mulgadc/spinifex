@@ -150,7 +150,7 @@ const detachFromStoppedSubject = "ec2.DetachVolumeFromStopped"
 // the caller stating that no clean guest unmount is expected.
 func forceDetach(ctx context.Context, natsConn *nats.Conn, accountID, volumeID, instanceID string) (ec2.VolumeAttachment, error) {
 	attachment, err := natsmsg.NATSRequest[ec2.VolumeAttachment](ctx, natsConn, forceDetachSubject,
-		&ec2.DetachVolumeInput{VolumeId: &volumeID, Force: aws.Bool(true)}, 30*time.Second, accountID)
+		&ec2.DetachVolumeInput{VolumeId: &volumeID, InstanceId: &instanceID, Force: aws.Bool(true)}, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "DetachVolume: force detach failed", "volumeId", volumeID, "instanceId", instanceID, "err", err)
 		return ec2.VolumeAttachment{}, err
@@ -177,7 +177,7 @@ func detachFromStopped(ctx context.Context, natsConn *nats.Conn, accountID, volu
 		return ec2.VolumeAttachment{}, err
 	}
 	attachment, err := natsmsg.NATSRequest[ec2.VolumeAttachment](ctx, natsConn, forceDetachSubject,
-		&ec2.DetachVolumeInput{VolumeId: &volumeID, Force: aws.Bool(true)}, 30*time.Second, accountID)
+		&ec2.DetachVolumeInput{VolumeId: &volumeID, InstanceId: &instanceID, Force: aws.Bool(true)}, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "DetachVolume: release after record edit failed", "volumeId", volumeID, "instanceId", instanceID, "err", err)
 		return ec2.VolumeAttachment{}, err

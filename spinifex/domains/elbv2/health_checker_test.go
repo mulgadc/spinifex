@@ -139,7 +139,7 @@ func TestHandleHealthReport_TransitionsInitialToHealthy(t *testing.T) {
 	report := lbagent.HealthReport{
 		LBID: "lb-test1",
 		Servers: []lbagent.ServerStatus{
-			{Backend: "bk_tg-123", Server: sanitizeName("srv", "i-aaa111"), Status: "UP"},
+			{Backend: "bk_tg-123", Server: "srv_i-aaa111_80", Status: "UP"},
 		},
 	}
 	hc.handleHealthReportDirect(context.Background(), report)
@@ -170,7 +170,7 @@ func TestHandleHealthReport_UnhealthyAfterThreshold(t *testing.T) {
 	require.NoError(t, store.PutTargetGroup(t.Context(), tg))
 	setupLBWithTG(t, store, "lb-test2", tg)
 
-	srvName := sanitizeName("srv", "i-bbb222")
+	srvName := "srv_i-bbb222_80"
 
 	// Send 2 DOWN reports to hit the unhealthy threshold of 2
 	for range 2 {
@@ -209,7 +209,7 @@ func TestHandleHealthReport_SkipsDrainingTargets(t *testing.T) {
 	report := lbagent.HealthReport{
 		LBID: "lb-test3",
 		Servers: []lbagent.ServerStatus{
-			{Backend: "bk_tg-789", Server: sanitizeName("srv", "i-drain"), Status: "UP"},
+			{Backend: "bk_tg-789", Server: "srv_i-drain_80", Status: "UP"},
 		},
 	}
 	hc.handleHealthReportDirect(context.Background(), report)
@@ -255,7 +255,7 @@ func TestHandleHealthReport_TargetPortZeroUsesTGPort(t *testing.T) {
 	report := lbagent.HealthReport{
 		LBID: "lb-p0",
 		Servers: []lbagent.ServerStatus{
-			{Backend: "bk_tg-p0", Server: sanitizeName("srv", "i-port0"), Status: "UP"},
+			{Backend: "bk_tg-p0", Server: "srv_i-port0_8080", Status: "UP"},
 		},
 	}
 	hc.handleHealthReportDirect(context.Background(), report)
@@ -292,7 +292,7 @@ func TestHandleHealthReportDirect_TransitionsInitialToHealthy(t *testing.T) {
 	hc.handleHealthReportDirect(context.Background(), lbagent.HealthReport{
 		LBID: "lb-direct",
 		Servers: []lbagent.ServerStatus{
-			{Backend: "bk_tg-direct", Server: sanitizeName("srv", "i-direct1"), Status: "UP"},
+			{Backend: "bk_tg-direct", Server: "srv_i-direct1_80", Status: "UP"},
 		},
 	})
 
@@ -336,7 +336,7 @@ func TestHandleHealthReport_OnlyProcessesTGsForReportingLB(t *testing.T) {
 	hc.handleHealthReportDirect(context.Background(), lbagent.HealthReport{
 		LBID: "lb-A",
 		Servers: []lbagent.ServerStatus{
-			{Backend: "bk_tg-a", Server: sanitizeName("srv", "i-shared"), Status: "UP"},
+			{Backend: "bk_tg-a", Server: "srv_i-shared_80", Status: "UP"},
 		},
 	})
 
@@ -371,7 +371,7 @@ func TestHandleHealthReport_FallbackListTargetGroups(t *testing.T) {
 	hc.handleHealthReportDirect(context.Background(), lbagent.HealthReport{
 		LBID: "",
 		Servers: []lbagent.ServerStatus{
-			{Backend: "bk_tg-fb", Server: sanitizeName("srv", "i-fallback"), Status: "UP"},
+			{Backend: "bk_tg-fb", Server: "srv_i-fallback_80", Status: "UP"},
 			{Backend: "bk_tg-fb", Server: "srv_unknown", Status: "UP"}, // unknown server → skipped
 		},
 	})
@@ -394,4 +394,77 @@ func TestEvaluateHealth_ZeroThresholdsUsesDefaults(t *testing.T) {
 	ctr2 := &targetCounter{consecutiveUnhealthy: DefaultUnhealthyThreshold}
 	state2, _ := evaluateHealth(TargetHealthHealthy, ctr2, cfg)
 	assert.Equal(t, TargetHealthUnhealthy, state2)
+}
+
+// One instance on two ports keeps a separate health state for each port.
+func TestHandleHealthReportDirect_SameInstanceTwoPorts(t *testing.T) {
+	t.Parallel()
+	store := setupTestNATS(t)
+	hc := newHealthChecker(store)
+
+	tg := &TargetGroupRecord{
+		TargetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:000:targetgroup/test/tg-2p",
+		TargetGroupID:  "tg-2p",
+		Protocol:       ProtocolTCP,
+		Port:           80,
+		HealthCheck:    DefaultHealthCheck(),
+		Targets: []Target{
+			{Id: "i-web1", Port: 80, HealthState: TargetHealthInitial, PrivateIP: "10.0.1.30"},
+			{Id: "i-web1", Port: 8081, HealthState: TargetHealthInitial, PrivateIP: "10.0.1.30"},
+		},
+	}
+	require.NoError(t, store.PutTargetGroup(t.Context(), tg))
+	setupLBWithTG(t, store, "lb-2p", tg)
+
+	// Use the names the agent is told to probe, as the agent echoes them back.
+	probes := buildNLBHealthTargets(map[string]*TargetGroupRecord{tg.TargetGroupArn: tg})
+	require.Len(t, probes, 2)
+	status := map[string]string{"10.0.1.30:80": "UP", "10.0.1.30:8081": "DOWN"}
+	var servers []lbagent.ServerStatus
+	for _, p := range probes {
+		servers = append(servers, lbagent.ServerStatus{Server: p.ServerName, Status: status[p.Address]})
+	}
+
+	for range tg.HealthCheck.UnhealthyThreshold {
+		hc.handleHealthReportDirect(t.Context(), lbagent.HealthReport{LBID: "lb-2p", Servers: servers})
+	}
+
+	stored, err := store.GetTargetGroup(t.Context(), "tg-2p")
+	require.NoError(t, err)
+	got := map[int64]string{}
+	for _, tgt := range stored.Targets {
+		got[tgt.Port] = tgt.HealthState
+	}
+	assert.Equal(t, map[int64]string{80: TargetHealthHealthy, 8081: TargetHealthUnhealthy}, got)
+}
+
+// An agent still running a config with the old port-less names gets a re-render.
+func TestHandleHealthReportDirect_LegacyNameTriggersReRender(t *testing.T) {
+	t.Parallel()
+	store := setupTestNATS(t)
+	hc := newHealthChecker(store)
+	var rerendered []string
+	hc.onChanged = func(_ context.Context, ids []string) { rerendered = append(rerendered, ids...) }
+
+	tg := &TargetGroupRecord{
+		TargetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:000:targetgroup/test/tg-old",
+		TargetGroupID:  "tg-old",
+		Port:           80,
+		HealthCheck:    DefaultHealthCheck(),
+		Targets: []Target{
+			{Id: "i-old", Port: 80, HealthState: TargetHealthInitial, PrivateIP: "10.0.1.40"},
+		},
+	}
+	require.NoError(t, store.PutTargetGroup(t.Context(), tg))
+	setupLBWithTG(t, store, "lb-old", tg)
+
+	hc.handleHealthReportDirect(t.Context(), lbagent.HealthReport{
+		LBID:    "lb-old",
+		Servers: []lbagent.ServerStatus{{Server: "srv_i-old", Status: "UP"}},
+	})
+
+	assert.Equal(t, []string{"tg-old"}, rerendered)
+	stored, err := store.GetTargetGroup(t.Context(), "tg-old")
+	require.NoError(t, err)
+	assert.Equal(t, TargetHealthInitial, stored.Targets[0].HealthState)
 }

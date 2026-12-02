@@ -488,7 +488,7 @@ func TestFixtureFence_Subnet(t *testing.T) {
 		requireFenceCode(t, f.result(deletion), awserrors.ErrorDependencyViolation)
 		assert.Equal(t, 2, f.subCheck.runs(), "the lost mark re-runs the check")
 		assert.False(t, f.parentMarked(ec2vpc.KVBucketSubnets, f.subnetID))
-		got, err := f.admit.GetSealedByArn(t.Context(), claimOwner(f.t, claim).Root.LoadBalancerArn, fixtureRegion, testAccountID)
+		got, err := f.admit.GetActiveByArn(t.Context(), claimOwner(f.t, claim).Root.LoadBalancerArn, fixtureRegion, testAccountID)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 	})
@@ -717,7 +717,7 @@ func TestFixtureFence_ConcurrentSealBlocksInvalidation(t *testing.T) {
 	assert.False(t, f.parentMarked(ec2vpc.KVBucketSubnets, f.subnetID))
 	assert.Equal(t, claimOwner(f.t, claim).OwnerID, f.slotOwner(f.vpcSlot()))
 	assert.Equal(t, claimOwner(f.t, claim).OwnerID, f.slotOwner(f.subnetSlot()))
-	got, err := f.admit.GetSealedByArn(ctx, claimOwner(f.t, claim).Root.LoadBalancerArn, fixtureRegion, testAccountID)
+	got, err := f.admit.GetActiveByArn(ctx, claimOwner(f.t, claim).Root.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 }

@@ -105,7 +105,7 @@ func (f *uefiReaperFixture) createImage(t *testing.T, instanceID string) ebsmeta
 		Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, CapacityRange: ebsprovider.CapacityRange{RequiredBytes: 1 << 30},
 	})
 	require.NoError(t, err)
-	require.NoError(t, svc.MetadataStore().PutVolume(t.Context(), ebsmetadata.Volume{
+	require.NoError(t, svc.MetadataStore().CreateVolume(t.Context(), ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: "111122223333", CapacityGiB: 1, State: "in-use", CreatedAt: time.Now(),
 		AvailabilityZone: cfg.AZ, VolumeType: "gp3", ProviderHandle: created.Handle,
 	}))

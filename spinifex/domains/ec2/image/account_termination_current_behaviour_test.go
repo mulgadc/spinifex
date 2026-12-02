@@ -36,6 +36,7 @@ type storageServices struct {
 	images    *ec2image.ImageServiceImpl
 	provider  *ebsprovider.MemoryProvider
 	metadata  *ebsmetadata.Store
+	refs      jetstream.KeyValue
 }
 
 // newStorageServices shares one object store, one provider and one
@@ -65,7 +66,7 @@ func newStorageServices(t *testing.T) storageServices {
 
 	return storageServices{
 		volumes: volumes, snapshots: snapshots, images: images,
-		provider: provider, metadata: ebsmetadata.NewStore(store, ctBucket),
+		provider: provider, metadata: ebsmetadata.NewStore(store, ctBucket), refs: refs,
 	}
 }
 
@@ -78,7 +79,7 @@ func (s storageServices) seedVolume(t *testing.T, volumeID string) {
 		CapacityRange: ebsprovider.CapacityRange{RequiredBytes: 1 << 30},
 	})
 	require.NoError(t, err)
-	require.NoError(t, s.metadata.PutVolume(ctx, ebsmetadata.Volume{
+	require.NoError(t, s.metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: ctAccountID, CapacityGiB: 1,
 		State: "available", ProviderHandle: created.Handle,
 	}))

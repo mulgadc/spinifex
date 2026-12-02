@@ -27,7 +27,7 @@ func TestGetVolumeMetadata_Provider_ResolvesProviderCreatedVolume(t *testing.T) 
 	svc := newProviderVolumeService(t)
 
 	volumeID := "vol-provider00001"
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID:         volumeID,
 		TenantID:         "000000000012",
 		CapacityGiB:      8,
@@ -55,12 +55,12 @@ func TestGetVolumeMetadata_Provider_ReflectsAttachmentState(t *testing.T) {
 	svc := newProviderVolumeService(t)
 
 	volumeID := "vol-provider00002"
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: "000000000012", CapacityGiB: 1,
 		State: "available", AvailabilityZone: "ap-southeast-2a", VolumeType: "gp3",
 	}))
 
-	require.NoError(t, svc.UpdateVolumeState("000000000012", volumeID, "in-use", "i-0123456789abcdef0", "/dev/sdf"))
+	require.NoError(t, attachForTest(svc, "000000000012", volumeID, "i-0123456789abcdef0", "/dev/sdf"))
 
 	meta, err := svc.GetVolumeMetadata("000000000012", volumeID)
 	require.NoError(t, err)

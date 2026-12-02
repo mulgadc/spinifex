@@ -21,6 +21,7 @@ import (
 	awsfilters "github.com/mulgadc/spinifex/spinifex/foundation/aws/filters"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -342,10 +343,10 @@ func TestCreateVolume_UsesInjectedProvider(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, described.Volumes, 1)
 	assert.Equal(t, int64(8), aws.Int64Value(described.Volumes[0].Size))
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, aws.StringValue(vol.VolumeId), "in-use", "i-123", "/dev/sda1"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, aws.StringValue(vol.VolumeId), "i-123", "/dev/sda1"))
 	_, err = svc.DeleteVolume(context.Background(), &ec2.DeleteVolumeInput{VolumeId: vol.VolumeId}, testVolAccountID)
 	assert.EqualError(t, err, "Volume "+aws.StringValue(vol.VolumeId)+" is currently attached to {i-123}: "+awserrors.ErrorVolumeInUse)
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, aws.StringValue(vol.VolumeId), "available", "", ""))
+	require.NoError(t, detachForTest(svc, testVolAccountID, aws.StringValue(vol.VolumeId)))
 	_, err = svc.DeleteVolume(context.Background(), &ec2.DeleteVolumeInput{VolumeId: vol.VolumeId}, testVolAccountID)
 	require.NoError(t, err)
 	deleting, err := svc.metadata.GetVolume(context.Background(), testVolAccountID, aws.StringValue(vol.VolumeId))
@@ -424,7 +425,7 @@ func TestModifyVolume_Provider(t *testing.T) {
 	})
 
 	t.Run("in-use is rejected", func(t *testing.T) {
-		require.NoError(t, svc.UpdateVolumeState(testVolAccountID, volumeID, "in-use", "i-123", "/dev/sda1"))
+		require.NoError(t, attachForTest(svc, testVolAccountID, volumeID, "i-123", "/dev/sda1"))
 		_, err := svc.ModifyVolume(ctx, &ec2.ModifyVolumeInput{VolumeId: vol.VolumeId, Size: aws.Int64(32)}, testVolAccountID)
 		require.EqualError(t, err, awserrors.ErrorIncorrectState)
 	})
@@ -548,7 +549,7 @@ func TestVolumeLeakReaper_Provider(t *testing.T) {
 	vol, err := svc.CreateVolume(ctx, &ec2.CreateVolumeInput{Size: aws.Int64(8), AvailabilityZone: aws.String("ap-southeast-2a")}, testVolAccountID)
 	require.NoError(t, err)
 	volumeID := aws.StringValue(vol.VolumeId)
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, volumeID, "in-use", "i-gone0000000000", "/dev/sda1"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, volumeID, "i-gone0000000000", "/dev/sda1"))
 
 	reaper := svc.NewVolumeLeakReaper(func() (map[string]bool, error) {
 		return map[string]bool{"i-gone0000000000": true}, nil
@@ -1175,10 +1176,10 @@ func TestGetVolumeByID_ThroughputOmitted_PreFieldVolume(t *testing.T) {
 
 // A volume with no ID is not representable: the document store refuses to key
 // it, so an ID-less volume can never be written and later read back as one.
-func TestPutVolume_EmptyVolumeIDRejected(t *testing.T) {
+func TestCreateVolumeDocument_EmptyVolumeIDRejected(t *testing.T) {
 	store := objectstore.NewMemoryObjectStore()
 
-	err := ebsmetadata.NewStore(store, "test-bucket").PutVolume(context.Background(), ebsmetadata.Volume{
+	err := ebsmetadata.NewStore(store, "test-bucket").CreateVolume(context.Background(), ebsmetadata.Volume{
 		CapacityGiB: 10,
 	})
 	require.Error(t, err)
@@ -1639,58 +1640,100 @@ func TestModifyVolume_AvailableWithAttachment(t *testing.T) {
 	assert.Equal(t, int64(20), *output.VolumeModification.TargetSize)
 }
 
-// --- Group 4: UpdateVolumeState tests ---
+// --- Group 4: attachment record tests ---
 
-func TestUpdateVolumeState_AttachVolume(t *testing.T) {
+func TestMarkVolumeAttached_RecordsTheChosenAttachment(t *testing.T) {
 	store := objectstore.NewMemoryObjectStore()
 	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
-
 	createVolumeInStoreWithMeta(t, svc, store, "vol-attach", ebsmetadata.Volume{
 		VolumeID: "vol-attach", CapacityGiB: 10, State: "available",
 	})
 
-	err := svc.UpdateVolumeState(testVolAccountID, "vol-attach", "in-use", "i-abc123", "/dev/nbd0")
+	at := time.Date(2026, 12, 2, 1, 2, 3, 4, time.UTC)
+	held, err := svc.MarkVolumeAttached(testVolAccountID, "vol-attach", "/dev/nbd0", vm.VolumeAttachment{InstanceID: "i-abc123", AttachedAt: at})
 	require.NoError(t, err)
+	assert.Equal(t, "i-abc123", held.InstanceID)
+	assert.True(t, held.AttachedAt.Equal(at))
 
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-attach")
 	require.NoError(t, err)
 	assert.Equal(t, "in-use", meta.State)
 	assert.Equal(t, "i-abc123", meta.AttachedInstance)
 	assert.Equal(t, "/dev/nbd0", meta.DeviceName)
-	assert.False(t, meta.AttachedAt.IsZero())
+	assert.True(t, meta.AttachedAt.Equal(at), "the write stores exactly the attachment the caller chose")
 }
 
-func TestUpdateVolumeState_DetachVolume(t *testing.T) {
-	store := objectstore.NewMemoryObjectStore()
-	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
-
-	createVolumeInStoreWithMeta(t, svc, store, "vol-detach2", ebsmetadata.Volume{
-		VolumeID:         "vol-detach2",
-		CapacityGiB:      10,
-		State:            "in-use",
-		AttachedInstance: "i-xyz789",
-		DeviceName:       "/dev/nbd1",
-	})
-
-	err := svc.UpdateVolumeState(testVolAccountID, "vol-detach2", "available", "", "")
+func TestMarkVolumeAttached_SameInstanceKeepsItsAttachment(t *testing.T) {
+	svc := newTestVolumeService("ap-southeast-2a")
+	seedVolume(t, svc, "vol-same", "available", "")
+	first := vm.VolumeAttachment{InstanceID: "i-same", AttachedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	_, err := svc.MarkVolumeAttached(testVolAccountID, "vol-same", "/dev/sdf", first)
 	require.NoError(t, err)
 
+	held, err := svc.MarkVolumeAttached(testVolAccountID, "vol-same", "/dev/sdf",
+		vm.VolumeAttachment{InstanceID: "i-same", AttachedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)})
+	require.NoError(t, err)
+	assert.True(t, held.AttachedAt.Equal(first.AttachedAt), "a relaunch keeps the attachment it already holds")
+}
+
+func TestMarkVolumeAttached_RefusesAnotherInstanceOrADeletingVolume(t *testing.T) {
+	svc := newTestVolumeService("ap-southeast-2a")
+	seedVolume(t, svc, "vol-other", "in-use", "i-owner")
+	seedVolume(t, svc, "vol-dying", "deleting", "")
+	attempt := vm.VolumeAttachment{InstanceID: "i-thief", AttachedAt: time.Now().UTC()}
+
+	_, err := svc.MarkVolumeAttached(testVolAccountID, "vol-other", "/dev/sdf", attempt)
+	code, _ := awserrors.ResolveErrorCode(err)
+	assert.Equal(t, awserrors.ErrorVolumeInUse, code)
+	_, err = svc.MarkVolumeAttached(testVolAccountID, "vol-dying", "/dev/sdf", attempt)
+	code, _ = awserrors.ResolveErrorCode(err)
+	assert.Equal(t, awserrors.ErrorVolumeInUse, code)
+
+	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-other")
+	require.NoError(t, err)
+	assert.Equal(t, "i-owner", meta.AttachedInstance)
+	meta, err = svc.GetVolumeMetadata(testVolAccountID, "vol-dying")
+	require.NoError(t, err)
+	assert.Equal(t, volumeStateDeleting, meta.State)
+}
+
+func TestMarkVolumeDetached_ClearsOnlyTheNamedAttachment(t *testing.T) {
+	svc := newTestVolumeService("ap-southeast-2a")
+	seedVolume(t, svc, "vol-detach2", "available", "")
+	older := vm.VolumeAttachment{InstanceID: "i-xyz789", AttachedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	newer := vm.VolumeAttachment{InstanceID: "i-xyz789", AttachedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}
+	_, err := svc.MarkVolumeAttached(testVolAccountID, "vol-detach2", "/dev/nbd1", older)
+	require.NoError(t, err)
+	require.NoError(t, svc.MarkVolumeDetached(testVolAccountID, "vol-detach2", older))
+	_, err = svc.MarkVolumeAttached(testVolAccountID, "vol-detach2", "/dev/nbd1", newer)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.MarkVolumeDetached(testVolAccountID, "vol-detach2", older), "a stale detach is a no-op, not an error")
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-detach2")
+	require.NoError(t, err)
+	assert.Equal(t, "in-use", meta.State, "the older attachment's detach must leave the newer one")
+	assert.True(t, meta.AttachedAt.Equal(newer.AttachedAt))
+
+	require.NoError(t, svc.MarkVolumeDetached(testVolAccountID, "vol-detach2", newer))
+	meta, err = svc.GetVolumeMetadata(testVolAccountID, "vol-detach2")
 	require.NoError(t, err)
 	assert.Equal(t, "available", meta.State)
 	assert.Empty(t, meta.AttachedInstance)
 	assert.Empty(t, meta.DeviceName)
+	assert.True(t, meta.AttachedAt.IsZero())
 }
 
-func TestUpdateVolumeState_VolumeNotFound(t *testing.T) {
+func TestMarkVolumeAttached_VolumeNotFound(t *testing.T) {
 	svc := newTestVolumeService("ap-southeast-2a")
 
-	err := svc.UpdateVolumeState(testVolAccountID, "vol-missing", "available", "", "")
+	_, err := svc.MarkVolumeAttached(testVolAccountID, "vol-missing", "/dev/sdf", vm.VolumeAttachment{InstanceID: "i-x", AttachedAt: time.Now()})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to get volume metadata")
+	assert.Equal(t, awserrors.ErrorInvalidVolumeNotFound, err.Error())
+	assert.NoError(t, svc.MarkVolumeDetached(testVolAccountID, "vol-missing", vm.VolumeAttachment{InstanceID: "i-x"}),
+		"a volume with no document holds no attachment to clear")
 }
 
-func TestUpdateVolumeState_PreservesProviderConfig(t *testing.T) {
+func TestMarkVolumeAttached_PreservesProviderConfig(t *testing.T) {
 	store := objectstore.NewMemoryObjectStore()
 	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
 
@@ -1700,13 +1743,12 @@ func TestUpdateVolumeState_PreservesProviderConfig(t *testing.T) {
 	seedProviderConfig(t, store, "vol-vbstate")
 	before := getStoredConfig(t, store, "vol-vbstate")
 
-	err := svc.UpdateVolumeState(testVolAccountID, "vol-vbstate", "in-use", "i-preserve", "/dev/nbd0")
-	require.NoError(t, err)
+	require.NoError(t, attachForTest(svc, testVolAccountID, "vol-vbstate", "i-preserve", "/dev/nbd0"))
 
 	// config.json belongs to the live VB, which rewrites it from its own state.
 	// The attachment lives on the document instead, so the bytes must survive.
 	assert.Equal(t, string(before), string(getStoredConfig(t, store, "vol-vbstate")),
-		"UpdateVolumeState must not rewrite provider-owned config.json")
+		"MarkVolumeAttached must not rewrite provider-owned config.json")
 
 	readback, err := svc.GetVolumeMetadata(testVolAccountID, "vol-vbstate")
 	require.NoError(t, err)
@@ -1882,7 +1924,7 @@ func TestDeleteVolumeOnTerminate_ClearsAttachmentThenDeletes(t *testing.T) {
 		AttachedInstance: "i-stopped",
 	})
 
-	err := svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, ec2instance.OwedUnpublish{})
+	err := svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, "i-stopped", ec2instance.OwedUnpublish{})
 	require.NoError(t, err, "terminate implies detach: a stale attachment must not block the terminate delete")
 
 	deleting, err := svc.GetVolumeMetadata(testVolAccountID, volumeID)
@@ -1909,7 +1951,7 @@ func TestDeleteVolumeOnTerminate_AlreadyGoneMetadataIsSuccess(t *testing.T) {
 	svc.snapshotKV = kv
 
 	// No metadata doc is ever written for this volume ID.
-	err := svc.DeleteVolumeOnTerminate(context.Background(), "vol-already-gone", testVolAccountID, ec2instance.OwedUnpublish{})
+	err := svc.DeleteVolumeOnTerminate(context.Background(), "vol-already-gone", testVolAccountID, "i-gone", ec2instance.OwedUnpublish{})
 	require.NoError(t, err, "a volume with no metadata document is already gone, not a teardown failure")
 }
 
@@ -1922,7 +1964,7 @@ func TestDetachVolumeOnTerminate_AlreadyGoneMetadataIsSuccess(t *testing.T) {
 	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
 	svc.snapshotKV = kv
 
-	err := svc.DetachVolumeOnTerminate(context.Background(), "vol-already-gone", testVolAccountID, ec2instance.OwedUnpublish{})
+	err := svc.DetachVolumeOnTerminate(context.Background(), "vol-already-gone", testVolAccountID, "i-gone", ec2instance.OwedUnpublish{})
 	require.NoError(t, err, "a volume with no metadata document is already gone, not a teardown failure")
 }
 
@@ -2006,7 +2048,7 @@ func TestDeleteVolume_SecondDeleteIsAcceptedWithoutASecondTeardown(t *testing.T)
 
 	// DeleteOnTermination arriving for a volume already owed must not reset it
 	// to available, which would let a second teardown through.
-	require.NoError(t, svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, ec2instance.OwedUnpublish{}))
+	require.NoError(t, svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, "i-gone", ec2instance.OwedUnpublish{}))
 	meta, err := svc.metadata.GetVolume(context.Background(), testVolAccountID, volumeID)
 	require.NoError(t, err)
 	assert.Equal(t, "deleting", meta.State)
@@ -2054,7 +2096,7 @@ func TestDeleteVolumeOnTerminate_SurfacesDeleteFailure(t *testing.T) {
 	_, err = kv.Put(t.Context(), volumeID, snapData)
 	require.NoError(t, err)
 
-	err = svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, ec2instance.OwedUnpublish{})
+	err = svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, "i-stopped", ec2instance.OwedUnpublish{})
 	require.Error(t, err, "a DeleteVolume failure must be surfaced, not swallowed")
 	assert.Contains(t, err.Error(), awserrors.ErrorVolumeInUse)
 
@@ -2080,20 +2122,6 @@ func TestDescribeVolumes_EmptyStateDerivedFromAttachment(t *testing.T) {
 	}
 	assert.Equal(t, "available", got["vol-empty-unattached"], "empty state + no attachment renders available")
 	assert.Equal(t, "in-use", got["vol-empty-attached"], "empty state + attachment must not be masked as available")
-}
-
-func TestUpdateVolumeState_EmptyUnattachedNormalizesToAvailable(t *testing.T) {
-	store := objectstore.NewMemoryObjectStore()
-	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
-	seedVolume(t, svc, "vol-norm", "in-use", "i-x")
-
-	// A detach writeback that clears the attachment without a state must not
-	// strand the volume with an empty State.
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, "vol-norm", "", "", ""))
-	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-norm")
-	require.NoError(t, err)
-	assert.Equal(t, "available", meta.State)
-	assert.Empty(t, meta.AttachedInstance)
 }
 
 func TestDescribeVolumeStatus_SlowPath_WithVolumes(t *testing.T) {
@@ -2941,4 +2969,13 @@ func TestDescribeVolumes_FilterByTagKeyAndTagValue(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func (s *prefixFailingObjectStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	key := aws.StringValue(input.Key)
+	if strings.HasPrefix(key, s.failPrefix) {
+		s.attemptedKey = key
+		return nil, errors.New("simulated metadata write failure")
+	}
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
 }

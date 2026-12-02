@@ -44,7 +44,7 @@ func TestRollbackLBInfra_RemovesAllInfra(t *testing.T) {
 	require.NotEmpty(t, eniIDs, "NLB create must mint at least one managed ENI")
 
 	// Roll back exactly as the PutLoadBalancer-failure path does.
-	svc.rollbackLBInfra(context.Background(), eniIDs, sgID, "nlb-rollback", testAccountID)
+	svc.rollbackLBInfra(context.Background(), eniIDs, sgID, "nlb-rollback", testAccountID, rec.LoadBalancerID)
 
 	// ENIs gone.
 	for _, id := range managedENIIDs(t, vpcSvc) {

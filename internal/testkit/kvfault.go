@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -105,4 +106,16 @@ func (k *RejectingKV) Update(ctx context.Context, key string, value []byte, last
 		return 0, err
 	}
 	return k.KeyValue.Update(ctx, key, value, last)
+}
+
+// FailingGetKV wraps a bucket so that every Get fails with a read error that
+// is not jetstream.ErrKeyNotFound. Every other operation passes through.
+type FailingGetKV struct {
+	jetstream.KeyValue
+}
+
+var _ jetstream.KeyValue = FailingGetKV{}
+
+func (FailingGetKV) Get(context.Context, string) (jetstream.KeyValueEntry, error) {
+	return nil, errors.New("injected KV read failure")
 }

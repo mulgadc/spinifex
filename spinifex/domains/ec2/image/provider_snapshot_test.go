@@ -101,8 +101,18 @@ func seedProviderVolume(t *testing.T, svc *ImageServiceImpl, provider ebsprovide
 		VolumeType:       "gp3",
 		ProviderHandle:   created.Handle,
 	}
-	require.NoError(t, svc.MetadataStore().PutVolume(ctx, doc))
+	require.NoError(t, svc.MetadataStore().CreateVolume(ctx, doc))
 	return doc
+}
+
+// rewriteVolume replaces a seeded volume document with doc.
+func rewriteVolume(t *testing.T, svc *ImageServiceImpl, doc ebsmetadata.Volume) {
+	t.Helper()
+	_, err := svc.MetadataStore().UpdateVolume(context.Background(), doc.TenantID, doc.VolumeID, func(v *ebsmetadata.Volume) error {
+		*v = doc
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 // TestGetVolumeMetadata_Provider_ResolvesProviderCreatedVolume is the
@@ -168,7 +178,7 @@ func TestCreateImageFromInstance_Provider_PassesProviderHandleAsVolumeHandle(t *
 	require.NoError(t, err, "the correct provider handle must let CreateSnapshot succeed")
 
 	doc.ProviderHandle = "wrong-handle"
-	require.NoError(t, svc.MetadataStore().PutVolume(context.Background(), doc))
+	rewriteVolume(t, svc, doc)
 
 	_, err = createImageOf(t, svc, doc.VolumeID, "running002")
 	require.Error(t, err, "a mismatched provider handle must be rejected, proving the value came from the document")
@@ -266,7 +276,7 @@ func TestCreateImageFromInstance_RecordsSourceInstanceAndImdsSupport(t *testing.
 	svc, _, provider := setupProviderSnapshotImageService(t)
 	doc := seedProviderVolume(t, svc, provider, "vol-imds001", 8)
 	doc.IOPS, doc.Throughput = 6000, 500
-	require.NoError(t, svc.MetadataStore().PutVolume(context.Background(), doc))
+	rewriteVolume(t, svc, doc)
 	require.NoError(t, svc.MetadataStore().PutAMI(context.Background(), ebsmetadata.AMI{
 		ImageID:         "ami-src-imds",
 		Name:            "imdsv2",
@@ -365,8 +375,8 @@ func TestCreateImageFromInstance_RunningInstanceLeavesTheDrainToTheProvider(t *t
 	useProvider(svc, counting)
 
 	doc := seedProviderVolume(t, svc, provider, "vol-running-drain", 8)
-	doc.State, doc.AttachedInstance = "in-use", instanceID
-	require.NoError(t, svc.MetadataStore().PutVolume(context.Background(), doc))
+	doc.State, doc.AttachedInstance, doc.AttachedAt = "in-use", instanceID, time.Now().UTC()
+	rewriteVolume(t, svc, doc)
 	drains := testutil.StartDrainSocket(t, svc.config.DataDir, doc.VolumeID, "OK\n")
 	var commands atomic.Int32
 	sub, err := nc.Subscribe(ec2v1.InstanceCommandSubject(instanceID), func(msg *nats.Msg) {

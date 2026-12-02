@@ -58,7 +58,7 @@ type GetLBConfigOutput struct {
 }
 
 // HealthTarget is one backend the nginx agent actively health-checks.
-// ServerName matches sanitizeName("srv", target.Id); the agent echoes it back verbatim.
+// ServerName is targetServerName (instance and port); the agent echoes it back verbatim.
 type HealthTarget struct {
 	ServerName *string `locationName:"ServerName" type:"string"`
 	Address    *string `locationName:"Address" type:"string"`

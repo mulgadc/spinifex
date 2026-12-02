@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go"
@@ -58,7 +59,7 @@ func (d *Daemon) handleAttachVolume(ctx context.Context, msg *nats.Msg, command 
 		return respondErrorOutcome(d.node, msg, awserrors.ErrorInvalidVolumeNotFound)
 	}
 
-	if volMeta.State != "available" {
+	if volMeta.EffectiveState() != ebsmetadata.VolumeStateAvailable {
 		if volMeta.AttachedInstance == command.ID {
 			if command.AttachVolumeData.Device != "" &&
 				command.AttachVolumeData.Device != volMeta.DeviceName {
@@ -72,8 +73,22 @@ func (d *Daemon) handleAttachVolume(ctx context.Context, msg *nats.Msg, command 
 			}
 
 			// Volume is already attached to this instance (e.g. a CSI
-			// ControllerPublishVolume retry after a slow first attach).
-			// Treat as an idempotent success instead of VolumeInUse.
+			// ControllerPublishVolume retry after a slow first attach). It is
+			// an idempotent success only while the guest holds the disk and a
+			// rewrite of the attachment proves the read was durable.
+			held, err := d.vmMgr.ConfirmHeldVolume(command.ID, volumeID, volMeta.DeviceName, func() error {
+				return d.volumeService.ConfirmVolumeAttached(callerAccountID, volumeID, command.ID, volMeta.DeviceName)
+			})
+			if !held {
+				slog.ErrorContext(ctx, "AttachVolume: the document names this instance, but it holds no such disk",
+					"volumeId", volumeID, "instanceId", command.ID)
+				return respondServiceErrorOutcome(d.node, msg, volumeAttachedError(volumeID))
+			}
+			if err != nil {
+				slog.ErrorContext(ctx, "AttachVolume: could not confirm the existing attachment",
+					"volumeId", volumeID, "instanceId", command.ID, "err", err)
+				return respondServiceErrorOutcome(d.node, msg, err)
+			}
 			slog.InfoContext(ctx, "AttachVolume: volume already attached to requesting instance, returning idempotent success",
 				"volumeId", volumeID, "instanceId", command.ID, "device", volMeta.DeviceName)
 			d.respondWithVolumeAttachment(msg, volumeID, command.ID, volMeta.DeviceName, "attached")
@@ -99,6 +114,11 @@ func (d *Daemon) handleAttachVolume(ctx context.Context, msg *nats.Msg, command 
 
 	device, err := d.vmMgr.AttachVolume(ctx, instance.ID, volumeID, command.AttachVolumeData.Device)
 	if err != nil {
+		// A refusal from the attachment write carries the code the pre-check
+		// above gives for the state the volume was found in.
+		if code, ok := awserrors.ResolveErrorCode(err); ok && code != awserrors.ErrorServerInternal {
+			return respondServiceErrorOutcome(d.node, msg, err)
+		}
 		return respondErrorOutcome(d.node, msg, attachDetachErrorCode(err))
 	}
 
@@ -191,6 +211,8 @@ func attachDetachErrorCode(err error) string {
 		return awserrors.ErrorUnsupportedOperation
 	case errors.Is(err, vm.ErrAttachmentLimitExceeded):
 		return awserrors.ErrorAttachmentLimitExceeded
+	case errors.Is(err, vm.ErrVolumeInUse):
+		return awserrors.ErrorVolumeInUse
 	case errors.Is(err, vm.ErrVolumeNotAttached), errors.Is(err, vm.ErrVolumeSettling):
 		return awserrors.ErrorIncorrectState
 	case errors.Is(err, vm.ErrVolumeNotDetachable):

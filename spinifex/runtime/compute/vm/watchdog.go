@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
 	"log/slog"
 	"time"
 )
@@ -12,8 +13,9 @@ const (
 	// watchdog. Exported so tests can match production's window without
 	// repeating the literal.
 	PendingWatchdogInterval = 60 * time.Second
-	// PendingWatchdogTimeout is how long an instance may stay in
-	// Pending/Provisioning before the watchdog marks it failed.
+	// PendingWatchdogTimeout is how long a plain first launch may stay in
+	// Pending/Provisioning before the watchdog marks it failed. A launch with a
+	// longer QMP greeting allowance gets the extra time on top.
 	PendingWatchdogTimeout = 5 * time.Minute
 )
 
@@ -46,7 +48,7 @@ func (m *Manager) scanAndMarkStuckPending(now time.Time) {
 		return v.FirstLaunch &&
 			(v.Status == StatePending || v.Status == StateProvisioning) &&
 			v.Instance != nil && v.Instance.LaunchTime != nil &&
-			now.Sub(*v.Instance.LaunchTime) > PendingWatchdogTimeout
+			now.Sub(*v.Instance.LaunchTime) > pendingWatchdogBound(v)
 	})
 
 	for _, instance := range stuck {
@@ -55,4 +57,16 @@ func (m *Manager) scanAndMarkStuckPending(now time.Time) {
 			"elapsed_ms", otelsetup.Millis(now.Sub(*instance.Instance.LaunchTime)))
 		m.MarkFailed(context.Background(), instance, "launch_timeout")
 	}
+}
+
+// pendingWatchdogBound is how long v may stay pending: the plain bound, plus
+// the QMP greeting time its launch is allowed beyond the default. Called under
+// the manager lock; a held request lock means a mount is busy, so assume the cap.
+func pendingWatchdogBound(v *VM) time.Duration {
+	greeting := qmpGreetingCap
+	if v.EBSRequests.Mu.TryLock() {
+		greeting = qmpGreetingTimeout(v)
+		v.EBSRequests.Mu.Unlock()
+	}
+	return PendingWatchdogTimeout + greeting - qmp.DefaultGreetingTimeout
 }

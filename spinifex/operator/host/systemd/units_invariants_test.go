@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,14 +13,14 @@ import (
 	"time"
 )
 
-// unitsDir locates build/systemd by walking up from this test file.
+// unitsDir locates build/systemd by walking up from the package directory.
 func unitsDir(t *testing.T) string {
 	t.Helper()
-	_, self, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	dir := filepath.Dir(self)
+	dir := wd
 	for range 8 {
 		cand := filepath.Join(dir, "build", "systemd")
 		if st, err := os.Stat(cand); err == nil && st.IsDir() {
@@ -29,7 +28,7 @@ func unitsDir(t *testing.T) string {
 		}
 		dir = filepath.Dir(dir)
 	}
-	t.Fatalf("build/systemd not found above %s", self)
+	t.Fatalf("build/systemd not found above %s", wd)
 	return ""
 }
 

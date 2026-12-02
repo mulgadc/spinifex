@@ -9,13 +9,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestUpdateVolumeState_WritesDocumentNotConfig locks the single-writer
+// TestMarkVolumeAttached_WritesDocumentNotConfig locks the single-writer
 // contract: the live nbdkit VB owns config.json and rewrites it from its stale
 // in-memory State on every SaveState, so the control plane MUST persist
 // attachment state to its own document and leave config.json byte-for-byte
 // untouched. Writing State into config.json out-of-band is silently clobbered
 // under write load (the EKS-worker root-volume flip).
-func TestUpdateVolumeState_WritesDocumentNotConfig(t *testing.T) {
+func TestMarkVolumeAttached_WritesDocumentNotConfig(t *testing.T) {
 	store := objectstore.NewMemoryObjectStore()
 	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
 
@@ -26,11 +26,11 @@ func TestUpdateVolumeState_WritesDocumentNotConfig(t *testing.T) {
 	})
 	before := getStoredConfig(t, store, volumeID)
 
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, volumeID, "in-use", "i-abc", "/dev/nbd0"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, volumeID, "i-abc", "/dev/nbd0"))
 
 	after := getStoredConfig(t, store, volumeID)
 	assert.Equal(t, string(before), string(after),
-		"UpdateVolumeState must not write config.json; the live VB owns it")
+		"MarkVolumeAttached must not write config.json; the live VB owns it")
 
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, volumeID)
 	require.NoError(t, err)
@@ -39,12 +39,12 @@ func TestUpdateVolumeState_WritesDocumentNotConfig(t *testing.T) {
 	assert.Equal(t, "/dev/nbd0", meta.DeviceName)
 }
 
-// TestUpdateVolumeState_EncryptedConfigUntouched locks the corruption-safety
+// TestMarkVolumeAttached_EncryptedConfigUntouched locks the corruption-safety
 // half of the contract: config.json for an encrypted volume is a sealed blob
 // whose AES-GCM nonce is derived from its sequence number. A second out-of-band
 // writer advances the nonce and reuses it (catastrophic for AES-GCM — the
-// decrypted garbage image layers). UpdateVolumeState MUST never touch it.
-func TestUpdateVolumeState_EncryptedConfigUntouched(t *testing.T) {
+// decrypted garbage image layers). MarkVolumeAttached MUST never touch it.
+func TestMarkVolumeAttached_EncryptedConfigUntouched(t *testing.T) {
 	store := objectstore.NewMemoryObjectStore()
 	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
 
@@ -55,11 +55,11 @@ func TestUpdateVolumeState_EncryptedConfigUntouched(t *testing.T) {
 	})
 	before := getStoredConfig(t, store, volumeID)
 
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, volumeID, "in-use", "i-enc", "/dev/nbd0"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, volumeID, "i-enc", "/dev/nbd0"))
 
 	after := getStoredConfig(t, store, volumeID)
 	assert.Equal(t, string(before), string(after),
-		"UpdateVolumeState must not rewrite the sealed config.json (AES-GCM nonce reuse)")
+		"MarkVolumeAttached must not rewrite the sealed config.json (AES-GCM nonce reuse)")
 
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, volumeID)
 	require.NoError(t, err)

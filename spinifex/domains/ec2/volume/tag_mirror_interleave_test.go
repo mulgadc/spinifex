@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -13,10 +14,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// The TestCurrentBehaviour_Tagging_ tests pin how the volume tag mirror writes
-// the ebsmetadata document today. They describe current behaviour, not the
-// target design, and a failure means the behaviour changed.
 
 // interleavingStore runs between once, after the first read of key returns
 // and before the caller can write, standing in for a writer on another node.
@@ -36,10 +33,14 @@ func (s *interleavingStore) GetObject(ctx context.Context, input *s3.GetObjectIn
 	return out, err
 }
 
-// The object store offers no conditional put, so the volume mirror reads the
-// document and writes it back unchecked. A state change and a second tag
-// write that commit between that read and that write are both reverted.
-func TestCurrentBehaviour_Tagging_VolumeMirrorRevertsInterleavedWrites(t *testing.T) {
+func (s *interleavingStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
+}
+
+// A state change and a tag write that commit between the mirror's read and its
+// write are kept: the mirror's write is refused and it applies its tag again
+// to the new document.
+func TestVolumeTagMirror_KeepsInterleavedWrites(t *testing.T) {
 	ctx := context.Background()
 	store := objectstore.NewMemoryObjectStore()
 	svc := newTestVolumeServiceWithStore("ap-southeast-2a", store)
@@ -53,11 +54,12 @@ func TestCurrentBehaviour_Tagging_VolumeMirrorRevertsInterleavedWrites(t *testin
 		key:         metadataKey(t, volumeID),
 		between: func() {
 			interleaved = true
-			meta, err := other.GetVolume(ctx, testVolAccountID, volumeID)
+			_, err := other.UpdateVolume(ctx, testVolAccountID, volumeID, func(v *ebsmetadata.Volume) error {
+				v.State, v.AttachedInstance, v.AttachedAt = "in-use", "i-interleaved0001", time.Now().UTC()
+				v.Tags = map[string]string{"b": "2"}
+				return nil
+			})
 			require.NoError(t, err)
-			meta.State = "in-use"
-			meta.Tags = map[string]string{"b": "2"}
-			require.NoError(t, other.PutVolume(ctx, meta))
 		},
 	}, "test-bucket")
 
@@ -69,6 +71,7 @@ func TestCurrentBehaviour_Tagging_VolumeMirrorRevertsInterleavedWrites(t *testin
 	require.True(t, interleaved, "the concurrent write must land inside the mirror's read-then-put")
 	final, err := other.GetVolume(ctx, testVolAccountID, volumeID)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]string{"a": "1"}, final.Tags, "the interleaved tag b is lost")
-	assert.Equal(t, "available", final.State, "the interleaved state change is reverted")
+	assert.Equal(t, map[string]string{"a": "1", "b": "2"}, final.Tags, "the interleaved tag b is kept")
+	assert.Equal(t, "in-use", final.State, "the interleaved attach is kept")
+	assert.Equal(t, "i-interleaved0001", final.AttachedInstance)
 }

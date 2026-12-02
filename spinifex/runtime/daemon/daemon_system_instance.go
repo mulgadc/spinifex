@@ -20,6 +20,7 @@ import (
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/projection"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -255,10 +256,7 @@ func (d *Daemon) launchDirectSystemInstance(input *elbv2domain.SystemInstanceInp
 			poolName := aws.StringValue(allocOut.PublicIpv4Pool)
 			allocID := aws.StringValue(allocOut.AllocationId)
 
-			assocOut, assocErr := d.eipService.AssociateAddress(context.Background(), &ec2.AssociateAddressInput{
-				AllocationId:       allocOut.AllocationId,
-				NetworkInterfaceId: aws.String(instance.ENIId),
-			}, eniAccountID)
+			assocOut, assocErr := d.associateSystemEIP(allocOut.AllocationId, instance.ENIId, eniAccountID)
 			if assocErr != nil {
 				slog.Error("LaunchSystemInstance: EIP AssociateAddress failed", "instanceId", instance.ID, "allocationId", allocID, "err", assocErr)
 				if _, relErr := d.eipService.ReleaseAddress(context.Background(), &ec2.ReleaseAddressInput{
@@ -1114,3 +1112,34 @@ func buildNetcfgBlob(nics []elbv2domain.NICConfig) (string, error) {
 }
 
 var _ systeminstance.SystemInstanceLauncher = (*Daemon)(nil)
+
+// systemEIPAssociateAttempts and systemEIPAssociateDelay bound the retry of a
+// launch's own EIP association. Tests shorten the delay.
+var (
+	systemEIPAssociateAttempts = 5
+	systemEIPAssociateDelay    = 200 * time.Millisecond
+)
+
+// associateSystemEIP associates an address the launch has just allocated. A KV
+// read served by a lagging replica can miss the new record, so NotFound and
+// transient errors are retried; any other error fails at once.
+func (d *Daemon) associateSystemEIP(allocID *string, eniID, accountID string) (*ec2.AssociateAddressOutput, error) {
+	var err error
+	for attempt := 1; ; attempt++ {
+		var out *ec2.AssociateAddressOutput
+		out, err = d.eipService.AssociateAddress(context.Background(), &ec2.AssociateAddressInput{
+			AllocationId:       allocID,
+			NetworkInterfaceId: aws.String(eniID),
+		}, accountID)
+		if err == nil {
+			return out, nil
+		}
+		retryable := awserrors.IsErrorCode(err, awserrors.ErrorInvalidAllocationIDNotFound) || !awserrors.IsTerminal(err)
+		if !retryable || attempt >= systemEIPAssociateAttempts {
+			return nil, err
+		}
+		slog.Warn("LaunchSystemInstance: EIP AssociateAddress failed, retrying",
+			"allocationId", aws.StringValue(allocID), "attempt", attempt, "err", err)
+		time.Sleep(systemEIPAssociateDelay * time.Duration(attempt))
+	}
+}

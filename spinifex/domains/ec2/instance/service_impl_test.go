@@ -2144,11 +2144,12 @@ func TestModifyInstanceAttribute_ConcurrentClaimDoesNotResurrect(t *testing.T) {
 // --- TerminateStoppedInstance tests ---
 
 type fakeVolumeDeleter struct {
-	calls    []string
-	deleted  []string
-	detached []string
-	owed     []OwedUnpublish
-	err      error
+	calls     []string
+	deleted   []string
+	detached  []string
+	instances []string
+	owed      []OwedUnpublish
+	err       error
 }
 
 func (f *fakeVolumeDeleter) DeleteVolume(_ context.Context, input *ec2.DeleteVolumeInput, _ string) (*ec2.DeleteVolumeOutput, error) {
@@ -2163,7 +2164,8 @@ func (f *fakeVolumeDeleter) DeleteVolume(_ context.Context, input *ec2.DeleteVol
 
 // DeleteVolumeOnTerminate mirrors DeleteVolume's call/error bookkeeping; the
 // stopped-instance terminate path calls this instead of DeleteVolume.
-func (f *fakeVolumeDeleter) DeleteVolumeOnTerminate(_ context.Context, volumeID, _ string, owed OwedUnpublish) error {
+func (f *fakeVolumeDeleter) DeleteVolumeOnTerminate(_ context.Context, volumeID, _, instanceID string, owed OwedUnpublish) error {
+	f.instances = append(f.instances, instanceID)
 	f.owed = append(f.owed, owed)
 	f.calls = append(f.calls, volumeID)
 	if f.err != nil {
@@ -2176,7 +2178,8 @@ func (f *fakeVolumeDeleter) DeleteVolumeOnTerminate(_ context.Context, volumeID,
 // DetachVolumeOnTerminate mirrors DeleteVolumeOnTerminate's call/error
 // bookkeeping but records into detached instead of deleted; the non-DoT
 // Boot-volume branch calls this instead of deleting.
-func (f *fakeVolumeDeleter) DetachVolumeOnTerminate(_ context.Context, volumeID, _ string, owed OwedUnpublish) error {
+func (f *fakeVolumeDeleter) DetachVolumeOnTerminate(_ context.Context, volumeID, _, instanceID string, owed OwedUnpublish) error {
+	f.instances = append(f.instances, instanceID)
 	f.owed = append(f.owed, owed)
 	f.calls = append(f.calls, volumeID)
 	if f.err != nil {
@@ -3093,11 +3096,9 @@ func TestStartStoppedInstance_InstanceTypeUnknown(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error())
 	assert.Empty(t, prov.allocated, "no allocation should occur for unknown type")
 
-	// The claim removed the entry from KV before the instance-type check;
-	// the rollback must write it back so the instance is not lost.
-	assert.Contains(t, store.ClaimedStopped, id, "claim must run before the instance-type check")
-	require.NotNil(t, store.WroteStopped[id], "claimed instance must be restored to KV after a downstream failure")
-	assert.Equal(t, vm.StateStopped, store.WroteStopped[id].Status)
+	// A type this node does not offer is refused before the claim changes the record.
+	assert.Zero(t, store.ClaimAttempts, "the refusal must come before the claim")
+	assert.Contains(t, store.Stopped, id, "the instance stays claimable")
 }
 
 // A UEFI instance with no variable store pointer is refused before anything is

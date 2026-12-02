@@ -226,7 +226,7 @@ func newPendingFixture(t *testing.T) *pendingFixture {
 	for _, node := range []string{nodeA, nodeB, nodeC} {
 		f.liveness.beat(node, time.Now())
 	}
-	require.NoError(t, f.metadata.PutVolume(t.Context(), ebsmetadata.Volume{
+	require.NoError(t, f.metadata.CreateVolume(t.Context(), ebsmetadata.Volume{
 		VolumeID: pendingVolumeID, TenantID: testAccountID, CapacityGiB: 4, State: "available",
 		AvailabilityZone: "us-east-1a", ProviderHandle: "memory://volume/" + pendingVolumeID,
 	}))
@@ -1353,4 +1353,8 @@ func TestReleaseNodeClaims_FreesARestartedNodesAMIClaims(t *testing.T) {
 	ami, err = f.metadata.GetAMI(t.Context(), imageID)
 	require.NoError(t, err)
 	assert.Equal(t, ebsmetadata.AMIStateAvailable, ami.State)
+}
+
+func (s *faultStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
 }

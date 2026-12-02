@@ -48,8 +48,8 @@ func (h *ovnCreateHarness) recoverOwner(name string) fixtureOwner {
 	return owner
 }
 
-// requireHeld asserts the restarted fixture still refuses the explicit deletes
-// and still holds its VPC and subnet as dependencies.
+// requireHeld asserts the restarted fixture still refuses the listener delete
+// and still holds its VPC and subnet as dependencies. It leaves the owner live.
 func (h *ovnCreateHarness) requireHeld(owner fixtureOwner) {
 	h.t.Helper()
 	ctx := h.t.Context()
@@ -57,8 +57,6 @@ func (h *ovnCreateHarness) requireHeld(owner fixtureOwner) {
 		_, err := h.svc.DeleteListener(ctx, &elbv2.DeleteListenerInput{ListenerArn: aws.String(owner.Listener.ListenerArn)}, testAccountID)
 		requireFenceCode(h.t, err, awserrors.ErrorOperationNotPermitted)
 	}
-	_, err := h.svc.DeleteLoadBalancer(ctx, &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(owner.Root.LoadBalancerArn)}, testAccountID)
-	requireFenceCode(h.t, err, awserrors.ErrorOperationNotPermitted)
 	vpc, subnet := h.parentsBlocked()
 	assert.True(h.t, vpc, "the VPC stays a dependency")
 	assert.True(h.t, subnet, "the subnet stays a dependency")

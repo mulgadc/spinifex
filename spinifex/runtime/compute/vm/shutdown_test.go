@@ -882,7 +882,7 @@ type failingSaveRunningStore struct {
 	err error
 }
 
-func (f *failingSaveRunningStore) SaveRunningState(string, map[string]*VM) error {
+func (f *failingSaveRunningStore) SaveRunningState(string, func(func(map[string]*VM))) error {
 	return f.err
 }
 
@@ -1395,7 +1395,7 @@ type signalingStore struct {
 	onSave func()
 }
 
-func (s *signalingStore) SaveRunningState(string, map[string]*VM) error {
+func (s *signalingStore) SaveRunningState(string, func(func(map[string]*VM))) error {
 	if s.onSave != nil {
 		s.onSave()
 	}

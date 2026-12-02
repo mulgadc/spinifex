@@ -25,6 +25,17 @@ import (
 	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
 )
 
+// hideHostAWSConfig hides the shared AWS files, profile and CA bundle of the
+// host, which the store would otherwise read.
+func hideHostAWSConfig(t *testing.T) {
+	t.Helper()
+	absent := filepath.Join(t.TempDir(), "absent")
+	t.Setenv("AWS_CONFIG_FILE", absent)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", absent)
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_CA_BUNDLE", "")
+}
+
 // predastoreCLI runs spx admin s3 against the Predastore fixture, with the
 // fixture's credentials and CA and no AWS file of the host.
 type predastoreCLI struct {
@@ -39,7 +50,7 @@ func newPredastoreCLI(t *testing.T) *predastoreCLI {
 		t.Skip("starts a Predastore fixture")
 	}
 	fx := testpredastore.Start(t)
-	isolateAWSConfig(t)
+	hideHostAWSConfig(t)
 	t.Setenv("AWS_ACCESS_KEY_ID", fx.AccessKey)
 	t.Setenv("AWS_SECRET_ACCESS_KEY", fx.SecretKey)
 	ca := os.Getenv("SSL_CERT_FILE")
@@ -208,7 +219,7 @@ func TestS3LoadBucketCreationRefusedInUSEast1(t *testing.T) {
 }
 
 func TestS3DumpLoadFlagErrors(t *testing.T) {
-	isolateAWSConfig(t)
+	hideHostAWSConfig(t)
 	for name, args := range map[string][]string{
 		"bad source":    {"dump", "http://bucket"},
 		"bad rename":    {"load", "--rename", "nocolon", "-"},

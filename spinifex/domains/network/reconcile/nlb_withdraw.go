@@ -137,6 +137,11 @@ func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, g
 	if err != nil {
 		return err
 	}
+	// A deleted load balancer row also clears its weak router reference, so a
+	// router with no load balancer must hold no service port or return route.
+	if current == nil && (len(router.Ports) != 0 || len(router.StaticRoutes) != 0) {
+		return fmt.Errorf("%w: service router keeps ports or routes with no owned load balancer", ErrNLBEvidence)
+	}
 	tenant, err := w.readTenant(ctx, wd.VpcID)
 	if err != nil {
 		return err

@@ -170,6 +170,12 @@ func TestGuardedNLBWriter_UnpublishDecisions(t *testing.T) {
 			rx.lbs = []ovn.NLBLoadBalancer{{UUID: "lb-1", ExternalIDs: map[string]string{nlbKeyScope: rx.routers[0].Name, nlbKeyDigest: "d"}}}
 			rx.routers[0].LoadBalancer = []string{"lb-1"}
 		}), marked(4), grant, ErrNLBEvidence},
+		"seed with a service port": {seed(func(rx *fakeReceiver) { rx.routers[0].Ports = []string{"service-port"} }), marked(4), grant, ErrNLBEvidence},
+		"seed with a return route": {seed(func(rx *fakeReceiver) { rx.routers[0].StaticRoutes = []string{"return-route"} }), marked(4), grant, ErrNLBEvidence},
+		"realized load balancer row deleted": {live(func(rx *fakeReceiver) {
+			rx.lbs, rx.routers[0].LoadBalancer = nil, nil
+			rx.routers[0].Ports = []string{"service-port"}
+		}), marked(4), grant, ErrNLBEvidence},
 		"seed with a published VIP": {seed(func(rx *fakeReceiver) {
 			published(rx, *nlbCandidate(3))
 			rx.ports[len(rx.ports)-1].Options = proxyOptions(*nlbCandidate(3), "10.81.1.4")
@@ -266,19 +272,27 @@ func TestGuardedNLBWriter_UnpublishReplay(t *testing.T) {
 		grant NLBGrant
 		want  error
 	}{
-		"same grant, retained effect":             {retained(), marked(4), recorded, nil},
-		"newer grant, retained effect":            {retained(), marked(4), at("node-2", 41), nil},
-		"same grant, no load balancer":            {seedDerived(), marked(4), recorded, nil},
-		"newer grant, no load balancer":           {seedDerived(), marked(4), at("node-2", 41), nil},
-		"older grant":                             {retained(), marked(4), at("node-1", 39), ErrNLBOlder},
-		"same generation, other holder":           {retained(), marked(4), at("node-2", 40), ErrNLBOlder},
-		"later marked revision":                   {retained(), marked(5), recorded, ErrNLBEvidence},
-		"earlier marked revision":                 {retained(), marked(3), recorded, ErrNLBEvidence},
-		"another allocation":                      {retained(), func() NLBWithdrawal { wd := marked(4); wd.AllocationToken += "-reused"; return wd }(), recorded, ErrNLBEvidence},
-		"route reopened":                          {unpublishedAt(livePublished(), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
-		"responder reopened":                      {retained().withProxy("10.81.1.77 10.81.1.4"), marked(4), recorded, ErrNLBEvidence},
-		"route-only reopened":                     {unpublishedAt(livePublished().withProxy("10.81.1.77"), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
-		"load balancer detached":                  {edited(retained(), func(rx *fakeReceiver) { rx.routers[0].LoadBalancer = nil }), marked(4), recorded, ErrNLBEvidence},
+		"same grant, retained effect":   {retained(), marked(4), recorded, nil},
+		"newer grant, retained effect":  {retained(), marked(4), at("node-2", 41), nil},
+		"same grant, no load balancer":  {seedDerived(), marked(4), recorded, nil},
+		"newer grant, no load balancer": {seedDerived(), marked(4), at("node-2", 41), nil},
+		"older grant":                   {retained(), marked(4), at("node-1", 39), ErrNLBOlder},
+		"same generation, other holder": {retained(), marked(4), at("node-2", 40), ErrNLBOlder},
+		"later marked revision":         {retained(), marked(5), recorded, ErrNLBEvidence},
+		"earlier marked revision":       {retained(), marked(3), recorded, ErrNLBEvidence},
+		"another allocation":            {retained(), func() NLBWithdrawal { wd := marked(4); wd.AllocationToken += "-reused"; return wd }(), recorded, ErrNLBEvidence},
+		"route reopened":                {unpublishedAt(livePublished(), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
+		"responder reopened":            {retained().withProxy("10.81.1.77 10.81.1.4"), marked(4), recorded, ErrNLBEvidence},
+		"route-only reopened":           {unpublishedAt(livePublished().withProxy("10.81.1.77"), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
+		"load balancer detached":        {edited(retained(), func(rx *fakeReceiver) { rx.routers[0].LoadBalancer = nil }), marked(4), recorded, ErrNLBEvidence},
+		"retained load balancer row deleted, service port kept": {edited(retained(), func(rx *fakeReceiver) {
+			rx.lbs, rx.routers[0].LoadBalancer = nil, nil
+			rx.routers[0].Ports = []string{"service-port"}
+		}), marked(4), recorded, ErrNLBEvidence},
+		"retained load balancer row deleted, return route kept": {edited(retained(), func(rx *fakeReceiver) {
+			rx.lbs, rx.routers[0].LoadBalancer = nil, nil
+			rx.routers[0].StaticRoutes = []string{"return-route"}
+		}), marked(4), recorded, ErrNLBEvidence},
 		"retained load balancer without a digest": {edited(retained(), func(rx *fakeReceiver) { delete(rx.lbs[0].ExternalIDs, nlbKeyDigest) }), marked(4), recorded, ErrNLBEvidence},
 		"stamp without a grant":                   {edited(retained(), func(rx *fakeReceiver) { rx.routers[0].ExternalIDs[nlbKeyGrantHolder] = "" }), marked(4), at("node-2", 41), ErrNLBEvidence},
 		"recreated stream, newer grant":           {retained(), marked(4), NLBGrant{Token: at("node-2", 41).Token, Stream: kvsync.StreamStamp{Stream: testStream.Stream, Created: testStream.Created.Add(time.Hour)}}, ErrNLBEvidence},

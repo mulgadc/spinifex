@@ -148,7 +148,7 @@ func (f *fakeQEMU) exit(gen int) {
 	}
 	_ = f.child.Process.Kill()
 	_ = hostprocess.WaitForProcessExit(f.child.Process.Pid, 5*time.Second)
-	_ = hostprocess.RemovePidFile(f.instanceID)
+	_ = hostprocess.RemoveGuestPid(f.instanceID)
 	_ = f.ln.Close()
 	for _, c := range f.conns {
 		_ = c.Close()

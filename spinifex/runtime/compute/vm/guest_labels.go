@@ -1,0 +1,256 @@
+package vm
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
+)
+
+// guestDirMode matches RuntimeDir, so the services that read guest sockets
+// there keep their access. The guest's pair, not the mode, keeps guests out.
+const guestDirMode = 0o770
+
+// assignGuestPair gives the instance a new pair before its volumes mount, and
+// puts the guest's image label on each mount request so the export owner
+// labels the export.
+func (m *Manager) assignGuestPair(instance *VM) error {
+	labels := m.deps.GuestLabels
+	if !labels.Active() {
+		return nil
+	}
+	p, err := labels.Allocate(instance.ID)
+	if err != nil {
+		return fmt.Errorf("allocate SELinux pair: %w", err)
+	}
+	label := selinux.ImageLabel(p)
+	instance.EBSRequests.Mu.Lock()
+	for i := range instance.EBSRequests.Requests {
+		instance.EBSRequests.Requests[i].ExportLabel = label
+	}
+	instance.EBSRequests.Mu.Unlock()
+	return nil
+}
+
+// guestPair returns the pair the guest runs with. ok is false where sVirt is
+// inactive, and for a live guest found running with no pair.
+func (m *Manager) guestPair(id string) (selinux.Pair, bool) {
+	labels := m.deps.GuestLabels
+	if !labels.Active() {
+		return selinux.Pair{}, false
+	}
+	return labels.Held(id)
+}
+
+// exportLabel is the label a new export for the running guest must carry, or
+// "" when the guest has no pair.
+func (m *Manager) exportLabel(id string) string {
+	if p, ok := m.guestPair(id); ok {
+		return selinux.ImageLabel(p)
+	}
+	return ""
+}
+
+// prepareGuestDir makes an empty runtime directory for the guest. With a pair,
+// the directory carries it, so each file QEMU creates in it carries it too.
+func (m *Manager) prepareGuestDir(id string, p selinux.Pair, labelled bool) error {
+	dir, err := hostprocess.GuestDir(id)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clear guest directory: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), guestDirMode); err != nil {
+		return fmt.Errorf("create guest directory root: %w", err)
+	}
+	if err := os.Mkdir(dir, guestDirMode); err != nil {
+		return fmt.Errorf("create guest directory: %w", err)
+	}
+	if !labelled {
+		return nil
+	}
+	if err := m.deps.GuestLabels.Labeler().SetFileLabel(dir, selinux.RunDirLabel(p)); err != nil {
+		return fmt.Errorf("label guest directory %s: %w", dir, err)
+	}
+	return nil
+}
+
+// labelGuestFiles gives the guest's pair to each file QEMU opens that QEMU
+// does not create, and confirms each EBS export carries it. It creates the
+// console log, so the log carries the pair before QEMU opens it.
+func (m *Manager) labelGuestFiles(cfg *Config, requests []EBSRequest, p selinux.Pair) error {
+	l := m.deps.GuestLabels.Labeler()
+	image := selinux.ImageLabel(p)
+	set := func(path, label string) error {
+		if err := l.SetFileLabel(path, label); err != nil {
+			return fmt.Errorf("label %s: %w", path, err)
+		}
+		return nil
+	}
+
+	if cfg.ConsoleLogPath != "" {
+		f, err := os.OpenFile(cfg.ConsoleLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+		if err != nil {
+			return fmt.Errorf("create console log: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("create console log: %w", err)
+		}
+		if err := set(cfg.ConsoleLogPath, image); err != nil {
+			return err
+		}
+	}
+	for _, fw := range cfg.FwCfg {
+		if err := set(fw.File, image); err != nil {
+			return err
+		}
+	}
+	for _, d := range cfg.Drives {
+		if d.File == "" {
+			continue
+		}
+		// The UEFI store directories are created at runtime, so no relabel
+		// gives them the type that lets svirt_t reach the store.
+		if d.If == "pflash" {
+			instanceDir := filepath.Dir(d.File)
+			for _, dir := range []string{filepath.Dir(instanceDir), instanceDir} {
+				if err := set(dir, selinux.UEFIDirLabel); err != nil {
+					return err
+				}
+			}
+		}
+		if err := set(d.File, image); err != nil {
+			return err
+		}
+	}
+	for _, req := range requests {
+		path, err := exportPath(req)
+		if err != nil {
+			return err
+		}
+		if err := selinux.CheckExport(l, path, p); err != nil {
+			return fmt.Errorf("volume %s: %w", req.Name, err)
+		}
+	}
+	return nil
+}
+
+// exportPath is the socket or device a guest opens for req. A TCP export has
+// no file to carry a label, so no guest under sVirt can use one.
+func exportPath(req EBSRequest) (string, error) {
+	kind, err := classifyVolumeExport(req)
+	if err != nil {
+		return "", err
+	}
+	if kind == volumeExportBlock {
+		return req.BlockDevice, nil
+	}
+	serverType, path, _, _, err := nbd.ParseNBDURI(req.NBDURI)
+	if err != nil {
+		return "", err
+	}
+	if serverType != "unix" {
+		return "", fmt.Errorf("volume %s: a TCP NBD export cannot carry an SELinux label; use the socket transport", req.Name)
+	}
+	return path, nil
+}
+
+// checkHotAttachExport confirms a hot-attached export carries the running
+// guest's pair before QEMU opens it.
+func (m *Manager) checkHotAttachExport(instanceID string, req EBSRequest) error {
+	p, ok := m.guestPair(instanceID)
+	if !ok {
+		return nil
+	}
+	path, err := exportPath(req)
+	if err != nil {
+		return err
+	}
+	return selinux.CheckExport(m.deps.GuestLabels.Labeler(), path, p)
+}
+
+// startCommand starts QEMU with the process label, or with no change when the
+// label is empty.
+func (m *Manager) startCommand(cmd *exec.Cmd, label string) error {
+	if label == "" {
+		return cmd.Start()
+	}
+	return m.deps.GuestLabels.Labeler().StartLabelled(cmd, label)
+}
+
+// adoptGuestPair records the pair of a live guest found after a daemon
+// restart, so the pair stays held after the guest's process ends.
+func (m *Manager) adoptGuestPair(id string, pid int) {
+	labels := m.deps.GuestLabels
+	if !labels.Active() || pid <= 0 {
+		return
+	}
+	p, ok := selinux.PidPair(labels.ProcRoot(), pid)
+	if !ok {
+		slog.Warn("Live guest runs with no SELinux pair; it gets one at its next start",
+			"instanceId", id, "pid", pid)
+		return
+	}
+	if err := labels.Adopt(id, p); err != nil {
+		slog.Error("Failed to record the SELinux pair of a live guest", "instanceId", id, "pid", pid, "err", err)
+	}
+}
+
+// retireGuest gives up the guest's pair and removes its runtime directory.
+// Release closes the files of a pair no live process holds, so the files of a
+// QEMU still exiting are closed by a later sweep, and its directory is kept.
+func (m *Manager) retireGuest(id string) {
+	if err := m.deps.GuestLabels.Release(id); err != nil {
+		slog.Warn("Failed to close the files of a released SELinux pair", "instanceId", id, "err", err)
+	}
+	if pid, err := hostprocess.ReadGuestPid(id); err == nil && hostprocess.ProcessAlive(pid) {
+		slog.Warn("QEMU still alive; keeping its runtime directory", "instanceId", id, "pid", pid)
+		return
+	}
+	dir, err := hostprocess.GuestDir(id)
+	if err == nil {
+		err = os.RemoveAll(dir)
+	}
+	if err != nil {
+		slog.Warn("Failed to remove guest runtime directory", "instanceId", id, "err", err)
+	}
+}
+
+// iscsiByPath matches the by-path links of iSCSI block exports.
+const iscsiByPath = "/dev/disk/by-path/*-iscsi-*"
+
+// NewGuestLabels returns the pair allocator for the guests on this node. Its
+// lock file is in runtimeDir, and dataDir holds the UEFI stores.
+func NewGuestLabels(l selinux.Labeler, runtimeDir, dataDir string) *selinux.Allocator {
+	return selinux.NewAllocator(l, filepath.Join(runtimeDir, "svirt.lock"), qemuProcRoot, func() []selinux.Object {
+		return guestLabelObjects(runtimeDir, dataDir, nbd.NBDSocketDir(), iscsiByPath)
+	})
+}
+
+// guestLabelObjects lists every file that can carry a guest's pair. The daemon
+// owns the guest directories, console logs, fw_cfg blobs and UEFI stores; the
+// EBS providers own the volume exports.
+func guestLabelObjects(runtimeDir, dataDir, nbdDir, blockGlob string) []selinux.Object {
+	var objects []selinux.Object
+	add := func(pattern string, owned bool) {
+		matches, _ := filepath.Glob(pattern)
+		for _, path := range matches {
+			objects = append(objects, selinux.Object{Path: path, Owned: owned})
+		}
+	}
+	guests := filepath.Join(runtimeDir, hostprocess.GuestDirName)
+	add(filepath.Join(guests, "*"), true)
+	add(filepath.Join(guests, "*", "*"), true)
+	add(filepath.Join(runtimeDir, "console-*"), true)
+	add(filepath.Join(runtimeDir, "fwcfg-*"), true)
+	add(filepath.Join(dataDir, uefiStoreDirName, "*", uefiVarsFileName), true)
+	add(filepath.Join(nbdDir, "nbd-*.sock"), false)
+	add(blockGlob, false)
+	return objects
+}

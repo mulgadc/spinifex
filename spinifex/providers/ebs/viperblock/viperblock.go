@@ -26,6 +26,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	"github.com/mulgadc/viperblock/types"
 	"github.com/mulgadc/viperblock/viperblock"
 	"github.com/mulgadc/viperblock/viperblock/backends/s3"
@@ -208,6 +209,10 @@ type Config struct {
 	// at a fabricated directory.
 	procRoot string
 
+	// labeler labels export sockets for the guest that opens them. Nil means
+	// the running kernel.
+	labeler selinux.Labeler
+
 	// terminateNbdkit overrides how a reaped nbdkit is sent SIGTERM. Nil means
 	// sigtermProcess. Tests whose /proc entries are fabricated inject here, so a
 	// fake PID never reaches a real process.
@@ -356,6 +361,26 @@ func (cfg *Config) procScanRoot() string {
 		return "/proc"
 	}
 	return cfg.procRoot
+}
+
+// exportLabeler returns cfg.labeler, or the running kernel's.
+func (cfg *Config) exportLabeler() selinux.Labeler {
+	if cfg.labeler != nil {
+		return cfg.labeler
+	}
+	return selinux.Host{}
+}
+
+// abortExport stops an nbdkit whose export cannot be published and removes its
+// socket, so no export is left that the provider does not track.
+func (cfg *Config) abortExport(ctx context.Context, pid int, socket string) {
+	hostprocess.TerminateProcess(pid, cfg.exportSealGrace())
+	if err := hostprocess.ForceKillProcess(pid, cfg.exportKillWait()); err != nil {
+		slog.ErrorContext(ctx, "ebs.mount: nbdkit of a failed publish did not exit", "pid", pid, "err", err)
+	}
+	if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
+		slog.ErrorContext(ctx, "ebs.mount: cannot remove the socket of a failed publish", "socket", socket, "err", err)
+	}
 }
 
 // terminateProcess sends pid SIGTERM through cfg.terminateNbdkit, or the real

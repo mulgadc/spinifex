@@ -81,7 +81,7 @@ else
     fail "did not install the module (rc $RC): $(cat "$CALLS") $OUT"
 fi
 for path in /var/lib/spinifex/wait-for-nats.sh /var/lib/spinifex/nats-js-watchdog.sh /swapfile /etc/ipsec.secrets \
-    /usr/local/bin/spx /run/spinifex /run/spinifex/nbd; do
+    /usr/local/bin/spx /run/spinifex /run/spinifex/nbd /var/lib/spinifex/uefi; do
     if grep '^restorecon -F -i ' "$CALLS" | tr ' ' '\n' | grep -qx "$path"; then
         pass "relabels $path"
     else
@@ -143,6 +143,16 @@ for re in '/run/spinifex/.+' '/var/lib/spinifex/uefi/.+'; do
         pass "the module gives $re the <<none>> context"
     else
         fail "the module does not give $re the <<none>> context"
+    fi
+done
+
+# Guest QEMU in svirt_t needs these to reach its UEFI store and its volumes.
+for rule in '(filecon "/var/lib/spinifex/uefi" dir (system_u object_r virt_image_t ((s0) (s0))))' \
+    '(allow svirt_t unconfined_service_t (unix_stream_socket (connectto)))'; do
+    if grep -qxF "$rule" "$BUILD/selinux/spinifex.cil"; then
+        pass "the module has $rule"
+    else
+        fail "the module does not have $rule"
     fi
 done
 

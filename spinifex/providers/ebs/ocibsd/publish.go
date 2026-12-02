@@ -9,6 +9,7 @@ import (
 	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/cloud/oci"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 )
 
 func targetOf(a oci.VolumeAttachment) Target {
@@ -109,6 +110,14 @@ func (p *Provider) publishVolume(ctx context.Context, req ebsprovider.PublishVol
 	if err != nil {
 		return nil, fmt.Errorf("%w: log in to volume %s: %w", ebsprovider.ErrUnavailable, req.VolumeID, err)
 	}
+	// A device the guest cannot open is not published: the session goes, and
+	// the attachment stays for a retry to reuse, as after a failed login.
+	if err := selinux.LabelExport(p.labeler(), device, req.Label); err != nil {
+		if lerr := p.cfg.Initiator.Logout(ctx, targetOf(ready)); lerr != nil {
+			slog.ErrorContext(ctx, "ocibsd: log out after a failed label", "volume", req.VolumeID, "err", lerr)
+		}
+		return nil, fmt.Errorf("label volume %s: %w", req.VolumeID, err)
+	}
 	return &ebsprovider.PublishedVolume{
 		VolumeID: req.VolumeID,
 		NodeID:   req.NodeID,
@@ -201,6 +210,10 @@ func (p *Provider) UnpublishVolume(ctx context.Context, req ebsprovider.Unpublis
 	for _, a := range attached {
 		if a.InstanceID != p.cfg.InstanceID {
 			continue
+		}
+		// A device that outlives a failed logout must open to no later guest.
+		if err := selinux.CloseExport(p.labeler(), ByPathDevice(targetOf(a))); err != nil {
+			slog.WarnContext(ctx, "ocibsd: cannot close the device label", "volume", req.VolumeID, "err", err)
 		}
 		if err := p.cfg.Initiator.Logout(ctx, targetOf(a)); err != nil {
 			return nil, fmt.Errorf("%w: log out of volume %s: %w", ebsprovider.ErrUnavailable, req.VolumeID, err)

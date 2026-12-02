@@ -176,7 +176,7 @@ func (m *Manager) relaunchGuest(ctx context.Context, instance *VM) (int64, error
 	}
 	fresh, err := newQMPClientWithHandshake(ctx, instance)
 	if err != nil {
-		if pid, pidErr := hostprocess.ReadPidFile(instance.ID); pidErr == nil && pid > 0 {
+		if pid, pidErr := hostprocess.ReadGuestPid(instance.ID); pidErr == nil && pid > 0 {
 			_ = hostprocess.ForceKillProcess(pid, relaunchKillTimeout)
 		}
 		return 0, fmt.Errorf("%w: connect QMP: %w", errRelaunchFailed, err)
@@ -194,7 +194,7 @@ func (m *Manager) relaunchGuest(ctx context.Context, instance *VM) (int64, error
 // endQEMUForRelaunch ends the guest's process and waits until it has exited,
 // so its NBD connections are closed before the replacement opens them.
 func (m *Manager) endQEMUForRelaunch(ctx context.Context, instance *VM) error {
-	pid, _ := hostprocess.ReadPidFile(instance.ID)
+	pid, _ := hostprocess.ReadGuestPid(instance.ID)
 	// Disown it first: its exit is the reboot's doing, not a crash.
 	instance.qemuPID.Store(0)
 
@@ -297,7 +297,7 @@ func (m *Manager) captureBootDiagnostics(ctx context.Context, instance *VM, reas
 	pid := instance.qemuPID.Load()
 	if pid == 0 {
 		// A process adopted across a daemon restart has no waiter, only a pid file.
-		if p, err := hostprocess.ReadPidFile(instance.ID); err == nil {
+		if p, err := hostprocess.ReadGuestPid(instance.ID); err == nil {
 			pid = int64(p)
 		}
 	}

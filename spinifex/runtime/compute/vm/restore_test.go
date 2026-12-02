@@ -709,7 +709,7 @@ func TestKillOrphanedQEMU(t *testing.T) {
 		ok := killOrphanedQEMU(&VM{ID: "i-dead"})
 
 		assert.True(t, ok, "WaitForProcessExit returns nil for an already-dead pid; caller proceeds with relaunch")
-		_, readErr := hostprocess.ReadPidFile("i-dead")
+		_, readErr := hostprocess.ReadGuestPid("i-dead")
 		assert.Error(t, readErr, "PID file must be removed after a successful wait")
 	})
 
@@ -735,7 +735,7 @@ func TestKillOrphanedQEMU(t *testing.T) {
 		ok := killOrphanedQEMU(&VM{ID: "i-real"})
 
 		assert.True(t, ok, "SIGKILLing the live subprocess must report success")
-		_, readErr := hostprocess.ReadPidFile("i-real")
+		_, readErr := hostprocess.ReadGuestPid("i-real")
 		assert.Error(t, readErr, "PID file must be removed on the success path")
 	})
 }

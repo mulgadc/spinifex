@@ -172,7 +172,7 @@ const fencedQEMUKillTimeout = 10 * time.Second
 // graceful shutdown has nothing to flush to, and while it waits the guest's taps
 // and process outlive its ownership as a survivor starts it again.
 func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
-	pid, err := hostprocess.ReadPidFile(instance.ID)
+	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err != nil || pid <= 0 {
 		// No PID to kill, so ask QEMU itself; quit skips the guest's shutdown.
 		// Without a PID, only an answered quit shows the guest is going.
@@ -190,7 +190,7 @@ func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
 		return true
 	}
 	if hostprocess.ProcessExited(pid) {
-		_ = hostprocess.RemovePidFile(instance.ID)
+		_ = hostprocess.RemoveGuestPid(instance.ID)
 		return true
 	}
 	if err := hostprocess.ForceKillProcess(pid, fencedQEMUKillTimeout); err != nil {
@@ -198,7 +198,7 @@ func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
 			"instanceId", instance.ID, "pid", pid, "err", err)
 		return false
 	}
-	_ = hostprocess.RemovePidFile(instance.ID)
+	_ = hostprocess.RemoveGuestPid(instance.ID)
 	return true
 }
 

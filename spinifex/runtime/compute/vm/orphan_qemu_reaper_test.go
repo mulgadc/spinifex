@@ -44,7 +44,7 @@ func TestOrphanQEMUReaper(t *testing.T) {
 		assert.Equal(t, 1, reaped, "the orphan QEMU for a terminated instance must be reaped")
 		assert.False(t, hostprocess.ProcessAlive(pid),
 			"a terminated instance must have no surviving process — otherwise it holds OVN ports ")
-		_, perr := hostprocess.ReadPidFile(id)
+		_, perr := hostprocess.ReadGuestPid(id)
 		assert.Error(t, perr, "the PID file must be removed after reaping")
 	})
 
@@ -66,7 +66,7 @@ func TestOrphanQEMUReaper(t *testing.T) {
 		reaped, err := reaper.Sweep(context.Background())
 		require.NoError(t, err)
 		assert.Zero(t, reaped, "a dead process is not a reap")
-		_, perr := hostprocess.ReadPidFile(id)
+		_, perr := hostprocess.ReadGuestPid(id)
 		assert.Error(t, perr, "the stale PID file must be cleaned up")
 	})
 

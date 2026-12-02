@@ -22,6 +22,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	vbtypes "github.com/mulgadc/viperblock/types"
 	"github.com/mulgadc/viperblock/viperblock"
 	"github.com/nats-io/nats.go"
@@ -1645,8 +1646,9 @@ type unmountResult struct {
 
 // mountVolume starts (or fails to start) nbdkit for volumeName and registers
 // the result in cfg.MountedVolumes; it does not publish a response, that stays
-// with the caller.
-func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName string, readOnly bool) (mountResult, error) {
+// with the caller. A non-empty label is the SELinux label of the guest that
+// opens the export: the socket carries it before mountVolume returns.
+func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName string, readOnly bool, label string) (mountResult, error) {
 	// A volume this node already exports must not get a second nbdkit, which
 	// is the double-writer hazard the provider boundary exists to prevent: a
 	// retried publish racing a fresh one would otherwise start two exports.
@@ -1667,9 +1669,18 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 				err := fmt.Errorf("volume %s is already mounted read_only=%t on this node: %w", volumeName, mv.ReadOnly, errReadOnlyMismatch)
 				return mountResult{Error: err.Error()}, err
 			}
+			// The guest that opens it now may not be the one it was labelled for.
+			if err := selinux.LabelExport(cfg.exportLabeler(), mv.Socket, label); err != nil {
+				return mountResult{Error: err.Error()}, err
+			}
 			slog.InfoContext(ctx, "ebs.mount: already mounted, returning existing export", "volume", volumeName, "uri", mv.NBDURI)
 			return mountResult{URI: mv.NBDURI, Mounted: true}, nil
 		}
+	}
+
+	if cfg.NBDTransport == NBDTransportTCP && label != "" {
+		err := fmt.Errorf("volume %s: a TCP export cannot carry an SELinux label; use the socket transport", volumeName)
+		return mountResult{Error: err.Error()}, err
 	}
 
 	// Clear any receipt left by a previous mount before anything else can
@@ -1842,6 +1853,13 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		}
 		if err := os.Chmod(nbdSocket, 0770); err != nil { //nolint:gosec // socket needs group-write for cross-service access
 			slog.WarnContext(ctx, "Failed to chmod NBD socket", "socket", nbdSocket, "err", err)
+		}
+		// Only this process's user owns the socket, so only it can relabel it.
+		if err := selinux.LabelExport(cfg.exportLabeler(), nbdSocket, label); err != nil {
+			readySpan.End()
+			cfg.abortExport(ctx, pid, nbdSocket)
+			ebsResponse.Error = err.Error()
+			return ebsResponse, err
 		}
 	}
 
@@ -2041,7 +2059,7 @@ func handlePublishVolume(ctx context.Context, cfg *Config, nc *nats.Conn, msg *n
 	}
 	// mountVolume returns a live entry's export, and drops and remounts one
 	// whose export has died, so a republish never hands back a dead URI.
-	mountResp, err := mountVolume(ctx, cfg, nc, req.VolumeID, req.ReadOnly)
+	mountResp, err := mountVolume(ctx, cfg, nc, req.VolumeID, req.ReadOnly, req.Label)
 	if err != nil {
 		respondProvider(ctx, msg, ebsprovider.PublishVolumeResponse{Versioned: v, Error: publishError(req.SchemaVersion, req.VolumeID, err)})
 		return

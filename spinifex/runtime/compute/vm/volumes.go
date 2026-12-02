@@ -113,8 +113,9 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	}
 
 	ebsRequest := EBSRequest{
-		Name:       volumeID,
-		DeviceName: device,
+		Name:        volumeID,
+		DeviceName:  device,
+		ExportLabel: m.exportLabel(instance.ID),
 	}
 
 	if m.deps.VolumeMounter == nil {
@@ -137,6 +138,11 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	kind, err := classifyVolumeExport(ebsRequest)
 	if err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: invalid volume export", "volumeId", volumeID, "err", err)
+		_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
+		return "", fmt.Errorf("volume export: %w", err)
+	}
+	if err := m.checkHotAttachExport(instance.ID, ebsRequest); err != nil {
+		slog.ErrorContext(ctx, "AttachVolume: export not labelled for the guest", "volumeId", volumeID, "err", err)
 		_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
 		return "", fmt.Errorf("volume export: %w", err)
 	}
@@ -495,7 +501,7 @@ const fencedGuestProbeTimeout = 2 * time.Second
 // PID file, as the fence's QMP quit path leaves it, the guest counts as gone
 // only when its QMP socket no longer answers.
 func fencedGuestGone(ctx context.Context, instance *VM) bool {
-	pid, err := hostprocess.ReadPidFile(instance.ID)
+	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err == nil {
 		return hostprocess.ProcessExited(pid)
 	}

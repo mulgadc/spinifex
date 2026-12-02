@@ -41,27 +41,41 @@ func scanLiveQEMUPIDs(procRoot string) ([]int, error) {
 	return pids, nil
 }
 
-// pidFileOwners reads every "<instance-id>.pid" file in runtimeDir and
-// returns the PID -> instance ID it names, regardless of whether that
+// pidFileOwners reads every "<instance-id>.pid" file in runtimeDir and in
+// each guest directory under it, and returns the PID -> instance ID it names, regardless of whether that
 // instance still exists in Snapshot(). QEMU itself writes these via
 // -pidfile, so an entry here is a claim this daemon made at some point --
 // not necessarily one it still stands behind.
 func pidFileOwners(runtimeDir string) map[int]string {
 	owners := make(map[int]string)
-	entries, err := os.ReadDir(runtimeDir)
+	addPidFiles(owners, runtimeDir)
+	guests, err := os.ReadDir(filepath.Join(runtimeDir, hostprocess.GuestDirName))
 	if err != nil {
 		return owners
+	}
+	for _, guest := range guests {
+		if guest.IsDir() {
+			addPidFiles(owners, filepath.Join(runtimeDir, hostprocess.GuestDirName, guest.Name()))
+		}
+	}
+	return owners
+}
+
+// addPidFiles records the owner of each <id>.pid file directly in dir.
+func addPidFiles(owners map[int]string, dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
 	}
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".pid")
 		if !ok {
 			continue
 		}
-		if pid, err := hostprocess.ReadPidFileFrom(runtimeDir, id); err == nil {
+		if pid, err := hostprocess.ReadPidFileFrom(dir, id); err == nil {
 			owners[pid] = id
 		}
 	}
-	return owners
 }
 
 // qemuOrphan is a live QEMU PID with no matching instance in

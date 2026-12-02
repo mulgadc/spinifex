@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/mulgadc/spinifex/spinifex/operator/s3dump"
+	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 	"github.com/mulgadc/spinifex/tests/e2e/harness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -80,9 +83,9 @@ func runS3DumpLoad(t *testing.T, fix *Fixture) {
 	id := time.Now().UnixNano()
 	name := func(role string) string { return fmt.Sprintf("s3dl-%s-%d", role, id) }
 	srcA, srcB, marker := name("a"), name("b"), name("m")
-	copyA, copyB, filtered, piped, markerCopy := name("a-copy"), name("b-copy"), name("f"), name("p"), name("m-copy")
+	copyA, copyB, filtered, piped, markerCopy, slashCopy := name("a-copy"), name("b-copy"), name("f"), name("p"), name("m-copy"), name("s-copy")
 	t.Cleanup(func() {
-		for _, b := range []string{srcA, srcB, marker, copyA, copyB, filtered, piped, markerCopy} {
+		for _, b := range []string{srcA, srcB, marker, copyA, copyB, filtered, piped, markerCopy, slashCopy} {
 			removeBucket(t, cli, b)
 		}
 	})
@@ -159,13 +162,17 @@ func runS3DumpLoad(t *testing.T, fix *Fixture) {
 	harness.Step(t, "6. dump to stdout piped into load from stdin")
 	dump := harness.SpxCmd("admin", "s3", "dump", "s3://"+srcA+"/nested")
 	load := harness.SpxCmd("admin", "s3", "load", "-", "--rename", srcA+":"+piped)
-	pipe, err := dump.StdoutPipe()
+	// An OS pipe joins the two processes directly, as a shell pipe does, so
+	// each one sees the other exit.
+	pr, pw, err := os.Pipe()
 	require.NoError(t, err)
-	load.Stdin = pipe
+	dump.Stdout, load.Stdin = pw, pr
 	var dumpErr, loadOut, loadErr bytes.Buffer
 	dump.Stderr, load.Stdout, load.Stderr = &dumpErr, &loadOut, &loadErr
 	require.NoError(t, load.Start())
 	require.NoError(t, dump.Start())
+	require.NoError(t, pr.Close())
+	require.NoError(t, pw.Close())
 	dumpCode, loadCode := exitCode(t, dump.Wait()), exitCode(t, load.Wait())
 	t.Logf("$ spx admin s3 dump s3://%s/nested | spx admin s3 load - --rename %s:%s\ndump exit %d, stderr:\n%sload exit %d, stdout:\n%sstderr:\n%s",
 		srcA, srcA, piped, dumpCode, dumpErr.String(), loadCode, loadOut.String(), loadErr.String())
@@ -175,7 +182,7 @@ func runS3DumpLoad(t *testing.T, fix *Fixture) {
 	assert.Equal(t, "Loaded 1 objects, skipped 0, created 1 buckets.\n", loadOut.String())
 	compareObject(t, cli, srcA, piped, "nested/deep/b.bin")
 
-	harness.Step(t, "7. a directory marker key (evidence only: Predastore's trailing slash is a known issue)")
+	harness.Step(t, "7. a directory marker key: Predastore drops the final /, so load refuses such a key")
 	_, err = cli.CreateBucket(&s3.CreateBucketInput{Bucket: aws.String(marker)})
 	require.NoError(t, err)
 	putSeed(t, cli, marker, s3DumpObject{key: "dir/", body: []byte{}})
@@ -186,6 +193,21 @@ func runS3DumpLoad(t *testing.T, fix *Fixture) {
 	runSpx(t, nil, "admin", "s3", "load", markerArchive, "--rename", marker+":"+markerCopy)
 	logListing(t, cli, markerCopy)
 
+	// Predastore cannot hold "dir/", so an archive from another store that has
+	// one is refused before any write, and --exclude "*/" loads the rest.
+	slashArchive := filepath.Join(dir, "slash.tar")
+	writeSlashArchive(t, slashArchive)
+	res = runSpx(t, nil, "admin", "s3", "load", slashArchive, "--rename", "slash:"+slashCopy)
+	assert.NotEqual(t, 0, res.code)
+	assert.Contains(t, res.stderr, "the store drops the final / of a key")
+	assert.Contains(t, res.stderr, "slash/dir/")
+	_, err = cli.HeadBucket(&s3.HeadBucketInput{Bucket: aws.String(slashCopy)})
+	require.Error(t, err, "the refused load creates no bucket")
+	res = runSpx(t, nil, "admin", "s3", "load", slashArchive, "--rename", "slash:"+slashCopy, "--exclude", "*/")
+	require.Equal(t, 0, res.code)
+	assert.Equal(t, "Loaded 1 objects, skipped 0, created 1 buckets.\n", res.stdout)
+	logListing(t, cli, slashCopy)
+
 	harness.Step(t, "8. spx admin s3 status, and the deprecated spx admin storage status")
 	status := runSpx(t, nil, "admin", "s3", "status")
 	assert.Equal(t, 0, status.code, "the store is healthy")
@@ -194,6 +216,27 @@ func runS3DumpLoad(t *testing.T, fix *Fixture) {
 	assert.Equal(t, status.code, legacy.code, "the deprecated command keeps its exit status")
 	assert.Equal(t, "spx admin storage status is deprecated; use spx admin s3 status\n", legacy.stderr, "the note is on stderr only")
 	assert.NotContains(t, legacy.stdout, "deprecated")
+}
+
+// writeSlashArchive dumps a bucket with the keys "dir/" and "dir/file" from an
+// in-memory store, which keeps the final "/" as S3 does.
+func writeSlashArchive(t *testing.T, path string) {
+	t.Helper()
+	mem := objectprovider.NewMemoryObjectStore("us-east-1")
+	_, err := mem.CreateBucket(t.Context(), objectprovider.CreateBucketRequest{Bucket: "slash"})
+	require.NoError(t, err)
+	for key, body := range map[string]string{"dir/": "", "dir/file": "in dir"} {
+		_, err := mem.PutObject(t.Context(), objectprovider.PutObjectRequest{
+			Bucket: "slash", Key: key, Body: strings.NewReader(body), Size: int64(len(body)),
+		})
+		require.NoError(t, err)
+	}
+	source, err := s3dump.ParseSource("s3://slash")
+	require.NoError(t, err)
+	plan, err := s3dump.PlanDump(t.Context(), mem, s3dump.DumpOptions{Source: source, Region: "us-east-1", ToolVersion: "e2e"})
+	require.NoError(t, err)
+	_, err = s3dump.DumpToFile(t.Context(), mem, plan, path, false, nil)
+	require.NoError(t, err)
 }
 
 func putSeed(t *testing.T, cli *s3.S3, bucket string, o s3DumpObject) {

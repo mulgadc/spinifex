@@ -139,7 +139,9 @@ Load stopped: 2 objects written, 0 skipped, 1 buckets created. Nothing was delet
 Report: /tmp/spx-s3-load-report-1234567890.json
 ```
 
-The report is in `TMPDIR`. It holds the error, the buckets that load created, each key that it wrote with its `etag` and `version_id`, and each key that it skipped:
+The report is in `TMPDIR`. It holds the error, the buckets that load created, each key that it wrote with its `etag` and `version_id`, each key that it skipped, and each key in `uncertain`. The error shows only the scheme and host of an endpoint URL, because the path can hold a token.
+
+A key is in `uncertain` when its write failed with no answer from the store, for example because the connection closed. The store can hold that object or not. Load prints the count to stderr. Look at each `uncertain` key in the target store before you continue or undo.
 
 ```json
 {
@@ -150,14 +152,15 @@ The report is in `TMPDIR`. It holds the error, the buckets that load created, ea
   "written": [
     {"bucket": "my-bucket-copy", "key": "a.txt", "etag": "\"5d41402abc4b2a76b9719d911017c592\""}
   ],
-  "skipped": []
+  "skipped": [],
+  "uncertain": []
 }
 ```
 
 Use the report to continue or to undo the load:
 
 - **To continue,** correct the cause and run the same load again with `--skip-existing`. Load skips the keys that it wrote before and writes the remaining keys.
-- **To undo,** delete the keys in `written`, then the buckets in `created_buckets`. Before you delete a key, make sure that its ETag (or its version ID in a versioned bucket) is the value in the report. If the value is different, another client replaced the object, and the object is not yours to delete.
+- **To undo,** delete the keys in `written` and the `uncertain` keys that you found in the store, then the buckets in `created_buckets`. Before you delete a key, make sure that its ETag (or its version ID in a versioned bucket) is the value in the report. If the value is different, another client replaced the object, and the object is not yours to delete.
 
 ## Filters
 
@@ -238,7 +241,7 @@ An archive is a POSIX tar stream. With compression, one zstd stream holds the fu
 | --- | --- |
 | `manifest.json` | The format version (`1`), the source, the filters, the creation time, the `spx` version, the buckets, and each selected object with its index, bucket, key and size at list time |
 | `objects/000000001` | The body of object 1 |
-| `objects/000000001.json` | The size, SHA-256, ETag, content type, user metadata and last modified time of object 1, as dump read it |
+| `objects/000000001.json` | The bucket, key, size, SHA-256, ETag, content type, user metadata and last modified time of object 1, as dump read it |
 | `objects/000000002`, ... | The next objects, in manifest order |
 | `end.json` | The count of objects written, and each skipped object with the reason |
 
@@ -250,6 +253,7 @@ An archive is complete only when all of these are true:
 - The tar stream ends with its end-of-archive blocks.
 - The zstd stream, when used, ends without an error.
 - Each object in the manifest has a body and a record, or a skipped entry.
+- The bucket and key of each record are those of the manifest.
 
 Load reports any other archive as incomplete or corrupt.
 
@@ -258,6 +262,7 @@ Load reports any other archive as incomplete or corrupt.
 - **One account.** `ListBuckets` returns the buckets of your credential's account only. Load creates buckets in the account of the loading credential. To copy more than one account, do one dump for each account.
 - **Current objects only.** An archive holds the current version of each object, its content type and its user metadata. It holds no earlier versions, versioning state, bucket policies, ACLs, tags, lifecycle rules or encryption settings.
 - **5 GiB on AWS.** Load writes each object with one `PutObject`. AWS accepts at most 5 GiB in one `PutObject`, so a larger object stops the load with the S3 error. Predastore has no such limit.
+- **Keys that end in `/` on Predastore.** Predastore writes the key `dir/` as `dir`. When the target is this cluster's Predastore, load refuses an archive that selects a key that ends in `/`, before it writes anything. Add `--exclude "*/"` to load the other keys. With `--endpoint-url`, load cannot find the type of the store, so it does not refuse these keys. If the endpoint is a Predastore, add `--exclude "*/"` yourself.
 - **Memory.** Dump and load keep the object list in memory, about 200 bytes for each object.
 
 ## Troubleshooting
@@ -273,6 +278,10 @@ The target store holds one or more of the keys. Use `--rename` to load into a ne
 ### Load Stops with "create it first"
 
 The store does not create buckets for load, for example an S3 store in `us-east-1`. Create the named buckets, then run the load again. See [Buckets in us-east-1](#buckets-in-us-east-1).
+
+### Load Stops with "the store drops the final / of a key"
+
+The archive has keys that end in `/`, for example directory markers from AWS, and the target is this cluster's Predastore. The error lists the keys. Add `--exclude "*/"` to load the other keys. See [Limits](#limits).
 
 ### Load Stops with "no space left on device"
 

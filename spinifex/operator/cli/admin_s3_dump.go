@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/mulgadc/spinifex/spinifex/operator/s3dump"
+	"github.com/mulgadc/spinifex/spinifex/providers/object/predastore"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -84,7 +85,17 @@ func takeFilters(rules *[]s3dump.FilterRule) []s3dump.FilterRule {
 	return out
 }
 
+// runS3Dump and runS3Load hide the endpoint path in errors because it can
+// hold a token.
 func runS3Dump(cmd *cobra.Command, args []string) error {
+	return s3dump.RedactError(s3Dump(cmd, args))
+}
+
+func runS3Load(cmd *cobra.Command, args []string) error {
+	return s3dump.RedactError(s3Load(cmd, args))
+}
+
+func s3Dump(cmd *cobra.Command, args []string) error {
 	filters := takeFilters(&dumpFilters)
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -163,7 +174,7 @@ func printDumpPlan(w io.Writer, plan *s3dump.DumpPlan) error {
 	return tw.Flush()
 }
 
-func runS3Load(cmd *cobra.Command, args []string) error {
+func s3Load(cmd *cobra.Command, args []string) error {
 	filters := takeFilters(&loadFilters)
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -188,7 +199,8 @@ func runS3Load(cmd *cobra.Command, args []string) error {
 		return errors.New("stdin is a terminal; give the archive as a file or a pipe")
 	}
 
-	ar, err := s3dump.NewReader(in)
+	// A read of a pipe does not stop on a signal, so the read must watch ctx.
+	ar, err := s3dump.NewReader(s3dump.NewContextReader(ctx, in))
 	if err != nil {
 		return err
 	}
@@ -198,7 +210,8 @@ func runS3Load(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	opts := s3dump.LoadOptions{Filters: filters, Renames: renames, SkipExisting: skipExisting, ReportDir: os.TempDir()}
+	_, dropsSlash := store.(*predastore.Store)
+	opts := s3dump.LoadOptions{Filters: filters, Renames: renames, SkipExisting: skipExisting, ReportDir: os.TempDir(), DropsTrailingSlash: dropsSlash}
 	plan, err := s3dump.PlanLoad(ctx, store, ar, opts)
 	if err != nil {
 		return err
@@ -213,6 +226,9 @@ func runS3Load(cmd *cobra.Command, args []string) error {
 		stderr := cmd.ErrOrStderr()
 		fmt.Fprintf(stderr, "Load stopped: %d objects written, %d skipped, %d buckets created. Nothing was deleted.\n",
 			len(rep.Written), len(rep.Skipped), len(rep.CreatedBuckets))
+		if len(rep.Uncertain) > 0 {
+			fmt.Fprintf(stderr, "%d writes failed with no answer from the store; the report lists them, so check each one.\n", len(rep.Uncertain))
+		}
 		if rep.ReportPath != "" {
 			fmt.Fprintf(stderr, "Report: %s\n", rep.ReportPath)
 		}

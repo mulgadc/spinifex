@@ -130,7 +130,7 @@ func seedVolumeDocument(t *testing.T, store objectstore.ObjectStore, volume ebsm
 	if volume.TenantID == "" {
 		volume.TenantID = testAccountID
 	}
-	require.NoError(t, ebsmetadata.NewStore(store, "test-bucket").PutVolume(t.Context(), volume))
+	require.NoError(t, ebsmetadata.NewStore(store, "test-bucket").CreateVolume(t.Context(), volume))
 }
 
 // createFullTestDaemon creates a test daemon with ALL services initialized (including

@@ -45,7 +45,7 @@ func (s *recordingObjectStore) PutObject(ctx context.Context, input *s3.PutObjec
 func seedVolume(t *testing.T, svc *VolumeServiceImpl, volID, state, attachedInstance string) {
 	t.Helper()
 	seedTestProviderVolume(t, svc, volID, 8)
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID:         volID,
 		TenantID:         testVolAccountID,
 		CapacityGiB:      8,
@@ -153,7 +153,7 @@ func TestVolumeTagMirror_WritesOnlyControlPlaneDocument(t *testing.T) {
 	seedVolumeDocument(t, memoryStore, ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: testVolAccountID, CapacityGiB: 10, State: "available",
 	})
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, volumeID, "in-use", "i-live0000000000", "/dev/nbd0"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, volumeID, "i-live0000000000", "/dev/nbd0"))
 	before := getStoredConfig(t, memoryStore, volumeID)
 	store := &recordingObjectStore{ObjectStore: memoryStore}
 	svc.store = store
@@ -252,4 +252,13 @@ func TestRLC5_VolumeGCMarksLeakedVolumeNeverDeletes(t *testing.T) {
 	assert.Equal(t, 0, marked, "an already-marked orphan must not be re-marked")
 	_, err = svc.GetVolumeMetadata(testVolAccountID, "vol-leaked0000000")
 	require.NoError(t, err, "ADR-0003:S2 behaviour; historic PROP-LIFECYCLE-005 §3 mechanism: the volume must still exist after repeated sweeps")
+}
+
+func (s *recordingObjectStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	key := aws.StringValue(input.Key)
+	s.putKeys = append(s.putKeys, key)
+	if err := s.putError[key]; err != nil {
+		return nil, err
+	}
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
 }

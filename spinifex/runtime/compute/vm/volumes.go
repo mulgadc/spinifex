@@ -77,6 +77,15 @@ func (m *Manager) rollbackHotAttach(ctx context.Context, instance *VM, req EBSRe
 	return m.rollbackUnmount(ctx, instance.AccountID, req) == nil
 }
 
+// releaseAttachment clears the attachment a failed attach chose. It names
+// that attachment only, so a later attachment of the same instance stays.
+func (m *Manager) releaseAttachment(ctx context.Context, accountID, volumeID string, attachment VolumeAttachment) {
+	if err := m.deps.VolumeStateUpdater.MarkVolumeDetached(accountID, volumeID, attachment); err != nil {
+		slog.ErrorContext(ctx, "AttachVolume: failed to release the attachment after rollback",
+			"volumeId", volumeID, "err", err)
+	}
+}
+
 // AttachVolume hot-plugs a volume via the pipeline mount → blockdev-add →
 // persist in-use → device_add. Partial state is rolled back on failure. If device is empty, the
 // next free /dev/sd[f-p] slot is allocated. Instance must be in StateRunning.
@@ -210,8 +219,13 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 		m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID)
 		return "", errors.New("volume state updater not wired")
 	}
-	if err := m.deps.VolumeStateUpdater.UpdateVolumeState(instance.AccountID, volumeID, "in-use", instance.ID, device); err != nil {
-		m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID)
+	// The attachment is chosen before the write, so a rollback names exactly
+	// it whether or not an ambiguous write landed.
+	attachment := VolumeAttachment{InstanceID: instance.ID, AttachedAt: time.Now().UTC()}
+	if _, err := m.deps.VolumeStateUpdater.MarkVolumeAttached(instance.AccountID, volumeID, device, attachment); err != nil {
+		if m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID) {
+			m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
+		}
 		return "", fmt.Errorf("persist in-use state for volume %s: %w", volumeID, err)
 	}
 
@@ -233,10 +247,7 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 		slog.ErrorContext(ctx, "AttachVolume: QMP device_add failed, rolling back blockdev",
 			"volumeId", volumeID, "err", err)
 		if m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID) {
-			if stateErr := m.deps.VolumeStateUpdater.UpdateVolumeState(instance.AccountID, volumeID, "available", "", ""); stateErr != nil {
-				slog.ErrorContext(ctx, "AttachVolume: failed to restore available state after rollback",
-					"volumeId", volumeID, "err", stateErr)
-			}
+			m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
 		}
 		return "", fmt.Errorf("QMP device_add: %w", err)
 	}
@@ -340,7 +351,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	instance.EBSRequests.Mu.Unlock()
 
 	if !found {
-		return "", fmt.Errorf("%w: %s", ErrVolumeNotAttached, volumeID)
+		return m.finishRecordedDetach(ctx, instance, volumeID, device)
 	}
 
 	if ebsReq.Boot || ebsReq.EFI {
@@ -352,10 +363,25 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 			ErrVolumeDeviceMismatch, device, ebsReq.DeviceName)
 	}
 
+	// The attachment is read before the unplug, so the write below clears the
+	// one this detach tears down and never a newer one.
+	var held VolumeAttachment
+	if m.deps.VolumeStateUpdater != nil {
+		var err error
+		if held, err = m.deps.VolumeStateUpdater.VolumeAttachment(instance.AccountID, volumeID); err != nil {
+			return "", fmt.Errorf("read the attachment of volume %s: %w", volumeID, err)
+		}
+		if held.InstanceID != "" && held.InstanceID != instance.ID {
+			return "", fmt.Errorf("%w: %s is attached to %s", ErrVolumeNotAttached, volumeID, held.InstanceID)
+		}
+	}
+
 	if fenced && !fencedGuestGone(ctx, instance) {
 		return "", fmt.Errorf("%w: fenced instance %s may still have a guest process",
 			ErrInvalidTransition, id)
 	}
+
+	m.markDetaching(ctx, instance, volumeID)
 
 	// Bound the ctx-driven portion of the hot-unplug chain so a wedged-but-
 	// responsive QEMU cannot stack per-step QMP timeouts into an unbounded hang
@@ -449,6 +475,17 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 		}
 	}
 
+	// The disk is gone, so the mapping goes whether or not the metadata write
+	// lands. A failed write fails the request, and the retry finishes it.
+	var recordErr error
+	if m.deps.VolumeStateUpdater != nil && held.InstanceID == instance.ID {
+		if err := m.deps.VolumeStateUpdater.MarkVolumeDetached(instance.AccountID, volumeID, held); err != nil {
+			slog.ErrorContext(ctx, "DetachVolume: unplugged, but failed to record the detach",
+				"volumeId", volumeID, "err", err)
+			recordErr = fmt.Errorf("record detach of volume %s: %w", volumeID, err)
+		}
+	}
+
 	// State cleanup.
 	instance.EBSRequests.Mu.Lock()
 	for i, req := range instance.EBSRequests.Requests {
@@ -473,19 +510,72 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 		v.Instance.BlockDeviceMappings = filtered
 	})
 
-	if m.deps.VolumeStateUpdater != nil {
-		if err := m.deps.VolumeStateUpdater.UpdateVolumeState(instance.AccountID, volumeID, "available", "", ""); err != nil {
-			slog.ErrorContext(ctx, "DetachVolume: failed to update volume metadata",
-				"volumeId", volumeID, "err", err)
-		}
-	}
-
 	if err := m.writeRunningState(); err != nil {
 		slog.ErrorContext(ctx, "DetachVolume: failed to write state", "err", err)
+	}
+	if recordErr != nil {
+		return "", recordErr
 	}
 
 	slog.InfoContext(ctx, "Volume detached successfully", "volumeId", volumeID, "instanceId", instance.ID)
 	return ebsReq.DeviceName, nil
+}
+
+// finishRecordedDetach completes a detach whose unplug and mapping removal
+// finished but whose metadata write did not. With no attachment of this
+// instance recorded, the volume is not attached here.
+func (m *Manager) finishRecordedDetach(ctx context.Context, instance *VM, volumeID, device string) (string, error) {
+	if m.deps.VolumeStateUpdater == nil {
+		return "", fmt.Errorf("%w: %s", ErrVolumeNotAttached, volumeID)
+	}
+	held, err := m.deps.VolumeStateUpdater.VolumeAttachment(instance.AccountID, volumeID)
+	if err != nil {
+		return "", fmt.Errorf("read the attachment of volume %s: %w", volumeID, err)
+	}
+	if held.InstanceID != instance.ID {
+		return "", fmt.Errorf("%w: %s", ErrVolumeNotAttached, volumeID)
+	}
+	if device != "" && held.Device != "" && device != held.Device {
+		return "", fmt.Errorf("%w: requested %s, recorded %s", ErrVolumeDeviceMismatch, device, held.Device)
+	}
+	if err := m.deps.VolumeStateUpdater.MarkVolumeDetached(instance.AccountID, volumeID, held); err != nil {
+		return "", fmt.Errorf("record detach of volume %s: %w", volumeID, err)
+	}
+	slog.InfoContext(ctx, "DetachVolume: finished the detach a failed metadata write left", "volumeId", volumeID, "instanceId", instance.ID)
+	return held.Device, nil
+}
+
+// markDetaching records, before the first unplug step, that the guest may no
+// longer hold volumeID. The running state is written so a restart keeps it.
+func (m *Manager) markDetaching(ctx context.Context, instance *VM, volumeID string) {
+	instance.EBSRequests.Mu.Lock()
+	for i := range instance.EBSRequests.Requests {
+		if instance.EBSRequests.Requests[i].Name == volumeID {
+			instance.EBSRequests.Requests[i].Detaching = true
+		}
+	}
+	instance.EBSRequests.Mu.Unlock()
+	if err := m.writeRunningState(); err != nil {
+		slog.ErrorContext(ctx, "DetachVolume: failed to write the detaching mark", "volumeId", volumeID, "err", err)
+	}
+}
+
+// HoldsVolume reports whether instance id maps volumeID at device with no
+// detach begun. A hot attach adds the mapping only after device_add, so this
+// tells a disk the guest holds from an attachment only recorded.
+func (m *Manager) HoldsVolume(id, volumeID, device string) bool {
+	instance, ok := m.Get(id)
+	if !ok {
+		return false
+	}
+	instance.EBSRequests.Mu.Lock()
+	defer instance.EBSRequests.Mu.Unlock()
+	for _, req := range instance.EBSRequests.Requests {
+		if req.Name == volumeID {
+			return !req.Detaching && (device == "" || req.DeviceName == "" || req.DeviceName == device)
+		}
+	}
+	return false
 }
 
 // fencedGuestProbeTimeout bounds the QMP probe of a fenced guest with no PID file.

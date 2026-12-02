@@ -53,7 +53,7 @@ func TestDetachVolume_FencedInstance_Detaches(t *testing.T) {
 	v, qmpCalled := errorStateVM(t, fenceStateReasonCode)
 	require.NoError(t, hostprocess.WritePidFile(v.ID, deadpid.PID))
 	mounter := &fakeVolumeMounter{}
-	updater := &fakeVolumeStateUpdater{}
+	updater := (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1")
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: updater})
 	m.Insert(v)
 

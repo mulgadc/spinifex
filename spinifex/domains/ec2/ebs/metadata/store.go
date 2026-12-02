@@ -29,21 +29,6 @@ func NewStore(objects objectstore.ObjectStore, bucket string) *Store {
 	return &Store{objects: objects, bucket: bucket}
 }
 
-// PutVolume takes no account: the key segment is the document's own TenantID.
-// An account passed alongside a document that already carries one is how the
-// two come to disagree.
-func (s *Store) PutVolume(ctx context.Context, volume Volume) error {
-	key, err := VolumeKey(volume.TenantID, volume.VolumeID)
-	if err != nil {
-		return err
-	}
-	data, err := MarshalVolume(volume)
-	if err != nil {
-		return fmt.Errorf("marshal volume metadata: %w", err)
-	}
-	return s.put(ctx, key, data)
-}
-
 // GetVolume returns the volume's ebsmetadata document. A volume with no
 // document does not exist as far as the control plane is concerned.
 func (s *Store) GetVolume(ctx context.Context, accountID, volumeID string) (Volume, error) {
@@ -165,7 +150,7 @@ func (s *Store) listVolumeDocuments(ctx context.Context, accountID string, skipC
 	return listDocuments(ctx, s, prefix, "volume", UnmarshalVolume, skipCorrupt)
 }
 
-// PutSnapshot takes no account: like PutVolume, the key segment is the
+// PutSnapshot takes no account: like CreateVolume, the key segment is the
 // document's own OwnerID.
 func (s *Store) PutSnapshot(ctx context.Context, snapshot Snapshot) error {
 	key, err := SnapshotKey(snapshot.OwnerID, snapshot.SnapshotID)

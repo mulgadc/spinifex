@@ -315,7 +315,8 @@ func (m *Manager) markAttachedVolumesInUse(instance *VM) error {
 		if m.deps.VolumeStateUpdater == nil {
 			return errors.New("volume state updater not wired")
 		}
-		if err := m.deps.VolumeStateUpdater.UpdateVolumeState(instance.AccountID, ebsReq.Name, "in-use", instance.ID, ebsReq.DeviceName); err != nil {
+		attachment := VolumeAttachment{InstanceID: instance.ID, AttachedAt: time.Now().UTC()}
+		if _, err := m.deps.VolumeStateUpdater.MarkVolumeAttached(instance.AccountID, ebsReq.Name, ebsReq.DeviceName, attachment); err != nil {
 			return fmt.Errorf("persist in-use state for volume %s: %w", ebsReq.Name, err)
 		}
 	}

@@ -74,14 +74,14 @@ func TestQ65_DeleteDoesNotClearAnAttachmentMadeAfterItsCheck(t *testing.T) {
 
 	var attachErr error
 	store.armAfterRead(metadataKey(t, "vol-raceattach001"), func() {
-		attachErr = svc.UpdateVolumeState(testVolAccountID, "vol-raceattach001", "in-use", "i-attacher0000001", "/dev/sdf")
+		attachErr = attachForTest(svc, testVolAccountID, "vol-raceattach001", "i-attacher0000001", "/dev/sdf")
 	})
 
 	_, deleteErr := svc.DeleteVolume(context.Background(), &ec2.DeleteVolumeInput{VolumeId: aws.String("vol-raceattach001")}, testVolAccountID)
 	require.NoError(t, attachErr, "the attach ran first and was acknowledged")
 
 	if assert.Errorf(t, deleteErr, "Q-65: DeleteVolume accepted a volume an acknowledged attach holds (service_impl.go DeleteVolume: the state check and the deleting write are not one compare-and-set)") {
-		assert.Equal(t, awserrors.ErrorVolumeInUse, deleteErr.Error())
+		assert.True(t, awserrors.IsErrorCode(deleteErr, awserrors.ErrorVolumeInUse), "got %v", deleteErr)
 	}
 
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-raceattach001")
@@ -104,7 +104,7 @@ func TestQ65_DetachOnTerminateKeepsTheDeleteObligation(t *testing.T) {
 	_, err := svc.DeleteVolume(context.Background(), &ec2.DeleteVolumeInput{VolumeId: aws.String("vol-racedetach001")}, testVolAccountID)
 	require.NoError(t, err)
 
-	_ = svc.DetachVolumeOnTerminate(context.Background(), "vol-racedetach001", testVolAccountID, ec2instance.OwedUnpublish{})
+	_ = svc.DetachVolumeOnTerminate(context.Background(), "vol-racedetach001", testVolAccountID, "i-anyinstance0001", ec2instance.OwedUnpublish{})
 
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-racedetach001")
 	require.NoError(t, err)
@@ -125,7 +125,7 @@ func TestQ65_ForceDetachRefusesADeletingVolume(t *testing.T) {
 		VolumeId: aws.String("vol-raceforce0001"), Force: aws.Bool(true),
 	}, testVolAccountID)
 	require.Errorf(t, err, "Q-65: ForceDetachVolume accepted a deleting volume (service_impl.go ForceDetachVolume: no state check before the write)")
-	assert.Equal(t, awserrors.ErrorIncorrectState, err.Error())
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIncorrectState), "got %v", err)
 
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-raceforce0001")
 	require.NoError(t, err)
@@ -139,11 +139,15 @@ func TestQ65_DetachOnTerminateDoesNotClearANewerAttachment(t *testing.T) {
 	svc, _ := newRaceVolumeService(t)
 	seedVolume(t, svc, "vol-racenewer0001", "in-use", "i-newowner0000001")
 
-	_ = svc.DetachVolumeOnTerminate(context.Background(), "vol-racenewer0001", testVolAccountID, ec2instance.OwedUnpublish{InstanceID: "i-oldowner0000001"})
+	_ = svc.DetachVolumeOnTerminate(context.Background(), "vol-racenewer0001", testVolAccountID, "i-oldowner0000001", ec2instance.OwedUnpublish{InstanceID: "i-oldowner0000001"})
 
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-racenewer0001")
 	require.NoError(t, err)
 	assert.Equalf(t, "i-newowner0000001", meta.AttachedInstance,
 		"Q-65: the old instance's detach cleared the new attachment (service_impl.go DetachVolumeOnTerminate: no check of the attached instance)")
 	assert.Equal(t, "in-use", meta.State)
+}
+
+func (s *afterReadStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
 }

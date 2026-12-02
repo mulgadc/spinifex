@@ -132,7 +132,7 @@ func putSnapMetadata(t *testing.T, store *objectstore.MemoryObjectStore, snapID,
 // putVolume registers a volume document carrying the given SnapshotID.
 func putVolume(t *testing.T, store *objectstore.MemoryObjectStore, volID, snapshotID string) {
 	t.Helper()
-	require.NoError(t, ebsmetadata.NewStore(store, testRemoveBucket).PutVolume(t.Context(), ebsmetadata.Volume{
+	require.NoError(t, ebsmetadata.NewStore(store, testRemoveBucket).CreateVolume(t.Context(), ebsmetadata.Volume{
 		VolumeID:    volID,
 		TenantID:    testRemoveAccountID,
 		SnapshotID:  snapshotID,

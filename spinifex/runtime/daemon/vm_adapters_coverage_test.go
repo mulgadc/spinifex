@@ -457,6 +457,10 @@ func (getFailingStore) GetObject(context.Context, *s3.GetObjectInput) (*s3.GetOb
 	return nil, errInjected
 }
 
+func (s getFailingStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
+}
+
 func TestInstanceCleaner_DeleteVolumes_Errors(t *testing.T) {
 	instanceWith := func(reqs ...vm.EBSRequest) *vm.VM {
 		v := &vm.VM{ID: "i-delvol", AccountID: testAccountID}

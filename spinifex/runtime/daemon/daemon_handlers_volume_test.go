@@ -152,6 +152,9 @@ func TestAttachVolume_IdempotentSameInstance(t *testing.T) {
 				InstanceType: getTestInstanceType(t),
 				Instance:     &ec2.Instance{},
 				QMPClient:    &qmp.QMPClient{},
+				EBSRequests: vm.EBSRequests{
+					Requests: []vm.EBSRequest{{Name: volumeID, DeviceName: "/dev/sdf"}},
+				},
 			}
 			daemon.vmMgr.Insert(instance)
 
@@ -162,6 +165,7 @@ func TestAttachVolume_IdempotentSameInstance(t *testing.T) {
 				TenantID:         testAccountID,
 				AttachedInstance: instanceID,
 				DeviceName:       "/dev/sdf",
+				AttachedAt:       time.Unix(1_700_000_000, 0).UTC(),
 			})
 
 			sub, err := daemon.natsConn.Subscribe(

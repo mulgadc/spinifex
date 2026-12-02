@@ -33,6 +33,9 @@ type EBSRequest struct {
 	// of NBDURI and BlockDevice may be set.
 	BlockDevice    string `json:"BlockDevice,omitempty"`
 	BlockSizeBytes uint64 `json:"BlockSizeBytes,omitempty"`
+	// Detaching marks a mapping whose detach began, so the guest may no
+	// longer hold the disk. A repeated attach does not confirm it.
+	Detaching bool `json:"Detaching,omitempty"`
 }
 
 // volumeExportKind is how a volume's backing store reaches QEMU.

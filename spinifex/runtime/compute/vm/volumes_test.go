@@ -881,8 +881,10 @@ func TestAttachVolume_StateUpdateFailurePreventsDeviceAdd(t *testing.T) {
 	assert.Equal(t, []string{"object-add", "blockdev-add", "blockdev-del", "object-del"}, recorder.executes())
 	assert.NotContains(t, recorder.executes(), "device_add")
 	assert.Equal(t, []string{"vol-1"}, mounter.unmountedOne)
-	require.Len(t, stateUpdater.snapshot(), 1)
-	assert.Equal(t, "in-use", stateUpdater.snapshot()[0].State)
+	calls := stateUpdater.snapshot()
+	require.Len(t, calls, 2, "a failed record may have landed, so the attach it chose is released")
+	assert.Equal(t, "in-use", calls[0].State)
+	assert.Equal(t, "available", calls[1].State)
 }
 
 // TestAttachVolume_DeviceAddFailure_BlockdevDelOK_Unmounts covers the
@@ -1402,7 +1404,7 @@ func TestDetachVolume_ConfirmedDeadQEMU_SkipsQMPAndSeals(t *testing.T) {
 	require.NoError(t, hostprocess.WritePidFile(id, deadpid.PID)) // PID file present but process dead
 
 	mounter := &fakeVolumeMounter{}
-	updater := &fakeVolumeStateUpdater{}
+	updater := (&fakeVolumeStateUpdater{}).holding("vol-1", id)
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: updater})
 	m.Insert(&VM{
 		ID:        id,

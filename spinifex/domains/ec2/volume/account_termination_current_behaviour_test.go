@@ -3,6 +3,7 @@ package volume_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -15,6 +16,7 @@ import (
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,15 +54,16 @@ func TestCurrentBehaviour_AccountTermination_SnapshottedDeleteOnTerminationVolum
 		CapacityRange: ebsprovider.CapacityRange{RequiredBytes: 1 << 30},
 	})
 	require.NoError(t, err)
-	require.NoError(t, metadata.PutVolume(ctx, ebsmetadata.Volume{
+	require.NoError(t, metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: accountID, CapacityGiB: 1,
 		State: "available", ProviderHandle: created.Handle, DeleteOnTermination: true,
 	}))
 	_, err = snapshots.CreateSnapshot(ctx, &ec2.CreateSnapshotInput{VolumeId: aws.String(volumeID)}, accountID)
 	require.NoError(t, err)
-	require.NoError(t, volumes.UpdateVolumeState(accountID, volumeID, "in-use", instanceID, "/dev/sda1"))
+	_, err = volumes.MarkVolumeAttached(accountID, volumeID, "/dev/sda1", vm.VolumeAttachment{InstanceID: instanceID, AttachedAt: time.Now().UTC()})
+	require.NoError(t, err)
 
-	err = volumes.DeleteVolumeOnTerminate(ctx, volumeID, accountID, ec2instance.OwedUnpublish{})
+	err = volumes.DeleteVolumeOnTerminate(ctx, volumeID, accountID, instanceID, ec2instance.OwedUnpublish{})
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorVolumeInUse), "the snapshot index refuses the terminate delete: %v", err)
 
 	survivor, err := metadata.GetVolume(ctx, accountID, volumeID)

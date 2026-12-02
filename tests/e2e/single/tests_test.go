@@ -220,3 +220,9 @@ func TestSGPolicyDatapath(t *testing.T) {
 func TestFencedInstanceAPIParity(t *testing.T) {
 	runFencedInstanceAPIParity(t, requireSingleNodeFixture(t))
 }
+
+// TestSELinuxGuestIsolation probes one guest's sVirt label against the files
+// of another guest. It runs only in its own audit window on an enforcing node.
+func TestSELinuxGuestIsolation(t *testing.T) {
+	runSELinuxGuestIsolation(t, requireSingleNodeFixture(t))
+}

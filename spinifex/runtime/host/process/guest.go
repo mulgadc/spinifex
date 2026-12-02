@@ -95,7 +95,7 @@ func WaitForGuestPid(id string, timeout time.Duration) (int, error) {
 func WaitForGuestPidRemoval(id string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
-		if _, err := ReadGuestPid(id); err != nil {
+		if _, err := ReadGuestPid(id); errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		if time.Now().After(deadline) {

@@ -95,7 +95,7 @@ func (m *Manager) labelGuestFiles(cfg *Config, requests []EBSRequest, p selinux.
 	}
 
 	if cfg.ConsoleLogPath != "" {
-		f, err := os.OpenFile(cfg.ConsoleLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+		f, err := os.OpenFile(cfg.ConsoleLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return fmt.Errorf("create console log: %w", err)
 		}

@@ -280,7 +280,7 @@ func TestAllocator_ReallocationReplacesTheOwnersPair(t *testing.T) {
 func TestAllocator_FullNodeHasNoPair(t *testing.T) {
 	a := newTestAllocator(t, newFakeLabeler(true), procWith(t))
 	used := map[Pair]bool{}
-	for lo := uint16(0); lo < maxCategory; lo++ {
+	for lo := range uint16(maxCategory) {
 		for hi := lo + 1; hi <= maxCategory; hi++ {
 			used[Pair{Lo: lo, Hi: hi}] = true
 		}

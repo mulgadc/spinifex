@@ -191,13 +191,13 @@ func (a *Allocator) sweep(inUse map[Pair]bool) map[Pair]bool {
 // pick chooses a random pair not in used. A near-full node falls back to a scan.
 func (a *Allocator) pick(used map[Pair]bool) (Pair, error) {
 	for range 64 {
-		x, y := uint16(a.intn(maxCategory+1)), uint16(a.intn(maxCategory+1))
+		x, y := uint16(a.intn(maxCategory+1)), uint16(a.intn(maxCategory+1)) //nolint:gosec // intn returns at most maxCategory
 		p := Pair{Lo: min(x, y), Hi: max(x, y)}
 		if p.valid() && !used[p] {
 			return p, nil
 		}
 	}
-	for lo := uint16(0); lo < maxCategory; lo++ {
+	for lo := range uint16(maxCategory) {
 		for hi := lo + 1; hi <= maxCategory; hi++ {
 			if p := (Pair{Lo: lo, Hi: hi}); !used[p] {
 				return p, nil

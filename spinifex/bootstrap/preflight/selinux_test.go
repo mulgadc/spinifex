@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -57,7 +58,7 @@ func (h selinuxHost) build(t *testing.T) string {
 		t.Fatal(err)
 	}
 	for i, p := range h.procs {
-		dir := filepath.Join(guestProcDir, fmt.Sprint(1000+i))
+		dir := filepath.Join(guestProcDir, strconv.Itoa(1000+i))
 		write(filepath.Join(dir, "comm"), p.comm+"\n")
 		write(filepath.Join(dir, "attr", "current"), p.label+"\x00")
 	}

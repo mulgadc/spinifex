@@ -105,7 +105,7 @@ func newGuestLabelFixture(t *testing.T) *guestLabelFixture {
 // shortTempDir is a temporary directory short enough for a unix socket path.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "svt")
+	dir, err := os.MkdirTemp("", "svt") //nolint:usetesting // t.TempDir() yields a path too long for the unix socket
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
@@ -197,7 +197,7 @@ func TestStartQEMU_LabelErrorNeverStartsQEMU(t *testing.T) {
 		},
 		"export labelled for another guest": func(f *guestLabelFixture, t *testing.T, p selinux.Pair) *VM {
 			other := selinux.Pair{Lo: p.Lo, Hi: p.Hi + 1}
-			if !(other.Hi <= 1023) {
+			if other.Hi > 1023 {
 				other = selinux.Pair{Lo: 0, Hi: 1}
 			}
 			return f.guestInstance(t, "i-svirt-fail", f.labelledExport(t, "vol-c", other))
@@ -364,6 +364,7 @@ func TestAttachVolume_LabelsTheExportBeforeBlockdevAdd(t *testing.T) {
 // EBS provider does, when enabled.
 type labellingMounter struct {
 	*fakeVolumeMounter
+
 	labels   *orderLabeler
 	enabled  bool
 	gotLabel string

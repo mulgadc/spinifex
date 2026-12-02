@@ -75,7 +75,7 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 			continue // no PID file on this node: process is not here
 		}
 		if hostprocess.ProcessExited(pid) {
-			_ = hostprocess.RemoveGuestPid(v.ID) // stale PID file for a dead, terminated instance
+			r.retireExited(v.ID) // stale PID file for a dead, terminated instance
 			continue
 		}
 		if !hostprocess.ProcessAlive(pid) {
@@ -89,7 +89,7 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 				"instanceId", v.ID, "pid", pid, "err", err)
 			continue
 		}
-		_ = hostprocess.RemoveGuestPid(v.ID)
+		r.retireExited(v.ID)
 		reaped++
 	}
 
@@ -121,6 +121,13 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 		reaped++
 	}
 	return reaped, nil
+}
+
+// retireExited clears the pidfiles of a terminated guest whose QEMU has exited,
+// then releases its pair and removes its runtime directory.
+func (r *OrphanQEMUReaper) retireExited(id string) {
+	_ = hostprocess.RemoveGuestPid(id)
+	r.m.retireGuest(id)
 }
 
 // qemuProvenGone reports whether the instance's QEMU is provably gone: its PID

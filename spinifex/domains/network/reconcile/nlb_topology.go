@@ -76,12 +76,9 @@ type nlbParents struct {
 // by their ordinary names, and refuses anything but one row of each identity.
 // With a policy input, it then reads the target's port group and ports.
 func (w *GuardedNLBWriter) readParents(ctx context.Context, c NLBCandidate) (nlbParents, error) {
-	routers, err := w.Receiver.ReadRouters(ctx, topology.VPCRouter(c.VpcID))
+	tenant, err := w.readTenant(ctx, c.VpcID)
 	if err != nil {
-		return nlbParents{}, fmt.Errorf("read tenant router: %w", err)
-	}
-	if len(routers) != 1 || routers[0].ExternalIDs[keyVPCID] != c.VpcID {
-		return nlbParents{}, fmt.Errorf("%w: no single tenant router of %s", ErrNLBEvidence, c.VpcID)
+		return nlbParents{}, err
 	}
 	subnet := w.Topology.TargetSubnetID
 	switches, err := w.Receiver.ReadSwitches(ctx, topology.SubnetSwitch(subnet))
@@ -91,13 +88,26 @@ func (w *GuardedNLBWriter) readParents(ctx context.Context, c NLBCandidate) (nlb
 	if len(switches) != 1 || switches[0].ExternalIDs[keySubnetID] != subnet || switches[0].ExternalIDs[keyVPCID] != c.VpcID {
 		return nlbParents{}, fmt.Errorf("%w: no single target switch of %s in %s", ErrNLBEvidence, subnet, c.VpcID)
 	}
-	p := nlbParents{tenant: routers[0], target: switches[0]}
+	p := nlbParents{tenant: tenant, target: switches[0]}
 	if w.Policy != nil {
 		if err := w.readPolicyParents(ctx, c, &p); err != nil {
 			return nlbParents{}, err
 		}
 	}
 	return p, nil
+}
+
+// readTenant reads the VPC's ordinary router and refuses anything but one row
+// of that VPC.
+func (w *GuardedNLBWriter) readTenant(ctx context.Context, vpcID string) (ovn.NLBRouter, error) {
+	routers, err := w.Receiver.ReadRouters(ctx, topology.VPCRouter(vpcID))
+	if err != nil {
+		return ovn.NLBRouter{}, fmt.Errorf("read tenant router: %w", err)
+	}
+	if len(routers) != 1 || routers[0].ExternalIDs[keyVPCID] != vpcID {
+		return ovn.NLBRouter{}, fmt.Errorf("%w: no single tenant router of %s", ErrNLBEvidence, vpcID)
+	}
+	return routers[0], nil
 }
 
 func (w *GuardedNLBWriter) closedTopology(scope string, c NLBCandidate) ovn.NLBTopology {

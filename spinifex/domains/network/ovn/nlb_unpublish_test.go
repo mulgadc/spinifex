@@ -3,6 +3,7 @@ package ovn
 
 import (
 	"errors"
+	"maps"
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
@@ -133,8 +134,14 @@ func TestNLBWriterUnpublishOps(t *testing.T) {
 			edit func(*NLBUnpublish)
 			want string
 		}{
-			"no stamp":              {func(u *NLBUnpublish) { u.Stamp = nil }, "needs the router UUID and a stamp"},
-			"no router":             {func(u *NLBUnpublish) { u.Router.UUID = "" }, "needs the router UUID and a stamp"},
+			"no stamp":  {func(u *NLBUnpublish) { u.Stamp = nil }, "needs the router UUID and a stamp"},
+			"no router": {func(u *NLBUnpublish) { u.Router.UUID = "" }, "needs the router UUID and a stamp"},
+			"stamp-only response": {func(u *NLBUnpublish) {
+				u.Router.ExternalIDs = map[string]string{"k": "unpublished"}
+				u.Route, u.TenantRouter.StaticRoutes = nil, []string{unpubOther}
+				u.MappedPort.Options[NLBProxyOption] = "10.0.0.77"
+			}, "stamp does not change the router"},
+			"unchanged stamp":       {func(u *NLBUnpublish) { u.Stamp = maps.Clone(u.Router.ExternalIDs) }, "stamp does not change the router"},
 			"network prefix":        {func(u *NLBUnpublish) { u.Prefix = "10.0.0.0/24" }, "is not one IPv4 address"},
 			"bare address":          {func(u *NLBUnpublish) { u.Prefix = "10.0.0.9" }, "is not one IPv4 address"},
 			"IPv6":                  {func(u *NLBUnpublish) { u.Prefix = "fd00::9/128" }, "is not one IPv4 address"},

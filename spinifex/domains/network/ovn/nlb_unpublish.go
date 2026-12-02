@@ -18,8 +18,9 @@ import (
 // the owned VIP route from the tenant router, removes the VIP from the mapped
 // port's proxy ARP value and stamps the service router. Other rows stay.
 type NLBUnpublish struct {
-	// Router is the service router as read, and Stamp replaces its external
-	// IDs in the last operation.
+	// Router is the service router as read. Stamp replaces its external IDs
+	// last; the caller puts its ownership and generation evidence in Stamp,
+	// and the transaction compares every prepared row at the receiver.
 	Router NLBRouter
 	Stamp  map[string]string
 	// Current is the owned load balancer attached to Router as read. It is
@@ -86,6 +87,8 @@ func checkNLBUnpublish(u NLBUnpublish) (netip.Addr, bool, error) {
 	switch {
 	case u.Router.UUID == "" || len(u.Stamp) == 0:
 		return netip.Addr{}, false, errors.New("ovn: NLB unpublish needs the router UUID and a stamp")
+	case maps.Equal(u.Stamp, u.Router.ExternalIDs):
+		return netip.Addr{}, false, errors.New("ovn: NLB unpublish stamp does not change the router as read")
 	case err != nil || !prefix.Addr().Is4() || prefix.Bits() != 32 || prefix.String() != u.Prefix:
 		return netip.Addr{}, false, fmt.Errorf("ovn: NLB unpublish prefix %q is not one IPv4 address", u.Prefix)
 	case u.TenantRouter.UUID == "" || u.MappedSwitch.UUID == "" || u.MappedPort.UUID == "" || u.MappedRouterPort.UUID == "":

@@ -669,6 +669,8 @@ func TestGuardedNLBWriter_Decisions(t *testing.T) {
 			rx.graph.ACLs[1].Match = strings.Replace(rx.graph.ACLs[1].Match, "tcp.dst == 80", "tcp.dst == 81", 1)
 		}), c, grant, ErrNLBEvidence, false},
 		{"reply mark with another value", exact(func(rx *fakeReceiver) { rx.graph.QoS[0].Action = map[string]int{"mark": 2} }), c, grant, ErrNLBEvidence, false},
+		{"reply mark with a bandwidth limit", exact(func(rx *fakeReceiver) { rx.graph.QoS[0].Bandwidth = map[string]int{"rate": 1000} }), c, grant, ErrNLBEvidence, false},
+		{"reply mark with no bandwidth map is exact", exact(func(rx *fakeReceiver) { rx.graph.QoS[0].Bandwidth = nil }), c, grant, nil, false},
 		{"return policy with the single nexthop column", exact(func(rx *fakeReceiver) {
 			hop := testTopology.TransitService.Addr().String()
 			rx.graph.Policies[0].Nexthop = &hop

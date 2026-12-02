@@ -83,7 +83,8 @@ func TestNLBWriterGuardedOps_Publication(t *testing.T) {
 			require.Equal(t, 0, ops[13+i].Rows[0]["tier"], "the guard requires tier 0")
 			require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{}}, ops[13+i].Rows[0]["options"], "the guard requires no options")
 		}
-		requireWait(t, ops[16], "QoS", qos.UUID, "direction", "priority", "match", "action", "external_ids")
+		requireWait(t, ops[16], "QoS", qos.UUID, "direction", "priority", "match", "action", "bandwidth", "external_ids")
+		require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{}}, ops[16].Rows[0]["bandwidth"], "the guard requires no bandwidth limit")
 		requireWait(t, ops[17], "Logical_Router_Policy", ret.UUID, "priority", "match", "action", "nexthop", "nexthops", "options", "external_ids")
 
 		effects := ops[18:]

@@ -37,13 +37,15 @@ type NLBACL struct {
 	ExternalIDs map[string]string `ovsdb:"external_ids"`
 }
 
-// NLBQoS is the guarded writer's view of a QoS rule.
+// NLBQoS is the guarded writer's view of a QoS rule, with the bandwidth
+// limit that polices the packets it matches.
 type NLBQoS struct {
 	UUID        string            `ovsdb:"_uuid"`
 	Priority    int               `ovsdb:"priority"`
 	Direction   string            `ovsdb:"direction"`
 	Match       string            `ovsdb:"match"`
 	Action      map[string]int    `ovsdb:"action"`
+	Bandwidth   map[string]int    `ovsdb:"bandwidth"`
 	ExternalIDs map[string]string `ovsdb:"external_ids"`
 }
 

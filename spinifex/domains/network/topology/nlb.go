@@ -107,7 +107,7 @@ type NLBPolicySpec struct {
 // VIP from the tenant unless the listener rule allows it. The target ingress
 // admits only the service port and labels the connection; the target switch
 // marks its labelled replies, and the tenant router returns them to the service router.
-// Each ACL is in tier 0 and has no options.
+// Each ACL is in tier 0 and has no options, and the mark has no bandwidth limit.
 func NLBServicePolicy(spec NLBPolicySpec) ovn.NLBPolicy {
 	tenant := fmt.Sprintf("inport == %q && ip4.dst == %s", NLBSwitchPort(NLBTenantTransitPort(spec.Scope)), spec.VIP)
 	label := strconv.Itoa(spec.Label)
@@ -124,8 +124,8 @@ func NLBServicePolicy(spec NLBPolicySpec) ovn.NLBPolicy {
 			Match: fmt.Sprintf("outport == @%s && inport == %q && ip4.dst == %s && tcp && tcp.dst == %d",
 				spec.TargetGroup, NLBSwitchPort(NLBServiceTargetPort(spec.Scope)), spec.Backend, spec.BackendPort)},
 		Mark: ovn.NLBQoS{Direction: "from-lport", Priority: NLBReplyMarkPriority, Action: map[string]int{"mark": spec.Label},
-			ExternalIDs: maps.Clone(spec.Tags),
-			Match:       fmt.Sprintf("inport == %q && ct.est && ct.rpl && ct_label.label == %s", spec.TargetPort, label)},
+			Bandwidth: map[string]int{}, ExternalIDs: maps.Clone(spec.Tags),
+			Match: fmt.Sprintf("inport == %q && ct.est && ct.rpl && ct_label.label == %s", spec.TargetPort, label)},
 		Return: nbdb.LogicalRouterPolicy{Priority: NLBReturnPolicyPriority, Action: "reroute", Nexthops: []string{spec.ServiceTransit.String()},
 			ExternalIDs: maps.Clone(spec.Tags),
 			Match:       fmt.Sprintf("inport == %q && pkt.mark == %s", SubnetRouterPort(spec.TargetSubnetID), label)},

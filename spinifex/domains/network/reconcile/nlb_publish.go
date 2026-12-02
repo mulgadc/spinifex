@@ -199,6 +199,9 @@ func NLBPolicyDigest(g ovn.NLBGraph) (string, error) {
 		}
 	}
 	for _, q := range g.QoS {
+		if len(q.Bandwidth) == 0 {
+			q.Bandwidth = nil
+		}
 		if err := add("QoS", q); err != nil {
 			return "", err
 		}

@@ -218,7 +218,7 @@ func policyExact(want ovn.NLBPolicy, g ovn.NLBGraph, p nlbParents, transit *ovn.
 	}
 	q, wq := g.QoS[0], want.Mark
 	if q.Direction != wq.Direction || q.Priority != wq.Priority || q.Match != wq.Match ||
-		!maps.Equal(q.Action, wq.Action) || !maps.Equal(q.ExternalIDs, wq.ExternalIDs) {
+		!maps.Equal(q.Action, wq.Action) || !maps.Equal(q.Bandwidth, wq.Bandwidth) || !maps.Equal(q.ExternalIDs, wq.ExternalIDs) {
 		return fmt.Errorf("reply mark differs")
 	}
 	if !slices.Contains(p.target.QoSRules, q.UUID) {

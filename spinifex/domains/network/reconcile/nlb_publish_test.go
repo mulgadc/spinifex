@@ -207,6 +207,18 @@ func TestGuardedNLBWriter_PublicationDecisions(t *testing.T) {
 		}), func(rx *fakeReceiver) *NLBPolicyObservation {
 			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.ACLs[1].Options = nil })
 		}, "owned policy is partial or differs", false},
+		{"an earlier bandwidth of the same mark", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.QoS[0].Bandwidth = map[string]int{"rate": 1000} })
+		}, "not of the installed policy", false},
+		{"empty bandwidth observed as no bandwidth", edit(plain(), func(rx *fakeReceiver) { rx.graph.QoS[0].Bandwidth = map[string]int{} }),
+			func(rx *fakeReceiver) *NLBPolicyObservation {
+				return observedAs(rx, c, func(g *ovn.NLBGraph) { g.QoS[0].Bandwidth = nil })
+			}, "", true},
+		{"a bandwidth edit read before preparation", edit(plain(), func(rx *fakeReceiver) {
+			rx.graph.QoS[0].Bandwidth = map[string]int{"rate": 1000}
+		}), func(rx *fakeReceiver) *NLBPolicyObservation {
+			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.QoS[0].Bandwidth = nil })
+		}, "owned policy is partial or differs", false},
 		{"an earlier content of the same mark", plain(), func(rx *fakeReceiver) *NLBPolicyObservation {
 			return observedAs(rx, c, func(g *ovn.NLBGraph) { g.QoS[0].Action = map[string]int{"mark": 9} })
 		}, "not of the installed policy", false},

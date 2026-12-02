@@ -477,31 +477,39 @@ func TestOVNFixtureDriftPublish_InPlacePolicyEditRefusesTheEarlierObservation(t 
 	lab.withdrawVIP(published, c)
 }
 
-// updateListenerACL sets row on the installed listener allow outside the
-// writer and returns the row's UUID.
-func (l *nlbLab) updateListenerACL(s labState, row ovsdb.Row) string {
+// updatePolicyRow sets row outside the writer on the installed listener allow
+// when table is ACL, or on the installed reply mark when table is QoS.
+func (l *nlbLab) updatePolicyRow(s labState, table string, row ovsdb.Row) {
 	t := l.h.t
 	t.Helper()
 	var ids []string
+	if table == "QoS" {
+		for _, q := range s.Graph.QoS {
+			ids = append(ids, q.UUID)
+		}
+	}
 	for _, a := range s.Graph.ACLs {
-		if a.Action == "allow" && strings.Contains(a.Match, "ip4.src == ") {
+		if table == "ACL" && a.Action == "allow" && strings.Contains(a.Match, "ip4.src == ") {
 			ids = append(ids, a.UUID)
 		}
 	}
-	require.Len(t, ids, 1, "one installed ACL admits the listener source")
-	l.must(ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: "ACL", Row: row,
+	require.Len(t, ids, 1, "one installed %s row takes the edit", table)
+	l.must(ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: table, Row: row,
 		Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: ovsdb.UUID{GoUUID: ids[0]}}}})
-	return ids[0]
 }
 
-// An in-place edit of the listener allow's tier or options, before or after
-// the publication is prepared, refuses the publication with a typed error.
-// The refused pass leaves no VIP route, no proxy entry and no other change.
-func TestOVNFixtureDriftPublish_ACLTierOrOptionsEditRefusesThePublication(t *testing.T) {
-	edits := map[string]struct{ edit, undo ovsdb.Row }{
-		"tier": {ovsdb.Row{"tier": 1}, ovsdb.Row{"tier": 0}},
-		"options": {ovsdb.Row{"options": ovsdb.OvsMap{GoMap: map[any]any{"apply-after-lb": "true"}}},
-			ovsdb.Row{"options": ovsdb.OvsMap{GoMap: map[any]any{}}}},
+// An in-place edit of the listener allow's tier or options, or of the reply
+// mark's bandwidth, before or after the publication is prepared, refuses the
+// publication with a typed error. The refused pass changes nothing.
+func TestOVNFixtureDriftPublish_ForwardingFieldEditRefusesThePublication(t *testing.T) {
+	empty := ovsdb.OvsMap{GoMap: map[any]any{}}
+	edits := map[string]struct {
+		table      string
+		edit, undo ovsdb.Row
+	}{
+		"tier":      {"ACL", ovsdb.Row{"tier": 1}, ovsdb.Row{"tier": 0}},
+		"options":   {"ACL", ovsdb.Row{"options": ovsdb.OvsMap{GoMap: map[any]any{"apply-after-lb": "true"}}}, ovsdb.Row{"options": empty}},
+		"bandwidth": {"QoS", ovsdb.Row{"bandwidth": ovsdb.OvsMap{GoMap: map[any]any{"rate": 1000}}}, ovsdb.Row{"bandwidth": empty}},
 	}
 	for name, e := range edits {
 		for _, when := range []string{"before preparation", "after preparation"} {
@@ -520,12 +528,12 @@ func TestOVNFixtureDriftPublish_ACLTierOrOptionsEditRefusesThePublication(t *tes
 				w, a := h.observedLoop(src, rx, lab.policyInput(c, pl), observed)
 				defer a.stop()
 				if when == "before preparation" {
-					lab.updateListenerACL(installed, e.edit)
+					lab.updatePolicyRow(installed, e.table, e.edit)
 					a.trigger <- struct{}{}
 				} else {
 					a.trigger <- struct{}{}
 					awaitClosed(t, rx.reached, "the held publication")
-					lab.updateListenerACL(installed, e.edit)
+					lab.updatePolicyRow(installed, e.table, e.edit)
 				}
 				edited := lab.content(t.Context())
 				if when == "after preparation" {
@@ -546,7 +554,7 @@ func TestOVNFixtureDriftPublish_ACLTierOrOptionsEditRefusesThePublication(t *tes
 				assert.Equal(t, lab.proxyOptions(c, seedProxy), lab.mappedOptions(), "no proxy entry for the VIP")
 				lab.requireClosedVIP(c)
 				a.stop()
-				lab.updateListenerACL(installed, e.undo)
+				lab.updatePolicyRow(installed, e.table, e.undo)
 			})
 		}
 	}

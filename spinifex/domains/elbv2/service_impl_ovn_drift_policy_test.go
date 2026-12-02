@@ -194,7 +194,8 @@ func (l *nlbLab) requirePolicyRows(r *ovn.NLBWriter, s labState, c *reconcile.NL
 	assert.Equal(t, []string{pl.port}, group.Ports, "the group membership is unchanged")
 
 	mark := g.QoS[0]
-	assert.Equal(t, ovn.NLBQoS{UUID: mark.UUID, Direction: "from-lport", Priority: 100, Action: map[string]int{"mark": 1}, ExternalIDs: tags,
+	assert.Equal(t, ovn.NLBQoS{UUID: mark.UUID, Direction: "from-lport", Priority: 100, Action: map[string]int{"mark": 1},
+		Bandwidth: map[string]int{}, ExternalIDs: tags,
 		Match: fmt.Sprintf(`inport == "port-%s" && ct.est && ct.rpl && ct_label.label == 1`, pl.eni)}, mark)
 	require.Len(t, s.Target, 1)
 	assert.Contains(t, s.Target[0].QoSRules, mark.UUID)

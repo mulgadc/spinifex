@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -50,7 +51,7 @@ func init() {
 
 	s3Cmd.PersistentFlags().String("endpoint-url", "", "S3 endpoint URL (default: this cluster's Predastore)")
 	s3Cmd.PersistentFlags().String("region", "", "Region of the store (default: this node's Predastore region, or the AWS config)")
-	s3Cmd.PersistentFlags().String("ca-bundle", "", "CA certificate to trust (default: this node's CA for this cluster)")
+	s3Cmd.PersistentFlags().String("ca-bundle", "", "CA certificate to trust (default: this node's CA for this cluster; the AWS config or the system CAs with --endpoint-url)")
 	s3Cmd.PersistentFlags().String("profile", "", "AWS profile for --endpoint-url credentials (default: the AWS credential chain)")
 }
 
@@ -67,7 +68,7 @@ func runS3Status(cmd *cobra.Command, _ []string) error {
 
 // s3Status prints the status of store and returns an error when its health is
 // not healthy, so that a script can use the command as a check. readErr, when
-// set, gives the cause that the status replaced with a fixed message.
+// set, gives the error that the status replaced with a fixed message.
 func s3Status(ctx context.Context, store objectprovider.ObjectStore, readErr func() error, w io.Writer) error {
 	status, err := store.GetStatus(ctx, objectprovider.GetStatusRequest{})
 	if err != nil {
@@ -80,11 +81,33 @@ func s3Status(ctx context.Context, store objectprovider.ObjectStore, readErr fun
 		return nil
 	}
 	if readErr != nil {
-		if cause := readErr(); cause != nil {
-			return fmt.Errorf("object store health is %s: %w", status.Health, cause)
+		if code, httpStatus, ok := gatewayErrorCode(readErr()); ok {
+			return fmt.Errorf("object store health is %s: the gateway refused the status request with %s (HTTP %d)", status.Health, code, httpStatus)
 		}
 	}
 	return fmt.Errorf("object store health is %s", status.Health)
+}
+
+// gatewayErrorCode gives only the code and HTTP status of a gateway error. Its
+// message and any other error text can hold a URL, so they are not shown.
+func gatewayErrorCode(err error) (string, int, bool) {
+	var adminErr *adminError
+	if !errors.As(err, &adminErr) || !errorCodePattern.MatchString(adminErr.Code) {
+		return "", 0, false
+	}
+	return adminErr.Code, adminErr.StatusCode, true
+}
+
+var errorCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9.]{0,63}$`)
+
+// displayEndpoint is the scheme and host of endpoint. The path can hold a
+// proxy token, so it is not shown.
+func displayEndpoint(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return "endpoint"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // openObjectStore builds the store that the s3 persistent flags select. For
@@ -197,7 +220,7 @@ func profileRegion(ctx context.Context, profile string) (string, error) {
 func renderObjectStatus(w io.Writer, status *objectprovider.Status) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(tw, "Provider:\t%s\n", status.Provider)
-	fmt.Fprintf(tw, "Endpoint:\t%s\n", status.Endpoint)
+	fmt.Fprintf(tw, "Endpoint:\t%s\n", displayEndpoint(status.Endpoint))
 	fmt.Fprintf(tw, "Health:\t%s\n", status.Health)
 	fmt.Fprintf(tw, "Latency:\t%d ms\n", status.Latency.Milliseconds())
 	if err := tw.Flush(); err != nil {

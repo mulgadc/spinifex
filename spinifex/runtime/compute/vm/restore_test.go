@@ -335,6 +335,72 @@ func TestClassifyRestoredInstances_DrainStoppingWithLiveQEMURelaunches(t *testin
 	assert.Zero(t, rc.adoptedCount("t3.micro"), "a relaunch is never adopted")
 }
 
+// A drain relaunch the node cannot admit keeps its drain intent: it is parked
+// recovery-failed, never filed as a customer stop, and a later restore with room
+// relaunches it.
+func TestClassifyRestoredInstances_DrainAdmissionFailureKeepsRelaunchIntent(t *testing.T) {
+	tests := []struct {
+		name   string
+		status InstanceState
+		live   bool
+	}{
+		{"StoppedNoIntent", StateStopped, false},
+		{"StoppingNoIntent", StateStopping, false},
+		{"StoppingLiveQEMU", StateStopping, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
+			m, store, rc := classifyTestManager(t)
+			var recovering []string
+			m.deps.Hooks.OnInstanceRecovering = func(v *VM) { recovering = append(recovering, v.ID) }
+			rc.allocateErr = errors.New("no capacity")
+			v := &VM{ID: "i-drain-full", Status: tt.status, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+			pid := 0
+			if tt.live {
+				pid = spawnLiveChild(t)
+				require.NoError(t, hostprocess.WritePidFile(v.ID, pid))
+			}
+			m.Replace(map[string]*VM{v.ID: v})
+
+			assert.Empty(t, m.classifyRestoredInstances())
+			if tt.live {
+				assert.True(t, hostprocess.ProcessExited(pid), "a half-stopped guest is never left to be adopted")
+			}
+			assert.Equal(t, StateError, v.Status)
+			assert.NotEqual(t, DesiredStopped, v.DesiredState, "a refused drain relaunch must not become a customer stop")
+			assert.Nil(t, store.stopped[v.ID], "a refused drain relaunch must not be filed in the stopped bucket")
+			assert.Equal(t, []string{v.ID}, recovering, "the command topic is bound so an operator can act")
+			require.NotNil(t, v.Instance.StateReason)
+			assert.Equal(t, "Server.InsufficientInstanceCapacity", *v.Instance.StateReason.Code)
+
+			rc.allocateErr = nil
+			toLaunch := m.classifyRestoredInstances()
+
+			require.Len(t, toLaunch, 1, "a later restore with room relaunches the drained instance")
+			assert.Equal(t, StatePending, v.Status)
+			assert.Equal(t, 1, rc.allocateCount("t3.micro"))
+		})
+	}
+}
+
+// Each restore that cannot admit a drain relaunch spends restart budget, so a
+// node that never has room stops retrying and leaves the instance for an operator.
+func TestClassifyRestoredInstances_DrainAdmissionFailureIsBudgeted(t *testing.T) {
+	m, store, rc := classifyTestManager(t)
+	rc.allocateErr = errors.New("no capacity")
+	v := &VM{ID: "i-drain-never-fits", Status: StateStopping, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+	m.Replace(map[string]*VM{v.ID: v})
+
+	for range MaxRestartsInWindow + 2 {
+		assert.Empty(t, m.classifyRestoredInstances())
+	}
+
+	assert.Equal(t, MaxRestartsInWindow+1, v.Health.CrashCount, "retries stop once the budget is spent")
+	assert.Equal(t, StateError, v.Status)
+	assert.Nil(t, store.stopped[v.ID])
+}
+
 func TestClassifyRestoredInstances_ShuttingDownFinalizesToTerminated(t *testing.T) {
 	m, store, _ := classifyTestManager(t)
 	v := &VM{ID: "i-shutdown", Status: StateShuttingDown, InstanceType: "t3.micro"}

@@ -2144,12 +2144,12 @@ func TestModifyInstanceAttribute_ConcurrentClaimDoesNotResurrect(t *testing.T) {
 // --- TerminateStoppedInstance tests ---
 
 type fakeVolumeDeleter struct {
-	calls    []string
-	deleted  []string
-	detached []string
+	calls     []string
+	deleted   []string
+	detached  []string
 	instances []string
-	owed     []OwedUnpublish
-	err      error
+	owed      []OwedUnpublish
+	err       error
 }
 
 func (f *fakeVolumeDeleter) DeleteVolume(_ context.Context, input *ec2.DeleteVolumeInput, _ string) (*ec2.DeleteVolumeOutput, error) {

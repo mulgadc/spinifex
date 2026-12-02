@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -226,8 +227,6 @@ func cloneTags(tags map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(tags))
-	for k, v := range tags {
-		out[k] = v
-	}
+	maps.Copy(out, tags)
 	return out
 }

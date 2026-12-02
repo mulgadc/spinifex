@@ -46,11 +46,11 @@ func (s *countingPutStore) PutObjectIf(ctx context.Context, input *s3.PutObjectI
 func TestAttachVolume_RepeatedAttachConfirmsTheGuestHoldsTheDisk(t *testing.T) {
 	writeErr := errors.New("predastore unavailable")
 	cases := []struct {
-		name      string
-		mapping   []vm.EBSRequest
-		writeErr  error
-		wantCode  string
-		wantPuts  int
+		name     string
+		mapping  []vm.EBSRequest
+		writeErr error
+		wantCode string
+		wantPuts int
 	}{
 		{name: "after a detach whose unpublish failed",
 			mapping:  []vm.EBSRequest{{Name: "vol-repeat", DeviceName: "/dev/sdf", Detaching: true}},

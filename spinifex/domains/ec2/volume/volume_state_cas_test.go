@@ -313,6 +313,7 @@ func TestDeleteVolume_RestartAtEachWriteBoundary(t *testing.T) {
 // index operation.
 type checkThenFailKV struct {
 	jetstream.KeyValue
+
 	reads *int
 }
 
@@ -371,7 +372,6 @@ func TestDeleteVolume_DelayedFencesOfTwoDeletes(t *testing.T) {
 		})
 	}
 }
-
 
 // A failed create deletes the provider volume only when no document can
 // name it.

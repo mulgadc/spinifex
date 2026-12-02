@@ -3,6 +3,7 @@ package volume_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -130,12 +131,7 @@ func newInvariantCluster(t *testing.T, seed ebsmetadata.Volume) *invariantCluste
 func (c *invariantCluster) providerDeleted() bool {
 	c.provider.mu.Lock()
 	defer c.provider.mu.Unlock()
-	for _, id := range c.provider.deleted {
-		if id == invVolume {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(c.provider.deleted, invVolume)
 }
 
 type attachFunc func(c *invariantCluster) error

@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/gpu"
 	"github.com/stretchr/testify/assert"
@@ -539,16 +541,46 @@ func TestRestartCrashedInstance_ShuttingDown(t *testing.T) {
 	assert.Equal(t, StateError, m.Status(instance))
 }
 
-// TestRestartCrashedInstance_AllocateFailure verifies the allocator-error
-// branch leaves the instance in StateError without invoking Run.
-func TestRestartCrashedInstance_AllocateFailure(t *testing.T) {
-	m, rc, _, _ := crashTestManager(t)
+// reasonRecordingStore records the StateReason code of one instance at each
+// SaveRunningState, so a test can tell what was persisted, not only what is in memory.
+type reasonRecordingStore struct {
+	*fakeStateStore
+	id    string
+	codes []string
+}
+
+func (s *reasonRecordingStore) SaveRunningState(nodeID string, snap map[string]*VM) error {
+	if v, ok := snap[s.id]; ok && v.Instance != nil && v.Instance.StateReason != nil {
+		s.codes = append(s.codes, aws.StringValue(v.Instance.StateReason.Code))
+	}
+	return s.fakeStateStore.SaveRunningState(nodeID, snap)
+}
+
+func allocateFailureManager(t *testing.T, id string) (*Manager, *reasonRecordingStore) {
+	t.Helper()
+	m, rc, rt, _ := crashTestManager(t)
 	rc.allocateErr = errors.New("no capacity")
+	store := &reasonRecordingStore{fakeStateStore: newFakeStateStore(), id: id}
+	m.SetDeps(Deps{
+		NodeID:          "test-node",
+		Resources:       rc,
+		StateStore:      store,
+		TransitionState: rt.apply,
+	})
+	return m, store
+}
+
+// TestRestartCrashedInstance_AllocateFailure verifies the allocator-error
+// branch leaves the instance in StateError without invoking Run, and persists
+// a reason that names the capacity refusal.
+func TestRestartCrashedInstance_AllocateFailure(t *testing.T) {
+	m, store := allocateFailureManager(t, "i-alloc-fail")
 
 	instance := &VM{
 		ID:           "i-alloc-fail",
 		Status:       StateError,
 		InstanceType: "t3.micro",
+		Instance:     &ec2.Instance{},
 	}
 	m.Insert(instance)
 
@@ -557,6 +589,32 @@ func TestRestartCrashedInstance_AllocateFailure(t *testing.T) {
 	assert.Equal(t, StateError, m.Status(instance))
 	assert.Equal(t, 1, instance.Health.RestartCount,
 		"RestartCount is incremented before the allocate attempt")
+	require.NotNil(t, instance.Instance.StateReason, "a refused restart must say why the instance is stopped")
+	assert.Equal(t, "Server.InsufficientInstanceCapacity", aws.StringValue(instance.Instance.StateReason.Code))
+	assert.Contains(t, aws.StringValue(instance.Instance.StateReason.Message), "no capacity")
+	assert.Equal(t, []string{"Server.InsufficientInstanceCapacity"}, store.codes,
+		"the refused restart must persist its reason, because no transition follows to persist it")
+}
+
+// A capacity refusal must not replace a fence reason, because the fence reason
+// is what keeps every automatic relaunch away from the instance's volumes.
+func TestRestartCrashedInstance_AllocateFailureKeepsFenceReason(t *testing.T) {
+	for _, code := range []string{fenceStateReasonCode, isolationFenceStateReasonCode} {
+		t.Run(code, func(t *testing.T) {
+			m, _ := allocateFailureManager(t, "i-alloc-fenced")
+			instance := &VM{
+				ID:           "i-alloc-fenced",
+				Status:       StateError,
+				InstanceType: "t3.micro",
+				Instance:     &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String(code)}},
+			}
+			m.Insert(instance)
+
+			m.RestartCrashedInstance(instance)
+
+			assert.Equal(t, code, aws.StringValue(instance.Instance.StateReason.Code))
+		})
+	}
 }
 
 // TestRestartCrashedInstance_RefreshesLaunchTime guards the pending-watchdog
@@ -596,12 +654,18 @@ func TestRestartCrashedInstance_RunFailureRollback(t *testing.T) {
 	// successful Allocate + Pending transition. SetDeps replaces deps
 	// entirely, so re-supply the existing wiring from crashTestManager.
 	mounter := &fakeVolumeMounter{mountErr: errors.New("mount failed during restart")}
+	var reasonAtError *ec2.StateReason
 	m.SetDeps(Deps{
-		NodeID:          "test-node",
-		Resources:       rc,
-		VolumeMounter:   mounter,
-		InstanceTypes:   fakeInstanceTypeResolver{"t3.micro": {VCPUs: 1, MemoryMiB: 1024, Architecture: "x86_64"}},
-		TransitionState: rt.apply,
+		NodeID:        "test-node",
+		Resources:     rc,
+		VolumeMounter: mounter,
+		InstanceTypes: fakeInstanceTypeResolver{"t3.micro": {VCPUs: 1, MemoryMiB: 1024, Architecture: "x86_64"}},
+		TransitionState: func(v *VM, target InstanceState) error {
+			if target == StateError {
+				reasonAtError = v.Instance.StateReason
+			}
+			return rt.apply(v, target)
+		},
 	})
 
 	// Pre-allocate one reservation so the deallocate-on-rollback is
@@ -613,6 +677,7 @@ func TestRestartCrashedInstance_RunFailureRollback(t *testing.T) {
 		ID:           "i-rollback",
 		Status:       StateError,
 		InstanceType: "t3.micro",
+		Instance:     &ec2.Instance{},
 	}
 	m.Insert(instance)
 
@@ -631,6 +696,32 @@ func TestRestartCrashedInstance_RunFailureRollback(t *testing.T) {
 	assert.Equal(t, StateError, targets[1])
 	assert.Equal(t, StateError, m.Status(instance),
 		"instance must end in StateError after Run-failure rollback")
+	require.NotNil(t, reasonAtError, "a failed relaunch must say why the instance is stopped before it settles in error")
+	assert.Equal(t, "Server.InternalError", aws.StringValue(reasonAtError.Code))
+	assert.Contains(t, aws.StringValue(reasonAtError.Message), "mount failed during restart")
+}
+
+// A fence that lands while the relaunch mounts keeps its reason, so no
+// automatic path treats the instance as unfenced afterwards.
+func TestRestartCrashedInstance_RunFailureKeepsFenceReason(t *testing.T) {
+	m, rc, rt, _ := crashTestManager(t)
+	mounter := &fakeVolumeMounter{mountErr: errors.New("volume lease held by node-b")}
+	mounter.onMount = func(v *VM) { m.FenceVolume(context.Background(), "vol-1", "lease moved to node-b") }
+	m.SetDeps(Deps{
+		NodeID:          "test-node",
+		Resources:       rc,
+		VolumeMounter:   mounter,
+		InstanceTypes:   fakeInstanceTypeResolver{"t3.micro": {VCPUs: 1, MemoryMiB: 1024, Architecture: "x86_64"}},
+		TransitionState: rt.apply,
+	})
+	instance := &VM{ID: "i-fenced", Status: StateError, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+	instance.EBSRequests.Requests = []EBSRequest{{Name: "vol-1"}}
+	m.Insert(instance)
+
+	m.RestartCrashedInstance(instance)
+	m.goroutineWg.Wait()
+
+	m.Inspect(instance, func(v *VM) { assert.True(t, VolumeFenced(v.Instance)) })
 }
 
 // TestRestartCrashedInstance_RunFailureReleasesGPU is the regression test for

@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
-	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 )
 
 // errOVNProjectionIncomplete means the evidence for a load balancer mapping is
@@ -50,7 +48,7 @@ type ovnFixtureCandidate struct {
 
 // projectOVNFixture reads the mapping of the sealed load balancer arn from
 // leader evidence and makes no write. nil with no error is a known missing,
-// replaced, unsealed, listenerless or unreserved mapping.
+// replaced, unsealed, marked, listenerless or unreserved mapping.
 func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID string) (*ovnFixtureCandidate, error) {
 	if s.ovn == nil || s.ovn.vips == nil || s.ovn.leaderParents == nil {
 		return nil, fmt.Errorf("%w: no owner, parent or address reader", errOVNProjectionIncomplete)
@@ -68,17 +66,15 @@ func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID
 		return nil, nil
 	}
 	root := owner.Root
-	storedName, storedID, err := s.ovnProjectionIdentity(root.LoadBalancerArn, accountID)
-	if err != nil || storedName != name || storedID != root.LoadBalancerID || root.Name != name || root.AccountID != accountID ||
-		root.LoadBalancerArn != resourcearn.FormatELBv2LoadBalancer(s.region, accountID, root.Name, root.LoadBalancerID, root.Type) {
-		return nil, fmt.Errorf("%w: owner %s holds root %s that contradicts its key", errOVNProjectionIncomplete, key, root.LoadBalancerArn)
+	if err := checkFixtureIdentity(owner, name, s.region, accountID); err != nil {
+		return nil, fmt.Errorf("%w: %w", errOVNProjectionIncomplete, err)
 	}
 	if root.Realization != realizationOVN || root.Type != LoadBalancerTypeNetwork ||
 		root.Scheme != SchemeInternal || root.IPAddressType != IPAddressTypeIPv4 ||
 		root.VpcId == "" || len(root.Subnets) != 1 || root.Subnets[0] == "" {
 		return nil, fmt.Errorf("%w: %s is not an internal IPv4 OVN network load balancer in one subnet", errOVNProjectionIncomplete, root.LoadBalancerArn)
 	}
-	if !owner.Sealed || root.LoadBalancerArn != arn {
+	if !owner.Sealed || root.LoadBalancerArn != arn || owner.Deleting {
 		return nil, nil
 	}
 	if owner.Listener == nil {
@@ -127,13 +123,8 @@ func (s *ELBv2ServiceImpl) projectOVNFixture(ctx context.Context, arn, accountID
 // ovnProjectionIdentity returns the load balancer name and ID an ARN names in
 // this region and account. Any other ARN is an error, raised before any read.
 func (s *ELBv2ServiceImpl) ovnProjectionIdentity(arn, accountID string) (string, string, error) {
-	parsed, ok := resourcearn.ParseELBv2(arn)
-	if ok && parsed.Kind == resourcearn.ELBv2LoadBalancer && parsed.Region == s.region && parsed.AccountID == accountID {
-		parts := strings.Split(parsed.Resource, "/")
-		if len(parts) == 3 && parts[0] == resourcearn.ELBv2LBPathSegment(LoadBalancerTypeNetwork) &&
-			parts[2] != "" && lbNameProblem(parts[1]) == "" {
-			return parts[1], parts[2], nil
-		}
+	if name, id, ok := fixtureArnName(arn, s.region, accountID); ok {
+		return name, id, nil
 	}
 	return "", "", fmt.Errorf("%w: %q is not a network load balancer ARN of this account and region", errOVNProjectionIncomplete, arn)
 }

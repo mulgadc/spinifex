@@ -107,7 +107,7 @@ func (s *ELBv2ServiceImpl) createOVNFixtureListener(ctx context.Context, input *
 	if err != nil {
 		return nil, err
 	}
-	root, err := s.ovn.owners.GetSealedByArn(ctx, *input.LoadBalancerArn, s.region, accountID)
+	root, err := s.ovn.owners.GetActiveByArn(ctx, *input.LoadBalancerArn, s.region, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "CreateListener: fixture root read failed", "arn", *input.LoadBalancerArn, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -148,7 +148,7 @@ func (s *ELBv2ServiceImpl) createOVNFixtureListener(ctx context.Context, input *
 	switch {
 	case refused != nil && errors.Is(err, refused):
 		return nil, refused
-	case errors.Is(err, errFixtureOwnerLost), errors.Is(err, errFixtureNotSealed):
+	case errors.Is(err, errFixtureOwnerLost), errors.Is(err, errFixtureNotSealed), errors.Is(err, errFixtureDeleting):
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	case err != nil:
 		slog.ErrorContext(ctx, "CreateListener: fixture listener edit failed", "arn", root.LoadBalancerArn, "err", err)
@@ -168,26 +168,30 @@ func ovnListenerToSDK(owner *fixtureOwner) *elbv2.Listener {
 	}
 }
 
-// refuseOVNFixtureListenerDelete refuses deletion of the listener a sealed
-// owner holds. Other ARNs take the existing delete path.
-func (s *ELBv2ServiceImpl) refuseOVNFixtureListenerDelete(ctx context.Context, arn, accountID string) error {
+// deleteOVNFixtureListener refuses deletion of the listener a live sealed
+// owner holds. The listener of an owner marked for deletion is already deleted.
+// handled is false for other ARNs, which take the existing delete path.
+func (s *ELBv2ServiceImpl) deleteOVNFixtureListener(ctx context.Context, arn, accountID string) (handled bool, err error) {
 	parsed, ok := resourcearn.ParseELBv2(arn)
 	if !ok || parsed.Kind != resourcearn.ELBv2Listener || parsed.Region != s.region || parsed.AccountID != accountID {
-		return nil
+		return false, nil
 	}
 	parts := strings.Split(parsed.Resource, "/")
 	if len(parts) != 4 || parts[0] != resourcearn.ELBv2LBPathSegment(LoadBalancerTypeNetwork) || lbNameProblem(parts[1]) != "" {
-		return nil
+		return false, nil
 	}
 	owner, err := s.ovn.owners.GetSealedOwner(ctx, parts[1], accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "DeleteListener: fixture owner read failed", "arn", arn, "err", err)
-		return errors.New(awserrors.ErrorServerInternal)
+		return true, errors.New(awserrors.ErrorServerInternal)
 	}
-	if owner != nil && owner.Listener != nil && owner.Listener.ListenerArn == arn {
-		return awserrors.Errorf(awserrors.ErrorOperationNotPermitted, "Listener '%s' cannot be deleted yet", arn)
+	if owner == nil || owner.Listener == nil || owner.Listener.ListenerArn != arn {
+		return false, nil
 	}
-	return nil
+	if owner.Deleting {
+		return true, nil
+	}
+	return true, awserrors.Errorf(awserrors.ErrorOperationNotPermitted, "Listener '%s' cannot be deleted yet", arn)
 }
 
 // refuseOVNFixtureGroupChange keeps target group identity and settings stable

@@ -3,12 +3,14 @@ package elbv2
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -194,29 +196,93 @@ func TestOVNFixtureDescribe_ReadFailureIsServerError(t *testing.T) {
 	}
 }
 
-func TestOVNFixtureDelete_RefusesSealedRootAndKeepsParents(t *testing.T) {
+// A delete of the sealed fixture marks the owner with one bounded owner write
+// while the elected worker is held, and a retry after restart writes nothing.
+// The name, both parent slots, the address and the snapshot stay.
+func TestOVNFixtureDelete_MarksSealedRootAndKeepsParents(t *testing.T) {
 	h := newOVNCreateHarness(t)
-	created := h.sealedOVN("ovn-nlb")
-	arn := aws.StringValue(created.LoadBalancerArn)
+	p := h.projected(true)
+	h.restart()
+	ipamKV := h.openVIPs()
+	nameKey := LBNameKey(p.root.Name, testAccountID)
+	arn := p.root.LoadBalancerArn
+	prior := *h.owner(p.root.Name)
+	fixture := &fixtureNLBSource{svc: h.svc, arn: arn, accountID: testAccountID}
+	src := newHeldSource(fixture, 1)
+	obs := newHoldingRecorder()
+	loop := h.stageLoop(src, obs, kvstore.OpenSyncBucket(h.js))
+	loop.trigger <- struct{}{}
+	awaitClosed(t, src.reached, "the worker's first owner read")
+
 	elbBefore := h.state(KVBucketELBv2)
 	sideBefore := h.sideEffects()
-
-	_, err := h.svc.DeleteLoadBalancer(t.Context(), &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(arn)}, testAccountID)
-	requireFenceCode(t, err, awserrors.ErrorOperationNotPermitted)
-	h.requireCalls(map[string][]string{KVBucketELBv2: {"LeaderGet " + LBNameKey("ovn-nlb", testAccountID)}})
-
-	got, err := h.describe(testAccountID, byARN(arn))
+	ipamBefore, ipamRev := h.ipamRow(h.subnetID)
+	h.takeOps()
+	h.instance.take()
+	ctx, cancel := h.bounded()
+	_, err := h.svc.DeleteLoadBalancer(ctx, &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(arn)}, testAccountID)
+	cancel()
 	require.NoError(t, err)
-	assert.Equal(t, created, got, "the refused delete keeps the root describable")
-	assert.Equal(t, elbBefore, h.state(KVBucketELBv2), "claim and both slots survive; no health record")
-	assert.Equal(t, sideBefore, h.sideEffects())
+	h.requireCalls(map[string][]string{KVBucketELBv2: {"LeaderGet " + nameKey, "Update " + nameKey}})
+	after := h.state(KVBucketELBv2)
+	assert.Equal(t, keySet(elbBefore), keySet(after), "no key is added or removed")
+	for k, rev := range elbBefore {
+		if k != nameKey {
+			assert.Equal(t, rev, after[k], "only the owner key changes: %s", k)
+		}
+	}
+	assert.Equal(t, sideBefore, h.sideEffects(), "no ENI, group, route or address change")
 	assert.Zero(t, h.launches())
 	h.launcher.mu.Lock()
 	assert.Empty(t, h.launcher.terminateCalls)
 	h.launcher.mu.Unlock()
+	assert.Empty(t, h.instance.take(), "no instance read")
+	assert.Zero(t, ipamKV.writeCount())
 
+	h.restart()
+	got := h.recoverOwner(p.root.Name)
+	want := prior
+	want.Deleting = true
+	want.OwnerRevision = prior.OwnerRevision + 1
+	assert.Equal(t, want, got, "the mark keeps the name, root, listener and targets")
+	_, err = h.describe(testAccountID, byARN(arn))
+	requireFenceCode(t, err, awserrors.ErrorELBv2LoadBalancerNotFound)
+
+	marked := h.state(KVBucketELBv2)
+	h.takeOps()
+	ctx, cancel = h.bounded()
+	_, err = h.svc.DeleteLoadBalancer(ctx, &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(arn)}, testAccountID)
+	cancel()
+	require.NoError(t, err, "a retry after restart succeeds")
+	h.requireCalls(map[string][]string{KVBucketELBv2: {"LeaderGet " + nameKey}})
+	assert.Equal(t, marked, h.state(KVBucketELBv2), "the retry writes nothing")
+
+	h.clock.advance(lbNameClaimTTL + time.Second)
+	vpc, subnet := h.parentsBlocked()
+	assert.True(t, vpc, "the marked owner's VPC slot still blocks")
+	assert.True(t, subnet, "the marked owner's subnet slot still blocks")
 	_, err = h.vpcs.DeleteSubnet(t.Context(), &ec2.DeleteSubnetInput{SubnetId: aws.String(h.subnetID)}, testAccountID)
 	require.ErrorContains(t, err, awserrors.ErrorDependencyViolation, "the subnet slot still blocks")
+
+	ipamKV = h.openVIPs()
+	row, rev := h.ipamRow(h.subnetID)
+	assert.Equal(t, ipamBefore, row)
+	assert.Equal(t, ipamRev, rev, "the reserved address stays")
+	h.requireOneVIP(p.root.LoadBalancerID, p.vip)
+	_, err = h.svc.reserveOVNFixtureVIP(t.Context(), arn, testAccountID)
+	require.ErrorIs(t, err, errOVNVIPRefused, "a fresh read of the marked owner reserves nothing")
+	candidate, err := h.svc.projectOVNFixture(t.Context(), arn, testAccountID)
+	require.NoError(t, err)
+	assert.Nil(t, candidate, "a fresh read of the marked owner forwards nothing")
+	assert.Zero(t, ipamKV.writeCount())
+
+	close(src.resume)
+	loop.trigger <- struct{}{}
+	require.Eventually(t, func() bool { return src.count() >= 2 }, nextPassDeadline, 10*time.Millisecond, "a later pass reads the marked owner")
+	loop.stop()
+	obs.requireNone(t)
+	assert.Equal(t, marked, h.state(KVBucketELBv2))
+	h.requireOneVIP(p.root.LoadBalancerID, p.vip)
 }
 
 func TestOVNFixtureDelete_OtherARNsKeepExistingResult(t *testing.T) {

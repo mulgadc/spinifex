@@ -11,18 +11,18 @@ import (
 var errOVNVIPRefused = errors.New("elbv2: load balancer address reservation refused")
 
 // reserveOVNFixtureVIP reserves, or recovers, the one private address of the
-// sealed internal IPv4 OVN network load balancer arn. It reads fresh owner,
+// active internal IPv4 OVN network load balancer arn. It reads fresh owner,
 // slot and parent evidence first and writes only the IPAM entry.
 func (s *ELBv2ServiceImpl) reserveOVNFixtureVIP(ctx context.Context, arn, accountID string) (string, error) {
 	if s.ovn == nil || s.ovn.vips == nil {
 		return "", fmt.Errorf("%w: no address allocator", errOVNVIPRefused)
 	}
-	root, err := s.ovn.owners.GetSealedByArn(ctx, arn, s.region, accountID)
+	root, err := s.ovn.owners.GetActiveByArn(ctx, arn, s.region, accountID)
 	if err != nil {
 		return "", fmt.Errorf("read owner of %s: %w", arn, err)
 	}
 	if root == nil {
-		return "", fmt.Errorf("%w: no sealed load balancer %s", errOVNVIPRefused, arn)
+		return "", fmt.Errorf("%w: no active sealed load balancer %s", errOVNVIPRefused, arn)
 	}
 	if root.Realization != realizationOVN || root.Type != LoadBalancerTypeNetwork ||
 		root.Scheme != SchemeInternal || root.IPAddressType != IPAddressTypeIPv4 {

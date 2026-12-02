@@ -1914,8 +1914,10 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 	if s.ovn != nil {
-		if err := s.refuseOVNFixtureDelete(ctx, *input.LoadBalancerArn, accountID); err != nil {
+		if handled, err := s.deleteOVNFixtureLoadBalancer(ctx, *input.LoadBalancerArn, accountID); err != nil {
 			return nil, err
+		} else if handled {
+			return &elbv2.DeleteLoadBalancerOutput{}, nil
 		}
 	}
 
@@ -3212,8 +3214,10 @@ func (s *ELBv2ServiceImpl) DeleteListener(ctx context.Context, input *elbv2.Dele
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 	if s.ovn != nil {
-		if err := s.refuseOVNFixtureListenerDelete(ctx, *input.ListenerArn, accountID); err != nil {
+		if handled, err := s.deleteOVNFixtureListener(ctx, *input.ListenerArn, accountID); err != nil {
 			return nil, err
+		} else if handled {
+			return &elbv2.DeleteListenerOutput{}, nil
 		}
 	}
 

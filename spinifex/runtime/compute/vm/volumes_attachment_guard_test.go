@@ -121,7 +121,7 @@ func TestDetachVolume_RetryFinishesAFailedMetadataWrite(t *testing.T) {
 // attach no longer reads the disk as held by the guest.
 func TestDetachVolume_MarksTheMappingDetachingBeforeTheUnplug(t *testing.T) {
 	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1"), true)
-	require.True(t, r.m.HoldsVolume("i-1", "vol-1", "/dev/sdf"))
+	require.True(t, holds(t, r.m, "i-1", "vol-1", "/dev/sdf"))
 	r.mounter.unmountOneErr = errors.New("seal failed")
 
 	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
@@ -130,16 +130,71 @@ func TestDetachVolume_MarksTheMappingDetachingBeforeTheUnplug(t *testing.T) {
 	req, ok := r.mapping(t)
 	require.True(t, ok, "a failed seal keeps the mapping")
 	assert.True(t, req.Detaching)
-	assert.False(t, r.m.HoldsVolume("i-1", "vol-1", "/dev/sdf"))
+	assert.False(t, holds(t, r.m, "i-1", "vol-1", "/dev/sdf"))
 }
 
-func TestHoldsVolume(t *testing.T) {
+// holds reports whether ConfirmHeldVolume ran its confirm.
+func holds(t *testing.T, m *Manager, id, volumeID, device string) bool {
+	t.Helper()
+	ran := false
+	held, err := m.ConfirmHeldVolume(id, volumeID, device, func() error {
+		ran = true
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, held, ran, "confirm runs exactly when the volume is held")
+	return held
+}
+
+func TestConfirmHeldVolume(t *testing.T) {
 	r := newGuardRig(t, &fakeVolumeStateUpdater{}, true)
-	assert.True(t, r.m.HoldsVolume("i-1", "vol-1", "/dev/sdf"))
-	assert.True(t, r.m.HoldsVolume("i-1", "vol-1", ""))
-	assert.False(t, r.m.HoldsVolume("i-1", "vol-1", "/dev/sdg"), "another device")
-	assert.False(t, r.m.HoldsVolume("i-1", "vol-2", ""), "another volume")
-	assert.False(t, r.m.HoldsVolume("i-9", "vol-1", ""), "another instance")
+	assert.True(t, holds(t, r.m, "i-1", "vol-1", "/dev/sdf"))
+	assert.True(t, holds(t, r.m, "i-1", "vol-1", ""))
+	assert.False(t, holds(t, r.m, "i-1", "vol-1", "/dev/sdg"), "another device")
+	assert.False(t, holds(t, r.m, "i-1", "vol-2", ""), "another volume")
+	assert.False(t, holds(t, r.m, "i-9", "vol-1", ""), "another instance")
+
+	confirmErr := errors.New("confirming write failed")
+	held, err := r.m.ConfirmHeldVolume("i-1", "vol-1", "/dev/sdf", func() error { return confirmErr })
+	assert.True(t, held)
+	assert.ErrorIs(t, err, confirmErr)
+}
+
+// A detach that starts while a confirmation runs waits for it, so the
+// confirmation never writes after the detach's first unplug step.
+func TestConfirmHeldVolume_ADetachWaitsForTheConfirmation(t *testing.T) {
+	deviceDel := make(chan struct{}, 1)
+	qmpClient, cancel := newMockQMPClient(t, func(cmd qmp.QMPCommand) map[string]any {
+		if cmd.Execute == "device_del" {
+			deviceDel <- struct{}{}
+		}
+		return nil
+	})
+	t.Cleanup(cancel)
+	mounter := &fakeVolumeMounter{unmountOneErr: errors.New("seal failed")}
+	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1")})
+	instance := &VM{ID: "i-1", Status: StateRunning, Instance: &ec2.Instance{}, QMPClient: qmpClient}
+	instance.EBSRequests.Requests = []EBSRequest{{Name: "vol-1", DeviceName: "/dev/sdf"}}
+	m.Insert(instance)
+
+	detached := make(chan error, 1)
+	held, err := m.ConfirmHeldVolume("i-1", "vol-1", "/dev/sdf", func() error {
+		go func() {
+			_, err := m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+			detached <- err
+		}()
+		select {
+		case <-deviceDel:
+			t.Error("the detach unplugged while the confirmation held the volume")
+		case <-time.After(200 * time.Millisecond):
+		}
+		return nil
+	})
+	require.True(t, held)
+	require.NoError(t, err)
+
+	require.Error(t, <-detached, "the detach runs after the confirmation, and its seal fails")
+	assert.False(t, holds(t, m, "i-1", "vol-1", "/dev/sdf"), "the failed detach left the mapping marked")
 }
 
 // The attach write is ambiguous; meanwhile the volume holds a later

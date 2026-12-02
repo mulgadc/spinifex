@@ -76,12 +76,15 @@ func (d *Daemon) handleAttachVolume(ctx context.Context, msg *nats.Msg, command 
 			// ControllerPublishVolume retry after a slow first attach). It is
 			// an idempotent success only while the guest holds the disk and a
 			// rewrite of the attachment proves the read was durable.
-			if !d.vmMgr.HoldsVolume(command.ID, volumeID, volMeta.DeviceName) {
+			held, err := d.vmMgr.ConfirmHeldVolume(command.ID, volumeID, volMeta.DeviceName, func() error {
+				return d.volumeService.ConfirmVolumeAttached(callerAccountID, volumeID, command.ID, volMeta.DeviceName)
+			})
+			if !held {
 				slog.ErrorContext(ctx, "AttachVolume: the document names this instance, but it holds no such disk",
 					"volumeId", volumeID, "instanceId", command.ID)
 				return respondServiceErrorOutcome(d.node, msg, volumeAttachedError(volumeID))
 			}
-			if err := d.volumeService.ConfirmVolumeAttached(callerAccountID, volumeID, command.ID, volMeta.DeviceName); err != nil {
+			if err != nil {
 				slog.ErrorContext(ctx, "AttachVolume: could not confirm the existing attachment",
 					"volumeId", volumeID, "instanceId", command.ID, "err", err)
 				return respondServiceErrorOutcome(d.node, msg, err)

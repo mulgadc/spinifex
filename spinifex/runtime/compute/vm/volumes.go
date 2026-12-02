@@ -560,14 +560,26 @@ func (m *Manager) markDetaching(ctx context.Context, instance *VM, volumeID stri
 	}
 }
 
-// HoldsVolume reports whether instance id maps volumeID at device with no
-// detach begun. A hot attach adds the mapping only after device_add, so this
-// tells a disk the guest holds from an attachment only recorded.
-func (m *Manager) HoldsVolume(id, volumeID, device string) bool {
+// ConfirmHeldVolume runs confirm only while instance id maps volumeID at
+// device with no detach begun, and reports whether it held the volume. The
+// attach lock is held throughout, so no detach starts between check and write.
+func (m *Manager) ConfirmHeldVolume(id, volumeID, device string, confirm func() error) (bool, error) {
 	instance, ok := m.Get(id)
 	if !ok {
-		return false
+		return false, nil
 	}
+	instance.attachMu.Lock()
+	defer instance.attachMu.Unlock()
+	if !holdsVolume(instance, volumeID, device) {
+		return false, nil
+	}
+	return true, confirm()
+}
+
+// holdsVolume reports a mapping of volumeID at device with no detach begun. A
+// hot attach adds the mapping only after device_add, so this tells a disk the
+// guest holds from an attachment only recorded.
+func holdsVolume(instance *VM, volumeID, device string) bool {
 	instance.EBSRequests.Mu.Lock()
 	defer instance.EBSRequests.Mu.Unlock()
 	for _, req := range instance.EBSRequests.Requests {

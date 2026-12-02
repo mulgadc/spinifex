@@ -1164,7 +1164,14 @@ func (s *VolumeServiceImpl) modifyVolume(ctx context.Context, input *ec2.ModifyV
 	// synchronous, so state is always completed/100.
 	now := time.Now()
 	meta, err = s.metadata.UpdateVolume(ctx, accountID, volumeID, func(meta *ebsmetadata.Volume) error {
-		meta.CapacityGiB = safecast.Int64ToUint64(*input.Size)
+		// The checks above may be stale. A larger expansion that finished first
+		// is kept, as the provider only grows.
+		nowAttached := meta.AttachedInstance != "" && meta.State == "in-use"
+		if meta.State == string(ebsprovider.VolumeStateCreating) || meta.State == volumeStateDeleting ||
+			nowAttached != attached || (nowAttached && meta.AttachedInstance != stoppedOwner) {
+			return errors.New(awserrors.ErrorIncorrectState)
+		}
+		meta.CapacityGiB = max(meta.CapacityGiB, safecast.Int64ToUint64(*input.Size))
 		if input.VolumeType != nil {
 			meta.VolumeType = *input.VolumeType
 		}
@@ -1189,6 +1196,9 @@ func (s *VolumeServiceImpl) modifyVolume(ctx context.Context, input *ec2.ModifyV
 		}
 		return nil
 	})
+	if awserrors.IsErrorCode(err, awserrors.ErrorIncorrectState) {
+		return nil, err
+	}
 	if err != nil {
 		slog.ErrorContext(ctx, "ModifyVolume: failed to record the modification", "volumeId", volumeID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)

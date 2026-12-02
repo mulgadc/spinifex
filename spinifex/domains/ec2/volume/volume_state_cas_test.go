@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
+	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -396,4 +397,56 @@ func TestCreateVolume_KeepsTheProviderVolumeUnlessTheDocumentIsAbsent(t *testing
 			assert.Equal(t, tc.keepsVol, providerHolds(t, svc, volumeID))
 		})
 	}
+}
+
+// expandHookProvider runs hook inside the first ExpandVolume, after the
+// provider grew the volume and before the caller writes the document.
+type expandHookProvider struct {
+	ebsprovider.EBSProvider
+
+	hook func()
+}
+
+func (p *expandHookProvider) ExpandVolume(ctx context.Context, req ebsprovider.ExpandVolumeRequest) (*ebsprovider.Volume, error) {
+	out, err := p.EBSProvider.ExpandVolume(ctx, req)
+	if hook := p.hook; hook != nil {
+		p.hook = nil
+		hook()
+	}
+	return out, err
+}
+
+func modifySize(svc *VolumeServiceImpl, volumeID string, size int64) error {
+	_, err := svc.ModifyVolume(context.Background(), &ec2.ModifyVolumeInput{VolumeId: aws.String(volumeID), Size: aws.Int64(size)}, testVolAccountID)
+	return err
+}
+
+// A 12 GiB expansion pauses after the provider call while a 16 GiB one
+// finishes. The document keeps 16 GiB.
+func TestModifyVolume_ASmallerExpansionDoesNotShrinkALargerOne(t *testing.T) {
+	svc, _ := scriptedService(t)
+	seedVolume(t, svc, "vol-grow00000001", "available", "")
+	hooked := &expandHookProvider{EBSProvider: svc.provider}
+	hooked.hook = func() { require.NoError(t, modifySize(svc, "vol-grow00000001", 16)) }
+	svc.SetEBSProvider(hooked)
+
+	require.NoError(t, modifySize(svc, "vol-grow00000001", 12))
+
+	assert.Equal(t, uint64(16), readVolume(t, svc, "vol-grow00000001").CapacityGiB)
+}
+
+// A volume deleted after the expansion's check is not written back.
+func TestModifyVolume_RefusesAVolumeDeletedAfterItsCheck(t *testing.T) {
+	svc, _ := scriptedService(t)
+	seedVolume(t, svc, "vol-grow00000002", "available", "")
+	hooked := &expandHookProvider{EBSProvider: svc.provider}
+	hooked.hook = func() { require.NoError(t, deleteVol(svc, "vol-grow00000002")) }
+	svc.SetEBSProvider(hooked)
+
+	err := modifySize(svc, "vol-grow00000002", 12)
+
+	assert.Truef(t, isCode(err, awserrors.ErrorIncorrectState), "got %v", err)
+	v := readVolume(t, svc, "vol-grow00000002")
+	assert.Equal(t, volumeStateDeleting, v.State)
+	assert.Equal(t, uint64(8), v.CapacityGiB)
 }

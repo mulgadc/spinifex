@@ -87,7 +87,7 @@ func sequence(vals ...int) func(int) int {
 
 func newTestAllocator(t *testing.T, l *fakeLabeler, proc string, objects ...Object) *Allocator {
 	t.Helper()
-	return NewAllocator(l, filepath.Join(t.TempDir(), "pairs.lock"), proc, func() []Object { return objects })
+	return NewAllocator(l, filepath.Join(t.TempDir(), "pairs.lock"), proc, func() ([]Object, error) { return objects, nil })
 }
 
 func TestParseLabel_ReadsBackTheLabelsItBuilds(t *testing.T) {
@@ -137,7 +137,7 @@ func TestAllocator_InactiveDoesNothing(t *testing.T) {
 	obj := filepath.Join(t.TempDir(), "vars.fd")
 	l.labels[obj] = ImageLabel(Pair{Lo: 1, Hi: 2})
 	a := NewAllocator(l, "/nonexistent/dir/pairs.lock", "/nonexistent/proc",
-		func() []Object { return []Object{{Path: obj, Owned: true}} })
+		func() ([]Object, error) { return []Object{{Path: obj, Owned: true}}, nil })
 
 	p, err := a.Allocate("i-a")
 	require.NoError(t, err)
@@ -389,10 +389,10 @@ func TestAllocator_UnreadableInventoryFailsAllocation(t *testing.T) {
 func TestAllocator_HeldDoesNotWaitForAScan(t *testing.T) {
 	l := newFakeLabeler(true)
 	scanning, release := make(chan struct{}), make(chan struct{})
-	a := NewAllocator(l, filepath.Join(t.TempDir(), "pairs.lock"), procWith(t), func() []Object {
+	a := NewAllocator(l, filepath.Join(t.TempDir(), "pairs.lock"), procWith(t), func() ([]Object, error) {
 		close(scanning)
 		<-release
-		return nil
+		return nil, nil
 	})
 	a.held["i-running"] = Pair{Lo: 1, Hi: 2}
 	done := make(chan error, 1)

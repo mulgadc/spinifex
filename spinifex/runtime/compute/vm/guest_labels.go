@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
@@ -268,7 +270,7 @@ func NewGuestLabels(l selinux.Labeler, runtimeDir, dataDir string) *selinux.Allo
 // process the scan did not see fails the scan, so the files of a QEMU hidden
 // from /proc are never taken as free.
 func newGuestLabels(l selinux.Labeler, runtimeDir, dataDir, procRoot, nbdDir, iscsiGlob string) *selinux.Allocator {
-	a := selinux.NewAllocator(l, filepath.Join(runtimeDir, "svirt.lock"), procRoot, func() []selinux.Object {
+	a := selinux.NewAllocator(l, filepath.Join(runtimeDir, "svirt.lock"), procRoot, func() ([]selinux.Object, error) {
 		return guestLabelObjects(runtimeDir, dataDir, nbdDir, iscsiGlob)
 	})
 	a.SetScanCheck(func(seen map[int]bool) error {
@@ -279,22 +281,67 @@ func newGuestLabels(l selinux.Labeler, runtimeDir, dataDir, procRoot, nbdDir, is
 
 // guestLabelObjects lists every file that can carry a guest's pair. The daemon
 // owns the guest directories, console logs, fw_cfg blobs and UEFI stores; the
-// EBS providers own the volume exports.
-func guestLabelObjects(runtimeDir, dataDir, nbdDir, blockGlob string) []selinux.Object {
+// EBS providers own the volume exports. A directory it cannot read is an error.
+func guestLabelObjects(runtimeDir, dataDir, nbdDir, blockGlob string) ([]selinux.Object, error) {
 	var objects []selinux.Object
-	add := func(pattern string, owned bool) {
-		matches, _ := filepath.Glob(pattern)
+	guests := filepath.Join(runtimeDir, hostprocess.GuestDirName)
+	for _, g := range []struct {
+		pattern string
+		owned   bool
+	}{
+		{filepath.Join(guests, "*"), true},
+		{filepath.Join(guests, "*", "*"), true},
+		{filepath.Join(runtimeDir, "console-*"), true},
+		{filepath.Join(runtimeDir, "fwcfg-*"), true},
+		{filepath.Join(dataDir, uefiStoreDirName, "*", uefiVarsFileName), true},
+		{filepath.Join(nbdDir, "nbd-*.sock"), false},
+		{blockGlob, false},
+	} {
+		matches, err := strictGlob(g.pattern)
+		if err != nil {
+			return nil, err
+		}
 		for _, path := range matches {
-			objects = append(objects, selinux.Object{Path: path, Owned: owned})
+			objects = append(objects, selinux.Object{Path: path, Owned: g.owned})
 		}
 	}
-	guests := filepath.Join(runtimeDir, hostprocess.GuestDirName)
-	add(filepath.Join(guests, "*"), true)
-	add(filepath.Join(guests, "*", "*"), true)
-	add(filepath.Join(runtimeDir, "console-*"), true)
-	add(filepath.Join(runtimeDir, "fwcfg-*"), true)
-	add(filepath.Join(dataDir, uefiStoreDirName, "*", uefiVarsFileName), true)
-	add(filepath.Join(nbdDir, "nbd-*.sock"), false)
-	add(blockGlob, false)
-	return objects
+	return objects, nil
 }
+
+// strictGlob is filepath.Glob that returns the error of a directory it cannot
+// read. A directory that does not exist, or a match that is not a directory
+// where the pattern goes deeper, has no matches.
+func strictGlob(pattern string) ([]string, error) {
+	dir, base := filepath.Split(pattern)
+	dir = filepath.Clean(dir)
+	dirs := []string{dir}
+	if hasMeta(dir) {
+		var err error
+		if dirs, err = strictGlob(dir); err != nil {
+			return nil, err
+		}
+	}
+	var matches []string
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", d, err)
+		}
+		for _, e := range entries {
+			ok, err := filepath.Match(base, e.Name())
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				matches = append(matches, filepath.Join(d, e.Name()))
+			}
+		}
+	}
+	return matches, nil
+}
+
+// hasMeta reports whether path holds a glob character.
+func hasMeta(path string) bool { return strings.ContainsAny(path, `*?[\`) }

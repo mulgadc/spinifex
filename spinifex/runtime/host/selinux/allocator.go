@@ -28,7 +28,7 @@ type Allocator struct {
 	labeler  Labeler
 	lockPath string
 	procRoot string
-	objects  func() []Object
+	objects  func() ([]Object, error)
 	intn     func(int) int
 	// scanCheck, when set, gets the pids each process scan saw.
 	scanCheck func(seen map[int]bool) error
@@ -41,8 +41,9 @@ type Allocator struct {
 }
 
 // NewAllocator returns an allocator. lockPath is the node-wide lock file, and
-// objects lists the files that can carry a pair.
-func NewAllocator(l Labeler, lockPath, procRoot string, objects func() []Object) *Allocator {
+// objects lists the files that can carry a pair, and fails when it cannot list
+// them all.
+func NewAllocator(l Labeler, lockPath, procRoot string, objects func() ([]Object, error)) *Allocator {
 	return &Allocator{labeler: l, lockPath: lockPath, procRoot: procRoot, objects: objects,
 		intn: rand.IntN, held: make(map[string]Pair)}
 }
@@ -198,7 +199,11 @@ func (a *Allocator) sweep(inUse map[Pair]bool) (map[Pair]bool, error) {
 	if a.objects == nil {
 		return carried, nil
 	}
-	for _, o := range a.objects() {
+	objects, err := a.objects()
+	if err != nil {
+		return nil, fmt.Errorf("list the files that can carry a pair: %w", err)
+	}
+	for _, o := range objects {
 		label, err := a.labeler.FileLabel(o.Path)
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENODATA) {
 			continue

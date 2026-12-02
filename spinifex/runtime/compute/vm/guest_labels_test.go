@@ -526,6 +526,31 @@ func TestRestore_SweepsBeforeAnyGuestStarts(t *testing.T) {
 	assert.Contains(t, f.labels.label(console), selinux.ClosedLevel)
 }
 
+// A directory of the inventory that cannot be read fails the allocation and
+// the sweep, so a file in it never lets its pair go to another guest.
+func TestGuestLabels_UnreadableInventoryDirectoryFailsAllocation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory with no permissions")
+	}
+	f := newGuestLabelFixture(t)
+	dir, err := hostprocess.GuestDir("i-kept")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	guests := filepath.Dir(dir)
+	require.NoError(t, os.Chmod(guests, 0))
+	t.Cleanup(func() { _ = os.Chmod(guests, 0o700) })
+
+	_, err = f.alloc.Allocate("i-new")
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.ErrorIs(t, f.alloc.Sweep(), os.ErrPermission)
+	_, held := f.alloc.Held("i-new")
+	assert.False(t, held)
+
+	require.NoError(t, os.Chmod(guests, 0o700))
+	_, err = f.alloc.Allocate("i-new")
+	require.NoError(t, err)
+}
+
 // A guest pidfile naming a live process that the scan cannot see stops the
 // startup sweep, so the files of a QEMU hidden from /proc keep their pair.
 func TestRestore_SweepKeepsTheFilesOfAHiddenQEMU(t *testing.T) {

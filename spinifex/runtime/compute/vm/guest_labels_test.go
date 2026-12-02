@@ -617,3 +617,26 @@ func TestLaunch_LabelFailureOnAStartedBeforeInstanceKeepsItsVolumes(t *testing.T
 	defer cleaner.mu.Unlock()
 	assert.Empty(t, cleaner.deleteVolumes, "a started-before instance keeps its volumes")
 }
+
+// A crashed guest gives up its pair and its runtime directory, so a restart
+// allocates a new pair.
+func TestHandleCrash_RetiresTheGuest(t *testing.T) {
+	f := newGuestLabelFixture(t)
+	const id = "i-crashed"
+	_, err := f.alloc.Allocate(id)
+	require.NoError(t, err)
+	dir, err := hostprocess.GuestDir(id)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	exited := exec.Command("true")
+	require.NoError(t, exited.Run())
+	require.NoError(t, hostprocess.WritePidFileTo(dir, id, exited.Process.Pid))
+	instance := &VM{ID: id, Status: StateRunning}
+	f.m.Insert(instance)
+
+	f.m.HandleCrash(instance, errors.New("qemu crashed"))
+
+	_, held := f.alloc.Held(id)
+	assert.False(t, held, "a crashed guest keeps no pair")
+	assert.NoDirExists(t, dir, "a crashed guest keeps no runtime directory")
+}

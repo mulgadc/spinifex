@@ -1,6 +1,7 @@
 package gpu
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -40,14 +41,38 @@ func bindVFIO(sysfsRoot, addr string) (string, error) {
 	}
 
 	if err := sysfsWrite(filepath.Join(devPath, "driver_override"), "vfio-pci"); err != nil {
-		return "", fmt.Errorf("set driver_override for %s: %w", addr, err)
+		return "", undoBind(sysfsRoot, addr, current, fmt.Errorf("set driver_override for %s: %w", addr, err))
 	}
 
 	if err := sysfsWrite(filepath.Join(sysfsRoot, "bus/pci/drivers/vfio-pci/bind"), addr); err != nil {
-		return "", fmt.Errorf("bind %s to vfio-pci: %w", addr, err)
+		return "", undoBind(sysfsRoot, addr, current, fmt.Errorf("bind %s to vfio-pci: %w", addr, err))
 	}
 
 	return current, nil
+}
+
+// errBindUnrestored marks a failed bind that could not return the function to
+// the driver it had before the bind started.
+var errBindUnrestored = errors.New("function not restored to its original driver")
+
+// undoBind returns addr to original after bindErr, which came after the unbind,
+// and reports in the returned error whether that restore succeeded.
+func undoBind(sysfsRoot, addr, original string, bindErr error) error {
+	devPath := filepath.Join(sysfsRoot, "bus/pci/devices", addr)
+	err := sysfsWrite(filepath.Join(devPath, "driver_override"), "\n")
+	if err == nil && original != "" {
+		err = sysfsWrite(filepath.Join(sysfsRoot, "bus/pci/drivers", original, "bind"), addr)
+	}
+	if err == nil {
+		var current string
+		if current, err = readDriver(devPath); err == nil && current != original {
+			err = fmt.Errorf("bound to %q", current)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%w; restore %s to %q: %w: %w", bindErr, addr, original, errBindUnrestored, err)
+	}
+	return fmt.Errorf("%w; restored %s to %q", bindErr, addr, original)
 }
 
 func unbindVFIO(sysfsRoot, addr, originalDriver string) error {

@@ -163,7 +163,7 @@ type LoadBalancerRecord struct {
 
 // HealthTargetSpec is a backend the nginx agent actively health-checks, computed
 // at NLB config store time and delivered via GetLBConfig. ServerName matches
-// the health checker's key (sanitizeName("srv", target.Id)).
+// the health checker's key (targetServerName, per instance and port).
 type HealthTargetSpec struct {
 	ServerName string `json:"server_name"`
 	Address    string `json:"address"`  // ip:port to probe

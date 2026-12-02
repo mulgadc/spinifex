@@ -2337,7 +2337,7 @@ func TestLBAgentHeartbeat_ProcessesHealthReport(t *testing.T) {
 		AccountID:       testAccountID,
 	}))
 
-	srvName := sanitizeName("srv", "i-target1")
+	srvName := "srv_i-target1_80"
 	_, err := svc.LBAgentHeartbeat(context.Background(), &LBAgentHeartbeatInput{
 		LBID: aws.String("lb-hr1"),
 		Servers: []*LBAgentServerStatus{

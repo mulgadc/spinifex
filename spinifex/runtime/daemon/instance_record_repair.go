@@ -60,10 +60,15 @@ func (d *Daemon) startRecordRepair() {
 // correct and rewriting it would advance the state revision for no reason. Only
 // the record half needs repairing.
 func (d *Daemon) repairInstanceRecords() {
-	var result RunningSetResult
+	// Ordered with persistState, and the KV calls run with the manager lock
+	// released, as they do there.
+	d.stateWriteMu.Lock()
+	var snap runningSnapshot
 	d.vmMgr.View(func(vms map[string]*vm.VM) {
-		result = d.jsManager.WriteRunningSet(d.node, d.config.AZ, vms)
+		snap = snapshotRunningSet(d.node, d.config.AZ, vms)
 	})
+	result := d.jsManager.WriteRunningSet(d.node, snap)
+	d.stateWriteMu.Unlock()
 	if len(result.Superseded) > 0 {
 		d.rejoin.signal()
 	}

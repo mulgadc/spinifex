@@ -50,12 +50,15 @@ func runningOn(id, node string) *vm.InstanceRecord {
 	}
 }
 
-func stale(node string) instancecache.NodeState {
-	return instancecache.NodeStale
+// staleSince is a fixed last heartbeat, so the passes count against one beat.
+var staleSince = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func stale(node string) (instancecache.NodeState, time.Time) {
+	return instancecache.NodeStale, staleSince
 }
 
 // twice runs two passes, which is what the reconciler requires before it acts.
-func twice(r *instanceRecovery, records []*vm.InstanceRecord, state func(string) instancecache.NodeState) []recoveryCandidate {
+func twice(r *instanceRecovery, records []*vm.InstanceRecord, state peerView) []recoveryCandidate {
 	r.selectCandidates(records, state)
 	return r.selectCandidates(records, state)
 }
@@ -87,8 +90,8 @@ func TestAnOwnerThatRecoversBetweenPassesIsForgotten(t *testing.T) {
 	records := []*vm.InstanceRecord{runningOn("i-1", "node-1")}
 
 	r.selectCandidates(records, stale)
-	assert.Empty(t, r.selectCandidates(records, func(string) instancecache.NodeState {
-		return instancecache.NodeLive
+	assert.Empty(t, r.selectCandidates(records, func(string) (instancecache.NodeState, time.Time) {
+		return instancecache.NodeLive, time.Now()
 	}))
 	assert.Empty(t, r.selectCandidates(records, stale),
 		"the run of stale passes has to start again, not resume where it left off")
@@ -99,8 +102,8 @@ func TestAnOwnerThatRecoversBetweenPassesIsForgotten(t *testing.T) {
 func TestAnUnknownOwnerIsNeverACandidate(t *testing.T) {
 	t.Parallel()
 	r := recoveryFixture("node-2")
-	got := twice(r, []*vm.InstanceRecord{runningOn("i-1", "node-1")}, func(string) instancecache.NodeState {
-		return instancecache.NodeUnknown
+	got := twice(r, []*vm.InstanceRecord{runningOn("i-1", "node-1")}, func(string) (instancecache.NodeState, time.Time) {
+		return instancecache.NodeUnknown, time.Time{}
 	})
 	assert.Empty(t, got)
 }
@@ -217,7 +220,7 @@ func TestTheSettleWindowLatchesOnceThePeersHaveBeenSeen(t *testing.T) {
 	live := map[string]instancecache.NodeState{
 		"node-2": instancecache.NodeLive, "node-3": instancecache.NodeLive,
 	}
-	state := func(node string) instancecache.NodeState { return live[node] }
+	state := func(node string) (instancecache.NodeState, time.Time) { return live[node], time.Now() }
 	require.True(t, r.settled(state), "every peer is live, so the cluster is not mid-restart")
 
 	live["node-2"] = instancecache.NodeStale

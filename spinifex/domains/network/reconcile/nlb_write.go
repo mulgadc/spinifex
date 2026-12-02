@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 )
@@ -52,21 +53,34 @@ type NLBWriter interface {
 	WriteNLB(ctx context.Context, c NLBCandidate, grant NLBGrant, recheck func(context.Context) error) error
 }
 
-// NLBReceiver is the guarded Northbound connection the writer reads and
+// NLBReceiver is the guarded Northbound connection that the writer reads and
 // writes through.
 type NLBReceiver interface {
 	ReadRouters(ctx context.Context, name string) ([]ovn.NLBRouter, error)
+	ReadSwitches(ctx context.Context, name string) ([]ovn.NLBSwitch, error)
 	ReadLoadBalancers(ctx context.Context, key, value string) ([]ovn.NLBLoadBalancer, error)
+	ReadGraph(ctx context.Context, key, value string) (ovn.NLBGraph, error)
+	ReadSwitchPorts(ctx context.Context, name string) ([]nbdb.LogicalSwitchPort, error)
+	ReadRouterPorts(ctx context.Context, name string) ([]nbdb.LogicalRouterPort, error)
+	ReadPortGroups(ctx context.Context, name string) ([]nbdb.PortGroup, error)
+	ReadStaticRoutes(ctx context.Context, prefix string) ([]nbdb.LogicalRouterStaticRoute, error)
 	Apply(ctx context.Context, wr ovn.NLBWrite) (string, error)
 }
 
 var _ NLBReceiver = (*ovn.NLBWriter)(nil)
 
 // GuardedNLBWriter writes one TCP load balancer on the mapping's isolated
-// service router. Backends gives each admitted instance its IPv4 address.
+// service router, closes the router's topology to the target switch and
+// installs the path's policy when Policy is set. Without it the writer
+// refuses any policy row. With Observed also set, it publishes the VIP once
+// the observation names the installed policy. Backends gives each admitted
+// instance its IPv4 address.
 type GuardedNLBWriter struct {
 	Receiver NLBReceiver
 	Backends map[string]string
+	Topology NLBTopologyInput
+	Policy   *NLBPolicyInput
+	Observed *NLBPolicyObservation
 }
 
 var _ NLBWriter = (*GuardedNLBWriter)(nil)
@@ -160,9 +174,27 @@ func (w *GuardedNLBWriter) compile(scope string, c NLBCandidate) (ovn.NLBLoadBal
 
 // WriteNLB prepares the write from live reads of the router and its owned load
 // balancer, refuses any evidence it cannot order after, and skips the write
-// when the exact effect is already present.
+// when the exact effect is already present. A topology or policy write needs
+// the VIP closed, and compares that read in its transaction. It publishes the
+// VIP only in a pass that finds the rest of the effect exact and the VIP closed.
 func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant NLBGrant, recheck func(context.Context) error) error {
 	scope := nlbScope(c)
+	if err := w.Topology.validate(); err != nil {
+		return err
+	}
+	if w.Policy != nil {
+		if err := w.Policy.validate(c, w.Backends); err != nil {
+			return err
+		}
+	}
+	if w.Observed != nil {
+		if w.Policy == nil {
+			return fmt.Errorf("%w: policy observation without a policy input", ErrNLBEvidence)
+		}
+		if err := w.Observed.validate(scope, c); err != nil {
+			return err
+		}
+	}
 	effect, err := w.compile(scope, c)
 	if err != nil {
 		return err
@@ -194,13 +226,65 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 	case len(owned) > 1:
 		return fmt.Errorf("%w: %d load balancers carry the mapping scope", ErrNLBEvidence, len(owned))
 	}
+	parents, err := w.readParents(ctx, c)
+	if err != nil {
+		return err
+	}
+	graph, err := w.Receiver.ReadGraph(ctx, nlbKeyScope, scope)
+	if err != nil {
+		return fmt.Errorf("read owned topology: %w", err)
+	}
+	graph, vipRoutes := splitVIPRoutes(graph)
+	topo := w.closedTopology(scope, c)
+	present, err := topologyPresent(topo, graph, router, parents)
+	if err != nil {
+		return err
+	}
+	var transit *ovn.NLBSwitch
+	if present {
+		transit = &graph.Switches[0]
+	}
+	var policy ovn.NLBPolicy
+	installed := true
+	switch {
+	case w.Policy != nil:
+		policy = w.servicePolicy(scope, c)
+		if installed, err = policyPresent(policy, graph, parents, transit); err != nil {
+			return err
+		}
+	case !graph.PolicyEmpty() || (transit != nil && len(transit.ACLs) != 0):
+		return fmt.Errorf("%w: policy rows exist without a policy input", ErrNLBEvidence)
+	}
+	// A topology or policy write first proves the exact VIP closed.
+	shaping := !present || !installed
+	var pub nlbPublication
+	switch {
+	case w.Observed == nil && len(vipRoutes) != 0:
+		return fmt.Errorf("%w: VIP route exists without a policy observation", ErrNLBEvidence)
+	case w.Observed != nil || shaping:
+		if pub, err = w.readPublication(ctx, c, parents.tenant, w.vipRoute(scope, c), vipRoutes); err != nil {
+			return err
+		}
+	}
+	switch {
+	case shaping && !pub.closed() && w.Observed == nil:
+		return fmt.Errorf("%w: VIP is not closed before the topology or policy write", ErrNLBEvidence)
+	case w.Observed != nil && !pub.closed() && !pub.published():
+		return fmt.Errorf("%w: VIP publication is partial", ErrNLBEvidence)
+	case shaping && !pub.closed():
+		return fmt.Errorf("%w: VIP is published without the topology and policy", ErrNLBEvidence)
+	}
 
 	// A seed has no effect; a realized stamp has exactly its attached effect.
 	var current *ovn.NLBLoadBalancer
+	converged := false
 	switch {
 	case prior.seed():
 		if len(owned) != 0 || len(router.LoadBalancer) != 0 {
 			return fmt.Errorf("%w: unwritten service router already holds a load balancer", ErrNLBEvidence)
+		}
+		if present {
+			return fmt.Errorf("%w: unwritten service router already holds a topology", ErrNLBEvidence)
 		}
 	case prior.realized():
 		if len(owned) != 1 {
@@ -219,12 +303,24 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		if c.OwnerRevision == prior.revision && lb.ExternalIDs[nlbKeyDigest] != c.Digest {
 			return fmt.Errorf("%w: owner revision %d has another digest", ErrNLBEvidence, c.OwnerRevision)
 		}
-		if c.OwnerRevision == prior.revision && nlbEffectMatches(lb, effect) {
-			return nil
-		}
+		converged = c.OwnerRevision == prior.revision && nlbEffectMatches(lb, effect) && present && installed
 		current = &lb
 	default:
 		return fmt.Errorf("%w: service router stamp is partial", ErrNLBEvidence)
+	}
+	publish := converged && w.Observed != nil && pub.closed()
+	if converged && !publish {
+		return nil
+	}
+	if publish {
+		// The observation binds the contents of each row, not only its UUID.
+		digest, err := NLBPolicyDigest(graph)
+		if err != nil {
+			return err
+		}
+		if w.Observed.Policy != digest {
+			return fmt.Errorf("%w: policy observation is not of the installed policy", ErrNLBEvidence)
+		}
 	}
 	if grant.Token.Generation <= prior.generation {
 		return fmt.Errorf("%w: grant %d is not newer than %d", ErrNLBOlder, grant.Token.Generation, prior.generation)
@@ -235,6 +331,24 @@ func (w *GuardedNLBWriter) WriteNLB(ctx context.Context, c NLBCandidate, grant N
 		Stamp:   nlbStamp(scope, c.AllocationToken, c.OwnerRevision, grant.Token, grant.Stream),
 		Current: current,
 		Effect:  effect,
+	}
+	if shaping {
+		wr.TenantRouter, wr.TargetSwitch = &parents.tenant, &parents.target
+		wr.Closed = &ovn.NLBVIPClosure{Prefix: w.vipRoute(scope, c).IPPrefix, MappedSwitch: pub.sw, MappedPort: pub.port,
+			MappedRouterPort: pub.router}
+	}
+	if !present {
+		wr.Topology = &topo
+	}
+	if !installed {
+		wr.Policy, wr.TargetGroup, wr.Transit = &policy, &parents.group, transit
+		wr.TargetPort, wr.ReturnPort = &parents.port, &parents.ret
+	}
+	if publish {
+		wr.TenantRouter, wr.TargetSwitch, wr.TargetGroup, wr.Transit = &parents.tenant, &parents.target, &parents.group, transit
+		wr.TargetPort, wr.ReturnPort = &parents.port, &parents.ret
+		wr.Publish = &ovn.NLBPublish{Route: w.vipRoute(scope, c), MappedSwitch: pub.sw, MappedPort: pub.port, Proxy: pub.proxy,
+			MappedRouterPort: pub.router, ACLs: graph.ACLs, QoS: graph.QoS, Policies: graph.Policies}
 	}
 	if err := recheck(ctx); err != nil {
 		return fmt.Errorf("recheck before the write: %w", err)

@@ -4,10 +4,10 @@ package vm
 // cluster-shared "stopped"/"terminated" buckets. The live implementation is a
 // JetStream adapter in the daemon package; tests inject an in-memory fake.
 type StateStore interface {
-	// SaveRunningState writes the snapshot of VMs currently running on the
-	// given node. The supplied map is owned by the caller and must not be
-	// retained.
-	SaveRunningState(nodeID string, snapshot map[string]*VM) error
+	// SaveRunningState writes the VMs currently running on the given node.
+	// view runs its argument on the live map under the manager lock: copy
+	// what is written inside it, and do every write after it returns.
+	SaveRunningState(nodeID string, view func(func(map[string]*VM))) error
 	// LoadRunningState returns the VMs persisted for the given node. The
 	// bool reports whether a record exists: "no record" and "a record
 	// holding no instances" both come back as an empty map, and only the

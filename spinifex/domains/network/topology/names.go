@@ -62,3 +62,18 @@ func TransitRouterPort(azID, vpcID string) string { return "trp-" + azID + "-" +
 func NLBServiceRouter(accountID, vpcID, subnetID, vip string) string {
 	return "nlb-" + accountID + "-" + vpcID + "-" + subnetID + "-" + vip
 }
+
+// NLBTransitSwitch joins a mapping's tenant router to its service router.
+func NLBTransitSwitch(scope string) string { return scope + "-transit" }
+
+// NLBTenantTransitPort is the tenant router's port on the transit switch.
+func NLBTenantTransitPort(scope string) string { return scope + "-ten" }
+
+// NLBServiceTransitPort is the service router's port on the transit switch.
+func NLBServiceTransitPort(scope string) string { return scope + "-svc" }
+
+// NLBServiceTargetPort is the service router's port on the target switch.
+func NLBServiceTargetPort(scope string) string { return scope + "-tgt" }
+
+// NLBSwitchPort is the router-type switch port that peers routerPort.
+func NLBSwitchPort(routerPort string) string { return "lsp-" + routerPort }

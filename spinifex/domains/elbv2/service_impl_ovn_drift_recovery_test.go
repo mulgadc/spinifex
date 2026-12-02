@@ -6,6 +6,7 @@ package elbv2
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -186,4 +188,90 @@ func TestOVNFixtureDriftWrite_LostResultRecoversWithoutAMutation(t *testing.T) {
 	assert.Equal(t, committed.LBs[0].UUID, after.LBs[0].UUID)
 	assert.Equal(t, []string{committed.LBs[0].UUID}, after.Routers[0].LoadBalancer)
 	h.requireOnlyReads()
+}
+
+// The guarded publication commits the VIP route and the proxy ARP entry, and
+// its result is lost. After the stores and the Northbound client reopen, a
+// fresh elected pass with the same observation finds the published VIP and
+// submits nothing. The withdrawal keeps the seeded proxy entry and routes.
+func TestOVNFixtureDriftPublish_LostResultRecoversWithoutAMutation(t *testing.T) {
+	slowResync(t)
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.seed(c)
+	pl := lab.seedPolicy(c)
+	in := lab.policyInput(c, pl)
+	installed := lab.installed(src, c, pl)
+	observed := lab.observe(c)
+
+	logs := captureDriftLog(t)
+	rxA := &lostResult{gatedReceiver: lab.receiver()}
+	wA, a := h.observedLoop(src, rxA, in, observed)
+	a.trigger <- struct{}{}
+	resA := wA.await(t, intentDeadline, "the publication that loses its result")
+	require.ErrorIs(t, resA.err, ovn.ErrNLBWriteUnknown)
+	require.Eventually(t, func() bool { return len(logs.failedPasses()) > 0 }, intentDeadline, 10*time.Millisecond,
+		"the elected pass reports its outcome")
+	a.stop()
+	failed := logs.failedPasses()
+	require.Len(t, failed, 1)
+	assert.Contains(t, failed[0], reconcile.ErrPassIncomplete.Error(), "the elected pass is incomplete")
+	assert.Empty(t, wA.results, "that pass made the only write call")
+	assert.Equal(t, 1, rxA.applied())
+
+	committed := lab.state(lab.connect())
+	rest := lab.requirePublished(committed, c, seedProxy)
+	lab.requireEffect(rest, c, resA.grant, lab.policyBackend())
+	assert.Equal(t, installed.Graph, rest.Graph, "the commit added only the VIP route to the scoped rows")
+	assert.Equal(t, installed.Tenant, rest.Tenant, "the tenant router gained only the VIP route")
+	route := lab.vipRouteRows(c)
+	require.Len(t, route, 1)
+	content := lab.content(t.Context())
+	t.Logf("committed before reopening: route %v on %s, mapped port arp_proxy=%q", route[0]["_uuid"], lab.tenant,
+		lab.mappedOptions().(ovsdb.OvsMap).GoMap["arp_proxy"])
+
+	h.restart()
+	h.openVIPs()
+	reopened := &fixtureNLBSource{svc: h.svc, arn: p.root.LoadBalancerArn, accountID: testAccountID}
+	again, err := reopened.NLBCandidate(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, c, again, "the reopened stores hold the published candidate")
+	require.Equal(t, observed, lab.observe(c), "the observation still matches the installed policy")
+	h.takeOps()
+	rxB := lab.receiver()
+	wB, b := h.observedLoop(reopened, rxB, in, observed)
+	b.trigger <- struct{}{}
+	resB := wB.await(t, intentDeadline, "the pass over the reopened stores")
+	require.NoError(t, resB.err)
+	b.stop()
+	assert.Greater(t, resB.grant.Token.Generation, resA.grant.Token.Generation, "a fresh acquisition")
+	assert.Zero(t, rxB.applied(), "the recovery submits no mutation")
+
+	after := lab.state(lab.connect())
+	assert.Equal(t, committed, after, "the same rows, contents, attachments and stamp")
+	assert.Empty(t, lab.content(t.Context()).changes(content), "no Northbound row or reference changed")
+	assert.Equal(t, route, lab.vipRouteRows(c), "the same single VIP route row")
+	require.Len(t, after.Tenant, 1)
+	vip := route[0]["_uuid"].(ovsdb.UUID).GoUUID
+	assert.Len(t, slices.DeleteFunc(slices.Clone(after.Tenant[0].StaticRoutes), func(id string) bool { return id != vip }), 1,
+		"the tenant router attaches the VIP route once")
+	assert.Len(t, after.Tenant[0].StaticRoutes, len(installed.Tenant[0].StaticRoutes)+1, "no duplicate tenant route")
+	assert.Equal(t, lab.proxyOptions(c, seedProxy+" "+c.VIP), lab.mappedOptions(), "the proxy ARP value holds the VIP once")
+	require.Len(t, after.LBs, 1, "exactly one scoped load balancer")
+	assert.Equal(t, []string{after.LBs[0].UUID}, after.Routers[0].LoadBalancer, "the original attachment")
+	h.requireOnlyReads()
+
+	ordinary := lab.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: lab.tenantRoute(installed)})
+	lab.withdrawVIP(after, c)
+	lab.requireClosedVIP(c)
+	assert.Empty(t, lab.vipRouteRows(c), "the withdrawal leaves no route row to the VIP")
+	assert.Equal(t, lab.proxyOptions(c, seedProxy), lab.mappedOptions(), "the seeded proxy entry and the router port option stay")
+	assert.Equal(t, ordinary, lab.rawRows("Logical_Router_Static_Route", "_uuid", ovsdb.UUID{GoUUID: lab.tenantRoute(installed)}),
+		"the unrelated tenant route stays")
+	withdrawn := lab.state(lab.connect())
+	assert.Equal(t, after.Routers, withdrawn.Routers, "the withdrawal keeps the witness")
+	withdrawn.Routers = installed.Routers
+	assert.Equal(t, installed, withdrawn, "the withdrawal removes only the test-owned VIP route and responder")
 }

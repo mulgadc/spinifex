@@ -1,5 +1,7 @@
 package daemon
 
+import "github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+
 //test:in-package — an export_test.go is in-package by definition; that is the
 //whole of what it does. The tests using these live in daemon_test.
 
@@ -11,3 +13,9 @@ var (
 	OperatorStopped = operatorStopped
 	RunsOn          = runsOn
 )
+
+// WriteRunningSetOf snapshots vms and writes the snapshot, for tests that hold
+// no manager lock around vms.
+func (m *JetStreamManager) WriteRunningSetOf(nodeID, az string, vms map[string]*vm.VM) RunningSetResult {
+	return m.WriteRunningSet(nodeID, snapshotRunningSet(nodeID, az, vms))
+}

@@ -427,7 +427,7 @@ func TestLBAgentHeartbeatLosingToTimeoutDoesNotActivate(t *testing.T) {
 
 	out, err := svc.LBAgentHeartbeat(t.Context(), &LBAgentHeartbeatInput{
 		LBID: aws.String(lb.LoadBalancerID), InstanceID: aws.String(lb.InstanceID),
-		Servers: []*LBAgentServerStatus{{Server: aws.String(sanitizeName("srv", "i-backend")), Status: aws.String("UP")}},
+		Servers: []*LBAgentServerStatus{{Server: aws.String("srv_i-backend_5432"), Status: aws.String("UP")}},
 	}, testAccountID)
 	svc.store.kv = inner
 

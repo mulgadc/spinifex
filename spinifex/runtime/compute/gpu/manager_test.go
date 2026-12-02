@@ -240,9 +240,10 @@ func TestManagerClaim_RollbackOnPartialFailure(t *testing.T) {
 		t.Error("want error when partial IOMMU group bind fails, got nil")
 	}
 
-	// GPU must be back in the pool after rollback.
-	if m.Available() != 1 {
-		t.Errorf("want Available=1 after rollback, got %d", m.Available())
+	// The audio function left its driver and its override cannot be cleared,
+	// so the group must not be offered again.
+	if m.Available() != 0 {
+		t.Errorf("want Available=0 with the audio function unrestored, got %d", m.Available())
 	}
 	if m.AllocatedCount() != 0 {
 		t.Errorf("want AllocatedCount=0 after rollback, got %d", m.AllocatedCount())
@@ -1222,6 +1223,68 @@ func TestManagerRelease_MoverRecordBeatsDiscoveryDriver(t *testing.T) {
 			if m.Available() != 2 {
 				t.Errorf("want Available=2, got %d", m.Available())
 			}
+		})
+	}
+}
+
+// A member that fails to bind after leaving its driver goes back to it; if that
+// fails too, the group is fenced. A pre-bound member stays on vfio-pci.
+func TestManagerClaim_FailedMemberBindRestoresOrFences(t *testing.T) {
+	const audio = "0000:03:00.2"
+	for _, tc := range []struct {
+		name       string
+		fail       []string // driver attributes, relative to root, that fail for audio
+		restored   bool
+		wantDriver string
+	}{
+		{"unbind", []string{"bus/pci/drivers/snd_hda_intel/unbind"}, true, "snd_hda_intel"},
+		{"driver_override", []string{"bus/pci/devices/" + audio + "/driver_override"}, true, "snd_hda_intel"},
+		{"vfio-pci bind", []string{"bus/pci/drivers/vfio-pci/bind"}, true, "snd_hda_intel"},
+		{"vfio-pci bind and restore", []string{"bus/pci/drivers/vfio-pci/bind", "bus/pci/drivers/snd_hda_intel/bind"}, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useKernfs(t)
+			root, gpu := buildRollbackSysfs(t, "nvidia", "vfio-pci")
+			must(t, os.Remove(filepath.Join(root, "bus/pci/drivers/snd_hda_intel/unbind")))
+			failing := map[string]bool{}
+			for _, p := range tc.fail {
+				failing[filepath.Join(root, p)] = true
+			}
+			overridePath := filepath.Join(root, "bus/pci/devices", audio, "driver_override")
+			sysfsWrite = func(path, value string) error {
+				// Only the first override write fails, so the restore can clear it.
+				if failing[path] && (value == audio || path == overridePath && value == "vfio-pci") {
+					return syscall.EIO
+				}
+				return kernfsWrite(path, value)
+			}
+			m := newManagerForTest([]GPUDevice{gpu}, root)
+
+			_, _, err := m.Claim("i-001", "")
+			if err == nil {
+				t.Fatal("want Claim error when the audio function fails to bind")
+			}
+			if got := errors.Is(err, errBindUnrestored); got == tc.restored {
+				t.Errorf("errors.Is(err, errBindUnrestored) = %v, want %v (err %v)", got, !tc.restored, err)
+			}
+			want := 0
+			if tc.restored {
+				want = 1
+			}
+			if m.Available() != want {
+				t.Errorf("Available = %d, want %d", m.Available(), want)
+			}
+			if m.AllocatedCount() != 0 {
+				t.Errorf("AllocatedCount = %d, want 0", m.AllocatedCount())
+			}
+			if got, _ := readDriver(filepath.Join(root, "bus/pci/devices", audio)); got != tc.wantDriver {
+				t.Errorf("audio driver = %q, want %q", got, tc.wantDriver)
+			}
+			if tc.restored {
+				assertBinding(t, root, audio, "snd_hda_intel", "(null)")
+			}
+			assertBinding(t, root, "0000:03:00.0", "nvidia", "(null)")
+			assertBinding(t, root, "0000:03:00.1", "vfio-pci", "vfio-pci")
 		})
 	}
 }

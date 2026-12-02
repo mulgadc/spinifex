@@ -4,21 +4,28 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+
+	"github.com/aws/smithy-go"
 )
 
-// RedactError hides the path, query and user information of the URL in a
-// transport error, because an endpoint path can hold a token. errors.Is and
-// errors.As still see the original error.
+// RedactError hides the parts of an error that can hold an endpoint token:
+// the path, query and user information of a request URL, and the message
+// text of an S3 error reply. errors.Is and errors.As still see err.
 func RedactError(err error) error {
-	var ue *url.Error
-	if !errors.As(err, &ue) {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		msg = strings.ReplaceAll(msg, ue.URL, redactURL(ue.URL))
+	}
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorMessage() != "" {
+		msg = strings.ReplaceAll(msg, apiErr.ErrorMessage(), "(message from the store hidden)")
+	}
+	if msg == err.Error() {
 		return err
 	}
-	safe := redactURL(ue.URL)
-	if safe == ue.URL {
-		return err
-	}
-	return &redactedError{msg: strings.ReplaceAll(err.Error(), ue.URL, safe), err: err}
+	return &redactedError{msg: msg, err: err}
 }
 
 type redactedError struct {

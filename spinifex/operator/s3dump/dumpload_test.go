@@ -17,6 +17,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -556,6 +557,22 @@ func TestLoadErrorHidesTheEndpointPath(t *testing.T) {
 	}
 	var ue *url.Error
 	assert.ErrorAs(t, err, &ue, "callers can still inspect the transport error")
+}
+
+func TestLoadErrorHidesAStoreMessage(t *testing.T) {
+	data := singleBucket(t)
+	dst := &hookStore{ObjectStore: newStore(), onPut: func(int64, objectprovider.PutObjectRequest) error {
+		apiErr := &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied at https://proxy.example/tok3n/alpha"}
+		return fmt.Errorf("%w: %w", objectprovider.ErrAccessDenied, apiErr)
+	}}
+	rep, err := load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{ReportDir: t.TempDir()})
+	require.ErrorIs(t, err, objectprovider.ErrAccessDenied)
+	saved := readReport(t, rep)
+	for _, msg := range []string{err.Error(), saved.Error} {
+		assert.Contains(t, msg, "AccessDenied", "the error code stays")
+		assert.NotContains(t, msg, "tok3n")
+	}
+	assert.Empty(t, saved.Uncertain, "a refused write is not uncertain")
 }
 
 func TestContextReaderStopsABlockedRead(t *testing.T) {

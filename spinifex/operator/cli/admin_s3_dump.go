@@ -56,6 +56,7 @@ func init() {
 	s3LoadCmd.Flags().StringArray("rename", nil, "Load bucket src into bucket dest, as src:dest (repeatable)")
 	s3LoadCmd.Flags().Bool("skip-existing", false, "Leave target objects that exist as they are, and load the rest")
 	s3LoadCmd.Flags().Bool("dry-run", false, "List the buckets to create and the objects to write and skip, then stop")
+	s3LoadCmd.Flags().Bool("endpoint-keeps-trailing-slash", false, "Load keys that end in / to --endpoint-url, after you confirm that it keeps the final /")
 }
 
 // filterFlag appends each value to a list that both filter flags share, so
@@ -186,6 +187,10 @@ func s3Load(cmd *cobra.Command, args []string) error {
 	}
 	skipExisting, _ := cmd.Flags().GetBool("skip-existing")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	keepsSlash, _ := cmd.Flags().GetBool("endpoint-keeps-trailing-slash")
+	if endpoint, _ := cmd.Flags().GetString("endpoint-url"); keepsSlash && endpoint == "" {
+		return errors.New("--endpoint-keeps-trailing-slash applies only with --endpoint-url; this cluster's Predastore drops the final /")
+	}
 
 	in := cmd.InOrStdin()
 	if len(args) == 1 && args[0] != "-" {
@@ -210,9 +215,14 @@ func s3Load(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	_, dropsSlash := store.(*predastore.Store)
-	opts := s3dump.LoadOptions{Filters: filters, Renames: renames, SkipExisting: skipExisting, ReportDir: os.TempDir(), DropsTrailingSlash: dropsSlash}
+	// Predastore drops the final / of a key, and another endpoint can be a
+	// Predastore, so only the operator can allow such keys there.
+	_, isPredastore := store.(*predastore.Store)
+	opts := s3dump.LoadOptions{Filters: filters, Renames: renames, SkipExisting: skipExisting, ReportDir: os.TempDir(), DropsTrailingSlash: isPredastore || !keepsSlash}
 	plan, err := s3dump.PlanLoad(ctx, store, ar, opts)
+	if errors.Is(err, s3dump.ErrTrailingSlash) && !isPredastore {
+		return fmt.Errorf("%w; if the endpoint keeps the final /, add --endpoint-keeps-trailing-slash", err)
+	}
 	if err != nil {
 		return err
 	}

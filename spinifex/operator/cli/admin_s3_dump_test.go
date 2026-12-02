@@ -218,11 +218,52 @@ func TestS3LoadBucketCreationRefusedInUSEast1(t *testing.T) {
 	require.Error(t, err)
 }
 
+// slashArchive dumps the keys "dir/" and "dir/file" from an in-memory store,
+// which keeps the final "/" as S3 does.
+func slashArchive(t *testing.T) []byte {
+	t.Helper()
+	mem := objectprovider.NewMemoryObjectStore("us-east-1")
+	_, err := mem.CreateBucket(t.Context(), objectprovider.CreateBucketRequest{Bucket: "cli-slash"})
+	require.NoError(t, err)
+	for _, key := range []string{"dir/", "dir/file"} {
+		_, err := mem.PutObject(t.Context(), objectprovider.PutObjectRequest{Bucket: "cli-slash", Key: key, Body: strings.NewReader("")})
+		require.NoError(t, err)
+	}
+	source, err := s3dump.ParseSource("s3://cli-slash")
+	require.NoError(t, err)
+	plan, err := s3dump.PlanDump(t.Context(), mem, s3dump.DumpOptions{Source: source, Region: "us-east-1", ToolVersion: "test"})
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	_, err = s3dump.WriteDump(t.Context(), mem, plan, &buf, false)
+	require.NoError(t, err)
+	return buf.Bytes()
+}
+
+// The fixture is a Predastore behind --endpoint-url, so the type of the store
+// does not show that it drops the final "/".
+func TestS3LoadRefusesTrailingSlashKeysOnAnEndpoint(t *testing.T) {
+	p := newPredastoreCLI(t)
+	p.createBucket(t, "cli-slash-copy")
+	archive := slashArchive(t)
+
+	_, _, err := p.run(bytes.NewReader(archive), "load", "-", "--rename", "cli-slash:cli-slash-copy")
+	require.ErrorIs(t, err, s3dump.ErrTrailingSlash)
+	assert.ErrorContains(t, err, "cli-slash/dir/")
+	assert.ErrorContains(t, err, "--endpoint-keeps-trailing-slash")
+	_, err = p.store.HeadObject(t.Context(), objectprovider.HeadObjectRequest{Bucket: "cli-slash-copy", Key: "dir/file"})
+	require.ErrorIs(t, err, objectprovider.ErrNoSuchKey, "the refusal comes before any write")
+
+	stdout, _, err := p.run(bytes.NewReader(archive), "load", "-", "--rename", "cli-slash:cli-slash-copy", "--exclude", "*/")
+	require.NoError(t, err)
+	assert.Equal(t, "Loaded 1 objects, skipped 0, created 0 buckets.\n", stdout)
+}
+
 func TestS3DumpLoadFlagErrors(t *testing.T) {
 	hideHostAWSConfig(t)
 	for name, args := range map[string][]string{
-		"bad source": {"dump", "http://bucket"},
-		"bad rename": {"load", "--rename", "nocolon", "-"},
+		"bad source":                      {"dump", "http://bucket"},
+		"bad rename":                      {"load", "--rename", "nocolon", "-"},
+		"trailing slash with no endpoint": {"load", "--endpoint-keeps-trailing-slash", "-"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := cli.ExecuteRootStdio(append([]string{"admin", "s3"}, args...), strings.NewReader(""), io.Discard, io.Discard)

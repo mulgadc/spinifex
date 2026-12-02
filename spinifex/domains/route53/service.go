@@ -63,19 +63,27 @@ func NewService(store *Store) *Service {
 func (s *Service) Store() *Store { return s.store }
 
 // ServesFor reports whether account may publish records in the zone name: the
-// account owns the ACTIVE zone of that name, or the name belongs to the
-// platform. A store error answers false.
+// zone northstar serves under that name is the account's ACTIVE zone, or the
+// name belongs to the platform. A store error answers false.
 func (s *Service) ServesFor(ctx context.Context, account, name string) bool {
 	name = normalizeName(name)
 	if s.Reserved != nil && s.Reserved(name) {
 		return true
 	}
-	zones, err := s.store.ListAccountZones(ctx, account)
-	if err != nil {
-		slog.WarnContext(ctx, "route53: zone lookup failed, treating as not served", "zone", name, "error", err)
+	if validateZoneName(name) != nil {
 		return false
 	}
-	return slices.ContainsFunc(zones, func(z ZoneRecord) bool { return z.Name == name && z.State == StateActive })
+	p, err := s.store.GetPublished(ctx, strings.TrimSuffix(name, "."))
+	if err == nil && p.AccountID == account {
+		var z *ZoneRecord
+		if z, err = s.store.GetZone(ctx, account, p.ZoneID); err == nil {
+			return z.Name == name && z.State == StateActive
+		}
+	}
+	if err != nil && !errors.Is(err, kvstore.ErrNotFound) {
+		slog.WarnContext(ctx, "route53: zone lookup failed, treating as not served", "zone", name, "error", err)
+	}
+	return false
 }
 
 func (s *Service) CreateHostedZone(ctx context.Context, in *route53.CreateHostedZoneInput, account string) (*route53.CreateHostedZoneOutput, error) {

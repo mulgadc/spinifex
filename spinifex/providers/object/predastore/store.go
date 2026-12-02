@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
@@ -144,7 +145,8 @@ func source(read StatusSource) StatusSource {
 // It needs no Predastore credentials. A read error is HealthUnavailable, and a
 // cluster that is not healthy is HealthDegraded.
 func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *objectprovider.Status {
-	status := &objectprovider.Status{Provider: "predastore", Endpoint: withoutUserInfo(endpoint)}
+	shown := displayEndpoint(endpoint)
+	status := &objectprovider.Status{Provider: "predastore", Endpoint: shown}
 	start := time.Now()
 	cluster, err := source(read)(ctx)
 	status.Latency = time.Since(start)
@@ -152,7 +154,7 @@ func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *object
 		status.Health = objectprovider.HealthUnavailable
 		status.Details = []objectprovider.StatusSection{{
 			Title:  "Error",
-			Fields: []objectprovider.StatusField{{Name: "Error", Value: err.Error()}},
+			Fields: []objectprovider.StatusField{{Name: "Error", Value: strings.ReplaceAll(err.Error(), endpoint, shown)}},
 		}}
 		return status
 	}
@@ -166,14 +168,15 @@ func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *object
 	return status
 }
 
-// withoutUserInfo removes any user information from a URL endpoint, so that
-// a status never shows a credential.
-func withoutUserInfo(endpoint string) string {
+// displayEndpoint removes user information, the query and the fragment from a
+// URL endpoint, so that a status never shows a credential. A value that is not
+// a URL is shown only as "endpoint".
+func displayEndpoint(endpoint string) string {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.User == nil {
-		return endpoint
+	if err != nil {
+		return "endpoint"
 	}
-	u.User = nil
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
 	return u.String()
 }
 

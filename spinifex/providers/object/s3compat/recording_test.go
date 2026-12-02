@@ -341,10 +341,28 @@ func TestListObjectsDecodesURLEncodedKeys(t *testing.T) {
 	assert.Equal(t, "url", requests[0].query.Get("encoding-type"))
 }
 
-func TestNewRefusesUserInfoInEndpoint(t *testing.T) {
-	_, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: "https://user:hunter2@s3.example.test", Region: "r", AccessKey: "AKID", SecretKey: "s"})
-	require.ErrorIs(t, err, objectprovider.ErrInvalidArgument)
-	assert.NotContains(t, err.Error(), "hunter2")
+func TestNewRefusesCredentialsInEndpoint(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://user:hunter2@s3.example.test",
+		"https://s3.example.test/?X-Amz-Security-Token=hunter2",
+		"https://s3.example.test/#hunter2",
+	} {
+		_, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: endpoint, Region: "r", AccessKey: "AKID", SecretKey: "s"})
+		require.ErrorIs(t, err, objectprovider.ErrInvalidArgument, endpoint)
+		assert.NotContains(t, err.Error(), "hunter2")
+	}
+}
+
+func TestPutObjectIsNeverRetried(t *testing.T) {
+	rec, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		s3Error(w, http.StatusServiceUnavailable, "ServiceUnavailable")
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+	_, err := store.PutObject(t.Context(), objectprovider.PutObjectRequest{
+		Bucket: "b", Key: "k", Body: bytes.NewReader([]byte("x")), Size: 1,
+	})
+	require.ErrorIs(t, err, objectprovider.ErrUnavailable)
+	assert.Len(t, rec.all(), 1, "a retried write that landed can replace a newer write of the same key")
 }
 
 // TestSlowConsumerDoesNotTimeOut pauses between two reads for longer than the

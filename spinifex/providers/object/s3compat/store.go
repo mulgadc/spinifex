@@ -102,7 +102,7 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 }
 
 // normaliseEndpoint adds https to an endpoint with no scheme. It refuses user
-// information in the URL, because Status shows the endpoint.
+// information, a query and a fragment, because Status shows the endpoint.
 func normaliseEndpoint(endpoint string) (string, error) {
 	if endpoint == "" {
 		return "", nil
@@ -114,8 +114,8 @@ func normaliseEndpoint(endpoint string) (string, error) {
 	if err != nil || u.Host == "" {
 		return "", fmt.Errorf("%w: the endpoint is not a URL", objectprovider.ErrInvalidArgument)
 	}
-	if u.User != nil {
-		return "", fmt.Errorf("%w: the endpoint URL must not hold user information", objectprovider.ErrInvalidArgument)
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("%w: the endpoint URL must not hold user information, a query or a fragment", objectprovider.ErrInvalidArgument)
 	}
 	return endpoint, nil
 }
@@ -266,9 +266,9 @@ func (s *Store) HeadObject(ctx context.Context, req objectprovider.HeadObjectReq
 	}}, nil
 }
 
-// PutObject does not retry a conditional write: a retry of a write that landed
-// is refused, and a refusal must mean that nothing was written. Over plain
-// http, the SDK signs the body hash, so Body must be an io.ReadSeeker.
+// PutObject never retries. A retry of a conditional write that landed is
+// refused, and a retry of any other write that landed can replace a newer one.
+// Over plain http the SDK signs the body hash, so Body must be an io.ReadSeeker.
 func (s *Store) PutObject(ctx context.Context, req objectprovider.PutObjectRequest) (*objectprovider.PutObjectResponse, error) {
 	if err := objectprovider.CheckObject(req.Bucket, req.Key); err != nil {
 		return nil, err
@@ -284,12 +284,10 @@ func (s *Store) PutObject(ctx context.Context, req objectprovider.PutObjectReque
 		ContentType:   optional(req.ContentType),
 		Metadata:      req.Metadata,
 	}
-	var opts []func(*s3.Options)
 	if req.IfNoneMatch {
 		in.IfNoneMatch = aws.String("*")
-		opts = append(opts, noRetry)
 	}
-	out, err := s.client.PutObject(ctx, in, opts...)
+	out, err := s.client.PutObject(ctx, in, noRetry)
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}

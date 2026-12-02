@@ -204,7 +204,18 @@ func TestNewRefusesUserInfoInHost(t *testing.T) {
 	assert.NotContains(t, err.Error(), "hunter2")
 }
 
-func TestReadStatusHidesUserInfo(t *testing.T) {
-	status := predastore.ReadStatus(t.Context(), "https://user:hunter2@gateway.example.test:8443", fixedSource(healthyCluster(), nil))
-	assert.Equal(t, "https://gateway.example.test:8443", status.Endpoint)
+func TestReadStatusHidesEndpointCredentials(t *testing.T) {
+	endpoint := "https://user:hunter2@gateway.example.test:8443/status?token=s3cret#frag"
+	status := predastore.ReadStatus(t.Context(), endpoint, fixedSource(healthyCluster(), nil))
+	assert.Equal(t, "https://gateway.example.test:8443/status", status.Endpoint)
+
+	failed := predastore.ReadStatus(t.Context(), endpoint, fixedSource(nil, errors.New("Get \""+endpoint+"\": connection refused")))
+	assert.Equal(t, objectprovider.HealthUnavailable, failed.Health)
+	require.Len(t, failed.Details, 1)
+	detail := failed.Details[0].Fields[0].Value
+	assert.Contains(t, detail, "https://gateway.example.test:8443/status")
+	for _, secret := range []string{"hunter2", "s3cret", "frag"} {
+		assert.NotContains(t, detail, secret)
+		assert.NotContains(t, failed.Endpoint, secret)
+	}
 }

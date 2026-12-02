@@ -289,7 +289,8 @@ jobs:
           set -euo pipefail
           INVENTORY=$(tofu output -json inventory)
           SSH_KEY=$(echo "$INVENTORY" | jq -r '.ssh_key_path'); SSH_KEY="${SSH_KEY/#\~/$HOME}"
-          NODE_COUNT=$(echo "$INVENTORY" | jq '.nodes | length')
+          NODE_COUNT=$(echo "$INVENTORY" | jq -e '.nodes | length')
+          [ "$NODE_COUNT" -gt 0 ] || { echo "::error::inventory lists no nodes"; exit 1; }
           CELL_SH="${GITHUB_WORKSPACE}/spinifex/.github/scripts/selinux-cell.sh"
           for i in $(seq 0 $((NODE_COUNT - 1))); do
             IP=$(echo "$INVENTORY" | jq -r ".nodes[$i].wan_ip")
@@ -765,12 +766,16 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p "${ARTIFACT_DIR}"
-          INVENTORY=$(tofu output -json inventory)
-          SSH_KEY=$(echo "$INVENTORY" | jq -r '.ssh_key_path'); SSH_KEY="${SSH_KEY/#\~/$HOME}"
-          NODE_COUNT=$(echo "$INVENTORY" | jq '.nodes | length')
+          INVENTORY=$(tofu output -json inventory) || { echo "::error::no tofu inventory; no node checked"; exit 1; }
+          SSH_KEY=$(echo "$INVENTORY" | jq -er '.ssh_key_path') || { echo "::error::inventory has no ssh_key_path"; exit 1; }
+          SSH_KEY="${SSH_KEY/#\~/$HOME}"
+          NODE_COUNT=$(echo "$INVENTORY" | jq -e '.nodes | length')
+          if ! [ "${NODE_COUNT:-0}" -gt 0 ] 2>/dev/null; then
+            echo "::error::inventory lists no nodes; no node checked"; exit 1
+          fi
           FAIL=0
           for i in $(seq 0 $((NODE_COUNT - 1))); do
-            IP=$(echo "$INVENTORY" | jq -r ".nodes[$i].wan_ip")
+            IP=$(echo "$INVENTORY" | jq -er ".nodes[$i].wan_ip") || { echo "::error::node $i has no wan_ip"; FAIL=1; continue; }
             ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i "$SSH_KEY" "tf-user@${IP}" \
               'sudo bash /var/lib/spinifex-ci/selinux-cell.sh gate' 2>&1 | tee -a "${ARTIFACT_DIR}/selinux-gate.txt"
             [ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1

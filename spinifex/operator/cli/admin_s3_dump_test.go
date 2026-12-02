@@ -1,0 +1,219 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mulgadc/spinifex/spinifex/operator/cli"
+	"github.com/mulgadc/spinifex/spinifex/operator/s3dump"
+	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
+	"github.com/mulgadc/spinifex/spinifex/providers/object/s3compat"
+	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
+)
+
+// predastoreCLI runs spx admin s3 against the Predastore fixture, with the
+// fixture's credentials and CA and no AWS file of the host.
+type predastoreCLI struct {
+	fx    *testpredastore.Fixture
+	ca    string
+	store objectprovider.ObjectStore
+}
+
+func newPredastoreCLI(t *testing.T) *predastoreCLI {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("starts a Predastore fixture")
+	}
+	fx := testpredastore.Start(t)
+	isolateAWSConfig(t)
+	t.Setenv("AWS_ACCESS_KEY_ID", fx.AccessKey)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", fx.SecretKey)
+	ca := os.Getenv("SSL_CERT_FILE")
+	require.NotEmpty(t, ca, "the fixture sets SSL_CERT_FILE to its certificate")
+	store, err := s3compat.New(t.Context(), s3compat.Config{
+		Endpoint: "https://" + fx.Host, Region: fx.Region, CABundle: ca, AccessKey: fx.AccessKey, SecretKey: fx.SecretKey,
+	})
+	require.NoError(t, err)
+	return &predastoreCLI{fx: fx, ca: ca, store: store}
+}
+
+func (p *predastoreCLI) run(stdin io.Reader, args ...string) (stdout, stderr string, err error) {
+	var out, errOut bytes.Buffer
+	full := append([]string{"admin", "s3"}, args...)
+	full = append(full, "--endpoint-url", "https://"+p.fx.Host, "--region", p.fx.Region, "--ca-bundle", p.ca)
+	err = cli.ExecuteRootStdio(full, stdin, &out, &errOut)
+	return out.String(), errOut.String(), err
+}
+
+// createBucket uses the S3 API directly: the store refuses CreateBucket in
+// us-east-1, the fixture's Region.
+func (p *predastoreCLI) createBucket(t *testing.T, name string) {
+	t.Helper()
+	pem, err := os.ReadFile(p.ca)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(pem))
+	client := s3.New(s3.Options{
+		Region:       p.fx.Region,
+		BaseEndpoint: aws.String("https://" + p.fx.Host),
+		UsePathStyle: true,
+		Credentials:  credentials.NewStaticCredentialsProvider(p.fx.AccessKey, p.fx.SecretKey, ""),
+		HTTPClient: &http.Client{Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		}},
+	})
+	_, err = client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String(name)})
+	require.NoError(t, err)
+}
+
+type cliObject struct {
+	body        string
+	contentType string
+	metadata    map[string]string
+}
+
+var cliObjects = map[string]cliObject{
+	"a.txt":           {"alpha", "text/plain", map[string]string{"owner": "ops"}},
+	"nested/deep/b":   {"bravo", "application/octet-stream", nil},
+	"nested/c.json":   {`{"c":1}`, "application/json", map[string]string{"k": "v"}},
+	"empty":           {"", "binary/octet-stream", nil},
+	"logs/2026/d.log": {"delta", "text/plain", nil},
+}
+
+func (p *predastoreCLI) fill(t *testing.T, bucket string) {
+	t.Helper()
+	p.createBucket(t, bucket)
+	for key, o := range cliObjects {
+		_, err := p.store.PutObject(t.Context(), objectprovider.PutObjectRequest{
+			Bucket: bucket, Key: key, Body: strings.NewReader(o.body), Size: int64(len(o.body)),
+			ContentType: o.contentType, Metadata: o.metadata,
+		})
+		require.NoError(t, err)
+	}
+}
+
+func (p *predastoreCLI) object(t *testing.T, bucket, key string) cliObject {
+	t.Helper()
+	resp, err := p.store.GetObject(t.Context(), objectprovider.GetObjectRequest{Bucket: bucket, Key: key})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	md := resp.Object.Metadata
+	if len(md) == 0 {
+		md = nil
+	}
+	return cliObject{string(body), resp.Object.ContentType, md}
+}
+
+func TestS3DumpLoadThroughFileAndRename(t *testing.T) {
+	p := newPredastoreCLI(t)
+	p.fill(t, "cli-dump-src")
+	p.createBucket(t, "cli-dump-copy")
+	archive := filepath.Join(t.TempDir(), "src.tar.zst")
+
+	stdout, _, err := p.run(nil, "dump", "s3://cli-dump-src", "-o", archive)
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "cli-dump-src  5")
+	assert.Contains(t, stdout, "Dumped 5 objects")
+
+	_, _, err = p.run(nil, "dump", "s3://cli-dump-src", "-o", archive)
+	require.ErrorIs(t, err, s3dump.ErrOutputExists, "a dump never replaces a file")
+
+	stdout, _, err = p.run(nil, "load", archive, "--rename", "cli-dump-src:cli-dump-copy", "--dry-run")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Write: s3://cli-dump-copy/nested/deep/b (5 bytes)")
+	assert.Contains(t, stdout, "0 buckets to create, 5 objects to write, 0 to skip")
+
+	stdout, _, err = p.run(nil, "load", archive, "--rename", "cli-dump-src:cli-dump-copy")
+	require.NoError(t, err)
+	assert.Equal(t, "Loaded 5 objects, skipped 0, created 0 buckets.\n", stdout)
+	for key, want := range cliObjects {
+		assert.Equal(t, want, p.object(t, "cli-dump-copy", key), key)
+	}
+
+	_, _, err = p.run(nil, "load", archive, "--rename", "cli-dump-src:cli-dump-copy")
+	require.ErrorIs(t, err, s3dump.ErrConflict)
+	stdout, _, err = p.run(nil, "load", archive, "--rename", "cli-dump-src:cli-dump-copy", "--skip-existing")
+	require.NoError(t, err)
+	assert.Equal(t, "Loaded 0 objects, skipped 5, created 0 buckets.\n", stdout)
+}
+
+func TestS3DumpLoadThroughPipe(t *testing.T) {
+	p := newPredastoreCLI(t)
+	p.fill(t, "cli-pipe-src")
+	p.createBucket(t, "cli-pipe-copy")
+
+	archive, summary, err := p.run(nil, "dump", "s3://cli-pipe-src/nested", "--no-compress")
+	require.NoError(t, err)
+	assert.Contains(t, summary, "Dumped 2 objects", "the summary goes to stderr when the archive goes to stdout")
+	ar, err := s3dump.NewReader(strings.NewReader(archive))
+	require.NoError(t, err)
+	assert.False(t, ar.Compressed())
+	ar.Close()
+
+	stdout, _, err := p.run(strings.NewReader(archive), "load", "-", "--rename", "cli-pipe-src:cli-pipe-copy")
+	require.NoError(t, err)
+	assert.Equal(t, "Loaded 2 objects, skipped 0, created 0 buckets.\n", stdout)
+	assert.Equal(t, cliObjects["nested/c.json"], p.object(t, "cli-pipe-copy", "nested/c.json"))
+}
+
+func TestS3DumpFiltersKeepTheirOrder(t *testing.T) {
+	p := newPredastoreCLI(t)
+	p.fill(t, "cli-order-src")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--exclude", "*", "--include", "nested/*"}, "cli-order-src  2"},
+		{[]string{"--include", "nested/*", "--exclude", "*"}, "cli-order-src  0"},
+		{[]string{"--exclude", "*.txt", "--exclude", "*.log"}, "cli-order-src  3"},
+	} {
+		stdout, _, err := p.run(nil, append([]string{"dump", "s3://cli-order-src", "--dry-run"}, tc.args...)...)
+		require.NoError(t, err)
+		assert.Contains(t, stdout, tc.want, tc.args)
+		assert.Contains(t, stdout, "Dry run: nothing was written.")
+	}
+}
+
+func TestS3LoadBucketCreationRefusedInUSEast1(t *testing.T) {
+	p := newPredastoreCLI(t)
+	p.fill(t, "cli-east-src")
+	archive, _, err := p.run(nil, "dump", "s3://cli-east-src")
+	require.NoError(t, err)
+
+	_, stderr, err := p.run(strings.NewReader(archive), "load", "--rename", "cli-east-src:cli-east-missing")
+	require.ErrorIs(t, err, objectprovider.ErrUnsupportedOperation)
+	assert.ErrorContains(t, err, "cli-east-missing")
+	assert.Contains(t, stderr, "0 objects written")
+	_, err = p.store.HeadObject(context.Background(), objectprovider.HeadObjectRequest{Bucket: "cli-east-missing", Key: "a.txt"})
+	require.Error(t, err)
+}
+
+func TestS3DumpLoadFlagErrors(t *testing.T) {
+	isolateAWSConfig(t)
+	for name, args := range map[string][]string{
+		"bad source":    {"dump", "http://bucket"},
+		"bad rename":    {"load", "--rename", "nocolon", "-"},
+		"empty pattern": {"dump", "--exclude", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := cli.ExecuteRootStdio(append([]string{"admin", "s3"}, args...), strings.NewReader(""), io.Discard, io.Discard)
+			require.Error(t, err)
+		})
+	}
+}

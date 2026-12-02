@@ -50,6 +50,7 @@ func RunSuite(t *testing.T, h Harness) {
 	t.Run("DeleteBucket", func(t *testing.T) { testDeleteBucket(t, h) })
 	t.Run("ListObjectsPaging", func(t *testing.T) { testListObjectsPaging(t, h) })
 	t.Run("ListObjectsDelimiter", func(t *testing.T) { testListObjectsDelimiter(t, h) })
+	t.Run("ListObjectsKeyBytes", func(t *testing.T) { testListObjectsKeyBytes(t, h) })
 	t.Run("ListBucketsPaging", func(t *testing.T) { testListBucketsPaging(t, h) })
 	t.Run("GetStatus", func(t *testing.T) { testGetStatus(t, h) })
 }
@@ -346,6 +347,25 @@ func testListObjectsDelimiter(t *testing.T, h Harness) {
 	keys, prefixes := drainObjects(t, h.Store, objectprovider.ListObjectsRequest{Bucket: bucket, Prefix: "c/", Delimiter: "/", MaxKeys: 1})
 	assert.Equal(t, []string{"c/z"}, keys)
 	assert.Equal(t, []string{"c/x/"}, prefixes)
+}
+
+// testListObjectsKeyBytes lists keys with bytes that XML cannot carry or that
+// a decoder could change, and reads each object back by its listed key.
+func testListObjectsKeyBytes(t *testing.T, h Harness) {
+	bucket := newBucket(t, h)
+	keys := []string{"ctl\x01key", "100%done", "plus+sign", "space key", "dir+x/a b"}
+	for _, k := range keys {
+		put(t, h.Store, bucket, k, []byte(k))
+	}
+	objects, prefixes, err := objectprovider.ListAll(t.Context(), h.Store, objectprovider.ListObjectsRequest{Bucket: bucket, Delimiter: "/"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"dir+x/"}, prefixes)
+	var listed []string
+	for _, o := range objects {
+		listed = append(listed, o.Key)
+		assert.Equal(t, []byte(o.Key), read(t, h.Store, bucket, o.Key))
+	}
+	assert.ElementsMatch(t, keys[:4], listed)
 }
 
 // testListBucketsPaging checks only the suite's own buckets, because a shared

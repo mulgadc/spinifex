@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -74,18 +76,13 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("%w: set both the access key and the secret key, or neither", objectprovider.ErrInvalidArgument)
 	}
 
-	httpClient, err := newHTTPClient(cfg)
+	endpoint, err := normaliseEndpoint(cfg.Endpoint)
 	if err != nil {
 		return nil, err
 	}
-	awsCfg, err := loadAWSConfig(ctx, cfg, httpClient)
+	awsCfg, err := loadAWSConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
-	}
-
-	endpoint := cfg.Endpoint
-	if endpoint != "" && !strings.Contains(endpoint, "://") {
-		endpoint = "https://" + endpoint
 	}
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.UsePathStyle = true
@@ -104,63 +101,100 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	return &Store{client: client, region: cfg.Region, endpoint: endpoint, idleTimeout: idle}, nil
 }
 
-// newHTTPClient sets no http.Client.Timeout: that limit includes the body read,
-// so it fails a large transfer that is still making progress.
-func newHTTPClient(cfg Config) (*http.Client, error) {
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return nil, errors.New("http.DefaultTransport is not an *http.Transport")
+// normaliseEndpoint adds https to an endpoint with no scheme. It refuses user
+// information in the URL, because Status shows the endpoint.
+func normaliseEndpoint(endpoint string) (string, error) {
+	if endpoint == "" {
+		return "", nil
 	}
-	transport := base.Clone()
-	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
-	if transport.ResponseHeaderTimeout <= 0 {
-		transport.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
 	}
-	if cfg.CABundle != "" {
-		pem, err := os.ReadFile(cfg.CABundle)
-		if err != nil {
-			return nil, fmt.Errorf("read CA bundle: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("%w: CA bundle %s holds no PEM certificate", objectprovider.ErrInvalidArgument, cfg.CABundle)
-		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("%w: the endpoint is not a URL", objectprovider.ErrInvalidArgument)
 	}
-	// A span per request only when the caller has a trace, so a background
-	// loop does not start a new trace for each S3 call.
-	return &http.Client{Transport: otelhttp.NewTransport(transport, otelhttp.WithFilter(func(r *http.Request) bool {
-		return trace.SpanFromContext(r.Context()).SpanContext().IsValid()
-	}))}, nil
+	if u.User != nil {
+		return "", fmt.Errorf("%w: the endpoint URL must not hold user information", objectprovider.ErrInvalidArgument)
+	}
+	return endpoint, nil
 }
 
 // loadAWSConfig reads no environment or shared file for static credentials.
 // The checksum settings keep bodies plain: with the SDK default, it sends
 // aws-chunked bodies with trailing checksums that not every provider accepts.
-func loadAWSConfig(ctx context.Context, cfg Config, httpClient *http.Client) (aws.Config, error) {
+func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
+	headerTimeout := cfg.ResponseHeaderTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = DefaultResponseHeaderTimeout
+	}
+	// The SDK adds a CA bundle from the profile or AWS_CA_BUNDLE only to a
+	// buildable client, so the chain path starts from one.
+	buildable := awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+		tr.ResponseHeaderTimeout = headerTimeout
+	})
+
+	var awsCfg aws.Config
 	if cfg.AccessKey != "" {
-		return aws.Config{
+		awsCfg = aws.Config{
 			Region:                     cfg.Region,
 			Credentials:                aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, "")),
-			HTTPClient:                 httpClient,
+			HTTPClient:                 buildable,
 			RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 			ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
-		}, nil
+		}
+	} else {
+		opts := []func(*awsconfig.LoadOptions) error{
+			awsconfig.WithRegion(cfg.Region),
+			awsconfig.WithHTTPClient(buildable),
+			awsconfig.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
+			awsconfig.WithResponseChecksumValidation(aws.ResponseChecksumValidationWhenRequired),
+		}
+		if cfg.Profile != "" {
+			opts = append(opts, awsconfig.WithSharedConfigProfile(cfg.Profile))
+		}
+		var err error
+		if awsCfg, err = awsconfig.LoadDefaultConfig(ctx, opts...); err != nil {
+			return aws.Config{}, fmt.Errorf("load AWS configuration: %w", err)
+		}
 	}
-	opts := []func(*awsconfig.LoadOptions) error{
-		awsconfig.WithRegion(cfg.Region),
-		awsconfig.WithHTTPClient(httpClient),
-		awsconfig.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
-		awsconfig.WithResponseChecksumValidation(aws.ResponseChecksumValidationWhenRequired),
-	}
-	if cfg.Profile != "" {
-		opts = append(opts, awsconfig.WithSharedConfigProfile(cfg.Profile))
-	}
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+
+	transport, err := finalTransport(awsCfg.HTTPClient, cfg.CABundle)
 	if err != nil {
-		return aws.Config{}, fmt.Errorf("load AWS configuration: %w", err)
+		return aws.Config{}, err
 	}
+	// No http.Client.Timeout: it includes the body read, so it fails a large
+	// transfer that makes progress. A span only when the caller has a trace.
+	awsCfg.HTTPClient = &http.Client{Transport: otelhttp.NewTransport(transport, otelhttp.WithFilter(func(r *http.Request) bool {
+		return trace.SpanFromContext(r.Context()).SpanContext().IsValid()
+	}))}
 	return awsCfg, nil
+}
+
+// finalTransport takes the transport of the loaded client, with any CA bundle
+// the SDK added, and puts caBundle in place of the trusted CAs when it is set.
+func finalTransport(client aws.HTTPClient, caBundle string) (*http.Transport, error) {
+	buildable, ok := client.(*awshttp.BuildableClient)
+	if !ok {
+		return nil, fmt.Errorf("unexpected AWS HTTP client %T", client)
+	}
+	transport := buildable.GetTransport()
+	if caBundle == "" {
+		return transport, nil
+	}
+	pem, err := os.ReadFile(caBundle)
+	if err != nil {
+		return nil, fmt.Errorf("read CA bundle: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%w: CA bundle %s holds no PEM certificate", objectprovider.ErrInvalidArgument, caBundle)
+	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	transport.TLSClientConfig.RootCAs = pool
+	return transport, nil
 }
 
 // noRetry turns retries off for one call.
@@ -189,7 +223,7 @@ func (s *Store) GetObject(ctx context.Context, req objectprovider.GetObjectReque
 	})
 	if err != nil {
 		cancel()
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return &objectprovider.GetObjectResponse{
 		Object: objectprovider.Object{
@@ -215,7 +249,7 @@ func (s *Store) HeadObject(ctx context.Context, req objectprovider.HeadObjectReq
 		VersionId: optional(req.VersionID),
 	})
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return &objectprovider.HeadObjectResponse{Object: objectprovider.Object{
 		Key:          req.Key,
@@ -229,7 +263,8 @@ func (s *Store) HeadObject(ctx context.Context, req objectprovider.HeadObjectReq
 }
 
 // PutObject does not retry a conditional write: a retry of a write that landed
-// is refused, and a refusal must mean that nothing was written.
+// is refused, and a refusal must mean that nothing was written. Over plain
+// http, the SDK signs the body hash, so Body must be an io.ReadSeeker.
 func (s *Store) PutObject(ctx context.Context, req objectprovider.PutObjectRequest) (*objectprovider.PutObjectResponse, error) {
 	if err := objectprovider.CheckObject(req.Bucket, req.Key); err != nil {
 		return nil, err
@@ -252,24 +287,29 @@ func (s *Store) PutObject(ctx context.Context, req objectprovider.PutObjectReque
 	}
 	out, err := s.client.PutObject(ctx, in, opts...)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return &objectprovider.PutObjectResponse{ETag: aws.ToString(out.ETag), VersionID: aws.ToString(out.VersionId)}, nil
 }
 
 // DeleteObject treats NoSuchKey as success: S3 answers 204 for an absent key,
-// and some compatible providers answer 404.
+// and some compatible providers answer 404. A delete of the current or null
+// version is not retried: a retry after a lost answer deletes a newer write.
 func (s *Store) DeleteObject(ctx context.Context, req objectprovider.DeleteObjectRequest) (*objectprovider.DeleteObjectResponse, error) {
 	if err := objectprovider.CheckObject(req.Bucket, req.Key); err != nil {
 		return nil, err
+	}
+	var opts []func(*s3.Options)
+	if req.VersionID == "" || req.VersionID == "null" {
+		opts = append(opts, noRetry)
 	}
 	out, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket:    aws.String(req.Bucket),
 		Key:       aws.String(req.Key),
 		VersionId: optional(req.VersionID),
-	})
+	}, opts...)
 	if err != nil {
-		mapped := mapError(err)
+		mapped := mapError(ctx, err)
 		if errors.Is(mapped, objectprovider.ErrNoSuchKey) {
 			return &objectprovider.DeleteObjectResponse{}, nil
 		}
@@ -290,13 +330,25 @@ func (s *Store) ListObjects(ctx context.Context, req objectprovider.ListObjectsR
 		Prefix:            optional(req.Prefix),
 		Delimiter:         optional(req.Delimiter),
 		ContinuationToken: optional(req.ContinuationToken),
+		// XML cannot carry some key bytes, so keys come back URL-encoded.
+		EncodingType: types.EncodingTypeUrl,
 	}
 	if req.MaxKeys > 0 {
 		in.MaxKeys = aws.Int32(req.MaxKeys)
 	}
 	out, err := s.client.ListObjectsV2(ctx, in)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
+	}
+	decode := func(v *string) (string, error) { return aws.ToString(v), nil }
+	if out.EncodingType == types.EncodingTypeUrl {
+		decode = func(v *string) (string, error) {
+			decoded, err := url.QueryUnescape(aws.ToString(v))
+			if err != nil {
+				return "", fmt.Errorf("decode listed key %q: %w", aws.ToString(v), err)
+			}
+			return decoded, nil
+		}
 	}
 	resp := &objectprovider.ListObjectsResponse{
 		Objects:               make([]objectprovider.Object, 0, len(out.Contents)),
@@ -304,15 +356,23 @@ func (s *Store) ListObjects(ctx context.Context, req objectprovider.ListObjectsR
 		IsTruncated:           aws.ToBool(out.IsTruncated),
 	}
 	for _, o := range out.Contents {
+		key, err := decode(o.Key)
+		if err != nil {
+			return nil, err
+		}
 		resp.Objects = append(resp.Objects, objectprovider.Object{
-			Key:          aws.ToString(o.Key),
+			Key:          key,
 			Size:         aws.ToInt64(o.Size),
 			ETag:         aws.ToString(o.ETag),
 			LastModified: aws.ToTime(o.LastModified),
 		})
 	}
 	for _, p := range out.CommonPrefixes {
-		resp.CommonPrefixes = append(resp.CommonPrefixes, aws.ToString(p.Prefix))
+		prefix, err := decode(p.Prefix)
+		if err != nil {
+			return nil, err
+		}
+		resp.CommonPrefixes = append(resp.CommonPrefixes, prefix)
 	}
 	return resp, nil
 }
@@ -334,7 +394,7 @@ func (s *Store) CreateBucket(ctx context.Context, req objectprovider.CreateBucke
 		},
 	})
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return &objectprovider.CreateBucketResponse{}, nil
 }
@@ -344,7 +404,7 @@ func (s *Store) DeleteBucket(ctx context.Context, req objectprovider.DeleteBucke
 		return nil, err
 	}
 	if _, err := s.client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(req.Bucket)}); err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return &objectprovider.DeleteBucketResponse{}, nil
 }
@@ -362,7 +422,7 @@ func (s *Store) ListBuckets(ctx context.Context, req objectprovider.ListBucketsR
 		MaxBuckets:        aws.Int32(maxBuckets),
 	})
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	resp := &objectprovider.ListBucketsResponse{
 		Buckets:           make([]objectprovider.Bucket, 0, len(out.Buckets)),
@@ -390,7 +450,7 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 		return status, nil
 	}
 
-	mapped := mapError(err)
+	mapped := mapError(ctx, err)
 	status.Health = objectprovider.HealthDegraded
 	if errors.Is(mapped, objectprovider.ErrUnavailable) || ctx.Err() != nil {
 		status.Health = objectprovider.HealthUnavailable

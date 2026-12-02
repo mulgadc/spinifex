@@ -188,3 +188,18 @@ func makeBucket(fx *testpredastore.Fixture) func(t *testing.T, name string) {
 		require.NoError(t, err, "create bucket %s on the Predastore fixture", name)
 	}
 }
+
+func TestReadStatusNeedsNoStore(t *testing.T) {
+	status := predastore.ReadStatus(t.Context(), "https://gateway.example.test", fixedSource(healthyCluster(), nil))
+	assert.Equal(t, objectprovider.HealthHealthy, status.Health)
+	assert.Equal(t, "https://gateway.example.test", status.Endpoint)
+	assert.Equal(t, "predastore", status.Provider)
+}
+
+func TestNewRefusesUserInfoInHost(t *testing.T) {
+	_, err := predastore.New(t.Context(), predastore.Config{
+		Host: "https://user:hunter2@10.0.0.1:8443", Region: "r", AccessKey: "AKID", SecretKey: "s", StatusSource: fixedSource(nil, nil),
+	})
+	require.ErrorIs(t, err, objectprovider.ErrInvalidArgument)
+	assert.NotContains(t, err.Error(), "hunter2")
+}

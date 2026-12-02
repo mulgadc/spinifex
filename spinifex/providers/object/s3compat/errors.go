@@ -40,11 +40,14 @@ var codeErrors = map[string]error{
 }
 
 // mapError wraps err with the matching sentinel and keeps err for its text.
-// A context error stays as it is: the caller stopped the request. An error
-// with no response, such as a refused connection, is ErrUnavailable.
-func mapError(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+// An error after the caller stopped ctx stays as it is. An error with no
+// response, such as a refused connection or a transport timeout, is ErrUnavailable.
+func mapError(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil {
 		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%w: %w", objectprovider.ErrUnavailable, err)
 	}
 	if sentinel := sentinelOf(err); sentinel != nil {
 		return fmt.Errorf("%w: %w", sentinel, err)

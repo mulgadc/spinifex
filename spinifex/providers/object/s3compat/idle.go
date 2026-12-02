@@ -10,9 +10,9 @@ import (
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 )
 
-// idleReader cancels the request when no read returns data for the idle
-// timeout. Each read that returns data restarts the timer, so a slow body that
-// makes progress is read to its end.
+// idleReader cancels the request when one read waits longer than the idle
+// timeout. The timer runs only while a read is pending, so neither a slow body
+// that makes progress nor a slow consumer fails.
 type idleReader struct {
 	body    io.ReadCloser
 	timeout time.Duration
@@ -27,14 +27,16 @@ func newIdleReader(body io.ReadCloser, timeout time.Duration, cancel context.Can
 		r.expired.Store(true)
 		cancel()
 	})
+	r.timer.Stop()
 	return r
 }
 
 func (r *idleReader) Read(p []byte) (int, error) {
-	n, err := r.body.Read(p)
-	if n > 0 && !r.expired.Load() {
+	if !r.expired.Load() {
 		r.timer.Reset(r.timeout)
 	}
+	n, err := r.body.Read(p)
+	r.timer.Stop()
 	if err != nil && err != io.EOF && r.expired.Load() {
 		return n, fmt.Errorf("%w: no object data for %s: %w", objectprovider.ErrUnavailable, r.timeout, err)
 	}

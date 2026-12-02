@@ -92,3 +92,44 @@ func makeBucket(fx *testpredastore.Fixture) func(t *testing.T, name string) {
 		require.NoError(t, err, "create bucket %s on the Predastore fixture", name)
 	}
 }
+
+// isolateAWSConfig points the SDK at empty config files, so that only the
+// variables of the test supply credentials and settings.
+func isolateAWSConfig(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("AWS_CONFIG_FILE", dir+"/config")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", dir+"/credentials")
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_CA_BUNDLE", "")
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	return dir
+}
+
+func TestChainCredentialsWithAWSCABundle(t *testing.T) {
+	fx := testpredastore.Start(t)
+	isolateAWSConfig(t)
+	t.Setenv("AWS_CA_BUNDLE", os.Getenv("SSL_CERT_FILE"))
+	t.Setenv("AWS_ACCESS_KEY_ID", fx.AccessKey)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", fx.SecretKey)
+
+	store, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: fx.Host, Region: fx.Region})
+	require.NoError(t, err)
+	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, objectprovider.HealthHealthy, status.Health, "%+v", status.Details)
+}
+
+func TestProfileWithCABundle(t *testing.T) {
+	fx := testpredastore.Start(t)
+	dir := isolateAWSConfig(t)
+	require.NoError(t, os.WriteFile(dir+"/config", []byte("[profile objtest]\nca_bundle = "+os.Getenv("SSL_CERT_FILE")+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(dir+"/credentials", []byte("[objtest]\naws_access_key_id = "+fx.AccessKey+"\naws_secret_access_key = "+fx.SecretKey+"\n"), 0o600))
+
+	store, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: fx.Host, Region: fx.Region, Profile: "objtest"})
+	require.NoError(t, err)
+	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, objectprovider.HealthHealthy, status.Health, "%+v", status.Details)
+}

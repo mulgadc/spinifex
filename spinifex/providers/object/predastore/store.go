@@ -123,23 +123,37 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	return &Store{Store: s3store, host: cfg.Host, status: cfg.StatusSource}, nil
 }
 
-// GetStatus makes one call to the StatusSource and no S3 request. A source
-// error is HealthUnavailable. A cluster that is not healthy is HealthDegraded.
+// GetStatus makes one call to the StatusSource and no S3 request.
 func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest) (*objectprovider.Status, error) {
-	status := &objectprovider.Status{Provider: "predastore", Endpoint: s.host}
-	start := time.Now()
-	cluster, err := s.status(ctx)
-	status.Latency = time.Since(start)
-	if err == nil && cluster == nil {
-		err = errors.New("status source returned no cluster status")
+	return ReadStatus(ctx, s.host, s.status), nil
+}
+
+// source is a StatusSource that reports a nil cluster as an error.
+func source(read StatusSource) StatusSource {
+	return func(ctx context.Context) (*ClusterStatus, error) {
+		cluster, err := read(ctx)
+		if err == nil && cluster == nil {
+			err = errors.New("status source returned no cluster status")
+		}
+		return cluster, err
 	}
+}
+
+// ReadStatus is the status of the cluster at endpoint, from one call to read.
+// It needs no Predastore credentials. A read error is HealthUnavailable, and a
+// cluster that is not healthy is HealthDegraded.
+func ReadStatus(ctx context.Context, endpoint string, read StatusSource) *objectprovider.Status {
+	status := &objectprovider.Status{Provider: "predastore", Endpoint: endpoint}
+	start := time.Now()
+	cluster, err := source(read)(ctx)
+	status.Latency = time.Since(start)
 	if err != nil {
 		status.Health = objectprovider.HealthUnavailable
 		status.Details = []objectprovider.StatusSection{{
 			Title:  "Error",
 			Fields: []objectprovider.StatusField{{Name: "Error", Value: err.Error()}},
 		}}
-		return status, nil //nolint:nilerr // an unreachable store is a status, not an error
+		return status
 	}
 
 	health := ClusterHealth(cluster.MetaNodes)
@@ -148,7 +162,7 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 		status.Health = objectprovider.HealthHealthy
 	}
 	status.Details = clusterSections(cluster, health)
-	return status, nil
+	return status
 }
 
 // clusterSections formats cells as the storage status command prints them:

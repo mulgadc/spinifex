@@ -303,3 +303,83 @@ func TestStalledGetFailsUnavailable(t *testing.T) {
 	_, err = io.ReadAll(resp.Body)
 	require.ErrorIs(t, err, objectprovider.ErrUnavailable)
 }
+
+func TestDeleteOfCurrentVersionIsNotRetried(t *testing.T) {
+	for _, versionID := range []string{"", "null"} {
+		t.Run("version "+versionID, func(t *testing.T) {
+			rec, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+				s3Error(w, http.StatusBadGateway, "BadGateway")
+			})
+			store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+			_, err := store.DeleteObject(t.Context(), objectprovider.DeleteObjectRequest{Bucket: "b", Key: "k", VersionID: versionID})
+			require.ErrorIs(t, err, objectprovider.ErrUnavailable)
+			assert.Len(t, rec.all(), 1, "a retried delete can remove a newer write of the same key")
+		})
+	}
+}
+
+const encodedListing = `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>b</Name><Prefix></Prefix><KeyCount>3</KeyCount><MaxKeys>1000</MaxKeys><Delimiter>%2F</Delimiter><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>
+<Contents><Key>ctl%01key</Key><Size>1</Size></Contents>
+<Contents><Key>100%25+done</Key><Size>2</Size></Contents>
+<CommonPrefixes><Prefix>dir%2Bx/</Prefix></CommonPrefixes>
+</ListBucketResult>`
+
+func TestListObjectsDecodesURLEncodedKeys(t *testing.T) {
+	rec, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, encodedListing) })
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+	resp, err := store.ListObjects(t.Context(), objectprovider.ListObjectsRequest{Bucket: "b", Delimiter: "/"})
+	require.NoError(t, err)
+	require.Len(t, resp.Objects, 2)
+	assert.Equal(t, "ctl\x01key", resp.Objects[0].Key)
+	assert.Equal(t, "100% done", resp.Objects[1].Key, "S3 encodes a space as +")
+	assert.Equal(t, []string{"dir+x/"}, resp.CommonPrefixes)
+	requests := rec.all()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "url", requests[0].query.Get("encoding-type"))
+}
+
+func TestNewRefusesUserInfoInEndpoint(t *testing.T) {
+	_, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: "https://user:hunter2@s3.example.test", Region: "r", AccessKey: "AKID", SecretKey: "s"})
+	require.ErrorIs(t, err, objectprovider.ErrInvalidArgument)
+	assert.NotContains(t, err.Error(), "hunter2")
+}
+
+// TestSlowConsumerDoesNotTimeOut pauses between two reads for longer than the
+// idle timeout while the next chunk is ready.
+func TestSlowConsumerDoesNotTimeOut(t *testing.T) {
+	const idleLimit = 30 * time.Millisecond
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("first"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		_, _ = w.Write([]byte("later"))
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{IdleTimeout: idleLimit})
+
+	resp, err := store.GetObject(t.Context(), objectprovider.GetObjectRequest{Bucket: "b", Key: "k"})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	first := make([]byte, 5)
+	_, err = io.ReadFull(resp.Body, first)
+	require.NoError(t, err)
+
+	<-time.After(3 * idleLimit) // the consumer is busy with the first chunk
+	rest, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "firstlater", string(first)+string(rest))
+}
+
+func TestGetStatusResponseHeaderTimeoutIsUnavailable(t *testing.T) {
+	_, endpoint := newRecorder(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{ResponseHeaderTimeout: 20 * time.Millisecond})
+
+	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, objectprovider.HealthUnavailable, status.Health, "%+v", status.Details)
+}

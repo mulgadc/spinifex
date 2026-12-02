@@ -1,0 +1,279 @@
+---
+title: "Object Dump and Load"
+seoTitle: "Copy S3 Objects with spx admin s3 dump and load — Spinifex Docs"
+description: "Write the objects of an S3-compatible store to an archive with spx admin s3 dump, and write an archive into a store with spx admin s3 load."
+category: "Admin"
+tags:
+  - storage
+  - s3
+  - predastore
+  - export
+  - cli
+resources:
+  - title: "Predastore Distributed Storage"
+    url: "/docs/predastore-distributed-storage"
+  - title: "Spinifex Admin CLI"
+    url: "/docs/spinifex-admin-cli"
+---
+
+# Object Dump and Load
+
+> Copy the objects of an S3-compatible store to an archive, and from an archive into a store.
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Selecting the Store](#selecting-the-store)
+- [Dump](#dump)
+- [Load](#load)
+- [Filters](#filters)
+- [Renaming Buckets](#renaming-buckets)
+- [Encrypting and Moving an Archive](#encrypting-and-moving-an-archive)
+- [The Archive Layout](#the-archive-layout)
+- [Limits](#limits)
+- [Troubleshooting](#troubleshooting)
+
+---
+
+## Overview
+
+`spx admin s3 dump` reads objects from a store and writes them to one archive. `spx admin s3 load` reads an archive and writes its objects into a store. The store can be this cluster's Predastore or any S3-compatible endpoint, and the two commands can use different stores.
+
+Dump and load copy objects only. They do not copy JetStream state, Predastore metadata, keys or configuration. An archive is therefore not a backup of the platform.
+
+Load never replaces an object and never deletes an object. If load stops, it writes a report of what it wrote, and you decide what to do with those objects.
+
+## Selecting the Store
+
+Both commands use the same store flags as `spx admin s3 status`:
+
+| Flag | Default |
+| --- | --- |
+| `--endpoint-url` | This cluster's Predastore, from this node's config |
+| `--region` | This node's Predastore Region. With `--endpoint-url`, the Region of the AWS config. |
+| `--ca-bundle` | This node's CA |
+| `--profile` | The AWS credential chain. Use it only with `--endpoint-url`. |
+
+## Dump
+
+```bash
+spx admin s3 dump s3://my-bucket -o my-bucket.tar.zst
+```
+
+The source is one of these:
+
+- `s3://` (the default): every bucket that `ListBuckets` returns for your credential.
+- `s3://bucket`: one bucket.
+- `s3://bucket/prefix`: the keys below the prefix. Dump treats the prefix as a directory, as `aws s3 sync` does. `s3://b/logs` selects `logs/a` but not `logs-old/a`.
+
+Dump lists the source first, and prints the object count and bytes of each bucket and the total. Then it reads each object and writes it to the archive. The archive is compressed with zstd. Use `--no-compress` to write a plain tar stream.
+
+With `-o <file>`, dump does these checks before it writes:
+
+- If `<file>` exists, dump stops. A dump never replaces a file.
+- If the filesystem of `<file>` has not enough free space for the archive without compression, dump stops.
+
+Dump writes to a temporary file in the same directory, named `.<file>.*.partial`. When the archive is complete, dump syncs the file and links it to `<file>`. If the dump fails or you interrupt it, dump removes its temporary file, and `<file>` does not exist.
+
+With no `-o`, or with `-o -`, the archive goes to stdout and the summary goes to stderr. Dump does not write an archive to a terminal.
+
+Use `--dry-run` to see what a dump selects. It prints the totals, does the `-o` checks, and writes nothing.
+
+If an object is deleted after the listing, dump records it as skipped and continues. Any other read error stops the dump.
+
+Dump stops before it writes in these conditions:
+
+- A selected bucket is in a Region other than the store's Region. The error names each bucket and its Region. Dump each Region in a separate run with `--region`, and leave the other buckets out with `--exclude "<bucket>/*"`.
+- A selected key has a `.` or `..` path segment. Leave the key out with `--exclude`.
+
+## Load
+
+```bash
+spx admin s3 load my-bucket.tar.zst
+```
+
+Load reads a file, or stdin when you give `-` or no file. It detects zstd compression from the archive. It does not read an archive from a terminal.
+
+Load runs in two passes.
+
+**Pass 1 makes no write.** Load reads the manifest, applies the filters and the renames, and looks for each target key in each target bucket that exists. If a target key exists, load stops and lists the keys. With `--skip-existing`, load leaves those objects as they are and loads the other objects.
+
+Use `--dry-run` to stop after pass 1. Load prints the buckets to create, the objects to write and the objects to skip.
+
+**Pass 2 writes.** Load creates each missing bucket before it writes an object. Then it writes each object only when its body matches the size and SHA-256 in the archive. Each write is conditional (`If-None-Match: *`), so load does not replace an object that another client writes after pass 1. If that occurs, load stops, or skips the key with `--skip-existing`.
+
+When the archive is complete and every object is written or skipped, load prints the counts:
+
+```text
+Loaded 5 objects, skipped 0, created 1 buckets.
+```
+
+### Spool space
+
+Load writes each object body to a temporary file before it writes the object to the store. It checks the body there first. The temporary directory must have free space for the largest object in the archive. Load removes each temporary file after the write.
+
+Load uses `TMPDIR`, or `/tmp` when `TMPDIR` is not set. If `/tmp` is a tmpfs, it holds the body in memory. For large objects, set `TMPDIR` to a directory on a disk:
+
+```bash
+TMPDIR=/var/tmp spx admin s3 load my-bucket.tar.zst
+```
+
+### Buckets in us-east-1
+
+On an S3 store in `us-east-1`, `CreateBucket` for a bucket that you already own returns success and resets the bucket ACL. Load cannot tell that bucket from a new bucket, so it does not create buckets in `us-east-1`. It stops before it writes an object, and the error names the bucket.
+
+Create the target buckets first, then run the load again:
+
+```bash
+aws s3api create-bucket --bucket my-bucket-copy --endpoint-url https://s3.example.com
+```
+
+### The failure report
+
+Load stops on an error, on an incomplete or changed archive, and on SIGINT or SIGTERM. It exits with a non-zero status and deletes nothing. Each object that it wrote is complete and correct, because load checked the body before the write.
+
+Load prints the counts and the path of a JSON report to stderr:
+
+```text
+Load stopped: 2 objects written, 0 skipped, 1 buckets created. Nothing was deleted.
+Report: /tmp/spx-s3-load-report-1234567890.json
+```
+
+The report is in `TMPDIR`. It holds the error, the buckets that load created, each key that it wrote with its `etag` and `version_id`, and each key that it skipped:
+
+```json
+{
+  "time": "2026-12-02T06:00:00Z",
+  "complete": false,
+  "error": "incomplete archive: the stream ends before end.json",
+  "created_buckets": ["my-bucket-copy"],
+  "written": [
+    {"bucket": "my-bucket-copy", "key": "a.txt", "etag": "\"5d41402abc4b2a76b9719d911017c592\""}
+  ],
+  "skipped": []
+}
+```
+
+Use the report to continue or to undo the load:
+
+- **To continue,** correct the cause and run the same load again with `--skip-existing`. Load skips the keys that it wrote before and writes the remaining keys.
+- **To undo,** delete the keys in `written`, then the buckets in `created_buckets`. Before you delete a key, make sure that its ETag (or its version ID in a versioned bucket) is the value in the report. If the value is different, another client replaced the object, and the object is not yours to delete.
+
+## Filters
+
+`--include` and `--exclude` are the filters of `aws s3 sync`. You can give each flag more than one time, and the order is important:
+
+- Each object is included at the start.
+- The filters apply in command-line order, and the last filter that matches the path decides.
+- `*` matches any characters, `/` included. `?` matches one character. `[seq]` and `[!seq]` match one character in or not in the set.
+- A pattern that starts with `/` is not relative to the source, so it matches no object.
+
+A pattern is relative to the source:
+
+| Source | Path that the pattern matches | Example |
+| --- | --- | --- |
+| `s3://` | `bucket/key` | `--exclude "logs/*"` leaves out the bucket `logs` |
+| `s3://bucket` | `key` | `--exclude "logs/*"` leaves out the keys below `logs/` |
+| `s3://bucket/prefix` | the key below `prefix/` | `--exclude "*.tmp"` leaves out each `.tmp` key below the prefix |
+
+This dump keeps only the `.log` keys of every bucket:
+
+```bash
+spx admin s3 dump --exclude "*" --include "*.log" -o logs.tar.zst
+```
+
+If you give the two filters in the opposite order, `--exclude "*"` matches last and the dump selects no object.
+
+Load applies its filters to the path `bucket/key` as it was dumped, before the renames. This load writes only the bucket `photos` from an archive of every bucket:
+
+```bash
+spx admin s3 load all.tar.zst --exclude "*" --include "photos/*"
+```
+
+## Renaming Buckets
+
+`--rename src:dest` loads the objects of bucket `src` into bucket `dest`. You can give it more than one time. It renames buckets only, not keys. Load applies the renames after the filters, so the filters use the dumped names.
+
+```bash
+spx admin s3 load my-bucket.tar.zst --rename my-bucket:my-bucket-copy
+```
+
+Load stops before it writes in these conditions:
+
+- `src` is not a bucket in the archive.
+- Two buckets go into one destination, for example by two renames, or by a rename into the name of another bucket in the archive.
+- `dest` is not a valid bucket name.
+
+The bucket `src` in the target store does not change.
+
+## Encrypting and Moving an Archive
+
+Dump and load do not encrypt or send data. Use a pipe for these steps. With [age](https://age-encryption.org):
+
+```bash
+spx admin s3 dump s3://my-bucket | age -r age1example... > my-bucket.tar.zst.age
+age -d -i key.txt my-bucket.tar.zst.age | spx admin s3 load -
+```
+
+With GnuPG and a passphrase:
+
+```bash
+spx admin s3 dump s3://my-bucket | gpg -c -o my-bucket.tar.zst.gpg
+gpg -d my-bucket.tar.zst.gpg | spx admin s3 load -
+```
+
+To copy objects from one store to another with no local file:
+
+```bash
+spx admin s3 dump s3://my-bucket | ssh other-node spx admin s3 load -
+```
+
+With a pipe, dump cannot check free space, and a failed dump can leave part of an archive in the file that the next command writes. Load finds that the archive is incomplete and stops with a report. Make sure that `dump` exits with status 0 before you keep the file. In bash, `set -o pipefail` gives the failure of any command in the pipe.
+
+## The Archive Layout
+
+An archive is a POSIX tar stream. With compression, one zstd stream holds the full tar stream. The entries are in this order:
+
+| Entry | Content |
+| --- | --- |
+| `manifest.json` | The format version (`1`), the source, the filters, the creation time, the `spx` version, the buckets, and each selected object with its index, bucket, key and size at list time |
+| `objects/000000001` | The body of object 1 |
+| `objects/000000001.json` | The size, SHA-256, ETag, content type, user metadata and last modified time of object 1, as dump read it |
+| `objects/000000002`, ... | The next objects, in manifest order |
+| `end.json` | The count of objects written, and each skipped object with the reason |
+
+A key is never a path in the archive. Keys are only data in the JSON entries.
+
+An archive is complete only when all of these are true:
+
+- `end.json` is present.
+- The tar stream ends with its end-of-archive blocks.
+- The zstd stream, when used, ends without an error.
+- Each object in the manifest has a body and a record, or a skipped entry.
+
+Load reports any other archive as incomplete or corrupt.
+
+## Limits
+
+- **One account.** `ListBuckets` returns the buckets of your credential's account only. Load creates buckets in the account of the loading credential. To copy more than one account, do one dump for each account.
+- **Current objects only.** An archive holds the current version of each object, its content type and its user metadata. It holds no earlier versions, versioning state, bucket policies, ACLs, tags, lifecycle rules or encryption settings.
+- **5 GiB on AWS.** Load writes each object with one `PutObject`. AWS accepts at most 5 GiB in one `PutObject`, so a larger object stops the load with the S3 error. Predastore has no such limit.
+- **Memory.** Dump and load keep the object list in memory, about 200 bytes for each object.
+
+## Troubleshooting
+
+### Dump Stops with "selected buckets are not in Region"
+
+Your account has buckets in more than one Region. Dump each Region with its own `--region`, and add `--exclude "<bucket>/*"` for each bucket of the other Regions.
+
+### Load Stops with "target objects exist"
+
+The target store holds one or more of the keys. Use `--rename` to load into a new bucket, or add `--skip-existing` to keep the objects that exist and load the others.
+
+### Load Stops with "create it first"
+
+The store does not create buckets for load, for example an S3 store in `us-east-1`. Create the named buckets, then run the load again. See [Buckets in us-east-1](#buckets-in-us-east-1).
+
+### Load Stops with "no space left on device"
+
+The temporary directory cannot hold an object body. Set `TMPDIR` to a directory with more free space. See [Spool space](#spool-space).

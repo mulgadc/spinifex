@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
@@ -203,12 +204,28 @@ func TestGuardedNLBWriter_UnpublishDecisions(t *testing.T) {
 		})
 	}
 
-	t.Run("invalid topology input", func(t *testing.T) {
+	t.Run("only the service transit input", func(t *testing.T) {
 		rx := livePublished()
 		w := withdrawer(rx)
-		w.Topology.GatewayChassis = ""
+		w.Topology = NLBTopologyInput{TransitService: testTopology.TransitService}
+		require.NoError(t, w.UnpublishNLB(t.Context(), marked(4), grant, noRecheck))
+		require.Len(t, rx.unpublished, 1)
+		assert.NotNil(t, rx.unpublished[0].Route, "the owned VIP route is removed")
+	})
+	t.Run("invalid service transit input", func(t *testing.T) {
+		rx := livePublished()
+		w := withdrawer(rx)
+		w.Topology.TransitService = netip.MustParsePrefix("169.254.0.3/30")
 		require.ErrorIs(t, w.UnpublishNLB(t.Context(), marked(4), grant, noRecheck), ErrNLBEvidence)
 		assert.Zero(t, rx.reads, "an invalid input reads nothing")
+		assert.Empty(t, rx.unpublished)
+	})
+	t.Run("another service transit next hop", func(t *testing.T) {
+		rx := livePublished()
+		w := withdrawer(rx)
+		w.Topology.TransitService = netip.MustParsePrefix("169.254.9.2/30")
+		require.ErrorIs(t, w.UnpublishNLB(t.Context(), marked(4), grant, noRecheck), ErrNLBEvidence)
+		assert.Empty(t, rx.unpublished)
 	})
 	t.Run("failed recheck submits nothing", func(t *testing.T) {
 		rx := livePublished()
@@ -249,21 +266,22 @@ func TestGuardedNLBWriter_UnpublishReplay(t *testing.T) {
 		grant NLBGrant
 		want  error
 	}{
-		"same grant, retained effect":   {retained(), marked(4), recorded, nil},
-		"newer grant, retained effect":  {retained(), marked(4), at("node-2", 41), nil},
-		"same grant, no load balancer":  {seedDerived(), marked(4), recorded, nil},
-		"newer grant, no load balancer": {seedDerived(), marked(4), at("node-2", 41), nil},
-		"older grant":                   {retained(), marked(4), at("node-1", 39), ErrNLBOlder},
-		"same generation, other holder": {retained(), marked(4), at("node-2", 40), ErrNLBOlder},
-		"later marked revision":         {retained(), marked(5), recorded, ErrNLBEvidence},
-		"earlier marked revision":       {retained(), marked(3), recorded, ErrNLBEvidence},
-		"another allocation":            {retained(), func() NLBWithdrawal { wd := marked(4); wd.AllocationToken += "-reused"; return wd }(), recorded, ErrNLBEvidence},
-		"route reopened":                {unpublishedAt(livePublished(), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
-		"responder reopened":            {retained().withProxy("10.81.1.77 10.81.1.4"), marked(4), recorded, ErrNLBEvidence},
-		"route-only reopened":           {unpublishedAt(livePublished().withProxy("10.81.1.77"), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
-		"load balancer detached":        {edited(retained(), func(rx *fakeReceiver) { rx.routers[0].LoadBalancer = nil }), marked(4), recorded, ErrNLBEvidence},
-		"stamp without a grant":         {edited(retained(), func(rx *fakeReceiver) { rx.routers[0].ExternalIDs[nlbKeyGrantHolder] = "" }), marked(4), at("node-2", 41), ErrNLBEvidence},
-		"recreated stream, newer grant": {retained(), marked(4), NLBGrant{Token: at("node-2", 41).Token, Stream: kvsync.StreamStamp{Stream: testStream.Stream, Created: testStream.Created.Add(time.Hour)}}, ErrNLBEvidence},
+		"same grant, retained effect":             {retained(), marked(4), recorded, nil},
+		"newer grant, retained effect":            {retained(), marked(4), at("node-2", 41), nil},
+		"same grant, no load balancer":            {seedDerived(), marked(4), recorded, nil},
+		"newer grant, no load balancer":           {seedDerived(), marked(4), at("node-2", 41), nil},
+		"older grant":                             {retained(), marked(4), at("node-1", 39), ErrNLBOlder},
+		"same generation, other holder":           {retained(), marked(4), at("node-2", 40), ErrNLBOlder},
+		"later marked revision":                   {retained(), marked(5), recorded, ErrNLBEvidence},
+		"earlier marked revision":                 {retained(), marked(3), recorded, ErrNLBEvidence},
+		"another allocation":                      {retained(), func() NLBWithdrawal { wd := marked(4); wd.AllocationToken += "-reused"; return wd }(), recorded, ErrNLBEvidence},
+		"route reopened":                          {unpublishedAt(livePublished(), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
+		"responder reopened":                      {retained().withProxy("10.81.1.77 10.81.1.4"), marked(4), recorded, ErrNLBEvidence},
+		"route-only reopened":                     {unpublishedAt(livePublished().withProxy("10.81.1.77"), marked(4), recorded), marked(4), recorded, ErrNLBEvidence},
+		"load balancer detached":                  {edited(retained(), func(rx *fakeReceiver) { rx.routers[0].LoadBalancer = nil }), marked(4), recorded, ErrNLBEvidence},
+		"retained load balancer without a digest": {edited(retained(), func(rx *fakeReceiver) { delete(rx.lbs[0].ExternalIDs, nlbKeyDigest) }), marked(4), recorded, ErrNLBEvidence},
+		"stamp without a grant":                   {edited(retained(), func(rx *fakeReceiver) { rx.routers[0].ExternalIDs[nlbKeyGrantHolder] = "" }), marked(4), at("node-2", 41), ErrNLBEvidence},
+		"recreated stream, newer grant":           {retained(), marked(4), NLBGrant{Token: at("node-2", 41).Token, Stream: kvsync.StreamStamp{Stream: testStream.Stream, Created: testStream.Created.Add(time.Hour)}}, ErrNLBEvidence},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rechecks := 0
@@ -415,14 +433,38 @@ func TestNLBStage_WithdrawalRunsOnlyWithoutALiveCandidate(t *testing.T) {
 		assert.Equal(t, 1, src.count())
 		assert.Empty(t, u.got, "a marked owner with no reservation submits nothing")
 	})
+}
 
-	t.Run("no unpublisher", func(t *testing.T) {
-		lease := vpcdLease(js, "node-1")
-		src := steadyWithdrawal(&wd, nil)
-		_, err := runDriftCycle(t.Context(), withdrawalReconciler(t, steady(nil, nil), src, nil), lease, js, "us-east-1a")
-		require.NoError(t, err)
-		assert.Zero(t, src.count())
-	})
+// A withdrawal source without an unpublisher, or the reverse, would accept a
+// delete and leave the VIP open, so New refuses either half alone.
+func TestNew_NLBWithdrawalNeedsBothHalves(t *testing.T) {
+	t.Parallel()
+	wd := marked(4)
+	for name, tc := range map[string]struct {
+		withdrawals NLBWithdrawalSource
+		unpublisher NLBUnpublisher
+		ok          bool
+	}{
+		"neither":          {nil, nil, true},
+		"both":             {steadyWithdrawal(&wd, nil), &recordingUnpublisher{}, true},
+		"source only":      {steadyWithdrawal(&wd, nil), nil, false},
+		"unpublisher only": {nil, &recordingUnpublisher{}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, _ := newTestConfig(t)
+			stage := &NLBStage{Source: steady(nil, nil), Writer: &recordingWriter{}, Withdrawals: tc.withdrawals, Unpublisher: tc.unpublisher}
+			cfg.NLB = stage
+			rec, err := New(cfg)
+			if !tc.ok {
+				require.ErrorContains(t, err, "needs both a withdrawal source and an unpublisher")
+				assert.Nil(t, rec)
+				return
+			}
+			require.NoError(t, err)
+			assert.Same(t, stage, rec.(*reconciler).nlb)
+		})
+	}
 }
 
 func TestNLBStage_WithdrawalFailuresLeaveThePassIncomplete(t *testing.T) {

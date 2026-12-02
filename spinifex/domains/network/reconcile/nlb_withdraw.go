@@ -104,7 +104,7 @@ func (r *reconciler) withdrawNLB(ctx context.Context, auth *passAuthority, res *
 // earlier unpublish at the same revision and allocation is accepted when the
 // VIP is still closed. It reads no target and needs no policy input.
 func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, grant NLBGrant, recheck func(context.Context) error) error {
-	if err := w.Topology.validate(); err != nil {
+	if err := w.Topology.validateServiceTransit(); err != nil {
 		return err
 	}
 	if err := wd.validate(); err != nil {
@@ -154,6 +154,9 @@ func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, g
 	if pub.responder && pub.route == nil {
 		return fmt.Errorf("%w: VIP responder remains with no owned route", ErrNLBEvidence)
 	}
+	if current != nil && current.ExternalIDs[nlbKeyDigest] == "" {
+		return fmt.Errorf("%w: attached load balancer has no digest", ErrNLBEvidence)
+	}
 
 	switch prior.state {
 	case nlbStateUnpublished:
@@ -171,7 +174,7 @@ func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, g
 			return fmt.Errorf("%w: unwritten service router has a published VIP", ErrNLBEvidence)
 		}
 	case prior.realized():
-		if current == nil || current.ExternalIDs[nlbKeyDigest] == "" {
+		if current == nil {
 			return fmt.Errorf("%w: written service router has no complete owned load balancer", ErrNLBEvidence)
 		}
 		if prior.revision > wd.OwnerRevision {

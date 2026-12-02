@@ -31,19 +31,30 @@ type NLBTopologyInput struct {
 	ReturnPrefixes []netip.Prefix
 }
 
+// transitHost reports whether p is one of the two usable host addresses of
+// an IPv4 /30.
+func transitHost(p netip.Prefix) bool {
+	host := p.Masked().Addr().Next()
+	return p.IsValid() && p.Addr().Is4() && p.Bits() == 30 && (p.Addr() == host || p.Addr() == host.Next())
+}
+
+// validateServiceTransit checks only the service router's transit address,
+// the next hop of the VIP route.
+func (in NLBTopologyInput) validateServiceTransit() error {
+	if !transitHost(in.TransitService) {
+		return fmt.Errorf("%w: service transit address must be a usable host address of an IPv4 /30", ErrNLBEvidence)
+	}
+	return nil
+}
+
 func (in NLBTopologyInput) validate() error {
 	tt, ts := in.TransitTenant, in.TransitService
-	usable := func(p netip.Prefix) bool {
-		host := p.Masked().Addr().Next()
-		return p.Addr() == host || p.Addr() == host.Next()
-	}
 	switch {
 	case in.TargetSubnetID == "":
 		return fmt.Errorf("%w: topology input has no target subnet", ErrNLBEvidence)
 	case in.GatewayChassis == "":
 		return fmt.Errorf("%w: topology input has no gateway chassis", ErrNLBEvidence)
-	case !tt.IsValid() || !ts.IsValid() || !tt.Addr().Is4() || !ts.Addr().Is4() || tt.Bits() != 30 || ts.Bits() != 30 ||
-		tt.Masked() != ts.Masked() || tt.Addr() == ts.Addr() || !usable(tt) || !usable(ts):
+	case !transitHost(tt) || !transitHost(ts) || tt.Masked() != ts.Masked() || tt.Addr() == ts.Addr():
 		return fmt.Errorf("%w: transit addresses must be the two usable host addresses of one IPv4 /30", ErrNLBEvidence)
 	case !in.TargetLeg.IsValid() || !in.TargetLeg.Addr().Is4():
 		return fmt.Errorf("%w: target leg must be an IPv4 interface address", ErrNLBEvidence)

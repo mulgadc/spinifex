@@ -71,8 +71,9 @@ type NLBStage struct {
 	Source   NLBSource
 	Observer NLBObserver
 	Writer   NLBWriter
-	// Withdrawals and Unpublisher, when both are set, close the VIP of a
-	// sealed owner marked for deletion in a pass with no live candidate.
+	// Withdrawals and Unpublisher are set together or not at all. They close
+	// the VIP of a sealed owner marked for deletion in a pass with no live
+	// candidate.
 	Withdrawals NLBWithdrawalSource
 	Unpublisher NLBUnpublisher
 }

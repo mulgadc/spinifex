@@ -351,5 +351,26 @@ func TestReadCacheDetachedCapStaysWhenUsageIsUnreadable(t *testing.T) {
 	cfg.noteReadCacheDetach("vol-a", 16384)
 	cfg.refreshReadCacheAccounts(ctx)
 	_, mb := cfg.reserveReadCache(ctx, "vol-b", 100*rcGiB, false)
-	assert.Equal(t, int64(4096), mb)
+	assert.Zero(t, mb, "an uncounted cache directory stops admission")
+	cfg.readCacheMu.Lock()
+	_, carried := cfg.readCacheDetached["vol-a"]
+	cfg.readCacheMu.Unlock()
+	assert.True(t, carried, "and the detached cap is still carried")
+}
+
+// TestReadCacheUncountedDirectoryStopsAdmission leaves a cache directory whose
+// usage mark is gone and whose files remain: no new cache is handed out.
+func TestReadCacheUncountedDirectoryStopsAdmission(t *testing.T) {
+	ctx := t.Context()
+	cfg := readCacheConfig(t, 1000)
+	dir := keptCache(t, cfg.readCacheRoot(), "vol-left", 2<<30, time.Minute)
+	require.NoError(t, os.Remove(filepath.Join(dir, readCacheUsage)))
+	cfg.refreshReadCacheAccounts(ctx)
+	got, _ := cfg.reserveReadCache(ctx, "vol-a", 20*rcGiB, false)
+	assert.Empty(t, got)
+
+	require.NoError(t, os.RemoveAll(dir))
+	cfg.refreshReadCacheAccounts(ctx)
+	got, _ = cfg.reserveReadCache(ctx, "vol-a", 20*rcGiB, false)
+	assert.NotEmpty(t, got)
 }

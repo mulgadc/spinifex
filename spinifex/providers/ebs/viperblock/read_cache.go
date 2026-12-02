@@ -318,6 +318,15 @@ func (cfg *Config) refreshReadCacheAccounts(ctx context.Context) {
 		dirs[e.Name()] = true
 		b, err := r.ReadFile(filepath.Join(e.Name(), readCacheUsage))
 		if err != nil {
+			// Bytes that cannot be counted, in a cache no running export
+			// charges, leave the budget unknown: admit no new cache.
+			if _, isLive := live[e.Name()]; !isLive {
+				slog.WarnContext(ctx, "read cache: a cache directory has no readable usage mark, no new caches until it is removed", "dir", e.Name())
+				cfg.readCacheMu.Lock()
+				cfg.readCacheAcct = nil
+				cfg.readCacheMu.Unlock()
+				return
+			}
 			continue
 		}
 		n, _ := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)

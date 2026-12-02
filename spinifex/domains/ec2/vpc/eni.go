@@ -608,15 +608,12 @@ func (s *VPCServiceImpl) DescribeNetworkInterfaces(ctx context.Context, input *e
 		}
 
 		entry, err := s.eniKV.Get(ctx, key)
-		if err != nil {
-			if len(eniIDs) > 0 && !errors.Is(err, jetstream.ErrKeyNotFound) {
-				slog.ErrorContext(ctx, "DescribeNetworkInterfaces: failed to read ENI record", "key", key, "error", err)
-				return nil, errors.New(awserrors.ErrorServerInternal)
-			}
-			if !errors.Is(err, jetstream.ErrKeyNotFound) {
-				slog.WarnContext(ctx, "Failed to get ENI record", "key", key, "error", err)
-			}
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
+		}
+		if err != nil {
+			slog.ErrorContext(ctx, "DescribeNetworkInterfaces: failed to read ENI record", "key", key, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record ENIRecord

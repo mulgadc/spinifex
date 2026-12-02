@@ -65,6 +65,8 @@ func TestENIRead_AbsentIsNotFoundAndFailureIsServerInternal(t *testing.T) {
 		"a failed read must not tell the caller the interface is already gone")
 	_, err = svc.FindENIByAttachment(testAccountID, attachmentID)
 	require.EqualError(t, err, awserrors.ErrorServerInternal)
+	_, err = svc.DescribeNetworkInterfaces(t.Context(), &ec2.DescribeNetworkInterfacesInput{}, testAccountID)
+	require.EqualError(t, err, awserrors.ErrorServerInternal, "an unfiltered scan must not hide the interface")
 }
 
 func TestSecurityGroupRead_AbsentIsNotFoundAndFailureIsServerInternal(t *testing.T) {

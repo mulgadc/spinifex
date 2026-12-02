@@ -70,9 +70,10 @@ check "a late third server passes" "$rc" 0
 check "the status is read until 3 servers are listed" "$(cat "$work/nb.reads")" 3
 
 echo 0 > "$work/nb.reads"
-NB_FULL_AT=999 NB_MEMBERS_TIMEOUT=0
+NB_FULL_AT=999 NB_MEMBERS_TIMEOUT=1
 rc=0; ( wait_nb_members ) >/dev/null 2>"$work/nb.err" || rc=$?
 check "a missing third server fails at the deadline" "$rc" 1
+check "the status is read until the deadline" "$(cat "$work/nb.reads")" 2
 check "the failure prints the last status" "$(grep -c 'b2 at tcp' "$work/nb.err")" 1
 check "the failure names the member count" "$(grep -c 'reports 2 cluster members' "$work/nb.err")" 1
 

@@ -333,9 +333,14 @@ func (reg *Registry) patchUpload(w http.ResponseWriter, r *http.Request, name, u
 	}
 
 	// A failed or short read keeps the record and the prior object, so the
-	// acknowledged bytes survive for a retry.
+	// acknowledged bytes survive for a retry. A short read after a concurrent
+	// PATCH moved the record is the lost race, so it answers 409.
 	prior, err := reg.readUploadBytesAt(ctx, st.BytesKey)
 	if err == nil && int64(len(prior)) != st.CommittedBytes {
+		if _, cur, getErr := reg.Meta.GetUpload(ctx, reg.AccountID, uploadID); getErr == nil && cur != rev {
+			WriteError(w, http.StatusConflict, "BLOB_UPLOAD_INVALID", "concurrent upload modification")
+			return
+		}
 		err = fmt.Errorf("read %d staged bytes, want %d", len(prior), st.CommittedBytes)
 	}
 	if err != nil {

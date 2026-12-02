@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -161,17 +162,21 @@ func TestPatchUpload_ConcurrentNoCorruption(t *testing.T) {
 }
 
 // uploadReadFailStore wraps a MemoryObjectStore. On staged upload bytes it fails
-// GetObject with a predastore 500 while failReads is set, and returns only the
-// first half of the body without an error while shortReads is set.
+// GetObject while failReads is set, halves the body while shortReads is set,
+// and runs beforeRead once before the next read.
 type uploadReadFailStore struct {
 	*objectstore.MemoryObjectStore
 
 	failReads  atomic.Bool
 	shortReads atomic.Bool
+	beforeRead atomic.Pointer[func()]
 }
 
 func (s *uploadReadFailStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
 	staged := strings.HasPrefix(aws.StringValue(input.Key), "uploads/")
+	if hook := s.beforeRead.Swap(nil); hook != nil && staged {
+		(*hook)()
+	}
 	if s.failReads.Load() && staged {
 		return nil, awserr.NewRequestFailure(awserr.New("InternalError", "predastore unavailable", nil), http.StatusInternalServerError, "req")
 	}
@@ -307,4 +312,27 @@ func TestPatchUpload_ShortPriorRead_KeepsAcknowledgedBytes(t *testing.T) {
 	w = do(reg, http.MethodGet, "/v2/team/app/blobs/"+dg, nil, nil)
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, []byte("AAAABBBB"), w.Body.Bytes())
+}
+
+// TestPatchUpload_LostRaceAfterPriorDeleted_Conflicts proves a PATCH that finds
+// the prior object deleted by a concurrent winning PATCH answers 409, and the
+// winner's bytes reach the blob.
+func TestPatchUpload_LostRaceAfterPriorDeleted_Conflicts(t *testing.T) {
+	t.Parallel()
+	store := &uploadReadFailStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	reg, loc, _ := startUploadWithChunk(t, store, []byte("AAAA"))
+
+	var winner *httptest.ResponseRecorder
+	race := func() { winner = do(reg, http.MethodPatch, loc, []byte("CCCC"), nil) }
+	store.beforeRead.Store(&race)
+	w := do(reg, http.MethodPatch, loc, []byte("BBBB"), nil)
+	require.Equal(t, http.StatusAccepted, winner.Code)
+	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+
+	dg := digestOf([]byte("AAAACCCC"))
+	w = do(reg, http.MethodPut, loc+"?digest="+dg, nil, nil)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	w = do(reg, http.MethodGet, "/v2/team/app/blobs/"+dg, nil, nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []byte("AAAACCCC"), w.Body.Bytes())
 }

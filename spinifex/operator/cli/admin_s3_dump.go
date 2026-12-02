@@ -69,9 +69,6 @@ func (f *filterFlag) String() string { return "" }
 func (f *filterFlag) Type() string   { return "pattern" }
 
 func (f *filterFlag) Set(v string) error {
-	if v == "" {
-		return errors.New("the pattern is empty")
-	}
 	*f.rules = append(*f.rules, s3dump.FilterRule{Action: f.action, Pattern: v})
 	return nil
 }

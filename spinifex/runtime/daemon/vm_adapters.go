@@ -40,17 +40,17 @@ import (
 // not just KV, sees every change the vm package makes.
 type stateStoreAdapter struct {
 	js      *JetStreamManager
-	persist func(nodeID string, vms map[string]*vm.VM) error
+	persist func(nodeID string, view func(func(map[string]*vm.VM))) error
 }
 
 var _ vm.StateStore = (*stateStoreAdapter)(nil)
 
-func newStateStoreAdapter(js *JetStreamManager, persist func(string, map[string]*vm.VM) error) *stateStoreAdapter {
+func newStateStoreAdapter(js *JetStreamManager, persist func(string, func(func(map[string]*vm.VM))) error) *stateStoreAdapter {
 	return &stateStoreAdapter{js: js, persist: persist}
 }
 
-func (a *stateStoreAdapter) SaveRunningState(nodeID string, snapshot map[string]*vm.VM) error {
-	return a.persist(nodeID, snapshot)
+func (a *stateStoreAdapter) SaveRunningState(nodeID string, view func(func(map[string]*vm.VM))) error {
+	return a.persist(nodeID, view)
 }
 
 func (a *stateStoreAdapter) LoadRunningState(nodeID string) (map[string]*vm.VM, bool, error) {

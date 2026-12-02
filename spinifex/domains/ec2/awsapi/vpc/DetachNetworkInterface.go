@@ -78,8 +78,9 @@ func DetachNetworkInterface(ctx context.Context, input *ec2.DetachNetworkInterfa
 func resolveAttachmentInstance(ctx context.Context, natsConn *nats.Conn, accountID, attachmentID string) (string, error) {
 	desc, err := natsmsg.NATSRequest[ec2.DescribeNetworkInterfacesOutput](ctx, natsConn, "ec2.DescribeNetworkInterfaces", &ec2.DescribeNetworkInterfacesInput{}, 10*time.Second, accountID)
 	if err != nil {
+		// A failed scan says nothing about the attachment, so keep its code.
 		if _, ok := awserrors.ResolveErrorCode(err); ok {
-			return "", errors.New(awserrors.ErrorInvalidAttachmentIDNotFound)
+			return "", err
 		}
 		return "", errors.New(awserrors.ErrorServerInternal)
 	}

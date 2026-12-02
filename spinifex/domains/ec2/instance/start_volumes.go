@@ -22,14 +22,13 @@ func (s *InstanceServiceImpl) reconcileStartVolumes(ctx context.Context, instanc
 	if s.metadata == nil || instance.DirectBoot {
 		return nil
 	}
+	if s.missingRootRequest(instance) {
+		return noRootVolumeError(instance)
+	}
 
 	instance.EBSRequests.Mu.Lock()
 	requests := slices.Clone(instance.EBSRequests.Requests)
 	instance.EBSRequests.Mu.Unlock()
-
-	if !slices.ContainsFunc(requests, func(r vm.EBSRequest) bool { return r.Boot }) {
-		return noRootVolumeError(instance)
-	}
 
 	var drop []string
 	for _, req := range requests {
@@ -74,6 +73,18 @@ func (s *InstanceServiceImpl) reconcileStartVolumes(ctx context.Context, instanc
 		})
 	}
 	return nil
+}
+
+// missingRootRequest reports an EBS-backed instance whose record has no root
+// volume, such as one whose root was detached while it was stopped. It reads
+// only the record.
+func (s *InstanceServiceImpl) missingRootRequest(instance *vm.VM) bool {
+	if s.metadata == nil || instance.DirectBoot {
+		return false
+	}
+	instance.EBSRequests.Mu.Lock()
+	defer instance.EBSRequests.Mu.Unlock()
+	return !slices.ContainsFunc(instance.EBSRequests.Requests, func(r vm.EBSRequest) bool { return r.Boot })
 }
 
 // noRootVolumeError is what AWS answers when an instance is started with

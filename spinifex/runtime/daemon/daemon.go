@@ -352,7 +352,8 @@ type Daemon struct {
 
 	// reconciling: coalesces concurrent reconcileOnHeal calls.
 	reconciling atomic.Bool
-	// stateWriteMu: serialises WriteState to prevent races on the .tmp staging file.
+	// stateWriteMu: serialises WriteState, and orders state snapshots with
+	// their writes. Taken before the manager lock, never after it.
 	stateWriteMu sync.Mutex
 
 	// iamEnsurerMu guards the lazily-built system-role IAM service (systemRoleEnsurer).
@@ -3442,24 +3443,31 @@ func (d *Daemon) localStatePath() string {
 }
 
 // WriteState persists instance state. Local file is the source of truth; KV is
-// best-effort. Both forms are marshalled inside vmMgr.View to avoid data races.
+// best-effort.
 func (d *Daemon) WriteState() error {
-	var err error
-	d.vmMgr.View(func(vms map[string]*vm.VM) {
-		err = d.persistState(d.node, vms)
-	})
-	return err
+	return d.persistState(d.node, d.vmMgr.View)
 }
 
-// persistState is the single path both stores move through: every caller that
-// changes the running set reaches it, so the file cannot fall behind the map.
-// Callers hold the manager lock, so vms cannot change mid-encode; the two locks
-// are always taken manager-first to keep one order across every writer.
-func (d *Daemon) persistState(nodeID string, vms map[string]*vm.VM) error {
+// persistState is the single path both stores move through. It copies both
+// forms inside view, under the manager lock, and writes them after it returns;
+// stateWriteMu is taken first, so snapshots land in the order they were taken.
+func (d *Daemon) persistState(nodeID string, view func(func(map[string]*vm.VM))) error {
 	d.stateWriteMu.Lock()
 	defer d.stateWriteMu.Unlock()
 
-	localData, err := MarshalLocalState(vms)
+	var (
+		localData []byte
+		count     int
+		records   runningSnapshot
+		err       error
+	)
+	view(func(vms map[string]*vm.VM) {
+		count = len(vms)
+		localData, err = MarshalLocalState(vms)
+		if err == nil && d.jsManager != nil {
+			records = snapshotRunningSet(nodeID, d.config.AZ, vms)
+		}
+	})
 	if err != nil {
 		return fmt.Errorf("marshal state: %w", err)
 	}
@@ -3470,7 +3478,7 @@ func (d *Daemon) persistState(nodeID string, vms map[string]*vm.VM) error {
 	path := d.localStatePath()
 	localStart := time.Now()
 	localErr := WriteLocalStateBytes(path, localData)
-	recordStateWrite("local", len(vms), time.Since(localStart))
+	recordStateWrite("local", count, time.Since(localStart))
 	if localErr != nil {
 		slog.Error("Local state write failed", "path", path, "error", localErr)
 	} else {
@@ -3479,12 +3487,11 @@ func (d *Daemon) persistState(nodeID string, vms map[string]*vm.VM) error {
 
 	// The marker is written before the records so a reader that sees the node
 	// at all can only under-report it, never conclude it has no instances from
-	// a set that has not been written yet. vms is the caller's snapshot and
-	// cannot change underneath either write.
+	// a set that has not been written yet.
 	if d.jsManager != nil {
 		kvStart := time.Now()
 		d.jsManager.WriteNodeMarkerBestEffort(nodeID, kvSyncTimeout)
-		res := d.jsManager.WriteRunningSet(nodeID, d.config.AZ, vms)
+		res := d.jsManager.WriteRunningSet(nodeID, records)
 		if len(res.Superseded) > 0 {
 			d.rejoin.signal()
 		}

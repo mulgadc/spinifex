@@ -29,7 +29,7 @@ func writeNodeState(t *testing.T, m *JetStreamManager, nodeID string, vms map[st
 	if err := m.WriteNodeMarker(nodeID); err != nil {
 		return err
 	}
-	m.WriteRunningSet(nodeID, "", vms)
+	m.WriteRunningSetOf(nodeID, "", vms)
 	return nil
 }
 

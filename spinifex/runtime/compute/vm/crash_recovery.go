@@ -10,6 +10,9 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 )
 
 const (
@@ -286,6 +289,18 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 	if err := m.deps.Resources.Allocate(instance.InstanceType); err != nil {
 		slog.Error("Insufficient resources to restart crashed instance",
 			"instance", instance.ID, "type", instance.InstanceType, "err", err)
+		// No transition follows to persist the reason, so write it here. A fence
+		// reason stays, because it keeps automatic relaunch away from the volumes.
+		m.Inspect(instance, func(v *VM) {
+			if v.Instance != nil && !VolumeFenced(v.Instance) && !IsolationFenced(v.Instance) {
+				v.Instance.StateReason = &ec2.StateReason{Code: aws.String("Server.InsufficientInstanceCapacity"),
+					Message: aws.String(fmt.Sprintf("crash restart failed: %v", err))}
+			}
+		})
+		if werr := m.writeRunningState(); werr != nil {
+			slog.Error("Failed to persist the reason of a refused crash restart",
+				"instance", instance.ID, "err", werr)
+		}
 		return
 	}
 	m.deps.Resources.BindExport(instance.ID)
@@ -304,6 +319,14 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 		slog.Error("Failed to restart crashed instance",
 			"instance", instance.ID, "err", err)
 		m.deps.Resources.Deallocate(instance.InstanceType)
+		// Launch cleared the reason, so a reason here came from a fence or a
+		// refused launch during the attempt and is the more specific one.
+		m.Inspect(instance, func(v *VM) {
+			if v.Instance != nil && v.Instance.StateReason == nil {
+				v.Instance.StateReason = &ec2.StateReason{Code: aws.String("Server.InternalError"),
+					Message: aws.String(fmt.Sprintf("crash restart failed: %v", err))}
+			}
+		})
 		if m.deps.TransitionState != nil {
 			if err := m.deps.TransitionState(instance, StateError); err != nil {
 				slog.Error("Failed to transition instance back to error after restart failure",

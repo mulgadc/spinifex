@@ -114,6 +114,11 @@ type fakeEIPService struct {
 	associateOut *ec2.AssociateAddressOutput
 	associateErr error
 
+	// allocateFn and associateFn, when set, answer in place of the fixed
+	// outputs and errors above.
+	allocateFn  func(accountID string) (*ec2.AllocateAddressOutput, error)
+	associateFn func(in *ec2.AssociateAddressInput, accountID string) (*ec2.AssociateAddressOutput, error)
+
 	disassociateErr error
 	releaseErr      error
 
@@ -121,14 +126,20 @@ type fakeEIPService struct {
 	disassociated []string
 }
 
-func (f *fakeEIPService) AllocateAddress(context.Context, *ec2.AllocateAddressInput, string) (*ec2.AllocateAddressOutput, error) {
+func (f *fakeEIPService) AllocateAddress(_ context.Context, _ *ec2.AllocateAddressInput, accountID string) (*ec2.AllocateAddressOutput, error) {
+	if f.allocateFn != nil {
+		return f.allocateFn(accountID)
+	}
 	if f.allocateErr != nil {
 		return nil, f.allocateErr
 	}
 	return f.allocateOut, nil
 }
 
-func (f *fakeEIPService) AssociateAddress(context.Context, *ec2.AssociateAddressInput, string) (*ec2.AssociateAddressOutput, error) {
+func (f *fakeEIPService) AssociateAddress(_ context.Context, in *ec2.AssociateAddressInput, accountID string) (*ec2.AssociateAddressOutput, error) {
+	if f.associateFn != nil {
+		return f.associateFn(in, accountID)
+	}
 	if f.associateErr != nil {
 		return nil, f.associateErr
 	}

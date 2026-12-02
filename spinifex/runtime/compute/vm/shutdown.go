@@ -920,17 +920,14 @@ func stampShuttingDownAt(v *VM, target InstanceState) {
 	}
 }
 
-// writeRunningState persists the running-VM map. View holds the lock across
-// marshal+put to prevent field changes mid-encode.
+// writeRunningState persists the running-VM map. The store copies the map
+// under the lock and writes with it released, so a slow write never blocks
+// a caller that needs the lock, such as the fence.
 func (m *Manager) writeRunningState() error {
 	if m.deps.StateStore == nil {
 		return nil
 	}
-	var err error
-	m.View(func(vms map[string]*VM) {
-		err = m.deps.StateStore.SaveRunningState(m.deps.NodeID, vms)
-	})
-	return err
+	return m.deps.StateStore.SaveRunningState(m.deps.NodeID, m.View)
 }
 
 // Superseded reports whether the rejoin teardown has claimed this copy.

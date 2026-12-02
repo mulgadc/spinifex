@@ -80,7 +80,9 @@ func New() *StateStore {
 
 var _ vm.StateStore = (*StateStore)(nil)
 
-func (s *StateStore) SaveRunningState(nodeID string, snap map[string]*vm.VM) error {
+func (s *StateStore) SaveRunningState(nodeID string, view func(func(map[string]*vm.VM))) error {
+	var snap map[string]*vm.VM
+	view(func(vms map[string]*vm.VM) { snap = maps.Clone(vms) })
 	s.mu.Lock()
 	if s.SaveRunningErr != nil {
 		s.mu.Unlock()

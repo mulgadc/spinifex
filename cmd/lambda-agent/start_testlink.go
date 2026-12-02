@@ -121,7 +121,7 @@ func (t testlink) run(parent context.Context) (int, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	region, _, _ := strings.Cut(string(scope), "/")
-	cmd, err := t.startBootstrap(ctx, bootstrapEnv(ln.Addr().String(), spec.handler, cred, region, sdk, t.caBundlePath))
+	cmd, err := t.startBootstrap(ctx, bootstrapEnv(ln.Addr().String(), spec.handler, first.FunctionARN, cred, region, sdk, t.caBundlePath))
 	if err != nil {
 		return exitLink, fmt.Errorf("start bootstrap: %w", err)
 	}
@@ -146,7 +146,7 @@ func (t testlink) run(parent context.Context) (int, error) {
 }
 
 // bootstrapEnv supplies the runtime, execution-role and SDK settings.
-func bootstrapEnv(runtimeAPI, handler string, cred hostlink.Credential, region string, sdk *sdkConfig, caPath string) []string {
+func bootstrapEnv(runtimeAPI, handler, functionARN string, cred hostlink.Credential, region string, sdk *sdkConfig, caPath string) []string {
 	vars := map[string]string{
 		"AWS_LAMBDA_RUNTIME_API": runtimeAPI,
 		"_HANDLER":               handler,
@@ -163,6 +163,10 @@ func bootstrapEnv(runtimeAPI, handler string, cred hostlink.Credential, region s
 	}
 	for k, v := range cred.Environment {
 		vars[k] = v
+	}
+	// arn:aws:lambda:<region>:<account>:function:<name>[:<qualifier>]
+	if parts := strings.Split(functionARN, ":"); len(parts) >= 7 && parts[5] == "function" {
+		vars["AWS_LAMBDA_FUNCTION_NAME"] = parts[6]
 	}
 	keys := make([]string, 0, len(vars))
 	for k := range vars {

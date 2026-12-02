@@ -7,6 +7,8 @@ package qemunbdd_test
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/qemunbdd"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,8 +49,35 @@ func shortTempDir(t testing.TB) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "qnbd") //nolint:usetesting // t.TempDir embeds the test name and overflows the 108-byte socket path limit
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(func() {
+		killQEMUNBDUnder(t, dir)
+		_ = os.RemoveAll(dir)
+	})
 	return dir
+}
+
+// killQEMUNBDUnder kills every qemu-nbd whose arguments name a path under dir.
+// A qemu-nbd started with --fork outlives the test, and an unpublish deletes
+// its pid file before the process exits, so /proc is the only full record.
+func killQEMUNBDUnder(t testing.TB, dir string) {
+	t.Helper()
+	cmdlines, err := filepath.Glob("/proc/[0-9]*/cmdline")
+	require.NoError(t, err)
+	for _, path := range cmdlines {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue // the process exited after the glob
+		}
+		args := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
+		if filepath.Base(args[0]) != "qemu-nbd" || !slices.ContainsFunc(args[1:], func(arg string) bool {
+			return strings.HasPrefix(arg, dir+string(filepath.Separator))
+		}) {
+			continue
+		}
+		pid, err := strconv.Atoi(filepath.Base(filepath.Dir(path)))
+		require.NoError(t, err)
+		assert.NoError(t, hostprocess.ForceKillProcess(pid, 5*time.Second), "kill qemu-nbd %d left by the test", pid)
+	}
 }
 
 func newQEMUProvider(t *testing.T) ebsprovider.EBSProvider {
@@ -105,4 +135,30 @@ func TestQEMUNBDProviderNATSConformance(t *testing.T) {
 		t.Cleanup(stop)
 		return ebsprovider.NewNATSProvider(conn, 15*time.Second)
 	}, conformance.SuiteConfig{KillExport: killQEMUExport})
+}
+
+// A test that fails with a volume still published must not leave its forked
+// qemu-nbd running once the test's cleanup has run.
+func TestQEMUNBDTestCleanupStopsForkedExports(t *testing.T) { //nolint:tparallel // the assertion needs the subtest and its cleanup finished first
+	t.Parallel()
+	requireQEMUTools(t)
+	var pid int
+	t.Run("publishes and never unpublishes", func(t *testing.T) {
+		provider := newQEMUProvider(t)
+		ctx := t.Context()
+		const volumeID = "vol-left-published"
+		_, err := provider.CreateVolume(ctx, ebsprovider.CreateVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, CapacityRange: ebsprovider.CapacityRange{RequiredBytes: 1 << 20}})
+		require.NoError(t, err)
+		published, err := provider.PublishVolume(ctx, ebsprovider.PublishVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, NodeID: "node-1"})
+		require.NoError(t, err)
+		_, socketPath, _, _, err := nbd.ParseNBDURI(published.Export.NBD.NBDURI)
+		require.NoError(t, err)
+		data, err := os.ReadFile(strings.TrimSuffix(socketPath, ".sock") + ".pid")
+		require.NoError(t, err)
+		pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		require.NoError(t, err)
+		require.True(t, hostprocess.ProcessAlive(pid))
+	})
+	require.NotZero(t, pid)
+	assert.True(t, hostprocess.ProcessExited(pid), "qemu-nbd %d outlived the test that started it", pid)
 }

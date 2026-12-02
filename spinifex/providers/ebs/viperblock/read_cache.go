@@ -59,11 +59,17 @@ type detachedCache struct {
 // noteReadCacheDetach carries a detached volume's cap until the accounts
 // have seen what it left on disk.
 func (cfg *Config) noteReadCacheDetach(volume string, capMB int64) {
+	cfg.readCacheMu.Lock()
+	defer cfg.readCacheMu.Unlock()
+	cfg.noteReadCacheDetachLocked(volume, capMB)
+}
+
+// noteReadCacheDetachLocked is noteReadCacheDetach for a caller that holds
+// readCacheMu across the removal from MountedVolumes.
+func (cfg *Config) noteReadCacheDetachLocked(volume string, capMB int64) {
 	if capMB <= 0 {
 		return
 	}
-	cfg.readCacheMu.Lock()
-	defer cfg.readCacheMu.Unlock()
 	if cfg.readCacheDetached == nil {
 		cfg.readCacheDetached = map[string]detachedCache{}
 	}

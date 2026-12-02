@@ -1988,6 +1988,9 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 		// caller seeing "not found" and mistaking a failed seal for a
 		// completed one.
 		if ebsResponse.Error == "" {
+			// The read cache lock spans the removal, so no mount is admitted
+			// between the volume leaving MountedVolumes and its cap moving.
+			cfg.readCacheMu.Lock()
 			cfg.mu.Lock()
 			for i, volume := range cfg.MountedVolumes {
 				if volume.Name == matched.Name {
@@ -1996,7 +1999,8 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 				}
 			}
 			cfg.mu.Unlock()
-			cfg.noteReadCacheDetach(matched.Name, matched.ReadCacheMB)
+			cfg.noteReadCacheDetachLocked(matched.Name, matched.ReadCacheMB)
+			cfg.readCacheMu.Unlock()
 
 			// The export is gone, so the volume may be opened elsewhere. A
 			// failed seal keeps the entry, and so keeps the lease, because the
@@ -2210,6 +2214,7 @@ func releaseStaleMount(ctx context.Context, cfg *Config, volumeName string) erro
 		return nil
 	}
 
+	cfg.readCacheMu.Lock()
 	cfg.mu.Lock()
 	var matched MountedVolume
 	found := false
@@ -2222,8 +2227,9 @@ func releaseStaleMount(ctx context.Context, cfg *Config, volumeName string) erro
 	}
 	cfg.mu.Unlock()
 	if found {
-		cfg.noteReadCacheDetach(matched.Name, matched.ReadCacheMB)
+		cfg.noteReadCacheDetachLocked(matched.Name, matched.ReadCacheMB)
 	}
+	cfg.readCacheMu.Unlock()
 	if !found {
 		return nil
 	}

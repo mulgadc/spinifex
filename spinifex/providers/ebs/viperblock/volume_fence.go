@@ -275,6 +275,7 @@ func (cfg *Config) tearDownExport(ctx context.Context, matched MountedVolume, wh
 // because a fence whose kill did not take effect has to run it later rather than
 // not at all, and because every line of it assumes the process has exited.
 func (cfg *Config) finishTeardown(ctx context.Context, matched MountedVolume, why string) {
+	cfg.readCacheMu.Lock()
 	cfg.mu.Lock()
 	for i, volume := range cfg.MountedVolumes {
 		if volume.Name == matched.Name {
@@ -283,7 +284,8 @@ func (cfg *Config) finishTeardown(ctx context.Context, matched MountedVolume, wh
 		}
 	}
 	cfg.mu.Unlock()
-	cfg.noteReadCacheDetach(matched.Name, matched.ReadCacheMB)
+	cfg.noteReadCacheDetachLocked(matched.Name, matched.ReadCacheMB)
+	cfg.readCacheMu.Unlock()
 
 	if matched.Socket != "" {
 		if err := os.Remove(matched.Socket); err != nil && !os.IsNotExist(err) {

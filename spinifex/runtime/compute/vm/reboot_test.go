@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
-	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

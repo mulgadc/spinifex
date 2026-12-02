@@ -185,7 +185,7 @@ func (m *Manager) Claim(instanceID, profileName string) (*GPUDevice, *MIGInstanc
 	for _, member := range members {
 		orig, err := bindVFIO(m.sysfsRoot, member.PCIAddress)
 		if err != nil {
-			rollbackFailed := false
+			rollbackFailed := errors.Is(err, errBindUnrestored)
 			for _, addr := range moved {
 				if rbErr := unbindVFIO(m.sysfsRoot, addr, drivers[addr]); rbErr != nil {
 					rollbackFailed = true

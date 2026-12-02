@@ -332,7 +332,21 @@ func (reg *Registry) patchUpload(w http.ResponseWriter, r *http.Request, name, u
 		return
 	}
 
-	prior := reg.readUploadBytesAt(ctx, st.BytesKey)
+	// A failed or short read keeps the record and the prior object, so the
+	// acknowledged bytes survive for a retry. A short read after a concurrent
+	// PATCH moved the record is the lost race, so it answers 409.
+	prior, err := reg.readUploadBytesAt(ctx, st.BytesKey)
+	if err == nil && int64(len(prior)) != st.CommittedBytes {
+		if _, cur, getErr := reg.Meta.GetUpload(ctx, reg.AccountID, uploadID); getErr == nil && cur != rev {
+			WriteError(w, http.StatusConflict, "BLOB_UPLOAD_INVALID", "concurrent upload modification")
+			return
+		}
+		err = fmt.Errorf("read %d staged bytes, want %d", len(prior), st.CommittedBytes)
+	}
+	if err != nil {
+		reg.internal(ctx, w, "read committed chunk", err)
+		return
+	}
 	assembled := append(prior, chunk...)
 	newKey := ecr.UploadChunkKey(uploadID, uuid.NewV4().String())
 	if err := reg.putUploadBytesAt(ctx, newKey, assembled); err != nil {
@@ -412,13 +426,20 @@ func (reg *Registry) finishUpload(w http.ResponseWriter, r *http.Request, name, 
 		return
 	}
 
-	var assembled []byte
+	// A failed or short read keeps the staged upload so the client can retry the
+	// PUT; a concurrent PATCH can delete the object this record names.
+	assembled, err := reg.readUploadBytesAt(ctx, st.BytesKey)
+	if err == nil && int64(len(assembled)) != st.CommittedBytes {
+		err = fmt.Errorf("read %d staged bytes, want %d", len(assembled), st.CommittedBytes)
+	}
+	if err != nil {
+		reg.internal(ctx, w, "read committed chunk", err)
+		return
+	}
 	if len(finalChunk) > 0 {
-		assembled = append(reg.readUploadBytesAt(ctx, st.BytesKey), finalChunk...)
+		assembled = append(assembled, finalChunk...)
 		h.Write(finalChunk)
 		st.CommittedBytes += int64(len(finalChunk))
-	} else {
-		assembled = reg.readUploadBytesAt(ctx, st.BytesKey)
 	}
 
 	computed := "sha256:" + hex.EncodeToString(h.Sum(nil))
@@ -902,24 +923,24 @@ func (reg *Registry) mountedFromValidSource(ctx context.Context, source, digest 
 }
 
 // readUploadBytesAt returns the bytes at key, or nil for an empty key or a miss
-// (a fresh upload has no committed bytes yet).
-func (reg *Registry) readUploadBytesAt(ctx context.Context, key string) []byte {
+// (a fresh upload has no committed bytes yet). Any other failure is an error, so
+// acknowledged bytes are never taken as empty.
+func (reg *Registry) readUploadBytesAt(ctx context.Context, key string) ([]byte, error) {
 	if key == "" {
-		return nil
+		return nil, nil
 	}
 	out, err := reg.Store.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(reg.bucket()),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return nil
+		if objectstore.IsNoSuchKeyError(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	defer func() { _ = out.Body.Close() }()
-	data, err := io.ReadAll(out.Body)
-	if err != nil {
-		return nil
-	}
-	return data
+	return io.ReadAll(out.Body)
 }
 
 func (reg *Registry) putUploadBytesAt(ctx context.Context, key string, data []byte) error {

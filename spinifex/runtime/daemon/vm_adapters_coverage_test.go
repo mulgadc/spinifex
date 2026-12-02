@@ -71,13 +71,13 @@ func TestStateStoreAdapter_DelegatesToJetStream(t *testing.T) {
 	require.NoError(t, jsm.InitTerminatedInstanceBucket())
 
 	var persistedNode string
-	adapter := newStateStoreAdapter(jsm, func(nodeID string, _ map[string]*vm.VM) error {
+	adapter := newStateStoreAdapter(jsm, func(nodeID string, _ func(func(map[string]*vm.VM))) error {
 		persistedNode = nodeID
 		return nil
 	})
 
 	t.Run("running set goes through persist", func(t *testing.T) {
-		require.NoError(t, adapter.SaveRunningState("node-persist", map[string]*vm.VM{}))
+		require.NoError(t, adapter.SaveRunningState("node-persist", func(fn func(map[string]*vm.VM)) { fn(map[string]*vm.VM{}) }))
 		assert.Equal(t, "node-persist", persistedNode)
 
 		vms, found, err := adapter.LoadRunningState(uniqueAdapterID("node-none"))

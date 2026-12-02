@@ -243,6 +243,35 @@ func TestTestlinkProvidesFunctionEnvironment(t *testing.T) {
 	assert.Equal(t, testCredential.SecretAccessKey, envValue(b.env, "AWS_SECRET_ACCESS_KEY"))
 }
 
+func TestTestlinkProvidesFunctionName(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	h := newHost(t)
+	h.accept(ctx)
+	var b bootstrapStarts
+	done := runTestlinkAsync(ctx, b.testlink(t, h.entries()))
+	conn := h.guest(t)
+	defer conn.Close()
+	hs := hostlink.NewTestStream(conn)
+	req := hostlink.Request{Credential: &testCredential, GrantID: "g-1", AttemptID: "a-1", RequestID: "r-1",
+		FunctionARN: "arn:aws:lambda:ap-southeast-2:123456789012:function:my-fn:live",
+		DeadlineMs:  time.Now().Add(5 * time.Second).UnixMilli(), Payload: []byte(`{}`)}
+	require.NoError(t, hs.HostSend(req))
+	_, err := hs.HostResult(ctx)
+	require.NoError(t, err)
+	require.NoError(t, wait(t, done, "agent to stop").err)
+	assert.Equal(t, "my-fn", envValue(b.env, "AWS_LAMBDA_FUNCTION_NAME"))
+}
+
+// The function name comes from the invoked ARN even if the environment names it.
+func TestBootstrapEnvFunctionNameOverridesEnvironment(t *testing.T) {
+	cred := testCredential
+	cred.Environment = map[string]string{"AWS_LAMBDA_FUNCTION_NAME": "forged"}
+	env := bootstrapEnv("127.0.0.1:9001", testHandler, "arn:aws:lambda:ap-southeast-2:123456789012:function:my-fn", cred, "ap-southeast-2", nil, "")
+	assert.Contains(t, env, "AWS_LAMBDA_FUNCTION_NAME=my-fn")
+	assert.NotContains(t, env, "AWS_LAMBDA_FUNCTION_NAME=forged")
+}
+
 func TestTestlinkRejectsReservedFunctionEnvironment(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

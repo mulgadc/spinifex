@@ -11,7 +11,7 @@ Terraform's `aws_ami_launch_permission` therefore cannot be created.
 
 ### RegisterImage Refuses Some Parameters
 
-`ImageLocation`, `KernelId`, `RamdiskId`, `TpmSupport`, `ImdsSupport`, `SriovNetSupport` and any `VirtualizationType` other than `hvm` are refused with `InvalidParameterValue`.
+`ImageLocation`, `KernelId`, `RamdiskId`, `TpmSupport`, `UefiData`, `ImdsSupport`, `SriovNetSupport` and any `VirtualizationType` other than `hvm` are refused with `InvalidParameterValue`.
 
 `EnaSupport` is stored and returned, but does not limit which instance types can launch the image.
 

@@ -12,8 +12,10 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -1297,4 +1299,109 @@ func TestKeyLookups_RejectNamesOutsideTheAccountPrefix(t *testing.T) {
 			assert.Empty(t, store.reads)
 		})
 	}
+}
+
+// ============================================================
+// Read failures are not absence
+// ============================================================
+
+// getFailingStore fails reads of the keys failGet selects, as a store answering 500.
+type getFailingStore struct {
+	*objectstore.MemoryObjectStore
+
+	failGet  func(key string) bool
+	failBody bool // fail the body read instead of the GetObject call
+}
+
+var _ objectstore.ObjectStore = (*getFailingStore)(nil)
+
+func newGetFailingStore() *getFailingStore {
+	return &getFailingStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+}
+
+func (f *getFailingStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	if f.failGet != nil && f.failGet(aws.StringValue(input.Key)) {
+		if f.failBody {
+			return &s3.GetObjectOutput{Body: io.NopCloser(iotest.ErrReader(errors.New("injected")))}, nil
+		}
+		return nil, awserr.NewRequestFailure(awserr.New("InternalError", "injected", nil), 500, "req")
+	}
+	return f.MemoryObjectStore.GetObject(ctx, input)
+}
+
+func TestCreateAndImportKeyPair_FailedDuplicateReadIsServerInternal(t *testing.T) {
+	create := func(svc *KeyServiceImpl, name string) error {
+		_, err := svc.CreateKeyPair(context.Background(), &ec2.CreateKeyPairInput{KeyName: aws.String(name)}, testAccountID)
+		return err
+	}
+	imp := func(svc *KeyServiceImpl, name string) error {
+		_, err := svc.ImportKeyPair(context.Background(), &ec2.ImportKeyPairInput{
+			KeyName: aws.String(name), PublicKeyMaterial: []byte(testED25519PubKey),
+		}, testAccountID)
+		return err
+	}
+	for op, call := range map[string]func(*KeyServiceImpl, string) error{"create": create, "import": imp} {
+		t.Run(op, func(t *testing.T) {
+			store := newGetFailingStore()
+			svc := NewKeyServiceImplWithStore(store, testBucket)
+			stored := "keys/" + testAccountID + "/kept"
+			putStoredObject(t, store, stored, testED25519PubKey)
+			store.failGet = func(key string) bool { return key == stored }
+
+			err := call(svc, "kept")
+			require.Error(t, err)
+			assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
+			store.failGet = nil
+			assert.Equal(t, testED25519PubKey, string(readStoredObject(t, store, stored)))
+
+			require.NoError(t, call(svc, "absent"))
+		})
+	}
+}
+
+func TestDescribeKeyPairs_UnreadableRecordIsNotNotFound(t *testing.T) {
+	store := newGetFailingStore()
+	svc := NewKeyServiceImplWithStore(store, testBucket)
+	out, err := svc.ImportKeyPair(context.Background(), &ec2.ImportKeyPairInput{
+		KeyName: aws.String("named"), PublicKeyMaterial: []byte(testED25519PubKey),
+	}, testAccountID)
+	require.NoError(t, err)
+	meta := metadataPath(testAccountID, *out.KeyPairId)
+	_, err = svc.ImportKeyPair(context.Background(), &ec2.ImportKeyPairInput{
+		KeyName: aws.String("other"), PublicKeyMaterial: []byte(testED25519PubKey),
+	}, testAccountID)
+	require.NoError(t, err)
+
+	for _, inject := range []struct {
+		name  string
+		apply func()
+	}{
+		{"failed read", func() { store.failGet = func(key string) bool { return key == meta } }},
+		{"failed body read", func() { store.failBody = true }},
+		{"undecodable", func() { store.failGet = nil; putStoredObject(t, store, meta, "{not json") }},
+	} {
+		t.Run(inject.name, func(t *testing.T) {
+			inject.apply()
+			for _, in := range []*ec2.DescribeKeyPairsInput{
+				{KeyNames: []*string{aws.String("named")}},
+				{KeyPairIds: []*string{out.KeyPairId}},
+			} {
+				_, err := svc.DescribeKeyPairs(context.Background(), in, testAccountID)
+				require.Error(t, err)
+				assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
+			}
+			_, err := svc.DescribeKeyPairs(context.Background(), &ec2.DescribeKeyPairsInput{KeyNames: []*string{aws.String("other")}}, testAccountID)
+			require.NoError(t, err, "a readable key pair is still found")
+			_, err = svc.DescribeKeyPairs(context.Background(), &ec2.DescribeKeyPairsInput{KeyPairIds: []*string{aws.String("key-0123456789abcdef0")}}, testAccountID)
+			assertAWSError(t, err, awserrors.ErrorInvalidKeyPairNotFound, "The keyPairId 'key-0123456789abcdef0' does not exist")
+		})
+	}
+
+	store.failGet = nil
+	_, err = store.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket: aws.String(testBucket), Key: aws.String(meta),
+	})
+	require.NoError(t, err)
+	_, err = svc.DescribeKeyPairs(context.Background(), &ec2.DescribeKeyPairsInput{KeyNames: []*string{aws.String("named")}}, testAccountID)
+	assertAWSError(t, err, awserrors.ErrorInvalidKeyPairNotFound, "The key pair 'named' does not exist")
 }

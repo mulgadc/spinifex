@@ -184,6 +184,13 @@ func TestValidateRegisterImageInput(t *testing.T) {
 			wantIn:  "Value (v2.0) for parameter TpmSupport is invalid. TpmSupport is not supported",
 		},
 		{
+			name:    "UefiDataRejected",
+			mutate:  func(i *ec2.RegisterImageInput) { i.UefiData = aws.String("QU1aTlVFRkk=") },
+			wantErr: true,
+			errMsg:  awserrors.ErrorInvalidParameterValue,
+			wantIn:  "The parameter UefiData is not supported.",
+		},
+		{
 			name:    "ImdsSupportRejected",
 			mutate:  func(i *ec2.RegisterImageInput) { i.ImdsSupport = aws.String("v2.0") },
 			wantErr: true,

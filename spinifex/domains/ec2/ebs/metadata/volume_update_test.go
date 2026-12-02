@@ -239,30 +239,11 @@ func TestCreateVolume_RefusesAnExistingDocument(t *testing.T) {
 	assert.Equal(t, "i-x", readCAS(t, direct).AttachedInstance, "the existing document is kept")
 }
 
-func TestVolumeDocumentAbsent(t *testing.T) {
-	ambiguous := errors.New("ambiguous")
-	refused := errors.Join(objectstore.ErrPreconditionFailed)
+func TestCheckVolumeCreate(t *testing.T) {
+	store := NewStore(objectstore.NewMemoryObjectStore(), "control-plane")
+	require.NoError(t, store.CheckVolumeCreate(casAccount, "vol-cas"))
+	assert.Error(t, store.CheckVolumeCreate(casAccount, "../vol-cas"), "an unsafe key")
 
-	t.Run("a refusal proves a document exists", func(t *testing.T) {
-		store := NewStore(objectstore.NewMemoryObjectStore(), "control-plane")
-		assert.False(t, store.VolumeDocumentAbsent(context.Background(), casAccount, "vol-cas", refused))
-	})
-	t.Run("an ambiguous create with no document", func(t *testing.T) {
-		store := NewStore(objectstore.NewMemoryObjectStore(), "control-plane")
-		assert.True(t, store.VolumeDocumentAbsent(context.Background(), casAccount, "vol-cas", ambiguous))
-	})
-	t.Run("an ambiguous create whose document landed", func(t *testing.T) {
-		_, _, direct := newCASStore(t, attachedVolume("available", "", "", time.Time{}))
-		assert.False(t, direct.VolumeDocumentAbsent(context.Background(), casAccount, "vol-cas", ambiguous))
-	})
-	t.Run("an unreadable key proves nothing", func(t *testing.T) {
-		store := NewStore(unreadableStore{objectstore.NewMemoryObjectStore()}, "control-plane")
-		assert.False(t, store.VolumeDocumentAbsent(context.Background(), casAccount, "vol-cas", ambiguous))
-	})
-}
-
-type unreadableStore struct{ *objectstore.MemoryObjectStore }
-
-func (unreadableStore) GetObject(context.Context, *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
-	return nil, errors.New("store unavailable")
+	plain := NewStore(plainStore{objectstore.NewMemoryObjectStore()}, "control-plane")
+	assert.ErrorIs(t, plain.CheckVolumeCreate(casAccount, "vol-cas"), ErrConditionalWriteUnsupported)
 }

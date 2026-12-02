@@ -304,6 +304,10 @@ func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateV
 		slog.ErrorContext(ctx, "CreateVolume: encode provider parameters failed", "volumeId", volumeID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	if err := s.metadata.CheckVolumeCreate(accountID, volumeID); err != nil {
+		slog.ErrorContext(ctx, "CreateVolume: the volume document cannot be written", "volumeId", volumeID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 
 	// SourceVolumeName must travel with the snapshot ID: a clone resolves its
 	// base blocks against the source volume's prefix, and the provider rejects
@@ -340,13 +344,8 @@ func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateV
 		Encrypted: encrypted,
 	}); err != nil {
 		slog.ErrorContext(ctx, "CreateVolume: failed to persist provider metadata", "volumeId", volumeID, "err", err)
-		// A document may name the provider volume, so it is deleted only when
-		// the document is confirmed absent.
-		if s.metadata.VolumeDocumentAbsent(ctx, accountID, volumeID, err) {
-			_ = s.provider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, Handle: created.Handle})
-		} else {
-			slog.WarnContext(ctx, "CreateVolume: kept the provider volume, a document may name it", "volumeId", volumeID)
-		}
+		// A failed write may still land later, so the provider volume stays; the
+		// orphan listing shows it if no document ever names it.
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 

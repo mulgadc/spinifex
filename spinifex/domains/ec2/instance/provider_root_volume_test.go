@@ -236,7 +236,9 @@ func (s *failingPutObjectStore) PutObject(ctx context.Context, input *s3.PutObje
 // TestPrepareRootVolume_Provider_RollbackOnMetadataWriteFailure locks that a
 // failed document write deletes the volume the provider just allocated, so a
 // failed launch cannot strand an untracked volume.
-func TestPrepareRootVolume_Provider_RollbackOnMetadataWriteFailure(t *testing.T) {
+// A failed write may land later, so the provider volume stays even when the
+// document is absent.
+func TestPrepareRootVolume_Provider_FailedWriteKeepsTheVolume(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})
@@ -257,7 +259,35 @@ func TestPrepareRootVolume_Provider_RollbackOnMetadataWriteFailure(t *testing.T)
 	_, getErr := provider.GetVolume(context.Background(), ebsprovider.GetVolumeRequest{
 		Versioned: ebsprovider.NewVersioned(), VolumeID: "vol-root",
 	})
-	require.ErrorIs(t, getErr, ebsprovider.ErrNotFound, "rollback must delete the just-created provider volume")
+	require.NoError(t, getErr, "the provider volume is kept")
+}
+
+type countingCreateProvider struct {
+	ebsprovider.EBSProvider
+
+	creates int
+}
+
+func (p *countingCreateProvider) CreateVolume(ctx context.Context, req ebsprovider.CreateVolumeRequest) (*ebsprovider.Volume, error) {
+	p.creates++
+	return p.EBSProvider.CreateVolume(ctx, req)
+}
+
+// plainStore hides the memory store's conditional write.
+type plainStore struct{ objectstore.ObjectStore }
+
+func TestPrepareRootVolume_Provider_NoConditionalWritesFailsBeforeAllocation(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	provider := &countingCreateProvider{EBSProvider: ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})}
+	seedProviderSnapshot(t, provider.EBSProvider, "vol-origin", "snap-source")
+	svc := providerRootVolumeService(t, provider, rootVolumeAMILoader(), plainStore{objectstore.NewMemoryObjectStore()})
+
+	err := svc.prepareRootVolume(context.Background(), &ec2.RunInstancesInput{ImageId: aws.String("ami-1")},
+		"vol-root", ebsmetadata.RootDeviceName, testRootVolumeBytes, 0, &vm.VM{AccountID: testRootAccount}, true)
+
+	require.Error(t, err)
+	assert.Zero(t, provider.creates)
 }
 
 // A document write that lands and then fails may name the provider volume, so

@@ -175,15 +175,14 @@ func (s *Store) UpdateVolume(ctx context.Context, accountID, volumeID string, mu
 	return Volume{}, fmt.Errorf("%w: %s", ErrVolumeContended, volumeID)
 }
 
-// VolumeDocumentAbsent reports a create whose document is confirmed absent,
-// so the provider volume it made may be rolled back. A refusal proves a
-// document of that ID exists, and an unreadable key proves nothing.
-func (s *Store) VolumeDocumentAbsent(ctx context.Context, accountID, volumeID string, createErr error) bool {
-	if errors.Is(createErr, objectstore.ErrPreconditionFailed) {
-		return false
+// CheckVolumeCreate fails a create that CreateVolume would refuse before it
+// writes, so a caller can check before it allocates a provider volume.
+func (s *Store) CheckVolumeCreate(accountID, volumeID string) error {
+	if _, err := s.conditional(); err != nil {
+		return err
 	}
-	_, err := s.GetVolume(ctx, accountID, volumeID)
-	return objectstore.IsNoSuchKeyError(err)
+	_, err := VolumeKey(accountID, volumeID)
+	return err
 }
 
 // putVolumeIf maps a store error: a refusal and an absent key are definite,

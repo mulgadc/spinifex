@@ -108,3 +108,7 @@ var ErrStoppedInstanceClaimed = errors.New("stopped instance already claimed")
 // record changed underneath the attempt. Losing is ordinary, so the caller
 // moves on rather than retrying.
 var ErrRecoveryClaimLost = errors.New("instance recovery claim lost")
+
+// ErrVolumeInUse is returned by AttachVolume when another attach holds the
+// volume's attachment and the guest does not hold the disk.
+var ErrVolumeInUse = errors.New("volume is in use")

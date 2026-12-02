@@ -558,7 +558,7 @@ func TestDetachVolume_SealFailureGatesAvailable(t *testing.T) {
 
 	sealErr := errors.New("seal volume: predastore unreachable")
 	mounter := &fakeVolumeMounter{unmountOneErr: sealErr}
-	stateUpdater := &fakeVolumeStateUpdater{}
+	stateUpdater := (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1")
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: stateUpdater})
 	m.Insert(&VM{
 		ID:        "i-1",
@@ -824,9 +824,9 @@ func TestAttachVolume_BlockdevAddFailure_TriggersUnmountOne(t *testing.T) {
 	assert.Equal(t, []string{"vol-1"}, mounter.unmountedOne)
 }
 
-// TestAttachVolume_PersistsStateBeforeDeviceAdd verifies the routing record is
-// durable before QEMU exposes the volume to the guest.
-func TestAttachVolume_PersistsStateBeforeDeviceAdd(t *testing.T) {
+// The claim is durable before the node publishes the volume, so an attach
+// that loses it has nothing to roll back.
+func TestAttachVolume_ClaimsBeforeItPublishes(t *testing.T) {
 	recorder := &qmpRecorder{}
 	qmpClient, cancel := newMockQMPClient(t, func(cmd qmp.QMPCommand) map[string]any {
 		recorder.record(cmd)
@@ -841,27 +841,29 @@ func TestAttachVolume_PersistsStateBeforeDeviceAdd(t *testing.T) {
 	defer cancel()
 
 	var commandsAtUpdate []string
+	publishesAtUpdate := -1
+	mounter := &fakeVolumeMounter{mountOneURI: "nbd:unix:/tmp/test.sock"}
 	stateUpdater := &fakeVolumeStateUpdater{}
 	stateUpdater.onUpdate = func(update volumeStateUpdate) {
 		if update.State == "in-use" {
 			commandsAtUpdate = recorder.executes()
+			publishesAtUpdate = len(mounter.mountedOne)
 		}
 	}
-	mounter := &fakeVolumeMounter{mountOneURI: "nbd:unix:/tmp/test.sock"}
 	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: stateUpdater})
 	m.Insert(&VM{ID: "i-1", Status: StateRunning, Instance: &ec2.Instance{}, QMPClient: qmpClient})
 
 	_, err := m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"object-add", "blockdev-add"}, commandsAtUpdate,
-		"in-use state must be durable before device_add makes the volume writable")
+	assert.Empty(t, commandsAtUpdate, "in-use is written before any QMP step")
+	assert.Zero(t, publishesAtUpdate, "in-use is written before the publish")
+	assert.Equal(t, []string{"vol-1"}, mounter.mountedOne)
 	assert.Contains(t, recorder.executes(), "device_add")
 }
 
-// TestAttachVolume_StateUpdateFailurePreventsDeviceAdd verifies attachment
-// state is no longer best-effort: a failed write rolls back the backend before
-// the guest can access it.
-func TestAttachVolume_StateUpdateFailurePreventsDeviceAdd(t *testing.T) {
+// A claim whose write failed may have landed, so the attach releases the
+// attachment it chose and publishes nothing.
+func TestAttachVolume_FailedClaimReleasesAndPublishesNothing(t *testing.T) {
 	recorder := &qmpRecorder{}
 	qmpClient, cancel := newMockQMPClient(t, func(cmd qmp.QMPCommand) map[string]any {
 		recorder.record(cmd)
@@ -878,9 +880,9 @@ func TestAttachVolume_StateUpdateFailurePreventsDeviceAdd(t *testing.T) {
 	_, err := m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, stateErr)
-	assert.Equal(t, []string{"object-add", "blockdev-add", "blockdev-del", "object-del"}, recorder.executes())
-	assert.NotContains(t, recorder.executes(), "device_add")
-	assert.Equal(t, []string{"vol-1"}, mounter.unmountedOne)
+	assert.Empty(t, recorder.executes())
+	assert.Empty(t, mounter.mountedOne)
+	assert.Empty(t, mounter.unmountedOne)
 	calls := stateUpdater.snapshot()
 	require.Len(t, calls, 2, "a failed record may have landed, so the attach it chose is released")
 	assert.Equal(t, "in-use", calls[0].State)

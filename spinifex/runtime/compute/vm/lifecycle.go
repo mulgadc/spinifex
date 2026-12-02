@@ -205,6 +205,10 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 		return uefiErr
 	}
 
+	// A detach that unplugged a disk but failed its write left the mapping
+	// marked; a fresh guest must not get that disk back.
+	m.dropDetachingVolumes(ctx, instance)
+
 	_, mountSpan := otel.Tracer(vmTracerName).Start(ctx, "vm.launch.mount_volumes")
 	mountErr := m.deps.VolumeMounter.Mount(ctx, instance)
 	endSpanWithError(mountSpan, mountErr)
@@ -312,6 +316,9 @@ func (m *Manager) markAttachedVolumesInUse(instance *VM) error {
 	instance.EBSRequests.Mu.Unlock()
 
 	for _, ebsReq := range requests {
+		if ebsReq.Detaching {
+			continue
+		}
 		if m.deps.VolumeStateUpdater == nil {
 			return errors.New("volume state updater not wired")
 		}
@@ -321,6 +328,22 @@ func (m *Manager) markAttachedVolumesInUse(instance *VM) error {
 		}
 	}
 	return nil
+}
+
+// dropDetachingVolumes removes each mapping whose detach began, so a launch
+// publishes and plugs none of them.
+func (m *Manager) dropDetachingVolumes(ctx context.Context, instance *VM) {
+	var detaching []string
+	instance.EBSRequests.Mu.Lock()
+	for _, req := range instance.EBSRequests.Requests {
+		if req.Detaching {
+			detaching = append(detaching, req.Name)
+		}
+	}
+	instance.EBSRequests.Mu.Unlock()
+	for _, volumeID := range detaching {
+		m.removeVolumeMapping(ctx, instance, volumeID)
+	}
 }
 
 const (

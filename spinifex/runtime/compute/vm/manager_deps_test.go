@@ -269,7 +269,10 @@ func (f *fakeVolumeStateUpdater) MarkVolumeAttached(accountID, volumeID, device 
 	if f.held == nil {
 		f.held = map[string]VolumeAttachment{}
 	}
-	if current, ok := f.held[volumeID]; ok && current.InstanceID == attachment.InstanceID {
+	if current, ok := f.held[volumeID]; ok {
+		if current.InstanceID != attachment.InstanceID {
+			return VolumeAttachment{}, errVolumeHeldElsewhere
+		}
 		return current, nil
 	}
 	attachment.Device = device
@@ -317,5 +320,9 @@ func (f *fakeVolumeStateUpdater) snapshot() []volumeStateUpdate {
 	copy(out, f.calls)
 	return out
 }
+
+// errVolumeHeldElsewhere is the fake's refusal of a claim on a volume
+// another instance holds.
+var errVolumeHeldElsewhere = errors.New("VolumeInUse")
 
 var _ VolumeStateUpdater = (*fakeVolumeStateUpdater)(nil)

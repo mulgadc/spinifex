@@ -1960,6 +1960,10 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 		slog.ErrorContext(ctx, "Encode root volume provider parameters failed", "volumeId", spec.volumeID, "err", err)
 		return errors.New(awserrors.ErrorServerInternal)
 	}
+	if err := s.metadata.CheckVolumeCreate(spec.accountID, spec.volumeID); err != nil {
+		slog.ErrorContext(ctx, "The root volume document cannot be written", "volumeId", spec.volumeID, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
+	}
 
 	created, err := s.ebsProvider.CreateVolume(ctx, ebsprovider.CreateVolumeRequest{
 		Versioned:              ebsprovider.NewVersioned(),
@@ -1994,15 +1998,8 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 		ProviderHandle: created.Handle,
 	}); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist root volume metadata", "volumeId", spec.volumeID, "err", err)
-		// A document may name the provider volume, so it is deleted only when
-		// the document is confirmed absent.
-		if !s.metadata.VolumeDocumentAbsent(ctx, spec.accountID, spec.volumeID, err) {
-			slog.WarnContext(ctx, "Kept the root provider volume, a document may name it", "volumeId", spec.volumeID)
-		} else if delErr := s.ebsProvider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{
-			Versioned: ebsprovider.NewVersioned(), VolumeID: spec.volumeID, Handle: created.Handle,
-		}); delErr != nil {
-			slog.ErrorContext(ctx, "Failed to roll back untracked root volume", "volumeId", spec.volumeID, "err", delErr)
-		}
+		// A failed write may still land later, so the provider volume stays; the
+		// orphan listing shows it if no document ever names it.
 		return errors.New(awserrors.ErrorServerInternal)
 	}
 	return nil

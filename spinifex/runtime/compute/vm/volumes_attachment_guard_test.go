@@ -83,20 +83,9 @@ func TestDetachVolume_UnreadableAttachmentUnplugsNothing(t *testing.T) {
 	assert.False(t, req.Detaching)
 }
 
-func TestDetachVolume_MappingFreeRetryWithAnotherDeviceChangesNothing(t *testing.T) {
-	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1"), false)
-	before := r.attached.attachmentOf("vol-1")
-
-	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "/dev/sdg", false)
-
-	require.ErrorIs(t, err, ErrVolumeDeviceMismatch)
-	r.requireUntouched(t)
-	assert.Equal(t, before, r.attached.attachmentOf("vol-1"))
-}
-
-// The disk is unplugged and the write fails: the request fails and the
-// mapping goes. The retry has no disk to unplug and finishes the write.
-func TestDetachVolume_RetryFinishesAFailedMetadataWrite(t *testing.T) {
+// The disk is unplugged and the write fails: the mapping stays, marked, and
+// the retry runs the whole detach again before it clears the attachment.
+func TestDetachVolume_FailedWriteKeepsTheMappingForTheRetry(t *testing.T) {
 	stateErr := errors.New("predastore unavailable")
 	attached := (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1")
 	attached.setErr(stateErr)
@@ -104,17 +93,80 @@ func TestDetachVolume_RetryFinishesAFailedMetadataWrite(t *testing.T) {
 
 	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
 	require.ErrorIs(t, err, stateErr)
-	_, mapped := r.mapping(t)
-	assert.False(t, mapped, "the disk is gone, so the mapping goes")
+	req, mapped := r.mapping(t)
+	require.True(t, mapped, "the mapping stays for the retry")
+	assert.True(t, req.Detaching)
 	assert.Equal(t, "i-1", attached.attachmentOf("vol-1").InstanceID, "the failed write cleared nothing")
-	unplugSteps := len(r.qmp.executes())
 
 	attached.setErr(nil)
 	device, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
 	require.NoError(t, err)
 	assert.Equal(t, "/dev/sdf", device)
 	assert.Empty(t, attached.attachmentOf("vol-1").InstanceID, "the retry cleared the attachment")
-	assert.Len(t, r.qmp.executes(), unplugSteps, "the retry unplugs nothing")
+	assert.Equal(t, 2, countOf(r.qmp.executes(), "device_del"), "the retry unplugs again")
+	assert.Equal(t, []string{"vol-1", "vol-1"}, r.mounter.unmountedOne)
+	_, mapped = r.mapping(t)
+	assert.False(t, mapped)
+}
+
+// The earlier clear landed and lost its reply, and i-2 then claimed the
+// volume. The retry must not unplug or unpublish i-2's disk.
+func TestDetachVolume_RetryAfterALandedClearLeavesTheNewHolder(t *testing.T) {
+	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-2"), true)
+	markDetaching(t, r.m, "vol-1")
+
+	device, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+
+	require.NoError(t, err)
+	assert.Equal(t, "/dev/sdf", device)
+	r.requireUntouched(t)
+	_, mapped := r.mapping(t)
+	assert.False(t, mapped)
+	assert.Equal(t, "i-2", r.attached.attachmentOf("vol-1").InstanceID)
+}
+
+// A document that names no attachment owns no export here: the disk is
+// unplugged and nothing is unpublished or written.
+func TestDetachVolume_UnattachedDocumentUnplugsOnly(t *testing.T) {
+	r := newGuardRig(t, &fakeVolumeStateUpdater{}, true)
+
+	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+
+	require.NoError(t, err)
+	assert.Contains(t, r.qmp.executes(), "device_del")
+	assert.Empty(t, r.mounter.unmountedOne)
+	assert.Empty(t, r.attached.snapshot())
+	_, mapped := r.mapping(t)
+	assert.False(t, mapped)
+}
+
+func TestDetachVolume_NoMappingWritesNothing(t *testing.T) {
+	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1"), false)
+
+	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+
+	require.ErrorIs(t, err, ErrVolumeNotAttached)
+	r.requireUntouched(t)
+	assert.Equal(t, "i-1", r.attached.attachmentOf("vol-1").InstanceID)
+}
+
+// A mark that was not saved is cleared, so the state a restart reads and the
+// memory both still match the plugged disk.
+func TestDetachVolume_UnsavedMarkUnplugsNothing(t *testing.T) {
+	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1"), true)
+	saveErr := errors.New("disk full")
+	store := newFakeStateStore()
+	store.saveErr = saveErr
+	r.m.deps.StateStore = store
+
+	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
+
+	require.ErrorIs(t, err, saveErr)
+	r.requireUntouched(t)
+	req, mapped := r.mapping(t)
+	require.True(t, mapped)
+	assert.False(t, req.Detaching)
+	assert.True(t, holds(t, r.m, "i-1", "vol-1", "/dev/sdf"))
 }
 
 // A detach marks the mapping before its first unplug step, so a repeated
@@ -221,4 +273,108 @@ func TestAttachVolume_AmbiguousWriteRollbackKeepsALaterAttachment(t *testing.T) 
 	require.Len(t, calls, 2)
 	assert.Equal(t, "available", calls[1].State, "the rollback ran")
 	assert.Equal(t, later, attached.attachmentOf("vol-1"), "the later attachment stays")
+}
+
+// i-2 holds the volume: the attach to i-1 is refused before it publishes, so
+// it has nothing to roll back over i-2's export.
+func TestAttachVolume_AnotherHolderRefusesBeforeThePublish(t *testing.T) {
+	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-2"), false)
+
+	_, err := r.m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
+
+	require.ErrorIs(t, err, errVolumeHeldElsewhere)
+	assert.Empty(t, r.qmp.executes())
+	assert.Empty(t, r.mounter.mountedOne)
+	assert.Empty(t, r.mounter.unmountedOne)
+	assert.Equal(t, "i-2", r.attached.attachmentOf("vol-1").InstanceID)
+}
+
+// Another attach of i-1 holds the volume at the device. The guest holds the
+// disk only while the mapping is not marked for detach.
+func TestAttachVolume_RepeatedAttachOfTheSameInstance(t *testing.T) {
+	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1"), true)
+	held := r.attached.attachmentOf("vol-1")
+
+	device, err := r.m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
+	require.NoError(t, err)
+	assert.Equal(t, "/dev/sdf", device)
+
+	markDetaching(t, r.m, "vol-1")
+	_, err = r.m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
+	require.ErrorIs(t, err, ErrVolumeInUse)
+
+	assert.Empty(t, r.qmp.executes())
+	assert.Empty(t, r.mounter.mountedOne)
+	assert.Empty(t, r.mounter.unmountedOne)
+	assert.Equal(t, held, r.attached.attachmentOf("vol-1"))
+}
+
+// An unpublish that fails while unwinding leaves the export, so the claim
+// stays to keep the volume from a second writer.
+func TestAttachVolume_FailedUnwindKeepsTheClaim(t *testing.T) {
+	recorder := &qmpRecorder{}
+	qmpClient, cancel := newMockQMPClient(t, func(cmd qmp.QMPCommand) map[string]any {
+		recorder.record(cmd)
+		if cmd.Execute == "blockdev-add" {
+			return map[string]any{"error": map[string]any{"class": "GenericError", "desc": "nbd connect failed"}}
+		}
+		return nil
+	})
+	t.Cleanup(cancel)
+	mounter := &fakeVolumeMounter{mountOneURI: "nbd:unix:/tmp/test.sock", unmountOneErr: errors.New("seal failed")}
+	attached := &fakeVolumeStateUpdater{}
+	m := NewManagerWithDeps(Deps{VolumeMounter: mounter, VolumeStateUpdater: attached})
+	m.Insert(&VM{ID: "i-1", Status: StateRunning, Instance: &ec2.Instance{}, QMPClient: qmpClient})
+
+	_, err := m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
+
+	require.Error(t, err)
+	assert.Equal(t, []string{"vol-1"}, mounter.unmountedOne)
+	assert.Equal(t, "i-1", attached.attachmentOf("vol-1").InstanceID)
+	for _, call := range attached.snapshot() {
+		assert.NotEqual(t, "available", call.State, "the claim is not released")
+	}
+}
+
+// A mapping marked for detach gets no disk at launch and no in-use write
+// at launch or reconnect.
+func TestLaunch_DropsAMappingMarkedDetaching(t *testing.T) {
+	m, mounter, _ := launchTestManager(t)
+	attached := &fakeVolumeStateUpdater{}
+	m.deps.VolumeStateUpdater = attached
+	instance := &VM{ID: "i-1", Status: StatePending, Instance: &ec2.Instance{}}
+	instance.EBSRequests.Requests = []EBSRequest{{Name: "vol-1", DeviceName: "/dev/sdf", Detaching: true}, {Name: "vol-2", DeviceName: "/dev/sdg"}}
+	m.Insert(instance)
+
+	require.NoError(t, m.markAttachedVolumesInUse(instance))
+	calls := attached.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "vol-2", calls[0].VolumeID)
+
+	var published []string
+	mounter.onMount = func(v *VM) {
+		for _, req := range v.EBSRequests.Requests {
+			published = append(published, req.Name)
+		}
+	}
+	mounter.mountErr = errors.New("stop after the mount")
+	require.Error(t, m.Run(t.Context(), instance))
+	assert.Equal(t, []string{"vol-2"}, published)
+}
+
+func markDetaching(t *testing.T, m *Manager, volumeID string) {
+	t.Helper()
+	instance, ok := m.Get("i-1")
+	require.True(t, ok)
+	require.NoError(t, m.markDetaching(instance, volumeID))
+}
+
+func countOf(items []string, want string) int {
+	n := 0
+	for _, item := range items {
+		if item == want {
+			n++
+		}
+	}
+	return n
 }

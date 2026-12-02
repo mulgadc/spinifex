@@ -86,8 +86,8 @@ func (m *Manager) releaseAttachment(ctx context.Context, accountID, volumeID str
 	}
 }
 
-// AttachVolume hot-plugs a volume via the pipeline mount → blockdev-add →
-// persist in-use → device_add. Partial state is rolled back on failure. If device is empty, the
+// AttachVolume hot-plugs a volume via the pipeline claim in-use → mount →
+// blockdev-add → device_add. Partial state is rolled back on failure. If device is empty, the
 // next free /dev/sd[f-p] slot is allocated. Instance must be in StateRunning.
 // Returns the AWS-API device name (/dev/sd[f-p]) echoed in the API response.
 func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string) (string, error) {
@@ -129,14 +129,40 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	if m.deps.VolumeMounter == nil {
 		return "", fmt.Errorf("VolumeMounter not wired")
 	}
+	if m.deps.VolumeStateUpdater == nil {
+		return "", errors.New("volume state updater not wired")
+	}
+
+	// Claim before publishing: a node answers a second publish with the export
+	// it already runs, so an attach that lost the claim and rolled back would
+	// unpublish the winner's disk. The API-form device is what filters match.
+	attachment := VolumeAttachment{InstanceID: instance.ID, AttachedAt: time.Now().UTC()}
+	claimed, err := m.deps.VolumeStateUpdater.MarkVolumeAttached(instance.AccountID, volumeID, device, attachment)
+	if err != nil {
+		m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
+		return "", fmt.Errorf("persist in-use state for volume %s: %w", volumeID, err)
+	}
+	if claimed.InstanceID != attachment.InstanceID || !claimed.AttachedAt.Equal(attachment.AttachedAt) {
+		if holdsVolume(instance, volumeID, device) {
+			return device, nil
+		}
+		return "", fmt.Errorf("%w: %s", ErrVolumeInUse, volumeID)
+	}
+	// fail unwinds after the claim. The claim is released only when the unwind
+	// succeeded; otherwise it stays, as the disk may still be plugged or exported.
+	fail := func(unwound bool, err error) (string, error) {
+		if unwound {
+			m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
+		}
+		return "", err
+	}
+
 	if err := m.deps.VolumeMounter.MountOne(ctx, instance.AccountID, &ebsRequest); err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: publish failed", "volumeId", volumeID, "err", err)
 		// A publish with no usable reply may have started an export, so it is
 		// unpublished defensively rather than orphaned.
-		if errors.Is(err, ErrMountAmbiguous) {
-			_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
-		}
-		return "", fmt.Errorf("mount volume %s: %w", volumeID, err)
+		unwound := !errors.Is(err, ErrMountAmbiguous) || m.rollbackUnmount(ctx, instance.AccountID, ebsRequest) == nil
+		return fail(unwound, fmt.Errorf("mount volume %s: %w", volumeID, err))
 	}
 
 	// Shared with buildDrives' cold-boot path so a relaunched volume's block
@@ -146,8 +172,7 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	kind, err := classifyVolumeExport(ebsRequest)
 	if err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: invalid volume export", "volumeId", volumeID, "err", err)
-		_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
-		return "", fmt.Errorf("volume export: %w", err)
+		return fail(m.rollbackUnmount(ctx, instance.AccountID, ebsRequest) == nil, fmt.Errorf("volume export: %w", err))
 	}
 	var blockdevArgs map[string]any
 	if kind == volumeExportBlock {
@@ -156,8 +181,7 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 		server, err := nbdServerOpts(ebsRequest.NBDURI)
 		if err != nil {
 			slog.ErrorContext(ctx, "AttachVolume: failed to parse NBDURI", "uri", ebsRequest.NBDURI, "err", err)
-			_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
-			return "", fmt.Errorf("parse NBDURI: %w", err)
+			return fail(m.rollbackUnmount(ctx, instance.AccountID, ebsRequest) == nil, fmt.Errorf("parse NBDURI: %w", err))
 		}
 		blockdevArgs = map[string]any{
 			"node-name":       nodeName,
@@ -184,8 +208,7 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	instance.EBSRequests.Mu.Unlock()
 	if hotplugPort == 0 {
 		slog.ErrorContext(ctx, "AttachVolume: EBS hot-plug port pool exhausted", "volumeId", volumeID)
-		_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
-		return "", ErrAttachmentLimitExceeded
+		return fail(m.rollbackUnmount(ctx, instance.AccountID, ebsRequest) == nil, ErrAttachmentLimitExceeded)
 	}
 	ebsRequest.HotplugPort = hotplugPort
 
@@ -197,8 +220,7 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 		},
 	}, instance.ID); err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: QMP object-add iothread failed", "volumeId", volumeID, "err", err)
-		_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
-		return "", fmt.Errorf("QMP object-add iothread: %w", err)
+		return fail(m.rollbackUnmount(ctx, instance.AccountID, ebsRequest) == nil, fmt.Errorf("QMP object-add iothread: %w", err))
 	}
 
 	if _, err := sendQMPCommand(ctx, instance.QMPClient, qmp.QMPCommand{
@@ -207,26 +229,7 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	}, instance.ID); err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: QMP blockdev-add failed", "volumeId", volumeID, "err", err)
 		m.delIothreadBestEffort(ctx, instance, iothreadID, volumeID)
-		_ = m.rollbackUnmount(ctx, instance.AccountID, ebsRequest)
-		return "", fmt.Errorf("QMP blockdev-add: %w", err)
-	}
-
-	// Persist routing state before device_add makes the volume guest-writable.
-	// The API-form device name must be stored because DescribeVolumes attachment
-	// filters do not match the guest virtio path. A failed or ambiguous write
-	// aborts the attach and leaves any resulting in-use record fail-closed.
-	if m.deps.VolumeStateUpdater == nil {
-		m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID)
-		return "", errors.New("volume state updater not wired")
-	}
-	// The attachment is chosen before the write, so a rollback names exactly
-	// it whether or not an ambiguous write landed.
-	attachment := VolumeAttachment{InstanceID: instance.ID, AttachedAt: time.Now().UTC()}
-	if _, err := m.deps.VolumeStateUpdater.MarkVolumeAttached(instance.AccountID, volumeID, device, attachment); err != nil {
-		if m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID) {
-			m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
-		}
-		return "", fmt.Errorf("persist in-use state for volume %s: %w", volumeID, err)
+		return fail(m.rollbackUnmount(ctx, instance.AccountID, ebsRequest) == nil, fmt.Errorf("QMP blockdev-add: %w", err))
 	}
 
 	// The virtio-blk-pci device must land on a free hot-plug PCIe root port
@@ -246,10 +249,7 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	}, instance.ID); err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: QMP device_add failed, rolling back blockdev",
 			"volumeId", volumeID, "err", err)
-		if m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID) {
-			m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
-		}
-		return "", fmt.Errorf("QMP device_add: %w", err)
+		return fail(m.rollbackHotAttach(ctx, instance, ebsRequest, nodeName, iothreadID), fmt.Errorf("QMP device_add: %w", err))
 	}
 
 	// Wait for the guest to register the device before reporting the attach
@@ -351,7 +351,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	instance.EBSRequests.Mu.Unlock()
 
 	if !found {
-		return m.finishRecordedDetach(ctx, instance, volumeID, device)
+		return "", fmt.Errorf("%w: %s", ErrVolumeNotAttached, volumeID)
 	}
 
 	if ebsReq.Boot || ebsReq.EFI {
@@ -364,16 +364,25 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	}
 
 	// The attachment is read before the unplug, so the write below clears the
-	// one this detach tears down and never a newer one.
+	// one this detach tears down and never a newer one. Only this instance's
+	// attachment owns the export, so only it is unpublished.
 	var held VolumeAttachment
-	if m.deps.VolumeStateUpdater != nil {
+	ours := m.deps.VolumeStateUpdater == nil
+	if !ours {
 		var err error
 		if held, err = m.deps.VolumeStateUpdater.VolumeAttachment(instance.AccountID, volumeID); err != nil {
 			return "", fmt.Errorf("read the attachment of volume %s: %w", volumeID, err)
 		}
-		if held.InstanceID != "" && held.InstanceID != instance.ID {
-			return "", fmt.Errorf("%w: %s is attached to %s", ErrVolumeNotAttached, volumeID, held.InstanceID)
-		}
+		ours = held.InstanceID == instance.ID
+	}
+	switch {
+	case ours:
+	case ebsReq.Detaching:
+		// An earlier detach unplugged the disk and its clear landed.
+		m.removeVolumeMapping(ctx, instance, volumeID)
+		return ebsReq.DeviceName, nil
+	case held.InstanceID != "":
+		return "", fmt.Errorf("%w: %s is attached to %s", ErrVolumeNotAttached, volumeID, held.InstanceID)
 	}
 
 	if fenced && !fencedGuestGone(ctx, instance) {
@@ -381,7 +390,9 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 			ErrInvalidTransition, id)
 	}
 
-	m.markDetaching(ctx, instance, volumeID)
+	if err := m.markDetaching(instance, volumeID); err != nil {
+		return "", err
+	}
 
 	// Bound the ctx-driven portion of the hot-unplug chain so a wedged-but-
 	// responsive QEMU cannot stack per-step QMP timeouts into an unbounded hang
@@ -467,7 +478,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	// failure the volume's local WAL is retained, so keep the volume attached
 	// and return the error; an AWS-CLI retry re-drives the seal and same-node
 	// reattach still works meanwhile.
-	if m.deps.VolumeMounter != nil {
+	if ours && m.deps.VolumeMounter != nil {
 		if err := m.deps.VolumeMounter.UnmountOne(ctx, instance.AccountID, ebsReq); err != nil {
 			slog.ErrorContext(ctx, "DetachVolume: unpublish seal failed, leaving volume attached",
 				"volumeId", volumeID, "err", err)
@@ -475,18 +486,24 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 		}
 	}
 
-	// The disk is gone, so the mapping goes whether or not the metadata write
-	// lands. A failed write fails the request, and the retry finishes it.
-	var recordErr error
-	if m.deps.VolumeStateUpdater != nil && held.InstanceID == instance.ID {
+	// A failed write keeps the mapping, marked detaching, so the retry runs
+	// the whole detach again; each unplug step and the unpublish are idempotent.
+	if m.deps.VolumeStateUpdater != nil && ours {
 		if err := m.deps.VolumeStateUpdater.MarkVolumeDetached(instance.AccountID, volumeID, held); err != nil {
 			slog.ErrorContext(ctx, "DetachVolume: unplugged, but failed to record the detach",
 				"volumeId", volumeID, "err", err)
-			recordErr = fmt.Errorf("record detach of volume %s: %w", volumeID, err)
+			return "", fmt.Errorf("record detach of volume %s: %w", volumeID, err)
 		}
 	}
 
-	// State cleanup.
+	m.removeVolumeMapping(ctx, instance, volumeID)
+	slog.InfoContext(ctx, "Volume detached successfully", "volumeId", volumeID, "instanceId", instance.ID)
+	return ebsReq.DeviceName, nil
+}
+
+// removeVolumeMapping drops volumeID's mapping and block device mapping from
+// instance and saves the running state.
+func (m *Manager) removeVolumeMapping(ctx context.Context, instance *VM, volumeID string) {
 	instance.EBSRequests.Mu.Lock()
 	for i, req := range instance.EBSRequests.Requests {
 		if req.Name == volumeID {
@@ -496,7 +513,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	}
 	instance.EBSRequests.Mu.Unlock()
 
-	m.UpdateState(id, func(v *VM) {
+	m.UpdateState(instance.ID, func(v *VM) {
 		if v.Instance == nil {
 			return
 		}
@@ -513,50 +530,27 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	if err := m.writeRunningState(); err != nil {
 		slog.ErrorContext(ctx, "DetachVolume: failed to write state", "err", err)
 	}
-	if recordErr != nil {
-		return "", recordErr
-	}
-
-	slog.InfoContext(ctx, "Volume detached successfully", "volumeId", volumeID, "instanceId", instance.ID)
-	return ebsReq.DeviceName, nil
-}
-
-// finishRecordedDetach completes a detach whose unplug and mapping removal
-// finished but whose metadata write did not. With no attachment of this
-// instance recorded, the volume is not attached here.
-func (m *Manager) finishRecordedDetach(ctx context.Context, instance *VM, volumeID, device string) (string, error) {
-	if m.deps.VolumeStateUpdater == nil {
-		return "", fmt.Errorf("%w: %s", ErrVolumeNotAttached, volumeID)
-	}
-	held, err := m.deps.VolumeStateUpdater.VolumeAttachment(instance.AccountID, volumeID)
-	if err != nil {
-		return "", fmt.Errorf("read the attachment of volume %s: %w", volumeID, err)
-	}
-	if held.InstanceID != instance.ID {
-		return "", fmt.Errorf("%w: %s", ErrVolumeNotAttached, volumeID)
-	}
-	if device != "" && held.Device != "" && device != held.Device {
-		return "", fmt.Errorf("%w: requested %s, recorded %s", ErrVolumeDeviceMismatch, device, held.Device)
-	}
-	if err := m.deps.VolumeStateUpdater.MarkVolumeDetached(instance.AccountID, volumeID, held); err != nil {
-		return "", fmt.Errorf("record detach of volume %s: %w", volumeID, err)
-	}
-	slog.InfoContext(ctx, "DetachVolume: finished the detach a failed metadata write left", "volumeId", volumeID, "instanceId", instance.ID)
-	return held.Device, nil
 }
 
 // markDetaching records, before the first unplug step, that the guest may no
-// longer hold volumeID. The running state is written so a restart keeps it.
-func (m *Manager) markDetaching(ctx context.Context, instance *VM, volumeID string) {
+// longer hold volumeID. A failed save clears the mark, so the saved state and
+// the memory both match the still-plugged disk.
+func (m *Manager) markDetaching(instance *VM, volumeID string) error {
+	setDetaching(instance, volumeID, true)
+	if err := m.writeRunningState(); err != nil {
+		setDetaching(instance, volumeID, false)
+		return fmt.Errorf("save the detaching mark of volume %s: %w", volumeID, err)
+	}
+	return nil
+}
+
+func setDetaching(instance *VM, volumeID string, detaching bool) {
 	instance.EBSRequests.Mu.Lock()
+	defer instance.EBSRequests.Mu.Unlock()
 	for i := range instance.EBSRequests.Requests {
 		if instance.EBSRequests.Requests[i].Name == volumeID {
-			instance.EBSRequests.Requests[i].Detaching = true
+			instance.EBSRequests.Requests[i].Detaching = detaching
 		}
-	}
-	instance.EBSRequests.Mu.Unlock()
-	if err := m.writeRunningState(); err != nil {
-		slog.ErrorContext(ctx, "DetachVolume: failed to write the detaching mark", "volumeId", volumeID, "err", err)
 	}
 }
 

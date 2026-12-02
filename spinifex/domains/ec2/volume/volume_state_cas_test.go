@@ -14,8 +14,8 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
-	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go/jetstream"
@@ -376,27 +376,54 @@ func TestDeleteVolume_DelayedFencesOfTwoDeletes(t *testing.T) {
 
 // A failed create deletes the provider volume only when no document can
 // name it.
-func TestCreateVolume_KeepsTheProviderVolumeUnlessTheDocumentIsAbsent(t *testing.T) {
-	for name, tc := range map[string]struct {
-		step     putStep
-		keepsVol bool
-	}{
-		"ambiguous, document present": {putStep{commit: true, err: errStoreDown}, true},
-		"ambiguous, document absent":  {putStep{commit: false, err: errStoreDown}, false},
-		"refused":                     {putStep{commit: false, err: objectstore.ErrPreconditionFailed}, true},
+// A failed write may land later, so every failed create keeps the provider
+// volume; the orphan listing shows one that no document names.
+func TestCreateVolume_KeepsTheProviderVolumeAfterAFailedWrite(t *testing.T) {
+	for name, step := range map[string]putStep{
+		"ambiguous, document present": {commit: true, err: errStoreDown},
+		"ambiguous, document absent":  {commit: false, err: errStoreDown},
+		"refused":                     {commit: false, err: objectstore.ErrPreconditionFailed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			svc, store := scriptedService(t)
-			store.arm(tc.step)
+			store.arm(step)
 			_, err := svc.CreateVolume(context.Background(), &ec2.CreateVolumeInput{
 				Size: aws.Int64(1), AvailabilityZone: aws.String("ap-southeast-2a"),
 			}, testVolAccountID)
 			require.Truef(t, isCode(err, awserrors.ErrorServerInternal), "got %v", err)
 			require.NotEmpty(t, store.lastKey)
 			volumeID := strings.TrimSuffix(path.Base(store.lastKey), ".json")
-			assert.Equal(t, tc.keepsVol, providerHolds(t, svc, volumeID))
+			assert.True(t, providerHolds(t, svc, volumeID))
 		})
 	}
+}
+
+type countingCreateProvider struct {
+	ebsprovider.EBSProvider
+
+	creates int
+}
+
+func (p *countingCreateProvider) CreateVolume(ctx context.Context, req ebsprovider.CreateVolumeRequest) (*ebsprovider.Volume, error) {
+	p.creates++
+	return p.EBSProvider.CreateVolume(ctx, req)
+}
+
+// plainStore hides the memory store's conditional write.
+type plainStore struct{ objectstore.ObjectStore }
+
+func TestCreateVolume_NoConditionalWritesFailsBeforeAllocation(t *testing.T) {
+	svc, _ := scriptedService(t)
+	counting := &countingCreateProvider{EBSProvider: svc.provider}
+	svc.SetEBSProvider(counting)
+	svc.metadata = ebsmetadata.NewStore(plainStore{objectstore.NewMemoryObjectStore()}, svc.bucketName)
+
+	_, err := svc.CreateVolume(context.Background(), &ec2.CreateVolumeInput{
+		Size: aws.Int64(1), AvailabilityZone: aws.String("ap-southeast-2a"),
+	}, testVolAccountID)
+
+	require.Truef(t, isCode(err, awserrors.ErrorServerInternal), "got %v", err)
+	assert.Zero(t, counting.creates)
 }
 
 // expandHookProvider runs hook inside the first ExpandVolume, after the

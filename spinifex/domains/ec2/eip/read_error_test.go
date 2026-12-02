@@ -39,6 +39,7 @@ func TestEIPReadErrorIsServerInternalNotNotFound(t *testing.T) {
 	}
 	for _, tc := range cases {
 		testutil.RequireAWSCode(t, tc.call("eipalloc-absent"), tc.notFound)
+		testutil.RequireAWSCode(t, tc.call("eipalloc-a b"), tc.notFound)
 	}
 
 	svc.eipKV = testutil.FailingGetKV{KeyValue: svc.eipKV}

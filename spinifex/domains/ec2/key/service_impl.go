@@ -426,8 +426,6 @@ func (s *KeyServiceImpl) storeKeyPairMetadata(ctx context.Context, accountID, ke
 	return nil
 }
 
-// errDuplicateKeyPair is AWS's error for a name already in use, on create and
-// import alike.
 // checkKeyPairNameFree answers Duplicate when the key exists and ServerInternal
 // when the store cannot say, so a failed read never lets a write replace a key.
 func (s *KeyServiceImpl) checkKeyPairNameFree(ctx context.Context, keyPath, keyName string) error {
@@ -449,6 +447,8 @@ func (s *KeyServiceImpl) checkKeyPairNameFree(ctx context.Context, keyPath, keyN
 	return errors.New(awserrors.ErrorServerInternal)
 }
 
+// errDuplicateKeyPair is AWS's error for a name already in use, on create and
+// import alike.
 func errDuplicateKeyPair() error {
 	return awserrors.Errorf(awserrors.ErrorInvalidKeyPairDuplicate, "The keypair already exists")
 }
@@ -807,8 +807,8 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 	}
 
 	var keyPairs []*ec2.KeyPairInfo
-	// A skipped record may be a named key pair, so it makes NotFound unproven.
-	skippedUnreadable := false
+	// IDs of skipped records: any may be a requested name, so NotFound is unproven.
+	skippedIDs := map[string]bool{}
 
 	// Check each .json metadata file
 	for _, obj := range objects {
@@ -823,12 +823,9 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 
 		// Early skip: if key-pair-id filter is set, derive the ID from the
 		// S3 object path (keys/<account>/<keyPairID>.json) before fetching.
-		if len(keyPairIDFilterValues) > 0 {
-			objKey := *obj.Key
-			kpID := strings.TrimSuffix(strings.TrimPrefix(objKey, prefix), ".json")
-			if !awsfilters.MatchesAny(keyPairIDFilterValues, kpID) {
-				continue
-			}
+		kpID := strings.TrimSuffix(strings.TrimPrefix(*obj.Key, prefix), ".json")
+		if len(keyPairIDFilterValues) > 0 && !awsfilters.MatchesAny(keyPairIDFilterValues, kpID) {
+			continue
 		}
 
 		// Get the metadata file
@@ -841,7 +838,7 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 				continue
 			}
 			slog.WarnContext(ctx, "DescribeKeyPairs: skipping metadata the store cannot read", "key", *obj.Key, "err", err)
-			skippedUnreadable = true
+			skippedIDs[kpID] = true
 			continue
 		}
 
@@ -851,7 +848,7 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 		}
 		if err != nil {
 			slog.WarnContext(ctx, "DescribeKeyPairs: skipping metadata whose body cannot be read", "key", *obj.Key, "err", err)
-			skippedUnreadable = true
+			skippedIDs[kpID] = true
 			continue
 		}
 
@@ -859,7 +856,7 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 		metadata, err := decodeKeyPairMetadata(body)
 		if err != nil {
 			slog.WarnContext(ctx, "DescribeKeyPairs: skipping undecodable metadata", "key", *obj.Key)
-			skippedUnreadable = true
+			skippedIDs[kpID] = true
 			continue
 		}
 
@@ -928,9 +925,9 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 				foundIDs[*kp.KeyPairId] = true
 			}
 		}
-		missing := slices.ContainsFunc(input.KeyNames, func(n *string) bool { return n != nil && !foundNames[*n] }) ||
-			slices.ContainsFunc(input.KeyPairIds, func(id *string) bool { return id != nil && !foundIDs[*id] })
-		if missing && skippedUnreadable {
+		unproven := len(skippedIDs) > 0 && slices.ContainsFunc(input.KeyNames, func(n *string) bool { return n != nil && !foundNames[*n] }) ||
+			slices.ContainsFunc(input.KeyPairIds, func(id *string) bool { return id != nil && !foundIDs[*id] && skippedIDs[*id] })
+		if unproven {
 			slog.ErrorContext(ctx, "DescribeKeyPairs: a requested key pair may be an unreadable record")
 			return nil, errors.New(awserrors.ErrorServerInternal)
 		}

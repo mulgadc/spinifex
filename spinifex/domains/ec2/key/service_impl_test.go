@@ -12,6 +12,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
@@ -1308,7 +1309,8 @@ func TestKeyLookups_RejectNamesOutsideTheAccountPrefix(t *testing.T) {
 type getFailingStore struct {
 	*objectstore.MemoryObjectStore
 
-	failGet func(key string) bool
+	failGet  func(key string) bool
+	failBody bool // fail the body read instead of the GetObject call
 }
 
 var _ objectstore.ObjectStore = (*getFailingStore)(nil)
@@ -1319,6 +1321,9 @@ func newGetFailingStore() *getFailingStore {
 
 func (f *getFailingStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
 	if f.failGet != nil && f.failGet(aws.StringValue(input.Key)) {
+		if f.failBody {
+			return &s3.GetObjectOutput{Body: io.NopCloser(iotest.ErrReader(errors.New("injected")))}, nil
+		}
 		return nil, awserr.NewRequestFailure(awserr.New("InternalError", "injected", nil), 500, "req")
 	}
 	return f.MemoryObjectStore.GetObject(ctx, input)
@@ -1339,7 +1344,6 @@ func TestCreateAndImportKeyPair_FailedDuplicateReadIsServerInternal(t *testing.T
 		t.Run(op, func(t *testing.T) {
 			store := newGetFailingStore()
 			svc := NewKeyServiceImplWithStore(store, testBucket)
-			svc.rsaKeyBits = 1024
 			stored := "keys/" + testAccountID + "/kept"
 			putStoredObject(t, store, stored, testED25519PubKey)
 			store.failGet = func(key string) bool { return key == stored }
@@ -1363,12 +1367,17 @@ func TestDescribeKeyPairs_UnreadableRecordIsNotNotFound(t *testing.T) {
 	}, testAccountID)
 	require.NoError(t, err)
 	meta := metadataPath(testAccountID, *out.KeyPairId)
+	_, err = svc.ImportKeyPair(context.Background(), &ec2.ImportKeyPairInput{
+		KeyName: aws.String("other"), PublicKeyMaterial: []byte(testED25519PubKey),
+	}, testAccountID)
+	require.NoError(t, err)
 
 	for _, inject := range []struct {
 		name  string
 		apply func()
 	}{
 		{"failed read", func() { store.failGet = func(key string) bool { return key == meta } }},
+		{"failed body read", func() { store.failBody = true }},
 		{"undecodable", func() { store.failGet = nil; putStoredObject(t, store, meta, "{not json") }},
 	} {
 		t.Run(inject.name, func(t *testing.T) {
@@ -1381,6 +1390,10 @@ func TestDescribeKeyPairs_UnreadableRecordIsNotNotFound(t *testing.T) {
 				require.Error(t, err)
 				assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
 			}
+			_, err := svc.DescribeKeyPairs(context.Background(), &ec2.DescribeKeyPairsInput{KeyNames: []*string{aws.String("other")}}, testAccountID)
+			require.NoError(t, err, "a readable key pair is still found")
+			_, err = svc.DescribeKeyPairs(context.Background(), &ec2.DescribeKeyPairsInput{KeyPairIds: []*string{aws.String("key-0123456789abcdef0")}}, testAccountID)
+			assertAWSError(t, err, awserrors.ErrorInvalidKeyPairNotFound, "The keyPairId 'key-0123456789abcdef0' does not exist")
 		})
 	}
 

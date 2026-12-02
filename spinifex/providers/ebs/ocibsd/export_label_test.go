@@ -86,3 +86,42 @@ func TestPublishThatCannotLabelLogsOutAndFails(t *testing.T) {
 	require.NoError(t, err, "a retry reuses the attachment")
 	assert.NotEmpty(t, pub.Export.Block.DevicePath)
 }
+
+// A failed label on a repeat publish keeps the session that was open before
+// it, because a guest may still use that device.
+func TestRepeatPublishThatCannotLabelKeepsTheOpenSession(t *testing.T) {
+	t.Parallel()
+	labels := &deviceLabels{labels: map[string]string{}}
+	c := newCluster(t, withLabeler(labels))
+	p := c.router()
+	ctx := context.Background()
+	createVolume(t, p, "vol-again", 1<<30)
+	first := selinux.ImageLabel(selinux.Pair{Lo: 2, Hi: 5})
+	pub, err := p.PublishVolume(ctx, ebsprovider.PublishVolumeRequest{Versioned: latest, VolumeID: "vol-again", NodeID: "node-1", Label: first})
+	require.NoError(t, err)
+	open := c.initiators["node-1"].Open()
+	require.Len(t, open, 1)
+
+	labels.fail = true
+	_, err = p.PublishVolume(ctx, ebsprovider.PublishVolumeRequest{Versioned: latest, VolumeID: "vol-again", NodeID: "node-1",
+		Label: selinux.ImageLabel(selinux.Pair{Lo: 3, Hi: 6})})
+	require.ErrorContains(t, err, "relabel refused")
+	assert.Equal(t, open, c.initiators["node-1"].Open(), "the open session stays")
+	assert.NotContains(t, c.initiators["node-1"].Events(), "logout "+open[0].IQN)
+	assert.Equal(t, first, labels.labels[pub.Export.Block.DevicePath], "the device keeps the label of its guest")
+}
+
+// A publish with no label, as an older daemon sends, publishes the device and
+// sets no label.
+func TestPublishWithNoLabelSetsNone(t *testing.T) {
+	t.Parallel()
+	labels := &deviceLabels{labels: map[string]string{}, fail: true}
+	c := newCluster(t, withLabeler(labels))
+	p := c.router()
+	createVolume(t, p, "vol-plain", 1<<30)
+
+	pub, err := p.PublishVolume(context.Background(), ebsprovider.PublishVolumeRequest{Versioned: latest, VolumeID: "vol-plain", NodeID: "node-1"})
+	require.NoError(t, err)
+	assert.NotEmpty(t, pub.Export.Block.DevicePath)
+	assert.Empty(t, labels.labels)
+}

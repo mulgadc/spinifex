@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/cloud/oci"
@@ -106,15 +107,23 @@ func (p *Provider) publishVolume(ctx context.Context, req ebsprovider.PublishVol
 	if err != nil {
 		return nil, err
 	}
+	// A login to an open session also succeeds, so the session is checked first:
+	// a failed label closes only a session that this publish opened.
+	opened := false
+	if req.Label != "" {
+		opened = p.sessionClosed(ctx, targetOf(ready))
+	}
 	device, err := p.cfg.Initiator.Login(ctx, targetOf(ready))
 	if err != nil {
 		return nil, fmt.Errorf("%w: log in to volume %s: %w", ebsprovider.ErrUnavailable, req.VolumeID, err)
 	}
-	// A device the guest cannot open is not published: the session goes, and
-	// the attachment stays for a retry to reuse, as after a failed login.
+	// A device the guest cannot open is not published, and the attachment
+	// stays for a retry to reuse, as after a failed login.
 	if err := selinux.LabelExport(p.labeler(), device, req.Label); err != nil {
-		if lerr := p.cfg.Initiator.Logout(ctx, targetOf(ready)); lerr != nil {
-			slog.ErrorContext(ctx, "ocibsd: log out after a failed label", "volume", req.VolumeID, "err", lerr)
+		if opened {
+			if lerr := p.cfg.Initiator.Logout(ctx, targetOf(ready)); lerr != nil {
+				slog.ErrorContext(ctx, "ocibsd: log out after a failed label", "volume", req.VolumeID, "err", lerr)
+			}
 		}
 		return nil, fmt.Errorf("label volume %s: %w", req.VolumeID, err)
 	}
@@ -244,4 +253,15 @@ func (p *Provider) awaitDetached(ctx context.Context, attachmentID string) error
 		}
 		return a.State == oci.AttachmentDetached, nil
 	})
+}
+
+// sessionClosed reports whether this node holds no session to t. A session
+// list it cannot read counts as open, so a rollback keeps the session.
+func (p *Provider) sessionClosed(ctx context.Context, t Target) bool {
+	sessions, err := p.cfg.Initiator.Sessions(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "ocibsd: cannot list iSCSI sessions; a failed label keeps the session", "iqn", t.IQN, "err", err)
+		return false
+	}
+	return !slices.Contains(sessions, t)
 }

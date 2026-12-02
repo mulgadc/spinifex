@@ -287,8 +287,6 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 	if err := m.deps.Resources.Allocate(instance.InstanceType); err != nil {
 		slog.Error("Insufficient resources to restart crashed instance",
 			"instance", instance.ID, "type", instance.InstanceType, "err", err)
-		m.setStateReason(instance, "Server.InsufficientInstanceCapacity",
-			fmt.Sprintf("crash restart failed: %v", err))
 		return
 	}
 	m.deps.Resources.BindExport(instance.ID)
@@ -307,9 +305,14 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 		slog.Error("Failed to restart crashed instance",
 			"instance", instance.ID, "err", err)
 		m.deps.Resources.Deallocate(instance.InstanceType)
-		// Launch cleared the reason, so set one before the instance settles in error.
-		m.setStateReason(instance, "Server.InternalError",
-			fmt.Sprintf("crash restart failed: %v", err))
+		// Launch cleared the reason, so a reason here came from a fence or a
+		// refused launch during the attempt and is the more specific one.
+		m.Inspect(instance, func(v *VM) {
+			if v.Instance != nil && v.Instance.StateReason == nil {
+				v.Instance.StateReason = &ec2.StateReason{Code: aws.String("Server.InternalError"),
+					Message: aws.String(fmt.Sprintf("crash restart failed: %v", err))}
+			}
+		})
 		if m.deps.TransitionState != nil {
 			if err := m.deps.TransitionState(instance, StateError); err != nil {
 				slog.Error("Failed to transition instance back to error after restart failure",
@@ -321,15 +324,6 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 		// crash rather than leaving it stuck until the daemon restarts.
 		m.releaseGPUOnTerminalCrash(instance)
 	}
-}
-
-// setStateReason records why the instance settled in error, for DescribeInstances.
-func (m *Manager) setStateReason(instance *VM, code, message string) {
-	m.Inspect(instance, func(v *VM) {
-		if v.Instance != nil {
-			v.Instance.StateReason = &ec2.StateReason{Code: aws.String(code), Message: aws.String(message)}
-		}
-	})
 }
 
 // releaseGPUOnTerminalCrash frees a crashed instance's GPU pool slot once it

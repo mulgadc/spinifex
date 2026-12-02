@@ -130,6 +130,9 @@ func TestDetachVolume_ForceFallsBackWhenTheInstanceIsGone(t *testing.T) {
 
 	assert.Equal(t, "detached", aws.StringValue(out.State))
 	assert.Contains(t, string(forced), "vol-orphan", "the force detach must name the volume")
+	var sent ec2.DetachVolumeInput
+	require.NoError(t, json.Unmarshal(forced, &sent))
+	assert.Equal(t, "i-gone", aws.StringValue(sent.InstanceId), "a volume attached elsewhere must not be cleared")
 }
 
 // TestDetachVolume_WithoutForceStillReportsTheMissingInstance guards the other

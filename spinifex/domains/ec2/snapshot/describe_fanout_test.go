@@ -107,3 +107,7 @@ func TestDescribeSnapshotsReportsAnExpiredDeadline(t *testing.T) {
 		"a describe that ran out of time must not answer with a short list")
 	assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 }
+
+func (s *slowMetadataStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
+}

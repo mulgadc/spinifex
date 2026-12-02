@@ -86,15 +86,15 @@ func TestAttachVolume_RollbackKeysStateOnTheInstanceAccount(t *testing.T) {
 }
 
 // TestDetachVolume_KeysStateOnTheInstanceAccount covers runtime/compute/vm/volumes.go:444.
-// Detach only logs an UpdateVolumeState failure, so a wrong account here leaves
-// the document reading in-use with no disk in the guest and no error anywhere.
+// A wrong account here keys a document that does not exist, so the detach
+// record would miss the volume it unplugged.
 func TestDetachVolume_KeysStateOnTheInstanceAccount(t *testing.T) {
 	qmpClient, cancel := newMockQMPClientWithEvents(t, func(cmd qmp.QMPCommand, srv *mockQMPServer) map[string]any {
 		return nil
 	})
 	defer cancel()
 
-	stateUpdater := &fakeVolumeStateUpdater{}
+	stateUpdater := (&fakeVolumeStateUpdater{}).holding("vol-1", "i-1")
 	mounter := &fakeVolumeMounter{}
 	m := NewManagerWithDeps(Deps{
 		VolumeMounter: mounter, VolumeStateUpdater: stateUpdater,
@@ -142,6 +142,6 @@ func TestAttachVolume_StateUpdateErrorSurfacesTheAccount(t *testing.T) {
 		"an unkeyable account must not reach the guest")
 
 	calls := stateUpdater.snapshot()
-	require.Len(t, calls, 1)
+	require.NotEmpty(t, calls)
 	assert.Empty(t, calls[0].AccountID, "the untenanted instance's account is what reached the store")
 }

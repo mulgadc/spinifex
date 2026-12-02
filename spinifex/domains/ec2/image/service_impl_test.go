@@ -72,7 +72,7 @@ func putVolumeDocument(t *testing.T, store *objectstore.MemoryObjectStore, volum
 	if volume.TenantID == "" {
 		volume.TenantID = testAccountID
 	}
-	require.NoError(t, ebsmetadata.NewStore(store, testBucket).PutVolume(context.Background(), volume))
+	require.NoError(t, ebsmetadata.NewStore(store, testBucket).CreateVolume(context.Background(), volume))
 }
 
 // createTestVolumeConfig creates a test volume config in the mock store.

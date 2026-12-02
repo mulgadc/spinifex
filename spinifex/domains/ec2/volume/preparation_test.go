@@ -61,15 +61,15 @@ func TestCreatingVolume_PublicMutationsAreRefused(t *testing.T) {
 	ctx := context.Background()
 
 	_, err := svc.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(id)}, testVolAccountID)
-	assert.EqualError(t, err, awserrors.ErrorVolumeInUse)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorVolumeInUse), "got %v", err)
 	requireVolumeState(t, svc, id, "creating")
 
 	_, err = svc.ModifyVolume(ctx, &ec2.ModifyVolumeInput{VolumeId: aws.String(id), Size: aws.Int64(8)}, testVolAccountID)
-	assert.EqualError(t, err, awserrors.ErrorIncorrectState)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIncorrectState), "got %v", err)
 	requireVolumeState(t, svc, id, "creating")
 
 	_, err = svc.ForceDetachVolume(ctx, &ec2.DetachVolumeInput{VolumeId: aws.String(id), Force: aws.Bool(true)}, testVolAccountID)
-	assert.EqualError(t, err, awserrors.ErrorIncorrectState)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIncorrectState), "got %v", err)
 	requireVolumeState(t, svc, id, "creating")
 }
 
@@ -102,7 +102,7 @@ func TestCompleteVolumePreparation_RefusesAnythingButAnUnattachedCreatingVolume(
 	err = svc.CompleteVolumePreparation(ctx, testVolAccountID, aws.StringValue(normal.VolumeId))
 	require.ErrorContains(t, err, awserrors.ErrorIncorrectState)
 
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, aws.StringValue(normal.VolumeId), "in-use", "i-0123456789abcdef0", "/dev/sdf"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, aws.StringValue(normal.VolumeId), "i-0123456789abcdef0", "/dev/sdf"))
 	err = svc.CompleteVolumePreparation(ctx, testVolAccountID, aws.StringValue(normal.VolumeId))
 	require.ErrorContains(t, err, awserrors.ErrorIncorrectState)
 	meta, err := svc.metadata.GetVolume(ctx, testVolAccountID, aws.StringValue(normal.VolumeId))
@@ -145,7 +145,7 @@ func TestDiscardVolumePreparation_RefusesAnythingButAnUnattachedCreatingVolume(t
 	require.ErrorContains(t, err, awserrors.ErrorIncorrectState)
 	requireVolumeState(t, svc, normalID, "available")
 
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, normalID, "in-use", "i-0123456789abcdef0", "/dev/sdf"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, normalID, "i-0123456789abcdef0", "/dev/sdf"))
 	err = svc.DiscardVolumePreparation(ctx, testVolAccountID, normalID)
 	require.ErrorContains(t, err, awserrors.ErrorIncorrectState)
 

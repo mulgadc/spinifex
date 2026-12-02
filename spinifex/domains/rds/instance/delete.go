@@ -346,12 +346,23 @@ func (s *Service) releaseDataVolumeFromStopped(ctx context.Context, instanceID, 
 	}
 	// The release a customer's detach from a stopped instance makes, which owes
 	// the node still exporting the volume an unpublish.
+	// Naming the instance checked above means a volume attached elsewhere, or
+	// detached, since that check is refused rather than detached: either way it
+	// is no longer this instance's.
 	if _, err := s.deps.Storage.ForceDetachVolume(ctx, &ec2.DetachVolumeInput{
-		VolumeId: aws.String(volumeID), Force: aws.Bool(true),
-	}, awsidentifiers.GlobalAccountID); err != nil && !awserrors.IsErrorCode(err, awserrors.ErrorInvalidVolumeNotFound) {
+		VolumeId: aws.String(volumeID), InstanceId: aws.String(instanceID), Force: aws.Bool(true),
+	}, awsidentifiers.GlobalAccountID); err != nil && !releasedElsewhere(err) {
 		return fmt.Errorf("rds: release the data volume %s from the stopped VM %s: %w", volumeID, instanceID, err)
 	}
 	return nil
+}
+
+// releasedElsewhere is a forced detach refused because the volume is gone,
+// unattached, or attached to another instance.
+func releasedElsewhere(err error) bool {
+	return awserrors.IsErrorCode(err, awserrors.ErrorInvalidVolumeNotFound) ||
+		awserrors.IsErrorCode(err, awserrors.ErrorIncorrectState) ||
+		awserrors.IsErrorCode(err, awserrors.ErrorInvalidAttachmentNotFound)
 }
 
 // A volume left attached would be retained as if a snapshot held it, so the

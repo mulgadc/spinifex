@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,7 +75,15 @@ func seedVolumeDocument(t *testing.T, store objectstore.ObjectStore, volume ebsm
 	if volume.TenantID == "" {
 		volume.TenantID = testAccountID
 	}
-	require.NoError(t, ebsmetadata.NewStore(store, "test-bucket").PutVolume(context.Background(), volume))
+	// A seed replaces any document already there, as the fixtures reseed.
+	key, err := ebsmetadata.VolumeKey(volume.TenantID, volume.VolumeID)
+	require.NoError(t, err)
+	data, err := ebsmetadata.MarshalVolume(volume)
+	require.NoError(t, err)
+	_, err = store.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket: aws.String("test-bucket"), Key: aws.String(key), Body: bytes.NewReader(data),
+	})
+	require.NoError(t, err)
 }
 
 // seedSnapshotDocument writes the control-plane document for a snapshot,
@@ -160,7 +169,7 @@ func TestCreateSnapshot_VolumeZeroSize(t *testing.T) {
 
 	svc, _ := setupTestSnapshotService(t)
 
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: "vol-zerosize", TenantID: testAccountID, CapacityGiB: 0,
 		State: "available", AvailabilityZone: "us-east-1a",
 	}))
@@ -1054,7 +1063,7 @@ func TestCreateSnapshot_UntenantedVolumeIsUnwritable(t *testing.T) {
 
 	_, store := setupTestSnapshotService(t)
 
-	err := ebsmetadata.NewStore(store, "test-bucket").PutVolume(context.Background(), ebsmetadata.Volume{
+	err := ebsmetadata.NewStore(store, "test-bucket").CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: "vol-untenanted", CapacityGiB: 50, AvailabilityZone: "us-east-1a",
 	})
 	require.Error(t, err)
@@ -1309,7 +1318,7 @@ func TestCreateDeleteSnapshot_UsesInjectedProvider(t *testing.T) {
 	svc := NewSnapshotServiceImplWithStore(cfg, store, nil)
 	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})
 	svc.SetEBSProvider(provider)
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: "vol-provider", TenantID: testAccountID, CapacityGiB: 4, State: "available", AvailabilityZone: "us-east-1a", ProviderHandle: "memory://volume/vol-provider",
 	}))
 	_, err := provider.CreateVolume(context.Background(), ebsprovider.CreateVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: "vol-provider", CapacityRange: ebsprovider.CapacityRange{RequiredBytes: 4 * 1024 * 1024 * 1024}, AvailabilityZone: "us-east-1a"})
@@ -1338,7 +1347,7 @@ func TestDeleteSnapshot_Provider_BlockedByCloneRecordedInMetadata(t *testing.T) 
 	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})
 	svc.SetEBSProvider(provider)
 
-	require.NoError(t, svc.metadata.PutVolume(ctx, ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: "vol-source", TenantID: testAccountID, CapacityGiB: 4,
 		State: "available", AvailabilityZone: "us-east-1a", ProviderHandle: "memory://volume/vol-source",
 	}))
@@ -1354,7 +1363,7 @@ func TestDeleteSnapshot_Provider_BlockedByCloneRecordedInMetadata(t *testing.T) 
 
 	// The clone exists only as a control-plane document, as CreateVolume's
 	// provider branch writes it.
-	require.NoError(t, svc.metadata.PutVolume(ctx, ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: "vol-clone", TenantID: testAccountID, CapacityGiB: 4, State: "available",
 		AvailabilityZone: "us-east-1a", SnapshotID: snapshotID, ProviderHandle: "memory://volume/vol-clone",
 	}))
@@ -1403,7 +1412,7 @@ func TestCreateSnapshot_Provider_RollbackOnMetadataWriteFailure(t *testing.T) {
 	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})
 	svc.SetEBSProvider(provider)
 
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: "vol-rollback", TenantID: testAccountID, CapacityGiB: 4, State: "available",
 		AvailabilityZone: "us-east-1a", ProviderHandle: "memory://volume/vol-rollback",
 	}))
@@ -1442,7 +1451,7 @@ func providerSnapshotService(t *testing.T, volumeID string) (*SnapshotServiceImp
 	svc := NewSnapshotServiceImplWithStore(cfg, store, nil)
 	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{SnapshotCopy: true})
 	svc.SetEBSProvider(provider)
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: testAccountID, CapacityGiB: 4, State: "available",
 		AvailabilityZone: "us-east-1a", ProviderHandle: "memory://volume/" + volumeID,
 	}))
@@ -1827,4 +1836,8 @@ func TestDescribeSnapshots_ReportsStandardStorageTier(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, byID.Snapshots, 1)
 	assert.Equal(t, "standard", aws.StringValue(byID.Snapshots[0].StorageTier))
+}
+
+func (s *snapshotMetadataFailingObjectStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
 }

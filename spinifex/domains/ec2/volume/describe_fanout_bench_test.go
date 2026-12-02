@@ -25,11 +25,11 @@ func BenchmarkDescribeVolumesByIDs(b *testing.B) {
 			meta := ebsmetadata.NewStore(mem, "test-bucket")
 			for i := range ids {
 				ids[i] = fmt.Sprintf("vol-%017x", n-i)
-				if err := meta.PutVolume(context.Background(), ebsmetadata.Volume{
+				if err := meta.CreateVolume(context.Background(), ebsmetadata.Volume{
 					VolumeID: ids[i], TenantID: testVolAccountID, State: "available", CapacityGiB: 8,
 					AvailabilityZone: "ap-southeast-2a", VolumeType: "gp3",
 				}); err != nil {
-					b.Fatalf("PutVolume: %v", err)
+					b.Fatalf("CreateVolume: %v", err)
 				}
 			}
 			store := &peakGetStore{ObjectStore: mem, delay: 2 * time.Millisecond}

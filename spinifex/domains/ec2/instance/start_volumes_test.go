@@ -23,7 +23,7 @@ func startVolumesService(t *testing.T, volumes ...ebsmetadata.Volume) *InstanceS
 	meta := ebsmetadata.NewStore(store, testRootBucket)
 	for _, v := range volumes {
 		v.TenantID = startVolumesAccount
-		require.NoError(t, meta.PutVolume(context.Background(), v))
+		require.NoError(t, meta.CreateVolume(context.Background(), v))
 	}
 	return &InstanceServiceImpl{metadata: meta}
 }

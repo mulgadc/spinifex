@@ -2,9 +2,11 @@ package volume
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
+	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 )
 
@@ -79,7 +81,10 @@ func (r *VolumeLeakReaper) Sweep(ctx context.Context) (int, error) {
 			continue // already surfaced; idempotent
 		}
 
-		if err := r.svc.markVolumeOrphaned(ctx, meta.TenantID, id, tags, attachedInstance); err != nil {
+		if err := r.svc.markVolumeOrphaned(ctx, meta.TenantID, id, attachedInstance); err != nil {
+			if errors.Is(err, errNoChange) {
+				continue // attached elsewhere since the listing
+			}
 			slog.Error("volume-leak: failed to mark orphaned volume", "volumeId", id, "err", err)
 			continue
 		}
@@ -92,7 +97,7 @@ func (r *VolumeLeakReaper) Sweep(ctx context.Context) (int, error) {
 		// owning instance is definitively terminated (this node's leaked
 		// set), so nothing still claims the volume; clearing the stale
 		// attachment lets an operator DeleteVolume it after seeing the alarm.
-		if err := r.svc.UpdateVolumeState(meta.TenantID, id, "available", "", ""); err != nil {
+		if _, err := r.svc.detachForTerminate(ctx, meta.TenantID, id, attachedInstance); err != nil {
 			slog.Error("volume-leak: failed to reconcile orphaned volume attachment", "volumeId", id, "err", err)
 		}
 		marked++
@@ -100,20 +105,21 @@ func (r *VolumeLeakReaper) Sweep(ctx context.Context) (int, error) {
 	return marked, nil
 }
 
-// markVolumeOrphaned tags the volume as orphaned. tags is the volume's
-// current, already-authoritative tag set; the volume's data and state remain
-// untouched.
-func (s *VolumeServiceImpl) markVolumeOrphaned(ctx context.Context, accountID, volumeID string, tags map[string]string, attachedInstance string) error {
-	if tags == nil {
-		tags = make(map[string]string)
-	}
-	tags[orphanTagKey] = time.Now().UTC().Format(time.RFC3339)
-	tags[orphanInstanceTagKey] = attachedInstance
-
-	meta, err := s.metadata.GetVolume(ctx, accountID, volumeID)
-	if err != nil {
-		return err
-	}
-	meta.Tags = tags
-	return s.metadata.PutVolume(ctx, meta)
+// markVolumeOrphaned tags the volume as orphaned; its data and state remain
+// untouched. The tag is written only while the volume is still attached to
+// the leaked instance, and errNoChange says it no longer is.
+func (s *VolumeServiceImpl) markVolumeOrphaned(ctx context.Context, accountID, volumeID, attachedInstance string) error {
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(meta *ebsmetadata.Volume) error {
+		if meta.AttachedInstance != attachedInstance {
+			return errNoChange
+		}
+		if meta.Tags == nil {
+			meta.Tags = make(map[string]string)
+		}
+		meta.Tags[orphanTagKey] = stamp
+		meta.Tags[orphanInstanceTagKey] = attachedInstance
+		return nil
+	})
+	return err
 }

@@ -4,6 +4,7 @@ package instance
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -165,10 +166,12 @@ func TestAttachVolumeToStopped_RootDeviceNameRestoresTheRootAndTheStartWorks(t *
 
 	_, err := f.svc.DetachVolumeFromStopped(context.Background(), stoppedDetachInput(id, "vol-root"), startVolumesAccount)
 	require.NoError(t, err)
-	vol, err := f.svc.metadata.GetVolume(context.Background(), startVolumesAccount, "vol-root")
+	// The detach answers detaching; the document clear that follows it is simulated.
+	_, err = f.svc.metadata.UpdateVolume(context.Background(), startVolumesAccount, "vol-root", func(v *ebsmetadata.Volume) error {
+		v.State, v.AttachedInstance, v.DeviceName, v.AttachedAt = "available", "", "", time.Time{}
+		return nil
+	})
 	require.NoError(t, err)
-	vol.State, vol.AttachedInstance = "available", ""
-	require.NoError(t, f.svc.metadata.PutVolume(context.Background(), vol))
 
 	out, err := f.svc.AttachVolumeToStopped(context.Background(),
 		&ec2.AttachVolumeInput{InstanceId: aws.String(id), VolumeId: aws.String("vol-root"), Device: aws.String("/dev/sda1")}, startVolumesAccount)

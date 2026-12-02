@@ -198,6 +198,22 @@ func TestRestore_HoldsAnIsolationFencedInstanceSavedAsRunning(t *testing.T) {
 	assert.Equal(t, 1, rc.adopted["t3.micro"], "the restart or teardown that follows releases its slot")
 }
 
+// A restart after the marker was saved but before the fence removed the taps
+// must remove them, or the old binding blocks the replacement on a survivor.
+func TestRestore_RemovesTheVPCTapsOfAnIsolationFencedInstance(t *testing.T) {
+	m, _, _ := classifyTestManager(t)
+	plumber := &fakeNetworkPlumber{}
+	m.deps.NetworkPlumber = plumber
+	instance := &VM{ID: "i-lb", Status: StateRunning, InstanceType: "t3.micro", ENIId: "eni-lb",
+		ExtraENIs: []ExtraENI{{ENIID: "eni-lb-2"}},
+		Instance:  &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String(isolationFenceStateReasonCode)}}}
+	m.Replace(map[string]*VM{instance.ID: instance})
+
+	assert.Empty(t, m.classifyRestoredInstances())
+	assert.ElementsMatch(t, []string{TapDeviceName("eni-lb"), TapDeviceName("eni-lb-2")}, plumber.cleanupCalls)
+	assert.Equal(t, []string{"eni-lb"}, plumber.imdsDetachCalls)
+}
+
 // The rejoin restart clears the reason only for a guest the isolation fence
 // stopped, so it cannot restart a volume fence or an ordinary failure.
 func TestRelaunchIsolationFenced_OnlyForAnIsolationFence(t *testing.T) {

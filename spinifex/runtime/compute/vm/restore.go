@@ -304,6 +304,9 @@ func (m *Manager) holdIsolationFenced(instance *VM) bool {
 	if isInstanceProcessRunning(instance) && !killOrphanedQEMU(instance) {
 		return true
 	}
+	// A restart between the fence's kill and its tap removal leaves the taps,
+	// whose port binding would block the guest's replacement on a survivor.
+	m.cleanupVPCTaps(instance)
 	instance.Status = StateError
 	// Counted as the fence left it, since a rejoin restart or a teardown here releases it.
 	if m.deps.Resources != nil && instance.InstanceType != "" {

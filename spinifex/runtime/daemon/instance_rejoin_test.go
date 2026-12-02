@@ -254,7 +254,7 @@ func TestCheckIsolationStopsOnlyRecoverableGuestsWithoutAVolume(t *testing.T) {
 func TestIsolationFenceStopsBeforeASurvivorMayClaim(t *testing.T) {
 	t.Parallel()
 	latestStop := isolationFenceAfter + isolationCheckInterval + isolationKillBound
-	earliestClaim := instancecache.NodeStaleAfter + (recoveryVolumelessPasses-1)*recoveryPassInterval
+	earliestClaim := recoveryVolumelessDelay
 	assert.LessOrEqualf(t, latestStop+isolationSkewMargin, earliestClaim,
 		"stop by %s, claim from %s: the margin for skew is under %s", latestStop, earliestClaim, isolationSkewMargin)
 }
@@ -393,4 +393,57 @@ func TestStalePassesRestartWhenTheOwnerChanges(t *testing.T) {
 	records = []*vm.InstanceRecord{runningOn("i-1", "node-2")}
 	assert.Empty(t, r.selectCandidates(records, stale), "the first stale pass on the new owner")
 	assert.Len(t, r.selectCandidates(records, stale), 1, "the second stale pass on the new owner")
+}
+
+// The claim reads the owner's heartbeat itself, not the pass's memoised view:
+// an owner that beat again after that view was read keeps its instance.
+func TestAClaimReadsTheHeartbeatPastTheMemo(t *testing.T) {
+	s := newRecoveryStore(t)
+	d, r := recoveryDaemon(t, s)
+	s.put(t, "i-1", "node-dead", schedulableType(t, d))
+	candidate := recoveryCandidate{record: s.load(t, "i-1"), from: "node-dead"}
+	require.Equal(t, instancecache.NodeStale, r.liveness.State(t.Context(), "node-dead"))
+
+	s.beat(t, "node-dead", time.Now())
+	r.attempt(t.Context(), candidate)
+
+	assert.NotContains(t, r.backoff, "i-1", "no claim, so no launch was attempted")
+	assert.Equal(t, "node-dead", s.load(t, "i-1").Status.LastNode)
+	assertVMNotPresent(t, d, "i-1")
+}
+
+// A guest without a volume is claimed only when the owner's current heartbeat
+// is as old as the planned delay, however many stale passes were counted.
+func TestAVolumelessClaimWaitsForTheHeartbeatToAge(t *testing.T) {
+	s := newRecoveryStore(t)
+	d, r := recoveryDaemon(t, s)
+	s.put(t, "i-lb", "node-dead", schedulableType(t, d))
+	record := s.load(t, "i-lb")
+	record.Status.EBSRequests = nil
+	require.NoError(t, s.m.records.Set(t.Context(), instanceRecordKey("i-lb"), record))
+
+	s.beat(t, "node-dead", time.Now().Add(-instancecache.NodeStaleAfter-10*time.Second))
+	r.attempt(t.Context(), recoveryCandidate{record: s.load(t, "i-lb"), from: "node-dead"})
+
+	assert.NotContains(t, r.backoff, "i-lb", "no claim, so no launch was attempted")
+	assert.Equal(t, "node-dead", s.load(t, "i-lb").Status.LastNode,
+		"stale for less than the planned delay, so no survivor may claim it")
+	assertVMNotPresent(t, d, "i-lb")
+}
+
+// A new heartbeat between two stale passes is a rejoin, so the passes counted
+// before it do not carry into the next partition.
+func TestStalePassesRestartWhenTheHeartbeatChanges(t *testing.T) {
+	t.Parallel()
+	r := recoveryFixture("node-3")
+	records := []*vm.InstanceRecord{runningOn("i-1", "node-1")}
+	staleAt := func(at time.Time) peerView {
+		return func(string) (instancecache.NodeState, time.Time) { return instancecache.NodeStale, at }
+	}
+	before := time.Now().Add(-time.Hour)
+	after := before.Add(time.Minute)
+
+	assert.Empty(t, r.selectCandidates(records, staleAt(before)))
+	assert.Empty(t, r.selectCandidates(records, staleAt(after)), "the first stale pass after the new heartbeat")
+	assert.Len(t, r.selectCandidates(records, staleAt(after)), 1)
 }

@@ -44,6 +44,11 @@ const recoverySettleWindow = 5 * time.Minute
 // after NodeStaleAfter, well after isolationFenceAfter.
 const recoveryVolumelessPasses = 5
 
+// recoveryVolumelessDelay is that earliest claim measured from the owner's last
+// heartbeat. The claim checks it against the heartbeat itself, so passes
+// counted against an earlier heartbeat cannot shorten it.
+const recoveryVolumelessDelay = instancecache.NodeStaleAfter + (recoveryVolumelessPasses-1)*recoveryPassInterval
+
 // recoveryMinimumNodes is the cluster size below which recovery cannot mean
 // anything: on one or two nodes there is either nowhere to move a guest to, or
 // no KV quorum left to move it with.
@@ -161,6 +166,7 @@ type instanceRecovery struct {
 	settledOnce bool
 	staleOnce   map[string]int
 	staleOwner  map[string]string
+	staleBeat   map[string]time.Time
 	backoff     map[string]recoveryBackoff
 }
 
@@ -328,7 +334,7 @@ func classifyRecoveryFault(err error) recoveryFault {
 //
 // A node that never comes back is covered by the window expiring, which is the
 // genuine-failure case with nothing to compare against.
-func (r *instanceRecovery) settled(state func(string) instancecache.NodeState) bool {
+func (r *instanceRecovery) settled(state peerView) bool {
 	if r.settledOnce {
 		return true
 	}
@@ -340,7 +346,7 @@ func (r *instanceRecovery) settled(state func(string) instancecache.NodeState) b
 		if name == r.daemon.node {
 			continue
 		}
-		if state(name) != instancecache.NodeLive {
+		if live, _ := state(name); live != instancecache.NodeLive {
 			return false
 		}
 	}
@@ -355,7 +361,7 @@ func (r *instanceRecovery) settled(state func(string) instancecache.NodeState) b
 // NodeUnknown is never a candidate. An unreadable heartbeat is not evidence
 // that a node is gone, and treating it as one turns a KV outage into a
 // cluster-wide relaunch.
-func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state func(string) instancecache.NodeState) []recoveryCandidate {
+func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state peerView) []recoveryCandidate {
 	var out []recoveryCandidate
 	seen := map[string]struct{}{}
 
@@ -364,7 +370,8 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		if owner == "" || owner == r.daemon.node || !recoverable(record) {
 			continue
 		}
-		if state(owner) != instancecache.NodeStale {
+		ownerState, beat := state(owner)
+		if ownerState != instancecache.NodeStale {
 			continue
 		}
 
@@ -376,10 +383,14 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		seen[id] = struct{}{}
 		if r.staleOwner == nil {
 			r.staleOwner = map[string]string{}
+			r.staleBeat = map[string]time.Time{}
 		}
-		if r.staleOwner[id] != owner {
+		// A new heartbeat means the owner was back between two passes, so the
+		// passes before it say nothing about this partition.
+		if r.staleOwner[id] != owner || !r.staleBeat[id].Equal(beat) {
 			r.staleOnce[id] = 0
 			r.staleOwner[id] = owner
+			r.staleBeat[id] = beat
 		}
 		passes := r.staleOnce[id] + 1
 		if passes < stalePassesNeeded(record) {
@@ -392,6 +403,7 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		if _, still := seen[id]; !still {
 			delete(r.staleOnce, id)
 			delete(r.staleOwner, id)
+			delete(r.staleBeat, id)
 		}
 	}
 	for id := range seen {
@@ -425,11 +437,14 @@ func (r *instanceRecovery) preference(instanceID string) uint64 {
 	return h.Sum64()
 }
 
+// peerView answers a node's liveness and the timestamp of its last heartbeat.
+type peerView func(node string) (instancecache.NodeState, time.Time)
+
 // peerState is the liveness view as a function, so everything that decides on
 // it stays pure over the answer and testable without a cluster.
-func (r *instanceRecovery) peerState(ctx context.Context) func(string) instancecache.NodeState {
-	return func(node string) instancecache.NodeState {
-		return r.liveness.State(ctx, node)
+func (r *instanceRecovery) peerState(ctx context.Context) peerView {
+	return func(node string) (instancecache.NodeState, time.Time) {
+		return r.liveness.Beat(ctx, node)
 	}
 }
 
@@ -455,9 +470,12 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	defer span.End()
 
 	// A pass that spent minutes on launches must not claim from an owner that
-	// has come back in the meantime, so liveness is read again after the record.
+	// has come back in the meantime, so the heartbeat is read again, uncached,
+	// after the record. A guest without a volume also needs its planned delay.
+	volumeless := len(candidate.record.Status.EBSRequests) == 0
 	ownerStale := func() bool {
-		if r.liveness.State(ctx, candidate.from) == instancecache.NodeStale {
+		state, beat := r.liveness.Read(ctx, candidate.from)
+		if state == instancecache.NodeStale && (!volumeless || time.Since(beat) >= recoveryVolumelessDelay) {
 			return true
 		}
 		slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner is no longer stale",

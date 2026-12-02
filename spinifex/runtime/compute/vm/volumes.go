@@ -499,9 +499,17 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	return ebsReq.DeviceName, nil
 }
 
-// removeVolumeMapping drops volumeID's mapping and block device mapping from
-// instance and saves the running state.
+// removeVolumeMapping drops volumeID's mapping and saves the running state.
 func (m *Manager) removeVolumeMapping(ctx context.Context, instance *VM, volumeID string) {
+	m.dropVolumeMapping(instance, volumeID)
+	if err := m.writeRunningState(); err != nil {
+		slog.ErrorContext(ctx, "DetachVolume: failed to write state", "err", err)
+	}
+}
+
+// dropVolumeMapping drops volumeID's mapping and block device mapping from
+// instance in memory only.
+func (m *Manager) dropVolumeMapping(instance *VM, volumeID string) {
 	instance.EBSRequests.Mu.Lock()
 	for i, req := range instance.EBSRequests.Requests {
 		if req.Name == volumeID {
@@ -524,10 +532,6 @@ func (m *Manager) removeVolumeMapping(ctx context.Context, instance *VM, volumeI
 		}
 		v.Instance.BlockDeviceMappings = filtered
 	})
-
-	if err := m.writeRunningState(); err != nil {
-		slog.ErrorContext(ctx, "DetachVolume: failed to write state", "err", err)
-	}
 }
 
 // markDetaching records in memory, before the first unplug step, that the

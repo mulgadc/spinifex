@@ -207,7 +207,7 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 
 	// A detach that unplugged a disk but failed its write left the mapping
 	// marked; a fresh guest must not get that disk back.
-	m.dropDetachingVolumes(ctx, instance)
+	m.dropDetachingVolumes(instance)
 
 	_, mountSpan := otel.Tracer(vmTracerName).Start(ctx, "vm.launch.mount_volumes")
 	mountErr := m.deps.VolumeMounter.Mount(ctx, instance)
@@ -332,7 +332,7 @@ func (m *Manager) markAttachedVolumesInUse(instance *VM) error {
 
 // dropDetachingVolumes removes each mapping whose detach began, so a launch
 // publishes and plugs none of them.
-func (m *Manager) dropDetachingVolumes(ctx context.Context, instance *VM) {
+func (m *Manager) dropDetachingVolumes(instance *VM) {
 	var detaching []string
 	instance.EBSRequests.Mu.Lock()
 	for _, req := range instance.EBSRequests.Requests {
@@ -342,7 +342,7 @@ func (m *Manager) dropDetachingVolumes(ctx context.Context, instance *VM) {
 	}
 	instance.EBSRequests.Mu.Unlock()
 	for _, volumeID := range detaching {
-		m.removeVolumeMapping(ctx, instance, volumeID)
+		m.dropVolumeMapping(instance, volumeID)
 	}
 }
 

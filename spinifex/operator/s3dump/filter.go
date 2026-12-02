@@ -85,6 +85,7 @@ type Filter struct {
 
 type compiledRule struct {
 	include bool
+	glob    string
 	re      *regexp.Regexp
 }
 
@@ -101,11 +102,12 @@ func NewFilter(source Source, rules []FilterRule) (*Filter, error) {
 		default:
 			return nil, fmt.Errorf("filter %q: unknown action %q", r.Pattern, r.Action)
 		}
-		re, err := regexp.Compile(translateGlob(joinPath(root, r.Pattern)))
+		glob := joinPath(root, r.Pattern)
+		re, err := regexp.Compile(translateGlob(glob))
 		if err != nil {
 			return nil, fmt.Errorf("filter %q: %w", r.Pattern, err)
 		}
-		f.rules = append(f.rules, compiledRule{include: include, re: re})
+		f.rules = append(f.rules, compiledRule{include: include, glob: glob, re: re})
 	}
 	return f, nil
 }
@@ -120,6 +122,35 @@ func (f *Filter) Match(bucket, key string) bool {
 		}
 	}
 	return selected
+}
+
+// ExcludesBucket reports whether the rules exclude every key of bucket: an
+// exclude rule covers the whole bucket and no later include rule can match a
+// key in it. It answers false when it cannot tell, so no bucket is lost.
+func (f *Filter) ExcludesBucket(bucket string) bool {
+	dir := bucket + "/"
+	for i := len(f.rules) - 1; i >= 0; i-- {
+		r := f.rules[i]
+		lit, rest := literalPrefix(r.glob)
+		if r.include {
+			if strings.HasPrefix(dir, lit) || strings.HasPrefix(lit, dir) {
+				return false
+			}
+			continue
+		}
+		if strings.Trim(rest, "*") == "" && rest != "" && strings.HasPrefix(dir, lit) {
+			return true
+		}
+	}
+	return false
+}
+
+// literalPrefix splits a glob before its first special character.
+func literalPrefix(glob string) (string, string) {
+	if i := strings.IndexAny(glob, "*?["); i >= 0 {
+		return glob[:i], glob[i:]
+	}
+	return glob, ""
 }
 
 // joinPath joins as Python's posixpath.join does for two parts: an absolute

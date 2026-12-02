@@ -338,3 +338,35 @@ func TestFilterGlobEdgeCases(t *testing.T) {
 		assert.Equal(t, !tc.want, f.Match("b", tc.key), "pattern %q key %q", tc.pattern, tc.key)
 	}
 }
+
+func TestFilterExcludesBucket(t *testing.T) {
+	for _, tc := range []struct {
+		rules  []s3dump.FilterRule
+		bucket string
+		want   bool
+	}{
+		{nil, "w1", false},
+		{[]s3dump.FilterRule{exc("*")}, "w1", true},
+		{[]s3dump.FilterRule{exc("w1/*")}, "w1", true},
+		{[]s3dump.FilterRule{exc("w1/*")}, "w10", false},
+		{[]s3dump.FilterRule{exc("w1*")}, "w10", true},
+		{[]s3dump.FilterRule{exc("w1/**")}, "w1", true},
+		{[]s3dump.FilterRule{exc("w1/a*")}, "w1", false},
+		{[]s3dump.FilterRule{exc("w?/*")}, "w1", false},
+		{[]s3dump.FilterRule{exc("w1/")}, "w1", false},
+		{[]s3dump.FilterRule{exc("w1/*"), inc("w1/keep")}, "w1", false},
+		{[]s3dump.FilterRule{exc("*"), inc("w2/*")}, "w1", true},
+		{[]s3dump.FilterRule{exc("*"), inc("w*")}, "w1", false},
+		{[]s3dump.FilterRule{inc("w1/*"), exc("w1/*")}, "w1", true},
+	} {
+		f, err := s3dump.NewFilter(s3dump.Source{}, tc.rules)
+		require.NoError(t, err)
+		got := f.ExcludesBucket(tc.bucket)
+		assert.Equal(t, tc.want, got, "%v %s", tc.rules, tc.bucket)
+		if got {
+			for _, key := range []string{"", "a", "keep", "x/y/z"} {
+				assert.False(t, f.Match(tc.bucket, key), "%v excludes the bucket but selects %s", tc.rules, key)
+			}
+		}
+	}
+}

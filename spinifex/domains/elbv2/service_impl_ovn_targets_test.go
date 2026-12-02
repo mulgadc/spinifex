@@ -83,7 +83,7 @@ func instanceNIC(eni, vpc, subnet string, index int64) *ec2.InstanceNetworkInter
 // interface in the fixture VPC, in the plan's subnet, and returns its ID.
 func (h *ovnCreateHarness) running(n int) string {
 	id := targetID(n)
-	eni := fmt.Sprintf("eni-%017x", n)
+	eni := fmt.Sprintf("eni-%s%08x", h.eniRun, n)
 	h.instance.mu.Lock()
 	h.instance.vms[id] = &vm.VM{
 		ID: id, AccountID: testAccountID, Status: vm.StateRunning, ENIId: eni,

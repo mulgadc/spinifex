@@ -4,18 +4,21 @@
 package elbv2
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/aws"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/assert"
@@ -49,16 +52,32 @@ func ordinaryARPIngress(t *testing.T, pg string) ovn.ACLSpec {
 	return ovn.ACLSpec{}
 }
 
-// seedPolicy adds the target ENI's port to the target switch and a port group
-// for the target's security group, with random names so runs do not collide.
+// seedPolicy seeds the policy parents of the one admitted target of c, with a
+// target group rule that references the load balancer's selected group at the
+// registered port.
 func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
+	l.h.t.Helper()
+	require.Len(l.h.t, c.Targets, 1)
+	require.NotEmpty(l.h.t, c.SecurityGroups)
+	return l.seedPolicyWith(c, c.SecurityGroups[0], c.Targets[0].Port)
+}
+
+// seedPolicyWith adds the projected primary ENI's port of the admitted target,
+// and a target group in c's VPC with its port group and a TCP rule at port from
+// the members of source (no rule when source is empty).
+func (l *nlbLab) seedPolicyWith(c *reconcile.NLBCandidate, source string, port int64) policyLab {
 	t := l.h.t
 	t.Helper()
-	b := make([]byte, 4)
-	_, err := rand.Read(b)
+	require.Len(t, c.Targets, 1)
+	n, err := l.h.instance.NamedInstance(t.Context(), c.AccountID, c.Targets[0].InstanceID)
 	require.NoError(t, err)
-	suffix := hex.EncodeToString(b)
-	pl := policyLab{eni: "eni-nlbfx" + suffix, group: "sg-nlbfx" + suffix}
+	require.NotNil(t, n)
+	require.NotEmpty(t, n.PrimaryInterfaceID)
+	require.Equal(t, l.topo.TargetSubnetID, n.SubnetID, "the admitted target is in the target subnet")
+	pl := policyLab{eni: n.PrimaryInterfaceID, group: l.h.group(c.AccountID, c.VpcID, "nlbfx-target-"+randomHex(t, 8))}
+	if source != "" {
+		l.h.allowFrom(c.AccountID, pl.group, source, port)
+	}
 	pl.pg = topology.SecurityGroupPortGroup(pl.group)
 	l.policy = pl
 	target := l.rawRows("Logical_Switch", "name", l.target)
@@ -70,7 +89,7 @@ func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
 	addr := "0a:00:00:00:51:21 " + l.policyIP()
 	ops = append(ops, l.create(&nbdb.LogicalSwitchPort{UUID: "eni", Name: topology.Port(pl.eni),
 		Addresses: []string{addr}, PortSecurity: []string{addr},
-		ExternalIDs: map[string]string{"spinifex:eni_id": pl.eni, "spinifex:subnet_id": l.topo.TargetSubnetID, "spinifex:vpc_id": c.VpcID,
+		ExternalIDs: map[string]string{"spinifex:eni_id": pl.eni, "spinifex:subnet_id": n.SubnetID, "spinifex:vpc_id": c.VpcID,
 			"owner": l.control}})...)
 	arp := ordinaryARPIngress(t, pl.pg)
 	ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "ACL", UUIDName: "arp", Row: ovsdb.Row{
@@ -86,22 +105,63 @@ func (l *nlbLab) seedPolicy(c *reconcile.NLBCandidate) policyLab {
 	return pl
 }
 
-// policyInput is the fixed policy evidence of the sealed candidate c: clients
-// from the VPC prefix, the load balancer's own group, and outbound permission
-// to the one target.
+// policyInput is the fixed policy evidence of the sealed candidate c, which
+// policyEvidence must find.
 func (l *nlbLab) policyInput(c *reconcile.NLBCandidate, pl policyLab) *reconcile.NLBPolicyInput {
-	require.NotEmpty(l.h.t, c.SecurityGroups)
+	in, err := l.policyEvidence(l.h.t.Context(), c, pl)
+	require.NoError(l.h.t, err)
+	return in
+}
+
+// policyEvidence is the policy evidence of c. It refuses unless the target's
+// projected primary ENI is in c's target subnet and the target group in c's VPC
+// has a TCP rule at the registered port from the selected load balancer group.
+func (l *nlbLab) policyEvidence(ctx context.Context, c *reconcile.NLBCandidate, pl policyLab) (*reconcile.NLBPolicyInput, error) {
+	if len(c.Targets) != 1 || len(c.SecurityGroups) == 0 {
+		return nil, fmt.Errorf("policy evidence: %d targets and %d load balancer groups", len(c.Targets), len(c.SecurityGroups))
+	}
+	target, selected := c.Targets[0], c.SecurityGroups[0]
+	n, err := l.h.instance.NamedInstance(ctx, c.AccountID, target.InstanceID)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("policy evidence: read %s: %w", target.InstanceID, err)
+	case n == nil || !n.Running() || n.Deleting:
+		return nil, fmt.Errorf("policy evidence: %s is not a running instance", target.InstanceID)
+	case n.PrimaryInterfaceID == "":
+		return nil, fmt.Errorf("policy evidence: %s has no primary ENI", target.InstanceID)
+	case n.VpcID != c.VpcID || n.SubnetID != l.topo.TargetSubnetID:
+		return nil, fmt.Errorf("policy evidence: primary ENI %s is not in target subnet %s", n.PrimaryInterfaceID, l.topo.TargetSubnetID)
+	}
+	nlb, err := l.h.securityGroup(ctx, c.AccountID, selected)
+	if err != nil {
+		return nil, fmt.Errorf("policy evidence: read %s: %w", selected, err)
+	}
+	if nlb == nil || nlb.GroupId != selected || nlb.VpcId != c.VpcID {
+		return nil, fmt.Errorf("policy evidence: load balancer group %s is not in %s", selected, c.VpcID)
+	}
+	group, err := l.h.securityGroup(ctx, c.AccountID, pl.group)
+	if err != nil {
+		return nil, fmt.Errorf("policy evidence: read %s: %w", pl.group, err)
+	}
+	if group == nil || group.GroupId != pl.group || group.VpcId != c.VpcID {
+		return nil, fmt.Errorf("policy evidence: target group %s is not in %s", pl.group, c.VpcID)
+	}
+	if !slices.ContainsFunc(group.IngressRules, func(r ec2vpc.SGRule) bool {
+		return r.IpProtocol == "tcp" && r.SourceSG == selected && r.FromPort <= target.Port && target.Port <= r.ToPort
+	}) {
+		return nil, fmt.Errorf("policy evidence: target group %s has no TCP rule from %s at port %d", pl.group, selected, target.Port)
+	}
 	return &reconcile.NLBPolicyInput{
 		AccountID: c.AccountID, VpcID: c.VpcID, SubnetID: c.SubnetID, VIP: c.VIP,
 		AllocationToken: c.AllocationToken, ListenerArn: c.ListenerArn, OwnerRevision: c.OwnerRevision, Digest: c.Digest,
 		ListenerSource: netip.MustParsePrefix("10.81.0.0/16"),
-		NLBGroup:       c.SecurityGroups[0],
-		TargetGroup:    pl.group,
-		TargetENI:      pl.eni,
+		NLBGroup:       selected,
+		TargetGroup:    group.GroupId,
+		TargetENI:      n.PrimaryInterfaceID,
 		Outbound:       netip.MustParsePrefix(l.policyIP() + "/32"),
-		OutboundPort:   8080,
+		OutboundPort:   target.Port,
 		Label:          1,
-	}
+	}, nil
 }
 
 // oneTarget deregisters the second fixture target and returns the sealed
@@ -311,6 +371,102 @@ func TestOVNFixtureDriftPolicy_RefusesWithoutTheExactOutboundPermission(t *testi
 			assert.Equal(t, group, lab.group(rx.NLBWriter, pl))
 			lab.requireClosedVIP(c)
 			a.stop()
+		})
+	}
+}
+
+// The policy evidence binds the admitted target's primary ENI and a target group
+// rule from the selected load balancer group at the registered port. A refusal
+// changes nothing, and the exact evidence adds no source-address allow.
+func TestOVNFixtureDriftPolicy_EvidenceBindsTheAdmittedENIAndGroupReference(t *testing.T) {
+	type tc struct {
+		seed func(h *ovnCreateHarness, lab *nlbLab, c *reconcile.NLBCandidate) policyLab
+		want string
+	}
+	plain := func(edit func(h *ovnCreateHarness, pl *policyLab)) func(*ovnCreateHarness, *nlbLab, *reconcile.NLBCandidate) policyLab {
+		return func(h *ovnCreateHarness, lab *nlbLab, c *reconcile.NLBCandidate) policyLab {
+			pl := lab.seedPolicy(c)
+			edit(h, &pl)
+			return pl
+		}
+	}
+	nic := func(h *ovnCreateHarness, f func(v *vm.VM)) func(*ovnCreateHarness, *policyLab) {
+		return func(h *ovnCreateHarness, _ *policyLab) { h.instance.set(targetID(1), f) }
+	}
+	cases := map[string]tc{
+		"exact evidence": {plain(func(*ovnCreateHarness, *policyLab) {}), ""},
+		"no group reference": {func(_ *ovnCreateHarness, lab *nlbLab, c *reconcile.NLBCandidate) policyLab {
+			return lab.seedPolicyWith(c, "", c.Targets[0].Port)
+		}, "has no TCP rule from"},
+		"reference to another group": {func(h *ovnCreateHarness, lab *nlbLab, c *reconcile.NLBCandidate) policyLab {
+			require.NotContains(t, c.SecurityGroups, h.groups[1])
+			return lab.seedPolicyWith(c, h.groups[1], c.Targets[0].Port)
+		}, "has no TCP rule from"},
+		"rule at another port than the registered port": {func(_ *ovnCreateHarness, lab *nlbLab, c *reconcile.NLBCandidate) policyLab {
+			return lab.seedPolicyWith(c, c.SecurityGroups[0], 9000)
+		}, "at port 8080"},
+		"target group of another VPC":     {plain(func(h *ovnCreateHarness, pl *policyLab) { pl.group = h.foreignVPCGroup }), "is not in"},
+		"target group of another account": {plain(func(h *ovnCreateHarness, pl *policyLab) { pl.group = h.otherGroup }), "is not in"},
+		"no primary ENI":                  {plain(nic(nil, func(v *vm.VM) { v.ENIId = "" })), "has no primary ENI"},
+		"primary ENI in another subnet": {plain(func(h *ovnCreateHarness, pl *policyLab) {
+			h.instance.set(targetID(1), func(v *vm.VM) { v.Instance.NetworkInterfaces[0].SubnetId = aws.String(h.subnet2ID) })
+		}), "is not in target subnet"},
+		"another primary ENI": {plain(func(h *ovnCreateHarness, pl *policyLab) {
+			other := fmt.Sprintf("eni-%s%08x", h.eniRun, 77)
+			h.instance.set(targetID(1), func(v *vm.VM) {
+				v.ENIId = other
+				v.Instance.NetworkInterfaces[0].NetworkInterfaceId = aws.String(other)
+			})
+		}), ""},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newOVNCreateHarness(t)
+			lab := newNLBLab(h)
+			p, src, _ := h.writeFixture()
+			c := h.oneTarget(p, src)
+			lab.seed(c)
+			pl := tc.seed(h, lab, c)
+			seeded := lab.content(t.Context())
+
+			in, err := lab.policyEvidence(t.Context(), c, pl)
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
+				assert.Nil(t, in)
+				assert.Empty(t, lab.content(t.Context()).changes(seeded), "the refused evidence changes nothing")
+				lab.requireClosedVIP(c)
+				return
+			}
+			require.NoError(t, err)
+			rx := lab.receiver()
+			w, a := h.policyLoop(src, rx, in)
+			defer a.stop()
+			a.trigger <- struct{}{}
+			res := w.await(t, intentDeadline, "the pass with the evidence")
+			if name == "another primary ENI" {
+				require.ErrorIs(t, res.err, reconcile.ErrNLBEvidence)
+				assert.ErrorContains(t, res.err, "no single port of target ENI")
+				assert.Zero(t, rx.applied())
+				assert.Empty(t, lab.content(t.Context()).changes(seeded), "the refused pass changes nothing")
+				lab.requireClosedVIP(c)
+				return
+			}
+			require.NoError(t, res.err)
+			assert.Equal(t, pl.eni, in.TargetENI, "the evidence names the admitted target's primary ENI")
+			n, err := h.instance.NamedInstance(t.Context(), c.AccountID, targetID(1))
+			require.NoError(t, err)
+			assert.Equal(t, n.PrimaryInterfaceID, in.TargetENI)
+			written := lab.requireWritten(rx.NLBWriter, c, res.grant, lab.policyBackend())
+			lab.requirePolicy(rx.NLBWriter, written, c, pl)
+			var ingress []string
+			for _, a := range written.Graph.ACLs {
+				if a.Action == "allow-related" {
+					ingress = append(ingress, a.UUID)
+				}
+			}
+			require.Len(t, ingress, 1)
+			assert.ElementsMatch(t, []string{pl.base, pl.arp, ingress[0]}, lab.group(rx.NLBWriter, pl).ACLs,
+				"the group reference adds no source-address allow beside the service ingress")
 		})
 	}
 }

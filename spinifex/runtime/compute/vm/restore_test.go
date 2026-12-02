@@ -241,6 +241,8 @@ func TestClassifyRestoredInstances_SurvivingQEMUIsAdopted(t *testing.T) {
 	assert.Equal(t, StateRunning, m.Status(v), "an adopted guest must stay running, not be marked recovery-failed")
 	bound, _ := rc.exportCalls()
 	assert.Empty(t, bound, "an adopted export is open, so it has no pending charge to bind")
+	assert.FileExists(t, filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), v.ID+".pid"),
+		"a guest started before the per-guest layout keeps its flat pidfile while it runs")
 }
 
 // TestClassifyRestoredInstances_UnschedulableInstanceNotRelaunched covers the

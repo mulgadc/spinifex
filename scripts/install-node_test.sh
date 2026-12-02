@@ -51,30 +51,42 @@ check "a provider with a space is refused" \
 check "no refused value was run as a command" "$(find "$work" -maxdepth 1 -name 'PWNED*' | wc -l | tr -d ' ')" 0
 
 # wait_nb_members: the last Northbound server can be missing for a moment, so
-# the check polls until 3 are listed, and on the deadline prints the last status.
+# the check polls until 3 are listed. The clock is a file that sleep and stalled
+# reads move forward, and each read records the ovn-appctl timeout it was given.
 eval "$(sed -n '/^fail()/p; /^wait_nb_members()/,/^}/p' "$here/install-node.sh")"
 HOSTS=(host1)
-NB_POLL_SLEEP=1
+NB_POLL_SLEEP=5 NB_MEMBERS_TIMEOUT=60
 nb_two=$'Role: leader\nServers:\n    a1 (a1 at tcp:10.0.0.1:6643) (self)\n    b2 (b2 at tcp:10.0.0.2:6643)'
 nb_three="$nb_two"$'\n    c3 (c3 at tcp:10.0.0.3:6643)'
+nb_now() { cat "$work/nb.clock"; }
+sleep() { echo $(($(nb_now) + $1)) > "$work/nb.clock"; }
 out() {
-    reads=$(($(cat "$work/nb.reads") + 1))
-    echo "$reads" > "$work/nb.reads"
+    local t reads
+    t=$(grep -o -- '--timeout=[0-9]*' <<<"$2" | cut -d= -f2)
+    echo "$t" >> "$work/nb.timeouts"
+    echo $(($(nb_now) + (NB_STALL < t ? NB_STALL : t))) > "$work/nb.clock"
+    reads=$(wc -l < "$work/nb.timeouts")
     if [ "$reads" -ge "$NB_FULL_AT" ]; then echo "$nb_three"; else echo "$nb_two"; fi
 }
+nb_run() {
+    echo 0 > "$work/nb.clock"; : > "$work/nb.timeouts"
+    NB_FULL_AT=$1 NB_STALL=$2
+    rc=0; ( wait_nb_members ) >/dev/null 2>"$work/nb.err" || rc=$?
+}
 
-echo 0 > "$work/nb.reads"
-NB_FULL_AT=3 NB_MEMBERS_TIMEOUT=10
-rc=0; ( wait_nb_members ) >/dev/null 2>"$work/nb.err" || rc=$?
+nb_run 3 0
 check "a late third server passes" "$rc" 0
-check "the status is read until 3 servers are listed" "$(cat "$work/nb.reads")" 3
+check "the status is read until 3 servers are listed" "$(wc -l < "$work/nb.timeouts")" 3
 
-echo 0 > "$work/nb.reads"
-NB_FULL_AT=999 NB_MEMBERS_TIMEOUT=1
-rc=0; ( wait_nb_members ) >/dev/null 2>"$work/nb.err" || rc=$?
-check "a missing third server fails at the deadline" "$rc" 1
-check "the status is read until the deadline" "$(cat "$work/nb.reads")" 2
+nb_run 999 0
+check "a missing third server fails" "$rc" 1
+check "the wait ends at the deadline" "$(nb_now)" 60
 check "the failure prints the last status" "$(grep -c 'b2 at tcp' "$work/nb.err")" 1
 check "the failure names the member count" "$(grep -c 'reports 2 cluster members' "$work/nb.err")" 1
+
+nb_run 999 50
+check "a stalled read fails" "$rc" 1
+check "each read is capped at the time left" "$(tr '\n' ' ' < "$work/nb.timeouts")" "60 5 "
+check "stalled reads do not pass the deadline" "$(nb_now)" 60
 
 [ "$fails" -eq 0 ]

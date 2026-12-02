@@ -800,18 +800,22 @@ echo ""
 ready=$(awk '{for (i = 1; i <= NF; i++) if ($i == "Ready") { c++; break }} END {print c + 0}' <<<"$nodes")
 [ "$ready" -eq "$N" ] || fail "expected $N Ready nodes, got $ready — check journalctl -u 'spinifex-*'"
 
+# nb_now is the clock for wait_nb_members, so a test can move time forward.
+nb_now() { echo "$SECONDS"; }
+
 # wait_nb_members polls the Northbound cluster status until it lists 3 servers,
 # because the last server to join can be missing for a moment after the start.
 # It sets nb_status, and on the deadline prints the last status and fails.
 wait_nb_members() {
-    local elapsed=0 members
+    local deadline=$(($(nb_now) + NB_MEMBERS_TIMEOUT)) left members
     while :; do
-        nb_status=$(out "${HOSTS[0]}" "sudo ovn-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/status OVN_Northbound")
+        left=$((deadline - $(nb_now)))
+        nb_status=$(out "${HOSTS[0]}" "sudo ovn-appctl --timeout=$((left > 0 ? left : 1)) -t /var/run/ovn/ovnnb_db.ctl cluster/status OVN_Northbound")
         members=$(grep -c ' at tcp:' <<<"$nb_status" || true)
         [ "$members" -eq 3 ] && return 0
-        [ "$elapsed" -lt "$NB_MEMBERS_TIMEOUT" ] || break
-        sleep "$NB_POLL_SLEEP"
-        elapsed=$((elapsed + NB_POLL_SLEEP))
+        left=$((deadline - $(nb_now)))
+        [ "$left" -gt 0 ] || break
+        sleep $((left < NB_POLL_SLEEP ? left : NB_POLL_SLEEP))
     done
     sed 's/^/  /' <<<"$nb_status" >&2
     fail "OVN Northbound reports $members cluster members after ${NB_MEMBERS_TIMEOUT}s, expected 3 — a standalone

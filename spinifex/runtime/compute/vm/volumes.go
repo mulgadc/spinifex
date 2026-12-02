@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 )
@@ -139,7 +140,10 @@ func (m *Manager) AttachVolume(ctx context.Context, id, volumeID, device string)
 	attachment := VolumeAttachment{InstanceID: instance.ID, AttachedAt: time.Now().UTC()}
 	claimed, err := m.deps.VolumeStateUpdater.MarkVolumeAttached(instance.AccountID, volumeID, device, attachment)
 	if err != nil {
-		m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
+		// A refusal wrote nothing; any other failure may have landed the claim.
+		if code, ok := awserrors.ResolveErrorCode(err); !ok || code == awserrors.ErrorServerInternal {
+			m.releaseAttachment(ctx, instance.AccountID, volumeID, attachment)
+		}
 		return "", fmt.Errorf("persist in-use state for volume %s: %w", volumeID, err)
 	}
 	if claimed.InstanceID != attachment.InstanceID || !claimed.AttachedAt.Equal(attachment.AttachedAt) {
@@ -375,14 +379,10 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 		}
 		ours = held.InstanceID == instance.ID
 	}
-	switch {
-	case ours:
-	case ebsReq.Detaching:
+	if !ours && ebsReq.Detaching {
 		// An earlier detach unplugged the disk and its clear landed.
 		m.removeVolumeMapping(ctx, instance, volumeID)
 		return ebsReq.DeviceName, nil
-	case held.InstanceID != "":
-		return "", fmt.Errorf("%w: %s is attached to %s", ErrVolumeNotAttached, volumeID, held.InstanceID)
 	}
 
 	if fenced && !fencedGuestGone(ctx, instance) {

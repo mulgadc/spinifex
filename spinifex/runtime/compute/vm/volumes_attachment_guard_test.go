@@ -58,15 +58,20 @@ func (r *guardRig) requireUntouched(t *testing.T) {
 	assert.Empty(t, r.attached.snapshot(), "no metadata write runs")
 }
 
-// A mapping left on i-1 while the document names i-2 is stale; the detach
-// must not unplug a disk i-2 holds or clear i-2's attachment.
+// A force detach cleared i-1's attachment and i-2 then claimed the volume.
+// i-1's guest still holds the disk, so the detach unplugs it there but
+// leaves i-2's export and attachment alone.
 func TestDetachVolume_StaleMappingWithAnotherInstancesAttachment(t *testing.T) {
 	r := newGuardRig(t, (&fakeVolumeStateUpdater{}).holding("vol-1", "i-2"), true)
 
 	_, err := r.m.DetachVolume(t.Context(), "i-1", "vol-1", "", false)
 
-	require.ErrorIs(t, err, ErrVolumeNotAttached)
-	r.requireUntouched(t)
+	require.NoError(t, err)
+	assert.Contains(t, r.qmp.executes(), "device_del")
+	assert.Empty(t, r.mounter.unmountedOne, "the export is i-2's")
+	assert.Empty(t, r.attached.snapshot(), "no metadata write runs")
+	_, mapped := r.mapping(t)
+	assert.False(t, mapped)
 	assert.Equal(t, "i-2", r.attached.attachmentOf("vol-1").InstanceID)
 }
 
@@ -281,6 +286,7 @@ func TestAttachVolume_AnotherHolderRefusesBeforeThePublish(t *testing.T) {
 	_, err := r.m.AttachVolume(t.Context(), "i-1", "vol-1", "/dev/sdf")
 
 	require.ErrorIs(t, err, errVolumeHeldElsewhere)
+	require.Len(t, r.attached.snapshot(), 1, "a refused claim makes no release")
 	assert.Empty(t, r.qmp.executes())
 	assert.Empty(t, r.mounter.mountedOne)
 	assert.Empty(t, r.mounter.unmountedOne)

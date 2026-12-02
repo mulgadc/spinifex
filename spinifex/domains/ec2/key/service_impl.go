@@ -134,15 +134,8 @@ func (s *KeyServiceImpl) CreateKeyPair(ctx context.Context, input *ec2.CreateKey
 
 	// Check if key already exists in S3
 	keyPath := fmt.Sprintf("keys/%s/%s", accountID, keyName)
-	_, err := s.store.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucketName),
-		Key:    aws.String(keyPath),
-	})
-
-	if err == nil {
-		// Object exists - return duplicate error
-		slog.ErrorContext(ctx, "Key pair already exists", "keyName", keyName)
-		return nil, errDuplicateKeyPair()
+	if err := s.checkKeyPairNameFree(ctx, keyPath, keyName); err != nil {
+		return nil, err
 	}
 
 	// Determine key type (default: ed25519, optional: rsa). This deviates from
@@ -435,6 +428,27 @@ func (s *KeyServiceImpl) storeKeyPairMetadata(ctx context.Context, accountID, ke
 
 // errDuplicateKeyPair is AWS's error for a name already in use, on create and
 // import alike.
+// checkKeyPairNameFree answers Duplicate when the key exists and ServerInternal
+// when the store cannot say, so a failed read never lets a write replace a key.
+func (s *KeyServiceImpl) checkKeyPairNameFree(ctx context.Context, keyPath, keyName string) error {
+	result, err := s.store.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucketName),
+		Key:    aws.String(keyPath),
+	})
+	if err == nil {
+		if cerr := result.Body.Close(); cerr != nil {
+			slog.DebugContext(ctx, "Failed to close key body", "keyName", keyName, "err", cerr)
+		}
+		slog.ErrorContext(ctx, "Key pair already exists", "keyName", keyName)
+		return errDuplicateKeyPair()
+	}
+	if objectstore.IsNoSuchKeyError(err) {
+		return nil
+	}
+	slog.ErrorContext(ctx, "Failed to check for an existing key pair", "keyName", keyName, "err", err)
+	return errors.New(awserrors.ErrorServerInternal)
+}
+
 func errDuplicateKeyPair() error {
 	return awserrors.Errorf(awserrors.ErrorInvalidKeyPairDuplicate, "The keypair already exists")
 }
@@ -793,6 +807,8 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 	}
 
 	var keyPairs []*ec2.KeyPairInfo
+	// A skipped record may be a named key pair, so it makes NotFound unproven.
+	skippedUnreadable := false
 
 	// Check each .json metadata file
 	for _, obj := range objects {
@@ -821,7 +837,11 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 			Key:    obj.Key,
 		})
 		if err != nil {
+			if objectstore.IsNoSuchKeyError(err) {
+				continue
+			}
 			slog.WarnContext(ctx, "DescribeKeyPairs: skipping metadata the store cannot read", "key", *obj.Key, "err", err)
+			skippedUnreadable = true
 			continue
 		}
 
@@ -831,6 +851,7 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 		}
 		if err != nil {
 			slog.WarnContext(ctx, "DescribeKeyPairs: skipping metadata whose body cannot be read", "key", *obj.Key, "err", err)
+			skippedUnreadable = true
 			continue
 		}
 
@@ -838,6 +859,7 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 		metadata, err := decodeKeyPairMetadata(body)
 		if err != nil {
 			slog.WarnContext(ctx, "DescribeKeyPairs: skipping undecodable metadata", "key", *obj.Key)
+			skippedUnreadable = true
 			continue
 		}
 
@@ -905,6 +927,12 @@ func (s *KeyServiceImpl) DescribeKeyPairs(ctx context.Context, input *ec2.Descri
 			if kp.KeyPairId != nil {
 				foundIDs[*kp.KeyPairId] = true
 			}
+		}
+		missing := slices.ContainsFunc(input.KeyNames, func(n *string) bool { return n != nil && !foundNames[*n] }) ||
+			slices.ContainsFunc(input.KeyPairIds, func(id *string) bool { return id != nil && !foundIDs[*id] })
+		if missing && skippedUnreadable {
+			slog.ErrorContext(ctx, "DescribeKeyPairs: a requested key pair may be an unreadable record")
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		for _, name := range input.KeyNames {
 			if name != nil && !foundNames[*name] {
@@ -981,15 +1009,8 @@ func (s *KeyServiceImpl) ImportKeyPair(ctx context.Context, input *ec2.ImportKey
 
 	// Check if key already exists in S3
 	keyPath := fmt.Sprintf("keys/%s/%s", accountID, keyName)
-	_, err := s.store.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucketName),
-		Key:    aws.String(keyPath),
-	})
-
-	if err == nil {
-		// Object exists - return duplicate error
-		slog.ErrorContext(ctx, "Key pair already exists", "keyName", keyName)
-		return nil, errDuplicateKeyPair()
+	if err := s.checkKeyPairNameFree(ctx, keyPath, keyName); err != nil {
+		return nil, err
 	}
 
 	// The material is stored verbatim and later served to instances as their

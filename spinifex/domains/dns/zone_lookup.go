@@ -10,7 +10,8 @@ import (
 
 // HostsZone reports whether the most specific zone northstar serves for domain
 // or a parent of it passes usable. A zone the caller may not use never falls
-// through to a parent. An unknown answer is false, never an error.
+// through to a parent, and nor does a zone that cannot be read. An unknown answer
+// is false, never an error.
 func HostsZone(cfg *config.Config, domain string, usable func(zone string) bool) bool {
 	zoneCfg, ok := zoneS3Config(cfg)
 	if !ok {
@@ -31,8 +32,11 @@ func HostsZone(cfg *config.Config, domain string, usable func(zone string) bool)
 		zone := strings.Join(labels, ".")
 		_, exists, err := nsconfig.ReadZoneRaw(zoneCfg.s3, zone)
 		if err != nil {
+			// The unread zone may serve the name, so a parent must not decide.
 			slog.Warn("dns: HostsZone lookup failed, treating as not hosted", "zone", zone, "error", err)
-		} else if exists {
+			return false
+		}
+		if exists {
 			return usable(zone)
 		}
 		labels = labels[1:]

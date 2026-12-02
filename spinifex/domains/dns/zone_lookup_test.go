@@ -133,19 +133,19 @@ func TestHostsZone_NeverQueriesBareTLD(t *testing.T) {
 	}
 }
 
-// TestHostsZone_S3ErrorAtOneLevelContinuesToParent asserts a read error on the
-// most specific candidate does not abort the walk — the error is logged and
-// treated as "not hosted" for that candidate only, so a real parent zone one
-// level up is still found.
-func TestHostsZone_S3ErrorAtOneLevelContinuesToParent(t *testing.T) {
+// TestHostsZone_S3ErrorAtOneLevelStopsTheWalk asserts a read error on a more
+// specific zone answers false: that zone may serve the name, so a parent the
+// caller may use must not decide.
+func TestHostsZone_S3ErrorAtOneLevelStopsTheWalk(t *testing.T) {
 	t.Parallel()
 	objects := map[string]string{
 		"example.com.toml": minimalZoneTOML("example.com"),
 	}
 	errorKeys := map[string]bool{"lab.example.com.toml": true}
-	cfg, _ := hostsZoneTestConfig(t, objects, errorKeys)
+	cfg, requested := hostsZoneTestConfig(t, objects, errorKeys)
 
-	assert.True(t, HostsZone(cfg, "lab.example.com", anyZone), "a transient error on one candidate must not hide a real parent zone")
+	assert.False(t, HostsZone(cfg, "www.lab.example.com", anyZone))
+	assert.NotContains(t, *requested, "example.com.toml", "the parent zone must not be read after a child lookup fails")
 }
 
 // TestHostsZone_S3ErrorEverywhereReturnsFalse asserts a lookup failure with no

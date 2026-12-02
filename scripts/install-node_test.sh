@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests remote_join_cmd and init_env from install-node.sh: the join token reaches spx only on
 # stdin, so sudo's log never holds it; other values arrive as plain arguments even when they
-# hold shell syntax; and a SPINIFEX_EBS_PROVIDER that is not a provider name is refused.
+# hold shell syntax; a SPINIFEX_EBS_PROVIDER that is not a provider name is refused; and the
+# OVN Northbound member check polls until 3 servers are listed.
 # preflight runs this with sh
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
@@ -48,5 +49,31 @@ check "a provider with shell syntax is refused" \
 check "a provider with a space is refused" \
     "$(init_env 'ocibsd $(touch PWNED4)' >/dev/null 2>&1 && echo accepted || echo refused)" refused
 check "no refused value was run as a command" "$(find "$work" -maxdepth 1 -name 'PWNED*' | wc -l | tr -d ' ')" 0
+
+# wait_nb_members: the last Northbound server can be missing for a moment, so
+# the check polls until 3 are listed, and on the deadline prints the last status.
+eval "$(sed -n '/^fail()/p; /^wait_nb_members()/,/^}/p' "$here/install-node.sh")"
+HOSTS=(host1)
+NB_POLL_SLEEP=1
+nb_two=$'Role: leader\nServers:\n    a1 (a1 at tcp:10.0.0.1:6643) (self)\n    b2 (b2 at tcp:10.0.0.2:6643)'
+nb_three="$nb_two"$'\n    c3 (c3 at tcp:10.0.0.3:6643)'
+out() {
+    reads=$(($(cat "$work/nb.reads") + 1))
+    echo "$reads" > "$work/nb.reads"
+    if [ "$reads" -ge "$NB_FULL_AT" ]; then echo "$nb_three"; else echo "$nb_two"; fi
+}
+
+echo 0 > "$work/nb.reads"
+NB_FULL_AT=3 NB_MEMBERS_TIMEOUT=10
+rc=0; ( wait_nb_members ) >/dev/null 2>"$work/nb.err" || rc=$?
+check "a late third server passes" "$rc" 0
+check "the status is read until 3 servers are listed" "$(cat "$work/nb.reads")" 3
+
+echo 0 > "$work/nb.reads"
+NB_FULL_AT=999 NB_MEMBERS_TIMEOUT=0
+rc=0; ( wait_nb_members ) >/dev/null 2>"$work/nb.err" || rc=$?
+check "a missing third server fails at the deadline" "$rc" 1
+check "the failure prints the last status" "$(grep -c 'b2 at tcp' "$work/nb.err")" 1
+check "the failure names the member count" "$(grep -c 'reports 2 cluster members' "$work/nb.err")" 1
 
 [ "$fails" -eq 0 ]

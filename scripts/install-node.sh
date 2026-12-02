@@ -125,6 +125,11 @@ FIREWALL_TIMEOUT=180
 # How long to wait for every ovn-controller to register its chassis.
 CHASSIS_TIMEOUT=120
 
+# How long to wait for the OVN Northbound cluster to list all 3 servers, and the
+# pause between reads.
+NB_MEMBERS_TIMEOUT=120
+NB_POLL_SLEEP=5
+
 # How many times to compare the nodes' JetStream digests, and the pause between.
 # Digests are copied from live stores seconds apart, so one round can catch a
 # write that has reached some replicas and not yet the others.
@@ -795,13 +800,27 @@ echo ""
 ready=$(awk '{for (i = 1; i <= NF; i++) if ($i == "Ready") { c++; break }} END {print c + 0}' <<<"$nodes")
 [ "$ready" -eq "$N" ] || fail "expected $N Ready nodes, got $ready — check journalctl -u 'spinifex-*'"
 
-if [ "$DB_NODES" -eq 3 ]; then
-    status=$(out "${HOSTS[0]}" "sudo ovn-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/status OVN_Northbound")
-    members=$(grep -c ' at tcp:' <<<"$status" || true)
-    [ "$members" -eq 3 ] ||
-        fail "OVN Northbound reports $members cluster members, expected 3 — a standalone
+# wait_nb_members polls the Northbound cluster status until it lists 3 servers,
+# because the last server to join can be missing for a moment after the start.
+# It sets nb_status, and on the deadline prints the last status and fails.
+wait_nb_members() {
+    local elapsed=0 members
+    while :; do
+        nb_status=$(out "${HOSTS[0]}" "sudo ovn-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/status OVN_Northbound")
+        members=$(grep -c ' at tcp:' <<<"$nb_status" || true)
+        [ "$members" -eq 3 ] && return 0
+        [ "$elapsed" -lt "$NB_MEMBERS_TIMEOUT" ] || break
+        sleep "$NB_POLL_SLEEP"
+        elapsed=$((elapsed + NB_POLL_SLEEP))
+    done
+    sed 's/^/  /' <<<"$nb_status" >&2
+    fail "OVN Northbound reports $members cluster members after ${NB_MEMBERS_TIMEOUT}s, expected 3 — a standalone
        database here means --recreate-db did not take on every database node"
-    log "  OVN Northbound: 3 members, $(grep -oiE '^Role: .*' <<<"$status" | head -1)"
+}
+
+if [ "$DB_NODES" -eq 3 ]; then
+    wait_nb_members
+    log "  OVN Northbound: 3 members, $(grep -oiE '^Role: .*' <<<"$nb_status" | head -1)"
 fi
 
 # sb_show — the Southbound contents, read in a way that works on a clustered

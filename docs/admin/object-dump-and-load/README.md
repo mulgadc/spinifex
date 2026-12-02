@@ -139,9 +139,9 @@ Load stopped: 2 objects written, 0 skipped, 1 buckets created. Nothing was delet
 Report: /tmp/spx-s3-load-report-1234567890.json
 ```
 
-The report is in `TMPDIR`. It holds the error, the buckets that load created, each key that it wrote with its `etag` and `version_id`, each key that it skipped, and each key in `uncertain`. The error shows only the scheme and host of an endpoint URL, because the path can hold a token.
+The report is in `TMPDIR`. It holds the error, the buckets that load created, each key that it wrote with its `etag` and `version_id`, each key that it skipped, and each key in `uncertain`. The error shows only the scheme and host of an endpoint URL and hides the message text of an S3 error reply, because they can hold a token. The S3 error code stays.
 
-A key is in `uncertain` when its write failed with no answer from the store, for example because the connection closed. The store can hold that object or not. Load prints the count to stderr. Look at each `uncertain` key in the target store before you continue or undo.
+A key is in `uncertain` when its write failed and the store did not refuse it, for example because the connection closed. The store can hold an object that load wrote, an object that another client wrote, or no object. Load prints the count to stderr. An `uncertain` entry has no ETag, so it does not show that load wrote the object.
 
 ```json
 {
@@ -160,7 +160,7 @@ A key is in `uncertain` when its write failed with no answer from the store, for
 Use the report to continue or to undo the load:
 
 - **To continue,** correct the cause and run the same load again with `--skip-existing`. Load skips the keys that it wrote before and writes the remaining keys.
-- **To undo,** delete the keys in `written` and the `uncertain` keys that you found in the store, then the buckets in `created_buckets`. Before you delete a key, make sure that its ETag (or its version ID in a versioned bucket) is the value in the report. If the value is different, another client replaced the object, and the object is not yours to delete.
+- **To undo,** delete the keys in `written`, then the buckets in `created_buckets`. Before you delete a key, make sure that its ETag (or its version ID in a versioned bucket) is the value in the report. If the value is different, another client replaced the object, and the object is not yours to delete. Do not delete an `uncertain` key because of the report. Delete it only when you have other proof that the load wrote it, for example the object's content and the store's access log.
 
 ## Filters
 
@@ -262,7 +262,7 @@ Load reports any other archive as incomplete or corrupt.
 - **One account.** `ListBuckets` returns the buckets of your credential's account only. Load creates buckets in the account of the loading credential. To copy more than one account, do one dump for each account.
 - **Current objects only.** An archive holds the current version of each object, its content type and its user metadata. It holds no earlier versions, versioning state, bucket policies, ACLs, tags, lifecycle rules or encryption settings.
 - **5 GiB on AWS.** Load writes each object with one `PutObject`. AWS accepts at most 5 GiB in one `PutObject`, so a larger object stops the load with the S3 error. Predastore has no such limit.
-- **Keys that end in `/` on Predastore.** Predastore writes the key `dir/` as `dir`. When the target is this cluster's Predastore, load refuses an archive that selects a key that ends in `/`, before it writes anything. Add `--exclude "*/"` to load the other keys. With `--endpoint-url`, load cannot find the type of the store, so it does not refuse these keys. If the endpoint is a Predastore, add `--exclude "*/"` yourself.
+- **Keys that end in `/`.** Predastore writes the key `dir/` as `dir`. Load refuses an archive that selects a key that ends in `/`, before it writes anything. Add `--exclude "*/"` to load the other keys. With `--endpoint-url`, load cannot find the type of the store, so it also refuses these keys. If you know that the endpoint keeps the final `/`, for example AWS S3, add `--endpoint-keeps-trailing-slash` to load them. On this cluster's Predastore, load always refuses them.
 - **Memory.** Dump and load keep the object list in memory, about 200 bytes for each object.
 
 ## Troubleshooting
@@ -279,9 +279,9 @@ The target store holds one or more of the keys. Use `--rename` to load into a ne
 
 The store does not create buckets for load, for example an S3 store in `us-east-1`. Create the named buckets, then run the load again. See [Buckets in us-east-1](#buckets-in-us-east-1).
 
-### Load Stops with "the store drops the final / of a key"
+### Load Stops with "the store can drop the final / of a key"
 
-The archive has keys that end in `/`, for example directory markers from AWS, and the target is this cluster's Predastore. The error lists the keys. Add `--exclude "*/"` to load the other keys. See [Limits](#limits).
+The archive has keys that end in `/`, for example directory markers from AWS. The error lists the keys. Add `--exclude "*/"` to load the other keys. With `--endpoint-url` and an endpoint that keeps the final `/`, add `--endpoint-keeps-trailing-slash`. See [Limits](#limits).
 
 ### Load Stops with "no space left on device"
 

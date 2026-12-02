@@ -199,7 +199,7 @@ func runS3DumpLoad(t *testing.T, fix *Fixture) {
 	writeSlashArchive(t, slashArchive)
 	res = runSpx(t, nil, "admin", "s3", "load", slashArchive, "--rename", "slash:"+slashCopy)
 	assert.NotEqual(t, 0, res.code)
-	assert.Contains(t, res.stderr, "the store drops the final / of a key")
+	assert.Contains(t, res.stderr, "the store can drop the final / of a key")
 	assert.Contains(t, res.stderr, "slash/dir/")
 	_, err = cli.HeadBucket(&s3.HeadBucketInput{Bucket: aws.String(slashCopy)})
 	require.Error(t, err, "the refused load creates no bucket")

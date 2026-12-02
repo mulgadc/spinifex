@@ -20,8 +20,8 @@ import (
 var ErrConflict = errors.New("target objects exist")
 
 // ErrTrailingSlash is returned when the load selects a key that ends in "/"
-// and the store would write it under another key.
-var ErrTrailingSlash = errors.New("the store drops the final / of a key")
+// and the store can write it under another key.
+var ErrTrailingSlash = errors.New("the store can drop the final / of a key")
 
 // LoadOptions selects what a load writes and where.
 type LoadOptions struct {
@@ -35,7 +35,7 @@ type LoadOptions struct {
 	ReportDir string
 	// Now gives the report time. Nil uses time.Now.
 	Now func() time.Time
-	// DropsTrailingSlash is set for a store that writes the key "dir/" as
+	// DropsTrailingSlash is set for a store that can write the key "dir/" as
 	// "dir". Load then refuses a selected key that ends in "/".
 	DropsTrailingSlash bool
 }
@@ -65,8 +65,8 @@ type LoadReport struct {
 	CreatedBuckets []string        `json:"created_buckets"`
 	Written        []WrittenObject `json:"written"`
 	Skipped        []SkippedKey    `json:"skipped"`
-	// Uncertain lists the writes that failed with no definite answer. The
-	// store can hold them, so check each one.
+	// Uncertain lists the writes that failed with no definite refusal. The
+	// store can hold them, but an entry does not prove that load wrote it.
 	Uncertain []UncertainKey `json:"uncertain"`
 	// ReportPath is the file that the report was written to, if any.
 	ReportPath string `json:"-"`
@@ -415,6 +415,8 @@ func loadObject(ctx context.Context, store objectprovider.ObjectStore, obj *Obje
 		return nil
 	case errors.Is(err, objectprovider.ErrPreconditionFailed):
 		return fmt.Errorf("put %s/%s: another client wrote it during the load: %w", p.Bucket, p.Key, err)
+	case refused(err):
+		return fmt.Errorf("put %s/%s: %w", p.Bucket, p.Key, err)
 	default:
 		rep.Uncertain = append(rep.Uncertain, UncertainKey{Bucket: p.Bucket, Key: p.Key})
 		return fmt.Errorf("put %s/%s: %w", p.Bucket, p.Key, err)
@@ -437,4 +439,18 @@ func writeReport(dir string, rep *LoadReport) (string, error) {
 		return "", err
 	}
 	return filepath.Clean(f.Name()), nil
+}
+
+// refused reports an error with which the store refused the write, so the
+// object was not written.
+func refused(err error) bool {
+	for _, e := range []error{
+		objectprovider.ErrAccessDenied, objectprovider.ErrInvalidArgument,
+		objectprovider.ErrNoSuchBucket, objectprovider.ErrUnsupportedOperation,
+	} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }

@@ -151,6 +151,7 @@ for rule in '(filecon "/var/lib/spinifex/uefi" dir (system_u object_r virt_image
     '(type spinifex_nbd_t)' \
     '(roletype system_r spinifex_nbd_t)' \
     '(allow unconfined_service_t spinifex_nbd_t (process (transition)))' \
+    '(allow unconfined_service_t spinifex_nbd_t (process2 (nnp_transition)))' \
     '(allow spinifex_nbd_t bin_t (file (entrypoint)))' \
     '(allow svirt_t spinifex_nbd_t (unix_stream_socket (connectto)))'; do
     if grep -qxF "$rule" "$BUILD/selinux/spinifex.cil"; then

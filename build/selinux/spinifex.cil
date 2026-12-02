@@ -47,6 +47,9 @@
 (typeattributeset x_domain (spinifex_nbd_t))
 (typeattributeset xserver_unconfined_type (spinifex_nbd_t))
 (allow unconfined_service_t spinifex_nbd_t (process (transition)))
+; spinifex-viperblock runs with NoNewPrivileges, so the change of domain needs
+; nnp_transition as well.
+(allow unconfined_service_t spinifex_nbd_t (process2 (nnp_transition)))
 (allow spinifex_nbd_t bin_t (file (entrypoint)))
 
 ; Guest QEMU connects only to the nbdkit sockets, not to other unconfined services.

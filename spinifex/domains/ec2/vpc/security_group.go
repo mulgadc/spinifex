@@ -387,7 +387,7 @@ func (s *VPCServiceImpl) validateSGRuleReferences(ctx context.Context, accountID
 		}
 		entry, err := s.sgKV.Get(ctx, kvstore.AccountKey(accountID, r.SourceSG))
 		if err != nil {
-			return sgNotFoundError(r.SourceSG)
+			return kvReadError(err, sgNotFoundError(r.SourceSG))
 		}
 		var rec SecurityGroupRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
@@ -652,9 +652,12 @@ func (s *VPCServiceImpl) DescribeSecurityGroups(ctx context.Context, input *ec2.
 		}
 
 		entry, err := s.sgKV.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue // deleted after Keys()
+		}
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to get security group record", "key", key, "error", err)
-			continue
+			slog.ErrorContext(ctx, "Failed to get security group record", "key", key, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record SecurityGroupRecord
@@ -1228,7 +1231,7 @@ func (s *VPCServiceImpl) loadSGRecord(ctx context.Context, accountID, groupId st
 	key := kvstore.AccountKey(accountID, groupId)
 	entry, err := s.sgKV.Get(ctx, key)
 	if err != nil {
-		return "", nil, nil, sgNotFoundError(groupId)
+		return "", nil, nil, kvReadError(err, sgNotFoundError(groupId))
 	}
 	var record SecurityGroupRecord
 	if err := json.Unmarshal(entry.Value(), &record); err != nil {
@@ -1433,7 +1436,7 @@ func (s *VPCServiceImpl) updateSGRuleDescriptions(ctx context.Context, accountID
 	key := kvstore.AccountKey(accountID, req.groupId)
 	entry, err := s.sgKV.Get(ctx, key)
 	if err != nil {
-		return sgNotFoundError(req.groupId)
+		return kvReadError(err, sgNotFoundError(req.groupId))
 	}
 
 	var record SecurityGroupRecord
@@ -1626,7 +1629,7 @@ func (s *VPCServiceImpl) ModifySecurityGroupRules(ctx context.Context, input *ec
 
 	entry, err := s.sgKV.Get(ctx, key)
 	if err != nil {
-		return nil, sgNotFoundError(groupId)
+		return nil, kvReadError(err, sgNotFoundError(groupId))
 	}
 
 	var record SecurityGroupRecord

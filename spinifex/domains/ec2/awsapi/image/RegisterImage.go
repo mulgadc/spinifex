@@ -66,6 +66,10 @@ func ValidateRegisterImageInput(input *ec2.RegisterImageInput) error {
 	if aws.StringValue(input.TpmSupport) != "" {
 		return unsupportedParam("TpmSupport", *input.TpmSupport)
 	}
+	// The value is a variable store of up to 64 KB, so the message omits it.
+	if aws.StringValue(input.UefiData) != "" {
+		return awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "The parameter UefiData is not supported.")
+	}
 	if aws.StringValue(input.ImdsSupport) != "" {
 		return unsupportedParam("ImdsSupport", *input.ImdsSupport)
 	}

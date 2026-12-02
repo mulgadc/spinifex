@@ -812,8 +812,9 @@ func TestRestoreInstances_StoppingFinalizedToStopped(t *testing.T) {
 
 	// Simulate: daemon was running, instance was in StateStopping, daemon crashed.
 	daemon.vmMgr.Insert(&vm.VM{
-		ID:     "i-restore-stop",
-		Status: vm.StateStopping,
+		ID:           "i-restore-stop",
+		Status:       vm.StateStopping,
+		DesiredState: vm.DesiredStopped,
 	})
 	require.NoError(t, daemon.WriteState())
 
@@ -967,7 +968,7 @@ func TestRestoreInstances_MixedStates(t *testing.T) {
 	daemon := createDaemonWithJetStream(t)
 
 	daemon.vmMgr.Insert(&vm.VM{
-		ID: "i-mix-stopping", Status: vm.StateStopping,
+		ID: "i-mix-stopping", Status: vm.StateStopping, DesiredState: vm.DesiredStopped,
 	})
 	daemon.vmMgr.Insert(&vm.VM{
 		ID: "i-mix-shutting", Status: vm.StateShuttingDown,
@@ -1019,7 +1020,7 @@ func TestRestoreInstances_StatePersistsAfterRecovery(t *testing.T) {
 	daemon := createDaemonWithJetStream(t)
 
 	daemon.vmMgr.Insert(&vm.VM{
-		ID: "i-persist-stop", Status: vm.StateStopping,
+		ID: "i-persist-stop", Status: vm.StateStopping, DesiredState: vm.DesiredStopped,
 	})
 	daemon.vmMgr.Insert(&vm.VM{
 		ID: "i-persist-shut", Status: vm.StateShuttingDown,

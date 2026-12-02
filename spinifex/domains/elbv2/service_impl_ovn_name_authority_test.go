@@ -3,6 +3,7 @@ package elbv2
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,13 +109,16 @@ func TestOVNFixtureName_SharedClaimTakeover(t *testing.T) {
 		row      []byte
 		retained bool
 	}{
-		"sealed fixture owner":      {populated, true},
-		"marked fixture owner":      {withMark("true"), true},
-		"null deletion field":       {withMark("null"), true},
-		"false deletion field":      {withMark("false"), true},
-		"expired timestamped claim": {timestamped, false},
-		"bare legacy claim":         {[]byte(applianceID), false},
-		"expired pending fixture":   {pending, false},
+		"sealed fixture owner":       {populated, true},
+		"marked fixture owner":       {withMark("true"), true},
+		"null deletion field":        {withMark("null"), true},
+		"false deletion field":       {withMark("false"), true},
+		"sealed alias":               {[]byte(strings.Replace(string(populated), `"sealed":true`, `"Sealed":true`, 1)), true},
+		"null deletion alias":        {[]byte(strings.Replace(string(populated), `"sealed":true`, `"Sealed":true,"Deleting":null`, 1)), true},
+		"conflicting deletion alias": {[]byte(strings.Replace(string(populated), `"sealed":true`, `"sealed":true,"deleting":true,"Deleting":false`, 1)), true},
+		"expired timestamped claim":  {timestamped, false},
+		"bare legacy claim":          {[]byte(applianceID), false},
+		"expired pending fixture":    {pending, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h.putNameRow("ovn-nlb", tc.row)

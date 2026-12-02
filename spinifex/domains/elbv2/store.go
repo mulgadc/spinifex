@@ -113,14 +113,34 @@ func LBNameKey(name, accountID string) string {
 // owner, which holds its name at any age.
 var errLBNameRetained = errors.New("elbv2: LB name retained by a fixture owner")
 
-// fixtureRetained is true for a sealed fixture owner row, or any row that has
-// a deletion field, whatever its value.
+// fixtureLifecycleKeys are the owner members that decide whether a name row
+// is live, sealed or marked for deletion.
+var fixtureLifecycleKeys = []string{"deleting", "sealed"}
+
+// fixtureLifecycle reads a name row's members. alias is true when a lifecycle
+// member has a key other than its exact name that Go still decodes into it.
+func fixtureLifecycle(raw []byte) (row map[string]json.RawMessage, alias bool, err error) {
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return nil, false, err
+	}
+	for k := range row {
+		for _, name := range fixtureLifecycleKeys {
+			if k != name && strings.EqualFold(k, name) {
+				alias = true
+			}
+		}
+	}
+	return row, alias, nil
+}
+
+// fixtureRetained is true for a sealed fixture owner row, a row with a
+// deletion field whatever its value, or a row with a lifecycle key alias.
 func fixtureRetained(raw []byte) bool {
-	var row map[string]json.RawMessage
-	if json.Unmarshal(raw, &row) != nil {
+	row, alias, err := fixtureLifecycle(raw)
+	if err != nil {
 		return false
 	}
-	if _, ok := row["deleting"]; ok {
+	if _, ok := row["deleting"]; ok || alias {
 		return true
 	}
 	var sealed bool

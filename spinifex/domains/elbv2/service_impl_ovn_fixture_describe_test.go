@@ -278,7 +278,7 @@ func TestOVNFixtureDelete_MarksSealedRootAndKeepsParents(t *testing.T) {
 
 	close(src.resume)
 	loop.trigger <- struct{}{}
-	require.Eventually(t, func() bool { return src.count() >= 2 }, nextPassDeadline, 10*time.Millisecond, "a later pass reads the marked owner")
+	require.Eventually(t, func() bool { return src.completed() >= 2 }, nextPassDeadline, 10*time.Millisecond, "a later pass completes its read of the marked owner")
 	loop.stop()
 	obs.requireNone(t)
 	assert.Equal(t, marked, h.state(KVBucketELBv2))

@@ -110,11 +110,14 @@ func decodeFixtureOwner(raw []byte) (fixtureOwner, error) {
 	if err := json.Unmarshal(raw, &owner); err != nil {
 		return fixtureOwner{}, fmt.Errorf("%w: %w", errFixtureClaimMalformed, err)
 	}
-	// The mark is stored only as true, so null, false or any other value is
-	// malformed evidence and never reads as a live owner.
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	// The mark is stored only as true under its exact key. Any other value or a
+	// lifecycle key alias is malformed evidence and never reads as live.
+	fields, alias, err := fixtureLifecycle(raw)
+	if err != nil {
 		return fixtureOwner{}, fmt.Errorf("%w: %w", errFixtureClaimMalformed, err)
+	}
+	if alias {
+		return fixtureOwner{}, fmt.Errorf("%w: lifecycle key alias", errFixtureClaimMalformed)
 	}
 	if mark, ok := fields["deleting"]; ok && string(mark) != "true" {
 		return fixtureOwner{}, fmt.Errorf("%w: deletion mark %s", errFixtureClaimMalformed, mark)

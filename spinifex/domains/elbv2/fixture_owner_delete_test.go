@@ -534,10 +534,15 @@ func TestFixtureOwnerDelete_DecodeShapes(t *testing.T) {
 		"null mark":                     []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"deleting":null`, 1)),
 		"false mark":                    []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"deleting":false`, 1)),
 		"string mark":                   []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"deleting":"true"`, 1)),
+		"conflicting mark alias":        []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"deleting":true,"Deleting":false`, 1)),
+		"null mark alias":               []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"Deleting":null`, 1)),
+		"true mark alias":               []byte(strings.Replace(string(owner(3, true, true, l)), `"deleting":true`, `"DELETING":true`, 1)),
+		"sealed alias":                  []byte(strings.Replace(string(owner(2, true, false, l)), `"sealed":true`, `"Sealed":true`, 1)),
+		"folded sealed alias":           []byte(strings.Replace(string(owner(2, true, false, l)), `"sealed":true`, "\"\u017fealed\":true", 1)),
 	}
 	for name, raw := range malformed {
 		_, err := decodeFixtureOwner(raw)
-		require.ErrorIs(t, err, errFixtureClaimMalformed, name)
+		assert.ErrorIs(t, err, errFixtureClaimMalformed, name)
 	}
 }
 

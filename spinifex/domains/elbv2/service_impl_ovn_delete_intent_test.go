@@ -1,11 +1,15 @@
 package elbv2
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -45,11 +49,71 @@ func TestOVNFixtureDelete_HeldSampleRefusesRetiredCandidate(t *testing.T) {
 	marked := h.state(KVBucketELBv2)
 	close(src.resume)
 	loop.trigger <- struct{}{}
-	require.Eventually(t, func() bool { return src.count() >= 3 }, nextPassDeadline, 10*time.Millisecond, "a later pass reads the marked owner")
+	require.Eventually(t, func() bool { return src.completed() >= 3 }, nextPassDeadline, 10*time.Millisecond, "a later pass completes its read of the marked owner")
 	loop.stop()
 	obs.requireNone(t)
 	assert.Zero(t, store.readCount(), "no pass reached its lease check")
 	assert.Equal(t, marked, h.state(KVBucketELBv2))
+	assert.Zero(t, ipamKV.writeCount(), "the stage writes no IPAM")
+	h.requireOneVIP(p.root.LoadBalancerID, p.vip)
+}
+
+// heldWriter stops an elected pass after both samples match and before the
+// final recheck, then runs the stage's real recheck and keeps its result.
+type heldWriter struct {
+	reached chan struct{}
+	resume  chan struct{}
+	done    chan struct{}
+	calls   atomic.Int32
+	got     reconcile.NLBCandidate
+	result  error
+}
+
+var _ reconcile.NLBWriter = (*heldWriter)(nil)
+
+func (w *heldWriter) WriteNLB(ctx context.Context, c reconcile.NLBCandidate, _ reconcile.NLBGrant, recheck func(context.Context) error) error {
+	if w.calls.Add(1) != 1 {
+		return errors.New("held writer called again")
+	}
+	w.got = c
+	close(w.reached)
+	select {
+	case <-w.resume:
+	case <-ctx.Done():
+		w.result = ctx.Err()
+		close(w.done)
+		return w.result
+	}
+	w.result = recheck(ctx)
+	close(w.done)
+	return w.result
+}
+
+// A delete that commits after both live samples match is refused by the
+// stage's own final recheck, before any write.
+func TestOVNFixtureDelete_FinalRecheckRefusesMarkedOwner(t *testing.T) {
+	h := newOVNCreateHarness(t)
+	p := h.projected(true)
+	h.restart()
+	ipamKV := h.openVIPs()
+	live := *h.owner("ovn-nlb")
+	fixture := &fixtureNLBSource{svc: h.svc, arn: p.root.LoadBalancerArn, accountID: testAccountID}
+	w := &heldWriter{reached: make(chan struct{}), resume: make(chan struct{}), done: make(chan struct{})}
+	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(h.js), reconcile.KeyVPCDReconcile, "vpcd-a")
+	h.warmSync()
+	trigger, stop := h.drift(networkReconciler(t, &reconcile.NLBStage{Source: fixture, Writer: w}), lease)
+	trigger <- struct{}{}
+	awaitClosed(t, w.reached, "the writer of the elected pass")
+	assert.Equal(t, live.Root.LoadBalancerID, w.got.LoadBalancerID)
+	assert.Equal(t, live.OwnerRevision, w.got.OwnerRevision, "the pass holds the live owner")
+
+	require.NoError(t, h.deleteLB(p.root.LoadBalancerArn, testAccountID))
+	require.True(t, h.owner("ovn-nlb").Deleting)
+	close(w.resume)
+	awaitClosed(t, w.done, "the final recheck")
+	stop()
+	assert.ErrorContains(t, w.result, "candidate changed", "the final recheck refuses the marked owner")
+	assert.Equal(t, int32(1), w.calls.Load())
 	assert.Zero(t, ipamKV.writeCount(), "the stage writes no IPAM")
 	h.requireOneVIP(p.root.LoadBalancerID, p.vip)
 }
@@ -143,35 +207,37 @@ func TestOVNFixtureDelete_MarkedOwnerAPIResults(t *testing.T) {
 	for name, tc := range map[string]struct {
 		call func() error
 		code string
+		// ops, when set, is the exact ELBv2 call list.
+		ops []string
 	}{
 		"Create with the same settings": {func() error {
 			_, err := h.create(h.input("ovn-nlb", h.subnetID, h.groups[0]))
 			return err
-		}, awserrors.ErrorELBv2DuplicateLoadBalancer},
+		}, awserrors.ErrorELBv2DuplicateLoadBalancer, nil},
 		"Create with other settings": {func() error {
 			_, err := h.create(h.input("ovn-nlb", h.subnetID, h.groups[1]))
 			return err
-		}, awserrors.ErrorELBv2DuplicateLoadBalancer},
+		}, awserrors.ErrorELBv2DuplicateLoadBalancer, nil},
 		"Describe": {func() error {
 			_, err := h.describe(testAccountID, byARN(lbArn))
 			return err
-		}, awserrors.ErrorELBv2LoadBalancerNotFound},
+		}, awserrors.ErrorELBv2LoadBalancerNotFound, nil},
 		"CreateListener": {func() error {
 			_, err := h.listener(listenerInput(lbArn, tgArn, 80))
 			return err
-		}, awserrors.ErrorELBv2LoadBalancerNotFound},
+		}, awserrors.ErrorELBv2LoadBalancerNotFound, nil},
 		"DeleteListener of the retained listener": {func() error {
 			_, err := h.svc.DeleteListener(ctx, &elbv2.DeleteListenerInput{ListenerArn: aws.String(listenerArn)}, testAccountID)
 			return err
-		}, ""},
+		}, "", []string{"LeaderGet " + LBNameKey("ovn-nlb", testAccountID)}},
 		"DeleteListener of another listener": {func() error {
 			other := resourcearn.FormatELBv2Listener(fixtureRegion, testAccountID, owner.Root.Name, owner.Root.LoadBalancerID, "ffff000000000006", owner.Root.Type)
 			_, err := h.svc.DeleteListener(ctx, &elbv2.DeleteListenerInput{ListenerArn: aws.String(other)}, testAccountID)
 			return err
-		}, ""},
-		"RegisterTargets":          {func() error { return h.register(tgArn, tuple(h.running(2), 0)) }, awserrors.ErrorELBv2InvalidConfigurationRequest},
-		"DeregisterTargets":        {func() error { return h.deregister(tgArn, tuple(a, 0)) }, awserrors.ErrorELBv2InvalidConfigurationRequest},
-		"DeleteLoadBalancer again": {func() error { return h.deleteLB(lbArn, testAccountID) }, ""},
+		}, "", nil},
+		"RegisterTargets":          {func() error { return h.register(tgArn, tuple(h.running(2), 0)) }, awserrors.ErrorELBv2InvalidConfigurationRequest, nil},
+		"DeregisterTargets":        {func() error { return h.deregister(tgArn, tuple(a, 0)) }, awserrors.ErrorELBv2InvalidConfigurationRequest, nil},
+		"DeleteLoadBalancer again": {func() error { return h.deleteLB(lbArn, testAccountID) }, "", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h.takeOps()
@@ -181,6 +247,9 @@ func TestOVNFixtureDelete_MarkedOwnerAPIResults(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				requireFenceCode(t, err, tc.code)
+			}
+			if tc.ops != nil {
+				assert.Equal(t, tc.ops, h.elbKV.take(), "only the named owner read, with no listener read")
 			}
 			h.requireNoEffects(elbBefore, sideBefore)
 			assert.Empty(t, h.instance.take(), "no instance read")

@@ -3134,30 +3134,18 @@ func volumeHeldElsewhereError(err error) error {
 		awserrors.Errorf(awserrors.ErrorIncorrectState, "%s", err.Error()))
 }
 
-// restoreClaimAttempts bounds the write-back of a claimed instance. Vars so
-// tests do not wait on the backoff.
-var (
-	restoreClaimAttempts = 3
-	restoreClaimBackoff  = 200 * time.Millisecond
-)
-
-// restoreClaimedStoppedInstance writes a claimed instance back as stopped after
-// a failed start, so a later StartInstances can claim it again. It retries,
-// because no start can take a record left claimed; a final failure is logged.
+// restoreClaimedStoppedInstance writes instance back to the shared
+// stopped-instance store after a downstream failure that follows a
+// successful ClaimStoppedInstance (which already removed it), so the claim
+// does not silently lose the instance. Best-effort: the caller already has
+// an error to return, so a restore failure is logged, not surfaced — the
+// instance is still safely stopped in the local vm.Manager's view (it was
+// never inserted, or was removed again above).
 func (s *InstanceServiceImpl) restoreClaimedStoppedInstance(ctx context.Context, instance *vm.VM) {
-	var err error
-	for attempt := range restoreClaimAttempts {
-		if attempt > 0 {
-			time.Sleep(restoreClaimBackoff * time.Duration(attempt))
-		}
-		if err = s.stoppedStore.WriteStoppedInstance(instance.ID, instance); err == nil {
-			return
-		}
-		slog.WarnContext(ctx, "StartStoppedInstance: write-back of claimed instance failed, retrying",
-			"instanceId", instance.ID, "attempt", attempt+1, "err", err)
+	if err := s.stoppedStore.WriteStoppedInstance(instance.ID, instance); err != nil {
+		slog.ErrorContext(ctx, "StartStoppedInstance: failed to restore claimed instance to shared KV after downstream failure",
+			"instanceId", instance.ID, "err", err)
 	}
-	slog.ErrorContext(ctx, "StartStoppedInstance: failed to restore claimed instance to shared KV after downstream failure",
-		"instanceId", instance.ID, "err", err)
 }
 
 // TerminateStoppedInstance terminates a stopped instance: deletes its volumes,

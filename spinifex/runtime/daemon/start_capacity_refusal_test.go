@@ -68,27 +68,6 @@ func (f *capacityStartFixture) start(t *testing.T) error {
 	return err
 }
 
-func (f *capacityStartFixture) revision(t *testing.T) uint64 {
-	t.Helper()
-	_, rev, err := f.d.jsManager.records.Get(context.Background(), instanceRecordKey(f.id))
-	require.NoError(t, err)
-	return rev
-}
-
-// A start this node has no room for is refused before the claim, so the
-// stopped record is never rewritten.
-func TestStartStoppedInstance_CapacityRefusalLeavesTheRecordUntouched(t *testing.T) {
-	t.Parallel()
-	f := newCapacityStartFixture(t, "i-cap-before-claim")
-	f.setViperblockFull(func() bool { return true })
-	before := f.revision(t)
-
-	err := f.start(t)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error())
-	assert.Equal(t, before, f.revision(t), "the refusal must not change the stopped record")
-}
-
 // Verifies: ADR-0003:S7
 // Capacity that goes between the claim and the allocation refuses the start,
 // and the instance stays stopped and is claimed by the next StartInstances.

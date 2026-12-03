@@ -197,7 +197,7 @@ jobs:
         with:
           client-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          repositories: mulga,spinifex,predastore,viperblock,northstar,bluebottle
+          repositories: mulga
           permission-contents: read
 
       - uses: actions/checkout@v7.0.1
@@ -209,16 +209,17 @@ jobs:
           path: mulga
 
       # The cluster is installed from every sub-repo's dev, as the dev-prod runbook does.
+      # The sub-repos are public, so the job's own token reads them; the App is on mulga only.
       - uses: actions/checkout@v7.0.1
-        with: { repository: mulgadc/spinifex, ref: dev, token: "${{ steps.app-token.outputs.token }}", persist-credentials: false, path: mulga/spinifex }
+        with: { repository: mulgadc/spinifex, ref: dev, persist-credentials: false, path: mulga/spinifex }
       - uses: actions/checkout@v7.0.1
-        with: { repository: mulgadc/predastore, ref: dev, token: "${{ steps.app-token.outputs.token }}", persist-credentials: false, path: mulga/predastore }
+        with: { repository: mulgadc/predastore, ref: dev, persist-credentials: false, path: mulga/predastore }
       - uses: actions/checkout@v7.0.1
-        with: { repository: mulgadc/viperblock, ref: dev, token: "${{ steps.app-token.outputs.token }}", persist-credentials: false, path: mulga/viperblock }
+        with: { repository: mulgadc/viperblock, ref: dev, persist-credentials: false, path: mulga/viperblock }
       - uses: actions/checkout@v7.0.1
-        with: { repository: mulgadc/northstar, ref: dev, token: "${{ steps.app-token.outputs.token }}", persist-credentials: false, path: mulga/northstar }
+        with: { repository: mulgadc/northstar, ref: dev, persist-credentials: false, path: mulga/northstar }
       - uses: actions/checkout@v7.0.1
-        with: { repository: mulgadc/bluebottle, ref: dev, token: "${{ steps.app-token.outputs.token }}", persist-credentials: false, path: mulga/bluebottle }
+        with: { repository: mulgadc/bluebottle, ref: dev, persist-credentials: false, path: mulga/bluebottle }
 
       # The stage id names the record and a path; nothing else reaches the shell unvalidated.
       - name: Check the inputs

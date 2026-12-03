@@ -31,9 +31,9 @@ const (
 	// waited on the silent forwarder, so the fault was not exercised.
 	silentWait = 1400 * time.Millisecond
 
-	// recursionProbe is a WAN name this stage never looks up, so no guest cache
-	// can answer it before northstar's recursive path is back.
-	recursionProbe = "example.com"
+	// recursionProbe is the parent test's WAN target, resolved once more before
+	// the parent looks it up.
+	recursionProbe = "google.com"
 )
 
 var upstreamNameservers = regexp.MustCompile(`(?m)^nameservers\s*=\s*\[(.*)\]\s*$`)
@@ -62,7 +62,9 @@ func runUpstreamFailover(t *testing.T, fix *Fixture, tgt harness.SSHTarget, priv
 			return
 		}
 		// The parent test resolves a WAN name as soon as this stage returns.
-		if err := waitForRecursion(tgt, recursionProbe, 60*time.Second); err != nil {
+		failed, took, err := waitForRecursion(tgt, recursionProbe, 60*time.Second)
+		harness.Detail(t, "restore_probe", recursionProbe, "failed_probes", failed, "took_ms", took.Milliseconds())
+		if err != nil {
 			t.Errorf("northstar did not resolve %s after the restore: %v", recursionProbe, err)
 		}
 	})
@@ -160,19 +162,20 @@ func restartNorthstar() error {
 	return nil
 }
 
-// waitForRecursion polls until the guest resolves name. One deadline bounds the
-// loop and every SSH probe, so the wait never outlasts timeout.
-func waitForRecursion(tgt harness.SSHTarget, name string, timeout time.Duration) error {
+// waitForRecursion polls until the guest resolves name and reports the failed
+// probes before it did. One deadline bounds the loop and every SSH probe.
+func waitForRecursion(tgt harness.SSHTarget, name string, timeout time.Duration) (int, time.Duration, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	for {
+	start := time.Now()
+	for failed := 0; ; failed++ {
 		_, err := harness.RunGuestSSH(ctx, tgt, "getent ahostsv4 "+name)
 		if err == nil {
-			return nil
+			return failed, time.Since(start), nil
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return failed + 1, time.Since(start), err
 		case <-time.After(2 * time.Second):
 		}
 	}

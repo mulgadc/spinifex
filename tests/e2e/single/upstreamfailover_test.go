@@ -3,6 +3,7 @@
 package single
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -29,6 +30,10 @@ const (
 	// northstar's per-forwarder budget: a first lookup faster than this never
 	// waited on the silent forwarder, so the fault was not exercised.
 	silentWait = 1400 * time.Millisecond
+
+	// recursionProbe is a WAN name this stage never looks up, so no guest cache
+	// can answer it before northstar's recursive path is back.
+	recursionProbe = "example.com"
 )
 
 var upstreamNameservers = regexp.MustCompile(`(?m)^nameservers\s*=\s*\[(.*)\]\s*$`)
@@ -54,6 +59,11 @@ func runUpstreamFailover(t *testing.T, fix *Fixture, tgt harness.SSHTarget, priv
 	t.Cleanup(func() {
 		if err := restoreNorthstarConfig(); err != nil {
 			t.Errorf("restore %s: %v", northstarConfigPath, err)
+			return
+		}
+		// The parent test resolves a WAN name as soon as this stage returns.
+		if err := waitForRecursion(tgt, recursionProbe, 60*time.Second); err != nil {
+			t.Errorf("northstar did not resolve %s after the restore: %v", recursionProbe, err)
 		}
 	})
 	require.NoError(t, writeNorthstarConfig(strings.Replace(original, m[0], line, 1)))
@@ -148,6 +158,24 @@ func restartNorthstar() error {
 		return fmt.Errorf("%s is %q after restart", northstarUnit, state)
 	}
 	return nil
+}
+
+// waitForRecursion polls until the guest resolves name. One deadline bounds the
+// loop and every SSH probe, so the wait never outlasts timeout.
+func waitForRecursion(tgt harness.SSHTarget, name string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		_, err := harness.RunGuestSSH(ctx, tgt, "getent ahostsv4 "+name)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func sudoRun(argv ...string) error {

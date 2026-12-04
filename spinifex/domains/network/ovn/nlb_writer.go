@@ -68,6 +68,8 @@ func NLBDatabaseModel() (model.ClientDBModel, error) {
 		"Logical_Router_Port":         &nbdb.LogicalRouterPort{},
 		"Logical_Router_Static_Route": &nbdb.LogicalRouterStaticRoute{},
 		"Gateway_Chassis":             &nbdb.GatewayChassis{},
+		"Load_Balancer_Group":         &NLBLoadBalancerGroup{},
+		"NAT":                         &NLBNAT{},
 	})
 }
 

@@ -6,6 +6,8 @@ package elbv2
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +39,51 @@ func (g *gatedReceiver) unpublished() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.unpublishes
+}
+
+func (g *gatedReceiver) Retire(ctx context.Context, r ovn.NLBRetire) error {
+	g.mu.Lock()
+	g.retires++
+	g.mu.Unlock()
+	return g.NLBWriter.Retire(ctx, r)
+}
+
+func (g *gatedReceiver) retired() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.retires
+}
+
+// ReadPortGroups holds after the first read when holdGroups is set. It is the
+// last read a retirement of a policed mapping prepares before its recheck.
+func (g *gatedReceiver) ReadPortGroups(ctx context.Context, name string) ([]nbdb.PortGroup, error) {
+	g.mu.Lock()
+	g.groupReads++
+	n := g.groupReads
+	g.mu.Unlock()
+	groups, err := g.NLBWriter.ReadPortGroups(ctx, name)
+	if n == 1 && g.holdGroups {
+		g.wait(ctx)
+	}
+	return groups, err
+}
+
+// lostRetire commits through the real receiver and then loses the first
+// successful retirement result.
+type lostRetire struct {
+	*gatedReceiver
+
+	dropped atomic.Bool
+}
+
+var _ reconcile.NLBReceiver = (*lostRetire)(nil)
+
+func (l *lostRetire) Retire(ctx context.Context, r ovn.NLBRetire) error {
+	err := l.gatedReceiver.Retire(ctx, r)
+	if err == nil && l.dropped.CompareAndSwap(false, true) {
+		return fmt.Errorf("%w: result lost after the commit", ovn.ErrNLBWriteUnknown)
+	}
+	return err
 }
 
 // lostUnpublish commits through the real receiver and then loses the first
@@ -122,6 +169,63 @@ func unpublishedStamp(scope string, wd reconcile.NLBWithdrawal, grant reconcile.
 	}
 }
 
+func withdrawnStamp(scope string, wd reconcile.NLBWithdrawal, grant reconcile.NLBGrant) map[string]string {
+	s := unpublishedStamp(scope, wd, grant)
+	s["spinifex:nlb_state"] = "withdrawn"
+	return s
+}
+
+// requireWithdrawn asserts the router stamp of wd under grant with no
+// attachment, no owned row, the VIP closed, the owned rows detached from the
+// shared parents of installed, and the control rows unchanged.
+func (l *nlbLab) requireWithdrawn(s, installed labState, c *reconcile.NLBCandidate, wd reconcile.NLBWithdrawal, grant reconcile.NLBGrant) {
+	t := l.h.t
+	t.Helper()
+	require.Len(t, s.Routers, 1)
+	r := s.Routers[0]
+	assert.Equal(t, installed.Routers[0].UUID, r.UUID, "the service router is kept")
+	assert.Equal(t, withdrawnStamp(l.scope, wd, grant), r.ExternalIDs)
+	assert.Empty(t, r.LoadBalancer)
+	assert.Empty(t, r.Ports)
+	assert.Empty(t, r.StaticRoutes)
+	assert.Empty(t, r.Policies)
+	assert.Empty(t, s.LBs, "no scope-tagged load balancer remains")
+	assert.True(t, s.Graph.Empty(), "no owned row remains: %+v", s.Graph)
+	assert.Empty(t, l.vipRouteRows(c))
+	opts, _ := l.mappedOptions().(ovsdb.OvsMap)
+	proxy, _ := opts.GoMap["arp_proxy"].(string)
+	assert.NotContains(t, strings.Fields(proxy), c.VIP, "the VIP is not in the mapped router port's proxy ARP entry")
+	assert.Equal(t, installed.Control, s.Control)
+	assert.Equal(t, installed.CtrlLBs, s.CtrlLBs)
+	owned := map[string]bool{}
+	g := installed.Graph
+	for _, p := range g.RouterPorts {
+		owned[p.UUID] = true
+	}
+	for _, p := range g.SwitchPorts {
+		owned[p.UUID] = true
+	}
+	for _, q := range g.QoS {
+		owned[q.UUID] = true
+	}
+	for _, p := range g.Policies {
+		owned[p.UUID] = true
+	}
+	keep := func(ids []string) []string {
+		return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return owned[id] })
+	}
+	require.Len(t, s.Tenant, 1)
+	require.Len(t, installed.Tenant, 1)
+	assert.ElementsMatch(t, keep(installed.Tenant[0].Ports), s.Tenant[0].Ports, "the tenant keeps its other ports")
+	assert.ElementsMatch(t, keep(installed.Tenant[0].Policies), s.Tenant[0].Policies, "the tenant keeps its other policies")
+	assert.ElementsMatch(t, installed.Tenant[0].StaticRoutes, s.Tenant[0].StaticRoutes)
+	require.Len(t, s.Target, len(installed.Target))
+	for i := range s.Target {
+		assert.ElementsMatch(t, keep(installed.Target[i].Ports), s.Target[i].Ports, "the target switch keeps its other ports")
+		assert.ElementsMatch(t, keep(installed.Target[i].QoSRules), s.Target[i].QoSRules, "the target switch keeps its other rules")
+	}
+}
+
 // retained is the marked owner, its two dependency slots and its one VIP
 // allocation, which an unpublish keeps.
 type retained struct {
@@ -183,7 +287,8 @@ func (l *nlbLab) requireUnpublished(s, installed labState, c *reconcile.NLBCandi
 
 // A reserved listenerless load balancer deleted through the API has a seeded
 // router and nothing published. The elected pass changes only the witness to
-// unpublished, the next pass submits nothing, and the reservation stays.
+// unpublished, and the next pass under a newer grant only to withdrawn. A
+// further pass submits nothing, and the reservation stays.
 func TestOVNFixtureDriftWithdraw_ListenerlessDeleteReachesStampOnly(t *testing.T) {
 	h := newOVNCreateHarness(t)
 	lab := newNLBLab(h)
@@ -227,15 +332,29 @@ func TestOVNFixtureDriftWithdraw_ListenerlessDeleteReachesStampOnly(t *testing.T
 	assert.Equal(t, "Logical_Router", changes[0].Table)
 	assert.Equal(t, before.Routers[0].UUID, changes[0].UUID)
 
+	content = lab.content(t.Context())
 	a.trigger <- struct{}{}
-	again := u.await(t, nextPassDeadline, "the replay pass")
+	again := u.await(t, nextPassDeadline, "the retiring pass")
 	require.NoError(t, again.err)
 	assert.Greater(t, again.grant.Token.Generation, res.grant.Token.Generation, "a newer acquisition")
+	assert.Equal(t, 1, rx.unpublished())
+	assert.Equal(t, 1, rx.retired(), "the newer grant retires the unpublished seed")
+	withdrawn := lab.state(lab.connect())
+	lab.requireWithdrawn(withdrawn, before, &seed, *wd, again.grant)
+	changes = lab.content(t.Context()).changes(content)
+	require.Len(t, changes, 1, "only the witness changed: %v", changes)
+	assert.Equal(t, before.Routers[0].UUID, changes[0].UUID)
+
+	a.trigger <- struct{}{}
+	replay := u.await(t, nextPassDeadline, "the replay pass")
+	require.NoError(t, replay.err)
+	assert.Greater(t, replay.grant.Token.Generation, again.grant.Token.Generation)
 	assert.Equal(t, 1, rx.unpublished(), "the replay submits nothing")
-	assert.Equal(t, after, lab.state(lab.connect()))
+	assert.Equal(t, 1, rx.retired(), "the replay submits nothing")
+	assert.Equal(t, withdrawn, lab.state(lab.connect()))
 	a.stop()
 	h.requireRetained(keep, vip)
-	t.Logf("stamp-only: router %s state=%s at owner revision %d", lab.scope, after.Routers[0].ExternalIDs["spinifex:nlb_state"], wd.OwnerRevision)
+	t.Logf("stamp-only: router %s state=%s at owner revision %d", lab.scope, withdrawn.Routers[0].ExternalIDs["spinifex:nlb_state"], wd.OwnerRevision)
 }
 
 // installedFixture is the fixture with one target, its topology and policy
@@ -263,7 +382,8 @@ func (h *ovnCreateHarness) installedFixture(lab *nlbLab) installedFixture {
 
 // A publication is held after its final read. The API marks the owner, and a
 // withdrawal under a newer grant commits first. The held publication aborts,
-// and its stage's retry accepts the unpublish with no write: no stale reopen.
+// and its stage's retry under a newer grant retires the unpublished mapping:
+// no stale reopen.
 func TestOVNFixtureDriftWithdraw_UnpublishBeatsAHeldPublication(t *testing.T) {
 	slowResync(t)
 	h := newOVNCreateHarness(t)
@@ -305,16 +425,17 @@ func TestOVNFixtureDriftWithdraw_UnpublishBeatsAHeldPublication(t *testing.T) {
 	require.NoError(t, retry.err)
 	assert.Greater(t, retry.grant.Token.Generation, resB.grant.Token.Generation)
 	assert.Equal(t, 1, rxA.applied(), "only the refused publication was submitted")
-	assert.Zero(t, rxA.unpublished(), "the retry accepts the unpublish without a write")
-	assert.Equal(t, unpublished, lab.state(lab.connect()))
+	assert.Zero(t, rxA.unpublished(), "the retry does not unpublish again")
+	assert.Equal(t, 1, rxA.retired(), "the retry retires the unpublished mapping")
+	lab.requireWithdrawn(lab.state(lab.connect()), f.installed, f.c, *wd, retry.grant)
 	a.stop()
 	h.requireRetained(keep, f.p.vip)
 }
 
 // A publication is held after its final read and a withdrawal is held at the
 // receiver. The older publication commits first, so the prepared withdrawal
-// is refused. The withdrawal's retry closes the VIP, and its next pass
-// submits nothing.
+// is refused. The withdrawal's retry closes the VIP, its next pass retires
+// the mapping, and a further pass submits nothing.
 func TestOVNFixtureDriftWithdraw_HeldPublicationWinsThenAWithdrawalCloses(t *testing.T) {
 	slowResync(t)
 	h := newOVNCreateHarness(t)
@@ -362,18 +483,28 @@ func TestOVNFixtureDriftWithdraw_HeldPublicationWinsThenAWithdrawalCloses(t *tes
 	lab.requireUnpublished(closed, f.installed, f.c, *wd, retry.grant)
 
 	cl.trigger <- struct{}{}
-	again := uC.await(t, nextPassDeadline, "the converged pass")
+	again := uC.await(t, nextPassDeadline, "the retiring pass")
 	require.NoError(t, again.err)
+	assert.Equal(t, 2, rxC.unpublished(), "the retiring pass does not unpublish again")
+	assert.Equal(t, 1, rxC.retired())
+	withdrawn := lab.state(lab.connect())
+	lab.requireWithdrawn(withdrawn, f.installed, f.c, *wd, again.grant)
+
+	cl.trigger <- struct{}{}
+	converged := uC.await(t, nextPassDeadline, "the converged pass")
+	require.NoError(t, converged.err)
 	assert.Equal(t, 2, rxC.unpublished(), "the converged pass submits nothing")
-	assert.Equal(t, closed, lab.state(lab.connect()))
+	assert.Equal(t, 1, rxC.retired(), "the converged pass submits nothing")
+	assert.Equal(t, withdrawn, lab.state(lab.connect()))
 	cl.stop()
 	h.requireRetained(keep, f.p.vip)
 }
 
 // The unpublish of a VIP that is the last proxy ARP token commits and loses
 // its reply. After a restart over the same stores the elected pass finds the
-// key absent and the stamp unpublished, and accepts it with no submission.
-func TestOVNFixtureDriftWithdraw_LostUnpublishResultIsAcceptedAfterRestart(t *testing.T) {
+// key absent and the stamp unpublished. It does not unpublish again, and its
+// newer grant retires the mapping.
+func TestOVNFixtureDriftWithdraw_LostUnpublishResultIsRetiredAfterRestart(t *testing.T) {
 	slowResync(t)
 	h := newOVNCreateHarness(t)
 	lab := newNLBLab(h)
@@ -433,8 +564,13 @@ func TestOVNFixtureDriftWithdraw_LostUnpublishResultIsAcceptedAfterRestart(t *te
 	assert.Greater(t, resB.grant.Token.Generation, resA.grant.Token.Generation, "a fresh acquisition")
 	assert.Zero(t, rxB.unpublished(), "the recovery submits no unpublish")
 	assert.Zero(t, rxB.applied(), "the recovery submits no write")
-	assert.Equal(t, committed, lab.state(lab.connect()), "the same rows, contents, attachments and stamp")
-	assert.Empty(t, lab.content(t.Context()).changes(content), "no Northbound row or reference changed")
+	assert.Equal(t, 1, rxB.retired(), "the fresh acquisition retires the mapping")
+	lab.requireWithdrawn(lab.state(lab.connect()), committed, f.c, *wd, resB.grant)
+	mapped := lab.rawRows("Logical_Switch_Port", "name", lab.mapped)
+	require.Len(t, mapped, 1)
+	for _, ch := range lab.content(t.Context()).changes(content) {
+		assert.NotEqual(t, mapped[0]["_uuid"].(ovsdb.UUID).GoUUID, ch.UUID, "the mapped port is not changed")
+	}
 	assert.Equal(t, bare, lab.mappedOptions(), "the proxy ARP key stays absent")
 	h.requireOnlyReads()
 	h.requireRetained(keep, f.p.vip)
@@ -446,4 +582,199 @@ func (l *nlbLab) requireClosedVIPWithout(c *reconcile.NLBCandidate, options ovsd
 	l.h.t.Helper()
 	assert.Empty(l.h.t, l.vipRouteRows(c), "no route row to the VIP remains")
 	assert.Equal(l.h.t, options, l.mappedOptions())
+}
+
+// unpublishedFixture installs the fixture, marks its owner through the API and
+// runs one elected pass, which unpublishes the mapping.
+func (h *ovnCreateHarness) unpublishedFixture(lab *nlbLab) (installedFixture, *fixtureWithdrawalSource, reconcile.NLBWithdrawal, retained) {
+	h.t.Helper()
+	f := h.installedFixture(lab)
+	arn := f.p.root.LoadBalancerArn
+	marked := &fixtureWithdrawalSource{svc: h.svc, arn: arn, accountID: testAccountID}
+	require.NoError(h.t, h.deleteLB(arn, testAccountID))
+	keep := h.retained("ovn-nlb", h.subnetID)
+	wd, err := marked.NLBWithdrawal(h.t.Context())
+	require.NoError(h.t, err)
+	require.NotNil(h.t, wd)
+	rx := lab.receiver()
+	_, u, p := h.withdrawLoop(f.src, marked, rx, f.in, f.observed)
+	p.trigger <- struct{}{}
+	res := u.await(h.t, intentDeadline, "the unpublishing pass")
+	require.NoError(h.t, res.err)
+	p.stop()
+	require.Equal(h.t, 1, rx.unpublished())
+	require.Zero(h.t, rx.retired(), "the first pass ends at unpublished")
+	lab.requireUnpublished(lab.state(lab.connect()), f.installed, f.c, *wd, res.grant)
+	return f, marked, *wd, keep
+}
+
+// A retirement commits and loses its reply. After a restart over the same
+// stores the elected pass finds the router withdrawn and nothing owned left,
+// and accepts it with no submission and no Northbound change.
+func TestOVNFixtureDriftWithdraw_LostRetireResultIsAcceptedAfterRestart(t *testing.T) {
+	slowResync(t)
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	f, marked, wd, keep := h.unpublishedFixture(lab)
+	lbUUID := f.installed.LBs[0].UUID
+
+	rxA := &lostRetire{gatedReceiver: lab.receiver()}
+	_, uA, a := h.withdrawLoop(f.src, marked, rxA, f.in, f.observed)
+	a.trigger <- struct{}{}
+	resA := uA.await(t, intentDeadline, "the retirement that loses its result")
+	require.ErrorIs(t, resA.err, ovn.ErrNLBWriteUnknown)
+	a.stop()
+	require.Equal(t, 1, rxA.retired(), "the stopped loop made no second submission")
+	committed := lab.state(lab.connect())
+	lab.requireWithdrawn(committed, f.installed, f.c, wd, resA.grant)
+	assert.Empty(t, lab.rawRows("Load_Balancer", "_uuid", ovsdb.UUID{GoUUID: lbUUID}), "the original load balancer is gone")
+	content := lab.content(t.Context())
+
+	h.restart()
+	h.openVIPs()
+	live := &fixtureNLBSource{svc: h.svc, arn: f.p.root.LoadBalancerArn, accountID: testAccountID}
+	reopened := &fixtureWithdrawalSource{svc: h.svc, arn: f.p.root.LoadBalancerArn, accountID: testAccountID}
+	again, err := reopened.NLBWithdrawal(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, wd, *again, "the reopened stores hold the marked owner")
+	h.takeOps()
+	rxB := lab.receiver()
+	_, uB, b := h.withdrawLoop(live, reopened, rxB, f.in, f.observed)
+	b.trigger <- struct{}{}
+	resB := uB.await(t, intentDeadline, "the pass over the reopened stores")
+	require.NoError(t, resB.err)
+	b.stop()
+	assert.Greater(t, resB.grant.Token.Generation, resA.grant.Token.Generation, "a fresh acquisition")
+	assert.Zero(t, rxB.retired(), "the recovery submits no retirement")
+	assert.Zero(t, rxB.unpublished())
+	assert.Zero(t, rxB.applied())
+	assert.Equal(t, committed, lab.state(lab.connect()), "the same rows and stamp")
+	assert.Empty(t, lab.content(t.Context()).changes(content), "no Northbound row or reference changed")
+	h.requireOnlyReads()
+	h.requireRetained(keep, f.p.vip)
+}
+
+// A retirement is held after its graph reads and before its recheck. B, the
+// same holder on another handle, retires under a newer grant. A's recheck
+// refuses, so A submits nothing, and A's retry accepts B's retirement.
+func TestOVNFixtureDriftWithdraw_LeaseTakeoverBeforeTheRecheckRefusesTheRetirement(t *testing.T) {
+	slowResync(t)
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	f, marked, wd, keep := h.unpublishedFixture(lab)
+
+	rxA := lab.receiver()
+	rxA.holdGroups = true
+	_, uA, a := h.withdrawLoop(f.src, marked, rxA, f.in, f.observed)
+	a.trigger <- struct{}{}
+	awaitClosed(t, rxA.reached, "A's last graph read")
+
+	rxB := lab.receiver()
+	_, uB, b := h.withdrawLoop(f.src, marked, rxB, f.in, f.observed)
+	b.trigger <- struct{}{}
+	resB := uB.await(t, intentDeadline, "B's retirement")
+	require.NoError(t, resB.err)
+	b.stop()
+	assert.Equal(t, 1, rxB.retired())
+	withdrawn := lab.state(lab.connect())
+	lab.requireWithdrawn(withdrawn, f.installed, f.c, wd, resB.grant)
+
+	close(rxA.resume)
+	resA := uA.await(t, intentDeadline, "A's held retirement")
+	require.Error(t, resA.err)
+	assert.Contains(t, resA.err.Error(), "recheck before the retirement")
+	assert.Greater(t, resB.grant.Token.Generation, resA.grant.Token.Generation, "B holds the newer grant")
+	assert.Zero(t, rxA.retired(), "A's recheck stopped it before the receiver")
+	assert.Equal(t, withdrawn, lab.state(lab.connect()))
+
+	retry := uA.await(t, nextPassDeadline, "A's retry after the incomplete pass")
+	require.NoError(t, retry.err)
+	assert.Zero(t, rxA.retired(), "the retry accepts B's retirement without a submission")
+	assert.Equal(t, withdrawn, lab.state(lab.connect()))
+	a.stop()
+	h.requireRetained(keep, f.p.vip)
+}
+
+// changingWithdrawals answers the call numbered at with the next owner
+// revision, as an owner edit between a pass's sample and its recheck would.
+type changingWithdrawals struct {
+	inner reconcile.NLBWithdrawalSource
+	at    int32
+	calls atomic.Int32
+}
+
+var _ reconcile.NLBWithdrawalSource = (*changingWithdrawals)(nil)
+
+func (c *changingWithdrawals) NLBWithdrawal(ctx context.Context) (*reconcile.NLBWithdrawal, error) {
+	wd, err := c.inner.NLBWithdrawal(ctx)
+	if err != nil || wd == nil {
+		return wd, err
+	}
+	if c.calls.Add(1) == c.at {
+		changed := *wd
+		changed.OwnerRevision++
+		return &changed, nil
+	}
+	return wd, nil
+}
+
+// An owner change seen at the final recheck stops the retirement before the
+// receiver. The next pass, with a stable owner, retires.
+func TestOVNFixtureDriftWithdraw_OwnerChangeAtTheRecheckRefusesTheRetirement(t *testing.T) {
+	slowResync(t)
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	f, marked, wd, keep := h.unpublishedFixture(lab)
+	unpublished := lab.state(lab.connect())
+
+	rx := lab.receiver()
+	_, u, a := h.withdrawLoop(f.src, &changingWithdrawals{inner: marked, at: 2}, rx, f.in, f.observed)
+	a.trigger <- struct{}{}
+	res := u.await(t, intentDeadline, "the pass with a changed owner")
+	require.Error(t, res.err)
+	assert.Contains(t, res.err.Error(), "recheck before the retirement")
+	assert.Zero(t, rx.retired())
+	assert.Equal(t, unpublished, lab.state(lab.connect()), "the refused retirement changed nothing")
+
+	retry := u.await(t, nextPassDeadline, "the retry with a stable owner")
+	require.NoError(t, retry.err)
+	assert.Equal(t, 1, rx.retired())
+	lab.requireWithdrawn(lab.state(lab.connect()), f.installed, f.c, wd, retry.grant)
+	a.stop()
+	h.requireRetained(keep, f.p.vip)
+}
+
+// A scope-tagged load balancer that appears detached after the retirement
+// refuses the replay, and the replay changes nothing.
+func TestOVNFixtureDriftWithdraw_DetachedLoadBalancerRefusesTheReplay(t *testing.T) {
+	slowResync(t)
+	h := newOVNCreateHarness(t)
+	lab := newNLBLab(h)
+	f, marked, wd, keep := h.unpublishedFixture(lab)
+
+	rx := lab.receiver()
+	_, u, a := h.withdrawLoop(f.src, marked, rx, f.in, f.observed)
+	a.trigger <- struct{}{}
+	res := u.await(t, intentDeadline, "the retiring pass")
+	require.NoError(t, res.err)
+	a.stop()
+	require.Equal(t, 1, rx.retired())
+	lab.requireWithdrawn(lab.state(lab.connect()), f.installed, f.c, wd, res.grant)
+
+	tcp := "tcp"
+	lab.must(lab.create(&ovn.NLBLoadBalancer{Name: lab.scope, Vips: map[string]string{f.c.VIP + ":80": "10.81.1.21:8080"}, Protocol: &tcp,
+		ExternalIDs: map[string]string{"spinifex:nlb_scope": lab.scope, "spinifex:nlb_digest": "detached", "owner": lab.control}})...)
+	detached := lab.state(lab.connect())
+	require.Len(t, detached.LBs, 1)
+
+	rxR := lab.receiver()
+	_, uR, r := h.withdrawLoop(f.src, marked, rxR, f.in, f.observed)
+	r.trigger <- struct{}{}
+	replay := uR.await(t, intentDeadline, "the replay pass")
+	r.stop()
+	require.ErrorIs(t, replay.err, reconcile.ErrNLBEvidence)
+	assert.Zero(t, rxR.retired())
+	assert.Zero(t, rxR.unpublished())
+	assert.Equal(t, detached, lab.state(lab.connect()), "the refused replay changed nothing")
+	h.requireRetained(keep, f.p.vip)
 }

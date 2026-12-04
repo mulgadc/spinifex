@@ -256,8 +256,6 @@ func (l *retLab) prepare(m retMapping, gen int) ovn.NLBRetire {
 		return r
 	}
 	gr.TargetGroupName = l.prefix + "sg"
-	pol := l.policy(m)
-	gr.TargetACL, gr.Mark = &pol.TargetACL, &pol.Mark
 	for i, a := range g.ACLs {
 		if slices.Contains(gr.Transit.ACLs, a.UUID) {
 			gr.TransitACLs = append(gr.TransitACLs, a)
@@ -324,6 +322,12 @@ func (l *retLab) mutate(row model.Model, ms ...model.Mutation) {
 	ops, err := l.raw.Where(row).Mutate(row, ms...)
 	require.NoError(l.t, err)
 	l.must(ops)
+}
+
+func (l *retLab) deleteOp(row model.Model) []ovsdb.Operation {
+	ops, err := l.raw.Where(row).Delete()
+	require.NoError(l.t, err)
+	return ops
 }
 
 func insertOne(field any, id string) model.Mutation {
@@ -598,11 +602,7 @@ func TestNLBRetireLabStaleRetirementAborts(t *testing.T) {
 // children are still absent at commit, and refuses when a parent of that
 // name returns.
 func TestNLBRetireLabGoneParent(t *testing.T) {
-	deleteRow := func(l *retLab, row model.Model) {
-		ops, err := l.raw.Where(row).Delete()
-		require.NoError(l.t, err)
-		l.must(ops)
-	}
+	deleteRow := func(l *retLab, row model.Model) { l.must(l.deleteOp(row)) }
 	for _, tc := range []struct {
 		name   string
 		gone   func(l *retLab)
@@ -614,13 +614,13 @@ func TestNLBRetireLabGoneParent(t *testing.T) {
 			func(t *testing.T, r ovn.NLBRetire) {
 				require.Nil(t, r.Graph.TargetSwitch)
 				require.Empty(t, r.Graph.TargetPort.UUID)
-				require.Empty(t, r.Graph.Mark.UUID)
+				require.Nil(t, r.Graph.Mark)
 			},
 			func(l *retLab) { l.must(create(l.t, l.raw, &ovn.NLBSwitch{Name: l.prefix + "subnet-t"})) }, "target switch"},
 		{"target port group", func(l *retLab) { deleteRow(l, &nbdb.PortGroup{UUID: l.group}) },
 			func(t *testing.T, r ovn.NLBRetire) {
 				require.Nil(t, r.Graph.TargetGroup)
-				require.Empty(t, r.Graph.TargetACL.UUID)
+				require.Nil(t, r.Graph.TargetACL)
 			},
 			func(l *retLab) { l.must(create(l.t, l.raw, &nbdb.PortGroup{Name: l.prefix + "sg"})) }, "target port group"},
 	} {
@@ -637,21 +637,83 @@ func TestNLBRetireLabGoneParent(t *testing.T) {
 					l.refused(r, ovn.ErrNLBParentChanged, tc.named)
 					continue
 				}
-				before := l.state()
-				require.NoError(t, l.retire(r))
-				want := removed(r)
-				want["Logical_Router "+m.router] = []string{"_version", "external_ids", "load_balancer", "ports", "static_routes"}
-				want["Logical_Router "+l.tenant] = []string{"_version", "policies", "ports"}
-				if r.Graph.TargetSwitch != nil {
-					want["Logical_Switch "+l.targetSw] = []string{"_version", "ports", "qos_rules"}
+				l.retiredExactly(m, r)
+			}
+		})
+	}
+}
+
+// retiredExactly commits r and requires that only the owned rows of m and
+// their detachments change.
+func (l *retLab) retiredExactly(m retMapping, r ovn.NLBRetire) {
+	t := l.t
+	before := l.state()
+	require.NoError(t, l.retire(r))
+	want := removed(r)
+	want["Logical_Router "+m.router] = []string{"_version", "external_ids", "load_balancer", "ports", "static_routes"}
+	want["Logical_Router "+l.tenant] = []string{"_version", "policies", "ports"}
+	if r.Graph.TargetSwitch != nil {
+		want["Logical_Switch "+l.targetSw] = []string{"_version", "ports", "qos_rules"}
+	}
+	if r.Graph.TargetGroup != nil {
+		want["Port_Group "+l.group] = []string{"_version", "acls"}
+	}
+	require.Equal(t, want, changed(before, l.state()))
+	g, err := l.w.ReadGraph(l.ctx, labScopeKey, m.scope)
+	require.NoError(t, err)
+	require.True(t, g.Empty())
+}
+
+// A tagged mark or target ACL that survives its gone parent on another holder
+// refuses the retirement, even with a changed match and extra external IDs.
+// The same row tagged for another mapping does not.
+func TestNLBRetireLabGoneParentSurvivor(t *testing.T) {
+	qos := func(l *retLab, tags map[string]string) []ovsdb.Operation {
+		sw := &ovn.NLBSwitch{UUID: l.sw}
+		ops := create(l.t, l.raw, &ovn.NLBQoS{UUID: "survivor", Priority: 10, Direction: "from-lport",
+			Match: "inport == \"" + l.prefix + "moved\" && ip4", Action: map[string]int{"mark": 7}, ExternalIDs: tags})
+		m, err := l.raw.Where(sw).Mutate(sw, insertOne(&sw.QoSRules, "survivor"))
+		require.NoError(l.t, err)
+		return append(ops, m...)
+	}
+	goneSwitch := func(l *retLab) { l.must(l.deleteOp(&ovn.NLBSwitch{UUID: l.targetSw})) }
+	for _, tc := range []struct {
+		name, named string
+		policed     bool
+		gone        func(l *retLab)
+		survivor    func(l *retLab, tags map[string]string) []ovsdb.Operation
+	}{
+		{"target switch", "collected mark", true, goneSwitch, qos},
+		{"target switch, no policy", "collected mark", false, goneSwitch, qos},
+		{"target port group", "collected target ACL", true,
+			func(l *retLab) { l.must(l.deleteOp(&nbdb.PortGroup{UUID: l.group})) },
+			func(l *retLab, tags map[string]string) []ovsdb.Operation {
+				sw := &ovn.NLBSwitch{UUID: l.sw}
+				ops := create(l.t, l.raw, &ovn.NLBACL{UUID: "survivor", Direction: "to-lport", Priority: 1000,
+					Match: "outport == @" + l.prefix + "moved && ip4", Action: "allow-related", ExternalIDs: tags})
+				m, err := l.raw.Where(sw).Mutate(sw, insertOne(&sw.ACLs, "survivor"))
+				require.NoError(l.t, err)
+				return append(ops, m...)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, foreign := range []bool{false, true} {
+				l := newRetLab(t, "ret-surv")
+				m := l.primary()
+				l.realize(m, true, true, tc.policed)
+				tags := l.tags(m)
+				if foreign {
+					tags = l.tags(l.sibling())
 				}
-				if r.Graph.TargetGroup != nil {
-					want["Port_Group "+l.group] = []string{"_version", "acls"}
+				tags["lab"], tags["extra"] = l.prefix, "1"
+				tc.gone(l)
+				r := l.prepare(m, 5)
+				l.must(tc.survivor(l, tags))
+				if !foreign {
+					l.refused(r, ovn.ErrNLBParentChanged, tc.named)
+					continue
 				}
-				require.Equal(t, want, changed(before, l.state()))
-				g, err := l.w.ReadGraph(l.ctx, labScopeKey, m.scope)
-				require.NoError(t, err)
-				require.True(t, g.Empty())
+				l.retiredExactly(m, r)
 			}
 		})
 	}

@@ -41,6 +41,8 @@ type fakeReceiver struct {
 
 	unpublishErr error
 	unpublished  []ovn.NLBUnpublish
+	retireErr    error
+	retired      []ovn.NLBRetire
 }
 
 var _ NLBReceiver = (*fakeReceiver)(nil)
@@ -161,6 +163,13 @@ func (f *fakeReceiver) Unpublish(_ context.Context, u ovn.NLBUnpublish) error {
 	defer f.mu.Unlock()
 	f.unpublished = append(f.unpublished, u)
 	return f.unpublishErr
+}
+
+func (f *fakeReceiver) Retire(_ context.Context, r ovn.NLBRetire) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retired = append(f.retired, r)
+	return f.retireErr
 }
 
 func (f *fakeReceiver) writes() []ovn.NLBWrite {

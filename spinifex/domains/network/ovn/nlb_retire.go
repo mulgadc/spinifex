@@ -44,14 +44,14 @@ type NLBRetireGraph struct {
 	Routes       []nbdb.LogicalRouterStaticRoute
 	// TargetSwitch is the switch named TargetSwitchName as read, which holds
 	// TargetPort and Mark. When it is nil, the switch is gone: no switch with
-	// that name, no port named TargetPort.Name and no tagged Mark.Match remains.
+	// that name, no port named TargetPort.Name and no tagged QoS row remains.
 	TargetSwitchName string
 	TargetSwitch     *NLBSwitch
 	TargetPort       nbdb.LogicalSwitchPort
 	Mark             *NLBQoS
 	// TargetGroup is the port group named TargetGroupName as read, which holds
 	// TargetACL. When it is nil, the group is gone: no group with that name
-	// and no tagged TargetACL.Match remains.
+	// and no tagged ACL other than TransitACLs remains.
 	TargetGroupName string
 	TargetGroup     *nbdb.PortGroup
 	TargetACL       *NLBACL
@@ -205,8 +205,8 @@ func checkNLBRetireGraph(r NLBRetire) error {
 		case policed && (g.Mark == nil || g.Mark.UUID == "" || !slices.Contains(sw.QoSRules, g.Mark.UUID)):
 			return errors.New("ovn: NLB retirement mark is not held by the target switch")
 		}
-	} else if g.TargetPort.UUID != "" || (policed && (g.Mark == nil || g.Mark.UUID != "" || g.Mark.Match == "")) {
-		return errors.New("ovn: NLB retirement with a gone target switch needs its collected port and mark as compiled")
+	} else if g.TargetPort.UUID != "" || g.Mark != nil {
+		return errors.New("ovn: NLB retirement with a gone target switch has a collected port or mark as read")
 	}
 	if !policed {
 		if g.Mark != nil || g.TargetACL != nil || g.Return != nil || g.TargetGroup != nil || g.TargetGroupName != "" {
@@ -214,23 +214,26 @@ func checkNLBRetireGraph(r NLBRetire) error {
 		}
 		return checkNLBRetireTags(r, tagged)
 	}
-	if g.Mark != nil && g.Mark.UUID != "" {
+	if g.Mark != nil {
 		tagged = append(tagged, g.Mark.ExternalIDs)
 	}
 	switch {
 	case g.Return == nil || g.Return.UUID == "" || !slices.Contains(r.TenantRouter.Policies, g.Return.UUID):
 		return errors.New("ovn: NLB retirement return policy is not held by the tenant router")
-	case g.TargetGroupName == "" || g.TargetACL == nil || !strings.HasPrefix(g.TargetACL.Match, "outport == @"+g.TargetGroupName+" "):
-		return errors.New("ovn: NLB retirement target ACL does not name the target port group")
+	case g.TargetGroupName == "":
+		return errors.New("ovn: NLB retirement needs the target port group name")
 	}
 	tagged = append(tagged, g.Return.ExternalIDs)
 	if pg := g.TargetGroup; pg != nil {
-		if pg.UUID == "" || pg.Name != g.TargetGroupName || g.TargetACL.UUID == "" || !slices.Contains(pg.ACLs, g.TargetACL.UUID) {
+		switch {
+		case g.TargetACL == nil || !strings.HasPrefix(g.TargetACL.Match, "outport == @"+g.TargetGroupName+" "):
+			return errors.New("ovn: NLB retirement target ACL does not name the target port group")
+		case pg.UUID == "" || pg.Name != g.TargetGroupName || g.TargetACL.UUID == "" || !slices.Contains(pg.ACLs, g.TargetACL.UUID):
 			return errors.New("ovn: NLB retirement target ACL is not held by the named target port group")
 		}
 		tagged = append(tagged, g.TargetACL.ExternalIDs)
-	} else if g.TargetACL.UUID != "" {
-		return errors.New("ovn: NLB retirement with a gone target port group needs its collected ACL as compiled")
+	} else if g.TargetACL != nil {
+		return errors.New("ovn: NLB retirement with a gone target port group has a collected ACL as read")
 	}
 	return checkNLBRetireTags(r, tagged)
 }
@@ -292,6 +295,35 @@ func (g *retireGuards) holder(what, table, column, id, holder string) {
 		Columns: []string{"_uuid"}, Until: string(ovsdb.WaitConditionEqual),
 		Rows: []ovsdb.Row{{"_uuid": ovsdb.UUID{GoUUID: holder}}}})
 }
+
+// untagged compares that no row of the probe's table other than except
+// carries tags. A wait cannot compare an empty row set, so the probe row
+// carries them, it must be the only such row, and it is then deleted.
+func (g *retireGuards) untagged(what string, probe model.Model, named string, tags map[string]string, except []string) error {
+	ins, err := g.w.client.Create(probe)
+	if err != nil {
+		return fmt.Errorf("NLB %s probe: %w", what, err)
+	}
+	g.add("referrer probe", ins...)
+	m := map[any]any{}
+	for k, v := range tags {
+		m[k] = v
+	}
+	where := []ovsdb.Condition{{Column: "external_ids", Function: ovsdb.ConditionIncludes, Value: ovsdb.OvsMap{GoMap: m}}}
+	for _, id := range except {
+		where = append(where, ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionNotEqual, Value: ovsdb.UUID{GoUUID: id}})
+	}
+	g.add(what, ovsdb.Operation{Op: ovsdb.OperationWait, Table: ins[0].Table, Timeout: &g.immediate, Where: where,
+		Columns: []string{"_uuid"}, Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{{"_uuid": ovsdb.UUID{GoUUID: named}}}})
+	del, err := g.w.client.Where(probe).Delete()
+	if err != nil {
+		return fmt.Errorf("NLB %s probe: %w", what, err)
+	}
+	g.add("referrer probe", del...)
+	return nil
+}
+
+func probeName(r NLBRetire) string { return "nlb-retire-probe-" + r.Router.UUID }
 
 // probeColumn is one column of a probe row and the owned UUIDs it holds.
 type probeColumn struct {
@@ -435,13 +467,10 @@ func (g *retireGuards) graph(r NLBRetire) (retireRefs, error) {
 			model.Condition{Field: &port.Name, Function: ovsdb.ConditionEqual, Value: port.Name}); err != nil {
 			return retireRefs{}, err
 		}
-		if gr.Mark != nil {
-			q := &NLBQoS{Match: gr.Mark.Match, ExternalIDs: maps.Clone(r.Tags)}
-			if err := g.none("collected mark", q, &q.Match,
-				model.Condition{Field: &q.Match, Function: ovsdb.ConditionEqual, Value: q.Match},
-				model.Condition{Field: &q.ExternalIDs, Function: ovsdb.ConditionIncludes, Value: q.ExternalIDs}); err != nil {
-				return retireRefs{}, err
-			}
+		// The mark is the only owned QoS row, so no row may carry the tags.
+		q := &NLBQoS{UUID: nlbRetireProbe + "_qos", Direction: "from-lport", Match: probeName(r), ExternalIDs: maps.Clone(r.Tags)}
+		if err := g.untagged("collected mark", q, q.UUID, r.Tags, nil); err != nil {
+			return retireRefs{}, err
 		}
 	}
 	if gr.policed() {
@@ -456,10 +485,14 @@ func (g *retireGuards) graph(r NLBRetire) (retireRefs, error) {
 				model.Condition{Field: &gone.Name, Function: ovsdb.ConditionEqual, Value: gone.Name}); err != nil {
 				return retireRefs{}, err
 			}
-			a := &NLBACL{Match: gr.TargetACL.Match, ExternalIDs: maps.Clone(r.Tags)}
-			if err := g.none("collected target ACL", a, &a.Match,
-				model.Condition{Field: &a.Match, Function: ovsdb.ConditionEqual, Value: a.Match},
-				model.Condition{Field: &a.ExternalIDs, Function: ovsdb.ConditionIncludes, Value: a.ExternalIDs}); err != nil {
+			// Only the transit ACLs may still carry the ownership tags.
+			a := &NLBACL{UUID: nlbRetireProbe + "_acl", Direction: "to-lport", Match: probeName(r), Action: "drop",
+				ExternalIDs: maps.Clone(r.Tags)}
+			var transit []string
+			for _, t := range gr.TransitACLs {
+				transit = append(transit, t.UUID)
+			}
+			if err := g.untagged("collected target ACL", a, a.UUID, r.Tags, transit); err != nil {
 				return retireRefs{}, err
 			}
 		}
@@ -552,7 +585,7 @@ func (g *retireGuards) referrers(r NLBRetire, refs retireRefs) error {
 		lbs = []string{r.Current.UUID}
 		g.holder("load balancer holder", "Logical_Router", "load_balancer", r.Current.UUID, r.Router.UUID)
 	}
-	name := "nlb-retire-probe-" + r.Router.UUID
+	name := probeName(r)
 	sw := &NLBSwitch{UUID: nlbRetireProbe + "_ls", Name: name, LoadBalancer: lbs, ACLs: refs.switchACLs}
 	if err := g.unheld("switch referrer", sw, sw.UUID, probeColumn{"load_balancer", lbs}, probeColumn{"acls", refs.switchACLs}); err != nil {
 		return err

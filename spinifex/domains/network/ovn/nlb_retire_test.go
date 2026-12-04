@@ -218,28 +218,47 @@ func TestNLBWriterRetireOps(t *testing.T) {
 		require.Equal(t, ovsdb.OperationUpdate, ops[9].Op)
 	})
 
-	t.Run("gone target parents are guarded absent by name and their children by compiled content", func(t *testing.T) {
+	t.Run("gone target parents are guarded absent by name and their children by ownership tags", func(t *testing.T) {
 		r := nlbTestRetire()
 		g := r.Graph
-		g.TargetSwitch, g.TargetGroup = nil, nil
-		g.TargetPort.UUID, g.Mark.UUID, g.TargetACL.UUID = "", "", ""
+		g.TargetSwitch, g.TargetGroup, g.Mark, g.TargetACL = nil, nil, nil, nil
+		g.TargetPort.UUID = ""
 		ops, l, counted, err := w.retireOps(r)
 		require.NoError(t, err)
-		require.Equal(t, []string{"transit switch", "target switch", "collected target port", "collected mark", "target port group",
-			"collected target ACL"}, l.parents[8:14])
-		for i, want := range []struct{ table, col, value string }{
-			{"Logical_Switch", "name", "subnet-s"}, {"Logical_Switch_Port", "name", g.TargetPort.Name}, {"QoS", "match", g.Mark.Match},
-			{"Port_Group", "name", "sg_1"}, {"ACL", "match", g.TargetACL.Match},
+		require.Equal(t, []string{"transit switch", "target switch", "collected target port", "referrer probe", "collected mark",
+			"referrer probe", "target port group", "referrer probe", "collected target ACL", "referrer probe"}, l.parents[8:18])
+		for i, want := range map[int]struct{ table, col, value string }{
+			11: {"Logical_Switch", "name", "subnet-s"}, 12: {"Logical_Switch_Port", "name", g.TargetPort.Name}, 16: {"Port_Group", "name", "sg_1"},
 		} {
-			op := ops[11+i]
+			op := ops[i]
 			require.Equal(t, want.table, op.Table)
 			require.Equal(t, string(ovsdb.WaitConditionNotEqual), op.Until)
 			require.Equal(t, []string{want.col}, op.Columns)
 			require.Equal(t, ovsdb.Row{want.col: want.value}, op.Rows[0])
-			require.Contains(t, op.Where, ovsdb.Condition{Column: want.col, Function: ovsdb.ConditionEqual, Value: want.value})
+			require.Equal(t, []ovsdb.Condition{{Column: want.col, Function: ovsdb.ConditionEqual, Value: want.value}}, op.Where)
 		}
-		require.Contains(t, ops[13].Where, ovsdb.Condition{Column: "external_ids", Function: ovsdb.ConditionIncludes,
-			Value: ovsdb.OvsMap{GoMap: map[any]any{"scope": "s"}}}, "only a tagged mark is the collected child")
+		// Each collected child is guarded by a probe row that carries the
+		// tags and must be the only tagged row, except the transit ACLs.
+		tags := ovsdb.Condition{Column: "external_ids", Function: ovsdb.ConditionIncludes, Value: ovsdb.OvsMap{GoMap: map[any]any{"scope": "s"}}}
+		for _, c := range []struct {
+			at     int
+			table  string
+			probe  string
+			except []string
+		}{{13, "QoS", "nlb_retire_probe_qos", nil}, {17, "ACL", "nlb_retire_probe_acl", []string{retID('f', 1), retID('f', 2)}}} {
+			require.Equal(t, ovsdb.OperationInsert, ops[c.at].Op)
+			require.Equal(t, c.table, ops[c.at].Table)
+			require.Equal(t, c.probe, ops[c.at].UUIDName)
+			require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"scope": "s"}}, ops[c.at].Row["external_ids"])
+			where := []ovsdb.Condition{tags}
+			for _, id := range c.except {
+				where = append(where, ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionNotEqual, Value: ovsdb.UUID{GoUUID: id}})
+			}
+			require.Equal(t, ovsdb.Operation{Op: ovsdb.OperationWait, Table: c.table, Timeout: ops[c.at+1].Timeout, Where: where,
+				Columns: []string{"_uuid"}, Until: "==", Rows: []ovsdb.Row{{"_uuid": ovsdb.UUID{GoUUID: c.probe}}}}, ops[c.at+1])
+			require.Equal(t, ovsdb.OperationDelete, ops[c.at+2].Op)
+			require.Equal(t, c.table, ops[c.at+2].Table)
+		}
 		effects := ops[len(ops)-counted:]
 		require.Len(t, effects, 5, "no detach from a gone parent")
 		require.Equal(t, r.TenantRouter.UUID, effects[0].Where[0].Value.(ovsdb.UUID).GoUUID)
@@ -281,9 +300,14 @@ func TestNLBWriterRetireOps(t *testing.T) {
 			"moved ACL": {func(r *NLBRetire) { r.Graph.TargetGroupName, r.Graph.TargetGroup.Name = "sg_2", "sg_2" },
 				"does not name the target port group"},
 			"ACL elsewhere": {func(r *NLBRetire) { r.Graph.TargetGroup.ACLs = nil }, "named target port group"},
-			"gone switch with a read port": {func(r *NLBRetire) { r.Graph.TargetSwitch = nil },
-				"gone target switch needs its collected port"},
-			"gone group with a read ACL": {func(r *NLBRetire) { r.Graph.TargetGroup = nil }, "gone target port group needs"},
+			"gone switch with a read port": {func(r *NLBRetire) { r.Graph.TargetSwitch, r.Graph.Mark = nil, nil },
+				"gone target switch has a collected port or mark as read"},
+			"gone switch with a read mark": {func(r *NLBRetire) { r.Graph.TargetSwitch, r.Graph.TargetPort.UUID = nil, "" },
+				"gone target switch has a collected port or mark as read"},
+			"gone group with a read ACL": {func(r *NLBRetire) { r.Graph.TargetGroup = nil },
+				"gone target port group has a collected ACL as read"},
+			"live group without its ACL":   {func(r *NLBRetire) { r.Graph.TargetACL = nil }, "does not name the target port group"},
+			"policed without a group name": {func(r *NLBRetire) { r.Graph.TargetGroupName = "" }, "needs the target port group name"},
 			"policy rows without transit ACLs": {func(r *NLBRetire) {
 				r.Graph.TransitACLs, r.Graph.Transit.ACLs = nil, nil
 			}, "policy rows need the transit ACLs"},

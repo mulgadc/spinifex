@@ -92,13 +92,15 @@ type gatedReceiver struct {
 	*ovn.NLBWriter
 
 	holdRead, holdApply, holdUnpublish bool
+	holdGroups                         bool
 	later                              bool
 	reached, resume                    chan struct{}
 	done                               <-chan struct{}
 
-	mu                         sync.Mutex
-	witness                    string
-	reads, writes, unpublishes int
+	mu                                  sync.Mutex
+	witness                             string
+	reads, writes, unpublishes, retires int
+	groupReads                          int
 }
 
 var _ reconcile.NLBReceiver = (*gatedReceiver)(nil)

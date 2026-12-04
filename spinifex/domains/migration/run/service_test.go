@@ -394,7 +394,7 @@ func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T)
 			copiedRecord(h, func(m *Migration) {
 				m.Status, m.Phase, m.ApplyStarted, m.ApplyNode = StatusFailed, PhaseApply, true, "gw-1"
 				m.Volumes = []VolumeCopy{{Status: StatusSucceeded, TargetVolumeID: "vol-1", CopyItem: generate.CopyItem{Address: "aws_ebs_volume.d"}}}
-				m.Applied = []AppliedResource{{Address: "aws_instance.web", Kind: "instance", Action: "create", State: "running"}}
+				m.Applied = []AppliedResource{{Address: "aws_instance.web", Kind: "instance", Action: "create", State: "running", ID: "i-1"}}
 			})
 
 			require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))

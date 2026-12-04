@@ -192,3 +192,13 @@ func TestOnEventKeepsTheRawActionOfAnImportThatReplaces(t *testing.T) {
 	assert.Equal(t, []string{"aws_ebs_volume.data", "aws_instance.web"}, destructiveActions(actions), "an import that replaces and an unknown action both fail closed")
 	assert.Empty(t, destructiveActions(map[string]string{"a": "noop", "b": "create", "c": "read", "d": "update", "e": "import", "f": "move"}))
 }
+
+func TestOnEventRecordsTheIDOfAnAppliedResource(t *testing.T) {
+	s := &Service{}
+	m := &Migration{}
+	feed(s, m, `{"type":"apply_complete","hook":{"resource":{"addr":"aws_vpc.shop","resource_type":"aws_vpc","resource_name":"shop"},"action":"create","id_key":"id","id_value":"vpc-123"}}`,
+		map[string]generate.Planned{}, map[string]string{})
+
+	require.Len(t, m.Applied, 1)
+	assert.Equal(t, "vpc-123", m.Applied[0].ID)
+}

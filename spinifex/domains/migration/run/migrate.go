@@ -310,7 +310,13 @@ func (r *applyRun) flush(ctx context.Context, final func(cur *Migration)) error 
 
 // runApply applies a project and writes its end.
 func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials) {
-	ctx, cancel := context.WithTimeout(s.background(), 12*time.Hour)
+	base, ok := s.beginApply()
+	if !ok {
+		s.failMigration(s.background(), m.AccountID, m.MigrationID, "The gateway is stopping. Retry the migration.")
+		return
+	}
+	defer s.applies.Done()
+	ctx, cancel := context.WithTimeout(base, 12*time.Hour)
 	defer cancel()
 	r := &applyRun{s: s, m: m.clone()}
 	stop := make(chan struct{})
@@ -341,6 +347,9 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 		cur.FinishedAt = now
 		if err != nil {
 			cur.Status, cur.StatusMessage = StatusFailed, err.Error()
+			if errors.Is(context.Cause(ctx), errGatewayStop) {
+				cur.StatusMessage = "The gateway stopped during apply. Retry the migration."
+			}
 			return
 		}
 		cur.Status, cur.Phase, cur.Progress, cur.StatusMessage = StatusSucceeded, PhaseComplete, 100, "Migration complete"
@@ -464,6 +473,14 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("project directory: %w", err)
 	}
+	if !s.enterDir(dir) {
+		return errors.New("another run of this process uses the project directory; no resource is changed")
+	}
+	defer s.leaveDir(dir)
+	if err := clearStaleLock(dir); err != nil {
+		return err
+	}
+	prior := slices.Clone(m.Applied)
 	proj.Files["copy-results.auto.tfvars.json"] = generate.CopyResultsFile(results)
 	if err := writeProject(dir, proj.Files); err != nil {
 		return err
@@ -497,6 +514,9 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	if err := s.Tofu.Run(ctx, dir, env, handle, "init", "-input=false", "-no-color", "-json"); err != nil {
 		return err
 	}
+	if err := s.recoverState(ctx, dir, env, prior); err != nil {
+		return err
+	}
 	r.update(func(m *Migration) { m.Plan = nil })
 	clear(actions)
 	if err := s.Tofu.Run(ctx, dir, env, handle, "plan", "-input=false", "-no-color", "-json", "-out=tfplan"); err != nil {
@@ -513,6 +533,9 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	}
 	if addrs := destructiveActions(actions); destroys > 0 || len(addrs) > 0 {
 		return fmt.Errorf("the saved plan would delete or replace %d resource(s) %v; no resource is changed", max(destroys, len(addrs)), addrs)
+	}
+	if dups := duplicateCreates(actions, prior); len(dups) > 0 {
+		return fmt.Errorf("the plan would create %v again, but the record lists them as applied; no resource is changed", dups)
 	}
 	r.update(func(m *Migration) {
 		m.Phase, m.StatusMessage, m.Progress = PhaseApply, "Creating resources on Spinifex", 65
@@ -613,7 +636,7 @@ func (s *Service) onEvent(m *Migration, e event, kinds map[string]generate.Plann
 		if act == "import" {
 			state = "adopted"
 		}
-		m.Applied = append(m.Applied, AppliedResource{Address: addr, Kind: kind, Name: name, Action: act, State: state})
+		m.Applied = append(m.Applied, AppliedResource{Address: addr, Kind: kind, Name: name, Action: act, State: state, ID: e.Hook.IDValue})
 		if m.Planned > 0 {
 			m.Progress = 65 + 35*min(len(m.Applied), m.Planned)/m.Planned
 		}

@@ -418,7 +418,10 @@ func TestGeneratedUnitsMatchSource(t *testing.T) {
 // node's reconciled units honest about what changed.
 var unitBodyHashes = map[string]map[int]string{
 	"regenerate-ssh-host-keys.service": {1: "5b2cf4c2ba5d5799c790e32896928c235db92a069583a87004801f58df390e55"},
-	"spinifex-awsgw.service":           {1: "dd662cebca19acca9dbcd0a6f29e6a40125805bdfeabcb94c02fbae07d1f2d6e"},
+	"spinifex-awsgw.service": {
+		1: "dd662cebca19acca9dbcd0a6f29e6a40125805bdfeabcb94c02fbae07d1f2d6e",
+		2: "cfe16582e75708174803d2ea5f59b399731e61505f72035492dfc0da51c94ff3",
+	},
 	"spinifex-daemon.service": {
 		1: "04b0f23b9cda322e4012d589acc196abe466b619dec5ac0d832897b9af2f926c",
 		2: "97a2d4c72967a9bdf9545ff74593de532e8469568bb717c9958d33b77e62d0ed",

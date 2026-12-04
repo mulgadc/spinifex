@@ -114,6 +114,8 @@ type AppliedResource struct {
 	Name    string `json:"name"`
 	Action  string `json:"action"`
 	State   string `json:"state"`
+	// ID is the resource ID that OpenTofu reported. A retry uses it to import a resource that the state lost.
+	ID string `json:"id,omitempty"`
 }
 
 // Migration is one copy and apply.

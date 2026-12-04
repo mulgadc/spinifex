@@ -76,6 +76,13 @@ type Service struct {
 	mu sync.Mutex
 	// held are the caller sessions that this process opened for its applies.
 	held map[string]localCredentials
+	// applyCtx bounds the applies. Drain cancels it, so each OpenTofu run gets SIGTERM.
+	applyCtx    context.Context
+	applyCancel context.CancelCauseFunc
+	draining    bool
+	applies     sync.WaitGroup
+	// dirs are the project directories with a run in this process.
+	dirs map[string]struct{}
 }
 
 // ErrRefused means the request is not valid for the job's state.

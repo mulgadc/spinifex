@@ -130,3 +130,20 @@ func migrationWorkDir(baseDir string) string {
 	}
 	return ""
 }
+
+// migrationDrainTimeout is how long a stopping gateway waits for the applies to stop OpenTofu.
+// It is shorter than TimeoutStopSec of the unit.
+const migrationDrainTimeout = 110 * time.Second
+
+// drainMigrations stops the applies and waits for OpenTofu to write its state.
+func drainMigrations(deps migrationawsapi.Deps, limit time.Duration) {
+	d, ok := deps.Jobs.(interface{ Drain(context.Context) error })
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	if err := d.Drain(ctx); err != nil {
+		slog.Warn("AWS migration applies did not stop in time", "err", err)
+	}
+}

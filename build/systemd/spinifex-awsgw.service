@@ -1,4 +1,4 @@
-# spinifex-unit-version: 1
+# spinifex-unit-version: 2
 [Unit]
 Description=Spinifex AWS Gateway
 PartOf=spinifex.target
@@ -15,9 +15,12 @@ ExecStartPre=/var/lib/spinifex/wait-for-nats.sh
 ExecStart=/usr/local/bin/spx service awsgw start
 Restart=on-failure
 RestartSec=5
-# No SIGTERM handler in this process: it exits immediately on signal, so this
-# only bounds an unexpectedly wedged process before SIGKILL.
-TimeoutStopSec=10
+# On SIGTERM the gateway sends SIGTERM to each running OpenTofu and waits for
+# it to write its state. mixed signals only the gateway first, so OpenTofu is
+# not stopped before it has a chance to finish. The timeout is longer than the
+# drain wait of the gateway, and SIGKILL follows it.
+KillMode=mixed
+TimeoutStopSec=120
 
 OOMScoreAdjust=-500
 # Per-service ceiling bounds a leak in this service alone rather than

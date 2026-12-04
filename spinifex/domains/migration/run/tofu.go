@@ -2,6 +2,7 @@ package run
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 // Runner runs one OpenTofu command in dir and passes each output line to line.
@@ -25,7 +28,12 @@ var ErrNoTofu = errors.New("OpenTofu is not installed on this node: install the 
 type ExecRunner struct {
 	// Path is the binary. Empty means search the usual places.
 	Path string
+	// StopWait is how long a cancelled run has to stop after SIGTERM, before SIGKILL. Zero means tofuStopWait.
+	StopWait time.Duration
 }
+
+// tofuStopWait lets OpenTofu finish the resource that it is making and write its state after an interrupt.
+const tofuStopWait = 100 * time.Second
 
 var _ Runner = (*ExecRunner)(nil)
 
@@ -55,6 +63,8 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 		return ErrNoTofu
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = cmp.Or(r.StopWait, tofuStopWait)
 	cmd.Dir = dir
 	cmd.Env = env
 	stdout, err := cmd.StdoutPipe()
@@ -123,6 +133,8 @@ type event struct {
 	Hook *struct {
 		Resource eventResource `json:"resource"`
 		Action   string        `json:"action"`
+		IDKey    string        `json:"id_key"`
+		IDValue  string        `json:"id_value"`
 	} `json:"hook"`
 	Changes *struct {
 		Add       int    `json:"add"`

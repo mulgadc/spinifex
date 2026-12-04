@@ -651,7 +651,10 @@ func (l *retLab) retiredExactly(m retMapping, r ovn.NLBRetire) {
 	require.NoError(t, l.retire(r))
 	want := removed(r)
 	want["Logical_Router "+m.router] = []string{"_version", "external_ids", "load_balancer", "ports", "static_routes"}
-	want["Logical_Router "+l.tenant] = []string{"_version", "policies", "ports"}
+	want["Logical_Router "+l.tenant] = []string{"_version", "ports"}
+	if r.Graph.Return != nil {
+		want["Logical_Router "+l.tenant] = []string{"_version", "policies", "ports"}
+	}
 	if r.Graph.TargetSwitch != nil {
 		want["Logical_Switch "+l.targetSw] = []string{"_version", "ports", "qos_rules"}
 	}

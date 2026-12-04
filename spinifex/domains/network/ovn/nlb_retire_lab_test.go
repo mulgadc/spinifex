@@ -268,7 +268,7 @@ func (l *retLab) prepare(m retMapping, gen int) ovn.NLBRetire {
 	}
 	require.Len(t, g.Policies, 1)
 	gr.Return = &g.Policies[0]
-	if groups, err := l.w.ReadPortGroups(l.ctx, gr.TargetGroupName); err == nil && len(groups) == 1 {
+	if groups, err := l.w.ReadPortGroups(l.ctx, gr.TargetGroupName); err == nil && len(groups) == 1 && gr.TargetACL != nil {
 		gr.TargetGroup = &groups[0]
 	}
 	r.Graph = gr
@@ -487,6 +487,13 @@ func TestNLBRetireLabRefusesDrift(t *testing.T) {
 			rt := &ovn.NLBRouter{UUID: l.tenant2}
 			l.mutate(rt, insertOne(&rt.LoadBalancer, r.Current.UUID))
 		}},
+		{"load balancer group on the service router", ovn.ErrNLBStaleAuthority, "", func(l *retLab, r ovn.NLBRetire) {
+			ops := create(l.t, l.raw, &ovn.NLBLoadBalancerGroup{UUID: "lbg", Name: l.prefix + "lbg"})
+			svc := &ovn.NLBRouter{UUID: r.Router.UUID}
+			m, err := l.raw.Where(svc).Mutate(svc, insertOne(&svc.LoadBalancerGroup, "lbg"))
+			require.NoError(l.t, err)
+			l.must(append(ops, m...))
+		}},
 		{"load balancer in a group", ovn.ErrNLBParentChanged, "load balancer group referrer", func(l *retLab, r ovn.NLBRetire) {
 			l.must(create(l.t, l.raw, &ovn.NLBLoadBalancerGroup{Name: l.prefix + "lbg", LoadBalancer: []string{r.Current.UUID}}))
 		}},
@@ -598,9 +605,8 @@ func TestNLBRetireLabStaleRetirementAborts(t *testing.T) {
 }
 
 // A target switch or group deleted before preparation collected its owned
-// children. The retirement removes the rest when the gone parent and its
-// children are still absent at commit, and refuses when a parent of that
-// name returns.
+// children. The retirement removes the rest when they are still absent at
+// commit. A returned switch refuses it; a returned group changes nothing.
 func TestNLBRetireLabGoneParent(t *testing.T) {
 	deleteRow := func(l *retLab, row model.Model) { l.must(l.deleteOp(row)) }
 	for _, tc := range []struct {
@@ -622,7 +628,7 @@ func TestNLBRetireLabGoneParent(t *testing.T) {
 				require.Nil(t, r.Graph.TargetGroup)
 				require.Nil(t, r.Graph.TargetACL)
 			},
-			func(l *retLab) { l.must(create(l.t, l.raw, &nbdb.PortGroup{Name: l.prefix + "sg"})) }, "target port group"},
+			func(l *retLab) { l.must(create(l.t, l.raw, &nbdb.PortGroup{Name: l.prefix + "sg"})) }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, revived := range []bool{false, true} {
@@ -634,6 +640,8 @@ func TestNLBRetireLabGoneParent(t *testing.T) {
 				tc.check(t, r)
 				if revived {
 					tc.revive(l)
+				}
+				if revived && tc.named != "" {
 					l.refused(r, ovn.ErrNLBParentChanged, tc.named)
 					continue
 				}
@@ -667,9 +675,9 @@ func (l *retLab) retiredExactly(m retMapping, r ovn.NLBRetire) {
 	require.True(t, g.Empty())
 }
 
-// A tagged mark or target ACL that survives its gone parent on another holder
-// refuses the retirement, even with a changed match and extra external IDs.
-// The same row tagged for another mapping does not.
+// A scoped mark or target ACL that survives its gone parent on another holder
+// refuses the retirement, even with another allocation, a changed match or
+// extra external IDs. The same row in another scope does not.
 func TestNLBRetireLabGoneParentSurvivor(t *testing.T) {
 	qos := func(l *retLab, tags map[string]string) []ovsdb.Operation {
 		sw := &ovn.NLBSwitch{UUID: l.sw}
@@ -698,26 +706,110 @@ func TestNLBRetireLabGoneParentSurvivor(t *testing.T) {
 				require.NoError(l.t, err)
 				return append(ops, m...)
 			}},
+		{"returned target port group", "collected target ACL", true,
+			func(l *retLab) { l.must(l.deleteOp(&nbdb.PortGroup{UUID: l.group})) },
+			func(l *retLab, tags map[string]string) []ovsdb.Operation {
+				return l.ops(create(l.t, l.raw, &ovn.NLBACL{UUID: "survivor", Direction: "to-lport", Priority: 1000,
+					Match: "outport == @" + l.prefix + "sg && ip4", Action: "allow-related", ExternalIDs: tags}),
+					create(l.t, l.raw, &nbdb.PortGroup{Name: l.prefix + "sg", ACLs: []string{"survivor"}}))
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, foreign := range []bool{false, true} {
+			for _, owner := range []string{"same mapping", "other allocation", "other scope"} {
 				l := newRetLab(t, "ret-surv")
 				m := l.primary()
 				l.realize(m, true, true, tc.policed)
 				tags := l.tags(m)
-				if foreign {
+				switch owner {
+				case "other allocation":
+					tags[labAllocKey] = "alloc-2"
+				case "other scope":
 					tags = l.tags(l.sibling())
 				}
 				tags["lab"], tags["extra"] = l.prefix, "1"
 				tc.gone(l)
 				r := l.prepare(m, 5)
 				l.must(tc.survivor(l, tags))
-				if !foreign {
+				if owner != "other scope" {
 					l.refused(r, ovn.ErrNLBParentChanged, tc.named)
 					continue
 				}
 				l.retiredExactly(m, r)
 			}
 		})
+	}
+}
+
+// An ordinary security group refresh replaces the group's ACL set, which
+// deletes the target ACL and keeps the group. The retirement then removes the
+// rest of the graph and leaves the group and its new rules as they are.
+func TestNLBRetireLabRefreshedTargetGroup(t *testing.T) {
+	for _, survivor := range []bool{false, true} {
+		l := newRetLab(t, "ret-refresh")
+		m := l.primary()
+		l.realize(m, true, true, true)
+		groups, err := l.w.ReadPortGroups(l.ctx, l.prefix+"sg")
+		group := readOne(t, groups, err)
+		pg := &nbdb.PortGroup{UUID: l.group}
+		ops := create(t, l.raw, &ovn.NLBACL{UUID: "refreshed", Direction: "to-lport", Priority: 1001,
+			Match: "outport == @" + l.prefix + "sg && ip4 && tcp", Action: "allow-related", ExternalIDs: map[string]string{"lab": l.prefix}})
+		m2, err := l.raw.Where(pg).Mutate(pg, model.Mutation{Field: &pg.ACLs, Mutator: ovsdb.MutateOperationDelete, Value: group.ACLs},
+			insertOne(&pg.ACLs, "refreshed"))
+		require.NoError(t, err)
+		l.must(append(ops, m2...))
+
+		r := l.prepare(m, 5)
+		require.Nil(t, r.Graph.TargetACL)
+		require.Nil(t, r.Graph.TargetGroup, "a group without the target ACL is not compared")
+		if survivor {
+			tags := l.tags(m)
+			tags["lab"] = l.prefix
+			ops := create(t, l.raw, &ovn.NLBACL{UUID: "survivor", Direction: "to-lport", Priority: 1000,
+				Match: "outport == @" + l.prefix + "sg && ip4", Action: "allow-related", ExternalIDs: tags})
+			m3, err := l.raw.Where(pg).Mutate(pg, insertOne(&pg.ACLs, "survivor"))
+			require.NoError(t, err)
+			l.must(append(ops, m3...))
+			l.refused(r, ovn.ErrNLBParentChanged, "collected target ACL")
+			continue
+		}
+		l.retiredExactly(m, r)
+		groups, err = l.w.ReadPortGroups(l.ctx, l.prefix+"sg")
+		kept := readOne(t, groups, err)
+		require.Len(t, kept.ACLs, 1, "the refreshed rule stays")
+	}
+}
+
+// A detached load balancer in the mapping's scope that appears after the
+// retirement is prepared refuses it, for a seed and for a realized mapping.
+// A load balancer in another scope does not.
+func TestNLBRetireLabScopedLoadBalancers(t *testing.T) {
+	for _, realized := range []bool{false, true} {
+		for _, sameScope := range []bool{true, false} {
+			t.Run(fmt.Sprintf("realized=%v same scope=%v", realized, sameScope), func(t *testing.T) {
+				l := newRetLab(t, "ret-lbs")
+				m := l.primary()
+				l.realize(m, realized, realized, realized)
+				r := l.prepare(m, 5)
+				scope := m.scope
+				if !sameScope {
+					scope = l.prefix + "mapping2"
+				}
+				res := l.must(create(t, l.raw, &ovn.NLBLoadBalancer{Name: l.prefix + "detached",
+					ExternalIDs: map[string]string{labScopeKey: scope, labAllocKey: "alloc-2", "lab": l.prefix}}))
+				detached := res[0].UUID.GoUUID
+				if sameScope {
+					l.refused(r, ovn.ErrNLBParentChanged, "scoped load balancer")
+					return
+				}
+				if realized {
+					l.retiredExactly(m, r)
+				} else {
+					before := l.state()
+					require.NoError(t, l.retire(r))
+					require.Equal(t, map[string][]string{"Logical_Router " + m.router: {"_version", "external_ids"}}, changed(before, l.state()))
+				}
+				require.Contains(t, l.state()["Load_Balancer"], detached, "the other scope's load balancer stays")
+			})
+		}
 	}
 }

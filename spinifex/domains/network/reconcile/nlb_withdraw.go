@@ -170,7 +170,7 @@ func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, g
 	switch prior.state {
 	case nlbStateUnpublished:
 		if grant.Token.Holder == prior.holder && grant.Token.Generation == prior.generation {
-			return adoptUnpublished(ctx, prior, wd, pub, recheck)
+			return adoptUnpublished(ctx, prior, router, wd, pub, recheck)
 		}
 		return w.retireUnpublished(ctx, e, wd, grant, recheck)
 	case nlbStateWithdrawn:
@@ -242,7 +242,7 @@ func ownedAttachment(router ovn.NLBRouter, owned []ovn.NLBLoadBalancer) (*ovn.NL
 // adoptUnpublished accepts an earlier unpublish of wd at its exact marked
 // revision under the recorded grant when the VIP is closed. A newer grant
 // retires the mapping instead.
-func adoptUnpublished(ctx context.Context, prior routerStamp, wd NLBWithdrawal, pub nlbPublication,
+func adoptUnpublished(ctx context.Context, prior routerStamp, router ovn.NLBRouter, wd NLBWithdrawal, pub nlbPublication,
 	recheck func(context.Context) error) error {
 	switch {
 	case !prior.realized():
@@ -251,6 +251,8 @@ func adoptUnpublished(ctx context.Context, prior routerStamp, wd NLBWithdrawal, 
 		return fmt.Errorf("%w: service router was unpublished at owner revision %d, not %d", ErrNLBEvidence, prior.revision, wd.OwnerRevision)
 	case !pub.closed():
 		return fmt.Errorf("%w: unpublished service router has a published VIP", ErrNLBEvidence)
+	case len(router.LoadBalancerGroup) != 0:
+		return fmt.Errorf("%w: unpublished service router holds a load balancer group", ErrNLBEvidence)
 	}
 	if err := recheck(ctx); err != nil {
 		return fmt.Errorf("recheck before accepting the unpublish: %w", err)

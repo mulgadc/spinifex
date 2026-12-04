@@ -64,6 +64,14 @@ func goneTargetGroup(rx *fakeReceiver) *fakeReceiver {
 	return rx
 }
 
+// refreshedTargetGroup replaces the target port group's ACLs, as an ordinary
+// security group refresh does, which deletes the target ACL and keeps the group.
+func refreshedTargetGroup(rx *fakeReceiver) *fakeReceiver {
+	rx.graph.ACLs = slices.DeleteFunc(rx.graph.ACLs, func(a ovn.NLBACL) bool { return a.UUID == "target-acl" })
+	rx.groups[0].ACLs = []string{"sg-refresh-acl"}
+	return rx
+}
+
 // withoutTransitRule deletes the transit ACL at priority with its attachment,
 // as a collected row and its reference would leave the graph.
 func withoutTransitRule(priority int) func(*fakeReceiver) {
@@ -102,6 +110,8 @@ func TestGuardedNLBWriter_RetiresTheUnpublishedMapping(t *testing.T) {
 			lb: true, graph: true, policed: true, targetSwitch: true},
 		"gone switch and group": {rx: goneTargetGroup(goneTargetSwitch(unpublishedRealized())), group: testTargetGroup,
 			lb: true, graph: true, policed: true},
+		"target ACL removed by a group refresh": {rx: refreshedTargetGroup(unpublishedRealized()), group: testTargetGroup,
+			lb: true, graph: true, policed: true, targetSwitch: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			router := tc.rx.routers[0]
@@ -247,9 +257,13 @@ func TestGuardedNLBWriter_RetireRefusals(t *testing.T) {
 			tp := targetPortUUID(rx)
 			rx.graph.SwitchPorts = slices.DeleteFunc(rx.graph.SwitchPorts, func(p nbdb.LogicalSwitchPort) bool { return p.UUID == tp })
 		}), wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
-		"missing target ACL of a live group": {rx: live(func(rx *fakeReceiver) {
-			rx.graph.ACLs = slices.DeleteFunc(rx.graph.ACLs, func(a ovn.NLBACL) bool { return a.UUID == "target-acl" })
-		}), wd: marked(4), group: testTargetGroup, grant: retireNewer, want: ErrNLBEvidence},
+		"refreshed group without fixture identity": {rx: refreshedTargetGroup(unpublishedRealized()),
+			wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
+		"router holds a load balancer group": {rx: live(func(rx *fakeReceiver) { rx.routers[0].LoadBalancerGroup = []string{"lbg"} }),
+			wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
+		"seed router holds a load balancer group": {rx: edit(unpublishedSeed(), func(rx *fakeReceiver) {
+			rx.routers[0].LoadBalancerGroup = []string{"lbg"}
+		}), wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
 		"target ACL not held by the live group": {rx: live(func(rx *fakeReceiver) { rx.groups[0].ACLs = []string{"group-acl"} }),
 			wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
 		"missing return policy": {rx: live(func(rx *fakeReceiver) { rx.graph.Policies = nil }),
@@ -316,6 +330,21 @@ func TestGuardedNLBWriter_RetireRefusals(t *testing.T) {
 		assert.Empty(t, rx.retired)
 		assert.Empty(t, rx.unpublished)
 	})
+	t.Run("same grant refuses to adopt a router with a load balancer group", func(t *testing.T) {
+		for _, rx := range []*fakeReceiver{unpublishedRealized(), unpublishedSeed()} {
+			rx.routers[0].LoadBalancerGroup = []string{"lbg"}
+			rechecks := 0
+			err := withdrawer(rx).UnpublishNLB(t.Context(), marked(4), retireRecorded, func(context.Context) error {
+				rechecks++
+				return nil
+			})
+			require.ErrorIs(t, err, ErrNLBEvidence)
+			assert.Zero(t, rechecks)
+			assert.Empty(t, rx.retired)
+			assert.Empty(t, rx.unpublished)
+			assert.Empty(t, rx.writes())
+		}
+	})
 	t.Run("failed recheck submits nothing", func(t *testing.T) {
 		rx := unpublishedRealized()
 		lost := errors.New("lost")
@@ -378,6 +407,15 @@ func TestGuardedNLBWriter_WithdrawnReplay(t *testing.T) {
 		}), marked(4), retireNewer, ErrNLBEvidence},
 		"router keeps a port":   {edit(realized(), func(rx *fakeReceiver) { rx.routers[0].Ports = []string{"service-port"} }), marked(4), retireNewer, ErrNLBEvidence},
 		"router keeps a policy": {edit(realized(), func(rx *fakeReceiver) { rx.routers[0].Policies = []string{"p"} }), marked(4), retireNewer, ErrNLBEvidence},
+		"same grant, router holds a load balancer group": {edit(realized(), func(rx *fakeReceiver) {
+			rx.routers[0].LoadBalancerGroup = []string{"lbg"}
+		}), marked(4), retireNewer, ErrNLBEvidence},
+		"newer grant, router holds a load balancer group": {edit(realized(), func(rx *fakeReceiver) {
+			rx.routers[0].LoadBalancerGroup = []string{"lbg"}
+		}), marked(4), at("node-3", 42), ErrNLBEvidence},
+		"newer grant, seed router holds a load balancer group": {edit(seed(), func(rx *fakeReceiver) {
+			rx.routers[0].LoadBalancerGroup = []string{"lbg"}
+		}), marked(4), at("node-3", 42), ErrNLBEvidence},
 		"owned row remains": {edit(realized(), func(rx *fakeReceiver) {
 			rx.graph.Policies = []nbdb.LogicalRouterPolicy{{UUID: "return-policy", ExternalIDs: map[string]string{nlbKeyScope: scope}}}
 		}), marked(4), retireNewer, ErrNLBEvidence},

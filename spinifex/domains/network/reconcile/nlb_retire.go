@@ -42,6 +42,8 @@ func (w *GuardedNLBWriter) retireUnpublished(ctx context.Context, e nlbRetiremen
 		return fmt.Errorf("%w: unpublished service router has a published VIP", ErrNLBEvidence)
 	case len(e.router.Policies) != 0:
 		return fmt.Errorf("%w: service router holds a policy", ErrNLBEvidence)
+	case len(e.router.LoadBalancerGroup) != 0:
+		return fmt.Errorf("%w: service router holds a load balancer group", ErrNLBEvidence)
 	}
 	r := ovn.NLBRetire{
 		Router:           e.router,
@@ -92,7 +94,7 @@ func replayWithdrawn(ctx context.Context, e nlbRetirement, wd NLBWithdrawal, gra
 		return fmt.Errorf("%w: grant %d is not newer than %d", ErrNLBOlder, grant.Token.Generation, e.prior.generation)
 	case len(e.owned) != 0:
 		return fmt.Errorf("%w: a scope-tagged load balancer remains after the retirement", ErrNLBEvidence)
-	case len(r.LoadBalancer)+len(r.Ports)+len(r.StaticRoutes)+len(r.Policies) != 0:
+	case len(r.LoadBalancer)+len(r.LoadBalancerGroup)+len(r.Ports)+len(r.StaticRoutes)+len(r.Policies) != 0:
 		return fmt.Errorf("%w: withdrawn service router keeps attachments", ErrNLBEvidence)
 	case !e.graph.Empty() || len(e.vip) != 0:
 		return fmt.Errorf("%w: owned rows remain after the retirement", ErrNLBEvidence)
@@ -214,20 +216,20 @@ func (w *GuardedNLBWriter) retirePolicy(ctx context.Context, e nlbRetirement, g 
 		g.Mark = &gr.QoS[0]
 	}
 
-	// The retained ACL names its group; the fixture names it once the ACL is gone.
-	var name string
-	if len(others) == 1 {
-		g.TargetACL = &others[0]
-		rest, ok := strings.CutPrefix(g.TargetACL.Match, "outport == @")
-		name, _, _ = strings.Cut(rest, " ")
-		if !ok || name == "" || (w.TargetGroup != "" && name != topology.SecurityGroupPortGroup(w.TargetGroup)) {
-			return fmt.Errorf("%w: target ACL does not name the target port group", ErrNLBEvidence)
-		}
-	} else {
+	// The retained ACL names its group, which the retirement detaches it from.
+	// With no target ACL, nothing in the group changes and it is not read.
+	if len(others) == 0 {
 		if w.TargetGroup == "" {
 			return fmt.Errorf("%w: target port group identity is unavailable", ErrNLBEvidence)
 		}
-		name = topology.SecurityGroupPortGroup(w.TargetGroup)
+		g.TargetGroupName = topology.SecurityGroupPortGroup(w.TargetGroup)
+		return nil
+	}
+	g.TargetACL = &others[0]
+	rest, ok := strings.CutPrefix(g.TargetACL.Match, "outport == @")
+	name, _, _ := strings.Cut(rest, " ")
+	if !ok || name == "" || (w.TargetGroup != "" && name != topology.SecurityGroupPortGroup(w.TargetGroup)) {
+		return fmt.Errorf("%w: target ACL does not name the target port group", ErrNLBEvidence)
 	}
 	groups, err := w.Receiver.ReadPortGroups(ctx, name)
 	if err != nil {
@@ -237,13 +239,12 @@ func (w *GuardedNLBWriter) retirePolicy(ctx context.Context, e nlbRetirement, g 
 	switch {
 	case len(groups) > 1:
 		return fmt.Errorf("%w: %d port groups named %s", ErrNLBEvidence, len(groups), name)
-	case len(groups) == 0 && g.TargetACL != nil:
+	case len(groups) == 0:
 		return fmt.Errorf("%w: target ACL remains after its port group is gone", ErrNLBEvidence)
-	case len(groups) == 1 && (g.TargetACL == nil || !slices.Contains(groups[0].ACLs, g.TargetACL.UUID)):
+	case !slices.Contains(groups[0].ACLs, g.TargetACL.UUID):
 		return fmt.Errorf("%w: target port group does not hold the target ACL", ErrNLBEvidence)
-	case len(groups) == 1:
-		g.TargetGroup = &groups[0]
 	}
+	g.TargetGroup = &groups[0]
 	return nil
 }
 

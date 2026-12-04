@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -855,4 +856,129 @@ func TestOVNFixtureDriftWithdraw_GoneTargetSwitchRetires(t *testing.T) {
 	base.Target = nil
 	lab.requireWithdrawn(lab.state(lab.connect()), base, f.c, wd, res.grant)
 	lab.h.requireRetained(keep, f.p.vip)
+}
+
+// targetGroupACLs reads the target port group and its ACL UUIDs.
+func (l *nlbLab) targetGroupACLs() []string {
+	groups, err := l.connect().ReadPortGroups(l.h.t.Context(), l.policy.pg)
+	require.NoError(l.h.t, err)
+	require.Len(l.h.t, groups, 1)
+	return slices.Sorted(slices.Values(groups[0].ACLs))
+}
+
+// refreshTargetGroup writes the target group's ordinary rules through the
+// security group ACL replacement, which deletes every other ACL of the group.
+func (l *nlbLab) refreshTargetGroup() {
+	t := l.h.t
+	c := ovn.NewLiveClient(l.endpoint)
+	require.NoError(t, c.Connect(t.Context()))
+	t.Cleanup(c.Close)
+	require.NoError(t, c.ReplaceACLs(t.Context(), l.policy.pg, policy.InfrastructureACLs(l.policy.pg)))
+}
+
+// An ordinary security group refresh while the mapping is unpublished deletes
+// its target ACL and keeps the group. The elected pass retires the rest of the
+// owned graph and leaves the group and its replacement rules as they are.
+func TestOVNFixtureDriftWithdraw_RefreshedTargetGroupRetires(t *testing.T) {
+	var refreshed []string
+	lab, f, wd, keep, collected, res, rx := goneParentRetirement(t, func(l *nlbLab) {
+		before := l.targetGroupACLs()
+		l.refreshTargetGroup()
+		refreshed = l.targetGroupACLs()
+		require.NotEmpty(t, refreshed)
+		require.Empty(t, slicesIntersect(before, refreshed), "the replacement wrote new ACL rows")
+	}, knownGroup)
+	require.Len(t, collected.Graph.ACLs, 2, "only the transit ACLs remain")
+	require.NoError(t, res.err)
+	assert.Equal(t, 1, rx.retired())
+	lab.requireWithdrawn(lab.state(lab.connect()), f.installed, f.c, wd, res.grant)
+	assert.Equal(t, refreshed, lab.targetGroupACLs(), "the group keeps its replacement rules")
+	lab.h.requireRetained(keep, f.p.vip)
+}
+
+func slicesIntersect(a, b []string) []string {
+	var out []string
+	for _, x := range a {
+		if slices.Contains(b, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// moveTargetACL makes a new foreign port group the only holder of the target
+// ACL, with its match unchanged, in one transaction.
+func (l *nlbLab) moveTargetACL() {
+	t := l.h.t
+	g := l.state(l.connect()).Graph
+	transit := g.Switches[0].ACLs
+	i := slices.IndexFunc(g.ACLs, func(a ovn.NLBACL) bool { return !slices.Contains(transit, a.UUID) })
+	require.GreaterOrEqual(t, i, 0)
+	acl := g.ACLs[i]
+	require.True(t, strings.HasPrefix(acl.Match, "outport == @"+l.policy.pg+" "))
+	pg := &nbdb.PortGroup{Name: l.policy.pg}
+	detach, err := l.raw.WhereAll(pg, model.Condition{Field: &pg.Name, Function: ovsdb.ConditionEqual, Value: pg.Name}).
+		Mutate(pg, model.Mutation{Field: &pg.ACLs, Mutator: ovsdb.MutateOperationDelete, Value: []string{acl.UUID}})
+	require.NoError(t, err)
+	l.must(append(detach, l.create(&nbdb.PortGroup{Name: l.scope + "-moved", ACLs: []string{acl.UUID}})...)...)
+}
+
+// The target ACL moves, with its match unchanged, to a foreign port group as
+// its only holder. The elected pass refuses before the receiver and changes nothing.
+func TestOVNFixtureDriftWithdraw_MovedTargetACLRefuses(t *testing.T) {
+	lab, f, _, keep, collected, res, rx := goneParentRetirement(t, (*nlbLab).moveTargetACL, knownGroup)
+	require.Len(t, collected.Graph.ACLs, 3, "the moved target ACL is still owned")
+	require.ErrorIs(t, res.err, reconcile.ErrNLBEvidence)
+	assert.Contains(t, res.err.Error(), "target port group does not hold the target ACL")
+	assert.Zero(t, rx.retired())
+	assert.Equal(t, collected, lab.state(lab.connect()), "the refused pass changed nothing")
+	lab.h.requireRetained(keep, f.p.vip)
+}
+
+// A row that appears after the elected pass prepares its retirement makes the
+// receiver refuse the whole transaction, and no row changes.
+func TestOVNFixtureDriftWithdraw_RowAfterPreparationRefusesTheRetirement(t *testing.T) {
+	tcp := "tcp"
+	for name, tc := range map[string]struct {
+		want  error
+		named string
+		add   func(l *nlbLab, c *reconcile.NLBCandidate)
+	}{
+		"load balancer group on the service router": {ovn.ErrNLBStaleAuthority, "", func(l *nlbLab, _ *reconcile.NLBCandidate) {
+			svc := l.state(l.connect()).Routers[0]
+			ops := l.create(&ovn.NLBLoadBalancerGroup{UUID: "lbg", Name: l.scope + "-lbg"})
+			r := &ovn.NLBRouter{UUID: svc.UUID}
+			m, err := l.raw.Where(r).Mutate(r, model.Mutation{Field: &r.LoadBalancerGroup, Mutator: ovsdb.MutateOperationInsert,
+				Value: []string{"lbg"}})
+			require.NoError(l.h.t, err)
+			l.must(append(ops, m...)...)
+		}},
+		"detached scoped load balancer": {ovn.ErrNLBParentChanged, ovn.ErrNLBParentChanged.Error() + ": scoped load balancer", func(l *nlbLab, c *reconcile.NLBCandidate) {
+			l.must(l.create(&ovn.NLBLoadBalancer{Name: l.scope + "-detached", Vips: map[string]string{c.VIP + ":80": "10.81.1.21:8080"},
+				Protocol: &tcp, ExternalIDs: map[string]string{"spinifex:nlb_scope": l.scope, "spinifex:nlb_digest": "detached"}})...)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			slowResync(t)
+			h := newOVNCreateHarness(t)
+			lab := newNLBLab(h)
+			f, marked, _, keep := h.unpublishedFixture(lab)
+
+			rx := lab.receiver()
+			rx.holdGroups = true
+			_, u, p := h.withdrawLoop(f.src, marked, rx, f.in, f.observed)
+			p.trigger <- struct{}{}
+			awaitClosed(t, rx.reached, "the last graph read")
+			tc.add(lab, f.c)
+			added := lab.state(lab.connect())
+			close(rx.resume)
+			res := u.await(t, intentDeadline, "the held retirement")
+			p.stop()
+			require.ErrorIs(t, res.err, tc.want)
+			assert.Contains(t, res.err.Error(), tc.named)
+			assert.Equal(t, 1, rx.retired(), "the receiver refused the submitted retirement")
+			assert.Equal(t, added, lab.state(lab.connect()), "the refused retirement changed nothing")
+			h.requireRetained(keep, f.p.vip)
+		})
+	}
 }

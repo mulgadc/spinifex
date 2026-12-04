@@ -35,13 +35,14 @@ var (
 // NLBRouter is the guarded writer's view of a Logical_Router. The service
 // router is the witness, and the tenant router is a shared parent.
 type NLBRouter struct {
-	UUID         string            `ovsdb:"_uuid"`
-	Name         string            `ovsdb:"name"`
-	LoadBalancer []string          `ovsdb:"load_balancer"`
-	Ports        []string          `ovsdb:"ports"`
-	StaticRoutes []string          `ovsdb:"static_routes"`
-	Policies     []string          `ovsdb:"policies"`
-	ExternalIDs  map[string]string `ovsdb:"external_ids"`
+	UUID              string            `ovsdb:"_uuid"`
+	Name              string            `ovsdb:"name"`
+	LoadBalancer      []string          `ovsdb:"load_balancer"`
+	LoadBalancerGroup []string          `ovsdb:"load_balancer_group"`
+	Ports             []string          `ovsdb:"ports"`
+	StaticRoutes      []string          `ovsdb:"static_routes"`
+	Policies          []string          `ovsdb:"policies"`
+	ExternalIDs       map[string]string `ovsdb:"external_ids"`
 }
 
 // NLBLoadBalancer is the guarded writer's view of a Load_Balancer.
@@ -630,13 +631,14 @@ func clonePtr[T any](p *T) *T {
 
 func cloneNLBRouter(r NLBRouter) *NLBRouter {
 	return &NLBRouter{
-		UUID:         r.UUID,
-		Name:         r.Name,
-		LoadBalancer: slices.Clone(r.LoadBalancer),
-		Ports:        slices.Clone(r.Ports),
-		StaticRoutes: slices.Clone(r.StaticRoutes),
-		Policies:     slices.Clone(r.Policies),
-		ExternalIDs:  maps.Clone(r.ExternalIDs),
+		UUID:              r.UUID,
+		Name:              r.Name,
+		LoadBalancer:      slices.Clone(r.LoadBalancer),
+		LoadBalancerGroup: slices.Clone(r.LoadBalancerGroup),
+		Ports:             slices.Clone(r.Ports),
+		StaticRoutes:      slices.Clone(r.StaticRoutes),
+		Policies:          slices.Clone(r.Policies),
+		ExternalIDs:       maps.Clone(r.ExternalIDs),
 	}
 }
 

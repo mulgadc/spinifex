@@ -44,14 +44,14 @@ type NLBRetireGraph struct {
 	Routes       []nbdb.LogicalRouterStaticRoute
 	// TargetSwitch is the switch named TargetSwitchName as read, which holds
 	// TargetPort and Mark. When it is nil, the switch is gone: no switch with
-	// that name, no port named TargetPort.Name and no tagged QoS row remains.
+	// that name, no port named TargetPort.Name and no scoped QoS row remains.
 	TargetSwitchName string
 	TargetSwitch     *NLBSwitch
 	TargetPort       nbdb.LogicalSwitchPort
 	Mark             *NLBQoS
 	// TargetGroup is the port group named TargetGroupName as read, which holds
-	// TargetACL. When it is nil, the group is gone: no group with that name
-	// and no tagged ACL other than TransitACLs remains.
+	// TargetACL. When both are nil, no scoped ACL other than TransitACLs
+	// remains, and the group is not compared because nothing in it changes.
 	TargetGroupName string
 	TargetGroup     *nbdb.PortGroup
 	TargetACL       *NLBACL
@@ -71,8 +71,9 @@ type NLBRetire struct {
 	Stamp  map[string]string
 	// Current is the load balancer attached to Router as read, or nil.
 	Current *NLBLoadBalancer
-	// LBTags are the ownership external IDs of Current, and Tags those of
-	// each owned row of Graph.
+	// LBTags are the scope external IDs that Current and every owned row carry,
+	// and the filter for the scoped rows that must be absent. Tags are the
+	// ownership external IDs of each owned row of Graph.
 	LBTags map[string]string
 	Tags   map[string]string
 	// Graph is the owned graph, or nil when the router holds no topology.
@@ -119,11 +120,15 @@ func checkNLBRetire(r NLBRetire) error {
 		return errors.New("ovn: NLB retirement mapped attachment is not linked to the tenant router")
 	case len(r.Router.Policies) != 0:
 		return errors.New("ovn: NLB retirement service router holds a policy")
+	case len(r.Router.LoadBalancerGroup) != 0:
+		return errors.New("ovn: NLB retirement service router holds a load balancer group")
+	case len(r.LBTags) == 0:
+		return errors.New("ovn: NLB retirement needs the scope tags")
 	case r.Current == nil && len(r.Router.LoadBalancer) > 0:
 		return errors.New("ovn: NLB retirement needs the attached load balancer as read")
 	case r.Current != nil && (r.Current.UUID == "" || !slices.Equal(r.Router.LoadBalancer, []string{r.Current.UUID})):
 		return errors.New("ovn: NLB retirement load balancer is not the router's only attachment")
-	case r.Current != nil && (len(r.LBTags) == 0 || !hasTags(r.Current.ExternalIDs, r.LBTags)):
+	case r.Current != nil && !hasTags(r.Current.ExternalIDs, r.LBTags):
 		return errors.New("ovn: NLB retirement load balancer does not carry the ownership tags")
 	case r.Graph == nil && (len(r.Router.Ports) != 0 || len(r.Router.StaticRoutes) != 0):
 		return errors.New("ovn: NLB retirement service router holds rows outside an owned graph")
@@ -144,8 +149,8 @@ func checkNLBRetire(r NLBRetire) error {
 
 func checkNLBRetireGraph(r NLBRetire) error {
 	g := r.Graph
-	if len(r.Tags) == 0 {
-		return errors.New("ovn: NLB retirement needs the ownership tags of the owned graph")
+	if len(r.Tags) == 0 || !hasTags(r.Tags, r.LBTags) {
+		return errors.New("ovn: NLB retirement needs the ownership tags of the owned graph within its scope")
 	}
 	tagged := []map[string]string{g.Transit.ExternalIDs, g.TenantPort.Port.ExternalIDs}
 	routerPort := func(p NLBRouterPort) error {
@@ -233,7 +238,7 @@ func checkNLBRetireGraph(r NLBRetire) error {
 		}
 		tagged = append(tagged, g.TargetACL.ExternalIDs)
 	} else if g.TargetACL != nil {
-		return errors.New("ovn: NLB retirement with a gone target port group has a collected ACL as read")
+		return errors.New("ovn: NLB retirement target ACL has no target port group as read")
 	}
 	return checkNLBRetireTags(r, tagged)
 }
@@ -469,7 +474,7 @@ func (g *retireGuards) graph(r NLBRetire) (retireRefs, error) {
 		}
 		// The mark is the only owned QoS row, so no row may carry the tags.
 		q := &NLBQoS{UUID: nlbRetireProbe + "_qos", Direction: "from-lport", Match: probeName(r), ExternalIDs: maps.Clone(r.Tags)}
-		if err := g.untagged("collected mark", q, q.UUID, r.Tags, nil); err != nil {
+		if err := g.untagged("collected mark", q, q.UUID, r.LBTags, nil); err != nil {
 			return retireRefs{}, err
 		}
 	}
@@ -480,19 +485,14 @@ func (g *retireGuards) graph(r NLBRetire) (retireRefs, error) {
 				return retireRefs{}, err
 			}
 		} else {
-			gone := &nbdb.PortGroup{Name: gr.TargetGroupName}
-			if err := g.none("target port group", gone, &gone.Name,
-				model.Condition{Field: &gone.Name, Function: ovsdb.ConditionEqual, Value: gone.Name}); err != nil {
-				return retireRefs{}, err
-			}
-			// Only the transit ACLs may still carry the ownership tags.
+			// Only the transit ACLs may still carry the scope tags.
 			a := &NLBACL{UUID: nlbRetireProbe + "_acl", Direction: "to-lport", Match: probeName(r), Action: "drop",
 				ExternalIDs: maps.Clone(r.Tags)}
 			var transit []string
 			for _, t := range gr.TransitACLs {
 				transit = append(transit, t.UUID)
 			}
-			if err := g.untagged("collected target ACL", a, a.UUID, r.Tags, transit); err != nil {
+			if err := g.untagged("collected target ACL", a, a.UUID, r.LBTags, transit); err != nil {
 				return retireRefs{}, err
 			}
 		}
@@ -576,9 +576,9 @@ type retireRefs struct {
 	ports, transitACLs, switchACLs []string
 }
 
-// referrers compares that the service router alone holds the load balancer,
-// that no switch or load balancer group holds it, and that no port group or
-// other switch holds an owned port or ACL that the graph does not place there.
+// referrers compares that only the service router holds the load balancer and
+// no other scoped one exists, and that no port group or other switch holds an
+// owned port or ACL that the graph does not place there.
 func (g *retireGuards) referrers(r NLBRetire, refs retireRefs) error {
 	var lbs []string
 	if r.Current != nil {
@@ -595,7 +595,11 @@ func (g *retireGuards) referrers(r NLBRetire, refs retireRefs) error {
 		return err
 	}
 	grp := &NLBLoadBalancerGroup{UUID: nlbRetireProbe + "_lbg", Name: name, LoadBalancer: lbs}
-	return g.unheld("load balancer group referrer", grp, grp.UUID, probeColumn{"load_balancer", lbs})
+	if err := g.unheld("load balancer group referrer", grp, grp.UUID, probeColumn{"load_balancer", lbs}); err != nil {
+		return err
+	}
+	lb := &NLBLoadBalancer{UUID: nlbRetireProbe + "_lb", Name: name, ExternalIDs: maps.Clone(r.LBTags)}
+	return g.untagged("scoped load balancer", lb, lb.UUID, r.LBTags, lbs)
 }
 
 // retireOps compiles r: the witness, the load balancer, every named guard,
@@ -607,7 +611,7 @@ func (w *NLBWriter) retireOps(r NLBRetire) (ops []ovsdb.Operation, l nlbLayout, 
 	}
 	g := &retireGuards{w: w}
 	router := cloneNLBRouter(r.Router)
-	if err := g.equal("router", router, nil, &router.Name, &router.ExternalIDs, &router.LoadBalancer, &router.Ports,
+	if err := g.equal("router", router, []string{"load_balancer_group"}, &router.Name, &router.ExternalIDs, &router.LoadBalancer, &router.Ports,
 		&router.StaticRoutes, &router.Policies); err != nil {
 		return nil, nlbLayout{}, 0, err
 	}

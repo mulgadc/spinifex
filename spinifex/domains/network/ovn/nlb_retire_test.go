@@ -95,7 +95,8 @@ func TestNLBWriterRetireOps(t *testing.T) {
 		r := nlbTestRetire()
 		ops, l, counted, err := w.retireOps(r)
 		require.NoError(t, err)
-		requireWait(t, ops[0], "Logical_Router", r.Router.UUID, append(slices.Clone(witnessCols), "policies")...)
+		requireWait(t, ops[0], "Logical_Router", r.Router.UUID, append(slices.Clone(witnessCols), "policies", "load_balancer_group")...)
+		require.Equal(t, ovsdb.OvsSet{GoSet: []any{}}, ops[0].Rows[0]["load_balancer_group"], "no load balancer group may be attached")
 		requireWait(t, ops[1], "Load_Balancer", r.Current.UUID, "name", "vips", "protocol", "health_check", "external_ids")
 		require.Equal(t, ovsdb.OvsSet{GoSet: []any{}}, ops[1].Rows[0]["health_check"], "no health check may be collected")
 		require.True(t, l.lbGuard)
@@ -146,7 +147,7 @@ func TestNLBWriterRetireOps(t *testing.T) {
 
 		// Each probe row is inserted, compared as the only holder, and deleted
 		// within the guards, so the transaction commits none of them.
-		for _, table := range []string{"Logical_Switch", "Port_Group", "Load_Balancer_Group"} {
+		for _, table := range []string{"Logical_Switch", "Port_Group", "Load_Balancer_Group", "Load_Balancer"} {
 			var ins, del []int
 			for i, op := range guards {
 				if op.Table == table && op.Op == ovsdb.OperationInsert {
@@ -162,6 +163,7 @@ func TestNLBWriterRetireOps(t *testing.T) {
 			require.Equal(t, "referrer probe", l.parents[ins[0]-2])
 			require.Equal(t, "nlb-retire-probe-"+r.Router.UUID, guards[ins[0]].Row["name"])
 		}
+		requireScopedLBs(t, guards, r.Current.UUID)
 		nat := slices.IndexFunc(guards, func(op ovsdb.Operation) bool { return op.Table == "NAT" })
 		require.GreaterOrEqual(t, nat, 0)
 		require.Equal(t, string(ovsdb.WaitConditionNotEqual), guards[nat].Until)
@@ -212,13 +214,15 @@ func TestNLBWriterRetireOps(t *testing.T) {
 		ops, l, counted, err := w.retireOps(r)
 		require.NoError(t, err)
 		require.Equal(t, nlbLayout{parents: []string{"tenant router", "mapped switch", "mapped switch port holder", "mapped switch port",
-			"mapped router port holder", "mapped router port", "tenant route", "tenant route"}}, l)
-		require.Len(t, ops, 10)
+			"mapped router port holder", "mapped router port", "tenant route", "tenant route", "referrer probe", "scoped load balancer",
+			"referrer probe"}}, l)
+		require.Len(t, ops, 13)
 		require.Equal(t, 1, counted)
-		require.Equal(t, ovsdb.OperationUpdate, ops[9].Op)
+		requireScopedLBs(t, ops[:12])
+		require.Equal(t, ovsdb.OperationUpdate, ops[12].Op)
 	})
 
-	t.Run("gone target parents are guarded absent by name and their children by ownership tags", func(t *testing.T) {
+	t.Run("a gone switch is guarded absent by name, and collected children and a group without its ACL by scope tags", func(t *testing.T) {
 		r := nlbTestRetire()
 		g := r.Graph
 		g.TargetSwitch, g.TargetGroup, g.Mark, g.TargetACL = nil, nil, nil, nil
@@ -226,9 +230,9 @@ func TestNLBWriterRetireOps(t *testing.T) {
 		ops, l, counted, err := w.retireOps(r)
 		require.NoError(t, err)
 		require.Equal(t, []string{"transit switch", "target switch", "collected target port", "referrer probe", "collected mark",
-			"referrer probe", "target port group", "referrer probe", "collected target ACL", "referrer probe"}, l.parents[8:18])
+			"referrer probe", "referrer probe", "collected target ACL", "referrer probe"}, l.parents[8:17])
 		for i, want := range map[int]struct{ table, col, value string }{
-			11: {"Logical_Switch", "name", "subnet-s"}, 12: {"Logical_Switch_Port", "name", g.TargetPort.Name}, 16: {"Port_Group", "name", "sg_1"},
+			11: {"Logical_Switch", "name", "subnet-s"}, 12: {"Logical_Switch_Port", "name", g.TargetPort.Name},
 		} {
 			op := ops[i]
 			require.Equal(t, want.table, op.Table)
@@ -245,7 +249,7 @@ func TestNLBWriterRetireOps(t *testing.T) {
 			table  string
 			probe  string
 			except []string
-		}{{13, "QoS", "nlb_retire_probe_qos", nil}, {17, "ACL", "nlb_retire_probe_acl", []string{retID('f', 1), retID('f', 2)}}} {
+		}{{13, "QoS", "nlb_retire_probe_qos", nil}, {16, "ACL", "nlb_retire_probe_acl", []string{retID('f', 1), retID('f', 2)}}} {
 			require.Equal(t, ovsdb.OperationInsert, ops[c.at].Op)
 			require.Equal(t, c.table, ops[c.at].Table)
 			require.Equal(t, c.probe, ops[c.at].UUIDName)
@@ -258,6 +262,12 @@ func TestNLBWriterRetireOps(t *testing.T) {
 				Columns: []string{"_uuid"}, Until: "==", Rows: []ovsdb.Row{{"_uuid": ovsdb.UUID{GoUUID: c.probe}}}}, ops[c.at+1])
 			require.Equal(t, ovsdb.OperationDelete, ops[c.at+2].Op)
 			require.Equal(t, c.table, ops[c.at+2].Table)
+		}
+		// The group keeps its ACL set, so neither its name nor its row is compared.
+		for _, op := range ops[:len(ops)-counted] {
+			if op.Table == "Port_Group" && op.Op == ovsdb.OperationWait {
+				require.NotContains(t, []string{"name", "_uuid"}, op.Where[0].Column)
+			}
 		}
 		effects := ops[len(ops)-counted:]
 		require.Len(t, effects, 5, "no detach from a gone parent")
@@ -277,6 +287,9 @@ func TestNLBWriterRetireOps(t *testing.T) {
 				"mapped attachment is not linked"},
 			"VIP still answered":   {func(r *NLBRetire) { r.MappedPort.Options[NLBProxyOption] = "10.0.0.9" }, "found the VIP"},
 			"service policy":       {func(r *NLBRetire) { r.Router.Policies = []string{"p"} }, "holds a policy"},
+			"load balancer group":  {func(r *NLBRetire) { r.Router.LoadBalancerGroup = []string{"g"} }, "holds a load balancer group"},
+			"no scope tags":        {func(r *NLBRetire) { r.LBTags = nil }, "needs the scope tags"},
+			"graph out of scope":   {func(r *NLBRetire) { r.Tags = map[string]string{"alloc": "a"} }, "within its scope"},
 			"unread load balancer": {func(r *NLBRetire) { r.Current = nil }, "needs the attached load balancer"},
 			"second load balancer": {func(r *NLBRetire) { r.Router.LoadBalancer = append(r.Router.LoadBalancer, "x") },
 				"not the router's only attachment"},
@@ -305,7 +318,7 @@ func TestNLBWriterRetireOps(t *testing.T) {
 			"gone switch with a read mark": {func(r *NLBRetire) { r.Graph.TargetSwitch, r.Graph.TargetPort.UUID = nil, "" },
 				"gone target switch has a collected port or mark as read"},
 			"gone group with a read ACL": {func(r *NLBRetire) { r.Graph.TargetGroup = nil },
-				"gone target port group has a collected ACL as read"},
+				"target ACL has no target port group as read"},
 			"live group without its ACL":   {func(r *NLBRetire) { r.Graph.TargetACL = nil }, "does not name the target port group"},
 			"policed without a group name": {func(r *NLBRetire) { r.Graph.TargetGroupName = "" }, "needs the target port group name"},
 			"policy rows without transit ACLs": {func(r *NLBRetire) {
@@ -378,4 +391,24 @@ func TestNLBWriterRetireResults(t *testing.T) {
 			}
 		})
 	}
+}
+
+// requireScopedLBs checks that guards compare, with a probe row, that the only
+// load balancers carrying the scope tags are the probe and want.
+func requireScopedLBs(t *testing.T, guards []ovsdb.Operation, want ...string) {
+	t.Helper()
+	i := slices.IndexFunc(guards, func(op ovsdb.Operation) bool {
+		return op.Table == "Load_Balancer" && op.Op == ovsdb.OperationInsert
+	})
+	require.GreaterOrEqual(t, i, 0)
+	require.Equal(t, "nlb_retire_probe_lb", guards[i].UUIDName)
+	require.Equal(t, ovsdb.OvsMap{GoMap: map[any]any{"scope": "s"}}, guards[i].Row["external_ids"])
+	where := []ovsdb.Condition{{Column: "external_ids", Function: ovsdb.ConditionIncludes, Value: ovsdb.OvsMap{GoMap: map[any]any{"scope": "s"}}}}
+	for _, id := range want {
+		where = append(where, ovsdb.Condition{Column: "_uuid", Function: ovsdb.ConditionNotEqual, Value: ovsdb.UUID{GoUUID: id}})
+	}
+	require.Equal(t, ovsdb.Operation{Op: ovsdb.OperationWait, Table: "Load_Balancer", Timeout: guards[i+1].Timeout, Where: where,
+		Columns: []string{"_uuid"}, Until: "==", Rows: []ovsdb.Row{{"_uuid": ovsdb.UUID{GoUUID: "nlb_retire_probe_lb"}}}}, guards[i+1])
+	require.Equal(t, ovsdb.OperationDelete, guards[i+2].Op)
+	require.Equal(t, "Load_Balancer", guards[i+2].Table)
 }

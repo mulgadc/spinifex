@@ -639,10 +639,10 @@ func TestDeleteStopOnlyWaitsForAnExportThatMayBeOpen(t *testing.T) {
 		open       bool
 		wantFailed bool
 	}{
-		"retained for another reason":            {StepRetained, false, true},
-		"export not confirmed closed":            {StepRetained, true, false},
+		"retained for another reason":              {StepRetained, false, true},
+		"export not confirmed closed":              {StepRetained, true, false},
 		"stopped after a takeover, export flagged": {StepWriting, true, false},
-		"writing, export closed":                  {StepWriting, false, true},
+		"writing, export closed":                   {StepWriting, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)

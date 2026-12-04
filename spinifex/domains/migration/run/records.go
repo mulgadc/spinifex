@@ -135,7 +135,6 @@ type Migration struct {
 	Plan          *PlanCounts       `json:"plan,omitempty"`
 	Planned       int               `json:"planned"`
 	Applied       []AppliedResource `json:"applied"`
-	// Started lists the addresses that OpenTofu began to make and has not reported as done or failed.
 	Started       []string          `json:"started,omitempty"`
 	Endpoint      string            `json:"endpoint,omitempty"`
 	Differences   []string          `json:"differences,omitempty"`

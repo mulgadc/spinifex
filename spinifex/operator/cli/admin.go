@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path"
 	"path/filepath"
 	"slices"
@@ -69,6 +70,9 @@ var predastoreTomlTemplate string
 
 //go:embed templates/nats.conf
 var natsConfTemplate string
+
+//go:embed templates/teardown-credentials.toml
+var teardownCredentialsTemplate string
 
 //go:embed templates/predastore-multinode.toml
 var predastoreMultiNodeTemplate string
@@ -412,6 +416,7 @@ func init() {
 	adminInitCmd.Flags().Bool("no-telemetry", false, "Disable telemetry metrics sent during init (default: enabled)")
 	adminInitCmd.Flags().String("email", "", "Operator email address (used for update and security notifications)")
 	adminInitCmd.Flags().StringSlice("services", nil, "Services this node runs (default: all). Valid: nats,predastore,viperblock,daemon,awsgw,ui. northstar publishes this node as one of up to 4 nameservers; it runs on every node regardless")
+	adminInitCmd.Flags().Bool("teardown-policy-enforcement", false, "Render the account-teardown credential's cross-account grant. Turn on only when this deployment's predastore enforces service-account policies tied to authorized teardowns; without that enforcement the grant would be cross-account deletion no teardown decision governs")
 
 	// External networking flags
 	adminInitCmd.Flags().String("external-mode", "", "External network mode: 'pool' (default when WAN detected), 'nat' (routed; non-bridgeable uplinks; add --external-pool or --external-source=dhcp for public IPs), or '' (disabled)")
@@ -1855,6 +1860,25 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		Bucket:    admin.NorthstarBucketName,
 	}
 
+	// The teardown grant's activation gate: rendered only with the enforcing
+	// build, whose gate ties each mutation to an authorized teardown.
+	teardownPolicyEnforced, _ := cmd.Flags().GetBool("teardown-policy-enforcement")
+
+	// Generate the account-teardown pair: the only cross-account grant the
+	// rendered predastore config carries. Cluster-wide like the northstar
+	// pair, because any node's gateway may run an account teardown and each
+	// node's predastore only honours the keys rendered into its own config.
+	teardownAccessKey, err := awscredentials.GenerateAWSAccessKey()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error generating teardown access key: %v\n", err)
+		os.Exit(1)
+	}
+	teardownSecretKey, err := awscredentials.GenerateAWSSecretKey()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error generating teardown secret key: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Determine if this is a multi-node formation. Operator intent comes from
 	// --nodes, not from whether --bind was left at the 0.0.0.0 default.
 	isMultiNode := nodes >= 2
@@ -1885,7 +1909,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		runAdminInitMultiNode(cmd, accessKey, secretKey, accountID, adminAccessKey, adminSecretKey,
 			masterKey, viperblockKey, natsToken, clusterName,
 			configDir, spxRoot, certPath, region, az, node, bindIP, advertiseIP, clusterBind, email,
-			port, nodes, formationTimeoutStr, tokenTTLStr, services, nameserver, networkConfig, northstarCreds, ebsChoice)
+			port, nodes, formationTimeoutStr, tokenTTLStr, services, nameserver, networkConfig, northstarCreds, teardownAccessKey, teardownSecretKey, teardownPolicyEnforced, ebsChoice)
 		return
 	}
 
@@ -1939,7 +1963,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		}
 
 		// Generate multi-node predastore.toml
-		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
+		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, teardownAccessKey, teardownSecretKey, teardownPolicyEnforced, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error generating multi-node predastore config: %v\n", err)
 			os.Exit(1)
@@ -2014,6 +2038,11 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
 		PoolDNSServers:          dnsServers,
+
+		TeardownAccessKey:       teardownAccessKey,
+		TeardownSecretKey:       teardownSecretKey,
+		TeardownPolicyEnforced:  teardownPolicyEnforced,
+		TeardownCredentialsFile: teardownCredentialsPath(dirs, teardownPolicyEnforced),
 	}
 
 	// Print external networking summary
@@ -2098,7 +2127,7 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 	masterKey, viperblockKey []byte, natsToken, clusterName,
 	configDir, spxRoot, certPath, region, az, node, bindIP, advertiseIP, clusterBind, email string,
 	port, expectedNodes int, formationTimeoutStr, tokenTTLStr string, services []string, nameserver bool, networkConfig *formation.NetworkConfig,
-	northstarCreds admin.NorthstarCredentials, ebsChoice nodeEBS) {
+	northstarCreds admin.NorthstarCredentials, teardownAccessKey, teardownSecretKey string, teardownPolicyEnforced bool, ebsChoice nodeEBS) {
 	formationTimeout, err := time.ParseDuration(formationTimeoutStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Error: Invalid --formation-timeout: %v\n", err)
@@ -2156,6 +2185,15 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 		// endpoint. The bucket is a constant, so it is derived node-side.
 		NorthstarAccessKey: northstarCreds.AccessKey,
 		NorthstarSecretKey: northstarCreds.SecretKey,
+
+		// The only cross-account grant the rendered predastore config
+		// carries: the bucket reaper's pair, held by the teardown path and
+		// used for no other work. The activation gate travels with it, so a
+		// joiner renders the grant only when the leader's choice turned it
+		// on.
+		TeardownAccessKey:      teardownAccessKey,
+		TeardownSecretKey:      teardownSecretKey,
+		TeardownPolicyEnforced: teardownPolicyEnforced,
 	}
 
 	fs := formation.NewFormationServer(expectedNodes, creds, string(caCertData), string(caKeyData), networkConfig, joinToken, tokenTTL)
@@ -2254,7 +2292,7 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 	predastoreHostID := 1
 	hasPredastoreConfig := len(predastoreNodes) >= 2
 	if hasPredastoreConfig {
-		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
+		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, accessKey, secretKey, teardownAccessKey, teardownSecretKey, teardownPolicyEnforced, region, natsToken, configDir, spxRoot, bindIP, compactionInterval, northstarCreds)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error generating multi-node predastore config: %v\n", err)
 			os.Exit(1)
@@ -2315,6 +2353,11 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 		NorthstarDefaultDomain:  admin.NorthstarDefaultDomain,
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
+
+		TeardownAccessKey:       teardownAccessKey,
+		TeardownSecretKey:       teardownSecretKey,
+		TeardownPolicyEnforced:  teardownPolicyEnforced,
+		TeardownCredentialsFile: teardownCredentialsPath(dirs, teardownPolicyEnforced),
 
 		// Multi-endpoint OVN NB/SB list across the RAFT quorum; the init node's
 		// own address leads, the rest provide failover.
@@ -2839,7 +2882,7 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 	hasPredastoreConfig := len(predastoreNodes) >= 2
 
 	if hasPredastoreConfig {
-		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, creds.AccessKey, creds.SecretKey, creds.Region, creds.NatsToken, configDir, dataDir, bindIP, compactionInterval,
+		predastoreContent, err := admin.GenerateMultiNodePredastoreConfig(predastoreMultiNodeTemplate, predastoreNodes, creds.AccessKey, creds.SecretKey, creds.TeardownAccessKey, creds.TeardownSecretKey, creds.TeardownPolicyEnforced, creds.Region, creds.NatsToken, configDir, dataDir, bindIP, compactionInterval,
 			northstarCreds)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error generating multi-node predastore config: %v\n", err)
@@ -2898,6 +2941,11 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		NorthstarDefaultDomain:  admin.NorthstarDefaultDomain,
 		NorthstarInternalDomain: admin.NorthstarInternalDomain,
 		NorthstarConfigPath:     northstarConfigPath,
+
+		TeardownAccessKey:       creds.TeardownAccessKey,
+		TeardownSecretKey:       creds.TeardownSecretKey,
+		TeardownPolicyEnforced:  creds.TeardownPolicyEnforced,
+		TeardownCredentialsFile: teardownCredentialsPath(dirs, creds.TeardownPolicyEnforced),
 
 		// Multi-endpoint OVN NB/SB list across the RAFT quorum so the client
 		// fails over instead of pinning to a single init node.
@@ -3366,7 +3414,52 @@ func generateAndWriteConfigs(dirs configDirs, spinifexTomlPath string, settings 
 			Name: filepath.Join(dirs.Predastore, "predastore.toml"), Path: filepath.Join(dirs.Predastore, "predastore.toml"), Template: predastoreTomlTemplate,
 		})
 	}
+	if err := writeTeardownCredentials(dirs, settings); err != nil {
+		return err
+	}
 	return admin.GenerateConfigFiles(configs, settings)
+}
+
+// teardownCredentialsPath names the gateway-only file the teardown pair
+// renders into when the enforcement gate is on, and is empty otherwise: the
+// shared configuration carries the path, never the credential.
+func teardownCredentialsPath(dirs configDirs, enforced bool) string {
+	if !enforced {
+		return ""
+	}
+	return filepath.Join(dirs.AWSGW, "teardown-credentials.toml")
+}
+
+// writeTeardownCredentials renders the account-teardown pair into the
+// gateway's own credential file when the deployment turned the enforcement
+// gate on: 0600 and owned by the gateway user, so the cross-account deletion
+// credential is readable by the one service that runs teardowns and not by
+// the services that read the shared configuration. Without the gate no file
+// is written and spinifex.toml names none.
+func writeTeardownCredentials(dirs configDirs, settings admin.ConfigSettings) error {
+	if settings.TeardownCredentialsFile == "" {
+		return nil
+	}
+	if err := admin.GenerateConfigFile(settings.TeardownCredentialsFile, teardownCredentialsTemplate, settings); err != nil {
+		return fmt.Errorf("render the teardown credential file: %w", err)
+	}
+	gw, err := user.Lookup("spinifex-gw")
+	if err != nil {
+		// No gateway user on this host: the file stays root-owned at 0600,
+		// which the gateway cannot read, so the reaper will fall back with
+		// a warning rather than fail silently later.
+		fmt.Fprintf(os.Stderr, "⚠️  no spinifex-gw user to own %s; the gateway will not read it\n", settings.TeardownCredentialsFile)
+		return nil
+	}
+	uid, uerr := strconv.Atoi(gw.Uid)
+	gid, gerr := strconv.Atoi(gw.Gid)
+	if uerr != nil || gerr != nil {
+		return fmt.Errorf("resolve the spinifex-gw uid/gid: %w", errors.Join(uerr, gerr))
+	}
+	if err := os.Chown(settings.TeardownCredentialsFile, uid, gid); err != nil {
+		return fmt.Errorf("chown %s to the gateway user: %w", settings.TeardownCredentialsFile, err)
+	}
+	return nil
 }
 
 // hostDNSParams derives the resolver target from the settings just rendered into

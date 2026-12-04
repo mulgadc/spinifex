@@ -736,6 +736,21 @@ func launchService(config *config.ClusterConfig) error {
 	sqsControlPlane := sqsRegistrations(sqsRelay, registryHost, registryPort)
 	// Set once the gateway is composed, so status reports the registry it serves.
 	var composedServices *dispatch.Registry
+	// The reaper's store is resolved lazily: on the teardown path, with the
+	// enforcement assertion re-checked and retried, so a slow predastore
+	// start or a transient blip does not pin the reaper to the system
+	// credential for the gateway's whole life. The pair lives in the
+	// gateway-only credential file — never the shared configuration — and a
+	// resolution whose enforcement never verifies fails the teardown with
+	// the cause: the conservative direction, rather than silently deleting
+	// through the unscoped system credential. A config with the gate off has
+	// no credential to resolve and keeps the system store, warned once here.
+	teardownStore := accountlifecycle.BucketStore(objStore)
+	if nodeConfig.Predastore.TeardownEnforced && nodeConfig.Predastore.TeardownCredentialsFile != "" {
+		teardownStore = newTeardownStoreSource(nodeConfig, rootCAs, objStore)
+	} else {
+		slog.Warn("awsgw: the account-teardown grant is not active in this node's config; the bucket reaper runs on the system key — render the grant with the enforcement gate on to scope it")
+	}
 	operatorAdminDeps := operatorDeps(iamService, config, operatoradmin.Deps{
 		Version:     version,
 		Commit:      commit,
@@ -749,7 +764,7 @@ func launchService(config *config.ClusterConfig) error {
 		NetworkTests:           operatoradmin.NewKVNetworkTests(js),
 		Quota:                  quotaSvc,
 		Branding:               branding,
-		BucketStore:            objStore,
+		BucketStore:            teardownStore,
 		SignupMaxAccounts:      signupMaxAccounts,
 		Region:                 nodeConfig.Region,
 		SQSWorkerPolling:       sqsRelay.WorkerPresent,

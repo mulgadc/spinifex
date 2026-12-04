@@ -324,7 +324,7 @@ func TestPredastoreMultinodeTemplate_NatsURLLoopbackShim(t *testing.T) {
 		{ID: 3, Host: "10.0.0.3"},
 	}
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, nodes, "AK", "SK", "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "0.0.0.0", 0, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, nodes, "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "0.0.0.0", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	assert.Contains(t, content, `nats_url = "nats://localhost:4222"`)
@@ -332,7 +332,7 @@ func TestPredastoreMultinodeTemplate_NatsURLLoopbackShim(t *testing.T) {
 
 	// Specific bind IP → stays as-is.
 	content2, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, nodes, "AK", "SK", "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "10.11.12.1", 0, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, nodes, "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "10.11.12.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	assert.Contains(t, content2, `nats_url = "nats://10.11.12.1:4222"`)
@@ -853,7 +853,7 @@ func (c predastoreBucketAuth) hasBucket(name string) bool {
 // them.
 func TestPredastoreMultinodeTemplate_NorthstarProvisioned(t *testing.T) {
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
 		admin.NorthstarCredentials{AccessKey: "NSAK", SecretKey: "NSSK", Bucket: admin.NorthstarBucketName},
 	)
 	require.NoError(t, err)
@@ -866,11 +866,35 @@ func TestPredastoreMultinodeTemplate_NorthstarProvisioned(t *testing.T) {
 	assert.True(t, cfg.hasBucket(admin.NorthstarBucketName), "northstar zone bucket not rendered")
 
 	// BootstrapBaseZone writes zone files with the system key, not the
-	// resolver's. Without this grant, seeding fails on every node.
-	systemActions, ok := cfg.policyFor("AK", admin.NorthstarBucketName)
-	require.True(t, ok, "system key has no policy for the northstar bucket")
-	assert.Contains(t, systemActions, "s3:GetObject", "bootstrap must check whether the zone already exists")
-	assert.Contains(t, systemActions, "s3:PutObject", "bootstrap must create a missing zone")
+	// resolver's. The system key is scoped to the system account's own
+	// buckets — the predastore bucket it maintains and the zone bucket it
+	// seeds — and never a tenant's: the teardown credential below is the
+	// only cross-account grant in the config.
+	found := false
+	for _, auth := range cfg.Auth {
+		if auth.AccessKeyID == "AK" {
+			found = true
+			sysActions, ok := cfg.policyFor("AK", "predastore")
+			require.True(t, ok, "the system key must carry its own-bucket policy")
+			assert.ElementsMatch(t, []string{"s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListAllMyBuckets"}, sysActions)
+		}
+	}
+	require.True(t, found, "the rendered config must contain the system key entry")
+	sysNorthstar, ok := cfg.policyFor("AK", admin.NorthstarBucketName)
+	require.True(t, ok, "the system key must reach the zone bucket it seeds")
+	assert.ElementsMatch(t, []string{"s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"}, sysNorthstar)
+
+	// The teardown credential is the only cross-account grant: the bucket
+	// reaper's exact operation set on any bucket, and nothing else.
+	tdActions, ok := cfg.policyFor("TK", "*")
+	require.True(t, ok, "the teardown key must carry the cross-account sweep policy")
+	assert.ElementsMatch(t, []string{
+		"s3:ListAllMyBuckets", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions",
+		"s3:ListBucketMultipartUploads", "s3:AbortMultipartUpload", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:DeleteBucket",
+	}, tdActions)
+	tdOnSystem, ok := cfg.policyFor("TK", "predastore")
+	assert.False(t, ok, "the teardown grant is bucket-wildcard only, not a system-bucket grant")
+	_ = tdOnSystem
 
 	// The resolver's key stays read-only and scoped to the zone bucket alone.
 	nsActions, ok := cfg.policyFor("NSAK", admin.NorthstarBucketName)
@@ -891,7 +915,7 @@ func TestPredastoreMultinodeTemplate_NorthstarProvisioned(t *testing.T) {
 // zone bucket.
 func TestPredastoreMultinodeTemplate_NorthstarOmittedWithoutCredentials(t *testing.T) {
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
 		admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
@@ -902,7 +926,9 @@ func TestPredastoreMultinodeTemplate_NorthstarOmittedWithoutCredentials(t *testi
 	assert.False(t, cfg.hasBucket(admin.NorthstarBucketName))
 	_, ok := cfg.policyFor("AK", admin.NorthstarBucketName)
 	assert.False(t, ok, "system key granted northstar access without a northstar credential")
-	assert.Len(t, cfg.Auth, 1, "only the system key should be rendered")
+	assert.Len(t, cfg.Auth, 2, "the system key and the teardown key render; the northstar key does not")
+	_, ok = cfg.policyFor("TK", "*")
+	assert.True(t, ok, "the teardown pair renders its cross-account sweep independent of northstar")
 }
 
 // A joiner must provision its predastore with the leader's pair verbatim, since
@@ -1101,7 +1127,7 @@ func TestPredastoreTemplates_UnsetCompactionEmitsNoBlock(t *testing.T) {
 		"unset single-node tail changed: %q", single[len(single)-40:])
 
 	multi, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	assert.NotContains(t, multi, "[compaction]")
@@ -1122,7 +1148,7 @@ func TestPredastoreTemplates_SetCompactionEmitsParseableBlock(t *testing.T) {
 	assert.Equal(t, interval, singleCfg.Compaction.IntervalSeconds)
 
 	multi, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", interval, admin.NorthstarCredentials{},
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", interval, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
 	var multiCfg compactionConfig
@@ -1795,4 +1821,28 @@ func TestAdminInitFlag_IPSecDefaultRendersExplicitFalse(t *testing.T) {
 	raw, err := os.ReadFile(renderSpinifexToml(t, admin.ConfigSettings{IPSecEnabled: v}))
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "ipsec_enabled = false")
+}
+
+// The teardown grant's activation is gated: with the pair rendered but the
+// enforcement gate off, the config carries no cross-account grant at all —
+// cross-account deletion with no teardown decision governing it is not a
+// configuration the template produces.
+func TestPredastoreMultinodeTemplate_TeardownGrantGatedOnEnforcement(t *testing.T) {
+	content, err := admin.GenerateMultiNodePredastoreConfig(
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", false, "ap-southeast-2", "tok", "/cfg", "/var/lib/spinifex", "10.0.0.1", 0,
+		admin.NorthstarCredentials{},
+	)
+	require.NoError(t, err)
+
+	var cfg predastoreBucketAuth
+	require.NoError(t, toml.Unmarshal([]byte(content), &cfg))
+
+	assert.Len(t, cfg.Auth, 1, "only the system key renders with the gate off")
+	for _, auth := range cfg.Auth {
+		if auth.AccessKeyID == "TK" {
+			t.Fatal("the teardown credential must not render with the enforcement gate off")
+		}
+	}
+	_, ok := cfg.policyFor("AK", "predastore")
+	assert.True(t, ok, "the system key's own-bucket grant is not gated")
 }

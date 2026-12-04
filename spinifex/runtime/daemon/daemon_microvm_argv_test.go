@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -77,7 +78,22 @@ func TestBuildDirectBootConfig_ArgvUnchanged(t *testing.T) {
 			require.NoError(t, err)
 			cmd, err := cfg.Execute()
 			require.NoError(t, err)
-			assert.Equal(t, c.want(run), cmd.Args[1:])
+			// QEMU execs through the setpriv wrapper: the argv after the
+			// wrapper's "--" is either the exec-status shell — which writes
+			// the marker beside the QMP socket, then execs QEMU — or the
+			// QEMU binary directly when the launch has no QMP socket, as
+			// the direct-boot microvm does not. The guest argv follows.
+			sep := slices.Index(cmd.Args, "--")
+			require.NotEqual(t, -1, sep)
+			assert.Equal(t, []string{"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs"}, cmd.Args[1:sep])
+			rest := cmd.Args[sep+1:]
+			if rest[0] == "/bin/sh" {
+				require.Equal(t, "-c", rest[1])
+				assert.Contains(t, rest[2], "execed")
+				require.Equal(t, "sh", rest[3])
+				rest = rest[4:]
+			}
+			assert.Equal(t, c.want(run), rest[1:])
 			for _, e := range cfg.FwCfg {
 				assert.NoError(t, os.Remove(e.File))
 			}

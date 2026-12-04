@@ -92,7 +92,7 @@ func TestPredastoreMultiNodeTemplateSplitsThePlanes(t *testing.T) {
 	t.Parallel()
 
 	content, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok",
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", false, "ap-southeast-2", "tok",
 		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
@@ -114,7 +114,7 @@ func TestPredastoreTemplatesBindOnlyTheGate(t *testing.T) {
 	t.Parallel()
 
 	multinode, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok",
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", false, "ap-southeast-2", "tok",
 		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
@@ -142,7 +142,7 @@ func TestPredastoreTemplatesServeTheEndpointListener(t *testing.T) {
 	t.Parallel()
 
 	multinode, err := admin.GenerateMultiNodePredastoreConfig(
-		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok",
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", false, "ap-southeast-2", "tok",
 		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
@@ -167,4 +167,25 @@ func TestPredastoreTemplatesServeTheEndpointListener(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The flag-on config is what the enforcing build accepts: its loader knows
+// the security table and requires the switch before accepting the teardown
+// credential. Today's build rejects the config outright — the fail-closed
+// shape the credential's shipping depends on: an unenforcing build never
+// accepts the credential, because it never starts with the config that
+// carries it. The gateway's own enforcement probe keeps the credential
+// unloaded besides.
+func TestPredastoreMultinodeTemplate_EnforcedConfigRejectedByTodaysBuild(t *testing.T) {
+	content, err := admin.GenerateMultiNodePredastoreConfig(
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "TK", "TSK", true, "ap-southeast-2", "tok",
+		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
+	)
+	require.NoError(t, err)
+
+	path := filepath.Join(t.TempDir(), "predastore.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	_, err = pds.LoadConfig(path)
+	require.Error(t, err, "today's predastore must reject the flag-on config outright: an unenforcing build never accepts the credential")
+	assert.Contains(t, err.Error(), "security", "the rejection names the table the enforcing build owns")
 }

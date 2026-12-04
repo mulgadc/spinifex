@@ -78,12 +78,50 @@ account_id = "000000000000"
 access_key_id = "{{.AccessKey}}"
 secret_access_key = "{{.SecretKey}}"
 account_id = "000000000000"
+# The system key reaches the system account's own buckets and nothing
+# cross-account: every tenant-facing mutation belongs to the teardown
+# credential below. A service credential carries explicitly delegated
+# management actions, never ambient tenant authority.
 policy = [
   { bucket = "predastore", actions = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListAllMyBuckets"] },
 {{- if .NorthstarAccessKey}}
   { bucket = "{{.NorthstarBucket}}", actions = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"] },
 {{- end}}
 ]
+
+{{- if and .TeardownAccessKey .TeardownPolicyEnforced}}
+
+# Account teardown's credential, and the only cross-account grant in this
+# config: the bucket reaper lists what an account owns, then empties and
+# deletes its buckets — current objects, retained versions, delete markers
+# and staged multipart uploads included. It is held by the teardown path
+# alone and used for no other work.
+#
+# The grant renders only when this deployment's predastore enforces
+# service-account policies tied to authorized teardowns — refusing the
+# credential against any account not being removed is that gate's work. A
+# gate that does not tie each mutation to an authorized teardown must not
+# carry this grant: cross-account deletion with no teardown decision
+# governing it is not a configuration this template produces.
+[[auth]]
+access_key_id = "{{.TeardownAccessKey}}"
+secret_access_key = "{{.TeardownSecretKey}}"
+account_id = "000000000000"
+policy = [
+  { bucket = "*", actions = ["s3:ListAllMyBuckets", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads", "s3:AbortMultipartUpload", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:DeleteBucket"] },
+]
+
+[security]
+# The switch that authorizes this credential, and the build's obligation:
+# teardown authorization is active — service-account policies are enforced
+# and mutations are tied to authorized teardowns. A build that enforces
+# refuses to accept the teardown credential unless this switch is on. A
+# build whose loader does not know this table rejects the config outright
+# and starts nothing, so the credential is never accepted by a build that
+# cannot enforce it — the flag-on config fails loudly there, and the
+# gateway's own enforcement probe keeps the credential unloaded besides.
+enforce_service_account_policies = true
+{{- end}}
 {{- if .NorthstarAccessKey}}
 
 # Bucket-scoped, read-only credentials for the northstar service (isolation

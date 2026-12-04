@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -349,6 +350,11 @@ func (m *Manager) dropDetachingVolumes(instance *VM) {
 const (
 	nbdReadyTimeout    = 5 * time.Second
 	qemuStartupTimeout = 5 * time.Second
+	// launcherReapGrace bounds how long the timeout path waits for the
+	// killed launch's exit status before falling back to the timeout error:
+	// a SIGKILLed child is reaped in milliseconds, and the grace exists so
+	// the timeout never hangs the request.
+	launcherReapGrace = 5 * time.Second
 )
 
 // waitForNBDReady is a test seam over nbd.WaitForNBDReady.
@@ -645,39 +651,76 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		}
 	}
 
-	processChan := make(chan int, 1)
+	// The launch's retained identity, not its bare pid: the handle pins
+	// every later signal to the launch it belongs to, where a fresh
+	// FindProcess on a reused pid could signal a replacement process, and
+	// the start time the kernel recorded at birth is what tells a later
+	// /proc read at that pid whether it still describes the launch.
+	processChan := make(chan *launchIdentity, 1)
 	exitChan := make(chan int, 1)
 	startupConfirmed := make(chan bool, 1)
+	// The cause of a launch that never started a process travels here, so
+	// the caller receives the reason — a missing wrapper, a failed pipe —
+	// and not a generic failure; the deferred wrap still classifies it as
+	// not-started, which keeps the UEFI rollback.
+	startErr := make(chan error, 1)
+	// The wrapper's own diagnostic is the positive evidence that a launch
+	// failure happened before QEMU exec'd: setpriv prefixes every failure it
+	// reports with its name, and QEMU's stderr never carries that prefix.
+	// The stderr reader sends the first diagnostic line here and closes done
+	// when the stream ends, so the startup race reads it after the child is
+	// reaped and the stream has drained.
+	wrapperDiag := make(chan string, 1)
+	wrapperDone := make(chan struct{})
 
 	go func() {
 		cmd, err := launchCfg.Execute()
 		if err != nil {
 			slog.Error("Failed to execute VM", "err", err)
-			processChan <- 0
+			startErr <- err
+			processChan <- nil
 			return
 		}
 
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			slog.Error("Failed to pipe STDOUT VM", "err", err)
-			processChan <- 0
-			return
-		}
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
-			slog.Error("Failed to pipe STDERR VM", "err", err)
-			processChan <- 0
+			startErr <- err
+			processChan <- nil
 			return
 		}
 
+		// The stderr pipe is owned here, not by exec.Cmd: StderrPipe closes
+		// its read end at Wait, which can drop data the child wrote but the
+		// scanner has not read yet — including the wrapper diagnostic a
+		// pre-exec failure depends on. An os.Pipe whose write end the parent
+		// closes after Start drains fully: EOF arrives when the child exits
+		// and its copy closes, so the reader sees every line before done.
+		stderrR, stderrW, err := os.Pipe()
+		if err != nil {
+			slog.Error("Failed to pipe STDERR VM", "err", err)
+			startErr <- err
+			processChan <- nil
+			return
+		}
+		cmd.Stderr = stderrW
+
 		if err := cmd.Start(); err != nil {
 			slog.Error("Failed to start VM", "err", err)
-			processChan <- 0
+			_ = stderrW.Close()
+			_ = stderrR.Close()
+			startErr <- err
+			processChan <- nil
 			return
 		}
 
 		slog.Info("VM started successfully", "pid", cmd.Process.Pid)
 		instance.qemuPID.Store(int64(cmd.Process.Pid))
+
+		// The parent's write-end copy closes now: the child holds its own
+		// dup, so the reader sees EOF only when the child exits, after every
+		// line it wrote has drained.
+		_ = stderrW.Close()
 
 		oomScore := guestOOMScore(instance.ManagedBy)
 		if err := hostprocess.SetOOMScore(cmd.Process.Pid, oomScore); err != nil {
@@ -691,23 +734,49 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			}
 		}()
 		go func() {
-			scanner := bufio.NewScanner(stderr)
+			scanner := bufio.NewScanner(stderrR)
 			slog.Info("QEMU stderr reader started")
 			for scanner.Scan() {
 				line := scanner.Text()
+				if wrapperDiagLine(line) {
+					select {
+					case wrapperDiag <- line:
+					default:
+					}
+				}
 				slog.Log(context.Background(), qemuStderrLevel(line), "[qemu-stderr]", "line", line)
 			}
+			close(wrapperDone)
+			_ = stderrR.Close()
 		}()
 
-		processChan <- cmd.Process.Pid
+		// The start time is read at birth: it is the identity the kill-time
+		// state read is validated against, and a read this early cannot fail
+		// while the process exists. A failure is carried as zero ticks,
+		// which refuses the kill-time override for lack of identity.
+		startTicks, tickErr := procStartTicks(cmd.Process.Pid)
+		if tickErr != nil {
+			slog.Warn("Cannot read the launch's start time; the kill-time state read will not override the marker", "err", tickErr)
+		}
+		processChan <- &launchIdentity{proc: cmd.Process, startTicks: startTicks}
 
 		waitErr := cmd.Wait()
 		if waitErr != nil {
 			slog.Error("VM process exited", "instance", instance.ID, "err", waitErr)
 		}
 
+		// The real exit status survives to the startup race: a pre-exec
+		// wrapper failure (setpriv exits 126 or 127 without having exec'd
+		// QEMU) must reach the not-started classification, while a QEMU that
+		// exec'd and exited keeps the may-have-run semantics.
+		code := 0
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			code = exitErr.ExitCode()
+		}
+
 		select {
-		case exitChan <- 1:
+		case exitChan <- code:
 		default:
 		}
 
@@ -725,9 +794,12 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		m.HandleQEMUExit(instance, waitErr)
 	}()
 
-	pid := <-processChan
-	if pid == 0 {
-		return fmt.Errorf("failed to start qemu")
+	launchID := <-processChan
+	if launchID == nil {
+		// The cause — a missing wrapper, a failed pipe — reaches the caller
+		// wrapped as not-started by the defer above, so the UEFI rollback
+		// runs and the log names the reason.
+		return <-startErr
 	}
 	started = true
 
@@ -737,26 +809,139 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	defer timeoutTimer.Stop()
 	pollTicker := time.NewTicker(20 * time.Millisecond)
 	defer pollTicker.Stop()
+	// classifyLaunchExit turns a launcher exit status into the startup
+	// error, shared by the raced-exit branch and the timeout branch: the
+	// exec-status marker and the wrapper's diagnostic decide, so a wrapper
+	// that failed before exec classifies as not-started wherever the exit
+	// is observed from. deadlineExpired says the startup deadline already
+	// fired and was consumed by the outer select — the classifier must not
+	// wait on the drained timer, or a descendant holding stderr open would
+	// hang the timeout path. killedBeforeExec says the launch was frozen at
+	// the wrapper when the kill was decided — a stopped process cannot exec,
+	// so the exec never completed, whatever the marker written before it
+	// says.
+	classifyLaunchExit := func(code int, deadlineExpired, killedBeforeExec bool) error {
+		// The reader usually terminates right after the child is
+		// reaped: the parent's write end closed at Start and the
+		// child's closes at exit. A descendant that inherited stderr
+		// can hold it open past the child, so the drain is bounded by
+		// the startup deadline — the classification below does not
+		// depend on it.
+		diag := ""
+		select {
+		case d := <-wrapperDiag:
+			diag = d
+		default:
+			if !deadlineExpired {
+				select {
+				case <-wrapperDone:
+					select {
+					case d := <-wrapperDiag:
+						diag = d
+					default:
+					}
+				case <-timeoutTimer.C:
+				}
+			}
+		}
+		// The exec-status marker is the classification evidence: the
+		// shell between setpriv and QEMU writes it after setpriv's
+		// privilege setup succeeded and before it execs QEMU. A launch
+		// whose marker is absent at exit never reached QEMU's exec, so
+		// no guest can have run and the not-started classification
+		// holds — no QEMU exit path touches the file, a stale marker
+		// was removed before the command was built, and the script's
+		// own exec failure removes it. Without a QMP socket there is no
+		// marker and the exit stays ambiguous on the may-have-run path.
+		// The wrapper's own diagnostic, when the bounded stderr drain
+		// caught it, names the cause.
+		wrapperNeverExeced := killedBeforeExec
+		if instance.Config.QMPSocket != "" {
+			_, statErr := os.Stat(instance.Config.QMPSocket + ".execed")
+			switch {
+			case statErr == nil:
+				// The marker is present: the launch belonged to QEMU
+				// from the moment the shell wrote it — unless the
+				// launch was frozen at the wrapper when the kill was
+				// decided, which is killedBeforeExec's evidence and
+				// overrides the marker: the exec never completed.
+			case errors.Is(statErr, os.ErrNotExist):
+				// Definitively absent: the shell never completed its
+				// write, so QEMU was never exec'd. The script's control
+				// flow makes this positive evidence, and every pre-exec
+				// failure it can produce leaves the cause on stderr.
+				wrapperNeverExeced = true
+			default:
+				// The lookup itself failed — an unreadable directory, a
+				// dying filesystem. The launch status is ambiguous, so
+				// pending writes are preserved rather than rolled back.
+				slog.Warn("Cannot read the exec-status marker; treating the launch as possibly run",
+					"instance", instance.ID, "err", statErr)
+			}
+			// The marker's purpose is served once it is read: remove it so
+			// a classified launch leaves nothing behind for the runtime
+			// directory to accumulate.
+			_ = os.Remove(instance.Config.QMPSocket + ".execed")
+		}
+		errorMsg := wrapperExitError(code, diag, wrapperNeverExeced)
+		slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
+		return errorMsg
+	}
+
 	for {
 		if _, err := os.Stat(instance.Config.QMPSocket); err == nil {
 			startupConfirmed <- true
+			// Startup succeeded: the marker's evidence was consumed and the
+			// instance is running, so nothing of the launch needs to be
+			// left in the runtime directory.
+			_ = os.Remove(instance.Config.QMPSocket + ".execed")
 			slog.Info("QEMU started successfully and is running",
 				"console_log", instance.Config.ConsoleLogPath,
 				"serial_socket", instance.Config.SerialSocket)
 			break
 		}
 		select {
-		case exitErr := <-exitChan:
+		case code := <-exitChan:
 			startupConfirmed <- false
-			errorMsg := fmt.Errorf("qemu exited during startup (code=%d)", exitErr)
-			slog.Error("Failed to launch qemu", "err", errorMsg, "instanceId", instance.ID)
-			return errorMsg
+			return classifyLaunchExit(code, false, false)
 		case <-timeoutTimer.C:
 			startupConfirmed <- false
-			if proc, findErr := os.FindProcess(pid); findErr == nil {
-				_ = proc.Signal(syscall.SIGKILL)
+			// Freeze the launch before reading its state and killing it: a
+			// stopped process cannot exec, so the program the kernel records
+			// at this pid cannot change between the read and the kill — the
+			// window the marker alone leaves open, where the kill lands
+			// between the marker's rename and the exec and a launch that
+			// never ran QEMU carries its marker down the writeback path. A
+			// launch frozen at the wrapper has not exec'd, whatever the
+			// marker says; a launch already at QEMU, or one whose state
+			// cannot be read, leaves the decision to the marker. Both
+			// signals go through the retained handle: a launch the launcher
+			// already reaped reports ErrProcessDone instead of letting a
+			// signal reach a replacement process on a reused pid.
+			name, killedBeforeExec := frozenLaunchComm(launchID)
+			if killedBeforeExec {
+				slog.Warn("The launch was killed before QEMU exec'd; the exec-status marker does not stand for a started QEMU",
+					"instance", instance.ID, "process", name)
 			}
-			return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)
+			_ = launchID.proc.Signal(syscall.SIGKILL)
+			// The kill makes the launcher's Wait return and its exit
+			// status land on exitChan shortly, so the same launch-status
+			// check a raced exit gets decides here too: a wrapper that
+			// failed before exec must still roll back, and the timeout
+			// must not mask it. A launch that had run — the marker
+			// present and no frozen-wrapper evidence — keeps the timeout
+			// error and preserves the guest's pending writes. The
+			// deadline is passed as already expired, so the classifier
+			// never waits on the drained timer.
+			select {
+			case code := <-exitChan:
+				if err := classifyLaunchExit(code, true, killedBeforeExec); errors.Is(err, errQEMUNotStarted) {
+					return err
+				}
+				return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)
+			case <-time.After(launcherReapGrace):
+				return fmt.Errorf("timeout waiting for QMP socket %s", instance.Config.QMPSocket)
+			}
 		case <-pollTicker.C:
 		}
 	}
@@ -769,6 +954,170 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 	}
 
 	return nil
+}
+
+// wrapperDiagLine reports whether a stderr line is one of the launch
+// wrapper's own diagnostics: setpriv prefixes every failure it reports with
+// its name, and the exec-status script prefixes its pre-exec failures — an
+// invalid QEMU binary, a failed marker write — with spx-launch. QEMU's
+// stderr never carries either prefix, so a captured line is positive
+// evidence the failure happened before QEMU ran.
+func wrapperDiagLine(line string) bool {
+	return strings.HasPrefix(line, "setpriv:") || strings.HasPrefix(line, "spx-launch:")
+}
+
+// launchIdentity is the launch's retained handle and the start time the
+// kernel recorded for it at birth. Together they are the evidence that a
+// later /proc read at that pid still describes the launch and not a
+// replacement process the kernel reused the pid for.
+type launchIdentity struct {
+	proc       *os.Process
+	startTicks uint64
+}
+
+// procStartTicks reads the kernel's start time for a pid — field 22 of
+// /proc/<pid>/stat, after the comm that can contain spaces and parens; a var
+// so tests can stand in for /proc.
+var procStartTicks = func(pid int) (uint64, error) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, err
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i == -1 {
+		return 0, fmt.Errorf("no comm field in /proc/%d/stat", pid)
+	}
+	fields := strings.Fields(s[i+1:])
+	// The fields after the comm start at field 3, so field 22 is index 19.
+	if len(fields) < 20 {
+		return 0, fmt.Errorf("short /proc/%d/stat", pid)
+	}
+	return strconv.ParseUint(fields[19], 10, 64)
+}
+
+// wrapperCommNames are the comm values of the wrapper chain between setpriv
+// and QEMU: setpriv itself, and the launch shell under the names its distro
+// gives it. A launch frozen at one of these has not exec'd QEMU; the
+// kernel truncates comm at fifteen bytes, so QEMU's own
+// "qemu-system-x86_64" reads "qemu-system-x86" and never matches.
+var wrapperCommNames = map[string]bool{
+	"setpriv": true,
+	"sh":      true,
+	"bash":    true,
+	"dash":    true,
+}
+
+// launchComm reads the kernel's record of the program running at a pid; a
+// var so tests can stand in for /proc.
+var launchComm = func(pid int) (string, error) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// launchStopConfirm bounds how long the stop confirmation waits: a stop
+// signal is accepted, not delivered, and the confirmation is near-instant on
+// a live process. A launch that has not stopped within it — already dead, or
+// wedged — leaves the decision to the marker.
+var launchStopConfirm = 50 * time.Millisecond
+
+// procState reads the process state letter from /proc/<pid>/status: T for
+// stopped, Z for zombie, R, S or D otherwise; a var so tests can stand in
+// for /proc.
+var procState = func(pid int) (string, error) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "State:"); ok {
+			fields := strings.Fields(v)
+			if len(fields) > 0 {
+				return fields[0], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no State field in /proc/%d/status", pid)
+}
+
+// frozenLaunchComm stops the launch through its retained process handle,
+// waits until the kernel reports it stopped, then reads what the kernel
+// records at its pid and reports whether that program is still the wrapper
+// chain — which means QEMU was never exec'd, whatever the exec-status marker
+// written before it says.
+//
+// The handle is the point: a signal through a fresh FindProcess could reach
+// a replacement process once the kernel reuses the pid, while a handle whose
+// child the launcher already reaped reports ErrProcessDone instead of
+// signalling anything. A confirmed stop keeps the child ours until the kill
+// — a stopped process is not reaped by Wait, so the pid cannot be reused
+// between the stop and the kill. A launch the kernel no longer records, one
+// already at QEMU, or one that never confirms stopped reports false and
+// leaves the decision to the marker.
+func frozenLaunchComm(launch *launchIdentity) (string, bool) {
+	if err := launch.proc.Signal(syscall.SIGSTOP); err != nil {
+		// Reaped already, or gone: the exit status and the marker decide,
+		// and no signal has reached anything but this launch.
+		return "", false
+	}
+	// The stop is accepted; now confirm the process at this pid is still the
+	// launch the stop belongs to. A child the kernel killed and reaped after
+	// the stop — the OOM killer takes stopped processes — frees the pid for
+	// reuse, and a name read past that would classify a replacement shell as
+	// the launcher and discard a guest's pending writes on the rollback. The
+	// birth start time is the identity that survives reuse: a mismatch, an
+	// unreadable record, or a birth read that failed leaves the decision to
+	// the marker.
+	if launch.startTicks == 0 {
+		return "", false
+	}
+	ticks, err := procStartTicks(launch.proc.Pid)
+	if err != nil || ticks != launch.startTicks {
+		return "", false
+	}
+	deadline := time.Now().Add(launchStopConfirm)
+	for {
+		state, err := procState(launch.proc.Pid)
+		if err != nil {
+			// Died before stopping: the exit status and the marker decide.
+			return "", false
+		}
+		if state == "T" {
+			break
+		}
+		if time.Now().After(deadline) {
+			return "", false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	name, err := launchComm(launch.proc.Pid)
+	if err != nil {
+		return "", false
+	}
+	return name, wrapperCommNames[name]
+}
+
+// wrapperExitError classifies a startup exit. The exec-status marker is the
+// deterministic evidence: the shell between setpriv and QEMU validates the
+// QEMU binary, writes the marker, then execs QEMU — every pre-exec failure
+// (a setpriv rejection, an invalid binary, a failed marker write) exits a
+// dedicated code before QEMU could start, so a marker absent at exit is
+// positive evidence the guest never ran and the error carries
+// errQEMUNotStarted for the UEFI rollback. An exit that cannot be tied to
+// the wrapper — no marker configured, or one present — stays on the
+// may-have-run path, preserving every pending write; the wrapper's own
+// diagnostic, when the stderr drain caught it, names the cause.
+func wrapperExitError(code int, diag string, wrapperNeverExeced bool) error {
+	if !wrapperNeverExeced {
+		return fmt.Errorf("qemu exited during startup (code=%d)", code)
+	}
+	if diag != "" {
+		return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d): %s", errQEMUNotStarted, code, diag)
+	}
+	return fmt.Errorf("%w: the launch wrapper failed before QEMU exec'd (exit %d)", errQEMUNotStarted, code)
 }
 
 // findFreePort is a var so tests can swap in a stub to reach callers' failure

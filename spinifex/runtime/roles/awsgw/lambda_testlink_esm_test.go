@@ -1,7 +1,8 @@
 //go:build lambdatestlink
 
-//test:in-package — the poller, its session handling and its in-process
 // transport are unexported test-link internals.
+//
+//test:in-package — the poller, its session handling and its in-process
 package awsgw
 
 import (

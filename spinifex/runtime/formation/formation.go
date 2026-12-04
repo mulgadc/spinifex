@@ -159,6 +159,22 @@ type SharedCredentials struct {
 	// rather than a config holding a key no predastore recognises.
 	NorthstarAccessKey string `json:"northstar_access_key,omitempty"`
 	NorthstarSecretKey string `json:"northstar_secret_key,omitempty"`
+
+	// Account-teardown credentials are the only cross-account grant the
+	// rendered predastore config carries. Every node needs the identical
+	// pair: any node's gateway may run an account teardown, and the bucket
+	// reaper holds this pair and does no other work with it. omitempty so a
+	// cluster formed by an init node predating the pair renders no teardown
+	// entry at all, rather than one holding a key no predastore recognises.
+	TeardownAccessKey string `json:"teardown_access_key,omitempty"`
+	TeardownSecretKey string `json:"teardown_secret_key,omitempty"`
+
+	// TeardownPolicyEnforced is the cluster-wide choice that activates the
+	// teardown grant: the credential renders into a node's predastore config
+	// only when the deployment's predastore enforces service-account policies
+	// tied to authorized teardowns, so the choice travels with the
+	// credentials rather than being made per node.
+	TeardownPolicyEnforced bool `json:"teardown_policy_enforced,omitempty"`
 }
 
 // FormationServer is a lightweight HTTPS server that coordinates cluster formation.

@@ -5,6 +5,7 @@ package vm
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -512,6 +513,15 @@ func SetKVMAvailableForTest(tb testing.TB, present bool) {
 }
 
 func (cfg *Config) Execute() (*exec.Cmd, error) {
+	// Fail fast on the wrapper before any argv work: a missing setpriv is a
+	// pre-process error that the caller already wraps with
+	// errQEMUNotStarted, keeping the UEFI rollback semantics, and the
+	// failure's meaning (nothing exec'd) survives the arg building below.
+	setpriv, err := exec.LookPath("setpriv")
+	if err != nil {
+		return nil, fmt.Errorf("resolve setpriv: %w", err)
+	}
+
 	args := []string{}
 
 	// debug-threads=on makes QEMU name its threads after what they do, so a
@@ -709,10 +719,80 @@ func (cfg *Config) Execute() (*exec.Cmd, error) {
 
 	slog.Info("Executing QEMU command:", "cmd", qemuBinary, "args", args)
 
-	cmd := exec.Command(qemuBinary, args...)
+	// The exec-status marker is the deterministic pre-exec evidence: the
+	// shell between setpriv and QEMU writes it after setpriv's privilege
+	// setup succeeded and before it execs QEMU, so a launch whose marker is
+	// absent at exit never reached QEMU's exec, and one whose marker is
+	// present belongs to QEMU from that moment on — no QEMU exit path, clean
+	// or killed, touches the file. It sits beside the QMP socket and is
+	// removed before the command is built, so a previous launch's marker can
+	// never vouch for this one. Launches without a QMP socket keep the plain
+	// wrapper form and classify ambiguously.
+	execPrefix := []string{"--", qemuBinary}
+	if cfg.QMPSocket != "" {
+		marker := cfg.QMPSocket + ".execed"
+		// A previous launch's marker must be gone before this one starts,
+		// or a pre-exec failure would look like a launch that ran. The
+		// partial is cleaned too: the script builds the marker through it.
+		for _, stale := range []string{marker, marker + ".partial"} {
+			if err := os.Remove(stale); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("remove the previous launch's exec-status marker %s: %w", stale, err)
+			}
+		}
+		execPrefix = []string{"--", "/bin/sh", "-c", execStatusScript(marker), "sh", qemuBinary}
+	}
+	wrapperArgs := append([]string{
+		"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs",
+	}, execPrefix...)
+	cmd := exec.Command(setpriv, append(wrapperArgs, args...)...)
 
 	//cmd.Stdout = os.Stdout
 	//cmd.Stderr = os.Stderr
 
 	return cmd, nil
+}
+
+// Exit codes the exec-status script's own pre-exec failures use. A shell
+// only produces them from these branches of the launch script, so they are
+// positive evidence QEMU was never exec'd — not a heuristic on an exit
+// status QEMU could also produce.
+const (
+	// execStatusQEMUBinaryInvalid is the code for a QEMU binary that is
+	// missing or not executable, reported before the marker is written.
+	execStatusQEMUBinaryInvalid = 91
+	// execStatusMarkerWriteFailed is the code for a marker write that
+	// failed — a full filesystem, an absent directory — before QEMU could
+	// be exec'd.
+	execStatusMarkerWriteFailed = 92
+)
+
+// execStatusScript builds the shell that sits between setpriv and QEMU on a
+// launch with a QMP socket: validate the QEMU binary, write the exec-status
+// marker beside the socket, then exec QEMU with the remaining arguments.
+//
+// The ordering is the contract the exit classification rests on: a marker
+// absent at exit means the script never completed the write, so QEMU was
+// never exec'd; every pre-exec failure — a rejected privilege change that
+// setpriv reports before running this script, an invalid QEMU binary, a
+// failed marker write, a failed exec — exits a dedicated code with its cause
+// on stderr and leaves no marker. The marker comes into existence through
+// one atomic rename after its content is written, so a failed write — a full
+// filesystem, an absent directory — leaves neither a complete nor an empty
+// marker behind. A failed exec is caught on both shells the wrapper can run:
+// where execfail is supported (bash) the failed exec returns and the catch
+// runs; elsewhere (dash) the shell exits and the EXIT trap removes the
+// marker. The binary is $1 and the dummy name $0 is not part of $@, so exec
+// "$@" lands on the binary itself; exec "$0" "$@" would run a second shell
+// with the binary as a script.
+func execStatusScript(marker string) string {
+	q := strings.ReplaceAll(marker, "'", `'\''`)
+	return `m='` + q + `'
+[ -x "$1" ] || { echo "spx-launch: the QEMU binary is missing or not executable: $1" >&2; exit 91; }
+echo execed > "$m.partial" || { rm -f "$m.partial"; echo "spx-launch: could not write the exec-status marker" >&2; exit 92; }
+mv -f "$m.partial" "$m" 2>/dev/null || { rm -f "$m.partial"; echo "spx-launch: could not write the exec-status marker" >&2; exit 92; }
+if command -v shopt >/dev/null 2>&1 && shopt -s execfail 2>/dev/null; then
+	exec "$@" || { rm -f "$m"; echo "spx-launch: could not exec the QEMU binary: $1" >&2; exit 127; }
+fi
+trap 'rm -f "$m"; echo "spx-launch: could not exec the QEMU binary: $1" >&2' EXIT
+exec "$@"`
 }

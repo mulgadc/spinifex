@@ -55,8 +55,8 @@ func TestExecute_RunsTheResolvedQEMUBinary(t *testing.T) {
 	cmd, err := cfg.Execute()
 	require.NoError(t, err)
 	assert.Equal(t, "x86_64", asked)
-	assert.Equal(t, hostos.QEMUKVMPath, cmd.Path)
-	assert.Equal(t, hostos.QEMUKVMPath, cmd.Args[0])
+	path, _ := qemuFromCmd(t, cmd)
+	assert.Equal(t, hostos.QEMUKVMPath, path)
 }
 
 func TestExecute_FailsWhenNoQEMUResolves(t *testing.T) {

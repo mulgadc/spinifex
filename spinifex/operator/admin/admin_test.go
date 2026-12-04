@@ -867,7 +867,7 @@ data_dir = "{{$.PredastoreDataDir}}"
 		{ID: 3, Host: "10.0.0.3"},
 	}
 
-	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
+	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "TK", "TSK", true, "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
 	require.NoError(t, err)
 	assert.Contains(t, result, `addr = "10.0.0.1"`)
 	assert.Contains(t, result, `addr = "10.0.0.3"`)
@@ -890,7 +890,7 @@ port = {{.Port}}
 		{ID: 3, Host: "10.0.0.3"},
 	}
 
-	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
+	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "TK", "TSK", true, "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
 	require.NoError(t, err)
 
 	assert.Contains(t, result, "id = 1\nhost_id = 1\nrole = \"gate\"\nport = 8443")
@@ -930,7 +930,7 @@ func TestGenerateMultiNodePredastoreConfig_NorthstarCredentialsReachTemplate(t *
 		{ID: 2, Host: "10.0.0.2"},
 	}
 
-	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0,
+	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "TK", "TSK", true, "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0,
 		NorthstarCredentials{AccessKey: "NSAK", SecretKey: "NSSK", Bucket: "northstar"})
 	require.NoError(t, err)
 	assert.Equal(t, `access = "NSAK" secret = "NSSK" bucket = "northstar"`, result)
@@ -946,7 +946,7 @@ func TestGenerateMultiNodePredastoreConfig_NoNorthstarCredentials(t *testing.T) 
 		{ID: 2, Host: "10.0.0.2"},
 	}
 
-	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0,
+	result, err := GenerateMultiNodePredastoreConfig(tmpl, nodes, "AK", "SK", "TK", "TSK", true, "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0,
 		NorthstarCredentials{})
 	require.NoError(t, err)
 	assert.Equal(t, `access = "" secret = "" bucket = ""`, result)
@@ -958,7 +958,7 @@ func TestGenerateMultiNodePredastoreConfig_MinimumNodes(t *testing.T) {
 
 	_, err := GenerateMultiNodePredastoreConfig(tmpl, []formation.PredastoreNodeConfig{
 		{ID: 1, Host: "10.0.0.1"},
-	}, "AK", "SK", "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
+	}, "AK", "SK", "TK", "TSK", true, "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "at least 2 nodes")
 }
@@ -967,7 +967,7 @@ func TestGenerateMultiNodePredastoreConfig_InvalidTemplate(t *testing.T) {
 	t.Parallel()
 	_, err := GenerateMultiNodePredastoreConfig("{{.Unclosed", []formation.PredastoreNodeConfig{
 		{ID: 1, Host: "a"}, {ID: 2, Host: "b"}, {ID: 3, Host: "c"},
-	}, "AK", "SK", "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
+	}, "AK", "SK", "TK", "TSK", true, "us-east-1", "nats-token", "/config", "/var/lib/spinifex", "10.0.0.1", 0, NorthstarCredentials{})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to parse")
 }

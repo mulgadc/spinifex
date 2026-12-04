@@ -3,6 +3,7 @@ package vm
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +12,31 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// qemuFromCmd splits a built command into the wrapper form the plan pins:
+// Args[0] is setpriv, the flags before "--" are the wrapper's, and what
+// follows is the launch — either the QEMU binary and its own arguments
+// directly, or the exec-status shell (/bin/sh -c <script> sh) that writes
+// the marker and execs QEMU. The returned path is the resolved QEMU binary
+// and args are QEMU's arguments, so assertions keep the pre-wrapper shape.
+func qemuFromCmd(t *testing.T, cmd *exec.Cmd) (path string, args []string) {
+	t.Helper()
+	require.NotEmpty(t, cmd.Args)
+	sep := slices.Index(cmd.Args, "--")
+	require.NotEqual(t, -1, sep, "the setpriv wrapper separates itself from the launch with --")
+	assert.Equal(t, "setpriv", filepath.Base(cmd.Args[0]), "QEMU execs through the setpriv wrapper")
+	assert.Equal(t, []string{"--ambient-caps=-all", "--inh-caps=-all", "--no-new-privs"}, cmd.Args[1:sep],
+		"the wrapper clears ambient and inheritable capabilities and sets no-new-privs")
+	rest := cmd.Args[sep+1:]
+	if len(rest) > 2 && rest[0] == "/bin/sh" && rest[1] == "-c" {
+		assert.Contains(t, rest[2], "execed", "the shell writes the exec-status marker before exec'ing QEMU")
+		assert.Contains(t, rest[2], `exec "$@"`, "the shell execs the binary itself, not a second shell with the binary as a script")
+		assert.NotContains(t, rest[2], `exec "$0"`, "exec $0 would run the binary as a shell script")
+		require.Equal(t, "sh", rest[3], "the shell's $0 keeps the script's word references intact")
+		return rest[4], rest[5:]
+	}
+	return rest[0], rest[1:]
+}
 
 func TestExecute(t *testing.T) {
 	cfg := Config{
@@ -64,8 +90,9 @@ func TestExecute(t *testing.T) {
 		"-drive", "file=disk.img,format=qcow2",
 	}
 
-	assert.Contains(t, cmd.Path, "qemu-system-x86_64")
-	assert.Equal(t, expectedArgs, cmd.Args[1:])
+	path, args := qemuFromCmd(t, cmd)
+	assert.Contains(t, path, "qemu-system-x86_64")
+	assert.Equal(t, expectedArgs, args)
 
 	// Toggle Instance type to ARM
 	cfg.InstanceType = "t4g.micro"
@@ -77,8 +104,9 @@ func TestExecute(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, cmd)
 
-	assert.Contains(t, cmd.Path, "qemu-system-aarch64")
-	assert.Equal(t, expectedArgs, cmd.Args[1:])
+	path, args = qemuFromCmd(t, cmd)
+	assert.Contains(t, path, "qemu-system-aarch64")
+	assert.Equal(t, expectedArgs, args)
 }
 
 func TestExecute_IOThreadAndCache(t *testing.T) {
@@ -484,8 +512,8 @@ func TestExecute_ARM64_Q35(t *testing.T) {
 
 	assert.NoError(t, err)
 	require.NotNil(t, cmd)
-	args := cmd.Args[1:]
-	assert.Contains(t, cmd.Path, "qemu-system-aarch64")
+	path, args := qemuFromCmd(t, cmd)
+	assert.Contains(t, path, "qemu-system-aarch64")
 	assert.Equal(t, "virt", argValue(args, "-M"))
 	// Firmware is no longer auto-loaded via -bios on arm64 q35; it flows
 	// from cfg.UseUEFI as pflash CODE+VARS instead.
@@ -573,7 +601,8 @@ func TestExecute_ARM64_UEFI_pflash(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cmd)
 	args := cmd.Args[1:]
-	assert.Contains(t, cmd.Path, "qemu-system-aarch64")
+	path, args := qemuFromCmd(t, cmd)
+	assert.Contains(t, path, "qemu-system-aarch64")
 	assert.Equal(t, "virt", argValue(args, "-M"))
 
 	driveArgs := allArgValues(args, "-drive")
@@ -656,9 +685,9 @@ func TestExecute_FullConfig(t *testing.T) {
 	cmd, err := cfg.Execute()
 	assert.NoError(t, err)
 	assert.NotNil(t, cmd)
-	assert.Contains(t, cmd.Path, "qemu-system-x86_64")
+	path, args := qemuFromCmd(t, cmd)
+	assert.Contains(t, path, "qemu-system-x86_64")
 
-	args := cmd.Args[1:]
 	assert.Equal(t, "/run/vm.pid", argValue(args, "-pidfile"))
 	assert.Equal(t, "unix:/run/vm.sock,server,nowait", argValue(args, "-qmp"))
 	assert.Equal(t, "none", argValue(args, "-display"))

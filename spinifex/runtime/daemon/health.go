@@ -135,7 +135,7 @@ func probePredastore(ctx context.Context, d *Daemon) string {
 // A host that runs no meta node at all — a pure gate/blob host, or a node
 // that runs no predastore — has nothing local to probe and reports ok: that
 // is not a failure of this host's own service, and the raft quorum as a
-// whole is what `spx admin storage status` reports on, across every host
+// whole is what `spx admin s3 status` reports on, across every host
 // that does run a meta node. A single-host install has no reachable meta
 // socket at all and falls back to probing the local gate — see probeLocalGate.
 func computePredastoreHealth(ctx context.Context, d *Daemon) string {

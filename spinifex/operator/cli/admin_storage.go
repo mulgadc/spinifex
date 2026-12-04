@@ -5,30 +5,32 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"net/url"
-	"os"
-	"strconv"
-	"text/tabwriter"
-	"time"
 
+	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
+	"github.com/mulgadc/spinifex/spinifex/providers/object/predastore"
 	"github.com/spf13/cobra"
 )
 
-// storageStatusTimeout bounds the GetStorageStatus call. The gateway caps its
-// own meta node round at a few seconds, so this only guards a hung gateway.
-const storageStatusTimeout = 30 * time.Second
+// storageDeprecation is printed to stderr only, so that a script that reads
+// stdout sees the same lines as before.
+const storageDeprecation = "spx admin storage status is deprecated; use spx admin s3 status"
 
 var storageCmd = &cobra.Command{
-	Use:   "storage",
-	Short: "Inspect predastore (S3) storage",
+	Use:    "storage",
+	Short:  "Inspect predastore (S3) storage (deprecated: use spx admin s3)",
+	Hidden: true,
 }
 
 var storageStatusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Show predastore meta node raft state and blob nodes",
-	Long: `Show the predastore encoding, each meta node's raft state and the blob nodes,
+	Short: "Show predastore meta node raft state and blob nodes (deprecated: use spx admin s3 status)",
+	Long: `Deprecated: use spx admin s3 status.
+
+Show the predastore encoding, each meta node's raft state and the blob nodes,
 as the web console's Service Metrics page does. The request goes to the AWS
-gateway signed with the standard AWS credential chain (e.g. AWS_PROFILE=spinifex).`,
+gateway signed with the standard AWS credential chain (e.g. AWS_PROFILE=spinifex).
+The command exits 0 when it reads the status, whatever the cluster health.`,
+	Hidden:        true,
 	Args:          cobra.NoArgs,
 	RunE:          runStorageStatus,
 	SilenceUsage:  true,
@@ -44,61 +46,41 @@ func init() {
 	storageStatusCmd.Flags().String("ca-bundle", "", "CA certificate (default: this node's CA)")
 }
 
-// storageMetaNode is one meta node as GetStorageStatus reports it.
-type storageMetaNode struct {
-	ID         int    `json:"id"`
-	Host       string `json:"host"`
-	Port       int    `json:"port"`
-	Healthy    bool   `json:"healthy"`
-	State      string `json:"state,omitempty"`
-	Leader     string `json:"leader,omitempty"`
-	Term       string `json:"term,omitempty"`
-	CommitIdx  string `json:"commit_index,omitempty"`
-	AppliedIdx string `json:"applied_index,omitempty"`
-}
-
-// storageBlobNode is one blob node as GetStorageStatus reports it.
-type storageBlobNode struct {
-	ID   int    `json:"id"`
-	Host string `json:"host"`
-	Port int    `json:"port"`
-}
-
-// storageStatus is the GetStorageStatus response body.
-type storageStatus struct {
-	Encoding struct {
-		Type         string `json:"type"`
-		DataShards   int    `json:"data_shards"`
-		ParityShards int    `json:"parity_shards"`
-	} `json:"encoding"`
-	MetaNodes []storageMetaNode `json:"meta_nodes"`
-	BlobNodes []storageBlobNode `json:"blob_nodes"`
-}
-
 func runStorageStatus(cmd *cobra.Command, _ []string) error {
+	fmt.Fprintln(cmd.ErrOrStderr(), storageDeprecation)
+
 	target, err := resolveAdminTarget(cmd)
 	if err != nil {
 		return err
 	}
-
-	ctx, cancel := context.WithTimeout(cmd.Context(), storageStatusTimeout)
+	ctx, cancel := context.WithTimeout(cmd.Context(), objectStatusTimeout)
 	defer cancel()
-
-	status, err := getStorageStatusRemote(ctx, target)
-	if err != nil {
-		return err
-	}
-	return renderStorageStatus(os.Stdout, status)
+	return storageStatus(ctx, target.endpoint, gatewayStatusSource(target), cmd.OutOrStdout())
 }
 
-// getStorageStatusRemote signs and sends the spinifex GetStorageStatus action,
-// the same query-protocol request the web console makes.
-func getStorageStatusRemote(ctx context.Context, target adminTarget) (*storageStatus, error) {
-	var out storageStatus
-	if err := callSpinifexAction(ctx, target, url.Values{"Action": {"GetStorageStatus"}}, &out); err != nil {
-		return nil, err
+// storageStatus prints the Predastore sections that spx admin s3 status prints,
+// without the generic status lines. Only a status that cannot be read is an
+// error: a degraded cluster prints and returns nil.
+func storageStatus(ctx context.Context, endpoint string, read predastore.StatusSource, w io.Writer) error {
+	read, readErr := recordStatusError(read)
+	status := predastore.ReadStatus(ctx, endpoint, read)
+	if status.Health == objectprovider.HealthUnavailable {
+		if err := readErr(); err != nil {
+			return err
+		}
+		return fmt.Errorf("object store health is %s", status.Health)
 	}
-	return &out, nil
+	for i, section := range status.Details {
+		if i > 0 {
+			if _, err := fmt.Fprintln(w); err != nil {
+				return err
+			}
+		}
+		if err := renderStatusSection(w, section, i > 0); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // decodeQueryError reads the EC2-shaped XML error envelope the gateway returns
@@ -122,75 +104,4 @@ func decodeQueryError(statusCode int, payload []byte) error {
 		RequestID:  body.RequestID,
 		StatusCode: statusCode,
 	}
-}
-
-// storageClusterHealth matches the console's badge: every meta node must
-// answer, and every node reporting raft state must name the same leader.
-func storageClusterHealth(nodes []storageMetaNode) string {
-	if len(nodes) == 0 {
-		return "Unknown"
-	}
-	leaders := map[string]struct{}{}
-	for _, n := range nodes {
-		if !n.Healthy {
-			return "Degraded"
-		}
-		if n.State != "" {
-			leaders[n.Leader] = struct{}{}
-		}
-	}
-	if _, empty := leaders[""]; empty || len(leaders) > 1 {
-		return "Degraded"
-	}
-	return "Healthy"
-}
-
-func renderStorageStatus(w io.Writer, status *storageStatus) error {
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-
-	encoding := "-"
-	if status.Encoding.Type != "" {
-		encoding = fmt.Sprintf("%s RS(%d,%d)", status.Encoding.Type, status.Encoding.DataShards, status.Encoding.ParityShards)
-	}
-	fmt.Fprintf(tw, "Encoding:\t%s\n", encoding)
-	fmt.Fprintf(tw, "Meta Nodes:\t%d\n", len(status.MetaNodes))
-	fmt.Fprintf(tw, "Blob Nodes:\t%d\n", len(status.BlobNodes))
-	fmt.Fprintf(tw, "Cluster Health:\t%s\n", storageClusterHealth(status.MetaNodes))
-	if err := tw.Flush(); err != nil {
-		return err
-	}
-
-	fmt.Fprintln(w, "\nMeta Nodes")
-	tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NODE\tHOST\tPORT\tHEALTH\tSTATE\tLEADER\tTERM\tCOMMIT INDEX\tAPPLIED INDEX")
-	for _, n := range status.MetaNodes {
-		health := "Unreachable"
-		if n.Healthy {
-			health = "Healthy"
-		}
-		fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			n.ID, n.Host, n.Port, health, orDash(n.State), orDash(n.Leader), orDash(n.Term), orDash(n.CommitIdx), orDash(n.AppliedIdx))
-	}
-	if err := tw.Flush(); err != nil {
-		return err
-	}
-
-	fmt.Fprintln(w, "\nBlob Nodes")
-	if len(status.BlobNodes) == 0 {
-		_, err := fmt.Fprintln(w, "No blob nodes configured.")
-		return err
-	}
-	tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NODE\tHOST\tPORT")
-	for _, n := range status.BlobNodes {
-		fmt.Fprintf(tw, "%d\t%s\t%s\n", n.ID, n.Host, strconv.Itoa(n.Port))
-	}
-	return tw.Flush()
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
 }

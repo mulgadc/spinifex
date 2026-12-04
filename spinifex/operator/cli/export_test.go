@@ -14,6 +14,8 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/preflight"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
+	"github.com/spf13/pflag"
 )
 
 // Test hooks for the external cmd_test package.
@@ -184,15 +186,19 @@ func AdminInitFlagDefault(name string) string {
 	return adminInitCmd.Flags().Lookup(name).DefValue
 }
 
-// GetStorageStatusRemote exposes getStorageStatusRemote for testing, rendering
-// the result as spx admin storage status prints it.
+// GetStorageStatusRemote reads the gateway at target and prints the sections
+// as the Predastore part of spx admin s3 status.
 func GetStorageStatusRemote(ctx context.Context, target adminTarget, w io.Writer) error {
-	status, err := getStorageStatusRemote(ctx, target)
-	if err != nil {
-		return err
-	}
-	return renderStorageStatus(w, status)
+	return storageStatus(ctx, target.endpoint, gatewayStatusSource(target), w)
 }
+
+// S3Status exposes s3Status for testing, with no status source error.
+func S3Status(ctx context.Context, store objectprovider.ObjectStore, w io.Writer) error {
+	return s3Status(ctx, store, nil, w)
+}
+
+// StorageStatus exposes storageStatus for testing.
+var StorageStatus = storageStatus
 
 // ExecuteRoot runs spx with args through cobra, sending cobra's own stderr
 // output to stderr, and returns the command's error.
@@ -204,6 +210,27 @@ func ExecuteRoot(args []string, stderr io.Writer) error {
 		rootCmd.SetErr(nil)
 	}()
 	_, err := rootCmd.ExecuteC()
+	return err
+}
+
+// ExecuteRootIO runs spx with args, sends stdout and stderr to the writers,
+// and puts back the default of each flag that the run set.
+func ExecuteRootIO(args []string, stdout, stderr io.Writer) error {
+	rootCmd.SetArgs(args)
+	rootCmd.SetOut(stdout)
+	rootCmd.SetErr(stderr)
+	cmd, err := rootCmd.ExecuteC()
+	rootCmd.SetArgs(nil)
+	rootCmd.SetOut(nil)
+	rootCmd.SetErr(nil)
+	if cmd != nil {
+		cmd.Flags().VisitAll(func(f *pflag.Flag) {
+			if f.Changed {
+				_ = f.Value.Set(f.DefValue)
+				f.Changed = false
+			}
+		})
+	}
 	return err
 }
 

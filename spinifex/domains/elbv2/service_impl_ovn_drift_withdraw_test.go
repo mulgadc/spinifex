@@ -147,7 +147,7 @@ func (h *ovnCreateHarness) withdrawLoop(live reconcile.NLBSource, marked reconci
 	topo := fixtureTopology(h)
 	w := &resultWriter{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Backends: h.plan().backends, Topology: topo,
 		Policy: policy, Observed: observed}, results: make(chan writeResult, 8)}
-	u := &resultUnpublisher{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Topology: topo}, results: make(chan unpublishResult, 8)}
+	u := &resultUnpublisher{inner: &reconcile.GuardedNLBWriter{Receiver: rx, Topology: topo, TargetGroup: h.targetGroup}, results: make(chan unpublishResult, 8)}
 	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(h.js), reconcile.KeyVPCDReconcile, "vpcd-a")
 	h.warmSync()
 	trigger, stop := h.drift(networkReconciler(h.t, &reconcile.NLBStage{Source: live, Writer: w, Withdrawals: marked, Unpublisher: u}), lease)
@@ -374,6 +374,7 @@ func (h *ovnCreateHarness) installedFixture(lab *nlbLab) installedFixture {
 	c := h.oneTarget(p, src)
 	lab.seed(c)
 	pl := lab.seedPolicy(c)
+	h.targetGroup = pl.group
 	f := installedFixture{p: p, src: src, c: c, in: lab.policyInput(c, pl)}
 	f.installed = lab.installed(src, c, pl)
 	f.observed = lab.observe(c)
@@ -777,4 +778,81 @@ func TestOVNFixtureDriftWithdraw_DetachedLoadBalancerRefusesTheReplay(t *testing
 	assert.Zero(t, rxR.unpublished())
 	assert.Equal(t, detached, lab.state(lab.connect()), "the refused replay changed nothing")
 	h.requireRetained(keep, f.p.vip)
+}
+
+// collectParent deletes the shared root row of table named name, as a tenant
+// deletion would. The database collects the owned rows only it held.
+func (l *nlbLab) collectParent(table, name string) {
+	l.h.t.Helper()
+	l.must(ovsdb.Operation{Op: ovsdb.OperationDelete, Table: table,
+		Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: name}}})
+}
+
+// goneParentRetirement unpublishes the fixture with its targets in the backend
+// subnet, deletes one shared parent and runs one elected pass with the target
+// group identity set to group.
+func goneParentRetirement(t *testing.T, gone func(*nlbLab), group func(*nlbLab) string) (*nlbLab, installedFixture,
+	reconcile.NLBWithdrawal, retained, labState, unpublishResult, *gatedReceiver) {
+	slowResync(t)
+	h := newOVNCreateHarness(t)
+	h.backendSubnet = h.subnet2ID
+	lab := newNLBLab(h)
+	f, marked, wd, keep := h.unpublishedFixture(lab)
+	require.NotEqual(t, lab.mapped, topology.SubnetSwitchRouterPort(lab.topo.TargetSubnetID), "the target switch is not the mapped switch")
+	gone(lab)
+	collected := lab.state(lab.connect())
+	h.targetGroup = group(lab)
+
+	rx := lab.receiver()
+	_, u, p := h.withdrawLoop(f.src, marked, rx, f.in, f.observed)
+	p.trigger <- struct{}{}
+	res := u.await(t, intentDeadline, "the pass over the gone parent")
+	p.stop()
+	return lab, f, wd, keep, collected, res, rx
+}
+
+func goneTargetGroup(l *nlbLab) { l.collectParent("Port_Group", l.policy.pg) }
+
+func goneTargetSwitch(l *nlbLab) { l.collectParent("Logical_Switch", l.target) }
+
+func knownGroup(l *nlbLab) string { return l.policy.group }
+
+func unknownGroup(*nlbLab) string { return "" }
+
+// The target port group is deleted while the mapping is unpublished, and its
+// target ACL goes with it. The elected pass names the group from the fixed
+// target security group and retires the rest of the owned graph.
+func TestOVNFixtureDriftWithdraw_GoneTargetGroupRetiresWithItsKnownIdentity(t *testing.T) {
+	lab, f, wd, keep, collected, res, rx := goneParentRetirement(t, goneTargetGroup, knownGroup)
+	require.Len(t, collected.Graph.ACLs, 2, "only the transit ACLs remain")
+	require.NoError(t, res.err)
+	assert.Equal(t, 1, rx.retired())
+	lab.requireWithdrawn(lab.state(lab.connect()), f.installed, f.c, wd, res.grant)
+	lab.h.requireRetained(keep, f.p.vip)
+}
+
+// With no fixed target group identity, the same collected group cannot be
+// named, and the elected pass refuses before the receiver.
+func TestOVNFixtureDriftWithdraw_GoneTargetGroupWithoutIdentityRefuses(t *testing.T) {
+	lab, f, _, keep, collected, res, rx := goneParentRetirement(t, goneTargetGroup, unknownGroup)
+	require.ErrorIs(t, res.err, reconcile.ErrNLBEvidence)
+	assert.Contains(t, res.err.Error(), "target port group identity is unavailable")
+	assert.Zero(t, rx.retired())
+	assert.Equal(t, collected, lab.state(lab.connect()), "the refused pass changed nothing")
+	lab.h.requireRetained(keep, f.p.vip)
+}
+
+// The target switch is deleted while the mapping is unpublished, and its
+// target port and reply mark go with it. The retained target ACL names its
+// group, so the pass retires with no fixed identity.
+func TestOVNFixtureDriftWithdraw_GoneTargetSwitchRetires(t *testing.T) {
+	lab, f, wd, keep, collected, res, rx := goneParentRetirement(t, goneTargetSwitch, unknownGroup)
+	require.Empty(t, collected.Target)
+	require.Empty(t, collected.Graph.QoS, "the reply mark went with its switch")
+	require.NoError(t, res.err)
+	assert.Equal(t, 1, rx.retired())
+	base := f.installed
+	base.Target = nil
+	lab.requireWithdrawn(lab.state(lab.connect()), base, f.c, wd, res.grant)
+	lab.h.requireRetained(keep, f.p.vip)
 }

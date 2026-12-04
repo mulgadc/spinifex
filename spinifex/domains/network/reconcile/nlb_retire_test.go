@@ -64,6 +64,17 @@ func goneTargetGroup(rx *fakeReceiver) *fakeReceiver {
 	return rx
 }
 
+// withoutTransitRule deletes the transit ACL at priority with its attachment,
+// as a collected row and its reference would leave the graph.
+func withoutTransitRule(priority int) func(*fakeReceiver) {
+	return func(rx *fakeReceiver) {
+		i := slices.IndexFunc(rx.graph.ACLs, func(a ovn.NLBACL) bool { return a.Priority == priority && a.Direction == "from-lport" })
+		id := rx.graph.ACLs[i].UUID
+		rx.graph.ACLs = slices.Delete(slices.Clone(rx.graph.ACLs), i, i+1)
+		rx.graph.Switches[0].ACLs = slices.DeleteFunc(slices.Clone(rx.graph.Switches[0].ACLs), func(a string) bool { return a == id })
+	}
+}
+
 func targetACL(rx *fakeReceiver) *ovn.NLBACL {
 	for i := range rx.graph.ACLs {
 		if rx.graph.ACLs[i].UUID == "target-acl" {
@@ -268,6 +279,20 @@ func TestGuardedNLBWriter_RetireRefusals(t *testing.T) {
 		}), wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
 		"foreign ACL on the transit switch": {rx: live(func(rx *fakeReceiver) {
 			rx.graph.Switches[0].ACLs = append(slices.Clone(rx.graph.Switches[0].ACLs), "foreign-acl")
+		}), wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
+		"attached load balancer with no owned topology": {rx: live(func(rx *fakeReceiver) {
+			rx.graph, rx.routers[0].Ports, rx.routers[0].StaticRoutes = ovn.NLBGraph{}, nil, nil
+		}), wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
+		"missing transit drop rule": {rx: live(withoutTransitRule(topology.NLBTransitDropPriority)),
+			wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
+		"missing transit listener allow": {rx: live(withoutTransitRule(topology.NLBTransitAllowPriority)),
+			wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
+		"transit rule of no known role": {rx: live(func(rx *fakeReceiver) {
+			for i := range rx.graph.ACLs {
+				if rx.graph.ACLs[i].Priority == topology.NLBTransitAllowPriority {
+					rx.graph.ACLs[i].Action = "allow-related"
+				}
+			}
 		}), wd: marked(4), grant: retireNewer, want: ErrNLBEvidence},
 	} {
 		t.Run(name, func(t *testing.T) {

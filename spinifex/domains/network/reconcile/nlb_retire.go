@@ -55,7 +55,10 @@ func (w *GuardedNLBWriter) retireUnpublished(ctx context.Context, e nlbRetiremen
 		MappedPort:       e.pub.port,
 		MappedRouterPort: e.pub.router,
 	}
-	if !e.graph.Empty() {
+	switch {
+	case e.graph.Empty() && e.current != nil:
+		return fmt.Errorf("%w: owned load balancer remains with no owned topology", ErrNLBEvidence)
+	case !e.graph.Empty():
 		if e.current == nil {
 			return fmt.Errorf("%w: owned topology remains with no owned load balancer", ErrNLBEvidence)
 		}
@@ -172,16 +175,25 @@ func (w *GuardedNLBWriter) retirePolicy(ctx context.Context, e nlbRetirement, g 
 		return nil
 	}
 	var others []ovn.NLBACL
+	drops, allows := 0, 0
 	for _, a := range gr.ACLs {
-		if slices.Contains(g.Transit.ACLs, a.UUID) {
-			g.TransitACLs = append(g.TransitACLs, a)
-		} else {
+		if !slices.Contains(g.Transit.ACLs, a.UUID) {
 			others = append(others, a)
+			continue
+		}
+		g.TransitACLs = append(g.TransitACLs, a)
+		switch {
+		case a.Direction == "from-lport" && a.Priority == topology.NLBTransitDropPriority && a.Action == "drop":
+			drops++
+		case a.Direction == "from-lport" && a.Priority == topology.NLBTransitAllowPriority && a.Action == "allow":
+			allows++
 		}
 	}
 	switch {
 	case len(g.TransitACLs) != len(g.Transit.ACLs):
 		return fmt.Errorf("%w: transit switch holds an ACL outside the owned policy", ErrNLBEvidence)
+	case len(g.TransitACLs) != 2 || drops != 1 || allows != 1:
+		return fmt.Errorf("%w: transit ACLs are not the VIP drop and the listener allow", ErrNLBEvidence)
 	case len(others) > 1 || len(gr.QoS) > 1 || len(gr.Policies) != 1:
 		return fmt.Errorf("%w: owned policy is partial or differs", ErrNLBEvidence)
 	}

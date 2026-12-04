@@ -295,7 +295,8 @@ func (t *task) writeVolume(i int) error {
 			return t.retainOpen(i, "node %s did not confirm that it closed the export: %v", v.ExportNode, err)
 		}
 	}
-	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode = t.node }); err != nil {
+	// The flag is durable before the publish, and clears only when a node confirms the close.
+	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen = t.node, true }); err != nil {
 		return err
 	}
 	if err := t.writeBlocks(i, v); err != nil {
@@ -347,6 +348,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 		if uerr := t.closeExport(v, t.node); uerr != nil {
 			return t.retainOpen(i, "publish outcome unknown and the export is not confirmed closed: %v", err)
 		}
+		_ = t.setVolDurable(i, func(v *VolumeCopy) { v.ExportOpen = false })
 		return fmt.Errorf("publish Spinifex volume %s: %w", v.TargetVolumeID, err)
 	}
 	closed := false
@@ -356,7 +358,9 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 		}
 		if uerr := t.closeExport(v, t.node); uerr != nil {
 			err = errors.Join(err, t.retainOpen(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
+			return
 		}
+		_ = t.setVolDurable(i, func(v *VolumeCopy) { v.ExportOpen = false })
 	}()
 	conn, err := t.e.Dial(t.ctx, uri)
 	if err != nil {
@@ -395,6 +399,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 		return errors.Join(err, t.retainOpen(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
 	}
 	closed = true
+	_ = t.setVolDurable(i, func(v *VolumeCopy) { v.ExportOpen = false })
 	return err
 }
 

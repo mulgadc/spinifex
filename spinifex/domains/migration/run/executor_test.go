@@ -115,6 +115,7 @@ func TestResumeRewritesWritingVolumeFromBlockZero(t *testing.T) {
 	require.Equal(t, CopyCopied, h.record().CopyState)
 	assert.True(t, h.exp.logged("unpublish:vol-old@node-old"), "the old export is closed on its node")
 	assert.True(t, h.exp.logged("publish:vol-old@node-b"))
+	assert.False(t, h.record().Volumes[0].ExportOpen, "the flag clears after the close is confirmed")
 	assert.Equal(t, 0, h.aws.snapshotCalls(), "the first source snapshot is reused")
 	assert.Equal(t, 0, h.vols.createdCount(), "the partial volume is reused")
 	h.wantSourceContent("vol-old")
@@ -634,18 +635,21 @@ func TestWrongZoneAfterTheClaimReleasesTheClaim(t *testing.T) {
 
 func TestDeleteStopOnlyWaitsForAnExportThatMayBeOpen(t *testing.T) {
 	for name, tc := range map[string]struct {
+		step       string
 		open       bool
 		wantFailed bool
 	}{
-		"retained for another reason": {false, true},
-		"export not confirmed closed": {true, false},
+		"retained for another reason":            {StepRetained, false, true},
+		"export not confirmed closed":            {StepRetained, true, false},
+		"stopped after a takeover, export flagged": {StepWriting, true, false},
+		"writing, export closed":                  {StepWriting, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
 			h.request(func(m *Migration) {
 				m.CopyState, m.ClaimNode, m.ClaimEpoch, m.DeleteRequested = CopyCopying, "node-a", 1, true
 				m.LeaseExpiresAt = h.clock.Now().Add(time.Hour).UnixMilli()
-				m.Volumes = []VolumeCopy{{Step: StepRetained, Status: StatusFailed, ExportOpen: tc.open, Reason: "r",
+				m.Volumes = []VolumeCopy{{Step: tc.step, Status: StatusFailed, ExportOpen: tc.open, Reason: "r",
 					CopyItem: generate.CopyItem{SourceVolumeID: "vol-src1"}}}
 			})
 			tk := &task{e: h.executor("node-a"), base: t.Context(), accountID: testAccount, id: testMigID, node: "node-a", epoch: 1,

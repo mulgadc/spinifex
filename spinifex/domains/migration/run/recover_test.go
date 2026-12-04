@@ -43,7 +43,7 @@ func (r *fnTofu) ran() []string {
 }
 
 // partialApplyFixture is a failed migration whose record lists applied resources.
-func partialApplyFixture(t *testing.T, applied []AppliedResource, stateFile bool, tf *fnTofu) (*harness, *Service, string) {
+func partialApplyFixture(t *testing.T, applied []AppliedResource, stateFile bool, tf *fnTofu, muts ...func(*Migration)) (*harness, *Service, string) {
 	t.Helper()
 	h := newHarness(t)
 	completeAssessment(t, h)
@@ -58,6 +58,9 @@ func partialApplyFixture(t *testing.T, applied []AppliedResource, stateFile bool
 		m.Status, m.Phase, m.ApplyStarted, m.ApplyNode = StatusFailed, PhaseApply, true, "gw-1"
 		m.Volumes = []VolumeCopy{{Status: StatusSucceeded, TargetVolumeID: "vol-1", CopyItem: generate.CopyItem{Address: "aws_ebs_volume.d"}}}
 		m.Applied = applied
+		for _, mut := range muts {
+			mut(m)
+		}
 	})
 	return h, svc, dir
 }
@@ -217,4 +220,72 @@ func TestExecRunnerKillsARunThatIgnoresSIGTERMAfterTheStopWait(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
+func TestADR0003S7_RetryRefusesACreateWhoseOutcomeIsUnknown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state      []string
+		wantFailed bool
+	}{
+		"state lacks the started resource": {nil, true},
+		"state holds the started resource": {[]string{"aws_instance.web"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
+				switch args[0] {
+				case "state":
+					for _, a := range tc.state {
+						handle(a)
+					}
+				case "plan":
+					handle(cleanPlan)
+				}
+				return nil
+			}}
+			h, svc, _ := partialApplyFixture(t, nil, true, tf, func(m *Migration) { m.Started = []string{"aws_instance.web"} })
+
+			m := retryEnds(t, h, svc)
+
+			if tc.wantFailed {
+				assert.Equal(t, StatusFailed, m.Status)
+				assert.Contains(t, m.StatusMessage, "aws_instance.web")
+				assert.Contains(t, m.StatusMessage, "no resource is changed")
+				assert.NotContains(t, tf.ran(), "plan")
+				return
+			}
+			assert.Equal(t, StatusSucceeded, m.Status, m.StatusMessage)
+		})
+	}
+}
+
+func TestOnEventTracksResourcesThatOpenTofuStartedToMake(t *testing.T) {
+	s := &Service{}
+	m := &Migration{}
+	kinds, actions := map[string]generate.Planned{}, map[string]string{}
+	start := func(addr string) string {
+		return `{"type":"apply_start","hook":{"resource":{"addr":"` + addr + `","resource_type":"aws_vpc","resource_name":"x"},"action":"create"}}`
+	}
+	feed(s, m, start("aws_vpc.a"), kinds, actions)
+	feed(s, m, start("aws_vpc.b"), kinds, actions)
+	feed(s, m, start("aws_vpc.c"), kinds, actions)
+	assert.Equal(t, []string{"aws_vpc.a", "aws_vpc.b", "aws_vpc.c"}, m.Started)
+
+	feed(s, m, `{"type":"apply_complete","hook":{"resource":{"addr":"aws_vpc.a","resource_type":"aws_vpc","resource_name":"x"},"action":"create","id_value":"vpc-1"}}`, kinds, actions)
+	feed(s, m, `{"type":"apply_errored","hook":{"resource":{"addr":"aws_vpc.b","resource_type":"aws_vpc","resource_name":"x"},"action":"create"}}`, kinds, actions)
+
+	assert.Equal(t, []string{"aws_vpc.c"}, m.Started, "only the resource with no result stays")
+}
+
+func TestExecRunnerStopIsBoundedWhenADescendantHoldsTheOutput(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "tofu")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n(sleep 30) &\necho ready\nexec sleep 30\n"), 0o700))
+	ctx, cancel := context.WithCancel(t.Context())
+	var once sync.Once
+
+	start := time.Now()
+	err := (&ExecRunner{Path: script, StopWait: 500 * time.Millisecond}).Run(ctx, dir, os.Environ(), func(string) { once.Do(cancel) }, "apply")
+
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 10*time.Second, "a descendant that holds stdout does not stall the stop")
 }

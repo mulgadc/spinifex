@@ -67,14 +67,11 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 	cmd.WaitDelay = cmp.Or(r.StopWait, tofuStopWait)
 	cmd.Dir = dir
 	cmd.Env = env
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
+	// Writers, not pipes: Wait then bounds the copy by WaitDelay, so a
+	// descendant that keeps the output open cannot stall the stop.
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	cmd.Stdout, cmd.Stderr = outW, errW
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start tofu: %w", err)
 	}
@@ -106,11 +103,14 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 		}
 	}
 	wg.Add(2)
-	go read(stdout, false)
-	go read(stderr, true)
+	go read(outR, false)
+	go read(errR, true)
+	waitErr := cmd.Wait()
+	_ = outW.Close()
+	_ = errW.Close()
 	wg.Wait()
-	if err := cmd.Wait(); err != nil {
-		return fmt.Errorf("tofu %s: %w: %s", args[0], err, strings.Join(tail, " "))
+	if waitErr != nil {
+		return fmt.Errorf("tofu %s: %w: %s", args[0], waitErr, strings.Join(tail, " "))
 	}
 	if scanErr != nil {
 		return fmt.Errorf("tofu %s: read output: %w", args[0], scanErr)

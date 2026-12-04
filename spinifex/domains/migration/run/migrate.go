@@ -298,7 +298,7 @@ func (r *applyRun) flush(ctx context.Context, final func(cur *Migration)) error 
 	r.mu.Unlock()
 	_, err := r.s.Store.UpdateMigration(ctx, snap.AccountID, snap.MigrationID, func(cur *Migration) error {
 		cur.Phase, cur.StatusMessage, cur.Progress = snap.Phase, snap.StatusMessage, snap.Progress
-		cur.Applied, cur.Plan, cur.Planned, cur.Log = snap.Applied, snap.Plan, snap.Planned, snap.Log
+		cur.Applied, cur.Started, cur.Plan, cur.Planned, cur.Log = snap.Applied, snap.Started, snap.Plan, snap.Planned, snap.Log
 		cur.Endpoint, cur.ApplyStarted = snap.Endpoint, snap.ApplyStarted
 		if final != nil {
 			final(cur)
@@ -481,6 +481,7 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 		return err
 	}
 	prior := slices.Clone(m.Applied)
+	priorStarted := slices.Clone(m.Started)
 	proj.Files["copy-results.auto.tfvars.json"] = generate.CopyResultsFile(results)
 	if err := writeProject(dir, proj.Files); err != nil {
 		return err
@@ -510,11 +511,17 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 			return
 		}
 		r.update(func(m *Migration) { s.onEvent(m, e, kinds, actions) })
+		if e.Type == "apply_start" && e.Hook != nil && actions[e.Hook.Resource.Addr] != "import" {
+			// The create may finish before the next scheduled flush, so record the start now.
+			if err := r.flush(context.WithoutCancel(ctx), nil); err != nil {
+				slog.WarnContext(ctx, "store migration apply start", "migrationId", m.MigrationID, "err", err)
+			}
+		}
 	}
 	if err := s.Tofu.Run(ctx, dir, env, handle, "init", "-input=false", "-no-color", "-json"); err != nil {
 		return err
 	}
-	if err := s.recoverState(ctx, dir, env, prior); err != nil {
+	if err := s.recoverState(ctx, dir, env, prior, priorStarted); err != nil {
 		return err
 	}
 	r.update(func(m *Migration) { m.Plan = nil })
@@ -614,11 +621,20 @@ func (s *Service) onEvent(m *Migration, e event, kinds map[string]generate.Plann
 			m.Plan = &PlanCounts{Add: e.Changes.Add, Import: e.Changes.Import, Change: e.Changes.Change, Destroy: *e.Changes.Remove}
 			m.Planned = e.Changes.Add + e.Changes.Import
 		}
+	case "apply_start":
+		if e.Hook != nil && !slices.Contains(m.Started, e.Hook.Resource.Addr) {
+			m.Started = append(m.Started, e.Hook.Resource.Addr)
+		}
+	case "apply_errored":
+		if e.Hook != nil {
+			m.Started = slices.DeleteFunc(m.Started, func(a string) bool { return a == e.Hook.Resource.Addr })
+		}
 	case "apply_complete":
 		if e.Hook == nil {
 			return
 		}
 		addr := e.Hook.Resource.Addr
+		m.Started = slices.DeleteFunc(m.Started, func(a string) bool { return a == addr })
 		p := kinds[addr]
 		act := actions[addr]
 		if act != "import" {

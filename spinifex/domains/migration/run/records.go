@@ -80,7 +80,7 @@ type VolumeCopy struct {
 	RootSnapshotID string `json:"rootSnapshotId,omitempty"`
 	// Reason says why a volume is retained.
 	Reason string `json:"reason,omitempty"`
-	// ExportOpen is true when a node did not confirm that it closed the export of the volume.
+	// ExportOpen is true from before the publish until a node confirms that it closed the export.
 	ExportOpen bool `json:"exportOpen,omitempty"`
 }
 
@@ -135,6 +135,8 @@ type Migration struct {
 	Plan          *PlanCounts       `json:"plan,omitempty"`
 	Planned       int               `json:"planned"`
 	Applied       []AppliedResource `json:"applied"`
+	// Started lists the addresses that OpenTofu began to make and has not reported as done or failed.
+	Started       []string          `json:"started,omitempty"`
 	Endpoint      string            `json:"endpoint,omitempty"`
 	Differences   []string          `json:"differences,omitempty"`
 	Log           []string          `json:"log,omitempty"`
@@ -201,6 +203,7 @@ func (m *Migration) clone() *Migration {
 	c.Volumes = slices.Clone(m.Volumes)
 	c.Buckets = slices.Clone(m.Buckets)
 	c.Applied = slices.Clone(m.Applied)
+	c.Started = slices.Clone(m.Started)
 	c.Log = slices.Clone(m.Log)
 	c.Differences = slices.Clone(m.Differences)
 	if m.Plan != nil {

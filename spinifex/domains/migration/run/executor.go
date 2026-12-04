@@ -614,7 +614,7 @@ func (t *task) finishStopped() {
 	_, err := t.write(true, false, func(cur, _ *Migration) error {
 		msg := "Stopped: delete requested"
 		for _, v := range cur.Volumes {
-			if v.Step == StepRetained && v.ExportOpen {
+			if v.ExportOpen {
 				// A closed export is the proof of a drained stop. Until a node confirms it, the record stays
 				// claimed and not terminal.
 				cur.StatusMessage = msg + "; the export of volume " + v.SourceVolumeID + " is not confirmed closed"

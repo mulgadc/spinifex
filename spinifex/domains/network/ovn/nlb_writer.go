@@ -533,23 +533,7 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		return nil, nil
 	}
 	var guards []ovsdb.Operation
-	wait := func(what string, row model.Model, fields ...any) error {
-		g, err := w.client.Where(row).Wait(ovsdb.WaitConditionEqual, immediate, row, fields...)
-		if err != nil {
-			return fmt.Errorf("NLB %s guard: %w", what, err)
-		}
-		guards = append(guards, g...)
-		return nil
-	}
-	// waitNone compares that no row matches conds with the value of field in row.
-	waitNone := func(what string, row model.Model, field any, conds ...model.Condition) error {
-		g, err := w.client.WhereAll(row, conds...).Wait(ovsdb.WaitConditionNotEqual, immediate, row, field)
-		if err != nil {
-			return fmt.Errorf("NLB %s guard: %w", what, err)
-		}
-		guards = append(guards, g...)
-		return nil
-	}
+	wait, waitNone := w.waiters(immediate, &guards)
 	ten := cloneNLBRouter(*wr.TenantRouter)
 	tenantCols := []any{&ten.Name, &ten.ExternalIDs, &ten.Ports, &ten.Policies}
 	if wr.Publish != nil || wr.Closed != nil {
@@ -585,7 +569,7 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		}
 	}
 	if wr.Closed != nil {
-		if err := closureGuards(*wr.Closed, wr.TenantRouter, wait, waitNone); err != nil {
+		if err := closureGuards(*wr.Closed, wr.TenantRouter, "", wait, waitNone); err != nil {
 			return nil, err
 		}
 	}
@@ -603,6 +587,30 @@ func (w *NLBWriter) sharedGuards(wr NLBWrite, immediate *int) ([]ovsdb.Operation
 		}
 	}
 	return guards, nil
+}
+
+// waiters gives the guard builders that append to guards. wait compares the
+// fields of row as given; waitNone compares that no row matches conds with the
+// value of field in row.
+func (w *NLBWriter) waiters(immediate *int, guards *[]ovsdb.Operation) (func(string, model.Model, ...any) error,
+	func(string, model.Model, any, ...model.Condition) error) {
+	wait := func(what string, row model.Model, fields ...any) error {
+		g, err := w.client.Where(row).Wait(ovsdb.WaitConditionEqual, immediate, row, fields...)
+		if err != nil {
+			return fmt.Errorf("NLB %s guard: %w", what, err)
+		}
+		*guards = append(*guards, g...)
+		return nil
+	}
+	waitNone := func(what string, row model.Model, field any, conds ...model.Condition) error {
+		g, err := w.client.WhereAll(row, conds...).Wait(ovsdb.WaitConditionNotEqual, immediate, row, field)
+		if err != nil {
+			return fmt.Errorf("NLB %s guard: %w", what, err)
+		}
+		*guards = append(*guards, g...)
+		return nil
+	}
+	return wait, waitNone
 }
 
 func cloneLSP(p nbdb.LogicalSwitchPort) *nbdb.LogicalSwitchPort {

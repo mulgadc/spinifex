@@ -86,19 +86,19 @@ func fixtureTopology(h *ovnCreateHarness) reconcile.NLBTopologyInput {
 }
 
 // gatedReceiver is a real guarded Northbound connection that can hold the
-// first witness read or the first submission, and holds every witness read
-// after the first pass when later is set. Parent reads are not gated.
+// first witness read, the first write or the first unpublish, and holds every
+// witness read after the first pass when later is set. Parent reads are not gated.
 type gatedReceiver struct {
 	*ovn.NLBWriter
 
-	holdRead, holdApply bool
-	later               bool
-	reached, resume     chan struct{}
-	done                <-chan struct{}
+	holdRead, holdApply, holdUnpublish bool
+	later                              bool
+	reached, resume                    chan struct{}
+	done                               <-chan struct{}
 
-	mu            sync.Mutex
-	witness       string
-	reads, writes int
+	mu                         sync.Mutex
+	witness                    string
+	reads, writes, unpublishes int
 }
 
 var _ reconcile.NLBReceiver = (*gatedReceiver)(nil)

@@ -65,6 +65,7 @@ type NLBReceiver interface {
 	ReadPortGroups(ctx context.Context, name string) ([]nbdb.PortGroup, error)
 	ReadStaticRoutes(ctx context.Context, prefix string) ([]nbdb.LogicalRouterStaticRoute, error)
 	Apply(ctx context.Context, wr ovn.NLBWrite) (string, error)
+	Unpublish(ctx context.Context, u ovn.NLBUnpublish) error
 }
 
 var _ NLBReceiver = (*ovn.NLBWriter)(nil)

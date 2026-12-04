@@ -31,19 +31,30 @@ type NLBTopologyInput struct {
 	ReturnPrefixes []netip.Prefix
 }
 
+// transitHost reports whether p is one of the two usable host addresses of
+// an IPv4 /30.
+func transitHost(p netip.Prefix) bool {
+	host := p.Masked().Addr().Next()
+	return p.IsValid() && p.Addr().Is4() && p.Bits() == 30 && (p.Addr() == host || p.Addr() == host.Next())
+}
+
+// validateServiceTransit checks only the service router's transit address,
+// the next hop of the VIP route.
+func (in NLBTopologyInput) validateServiceTransit() error {
+	if !transitHost(in.TransitService) {
+		return fmt.Errorf("%w: service transit address must be a usable host address of an IPv4 /30", ErrNLBEvidence)
+	}
+	return nil
+}
+
 func (in NLBTopologyInput) validate() error {
 	tt, ts := in.TransitTenant, in.TransitService
-	usable := func(p netip.Prefix) bool {
-		host := p.Masked().Addr().Next()
-		return p.Addr() == host || p.Addr() == host.Next()
-	}
 	switch {
 	case in.TargetSubnetID == "":
 		return fmt.Errorf("%w: topology input has no target subnet", ErrNLBEvidence)
 	case in.GatewayChassis == "":
 		return fmt.Errorf("%w: topology input has no gateway chassis", ErrNLBEvidence)
-	case !tt.IsValid() || !ts.IsValid() || !tt.Addr().Is4() || !ts.Addr().Is4() || tt.Bits() != 30 || ts.Bits() != 30 ||
-		tt.Masked() != ts.Masked() || tt.Addr() == ts.Addr() || !usable(tt) || !usable(ts):
+	case !transitHost(tt) || !transitHost(ts) || tt.Masked() != ts.Masked() || tt.Addr() == ts.Addr():
 		return fmt.Errorf("%w: transit addresses must be the two usable host addresses of one IPv4 /30", ErrNLBEvidence)
 	case !in.TargetLeg.IsValid() || !in.TargetLeg.Addr().Is4():
 		return fmt.Errorf("%w: target leg must be an IPv4 interface address", ErrNLBEvidence)
@@ -76,12 +87,9 @@ type nlbParents struct {
 // by their ordinary names, and refuses anything but one row of each identity.
 // With a policy input, it then reads the target's port group and ports.
 func (w *GuardedNLBWriter) readParents(ctx context.Context, c NLBCandidate) (nlbParents, error) {
-	routers, err := w.Receiver.ReadRouters(ctx, topology.VPCRouter(c.VpcID))
+	tenant, err := w.readTenant(ctx, c.VpcID)
 	if err != nil {
-		return nlbParents{}, fmt.Errorf("read tenant router: %w", err)
-	}
-	if len(routers) != 1 || routers[0].ExternalIDs[keyVPCID] != c.VpcID {
-		return nlbParents{}, fmt.Errorf("%w: no single tenant router of %s", ErrNLBEvidence, c.VpcID)
+		return nlbParents{}, err
 	}
 	subnet := w.Topology.TargetSubnetID
 	switches, err := w.Receiver.ReadSwitches(ctx, topology.SubnetSwitch(subnet))
@@ -91,13 +99,26 @@ func (w *GuardedNLBWriter) readParents(ctx context.Context, c NLBCandidate) (nlb
 	if len(switches) != 1 || switches[0].ExternalIDs[keySubnetID] != subnet || switches[0].ExternalIDs[keyVPCID] != c.VpcID {
 		return nlbParents{}, fmt.Errorf("%w: no single target switch of %s in %s", ErrNLBEvidence, subnet, c.VpcID)
 	}
-	p := nlbParents{tenant: routers[0], target: switches[0]}
+	p := nlbParents{tenant: tenant, target: switches[0]}
 	if w.Policy != nil {
 		if err := w.readPolicyParents(ctx, c, &p); err != nil {
 			return nlbParents{}, err
 		}
 	}
 	return p, nil
+}
+
+// readTenant reads the VPC's ordinary router and refuses anything but one row
+// of that VPC.
+func (w *GuardedNLBWriter) readTenant(ctx context.Context, vpcID string) (ovn.NLBRouter, error) {
+	routers, err := w.Receiver.ReadRouters(ctx, topology.VPCRouter(vpcID))
+	if err != nil {
+		return ovn.NLBRouter{}, fmt.Errorf("read tenant router: %w", err)
+	}
+	if len(routers) != 1 || routers[0].ExternalIDs[keyVPCID] != vpcID {
+		return ovn.NLBRouter{}, fmt.Errorf("%w: no single tenant router of %s", ErrNLBEvidence, vpcID)
+	}
+	return routers[0], nil
 }
 
 func (w *GuardedNLBWriter) closedTopology(scope string, c NLBCandidate) ovn.NLBTopology {

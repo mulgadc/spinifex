@@ -78,6 +78,7 @@ func TestStopOfAFencedInstanceIsDurableBeforeItIsAcknowledged(t *testing.T) {
 // test can act while a restart sits in pending.
 type blockingMounter struct {
 	raceVolumeMounter
+
 	entered chan struct{}
 	release chan struct{}
 }

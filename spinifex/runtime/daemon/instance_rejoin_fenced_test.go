@@ -23,6 +23,7 @@ import (
 // stands in for the dirty markers that name this node.
 type markerProvider struct {
 	*ebsprovider.MemoryProvider
+
 	held []string
 	err  error
 }
@@ -284,7 +285,7 @@ func TestAFencedRestartRollbackDoesNotSeal(t *testing.T) {
 	m.SetDeps(vm.Deps{NodeID: "node-1", VolumeMounter: newVolumeMounterAdapter(provider, "node-1", m)})
 	instance := &vm.VM{
 		ID: "i-fenced", Status: vm.StateRunning, DesiredState: vm.DesiredRunning,
-		Instance: &ec2.Instance{InstanceId: aws.String("i-fenced")},
+		Instance:    &ec2.Instance{InstanceId: aws.String("i-fenced")},
 		EBSRequests: vm.EBSRequests{Requests: []vm.EBSRequest{{Name: "vol-root"}, {Name: "vol-data"}}},
 	}
 	m.Insert(instance)

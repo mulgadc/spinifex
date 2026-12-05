@@ -317,13 +317,22 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 // before its guest ran to StateError with its fence reason, so restore never
 // relaunches it without the dirty-marker check. A guest still running is kept.
 func (m *Manager) holdUnfinishedFencedRestart(instance *VM) bool {
-	if !VolumeFenced(instance.Instance) || isInstanceProcessRunning(instance) {
+	if !VolumeFenced(instance.Instance) {
 		return false
 	}
 	switch instance.Status {
 	case StatePending, StateProvisioning, StateRunning:
 	default:
 		return false
+	}
+	// A guest that restore would reconnect to is kept; one it would reap is held.
+	if isInstanceProcessRunning(instance) {
+		if AreVolumeSocketsValid(instance) || !m.backingStoreReady() {
+			return false
+		}
+		if !killOrphanedQEMU(instance) {
+			return true
+		}
 	}
 	instance.Status = StateError
 	slog.Warn("A restart in place of a fenced instance did not finish; it stays stopped for the operator",

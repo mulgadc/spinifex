@@ -336,7 +336,7 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 	status := m.Status(instance)
 	fenced := false
 	if status == StateError {
-		m.Inspect(instance, func(v *VM) { fenced = VolumeFenced(v.Instance) })
+		m.Inspect(instance, func(v *VM) { fenced = VolumeFenced(v.Instance) && !v.fenceRelaunching.Load() })
 	}
 	if status != StateRunning && !fenced {
 		return "", fmt.Errorf("%w: cannot detach from instance %s in state %s",

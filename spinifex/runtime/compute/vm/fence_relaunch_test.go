@@ -195,3 +195,31 @@ func TestDetachVolume_RefusesAGuestAFencedRestartClaimed(t *testing.T) {
 
 	assert.ErrorIs(t, err, ErrInvalidTransition)
 }
+
+// A fenced restart whose QEMU outlived the daemon but whose exports are gone
+// is reaped and held, never relaunched by restore without the marker check.
+func TestRestore_ReapsAndHoldsAFencedRestartWithStaleExports(t *testing.T) {
+	m, _, _ := classifyTestManager(t)
+	m.deps.BackingStoreReady = func() bool { return true }
+	instance := &VM{ID: "i-restarting", Status: StatePending, InstanceType: "t3.micro",
+		Instance:    &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String(fenceStateReasonCode)}},
+		EBSRequests: EBSRequests{Requests: []EBSRequest{{Name: "vol-1", NBDURI: "nbd+unix:///?socket=" + t.TempDir() + "/gone.sock"}}}}
+	guest := stubGuest(t, instance.ID)
+	m.Replace(map[string]*VM{instance.ID: instance})
+
+	assert.Empty(t, m.classifyRestoredInstances())
+	assert.Equal(t, StateError, m.Status(instance))
+	assert.Eventually(t, func() bool { return hostprocess.ProcessExited(guest.Process.Pid) }, 5*time.Second, 10*time.Millisecond)
+}
+
+// A detach that comes after a restart has claimed the guest, before it moves to
+// pending, refuses rather than pulling a disk the restart is about to mount.
+func TestDetachVolume_RefusesWhileAFencedRestartHoldsItsClaim(t *testing.T) {
+	m, _, _, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	instance.fenceRelaunching.Store(true)
+
+	_, err := m.DetachVolume(t.Context(), instance.ID, "vol-1", "/dev/sdf", false)
+
+	assert.ErrorIs(t, err, ErrInvalidTransition)
+}

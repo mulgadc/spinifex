@@ -288,12 +288,11 @@ func volumeFenceRelaunchable(v *VM) bool {
 // the caller has shown the record and every dirty marker still name this node.
 // The mount takes each lease again by compare-and-set; a failure stays fenced.
 func (m *Manager) RelaunchVolumeFenced(instance *VM) bool {
-	// A fenced detach decides under this lock, so it never sees a guest it
-	// judged stopped become one this restart is starting.
-	instance.attachMu.Lock()
-	defer instance.attachMu.Unlock()
+	// The claim is made under the lock a fenced detach decides under, and only
+	// the claim: a detach after it sees the mark and refuses.
 	var reason *ec2.StateReason
 	eligible := false
+	instance.attachMu.Lock()
 	m.Inspect(instance, func(v *VM) {
 		eligible = volumeFenceRelaunchable(v)
 		if eligible {
@@ -302,6 +301,7 @@ func (m *Manager) RelaunchVolumeFenced(instance *VM) bool {
 			v.fenceRelaunching.Store(true)
 		}
 	})
+	instance.attachMu.Unlock()
 	if !eligible {
 		return false
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
+	natsrole "github.com/mulgadc/spinifex/spinifex/runtime/roles/nats"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -48,6 +49,8 @@ func startStallCluster(t *testing.T, dirs, devices []string, logDir string) *sta
 		routes[i] = &url.URL{Scheme: "nats-route", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[i]))}
 	}
 	c := &stallCluster{devices: devices}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	for i, dir := range dirs {
 		opts := &server.Options{
 			ServerName: fmt.Sprintf("stall-n%d", i+1),
@@ -65,6 +68,8 @@ func startStallCluster(t *testing.T, dirs, devices []string, logDir string) *sta
 		ns.ConfigureLogger()
 		ns.Start()
 		require.True(t, ns.ReadyForConnections(10*time.Second))
+		// The NATS role runs this beside every server it starts.
+		go natsrole.WatchLeaderStall(ctx, ns, opts)
 		c.servers = append(c.servers, ns)
 	}
 	t.Cleanup(func() {
@@ -157,8 +162,32 @@ func TestLeaseLeaderStall_DeviceSuspend(t *testing.T) {
 	require.NotEqual(t, -1, leader, "no server leads the lease stream")
 	t.Logf("lease stream leader is %s; suspending %s for %ds", c.servers[leader].Name(), devices[leader], stall)
 
+	var all []*volumeLease
+	for _, store := range stores {
+		store.mu.Lock()
+		for _, lease := range store.held {
+			all = append(all, lease)
+		}
+		store.mu.Unlock()
+	}
+	least := volumeLeaseValidity
+	for _, lease := range all {
+		least = min(least, lease.untilLapse())
+	}
+	// renewedSince counts the leases confirmed by a write sent after at.
+	renewedSince := func(at time.Time) int {
+		n := 0
+		for _, lease := range all {
+			if lease.lastConfirmed().After(at) {
+				n++
+			}
+		}
+		return n
+	}
+
 	start := time.Now()
 	dmsetup(t, "suspend", "--nolockfs", devices[leader])
+	t.Logf("the least validity any lease had left at the suspend: %s", least.Round(time.Millisecond))
 	resumed := false
 	t.Cleanup(func() {
 		if !resumed {
@@ -171,16 +200,21 @@ func TestLeaseLeaderStall_DeviceSuspend(t *testing.T) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	seen := ""
-	for held := false; !held; {
+	renewed := 0
+	for over := false; !over; {
 		select {
 		case <-hold:
-			held = true
+			over = true
 		case <-tick.C:
 			var leaders []string
 			for _, ns := range c.servers {
 				if ns.JetStreamIsStreamLeader(server.DEFAULT_GLOBAL_ACCOUNT, leaseStream) {
 					leaders = append(leaders, ns.Name())
 				}
+			}
+			if n := renewedSince(start); n != renewed {
+				t.Logf("+%s leases confirmed by a renewal sent during the stall: %d of %d", time.Since(start).Round(time.Millisecond), n, len(all))
+				renewed = n
 			}
 			if now := strings.Join(leaders, ","); now != seen {
 				t.Logf("+%s servers that report the lease stream leadership: %s", time.Since(start).Round(time.Millisecond), now)

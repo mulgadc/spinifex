@@ -963,16 +963,19 @@ func (f packetFixture) endpoints() []ownedPort {
 var switchChildren = []struct{ column, table string }{{"ports", "Logical_Switch_Port"}, {"acls", "ACL"}, {"qos_rules", "QoS"}}
 
 // childStamp is the stamp that admits row as a child of a fixture switch: the
-// run's owner, or the guarded writer's scope and allocation of the run for a
-// row that is not a named endpoint. It is nil when the row has neither.
+// run's owner when the row has an owner, or else the writer's stamp of the run
+// for a row that is not a named endpoint. It is nil when neither admits it.
 func (f packetFixture) childStamp(table string, row ovsdb.Row) map[string]string {
 	ids, _ := row["external_ids"].(ovsdb.OvsMap)
 	get := func(k string) string {
 		v, _ := ids.GoMap[k].(string)
 		return v
 	}
-	if f.Control != "" && get("owner") == f.Control {
-		return f.owner()
+	if _, ok := ids.GoMap["owner"]; ok {
+		if f.Control != "" && get("owner") == f.Control {
+			return f.owner()
+		}
+		return nil
 	}
 	if name, _ := row["name"].(string); table == "Logical_Switch_Port" &&
 		slices.ContainsFunc(f.endpoints(), func(p ownedPort) bool { return p.name == name }) {
@@ -1014,7 +1017,7 @@ func (l *nlbLab) prepareSwitch(ctx context.Context, r ownedRoot, f packetFixture
 		return switchGuard{keep: fmt.Errorf("keep %s: it holds %d forwarding groups", r, len(fg))}
 	}
 	zero := 0
-	held := ovsdb.Row{"forwarding_groups": ovsdb.OvsSet{GoSet: []any{}}}
+	held := ovsdb.Row{"_uuid": sw["_uuid"], "forwarding_groups": ovsdb.OvsSet{GoSet: []any{}}}
 	var children []ovsdb.Operation
 	for _, c := range switchChildren {
 		set := rawSet(sw[c.column])
@@ -1036,12 +1039,17 @@ func (l *nlbLab) prepareSwitch(ctx context.Context, r ownedRoot, f packetFixture
 				// The name decides which stamp admits a port, so it must not change.
 				cols, want["name"] = append(cols, "name"), got[0]["name"]
 			}
+			if _, owned := stamp["owner"]; !owned {
+				// A row that the writer's stamp admits must not gain an owner.
+				cols, want["external_ids"] = append(cols, "external_ids"), got[0]["external_ids"]
+			}
 			children = append(children, ovsdb.Operation{Op: ovsdb.OperationWait, Table: c.table, Where: []ovsdb.Condition{byID(id), ownerOf(stamp)},
 				Columns: cols, Until: "==", Rows: []ovsdb.Row{want}, Timeout: &zero})
 		}
 	}
-	root := ovsdb.Operation{Op: ovsdb.OperationWait, Table: r.table, Where: append([]ovsdb.Condition{byID(sw["_uuid"])}, r.where()...),
-		Columns: []string{"ports", "acls", "qos_rules", "forwarding_groups"}, Until: "==", Rows: []ovsdb.Row{held}, Timeout: &zero}
+	// The wait selects by name and stamp, so a second matching switch refuses it.
+	root := ovsdb.Operation{Op: ovsdb.OperationWait, Table: r.table, Where: r.where(),
+		Columns: []string{"_uuid", "ports", "acls", "qos_rules", "forwarding_groups"}, Until: "==", Rows: []ovsdb.Row{held}, Timeout: &zero}
 	return switchGuard{waits: append([]ovsdb.Operation{root}, children...),
 		del: &ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table, Where: []ovsdb.Condition{byID(sw["_uuid"])}}}
 }
@@ -1953,9 +1961,13 @@ func TestOVNFixturePacket_CleanupKeepsAnUnsafeEndpoint(t *testing.T) {
 	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the second cleanup leaves the server as the baseline")
 }
 
-// newCleanupCase seeds a packet fixture on a private server with the
-// second ingress when second is set, and returns the server's prior content.
+// newCleanupCase seeds a packet fixture on a private server with the second
+// ingress when second is set, and returns the server's prior content. It skips
+// in a live run.
 func newCleanupCase(t *testing.T, second bool) (*nlbLab, packetFixture, nbContent) {
+	if os.Getenv(nlbHandoffEnv) != "" || os.Getenv(nlbGatewayEnv) != "" {
+		t.Skip("a fault-injection case needs a private Northbound server, not a live run")
+	}
 	h := newOVNCreateHarness(t)
 	h.backendSubnet = h.subnet2ID
 	lab := newNLBLab(h)

@@ -160,7 +160,12 @@ func topologyExact(want ovn.NLBTopology, g ovn.NLBGraph, witness ovn.NLBRouter, 
 		gcs[gc.UUID] = gc
 	}
 
-	wantLSPs := append(slices.Clone(want.TransitPorts), want.TargetPort)
+	// A target switch with no UUID is gone, and with it the service port.
+	gone := p.target.UUID == ""
+	wantLSPs := slices.Clone(want.TransitPorts)
+	if !gone {
+		wantLSPs = append(wantLSPs, want.TargetPort)
+	}
 	if len(lsps) != len(wantLSPs) {
 		return fmt.Errorf("%d switch ports, want %d", len(lsps), len(wantLSPs))
 	}
@@ -211,7 +216,7 @@ func topologyExact(want ovn.NLBTopology, g ovn.NLBGraph, witness ovn.NLBRouter, 
 	if !slices.Contains(p.tenant.Ports, lrps[want.TenantPort.Port.Name].UUID) {
 		return fmt.Errorf("tenant router does not hold its transit port")
 	}
-	if !slices.Contains(p.target.Ports, lsps[want.TargetPort.Name].UUID) {
+	if !gone && !slices.Contains(p.target.Ports, lsps[want.TargetPort.Name].UUID) {
 		return fmt.Errorf("target switch does not hold the service port")
 	}
 	var servicePorts []string

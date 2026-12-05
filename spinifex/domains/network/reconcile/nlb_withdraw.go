@@ -54,7 +54,8 @@ type NLBWithdrawalSource interface {
 	NLBWithdrawal(ctx context.Context) (*NLBWithdrawal, error)
 }
 
-// NLBUnpublisher closes the VIP of wd under grant. recheck reads the
+// NLBUnpublisher closes the VIP of wd under grant and, under a later grant,
+// retires the closed mapping. recheck reads the
 // withdrawal and confirms the grant again; it is called after the unpublisher
 // prepares and before it submits or accepts an earlier unpublish.
 type NLBUnpublisher interface {
@@ -101,8 +102,9 @@ func (r *reconciler) withdrawNLB(ctx context.Context, auth *passAuthority, res *
 // UnpublishNLB removes the owned VIP route and the VIP's responder of the
 // marked mapping and stamps the router unpublished at the marked revision. It
 // keeps the load balancer, the topology, the policy and the reservation. An
-// earlier unpublish at the same revision and allocation is accepted when the
-// VIP is still closed. It reads no target and needs no policy input.
+// earlier unpublish is accepted under its own grant; a newer grant retires the
+// owned graph, and a withdrawn router is accepted when nothing owned remains.
+// It reads no target and needs no policy input.
 func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, grant NLBGrant, recheck func(context.Context) error) error {
 	if err := w.Topology.validateServiceTransit(); err != nil {
 		return err
@@ -150,7 +152,7 @@ func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, g
 	if err != nil {
 		return fmt.Errorf("read owned topology: %w", err)
 	}
-	_, vipRoutes := splitVIPRoutes(graph)
+	graph, vipRoutes := splitVIPRoutes(graph)
 	want := w.vipRoute(scope, c)
 	pub, err := w.readPublication(ctx, c, tenant, want, vipRoutes)
 	if err != nil {
@@ -163,9 +165,16 @@ func (w *GuardedNLBWriter) UnpublishNLB(ctx context.Context, wd NLBWithdrawal, g
 		return fmt.Errorf("%w: attached load balancer has no digest", ErrNLBEvidence)
 	}
 
+	e := nlbRetirement{scope: scope, c: c, router: router, prior: prior, current: current, owned: owned, tenant: tenant,
+		graph: graph, vip: vipRoutes, pub: pub}
 	switch prior.state {
 	case nlbStateUnpublished:
-		return adoptUnpublished(ctx, prior, wd, grant, pub, recheck)
+		if grant.Token.Holder == prior.holder && grant.Token.Generation == prior.generation {
+			return adoptUnpublished(ctx, prior, router, wd, pub, recheck)
+		}
+		return w.retireUnpublished(ctx, e, wd, grant, recheck)
+	case nlbStateWithdrawn:
+		return replayWithdrawn(ctx, e, wd, grant, recheck)
 	case "":
 	default:
 		return fmt.Errorf("%w: service router state %q is not known", ErrNLBEvidence, prior.state)
@@ -231,19 +240,19 @@ func ownedAttachment(router ovn.NLBRouter, owned []ovn.NLBLoadBalancer) (*ovn.NL
 }
 
 // adoptUnpublished accepts an earlier unpublish of wd at its exact marked
-// revision when the grant is the recorded one or newer and the VIP is closed.
-func adoptUnpublished(ctx context.Context, prior routerStamp, wd NLBWithdrawal, grant NLBGrant, pub nlbPublication,
+// revision under the recorded grant when the VIP is closed. A newer grant
+// retires the mapping instead.
+func adoptUnpublished(ctx context.Context, prior routerStamp, router ovn.NLBRouter, wd NLBWithdrawal, pub nlbPublication,
 	recheck func(context.Context) error) error {
-	same := grant.Token.Holder == prior.holder && grant.Token.Generation == prior.generation
 	switch {
 	case !prior.realized():
 		return fmt.Errorf("%w: unpublished service router stamp is partial", ErrNLBEvidence)
 	case prior.revision != wd.OwnerRevision:
 		return fmt.Errorf("%w: service router was unpublished at owner revision %d, not %d", ErrNLBEvidence, prior.revision, wd.OwnerRevision)
-	case !same && grant.Token.Generation <= prior.generation:
-		return fmt.Errorf("%w: grant %d is not newer than %d", ErrNLBOlder, grant.Token.Generation, prior.generation)
 	case !pub.closed():
 		return fmt.Errorf("%w: unpublished service router has a published VIP", ErrNLBEvidence)
+	case len(router.LoadBalancerGroup) != 0:
+		return fmt.Errorf("%w: unpublished service router holds a load balancer group", ErrNLBEvidence)
 	}
 	if err := recheck(ctx); err != nil {
 		return fmt.Errorf("recheck before accepting the unpublish: %w", err)

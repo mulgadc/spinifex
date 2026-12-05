@@ -254,8 +254,8 @@ func (f *fakeReceiver) withProxy(proxy string) *fakeReceiver {
 }
 
 // A committed unpublish whose reply was lost is accepted, without a write,
-// only at its exact revision and allocation, under the same or a newer
-// grant, with the VIP still closed.
+// only at its exact revision and allocation, under the same grant, with the
+// VIP still closed. A newer grant retires it instead.
 func TestGuardedNLBWriter_UnpublishReplay(t *testing.T) {
 	recorded := NLBGrant{Token: kvsync.Token{Holder: "node-1", Generation: 40}, Stream: testStream}
 	retained := func() *fakeReceiver { return unpublishedAt(closedVIP(livePublished()), marked(4), recorded) }
@@ -273,9 +273,7 @@ func TestGuardedNLBWriter_UnpublishReplay(t *testing.T) {
 		want  error
 	}{
 		"same grant, retained effect":   {retained(), marked(4), recorded, nil},
-		"newer grant, retained effect":  {retained(), marked(4), at("node-2", 41), nil},
 		"same grant, no load balancer":  {seedDerived(), marked(4), recorded, nil},
-		"newer grant, no load balancer": {seedDerived(), marked(4), at("node-2", 41), nil},
 		"older grant":                   {retained(), marked(4), at("node-1", 39), ErrNLBOlder},
 		"same generation, other holder": {retained(), marked(4), at("node-2", 40), ErrNLBOlder},
 		"later marked revision":         {retained(), marked(5), recorded, ErrNLBEvidence},
@@ -311,6 +309,7 @@ func TestGuardedNLBWriter_UnpublishReplay(t *testing.T) {
 				assert.Zero(t, rechecks)
 			}
 			assert.Empty(t, tc.rx.unpublished, "replay submits nothing")
+			assert.Empty(t, tc.rx.retired)
 			assert.Empty(t, tc.rx.writes())
 		})
 	}

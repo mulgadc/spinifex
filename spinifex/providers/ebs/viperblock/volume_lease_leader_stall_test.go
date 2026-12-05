@@ -1,0 +1,235 @@
+package viperblock
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
+	natsrole "github.com/mulgadc/spinifex/spinifex/runtime/roles/nats"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/stretchr/testify/require"
+)
+
+// leaseStream is the JetStream stream behind the volume lease bucket.
+const leaseStream = "KV_" + volumeLeaseBucket
+
+// stallCluster is three in-process NATS servers, each storing JetStream on
+// its own device-mapper device that the test can suspend.
+type stallCluster struct {
+	servers []*server.Server
+	devices []string
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func startStallCluster(t *testing.T, dirs, devices []string, logDir string) *stallCluster {
+	t.Helper()
+	ports := make([]int, len(dirs))
+	routes := make([]*url.URL, len(dirs))
+	for i := range dirs {
+		ports[i] = freePort(t)
+		routes[i] = &url.URL{Scheme: "nats-route", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[i]))}
+	}
+	c := &stallCluster{devices: devices}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	for i, dir := range dirs {
+		opts := &server.Options{
+			ServerName: fmt.Sprintf("stall-n%d", i+1),
+			Host:       "127.0.0.1",
+			Port:       -1,
+			JetStream:  true,
+			StoreDir:   dir,
+			NoSigs:     true,
+			LogFile:    filepath.Join(logDir, fmt.Sprintf("n%d.log", i+1)),
+			Cluster:    server.ClusterOpts{Name: "lease-stall", Host: "127.0.0.1", Port: ports[i]},
+			Routes:     routes,
+		}
+		ns, err := server.NewServer(opts)
+		require.NoError(t, err)
+		ns.ConfigureLogger()
+		ns.Start()
+		require.True(t, ns.ReadyForConnections(10*time.Second))
+		// The NATS role runs this beside every server it starts.
+		go natsrole.WatchLeaderStall(ctx, ns, opts)
+		c.servers = append(c.servers, ns)
+	}
+	t.Cleanup(func() {
+		for _, ns := range c.servers {
+			ns.Shutdown()
+		}
+	})
+	return c
+}
+
+// leader is the index of the server leading the lease stream, or -1.
+func (c *stallCluster) leader() int {
+	for i, ns := range c.servers {
+		if ns.JetStreamIsStreamLeader(server.DEFAULT_GLOBAL_ACCOUNT, leaseStream) {
+			return i
+		}
+	}
+	return -1
+}
+
+func dmsetup(t *testing.T, args ...string) {
+	t.Helper()
+	out, err := exec.Command("sudo", append([]string{"-n", "dmsetup"}, args...)...).CombinedOutput()
+	require.NoError(t, err, "dmsetup %v: %s", args, out)
+}
+
+// TestLeaseLeaderStall_DeviceSuspend holds the lease stream leader's store
+// device for longer than lease validity. No lease may be surrendered. It runs
+// only under scripts/lease-leader-stall.sh, which builds the devices.
+func TestLeaseLeaderStall_DeviceSuspend(t *testing.T) {
+	dirsEnv := os.Getenv("SPX_LEASE_STALL_DIRS")
+	if dirsEnv == "" {
+		t.Skip("needs the devices scripts/lease-leader-stall.sh builds")
+	}
+	dirs := strings.Split(dirsEnv, ",")
+	devices := strings.Split(os.Getenv("SPX_LEASE_STALL_DEVICES"), ",")
+	require.Len(t, dirs, 3)
+	require.Len(t, devices, 3)
+	stall, err := strconv.Atoi(os.Getenv("SPX_LEASE_STALL_SECONDS"))
+	require.NoError(t, err)
+
+	clustersize.RedeclareForTest(t, 3)
+	c := startStallCluster(t, dirs, devices, os.Getenv("SPX_LEASE_STALL_LOGS"))
+
+	ctx := t.Context()
+	nc0, err := nats.Connect(c.servers[0].ClientURL())
+	require.NoError(t, err)
+	t.Cleanup(nc0.Close)
+	js0, err := jetstream.New(nc0)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, err := js0.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket: volumeLeaseBucket, TTL: volumeLeaseTTL, History: 1, Replicas: 3,
+		})
+		return err == nil
+	}, 60*time.Second, 500*time.Millisecond, "the lease bucket was never created")
+
+	// One lease store per server, as each host's viperblock talks to its own.
+	var lostMu sync.Mutex
+	var lost []string
+	stores := make([]*volumeLeases, len(c.servers))
+	for i, ns := range c.servers {
+		nc, err := nats.Connect(ns.ClientURL())
+		require.NoError(t, err)
+		t.Cleanup(nc.Close)
+		stores[i], err = newVolumeLeases(ctx, nc, fmt.Sprintf("node-%d", i+1))
+		require.NoError(t, err)
+		stores[i].onLost = func(_ context.Context, volume string, _ leaseLossKind) {
+			lostMu.Lock()
+			lost = append(lost, volume)
+			lostMu.Unlock()
+		}
+	}
+
+	// Spread the confirmations across one renewal interval, as on a live host.
+	const perStore = 6
+	held := 0
+	step := volumeLeaseRenewInterval / (perStore * 3)
+	for v := range perStore {
+		for i, store := range stores {
+			_, err := store.acquire(ctx, fmt.Sprintf("vol-stall-n%d-%02d", i+1, v))
+			require.NoError(t, err)
+			held++
+			<-time.After(step)
+		}
+	}
+	t.Logf("holding %d leases", held)
+
+	leader := c.leader()
+	require.NotEqual(t, -1, leader, "no server leads the lease stream")
+	t.Logf("lease stream leader is %s; suspending %s for %ds", c.servers[leader].Name(), devices[leader], stall)
+
+	var all []*volumeLease
+	for _, store := range stores {
+		store.mu.Lock()
+		for _, lease := range store.held {
+			all = append(all, lease)
+		}
+		store.mu.Unlock()
+	}
+	least := volumeLeaseValidity
+	for _, lease := range all {
+		least = min(least, lease.untilLapse())
+	}
+	// renewedSince counts the leases confirmed by a write sent after at.
+	renewedSince := func(at time.Time) int {
+		n := 0
+		for _, lease := range all {
+			if lease.lastConfirmed().After(at) {
+				n++
+			}
+		}
+		return n
+	}
+
+	start := time.Now()
+	dmsetup(t, "suspend", "--nolockfs", devices[leader])
+	t.Logf("the least validity any lease had left at the suspend: %s", least.Round(time.Millisecond))
+	resumed := false
+	t.Cleanup(func() {
+		if !resumed {
+			_ = exec.Command("sudo", "-n", "dmsetup", "resume", devices[leader]).Run()
+		}
+	})
+
+	// Record where each server says the leadership is while the device is held.
+	hold := time.After(time.Duration(stall) * time.Second)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	seen := ""
+	renewed := 0
+	for over := false; !over; {
+		select {
+		case <-hold:
+			over = true
+		case <-tick.C:
+			var leaders []string
+			for _, ns := range c.servers {
+				if ns.JetStreamIsStreamLeader(server.DEFAULT_GLOBAL_ACCOUNT, leaseStream) {
+					leaders = append(leaders, ns.Name())
+				}
+			}
+			if n := renewedSince(start); n != renewed {
+				t.Logf("+%s leases confirmed by a renewal sent during the stall: %d of %d", time.Since(start).Round(time.Millisecond), n, len(all))
+				renewed = n
+			}
+			if now := strings.Join(leaders, ","); now != seen {
+				t.Logf("+%s servers that report the lease stream leadership: %s", time.Since(start).Round(time.Millisecond), now)
+				seen = now
+			}
+		}
+	}
+	dmsetup(t, "resume", devices[leader])
+	resumed = true
+	t.Logf("+%s device resumed", time.Since(start).Round(time.Millisecond))
+
+	// Give every lease one more validity deadline after the resume.
+	<-time.After(volumeLeaseRenewInterval + volumeLeaseCheckInterval)
+
+	lostMu.Lock()
+	defer lostMu.Unlock()
+	require.Empty(t, lost, "%d of %d leases were surrendered while one store device stalled", len(lost), held)
+}

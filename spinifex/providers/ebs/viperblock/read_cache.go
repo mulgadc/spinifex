@@ -240,9 +240,10 @@ func (cfg *Config) readCacheChargedMB(exclude string) (usedMB int64, cached int)
 
 // startReadCacheLoop keeps the accounts and removes kept caches of volumes not
 // in use here: all of them at start, then hourly those idle for
-// readCacheIdleAge. It runs in its own goroutine, so no reply waits for it.
+// readCacheIdleAge. With the cache off it removes them once, at start.
 func (cfg *Config) startReadCacheLoop(ctx context.Context) {
 	if !cfg.ReadCache {
+		go cfg.sweepReadCache(ctx, 0)
 		return
 	}
 	go func() {

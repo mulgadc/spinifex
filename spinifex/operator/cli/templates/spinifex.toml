@@ -136,12 +136,12 @@ gc_enabled = true
 # so repeated reads do not go to predastore. Each volume gets 25% of its size,
 # from 1 GiB to 16 GiB, and all volumes together use at most 20% of the
 # filesystem. Only encrypted, writable volumes get one. A volume's cache is
-# kept when it is detached, so a restart on this node starts warm. With the
-# cache on, the daemon removes the caches of volumes not in use here when it
-# starts, and every hour those idle for 6 hours. With it off, caches from an
-# earlier period stay on disk. Default false; true turns it on for this node. A
-# working set larger than the cache refills it all the time, which costs more
-# predastore reads and local writes than it saves.
+# kept when it is detached, so a restart on this node starts warm. The daemon
+# removes the caches of volumes not in use here when it starts. With the cache
+# on, it also removes every hour those idle for 6 hours. Default false; true
+# turns it on for this node. A working set larger than the cache refills it
+# all the time, which costs more predastore reads and local writes than it
+# saves.
 #read_cache = false
 #
 # read_cache_dir: where the read cache lives, in a viperblock-read-cache

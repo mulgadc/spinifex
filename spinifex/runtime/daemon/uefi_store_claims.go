@@ -17,6 +17,9 @@ import (
 type clusterHeartbeats struct {
 	kv jetstream.KeyValue
 	js jetstream.JetStream
+	// leaderRead replaces kvstore.LeaderMsgGet when set, so a test can stand in
+	// for a deposed leader's answer.
+	leaderRead func(context.Context, jetstream.JetStream, string, kvstore.MsgGetRequest) (*jetstream.RawStreamMsg, error)
 }
 
 var _ vm.NodeLiveness = clusterHeartbeats{}
@@ -30,7 +33,7 @@ var _ vm.NodeLiveness = clusterHeartbeats{}
 func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time, bool, error) {
 	key := clusterv1.HeartbeatKey(node)
 	if entry, err := h.kv.Get(ctx, key); err == nil {
-		if written, ok := clusterv1.HeartbeatWritten(entry.Value()); ok && clusterv1.LiveAt(written, time.Now()) {
+		if written, ok := clusterv1.HeartbeatWritten(entry.Value()); ok && clusterv1.LiveAt(written.Add(-lastSeenMargin), time.Now()) {
 			return written, true, nil
 		}
 	}
@@ -38,7 +41,11 @@ func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time
 		return time.Time{}, false, fmt.Errorf("read heartbeat for %s: no JetStream client to confirm it with the leader", node)
 	}
 	bucket := clusterv1.ClusterStateBucket
-	msg, err := kvstore.LeaderMsgGet(ctx, h.js, "KV_"+bucket, kvstore.MsgGetRequest{LastFor: "$KV." + bucket + "." + key})
+	read := h.leaderRead
+	if read == nil {
+		read = kvstore.LeaderMsgGet
+	}
+	msg, err := read(ctx, h.js, "KV_"+bucket, kvstore.MsgGetRequest{LastFor: "$KV." + bucket + "." + key})
 	var rev uint64
 	switch {
 	case errors.Is(err, jetstream.ErrMsgNotFound):
@@ -55,7 +62,7 @@ func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time
 			if written, ok = clusterv1.HeartbeatWritten(msg.Data); !ok {
 				return time.Time{}, false, fmt.Errorf("heartbeat for %s cannot be dated", node)
 			}
-			if clusterv1.LiveAt(written, time.Now()) {
+			if clusterv1.LiveAt(written.Add(-lastSeenMargin), time.Now()) {
 				return written, true, nil
 			}
 			found = true
@@ -68,6 +75,11 @@ func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time
 	}
 	return written, found, nil
 }
+
+// lastSeenMargin is how long an unconfirmed beat must still stay live after it
+// is read, so a caller that judges it a moment later on its own clock cannot
+// find it stale; any older beat is confirmed with a check write first.
+const lastSeenMargin = 10 * time.Second
 
 // kvOperationHeader marks a KV stream message that deletes or purges its key.
 const kvOperationHeader = "KV-Operation"

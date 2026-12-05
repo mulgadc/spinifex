@@ -22,11 +22,17 @@ var ErrChanged = errors.New("kvstore: the watched key changed since it was read"
 // a leader with a quorum can store one, so a stored answer wins.
 const confirmGrace = time.Second
 
+// confirmTimeout bounds a whole check, so a check nobody answers, as during a
+// leader election, cannot hold its caller for the caller's whole lifetime.
+const confirmTimeout = 5 * time.Second
+
 // ConfirmUnchanged proves that watchedKey of bucket still has revision rev (0:
 // no record) at the stream leader, by storing a record under checkKey that is
 // conditioned on watchedKey's last revision. Nil means stored; ErrChanged means
 // a server refused it for its revision; any other error means nothing is known.
 func ConfirmUnchanged(ctx context.Context, nc *nats.Conn, bucket, checkKey, watchedKey string, rev uint64) error {
+	ctx, cancel := context.WithTimeout(ctx, confirmTimeout)
+	defer cancel()
 	msg := nats.NewMsg("$KV." + bucket + "." + checkKey)
 	msg.Data = []byte(time.Now().UTC().Format(time.RFC3339Nano))
 	msg.Header.Set(jetstream.ExpectedLastSubjSeqHeader, strconv.FormatUint(rev, 10))
@@ -50,8 +56,7 @@ func ConfirmUnchanged(ctx context.Context, nc *nats.Conn, bucket, checkKey, watc
 		select {
 		case m := <-replies:
 			if len(m.Data) == 0 && m.Header.Get("Status") == "503" {
-				refusal = cmp.Or(refusal, nats.ErrNoResponders)
-				continue
+				return cmp.Or(refusal, nats.ErrNoResponders)
 			}
 			var ack struct {
 				Seq   uint64              `json:"seq"`

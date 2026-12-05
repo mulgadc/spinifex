@@ -62,6 +62,9 @@ func heartbeatStall(t *testing.T, holdLeader, reads bool) {
 	jsm, err := NewJetStreamManager(nc)
 	require.NoError(t, err)
 	require.NoError(t, jsm.InitClusterStateBucket())
+	// The feature-level tick reads the cluster-config bucket on the shared
+	// connection, as on a host, so its waits are part of the case.
+	require.NoError(t, jsm.InitClusterConfigBucket())
 	d := heartbeatDaemon(t, "stalled-node")
 	d.jsManager = jsm
 	d.natsConn = nc

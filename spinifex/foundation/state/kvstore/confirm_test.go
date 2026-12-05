@@ -1,7 +1,9 @@
 package kvstore
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/nats-io/nats.go"
@@ -82,4 +84,23 @@ func TestConfirmUnchanged_OnlyARefusalIsNotAConfirmation(t *testing.T) {
 	require.NoError(t, stale.Flush())
 
 	require.ErrorIs(t, ConfirmUnchanged(ctx, nc, "absent", "check.c", "watched.c", 7), ErrChanged)
+}
+
+// TestConfirmUnchanged_ACheckNobodyAnswersEnds: during an election nobody may
+// answer, and the caller's context can be its whole lifetime.
+func TestConfirmUnchanged_ACheckNobodyAnswersEnds(t *testing.T) {
+	t.Parallel()
+	nc, _ := confirmBucket(t)
+
+	silent, err := nats.Connect(nc.ConnectedUrl())
+	require.NoError(t, err)
+	t.Cleanup(silent.Close)
+	_, err = silent.Subscribe("$KV.absent.check.d", func(*nats.Msg) {})
+	require.NoError(t, err)
+	require.NoError(t, silent.Flush())
+
+	start := time.Now()
+	err = ConfirmUnchanged(t.Context(), nc, "absent", "check.d", "watched.d", 1)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), confirmTimeout+time.Second)
 }

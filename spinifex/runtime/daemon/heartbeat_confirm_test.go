@@ -2,11 +2,9 @@ package daemon
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
-	"sync/atomic"
 	"net/url"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,51 +89,69 @@ func TestAClaimDoesNotActOnAStaleCopyOfALiveOwnersHeartbeat(t *testing.T) {
 	assertVMNotPresent(t, d, "i-1")
 }
 
-// TestLastSeenDoesNotReportAStaleCopyOfALiveNode: the leader read is answered
-// first by a server holding an old beat while the store has a fresh one.
+// staleBeatEntry is an old heartbeat as a lagging replica returns it.
+type staleBeatEntry struct {
+	jetstream.KeyValueEntry
+
+	value []byte
+	rev   uint64
+}
+
+func (e staleBeatEntry) Value() []byte    { return e.value }
+func (e staleBeatEntry) Revision() uint64 { return e.rev }
+
+// staleReadKV answers every direct read with the old beat.
+type staleReadKV struct {
+	jetstream.KeyValue
+
+	entry staleBeatEntry
+}
+
+func (k staleReadKV) Get(context.Context, string) (jetstream.KeyValueEntry, error) {
+	return k.entry, nil
+}
+
+// TestLastSeenDoesNotReportAStaleCopyOfALiveNode: the direct read and the
+// leader read both return an hour-old beat, as from a lagging replica and a
+// deposed leader, while the current leader holds a fresh one. The check write
+// is refused, so LastSeen reports an error and no claim is taken over; the
+// start path's refusal on that error is ADR-0003:S7's "heartbeat unreadable".
 func TestLastSeenDoesNotReportAStaleCopyOfALiveNode(t *testing.T) {
-	_, nc, js := testutil.StartTestJetStream(t)
+	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket, History: 1})
 	require.NoError(t, err)
 	node := "uefi-holder"
-	fresh := fmt.Sprintf(`{"node":%q,"timestamp":%q}`, node, time.Now().UTC().Format(time.RFC3339))
-	for range 3 {
-		_, err = kv.Put(t.Context(), clusterv1.HeartbeatKey(node), []byte(fresh))
-		require.NoError(t, err)
+	beat := func(at time.Time) []byte {
+		return []byte(fmt.Sprintf(`{"node":%q,"timestamp":%q}`, node, at.UTC().Format(time.RFC3339)))
 	}
+	old, err := kv.Put(t.Context(), clusterv1.HeartbeatKey(node), beat(time.Now().Add(-time.Hour)))
+	require.NoError(t, err)
+	_, err = kv.Put(t.Context(), clusterv1.HeartbeatKey(node), beat(time.Now()))
+	require.NoError(t, err)
 
-	// The stale server answers every read of this node's heartbeat at once,
-	// direct or from the leader, with an hour-old beat at revision 1.
-	staleConn, err := nats.Connect(nc.ConnectedUrl())
-	require.NoError(t, err)
-	t.Cleanup(staleConn.Close)
-	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
-	oldBeat := fmt.Sprintf(`{"node":%q,"timestamp":%q}`, node, old)
-	_, err = staleConn.Subscribe("$JS.API.DIRECT.GET.KV_"+clusterv1.ClusterStateBucket+".>", func(m *nats.Msg) {
-		r := nats.NewMsg(m.Reply)
-		r.Header.Set("Nats-Sequence", "1")
-		r.Header.Set("Nats-Subject", "$KV."+clusterv1.ClusterStateBucket+"."+clusterv1.HeartbeatKey(node))
-		r.Header.Set("Nats-Time-Stamp", old)
-		r.Header.Set("Nats-Stream", "KV_"+clusterv1.ClusterStateBucket)
-		r.Data = []byte(oldBeat)
-		_ = staleConn.PublishMsg(r)
-	})
-	require.NoError(t, err)
-	_, err = staleConn.Subscribe("$JS.API.STREAM.MSG.GET.KV_"+clusterv1.ClusterStateBucket, func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), node) {
-			_ = m.Respond([]byte(fmt.Sprintf(`{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","message":{"subject":%q,"seq":1,"data":%q,"time":%q}}`,
-				"$KV."+clusterv1.ClusterStateBucket+"."+clusterv1.HeartbeatKey(node), base64.StdEncoding.EncodeToString([]byte(oldBeat)), old)))
-		}
-	})
-	require.NoError(t, err)
-	require.NoError(t, staleConn.Flush())
-
-	seen, found, err := clusterHeartbeats{kv: kv, js: js}.LastSeen(t.Context(), node)
-	if err == nil {
-		assert.True(t, found && clusterv1.LiveAt(seen, time.Now()), "a live node was reported dead from a stale copy: seen %s found %v", seen, found)
+	stale := staleBeatEntry{value: beat(time.Now().Add(-time.Hour)), rev: old}
+	h := clusterHeartbeats{
+		kv: staleReadKV{KeyValue: kv, entry: stale},
+		js: js,
+		leaderRead: func(context.Context, jetstream.JetStream, string, kvstore.MsgGetRequest) (*jetstream.RawStreamMsg, error) {
+			return &jetstream.RawStreamMsg{Sequence: old, Data: stale.value}, nil
+		},
 	}
+	_, _, err = h.LastSeen(t.Context(), node)
+	require.ErrorIs(t, err, kvstore.ErrChanged, "a stale copy of a live node's heartbeat was not refused")
+
+	// The same old beat, when it really is the latest, is confirmed and counts.
+	h.kv = kv
+	fresh, err := kv.Put(t.Context(), clusterv1.HeartbeatKey(node), stale.value)
+	require.NoError(t, err)
+	h.leaderRead = func(context.Context, jetstream.JetStream, string, kvstore.MsgGetRequest) (*jetstream.RawStreamMsg, error) {
+		return &jetstream.RawStreamMsg{Sequence: fresh, Data: stale.value}, nil
+	}
+	seen, found, err := h.LastSeen(t.Context(), node)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.False(t, clusterv1.LiveAt(seen, time.Now()), "a confirmed hour-old beat is stale")
 }
-
 
 // splitCluster is three in-process servers routed to each other.
 func splitCluster(t *testing.T) []*server.Server {
@@ -188,9 +204,13 @@ func TestAHeartbeatNeedsAQuorumWhicheverServerCarriesIt(t *testing.T) {
 	require.Eventually(t, func() bool { return d.publishHeartbeat() }, 30*time.Second, 200*time.Millisecond,
 		"A and B hold a quorum, so a heartbeat through B counts")
 
+	last := d.rejoin.confirmedAt.Load()
 	servers[1].Shutdown()
 	require.Eventually(t, func() bool { return hb.ConnectedUrl() == servers[0].ClientURL() }, 10*time.Second, 50*time.Millisecond)
+	gap := d.rejoin.unconfirmedFor(time.Now())
 	for range 3 {
 		assert.False(t, d.publishHeartbeat(), "a heartbeat with no quorum must not count")
 	}
+	assert.Equal(t, last, d.rejoin.confirmedAt.Load(), "a failed heartbeat moved the fence clock")
+	assert.Greater(t, d.rejoin.unconfirmedFor(time.Now()), gap, "the fence clock did not keep running without a quorum")
 }

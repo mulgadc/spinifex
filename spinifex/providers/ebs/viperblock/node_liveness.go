@@ -59,6 +59,10 @@ func (l *heartbeatLiveness) bucket(ctx context.Context) (jetstream.KeyValue, err
 	return kv, nil
 }
 
+// lastSeenMargin is how long an unconfirmed beat must still stay live after it
+// is read, so a caller that judges it a moment later cannot find it stale.
+const lastSeenMargin = 10 * time.Second
+
 // LastSeen returns when node last wrote a heartbeat. No record, or one that
 // cannot be dated, is found=false. A beat that is not live, or none, counts
 // only once a conditional check write confirms no newer beat was committed.
@@ -79,7 +83,7 @@ func (l *heartbeatLiveness) LastSeen(ctx context.Context, node string) (time.Tim
 	default:
 		rev = entry.Revision()
 		written, found = clusterv1.HeartbeatWritten(entry.Value())
-		if found && clusterv1.LiveAt(written, time.Now()) {
+		if found && clusterv1.LiveAt(written.Add(-lastSeenMargin), time.Now()) {
 			return written, true, nil
 		}
 	}

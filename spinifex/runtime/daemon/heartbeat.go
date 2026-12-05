@@ -33,7 +33,6 @@ func (d *Daemon) startHeartbeat() {
 		if !d.publishHeartbeat() {
 			retry = time.After(heartbeatRetry)
 		}
-		d.tickFeatureLevel()
 
 		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
@@ -54,6 +53,21 @@ func (d *Daemon) startHeartbeat() {
 				} else if retry == nil {
 					retry = time.After(heartbeatRetry)
 				}
+			}
+		}
+	}()
+
+	// The feature-level tick reads KV on the shared connection and can wait
+	// seconds, so it runs on its own schedule and cannot delay a heartbeat.
+	go func() {
+		d.tickFeatureLevel()
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-ticker.C:
 				d.tickFeatureLevel()
 			}
 		}

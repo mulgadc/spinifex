@@ -1,6 +1,7 @@
 package elbv2
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -677,8 +678,9 @@ func TestGenerateHAProxy_NoServersNoAllBackups(t *testing.T) {
 }
 
 // TestGenerateHAProxyConfig_HealthCheckTimings renders the check timings of a
-// target group: the AWS defaults, custom values, a timeout no longer than the
-// interval, and the default timeout for a record stored without one.
+// target group: the AWS defaults, custom values, the default timeout for a
+// record stored without one, and no check timeout where a check could then
+// last longer than the interval.
 func TestGenerateHAProxyConfig_HealthCheckTimings(t *testing.T) {
 	t.Parallel()
 	custom := HealthCheckConfig{Path: "/", Matcher: "200", IntervalSeconds: 10, TimeoutSeconds: 3, HealthyThreshold: 4, UnhealthyThreshold: 3}
@@ -686,15 +688,18 @@ func TestGenerateHAProxyConfig_HealthCheckTimings(t *testing.T) {
 	long.TimeoutSeconds = 120
 	unset := custom
 	unset.TimeoutSeconds = 0
+	tight := custom
+	tight.IntervalSeconds, tight.TimeoutSeconds = 6, 5
 	for name, c := range map[string]struct {
 		hc      HealthCheckConfig
 		timeout string
 		server  string
 	}{
-		"defaults":          {DefaultHealthCheck(), "    timeout check 5s\n", " check inter 30s fall 2 rise 5\n"},
-		"custom":            {custom, "    timeout check 3s\n", " check inter 10s fall 3 rise 4\n"},
-		"longer than inter": {long, "    timeout check 10s\n", " check inter 10s fall 3 rise 4\n"},
-		"timeout unset":     {unset, "    timeout check 5s\n", " check inter 10s fall 3 rise 4\n"},
+		"defaults":           {DefaultHealthCheck(), "timeout check 5s", " check inter 30s fall 2 rise 5\n"},
+		"custom":             {custom, "timeout check 3s", " check inter 10s fall 3 rise 4\n"},
+		"timeout unset":      {unset, "timeout check 5s", " check inter 10s fall 3 rise 4\n"},
+		"longer than inter":  {long, "", " check inter 10s fall 3 rise 4\n"},
+		"connect plus check": {tight, "", " check inter 6s fall 3 rise 4\n"},
 	} {
 		tgArn := "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/t-tg/tg-t"
 		listeners := []*ListenerRecord{{
@@ -707,8 +712,14 @@ func TestGenerateHAProxyConfig_HealthCheckTimings(t *testing.T) {
 		}}
 		config, _, err := GenerateHAProxyConfigWithCerts(&LoadBalancerRecord{LoadBalancerID: "lb-t"}, listeners, tgByArn, nil, "10.0.1.5", nil)
 		require.NoError(t, err, name)
-		assert.Contains(t, config, "    balance roundrobin\n"+c.timeout, name)
-		assert.Equal(t, 1, strings.Count(config, "timeout check"), name)
+		assert.Contains(t, config, fmt.Sprintf("    timeout connect %ds\n", haproxyConnectTimeout), name)
+		if c.timeout == "" {
+			assert.NotContains(t, config, "timeout check", name)
+			assert.Contains(t, config, "    balance roundrobin\n    option httpchk\n", name)
+		} else {
+			assert.Contains(t, config, "    balance roundrobin\n    "+c.timeout+"\n    option httpchk\n", name)
+			assert.Equal(t, 1, strings.Count(config, "timeout check"), name)
+		}
 		assert.Contains(t, config, "server srv_i-a_8080 10.0.1.10:8080"+c.server, name)
 	}
 }

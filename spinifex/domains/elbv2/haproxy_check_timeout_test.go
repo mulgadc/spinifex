@@ -1,3 +1,5 @@
+//go:build linux
+
 package elbv2
 
 import (
@@ -16,7 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,8 +27,8 @@ import (
 )
 
 // TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout runs haproxy on the
-// rendered ALB config with two answering targets, then makes one accept and
-// never answer, as a target on an isolated host does, while a client probes.
+// rendered ALB config with two answering targets, then makes the kernel drop
+// SYNs to one, as for a target on an isolated host, while a client probes.
 func TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout(t *testing.T) {
 	if _, err := exec.LookPath("haproxy"); err != nil {
 		t.Skip("haproxy is not installed")
@@ -41,19 +43,9 @@ func TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(healthy.Close)
-	var silenced atomic.Bool
-	release := make(chan struct{})
-	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if silenced.Load() {
-			<-release
-			return
-		}
-		_, _ = io.WriteString(w, "ok")
-	}))
-	t.Cleanup(silent.Close)
-	t.Cleanup(func() { close(release) })
+	silent := newDroppingTarget(t)
 
-	const interval, timeout, fall = 4, 1, 3
+	const interval, timeout, fall = 8, 2, 2
 	tgArn := "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/hc-tg/tg-hc"
 	tg := &TargetGroupRecord{
 		TargetGroupArn: tgArn,
@@ -66,7 +58,7 @@ func TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout(t *testing.T) {
 		},
 		Targets: []Target{
 			{Id: "i-healthy", Port: int64(healthy.Listener.Addr().(*net.TCPAddr).Port), PrivateIP: "127.0.0.1", HealthState: TargetHealthHealthy},
-			{Id: "i-silent", Port: int64(silent.Listener.Addr().(*net.TCPAddr).Port), PrivateIP: "127.0.0.1", HealthState: TargetHealthHealthy},
+			{Id: "i-silent", Port: int64(silent.port()), PrivateIP: "127.0.0.1", HealthState: TargetHealthHealthy},
 		},
 	}
 	silentName := targetServerName(tg, tg.Targets[1])
@@ -93,9 +85,9 @@ func TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout(t *testing.T) {
 	require.Eventually(t, func() bool {
 		row := haproxyServerStat(sock, silentName)
 		return row != nil && row["status"] == "UP" && row["check_health"] == strconv.Itoa(2+fall-1)
-	}, 30*time.Second, 50*time.Millisecond, "the target never became fully healthy")
+	}, 40*time.Second, 50*time.Millisecond, "the target never became fully healthy")
 
-	silenced.Store(true)
+	silent.drop(t)
 	start := time.Now()
 
 	// A client sends a request every 250 ms through the frontend and records
@@ -161,12 +153,107 @@ func TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout(t *testing.T) {
 	t.Logf("silent target: check_status %s, check_duration %d ms, down %s after it went silent, last failed client request sent at %s",
 		row["check_status"], ms, downAt.Round(time.Millisecond), last.Round(time.Millisecond))
 
-	assert.Less(t, ms, timeout*1000+500, "a failed check must end at the target group's timeout, not at the interval")
+	connect := min(haproxyConnectTimeout, interval)
+	assert.Equal(t, "L4TOUT", row["check_status"], "the check must time out on connect")
+	assert.Less(t, ms, connect*1000+500, "a check must end at the connect timeout, not at the interval")
 	// HAProxy starts each check inter after the last one ended, so fall failed
-	// checks end at most fall x (interval + timeout) after the silence.
-	bound := time.Duration(fall*(interval+timeout))*time.Second + 2*time.Second
+	// checks end at most fall x (interval + connect) after the silence.
+	bound := time.Duration(fall*(interval+connect))*time.Second + 2*time.Second
 	assert.Less(t, last, bound, "clients reached the silent target for too long")
 	assert.Less(t, last, downAt+time.Second, "a client request reached the silent target after it left rotation")
+}
+
+// droppingTarget serves HTTP until drop; then it stops accepting and cuts its
+// accept queue to one entry, so the kernel drops new SYNs to it.
+type droppingTarget struct {
+	ln      *net.TCPListener
+	srv     *http.Server
+	dropped chan struct{}
+	closed  chan struct{}
+	held    []net.Conn
+	mu      sync.Mutex
+}
+
+func newDroppingTarget(t *testing.T) *droppingTarget {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	d := &droppingTarget{ln: ln, dropped: make(chan struct{}), closed: make(chan struct{})}
+	d.srv = &http.Server{
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	d.srv.SetKeepAlivesEnabled(false)
+	go func() { _ = d.srv.Serve(d) }()
+	t.Cleanup(func() {
+		_ = d.srv.Close()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, c := range d.held {
+			_ = c.Close()
+		}
+	})
+	return d
+}
+
+func (d *droppingTarget) port() int { return d.ln.Addr().(*net.TCPAddr).Port }
+
+// Accept hands connections to the server until drop, then holds the one in
+// flight unanswered and accepts nothing more.
+func (d *droppingTarget) Accept() (net.Conn, error) {
+	select {
+	case <-d.dropped:
+		<-d.closed
+		return nil, net.ErrClosed
+	default:
+	}
+	c, err := d.ln.Accept()
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-d.dropped:
+		d.mu.Lock()
+		d.held = append(d.held, c)
+		d.mu.Unlock()
+		<-d.closed
+		return nil, net.ErrClosed
+	default:
+		return c, nil
+	}
+}
+
+func (d *droppingTarget) Close() error {
+	select {
+	case <-d.closed:
+	default:
+		close(d.closed)
+	}
+	return d.ln.Close()
+}
+
+func (d *droppingTarget) Addr() net.Addr { return d.ln.Addr() }
+
+// drop stops answering and fills the accept queue, then checks that a new
+// connect gets no answer.
+func (d *droppingTarget) drop(t *testing.T) {
+	t.Helper()
+	close(d.dropped)
+	raw, err := d.ln.SyscallConn()
+	require.NoError(t, err)
+	var lerr error
+	require.NoError(t, raw.Control(func(fd uintptr) { lerr = syscall.Listen(int(fd), 0) }))
+	require.NoError(t, lerr)
+	for range 8 {
+		c, err := net.DialTimeout("tcp", d.ln.Addr().String(), 300*time.Millisecond)
+		if err != nil {
+			return
+		}
+		d.mu.Lock()
+		d.held = append(d.held, c)
+		d.mu.Unlock()
+	}
+	t.Fatal("the kernel still completes connects to the dropped target")
 }
 
 func freeTCPPort(t *testing.T) int {

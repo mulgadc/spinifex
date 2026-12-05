@@ -19,6 +19,7 @@ const leaseMsgGetSubject = "$JS.API.STREAM.MSG.GET.KV_" + volumeLeaseBucket
 // stalled local store would hold every request on that connection, renewals too.
 type leaderReadKV struct {
 	jetstream.KeyValue
+
 	nc *nats.Conn
 }
 

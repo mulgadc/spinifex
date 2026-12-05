@@ -76,7 +76,8 @@ func TestCreateDBInstance_DefaultGroupFreesADeadClientInsideTheBound(t *testing.
 }
 
 // A customer group still decides the values, even ones that release a dead
-// client later than the platform bound.
+// client later than the platform bound. PostgreSQL reads a leading 0 as octal,
+// so the value the API parsed reaches the guest as plain decimal.
 func TestCreateDBInstance_CustomerGroupOverridesTheKeepaliveDefaults(t *testing.T) {
 	t.Parallel()
 	h := newCreateHarness(t, testBaseDomain)
@@ -85,7 +86,7 @@ func TestCreateDBInstance_CustomerGroupOverridesTheKeepaliveDefaults(t *testing.
 	_, err = h.svc.ModifyDBParameterGroup(t.Context(), modifyParameters(testParameterGroup,
 		parameter("tcp_keepalives_idle", "3600", ""),
 		parameter("tcp_keepalives_interval", "60", ""),
-		parameter("tcp_keepalives_count", "5", ""),
+		parameter("tcp_keepalives_count", "08", ""),
 	), testAccountID)
 	require.NoError(t, err)
 
@@ -97,5 +98,5 @@ func TestCreateDBInstance_CustomerGroupOverridesTheKeepaliveDefaults(t *testing.
 	values := resolvedValues(h.record(t, testDBInstanceID).Bootstrap.ResolvedParameters)
 	assert.Equal(t, "3600", values["tcp_keepalives_idle"])
 	assert.Equal(t, "60", values["tcp_keepalives_interval"])
-	assert.Equal(t, "5", values["tcp_keepalives_count"])
+	assert.Equal(t, "8", values["tcp_keepalives_count"])
 }

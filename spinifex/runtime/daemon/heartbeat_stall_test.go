@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,6 +65,8 @@ func heartbeatStall(t *testing.T, holdLeader, reads bool) {
 	d := heartbeatDaemon(t, "stalled-node")
 	d.jsManager = jsm
 	d.natsConn = nc
+	// As configured on a host: the daemon dials its own server.
+	d.config.NATS.Host = strings.TrimPrefix(c.Servers[held].ClientURL(), "nats://")
 	dctx, cancel := context.WithCancel(ctx)
 	t.Cleanup(cancel)
 	d.ctx = dctx

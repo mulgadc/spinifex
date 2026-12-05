@@ -258,6 +258,9 @@ The check asks the owner's viperblockd over the per-node `unsealed` verb with a 
 Independently, a node that finds another node's dirty marker on a volume refuses to open it when that node's daemon heartbeat (`heartbeat.<node>` in the cluster-state bucket) is under 60 seconds old.
 It also refuses when the heartbeat cannot be read or no heartbeat source is wired, and the refusal maps to the held-elsewhere error that recovery retries.
 A previous owner that has stopped heartbeating is opened over with a warning, as before.
+A heartbeat that is not live, or no heartbeat, counts as stopped only after a check write proves it: a record under `heartcheck.<node>` conditioned on the heartbeat key's last revision being the one read, which only a quorum leader can store (`kvstore.ConfirmUnchanged`). A lagging replica or a deposed leader can return an older beat, and then the check is refused and the open is refused too. The recovery claim and the UEFI and snapshot claims use the same check before they take over from a node.
+
+Each daemon writes its heartbeat on a NATS connection of its own (`connectHeartbeat`), so a KV read that the local replica answers inline on the daemon's main connection cannot hold the heartbeat up while that replica's store is stalled. A failed heartbeat is sent again after 2 seconds. The isolation fence still stops volumeless guests after 30 seconds without an acknowledged heartbeat.
 The heartbeat age is compared across node clocks, so the 60 second window is also the clock-skew allowance.
 
 EKS control-plane recovery treats both refusals, capacity and held-elsewhere, as retryable: it keeps retrying the stopped member and does not count them against its restart attempts.

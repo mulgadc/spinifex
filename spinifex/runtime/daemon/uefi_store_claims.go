@@ -25,8 +25,8 @@ var _ vm.NodeLiveness = clusterHeartbeats{}
 // a failed read, or an entry that cannot be dated, is an error, because a beat
 // that exists may be a live node's.
 //
-// A replica that lags can only answer with an older beat, so a live one is
-// returned as read and anything else is read again from the stream leader.
+// A live beat is returned as read; anything else is read from the leader and,
+// if still not live, confirmed with a conditional check write before it counts.
 func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time, bool, error) {
 	key := clusterv1.HeartbeatKey(node)
 	if entry, err := h.kv.Get(ctx, key); err == nil {
@@ -39,20 +39,34 @@ func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time
 	}
 	bucket := clusterv1.ClusterStateBucket
 	msg, err := kvstore.LeaderMsgGet(ctx, h.js, "KV_"+bucket, kvstore.MsgGetRequest{LastFor: "$KV." + bucket + "." + key})
-	if errors.Is(err, jetstream.ErrMsgNotFound) {
-		return time.Time{}, false, nil
-	}
-	if err != nil {
+	var rev uint64
+	switch {
+	case errors.Is(err, jetstream.ErrMsgNotFound):
+	case err != nil:
 		return time.Time{}, false, fmt.Errorf("read heartbeat for %s from the leader: %w", node, err)
+	default:
+		rev = msg.Sequence
 	}
-	if op := msg.Header.Get(kvOperationHeader); op == "DEL" || op == "PURGE" {
-		return time.Time{}, false, nil
+	found := false
+	var written time.Time
+	if err == nil {
+		if op := msg.Header.Get(kvOperationHeader); op != "DEL" && op != "PURGE" {
+			var ok bool
+			if written, ok = clusterv1.HeartbeatWritten(msg.Data); !ok {
+				return time.Time{}, false, fmt.Errorf("heartbeat for %s cannot be dated", node)
+			}
+			if clusterv1.LiveAt(written, time.Now()) {
+				return written, true, nil
+			}
+			found = true
+		}
 	}
-	written, ok := clusterv1.HeartbeatWritten(msg.Data)
-	if !ok {
-		return time.Time{}, false, fmt.Errorf("heartbeat for %s cannot be dated", node)
+	// A deposed or lagging server can answer with an old beat or none; only a
+	// quorum leader stores this check, and only if no beat came after rev.
+	if err := kvstore.ConfirmUnchanged(ctx, h.js.Conn(), bucket, clusterv1.HeartbeatCheckKey(node), key, rev); err != nil {
+		return time.Time{}, false, fmt.Errorf("confirm the heartbeat for %s is still stale: %w", node, err)
 	}
-	return written, true, nil
+	return written, found, nil
 }
 
 // kvOperationHeader marks a KV stream message that deletes or purges its key.

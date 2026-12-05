@@ -8,6 +8,7 @@ import (
 	"time"
 
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -59,20 +60,33 @@ func (l *heartbeatLiveness) bucket(ctx context.Context) (jetstream.KeyValue, err
 }
 
 // LastSeen returns when node last wrote a heartbeat. No record, or one that
-// cannot be dated, is found=false: the daemon's bucket expires a node's entry
-// once it has been silent long enough.
+// cannot be dated, is found=false. A beat that is not live, or none, counts
+// only once a conditional check write confirms no newer beat was committed.
 func (l *heartbeatLiveness) LastSeen(ctx context.Context, node string) (time.Time, bool, error) {
 	kv, err := l.bucket(ctx)
 	if err != nil {
 		return time.Time{}, false, err
 	}
-	entry, err := kv.Get(ctx, clusterv1.HeartbeatKey(node))
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return time.Time{}, false, nil
-	}
-	if err != nil {
+	key := clusterv1.HeartbeatKey(node)
+	var rev uint64
+	var written time.Time
+	found := false
+	entry, err := kv.Get(ctx, key)
+	switch {
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+	case err != nil:
 		return time.Time{}, false, fmt.Errorf("read heartbeat for %s: %w", node, err)
+	default:
+		rev = entry.Revision()
+		written, found = clusterv1.HeartbeatWritten(entry.Value())
+		if found && clusterv1.LiveAt(written, time.Now()) {
+			return written, true, nil
+		}
 	}
-	written, ok := clusterv1.HeartbeatWritten(entry.Value())
-	return written, ok, nil
+	// A lagging replica or a deposed leader can answer with an old beat; only
+	// a quorum leader stores this check, and only if no beat came after rev.
+	if err := kvstore.ConfirmUnchanged(ctx, l.nc, clusterv1.ClusterStateBucket, clusterv1.HeartbeatCheckKey(node), key, rev); err != nil {
+		return time.Time{}, false, fmt.Errorf("confirm the heartbeat for %s is still stale: %w", node, err)
+	}
+	return written, found, nil
 }

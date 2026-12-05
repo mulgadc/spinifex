@@ -88,6 +88,9 @@ type JetStreamManager struct {
 	records       *kvstore.Store[vm.InstanceRecord] // i.<id>, instance-state bucket
 	termRecords   *kvstore.Store[vm.InstanceRecord] // i.<id>, terminated bucket
 	clusterKV     jetstream.KeyValue                // spinifex-cluster-state
+	// heartbeatJS writes heartbeats on a connection that carries nothing else,
+	// so a read the local replica serves inline cannot hold them up.
+	heartbeatJS jetstream.JetStream
 	clusterConfig *kvstore.Bucket                   // spinifex-cluster-config
 	uefiStores    *uefistore.Store                  // spinifex-uefi-stores
 	obs           KVSyncObserver
@@ -297,8 +300,38 @@ func (m *JetStreamManager) WriteHeartbeat(h *Heartbeat) error {
 	if err != nil {
 		return err
 	}
-	_, err = m.clusterKV.Put(context.Background(), clusterv1.HeartbeatKey(h.Node), data)
+	if m.heartbeatJS == nil {
+		_, err = m.clusterKV.Put(context.Background(), clusterv1.HeartbeatKey(h.Node), data)
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), heartbeatWriteTimeout)
+	defer cancel()
+	_, err = m.heartbeatJS.Publish(ctx, "$KV."+ClusterStateBucket+"."+clusterv1.HeartbeatKey(h.Node), data)
 	return err
+}
+
+// ConfirmHeartbeatUnchanged stores a check record conditioned on node's
+// heartbeat still being at rev (0: none), which only a quorum leader can do
+// and only if no heartbeat came after. A stale read is acted on only then.
+func (m *JetStreamManager) ConfirmHeartbeatUnchanged(ctx context.Context, node string, rev uint64) error {
+	if m.js == nil || m.clusterKV == nil {
+		return errors.New("cluster state KV not initialized")
+	}
+	return kvstore.ConfirmUnchanged(ctx, m.js.Conn(), m.clusterKV.Bucket(), clusterv1.HeartbeatCheckKey(node), clusterv1.HeartbeatKey(node), rev)
+}
+
+// heartbeatWriteTimeout bounds one heartbeat write on its own connection.
+const heartbeatWriteTimeout = 5 * time.Second
+
+// SetHeartbeatConn writes heartbeats over nc from now on. It publishes to the
+// key's subject without binding the bucket, so it sends nothing but writes.
+func (m *JetStreamManager) SetHeartbeatConn(nc *nats.Conn) error {
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	m.heartbeatJS = js
+	return nil
 }
 
 // ReadHeartbeat reads the heartbeat entry for the given node from the cluster-state KV.

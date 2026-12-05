@@ -2218,6 +2218,47 @@ func TestOVNFixturePacket_CleanupKeepsASwitchWithPolicyRows(t *testing.T) {
 	}
 }
 
+// A writer-stamped switch port that takes a free endpoint name after the
+// cleanup's reads makes the root transaction refuse and change nothing,
+// because a named endpoint needs the run's owner.
+func TestOVNFixturePacket_CleanupRefusesALateEndpointRename(t *testing.T) {
+	lab, f, baseline := newCleanupCase(t, false)
+	require.NotEmpty(t, f.Scope)
+	require.NotEmpty(t, f.Allocation)
+	sw := lab.oneRow("Logical_Switch", f.RoutedSwitch)
+	rp := lab.oneRow("Logical_Switch_Port", f.RoutedRouter+"-sw")
+	ids := rp["external_ids"].(ovsdb.OvsMap).GoMap
+	writer := map[any]any{}
+	for k, v := range f.writer() {
+		writer[k] = v
+	}
+	lab.setIDs("Logical_Switch_Port", rp["_uuid"], writer)
+	rename := func(name string) {
+		lab.must(ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: "Logical_Switch_Port",
+			Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: rp["_uuid"]}},
+			Row:   ovsdb.Row{"name": name}})
+	}
+	var after nbContent
+	lab.beforeRootDelete = func() {
+		lab.beforeRootDelete = nil
+		rename(f.RoutedClient)
+		after = lab.content(t.Context())
+	}
+	t.Logf("writer-stamped port %v on %s %v takes %s", rp["_uuid"], f.RoutedSwitch, sw["_uuid"], f.RoutedClient)
+
+	assert.ErrorContains(t, lab.teardown(t.Context(), f), "delete owned roots", "the root transaction refuses")
+	require.NotNil(t, after, "the root hook ran")
+	assert.Empty(t, lab.content(t.Context()).changes(after), "the refused transaction changes nothing after the rename")
+	lab.assertHolds(sw["_uuid"], []any{rp["_uuid"]})
+
+	if len(lab.rawRows("Logical_Switch_Port", "_uuid", rp["_uuid"])) == 1 {
+		rename(f.RoutedRouter + "-sw")
+		lab.setIDs("Logical_Switch_Port", rp["_uuid"], ids)
+	}
+	require.NoError(t, lab.teardown(t.Context(), f))
+	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+}
+
 // A second switch with the name and owner of a fixture switch stays. Before
 // the cleanup's reads, the cleanup keeps both; after them, it deletes only
 // the switch that it read.

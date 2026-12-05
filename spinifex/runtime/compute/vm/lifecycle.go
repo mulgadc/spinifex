@@ -227,7 +227,12 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	// fails, unmounting seals the untouched backend and keeps the launch from
 	// exposing a writer that snapshots would classify as available.
 	if stateErr := m.markAttachedVolumesInUse(instance); stateErr != nil {
-		if unmountErr := m.unmountVolumes(ctx, instance); unmountErr != nil {
+		release := func() error { return m.unmountVolumes(ctx, instance) }
+		if instance.FenceRelaunching() {
+			// A seal would clear the dirty markers the next restart in place needs.
+			release = func() error { return m.deps.VolumeMounter.Abandon(ctx, instance, "fenced restart rollback") }
+		}
+		if unmountErr := release(); unmountErr != nil {
 			return errors.Join(
 				fmt.Errorf("persist attached volume state: %w", stateErr),
 				fmt.Errorf("rollback mounted volumes: %w", unmountErr),

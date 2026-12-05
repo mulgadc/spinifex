@@ -153,6 +153,16 @@ type VM struct {
 	// persisted, so a crash during the teardown leaves the journal unchanged.
 	superseded atomic.Bool `json:"-"`
 
+	// fenceSettled marks a guest this process stopped with a volume fence, once
+	// the fence has shown QEMU gone and removed its taps. Never persisted.
+	fenceSettled atomic.Bool `json:"-"`
+
+	// fenceRelaunching is set while that guest restarts in place.
+	fenceRelaunching atomic.Bool `json:"-"`
+
+	// stopAfterRelaunch records a stop that arrived during that restart.
+	stopAfterRelaunch atomic.Bool `json:"-"`
+
 	// DesiredState is the state this instance has been asked to be in, as
 	// opposed to Status, which is the state it is observed to be in.
 	DesiredState DesiredState `json:"desired_state,omitempty"`
@@ -366,6 +376,18 @@ func (v *VM) ResetNodeLocalState() {
 	v.QMPClient = &qmp.QMPClient{}
 	v.EBSRequests.Mu = sync.Mutex{}
 	v.ENIRequests.Mu = sync.Mutex{}
+}
+
+// FenceRelaunching reports whether a guest a volume fence stopped is being
+// restarted in place, which a failed mount rolls back without a seal.
+func (v *VM) FenceRelaunching() bool {
+	return v.fenceRelaunching.Load()
+}
+
+// StopAfterRelaunch records a stop that arrived while that restart runs. The
+// caller holds the manager lock and has seen FenceRelaunching.
+func (v *VM) StopAfterRelaunch() {
+	v.stopAfterRelaunch.Store(true)
 }
 
 // IsTerminationProtected reports whether the instance was launched with

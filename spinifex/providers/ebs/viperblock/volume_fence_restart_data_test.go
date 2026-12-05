@@ -68,10 +68,9 @@ func nbdCopy(t *testing.T, args ...string) {
 	require.NoErrorf(t, err, "nbdcopy %v: %s", args, out)
 }
 
-// A restart in place after a fence opens the volume again on the node that
-// fenced it. Whether the fence was a stalled lease or the unsealed teardown a
-// failed restart rolls back with, the marker still names this node and the new
-// export serves the data written and flushed before it.
+// A restart in place opens the volume again on the node that fenced it. After a
+// stalled lease or an unsealed rollback, the marker still names this node and
+// the new export serves the data written and flushed before the fence.
 func TestVolumeFence_SameNodeRepublishServesTheDataWrittenBeforeTheFence(t *testing.T) {
 	var skew atomic.Int64
 	cases := map[string]func(t *testing.T, cfg *Config, provider ebsprovider.EBSProvider, volumeID string){

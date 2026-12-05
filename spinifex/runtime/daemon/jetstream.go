@@ -776,6 +776,29 @@ func (m *JetStreamManager) ReassertAssignment(instanceID, nodeID string) error {
 	})
 }
 
+// RecordStopIntent writes a customer's stop into the record of an instance
+// whose guest is already down, under a compare-and-set that requires the record
+// to name nodeID. An absent record has nothing to override and is not an error.
+func (m *JetStreamManager) RecordStopIntent(ctx context.Context, instanceID, nodeID string) error {
+	if m.records == nil {
+		return errors.New("KV bucket not initialized")
+	}
+	err := m.records.Mutate(ctx, instanceRecordKey(instanceID), func(record *vm.InstanceRecord) (bool, error) {
+		if record.Status.LastNode != nodeID {
+			return false, errRecordHeldElsewhere
+		}
+		if record.Spec.DesiredState == vm.DesiredStopped {
+			return false, nil
+		}
+		record.Spec.DesiredState = vm.DesiredStopped
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
 // ReleaseRecoveredInstance hands a claimed record back to the node it was taken
 // from, after a launch this node could not complete.
 //

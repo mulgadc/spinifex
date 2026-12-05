@@ -33,10 +33,9 @@ func IsolationFenced(projection *ec2.Instance) bool {
 // stopped. It reads the projection because that is where the fence writes the
 // reason, and both the node's own VM and the cluster record carry one.
 //
-// It exists to keep a fenced instance out of every automatic relaunch. A fence
-// deliberately does not seal, so the volumes it leaves behind are a state
-// nothing has proven mountable, and relaunching is how that becomes permanent.
-// Restarting one is an operator's decision made against the volumes.
+// It keeps a fenced instance out of every automatic relaunch but one. A fence
+// does not seal, so only the node that fenced it, still named by every dirty
+// marker, may restart it (RelaunchVolumeFenced); otherwise the operator decides.
 func VolumeFenced(projection *ec2.Instance) bool {
 	if projection == nil || projection.StateReason == nil {
 		return false
@@ -152,10 +151,14 @@ func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason str
 	slog.ErrorContext(ctx, msg, append([]any{"instanceId", instance.ID, "reason", reason}, attrs...)...)
 
 	m.goroutineWg.Go(func() {
-		m.killFencedQEMU(ctx, instance)
+		killed := m.killFencedQEMU(ctx, instance)
 		m.dropUEFIWriter(instance.ID, "fence", true)
 		cleanupTaps(instance)
-		m.Inspect(instance, func(v *VM) { v.LastNode = m.deps.NodeID })
+		// Only a guest shown gone, with its taps removed, may restart in place.
+		m.Inspect(instance, func(v *VM) {
+			v.LastNode = m.deps.NodeID
+			v.fenceSettled.Store(killed)
+		})
 		if err := m.writeRunningState(); err != nil {
 			slog.ErrorContext(ctx, "FenceVolume: failed to persist state after fencing",
 				"instanceId", instance.ID, "err", err)
@@ -264,4 +267,87 @@ func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
 		})
 	})
 	return true
+}
+
+// CanRelaunchVolumeFenced reports whether instance is a guest this process
+// stopped with a volume fence and may restart in place: in error, wanted
+// running here, its teardown finished, and no restart or teardown under way.
+func (m *Manager) CanRelaunchVolumeFenced(instance *VM) bool {
+	eligible := false
+	m.Inspect(instance, func(v *VM) { eligible = volumeFenceRelaunchable(v) })
+	return eligible
+}
+
+// volumeFenceRelaunchable is CanRelaunchVolumeFenced under the manager lock.
+func volumeFenceRelaunchable(v *VM) bool {
+	return v.Status == StateError && VolumeFenced(v.Instance) && v.fenceSettled.Load() &&
+		v.DesiredState == DesiredRunning && !v.superseded.Load() && !v.fenceRelaunching.Load()
+}
+
+// RelaunchVolumeFenced restarts in place a guest a volume fence stopped, once
+// the caller has shown the record and every dirty marker still name this node.
+// The mount takes each lease again by compare-and-set; a failure stays fenced.
+func (m *Manager) RelaunchVolumeFenced(instance *VM) bool {
+	var reason *ec2.StateReason
+	eligible := false
+	m.Inspect(instance, func(v *VM) {
+		eligible = volumeFenceRelaunchable(v)
+		if eligible {
+			reason = v.Instance.StateReason
+			v.stopAfterRelaunch.Store(false)
+			v.fenceRelaunching.Store(true)
+		}
+	})
+	if !eligible {
+		return false
+	}
+	if err := m.transitionWithPrecheck(instance, StatePending); err != nil {
+		slog.Error("Could not move a volume-fenced instance to pending", "instanceId", instance.ID, "err", err)
+		m.Inspect(instance, func(v *VM) {
+			if v.Status == StatePending {
+				v.Status = StateError
+			}
+			v.fenceRelaunching.Store(false)
+		})
+		return false
+	}
+	m.goroutineWg.Go(func() {
+		m.finishVolumeFencedRelaunch(instance, reason, m.Run(context.Background(), instance))
+	})
+	return true
+}
+
+// finishVolumeFencedRelaunch settles a restart RelaunchVolumeFenced started.
+// A failed launch goes back to StateError with the fence reason, so the next
+// pass may try again; a stop that arrived during a launch that ran is done now.
+func (m *Manager) finishVolumeFencedRelaunch(instance *VM, reason *ec2.StateReason, runErr error) {
+	if runErr != nil {
+		slog.Error("Restart of a volume-fenced instance failed; the next reconcile tries again",
+			"instanceId", instance.ID, "err", runErr)
+		// The launch clears the reason before it can fail; the next pass needs it.
+		m.Inspect(instance, func(v *VM) { v.Instance.StateReason = reason })
+		if err := m.transitionWithPrecheck(instance, StateError); err != nil {
+			slog.Error("Could not return a failed restart to error", "instanceId", instance.ID, "err", err)
+		}
+		m.Inspect(instance, func(v *VM) {
+			v.fenceRelaunching.Store(false)
+			v.stopAfterRelaunch.Store(false)
+		})
+		return
+	}
+
+	stop := false
+	m.Inspect(instance, func(v *VM) {
+		v.fenceRelaunching.Store(false)
+		v.fenceSettled.Store(false)
+		stop = v.stopAfterRelaunch.Swap(false) && v.Status == StateRunning
+	})
+	if !stop {
+		return
+	}
+	slog.Info("Stopping a restarted instance: a stop arrived during its restart", "instanceId", instance.ID)
+	if err := m.Stop(instance.ID); err != nil {
+		slog.Error("Could not stop an instance a stop arrived for during its restart",
+			"instanceId", instance.ID, "err", err)
+	}
 }

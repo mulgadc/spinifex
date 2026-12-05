@@ -190,7 +190,7 @@ func newVolumeLeases(ctx context.Context, nc *nats.Conn, owner string) (*volumeL
 	if err != nil {
 		return nil, fmt.Errorf("volume lease bucket: %w", err)
 	}
-	return &volumeLeases{kv: kv, owner: owner, held: make(map[string]*volumeLease)}, nil
+	return &volumeLeases{kv: &leaderReadKV{KeyValue: kv, nc: nc}, owner: owner, held: make(map[string]*volumeLease)}, nil
 }
 
 // newVolumeLeasesWaiting is newVolumeLeases for a daemon that is starting. On a

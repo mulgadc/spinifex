@@ -114,10 +114,9 @@ func (w *leaderStallWatch) run(ctx context.Context, every time.Duration) {
 	}
 }
 
-// kvProbe writes one key of a KV bucket through an in-process connection.
-// Each write expects the sequence of the last one, as a lease renewal's
-// conditional update does: the check that such a write needs is where a
-// stall waits. It publishes to the key's subject, so it binds nothing first.
+// kvProbe publishes one KV key through an in-process connection, binding
+// nothing first. Each write expects the last one's sequence, as a renewal's
+// conditional update does, because that check is where a stalled store waits.
 type kvProbe struct {
 	connect func() (*nats.Conn, error)
 	subject string

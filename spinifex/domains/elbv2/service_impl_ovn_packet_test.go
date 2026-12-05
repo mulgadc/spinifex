@@ -2027,30 +2027,49 @@ func (l *nlbLab) assertHolds(sw any, ports []any) {
 	}
 }
 
-// An endpoint port that another owner takes before the cleanup stays on its
-// switch. The cleanup keeps that switch, removes every other root, and
-// reports it. With the owner restored, the next cleanup leaves the baseline.
+// An endpoint port that another owner takes, or that carries only the
+// writer's stamp of the run, stays on its switch. The cleanup keeps that
+// switch, removes every other root, and reports it.
 func TestOVNFixturePacket_CleanupKeepsAReownedEndpoint(t *testing.T) {
-	lab, f, baseline := newCleanupCase(t, false)
-	client := lab.oneRow("Logical_Switch_Port", f.RoutedClient)
-	sw := lab.oneRow("Logical_Switch", f.RoutedSwitch)
-	ports := rawSet(sw["ports"])
-	require.Contains(t, ports, client["_uuid"])
-	ids := client["external_ids"].(ovsdb.OvsMap).GoMap
-	lab.setIDs("Logical_Switch_Port", client["_uuid"], withIDs(ids, "owner", "nlbfx-foreign"))
-	t.Logf("re-owned endpoint %s %v on %s %v", f.RoutedClient, client["_uuid"], f.RoutedSwitch, sw["_uuid"])
+	for _, change := range []string{"foreign_owner", "writer_stamp_only"} {
+		t.Run(change, func(t *testing.T) {
+			lab, f, baseline := newCleanupCase(t, false)
+			client := lab.oneRow("Logical_Switch_Port", f.RoutedClient)
+			sw := lab.oneRow("Logical_Switch", f.RoutedSwitch)
+			ports := rawSet(sw["ports"])
+			require.Contains(t, ports, client["_uuid"])
+			ids := client["external_ids"].(ovsdb.OvsMap).GoMap
+			if change == "foreign_owner" {
+				lab.setIDs("Logical_Switch_Port", client["_uuid"], withIDs(ids, "owner", "nlbfx-foreign"))
+			} else {
+				require.NotEmpty(t, f.Scope)
+				require.NotEmpty(t, f.Allocation)
+				lab.setIDs("Logical_Switch_Port", client["_uuid"], f.writerIDs())
+			}
+			t.Logf("%s endpoint %s %v on %s %v", change, f.RoutedClient, client["_uuid"], f.RoutedSwitch, sw["_uuid"])
 
-	assert.Error(t, lab.teardown(t.Context(), f), "the cleanup reports the switch that it keeps")
-	lab.assertHolds(sw["_uuid"], ports)
-	left, err := lab.owned(t.Context(), f)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"Logical_Switch " + f.RoutedSwitch}, left, "only the switch that holds the port stays")
+			assert.Error(t, lab.teardown(t.Context(), f), "the cleanup reports the switch that it keeps")
+			lab.assertHolds(sw["_uuid"], ports)
+			left, err := lab.owned(t.Context(), f)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"Logical_Switch " + f.RoutedSwitch}, left, "only the switch that holds the port stays")
 
-	if len(lab.rawRows("Logical_Switch_Port", "_uuid", client["_uuid"])) == 1 {
-		lab.setIDs("Logical_Switch_Port", client["_uuid"], ids)
+			if len(lab.rawRows("Logical_Switch_Port", "_uuid", client["_uuid"])) == 1 {
+				lab.setIDs("Logical_Switch_Port", client["_uuid"], ids)
+			}
+			require.NoError(t, lab.teardown(t.Context(), f))
+			assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+		})
 	}
-	require.NoError(t, lab.teardown(t.Context(), f))
-	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+}
+
+// writerIDs is the writer's stamp of the run as a raw external IDs value.
+func (f packetFixture) writerIDs() map[any]any {
+	out := map[any]any{}
+	for k, v := range f.writer() {
+		out[k] = v
+	}
+	return out
 }
 
 // A port of another owner on a fixture switch stays, with the fixture port
@@ -2233,11 +2252,7 @@ func TestOVNFixturePacket_CleanupRefusesALateEndpointRename(t *testing.T) {
 	sw := lab.oneRow("Logical_Switch", f.RoutedSwitch)
 	rp := lab.oneRow("Logical_Switch_Port", f.RoutedRouter+"-sw")
 	ids := rp["external_ids"].(ovsdb.OvsMap).GoMap
-	writer := map[any]any{}
-	for k, v := range f.writer() {
-		writer[k] = v
-	}
-	lab.setIDs("Logical_Switch_Port", rp["_uuid"], writer)
+	lab.setIDs("Logical_Switch_Port", rp["_uuid"], f.writerIDs())
 	rename := func(name string) {
 		lab.must(ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: "Logical_Switch_Port",
 			Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: rp["_uuid"]}},
@@ -2264,19 +2279,70 @@ func TestOVNFixturePacket_CleanupRefusesALateEndpointRename(t *testing.T) {
 	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
 }
 
-// A second switch with the name and owner of a fixture switch stays. Before
-// the cleanup's reads, the cleanup keeps both; after them, it deletes only
-// the switch that it read.
+// A switch port with the writer's stamp of the run and another owner stays.
+// The owner wins over the stamp before the cleanup's reads, and an owner that
+// the port gains after them makes the root transaction refuse.
+func TestOVNFixturePacket_CleanupKeepsAForeignOwnerOverTheWriterStamp(t *testing.T) {
+	for _, when := range []string{"before", "late"} {
+		t.Run(when, func(t *testing.T) {
+			lab, f, baseline := newCleanupCase(t, false)
+			require.NotEmpty(t, f.Scope)
+			require.NotEmpty(t, f.Allocation)
+			sw := lab.oneRow("Logical_Switch", f.RoutedSwitch)
+			rp := lab.oneRow("Logical_Switch_Port", f.RoutedRouter+"-sw")
+			ids := rp["external_ids"].(ovsdb.OvsMap).GoMap
+			lab.setIDs("Logical_Switch_Port", rp["_uuid"], f.writerIDs())
+			foreign := withIDs(f.writerIDs(), "owner", "nlbfx-foreign")
+			var after nbContent
+			if when == "before" {
+				lab.setIDs("Logical_Switch_Port", rp["_uuid"], foreign)
+			} else {
+				lab.beforeRootDelete = func() {
+					lab.beforeRootDelete = nil
+					lab.setIDs("Logical_Switch_Port", rp["_uuid"], foreign)
+					after = lab.content(t.Context())
+				}
+			}
+			t.Logf("%s: writer-stamped port %v on %s %v gains a foreign owner", when, rp["_uuid"], f.RoutedSwitch, sw["_uuid"])
+
+			err := lab.teardown(t.Context(), f)
+			if when == "before" {
+				assert.ErrorContains(t, err, "keep Logical_Switch "+f.RoutedSwitch)
+				left, lerr := lab.owned(t.Context(), f)
+				require.NoError(t, lerr)
+				assert.Equal(t, []string{"Logical_Switch " + f.RoutedSwitch}, left, "only the switch that holds the port stays")
+			} else {
+				assert.ErrorContains(t, err, "delete owned roots", "the root transaction refuses")
+				require.NotNil(t, after, "the root hook ran")
+				assert.Empty(t, lab.content(t.Context()).changes(after), "the refused transaction changes nothing after the late edit")
+			}
+			lab.assertHolds(sw["_uuid"], []any{rp["_uuid"]})
+
+			if len(lab.rawRows("Logical_Switch_Port", "_uuid", rp["_uuid"])) == 1 {
+				lab.setIDs("Logical_Switch_Port", rp["_uuid"], ids)
+			}
+			require.NoError(t, lab.teardown(t.Context(), f))
+			assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+		})
+	}
+}
+
+// A second switch with the name and owner of a fixture switch stays, and so
+// does the fixture switch. One that appears after the cleanup's reads makes
+// the root transaction refuse, so a later cleanup cannot take it for the run's.
 func TestOVNFixturePacket_CleanupKeepsASameNameSwitch(t *testing.T) {
 	for _, when := range []string{"before", "late"} {
 		t.Run(when, func(t *testing.T) {
 			lab, f, baseline := newCleanupCase(t, false)
 			sw := lab.oneRow("Logical_Switch", f.ExternalSW)
+			rp := lab.oneRow("Logical_Switch_Port", f.SNATPort+"-sw")
 			var dup any
+			var after nbContent
 			add := func() {
 				res := lab.must(ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "Logical_Switch",
 					Row: ovsdb.Row{"name": f.ExternalSW, "external_ids": ovsdb.OvsMap{GoMap: map[any]any{"owner": f.Control}}}})
 				dup = res[0].UUID
+				after = lab.content(t.Context())
 				t.Logf("same-name switch %v next to %v", dup, sw["_uuid"])
 			}
 			if when == "before" {
@@ -2295,8 +2361,12 @@ func TestOVNFixturePacket_CleanupKeepsASameNameSwitch(t *testing.T) {
 				assert.ErrorContains(t, err, "2 switches match")
 				assert.Len(t, lab.rawRows("Logical_Switch", "_uuid", sw["_uuid"]), 1, "the fixture switch stays")
 			} else {
-				assert.ErrorContains(t, err, "owned rows remain")
-				assert.Empty(t, lab.rawRows("Logical_Switch", "_uuid", sw["_uuid"]), "the fixture switch that was read goes")
+				assert.ErrorContains(t, err, "delete owned roots", "the root transaction refuses")
+				assert.Empty(t, lab.content(t.Context()).changes(after), "the refused transaction changes nothing after the insert")
+				lab.assertHolds(sw["_uuid"], []any{rp["_uuid"]})
+				assert.ErrorContains(t, lab.teardown(t.Context(), f), "2 switches match", "the next cleanup keeps both switches")
+				assert.Len(t, lab.rawRows("Logical_Switch", "_uuid", dup), 1, "the same-name switch stays after the next cleanup")
+				lab.assertHolds(sw["_uuid"], []any{rp["_uuid"]})
 			}
 
 			lab.must(ovsdb.Operation{Op: ovsdb.OperationDelete, Table: "Logical_Switch",

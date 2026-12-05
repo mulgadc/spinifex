@@ -138,8 +138,10 @@ gc_enabled = true
 # filesystem. Only encrypted, writable volumes get one. A volume's cache is
 # kept when it is detached, so a restart on this node starts warm. The daemon
 # removes the caches of volumes not in use here when it starts, and every hour
-# those idle for 6 hours. Default true; false turns it off on this node.
-#read_cache = true
+# those idle for 6 hours. Default false; true turns it on for this node. A
+# working set larger than the cache refills it all the time, which costs more
+# predastore reads and local writes than it saves.
+#read_cache = false
 #
 # read_cache_dir: where the read cache lives, in a viperblock-read-cache
 # subdirectory. Unset uses wal_base_dir, or base_dir when that is unset.

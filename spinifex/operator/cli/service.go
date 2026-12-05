@@ -336,7 +336,7 @@ var viperblockStartCmd = &cobra.Command{
 			gcEnabled = *nodeConfig.Viperblock.GCEnabled
 		}
 
-		readCache := nodeConfig.Viperblock.ReadCache == nil || *nodeConfig.Viperblock.ReadCache
+		readCache := nodeConfig.Viperblock.ReadCacheEnabled()
 
 		encryptionKeyFile := nodeConfig.Viperblock.EncryptionKeyFile
 		if envKey := viper.GetString("viperblock-encryption-key-file"); envKey != "" {

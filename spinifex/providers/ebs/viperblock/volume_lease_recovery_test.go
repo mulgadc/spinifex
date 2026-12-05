@@ -182,3 +182,51 @@ func TestVolumeLease_TheNATSRoleGuardsThisBucket(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, volumeLeaseBucket, natsrole.LeaderStallBucket)
 }
+
+// TestVolumeLease_ReadsComeFromTheStreamLeader: a lease read gives what
+// KeyValue.Get gives, without a direct get that the local replica answers.
+func TestVolumeLease_ReadsComeFromTheStreamLeader(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	leases := newTestLeases(t, natsURL, "node-a")
+	read, ok := leases.kv.(*leaderReadKV)
+	require.True(t, ok, "the lease store does not read through the stream leader")
+
+	// A watcher on the two read subjects sees which one the lease read used.
+	watch, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(watch.Close)
+	seen := make(chan string, 8)
+	for _, subj := range []string{leaseMsgGetSubject, "$JS.API.DIRECT.GET.KV_" + volumeLeaseBucket + ".>"} {
+		_, err := watch.Subscribe(subj, func(m *nats.Msg) { seen <- m.Subject })
+		require.NoError(t, err)
+	}
+	require.NoError(t, watch.Flush())
+
+	rev, err := read.Put(t.Context(), "vol-leaderread", []byte("one"))
+	require.NoError(t, err)
+	got, err := read.Get(t.Context(), "vol-leaderread")
+	require.NoError(t, err)
+	require.NoError(t, watch.Flush())
+	select {
+	case subj := <-seen:
+		assert.Equal(t, leaseMsgGetSubject, subj, "the lease read was a direct get")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease read sent no STREAM.MSG.GET")
+	}
+	for len(seen) > 0 {
+		<-seen
+	}
+	direct, err := read.KeyValue.Get(t.Context(), "vol-leaderread")
+	require.NoError(t, err)
+	assert.Equal(t, direct.Value(), got.Value())
+	assert.Equal(t, rev, got.Revision())
+	assert.Equal(t, direct.Revision(), got.Revision())
+
+	require.NoError(t, read.Delete(t.Context(), "vol-leaderread"))
+	_, err = read.Get(t.Context(), "vol-leaderread")
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "a deleted lease read as present")
+	_, err = read.Get(t.Context(), "vol-neverwritten")
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}

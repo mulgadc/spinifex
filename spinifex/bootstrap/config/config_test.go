@@ -922,6 +922,29 @@ gc_enabled = true
 	assert.True(t, *n.Viperblock.GCEnabled)
 }
 
+func TestLoadConfig_ViperblockReadCacheIsOptIn(t *testing.T) {
+	cases := []struct {
+		name, section string
+		want          bool
+	}{
+		{"unset", "", false},
+		{"false", "[nodes.n1.viperblock]\nread_cache = false\n", false},
+		{"true", "[nodes.n1.viperblock]\nread_cache = true\n", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resetViper(t)
+			path := filepath.Join(t.TempDir(), "spinifex.toml")
+			toml := "node = \"n1\"\n\n[nodes.n1]\nregion = \"us-east-1\"\n\n" + c.section
+			require.NoError(t, os.WriteFile(path, []byte(toml), 0600))
+
+			cfg, err := LoadConfig(path)
+			require.NoError(t, err)
+			assert.Equal(t, c.want, cfg.Nodes["n1"].Viperblock.ReadCacheEnabled())
+		})
+	}
+}
+
 func TestParseEndpoints(t *testing.T) {
 	cases := []struct {
 		name string

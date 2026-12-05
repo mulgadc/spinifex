@@ -229,4 +229,22 @@ func TestVolumeLease_ReadsComeFromTheStreamLeader(t *testing.T) {
 	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "a deleted lease read as present")
 	_, err = read.Get(t.Context(), "vol-neverwritten")
 	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+
+	// Create, as acquire uses it: over a delete marker, then over a live entry.
+	for len(seen) > 0 {
+		<-seen
+	}
+	_, err = read.Create(t.Context(), "vol-leaderread", []byte("two"))
+	require.NoError(t, err, "a create over a delete marker was refused")
+	_, err = read.Create(t.Context(), "vol-leaderread", []byte("three"))
+	require.ErrorIs(t, err, jetstream.ErrKeyExists, "a create over a live lease was not refused as held")
+	// Each refused first write is followed by one read of the last record.
+	for range 2 {
+		select {
+		case subj := <-seen:
+			assert.Equal(t, leaseMsgGetSubject, subj, "a create read the lease with a direct get")
+		case <-time.After(5 * time.Second):
+			t.Fatal("a create sent no STREAM.MSG.GET")
+		}
+	}
 }

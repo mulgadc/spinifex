@@ -3,6 +3,7 @@ package viperblock
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -46,13 +47,45 @@ func (e *leaderEntry) Operation() jetstream.KeyValueOp { return jetstream.KeyVal
 // Get is the last record of key. A delete or purge marker is reported as
 // jetstream.ErrKeyNotFound, as KeyValue.Get does.
 func (k *leaderReadKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
-	req, err := json.Marshal(map[string]string{"last_by_subj": "$KV." + volumeLeaseBucket + "." + key})
+	entry, removed, err := k.last(ctx, key)
 	if err != nil {
 		return nil, err
 	}
+	if removed {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	return entry, nil
+}
+
+// Create writes key only if it has no live record, as KeyValue.Create does,
+// but reads a delete or purge marker through the leader, not a direct get.
+func (k *leaderReadKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	if len(opts) > 0 {
+		return 0, fmt.Errorf("create lease %s: options are not supported", key)
+	}
+	rev, err := k.Update(ctx, key, value, 0)
+	if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
+		return rev, err
+	}
+	entry, removed, lerr := k.last(ctx, key)
+	if lerr == nil && removed {
+		rev, err = k.Update(ctx, key, value, entry.revision)
+		if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
+			return rev, err
+		}
+	}
+	return 0, fmt.Errorf("%w: %w", err, jetstream.ErrKeyExists)
+}
+
+// last is key's last record, and whether it is a delete or purge marker.
+func (k *leaderReadKV) last(ctx context.Context, key string) (*leaderEntry, bool, error) {
+	req, err := json.Marshal(map[string]string{"last_by_subj": "$KV." + volumeLeaseBucket + "." + key})
+	if err != nil {
+		return nil, false, err
+	}
 	reply, err := k.nc.RequestWithContext(ctx, leaseMsgGetSubject, req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var resp struct {
 		Error   *jetstream.APIError `json:"error"`
@@ -64,24 +97,25 @@ func (k *leaderReadKV) Get(ctx context.Context, key string) (jetstream.KeyValueE
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(reply.Data, &resp); err != nil {
-		return nil, fmt.Errorf("read lease %s: %w", key, err)
+		return nil, false, fmt.Errorf("read lease %s: %w", key, err)
 	}
 	switch {
 	case resp.Error != nil && resp.Error.ErrorCode == jetstream.JSErrCodeMessageNotFound:
-		return nil, jetstream.ErrKeyNotFound
+		return nil, false, jetstream.ErrKeyNotFound
 	case resp.Error != nil:
-		return nil, resp.Error
+		return nil, false, resp.Error
 	case resp.Message == nil:
-		return nil, fmt.Errorf("read lease %s: no message in the reply", key)
+		return nil, false, fmt.Errorf("read lease %s: no message in the reply", key)
 	}
+	entry := &leaderEntry{key: key, value: resp.Message.Data, revision: resp.Message.Seq, created: resp.Message.Time}
 	if len(resp.Message.Hdrs) > 0 {
 		hdr, err := nats.DecodeHeadersMsg(resp.Message.Hdrs)
 		if err != nil {
-			return nil, fmt.Errorf("read lease %s: headers: %w", key, err)
+			return nil, false, fmt.Errorf("read lease %s: headers: %w", key, err)
 		}
 		if op := hdr.Get("KV-Operation"); op == "DEL" || op == "PURGE" {
-			return nil, jetstream.ErrKeyNotFound
+			return entry, true, nil
 		}
 	}
-	return &leaderEntry{key: key, value: resp.Message.Data, revision: resp.Message.Seq, created: resp.Message.Time}, nil
+	return entry, false, nil
 }

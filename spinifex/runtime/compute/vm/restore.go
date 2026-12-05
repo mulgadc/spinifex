@@ -109,7 +109,7 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		instance.QMPClient = &qmp.QMPClient{}
 		drainRelaunch := false
 
-		if m.holdIsolationFenced(instance) {
+		if m.holdIsolationFenced(instance) || m.holdUnfinishedFencedRestart(instance) {
 			continue
 		}
 
@@ -310,6 +310,27 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 	slog.Info("Retrying recovery-failed instance",
 		"instance", instance.ID, "restartCount", instance.Health.RestartCount,
 		"failures", instance.Health.CrashCount, "lastReason", instance.Health.LastCrashReason)
+	return true
+}
+
+// holdUnfinishedFencedRestart returns a fenced restart that the daemon stopped
+// before its guest ran to StateError with its fence reason, so restore never
+// relaunches it without the dirty-marker check. A guest still running is kept.
+func (m *Manager) holdUnfinishedFencedRestart(instance *VM) bool {
+	if !VolumeFenced(instance.Instance) || isInstanceProcessRunning(instance) {
+		return false
+	}
+	switch instance.Status {
+	case StatePending, StateProvisioning, StateRunning:
+	default:
+		return false
+	}
+	instance.Status = StateError
+	slog.Warn("A restart in place of a fenced instance did not finish; it stays stopped for the operator",
+		"instance", instance.ID)
+	if m.deps.Hooks.OnInstanceRecovering != nil {
+		m.deps.Hooks.OnInstanceRecovering(instance)
+	}
 	return true
 }
 

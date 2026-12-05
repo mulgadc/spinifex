@@ -3,9 +3,11 @@ package vm
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -126,4 +128,70 @@ func TestFinishVolumeFencedRelaunch_StopsTheGuestOnlyWhenAStopArrived(t *testing
 			assert.NotContains(t, rt.targets(instance.ID), StateStopping)
 		}
 	}
+}
+
+// A restart that the daemon stopped before its guest ran keeps the fence
+// reason, so restore holds it in error rather than relaunching it unchecked.
+func TestRestore_HoldsAnUnfinishedFencedRestart(t *testing.T) {
+	for _, status := range []InstanceState{StatePending, StateRunning} {
+		m, _, rc := classifyTestManager(t)
+		instance := &VM{ID: "i-restarting", Status: status, InstanceType: "t3.micro",
+			Instance: &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String(fenceStateReasonCode)}}}
+		m.Replace(map[string]*VM{instance.ID: instance})
+
+		assert.Empty(t, m.classifyRestoredInstances(), "a relaunch here would skip the dirty-marker check")
+		assert.Equal(t, StateError, m.Status(instance))
+		assert.True(t, VolumeFenced(instance.Instance))
+		assert.Zero(t, rc.adopted["t3.micro"])
+	}
+}
+
+// The launch of a fenced restart keeps the fence reason, so a state write
+// during it cannot publish the guest as an ordinary one.
+func TestRelaunchVolumeFenced_KeepsTheReasonWhileTheLaunchRuns(t *testing.T) {
+	m, _, mounter, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	var during *ec2.StateReason
+	mounter.onMount = func(v *VM) { during = v.Instance.StateReason }
+	mounter.mountErr = errors.New("lease held by node-2")
+
+	require.True(t, m.RelaunchVolumeFenced(instance))
+	m.goroutineWg.Wait()
+
+	require.NotNil(t, during)
+	assert.Equal(t, fenceStateReasonCode, aws.StringValue(during.Code))
+}
+
+// A failed restart kills a QEMU it may have started and gives the exports up
+// unsealed, so the next pass does not find the guest still running.
+func TestRelaunchVolumeFenced_FailedRestartReleasesWhatItStarted(t *testing.T) {
+	m, _, mounter, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	leftover := stubGuest(t, instance.ID)
+
+	require.True(t, m.RelaunchVolumeFenced(instance))
+	m.goroutineWg.Wait()
+
+	assert.Eventually(t, func() bool { return hostprocess.ProcessExited(leftover.Process.Pid) }, time.Second, 10*time.Millisecond,
+		"a QEMU left by the failed launch is stopped")
+	mounter.mu.Lock()
+	assert.Contains(t, mounter.abandoned, instance.ID, "the exports are given up without a seal")
+	mounter.mu.Unlock()
+	assert.True(t, m.CanRelaunchVolumeFenced(instance), "with the guest shown gone, the next pass may try again")
+}
+
+// Once a restart has claimed the guest, a detach can no longer treat it as a
+// stopped, fenced guest whose disks it may pull without an unplug.
+func TestDetachVolume_RefusesAGuestAFencedRestartClaimed(t *testing.T) {
+	m, _, mounter, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	release := make(chan struct{})
+	mounter.onMount = func(*VM) { <-release }
+
+	require.True(t, m.RelaunchVolumeFenced(instance))
+	_, err := m.DetachVolume(t.Context(), instance.ID, "vol-1", "/dev/sdf", false)
+	close(release)
+	m.goroutineWg.Wait()
+
+	assert.ErrorIs(t, err, ErrInvalidTransition)
 }

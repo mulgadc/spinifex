@@ -1447,7 +1447,7 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 		// A fenced instance shows stopped, and AWS answers a stop of a stopped
 		// instance with success. The fence reason stays; the stop is recorded so
 		// that no restart in place undoes it.
-		if !isTerminate && v.Status == vm.StateError && vm.VolumeFenced(v.Instance) {
+		if !isTerminate && v.Status == vm.StateError && vm.VolumeFenced(v.Instance) && !v.FenceRelaunching() {
 			v.DesiredState = vm.DesiredStopped
 			alreadyStopped, recordStop = true, true
 			return
@@ -1458,7 +1458,7 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 		}
 		// A restart in place of a fenced guest is under way; it stops the guest
 		// once its launch returns.
-		if !isTerminate && v.Status == vm.StatePending && v.FenceRelaunching() {
+		if !isTerminate && (v.Status == vm.StatePending || v.Status == vm.StateError) && v.FenceRelaunching() {
 			v.DesiredState = vm.DesiredStopped
 			v.StopAfterRelaunch()
 			recordStop, stopAfterRestart = true, true

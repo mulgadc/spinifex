@@ -127,3 +127,51 @@ func TestAStopDuringAFencedRestartIsHonoured(t *testing.T) {
 	})
 	assert.False(t, mgr.CanRelaunchVolumeFenced(instance), "a guest the customer stopped is not restarted")
 }
+
+// A stop that arrives after the restart claimed the guest but before it reached
+// pending is deferred like one during pending, never answered as a no-op.
+func TestAStopAsAFencedRestartStartsIsDeferred(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	mounter := &blockingMounter{entered: make(chan struct{}), release: make(chan struct{})}
+	close(mounter.release)
+	mgr := vm.NewManager()
+	claimed, proceed := make(chan struct{}), make(chan struct{})
+	transition := func(v *vm.VM, target vm.InstanceState) error {
+		if target == vm.StatePending {
+			close(claimed)
+			<-proceed
+		}
+		mgr.Inspect(v, func(v *vm.VM) { v.Status = target })
+		return nil
+	}
+	mgr.SetDeps(vm.Deps{NodeID: "node-1", VolumeMounter: mounter, TransitionState: transition})
+	instance := &vm.VM{ID: "i-fenced", Status: vm.StateRunning, DesiredState: vm.DesiredRunning,
+		Instance:    &ec2.Instance{},
+		EBSRequests: vm.EBSRequests{Requests: []vm.EBSRequest{{Name: "vol-root"}}}}
+	mgr.Insert(instance)
+	guest := exec.Command("sleep", "300")
+	require.NoError(t, guest.Start())
+	exited := make(chan struct{})
+	go func() { _ = guest.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = guest.Process.Kill(); <-exited })
+	require.NoError(t, hostprocess.WritePidFile(instance.ID, guest.Process.Pid))
+	mgr.FenceVolume(t.Context(), "vol-root", "volume lease moved to unknown")
+	mgr.WaitForBackgroundWork()
+
+	started := make(chan bool, 1)
+	go func() { started <- mgr.RelaunchVolumeFenced(instance) }()
+	<-claimed
+	require.Equal(t, vm.StateError, mgr.Status(instance), "the restart has claimed the guest but not moved it yet")
+	rec := &recordingStopIntent{}
+	svc := &InstanceServiceImpl{vmMgr: mgr, stopIntent: rec}
+
+	err := svc.StopOrTerminateInstance(t.Context(), instance, stopCommand)
+	close(proceed)
+	require.True(t, <-started)
+	mgr.WaitForBackgroundWork()
+
+	require.NoError(t, err, "the stop is accepted and carried out after the launch, not answered as already stopped")
+	assert.Equal(t, []string{"i-fenced"}, rec.calls())
+	mgr.Inspect(instance, func(v *vm.VM) { assert.Equal(t, vm.DesiredStopped, v.DesiredState) })
+	assert.False(t, mgr.CanRelaunchVolumeFenced(instance))
+}

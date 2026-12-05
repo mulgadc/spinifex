@@ -163,9 +163,13 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	// A reason left by the stop, or by a restore that found this node could not
 	// schedule the instance, describes a state the instance is now leaving.
 	// Clearing it here keeps the node the only writer of the field.
+	// A fenced restart keeps its reason until the guest runs, so a restore that
+	// finds it unfinished holds it rather than relaunching it unchecked.
 	m.Inspect(instance, func(v *VM) {
 		if v.Instance != nil {
-			v.Instance.StateReason = nil
+			if !v.fenceRelaunching.Load() {
+				v.Instance.StateReason = nil
+			}
 			v.Instance.StateTransitionReason = nil
 		}
 	})

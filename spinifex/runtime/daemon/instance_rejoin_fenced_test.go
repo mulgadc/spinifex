@@ -297,11 +297,13 @@ func TestAFencedRestartRollbackDoesNotSeal(t *testing.T) {
 	m.WaitForBackgroundWork()
 
 	provider.mu.Lock()
-	require.Len(t, provider.unpublish, 1, "the volume published before the refusal is rolled back")
+	require.NotEmpty(t, provider.unpublish, "the volume published before the refusal is rolled back")
 	rolledBack := provider.unpublish[0]
+	for _, req := range provider.unpublish {
+		assert.True(t, req.NoSeal, "a seal would clear the marker the next restart needs: %s", req.VolumeID)
+	}
 	provider.mu.Unlock()
 	assert.Equal(t, "vol-root", rolledBack.VolumeID)
-	assert.True(t, rolledBack.NoSeal, "a seal would clear the marker the next restart needs")
 	assert.Equal(t, vm.StateError, m.Status(instance))
 	m.Inspect(instance, func(v *vm.VM) { assert.True(t, vm.VolumeFenced(v.Instance), "a failed restart keeps the fence reason") })
 

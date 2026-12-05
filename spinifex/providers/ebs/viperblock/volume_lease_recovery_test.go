@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	natsrole "github.com/mulgadc/spinifex/spinifex/runtime/roles/nats"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,4 +90,62 @@ func TestVolumeLease_AStoreThatRecoversBeforeTheDeadlineKeepsTheLease(t *testing
 	}
 	assert.False(t, lease.expiredLocally(), "the lease is past its deadline with a store that answers")
 	assert.True(t, lease.lastConfirmed().After(was), "no renewal reached the recovered store before the deadline")
+}
+
+// refusingKV refuses every update at once, as a client whose NATS server is
+// restarting is refused, and counts the attempts.
+type refusingKV struct {
+	jetstream.KeyValue
+
+	mu    sync.Mutex
+	calls int
+}
+
+func (k *refusingKV) Update(context.Context, string, []byte, uint64) (uint64, error) {
+	k.mu.Lock()
+	k.calls++
+	k.mu.Unlock()
+	return 0, nats.ErrNoResponders
+}
+
+func (k *refusingKV) attempts() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.calls
+}
+
+// TestVolumeLease_AStoreThatRefusesAtOnceIsNotRetriedInATightLoop: a failed
+// renewal is retried before the next check, but no sooner than the floor.
+func TestVolumeLease_AStoreThatRefusesAtOnceIsNotRetriedInATightLoop(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	leases := newTestLeases(t, natsURL, "node-a")
+	leases.checkEvery = 10 * time.Millisecond
+
+	lease, err := leases.acquire(t.Context(), "vol-refusesatonce")
+	require.NoError(t, err)
+	stopRenewals(lease)
+
+	kv := &refusingKV{KeyValue: leases.kv}
+	leases.kv = kv
+	lease.mu.Lock()
+	lease.confirmed = time.Now().Add(-volumeLeaseRenewInterval)
+	lease.done = make(chan struct{})
+	lease.mu.Unlock()
+	start := time.Now()
+	go lease.renewLoop(t.Context())
+	t.Cleanup(func() { stopRenewals(lease) })
+
+	require.Eventually(t, func() bool { return kv.attempts() >= 3 }, 10*time.Second, 10*time.Millisecond,
+		"a renewal the store refused was not retried")
+	assert.GreaterOrEqual(t, time.Since(start), 2*volumeLeaseRetryFloor,
+		"three attempts came sooner than the floor allows")
+}
+
+// TestVolumeLease_TheNATSRoleGuardsThisBucket: the NATS role steps a stalled
+// leader down for the bucket named here, so the two names must stay one.
+func TestVolumeLease_TheNATSRoleGuardsThisBucket(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, volumeLeaseBucket, natsrole.LeaderStallBucket)
 }

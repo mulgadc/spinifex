@@ -26,16 +26,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout runs haproxy on the
+// TestHAProxySilentTargetCheckTimeout runs haproxy on the
 // rendered ALB config with two answering targets, then makes the kernel drop
 // SYNs to one, as for a target on an isolated host, while a client probes.
-func TestHAProxySilentTargetLeavesRotationAtTheCheckTimeout(t *testing.T) {
+func TestHAProxySilentTargetCheckTimeout(t *testing.T) {
 	if _, err := exec.LookPath("haproxy"); err != nil {
 		t.Skip("haproxy is not installed")
 	}
-	tmp, err := os.MkdirTemp("", "hc")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
 	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "spinifex-haproxy"), 0o700))
 

@@ -1031,8 +1031,13 @@ func (l *nlbLab) prepareSwitch(ctx context.Context, r ownedRoot, f packetFixture
 			if stamp == nil {
 				return switchGuard{keep: fmt.Errorf("keep %s: %s %v is not the run's", r, c.table, id)}
 			}
+			cols, want := []string{"_uuid"}, ovsdb.Row{"_uuid": id}
+			if c.table == "Logical_Switch_Port" {
+				// The name decides which stamp admits a port, so it must not change.
+				cols, want["name"] = append(cols, "name"), got[0]["name"]
+			}
 			children = append(children, ovsdb.Operation{Op: ovsdb.OperationWait, Table: c.table, Where: []ovsdb.Condition{byID(id), ownerOf(stamp)},
-				Columns: []string{"_uuid"}, Until: "==", Rows: []ovsdb.Row{{"_uuid": id}}, Timeout: &zero})
+				Columns: cols, Until: "==", Rows: []ovsdb.Row{want}, Timeout: &zero})
 		}
 	}
 	root := ovsdb.Operation{Op: ovsdb.OperationWait, Table: r.table, Where: append([]ovsdb.Condition{byID(sw["_uuid"])}, r.where()...),

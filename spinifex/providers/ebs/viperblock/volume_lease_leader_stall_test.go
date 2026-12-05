@@ -96,6 +96,25 @@ func dmsetup(t *testing.T, args ...string) {
 	require.NoError(t, err, "dmsetup %v: %s", args, out)
 }
 
+// refuseAsStaleLeader answers every conditional write to the lease bucket from
+// ns at once with the refusal a stale stream leader sent on dev-prod: it kept
+// the stream's subscription and refused while the new leader stored the write.
+func refuseAsStaleLeader(t *testing.T, ns *server.Server) *nats.Subscription {
+	t.Helper()
+	nc, err := nats.Connect(ns.ClientURL())
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	refusal := []byte(`{"error":{"code":400,"err_code":10164,"description":"wrong last sequence"}}`)
+	sub, err := nc.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) {
+		if m.Reply != "" && m.Header.Get(jetstream.ExpectedLastSubjSeqHeader) != "" {
+			_ = m.Respond(refusal)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, nc.Flush())
+	return sub
+}
+
 // TestLeaseLeaderStall_DeviceSuspend holds the lease stream leader's store
 // device for longer than lease validity. No lease may be surrendered. It runs
 // only under scripts/lease-leader-stall.sh, which builds the devices.
@@ -201,6 +220,7 @@ func TestLeaseLeaderStall_DeviceSuspend(t *testing.T) {
 	defer tick.Stop()
 	seen := ""
 	renewed := 0
+	var stale *nats.Subscription
 	for over := false; !over; {
 		select {
 		case <-hold:
@@ -219,6 +239,10 @@ func TestLeaseLeaderStall_DeviceSuspend(t *testing.T) {
 			if now := strings.Join(leaders, ","); now != seen {
 				t.Logf("+%s servers that report the lease stream leadership: %s", time.Since(start).Round(time.Millisecond), now)
 				seen = now
+			}
+			if stale == nil && len(leaders) > 1 {
+				stale = refuseAsStaleLeader(t, c.servers[leader])
+				t.Logf("+%s the held server now refuses conditional writes at once, as a stale leader did on dev-prod", time.Since(start).Round(time.Millisecond))
 			}
 		}
 	}

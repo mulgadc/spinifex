@@ -2,6 +2,7 @@ package viperblock
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -247,4 +248,42 @@ func TestVolumeLease_ReadsComeFromTheStreamLeader(t *testing.T) {
 			t.Fatal("a create sent no STREAM.MSG.GET")
 		}
 	}
+}
+
+// staleLeaderKV stores each update and then answers it with the refusal a
+// stale stream leader sends first: on dev-prod the old leader still held the
+// stream's subscription and refused at once while the new leader stored it.
+type staleLeaderKV struct {
+	jetstream.KeyValue
+}
+
+func (k *staleLeaderKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
+	if _, err := k.KeyValue.Update(ctx, key, value, last); err != nil {
+		return 0, err
+	}
+	return 0, fmt.Errorf("nats: API error: code=400 err_code=10164 description=wrong last sequence: %w", jetstream.ErrKeyRevisionMismatch)
+}
+
+// TestVolumeLease_ARefusalForAWriteThatWasStoredConfirmsTheLease is the
+// 2026-12-06 F6 run: every renewal was stored by the new leader and refused
+// by the old one, so the holder only re-read its own writes and lapsed.
+func TestVolumeLease_ARefusalForAWriteThatWasStoredConfirmsTheLease(t *testing.T) {
+	t.Parallel()
+
+	leases, _ := newSlowAckLeases(t, "node-a")
+	lease, err := leases.acquire(t.Context(), "vol-staleleaderrefusal")
+	require.NoError(t, err)
+	stopRenewals(lease)
+	leases.kv = &staleLeaderKV{KeyValue: leases.kv}
+
+	// A renewal due, 3 s of validity left.
+	lease.mu.Lock()
+	lease.confirmed = leases.clock().Add(-volumeLeaseValidity + 3*time.Second)
+	was := lease.confirmed
+	lease.mu.Unlock()
+
+	sent := leases.clock()
+	require.True(t, lease.renew(t.Context()), "a refused renewal of this node's own entry lost the lease")
+	assert.False(t, lease.lastConfirmed().Before(sent),
+		"the renewal was stored, so the lease is confirmed from its send, not left at %s", was)
 }

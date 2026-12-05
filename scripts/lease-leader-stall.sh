@@ -17,6 +17,7 @@
 #                     (default ~/.cache/spinifex-lease-stall)
 #   STALL_SECONDS     how long the leader's device is held (default 45)
 #   STALL_KEEP_WORK   1 keeps the run directory and its server logs
+#   STALL_PKG, STALL_RUN  another package and test on the same devices
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
@@ -77,5 +78,5 @@ SPX_LEASE_STALL_DIRS="$(IFS=,; echo "${DIRS[*]}")" \
     SPX_LEASE_STALL_DEVICES="$(IFS=,; echo "${DEVICES[*]}")" \
     SPX_LEASE_STALL_LOGS="$WORK/logs" \
     SPX_LEASE_STALL_SECONDS="$STALL_SECONDS" \
-    go test ./spinifex/providers/ebs/viperblock/ -run '^TestLeaseLeaderStall_DeviceSuspend$' \
+    go test "${STALL_PKG:-./spinifex/providers/ebs/viperblock/}" -run "${STALL_RUN:-^TestLeaseLeaderStall_DeviceSuspend\$}" \
     -count=1 -v -timeout 15m

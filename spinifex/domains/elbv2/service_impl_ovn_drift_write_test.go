@@ -203,6 +203,9 @@ type nlbLab struct {
 	// afterRead runs once in a fixture removal after its reads and before its
 	// transaction, when set.
 	afterRead func()
+	// beforeRootDelete runs once in teardown and removeSecond immediately
+	// before the transaction that deletes their root rows, when set.
+	beforeRootDelete func()
 }
 
 func newNLBLab(h *ovnCreateHarness) *nlbLab {

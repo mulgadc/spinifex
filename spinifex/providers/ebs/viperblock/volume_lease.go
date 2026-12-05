@@ -90,6 +90,11 @@ const deviceStallBound = 10 * time.Second
 // when the sizing above stops covering what the storage does.
 const jetstreamOutageBound = 30 * time.Second
 
+// volumeLeaseRetryFloor is the least time between two renewal attempts. A
+// failed renewal is retried at once, so one is in flight when the store
+// recovers; the floor keeps a store that refuses at once from a tight loop.
+const volumeLeaseRetryFloor = time.Second
+
 // volumeLeaseCheckInterval is how often validity is tested. Shorter than the
 // renewal interval so a lapsed holder is fenced on its own schedule rather than
 // on the next renewal that happens to come due.
@@ -473,12 +478,36 @@ func (lease *volumeLease) renewLoop(ctx context.Context) {
 	// enough because only one renewal is ever in flight.
 	outcome := make(chan bool, 1)
 	inFlight := false
+	var lastSent time.Time
+	var retry <-chan time.Time
+
+	// Starts a renewal when one is due and none is in flight. Applied after a
+	// failure too, not only on a tick, so no gap without an attempt is left
+	// before the deadline; the floor spaces attempts the store refuses at once.
+	renewIfDue := func() {
+		now := lease.leases.clock()
+		if inFlight || now.Sub(lease.lastConfirmed()) < volumeLeaseRenewInterval {
+			return
+		}
+		if wait := lastSent.Add(volumeLeaseRetryFloor).Sub(now); !lastSent.IsZero() && wait > 0 {
+			if retry == nil {
+				retry = time.After(wait)
+			}
+			return
+		}
+		retry = nil
+		inFlight, lastSent = true, now
+		renewing.Go(func() {
+			outcome <- lease.renew(ctx)
+		})
+	}
 
 	// Fires at the validity deadline itself, so a lapse is fenced then rather
 	// than up to a check interval later, which would eat the margin.
 	deadline := time.NewTimer(lease.untilLapse())
 	defer deadline.Stop()
 
+	renewIfDue()
 	for {
 		select {
 		case <-ctx.Done():
@@ -489,6 +518,10 @@ func (lease *volumeLease) renewLoop(ctx context.Context) {
 				return
 			}
 			deadline.Reset(lease.untilLapse())
+			renewIfDue()
+		case <-retry:
+			retry = nil
+			renewIfDue()
 		case <-deadline.C:
 			if lease.expiredLocally() {
 				lease.surrender(ctx)
@@ -500,13 +533,7 @@ func (lease *volumeLease) renewLoop(ctx context.Context) {
 				lease.surrender(ctx)
 				return
 			}
-			if inFlight || lease.leases.clock().Sub(lease.lastConfirmed()) < volumeLeaseRenewInterval {
-				continue
-			}
-			inFlight = true
-			renewing.Go(func() {
-				outcome <- lease.renew(ctx)
-			})
+			renewIfDue()
 		}
 	}
 }

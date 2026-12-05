@@ -988,6 +988,9 @@ func (l *nlbLab) teardown(ctx context.Context, f packetFixture) error {
 		ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: r.table, Where: r.where()})
 	}
 	if len(ops) > 0 {
+		if l.beforeRootDelete != nil {
+			l.beforeRootDelete()
+		}
 		res, err := l.raw.Transact(ctx, ops...)
 		if err == nil {
 			_, err = ovsdb.CheckOperationResults(res, ops)
@@ -1186,6 +1189,9 @@ func (l *nlbLab) removeSecond(ctx context.Context, f packetFixture) error {
 		}
 	}
 	ops = append(guards, ops...)
+	if l.beforeRootDelete != nil {
+		l.beforeRootDelete()
+	}
 	res, err := l.raw.Transact(ctx, ops...)
 	if err == nil {
 		_, err = ovsdb.CheckOperationResults(res, ops)
@@ -1812,6 +1818,223 @@ func TestOVNFixturePacket_CleanupKeepsAnUnsafeEndpoint(t *testing.T) {
 	mutate(ovsdb.MutateOperationDelete)
 	require.NoError(t, lab.teardown(t.Context(), f))
 	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the second cleanup leaves the server as the baseline")
+}
+
+// newCleanupCase seeds a packet fixture on a private server with the
+// second ingress when second is set, and returns the server's prior content.
+func newCleanupCase(t *testing.T, second bool) (*nlbLab, packetFixture, nbContent) {
+	h := newOVNCreateHarness(t)
+	h.backendSubnet = h.subnet2ID
+	lab := newNLBLab(h)
+	snat := packetSNATFromEnv(t)
+	baseline := lab.content(t.Context())
+	p, src, _ := h.writeFixture()
+	c := h.oneTarget(p, src)
+	lab.cleanupPacket(c, snat)
+	if second {
+		lab.planSecond()
+	}
+	lab.seed(c)
+	lab.seedPolicy(c)
+	lab.seedPacket(c, snat)
+	f := lab.packetFixture(c, snat)
+	if second {
+		lab.seedSecond(f)
+	}
+	return lab, f, baseline
+}
+
+// oneRow is the single row of table with the given name.
+func (l *nlbLab) oneRow(table, name string) ovsdb.Row {
+	l.h.t.Helper()
+	rows := l.rawRows(table, "name", name)
+	require.Len(l.h.t, rows, 1, "%s %s", table, name)
+	return rows[0]
+}
+
+// attachForeign inserts a port of another owner on the switch sw and returns
+// the port's UUID.
+func (l *nlbLab) attachForeign(sw any) any {
+	b := make([]byte, 4)
+	_, err := rand.Read(b)
+	require.NoError(l.h.t, err)
+	name := "nlbfx-foreign-" + hex.EncodeToString(b)
+	res := l.must(ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "Logical_Switch_Port", UUIDName: "foreign",
+		Row: ovsdb.Row{"name": name, "external_ids": ovsdb.OvsMap{GoMap: map[any]any{"owner": name}}}},
+		ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Switch",
+			Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: sw}},
+			Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationInsert,
+				Value: ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: "foreign"}}}}}})
+	l.h.t.Logf("attached foreign port %s %v", name, res[0].UUID)
+	return res[0].UUID
+}
+
+// dropPort detaches the port id from every switch and deletes it, when the
+// server still holds it.
+func (l *nlbLab) dropPort(id any) {
+	held := ovsdb.OvsSet{GoSet: []any{id}}
+	l.must(ovsdb.Operation{Op: ovsdb.OperationMutate, Table: "Logical_Switch",
+		Where:     []ovsdb.Condition{{Column: "ports", Function: ovsdb.ConditionIncludes, Value: held}},
+		Mutations: []ovsdb.Mutation{{Column: "ports", Mutator: ovsdb.MutateOperationDelete, Value: held}}},
+		ovsdb.Operation{Op: ovsdb.OperationDelete, Table: "Logical_Switch_Port",
+			Where: []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: id}}})
+}
+
+// assertHolds asserts that the switch sw stays with exactly ports, and that
+// each of those ports stays.
+func (l *nlbLab) assertHolds(sw any, ports []any) {
+	t := l.h.t
+	t.Helper()
+	rows := l.rawRows("Logical_Switch", "_uuid", sw)
+	if assert.Len(t, rows, 1, "the switch %v stays", sw) {
+		assert.ElementsMatch(t, ports, rawSet(rows[0]["ports"]), "the switch keeps exactly its ports")
+	}
+	for _, p := range ports {
+		assert.Len(t, l.rawRows("Logical_Switch_Port", "_uuid", p), 1, "the port %v stays", p)
+	}
+}
+
+// An endpoint port that another owner takes before the cleanup stays on its
+// switch. The cleanup keeps that switch, removes every other root, and
+// reports it. With the owner restored, the next cleanup leaves the baseline.
+func TestOVNFixturePacket_CleanupKeepsAReownedEndpoint(t *testing.T) {
+	lab, f, baseline := newCleanupCase(t, false)
+	client := lab.oneRow("Logical_Switch_Port", f.RoutedClient)
+	sw := lab.oneRow("Logical_Switch", f.RoutedSwitch)
+	ports := rawSet(sw["ports"])
+	require.Contains(t, ports, client["_uuid"])
+	ids := client["external_ids"].(ovsdb.OvsMap).GoMap
+	lab.setIDs("Logical_Switch_Port", client["_uuid"], withIDs(ids, "owner", "nlbfx-foreign"))
+	t.Logf("re-owned endpoint %s %v on %s %v", f.RoutedClient, client["_uuid"], f.RoutedSwitch, sw["_uuid"])
+
+	assert.Error(t, lab.teardown(t.Context(), f), "the cleanup reports the switch that it keeps")
+	lab.assertHolds(sw["_uuid"], ports)
+	left, err := lab.owned(t.Context(), f)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Logical_Switch " + f.RoutedSwitch}, left, "only the switch that holds the port stays")
+
+	if len(lab.rawRows("Logical_Switch_Port", "_uuid", client["_uuid"])) == 1 {
+		lab.setIDs("Logical_Switch_Port", client["_uuid"], ids)
+	}
+	require.NoError(t, lab.teardown(t.Context(), f))
+	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+}
+
+// A port of another owner on a fixture switch stays, with the fixture port
+// that the switch still holds. The cleanup keeps that switch, removes every
+// other root, and reports it.
+func TestOVNFixturePacket_CleanupKeepsAForeignPort(t *testing.T) {
+	lab, f, baseline := newCleanupCase(t, false)
+	sw := lab.oneRow("Logical_Switch", f.ExternalSW)
+	rp := lab.oneRow("Logical_Switch_Port", f.SNATPort+"-sw")
+	foreign := lab.attachForeign(sw["_uuid"])
+	t.Logf("foreign port %v on %s %v", foreign, f.ExternalSW, sw["_uuid"])
+
+	assert.Error(t, lab.teardown(t.Context(), f), "the cleanup reports the switch that it keeps")
+	lab.assertHolds(sw["_uuid"], []any{rp["_uuid"], foreign})
+	left, err := lab.owned(t.Context(), f)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Logical_Switch " + f.ExternalSW}, left, "only the switch that holds the port stays")
+
+	lab.dropPort(foreign)
+	require.NoError(t, lab.teardown(t.Context(), f))
+	assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+}
+
+// A switch port that another owner takes, or a port of another owner that a
+// fixture switch gains, after the cleanup's reads and before its root
+// transaction makes that transaction refuse and change nothing.
+func TestOVNFixturePacket_CleanupRefusesALateSwitchChange(t *testing.T) {
+	for _, change := range []string{"reowned_port", "foreign_port"} {
+		t.Run(change, func(t *testing.T) {
+			lab, f, baseline := newCleanupCase(t, false)
+			sw := lab.oneRow("Logical_Switch", f.RoutedSwitch)
+			rp := lab.oneRow("Logical_Switch_Port", f.RoutedRouter+"-sw")
+			ids := rp["external_ids"].(ovsdb.OvsMap).GoMap
+			want := []any{rp["_uuid"]}
+			var foreign any
+			var after nbContent
+			lab.beforeRootDelete = func() {
+				lab.beforeRootDelete = nil
+				if change == "reowned_port" {
+					lab.setIDs("Logical_Switch_Port", rp["_uuid"], withIDs(ids, "owner", "nlbfx-foreign"))
+				} else {
+					foreign = lab.attachForeign(sw["_uuid"])
+					want = append(want, foreign)
+				}
+				after = lab.content(t.Context())
+			}
+			t.Logf("late %s on %s %v, router port %v", change, f.RoutedSwitch, sw["_uuid"], rp["_uuid"])
+
+			assert.ErrorContains(t, lab.teardown(t.Context(), f), "delete owned roots", "the root transaction refuses")
+			require.NotNil(t, after, "the root hook ran")
+			assert.Empty(t, lab.content(t.Context()).changes(after), "the refused transaction changes nothing after the late edit")
+			lab.assertHolds(sw["_uuid"], want)
+
+			if foreign != nil {
+				lab.dropPort(foreign)
+			} else if len(lab.rawRows("Logical_Switch_Port", "_uuid", rp["_uuid"])) == 1 {
+				lab.setIDs("Logical_Switch_Port", rp["_uuid"], ids)
+			}
+			require.NoError(t, lab.teardown(t.Context(), f))
+			assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+		})
+	}
+}
+
+// The removal of the second ingress keeps its transit switch when the switch
+// holds a port of another owner before the removal, or when a transit port
+// changes owner or a foreign port arrives after its reads. A refused removal
+// changes nothing.
+func TestOVNFixturePacket_RemoveSecondKeepsAChangedTransit(t *testing.T) {
+	for _, change := range []string{"foreign_port", "late_reowned_port", "late_foreign_port"} {
+		t.Run(change, func(t *testing.T) {
+			lab, f, baseline := newCleanupCase(t, true)
+			s := f.Second
+			sw := lab.oneRow("Logical_Switch", s.Transit)
+			ten := lab.oneRow("Logical_Switch_Port", s.TenantPort+"-sw")
+			ids := ten["external_ids"].(ovsdb.OvsMap).GoMap
+			want := rawSet(sw["ports"])
+			var foreign any
+			if change == "foreign_port" {
+				foreign = lab.attachForeign(sw["_uuid"])
+				want = append(want, foreign)
+			}
+			ref := lab.content(t.Context())
+			ran := change == "foreign_port"
+			if !ran {
+				lab.beforeRootDelete = func() {
+					lab.beforeRootDelete = nil
+					ran = true
+					if change == "late_reowned_port" {
+						lab.setIDs("Logical_Switch_Port", ten["_uuid"], withIDs(ids, "owner", "nlbfx-foreign"))
+					} else {
+						foreign = lab.attachForeign(sw["_uuid"])
+						want = append(want, foreign)
+					}
+					ref = lab.content(t.Context())
+				}
+			}
+			t.Logf("%s on %s %v, tenant port %v", change, s.Transit, sw["_uuid"], ten["_uuid"])
+
+			err := lab.removeSecond(t.Context(), f)
+			assert.Error(t, err, "the removal refuses")
+			require.True(t, ran, "the change ran")
+			assert.Empty(t, lab.content(t.Context()).changes(ref), "the refused removal changes nothing")
+			lab.assertHolds(sw["_uuid"], want)
+
+			if foreign != nil {
+				lab.dropPort(foreign)
+			} else if len(lab.rawRows("Logical_Switch_Port", "_uuid", ten["_uuid"])) == 1 {
+				lab.setIDs("Logical_Switch_Port", ten["_uuid"], ids)
+			}
+			if len(lab.rawRows("Logical_Router", "name", s.Router)) == 1 {
+				require.NoError(t, lab.removeSecond(t.Context(), f))
+			}
+			require.NoError(t, lab.teardown(t.Context(), f))
+			assert.Empty(t, lab.content(t.Context()).changes(baseline), "the cleanup leaves the server as the baseline")
+		})
+	}
 }
 
 // The target's group holds the ordinary ARP allow above its unqualified

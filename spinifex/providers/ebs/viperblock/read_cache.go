@@ -468,7 +468,9 @@ func (cfg *Config) sweepReadCache(ctx context.Context, minAge time.Duration) int
 			continue
 		}
 		t := fmt.Sprintf("%s%s-%d", readCacheTrash, name, time.Now().UnixNano())
-		if err := cfg.renameForSweep(r, name, t); err == nil {
+		if err := cfg.renameForSweep(r, name, t); err != nil {
+			slog.WarnContext(ctx, "read cache: sweep could not rename a cache", "dir", name, "err", err)
+		} else {
 			trash = append(trash, t)
 		}
 		cfg.readCacheMu.Lock()

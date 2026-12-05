@@ -325,22 +325,23 @@ func (m *Manager) DetachVolume(ctx context.Context, id, volumeID, device string,
 		return "", ErrInstanceNotFound
 	}
 
+	// Serialize against concurrent attach/detach on this instance's PCIe ports,
+	// and against a fenced restart, which claims the guest under the same lock.
+	instance.attachMu.Lock()
+	defer instance.attachMu.Unlock()
+
 	// A fenced instance shows stopped, and AWS detaches from a stopped
 	// instance. The fence records the state before it kills the guest, so the
 	// guest is proven gone below, before anything is released.
 	status := m.Status(instance)
 	fenced := false
 	if status == StateError {
-		m.Inspect(instance, func(v *VM) { fenced = VolumeFenced(v.Instance) })
+		m.Inspect(instance, func(v *VM) { fenced = VolumeFenced(v.Instance) && !v.fenceRelaunching.Load() })
 	}
 	if status != StateRunning && !fenced {
 		return "", fmt.Errorf("%w: cannot detach from instance %s in state %s",
 			ErrInvalidTransition, id, status)
 	}
-
-	// Serialize against concurrent attach/detach on this instance's PCIe ports.
-	instance.attachMu.Lock()
-	defer instance.attachMu.Unlock()
 
 	instance.EBSRequests.Mu.Lock()
 	var ebsReq EBSRequest

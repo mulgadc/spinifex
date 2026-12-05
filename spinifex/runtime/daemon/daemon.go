@@ -2418,6 +2418,9 @@ func (d *Daemon) startCluster() error {
 		d.instanceService.SetUEFIStores(d.jsManager.UEFIStores())
 		d.imageService.SetUEFIStores(d.jsManager.UEFIStores(), d.node)
 	}
+	if d.jsManager != nil {
+		d.instanceService.SetStopIntentRecorder(&nodeStopIntent{jsm: d.jsManager, node: d.node})
+	}
 	d.instanceService.SetVolumeCreator(d.volumeService)
 	d.instanceService.SetRunInstancesDeps(d.imageService, d.keyService, &daemonENICreator{d: d}, ipAllocator)
 

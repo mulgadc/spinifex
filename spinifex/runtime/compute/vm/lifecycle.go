@@ -163,9 +163,13 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	// A reason left by the stop, or by a restore that found this node could not
 	// schedule the instance, describes a state the instance is now leaving.
 	// Clearing it here keeps the node the only writer of the field.
+	// A fenced restart keeps its reason until the guest runs, so a restore that
+	// finds it unfinished holds it rather than relaunching it unchecked.
 	m.Inspect(instance, func(v *VM) {
 		if v.Instance != nil {
-			v.Instance.StateReason = nil
+			if !v.fenceRelaunching.Load() {
+				v.Instance.StateReason = nil
+			}
 			v.Instance.StateTransitionReason = nil
 		}
 	})
@@ -227,7 +231,12 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	// fails, unmounting seals the untouched backend and keeps the launch from
 	// exposing a writer that snapshots would classify as available.
 	if stateErr := m.markAttachedVolumesInUse(instance); stateErr != nil {
-		if unmountErr := m.unmountVolumes(ctx, instance); unmountErr != nil {
+		release := func() error { return m.unmountVolumes(ctx, instance) }
+		if instance.FenceRelaunching() {
+			// A seal would clear the dirty markers the next restart in place needs.
+			release = func() error { return m.deps.VolumeMounter.Abandon(ctx, instance, "fenced restart rollback") }
+		}
+		if unmountErr := release(); unmountErr != nil {
 			return errors.Join(
 				fmt.Errorf("persist attached volume state: %w", stateErr),
 				fmt.Errorf("rollback mounted volumes: %w", unmountErr),

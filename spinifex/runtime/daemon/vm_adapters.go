@@ -463,11 +463,18 @@ func (a *volumeMounterAdapter) publishAll(ctx context.Context, instance *vm.VM) 
 	requests := slices.Clone(instance.EBSRequests.Requests)
 
 	mounted := make([]int, 0, len(requests))
+	// A seal clears the dirty marker, and a restart in place after a fence
+	// needs every marker to still name this node, so that rollback does not seal.
+	unsealed := instance.FenceRelaunching()
 	rollback := func(origErr error) error {
 		var rbErrs []error
 		for _, idx := range mounted {
 			req := requests[idx]
-			if err := a.unpublish(ctx, instance.AccountID, req); err != nil {
+			release := func() error { return a.unpublish(ctx, instance.AccountID, req) }
+			if unsealed {
+				release = func() error { return a.abandonOne(ctx, instance, req.Name, "fenced restart rollback") }
+			}
+			if err := release(); err != nil {
 				slog.Error("Mount rollback: unmount failed",
 					"volume", req.Name, "err", err)
 				rbErrs = append(rbErrs, fmt.Errorf("unmount %s: %w", req.Name, err))
@@ -1314,4 +1321,16 @@ func (d *Daemon) guestOverlayMTU() int {
 		return 0
 	}
 	return topology.SubnetMTU(d.clusterConfig.Network.UnderlayMTU, d.clusterConfig.Network.IPSecEnabled)
+}
+
+// nodeStopIntent records stop intents for this node's instances.
+type nodeStopIntent struct {
+	jsm  *JetStreamManager
+	node string
+}
+
+var _ ec2instance.StopIntentRecorder = (*nodeStopIntent)(nil)
+
+func (n *nodeStopIntent) RecordStopIntent(ctx context.Context, instanceID string) error {
+	return n.jsm.RecordStopIntent(ctx, instanceID, n.node)
 }

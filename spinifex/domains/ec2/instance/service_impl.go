@@ -267,6 +267,7 @@ type InstanceServiceImpl struct {
 	amiLoader         AMIMetaLoader
 	ebsProvider       ebsprovider.EBSProvider
 	unsealedChecker   ebsprovider.UnsealedWritesChecker
+	stopIntent        StopIntentRecorder
 	nodeID            string
 	metadata          *ebsmetadata.Store
 	keyValidator      KeyPairValidator
@@ -297,6 +298,19 @@ func (s *InstanceServiceImpl) SetEBSProvider(provider ebsprovider.EBSProvider) {
 func (s *InstanceServiceImpl) SetUnsealedWritesChecker(checker ebsprovider.UnsealedWritesChecker, nodeID string) {
 	s.unsealedChecker = checker
 	s.nodeID = nodeID
+}
+
+// StopIntentRecorder durably records a customer's stop of an instance whose
+// guest a volume fence stopped, on that instance's own record, so no automatic
+// restart undoes it.
+type StopIntentRecorder interface {
+	RecordStopIntent(ctx context.Context, instanceID string) error
+}
+
+// SetStopIntentRecorder injects the store a stop of a fenced instance is
+// recorded in before it is acknowledged.
+func (s *InstanceServiceImpl) SetStopIntentRecorder(r StopIntentRecorder) {
+	s.stopIntent = r
 }
 
 // SetVolumeCreator injects the volume service a launch uses for the volumes it
@@ -1417,6 +1431,7 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 	// validation, and attribute stamp to prevent races with ModifyInstanceAttribute.
 	var (
 		protected, raced, stateMismatch, alreadyStopped bool
+		recordStop, stopAfterRestart                    bool
 		currentState                                    vm.InstanceState
 	)
 	ok := s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) {
@@ -1430,9 +1445,23 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 			return
 		}
 		// A fenced instance shows stopped, and AWS answers a stop of a stopped
-		// instance with success. The record is left alone so the fence reason stays.
-		if !isTerminate && (v.Status == vm.StateStopped || (v.Status == vm.StateError && vm.VolumeFenced(v.Instance))) {
+		// instance with success. The fence reason stays; the stop is recorded so
+		// that no restart in place undoes it.
+		if !isTerminate && v.Status == vm.StateError && vm.VolumeFenced(v.Instance) && !v.FenceRelaunching() {
+			v.DesiredState = vm.DesiredStopped
+			alreadyStopped, recordStop = true, true
+			return
+		}
+		if !isTerminate && v.Status == vm.StateStopped {
 			alreadyStopped = true
+			return
+		}
+		// A restart in place of a fenced guest is under way; it stops the guest
+		// once its launch returns.
+		if !isTerminate && (v.Status == vm.StatePending || v.Status == vm.StateError) && v.FenceRelaunching() {
+			v.DesiredState = vm.DesiredStopped
+			v.StopAfterRelaunch()
+			recordStop, stopAfterRestart = true, true
 			return
 		}
 		if !vm.IsValidTransition(v.Status, initialState) {
@@ -1476,10 +1505,22 @@ func (s *InstanceServiceImpl) StopOrTerminateInstance(ctx context.Context, insta
 			"instanceId", instance.ID)
 		return terminationProtectedError(instance.ID)
 	}
+	if recordStop && s.stopIntent != nil {
+		if err := s.stopIntent.RecordStopIntent(ctx, instance.ID); err != nil {
+			slog.ErrorContext(ctx, "StopOrTerminateInstance: could not record the stop of a fenced instance",
+				"instanceId", instance.ID, "err", err)
+			return errors.New(awserrors.ErrorServerInternal)
+		}
+	}
 	if alreadyStopped {
 		slog.InfoContext(ctx, "StopOrTerminateInstance: instance already stopped, stop is a no-op",
 			"instanceId", instance.ID, "currentState", string(currentState))
 		return ErrInstanceAlreadyStopped
+	}
+	if stopAfterRestart {
+		slog.InfoContext(ctx, "StopOrTerminateInstance: stop recorded, the restart in place stops the guest when its launch returns",
+			"instanceId", instance.ID)
+		return nil
 	}
 	if raced {
 		// Idempotent: a concurrent terminate is already in progress.

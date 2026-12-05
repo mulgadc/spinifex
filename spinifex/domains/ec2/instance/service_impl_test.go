@@ -4051,8 +4051,13 @@ func TestStopOrTerminateInstance_TerminateIdempotent(t *testing.T) {
 }
 
 // Every status the API shows as stopped answers a stop with the no-op
-// sentinel, as AWS does, and leaves the record as it was.
+// sentinel, as AWS does, and keeps the fence reason. A fenced guest records
+// the stop, so nothing restarts it; a stopped one is left as it was.
 func TestStopOrTerminateInstance_AlreadyStoppedIsNoOp(t *testing.T) {
+	wantDesired := map[vm.InstanceState]vm.DesiredState{
+		vm.StateStopped: vm.DesiredRunning,
+		vm.StateError:   vm.DesiredStopped,
+	}
 	for _, status := range []vm.InstanceState{vm.StateStopped, vm.StateError} {
 		t.Run(string(status), func(t *testing.T) {
 			id := "i-stopped"
@@ -4067,7 +4072,7 @@ func TestStopOrTerminateInstance_AlreadyStoppedIsNoOp(t *testing.T) {
 			require.ErrorIs(t, err, ErrInstanceAlreadyStopped)
 			mgr.Inspect(v, func(v *vm.VM) {
 				assert.Equal(t, status, v.Status)
-				assert.Equal(t, vm.DesiredRunning, v.DesiredState, "a no-op stop must not change the desired state")
+				assert.Equal(t, wantDesired[status], v.DesiredState, "only a fenced guest records the stop")
 				assert.True(t, vm.VolumeFenced(v.Instance), "a no-op stop must keep the fence reason")
 			})
 		})

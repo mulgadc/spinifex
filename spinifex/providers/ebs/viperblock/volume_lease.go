@@ -606,8 +606,18 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 	}
 
 	lease.mu.Lock()
-	revision := lease.revision
+	revision, lost := lease.revision, lease.lost
+	lapsed := lease.leases.clock().Sub(lease.confirmed) >= volumeLeaseValidity
 	lease.mu.Unlock()
+	// A write sent after the lease is over would restart the entry's TTL and
+	// hold off the next opener for nothing; the holder gives the volume up instead.
+	if lost {
+		return false
+	}
+	if lapsed {
+		lease.surrender(ctx)
+		return false
+	}
 
 	// Bounded so a hung JetStream call cannot hold this goroutine past the
 	// point where the server has already re-granted the entry.

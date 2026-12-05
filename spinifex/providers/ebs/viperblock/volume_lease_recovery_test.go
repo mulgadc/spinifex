@@ -26,6 +26,12 @@ type stallingKV struct {
 	calls int
 }
 
+func (k *stallingKV) attempts() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.calls
+}
+
 func (k *stallingKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
 	k.mu.Lock()
 	k.calls++
@@ -43,9 +49,9 @@ func (k *stallingKV) Update(ctx context.Context, key string, value []byte, last 
 }
 
 // TestVolumeLease_AStoreThatRecoversBeforeTheDeadlineKeepsTheLease is the
-// 2026-12-05 surrender that came 0.6 s after the store recovered. The last
-// renewal failed 3 s before the validity deadline, the next check was due at
-// the deadline, and no attempt was in flight when the store came back.
+// 2026-12-05 surrender that came 0.6 s after the store recovered. The running
+// loop's renewal fails 3 s before the validity deadline, the next check is
+// not due before it, and the store comes back 0.6 s before it.
 func TestVolumeLease_AStoreThatRecoversBeforeTheDeadlineKeepsTheLease(t *testing.T) {
 	t.Parallel()
 
@@ -60,27 +66,25 @@ func TestVolumeLease_AStoreThatRecoversBeforeTheDeadlineKeepsTheLease(t *testing
 
 	kv := &stallingKV{KeyValue: leases.kv, recovered: make(chan struct{})}
 	leases.kv = kv
+	// No check comes due in the test, so only a retry after the failure can renew.
+	leases.checkEvery = time.Hour
 
-	// 3 s of validity left, and the renewal that just failed is this one.
+	// 3 s of validity left and a renewal due, which the loop sends and the store fails.
 	const left = 3 * time.Second
 	lease.mu.Lock()
 	lease.confirmed = time.Now().Add(-volumeLeaseValidity + left)
 	was := lease.confirmed
-	lease.mu.Unlock()
-	require.True(t, lease.renew(t.Context()), "a renewal that timed out is not a lost lease")
-
-	lease.mu.Lock()
 	lease.done = make(chan struct{})
 	lease.mu.Unlock()
 	go lease.renewLoop(t.Context())
 	t.Cleanup(func() { stopRenewals(lease) })
 
-	// The store recovers 0.6 s before the deadline, as it did on prod.
 	select {
 	case kind := <-lost:
 		t.Fatalf("the lease was surrendered (%v) before the store recovered", kind)
 	case <-time.After(left - 600*time.Millisecond):
 	}
+	require.GreaterOrEqual(t, kv.attempts(), 2, "the loop did not try again after its renewal failed")
 	close(kv.recovered)
 
 	select {
@@ -90,6 +94,35 @@ func TestVolumeLease_AStoreThatRecoversBeforeTheDeadlineKeepsTheLease(t *testing
 	}
 	assert.False(t, lease.expiredLocally(), "the lease is past its deadline with a store that answers")
 	assert.True(t, lease.lastConfirmed().After(was), "no renewal reached the recovered store before the deadline")
+}
+
+// TestVolumeLease_NoRenewalIsSentAfterTheLeaseLapsed: a write sent after the
+// deadline would restart the entry's TTL and hold off the next opener.
+func TestVolumeLease_NoRenewalIsSentAfterTheLeaseLapsed(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	leases := newTestLeases(t, natsURL, "node-a")
+	lost := make(chan leaseLossKind, 1)
+	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
+
+	lease, err := leases.acquire(t.Context(), "vol-nolaterenewal")
+	require.NoError(t, err)
+	stopRenewals(lease)
+	kv := &refusingKV{KeyValue: leases.kv}
+	leases.kv = kv
+
+	lease.mu.Lock()
+	lease.confirmed = time.Now().Add(-volumeLeaseValidity - time.Second)
+	lease.mu.Unlock()
+	assert.False(t, lease.renew(t.Context()))
+	assert.Zero(t, kv.attempts(), "a renewal was sent for a lapsed lease")
+	select {
+	case kind := <-lost:
+		assert.Equal(t, leaseLostStalled, kind)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a lapsed lease found by a renewal was not given up")
+	}
 }
 
 // refusingKV refuses every update at once, as a client whose NATS server is

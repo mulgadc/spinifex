@@ -34,6 +34,9 @@ func TestHAProxySilentTargetCheckTimeout(t *testing.T) {
 		t.Skip("haproxy is not installed")
 	}
 	tmp := t.TempDir()
+	if len(filepath.Join(tmp, "spinifex-haproxy", "lb-hc.sock")) >= 108 {
+		t.Skip("TMPDIR is too long for the haproxy stats socket path")
+	}
 	t.Setenv("TMPDIR", tmp)
 	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "spinifex-haproxy"), 0o700))
 
@@ -158,7 +161,7 @@ func TestHAProxySilentTargetCheckTimeout(t *testing.T) {
 	// checks end at most fall x (interval + connect) after the silence.
 	bound := time.Duration(fall*(interval+connect))*time.Second + 2*time.Second
 	assert.Less(t, last, bound, "clients reached the silent target for too long")
-	assert.Less(t, last, downAt+time.Second, "a client request reached the silent target after it left rotation")
+	assert.Less(t, last, downAt, "a client request reached the silent target after it left rotation")
 }
 
 // droppingTarget serves HTTP until drop; then it stops accepting and cuts its

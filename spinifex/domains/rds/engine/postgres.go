@@ -79,18 +79,18 @@ var postgresParameterCatalog, postgresParameterCatalogErr = buildParameterCatalo
 	// client's transaction, row locks and slot are released.
 	ParameterSpec{
 		Name: "tcp_keepalives_idle", DataType: ParamTypeInteger, ApplyType: ApplyTypeDynamic,
-		IsModifiable: true, Min: 0, Max: 3600, Default: "300", Unit: "s",
+		IsModifiable: true, Min: 0, Max: 3600, Default: "300", Unit: "s", canonicalDecimal: true,
 		Description: "Idle seconds before the server sends a TCP keepalive; 0 takes the system default.",
 	},
 	ParameterSpec{
 		Name: "tcp_keepalives_interval", DataType: ParamTypeInteger, ApplyType: ApplyTypeDynamic,
-		IsModifiable: true, Min: 0, Max: 3600, Default: "30", Unit: "s",
+		IsModifiable: true, Min: 0, Max: 3600, Default: "30", Unit: "s", canonicalDecimal: true,
 		Description: "Seconds between unanswered TCP keepalives; 0 takes the system default.",
 	},
 	// 127 is the Linux ceiling for TCP_KEEPCNT.
 	ParameterSpec{
 		Name: "tcp_keepalives_count", DataType: ParamTypeInteger, ApplyType: ApplyTypeDynamic,
-		IsModifiable: true, Min: 0, Max: 127, Default: "2",
+		IsModifiable: true, Min: 0, Max: 127, Default: "2", canonicalDecimal: true,
 		Description: "Unanswered TCP keepalives before the server drops the connection; 0 takes the system default.",
 	},
 

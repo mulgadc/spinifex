@@ -287,3 +287,69 @@ func TestVolumeLease_ARefusalForAWriteThatWasStoredConfirmsTheLease(t *testing.T
 	assert.False(t, lease.lastConfirmed().Before(sent),
 		"the renewal was stored, so the lease is confirmed from its send, not left at %s", was)
 }
+
+// TestVolumeLease_AStaleReaderDoesNotHideTheLease: a deposed leader answers
+// a lease read first, from behind the current leader. The newest answer wins,
+// so its "not found" or older revision neither fences nor stalls the holder.
+func TestVolumeLease_AStaleReaderDoesNotHideTheLease(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	leases := newTestLeases(t, natsURL, "node-a")
+	read := leases.kv.(*leaderReadKV)
+	_, err := read.Put(t.Context(), "vol-stalereader", []byte("zero"))
+	require.NoError(t, err)
+	rev, err := read.Put(t.Context(), "vol-stalereader", []byte("one"))
+	require.NoError(t, err)
+	require.Greater(t, rev, uint64(1))
+
+	stale, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(stale.Close)
+	for name, answer := range map[string]string{
+		"not found":      `{"error":{"code":404,"err_code":10037,"description":"no message found"}}`,
+		"older revision": `{"message":{"seq":1,"data":"b2xk","time":"2026-12-06T00:00:00Z"}}`,
+	} {
+		sub, err := stale.Subscribe(leaseMsgGetSubject, func(m *nats.Msg) { _ = m.Respond([]byte(answer)) })
+		require.NoError(t, err)
+		require.NoError(t, stale.Flush())
+
+		got, err := read.Get(t.Context(), "vol-stalereader")
+		require.NoError(t, err, "%s: a stale answer hid the lease", name)
+		assert.Equal(t, rev, got.Revision(), name)
+		assert.Equal(t, []byte("one"), got.Value(), name)
+		require.NoError(t, sub.Unsubscribe())
+	}
+}
+
+// TestVolumeLease_AStaleRefusalDoesNotHideAStoredWrite: a deposed leader
+// refuses a renewal at once while the current leader stores it. The stored
+// write wins, so the holder sees its acknowledgement and not the refusal.
+func TestVolumeLease_AStaleRefusalDoesNotHideAStoredWrite(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	leases := newTestLeases(t, natsURL, "node-a")
+	write := leases.kv.(*leaderReadKV)
+	first, err := write.Put(t.Context(), "vol-stalerefusal", []byte("one"))
+	require.NoError(t, err)
+
+	stale, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(stale.Close)
+	_, err = stale.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) {
+		_ = m.Respond([]byte(`{"error":{"code":400,"err_code":10164,"description":"wrong last sequence"}}`))
+	})
+	require.NoError(t, err)
+	require.NoError(t, stale.Flush())
+
+	rev, err := write.Update(t.Context(), "vol-stalerefusal", []byte("two"), first)
+	require.NoError(t, err, "a stale refusal hid a write the leader stored")
+	got, err := write.Get(t.Context(), "vol-stalerefusal")
+	require.NoError(t, err)
+	assert.Equal(t, rev, got.Revision())
+
+	// A genuine conflict is still a refusal.
+	_, err = write.Update(t.Context(), "vol-stalerefusal", []byte("three"), first)
+	require.ErrorIs(t, err, jetstream.ErrKeyRevisionMismatch)
+}

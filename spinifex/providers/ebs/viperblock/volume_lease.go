@@ -234,10 +234,10 @@ type volumeLease struct {
 	// always reports validity, so only a recovery can report a real length.
 	failures     int
 	failingSince time.Time
-	// unackedSince is when the first write after the last confirmation was sent
-	// whose acknowledgement never arrived, and zero when there is none. It is
-	// never before confirmed, and bounds when the server's TTL last restarted.
-	unackedSince time.Time
+	// condSince is when the first write conditioned on revision was sent, and
+	// zero when none was. A newer record of this lease's own was stored by such
+	// a write, since a conditional write applies only on its exact revision.
+	condSince time.Time
 }
 
 // acquire claims volumeName for this node, or reports who has it. Repeat
@@ -306,7 +306,7 @@ func (l *volumeLeases) acquire(ctx context.Context, volumeName string) (*volumeL
 			lease.revision = rev
 			lease.confirmed = publishSent
 		} else {
-			lease.unackedSince = publishSent
+			lease.condSince = publishSent
 			slog.Warn("volume lease: could not publish generation", "volume", volumeName, "err", uerr)
 		}
 	}
@@ -348,7 +348,7 @@ func (lease *volumeLease) launchEpoch(ctx context.Context) (uint64, error) {
 	}
 	updateCtx, cancel := context.WithTimeout(ctx, volumeLeaseRenewTimeout)
 	defer cancel()
-	sent := lease.leases.clock()
+	sent := lease.markConditionedSend(revision)
 	rev, err := lease.leases.kv.Update(updateCtx, lease.key, payload, revision)
 	if err != nil {
 		return 0, fmt.Errorf("take a launch epoch for %s: %w", lease.volume, err)
@@ -367,7 +367,7 @@ func (lease *volumeLease) launchEpoch(ctx context.Context) (uint64, error) {
 	}
 	lease.revision = rev
 	lease.confirmed = sent
-	lease.unackedSince = time.Time{}
+	lease.condSince = time.Time{}
 	lease.mu.Unlock()
 	return rev, nil
 }
@@ -624,7 +624,7 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 	updateCtx, cancel := context.WithTimeout(ctx, volumeLeaseRenewTimeout)
 	defer cancel()
 
-	sent := lease.leases.clock()
+	sent := lease.markConditionedSend(revision)
 	renewed, err := lease.leases.kv.Update(updateCtx, lease.key, payload, revision)
 	switch {
 	case err == nil:
@@ -646,7 +646,7 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 		lease.revision = renewed
 		lease.confirmed = sent
 		attempts, outage := lease.failures, time.Since(lease.failingSince)
-		lease.failures, lease.failingSince, lease.unackedSince = 0, time.Time{}, time.Time{}
+		lease.failures, lease.failingSince, lease.condSince = 0, time.Time{}, time.Time{}
 		lease.mu.Unlock()
 		if attempts > 0 {
 			slog.Warn("volume lease: renewals recovered, so the store was unwritable for this long",
@@ -668,9 +668,6 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 		lease.mu.Lock()
 		if lease.failures == 0 {
 			lease.failingSince = time.Now()
-		}
-		if lease.unackedSince.IsZero() {
-			lease.unackedSince = sent
 		}
 		lease.failures++
 		attempts, failingFor := lease.failures, time.Since(lease.failingSince)
@@ -745,12 +742,15 @@ func (lease *volumeLease) readopt(ctx context.Context, cause error) bool {
 			"volume", lease.volume, "generation", lease.generation, "revision", entry.Revision())
 		return true
 	}
-	if !lease.unackedSince.IsZero() {
-		since := lease.unackedSince
+	// Only a write conditioned on the current revision can have stored it, so
+	// the TTL restarted no earlier than the first such write was sent.
+	if since := lease.condSince; !since.IsZero() {
 		lease.revision = entry.Revision()
-		lease.confirmed = since
+		if since.After(lease.confirmed) {
+			lease.confirmed = since
+		}
 		attempts, outage := lease.failures, time.Since(lease.failingSince)
-		lease.failures, lease.failingSince, lease.unackedSince = 0, time.Time{}, time.Time{}
+		lease.failures, lease.failingSince, lease.condSince = 0, time.Time{}, time.Time{}
 		lease.mu.Unlock()
 		slog.Warn("volume lease: a write this node never saw acknowledged was stored, so the lease is confirmed from its send",
 			"volume", lease.volume, "generation", lease.generation, "revision", entry.Revision())
@@ -761,10 +761,23 @@ func (lease *volumeLease) readopt(ctx context.Context, cause error) bool {
 		return true
 	}
 	lease.revision = entry.Revision()
+	lease.condSince = time.Time{}
 	lease.mu.Unlock()
 	slog.Warn("volume lease: adopted a revision this node wrote but never saw acknowledged",
 		"volume", lease.volume, "generation", lease.generation, "revision", entry.Revision())
 	return true
+}
+
+// markConditionedSend returns the send time of a write conditioned on
+// revision, and records it as condSince when it is the first such write.
+func (lease *volumeLease) markConditionedSend(revision uint64) time.Time {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	sent := lease.leases.clock()
+	if lease.condSince.IsZero() && lease.revision == revision {
+		lease.condSince = sent
+	}
+	return sent
 }
 
 // loseToPeer marks the lease gone and fences the export. why is for the operator: the

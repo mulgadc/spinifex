@@ -226,6 +226,7 @@ A renewal that fails is tried again at once, but no sooner than 1 second after t
 Each rewrite is conditioned on the revision the holder last wrote, and a refused write that finds the entry gone or naming another owner or generation fences the export as a takeover.
 It may keep writing for 40 seconds after the last write the store acknowledged, measured from when that write was sent, because the server starts the entry's expiry when it applies the write and never earlier.
 A slow acknowledgement therefore shortens the remaining validity rather than extending it, and an acquisition acknowledged after its validity has already run out is refused as retryable.
+A refused update whose re-read finds this node's own entry, same owner and generation, at a newer revision counts as an acknowledgement sent when the first write conditioned on the holder's current revision was sent: a conditional write applies only on its exact revision, so only such a write can have stored it. This covers a write that timed out but was stored, and a write that a stale stream leader refused while the new leader stored it.
 
 For a holder that cannot renew, a timer is armed for the validity deadline, leaving a nominal 5 seconds before the entry can expire; when it fires, the export's nbdkit is fenced with SIGKILL (`volume_fence.go`).
 The kill comes first: the read that names the winner (bounded at 2 seconds) and the notice to the daemon follow it, so a hung lease store cannot hold the writer alive.
@@ -238,6 +239,7 @@ The lease bucket is one JetStream stream, and raft keeps a leader whose store ha
 So the NATS role on the server that leads that stream writes a probe key (`stall.probe.<server_name>`, which no volume can own) every second, and when a probe gets no answer in 3 seconds it steps down from the leadership of that stream (`runtime/roles/nats/leaderstall.go`).
 The step-down can block on the stalled store, and then the followers elect a leader when the heartbeats stop; after one step-down the server waits 30 seconds before it can step down again.
 The holder reads lease entries through the stream leader (`STREAM.MSG.GET`, `volume_lease_read.go`) rather than with a direct get, because nats-server answers a direct get inline on the client's connection, and a stalled local replica would hold every request on that connection, renewals included.
+Until a deposed leader learns of its successor it still answers the stream's writes and reads from a stale state: it refuses a write at once that the new leader stores, and reads an older record. So the holder gathers the answers to each lease write and read for up to 1 second: a stored write wins over a refusal, because only a quorum can store one, and the highest revision wins among reads.
 
 These rules bound only the holder's own clock.
 The storage backend does not reject a stale writer, so a paused or partitioned host that resumes after its validity can still write; generation enforcement at the write boundary is required by Q-24 in the umbrella repository's `docs/specs/viperblock/rfc3-1_overview.md` and is not implemented.

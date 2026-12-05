@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,15 +100,29 @@ func dmsetup(t *testing.T, args ...string) {
 // refuseAsStaleLeader answers every conditional write to the lease bucket from
 // ns at once with the refusal a stale stream leader sent on dev-prod: it kept
 // the stream's subscription and refused while the new leader stored the write.
-func refuseAsStaleLeader(t *testing.T, ns *server.Server) *nats.Subscription {
+// staleRefusals is what the held server refused: per lease key, the revisions
+// the refused writes were conditioned on.
+type staleRefusals struct {
+	mu    sync.Mutex
+	conds map[string][]uint64
+}
+
+func (r *staleRefusals) add(key string, cond uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.conds[key] = append(r.conds[key], cond)
+}
+
+func refuseAsStaleLeader(t *testing.T, ns *server.Server, refused *staleRefusals) *nats.Subscription {
 	t.Helper()
 	nc, err := nats.Connect(ns.ClientURL())
 	require.NoError(t, err)
 	t.Cleanup(nc.Close)
 	refusal := []byte(`{"error":{"code":400,"err_code":10164,"description":"wrong last sequence"}}`)
 	sub, err := nc.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) {
-		if m.Reply != "" && m.Header.Get(jetstream.ExpectedLastSubjSeqHeader) != "" {
-			_ = m.Respond(refusal)
+		cond, err := strconv.ParseUint(m.Header.Get(jetstream.ExpectedLastSubjSeqHeader), 10, 64)
+		if m.Reply != "" && err == nil && m.Respond(refusal) == nil {
+			refused.add(strings.TrimPrefix(m.Subject, "$KV."+volumeLeaseBucket+"."), cond)
 		}
 	})
 	require.NoError(t, err)
@@ -221,6 +236,7 @@ func TestLeaseLeaderStall_DeviceSuspend(t *testing.T) {
 	seen := ""
 	renewed := 0
 	var stale *nats.Subscription
+	refused := &staleRefusals{conds: map[string][]uint64{}}
 	for over := false; !over; {
 		select {
 		case <-hold:
@@ -240,14 +256,34 @@ func TestLeaseLeaderStall_DeviceSuspend(t *testing.T) {
 				t.Logf("+%s servers that report the lease stream leadership: %s", time.Since(start).Round(time.Millisecond), now)
 				seen = now
 			}
-			if stale == nil && len(leaders) > 1 {
-				stale = refuseAsStaleLeader(t, c.servers[leader])
+			if stale == nil && slices.ContainsFunc(leaders, func(n string) bool { return n != c.servers[leader].Name() }) {
+				stale = refuseAsStaleLeader(t, c.servers[leader], refused)
 				t.Logf("+%s the held server now refuses conditional writes at once, as a stale leader did on dev-prod", time.Since(start).Round(time.Millisecond))
 			}
 		}
 	}
+	inHold := renewedSince(start)
 	dmsetup(t, "resume", devices[leader])
 	resumed = true
+	require.NotNil(t, stale, "no other server took the lease stream's leadership during the stall")
+	// A write conditioned on revision R can only be stored as a revision above
+	// R, so a holder past every R it was refused on confirmed a refused write.
+	refused.mu.Lock()
+	n, past := 0, 0
+	for _, lease := range all {
+		conds := refused.conds[lease.key]
+		n += len(conds)
+		lease.mu.Lock()
+		if len(conds) > 0 && lease.revision > slices.Max(conds) {
+			past++
+		}
+		lease.mu.Unlock()
+	}
+	refused.mu.Unlock()
+	require.Positive(t, n, "the held server refused no renewal, so the stale-leader case was not exercised")
+	require.Positive(t, past, "no holder confirmed a write the held server refused")
+	t.Logf("renewals refused by the held server: %d; holders past every refused revision: %d; leases confirmed during the stall: %d of %d", n, past, inHold, len(all))
+	require.Equal(t, len(all), inHold, "a lease was not confirmed while the held server refused its renewals")
 	t.Logf("+%s device resumed", time.Since(start).Round(time.Millisecond))
 
 	// Give every lease one more validity deadline after the resume.

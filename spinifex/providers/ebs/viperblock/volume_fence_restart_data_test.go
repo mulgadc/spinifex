@@ -24,6 +24,12 @@ func restartNode(t *testing.T) (*Config, ebsprovider.EBSProvider) {
 	t.Helper()
 	pluginPath := requireExportTools(t)
 	conformance.RequireNBDTools(t)
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		if os.Getenv("SPINIFEX_REQUIRE_CONFORMANCE_TOOLS") != "" {
+			t.Fatal("qemu-img not installed (qemu-utils), but SPINIFEX_REQUIRE_CONFORMANCE_TOOLS is set")
+		}
+		t.Skip("qemu-img not installed (qemu-utils)")
+	}
 	fixture := testpredastore.Start(t)
 	_, natsURL := setupEmbeddedNATS(t)
 
@@ -124,8 +130,14 @@ func TestVolumeFence_SameNodeRepublishServesTheDataWrittenBeforeTheFence(t *test
 				})
 			})
 
+			// QEMU's own NBD block driver, the one a guest's disk goes through,
+			// must see the same bytes; the rest of the volume is still zero.
+			uri := nbdURIOf(t, again)
+			compare, err := exec.CommandContext(t.Context(), "qemu-img", "compare", "-f", "raw", "-F", "raw", in, uri).CombinedOutput()
+			require.NoErrorf(t, err, "qemu-img compare: %s", compare)
+
 			out := filepath.Join(dir, "out.bin")
-			nbdCopy(t, nbdURIOf(t, again), out)
+			nbdCopy(t, uri, out)
 			got, err := os.ReadFile(out)
 			require.NoError(t, err)
 			require.GreaterOrEqual(t, len(got), len(want))

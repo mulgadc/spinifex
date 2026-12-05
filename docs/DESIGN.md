@@ -237,6 +237,7 @@ Once a lease is lost or has lapsed it stays lost: a renewal that succeeds afterw
 The lease bucket is one JetStream stream, and raft keeps a leader whose store has stalled, because its heartbeats do not touch the store.
 So the NATS role on the server that leads that stream writes a probe key (`stall.probe.<server_name>`, which no volume can own) every second, and when a probe gets no answer in 3 seconds it steps down from the leadership of that stream (`runtime/roles/nats/leaderstall.go`).
 The step-down can block on the stalled store, and then the followers elect a leader when the heartbeats stop; after one step-down the server waits 30 seconds before it can step down again.
+The holder reads lease entries through the stream leader (`STREAM.MSG.GET`, `volume_lease_read.go`) rather than with a direct get, because nats-server answers a direct get inline on the client's connection, and a stalled local replica would hold every request on that connection, renewals included.
 
 These rules bound only the holder's own clock.
 The storage backend does not reject a stale writer, so a paused or partitioned host that resumes after its validity can still write; generation enforcement at the write boundary is required by Q-24 in the umbrella repository's `docs/specs/viperblock/rfc3-1_overview.md` and is not implemented.

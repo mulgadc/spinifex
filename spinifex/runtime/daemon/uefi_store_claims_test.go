@@ -27,16 +27,16 @@ func TestClusterHeartbeats_LastSeen(t *testing.T) {
 	_, err = kv.Put(t.Context(), clusterv1.HeartbeatKey("node-b"), []byte(`not json`))
 	require.NoError(t, err)
 
-	seen, found, err := h.LastSeen(t.Context(), "node-a")
+	seen, found, err := h.LastSeen(t.Context(), "node-a", time.Now())
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.True(t, seen.Equal(time.Date(2026, 11, 5, 1, 2, 3, 0, time.UTC)))
 
-	_, found, err = h.LastSeen(t.Context(), "node-b")
+	_, found, err = h.LastSeen(t.Context(), "node-b", time.Now())
 	require.Error(t, err, "ADR-0003:S7 (uefi_store_claims.go LastSeen): an undecodable heartbeat must not read as absent, or a live holder is taken over")
 	assert.False(t, found)
 
-	_, found, err = h.LastSeen(t.Context(), "node-c")
+	_, found, err = h.LastSeen(t.Context(), "node-c", time.Now())
 	require.NoError(t, err)
 	assert.False(t, found)
 }
@@ -49,7 +49,7 @@ func TestClusterHeartbeats_UnreadableBucketIsAnError(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, js.DeleteKeyValue(t.Context(), clusterv1.ClusterStateBucket))
 
-	_, _, err = clusterHeartbeats{kv: kv, js: js}.LastSeen(t.Context(), "node-a")
+	_, _, err = clusterHeartbeats{kv: kv, js: js}.LastSeen(t.Context(), "node-a", time.Now())
 	require.Error(t, err)
 }
 
@@ -93,7 +93,7 @@ func TestS7_HeartbeatALaggingReplicaMissesIsReadFromTheLeader(t *testing.T) {
 			_, err = kv.Put(t.Context(), clusterv1.HeartbeatKey("node-b"), body)
 			require.NoError(t, err)
 
-			seen, found, err := clusterHeartbeats{kv: laggingReplica{KeyValue: kv, old: replica}, js: js}.LastSeen(t.Context(), "node-b")
+			seen, found, err := clusterHeartbeats{kv: laggingReplica{KeyValue: kv, old: replica}, js: js}.LastSeen(t.Context(), "node-b", time.Now())
 
 			require.NoError(t, err)
 			require.True(t, found, "ADR-0003:S7 (uefi_store_claims.go LastSeen): a lagging replica's answer was trusted; confirm a stale or absent beat with the stream leader")
@@ -112,7 +112,36 @@ func TestClusterHeartbeats_DeletedBeatIsNotFound(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, kv.Delete(t.Context(), clusterv1.HeartbeatKey("node-b")))
 
-	_, found, err := clusterHeartbeats{kv: kv, js: js}.LastSeen(t.Context(), "node-b")
+	_, found, err := clusterHeartbeats{kv: kv, js: js}.LastSeen(t.Context(), "node-b", time.Now())
 	require.NoError(t, err)
 	assert.False(t, found)
+}
+
+// TestClusterHeartbeats_JudgesAtTheCallersClock: a beat that is fresh by the
+// wall clock but stale at the caller's now is confirmed with a check write
+// before it is returned, so a caller that decides at that now never acts on an
+// unchecked beat, however long it paused (ADR-0003:S7).
+func TestClusterHeartbeats_JudgesAtTheCallersClock(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket})
+	require.NoError(t, err)
+	written := time.Now().UTC().Truncate(time.Second)
+	_, err = kv.Put(t.Context(), clusterv1.HeartbeatKey("node-a"), []byte(`{"node":"node-a","timestamp":"`+written.Format(time.RFC3339)+`"}`))
+	require.NoError(t, err)
+	h := clusterHeartbeats{kv: kv, js: js}
+
+	_, err = kv.Get(t.Context(), clusterv1.HeartbeatCheckKey("node-a"))
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+	_, _, err = h.LastSeen(t.Context(), "node-a", written)
+	require.NoError(t, err)
+	_, err = kv.Get(t.Context(), clusterv1.HeartbeatCheckKey("node-a"))
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "a beat live at the caller's now needs no check")
+
+	later := written.Add(2 * clusterv1.LivenessWindow)
+	seen, found, err := h.LastSeen(t.Context(), "node-a", later)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.False(t, clusterv1.LiveAt(seen, later))
+	_, err = kv.Get(t.Context(), clusterv1.HeartbeatCheckKey("node-a"))
+	require.NoError(t, err, "a beat stale at the caller's now was returned without a check write")
 }

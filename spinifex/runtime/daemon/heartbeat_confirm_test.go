@@ -137,7 +137,7 @@ func TestLastSeenDoesNotReportAStaleCopyOfALiveNode(t *testing.T) {
 			return &jetstream.RawStreamMsg{Sequence: old, Data: stale.value}, nil
 		},
 	}
-	_, _, err = h.LastSeen(t.Context(), node)
+	_, _, err = h.LastSeen(t.Context(), node, time.Now())
 	require.ErrorIs(t, err, kvstore.ErrChanged, "a stale copy of a live node's heartbeat was not refused")
 
 	// The same old beat, when it really is the latest, is confirmed and counts.
@@ -147,7 +147,7 @@ func TestLastSeenDoesNotReportAStaleCopyOfALiveNode(t *testing.T) {
 	h.leaderRead = func(context.Context, jetstream.JetStream, string, kvstore.MsgGetRequest) (*jetstream.RawStreamMsg, error) {
 		return &jetstream.RawStreamMsg{Sequence: fresh, Data: stale.value}, nil
 	}
-	seen, found, err := h.LastSeen(t.Context(), node)
+	seen, found, err := h.LastSeen(t.Context(), node, time.Now())
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.False(t, clusterv1.LiveAt(seen, time.Now()), "a confirmed hour-old beat is stale")

@@ -21,7 +21,7 @@ const nodeLivenessWindow = clusterv1.LivenessWindow
 // node that has never been seen or whose record has expired; an error means the
 // answer is unknown, which a caller deciding on a takeover must not read as dead.
 type nodeLiveness interface {
-	LastSeen(ctx context.Context, node string) (seen time.Time, found bool, err error)
+	LastSeen(ctx context.Context, node string, now time.Time) (seen time.Time, found bool, err error)
 }
 
 // heartbeatLiveness reads node heartbeats from the cluster-state bucket the
@@ -59,14 +59,11 @@ func (l *heartbeatLiveness) bucket(ctx context.Context) (jetstream.KeyValue, err
 	return kv, nil
 }
 
-// lastSeenMargin is how long an unconfirmed beat must still stay live after it
-// is read, so a caller that judges it a moment later cannot find it stale.
-const lastSeenMargin = 10 * time.Second
-
 // LastSeen returns when node last wrote a heartbeat. No record, or one that
-// cannot be dated, is found=false. A beat that is not live, or none, counts
-// only once a conditional check write confirms no newer beat was committed.
-func (l *heartbeatLiveness) LastSeen(ctx context.Context, node string) (time.Time, bool, error) {
+// cannot be dated, is found=false. A beat that is not live at now, or none,
+// counts only once a conditional check write confirms no newer beat was
+// committed; the caller judges the result at the same now.
+func (l *heartbeatLiveness) LastSeen(ctx context.Context, node string, now time.Time) (time.Time, bool, error) {
 	kv, err := l.bucket(ctx)
 	if err != nil {
 		return time.Time{}, false, err
@@ -83,7 +80,7 @@ func (l *heartbeatLiveness) LastSeen(ctx context.Context, node string) (time.Tim
 	default:
 		rev = entry.Revision()
 		written, found = clusterv1.HeartbeatWritten(entry.Value())
-		if found && clusterv1.LiveAt(written.Add(-lastSeenMargin), time.Now()) {
+		if found && clusterv1.LiveAt(written, now) {
 			return written, true, nil
 		}
 	}

@@ -28,12 +28,13 @@ var _ vm.NodeLiveness = clusterHeartbeats{}
 // a failed read, or an entry that cannot be dated, is an error, because a beat
 // that exists may be a live node's.
 //
-// A live beat is returned as read; anything else is read from the leader and,
-// if still not live, confirmed with a conditional check write before it counts.
-func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time, bool, error) {
+// A beat live at now is returned as read; anything else is read from the
+// leader and, if still not live at now, confirmed with a conditional check
+// write before it counts. The caller judges the result at the same now.
+func (h clusterHeartbeats) LastSeen(ctx context.Context, node string, now time.Time) (time.Time, bool, error) {
 	key := clusterv1.HeartbeatKey(node)
 	if entry, err := h.kv.Get(ctx, key); err == nil {
-		if written, ok := clusterv1.HeartbeatWritten(entry.Value()); ok && clusterv1.LiveAt(written.Add(-lastSeenMargin), time.Now()) {
+		if written, ok := clusterv1.HeartbeatWritten(entry.Value()); ok && clusterv1.LiveAt(written, now) {
 			return written, true, nil
 		}
 	}
@@ -62,7 +63,7 @@ func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time
 			if written, ok = clusterv1.HeartbeatWritten(msg.Data); !ok {
 				return time.Time{}, false, fmt.Errorf("heartbeat for %s cannot be dated", node)
 			}
-			if clusterv1.LiveAt(written.Add(-lastSeenMargin), time.Now()) {
+			if clusterv1.LiveAt(written, now) {
 				return written, true, nil
 			}
 			found = true
@@ -75,11 +76,6 @@ func (h clusterHeartbeats) LastSeen(ctx context.Context, node string) (time.Time
 	}
 	return written, found, nil
 }
-
-// lastSeenMargin is how long an unconfirmed beat must still stay live after it
-// is read, so a caller that judges it a moment later on its own clock cannot
-// find it stale; any older beat is confirmed with a check write first.
-const lastSeenMargin = 10 * time.Second
 
 // kvOperationHeader marks a KV stream message that deletes or purges its key.
 const kvOperationHeader = "KV-Operation"

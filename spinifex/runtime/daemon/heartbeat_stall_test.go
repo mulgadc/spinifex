@@ -109,11 +109,11 @@ func heartbeatStall(t *testing.T, holdLeader, reads, healthy bool) {
 	// is already almost an interval old when the stall begins.
 	<-time.After(heartbeatInterval - 500*time.Millisecond)
 	start := time.Now()
-	var stepDowns atomic.Int64
+	var stepDownAt atomic.Int64
 	if healthy {
 		prev := slog.Default()
 		// A new handler: wrapping the default one deadlocks once it is the default.
-		slog.SetDefault(slog.New(stepDownCounter{Handler: slog.NewTextHandler(os.Stderr, nil), stream: stream, n: &stepDowns}))
+		slog.SetDefault(slog.New(stepDownCounter{Handler: slog.NewTextHandler(os.Stderr, nil), server: c.Servers[held].Name(), stream: stream, start: start, n: &stepDownAt}))
 		t.Cleanup(func() { slog.SetDefault(prev) })
 	}
 	resume := c.Suspend(t, held)
@@ -155,28 +155,40 @@ func heartbeatStall(t *testing.T, holdLeader, reads, healthy bool) {
 	require.Less(t, worst, isolationFenceAfter,
 		"a node would have fenced its guests while only one store was held")
 	if healthy {
-		require.Positive(t, stepDowns.Load(), "the held leader's watch never stepped down")
+		stepAt := time.Duration(stepDownAt.Load())
+		require.Positive(t, stepAt, "the held leader's watch never stepped down")
+		require.LessOrEqual(t, stepAt, moved, "the leadership moved before the held server's watch stepped down")
 		require.Positive(t, moved, "the leadership never moved")
 		require.Less(t, moved, c.Hold, "the leadership moved only after the store resumed")
 	}
 }
 
-// stepDownCounter counts the leader-stall watch's step-downs from stream.
+// stepDownCounter records when the held server's leader-stall watch first
+// stepped down from stream, as time since start (0: never).
 type stepDownCounter struct {
 	slog.Handler
 
+	server string
 	stream string
+	start  time.Time
 	n      *atomic.Int64
 }
 
 func (h stepDownCounter) Handle(ctx context.Context, r slog.Record) error {
 	if strings.Contains(r.Message, "steps down from its leadership") {
+		var server, stream string
 		r.Attrs(func(a slog.Attr) bool {
-			if a.Key == "stream" && a.Value.String() == h.stream {
-				h.n.Add(1)
+			switch a.Key {
+			case "server":
+				server = a.Value.String()
+			case "stream":
+				stream = a.Value.String()
 			}
 			return true
 		})
+		if server == h.server && stream == h.stream {
+			h.n.CompareAndSwap(0, int64(time.Since(h.start)))
+		}
 	}
 	return h.Handler.Handle(ctx, r)
 }

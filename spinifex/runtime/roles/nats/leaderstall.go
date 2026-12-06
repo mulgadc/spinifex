@@ -50,6 +50,7 @@ const leaderStallCooldown = 30 * time.Second
 // when a write to that stream gets no answer within the bound. Raft keeps a
 // leader whose store has stalled, because its heartbeats do not touch the store.
 type leaderStallWatch struct {
+	server   string
 	stream   string
 	bound    time.Duration
 	cooldown time.Duration
@@ -108,7 +109,7 @@ func (w *leaderStallWatch) check(ctx context.Context) bool {
 	w.mu.Unlock()
 
 	slog.Warn("nats: a write to a stream this server leads got no answer, so this server steps down from its leadership",
-		"stream", w.stream, "bound_ms", otelsetup.Millis(w.bound), "err", err)
+		"server", w.server, "stream", w.stream, "bound_ms", otelsetup.Millis(w.bound), "err", err)
 	// The step-down can wait on the stalled store, so it runs alone and the
 	// watch keeps its schedule.
 	go func() {
@@ -211,6 +212,7 @@ func newLeaderStallWatch(ns *server.Server, opts *server.Options, bucket string)
 	}
 	group := &raftGroup{ns: ns, account: account, stream: stream}
 	w := &leaderStallWatch{
+		server:    ns.Name(),
 		stream:    stream,
 		bound:     leaderStallBound,
 		cooldown:  leaderStallCooldown,
@@ -264,8 +266,10 @@ func (g *raftGroup) known() string {
 	return ""
 }
 
-// stepDown steps down through the raft node of the learned group, or through
-// the exported step-down when no group is known or it is gone.
+// stepDown steps down through the raft node of the learned group. With none
+// known, as when the store stalled before it was learned, it steps down from
+// each group in the account whose apply has stopped, found without the stream
+// lock; only if there is none does it use the exported step-down.
 func (g *raftGroup) stepDown() error {
 	if name := g.known(); name != "" {
 		if n := lookupRaftNode(g.ns, name); n != nil {
@@ -274,7 +278,44 @@ func (g *raftGroup) stepDown() error {
 		// The stream was made again under another group.
 		g.name.Store(nil)
 	}
+	stalled := stalledLeaderGroups(g.ns, g.account, applyStallSample)
+	var errs []error
+	for _, name := range stalled {
+		if n := lookupRaftNode(g.ns, name); n != nil {
+			errs = append(errs, n.StepDown())
+		}
+	}
+	if len(stalled) > 0 {
+		return errors.Join(errs...)
+	}
 	return g.ns.JetStreamStepdownStream(g.account, g.stream)
+}
+
+// applyStallSample is how long a group's applied index must stand still, with
+// committed entries waiting, for its apply to count as stopped.
+const applyStallSample = 500 * time.Millisecond
+
+// stalledLeaderGroups names the raft groups in account that ns leads and whose
+// applied index did not move over sample while committed entries waited. It
+// reads only raft state, never a stream, so it answers during a store stall.
+func stalledLeaderGroups(ns *server.Server, account string, sample time.Duration) []string {
+	read := func() map[string]server.RaftzGroup {
+		st := ns.Raftz(&server.RaftzOptions{AccountFilter: account})
+		if st == nil {
+			return nil
+		}
+		return (*st)[account]
+	}
+	before := read()
+	<-time.After(sample)
+	var stalled []string
+	for name, now := range read() {
+		was, ok := before[name]
+		if ok && now.State == server.Leader.String() && was.State == server.Leader.String() && now.Applied == was.Applied && now.Committed > now.Applied {
+			stalled = append(stalled, name)
+		}
+	}
+	return stalled
 }
 
 // raftGroupOf names the raft group of stream in account on ns, or "" when ns

@@ -628,7 +628,7 @@ func (m *Manager) terminateCleanup(instance *VM) {
 		}
 	}
 
-	m.returnChargeAfterExit(instance)
+	m.deallocateResources(instance)
 }
 
 // cleanupAfterQEMU deletes the volumes and the UEFI store only once QEMU is

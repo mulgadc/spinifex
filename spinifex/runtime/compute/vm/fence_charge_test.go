@@ -4,10 +4,12 @@ package vm
 //(the VM's reservation binding and the resource controller it was taken from).
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -93,4 +95,52 @@ func TestClassifyRestoredInstances_AFencedRecordHoldsNoCharge(t *testing.T) {
 	m.deallocateResources(v)
 
 	assert.Zero(t, rc.returnedCount(), "ADR-0015: a record that holds no charge has nothing to return")
+}
+
+func (f *fakeResourceController) takeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.takes
+}
+
+// TestFenceVolume_ATerminateAfterTheFenceReturnsNothingMore: the terminate of a
+// fenced instance is the usual next request, and must not return the charge again.
+func TestFenceVolume_ATerminateAfterTheFenceReturnsNothingMore(t *testing.T) {
+	m, instance, res := chargedFencedGuest(t, "vol-fenceterm", "")
+
+	m.FenceVolume(t.Context(), "vol-fenceterm", "lease moved to node-b")
+	waitFenceTeardown(t, m)
+	require.NoError(t, m.Terminate(instance.ID))
+
+	assert.Equal(t, 1, res.returnedCount(), "ADR-0015: one charge is returned once")
+}
+
+// TestFenceVolume_KeepsTheChargeWithoutProofOfExit: QEMU answered quit, but with
+// no PID file nothing shows it exited, so its capacity is not offered to another guest.
+func TestFenceVolume_KeepsTheChargeWithoutProofOfExit(t *testing.T) {
+	m, instance, res := chargedFencedGuest(t, "vol-fencenoproof", "")
+	require.NoError(t, hostprocess.RemovePidFile(instance.ID))
+
+	m.FenceVolume(t.Context(), "vol-fencenoproof", "lease moved to node-b")
+	waitFenceTeardown(t, m)
+
+	assert.Zero(t, res.returnedCount(), "ADR-0015: a process that may still run keeps its charge")
+}
+
+// TestRestartCrashedInstance_EachChargeIsReturnedOnce: a crash returns the
+// charge, the restart takes one and its failed launch returns it, so a later
+// teardown has nothing left to return.
+func TestRestartCrashedInstance_EachChargeIsReturnedOnce(t *testing.T) {
+	m, rc, _, _ := crashTestManager(t)
+	m.deps.VolumeMounter = &fakeVolumeMounter{mountErr: errors.New("no volume service")}
+	require.NoError(t, rc.Allocate("t3.micro"))
+	instance := &VM{ID: "i-crashonce", Status: StateRunning, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+	m.Insert(instance)
+
+	m.HandleCrash(instance, errors.New("test crash"))
+	m.RestartCrashedInstance(instance)
+	require.Equal(t, StateError, m.Status(instance), "the restart cannot mount its volume")
+	m.ForgetSuperseded(instance)
+
+	assert.Equal(t, rc.takeCount(), rc.returnedCount(), "ADR-0015: each charge taken is returned once")
 }

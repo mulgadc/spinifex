@@ -2,7 +2,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os/exec"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,6 +40,52 @@ func roomForOneGuest(t *testing.T, d *Daemon, typeName string) *ec2.InstanceType
 	return it
 }
 
+// failingMounter refuses every mount, so a launch stops before QEMU.
+type failingMounter struct{}
+
+func (failingMounter) Mount(context.Context, *vm.VM) error {
+	return errors.New("no volume service in this test")
+}
+func (failingMounter) Unmount(context.Context, *vm.VM) error         { return nil }
+func (failingMounter) Abandon(context.Context, *vm.VM, string) error { return nil }
+func (failingMounter) MountOne(context.Context, string, *vm.EBSRequest) error {
+	return nil
+}
+func (failingMounter) UnmountOne(context.Context, string, vm.EBSRequest) error {
+	return nil
+}
+
+var _ vm.VolumeMounter = failingMounter{}
+
+// wireChargeDeps gives d's VM manager the node's own resource manager, as the
+// running daemon does, and a launch that fails at the mount.
+func wireChargeDeps(d *Daemon) {
+	d.vmMgr.SetDeps(vm.Deps{
+		NodeID:        d.node,
+		Resources:     newResourceControllerAdapter(d.resourceMgr),
+		InstanceTypes: newInstanceTypeResolverAdapter(d.resourceMgr),
+		VolumeMounter: failingMounter{},
+		TransitionState: func(v *vm.VM, to vm.InstanceState) error {
+			d.vmMgr.Inspect(v, func(v *vm.VM) { v.Status = to })
+			return nil
+		},
+	})
+}
+
+// firstMicroType is the first general-purpose micro type this host offers.
+func firstMicroType(t *testing.T, d *Daemon) string {
+	t.Helper()
+	names := make([]string, 0, len(d.resourceMgr.instanceTypes))
+	for name := range d.resourceMgr.instanceTypes {
+		if strings.HasSuffix(name, ".micro") && !strings.HasPrefix(name, "sys.") {
+			names = append(names, name)
+		}
+	}
+	require.NotEmpty(t, names)
+	slices.Sort(names)
+	return names[0]
+}
+
 // liveStandInQEMU starts a process that stands in for instanceID's QEMU, with
 // the PID file the fence reads.
 func liveStandInQEMU(t *testing.T, instanceID string) {
@@ -56,9 +105,10 @@ func liveStandInQEMU(t *testing.T, instanceID string) {
 // for that guest only, and its start is refused for capacity the fence freed.
 func TestStartInstances_AdmitsAVolumeFencedGuestOnAFullNode(t *testing.T) {
 	d := createTestDaemon(t, sharedNATSURL)
+	wireChargeDeps(d)
 	const instanceID = "i-0fe0ced0f011ab0de"
-	typeName := getTestInstanceType(t)
-	roomForOneGuest(t, d, typeName)
+	typeName := firstMicroType(t, d)
+	it := roomForOneGuest(t, d, typeName)
 	liveStandInQEMU(t, instanceID)
 
 	d.vmMgr.Insert(&vm.VM{
@@ -86,4 +136,7 @@ func TestStartInstances_AdmitsAVolumeFencedGuestOnAFullNode(t *testing.T) {
 		&ec2.StartInstancesInput{InstanceIds: []*string{aws.String(instanceID)}}, d.natsConn, testAccountID)
 	assert.Falsef(t, awserrors.IsErrorCode(err, awserrors.ErrorInsufficientInstanceCapacity),
 		"StartInstances of the fenced guest was refused for capacity its own fence freed: %v", err)
+	require.Error(t, err, "the launch cannot mount a volume in this test")
+	assert.Equal(t, 1, d.resourceMgr.canAllocate(it, 1),
+		"the failed launch returns the start's charge, so the guest can still start here")
 }

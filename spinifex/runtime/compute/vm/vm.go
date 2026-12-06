@@ -141,6 +141,14 @@ type VM struct {
 	// and asked QEMU to quit, so the exit that follows is a stop, not a crash.
 	guestPoweroff atomic.Bool `json:"-"`
 
+	// chargeReturned is set while this node holds no vCPU and memory charge for
+	// the guest. Unset, the guest holds one charge of InstanceType from
+	// CapacityReservationId, or from the general pool. Never persisted.
+	chargeReturned atomic.Bool `json:"-"`
+
+	// fenceSettling is set while a volume fence tears the guest down.
+	fenceSettling atomic.Bool `json:"-"`
+
 	// relaunchMu is held while a reboot swaps this guest's QEMU process, so a
 	// stop or terminate never unmounts volumes under a process being started.
 	relaunchMu sync.Mutex `json:"-"`

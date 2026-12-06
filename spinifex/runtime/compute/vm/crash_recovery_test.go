@@ -513,6 +513,7 @@ func TestRestartCrashedInstance_NotInError(t *testing.T) {
 	}
 	m.Insert(instance)
 
+	instance.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(instance)
 
 	assert.Equal(t, 0, rc.allocateCount("t3.micro"),
@@ -534,6 +535,7 @@ func TestRestartCrashedInstance_ShuttingDown(t *testing.T) {
 	}
 	m.Insert(instance)
 
+	instance.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(instance)
 
 	assert.Equal(t, 0, rc.allocateCount("t3.micro"),
@@ -587,6 +589,7 @@ func TestRestartCrashedInstance_AllocateFailure(t *testing.T) {
 	}
 	m.Insert(instance)
 
+	instance.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(instance)
 
 	assert.Equal(t, StateError, m.Status(instance))
@@ -613,6 +616,7 @@ func TestRestartCrashedInstance_AllocateFailureKeepsFenceReason(t *testing.T) {
 			}
 			m.Insert(instance)
 
+			instance.chargeReturned.Store(true) // a crash returned its charge
 			m.RestartCrashedInstance(instance)
 
 			assert.Equal(t, code, aws.StringValue(instance.Instance.StateReason.Code))
@@ -637,6 +641,7 @@ func TestRestartCrashedInstance_RefreshesLaunchTime(t *testing.T) {
 	}
 	m.Insert(instance)
 
+	instance.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(instance)
 
 	require.NotNil(t, instance.Instance.LaunchTime)
@@ -684,6 +689,7 @@ func TestRestartCrashedInstance_RunFailureRollback(t *testing.T) {
 	}
 	m.Insert(instance)
 
+	instance.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(instance)
 
 	assert.Equal(t, baseline, rc.allocateCount("t3.micro"),
@@ -721,6 +727,7 @@ func TestRestartCrashedInstance_RunFailureKeepsFenceReason(t *testing.T) {
 	instance.EBSRequests.Requests = []EBSRequest{{Name: "vol-1"}}
 	m.Insert(instance)
 
+	instance.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(instance)
 	m.goroutineWg.Wait()
 
@@ -753,6 +760,7 @@ func TestRestartCrashedInstance_RunFailureReleasesGPU(t *testing.T) {
 	}
 	m.Insert(instance)
 
+	instance.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(instance)
 
 	assert.Equal(t, StateError, m.Status(instance))

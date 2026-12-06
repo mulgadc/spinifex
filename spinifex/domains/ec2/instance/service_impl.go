@@ -3098,7 +3098,8 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 					"instanceId", instance.ID, "err", relErr)
 			}
 		}
-		s.resourceMgr.Deallocate(instanceType)
+		// Through the one return point, since a fence during the launch may have returned it.
+		s.vmMgr.ReleaseCharge(instance)
 		s.vmMgr.Delete(instance.ID)
 		undo()
 		if refusal := volumeHeldElsewhereError(err); refusal != nil {

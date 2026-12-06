@@ -53,8 +53,9 @@ func killVerifiedQEMU(instanceID string) (verified, gone bool) {
 	}
 	defer func() { _ = unix.Close(fd) }()
 	if !processNamesInstance(qemuProcRoot, pid, instanceID) {
-		slog.Warn("PID file of a fenced instance names another process; not signalling it",
+		slog.Warn("PID file of a fenced instance names another process; removing the stale file, not signalling it",
 			"instance", instanceID, "pid", pid)
+		_ = hostprocess.RemovePidFile(instanceID)
 		return false, false
 	}
 	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {

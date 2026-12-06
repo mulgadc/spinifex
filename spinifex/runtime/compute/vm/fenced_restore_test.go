@@ -98,6 +98,8 @@ func TestClassifyRestoredInstances_NeverSignalsAReusedPID(t *testing.T) {
 
 	assert.True(t, running(), "ADR-0003:S7: a process restore cannot tie to the instance is never killed")
 	assert.Zero(t, rc.adoptedCount("t3.micro"), "and it is not counted as this guest")
+	_, err := hostprocess.ReadPidFile(v.ID)
+	assert.Error(t, err, "the stale PID file goes, so a start of the guest is not refused for that process")
 }
 
 // TestClassifyRestoredInstances_CountsAFencedQEMUWithoutAPIDFile: a QEMU that

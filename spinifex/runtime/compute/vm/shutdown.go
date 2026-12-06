@@ -856,22 +856,68 @@ func (m *Manager) cleanupExtraENITaps(instance *VM) {
 	}
 }
 
-// deallocateResources releases the per-instance vCPU/memory reservation
-// back to the resource controller. The single release/restore chokepoint for
-// stop, terminate and crash recovery.
+// deallocateResources returns the guest's vCPU and memory charge to the
+// resource controller, once: only the call that marks the charge returned
+// gives it back. Every return of a guest's charge goes through here.
 func (m *Manager) deallocateResources(instance *VM) {
-	if m.deps.Resources == nil || instance.InstanceType == "" {
+	var instanceType, reservationID string
+	m.Inspect(instance, func(v *VM) {
+		if !v.chargeReturned.CompareAndSwap(false, true) {
+			return
+		}
+		instanceType, reservationID = v.InstanceType, v.CapacityReservationId
+	})
+	if instanceType == "" || m.deps.Resources == nil {
 		return
 	}
-	// A reservation-bound instance returns its slot to the reservation, not the
-	// general pool. CapacityReservationId is set at launch and only cleared (under
-	// the manager lock, on crash before a general-capacity restart), so the
-	// stop/terminate/crash reads here do not overlap that clear.
-	if instance.CapacityReservationId != "" {
-		m.deps.Resources.ReleaseToReservation(instance.CapacityReservationId, instance.InstanceType)
+	// A reservation-bound charge returns its slot to the reservation.
+	if reservationID != "" {
+		m.deps.Resources.ReleaseToReservation(reservationID, instanceType)
 		return
 	}
-	m.deps.Resources.Deallocate(instance.InstanceType)
+	m.deps.Resources.Deallocate(instanceType)
+}
+
+// ReleaseCharge returns the charge instance holds, once. A caller that took a
+// charge for a start returns it here when the launch fails.
+func (m *Manager) ReleaseCharge(instance *VM) {
+	m.deallocateResources(instance)
+}
+
+// StartCharge reports whether a start of instance needs a new charge, which is
+// false while the guest still holds one. It refuses while a volume fence tears
+// the guest down, so a start never overlaps that teardown.
+func (m *Manager) StartCharge(instance *VM) (bool, error) {
+	var settling, need bool
+	var status InstanceState
+	m.Inspect(instance, func(v *VM) {
+		status = v.Status
+		settling = v.fenceSettling.Load()
+		need = v.chargeReturned.Load()
+	})
+	if status != StateStopped && status != StateError {
+		return false, fmt.Errorf("%w: instance %s is %s", ErrInvalidTransition, instance.ID, status)
+	}
+	if settling {
+		return false, fmt.Errorf("%w: a fence is still stopping instance %s", ErrInvalidTransition, instance.ID)
+	}
+	return need, nil
+}
+
+// ChargeTaken gives instance the general-pool charge its caller just took. It
+// refuses a guest that still holds a charge or that a terminate has taken; the
+// caller then returns its charge itself.
+func (m *Manager) ChargeTaken(instance *VM) bool {
+	taken := false
+	m.Inspect(instance, func(v *VM) {
+		if v.Status == StateShuttingDown || v.Status == StateTerminated || !v.chargeReturned.Load() {
+			return
+		}
+		v.chargeReturned.Store(false)
+		v.CapacityReservationId = ""
+		taken = true
+	})
+	return taken
 }
 
 // transitionWithPrecheck validates the transition then calls TransitionState.

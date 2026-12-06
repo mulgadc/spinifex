@@ -275,6 +275,7 @@ func TestRestartCrashedInstance_RefusesAClaimedCopy(t *testing.T) {
 	m.Insert(failed)
 	require.True(t, m.ClaimSuperseded(failed))
 
+	failed.chargeReturned.Store(true) // a crash returned its charge
 	m.RestartCrashedInstance(failed)
 
 	assert.Equal(t, StateError, m.Status(failed))

@@ -222,9 +222,11 @@ This covers only requests that are already mounted when the instance starts; not
 
 Before opening an engine on a volume, the Viperblock worker takes a lease: one entry per volume in the `VIPERBLOCK_VOLUME_LEASES` JetStream KV bucket, which expires 45 seconds after its last write (`providers/ebs/viperblock/volume_lease.go`).
 A renewal becomes eligible once the last confirmed write is 10 seconds old, and the holder checks for that periodically, so the rewrite lands some time after that point.
+A renewal that fails is tried again at once, but no sooner than 1 second after the previous attempt, so an attempt is in flight when the store recovers; the validity deadline below does not move.
 Each rewrite is conditioned on the revision the holder last wrote, and a refused write that finds the entry gone or naming another owner or generation fences the export as a takeover.
 It may keep writing for 40 seconds after the last write the store acknowledged, measured from when that write was sent, because the server starts the entry's expiry when it applies the write and never earlier.
 A slow acknowledgement therefore shortens the remaining validity rather than extending it, and an acquisition acknowledged after its validity has already run out is refused as retryable.
+A refused update whose re-read finds this node's own entry, same owner and generation, at a newer revision counts as an acknowledgement sent when the first write conditioned on the holder's current revision was sent: a conditional write applies only on its exact revision, so only such a write can have stored it. This covers a write that timed out but was stored, and a write that a stale stream leader refused while the new leader stored it.
 
 For a holder that cannot renew, a timer is armed for the validity deadline, leaving a nominal 5 seconds before the entry can expire; when it fires, the export's nbdkit is fenced with SIGKILL (`volume_fence.go`).
 The kill comes first: the read that names the winner (bounded at 2 seconds) and the notice to the daemon follow it, so a hung lease store cannot hold the writer alive.
@@ -232,6 +234,12 @@ The notice is a request that viperblockd repeats every 2 seconds until the local
 On the notice the daemon moves the guest using the volume to `error` with state reason `Server.VolumeFenced` and SIGKILLs its QEMU immediately rather than shutting it down gracefully, because there is no disk left to flush to; it only stops the guest process and removes its taps, and never terminates the instance or deletes a volume.
 The fence runs on its own goroutine, so Go scheduling, that goroutine and process termination all delay the kill, and enough delay can use up the whole margin; a kill held in uninterruptible sleep, which the fence waits up to 30 seconds for, is the extreme case.
 Once a lease is lost or has lapsed it stays lost: a renewal that succeeds afterwards is ignored, and another open on the same node cannot share it while the fence runs.
+
+The lease bucket is one JetStream stream, and raft keeps a leader whose store has stalled, because its heartbeats do not touch the store.
+So the NATS role on the server that leads that stream writes a probe key (`stall.probe.<server_name>`, which no volume can own) every second, and when a probe gets no answer in 3 seconds it steps down from the leadership of that stream (`runtime/roles/nats/leaderstall.go`).
+The step-down can block on the stalled store, and then the followers elect a leader when the heartbeats stop; after one step-down the server waits 30 seconds before it can step down again.
+The holder reads lease entries through the stream leader (`STREAM.MSG.GET`, `volume_lease_read.go`) rather than with a direct get, because nats-server answers a direct get inline on the client's connection, and a stalled local replica would hold every request on that connection, renewals included.
+Until a deposed leader learns of its successor it still answers the stream's writes and reads from a stale state: it refuses a write at once that the new leader stores, and reads an older record. So the holder gathers the answers to each lease write and read for up to 1 second: a stored write wins over a refusal, because only a quorum can store one, and the highest revision wins among reads.
 
 These rules bound only the holder's own clock.
 The storage backend does not reject a stale writer, so a paused or partitioned host that resumes after its validity can still write; generation enforcement at the write boundary is required by Q-24 in the umbrella repository's `docs/specs/viperblock/rfc3-1_overview.md` and is not implemented.

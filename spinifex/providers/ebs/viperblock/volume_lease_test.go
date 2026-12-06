@@ -3,6 +3,7 @@ package viperblock
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"errors"
 	"fmt"
 	"os"
@@ -198,6 +199,7 @@ type conflictKV struct {
 	code     jetstream.ErrorCode
 	getErr   error
 	getValue []byte
+	getEntry jetstream.KeyValueEntry
 }
 
 func (k *conflictKV) Update(context.Context, string, []byte, uint64) (uint64, error) {
@@ -213,6 +215,8 @@ func (k *conflictKV) Get(ctx context.Context, key string) (jetstream.KeyValueEnt
 	switch {
 	case k.getErr != nil:
 		return nil, k.getErr
+	case k.getEntry != nil:
+		return k.getEntry, nil
 	case k.getValue != nil:
 		return stubEntry{value: k.getValue, revision: 99}, nil
 	}
@@ -388,30 +392,69 @@ func TestVolumeLease_RenewalConflictWithAnUnreadableEntryKeepsTheLease(t *testin
 }
 
 // TestVolumeLease_RenewalAgainstAMissingEntryIsATakeover covers the entry being
-// gone rather than changed. There is nothing to re-read and nothing to adopt,
-// and the server may already have granted it to somebody else.
+// gone rather than changed. A delete marker newer than the last acknowledged
+// write shows the entry was removed and the server may grant it again, so the
+// lease is lost. A bare "not found" can be a stale server's answer while the
+// record cannot yet have expired, so it is kept until its validity lapses.
 func TestVolumeLease_RenewalAgainstAMissingEntryIsATakeover(t *testing.T) {
 	t.Parallel()
 
 	_, natsURL := setupEmbeddedNATS(t)
-	leases := newTestLeases(t, natsURL, "node-a")
+	for _, tc := range []struct {
+		name   string
+		getErr func(rev uint64) error
+		lost   bool
+	}{
+		{name: "a newer delete marker", getErr: func(rev uint64) error { return errLeaseRemoved{revision: rev + 1} }, lost: true},
+		{name: "an older delete marker", getErr: func(rev uint64) error { return errLeaseRemoved{revision: rev} }},
+		{name: "a bare not found", getErr: func(uint64) error { return jetstream.ErrKeyNotFound }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leases := newTestLeases(t, natsURL, "node-a")
+			lease, err := leases.acquire(t.Context(), "vol-renewmissing-"+strings.ReplaceAll(tc.name, " ", "-"))
+			require.NoError(t, err)
+			lease.stop()
+			<-lease.done
 
-	lease, err := leases.acquire(t.Context(), "vol-renewmissing")
+			leases.kv = &conflictKV{
+				KeyValue: leases.kv,
+				code:     jetstream.JSErrCodeStreamWrongLastSequenceConstant,
+				getErr:   tc.getErr(lease.currentRevision()),
+			}
+
+			assert.Equal(t, !tc.lost, lease.renew(t.Context()))
+			lease.mu.Lock()
+			defer lease.mu.Unlock()
+			assert.Equal(t, tc.lost, lease.lost)
+		})
+	}
+}
+
+// TestVolumeLease_AStaleRecordOfAnotherOwnerIsNoTakeover: a re-read that
+// returns a record no newer than the last acknowledged write is a stale
+// server's answer, so another owner named in it fences nothing.
+func TestVolumeLease_AStaleRecordOfAnotherOwnerIsNoTakeover(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	leases := newTestLeases(t, natsURL, "node-a")
+	lease, err := leases.acquire(t.Context(), "vol-staleowner")
 	require.NoError(t, err)
 	lease.stop()
 	<-lease.done
 
+	other, err := json.Marshal(volumeLeaseRecord{Owner: "node-b", Generation: lease.generation + 1})
+	require.NoError(t, err)
 	leases.kv = &conflictKV{
 		KeyValue: leases.kv,
 		code:     jetstream.JSErrCodeStreamWrongLastSequenceConstant,
-		getErr:   jetstream.ErrKeyNotFound,
+		getEntry: &leaderEntry{key: lease.key, value: other, revision: lease.currentRevision()},
 	}
 
-	assert.False(t, lease.renew(t.Context()), "an entry that is gone cannot show this node is the only writer")
-
+	assert.True(t, lease.renew(t.Context()), "a stale record fenced the holder")
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	assert.True(t, lease.lost, "a missing entry is a lost lease")
+	assert.False(t, lease.lost)
 }
 
 // TestVolumeLease_FencingRule states the rule itself, in one place, because the

@@ -323,33 +323,90 @@ func TestVolumeLease_AStaleReaderDoesNotHideTheLease(t *testing.T) {
 }
 
 // TestVolumeLease_AStaleRefusalDoesNotHideAStoredWrite: a deposed leader
-// refuses a renewal at once while the current leader stores it. The stored
-// write wins, so the holder sees its acknowledgement and not the refusal.
+// refuses a renewal at once and the current leader stores it 200 ms later. The
+// stored write wins, so the holder sees its acknowledgement and not the
+// refusal; when both refuse, the refusal stands.
 func TestVolumeLease_AStaleRefusalDoesNotHideAStoredWrite(t *testing.T) {
 	t.Parallel()
 
 	_, natsURL := setupEmbeddedNATS(t)
-	leases := newTestLeases(t, natsURL, "node-a")
-	write := leases.kv.(*leaderReadKV)
-	first, err := write.Put(t.Context(), "vol-stalerefusal", []byte("one"))
+	nc, err := nats.Connect(natsURL)
 	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	write := &leaderReadKV{nc: nc}
+	refusal := []byte(`{"error":{"code":400,"err_code":10164,"description":"wrong last sequence"}}`)
+	respond := func(subject string, after time.Duration, reply []byte) {
+		t.Helper()
+		sub, err := nc.Subscribe(subject, func(m *nats.Msg) {
+			go func() {
+				<-time.After(after)
+				_ = m.Respond(reply)
+			}()
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sub.Unsubscribe() })
+	}
+	stored := "$KV." + volumeLeaseBucket + ".vol-stalerefusal"
+	respond(stored, 0, refusal)
+	respond(stored, 200*time.Millisecond, []byte(`{"stream":"KV_`+volumeLeaseBucket+`","seq":7}`))
+	conflict := "$KV." + volumeLeaseBucket + ".vol-conflict"
+	respond(conflict, 0, refusal)
+	respond(conflict, 200*time.Millisecond, refusal)
+	require.NoError(t, nc.Flush())
 
-	stale, err := nats.Connect(natsURL)
-	require.NoError(t, err)
-	t.Cleanup(stale.Close)
-	_, err = stale.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) {
-		_ = m.Respond([]byte(`{"error":{"code":400,"err_code":10164,"description":"wrong last sequence"}}`))
-	})
-	require.NoError(t, err)
-	require.NoError(t, stale.Flush())
-
-	rev, err := write.Update(t.Context(), "vol-stalerefusal", []byte("two"), first)
+	rev, err := write.Update(t.Context(), "vol-stalerefusal", []byte("two"), 6)
 	require.NoError(t, err, "a stale refusal hid a write the leader stored")
-	got, err := write.Get(t.Context(), "vol-stalerefusal")
-	require.NoError(t, err)
-	assert.Equal(t, rev, got.Revision())
+	assert.Equal(t, uint64(7), rev)
 
-	// A genuine conflict is still a refusal.
-	_, err = write.Update(t.Context(), "vol-stalerefusal", []byte("three"), first)
-	require.ErrorIs(t, err, jetstream.ErrKeyRevisionMismatch)
+	_, err = write.Update(t.Context(), "vol-conflict", []byte("two"), 6)
+	require.ErrorIs(t, err, jetstream.ErrKeyRevisionMismatch, "a genuine conflict is still a refusal")
+}
+
+// TestVolumeLease_ALostReplyEndsAtTheDefaultDeadline: a lease request whose
+// caller set no deadline, as a mount does, and whose reply is lost, ends after
+// leaseRequestTimeout rather than holding later mounts for ever.
+func TestVolumeLease_ALostReplyEndsAtTheDefaultDeadline(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	nc, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	sub, err := nc.Subscribe("$KV."+volumeLeaseBucket+".>", func(*nats.Msg) {})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	require.NoError(t, nc.Flush())
+
+	start := time.Now()
+	_, err = (&leaderReadKV{nc: nc}).Create(context.Background(), "vol-lostreply", []byte("one"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), leaseRequestTimeout+2*time.Second)
+}
+
+// TestVolumeLease_ACancelledRequestSendsNothing: a renewal that an unmount
+// cancelled before it was sent must not reach the store, or it would extend
+// the entry after the release.
+func TestVolumeLease_ACancelledRequestSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	nc, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	got := make(chan struct{}, 1)
+	sub, err := nc.Subscribe("$KV."+volumeLeaseBucket+".>", func(*nats.Msg) { got <- struct{}{} })
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	require.NoError(t, nc.Flush())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = (&leaderReadKV{nc: nc}).Update(ctx, "vol-cancelled", []byte("two"), 6)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, nc.Flush())
+	select {
+	case <-got:
+		t.Fatal("a cancelled renewal was sent")
+	case <-time.After(200 * time.Millisecond):
+	}
 }

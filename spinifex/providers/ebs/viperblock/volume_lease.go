@@ -238,6 +238,21 @@ type volumeLease struct {
 	// zero when none was. A newer record of this lease's own was stored by such
 	// a write, since a conditional write applies only on its exact revision.
 	condSince time.Time
+	// lastSend is when the last renewal was sent, after any wait for writeMu,
+	// so the retry floor counts from the write and not from the request.
+	lastSend time.Time
+}
+
+func (lease *volumeLease) currentRevision() uint64 {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	return lease.revision
+}
+
+func (lease *volumeLease) lastSent() time.Time {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	return lease.lastSend
 }
 
 // acquire claims volumeName for this node, or reports who has it. Repeat
@@ -514,6 +529,9 @@ func (lease *volumeLease) renewLoop(ctx context.Context) {
 			return
 		case stillOurs := <-outcome:
 			inFlight = false
+			if sent := lease.lastSent(); sent.After(lastSent) {
+				lastSent = sent
+			}
 			if !stillOurs {
 				return
 			}
@@ -696,11 +714,14 @@ func (lease *volumeLease) readopt(ctx context.Context, cause error) bool {
 
 	entry, err := lease.leases.kv.Get(readCtx, lease.key)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
+		// Only a marker newer than the last acknowledged write shows the entry
+		// was removed. A bare "not found" can be a stale server's answer: the
+		// record cannot expire while the lease is valid, so the lease is kept.
+		if removed, ok := errors.AsType[errLeaseRemoved](err); ok && removed.revision > lease.currentRevision() {
 			lease.loseToPeer(ctx, cause, "the entry is gone, so the volume is nobody's")
 			return false
 		}
-		slog.Warn("volume lease: a renewal was rejected and the entry could not be re-read, so the lease is kept until its validity lapses",
+		slog.Warn("volume lease: a renewal was rejected and the re-read showed no newer record, so the lease is kept until its validity lapses",
 			"volume", lease.volume, "generation", lease.generation, "err", err, "cause", cause)
 		return true
 	}
@@ -712,6 +733,13 @@ func (lease *volumeLease) readopt(ctx context.Context, cause error) bool {
 		return true
 	}
 
+	// An answer no newer than the last acknowledged write is a stale server's,
+	// whatever it names, so it proves nothing about who holds the entry now.
+	if entry.Revision() <= lease.currentRevision() {
+		slog.Warn("volume lease: a renewal was rejected and the re-read returned no newer revision, so the lease is kept until its validity lapses",
+			"volume", lease.volume, "generation", lease.generation, "revision", entry.Revision())
+		return true
+	}
 	if record.Owner != lease.leases.owner || record.Generation != lease.generation {
 		lease.loseToPeer(ctx, cause, fmt.Sprintf("the entry now names owner %q generation %d", record.Owner, record.Generation))
 		return false
@@ -774,6 +802,7 @@ func (lease *volumeLease) markConditionedSend(revision uint64) time.Time {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	sent := lease.leases.clock()
+	lease.lastSend = sent
 	if lease.condSince.IsZero() && lease.revision == revision {
 		lease.condSince = sent
 	}

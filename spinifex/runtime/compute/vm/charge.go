@@ -103,36 +103,6 @@ func (m *Manager) settleChargesAwaitingExit() int {
 	return len(settled)
 }
 
-// chargeSurvivingTerminated counts, after a daemon restart, each terminated
-// guest last run here whose QEMU still runs, and lists its charge for the sweep.
-func (m *Manager) chargeSurvivingTerminated() {
-	if m.deps.StateStore == nil || m.deps.Resources == nil {
-		return
-	}
-	terminated, err := m.deps.StateStore.ListTerminatedInstances()
-	if err != nil {
-		slog.Warn("Could not list terminated instances to count a surviving QEMU", "err", err)
-		return
-	}
-	names, err := liveQEMUNames(qemuProcRoot)
-	if err != nil {
-		slog.Warn("Could not scan for QEMU processes; counting by PID file only", "err", err)
-		names = map[string]bool{}
-	}
-	for _, v := range terminated {
-		if v.LastNode != m.deps.NodeID || v.InstanceType == "" || !qemuStillRuns(v.ID, names) {
-			continue
-		}
-		if err := m.deps.Resources.AllocateAdopted(v.InstanceType); err != nil {
-			slog.Warn("Could not count a terminated instance's surviving QEMU", "instanceId", v.ID, "err", err)
-			continue
-		}
-		slog.Warn("Terminated instance's QEMU survived the restart; its capacity stays charged until it exits",
-			"instanceId", v.ID, "type", v.InstanceType)
-		m.exitCharges.add(v.ID, heldCharge{instanceType: v.InstanceType})
-	}
-}
-
 // qemuStillRuns reports whether a QEMU for instanceID may still run here: its
 // PID file is not proof of exit, or a live QEMU names it in its -name argument.
 // names is a liveQEMUNames result, or nil to scan now.

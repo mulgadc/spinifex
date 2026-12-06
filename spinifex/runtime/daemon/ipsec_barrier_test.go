@@ -101,9 +101,10 @@ func TestKVIPSecBarrier_NodeThatStoppedHeartbeatingDropsOutOfTheSet(t *testing.T
 	assert.Empty(t, cluster)
 }
 
-// Still heartbeating but its status has gone stale: the node is up and can no
-// longer vouch for its own configuration, so it counts as not ready.
-func TestKVIPSecBarrier_LiveNodeWithAStaleStatusIsNotReady(t *testing.T) {
+// Still heartbeating but its status has gone stale, as when its other KV writes
+// wait on a stall while heartbeats go on their own connection: its state is
+// unknown, so the barrier reports an error and the caller keeps the setting.
+func TestKVIPSecBarrier_LiveNodeWithAStaleStatusIsUnknown(t *testing.T) {
 	t.Parallel()
 	barrier, jsm := newTestIPSecBarrier(t)
 	node := uniqueAdapterID("ipsec-stale")
@@ -118,9 +119,8 @@ func TestKVIPSecBarrier_LiveNodeWithAStaleStatusIsNotReady(t *testing.T) {
 		Timestamp: shifted.UTC().Format(time.RFC3339),
 	}))
 
-	cluster, err := barrier.Cluster(t.Context(), []string{node})
-	require.NoError(t, err)
-	assert.Equal(t, map[string]host.IPSecNodeStatus{node: {}}, cluster)
+	_, err := barrier.Cluster(t.Context(), []string{node})
+	require.ErrorIs(t, err, errIPSecStatusStale)
 }
 
 // A node that has never published anything and never heartbeated is not part of

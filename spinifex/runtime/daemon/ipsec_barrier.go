@@ -27,6 +27,10 @@ const ipsecStatusFreshness = 5 * time.Minute
 // stops holding the cluster's encryption decision hostage.
 const ipsecLivenessWindow = 60 * time.Second
 
+// errIPSecStatusStale is a live node whose IPsec status record has gone stale:
+// it cannot vouch for its configuration, nor be read as unconfigured.
+var errIPSecStatusStale = errors.New("stale while the node still heartbeats")
+
 // ipsecStatusRecord is what a node publishes about its own IPsec state. The
 // timestamp is the point of the record: state that cannot go stale cannot
 // distinguish a configured peer from one that stopped answering.
@@ -87,12 +91,12 @@ func (b *KVIPSecBarrier) Publish(ctx context.Context, node string, status host.I
 }
 
 // Cluster returns the last published status of every live node. A node with a
-// fresh record is live by definition; one without is live only if it is still
-// heartbeating, and otherwise drops out of the set entirely.
+// fresh record is live by definition. One that never published is live only if
+// it is still heartbeating, and is then not ready; otherwise it drops out.
 //
-// The two-step matters. A node whose KV writes are failing stops heartbeating
-// too, so it leaves the set rather than being read as a chassis that lost its
-// configuration — which would strip encryption from the peers still talking.
+// A node that heartbeats but whose record went stale is unknown, an error, so
+// the caller keeps the current setting. Heartbeats go on their own connection,
+// so they can continue while the node's other KV writes wait on a stall.
 func (b *KVIPSecBarrier) Cluster(ctx context.Context, nodes []string) (map[string]host.IPSecNodeStatus, error) {
 	cluster := make(map[string]host.IPSecNodeStatus, len(nodes))
 	for _, node := range nodes {
@@ -107,6 +111,9 @@ func (b *KVIPSecBarrier) Cluster(ctx context.Context, nodes []string) (map[strin
 		alive, err := b.heartbeating(ctx, node)
 		if err != nil {
 			return nil, err
+		}
+		if alive && rec != nil {
+			return nil, fmt.Errorf("IPsec status for %s: %w", node, errIPSecStatusStale)
 		}
 		if alive {
 			cluster[node] = host.IPSecNodeStatus{}

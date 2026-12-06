@@ -258,7 +258,10 @@ func (cfg *Config) refuseWhileOwnerLive(ctx context.Context, volumeName string, 
 			"volume", volumeName, "previous_owner", record.Owner)
 		return fmt.Errorf("%w: %s holds unsealed writes and its liveness is unknown", errVolumeLeaseHeld, record.Owner)
 	}
-	seen, found, err := cfg.liveness.LastSeen(ctx, record.Owner)
+	// One clock for the read and the decision, so a pause between them
+	// cannot age a beat the reader did not confirm.
+	now := time.Now()
+	seen, found, err := cfg.liveness.LastSeen(ctx, record.Owner, now)
 	if err != nil {
 		slog.ErrorContext(ctx, "refusing to open a volume whose previous owner may be live: could not read its heartbeat",
 			"volume", volumeName, "previous_owner", record.Owner, "err", err)
@@ -267,7 +270,6 @@ func (cfg *Config) refuseWhileOwnerLive(ctx context.Context, volumeName string, 
 	if !found {
 		return nil
 	}
-	now := time.Now()
 	if !clusterv1.LiveAt(seen, now) {
 		return nil
 	}

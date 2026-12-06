@@ -134,10 +134,13 @@ func TestLiveness_ReadBypassesTheMemo(t *testing.T) {
 
 	putHeartbeat(t, kv, "node-a", now, time.Second)
 	require.Equal(t, instancecache.NodeStale, l.State(ctx, "node-a"), "the memo still holds the old beat")
-	state, written := l.Read(ctx, "node-a")
+	state, written, rev := l.Read(ctx, "node-a")
 	require.Equal(t, instancecache.NodeLive, state)
 	require.Equal(t, now.Add(-time.Second).UTC().Truncate(time.Second), written)
+	entry, err := kv.Get(ctx, "heartbeat.node-a")
+	require.NoError(t, err)
+	require.Equal(t, entry.Revision(), rev, "Read returns the revision a check write is conditioned on")
 
-	state, _ = l.Read(ctx, "never-seen")
+	state, _, _ = l.Read(ctx, "never-seen")
 	require.Equal(t, instancecache.NodeUnknown, state)
 }

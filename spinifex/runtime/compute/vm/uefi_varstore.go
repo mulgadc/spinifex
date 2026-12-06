@@ -80,7 +80,7 @@ var _ UEFIStoreRecords = (*uefistore.Store)(nil)
 // a node with no heartbeat. A heartbeat that exists but cannot be dated is an
 // error, as is a failed read: the answer is unknown, and never reads as dead.
 type NodeLiveness interface {
-	LastSeen(ctx context.Context, node string) (seen time.Time, found bool, err error)
+	LastSeen(ctx context.Context, node string, now time.Time) (seen time.Time, found bool, err error)
 }
 
 // UEFIVarStoreDeps is where a node reads instance variable stores from and
@@ -362,7 +362,10 @@ func (m *Manager) acquireUEFIClaim(ctx context.Context, instanceID string) (*uef
 	}
 	holder := he.Current
 
-	seen, found, err := deps.Liveness.LastSeen(ctx, holder.Holder)
+	// One clock for the read and the decision, so a pause between them
+	// cannot age a beat the reader did not confirm.
+	now := time.Now()
+	seen, found, err := deps.Liveness.LastSeen(ctx, holder.Holder, now)
 	if err != nil {
 		recordUEFIClaimRefusal("liveness_unknown")
 		slog.WarnContext(ctx, "Refusing to start: another node holds the UEFI variable store claim and its heartbeat cannot be read",
@@ -370,7 +373,6 @@ func (m *Manager) acquireUEFIClaim(ctx context.Context, instanceID string) (*uef
 		return nil, fmt.Errorf("%w: %s holds %s and its liveness could not be read: %w: %w",
 			ErrUEFIClaimHeld, holder.Holder, instanceID, err, ErrMountRetryable)
 	}
-	now := time.Now()
 	if found && clusterv1.LiveAt(seen, now) {
 		recordUEFIClaimRefusal("holder_live")
 		slog.WarnContext(ctx, "Refusing to start: another live node holds the UEFI variable store claim",

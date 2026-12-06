@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -70,6 +71,9 @@ func killVerifiedQEMU(instanceID string) (verified, gone bool) {
 
 // pidfdExits waits up to timeoutMs for the process behind fd to exit.
 func pidfdExits(fd, timeoutMs int) bool {
+	if fd < 0 || fd > math.MaxInt32 {
+		return false
+	}
 	for {
 		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, timeoutMs)
 		if errors.Is(err, unix.EINTR) {

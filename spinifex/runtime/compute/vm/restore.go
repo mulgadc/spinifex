@@ -107,6 +107,9 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		instance.EBSRequests.Mu = sync.Mutex{}
 		instance.ENIRequests.Mu = sync.Mutex{}
 		instance.QMPClient = &qmp.QMPClient{}
+		// The charges went with the old process, so a record holds one only
+		// once restore takes it below.
+		instance.chargeReturned.Store(true)
 		drainRelaunch := false
 
 		if m.holdIsolationFenced(instance) {
@@ -171,6 +174,9 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 			instance.Status = StatePending
 			drainRelaunch = true
 		}
+		if instance.Status == StateError && VolumeFenced(instance.Instance) {
+			m.holdSurvivingFencedQEMU(instance)
+		}
 		if instance.Status == StateError && !m.resumeRecoveryFailed(instance) {
 			slog.Warn("Instance in error state and out of restart budget; skipping recovery relaunch (operator must retry or terminate)",
 				"instance", instance.ID, "managedBy", instance.ManagedBy, "instanceType", instance.InstanceType)
@@ -231,6 +237,7 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 				m.MigrateStoppedToSharedKV(instance)
 				continue
 			}
+			instance.chargeReturned.Store(false)
 			if !finishing && !reconnects {
 				m.deps.Resources.BindExport(instance.ID)
 			}
@@ -336,6 +343,8 @@ func (m *Manager) holdIsolationFenced(instance *VM) bool {
 	if m.deps.Resources != nil && instance.InstanceType != "" {
 		if err := m.deps.Resources.AllocateAdopted(instance.InstanceType); err != nil {
 			slog.Warn("Could not count a held isolation-fenced instance", "instance", instance.ID, "err", err)
+		} else {
+			instance.chargeReturned.Store(false)
 		}
 	}
 	slog.Warn("Instance was stopped while this node was cut off; the rejoin reconcile decides whether it runs here",

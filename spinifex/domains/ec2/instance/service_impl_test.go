@@ -39,6 +39,12 @@ func mgrWith(vms map[string]*vm.VM) *vm.Manager {
 	if len(vms) > 0 {
 		m.Replace(vms)
 	}
+	// A stopped or errored guest has returned its charge, as its stop or crash did.
+	for _, v := range vms {
+		if v.Status == vm.StateStopped || v.Status == vm.StateError {
+			m.ReleaseCharge(v)
+		}
+	}
 	return m
 }
 

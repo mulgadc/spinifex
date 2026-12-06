@@ -139,7 +139,7 @@ func heartbeatStall(t *testing.T, holdLeader, reads, healthy bool) {
 			resume()
 			t.Logf("+%s device resumed", time.Since(start).Round(time.Millisecond))
 		case now := <-check.C:
-			if l := c.Leader(stream); moved == 0 && l >= 0 && l != held {
+			if l := c.Leader(stream); holdLeader && moved == 0 && l >= 0 && l != held {
 				moved = time.Since(start).Round(time.Millisecond)
 			}
 			for _, d := range nodes {
@@ -164,6 +164,7 @@ func heartbeatStall(t *testing.T, holdLeader, reads, healthy bool) {
 // stepDownCounter counts the leader-stall watch's step-downs from stream.
 type stepDownCounter struct {
 	slog.Handler
+
 	stream string
 	n      *atomic.Int64
 }

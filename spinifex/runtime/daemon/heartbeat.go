@@ -25,7 +25,7 @@ func (d *Daemon) startHeartbeat() {
 		return
 	}
 
-	d.connectHeartbeat()
+	own := d.connectHeartbeat()
 
 	go func() {
 		// Fire immediately on startup
@@ -52,6 +52,11 @@ func (d *Daemon) startHeartbeat() {
 					retry = nil
 				} else if retry == nil {
 					retry = time.After(heartbeatRetry)
+				}
+				// A dial that failed at start is tried again after each beat,
+				// so a later stall cannot hold heartbeats on the shared connection.
+				if !own {
+					own = d.connectHeartbeat()
 				}
 			}
 		}
@@ -91,23 +96,26 @@ func (d *Daemon) publishHeartbeat() bool {
 }
 
 // connectHeartbeat opens the connection heartbeats are written on, to the
-// same server as the daemon's. Without it heartbeats share that connection,
-// where a read the local replica serves inline can hold them past the fence.
-func (d *Daemon) connectHeartbeat() {
+// same server as the daemon's. It reports false when the dial failed, to be
+// tried again; with no host configured there is nothing to dial.
+// Without it heartbeats share the daemon's connection, where a read the local
+// replica serves inline can hold them past the fence.
+func (d *Daemon) connectHeartbeat() bool {
 	if d.config == nil || d.config.NATS.Host == "" {
-		return
+		return true
 	}
 	nc, err := natsmsg.ConnectNATS(netaddr.DialTarget(d.config.NATS.Host), d.config.NATS.ACL.Token, d.config.NATS.CACert)
 	if err != nil {
 		slog.Warn("Heartbeat: no connection of its own, sharing the daemon's", "error", err)
-		return
+		return false
 	}
 	if err := d.jsManager.SetHeartbeatConn(nc); err != nil {
 		nc.Close()
 		slog.Warn("Heartbeat: no connection of its own, sharing the daemon's", "error", err)
-		return
+		return false
 	}
 	context.AfterFunc(d.ctx, nc.Close)
+	return true
 }
 
 // buildHeartbeat constructs a Heartbeat from the daemon's current state.

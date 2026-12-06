@@ -100,7 +100,7 @@ func (k *leaderReadKV) Get(ctx context.Context, key string) (jetstream.KeyValueE
 		return nil, err
 	}
 	if removed {
-		return nil, jetstream.ErrKeyNotFound
+		return nil, leaseRemovedError{revision: entry.revision}
 	}
 	return entry, nil
 }
@@ -130,6 +130,20 @@ func (k *leaderReadKV) Create(ctx context.Context, key string, value []byte, opt
 // still answers the stream's reads and refuses its writes, from a stale state.
 const leaseReplyGrace = time.Second
 
+// leaseRequestTimeout bounds a lease request whose caller set no deadline, as
+// the JetStream client does, so a lost reply cannot hold a mount for ever.
+const leaseRequestTimeout = 5 * time.Second
+
+// leaseRemovedError is a delete or purge marker read through the leader, at a
+// revision. It reads as jetstream.ErrKeyNotFound, as KeyValue.Get reports it.
+type leaseRemovedError struct{ revision uint64 }
+
+func (e leaseRemovedError) Error() string {
+	return fmt.Sprintf("lease removed at revision %d", e.revision)
+}
+
+func (e leaseRemovedError) Is(target error) bool { return target == jetstream.ErrKeyNotFound }
+
 // msgGetReply is one server's answer to STREAM.MSG.GET.
 type msgGetReply struct {
 	Error   *jetstream.APIError `json:"error"`
@@ -145,6 +159,16 @@ type msgGetReply struct {
 // leaseReplyGrace of the first, or until ctx ends once one has arrived. An
 // answer for which final is true ends the wait at once.
 func (k *leaderReadKV) requestAll(ctx context.Context, req *nats.Msg, final func(*nats.Msg) bool) ([]*nats.Msg, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, leaseRequestTimeout)
+		defer cancel()
+	}
+	// A request cancelled before it is sent sends nothing, so a renewal that an
+	// unmount stopped cannot extend the entry after the release.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	req.Reply = nats.NewInbox()
 	replies := make(chan *nats.Msg, 8)
 	sub, err := k.nc.ChanSubscribe(req.Reply, replies)

@@ -88,9 +88,6 @@ type JetStreamManager struct {
 	records       *kvstore.Store[vm.InstanceRecord] // i.<id>, instance-state bucket
 	termRecords   *kvstore.Store[vm.InstanceRecord] // i.<id>, terminated bucket
 	clusterKV     jetstream.KeyValue                // spinifex-cluster-state
-	// heartbeatJS writes heartbeats on a connection that carries nothing else,
-	// so a read the local replica serves inline cannot hold them up.
-	heartbeatJS jetstream.JetStream
 	clusterConfig *kvstore.Bucket                   // spinifex-cluster-config
 	uefiStores    *uefistore.Store                  // spinifex-uefi-stores
 	obs           KVSyncObserver
@@ -98,6 +95,10 @@ type JetStreamManager struct {
 	// claimant is the node a start claim assigns the record to. Empty leaves
 	// LastNode alone, which is what a CLI-side manager wants.
 	claimant string
+
+	// heartbeatJS writes heartbeats on a connection that carries nothing else,
+	// so a read the local replica serves inline cannot hold them up.
+	heartbeatJS jetstream.JetStream
 }
 
 // SetClaimant names the node this manager claims stopped instances for.

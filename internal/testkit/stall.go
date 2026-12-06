@@ -6,13 +6,13 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	hostcommand "github.com/mulgadc/spinifex/spinifex/runtime/host/command"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/stretchr/testify/require"
 )
@@ -48,7 +48,9 @@ func StartStallCluster(t *testing.T, watch func(context.Context, *server.Server,
 	for i := range dirs {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
-		ports[i] = l.Addr().(*net.TCPAddr).Port
+		addr, ok := l.Addr().(*net.TCPAddr)
+		require.True(t, ok)
+		ports[i] = addr.Port
 		require.NoError(t, l.Close())
 		routes[i] = &url.URL{Scheme: "nats-route", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[i]))}
 	}
@@ -101,7 +103,7 @@ func (c *StallCluster) Suspend(t *testing.T, i int) (resume func()) {
 	t.Helper()
 	// A busy host's reads miss the page cache; dropping it makes reads of the
 	// held store wait on the device, as they did on dev-prod.
-	out, err := exec.Command("sudo", "-n", "sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches").CombinedOutput()
+	out, err := hostcommand.SudoCommand("sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches").CombinedOutput()
 	require.NoError(t, err, "drop caches: %s", out)
 	dmsetup(t, "suspend", "--nolockfs", c.Devices[i])
 	done := false
@@ -113,7 +115,7 @@ func (c *StallCluster) Suspend(t *testing.T, i int) (resume func()) {
 	}
 	t.Cleanup(func() {
 		if !done {
-			_ = exec.Command("sudo", "-n", "dmsetup", "resume", c.Devices[i]).Run()
+			_ = hostcommand.SudoCommand("dmsetup", "resume", c.Devices[i]).Run()
 		}
 	})
 	return resume
@@ -121,6 +123,6 @@ func (c *StallCluster) Suspend(t *testing.T, i int) (resume func()) {
 
 func dmsetup(t *testing.T, args ...string) {
 	t.Helper()
-	out, err := exec.Command("sudo", append([]string{"-n", "dmsetup"}, args...)...).CombinedOutput()
+	out, err := hostcommand.SudoCommand("dmsetup", args...).CombinedOutput()
 	require.NoError(t, err, "dmsetup %v: %s", args, out)
 }

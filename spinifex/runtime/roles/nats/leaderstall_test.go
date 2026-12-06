@@ -220,24 +220,28 @@ func leaderOf(watches []*leaderStallWatch) int {
 // TestLeaderStall_AHealthyLeaderKeepsItsLeadership: the real probe against a
 // healthy cluster must never read as a stall.
 func TestLeaderStall_AHealthyLeaderKeepsItsLeadership(t *testing.T) {
-	servers, watches, probes, kv := startLeaderStallCluster(t, LeaderStallBucket)
-	leader := leaderOf(watches)
-	var last uint64
-	for i := range 30 {
-		for _, w := range watches {
-			require.False(t, w.check(t.Context()), "probe %d on a healthy cluster stepped a leader down", i)
-		}
-		require.Greater(t, probes[leader].seq, last, "probe %d was not stored", i)
-		last = probes[leader].seq
-	}
-	assert.Equal(t, leader, leaderOf(watches))
-	entry, err := kv.Get(t.Context(), probeKey(servers[leader].Name()))
-	require.NoError(t, err, "the probe key is not in the bucket")
-	assert.Equal(t, last, entry.Revision())
-	for i, p := range probes {
-		if i != leader {
-			assert.Zero(t, p.seq, "a follower wrote a probe")
-		}
+	for _, bucket := range leaderStallBuckets {
+		t.Run(bucket, func(t *testing.T) {
+			servers, watches, probes, kv := startLeaderStallCluster(t, bucket)
+			leader := leaderOf(watches)
+			var last uint64
+			for i := range 30 {
+				for _, w := range watches {
+					require.False(t, w.check(t.Context()), "probe %d on a healthy cluster stepped a leader down", i)
+				}
+				require.Greater(t, probes[leader].seq, last, "probe %d was not stored", i)
+				last = probes[leader].seq
+			}
+			assert.Equal(t, leader, leaderOf(watches))
+			entry, err := kv.Get(t.Context(), probeKey(servers[leader].Name()))
+			require.NoError(t, err, "the probe key is not in the bucket")
+			assert.Equal(t, last, entry.Revision())
+			for i, p := range probes {
+				if i != leader {
+					assert.Zero(t, p.seq, "a follower wrote a probe")
+				}
+			}
+		})
 	}
 }
 
@@ -277,9 +281,9 @@ func TestLeaderStall_AStalledProbeMovesTheLeadership(t *testing.T) {
 	}
 }
 
-// TestLeaderStall_StepDownThroughTheRaftGroup: a step-down through the learned
-// raft group moves the leadership, and a group that is gone falls back to the
-// exported step-down, which also moves it.
+// TestLeaderStall_StepDownThroughTheRaftGroup: every replica learns the raft
+// group, a step-down through it moves the leadership, and a group that is gone
+// falls back to the exported step-down, which also moves it.
 func TestLeaderStall_StepDownThroughTheRaftGroup(t *testing.T) {
 	servers, watches, _, _ := startLeaderStallCluster(t, clusterv1.ClusterStateBucket)
 	stream := "KV_" + clusterv1.ClusterStateBucket
@@ -293,14 +297,20 @@ func TestLeaderStall_StepDownThroughTheRaftGroup(t *testing.T) {
 		}, 30*time.Second, 100*time.Millisecond, "the leadership did not move after the step-down")
 	}
 
-	g := &raftGroup{ns: servers[leaderOf(watches)], account: server.DEFAULT_GLOBAL_ACCOUNT, stream: stream}
-	g.learn()
-	require.Eventually(t, func() bool { return g.known() != "" }, 10*time.Second, 50*time.Millisecond, "the raft group was never learned")
-	require.NotNil(t, lookupRaftNode(g.ns, g.known()))
-	moves(g.stepDown)
+	// Every replica learns the group from its checks, followers included, so
+	// a server that is elected later can step down at once.
+	for _, w := range watches {
+		w.check(t.Context())
+	}
+	for i, w := range watches {
+		require.Eventually(t, func() bool { return w.group.known() != "" }, 10*time.Second, 50*time.Millisecond, "server %d never learned the raft group", i)
+		require.NotNil(t, lookupRaftNode(servers[i], w.group.known()))
+	}
+	moves(watches[leaderOf(watches)].group.stepDown)
+	moves(watches[leaderOf(watches)].group.stepDown)
 
 	gone := "no-such-group"
-	g = &raftGroup{ns: servers[leaderOf(watches)], account: server.DEFAULT_GLOBAL_ACCOUNT, stream: stream}
+	g := &raftGroup{ns: servers[leaderOf(watches)], account: server.DEFAULT_GLOBAL_ACCOUNT, stream: stream}
 	g.name.Store(&gone)
 	moves(g.stepDown)
 	require.Empty(t, g.known(), "a group that is gone was kept")

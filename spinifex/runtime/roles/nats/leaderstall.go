@@ -57,7 +57,7 @@ type leaderStallWatch struct {
 	clustered func() bool
 	isLeader  func() bool
 	probe     func(ctx context.Context) error
-	answered  func()
+	group     *raftGroup
 	stepDown  func() error
 	now       func() time.Time
 
@@ -81,15 +81,20 @@ func (w *leaderStallWatch) busy() bool {
 // check probes the stream once if this server leads it, and starts a
 // step-down when the probe gets no answer. It reports whether it started one.
 func (w *leaderStallWatch) check(ctx context.Context) bool {
-	if !w.clustered() || !w.isLeader() || w.busy() {
+	if !w.clustered() {
+		return false
+	}
+	// Every replica learns what it needs to step down before it leads, as
+	// its first turn as leader can begin with a stalled store.
+	if w.group != nil {
+		w.group.learn()
+	}
+	if !w.isLeader() || w.busy() {
 		return false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, w.bound)
 	err := w.probe(probeCtx)
 	cancel()
-	if err == nil && w.answered != nil {
-		w.answered()
-	}
 	if ctx.Err() != nil || !stalled(err) || !w.isLeader() {
 		return false
 	}
@@ -212,7 +217,7 @@ func newLeaderStallWatch(ns *server.Server, opts *server.Options, bucket string)
 		clustered: ns.JetStreamIsClustered,
 		isLeader:  func() bool { return ns.JetStreamIsStreamLeader(account, stream) },
 		probe:     probe.write,
-		answered:  group.learn,
+		group:     group,
 		stepDown:  group.stepDown,
 		now:       time.Now,
 	}
@@ -229,14 +234,21 @@ type raftGroup struct {
 
 	name     atomic.Pointer[string]
 	learning atomic.Bool
+	tried    atomic.Int64 // unix ns of the last lookup, so a missing stream is asked about rarely
 }
 
+// raftGroupRetry is the least time between two lookups of the group name.
+const raftGroupRetry = 10 * time.Second
+
 // learn records the stream's raft group name in the background, unless it is
-// known. It runs after an answered probe, as the lookup reads the stream.
+// known or being learned. The lookup reads the stream, so it can wait on a
+// stalled store; it then holds only its own goroutine.
 func (g *raftGroup) learn() {
-	if g.known() != "" || !g.learning.CompareAndSwap(false, true) {
+	now := time.Now().UnixNano()
+	if g.known() != "" || now-g.tried.Load() < int64(raftGroupRetry) || !g.learning.CompareAndSwap(false, true) {
 		return
 	}
+	g.tried.Store(now)
 	go func() {
 		defer g.learning.Store(false)
 		if name := raftGroupOf(g.ns, g.account, g.stream); name != "" {

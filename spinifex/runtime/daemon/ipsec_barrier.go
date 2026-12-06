@@ -27,9 +27,9 @@ const ipsecStatusFreshness = 5 * time.Minute
 // stops holding the cluster's encryption decision hostage.
 const ipsecLivenessWindow = 60 * time.Second
 
-// errIPSecStatusStale is a live node whose IPsec status record has gone stale:
-// it cannot vouch for its configuration, nor be read as unconfigured.
-var errIPSecStatusStale = errors.New("stale while the node still heartbeats")
+// errIPSecStatusUnknown is a live node with no fresh IPsec status record: it
+// cannot vouch for its configuration, nor be read as unconfigured.
+var errIPSecStatusUnknown = errors.New("missing or stale while the node still heartbeats")
 
 // ipsecStatusRecord is what a node publishes about its own IPsec state. The
 // timestamp is the point of the record: state that cannot go stale cannot
@@ -91,12 +91,12 @@ func (b *KVIPSecBarrier) Publish(ctx context.Context, node string, status host.I
 }
 
 // Cluster returns the last published status of every live node. A node with a
-// fresh record is live by definition. One that never published is live only if
-// it is still heartbeating, and is then not ready; otherwise it drops out.
+// fresh record is live by definition; one without that stopped heartbeating
+// drops out.
 //
-// A node that heartbeats but whose record went stale is unknown, an error, so
-// the caller keeps the current setting. Heartbeats go on their own connection,
-// so they can continue while the node's other KV writes wait on a stall.
+// A heartbeating node with no fresh record is unknown, an error, so the caller
+// keeps the current setting: the bucket TTL deletes a record a stalled node cannot
+// refresh, while its heartbeats continue on their own connection.
 func (b *KVIPSecBarrier) Cluster(ctx context.Context, nodes []string) (map[string]host.IPSecNodeStatus, error) {
 	cluster := make(map[string]host.IPSecNodeStatus, len(nodes))
 	for _, node := range nodes {
@@ -112,11 +112,8 @@ func (b *KVIPSecBarrier) Cluster(ctx context.Context, nodes []string) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		if alive && rec != nil {
-			return nil, fmt.Errorf("IPsec status for %s: %w", node, errIPSecStatusStale)
-		}
 		if alive {
-			cluster[node] = host.IPSecNodeStatus{}
+			return nil, fmt.Errorf("IPsec status for %s: %w", node, errIPSecStatusUnknown)
 		}
 	}
 	return cluster, nil

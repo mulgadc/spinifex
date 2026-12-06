@@ -49,17 +49,9 @@ func TestKVIPSecBarrier_ReportsEveryLiveNodesState(t *testing.T) {
 	}
 
 	require.NoError(t, barrier.Publish(t.Context(), a, host.IPSecNodeStatus{Ready: true, NBReachable: true}))
-
-	cluster, err := barrier.Cluster(t.Context(), nodes)
-	require.NoError(t, err)
-	assert.Equal(t, map[string]host.IPSecNodeStatus{
-		a: {Ready: true, NBReachable: true},
-		b: {},
-	}, cluster)
-
 	require.NoError(t, barrier.Publish(t.Context(), b, host.IPSecNodeStatus{Ready: true}))
 
-	cluster, err = barrier.Cluster(t.Context(), nodes)
+	cluster, err := barrier.Cluster(t.Context(), nodes)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]host.IPSecNodeStatus{
 		a: {Ready: true, NBReachable: true},
@@ -120,7 +112,26 @@ func TestKVIPSecBarrier_LiveNodeWithAStaleStatusIsUnknown(t *testing.T) {
 	}))
 
 	_, err := barrier.Cluster(t.Context(), []string{node})
-	require.ErrorIs(t, err, errIPSecStatusStale)
+	require.ErrorIs(t, err, errIPSecStatusUnknown)
+}
+
+// The bucket TTL deletes a status record that a stalled node cannot refresh,
+// while its heartbeats go on. A missing record is not evidence of an unconfigured
+// chassis, so it must not read as unready and retract encryption.
+func TestKVIPSecBarrier_LiveNodeWithAnExpiredStatusIsUnknown(t *testing.T) {
+	t.Parallel()
+	barrier, jsm := newTestIPSecBarrier(t)
+	ready, expired := uniqueAdapterID("ipsec-ready"), uniqueAdapterID("ipsec-expired")
+	beat(t, jsm, ready)
+	beat(t, jsm, expired)
+
+	require.NoError(t, barrier.Publish(t.Context(), ready, host.IPSecNodeStatus{Ready: true, NBReachable: true}))
+	require.NoError(t, barrier.Publish(t.Context(), expired, host.IPSecNodeStatus{Ready: true}))
+	require.NoError(t, jsm.clusterKV.Delete(t.Context(), ipsecStatusPrefix+expired))
+
+	cluster, err := barrier.Cluster(t.Context(), []string{ready, expired})
+	require.ErrorIs(t, err, errIPSecStatusUnknown)
+	assert.Nil(t, cluster)
 }
 
 // A node that has never published anything and never heartbeated is not part of

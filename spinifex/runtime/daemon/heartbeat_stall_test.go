@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -107,6 +109,13 @@ func heartbeatStall(t *testing.T, holdLeader, reads, healthy bool) {
 	// is already almost an interval old when the stall begins.
 	<-time.After(heartbeatInterval - 500*time.Millisecond)
 	start := time.Now()
+	var stepDowns atomic.Int64
+	if healthy {
+		prev := slog.Default()
+		// A new handler: wrapping the default one deadlocks once it is the default.
+		slog.SetDefault(slog.New(stepDownCounter{Handler: slog.NewTextHandler(os.Stderr, nil), stream: stream, n: &stepDowns}))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+	}
 	resume := c.Suspend(t, held)
 	t.Logf("holding %s (leads %s: %v) for %s; nodes on the healthy servers: %v", c.Servers[held].Name(), stream, holdLeader, c.Hold, healthy)
 
@@ -120,6 +129,13 @@ func heartbeatStall(t *testing.T, holdLeader, reads, healthy bool) {
 		case <-end:
 			over = true
 		case <-resumeAt:
+			if healthy {
+				// A heartbeat sent and acknowledged while the store is still held.
+				for _, d := range nodes {
+					require.Greater(t, d.rejoin.confirmedAt.Load(), start.UnixNano(),
+						"%s got no heartbeat acknowledged during the hold", d.node)
+				}
+			}
 			resume()
 			t.Logf("+%s device resumed", time.Since(start).Round(time.Millisecond))
 		case now := <-check.C:
@@ -138,6 +154,30 @@ func heartbeatStall(t *testing.T, holdLeader, reads, healthy bool) {
 	}
 	require.Less(t, worst, isolationFenceAfter,
 		"a node would have fenced its guests while only one store was held")
+	if healthy {
+		require.Positive(t, stepDowns.Load(), "the held leader's watch never stepped down")
+		require.Positive(t, moved, "the leadership never moved")
+		require.Less(t, moved, c.Hold, "the leadership moved only after the store resumed")
+	}
+}
+
+// stepDownCounter counts the leader-stall watch's step-downs from stream.
+type stepDownCounter struct {
+	slog.Handler
+	stream string
+	n      *atomic.Int64
+}
+
+func (h stepDownCounter) Handle(ctx context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, "steps down from its leadership") {
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "stream" && a.Value.String() == h.stream {
+				h.n.Add(1)
+			}
+			return true
+		})
+	}
+	return h.Handler.Handle(ctx, r)
 }
 
 // stallNode starts the heartbeat of a node whose daemon dials url, as

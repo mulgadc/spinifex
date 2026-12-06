@@ -6,8 +6,11 @@ import (
 	"log/slog"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
+	_ "unsafe" // for go:linkname
 
+	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -18,6 +21,18 @@ import (
 // own writes stall. A volume lease that cannot renew fences its guest, so a
 // leader that keeps its leadership with a stalled store fences guests on every host.
 const LeaderStallBucket = "VIPERBLOCK_VOLUME_LEASES"
+
+// leaderStallBuckets are the buckets whose stream leaders step down when their
+// own writes stall: the volume leases, and the cluster state that holds each
+// node's heartbeat, without which a node fences its own guests.
+var leaderStallBuckets = []string{LeaderStallBucket, clusterv1.ClusterStateBucket}
+
+// lookupRaftNode is nats-server's lookup of a raft group by name. It takes only
+// the server's raft-node lock, so it answers while a stalled store holds the
+// stream lock that the exported step-down waits for.
+//
+//go:linkname lookupRaftNode github.com/nats-io/nats-server/v2/server.(*Server).lookupRaftNode
+func lookupRaftNode(s *server.Server, group string) server.RaftNode
 
 // leaderStallEvery is how often the leader probes its own writes.
 const leaderStallEvery = time.Second
@@ -42,6 +57,7 @@ type leaderStallWatch struct {
 	clustered func() bool
 	isLeader  func() bool
 	probe     func(ctx context.Context) error
+	answered  func()
 	stepDown  func() error
 	now       func() time.Time
 
@@ -71,6 +87,9 @@ func (w *leaderStallWatch) check(ctx context.Context) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, w.bound)
 	err := w.probe(probeCtx)
 	cancel()
+	if err == nil && w.answered != nil {
+		w.answered()
+	}
 	if ctx.Err() != nil || !stalled(err) || !w.isLeader() {
 		return false
 	}
@@ -85,8 +104,8 @@ func (w *leaderStallWatch) check(ctx context.Context) bool {
 
 	slog.Warn("nats: a write to a stream this server leads got no answer, so this server steps down from its leadership",
 		"stream", w.stream, "bound_ms", otelsetup.Millis(w.bound), "err", err)
-	// The step-down writes to the raft log on the same store, so it can block
-	// until the store answers. It runs alone so the watch keeps its schedule.
+	// The step-down can wait on the stalled store, so it runs alone and the
+	// watch keeps its schedule.
 	go func() {
 		serr := w.stepDown()
 		w.mu.Lock()
@@ -167,13 +186,13 @@ func probeKey(serverName string) string {
 	return "stall.probe." + probeKeyUnsafe.ReplaceAllString(serverName, "-")
 }
 
-// newLeaderStallWatch guards the stream of LeaderStallBucket on ns. Spinifex
-// clients authenticate with the node token, so the bucket is in the global account.
-func newLeaderStallWatch(ns *server.Server, opts *server.Options) (*leaderStallWatch, *kvProbe) {
-	stream := "KV_" + LeaderStallBucket
+// newLeaderStallWatch guards the stream of bucket on ns. Spinifex clients
+// authenticate with the node token, so the bucket is in the global account.
+func newLeaderStallWatch(ns *server.Server, opts *server.Options, bucket string) (*leaderStallWatch, *kvProbe) {
+	stream := "KV_" + bucket
 	account := server.DEFAULT_GLOBAL_ACCOUNT
 	probe := &kvProbe{
-		subject: "$KV." + LeaderStallBucket + "." + probeKey(ns.Name()),
+		subject: "$KV." + bucket + "." + probeKey(ns.Name()),
 		connect: func() (*nats.Conn, error) {
 			connOpts := []nats.Option{nats.InProcessServer(ns), nats.Name("spinifex-nats-leader-stall"), nats.MaxReconnects(-1)}
 			if opts.Authorization != "" {
@@ -185,6 +204,7 @@ func newLeaderStallWatch(ns *server.Server, opts *server.Options) (*leaderStallW
 			return nats.Connect("", connOpts...)
 		},
 	}
+	group := &raftGroup{ns: ns, account: account, stream: stream}
 	w := &leaderStallWatch{
 		stream:    stream,
 		bound:     leaderStallBound,
@@ -192,15 +212,83 @@ func newLeaderStallWatch(ns *server.Server, opts *server.Options) (*leaderStallW
 		clustered: ns.JetStreamIsClustered,
 		isLeader:  func() bool { return ns.JetStreamIsStreamLeader(account, stream) },
 		probe:     probe.write,
-		stepDown:  func() error { return ns.JetStreamStepdownStream(account, stream) },
+		answered:  group.learn,
+		stepDown:  group.stepDown,
 		now:       time.Now,
 	}
 	return w, probe
 }
 
-// WatchLeaderStall runs the stall watch on ns until ctx ends.
+// raftGroup steps a server down from one stream through the stream's raft
+// node. The exported step-down reads that node under the stream lock, which a
+// stalled store holds until it resumes; the raft node lookup does not.
+type raftGroup struct {
+	ns      *server.Server
+	account string
+	stream  string
+
+	name     atomic.Pointer[string]
+	learning atomic.Bool
+}
+
+// learn records the stream's raft group name in the background, unless it is
+// known. It runs after an answered probe, as the lookup reads the stream.
+func (g *raftGroup) learn() {
+	if g.known() != "" || !g.learning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer g.learning.Store(false)
+		if name := raftGroupOf(g.ns, g.account, g.stream); name != "" {
+			g.name.Store(&name)
+		}
+	}()
+}
+
+func (g *raftGroup) known() string {
+	if p := g.name.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// stepDown steps down through the raft node of the learned group, or through
+// the exported step-down when no group is known or it is gone.
+func (g *raftGroup) stepDown() error {
+	if name := g.known(); name != "" {
+		if n := lookupRaftNode(g.ns, name); n != nil {
+			return n.StepDown()
+		}
+		// The stream was made again under another group.
+		g.name.Store(nil)
+	}
+	return g.ns.JetStreamStepdownStream(g.account, g.stream)
+}
+
+// raftGroupOf names the raft group of stream in account on ns, or "" when ns
+// does not report it.
+func raftGroupOf(ns *server.Server, account, stream string) string {
+	d, err := ns.JszAccount(&server.JSzOptions{Account: account, Streams: true, RaftGroups: true})
+	if err != nil || d == nil {
+		return ""
+	}
+	for _, sd := range d.Streams {
+		if sd.Name == stream {
+			return sd.RaftGroup
+		}
+	}
+	return ""
+}
+
+// WatchLeaderStall runs a stall watch for each guarded bucket on ns until ctx ends.
 func WatchLeaderStall(ctx context.Context, ns *server.Server, opts *server.Options) {
-	w, probe := newLeaderStallWatch(ns, opts)
-	defer probe.close()
-	w.run(ctx, leaderStallEvery)
+	var wg sync.WaitGroup
+	for _, bucket := range leaderStallBuckets {
+		w, probe := newLeaderStallWatch(ns, opts, bucket)
+		wg.Go(func() {
+			defer probe.close()
+			w.run(ctx, leaderStallEvery)
+		})
+	}
+	wg.Wait()
 }

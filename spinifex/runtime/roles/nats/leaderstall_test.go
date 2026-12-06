@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock/dirty"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -161,7 +162,7 @@ func TestLeaderStall_ProbeKeyIsNoVolume(t *testing.T) {
 
 // startLeaderStallCluster is three in-process JetStream servers with the
 // lease bucket at R3, and a stall watch for each.
-func startLeaderStallCluster(t *testing.T) ([]*server.Server, []*leaderStallWatch, []*kvProbe, jetstream.KeyValue) {
+func startLeaderStallCluster(t *testing.T, bucket string) ([]*server.Server, []*leaderStallWatch, []*kvProbe, jetstream.KeyValue) {
 	t.Helper()
 	seed := []*url.URL{{Scheme: "nats", Host: "127.0.0.1:1"}}
 	var servers []*server.Server
@@ -192,14 +193,14 @@ func startLeaderStallCluster(t *testing.T) ([]*server.Server, []*leaderStallWatc
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		var err error
-		kv, err = js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: LeaderStallBucket, TTL: 45 * time.Second, History: 1, Replicas: 3})
+		kv, err = js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: bucket, TTL: 45 * time.Second, History: 1, Replicas: 3})
 		return err == nil
 	}, 60*time.Second, 200*time.Millisecond, "the lease bucket was never created")
 
 	watches := make([]*leaderStallWatch, len(servers))
 	probes := make([]*kvProbe, len(servers))
 	for i, ns := range servers {
-		w, probe := newLeaderStallWatch(ns, &server.Options{})
+		w, probe := newLeaderStallWatch(ns, &server.Options{}, bucket)
 		t.Cleanup(probe.close)
 		watches[i], probes[i] = w, probe
 	}
@@ -219,7 +220,7 @@ func leaderOf(watches []*leaderStallWatch) int {
 // TestLeaderStall_AHealthyLeaderKeepsItsLeadership: the real probe against a
 // healthy cluster must never read as a stall.
 func TestLeaderStall_AHealthyLeaderKeepsItsLeadership(t *testing.T) {
-	servers, watches, probes, kv := startLeaderStallCluster(t)
+	servers, watches, probes, kv := startLeaderStallCluster(t, LeaderStallBucket)
 	leader := leaderOf(watches)
 	var last uint64
 	for i := range 30 {
@@ -243,7 +244,7 @@ func TestLeaderStall_AHealthyLeaderKeepsItsLeadership(t *testing.T) {
 // TestLeaderStall_ARefusedProbeIsFollowedByAnUnconditionalOne: a probe whose
 // key expired or moved on must not stay refused for its sequence.
 func TestLeaderStall_ARefusedProbeIsFollowedByAnUnconditionalOne(t *testing.T) {
-	_, watches, probes, _ := startLeaderStallCluster(t)
+	_, watches, probes, _ := startLeaderStallCluster(t, LeaderStallBucket)
 	p := probes[leaderOf(watches)]
 	require.NoError(t, p.write(t.Context()))
 	p.seq += 1000
@@ -257,15 +258,50 @@ func TestLeaderStall_ARefusedProbeIsFollowedByAnUnconditionalOne(t *testing.T) {
 // TestLeaderStall_AStalledProbeMovesTheLeadership: the real step-down, driven
 // by a probe that waits past the bound, puts another server in the lead.
 func TestLeaderStall_AStalledProbeMovesTheLeadership(t *testing.T) {
-	_, watches, _, _ := startLeaderStallCluster(t)
-	leader := leaderOf(watches)
-	w := watches[leader]
-	w.bound = 50 * time.Millisecond
-	w.probe = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	// Every guarded bucket: the cluster state holds the heartbeats a node
+	// fences its own guests without.
+	for _, bucket := range leaderStallBuckets {
+		t.Run(bucket, func(t *testing.T) {
+			_, watches, _, _ := startLeaderStallCluster(t, bucket)
+			leader := leaderOf(watches)
+			w := watches[leader]
+			w.bound = 50 * time.Millisecond
+			w.probe = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 
-	require.True(t, w.check(t.Context()))
-	require.Eventually(t, func() bool {
-		l := leaderOf(watches)
-		return l >= 0 && l != leader
-	}, 30*time.Second, 100*time.Millisecond, "the leadership did not move after the step-down")
+			require.True(t, w.check(t.Context()))
+			require.Eventually(t, func() bool {
+				l := leaderOf(watches)
+				return l >= 0 && l != leader
+			}, 30*time.Second, 100*time.Millisecond, "the leadership did not move after the step-down")
+		})
+	}
+}
+
+// TestLeaderStall_StepDownThroughTheRaftGroup: a step-down through the learned
+// raft group moves the leadership, and a group that is gone falls back to the
+// exported step-down, which also moves it.
+func TestLeaderStall_StepDownThroughTheRaftGroup(t *testing.T) {
+	servers, watches, _, _ := startLeaderStallCluster(t, clusterv1.ClusterStateBucket)
+	stream := "KV_" + clusterv1.ClusterStateBucket
+	moves := func(stepDown func() error) {
+		t.Helper()
+		leader := leaderOf(watches)
+		require.NoError(t, stepDown())
+		require.Eventually(t, func() bool {
+			l := leaderOf(watches)
+			return l >= 0 && l != leader
+		}, 30*time.Second, 100*time.Millisecond, "the leadership did not move after the step-down")
+	}
+
+	g := &raftGroup{ns: servers[leaderOf(watches)], account: server.DEFAULT_GLOBAL_ACCOUNT, stream: stream}
+	g.learn()
+	require.Eventually(t, func() bool { return g.known() != "" }, 10*time.Second, 50*time.Millisecond, "the raft group was never learned")
+	require.NotNil(t, lookupRaftNode(g.ns, g.known()))
+	moves(g.stepDown)
+
+	gone := "no-such-group"
+	g = &raftGroup{ns: servers[leaderOf(watches)], account: server.DEFAULT_GLOBAL_ACCOUNT, stream: stream}
+	g.name.Store(&gone)
+	moves(g.stepDown)
+	require.Empty(t, g.known(), "a group that is gone was kept")
 }

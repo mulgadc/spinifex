@@ -246,7 +246,6 @@ func (m *Manager) MaybeRestart(instance *VM) {
 func (m *Manager) RestartCrashedInstance(instance *VM) {
 	var skipReason string
 	var restartCount int
-	needCharge := false
 	m.UpdateState(instance.ID, func(v *VM) {
 		if v.Status != StateError {
 			skipReason = fmt.Sprintf("not in error state (%s)", v.Status)
@@ -260,9 +259,12 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 			skipReason = "shutting down"
 			return
 		}
+		if !v.chargeReturned.Load() {
+			skipReason = "another start holds its charge"
+			return
+		}
 		v.Health.RestartCount++
 		restartCount = v.Health.RestartCount
-		needCharge = v.chargeReturned.Load()
 		// Refresh LaunchTime so the pending watchdog gives the relaunch a fresh
 		// window; the stale original time otherwise trips launch_timeout on the
 		// next tick and terminates the crash-restart mid-flight (cf. restore.go).
@@ -286,17 +288,29 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 			"instance", instance.ID)
 		return
 	}
-	if needCharge && !m.chargeForRestart(instance) {
+	if !m.allocateForRestart(instance) {
 		return
 	}
 
+	// Pending first, so a start that uses a held charge never sees this one.
 	if m.deps.TransitionState != nil {
 		if err := m.deps.TransitionState(instance, StatePending); err != nil {
 			slog.Error("Failed to transition instance to pending for restart",
 				"instance", instance.ID, "err", err)
-			m.deallocateResources(instance)
+			m.deps.Resources.Deallocate(instance.InstanceType)
 			return
 		}
+	}
+	if !m.ChargeTaken(instance) {
+		slog.Info("Skipping restart of crashed instance: another start or a terminate took it",
+			"instance", instance.ID)
+		m.deps.Resources.Deallocate(instance.InstanceType)
+		if m.Status(instance) == StatePending && m.deps.TransitionState != nil {
+			if err := m.deps.TransitionState(instance, StateError); err != nil {
+				slog.Error("Could not return a skipped restart to error", "instance", instance.ID, "err", err)
+			}
+		}
+		return
 	}
 
 	// Crash recovery is a background path with no request context.
@@ -325,9 +339,9 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 	}
 }
 
-// chargeForRestart takes a general-pool charge for a crash restart and gives
-// it to the guest. Reports false, with nothing held, when the restart must not run.
-func (m *Manager) chargeForRestart(instance *VM) bool {
+// allocateForRestart takes a general-pool allocation for a crash restart, and
+// reports false, with nothing held, when the node has no room.
+func (m *Manager) allocateForRestart(instance *VM) bool {
 	if err := m.deps.Resources.Allocate(instance.InstanceType); err != nil {
 		slog.Error("Insufficient resources to restart crashed instance",
 			"instance", instance.ID, "type", instance.InstanceType, "err", err)
@@ -346,12 +360,6 @@ func (m *Manager) chargeForRestart(instance *VM) bool {
 		return false
 	}
 	m.deps.Resources.BindExport(instance.ID)
-
-	if !m.ChargeTaken(instance) {
-		slog.Info("Skipping restart of crashed instance: a terminate took it", "instance", instance.ID)
-		m.deps.Resources.Deallocate(instance.InstanceType)
-		return false
-	}
 	return true
 }
 

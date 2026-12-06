@@ -40,10 +40,14 @@ func roomForOneGuest(t *testing.T, d *Daemon, typeName string) *ec2.InstanceType
 	return it
 }
 
-// failingMounter refuses every mount, so a launch stops before QEMU.
-type failingMounter struct{}
+// failingMounter refuses every mount, so a launch stops before QEMU, and runs
+// onMount first so a test can read the node while the launch is under way.
+type failingMounter struct{ onMount func() }
 
-func (failingMounter) Mount(context.Context, *vm.VM) error {
+func (f failingMounter) Mount(context.Context, *vm.VM) error {
+	if f.onMount != nil {
+		f.onMount()
+	}
 	return errors.New("no volume service in this test")
 }
 func (failingMounter) Unmount(context.Context, *vm.VM) error         { return nil }
@@ -59,12 +63,12 @@ var _ vm.VolumeMounter = failingMounter{}
 
 // wireChargeDeps gives d's VM manager the node's own resource manager, as the
 // running daemon does, and a launch that fails at the mount.
-func wireChargeDeps(d *Daemon) {
+func wireChargeDeps(d *Daemon, onMount func()) {
 	d.vmMgr.SetDeps(vm.Deps{
 		NodeID:        d.node,
 		Resources:     newResourceControllerAdapter(d.resourceMgr),
 		InstanceTypes: newInstanceTypeResolverAdapter(d.resourceMgr),
-		VolumeMounter: failingMounter{},
+		VolumeMounter: failingMounter{onMount: onMount},
 		TransitionState: func(v *vm.VM, to vm.InstanceState) error {
 			d.vmMgr.Inspect(v, func(v *vm.VM) { v.Status = to })
 			return nil
@@ -105,7 +109,12 @@ func liveStandInQEMU(t *testing.T, instanceID string) {
 // for that guest only, and its start is refused for capacity the fence freed.
 func TestStartInstances_AdmitsAVolumeFencedGuestOnAFullNode(t *testing.T) {
 	d := createTestDaemon(t, sharedNATSURL)
-	wireChargeDeps(d)
+	mountedWithVCPU := -1
+	wireChargeDeps(d, func() {
+		d.resourceMgr.mu.RLock()
+		mountedWithVCPU = d.resourceMgr.allocatedVCPU
+		d.resourceMgr.mu.RUnlock()
+	})
 	const instanceID = "i-0fe0ced0f011ab0de"
 	typeName := firstMicroType(t, d)
 	it := roomForOneGuest(t, d, typeName)
@@ -137,6 +146,8 @@ func TestStartInstances_AdmitsAVolumeFencedGuestOnAFullNode(t *testing.T) {
 	assert.Falsef(t, awserrors.IsErrorCode(err, awserrors.ErrorInsufficientInstanceCapacity),
 		"StartInstances of the fenced guest was refused for capacity its own fence freed: %v", err)
 	require.Error(t, err, "the launch cannot mount a volume in this test")
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorServerInternal), "the start reached the mount: %v", err)
+	assert.Equal(t, int(instanceTypeVCPUs(it)), mountedWithVCPU, "the launch runs with one charge for the guest")
 	assert.Equal(t, 1, d.resourceMgr.canAllocate(it, 1),
 		"the failed launch returns the start's charge, so the guest can still start here")
 }

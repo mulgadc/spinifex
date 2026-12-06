@@ -12,6 +12,7 @@ import (
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+	vmmock "github.com/mulgadc/spinifex/spinifex/runtime/compute/vm/mock"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -232,4 +233,56 @@ func TestStartInstance_IsRefusedWhileTheFenceTearsDown(t *testing.T) {
 	f.prov.mu.Lock()
 	assert.Empty(t, f.prov.allocated, "a refused start takes no charge")
 	f.prov.mu.Unlock()
+}
+
+// TestStartInstance_ARestoredFencedReservationRecordUsesTheGeneralPool: after a
+// daemon restart the fenced record keeps its old reservation binding, but no
+// charge; its start and a later terminate stay on the general pool.
+func TestStartInstance_ARestoredFencedReservationRecordUsesTheGeneralPool(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	const id = "i-0fe0ced5ea7c4a9e2"
+	store := vmmock.New()
+	store.Saved["node-a"] = map[string]*vm.VM{id: {
+		ID:                    id,
+		Status:                vm.StateError,
+		DesiredState:          vm.DesiredRunning,
+		InstanceType:          "t3.micro",
+		AccountID:             "acc",
+		CapacityReservationId: "cr-0123456789abcdef0",
+		Instance: &ec2.Instance{InstanceId: aws.String(id), StateReason: &ec2.StateReason{
+			Code: aws.String("Server.VolumeFenced"), Message: aws.String("lease moved to node-b"),
+		}},
+		EBSRequests: vm.EBSRequests{Requests: []vm.EBSRequest{{Name: "vol-0fe0ced5ea7c4a9e2"}}},
+	}}
+	ledger := &vmLedger{}
+	mgr := vm.NewManager()
+	mgr.SetDeps(vm.Deps{
+		NodeID:                     "node-a",
+		StateStore:                 store,
+		Resources:                  ledger,
+		VolumeMounter:              raceVolumeMounter{},
+		ConsumeCleanShutdownMarker: func() bool { return true },
+		TransitionState: func(v *vm.VM, to vm.InstanceState) error {
+			mgr.Inspect(v, func(v *vm.VM) { v.Status = to })
+			return nil
+		},
+	})
+	mgr.Restore()
+	guest, ok := mgr.Get(id)
+	require.True(t, ok)
+	prov := &fakeResourceCapacityProvider{instanceTypes: map[string]*ec2.InstanceTypeInfo{
+		"t3.micro": {InstanceType: aws.String("t3.micro")},
+	}}
+	svc := &InstanceServiceImpl{vmMgr: mgr, resourceMgr: prov}
+
+	require.Error(t, svc.StartInstance(context.Background(), guest, ec2v1.EC2InstanceCommand{ID: id}),
+		"the launch has no hypervisor behind it")
+	require.NoError(t, mgr.Terminate(id))
+
+	prov.mu.Lock()
+	assert.Len(t, prov.allocated, 1, "the start charges the general pool once")
+	assert.Empty(t, prov.reservationReleased)
+	prov.mu.Unlock()
+	assert.Equal(t, []string{"general/t3.micro"}, ledger.returns(),
+		"ADR-0015: the one charge goes back to the general pool, never to the old reservation")
 }

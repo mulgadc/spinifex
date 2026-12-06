@@ -60,6 +60,8 @@ func (r *OrphanQEMUReaper) Scope() ReaperScope { return ScopeNodeLocal }
 // OVN ports. The PID file is read by instance ID, so only the node hosting the
 // process finds it alive — every other node's lookup misses and is a no-op.
 func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
+	// Read from this node's own process table, so no expired record can strand a charge.
+	r.m.settleChargesAwaitingExit()
 	if r.m.deps.StateStore == nil {
 		return 0, nil
 	}

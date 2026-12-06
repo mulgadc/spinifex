@@ -55,6 +55,9 @@ func (m *Manager) Restore() {
 		time.Sleep(3 * time.Second)
 	}
 
+	// Before any admission below, so a QEMU that outlived its terminate stays counted.
+	m.chargeSurvivingTerminated()
+
 	if err := m.loadRunningState(); err != nil {
 		slog.Warn("Failed to load state, continuing with empty state", "error", err)
 		return
@@ -173,6 +176,9 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 			slog.Info("Retrying drain relaunch the node could not admit", "instance", instance.ID)
 			instance.Status = StatePending
 			drainRelaunch = true
+		}
+		if instance.Status == StateError && VolumeFenced(instance.Instance) && qemuStillRuns(instance.ID, nil) {
+			m.holdSurvivingFencedQEMU(instance)
 		}
 		if instance.Status == StateError && !m.resumeRecoveryFailed(instance) {
 			slog.Warn("Instance in error state and out of restart budget; skipping recovery relaunch (operator must retry or terminate)",
@@ -315,6 +321,24 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 		"instance", instance.ID, "restartCount", instance.Health.RestartCount,
 		"failures", instance.Health.CrashCount, "lastReason", instance.Health.LastCrashReason)
 	return true
+}
+
+// holdSurvivingFencedQEMU kills the QEMU a volume fence left running across a
+// daemon restart, or, when that fails, counts the guest so its capacity stays charged.
+func (m *Manager) holdSurvivingFencedQEMU(instance *VM) {
+	if killOrphanedQEMU(instance) && !qemuStillRuns(instance.ID, nil) {
+		return
+	}
+	if m.deps.Resources == nil || instance.InstanceType == "" {
+		return
+	}
+	if err := m.deps.Resources.AllocateAdopted(instance.InstanceType); err != nil {
+		slog.Warn("Could not count a fenced instance's surviving QEMU", "instance", instance.ID, "err", err)
+		return
+	}
+	slog.Warn("A fenced instance's QEMU survived the restart; its capacity stays charged",
+		"instance", instance.ID)
+	instance.chargeReturned.Store(false)
 }
 
 // holdIsolationFenced leaves a guest the isolation fence stopped in StateError

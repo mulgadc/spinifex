@@ -628,7 +628,7 @@ func (m *Manager) terminateCleanup(instance *VM) {
 		}
 	}
 
-	m.deallocateResources(instance)
+	m.returnChargeAfterExit(instance)
 }
 
 // cleanupAfterQEMU deletes the volumes and the UEFI store only once QEMU is
@@ -889,10 +889,15 @@ func (m *Manager) ReleaseCharge(instance *VM) {
 // the guest down, so a start never overlaps that teardown.
 func (m *Manager) StartCharge(instance *VM) (bool, error) {
 	var settling, need bool
+	var status InstanceState
 	m.Inspect(instance, func(v *VM) {
+		status = v.Status
 		settling = v.fenceSettling.Load()
 		need = v.chargeReturned.Load()
 	})
+	if status != StateStopped && status != StateError {
+		return false, fmt.Errorf("%w: instance %s is %s", ErrInvalidTransition, instance.ID, status)
+	}
 	if settling {
 		return false, fmt.Errorf("%w: a fence is still stopping instance %s", ErrInvalidTransition, instance.ID)
 	}

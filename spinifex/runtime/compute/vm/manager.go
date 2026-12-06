@@ -114,6 +114,9 @@ type Manager struct {
 
 	// uefi is each running UEFI instance's variable store writer.
 	uefi uefiWriterState
+
+	// exitCharges holds the charges of terminated guests whose QEMU may still run.
+	exitCharges chargesAwaitingExit
 }
 
 // NewManager returns a Manager with no collaborators wired. Tests that only

@@ -1343,13 +1343,26 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 		return errors.New(awserrors.ErrorIncorrectInstanceState)
 	}
 
+	// A guest a fence could not show stopped still holds its charge, and uses it.
+	needCharge, err := s.vmMgr.StartCharge(instance)
+	if err != nil {
+		slog.WarnContext(ctx, "StartInstance: refused", "instanceId", command.ID, "err", err)
+		return errors.New(awserrors.ErrorIncorrectInstanceState)
+	}
 	instanceType, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]
-	if ok {
+	charged := false
+	if ok && needCharge {
 		if err := s.resourceMgr.Allocate(instanceType); err != nil {
 			slog.ErrorContext(ctx, "StartInstance: failed to allocate resources", "id", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInsufficientInstanceCapacity)
 		}
 		s.resourceMgr.BindExport(instance.ID)
+		if !s.vmMgr.ChargeTaken(instance) {
+			s.resourceMgr.Deallocate(instanceType)
+			slog.WarnContext(ctx, "StartInstance: refused, a terminate took the instance", "instanceId", command.ID)
+			return errors.New(awserrors.ErrorIncorrectInstanceState)
+		}
+		charged = true
 	}
 
 	// Clear the stop intent before launch; a stale DesiredStopped would cause
@@ -1357,8 +1370,8 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 	s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) { v.DesiredState = vm.DesiredRunning })
 
 	if err := s.vmMgr.Start(ctx, instance.ID); err != nil {
-		if ok {
-			s.resourceMgr.Deallocate(instanceType)
+		if charged {
+			s.vmMgr.ReleaseCharge(instance)
 		}
 		switch {
 		case errors.Is(err, vm.ErrInstanceNotFound):
@@ -3085,7 +3098,8 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 					"instanceId", instance.ID, "err", relErr)
 			}
 		}
-		s.resourceMgr.Deallocate(instanceType)
+		// Through the one return point, since a fence during the launch may have returned it.
+		s.vmMgr.ReleaseCharge(instance)
 		s.vmMgr.Delete(instance.ID)
 		undo()
 		if refusal := volumeHeldElsewhereError(err); refusal != nil {

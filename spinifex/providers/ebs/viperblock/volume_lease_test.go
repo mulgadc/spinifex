@@ -3,10 +3,10 @@ package viperblock
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -405,11 +405,12 @@ func TestVolumeLease_RenewalAgainstAMissingEntryIsATakeover(t *testing.T) {
 		getErr func(rev uint64) error
 		lost   bool
 	}{
-		{name: "a newer delete marker", getErr: func(rev uint64) error { return errLeaseRemoved{revision: rev + 1} }, lost: true},
-		{name: "an older delete marker", getErr: func(rev uint64) error { return errLeaseRemoved{revision: rev} }},
+		{name: "a newer delete marker", getErr: func(rev uint64) error { return leaseRemovedError{revision: rev + 1} }, lost: true},
+		{name: "an older delete marker", getErr: func(rev uint64) error { return leaseRemovedError{revision: rev} }},
 		{name: "a bare not found", getErr: func(uint64) error { return jetstream.ErrKeyNotFound }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			leases := newTestLeases(t, natsURL, "node-a")
 			lease, err := leases.acquire(t.Context(), "vol-renewmissing-"+strings.ReplaceAll(tc.name, " ", "-"))
 			require.NoError(t, err)

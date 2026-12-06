@@ -100,7 +100,7 @@ func (k *leaderReadKV) Get(ctx context.Context, key string) (jetstream.KeyValueE
 		return nil, err
 	}
 	if removed {
-		return nil, errLeaseRemoved{revision: entry.revision}
+		return nil, leaseRemovedError{revision: entry.revision}
 	}
 	return entry, nil
 }
@@ -134,15 +134,15 @@ const leaseReplyGrace = time.Second
 // the JetStream client does, so a lost reply cannot hold a mount for ever.
 const leaseRequestTimeout = 5 * time.Second
 
-// errLeaseRemoved is a delete or purge marker read through the leader, at a
+// leaseRemovedError is a delete or purge marker read through the leader, at a
 // revision. It reads as jetstream.ErrKeyNotFound, as KeyValue.Get reports it.
-type errLeaseRemoved struct{ revision uint64 }
+type leaseRemovedError struct{ revision uint64 }
 
-func (e errLeaseRemoved) Error() string {
+func (e leaseRemovedError) Error() string {
 	return fmt.Sprintf("lease removed at revision %d", e.revision)
 }
 
-func (e errLeaseRemoved) Is(target error) bool { return target == jetstream.ErrKeyNotFound }
+func (e leaseRemovedError) Is(target error) bool { return target == jetstream.ErrKeyNotFound }
 
 // msgGetReply is one server's answer to STREAM.MSG.GET.
 type msgGetReply struct {

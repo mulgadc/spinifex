@@ -717,7 +717,7 @@ func (lease *volumeLease) readopt(ctx context.Context, cause error) bool {
 		// Only a marker newer than the last acknowledged write shows the entry
 		// was removed. A bare "not found" can be a stale server's answer: the
 		// record cannot expire while the lease is valid, so the lease is kept.
-		if removed, ok := errors.AsType[errLeaseRemoved](err); ok && removed.revision > lease.currentRevision() {
+		if removed, ok := errors.AsType[leaseRemovedError](err); ok && removed.revision > lease.currentRevision() {
 			lease.loseToPeer(ctx, cause, "the entry is gone, so the volume is nobody's")
 			return false
 		}

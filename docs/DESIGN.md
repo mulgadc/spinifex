@@ -237,7 +237,9 @@ Once a lease is lost or has lapsed it stays lost: a renewal that succeeds afterw
 
 The lease bucket is one JetStream stream, and raft keeps a leader whose store has stalled, because its heartbeats do not touch the store.
 So the NATS role on the server that leads that stream writes a probe key (`stall.probe.<server_name>`, which no volume can own) every second, and when a probe gets no answer in 3 seconds it steps down from the leadership of that stream (`runtime/roles/nats/leaderstall.go`).
-The step-down can block on the stalled store, and then the followers elect a leader when the heartbeats stop; after one step-down the server waits 30 seconds before it can step down again.
+The cluster-state bucket gets the same watch, because every node's heartbeat is written through its leader: a leader whose apply waits on a stalled read keeps its leadership and makes every node miss its heartbeats.
+A stalled apply holds the stream lock, under which the exported step-down reads the raft node, so the watch steps down through the raft node of the stream's group, learned while the stream answers.
+If the step-down still blocks on the stalled store, the followers elect a leader when the heartbeats stop; after one step-down the server waits 30 seconds before it can step down again.
 The holder reads lease entries through the stream leader (`STREAM.MSG.GET`, `volume_lease_read.go`) rather than with a direct get, because nats-server answers a direct get inline on the client's connection, and a stalled local replica would hold every request on that connection, renewals included.
 Until a deposed leader learns of its successor it still answers the stream's writes and reads from a stale state: it refuses a write at once that the new leader stores, and reads an older record. So the holder gathers the answers to each lease write and read for up to 1 second: a stored write wins over a refusal, because only a quorum can store one, and the highest revision wins among reads.
 
@@ -258,6 +260,9 @@ The check asks the owner's viperblockd over the per-node `unsealed` verb with a 
 Independently, a node that finds another node's dirty marker on a volume refuses to open it when that node's daemon heartbeat (`heartbeat.<node>` in the cluster-state bucket) is under 60 seconds old.
 It also refuses when the heartbeat cannot be read or no heartbeat source is wired, and the refusal maps to the held-elsewhere error that recovery retries.
 A previous owner that has stopped heartbeating is opened over with a warning, as before.
+A heartbeat that is not live, or no heartbeat, counts as stopped only after a check write proves it: a record under `heartcheck.<node>` conditioned on the heartbeat key's last revision being the one read, which only a quorum leader can store (`kvstore.ConfirmUnchanged`). A lagging replica or a deposed leader can return an older beat, and then the check is refused and the open is refused too. The recovery claim and the UEFI and snapshot claims use the same check before they take over from a node.
+
+Each daemon writes its heartbeat on a NATS connection of its own (`connectHeartbeat`), so a KV read that the local replica answers inline on the daemon's main connection cannot hold the heartbeat up while that replica's store is stalled. A failed heartbeat is sent again after 2 seconds. The isolation fence still stops volumeless guests after 30 seconds without an acknowledged heartbeat.
 The heartbeat age is compared across node clocks, so the 60 second window is also the clock-skew allowance.
 
 EKS control-plane recovery treats both refusals, capacity and held-elsewhere, as retryable: it keeps retrying the stopped member and does not count them against its restart attempts.

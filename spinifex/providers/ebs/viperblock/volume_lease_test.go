@@ -307,6 +307,7 @@ func TestVolumeLease_RenewalConflictOnThisNodesOwnWriteIsNotATakeover(t *testing
 		getValue: leaseEntry(t, "node-a", lease.generation),
 	}
 
+	sent := time.Now()
 	assert.True(t, lease.renew(t.Context()),
 		"a renewal refused against this node's own entry is not a takeover, so the lease is kept")
 
@@ -315,8 +316,10 @@ func TestVolumeLease_RenewalConflictOnThisNodesOwnWriteIsNotATakeover(t *testing
 	assert.False(t, lease.lost, "nothing took the volume, so nothing may be fenced")
 	assert.Equal(t, uint64(99), lease.revision,
 		"the revision the server actually holds has to be adopted or every later renewal is refused too")
-	assert.Equal(t, before, lease.confirmed,
-		"a re-read is not an acknowledged write, so it must not extend how long this holder may keep writing")
+	// Only a write conditioned on the old revision can have stored a newer one,
+	// and the first such write is the refused renewal, so it bounds the TTL.
+	assert.False(t, lease.confirmed.Before(sent), "confirmed %s is before the renewal's send", lease.confirmed)
+	assert.True(t, lease.confirmed.After(before))
 
 	select {
 	case kind := <-fenced:

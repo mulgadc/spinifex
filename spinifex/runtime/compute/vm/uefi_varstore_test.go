@@ -94,7 +94,7 @@ type fakeLiveness struct {
 	err  error
 }
 
-func (l *fakeLiveness) LastSeen(_ context.Context, node string) (time.Time, bool, error) {
+func (l *fakeLiveness) LastSeen(_ context.Context, node string, _ time.Time) (time.Time, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {

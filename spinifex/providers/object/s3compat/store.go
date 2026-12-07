@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -483,11 +484,11 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 // gives for a route it does not serve. The SDK decodes it as an empty listing.
 var errNoListing = errors.New("the reply holds no bucket listing")
 
-// maxListingProbe bounds the status probe reply, a listing of one bucket.
-const maxListingProbe = 1 << 20
+// maxListingPeek bounds the bytes read to find the first element of a reply.
+const maxListingPeek = 64 << 10
 
-// requireListing fails a 2xx ListBuckets reply whose body has no
-// ListAllMyBucketsResult element, before the SDK decodes it.
+// requireListing fails a 2xx ListBuckets reply whose first XML element is not
+// ListAllMyBucketsResult, before the SDK decodes it.
 func requireListing(o *s3.Options) {
 	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
 		return stack.Deserialize.Insert(middleware.DeserializeMiddlewareFunc("RequireListing", checkListing), "OperationDeserializer", middleware.After)
@@ -500,14 +501,26 @@ func checkListing(ctx context.Context, in middleware.DeserializeInput, next midd
 	if err != nil || !ok || resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return out, md, err
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxListingProbe))
-	_ = resp.Body.Close()
-	if err != nil {
-		return out, md, err
+	var peeked bytes.Buffer
+	dec := xml.NewDecoder(io.TeeReader(io.LimitReader(resp.Body, maxListingPeek), &peeked))
+	root := ""
+	for root == "" {
+		tok, err := dec.Token()
+		if err != nil {
+			_ = resp.Body.Close()
+			return out, md, errNoListing
+		}
+		if start, ok := tok.(xml.StartElement); ok {
+			root = start.Name.Local
+		}
 	}
-	if !bytes.Contains(body, []byte("<ListAllMyBucketsResult")) {
+	if root != "ListAllMyBucketsResult" {
+		_ = resp.Body.Close()
 		return out, md, errNoListing
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(&peeked, resp.Body), resp.Body}
 	return out, md, nil
 }

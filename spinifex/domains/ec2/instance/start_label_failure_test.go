@@ -118,17 +118,17 @@ func (m *exportingMounter) Unmount(context.Context, *vm.VM) error {
 	return nil
 }
 
-// volumeStates records each volume state write.
-type volumeStates struct {
-	mu     sync.Mutex
-	writes []string
+// volumeStates accepts every volume attachment write.
+type volumeStates struct{}
+
+func (volumeStates) MarkVolumeAttached(_, _, _ string, a vm.VolumeAttachment) (vm.VolumeAttachment, error) {
+	return a, nil
 }
 
-func (v *volumeStates) UpdateVolumeState(_, volumeID, state, _, _ string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.writes = append(v.writes, volumeID+"="+state)
-	return nil
+func (volumeStates) MarkVolumeDetached(_, _ string, _ vm.VolumeAttachment) error { return nil }
+
+func (volumeStates) VolumeAttachment(_, _ string) (vm.VolumeAttachment, error) {
+	return vm.VolumeAttachment{}, nil
 }
 
 // A start of a stopped instance whose volume exports do not carry the guest's
@@ -144,7 +144,7 @@ func TestStartStoppedInstance_LabelFailureKeepsTheInstanceStopped(t *testing.T) 
 	mounter := &exportingMounter{t: t, dir: dir}
 	host := &exportHost{sets: map[string]string{}}
 	labels := selinux.NewAllocator(host, filepath.Join(t.TempDir(), "pairs.lock"), t.TempDir(), nil)
-	states := &volumeStates{}
+	states := volumeStates{}
 	bin := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "qemu-system-x86_64"), nil, 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,7 +18,9 @@ import (
 	"testing/iotest"
 	"time"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -630,6 +633,37 @@ func TestLoadErrorHidesAnUnknownStoreCode(t *testing.T) {
 	for _, msg := range []string{err.Error(), saved.Error} {
 		assert.Contains(t, msg, "(error code hidden)")
 		assert.NotContains(t, msg, "tok3n")
+	}
+}
+
+func TestLoadErrorKeepsNoPartOfAnS3ErrorReply(t *testing.T) {
+	data := singleBucket(t)
+	const token = "https://proxy.example/tok3n/alpha"
+	for name, apiErr := range map[string]*smithy.GenericAPIError{
+		"code is the URL, message is its scheme": {Code: token, Message: "https"},
+		"message is the URL, code is unknown":    {Code: "Teapot", Message: token},
+		"known code, message holds the URL":      {Code: "AccessDenied", Message: "see " + token},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := &hookStore{ObjectStore: newStore(), onPut: func(int64, objectprovider.PutObjectRequest) error {
+				return &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: &awshttp.ResponseError{
+					ResponseError: &smithyhttp.ResponseError{
+						Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusForbidden}},
+						Err:      apiErr,
+					},
+					RequestID: "req-tok3n",
+				}}
+			}}
+			rep, err := load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{ReportDir: t.TempDir()})
+			require.Error(t, err)
+			var got *smithy.GenericAPIError
+			require.ErrorAs(t, err, &got, "callers can still inspect the store error")
+			saved := readReport(t, rep)
+			for _, msg := range []string{err.Error(), saved.Error} {
+				assert.Contains(t, msg, "operation error S3: PutObject, HTTP 403")
+				assert.NotContains(t, msg, "tok3n")
+			}
+		})
 	}
 }
 

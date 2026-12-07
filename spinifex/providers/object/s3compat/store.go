@@ -3,11 +3,13 @@
 package s3compat
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +22,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/trace"
@@ -453,7 +457,7 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 	probeCtx, cancel := context.WithTimeout(ctx, s.statusTimeout)
 	defer cancel()
 	start := time.Now()
-	_, err := s.client.ListBuckets(probeCtx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)}, noRetry)
+	_, err := s.client.ListBuckets(probeCtx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)}, noRetry, requireListing)
 	status.Latency = time.Since(start)
 	if err == nil {
 		return status, nil
@@ -462,7 +466,9 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 	// The error text can hold a URL, so the status shows only a fixed message.
 	status.Health = objectprovider.HealthDegraded
 	message := "the endpoint refused the status request"
-	if errors.Is(mapError(ctx, err), objectprovider.ErrUnavailable) || probeCtx.Err() != nil {
+	if errors.Is(err, errNoListing) {
+		message = "the endpoint answered the status request with no bucket listing"
+	} else if errors.Is(mapError(ctx, err), objectprovider.ErrUnavailable) || probeCtx.Err() != nil {
 		status.Health = objectprovider.HealthUnavailable
 		message = "the endpoint did not answer the status request"
 	}
@@ -471,4 +477,37 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 		Fields: []objectprovider.StatusField{{Name: "Error", Value: message}},
 	}}
 	return status, nil
+}
+
+// errNoListing is a 2xx ListBuckets reply with no bucket listing, as a proxy
+// gives for a route it does not serve. The SDK decodes it as an empty listing.
+var errNoListing = errors.New("the reply holds no bucket listing")
+
+// maxListingProbe bounds the status probe reply, a listing of one bucket.
+const maxListingProbe = 1 << 20
+
+// requireListing fails a 2xx ListBuckets reply whose body has no
+// ListAllMyBucketsResult element, before the SDK decodes it.
+func requireListing(o *s3.Options) {
+	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Deserialize.Insert(middleware.DeserializeMiddlewareFunc("RequireListing", checkListing), "OperationDeserializer", middleware.After)
+	})
+}
+
+func checkListing(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+	out, md, err := next.HandleDeserialize(ctx, in)
+	resp, ok := out.RawResponse.(*smithyhttp.Response)
+	if err != nil || !ok || resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return out, md, err
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxListingProbe))
+	_ = resp.Body.Close()
+	if err != nil {
+		return out, md, err
+	}
+	if !bytes.Contains(body, []byte("<ListAllMyBucketsResult")) {
+		return out, md, errNoListing
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return out, md, nil
 }

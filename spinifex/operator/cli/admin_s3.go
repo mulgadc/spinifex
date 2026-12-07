@@ -84,6 +84,9 @@ func s3Status(ctx context.Context, store objectprovider.ObjectStore, readErr fun
 		if code, httpStatus, ok := gatewayErrorCode(readErr()); ok {
 			return fmt.Errorf("object store health is %s: the gateway refused the status request with %s (HTTP %d)", status.Health, code, httpStatus)
 		}
+		if profileErr, ok := errors.AsType[awsconfig.SharedConfigProfileNotExistError](readErr()); ok {
+			return fmt.Errorf("object store health is %s: AWS profile %q is not in the AWS config or credentials file", status.Health, profileErr.Profile)
+		}
 	}
 	return fmt.Errorf("object store health is %s", status.Health)
 }

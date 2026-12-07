@@ -358,6 +358,25 @@ func TestS3StatusOnNodeReturnsGatewayError(t *testing.T) {
 }
 
 // A token in the endpoint path is not printed.
+// A missing AWS profile fails before the gateway call, so the error names the
+// profile and not a storage outage.
+func TestS3StatusOnNodeNamesAMissingProfile(t *testing.T) {
+	empty := filepath.Join(t.TempDir(), "empty")
+	require.NoError(t, os.WriteFile(empty, nil, 0o600))
+	t.Setenv("AWS_PROFILE", "spinifex")
+	t.Setenv("AWS_CONFIG_FILE", empty)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", empty)
+
+	var got http.Request
+	srv := newAdminTestServer(t, http.StatusOK, storageStatusBody(t, nil), &got)
+	ca := writeServerCA(t, srv)
+	clusterNode(t, srv.URL, ca)
+
+	err := cli.ExecuteRootIO([]string{"admin", "s3", "status", "--ca-bundle", ca}, &bytes.Buffer{}, &bytes.Buffer{})
+	require.EqualError(t, err, `object store health is unavailable: AWS profile "spinifex" is not in the AWS config or credentials file`)
+	assert.Empty(t, got.Method, "no request reaches the gateway")
+}
+
 func TestS3StatusEndpointShowsSchemeAndHostOnly(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")

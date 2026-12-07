@@ -423,6 +423,37 @@ func TestGetStatusStalledBodyIsUnavailable(t *testing.T) {
 	assert.Less(t, time.Since(start), 5*time.Second, "the status probe must end at its own deadline")
 }
 
+// A proxy that answers an unserved route with an empty 200 is not a healthy
+// store, and a valid listing of no buckets is.
+func TestGetStatusNeedsABucketListing(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want objectprovider.Health
+	}{
+		{"empty 200", "", objectprovider.HealthDegraded},
+		{"html 200", "<html><body>welcome</body></html>", objectprovider.HealthDegraded},
+		{"listing name in a comment", "<!-- <ListAllMyBucketsResult> --><html></html>", objectprovider.HealthDegraded},
+		{"listing over 1 MiB", `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>o</ID></Owner><Buckets>` +
+			strings.Repeat("<Bucket><Name>bucket-with-a-long-name</Name><CreationDate>2026-01-01T00:00:00.000Z</CreationDate></Bucket>", 12000) +
+			`</Buckets></ListAllMyBucketsResult>`, objectprovider.HealthHealthy},
+		{"no buckets", `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>o</ID></Owner><Buckets></Buckets></ListAllMyBucketsResult>`, objectprovider.HealthHealthy},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+			status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, status.Health, "%+v", status.Details)
+		})
+	}
+}
+
 func TestGetStatusErrorShowsNoErrorText(t *testing.T) {
 	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")

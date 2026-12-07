@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -410,6 +411,12 @@ func TestWriterRefusesBadObjects(t *testing.T) {
 	t.Run("long body", func(t *testing.T) {
 		_, err := newWriter(t).WriteObject(1, 2, strings.NewReader("longer"), s3dump.ObjectInfo{})
 		require.Error(t, err)
+	})
+	t.Run("read error after the last byte", func(t *testing.T) {
+		errCut := errors.New("connection closed before the last chunk")
+		body := io.MultiReader(strings.NewReader("ab"), iotest.ErrReader(errCut))
+		_, err := newWriter(t).WriteObject(1, 2, body, s3dump.ObjectInfo{})
+		require.ErrorIs(t, err, errCut)
 	})
 	t.Run("out of order", func(t *testing.T) {
 		w := newWriter(t)

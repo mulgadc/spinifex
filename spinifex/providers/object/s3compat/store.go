@@ -239,6 +239,13 @@ func (s *Store) GetObject(ctx context.Context, req objectprovider.GetObjectReque
 		cancel()
 		return nil, mapError(ctx, err)
 	}
+	// S3 always returns the ETag of the object it reads; a 2xx without one
+	// may be a proxy reply that holds no object.
+	if aws.ToString(out.ETag) == "" {
+		_ = out.Body.Close()
+		cancel()
+		return nil, errReadNoETag
+	}
 	return &objectprovider.GetObjectResponse{
 		Object: objectprovider.Object{
 			Key:          req.Key,
@@ -498,6 +505,10 @@ var errNoListing = errors.New("the store answered with no listing")
 // errNoETag is a 2xx PutObject reply with no ETag, so the write is not known
 // to have reached the store.
 var errNoETag = errors.New("the store answered the write with no ETag")
+
+// errReadNoETag is a 2xx GetObject reply with no ETag, so the body is not
+// known to be the object.
+var errReadNoETag = errors.New("the store answered the read with no ETag")
 
 // bucketListing is the root element of a ListBuckets reply.
 const bucketListing = "ListAllMyBucketsResult"

@@ -254,6 +254,7 @@ func TestSlowGetThatMakesProgressSucceeds(t *testing.T) {
 		for i := range chunks {
 			reader.chunks = append(reader.chunks, want[i*chunkSize:(i+1)*chunkSize])
 		}
+		w.Header().Set("ETag", `"e"`)
 		w.Header().Set("Content-Length", strconv.Itoa(len(want)))
 		w.WriteHeader(http.StatusOK)
 		flusher, ok := w.(http.Flusher)
@@ -288,6 +289,7 @@ func TestSlowGetThatMakesProgressSucceeds(t *testing.T) {
 // client gives up.
 func TestStalledGetFailsUnavailable(t *testing.T) {
 	_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"e"`)
 		w.Header().Set("Content-Length", "1024")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("first"))
@@ -371,6 +373,7 @@ func TestPutObjectIsNeverRetried(t *testing.T) {
 func TestSlowConsumerDoesNotTimeOut(t *testing.T) {
 	const idleLimit = 30 * time.Millisecond
 	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"e"`)
 		w.Header().Set("Content-Length", "10")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("first"))
@@ -520,4 +523,13 @@ func TestPutObjectWithNoETagIsNotWritten(t *testing.T) {
 	for _, refusal := range []error{objectprovider.ErrAccessDenied, objectprovider.ErrInvalidArgument, objectprovider.ErrNoSuchBucket, objectprovider.ErrUnsupportedOperation, objectprovider.ErrPreconditionFailed} {
 		assert.NotErrorIs(t, err, refusal, "the write may have landed, so it is not a refusal")
 	}
+}
+
+func TestGetObjectWithNoETagIsNotTheObject(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+	_, err := store.GetObject(t.Context(), objectprovider.GetObjectRequest{Bucket: "b", Key: "k"})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, objectprovider.ErrNoSuchKey, "dump must stop, not skip the key")
 }

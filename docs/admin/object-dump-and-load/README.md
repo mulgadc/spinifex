@@ -161,7 +161,8 @@ Use the report to continue or to undo the load:
 
 - **To continue,** correct the cause and run the same load again with `--skip-existing`. Load skips the keys that it wrote before and writes the remaining keys.
 - **To undo,** delete the keys in `written`, then the buckets in `created_buckets`. A matching ETag does not prove that an object is the one load wrote: another client can write the same body with other metadata, and the ETag is the same.
-  - In a versioned bucket, delete the version ID in the report (`aws s3api delete-object --version-id`). This deletes only the object that load wrote.
+  - When the report gives a version ID that is not `null`, delete that version (`aws s3api delete-object --version-id`). This deletes only the object that load wrote.
+  - When the version ID is `null` or empty, use the rules for an unversioned bucket below. In a bucket with versioning suspended, a later write by another client also has the version ID `null`.
   - In an unversioned bucket that load created (in `created_buckets`), delete the keys only when no other client had access to the bucket after the load started.
   - In an unversioned bucket that existed before the load, the report cannot show that a key still holds the object that load wrote. Delete the key only when you have other proof, for example the store's access log.
   - Do not delete an `uncertain` key because of the report. Delete it only when you have other proof that the load wrote it.

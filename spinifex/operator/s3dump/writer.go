@@ -75,8 +75,10 @@ func (w *Writer) WriteObject(index int, size int64, body io.Reader, info ObjectI
 		return nil, w.fail(fmt.Errorf("object %d: body has %d of %d bytes: %w", index, n, size, err))
 	}
 	var extra [1]byte
-	if k, _ := io.ReadFull(body, extra[:]); k > 0 {
+	if k, err := io.ReadFull(body, extra[:]); k > 0 {
 		return nil, w.fail(fmt.Errorf("object %d: body is longer than %d bytes", index, size))
+	} else if !errors.Is(err, io.EOF) {
+		return nil, w.fail(fmt.Errorf("object %d: read after %d bytes: %w", index, size, err))
 	}
 	o := w.byIndex[index]
 	infoSHA, err := infoSum(info)

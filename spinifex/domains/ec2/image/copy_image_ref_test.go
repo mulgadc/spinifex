@@ -57,7 +57,7 @@ func TestS7_TerminateKeepsTheVolumeACopiedImageReads(t *testing.T) {
 	copyID, _ := s.copyImage(t, sourceID, "s7-copy")
 	s.retire(t, sourceID)
 
-	err := s.volumes.DeleteVolumeOnTerminate(ctx, "vol-copiedroot000", ctAccountID, ec2instance.OwedUnpublish{})
+	err := s.volumes.DeleteVolumeOnTerminate(ctx, "vol-copiedroot000", ctAccountID, "i-copiedroot0000", ec2instance.OwedUnpublish{})
 	assert.Truef(t, awserrors.IsErrorCode(err, awserrors.ErrorVolumeInUse),
 		"ADR-0003:S7: the terminate delete is refused while a copied image reads the volume, got %v", err)
 	_, err = s.volumes.NewVolumeReclaimReaper().Sweep(ctx)

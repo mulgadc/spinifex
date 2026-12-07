@@ -2313,10 +2313,14 @@ func TestDetachVolume_SuccessPath(t *testing.T) {
 	t.Parallel()
 	natsURL := sharedNATSURL
 
-	daemon := createTestDaemon(t, natsURL)
+	daemon, store := createFullTestDaemonWithStore(t, natsURL)
 
 	instanceID := "i-test-detach-success"
 	volumeID := "vol-detach-success"
+	seedVolumeDocument(t, store, ebsmetadata.Volume{
+		VolumeID: volumeID, State: ebsmetadata.VolumeStateInUse, AttachedInstance: instanceID,
+		AttachedAt: time.Now().UTC(), DeviceName: "/dev/sdf",
+	})
 	instanceType := getTestInstanceType(t)
 
 	// Track QMP commands issued

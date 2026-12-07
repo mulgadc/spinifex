@@ -112,7 +112,7 @@ func TestDeleteSnapshot_PendingInUseIsStillRefused(t *testing.T) {
 		seed func(f *pendingFixture)
 	}{
 		{name: "a volume was created from it", seed: func(f *pendingFixture) {
-			require.NoError(f.t, f.metadata.PutVolume(f.t.Context(), ebsmetadata.Volume{
+			require.NoError(f.t, f.metadata.CreateVolume(f.t.Context(), ebsmetadata.Volume{
 				VolumeID: "vol-fromsnap000001", TenantID: testAccountID, SnapshotID: id, State: "available",
 			}))
 		}},

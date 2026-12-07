@@ -74,6 +74,10 @@ type ParameterSpec struct {
 	// that differs from the name the customer sets. Empty means the two are the
 	// same, which is every parameter but MariaDB's time_zone.
 	optionFileName string
+
+	// The value reaches the engine as plain decimal. PostgreSQL reads a leading 0
+	// as octal, so "08" from the API would stop it at startup.
+	canonicalDecimal bool
 }
 
 // Indexes the specs by name and returns malformed entries to startup validation.
@@ -348,6 +352,13 @@ func (e Engine) ResolveEffectiveParameters(sizing Sizing, instanceClass string, 
 				return nil, err
 			}
 			value = canonical
+		}
+		if spec.canonicalDecimal {
+			n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+			if err != nil {
+				return nil, typeError(spec, value, "an integer")
+			}
+			value = strconv.FormatInt(n, 10)
 		}
 		resolved = append(resolved, Setting{Name: name, Value: value})
 	}

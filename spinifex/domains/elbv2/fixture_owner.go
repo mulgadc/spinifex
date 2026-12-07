@@ -38,11 +38,22 @@ var (
 	// errFixtureSealRejected reports a seal write known not to be stored, with
 	// the claim re-read still pending at the caller's revision.
 	errFixtureSealRejected = errors.New("elbv2: load balancer seal was rejected")
+	// errFixtureDeleting reports an edit or a seal result against an owner that
+	// carries the deletion mark. The owner and its slots stay as they are.
+	errFixtureDeleting = errors.New("elbv2: load balancer is being deleted")
+	// errFixtureProtected reports a delete of an owner with deletion protection.
+	errFixtureProtected = errors.New("elbv2: load balancer has deletion protection")
+	// errFixtureIdentity reports a stored root whose name, account, region, ID or
+	// ARN contradicts its key or one another.
+	errFixtureIdentity = errors.New("elbv2: load balancer owner contradicts its key")
+	// errFixtureDeleteUncertain reports a deletion mark whose write outcome is
+	// unknown and whose re-read does not show the marked owner.
+	errFixtureDeleteUncertain = errors.New("elbv2: load balancer delete outcome is unknown")
 )
 
-// fixtureOwner is the value at the account/name claim key. OwnerID and
-// ClaimedAt keep the appliance claim format; the root is readable only after
-// the claim is sealed. A sealed owner past the initial revision has a listener.
+// fixtureOwner is the account/name claim value in the appliance claim format.
+// The root is readable once sealed, a later revision has a listener, and
+// Deleting marks a sealed owner one revision past its listener state.
 type fixtureOwner struct {
 	OwnerID       string              `json:"ownerId"`
 	ClaimedAt     time.Time           `json:"claimedAt"`
@@ -50,6 +61,7 @@ type fixtureOwner struct {
 	Sealed        bool                `json:"sealed,omitempty"`
 	Root          *LoadBalancerRecord `json:"root,omitempty"`
 	Listener      *fixtureListener    `json:"listener,omitempty"`
+	Deleting      bool                `json:"deleting,omitempty"`
 }
 
 // fixtureClaim is a claim held by the caller: its key, the KV revision the
@@ -98,9 +110,27 @@ func decodeFixtureOwner(raw []byte) (fixtureOwner, error) {
 	if err := json.Unmarshal(raw, &owner); err != nil {
 		return fixtureOwner{}, fmt.Errorf("%w: %w", errFixtureClaimMalformed, err)
 	}
+	// The mark is stored only as true under its exact key. Any other value or a
+	// lifecycle key alias is malformed evidence and never reads as live.
+	fields, alias, err := fixtureLifecycle(raw)
+	if err != nil {
+		return fixtureOwner{}, fmt.Errorf("%w: %w", errFixtureClaimMalformed, err)
+	}
+	if alias {
+		return fixtureOwner{}, fmt.Errorf("%w: lifecycle key alias", errFixtureClaimMalformed)
+	}
+	if mark, ok := fields["deleting"]; ok && string(mark) != "true" {
+		return fixtureOwner{}, fmt.Errorf("%w: deletion mark %s", errFixtureClaimMalformed, mark)
+	}
+	// base is the revision of the listener state, before any deletion mark.
+	base := owner.OwnerRevision
+	if owner.Deleting {
+		base--
+	}
 	if owner.OwnerID == "" || owner.ClaimedAt.IsZero() || owner.OwnerRevision < fixtureOwnerRevision ||
+		base < fixtureOwnerRevision || (owner.Deleting && !owner.Sealed) ||
 		owner.Root == nil || owner.Root.LoadBalancerID != owner.OwnerID ||
-		(owner.Listener == nil) != (owner.OwnerRevision == fixtureOwnerRevision) ||
+		(owner.Listener == nil) != (base == fixtureOwnerRevision) ||
 		(!owner.Sealed && owner.OwnerRevision != fixtureOwnerRevision) {
 		return fixtureOwner{}, errFixtureClaimMalformed
 	}
@@ -174,6 +204,9 @@ func (f *fixtureOwnerStore) Begin(ctx context.Context, root *LoadBalancerRecord)
 			}
 			return nil, nil, fmt.Errorf("kv create %s: %w", key, cerr)
 		}
+		if cur.Deleting {
+			return nil, nil, errFixtureNameBusy
+		}
 		if cur.OwnerID == root.LoadBalancerID {
 			if cur.Sealed {
 				return nil, cur.Root, nil
@@ -203,10 +236,8 @@ func (f *fixtureOwnerStore) Begin(ctx context.Context, root *LoadBalancerRecord)
 }
 
 // Seal makes the pending root readable by a CAS of the exact claim revision.
-// A failed write is resolved by re-reading the claim: the caller's own sealed
-// root is success, also after a later edit advanced it, a missing or replaced
-// claim is errFixtureOwnerLost, and a known rejection with the claim still at
-// its revision is errFixtureSealRejected.
+// A failed write re-reads: the caller's own unmarked sealed root is success, a
+// marked one errFixtureDeleting, and a lost claim errFixtureOwnerLost.
 func (f *fixtureOwnerStore) Seal(ctx context.Context, claim *fixtureClaim) (*LoadBalancerRecord, error) {
 	sealed, err := claim.snapshot()
 	if err != nil {
@@ -229,6 +260,9 @@ func (f *fixtureOwnerStore) Seal(ctx context.Context, claim *fixtureClaim) (*Loa
 		return nil, errors.Join(fmt.Errorf("kv update %s: %w", claim.Key, uerr), rerr)
 	}
 	if cur != nil && cur.OwnerID == sealed.OwnerID && cur.Sealed {
+		if cur.Deleting {
+			return nil, fmt.Errorf("kv update %s: %w: %w", claim.Key, errFixtureDeleting, uerr)
+		}
 		return cur.Root, nil
 	}
 	if cur == nil || cur.OwnerID != sealed.OwnerID || definiteKVConflict(uerr) {
@@ -291,16 +325,6 @@ func (f *fixtureOwnerStore) GetSealedOwner(ctx context.Context, name, accountID 
 	return cur, nil
 }
 
-// GetSealed point-reads the sealed root for an account/name. A missing or
-// pending claim reads as nil.
-func (f *fixtureOwnerStore) GetSealed(ctx context.Context, name, accountID string) (*LoadBalancerRecord, error) {
-	cur, err := f.GetSealedOwner(ctx, name, accountID)
-	if err != nil || cur == nil {
-		return nil, err
-	}
-	return cur.Root, nil
-}
-
 // sameFixtureListener compares two listeners by their persisted form.
 func sameFixtureListener(a, b *fixtureListener) (bool, error) {
 	ra, err := json.Marshal(a)
@@ -319,10 +343,9 @@ func sameFixtureListener(a, b *fixtureListener) (bool, error) {
 // lost race, so the caller revalidates there. An equal listener writes nothing.
 type fixtureEdit func(cur fixtureOwner) (*fixtureListener, error)
 
-// Edit replaces the listener of ownerID's sealed owner at key by one CAS of the
-// read revision, at the next owner revision. A definite conflict reruns edit on
-// the latest owner; an unknown outcome is adopted only if the re-read shows the
-// exact intended snapshot, and is never retried against a newer revision.
+// Edit sets the listener of ownerID's unmarked sealed owner by one CAS at the
+// next owner revision. A conflict reruns edit on the latest owner; an unknown
+// outcome stands only if the re-read shows the exact snapshot.
 func (f *fixtureOwnerStore) Edit(ctx context.Context, key, ownerID string, edit fixtureEdit) (*fixtureOwner, error) {
 	for range fixtureEditAttempts {
 		entry, cur, err := f.read(ctx, key)
@@ -333,6 +356,8 @@ func (f *fixtureOwnerStore) Edit(ctx context.Context, key, ownerID string, edit 
 			return nil, errFixtureOwnerLost
 		case !cur.Sealed:
 			return nil, errFixtureNotSealed
+		case cur.Deleting:
+			return nil, errFixtureDeleting
 		}
 		view, err := decodeFixtureOwner(entry.Value())
 		if err != nil {
@@ -378,24 +403,115 @@ func (f *fixtureOwnerStore) Edit(ctx context.Context, key, ownerID string, edit 
 	return nil, fmt.Errorf("elbv2: edit of %s exhausted retries", key)
 }
 
-// GetSealedByArn resolves a network load balancer ARN in the caller's region
-// and account to its sealed root. The stored ARN must match exactly, and a
-// name segment outside the load balancer name syntax is absent with no read.
-func (f *fixtureOwnerStore) GetSealedByArn(ctx context.Context, arn, region, accountID string) (*LoadBalancerRecord, error) {
+// fixtureArnName returns the name and ID that a network load balancer ARN of
+// this region and account names. ok is false for any other ARN.
+func fixtureArnName(arn, region, accountID string) (name, id string, ok bool) {
 	parsed, ok := resourcearn.ParseELBv2(arn)
 	if !ok || parsed.Kind != resourcearn.ELBv2LoadBalancer || parsed.Region != region || parsed.AccountID != accountID {
-		return nil, nil
+		return "", "", false
 	}
 	parts := strings.Split(parsed.Resource, "/")
 	if len(parts) != 3 || parts[0] != resourcearn.ELBv2LBPathSegment(LoadBalancerTypeNetwork) || parts[2] == "" ||
 		lbNameProblem(parts[1]) != "" {
+		return "", "", false
+	}
+	return parts[1], parts[2], true
+}
+
+// checkFixtureIdentity requires the stored root to be the network load balancer
+// that the key name, the account and the region name, with its canonical ARN.
+func checkFixtureIdentity(cur *fixtureOwner, name, region, accountID string) error {
+	root := cur.Root
+	storedName, storedID, ok := fixtureArnName(root.LoadBalancerArn, region, accountID)
+	if !ok || storedName != name || storedID != cur.OwnerID || root.Name != name || root.AccountID != accountID ||
+		root.Type != LoadBalancerTypeNetwork ||
+		root.LoadBalancerArn != resourcearn.FormatELBv2LoadBalancer(region, accountID, root.Name, root.LoadBalancerID, root.Type) {
+		return fmt.Errorf("%w: %s holds root %s", errFixtureIdentity, LBNameKey(name, accountID), root.LoadBalancerArn)
+	}
+	return nil
+}
+
+// MarkDeleting adds the deletion mark to the sealed owner arn names by one CAS
+// at the leader-read revision, keeping name, root and listener. nil is absent,
+// pending or replaced; a marked owner returns with no write.
+func (f *fixtureOwnerStore) MarkDeleting(ctx context.Context, arn, region, accountID string) (*fixtureOwner, error) {
+	name, id, ok := fixtureArnName(arn, region, accountID)
+	if !ok {
 		return nil, nil
 	}
-	root, err := f.GetSealed(ctx, parts[1], accountID)
-	if err != nil || root == nil {
+	key := LBNameKey(name, accountID)
+	// marked is the read outcome: the owner when it already holds the mark for
+	// arn, done when no write may follow.
+	marked := func(cur *fixtureOwner) (owner *fixtureOwner, done bool, err error) {
+		if cur == nil {
+			return nil, true, nil
+		}
+		if err := checkFixtureIdentity(cur, name, region, accountID); err != nil {
+			return nil, true, err
+		}
+		if !cur.Sealed || cur.OwnerID != id || cur.Root.LoadBalancerArn != arn {
+			return nil, true, nil
+		}
+		if cur.Deleting {
+			return cur, true, nil
+		}
+		return nil, false, nil
+	}
+	for range fixtureEditAttempts {
+		entry, cur, err := f.read(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if owner, done, err := marked(cur); done {
+			return owner, err
+		}
+		if deletionProtected(cur.Root) {
+			return nil, errFixtureProtected
+		}
+		want := *cur
+		want.Deleting = true
+		want.OwnerRevision = cur.OwnerRevision + 1
+		value, err := json.Marshal(want)
+		if err != nil {
+			return nil, fmt.Errorf("marshal fixture owner %s: %w", key, err)
+		}
+		if want, err = decodeFixtureOwner(value); err != nil {
+			return nil, fmt.Errorf("deletion mark of %s: %w", key, err)
+		}
+		_, uerr := f.kv.Update(ctx, key, value, entry.Revision())
+		if uerr == nil {
+			return &want, nil
+		}
+		if definiteKVConflict(uerr) {
+			continue
+		}
+		_, after, rerr := f.read(ctx, key)
+		if rerr != nil {
+			return nil, errors.Join(fmt.Errorf("kv update %s: %w: %w", key, errFixtureDeleteUncertain, uerr), rerr)
+		}
+		owner, _, err := marked(after)
+		if err == nil && owner != nil {
+			return owner, nil
+		}
+		return nil, errors.Join(fmt.Errorf("kv update %s: %w: %w", key, errFixtureDeleteUncertain, uerr), err)
+	}
+	return nil, fmt.Errorf("elbv2: deletion mark of %s exhausted retries", key)
+}
+
+// GetActiveByArn resolves a network load balancer ARN of the caller's region
+// and account to its sealed root that has no deletion mark. Any other ARN or
+// stored root is absent; a name outside the name syntax is not read.
+func (f *fixtureOwnerStore) GetActiveByArn(ctx context.Context, arn, region, accountID string) (*LoadBalancerRecord, error) {
+	name, id, ok := fixtureArnName(arn, region, accountID)
+	if !ok {
+		return nil, nil
+	}
+	owner, err := f.GetSealedOwner(ctx, name, accountID)
+	if err != nil || owner == nil || owner.Deleting {
 		return nil, err
 	}
-	if root.LoadBalancerArn != arn || root.LoadBalancerID != parts[2] || root.AccountID != accountID {
+	root := owner.Root
+	if root.LoadBalancerArn != arn || root.LoadBalancerID != id || root.AccountID != accountID {
 		return nil, nil
 	}
 	return root, nil

@@ -24,7 +24,7 @@ func TestStoreRoundTripsVolumeAndAMI(t *testing.T) {
 	store := NewStore(objects, "control-plane")
 
 	volume := Volume{VolumeID: "vol-1", TenantID: "000000000001", CapacityGiB: 10, State: "available", ProviderHandle: "opaque"}
-	require.NoError(t, store.PutVolume(context.Background(), volume))
+	require.NoError(t, store.CreateVolume(context.Background(), volume))
 	gotVolume, err := store.GetVolume(context.Background(), volume.TenantID, volume.VolumeID)
 	require.NoError(t, err)
 	assert.Equal(t, volume.VolumeID, gotVolume.VolumeID)
@@ -60,7 +60,7 @@ func TestListAllVolumes_ReturnsEveryAccountsVolumes(t *testing.T) {
 		{VolumeID: "vol-3", TenantID: "000000000001", CapacityGiB: 32, State: "available"},
 	}
 	for _, v := range want {
-		require.NoError(t, store.PutVolume(ctx, v))
+		require.NoError(t, store.CreateVolume(ctx, v))
 	}
 
 	got, err := store.ListAllVolumes(ctx)
@@ -84,7 +84,7 @@ func corruptVolumeStore(t *testing.T) (*Store, context.Context) {
 	store := NewStore(objects, "control-plane")
 	ctx := context.Background()
 
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
 
 	key, err := VolumeKey("000000000001", "vol-corrupt")
 	require.NoError(t, err)
@@ -124,10 +124,10 @@ func TestListVolumes_SkipsUnreadableObject(t *testing.T) {
 	store := NewStore(objects, "control-plane")
 	ctx := context.Background()
 
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
 	key, err := VolumeKey("000000000001", "vol-unreadable")
 	require.NoError(t, err)
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-unreadable", TenantID: "000000000001", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-unreadable", TenantID: "000000000001", CapacityGiB: 1}))
 
 	failing := &getFailsStore{ObjectStore: objects, failKey: key}
 	broken := NewStore(failing, "control-plane")
@@ -184,7 +184,7 @@ func TestListVolumes_ScopedToOneAccount(t *testing.T) {
 		{VolumeID: "vol-a2", TenantID: "000000000001"},
 		{VolumeID: "vol-b1", TenantID: "000000000002"},
 	} {
-		require.NoError(t, store.PutVolume(ctx, volume))
+		require.NoError(t, store.CreateVolume(ctx, volume))
 	}
 
 	got, err := store.ListVolumes(ctx, "000000000001")
@@ -206,7 +206,7 @@ func TestListAllVolumes_IsTheUnionOfEveryAccount(t *testing.T) {
 		{VolumeID: "vol-b1", TenantID: "000000000002"},
 		{VolumeID: "vol-b2", TenantID: "000000000002"},
 	} {
-		require.NoError(t, store.PutVolume(ctx, volume))
+		require.NoError(t, store.CreateVolume(ctx, volume))
 	}
 
 	all, err := store.ListAllVolumes(ctx)
@@ -225,7 +225,7 @@ func TestListAllVolumes_IsTheUnionOfEveryAccount(t *testing.T) {
 func TestListVolumes_RefusesANonAccountPrefix(t *testing.T) {
 	store := NewStore(objectstore.NewMemoryObjectStore(), "control-plane")
 	ctx := context.Background()
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-a1", TenantID: "000000000001"}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-a1", TenantID: "000000000001"}))
 
 	for _, account := range []string{"", "not-an-account", "vol-a1"} {
 		_, err := store.ListVolumes(ctx, account)
@@ -240,7 +240,7 @@ func TestListAllVolumesStrict_FailsOnACorruptDocument(t *testing.T) {
 	objects := objectstore.NewMemoryObjectStore()
 	store := NewStore(objects, "control-plane")
 	ctx := context.Background()
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-a1", TenantID: "000000000001"}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-a1", TenantID: "000000000001"}))
 
 	key, err := VolumeKey("000000000002", "vol-corrupt")
 	require.NoError(t, err)
@@ -435,7 +435,7 @@ func TestListVolumes_FetchesDocumentsConcurrently(t *testing.T) {
 	const documents = 32
 	const delay = 20 * time.Millisecond
 	for i := range documents {
-		require.NoError(t, store.PutVolume(ctx, Volume{
+		require.NoError(t, store.CreateVolume(ctx, Volume{
 			VolumeID: fmt.Sprintf("vol-%02d", i), TenantID: "000000000001", CapacityGiB: 1,
 		}))
 	}
@@ -472,7 +472,7 @@ func TestListVolumes_ConcurrentFetchPreservesListingOrder(t *testing.T) {
 	keys := make([]string, 0, documents)
 	for i := range documents {
 		id := fmt.Sprintf("vol-%02d", i)
-		require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: id, TenantID: "000000000001", CapacityGiB: 1}))
+		require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: id, TenantID: "000000000001", CapacityGiB: 1}))
 		key, err := VolumeKey("000000000001", id)
 		require.NoError(t, err)
 		want = append(want, id)
@@ -563,8 +563,8 @@ func TestListVolumes_BoundsOneSlowDocument(t *testing.T) {
 	store := NewStore(objects, "control-plane")
 	ctx := context.Background()
 
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-slow", TenantID: "000000000001", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-slow", TenantID: "000000000001", CapacityGiB: 1}))
 	key, err := VolumeKey("000000000001", "vol-slow")
 	require.NoError(t, err)
 
@@ -596,7 +596,7 @@ func TestListVolumesFollowsEveryPage(t *testing.T) {
 	keys := make([]string, 0, documents)
 	for i := range documents {
 		id := fmt.Sprintf("vol-%02d", i)
-		require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: id, TenantID: "000000000001", CapacityGiB: 1}))
+		require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: id, TenantID: "000000000001", CapacityGiB: 1}))
 		key, err := VolumeKey("000000000001", id)
 		require.NoError(t, err)
 		want = append(want, id)
@@ -632,7 +632,7 @@ func TestListVolumesRefusesTruncationItCannotFollow(t *testing.T) {
 	store := NewStore(objects, "control-plane")
 	ctx := context.Background()
 
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-1", TenantID: "000000000001", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-1", TenantID: "000000000001", CapacityGiB: 1}))
 	key, err := VolumeKey("000000000001", "vol-1")
 	require.NoError(t, err)
 
@@ -715,8 +715,8 @@ func TestListPartial_ReportsUnreadableAndDropsDeleted(t *testing.T) {
 	store := NewStore(objects, "control-plane")
 	ctx := context.Background()
 
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
-	require.NoError(t, store.PutVolume(ctx, Volume{VolumeID: "vol-unreadable", TenantID: "000000000002", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-good", TenantID: "000000000001", CapacityGiB: 1}))
+	require.NoError(t, store.CreateVolume(ctx, Volume{VolumeID: "vol-unreadable", TenantID: "000000000002", CapacityGiB: 1}))
 	unreadableKey, err := VolumeKey("000000000002", "vol-unreadable")
 	require.NoError(t, err)
 	corruptKey, err := VolumeKey("000000000001", "vol-corrupt")

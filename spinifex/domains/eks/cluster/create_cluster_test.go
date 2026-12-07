@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/eks"
+	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/eks/access"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
@@ -64,10 +67,14 @@ func TestCreateCluster_FailedCreateThenDeleteReclaimsNLB(t *testing.T) {
 
 	// The NLB the partial create provisioned exists in the fake.
 	require.NotEmpty(t, f.nlb.createLBCalls, "create provisioned an NLB")
+	assert.Equal(t, ClusterNLBName(testAccountID, "alpha"), aws.StringValue(f.nlb.createLBCalls[0].Name), "NLB name must carry the cluster owner account")
 
 	deleteAndSettle(t, f.svc, "alpha")
 
 	assert.NotEmpty(t, f.nlb.deleteLBCalls, "DeleteCluster must tear down the NLB recorded by the failed create")
+	assert.True(t, slices.ContainsFunc(f.nlb.deleteTGCalls, func(in *elbv2.DeleteTargetGroupInput) bool {
+		return strings.Contains(aws.StringValue(in.TargetGroupArn), ClusterKonnTargetGroupName(testAccountID, "alpha"))
+	}), "DeleteCluster must delete the recorded konnectivity target group")
 	_, getErr := GetClusterMeta(t.Context(), f.kv, "alpha")
 	assert.ErrorIs(t, getErr, ErrClusterNotFound)
 }

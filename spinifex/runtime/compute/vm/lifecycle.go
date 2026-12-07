@@ -210,6 +210,9 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 		return uefiErr
 	}
 
+	// A detach that unplugged a disk but failed its write left the mapping
+	// marked; a fresh guest must not get that disk back.
+	m.dropDetachingVolumes(instance)
 	// Before the mount, so each export owner labels its export for this guest.
 	if pairErr := m.assignGuestPair(instance); pairErr != nil {
 		slog.ErrorContext(ctx, "Failed to give the guest an SELinux pair", "instanceId", instance.ID, "err", pairErr)
@@ -323,14 +326,34 @@ func (m *Manager) markAttachedVolumesInUse(instance *VM) error {
 	instance.EBSRequests.Mu.Unlock()
 
 	for _, ebsReq := range requests {
+		if ebsReq.Detaching {
+			continue
+		}
 		if m.deps.VolumeStateUpdater == nil {
 			return errors.New("volume state updater not wired")
 		}
-		if err := m.deps.VolumeStateUpdater.UpdateVolumeState(instance.AccountID, ebsReq.Name, "in-use", instance.ID, ebsReq.DeviceName); err != nil {
+		attachment := VolumeAttachment{InstanceID: instance.ID, AttachedAt: time.Now().UTC()}
+		if _, err := m.deps.VolumeStateUpdater.MarkVolumeAttached(instance.AccountID, ebsReq.Name, ebsReq.DeviceName, attachment); err != nil {
 			return fmt.Errorf("persist in-use state for volume %s: %w", ebsReq.Name, err)
 		}
 	}
 	return nil
+}
+
+// dropDetachingVolumes removes each mapping whose detach began, so a launch
+// publishes and plugs none of them.
+func (m *Manager) dropDetachingVolumes(instance *VM) {
+	var detaching []string
+	instance.EBSRequests.Mu.Lock()
+	for _, req := range instance.EBSRequests.Requests {
+		if req.Detaching {
+			detaching = append(detaching, req.Name)
+		}
+	}
+	instance.EBSRequests.Mu.Unlock()
+	for _, volumeID := range detaching {
+		m.dropVolumeMapping(instance, volumeID)
+	}
 }
 
 const (

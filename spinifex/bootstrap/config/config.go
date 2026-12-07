@@ -319,6 +319,20 @@ type ViperblockConfig struct {
 	// else on the node, so giving it its own device keeps neighbouring IO out
 	// of its tail. Empty keeps the WAL under base_dir.
 	WALBaseDir string `json:"WALBaseDir" mapstructure:"wal_base_dir"`
+
+	// ReadCache keeps the chunk data that encrypted volumes read on local disk.
+	// Default false when nil; true turns it on for this node.
+	ReadCache *bool `json:"ReadCache" mapstructure:"read_cache"`
+
+	// ReadCacheDir is where the read cache lives. Empty uses WALBaseDir, or
+	// base_dir when that is empty too.
+	ReadCacheDir string `json:"ReadCacheDir" mapstructure:"read_cache_dir"`
+}
+
+// ReadCacheEnabled reports whether the node turns the read cache on. It is off
+// when unset: a working set larger than the cache refills it all the time.
+func (v ViperblockConfig) ReadCacheEnabled() bool {
+	return v.ReadCache != nil && *v.ReadCache
 }
 
 // EBS provider selectors. Viperblockd routes EBS calls to the viperblockd

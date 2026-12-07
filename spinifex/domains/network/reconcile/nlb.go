@@ -71,6 +71,11 @@ type NLBStage struct {
 	Source   NLBSource
 	Observer NLBObserver
 	Writer   NLBWriter
+	// Withdrawals and Unpublisher are set together or not at all. They close
+	// the VIP of a sealed owner marked for deletion in a pass with no live
+	// candidate.
+	Withdrawals NLBWithdrawalSource
+	Unpublisher NLBUnpublisher
 }
 
 // classNLB names the network load balancer stage in the pass summary.
@@ -144,6 +149,7 @@ func (r *reconciler) applyNLB(ctx context.Context, auth *passAuthority, res *pas
 		return
 	}
 	if first == nil {
+		r.withdrawNLB(ctx, auth, res)
 		return
 	}
 	sampled := first.clone()

@@ -1343,13 +1343,26 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 		return errors.New(awserrors.ErrorIncorrectInstanceState)
 	}
 
+	// A guest a fence could not show stopped still holds its charge, and uses it.
+	needCharge, err := s.vmMgr.StartCharge(instance)
+	if err != nil {
+		slog.WarnContext(ctx, "StartInstance: refused", "instanceId", command.ID, "err", err)
+		return errors.New(awserrors.ErrorIncorrectInstanceState)
+	}
 	instanceType, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]
-	if ok {
+	charged := false
+	if ok && needCharge {
 		if err := s.resourceMgr.Allocate(instanceType); err != nil {
 			slog.ErrorContext(ctx, "StartInstance: failed to allocate resources", "id", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInsufficientInstanceCapacity)
 		}
 		s.resourceMgr.BindExport(instance.ID)
+		if !s.vmMgr.ChargeTaken(instance) {
+			s.resourceMgr.Deallocate(instanceType)
+			slog.WarnContext(ctx, "StartInstance: refused, a terminate took the instance", "instanceId", command.ID)
+			return errors.New(awserrors.ErrorIncorrectInstanceState)
+		}
+		charged = true
 	}
 
 	// Clear the stop intent before launch; a stale DesiredStopped would cause
@@ -1357,8 +1370,8 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 	s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) { v.DesiredState = vm.DesiredRunning })
 
 	if err := s.vmMgr.Start(ctx, instance.ID); err != nil {
-		if ok {
-			s.resourceMgr.Deallocate(instanceType)
+		if charged {
+			s.vmMgr.ReleaseCharge(instance)
 		}
 		switch {
 		case errors.Is(err, vm.ErrInstanceNotFound):
@@ -1881,14 +1894,10 @@ func (s *InstanceServiceImpl) createDataVolume(ctx context.Context, input *ec2.R
 	if !p.deleteOnTermination {
 		return created, nil
 	}
-	meta, err := s.metadata.GetVolume(ctx, accountID, aws.StringValue(created.VolumeId))
-	if err != nil {
-		slog.ErrorContext(ctx, "launch data volume metadata read failed",
-			"volumeId", aws.StringValue(created.VolumeId), "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	meta.DeleteOnTermination = true
-	if err := s.metadata.PutVolume(ctx, meta); err != nil {
+	if _, err := s.metadata.UpdateVolume(ctx, accountID, aws.StringValue(created.VolumeId), func(meta *ebsmetadata.Volume) error {
+		meta.DeleteOnTermination = true
+		return nil
+	}); err != nil {
 		slog.ErrorContext(ctx, "launch data volume metadata write failed",
 			"volumeId", aws.StringValue(created.VolumeId), "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -2004,6 +2013,10 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 		slog.ErrorContext(ctx, "Encode root volume provider parameters failed", "volumeId", spec.volumeID, "err", err)
 		return errors.New(awserrors.ErrorServerInternal)
 	}
+	if err := s.metadata.CheckVolumeCreate(spec.accountID, spec.volumeID); err != nil {
+		slog.ErrorContext(ctx, "The root volume document cannot be written", "volumeId", spec.volumeID, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
+	}
 
 	created, err := s.ebsProvider.CreateVolume(ctx, ebsprovider.CreateVolumeRequest{
 		Versioned:              ebsprovider.NewVersioned(),
@@ -2026,7 +2039,7 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 
 	// DescribeVolumes enumerates ebsmetadata documents only, so a root volume
 	// without one is invisible and its attach-time state write fails.
-	if err := s.metadata.PutVolume(ctx, ebsmetadata.Volume{
+	if err := s.metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: spec.volumeID, TenantID: spec.accountID,
 		CapacityGiB: safecast.IntToUint64(spec.sizeBytes / bytesPerGiB),
 		State:       string(ebsprovider.VolumeStateAvailable),
@@ -2038,11 +2051,8 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 		ProviderHandle: created.Handle,
 	}); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist root volume metadata", "volumeId", spec.volumeID, "err", err)
-		if delErr := s.ebsProvider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{
-			Versioned: ebsprovider.NewVersioned(), VolumeID: spec.volumeID, Handle: created.Handle,
-		}); delErr != nil {
-			slog.ErrorContext(ctx, "Failed to roll back untracked root volume", "volumeId", spec.volumeID, "err", delErr)
-		}
+		// A failed write may still land later, so the provider volume stays; the
+		// orphan listing shows it if no document ever names it.
 		return errors.New(awserrors.ErrorServerInternal)
 	}
 	return nil
@@ -3088,7 +3098,8 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 					"instanceId", instance.ID, "err", relErr)
 			}
 		}
-		s.resourceMgr.Deallocate(instanceType)
+		// Through the one return point, since a fence during the launch may have returned it.
+		s.vmMgr.ReleaseCharge(instance)
 		s.vmMgr.Delete(instance.ID)
 		undo()
 		if refusal := volumeHeldElsewhereError(err); refusal != nil {
@@ -3292,7 +3303,7 @@ func (s *InstanceServiceImpl) deleteInstanceVolumes(ctx context.Context, instanc
 				continue
 			}
 			// A volume already gone is the detach's own goal, not a failure.
-			if err := s.volumeDeleter.DetachVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, owedFor(ebsRequest.Name)); err != nil &&
+			if err := s.volumeDeleter.DetachVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, instance.ID, owedFor(ebsRequest.Name)); err != nil &&
 				!awserrors.IsNotFound(err) && !objectstore.IsNoSuchKeyError(err) {
 				slog.ErrorContext(ctx, "TerminateStoppedInstance: failed to detach volume", "name", ebsRequest.Name, "err", err)
 				lastErr = err
@@ -3311,7 +3322,7 @@ func (s *InstanceServiceImpl) deleteInstanceVolumes(ctx context.Context, instanc
 		// clears a Boot volume, runtime/daemon/vm_adapters.go) before deleting, so
 		// DeleteVolume's in-use guard does not reject an otherwise-legitimate
 		// delete. The resulting error is surfaced into lastErr, not swallowed.
-		if err := s.volumeDeleter.DeleteVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, owedFor(ebsRequest.Name)); err != nil {
+		if err := s.volumeDeleter.DeleteVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, instance.ID, owedFor(ebsRequest.Name)); err != nil {
 			slog.ErrorContext(ctx, "TerminateStoppedInstance: failed to delete volume", "name", ebsRequest.Name, "err", err)
 			lastErr = err
 		}
@@ -4114,10 +4125,10 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 	if meta.TenantID != accountID {
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}
-	if meta.State == "in-use" {
+	if meta.EffectiveState() == ebsmetadata.VolumeStateInUse {
 		return nil, awserrors.Errorf(awserrors.ErrorVolumeInUse, "%s is already attached to an instance", volumeID)
 	}
-	if meta.State != "available" {
+	if meta.EffectiveState() != ebsmetadata.VolumeStateAvailable {
 		return nil, errors.New(awserrors.ErrorVolumeInUse)
 	}
 	if meta.AvailabilityZone != "" && s.config != nil && s.config.AZ != "" && meta.AvailabilityZone != s.config.AZ {
@@ -4129,12 +4140,28 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 		return nil, err
 	}
 
-	meta.State = "in-use"
-	meta.AttachedInstance = instanceID
-	meta.DeviceName = device
-	meta.AttachedAt = time.Now()
-	if err := s.metadata.PutVolume(ctx, meta); err != nil {
+	// The claim repeats the checks above in one compare-and-set, so a delete
+	// or attach that landed since the read refuses it.
+	claimed := ebsmetadata.Attachment{InstanceID: instanceID, AttachedAt: time.Now().UTC()}
+	if _, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(v *ebsmetadata.Volume) error {
+		switch {
+		case v.EffectiveState() == ebsmetadata.VolumeStateInUse:
+			return awserrors.Errorf(awserrors.ErrorVolumeInUse, "%s is already attached to an instance", volumeID)
+		case v.EffectiveState() != ebsmetadata.VolumeStateAvailable || v.AttachedInstance != "":
+			return errors.New(awserrors.ErrorVolumeInUse)
+		}
+		v.State = ebsmetadata.VolumeStateInUse
+		v.AttachedInstance = claimed.InstanceID
+		v.AttachedAt = claimed.AttachedAt
+		v.DeviceName = device
+		return nil
+	}); err != nil {
+		if _, coded := awserrors.ResolveErrorCode(err); coded {
+			return nil, err
+		}
 		slog.ErrorContext(ctx, "AttachVolumeToStopped: failed to claim volume", "volumeId", volumeID, "err", err)
+		// An ambiguous claim may have landed; release exactly it.
+		s.releaseStoppedClaim(ctx, accountID, volumeID, claimed)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
@@ -4152,13 +4179,7 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 		err = conflict
 	}
 	if err != nil {
-		meta.State = "available"
-		meta.AttachedInstance = ""
-		meta.DeviceName = ""
-		meta.AttachedAt = time.Time{}
-		if rerr := s.metadata.PutVolume(ctx, meta); rerr != nil {
-			slog.ErrorContext(ctx, "AttachVolumeToStopped: failed to release volume after a failed record edit", "volumeId", volumeID, "err", rerr)
-		}
+		s.releaseStoppedClaim(ctx, accountID, volumeID, claimed)
 		if conflict != nil {
 			return nil, conflict
 		}
@@ -4177,6 +4198,27 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 		State:      aws.String(ec2.VolumeAttachmentStateAttaching),
 	}, nil
 }
+
+// releaseStoppedClaim clears exactly the attachment a stopped attach made, so
+// a later attachment of the volume is never cleared.
+func (s *InstanceServiceImpl) releaseStoppedClaim(ctx context.Context, accountID, volumeID string, claimed ebsmetadata.Attachment) {
+	_, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(v *ebsmetadata.Volume) error {
+		if !v.Attachment().Same(claimed) {
+			return errClaimGone
+		}
+		v.State = ebsmetadata.VolumeStateAvailable
+		v.AttachedInstance = ""
+		v.DeviceName = ""
+		v.AttachedAt = time.Time{}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errClaimGone) && !objectstore.IsNoSuchKeyError(err) {
+		slog.ErrorContext(ctx, "AttachVolumeToStopped: failed to release the volume claim", "volumeId", volumeID, "err", err)
+	}
+}
+
+// errClaimGone ends a release that finds the claim already gone.
+var errClaimGone = errors.New("volume claim already gone")
 
 // AccountTeardownOutstanding reports instances not terminated with every dependent done.
 // Terminated records expire after 1h, so it is never sole evidence an account is clear.

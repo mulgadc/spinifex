@@ -1037,7 +1037,7 @@ func (s *EKSServiceImpl) launchClusterInfra(ctx context.Context, lc clusterLaunc
 	// scheme (internet-facing external-pool IP vs internal VPC IP); the CP VPC IGW
 	// (attached by EnsureClusterCPVPC) makes an internet-facing front-end IP
 	// answerable on the wire.
-	nlb, err := EnsureClusterNLB(ctx, s.deps.NLB, sysAcct, name, []string{cpRefs.PublicSubnetID}, publicAccess, publicCidrs, crossAccountENIs)
+	nlb, err := EnsureClusterNLB(ctx, s.deps.NLB, sysAcct, accountID, name, []string{cpRefs.PublicSubnetID}, publicAccess, publicCidrs, crossAccountENIs)
 	if err != nil {
 		s.failClusterLaunch(ctx, acctKV, name, accountID, meta, "ensure cluster NLB", err)
 		return
@@ -1507,7 +1507,8 @@ func (s *EKSServiceImpl) teardownClusterInfra(ctx context.Context, accountID, na
 				slog.WarnContext(ctx, "purgeClusterInfra: deregister NLB target failed", "cluster", name, "err", err)
 			}
 		}
-		if err := DeleteClusterNLB(ctx, s.deps.NLB, infraAcct, name); err != nil {
+		recorded := ClusterNLB{LoadBalancerArn: meta.NLBArn, TargetGroupArn: meta.NLBTargetGroupArn, KonnTargetGroupArn: meta.KonnTargetGroupArn}
+		if err := DeleteClusterNLB(ctx, s.deps.NLB, infraAcct, recorded); err != nil {
 			fail(stepEndpointLB, fmt.Errorf("delete NLB: %w", err))
 		}
 	}

@@ -76,7 +76,7 @@ func withEC2Snapshots(t *testing.T, h *lifecycleHarness) *ec2Snapshots {
 	t.Helper()
 	store := objectstore.NewMemoryObjectStore()
 	cfg := &config.Config{Predastore: config.PredastoreConfig{Bucket: "test-bucket"}}
-	require.NoError(t, ebsmetadata.NewStore(store, cfg.Predastore.Bucket).PutVolume(t.Context(), ebsmetadata.Volume{
+	require.NoError(t, ebsmetadata.NewStore(store, cfg.Predastore.Bucket).CreateVolume(t.Context(), ebsmetadata.Volume{
 		VolumeID: "vol-rdsdata01", TenantID: awsidentifiers.GlobalAccountID, CapacityGiB: 20, State: "in-use",
 		AvailabilityZone: "us-east-1a", ProviderHandle: "memory://volume/vol-rdsdata01",
 	}))

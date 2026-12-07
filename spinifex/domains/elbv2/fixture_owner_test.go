@@ -155,10 +155,10 @@ func TestFixtureOwner_PendingRootIsInvisibleUntilSealed(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, sealed)
 
-	got, err := owners.GetSealed(ctx, root.Name, testAccountID)
+	owner, err := owners.GetSealedOwner(ctx, root.Name, testAccountID)
 	require.NoError(t, err)
-	assert.Nil(t, got, "a pending root must not be readable by name")
-	got, err = owners.GetSealedByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
+	assert.Nil(t, owner, "a pending root must not be readable by name")
+	got, err := owners.GetActiveByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	assert.Nil(t, got, "a pending root must not be readable by ARN")
 
@@ -166,7 +166,7 @@ func TestFixtureOwner_PendingRootIsInvisibleUntilSealed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, root.LoadBalancerArn, out.LoadBalancerArn)
 
-	got, err = owners.GetSealedByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
+	got, err = owners.GetActiveByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, root.LoadBalancerID, got.LoadBalancerID)
@@ -183,14 +183,14 @@ func TestFixtureOwner_PendingRootIsInvisibleUntilSealed(t *testing.T) {
 		"application path": appARN,
 		"target group":     resourcearn.FormatELBv2TargetGroup(fixtureRegion, testAccountID, root.Name, root.LoadBalancerID),
 	} {
-		got, err := owners.GetSealedByArn(ctx, arn, fixtureRegion, testAccountID)
+		got, err := owners.GetActiveByArn(ctx, arn, fixtureRegion, testAccountID)
 		require.NoError(t, err, name)
 		assert.Nil(t, got, name)
 	}
-	got, err = owners.GetSealedByArn(ctx, root.LoadBalancerArn, "us-east-1", testAccountID)
+	got, err = owners.GetActiveByArn(ctx, root.LoadBalancerArn, "us-east-1", testAccountID)
 	require.NoError(t, err)
 	assert.Nil(t, got, "another region must not resolve the root")
-	got, err = owners.GetSealedByArn(ctx, root.LoadBalancerArn, fixtureRegion, "210987654321")
+	got, err = owners.GetActiveByArn(ctx, root.LoadBalancerArn, fixtureRegion, "210987654321")
 	require.NoError(t, err)
 	assert.Nil(t, got, "another caller account must not resolve the root")
 
@@ -306,10 +306,10 @@ func TestFixtureOwner_ExpiredOwnerCannotSealOrReleaseReplacement(t *testing.T) {
 	assert.Equal(t, newRoot.LoadBalancerArn, out.LoadBalancerArn)
 	require.ErrorIs(t, first.Invalidate(ctx, oldClaim), errFixtureOwnerLost)
 
-	got, err := first.GetSealedByArn(ctx, oldRoot.LoadBalancerArn, fixtureRegion, testAccountID)
+	got, err := first.GetActiveByArn(ctx, oldRoot.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	assert.Nil(t, got, "the expired owner's ARN never becomes readable")
-	got, err = first.GetSealedByArn(ctx, newRoot.LoadBalancerArn, fixtureRegion, testAccountID)
+	got, err = first.GetActiveByArn(ctx, newRoot.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, newRoot.LoadBalancerID, got.LoadBalancerID)
@@ -405,8 +405,8 @@ func TestFixtureOwner_ApplianceStoreUnchanged(t *testing.T) {
 	require.NotNil(t, byName)
 	assert.Equal(t, lb.LoadBalancerID, byName.LoadBalancerID)
 
-	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID))
-	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID), "release stays idempotent")
+	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID, lb.LoadBalancerID))
+	require.NoError(t, appliance.ReleaseLBName(ctx, lb.Name, testAccountID, lb.LoadBalancerID), "release stays idempotent")
 }
 
 // Invalidation refuses a sealed root even at its current revision, and a seal
@@ -428,7 +428,7 @@ func TestFixtureOwner_InvalidateRefusesSealedRevision(t *testing.T) {
 	current := *claim
 	current.Revision = entry.Revision()
 	require.ErrorIs(t, owners.Invalidate(ctx, &current), errFixtureSealed)
-	got, err := owners.GetSealedByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
+	got, err := owners.GetActiveByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	require.NotNil(t, got, "the sealed root survives an invalidation at its own revision")
 
@@ -441,7 +441,7 @@ func TestFixtureOwner_InvalidateRefusesSealedRevision(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.ErrorIs(t, owners.Invalidate(ctx, racedClaim), errFixtureSealed)
-	got, err = owners.GetSealedByArn(ctx, raced.LoadBalancerArn, fixtureRegion, testAccountID)
+	got, err = owners.GetActiveByArn(ctx, raced.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	require.NotNil(t, got, "a seal that wins the race survives the invalidation")
 }
@@ -504,10 +504,10 @@ func TestFixtureOwner_MalformedClaimSurvives(t *testing.T) {
 
 		_, _, err = owners.Begin(ctx, newFixtureRoot("cccc000000000003", lbName))
 		require.ErrorIs(t, err, errFixtureClaimMalformed, name)
-		_, err = owners.GetSealed(ctx, lbName, testAccountID)
+		_, err = owners.GetSealedOwner(ctx, lbName, testAccountID)
 		require.ErrorIs(t, err, errFixtureClaimMalformed, name)
 		arn := resourcearn.FormatELBv2LoadBalancer(fixtureRegion, testAccountID, lbName, "aaaa000000000001", LoadBalancerTypeNetwork)
-		_, err = owners.GetSealedByArn(ctx, arn, fixtureRegion, testAccountID)
+		_, err = owners.GetActiveByArn(ctx, arn, fixtureRegion, testAccountID)
 		require.ErrorIs(t, err, errFixtureClaimMalformed, name)
 
 		entry, err := h.appliance.kv.Get(ctx, key)
@@ -599,7 +599,7 @@ func TestFixtureOwner_RevisionOneOwnerStaysReadable(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, uint64(fixtureOwnerRevision), got.OwnerRevision)
 	assert.Nil(t, got.Listener)
-	byArn, err := owners.GetSealedByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
+	byArn, err := owners.GetActiveByArn(ctx, root.LoadBalancerArn, fixtureRegion, testAccountID)
 	require.NoError(t, err)
 	require.NotNil(t, byArn)
 	assert.Equal(t, root.LoadBalancerArn, byArn.LoadBalancerArn)

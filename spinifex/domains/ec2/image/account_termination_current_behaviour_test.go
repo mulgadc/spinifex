@@ -79,7 +79,7 @@ func (s storageServices) seedVolume(t *testing.T, volumeID string) {
 		CapacityRange: ebsprovider.CapacityRange{RequiredBytes: 1 << 30},
 	})
 	require.NoError(t, err)
-	require.NoError(t, s.metadata.PutVolume(ctx, ebsmetadata.Volume{
+	require.NoError(t, s.metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: ctAccountID, CapacityGiB: 1,
 		State: "available", ProviderHandle: created.Handle,
 	}))

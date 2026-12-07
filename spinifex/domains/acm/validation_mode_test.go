@@ -1,6 +1,7 @@
 package acm
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,12 +10,12 @@ import (
 // hostsZoneFake returns a NorthstarHostsZone func that reports true only for
 // the exact domains listed — no suffix matching, so a test that never lists a
 // parent zone can never accidentally pass through it.
-func hostsZoneFake(hosted ...string) func(string) bool {
+func hostsZoneFake(hosted ...string) func(context.Context, string, string) bool {
 	set := make(map[string]bool, len(hosted))
 	for _, h := range hosted {
 		set[h] = true
 	}
-	return func(domain string) bool { return set[domain] }
+	return func(_ context.Context, _, domain string) bool { return set[domain] }
 }
 
 // TestDeriveValidationMode exercises the precedence directly against
@@ -30,7 +31,7 @@ func TestDeriveValidationMode(t *testing.T) {
 		name                  string
 		tenantCA              CertAuthority
 		dnsProviderConfigured bool
-		northstarHostsZone    func(string) bool
+		northstarHostsZone    func(context.Context, string, string) bool
 		domains               []string
 		want                  string
 	}{
@@ -100,7 +101,7 @@ func TestDeriveValidationMode(t *testing.T) {
 				dnsProviderConfigured: tc.dnsProviderConfigured,
 				NorthstarHostsZone:    tc.northstarHostsZone,
 			}
-			assert.Equal(t, tc.want, svc.deriveValidationMode(tc.domains))
+			assert.Equal(t, tc.want, svc.deriveValidationMode(context.Background(), testAccountID, tc.domains))
 		})
 	}
 }

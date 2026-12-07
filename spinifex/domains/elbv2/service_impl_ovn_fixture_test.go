@@ -47,7 +47,23 @@ type opKV struct {
 	failGet    error
 	failPrefix string
 	onUpdate   func(key string, value []byte, update func() (uint64, error)) (uint64, error)
+	onDelete   func(key string)
 	lagging    map[string]jetstream.KeyValueEntry
+}
+
+// beforeDelete runs hook once before the next Delete of key is sent.
+func (kv *opKV) beforeDelete(key string, hook func()) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	kv.onDelete = func(k string) {
+		if k != key {
+			return
+		}
+		kv.mu.Lock()
+		kv.onDelete = nil
+		kv.mu.Unlock()
+		hook()
+	}
 }
 
 // lag makes ordinary Gets of key answer as a lagging replica would: with
@@ -180,6 +196,12 @@ func (kv *opKV) Update(ctx context.Context, key string, value []byte, last uint6
 
 func (kv *opKV) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
 	_ = kv.record("Delete", key)
+	kv.mu.Lock()
+	hook := kv.onDelete
+	kv.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
 	return kv.KeyValue.Delete(ctx, key, opts...)
 }
 
@@ -246,6 +268,9 @@ type ovnCreateHarness struct {
 	// eniRun makes the primary ENI IDs that running records unique to this
 	// harness, so overlapping fixture VPCs on one server share no port name.
 	eniRun string
+	// targetGroup is the fixed target security group a retirement names when
+	// the target ACL is gone; empty leaves the identity unavailable.
+	targetGroup string
 }
 
 func newOVNCreateHarness(t *testing.T) *ovnCreateHarness {

@@ -66,3 +66,7 @@ func TestCurrentBehaviour_Tagging_ImageMirrorRevertsInterleavedWrites(t *testing
 	assert.Equal(t, map[string]string{"a": "1"}, final.Tags, "the interleaved tag b is lost")
 	assert.Empty(t, final.Description, "the interleaved description change is reverted")
 }
+
+func (s *interleavingStore) PutObjectIf(ctx context.Context, input *awss3.PutObjectInput, cond objectstore.WriteCondition) (*awss3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
+}

@@ -26,11 +26,11 @@ func newForceDetachService(t *testing.T) *VolumeServiceImpl {
 
 func seedAttachedVolume(t *testing.T, svc *VolumeServiceImpl, volumeID, accountID, instanceID string) {
 	t.Helper()
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: accountID, CapacityGiB: 1,
 		State: "available", AvailabilityZone: "ap-southeast-2a", VolumeType: "gp3",
 	}))
-	require.NoError(t, svc.UpdateVolumeState(accountID, volumeID, "in-use", instanceID, "/dev/sdf"))
+	require.NoError(t, attachForTest(svc, accountID, volumeID, instanceID, "/dev/sdf"))
 }
 
 // This is the escape from the deadlock teardown exists to break: a volume
@@ -102,22 +102,20 @@ func TestForceDetachVolumeReportsAMissingVolume(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorInvalidVolumeNotFound, err.Error())
 }
 
-// An unattached volume is already in the state the caller wants, so force
-// detach is a no-op rather than an error — teardown re-runs after a crash.
+// AWS refuses a detach of an unattached volume with IncorrectState, and a
+// refused detach records no obligation.
 func TestForceDetachVolumeOnAnUnattachedVolume(t *testing.T) {
 	svc := newForceDetachService(t)
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: "vol-forcedetach3", TenantID: "000000000011", CapacityGiB: 1,
 		State: "available", AvailabilityZone: "ap-southeast-2a", VolumeType: "gp3",
 	}))
 
-	attachment, err := svc.ForceDetachVolume(context.Background(), &ec2.DetachVolumeInput{
+	_, err := svc.ForceDetachVolume(context.Background(), &ec2.DetachVolumeInput{
 		VolumeId: aws.String("vol-forcedetach3"),
 	}, "000000000011")
-	require.NoError(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIncorrectState), "got %v", err)
 
-	assert.Empty(t, aws.StringValue(attachment.InstanceId))
-	assert.Equal(t, "detached", aws.StringValue(attachment.State))
 	open, err := svc.obligations.List(context.Background())
 	require.NoError(t, err)
 	assert.Empty(t, open, "an unattached volume has no publish to undo")

@@ -109,7 +109,7 @@ func TestS7_EKSBillableReaperNeverTerminatesAControlPlane(t *testing.T) {
 			f.vpc.describeByENI = map[string]*ec2.NetworkInterface{
 				"eni-cp": cpENI("eni-cp", "orphan", tc.account),
 			}
-			nlbName := ClusterNLBName("orphan")
+			nlbName := ClusterNLBName(testAccountID, "orphan")
 			f.nlb.lbByName[nlbName] = &elbv2.LoadBalancer{
 				LoadBalancerArn:  aws.String("arn:lb-orphan"),
 				LoadBalancerName: aws.String(nlbName),

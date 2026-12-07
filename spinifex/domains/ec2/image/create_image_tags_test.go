@@ -24,7 +24,7 @@ func TestCreateImageFromInstance_TagsDescriptionAndEncryption(t *testing.T) {
 
 			vol := seedProviderVolume(t, svc, provider, "vol-0562773480b5aa876", 8)
 			vol.Encrypted = encrypted
-			require.NoError(t, svc.MetadataStore().PutVolume(ctx, vol))
+			rewriteVolume(t, svc, vol)
 
 			tags := []*ec2.Tag{
 				{Key: aws.String("Name"), Value: aws.String("awsdiff-ami")},

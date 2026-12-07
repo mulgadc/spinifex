@@ -46,7 +46,7 @@ const volumeStateDeleting = string(ebsprovider.VolumeStateDeleting)
 var _ VolumeService = (*VolumeServiceImpl)(nil)
 
 // Ensure VolumeServiceImpl satisfies vm.VolumeStateUpdater so the manager
-// can call UpdateVolumeState directly without a daemon-side adapter.
+// records attachments directly without a daemon-side adapter.
 var _ vm.VolumeStateUpdater = (*VolumeServiceImpl)(nil)
 
 // Ensure VolumeServiceImpl satisfies domains/ec2/instance's VolumeDeleter so
@@ -151,19 +151,18 @@ func (s *VolumeServiceImpl) CreateVolumeForPreparation(ctx context.Context, inpu
 // to available. Anything other than an unattached "creating" volume is
 // refused, so it cannot release a volume some other path is using.
 func (s *VolumeServiceImpl) CompleteVolumePreparation(ctx context.Context, accountID, volumeID string) error {
-	meta, err := s.getVolumeMetadata(ctx, accountID, volumeID)
+	_, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(meta *ebsmetadata.Volume) error {
+		if meta.TenantID != accountID {
+			return errors.New(awserrors.ErrorInvalidVolumeNotFound)
+		}
+		if meta.State != string(ebsprovider.VolumeStateCreating) || meta.AttachedInstance != "" {
+			return awserrors.Errorf(awserrors.ErrorIncorrectState, "volume %s is %q, not an unattached creating volume", volumeID, meta.State)
+		}
+		meta.State = string(ebsprovider.VolumeStateAvailable)
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	if meta.TenantID != accountID {
-		return errors.New(awserrors.ErrorInvalidVolumeNotFound)
-	}
-	if meta.State != string(ebsprovider.VolumeStateCreating) || meta.AttachedInstance != "" {
-		return awserrors.Errorf(awserrors.ErrorIncorrectState, "volume %s is %q, not an unattached creating volume", volumeID, meta.State)
-	}
-	meta.State = string(ebsprovider.VolumeStateAvailable)
-	if err := s.metadata.PutVolume(ctx, meta); err != nil {
-		return awserrors.Errorf(awserrors.ErrorServerInternal, "write volume metadata %s: %v", volumeID, err)
+		return volumeWriteError(ctx, "CompleteVolumePreparation", volumeID, err)
 	}
 	slog.InfoContext(ctx, "Volume preparation completed", "volumeId", volumeID)
 	return nil
@@ -305,6 +304,10 @@ func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateV
 		slog.ErrorContext(ctx, "CreateVolume: encode provider parameters failed", "volumeId", volumeID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	if err := s.metadata.CheckVolumeCreate(accountID, volumeID); err != nil {
+		slog.ErrorContext(ctx, "CreateVolume: the volume document cannot be written", "volumeId", volumeID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 
 	// SourceVolumeName must travel with the snapshot ID: a clone resolves its
 	// base blocks against the source volume's prefix, and the provider rejects
@@ -334,14 +337,15 @@ func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateV
 		_ = s.provider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, Handle: created.Handle})
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if err := s.metadata.PutVolume(ctx, ebsmetadata.Volume{
+	if err := s.metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: accountID, CapacityGiB: uint64(size), State: string(initialState),
 		CreatedAt: now, AvailabilityZone: *input.AvailabilityZone, VolumeType: volumeType,
 		IOPS: iops, Throughput: throughput, SnapshotID: snapshotID, Tags: tags, ProviderHandle: created.Handle,
 		Encrypted: encrypted,
 	}); err != nil {
 		slog.ErrorContext(ctx, "CreateVolume: failed to persist provider metadata", "volumeId", volumeID, "err", err)
-		_ = s.provider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, Handle: created.Handle})
+		// A failed write may still land later, so the provider volume stays; the
+		// orphan listing shows it if no document ever names it.
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
@@ -1099,37 +1103,6 @@ func (s *VolumeServiceImpl) getVolumeMetadata(ctx context.Context, accountID, vo
 	return meta, nil
 }
 
-// UpdateVolumeState updates the control-plane-owned attachment state (state,
-// attachment, device) on the volume's ebsmetadata document.
-func (s *VolumeServiceImpl) UpdateVolumeState(accountID, volumeID, state, attachedInstance, deviceName string) error {
-	ctx := context.Background()
-	meta, err := s.metadata.GetVolume(ctx, accountID, volumeID)
-	if err != nil {
-		return fmt.Errorf("failed to get volume metadata: %w", err)
-	}
-
-	// A detached volume is "available": never persist an empty State for an
-	// unattached volume, so a detach/terminate writeback that omits the state
-	// cannot strand the volume in drift that later reads as undeletable.
-	if state == "" && attachedInstance == "" {
-		state = "available"
-	}
-	meta.State = state
-	meta.AttachedInstance = attachedInstance
-	meta.DeviceName = deviceName
-	if attachedInstance != "" {
-		meta.AttachedAt = time.Now()
-	} else {
-		meta.AttachedAt = time.Time{}
-	}
-	if err := s.metadata.PutVolume(ctx, meta); err != nil {
-		return fmt.Errorf("failed to write volume metadata: %w", err)
-	}
-
-	slog.Info("Updated volume state", "volumeId", volumeID, "state", state, "attachedInstance", attachedInstance, "deviceName", deviceName)
-	return nil
-}
-
 // ModifyVolume modifies an EBS volume (grow-only, refused while attached).
 func (s *VolumeServiceImpl) ModifyVolume(ctx context.Context, input *ec2.ModifyVolumeInput, accountID string) (*ec2.ModifyVolumeOutput, error) {
 	return s.modifyVolume(ctx, input, accountID, "")
@@ -1167,7 +1140,7 @@ func (s *VolumeServiceImpl) modifyVolume(ctx context.Context, input *ec2.ModifyV
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 	attached := meta.AttachedInstance != "" && meta.State == "in-use"
-	if meta.State == string(ebsprovider.VolumeStateCreating) || attached != (stoppedOwner != "") ||
+	if meta.State == string(ebsprovider.VolumeStateCreating) || meta.State == volumeStateDeleting || attached != (stoppedOwner != "") ||
 		(attached && meta.AttachedInstance != stoppedOwner) {
 		return nil, errors.New(awserrors.ErrorIncorrectState)
 	}
@@ -1184,35 +1157,49 @@ func (s *VolumeServiceImpl) modifyVolume(ctx context.Context, input *ec2.ModifyV
 	if err != nil || expanded == nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	meta.CapacityGiB = safecast.Int64ToUint64(*input.Size)
-	if input.VolumeType != nil {
-		meta.VolumeType = *input.VolumeType
-	}
-	if input.Iops != nil {
-		meta.IOPS = int(*input.Iops)
-	}
-	targetType := meta.VolumeType
-	if targetType == "" {
-		targetType = "gp3"
-	}
 
 	// Persist the modification record on the volume document so a subsequent
 	// DescribeVolumesModifications can read it back. Modifications are
 	// synchronous, so state is always completed/100.
 	now := time.Now()
-	meta.Modification = &ebsmetadata.VolumeModification{
-		ModificationState:  "completed",
-		Progress:           100,
-		OriginalSize:       originalSize,
-		OriginalIOPS:       originalIOPS,
-		OriginalVolumeType: originalType,
-		TargetSize:         safecast.Uint64ToInt64(meta.CapacityGiB),
-		TargetIOPS:         int64(meta.IOPS),
-		TargetVolumeType:   targetType,
-		StartTime:          now,
-		EndTime:            now,
+	meta, err = s.metadata.UpdateVolume(ctx, accountID, volumeID, func(meta *ebsmetadata.Volume) error {
+		// The checks above may be stale. A larger expansion that finished first
+		// is kept, as the provider only grows.
+		nowAttached := meta.AttachedInstance != "" && meta.State == "in-use"
+		if meta.State == string(ebsprovider.VolumeStateCreating) || meta.State == volumeStateDeleting ||
+			nowAttached != attached || (nowAttached && meta.AttachedInstance != stoppedOwner) {
+			return errors.New(awserrors.ErrorIncorrectState)
+		}
+		meta.CapacityGiB = max(meta.CapacityGiB, safecast.Int64ToUint64(*input.Size))
+		if input.VolumeType != nil {
+			meta.VolumeType = *input.VolumeType
+		}
+		if input.Iops != nil {
+			meta.IOPS = int(*input.Iops)
+		}
+		targetType := meta.VolumeType
+		if targetType == "" {
+			targetType = "gp3"
+		}
+		meta.Modification = &ebsmetadata.VolumeModification{
+			ModificationState:  "completed",
+			Progress:           100,
+			OriginalSize:       originalSize,
+			OriginalIOPS:       originalIOPS,
+			OriginalVolumeType: originalType,
+			TargetSize:         safecast.Uint64ToInt64(meta.CapacityGiB),
+			TargetIOPS:         int64(meta.IOPS),
+			TargetVolumeType:   targetType,
+			StartTime:          now,
+			EndTime:            now,
+		}
+		return nil
+	})
+	if awserrors.IsErrorCode(err, awserrors.ErrorIncorrectState) {
+		return nil, err
 	}
-	if err := s.metadata.PutVolume(ctx, meta); err != nil {
+	if err != nil {
+		slog.ErrorContext(ctx, "ModifyVolume: failed to record the modification", "volumeId", volumeID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
@@ -1222,58 +1209,39 @@ func (s *VolumeServiceImpl) modifyVolume(ctx context.Context, input *ec2.ModifyV
 	return &ec2.ModifyVolumeOutput{VolumeModification: ebsModificationToEC2(volumeID, meta.Modification)}, nil
 }
 
-// DeleteVolumeOnTerminate deletes a DeleteOnTermination volume as part of an
-// instance terminate: terminate implies detach, so this clears any stale
-// attachment via UpdateVolumeState before calling DeleteVolume. Both the
-// stopped-instance path (Stop's Unmount deliberately never clears a Boot
-// volume, vm_adapters.go's volumeMounterAdapter.Unmount) and the
-// running-instance path (terminateCleanup runs after shutdownAndUnmount,
-// which has the same Boot-volume carve-out) would otherwise still have
-// AttachedInstance set and hit DeleteVolume's in-use guard. There is no live
-// QEMU to hot-unplug on either path — a stopped instance has none, and a
-// terminating instance's QEMU has already been asked to shut down — so this
-// is always a metadata-only clear, never a QMP call. Errors from either step
-// are returned, not swallowed.
-func (s *VolumeServiceImpl) DeleteVolumeOnTerminate(ctx context.Context, volumeID, accountID string, owed ec2instance.OwedUnpublish) error {
-	// Clearing the attachment would overwrite a recorded deletion, so a volume
-	// already owed is left alone: the reclaimer owns it from here, and resetting
-	// it to available would let a second teardown run against the same data.
-	meta, err := s.metadata.GetVolume(ctx, accountID, volumeID)
-	if err == nil && meta.State == volumeStateDeleting {
-		return nil
-	}
+// DeleteVolumeOnTerminate deletes a DeleteOnTermination volume as part of
+// instanceID's terminate. Terminate implies detach, so it first clears that
+// instance's attachment, which Stop leaves on a Boot volume, then deletes. It
+// is metadata-only: there is no live QEMU to hot-unplug on either terminate
+// path. A volume already deleting, or attached to another instance, is left
+// alone: the reclaimer or the other instance owns it.
+func (s *VolumeServiceImpl) DeleteVolumeOnTerminate(ctx context.Context, volumeID, accountID, instanceID string, owed ec2instance.OwedUnpublish) error {
 	if err := s.recordTerminateObligation(ctx, accountID, volumeID, owed); err != nil {
 		return err
 	}
-
-	if err := s.UpdateVolumeState(accountID, volumeID, "available", "", ""); err != nil {
-		// No metadata doc means the volume is already gone, per GetVolume's own
-		// contract, so absence here is success, not a teardown failure.
-		if objectstore.IsNoSuchKeyError(err) {
-			return nil
-		}
+	free, err := s.detachForTerminate(ctx, accountID, volumeID, instanceID)
+	if objectstore.IsNoSuchKeyError(err) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("clear attachment before terminate delete: %w", err)
+	}
+	if !free {
+		return nil
 	}
 	_, err = s.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: &volumeID}, accountID)
 	return err
 }
 
-// DetachVolumeOnTerminate clears a volume's attachment on instance terminate
-// without deleting it, matching AWS semantics for a DeleteOnTermination=false
-// volume: terminate still implies detach, it just leaves the volume behind as
-// available rather than deleting it. Metadata-only, no QMP — same rationale
-// as DeleteVolumeOnTerminate: there is no live QEMU to hot-unplug on either
-// terminate path.
-func (s *VolumeServiceImpl) DetachVolumeOnTerminate(ctx context.Context, volumeID, accountID string, owed ec2instance.OwedUnpublish) error {
+// DetachVolumeOnTerminate clears instanceID's attachment on terminate without
+// deleting the volume, matching AWS for a DeleteOnTermination=false volume.
+// Metadata-only, as DeleteVolumeOnTerminate. A volume deleting, or attached
+// to another instance, is not changed.
+func (s *VolumeServiceImpl) DetachVolumeOnTerminate(ctx context.Context, volumeID, accountID, instanceID string, owed ec2instance.OwedUnpublish) error {
 	if err := s.recordTerminateObligation(ctx, accountID, volumeID, owed); err != nil {
 		return err
 	}
-	if err := s.UpdateVolumeState(accountID, volumeID, "available", "", ""); err != nil {
-		// No metadata doc means the volume is already gone, per GetVolume's own
-		// contract, so absence here is success, not a teardown failure.
-		if objectstore.IsNoSuchKeyError(err) {
-			return nil
-		}
+	if _, err := s.detachForTerminate(ctx, accountID, volumeID, instanceID); err != nil && !objectstore.IsNoSuchKeyError(err) {
 		return err
 	}
 	return nil
@@ -1309,36 +1277,40 @@ func (s *VolumeServiceImpl) ForceDetachVolume(ctx context.Context, input *ec2.De
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}
 
-	// Clearing would also make a volume still being prepared available.
-	if meta.State == string(ebsprovider.VolumeStateCreating) {
-		return nil, errors.New(awserrors.ErrorIncorrectState)
+	// AWS refuses a detach of a volume that is not attached. Clearing would
+	// also make a creating volume available, or cancel a recorded delete.
+	switch {
+	case meta.State == string(ebsprovider.VolumeStateCreating), meta.State == volumeStateDeleting, meta.AttachedInstance == "":
+		return nil, awserrors.Errorf(awserrors.ErrorIncorrectState, "Volume '%s' is in the '%s' state.", volumeID, meta.EffectiveState())
+	case aws.StringValue(input.InstanceId) != "" && aws.StringValue(input.InstanceId) != meta.AttachedInstance:
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidAttachmentNotFound,
+			"Volume '%s' is not attached to instance '%s'.", volumeID, aws.StringValue(input.InstanceId))
 	}
 
 	previous := meta.AttachedInstance
-	if previous != "" {
-		nodes, err := s.publishingNodes(previous)
-		if err != nil {
-			slog.ErrorContext(ctx, "ForceDetachVolume: cannot name the node holding the publish, clearing nothing",
-				"volumeId", volumeID, "instanceId", previous, "err", err)
-			return nil, errors.New(awserrors.ErrorInternalError)
-		}
-		if err := s.recordObligations(ctx, meta, nodes); err != nil {
-			slog.ErrorContext(ctx, "ForceDetachVolume: failed to record the unpublish obligation, clearing nothing",
-				"volumeId", volumeID, "instanceId", previous, "err", err)
-			return nil, errors.New(awserrors.ErrorInternalError)
-		}
+	nodes, err := s.publishingNodes(previous)
+	if err != nil {
+		slog.ErrorContext(ctx, "ForceDetachVolume: cannot name the node holding the publish, clearing nothing",
+			"volumeId", volumeID, "instanceId", previous, "err", err)
+		return nil, errors.New(awserrors.ErrorInternalError)
+	}
+	if err := s.recordObligations(ctx, meta, nodes); err != nil {
+		slog.ErrorContext(ctx, "ForceDetachVolume: failed to record the unpublish obligation, clearing nothing",
+			"volumeId", volumeID, "instanceId", previous, "err", err)
+		return nil, errors.New(awserrors.ErrorInternalError)
 	}
 
-	if err := s.UpdateVolumeState(accountID, volumeID, "available", "", ""); err != nil {
-		slog.ErrorContext(ctx, "ForceDetachVolume: failed to clear attachment", "volumeId", volumeID, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	if previous == "" {
-		return &ec2.VolumeAttachment{
-			VolumeId: aws.String(volumeID),
-			State:    aws.String("detached"),
-		}, nil
+	// The clear names the attachment the obligation was recorded for, so an
+	// attachment made since is never cleared.
+	observed := meta.Attachment()
+	if _, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(v *ebsmetadata.Volume) error {
+		if !v.Attachment().Same(observed) {
+			return awserrors.Errorf(awserrors.ErrorIncorrectState, "Volume '%s' changed attachment during the detach.", volumeID)
+		}
+		clearAttachment(v)
+		return nil
+	}); err != nil {
+		return nil, volumeWriteError(ctx, "ForceDetachVolume", volumeID, err)
 	}
 	slog.WarnContext(ctx, "ForceDetachVolume: attachment cleared, unpublish left to the node holding it",
 		"volumeId", volumeID, "previousInstance", previous, "accountId", accountID)
@@ -1396,44 +1368,95 @@ func (s *VolumeServiceImpl) DeleteVolume(ctx context.Context, input *ec2.DeleteV
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}
 
-	// The obligation is already recorded, so this request has nothing to add.
-	// That makes a tenant's retry and DeleteOnTermination's own delete for the
-	// same volume collapse into one, rather than racing each other's teardown.
-	if meta.State == volumeStateDeleting {
-		slog.InfoContext(ctx, "DeleteVolume: already deleting", "volumeId", volumeID)
-		return &ec2.DeleteVolumeOutput{}, nil
-	}
-
-	// An unattached volume is deletable. State must be "available" OR empty: a
-	// detach/terminate that failed to write back "available" leaves the State
-	// drifted to empty with no attachment, and gating on State=="available"
-	// exactly would strand it undeletable and block stack teardown.
-	if meta.AttachedInstance != "" || (meta.State != "available" && meta.State != "") {
-		slog.ErrorContext(ctx, "DeleteVolume: volume is in use", "volumeId", volumeID, "state", meta.State, "attachedInstance", meta.AttachedInstance)
-		if meta.AttachedInstance != "" {
-			return nil, awserrors.Errorf(awserrors.ErrorVolumeInUse, "Volume %s is currently attached to {%s}", volumeID, meta.AttachedInstance)
-		}
-		return nil, errors.New(awserrors.ErrorVolumeInUse)
-	}
-
 	// Snapshot-backed clones read chunk files from the source volume's S3
-	// prefix, so deleting a volume that still has snapshots would break them.
-	// The fence also stops any snapshot recorded after this point.
-	if err := s.fenceVolumeForDelete(ctx, accountID, volumeID); err != nil {
-		return nil, err
+	// prefix, so a volume a snapshot names is refused before anything is written.
+	if meta.State != volumeStateDeleting {
+		if err := deleteRefusal(meta); err != nil {
+			slog.ErrorContext(ctx, "DeleteVolume: volume is in use", "volumeId", volumeID, "state", meta.State, "attachedInstance", meta.AttachedInstance)
+			return nil, err
+		}
+		if err := s.refuseIfSnapshotted(ctx, accountID, volumeID); err != nil {
+			return nil, err
+		}
 	}
 
-	// Last write of the request, and the only one that can fail from here: the
-	// record is the obligation, so until this lands nothing is owed and the
-	// caller must not be told otherwise.
-	if err := s.UpdateVolumeState(accountID, volumeID, volumeStateDeleting, "", ""); err != nil {
+	// The record is the obligation, and the check and the write are one
+	// compare-and-set. A volume already deleting is rewritten unchanged, which
+	// makes an earlier write whose outcome was unknown durable before success.
+	if _, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(v *ebsmetadata.Volume) error {
+		if v.State == volumeStateDeleting {
+			return nil
+		}
+		if err := deleteRefusal(*v); err != nil {
+			return err
+		}
+		v.State = volumeStateDeleting
+		return nil
+	}); err != nil {
 		slog.ErrorContext(ctx, "DeleteVolume: failed to record the deletion", "volumeId", volumeID, "err", err)
-		return nil, awserrors.Errorf(awserrors.ErrorServerInternal, "mark volume %s deleting: %v", volumeID, err)
+		return nil, volumeWriteError(ctx, "DeleteVolume", volumeID, err)
+	}
+
+	// The fence stops any snapshot recorded after this point. Deleting is
+	// final, so a snapshot recorded since the check only makes the reclaim
+	// reaper wait until it is deleted.
+	if err := s.fenceVolumeForDelete(ctx, accountID, volumeID); err != nil {
+		if code, _ := awserrors.ResolveErrorCode(err); code != awserrors.ErrorVolumeInUse {
+			return nil, err
+		}
+		slog.WarnContext(ctx, "DeleteVolume: a snapshot was recorded after the check, reclaim waits for it", "volumeId", volumeID)
 	}
 
 	slog.InfoContext(ctx, "DeleteVolume accepted", "volumeId", volumeID)
 
 	return &ec2.DeleteVolumeOutput{}, nil
+}
+
+// deleteRefusal is VolumeInUse for a volume that is not unattached and
+// available. An empty State with no attachment reads as available.
+func deleteRefusal(v ebsmetadata.Volume) error {
+	if v.AttachedInstance != "" {
+		return awserrors.Errorf(awserrors.ErrorVolumeInUse, "Volume %s is currently attached to {%s}", v.VolumeID, v.AttachedInstance)
+	}
+	if v.EffectiveState() != ebsmetadata.VolumeStateAvailable {
+		return awserrors.Errorf(awserrors.ErrorVolumeInUse, "Volume %s is %s", v.VolumeID, v.EffectiveState())
+	}
+	return nil
+}
+
+// refuseIfSnapshotted answers VolumeInUse when volumeID's index names a snapshot.
+func (s *VolumeServiceImpl) refuseIfSnapshotted(ctx context.Context, accountID, volumeID string) error {
+	_, list, err := s.readSnapshotIndex(ctx, volumeID)
+	if err != nil {
+		return err
+	}
+	if first, ok := firstSnapshotID(list); ok {
+		return s.snapshotInUseError(ctx, accountID, volumeID, first)
+	}
+	return nil
+}
+
+// readSnapshotIndex reads volumeID's snapshot-index entry. A missing key is a
+// nil entry and an empty list.
+func (s *VolumeServiceImpl) readSnapshotIndex(ctx context.Context, volumeID string) (jetstream.KeyValueEntry, []string, error) {
+	if s.snapshotKV == nil {
+		slog.ErrorContext(ctx, "snapshot index: snapshotKV is nil", "volumeId", volumeID)
+		return nil, nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	entry, err := s.snapshotKV.Get(ctx, volumeID)
+	switch {
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+		return nil, nil, nil
+	case err != nil:
+		slog.ErrorContext(ctx, "snapshot index: KV lookup failed", "volumeId", volumeID, "err", err)
+		return nil, nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	var list []string
+	if err := json.Unmarshal(entry.Value(), &list); err != nil {
+		slog.ErrorContext(ctx, "snapshot index: KV value unreadable", "volumeId", volumeID, "err", err)
+		return nil, nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	return entry, list, nil
 }
 
 // firstSnapshotID returns the first snapshot ID in a volume's index list,
@@ -1454,24 +1477,10 @@ const fenceAttempts = 8
 // key by compare-and-set, refusing with VolumeInUse if the key names a
 // snapshot. A stale read fails the compare and is read again.
 func (s *VolumeServiceImpl) fenceVolumeForDelete(ctx context.Context, accountID, volumeID string) error {
-	if s.snapshotKV == nil {
-		slog.ErrorContext(ctx, "fenceVolumeForDelete: snapshotKV is nil", "volumeId", volumeID)
-		return errors.New(awserrors.ErrorServerInternal)
-	}
 	for range fenceAttempts {
-		entry, err := s.snapshotKV.Get(ctx, volumeID)
-		var list []string
-		switch {
-		case errors.Is(err, jetstream.ErrKeyNotFound):
-			entry = nil
-		case err != nil:
-			slog.ErrorContext(ctx, "fenceVolumeForDelete: KV lookup failed", "volumeId", volumeID, "err", err)
-			return errors.New(awserrors.ErrorServerInternal)
-		default:
-			if err := json.Unmarshal(entry.Value(), &list); err != nil {
-				slog.ErrorContext(ctx, "fenceVolumeForDelete: KV value unreadable", "volumeId", volumeID, "err", err)
-				return errors.New(awserrors.ErrorServerInternal)
-			}
+		entry, list, err := s.readSnapshotIndex(ctx, volumeID)
+		if err != nil {
+			return err
 		}
 		if first, ok := firstSnapshotID(list); ok {
 			return s.snapshotInUseError(ctx, accountID, volumeID, first)
@@ -1568,23 +1577,19 @@ func (s *VolumeServiceImpl) mirrorVolumeTags(ctx context.Context, resources []*s
 
 // mirrorVolumeTagsOne read-modify-writes one ebsmetadata.Volume's Tags field.
 func (s *VolumeServiceImpl) mirrorVolumeTagsOne(ctx context.Context, volumeID, accountID string, mut func(map[string]string)) error {
-	meta, err := s.metadata.GetVolume(ctx, accountID, volumeID)
-	if err != nil {
-		if objectstore.IsNoSuchKeyError(err) {
-			return nil
+	_, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(meta *ebsmetadata.Volume) error {
+		if meta.TenantID != accountID {
+			slog.Debug("mirrorVolumeTags: skipping volume not owned by caller", "volumeId", volumeID)
+			return errNoChange
 		}
-		return err
-	}
-	if meta.TenantID != accountID {
-		slog.Debug("mirrorVolumeTags: skipping volume not owned by caller", "volumeId", volumeID)
+		if meta.Tags == nil {
+			meta.Tags = map[string]string{}
+		}
+		mut(meta.Tags)
+		return nil
+	})
+	if errors.Is(err, errNoChange) || objectstore.IsNoSuchKeyError(err) {
 		return nil
 	}
-
-	tags := meta.Tags
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	mut(tags)
-	meta.Tags = tags
-	return s.metadata.PutVolume(ctx, meta)
+	return err
 }

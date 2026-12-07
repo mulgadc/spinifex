@@ -551,6 +551,8 @@ var postgresAgentContract = map[string]catalogAgentContract{
 	"statement_timeout":                   {"statement_timeout", ParamTypeInteger, ApplyTypeDynamic},
 	"lock_timeout":                        {"lock_timeout", ParamTypeInteger, ApplyTypeDynamic},
 	"tcp_keepalives_idle":                 {"tcp_keepalives_idle", ParamTypeInteger, ApplyTypeDynamic},
+	"tcp_keepalives_interval":             {"tcp_keepalives_interval", ParamTypeInteger, ApplyTypeDynamic},
+	"tcp_keepalives_count":                {"tcp_keepalives_count", ParamTypeInteger, ApplyTypeDynamic},
 	"shared_buffers":                      {"shared_buffers", ParamTypeInteger, ApplyTypeStatic},
 	"effective_cache_size":                {"effective_cache_size", ParamTypeInteger, ApplyTypeDynamic},
 	"work_mem":                            {"work_mem", ParamTypeInteger, ApplyTypeDynamic},

@@ -89,6 +89,8 @@ secret_key = "READONLY"
 	return cfg, requested
 }
 
+func anyZone(string) bool { return true }
+
 func TestHostsZone(t *testing.T) {
 	t.Parallel()
 	objects := map[string]string{
@@ -112,7 +114,7 @@ func TestHostsZone(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, HostsZone(cfg, tc.domain))
+			assert.Equal(t, tc.want, HostsZone(cfg, tc.domain, anyZone))
 		})
 	}
 }
@@ -124,26 +126,26 @@ func TestHostsZone_NeverQueriesBareTLD(t *testing.T) {
 	t.Parallel()
 	cfg, requested := hostsZoneTestConfig(t, map[string]string{}, nil)
 
-	got := HostsZone(cfg, "sub.example.com")
+	got := HostsZone(cfg, "sub.example.com", anyZone)
 	assert.False(t, got)
 	for _, key := range *requested {
 		assert.NotEqual(t, "com.toml", key, "must never query the bare TLD as a candidate zone")
 	}
 }
 
-// TestHostsZone_S3ErrorAtOneLevelContinuesToParent asserts a read error on the
-// most specific candidate does not abort the walk — the error is logged and
-// treated as "not hosted" for that candidate only, so a real parent zone one
-// level up is still found.
-func TestHostsZone_S3ErrorAtOneLevelContinuesToParent(t *testing.T) {
+// TestHostsZone_S3ErrorAtOneLevelStopsTheWalk asserts a read error on a more
+// specific zone answers false: that zone may serve the name, so a parent the
+// caller may use must not decide.
+func TestHostsZone_S3ErrorAtOneLevelStopsTheWalk(t *testing.T) {
 	t.Parallel()
 	objects := map[string]string{
 		"example.com.toml": minimalZoneTOML("example.com"),
 	}
 	errorKeys := map[string]bool{"lab.example.com.toml": true}
-	cfg, _ := hostsZoneTestConfig(t, objects, errorKeys)
+	cfg, requested := hostsZoneTestConfig(t, objects, errorKeys)
 
-	assert.True(t, HostsZone(cfg, "lab.example.com"), "a transient error on one candidate must not hide a real parent zone")
+	assert.False(t, HostsZone(cfg, "www.lab.example.com", anyZone))
+	assert.NotContains(t, *requested, "example.com.toml", "the parent zone must not be read after a child lookup fails")
 }
 
 // TestHostsZone_S3ErrorEverywhereReturnsFalse asserts a lookup failure with no
@@ -155,7 +157,7 @@ func TestHostsZone_S3ErrorEverywhereReturnsFalse(t *testing.T) {
 	errorKeys := map[string]bool{"lab.example.com.toml": true, "example.com.toml": true}
 	cfg, _ := hostsZoneTestConfig(t, map[string]string{}, errorKeys)
 
-	assert.False(t, HostsZone(cfg, "lab.example.com"))
+	assert.False(t, HostsZone(cfg, "lab.example.com", anyZone))
 }
 
 // TestHostsZone_NorthstarNotConfigured asserts an unconfigured (or
@@ -163,6 +165,22 @@ func TestHostsZone_S3ErrorEverywhereReturnsFalse(t *testing.T) {
 // degrade-safe default zoneS3Config's other callers (Writer, Reconciler) use.
 func TestHostsZone_NorthstarNotConfigured(t *testing.T) {
 	t.Parallel()
-	assert.False(t, HostsZone(&config.Config{}, "lab.example.com"))
-	assert.False(t, HostsZone(nil, "lab.example.com"))
+	assert.False(t, HostsZone(&config.Config{}, "lab.example.com", anyZone))
+	assert.False(t, HostsZone(nil, "lab.example.com", anyZone))
+}
+
+// TestHostsZone_UnusableZoneDoesNotFallThrough asserts the most specific
+// served zone decides: a caller who may use only the parent zone must not
+// match a name that another owner's child zone answers.
+func TestHostsZone_UnusableZoneDoesNotFallThrough(t *testing.T) {
+	t.Parallel()
+	objects := map[string]string{
+		"example.com.toml":     minimalZoneTOML("example.com"),
+		"lab.example.com.toml": minimalZoneTOML("lab.example.com"),
+	}
+	cfg, _ := hostsZoneTestConfig(t, objects, nil)
+	usable := func(zone string) bool { return zone == "example.com" }
+
+	assert.False(t, HostsZone(cfg, "www.lab.example.com", usable))
+	assert.True(t, HostsZone(cfg, "www.example.com", usable))
 }

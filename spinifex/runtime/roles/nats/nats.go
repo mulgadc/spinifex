@@ -3,6 +3,7 @@
 package nats
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -112,6 +113,12 @@ func launchService(config *Config) (err error) {
 	stop := make(chan struct{})
 	defer close(stop)
 	go reserve.Maintain(stop)
+
+	if opts.JetStream {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go WatchLeaderStall(ctx, ns, opts)
+	}
 
 	ns.WaitForShutdown()
 

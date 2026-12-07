@@ -123,7 +123,7 @@ func putAttachment(t *testing.T, svc *VolumeServiceImpl, volumeID, state, instan
 	if instanceID != "" {
 		meta.DeviceName = "/dev/sdf"
 	}
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), meta))
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), meta))
 	return meta
 }
 
@@ -301,10 +301,10 @@ func TestS8_ForceDetachRecordsTheObligationAndReturns(t *testing.T) {
 func TestTerminate_OwedUnpublishRecordsOneObligationBeforeTheClear(t *testing.T) {
 	for name, terminate := range map[string]func(*VolumeServiceImpl, string, ec2instance.OwedUnpublish) error{
 		"detach": func(svc *VolumeServiceImpl, id string, owed ec2instance.OwedUnpublish) error {
-			return svc.DetachVolumeOnTerminate(context.Background(), id, testVolAccountID, owed)
+			return svc.DetachVolumeOnTerminate(context.Background(), id, testVolAccountID, "i-term", owed)
 		},
 		"delete": func(svc *VolumeServiceImpl, id string, owed ec2instance.OwedUnpublish) error {
-			return svc.DeleteVolumeOnTerminate(context.Background(), id, testVolAccountID, owed)
+			return svc.DeleteVolumeOnTerminate(context.Background(), id, testVolAccountID, "i-term", owed)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -339,7 +339,7 @@ func TestTerminate_NothingOwedRecordsNoObligation(t *testing.T) {
 			wireObligations(t, svc, &fakeNodeLocator{}, "node-a")
 			putAttachment(t, svc, "vol-term-none", "in-use", tc.attachedTo, time.Unix(1_700_000_000, 0).UTC())
 
-			require.NoError(t, svc.DetachVolumeOnTerminate(context.Background(), "vol-term-none", testVolAccountID, tc.owed))
+			require.NoError(t, svc.DetachVolumeOnTerminate(context.Background(), "vol-term-none", testVolAccountID, "i-term", tc.owed))
 
 			assert.Empty(t, openObligations(t, svc))
 		})
@@ -352,7 +352,7 @@ func TestTerminate_ObligationWriteFailureClearsNothing(t *testing.T) {
 	putAttachment(t, svc, "vol-term-nowrite", "in-use", "i-term", time.Unix(1_700_000_000, 0).UTC())
 	nc.Close()
 
-	err := svc.DetachVolumeOnTerminate(context.Background(), "vol-term-nowrite", testVolAccountID,
+	err := svc.DetachVolumeOnTerminate(context.Background(), "vol-term-nowrite", testVolAccountID, "i-term",
 		ec2instance.OwedUnpublish{NodeID: "node-a", InstanceID: "i-term"})
 
 	require.Error(t, err)
@@ -493,7 +493,7 @@ func TestS7_ForceDetachThenReattachOnTheSameNodeKeepsTheNewExport(t *testing.T) 
 
 	_, err := forceDetach(t, svc, "vol-s7-reattach")
 	require.NoError(t, err)
-	require.NoError(t, svc.UpdateVolumeState(testVolAccountID, "vol-s7-reattach", "in-use", "i-new", "/dev/sdg"))
+	require.NoError(t, attachForTest(svc, testVolAccountID, "vol-s7-reattach", "i-new", "/dev/sdg"))
 	unpublisher := &fakeUnpublisher{}
 
 	assert.Equal(t, 1, sweepObligations(t, svc, "node-a", unpublisher))

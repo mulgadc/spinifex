@@ -53,7 +53,7 @@ func setupAttachedSnapshot(t *testing.T, volumeID string) (*SnapshotServiceImpl,
 		AvailabilityZone: "us-east-1a",
 	})
 	require.NoError(t, err)
-	require.NoError(t, svc.metadata.PutVolume(context.Background(), ebsmetadata.Volume{
+	require.NoError(t, svc.metadata.CreateVolume(context.Background(), ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: testAccountID, CapacityGiB: 4,
 		State: "in-use", AttachedInstance: attachedInstanceID, AvailabilityZone: "us-east-1a",
 	}))

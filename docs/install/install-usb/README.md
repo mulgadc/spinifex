@@ -40,6 +40,10 @@ For this tutorial, a USB drive with at least 8GB of memory is required.
 
 **Note:** flashing the Spinifex ISO onto the USB completely wipes the USB, so ensure no important data is stored on the USB used.
 
+### Target Drives
+
+Select only SSD or NVMe drives as install targets. Spinifex does not support an HDD as its install drive.
+
 ### Balena Etcher Installation
 
 For this tutorial download Balena Etcher to simplify the ISO flash process.

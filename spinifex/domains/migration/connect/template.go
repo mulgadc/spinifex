@@ -1,11 +1,14 @@
 package connect
 
 import (
-	"bytes"
 	"crypto/x509/pkix"
+	_ "embed"
+	"encoding/base64"
+	"encoding/pem"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
-	"text/template"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
@@ -16,238 +19,101 @@ const (
 	DataRolePrefix      = "SpinifexMigrationData-"
 )
 
-// SnapshotTagKey marks the snapshots that the data role makes and may delete.
+// SnapshotTagKey marks the snapshots that the data role makes.
 const SnapshotTagKey = "spinifex-migration"
 
-// TemplateInput is everything one connection's template bakes in.
-type TemplateInput struct {
+// TemplateFileName is the file name of the generic template.
+const TemplateFileName = "spinifex-migration-connection.yaml"
+
+// The template is the same for every connection. The values that differ are
+// stack parameters.
+//
+//go:embed connection-template.yaml
+var templateBody string
+
+// TemplateBody returns the generic CloudFormation template.
+func TemplateBody() string { return templateBody }
+
+// Parameter is one stack parameter of the template.
+type Parameter struct {
+	Name  string
+	Value string
+}
+
+// Parameter names of the template.
+const (
+	ParamConnectionID = "ConnectionId"
+	ParamCABody       = "CaCertificateBody"
+	ParamCommonName   = "CertificateCommonName"
+	ParamUnit         = "CertificateOrganizationalUnit"
+	ParamOrganization = "CertificateOrganization"
+)
+
+// ParameterInput is everything one connection puts in the stack parameters.
+type ParameterInput struct {
 	ConnectionID string
 	Subject      issuer.Subject
 	CACertPEM    string
 }
 
-// connectTemplate needs no parameters. Every value in it is a token that the
-// subject check or the PEM encoder has already restricted.
-var connectTemplate = template.Must(template.New("connect").Parse(`AWSTemplateFormatVersion: "2010-09-09"
-Description: >-
-  Spinifex migration connection {{.ConnectionID}}. Grants Spinifex two
-  read-only roles through IAM Roles Anywhere: discovery, and data copy that may
-  only create and delete its own tagged snapshots. Paste the ConnectionCode
-  output into the Spinifex console. Delete the stack to revoke access.
-Resources:
-  TrustAnchor:
-    Type: AWS::RolesAnywhere::TrustAnchor
-    Properties:
-      Name: "spinifex-{{.ConnectionID}}"
-      Enabled: true
-      Source:
-        SourceType: CERTIFICATE_BUNDLE
-        SourceData:
-          X509CertificateData: |
-{{.IndentedPEM}}
-  DiscoveryRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: "{{.RoleName}}"
-      Description: "Spinifex migration discovery for connection {{.ConnectionID}}: read-only describe of EC2, ELB, Auto Scaling, IAM and S3 configuration"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: rolesanywhere.amazonaws.com
-            Action:
-              - sts:AssumeRole
-              - sts:TagSession
-              - sts:SetSourceIdentity
-            Condition:
-              ArnEquals:
-                aws:SourceArn: !GetAtt TrustAnchor.TrustAnchorArn
-              StringEquals:
-                aws:PrincipalTag/x509Subject/CN: "{{.CN}}"
-                aws:PrincipalTag/x509Subject/OU: "{{.OU}}"
-                aws:PrincipalTag/x509Subject/O: "{{.O}}"
-      Policies:
-        - PolicyName: discovery
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: Ec2Describe
-                Effect: Allow
-                Action:
-                  - ec2:DescribeVpcs
-                  - ec2:DescribeVpcAttribute
-                  - ec2:DescribeSubnets
-                  - ec2:DescribeRouteTables
-                  - ec2:DescribeInternetGateways
-                  - ec2:DescribeNatGateways
-                  - ec2:DescribeAddresses
-                  - ec2:DescribeSecurityGroups
-                  - ec2:DescribeSecurityGroupRules
-                  - ec2:DescribeKeyPairs
-                  - ec2:DescribeInstances
-                  - ec2:DescribeInstanceAttribute
-                  - ec2:DescribeVolumes
-                  - ec2:DescribeImages
-                  - ec2:DescribeNetworkInterfaces
-                  - ec2:DescribeAvailabilityZones
-                  - ec2:DescribeInstanceConnectEndpoints
-                  - ec2:DescribeVpcEndpoints
-                  - ec2:DescribeTags
-                Resource: "*"
-              - Sid: ElbDescribe
-                Effect: Allow
-                Action: elasticloadbalancing:Describe*
-                Resource: "*"
-              - Sid: AsgDescribe
-                Effect: Allow
-                Action: autoscaling:Describe*
-                Resource: "*"
-              - Sid: IamRead
-                Effect: Allow
-                Action:
-                  - iam:GetRole
-                  - iam:GetInstanceProfile
-                  - iam:ListAttachedRolePolicies
-                  - iam:ListRolePolicies
-                  - iam:GetRolePolicy
-                  - iam:GetPolicy
-                  - iam:GetPolicyVersion
-                Resource: "*"
-              - Sid: S3Config
-                Effect: Allow
-                Action:
-                  - s3:ListAllMyBuckets
-                  - s3:GetBucketLocation
-                  - s3:GetBucketVersioning
-                  - s3:GetBucketTagging
-                  - s3:GetEncryptionConfiguration
-                  - s3:GetLifecycleConfiguration
-                  - s3:GetBucketCORS
-                  - s3:GetBucketWebsite
-                  - s3:GetBucketPublicAccessBlock
-                  - s3:GetBucketOwnershipControls
-                  - s3:GetBucketPolicy
-                  - s3:GetBucketAcl
-                Resource: "*"
-  DataRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: "{{.DataRoleName}}"
-      Description: "Spinifex migration data copy for connection {{.ConnectionID}}: reads EBS snapshots and S3 objects; creates and deletes only snapshots tagged {{.TagKey}}={{.ConnectionID}}"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: rolesanywhere.amazonaws.com
-            Action:
-              - sts:AssumeRole
-              - sts:TagSession
-              - sts:SetSourceIdentity
-            Condition:
-              ArnEquals:
-                aws:SourceArn: !GetAtt TrustAnchor.TrustAnchorArn
-              StringEquals:
-                aws:PrincipalTag/x509Subject/CN: "{{.CN}}"
-                aws:PrincipalTag/x509Subject/OU: "{{.OU}}"
-                aws:PrincipalTag/x509Subject/O: "{{.O}}"
-      Policies:
-        - PolicyName: data-copy
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: EbsDirectRead
-                Effect: Allow
-                Action:
-                  - ebs:ListSnapshotBlocks
-                  - ebs:GetSnapshotBlock
-                Resource: "*"
-              - Sid: SnapshotFromVolume
-                Effect: Allow
-                Action: ec2:CreateSnapshot
-                Resource: "arn:aws:ec2:*:*:volume/*"
-              - Sid: SnapshotTagged
-                Effect: Allow
-                Action: ec2:CreateSnapshot
-                Resource: "arn:aws:ec2:*::snapshot/*"
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/{{.TagKey}}: "{{.ConnectionID}}"
-              - Sid: TagOnCreateOnly
-                Effect: Allow
-                Action: ec2:CreateTags
-                Resource: "arn:aws:ec2:*::snapshot/*"
-                Condition:
-                  StringEquals:
-                    ec2:CreateAction: CreateSnapshot
-              - Sid: SnapshotRead
-                Effect: Allow
-                Action: ec2:DescribeSnapshots
-                Resource: "*"
-              - Sid: S3Read
-                Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:GetObjectTagging
-                  - s3:ListBucket
-                  - s3:GetBucketLocation
-                Resource:
-                  - "arn:aws:s3:::*"
-                  - "arn:aws:s3:::*/*"
-  Profile:
-    Type: AWS::RolesAnywhere::Profile
-    Properties:
-      Name: "spinifex-{{.ConnectionID}}"
-      Enabled: true
-      DurationSeconds: {{.Duration}}
-      RoleArns:
-        - !GetAtt DiscoveryRole.Arn
-        - !GetAtt DataRole.Arn
-Outputs:
-  ConnectionCode:
-    Description: Paste this value into the Spinifex console.
-    Value: !Join
-      - ""
-      - - "{{.Prefix}}"
-        - Fn::Base64: !Sub '{"r":"${AWS::Region}","ta":"${TrustAnchor.TrustAnchorArn}","p":"${Profile.ProfileArn}","d":"${DiscoveryRole.Arn}","x":"${DataRole.Arn}"}'
-`))
-
-// RenderTemplate returns the CloudFormation template for one connection.
-func RenderTemplate(in TemplateInput) (string, error) {
+// Parameters returns the stack parameter values for one connection.
+func Parameters(in ParameterInput) ([]Parameter, error) {
 	name, err := in.Subject.Name()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if in.Subject.ConnectionID != in.ConnectionID {
-		return "", fmt.Errorf("connect template: subject is for another connection")
+		return nil, fmt.Errorf("connect template: subject is for another connection")
 	}
-	pemText := strings.TrimSpace(in.CACertPEM)
-	if !strings.HasPrefix(pemText, "-----BEGIN CERTIFICATE-----") {
-		return "", fmt.Errorf("connect template: CA certificate PEM required")
+	block, _ := pem.Decode([]byte(strings.TrimSpace(in.CACertPEM)))
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("connect template: CA certificate PEM required")
 	}
-	var indented strings.Builder
-	for line := range strings.SplitSeq(pemText, "\n") {
-		indented.WriteString("            " + strings.TrimSpace(line) + "\n")
-	}
-	var out bytes.Buffer
-	err = connectTemplate.Execute(&out, map[string]any{
-		"ConnectionID": in.ConnectionID,
-		"RoleName":     DiscoveryRolePrefix + in.ConnectionID,
-		"DataRoleName": DataRolePrefix + in.ConnectionID,
-		"TagKey":       SnapshotTagKey,
-		"IndentedPEM":  strings.TrimSuffix(indented.String(), "\n"),
-		"CN":           name.CommonName,
-		"OU":           first(name.OrganizationalUnit),
-		"O":            first(name.Organization),
-		"Duration":     issuer.SessionDurationSeconds,
-		"Prefix":       CodePrefix,
-	})
-	if err != nil {
-		return "", fmt.Errorf("connect template: %w", err)
-	}
-	return out.String(), nil
+	return []Parameter{
+		{ParamConnectionID, in.ConnectionID},
+		{ParamCABody, base64.StdEncoding.EncodeToString(block.Bytes)},
+		{ParamCommonName, name.CommonName},
+		{ParamUnit, first(name.OrganizationalUnit)},
+		{ParamOrganization, first(name.Organization)},
+	}, nil
 }
+
+// QuickCreateURL returns the AWS console link that opens the stack form with
+// the template and every parameter filled in. An empty templateURL returns an
+// empty string, so a deployment without a hosted template has no link.
+func QuickCreateURL(templateURL, region, connectionID string, params []Parameter) (string, error) {
+	if templateURL == "" {
+		return "", nil
+	}
+	if !regionPattern.MatchString(region) {
+		return "", fmt.Errorf("quick-create link: bad region")
+	}
+	if !stackIDRe.MatchString(connectionID) {
+		return "", fmt.Errorf("quick-create link: bad connection ID")
+	}
+	u, err := url.Parse(templateURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return "", fmt.Errorf("quick-create link: the template URL must be an https URL")
+	}
+	q := url.Values{}
+	q.Set("templateURL", templateURL)
+	q.Set("stackName", StackName(connectionID))
+	for _, p := range params {
+		q.Set("param_"+p.Name, p.Value)
+	}
+	return "https://" + region + ".console.aws.amazon.com/cloudformation/home?region=" + region +
+		"#/stacks/quickcreate?" + q.Encode(), nil
+}
+
+// StackName is the CloudFormation stack name that holds one connection.
+func StackName(connectionID string) string {
+	return "spinifex-migration-" + connectionID
+}
+
+var stackIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,35}$`)
+
+// ValidRegion reports whether s looks like an AWS region name.
+func ValidRegion(s string) bool { return regionPattern.MatchString(s) }
 
 // SubjectString is the certificate subject as the console shows it.
 func SubjectString(name pkix.Name) string {

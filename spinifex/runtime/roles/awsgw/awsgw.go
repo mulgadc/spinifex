@@ -736,6 +736,7 @@ func launchService(config *config.ClusterConfig) error {
 		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
 		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
 		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
+		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 	})
 	migrationControlPlane := migrationawsapi.NewRegistration(migrationDeps)
 	stsDeps := stsawsapi.Deps{STS: stsService, IAM: iamService}

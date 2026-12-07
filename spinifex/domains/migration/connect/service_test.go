@@ -172,8 +172,8 @@ func TestServiceCreate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, list, 1)
 
-	_, err = svc.Template(ctx, "000000000002", r.ConnectionID)
-	require.ErrorIs(t, err, connect.ErrNotFound, "another account cannot read the template")
+	_, err = svc.Parameters(ctx, "000000000002", r.ConnectionID)
+	require.ErrorIs(t, err, connect.ErrNotFound, "another account cannot read the parameters")
 
 	_, err = svc.Create(ctx, testSpinifexAccount, "  ", "")
 	require.ErrorIs(t, err, connect.ErrRefused)

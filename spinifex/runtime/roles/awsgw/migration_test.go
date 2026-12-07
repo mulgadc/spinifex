@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 )
 
@@ -23,9 +24,9 @@ func TestMigrationRegistration(t *testing.T) {
 
 	r, err := deps.Connections.Create(t.Context(), "000000000001", "aws-account", "")
 	require.NoError(t, err)
-	tmpl, err := deps.Connections.Template(t.Context(), "000000000001", r.ConnectionID)
+	params, err := deps.Connections.Parameters(t.Context(), "000000000001", r.ConnectionID)
 	require.NoError(t, err)
-	assert.Contains(t, tmpl, "spx-"+r.ConnectionID)
+	assert.Contains(t, params, connect.Parameter{Name: connect.ParamCommonName, Value: "spx-" + r.ConnectionID})
 
 	// A master key that does not open the stored CA leaves the actions unavailable.
 	other := make([]byte, 32)

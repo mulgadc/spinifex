@@ -28,8 +28,8 @@ func (f *fakeConnections) Create(_ context.Context, accountID, name, _ string) (
 	return connect.Record{ConnectionID: "conn-1", AccountID: accountID, Name: name, Status: connect.StatusPending}, nil
 }
 
-func (f *fakeConnections) Template(context.Context, string, string) (string, error) {
-	return "AWSTemplateFormatVersion: \"2010-09-09\"\n", nil
+func (f *fakeConnections) Parameters(context.Context, string, string) ([]connect.Parameter, error) {
+	return []connect.Parameter{{Name: "ConnectionId", Value: "conn-1"}, {Name: "CaCertificateBody", Value: "QUJD"}}, nil
 }
 
 func (f *fakeConnections) Get(context.Context, string, string) (connect.Record, error) {
@@ -78,12 +78,14 @@ func TestDispatch_CreateConnection(t *testing.T) {
 	var out struct {
 		Connection   awsapi.Connection `json:"Connection"`
 		TemplateBody string            `json:"TemplateBody"`
+		Parameters   []awsapi.TemplateParameter
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
 	assert.Equal(t, "conn-1", out.Connection.ConnectionId)
-	assert.Equal(t, "spinifex-migration-connect-conn-1.yaml", out.Connection.TemplateFileName)
+	assert.Equal(t, connect.TemplateFileName, out.Connection.TemplateFileName)
 	assert.Equal(t, awsapi.CreateStackURL, out.Connection.CreateStackUrl)
 	assert.Contains(t, out.TemplateBody, "AWSTemplateFormatVersion")
+	assert.NotEmpty(t, out.Parameters)
 	assert.Equal(t, "000000000001", f.account, "the account comes from the caller, never the body")
 }
 
@@ -147,18 +149,32 @@ func (*foundConnections) Get(_ context.Context, _, id string) (connect.Record, e
 	return connect.Record{ConnectionID: id}, nil
 }
 
-func TestDispatch_GetConnectionTemplateCloudShell(t *testing.T) {
-	deps := awsapi.Deps{Connections: &foundConnections{}}
+func TestDispatch_GetConnectionTemplateQuickCreate(t *testing.T) {
+	deps := awsapi.Deps{Connections: &foundConnections{}, ConnectTemplateURL: "https://bucket.s3.amazonaws.com/t.yaml"}
 	w, err := invoke(t, deps, "GetConnectionTemplate", `{"ConnectionId":"conn-1","Region":"ap-southeast-2"}`, false)
 	require.NoError(t, err)
-	var out struct{ CloudShellCommand string }
+	var out struct {
+		TemplateBody   string
+		StackName      string
+		QuickCreateUrl string
+		Parameters     []awsapi.TemplateParameter
+	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
-	assert.Contains(t, out.CloudShellCommand, "--stack-name spinifex-migration-conn-1 ")
+	assert.Contains(t, out.QuickCreateUrl, "https://ap-southeast-2.console.aws.amazon.com/cloudformation/home?region=ap-southeast-2#/stacks/quickcreate?")
+	assert.Contains(t, out.QuickCreateUrl, "stackName=spinifex-migration-conn-1")
+	assert.Equal(t, "spinifex-migration-conn-1", out.StackName)
+	assert.Contains(t, out.TemplateBody, "Parameters:")
+	assert.Len(t, out.Parameters, 2)
 
 	w, err = invoke(t, deps, "GetConnectionTemplate", `{"ConnectionId":"conn-1"}`, false)
 	require.NoError(t, err)
-	assert.NotContains(t, w.Body.String(), "CloudShellCommand")
+	assert.NotContains(t, w.Body.String(), "QuickCreateUrl")
 
 	_, err = invoke(t, deps, "GetConnectionTemplate", `{"ConnectionId":"conn-1","Region":"x; id"}`, false)
 	require.Error(t, err)
+
+	noURL := awsapi.Deps{Connections: &foundConnections{}}
+	w, err = invoke(t, noURL, "GetConnectionTemplate", `{"ConnectionId":"conn-1","Region":"ap-southeast-2"}`, false)
+	require.NoError(t, err)
+	assert.NotContains(t, w.Body.String(), "QuickCreateUrl", "no hosted template means no link")
 }

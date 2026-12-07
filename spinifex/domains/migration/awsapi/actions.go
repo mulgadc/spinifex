@@ -28,11 +28,6 @@ type Connection struct {
 	VerifiedAt         int64  `json:"VerifiedAt,omitempty"`
 }
 
-// TemplateFileName is the name the console saves a template under.
-func TemplateFileName(connectionID string) string {
-	return "spinifex-migration-connect-" + connectionID + ".yaml"
-}
-
 func toWire(r connect.Record) Connection {
 	return Connection{
 		ConnectionId:       r.ConnectionID,
@@ -41,7 +36,7 @@ func toWire(r connect.Record) Connection {
 		CreatedAt:          r.CreatedAt,
 		CertificateSubject: r.CertificateSubject,
 		CreateStackUrl:     CreateStackURL,
-		TemplateFileName:   TemplateFileName(r.ConnectionID),
+		TemplateFileName:   connect.TemplateFileName,
 		AwsAccountId:       r.AwsAccountID,
 		Region:             r.Region,
 		TrustAnchorArn:     r.TrustAnchorARN,
@@ -61,11 +56,38 @@ type connectionOutput struct {
 	Connection Connection
 }
 
+// TemplateParameter is one stack parameter value for a connection.
+type TemplateParameter struct {
+	ParameterKey   string `json:"ParameterKey"`
+	ParameterValue string `json:"ParameterValue"`
+}
+
 type templateOutput struct {
-	Connection   Connection
+	Connection Connection
+	// TemplateBody is the same generic template for every connection.
 	TemplateBody string
-	// CloudShellCommand is set when the caller names a Region.
-	CloudShellCommand string `json:"CloudShellCommand,omitempty"`
+	Parameters   []TemplateParameter
+	StackName    string
+	// QuickCreateUrl is set when the caller names a Region and the gateway
+	// has a hosted template URL.
+	QuickCreateUrl string `json:"QuickCreateUrl,omitempty"`
+}
+
+func templateFor(ctx context.Context, d Deps, accountID string, r connect.Record, region string) (templateOutput, error) {
+	params, err := d.Connections.Parameters(ctx, accountID, r.ConnectionID)
+	if err != nil {
+		return templateOutput{}, err
+	}
+	out := templateOutput{Connection: toWire(r), TemplateBody: connect.TemplateBody(), StackName: connect.StackName(r.ConnectionID)}
+	for _, p := range params {
+		out.Parameters = append(out.Parameters, TemplateParameter{ParameterKey: p.Name, ParameterValue: p.Value})
+	}
+	if region != "" {
+		if out.QuickCreateUrl, err = connect.QuickCreateURL(d.ConnectTemplateURL, region, r.ConnectionID, params); err != nil {
+			return templateOutput{}, err
+		}
+	}
+	return out, nil
 }
 
 func createConnection(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
@@ -83,11 +105,7 @@ func createConnection(ctx context.Context, d Deps, accountID string, body []byte
 	if err != nil {
 		return nil, err
 	}
-	tmpl, err := d.Connections.Template(ctx, accountID, r.ConnectionID)
-	if err != nil {
-		return nil, err
-	}
-	return templateOutput{Connection: toWire(r), TemplateBody: tmpl}, nil
+	return templateFor(ctx, d, accountID, r, "")
 }
 
 func getConnectionTemplate(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
@@ -108,17 +126,7 @@ func getConnectionTemplate(ctx context.Context, d Deps, accountID string, body [
 	if err != nil {
 		return nil, err
 	}
-	tmpl, err := d.Connections.Template(ctx, accountID, in.ConnectionId)
-	if err != nil {
-		return nil, err
-	}
-	out := templateOutput{Connection: toWire(r), TemplateBody: tmpl}
-	if in.Region != "" {
-		if out.CloudShellCommand, err = connect.CloudShellCommand(in.ConnectionId, in.Region, tmpl); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+	return templateFor(ctx, d, accountID, r, in.Region)
 }
 
 func verifyConnection(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {

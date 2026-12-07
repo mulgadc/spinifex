@@ -30,7 +30,7 @@ const CreateStackURL = "https://console.aws.amazon.com/cloudformation/home#/stac
 // Connections is the connection service the actions call.
 type Connections interface {
 	Create(ctx context.Context, accountID, name, clientToken string) (connect.Record, error)
-	Template(ctx context.Context, accountID, connectionID string) (string, error)
+	Parameters(ctx context.Context, accountID, connectionID string) ([]connect.Parameter, error)
 	Get(ctx context.Context, accountID, connectionID string) (connect.Record, error)
 	List(ctx context.Context, accountID string) ([]connect.Record, error)
 	Delete(ctx context.Context, accountID, connectionID string) (connect.Record, error)
@@ -43,6 +43,9 @@ var _ Connections = (*connect.Service)(nil)
 type Deps struct {
 	Connections Connections
 	Jobs        Jobs
+	// ConnectTemplateURL is the https URL of the hosted template. Empty means
+	// no quick-create link.
+	ConnectTemplateURL string
 }
 
 type handler func(ctx context.Context, d Deps, accountID string, body []byte) (any, error)

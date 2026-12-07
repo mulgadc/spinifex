@@ -122,16 +122,16 @@ func (s *Service) Create(ctx context.Context, accountID, name, clientToken strin
 	return r, nil
 }
 
-// Template returns the connection's CloudFormation template.
-func (s *Service) Template(ctx context.Context, accountID, connectionID string) (string, error) {
+// Parameters returns the stack parameter values of the connection.
+func (s *Service) Parameters(ctx context.Context, accountID, connectionID string) ([]Parameter, error) {
 	r, _, err := s.Store.Get(ctx, accountID, connectionID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if r.Status == StatusDeleted {
-		return "", ErrNotFound
+		return nil, ErrNotFound
 	}
-	return RenderTemplate(TemplateInput{
+	return Parameters(ParameterInput{
 		ConnectionID: connectionID,
 		Subject:      s.subject(accountID, connectionID),
 		CACertPEM:    s.CA.CertPEM,

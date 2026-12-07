@@ -38,6 +38,9 @@ type migrationEnv struct {
 	S3URL      string
 	CAPath     string
 	WorkDir    string
+	// ConnectTemplateURL is the hosted connection template; empty means no
+	// quick-create link.
+	ConnectTemplateURL string
 }
 
 // migrationRegistration serves the connection actions. A gateway that cannot
@@ -48,7 +51,7 @@ func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKe
 		slog.WarnContext(ctx, "AWS migration connections unavailable", "err", err)
 		return migrationawsapi.Deps{}
 	}
-	deps := migrationawsapi.Deps{Connections: svc}
+	deps := migrationawsapi.Deps{Connections: svc, ConnectTemplateURL: env.ConnectTemplateURL}
 	jobs, err := migrationJobs(ctx, svc, kv, env)
 	if err != nil {
 		slog.WarnContext(ctx, "AWS migration jobs unavailable", "err", err)

@@ -281,6 +281,7 @@ type Config struct {
 	Bedrock     BedrockConfig     `json:"Bedrock" mapstructure:"bedrock"`
 	OchreVector OchreVectorConfig `json:"OchreVector" mapstructure:"ochre_vector"`
 	SQS         SQSConfig         `json:"SQS" mapstructure:"sqs"`
+	Migration   MigrationConfig   `json:"Migration" mapstructure:"migration"`
 
 	BaseDir string `json:"BaseDir" mapstructure:"base_dir"`
 	WalDir  string `json:"WalDir" mapstructure:"wal_dir"`
@@ -534,6 +535,13 @@ type BedrockConfig struct {
 // space at 10.244.0.0/14, immediately below and disjoint from both the RDS
 // (10.248.0.0/14) and EKS control-plane (10.252.0.0/14) supernets.
 const BedrockDefaultSystemVPCSupernet = "10.244.0.0/14"
+
+// MigrationConfig is a node's [migration] section.
+type MigrationConfig struct {
+	// ConnectTemplateURL is the https URL of the hosted connection template.
+	// Empty hides the quick-create link in the console.
+	ConnectTemplateURL string `json:"ConnectTemplateURL" mapstructure:"connect_template_url"`
+}
 
 // SQSConfig is a node's [sqs] section. The SQS worker and store VMs share one
 // private system VPC per region, with no internet or NAT gateway.

@@ -269,6 +269,27 @@ export function useConnectionTemplate() {
   })
 }
 
+// The CloudShell command for one connection and region.
+export function useCloudShellCommand(connectionId: string, region: string) {
+  const client = useMigrationClient()
+
+  return useQuery({
+    queryKey: ["migration", "cloudshell", connectionId, region],
+    queryFn: async () =>
+      await client.GetConnectionTemplate({
+        ConnectionId: connectionId,
+        Region: region,
+      }),
+    enabled: region !== "",
+    staleTime: Infinity,
+  })
+}
+
+// The AWS CloudShell page for a region. AWS asks for sign-in when needed.
+export function cloudShellUrl(region: string): string {
+  return `https://${region}.console.aws.amazon.com/cloudshell/home?region=${region}`
+}
+
 // Saves text as a file in the browser.
 export function saveTextFile(fileName: string, text: string): void {
   const url = URL.createObjectURL(new Blob([text], { type: "text/yaml" }))

@@ -30,6 +30,7 @@ export interface ConnectionActions {
   ) => Promise<ConnectionTemplate>
   GetConnectionTemplate: (input: {
     ConnectionId: string
+    Region?: string
   }) => Promise<ConnectionTemplate>
   VerifyConnection: (input: {
     ConnectionId: string

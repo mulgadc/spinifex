@@ -39,6 +39,8 @@ export interface Connection {
 export interface ConnectionTemplate {
   Connection: Connection
   TemplateBody: string
+  // One CloudShell line that deploys the stack; set when the request names a Region.
+  CloudShellCommand?: string
 }
 
 export interface CreateConnectionInput {

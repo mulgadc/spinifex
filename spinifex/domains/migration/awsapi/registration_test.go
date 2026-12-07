@@ -140,3 +140,25 @@ func TestDispatch_Errors(t *testing.T) {
 		})
 	}
 }
+
+type foundConnections struct{ fakeConnections }
+
+func (*foundConnections) Get(_ context.Context, _, id string) (connect.Record, error) {
+	return connect.Record{ConnectionID: id}, nil
+}
+
+func TestDispatch_GetConnectionTemplateCloudShell(t *testing.T) {
+	deps := awsapi.Deps{Connections: &foundConnections{}}
+	w, err := invoke(t, deps, "GetConnectionTemplate", `{"ConnectionId":"conn-1","Region":"ap-southeast-2"}`, false)
+	require.NoError(t, err)
+	var out struct{ CloudShellCommand string }
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+	assert.Contains(t, out.CloudShellCommand, "--stack-name spinifex-migration-conn-1 ")
+
+	w, err = invoke(t, deps, "GetConnectionTemplate", `{"ConnectionId":"conn-1"}`, false)
+	require.NoError(t, err)
+	assert.NotContains(t, w.Body.String(), "CloudShellCommand")
+
+	_, err = invoke(t, deps, "GetConnectionTemplate", `{"ConnectionId":"conn-1","Region":"x; id"}`, false)
+	require.Error(t, err)
+}

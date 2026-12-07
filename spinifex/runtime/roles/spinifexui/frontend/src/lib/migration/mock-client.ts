@@ -851,12 +851,15 @@ export function createMockMigrationClient(
       })
     },
 
-    async GetConnectionTemplate({ ConnectionId }) {
+    async GetConnectionTemplate({ ConnectionId, Region }) {
       const connection = findConnection("GetConnectionTemplate", ConnectionId)
 
       return await Promise.resolve({
         Connection: { ...connection },
         TemplateBody: mockTemplate(ConnectionId),
+        ...(Region && {
+          CloudShellCommand: `echo 'mock-preview' # mock command for ${Region}; do not run it in AWS`,
+        }),
       })
     },
 

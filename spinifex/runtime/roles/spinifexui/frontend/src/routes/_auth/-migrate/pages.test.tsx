@@ -19,7 +19,7 @@ import {
   STACK_CREATE_MS,
   VERIFY_MS,
 } from "@/lib/migration/mock-client"
-import { MigrationClientContext } from "@/lib/migration/queries"
+import { cloudShellUrl, MigrationClientContext } from "@/lib/migration/queries"
 import { SPIKE_FIXTURE } from "@/lib/migration/spike-fixture"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
@@ -78,52 +78,39 @@ describe("migration pages", () => {
   })
 
   describe("ConnectPage", () => {
-    it("downloads the template, opens the AWS console and asks for the code", async () => {
+    it("makes the connection and shows the CloudShell command", async () => {
       const user = userEvent.setup()
-
-      const tab: Pick<Window, "close" | "opener"> & {
-        location: { href: string }
-      } = { location: { href: "" }, opener: {}, close: vi.fn() }
-
-      vi.spyOn(window, "open").mockReturnValue(
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: the page uses only these fields
-        tab as Window,
-      )
-
-      const createUrl = vi
-        .spyOn(URL, "createObjectURL")
-        .mockReturnValue("blob:template")
-
-      vi.spyOn(URL, "revokeObjectURL").mockImplementation(vi.fn())
-
-      const click = vi
-        .spyOn(HTMLAnchorElement.prototype, "click")
-        .mockImplementation(vi.fn())
 
       renderPage(<ConnectPage />)
       await expect(screen.findByText(ROLES_NOTE)).resolves.toBeVisible()
       await user.click(await screen.findByTestId("connect-aws"))
 
       await expect(
-        screen.findByText(CONNECT_INSTRUCTIONS),
-      ).resolves.toBeInTheDocument()
+        screen.findByTestId("cloudshell-command"),
+      ).resolves.toHaveTextContent("us-east-1")
 
-      const { Connections } = await client.DescribeConnections({})
-      const [pending] = Connections
-
-      if (!pending) {
-        throw new Error("Connect made no connection")
-      }
-
-      expect(click).toHaveBeenCalledOnce()
-      expect(click.mock.contexts[0]).toHaveProperty(
-        "download",
-        `spinifex-migration-connect-${pending.ConnectionId}.yaml`,
+      expect(window.open).not.toHaveBeenCalled()
+      await user.click(screen.getByTestId("open-cloudshell"))
+      expect(window.open).toHaveBeenCalledWith(
+        cloudShellUrl("us-east-1"),
+        "_blank",
+        "noopener,noreferrer",
       )
-      expect(createUrl).toHaveBeenCalledOnce()
-      expect(tab.location.href).toBe(pending.CreateStackUrl)
-      expect(tab.opener).toBeNull()
       expect(screen.getByLabelText("Connection code")).toBeInTheDocument()
+    })
+
+    it("keeps the console steps in the fallback", async () => {
+      const user = userEvent.setup()
+
+      await client.CreateConnection({ Name: "spinny-shop", ClientToken: "c" })
+      renderPage(<ConnectPage />)
+      await user.click(
+        await screen.findByText("Use the CloudFormation console instead"),
+      )
+
+      await expect(
+        screen.findByText(CONNECT_INSTRUCTIONS),
+      ).resolves.toBeVisible()
     })
 
     it("shows the reason when the code is refused", async () => {

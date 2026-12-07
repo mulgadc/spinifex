@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // Connection is the wire form of a connection record.
@@ -63,6 +64,8 @@ type connectionOutput struct {
 type templateOutput struct {
 	Connection   Connection
 	TemplateBody string
+	// CloudShellCommand is set when the caller names a Region.
+	CloudShellCommand string `json:"CloudShellCommand,omitempty"`
 }
 
 func createConnection(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
@@ -88,12 +91,18 @@ func createConnection(ctx context.Context, d Deps, accountID string, body []byte
 }
 
 func getConnectionTemplate(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
-	var in connectionInput
+	var in struct {
+		ConnectionId string
+		Region       string
+	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
 	if err := required("ConnectionId", in.ConnectionId); err != nil {
 		return nil, err
+	}
+	if in.Region != "" && !connect.ValidRegion(in.Region) {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException, "Region is not an AWS region name.")
 	}
 	r, err := d.Connections.Get(ctx, accountID, in.ConnectionId)
 	if err != nil {
@@ -103,7 +112,13 @@ func getConnectionTemplate(ctx context.Context, d Deps, accountID string, body [
 	if err != nil {
 		return nil, err
 	}
-	return templateOutput{Connection: toWire(r), TemplateBody: tmpl}, nil
+	out := templateOutput{Connection: toWire(r), TemplateBody: tmpl}
+	if in.Region != "" {
+		if out.CloudShellCommand, err = connect.CloudShellCommand(in.ConnectionId, in.Region, tmpl); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func verifyConnection(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {

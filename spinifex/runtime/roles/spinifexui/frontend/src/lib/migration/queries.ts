@@ -269,12 +269,24 @@ export function useConnectionTemplate() {
   })
 }
 
-// The CloudShell command for one connection and region.
-export function useCloudShellCommand(connectionId: string, region: string) {
+// The template, stack name and parameters of one connection.
+export function useTemplateParameters(connectionId: string) {
   const client = useMigrationClient()
 
   return useQuery({
-    queryKey: ["migration", "cloudshell", connectionId, region],
+    queryKey: ["migration", "template", connectionId],
+    queryFn: async () =>
+      await client.GetConnectionTemplate({ ConnectionId: connectionId }),
+    staleTime: Infinity,
+  })
+}
+
+// The quick-create link for one connection and region.
+export function useQuickCreate(connectionId: string, region: string) {
+  const client = useMigrationClient()
+
+  return useQuery({
+    queryKey: ["migration", "quick-create", connectionId, region],
     queryFn: async () =>
       await client.GetConnectionTemplate({
         ConnectionId: connectionId,
@@ -283,11 +295,6 @@ export function useCloudShellCommand(connectionId: string, region: string) {
     enabled: region !== "",
     staleTime: Infinity,
   })
-}
-
-// The AWS CloudShell page for a region. AWS asks for sign-in when needed.
-export function cloudShellUrl(region: string): string {
-  return `https://${region}.console.aws.amazon.com/cloudshell/home?region=${region}`
 }
 
 // Saves text as a file in the browser.

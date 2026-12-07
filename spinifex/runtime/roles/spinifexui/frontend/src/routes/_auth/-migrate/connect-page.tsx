@@ -6,7 +6,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  SquareTerminal,
   TriangleAlert,
 } from "lucide-react"
 import { useState } from "react"
@@ -27,15 +26,22 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible"
 import { Field } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard"
+import { COMMERCIAL_REGIONS } from "@/lib/aws-regions"
 import {
-  cloudShellUrl,
   saveTextFile,
-  useCloudShellCommand,
   useConnectionTemplate,
   useCreateConnection,
+  useQuickCreate,
+  useTemplateParameters,
   useVerifyConnection,
 } from "@/lib/migration/queries"
 import type { Connection } from "@/lib/migration/types"
@@ -49,10 +55,10 @@ export function formatAccount(id: string | undefined): string {
 }
 
 export const CONNECT_INSTRUCTIONS =
-  "Upload the downloaded template, create the stack, then paste the ConnectionCode output above."
+  "Upload the downloaded template, enter the parameter values below, create the stack, then paste the ConnectionCode output above."
 
 export const ROLES_NOTE =
-  "The stack creates two read-only roles: discovery, and data copy that may only create and delete its own tagged snapshots."
+  "The stack creates two roles: read-only discovery, and data copy that may only create its own tagged snapshots."
 
 // The AWS console list of stacks, where the customer chooses Update.
 export const STACKS_URL =
@@ -84,7 +90,7 @@ export function PasteCode({ connection }: { connection: Connection }) {
           onChange={(event) => {
             setCode(event.target.value)
           }}
-          placeholder="spxmig1. ... (stack Outputs tab, key ConnectionCode)"
+          placeholder="spxmig1... (the ConnectionCode value from the stack Outputs tab)"
           rows={3}
           value={code}
           variant="code"
@@ -109,89 +115,115 @@ export function PasteCode({ connection }: { connection: Connection }) {
   )
 }
 
-export const REGIONS = [
-  "us-east-1",
-  "us-east-2",
-  "us-west-2",
-  "eu-west-1",
-  "eu-central-1",
-  "ap-southeast-1",
-  "ap-southeast-2",
-  "ap-northeast-1",
-]
-
-const REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d$/u
-
-function CloudShellSetup({ connection }: { connection: Connection }) {
-  const [region, setRegion] = useState(connection.Region ?? "us-east-1")
-  const { copied, copy } = useCopyToClipboard()
-
-  const valid = REGION_PATTERN.test(region)
-
-  const command = useCloudShellCommand(
-    connection.ConnectionId,
-    valid ? region : "",
-  )
+function QuickCreateSetup({ connection }: { connection: Connection }) {
+  const [region, setRegion] = useState("")
+  const quick = useQuickCreate(connection.ConnectionId, region)
+  const url = quick.data?.QuickCreateUrl
 
   return (
-    <div className="flex flex-col gap-3" data-testid="cloudshell-setup">
-      <p className="text-sm">
-        Open AWS CloudShell, paste the command and press Enter. Then paste the
-        code it prints below.
-      </p>
+    <div className="flex flex-col gap-3" data-testid="quick-create">
+      <ol className="list-decimal space-y-1 pl-5 text-sm">
+        <li>Choose the AWS region that holds the resources to migrate.</li>
+        <li>
+          Open AWS CloudFormation. Tick{" "}
+          <strong>
+            I acknowledge that AWS CloudFormation might create IAM resources
+            with custom names
+          </strong>
+          , then choose <strong>Create stack</strong>.
+        </li>
+        <li>
+          When the stack is <strong>CREATE_COMPLETE</strong>, copy{" "}
+          <strong>ConnectionCode</strong> from its <strong>Outputs</strong> tab
+          and paste it below.
+        </li>
+      </ol>
       <div className="flex flex-wrap items-end gap-3">
-        <Field className="w-44">
-          <FieldLabel id="cloudshell-region" label="AWS region" />
-          <Input
-            id="cloudshell-region"
-            list="cloudshell-regions"
-            onChange={(event) => {
-              setRegion(event.target.value.trim())
+        <Field className="w-64 max-w-full">
+          <FieldLabel id="aws-region" label="AWS region" />
+          <Select
+            onValueChange={(value) => {
+              setRegion(value ?? "")
             }}
-            value={region}
-          />
-          <datalist id="cloudshell-regions">
-            {REGIONS.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
-          </datalist>
+            value={region === "" ? null : region}
+          >
+            <SelectTrigger className="w-full" id="aws-region">
+              <SelectValue placeholder="Select a region" />
+            </SelectTrigger>
+            <SelectContent>
+              {COMMERCIAL_REGIONS.map((r) => (
+                <SelectItem key={r.region} value={r.region}>
+                  {r.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </Field>
         <Button
-          data-testid="open-cloudshell"
-          disabled={!valid}
+          data-testid="open-quick-create"
+          disabled={!url}
           onClick={() => {
-            window.open(cloudShellUrl(region), "_blank", "noopener,noreferrer")
+            if (url) {
+              window.open(url, "_blank", "noopener,noreferrer")
+            }
           }}
           size="sm"
         >
-          <SquareTerminal data-icon="inline-start" />
-          Open AWS CloudShell
+          <ExternalLink data-icon="inline-start" />
+          Open in AWS CloudFormation
         </Button>
       </div>
-      {!valid && (
-        <p className="text-xs text-destructive">
-          Enter an AWS region such as us-east-1.
-        </p>
-      )}
-      {command.error && (
+      {quick.error && (
         <ErrorBanner
           className="mb-0"
-          error={command.error}
-          msg="Could not build the command"
+          error={quick.error}
+          msg="Could not build the link"
         />
       )}
-      {command.data?.CloudShellCommand && valid && (
-        <div className="rounded-md border border-border">
-          <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
-            <span className="text-2xs text-muted-foreground">
-              Run in CloudShell (safe to run again)
-            </span>
+      {region !== "" && quick.data && !url && (
+        <p
+          className="text-xs text-muted-foreground"
+          data-testid="no-quick-create"
+        >
+          This cluster has no hosted template, so there is no link. Use the
+          CloudFormation console steps below.
+        </p>
+      )}
+    </div>
+  )
+}
+
+// The values to enter in the AWS console when the quick-create link is not used.
+function ParameterList({ connectionId }: { connectionId: string }) {
+  const template = useTemplateParameters(connectionId)
+  const { copied, copy } = useCopyToClipboard()
+
+  if (template.error) {
+    return (
+      <ErrorBanner
+        className="mb-0"
+        error={template.error}
+        msg="Could not read the parameters"
+      />
+    )
+  }
+
+  return (
+    <dl
+      className="flex flex-col gap-2 rounded-md border border-border p-3 text-xs"
+      data-testid="template-parameters"
+    >
+      <div className="flex flex-col gap-0.5">
+        <dt className="text-muted-foreground">Stack name</dt>
+        <dd className="font-mono break-all">{template.data?.StackName}</dd>
+      </div>
+      {template.data?.Parameters.map((p) => (
+        <div className="flex flex-col gap-0.5" key={p.ParameterKey}>
+          <dt className="flex items-center justify-between gap-2 text-muted-foreground">
+            {p.ParameterKey}
             <Button
-              data-testid="copy-command"
               onClick={async () => {
-                await copy(command.data.CloudShellCommand ?? "")
+                await copy(p.ParameterValue)
               }}
               size="xs"
               type="button"
@@ -202,18 +234,15 @@ function CloudShellSetup({ connection }: { connection: Connection }) {
               ) : (
                 <Copy className="size-2.5" />
               )}
-              {copied ? "Copied" : "Copy command"}
+              Copy
             </Button>
-          </div>
-          <pre
-            className="max-h-24 overflow-hidden p-3 font-mono text-xs break-all whitespace-pre-wrap"
-            data-testid="cloudshell-command"
-          >
-            {command.data.CloudShellCommand}
-          </pre>
+          </dt>
+          <dd className="max-h-12 overflow-hidden font-mono break-all">
+            {p.ParameterValue}
+          </dd>
         </div>
-      )}
-    </div>
+      ))}
+    </dl>
   )
 }
 
@@ -222,7 +251,7 @@ function Waiting({ connection }: { connection: Connection }) {
 
   return (
     <div className="flex flex-col gap-4" data-testid="connect-waiting">
-      <CloudShellSetup connection={connection} />
+      <QuickCreateSetup connection={connection} />
       <div className="border-t pt-4">
         <PasteCode connection={connection} />
       </div>
@@ -245,9 +274,9 @@ function Waiting({ connection }: { connection: Connection }) {
                 <strong>Upload a template file</strong>.
               </li>
               <li>
-                Choose <strong>Next</strong>, enter a stack name, accept that
-                the stack creates IAM resources, and choose{" "}
-                <strong>Submit</strong>.
+                Choose <strong>Next</strong>, enter the stack name and the
+                parameter values below, accept that the stack creates IAM
+                resources, and choose <strong>Submit</strong>.
               </li>
               <li>
                 When the stack is <strong>CREATE_COMPLETE</strong>, open its{" "}
@@ -255,6 +284,7 @@ function Waiting({ connection }: { connection: Connection }) {
                 <strong>ConnectionCode</strong> value.
               </li>
             </ol>
+            <ParameterList connectionId={connection.ConnectionId} />
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
               <button
                 className="inline-flex items-center gap-1 text-muted-foreground underline-offset-4 hover:underline"
@@ -336,13 +366,15 @@ export function DataRoleUpdate({ connection }: { connection: Connection }) {
         <li>
           In the AWS console, select the stack, choose <strong>Update</strong>,
           then <strong>Replace existing template</strong>, and upload{" "}
-          <code>{connection.TemplateFileName}</code>.
+          <code>{connection.TemplateFileName}</code>. Enter these values when
+          AWS asks for the parameters:
         </li>
         <li>
           When the stack is <strong>UPDATE_COMPLETE</strong>, copy the new{" "}
           <strong>ConnectionCode</strong> output and paste it below.
         </li>
       </ol>
+      <ParameterList connectionId={connection.ConnectionId} />
       <div className="flex flex-wrap items-center gap-3">
         <Button
           data-testid="download-updated-template"
@@ -432,8 +464,8 @@ function Start() {
       )}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <p className="text-sm text-muted-foreground">
-          Spinifex gives you one command for AWS CloudShell. It creates one
-          CloudFormation stack that grants read-only access.
+          Spinifex opens one prefilled CloudFormation stack in your AWS account.
+          It grants Spinifex limited access through two roles.
         </p>
         <Button
           data-testid="connect-aws"

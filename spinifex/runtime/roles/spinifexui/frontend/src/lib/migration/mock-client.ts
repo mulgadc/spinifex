@@ -218,14 +218,51 @@ function isCodeBody(value: unknown): value is CodeBody {
   )
 }
 
-function mockTemplate(connectionId: string): string {
-  return [
-    "# Mock template from the Spinifex console preview. Do not create it in AWS.",
-    'AWSTemplateFormatVersion: "2010-09-09"',
-    `Description: Mock connection ${connectionId}`,
-    "Resources: {}",
-    "",
-  ].join("\n")
+const MOCK_TEMPLATE_URL =
+  "https://example-bucket.s3.amazonaws.com/spinifex-migration-connection.yaml"
+
+function mockTemplate(connectionId: string, region?: string) {
+  const parameters = [
+    { ParameterKey: "ConnectionId", ParameterValue: connectionId },
+    { ParameterKey: "CaCertificateBody", ParameterValue: "MIIMockCaBody" },
+    {
+      ParameterKey: "CertificateCommonName",
+      ParameterValue: `spx-${connectionId}`,
+    },
+    {
+      ParameterKey: "CertificateOrganizationalUnit",
+      ParameterValue: "000000000001",
+    },
+    {
+      ParameterKey: "CertificateOrganization",
+      ParameterValue: "spinifex-migration-mock",
+    },
+  ]
+
+  const stackName = `spinifex-migration-${connectionId}`
+
+  const query = new URLSearchParams({
+    templateURL: MOCK_TEMPLATE_URL,
+    stackName,
+  })
+
+  for (const p of parameters) {
+    query.set(`param_${p.ParameterKey}`, p.ParameterValue)
+  }
+
+  return {
+    TemplateBody: [
+      "# Mock template from the Spinifex console preview. Do not create it in AWS.",
+      'AWSTemplateFormatVersion: "2010-09-09"',
+      "Resources: {}",
+      "",
+    ].join("\n"),
+    Parameters: parameters,
+    StackName: stackName,
+    ...(region && {
+      QuickCreateUrl: `https://${region}.console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/quickcreate?${query.toString()}`,
+    }),
+  }
 }
 
 // A connection code as the stack output would hold it, for the mock only.
@@ -824,7 +861,7 @@ export function createMockMigrationClient(
 
         return {
           Connection: connection,
-          TemplateBody: mockTemplate(connection.ConnectionId),
+          ...mockTemplate(connection.ConnectionId),
         }
       }
 
@@ -837,7 +874,7 @@ export function createMockMigrationClient(
         CreatedAt: now(),
         // The mock opens its own stand-in for the AWS create-stack page.
         CreateStackUrl: `/migrate/aws-stack?connection=${id}`,
-        TemplateFileName: `spinifex-migration-connect-${id}.yaml`,
+        TemplateFileName: "spinifex-migration-connection.yaml",
         CertificateSubject: `CN=spx-${id}, OU=<spinifex-account>, O=spinifex-migration-<cluster-id>`,
       }
 
@@ -847,7 +884,7 @@ export function createMockMigrationClient(
 
       return await Promise.resolve({
         Connection: connection,
-        TemplateBody: mockTemplate(id),
+        ...mockTemplate(id),
       })
     },
 
@@ -856,10 +893,7 @@ export function createMockMigrationClient(
 
       return await Promise.resolve({
         Connection: { ...connection },
-        TemplateBody: mockTemplate(ConnectionId),
-        ...(Region && {
-          CloudShellCommand: `echo 'mock-preview' # mock command for ${Region}; do not run it in AWS`,
-        }),
+        ...mockTemplate(ConnectionId, Region),
       })
     },
 

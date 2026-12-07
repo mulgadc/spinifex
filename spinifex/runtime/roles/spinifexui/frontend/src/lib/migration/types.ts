@@ -39,8 +39,17 @@ export interface Connection {
 export interface ConnectionTemplate {
   Connection: Connection
   TemplateBody: string
-  // One CloudShell line that deploys the stack; set when the request names a Region.
-  CloudShellCommand?: string
+  // The stack parameter values of this connection.
+  Parameters: TemplateParameter[]
+  StackName: string
+  // The AWS quick-create link; set when the request names a Region and the
+  // cluster has a hosted template.
+  QuickCreateUrl?: string
+}
+
+export interface TemplateParameter {
+  ParameterKey: string
+  ParameterValue: string
 }
 
 export interface CreateConnectionInput {

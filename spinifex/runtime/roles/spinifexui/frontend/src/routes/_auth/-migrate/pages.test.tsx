@@ -19,7 +19,7 @@ import {
   STACK_CREATE_MS,
   VERIFY_MS,
 } from "@/lib/migration/mock-client"
-import { cloudShellUrl, MigrationClientContext } from "@/lib/migration/queries"
+import { MigrationClientContext } from "@/lib/migration/queries"
 import { SPIKE_FIXTURE } from "@/lib/migration/spike-fixture"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
@@ -78,25 +78,39 @@ describe("migration pages", () => {
   })
 
   describe("ConnectPage", () => {
-    it("makes the connection and shows the CloudShell command", async () => {
+    it("makes the connection and opens quick create only after a region is chosen", async () => {
       const user = userEvent.setup()
 
       renderPage(<ConnectPage />)
       await expect(screen.findByText(ROLES_NOTE)).resolves.toBeVisible()
       await user.click(await screen.findByTestId("connect-aws"))
 
-      await expect(
-        screen.findByTestId("cloudshell-command"),
-      ).resolves.toHaveTextContent("us-east-1")
+      const open = await screen.findByTestId("open-quick-create")
 
+      expect(open).toBeDisabled()
+      expect(screen.getByLabelText("Connection code")).toBeInTheDocument()
+
+      await user.click(screen.getByRole("combobox", { name: "AWS region" }))
+      await user.click(await screen.findByText("Sydney (ap-southeast-2)"))
+      await vi.waitFor(() => {
+        expect(open).toBeEnabled()
+      })
       expect(window.open).not.toHaveBeenCalled()
-      await user.click(screen.getByTestId("open-cloudshell"))
-      expect(window.open).toHaveBeenCalledWith(
-        cloudShellUrl("us-east-1"),
+
+      await user.click(open)
+
+      const [url, target, features] =
+        vi.mocked(window.open).mock.calls.at(0) ?? []
+
+      const link = new URL(String(url))
+
+      expect(link.host).toBe("ap-southeast-2.console.aws.amazon.com")
+      expect(link.hash).toContain("#/stacks/quickcreate?")
+      expect(link.hash).toContain("param_CaCertificateBody=")
+      expect([target, features]).toStrictEqual([
         "_blank",
         "noopener,noreferrer",
-      )
-      expect(screen.getByLabelText("Connection code")).toBeInTheDocument()
+      ])
     })
 
     it("keeps the console steps in the fallback", async () => {

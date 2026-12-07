@@ -39,6 +39,13 @@ var codeErrors = map[string]error{
 	"RequestTimeout":             objectprovider.ErrUnavailable,
 }
 
+// KnownErrorCode reports whether code is an S3 error code that the store
+// maps, so that it is safe to show.
+func KnownErrorCode(code string) bool {
+	_, ok := codeErrors[code]
+	return ok
+}
+
 // mapError wraps err with the matching sentinel and keeps err for its text.
 // An error after the caller stopped ctx stays as it is. An error with no
 // response, such as a refused connection or a transport timeout, is ErrUnavailable.

@@ -239,6 +239,13 @@ func (s *Store) GetObject(ctx context.Context, req objectprovider.GetObjectReque
 		cancel()
 		return nil, mapError(ctx, err)
 	}
+	// S3 always returns the ETag of the object it reads; a 2xx without one
+	// may be a proxy reply that holds no object.
+	if aws.ToString(out.ETag) == "" {
+		_ = out.Body.Close()
+		cancel()
+		return nil, errReadNoETag
+	}
 	return &objectprovider.GetObjectResponse{
 		Object: objectprovider.Object{
 			Key:          req.Key,
@@ -301,6 +308,11 @@ func (s *Store) PutObject(ctx context.Context, req objectprovider.PutObjectReque
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
+	// S3 always returns the ETag of a stored object; a 2xx without one may
+	// come from a proxy that never forwarded the write.
+	if aws.ToString(out.ETag) == "" {
+		return nil, errNoETag
+	}
 	return &objectprovider.PutObjectResponse{ETag: aws.ToString(out.ETag), VersionID: aws.ToString(out.VersionId)}, nil
 }
 
@@ -348,7 +360,10 @@ func (s *Store) ListObjects(ctx context.Context, req objectprovider.ListObjectsR
 	if req.MaxKeys > 0 {
 		in.MaxKeys = aws.Int32(req.MaxKeys)
 	}
-	out, err := s.client.ListObjectsV2(ctx, in)
+	out, err := s.client.ListObjectsV2(ctx, in, requireListing("ListBucketResult"))
+	if errors.Is(err, errNoListing) {
+		return nil, fmt.Errorf("list objects in %s: %w", req.Bucket, errNoListing)
+	}
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
@@ -432,7 +447,10 @@ func (s *Store) ListBuckets(ctx context.Context, req objectprovider.ListBucketsR
 	out, err := s.client.ListBuckets(ctx, &s3.ListBucketsInput{
 		ContinuationToken: optional(req.ContinuationToken),
 		MaxBuckets:        aws.Int32(maxBuckets),
-	})
+	}, requireListing(bucketListing))
+	if errors.Is(err, errNoListing) {
+		return nil, fmt.Errorf("list buckets: %w", errNoListing)
+	}
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
@@ -458,7 +476,7 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 	probeCtx, cancel := context.WithTimeout(ctx, s.statusTimeout)
 	defer cancel()
 	start := time.Now()
-	_, err := s.client.ListBuckets(probeCtx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)}, noRetry, requireListing)
+	_, err := s.client.ListBuckets(probeCtx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)}, noRetry, requireListing(bucketListing))
 	status.Latency = time.Since(start)
 	if err == nil {
 		return status, nil
@@ -480,22 +498,38 @@ func (s *Store) GetStatus(ctx context.Context, _ objectprovider.GetStatusRequest
 	return status, nil
 }
 
-// errNoListing is a 2xx ListBuckets reply with no bucket listing, as a proxy
-// gives for a route it does not serve. The SDK decodes it as an empty listing.
-var errNoListing = errors.New("the reply holds no bucket listing")
+// errNoListing is a 2xx listing reply with no listing, as a proxy gives for a
+// route it does not serve. The SDK decodes it as an empty, final page.
+var errNoListing = errors.New("the store answered with no listing")
+
+// errNoETag is a 2xx PutObject reply with no ETag, so the write is not known
+// to have reached the store.
+var errNoETag = errors.New("the store answered the write with no ETag")
+
+// errReadNoETag is a 2xx GetObject reply with no ETag, so the body is not
+// known to be the object.
+var errReadNoETag = errors.New("the store answered the read with no ETag")
+
+// bucketListing is the root element of a ListBuckets reply.
+const bucketListing = "ListAllMyBucketsResult"
 
 // maxListingPeek bounds the bytes read to find the first element of a reply.
 const maxListingPeek = 64 << 10
 
-// requireListing fails a 2xx ListBuckets reply whose first XML element is not
-// ListAllMyBucketsResult, before the SDK decodes it.
-func requireListing(o *s3.Options) {
-	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
-		return stack.Deserialize.Insert(middleware.DeserializeMiddlewareFunc("RequireListing", checkListing), "OperationDeserializer", middleware.After)
-	})
+// requireListing fails a 2xx listing reply whose first XML element is not
+// root, before the SDK decodes it.
+func requireListing(root string) func(*s3.Options) {
+	check := func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+		return checkListing(ctx, in, next, root)
+	}
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Deserialize.Insert(middleware.DeserializeMiddlewareFunc("RequireListing", check), "OperationDeserializer", middleware.After)
+		})
+	}
 }
 
-func checkListing(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+func checkListing(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler, want string) (middleware.DeserializeOutput, middleware.Metadata, error) {
 	out, md, err := next.HandleDeserialize(ctx, in)
 	resp, ok := out.RawResponse.(*smithyhttp.Response)
 	if err != nil || !ok || resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -514,7 +548,7 @@ func checkListing(ctx context.Context, in middleware.DeserializeInput, next midd
 			root = start.Name.Local
 		}
 	}
-	if root != "ListAllMyBucketsResult" {
+	if root != want {
 		_ = resp.Body.Close()
 		return out, md, errNoListing
 	}

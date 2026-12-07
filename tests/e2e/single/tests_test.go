@@ -37,6 +37,12 @@ func TestAccountVersionedBucketTeardown(t *testing.T) {
 	runAccountVersionedBucketTeardown(t, requireSingleNodeFixture(t))
 }
 
+// Owns every bucket it creates, as the system account, and removes them.
+func TestS3DumpLoad(t *testing.T) {
+	t.Parallel()
+	runS3DumpLoad(t, requireSingleNodeFixture(t))
+}
+
 // Reaches the public internet rather than the cluster: it asks whether the
 // upstreams our image catalog names are still publishing what it claims.
 func TestImageCatalogReachable(t *testing.T) {

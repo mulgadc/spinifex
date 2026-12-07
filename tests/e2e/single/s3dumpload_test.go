@@ -208,14 +208,11 @@ func runS3DumpLoad(t *testing.T, fix *Fixture) {
 	assert.Equal(t, "Loaded 1 objects, skipped 0, created 1 buckets.\n", res.stdout)
 	logListing(t, cli, slashCopy)
 
-	harness.Step(t, "8. spx admin s3 status, and the deprecated spx admin storage status")
+	harness.Step(t, "8. spx admin s3 status")
 	status := runSpx(t, nil, "admin", "s3", "status")
 	assert.Equal(t, 0, status.code, "the store is healthy")
-	assert.Contains(t, status.stdout, "Health:")
-	legacy := runSpx(t, nil, "admin", "storage", "status")
-	assert.Equal(t, status.code, legacy.code, "the deprecated command keeps its exit status")
-	assert.Equal(t, "spx admin storage status is deprecated; use spx admin s3 status\n", legacy.stderr, "the note is on stderr only")
-	assert.NotContains(t, legacy.stdout, "deprecated")
+	assert.Contains(t, status.stdout, "Provider:  predastore\n")
+	assert.Contains(t, status.stdout, "Cluster Health:  Healthy\n")
 }
 
 // writeSlashArchive dumps a bucket with the keys "dir/" and "dir/file" from an

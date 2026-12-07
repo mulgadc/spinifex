@@ -1,6 +1,9 @@
 package s3dump
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -72,14 +75,26 @@ type ObjectInfo struct {
 }
 
 // ObjectRecord follows each body: its size and SHA-256 as written, and the
-// object data.
+// object data with the SHA-256 of its JSON encoding.
 type ObjectRecord struct {
 	ObjectInfo
 
-	Bucket string `json:"bucket"`
-	Key    string `json:"key"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+	Bucket     string `json:"bucket"`
+	Key        string `json:"key"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+	InfoSHA256 string `json:"info_sha256"`
+}
+
+// infoSum is the SHA-256 of the JSON encoding of info. Map keys encode in
+// sorted order, so a decoded copy of info gives the same sum.
+func infoSum(info ObjectInfo) (string, error) {
+	b, err := json.Marshal(info)
+	if err != nil {
+		return "", fmt.Errorf("encode object data: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // End is the last entry: the count of object bodies and the skipped objects.

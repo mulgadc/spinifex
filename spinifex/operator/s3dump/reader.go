@@ -189,6 +189,10 @@ func (o *Object) verify() (*ObjectRecord, error) {
 		return nil, fmt.Errorf("%w: object %d (%s/%s) has %d bytes with SHA-256 %s, record has %d bytes with %s",
 			ErrChecksum, o.Index, o.Bucket, o.Key, o.n, sum, rec.Size, rec.SHA256)
 	}
+	if infoSHA, err := infoSum(rec.ObjectInfo); err != nil || infoSHA != rec.InfoSHA256 {
+		return nil, fmt.Errorf("%w: object %d (%s/%s) has content type and metadata that do not match their record checksum",
+			ErrChecksum, o.Index, o.Bucket, o.Key)
+	}
 	if rec.Bucket != o.Bucket || rec.Key != o.Key {
 		return nil, fmt.Errorf("%w: object %d is %s/%s in the manifest and %s/%s in its record",
 			ErrCorrupt, o.Index, o.Bucket, o.Key, rec.Bucket, rec.Key)

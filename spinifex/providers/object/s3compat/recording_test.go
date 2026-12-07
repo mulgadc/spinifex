@@ -486,3 +486,38 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 	assert.NotEqual(t, objectprovider.HealthHealthy, status.Health)
 	assert.Empty(t, other.all(), "signed headers must not reach another origin")
 }
+
+func TestListingsNeedTheirRootElement(t *testing.T) {
+	const objectsPage = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><Contents><Key>a</Key><Size>1</Size></Contents></ListBucketResult>`
+	for _, body := range []string{"", "<html><body>welcome</body></html>"} {
+		_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if r.URL.Query().Get("continuation-token") == "" && r.URL.Query().Has("list-type") {
+				_, _ = io.WriteString(w, objectsPage)
+				return
+			}
+			_, _ = io.WriteString(w, body)
+		})
+		store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+		first, err := store.ListObjects(t.Context(), objectprovider.ListObjectsRequest{Bucket: "b"})
+		require.NoError(t, err)
+		require.Len(t, first.Objects, 1)
+		_, err = store.ListObjects(t.Context(), objectprovider.ListObjectsRequest{Bucket: "b", ContinuationToken: first.NextContinuationToken})
+		require.Error(t, err, "a continuation page with no listing is not an empty final page: %q", body)
+		_, err = store.ListBuckets(t.Context(), objectprovider.ListBucketsRequest{})
+		require.Error(t, err, "a bucket listing with no listing is not an empty account: %q", body)
+		assert.NotContains(t, err.Error(), strings.TrimPrefix(endpoint, "http://"))
+	}
+}
+
+func TestPutObjectWithNoETagIsNotWritten(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+	_, err := store.PutObject(t.Context(), objectprovider.PutObjectRequest{Bucket: "b", Key: "k", Body: strings.NewReader("x"), Size: 1})
+	require.Error(t, err)
+	for _, refusal := range []error{objectprovider.ErrAccessDenied, objectprovider.ErrInvalidArgument, objectprovider.ErrNoSuchBucket, objectprovider.ErrUnsupportedOperation, objectprovider.ErrPreconditionFailed} {
+		assert.NotErrorIs(t, err, refusal, "the write may have landed, so it is not a refusal")
+	}
+}

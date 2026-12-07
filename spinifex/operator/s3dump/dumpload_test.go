@@ -421,6 +421,34 @@ func TestLoadStopsBeforeACorruptObject(t *testing.T) {
 	}
 }
 
+func TestLoadStopsBeforeAnObjectWithChangedMetadata(t *testing.T) {
+	src := newStore()
+	mkBucket(t, src, "alpha")
+	for i := range 4 {
+		put(t, src, "alpha", fmt.Sprintf("k%d", i+1), []byte("body"), "text/plain", map[string]string{"owner": "alice"})
+	}
+	data := dump(t, src, dumpOpts("s3://alpha"), false)
+	for name, change := range map[string][2]string{
+		"user metadata": {`"alice"`, `"alicf"`},
+		"content type":  {`"text/plain"`, `"text/plaio"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			edited := rewriteTar(t, data, func(entry string, body []byte) ([]byte, bool) {
+				if entry == "objects/000000003.json" {
+					require.Equal(t, 1, bytes.Count(body, []byte(change[0])))
+					body = bytes.Replace(body, []byte(change[0]), []byte(change[1]), 1)
+				}
+				return body, true
+			})
+			dst := newStore()
+			rep, err := load(t.Context(), t, dst, bytes.NewReader(edited), s3dump.LoadOptions{ReportDir: t.TempDir()})
+			require.ErrorIs(t, err, s3dump.ErrChecksum)
+			assert.Equal(t, []string{"alpha/k1", "alpha/k2"}, writtenKeys(rep))
+			assert.NotContains(t, contents(t, dst)["alpha"], "k3", "the object with changed metadata is not written")
+		})
+	}
+}
+
 func readReport(t *testing.T, rep *s3dump.LoadReport) s3dump.LoadReport {
 	t.Helper()
 	require.NotEmpty(t, rep.ReportPath)
@@ -573,6 +601,20 @@ func TestLoadErrorHidesAStoreMessage(t *testing.T) {
 		assert.NotContains(t, msg, "tok3n")
 	}
 	assert.Empty(t, saved.Uncertain, "a refused write is not uncertain")
+}
+
+func TestLoadErrorHidesAnUnknownStoreCode(t *testing.T) {
+	data := singleBucket(t)
+	dst := &hookStore{ObjectStore: newStore(), onPut: func(int64, objectprovider.PutObjectRequest) error {
+		return &smithy.GenericAPIError{Code: "https://proxy.example/tok3n/alpha", Message: "denied"}
+	}}
+	rep, err := load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{ReportDir: t.TempDir()})
+	require.Error(t, err)
+	saved := readReport(t, rep)
+	for _, msg := range []string{err.Error(), saved.Error} {
+		assert.Contains(t, msg, "(error code hidden)")
+		assert.NotContains(t, msg, "tok3n")
+	}
 }
 
 func TestContextReaderStopsABlockedRead(t *testing.T) {

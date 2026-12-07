@@ -100,7 +100,7 @@ Load runs in two passes.
 
 Use `--dry-run` to stop after pass 1. Load prints the buckets to create, the objects to write and the objects to skip.
 
-**Pass 2 writes.** Load creates each missing bucket before it writes an object. Then it writes each object only when its body matches the size and SHA-256 in the archive. Each write is conditional (`If-None-Match: *`), so load does not replace an object that another client writes after pass 1. If that occurs, load stops, or skips the key with `--skip-existing`.
+**Pass 2 writes.** Load creates each missing bucket before it writes an object. Then it writes each object only when its body matches the size and SHA-256 in the archive, and its content type and user metadata match their SHA-256. Each write is conditional (`If-None-Match: *`), so load does not replace an object that another client writes after pass 1. If that occurs, load stops, or skips the key with `--skip-existing`.
 
 When the archive is complete and every object is written or skipped, load prints the counts:
 
@@ -160,7 +160,11 @@ A key is in `uncertain` when its write failed and the store did not refuse it, f
 Use the report to continue or to undo the load:
 
 - **To continue,** correct the cause and run the same load again with `--skip-existing`. Load skips the keys that it wrote before and writes the remaining keys.
-- **To undo,** delete the keys in `written`, then the buckets in `created_buckets`. Before you delete a key, make sure that its ETag (or its version ID in a versioned bucket) is the value in the report. If the value is different, another client replaced the object, and the object is not yours to delete. Do not delete an `uncertain` key because of the report. Delete it only when you have other proof that the load wrote it, for example the object's content and the store's access log.
+- **To undo,** delete the keys in `written`, then the buckets in `created_buckets`. A matching ETag does not prove that an object is the one load wrote: another client can write the same body with other metadata, and the ETag is the same.
+  - In a versioned bucket, delete the version ID in the report (`aws s3api delete-object --version-id`). This deletes only the object that load wrote.
+  - In an unversioned bucket that load created (in `created_buckets`), delete the keys only when no other client had access to the bucket after the load started.
+  - In an unversioned bucket that existed before the load, the report cannot show that a key still holds the object that load wrote. Delete the key only when you have other proof, for example the store's access log.
+  - Do not delete an `uncertain` key because of the report. Delete it only when you have other proof that the load wrote it.
 
 ## Filters
 
@@ -241,7 +245,7 @@ An archive is a POSIX tar stream. With compression, one zstd stream holds the fu
 | --- | --- |
 | `manifest.json` | The format version (`1`), the source, the filters, the creation time, the `spx` version, the buckets, and each selected object with its index, bucket, key and size at list time |
 | `objects/000000001` | The body of object 1 |
-| `objects/000000001.json` | The bucket, key, size, SHA-256, ETag, content type, user metadata and last modified time of object 1, as dump read it |
+| `objects/000000001.json` | The bucket, key, size, SHA-256, ETag, content type, user metadata and last modified time of object 1, as dump read it, and the SHA-256 of the ETag, content type, user metadata and last modified time |
 | `objects/000000002`, ... | The next objects, in manifest order |
 | `end.json` | The count of objects written, and each skipped object with the reason |
 
@@ -261,7 +265,7 @@ Load reports any other archive as incomplete or corrupt.
 
 - **One account.** `ListBuckets` returns the buckets of your credential's account only. Load creates buckets in the account of the loading credential. To copy more than one account, do one dump for each account.
 - **Current objects only.** An archive holds the current version of each object, its content type and its user metadata. It holds no earlier versions, versioning state, bucket policies, ACLs, tags, lifecycle rules or encryption settings.
-- **5 GiB on AWS.** Load writes each object with one `PutObject`. AWS accepts at most 5 GiB in one `PutObject`, so a larger object stops the load with the S3 error. Predastore has no such limit.
+- **5 GiB for each object.** Load writes each object with one `PutObject`. AWS and Predastore each accept at most 5 GiB in one `PutObject`, so a larger object stops the load with the S3 error. Use `--exclude` to load the other objects.
 - **Keys that end in `/`.** Predastore writes the key `dir/` as `dir`. Load refuses an archive that selects a key that ends in `/`, before it writes anything. Add `--exclude "*/"` to load the other keys. With `--endpoint-url`, load cannot find the type of the store, so it also refuses these keys. If you know that the endpoint keeps the final `/`, for example AWS S3, add `--endpoint-keeps-trailing-slash` to load them. On this cluster's Predastore, load always refuses them.
 - **Memory.** Dump and load keep the object list in memory, about 200 bytes for each object.
 

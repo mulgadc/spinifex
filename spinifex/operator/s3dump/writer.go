@@ -79,7 +79,11 @@ func (w *Writer) WriteObject(index int, size int64, body io.Reader, info ObjectI
 		return nil, w.fail(fmt.Errorf("object %d: body is longer than %d bytes", index, size))
 	}
 	o := w.byIndex[index]
-	rec := ObjectRecord{Bucket: o.Bucket, Key: o.Key, Size: size, SHA256: hex.EncodeToString(h.Sum(nil)), ObjectInfo: info}
+	infoSHA, err := infoSum(info)
+	if err != nil {
+		return nil, w.fail(fmt.Errorf("object %d: %w", index, err))
+	}
+	rec := ObjectRecord{Bucket: o.Bucket, Key: o.Key, Size: size, SHA256: hex.EncodeToString(h.Sum(nil)), InfoSHA256: infoSHA, ObjectInfo: info}
 	if err := w.writeJSON(recordName(index), rec); err != nil {
 		return nil, w.fail(fmt.Errorf("object %d: %w", index, err))
 	}

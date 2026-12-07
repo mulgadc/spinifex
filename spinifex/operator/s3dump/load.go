@@ -385,9 +385,6 @@ func loadObject(ctx context.Context, store objectprovider.ObjectStore, obj *Obje
 		_ = os.Remove(spool.Name())
 	}()
 	if _, err := io.Copy(spool, obj.Body); err != nil {
-		if _, verr := obj.Verify(); verr != nil {
-			return verr
-		}
 		return fmt.Errorf("spool %s/%s: %w", p.SourceBucket, p.Key, err)
 	}
 	rec, err := obj.Verify()

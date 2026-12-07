@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -98,8 +99,16 @@ func runS3Load(cmd *cobra.Command, args []string) error {
 
 func s3Dump(cmd *cobra.Command, args []string) error {
 	filters := takeFilters(&dumpFilters)
-	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	output, _ := cmd.Flags().GetString("output")
+	toStdout := output == "-"
+	// Only a file dump has a temporary file to remove on a signal. A dump to
+	// stdout keeps the default handling, so a signal stops it on a blocked pipe.
+	ctx := cmd.Context()
+	if !toStdout {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+	}
 
 	uri := "s3://"
 	if len(args) == 1 {
@@ -109,11 +118,9 @@ func s3Dump(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	output, _ := cmd.Flags().GetString("output")
 	noCompress, _ := cmd.Flags().GetBool("no-compress")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	stdout := cmd.OutOrStdout()
-	toStdout := output == "-"
 	if toStdout && !dryRun && isTerminal(stdout) {
 		return errors.New("stdout is a terminal; write the archive with -o <file> or a pipe")
 	}

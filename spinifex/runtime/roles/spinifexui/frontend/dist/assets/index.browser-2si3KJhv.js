@@ -1,0 +1,1 @@
+import"./aws-client-B4MvCPBV.js";export{t as EventStreamSerde,r as eventStreamSerdeProvider}from"./index.browser-CM1XaDBt.js";

@@ -1,0 +1,1 @@
+import{Tt as e}from"./schemas-hIkqyn5s.js";function t(t){return e(t.defaultTagName??`div`,t,t)}export{t};

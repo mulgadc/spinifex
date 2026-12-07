@@ -1,7 +1,12 @@
 package s3dump
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"io"
+	"net"
 	"net/url"
 	"strings"
 
@@ -19,6 +24,9 @@ func RedactError(err error) error {
 	}
 	msg := err.Error()
 	if ue, ok := errors.AsType[*url.Error](err); ok {
+		if cause := ue.Err; cause != nil && cause.Error() != "" && !safeTransportCause(cause) {
+			msg = strings.ReplaceAll(msg, cause.Error(), "(transport detail hidden)")
+		}
 		msg = strings.ReplaceAll(msg, ue.URL, redactURL(ue.URL))
 	}
 	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
@@ -60,6 +68,29 @@ type redactedError struct {
 
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
+
+// safeTransportCause reports whether a transport error names only addresses,
+// hosts or certificates. Any other cause, such as a bad redirect Location,
+// can quote a URL and is hidden.
+func safeTransportCause(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	return false
+}
 
 // redactURL keeps only the scheme and host of a URL.
 func redactURL(raw string) string {

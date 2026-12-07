@@ -587,6 +587,22 @@ func TestLoadErrorHidesTheEndpointPath(t *testing.T) {
 	assert.ErrorAs(t, err, &ue, "callers can still inspect the transport error")
 }
 
+func TestLoadErrorHidesABadRedirectLocation(t *testing.T) {
+	data := singleBucket(t)
+	badLocation := errors.New(`failed to parse Location header "https://proxy.example/tok3n/%zz": invalid URL escape "%zz"`)
+	dst := &hookStore{ObjectStore: newStore(), onPut: func(_ int64, req objectprovider.PutObjectRequest) error {
+		return &url.Error{Op: "Put", URL: "https://proxy.example:8443/" + req.Bucket + "/" + req.Key, Err: badLocation}
+	}}
+	rep, err := load(t.Context(), t, dst, bytes.NewReader(data), s3dump.LoadOptions{ReportDir: t.TempDir()})
+	require.ErrorIs(t, err, badLocation)
+	saved := readReport(t, rep)
+	for _, msg := range []string{err.Error(), saved.Error} {
+		assert.Contains(t, msg, "https://proxy.example:8443")
+		assert.Contains(t, msg, "(transport detail hidden)")
+		assert.NotContains(t, msg, "tok3n")
+	}
+}
+
 func TestLoadErrorHidesAStoreMessage(t *testing.T) {
 	data := singleBucket(t)
 	dst := &hookStore{ObjectStore: newStore(), onPut: func(int64, objectprovider.PutObjectRequest) error {

@@ -84,8 +84,9 @@ gate() {
     [ -s "$CELL_START" ] || die "no cell start was recorded; the start step did not run"
     systemctl is-active --quiet auditd || die "auditd is not running, so no denial would be logged"
 
-    since=$(LC_ALL=C date -d "@$(cat "$CELL_START")" '+%m/%d/%Y %H:%M:%S')
-    until=$(LC_ALL=C date '+%m/%d/%Y %H:%M:%S')
+    # ausearch reads the date with the locale's %x, a two-digit year in C.
+    since=$(LC_ALL=C date -d "@$(cat "$CELL_START")" '+%x %T')
+    until=$(LC_ALL=C date '+%x %T')
     # Without --input-logs, ausearch over SSH reads the channel and never returns.
     # shellcheck disable=SC2086  # each timestamp is a date word and a time word
     out=$(LC_ALL=C ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts $since -te $until 2>&1)

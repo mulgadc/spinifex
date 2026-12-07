@@ -297,15 +297,16 @@ func svirtRerunSetup(t *testing.T) {
 	require.NoErrorf(t, err, "setup.sh SETUP_STAGES=selinux: %s", out)
 }
 
-// svirtDiskIO writes, syncs and reads back data on the guest's root disk with
-// direct I/O, so each block goes through QEMU to the volume.
+// svirtDiskIO writes and syncs data on the guest's root disk, drops the guest
+// page cache and reads it back, so each block goes through QEMU to the volume.
+// It uses no O_DIRECT: the guest's Rust dd uses buffers that O_DIRECT refuses.
 func svirtDiskIO(t *testing.T, fix *Fixture, id, keyPath string) {
 	t.Helper()
 	tgt := harness.SSHTarget{User: "ubuntu", Host: instancePublicIP(t, fix, id), Port: 22, KeyPath: keyPath}
 	const script = "set -e; f=/var/tmp/svirt-io; " +
-		"dd if=/dev/urandom of=$f.src bs=1M count=8 status=none; " +
-		"dd if=$f.src of=$f bs=1M oflag=direct,sync status=none; " +
-		"cmp $f.src <(dd if=$f bs=1M iflag=direct status=none); rm -f $f $f.src; echo ok"
+		"head -c 8388608 /dev/urandom >$f.src; cp $f.src $f; sync; " +
+		"echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; " +
+		"cmp $f.src $f; rm -f $f $f.src; echo ok"
 	out, err := harness.GuestExecRetrying(tgt, "bash -c '"+script+"'", 30*time.Second, 5*time.Minute, 5*time.Second)
 	require.NoErrorf(t, err, "disk I/O in guest %s: %s", id, out)
 	require.Contains(t, out, "ok")
@@ -352,10 +353,11 @@ func svirtLevelOf(ctx string) string {
 	return parts[3]
 }
 
-// auditTimestamp is the node's time in the form ausearch -ts reads.
+// auditTimestamp is the node's time in the form ausearch -ts reads: the
+// locale's %x date, which has a two-digit year in the C locale.
 func auditTimestamp(t *testing.T) string {
 	t.Helper()
-	out, err := exec.Command("env", "LC_ALL=C", "date", "+%m/%d/%Y %H:%M:%S").Output()
+	out, err := exec.Command("env", "LC_ALL=C", "date", "+%x %T").Output()
 	require.NoError(t, err, "date")
 	return strings.TrimSpace(string(out))
 }

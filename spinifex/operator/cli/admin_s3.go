@@ -237,8 +237,8 @@ func renderObjectStatus(w io.Writer, status *objectprovider.Status) error {
 	return nil
 }
 
-// emptyTableText replaces the header of a table with no rows, where the
-// storage status command printed a sentence in its place.
+// emptyTableText replaces the header of a table with no rows with a sentence,
+// as scripts that parse the output expect.
 var emptyTableText = map[string]string{"Blob Nodes": "No blob nodes configured."}
 
 // renderStatusSection prints the title when withTitle is set, then the fields

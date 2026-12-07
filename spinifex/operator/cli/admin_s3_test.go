@@ -3,15 +3,21 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	operatorv1 "github.com/mulgadc/spinifex/contracts/operator/v1"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
 	"github.com/mulgadc/spinifex/spinifex/operator/admin"
 	"github.com/mulgadc/spinifex/spinifex/operator/cli"
@@ -21,7 +27,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const storageDeprecationNote = "spx admin storage status is deprecated; use spx admin s3 status\n"
+// storageStatusBody is a GetStorageStatus gateway reply with metas and one blob node.
+func storageStatusBody(t *testing.T, metas []admin.MetaNodeStatus) string {
+	t.Helper()
+	out := admin.StorageStatusOutput{
+		Encoding:  admin.StorageEncodingOutput{Type: "Reed-Solomon", DataShards: 2, ParityShards: 1},
+		MetaNodes: metas,
+		BlobNodes: []operatorv1.StorageBlobNode{{ID: 1, Host: "10.0.0.1", Port: 9991}},
+	}
+	b, err := json.Marshal(out)
+	require.NoError(t, err)
+	return string(b)
+}
+
+// tableRow returns the line of the meta node table whose first column is id.
+func tableRow(t *testing.T, rendered, id string) []string {
+	t.Helper()
+	inMeta := false
+	for line := range strings.SplitSeq(rendered, "\n") {
+		switch {
+		case line == "Meta Nodes":
+			inMeta = true
+		case line == "Blob Nodes":
+			inMeta = false
+		case inMeta:
+			if fields := strings.Fields(line); len(fields) > 0 && fields[0] == id {
+				return fields
+			}
+		}
+	}
+	t.Fatalf("no meta node row %s in:\n%s", id, rendered)
+	return nil
+}
 
 // withNodeConfig points the CLI at path as this node's config for one test.
 func withNodeConfig(t *testing.T, path string) {
@@ -62,8 +99,8 @@ func degradedCluster() *predastore.ClusterStatus {
 	return c
 }
 
-// storageStatusGolden is the output of spx admin storage status for
-// degradedCluster before spx admin s3 status existed.
+// storageStatusGolden is the Predastore section for degradedCluster, in the
+// format that the upgrade health gate and the operator collection parse.
 const storageStatusGolden = `Encoding:        Reed-Solomon RS(2,1)
 Meta Nodes:      3
 Blob Nodes:      1
@@ -80,9 +117,9 @@ NODE  HOST      PORT
 1     10.0.0.1  9991
 `
 
-// The Predastore section of s3 status, and the deprecated storage status, print
-// what storage status printed for the same input before s3 status existed.
-func TestS3StatusPredastoreSectionMatchesStorageStatus(t *testing.T) {
+// The Predastore section of s3 status keeps the lines and tables that scripts
+// parse, for each cluster shape.
+func TestS3StatusPredastoreSectionFormat(t *testing.T) {
 	noBlobs := leaderCluster()
 	noBlobs.BlobNodes = nil
 	tests := []struct {
@@ -138,10 +175,6 @@ NODE  HOST          PORT
 			_, section, found := strings.Cut(s3Out.String(), "\nPredastore\n")
 			require.True(t, found, "no Predastore section in:\n%s", s3Out.String())
 			assert.Equal(t, tc.golden, section)
-
-			var storageOut bytes.Buffer
-			require.NoError(t, cli.StorageStatus(t.Context(), "https://gateway.invalid", fixedSource(tc.cluster, nil), &storageOut))
-			assert.Equal(t, tc.golden, storageOut.String())
 		})
 	}
 }
@@ -172,15 +205,6 @@ func TestS3StatusExitStatusFollowsHealth(t *testing.T) {
 			}
 		})
 	}
-}
-
-// The deprecated command fails only when it cannot read the status, with the
-// source's own error text.
-func TestStorageStatusUnavailableIsError(t *testing.T) {
-	var buf bytes.Buffer
-	err := cli.StorageStatus(t.Context(), "https://gateway.invalid", fixedSource(nil, errors.New("AccessDenied: no")), &buf)
-	require.EqualError(t, err, "AccessDenied: no")
-	assert.Empty(t, buf.String())
 }
 
 // clusterNode makes this node's config one whose AWS gateway is gatewayURL and
@@ -215,7 +239,9 @@ secretkey = "predastore-secret"
 	withNodeConfig(t, path)
 }
 
-func TestStorageStatusOnNodeKeepsStdoutAndExitStatus(t *testing.T) {
+// On a node, s3 status signs the GetStorageStatus action for the node's region
+// and exits non-zero for a degraded cluster after printing the Predastore section.
+func TestS3StatusOnNodeSignsTheGatewayRequest(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
 
@@ -229,23 +255,91 @@ func TestStorageStatusOnNodeKeepsStdoutAndExitStatus(t *testing.T) {
 	clusterNode(t, srv.URL, ca)
 
 	var stdout, stderr bytes.Buffer
-	err := cli.ExecuteRootIO([]string{"admin", "storage", "status", "--ca-bundle", ca}, &stdout, &stderr)
-	require.NoError(t, err, "a Degraded cluster is read, so the command succeeds")
-	assert.Equal(t, storageStatusGolden, stdout.String())
-	assert.Equal(t, storageDeprecationNote, stderr.String())
-	assert.Contains(t, got.Header.Get("Authorization"), "/us-west-1/spinifex/aws4_request")
-
-	stdout.Reset()
-	stderr.Reset()
-	err = cli.ExecuteRootIO([]string{"admin", "s3", "status", "--ca-bundle", ca}, &stdout, &stderr)
+	err := cli.ExecuteRootIO([]string{"admin", "s3", "status", "--ca-bundle", ca}, &stdout, &stderr)
 	require.Error(t, err, "s3 status fails for a degraded cluster")
+	assert.Contains(t, got.Header.Get("Authorization"), "/us-west-1/spinifex/aws4_request")
 	assert.Contains(t, stdout.String(), "Endpoint:  https://127.0.0.1:1\n")
 	assert.True(t, strings.HasSuffix(stdout.String(), "\nPredastore\n"+storageStatusGolden), stdout.String())
 	assert.Empty(t, stderr.String())
 }
 
-// On a node, s3 status reports a gateway refusal by its code and HTTP status
-// only, because the message can hold a signed URL.
+// s3 status sends the console's own request, the signed spinifex
+// GetStorageStatus action, and prints each meta node's raft state from it.
+func TestS3StatusRendersMetaNodeRaftState(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+
+	response := storageStatusBody(t, []admin.MetaNodeStatus{
+		{ID: 1, Host: "10.0.0.1", Port: 6660, Healthy: true, State: "Leader", Leader: "1", Term: "4", CommitIdx: "120", AppliedIdx: "119", IsLeader: true},
+		{ID: 2, Host: "10.0.0.2", Port: 6660, Healthy: true, State: "Follower", Leader: "1", Term: "4", CommitIdx: "120", AppliedIdx: "120"},
+		{ID: 3, Host: "10.0.0.3", Port: 6660},
+	})
+	var got http.Request
+	var gotBody string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got, gotBody = *r, string(b)
+		_, _ = w.Write([]byte(response))
+	}))
+	t.Cleanup(srv.Close)
+
+	var buf bytes.Buffer
+	err := cli.S3StatusRemote(t.Context(), cli.AdminTarget(srv.URL+"/", "us-west-1", writeServerCA(t, srv)), &buf)
+	require.EqualError(t, err, "object store health is degraded")
+
+	assert.Equal(t, http.MethodPost, got.Method)
+	assert.Equal(t, "/", got.URL.Path)
+	assert.Equal(t, "Action=GetStorageStatus", gotBody)
+	assert.Equal(t, "application/x-www-form-urlencoded; charset=utf-8", got.Header.Get("Content-Type"))
+	bodySum := sha256.Sum256([]byte(gotBody))
+	assert.Equal(t, hex.EncodeToString(bodySum[:]), got.Header.Get("X-Amz-Content-Sha256"), "the signature must cover the body sent")
+
+	out := buf.String()
+	assert.Contains(t, out, "Reed-Solomon RS(2,1)")
+	assert.Contains(t, out, "Cluster Health:  Degraded", "an unreachable meta node degrades the cluster")
+	assert.Equal(t, []string{"1", "10.0.0.1", "6660", "Healthy", "Leader", "1", "4", "120", "119"}, tableRow(t, out, "1"))
+	assert.Equal(t, []string{"2", "10.0.0.2", "6660", "Healthy", "Follower", "1", "4", "120", "120"}, tableRow(t, out, "2"))
+	assert.Equal(t, []string{"3", "10.0.0.3", "6660", "Unreachable", "-", "-", "-", "-", "-"}, tableRow(t, out, "3"))
+}
+
+// Cluster health follows the console: every node must answer, and every node
+// with raft state must agree on one known leader.
+func TestS3StatusClusterHealth(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+
+	tests := []struct {
+		name  string
+		metas []admin.MetaNodeStatus
+		want  string
+	}{
+		{"no meta nodes", nil, "Unknown"},
+		{"one agreed leader", []admin.MetaNodeStatus{
+			{ID: 1, Healthy: true, State: "Leader", Leader: "1"},
+			{ID: 2, Healthy: true, State: "Follower", Leader: "1"},
+		}, "Healthy"},
+		{"readyz-only nodes carry no raft state", []admin.MetaNodeStatus{
+			{ID: 1, Healthy: true}, {ID: 2, Healthy: true},
+		}, "Healthy"},
+		{"split leaders", []admin.MetaNodeStatus{
+			{ID: 1, Healthy: true, State: "Leader", Leader: "1"},
+			{ID: 2, Healthy: true, State: "Leader", Leader: "2"},
+		}, "Degraded"},
+		{"leaderless candidate", []admin.MetaNodeStatus{
+			{ID: 1, Healthy: true, State: "Candidate"},
+		}, "Degraded"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got http.Request
+			srv := newAdminTestServer(t, http.StatusOK, storageStatusBody(t, tc.metas), &got)
+			var buf bytes.Buffer
+			_ = cli.S3StatusRemote(t.Context(), cli.AdminTarget(srv.URL, "us-west-1", writeServerCA(t, srv)), &buf)
+			assert.Contains(t, buf.String(), "Cluster Health:  "+tc.want+"\n")
+		})
+	}
+}
+
 func TestS3StatusOnNodeReturnsGatewayError(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
@@ -293,7 +387,7 @@ func TestS3StatusWithoutNodeConfigNeedsEndpointURL(t *testing.T) {
 	assert.Contains(t, err.Error(), "--endpoint-url")
 }
 
-func TestAdminHelpListsS3AndHidesStorage(t *testing.T) {
+func TestAdminHelpListsS3AndNoStorage(t *testing.T) {
 	var stdout bytes.Buffer
 	require.NoError(t, cli.ExecuteRootIO([]string{"admin", "--help"}, &stdout, &bytes.Buffer{}))
 	var commands []string

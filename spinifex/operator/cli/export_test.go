@@ -15,6 +15,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/preflight"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
+	"github.com/mulgadc/spinifex/spinifex/providers/object/predastore"
 	"github.com/spf13/pflag"
 )
 
@@ -186,19 +187,23 @@ func AdminInitFlagDefault(name string) string {
 	return adminInitCmd.Flags().Lookup(name).DefValue
 }
 
-// GetStorageStatusRemote reads the gateway at target and prints the sections
-// as the Predastore part of spx admin s3 status.
-func GetStorageStatusRemote(ctx context.Context, target adminTarget, w io.Writer) error {
-	return storageStatus(ctx, target.endpoint, gatewayStatusSource(target), w)
+// S3StatusRemote prints spx admin s3 status for a Predastore store whose status
+// comes from the gateway at target.
+func S3StatusRemote(ctx context.Context, target adminTarget, w io.Writer) error {
+	read, readErr := recordStatusError(gatewayStatusSource(target))
+	store, err := predastore.New(ctx, predastore.Config{
+		Host: "https://predastore.invalid", Region: target.region, AccessKey: "AKIATEST", SecretKey: "test", StatusSource: read,
+	})
+	if err != nil {
+		return err
+	}
+	return s3Status(ctx, store, readErr, w)
 }
 
 // S3Status exposes s3Status for testing, with no status source error.
 func S3Status(ctx context.Context, store objectprovider.ObjectStore, w io.Writer) error {
 	return s3Status(ctx, store, nil, w)
 }
-
-// StorageStatus exposes storageStatus for testing.
-var StorageStatus = storageStatus
 
 // ExecuteRoot runs spx with args through cobra, sending cobra's own stderr
 // output to stderr, and returns the command's error.

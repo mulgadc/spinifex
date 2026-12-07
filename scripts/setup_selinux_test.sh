@@ -153,7 +153,8 @@ for rule in '(filecon "/var/lib/spinifex/uefi" dir (system_u object_r virt_image
     '(allow unconfined_service_t spinifex_nbd_t (process (transition)))' \
     '(allow unconfined_service_t spinifex_nbd_t (process2 (nnp_transition)))' \
     '(allow spinifex_nbd_t bin_t (file (entrypoint)))' \
-    '(allow svirt_t spinifex_nbd_t (unix_stream_socket (connectto)))'; do
+    '(allow svirt_t spinifex_nbd_t (unix_stream_socket (connectto)))' \
+    '(dontaudit svirt_t unconfined_service_t (file (read)))'; do
     if grep -qxF "$rule" "$BUILD/selinux/spinifex.cil"; then
         pass "the module has $rule"
     else
@@ -166,6 +167,13 @@ if grep -q 'svirt_t unconfined_service_t (unix_stream_socket' "$BUILD/selinux/sp
     fail "the module lets svirt_t connect to unconfined_service_t"
 else
     pass "the module does not let svirt_t connect to unconfined_service_t"
+fi
+
+# The /proc read of the signalling daemon is hidden, never allowed.
+if grep -q '^(allow svirt_t unconfined_service_t (file' "$BUILD/selinux/spinifex.cil"; then
+    fail "the module lets svirt_t read unconfined_service_t files"
+else
+    pass "the module does not let svirt_t read unconfined_service_t files"
 fi
 
 # The domain that viperblock puts on nbdkit is the one the module declares.

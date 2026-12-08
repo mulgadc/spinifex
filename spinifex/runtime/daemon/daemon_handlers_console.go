@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/base64"
+	"io"
 	"log/slog"
 	"os"
 	"time"
@@ -56,6 +57,25 @@ func (d *Daemon) handleEC2GetConsoleOutput(msg *nats.Msg) {
 	slog.Info("handleEC2GetConsoleOutput completed", "instance_id", instanceID)
 }
 
+// maxConsoleOutput is the AWS limit on the console output one call returns.
+const maxConsoleOutput = 64 * 1024
+
+// readFileTail reads at most limit bytes from the end of the file at path, so
+// the cost does not grow with the file size.
+func readFileTail(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	offset := max(info.Size()-limit, 0)
+	return io.ReadAll(io.NewSectionReader(f, offset, limit))
+}
+
 // readConsoleOutput returns the newest console output of instanceID from the
 // file at logPath on this node, or an empty Output when there is none.
 func readConsoleOutput(instanceID, logPath string) *ec2.GetConsoleOutputOutput {
@@ -72,15 +92,10 @@ func readConsoleOutput(instanceID, logPath string) *ec2.GetConsoleOutputOutput {
 		if err == nil {
 			modTime = info.ModTime()
 
-			data, err := os.ReadFile(logPath)
+			data, err := readFileTail(logPath, maxConsoleOutput)
 			if err != nil {
 				slog.Error("Failed to read console log", "path", logPath, "err", err)
 			} else {
-				// Return last 64KB (AWS limit)
-				const maxConsoleOutput = 64 * 1024
-				if len(data) > maxConsoleOutput {
-					data = data[len(data)-maxConsoleOutput:]
-				}
 				outputData = data
 			}
 		}
@@ -135,11 +150,12 @@ func (d *Daemon) handleEC2GetStoppedConsoleOutput(forward bool) natsHandler {
 				_, isErrPayload := awserrors.ValidateErrorPayload(resp.Data)
 				return outcomeFor(isErrPayload == nil)
 			}
-			// The node that holds the file did not answer: an empty Output would hide captured output.
-			slog.Warn("GetStoppedConsoleOutput: last node did not answer",
+			// The instance exists but the node that holds its file does not answer,
+			// which can be permanent once that node leaves the cluster.
+			slog.Warn("GetStoppedConsoleOutput: last node did not answer, returning empty output",
 				"instance_id", instanceID, "last_node", lastNode, "err", err)
-			respondWithError(d.node, msg, awserrors.ErrorServerInternal)
-			return outcomeForCode(awserrors.ErrorServerInternal)
+			respondWithJSON(d.node, msg, readConsoleOutput(instanceID, ""))
+			return outcomeSuccess
 		}
 
 		respondWithJSON(d.node, msg, readConsoleOutput(instanceID, logPath))

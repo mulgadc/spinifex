@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -48,9 +49,9 @@ func TestHandleEC2GetStoppedConsoleOutput_ForwardsToLastNode(t *testing.T) {
 	assert.Equal(t, id, aws.StringValue(out.InstanceId))
 }
 
-// When the node that holds the file does not answer, the reply is an error and
-// not an empty Output that would hide the captured output.
-func TestHandleEC2GetStoppedConsoleOutput_LastNodeGoneReturnsError(t *testing.T) {
+// When the node that holds the file does not answer, the stopped instance
+// still exists, so the reply is an empty Output and not an error.
+func TestHandleEC2GetStoppedConsoleOutput_LastNodeGoneReturnsEmpty(t *testing.T) {
 	t.Parallel()
 	const id = "i-stopped-console-gone"
 	store := vmmock.New()
@@ -61,7 +62,33 @@ func TestHandleEC2GetStoppedConsoleOutput_LastNodeGoneReturnsError(t *testing.T)
 
 	body, _ := json.Marshal(&ec2.GetConsoleOutputInput{InstanceId: aws.String(id)})
 	reply := requestHandler(t, d.natsConn, "test.stoppedconsole.gone", asMsgHandler(d.handleEC2GetStoppedConsoleOutput(true)), testAccountID, body)
-	assert.Equal(t, awserrors.ErrorServerInternal, decodeError(t, reply.Data)["Code"])
+
+	var out ec2.GetConsoleOutputOutput
+	require.NoError(t, json.Unmarshal(reply.Data, &out), string(reply.Data))
+	require.NotNil(t, out.Output, string(reply.Data))
+	assert.Empty(t, *out.Output)
+	assert.Equal(t, id, aws.StringValue(out.InstanceId))
+}
+
+// A sparse 64 GiB console file returns its newest 64 KiB; reading the whole
+// file first would exhaust memory before the tail is cut.
+func TestReadConsoleOutput_ReadsOnlyTheTailOfAHugeFile(t *testing.T) {
+	t.Parallel()
+	const id = "i-stopped-console-huge"
+	logPath := filepath.Join(t.TempDir(), "console-"+id+".log")
+	f, err := os.Create(logPath)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(64<<30))
+	tail := bytes.Repeat([]byte("x"), maxConsoleOutput-len("end\n"))
+	tail = append(tail, "end\n"...)
+	_, err = f.WriteAt(tail, 64<<30)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	out := readConsoleOutput(id, logPath)
+	decoded, err := base64.StdEncoding.DecodeString(aws.StringValue(out.Output))
+	require.NoError(t, err)
+	assert.Equal(t, tail, decoded)
 }
 
 // An unknown ID, and a stopped instance another account owns, stay NotFound.

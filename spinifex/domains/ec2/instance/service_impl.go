@@ -35,6 +35,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsfilters "github.com/mulgadc/spinifex/spinifex/foundation/aws/filters"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
@@ -2223,6 +2224,8 @@ func (s *InstanceServiceImpl) DescribeInstances(ctx context.Context, input *ec2.
 	}
 
 	reservationMap := make(map[string]*ec2.Reservation)
+	strict := natsmsg.StrictProjection(ctx)
+	var malformed []string
 
 	// Iterate under the manager lock to avoid races on Status, Instance, PublicIP, etc.
 	s.vmMgr.View(func(vms map[string]*vm.VM) {
@@ -2234,6 +2237,10 @@ func (s *InstanceServiceImpl) DescribeInstances(ctx context.Context, input *ec2.
 				continue
 			}
 			if instance.Reservation == nil || instance.Instance == nil {
+				// A strict caller must not read a skipped instance as absent.
+				if strict {
+					malformed = append(malformed, instance.ID)
+				}
 				continue
 			}
 
@@ -2280,6 +2287,11 @@ func (s *InstanceServiceImpl) DescribeInstances(ctx context.Context, input *ec2.
 			reservationMap[resID].Instances = append(reservationMap[resID].Instances, projected)
 		}
 	})
+	if len(malformed) > 0 {
+		slog.ErrorContext(ctx, "DescribeInstances: strict listing refused, instance has no reservation or instance projection",
+			"instances", malformed)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 
 	reservations := slices.Collect(maps.Values(reservationMap))
 

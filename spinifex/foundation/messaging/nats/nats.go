@@ -264,6 +264,27 @@ func ReservationIDFromMsg(msg *nats.Msg) string {
 // always-set X-Account-ID.
 type NATSHeader struct{ Key, Value string }
 
+// StrictProjectionHeader asks a node listing handler to fail on an entry it
+// cannot project instead of skipping it. An older node ignores the header and
+// still answers, with the skip.
+const StrictProjectionHeader = "X-Strict-Projection"
+
+type strictProjectionKey struct{}
+
+// WithStrictProjection marks ctx strict when msg carries StrictProjectionHeader.
+func WithStrictProjection(ctx context.Context, msg *nats.Msg) context.Context {
+	if msg == nil || msg.Header == nil || msg.Header.Get(StrictProjectionHeader) != "true" {
+		return ctx
+	}
+	return context.WithValue(ctx, strictProjectionKey{}, true)
+}
+
+// StrictProjection reports whether the request in ctx asked for a strict listing.
+func StrictProjection(ctx context.Context) bool {
+	strict, _ := ctx.Value(strictProjectionKey{}).(bool)
+	return strict
+}
+
 // PrincipalARNFromMsg extracts the caller's principal ARN from a NATS message
 // header. Returns "" when absent.
 func PrincipalARNFromMsg(msg *nats.Msg) string {
@@ -477,6 +498,7 @@ type GatherOpts struct {
 	Mode               CollectionMode // CollectServeData (default) or CollectUntilDeadline
 	StopOnFirst        bool           // return after the first non-error frame (first-wins)
 	AccountID          string         // sets X-Account-ID header when non-empty
+	Headers            []NATSHeader   // extra request headers
 
 	// Settled ends a CollectUntilDeadline fan-out early; it is ignored in every
 	// other mode. Consulted after each retained frame, it returns true once the
@@ -535,6 +557,9 @@ func Gather(ctx context.Context, conn *nats.Conn, subject string, payload []byte
 	pubMsg.Data = payload
 	if opts.AccountID != "" {
 		pubMsg.Header.Set(AccountIDHeader, opts.AccountID)
+	}
+	for _, h := range opts.Headers {
+		pubMsg.Header.Set(h.Key, h.Value)
 	}
 	InjectTraceContext(ctx, pubMsg.Header)
 	if err := conn.PublishMsg(pubMsg); err != nil {

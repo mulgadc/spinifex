@@ -1,9 +1,13 @@
 package viperblock
 
 import (
+	"encoding/json"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -105,4 +109,56 @@ func TestVolumeLease_CreateReportsAFailedReadAsAFailureNotAConflict(t *testing.T
 	_, err = (&leaderReadKV{nc: nc}).Create(t.Context(), "vol-failedread", []byte("one"))
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, jetstream.ErrKeyExists, "an unanswered read is not evidence of a holder")
+	assert.True(t, leaseStoreUnavailable(err), "a leaderless store is worth a retry, got %v", err)
+}
+
+// TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere: a publish
+// whose lease claim races the expiry of the volume's delete marker must not be
+// refused as held by another node, which the daemon reports as IncorrectState.
+func TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	cfg := setupTestConfig(t, natsURL)
+
+	// The lease store is on a server of its own with no lease stream, so only
+	// the answers below reach the claim: the marker refuses the first write
+	// and is gone before the read, and every later write is stored.
+	_, leaseURL := setupEmbeddedNATS(t)
+	leaseNC, err := nats.Connect(leaseURL)
+	require.NoError(t, err)
+	t.Cleanup(leaseNC.Close)
+	var writes atomic.Int64
+	wsub, err := leaseNC.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) {
+		n := writes.Add(1)
+		if n == 1 {
+			_ = m.Respond([]byte(wrongLastSeq))
+			return
+		}
+		_ = m.Respond(fmt.Appendf(nil, `{"stream":"KV_%s","seq":%d}`, volumeLeaseBucket, 8+n))
+	})
+	require.NoError(t, err)
+	rsub, err := leaseNC.Subscribe(leaseMsgGetSubject, func(m *nats.Msg) {
+		_ = m.Respond([]byte(`{"error":{"code":404,"err_code":10037,"description":"no message found"}}`))
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = wsub.Unsubscribe(); _ = rsub.Unsubscribe() })
+	require.NoError(t, leaseNC.Flush())
+	cfg.leases = &volumeLeases{kv: &leaderReadKV{nc: leaseNC}, owner: cfg.leaseOwner(), held: make(map[string]*volumeLease)}
+
+	nc := startProviderSubjects(t, cfg, natsURL)
+	subject, err := ebsprovider.PublishSubject(cfg.NodeName)
+	require.NoError(t, err)
+	msg := requestProvider(t, nc, subject, marshalRequest(t, map[string]any{
+		"schema_version": ebsprovider.HeldElsewhereSchemaVersion,
+		"volume_id":      "vol-agedmarkerpublish",
+		"node_id":        cfg.NodeName,
+	}))
+
+	var resp ebsprovider.PublishVolumeResponse
+	require.NoError(t, json.Unmarshal(msg.Data, &resp))
+	if resp.Error != nil {
+		assert.NotEqual(t, ebsprovider.ErrorCodeVolumeHeldElsewhere, resp.Error.Code,
+			"a volume no node holds was refused as held elsewhere: %s", resp.Error.Message)
+	}
 }

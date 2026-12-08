@@ -1283,6 +1283,10 @@ func TestInstanceTypeSubscriptions(t *testing.T) {
 		require.NoError(t, err)
 		defer nc.Close()
 
+		// Drop the live viperblock reader. Fills that end at the export gate leave
+		// pending charges that outlive deallocate, so subscriptions stay off.
+		rm.readViperblockMem = nil
+
 		handler := func(msg *nats.Msg) string { return outcomeSuccess }
 		rm.initSubscriptions(nc, handler, nil, "test-node")
 

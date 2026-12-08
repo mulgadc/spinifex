@@ -583,7 +583,8 @@ expect_cors() {
 assert_s3_cors_browser_flow() {
     local bucket="$1" allowed="https://app.example.com" other="https://other.example.com"
     local host="${WAN_IP}:8443" region="${CLUSTER_REGION:-ap-southeast-2}" key
-    local ak sk put_url origins rc=0
+    local ak sk put_url origins resp header rc=0
+    local signed_headers="authorization,x-amz-content-sha256,x-amz-date"
     key="cors-$(date +%s).txt"
     ak=$(aws configure get aws_access_key_id)
     sk=$(aws configure get aws_secret_access_key)
@@ -600,6 +601,16 @@ assert_s3_cors_browser_flow() {
     expect_cors preflight "$(cors_response "$allowed" -X OPTIONS \
         -H 'Access-Control-Request-Method: PUT' "https://${host}/${bucket}/${key}")" 200 "$allowed" || rc=1
     expect_cors "presigned PUT" "$(cors_response "$allowed" -X PUT --data-binary cors-e2e "$put_url")" 200 "$allowed" || rc=1
+    # A browser asks first whether it may send the signed GET's SigV4 headers.
+    resp=$(cors_response "$allowed" -X OPTIONS -H 'Access-Control-Request-Method: GET' \
+        -H "Access-Control-Request-Headers: ${signed_headers}" "https://${host}/${bucket}/${key}")
+    expect_cors "signed GET preflight" "$resp" 200 "$allowed" || rc=1
+    for header in ${signed_headers//,/ }; do
+        if ! grep -qE "^access-control-allow-headers: (.*[ ,])?${header}(,|$)" <<<"$resp"; then
+            log "  s3-webapp: signed GET preflight does not allow ${header}"
+            rc=1
+        fi
+    done
     expect_cors "signed GET" "$(cors_response "$allowed" "${sigv4[@]}" "https://${host}/${bucket}/${key}")" 200 "$allowed" || rc=1
     expect_cors "GET of an absent key" "$(cors_response "$allowed" "${sigv4[@]}" \
         "https://${host}/${bucket}/${key}.absent")" 404 "$allowed" || rc=1
@@ -608,6 +619,10 @@ assert_s3_cors_browser_flow() {
         -H 'Access-Control-Request-Method: PUT' "https://${host}/${bucket}/${key}")" 403 "" || rc=1
     expect_cors "presigned PUT from another origin" "$(cors_response "$other" -X PUT \
         --data-binary cors-e2e "$put_url")" 200 "" || rc=1
+    expect_cors "signed GET from another origin" "$(cors_response "$other" "${sigv4[@]}" \
+        "https://${host}/${bucket}/${key}")" 200 "" || rc=1
+    expect_cors "GET of an absent key from another origin" "$(cors_response "$other" "${sigv4[@]}" \
+        "https://${host}/${bucket}/${key}.absent")" 404 "" || rc=1
     return "$rc"
 }
 

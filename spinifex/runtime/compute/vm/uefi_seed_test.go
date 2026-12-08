@@ -7,11 +7,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instance/uefistore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -192,4 +196,55 @@ func TestSeedUEFIVarStore_UnreadableImageStoreRecordsNothing(t *testing.T) {
 	_, _, err = f.records.Get(t.Context(), testUEFIInstance)
 	require.ErrorIs(t, err, kvstore.ErrNotFound)
 	assert.Empty(t, f.objectKeys(t))
+}
+
+// pausedGetStore holds the first get until release is closed, after closing
+// entered, so a test can act while a seed reads the image's store.
+type pausedGetStore struct {
+	*objectstore.MemoryObjectStore
+
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (s *pausedGetStore) GetObject(ctx context.Context, in *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.MemoryObjectStore.GetObject(ctx, in)
+}
+
+// A terminate that completes while the seed has not yet created the record
+// skips the store, so the seed marks the store it creates deleting, puts no
+// object and releases its claim.
+func TestSeedUEFIVarStore_TerminateDuringSeedLeavesTheStoreDeleting(t *testing.T) {
+	f := newUEFIFixture(t)
+	rt := f.withLifecycle(t)
+	image := f.imageStore(t, bytes.Repeat([]byte{0x5a}, testUEFIVarsSize), f.identity)
+	paused := &pausedGetStore{MemoryObjectStore: f.objects, entered: make(chan struct{}), release: make(chan struct{})}
+	f.m.deps.UEFIVarStore.Objects = paused
+	instance := f.newInstance()
+	f.m.Insert(instance)
+	terminated := rt.waitFor(instance.ID, StateTerminated)
+
+	seeded := make(chan error, 1)
+	go func() { seeded <- f.m.SeedUEFIVarStore(context.Background(), instance, image) }()
+	<-paused.entered
+	f.m.MarkFailed(t.Context(), instance, "launch_failed")
+	select {
+	case <-terminated:
+	case <-time.After(markFailedDeadline):
+		close(paused.release)
+		t.Fatalf("a failed RunInstances did not terminate within %s", markFailedDeadline)
+	}
+	f.m.WaitForBackgroundWork()
+	close(paused.release)
+
+	assert.Error(t, <-seeded, "the seed of a terminated instance fails its launch")
+	rec, _ := f.record(t)
+	assert.Equal(t, uefistore.StateDeleting, rec.State, "the store the seed created goes to the store reaper")
+	_, held := f.claimHolder(t)
+	assert.False(t, held, "the seed releases the claim it took")
+	assert.Empty(t, f.objectKeys(t), "no object is put for a terminated instance")
 }

@@ -292,7 +292,7 @@ func TestDeleteTags_Validation(t *testing.T) {
 // create-tags reaches the central store and leaves that record stale.
 func TestRecordTagMirrors_IncludesEveryRecordStore(t *testing.T) {
 	t.Parallel()
-	assert.Empty(t, (&Daemon{eipService: ec2eip.NewDisabledEIPService()}).recordTagMirrors(),
+	assert.Empty(t, (&Daemon{eipService: ec2eip.NewDisabledEIPService("")}).recordTagMirrors(),
 		"the disabled EIP service holds no records to mirror")
 
 	d := &Daemon{

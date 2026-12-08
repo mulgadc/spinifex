@@ -2401,7 +2401,12 @@ func (d *Daemon) startCluster() error {
 	// Without external IPAM (nat mode or external disabled) serve EIP requests
 	// from the disabled stub so the API surface stays registered.
 	if d.eipService == nil {
-		d.eipService = ec2eip.NewDisabledEIPService()
+		mode := ""
+		if d.clusterConfig != nil {
+			mode = d.clusterConfig.Network.ExternalMode
+		}
+		d.eipService = ec2eip.NewDisabledEIPService(mode)
+		d.natGatewayService.RefusePublic(ec2eip.NoPublicIPError(mode))
 		slog.Info("EIP service disabled — no external IPAM; serving empty/unsupported responses")
 	}
 

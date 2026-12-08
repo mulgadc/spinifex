@@ -291,6 +291,15 @@ func phaseEIPDisabled(t *testing.T, fix *fixture) {
 		_, aerr := fix.aws.EC2.AllocateAddress(&ec2.AllocateAddressInput{Domain: aws.String("vpc")})
 		return aerr
 	})
+
+	harness.Step(t, "create-nat-gateway returns UnsupportedOperation")
+	harness.ExpectError(t, "UnsupportedOperation", func() error {
+		// The refusal comes before any lookup, so unknown IDs must not surface NotFound.
+		_, cerr := fix.aws.EC2.CreateNatGateway(&ec2.CreateNatGatewayInput{
+			SubnetId: aws.String("subnet-00000000"), AllocationId: aws.String("eipalloc-00000000"),
+		})
+		return cerr
+	})
 }
 
 // phaseEIPEnabled proves nat mode with a public pool exposes the same EIP

@@ -128,7 +128,7 @@ func TestFirecrackerDaemonHelper(t *testing.T) {
 func daemonLaunch(t *testing.T) (daemon *exec.Cmd, supervisor, vmm int, deadline time.Duration) {
 	t.Helper()
 	daemon = exec.Command(os.Args[0], "-test.run=^TestFirecrackerDaemonHelper$")
-	daemon.Env = append(os.Environ(), daemonHelperEnv+"=1")
+	daemon.Env = append(os.Environ(), daemonHelperEnv+"=1", "TMPDIR="+t.TempDir())
 	out, err := daemon.StdoutPipe()
 	require.NoError(t, err)
 	require.NoError(t, daemon.Start())
@@ -168,12 +168,12 @@ func TestFirecrackerEndsAtItsDeadlineWhileDaemonAndSupervisorAreStopped(t *testi
 	require.NoError(t, unix.PidfdSendSignal(supervisor, unix.SIGSTOP, nil, 0))
 
 	// Neither stopped process can act, so both exits are the kernel's kills.
-	for name, fd := range map[string]int{"supervisor": supervisor, "VMM": vmm} {
+	for _, fd := range []int{vmm, supervisor} {
 		exited, err := pidfdExited(fd, 10*time.Second)
 		require.NoError(t, err)
-		assert.True(t, exited, "%s outlived its deadline", name)
+		assert.True(t, exited, "process outlived its deadline")
+		assert.GreaterOrEqual(t, boottime(t), deadline, "process ended before its deadline")
 	}
-	assert.GreaterOrEqual(t, boottime(t), deadline, "VMM ended before its deadline")
 }
 
 // Firecracker boots the sealed kernel and initramfs the supervisor passes on,

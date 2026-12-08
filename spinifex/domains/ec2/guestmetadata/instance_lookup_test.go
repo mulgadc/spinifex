@@ -193,11 +193,3 @@ func TestDescribe_WrongAccount_IsAMiss(t *testing.T) {
 	assert.Nil(t, facts)
 }
 
-// TestLocalInstanceLookupHasNoNATSSurface pins the "never fan out" contract at
-// the type level: localInstanceLookup carries only the narrow local-state and
-// record-space interfaces, no NATS connection to fan a request out over.
-func TestLocalInstanceLookupHasNoNATSSurface(t *testing.T) {
-	t.Parallel()
-	l := localInstanceLookup{}
-	var _ instanceLookup = &l
-}

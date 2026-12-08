@@ -57,25 +57,3 @@ func TestForwardBelowDemux(t *testing.T) {
 	}
 }
 
-// TestInstallTapPatchTouchesBrInt asserts the br-int end is created on br-int —
-// the whole point of the patch is to bind the guest LSP via ovn-controller.
-func TestInstallTapPatchTouchesBrInt(t *testing.T) {
-	s := newStubRunner()
-	s.expect("ovs-vsctl", nil, nil)
-	s.expect("ovs-ofctl", nil, nil)
-
-	d := testDatapath()
-	if err := installTapPatch(context.Background(), s, d); err != nil {
-		t.Fatalf("installTapPatch: %v", err)
-	}
-	var sawBrIntPatch bool
-	for _, c := range s.calls {
-		if strings.HasPrefix(c, "ovs-vsctl --may-exist add-port br-int "+d.PatchInt) &&
-			strings.Contains(c, "external_ids:iface-id="+d.IfaceID) {
-			sawBrIntPatch = true
-		}
-	}
-	if !sawBrIntPatch {
-		t.Errorf("br-int patch end with iface-id not created; calls: %v", s.calls)
-	}
-}

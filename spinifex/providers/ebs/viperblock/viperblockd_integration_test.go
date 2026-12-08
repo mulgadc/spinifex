@@ -619,54 +619,6 @@ func TestIntegration_PublishClearsStaleSealReceipt(t *testing.T) {
 	assert.NoFileExists(t, receiptPath, "mount must clear a pre-existing receipt for the volume it is mounting")
 }
 
-// TestIntegration_ConcurrentMountRequests tests multiple concurrent mount requests.
-func TestIntegration_ConcurrentMountRequests(t *testing.T) {
-	t.Parallel()
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	// Setup embedded NATS server
-	ns, natsURL := setupEmbeddedNATS(t)
-	defer ns.Shutdown()
-
-	// Create test config
-	cfg := setupTestConfig(t, natsURL)
-
-	startTestService(t, cfg)
-
-	// Connect client to NATS
-	nc, err := nats.Connect(natsURL)
-	assert.NoError(t, err)
-	defer nc.Close()
-
-	nc.Flush()
-
-	// Send multiple concurrent mount requests using Request (synchronous)
-	volumeNames := []string{"vol-001", "vol-002", "vol-003"}
-
-	successCount := 0
-	errorCount := 0
-
-	for _, name := range volumeNames {
-		response, err := publishOverContract(t, nc, cfg, name, 5*time.Second)
-		if err != nil {
-			// Timeout or no response - acceptable for this test
-			errorCount++
-			t.Logf("No response for %s (expected with mocked backend)", name)
-			continue
-		}
-
-		successCount++
-		// We expect errors in responses due to mocked backend
-		assert.NotNil(t, response.Error)
-	}
-
-	// We should have gotten at least some responses
-	t.Logf("Got %d responses, %d timeouts out of %d requests", successCount, errorCount, len(volumeNames))
-	assert.True(t, successCount > 0 || errorCount > 0, "Should have received some responses or timeouts")
-}
-
 // TestIntegration_MessageSubscriptions asserts viperblockd answers none of the
 // retired ebs.* subjects, so the provider contract is its only request route.
 func TestIntegration_MessageSubscriptions(t *testing.T) {

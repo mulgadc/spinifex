@@ -299,9 +299,11 @@ func launchService(config *config.ClusterConfig) error {
 	iamService.SetSessionRevoker(stsService)
 
 	// External OIDC issuers share one verified resolver; EKS issuers stay offline.
-	externalOIDC := oidcdiscovery.New(oidcdiscovery.Config{Denied: externalOIDCDenied(config)})
-	iamService.SetOIDCIssuers(jwksResolver, externalOIDC)
-	stsService.SetExternalOIDC(jwksResolver, externalOIDC, 0)
+	controlHosts := externalOIDCControlHosts(config)
+	localOIDC := iamdomain.LocalOIDC{Clusters: jwksResolver, Hosts: controlHosts}
+	externalOIDC := oidcdiscovery.New(externalOIDCConfig(controlHosts))
+	iamService.SetOIDCIssuers(localOIDC, externalOIDC)
+	stsService.SetExternalOIDC(localOIDC, externalOIDC, 0)
 
 	// Janitor sweeps expired session credentials.
 	go stsService.RunJanitor(janitorCtx)

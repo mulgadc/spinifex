@@ -5,17 +5,39 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 )
 
-// ClusterIssuerLookup reports the issuer a local EKS cluster publishes.
-// Not found is ("", false, nil).
+// ClusterIssuerLookup reads the issuer and keys a local EKS cluster
+// publishes. Not found is a zero value with found false and a nil error.
 type ClusterIssuerLookup interface {
 	LookupClusterOIDCIssuer(ctx context.Context, accountID, clusterName string) (issuer string, found bool, err error)
+	LookupClusterJWKS(ctx context.Context, accountID, clusterName string) (jwks []byte, found bool, err error)
 }
+
+// LocalOIDC selects the offline EKS path. Hosts are the platform hosts that
+// serve EKS discovery; an EKS-shaped issuer on one of them stays local.
+type LocalOIDC struct {
+	Clusters ClusterIssuerLookup
+	Hosts    []string
+}
+
+// OIDCIssuerPath is the verification path for an issuer.
+type OIDCIssuerPath int
+
+const (
+	// OIDCIssuerExternal is verified with keys fetched from the issuer.
+	OIDCIssuerExternal OIDCIssuerPath = iota
+	// OIDCIssuerLocal is a published local cluster issuer with keys.
+	OIDCIssuerLocal
+	// OIDCIssuerLocalUnavailable is in the local namespace without a
+	// published cluster or keys. It is refused with no outbound fetch.
+	OIDCIssuerLocalUnavailable
+)
 
 // ExternalOIDCResolver fetches and verifies an external issuer's metadata.
 type ExternalOIDCResolver interface {
@@ -24,29 +46,46 @@ type ExternalOIDCResolver interface {
 
 // SetOIDCIssuers lets registration accept external issuers. Without it only
 // EKS-shaped issuers are accepted. Must be called before requests are handled.
-func (s *IAMServiceImpl) SetOIDCIssuers(local ClusterIssuerLookup, external ExternalOIDCResolver) {
-	s.clusterIssuers = local
+func (s *IAMServiceImpl) SetOIDCIssuers(local LocalOIDC, external ExternalOIDCResolver) {
+	s.localOIDC = local
 	s.externalOIDC = external
 }
 
-// IsLocalOIDCIssuer reports whether issuer is exactly the issuer a local EKS
-// cluster publishes. Such an issuer is verified offline.
-func IsLocalOIDCIssuer(ctx context.Context, local ClusterIssuerLookup, issuer string) (bool, error) {
+// ClassifyOIDCIssuer selects the path for issuer. A cluster's exact published
+// issuer is local; another EKS-shaped issuer is local only on a local host.
+func ClassifyOIDCIssuer(ctx context.Context, local LocalOIDC, issuer string) (OIDCIssuerPath, error) {
 	accountID, clusterName, err := ParseEKSIssuerURL(issuer)
 	if err != nil {
-		return false, nil //nolint:nilerr // An issuer outside the EKS shape is not local.
+		return OIDCIssuerExternal, nil //nolint:nilerr // An issuer outside the EKS shape is external.
 	}
-	published, found, err := local.LookupClusterOIDCIssuer(ctx, accountID, clusterName)
+	published, found, err := local.Clusters.LookupClusterOIDCIssuer(ctx, accountID, clusterName)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return found && published == issuer, nil
+	if found && published == issuer {
+		_, hasKeys, err := local.Clusters.LookupClusterJWKS(ctx, accountID, clusterName)
+		if err != nil {
+			return 0, err
+		}
+		if hasKeys {
+			return OIDCIssuerLocal, nil
+		}
+		return OIDCIssuerLocalUnavailable, nil
+	}
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return 0, err
+	}
+	if slices.Contains(local.Hosts, oidcdiscovery.NormalizeHost(u.Hostname())) {
+		return OIDCIssuerLocalUnavailable, nil
+	}
+	return OIDCIssuerExternal, nil
 }
 
 // checkOIDCProviderIssuer validates issuer before its record is written and
 // returns the thumbprint list to store.
 func (s *IAMServiceImpl) checkOIDCProviderIssuer(ctx context.Context, issuer string, clientIDs, thumbprints []string) ([]string, error) {
-	if s.externalOIDC == nil || s.clusterIssuers == nil {
+	if s.externalOIDC == nil || s.localOIDC.Clusters == nil {
 		// STS verifies tokens only from Spinifex EKS issuers here, so refuse any other.
 		if _, _, err := ParseEKSIssuerURL(issuer); err != nil {
 			slog.Debug("CreateOpenIDConnectProvider: issuer not cluster-local", "url", issuer, "err", err)
@@ -56,12 +95,16 @@ func (s *IAMServiceImpl) checkOIDCProviderIssuer(ctx context.Context, issuer str
 		return thumbprints, nil
 	}
 
-	local, err := IsLocalOIDCIssuer(ctx, s.clusterIssuers, issuer)
+	path, err := ClassifyOIDCIssuer(ctx, s.localOIDC, issuer)
 	if err != nil {
 		return nil, fmt.Errorf("look up local OIDC issuer: %w", err)
 	}
-	if local {
+	switch path {
+	case OIDCIssuerLocal:
 		return thumbprints, nil
+	case OIDCIssuerLocalUnavailable:
+		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
+			"The specified value for url is invalid: no local EKS cluster publishes this issuer and its keys.")
 	}
 	if len(clientIDs) == 0 {
 		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,

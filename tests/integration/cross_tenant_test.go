@@ -495,7 +495,7 @@ func iamUncased() map[string]string {
 	// so the account segment the caller wrote never reaches the evaluator.
 	for _, action := range []string{
 		"GetOpenIDConnectProvider", "DeleteOpenIDConnectProvider", "TagOpenIDConnectProvider",
-		"UntagOpenIDConnectProvider", "ListOpenIDConnectProviderTags",
+		"UntagOpenIDConnectProvider", "ListOpenIDConnectProviderTags", "UpdateOpenIDConnectProviderThumbprint",
 	} {
 		uncased[action] = "the provider ARN is reduced to its host and path and rebuilt on the caller's account"
 	}

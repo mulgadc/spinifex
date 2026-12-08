@@ -136,11 +136,13 @@ type Gateway struct {
 }
 
 // UseExternalOIDC replaces the external OIDC resolver of IAM and STS, so a
-// test can route provider hosts to local fixtures. Call it before requests.
-func (gw *Gateway) UseExternalOIDC(cfg oidcdiscovery.Config, maxInFlight int) {
+// test can route provider hosts to local fixtures. localHosts are the
+// platform hosts of the local EKS namespace. Call it before requests.
+func (gw *Gateway) UseExternalOIDC(cfg oidcdiscovery.Config, localHosts []string, maxInFlight int) {
+	local := iamdomain.LocalOIDC{Clusters: gw.clusterOIDC, Hosts: localHosts}
 	resolver := oidcdiscovery.New(cfg)
-	gw.iam.SetOIDCIssuers(gw.clusterOIDC, resolver)
-	gw.sts.SetExternalOIDC(gw.clusterOIDC, resolver, maxInFlight)
+	gw.iam.SetOIDCIssuers(local, resolver)
+	gw.sts.SetExternalOIDC(local, resolver, maxInFlight)
 }
 
 // Option customises a Gateway's pipeline.Config before SetupRoutes builds the
@@ -198,8 +200,8 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 
 	// External OIDC is wired as runtime/roles/awsgw wires it.
 	externalOIDC := oidcdiscovery.New(oidcdiscovery.Config{})
-	iamSvc.SetOIDCIssuers(clusterOIDC, externalOIDC)
-	stsSvc.SetExternalOIDC(clusterOIDC, externalOIDC, 0)
+	iamSvc.SetOIDCIssuers(iamdomain.LocalOIDC{Clusters: clusterOIDC}, externalOIDC)
+	stsSvc.SetExternalOIDC(iamdomain.LocalOIDC{Clusters: clusterOIDC}, externalOIDC, 0)
 
 	encryptedSecret, err := iamdomain.EncryptSecret(testSecretAccessKey, masterKey)
 	require.NoError(t, err)

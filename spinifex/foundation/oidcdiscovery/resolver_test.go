@@ -141,6 +141,7 @@ type network struct {
 	addrs map[string][]netip.Addr
 	route map[netip.Addr]*endpoint
 	dials []string
+	looks int
 }
 
 func newNetwork() *network {
@@ -157,6 +158,9 @@ func (n *network) place(host string, addr string, ep *endpoint) {
 }
 
 func (n *network) lookup(_ context.Context, _ string, host string) ([]netip.Addr, error) {
+	n.mu.Lock()
+	n.looks++
+	n.mu.Unlock()
 	if a, ok := n.addrs[host]; ok {
 		return a, nil
 	}
@@ -177,6 +181,12 @@ func (n *network) dial(ctx context.Context, network, addr string) (net.Conn, err
 	}
 	var d net.Dialer
 	return d.DialContext(ctx, network, ep.srv.Listener.Addr().String())
+}
+
+func (n *network) lookupCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.looks
 }
 
 func (n *network) dialCount() int {
@@ -429,6 +439,52 @@ func TestResolve_BlockedKeyHostAfterDiscovery(t *testing.T) {
 	require.ErrorIs(t, err, ErrEgressDenied)
 	assert.EqualValues(t, 1, disc.accepts.Load())
 	assert.Zero(t, keys.accepts.Load())
+}
+
+func TestResolve_NamedPlatformHostsRefused(t *testing.T) {
+	p := newPKI(t, "public")
+	const platform = "gw.platform.test"
+	type setup struct {
+		deniedHosts []string
+		platformIP  string
+		discAccepts int64
+		noLookup    bool
+		wantErr     error
+	}
+	cases := map[string]setup{
+		"issuer host named":           {deniedHosts: []string{strings.ToUpper(idpHost) + "."}, noLookup: true, wantErr: ErrEgressDenied},
+		"key host resolves to it":     {deniedHosts: []string{platform}, platformIP: "8.8.4.4", discAccepts: 1, wantErr: ErrEgressDenied},
+		"platform name unresolved":    {deniedHosts: []string{platform}, wantErr: ErrEgressDenied},
+		"platform name elsewhere":     {deniedHosts: []string{platform}, platformIP: "9.9.9.9", discAccepts: 1},
+		"platform IP literal skipped": {deniedHosts: []string{"9.9.9.9"}, discAccepts: 1},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			disc := startEndpoint(t, newLeaf(t, idpHost, p.upper, nil), p.upper)
+			keys := startEndpoint(t, newLeaf(t, keysHost, p.upper, nil), p.upper)
+			serveProvider(t, disc, keys, "https://"+keysHost+"/jwks", rsaJWK(t, "rsa-1"))
+			n := newNetwork()
+			n.place(idpHost, "8.8.8.8", disc)
+			n.place(keysHost, "8.8.4.4", keys)
+			if c.platformIP != "" {
+				n.place(platform, c.platformIP, nil)
+			}
+			r := n.resolver(poolOf(p.root), func(cfg *Config) { cfg.DeniedHosts = c.deniedHosts })
+
+			_, err := r.Resolve(context.Background(), issuer, nil)
+			if c.wantErr != nil {
+				require.ErrorIs(t, err, c.wantErr)
+				assert.Zero(t, keys.accepts.Load(), "refused key host accepted a connection")
+			} else {
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, keys.accepts.Load())
+			}
+			assert.Equal(t, c.discAccepts, disc.accepts.Load())
+			if c.noLookup {
+				assert.Zero(t, n.lookupCount(), "a named platform host is refused before resolution")
+			}
+		})
+	}
 }
 
 func TestResolve_MetadataChecks(t *testing.T) {

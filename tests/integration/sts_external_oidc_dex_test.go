@@ -4,7 +4,6 @@ package integration
 
 import (
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"net/url"
 	"os"
@@ -59,7 +58,7 @@ func TestSTSExternalOIDC_DexBrowserProof(t *testing.T) {
 	require.NotEmpty(t, subject)
 
 	gw := StartGateway(t)
-	gw.UseExternalOIDC(fixtureNetwork(issuerURL.Hostname(), addr, nil), 0)
+	gw.UseExternalOIDC(fixtureNetwork(issuerURL.Hostname(), addr, nil), nil, 0)
 	tenant := createTenantAccount(t, gw, "dex-proof")
 	accountID := tenantAccountID(t, tenant)
 
@@ -90,32 +89,14 @@ func TestSTSExternalOIDC_DexBrowserProof(t *testing.T) {
 	})
 
 	t.Run("TrustDeniesOtherSubject", func(t *testing.T) {
-		hostPath := strings.TrimPrefix(issuer, "https://")
-		trust, err := json.Marshal(map[string]any{
-			"Version": "2012-10-17",
-			"Statement": []map[string]any{{
-				"Effect":    "Allow",
-				"Principal": map[string]string{"Federated": providerARN},
-				"Action":    "sts:AssumeRoleWithWebIdentity",
-				"Condition": map[string]any{"StringEquals": map[string]string{
-					hostPath + ":aud": clientID,
-					hostPath + ":sub": "outsider-subject",
-				}},
-			}},
-		})
-		require.NoError(t, err)
-		role, err := tenant.IAM.CreateRole(&iam.CreateRoleInput{
-			RoleName:                 aws.String("dex-proof-outsider"),
-			AssumeRolePolicyDocument: aws.String(string(trust)),
-		})
-		require.NoError(t, err)
+		outsiderARN := createWebIdentityRole(t, tenant, "dex-proof-outsider", providerARN, issuer, clientID, "outsider-subject")
 		out, err := anonymousSTS(t, gw).AssumeRoleWithWebIdentity(&sts.AssumeRoleWithWebIdentityInput{
-			RoleArn:          role.Role.Arn,
+			RoleArn:          aws.String(outsiderARN),
 			RoleSessionName:  aws.String("oidc-proof-outsider"),
 			WebIdentityToken: aws.String(token),
 		})
 		requireAWSErrorCode(t, err, awserrors.ErrorAccessDenied)
 		require.Nil(t, out.Credentials)
-		t.Logf("proof: role %s refused the token with AccessDenied", aws.StringValue(role.Role.Arn))
+		t.Logf("proof: role %s refused the token with AccessDenied", outsiderARN)
 	})
 }

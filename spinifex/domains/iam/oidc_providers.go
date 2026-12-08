@@ -118,6 +118,9 @@ const (
 	eksIssuerSegCluster   = 4
 )
 
+// maxOIDCThumbprints is the AWS limit on a provider's thumbprint list.
+const maxOIDCThumbprints = 5
+
 // ParseEKSIssuerURL extracts (accountID, clusterName) from a spinifex EKS OIDC issuer URL:
 //
 //	https://{gateway-host}/oidc/eks/{region}/{accountID}/{clusterName}
@@ -176,6 +179,10 @@ func validateOIDCProviderLists(clientIDs, thumbprints []*string) error {
 	if slices.ContainsFunc(clientIDs, outside(1, 255)) {
 		violations = append(violations, "Value at 'clientIDList' failed to satisfy constraint: Member must satisfy constraint: "+
 			"[Member must have length less than or equal to 255, Member must have length greater than or equal to 1]")
+	}
+	if len(thumbprints) > maxOIDCThumbprints {
+		violations = append(violations, "Value at 'thumbprintList' failed to satisfy constraint: "+
+			"Member must have length less than or equal to 5")
 	}
 	if slices.ContainsFunc(thumbprints, outside(40, 40)) {
 		violations = append(violations, "Value at 'thumbprintList' failed to satisfy constraint: Member must satisfy constraint: "+
@@ -329,6 +336,34 @@ func (s *IAMServiceImpl) DeleteOpenIDConnectProvider(accountID string, input *ia
 
 	slog.Info("IAM OIDC provider deleted", "accountID", accountID, "arn", arn)
 	return &iam.DeleteOpenIDConnectProviderOutput{}, nil
+}
+
+// UpdateOpenIDConnectProviderThumbprint replaces a provider's thumbprint list.
+// Exchanges after the update trust only the new list.
+func (s *IAMServiceImpl) UpdateOpenIDConnectProviderThumbprint(accountID string, input *iam.UpdateOpenIDConnectProviderThumbprintInput) (*iam.UpdateOpenIDConnectProviderThumbprintOutput, error) {
+	if err := validateOIDCProviderLists(nil, input.ThumbprintList); err != nil {
+		return nil, err
+	}
+	thumbprints := awsStrings(input.ThumbprintList)
+	// TLS ignores a non-hex pin, so storing one would silently drop trust.
+	for _, t := range thumbprints {
+		if _, err := hex.DecodeString(t); err != nil {
+			return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
+				"Thumbprint list contains a value that is not a 40-character hexadecimal SHA-1 thumbprint.")
+		}
+	}
+	ctx := context.Background()
+	arn := aws.StringValue(input.OpenIDConnectProviderArn)
+	err := s.updateOIDCProviderCAS(ctx, accountID, arn, func(record *OIDCProviderRecord) (bool, error) {
+		record.ThumbprintList = thumbprints
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	slog.Info("IAM OIDC provider thumbprints updated", "accountID", accountID, "arn", arn, "count", len(thumbprints))
+	return &iam.UpdateOpenIDConnectProviderThumbprintOutput{}, nil
 }
 
 // TagOpenIDConnectProvider upserts tags on an OIDC provider.

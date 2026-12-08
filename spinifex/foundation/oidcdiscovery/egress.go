@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 )
 
 // ErrEgressDenied is returned when a provider host resolves to an address the
@@ -79,6 +81,9 @@ func (r *Resolver) guardedDial(ctx context.Context, network, hostport string) (n
 	if err != nil {
 		return nil, err
 	}
+	if slices.Contains(r.deniedHosts, NormalizeHost(host)) {
+		return nil, fmt.Errorf("%w: %s is a platform host", ErrEgressDenied, host)
+	}
 	addrs, err := r.lookup(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolve %s: %w", ErrUnreachable, host, err)
@@ -90,6 +95,9 @@ func (r *Resolver) guardedDial(ctx context.Context, network, hostport string) (n
 		if !permitted(a, r.denied) {
 			return nil, fmt.Errorf("%w: %s resolves to %s", ErrEgressDenied, host, a)
 		}
+	}
+	if err := r.checkDeniedHostAddrs(ctx, host, addrs); err != nil {
+		return nil, err
 	}
 	var lastErr error
 	for _, a := range addrs {
@@ -107,4 +115,45 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 		return []netip.Addr{addr}, nil
 	}
 	return r.lookupHost(ctx, "ip", host)
+}
+
+// checkDeniedHostAddrs refuses addrs when a named platform host resolves to
+// any of them. A platform host that does not resolve refuses the fetch too,
+// because its addresses cannot be excluded.
+func (r *Resolver) checkDeniedHostAddrs(ctx context.Context, host string, addrs []netip.Addr) error {
+	for _, name := range r.deniedHosts {
+		if _, err := netip.ParseAddr(name); err == nil {
+			continue
+		}
+		platform, err := r.lookupHost(ctx, "ip", name)
+		if err != nil {
+			return fmt.Errorf("%w: platform host %s does not resolve: %w", ErrEgressDenied, name, err)
+		}
+		for _, p := range platform {
+			if slices.ContainsFunc(addrs, func(a netip.Addr) bool { return a.Unmap() == p.Unmap() }) {
+				return fmt.Errorf("%w: %s resolves to platform host %s", ErrEgressDenied, host, name)
+			}
+		}
+	}
+	return nil
+}
+
+// NormalizeHost returns host in the form used to compare platform hosts:
+// lower case without a trailing dot, and IP literals in canonical form.
+func NormalizeHost(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return host
+}
+
+func normalizeHosts(hosts []string) []string {
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		if h = NormalizeHost(h); h != "" && !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+	}
+	return out
 }

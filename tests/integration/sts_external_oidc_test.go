@@ -9,12 +9,10 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1" //nolint:gosec // IAM OIDC thumbprints are SHA-1 by AWS definition.
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -23,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,7 +58,7 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 
 	t.Run("ExternalProvider", func(t *testing.T) {
 		idp := startExternalOIDCFixture(t)
-		gw.UseExternalOIDC(idp.network(nil), 0)
+		gw.UseExternalOIDC(idp.network(nil), nil, 0)
 		token := signWebIdentity(t, jwt.SigningMethodRS256, idp.key, idp.issuer, externalOIDCAudience, externalOIDCSubject)
 
 		provider, err := tenant.IAM.CreateOpenIDConnectProvider(&iam.CreateOpenIDConnectProviderInput{
@@ -93,7 +92,7 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 
 	t.Run("ExternalProviderDerivedThumbprint", func(t *testing.T) {
 		idp := startExternalOIDCFixture(t)
-		gw.UseExternalOIDC(idp.network(idp.root), 0)
+		gw.UseExternalOIDC(idp.network(idp.root), nil, 0)
 
 		// A second account, since the issuer is already registered in the first.
 		other := createTenantAccount(t, gw, "oidc-derived")
@@ -136,6 +135,34 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 // and its single permitted read.
 func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accountID, roleName, providerARN, issuer, audience, subject, token string) string {
 	t.Helper()
+	roleARN := createWebIdentityRole(t, tenant, roleName, providerARN, issuer, audience, subject)
+	out, err := anonymousSTS(t, gw).AssumeRoleWithWebIdentity(&sts.AssumeRoleWithWebIdentityInput{
+		RoleArn:          aws.String(roleARN),
+		RoleSessionName:  aws.String("oidc-proof"),
+		WebIdentityToken: aws.String(token),
+	})
+	require.NoError(t, err, "web identity exchange")
+	require.Equal(t, subject, aws.StringValue(out.SubjectFromWebIdentityToken))
+	require.Equal(t, audience, aws.StringValue(out.Audience))
+
+	creds := out.Credentials
+	session := gw.ClientsWithSessionCreds(t, aws.StringValue(creds.AccessKeyId),
+		aws.StringValue(creds.SecretAccessKey), aws.StringValue(creds.SessionToken))
+
+	who, err := session.STS.GetCallerIdentity(&sts.GetCallerIdentityInput{})
+	require.NoError(t, err)
+	require.Equal(t, accountID, aws.StringValue(who.Account))
+	require.Equal(t, fmt.Sprintf("arn:aws:sts::%s:assumed-role/%s/oidc-proof", accountID, roleName), aws.StringValue(who.Arn))
+
+	_, err = session.EC2.DescribeRegions(nil)
+	require.NoError(t, err, "role-permitted read")
+	return roleARN
+}
+
+// createWebIdentityRole creates a role that trusts providerARN only for the
+// exact audience and subject, with one permitted DescribeRegions read.
+func createWebIdentityRole(t *testing.T, tenant *PrincipalClients, roleName, providerARN, issuer, audience, subject string) string {
+	t.Helper()
 	hostPath := strings.TrimPrefix(issuer, "https://")
 	trust, err := json.Marshal(map[string]any{
 		"Version": "2012-10-17",
@@ -166,27 +193,6 @@ func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accoun
 		PolicyArn: policy.Policy.Arn,
 	})
 	require.NoError(t, err)
-
-	out, err := anonymousSTS(t, gw).AssumeRoleWithWebIdentity(&sts.AssumeRoleWithWebIdentityInput{
-		RoleArn:          role.Role.Arn,
-		RoleSessionName:  aws.String("oidc-proof"),
-		WebIdentityToken: aws.String(token),
-	})
-	require.NoError(t, err, "web identity exchange")
-	require.Equal(t, subject, aws.StringValue(out.SubjectFromWebIdentityToken))
-	require.Equal(t, audience, aws.StringValue(out.Audience))
-
-	creds := out.Credentials
-	session := gw.ClientsWithSessionCreds(t, aws.StringValue(creds.AccessKeyId),
-		aws.StringValue(creds.SecretAccessKey), aws.StringValue(creds.SessionToken))
-
-	who, err := session.STS.GetCallerIdentity(&sts.GetCallerIdentityInput{})
-	require.NoError(t, err)
-	require.Equal(t, accountID, aws.StringValue(who.Account))
-	require.Equal(t, fmt.Sprintf("arn:aws:sts::%s:assumed-role/%s/oidc-proof", accountID, roleName), aws.StringValue(who.Arn))
-
-	_, err = session.EC2.DescribeRegions(nil)
-	require.NoError(t, err, "role-permitted read")
 	return aws.StringValue(role.Role.Arn)
 }
 
@@ -213,14 +219,16 @@ func anonymousSTS(t *testing.T, gw *Gateway) *sts.STS {
 
 func signWebIdentity(t *testing.T, method jwt.SigningMethod, key crypto.Signer, issuer, audience, subject string) string {
 	t.Helper()
+	return signWebIdentityClaims(t, method, key, jwt.MapClaims{"iss": issuer, "aud": audience, "sub": subject})
+}
+
+// signWebIdentityClaims signs claims with a 10 minute lifetime and the fixture kid.
+func signWebIdentityClaims(t *testing.T, method jwt.SigningMethod, key crypto.Signer, claims jwt.MapClaims) string {
+	t.Helper()
 	now := time.Now()
-	tok := jwt.NewWithClaims(method, jwt.MapClaims{
-		"iss": issuer,
-		"aud": audience,
-		"sub": subject,
-		"iat": now.Unix(),
-		"exp": now.Add(10 * time.Minute).Unix(),
-	})
+	claims["iat"] = now.Unix()
+	claims["exp"] = now.Add(10 * time.Minute).Unix()
+	tok := jwt.NewWithClaims(method, claims)
 	tok.Header["kid"] = externalOIDCKeyID
 	signed, err := tok.SignedString(key)
 	require.NoError(t, err)
@@ -257,14 +265,38 @@ func seedClusterOIDC(t *testing.T, gw *Gateway, accountID, cluster, issuer strin
 	require.NoError(t, err)
 }
 
+// seedLocalClusterIssuer publishes issuer and a fresh key for a local cluster.
+func seedLocalClusterIssuer(t *testing.T, gw *Gateway, accountID, cluster, issuer string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	seedClusterOIDC(t, gw, accountID, cluster, issuer, &key.PublicKey)
+}
+
 type externalOIDCFixture struct {
 	issuer string
 	// addr is the loopback listener; the issuer host does not resolve to it.
-	addr       string
-	thumbprint string
-	key        *rsa.PrivateKey
-	root       *x509.Certificate
+	addr string
+	key  *rsa.PrivateKey
+	root *x509.Certificate
+
+	// thumbprint pins chain 0; thumbprints[i] pins chain i.
+	thumbprint  string
+	thumbprints [2]string
+	chains      [2]tls.Certificate
+	active      atomic.Int32
+
+	// requests counts every HTTP request; keysDown answers the key set with 503.
+	requests atomic.Int32
+	keysDown atomic.Bool
+	// While hold is set, discovery reports on held and waits for release.
+	hold    atomic.Bool
+	held    chan struct{}
+	release chan struct{}
 }
+
+// serveChain selects the chain the fixture sends from the next handshake.
+func (f *externalOIDCFixture) serveChain(i int) { f.active.Store(int32(i)) }
 
 // fixturePublicAddr stands in for a public resolution of the issuer host.
 // The test dialer sends it to the loopback listener; it is never dialled.
@@ -324,10 +356,16 @@ func issueFixtureCert(t *testing.T, tmpl *x509.Certificate, parent *fixtureCA) (
 	return cert, key
 }
 
-// startExternalOIDCFixture serves discovery and keys over TLS with a
-// root, intermediate and leaf chain. The registration pin is the SHA-1
-// thumbprint of the intermediate, the top CA the server sends.
+// startExternalOIDCFixture serves discovery and keys at issuer path /dex.
 func startExternalOIDCFixture(t *testing.T) *externalOIDCFixture {
+	t.Helper()
+	return startExternalOIDCFixtureAt(t, "/dex")
+}
+
+// startExternalOIDCFixtureAt serves discovery and keys over TLS under path.
+// Two root, intermediate and leaf chains share one root; the pin of each is
+// the SHA-1 thumbprint of its intermediate, the top CA the server sends.
+func startExternalOIDCFixtureAt(t *testing.T, path string) *externalOIDCFixture {
 	t.Helper()
 	caTmpl := func(serial int64, name string) *x509.Certificate {
 		return &x509.Certificate{
@@ -339,39 +377,57 @@ func startExternalOIDCFixture(t *testing.T) *externalOIDCFixture {
 		}
 	}
 	rootCert, rootKey := issueFixtureCert(t, caTmpl(1, "external OIDC fixture root CA"), nil)
-	interCert, interKey := issueFixtureCert(t, caTmpl(2, "external OIDC fixture intermediate CA"),
-		&fixtureCA{cert: rootCert, key: rootKey})
-	leafCert, leafKey := issueFixtureCert(t, &x509.Certificate{
-		SerialNumber: big.NewInt(3),
-		Subject:      pkix.Name{CommonName: externalOIDCHost},
-		DNSNames:     []string{externalOIDCHost},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}, &fixtureCA{cert: interCert, key: interKey})
-
 	roots := x509.NewCertPool()
 	roots.AddCert(rootCert)
-	intermediates := x509.NewCertPool()
-	intermediates.AddCert(interCert)
-	_, err := leafCert.Verify(x509.VerifyOptions{DNSName: externalOIDCHost, Roots: roots, Intermediates: intermediates})
-	require.NoError(t, err, "fixture chain")
 
 	signingKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
+	f := &externalOIDCFixture{
+		issuer:  "https://" + externalOIDCHost + path,
+		key:     signingKey,
+		root:    rootCert,
+		held:    make(chan struct{}, 16),
+		release: make(chan struct{}),
+	}
+	for i := range f.chains {
+		interCert, interKey := issueFixtureCert(t, caTmpl(int64(10+i), fmt.Sprintf("external OIDC fixture intermediate CA %d", i)),
+			&fixtureCA{cert: rootCert, key: rootKey})
+		leafCert, leafKey := issueFixtureCert(t, &x509.Certificate{
+			SerialNumber: big.NewInt(int64(20 + i)),
+			Subject:      pkix.Name{CommonName: externalOIDCHost},
+			DNSNames:     []string{externalOIDCHost},
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}, &fixtureCA{cert: interCert, key: interKey})
+		intermediates := x509.NewCertPool()
+		intermediates.AddCert(interCert)
+		_, err := leafCert.Verify(x509.VerifyOptions{DNSName: externalOIDCHost, Roots: roots, Intermediates: intermediates})
+		require.NoError(t, err, "fixture chain %d", i)
+		f.chains[i] = tls.Certificate{Certificate: [][]byte{leafCert.Raw, interCert.Raw}, PrivateKey: leafKey}
+		f.thumbprints[i] = oidcdiscovery.Thumbprint(interCert)
+	}
+	f.thumbprint = f.thumbprints[0]
 
-	issuer := "https://" + externalOIDCHost + "/dex"
 	mux := http.NewServeMux()
-	mux.HandleFunc("/dex/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(path+"/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		if f.hold.Load() {
+			f.held <- struct{}{}
+			<-f.release
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"issuer":                                issuer,
-			"jwks_uri":                              issuer + "/keys",
+			"issuer":                                f.issuer,
+			"jwks_uri":                              f.issuer + "/keys",
 			"id_token_signing_alg_values_supported": []string{"RS256"},
 			"subject_types_supported":               []string{"public"},
 			"response_types_supported":              []string{"code"},
 		})
 	})
-	mux.HandleFunc("/dex/keys", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(path+"/keys", func(w http.ResponseWriter, _ *http.Request) {
+		if f.keysDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
 			"kty": "RSA", "kid": externalOIDCKeyID, "use": "sig", "alg": "RS256",
@@ -380,20 +436,18 @@ func startExternalOIDCFixture(t *testing.T) *externalOIDCFixture {
 		}}})
 	})
 
-	srv := httptest.NewUnstartedServer(mux)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.requests.Add(1)
+		mux.ServeHTTP(w, r)
+	}))
 	srv.TLS = &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{leafCert.Raw, interCert.Raw}, PrivateKey: leafKey}},
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return &f.chains[f.active.Load()], nil
+		},
 	}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
-
-	sum := sha1.Sum(interCert.Raw) //nolint:gosec // IAM OIDC thumbprints are SHA-1 by AWS definition.
-	return &externalOIDCFixture{
-		issuer:     issuer,
-		addr:       srv.Listener.Addr().String(),
-		thumbprint: hex.EncodeToString(sum[:]),
-		key:        signingKey,
-		root:       rootCert,
-	}
+	f.addr = srv.Listener.Addr().String()
+	return f
 }

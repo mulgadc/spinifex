@@ -33,11 +33,11 @@ type ExternalOIDCResolver interface {
 // SetExternalOIDC enables exchange of tokens from external issuers. local
 // selects the offline EKS path by exact issuer; maxInFlight <= 0 uses the
 // default cap. Must be called before requests are handled.
-func (s *STSServiceImpl) SetExternalOIDC(local iamdomain.ClusterIssuerLookup, external ExternalOIDCResolver, maxInFlight int) {
+func (s *STSServiceImpl) SetExternalOIDC(local iamdomain.LocalOIDC, external ExternalOIDCResolver, maxInFlight int) {
 	if maxInFlight <= 0 {
 		maxInFlight = defaultExternalExchanges
 	}
-	s.clusterIssuers = local
+	s.localOIDC = local
 	s.externalOIDC = external
 	s.externalSlots = make(chan struct{}, maxInFlight)
 }
@@ -45,19 +45,24 @@ func (s *STSServiceImpl) SetExternalOIDC(local iamdomain.ClusterIssuerLookup, ex
 // verifyWebIdentityToken verifies rawToken and returns its claims and the
 // effective audience that the trust policy evaluates.
 func (s *STSServiceImpl) verifyWebIdentityToken(ctx context.Context, roleAccountID, roleARN, rawToken string) (*webIdentityClaims, []string, error) {
-	if s.externalOIDC == nil || s.clusterIssuers == nil {
+	if s.externalOIDC == nil || s.localOIDC.Clusters == nil {
 		return s.verifyClusterWebIdentity(ctx, roleAccountID, roleARN, rawToken)
 	}
 	unverified := &webIdentityClaims{}
 	if _, _, err := jwt.NewParser().ParseUnverified(rawToken, unverified); err != nil || unverified.Issuer == "" {
 		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
 	}
-	local, err := iamdomain.IsLocalOIDCIssuer(ctx, s.clusterIssuers, unverified.Issuer)
+	path, err := iamdomain.ClassifyOIDCIssuer(ctx, s.localOIDC, unverified.Issuer)
 	if err != nil {
 		return nil, nil, fmt.Errorf("look up local OIDC issuer: %w", err)
 	}
-	if local {
+	switch path {
+	case iamdomain.OIDCIssuerLocal:
 		return s.verifyClusterWebIdentity(ctx, roleAccountID, roleARN, rawToken)
+	case iamdomain.OIDCIssuerLocalUnavailable:
+		slog.Warn("AssumeRoleWithWebIdentity: local issuer has no published cluster or keys",
+			"role_arn", roleARN, "issuer", unverified.Issuer)
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
 	}
 	return s.verifyExternalWebIdentity(ctx, roleAccountID, roleARN, rawToken, unverified.Issuer)
 }

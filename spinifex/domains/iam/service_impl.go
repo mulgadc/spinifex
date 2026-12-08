@@ -111,7 +111,7 @@ type IAMServiceImpl struct {
 	key                    *masterkey.Key
 	sessionRevoker         SessionRevoker
 	recordLocks            recordLocks
-	clusterIssuers         ClusterIssuerLookup
+	localOIDC              LocalOIDC
 	externalOIDC           ExternalOIDCResolver
 }
 

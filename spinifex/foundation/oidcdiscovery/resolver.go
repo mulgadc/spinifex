@@ -42,6 +42,9 @@ type Config struct {
 	Roots *x509.CertPool
 	// Denied adds platform control prefixes to the built-in non-public ranges.
 	Denied []netip.Prefix
+	// DeniedHosts names platform control hosts. A fetch to one of them, or to
+	// an address one of them resolves to at dial time, is refused.
+	DeniedHosts []string
 	// LookupNetIP resolves a host name; nil uses net.DefaultResolver.
 	LookupNetIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	// DialContext opens a connection to an already checked IP address and port.
@@ -60,6 +63,7 @@ type Config struct {
 type Resolver struct {
 	roots       *x509.CertPool
 	denied      []netip.Prefix
+	deniedHosts []string
 	lookupHost  func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	dial        func(ctx context.Context, network, addr string) (net.Conn, error)
 	timeout     time.Duration
@@ -73,6 +77,7 @@ func New(cfg Config) *Resolver {
 	r := &Resolver{
 		roots:       cfg.Roots,
 		denied:      append([]netip.Prefix(nil), cfg.Denied...),
+		deniedHosts: normalizeHosts(cfg.DeniedHosts),
 		lookupHost:  cfg.LookupNetIP,
 		dial:        cfg.DialContext,
 		timeout:     cfg.Timeout,

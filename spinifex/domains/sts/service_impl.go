@@ -38,9 +38,9 @@ type STSServiceImpl struct {
 	presignedNow func() time.Time
 
 	// External issuer exchange; nil until SetExternalOIDC.
-	clusterIssuers iamdomain.ClusterIssuerLookup
-	externalOIDC   ExternalOIDCResolver
-	externalSlots  chan struct{}
+	localOIDC     iamdomain.LocalOIDC
+	externalOIDC  ExternalOIDCResolver
+	externalSlots chan struct{}
 }
 
 var (

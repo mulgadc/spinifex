@@ -1,10 +1,15 @@
 package elbv2
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/nats-io/nats.go"
 )
 
@@ -33,6 +38,11 @@ func NewNATSSystemInstanceLauncher(nc *nats.Conn, timeout time.Duration) SystemI
 type natsSystemInstanceLaunchEnvelope struct {
 	Output *SystemInstanceOutput `json:"output,omitempty"`
 	Error  string                `json:"error,omitempty"`
+}
+
+// stoppedTerminateRequest is the ec2.terminate request body.
+type stoppedTerminateRequest struct {
+	InstanceID string `json:"instance_id"`
 }
 
 type natsSystemInstanceTerminateEnvelope struct {
@@ -82,6 +92,9 @@ func (l *natsSystemInstanceLauncher) TerminateSystemInstance(instanceID string) 
 
 	subject := fmt.Sprintf("system.TerminateInstance.%s", instanceID)
 	reply, err := l.nc.Request(subject, nil, l.timeout)
+	if errors.Is(err, nats.ErrNoResponders) {
+		return l.terminateStoppedSystemInstance(instanceID)
+	}
 	if err != nil {
 		return fmt.Errorf("nats request %s: %w", subject, err)
 	}
@@ -94,6 +107,17 @@ func (l *natsSystemInstanceLauncher) TerminateSystemInstance(instanceID string) 
 		return fmt.Errorf("%s", env.Error)
 	}
 	return nil
+}
+
+// No node owns a stopped VM, so any worker terminates it from its shared record.
+// The VM is in the system account; NotFound means it is already gone.
+func (l *natsSystemInstanceLauncher) terminateStoppedSystemInstance(instanceID string) error {
+	_, err := natsmsg.NATSRequest[struct{}](context.Background(), l.nc, "ec2.terminate",
+		stoppedTerminateRequest{InstanceID: instanceID}, l.timeout, awsidentifiers.GlobalAccountID)
+	if err == nil || awserrors.IsErrorCode(err, awserrors.ErrorInvalidInstanceIDNotFound) {
+		return nil
+	}
+	return fmt.Errorf("terminate stopped system instance %s: %w", instanceID, err)
 }
 
 func (l *natsSystemInstanceLauncher) RebootSystemInstance(instanceID string) error {

@@ -9,7 +9,11 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/internal/testkit"
+	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -377,4 +381,59 @@ func TestNATSSystemInstanceLauncher_RebootDecodeFailureAndRemoteError(t *testing
 	err = l.RebootSystemInstance("i-refused")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a system instance")
+}
+
+// subscribeStoppedTerminate answers ec2.terminate with reply and records the
+// instance ID and account header of each request.
+func subscribeStoppedTerminate(t *testing.T, nc *nats.Conn, reply []byte) <-chan [2]string {
+	t.Helper()
+	got := make(chan [2]string, 1)
+	sub, err := nc.Subscribe("ec2.terminate", func(msg *nats.Msg) {
+		var in ec2instance.TerminateStoppedInstanceInput
+		_ = json.Unmarshal(msg.Data, &in)
+		got <- [2]string{in.InstanceID, msg.Header.Get(natsmsg.AccountIDHeader)}
+		_ = msg.Respond(reply)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	return got
+}
+
+func TestNATSSystemInstanceLauncher_TerminateStoppedVMFromSharedRecord(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	defer nc.Close()
+
+	reply, _ := json.Marshal(ec2instance.TerminateStoppedInstanceOutput{Status: "terminated", InstanceID: "i-stopped"})
+	got := subscribeStoppedTerminate(t, nc, reply)
+
+	err := NewNATSSystemInstanceLauncher(nc, 2*time.Second).TerminateSystemInstance("i-stopped")
+	require.NoError(t, err)
+	req := <-got
+	assert.Equal(t, "i-stopped", req[0])
+	assert.Equal(t, awsidentifiers.GlobalAccountID, req[1], "the VM is owned by the system account")
+}
+
+func TestNATSSystemInstanceLauncher_TerminateStoppedVMAlreadyGone(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	defer nc.Close()
+
+	got := subscribeStoppedTerminate(t, nc, awserrors.GenerateErrorPayload(awserrors.ErrorInvalidInstanceIDNotFound))
+
+	err := NewNATSSystemInstanceLauncher(nc, 2*time.Second).TerminateSystemInstance("i-gone")
+	require.NoError(t, err)
+	assert.Equal(t, "i-gone", (<-got)[0])
+}
+
+func TestNATSSystemInstanceLauncher_TerminateStoppedVMErrorSurfaces(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	defer nc.Close()
+
+	subscribeStoppedTerminate(t, nc, awserrors.GenerateErrorPayload(awserrors.ErrorServerInternal))
+
+	err := NewNATSSystemInstanceLauncher(nc, 2*time.Second).TerminateSystemInstance("i-stuck")
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorServerInternal), "got %v", err)
 }

@@ -88,11 +88,11 @@ func TestService_CreateService_RefusesUnregistrableLoadBalancer(t *testing.T) {
 		tg, targetType  string
 		want            string
 	}{
-		"bridge":           {mode: NetworkModeBridge, container: "app", port: 80, tg: lbTGARN, want: "uses bridge"},
-		"host":             {mode: NetworkModeHost, container: "app", port: 80, tg: lbTGARN, want: "uses host"},
-		"instance target":  {mode: NetworkModeAwsvpc, container: "app", port: 80, tg: lbTGARN, targetType: "instance", want: "has target type instance"},
-		"unknown port":     {mode: NetworkModeAwsvpc, container: "app", port: 8080, tg: lbTGARN, want: "container port 8080"},
-		"unknown container": {mode: NetworkModeAwsvpc, container: "web", port: 80, tg: lbTGARN, want: "container web"},
+		"bridge":               {mode: NetworkModeBridge, container: "app", port: 80, tg: lbTGARN, want: "uses bridge"},
+		"host":                 {mode: NetworkModeHost, container: "app", port: 80, tg: lbTGARN, want: "uses host"},
+		"instance target":      {mode: NetworkModeAwsvpc, container: "app", port: 80, tg: lbTGARN, targetType: "instance", want: "has target type instance"},
+		"unknown port":         {mode: NetworkModeAwsvpc, container: "app", port: 8080, tg: lbTGARN, want: "container port 8080"},
+		"unknown container":    {mode: NetworkModeAwsvpc, container: "web", port: 80, tg: lbTGARN, want: "container web"},
 		"missing target group": {mode: NetworkModeAwsvpc, container: "app", port: 80, tg: missingTGARN, want: "was not found"},
 	}
 	for name, tc := range cases {

@@ -716,13 +716,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			return
 		}
 
-		// A reboot ends this process on purpose and starts its replacement, so
-		// the exit belongs to the reboot rather than to crash recovery.
-		if instance.qemuPID.Load() != int64(cmd.Process.Pid) {
-			slog.Info("Replaced VM process exited", "instance", instance.ID, "pid", cmd.Process.Pid, "err", waitErr)
-			return
-		}
-		m.HandleQEMUExit(instance, waitErr)
+		m.HandleQEMUExit(instance, int64(cmd.Process.Pid), waitErr)
 	}()
 
 	pid := <-processChan

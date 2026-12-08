@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
@@ -539,6 +540,8 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	delete(r.staleOnce, id)
 	delete(r.backoff, id)
 
+	r.followPlacementGroup(ctx, instance)
+
 	// The guest is running here and the cloud underneath still delivers its
 	// public address to the node that died, so this is the last thing between a
 	// recovered instance and a reachable one. It runs in line rather than waiting
@@ -548,6 +551,41 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 
 	slog.InfoContext(ctx, "Recovered an instance onto this node",
 		"instanceId", id, "from", candidate.from, "node", r.daemon.node)
+}
+
+// followPlacementGroup moves a recovered instance in its placement group record
+// to this node, so the spread rule and a later terminate name the node it runs
+// on. A move that fails leaves the record and the instance on the old node.
+func (r *instanceRecovery) followPlacementGroup(ctx context.Context, instance *vm.VM) {
+	groups := r.daemon.placementGroupService
+	if groups == nil {
+		return
+	}
+	var group, recorded, accountID string
+	r.daemon.vmMgr.Inspect(instance, func(v *vm.VM) {
+		group, recorded, accountID = v.PlacementGroupName, v.PlacementGroupNode, v.AccountID
+	})
+	if group == "" || recorded == r.daemon.node {
+		return
+	}
+
+	if err := groups.MoveInstance(ctx, &ec2placementgroup.MoveInstanceInput{
+		GroupName:  group,
+		FromNode:   recorded,
+		ToNode:     r.daemon.node,
+		InstanceID: instance.ID,
+	}, accountID); err != nil {
+		slog.ErrorContext(ctx, "Instance recovery could not move the instance in its placement group",
+			"instanceId", instance.ID, "groupName", group, "from", recorded, "err", err)
+		return
+	}
+	if _, err := r.daemon.vmMgr.UpdateAndPersist(instance.ID, func(v *vm.VM) bool {
+		v.PlacementGroupNode = r.daemon.node
+		return true
+	}); err != nil {
+		slog.WarnContext(ctx, "Instance recovery could not persist the placement group node",
+			"instanceId", instance.ID, "err", err)
+	}
 }
 
 // abandon stops trying and leaves the instance stopped with the reason it

@@ -83,13 +83,9 @@ func TestRLC1_VPCDeleteNotFoundOnAbsent(t *testing.T) {
 	}
 }
 
-// TestRLC_ENINonDeadlock enforces historic PROP-LIFECYCLE-003 §2 (break the un-terminable-ENI
-// deadlock). The public DeleteNetworkInterface guard must keep rejecting an
-// in-use ENI — that protects an ENI a *different* live instance holds — while
-// owner teardown of the attachment it holds must delete the in-use ENI anyway.
-// Without the force path a failed DetachENI CAS leaves the ENI stuck "in-use"
-// and the in-use guard then blocks delete forever, so the instance can never
-// finish terminating.
+// The public delete still refuses an in-use ENI, while owner teardown of the
+// attachment it holds deletes it anyway. Otherwise a failed detach leaves the
+// ENI in-use for ever, and the instance can never finish terminating.
 func TestRLC_ENINonDeadlock(t *testing.T) {
 	t.Parallel()
 	svc := setupTestVPCService(t)
@@ -107,7 +103,7 @@ func TestRLC_ENINonDeadlock(t *testing.T) {
 		NetworkInterfaceId: aws.String(eniId),
 	}, testAccountID)
 	assert.ErrorContainsf(t, err, "is currently in use.: InvalidParameterValue",
-		"historic PROP-LIFECYCLE-003 §2: the in-use guard must still protect an ENI held by a different live instance")
+		"the in-use guard must still protect an ENI held by a different live instance")
 
 	// The owning instance's teardown must break the deadlock.
 	deleted, err := svc.DeleteENIIf(context.Background(), testAccountID, eniId, HoldsAttachment(attachID))
@@ -119,9 +115,9 @@ func TestRLC_ENINonDeadlock(t *testing.T) {
 	}, testAccountID)
 	assert.ErrorContains(t, err, "InvalidNetworkInterfaceID.NotFound")
 
-	// Idempotent: tearing down an already-gone ENI is success with nothing deleted.
+	// An already-gone ENI answers NotFound, which owner teardown reads as done.
 	deleted, err = svc.DeleteENIIf(context.Background(), testAccountID, eniId, HoldsAttachment(attachID))
-	require.NoErrorf(t, err, "owner teardown of an absent ENI must be idempotent success")
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorInvalidNetworkInterfaceIDNotFound), "got %v", err)
 	assert.False(t, deleted)
 }
 

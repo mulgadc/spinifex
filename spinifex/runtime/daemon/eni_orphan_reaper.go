@@ -54,9 +54,8 @@ type eniOrphanReaper struct {
 	instances instanceIndex
 	eip       eipDisassociator
 	minAge    time.Duration
-	// missing holds the attachments whose instance was absent last sweep. An
-	// instance record is written after its ENI is attached, so a single absent
-	// reading can be a launch mid-flight rather than a zombie; only an
+	// missing holds the attachments whose instance was absent last sweep. A
+	// launch writes its instance record after the attach, so only an
 	// attachment missing from two consecutive sweeps is reaped.
 	missing map[staleAttachment]bool
 }
@@ -137,10 +136,8 @@ func (r *eniOrphanReaper) sweepAbandonedLaunches(ctx context.Context) (int, erro
 	return reaped, nil
 }
 
-// sweepStaleAttachments deletes ENIs still naming an instance the control plane
-// no longer holds anywhere. The delete uses the force path, which exists for
-// exactly this owner-driven teardown; the in-use guard is left alone, since it
-// is right to reject a delete aimed at another live instance's interface.
+// sweepStaleAttachments frees ENIs still naming an instance the control plane
+// no longer holds anywhere. It acts only on the attachment it listed.
 func (r *eniOrphanReaper) sweepStaleAttachments(ctx context.Context) (int, error) {
 	if r.instances == nil {
 		return 0, nil
@@ -205,13 +202,12 @@ func (r *eniOrphanReaper) sweepStaleAttachments(ctx context.Context) (int, error
 	return reaped, nil
 }
 
-// reapStale frees one zombie ENI, reporting whether it acted. An interface the
-// owner asked to keep is detached rather than deleted, matching what terminate
-// does with the same flag. Both act only while the record still holds the
-// attachment and the flag the sweep listed.
+// reapStale frees one zombie ENI, reporting whether it acted. As terminate
+// does, a kept interface is detached and any other is deleted, only while the
+// record holds the attachment and the flag the sweep listed.
 func (r *eniOrphanReaper) reapStale(ctx context.Context, candidate ec2vpc.AccountENI) bool {
 	holds := listedAttachment(&candidate.Record)
-	if !deletesOnTermination(&candidate.Record) {
+	if !candidate.Record.DeletesOnTermination() {
 		return r.detachStale(ctx, candidate, holds)
 	}
 
@@ -224,6 +220,11 @@ func (r *eniOrphanReaper) reapStale(ctx context.Context, candidate ec2vpc.Accoun
 		"createdAt", candidate.Record.CreatedAt)
 
 	deleted, err := r.vpc.DeleteENIIf(ctx, candidate.AccountID, eniID, holds)
+	if awserrors.IsNotFound(err) {
+		// Another deleter won; the association it may have left is stale.
+		r.releaseEIP(ctx, candidate.AccountID, eniID)
+		return true
+	}
 	if err != nil {
 		slog.WarnContext(ctx, "eni-orphan: stale ENI delete failed",
 			"eniId", eniID, "accountId", candidate.AccountID, "err", err)
@@ -271,15 +272,10 @@ func (r *eniOrphanReaper) detachStale(ctx context.Context, candidate ec2vpc.Acco
 // the listed DeleteOnTermination, so a customer's change stops the reaper.
 func listedAttachment(listed *ec2vpc.ENIRecord) func(*ec2vpc.ENIRecord) bool {
 	same := ec2vpc.SameAttachment(listed)
-	deletes := deletesOnTermination(listed)
+	deletes := listed.DeletesOnTermination()
 	return func(rec *ec2vpc.ENIRecord) bool {
-		return same(rec) && deletesOnTermination(rec) == deletes
+		return same(rec) && rec.DeletesOnTermination() == deletes
 	}
-}
-
-// deletesOnTermination reads an unset flag as true, the default terminate uses.
-func deletesOnTermination(rec *ec2vpc.ENIRecord) bool {
-	return rec.DeleteOnTermination == nil || *rec.DeleteOnTermination
 }
 
 // releaseEIP drops any EIP association held on eniID, after the interface is

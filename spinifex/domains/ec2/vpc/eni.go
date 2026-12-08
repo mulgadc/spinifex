@@ -393,16 +393,22 @@ func (s *VPCServiceImpl) DetachAndDeleteENI(ctx context.Context, accountID, eniI
 
 // DeleteENIIf deletes eniID only while holds is true for the stored record,
 // at the revision it judged, and releases the record's addresses only after
-// that delete wins. deleted is false when the record is absent or no longer holds.
+// that delete wins. An absent record returns the ENI's NotFound error.
 func (s *VPCServiceImpl) DeleteENIIf(ctx context.Context, accountID, eniID string, holds func(*ENIRecord) bool) (deleted bool, err error) {
 	const maxAttempts = 3
 	key := kvstore.AccountKey(accountID, eniID)
 	var lastErr error
+	var lastIP string
 
 	for range maxAttempts {
 		entry, getErr := s.eniKV.Get(ctx, key)
 		if errors.Is(getErr, jetstream.ErrKeyNotFound) {
-			return false, nil
+			if lastErr != nil {
+				// The store may have applied the failed delete; its release never ran.
+				slog.ErrorContext(ctx, "DeleteENIIf: record absent after a failed delete, its address may still be allocated",
+					"eniId", eniID, "accountID", accountID, "privateIp", lastIP, "err", lastErr)
+			}
+			return false, eniNotFoundError(eniID)
 		}
 		if getErr != nil {
 			return false, &storeError{getErr}
@@ -417,9 +423,9 @@ func (s *VPCServiceImpl) DeleteENIIf(ctx context.Context, accountID, eniID strin
 
 		if delErr := s.eniKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision())); delErr != nil {
 			if errors.Is(delErr, jetstream.ErrKeyNotFound) {
-				return false, nil
+				return false, eniNotFoundError(eniID)
 			}
-			lastErr = delErr
+			lastErr, lastIP = delErr, record.PrivateIpAddress
 			continue // the record moved; judge it again
 		}
 
@@ -741,52 +747,47 @@ func eniMatchesFilters(record *ENIRecord, filters map[string][]string) bool {
 // AttachENI marks an ENI as attached to an instance (internal use by RunInstances).
 // accountID scopes the lookup to the correct KV key.
 func (s *VPCServiceImpl) AttachENI(accountID, eniId, instanceId string, deviceIndex int64) (string, error) {
-	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", nil, false)
+	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", false)
 }
 
 // AttachNetworkInterface attaches an ENI on a customer's AttachNetworkInterface
 // call. As on AWS, the new attachment keeps the interface when the instance
 // terminates. The same write marks the hot-plug as attaching.
 func (s *VPCServiceImpl) AttachNetworkInterface(accountID, eniId, instanceId string, deviceIndex int64) (string, error) {
-	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", aws.Bool(false), true)
+	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", true)
 }
 
 // AttachENIWithOwner attaches the ENI and records instanceOwnerID as the owner
 // of the attached instance in the same write, so no later write can lose the
 // stamp. An empty owner leaves the record's owner untouched.
 func (s *VPCServiceImpl) AttachENIWithOwner(accountID, eniId, instanceId string, deviceIndex int64, instanceOwnerID string) (string, error) {
-	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, instanceOwnerID, nil, false)
+	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, instanceOwnerID, false)
 }
 
-func (s *VPCServiceImpl) attachENI(ctx context.Context, accountID, eniId, instanceId string, deviceIndex int64, instanceOwnerID string, deleteOnTermination *bool, hotPlug bool) (string, error) {
+func (s *VPCServiceImpl) attachENI(ctx context.Context, accountID, eniId, instanceId string, deviceIndex int64, instanceOwnerID string, hotPlug bool) (string, error) {
 	attachmentId := awsidentifiers.GenerateResourceID("eni-attach")
 	err := s.casENI(ctx, kvstore.AccountKey(accountID, eniId), eniId, func(record *ENIRecord) error {
 		if record.Status == "in-use" {
 			return errors.New(awserrors.ErrorInvalidNetworkInterfaceInUse)
 		}
+		// A record detached by older code can still hold an earlier
+		// attachment's hot-plug state; none of it belongs to this one.
+		record.ClearAttachment()
 		record.Status = "in-use"
 		record.AttachmentId = attachmentId
 		record.InstanceId = instanceId
 		record.DeviceIndex = deviceIndex
 		record.AttachTime = time.Now().UTC()
-		// A record detached by older code can still hold an earlier
-		// attachment's hot-plug state; none of it belongs to this one.
-		record.AttachmentStatus = ""
-		record.HotPlugSlot = 0
-		record.DetachForce = false
-		record.AttachmentStateAt = time.Time{}
+		if instanceOwnerID != "" {
+			record.InstanceOwnerId = instanceOwnerID
+		}
+		// A customer attach keeps the interface on terminate, as on AWS. Other
+		// attaches default to true and keep an earlier explicit value.
 		if hotPlug {
 			record.AttachmentStatus = "attaching"
 			record.AttachmentStateAt = time.Now()
 			record.LastAttachError = ""
-		}
-		if instanceOwnerID != "" {
-			record.InstanceOwnerId = instanceOwnerID
-		}
-		// An explicit value is stamped; otherwise default to true on first attach
-		// and keep an explicit value from an earlier attach across re-attach.
-		if deleteOnTermination != nil {
-			record.DeleteOnTermination = aws.Bool(*deleteOnTermination)
+			record.DeleteOnTermination = aws.Bool(false)
 		} else if record.DeleteOnTermination == nil {
 			record.DeleteOnTermination = aws.Bool(true)
 		}
@@ -842,6 +843,11 @@ func (r *ENIRecord) ClearAttachment() {
 	r.HotPlugSlot = 0
 	r.DetachForce = false
 	r.AttachmentStateAt = time.Time{}
+}
+
+// DeletesOnTermination reads an unset flag as true, the default terminate uses.
+func (r *ENIRecord) DeletesOnTermination() bool {
+	return r.DeleteOnTermination == nil || *r.DeleteOnTermination
 }
 
 // HoldsAttachment matches a record that still holds the attachment id.
@@ -1292,7 +1298,7 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 			DeviceIndex:         aws.Int64(record.DeviceIndex),
 			NetworkCardIndex:    aws.Int64(0),
 			Status:              aws.String("attached"),
-			DeleteOnTermination: aws.Bool(record.DeleteOnTermination == nil || *record.DeleteOnTermination),
+			DeleteOnTermination: aws.Bool(record.DeletesOnTermination()),
 		}
 		if !record.AttachTime.IsZero() {
 			eni.Attachment.AttachTime = aws.Time(record.AttachTime)

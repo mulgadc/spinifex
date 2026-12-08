@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ type hookedKV struct {
 	beforeGet    func()
 	afterGet     func()
 	beforeUpdate func()
+	afterUpdate  func()
 	failDelete   func() error
 }
 
@@ -45,7 +47,11 @@ func (k *hookedKV) Update(ctx context.Context, key string, value []byte, last ui
 	if k.beforeUpdate != nil {
 		k.beforeUpdate()
 	}
-	return k.KeyValue.Update(ctx, key, value, last)
+	rev, err := k.KeyValue.Update(ctx, key, value, last)
+	if err == nil && k.afterUpdate != nil {
+		k.afterUpdate()
+	}
+	return rev, err
 }
 
 func (k *hookedKV) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
@@ -96,9 +102,11 @@ func TestENIReconciler_LeavesARecordThatChangedAfterTheSweepRead(t *testing.T) {
 		name, status string
 		device       bool
 	}{
+		{"row 2 attached without device", "attached", false},
 		{"row 3 attaching with device", "attaching", true},
 		{"row 4 attaching without device", "attaching", false},
 		{"row 5 detaching with device", "detaching", true},
+		{"row 6 detaching without device", "detaching", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,6 +172,47 @@ func TestENIReconciler_DetachReplayKeepsTheInterfaceInUseDuringTheUnplug(t *test
 	rec := eniStatus(t, f)
 	assert.Equal(t, "available", rec.Status)
 	assert.False(t, f.stub.HasDevice("net-eni-1"))
+}
+
+// A customer detach retry and reattach cannot come between row 5's claim and
+// its unplug, so the replay never removes the replacement's device.
+func TestENIReconciler_DetachReplayLeavesAReattachAfterTheClaim(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	seedAttached(t, f, "detaching", 1, time.Minute, false, true)
+	original := eniStatus(t, f).AttachmentId
+
+	customer := func() {
+		detach := ec2v1.EC2InstanceCommand{ID: f.vmInst.ID, DetachENIData: &ec2v1.DetachENIData{AttachmentID: original}}
+		driveHandler(t, f.daemon.natsConn, "test.replay.detach", func(msg *nats.Msg) {
+			f.daemon.handleDetachNetworkInterface(context.Background(), msg, detach, f.vmInst)
+		})
+		attach := ec2v1.EC2InstanceCommand{ID: f.vmInst.ID, AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 1}}
+		driveHandler(t, f.daemon.natsConn, "test.replay.attach", func(msg *nats.Msg) {
+			f.daemon.handleAttachNetworkInterface(context.Background(), msg, attach, f.vmInst)
+		})
+	}
+	// The retry runs right after the claim write when the mutex is free, else
+	// once it is, which is after the sweep.
+	deferred := false
+	hookENIKV(f.daemon.vpcService).afterUpdate = onceAt(1, func() {
+		if !f.vmInst.ENIRequests.Mu.TryLock() {
+			deferred = true
+			return
+		}
+		f.vmInst.ENIRequests.Mu.Unlock()
+		customer()
+	})
+
+	_, err := r.Sweep(t.Context())
+	require.NoError(t, err)
+	if deferred {
+		customer()
+	}
+
+	rec := eniStatus(t, f)
+	require.NotEqual(t, original, rec.AttachmentId, "the customer reattach must hold the interface")
+	assert.Equal(t, "attached", rec.AttachmentStatus)
+	assert.True(t, f.stub.HasDevice("net-eni-"+strconv.Itoa(rec.HotPlugSlot)), "the replacement's device must survive the replay")
 }
 
 // A replayed unplug that fails still ends the attachment; row 7 then removes
@@ -279,7 +328,8 @@ func TestENIOrphanReaper_LeavesAnENIReattachedAfterTheWriteRead(t *testing.T) {
 		t.Run(map[bool]string{false: "delete on termination", true: "kept on termination"}[keep], func(t *testing.T) {
 			t.Parallel()
 			index := &movingInstanceIndex{live: []string{"i-somebody-else", "i-live"}}
-			r, vpcSvc, eniID := staleReaperFixture(t, "i-gone", index, &fakeEIPDisassociator{associated: map[string]bool{}})
+			eip := &fakeEIPDisassociator{associated: map[string]bool{}}
+			r, vpcSvc, eniID := staleReaperFixture(t, "i-gone", index, eip)
 			require.NoError(t, vpcSvc.UpdateENI(reaperTestAccountID, eniID, func(rec *ec2vpc.ENIRecord) {
 				rec.DeleteOnTermination = aws.Bool(!keep)
 			}))
@@ -294,6 +344,7 @@ func TestENIOrphanReaper_LeavesAnENIReattachedAfterTheWriteRead(t *testing.T) {
 			rec, err := vpcSvc.GetENIRecord(reaperTestAccountID, eniID)
 			require.NoError(t, err, "the reaper deleted an interface reattached to a live instance")
 			assert.Equal(t, "i-live", rec.InstanceId, "the reaper detached an interface reattached to a live instance")
+			assert.Empty(t, eip.calls, "the reaper took the EIP of an interface reattached to a live instance")
 		})
 	}
 }
@@ -310,6 +361,8 @@ func TestReleaseAttachedENIs_LeavesAnENIThatMovedAfterTheListing(t *testing.T) {
 			require.NoError(t, f.daemon.vpcService.UpdateENI(testAccountID, f.eniID, func(rec *ec2vpc.ENIRecord) {
 				rec.DeleteOnTermination = aws.Bool(!keep)
 			}))
+			eip := newStubEIPDisassociator(f.eniID)
+			f.daemon.eipService = eip
 			hooked := hookENIKV(f.daemon.vpcService)
 			// Read 1 is the listing, read 2 is the write's own read.
 			hooked.afterGet = onceAt(2, func() {
@@ -321,6 +374,7 @@ func TestReleaseAttachedENIs_LeavesAnENIThatMovedAfterTheListing(t *testing.T) {
 			rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
 			require.NoError(t, err, "terminate deleted an interface reattached to a live instance")
 			assert.Equal(t, "i-live", rec.InstanceId, "terminate detached an interface reattached to a live instance")
+			assert.Empty(t, eip.calls, "terminate took the EIP of an interface reattached to a live instance")
 		})
 	}
 }
@@ -344,6 +398,56 @@ func TestReleaseAttachedENIs_ADeleteOnTerminationChangeStopsTheDelete(t *testing
 	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
 	require.NoError(t, err, "terminate deleted an interface its owner chose to keep")
 	assert.False(t, aws.BoolValue(rec.DeleteOnTermination))
+	assert.Equal(t, f.vmInst.ID, rec.InstanceId, "the listing must see the old value, so this sweep skips the ENI")
+}
+
+// An ENI deleted after terminate listed it may still hold the EIP association a
+// stopped terminate left, so terminate releases it.
+func TestReleaseAttachedENIs_ReleasesTheEIPOfAnENIGoneAfterTheListing(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	f.vmInst.AccountID = testAccountID
+	_, err := f.daemon.vpcService.AttachENI(testAccountID, f.eniID, f.vmInst.ID, 1)
+	require.NoError(t, err)
+	eip := newStubEIPDisassociator(f.eniID)
+	f.daemon.eipService = eip
+	hooked := hookENIKV(f.daemon.vpcService)
+	// Read 1 is the listing.
+	hooked.afterGet = onceAt(1, func() {
+		_, err := f.daemon.vpcService.DetachAndDeleteENI(context.Background(), testAccountID, f.eniID, true)
+		require.NoError(t, err)
+	})
+
+	(&instanceCleanerAdapter{d: f.daemon}).releaseAttachedENIs(f.vmInst)
+
+	assert.Equal(t, []string{f.eniID}, eip.calls)
+}
+
+// Terminate deletes its primary ENI only while the record still names the
+// instance. A detach ends that authority, whether or not another instance
+// then attached the interface.
+func TestInstanceCleaner_LeavesAPrimaryENIThatNoLongerNamesTheInstance(t *testing.T) {
+	for _, reattached := range []bool{true, false} {
+		t.Run(map[bool]string{true: "attached to another instance", false: "detached"}[reattached], func(t *testing.T) {
+			f := newENIHotPlugFixture(t)
+			f.vmInst.AccountID = testAccountID
+			f.vmInst.ENIId = f.eniID
+			_, err := f.daemon.vpcService.AttachENI(testAccountID, f.eniID, "i-other", 0)
+			require.NoError(t, err)
+			want := "i-other"
+			if !reattached {
+				require.NoError(t, f.daemon.vpcService.DetachENI(context.Background(), testAccountID, f.eniID))
+				want = ""
+			}
+			eip := newStubEIPDisassociator(f.eniID)
+			f.daemon.eipService = eip
+
+			require.NoError(t, newInstanceCleanerAdapter(f.daemon).DetachAndDeleteENI(f.vmInst))
+
+			rec := eniStatus(t, f)
+			assert.Equal(t, want, rec.InstanceId)
+			assert.Empty(t, eip.calls, "terminate took the EIP of an interface it no longer holds")
+		})
+	}
 }
 
 // The attach handler's attached write applies only to its own attachment. If

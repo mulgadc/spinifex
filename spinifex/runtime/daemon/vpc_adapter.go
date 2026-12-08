@@ -57,8 +57,7 @@ func (a *daemonENICreator) GetENI(_ context.Context, accountID, eniID string) (*
 		SecurityGroupIDs:   rec.SecurityGroupIds,
 		PublicIpAddress:    rec.PublicIpAddress,
 		PublicIpPool:       rec.PublicIpPool,
-		DeleteOnTermination: rec.DeleteOnTermination == nil ||
-			*rec.DeleteOnTermination,
+		DeleteOnTermination: rec.DeletesOnTermination(),
 	}, nil
 }
 
@@ -97,8 +96,7 @@ func (a *daemonENICreator) ListInstanceENIs(_ context.Context, accountID, instan
 			MacAddress:         rec.MacAddress,
 			Status:             rec.Status,
 			SecurityGroupIDs:   rec.SecurityGroupIds,
-			DeleteOnTermination: rec.DeleteOnTermination == nil ||
-				*rec.DeleteOnTermination,
+			DeleteOnTermination: rec.DeletesOnTermination(),
 		})
 	}
 	return out, nil

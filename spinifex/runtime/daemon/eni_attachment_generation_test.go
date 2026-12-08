@@ -87,7 +87,8 @@ func TestQ63_OrphanReaperLeavesAnENIThatMovedToALiveInstance(t *testing.T) {
 		t.Run(map[bool]string{false: "delete on termination", true: "kept on termination"}[keep], func(t *testing.T) {
 			t.Parallel()
 			index := &movingInstanceIndex{live: []string{"i-somebody-else", "i-live"}}
-			r, vpcSvc, eniID := staleReaperFixture(t, "i-gone", index, &fakeEIPDisassociator{associated: map[string]bool{}})
+			eip := &fakeEIPDisassociator{associated: map[string]bool{}}
+			r, vpcSvc, eniID := staleReaperFixture(t, "i-gone", index, eip)
 			require.NoError(t, vpcSvc.UpdateENI(reaperTestAccountID, eniID, func(rec *ec2vpc.ENIRecord) {
 				rec.DeleteOnTermination = aws.Bool(!keep)
 			}))
@@ -105,6 +106,7 @@ func TestQ63_OrphanReaperLeavesAnENIThatMovedToALiveInstance(t *testing.T) {
 				"Q-63: the orphan reaper deleted an interface attached to a live instance (eni_orphan_reaper.go reapStale acts on the listed record; fix: act only while the record holds the listed attachment)")
 			assert.Equalf(t, "i-live", rec.InstanceId,
 				"Q-63: the orphan reaper detached an interface from a live instance (eni_orphan_reaper.go detachStale acts on the listed record; fix: act only while the record holds the listed attachment)")
+			assert.Empty(t, eip.calls, "the reaper took the EIP of an interface attached to a live instance")
 		})
 	}
 }

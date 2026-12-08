@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -152,6 +154,8 @@ func TestConditionalENIWrites_ApplyOnlyToTheAttachmentTheyName(t *testing.T) {
 	assertNoAttachment(t, rec)
 }
 
+// A delete tells an absent ENI from one that moved, so terminate can release
+// the absent ENI's EIP and leave the moved one's.
 func TestConditionalENIWrites_AbsentRecordIsNotApplied(t *testing.T) {
 	t.Parallel()
 	svc := setupTestVPCService(t)
@@ -161,6 +165,36 @@ func TestConditionalENIWrites_AbsentRecordIsNotApplied(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, applied)
 	deleted, err := svc.DeleteENIIf(context.Background(), testAccountID, "eni-00000000000000000", always)
-	require.NoError(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorInvalidNetworkInterfaceIDNotFound), "got %v", err)
 	assert.False(t, deleted)
+}
+
+// A delete releases the interface's address only when it wins. A declined
+// delete leaves a live interface, and its address must not go to another.
+func TestDeleteENIIf_ReleasesTheAddressOnlyWhenItDeletes(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	subnetID := createTestSubnet(t, svc, createTestVPC(t, svc, "10.0.0.0/16"), "10.0.1.0/24")
+	eniID := createTestENI(t, svc, subnetID)
+	attachID, err := svc.AttachENI(testAccountID, eniID, "i-one", 0)
+	require.NoError(t, err)
+	rec, err := svc.GetENIRecord(testAccountID, eniID)
+	require.NoError(t, err)
+	claimSameIP := func() error {
+		_, err := svc.CreateNetworkInterface(context.Background(), &ec2.CreateNetworkInterfaceInput{
+			SubnetId:         aws.String(subnetID),
+			PrivateIpAddress: aws.String(rec.PrivateIpAddress),
+		}, testAccountID)
+		return err
+	}
+
+	deleted, err := svc.DeleteENIIf(context.Background(), testAccountID, eniID, HoldsAttachment("eni-attach-other"))
+	require.NoError(t, err)
+	require.False(t, deleted)
+	require.Error(t, claimSameIP(), "a declined delete gave the live interface's address away")
+
+	deleted, err = svc.DeleteENIIf(context.Background(), testAccountID, eniID, HoldsAttachment(attachID))
+	require.NoError(t, err)
+	require.True(t, deleted)
+	require.NoError(t, claimSameIP(), "a delete must return the interface's address")
 }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -56,38 +55,22 @@ func InstallTapReplyRouting(ctx context.Context, r Runner, d IMDSTapDatapath) er
 	return nil
 }
 
-// ensureTapReplyRule keeps one correct oif rule for the endpoint. A correct rule
-// stays in place, so a running guest's replies never lose their route; the new
-// rule is added before any stale one is deleted.
+// ensureTapReplyRule adds the oif rule only when it is not listed, so a repair
+// never removes the route of a running guest. A new rule gets a lower pref than
+// any older rule for the endpoint, so it takes precedence.
 func ensureTapReplyRule(ctx context.Context, r Runner, endpoint, table string) error {
 	out, err := r.Run(ctx, "ip", "rule", "show")
 	if err != nil {
 		return fmt.Errorf("list ip rules: %s: %w", string(out), err)
 	}
 	want := "from all oif " + endpoint + " lookup " + table
-	kept := false
-	var stale []string
 	for line := range strings.SplitSeq(string(out), "\n") {
-		pref, sel, ok := strings.Cut(line, ":")
-		fields := strings.Fields(sel)
-		if i := slices.Index(fields, "oif"); !ok || i < 0 || i+1 >= len(fields) || fields[i+1] != endpoint {
-			continue
-		}
-		if !kept && strings.Join(fields, " ") == want {
-			kept = true
-			continue
-		}
-		stale = append(stale, strings.TrimSpace(pref))
-	}
-	if !kept {
-		if _, err := r.Run(ctx, "ip", "rule", "add", "oif", endpoint, "lookup", table); err != nil {
-			return fmt.Errorf("install IMDS reply rule (oif %s table %s): %w", endpoint, table, err)
+		if _, sel, ok := strings.Cut(line, ":"); ok && strings.Join(strings.Fields(sel), " ") == want {
+			return nil
 		}
 	}
-	for _, pref := range stale {
-		if out, err := r.Run(ctx, "ip", "rule", "del", "pref", pref, "oif", endpoint); err != nil {
-			return fmt.Errorf("remove stale IMDS reply rule (oif %s pref %s): %s: %w", endpoint, pref, string(out), err)
-		}
+	if _, err := r.Run(ctx, "ip", "rule", "add", "oif", endpoint, "lookup", table); err != nil {
+		return fmt.Errorf("install IMDS reply rule (oif %s table %s): %w", endpoint, table, err)
 	}
 	return nil
 }

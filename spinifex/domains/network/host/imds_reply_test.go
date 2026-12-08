@@ -87,41 +87,16 @@ func TestInstallTapReplyRoutingKeepsCorrectRule(t *testing.T) {
 	}
 }
 
-func TestInstallTapReplyRoutingReplacesWrongAndDuplicateRules(t *testing.T) {
-	d := testDatapath()
-	table := strconv.Itoa(imdsReplyTable(d.Endpoint))
-	s := replyRuleStub("32762:\tfrom all oif " + d.Endpoint + " lookup 999\n" +
-		"32763:\tfrom all oif " + d.Endpoint + " lookup " + table + "\n" +
-		"32764:\tfrom all oif " + d.Endpoint + " lookup " + table + "\n" +
-		"32765:\tfrom all oif ime-other lookup 999\n")
-	s.expect("ip rule del", nil, nil)
-	if err := InstallTapReplyRouting(context.Background(), s, d); err != nil {
-		t.Fatalf("InstallTapReplyRouting: %v", err)
-	}
-	want := []string{
-		"ip rule show",
-		"ip rule del pref 32762 oif " + d.Endpoint,
-		"ip rule del pref 32764 oif " + d.Endpoint,
-	}
-	got := s.calls[len(s.calls)-len(want):]
-	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("rule commands = %v, want %v", got, want)
-	}
-}
-
 func TestInstallTapReplyRoutingAddsMissingRule(t *testing.T) {
 	d := testDatapath()
 	table := strconv.Itoa(imdsReplyTable(d.Endpoint))
 	s := replyRuleStub("32764:\tfrom all oif " + d.Endpoint + " lookup 999\n")
 	s.expect("ip rule add", nil, nil)
-	s.expect("ip rule del", nil, nil)
 	if err := InstallTapReplyRouting(context.Background(), s, d); err != nil {
 		t.Fatalf("InstallTapReplyRouting: %v", err)
 	}
-	add := cmdIndex(s.calls, "ip rule add oif "+d.Endpoint+" lookup "+table)
-	del := cmdIndex(s.calls, "ip rule del pref 32764 oif "+d.Endpoint)
-	if add < 0 || del < 0 || add >= del {
-		t.Errorf("the correct rule must be added before the stale one is deleted: add=%d del=%d; calls: %v", add, del, s.calls)
+	if cmdIndex(s.calls, "ip rule add oif "+d.Endpoint+" lookup "+table) < 0 {
+		t.Errorf("a rule with the wrong table must not count as the reply rule; calls: %v", s.calls)
 	}
 }
 

@@ -38,7 +38,13 @@ type NatGatewayServiceImpl struct {
 	subnetKV       jetstream.KeyValue
 	vpcKV          jetstream.KeyValue
 	natsConn       *nats.Conn
+	// publicRefusal, when set, refuses public gateways: the cluster has no public IP pool.
+	publicRefusal error
 }
+
+// RefusePublic makes CreateNatGateway return err for public connectivity.
+// Call it before the service serves requests.
+func (s *NatGatewayServiceImpl) RefusePublic(err error) { s.publicRefusal = err }
 
 // NewNatGatewayServiceImplWithNATS creates a NAT Gateway service.
 func NewNatGatewayServiceImplWithNATS(ctx context.Context, natsConn *nats.Conn) (*NatGatewayServiceImpl, error) {
@@ -115,6 +121,9 @@ func getOrCreateDeletedBucket(ctx context.Context, js jetstream.KeyValueManager)
 
 // CreateNatGateway creates a NAT Gateway in a public subnet with an EIP.
 func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2.CreateNatGatewayInput, accountID string) (*ec2.CreateNatGatewayOutput, error) {
+	if s.publicRefusal != nil && aws.StringValue(input.ConnectivityType) != ec2.ConnectivityTypePrivate {
+		return nil, s.publicRefusal
+	}
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}

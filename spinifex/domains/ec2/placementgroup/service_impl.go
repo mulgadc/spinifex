@@ -532,22 +532,20 @@ func (s *PlacementGroupServiceImpl) MoveInstance(ctx context.Context, input *Mov
 	if input.GroupName == "" || input.InstanceID == "" || input.FromNode == "" || input.ToNode == "" {
 		return errors.New(awserrors.ErrorMissingParameter)
 	}
-	if input.FromNode == input.ToNode {
-		return nil
-	}
 
 	_, err := kvstore.Update(ctx, s.kv, kvstore.AccountKey(accountID, input.GroupName), casConfig(),
 		func(record *PlacementGroupRecord) (bool, error) {
-			remaining := slices.DeleteFunc(slices.Clone(record.NodeInstances[input.FromNode]),
-				func(id string) bool { return id == input.InstanceID })
+			from := record.NodeInstances[input.FromNode]
+			remaining := slices.DeleteFunc(slices.Clone(from), func(id string) bool { return id == input.InstanceID })
+			if len(remaining) == len(from) {
+				return false, nil // already removed, e.g. terminated, so it must not come back
+			}
 			if len(remaining) == 0 {
 				delete(record.NodeInstances, input.FromNode)
 			} else {
 				record.NodeInstances[input.FromNode] = remaining
 			}
-			if !slices.Contains(record.NodeInstances[input.ToNode], input.InstanceID) {
-				record.NodeInstances[input.ToNode] = append(record.NodeInstances[input.ToNode], input.InstanceID)
-			}
+			record.NodeInstances[input.ToNode] = append(record.NodeInstances[input.ToNode], input.InstanceID)
 			return true, nil
 		})
 	if errors.Is(err, errPGAbsent) {

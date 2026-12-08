@@ -525,7 +525,7 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	delete(r.staleOnce, id)
 	delete(r.backoff, id)
 
-	r.followPlacementGroup(ctx, instance, candidate.from)
+	r.followPlacementGroup(ctx, instance)
 
 	// The guest is running here and the cloud underneath still delivers its
 	// public address to the node that died, so this is the last thing between a
@@ -541,7 +541,7 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 // followPlacementGroup moves a recovered instance in its placement group record
 // to this node, so the spread rule and a later terminate name the node it runs
 // on. A move that fails leaves the record and the instance on the old node.
-func (r *instanceRecovery) followPlacementGroup(ctx context.Context, instance *vm.VM, from string) {
+func (r *instanceRecovery) followPlacementGroup(ctx context.Context, instance *vm.VM) {
 	groups := r.daemon.placementGroupService
 	if groups == nil {
 		return
@@ -552,9 +552,6 @@ func (r *instanceRecovery) followPlacementGroup(ctx context.Context, instance *v
 	})
 	if group == "" || recorded == r.daemon.node {
 		return
-	}
-	if recorded == "" {
-		recorded = from
 	}
 
 	if err := groups.MoveInstance(ctx, &ec2placementgroup.MoveInstanceInput{

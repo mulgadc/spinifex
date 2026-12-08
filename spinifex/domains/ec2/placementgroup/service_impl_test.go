@@ -937,4 +937,10 @@ func TestMoveInstance_FollowsTheInstanceToItsNewNode(t *testing.T) {
 	}, testAccountID)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"node-a"}, out.ReservedNodes)
+
+	// A member terminated before the move is not added back.
+	require.NoError(t, svc.MoveInstance(t.Context(), &MoveInstanceInput{
+		GroupName: "move-group", FromNode: "node-a", ToNode: "node-c", InstanceID: "i-gone",
+	}, testAccountID))
+	assert.NotContains(t, readRecord(t, svc, "move-group").NodeInstances["node-c"], "i-gone")
 }

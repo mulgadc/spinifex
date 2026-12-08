@@ -1705,28 +1705,37 @@ type lbLaunchCtx struct {
 func (s *ELBv2ServiceImpl) provisionLBDataPlane(ctx context.Context, lc lbLaunchCtx) (*LoadBalancerRecord, error) {
 	launch := s.launchLBVM(ctx, lc.lbID, lc.scheme, lc.eniIDs, lc.subnets, lc.accountID, lc.crossAccountENIs)
 
-	record, err := s.store.GetLoadBalancerByArn(ctx, lc.lbArn)
-	if err != nil || record == nil {
-		return nil, fmt.Errorf("reload record for %s: %w", lc.lbArn, err)
-	}
-
+	// The record was written moments ago, so read it from the leader: a lagging
+	// replica could report it absent or hand the CAS an older revision.
+	record, err := s.store.UpdateLoadBalancerLeader(ctx, lc.lbID, func(rec *LoadBalancerRecord) (bool, error) {
+		if launch.failed {
+			rec.State = StateFailed
+			rec.StateReason = launch.failReason
+			return true, nil
+		}
+		rec.InstanceID = launch.instanceID
+		rec.VPCIP = launch.vpcIP
+		rec.HostPorts = launch.hostPorts
+		if launch.publicIP != "" && len(rec.AvailZones) > 0 {
+			rec.AvailZones[0].PublicIP = launch.publicIP
+		}
+		return true, nil
+	})
 	if launch.failed {
-		record.State = StateFailed
-		record.StateReason = launch.failReason
-		if putErr := s.store.PutLoadBalancer(ctx, record); putErr != nil {
-			return nil, fmt.Errorf("persist failed state for %s: %w", lc.lbArn, putErr)
+		if err != nil {
+			return nil, fmt.Errorf("persist failed state for %s: %w", lc.lbArn, err)
 		}
 		return nil, fmt.Errorf("lb-vm launch failed for %s: %s", lc.lbArn, launch.failReason)
 	}
-
-	record.InstanceID = launch.instanceID
-	record.VPCIP = launch.vpcIP
-	record.HostPorts = launch.hostPorts
-	if launch.publicIP != "" && len(record.AvailZones) > 0 {
-		record.AvailZones[0].PublicIP = launch.publicIP
-	}
-	if putErr := s.store.PutLoadBalancer(ctx, record); putErr != nil {
-		return nil, fmt.Errorf("persist launch result for %s: %w", lc.lbArn, putErr)
+	if err != nil {
+		// No record names the VM this call just launched, so no delete can find
+		// it: terminate it here as part of unwinding the failed launch.
+		if launch.instanceID != "" {
+			if termErr := s.InstanceLauncher.TerminateSystemInstance(launch.instanceID); termErr != nil {
+				slog.ErrorContext(ctx, "provisionLBDataPlane: failed to terminate unrecorded LB VM", "lbArn", lc.lbArn, "instanceId", launch.instanceID, "err", termErr)
+			}
+		}
+		return nil, fmt.Errorf("persist launch result for %s: %w", lc.lbArn, err)
 	}
 	return record, nil
 }
@@ -3064,7 +3073,9 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 	// Validate listener-to-target-group protocol compatibility.
 	for _, a := range input.DefaultActions {
 		if a.Type != nil && *a.Type == ActionTypeForward && a.TargetGroupArn != nil {
-			tg, tgErr := s.store.GetTargetGroupByArn(ctx, *a.TargetGroupArn)
+			// A caller may have created the group just before, as the EKS
+			// control-plane NLB does; a lagging replica would not hold it yet.
+			tg, tgErr := s.store.GetTargetGroupByArnLeader(ctx, *a.TargetGroupArn)
 			if tgErr != nil {
 				slog.ErrorContext(ctx, "CreateListener: failed to get target group", "arn", *a.TargetGroupArn, "err", tgErr)
 				return nil, errors.New(awserrors.ErrorServerInternal)

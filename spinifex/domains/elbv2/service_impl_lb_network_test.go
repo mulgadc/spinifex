@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -880,4 +881,114 @@ func TestSetSubnets_RelaunchRefreshesRecoveryIndex(t *testing.T) {
 	_, err = svc.RebuildSystemInstanceInput(RecoveryContext{InstanceID: "i-lb-old", InstanceType: "sys.micro"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no LB record references instance i-lb-old")
+}
+
+// unappliedReplicaKV answers every Get of a key under prefix as absent, as a
+// replica that has not applied the key's create would. failWritesAfter > 0
+// fails each write to such a key after that many have committed.
+type unappliedReplicaKV struct {
+	jetstream.KeyValue
+
+	prefix          string
+	failWritesAfter int
+
+	mu     sync.Mutex
+	writes int
+}
+
+func (k *unappliedReplicaKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if strings.HasPrefix(key, k.prefix) {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	return k.KeyValue.Get(ctx, key)
+}
+
+func (k *unappliedReplicaKV) write(key string) error {
+	if !strings.HasPrefix(key, k.prefix) || k.failWritesAfter == 0 {
+		return nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.writes >= k.failWritesAfter {
+		return errors.New("nats: timeout")
+	}
+	k.writes++
+	return nil
+}
+
+func (k *unappliedReplicaKV) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	if err := k.write(key); err != nil {
+		return 0, err
+	}
+	return k.KeyValue.Put(ctx, key, value)
+}
+
+func (k *unappliedReplicaKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
+	if err := k.write(key); err != nil {
+		return 0, err
+	}
+	return k.KeyValue.Update(ctx, key, value, last)
+}
+
+func TestCreateLoadBalancerSync_ReplicaWithoutTheCreateStillRecordsTheLaunch(t *testing.T) {
+	t.Parallel()
+	svc, vpcSvc, mock := setupSubnetTestService(t)
+	mock.launchResult.PublicIP = "203.0.113.11"
+	sub := getTestSubnetID(t, vpcSvc, vpcID(t, vpcSvc), "10.0.33.0/24", "us-east-1a")
+	leader := svc.store.kv
+	svc.store.kv = &unappliedReplicaKV{KeyValue: leader, prefix: KeyPrefixLB}
+
+	out, err := svc.CreateLoadBalancerSync(nlbSyncInput("unapplied-lb", sub), testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.LoadBalancers, 1)
+	assert.Equal(t, "203.0.113.11", frontendPublicIP(out.LoadBalancers[0]))
+	assert.Empty(t, mock.terminateCalls, "a recorded launch keeps its VM")
+
+	svc.store.kv = leader
+	got, err := svc.store.GetLoadBalancerByArn(t.Context(), aws.StringValue(out.LoadBalancers[0].LoadBalancerArn))
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "i-lb", got.InstanceID)
+	assert.Equal(t, "203.0.113.11", got.AvailZones[0].PublicIP)
+}
+
+// A launch whose result cannot be recorded leaves no record naming its VM, so
+// the unwind terminates that VM and no other. Verifies: ADR-0003:S7.
+func TestS7_DataPlaneLaunchWhoseRecordWriteFailsTerminatesOnlyItsOwnVM(t *testing.T) {
+	t.Parallel()
+	svc, vpcSvc, mock := setupSubnetTestService(t)
+	sub := getTestSubnetID(t, vpcSvc, vpcID(t, vpcSvc), "10.0.34.0/24", "us-east-1a")
+	other := testLBRecord("other0000000000", StateActive, time.Now().UTC(), time.Time{})
+	other.InstanceID = "i-other"
+	require.NoError(t, svc.store.PutLoadBalancer(t.Context(), other))
+	svc.store.kv = &unappliedReplicaKV{KeyValue: svc.store.kv, prefix: KeyPrefixLB, failWritesAfter: 1}
+
+	_, err := svc.CreateLoadBalancerSync(nlbSyncInput("unrecorded-lb", sub), testAccountID)
+	require.Error(t, err)
+	require.Len(t, mock.launchCalls, 1)
+	assert.Equal(t, []string{"i-lb"}, mock.terminateCalls,
+		"ADR-0003:S7: the unwind terminates only the VM this launch started, which no record names")
+}
+
+func TestCreateListener_ReplicaWithoutTheTargetGroupStillFindsIt(t *testing.T) {
+	t.Parallel()
+	svc, vpcSvc := setupTestServiceWithVPC(t)
+	subnetID, _ := firstSubnet(t, vpcSvc)
+	lb := createNLB(t, svc, "nlb-fresh-tg", "internal", subnetID)
+	tg, err := svc.CreateTargetGroup(context.Background(), &elbv2.CreateTargetGroupInput{
+		Name:     aws.String("tg-fresh"),
+		Protocol: aws.String(elbv2.ProtocolEnumTcp),
+		Port:     aws.Int64(6443),
+	}, testAccountID)
+	require.NoError(t, err)
+	svc.store.kv = &unappliedReplicaKV{KeyValue: svc.store.kv, prefix: KeyPrefixTG}
+
+	out, err := svc.CreateListener(context.Background(), &elbv2.CreateListenerInput{
+		LoadBalancerArn: lb.LoadBalancerArn,
+		Protocol:        aws.String(elbv2.ProtocolEnumTcp),
+		Port:            aws.Int64(6443),
+		DefaultActions:  []*elbv2.Action{{Type: aws.String("forward"), TargetGroupArn: tg.TargetGroups[0].TargetGroupArn}},
+	}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.Listeners, 1)
 }

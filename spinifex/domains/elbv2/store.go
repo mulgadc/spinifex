@@ -188,7 +188,17 @@ var ErrLoadBalancerNotFound = errors.New("elbv2: load balancer not found")
 // concurrency: a writer that loses the race re-reads and retries instead of
 // overwriting the winner. mutate returns false to commit nothing.
 func (s *Store) UpdateLoadBalancer(ctx context.Context, lbID string, mutate func(*LoadBalancerRecord) (bool, error)) (*LoadBalancerRecord, error) {
-	return kvstore.Update(ctx, s.kv, KeyPrefixLB+lbID, kvstore.CASConfig{
+	return updateLoadBalancer(ctx, s.kv, lbID, mutate)
+}
+
+// UpdateLoadBalancerLeader is UpdateLoadBalancer reading from the stream leader,
+// for a writer that follows its own write: a lagging replica can miss that write.
+func (s *Store) UpdateLoadBalancerLeader(ctx context.Context, lbID string, mutate func(*LoadBalancerRecord) (bool, error)) (*LoadBalancerRecord, error) {
+	return updateLoadBalancer(ctx, leaderReadKV{KeyValue: s.kv, get: s.leaderGet()}, lbID, mutate)
+}
+
+func updateLoadBalancer(ctx context.Context, kv jetstream.KeyValue, lbID string, mutate func(*LoadBalancerRecord) (bool, error)) (*LoadBalancerRecord, error) {
+	return kvstore.Update(ctx, kv, KeyPrefixLB+lbID, kvstore.CASConfig{
 		Attempts: targetGroupCASAttempts,
 		NotFound: ErrLoadBalancerNotFound,
 		Exhausted: func(_ string, attempts int) error {
@@ -282,6 +292,25 @@ func (s *Store) GetLoadBalancerByName(ctx context.Context, name, accountID strin
 	return nil, nil
 }
 
+// leaderGet point-reads the store's bucket from the stream leader.
+func (s *Store) leaderGet() fixtureLeaderGet {
+	return leaderGetOf(s.js, s.kv.Bucket())
+}
+
+// leaderReadKV answers Get from the stream leader, so a CAS loop over it never
+// starts from a lagging replica's older value or a missed create.
+type leaderReadKV struct {
+	jetstream.KeyValue
+
+	get fixtureLeaderGet
+}
+
+var _ jetstream.KeyValue = leaderReadKV{}
+
+func (kv leaderReadKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	return kv.get(ctx, key)
+}
+
 // --- Target Group CRUD ---
 
 // ErrTargetGroupNotFound is what a target-group CAS update reports when the
@@ -334,9 +363,13 @@ func (s *Store) PutTargetGroup(ctx context.Context, tg *TargetGroupRecord) error
 
 // GetTargetGroup retrieves a target group by its short ID.
 func (s *Store) GetTargetGroup(ctx context.Context, tgID string) (*TargetGroupRecord, error) {
-	entry, err := s.kv.Get(ctx, KeyPrefixTG+tgID)
+	return getTargetGroup(ctx, s.kv.Get, tgID)
+}
+
+func getTargetGroup(ctx context.Context, get fixtureLeaderGet, tgID string) (*TargetGroupRecord, error) {
+	entry, err := get(ctx, KeyPrefixTG+tgID)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
 			return nil, nil
 		}
 		return nil, err
@@ -365,13 +398,23 @@ func (s *Store) ListTargetGroups(ctx context.Context) ([]*TargetGroupRecord, err
 // GetTargetGroupByArn finds a target group by the short ID in the ARN's final
 // path segment. O(1) — see GetLoadBalancerByArn for motivation.
 func (s *Store) GetTargetGroupByArn(ctx context.Context, arn string) (*TargetGroupRecord, error) {
+	return getTargetGroupByArn(ctx, s.kv.Get, arn)
+}
+
+// GetTargetGroupByArnLeader is GetTargetGroupByArn answered by the stream
+// leader, so a target group the caller has just created is never reported absent.
+func (s *Store) GetTargetGroupByArnLeader(ctx context.Context, arn string) (*TargetGroupRecord, error) {
+	return getTargetGroupByArn(ctx, s.leaderGet(), arn)
+}
+
+func getTargetGroupByArn(ctx context.Context, get fixtureLeaderGet, arn string) (*TargetGroupRecord, error) {
 	// ELBv2 TG ARN: arn:aws:elasticloadbalancing:{region}:{account}:targetgroup/{name}/{tgID}
 	idx := strings.LastIndex(arn, "/")
 	if idx < 0 || idx == len(arn)-1 {
 		return nil, nil
 	}
 	tgID := arn[idx+1:]
-	tg, err := s.GetTargetGroup(ctx, tgID)
+	tg, err := getTargetGroup(ctx, get, tgID)
 	if err != nil {
 		return nil, err
 	}

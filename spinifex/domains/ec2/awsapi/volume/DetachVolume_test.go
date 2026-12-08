@@ -118,6 +118,7 @@ func TestDetachVolume_ForceFallsBackWhenTheInstanceIsGone(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	replyAsNode(t, nc, "ec2.DescribeStoppedInstances", "", []byte(`{}`))
 	require.NoError(t, nc.Flush())
 
 	// No subscriber on ec2.cmd.i-gone, which is exactly a terminated instance.
@@ -148,6 +149,7 @@ func TestDetachVolume_WithoutForceStillReportsTheMissingInstance(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	replyAsNode(t, nc, "ec2.DescribeStoppedInstances", "", []byte(`{}`))
 	require.NoError(t, nc.Flush())
 
 	_, err = DetachVolume(context.Background(), &ec2.DetachVolumeInput{
@@ -199,6 +201,7 @@ func TestVolumeAttachment_DaemonMessageReachesTheCaller(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	replyAsNode(t, nc, "ec2.DescribeStoppedInstances", "", []byte(`{}`))
 	require.NoError(t, nc.Flush())
 
 	_, attachErr := AttachVolume(context.Background(), &ec2.AttachVolumeInput{

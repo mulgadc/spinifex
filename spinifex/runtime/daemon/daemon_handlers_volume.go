@@ -45,7 +45,10 @@ func (d *Daemon) handleAttachVolume(ctx context.Context, msg *nats.Msg, command 
 	volMeta, err := d.volumeService.GetVolumeMetadata(callerAccountID, volumeID)
 	if err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: failed to get volume metadata", "volumeId", volumeID, "err", err)
-		return respondErrorOutcome(d.node, msg, awserrors.ErrorInvalidVolumeNotFound)
+		if err.Error() == awserrors.ErrorInvalidVolumeNotFound {
+			return respondErrorOutcome(d.node, msg, awserrors.ErrorInvalidVolumeNotFound)
+		}
+		return respondErrorOutcome(d.node, msg, awserrors.ErrorServerInternal)
 	}
 
 	// The read was keyed on the caller's account, so the document is theirs by

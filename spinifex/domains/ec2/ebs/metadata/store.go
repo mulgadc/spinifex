@@ -29,6 +29,12 @@ func NewStore(objects objectstore.ObjectStore, bucket string) *Store {
 	return &Store{objects: objects, bucket: bucket}
 }
 
+// IsAbsent reports whether err from a Get means the document does not exist,
+// as opposed to a read that failed and says nothing about it.
+func IsAbsent(err error) bool {
+	return objectstore.IsNoSuchKeyError(err) || errors.Is(err, ErrInvalidID)
+}
+
 // GetVolume returns the volume's ebsmetadata document. A volume with no
 // document does not exist as far as the control plane is concerned.
 func (s *Store) GetVolume(ctx context.Context, accountID, volumeID string) (Volume, error) {

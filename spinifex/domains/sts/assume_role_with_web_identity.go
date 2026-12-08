@@ -24,6 +24,7 @@ import (
 // webIdentityClaims is the RegisteredClaims subset the IRSA flow consumes (iss/sub/aud/exp).
 type webIdentityClaims struct {
 	jwt.RegisteredClaims
+
 	// AuthorizedParty is the OIDC azp claim; when present it is the effective audience.
 	AuthorizedParty string `json:"azp,omitempty"`
 }

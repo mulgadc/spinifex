@@ -105,6 +105,7 @@ func (s *IAMServiceImpl) checkOIDCProviderIssuer(ctx context.Context, issuer str
 	case OIDCIssuerLocalUnavailable:
 		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
 			"The specified value for url is invalid: no local EKS cluster publishes this issuer and its keys.")
+	case OIDCIssuerExternal:
 	}
 	if len(clientIDs) == 0 {
 		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,

@@ -63,6 +63,7 @@ func (s *STSServiceImpl) verifyWebIdentityToken(ctx context.Context, roleAccount
 		slog.Warn("AssumeRoleWithWebIdentity: local issuer has no published cluster or keys",
 			"role_arn", roleARN, "issuer", unverified.Issuer)
 		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	case iamdomain.OIDCIssuerExternal:
 	}
 	return s.verifyExternalWebIdentity(ctx, roleAccountID, roleARN, rawToken, unverified.Issuer)
 }

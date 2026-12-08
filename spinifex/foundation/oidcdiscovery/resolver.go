@@ -252,8 +252,7 @@ func classifyTransportError(u *url.URL, err error) error {
 	case errors.Is(err, ErrEgressDenied), errors.Is(err, ErrUntrusted), errors.Is(err, ErrUnreachable):
 		return fmt.Errorf("%s: %w", u.Host, err)
 	default:
-		var certErr *tls.CertificateVerificationError
-		if errors.As(err, &certErr) {
+		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 			return fmt.Errorf("%w: %s: %w", ErrUntrusted, u.Host, err)
 		}
 		return fmt.Errorf("%w: %s: %w", ErrUnreachable, u.Host, err)

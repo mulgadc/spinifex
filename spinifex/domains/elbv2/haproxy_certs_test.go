@@ -355,9 +355,11 @@ func TestValidateListenerCerts_FailedReadIsServerInternal(t *testing.T) {
 		PrivateKey:     "KEY",
 	}))
 
-	err = svc.validateListenerCerts(t.Context(),
-		[]ListenerCertificate{{CertificateArn: "arn:aws:acm:ap-southeast-2:123456789012:certificate/missing"}}, testAccountID)
-	require.EqualError(t, err, awserrors.ErrorELBv2CertificateNotFound)
+	for _, missing := range []string{"missing", "bad*id"} {
+		err = svc.validateListenerCerts(t.Context(),
+			[]ListenerCertificate{{CertificateArn: "arn:aws:acm:ap-southeast-2:123456789012:certificate/" + missing}}, testAccountID)
+		require.EqualError(t, err, awserrors.ErrorELBv2CertificateNotFound, missing)
+	}
 
 	err = svc.validateListenerCerts(t.Context(),
 		[]ListenerCertificate{{CertificateArn: certTestArn}}, testAccountID)

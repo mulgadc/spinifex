@@ -36,6 +36,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -888,7 +889,8 @@ func (s *ELBv2ServiceImpl) validateListenerCerts(ctx context.Context, certs []Li
 		if err == nil {
 			continue
 		}
-		if errors.Is(err, errCertNoMaterial) || err.Error() == awserrors.ErrorELBv2CertificateNotFound {
+		if errors.Is(err, errCertNoMaterial) || errors.Is(err, jetstream.ErrInvalidKey) ||
+			err.Error() == awserrors.ErrorELBv2CertificateNotFound {
 			return errors.New(awserrors.ErrorELBv2CertificateNotFound)
 		}
 		slog.ErrorContext(ctx, "validateListenerCerts: read certificate failed", "certArn", c.CertificateArn, "err", err)

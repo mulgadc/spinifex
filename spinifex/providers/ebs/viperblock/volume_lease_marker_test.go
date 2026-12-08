@@ -162,3 +162,41 @@ func TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere(t *testin
 			"a volume no node holds was refused as held elsewhere: %s", resp.Error.Message)
 	}
 }
+
+// TestPublishVolume_ALeaderlessLeaseReadIsRetryable: a claim whose conflict
+// read finds no stream leader learns nothing about a holder, so the publish
+// reply is the retryable unavailable code, not a held volume or an internal fault.
+func TestPublishVolume_ALeaderlessLeaseReadIsRetryable(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	cfg := setupTestConfig(t, natsURL)
+
+	_, leaseURL := setupEmbeddedNATS(t)
+	leaseNC, err := nats.Connect(leaseURL)
+	require.NoError(t, err)
+	t.Cleanup(leaseNC.Close)
+	wsub, err := leaseNC.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) { _ = m.Respond([]byte(wrongLastSeq)) })
+	require.NoError(t, err)
+	rsub, err := leaseNC.Subscribe(leaseMsgGetSubject, func(m *nats.Msg) {
+		_ = m.Respond([]byte(`{"error":{"code":503,"err_code":10008,"description":"JetStream system temporarily unavailable"}}`))
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = wsub.Unsubscribe(); _ = rsub.Unsubscribe() })
+	require.NoError(t, leaseNC.Flush())
+	cfg.leases = &volumeLeases{kv: &leaderReadKV{nc: leaseNC}, owner: cfg.leaseOwner(), held: make(map[string]*volumeLease)}
+
+	nc := startProviderSubjects(t, cfg, natsURL)
+	subject, err := ebsprovider.PublishSubject(cfg.NodeName)
+	require.NoError(t, err)
+	msg := requestProvider(t, nc, subject, marshalRequest(t, map[string]any{
+		"schema_version": ebsprovider.HeldElsewhereSchemaVersion,
+		"volume_id":      "vol-leaderlessread",
+		"node_id":        cfg.NodeName,
+	}))
+
+	var resp ebsprovider.PublishVolumeResponse
+	require.NoError(t, json.Unmarshal(msg.Data, &resp))
+	require.NotNil(t, resp.Error, "a claim with no answer cannot publish")
+	assert.Equal(t, ebsprovider.ErrorCodeUnavailable, resp.Error.Code, "got: %s", resp.Error.Message)
+}

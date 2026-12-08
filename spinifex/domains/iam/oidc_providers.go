@@ -194,22 +194,18 @@ func (s *IAMServiceImpl) CreateOpenIDConnectProvider(accountID string, input *ia
 		slog.Debug("CreateOpenIDConnectProvider: invalid Url", "url", issuer, "err", err)
 		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput, "The specified value for url is invalid: %v", err)
 	}
-	// STS verifies tokens only from Spinifex EKS issuers, so refuse any other
-	// issuer here rather than accept one whose every login would fail.
-	if _, _, err := ParseEKSIssuerURL(issuer); err != nil {
-		slog.Debug("CreateOpenIDConnectProvider: issuer not cluster-local", "url", issuer, "err", err)
-		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
-			"The specified value for url is invalid: only Spinifex EKS cluster issuers are supported, because tokens from other issuers cannot be verified: %v", err)
-	}
-
 	if err := validateTags(input.Tags, exactKeys); err != nil {
+		return nil, err
+	}
+	thumbprints, err := s.checkOIDCProviderIssuer(ctx, issuer, awsStrings(input.ClientIDList), awsStrings(input.ThumbprintList))
+	if err != nil {
 		return nil, err
 	}
 
 	record := OIDCProviderRecord{
 		Url:            issuer,
 		ClientIDList:   awsStrings(input.ClientIDList),
-		ThumbprintList: awsStrings(input.ThumbprintList),
+		ThumbprintList: thumbprints,
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 		Tags:           copyTags(input.Tags),
 	}

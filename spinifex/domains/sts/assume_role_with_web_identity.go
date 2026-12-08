@@ -24,6 +24,8 @@ import (
 // webIdentityClaims is the RegisteredClaims subset the IRSA flow consumes (iss/sub/aud/exp).
 type webIdentityClaims struct {
 	jwt.RegisteredClaims
+	// AuthorizedParty is the OIDC azp claim; when present it is the effective audience.
+	AuthorizedParty string `json:"azp,omitempty"`
 }
 
 // AssumeRoleWithWebIdentity exchanges an OIDC ID token (typically a K8s ServiceAccount
@@ -57,27 +59,9 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 		return nil, errors.New(awserrors.ErrorValidationError)
 	}
 
-	claims := &webIdentityClaims{}
-	parser := jwt.NewParser(
-		jwt.WithValidMethods([]string{"ES256"}),
-		jwt.WithExpirationRequired(),
-		// Audience validated explicitly below; jwt/v5 default check is
-		// string-equality, which misses set-membership semantics on multi-aud tokens.
-	)
-	_, err = parser.ParseWithClaims(rawToken, claims, s.webIdentityKeyFunc(ctx, roleAccountID))
+	claims, audience, err := s.verifyWebIdentityToken(ctx, roleAccountID, roleARN, rawToken)
 	if err != nil {
-		slog.Warn("AssumeRoleWithWebIdentity: token verify failed",
-			"role_arn", roleARN, "err", err)
-		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
-	}
-
-	if claims.Issuer == "" || claims.Subject == "" {
-		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
-	}
-	if !slices.Contains(claims.Audience, irsaExpectedAudience) {
-		slog.Warn("AssumeRoleWithWebIdentity: aud claim missing sts.amazonaws.com",
-			"role_arn", roleARN, "aud", []string(claims.Audience))
-		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+		return nil, err
 	}
 
 	_, role, err := ResolveRoleByARN(s.iamSvc, roleARN)
@@ -109,7 +93,7 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 		federatedPrincipalARN: federatedARN,
 		issuer:                claims.Issuer,
 		subject:               claims.Subject,
-		audience:              []string(claims.Audience),
+		audience:              audience,
 	}
 	if err := evalTrustPolicyForWebIdentity(aws.StringValue(role.AssumeRolePolicyDocument), identity); err != nil {
 		if denial, ok := errors.AsType[*trustPolicyDeniedError](err); ok {
@@ -144,8 +128,8 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 	)
 
 	primaryAudience := ""
-	if len(claims.Audience) > 0 {
-		primaryAudience = claims.Audience[0]
+	if len(audience) > 0 {
+		primaryAudience = audience[0]
 	}
 
 	return &sts.AssumeRoleWithWebIdentityOutput{
@@ -164,6 +148,34 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 		Audience:                    aws.String(primaryAudience),
 		PackedPolicySize:            aws.Int64(0),
 	}, nil
+}
+
+// verifyClusterWebIdentity verifies a token from a local EKS issuer offline:
+// ES256 keys from the cluster record, and an aud that holds sts.amazonaws.com.
+func (s *STSServiceImpl) verifyClusterWebIdentity(ctx context.Context, roleAccountID, roleARN, rawToken string) (*webIdentityClaims, []string, error) {
+	claims := &webIdentityClaims{}
+	parser := jwt.NewParser(
+		jwt.WithValidMethods([]string{"ES256"}),
+		jwt.WithExpirationRequired(),
+		// Audience validated explicitly below; jwt/v5 default check is
+		// string-equality, which misses set-membership semantics on multi-aud tokens.
+	)
+	_, err := parser.ParseWithClaims(rawToken, claims, s.webIdentityKeyFunc(ctx, roleAccountID))
+	if err != nil {
+		slog.Warn("AssumeRoleWithWebIdentity: token verify failed",
+			"role_arn", roleARN, "err", err)
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+
+	if claims.Issuer == "" || claims.Subject == "" {
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+	if !slices.Contains(claims.Audience, irsaExpectedAudience) {
+		slog.Warn("AssumeRoleWithWebIdentity: aud claim missing sts.amazonaws.com",
+			"role_arn", roleARN, "aud", []string(claims.Audience))
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+	return claims, []string(claims.Audience), nil
 }
 
 // webIdentityKeyFunc returns a jwt.Keyfunc that resolves iss → OIDC provider registry

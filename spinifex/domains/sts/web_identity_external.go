@@ -1,0 +1,168 @@
+package sts
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/golang-jwt/jwt/v5"
+
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
+)
+
+// defaultExternalExchanges caps concurrent external exchanges per gateway.
+const defaultExternalExchanges = 16
+
+// externalAlgs are the AWS-supported signature algorithms for external issuers.
+var externalAlgs = []string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}
+
+// ExternalOIDCResolver fetches and verifies an external issuer's metadata.
+type ExternalOIDCResolver interface {
+	Resolve(ctx context.Context, issuer string, thumbprints []string) (*oidcdiscovery.Provider, error)
+}
+
+// SetExternalOIDC enables exchange of tokens from external issuers. local
+// selects the offline EKS path by exact issuer; maxInFlight <= 0 uses the
+// default cap. Must be called before requests are handled.
+func (s *STSServiceImpl) SetExternalOIDC(local iamdomain.ClusterIssuerLookup, external ExternalOIDCResolver, maxInFlight int) {
+	if maxInFlight <= 0 {
+		maxInFlight = defaultExternalExchanges
+	}
+	s.clusterIssuers = local
+	s.externalOIDC = external
+	s.externalSlots = make(chan struct{}, maxInFlight)
+}
+
+// verifyWebIdentityToken verifies rawToken and returns its claims and the
+// effective audience that the trust policy evaluates.
+func (s *STSServiceImpl) verifyWebIdentityToken(ctx context.Context, roleAccountID, roleARN, rawToken string) (*webIdentityClaims, []string, error) {
+	if s.externalOIDC == nil || s.clusterIssuers == nil {
+		return s.verifyClusterWebIdentity(ctx, roleAccountID, roleARN, rawToken)
+	}
+	unverified := &webIdentityClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(rawToken, unverified); err != nil || unverified.Issuer == "" {
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+	local, err := iamdomain.IsLocalOIDCIssuer(ctx, s.clusterIssuers, unverified.Issuer)
+	if err != nil {
+		return nil, nil, fmt.Errorf("look up local OIDC issuer: %w", err)
+	}
+	if local {
+		return s.verifyClusterWebIdentity(ctx, roleAccountID, roleARN, rawToken)
+	}
+	return s.verifyExternalWebIdentity(ctx, roleAccountID, roleARN, rawToken, unverified.Issuer)
+}
+
+// verifyExternalWebIdentity verifies a token against the provider registered
+// in the role's account, with keys fetched now from the issuer.
+func (s *STSServiceImpl) verifyExternalWebIdentity(ctx context.Context, roleAccountID, roleARN, rawToken, issuer string) (*webIdentityClaims, []string, error) {
+	hostPath, err := iamdomain.OIDCProviderHostPathFromURL(issuer)
+	if err != nil {
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+	provider, err := s.iamSvc.GetOpenIDConnectProvider(roleAccountID, &iam.GetOpenIDConnectProviderInput{
+		OpenIDConnectProviderArn: aws.String(iamdomain.OIDCProviderARN(roleAccountID, hostPath)),
+	})
+	if err != nil {
+		if awserrors.IsErrorCode(err, awserrors.ErrorIAMNoSuchEntity) {
+			slog.Warn("AssumeRoleWithWebIdentity: external issuer not registered", "role_arn", roleARN, "issuer", issuer)
+			return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+		}
+		return nil, nil, fmt.Errorf("read OIDC provider: %w", err)
+	}
+	if aws.StringValue(provider.Url) != issuer {
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+
+	select {
+	case s.externalSlots <- struct{}{}:
+		defer func() { <-s.externalSlots }()
+	default:
+		slog.Warn("AssumeRoleWithWebIdentity: external exchange limit reached", "issuer", issuer)
+		return nil, nil, errors.New(awserrors.ErrorThrottling)
+	}
+
+	resolved, err := s.externalOIDC.Resolve(ctx, issuer, aws.StringValueSlice(provider.ThumbprintList))
+	if err != nil {
+		slog.Warn("AssumeRoleWithWebIdentity: external issuer refused", "role_arn", roleARN, "issuer", issuer, "err", err)
+		if errors.Is(err, oidcdiscovery.ErrUnreachable) {
+			return nil, nil, errors.New(awserrors.ErrorIDPCommunicationError)
+		}
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+
+	claims := &webIdentityClaims{}
+	parser := jwt.NewParser(
+		jwt.WithValidMethods(externalAlgs),
+		jwt.WithExpirationRequired(),
+		jwt.WithIssuer(issuer),
+	)
+	if _, err := parser.ParseWithClaims(rawToken, claims, externalKeyFunc(resolved.Keys)); err != nil {
+		slog.Warn("AssumeRoleWithWebIdentity: token verify failed", "role_arn", roleARN, "err", err)
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+	if claims.Subject == "" {
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+
+	audience := effectiveAudience(claims)
+	clientIDs := aws.StringValueSlice(provider.ClientIDList)
+	if !slices.ContainsFunc(audience, func(a string) bool { return slices.Contains(clientIDs, a) }) {
+		slog.Warn("AssumeRoleWithWebIdentity: audience is not a registered client ID",
+			"role_arn", roleARN, "issuer", issuer, "aud", audience)
+		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+	}
+	return claims, audience, nil
+}
+
+// effectiveAudience is azp when the token carries it, and aud otherwise.
+func effectiveAudience(claims *webIdentityClaims) []string {
+	if claims.AuthorizedParty != "" {
+		return []string{claims.AuthorizedParty}
+	}
+	return []string(claims.Audience)
+}
+
+// externalKeyFunc selects the key with the token's kid whose type, curve and
+// declared alg fit the token's alg.
+func externalKeyFunc(keys []oidcdiscovery.Key) jwt.Keyfunc {
+	return func(t *jwt.Token) (any, error) {
+		kid, _ := t.Header["kid"].(string)
+		if kid == "" {
+			return nil, errors.New("missing kid header")
+		}
+		alg := t.Method.Alg()
+		for _, k := range keys {
+			if k.KID == kid && (k.Alg == "" || k.Alg == alg) && keyFitsAlg(k.Public, alg) {
+				return k.Public, nil
+			}
+		}
+		return nil, fmt.Errorf("no key fits kid %q and alg %s", kid, alg)
+	}
+}
+
+func keyFitsAlg(pub any, alg string) bool {
+	switch key := pub.(type) {
+	case *rsa.PublicKey:
+		return alg == "RS256" || alg == "RS384" || alg == "RS512"
+	case *ecdsa.PublicKey:
+		switch alg {
+		case "ES256":
+			return key.Curve == elliptic.P256()
+		case "ES384":
+			return key.Curve == elliptic.P384()
+		case "ES512":
+			return key.Curve == elliptic.P521()
+		}
+	}
+	return false
+}

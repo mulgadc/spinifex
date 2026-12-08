@@ -111,6 +111,8 @@ type IAMServiceImpl struct {
 	key                    *masterkey.Key
 	sessionRevoker         SessionRevoker
 	recordLocks            recordLocks
+	clusterIssuers         ClusterIssuerLookup
+	externalOIDC           ExternalOIDCResolver
 }
 
 var _ IAMService = (*IAMServiceImpl)(nil)

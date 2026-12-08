@@ -18,8 +18,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +36,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 )
 
 const (
@@ -55,6 +59,7 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 
 	t.Run("ExternalProvider", func(t *testing.T) {
 		idp := startExternalOIDCFixture(t)
+		gw.UseExternalOIDC(idp.network(nil), 0)
 		token := signWebIdentity(t, jwt.SigningMethodRS256, idp.key, idp.issuer, externalOIDCAudience, externalOIDCSubject)
 
 		provider, err := tenant.IAM.CreateOpenIDConnectProvider(&iam.CreateOpenIDConnectProviderInput{
@@ -64,8 +69,44 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 		})
 		require.NoError(t, err, "external provider registration")
 
-		exchangeAndRead(t, gw, tenant, accountID, "external-oidc-reader", aws.StringValue(provider.OpenIDConnectProviderArn),
+		roleARN := exchangeAndRead(t, gw, tenant, accountID, "external-oidc-reader", aws.StringValue(provider.OpenIDConnectProviderArn),
 			idp.issuer, externalOIDCAudience, externalOIDCSubject, token)
+
+		controls := map[string]struct {
+			audience, subject, code string
+		}{
+			"unregistered audience": {"unregistered-client", externalOIDCSubject, awserrors.ErrorInvalidIdentityToken},
+			"outsider subject":      {externalOIDCAudience, "outsider-subject", awserrors.ErrorAccessDenied},
+		}
+		for name, c := range controls {
+			t.Run(name, func(t *testing.T) {
+				out, err := anonymousSTS(t, gw).AssumeRoleWithWebIdentity(&sts.AssumeRoleWithWebIdentityInput{
+					RoleArn:          aws.String(roleARN),
+					RoleSessionName:  aws.String("oidc-control"),
+					WebIdentityToken: aws.String(signWebIdentity(t, jwt.SigningMethodRS256, idp.key, idp.issuer, c.audience, c.subject)),
+				})
+				requireAWSErrorCode(t, err, c.code)
+				require.Nil(t, out.Credentials)
+			})
+		}
+	})
+
+	t.Run("ExternalProviderDerivedThumbprint", func(t *testing.T) {
+		idp := startExternalOIDCFixture(t)
+		gw.UseExternalOIDC(idp.network(idp.root), 0)
+
+		// A second account, since the issuer is already registered in the first.
+		other := createTenantAccount(t, gw, "oidc-derived")
+		provider, err := other.IAM.CreateOpenIDConnectProvider(&iam.CreateOpenIDConnectProviderInput{
+			Url:          aws.String(idp.issuer),
+			ClientIDList: aws.StringSlice([]string{externalOIDCAudience}),
+		})
+		require.NoError(t, err, "registration without a thumbprint list over a trusted root")
+		got, err := other.IAM.GetOpenIDConnectProvider(&iam.GetOpenIDConnectProviderInput{
+			OpenIDConnectProviderArn: provider.OpenIDConnectProviderArn,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{idp.thumbprint}, aws.StringValueSlice(got.ThumbprintList))
 	})
 
 	t.Run("EKSControl", func(t *testing.T) {
@@ -93,7 +134,7 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 // exchangeAndRead creates a role trusted only for the exact audience and
 // subject, exchanges the token anonymously and proves the session's identity
 // and its single permitted read.
-func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accountID, roleName, providerARN, issuer, audience, subject, token string) {
+func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accountID, roleName, providerARN, issuer, audience, subject, token string) string {
 	t.Helper()
 	hostPath := strings.TrimPrefix(issuer, "https://")
 	trust, err := json.Marshal(map[string]any{
@@ -146,6 +187,7 @@ func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accoun
 
 	_, err = session.EC2.DescribeRegions(nil)
 	require.NoError(t, err, "role-permitted read")
+	return aws.StringValue(role.Role.Arn)
 }
 
 func tenantAccountID(t *testing.T, tenant *PrincipalClients) string {
@@ -221,6 +263,36 @@ type externalOIDCFixture struct {
 	addr       string
 	thumbprint string
 	key        *rsa.PrivateKey
+	root       *x509.Certificate
+}
+
+// fixturePublicAddr stands in for a public resolution of the issuer host.
+// The test dialer sends it to the loopback listener; it is never dialled.
+var fixturePublicAddr = netip.MustParseAddr("8.8.8.8")
+
+// network returns a resolver config that reaches the fixture by its issuer
+// host only. roots nil keeps the platform roots, so trust needs the pin.
+func (f *externalOIDCFixture) network(roots *x509.Certificate) oidcdiscovery.Config {
+	cfg := oidcdiscovery.Config{
+		LookupNetIP: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			if host != externalOIDCHost {
+				return nil, fmt.Errorf("fixture resolver: unknown host %q", host)
+			}
+			return []netip.Addr{fixturePublicAddr}, nil
+		},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != netip.AddrPortFrom(fixturePublicAddr, 443).String() {
+				return nil, fmt.Errorf("fixture dialer: refused %q", address)
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, f.addr)
+		},
+	}
+	if roots != nil {
+		cfg.Roots = x509.NewCertPool()
+		cfg.Roots.AddCert(roots)
+	}
+	return cfg
 }
 
 type fixtureCA struct {
@@ -316,5 +388,6 @@ func startExternalOIDCFixture(t *testing.T) *externalOIDCFixture {
 		addr:       srv.Listener.Addr().String(),
 		thumbprint: hex.EncodeToString(sum[:]),
 		key:        signingKey,
+		root:       rootCert,
 	}
 }

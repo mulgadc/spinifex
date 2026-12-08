@@ -36,6 +36,11 @@ type STSServiceImpl struct {
 	jwksResolver ClusterJWKSResolver
 	// presignedNow is the presigned URL clock; tests pin it per service.
 	presignedNow func() time.Time
+
+	// External issuer exchange; nil until SetExternalOIDC.
+	clusterIssuers iamdomain.ClusterIssuerLookup
+	externalOIDC   ExternalOIDCResolver
+	externalSlots  chan struct{}
 }
 
 var (

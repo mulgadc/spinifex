@@ -294,28 +294,29 @@ func TestAccountTermination_FailedCreateRemovesWhatItWrote(t *testing.T) {
 	}
 }
 
-// Describe skips a header it cannot read or decode, and still succeeds. Such
-// a header cannot be removed through DeleteLaunchTemplate either, and a read
-// failure is an internal error, never a missing template.
+// Describe skips a header it cannot decode, and fails on one it cannot read.
+// Neither can be removed through DeleteLaunchTemplate, and a read failure is
+// an internal error, never a missing template.
 func TestCurrentBehaviour_AccountTermination_DescribeLaunchTemplatesHidesUnreadableHeaders(t *testing.T) {
 	const brokenID = "lt-0badbadbadbadbad0"
 	brokenHeader := kvstore.AccountKey(testAccountID, brokenID)
 	tests := []struct {
-		name       string
-		seed       func(t *testing.T, svc *LaunchTemplateServiceImpl)
-		deleteCode string
+		name         string
+		seed         func(t *testing.T, svc *LaunchTemplateServiceImpl)
+		describeCode string
+		deleteCode   string
 	}{
 		{"undecodable header", func(t *testing.T, svc *LaunchTemplateServiceImpl) {
 			_, err := svc.kv.Put(t.Context(), brokenHeader, []byte("{not json"))
 			require.NoError(t, err)
-		}, awserrors.ErrorServerInternal},
+		}, "", awserrors.ErrorServerInternal},
 		{"header the store cannot read", func(t *testing.T, svc *LaunchTemplateServiceImpl) {
 			data, err := json.Marshal(LaunchTemplateHeader{LaunchTemplateId: brokenID, LaunchTemplateName: "hidden", AccountID: testAccountID})
 			require.NoError(t, err)
 			_, err = svc.kv.Put(t.Context(), brokenHeader, data)
 			require.NoError(t, err)
 			svc.kv = &faultyKV{KeyValue: svc.kv, failGet: func(key string) bool { return key == brokenHeader }}
-		}, awserrors.ErrorServerInternal},
+		}, awserrors.ErrorServerInternal, awserrors.ErrorServerInternal},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -324,7 +325,13 @@ func TestCurrentBehaviour_AccountTermination_DescribeLaunchTemplatesHidesUnreada
 			tc.seed(t, svc)
 
 			assert.Contains(t, storedKeys(t, svc.kv), brokenHeader)
-			assert.Equal(t, []string{aws.StringValue(live.LaunchTemplateId)}, describedTemplateIDs(t, svc, testAccountID))
+			if tc.describeCode == "" {
+				assert.Equal(t, []string{aws.StringValue(live.LaunchTemplateId)}, describedTemplateIDs(t, svc, testAccountID))
+			} else {
+				_, err := svc.DescribeLaunchTemplates(context.Background(), &ec2.DescribeLaunchTemplatesInput{}, testAccountID)
+				code, _ := awserrors.ResolveErrorCode(err)
+				assert.Equal(t, tc.describeCode, code)
+			}
 
 			_, err := svc.DeleteLaunchTemplate(context.Background(), &ec2.DeleteLaunchTemplateInput{LaunchTemplateId: aws.String(brokenID)}, testAccountID)
 			require.Error(t, err)

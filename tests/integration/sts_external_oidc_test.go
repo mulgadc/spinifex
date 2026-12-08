@@ -75,7 +75,7 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		require.NoError(t, err)
-		seedClusterJWKS(t, gw, accountID, cluster, &key.PublicKey)
+		seedClusterOIDC(t, gw, accountID, cluster, issuer, &key.PublicKey)
 		token := signWebIdentity(t, jwt.SigningMethodES256, key, issuer, eksControlAudience, "system:serviceaccount:default:reader")
 
 		provider, err := tenant.IAM.CreateOpenIDConnectProvider(&iam.CreateOpenIDConnectProviderInput{
@@ -185,7 +185,9 @@ func signWebIdentity(t *testing.T, method jwt.SigningMethod, key crypto.Signer, 
 	return signed
 }
 
-func seedClusterJWKS(t *testing.T, gw *Gateway, accountID, cluster string, pub *ecdsa.PublicKey) {
+// seedClusterOIDC stores the cluster record with its published issuer and
+// the matching JWKS, as an ACTIVE EKS cluster would hold them.
+func seedClusterOIDC(t *testing.T, gw *Gateway, accountID, cluster, issuer string, pub *ecdsa.PublicKey) {
 	t.Helper()
 	pad := func(b []byte) string {
 		out := make([]byte, 32)
@@ -201,8 +203,14 @@ func seedClusterJWKS(t *testing.T, gw *Gateway, accountID, cluster string, pub *
 	js, err := jetstream.New(gw.NATSConn)
 	require.NoError(t, err)
 	ctx := context.Background()
-	kv, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: ekscluster.AccountBucketName(accountID)})
+	kv, err := ekscluster.GetOrCreateAccountBucket(ctx, js, accountID)
 	require.NoError(t, err)
+	require.NoError(t, ekscluster.PutClusterMeta(ctx, kv, &ekscluster.ClusterMeta{
+		Name:       cluster,
+		Arn:        fmt.Sprintf("arn:aws:eks:%s:%s:cluster/%s", testRegion, accountID, cluster),
+		Status:     ekscluster.ClusterStatusActive,
+		OIDCIssuer: issuer,
+	}))
 	_, err = kv.Put(ctx, ekscluster.OIDCJWKSKey(cluster), jwks)
 	require.NoError(t, err)
 }

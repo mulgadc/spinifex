@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -522,6 +523,43 @@ func (s *PlacementGroupServiceImpl) RemoveInstance(ctx context.Context, input *R
 
 	slog.InfoContext(ctx, "RemoveInstance completed", "groupName", input.GroupName, "instanceId", input.InstanceID, "node", input.NodeName, "accountID", accountID)
 	return &RemoveInstanceOutput{}, nil
+}
+
+// MoveInstance moves an instance in the group record from FromNode to ToNode in
+// one CAS, so the record names the node the instance now runs on. A deleted
+// group is success: there is nothing left to move.
+func (s *PlacementGroupServiceImpl) MoveInstance(ctx context.Context, input *MoveInstanceInput, accountID string) error {
+	if input.GroupName == "" || input.InstanceID == "" || input.FromNode == "" || input.ToNode == "" {
+		return errors.New(awserrors.ErrorMissingParameter)
+	}
+	if input.FromNode == input.ToNode {
+		return nil
+	}
+
+	_, err := kvstore.Update(ctx, s.kv, kvstore.AccountKey(accountID, input.GroupName), casConfig(),
+		func(record *PlacementGroupRecord) (bool, error) {
+			remaining := slices.DeleteFunc(slices.Clone(record.NodeInstances[input.FromNode]),
+				func(id string) bool { return id == input.InstanceID })
+			if len(remaining) == 0 {
+				delete(record.NodeInstances, input.FromNode)
+			} else {
+				record.NodeInstances[input.FromNode] = remaining
+			}
+			if !slices.Contains(record.NodeInstances[input.ToNode], input.InstanceID) {
+				record.NodeInstances[input.ToNode] = append(record.NodeInstances[input.ToNode], input.InstanceID)
+			}
+			return true, nil
+		})
+	if errors.Is(err, errPGAbsent) {
+		return nil
+	}
+	if err != nil {
+		return mapCASError(ctx, "MoveInstance", input.GroupName, accountID, err)
+	}
+
+	slog.InfoContext(ctx, "MoveInstance completed", "groupName", input.GroupName, "instanceId", input.InstanceID,
+		"from", input.FromNode, "to", input.ToNode, "accountID", accountID)
+	return nil
 }
 
 // ReserveClusterNode determines the target node for a cluster placement group launch.

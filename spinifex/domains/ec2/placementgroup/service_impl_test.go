@@ -914,3 +914,27 @@ func assertAWSError(t *testing.T, err error, wantCode, wantMessage string) {
 	assert.Equal(t, wantCode, code)
 	assert.Equal(t, wantMessage, msg)
 }
+
+// A recovered instance leaves the node it ran on and occupies the node it now
+// runs on, so a later spread launch sees the failed node as free.
+func TestMoveInstance_FollowsTheInstanceToItsNewNode(t *testing.T) {
+	svc := setupTestService(t)
+	createTestGroup(t, svc, "move-group", "spread")
+	seedRecord(t, svc, "move-group", func(r *PlacementGroupRecord) {
+		r.NodeInstances["node-a"] = []string{"i-aaa"}
+		r.NodeInstances["node-b"] = []string{"i-bbb"}
+	})
+
+	require.NoError(t, svc.MoveInstance(t.Context(), &MoveInstanceInput{
+		GroupName: "move-group", FromNode: "node-a", ToNode: "node-c", InstanceID: "i-aaa",
+	}, testAccountID))
+
+	assert.Equal(t, map[string][]string{"node-b": {"i-bbb"}, "node-c": {"i-aaa"}},
+		readRecord(t, svc, "move-group").NodeInstances)
+
+	out, err := svc.ReserveSpreadNodes(t.Context(), &ReserveSpreadNodesInput{
+		GroupName: "move-group", EligibleNodes: []string{"node-a", "node-b", "node-c"}, MinCount: 1, MaxCount: 3,
+	}, testAccountID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node-a"}, out.ReservedNodes)
+}

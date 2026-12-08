@@ -273,10 +273,16 @@ var fixturePublicAddr = netip.MustParseAddr("8.8.8.8")
 // network returns a resolver config that reaches the fixture by its issuer
 // host only. roots nil keeps the platform roots, so trust needs the pin.
 func (f *externalOIDCFixture) network(roots *x509.Certificate) oidcdiscovery.Config {
+	return fixtureNetwork(externalOIDCHost, f.addr, roots)
+}
+
+// fixtureNetwork resolves only host, to a public label, and dials only that
+// label on port 443, to addr. Egress and TLS checks still run in the resolver.
+func fixtureNetwork(host, addr string, roots *x509.Certificate) oidcdiscovery.Config {
 	cfg := oidcdiscovery.Config{
-		LookupNetIP: func(_ context.Context, _, host string) ([]netip.Addr, error) {
-			if host != externalOIDCHost {
-				return nil, fmt.Errorf("fixture resolver: unknown host %q", host)
+		LookupNetIP: func(_ context.Context, _, name string) ([]netip.Addr, error) {
+			if name != host {
+				return nil, fmt.Errorf("fixture resolver: unknown host %q", name)
 			}
 			return []netip.Addr{fixturePublicAddr}, nil
 		},
@@ -285,7 +291,7 @@ func (f *externalOIDCFixture) network(roots *x509.Certificate) oidcdiscovery.Con
 				return nil, fmt.Errorf("fixture dialer: refused %q", address)
 			}
 			var d net.Dialer
-			return d.DialContext(ctx, network, f.addr)
+			return d.DialContext(ctx, network, addr)
 		},
 	}
 	if roots != nil {

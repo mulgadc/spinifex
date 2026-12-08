@@ -334,12 +334,12 @@ func (s *Service) UpdateService(ctx context.Context, input *ecs.UpdateServiceInp
 		if terr != nil {
 			return nil, terr
 		}
-		if verr := s.validateLoadBalancers(ctx, accountID, taskDef, rec.LoadBalancers); verr != nil {
-			return nil, verr
-		}
 		// A new task definition starts a rolling deployment only when it differs
 		// from the current PRIMARY; a no-op re-apply keeps the deployment steady.
 		if primary := rec.primaryDeployment(); primary == nil || primary.TaskDefARN != taskDef.ARN {
+			if verr := s.validateLoadBalancers(ctx, accountID, taskDef, rec.LoadBalancers); verr != nil {
+				return nil, verr
+			}
 			rec.startDeployment(taskDef)
 		}
 	}

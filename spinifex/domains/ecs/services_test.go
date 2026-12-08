@@ -117,7 +117,7 @@ func TestService_CreateService_RefusesUnregistrableLoadBalancer(t *testing.T) {
 // existing load balancer from registering, and keeps the current deployment.
 func TestService_UpdateService_RefusesTaskDefThatBreaksLoadBalancer(t *testing.T) {
 	t.Parallel()
-	svc, _, kv := serviceTestRig(t)
+	svc, reg, kv := serviceTestRig(t)
 	registerLBTaskDef(t, svc, "lb", NetworkModeAwsvpc)
 	registerLBTaskDef(t, svc, "lb-bridge", NetworkModeBridge)
 	_, err := svc.CreateService(t.Context(), lbInput("lb", "app", 80, lbTGARN), testAccountID)
@@ -128,6 +128,13 @@ func TestService_UpdateService_RefusesTaskDefThatBreaksLoadBalancer(t *testing.T
 	}, testAccountID)
 	require.Error(t, err)
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorECSInvalidParameter), err.Error())
+
+	// Re-applying the current task definition starts no deployment, so it is not checked.
+	reg.targetType = elbv2.TargetTypeEnumInstance
+	_, err = svc.UpdateService(t.Context(), &ecs.UpdateServiceInput{
+		Cluster: aws.String("web"), Service: aws.String("web"), TaskDefinition: aws.String("lb"),
+	}, testAccountID)
+	require.NoError(t, err)
 
 	var rec ServiceRecord
 	_, err = taskdefinition.GetJSON(t.Context(), kv, ServiceKey("web", "web"), &rec)

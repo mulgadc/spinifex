@@ -42,7 +42,7 @@ type NatGatewayServiceImpl struct {
 	publicRefusal error
 }
 
-// RefusePublic makes CreateNatGateway return err for public connectivity.
+// RefusePublic makes CreateNatGateway return err; the gateway already refuses private ones.
 // Call it before the service serves requests.
 func (s *NatGatewayServiceImpl) RefusePublic(err error) { s.publicRefusal = err }
 
@@ -121,7 +121,7 @@ func getOrCreateDeletedBucket(ctx context.Context, js jetstream.KeyValueManager)
 
 // CreateNatGateway creates a NAT Gateway in a public subnet with an EIP.
 func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2.CreateNatGatewayInput, accountID string) (*ec2.CreateNatGatewayOutput, error) {
-	if s.publicRefusal != nil && aws.StringValue(input.ConnectivityType) != ec2.ConnectivityTypePrivate {
+	if s.publicRefusal != nil {
 		return nil, s.publicRefusal
 	}
 	if input.SubnetId == nil || *input.SubnetId == "" {

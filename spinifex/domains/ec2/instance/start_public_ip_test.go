@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	vmmock "github.com/mulgadc/spinifex/spinifex/runtime/compute/vm/mock"
 	"github.com/nats-io/nats.go"
@@ -201,4 +202,20 @@ func TestAFailedLaunchDoesNotReturnAnAdoptedElasticIP(t *testing.T) {
 
 	assert.Empty(t, f.rel.released,
 		"a failed launch gave a customer's Elastic IP back to the pool")
+}
+
+// A start that reaches the owner node before the stop has handed the record
+// to the stopped store takes the owner path. AWS gives the instance a new
+// address on every start, so that path must take one too.
+func TestAnOwnerNodeStartTakesANewAddressForAnInstanceThatReleasedOneOnStop(t *testing.T) {
+	stopped := releasedOnStop("i-ownerstart")
+	f := newStartFixture(t, stopped)
+	f.svc.vmMgr.Insert(stopped)
+
+	err := f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID})
+	require.Error(t, err, "the harness has no runnable VM")
+
+	assert.Equal(t, 1, f.ipam.calls, "an owner-node start did not allocate a replacement address")
+	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released, "the failed launch kept the address it took")
+	assert.True(t, stopped.AutoAssignPublicIP, "a refused start must leave the instance owed an address")
 }

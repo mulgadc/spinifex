@@ -135,11 +135,11 @@ func (d *Daemon) handleEC2GetStoppedConsoleOutput(forward bool) natsHandler {
 				_, isErrPayload := awserrors.ValidateErrorPayload(resp.Data)
 				return outcomeFor(isErrPayload == nil)
 			}
-			// The node that holds the file is down or gone, so the output is unreachable.
-			slog.Warn("GetStoppedConsoleOutput: last node did not answer, returning empty output",
+			// The node that holds the file did not answer: an empty Output would hide captured output.
+			slog.Warn("GetStoppedConsoleOutput: last node did not answer",
 				"instance_id", instanceID, "last_node", lastNode, "err", err)
-			respondWithJSON(d.node, msg, readConsoleOutput(instanceID, ""))
-			return outcomeSuccess
+			respondWithError(d.node, msg, awserrors.ErrorServerInternal)
+			return outcomeForCode(awserrors.ErrorServerInternal)
 		}
 
 		respondWithJSON(d.node, msg, readConsoleOutput(instanceID, logPath))

@@ -48,9 +48,9 @@ func TestHandleEC2GetStoppedConsoleOutput_ForwardsToLastNode(t *testing.T) {
 	assert.Equal(t, id, aws.StringValue(out.InstanceId))
 }
 
-// When the node that holds the file does not answer, the stopped instance
-// still exists, so the reply is an empty Output and not NotFound.
-func TestHandleEC2GetStoppedConsoleOutput_LastNodeGoneReturnsEmpty(t *testing.T) {
+// When the node that holds the file does not answer, the reply is an error and
+// not an empty Output that would hide the captured output.
+func TestHandleEC2GetStoppedConsoleOutput_LastNodeGoneReturnsError(t *testing.T) {
 	t.Parallel()
 	const id = "i-stopped-console-gone"
 	store := vmmock.New()
@@ -61,12 +61,7 @@ func TestHandleEC2GetStoppedConsoleOutput_LastNodeGoneReturnsEmpty(t *testing.T)
 
 	body, _ := json.Marshal(&ec2.GetConsoleOutputInput{InstanceId: aws.String(id)})
 	reply := requestHandler(t, d.natsConn, "test.stoppedconsole.gone", asMsgHandler(d.handleEC2GetStoppedConsoleOutput(true)), testAccountID, body)
-
-	var out ec2.GetConsoleOutputOutput
-	require.NoError(t, json.Unmarshal(reply.Data, &out), string(reply.Data))
-	require.NotNil(t, out.Output, string(reply.Data))
-	assert.Empty(t, *out.Output)
-	assert.Equal(t, id, aws.StringValue(out.InstanceId))
+	assert.Equal(t, awserrors.ErrorServerInternal, decodeError(t, reply.Data)["Code"])
 }
 
 // An unknown ID, and a stopped instance another account owns, stay NotFound.

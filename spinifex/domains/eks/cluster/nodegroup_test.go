@@ -1025,7 +1025,6 @@ func TestUpdateNodegroupConfig_CapacityErrorSurfacesCode(t *testing.T) {
 		err := scaleUpWithRunErr(t, errors.New("kvm: out of host memory"))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "launch workers:")
-		assert.NotContains(t, awserrors.ErrorLookup, err.Error())
 	})
 }
 

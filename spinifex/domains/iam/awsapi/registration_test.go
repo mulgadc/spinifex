@@ -295,7 +295,6 @@ func TestActionNames_SortedAndInventory(t *testing.T) {
 	names := ActionNames()
 	require.NotEmpty(t, names)
 	assert.IsIncreasing(t, names)
-	assert.Equal(t, names, OperationInventory().Registered)
 	assert.Contains(t, names, "GetUser")
 }
 

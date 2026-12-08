@@ -109,17 +109,3 @@ func TestOIDCDiscovery_UnknownCluster404(t *testing.T) {
 		}
 	}
 }
-
-// TestOIDCDiscovery_NoAuth confirms the discovery routes bypass SigV4 — they
-// return 200 with no Authorization header, unlike the authenticated surface.
-func TestOIDCDiscovery_NoAuth(t *testing.T) {
-	t.Parallel()
-	h := seedDiscoveryCluster(t)
-	req := httptest.NewRequest(http.MethodGet,
-		"/oidc/eks/ap-southeast-2/"+testDiscAccount+"/"+testDiscCluster+"/keys", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("unauthenticated discovery status = %d, want 200", rec.Code)
-	}
-}

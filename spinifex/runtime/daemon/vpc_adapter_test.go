@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -116,4 +117,57 @@ func TestDaemonENICreator_ListInstanceENIs_KVError(t *testing.T) {
 	creator := &daemonENICreator{d: daemon}
 	_, err = creator.ListInstanceENIs(context.Background(), testAccountID, "i-any")
 	require.Error(t, err)
+}
+
+// --- daemonENICreator.SetENISecurityGroups ---
+
+// The adapter replaces the ENI's groups through the VPC service, so a group in
+// another VPC or one that does not exist is refused and leaves the set as it was.
+func TestDaemonENICreator_SetENISecurityGroups(t *testing.T) {
+	t.Parallel()
+	d := createVPCTestDaemon(t)
+	ctx := t.Context()
+	newVPC := func(cidr string) string {
+		out, err := d.vpcService.CreateVpc(ctx, &ec2.CreateVpcInput{CidrBlock: aws.String(cidr)}, testAccountID)
+		require.NoError(t, err)
+		return *out.Vpc.VpcId
+	}
+	newSG := func(vpcID, name string) string {
+		out, err := d.vpcService.CreateSecurityGroup(ctx, &ec2.CreateSecurityGroupInput{
+			GroupName: aws.String(name), Description: aws.String(name), VpcId: aws.String(vpcID),
+		}, testAccountID)
+		require.NoError(t, err)
+		return *out.GroupId
+	}
+	vpcA, vpcB := newVPC("10.0.0.0/16"), newVPC("10.1.0.0/16")
+	subnetOut, err := d.vpcService.CreateSubnet(ctx, &ec2.CreateSubnetInput{
+		VpcId: aws.String(vpcA), CidrBlock: aws.String("10.0.1.0/24"),
+	}, testAccountID)
+	require.NoError(t, err)
+	sgA1, sgA2, sgB := newSG(vpcA, "web"), newSG(vpcA, "lb-backend"), newSG(vpcB, "other")
+	eniOut, err := d.vpcService.CreateNetworkInterface(ctx, &ec2.CreateNetworkInterfaceInput{
+		SubnetId: subnetOut.Subnet.SubnetId, Groups: []*string{aws.String(sgA1)},
+	}, testAccountID)
+	require.NoError(t, err)
+	eniID := *eniOut.NetworkInterface.NetworkInterfaceId
+	creator := &daemonENICreator{d: d}
+
+	groups, err := creator.SetENISecurityGroups(ctx, testAccountID, eniID, []string{sgA2})
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	assert.Equal(t, sgA2, aws.StringValue(groups[0].GroupId))
+	assert.Equal(t, "lb-backend", aws.StringValue(groups[0].GroupName))
+
+	_, err = creator.SetENISecurityGroups(ctx, testAccountID, eniID, []string{sgA1, sgB})
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorInvalidParameterValue, err.Error())
+
+	_, err = creator.SetENISecurityGroups(ctx, testAccountID, eniID, []string{"sg-0000000000000dead"})
+	require.Error(t, err)
+	code, _, _ := awserrors.ResolveErrorDetail(err)
+	assert.Equal(t, awserrors.ErrorInvalidGroupNotFound, code)
+
+	info, err := creator.GetENI(ctx, testAccountID, eniID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{sgA2}, info.SecurityGroupIDs)
 }

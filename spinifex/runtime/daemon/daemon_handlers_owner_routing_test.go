@@ -38,6 +38,71 @@ func terminationCommand(id string, data *ec2v1.DisableApiTerminationData) ec2v1.
 	}
 }
 
+func securityGroupsCommand(id string, data *ec2v1.SecurityGroupsData) ec2v1.EC2InstanceCommand {
+	return ec2v1.EC2InstanceCommand{
+		ID:                 id,
+		Attributes:         ec2v1.EC2CommandAttributes{SetSecurityGroups: true},
+		SecurityGroupsData: data,
+	}
+}
+
+// The owner replaces the groups on the instance's interface and its record,
+// so the port's filter and describe-instances both see the new set.
+func TestOwnerDispatch_SetSecurityGroups(t *testing.T) {
+	t.Parallel()
+	const id = "i-or-sg"
+	d := createVPCTestDaemon(t)
+	d.instanceService = ec2instance.NewInstanceServiceImpl(
+		d.config, d.resourceMgr.instanceTypes, d.natsConn,
+		objectstore.NewMemoryObjectStore(), d.vmMgr, d.resourceMgr, vmmock.New())
+	d.instanceService.SetRunInstancesDeps(nil, nil, &daemonENICreator{d: d}, nil)
+	ctx := t.Context()
+
+	vpcOut, err := d.vpcService.CreateVpc(ctx, &ec2.CreateVpcInput{CidrBlock: aws.String("10.0.0.0/16")}, testAccountID)
+	require.NoError(t, err)
+	subnetOut, err := d.vpcService.CreateSubnet(ctx, &ec2.CreateSubnetInput{
+		VpcId: vpcOut.Vpc.VpcId, CidrBlock: aws.String("10.0.1.0/24"),
+	}, testAccountID)
+	require.NoError(t, err)
+	sgOut, err := d.vpcService.CreateSecurityGroup(ctx, &ec2.CreateSecurityGroupInput{
+		GroupName: aws.String("lb-backend"), Description: aws.String("lb"), VpcId: vpcOut.Vpc.VpcId,
+	}, testAccountID)
+	require.NoError(t, err)
+	eniOut, err := d.vpcService.CreateNetworkInterface(ctx, &ec2.CreateNetworkInterfaceInput{
+		SubnetId: subnetOut.Subnet.SubnetId,
+	}, testAccountID)
+	require.NoError(t, err)
+	eniID := *eniOut.NetworkInterface.NetworkInterfaceId
+	_, err = d.vpcService.AttachENI(testAccountID, eniID, id, 0)
+	require.NoError(t, err)
+	d.vmMgr.Insert(&vm.VM{
+		ID: id, Status: vm.StateRunning, AccountID: testAccountID, ENIId: eniID,
+		Instance: &ec2.Instance{
+			InstanceId:        aws.String(id),
+			SecurityGroups:    eniOut.NetworkInterface.Groups,
+			NetworkInterfaces: []*ec2.InstanceNetworkInterface{{NetworkInterfaceId: aws.String(eniID), Groups: eniOut.NetworkInterface.Groups}},
+		},
+	})
+
+	reply := requestHandler(t, d.natsConn, "ec2.cmd."+id, d.handleEC2Events, testAccountID,
+		mustMarshal(t, securityGroupsCommand(id, &ec2v1.SecurityGroupsData{GroupIDs: []string{*sgOut.GroupId}})))
+	assert.Equal(t, "1", reply.Header.Get(ec2v1.HandledHeader))
+	assert.JSONEq(t, `{}`, string(reply.Data))
+
+	want := []*ec2.GroupIdentifier{{GroupId: sgOut.GroupId, GroupName: aws.String("lb-backend")}}
+	got, ok := d.vmMgr.Get(id)
+	require.True(t, ok)
+	assert.Equal(t, want, got.Instance.SecurityGroups)
+	assert.Equal(t, want, got.Instance.NetworkInterfaces[0].Groups)
+	rec, err := d.vpcService.GetENIRecord(testAccountID, eniID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{*sgOut.GroupId}, rec.SecurityGroupIds)
+
+	reply = requestHandler(t, d.natsConn, "ec2.cmd."+id, d.handleEC2Events, testAccountID, mustMarshal(t, securityGroupsCommand(id, nil)))
+	assert.Equal(t, "1", reply.Header.Get(ec2v1.HandledHeader))
+	assert.Equal(t, awserrors.ErrorMissingParameter, decodeError(t, reply.Data)["Code"])
+}
+
 func TestOwnerDispatch_ModifyInstanceMetadataOptions(t *testing.T) {
 	t.Run("success applies the change and sets the handled header", func(t *testing.T) {
 		const id = "i-or-meta-ok"
@@ -166,11 +231,12 @@ func TestModifyInstanceMetadataOptions_NonOwnerReceivesQueueOwnerAnswers(t *test
 }
 
 // n1CommandType is EC2InstanceCommand as the previous release defined it: the
-// current type minus the two attributes and two data blocks this change adds.
+// current type minus the attributes and data blocks added since.
 func n1CommandType() reflect.Type {
 	newFields := map[string]bool{
 		"ModifyInstanceMetadataOptions": true, "SetDisableApiTermination": true,
 		"InstanceMetadataOptionsData": true, "DisableApiTerminationData": true,
+		"SetSecurityGroups": true, "SecurityGroupsData": true,
 	}
 	strip := func(t reflect.Type, swap map[string]reflect.Type) reflect.Type {
 		var fields []reflect.StructField
@@ -204,6 +270,9 @@ func TestS9_N1DispatchRejectsNewVariantsWithoutWriting(t *testing.T) {
 		"termination protection": func(id string) ec2v1.EC2InstanceCommand {
 			return terminationCommand(id, &ec2v1.DisableApiTerminationData{Value: true})
 		},
+		"security groups": func(id string) ec2v1.EC2InstanceCommand {
+			return securityGroupsCommand(id, &ec2v1.SecurityGroupsData{GroupIDs: []string{"sg-a"}})
+		},
 	}
 	for name, build := range variants {
 		t.Run(name, func(t *testing.T) {
@@ -220,6 +289,7 @@ func TestS9_N1DispatchRejectsNewVariantsWithoutWriting(t *testing.T) {
 			payload := mustMarshal(t, n1.Interface())
 			assert.NotContains(t, string(payload), "modify_instance_metadata_options")
 			assert.NotContains(t, string(payload), "set_disable_api_termination")
+			assert.NotContains(t, string(payload), "set_security_groups")
 
 			reply := requestHandler(t, d.natsConn, "ec2.cmd."+id, d.handleEC2Events, testAccountID, payload)
 			assert.Equal(t, awserrors.ErrorServerInternal, decodeError(t, reply.Data)["Code"])

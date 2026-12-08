@@ -299,3 +299,85 @@ func TestModifyInstanceAttribute_DisableApiTerminationRouting(t *testing.T) {
 	assert.Len(t, gotValues, 2, "no owner command for a nil value")
 	mu.Unlock()
 }
+
+func TestValidateModifyInstanceAttributeInput_Groups(t *testing.T) {
+	t.Parallel()
+	err := ValidateModifyInstanceAttributeInput(&ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String("i-abc123"),
+		Groups:     aws.StringSlice([]string{"sg-a", "sg-b"}),
+	})
+	require.NoError(t, err)
+
+	err = ValidateModifyInstanceAttributeInput(&ec2.ModifyInstanceAttributeInput{
+		InstanceId:      aws.String("i-abc123"),
+		Groups:          aws.StringSlice([]string{"sg-a"}),
+		SourceDestCheck: &ec2.AttributeBooleanValue{Value: aws.Bool(true)},
+	})
+	assertSingleAttributeError(t, err, "The request must contain a single attribute")
+}
+
+// A running instance's owner gets the full group set; its refusal of a group
+// from another VPC reaches the caller unchanged.
+func TestModifyInstanceAttribute_GroupsRouteToOwner(t *testing.T) {
+	t.Parallel()
+	const id = "i-0123456789abcdef1"
+	_, nc := startTestNATSServer(t)
+
+	var got []string
+	var mu sync.Mutex
+	_, err := nc.Subscribe(ec2v1.InstanceCommandSubject(id), func(msg *nats.Msg) {
+		var cmd ec2v1.EC2InstanceCommand
+		require.NoError(t, json.Unmarshal(msg.Data, &cmd))
+		reply := nats.NewMsg(msg.Reply)
+		reply.Header.Set(ec2v1.HandledHeader, "1")
+		reply.Data = []byte(`{}`)
+		if cmd.Attributes.SetSecurityGroups && cmd.SecurityGroupsData != nil {
+			mu.Lock()
+			got = cmd.SecurityGroupsData.GroupIDs
+			mu.Unlock()
+			if len(got) > 1 {
+				reply.Data = awserrors.GenerateErrorPayload(awserrors.ErrorInvalidParameterValue)
+			}
+		}
+		_ = msg.RespondMsg(reply)
+	})
+	require.NoError(t, err)
+
+	_, err = ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(id),
+		Groups:     aws.StringSlice([]string{"sg-a"}),
+	}, nc, "acct")
+	require.NoError(t, err)
+	mu.Lock()
+	assert.Equal(t, []string{"sg-a"}, got)
+	mu.Unlock()
+
+	_, err = ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(id),
+		Groups:     aws.StringSlice([]string{"sg-a", "sg-other-vpc"}),
+	}, nc, "acct")
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorInvalidParameterValue, err.Error())
+}
+
+// A stopped instance has no owner, so the queue group receives the groups.
+func TestModifyInstanceAttribute_GroupsWithoutOwnerUseQueue(t *testing.T) {
+	t.Parallel()
+	_, nc := startTestNATSServer(t)
+
+	gotCh := make(chan []string, 1)
+	_, err := nc.QueueSubscribe("ec2.ModifyInstanceAttribute", "spinifex-workers", func(msg *nats.Msg) {
+		var input ec2.ModifyInstanceAttributeInput
+		require.NoError(t, json.Unmarshal(msg.Data, &input))
+		gotCh <- aws.StringValueSlice(input.Groups)
+		_ = msg.Respond([]byte(`{}`))
+	})
+	require.NoError(t, err)
+
+	_, err = ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String("i-0123456789abcdef2"),
+		Groups:     aws.StringSlice([]string{"sg-a", "sg-b"}),
+	}, nc, "acct")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sg-a", "sg-b"}, <-gotCh)
+}

@@ -2495,6 +2495,10 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 			"The instance '%s' must be in a 'running', 'pending', 'stopping' or 'stopped' state for this operation.", instanceID)
 	}
 
+	if len(input.Groups) > 0 {
+		return s.modifyInstanceGroups(ctx, instanceID, accountID, aws.StringValueSlice(input.Groups))
+	}
+
 	if input.SourceDestCheck != nil {
 		if input.SourceDestCheck.Value != nil && !*input.SourceDestCheck.Value {
 			return nil, errors.New(awserrors.ErrorUnsupported)
@@ -2615,6 +2619,96 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 	}
 
 	slog.InfoContext(ctx, "ModifyInstanceAttribute: completed successfully", "instanceId", instanceID)
+	return &ec2.ModifyInstanceAttributeOutput{}, nil
+}
+
+// modifyInstanceGroups replaces the security groups of the instance's only
+// interface, then records the new set on the instance. A running instance is
+// changed by its owner; a stopped one through the shared record.
+func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instanceID, accountID string, groupIDs []string) (*ec2.ModifyInstanceAttributeOutput, error) {
+	var running bool
+	if s.vmMgr != nil {
+		v, ok := s.vmMgr.Get(instanceID)
+		if ok {
+			if !IsInstanceVisible(accountID, v.AccountID) {
+				return nil, errors.New(awserrors.ErrorInvalidInstanceIDNotFound)
+			}
+			running = true
+		}
+	}
+	if !running {
+		if s.stoppedStore == nil {
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		v, err := s.stoppedStore.LoadStoppedInstance(instanceID)
+		if err != nil {
+			slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to load stopped instance", "instanceId", instanceID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		if v == nil || v.Status != vm.StateStopped {
+			return nil, notStoppedError(instanceID)
+		}
+		if !IsInstanceVisible(accountID, v.AccountID) {
+			return nil, errors.New(awserrors.ErrorInvalidInstanceIDNotFound)
+		}
+	}
+
+	if s.eniCreator == nil {
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	enis, err := s.eniCreator.ListInstanceENIs(ctx, accountID, instanceID)
+	if err != nil {
+		slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to list instance interfaces", "instanceId", instanceID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	switch {
+	case len(enis) > 1:
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+			"There are multiple interfaces attached to instance '%s'. Please specify an interface ID for the operation instead.", instanceID)
+	case len(enis) == 0:
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+			"The instance '%s' has no network interface.", instanceID)
+	}
+	eniID := enis[0].NetworkInterfaceID
+
+	groups, err := s.eniCreator.SetENISecurityGroups(ctx, accountID, eniID, groupIDs)
+	if err != nil {
+		slog.WarnContext(ctx, "ModifyInstanceAttribute: security group change refused", "instanceId", instanceID, "eniId", eniID, "err", err)
+		return nil, err
+	}
+
+	setGroups := func(v *vm.VM) {
+		if v.Instance == nil {
+			return
+		}
+		v.Instance.SecurityGroups = groups
+		for _, nic := range v.Instance.NetworkInterfaces {
+			if nic != nil && aws.StringValue(nic.NetworkInterfaceId) == eniID {
+				nic.Groups = groups
+			}
+		}
+	}
+	if running {
+		found, err := s.vmMgr.UpdateAndPersist(instanceID, func(v *vm.VM) bool {
+			setGroups(v)
+			return true
+		})
+		if err != nil {
+			slog.ErrorContext(ctx, "ModifyInstanceAttribute: persist failed", "instanceId", instanceID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		if !found {
+			return nil, notStoppedError(instanceID)
+		}
+	} else if _, err := s.stoppedStore.UpdateStoppedInstance(instanceID, setGroups); err != nil {
+		if errors.Is(err, kvstore.ErrNotFound) {
+			return nil, notStoppedError(instanceID)
+		}
+		slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to write modified instance to KV", "instanceId", instanceID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+
+	slog.InfoContext(ctx, "ModifyInstanceAttribute: replaced security groups", "instanceId", instanceID, "eniId", eniID, "groups", groupIDs)
 	return &ec2.ModifyInstanceAttributeOutput{}, nil
 }
 

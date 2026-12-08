@@ -4159,6 +4159,8 @@ type fakeENICreator struct {
 	listENIsErr     error
 	eniHasEIP       bool  // what ENIHasEIP reports for every ENI
 	eniHasEIPErr    error // when set, ENIHasEIP fails instead
+	setSGsErr       error // when set, SetENISecurityGroups fails instead
+	setSGsENIs      []string
 }
 
 func (f *fakeENICreator) ENIHasEIP(_ context.Context, _, _ string) (bool, error) {
@@ -4232,6 +4234,18 @@ func (f *fakeENICreator) ListInstanceENIs(_ context.Context, _, instanceID strin
 		return nil, f.listENIsErr
 	}
 	return f.instanceENIs[instanceID], nil
+}
+
+func (f *fakeENICreator) SetENISecurityGroups(_ context.Context, _, eniID string, groupIDs []string) ([]*ec2.GroupIdentifier, error) {
+	if f.setSGsErr != nil {
+		return nil, f.setSGsErr
+	}
+	f.setSGsENIs = append(f.setSGsENIs, eniID)
+	groups := make([]*ec2.GroupIdentifier, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		groups = append(groups, &ec2.GroupIdentifier{GroupId: aws.String(id), GroupName: aws.String("name-" + id)})
+	}
+	return groups, nil
 }
 
 type fakeIPAllocator struct {
@@ -5923,4 +5937,109 @@ func TestPrepareRunInstances_ResponseIsProjectedInstance(t *testing.T) {
 	described := *out.Reservations[0].Instances[0]
 	described.StateReason = inst.StateReason
 	assert.Equal(t, inst, &described)
+}
+
+func groupsInstance(id string, status vm.InstanceState) *vm.VM {
+	old := []*ec2.GroupIdentifier{{GroupId: aws.String("sg-old")}}
+	return &vm.VM{
+		ID: id, AccountID: "acc", Status: status, ENIId: "eni-1",
+		Instance: &ec2.Instance{
+			InstanceId:     aws.String(id),
+			SecurityGroups: old,
+			NetworkInterfaces: []*ec2.InstanceNetworkInterface{
+				{NetworkInterfaceId: aws.String("eni-1"), Groups: old},
+			},
+		},
+	}
+}
+
+func assertGroups(t *testing.T, v *vm.VM, want ...string) {
+	t.Helper()
+	var got, nicGot []string
+	for _, g := range v.Instance.SecurityGroups {
+		got = append(got, aws.StringValue(g.GroupId)+"/"+aws.StringValue(g.GroupName))
+	}
+	for _, g := range v.Instance.NetworkInterfaces[0].Groups {
+		nicGot = append(nicGot, aws.StringValue(g.GroupId)+"/"+aws.StringValue(g.GroupName))
+	}
+	assert.Equal(t, want, got)
+	assert.Equal(t, want, nicGot)
+}
+
+func TestModifyInstanceAttribute_Groups_Running(t *testing.T) {
+	const id = "i-groups-run"
+	mgr := mgrWith(map[string]*vm.VM{id: groupsInstance(id, vm.StateRunning)})
+	eni := &fakeENICreator{instanceENIs: map[string][]ENIInfo{id: {{NetworkInterfaceID: "eni-1"}}}}
+	svc := &InstanceServiceImpl{vmMgr: mgr, eniCreator: eni}
+
+	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(id),
+		Groups:     aws.StringSlice([]string{"sg-a", "sg-b"}),
+	}, "acc")
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"eni-1"}, eni.setSGsENIs)
+	got, _ := mgr.Get(id)
+	assertGroups(t, got, "sg-a/name-sg-a", "sg-b/name-sg-b")
+}
+
+func TestModifyInstanceAttribute_Groups_Stopped(t *testing.T) {
+	const id = "i-groups-stop"
+	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{id: groupsInstance(id, vm.StateStopped)}}
+	eni := &fakeENICreator{instanceENIs: map[string][]ENIInfo{id: {{NetworkInterfaceID: "eni-1"}}}}
+	svc := &InstanceServiceImpl{vmMgr: mgrWith(map[string]*vm.VM{}), stoppedStore: store, eniCreator: eni}
+
+	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(id),
+		Groups:     aws.StringSlice([]string{"sg-new"}),
+	}, "acc")
+	require.NoError(t, err)
+
+	assertGroups(t, store.Stopped[id], "sg-new/name-sg-new")
+}
+
+func TestModifyInstanceAttribute_Groups_Refused(t *testing.T) {
+	const id = "i-groups-refused"
+	tests := []struct {
+		name     string
+		enis     []ENIInfo
+		setErr   error
+		wantCode string
+	}{
+		{
+			name:     "more than one interface",
+			enis:     []ENIInfo{{NetworkInterfaceID: "eni-1"}, {NetworkInterfaceID: "eni-2"}},
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "group in another VPC",
+			enis:     []ENIInfo{{NetworkInterfaceID: "eni-1"}},
+			setErr:   errors.New(awserrors.ErrorInvalidParameterValue),
+			wantCode: awserrors.ErrorInvalidParameterValue,
+		},
+		{
+			name:     "unknown group",
+			enis:     []ENIInfo{{NetworkInterfaceID: "eni-1"}},
+			setErr:   errors.New(awserrors.ErrorInvalidGroupNotFound),
+			wantCode: awserrors.ErrorInvalidGroupNotFound,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := mgrWith(map[string]*vm.VM{id: groupsInstance(id, vm.StateRunning)})
+			eni := &fakeENICreator{instanceENIs: map[string][]ENIInfo{id: tc.enis}, setSGsErr: tc.setErr}
+			svc := &InstanceServiceImpl{vmMgr: mgr, eniCreator: eni}
+
+			_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+				InstanceId: aws.String(id),
+				Groups:     aws.StringSlice([]string{"sg-a"}),
+			}, "acc")
+			code, _, ok := awserrors.ResolveErrorDetail(err)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantCode, code)
+			assert.Empty(t, eni.setSGsENIs)
+			got, _ := mgr.Get(id)
+			assertGroups(t, got, "sg-old/")
+		})
+	}
 }

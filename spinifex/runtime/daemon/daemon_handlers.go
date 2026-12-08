@@ -257,6 +257,8 @@ func (d *Daemon) dispatchEC2Command(msg *nats.Msg) (string, string) {
 		return name, d.handleModifyInstanceMetadataOptions(ctx, msg, command, instance)
 	case command.Attributes.SetDisableApiTermination:
 		return name, d.handleSetDisableApiTermination(ctx, msg, command, instance)
+	case command.Attributes.SetSecurityGroups:
+		return name, d.handleSetSecurityGroups(ctx, msg, command, instance)
 	case command.Attributes.StartInstance:
 		opCtx, opSpan := startOpSpan(ctx, "ec2.StartInstance", instance.ID)
 		err := d.instanceService.StartInstance(opCtx, instance, command)
@@ -343,6 +345,8 @@ func ec2CommandName(command ec2v1.EC2InstanceCommand) string {
 		return "ModifyInstanceMetadataOptions"
 	case command.Attributes.SetDisableApiTermination:
 		return "SetDisableApiTermination"
+	case command.Attributes.SetSecurityGroups:
+		return "SetSecurityGroups"
 	case command.Attributes.StartInstance:
 		return "StartInstance"
 	case command.Attributes.RebootInstance:

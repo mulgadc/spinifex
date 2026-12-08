@@ -1283,21 +1283,26 @@ func TestInstanceTypeSubscriptions(t *testing.T) {
 		require.NoError(t, err)
 		defer nc.Close()
 
+		// Pin the host and drop the live readers. Fills that end at the export gate
+		// leave pending charges that outlive deallocate, so subscriptions stay off.
+		rm.hostVCPU, rm.hostMemGB, rm.reservedVCPU, rm.reservedMem = 8, 16, 0, 0
+		rm.readMemAvailableGB = nil
+		rm.readViperblockMem = nil
+
 		handler := func(msg *nats.Msg) string { return outcomeSuccess }
 		rm.initSubscriptions(nc, handler, nil, "test-node")
 
 		initialCount := len(rm.instanceSubs)
 		require.Positive(t, initialCount)
 
-		// Find a .micro type that fits (2 vCPU, 1 GB — always fits)
 		var microType *ec2.InstanceTypeInfo
 		for key, it := range rm.instanceTypes {
-			if strings.HasSuffix(key, ".micro") && rm.canAllocate(it, 1) >= 1 {
+			if strings.HasSuffix(key, ".micro") && !instancetypes.IsSystemType(key) {
 				microType = it
 				break
 			}
 		}
-		require.NotNil(t, microType, "should have at least one .micro type that fits")
+		require.NotNil(t, microType, "should have a customer .micro type")
 
 		// Keep allocating until full
 		allocated := 0

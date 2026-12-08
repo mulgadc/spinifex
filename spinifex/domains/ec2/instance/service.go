@@ -275,6 +275,9 @@ type ENICreator interface {
 	// Used by the terminate sweep for post-launch attachments the launch-time
 	// ENIId scalar on vm.VM never carries.
 	ListInstanceENIs(ctx context.Context, accountID, instanceID string) ([]ENIInfo, error)
+	// SetENISecurityGroups replaces the ENI's security groups after checking
+	// each exists in the ENI's VPC, and returns the new set with group names.
+	SetENISecurityGroups(ctx context.Context, accountID, eniID string, groupIDs []string) ([]*ec2.GroupIdentifier, error)
 }
 
 // PublicIPAllocator allocates a public IP to an instance/ENI from a pool.

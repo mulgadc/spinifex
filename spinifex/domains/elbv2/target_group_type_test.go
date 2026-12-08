@@ -27,6 +27,7 @@ func TestTargetGroupType(t *testing.T) {
 		"instance target group": {instanceArn, elbv2.TargetTypeEnumInstance},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			out, err := svc.TargetGroupType(t.Context(), &TargetGroupTypeInput{TargetGroupArn: tc.arn}, testAccountID)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, out.TargetType)
@@ -42,6 +43,7 @@ func TestTargetGroupType(t *testing.T) {
 		"empty ARN":     {"", testAccountID, awserrors.ErrorMissingParameter},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			_, err := svc.TargetGroupType(t.Context(), &TargetGroupTypeInput{TargetGroupArn: tc.arn}, tc.account)
 			assert.True(t, awserrors.IsErrorCode(err, tc.code), "err = %v", err)
 		})

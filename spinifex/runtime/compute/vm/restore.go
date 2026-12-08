@@ -46,6 +46,12 @@ var runForRelaunch = (*Manager).Run
 // running instances with live QEMU reconnect via QMP; others relaunch via Run.
 // All errors are logged; Restore never fails fatally.
 func (m *Manager) Restore() {
+	// Before any guest starts, so no retained file of a stopped guest carries
+	// a pair that a new guest can be given.
+	if err := m.deps.GuestLabels.Sweep(); err != nil {
+		slog.Error("Failed to close the files of stopped guests", "err", err)
+	}
+
 	cleanShutdown := false
 	if m.deps.ConsumeCleanShutdownMarker != nil {
 		cleanShutdown = m.deps.ConsumeCleanShutdownMarker()
@@ -394,7 +400,7 @@ func (m *Manager) parkDrainRelaunch(instance *VM, err error) {
 // Returns true when the process is gone and classification can proceed.
 // SIGKILL is used directly to avoid the 120s SIGTERM timeout blocking startup.
 func killOrphanedQEMU(instance *VM) bool {
-	pid, pidErr := hostprocess.ReadPidFile(instance.ID)
+	pid, pidErr := hostprocess.ReadGuestPid(instance.ID)
 	if pidErr != nil || pid <= 0 {
 		slog.Error("Cannot read PID for orphaned QEMU, skipping relaunch",
 			"instanceId", instance.ID, "err", pidErr)
@@ -415,7 +421,7 @@ func killOrphanedQEMU(instance *VM) bool {
 			"instanceId", instance.ID, "pid", pid)
 		return false
 	}
-	_ = hostprocess.RemovePidFile(instance.ID)
+	_ = hostprocess.RemoveGuestPid(instance.ID)
 	return true
 }
 
@@ -584,6 +590,10 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 		return fmt.Errorf("refusing to reconnect instance in transitional state %s", instance.Status)
 	}
 
+	if pid, err := hostprocess.ReadGuestPid(instance.ID); err == nil {
+		m.adoptGuestPair(instance.ID, pid)
+	}
+
 	if err := attachQMPForReconnect(m, instance); err != nil {
 		return fmt.Errorf("failed to reconnect QMP: %w", err)
 	}
@@ -623,7 +633,7 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 // isInstanceProcessRunning reports whether the QEMU process in the PID file
 // is still alive. Returns false on any failure (missing file, dead PID).
 func isInstanceProcessRunning(instance *VM) bool {
-	pid, err := hostprocess.ReadPidFile(instance.ID)
+	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err != nil || pid <= 0 {
 		return false
 	}

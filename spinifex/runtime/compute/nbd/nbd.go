@@ -192,10 +192,15 @@ func (cfg *NBDKitConfig) buildCmd() (*exec.Cmd, error) {
 }
 
 func (cfg *NBDKitConfig) Execute() (*exec.Cmd, error) {
+	return cfg.ExecuteWith((*exec.Cmd).Start)
+}
+
+// ExecuteWith builds the nbdkit command and starts it with start, so a caller
+// can start it under an SELinux label.
+func (cfg *NBDKitConfig) ExecuteWith(start func(*exec.Cmd) error) (*exec.Cmd, error) {
 	cmd, err := cfg.buildCmd()
 	if err != nil {
 		return nil, err
 	}
-
-	return cmd, cmd.Start()
+	return cmd, start(cmd)
 }

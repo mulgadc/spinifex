@@ -250,7 +250,7 @@ selinux_enabled() {
 SELINUX_RELABEL_PATHS="/usr/local/bin/spx /usr/bin/spx /etc/spinifex /etc/tmpfiles.d/spinifex.conf
 /etc/sudoers.d/spinifex-network /etc/logrotate.d/spinifex /etc/ipsec.secrets
 /var/lib/spinifex /var/lib/spinifex/wait-for-nats.sh /var/lib/spinifex/nats-js-watchdog.sh
-/var/log/spinifex /run/spinifex /run/spinifex/nbd /swapfile"
+/var/lib/spinifex/uefi /var/log/spinifex /run/spinifex /run/spinifex/nbd /swapfile"
 # Trees that hold only installed files, relabelled with everything below them.
 SELINUX_RELABEL_TREES="/usr/local/share/spinifex /usr/local/lib/spinifex /usr/share/spinifex"
 

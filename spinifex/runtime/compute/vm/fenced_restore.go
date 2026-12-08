@@ -43,7 +43,7 @@ func (m *Manager) holdSurvivingFencedQEMU(instance *VM) {
 // a process that names the instance in -name guest=. The signal and the exit wait
 // go through a pidfd, so a PID reused after the check is never signalled.
 func killVerifiedQEMU(instanceID string) (verified, gone bool) {
-	pid, err := hostprocess.ReadPidFile(instanceID)
+	pid, err := hostprocess.ReadGuestPid(instanceID)
 	if err != nil || pid <= 0 {
 		return false, false
 	}
@@ -55,7 +55,7 @@ func killVerifiedQEMU(instanceID string) (verified, gone bool) {
 	if !processNamesInstance(qemuProcRoot, pid, instanceID) {
 		slog.Warn("PID file of a fenced instance names another process; removing the stale file, not signalling it",
 			"instance", instanceID, "pid", pid)
-		_ = hostprocess.RemovePidFile(instanceID)
+		_ = hostprocess.RemoveGuestPid(instanceID)
 		return false, false
 	}
 	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -66,7 +66,7 @@ func killVerifiedQEMU(instanceID string) (verified, gone bool) {
 		slog.Warn("A fenced instance's surviving QEMU did not exit after SIGKILL", "instance", instanceID, "pid", pid)
 		return true, false
 	}
-	_ = hostprocess.RemovePidFile(instanceID)
+	_ = hostprocess.RemoveGuestPid(instanceID)
 	return true, true
 }
 

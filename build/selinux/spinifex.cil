@@ -11,6 +11,61 @@
 (filecon "/run/spinifex/.+" any ())
 (filecon "/var/lib/spinifex/uefi/.+" any ())
 
+; Guest QEMU runs in svirt_t. It may search the UEFI store directory; each
+; vars.fd carries its guest's category pair.
+(filecon "/var/lib/spinifex/uefi" dir (system_u object_r virt_image_t ((s0) (s0))))
+
+; nbdkit runs in spinifex_nbd_t with the attributes of unconfined_service_t on
+; OL10, so it keeps its access. spinifex-viperblock sets the label at exec.
+(type spinifex_nbd_t)
+(roletype system_r spinifex_nbd_t)
+(typeattributeset can_change_object_identity (spinifex_nbd_t))
+(typeattributeset can_load_kernmodule (spinifex_nbd_t))
+(typeattributeset can_load_policy (spinifex_nbd_t))
+(typeattributeset can_read_shadow_passwords (spinifex_nbd_t))
+(typeattributeset can_relabelto_binary_policy (spinifex_nbd_t))
+(typeattributeset can_relabelto_shadow_passwords (spinifex_nbd_t))
+(typeattributeset can_setbool (spinifex_nbd_t))
+(typeattributeset can_setenforce (spinifex_nbd_t))
+(typeattributeset can_setsecparam (spinifex_nbd_t))
+(typeattributeset can_write_shadow_passwords (spinifex_nbd_t))
+(typeattributeset corenet_unconfined_type (spinifex_nbd_t))
+(typeattributeset corenet_unlabeled_type (spinifex_nbd_t))
+(typeattributeset dbusd_unconfined (spinifex_nbd_t))
+(typeattributeset devices_unconfined_type (spinifex_nbd_t))
+(typeattributeset domain (spinifex_nbd_t))
+(typeattributeset files_unconfined_type (spinifex_nbd_t))
+(typeattributeset filesystem_unconfined_type (spinifex_nbd_t))
+(typeattributeset kern_unconfined (spinifex_nbd_t))
+(typeattributeset named_filetrans_domain (spinifex_nbd_t))
+(typeattributeset process_uncond_exempt (spinifex_nbd_t))
+(typeattributeset selinux_unconfined_type (spinifex_nbd_t))
+(typeattributeset sepgsql_unconfined_type (spinifex_nbd_t))
+(typeattributeset storage_unconfined_type (spinifex_nbd_t))
+(typeattributeset unconfined_domain_type (spinifex_nbd_t))
+(typeattributeset userdom_filetrans_type (spinifex_nbd_t))
+(typeattributeset x_domain (spinifex_nbd_t))
+(typeattributeset xserver_unconfined_type (spinifex_nbd_t))
+(allow unconfined_service_t spinifex_nbd_t (process (transition)))
+; spinifex-viperblock runs with NoNewPrivileges, so the change of domain needs
+; nnp_transition as well.
+(allow unconfined_service_t spinifex_nbd_t (process2 (nnp_transition)))
+(allow spinifex_nbd_t bin_t (file (entrypoint)))
+
+; Guest QEMU connects only to the nbdkit sockets, not to other unconfined services.
+(allow svirt_t spinifex_nbd_t (unix_stream_socket (connectto)))
+
+; QEMU reads the /proc cmdline of the process that signals it, only to log its
+; name. A guest must not read the daemon's /proc, so the read stays denied.
+(dontaudit svirt_t unconfined_service_t (file (read)))
+
+; Guest QEMU opens its tap and /dev/vhost-net by name, and attaches to a tap
+; that the daemon created.
+(allow svirt_t tun_tap_device_t (chr_file (open)))
+(allow svirt_t vhost_device_t (chr_file (open)))
+(allow svirt_t unconfined_service_t (tun_socket (relabelfrom)))
+(allow svirt_t self (tun_socket (relabelfrom relabelto attach_queue)))
+
 ; setup.sh creates the host swap file; swapon needs swapfile_t.
 (filecon "/swapfile" file (system_u object_r swapfile_t ((s0) (s0))))
 

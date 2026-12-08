@@ -456,7 +456,7 @@ var forceKillQEMU = hostprocess.ForceKillProcess
 // teardown failed for TerminatedTeardownReaper, and drives the record to
 // terminated. The cleaner is idempotent, so racing the wedged goroutine is safe.
 func (m *Manager) forceFinalizeStuckTerminate(instance *VM) error {
-	pid, readErr := hostprocess.ReadPidFile(instance.ID)
+	pid, readErr := hostprocess.ReadGuestPid(instance.ID)
 	if readErr == nil && pid > 0 && hostprocess.ProcessAlive(pid) {
 		slog.Warn("Force-killing wedged QEMU for stuck terminate",
 			"instanceId", instance.ID, "pid", pid)
@@ -475,7 +475,7 @@ func (m *Manager) forceFinalizeStuckTerminate(instance *VM) error {
 		m.stampOutstandingTeardownFailed(instance)
 		return m.finalizeTerminated(instance)
 	}
-	_ = hostprocess.RemovePidFile(instance.ID)
+	_ = hostprocess.RemoveGuestPid(instance.ID)
 	m.markTeardown(instance, TeardownQEMU, TeardownDone)
 
 	// No unmount ran here, so every attachment the cleaner clears leaves its
@@ -803,9 +803,9 @@ func (m *Manager) shutdownQEMU(instance *VM) {
 	// signal — do not kill on that path (the PID may be stale or reused). A
 	// terminate only runs on the node holding the instance record, so an absent
 	// PID file here means QEMU is not running on this node.
-	if err := hostprocess.WaitForPidFileRemoval(instance.ID, pidFileRemovalTimeout); err != nil {
+	if err := hostprocess.WaitForGuestPidRemoval(instance.ID, pidFileRemovalTimeout); err != nil {
 		slog.Warn("Timeout waiting for PID file removal", "id", instance.ID, "err", err)
-		pid, readErr := hostprocess.ReadPidFile(instance.ID)
+		pid, readErr := hostprocess.ReadGuestPid(instance.ID)
 		if readErr != nil {
 			slog.Debug("No PID file found (VM likely already stopped)", "id", instance.ID)
 		} else if hostprocess.ProcessAlive(pid) {
@@ -815,6 +815,7 @@ func (m *Manager) shutdownQEMU(instance *VM) {
 			}
 		}
 	}
+	m.retireGuest(instance.ID)
 }
 
 // cleanupTapDevices removes the primary VPC tap, every extra ENI tap, and

@@ -28,7 +28,7 @@ func TestMountVolume_AlreadyMountedReturnsExistingExport(t *testing.T) {
 		ReadOnly: false,
 	})
 
-	resp, err := mountVolume(context.Background(), cfg, nil, volumeName, false)
+	resp, err := mountVolume(context.Background(), cfg, nil, volumeName, false, "")
 
 	require.NoError(t, err)
 	assert.True(t, resp.Mounted)
@@ -51,7 +51,7 @@ func TestMountVolume_AlreadyMountedOtherModeRefused(t *testing.T) {
 		ReadOnly: true,
 	})
 
-	resp, err := mountVolume(context.Background(), cfg, nil, volumeName, false)
+	resp, err := mountVolume(context.Background(), cfg, nil, volumeName, false, "")
 
 	require.Error(t, err)
 	assert.False(t, resp.Mounted)

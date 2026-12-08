@@ -83,6 +83,27 @@ func TestClassifyRestoredInstances_KillsAVerifiedFencedQEMU(t *testing.T) {
 	assert.Zero(t, rc.adoptedCount("t3.micro"), "a guest shown gone holds no charge")
 }
 
+// A fenced guest started by this daemon has its PID file in its runtime
+// directory, and restore finds and stops it there too.
+func TestClassifyRestoredInstances_KillsAFencedQEMUFromItsGuestDir(t *testing.T) {
+	m, _, _ := classifyTestManager(t)
+	procRoot := fakeProcRootForTest(t)
+	pid, running := standIn(t)
+	v := fencedRecord("i-0fe0ced0d1r0000001")
+	dir, err := hostprocess.GuestDir(v.ID)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, hostprocess.WritePidFileTo(dir, v.ID, pid))
+	fakeQEMUCmdline(t, procRoot, pid, v.ID)
+	m.Replace(map[string]*VM{v.ID: v})
+
+	require.Empty(t, m.classifyRestoredInstances())
+
+	assert.Eventually(t, func() bool { return !running() }, fencedGuestTeardownBound, 10*time.Millisecond)
+	_, err = hostprocess.ReadGuestPid(v.ID)
+	assert.ErrorIs(t, err, os.ErrNotExist, "the PID file of the stopped guest is removed")
+}
+
 // TestClassifyRestoredInstances_NeverSignalsAReusedPID: the PID file outlived
 // its QEMU and the PID now runs another process, which restore must not touch.
 func TestClassifyRestoredInstances_NeverSignalsAReusedPID(t *testing.T) {

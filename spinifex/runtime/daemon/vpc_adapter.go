@@ -47,18 +47,17 @@ func (a *daemonENICreator) GetENI(_ context.Context, accountID, eniID string) (*
 		return nil, err
 	}
 	return &ec2instance.ENIInfo{
-		NetworkInterfaceID: rec.NetworkInterfaceId,
-		SubnetID:           rec.SubnetId,
-		VpcID:              rec.VpcId,
-		PrivateIpAddress:   rec.PrivateIpAddress,
-		MacAddress:         rec.MacAddress,
-		Description:        rec.Description,
-		Status:             rec.Status,
-		SecurityGroupIDs:   rec.SecurityGroupIds,
-		PublicIpAddress:    rec.PublicIpAddress,
-		PublicIpPool:       rec.PublicIpPool,
-		DeleteOnTermination: rec.DeleteOnTermination == nil ||
-			*rec.DeleteOnTermination,
+		NetworkInterfaceID:  rec.NetworkInterfaceId,
+		SubnetID:            rec.SubnetId,
+		VpcID:               rec.VpcId,
+		PrivateIpAddress:    rec.PrivateIpAddress,
+		MacAddress:          rec.MacAddress,
+		Description:         rec.Description,
+		Status:              rec.Status,
+		SecurityGroupIDs:    rec.SecurityGroupIds,
+		PublicIpAddress:     rec.PublicIpAddress,
+		PublicIpPool:        rec.PublicIpPool,
+		DeleteOnTermination: rec.DeletesOnTermination(),
 	}, nil
 }
 
@@ -90,15 +89,14 @@ func (a *daemonENICreator) ListInstanceENIs(_ context.Context, accountID, instan
 	out := make([]ec2instance.ENIInfo, 0, len(records))
 	for _, rec := range records {
 		out = append(out, ec2instance.ENIInfo{
-			NetworkInterfaceID: rec.NetworkInterfaceId,
-			SubnetID:           rec.SubnetId,
-			VpcID:              rec.VpcId,
-			PrivateIpAddress:   rec.PrivateIpAddress,
-			MacAddress:         rec.MacAddress,
-			Status:             rec.Status,
-			SecurityGroupIDs:   rec.SecurityGroupIds,
-			DeleteOnTermination: rec.DeleteOnTermination == nil ||
-				*rec.DeleteOnTermination,
+			NetworkInterfaceID:  rec.NetworkInterfaceId,
+			SubnetID:            rec.SubnetId,
+			VpcID:               rec.VpcId,
+			PrivateIpAddress:    rec.PrivateIpAddress,
+			MacAddress:          rec.MacAddress,
+			Status:              rec.Status,
+			SecurityGroupIDs:    rec.SecurityGroupIds,
+			DeleteOnTermination: rec.DeletesOnTermination(),
 		})
 	}
 	return out, nil

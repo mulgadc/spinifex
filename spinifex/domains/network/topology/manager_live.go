@@ -364,7 +364,7 @@ func (m *liveManager) EnsurePort(ctx context.Context, spec PortSpec) error {
 
 // DeletePort clears the ENI's port-group memberships and removes the LSP.
 // Idempotent: an already-absent LSP (a retry, or a race with the reconciler's
-// orphan prune) is a no-op success, not an error — mirrors ForceDeleteInstanceENI
+// orphan prune) is a no-op success, not an error — mirrors owner ENI teardown
 // tolerating an already-gone ENI.
 func (m *liveManager) DeletePort(ctx context.Context, spec PortSpec) error {
 	if m.ovn == nil {

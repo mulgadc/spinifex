@@ -737,6 +737,8 @@ func TestInstanceCleaner_DisassociateEIPFailureDoesNotFailTerminate(t *testing.T
 	f := newENIHotPlugFixture(t)
 	f.vmInst.AccountID = testAccountID
 	f.vmInst.ENIId = f.eniID
+	_, err := f.daemon.vpcService.AttachENI(testAccountID, f.eniID, f.vmInst.ID, 0)
+	require.NoError(t, err)
 	eip := &failingEIPDisassociator{}
 	f.daemon.eipService = eip
 

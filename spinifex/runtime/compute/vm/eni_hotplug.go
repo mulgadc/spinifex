@@ -150,6 +150,12 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 // HotUnplugENI runs the reverse 4-step detach pipeline. force=true shortens
 // the poll budget at the cost of potentially leaving a dangling device.
 func (m *Manager) HotUnplugENI(ctx context.Context, instance *VM, eniID string, force bool) error {
+	return m.HotUnplugENIIf(ctx, instance, eniID, force, nil)
+}
+
+// HotUnplugENIIf runs HotUnplugENI only when holds, called under the ENI
+// mutex, reports true; an attach or detach cannot run between the two.
+func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string, force bool, holds func() bool) error {
 	if instance == nil {
 		return ErrInstanceNotFound
 	}
@@ -168,6 +174,9 @@ func (m *Manager) HotUnplugENI(ctx context.Context, instance *VM, eniID string, 
 	instance.ENIRequests.Mu.Lock()
 	defer instance.ENIRequests.Mu.Unlock()
 
+	if holds != nil && !holds() {
+		return fmt.Errorf("%w: %s", ErrENIAttachmentChanged, eniID)
+	}
 	slot, ok := instance.ENIRequests.AttachedByENIID[eniID]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrENINotAttached, eniID)

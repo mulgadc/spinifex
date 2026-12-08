@@ -119,8 +119,11 @@ func isStoppedInstance(ctx context.Context, instanceID string, natsConn *nats.Co
 		InstanceIds: []*string{aws.String(instanceID)},
 	}
 	output, err := natsmsg.NATSRequest[ec2.DescribeInstancesOutput](ctx, natsConn, "ec2.DescribeStoppedInstances", input, 3*time.Second, accountID)
-	if err != nil || output == nil {
+	if err != nil {
 		slog.ErrorContext(ctx, "stopped-instance lookup failed", "instanceId", instanceID, "err", err)
+		if _, ok := awserrors.ResolveErrorCode(err); ok {
+			return false, err
+		}
 		return false, errors.New(awserrors.ErrorServerInternal)
 	}
 

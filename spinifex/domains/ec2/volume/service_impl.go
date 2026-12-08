@@ -917,12 +917,10 @@ func (s *VolumeServiceImpl) fetchVolumesByIDs(ctx context.Context, volumeIDs []*
 }
 
 // volumeMetaResult bundles a per-ID document lookup. absent marks a nil entry
-// in the requested IDs, which is neither a document nor an error. unread marks
-// an ID the deadline stopped, which says nothing about whether it exists.
+// in the requested IDs, which is neither a document nor an error.
 type volumeMetaResult struct {
 	meta   ebsmetadata.Volume
 	absent bool
-	unread bool
 	err    error
 }
 
@@ -955,7 +953,7 @@ func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs
 		}
 		// select picks either ready case, so the deadline is checked again.
 		if ctx.Err() != nil {
-			results[i] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
+			results[i] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal)}
 			continue
 		}
 		wg.Add(1)
@@ -964,7 +962,7 @@ func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs
 			defer func() { <-slots }()
 			// The worker can start after the deadline the dispatcher checked.
 			if ctx.Err() != nil {
-				results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
+				results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal)}
 				return
 			}
 			meta, err := s.metadata.GetVolume(ctx, accountID, volID)
@@ -972,8 +970,6 @@ func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs
 				switch {
 				case objectstore.IsNoSuchKeyError(err):
 					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorInvalidVolumeNotFound)}
-				case ctx.Err() != nil:
-					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
 				default:
 					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal)}
 				}
@@ -1133,6 +1129,10 @@ func (s *VolumeServiceImpl) modifyVolume(ctx context.Context, input *ec2.ModifyV
 	}
 
 	meta, err := s.metadata.GetVolume(ctx, accountID, volumeID)
+	if err != nil && !ebsmetadata.IsAbsent(err) {
+		slog.ErrorContext(ctx, "ModifyVolume: volume read failed", "volumeId", volumeID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if err != nil || meta.TenantID != accountID {
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}

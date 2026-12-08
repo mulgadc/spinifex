@@ -35,6 +35,11 @@ func TestVolumeAttachment_FailedStoppedLookupIsNotNotFound(t *testing.T) {
 
 			_, unread := testutil.StartTestNATS(t)
 			assert.EqualError(t, call(unread), awserrors.ErrorServerInternal)
+
+			_, malformed := testutil.StartTestNATS(t)
+			replyAsNode(t, malformed, "ec2.DescribeStoppedInstances", "", awserrors.GenerateErrorPayload(awserrors.ErrorInvalidInstanceIDMalformed))
+			code, _ := awserrors.ResolveErrorCode(call(malformed))
+			assert.Equal(t, awserrors.ErrorInvalidInstanceIDMalformed, code)
 		})
 	}
 }

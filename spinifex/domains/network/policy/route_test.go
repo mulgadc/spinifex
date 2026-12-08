@@ -311,12 +311,15 @@ func TestRouteManager_AddSubnetEgress_IsIdempotent(t *testing.T) {
 		Priority:   SubnetEgressPriorityIGW,
 	}
 	require.NoError(t, rm.AddSubnetEgress(ctx, "vpc-1", spec))
+	first, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
+	require.NoError(t, err)
 	require.NoError(t, rm.AddSubnetEgress(ctx, "vpc-1", spec))
 	require.NoError(t, rm.AddSubnetEgress(ctx, "vpc-1", spec))
 
 	policies, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
 	require.NoError(t, err)
-	assert.Len(t, policies, 1)
+	require.Len(t, policies, 1)
+	assert.Equal(t, first[0].UUID, policies[0].UUID, "a matching row must not be rewritten")
 }
 
 func TestRouteManager_AddSubnetEgress_DriftReplacesNexthop(t *testing.T) {

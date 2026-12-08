@@ -285,4 +285,3 @@ func TestPlatformInventorySubjectRefusesARequestWithoutAnAccount(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorMissingParameter, replyErrCode(t, c.request(t, ec2v1.PlatformInventoryRequest{}, inventoryAccount)))
 	assert.Equal(t, awserrors.ErrorInvalidParameterValue, replyErrCode(t, c.request(t, ec2v1.PlatformInventoryRequest{AccountID: "1111"}, "")))
 }
-

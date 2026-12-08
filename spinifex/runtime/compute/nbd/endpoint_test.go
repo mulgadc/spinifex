@@ -219,4 +219,3 @@ func TestDirExists(t *testing.T) {
 	tmpFile.Close()
 	assert.False(t, dirExists(tmpFile.Name()))
 }
-

@@ -109,4 +109,3 @@ func TestOIDCDiscovery_UnknownCluster404(t *testing.T) {
 		}
 	}
 }
-

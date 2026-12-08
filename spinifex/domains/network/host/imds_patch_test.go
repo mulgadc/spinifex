@@ -56,4 +56,3 @@ func TestForwardBelowDemux(t *testing.T) {
 		t.Fatalf("forward priority (%d) must be below demux priority (%d)", imdsForwardPriority, imdsDemuxPriority)
 	}
 }
-

@@ -813,4 +813,3 @@ func TestAdmissionOnSealedRecordIsBlocked(t *testing.T) {
 	assert.Error(t, svc.CheckVCPU(ctx, testAccount, 1))
 	assert.True(t, awserrors.IsErrorCode(svc.CheckVCPU(ctx, testAccount, 1), awserrors.ErrorBlocked))
 }
-

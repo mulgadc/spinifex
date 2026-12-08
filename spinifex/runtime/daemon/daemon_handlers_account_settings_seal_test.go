@@ -95,4 +95,3 @@ func TestSealAccountSettingsSubjectRefusesAMissingAccount(t *testing.T) {
 
 	assert.Equal(t, awserrors.ErrorMissingParameter, replyErrCode(t, sealRequest(t, nc, ec2v1.SealAccountSettingsRequest{}, "")))
 }
-

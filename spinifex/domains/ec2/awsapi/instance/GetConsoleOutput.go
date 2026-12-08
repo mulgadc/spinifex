@@ -25,17 +25,30 @@ func ValidateGetConsoleOutputInput(input *ec2.GetConsoleOutputInput) error {
 	return nil
 }
 
+// StoppedConsoleOutputSubject serves the last console output of a stopped
+// instance. The node-targeted variant is the subject plus "." and the node ID.
+const StoppedConsoleOutputSubject = "ec2.GetStoppedConsoleOutput"
+
+var (
+	consoleOutputTimeout        = 5 * time.Second
+	stoppedConsoleOutputTimeout = 5 * time.Second
+)
+
 // GetConsoleOutput retrieves console output for a specific instance via NATS.
-// Routes directly to the node running the instance via ec2.{instanceID}.GetConsoleOutput.
+// Routes directly to the node running the instance via ec2.{instanceID}.GetConsoleOutput,
+// and when no node runs it, asks for the last output of the stopped instance.
 func GetConsoleOutput(ctx context.Context, input *ec2.GetConsoleOutputInput, natsConn *nats.Conn, accountID string) (*ec2.GetConsoleOutputOutput, error) {
 	if err := ValidateGetConsoleOutputInput(input); err != nil {
 		return nil, err
 	}
 
 	topic := fmt.Sprintf("ec2.%s.GetConsoleOutput", *input.InstanceId)
-	output, err := natsmsg.NATSRequest[ec2.GetConsoleOutputOutput](ctx, natsConn, topic, input, 5*time.Second, accountID)
+	output, err := natsmsg.NATSRequest[ec2.GetConsoleOutputOutput](ctx, natsConn, topic, input, consoleOutputTimeout, accountID)
+	if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, nats.ErrTimeout) {
+		output, err = natsmsg.NATSRequest[ec2.GetConsoleOutputOutput](ctx, natsConn, StoppedConsoleOutputSubject, input, stoppedConsoleOutputTimeout, accountID)
+	}
 	if err != nil {
-		// No daemon subscription or timeout: stopped/terminated/non-existent instances all surface as NotFound.
+		// No node runs the instance and none answers for a stopped one: terminated or non-existent.
 		if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, nats.ErrTimeout) {
 			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", *input.InstanceId)
 		}

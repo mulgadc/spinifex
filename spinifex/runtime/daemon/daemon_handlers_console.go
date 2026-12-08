@@ -1,16 +1,23 @@
 package daemon
 
 import (
+	"context"
 	"encoding/base64"
 	"log/slog"
 	"os"
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
+	ec2instanceapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/instance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go"
 )
+
+// stoppedConsoleForwardTimeout bounds the wait for the node that last ran a
+// stopped instance to read its console file.
+var stoppedConsoleForwardTimeout = 3 * time.Second
 
 // handleEC2GetConsoleOutput reads the console log file for an instance and returns
 // base64-encoded output matching the AWS GetConsoleOutput API response format.
@@ -44,7 +51,14 @@ func (d *Daemon) handleEC2GetConsoleOutput(msg *nats.Msg) {
 		return
 	}
 
-	logPath := instance.Config.ConsoleLogPath
+	output := readConsoleOutput(instanceID, instance.Config.ConsoleLogPath)
+	respondWithJSON(d.node, msg, output)
+	slog.Info("handleEC2GetConsoleOutput completed", "instance_id", instanceID)
+}
+
+// readConsoleOutput returns the newest console output of instanceID from the
+// file at logPath on this node, or an empty Output when there is none.
+func readConsoleOutput(instanceID, logPath string) *ec2.GetConsoleOutputOutput {
 	var outputData []byte
 	var modTime time.Time
 
@@ -83,12 +97,52 @@ func (d *Daemon) handleEC2GetConsoleOutput(msg *nats.Msg) {
 		modTime = now
 	}
 
-	output := &ec2.GetConsoleOutputOutput{
+	return &ec2.GetConsoleOutputOutput{
 		InstanceId: &instanceID,
 		Output:     &encodedOutput,
 		Timestamp:  &modTime,
 	}
+}
 
-	respondWithJSON(d.node, msg, output)
-	slog.Info("handleEC2GetConsoleOutput completed", "instance_id", instanceID, "output_bytes", len(outputData))
+// handleEC2GetStoppedConsoleOutput answers GetConsoleOutput for a stopped
+// instance from its record in shared KV. When forward is set and another node
+// last ran the instance, that node reads the console file it holds.
+func (d *Daemon) handleEC2GetStoppedConsoleOutput(forward bool) natsHandler {
+	return func(msg *nats.Msg) string {
+		var input ec2.GetConsoleOutputInput
+		if errResp := awserrors.UnmarshalJsonPayload(&input, msg.Data); errResp != nil {
+			respondNATSMsg(d.node, msg, errResp)
+			return outcomeForCode(awserrors.ErrorInvalidParameterValue)
+		}
+		if input.InstanceId == nil || *input.InstanceId == "" {
+			respondWithError(d.node, msg, awserrors.ErrorMissingParameter)
+			return outcomeForCode(awserrors.ErrorMissingParameter)
+		}
+		instanceID := *input.InstanceId
+		lastNode, logPath, err := d.instanceService.StoppedInstanceConsole(context.Background(), instanceID, natsmsg.AccountIDFromMsg(msg))
+		if err != nil {
+			respondWithServiceError(d.node, msg, err)
+			return outcomeForError(err)
+		}
+
+		if forward && lastNode != "" && lastNode != d.node {
+			fwd := nats.NewMsg(ec2instanceapi.StoppedConsoleOutputSubject + "." + lastNode)
+			fwd.Data = msg.Data
+			fwd.Header.Set(natsmsg.AccountIDHeader, natsmsg.AccountIDFromMsg(msg))
+			resp, err := d.natsConn.RequestMsg(fwd, stoppedConsoleForwardTimeout)
+			if err == nil {
+				respondNATSMsg(d.node, msg, resp.Data)
+				_, isErrPayload := awserrors.ValidateErrorPayload(resp.Data)
+				return outcomeFor(isErrPayload == nil)
+			}
+			// The node that holds the file is down or gone, so the output is unreachable.
+			slog.Warn("GetStoppedConsoleOutput: last node did not answer, returning empty output",
+				"instance_id", instanceID, "last_node", lastNode, "err", err)
+			respondWithJSON(d.node, msg, readConsoleOutput(instanceID, ""))
+			return outcomeSuccess
+		}
+
+		respondWithJSON(d.node, msg, readConsoleOutput(instanceID, logPath))
+		return outcomeSuccess
+	}
 }

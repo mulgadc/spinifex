@@ -1111,6 +1111,9 @@ func (d *Daemon) subscribeAll() error {
 		// ec2.start.{node} is the node-targeted variant: it always starts locally
 		// and never re-forwards, so it goes straight to the service (no routing loop).
 		{fmt.Sprintf("ec2.start.%s", d.node), handleNATSRequest(d.node, d.instanceService.StartStoppedInstance), ""},
+		{ec2instanceapi.StoppedConsoleOutputSubject, d.handleEC2GetStoppedConsoleOutput(true), "spinifex-workers"},
+		// The node-targeted variant reads this node's file and never re-forwards.
+		{ec2instanceapi.StoppedConsoleOutputSubject + "." + d.node, d.handleEC2GetStoppedConsoleOutput(false), ""},
 		{"ec2.terminate", handleNATSRequest(d.node, d.instanceService.TerminateStoppedInstance), "spinifex-workers"},
 		{"ec2.DescribeStoppedInstances", handleNATSRequest(d.node, d.instanceService.DescribeStoppedInstances), "spinifex-workers"},
 		{"ec2.DescribeAccountInstanceRecords", handleNATSRequest(d.node, d.instanceService.DescribeAccountInstanceRecords), "spinifex-workers"},

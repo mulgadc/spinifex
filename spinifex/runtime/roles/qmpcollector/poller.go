@@ -91,11 +91,12 @@ func (p *poller) snapshotMeta() telemetryv1.GuestTelemetryMeta {
 }
 
 func (p *poller) period() time.Duration {
-	secs := p.snapshotMeta().PeriodSeconds
-	if secs != 60 {
-		secs = 300 // basic tier; also the safe default for absent/garbage values
+	// Both tiers sample at 60s so detailed monitoring has history when it is
+	// turned on; 300s stays the safe default for absent/garbage values.
+	if secs := p.snapshotMeta().PeriodSeconds; secs != 60 && secs != 300 {
+		return 300 * time.Second
 	}
-	return time.Duration(secs) * time.Second
+	return 60 * time.Second
 }
 
 func (p *poller) start(ctx context.Context) {

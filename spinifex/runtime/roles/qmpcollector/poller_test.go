@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +122,9 @@ func TestBuildBatch(t *testing.T) {
 	values := map[string]float64{}
 	for _, s := range batch.Series {
 		values[s.Name] = s.Value
+		if strings.Contains(s.Name, "packets") && s.Unit != "Count" {
+			t.Errorf("%s unit = %q, want Count", s.Name, s.Unit)
+		}
 		if s.Labels["namespace"] != "AWS/EC2" || s.Labels["instance_id"] != "i-0abc" ||
 			s.Labels["account_id"] != "123456789012" {
 			t.Errorf("%s labels = %v", s.Name, s.Labels)
@@ -226,7 +230,7 @@ func TestPollerPeriod(t *testing.T) {
 		want time.Duration
 	}{
 		{60, 60 * time.Second},
-		{300, 300 * time.Second},
+		{300, 60 * time.Second}, // basic tier still samples at 60s
 		{0, 300 * time.Second},  // absent -> basic
 		{17, 300 * time.Second}, // garbage -> basic
 	}

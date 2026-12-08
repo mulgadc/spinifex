@@ -10,6 +10,7 @@ import (
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/mulgadc/viperblock/viperblock"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -168,6 +169,11 @@ func TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere(t *testin
 	t.Cleanup(func() { _ = wsub.Unsubscribe(); _ = rsub.Unsubscribe() })
 	require.NoError(t, leaseNC.Flush())
 	cfg.leases = &volumeLeases{kv: &leaderReadKV{KeyValue: releaseOnlyKV{}, nc: leaseNC}, owner: cfg.leaseOwner(), held: make(map[string]*volumeLease)}
+	// The engine open runs only after the claim succeeds, so its answer in the
+	// reply shows that the claim got the lease.
+	cfg.constructVB = func(context.Context, string) (*viperblock.VB, int, error) {
+		return nil, 0, viperblock.ErrStateNotFound
+	}
 
 	nc := startProviderSubjects(t, cfg, natsURL)
 	subject, err := ebsprovider.PublishSubject(cfg.NodeName)
@@ -180,10 +186,30 @@ func TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere(t *testin
 
 	var resp ebsprovider.PublishVolumeResponse
 	require.NoError(t, json.Unmarshal(msg.Data, &resp))
-	if resp.Error != nil {
-		assert.NotEqual(t, ebsprovider.ErrorCodeVolumeHeldElsewhere, resp.Error.Code,
-			"a volume no node holds was refused as held elsewhere: %s", resp.Error.Message)
+	require.NotNil(t, resp.Error, "the stub engine open always fails")
+	assert.Equal(t, ebsprovider.ErrorCodeNotFound, resp.Error.Code,
+		"the claim did not get the lease of a volume no node holds: %s", resp.Error.Message)
+}
+
+// TestSnapshotVolume_ALeaderlessLeaseReadIsRetryable: a snapshot of a volume
+// this node has not mounted claims the lease too, so a claim that reads no
+// holder is a retryable snapshot failure, not an internal one.
+func TestSnapshotVolume_ALeaderlessLeaseReadIsRetryable(t *testing.T) {
+	t.Parallel()
+
+	_, nc := testutil.StartTestNATS(t)
+	store := &scriptedLeaseStore{
+		writes: []string{wrongLastSeq},
+		reads:  []string{`{"error":{"code":503,"err_code":10008,"description":"JetStream system temporarily unavailable"}}`},
 	}
+	store.serve(t, nc, "vol-snapleaderless")
+	cfg := &Config{NodeName: "node-a", BaseDir: t.TempDir()}
+	cfg.leases = &volumeLeases{kv: &leaderReadKV{nc: nc}, owner: cfg.leaseOwner(), held: make(map[string]*volumeLease)}
+
+	_, err := snapshotVolumeEngine(t.Context(), cfg, "vol-snapleaderless", "snap-leaderless00001")
+
+	require.Error(t, err)
+	assert.Equal(t, ebsprovider.ErrorCodeUnavailable, snapshotErrorCode(err), "got %v", err)
 }
 
 // TestPublishVolume_ALeaderlessLeaseReadIsRetryable: a claim whose conflict

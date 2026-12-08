@@ -449,6 +449,10 @@ func TestResolve_MetadataChecks(t *testing.T) {
 				{"kty": "RSA", "kid": "short", "n": base64.RawURLEncoding.EncodeToString(make([]byte, 128)), "e": "AQAB"},
 			}},
 		},
+		"only key has an incompatible alg": {
+			discovery: map[string]any{"issuer": issuer, "jwks_uri": issuer + "/keys"},
+			keys:      map[string]any{"keys": []map[string]string{withField(rsaJWK(t, "rsa"), "alg", "ES256")}},
+		},
 		"not found": {status: http.StatusNotFound},
 	}
 	for name, tc := range cases {

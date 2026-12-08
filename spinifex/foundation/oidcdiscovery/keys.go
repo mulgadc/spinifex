@@ -7,12 +7,30 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 )
 
-// minRSABits is the smallest RSA modulus accepted for a signing key.
-const minRSABits = 2048
+// RSA modulus and exponent bounds for an accepted signing key.
+const (
+	minRSABits          = 2048
+	maxRSABits          = 8192
+	maxRSAExponentBytes = 4
+)
+
+// rsaAlgs and ecCurves are the AWS-supported JWS algorithms per key type.
+var rsaAlgs = []string{"RS256", "RS384", "RS512"}
+
+var ecCurves = map[string]struct {
+	curve elliptic.Curve
+	alg   string
+}{
+	"P-256": {elliptic.P256(), "ES256"},
+	"P-384": {elliptic.P384(), "ES384"},
+	"P-521": {elliptic.P521(), "ES512"},
+}
 
 // Key is one usable signing key from a provider's key set.
 type Key struct {
@@ -63,15 +81,29 @@ func parseKeySet(body []byte) ([]Key, error) {
 func (k jsonWebKey) publicKey() (crypto.PublicKey, error) {
 	switch k.Kty {
 	case "RSA":
+		if k.Alg != "" && !slices.Contains(rsaAlgs, k.Alg) {
+			return nil, fmt.Errorf("alg %q does not fit an RSA key", k.Alg)
+		}
 		return k.rsaKey()
 	case "EC":
-		return k.ecKey()
+		curve, ok := ecCurves[k.Crv]
+		if !ok {
+			return nil, fmt.Errorf("unsupported crv %q", k.Crv)
+		}
+		if k.Alg != "" && k.Alg != curve.alg {
+			return nil, fmt.Errorf("alg %q does not fit curve %s", k.Alg, k.Crv)
+		}
+		return k.ecKey(curve.curve)
 	default:
 		return nil, fmt.Errorf("unsupported kty %q", k.Kty)
 	}
 }
 
 func (k jsonWebKey) rsaKey() (*rsa.PublicKey, error) {
+	// Lengths are checked on the encoded form so an oversized value is not decoded.
+	if len(k.N) > base64.RawURLEncoding.EncodedLen(maxRSABits/8) || len(k.E) > base64.RawURLEncoding.EncodedLen(maxRSAExponentBytes) {
+		return nil, errors.New("RSA key value too large")
+	}
 	n, err := base64.RawURLEncoding.DecodeString(k.N)
 	if err != nil {
 		return nil, err
@@ -91,19 +123,11 @@ func (k jsonWebKey) rsaKey() (*rsa.PublicKey, error) {
 	return &rsa.PublicKey{N: modulus, E: int(exponent.Int64())}, nil
 }
 
-func (k jsonWebKey) ecKey() (*ecdsa.PublicKey, error) {
-	var curve elliptic.Curve
-	switch k.Crv {
-	case "P-256":
-		curve = elliptic.P256()
-	case "P-384":
-		curve = elliptic.P384()
-	case "P-521":
-		curve = elliptic.P521()
-	default:
-		return nil, fmt.Errorf("unsupported crv %q", k.Crv)
-	}
+func (k jsonWebKey) ecKey(curve elliptic.Curve) (*ecdsa.PublicKey, error) {
 	size := (curve.Params().BitSize + 7) / 8
+	if len(k.X) != base64.RawURLEncoding.EncodedLen(size) || len(k.Y) != base64.RawURLEncoding.EncodedLen(size) {
+		return nil, fmt.Errorf("EC coordinates must be %d bytes", size)
+	}
 	x, err := base64.RawURLEncoding.DecodeString(k.X)
 	if err != nil {
 		return nil, err

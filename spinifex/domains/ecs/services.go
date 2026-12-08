@@ -35,8 +35,8 @@ type targetRegistrar interface {
 	TargetType(ctx context.Context, accountID, tgARN string) (string, error)
 }
 
-// natsTargetRegistrar drives the existing elbv2.RegisterTargets/DeregisterTargets
-// NATS handlers; no new ELBv2 surface is added for ECS (Q16).
+// natsTargetRegistrar drives the elbv2.RegisterTargets/DeregisterTargets NATS
+// handlers, and reads a target group's type by ARN with a point lookup.
 type natsTargetRegistrar struct {
 	nc *nats.Conn
 }
@@ -64,16 +64,7 @@ func (r *natsTargetRegistrar) Deregister(ctx context.Context, accountID, tgARN, 
 }
 
 func (r *natsTargetRegistrar) TargetType(ctx context.Context, accountID, tgARN string) (string, error) {
-	out, err := elbv2domain.NewNATSELBv2Service(r.nc).DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{
-		TargetGroupArns: []*string{aws.String(tgARN)},
-	}, accountID)
-	if err != nil {
-		return "", err
-	}
-	if len(out.TargetGroups) == 0 {
-		return "", errors.New(awserrors.ErrorELBv2TargetGroupNotFound)
-	}
-	return aws.StringValue(out.TargetGroups[0].TargetType), nil
+	return elbv2domain.RequestTargetGroupType(ctx, r.nc, accountID, tgARN)
 }
 
 // validateLoadBalancers refuses load balancers the scheduler cannot register.

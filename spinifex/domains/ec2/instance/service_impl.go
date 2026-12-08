@@ -2626,9 +2626,16 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 // interface, then records the new set on the instance. A running instance is
 // changed by its owner; a stopped one through the shared record.
 func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instanceID, accountID string, groupIDs []string) (*ec2.ModifyInstanceAttributeOutput, error) {
+	var eniIDs []string
 	var running bool
 	if s.vmMgr != nil {
-		_, running = s.vmMgr.Get(instanceID)
+		var v *vm.VM
+		if v, running = s.vmMgr.Get(instanceID); running {
+			var primary string
+			var extra []vm.ExtraENI
+			s.vmMgr.Inspect(v, func(v *vm.VM) { primary, extra = v.ENIId, v.ExtraENIs })
+			eniIDs = instanceENIIDs(primary, s.vmMgr.ENISlotMapKeys(v), extra)
+		}
 	}
 	if !running {
 		v, err := s.stoppedStore.LoadStoppedInstance(instanceID)
@@ -2639,25 +2646,22 @@ func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instance
 		if v == nil || v.Status != vm.StateStopped {
 			return nil, notStoppedError(instanceID)
 		}
+		eniIDs = instanceENIIDs(v.ENIId, slices.Collect(maps.Keys(v.ENIRequests.AttachedByENIID)), v.ExtraENIs)
 	}
+
+	switch {
+	case len(eniIDs) > 1:
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+			"There are multiple interfaces attached to instance '%s'. Please specify an interface ID for the operation instead.", instanceID)
+	case len(eniIDs) == 0:
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+			"The instance '%s' has no network interface.", instanceID)
+	}
+	eniID := eniIDs[0]
 
 	if s.eniCreator == nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	enis, err := s.eniCreator.ListInstanceENIs(ctx, accountID, instanceID)
-	if err != nil {
-		slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to list instance interfaces", "instanceId", instanceID, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	switch {
-	case len(enis) > 1:
-		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
-			"There are multiple interfaces attached to instance '%s'. Please specify an interface ID for the operation instead.", instanceID)
-	case len(enis) == 0:
-		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
-			"The instance '%s' has no network interface.", instanceID)
-	}
-	eniID := enis[0].NetworkInterfaceID
 
 	groups, err := s.eniCreator.SetENISecurityGroups(ctx, accountID, eniID, groupIDs)
 	if err != nil {
@@ -2698,6 +2702,25 @@ func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instance
 
 	slog.InfoContext(ctx, "ModifyInstanceAttribute: replaced security groups", "instanceId", instanceID, "eniId", eniID, "groups", groupIDs)
 	return &ec2.ModifyInstanceAttributeOutput{}, nil
+}
+
+// instanceENIIDs lists the interfaces an instance record holds: the launch
+// interface, each hot-plugged one and each system extra. It reads no ENI
+// records, so its cost does not grow with the account's interfaces.
+func instanceENIIDs(primary string, hotPlugged []string, extra []vm.ExtraENI) []string {
+	var ids []string
+	if primary != "" {
+		ids = append(ids, primary)
+	}
+	for _, id := range hotPlugged {
+		if id != primary {
+			ids = append(ids, id)
+		}
+	}
+	for _, e := range extra {
+		ids = append(ids, e.ENIID)
+	}
+	return ids
 }
 
 // modifiableInstanceState reads instanceID's state from this node's running set,

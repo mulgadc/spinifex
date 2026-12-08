@@ -5969,7 +5969,7 @@ func assertGroups(t *testing.T, v *vm.VM, want ...string) {
 func TestModifyInstanceAttribute_Groups_Running(t *testing.T) {
 	const id = "i-groups-run"
 	mgr := mgrWith(map[string]*vm.VM{id: groupsInstance(id, vm.StateRunning)})
-	eni := &fakeENICreator{instanceENIs: map[string][]ENIInfo{id: {{NetworkInterfaceID: "eni-1"}}}}
+	eni := &fakeENICreator{listENIsErr: errors.New("ENI inventory scanned")}
 	svc := &InstanceServiceImpl{vmMgr: mgr, eniCreator: eni}
 
 	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
@@ -5986,7 +5986,7 @@ func TestModifyInstanceAttribute_Groups_Running(t *testing.T) {
 func TestModifyInstanceAttribute_Groups_Stopped(t *testing.T) {
 	const id = "i-groups-stop"
 	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{id: groupsInstance(id, vm.StateStopped)}}
-	eni := &fakeENICreator{instanceENIs: map[string][]ENIInfo{id: {{NetworkInterfaceID: "eni-1"}}}}
+	eni := &fakeENICreator{listENIsErr: errors.New("ENI inventory scanned")}
 	svc := &InstanceServiceImpl{vmMgr: mgrWith(map[string]*vm.VM{}), stoppedStore: store, eniCreator: eni}
 
 	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
@@ -6002,33 +6002,63 @@ func TestModifyInstanceAttribute_Groups_Refused(t *testing.T) {
 	const id = "i-groups-refused"
 	tests := []struct {
 		name     string
-		enis     []ENIInfo
+		status   vm.InstanceState
+		edit     func(*vm.VM)
 		setErr   error
 		wantCode string
 	}{
 		{
-			name:     "more than one interface",
-			enis:     []ENIInfo{{NetworkInterfaceID: "eni-1"}, {NetworkInterfaceID: "eni-2"}},
+			name:     "running with a hot-plugged interface",
+			status:   vm.StateRunning,
+			edit:     func(v *vm.VM) { v.ENIRequests.AttachedByENIID = map[string]int{"eni-2": 1} },
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "stopped with a hot-plugged interface",
+			status:   vm.StateStopped,
+			edit:     func(v *vm.VM) { v.ENIRequests.AttachedByENIID = map[string]int{"eni-2": 1} },
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "system extra interface",
+			status:   vm.StateRunning,
+			edit:     func(v *vm.VM) { v.ExtraENIs = []vm.ExtraENI{{ENIID: "eni-3"}} },
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "no interface",
+			status:   vm.StateRunning,
+			edit:     func(v *vm.VM) { v.ENIId = "" },
 			wantCode: awserrors.ErrorInvalidInstanceID,
 		},
 		{
 			name:     "group in another VPC",
-			enis:     []ENIInfo{{NetworkInterfaceID: "eni-1"}},
+			status:   vm.StateRunning,
 			setErr:   errors.New(awserrors.ErrorInvalidParameterValue),
 			wantCode: awserrors.ErrorInvalidParameterValue,
 		},
 		{
 			name:     "unknown group",
-			enis:     []ENIInfo{{NetworkInterfaceID: "eni-1"}},
+			status:   vm.StateRunning,
 			setErr:   errors.New(awserrors.ErrorInvalidGroupNotFound),
 			wantCode: awserrors.ErrorInvalidGroupNotFound,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mgr := mgrWith(map[string]*vm.VM{id: groupsInstance(id, vm.StateRunning)})
-			eni := &fakeENICreator{instanceENIs: map[string][]ENIInfo{id: tc.enis}, setSGsErr: tc.setErr}
-			svc := &InstanceServiceImpl{vmMgr: mgr, eniCreator: eni}
+			inst := groupsInstance(id, tc.status)
+			if tc.edit != nil {
+				tc.edit(inst)
+			}
+			running := map[string]*vm.VM{}
+			store := &vmmock.StateStore{Stopped: map[string]*vm.VM{}}
+			if tc.status == vm.StateRunning {
+				running[id] = inst
+			} else {
+				store.Stopped[id] = inst
+			}
+			eni := &fakeENICreator{listENIsErr: errors.New("ENI inventory scanned"), setSGsErr: tc.setErr}
+			svc := &InstanceServiceImpl{vmMgr: mgrWith(running), stoppedStore: store, eniCreator: eni}
 
 			_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
 				InstanceId: aws.String(id),
@@ -6038,8 +6068,7 @@ func TestModifyInstanceAttribute_Groups_Refused(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, tc.wantCode, code)
 			assert.Empty(t, eni.setSGsENIs)
-			got, _ := mgr.Get(id)
-			assertGroups(t, got, "sg-old/")
+			assertGroups(t, inst, "sg-old/")
 		})
 	}
 }

@@ -99,6 +99,7 @@ func TestTransitions_TargetsAreValidStates(t *testing.T) {
 // the operation wrote its transitional status and before it writes a result.
 type observingCommander struct {
 	*fakeInstanceCommander
+
 	seen func()
 }
 

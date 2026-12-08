@@ -18,6 +18,7 @@ import (
 // fail is what that one stop command then returns.
 type duringStopCommander struct {
 	*fakeInstanceCommander
+
 	hook func()
 	fail error
 }

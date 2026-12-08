@@ -220,10 +220,10 @@ func TestQ151_DeleteAcceptedDuringStopSurvivesTheStop(t *testing.T) {
 		&rds.StopDBInstanceInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
 	require.NoError(t, deleteErr, "the delete was accepted while the stop ran")
 	assert.Equal(t, string(StatusDeleting), aws.StringValue(deleted.DBInstance.DBInstanceStatus))
-	if stopErr == nil {
-		assert.NotEqualf(t, string(StatusStopped), aws.StringValue(stopped.DBInstance.DBInstanceStatus),
-			"Q-151: the stop answered stopped for an instance the customer was told is deleting (lifecycle.go StopDBInstance)")
-	}
+	require.NoError(t, stopErr, "a stop overtaken by a delete still succeeds")
+	assert.Equalf(t, string(StatusDeleting), aws.StringValue(stopped.DBInstance.DBInstanceStatus),
+		"Q-151: the stop must answer the accepted delete (lifecycle.go StopDBInstance)")
+	assert.Zero(t, h.countEvents(t, stoppedEvent), "the stop did not stop this instance")
 
 	described, err := h.svc.DescribeDBInstances(t.Context(),
 		&rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
@@ -238,27 +238,35 @@ func TestQ151_DeleteAcceptedDuringStopSurvivesTheStop(t *testing.T) {
 }
 
 // A modify that fails after its record was taken over must leave the new owner
-// in place: an accepted delete, or a later modify of the same DB.
+// in place: an accepted delete, which then finishes, or a later modify.
 func TestModifyDBInstance_LateFailureLeavesTheStateThatReplacedIt(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
-		to   Status
+		act  func(context.Context, *testing.T, *modifyHarness)
+		want Status
 	}{
-		{"DeleteAccepted", StatusDeleting},
-		{"LaterModifyBegan", StatusModifying},
+		{"DeleteAccepted", func(ctx context.Context, t *testing.T, h *modifyHarness) {
+			out, err := h.svc.DeleteDBInstance(ctx, skipFinalSnapshot(), testAccountID)
+			require.NoError(t, err)
+			require.Equal(t, string(StatusDeleting), aws.StringValue(out.DBInstance.DBInstanceStatus))
+		}, StatusDeleting},
+		{"LaterModifyBegan", func(ctx context.Context, t *testing.T, h *modifyHarness) {
+			later := time.Now().UTC().Add(time.Second)
+			require.NoError(t, h.svc.updateInstance(ctx, h.kv(t), testDBID, func(rec *DBInstanceRecord) {
+				rec.TransitionStartedAt = &later
+			}))
+		}, StatusModifying},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newModifyHarness(t)
 			seedInstance(t, h.svc, modifiableRecord())
 			h.storage.modifyErr = errors.New("the volume store rejected the resize")
-			owner := time.Now().UTC().Add(time.Second)
+			var owner *time.Time
 			h.storage.onModify = func(ctx context.Context) {
-				require.NoError(t, h.svc.updateInstance(ctx, h.kv(t), testDBID, func(rec *DBInstanceRecord) {
-					rec.Status = tc.to
-					rec.TransitionStartedAt = &owner
-				}))
+				tc.act(ctx, t, h)
+				owner = h.record(t).TransitionStartedAt
 			}
 
 			in := modifyInput()
@@ -269,10 +277,24 @@ func TestModifyDBInstance_LateFailureLeavesTheStateThatReplacedIt(t *testing.T) 
 			assert.Contains(t, err.Error(), "could not be modified")
 
 			stored := h.record(t)
-			assert.Equal(t, tc.to, stored.Status)
+			assert.Equal(t, tc.want, stored.Status)
 			assert.Empty(t, stored.FailureReason)
-			require.NotNil(t, stored.TransitionStartedAt)
-			assert.True(t, stored.TransitionStartedAt.Equal(owner))
+			assert.Equal(t, owner, stored.TransitionStartedAt, "the owner's stamp is untouched")
+
+			if tc.want == StatusDeleting {
+				// The delete left the teardown to the modify; age its claim so the
+				// reconciler takes the delete over.
+				claimed := time.Now().UTC().Add(-deleteTimeout - time.Minute)
+				require.NoError(t, h.svc.updateInstance(t.Context(), h.kv(t), testDBID, func(rec *DBInstanceRecord) {
+					rec.TransitionStartedAt = &claimed
+				}))
+				h.svc.deps.Snapshots = &fakeSnapshots{}
+				require.NoError(t, onePass(t, h.rec))
+				_, err := h.svc.DescribeDBInstances(t.Context(),
+					&rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
+				assert.Truef(t, awserrors.IsErrorCode(err, awserrors.ErrorDBInstanceNotFound),
+					"the accepted delete finished; got %v", err)
+			}
 		})
 	}
 }

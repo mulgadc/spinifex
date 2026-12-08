@@ -2,12 +2,12 @@ package instance
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/rds"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestStatus_Valid(t *testing.T) {
@@ -133,17 +133,20 @@ func TestLifecycleOps_AcceptOnlyLegalEdges(t *testing.T) {
 	t.Parallel()
 	ops := []struct {
 		name string
+		// The statuses the API accepts the call from, and the status it writes.
+		from []Status
+		to   Status
 		call func(context.Context, *Service) error
 	}{
-		{"Stop", func(ctx context.Context, s *Service) error {
+		{"Stop", []Status{StatusAvailable, StatusFailed}, StatusStopping, func(ctx context.Context, s *Service) error {
 			_, err := s.StopDBInstance(ctx, &rds.StopDBInstanceInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
 			return err
 		}},
-		{"Reboot", func(ctx context.Context, s *Service) error {
+		{"Reboot", []Status{StatusAvailable, StatusFailed}, StatusRebooting, func(ctx context.Context, s *Service) error {
 			_, err := s.RebootDBInstance(ctx, &rds.RebootDBInstanceInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
 			return err
 		}},
-		{"Start", func(ctx context.Context, s *Service) error {
+		{"Start", []Status{StatusStopped, StatusFailed}, StatusStarting, func(ctx context.Context, s *Service) error {
 			_, err := s.StartDBInstance(ctx, &rds.StartDBInstanceInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
 			return err
 		}},
@@ -151,7 +154,6 @@ func TestLifecycleOps_AcceptOnlyLegalEdges(t *testing.T) {
 	for _, op := range ops {
 		t.Run(op.name, func(t *testing.T) {
 			t.Parallel()
-			accepted := 0
 			for from := range transitions {
 				h := newLifecycleHarness(t, false)
 				rec := availableRecord()
@@ -161,19 +163,18 @@ func TestLifecycleOps_AcceptOnlyLegalEdges(t *testing.T) {
 				h.svc.deps.Instances = &observingCommander{fakeInstanceCommander: h.cmdr, seen: func() { written = h.record(t).Status }}
 
 				_ = op.call(t.Context(), h.svc)
-				if written == "" {
+				if !slices.Contains(op.from, from) {
+					assert.Emptyf(t, written, "%s is not accepted from %s", op.name, from)
 					continue
 				}
-				accepted++
+				assert.Equalf(t, op.to, written, "%s accepted from %s", op.name, from)
 				assert.Truef(t, CanTransition(from, written), "%s accepts %s and writes %s", op.name, from, written)
 			}
-			assert.Positive(t, accepted, "%s was accepted from no status", op.name)
 		})
 	}
 
 	t.Run("Modify", func(t *testing.T) {
 		t.Parallel()
-		accepted := 0
 		for from := range transitions {
 			h := newModifyHarness(t)
 			rec := modifiableRecord()
@@ -190,12 +191,12 @@ func TestLifecycleOps_AcceptOnlyLegalEdges(t *testing.T) {
 			in.AllocatedStorage = aws.Int64(50)
 			in.ApplyImmediately = aws.Bool(true)
 			_, _ = h.svc.ModifyDBInstance(t.Context(), in, testAccountID)
-			if written == "" {
+			if from != StatusAvailable && from != StatusFailed {
+				assert.Emptyf(t, written, "Modify is not accepted from %s", from)
 				continue
 			}
-			accepted++
+			assert.Equalf(t, StatusModifying, written, "Modify accepted from %s", from)
 			assert.Truef(t, CanTransition(from, written), "Modify accepts %s and writes %s", from, written)
 		}
-		require.Positive(t, accepted, "Modify was accepted from no status")
 	})
 }

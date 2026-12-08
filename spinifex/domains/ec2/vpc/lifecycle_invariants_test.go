@@ -86,7 +86,7 @@ func TestRLC1_VPCDeleteNotFoundOnAbsent(t *testing.T) {
 // TestRLC_ENINonDeadlock enforces historic PROP-LIFECYCLE-003 §2 (break the un-terminable-ENI
 // deadlock). The public DeleteNetworkInterface guard must keep rejecting an
 // in-use ENI — that protects an ENI a *different* live instance holds — while
-// ForceDeleteInstanceENI must delete the owning instance's in-use ENI anyway.
+// owner teardown of the attachment it holds must delete the in-use ENI anyway.
 // Without the force path a failed DetachENI CAS leaves the ENI stuck "in-use"
 // and the in-use guard then blocks delete forever, so the instance can never
 // finish terminating.
@@ -99,7 +99,7 @@ func TestRLC_ENINonDeadlock(t *testing.T) {
 
 	// Simulate the deadlock precondition: the ENI is "in-use" because a prior
 	// DetachENI never flipped it back to "available".
-	_, err := svc.AttachENI(testAccountID, eniId, "i-deadlock", 0)
+	attachID, err := svc.AttachENI(testAccountID, eniId, "i-deadlock", 0)
 	require.NoError(t, err)
 
 	// The guard stays intact: a plain delete of an in-use ENI is still rejected.
@@ -109,18 +109,20 @@ func TestRLC_ENINonDeadlock(t *testing.T) {
 	assert.ErrorContainsf(t, err, "is currently in use.: InvalidParameterValue",
 		"historic PROP-LIFECYCLE-003 §2: the in-use guard must still protect an ENI held by a different live instance")
 
-	// The owning instance's force teardown must break the deadlock.
-	require.NoErrorf(t, svc.ForceDeleteInstanceENI(context.Background(), testAccountID, eniId),
-		"historic PROP-LIFECYCLE-003 §2: ForceDeleteInstanceENI must delete the owning instance's in-use ENI to break the un-terminable-ENI deadlock")
+	// The owning instance's teardown must break the deadlock.
+	deleted, err := svc.DeleteENIIf(context.Background(), testAccountID, eniId, HoldsAttachment(attachID))
+	require.NoError(t, err)
+	require.Truef(t, deleted, "owner teardown must delete the in-use ENI it holds, or the instance can never finish terminating")
 
 	_, err = svc.DescribeNetworkInterfaces(context.Background(), &ec2.DescribeNetworkInterfacesInput{
 		NetworkInterfaceIds: []*string{aws.String(eniId)},
 	}, testAccountID)
 	assert.ErrorContains(t, err, "InvalidNetworkInterfaceID.NotFound")
 
-	// Idempotent: forcing teardown of an already-gone ENI is success.
-	require.NoErrorf(t, svc.ForceDeleteInstanceENI(context.Background(), testAccountID, eniId),
-		"historic PROP-LIFECYCLE-003 §2 / RLC rule #1: ForceDeleteInstanceENI on an absent ENI must be idempotent success")
+	// Idempotent: tearing down an already-gone ENI is success with nothing deleted.
+	deleted, err = svc.DeleteENIIf(context.Background(), testAccountID, eniId, HoldsAttachment(attachID))
+	require.NoErrorf(t, err, "owner teardown of an absent ENI must be idempotent success")
+	assert.False(t, deleted)
 }
 
 // TestRLC3_VPCFamilyDeleteGuardsLiveDependents enforces the Common Resource

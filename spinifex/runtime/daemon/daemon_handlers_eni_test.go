@@ -478,7 +478,6 @@ func TestHandleDetachNetworkInterface_Success(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "available", rec.Status)
 	assert.Empty(t, rec.AttachmentStatus)
-	assert.False(t, rec.DetachInFlight)
 	assert.False(t, rec.DetachForce)
 	assert.Equal(t, 0, rec.HotPlugSlot)
 
@@ -508,7 +507,6 @@ func TestHandleDetachNetworkInterface_HotUnplugFails(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "in-use", rec.Status, "KV should remain in-use after detach failure")
 	assert.Equal(t, "detaching", rec.AttachmentStatus, "AttachmentStatus stays detaching for reconciler pickup")
-	assert.False(t, rec.DetachInFlight, "DetachInFlight cleared so reconciler can re-claim")
 }
 
 // Two ENIs on one instance must not report the same device index: on AWS a

@@ -45,7 +45,7 @@ func TestQ63_ReconcilerKeepsAKeptENIOnItsNextInstance(t *testing.T) {
 // no device. It must wait, as it does for attaching and detaching.
 func TestQ63_ReconcilerLeavesAFreshAttachAlone(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "attached", 1, 0, false, false, false)
+	seedAttached(t, f, "attached", 1, 0, false, false)
 
 	_, err := r.Sweep(t.Context())
 	require.NoError(t, err)

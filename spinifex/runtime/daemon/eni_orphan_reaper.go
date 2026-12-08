@@ -54,11 +54,17 @@ type eniOrphanReaper struct {
 	instances instanceIndex
 	eip       eipDisassociator
 	minAge    time.Duration
-	// missing holds the ENIs whose instance was absent last sweep. An instance
-	// record is written after its ENI is attached, so a single absent reading
-	// can be a launch mid-flight rather than a zombie; only an ENI missing from
-	// two consecutive sweeps is reaped.
-	missing map[string]bool
+	// missing holds the attachments whose instance was absent last sweep. An
+	// instance record is written after its ENI is attached, so a single absent
+	// reading can be a launch mid-flight rather than a zombie; only an
+	// attachment missing from two consecutive sweeps is reaped.
+	missing map[staleAttachment]bool
+}
+
+// staleAttachment keys the reaper's evidence by attachment, so an ENI that
+// moves to another attachment between sweeps earns its own second miss.
+type staleAttachment struct {
+	accountID, eniID, attachmentID string
 }
 
 var _ vm.Reaper = (*eniOrphanReaper)(nil)
@@ -171,7 +177,7 @@ func (r *eniOrphanReaper) sweepStaleAttachments(ctx context.Context) (int, error
 	}
 
 	reaped := 0
-	stillMissing := make(map[string]bool, len(r.missing))
+	stillMissing := make(map[staleAttachment]bool, len(r.missing))
 	for _, candidate := range attached {
 		if ctx.Err() != nil {
 			r.missing = stillMissing
@@ -182,8 +188,9 @@ func (r *eniOrphanReaper) sweepStaleAttachments(ctx context.Context) (int, error
 		}
 
 		eniID := candidate.Record.NetworkInterfaceId
-		if !r.missing[eniID] {
-			stillMissing[eniID] = true
+		key := staleAttachment{candidate.AccountID, eniID, candidate.Record.AttachmentId}
+		if !r.missing[key] {
+			stillMissing[key] = true
 			slog.InfoContext(ctx, "eni-orphan: ENI names an instance the control plane does not hold; deferring to the next sweep",
 				"eniId", eniID, "accountId", candidate.AccountID, "instanceId", candidate.Record.InstanceId)
 			continue
@@ -192,18 +199,20 @@ func (r *eniOrphanReaper) sweepStaleAttachments(ctx context.Context) (int, error
 			reaped++
 			continue
 		}
-		stillMissing[eniID] = true
+		stillMissing[key] = true
 	}
 	r.missing = stillMissing
 	return reaped, nil
 }
 
-// reapStale frees one zombie ENI, reporting whether the record is settled. An
-// interface the owner asked to keep is detached rather than deleted, matching
-// what terminate does with the same flag.
+// reapStale frees one zombie ENI, reporting whether it acted. An interface the
+// owner asked to keep is detached rather than deleted, matching what terminate
+// does with the same flag. Both act only while the record still holds the
+// attachment and the flag the sweep listed.
 func (r *eniOrphanReaper) reapStale(ctx context.Context, candidate ec2vpc.AccountENI) bool {
-	if keep := candidate.Record.DeleteOnTermination; keep != nil && !*keep {
-		return r.detachStale(ctx, candidate)
+	holds := listedAttachment(&candidate.Record)
+	if !deletesOnTermination(&candidate.Record) {
+		return r.detachStale(ctx, candidate, holds)
 	}
 
 	eniID := candidate.Record.NetworkInterfaceId
@@ -214,9 +223,15 @@ func (r *eniOrphanReaper) reapStale(ctx context.Context, candidate ec2vpc.Accoun
 		"privateIp", candidate.Record.PrivateIpAddress,
 		"createdAt", candidate.Record.CreatedAt)
 
-	if err := r.vpc.ForceDeleteInstanceENI(ctx, candidate.AccountID, eniID); err != nil {
+	deleted, err := r.vpc.DeleteENIIf(ctx, candidate.AccountID, eniID, holds)
+	if err != nil {
 		slog.WarnContext(ctx, "eni-orphan: stale ENI delete failed",
 			"eniId", eniID, "accountId", candidate.AccountID, "err", err)
+		return false
+	}
+	if !deleted {
+		slog.InfoContext(ctx, "eni-orphan: ENI changed since the sweep listed it, leaving it",
+			"eniId", eniID, "accountId", candidate.AccountID)
 		return false
 	}
 
@@ -231,7 +246,7 @@ func (r *eniOrphanReaper) reapStale(ctx context.Context, candidate ec2vpc.Accoun
 // detachStale clears a dead instance off an ENI that was asked to outlive it —
 // an RDS endpoint, a customer's reserved address. Detaching takes the record
 // out of the sweep's reach and leaves the interface, and its EIP, in place.
-func (r *eniOrphanReaper) detachStale(ctx context.Context, candidate ec2vpc.AccountENI) bool {
+func (r *eniOrphanReaper) detachStale(ctx context.Context, candidate ec2vpc.AccountENI, holds func(*ec2vpc.ENIRecord) bool) bool {
 	eniID := candidate.Record.NetworkInterfaceId
 	slog.InfoContext(ctx, "eni-orphan: detaching keep-on-terminate ENI whose instance no longer exists",
 		"eniId", eniID,
@@ -239,12 +254,32 @@ func (r *eniOrphanReaper) detachStale(ctx context.Context, candidate ec2vpc.Acco
 		"instanceId", candidate.Record.InstanceId,
 		"privateIp", candidate.Record.PrivateIpAddress)
 
-	if err := r.vpc.DetachENI(ctx, candidate.AccountID, eniID); err != nil {
+	detached, err := r.vpc.DetachENIIf(ctx, candidate.AccountID, eniID, holds)
+	if err != nil {
 		slog.WarnContext(ctx, "eni-orphan: stale ENI detach failed",
 			"eniId", eniID, "accountId", candidate.AccountID, "err", err)
 		return false
 	}
-	return true
+	if !detached {
+		slog.InfoContext(ctx, "eni-orphan: ENI changed since the sweep listed it, leaving it",
+			"eniId", eniID, "accountId", candidate.AccountID)
+	}
+	return detached
+}
+
+// listedAttachment matches a record that still holds the listed attachment and
+// the listed DeleteOnTermination, so a customer's change stops the reaper.
+func listedAttachment(listed *ec2vpc.ENIRecord) func(*ec2vpc.ENIRecord) bool {
+	same := ec2vpc.SameAttachment(listed)
+	deletes := deletesOnTermination(listed)
+	return func(rec *ec2vpc.ENIRecord) bool {
+		return same(rec) && deletesOnTermination(rec) == deletes
+	}
+}
+
+// deletesOnTermination reads an unset flag as true, the default terminate uses.
+func deletesOnTermination(rec *ec2vpc.ENIRecord) bool {
+	return rec.DeleteOnTermination == nil || *rec.DeleteOnTermination
 }
 
 // releaseEIP drops any EIP association held on eniID, after the interface is

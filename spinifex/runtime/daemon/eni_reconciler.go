@@ -104,17 +104,17 @@ func (r *eniReconciler) slotFor(instance *vm.VM, rec *ec2vpc.ENIRecord) int {
 }
 
 // reconcileENI applies matrix rows 1–6 for one ENI record. Returns true when it
-// reaped (mutated state toward convergence).
+// reaped (mutated state toward convergence). Every write applies only while the
+// record still holds the attachment rec shows, and comes before any guest change.
 func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slot int, live map[int]string) bool {
 	present := slot > 0 && live[slot] != ""
-	acct := instance.AccountID
 	eniID := rec.NetworkInterfaceId
 
 	switch {
 	// Rows 5/6: detach in flight — only act once stale so we never race a
 	// live detach handler.
-	case rec.DetachInFlight || rec.AttachmentStatus == "detaching":
-		if !r.isStale(rec) {
+	case rec.AttachmentStatus == "detaching":
+		if !r.isStale(rec) || !r.detachIf(instance, rec) {
 			return false
 		}
 		if present {
@@ -123,7 +123,7 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 				slog.Warn("eni-reconciler: detach replay failed", "instanceId", instance.ID, "eniId", eniID, "err", err)
 			}
 		}
-		r.finalizeDetached(instance, acct, eniID)
+		r.releaseDetached(instance, eniID)
 		return true
 
 	// Row 3/4: attach interrupted — finish if the device made it, else roll back.
@@ -133,13 +133,14 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 		}
 		if present {
 			slog.Info("eni-reconciler: completing interrupted attach", "instanceId", instance.ID, "eniId", eniID, "slot", slot)
+			if !r.markAttached(instance, rec, slot) {
+				return false
+			}
 			r.vmMgr.AdoptENISlot(instance, eniID, slot)
-			r.markAttached(acct, eniID, slot)
-		} else {
-			slog.Info("eni-reconciler: rolling back interrupted attach", "instanceId", instance.ID, "eniId", eniID)
-			r.finalizeDetached(instance, acct, eniID)
+			return true
 		}
-		return true
+		slog.Info("eni-reconciler: rolling back interrupted attach", "instanceId", instance.ID, "eniId", eniID)
+		return r.finalizeDetached(instance, rec)
 
 	// Row 1: steady attached, device present — re-adopt the slot if the
 	// in-memory map was lost across restart. Not a reap.
@@ -147,11 +148,14 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 		r.vmMgr.AdoptENISlot(instance, eniID, slot)
 		return false
 
-	// Row 2: KV says attached but the guest lost the device — converge to detached.
+	// Row 2: KV says attached but the guest lost the device — converge to
+	// detached. The device query precedes the record read, so a fresh attach waits.
 	case rec.AttachmentStatus == "attached" || rec.HotPlugSlot > 0:
+		if !r.isStale(rec) {
+			return false
+		}
 		slog.Info("eni-reconciler: KV attached but device absent, detaching", "instanceId", instance.ID, "eniId", eniID, "slot", slot)
-		r.finalizeDetached(instance, acct, eniID)
-		return true
+		return r.finalizeDetached(instance, rec)
 
 	default:
 		return false
@@ -191,30 +195,47 @@ func (r *eniReconciler) sweepOrphanSlots(instance *vm.VM, knownENIs map[string]b
 	return reaped
 }
 
-// finalizeDetached drives KV + slot + tap to the detached terminal state. Each
-// step is idempotent so a re-run after a partial failure converges.
-func (r *eniReconciler) finalizeDetached(instance *vm.VM, accountID, eniID string) {
-	if err := r.vpc.DetachENI(context.Background(), accountID, eniID); err != nil {
-		slog.Warn("eni-reconciler: KV detach failed", "eniId", eniID, "err", err)
+// finalizeDetached ends the attachment rec shows, then releases its slot and
+// tap. It reports false, and changes nothing, when the record has moved on.
+func (r *eniReconciler) finalizeDetached(instance *vm.VM, rec *ec2vpc.ENIRecord) bool {
+	if !r.detachIf(instance, rec) {
+		return false
 	}
-	_ = r.vpc.UpdateENI(accountID, eniID, func(rec *ec2vpc.ENIRecord) {
-		rec.AttachmentStatus = ""
-		rec.HotPlugSlot = 0
-		rec.DetachInFlight = false
-		rec.DetachForce = false
-		rec.AttachmentStateAt = time.Now()
-	})
+	r.releaseDetached(instance, rec.NetworkInterfaceId)
+	return true
+}
+
+// detachIf ends the attachment rec shows, if the stored record still holds it.
+func (r *eniReconciler) detachIf(instance *vm.VM, rec *ec2vpc.ENIRecord) bool {
+	applied, err := r.vpc.DetachENIIf(context.Background(), instance.AccountID, rec.NetworkInterfaceId, ec2vpc.SameAttachment(rec))
+	if err != nil {
+		slog.Warn("eni-reconciler: KV detach failed", "eniId", rec.NetworkInterfaceId, "err", err)
+		return false
+	}
+	if !applied {
+		slog.Info("eni-reconciler: attachment changed since the sweep read it, leaving it",
+			"instanceId", instance.ID, "eniId", rec.NetworkInterfaceId)
+	}
+	return applied
+}
+
+func (r *eniReconciler) releaseDetached(instance *vm.VM, eniID string) {
 	r.vmMgr.ReleaseENISlot(instance, eniID)
 	r.vmMgr.CleanupENITap(instance, eniID)
 }
 
-// markAttached promotes a record to the attached terminal state.
-func (r *eniReconciler) markAttached(accountID, eniID string, slot int) {
-	_ = r.vpc.UpdateENI(accountID, eniID, func(rec *ec2vpc.ENIRecord) {
-		rec.AttachmentStatus = "attached"
-		rec.HotPlugSlot = slot
-		rec.AttachmentStateAt = time.Now()
+// markAttached promotes the attachment rec shows to attached, if the stored
+// record still holds it.
+func (r *eniReconciler) markAttached(instance *vm.VM, rec *ec2vpc.ENIRecord, slot int) bool {
+	applied, err := r.vpc.UpdateENIIf(context.Background(), instance.AccountID, rec.NetworkInterfaceId, ec2vpc.SameAttachment(rec), func(r *ec2vpc.ENIRecord) {
+		r.AttachmentStatus = "attached"
+		r.HotPlugSlot = slot
+		r.AttachmentStateAt = time.Now()
 	})
+	if err != nil {
+		slog.Warn("eni-reconciler: KV attach completion failed", "eniId", rec.NetworkInterfaceId, "err", err)
+	}
+	return err == nil && applied
 }
 
 func (r *eniReconciler) isStale(rec *ec2vpc.ENIRecord) bool {

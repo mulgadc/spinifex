@@ -15,6 +15,7 @@ import (
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
 	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	ec2volume "github.com/mulgadc/spinifex/spinifex/domains/ec2/volume"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/dhcp"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/projection"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
@@ -1183,7 +1184,9 @@ func (a *instanceCleanerAdapter) DetachAndDeleteENI(instance *vm.VM) error {
 // instance.ENIId. Best-effort and idempotent per ENI: one failure is logged
 // and the sweep continues, so a partial failure never blocks the rest and a
 // re-run of terminate converges. DeleteOnTermination=false detaches only.
+// Each write applies only while the record holds the attachment listed.
 func (a *instanceCleanerAdapter) releaseAttachedENIs(instance *vm.VM) {
+	ctx := context.Background()
 	records, err := a.d.vpcService.ListInstanceENIs(instance.AccountID, instance.ID)
 	if err != nil {
 		slog.Warn("Failed to enumerate attached ENIs on termination",
@@ -1191,38 +1194,49 @@ func (a *instanceCleanerAdapter) releaseAttachedENIs(instance *vm.VM) {
 		return
 	}
 
-	for _, record := range records {
+	for i := range records {
+		record := &records[i]
 		eniId := record.NetworkInterfaceId
+		holds := ec2vpc.SameAttachment(record)
 
-		// DeleteOnTermination=false detaches only; there is no subsequent
-		// delete to race against, so a plain DetachENI is sufficient here.
-		if record.DeleteOnTermination != nil && !*record.DeleteOnTermination {
-			if detachErr := a.d.vpcService.DetachENI(context.Background(), instance.AccountID, eniId); detachErr != nil {
+		if !deletesOnTermination(record) {
+			detached, err := a.d.vpcService.DetachENIIf(ctx, instance.AccountID, eniId, holds)
+			switch {
+			case err != nil:
 				slog.Warn("Failed to detach attached ENI on termination",
-					"eni", eniId, "instanceId", instance.ID, "err", detachErr)
+					"eni", eniId, "instanceId", instance.ID, "err", err)
+			case detached:
+				slog.Info("Detached attached ENI on termination, DeleteOnTermination=false",
+					"eni", eniId, "instanceId", instance.ID)
+			default:
+				slog.Info("Attached ENI moved after termination listed it, leaving it",
+					"eni", eniId, "instanceId", instance.ID)
 			}
-			slog.Info("Detached attached ENI on termination, DeleteOnTermination=false",
-				"eni", eniId, "instanceId", instance.ID)
 			continue
 		}
 
-		// One call carries the detach's revision into the delete so a
-		// lagging KV replica can never decide the outcome (mirrors the
-		// primary ENI path above).
-		deleted, err := a.d.vpcService.DetachAndDeleteENI(context.Background(), instance.AccountID, eniId, true)
+		deleted, err := a.d.vpcService.DeleteENIIf(ctx, instance.AccountID, eniId, holds)
 		if err != nil {
 			slog.Error("Failed to delete attached ENI on termination",
 				"eni", eniId, "instanceId", instance.ID, "err", err)
 			continue
 		}
-		a.disassociateENIEIP(instance.AccountID, eniId)
 		if deleted {
+			a.disassociateENIEIP(instance.AccountID, eniId)
 			slog.Info("Deleted attached ENI on termination",
 				"eni", eniId, "instanceId", instance.ID)
-		} else {
+			continue
+		}
+		// An absent ENI may still have its EIP association from a terminate
+		// that stopped after the delete. A moved ENI keeps its association.
+		if _, err := a.d.vpcService.GetENIRecord(instance.AccountID, eniId); awserrors.IsNotFound(err) {
+			a.disassociateENIEIP(instance.AccountID, eniId)
 			slog.Info("Attached ENI already absent on termination",
 				"eni", eniId, "instanceId", instance.ID)
+			continue
 		}
+		slog.Info("Attached ENI moved after termination listed it, leaving it",
+			"eni", eniId, "instanceId", instance.ID)
 	}
 }
 

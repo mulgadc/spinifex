@@ -129,7 +129,6 @@ func TestUpdateENI_RoundTripsAllNewFields(t *testing.T) {
 		r.AttachmentStatus = "detaching"
 		r.HotPlugSlot = 7
 		r.LastAttachError = "boom"
-		r.DetachInFlight = true
 		r.DetachForce = true
 	}))
 
@@ -138,7 +137,6 @@ func TestUpdateENI_RoundTripsAllNewFields(t *testing.T) {
 	assert.Equal(t, "detaching", rec.AttachmentStatus)
 	assert.Equal(t, 7, rec.HotPlugSlot)
 	assert.Equal(t, "boom", rec.LastAttachError)
-	assert.True(t, rec.DetachInFlight)
 	assert.True(t, rec.DetachForce)
 }
 

@@ -27,14 +27,13 @@ func newReconcilerFixture(t *testing.T) (*eniHotPlugFixture, *eniReconciler) {
 // seedAttached marks the fixture ENI attached to the VM in KV with the given
 // transition state, then optionally materializes the guest device + in-memory
 // slot so the reconciler observes a "present" device.
-func seedAttached(t *testing.T, f *eniHotPlugFixture, status string, slot int, age time.Duration, detachInFlight, force, seedDevice bool) {
+func seedAttached(t *testing.T, f *eniHotPlugFixture, status string, slot int, age time.Duration, force, seedDevice bool) {
 	t.Helper()
 	_, err := f.daemon.vpcService.AttachENI(testAccountID, f.eniID, f.vmInst.ID, int64(slot))
 	require.NoError(t, err)
 	require.NoError(t, f.daemon.vpcService.UpdateENI(testAccountID, f.eniID, func(r *ec2vpc.ENIRecord) {
 		r.AttachmentStatus = status
 		r.HotPlugSlot = slot
-		r.DetachInFlight = detachInFlight
 		r.DetachForce = force
 		r.AttachmentStateAt = time.Now().Add(-age)
 	}))
@@ -56,7 +55,7 @@ func eniStatus(t *testing.T, f *eniHotPlugFixture) ec2vpc.ENIRecord {
 // reconciler re-adopts the slot, reaps nothing, KV unchanged.
 func TestENIReconciler_AttachedPresent_ReadoptsSlot(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "attached", 1, time.Minute, false, false, true)
+	seedAttached(t, f, "attached", 1, time.Minute, false, true)
 	f.daemon.vmMgr.ReleaseENISlot(f.vmInst, f.eniID) // simulate slot map lost on restart
 
 	reaped, err := r.Sweep(context.Background())
@@ -69,7 +68,7 @@ func TestENIReconciler_AttachedPresent_ReadoptsSlot(t *testing.T) {
 // Row 2: KV attached but the guest no longer exposes the device → detach.
 func TestENIReconciler_AttachedAbsent_Detaches(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "attached", 1, time.Minute, false, false, false)
+	seedAttached(t, f, "attached", 1, time.Minute, false, false)
 
 	reaped, err := r.Sweep(context.Background())
 	require.NoError(t, err)
@@ -83,7 +82,7 @@ func TestENIReconciler_AttachedAbsent_Detaches(t *testing.T) {
 // Row 3: attach interrupted, device made it → finish to attached.
 func TestENIReconciler_AttachingPresent_Completes(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "attaching", 1, time.Minute, false, false, true)
+	seedAttached(t, f, "attaching", 1, time.Minute, false, true)
 
 	reaped, err := r.Sweep(context.Background())
 	require.NoError(t, err)
@@ -94,7 +93,7 @@ func TestENIReconciler_AttachingPresent_Completes(t *testing.T) {
 // Row 4: attach interrupted before the device materialized → roll back.
 func TestENIReconciler_AttachingAbsent_RollsBack(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "attaching", 1, time.Minute, false, false, false)
+	seedAttached(t, f, "attaching", 1, time.Minute, false, false)
 
 	reaped, err := r.Sweep(context.Background())
 	require.NoError(t, err)
@@ -105,7 +104,7 @@ func TestENIReconciler_AttachingAbsent_RollsBack(t *testing.T) {
 // Row 5: detach interrupted, device still present → replay hot-unplug.
 func TestENIReconciler_DetachingPresent_ReplaysUnplug(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "detaching", 1, time.Minute, true, false, true)
+	seedAttached(t, f, "detaching", 1, time.Minute, false, true)
 
 	reaped, err := r.Sweep(context.Background())
 	require.NoError(t, err)
@@ -113,20 +112,18 @@ func TestENIReconciler_DetachingPresent_ReplaysUnplug(t *testing.T) {
 	assert.False(t, f.stub.HasDevice("net-eni-1"), "device should be removed")
 	rec := eniStatus(t, f)
 	assert.Equal(t, "available", rec.Status)
-	assert.False(t, rec.DetachInFlight)
 }
 
 // Row 6: detach interrupted after the device was already gone → finalize KV.
 func TestENIReconciler_DetachingAbsent_Finalizes(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "detaching", 1, time.Minute, true, false, false)
+	seedAttached(t, f, "detaching", 1, time.Minute, false, false)
 
 	reaped, err := r.Sweep(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, 1, reaped)
 	rec := eniStatus(t, f)
 	assert.Equal(t, "available", rec.Status)
-	assert.False(t, rec.DetachInFlight)
 }
 
 // Row 7: a live hot-plug device no KV record claims → removed as an orphan.
@@ -156,7 +153,7 @@ func TestENIReconciler_OrphanSlot_Released(t *testing.T) {
 // reconciler never races a live attach handler.
 func TestENIReconciler_FreshAttaching_NotTouched(t *testing.T) {
 	f, r := newReconcilerFixture(t)
-	seedAttached(t, f, "attaching", 1, time.Second, false, false, false)
+	seedAttached(t, f, "attaching", 1, time.Second, false, false)
 
 	reaped, err := r.Sweep(context.Background())
 	require.NoError(t, err)
@@ -168,7 +165,7 @@ func TestENIReconciler_FreshAttaching_NotTouched(t *testing.T) {
 func TestENIReconciler_SkipsNonRunning(t *testing.T) {
 	f, r := newReconcilerFixture(t)
 	f.vmInst.Status = vm.StateStopped
-	seedAttached(t, f, "attached", 1, time.Minute, false, false, false)
+	seedAttached(t, f, "attached", 1, time.Minute, false, false)
 
 	reaped, err := r.Sweep(context.Background())
 	require.NoError(t, err)

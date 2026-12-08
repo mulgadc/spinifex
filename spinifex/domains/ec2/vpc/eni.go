@@ -76,9 +76,6 @@ type ENIRecord struct {
 	// reason so DescribeNetworkInterfaces can surface it. Cleared on the
 	// next successful attach.
 	LastAttachError string `json:"last_attach_error,omitempty"`
-	// DetachInFlight signals that a detach pipeline is mid-flight; persists
-	// across daemon restart so the reconciler picks up where it left off.
-	DetachInFlight bool `json:"detach_in_flight,omitempty"`
 	// DetachForce records the force flag from the in-flight detach call so
 	// the reconciler can replay with the original semantics.
 	DetachForce bool `json:"detach_force,omitempty"`
@@ -235,40 +232,22 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 	}, nil
 }
 
-// DeleteNetworkInterface deletes an ENI. An in-use ENI is rejected; instance
-// teardown of its own ENI uses ForceDeleteInstanceENI instead.
+// DeleteNetworkInterface deletes an ENI. An in-use ENI is rejected; owner
+// teardown deletes through DetachAndDeleteENI or DeleteENIIf instead.
 func (s *VPCServiceImpl) DeleteNetworkInterface(ctx context.Context, input *ec2.DeleteNetworkInterfaceInput, accountID string) (*ec2.DeleteNetworkInterfaceOutput, error) {
 	if input.NetworkInterfaceId == nil || *input.NetworkInterfaceId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	return s.deleteNetworkInterface(ctx, *input.NetworkInterfaceId, accountID, false)
+	return s.deleteNetworkInterface(ctx, *input.NetworkInterfaceId, accountID)
 }
 
-// ForceDeleteInstanceENI deletes an instance's own ENI, bypassing the in-use
-// guard. The guard protects against deleting an ENI a *different* live instance
-// holds; an instance tearing down its own ENI is always permitted (historic PROP-LIFECYCLE-003 §2),
-// which breaks the un-terminable-ENI deadlock. Absent is success (idempotent).
-func (s *VPCServiceImpl) ForceDeleteInstanceENI(ctx context.Context, accountID, eniId string) error {
-	if eniId == "" {
-		return errors.New(awserrors.ErrorMissingParameter)
-	}
-	_, err := s.deleteNetworkInterface(ctx, eniId, accountID, true)
-	return err
-}
-
-func (s *VPCServiceImpl) deleteNetworkInterface(ctx context.Context, eniId, accountID string, force bool) (*ec2.DeleteNetworkInterfaceOutput, error) {
+func (s *VPCServiceImpl) deleteNetworkInterface(ctx context.Context, eniId, accountID string) (*ec2.DeleteNetworkInterfaceOutput, error) {
 	key := kvstore.AccountKey(accountID, eniId)
 
 	// Get the ENI record
 	entry, err := s.eniKV.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			// Internal teardown (force) tolerates an already-gone ENI so
-			// instance terminate converges (historic PROP-LIFECYCLE-003 §2); the public API is
-			// AWS-faithful and returns NotFound.
-			if force {
-				return &ec2.DeleteNetworkInterfaceOutput{}, nil
-			}
 			return nil, eniNotFoundError(eniId)
 		}
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -279,10 +258,9 @@ func (s *VPCServiceImpl) deleteNetworkInterface(ctx context.Context, eniId, acco
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
-	// Cannot delete an ENI that is a live attachment unless the owning
-	// instance forces teardown. An ENI whose instance is gone is detached by
-	// terminate (historic PROP-LIFECYCLE-003 §2) and falls through as deletable.
-	if !force && eniIsLiveAttachment(&record) {
+	// Cannot delete an ENI that is a live attachment. An ENI whose instance is
+	// gone is detached by terminate and falls through as deletable.
+	if eniIsLiveAttachment(&record) {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Network interface '%s' is currently in use.", eniId)
 	}
 
@@ -291,9 +269,6 @@ func (s *VPCServiceImpl) deleteNetworkInterface(ctx context.Context, eniId, acco
 	if err := s.eniKV.Delete(ctx, key); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	// Both the public delete and the forced instance teardown land here, which
-	// is what covers an ENI reclaimed by a task or instance going away rather
-	// than by an API call.
 	s.clearRecordTags(ctx, accountID, eniId)
 
 	slog.InfoContext(ctx, "DeleteNetworkInterface completed", "eniId", eniId, "accountID", accountID)
@@ -360,7 +335,7 @@ func (s *VPCServiceImpl) DetachAndDeleteENI(ctx context.Context, accountID, eniI
 		if getErr != nil {
 			if errors.Is(getErr, jetstream.ErrKeyNotFound) {
 				// Force (owner-driven) teardown tolerates an already-gone ENI,
-				// matching ForceDeleteInstanceENI's convergence contract.
+				// as DeleteENIIf does.
 				if force {
 					return false, nil
 				}
@@ -378,11 +353,7 @@ func (s *VPCServiceImpl) DetachAndDeleteENI(ctx context.Context, accountID, eniI
 			return false, errors.New(awserrors.ErrorInvalidNetworkInterfaceInUse)
 		}
 
-		record.Status = "available"
-		record.AttachmentId = ""
-		record.InstanceId = ""
-		record.DeviceIndex = 0
-		record.AttachTime = time.Time{}
+		record.ClearAttachment()
 
 		data, marshalErr := json.Marshal(record)
 		if marshalErr != nil {
@@ -418,6 +389,47 @@ func (s *VPCServiceImpl) DetachAndDeleteENI(ctx context.Context, accountID, eniI
 	// Carry the last write error: exhaustion from a genuine NATS fault must not
 	// read as ordinary contention.
 	return false, fmt.Errorf("DetachAndDeleteENI: exhausted %d CAS attempts for %s: %w", maxAttempts, eniID, lastErr)
+}
+
+// DeleteENIIf deletes eniID only while holds is true for the stored record,
+// at the revision it judged, and releases the record's addresses only after
+// that delete wins. deleted is false when the record is absent or no longer holds.
+func (s *VPCServiceImpl) DeleteENIIf(ctx context.Context, accountID, eniID string, holds func(*ENIRecord) bool) (deleted bool, err error) {
+	const maxAttempts = 3
+	key := kvstore.AccountKey(accountID, eniID)
+	var lastErr error
+
+	for range maxAttempts {
+		entry, getErr := s.eniKV.Get(ctx, key)
+		if errors.Is(getErr, jetstream.ErrKeyNotFound) {
+			return false, nil
+		}
+		if getErr != nil {
+			return false, &storeError{getErr}
+		}
+		var record ENIRecord
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			return false, errors.New(awserrors.ErrorServerInternal)
+		}
+		if !holds(&record) {
+			return false, nil
+		}
+
+		if delErr := s.eniKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision())); delErr != nil {
+			if errors.Is(delErr, jetstream.ErrKeyNotFound) {
+				return false, nil
+			}
+			lastErr = delErr
+			continue // the record moved; judge it again
+		}
+
+		s.releaseENISideEffects(ctx, eniID, accountID, &record)
+		s.clearRecordTags(ctx, accountID, eniID)
+		slog.InfoContext(ctx, "DeleteENIIf completed", "eniId", eniID, "accountID", accountID, "instanceId", record.InstanceId)
+		s.publishPortEvent(eniID, record.SubnetId, record.VpcId, record.PrivateIpAddress, record.MacAddress, record.SecurityGroupIds, false)
+		return true, nil
+	}
+	return false, fmt.Errorf("DeleteENIIf: exhausted %d attempts for %s: %w", maxAttempts, eniID, lastErr)
 }
 
 // ValidateModifyNetworkInterfaceAttributeAttributes checks the attribute fields
@@ -729,24 +741,24 @@ func eniMatchesFilters(record *ENIRecord, filters map[string][]string) bool {
 // AttachENI marks an ENI as attached to an instance (internal use by RunInstances).
 // accountID scopes the lookup to the correct KV key.
 func (s *VPCServiceImpl) AttachENI(accountID, eniId, instanceId string, deviceIndex int64) (string, error) {
-	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", nil)
+	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", nil, false)
 }
 
 // AttachNetworkInterface attaches an ENI on a customer's AttachNetworkInterface
 // call. As on AWS, the new attachment keeps the interface when the instance
-// terminates, written in the same CAS as the attach.
+// terminates. The same write marks the hot-plug as attaching.
 func (s *VPCServiceImpl) AttachNetworkInterface(accountID, eniId, instanceId string, deviceIndex int64) (string, error) {
-	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", aws.Bool(false))
+	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, "", aws.Bool(false), true)
 }
 
 // AttachENIWithOwner attaches the ENI and records instanceOwnerID as the owner
 // of the attached instance in the same write, so no later write can lose the
 // stamp. An empty owner leaves the record's owner untouched.
 func (s *VPCServiceImpl) AttachENIWithOwner(accountID, eniId, instanceId string, deviceIndex int64, instanceOwnerID string) (string, error) {
-	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, instanceOwnerID, nil)
+	return s.attachENI(context.Background(), accountID, eniId, instanceId, deviceIndex, instanceOwnerID, nil, false)
 }
 
-func (s *VPCServiceImpl) attachENI(ctx context.Context, accountID, eniId, instanceId string, deviceIndex int64, instanceOwnerID string, deleteOnTermination *bool) (string, error) {
+func (s *VPCServiceImpl) attachENI(ctx context.Context, accountID, eniId, instanceId string, deviceIndex int64, instanceOwnerID string, deleteOnTermination *bool, hotPlug bool) (string, error) {
 	attachmentId := awsidentifiers.GenerateResourceID("eni-attach")
 	err := s.casENI(ctx, kvstore.AccountKey(accountID, eniId), eniId, func(record *ENIRecord) error {
 		if record.Status == "in-use" {
@@ -757,6 +769,17 @@ func (s *VPCServiceImpl) attachENI(ctx context.Context, accountID, eniId, instan
 		record.InstanceId = instanceId
 		record.DeviceIndex = deviceIndex
 		record.AttachTime = time.Now().UTC()
+		// A record detached by older code can still hold an earlier
+		// attachment's hot-plug state; none of it belongs to this one.
+		record.AttachmentStatus = ""
+		record.HotPlugSlot = 0
+		record.DetachForce = false
+		record.AttachmentStateAt = time.Time{}
+		if hotPlug {
+			record.AttachmentStatus = "attaching"
+			record.AttachmentStateAt = time.Now()
+			record.LastAttachError = ""
+		}
 		if instanceOwnerID != "" {
 			record.InstanceOwnerId = instanceOwnerID
 		}
@@ -791,11 +814,9 @@ func (s *VPCServiceImpl) DetachENI(ctx context.Context, accountID, eniId string)
 		return errors.New(awserrors.ErrorServerInternal)
 	}
 
-	record.Status = "available"
-	record.AttachmentId = ""
-	record.InstanceId = ""
-	record.DeviceIndex = 0
-	record.AttachTime = time.Time{}
+	// One write at the revision read, never retried: a retry would detach
+	// whatever attachment the record holds by then.
+	record.ClearAttachment()
 
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -807,6 +828,63 @@ func (s *VPCServiceImpl) DetachENI(ctx context.Context, accountID, eniId string)
 
 	slog.InfoContext(ctx, "ENI detached", "eniId", eniId)
 	return nil
+}
+
+// ClearAttachment ends the record's attachment and its hot-plug state, so the
+// interface is available with nothing left of the attachment it held.
+func (r *ENIRecord) ClearAttachment() {
+	r.Status = "available"
+	r.InstanceId = ""
+	r.AttachmentId = ""
+	r.DeviceIndex = 0
+	r.AttachTime = time.Time{}
+	r.AttachmentStatus = ""
+	r.HotPlugSlot = 0
+	r.DetachForce = false
+	r.AttachmentStateAt = time.Time{}
+}
+
+// HoldsAttachment matches a record that still holds the attachment id.
+func HoldsAttachment(id string) func(*ENIRecord) bool {
+	return func(r *ENIRecord) bool { return id != "" && r.AttachmentId == id }
+}
+
+// SameAttachment matches a record still in the attachment state seen had, so a
+// writer that acts on a listed record never acts on a later attachment.
+func SameAttachment(seen *ENIRecord) func(*ENIRecord) bool {
+	instanceID, attachmentID, status := seen.InstanceId, seen.AttachmentId, seen.AttachmentStatus
+	return func(r *ENIRecord) bool {
+		return r.InstanceId == instanceID && r.AttachmentId == attachmentID && r.AttachmentStatus == status
+	}
+}
+
+// errNotHeld stops a conditional write whose record no longer holds.
+var errNotHeld = errors.New("ENI record no longer holds the attachment")
+
+// UpdateENIIf applies fn only while holds is true for the stored record, and
+// judges holds again after a revision conflict. applied is false when the
+// record is absent or no longer holds.
+func (s *VPCServiceImpl) UpdateENIIf(ctx context.Context, accountID, eniID string, holds func(*ENIRecord) bool, fn func(*ENIRecord)) (applied bool, err error) {
+	err = s.casENI(ctx, kvstore.AccountKey(accountID, eniID), eniID, func(r *ENIRecord) error {
+		if !holds(r) {
+			return errNotHeld
+		}
+		fn(r)
+		return nil
+	})
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, errNotHeld), awserrors.IsNotFound(err):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// DetachENIIf ends the attachment only while holds is true for the stored record.
+func (s *VPCServiceImpl) DetachENIIf(ctx context.Context, accountID, eniID string, holds func(*ENIRecord) bool) (bool, error) {
+	return s.UpdateENIIf(ctx, accountID, eniID, holds, (*ENIRecord).ClearAttachment)
 }
 
 // GetENIRecord reads the ENIRecord for eniId scoped to accountID. Used by

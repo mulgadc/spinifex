@@ -48,8 +48,13 @@ func leaseStoreUnavailable(err error) bool {
 		errors.Is(err, jetstream.ErrBucketNotFound):
 		return true
 	}
-	return false
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == jsErrCodeClusterNotAvailable
 }
+
+// jsErrCodeClusterNotAvailable is the JetStream API error for a stream with no
+// leader, which a later request can reach.
+const jsErrCodeClusterNotAvailable jetstream.ErrorCode = 10008
 
 // volumeLeaseTTL is how long a lease outlives the node holding it. A node that
 // dies mid-mount leaves its entry behind and nothing else may open the volume

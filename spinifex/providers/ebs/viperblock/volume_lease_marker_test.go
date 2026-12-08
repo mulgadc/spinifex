@@ -1,12 +1,14 @@
 package viperblock
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -54,6 +56,12 @@ func (s *scriptedLeaseStore) serve(t *testing.T, nc *nats.Conn, key string) {
 	require.NoError(t, nc.Flush())
 }
 
+// releaseOnlyKV accepts the release of a lease that a publish took and then
+// gave up when the volume did not open.
+type releaseOnlyKV struct{ jetstream.KeyValue }
+
+func (releaseOnlyKV) Delete(context.Context, string, ...jetstream.KVDeleteOpt) error { return nil }
+
 // TestVolumeLease_CreateClaimsAKeyWhoseMarkerExpiresDuringTheClaim: the
 // bucket TTL removes a released lease's delete marker while a claim is in
 // flight. The key is then free, so the claim succeeds and is not a conflict.
@@ -74,10 +82,7 @@ func TestVolumeLease_CreateClaimsAKeyWhoseMarkerExpiresDuringTheClaim(t *testing
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, natsURL := setupEmbeddedNATS(t)
-			nc, err := nats.Connect(natsURL)
-			require.NoError(t, err)
-			t.Cleanup(nc.Close)
+			_, nc := testutil.StartTestNATS(t)
 			store.serve(t, nc, "vol-agedmarker")
 
 			rev, err := (&leaderReadKV{nc: nc}).Create(t.Context(), "vol-agedmarker", []byte("one"))
@@ -96,20 +101,41 @@ func TestVolumeLease_CreateClaimsAKeyWhoseMarkerExpiresDuringTheClaim(t *testing
 func TestVolumeLease_CreateReportsAFailedReadAsAFailureNotAConflict(t *testing.T) {
 	t.Parallel()
 
-	_, natsURL := setupEmbeddedNATS(t)
-	nc, err := nats.Connect(natsURL)
-	require.NoError(t, err)
-	t.Cleanup(nc.Close)
+	_, nc := testutil.StartTestNATS(t)
 	store := &scriptedLeaseStore{
 		writes: []string{wrongLastSeq},
 		reads:  []string{`{"error":{"code":503,"err_code":10008,"description":"JetStream system temporarily unavailable"}}`},
 	}
 	store.serve(t, nc, "vol-failedread")
 
-	_, err = (&leaderReadKV{nc: nc}).Create(t.Context(), "vol-failedread", []byte("one"))
+	_, err := (&leaderReadKV{nc: nc}).Create(t.Context(), "vol-failedread", []byte("one"))
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, jetstream.ErrKeyExists, "an unanswered read is not evidence of a holder")
 	assert.True(t, leaseStoreUnavailable(err), "a leaderless store is worth a retry, got %v", err)
+}
+
+// TestVolumeLease_CreateThatNeverReadsAHolderIsRetryable: peers that take and
+// release the key on every pass leave the claim with no holder to report, so
+// it is a retryable failure and not a conflict.
+func TestVolumeLease_CreateThatNeverReadsAHolderIsRetryable(t *testing.T) {
+	t.Parallel()
+
+	_, nc := testutil.StartTestNATS(t)
+	marker := func(seq int) string {
+		return fmt.Sprintf(`{"message":{"seq":%d,"hdrs":"%s","time":"2026-12-08T14:57:02Z"}}`, seq, markerHdrs)
+	}
+	store := &scriptedLeaseStore{
+		writes: []string{wrongLastSeq, wrongLastSeq, wrongLastSeq, wrongLastSeq},
+		reads:  []string{marker(5), marker(7)},
+	}
+	store.serve(t, nc, "vol-churn")
+
+	_, err := (&leaderReadKV{nc: nc}).Create(t.Context(), "vol-churn", []byte("one"))
+	require.ErrorIs(t, err, ErrLeaseStoreUnavailable)
+	assert.NotErrorIs(t, err, jetstream.ErrKeyExists, "no live record was read")
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	assert.Equal(t, []string{"0", "5", "0", "7"}, store.expected, "each write is conditional on the revision read, or on 0")
 }
 
 // TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere: a publish
@@ -121,13 +147,10 @@ func TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere(t *testin
 	_, natsURL := setupEmbeddedNATS(t)
 	cfg := setupTestConfig(t, natsURL)
 
-	// The lease store is on a server of its own with no lease stream, so only
+	// The lease store is on a server of its own with no JetStream, so only
 	// the answers below reach the claim: the marker refuses the first write
 	// and is gone before the read, and every later write is stored.
-	_, leaseURL := setupEmbeddedNATS(t)
-	leaseNC, err := nats.Connect(leaseURL)
-	require.NoError(t, err)
-	t.Cleanup(leaseNC.Close)
+	_, leaseNC := testutil.StartTestNATS(t)
 	var writes atomic.Int64
 	wsub, err := leaseNC.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) {
 		n := writes.Add(1)
@@ -144,7 +167,7 @@ func TestPublishVolume_AFreeVolumeWhoseMarkerExpiresIsNotHeldElsewhere(t *testin
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = wsub.Unsubscribe(); _ = rsub.Unsubscribe() })
 	require.NoError(t, leaseNC.Flush())
-	cfg.leases = &volumeLeases{kv: &leaderReadKV{nc: leaseNC}, owner: cfg.leaseOwner(), held: make(map[string]*volumeLease)}
+	cfg.leases = &volumeLeases{kv: &leaderReadKV{KeyValue: releaseOnlyKV{}, nc: leaseNC}, owner: cfg.leaseOwner(), held: make(map[string]*volumeLease)}
 
 	nc := startProviderSubjects(t, cfg, natsURL)
 	subject, err := ebsprovider.PublishSubject(cfg.NodeName)
@@ -172,10 +195,7 @@ func TestPublishVolume_ALeaderlessLeaseReadIsRetryable(t *testing.T) {
 	_, natsURL := setupEmbeddedNATS(t)
 	cfg := setupTestConfig(t, natsURL)
 
-	_, leaseURL := setupEmbeddedNATS(t)
-	leaseNC, err := nats.Connect(leaseURL)
-	require.NoError(t, err)
-	t.Cleanup(leaseNC.Close)
+	_, leaseNC := testutil.StartTestNATS(t)
 	wsub, err := leaseNC.Subscribe("$KV."+volumeLeaseBucket+".>", func(m *nats.Msg) { _ = m.Respond([]byte(wrongLastSeq)) })
 	require.NoError(t, err)
 	rsub, err := leaseNC.Subscribe(leaseMsgGetSubject, func(m *nats.Msg) {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
@@ -121,4 +122,33 @@ func TestNATSEIPManager_ReleaseDisassociatesThenReleases(t *testing.T) {
 	defer backend.mu.Unlock()
 	assert.Equal(t, fakeAssocID, backend.disassociated)
 	assert.Equal(t, fakeAllocID, backend.releasedAlloc)
+}
+
+// The registrar reads targetType from elbv2.DescribeTargetGroups and passes a
+// TargetGroupNotFound through with its code, which CreateService maps.
+func TestNATSTargetRegistrar_TargetType(t *testing.T) {
+	t.Parallel()
+	_, nc := testutil.StartTestNATS(t)
+	sub, err := nc.Subscribe("elbv2.DescribeTargetGroups", func(msg *nats.Msg) {
+		var in elbv2.DescribeTargetGroupsInput
+		_ = json.Unmarshal(msg.Data, &in)
+		if aws.StringValue(in.TargetGroupArns[0]) == missingTGARN {
+			_ = msg.Respond(awserrors.GenerateErrorPayload(awserrors.ErrorELBv2TargetGroupNotFound))
+			return
+		}
+		data, _ := json.Marshal(&elbv2.DescribeTargetGroupsOutput{TargetGroups: []*elbv2.TargetGroup{
+			{TargetGroupArn: in.TargetGroupArns[0], TargetType: aws.String(elbv2.TargetTypeEnumInstance)},
+		}})
+		_ = msg.Respond(data)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+
+	reg := newNATSTargetRegistrar(nc)
+	tt, err := reg.TargetType(t.Context(), testAccountID, lbTGARN)
+	require.NoError(t, err)
+	assert.Equal(t, elbv2.TargetTypeEnumInstance, tt)
+
+	_, err = reg.TargetType(t.Context(), testAccountID, missingTGARN)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorELBv2TargetGroupNotFound), "err = %v", err)
 }

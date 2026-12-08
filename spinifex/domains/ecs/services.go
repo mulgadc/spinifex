@@ -31,6 +31,8 @@ import (
 type targetRegistrar interface {
 	Register(ctx context.Context, accountID, tgARN, ip string, port int) error
 	Deregister(ctx context.Context, accountID, tgARN, ip string, port int) error
+	// TargetType returns the target group's targetType (ip or instance).
+	TargetType(ctx context.Context, accountID, tgARN string) (string, error)
 }
 
 // natsTargetRegistrar drives the existing elbv2.RegisterTargets/DeregisterTargets
@@ -59,6 +61,64 @@ func (r *natsTargetRegistrar) Deregister(ctx context.Context, accountID, tgARN, 
 		Targets:        []*elbv2.TargetDescription{{Id: aws.String(ip), Port: aws.Int64(int64(port))}},
 	}, accountID)
 	return err
+}
+
+func (r *natsTargetRegistrar) TargetType(ctx context.Context, accountID, tgARN string) (string, error) {
+	out, err := elbv2domain.NewNATSELBv2Service(r.nc).DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{
+		TargetGroupArns: []*string{aws.String(tgARN)},
+	}, accountID)
+	if err != nil {
+		return "", err
+	}
+	if len(out.TargetGroups) == 0 {
+		return "", errors.New(awserrors.ErrorELBv2TargetGroupNotFound)
+	}
+	return aws.StringValue(out.TargetGroups[0].TargetType), nil
+}
+
+// validateLoadBalancers refuses load balancers the scheduler cannot register.
+// Only awsvpc tasks get an ENI IP, so only an ip target group on an awsvpc
+// task definition, at a container port mapping, can receive targets.
+func (s *Service) validateLoadBalancers(ctx context.Context, accountID string, td *taskdefinition.Record, lbs []LoadBalancerTarget) error {
+	if len(lbs) == 0 {
+		return nil
+	}
+	if mode := resolveNetworkMode(td); mode != NetworkModeAwsvpc {
+		return awserrors.Errorf(awserrors.ErrorECSInvalidParameter,
+			"loadBalancers are supported only for the awsvpc network mode; task definition %s uses %s.", td.ARN, mode)
+	}
+	for _, lb := range lbs {
+		if !hasContainerPort(td, lb.ContainerName, lb.ContainerPort) {
+			return awserrors.Errorf(awserrors.ErrorECSInvalidParameter,
+				"The container %s did not have a container port %d defined.", lb.ContainerName, lb.ContainerPort)
+		}
+		tt, err := s.targets.TargetType(ctx, accountID, lb.TargetGroupARN)
+		if awserrors.IsErrorCode(err, awserrors.ErrorELBv2TargetGroupNotFound) {
+			return awserrors.Errorf(awserrors.ErrorECSInvalidParameter, "The target group %s was not found.", lb.TargetGroupARN)
+		}
+		if err != nil {
+			return err
+		}
+		if tt != elbv2.TargetTypeEnumIp {
+			return awserrors.Errorf(awserrors.ErrorECSInvalidParameter,
+				"The provided target group %s has target type %s, which is incompatible with the awsvpc network mode specified in the task definition.", lb.TargetGroupARN, tt)
+		}
+	}
+	return nil
+}
+
+func hasContainerPort(td *taskdefinition.Record, name string, port int) bool {
+	for _, c := range td.Containers {
+		if c.Name != name {
+			continue
+		}
+		for _, pm := range c.PortMappings {
+			if pm.ContainerPort == port {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // eipManager gives an awsvpc task a public endpoint by allocating an Elastic IP
@@ -174,6 +234,10 @@ func (s *Service) CreateService(ctx context.Context, input *ecs.CreateServiceInp
 	if err != nil {
 		return nil, err
 	}
+	lbs := loadBalancersFromAWS(input.LoadBalancers)
+	if err := s.validateLoadBalancers(ctx, accountID, taskDef, lbs); err != nil {
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	rec := ServiceRecord{
@@ -189,7 +253,7 @@ func (s *Service) CreateService(ctx context.Context, input *ecs.CreateServiceInp
 		LaunchType:           aws.StringValue(input.LaunchType),
 		NetworkMode:          resolveNetworkMode(taskDef),
 		PlacementStrategy:    placementStrategyFromAWS(input.PlacementStrategy),
-		LoadBalancers:        loadBalancersFromAWS(input.LoadBalancers),
+		LoadBalancers:        lbs,
 		DeploymentID:         uuid.NewV4().String(),
 		EnableECSManagedTags: aws.BoolValue(input.EnableECSManagedTags),
 		Tags:                 tagsToMap(input.Tags),
@@ -269,6 +333,9 @@ func (s *Service) UpdateService(ctx context.Context, input *ecs.UpdateServiceInp
 		taskDef, terr := s.resolveTaskDef(ctx, kv, td)
 		if terr != nil {
 			return nil, terr
+		}
+		if verr := s.validateLoadBalancers(ctx, accountID, taskDef, rec.LoadBalancers); verr != nil {
+			return nil, verr
 		}
 		// A new task definition starts a rolling deployment only when it differs
 		// from the current PRIMARY; a no-op re-apply keeps the deployment steady.

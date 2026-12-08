@@ -243,6 +243,10 @@ func (s *SnapshotServiceImpl) CreateSnapshot(ctx context.Context, input *ec2.Cre
 	// The read is already scoped to the caller's prefix, so a returned document
 	// is the caller's by construction. The comparison stays as an assertion.
 	volume, err := s.metadata.GetVolume(ctx, accountID, volumeID)
+	if err != nil && !ebsmetadata.IsAbsent(err) {
+		slog.ErrorContext(ctx, "CreateSnapshot: volume read failed", "volumeId", volumeID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if err != nil || volume.TenantID != accountID {
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}

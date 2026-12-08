@@ -50,7 +50,11 @@ func AttachVolume(ctx context.Context, input *ec2.AttachVolumeInput, natsConn *n
 
 	// The shared record decides: a stopped instance has no QMP to plug into, so
 	// its record is edited and the volume claimed there instead.
-	if isStoppedInstance(ctx, instanceID, natsConn, accountID) {
+	stopped, err := isStoppedInstance(ctx, instanceID, natsConn, accountID)
+	if err != nil {
+		return output, err
+	}
+	if stopped {
 		return attachToStopped(ctx, natsConn, accountID, input)
 	}
 
@@ -69,7 +73,11 @@ func AttachVolume(ctx context.Context, input *ec2.AttachVolumeInput, natsConn *n
 	if err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: NATS request failed", "instanceId", instanceID, "volumeId", volumeID, "err", err)
 		if errors.Is(err, nats.ErrNoResponders) {
-			if isStoppedInstance(ctx, instanceID, natsConn, accountID) {
+			stopped, lookupErr := isStoppedInstance(ctx, instanceID, natsConn, accountID)
+			if lookupErr != nil {
+				return output, lookupErr
+			}
+			if stopped {
 				return output, errors.New(awserrors.ErrorIncorrectInstanceState)
 			}
 			return output, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", instanceID)
@@ -104,17 +112,19 @@ func attachToStopped(ctx context.Context, natsConn *nats.Conn, accountID string,
 }
 
 // isStoppedInstance checks the shared KV (via ec2.DescribeStoppedInstances) to
-// determine whether instanceID exists as a stopped instance.
-func isStoppedInstance(ctx context.Context, instanceID string, natsConn *nats.Conn, accountID string) bool {
+// determine whether instanceID exists as a stopped instance. A lookup that
+// fails says nothing about the instance, so it is ServerInternal.
+func isStoppedInstance(ctx context.Context, instanceID string, natsConn *nats.Conn, accountID string) (bool, error) {
 	input := &ec2.DescribeInstancesInput{
 		InstanceIds: []*string{aws.String(instanceID)},
 	}
 	output, err := natsmsg.NATSRequest[ec2.DescribeInstancesOutput](ctx, natsConn, "ec2.DescribeStoppedInstances", input, 3*time.Second, accountID)
-	if err != nil {
-		return false
+	if err != nil || output == nil {
+		slog.ErrorContext(ctx, "stopped-instance lookup failed", "instanceId", instanceID, "err", err)
+		return false, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	return slices.ContainsFunc(output.Reservations, func(res *ec2.Reservation) bool {
 		return len(res.Instances) > 0
-	})
+	}), nil
 }

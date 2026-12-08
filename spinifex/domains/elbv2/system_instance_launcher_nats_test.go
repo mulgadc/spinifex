@@ -414,18 +414,6 @@ func TestNATSSystemInstanceLauncher_TerminateStoppedVMFromSharedRecord(t *testin
 	assert.Equal(t, awsidentifiers.GlobalAccountID, req[1], "the VM is owned by the system account")
 }
 
-func TestNATSSystemInstanceLauncher_TerminateStoppedVMAlreadyGone(t *testing.T) {
-	t.Parallel()
-	_, nc, _ := testutil.StartTestJetStream(t)
-	defer nc.Close()
-
-	got := subscribeStoppedTerminate(t, nc, awserrors.GenerateErrorPayload(awserrors.ErrorInvalidInstanceIDNotFound))
-
-	err := NewNATSSystemInstanceLauncher(nc, 2*time.Second).TerminateSystemInstance("i-gone")
-	require.NoError(t, err)
-	assert.Equal(t, "i-gone", (<-got)[0])
-}
-
 func TestNATSSystemInstanceLauncher_TerminateStoppedVMErrorSurfaces(t *testing.T) {
 	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)

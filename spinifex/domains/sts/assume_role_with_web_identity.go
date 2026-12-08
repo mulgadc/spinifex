@@ -60,10 +60,11 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 		return nil, errors.New(awserrors.ErrorValidationError)
 	}
 
-	claims, audience, err := s.verifyWebIdentityToken(ctx, roleAccountID, roleARN, rawToken)
+	verified, err := s.verifyWebIdentityToken(ctx, roleAccountID, roleARN, rawToken)
 	if err != nil {
 		return nil, err
 	}
+	claims, audience := verified.claims, verified.audience
 
 	_, role, err := ResolveRoleByARN(s.iamSvc, roleARN)
 	if err != nil {
@@ -95,6 +96,7 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 		issuer:                claims.Issuer,
 		subject:               claims.Subject,
 		audience:              audience,
+		rawAudience:           []string(claims.Audience),
 	}
 	if err := evalTrustPolicyForWebIdentity(aws.StringValue(role.AssumeRolePolicyDocument), identity); err != nil {
 		if denial, ok := errors.AsType[*trustPolicyDeniedError](err); ok {
@@ -145,7 +147,7 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 			Arn:           aws.String(cred.AssumedRoleARN),
 		},
 		SubjectFromWebIdentityToken: aws.String(claims.Subject),
-		Provider:                    aws.String(issuerHostPath),
+		Provider:                    aws.String(verified.provider),
 		Audience:                    aws.String(primaryAudience),
 		PackedPolicySize:            aws.Int64(0),
 	}, nil
@@ -153,7 +155,7 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 
 // verifyClusterWebIdentity verifies a token from a local EKS issuer offline:
 // ES256 keys from the cluster record, and an aud that holds sts.amazonaws.com.
-func (s *STSServiceImpl) verifyClusterWebIdentity(ctx context.Context, roleAccountID, roleARN, rawToken string) (*webIdentityClaims, []string, error) {
+func (s *STSServiceImpl) verifyClusterWebIdentity(ctx context.Context, roleAccountID, roleARN, rawToken string) (*verifiedWebIdentity, error) {
 	claims := &webIdentityClaims{}
 	parser := jwt.NewParser(
 		jwt.WithValidMethods([]string{"ES256"}),
@@ -165,18 +167,22 @@ func (s *STSServiceImpl) verifyClusterWebIdentity(ctx context.Context, roleAccou
 	if err != nil {
 		slog.Warn("AssumeRoleWithWebIdentity: token verify failed",
 			"role_arn", roleARN, "err", err)
-		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
 	}
 
 	if claims.Issuer == "" || claims.Subject == "" {
-		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
 	}
 	if !slices.Contains(claims.Audience, irsaExpectedAudience) {
 		slog.Warn("AssumeRoleWithWebIdentity: aud claim missing sts.amazonaws.com",
 			"role_arn", roleARN, "aud", []string(claims.Audience))
-		return nil, nil, errors.New(awserrors.ErrorInvalidIdentityToken)
+		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
 	}
-	return claims, []string(claims.Audience), nil
+	return &verifiedWebIdentity{
+		claims:   claims,
+		audience: []string(claims.Audience),
+		provider: strings.TrimPrefix(claims.Issuer, "https://"),
+	}, nil
 }
 
 // webIdentityKeyFunc returns a jwt.Keyfunc that resolves iss → OIDC provider registry

@@ -69,7 +69,7 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 		require.NoError(t, err, "external provider registration")
 
 		roleARN := exchangeAndRead(t, gw, tenant, accountID, "external-oidc-reader", aws.StringValue(provider.OpenIDConnectProviderArn),
-			idp.issuer, externalOIDCAudience, externalOIDCSubject, token)
+			idp.issuer, externalOIDCAudience, externalOIDCSubject, token, idp.issuer)
 
 		controls := map[string]struct {
 			audience, subject, code string
@@ -126,14 +126,14 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 		require.NoError(t, err, "cluster-local provider registration")
 
 		exchangeAndRead(t, gw, tenant, accountID, "eks-oidc-reader", aws.StringValue(provider.OpenIDConnectProviderArn),
-			issuer, eksControlAudience, "system:serviceaccount:default:reader", token)
+			issuer, eksControlAudience, "system:serviceaccount:default:reader", token, strings.TrimPrefix(issuer, "https://"))
 	})
 }
 
 // exchangeAndRead creates a role trusted only for the exact audience and
 // subject, exchanges the token anonymously and proves the session's identity
 // and its single permitted read.
-func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accountID, roleName, providerARN, issuer, audience, subject, token string) string {
+func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accountID, roleName, providerARN, issuer, audience, subject, token, wantProvider string) string {
 	t.Helper()
 	roleARN := createWebIdentityRole(t, tenant, roleName, providerARN, issuer, audience, subject)
 	out, err := anonymousSTS(t, gw).AssumeRoleWithWebIdentity(&sts.AssumeRoleWithWebIdentityInput{
@@ -144,6 +144,7 @@ func exchangeAndRead(t *testing.T, gw *Gateway, tenant *PrincipalClients, accoun
 	require.NoError(t, err, "web identity exchange")
 	require.Equal(t, subject, aws.StringValue(out.SubjectFromWebIdentityToken))
 	require.Equal(t, audience, aws.StringValue(out.Audience))
+	require.Equal(t, wantProvider, aws.StringValue(out.Provider))
 
 	creds := out.Credentials
 	session := gw.ClientsWithSessionCreds(t, aws.StringValue(creds.AccessKeyId),

@@ -20,6 +20,7 @@ import (
 
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 )
 
@@ -86,7 +87,7 @@ func OIDCProviderHostPathFromURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("parse url: %w", err)
+		return "", errors.New("url is not a valid URL")
 	}
 	if u.Scheme != "https" {
 		return "", fmt.Errorf("url scheme must be https, got %q", u.Scheme)
@@ -130,7 +131,7 @@ const maxOIDCThumbprints = 5
 func ParseEKSIssuerURL(issuer string) (accountID, clusterName string, err error) {
 	u, err := url.Parse(issuer)
 	if err != nil {
-		return "", "", fmt.Errorf("parse issuer URL: %w", err)
+		return "", "", errors.New("issuer URL is not a valid URL")
 	}
 	if u.Scheme != "https" {
 		return "", "", errors.New("issuer URL must use https scheme")
@@ -210,7 +211,7 @@ func (s *IAMServiceImpl) CreateOpenIDConnectProvider(accountID string, input *ia
 	}
 	issuer := aws.StringValue(input.Url)
 	if err := validateOIDCProviderURL(issuer); err != nil {
-		slog.Debug("CreateOpenIDConnectProvider: invalid Url", "url", issuer, "err", err)
+		slog.Debug("CreateOpenIDConnectProvider: invalid Url", "host", oidcdiscovery.LogHost(issuer), "err", err)
 		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput, "The specified value for url is invalid: %v", err)
 	}
 	if err := validateTags(input.Tags, exactKeys); err != nil {
@@ -362,6 +363,10 @@ func (s *IAMServiceImpl) UpdateOpenIDConnectProviderThumbprint(accountID string,
 	}
 	ctx := context.Background()
 	arn := aws.StringValue(input.OpenIDConnectProviderArn)
+	// Only the caller's own provider ARN names a provider this call may change.
+	if hostPath, err := OIDCProviderHostPathFromARN(arn); err != nil || arn != OIDCProviderARN(accountID, hostPath) {
+		return nil, oidcProviderNotFound(arn)
+	}
 	err := s.updateOIDCProviderCAS(ctx, accountID, arn, func(record *OIDCProviderRecord) (bool, error) {
 		record.ThumbprintList = thumbprints
 		return true, nil

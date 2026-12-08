@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ErrEgressDenied is returned when a provider host resolves to an address the
@@ -96,7 +100,7 @@ func (r *Resolver) guardedDial(ctx context.Context, network, hostport string) (n
 			return nil, fmt.Errorf("%w: %s resolves to %s", ErrEgressDenied, host, a)
 		}
 	}
-	if err := r.checkDeniedHostAddrs(ctx, host, addrs); err != nil {
+	if err := r.checkDeniedHostAddrs(host, addrs); err != nil {
 		return nil, err
 	}
 	var lastErr error
@@ -117,25 +121,105 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 	return r.lookupHost(ctx, "ip", host)
 }
 
-// checkDeniedHostAddrs refuses addrs when a named platform host resolves to
-// any of them. A platform host that does not resolve refuses the fetch too,
-// because its addresses cannot be excluded.
-func (r *Resolver) checkDeniedHostAddrs(ctx context.Context, host string, addrs []netip.Addr) error {
+// checkDeniedHostAddrs refuses addrs when one of them is a known address of
+// a named platform host, or when a named host has no known address, because
+// then an alias to it cannot be found. It makes no lookup.
+func (r *Resolver) checkDeniedHostAddrs(host string, addrs []netip.Addr) error {
+	r.deniedMu.RLock()
+	defer r.deniedMu.RUnlock()
 	for _, name := range r.deniedHosts {
 		if _, err := netip.ParseAddr(name); err == nil {
 			continue
 		}
-		platform, err := r.lookupHost(ctx, "ip", name)
-		if err != nil {
-			return fmt.Errorf("%w: platform host %s does not resolve: %w", ErrEgressDenied, name, err)
+		known := r.deniedAddrs[name]
+		if len(known) == 0 {
+			return fmt.Errorf("%w: platform host %s has no known address", ErrEgressDenied, name)
 		}
-		for _, p := range platform {
-			if slices.ContainsFunc(addrs, func(a netip.Addr) bool { return a.Unmap() == p.Unmap() }) {
+		for _, a := range addrs {
+			if slices.Contains(known, a.Unmap()) {
 				return fmt.Errorf("%w: %s resolves to platform host %s", ErrEgressDenied, host, name)
 			}
 		}
 	}
 	return nil
+}
+
+// RefreshDeniedHosts resolves each named platform host. A lookup that works
+// replaces the host's known addresses; a lookup that fails keeps them, and the
+// error names each host that did not resolve.
+func (r *Resolver) RefreshDeniedHosts(ctx context.Context) error {
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	for _, name := range r.deniedHosts {
+		if _, err := netip.ParseAddr(name); err == nil {
+			continue
+		}
+		wg.Go(func() {
+			lctx, cancel := context.WithTimeout(ctx, r.timeout)
+			defer cancel()
+			addrs, err := r.lookupHost(lctx, "ip", name)
+			if err == nil && len(addrs) == 0 {
+				err = errors.New("no address")
+			}
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("platform host %s: %w", name, err))
+				mu.Unlock()
+				return
+			}
+			unmapped := make([]netip.Addr, 0, len(addrs))
+			for _, a := range addrs {
+				unmapped = append(unmapped, a.Unmap())
+			}
+			r.deniedMu.Lock()
+			r.deniedAddrs[name] = unmapped
+			r.deniedMu.Unlock()
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// knownHostAddrs copies configured host addresses with names normalised.
+func knownHostAddrs(configured map[string][]netip.Addr) map[string][]netip.Addr {
+	out := make(map[string][]netip.Addr, len(configured))
+	for name, addrs := range configured {
+		key := NormalizeHost(name)
+		for _, a := range addrs {
+			out[key] = append(out[key], a.Unmap())
+		}
+	}
+	return out
+}
+
+// RunDeniedHostRefresh repeats RefreshDeniedHosts every interval until ctx
+// ends, so a platform host that moves is denied at its new address.
+func (r *Resolver) RunDeniedHostRefresh(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := r.RefreshDeniedHosts(ctx); err != nil {
+				slog.Warn("oidcdiscovery: platform host refresh kept the known addresses", "err", err)
+			}
+		}
+	}
+}
+
+// LogHost returns the host name of raw for a log field, or "" when raw does
+// not parse. It never returns user info, a path or a query.
+func LogHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // NormalizeHost returns host in the form used to compare platform hosts:

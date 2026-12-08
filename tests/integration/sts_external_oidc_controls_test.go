@@ -129,7 +129,7 @@ func TestSTSExternalOIDC_LocalNamespace(t *testing.T) {
 		provider, err := register(issuer, eksControlAudience, strings.Repeat("0", 40))
 		require.NoError(t, err)
 		roleARN := exchangeAndRead(t, gw, tenant, accountID, "local-removed-reader", aws.StringValue(provider.OpenIDConnectProviderArn),
-			issuer, eksControlAudience, "system:serviceaccount:default:reader", eksToken(key, issuer))
+			issuer, eksControlAudience, "system:serviceaccount:default:reader", eksToken(key, issuer), strings.TrimPrefix(issuer, "https://"))
 
 		removeClusterOIDC(t, gw, accountID, "removed", false)
 		out, err := assumeWebIdentity(t, gw, roleARN, eksToken(key, issuer))
@@ -148,7 +148,7 @@ func TestSTSExternalOIDC_LocalNamespace(t *testing.T) {
 		provider, err := register(idp.issuer, externalOIDCAudience, idp.thumbprint)
 		require.NoError(t, err, "external issuer with a local cluster's path")
 		exchangeAndRead(t, gw, tenant, accountID, "shared-path-reader", aws.StringValue(provider.OpenIDConnectProviderArn), idp.issuer,
-			externalOIDCAudience, externalOIDCSubject, signWebIdentity(t, jwt.SigningMethodRS256, idp.key, idp.issuer, externalOIDCAudience, externalOIDCSubject))
+			externalOIDCAudience, externalOIDCSubject, signWebIdentity(t, jwt.SigningMethodRS256, idp.key, idp.issuer, externalOIDCAudience, externalOIDCSubject), idp.issuer)
 		require.Positive(t, network.Load(), "the external issuer was fetched")
 	})
 }
@@ -242,6 +242,12 @@ func TestSTSExternalOIDC_ThumbprintRotation(t *testing.T) {
 		})
 		requireAWSErrorCode(t, err, awserrors.ErrorIAMNoSuchEntity)
 		require.NoError(t, create(strings.Repeat("0", 40)), "a well-formed pin on a root-trusted endpoint")
+
+		// The same issuer under another account's ARN does not reach this account's record.
+		requireAWSErrorCode(t, setPins(other.IAM, oldPin), awserrors.ErrorIAMNoSuchEntity)
+		otherARN := "arn:aws:iam::" + tenantAccountID(t, other) + ":oidc-provider/" + strings.TrimPrefix(idp.issuer, "https://")
+		require.Equal(t, []string{strings.Repeat("0", 40)}, oidcPins(t, other.IAM, otherARN))
+		require.Equal(t, []string{newPin}, oidcPins(t, tenant.IAM, providerARN))
 	})
 }
 
@@ -296,6 +302,30 @@ func TestSTSExternalOIDC_AudienceAndFetchControls(t *testing.T) {
 		out, err = assumeWebIdentity(t, gw, readerARN, azpToken)
 		require.NoError(t, err)
 		require.Equal(t, registered, aws.StringValue(out.Audience))
+		require.Equal(t, idp.issuer, aws.StringValue(out.Provider), "the full verified issuer")
+	})
+
+	t.Run("OriginalAudienceDenyWins", func(t *testing.T) {
+		hostPath := strings.TrimPrefix(idp.issuer, "https://")
+		trust := `{"Version":"2012-10-17","Statement":[` +
+			`{"Effect":"Allow","Principal":{"Federated":"` + providerARN + `"},"Action":"sts:AssumeRoleWithWebIdentity",` +
+			`"Condition":{"StringEquals":{"` + hostPath + `:aud":"` + registered + `","` + hostPath + `:sub":"` + externalOIDCSubject + `"}}},` +
+			`{"Effect":"Deny","Principal":{"Federated":"` + providerARN + `"},"Action":"sts:AssumeRoleWithWebIdentity",` +
+			`"Condition":{"StringEquals":{"` + hostPath + `:oaud":"raw-audience"}}}]}`
+		role, err := tenant.IAM.CreateRole(&iam.CreateRoleInput{RoleName: aws.String("oaud-deny"), AssumeRolePolicyDocument: aws.String(trust)})
+		require.NoError(t, err)
+		out, err := assumeWebIdentity(t, gw, aws.StringValue(role.Role.Arn), token(jwt.MapClaims{"aud": "raw-audience", "azp": registered}))
+		requireAWSErrorCode(t, err, awserrors.ErrorAccessDenied)
+		require.Nil(t, out.Credentials)
+	})
+
+	t.Run("UnregisteredIssuerStartsNoFetch", func(t *testing.T) {
+		before := idp.requests.Load()
+		claims := jwt.MapClaims{"aud": registered, "iss": idp.issuer + "-other", "sub": externalOIDCSubject}
+		out, err := assumeWebIdentity(t, gw, readerARN, signWebIdentityClaims(t, jwt.SigningMethodRS256, idp.key, claims))
+		requireAWSErrorCode(t, err, awserrors.ErrorInvalidIdentityToken)
+		require.Nil(t, out.Credentials)
+		require.Equal(t, before, idp.requests.Load(), "an issuer with no provider record is not fetched")
 	})
 
 	t.Run("UnreachableKeySet", func(t *testing.T) {

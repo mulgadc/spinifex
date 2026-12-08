@@ -88,7 +88,7 @@ func (s *IAMServiceImpl) checkOIDCProviderIssuer(ctx context.Context, issuer str
 	if s.externalOIDC == nil || s.localOIDC.Clusters == nil {
 		// STS verifies tokens only from Spinifex EKS issuers here, so refuse any other.
 		if _, _, err := ParseEKSIssuerURL(issuer); err != nil {
-			slog.Debug("CreateOpenIDConnectProvider: issuer not cluster-local", "url", issuer, "err", err)
+			slog.Debug("CreateOpenIDConnectProvider: issuer not cluster-local", "host", oidcdiscovery.LogHost(issuer), "err", err)
 			return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
 				"The specified value for url is invalid: only Spinifex EKS cluster issuers are supported, because tokens from other issuers cannot be verified: %v", err)
 		}
@@ -117,7 +117,7 @@ func (s *IAMServiceImpl) checkOIDCProviderIssuer(ctx context.Context, issuer str
 
 	provider, err := s.externalOIDC.Resolve(ctx, issuer, thumbprints)
 	if err != nil {
-		slog.Info("CreateOpenIDConnectProvider: external issuer refused", "url", issuer, "err", err)
+		slog.Info("CreateOpenIDConnectProvider: external issuer refused", "host", oidcdiscovery.LogHost(issuer), "err", err)
 		if errors.Is(err, oidcdiscovery.ErrUnreachable) {
 			return nil, errors.New(awserrors.ErrorIAMOpenIDIdPCommunication)
 		}

@@ -33,6 +33,9 @@ type webIdentityContext struct {
 
 	// audience holds the JWT `aud` values; a StringEquals condition matches if any entry equals the expected value.
 	audience []string
+
+	// rawAudience is the verified `aud` claim, which `{issuer}:oaud` matches.
+	rawAudience []string
 }
 
 // evalTrustPolicyForWebIdentity evaluates an AssumeRoleWithWebIdentity trust policy.
@@ -61,6 +64,13 @@ func evalTrustPolicyForWebIdentity(docJSON string, identity webIdentityContext) 
 
 	for _, stmt := range doc.Statement {
 		if stmt.Effect != iamdomain.PolicyEffectAllow {
+			continue
+		}
+		// A stored statement written before the subject check grants nothing.
+		if iamdomain.CheckSharedIssuerSubject(stmt) != nil {
+			if denial.reason == denyReasonNoStatement {
+				denial = &trustPolicyDeniedError{reason: denyReasonSubjectOpen}
+			}
 			continue
 		}
 		matched, cd, err := matchWebIdentityStatement(stmt.Action, stmt.Principal, stmt.Condition, identity)
@@ -148,6 +158,7 @@ const (
 	denyReasonExplicitDeny  = "explicit deny"
 	denyReasonCondMismatch  = "condition value mismatch"
 	denyReasonCondUnsupport = "condition operator or key unsupported"
+	denyReasonSubjectOpen   = "shared issuer subject not limited"
 )
 
 // trustPolicyDeniedError is the AccessDenied error carrying why, for logs only; the API response is unchanged.
@@ -172,7 +183,7 @@ func webIdentityHostPath(issuer string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(issuer, "https://"), "/")
 }
 
-// conditionsHold evaluates a Condition block: StringEquals and StringLike on {issuer}:sub and {issuer}:aud.
+// conditionsHold evaluates a Condition block: StringEquals and StringLike on {issuer}:sub, :aud and :oaud.
 // The issuer is the host-path (AWS form) or the scheme-prefixed legacy form; no Condition = grant.
 // Values under one key are OR'd; keys and operators are AND'd. Anything unrecognised fails closed.
 func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, condDenial) {
@@ -186,6 +197,7 @@ func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, con
 	hostPath := webIdentityHostPath(identity.issuer)
 	subKeys := []string{hostPath + ":sub", "https://" + hostPath + ":sub"}
 	audKeys := []string{hostPath + ":aud", "https://" + hostPath + ":aud"}
+	oaudKeys := []string{hostPath + ":oaud", "https://" + hostPath + ":oaud"}
 	for op, kv := range ops {
 		var match func(want, got []string) bool
 		switch op {
@@ -209,6 +221,10 @@ func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, con
 				}
 			case slices.Contains(audKeys, key):
 				if !match(expected, identity.audience) {
+					return false, condDenial{operator: op, key: key}
+				}
+			case slices.Contains(oaudKeys, key):
+				if !match(expected, identity.rawAudience) {
 					return false, condDenial{operator: op, key: key}
 				}
 			default:

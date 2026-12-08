@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,8 +44,11 @@ type Config struct {
 	// Denied adds platform control prefixes to the built-in non-public ranges.
 	Denied []netip.Prefix
 	// DeniedHosts names platform control hosts. A fetch to one of them, or to
-	// an address one of them resolves to at dial time, is refused.
+	// an address RefreshDeniedHosts has resolved one of them to, is refused.
 	DeniedHosts []string
+	// DeniedHostAddrs gives configured addresses of a named host. They are its
+	// known addresses until the name first resolves.
+	DeniedHostAddrs map[string][]netip.Addr
 	// LookupNetIP resolves a host name; nil uses net.DefaultResolver.
 	LookupNetIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	// DialContext opens a connection to an already checked IP address and port.
@@ -64,6 +68,8 @@ type Resolver struct {
 	roots       *x509.CertPool
 	denied      []netip.Prefix
 	deniedHosts []string
+	deniedMu    sync.RWMutex
+	deniedAddrs map[string][]netip.Addr
 	lookupHost  func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	dial        func(ctx context.Context, network, addr string) (net.Conn, error)
 	timeout     time.Duration
@@ -78,6 +84,7 @@ func New(cfg Config) *Resolver {
 		roots:       cfg.Roots,
 		denied:      append([]netip.Prefix(nil), cfg.Denied...),
 		deniedHosts: normalizeHosts(cfg.DeniedHosts),
+		deniedAddrs: knownHostAddrs(cfg.DeniedHostAddrs),
 		lookupHost:  cfg.LookupNetIP,
 		dial:        cfg.DialContext,
 		timeout:     cfg.Timeout,
@@ -137,7 +144,7 @@ func (r *Resolver) Resolve(ctx context.Context, issuer string, thumbprints []str
 		return nil, fmt.Errorf("%w: discovery document: %w", ErrInvalidMetadata, err)
 	}
 	if doc.Issuer != issuer {
-		return nil, fmt.Errorf("%w: discovery issuer %q does not equal %q", ErrInvalidMetadata, doc.Issuer, issuer)
+		return nil, fmt.Errorf("%w: discovery issuer does not equal %q", ErrInvalidMetadata, issuer)
 	}
 	jwksURL, err := httpsURL(doc.JWKSURI)
 	if err != nil {
@@ -178,10 +185,11 @@ func discoveryURLFor(issuer string) (*url.URL, error) {
 func httpsURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, err
+		// The parse error repeats the whole URL, which can hold a credential.
+		return nil, errors.New("not a valid URL")
 	}
 	if u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-		return nil, fmt.Errorf("%q is not an https URL with a host and no user info", raw)
+		return nil, errors.New("not an https URL with a host and no user info")
 	}
 	return u, nil
 }
@@ -220,7 +228,7 @@ func (r *Resolver) fetch(ctx context.Context, u *url.URL, pins []string, limit i
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, EndpointTLS{}, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+		return nil, EndpointTLS{}, fmt.Errorf("%w: %s: request not valid", ErrInvalidMetadata, u.Hostname())
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
@@ -231,30 +239,34 @@ func (r *Resolver) fetch(ctx context.Context, u *url.URL, pins []string, limit i
 
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode >= http.StatusInternalServerError {
-			return nil, EndpointTLS{}, fmt.Errorf("%w: %s returned %d", ErrUnreachable, u.Host, resp.StatusCode)
+			return nil, EndpointTLS{}, fmt.Errorf("%w: %s returned %d", ErrUnreachable, u.Hostname(), resp.StatusCode)
 		}
-		return nil, EndpointTLS{}, fmt.Errorf("%w: %s returned %d", ErrInvalidMetadata, u.Host, resp.StatusCode)
+		return nil, EndpointTLS{}, fmt.Errorf("%w: %s returned %d", ErrInvalidMetadata, u.Hostname(), resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, EndpointTLS{}, fmt.Errorf("%w: read %s: %w", ErrUnreachable, u.Host, err)
+		return nil, EndpointTLS{}, fmt.Errorf("%w: read %s failed", ErrUnreachable, u.Hostname())
 	}
 	if int64(len(body)) > limit {
-		return nil, EndpointTLS{}, fmt.Errorf("%w: %s response exceeds %d bytes", ErrInvalidMetadata, u.Host, limit)
+		return nil, EndpointTLS{}, fmt.Errorf("%w: %s response exceeds %d bytes", ErrInvalidMetadata, u.Hostname(), limit)
 	}
 	return body, verifier.result, nil
 }
 
 // classifyTransportError keeps trust and egress refusals distinct from an
-// endpoint that cannot be reached.
+// endpoint that cannot be reached. It names only the host and never the
+// nested error, which repeats the request URL and its signed query.
 func classifyTransportError(u *url.URL, err error) error {
+	host := u.Hostname()
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return fmt.Errorf("%w: %s: certificate not verified", ErrUntrusted, host)
+	}
 	switch {
-	case errors.Is(err, ErrEgressDenied), errors.Is(err, ErrUntrusted), errors.Is(err, ErrUnreachable):
-		return fmt.Errorf("%s: %w", u.Host, err)
+	case errors.Is(err, ErrUntrusted):
+		return fmt.Errorf("%w: %s", ErrUntrusted, host)
+	case errors.Is(err, ErrEgressDenied):
+		return fmt.Errorf("%w: %s", ErrEgressDenied, host)
 	default:
-		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-			return fmt.Errorf("%w: %s: %w", ErrUntrusted, u.Host, err)
-		}
-		return fmt.Errorf("%w: %s: %w", ErrUnreachable, u.Host, err)
+		return fmt.Errorf("%w: %s", ErrUnreachable, host)
 	}
 }

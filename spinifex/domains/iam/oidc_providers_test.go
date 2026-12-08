@@ -323,4 +323,13 @@ func TestUpdateOpenIDConnectProviderThumbprint(t *testing.T) {
 		ThumbprintList:           aws.StringSlice([]string{newPin}),
 	})
 	require.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIAMNoSuchEntity), "unknown provider: %v", err)
+
+	hostPath, err := OIDCProviderHostPathFromARN(aws.StringValue(arn))
+	require.NoError(t, err)
+	_, err = svc.UpdateOpenIDConnectProviderThumbprint(testAccountID, &iam.UpdateOpenIDConnectProviderThumbprintInput{
+		OpenIDConnectProviderArn: aws.String(OIDCProviderARN("999999999999", hostPath)),
+		ThumbprintList:           aws.StringSlice([]string{oldPin}),
+	})
+	require.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIAMNoSuchEntity), "another account's ARN: %v", err)
+	assert.Equal(t, []string{newPin}, pins(), "an ARN for another account leaves the pins unchanged")
 }

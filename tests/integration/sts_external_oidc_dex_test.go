@@ -70,7 +70,7 @@ func TestSTSExternalOIDC_DexBrowserProof(t *testing.T) {
 	require.NoError(t, err, "Dex provider registration")
 	providerARN := aws.StringValue(provider.OpenIDConnectProviderArn)
 
-	roleARN := exchangeAndRead(t, gw, tenant, accountID, "dex-proof-reader", providerARN, issuer, clientID, subject, token)
+	roleARN := exchangeAndRead(t, gw, tenant, accountID, "dex-proof-reader", providerARN, issuer, clientID, subject, token, issuer)
 	t.Logf("proof: exchange and DescribeRegions allowed as arn:aws:sts::%s:assumed-role/dex-proof-reader/oidc-proof", accountID)
 
 	t.Run("RolePolicyDeniesOtherAction", func(t *testing.T) {

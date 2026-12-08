@@ -447,16 +447,19 @@ func TestResolve_NamedPlatformHostsRefused(t *testing.T) {
 	type setup struct {
 		deniedHosts []string
 		platformIP  string
+		configured  string
 		discAccepts int64
 		noLookup    bool
 		wantErr     error
 	}
 	cases := map[string]setup{
-		"issuer host named":           {deniedHosts: []string{strings.ToUpper(idpHost) + "."}, noLookup: true, wantErr: ErrEgressDenied},
-		"key host resolves to it":     {deniedHosts: []string{platform}, platformIP: "8.8.4.4", discAccepts: 1, wantErr: ErrEgressDenied},
-		"platform name unresolved":    {deniedHosts: []string{platform}, wantErr: ErrEgressDenied},
-		"platform name elsewhere":     {deniedHosts: []string{platform}, platformIP: "9.9.9.9", discAccepts: 1},
-		"platform IP literal skipped": {deniedHosts: []string{"9.9.9.9"}, discAccepts: 1},
+		"issuer host named":            {deniedHosts: []string{strings.ToUpper(idpHost) + "."}, noLookup: true, wantErr: ErrEgressDenied},
+		"key host resolves to it":      {deniedHosts: []string{platform}, platformIP: "8.8.4.4", discAccepts: 1, wantErr: ErrEgressDenied},
+		"platform name never resolved": {deniedHosts: []string{platform}, wantErr: ErrEgressDenied},
+		"unresolved with config addr":  {deniedHosts: []string{platform}, configured: "9.9.9.9", discAccepts: 1},
+		"config addr is the key host":  {deniedHosts: []string{platform}, configured: "8.8.4.4", discAccepts: 1, wantErr: ErrEgressDenied},
+		"platform name elsewhere":      {deniedHosts: []string{platform}, platformIP: "9.9.9.9", discAccepts: 1},
+		"platform IP literal skipped":  {deniedHosts: []string{"9.9.9.9"}, discAccepts: 1},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -469,7 +472,14 @@ func TestResolve_NamedPlatformHostsRefused(t *testing.T) {
 			if c.platformIP != "" {
 				n.place(platform, c.platformIP, nil)
 			}
-			r := n.resolver(poolOf(p.root), func(cfg *Config) { cfg.DeniedHosts = c.deniedHosts })
+			r := n.resolver(poolOf(p.root), func(cfg *Config) {
+				cfg.DeniedHosts = c.deniedHosts
+				if c.configured != "" {
+					cfg.DeniedHostAddrs = map[string][]netip.Addr{platform: {netip.MustParseAddr(c.configured)}}
+				}
+			})
+			_ = r.RefreshDeniedHosts(context.Background())
+			before := n.lookupCount()
 
 			_, err := r.Resolve(context.Background(), issuer, nil)
 			if c.wantErr != nil {
@@ -481,10 +491,100 @@ func TestResolve_NamedPlatformHostsRefused(t *testing.T) {
 			}
 			assert.Equal(t, c.discAccepts, disc.accepts.Load())
 			if c.noLookup {
-				assert.Zero(t, n.lookupCount(), "a named platform host is refused before resolution")
+				assert.Equal(t, before, n.lookupCount(), "a named platform host is refused before resolution")
+			} else {
+				assert.LessOrEqual(t, n.lookupCount()-before, 2, "a fetch resolves only the issuer and key hosts")
 			}
 		})
 	}
+}
+
+// A platform host keeps its known addresses denied when DNS for it later
+// fails, and a fetch makes no lookup of platform host names.
+func TestResolve_DeniedHostAddressesSurviveDNSFailure(t *testing.T) {
+	p := newPKI(t, "public")
+	const platform = "gw.platform.test"
+	disc := startEndpoint(t, newLeaf(t, idpHost, p.upper, nil), p.upper)
+	keys := startEndpoint(t, newLeaf(t, keysHost, p.upper, nil), p.upper)
+	serveProvider(t, disc, keys, "https://"+keysHost+"/jwks", rsaJWK(t, "rsa-1"))
+	n := newNetwork()
+	n.place(idpHost, "8.8.8.8", disc)
+	n.place(keysHost, "8.8.4.4", keys)
+	n.place(platform, "8.8.4.4", nil)
+	r := n.resolver(poolOf(p.root), func(cfg *Config) { cfg.DeniedHosts = []string{platform} })
+	require.NoError(t, r.RefreshDeniedHosts(context.Background()))
+
+	delete(n.addrs, platform)
+	require.Error(t, r.RefreshDeniedHosts(context.Background()), "the failed lookup is reported")
+	before := n.lookupCount()
+
+	_, err := r.Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrEgressDenied)
+	assert.Zero(t, keys.accepts.Load(), "the known platform address stays denied")
+	assert.Equal(t, 2, n.lookupCount()-before, "only the issuer and key hosts are resolved")
+}
+
+// A refresh that works replaces a platform host's known addresses, so an
+// address the host has left is no longer denied.
+func TestResolve_DeniedHostAddressesReplacedOnRefresh(t *testing.T) {
+	p := newPKI(t, "public")
+	const platform = "gw.platform.test"
+	disc := startEndpoint(t, newLeaf(t, idpHost, p.upper, nil), p.upper)
+	keys := startEndpoint(t, newLeaf(t, keysHost, p.upper, nil), p.upper)
+	serveProvider(t, disc, keys, "https://"+keysHost+"/jwks", rsaJWK(t, "rsa-1"))
+	n := newNetwork()
+	n.place(idpHost, "8.8.8.8", disc)
+	n.place(keysHost, "8.8.4.4", keys)
+	n.place(platform, "8.8.4.4", nil)
+	r := n.resolver(poolOf(p.root), func(cfg *Config) { cfg.DeniedHosts = []string{platform} })
+	require.NoError(t, r.RefreshDeniedHosts(context.Background()))
+	_, err := r.Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrEgressDenied)
+
+	delete(n.addrs, platform)
+	n.place(platform, "9.9.9.9", nil)
+	require.NoError(t, r.RefreshDeniedHosts(context.Background()))
+	_, err = r.Resolve(context.Background(), issuer, nil)
+	require.NoError(t, err, "the old address is released after the host moves")
+}
+
+// A failed fetch names only the host: a jwks_uri query can hold a credential.
+func TestResolve_ErrorsOmitURLQuery(t *testing.T) {
+	p := newPKI(t, "public")
+	disc := startEndpoint(t, newLeaf(t, idpHost, p.upper, nil), p.upper)
+	const secret = "X-Amz-Signature=c2VjcmV0LXNpZ25hdHVyZQ"
+	disc.serveJSON("/tenant/.well-known/openid-configuration", map[string]any{
+		"issuer": issuer, "jwks_uri": "https://" + keysHost + ":8443/jwks?" + secret,
+	})
+	n := newNetwork()
+	n.place(idpHost, "8.8.8.8", disc)
+	n.place(keysHost, "8.8.4.4", nil)
+
+	_, err := n.resolver(poolOf(p.root), nil).Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrUnreachable)
+	assert.NotContains(t, err.Error(), "Signature")
+	assert.NotContains(t, err.Error(), "/jwks")
+	assert.NotContains(t, err.Error(), "8443")
+	assert.Contains(t, err.Error(), keysHost)
+}
+
+// A jwks_uri that does not parse is refused without its text, which can hold
+// a credential in the query.
+func TestResolve_MalformedKeySetURLOmitted(t *testing.T) {
+	p := newPKI(t, "public")
+	disc := startEndpoint(t, newLeaf(t, idpHost, p.upper, nil), p.upper)
+	const secret = "X-Amz-Signature=c2VjcmV0LXNpZ25hdHVyZQ"
+	disc.serveJSON("/tenant/.well-known/openid-configuration", map[string]any{
+		"issuer": issuer, "jwks_uri": "https://" + keysHost + "/%zz/jwks?" + secret,
+	})
+	n := newNetwork()
+	n.place(idpHost, "8.8.8.8", disc)
+
+	_, err := n.resolver(poolOf(p.root), nil).Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrInvalidMetadata)
+	assert.NotContains(t, err.Error(), "Signature")
+	assert.NotContains(t, err.Error(), "%zz")
+	assert.NotContains(t, err.Error(), keysHost)
 }
 
 func TestResolve_MetadataChecks(t *testing.T) {
@@ -620,4 +720,9 @@ func TestResolve_RejectingPlatformRootIgnoresPin(t *testing.T) {
 			require.ErrorIs(t, err, ErrUntrusted)
 		})
 	}
+}
+
+func TestLogHost(t *testing.T) {
+	assert.Equal(t, "idp.example.test", LogHost("https://user:pw@idp.example.test:8443/t?X-Amz-Signature=s#f"))
+	assert.Empty(t, LogHost("https://idp.example.test/%zz?X-Amz-Signature=s"))
 }

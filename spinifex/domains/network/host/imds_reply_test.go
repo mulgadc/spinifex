@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -53,14 +54,88 @@ func TestInstallTapReplyRouting(t *testing.T) {
 		"ip route replace default via " + imdsReplyNexthop + " dev " + d.Endpoint + " onlink table " + table,
 		// Static neigh so the kernel emits without ARPing the secure bridge.
 		"ip neigh replace " + imdsReplyNexthop + " lladdr " + d.GuestMAC + " dev " + d.Endpoint + " nud permanent",
-		// del-before-add keeps exactly one oif rule selecting the per-tap table.
-		"ip rule del oif " + d.Endpoint + " lookup " + table,
+		// No rule listed, so one oif rule selecting the per-tap table is added.
 		"ip rule add oif " + d.Endpoint + " lookup " + table,
 	}
 	for _, w := range want {
 		if !s.called(w) {
 			t.Errorf("missing command:\n  %q\ncalls: %v", w, s.calls)
 		}
+	}
+}
+
+// replyRuleStub answers the route and neigh commands and lists rules.
+func replyRuleStub(rules string) *stubRunner {
+	s := newStubRunner()
+	s.expect("ip route", nil, nil)
+	s.expect("ip neigh", nil, nil)
+	s.expect("ip rule show", []byte(rules), nil)
+	return s
+}
+
+func TestInstallTapReplyRoutingKeepsCorrectRule(t *testing.T) {
+	d := testDatapath()
+	table := strconv.Itoa(imdsReplyTable(d.Endpoint))
+	s := replyRuleStub("0:\tfrom all lookup local\n" +
+		"32764:\tfrom all oif " + d.Endpoint + " lookup " + table + "\n" +
+		"32766:\tfrom all lookup main\n")
+	if err := InstallTapReplyRouting(context.Background(), s, d); err != nil {
+		t.Fatalf("InstallTapReplyRouting: %v", err)
+	}
+	if s.called("ip rule del") || s.called("ip rule add") {
+		t.Errorf("a correct reply rule must stay in place; calls: %v", s.calls)
+	}
+}
+
+func TestInstallTapReplyRoutingReplacesWrongAndDuplicateRules(t *testing.T) {
+	d := testDatapath()
+	table := strconv.Itoa(imdsReplyTable(d.Endpoint))
+	s := replyRuleStub("32762:\tfrom all oif " + d.Endpoint + " lookup 999\n" +
+		"32763:\tfrom all oif " + d.Endpoint + " lookup " + table + "\n" +
+		"32764:\tfrom all oif " + d.Endpoint + " lookup " + table + "\n" +
+		"32765:\tfrom all oif ime-other lookup 999\n")
+	s.expect("ip rule del", nil, nil)
+	if err := InstallTapReplyRouting(context.Background(), s, d); err != nil {
+		t.Fatalf("InstallTapReplyRouting: %v", err)
+	}
+	want := []string{
+		"ip rule show",
+		"ip rule del pref 32762 oif " + d.Endpoint,
+		"ip rule del pref 32764 oif " + d.Endpoint,
+	}
+	got := s.calls[len(s.calls)-len(want):]
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("rule commands = %v, want %v", got, want)
+	}
+}
+
+func TestInstallTapReplyRoutingAddsMissingRule(t *testing.T) {
+	d := testDatapath()
+	table := strconv.Itoa(imdsReplyTable(d.Endpoint))
+	s := replyRuleStub("32764:\tfrom all oif " + d.Endpoint + " lookup 999\n")
+	s.expect("ip rule add", nil, nil)
+	s.expect("ip rule del", nil, nil)
+	if err := InstallTapReplyRouting(context.Background(), s, d); err != nil {
+		t.Fatalf("InstallTapReplyRouting: %v", err)
+	}
+	add := cmdIndex(s.calls, "ip rule add oif "+d.Endpoint+" lookup "+table)
+	del := cmdIndex(s.calls, "ip rule del pref 32764 oif "+d.Endpoint)
+	if add < 0 || del < 0 || add >= del {
+		t.Errorf("the correct rule must be added before the stale one is deleted: add=%d del=%d; calls: %v", add, del, s.calls)
+	}
+}
+
+func TestInstallTapReplyRoutingFailedAddKeepsExistingRule(t *testing.T) {
+	d := testDatapath()
+	s := replyRuleStub("32764:\tfrom all oif " + d.Endpoint + " lookup 999\n")
+	s.expect("ip rule add", nil, errors.New("RTNETLINK answers: No buffer space available"))
+	s.expect("ip rule del", nil, nil)
+	err := InstallTapReplyRouting(context.Background(), s, d)
+	if err == nil || !strings.Contains(err.Error(), "install IMDS reply rule") {
+		t.Fatalf("expected the add failure, got %v", err)
+	}
+	if s.called("ip rule del") {
+		t.Errorf("a failed add must not delete the existing rule; calls: %v", s.calls)
 	}
 }
 

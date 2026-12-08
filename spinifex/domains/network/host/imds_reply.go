@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // imdsReplyNexthop is a synthetic, host-only next-hop for the per-tap reply route.
@@ -47,13 +49,46 @@ func InstallTapReplyRouting(ctx context.Context, r Runner, d IMDSTapDatapath) er
 		return fmt.Errorf("install IMDS reply neigh (endpoint %s): %w", d.Endpoint, err)
 	}
 
-	// `ip rule add` appends duplicates, so delete any prior rule for this endpoint
-	// before adding exactly one. del-by-selector matches our rule uniquely (oif).
-	_, _ = r.Run(ctx, "ip", "rule", "del", "oif", d.Endpoint, "lookup", table)
-	if _, err := r.Run(ctx, "ip", "rule", "add", "oif", d.Endpoint, "lookup", table); err != nil {
-		return fmt.Errorf("install IMDS reply rule (oif %s table %s): %w", d.Endpoint, table, err)
+	if err := ensureTapReplyRule(ctx, r, d.Endpoint, table); err != nil {
+		return err
 	}
 	slog.Info("IMDS tap reply routing installed", "endpoint", d.Endpoint, "table", table)
+	return nil
+}
+
+// ensureTapReplyRule keeps one correct oif rule for the endpoint. A correct rule
+// stays in place, so a running guest's replies never lose their route; the new
+// rule is added before any stale one is deleted.
+func ensureTapReplyRule(ctx context.Context, r Runner, endpoint, table string) error {
+	out, err := r.Run(ctx, "ip", "rule", "show")
+	if err != nil {
+		return fmt.Errorf("list ip rules: %s: %w", string(out), err)
+	}
+	want := "from all oif " + endpoint + " lookup " + table
+	kept := false
+	var stale []string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		pref, sel, ok := strings.Cut(line, ":")
+		fields := strings.Fields(sel)
+		if i := slices.Index(fields, "oif"); !ok || i < 0 || i+1 >= len(fields) || fields[i+1] != endpoint {
+			continue
+		}
+		if !kept && strings.Join(fields, " ") == want {
+			kept = true
+			continue
+		}
+		stale = append(stale, strings.TrimSpace(pref))
+	}
+	if !kept {
+		if _, err := r.Run(ctx, "ip", "rule", "add", "oif", endpoint, "lookup", table); err != nil {
+			return fmt.Errorf("install IMDS reply rule (oif %s table %s): %w", endpoint, table, err)
+		}
+	}
+	for _, pref := range stale {
+		if out, err := r.Run(ctx, "ip", "rule", "del", "pref", pref, "oif", endpoint); err != nil {
+			return fmt.Errorf("remove stale IMDS reply rule (oif %s pref %s): %s: %w", endpoint, pref, string(out), err)
+		}
+	}
 	return nil
 }
 

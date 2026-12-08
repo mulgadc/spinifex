@@ -192,6 +192,7 @@ The create/describe/connect path against a live cluster: a DB VM that actually b
 - **`bedrock`** — `ListFoundationModels`/`GetFoundationModel` against a running cluster. Wire-format parity is unit-tested, not here.
   - `TestConverseSelfHost` and `TestInvokeModelSelfHost` drive real inference through a self-hosted model. They skip unless `OCHRE_E2E_SELFHOST=1`, which needs a GPU host with the model's weights staged so the runtime can start its endpoint. `bedrock` is in none of the suite sets above.
 - **`ddil`** — Denied, Disrupted, Intermittent, Limited network scenarios.
+- **The tofu-examples cell is the only browser-flow evidence for bucket CORS.** The `s3-webapp` workbook sets a rule with `aws_s3_bucket_cors_configuration`, `get-bucket-cors` must return its origin, and the second plan must be clean. Then `curl` sends what a page on that origin sends: a preflight, a presigned `PUT`, a signed `GET` and a `GET` of an absent key. Each must carry `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Vary: Origin`. A preflight and a presigned `PUT` from an origin that no rule allows must carry no CORS header.
 - **`teardown`** — sweeps leftovers.
 - **`harness`** — shared primitives, not a suite. `harness/vpc_egress.go` carries the VPC/subnet/IGW/NAT-gateway fixtures the egress scenarios build on.
 

@@ -525,6 +525,107 @@ dump_s3_webapp_guest() {
         sed "s|^|    |" || log "  s3-webapp: guest SSH unreachable for the unit status"
 }
 
+hmac_sha256() {
+    printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "$1" | awk '{print $NF}'
+}
+
+# s3_presign_put prints a presigned PUT URL, as a page that uploads straight to
+# a bucket is given one. The CLI presigns only GET, so this signs the query
+# itself (SigV4, UNSIGNED-PAYLOAD).
+s3_presign_put() {
+    local host="$1" bucket="$2" key="$3" region="$4" ak="$5" sk="$6"
+    local now day scope query creq sts kd part
+    now=$(date -u +%Y%m%dT%H%M%SZ)
+    day=${now%%T*}
+    scope="${day}/${region}/s3/aws4_request"
+    query="X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=${ak}%2F${scope//\//%2F}"
+    query+="&X-Amz-Date=${now}&X-Amz-Expires=300&X-Amz-SignedHeaders=host"
+    creq=$(printf 'PUT\n/%s/%s\n%s\nhost:%s\n\nhost\nUNSIGNED-PAYLOAD' "$bucket" "$key" "$query" "$host")
+    sts=$(printf 'AWS4-HMAC-SHA256\n%s\n%s\n%s' "$now" "$scope" "$(printf '%s' "$creq" | sha256sum | cut -d' ' -f1)")
+    kd=$(hmac_sha256 "key:AWS4${sk}" "$day")
+    for part in "$region" s3 aws4_request; do
+        kd=$(hmac_sha256 "hexkey:${kd}" "$part")
+    done
+    echo "https://${host}/${bucket}/${key}?${query}&X-Amz-Signature=$(hmac_sha256 "hexkey:${kd}" "$sts")"
+}
+
+# cors_response prints the status and lower-cased headers of one request sent
+# with the Origin header $1.
+cors_response() {
+    local origin="$1"
+    shift
+    curl -s -o /dev/null -D - --max-time 15 -H "Origin: ${origin}" "$@" | tr -d '\r' | tr '[:upper:]' '[:lower:]'
+}
+
+# expect_cors checks one response: its status, and that it carries the CORS
+# headers for $origin, or none and no Vary when $origin is empty.
+expect_cors() {
+    local step="$1" resp="$2" status="$3" origin="$4"
+    local got
+    got=$(awk 'NR==1 {print $2}' <<<"$resp")
+    if [ "$got" = "$status" ]; then
+        if [ -z "$origin" ]; then
+            ! grep -qE '^(access-control-|vary:)' <<<"$resp" && return 0
+        elif grep -qx "access-control-allow-origin: ${origin}" <<<"$resp" &&
+            grep -q '^access-control-allow-methods: .*put' <<<"$resp" &&
+            grep -q '^vary: .*origin' <<<"$resp"; then
+            return 0
+        fi
+    fi
+    log "  s3-webapp: ${step}: want ${status} with CORS headers for '${origin:-no origin}', got:"
+    sed 's|^|    |' <<<"$resp"
+    return 1
+}
+
+# assert_s3_cors_browser_flow makes the requests a page on an allowed origin
+# makes: a preflight, a presigned PUT, a signed GET and a GET of an absent key.
+# Each carries the CORS headers; an origin no rule allows gets none.
+assert_s3_cors_browser_flow() {
+    local bucket="$1" allowed="https://app.example.com" other="https://other.example.com"
+    local host="${WAN_IP}:8443" region="${CLUSTER_REGION:-ap-southeast-2}" key
+    local ak sk put_url origins resp header rc=0
+    local signed_headers="authorization,x-amz-content-sha256,x-amz-date"
+    key="cors-$(date +%s).txt"
+    ak=$(aws configure get aws_access_key_id)
+    sk=$(aws configure get aws_secret_access_key)
+    local -a sigv4=(--aws-sigv4 "aws:amz:${region}:s3" --user "${ak}:${sk}")
+
+    origins=$(aws s3api get-bucket-cors --bucket "$bucket" --endpoint-url "https://${host}" \
+        --query 'CORSRules[0].AllowedOrigins' --output text 2>&1)
+    if [ "$origins" != "$allowed" ]; then
+        log "  s3-webapp: get-bucket-cors does not return the origin Terraform set: ${origins}"
+        return 1
+    fi
+
+    put_url=$(s3_presign_put "$host" "$bucket" "$key" "$region" "$ak" "$sk")
+    expect_cors preflight "$(cors_response "$allowed" -X OPTIONS \
+        -H 'Access-Control-Request-Method: PUT' "https://${host}/${bucket}/${key}")" 200 "$allowed" || rc=1
+    expect_cors "presigned PUT" "$(cors_response "$allowed" -X PUT --data-binary cors-e2e "$put_url")" 200 "$allowed" || rc=1
+    # A browser asks first whether it may send the signed GET's SigV4 headers.
+    resp=$(cors_response "$allowed" -X OPTIONS -H 'Access-Control-Request-Method: GET' \
+        -H "Access-Control-Request-Headers: ${signed_headers}" "https://${host}/${bucket}/${key}")
+    expect_cors "signed GET preflight" "$resp" 200 "$allowed" || rc=1
+    for header in ${signed_headers//,/ }; do
+        if ! grep -qE "^access-control-allow-headers: (.*[ ,])?${header}(,|$)" <<<"$resp"; then
+            log "  s3-webapp: signed GET preflight does not allow ${header}"
+            rc=1
+        fi
+    done
+    expect_cors "signed GET" "$(cors_response "$allowed" "${sigv4[@]}" "https://${host}/${bucket}/${key}")" 200 "$allowed" || rc=1
+    expect_cors "GET of an absent key" "$(cors_response "$allowed" "${sigv4[@]}" \
+        "https://${host}/${bucket}/${key}.absent")" 404 "$allowed" || rc=1
+
+    expect_cors "preflight from another origin" "$(cors_response "$other" -X OPTIONS \
+        -H 'Access-Control-Request-Method: PUT' "https://${host}/${bucket}/${key}")" 403 "" || rc=1
+    expect_cors "presigned PUT from another origin" "$(cors_response "$other" -X PUT \
+        --data-binary cors-e2e "$put_url")" 200 "" || rc=1
+    expect_cors "signed GET from another origin" "$(cors_response "$other" "${sigv4[@]}" \
+        "https://${host}/${bucket}/${key}")" 200 "" || rc=1
+    expect_cors "GET of an absent key from another origin" "$(cors_response "$other" "${sigv4[@]}" \
+        "https://${host}/${bucket}/${key}.absent")" 404 "" || rc=1
+    return "$rc"
+}
+
 assert_s3_webapp() {
     # Prove the INSTANCE wrote to S3 with IMDS-sourced STS creds: upload a file
     # through the app (PutObject), then read it back from the listing (ListBucket
@@ -569,6 +670,8 @@ assert_s3_webapp() {
         log "  s3-webapp: bucket ${bucket} did not carry the tags Terraform set: ${tags}"
         return 1
     }
+
+    assert_s3_cors_browser_flow "$bucket"
 }
 
 # A container instance registers only after its agent has booted, read IMDS, and
@@ -708,7 +811,7 @@ assert_eks_gitops_argocd() {
 # Opt-in rather than universal: the four original workbooks were never written
 # against this assertion, and a pre-existing diff in one of them would fail a
 # suite that is otherwise reporting on something else.
-CLEAN_PLAN_WORKBOOKS=" rds-quickstart bastion-private-subnet "
+CLEAN_PLAN_WORKBOOKS=" rds-quickstart bastion-private-subnet s3-webapp "
 
 assert_clean_plan() {
     local example="$1"

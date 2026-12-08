@@ -18,7 +18,7 @@ tags:
 
 ## Overview
 
-Predastore implements **26 operations** in the S3 `2006-03-01` API model.
+Predastore implements **29 operations** in the S3 `2006-03-01` API model.
 
 ### Routed is not the same as conforming
 
@@ -35,9 +35,11 @@ Behaviour differences from S3 are measured with the `ceph/s3-tests` suite and pu
 | `CreateBucket` |
 | `CreateMultipartUpload` |
 | `DeleteBucket` |
+| `DeleteBucketCors` |
 | `DeleteBucketTagging` |
 | `DeleteObject` |
 | `DeleteObjects` |
+| `GetBucketCors` |
 | `GetBucketLocation` |
 | `GetBucketTagging` |
 | `GetBucketVersioning` |
@@ -50,6 +52,7 @@ Behaviour differences from S3 are measured with the `ceph/s3-tests` suite and pu
 | `ListObjects` |
 | `ListObjectsV2` |
 | `ListParts` |
+| `PutBucketCors` |
 | `PutBucketTagging` |
 | `PutBucketVersioning` |
 | `PutObject` |

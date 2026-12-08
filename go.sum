@@ -309,8 +309,8 @@ github.com/mulgadc/bluebottle v1.27.0 h1:c32aCmNvWLUH4PindKFz49s294cjnWAVrlOP4Iw
 github.com/mulgadc/bluebottle v1.27.0/go.mod h1:zPPbYAycNOOE/YqZ46uGKg7aA2NMMkzOyT0vQL2f2to=
 github.com/mulgadc/northstar v1.27.0 h1:k4Z9RdR0TNBNj9Ty9yHY8NRRE0rzORpAvGDCL61OLho=
 github.com/mulgadc/northstar v1.27.0/go.mod h1:ntQAJe+Fu1a0AvBRYwAgIKVE5MfKP0N+bkuXdrN2zcw=
-github.com/mulgadc/predastore v1.27.0 h1:c4607e4Dw1AQsCCj0pTFxoYuisRWbBWjSLTnw6DDGVM=
-github.com/mulgadc/predastore v1.27.0/go.mod h1:xL0NKZpMoXl2UuReG3qkV8YY7T0lMxQqaBhqjFhxjVo=
+github.com/mulgadc/predastore v1.27.1-0.20261208235507-6c42d2bc9a6f h1:BHkNMYAXZe9fl1IJAq4NyXKuOTkpLuvFaKDEGgUtNxM=
+github.com/mulgadc/predastore v1.27.1-0.20261208235507-6c42d2bc9a6f/go.mod h1:03PMFNEq5tUnthHu+LHmg8WHBMAy5Sk7yTuiGURY04I=
 github.com/mulgadc/viperblock v1.27.1-0.20261202141613-8a53e5b454c6 h1:XU+qFrK/LUsAYAoyR14rSXnPfko4LVLLeO7pX07cWQc=
 github.com/mulgadc/viperblock v1.27.1-0.20261202141613-8a53e5b454c6/go.mod h1:c2zNqt+mWuQwuE7un9EfWGkunMeriyFoQW2bPy3uSE0=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=

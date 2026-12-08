@@ -31,7 +31,7 @@ require (
 	github.com/minio/highwayhash v1.0.4
 	github.com/mulgadc/bluebottle v1.27.0
 	github.com/mulgadc/northstar v1.27.0
-	github.com/mulgadc/predastore v1.27.0
+	github.com/mulgadc/predastore v1.27.1-0.20261208235507-6c42d2bc9a6f
 	github.com/mulgadc/viperblock v1.27.1-0.20261202141613-8a53e5b454c6
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0

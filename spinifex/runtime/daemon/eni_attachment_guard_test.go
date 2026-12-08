@@ -20,6 +20,7 @@ import (
 // move a record at the exact point a writer is between its read and its write.
 type hookedKV struct {
 	jetstream.KeyValue
+
 	afterGet     func()
 	beforeUpdate func()
 	failDelete   func() error

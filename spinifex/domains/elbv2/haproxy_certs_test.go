@@ -332,3 +332,34 @@ func TestUpdateStoredConfig_PendingCertKeepsHTTPListener(t *testing.T) {
 	assert.NotContains(t, after.ConfigText, ":443")
 	assert.Empty(t, after.CertFiles)
 }
+
+// TestValidateListenerCerts_FailedReadIsServerInternal checks that only an
+// absent certificate answers CertificateNotFound. A certificate whose key
+// cannot be decrypted is a failed read and answers ServerInternal.
+func TestValidateListenerCerts_FailedReadIsServerInternal(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+
+	readerKey, err := iamdomain.GenerateMasterKey()
+	require.NoError(t, err)
+	writerKey, err := iamdomain.GenerateMasterKey()
+	require.NoError(t, err)
+	svc, err := NewELBv2ServiceImplWithNATS(nil, nc, readerKey)
+	require.NoError(t, err)
+	writer, err := acmdomain.NewStore(t.Context(), nc, writerKey)
+	require.NoError(t, err)
+	require.NoError(t, writer.PutCert(t.Context(), &acmdomain.CertRecord{
+		CertificateArn: certTestArn,
+		AccountID:      testAccountID,
+		Certificate:    "LEAF",
+		PrivateKey:     "KEY",
+	}))
+
+	err = svc.validateListenerCerts(t.Context(),
+		[]ListenerCertificate{{CertificateArn: "arn:aws:acm:ap-southeast-2:123456789012:certificate/missing"}}, testAccountID)
+	require.EqualError(t, err, awserrors.ErrorELBv2CertificateNotFound)
+
+	err = svc.validateListenerCerts(t.Context(),
+		[]ListenerCertificate{{CertificateArn: certTestArn}}, testAccountID)
+	require.EqualError(t, err, awserrors.ErrorServerInternal)
+}

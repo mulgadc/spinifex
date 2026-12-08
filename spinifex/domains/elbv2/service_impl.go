@@ -884,9 +884,15 @@ func (s *ELBv2ServiceImpl) validateListenerCerts(ctx context.Context, certs []Li
 		return nil
 	}
 	for _, c := range certs {
-		if _, err := s.resolveCertPEM(ctx, c.CertificateArn, accountID); err != nil {
+		_, err := s.resolveCertPEM(ctx, c.CertificateArn, accountID)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errCertNoMaterial) || err.Error() == awserrors.ErrorELBv2CertificateNotFound {
 			return errors.New(awserrors.ErrorELBv2CertificateNotFound)
 		}
+		slog.ErrorContext(ctx, "validateListenerCerts: read certificate failed", "certArn", c.CertificateArn, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
 	}
 	return nil
 }

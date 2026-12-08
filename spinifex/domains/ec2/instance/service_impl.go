@@ -40,6 +40,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // bytesPerGiB converts the byte sizes the launch path works in to the GiB
@@ -2781,6 +2782,24 @@ func (s *InstanceServiceImpl) StoppedInstanceNode(instanceID string) string {
 		return ""
 	}
 	return instance.LastNode
+}
+
+// StoppedInstanceConsole returns the node that last ran a stopped instance the
+// caller can see, and the console file path it wrote there. An unknown ID or
+// another account's instance is InvalidInstanceID.NotFound.
+func (s *InstanceServiceImpl) StoppedInstanceConsole(ctx context.Context, instanceID, accountID string) (lastNode, logPath string, err error) {
+	if s.stoppedStore == nil {
+		return "", "", errors.New(awserrors.ErrorServerInternal)
+	}
+	instance, err := s.stoppedStore.LoadStoppedInstance(instanceID)
+	if err != nil && !errors.Is(err, jetstream.ErrInvalidKey) {
+		slog.ErrorContext(ctx, "StoppedInstanceConsole: failed to load stopped instance", "instanceId", instanceID, "err", err)
+		return "", "", errors.New(awserrors.ErrorServerInternal)
+	}
+	if instance == nil || !IsInstanceVisible(accountID, instance.AccountID) {
+		return "", "", awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", instanceID)
+	}
+	return instance.LastNode, instance.Config.ConsoleLogPath, nil
 }
 
 // startLocalRecord answers a start for an instance this node holds locally but

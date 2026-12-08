@@ -52,6 +52,7 @@ func DescribeAccountInstancesStrict(ctx context.Context, natsConn *nats.Conn, no
 		AccountID:          accountID,
 		ExpectedResponders: len(nodeIDs),
 		Mode:               natsmsg.CollectUntilDeadline,
+		Headers:            []natsmsg.NATSHeader{{Key: natsmsg.StrictProjectionHeader, Value: "true"}},
 	})
 	if err != nil {
 		return nil, err

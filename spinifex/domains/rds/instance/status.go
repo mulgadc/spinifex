@@ -18,8 +18,6 @@ const (
 	StatusStarting  Status = "starting"
 	// No VM; the data volume and ENI are retained.
 	StatusStopped Status = "stopped"
-	// Reconciler-driven auto-recovery onto a fresh VM.
-	StatusRecovering Status = "recovering"
 	// Teardown, including the optional final snapshot.
 	StatusDeleting Status = "deleting"
 	// Terminal; the record is removed once observed.
@@ -31,20 +29,18 @@ const (
 // accepted at any point and any step can fail.
 var transitions = map[Status][]Status{
 	StatusCreating:  {StatusAvailable, StatusFailed, StatusDeleting},
-	StatusAvailable: {StatusModifying, StatusBackingUp, StatusRebooting, StatusStopping, StatusRecovering, StatusFailed, StatusDeleting},
+	StatusAvailable: {StatusModifying, StatusBackingUp, StatusRebooting, StatusStopping, StatusFailed, StatusDeleting},
 	StatusModifying: {StatusAvailable, StatusFailed, StatusDeleting},
 	// A snapshot of a stopped instance needs no quiesce and leaves it stopped, so
 	// backing-up has to be reachable from and returnable to both settled states.
-	StatusBackingUp:  {StatusAvailable, StatusStopped, StatusFailed, StatusDeleting},
-	StatusRebooting:  {StatusAvailable, StatusFailed, StatusDeleting},
-	StatusStopping:   {StatusStopped, StatusFailed, StatusDeleting},
-	StatusStopped:    {StatusStarting, StatusModifying, StatusBackingUp, StatusFailed, StatusDeleting},
-	StatusStarting:   {StatusAvailable, StatusFailed, StatusDeleting},
-	StatusRecovering: {StatusAvailable, StatusFailed, StatusDeleting},
-	// A failed instance is retried by the reconciler rather than being stuck:
-	// recovering is the reconciler's path back, available the heartbeat's, and
-	// modifying the customer's own retry of the change that failed.
-	StatusFailed:   {StatusRecovering, StatusAvailable, StatusModifying, StatusDeleting},
+	StatusBackingUp: {StatusAvailable, StatusStopped, StatusFailed, StatusDeleting},
+	StatusRebooting: {StatusAvailable, StatusFailed, StatusDeleting},
+	StatusStopping:  {StatusStopped, StatusFailed, StatusDeleting},
+	StatusStopped:   {StatusStarting, StatusModifying, StatusBackingUp, StatusFailed, StatusDeleting},
+	StatusStarting:  {StatusAvailable, StatusFailed, StatusDeleting},
+	// A failed instance is not stuck: available is the heartbeat's way back, and
+	// the customer can retry a change, reboot, stop or start it.
+	StatusFailed:   {StatusAvailable, StatusModifying, StatusRebooting, StatusStopping, StatusStarting, StatusDeleting},
 	StatusDeleting: {StatusDeleted, StatusFailed},
 	StatusDeleted:  nil,
 }

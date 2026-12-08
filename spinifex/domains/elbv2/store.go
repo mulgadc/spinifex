@@ -369,7 +369,7 @@ func (s *Store) GetTargetGroup(ctx context.Context, tgID string) (*TargetGroupRe
 func getTargetGroup(ctx context.Context, get fixtureLeaderGet, tgID string) (*TargetGroupRecord, error) {
 	entry, err := get(ctx, KeyPrefixTG+tgID)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, nil
 		}
 		return nil, err

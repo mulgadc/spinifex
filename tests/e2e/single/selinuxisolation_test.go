@@ -86,6 +86,7 @@ type svirtGuest struct {
 	id    string
 	pid   int
 	level string
+	creds []string // setpriv flags for the QEMU's uid, gid and groups
 	files []svirtTarget
 }
 
@@ -138,11 +139,11 @@ func runSELinuxGuestIsolation(t *testing.T, fix *Fixture) {
 
 	harness.Step(t, "A's label opens A's files")
 	for _, f := range a.files {
-		require.Equalf(t, probeOpened, runProbe(t, probe, labelA, f), "%s %s at A's label", f.name, f.path)
+		require.Equalf(t, probeOpened, runProbe(t, probe, labelA, a.creds, f), "%s %s at A's label", f.name, f.path)
 	}
 	harness.Step(t, "A's label cannot open B's files")
 	for _, f := range b.files {
-		require.Equalf(t, probeDenied, runProbe(t, probe, labelA, f), "%s %s at A's label", f.name, f.path)
+		require.Equalf(t, probeDenied, runProbe(t, probe, labelA, a.creds, f), "%s %s at A's label", f.name, f.path)
 	}
 
 	harness.Step(t, "stop A and restart the daemon; A's old pair cannot open A's kept files")
@@ -157,7 +158,7 @@ func runSELinuxGuestIsolation(t *testing.T, fix *Fixture) {
 		}
 		require.Equalf(t, svirtClosedLevel, svirtLevelOf(sudoOut(t, "stat", "-c", "%C", f.path)),
 			"%s of stopped guest A is not at the closed level", f.name)
-		require.Equalf(t, probeDenied, runProbe(t, probe, labelA, f), "%s %s at A's old label", f.name, f.path)
+		require.Equalf(t, probeDenied, runProbe(t, probe, labelA, a.creds, f), "%s %s at A's old label", f.name, f.path)
 	}
 
 	harness.Step(t, "the audit log holds only the denials the probes caused")
@@ -181,7 +182,7 @@ func svirtGuestFiles(t *testing.T, id string, pid int) svirtGuest {
 	vars := svirtVarsRe.FindStringSubmatch(cmdline)
 	require.NotNilf(t, vars, "guest %s QEMU has no UEFI vars.fd", id)
 
-	g := svirtGuest{id: id, pid: pid, level: m[1], files: []svirtTarget{
+	g := svirtGuest{id: id, pid: pid, level: m[1], creds: svirtCreds(t, pid), files: []svirtTarget{
 		{"volume socket", "sock", vol[1]},
 		{"vars.fd", "file", vars[1]},
 		{"console log", "file", filepath.Join(svirtRuntimeDir, "console-"+id+".log")},
@@ -242,11 +243,32 @@ func svirtProbeBinary(t *testing.T) string {
 	return dst
 }
 
-// runProbe opens target at label and returns the probe's exit code. A code
-// other than opened or denied means the probe itself did not run.
-func runProbe(t *testing.T, probe, label string, target svirtTarget) int {
+// svirtCreds returns setpriv flags for the uid, gid and groups of a process.
+func svirtCreds(t *testing.T, pid int) []string {
 	t.Helper()
-	cmd := exec.Command("sudo", "-n", "env", svirtProbeEnv+"=1", "runcon", label, probe, target.kind, target.path)
+	ids := map[string][]string{}
+	for _, line := range strings.Split(sudoOut(t, "cat", fmt.Sprintf("/proc/%d/status", pid)), "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok && (k == "Uid" || k == "Gid" || k == "Groups") {
+			ids[k] = strings.Fields(v)
+		}
+	}
+	require.NotEmptyf(t, ids["Uid"], "process %d has no Uid", pid)
+	require.NotEmptyf(t, ids["Gid"], "process %d has no Gid", pid)
+	creds := []string{"--reuid=" + ids["Uid"][0], "--regid=" + ids["Gid"][0], "--clear-groups"}
+	if len(ids["Groups"]) > 0 {
+		creds[2] = "--groups=" + strings.Join(ids["Groups"], ",")
+	}
+	return creds
+}
+
+// runProbe opens target at label with the guest QEMU's credentials, so only
+// SELinux can deny it, and returns the probe's exit code. A code other than
+// opened or denied means the probe itself did not run.
+func runProbe(t *testing.T, probe, label string, creds []string, target svirtTarget) int {
+	t.Helper()
+	args := append([]string{"-n", "env", svirtProbeEnv + "=1", "setpriv"}, creds...)
+	args = append(args, "runcon", label, probe, target.kind, target.path)
+	cmd := exec.Command("sudo", args...)
 	out, err := cmd.CombinedOutput()
 	code := 0
 	if err != nil {

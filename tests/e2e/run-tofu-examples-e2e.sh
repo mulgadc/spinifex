@@ -558,14 +558,14 @@ cors_response() {
 }
 
 # expect_cors checks one response: its status, and that it carries the CORS
-# headers for $origin, or carries none when $origin is empty.
+# headers for $origin, or none and no Vary when $origin is empty.
 expect_cors() {
     local step="$1" resp="$2" status="$3" origin="$4"
     local got
     got=$(awk 'NR==1 {print $2}' <<<"$resp")
     if [ "$got" = "$status" ]; then
         if [ -z "$origin" ]; then
-            ! grep -q '^access-control-' <<<"$resp" && return 0
+            ! grep -qE '^(access-control-|vary:)' <<<"$resp" && return 0
         elif grep -qx "access-control-allow-origin: ${origin}" <<<"$resp" &&
             grep -q '^access-control-allow-methods: .*put' <<<"$resp" &&
             grep -q '^vary: .*origin' <<<"$resp"; then

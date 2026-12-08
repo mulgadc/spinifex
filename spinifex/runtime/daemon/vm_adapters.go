@@ -15,7 +15,6 @@ import (
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
 	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	ec2volume "github.com/mulgadc/spinifex/spinifex/domains/ec2/volume"
-	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/dhcp"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/projection"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
@@ -1184,7 +1183,8 @@ func (a *instanceCleanerAdapter) DetachAndDeleteENI(instance *vm.VM) error {
 // instance.ENIId. Best-effort and idempotent per ENI: one failure is logged
 // and the sweep continues, so a partial failure never blocks the rest and a
 // re-run of terminate converges. DeleteOnTermination=false detaches only.
-// Each write applies only while the record holds the attachment listed.
+// Each write applies only while the record holds the attachment and the
+// DeleteOnTermination value listed.
 func (a *instanceCleanerAdapter) releaseAttachedENIs(instance *vm.VM) {
 	ctx := context.Background()
 	records, err := a.d.vpcService.ListInstanceENIs(instance.AccountID, instance.ID)
@@ -1197,7 +1197,7 @@ func (a *instanceCleanerAdapter) releaseAttachedENIs(instance *vm.VM) {
 	for i := range records {
 		record := &records[i]
 		eniId := record.NetworkInterfaceId
-		holds := ec2vpc.SameAttachment(record)
+		holds := listedAttachment(record)
 
 		if !deletesOnTermination(record) {
 			detached, err := a.d.vpcService.DetachENIIf(ctx, instance.AccountID, eniId, holds)

@@ -3,13 +3,16 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -21,12 +24,16 @@ import (
 type hookedKV struct {
 	jetstream.KeyValue
 
+	beforeGet    func()
 	afterGet     func()
 	beforeUpdate func()
 	failDelete   func() error
 }
 
 func (k *hookedKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if k.beforeGet != nil {
+		k.beforeGet()
+	}
 	entry, err := k.KeyValue.Get(ctx, key)
 	if k.afterGet != nil {
 		k.afterGet()
@@ -96,6 +103,8 @@ func TestENIReconciler_LeavesARecordThatChangedAfterTheSweepRead(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f, r := newReconcilerFixture(t)
+			plumber := &recordingPlumber{}
+			f.daemon.vmMgr.SetDeps(vm.Deps{NodeID: f.daemon.node, NetworkPlumber: plumber})
 			seedAttached(t, f, tc.status, 1, time.Minute, false, tc.device)
 			if tc.device {
 				// Row 3 adopts the slot from the record; drop it so adoption shows.
@@ -111,20 +120,55 @@ func TestENIReconciler_LeavesARecordThatChangedAfterTheSweepRead(t *testing.T) {
 
 			current := reattach(t, f.daemon.vpcService, testAccountID, f.eniID, f.vmInst.ID)
 
-			assert.False(t, r.reconcileENI(f.vmInst, &listed, 1, live))
+			assert.False(t, r.reconcileENI(f.vmInst, &listed, 1, live, time.Now()))
 			rec := eniStatus(t, f)
 			assert.Equal(t, current, rec.AttachmentId)
 			assert.Equal(t, "in-use", rec.Status)
 			assert.Empty(t, rec.AttachmentStatus)
 			assert.Equal(t, tc.device, f.stub.HasDevice("net-eni-1"), "the guest device must be left as it was")
 			assert.Equal(t, slotBefore, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID), "the slot must be left as it was")
+			assert.Empty(t, plumber.cleanedTaps, "the tap must be left as it was")
 		})
 	}
 }
 
-// Row 5 writes the detach before it touches the guest, so a replay that fails
-// leaves a detached record and an unclaimed device for row 7.
-func TestENIReconciler_DetachReplayWritesBeforeTheUnplug(t *testing.T) {
+// hookedDevices runs onDeviceDel before the stub removes a device.
+type hookedDevices struct {
+	*vm.StubDeviceController
+
+	onDeviceDel func()
+}
+
+func (h *hookedDevices) DeviceDel(deviceID string) error {
+	if h.onDeviceDel != nil {
+		h.onDeviceDel()
+	}
+	return h.StubDeviceController.DeviceDel(deviceID)
+}
+
+// Row 5 keeps the record in-use until the replayed unplug ends, so an attach
+// cannot take the interface and then lose its device to the replay.
+func TestENIReconciler_DetachReplayKeepsTheInterfaceInUseDuringTheUnplug(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	seedAttached(t, f, "detaching", 1, time.Minute, false, true)
+	var attachErr error
+	devices := &hookedDevices{StubDeviceController: f.stub, onDeviceDel: func() {
+		_, attachErr = f.daemon.vpcService.AttachNetworkInterface(testAccountID, f.eniID, f.vmInst.ID, 2)
+	}}
+	t.Cleanup(vm.SetHotPlugTestSeams(func(*vm.VM) vm.DeviceController { return devices }, func(time.Duration) {}))
+
+	_, err := r.Sweep(t.Context())
+	require.NoError(t, err)
+	require.Error(t, attachErr, "an attach during the replayed unplug must be refused")
+	assert.Contains(t, attachErr.Error(), awserrors.ErrorInvalidNetworkInterfaceInUse)
+	rec := eniStatus(t, f)
+	assert.Equal(t, "available", rec.Status)
+	assert.False(t, f.stub.HasDevice("net-eni-1"))
+}
+
+// A replayed unplug that fails still ends the attachment; row 7 then removes
+// the device no record claims.
+func TestENIReconciler_FailedDetachReplayLeavesTheDeviceToRow7(t *testing.T) {
 	f, r := newReconcilerFixture(t)
 	seedAttached(t, f, "detaching", 1, time.Minute, false, true)
 	f.stub.SetFailNext("device_del", errors.New("simulated QMP failure"))
@@ -139,6 +183,26 @@ func TestENIReconciler_DetachReplayWritesBeforeTheUnplug(t *testing.T) {
 	_, err = r.Sweep(t.Context())
 	require.NoError(t, err)
 	assert.False(t, f.stub.HasDevice("net-eni-1"), "row 7 removes the device no record claims")
+}
+
+// An attach that ends after the device query has no device in that query. Its
+// age is judged at the query, so a slow record scan does not make it stale.
+func TestENIReconciler_AnAttachAfterTheDeviceQueryIsNotStale(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	var offset time.Duration
+	r.now = func() time.Time { return time.Now().Add(offset) }
+	hooked := hookENIKV(f.daemon.vpcService)
+	// Read 1 is the record scan, after the device query.
+	hooked.beforeGet = onceAt(1, func() {
+		seedAttached(t, f, "attached", 1, 0, false, true)
+		offset = time.Minute // the scan outlasts the stale threshold
+	})
+
+	_, err := r.Sweep(t.Context())
+	require.NoError(t, err)
+	rec := eniStatus(t, f)
+	assert.Equal(t, f.vmInst.ID, rec.InstanceId, "the reconciler detached an attach that ended during its sweep")
+	assert.Equal(t, "attached", rec.AttachmentStatus)
 }
 
 // A customer who changes DeleteOnTermination after the reaper listed the ENI
@@ -261,6 +325,27 @@ func TestReleaseAttachedENIs_LeavesAnENIThatMovedAfterTheListing(t *testing.T) {
 	}
 }
 
+// A DeleteOnTermination change after terminate lists the ENI stops the delete.
+func TestReleaseAttachedENIs_ADeleteOnTerminationChangeStopsTheDelete(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	f.vmInst.AccountID = testAccountID
+	_, err := f.daemon.vpcService.AttachENI(testAccountID, f.eniID, f.vmInst.ID, 1)
+	require.NoError(t, err)
+	hooked := hookENIKV(f.daemon.vpcService)
+	// Read 1 is the listing.
+	hooked.afterGet = onceAt(1, func() {
+		require.NoError(t, f.daemon.vpcService.UpdateENI(testAccountID, f.eniID, func(rec *ec2vpc.ENIRecord) {
+			rec.DeleteOnTermination = aws.Bool(false)
+		}))
+	})
+
+	(&instanceCleanerAdapter{d: f.daemon}).releaseAttachedENIs(f.vmInst)
+
+	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
+	require.NoError(t, err, "terminate deleted an interface its owner chose to keep")
+	assert.False(t, aws.BoolValue(rec.DeleteOnTermination))
+}
+
 // The attach handler's attached write applies only to its own attachment. If
 // the attachment ended while the pipeline ran, it answers InternalError.
 func TestHandleAttachNetworkInterface_AttachmentGoneBeforeAttachedWrite(t *testing.T) {
@@ -310,4 +395,29 @@ func TestHandleDetachNetworkInterface_AttachmentGoneBeforeDetachingWrite(t *test
 	assert.Equal(t, "in-use", rec.Status)
 	assert.Empty(t, rec.AttachmentStatus)
 	assert.True(t, f.stub.HasDevice("net-eni-1"), "the handler must not unplug the new attachment's device")
+}
+
+// A detaching write that fails on the store establishes no guard, so the
+// handler must not unplug: the device may now be a later attachment's.
+func TestHandleDetachNetworkInterface_StoreErrorStopsBeforeTheUnplug(t *testing.T) {
+	f, attachID := attachedFixture(t)
+	f.daemon.vpcService.WrapENIKVForTest(func(kv jetstream.KeyValue) jetstream.KeyValue {
+		return testutil.NewRejectingKV(kv, func(_ string, value []byte) error {
+			if strings.Contains(string(value), `"attachment_status":"detaching"`) {
+				return errors.New("stream unavailable")
+			}
+			return nil
+		})
+	})
+
+	cmd := ec2v1.EC2InstanceCommand{
+		ID:            f.vmInst.ID,
+		DetachENIData: &ec2v1.DetachENIData{AttachmentID: attachID},
+	}
+	payload := driveHandler(t, f.daemon.natsConn, "test.detach.storeerror", func(msg *nats.Msg) {
+		f.daemon.handleDetachNetworkInterface(context.Background(), msg, cmd, f.vmInst)
+	})
+	assertErrorCode(t, payload, awserrors.ErrorServerInternal)
+	assert.True(t, f.stub.HasDevice("net-eni-1"), "the handler unplugged without its guard")
+	assert.Equal(t, attachID, eniStatus(t, f).AttachmentId)
 }

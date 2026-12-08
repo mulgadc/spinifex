@@ -137,9 +137,12 @@ func (d *Daemon) handleDetachNetworkInterface(ctx context.Context, msg *nats.Msg
 		r.DetachForce = force
 	})
 	if err != nil {
-		slog.WarnContext(ctx, "DetachNetworkInterface: failed to mark detaching state",
+		// Without the guard the unplug could remove a later attachment's device.
+		slog.ErrorContext(ctx, "DetachNetworkInterface: failed to mark detaching state",
 			"eniId", record.NetworkInterfaceId, "err", err)
-	} else if !applied {
+		return respondServiceErrorOutcome(d.node, msg, err)
+	}
+	if !applied {
 		return respondServiceErrorOutcome(d.node, msg, ec2vpc.AttachmentNotFoundError(attachmentID))
 	}
 

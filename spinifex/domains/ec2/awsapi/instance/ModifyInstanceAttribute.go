@@ -83,14 +83,15 @@ func ModifyInstanceAttribute(ctx context.Context, input *ec2.ModifyInstanceAttri
 	}
 
 	// The owner of a running instance holds its record; a stopped one has no
-	// owner, so the queue group updates the shared record.
+	// owner, so the queue group updates the shared record. The queue subject is
+	// new, so a previous-release daemon cannot answer it with a silent no-op.
 	if len(input.Groups) > 0 {
 		cmd := ec2v1.EC2InstanceCommand{
 			ID:                 *input.InstanceId,
 			Attributes:         ec2v1.EC2CommandAttributes{SetSecurityGroups: true},
 			SecurityGroupsData: &ec2v1.SecurityGroupsData{GroupIDs: aws.StringValueSlice(input.Groups)},
 		}
-		if _, err := routeInstanceMutation[ec2.ModifyInstanceAttributeOutput](ctx, natsConn, *input.InstanceId, accountID, cmd, "ec2.ModifyInstanceAttribute", input); err != nil {
+		if _, err := routeInstanceMutation[ec2.ModifyInstanceAttributeOutput](ctx, natsConn, *input.InstanceId, accountID, cmd, "ec2.ModifyInstanceGroups", input); err != nil {
 			return ec2.ModifyInstanceAttributeOutput{}, err
 		}
 		return ec2.ModifyInstanceAttributeOutput{}, nil

@@ -360,13 +360,25 @@ func TestModifyInstanceAttribute_GroupsRouteToOwner(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorInvalidParameterValue, err.Error())
 }
 
-// A stopped instance has no owner, so the queue group receives the groups.
+// A stopped instance has no owner, so the queue group receives the groups. A
+// previous-release daemon, which answers only the attribute subject, cannot.
 func TestModifyInstanceAttribute_GroupsWithoutOwnerUseQueue(t *testing.T) {
 	t.Parallel()
 	_, nc := startTestNATSServer(t)
+	input := &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String("i-0123456789abcdef2"),
+		Groups:     aws.StringSlice([]string{"sg-a", "sg-b"}),
+	}
+
+	_, err := nc.QueueSubscribe("ec2.ModifyInstanceAttribute", "spinifex-workers", func(msg *nats.Msg) {
+		_ = msg.Respond([]byte(`{}`))
+	})
+	require.NoError(t, err)
+	_, err = ModifyInstanceAttribute(context.Background(), input, nc, "acct")
+	require.Error(t, err)
 
 	gotCh := make(chan []string, 1)
-	_, err := nc.QueueSubscribe("ec2.ModifyInstanceAttribute", "spinifex-workers", func(msg *nats.Msg) {
+	_, err = nc.QueueSubscribe("ec2.ModifyInstanceGroups", "spinifex-workers", func(msg *nats.Msg) {
 		var input ec2.ModifyInstanceAttributeInput
 		require.NoError(t, json.Unmarshal(msg.Data, &input))
 		gotCh <- aws.StringValueSlice(input.Groups)
@@ -374,10 +386,7 @@ func TestModifyInstanceAttribute_GroupsWithoutOwnerUseQueue(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
-		InstanceId: aws.String("i-0123456789abcdef2"),
-		Groups:     aws.StringSlice([]string{"sg-a", "sg-b"}),
-	}, nc, "acct")
+	_, err = ModifyInstanceAttribute(context.Background(), input, nc, "acct")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"sg-a", "sg-b"}, <-gotCh)
 }

@@ -2628,18 +2628,9 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instanceID, accountID string, groupIDs []string) (*ec2.ModifyInstanceAttributeOutput, error) {
 	var running bool
 	if s.vmMgr != nil {
-		v, ok := s.vmMgr.Get(instanceID)
-		if ok {
-			if !IsInstanceVisible(accountID, v.AccountID) {
-				return nil, errors.New(awserrors.ErrorInvalidInstanceIDNotFound)
-			}
-			running = true
-		}
+		_, running = s.vmMgr.Get(instanceID)
 	}
 	if !running {
-		if s.stoppedStore == nil {
-			return nil, errors.New(awserrors.ErrorServerInternal)
-		}
 		v, err := s.stoppedStore.LoadStoppedInstance(instanceID)
 		if err != nil {
 			slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to load stopped instance", "instanceId", instanceID, "err", err)
@@ -2647,9 +2638,6 @@ func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instance
 		}
 		if v == nil || v.Status != vm.StateStopped {
 			return nil, notStoppedError(instanceID)
-		}
-		if !IsInstanceVisible(accountID, v.AccountID) {
-			return nil, errors.New(awserrors.ErrorInvalidInstanceIDNotFound)
 		}
 	}
 

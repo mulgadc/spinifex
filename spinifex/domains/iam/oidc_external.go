@@ -110,6 +110,9 @@ func (s *IAMServiceImpl) checkOIDCProviderIssuer(ctx context.Context, issuer str
 		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
 			"ClientIDList must contain at least one client ID for an external OpenID Connect provider.")
 	}
+	if err := validateOIDCThumbprintHex(thumbprints); err != nil {
+		return nil, err
+	}
 
 	provider, err := s.externalOIDC.Resolve(ctx, issuer, thumbprints)
 	if err != nil {

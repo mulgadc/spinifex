@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/iam"
@@ -221,6 +223,26 @@ func TestSTSExternalOIDC_ThumbprintRotation(t *testing.T) {
 		gw.UseExternalOIDC(idp.network(idp.root), nil, 0)
 		require.NoError(t, exchange(0), "platform roots verify the chain; the pin does not apply")
 	})
+
+	t.Run("NonHexPinRefusedBeforeCreate", func(t *testing.T) {
+		other := createTenantAccount(t, gw, "oidc-rotation-create")
+		create := func(pin string) error {
+			_, err := other.IAM.CreateOpenIDConnectProvider(&iam.CreateOpenIDConnectProviderInput{
+				Url:            aws.String(idp.issuer),
+				ClientIDList:   aws.StringSlice([]string{externalOIDCAudience}),
+				ThumbprintList: aws.StringSlice([]string{pin}),
+			})
+			return err
+		}
+		before := idp.requests.Load()
+		requireAWSErrorCode(t, create(strings.Repeat("z", 40)), awserrors.ErrorIAMInvalidInput)
+		require.Equal(t, before, idp.requests.Load(), "the refused create made no request")
+		_, err := other.IAM.GetOpenIDConnectProvider(&iam.GetOpenIDConnectProviderInput{
+			OpenIDConnectProviderArn: aws.String("arn:aws:iam::" + tenantAccountID(t, other) + ":oidc-provider/" + strings.TrimPrefix(idp.issuer, "https://")),
+		})
+		requireAWSErrorCode(t, err, awserrors.ErrorIAMNoSuchEntity)
+		require.NoError(t, create(strings.Repeat("0", 40)), "a well-formed pin on a root-trusted endpoint")
+	})
 }
 
 // TestSTSExternalOIDC_AudienceAndFetchControls covers client ID rules, the
@@ -286,13 +308,21 @@ func TestSTSExternalOIDC_AudienceAndFetchControls(t *testing.T) {
 
 	t.Run("ExchangeLimitStartsNoFetch", func(t *testing.T) {
 		valid := token(jwt.MapClaims{"aud": registered})
+		release := sync.OnceFunc(func() { close(idp.release) })
+		defer release()
 		idp.hold.Store(true)
 		first := make(chan error, 1)
 		go func() {
 			_, err := assumeWebIdentity(t, gw, readerARN, valid)
 			first <- err
 		}()
-		<-idp.held
+		select {
+		case <-idp.held:
+		case err := <-first:
+			t.Fatalf("the first exchange returned before its key fetch was held: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the first exchange did not reach the key fetch")
+		}
 		idp.hold.Store(false)
 		before := idp.requests.Load()
 
@@ -301,7 +331,12 @@ func TestSTSExternalOIDC_AudienceAndFetchControls(t *testing.T) {
 		require.Nil(t, out.Credentials)
 		require.Equal(t, before, idp.requests.Load(), "the refused exchange made no request")
 
-		idp.release <- struct{}{}
-		require.NoError(t, <-first, "the held exchange completes")
+		release()
+		select {
+		case err := <-first:
+			require.NoError(t, err, "the held exchange completes")
+		case <-time.After(10 * time.Second):
+			t.Fatal("the held exchange did not complete")
+		}
 	})
 }

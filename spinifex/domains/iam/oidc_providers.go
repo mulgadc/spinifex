@@ -191,6 +191,18 @@ func validateOIDCProviderLists(clientIDs, thumbprints []*string) error {
 	return validationError(violations)
 }
 
+// validateOIDCThumbprintHex refuses a pin that is not hex. TLS ignores such a
+// pin, so storing one would silently drop trust.
+func validateOIDCThumbprintHex(thumbprints []string) error {
+	for _, t := range thumbprints {
+		if _, err := hex.DecodeString(t); err != nil {
+			return awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
+				"Thumbprint list contains a value that is not a 40-character hexadecimal SHA-1 thumbprint.")
+		}
+	}
+	return nil
+}
+
 func (s *IAMServiceImpl) CreateOpenIDConnectProvider(accountID string, input *iam.CreateOpenIDConnectProviderInput) (*iam.CreateOpenIDConnectProviderOutput, error) {
 	ctx := context.Background()
 	if err := validateOIDCProviderLists(input.ClientIDList, input.ThumbprintList); err != nil {
@@ -345,12 +357,8 @@ func (s *IAMServiceImpl) UpdateOpenIDConnectProviderThumbprint(accountID string,
 		return nil, err
 	}
 	thumbprints := awsStrings(input.ThumbprintList)
-	// TLS ignores a non-hex pin, so storing one would silently drop trust.
-	for _, t := range thumbprints {
-		if _, err := hex.DecodeString(t); err != nil {
-			return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
-				"Thumbprint list contains a value that is not a 40-character hexadecimal SHA-1 thumbprint.")
-		}
+	if err := validateOIDCThumbprintHex(thumbprints); err != nil {
+		return nil, err
 	}
 	ctx := context.Background()
 	arn := aws.StringValue(input.OpenIDConnectProviderArn)

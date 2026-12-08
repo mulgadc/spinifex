@@ -35,11 +35,12 @@ func TestStopThenDeleteKeepsTheDelete(t *testing.T) {
 	type stopResult struct {
 		out *rds.StopDBInstanceOutput
 		err error
+		at  time.Time
 	}
 	stopDone := make(chan stopResult, 1)
 	go func() {
 		out, err := f.AWS.RDS.StopDBInstance(&rds.StopDBInstanceInput{DBInstanceIdentifier: aws.String(id)})
-		stopDone <- stopResult{out, err}
+		stopDone <- stopResult{out, err, time.Now()}
 	}()
 
 	harness.Phase(t, "Waiting for %q to report stopping", id)
@@ -57,6 +58,7 @@ func TestStopThenDeleteKeepsTheDelete(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 	}
 
+	deleteSent := time.Now()
 	deleted, err := f.AWS.RDS.DeleteDBInstance(&rds.DeleteDBInstanceInput{
 		DBInstanceIdentifier: aws.String(id),
 		SkipFinalSnapshot:    aws.Bool(true),
@@ -64,10 +66,16 @@ func TestStopThenDeleteKeepsTheDelete(t *testing.T) {
 	require.NoError(t, err, "delete-db-instance while the stop runs")
 	assert.Equal(t, "deleting", aws.StringValue(deleted.DBInstance.DBInstanceStatus))
 
+	// Only a stop still running when the delete was sent tests the race. A stop
+	// that failed says nothing about its result write, so it is also inconclusive.
 	stop := <-stopDone
-	if stop.err == nil {
-		assert.NotEqual(t, harness.DBInstanceStopped, aws.StringValue(stop.out.DBInstance.DBInstanceStatus),
-			"the stop answered stopped for an instance the customer was told is deleting")
+	require.Truef(t, stop.at.After(deleteSent), "inconclusive: the stop returned before the delete was sent")
+	if stop.err != nil {
+		require.Truef(t, harness.ErrorCodeIs(stop.err, "DBInstanceNotFound"),
+			"inconclusive: the stop failed, so its result write was not exercised: %v", stop.err)
+	} else {
+		assert.Equal(t, "deleting", aws.StringValue(stop.out.DBInstance.DBInstanceStatus),
+			"the stop must answer the accepted delete, not stopped")
 	}
 	// Every observation until the record goes must be deleting: on dev the stop
 	// lands stopped and the instance stays, which fails here or in the wait.

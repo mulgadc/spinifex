@@ -131,8 +131,8 @@ func TestAttachIGW_Distributed_LinkLocalLRP(t *testing.T) {
 	policies, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
 	require.NoError(t, err)
 	require.Len(t, policies, 1)
-	require.NotNil(t, policies[0].Nexthop)
-	assert.Equal(t, pool.Gateway, *policies[0].Nexthop)
+	assert.Nil(t, policies[0].Nexthop)
+	assert.Equal(t, []string{pool.Gateway}, policies[0].Nexthops)
 	assert.Equal(t, topology.GatewayRouterPort("vpc-1"), policies[0].ExternalIDs["spinifex:output_port"])
 	assert.Contains(t, policies[0].Match, topology.SubnetRouterPort("subnet-pub"))
 
@@ -350,8 +350,8 @@ func TestAttachIGW_NoPoolNoChassis_UsesLinkLocalFallbacks(t *testing.T) {
 	policies, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
 	require.NoError(t, err)
 	require.Len(t, policies, 1)
-	require.NotNil(t, policies[0].Nexthop)
-	assert.Equal(t, linkLocalGatewayNexthop, *policies[0].Nexthop)
+	assert.Nil(t, policies[0].Nexthop)
+	assert.Equal(t, []string{linkLocalGatewayNexthop}, policies[0].Nexthops)
 	assert.Equal(t, 0, m.SetGatewayChassisCalls)
 }
 
@@ -435,8 +435,7 @@ func TestAttachIGW_Centralized_AllocatorNexthopOverridesPool(t *testing.T) {
 	policies, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
 	require.NoError(t, err)
 	require.Len(t, policies, 1)
-	require.NotNil(t, policies[0].Nexthop)
-	assert.Equal(t, "192.168.1.254", *policies[0].Nexthop, "allocator-supplied nexthop must override pool/link-local fallback")
+	assert.Equal(t, []string{"192.168.1.254"}, policies[0].Nexthops, "allocator-supplied nexthop must override pool/link-local fallback")
 }
 
 func TestAttachIGW_AllocatorFailureLeavesNoGatewayPort(t *testing.T) {
@@ -473,8 +472,8 @@ func TestEnsureNATGatewaySubnetEgress(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, policies, 1)
 	assert.Equal(t, policy.SubnetEgressPriorityNATGW, policies[0].Priority)
-	require.NotNil(t, policies[0].Nexthop)
-	assert.Equal(t, pool.Gateway, *policies[0].Nexthop)
+	assert.Nil(t, policies[0].Nexthop)
+	assert.Equal(t, []string{pool.Gateway}, policies[0].Nexthops)
 	assert.Equal(t, topology.GatewayRouterPort("vpc-1"), policies[0].ExternalIDs["spinifex:output_port"])
 	assert.Contains(t, policies[0].Match, topology.SubnetRouterPort("subnet-priv"))
 }

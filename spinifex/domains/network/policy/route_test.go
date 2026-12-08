@@ -150,8 +150,8 @@ func TestRouteManager_AddSubnetEgress_InstallsScopedPolicy(t *testing.T) {
 	p := policies[0]
 	assert.Equal(t, "reroute", p.Action)
 	assert.Equal(t, SubnetEgressPriorityIGW, p.Priority)
-	require.NotNil(t, p.Nexthop)
-	assert.Equal(t, "192.168.1.1", *p.Nexthop)
+	assert.Nil(t, p.Nexthop, "OVN 26.03 ignores the deprecated nexthop column")
+	assert.Equal(t, []string{"192.168.1.1"}, p.Nexthops)
 	assert.Contains(t, p.Match, topology.SubnetRouterPort("subnet-pub"))
 	assert.Contains(t, p.Match, "ip4.dst == 0.0.0.0/0")
 	assert.Equal(t, "subnet-pub", p.ExternalIDs["spinifex:subnet"])
@@ -311,12 +311,15 @@ func TestRouteManager_AddSubnetEgress_IsIdempotent(t *testing.T) {
 		Priority:   SubnetEgressPriorityIGW,
 	}
 	require.NoError(t, rm.AddSubnetEgress(ctx, "vpc-1", spec))
+	first, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
+	require.NoError(t, err)
 	require.NoError(t, rm.AddSubnetEgress(ctx, "vpc-1", spec))
 	require.NoError(t, rm.AddSubnetEgress(ctx, "vpc-1", spec))
 
 	policies, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
 	require.NoError(t, err)
-	assert.Len(t, policies, 1)
+	require.Len(t, policies, 1)
+	assert.Equal(t, first[0].UUID, policies[0].UUID, "a matching row must not be rewritten")
 }
 
 func TestRouteManager_AddSubnetEgress_DriftReplacesNexthop(t *testing.T) {
@@ -339,8 +342,37 @@ func TestRouteManager_AddSubnetEgress_DriftReplacesNexthop(t *testing.T) {
 	policies, err := m.ListLogicalRouterPolicies(ctx, topology.VPCRouter("vpc-1"))
 	require.NoError(t, err)
 	require.Len(t, policies, 1)
-	require.NotNil(t, policies[0].Nexthop)
-	assert.Equal(t, "192.168.1.254", *policies[0].Nexthop)
+	assert.Equal(t, []string{"192.168.1.254"}, policies[0].Nexthops)
+}
+
+func TestRouteManager_AddSubnetEgress_RewritesDeprecatedNexthop(t *testing.T) {
+	ctx := context.Background()
+	m := mock.New()
+	seedRouter(t, m, "vpc-1")
+	rm := NewRouteManager(m)
+
+	spec := SubnetEgressSpec{
+		SubnetID:   "subnet-pub",
+		Prefix:     netip.MustParsePrefix("0.0.0.0/0"),
+		Nexthop:    "192.168.1.1",
+		OutputPort: "gw-vpc-1",
+		Priority:   SubnetEgressPriorityIGW,
+	}
+	router := topology.VPCRouter("vpc-1")
+	nexthop := spec.Nexthop
+	require.NoError(t, m.AddLogicalRouterPolicy(ctx, router, &nbdb.LogicalRouterPolicy{
+		Priority: spec.Priority, Match: subnetEgressMatch(spec.SubnetID, spec.Prefix, nil),
+		Action: "reroute", Nexthop: &nexthop, Options: map[string]string{},
+		ExternalIDs: map[string]string{"spinifex:subnet": spec.SubnetID, "spinifex:output_port": spec.OutputPort},
+	}))
+
+	require.NoError(t, rm.AddSubnetEgress(ctx, "vpc-1", spec))
+
+	policies, err := m.ListLogicalRouterPolicies(ctx, router)
+	require.NoError(t, err)
+	require.Len(t, policies, 1)
+	assert.Nil(t, policies[0].Nexthop)
+	assert.Equal(t, []string{"192.168.1.1"}, policies[0].Nexthops)
 }
 
 func TestRouteManager_AddSubnetEgress_PerSubnetSeparate(t *testing.T) {

@@ -219,3 +219,33 @@ func TestAnOwnerNodeStartTakesANewAddressForAnInstanceThatReleasedOneOnStop(t *t
 	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released, "the failed launch kept the address it took")
 	assert.True(t, stopped.AutoAssignPublicIP, "a refused start must leave the instance owed an address")
 }
+
+// An owner-node start that cannot get an address is refused as the
+// stopped-store start is, gives back the compute it took, and leaves the
+// instance stopped and still owed an address for the retry.
+func TestAnOwnerNodeStartAgainstAnExhaustedPoolIsRefusedAndTheInstanceSurvives(t *testing.T) {
+	stopped := releasedOnStop("i-ownerexhausted")
+	f := newStartFixture(t, stopped)
+	f.ipam.err = errors.New(awserrors.ErrorInsufficientAddressCapacity)
+	prov := f.svc.resourceMgr.(*fakeResourceCapacityProvider)
+
+	// A stopped guest has given its charge back, so the start takes a new one.
+	ledger := &vmLedger{}
+	mgr := vm.NewManager()
+	mgr.SetDeps(vm.Deps{VolumeMounter: refusingMounter{}})
+	mgr.Insert(stopped)
+	mgr.ReleaseCharge(stopped)
+	mgr.SetDeps(vm.Deps{VolumeMounter: refusingMounter{}, Resources: ledger})
+	f.svc.vmMgr = mgr
+
+	err := f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID})
+
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorInsufficientAddressCapacity, err.Error())
+	require.Len(t, prov.allocated, 1, "the start took no compute charge, so the case proves nothing about giving it back")
+	ledger.mu.Lock()
+	assert.Len(t, ledger.returned, 1, "the refused start kept the compute it took")
+	ledger.mu.Unlock()
+	assert.Equal(t, vm.StateStopped, mgr.Status(stopped))
+	assert.True(t, stopped.AutoAssignPublicIP, "a retry would start the instance with no address at all")
+}

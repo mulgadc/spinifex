@@ -14,6 +14,12 @@ func HeartbeatKey(node string) string {
 	return "heartbeat." + node
 }
 
+// HeartbeatCheckKey is the ClusterStateBucket key a reader writes, conditioned
+// on node's heartbeat revision, to confirm a stale beat with the leader.
+func HeartbeatCheckKey(node string) string {
+	return "heartcheck." + node
+}
+
 // LivenessWindow is how recently a node must have heartbeated for a reader
 // deciding on a takeover to count it live. It is six heartbeats, compared
 // across node clocks, where NTP skew is small against it.

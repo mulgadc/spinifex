@@ -268,6 +268,9 @@ type ovnCreateHarness struct {
 	// eniRun makes the primary ENI IDs that running records unique to this
 	// harness, so overlapping fixture VPCs on one server share no port name.
 	eniRun string
+	// targetGroup is the fixed target security group a retirement names when
+	// the target ACL is gone; empty leaves the identity unavailable.
+	targetGroup string
 }
 
 func newOVNCreateHarness(t *testing.T) *ovnCreateHarness {

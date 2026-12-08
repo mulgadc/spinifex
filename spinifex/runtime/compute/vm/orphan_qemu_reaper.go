@@ -70,12 +70,12 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 
 	reaped := 0
 	for _, v := range terminated {
-		pid, err := hostprocess.ReadPidFile(v.ID)
+		pid, err := hostprocess.ReadGuestPid(v.ID)
 		if err != nil {
 			continue // no PID file on this node: process is not here
 		}
 		if hostprocess.ProcessExited(pid) {
-			_ = hostprocess.RemovePidFile(v.ID) // stale PID file for a dead, terminated instance
+			r.retireExited(v.ID) // stale PID file for a dead, terminated instance
 			continue
 		}
 		if !hostprocess.ProcessAlive(pid) {
@@ -89,7 +89,7 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 				"instanceId", v.ID, "pid", pid, "err", err)
 			continue
 		}
-		_ = hostprocess.RemovePidFile(v.ID)
+		r.retireExited(v.ID)
 		reaped++
 	}
 
@@ -109,7 +109,7 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 		if !v.ShuttingDownAt.IsZero() && time.Since(v.ShuttingDownAt) < vanishedQEMUGrace {
 			continue
 		}
-		_ = hostprocess.RemovePidFile(v.ID) // clear any stale file for the dead process
+		_ = hostprocess.RemoveGuestPid(v.ID) // clear any stale file for the dead process
 
 		slog.Warn("vm/gc: reconciling wedged shutting-down instance, QEMU vanished",
 			"instanceId", v.ID)
@@ -123,11 +123,18 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 	return reaped, nil
 }
 
+// retireExited clears the pidfiles of a terminated guest whose QEMU has exited,
+// then releases its pair and removes its runtime directory.
+func (r *OrphanQEMUReaper) retireExited(id string) {
+	_ = hostprocess.RemoveGuestPid(id)
+	r.m.retireGuest(id)
+}
+
 // qemuProvenGone reports whether the instance's QEMU is provably gone: its PID
 // file is absent or names a dead process. An unreadable or corrupt PID file is
 // unknown state, not proof, so callers gating data deletion must not proceed.
 func qemuProvenGone(instanceID string) bool {
-	pid, err := hostprocess.ReadPidFile(instanceID)
+	pid, err := hostprocess.ReadGuestPid(instanceID)
 	return pidReadProvesExit(pid, err)
 }
 
@@ -146,7 +153,7 @@ func pidReadProvesExit(pid int, err error) bool {
 // still-running instance (DetachVolume) falls through to its normal QMP path
 // rather than short-circuiting on an absent file.
 func qemuConfirmedDead(instanceID string) bool {
-	pid, err := hostprocess.ReadPidFile(instanceID)
+	pid, err := hostprocess.ReadGuestPid(instanceID)
 	if err != nil {
 		return false
 	}

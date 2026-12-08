@@ -14,12 +14,14 @@ import (
 // NLBSwitch is the guarded writer's view of a Logical_Switch. The transit
 // switch is owned, and the target switch is a shared parent.
 type NLBSwitch struct {
-	UUID        string            `ovsdb:"_uuid"`
-	Name        string            `ovsdb:"name"`
-	Ports       []string          `ovsdb:"ports"`
-	ACLs        []string          `ovsdb:"acls"`
-	QoSRules    []string          `ovsdb:"qos_rules"`
-	ExternalIDs map[string]string `ovsdb:"external_ids"`
+	UUID     string   `ovsdb:"_uuid"`
+	Name     string   `ovsdb:"name"`
+	Ports    []string `ovsdb:"ports"`
+	ACLs     []string `ovsdb:"acls"`
+	QoSRules []string `ovsdb:"qos_rules"`
+	// LoadBalancer is a weak reference; deleting a load balancer clears it.
+	LoadBalancer []string          `ovsdb:"load_balancer"`
+	ExternalIDs  map[string]string `ovsdb:"external_ids"`
 }
 
 // NLBACL is the guarded writer's view of an ACL, with the label that a
@@ -64,7 +66,7 @@ type NLBPolicy struct {
 
 func cloneNLBSwitch(s NLBSwitch) *NLBSwitch {
 	return &NLBSwitch{UUID: s.UUID, Name: s.Name, Ports: slices.Clone(s.Ports), ACLs: slices.Clone(s.ACLs),
-		QoSRules: slices.Clone(s.QoSRules), ExternalIDs: maps.Clone(s.ExternalIDs)}
+		QoSRules: slices.Clone(s.QoSRules), LoadBalancer: slices.Clone(s.LoadBalancer), ExternalIDs: maps.Clone(s.ExternalIDs)}
 }
 
 // policyOps compiles the policy rows and the exact element inserts that attach

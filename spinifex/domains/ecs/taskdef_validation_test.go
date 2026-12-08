@@ -343,11 +343,6 @@ func TestRegisterTaskDefinition_RuntimeFieldsOmittedWhenUnset(t *testing.T) {
 	assert.Nil(t, c.LinuxParameters)
 }
 
-// TestRegisterTaskDefinition_AcceptsEmptyRuntimeFields is the case that keeps
-// the module this fix exists to unblock working: an over-eager validator that
-// refuses mountPoints=[] would break the terraform-aws-modules/ecs 5.12.1
-// stack, which sends exactly these empty/false values for fields it does not
-// otherwise use. Each requests nothing, so each must be accepted.
 // An empty collection the caller supplied must read back as an empty
 // collection, not as an absent field. Terraform treats absent and empty as
 // different, so omitting one forces a task-definition replacement on a plan
@@ -443,6 +438,8 @@ func TestRegisterTaskDefinition_BridgeLeavesHostPortUnset(t *testing.T) {
 	assert.Equal(t, "udp", aws.StringValue(pm.Protocol))
 }
 
+// terraform-aws-modules/ecs 5.12.1 sends these empty or false values for
+// fields it does not use. Each requests nothing, so each must be accepted.
 func TestRegisterTaskDefinition_AcceptsEmptyRuntimeFields(t *testing.T) {
 	t.Parallel()
 	svc, _ := newTestService(t)

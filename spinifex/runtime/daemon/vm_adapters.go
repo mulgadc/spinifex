@@ -25,6 +25,8 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/gpu"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -260,6 +262,7 @@ func (a *volumeMounterAdapter) publishLocked(ctx context.Context, accountID stri
 		Versioned: ebsprovider.NewLatestVersioned(),
 		VolumeID:  req.Name,
 		NodeID:    a.node,
+		Label:     req.ExportLabel,
 	})
 	if err != nil {
 		switch {
@@ -934,6 +937,7 @@ func (d *Daemon) buildVMManagerDeps() vm.Deps {
 			Claims:   d.uefiClaims(),
 			Liveness: d.heartbeatLiveness(),
 		},
+		GuestLabels: vm.NewGuestLabels(selinux.Host{}, hostprocess.RuntimeDir(), DataDirOrDefault(d.config.DataDir)),
 	}
 }
 

@@ -71,8 +71,9 @@ func (c NLBVIPClosure) vipPrefixes() []string {
 }
 
 // closureGuards compares the mapped switch and router ports, with the proxy
-// options, and the absence of the VIP from each tenant route, in guardLayout order.
-func closureGuards(c NLBVIPClosure, tenant *NLBRouter, wait func(string, model.Model, ...any) error,
+// options, and the absence of the VIP from each tenant route other than
+// except, in guardLayout order.
+func closureGuards(c NLBVIPClosure, tenant *NLBRouter, except string, wait func(string, model.Model, ...any) error,
 	waitNone func(string, model.Model, any, ...model.Condition) error) error {
 	sw := cloneNLBSwitch(c.MappedSwitch)
 	if err := wait("mapped switch", sw, &sw.Name, &sw.ExternalIDs, &sw.Ports); err != nil {
@@ -90,6 +91,9 @@ func closureGuards(c NLBVIPClosure, tenant *NLBRouter, wait func(string, model.M
 	}
 	// The tenant guard fixes the route set; these fix that no member holds the VIP.
 	for _, id := range tenant.StaticRoutes {
+		if id == except {
+			continue
+		}
 		for _, prefix := range c.vipPrefixes() {
 			r := &nbdb.LogicalRouterStaticRoute{UUID: id, IPPrefix: prefix}
 			if err := waitNone("tenant route", r, &r.IPPrefix,
@@ -106,7 +110,7 @@ func closureGuards(c NLBVIPClosure, tenant *NLBRouter, wait func(string, model.M
 // policy row, in guardLayout order.
 func (w *NLBWriter) publishGuards(p NLBPublish, tenant *NLBRouter, wait func(string, model.Model, ...any) error,
 	waitNone func(string, model.Model, any, ...model.Condition) error) error {
-	if err := closureGuards(p.closure(), tenant, wait, waitNone); err != nil {
+	if err := closureGuards(p.closure(), tenant, "", wait, waitNone); err != nil {
 		return err
 	}
 	for _, a := range p.ACLs {

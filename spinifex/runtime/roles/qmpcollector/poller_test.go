@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,13 +101,13 @@ func TestBuildBatch(t *testing.T) {
 	prev := &sample{
 		at: base, cpuJiffies: 1000,
 		rdBytes: 100, wrBytes: 200, rdOps: 10, wrOps: 20,
-		rxBytes: 5000, txBytes: 6000,
+		rxBytes: 5000, txBytes: 6000, rxPackets: 50, txPackets: 70,
 	}
 	cur := &sample{
 		// 60s elapsed, 2 vCPUs: 3000 jiffies of a 12000-jiffy budget = 25%.
 		at: base.Add(60 * time.Second), cpuJiffies: 4000,
 		rdBytes: 1100, wrBytes: 1200, rdOps: 60, wrOps: 45,
-		rxBytes: 15000, txBytes: 26000,
+		rxBytes: 15000, txBytes: 26000, rxPackets: 80, txPackets: 170,
 		balloonOK: true, balloon: 1 << 30,
 	}
 
@@ -121,6 +122,9 @@ func TestBuildBatch(t *testing.T) {
 	values := map[string]float64{}
 	for _, s := range batch.Series {
 		values[s.Name] = s.Value
+		if strings.Contains(s.Name, "packets") && s.Unit != "Count" {
+			t.Errorf("%s unit = %q, want Count", s.Name, s.Unit)
+		}
 		if s.Labels["namespace"] != "AWS/EC2" || s.Labels["instance_id"] != "i-0abc" ||
 			s.Labels["account_id"] != "123456789012" {
 			t.Errorf("%s labels = %v", s.Name, s.Labels)
@@ -130,6 +134,8 @@ func TestBuildBatch(t *testing.T) {
 		"goanna_ec2_cpu_utilization":     25,
 		"goanna_ec2_network_in_bytes":    20000, // tap tx = guest ingress
 		"goanna_ec2_network_out_bytes":   10000, // tap rx = guest egress
+		"goanna_ec2_network_packets_in":  100,   // tap tx = guest ingress
+		"goanna_ec2_network_packets_out": 30,    // tap rx = guest egress
 		"goanna_ec2_disk_read_bytes":     1000,
 		"goanna_ec2_disk_write_bytes":    1000,
 		"goanna_ec2_disk_read_ops":       50,
@@ -158,6 +164,48 @@ func TestBuildBatchCounterRegression(t *testing.T) {
 	}
 }
 
+// A packet counter that moves backwards while every other counter grows
+// still means the tap was recreated, so no negative delta may be published.
+func TestBuildBatchPacketCounterRegression(t *testing.T) {
+	meta := telemetryv1.GuestTelemetryMeta{InstanceID: "i-0abc", VCPUs: 1, PeriodSeconds: 60}
+	base := time.Unix(1000, 0)
+	for _, tt := range []struct {
+		name      string
+		prev, cur sample
+	}{
+		{"rx", sample{rxPackets: 500}, sample{rxPackets: 3}},
+		{"tx", sample{txPackets: 500}, sample{txPackets: 3}},
+	} {
+		prev, cur := tt.prev, tt.cur
+		prev.at, cur.at = base, base.Add(time.Minute)
+		if _, ok := buildBatch(meta, "", &prev, &cur); ok {
+			t.Errorf("%s packet regression must suppress the batch", tt.name)
+		}
+	}
+}
+
+func TestAddTapCounters(t *testing.T) {
+	sysRoot := t.TempDir()
+	counters := map[string]map[string]string{
+		"tap0": {"rx_bytes": "100", "tx_bytes": "200", "rx_packets": "3", "tx_packets": "5"},
+		"tap1": {"rx_bytes": "1000", "tx_bytes": "2000", "rx_packets": "30", "tx_packets": "50"},
+		// tap2 lost its packet counters mid-read: skip it as a whole.
+		"tap2": {"rx_bytes": "9", "tx_bytes": "9"},
+	}
+	for tap, files := range counters {
+		for name, v := range files {
+			writeFile(t, filepath.Join(sysRoot, "class/net", tap, "statistics", name), v+"\n")
+		}
+	}
+
+	var s sample
+	addTapCounters(sysRoot, []string{"tap0", "tap1", "tap2", "tapgone"}, &s)
+	if s.rxBytes != 1100 || s.txBytes != 2200 || s.rxPackets != 33 || s.txPackets != 55 {
+		t.Errorf("tap counters = rx %d/%d tx %d/%d, want rx 1100/33 tx 2200/55",
+			s.rxBytes, s.rxPackets, s.txBytes, s.txPackets)
+	}
+}
+
 func TestBuildBatchNoBalloon(t *testing.T) {
 	meta := telemetryv1.GuestTelemetryMeta{InstanceID: "i-0abc", VCPUs: 1, PeriodSeconds: 60}
 	base := time.Unix(1000, 0)
@@ -182,7 +230,7 @@ func TestPollerPeriod(t *testing.T) {
 		want time.Duration
 	}{
 		{60, 60 * time.Second},
-		{300, 300 * time.Second},
+		{300, 60 * time.Second}, // basic tier still samples at 60s
 		{0, 300 * time.Second},  // absent -> basic
 		{17, 300 * time.Second}, // garbage -> basic
 	}

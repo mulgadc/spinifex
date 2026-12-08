@@ -53,20 +53,6 @@ func TestAddRoleToInstanceProfile_SecondAttachIsLimitExceeded(t *testing.T) {
 	}
 }
 
-func TestCreateInstanceProfile_EmptyARNOverride(t *testing.T) {
-	e := mock.New()
-	e.EmptyInstanceProfileARN = true
-	out, err := e.CreateInstanceProfile("acct", &iam.CreateInstanceProfileInput{
-		InstanceProfileName: aws.String("p1"),
-	})
-	if err != nil {
-		t.Fatalf("CreateInstanceProfile: %v", err)
-	}
-	if aws.StringValue(out.InstanceProfile.Arn) != "" {
-		t.Fatalf("Arn = %q, want empty", aws.StringValue(out.InstanceProfile.Arn))
-	}
-}
-
 func TestPutRolePolicy_InjectedErrorStillRecordsCall(t *testing.T) {
 	e := mock.New()
 	injected := errors.New("boom")

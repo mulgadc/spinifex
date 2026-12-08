@@ -77,14 +77,16 @@ func TestRLC3_EKSNLBNoOrphanTargetGroupAfterDelete(t *testing.T) {
 	t.Parallel()
 	f := newDeleteClusterFixture(t, "alpha")
 
-	lbName := ClusterNLBName("alpha")
-	tgName := ClusterTargetGroupName("alpha")
+	meta, err := GetClusterMeta(t.Context(), f.kv, "alpha")
+	require.NoError(t, err)
+	lbName := ClusterNLBName(testAccountID, "alpha")
+	tgName := ClusterTargetGroupName(testAccountID, "alpha")
 	f.nlb.lbByName[lbName] = &elbv2.LoadBalancer{
-		LoadBalancerArn:  aws.String("arn:lb-alpha"),
+		LoadBalancerArn:  aws.String(meta.NLBArn),
 		LoadBalancerName: aws.String(lbName),
 	}
 	f.nlb.tgByName[tgName] = &elbv2.TargetGroup{
-		TargetGroupArn:  aws.String("arn:tg-alpha"),
+		TargetGroupArn:  aws.String(meta.NLBTargetGroupArn),
 		TargetGroupName: aws.String(tgName),
 	}
 

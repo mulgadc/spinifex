@@ -102,39 +102,32 @@ type ClusterNLB struct {
 	FrontendIP string
 }
 
-// ClusterNLBName returns the deterministic NLB name for a cluster, truncated
-// (with a stable hash suffix) so it never exceeds the ELBv2 32-char limit.
-func ClusterNLBName(clusterName string) string {
-	return safeELBv2Name("eks-", clusterName, "")
+// ClusterNLBName returns the NLB name for a cluster. The name carries a hash of
+// the owner account and cluster name, so same-name clusters in different
+// accounts never share it, and stays within the ELBv2 32-char limit.
+func ClusterNLBName(ownerAccountID, clusterName string) string {
+	return safeELBv2Name("eks-", ownerAccountID, clusterName, "")
 }
 
-// ClusterTargetGroupName returns the deterministic target-group name for a
-// cluster's control-plane TG, truncated (with a stable hash suffix) so it
-// never exceeds the ELBv2 32-char limit.
-func ClusterTargetGroupName(clusterName string) string {
-	return safeELBv2Name("eks-", clusterName, "-cp")
+// ClusterTargetGroupName returns the control-plane target-group name for a
+// cluster, qualified by the owner account like ClusterNLBName.
+func ClusterTargetGroupName(ownerAccountID, clusterName string) string {
+	return safeELBv2Name("eks-", ownerAccountID, clusterName, "-cp")
 }
 
-// ClusterKonnTargetGroupName returns the deterministic target-group name for a
-// cluster's konnectivity TG (:8132 → 3 CP servers), truncated (with a stable
-// hash suffix) so it never exceeds the ELBv2 32-char limit.
-func ClusterKonnTargetGroupName(clusterName string) string {
-	return safeELBv2Name("eks-", clusterName, "-konn")
+// ClusterKonnTargetGroupName returns the konnectivity target-group name for a
+// cluster (:8132 → 3 CP servers), qualified by the owner account.
+func ClusterKonnTargetGroupName(ownerAccountID, clusterName string) string {
+	return safeELBv2Name("eks-", ownerAccountID, clusterName, "-konn")
 }
 
-// safeELBv2Name derives prefix+clusterName+suffix, and — only when that would
-// exceed the ELBv2 32-char name limit — deterministically truncates
-// clusterName and appends a short stable hash of the FULL cluster name so long
-// names stay unique and the derived name is identical across calls (create,
-// lookup, delete all agree without persisting anything extra).
-func safeELBv2Name(prefix, clusterName, suffix string) string {
-	full := prefix + clusterName + suffix
-	if len(full) <= maxELBv2NameLen {
-		return full
-	}
-	sum := sha256.Sum256([]byte(clusterName))
+// safeELBv2Name derives prefix+clusterName+"-"+hash+suffix, where hash is a
+// short stable hash of the owner account and the FULL cluster name. clusterName
+// is truncated so the result never exceeds the ELBv2 32-char name limit.
+func safeELBv2Name(prefix, ownerAccountID, clusterName, suffix string) string {
+	sum := sha256.Sum256([]byte(ownerAccountID + "/" + clusterName))
 	hash := hex.EncodeToString(sum[:])[:8]
-	// "-" + hash separates the truncated name from the disambiguating hash.
+	// "-" + hash separates the (possibly truncated) name from the hash.
 	budget := max(maxELBv2NameLen-len(prefix)-len(suffix)-len(hash)-1, 0)
 	truncated := clusterName
 	if len(truncated) > budget {
@@ -147,8 +140,11 @@ func safeELBv2Name(prefix, clusterName, suffix string) string {
 // two TCP listeners (:443 and :6443), both forwarding to the CP target group.
 // :443 serves kubectl/SDK; :6443 serves the in-cluster `kubernetes` Service
 // Endpoints path (worker pods reach PrivateEndpointIP:6443). Idempotent on
-// clusterName: existing resources are reused so DeleteCluster failure-retry and
-// reconciler crash-recovery both converge without duplicate creates.
+// (ownerAccountID, clusterName): existing resources are reused so DeleteCluster
+// failure-retry and reconciler crash-recovery both converge without duplicate
+// creates. accountID owns the ELBv2 resources; ownerAccountID owns the cluster.
+// A resource found by name is reused only when its tags name this cluster and
+// owner account, so a cluster never adopts another cluster's NLB or TG.
 //
 // The K3s server VM ENI IP is NOT registered here — Stage 4
 // (k3s_server_vm.go) calls RegisterClusterTarget once the VM has its ENI IP.
@@ -166,16 +162,16 @@ func safeELBv2Name(prefix, clusterName, suffix string) string {
 // NLB managed-SG ingress; ignored for an internal NLB (its ingress already
 // tracks the VPC CIDR) and for the wide-open default, which the LB carries out
 // of the box.
-func EnsureClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID, clusterName string, subnetIDs []string, internetFacing bool, publicAccessCidrs []string, crossAccountENIs []systeminstance.ExtraENIInput) (*ClusterNLB, error) {
+func EnsureClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID, ownerAccountID, clusterName string, subnetIDs []string, internetFacing bool, publicAccessCidrs []string, crossAccountENIs []systeminstance.ExtraENIInput) (*ClusterNLB, error) {
 	if clusterName == "" {
 		return nil, errors.New("eks: EnsureClusterNLB empty cluster name")
 	}
 	if len(subnetIDs) == 0 {
 		return nil, errors.New("eks: EnsureClusterNLB empty subnet list")
 	}
-	lbName := ClusterNLBName(clusterName)
-	tgName := ClusterTargetGroupName(clusterName)
-	konnTGName := ClusterKonnTargetGroupName(clusterName)
+	lbName := ClusterNLBName(ownerAccountID, clusterName)
+	tgName := ClusterTargetGroupName(ownerAccountID, clusterName)
+	konnTGName := ClusterKonnTargetGroupName(ownerAccountID, clusterName)
 	for _, n := range []string{lbName, tgName, konnTGName} {
 		if len(n) > maxELBv2NameLen {
 			return nil, fmt.Errorf("eks: ELBv2 name %q exceeds %d chars (cluster name too long)", n, maxELBv2NameLen)
@@ -184,11 +180,11 @@ func EnsureClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID, clust
 
 	out := &ClusterNLB{}
 
-	if err := ensureClusterLB(ctx, nlbp, accountID, clusterName, lbName, subnetIDs, internetFacing, crossAccountENIs, out); err != nil {
+	if err := ensureClusterLB(ctx, nlbp, accountID, ownerAccountID, clusterName, lbName, subnetIDs, internetFacing, crossAccountENIs, out); err != nil {
 		return nil, err
 	}
 	var err error
-	if out.TargetGroupArn, err = ensureClusterTG(ctx, nlbp, accountID, clusterName, tgName, k3sAPIServerPort, cpReadinessHealthCheck); err != nil {
+	if out.TargetGroupArn, err = ensureClusterTG(ctx, nlbp, accountID, ownerAccountID, clusterName, tgName, k3sAPIServerPort, cpReadinessHealthCheck); err != nil {
 		return nil, err
 	}
 	if out.ListenerArn, err = ensureClusterListener(ctx, nlbp, accountID, lbName, out.LoadBalancerArn, out.TargetGroupArn, clusterNLBListenPort); err != nil {
@@ -202,7 +198,7 @@ func EnsureClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID, clust
 	}
 	// Konnectivity TG + listener :8132 → the 3 CP konnectivity-servers. Worker
 	// konnectivity-agents dial this VIP; server-count fan-out reaches all 3 servers.
-	if out.KonnTargetGroupArn, err = ensureClusterTG(ctx, nlbp, accountID, clusterName, konnTGName, konnectivityAgentPort, nil); err != nil {
+	if out.KonnTargetGroupArn, err = ensureClusterTG(ctx, nlbp, accountID, ownerAccountID, clusterName, konnTGName, konnectivityAgentPort, nil); err != nil {
 		return nil, err
 	}
 	if _, err = ensureClusterListener(ctx, nlbp, accountID, lbName, out.LoadBalancerArn, out.KonnTargetGroupArn, konnectivityAgentPort); err != nil {
@@ -321,16 +317,21 @@ func DeregisterClusterTarget(ctx context.Context, nlbp nlbProvisioner, accountID
 	return nil
 }
 
-// DeleteClusterNLB tears down the cluster NLB and TG. DeleteLoadBalancer cascades
-// listener cleanup. Missing resources are no-ops; LB error takes precedence if both fail.
-func DeleteClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID, clusterName string) error {
-	if clusterName == "" {
-		return errors.New("eks: DeleteClusterNLB empty cluster name")
+// DeleteClusterNLB tears down the cluster NLB and target groups by the ARNs
+// recorded at create, never by name, so it cannot reach another cluster's
+// resources. DeleteLoadBalancer cascades listeners. Empty ARNs and missing
+// resources are no-ops; the LB error takes precedence if several fail.
+func DeleteClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID string, recorded ClusterNLB) error {
+	var lbErr error
+	if recorded.LoadBalancerArn != "" {
+		if _, err := nlbp.DeleteLoadBalancer(ctx, &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(recorded.LoadBalancerArn)}, accountID); err != nil {
+			slog.WarnContext(ctx, "DeleteClusterNLB: delete NLB failed", "arn", recorded.LoadBalancerArn, "err", err)
+			lbErr = fmt.Errorf("delete NLB %s: %w", recorded.LoadBalancerArn, err)
+		}
 	}
-	lbErr := deleteClusterLB(ctx, nlbp, accountID, ClusterNLBName(clusterName))
-	tgErr := deleteClusterTG(ctx, nlbp, accountID, ClusterTargetGroupName(clusterName))
-	// The konnectivity TG is a no-op for clusters created before this topology.
-	konnErr := deleteClusterTG(ctx, nlbp, accountID, ClusterKonnTargetGroupName(clusterName))
+	tgErr := deleteClusterTG(ctx, nlbp, accountID, recorded.TargetGroupArn)
+	// The konnectivity TG ARN is empty for clusters created before this topology.
+	konnErr := deleteClusterTG(ctx, nlbp, accountID, recorded.KonnTargetGroupArn)
 	switch {
 	case lbErr != nil:
 		return lbErr
@@ -341,39 +342,56 @@ func DeleteClusterNLB(ctx context.Context, nlbp nlbProvisioner, accountID, clust
 	}
 }
 
-func deleteClusterLB(ctx context.Context, nlbp nlbProvisioner, accountID, lbName string) error {
-	lb, err := lookupLBByName(ctx, nlbp, accountID, lbName)
-	if err != nil {
-		slog.WarnContext(ctx, "DeleteClusterNLB: LB lookup failed", "name", lbName, "err", err)
-		return err
-	}
-	if lb == nil || lb.LoadBalancerArn == nil {
+func deleteClusterTG(ctx context.Context, nlbp nlbProvisioner, accountID, tgArn string) error {
+	if tgArn == "" {
 		return nil
 	}
-	if _, err := nlbp.DeleteLoadBalancer(ctx, &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: lb.LoadBalancerArn}, accountID); err != nil {
-		slog.WarnContext(ctx, "DeleteClusterNLB: delete NLB failed", "name", lbName, "err", err)
-		return fmt.Errorf("delete NLB %s: %w", lbName, err)
+	if _, err := nlbp.DeleteTargetGroup(ctx, &elbv2.DeleteTargetGroupInput{TargetGroupArn: aws.String(tgArn)}, accountID); err != nil {
+		slog.WarnContext(ctx, "DeleteClusterNLB: delete TG failed", "arn", tgArn, "err", err)
+		return fmt.Errorf("delete TG %s: %w", tgArn, err)
 	}
 	return nil
 }
 
-func deleteClusterTG(ctx context.Context, nlbp nlbProvisioner, accountID, tgName string) error {
-	tg, err := lookupTGByName(ctx, nlbp, accountID, tgName)
+// checkClusterOwns fails unless the ELBv2 resource at arn carries the cluster
+// and owner-account tags of this cluster. It guards reuse of a resource found by
+// name, which would otherwise hand one cluster's endpoint to another.
+func checkClusterOwns(ctx context.Context, nlbp nlbProvisioner, accountID, arn, ownerAccountID, clusterName string) error {
+	out, err := nlbp.DescribeTags(ctx, &elbv2.DescribeTagsInput{ResourceArns: aws.StringSlice([]string{arn})}, accountID)
 	if err != nil {
-		slog.WarnContext(ctx, "DeleteClusterNLB: TG lookup failed", "name", tgName, "err", err)
-		return err
+		return fmt.Errorf("describe tags for %s: %w", arn, err)
 	}
-	if tg == nil || tg.TargetGroupArn == nil {
-		return nil
+	got := map[string]string{}
+	for _, desc := range out.TagDescriptions {
+		if desc == nil {
+			continue
+		}
+		for _, tag := range desc.Tags {
+			if tag != nil {
+				got[aws.StringValue(tag.Key)] = aws.StringValue(tag.Value)
+			}
+		}
 	}
-	if _, err := nlbp.DeleteTargetGroup(ctx, &elbv2.DeleteTargetGroupInput{TargetGroupArn: tg.TargetGroupArn}, accountID); err != nil {
-		slog.WarnContext(ctx, "DeleteClusterNLB: delete TG failed", "name", tgName, "err", err)
-		return fmt.Errorf("delete TG %s: %w", tgName, err)
+	if got[clusterEKSClusterTagKey] != clusterName || got[clusterEKSAccountTagKey] != ownerAccountID {
+		return fmt.Errorf("%w: %s", ErrClusterNLBOwnedByOther, arn)
 	}
 	return nil
 }
 
-func ensureClusterLB(ctx context.Context, nlbp nlbProvisioner, accountID, clusterName, lbName string, subnetIDs []string, internetFacing bool, crossAccountENIs []systeminstance.ExtraENIInput, out *ClusterNLB) error {
+// ErrClusterNLBOwnedByOther is returned by EnsureClusterNLB when an NLB or
+// target group with the cluster's derived name belongs to another cluster.
+var ErrClusterNLBOwnedByOther = errors.New("eks: ELBv2 resource with the cluster's name is owned by another cluster")
+
+// clusterELBv2Tags are the ownership tags on every cluster NLB and TG.
+func clusterELBv2Tags(ownerAccountID, clusterName string) []*elbv2.Tag {
+	return []*elbv2.Tag{
+		{Key: aws.String(tags.ManagedByKey), Value: aws.String(tags.ManagedByEKS)},
+		{Key: aws.String(clusterEKSClusterTagKey), Value: aws.String(clusterName)},
+		{Key: aws.String(clusterEKSAccountTagKey), Value: aws.String(ownerAccountID)},
+	}
+}
+
+func ensureClusterLB(ctx context.Context, nlbp nlbProvisioner, accountID, ownerAccountID, clusterName, lbName string, subnetIDs []string, internetFacing bool, crossAccountENIs []systeminstance.ExtraENIInput, out *ClusterNLB) error {
 	if lb, err := lookupLBByName(ctx, nlbp, accountID, lbName); err != nil {
 		return err
 	} else if lb != nil {
@@ -385,7 +403,7 @@ func ensureClusterLB(ctx context.Context, nlbp nlbProvisioner, accountID, cluste
 		if out.LoadBalancerArn == "" || out.DNSName == "" {
 			return fmt.Errorf("eks: existing NLB %s missing arn or DNS name", lbName)
 		}
-		return nil
+		return checkClusterOwns(ctx, nlbp, accountID, out.LoadBalancerArn, ownerAccountID, clusterName)
 	}
 
 	scheme := elbv2.LoadBalancerSchemeEnumInternal
@@ -403,10 +421,7 @@ func ensureClusterLB(ctx context.Context, nlbp nlbProvisioner, accountID, cluste
 		Type:    aws.String(elbv2.LoadBalancerTypeEnumNetwork),
 		Scheme:  aws.String(scheme),
 		Subnets: aws.StringSlice(subnetIDs),
-		Tags: []*elbv2.Tag{
-			{Key: aws.String(tags.ManagedByKey), Value: aws.String(tags.ManagedByEKS)},
-			{Key: aws.String(clusterEKSClusterTagKey), Value: aws.String(clusterName)},
-		},
+		Tags:    clusterELBv2Tags(ownerAccountID, clusterName),
 	}
 	var created *elbv2.CreateLoadBalancerOutput
 	var err error
@@ -432,15 +447,19 @@ func ensureClusterLB(ctx context.Context, nlbp nlbProvisioner, accountID, cluste
 }
 
 // ensureClusterTG creates (or reuses) a TCP target group of the given name
-// forwarding to port, returning its ARN. Idempotent on name. configure, if set,
+// forwarding to port, returning its ARN. Idempotent on name; a reused group must
+// carry this cluster's ownership tags. configure, if set,
 // adjusts the create input; an existing group is returned as is, unmodified.
-func ensureClusterTG(ctx context.Context, nlbp nlbProvisioner, accountID, clusterName, tgName string, port int64, configure func(*elbv2.CreateTargetGroupInput)) (string, error) {
+func ensureClusterTG(ctx context.Context, nlbp nlbProvisioner, accountID, ownerAccountID, clusterName, tgName string, port int64, configure func(*elbv2.CreateTargetGroupInput)) (string, error) {
 	if tg, err := lookupTGByName(ctx, nlbp, accountID, tgName); err != nil {
 		return "", err
 	} else if tg != nil {
 		arn := aws.StringValue(tg.TargetGroupArn)
 		if arn == "" {
 			return "", fmt.Errorf("eks: existing TG %s missing arn", tgName)
+		}
+		if err := checkClusterOwns(ctx, nlbp, accountID, arn, ownerAccountID, clusterName); err != nil {
+			return "", err
 		}
 		return arn, nil
 	}
@@ -450,10 +469,7 @@ func ensureClusterTG(ctx context.Context, nlbp nlbProvisioner, accountID, cluste
 		Protocol:   aws.String(elbv2.ProtocolEnumTcp),
 		Port:       aws.Int64(port),
 		TargetType: aws.String(elbv2.TargetTypeEnumIp),
-		Tags: []*elbv2.Tag{
-			{Key: aws.String(tags.ManagedByKey), Value: aws.String(tags.ManagedByEKS)},
-			{Key: aws.String(clusterEKSClusterTagKey), Value: aws.String(clusterName)},
-		},
+		Tags:       clusterELBv2Tags(ownerAccountID, clusterName),
 	}
 	if configure != nil {
 		configure(in)

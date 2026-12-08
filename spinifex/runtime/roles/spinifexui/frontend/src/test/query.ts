@@ -17,6 +17,7 @@ interface CallableQueryOptions<TData, TQueryKey extends QueryKey> {
 type RefetchInterval = number | false | undefined
 
 interface PollingQueryOptions<TData, TQueryKey extends QueryKey> {
+  queryKey: NoInfer<TQueryKey>
   refetchInterval?:
     | RefetchInterval
     | ((query: Query<TData, Error, TData, TQueryKey>) => RefetchInterval)
@@ -51,19 +52,21 @@ export async function callQueryFn<TData, TQueryKey extends QueryKey>(
 export function callRefetchInterval<TData, TQueryKey extends QueryKey>(
   options: PollingQueryOptions<TData, TQueryKey>,
   data: Partial<TData>,
+  client: QueryClient = createTestQueryClient(),
 ): RefetchInterval {
-  const { refetchInterval } = options
+  const { queryKey, refetchInterval } = options
 
   // oxlint-disable-next-line anti-slop/no-runtime-typeof -- the option holds either a fixed interval or a function of the query
   if (typeof refetchInterval !== "function") {
     throw new TypeError("query options have no refetchInterval function")
   }
 
-  // SAFETY: the option only reads state.data, which is all this stub carries.
-  return refetchInterval({ state: { data } } as Query<
-    TData,
-    Error,
-    TData,
-    TQueryKey
-  >)
+  const query = client
+    .getQueryCache()
+    .build<TData, Error, TData, TQueryKey>(client, { queryKey })
+
+  // SAFETY: the option only reads state.data, which is all the caller supplies.
+  query.setData(data as TData)
+
+  return refetchInterval(query)
 }

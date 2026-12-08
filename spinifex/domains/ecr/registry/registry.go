@@ -530,27 +530,38 @@ func (reg *Registry) routeManifests(w http.ResponseWriter, r *http.Request, name
 }
 
 // resolveManifestDigest maps a reference (tag or digest) to a stored digest.
-func (reg *Registry) resolveManifestDigest(ctx context.Context, name, reference string) (string, bool) {
+// An absent tag yields ecr.ErrNotFound; any other read error is returned as is.
+func (reg *Registry) resolveManifestDigest(ctx context.Context, name, reference string) (string, error) {
 	if ecr.ValidateDigest(reference) {
-		return reference, true
+		return reference, nil
 	}
-	digest, err := reg.Meta.GetTag(ctx, reg.AccountID, name, reference)
-	if err != nil {
-		return "", false
+	return reg.Meta.GetTag(ctx, reg.AccountID, name, reference)
+}
+
+// manifestMetaFor resolves reference and reads its manifest meta. It writes
+// MANIFEST_UNKNOWN for an absent tag or manifest and a 500 for any other read
+// error, and then returns ok=false.
+func (reg *Registry) manifestMetaFor(ctx context.Context, w http.ResponseWriter, name, reference string) (string, ecr.ManifestMeta, bool) {
+	digest, err := reg.resolveManifestDigest(ctx, name, reference)
+	if err == nil {
+		var meta ecr.ManifestMeta
+		meta, err = reg.Meta.GetManifestMeta(ctx, reg.AccountID, name, digest)
+		if err == nil {
+			return digest, meta, true
+		}
 	}
-	return digest, true
+	if errors.Is(err, ecr.ErrNotFound) {
+		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
+	} else {
+		reg.internal(ctx, w, "get manifest meta", err)
+	}
+	return "", ecr.ManifestMeta{}, false
 }
 
 func (reg *Registry) headManifest(w http.ResponseWriter, r *http.Request, name, reference string) {
 	ctx := r.Context()
-	digest, ok := reg.resolveManifestDigest(ctx, name, reference)
+	digest, meta, ok := reg.manifestMetaFor(ctx, w, name, reference)
 	if !ok {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
-		return
-	}
-	meta, err := reg.Meta.GetManifestMeta(ctx, reg.AccountID, name, digest)
-	if err != nil {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
 		return
 	}
 	w.Header().Set("Docker-Content-Digest", digest)
@@ -561,14 +572,8 @@ func (reg *Registry) headManifest(w http.ResponseWriter, r *http.Request, name, 
 
 func (reg *Registry) getManifest(w http.ResponseWriter, r *http.Request, name, reference string) {
 	ctx := r.Context()
-	digest, ok := reg.resolveManifestDigest(ctx, name, reference)
+	digest, meta, ok := reg.manifestMetaFor(ctx, w, name, reference)
 	if !ok {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
-		return
-	}
-	meta, err := reg.Meta.GetManifestMeta(ctx, reg.AccountID, name, digest)
-	if err != nil {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
 		return
 	}
 	if !acceptsType(strings.Join(r.Header.Values("Accept"), ","), meta.MediaType) {
@@ -813,7 +818,11 @@ func (reg *Registry) routeTags(w http.ResponseWriter, r *http.Request, name, ref
 		return
 	}
 	if _, err := reg.Meta.GetRepo(ctx, reg.AccountID, name); err != nil {
-		WriteError(w, http.StatusNotFound, "NAME_UNKNOWN", "repository unknown")
+		if errors.Is(err, ecr.ErrNotFound) {
+			WriteError(w, http.StatusNotFound, "NAME_UNKNOWN", "repository unknown")
+			return
+		}
+		reg.internal(ctx, w, "get repository", err)
 		return
 	}
 	tags, err := reg.Meta.ListTags(ctx, reg.AccountID, name)

@@ -608,7 +608,7 @@ func TestQMPHeartbeatPoll_UsesRunstate(t *testing.T) {
 	instance := &VM{ID: "i-heartbeat-runstate", Status: StateRunning, QMPClient: qmpClient}
 	m.Insert(instance)
 	require.NoError(t, hostprocess.WritePidFile(instance.ID, os.Getpid()))
-	t.Cleanup(func() { _ = hostprocess.RemovePidFile(instance.ID) })
+	t.Cleanup(func() { _ = hostprocess.RemoveGuestPid(instance.ID) })
 
 	for range QMPMaxConsecutiveFailures {
 		assert.True(t, m.qmpHeartbeatPoll(instance))

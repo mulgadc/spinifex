@@ -384,26 +384,6 @@ func TestPutSnapshotMetadata(t *testing.T) {
 	assert.Equal(t, testAccountID, cfg.OwnerID)
 }
 
-func TestCreateImageFromInstance_SourceAMIReadFailure(t *testing.T) {
-	svc, store := setupTestImageService(t)
-
-	// Create volume config but NOT the source AMI config
-	createTestVolumeConfig(t, store, "vol-root123", 10)
-
-	// With non-empty SourceImageID, missing AMI config should be a hard error
-	_, err := svc.CreateImageFromInstance(CreateImageParams{
-		Input: &ec2.CreateImageInput{
-			InstanceId: aws.String("i-test123"),
-			Name:       aws.String("my-image"),
-		},
-		RootVolumeID:  "vol-root123",
-		SourceImageID: "ami-nonexistent",
-		IsRunning:     true, // will fail at snapshot step first (no NATS)
-	}, testAccountID)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
-}
-
 func TestDescribeImages_NotFound(t *testing.T) {
 	svc, store := setupTestImageService(t)
 

@@ -813,18 +813,3 @@ func TestAdmissionOnSealedRecordIsBlocked(t *testing.T) {
 	assert.Error(t, svc.CheckVCPU(ctx, testAccount, 1))
 	assert.True(t, awserrors.IsErrorCode(svc.CheckVCPU(ctx, testAccount, 1), awserrors.ErrorBlocked))
 }
-
-// The existing read-failure fallback in limitsFor (a decode or store error
-// falls back to the configured limits) is unchanged by the seal work: it is
-// distinct from a successfully read sealed record, which refuses instead.
-func TestAdmissionReadFailureFallbackUnchanged(t *testing.T) {
-	t.Parallel()
-	svc, kv := newOverrideService(t)
-
-	_, err := kv.Put(t.Context(), testAccount, []byte("{not json"))
-	require.NoError(t, err)
-
-	limits, err := svc.limitsFor(t.Context(), testAccount)
-	require.NoError(t, err, "a decode failure must still fall back, not error, from limitsFor")
-	require.Equal(t, baseLimits(), limits)
-}

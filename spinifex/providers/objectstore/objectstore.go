@@ -226,6 +226,7 @@ func (m *MemoryObjectStore) GetObject(_ context.Context, input *s3.GetObjectInpu
 	return &s3.GetObjectOutput{
 		Body:          io.NopCloser(bytes.NewReader(data)),
 		ContentLength: aws.Int64(int64(len(data))),
+		ETag:          aws.String(etagOf(data)),
 	}, nil
 }
 
@@ -244,6 +245,7 @@ func (m *MemoryObjectStore) HeadObject(_ context.Context, input *s3.HeadObjectIn
 
 	return &s3.HeadObjectOutput{
 		ContentLength: aws.Int64(int64(len(data))),
+		ETag:          aws.String(etagOf(data)),
 	}, nil
 }
 
@@ -264,7 +266,7 @@ func (m *MemoryObjectStore) PutObject(_ context.Context, input *s3.PutObjectInpu
 	m.objects[storageKey] = data
 	m.modified[storageKey] = time.Now().UTC()
 
-	return &s3.PutObjectOutput{}, nil
+	return &s3.PutObjectOutput{ETag: aws.String(etagOf(data))}, nil
 }
 
 // DeleteObject answers NoSuchKeyError for an absent key, matching what

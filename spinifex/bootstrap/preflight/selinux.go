@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/hostos"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	"golang.org/x/sys/unix"
 )
 
@@ -79,7 +81,53 @@ func checkSELinux(root string) []Result {
 			results = append(results, r)
 		}
 	}
-	return results
+	return append(results, checkGuestDomains(root))
+}
+
+// guestProcDir is the process table that checkGuestDomains reads.
+const guestProcDir = "/proc"
+
+// checkGuestDomains fails when a guest QEMU runs outside svirt_t, or shares
+// its category pair with another guest. Either one means guests are not
+// isolated from each other.
+func checkGuestDomains(root string) Result {
+	fail := func(detail string) Result {
+		return Result{Path: guestProcDir, Kind: "selinux", Status: Failed, Detail: detail}
+	}
+	entries, err := os.ReadDir(filepath.Join(root, guestProcDir))
+	if err != nil {
+		return fail(fmt.Sprintf("cannot list processes: %v", err))
+	}
+	owner := map[selinux.Pair]int{}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		dir := filepath.Join(root, guestProcDir, e.Name())
+		comm, err := os.ReadFile(filepath.Join(dir, "comm"))
+		if err != nil || !hostos.IsQEMUProcess(string(comm)) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "attr", "current"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fail(fmt.Sprintf("cannot read the label of QEMU pid %d: %v", pid, err))
+		}
+		label := strings.TrimRight(string(raw), "\x00\n")
+		typ, p, ok := selinux.ParseLabel(label)
+		if !ok || typ != selinux.ProcessType {
+			return fail(fmt.Sprintf("guest QEMU pid %d runs as %q, not %s with a category pair; restart the instance with this release", pid, label, selinux.ProcessType))
+		}
+		if other, dup := owner[p]; dup {
+			return fail(fmt.Sprintf("guest QEMU pids %d and %d share the category pair %s", other, pid, p.Level()))
+		}
+		owner[p] = pid
+	}
+	return Result{Path: guestProcDir, Kind: "selinux", Status: OK,
+		Detail: fmt.Sprintf("%d guest QEMU processes in %s, each with its own category pair", len(owner), selinux.ProcessType)}
 }
 
 func checkSELinuxMode(mode string) Result {

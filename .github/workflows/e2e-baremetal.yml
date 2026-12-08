@@ -82,7 +82,9 @@ jobs:
             sudo rm -rf --one-file-system "${BM_ISO_CACHE}/rootfs"
           fi
           if [ ! -c /dev/null ]; then sudo rm -f /dev/null; sudo mknod -m 666 /dev/null c 1 3; fi
-          sudo rm -rf --one-file-system "$GITHUB_WORKSPACE"/*
+          # Remove .git too: another job's sparse checkout on this runner would
+          # otherwise persist and leave this full checkout without its sources.
+          sudo find "$GITHUB_WORKSPACE" -xdev -mindepth 1 -delete
 
       - uses: actions/checkout@v7.0.1
         with:

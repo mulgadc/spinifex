@@ -38,6 +38,11 @@ type fakeReceiver struct {
 	applyErr error
 	applied  []ovn.NLBWrite
 	reads    int
+
+	unpublishErr error
+	unpublished  []ovn.NLBUnpublish
+	retireErr    error
+	retired      []ovn.NLBRetire
 }
 
 var _ NLBReceiver = (*fakeReceiver)(nil)
@@ -151,6 +156,20 @@ func (f *fakeReceiver) Apply(_ context.Context, wr ovn.NLBWrite) (string, error)
 	defer f.mu.Unlock()
 	f.applied = append(f.applied, wr)
 	return "lb-uuid", f.applyErr
+}
+
+func (f *fakeReceiver) Unpublish(_ context.Context, u ovn.NLBUnpublish) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unpublished = append(f.unpublished, u)
+	return f.unpublishErr
+}
+
+func (f *fakeReceiver) Retire(_ context.Context, r ovn.NLBRetire) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retired = append(f.retired, r)
+	return f.retireErr
 }
 
 func (f *fakeReceiver) writes() []ovn.NLBWrite {

@@ -141,7 +141,7 @@ func TestGetPasswordData_Timeout(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Nil(t, output)
-	assert.EqualError(t, err, "The instance ID 'i-slow' does not exist: "+awserrors.ErrorInvalidInstanceIDNotFound)
+	assert.EqualError(t, err, awserrors.ErrorServerInternal, "a timeout says nothing about whether the instance exists")
 }
 
 func TestGetPasswordData_DaemonError(t *testing.T) {

@@ -246,9 +246,12 @@ func (s *PlacementGroupServiceImpl) DescribePlacementGroups(ctx context.Context,
 		}
 
 		entry, err := s.kv.Get(ctx, k)
-		if err != nil {
-			slog.WarnContext(ctx, "Failed to get placement group record", "key", k, "error", err)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
+		}
+		if err != nil {
+			slog.ErrorContext(ctx, "Failed to get placement group record", "key", k, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record PlacementGroupRecord

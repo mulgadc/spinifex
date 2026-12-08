@@ -23,7 +23,8 @@ import (
 const nextPassDeadline = 20 * time.Second
 
 // heldSource blocks the read numbered holdAt until resume closes or the pass
-// ends, after it closes reached, and counts every read.
+// ends, after it closes reached. It counts every read and every read that
+// returned without error.
 type heldSource struct {
 	inner   *fixtureNLBSource
 	holdAt  int
@@ -32,6 +33,7 @@ type heldSource struct {
 
 	mu    sync.Mutex
 	calls int
+	done  int
 }
 
 var _ reconcile.NLBSource = (*heldSource)(nil)
@@ -53,13 +55,26 @@ func (s *heldSource) NLBCandidate(ctx context.Context) (*reconcile.NLBCandidate,
 			return nil, ctx.Err()
 		}
 	}
-	return s.inner.NLBCandidate(ctx)
+	c, err := s.inner.NLBCandidate(ctx)
+	if err == nil {
+		s.mu.Lock()
+		s.done++
+		s.mu.Unlock()
+	}
+	return c, err
 }
 
 func (s *heldSource) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.calls
+}
+
+// completed is the number of reads that returned without error.
+func (s *heldSource) completed() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.done
 }
 
 // sequenceStore is the real sync bucket with its leader sequence reads counted.

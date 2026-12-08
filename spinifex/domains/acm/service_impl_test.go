@@ -411,7 +411,7 @@ func TestRequestCertificate_ProviderAPI_PendingValidationNoResourceRecord(t *tes
 func TestRequestCertificate_ManualTXT_EmitsTXTResourceRecordAndIneligible(t *testing.T) {
 	t.Parallel()
 	svc := setupACMService(t)
-	svc.NorthstarHostsZone = func(domain string) bool { return true }
+	svc.NorthstarHostsZone = func(_ context.Context, account, _ string) bool { return account == testAccountID }
 
 	out, err := svc.RequestCertificate(context.Background(), &acm.RequestCertificateInput{
 		DomainName: aws.String("manual.example.com"),
@@ -441,7 +441,7 @@ func TestRequestCertificate_PrivateCA_WinsOverNorthstarHostedZone(t *testing.T) 
 	t.Parallel()
 	svc := setupACMService(t)
 	svc.TenantCA = &fakeCertAuthority{permitted: map[string]bool{"home.example.com": true}}
-	svc.NorthstarHostsZone = func(domain string) bool { return domain == "home.example.com" }
+	svc.NorthstarHostsZone = func(_ context.Context, _, domain string) bool { return domain == "home.example.com" }
 
 	out, err := svc.RequestCertificate(context.Background(), &acm.RequestCertificateInput{
 		DomainName: aws.String("home.example.com"),

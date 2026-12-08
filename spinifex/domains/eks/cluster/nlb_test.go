@@ -109,11 +109,13 @@ func (f *fakeNLBProvisioner) CreateLoadBalancer(_ context.Context, input *elbv2.
 	if f.createLBErr != nil {
 		return nil, f.createLBErr
 	}
-	if f.createLBOut == nil {
+	out := f.createLBOut
+	if out == nil {
+		// Build per call so distinct names get distinct LBs.
 		name := aws.StringValue(input.Name)
 		arn := "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/net/" + name + "/lb-001"
 		dns := name + "-lb-001.us-east-1.elb.spinifex.local"
-		f.createLBOut = &elbv2.CreateLoadBalancerOutput{
+		out = &elbv2.CreateLoadBalancerOutput{
 			LoadBalancers: []*elbv2.LoadBalancer{{
 				LoadBalancerArn:  aws.String(arn),
 				LoadBalancerName: aws.String(name),
@@ -123,10 +125,10 @@ func (f *fakeNLBProvisioner) CreateLoadBalancer(_ context.Context, input *elbv2.
 			}},
 		}
 	}
-	out := f.createLBOut
 	if len(out.LoadBalancers) > 0 {
 		name := aws.StringValue(out.LoadBalancers[0].LoadBalancerName)
 		f.lbByName[name] = out.LoadBalancers[0]
+		f.tagsByArn[aws.StringValue(out.LoadBalancers[0].LoadBalancerArn)] = input.Tags
 	}
 	return out, nil
 }
@@ -223,6 +225,7 @@ func (f *fakeNLBProvisioner) CreateTargetGroup(_ context.Context, input *elbv2.C
 	if len(out.TargetGroups) > 0 {
 		name := aws.StringValue(out.TargetGroups[0].TargetGroupName)
 		f.tgByName[name] = out.TargetGroups[0]
+		f.tagsByArn[aws.StringValue(out.TargetGroups[0].TargetGroupArn)] = input.Tags
 	}
 	return out, nil
 }
@@ -315,10 +318,10 @@ func TestEnsureClusterNLB_EmptyInputsRejected(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
 
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "", []string{"subnet-aaa"}, false, nil, nil)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "", []string{"subnet-aaa"}, false, nil, nil)
 	require.Error(t, err)
 
-	_, err = EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", nil, false, nil, nil)
+	_, err = EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", nil, false, nil, nil)
 	require.Error(t, err)
 
 	assert.Empty(t, nlbp.createLBCalls)
@@ -329,7 +332,7 @@ func TestEnsureClusterNLB_LongNameTruncatedDeterministically(t *testing.T) {
 	nlbp := newFakeNLBProvisioner()
 
 	longName := strings.Repeat("x", maxELBv2NameLen) // "eks-" + 32x = 36 chars, over the ELBv2 limit
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", longName, []string{"subnet-aaa"}, false, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, longName, []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, out)
 
@@ -348,32 +351,33 @@ func TestEnsureClusterNLB_LongNameTruncatedDeterministically(t *testing.T) {
 
 	// Deterministic + stable: recomputing from the same cluster name yields the
 	// same names, so create/lookup/delete all agree without persisting anything extra.
-	assert.Equal(t, lbName, ClusterNLBName(longName))
-	assert.Equal(t, tgName, ClusterTargetGroupName(longName))
-	assert.Equal(t, konnTGName, ClusterKonnTargetGroupName(longName))
+	assert.Equal(t, lbName, ClusterNLBName(testAccountID, longName))
+	assert.Equal(t, tgName, ClusterTargetGroupName(testAccountID, longName))
+	assert.Equal(t, konnTGName, ClusterKonnTargetGroupName(testAccountID, longName))
 }
 
 func TestSafeELBv2Name(t *testing.T) {
 	t.Parallel()
-	short := ClusterNLBName("alpha")
-	assert.Equal(t, "eks-alpha", short)
+	short := ClusterNLBName(testAccountID, "alpha")
+	assert.True(t, strings.HasPrefix(short, "eks-alpha-"), "short names stay readable: %s", short)
+	assert.Len(t, short, len("eks-alpha-")+8)
 
 	long := strings.Repeat("y", 64)
-	name1 := ClusterNLBName(long)
-	name2 := ClusterNLBName(long)
+	name1 := ClusterNLBName(testAccountID, long)
+	name2 := ClusterNLBName(testAccountID, long)
 	assert.LessOrEqual(t, len(name1), maxELBv2NameLen)
 	assert.Equal(t, name1, name2, "must be stable across calls for the same cluster name")
 
 	// Two different long names must not collide onto the same truncated name.
 	other := strings.Repeat("z", 64)
-	assert.NotEqual(t, name1, ClusterNLBName(other))
+	assert.NotEqual(t, name1, ClusterNLBName(testAccountID, other))
 }
 
 func TestEnsureClusterNLB_FreshCreatesAllThree(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
 
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa", "subnet-bbb"}, false, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa", "subnet-bbb"}, false, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, out)
 	assert.NotEmpty(t, out.LoadBalancerArn)
@@ -386,7 +390,7 @@ func TestEnsureClusterNLB_FreshCreatesAllThree(t *testing.T) {
 
 	require.Len(t, nlbp.createLBCalls, 1)
 	lbIn := nlbp.createLBCalls[0]
-	assert.Equal(t, "eks-alpha", aws.StringValue(lbIn.Name))
+	assert.Equal(t, ClusterNLBName(testAccountID, "alpha"), aws.StringValue(lbIn.Name))
 	assert.Equal(t, elbv2.LoadBalancerTypeEnumNetwork, aws.StringValue(lbIn.Type))
 	assert.Equal(t, elbv2.LoadBalancerSchemeEnumInternal, aws.StringValue(lbIn.Scheme))
 	assert.Equal(t, []string{"subnet-aaa", "subnet-bbb"}, aws.StringValueSlice(lbIn.Subnets))
@@ -394,14 +398,14 @@ func TestEnsureClusterNLB_FreshCreatesAllThree(t *testing.T) {
 
 	require.Len(t, nlbp.createTGCalls, 2)
 	tgIn := nlbp.createTGCalls[0]
-	assert.Equal(t, "eks-alpha-cp", aws.StringValue(tgIn.Name))
+	assert.Equal(t, ClusterTargetGroupName(testAccountID, "alpha"), aws.StringValue(tgIn.Name))
 	assert.Equal(t, elbv2.ProtocolEnumTcp, aws.StringValue(tgIn.Protocol))
 	assert.Equal(t, k3sAPIServerPort, aws.Int64Value(tgIn.Port))
 	assert.Equal(t, elbv2.TargetTypeEnumIp, aws.StringValue(tgIn.TargetType))
 	assertELBv2TaggedAsEKS(t, tgIn.Tags, "alpha")
 	// Second TG is the konnectivity :8132 group fronting the CP konnectivity-servers.
 	konnTGIn := nlbp.createTGCalls[1]
-	assert.Equal(t, "eks-alpha-konn", aws.StringValue(konnTGIn.Name))
+	assert.Equal(t, ClusterKonnTargetGroupName(testAccountID, "alpha"), aws.StringValue(konnTGIn.Name))
 	assert.Equal(t, konnectivityAgentPort, aws.Int64Value(konnTGIn.Port))
 	assert.NotEmpty(t, out.KonnTargetGroupArn)
 
@@ -431,7 +435,7 @@ func TestEnsureClusterNLB_NoFrontendIPFailsLoud(t *testing.T) {
 	nlbp := newFakeNLBProvisioner()
 	nlbp.frontendIP = "" // no external IP pool → LB comes up without a reachable address
 
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, true, nil, nil)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, true, nil, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrClusterNLBFrontendIPUnavailable)
 	// The LB was still created (sync attempt) before the loud fail.
@@ -443,7 +447,7 @@ func TestEnsureClusterNLB_InternetFacingUsesPublicAddress(t *testing.T) {
 	nlbp := newFakeNLBProvisioner()
 	nlbp.frontendIP = "203.0.113.7"
 
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, true, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, true, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "203.0.113.7", out.FrontendIP)
 	require.Len(t, nlbp.createLBSyncCalls, 1)
@@ -453,10 +457,10 @@ func TestEnsureClusterNLB_InternetFacingUsesPublicAddress(t *testing.T) {
 func TestEnsureClusterNLB_APIServerTGHealthChecksWebhookReadiness(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 
-	api := nlbp.tgByName["eks-alpha-cp"]
+	api := nlbp.tgByName[ClusterTargetGroupName(testAccountID, "alpha")]
 	require.NotNil(t, api)
 	assert.Equal(t, elbv2.ProtocolEnumTcp, aws.StringValue(api.Protocol), "traffic stays TCP")
 	assert.Equal(t, elbv2.ProtocolEnumHttp, aws.StringValue(api.HealthCheckProtocol))
@@ -468,7 +472,7 @@ func TestEnsureClusterNLB_APIServerTGHealthChecksWebhookReadiness(t *testing.T) 
 	assert.Less(t, aws.Int64Value(api.HealthCheckTimeoutSeconds), aws.Int64Value(api.HealthCheckIntervalSeconds),
 		"the probe must time out before the next one starts")
 
-	konn := nlbp.tgByName["eks-alpha-konn"]
+	konn := nlbp.tgByName[ClusterKonnTargetGroupName(testAccountID, "alpha")]
 	require.NotNil(t, konn)
 	assert.Nil(t, konn.HealthCheckProtocol, "konnectivity TG keeps the default health check")
 	assert.Nil(t, konn.HealthCheckPort)
@@ -478,22 +482,24 @@ func TestEnsureClusterNLB_APIServerTGHealthChecksWebhookReadiness(t *testing.T) 
 func TestEnsureClusterNLB_ExistingAPIServerTGIsLeftAsIs(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
+	tgName := ClusterTargetGroupName(testAccountID, "alpha")
 	legacy := &elbv2.TargetGroup{
-		TargetGroupArn:  aws.String("arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/eks-alpha-cp/legacy"),
-		TargetGroupName: aws.String("eks-alpha-cp"),
+		TargetGroupArn:  aws.String("arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + tgName + "/legacy"),
+		TargetGroupName: aws.String(tgName),
 		Protocol:        aws.String(elbv2.ProtocolEnumTcp),
 		Port:            aws.Int64(k3sAPIServerPort),
 	}
-	nlbp.tgByName["eks-alpha-cp"] = legacy
+	nlbp.tgByName[tgName] = legacy
+	nlbp.tagsByArn[aws.StringValue(legacy.TargetGroupArn)] = clusterELBv2Tags(testAccountID, "alpha")
 
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, aws.StringValue(legacy.TargetGroupArn), out.TargetGroupArn)
 	for _, in := range nlbp.createTGCalls {
-		assert.NotEqual(t, "eks-alpha-cp", aws.StringValue(in.Name), "an existing TG is not re-created")
+		assert.NotEqual(t, tgName, aws.StringValue(in.Name), "an existing TG is not re-created")
 	}
-	stored := nlbp.tgByName["eks-alpha-cp"]
+	stored := nlbp.tgByName[tgName]
 	assert.Nil(t, stored.HealthCheckProtocol, "an existing TG keeps its original health check")
 	assert.Nil(t, stored.HealthCheckPort)
 	assert.Nil(t, stored.HealthCheckPath)
@@ -503,14 +509,14 @@ func TestEnsureClusterNLB_IdempotentReusesExisting(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
 
-	first, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	first, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 
 	createLBCount := len(nlbp.createLBCalls)
 	createTGCount := len(nlbp.createTGCalls)
 	createListenerCount := len(nlbp.createListenerCalls)
 
-	second, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	second, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, first.LoadBalancerArn, second.LoadBalancerArn)
@@ -528,7 +534,7 @@ func TestEnsureClusterNLB_LBCreateErrorSurfaced(t *testing.T) {
 	nlbp := newFakeNLBProvisioner()
 	nlbp.createLBErr = errors.New("InsufficientCapacity")
 
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "create NLB eks-alpha")
 	assert.Empty(t, nlbp.createTGCalls, "TG create should not run when LB create fails")
@@ -555,7 +561,7 @@ func TestEnsureClusterNLB_InternetFacingSchemeAndPublicFrontendIP(t *testing.T) 
 		}},
 	}
 
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, true, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, true, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, nlbp.createLBCalls, 1)
 	assert.Equal(t, elbv2.LoadBalancerSchemeEnumInternetFacing, aws.StringValue(nlbp.createLBCalls[0].Scheme))
@@ -581,7 +587,7 @@ func TestEnsureClusterNLB_InternalSchemeUsesPrivateFrontendIP(t *testing.T) {
 		}},
 	}
 
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, nlbp.createLBCalls, 1)
 	assert.Equal(t, elbv2.LoadBalancerSchemeEnumInternal, aws.StringValue(nlbp.createLBCalls[0].Scheme))
@@ -593,7 +599,7 @@ func TestEnsureClusterNLB_NarrowedPublicAccessSetsIngressCIDRs(t *testing.T) {
 	nlbp := newFakeNLBProvisioner()
 
 	cidrs := []string{"203.0.113.0/24", "198.51.100.7/32"}
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, true, cidrs, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, true, cidrs, nil)
 	require.NoError(t, err)
 
 	require.Len(t, nlbp.setIngressCalls, 1, "narrowed public access should drive SetLoadBalancerIngressCIDRs")
@@ -612,7 +618,7 @@ func TestEnsureClusterNLB_DefaultPublicAccessSkipsIngressCIDRs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nlbp := newFakeNLBProvisioner()
-			_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, true, tc.cidrs, nil)
+			_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, true, tc.cidrs, nil)
 			require.NoError(t, err)
 			assert.Empty(t, nlbp.setIngressCalls, "wide-open front-end needs no ingress override")
 		})
@@ -625,7 +631,7 @@ func TestEnsureClusterNLB_InternalSkipsIngressCIDRs(t *testing.T) {
 
 	// Even with narrowed CIDRs, an internal NLB ignores them — its ingress
 	// already tracks the VPC CIDR, not a public front-end.
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, []string{"203.0.113.0/24"}, nil)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, []string{"203.0.113.0/24"}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, nlbp.setIngressCalls)
 }
@@ -635,7 +641,7 @@ func TestEnsureClusterNLB_SetIngressErrorSurfaced(t *testing.T) {
 	nlbp := newFakeNLBProvisioner()
 	nlbp.setIngressErr = errors.New("InvalidLoadBalancer")
 
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, true, []string{"203.0.113.0/24"}, nil)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, true, []string{"203.0.113.0/24"}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "set NLB ingress CIDRs for eks-alpha")
 }
@@ -731,10 +737,10 @@ func TestDeregisterClusterTarget_PostsENIIPAndAPIPort(t *testing.T) {
 func TestDeleteClusterNLB_DeletesBoth(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
-	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 
-	require.NoError(t, DeleteClusterNLB(context.Background(), nlbp, "111122223333", "alpha"))
+	require.NoError(t, DeleteClusterNLB(context.Background(), nlbp, "111122223333", *out))
 	require.Len(t, nlbp.deleteLBCalls, 1)
 	assert.Equal(t, out.LoadBalancerArn, aws.StringValue(nlbp.deleteLBCalls[0].LoadBalancerArn))
 	require.Len(t, nlbp.deleteTGCalls, 2, "control-plane TG + konnectivity TG")
@@ -746,11 +752,11 @@ func TestDeleteClusterNLB_DeletesBoth(t *testing.T) {
 	assert.True(t, deletedTGs[out.KonnTargetGroupArn], "konnectivity TG deleted")
 }
 
-func TestDeleteClusterNLB_MissingResourcesNoOp(t *testing.T) {
+func TestDeleteClusterNLB_NothingRecordedNoOp(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
 
-	require.NoError(t, DeleteClusterNLB(context.Background(), nlbp, "111122223333", "alpha"))
+	require.NoError(t, DeleteClusterNLB(context.Background(), nlbp, "111122223333", ClusterNLB{}))
 	assert.Empty(t, nlbp.deleteLBCalls)
 	assert.Empty(t, nlbp.deleteTGCalls)
 }
@@ -758,15 +764,78 @@ func TestDeleteClusterNLB_MissingResourcesNoOp(t *testing.T) {
 func TestDeleteClusterNLB_FirstErrorSurfacedSweepContinues(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	out, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
 	require.NoError(t, err)
 	nlbp.deleteLBErr = errors.New("LoadBalancerInUse")
 
-	err = DeleteClusterNLB(context.Background(), nlbp, "111122223333", "alpha")
+	err = DeleteClusterNLB(context.Background(), nlbp, "111122223333", *out)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "delete NLB eks-alpha")
+	assert.Contains(t, err.Error(), "delete NLB "+out.LoadBalancerArn)
 	assert.Len(t, nlbp.deleteLBCalls, 1)
 	assert.Len(t, nlbp.deleteTGCalls, 2, "both TG deletes still attempted after LB delete fails")
+}
+
+// Same-name clusters in two accounts share the system account that holds the
+// NLBs, so each must get its own NLB and TGs, and deleting one leaves the other.
+func TestClusterNLB_SameNameInTwoAccountsIsolated(t *testing.T) {
+	t.Parallel()
+	const sysAcct, acctA, acctB = "000000000000", "111111111111", "222222222222"
+	nlbp := newFakeNLBProvisioner()
+
+	a, err := EnsureClusterNLB(context.Background(), nlbp, sysAcct, acctA, "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	require.NoError(t, err)
+	b, err := EnsureClusterNLB(context.Background(), nlbp, sysAcct, acctB, "alpha", []string{"subnet-aaa"}, false, nil, nil)
+	require.NoError(t, err)
+
+	assert.Len(t, nlbp.createLBCalls, 2, "account B must not reuse account A's NLB")
+	assert.Len(t, nlbp.createTGCalls, 4, "account B must not reuse account A's target groups")
+	assert.NotEqual(t, a.LoadBalancerArn, b.LoadBalancerArn)
+	assert.NotEqual(t, a.TargetGroupArn, b.TargetGroupArn)
+	assert.NotEqual(t, a.KonnTargetGroupArn, b.KonnTargetGroupArn)
+
+	require.NoError(t, DeleteClusterNLB(context.Background(), nlbp, sysAcct, *b))
+
+	assert.Contains(t, nlbp.lbByName, ClusterNLBName(acctA, "alpha"), "account A's NLB must survive account B's delete")
+	assert.Contains(t, nlbp.tgByName, ClusterTargetGroupName(acctA, "alpha"))
+	assert.Contains(t, nlbp.tgByName, ClusterKonnTargetGroupName(acctA, "alpha"))
+	assert.NotContains(t, nlbp.lbByName, ClusterNLBName(acctB, "alpha"))
+	assert.NotContains(t, nlbp.tgByName, ClusterTargetGroupName(acctB, "alpha"))
+	assert.NotContains(t, nlbp.tgByName, ClusterKonnTargetGroupName(acctB, "alpha"))
+}
+
+// A resource that already holds the cluster's derived name but carries another
+// cluster's ownership tags is refused, never adopted.
+func TestEnsureClusterNLB_RefusesResourceOwnedByOtherCluster(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		seed func(f *fakeNLBProvisioner)
+	}{
+		{"load balancer", func(f *fakeNLBProvisioner) {
+			n := ClusterNLBName(testAccountID, "alpha")
+			arn := "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/net/" + n + "/other"
+			f.lbByName[n] = &elbv2.LoadBalancer{LoadBalancerArn: aws.String(arn), LoadBalancerName: aws.String(n), DNSName: aws.String(n + ".elb")}
+			f.tagsByArn[arn] = clusterELBv2Tags("999999999999", "alpha")
+		}},
+		{"target group", func(f *fakeNLBProvisioner) {
+			n := ClusterTargetGroupName(testAccountID, "alpha")
+			arn := "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + n + "/other"
+			f.tgByName[n] = &elbv2.TargetGroup{TargetGroupArn: aws.String(arn), TargetGroupName: aws.String(n)}
+			f.tagsByArn[arn] = clusterELBv2Tags(testAccountID, "beta")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			nlbp := newFakeNLBProvisioner()
+			tc.seed(nlbp)
+
+			_, err := EnsureClusterNLB(context.Background(), nlbp, "111122223333", testAccountID, "alpha", []string{"subnet-aaa"}, false, nil, nil)
+			require.ErrorIs(t, err, ErrClusterNLBOwnedByOther)
+			assert.Empty(t, nlbp.createListenerCalls, "no listener may be wired onto another cluster's resource")
+			assert.Empty(t, nlbp.registerCalls)
+		})
+	}
 }
 
 func assertELBv2TaggedAsEKS(t *testing.T, tgs []*elbv2.Tag, clusterName string) {
@@ -780,6 +849,7 @@ func assertELBv2TaggedAsEKS(t *testing.T, tgs []*elbv2.Tag, clusterName string) 
 	}
 	assert.Equal(t, tags.ManagedByEKS, got[tags.ManagedByKey])
 	assert.Equal(t, clusterName, got[clusterEKSClusterTagKey])
+	assert.Equal(t, testAccountID, got[clusterEKSAccountTagKey])
 }
 
 // seedLBCALB registers an LBC-style ALB in the fake with the given VPC and an

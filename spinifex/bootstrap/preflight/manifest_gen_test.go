@@ -6,28 +6,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
-// repoRoot walks up from this test file's directory until scripts/setup.sh
-// is found, so the drift guard locates the checkout regardless of where
-// `go test` is invoked from.
+// repoRoot walks up from the package directory, the working directory of
+// go test, until scripts/setup.sh is found.
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed to resolve this test file's path")
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	dir := filepath.Dir(file)
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "scripts", "setup.sh")); err == nil {
 			return dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			t.Fatal("could not locate repo root: no scripts/setup.sh found walking up from test file")
+			t.Fatal("could not locate repo root: no scripts/setup.sh found walking up from the package directory")
 		}
 		dir = parent
 	}

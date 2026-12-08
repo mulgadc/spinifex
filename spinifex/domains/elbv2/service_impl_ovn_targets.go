@@ -118,7 +118,7 @@ func (s *ELBv2ServiceImpl) editOVNTargets(ctx context.Context, op, arn, accountI
 	switch {
 	case refused != nil && errors.Is(err, refused):
 		return refused
-	case errors.Is(err, errFixtureOwnerLost), errors.Is(err, errFixtureNotSealed):
+	case errors.Is(err, errFixtureOwnerLost), errors.Is(err, errFixtureNotSealed), errors.Is(err, errFixtureDeleting):
 		return invalidOVNConfiguration("The target group must be the forward target of a load balancer listener")
 	case err != nil:
 		slog.ErrorContext(ctx, op+": fixture target edit failed", "arn", arn, "err", err)

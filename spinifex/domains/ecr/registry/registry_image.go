@@ -143,9 +143,12 @@ func (reg *Registry) storeManifest(ctx context.Context, account, repo, ref, cont
 // image yields ErrImageNotFound.
 func (reg *Registry) GetManifest(ctx context.Context, account, repo, ref string, acceptedTypes []string) ([]byte, string, string, error) {
 	scoped := reg.forAccount(account)
-	digest, ok := scoped.resolveManifestDigest(ctx, repo, ref)
-	if !ok {
-		return nil, "", "", ErrImageNotFound
+	digest, err := scoped.resolveManifestDigest(ctx, repo, ref)
+	if err != nil {
+		if errors.Is(err, ecr.ErrNotFound) {
+			return nil, "", "", ErrImageNotFound
+		}
+		return nil, "", "", err
 	}
 	meta, err := scoped.Meta.GetManifestMeta(ctx, account, repo, digest)
 	if err != nil {

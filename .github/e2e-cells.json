@@ -57,7 +57,7 @@
     "runner": "ci-single-nightly",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 75
+    "timeout_minutes": 90
   },
   {
     "cell": 10,

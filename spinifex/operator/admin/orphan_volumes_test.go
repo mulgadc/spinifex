@@ -35,7 +35,7 @@ func createProviderVolume(t *testing.T, provider *ebsprovider.MemoryProvider, vo
 
 func documentVolume(t *testing.T, metadata *ebsmetadata.Store, volumeID string) {
 	t.Helper()
-	require.NoError(t, metadata.PutVolume(t.Context(), ebsmetadata.Volume{
+	require.NoError(t, metadata.CreateVolume(t.Context(), ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: "123456789012", CapacityGiB: 1, State: "available",
 	}))
 }

@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"strconv"
+	"strings"
 )
 
 // imdsReplyNexthop is a synthetic, host-only next-hop for the per-tap reply route.
@@ -47,13 +48,30 @@ func InstallTapReplyRouting(ctx context.Context, r Runner, d IMDSTapDatapath) er
 		return fmt.Errorf("install IMDS reply neigh (endpoint %s): %w", d.Endpoint, err)
 	}
 
-	// `ip rule add` appends duplicates, so delete any prior rule for this endpoint
-	// before adding exactly one. del-by-selector matches our rule uniquely (oif).
-	_, _ = r.Run(ctx, "ip", "rule", "del", "oif", d.Endpoint, "lookup", table)
-	if _, err := r.Run(ctx, "ip", "rule", "add", "oif", d.Endpoint, "lookup", table); err != nil {
-		return fmt.Errorf("install IMDS reply rule (oif %s table %s): %w", d.Endpoint, table, err)
+	if err := ensureTapReplyRule(ctx, r, d.Endpoint, table); err != nil {
+		return err
 	}
 	slog.Info("IMDS tap reply routing installed", "endpoint", d.Endpoint, "table", table)
+	return nil
+}
+
+// ensureTapReplyRule adds the oif rule only when it is not listed, so a repair
+// never removes the route of a running guest. A new rule gets a lower pref than
+// any older rule for the endpoint, so it takes precedence.
+func ensureTapReplyRule(ctx context.Context, r Runner, endpoint, table string) error {
+	out, err := r.Run(ctx, "ip", "rule", "show")
+	if err != nil {
+		return fmt.Errorf("list ip rules: %s: %w", string(out), err)
+	}
+	want := "from all oif " + endpoint + " lookup " + table
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if _, sel, ok := strings.Cut(line, ":"); ok && strings.Join(strings.Fields(sel), " ") == want {
+			return nil
+		}
+	}
+	if _, err := r.Run(ctx, "ip", "rule", "add", "oif", endpoint, "lookup", table); err != nil {
+		return fmt.Errorf("install IMDS reply rule (oif %s table %s): %w", endpoint, table, err)
+	}
 	return nil
 }
 

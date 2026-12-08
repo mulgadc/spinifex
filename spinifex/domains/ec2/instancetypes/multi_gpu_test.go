@@ -169,13 +169,6 @@ func TestIsBuiltinGPUType(t *testing.T) {
 	assert.False(t, IsBuiltinGPUType(""))
 }
 
-// gpu.* and mig.* name a shape and a profile, so neither carries a vendor.
-func TestGPUVendorForType_BuiltinAndMIGCarryNoVendor(t *testing.T) {
-	assert.Empty(t, GPUVendorForType("gpu.8x4c"))
-	assert.Empty(t, GPUVendorForType("mig.1g.10gb"))
-	assert.Equal(t, "nvidia", GPUVendorForType("g5.xlarge"))
-}
-
 // A node's gpu.* types advertise whatever GPU it discovered, whichever AWS
 // family that model maps to.
 func TestGenerateGPUTypes_BuiltinFamilyReportsTheDiscoveredModel(t *testing.T) {

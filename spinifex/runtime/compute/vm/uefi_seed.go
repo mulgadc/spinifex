@@ -86,7 +86,16 @@ func (m *Manager) SeedUEFIVarStore(ctx context.Context, instance *VM, image *uef
 
 	// From here the record exists, so terminate reaches every object put
 	// under the prefix, and a failed RunInstances terminates the instance.
-	m.Inspect(instance, func(v *VM) { v.UEFIStoreUnowned = false })
+	terminating := false
+	m.Inspect(instance, func(v *VM) {
+		v.UEFIStoreUnowned = false
+		terminating = v.Status == StateShuttingDown || v.Status == StateTerminated
+	})
+	// A terminate that ran while the store was unowned left it unmarked.
+	if terminating {
+		m.markUEFIStoreForDeletion(instance)
+		return fmt.Errorf("instance %s terminated while its UEFI variable store was seeded", instance.ID)
+	}
 	start := time.Now()
 	key, err := uefistore.NewObjectKey(instance.ID)
 	if err != nil {

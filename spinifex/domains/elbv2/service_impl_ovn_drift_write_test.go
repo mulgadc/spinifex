@@ -86,19 +86,21 @@ func fixtureTopology(h *ovnCreateHarness) reconcile.NLBTopologyInput {
 }
 
 // gatedReceiver is a real guarded Northbound connection that can hold the
-// first witness read or the first submission, and holds every witness read
-// after the first pass when later is set. Parent reads are not gated.
+// first witness read, the first write or the first unpublish, and holds every
+// witness read after the first pass when later is set. Parent reads are not gated.
 type gatedReceiver struct {
 	*ovn.NLBWriter
 
-	holdRead, holdApply bool
-	later               bool
-	reached, resume     chan struct{}
-	done                <-chan struct{}
+	holdRead, holdApply, holdUnpublish bool
+	holdGroups                         bool
+	later                              bool
+	reached, resume                    chan struct{}
+	done                               <-chan struct{}
 
-	mu            sync.Mutex
-	witness       string
-	reads, writes int
+	mu                                  sync.Mutex
+	witness                             string
+	reads, writes, unpublishes, retires int
+	groupReads                          int
 }
 
 var _ reconcile.NLBReceiver = (*gatedReceiver)(nil)
@@ -201,6 +203,9 @@ type nlbLab struct {
 	// afterRead runs once in a fixture removal after its reads and before its
 	// transaction, when set.
 	afterRead func()
+	// beforeRootDelete runs once in teardown and removeSecond immediately
+	// before the transaction that deletes their root rows, when set.
+	beforeRootDelete func()
 }
 
 func newNLBLab(h *ovnCreateHarness) *nlbLab {

@@ -27,6 +27,9 @@ type fakeVolumeResizer struct {
 	// detachErr fails the terminate-time detach; detached records the ones made.
 	detachErr error
 	detached  []string
+	// beforeDetach runs as the forced detach starts, so a test can move the
+	// attachment after the caller checked it.
+	beforeDetach func()
 
 	describeErr error
 	modifyErr   error
@@ -102,10 +105,18 @@ func (f *fakeVolumeResizer) ExpandAttachedToStopped(ctx context.Context, _, volu
 }
 
 func (f *fakeVolumeResizer) ForceDetachVolume(_ context.Context, in *ec2.DetachVolumeInput, _ string) (*ec2.VolumeAttachment, error) {
+	if f.beforeDetach != nil {
+		f.beforeDetach()
+	}
 	if f.detachErr != nil {
 		return nil, f.detachErr
 	}
 	volumeID := aws.StringValue(in.VolumeId)
+	// Mirrors the store: a detach that names an instance refuses a volume
+	// attached to another one.
+	if inst := aws.StringValue(in.InstanceId); inst != "" && f.attachedTo[volumeID] != inst {
+		return nil, errors.New(awserrors.ErrorInvalidAttachmentNotFound)
+	}
 	delete(f.attachedTo, volumeID)
 	f.detached = append(f.detached, volumeID)
 	return &ec2.VolumeAttachment{VolumeId: in.VolumeId}, nil

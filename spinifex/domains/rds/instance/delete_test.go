@@ -699,3 +699,17 @@ func TestS7_RetriedDeleteKeepsTheVolumeUntilItsFinalSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, h.volumes.deleted, "the volume must outlive the cut of its final snapshot")
 }
+
+// The volume moves to another instance after the release checked it; the
+// forced detach names the checked instance, so the new attachment stays.
+func TestReleaseDataVolumeFromStopped_LeavesAnAttachmentMadeAfterItsCheck(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.storage.attachedTo = map[string]string{"vol-rdsdata01": testInstance}
+	h.storage.beforeDetach = func() { h.storage.attachedTo["vol-rdsdata01"] = "i-newowner" }
+
+	require.NoError(t, h.svc.releaseDataVolumeFromStopped(t.Context(), testInstance, "vol-rdsdata01"))
+
+	assert.Equal(t, "i-newowner", h.storage.attachedTo["vol-rdsdata01"])
+	assert.Empty(t, h.storage.detached)
+}

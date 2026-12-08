@@ -38,7 +38,7 @@ func (f *fakeVolumeCreator) CreateVolume(ctx context.Context, input *ec2.CreateV
 			CapacityGiB: safecast.Int64ToUint64(aws.Int64Value(input.Size)),
 			State:       string(ebsprovider.VolumeStateAvailable),
 		}
-		if err := f.metadata.PutVolume(ctx, doc); err != nil {
+		if err := f.metadata.CreateVolume(ctx, doc); err != nil {
 			return nil, err
 		}
 	}

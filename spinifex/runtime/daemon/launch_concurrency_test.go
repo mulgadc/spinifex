@@ -96,7 +96,15 @@ func TestLaunchRunInstances_ConcurrentLaunchesDoNotRaceWriteState(t *testing.T) 
 
 type acceptingVolumeState struct{}
 
-func (acceptingVolumeState) UpdateVolumeState(_, _, _, _, _ string) error { return nil }
+func (acceptingVolumeState) MarkVolumeAttached(_, _, _ string, a vm.VolumeAttachment) (vm.VolumeAttachment, error) {
+	return a, nil
+}
+
+func (acceptingVolumeState) MarkVolumeDetached(_, _ string, _ vm.VolumeAttachment) error { return nil }
+
+func (acceptingVolumeState) VolumeAttachment(_, _ string) (vm.VolumeAttachment, error) {
+	return vm.VolumeAttachment{}, nil
+}
 
 // nopPlumber is a recordingPlumber that records nothing, so concurrent
 // launches can share it.

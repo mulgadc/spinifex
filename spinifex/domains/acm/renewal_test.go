@@ -238,7 +238,7 @@ func TestWorker_ScanOnce_SkipsIneligibleAndImported_RenewsEligible(t *testing.T)
 	}
 
 	// MANUAL_TXT: INELIGIBLE by construction (challenge token rotates per order).
-	svc.NorthstarHostsZone = func(string) bool { return true }
+	svc.NorthstarHostsZone = func(context.Context, string, string) bool { return true }
 	manualOut, err := svc.RequestCertificate(context.Background(), &acm.RequestCertificateInput{
 		DomainName: aws.String("manual-skip.example.com"),
 	}, testAccountID)

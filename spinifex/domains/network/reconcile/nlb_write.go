@@ -65,6 +65,8 @@ type NLBReceiver interface {
 	ReadPortGroups(ctx context.Context, name string) ([]nbdb.PortGroup, error)
 	ReadStaticRoutes(ctx context.Context, prefix string) ([]nbdb.LogicalRouterStaticRoute, error)
 	Apply(ctx context.Context, wr ovn.NLBWrite) (string, error)
+	Unpublish(ctx context.Context, u ovn.NLBUnpublish) error
+	Retire(ctx context.Context, r ovn.NLBRetire) error
 }
 
 var _ NLBReceiver = (*ovn.NLBWriter)(nil)
@@ -81,6 +83,9 @@ type GuardedNLBWriter struct {
 	Topology NLBTopologyInput
 	Policy   *NLBPolicyInput
 	Observed *NLBPolicyObservation
+	// TargetGroup is the target's security group. A retirement needs it only
+	// when the installed target ACL is gone and no longer names its group.
+	TargetGroup string
 }
 
 var _ NLBWriter = (*GuardedNLBWriter)(nil)

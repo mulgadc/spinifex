@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -22,10 +21,10 @@ import (
 // guestLib is the SQS guest's shell library, from the repository root.
 func guestLib(t *testing.T) string {
 	t.Helper()
-	_, here, _, ok := runtime.Caller(0)
-	require.True(t, ok)
-	p := filepath.Join(filepath.Dir(here), "..", "..", "..", "..", "..", "build", "microvm", "sqs-worker", "sqs-worker-lib.sh")
-	_, err := os.Stat(p)
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	p := filepath.Join(wd, "..", "..", "..", "..", "..", "build", "microvm", "sqs-worker", "sqs-worker-lib.sh")
+	_, err = os.Stat(p)
 	require.NoError(t, err)
 	return p
 }

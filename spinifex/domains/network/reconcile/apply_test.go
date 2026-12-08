@@ -22,6 +22,22 @@ import (
 // newTestReconciler builds a reconciler around the in-memory OVN mock.
 func newTestReconciler(t *testing.T) (*reconciler, *mock.Client) {
 	t.Helper()
+	cfg, m := newTestConfig(t)
+	rec, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	r, ok := rec.(*reconciler)
+	if !ok {
+		t.Fatalf("New returned %T, want *reconciler", rec)
+	}
+	return r, m
+}
+
+// newTestConfig gives a complete reconciler configuration around the
+// in-memory OVN mock.
+func newTestConfig(t *testing.T) (Config, *mock.Client) {
+	t.Helper()
 	m := mock.New()
 	sg := policy.NewSecurityGroupManager(m, policy.EgressPolicy{})
 	nat, err := policy.NewNATManager(m, policy.NATModeDistributed)
@@ -40,18 +56,10 @@ func newTestReconciler(t *testing.T) (*reconciler, *mock.Client) {
 		t.Fatalf("NewIGWManager: %v", err)
 	}
 	topo := topology.NewLiveManager(m)
-	rec, err := New(Config{
+	return Config{
 		OVN: m, SG: sg, NAT: nat, Routes: routes, IGW: igw, Topology: topo,
 		LocalAZ: "us-east-1a", NodeHostname: "test-host",
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	r, ok := rec.(*reconciler)
-	if !ok {
-		t.Fatalf("New returned %T, want *reconciler", rec)
-	}
-	return r, m
+	}, m
 }
 
 func TestReconcile_TopoOrder_VPCThenSubnetThenPort(t *testing.T) {

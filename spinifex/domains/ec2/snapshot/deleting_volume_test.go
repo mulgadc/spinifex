@@ -14,10 +14,11 @@ const fencedList = `["` + ebsmetadata.SnapshotIndexDeleteFence + `"]`
 
 func (f *pendingFixture) markVolumeDeleting() {
 	f.t.Helper()
-	volume, err := f.metadata.GetVolume(f.t.Context(), testAccountID, pendingVolumeID)
+	_, err := f.metadata.UpdateVolume(f.t.Context(), testAccountID, pendingVolumeID, func(v *ebsmetadata.Volume) error {
+		v.State = string(ebsprovider.VolumeStateDeleting)
+		return nil
+	})
 	require.NoError(f.t, err)
-	volume.State = string(ebsprovider.VolumeStateDeleting)
-	require.NoError(f.t, f.metadata.PutVolume(f.t.Context(), volume))
 }
 
 func (f *pendingFixture) fenceVolume() {

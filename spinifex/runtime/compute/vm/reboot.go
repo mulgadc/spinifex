@@ -72,6 +72,14 @@ func (m *Manager) Reboot(ctx context.Context, id string) error {
 		return fmt.Errorf("%w: cannot reboot instance %s in state %s",
 			ErrInvalidTransition, id, status)
 	}
+	// The new QEMU starts at the guest's held pair. A guest with none cannot
+	// start again, so it is refused here, before it powers down.
+	if labels := m.deps.GuestLabels; labels.Active() {
+		if _, held := labels.Held(id); !held {
+			return fmt.Errorf("%w: instance %s runs with no SELinux pair; stop and start it to give it one",
+				ErrInvalidTransition, id)
+		}
+	}
 
 	// Claiming the flag tells the heartbeat to leave the guest alone while it
 	// is down, and serialises reboots, so a repeated request joins the one in
@@ -176,7 +184,7 @@ func (m *Manager) relaunchGuest(ctx context.Context, instance *VM) (int64, error
 	}
 	fresh, err := newQMPClientWithHandshake(ctx, instance)
 	if err != nil {
-		if pid, pidErr := hostprocess.ReadPidFile(instance.ID); pidErr == nil && pid > 0 {
+		if pid, pidErr := hostprocess.ReadGuestPid(instance.ID); pidErr == nil && pid > 0 {
 			_ = hostprocess.ForceKillProcess(pid, relaunchKillTimeout)
 		}
 		return 0, fmt.Errorf("%w: connect QMP: %w", errRelaunchFailed, err)
@@ -194,7 +202,7 @@ func (m *Manager) relaunchGuest(ctx context.Context, instance *VM) (int64, error
 // endQEMUForRelaunch ends the guest's process and waits until it has exited,
 // so its NBD connections are closed before the replacement opens them.
 func (m *Manager) endQEMUForRelaunch(ctx context.Context, instance *VM) error {
-	pid, _ := hostprocess.ReadPidFile(instance.ID)
+	pid, _ := hostprocess.ReadGuestPid(instance.ID)
 	// Disown it first: its exit is the reboot's doing, not a crash.
 	instance.qemuPID.Store(0)
 
@@ -297,7 +305,7 @@ func (m *Manager) captureBootDiagnostics(ctx context.Context, instance *VM, reas
 	pid := instance.qemuPID.Load()
 	if pid == 0 {
 		// A process adopted across a daemon restart has no waiter, only a pid file.
-		if p, err := hostprocess.ReadPidFile(instance.ID); err == nil {
+		if p, err := hostprocess.ReadGuestPid(instance.ID); err == nil {
 			pid = int64(p)
 		}
 	}

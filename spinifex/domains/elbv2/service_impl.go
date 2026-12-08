@@ -36,6 +36,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -884,9 +885,16 @@ func (s *ELBv2ServiceImpl) validateListenerCerts(ctx context.Context, certs []Li
 		return nil
 	}
 	for _, c := range certs {
-		if _, err := s.resolveCertPEM(ctx, c.CertificateArn, accountID); err != nil {
+		_, err := s.resolveCertPEM(ctx, c.CertificateArn, accountID)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errCertNoMaterial) || errors.Is(err, jetstream.ErrInvalidKey) ||
+			err.Error() == awserrors.ErrorELBv2CertificateNotFound {
 			return errors.New(awserrors.ErrorELBv2CertificateNotFound)
 		}
+		slog.ErrorContext(ctx, "validateListenerCerts: read certificate failed", "certArn", c.CertificateArn, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
 	}
 	return nil
 }
@@ -1455,6 +1463,9 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	// Atomically claim the name before ENI/VM work. SDK retries lose the claim;
 	// orphaned claims from crashed creates are reclaimed. Every failure releases it.
 	claimOK, claimDup, claimErr := s.store.ClaimLBName(ctx, name, accountID, lbID)
+	if errors.Is(claimErr, errLBNameRetained) {
+		return nil, errDuplicateLoadBalancerName(name)
+	}
 	if claimErr != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: name claim failed", "name", name, "err", claimErr)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -1485,7 +1496,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 			sgID, sgErr := s.createNLBManagedSG(ctx, lbID, lbArn, subnets[0], accountID)
 			if sgErr != nil {
 				slog.ErrorContext(ctx, "CreateLoadBalancer: failed to create managed NLB SG", "lbId", lbID, "err", sgErr)
-				s.releaseLBNameClaim(ctx, name, accountID)
+				s.releaseLBNameClaim(ctx, name, accountID, lbID)
 				return nil, errors.New(awserrors.ErrorServerInternal)
 			}
 			nlbManagedSGID = sgID
@@ -1514,7 +1525,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 			eniOut, eniErr := s.VPCService.CreateNetworkInterface(ctx, eniIn, accountID)
 			if eniErr != nil {
 				// Rollback so a partial ENI creation doesn't leak resources.
-				s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID)
+				s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID, lbID)
 				slog.ErrorContext(ctx, "CreateLoadBalancer: failed to create ENI", "subnet", subnetID, "err", eniErr)
 				return nil, errors.New(awserrors.ErrorELBv2SubnetNotFound)
 			}
@@ -1586,7 +1597,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	if err := s.store.PutLoadBalancer(ctx, record); err != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: failed to persist record", "lbId", lbID, "err", err)
 		// Rollback so unowned ENIs/SG don't leak.
-		s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID)
+		s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID, lbID)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
@@ -1609,7 +1620,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 				// pins its VPC against DeleteVpc with DependencyViolation, which
 				// no retry can clear. The async path keeps its failed record on
 				// purpose; the caller holds the ARN there and can reclaim it.
-				s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID)
+				s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID, lbID)
 				if delErr := s.store.DeleteLoadBalancer(ctx, lbID); delErr != nil {
 					slog.ErrorContext(ctx, "CreateLoadBalancerSync: rollback failed to delete record", "lbId", lbID, "err", delErr)
 				}
@@ -1814,7 +1825,7 @@ func lbLaunchError(err error) error {
 
 // rollbackLBInfra tears down ENIs, the NLB managed SG, and the name claim created
 // by a partial CreateLoadBalancer. Each step is best-effort and idempotent.
-func (s *ELBv2ServiceImpl) rollbackLBInfra(ctx context.Context, eniIDs []string, nlbManagedSGID, name, accountID string) {
+func (s *ELBv2ServiceImpl) rollbackLBInfra(ctx context.Context, eniIDs []string, nlbManagedSGID, name, accountID, lbID string) {
 	if s.VPCService != nil {
 		for _, eniID := range eniIDs {
 			if _, delErr := s.VPCService.DeleteNetworkInterface(ctx, &ec2.DeleteNetworkInterfaceInput{
@@ -1825,7 +1836,7 @@ func (s *ELBv2ServiceImpl) rollbackLBInfra(ctx context.Context, eniIDs []string,
 		}
 	}
 	s.deleteNLBManagedSG(ctx, nlbManagedSGID, accountID)
-	s.releaseLBNameClaim(ctx, name, accountID)
+	s.releaseLBNameClaim(ctx, name, accountID, lbID)
 }
 
 // markLBFailed reloads the LB record and flips it to the failed state,
@@ -1914,8 +1925,10 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 	if s.ovn != nil {
-		if err := s.refuseOVNFixtureDelete(ctx, *input.LoadBalancerArn, accountID); err != nil {
+		if handled, err := s.deleteOVNFixtureLoadBalancer(ctx, *input.LoadBalancerArn, accountID); err != nil {
 			return nil, err
+		} else if handled {
+			return &elbv2.DeleteLoadBalancerOutput{}, nil
 		}
 	}
 
@@ -2005,7 +2018,7 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 
 	// Release the name claim so the name is reusable. Idempotent on a missing
 	// key, so a delete that races the record removal still converges.
-	s.releaseLBNameClaim(ctx, lb.Name, accountID)
+	s.releaseLBNameClaim(ctx, lb.Name, accountID, lb.LoadBalancerID)
 
 	slog.InfoContext(ctx, "DeleteLoadBalancer completed", "lbArn", *input.LoadBalancerArn, "enis", len(lb.ENIs), "accountID", accountID)
 
@@ -2024,8 +2037,8 @@ func deletionProtected(lb *LoadBalancerRecord) bool {
 
 // releaseLBNameClaim drops the per-account LB name claim. Failures are logged but
 // not fatal; leaked claims are reclaimed by the crash-orphan path on next create.
-func (s *ELBv2ServiceImpl) releaseLBNameClaim(ctx context.Context, name, accountID string) {
-	if err := s.store.ReleaseLBName(ctx, name, accountID); err != nil {
+func (s *ELBv2ServiceImpl) releaseLBNameClaim(ctx context.Context, name, accountID, lbID string) {
+	if err := s.store.ReleaseLBName(ctx, name, accountID, lbID); err != nil {
 		slog.Warn("failed to release LB name claim", "name", name, "accountID", accountID, "err", err)
 	}
 }
@@ -3212,8 +3225,10 @@ func (s *ELBv2ServiceImpl) DeleteListener(ctx context.Context, input *elbv2.Dele
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 	if s.ovn != nil {
-		if err := s.refuseOVNFixtureListenerDelete(ctx, *input.ListenerArn, accountID); err != nil {
+		if handled, err := s.deleteOVNFixtureListener(ctx, *input.ListenerArn, accountID); err != nil {
 			return nil, err
+		} else if handled {
+			return &elbv2.DeleteListenerOutput{}, nil
 		}
 	}
 

@@ -98,7 +98,7 @@ func TestDescribeTags_ReturnsCreateVolumeCreationTags(t *testing.T) {
 func TestDescribeTags_ReturnsTagsOfAVolumeRecord(t *testing.T) {
 	caller, metadata := volumeTagsCluster(t)
 	const volumeID = "vol-0root0000000000a"
-	require.NoError(t, metadata.PutVolume(t.Context(), ebsmetadata.Volume{
+	require.NoError(t, metadata.CreateVolume(t.Context(), ebsmetadata.Volume{
 		VolumeID: volumeID, TenantID: volTagsAccount, CapacityGiB: 8, State: "in-use",
 		AvailabilityZone: volTagsAZ, Tags: map[string]string{"Name": "root-disk"},
 	}))

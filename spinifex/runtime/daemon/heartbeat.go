@@ -1,13 +1,20 @@
 package daemon
 
 import (
+	"context"
 	"log/slog"
 	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
+	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 )
 
 const heartbeatInterval = 10 * time.Second
+
+// heartbeatRetry is how soon a failed heartbeat is sent again, so one is in
+// flight soon after the store recovers or a new leader is elected.
+const heartbeatRetry = 2 * time.Second
 
 // startHeartbeat launches a goroutine that publishes this daemon's heartbeat
 // to the cluster-state KV store every heartbeatInterval. It fires immediately
@@ -18,10 +25,14 @@ func (d *Daemon) startHeartbeat() {
 		return
 	}
 
+	own := d.connectHeartbeat()
+
 	go func() {
 		// Fire immediately on startup
-		d.publishHeartbeat()
-		d.tickFeatureLevel()
+		var retry <-chan time.Time
+		if !d.publishHeartbeat() {
+			retry = time.After(heartbeatRetry)
+		}
 
 		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
@@ -31,8 +42,37 @@ func (d *Daemon) startHeartbeat() {
 			case <-d.ctx.Done():
 				slog.Info("Heartbeat goroutine stopping")
 				return
+			case <-retry:
+				retry = nil
+				if !d.publishHeartbeat() {
+					retry = time.After(heartbeatRetry)
+				}
 			case <-ticker.C:
-				d.publishHeartbeat()
+				if d.publishHeartbeat() {
+					retry = nil
+				} else if retry == nil {
+					retry = time.After(heartbeatRetry)
+				}
+				// A dial that failed at start is tried again after each beat,
+				// so a later stall cannot hold heartbeats on the shared connection.
+				if !own {
+					own = d.connectHeartbeat()
+				}
+			}
+		}
+	}()
+
+	// The feature-level tick reads KV on the shared connection and can wait
+	// seconds, so it runs on its own schedule and cannot delay a heartbeat.
+	go func() {
+		d.tickFeatureLevel()
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-ticker.C:
 				d.tickFeatureLevel()
 			}
 		}
@@ -41,16 +81,41 @@ func (d *Daemon) startHeartbeat() {
 	slog.Info("Heartbeat started", "interval_ms", otelsetup.Millis(heartbeatInterval))
 }
 
-// publishHeartbeat builds and writes a heartbeat entry to KV.
-func (d *Daemon) publishHeartbeat() {
+// publishHeartbeat builds and writes a heartbeat entry to KV, and reports
+// whether the write was acknowledged.
+func (d *Daemon) publishHeartbeat() bool {
 	sent := time.Now()
 	h := d.buildHeartbeat()
 	if err := d.jsManager.WriteHeartbeat(h); err != nil {
 		slog.Warn("Failed to publish heartbeat", "error", err)
-	} else {
-		d.rejoin.confirmed(sent)
-		slog.Debug("Heartbeat published", "node", h.Node, "vms", h.VMCount)
+		return false
 	}
+	d.rejoin.confirmed(sent)
+	slog.Debug("Heartbeat published", "node", h.Node, "vms", h.VMCount)
+	return true
+}
+
+// connectHeartbeat opens the connection heartbeats are written on, to the
+// same server as the daemon's. It reports false when the dial failed, to be
+// tried again; with no host configured there is nothing to dial.
+// Without it heartbeats share the daemon's connection, where a read the local
+// replica serves inline can hold them past the fence.
+func (d *Daemon) connectHeartbeat() bool {
+	if d.config == nil || d.config.NATS.Host == "" {
+		return true
+	}
+	nc, err := natsmsg.ConnectNATS(netaddr.DialTarget(d.config.NATS.Host), d.config.NATS.ACL.Token, d.config.NATS.CACert)
+	if err != nil {
+		slog.Warn("Heartbeat: no connection of its own, sharing the daemon's", "error", err)
+		return false
+	}
+	if err := d.jsManager.SetHeartbeatConn(nc); err != nil {
+		nc.Close()
+		slog.Warn("Heartbeat: no connection of its own, sharing the daemon's", "error", err)
+		return false
+	}
+	context.AfterFunc(d.ctx, nc.Close)
+	return true
 }
 
 // buildHeartbeat constructs a Heartbeat from the daemon's current state.

@@ -170,6 +170,12 @@ type instanceRecovery struct {
 	backoff     map[string]recoveryBackoff
 }
 
+// confirmStale checks with the stream leader that node's heartbeat is still at
+// rev, the stale one a claim is about to act on.
+func (r *instanceRecovery) confirmStale(ctx context.Context, node string, rev uint64) error {
+	return r.daemon.jsManager.ConfirmHeartbeatUnchanged(ctx, node, rev)
+}
+
 // recoveryBackoff is how long this node has agreed to leave an instance alone
 // after a launch that did not complete, and how many attempts it has made.
 type recoveryBackoff struct {
@@ -474,9 +480,18 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	// after the record. A guest without a volume also needs its planned delay.
 	volumeless := len(candidate.record.Status.EBSRequests) == 0
 	ownerStale := func() bool {
-		state, beat := r.liveness.Read(ctx, candidate.from)
+		state, beat, rev := r.liveness.Read(ctx, candidate.from)
 		if state == instancecache.NodeStale && (!volumeless || time.Since(beat) >= recoveryVolumelessDelay) {
-			return true
+			// A deposed or lagging server can answer with an old beat. Only a
+			// quorum leader stores this check, and only if no beat came after.
+			err := r.confirmStale(ctx, candidate.from, rev)
+			if err == nil {
+				return true
+			}
+			slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner's stale heartbeat could not be confirmed",
+				"instanceId", id, "from", candidate.from, "err", err)
+			delete(r.staleOnce, id)
+			return false
 		}
 		slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner is no longer stale",
 			"instanceId", id, "from", candidate.from)

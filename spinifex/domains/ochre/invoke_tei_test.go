@@ -637,7 +637,12 @@ func TestEmbeddingInvoke_StreamRecorderCarriesUsageWithoutBodies(t *testing.T) {
 	assert.Empty(t, rec.InputText)
 	assert.Empty(t, rec.OutputText)
 	assert.NotContains(t, string(raw), passage)
-	assert.NotContains(t, string(raw), "0.25", "no vector component reaches the stream")
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	delete(fields, "timestamp") // nanosecond fraction can hold any digits
+	for name, value := range fields {
+		assert.NotContains(t, string(value), "0.25", "no vector component reaches the stream in %q", name)
+	}
 	assert.Zero(t, recorder.Dropped())
 }
 

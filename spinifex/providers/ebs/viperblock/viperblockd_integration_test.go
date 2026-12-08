@@ -613,8 +613,9 @@ func TestIntegration_PublishClearsStaleSealReceipt(t *testing.T) {
 	// Wait for the reply even though the mount fails in the mocked S3 backend:
 	// until it arrives the handler is still creating the volume's directories
 	// under BaseDir, which would race t.TempDir's cleanup.
-	_, err = publishOverContract(t, nc, cfg, "vol-mount-clear", 10*time.Second)
+	resp, err := publishOverContract(t, nc, cfg, "vol-mount-clear", 10*time.Second)
 	require.NoError(t, err)
+	assert.NotNil(t, resp.Error, "a mount the backend refuses must reply with the provider error")
 
 	assert.NoFileExists(t, receiptPath, "mount must clear a pre-existing receipt for the volume it is mounting")
 }

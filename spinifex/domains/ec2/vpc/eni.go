@@ -1165,6 +1165,18 @@ func (s *VPCServiceImpl) UpdateENIPublicIP(accountID, eniId, publicIP, poolName 
 }
 
 func (s *VPCServiceImpl) updateENIPublicIP(ctx context.Context, accountID, eniId, publicIP, poolName string) error {
+	return s.writeENIPublicIP(ctx, accountID, eniId, publicIP, poolName, nil)
+}
+
+// ClearENIPublicIPIf clears the ENI's public address and pool only while the
+// record still names publicIP. The write is on the revision it read.
+func (s *VPCServiceImpl) ClearENIPublicIPIf(ctx context.Context, accountID, eniId, publicIP string) error {
+	return s.writeENIPublicIP(ctx, accountID, eniId, "", "", func(r *ENIRecord) bool { return r.PublicIpAddress == publicIP })
+}
+
+// writeENIPublicIP sets the ENI's public address and pool on the revision it
+// read. When only is set and returns false, the record is not written.
+func (s *VPCServiceImpl) writeENIPublicIP(ctx context.Context, accountID, eniId, publicIP, poolName string, only func(*ENIRecord) bool) error {
 	key := kvstore.AccountKey(accountID, eniId)
 	entry, err := s.eniKV.Get(ctx, key)
 	if err != nil {
@@ -1174,6 +1186,9 @@ func (s *VPCServiceImpl) updateENIPublicIP(ctx context.Context, accountID, eniId
 	var record ENIRecord
 	if err := json.Unmarshal(entry.Value(), &record); err != nil {
 		return fmt.Errorf("unmarshal ENI record: %w", err)
+	}
+	if only != nil && !only(&record) {
+		return nil
 	}
 
 	record.PublicIpAddress = publicIP

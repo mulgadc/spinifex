@@ -1664,6 +1664,32 @@ func TestUpdateENIPublicIP_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "eni-missing")
 }
 
+// A start rolling back its address clears the ENI only while the ENI still
+// names that address, so an Elastic IP associated since is kept.
+func TestClearENIPublicIPIf_ClearsOnlyTheNamedAddress(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	vpcId := createTestVPC(t, svc, "10.0.0.0/16")
+	subnetId := createTestSubnet(t, svc, vpcId, "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+	publicIP := func() *ec2.NetworkInterfaceAssociation {
+		out, err := svc.DescribeNetworkInterfaces(context.Background(), &ec2.DescribeNetworkInterfacesInput{
+			NetworkInterfaceIds: []*string{aws.String(eniId)},
+		}, testAccountID)
+		require.NoError(t, err)
+		require.Len(t, out.NetworkInterfaces, 1)
+		return out.NetworkInterfaces[0].Association
+	}
+
+	require.NoError(t, svc.UpdateENIPublicIP(testAccountID, eniId, "198.51.100.9", "wan"))
+	require.NoError(t, svc.ClearENIPublicIPIf(context.Background(), testAccountID, eniId, "203.0.113.20"))
+	require.NotNil(t, publicIP(), "a clear for another address removed the Elastic IP")
+	assert.Equal(t, "198.51.100.9", aws.StringValue(publicIP().PublicIp))
+
+	require.NoError(t, svc.ClearENIPublicIPIf(context.Background(), testAccountID, eniId, "198.51.100.9"))
+	assert.Nil(t, publicIP(), "a clear for the address the ENI names left it in place")
+}
+
 // AWS checks the attribute combination before it looks the interface up, and
 // its order of names is unstable, so only the names are asserted.
 func TestModifyNetworkInterfaceAttribute_MultipleAttributes(t *testing.T) {

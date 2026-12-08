@@ -266,6 +266,9 @@ type ENICreator interface {
 	AttachENI(ctx context.Context, accountID, eniID, instanceID string, deviceIndex int64) (string, error)
 	DetachENI(ctx context.Context, accountID, eniID string) error
 	UpdateENIPublicIP(ctx context.Context, accountID, eniID, publicIP, poolName string) error
+	// ClearENIPublicIPIf clears the ENI's public address only while the record
+	// still names publicIP, so an address written by another request is kept.
+	ClearENIPublicIPIf(ctx context.Context, accountID, eniID, publicIP string) error
 	// ENIHasEIP reports whether an Elastic IP is associated with the ENI. A
 	// start must not auto-assign an address beside one the customer already
 	// owns: the EIP is what the instance is reachable on, and a second address

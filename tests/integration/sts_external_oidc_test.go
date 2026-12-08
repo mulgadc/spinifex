@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -209,60 +208,73 @@ func seedClusterJWKS(t *testing.T, gw *Gateway, accountID, cluster string, pub *
 }
 
 type externalOIDCFixture struct {
-	issuer     string
+	issuer string
+	// addr is the loopback listener; the issuer host does not resolve to it.
+	addr       string
 	thumbprint string
 	key        *rsa.PrivateKey
 }
 
-// startExternalOIDCFixture serves discovery and keys over TLS from a fixture
-// CA whose SHA-1 thumbprint is the registration pin.
+type fixtureCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}
+
+// issueFixtureCert signs tmpl with parent, or self-signs when parent is nil.
+func issueFixtureCert(t *testing.T, tmpl *x509.Certificate, parent *fixtureCA) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl.NotBefore = time.Now().Add(-time.Hour)
+	tmpl.NotAfter = time.Now().Add(time.Hour)
+	signerCert, signerKey := tmpl, key
+	if parent != nil {
+		signerCert, signerKey = parent.cert, parent.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signerCert, &key.PublicKey, signerKey)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return cert, key
+}
+
+// startExternalOIDCFixture serves discovery and keys over TLS with a
+// root, intermediate and leaf chain. The registration pin is the SHA-1
+// thumbprint of the intermediate, the top CA the server sends.
 func startExternalOIDCFixture(t *testing.T) *externalOIDCFixture {
 	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	caTmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "external OIDC fixture CA"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign,
+	caTmpl := func(serial int64, name string) *x509.Certificate {
+		return &x509.Certificate{
+			SerialNumber:          big.NewInt(serial),
+			Subject:               pkix.Name{CommonName: name},
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	require.NoError(t, err)
-	caCert, err := x509.ParseCertificate(caDER)
-	require.NoError(t, err)
-
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: big.NewInt(2),
+	rootCert, rootKey := issueFixtureCert(t, caTmpl(1, "external OIDC fixture root CA"), nil)
+	interCert, interKey := issueFixtureCert(t, caTmpl(2, "external OIDC fixture intermediate CA"),
+		&fixtureCA{cert: rootCert, key: rootKey})
+	leafCert, leafKey := issueFixtureCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(3),
 		Subject:      pkix.Name{CommonName: externalOIDCHost},
 		DNSNames:     []string{externalOIDCHost},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}, caCert, &leafKey.PublicKey, caKey)
-	require.NoError(t, err)
+	}, &fixtureCA{cert: interCert, key: interKey})
+
+	roots := x509.NewCertPool()
+	roots.AddCert(rootCert)
+	intermediates := x509.NewCertPool()
+	intermediates.AddCert(interCert)
+	_, err := leafCert.Verify(x509.VerifyOptions{DNSName: externalOIDCHost, Roots: roots, Intermediates: intermediates})
+	require.NoError(t, err, "fixture chain")
 
 	signingKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 
+	issuer := "https://" + externalOIDCHost + "/dex"
 	mux := http.NewServeMux()
-	srv := httptest.NewUnstartedServer(mux)
-	srv.TLS = &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER, caDER}, PrivateKey: leafKey}},
-	}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-
-	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
-	require.NoError(t, err)
-	issuer := "https://" + net.JoinHostPort(externalOIDCHost, port) + "/dex"
-
 	mux.HandleFunc("/dex/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -282,6 +294,19 @@ func startExternalOIDCFixture(t *testing.T) *externalOIDCFixture {
 		}}})
 	})
 
-	sum := sha1.Sum(caDER) //nolint:gosec // IAM OIDC thumbprints are SHA-1 by AWS definition.
-	return &externalOIDCFixture{issuer: issuer, thumbprint: hex.EncodeToString(sum[:]), key: signingKey}
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{leafCert.Raw, interCert.Raw}, PrivateKey: leafKey}},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	sum := sha1.Sum(interCert.Raw) //nolint:gosec // IAM OIDC thumbprints are SHA-1 by AWS definition.
+	return &externalOIDCFixture{
+		issuer:     issuer,
+		addr:       srv.Listener.Addr().String(),
+		thumbprint: hex.EncodeToString(sum[:]),
+		key:        signingKey,
+	}
 }

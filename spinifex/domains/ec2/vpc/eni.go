@@ -1191,6 +1191,15 @@ func (s *VPCServiceImpl) updateENIPublicIP(ctx context.Context, accountID, eniId
 	return nil
 }
 
+// SwapENIPublicIP sets the ENI's public address to to only while the record
+// names from, and judges that again after a revision conflict. swapped is
+// false when the record is absent or names another address.
+func (s *VPCServiceImpl) SwapENIPublicIP(ctx context.Context, accountID, eniID, from, to, poolName string) (swapped bool, err error) {
+	return s.UpdateENIIf(ctx, accountID, eniID,
+		func(r *ENIRecord) bool { return r.PublicIpAddress == from },
+		func(r *ENIRecord) { r.PublicIpAddress, r.PublicIpPool = to, poolName })
+}
+
 // fillSGNames records in names the name of each group in ids it does not
 // already hold. A group that cannot be read is recorded as "", so it is listed
 // without a name and not looked up again.

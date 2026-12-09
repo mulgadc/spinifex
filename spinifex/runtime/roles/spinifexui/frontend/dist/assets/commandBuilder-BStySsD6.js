@@ -1,1 +1,0 @@
-import{M as e,ut as t}from"./fetch-http-handler-DFSt9dj0.js";import{Tr as n}from"./aws-client-DrxlyLX7.js";var r=e(n,`AmazonEC2ContainerServiceV20141113`,`ECSClient`,t),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

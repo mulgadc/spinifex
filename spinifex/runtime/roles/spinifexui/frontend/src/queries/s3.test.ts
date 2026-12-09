@@ -12,6 +12,7 @@ import { callQueryFn } from "@/test/query"
 
 import {
   bucketRegion,
+  s3BucketCorsQueryOptions,
   s3BucketLocationQueryOptions,
   s3BucketObjectsQueryOptions,
   s3BucketsQueryOptions,
@@ -122,5 +123,37 @@ describe("bucket properties", () => {
     await expect(
       callQueryFn(s3BucketVersioningQueryOptions("photos")),
     ).resolves.toBe("Suspended")
+  })
+
+  it("reads NoSuchCORSConfiguration as no configuration", async () => {
+    const error = new Error("The CORS configuration does not exist")
+    error.name = "NoSuchCORSConfiguration"
+    mockSend.mockRejectedValueOnce(error)
+
+    await expect(
+      callQueryFn(s3BucketCorsQueryOptions("photos")),
+    ).resolves.toBeNull()
+  })
+
+  it("returns the rules of a CORS configuration", async () => {
+    const rules = [{ AllowedOrigins: ["*"], AllowedMethods: ["GET"] }]
+    mockSend.mockResolvedValueOnce({ CORSRules: rules })
+
+    await expect(
+      callQueryFn(s3BucketCorsQueryOptions("photos")),
+    ).resolves.toStrictEqual(rules)
+    expect(mockSend.mock.calls.at(-1)?.[0].input).toStrictEqual({
+      Bucket: "photos",
+    })
+  })
+
+  it("passes any other CORS error through", async () => {
+    const error = new Error("Access Denied")
+    error.name = "AccessDenied"
+    mockSend.mockRejectedValueOnce(error)
+
+    await expect(
+      callQueryFn(s3BucketCorsQueryOptions("photos")),
+    ).rejects.toThrow("Access Denied")
   })
 })

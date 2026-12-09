@@ -256,6 +256,8 @@ interface BucketSettings {
   versioning: string[]
   tags: string
   status: string
+  // The CORSRule elements of the stored configuration, or null for none.
+  cors: string | null
 }
 
 // A bucket's settings sub-resources, answered as predastore answers a new
@@ -266,6 +268,7 @@ function bucketSettings(api: ConsoleApi) {
     versioning: [],
     tags: "<Tag><Key>env</Key><Value>prod</Value></Tag>",
     status: "",
+    cors: null,
   }
 
   api.handle("GET /proxy/s3/photos", (params) => {
@@ -279,6 +282,17 @@ function bucketSettings(api: ConsoleApi) {
       return {
         body: `<VersioningConfiguration xmlns="${S3_NAMESPACE}">${state.status && `<Status>${state.status}</Status>`}</VersioningConfiguration>`,
       }
+    }
+
+    if (params.has("cors")) {
+      return state.cors === null
+        ? {
+            status: 404,
+            body: "<Error><Code>NoSuchCORSConfiguration</Code><Message>The CORS configuration does not exist</Message><BucketName>photos</BucketName></Error>",
+          }
+        : {
+            body: `<CORSConfiguration xmlns="${S3_NAMESPACE}">${state.cors}</CORSConfiguration>`,
+          }
     }
 
     if (params.has("tagging")) {
@@ -374,5 +388,127 @@ test.describe("bucket properties", () => {
     expect(state.versioning).toHaveLength(1)
     expect(state.versioning[0]).toContain("<Status>Enabled</Status>")
     expect(state.versioning[0]).not.toContain("MfaDelete")
+  })
+})
+
+// The second example in the S3 user guide's "Elements of a CORS configuration".
+const AWS_CORS_EXAMPLE = `[
+  {
+    "AllowedHeaders": ["*"],
+    "AllowedMethods": ["PUT", "POST", "DELETE"],
+    "AllowedOrigins": ["http://www.example.com"],
+    "ExposeHeaders": ["x-amz-server-side-encryption", "x-amz-request-id", "x-amz-id-2"],
+    "MaxAgeSeconds": 3000
+  }
+]`
+
+test.describe("bucket CORS", () => {
+  test("saves the AWS example with a checksum and shows the rules", async ({
+    api,
+    page,
+  }) => {
+    photosBucket(api)
+    const state = bucketSettings(api)
+    const puts: { body: string; checksum: string | undefined }[] = []
+    api.handle("PUT /proxy/s3/photos", (params) => {
+      expect(params.has("cors")).toBeTruthy()
+      state.cors =
+        "<CORSRule><AllowedOrigin>http://www.example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule>"
+
+      return { body: "" }
+    })
+    await page.route("**/proxy/s3/photos?cors*", async (route) => {
+      if (route.request().method() === "PUT") {
+        puts.push({
+          body: route.request().postData() ?? "",
+          checksum: route.request().headers()["x-amz-checksum-crc32"],
+        })
+      }
+
+      await route.fallback()
+    })
+    await page.goto("/s3/buckets/photos/properties")
+
+    await expect(
+      page.getByText("No CORS configuration is set on this bucket."),
+    ).toBeVisible()
+    await page.getByRole("button", { name: "Edit CORS configuration" }).click()
+    await page
+      .getByLabel("CORS configuration", { exact: true })
+      .fill(AWS_CORS_EXAMPLE)
+    await page.getByRole("button", { name: "Save changes" }).click()
+
+    await expect(
+      page.getByLabel("CORS configuration", { exact: true }),
+    ).toBeHidden()
+    await expect(page.getByText(/http:\/\/www\.example\.com/u)).toBeVisible()
+    expect(puts).toHaveLength(1)
+    expect(puts[0]?.checksum).toBeTruthy()
+    const body = puts[0]?.body ?? ""
+    expect(body.match(/<CORSRule>/gu)).toHaveLength(1)
+    expect(body.match(/<Allowed\w+>[^<]*<\/Allowed\w+>/gu)).toStrictEqual([
+      "<AllowedMethod>PUT</AllowedMethod>",
+      "<AllowedMethod>POST</AllowedMethod>",
+      "<AllowedMethod>DELETE</AllowedMethod>",
+      "<AllowedOrigin>http://www.example.com</AllowedOrigin>",
+      "<AllowedHeader>*</AllowedHeader>",
+    ])
+    expect(body.match(/<ExposeHeader>[^<]*<\/ExposeHeader>/gu)).toStrictEqual([
+      "<ExposeHeader>x-amz-server-side-encryption</ExposeHeader>",
+      "<ExposeHeader>x-amz-request-id</ExposeHeader>",
+      "<ExposeHeader>x-amz-id-2</ExposeHeader>",
+    ])
+    expect(body).toContain("<MaxAgeSeconds>3000</MaxAgeSeconds>")
+  })
+
+  test("shows predastore's refusal beside Save", async ({ api, page }) => {
+    photosBucket(api)
+    bucketSettings(api)
+    api.handle("PUT /proxy/s3/photos", () => ({
+      status: 400,
+      body: "<Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message></Error>",
+    }))
+    await page.goto("/s3/buckets/photos/properties")
+
+    await page.getByRole("button", { name: "Edit CORS configuration" }).click()
+    await page.getByLabel("CORS configuration", { exact: true }).fill("[]")
+    await page.getByRole("button", { name: "Save changes" }).click()
+
+    await expect(page.getByText(/not well-formed/u)).toBeVisible()
+    await expect(
+      page.getByLabel("CORS configuration", { exact: true }),
+    ).toHaveValue("[]")
+  })
+
+  test("deletes the configuration after the confirmation", async ({
+    api,
+    page,
+  }) => {
+    photosBucket(api)
+    const state = bucketSettings(api)
+    state.cors =
+      "<CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule>"
+    const deletes: string[] = []
+    api.handle("DELETE /proxy/s3/photos", (params) => {
+      deletes.push(params.toString())
+      state.cors = null
+
+      return { status: 204, body: "" }
+    })
+    await page.goto("/s3/buckets/photos/properties")
+
+    await expect(page.getByText(/https:\/\/app\.example\.com/u)).toBeVisible()
+    await page
+      .getByRole("button", { name: "Delete CORS configuration" })
+      .click()
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "Delete" })
+      .click()
+
+    await expect(
+      page.getByText("No CORS configuration is set on this bucket."),
+    ).toBeVisible()
+    expect(deletes).toStrictEqual(["cors="])
   })
 })

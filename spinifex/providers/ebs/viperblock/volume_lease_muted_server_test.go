@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mulgadc/spinifex/tests/natsgate"
 	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
+	"github.com/mulgadc/spinifex/tests/natsgate"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

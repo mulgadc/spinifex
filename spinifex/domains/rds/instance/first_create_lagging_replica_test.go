@@ -2,10 +2,8 @@ package instance
 
 import (
 	"context"
-	"reflect"
 	"sync"
 	"testing"
-	"unsafe"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -79,14 +77,9 @@ func TestCreateDBInstance_FirstCreateSucceedsBehindLaggingAddressRead(t *testing
 	natSvc, err := ec2natgw.NewNatGatewayServiceImplWithNATS(ctx, h.nc)
 	require.NoError(t, err)
 
-	// The address read of the NAT gateway service is not reachable from this
-	// package, so the test replaces the bucket handle that the read uses.
-	field := reflect.ValueOf(natSvc).Elem().FieldByName("eipKV")
-	require.True(t, field.IsValid(), "the NAT gateway service must hold its address bucket in eipKV")
-	handle := reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
-	direct, ok := handle.Interface().(jetstream.KeyValue)
-	require.True(t, ok)
-	handle.Set(reflect.ValueOf(&laggingKV{KeyValue: direct, seen: map[string]bool{}}))
+	natSvc.WrapAddressBucketForTest(t, func(direct jetstream.KeyValue) jetstream.KeyValue {
+		return &laggingKV{KeyValue: direct, seen: map[string]bool{}}
+	})
 
 	sys := &h.svc.deps.Launch.SystemVPC
 	sys.VPC = storedSubnets{fakeSystemVPC: h.launch.sysvpc, t: t, kv: subnetKV}

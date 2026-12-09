@@ -107,22 +107,31 @@ func (k *leaderReadKV) Get(ctx context.Context, key string) (jetstream.KeyValueE
 
 // Create writes key only if it has no live record, as KeyValue.Create does,
 // but reads a delete or purge marker through the leader, not a direct get.
+// A marker can expire during a claim, so a refused claim with no live record is replayed once.
 func (k *leaderReadKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
 	if len(opts) > 0 {
 		return 0, fmt.Errorf("create lease %s: options are not supported", key)
 	}
-	rev, err := k.Update(ctx, key, value, 0)
-	if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
-		return rev, err
-	}
-	entry, removed, lerr := k.last(ctx, key)
-	if lerr == nil && removed {
+	for range 2 {
+		rev, err := k.Update(ctx, key, value, 0)
+		if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
+			return rev, err
+		}
+		entry, removed, err := k.last(ctx, key)
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound):
+			continue
+		case err != nil:
+			return 0, err
+		case !removed:
+			return 0, fmt.Errorf("create lease %s: %w", key, jetstream.ErrKeyExists)
+		}
 		rev, err = k.Update(ctx, key, value, entry.revision)
 		if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
 			return rev, err
 		}
 	}
-	return 0, fmt.Errorf("%w: %w", err, jetstream.ErrKeyExists)
+	return 0, fmt.Errorf("create lease %s: the key changed on every pass and no live record was read: %w", key, ErrLeaseStoreUnavailable)
 }
 
 // leaseReplyGrace is how long a lease read or write waits for more answers

@@ -2,8 +2,9 @@ package instance
 
 import (
 	"context"
-	"sync"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -17,26 +18,6 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 )
-
-// laggingKV answers the first Get of each key as a replica that has not yet
-// applied the write that created the key. Later Gets pass through.
-type laggingKV struct {
-	jetstream.KeyValue
-
-	mu   sync.Mutex
-	seen map[string]bool
-}
-
-func (k *laggingKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
-	k.mu.Lock()
-	first := !k.seen[key]
-	k.seen[key] = true
-	k.mu.Unlock()
-	if first {
-		return nil, jetstream.ErrKeyNotFound
-	}
-	return k.KeyValue.Get(ctx, key)
-}
 
 // storedSubnets is the fake VPC family with each created subnet also written to
 // the subnet bucket, where the real NAT gateway service reads it.
@@ -59,10 +40,9 @@ func (s storedSubnets) CreateSubnet(ctx context.Context, in *ec2.CreateSubnetInp
 	return out, nil
 }
 
-// The first CreateDBInstance on a cluster builds the system VPC. It succeeds also
-// when the replica that answers the NAT gateway's address read has not yet
-// applied the allocation that the same request made.
-func TestCreateDBInstance_FirstCreateSucceedsBehindLaggingAddressRead(t *testing.T) {
+// The first CreateDBInstance on a cluster builds the system VPC. No read of the
+// address that the request allocated can go to a replica, which can lack it.
+func TestCreateDBInstance_FirstCreateReadsItsNewAddressFromTheLeader(t *testing.T) {
 	h := newCreateHarness(t, testBaseDomain)
 	ctx := t.Context()
 	js := testutil.NewJetStream(t, h.nc)
@@ -77,17 +57,34 @@ func TestCreateDBInstance_FirstCreateSucceedsBehindLaggingAddressRead(t *testing
 	natSvc, err := ec2natgw.NewNatGatewayServiceImplWithNATS(ctx, h.nc)
 	require.NoError(t, err)
 
-	natSvc.WrapAddressBucketForTest(t, func(direct jetstream.KeyValue) jetstream.KeyValue {
-		return &laggingKV{KeyValue: direct, seen: map[string]bool{}}
-	})
-
 	sys := &h.svc.deps.Launch.SystemVPC
 	sys.VPC = storedSubnets{fakeSystemVPC: h.launch.sysvpc, t: t, kv: subnetKV}
 	sys.NGW = natSvc
 	sys.EIP = eipSvc
 
+	sub, err := h.nc.SubscribeSync("$JS.API.>")
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
+	require.NoError(t, h.nc.Flush())
+
 	_, err = h.svc.CreateDBInstance(ctx, validCreateInput(), testAccountID)
 	require.NoError(t, err)
+
+	// The flush round trip delivers every earlier message to sub first.
+	require.NoError(t, h.nc.Flush())
+	n, _, err := sub.Pending()
+	require.NoError(t, err)
+	leaderGets := 0
+	for range n {
+		msg, err := sub.NextMsg(time.Second)
+		require.NoError(t, err)
+		require.False(t, strings.HasPrefix(msg.Subject, "$JS.API.DIRECT.GET.KV_"+ec2eip.KVBucketEIPs),
+			"a replica can answer %s before it has the allocation", msg.Subject)
+		if msg.Subject == "$JS.API.STREAM.MSG.GET.KV_"+ec2eip.KVBucketEIPs {
+			leaderGets++
+		}
+	}
+	require.Equal(t, 1, leaderGets, "the NAT gateway's address check is one leader read")
 
 	out, err := natSvc.DescribeNatGateways(ctx, &ec2.DescribeNatGatewaysInput{}, awsidentifiers.GlobalAccountID)
 	require.NoError(t, err)

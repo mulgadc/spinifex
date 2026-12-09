@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -44,9 +45,23 @@ func leaderReadOf(js jetstream.JetStream, bucket string) leaderRead {
 		if msg.Subject != subject {
 			return nil, 0, fmt.Errorf("leader read %s: reply is for subject %q", key, msg.Subject)
 		}
-		if op := msg.Header.Get(kvOperationHeader); op == "DEL" || op == "PURGE" {
+		if removed(msg.Header) {
 			return nil, 0, jetstream.ErrKeyNotFound
 		}
 		return msg.Data, msg.Sequence, nil
 	}
+}
+
+// removed reports whether a stream message marks its key as deleted, purged or
+// expired, which are the markers that a KV get reads as an absent key.
+func removed(header nats.Header) bool {
+	switch header.Get(kvOperationHeader) {
+	case "DEL", "PURGE":
+		return true
+	}
+	switch header.Get(jetstream.MarkerReasonHeader) {
+	case "MaxAge", "Purge", "Remove":
+		return true
+	}
+	return false
 }

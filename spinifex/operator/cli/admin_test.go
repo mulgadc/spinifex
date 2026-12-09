@@ -327,15 +327,15 @@ func TestPredastoreMultinodeTemplate_NatsURLLoopbackShim(t *testing.T) {
 		predastoreMultiNodeTemplate, nodes, "AK", "SK", "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "0.0.0.0", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
-	assert.Contains(t, content, `nats_url = "nats://localhost:4222"`)
-	assert.NotContains(t, content, `nats_url = "nats://0.0.0.0:4222"`)
+	assert.Contains(t, content, `nats_url = "tls://localhost:4222"`)
+	assert.NotContains(t, content, `nats_url = "tls://0.0.0.0:4222"`)
 
 	// Specific bind IP → stays as-is.
 	content2, err := admin.GenerateMultiNodePredastoreConfig(
 		predastoreMultiNodeTemplate, nodes, "AK", "SK", "ap-southeast-2", "token", "/tmp", "/var/lib/spinifex", "10.11.12.1", 0, admin.NorthstarCredentials{},
 	)
 	require.NoError(t, err)
-	assert.Contains(t, content2, `nats_url = "nats://10.11.12.1:4222"`)
+	assert.Contains(t, content2, `nats_url = "tls://10.11.12.1:4222"`)
 }
 
 // writePredastoreEncryptionKey is called from both `spx admin init` and `spx

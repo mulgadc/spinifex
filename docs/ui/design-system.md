@@ -226,6 +226,9 @@ The app shell's `<main>` is `min-w-0`, so a wide table scrolls inside its card i
 The page gutter is 16px on a phone, 24px from `md` and 32px from `xl`.
 `PageHeading` wraps its actions below the title when they do not fit beside it.
 Every page must fit at 390px with `document.documentElement.scrollWidth` equal to the window width.
+`SectionNav` and `SectionNavLink` (`src/components/section-nav.tsx`) are a strip of links to sibling pages of one resource or service, below the `PageHeading`: ECS has Clusters and Task definitions, and a bucket has Objects and Properties.
+Each tab is a route, so it has its own address and Back works, and a link is active on its route and every route below it.
+Use the panel's tabs, not this strip, for views inside a side panel.
 
 ## Data tables
 
@@ -288,6 +291,16 @@ Folders and objects share one table, folders first as S3 lists them; a folder ro
 - **Pages are S3's.** 100 entries a page with `MaxKeys`, and Next follows `NextContinuationToken`. Tokens only run forward, so the browser keeps the stack of tokens that opened each page, and Previous pops it; sorting a column sorts the page on screen.
 - **Selecting a folder selects everything under it.** Delete lists every key under the folder, then sends `DeleteObjects` in batches of 1000, and a folder that was only partly deleted says how much was left.
 - The bucket list deletes only empty buckets; S3 refuses the rest with `BucketNotEmpty`, and the dialog says so before anything is sent.
+
+#### Bucket properties
+
+A bucket's settings are at `/s3/buckets/$bucket/properties` (`s3/-components/bucket-properties-page.tsx`), the Properties tab beside Objects.
+They cannot be under `/s3/ls/$bucket/`, because every path there is a folder, and `tab` is the object panel's.
+Each section reads on its own query, so a refused read shows in that section only.
+
+- **Region** is `GetBucketLocation`'s constraint: none is `us-east-1`, and `EU` is `eu-west-1`.
+- **Versioning** is Disabled, Enabled or Suspended; a bucket that was never versioned has no `Status`. Edit opens a form with Enable and Suspend. Enabling a disabled bucket warns that it cannot be turned off, and suspending warns that a later write or delete replaces the key's null version.
+- **Tags** use `InlineTags`. `PutBucketTagging` replaces the whole set, so each change reads the set, edits one key and writes the set back, and removing the last tag is `DeleteBucketTagging`. Changes run one at a time from read to write, so two rows saved together cannot drop each other's change.
 
 #### Uploads
 

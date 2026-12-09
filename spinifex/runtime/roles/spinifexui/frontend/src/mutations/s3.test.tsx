@@ -21,6 +21,7 @@ import {
   useDeleteBucket,
   useDeleteObject,
   useDeleteObjects,
+  usePutBucketVersioning,
 } from "./s3"
 
 describe("useCreateBucket", () => {
@@ -203,5 +204,22 @@ describe("useDeleteObjects", () => {
       ["readme.md", "Access Denied"],
       ["logs/", "1 of 2 objects were not deleted: Access Denied"],
     ])
+  })
+})
+
+describe("usePutBucketVersioning", () => {
+  it("sends the chosen Status and no MfaDelete", async () => {
+    mockSend.mockClear()
+
+    const { result } = renderMutationHook(() =>
+      usePutBucketVersioning("photos"),
+    )
+
+    await result.current.mutateAsync("Suspended")
+
+    expect(mockSend.mock.calls[0]?.[0].input).toStrictEqual({
+      Bucket: "photos",
+      VersioningConfiguration: { Status: "Suspended" },
+    })
   })
 })

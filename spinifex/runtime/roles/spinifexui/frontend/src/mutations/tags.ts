@@ -28,7 +28,12 @@ import {
   AddTagsToResourceCommand,
   RemoveTagsFromResourceCommand,
 } from "@aws-sdk/client-rds"
+import {
+  DeleteBucketTaggingCommand,
+  PutBucketTaggingCommand,
+} from "@aws-sdk/client-s3"
 import { type QueryKey, useQueryClient } from "@tanstack/react-query"
+import { useRef } from "react"
 
 import {
   getEc2Client,
@@ -37,7 +42,9 @@ import {
   getElbv2Client,
   getIamClient,
   getRdsClient,
+  getS3Client,
 } from "@/lib/aws-client"
+import { readBucketTags, s3BucketTaggingQueryOptions } from "@/queries/s3"
 
 export interface TagWriter {
   onPut: (key: string, value: string) => Promise<void>
@@ -234,5 +241,74 @@ export function useIamTagWriter(kind: IamTaggable, id: string): TagWriter {
     IAM_LIST_KEYS[kind],
     async (key, value) => await calls.put(id, key, value),
     async (key) => await calls.remove(id, key),
+  )
+}
+
+// Reads the bucket's tags, edits them, and writes the whole set back, as
+// PutBucketTagging replaces it. No tags left is DeleteBucketTagging.
+async function rewriteBucketTags(
+  bucket: string,
+  edit: (tags: Map<string, string>) => void,
+): Send {
+  const current = await readBucketTags(bucket)
+
+  const tags = new Map(
+    current.flatMap(({ Key, Value }) =>
+      Key === undefined ? [] : [[Key, Value ?? ""] as const],
+    ),
+  )
+
+  edit(tags)
+
+  return await (tags.size === 0
+    ? getS3Client().send(new DeleteBucketTaggingCommand({ Bucket: bucket }))
+    : getS3Client().send(
+        new PutBucketTaggingCommand({
+          Bucket: bucket,
+          Tagging: {
+            TagSet: [...tags].map(([Key, Value]) => ({ Key, Value })),
+          },
+        }),
+      ))
+}
+
+// The caller sees the edit's failure; the queue only waits for it to end.
+async function settled(work: Send): Promise<void> {
+  try {
+    await work
+  } catch {
+    // Reported by the edit's own promise.
+  }
+}
+
+// Edits run one at a time from read to write, so two rows saved together
+// cannot each write back a set that drops the other's change.
+export function useS3BucketTagWriter(bucket: string): TagWriter {
+  const queue = useRef<Promise<void>>(Promise.resolve())
+
+  async function oneAtATime(edit: (tags: Map<string, string>) => void): Send {
+    const previous = queue.current
+
+    const run = (async () => {
+      await previous
+
+      return await rewriteBucketTags(bucket, edit)
+    })()
+
+    queue.current = settled(run)
+
+    return await run
+  }
+
+  return useTagWriter(
+    s3BucketTaggingQueryOptions(bucket).queryKey,
+    async (key, value) =>
+      await oneAtATime((tags) => {
+        tags.set(key, value)
+      }),
+    async (key) =>
+      await oneAtATime((tags) => {
+        tags.delete(key)
+      }),
   )
 }

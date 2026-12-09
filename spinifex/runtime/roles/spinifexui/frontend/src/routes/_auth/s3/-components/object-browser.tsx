@@ -34,6 +34,7 @@ import { formatDateTime, formatSize } from "@/lib/utils"
 import { downloadObject, useDeleteObjects } from "@/mutations/s3"
 import { s3BucketObjectsQueryOptions } from "@/queries/s3"
 
+import { BucketSectionNav } from "./bucket-section-nav"
 import { ObjectDetails } from "./object-details"
 import { extension, storageClassLabel } from "./object-labels"
 import { UploadButton } from "./upload-button"
@@ -284,6 +285,8 @@ export function ObjectBrowser({
         actions={<UploadButton bucket={bucket} prefix={folder} />}
         title={bucket}
       />
+
+      <BucketSectionNav bucket={bucket} />
 
       <PathCrumbs bucket={bucket} folder={folder} />
 

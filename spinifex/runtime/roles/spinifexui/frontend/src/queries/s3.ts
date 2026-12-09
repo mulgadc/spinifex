@@ -1,7 +1,11 @@
 import {
+  GetBucketLocationCommand,
+  GetBucketTaggingCommand,
+  GetBucketVersioningCommand,
   HeadObjectCommand,
   ListBucketsCommand,
   ListObjectsV2Command,
+  type Tag,
 } from "@aws-sdk/client-s3"
 import { queryOptions } from "@tanstack/react-query"
 
@@ -57,5 +61,65 @@ export const s3ObjectHeadQueryOptions = (bucketName: string, key: string) =>
       const command = new HeadObjectCommand({ Bucket: bucketName, Key: key })
 
       return await getS3Client().send(command)
+    },
+  })
+
+// GetBucketLocation answers no constraint for us-east-1, and the legacy EU
+// for eu-west-1.
+export function bucketRegion(constraint: string | undefined): string {
+  if (!constraint) {
+    return "us-east-1"
+  }
+
+  return constraint === "EU" ? "eu-west-1" : constraint
+}
+
+export const s3BucketLocationQueryOptions = (bucketName: string) =>
+  queryOptions({
+    queryKey: ["s3", "buckets", bucketName, "location"],
+    queryFn: async () => {
+      const response = await getS3Client().send(
+        new GetBucketLocationCommand({ Bucket: bucketName }),
+      )
+
+      return bucketRegion(response.LocationConstraint)
+    },
+  })
+
+// An untagged bucket is NoSuchTagSet rather than an empty set.
+export async function readBucketTags(bucketName: string): Promise<Tag[]> {
+  try {
+    const response = await getS3Client().send(
+      new GetBucketTaggingCommand({ Bucket: bucketName }),
+    )
+
+    return response.TagSet ?? []
+  } catch (error) {
+    if (error instanceof Error && error.name === "NoSuchTagSet") {
+      return []
+    }
+
+    throw error
+  }
+}
+
+export const s3BucketTaggingQueryOptions = (bucketName: string) =>
+  queryOptions({
+    queryKey: ["s3", "buckets", bucketName, "tagging"],
+    queryFn: async () => await readBucketTags(bucketName),
+  })
+
+export type BucketVersioning = "Enabled" | "Suspended" | "Disabled"
+
+// A bucket that was never versioned answers with no Status at all.
+export const s3BucketVersioningQueryOptions = (bucketName: string) =>
+  queryOptions({
+    queryKey: ["s3", "buckets", bucketName, "versioning"],
+    queryFn: async (): Promise<BucketVersioning> => {
+      const response = await getS3Client().send(
+        new GetBucketVersioningCommand({ Bucket: bucketName }),
+      )
+
+      return response.Status ?? "Disabled"
     },
   })

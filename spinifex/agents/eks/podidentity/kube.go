@@ -14,6 +14,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 )
 
 const (
@@ -52,8 +54,9 @@ func NewKubeClient(apiServer, caFile, certFile, keyFile string) (*KubeClient, er
 		return nil, fmt.Errorf("load client certificate: %w", err)
 	}
 	tr := &http.Transport{TLSClientConfig: &tls.Config{
-		RootCAs:    pool,
-		MinVersion: tls.VersionTLS12,
+		RootCAs:          pool,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: tlsconfig.Curves,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			c, err := tls.LoadX509KeyPair(certFile, keyFile)
 			return &c, err

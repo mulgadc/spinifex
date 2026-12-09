@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -71,15 +72,22 @@ func TestRun_ServesTheWebhookStagesManifestsAndStopsOnCancel(t *testing.T) {
 	require.NoError(t, err)
 	pool := x509.NewCertPool()
 	require.True(t, pool.AppendCertsFromPEM(caPEM))
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}}}
+	var negotiated uint16
 	require.Eventually(t, func() bool {
 		resp, err := client.Get("https://" + c.Addr + "/healthz")
 		if err != nil {
 			return false
 		}
 		_ = resp.Body.Close()
+		negotiated = resp.TLS.Version
 		return resp.StatusCode == http.StatusOK
 	}, 10*time.Second, 50*time.Millisecond)
+	assert.Equal(t, uint16(tls.VersionTLS13), negotiated, "the webhook negotiates TLS 1.3")
+
+	tls12 := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}}}
+	_, err = tls12.Get("https://" + c.Addr + "/healthz")
+	assert.Error(t, err, "the webhook refuses a TLS 1.2-only client")
 
 	_, err = os.Stat(filepath.Join(c.ManifestDir, manifestFile))
 	assert.NoError(t, err, "the RBAC and webhook configuration are staged for k3s")

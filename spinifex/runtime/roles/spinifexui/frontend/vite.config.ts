@@ -83,9 +83,9 @@ export default defineConfig(({ mode }) => ({
     environmentOptions: {
       happyDOM: { settings: { handleDisabledFileLoadingAsSuccess: true } },
     },
-    setupFiles: "./src/test/setup.ts",
+    setupFiles: ["./vitest.vm-globals.ts", "./src/test/setup.ts"],
     clearMocks: true,
-    pool: "threads",
+    pool: "vmThreads",
     coverage: {
       include: ["src/**/*.{ts,tsx}"],
       exclude: [

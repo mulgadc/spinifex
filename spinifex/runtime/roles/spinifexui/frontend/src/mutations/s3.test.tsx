@@ -19,8 +19,11 @@ import {
 import {
   useCreateBucket,
   useDeleteBucket,
+  useDeleteBucketCors,
   useDeleteObject,
   useDeleteObjects,
+  usePutBucketCors,
+  usePutBucketVersioning,
 } from "./s3"
 
 describe("useCreateBucket", () => {
@@ -203,5 +206,58 @@ describe("useDeleteObjects", () => {
       ["readme.md", "Access Denied"],
       ["logs/", "1 of 2 objects were not deleted: Access Denied"],
     ])
+  })
+})
+
+describe("usePutBucketVersioning", () => {
+  it("sends the chosen Status and no MfaDelete", async () => {
+    mockSend.mockClear()
+
+    const { result } = renderMutationHook(() =>
+      usePutBucketVersioning("photos"),
+    )
+
+    await result.current.mutateAsync("Suspended")
+
+    expect(mockSend.mock.calls[0]?.[0].input).toStrictEqual({
+      Bucket: "photos",
+      VersioningConfiguration: { Status: "Suspended" },
+    })
+  })
+})
+
+describe("usePutBucketCors", () => {
+  it("sends the rules it is given as the whole configuration", async () => {
+    mockSend.mockClear()
+
+    const rules = [
+      { AllowedOrigins: ["https://app.example.com"], AllowedMethods: ["PUT"] },
+    ]
+
+    const { result } = renderMutationHook(() => usePutBucketCors("photos"))
+
+    await result.current.mutateAsync(rules)
+
+    expect(mockSend.mock.calls[0]?.[0].input).toStrictEqual({
+      Bucket: "photos",
+      CORSConfiguration: { CORSRules: rules },
+    })
+  })
+})
+
+describe("useDeleteBucketCors", () => {
+  it("sends DeleteBucketCors for the bucket", async () => {
+    mockSend.mockClear()
+
+    const { result } = renderMutationHook(() => useDeleteBucketCors("photos"))
+
+    await result.current.mutateAsync()
+
+    expect(mockSend.mock.calls[0]?.[0].constructor.name).toBe(
+      "DeleteBucketCorsCommand",
+    )
+    expect(mockSend.mock.calls[0]?.[0].input).toStrictEqual({
+      Bucket: "photos",
+    })
   })
 })

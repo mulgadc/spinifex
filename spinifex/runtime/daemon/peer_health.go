@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 )
 
@@ -65,7 +66,7 @@ func (d *Daemon) monitorPeerReachability() {
 	client := &http.Client{
 		Timeout: peerProbeTimeout,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: rootCAs},
+			TLSClientConfig: &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves},
 		},
 	}
 	defer client.CloseIdleConnections()

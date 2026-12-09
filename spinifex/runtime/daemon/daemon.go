@@ -3225,7 +3225,7 @@ func (d *Daemon) checkPredastoreReady() bool {
 		slog.Warn("predastore readiness probe: could not load cluster CA", "err", err)
 		return false
 	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: rootCAs}}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}}}
 	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
 	if err != nil {

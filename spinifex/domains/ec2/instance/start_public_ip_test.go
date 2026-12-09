@@ -285,27 +285,45 @@ func TestAStartWhoseInterfaceRefusesTheAddressIsRefused(t *testing.T) {
 	stopped := releasedOnStop("i-enirefused")
 	f := newStartFixture(t, stopped)
 	f.svc.vmMgr.Insert(stopped)
-	f.eni.updateErr = errors.New("update ENI record: wrong last sequence")
+	f.eni.swapErr = errors.New("update ENI record: wrong last sequence")
 
 	err := f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID})
 
 	require.Error(t, err)
 	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
 	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released, "the refused start kept the address it took")
-	assert.Empty(t, f.eni.clearIfCalls, "the ENI never took the address, so there is nothing of the start's to clear")
+	assert.Equal(t, []string{"203.0.113.20"}, f.eni.clears, "the lease went back before the ENI was checked")
 	assert.Empty(t, stopped.PublicIP)
 	assert.True(t, stopped.AutoAssignPublicIP, "a retry would start the instance with no address at all")
 	assert.Equal(t, vm.StateStopped, f.svc.vmMgr.Status(stopped))
 }
 
-// An AssociateAddress that lands while the start is taking an address wins:
-// the instance keeps the Elastic IP and the start gives back what it took.
+// An Elastic IP stamped on the interface after the start read it, but before
+// the start's write, stays: the start gives its address back and is refused.
+func TestAStartDoesNotWriteOverAnElasticIPStampedBeforeItsWrite(t *testing.T) {
+	stopped := releasedOnStop("i-stampedfirst")
+	f := newStartFixture(t, stopped)
+	f.svc.vmMgr.Insert(stopped)
+	eni := f.eni.getENIByID["eni-1"]
+	f.eni.beforeSwap = func() { eni.PublicIpAddress = "198.51.100.9" }
+
+	err := f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID})
+
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorIncorrectInstanceState, err.Error())
+	assert.Equal(t, "198.51.100.9", eni.PublicIpAddress, "the start wrote over the Elastic IP on the ENI")
+	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released, "the refused start kept the address it took")
+	assert.True(t, stopped.AutoAssignPublicIP)
+}
+
+// An AssociateAddress that lands on the VM while the start is taking an address
+// wins: the instance keeps the Elastic IP and the start gives back what it took.
 func TestAStartKeepsAnAddressAssociatedWhileItAllocated(t *testing.T) {
 	stopped := releasedOnStop("i-assocfirst")
 	f := newStartFixture(t, stopped)
 	f.svc.vmMgr.Insert(stopped)
 	eni := f.eni.getENIByID["eni-1"]
-	f.eni.onUpdate = func(string) {
+	f.eni.onSwap = func() {
 		f.svc.vmMgr.UpdateState(stopped.ID, func(v *vm.VM) { v.PublicIP = "198.51.100.9" })
 		eni.PublicIpAddress = "198.51.100.9"
 	}
@@ -324,20 +342,21 @@ func TestAStartWhoseRecordWasReplacedIsRefused(t *testing.T) {
 	f := newStartFixture(t, stopped)
 	f.svc.vmMgr.Insert(stopped)
 	replacement := releasedOnStop("i-replaced")
-	f.eni.onUpdate = func(string) { f.svc.vmMgr.Insert(replacement) }
+	f.eni.onSwap = func() { f.svc.vmMgr.Insert(replacement) }
 
 	err := f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID})
 
 	require.Error(t, err)
 	assert.Equal(t, awserrors.ErrorIncorrectInstanceState, err.Error())
 	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released)
-	assert.Equal(t, []string{"203.0.113.20"}, f.eni.clearIfCalls)
+	assert.Equal(t, []string{"203.0.113.20"}, f.eni.clears)
+	assert.Empty(t, f.eni.getENIByID["eni-1"].PublicIpAddress, "the ENI still names an address the pool has back")
 	assert.Empty(t, replacement.PublicIP, "the start wrote an address to a record it does not hold")
 	assert.Empty(t, stopped.PublicIP)
 }
 
 // A launch that fails after an AssociateAddress replaced the start's address
-// gives back only the start's lease, and the Elastic IP stays on the VM and ENI.
+// keeps the Elastic IP on the VM and ENI.
 func TestAFailedLaunchKeepsAnElasticIPAssociatedDuringIt(t *testing.T) {
 	stopped := releasedOnStop("i-assocduring")
 	f := newStartFixture(t, stopped)
@@ -349,27 +368,49 @@ func TestAFailedLaunchKeepsAnElasticIPAssociatedDuringIt(t *testing.T) {
 
 	require.Error(t, f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID}))
 
-	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released, "the rollback did not return the start's own lease")
-	assert.Equal(t, []string{"203.0.113.20"}, f.eni.clearIfCalls, "the ENI clear was not conditional on the start's address")
+	assert.Equal(t, []string{"203.0.113.20"}, f.eni.clears, "the ENI clear was not conditional on the start's address")
 	assert.Equal(t, "198.51.100.9", eni.PublicIpAddress, "the rollback cleared the Elastic IP from the ENI")
 	assert.Equal(t, "198.51.100.9", stopped.PublicIP, "the rollback cleared the Elastic IP from the VM")
 	assert.False(t, stopped.AutoAssignPublicIP, "the rollback marked an instance holding an Elastic IP as owed an address")
 }
 
-// An Elastic IP stamped on the interface after the start read it, but before
-// the start's write, stays: the start gives its address back and is refused.
-func TestAStartDoesNotWriteOverAnElasticIPStampedBeforeItsWrite(t *testing.T) {
-	stopped := releasedOnStop("i-stampedfirst")
+// A rollback that cannot clear the start's address from the ENI keeps the
+// lease, so the pool cannot hand out an address the ENI still names.
+func TestAFailedLaunchWhoseInterfaceClearFailsKeepsTheLease(t *testing.T) {
+	stopped := releasedOnStop("i-clearfails")
 	f := newStartFixture(t, stopped)
 	f.svc.vmMgr.Insert(stopped)
-	eni := f.eni.getENIByID["eni-1"]
-	f.eni.beforeSwap = func() { eni.PublicIpAddress = "198.51.100.9" }
+	f.eni.clearErr = errors.New("update ENI record: wrong last sequence")
 
+	require.Error(t, f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID}))
+
+	assert.Equal(t, "203.0.113.20", f.eni.getENIByID["eni-1"].PublicIpAddress)
+	assert.Empty(t, f.rel.released, "the pool has back an address the ENI still names")
+	assert.Equal(t, "203.0.113.20", stopped.PublicIP, "the instance lost the address it still holds")
+	assert.False(t, stopped.AutoAssignPublicIP)
+
+	// The pool is now full. The retry starts on the address it kept.
+	f.eni.clearErr = nil
+	f.ipam.err = errors.New(awserrors.ErrorInsufficientAddressCapacity)
 	err := f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID})
-
 	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorIncorrectInstanceState, err.Error())
-	assert.Equal(t, "198.51.100.9", eni.PublicIpAddress, "the start wrote over the Elastic IP on the ENI")
-	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released, "the refused start kept the address it took")
+	assert.NotEqual(t, awserrors.ErrorInsufficientAddressCapacity, err.Error(), "the retry asked a full pool for another address")
+	assert.Equal(t, 1, f.ipam.calls)
+	assert.Equal(t, "203.0.113.20", stopped.PublicIP)
+}
+
+// A write whose reply was lost may have landed, so the start clears the ENI
+// before the lease goes back to the pool.
+func TestAStartWhoseAddressWriteReplyIsLostClearsTheInterfaceFirst(t *testing.T) {
+	stopped := releasedOnStop("i-lostreply")
+	f := newStartFixture(t, stopped)
+	f.svc.vmMgr.Insert(stopped)
+	f.eni.swapErr = errors.New("nats: timeout")
+	f.eni.swapLands = true
+
+	require.Error(t, f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID}))
+
+	assert.Empty(t, f.eni.getENIByID["eni-1"].PublicIpAddress, "the pool has back an address the ENI still names")
+	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released)
 	assert.True(t, stopped.AutoAssignPublicIP)
 }

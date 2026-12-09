@@ -1192,12 +1192,24 @@ func (s *VPCServiceImpl) updateENIPublicIP(ctx context.Context, accountID, eniId
 }
 
 // SwapENIPublicIP sets the ENI's public address to to only while the record
-// names from, and judges that again after a revision conflict. swapped is
-// false when the record is absent or names another address.
+// names from. A record naming another address is written back unchanged on the
+// revision read, so a refusal read from a lagging replica fails and is read again.
 func (s *VPCServiceImpl) SwapENIPublicIP(ctx context.Context, accountID, eniID, from, to, poolName string) (swapped bool, err error) {
-	return s.UpdateENIIf(ctx, accountID, eniID,
-		func(r *ENIRecord) bool { return r.PublicIpAddress == from },
-		func(r *ENIRecord) { r.PublicIpAddress, r.PublicIpPool = to, poolName })
+	err = s.casENI(ctx, kvstore.AccountKey(accountID, eniID), eniID, func(r *ENIRecord) error {
+		swapped = r.PublicIpAddress == from
+		if swapped {
+			r.PublicIpAddress, r.PublicIpPool = to, poolName
+		}
+		return nil
+	})
+	switch {
+	case err == nil:
+		return swapped, nil
+	case awserrors.IsNotFound(err):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // fillSGNames records in names the name of each group in ids it does not

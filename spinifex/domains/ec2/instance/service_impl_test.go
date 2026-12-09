@@ -4166,12 +4166,14 @@ type fakeENICreator struct {
 	detachErr       error                // returned by every DetachENI call when set
 	instanceENIs    map[string][]ENIInfo // keyed by instanceID, for ListInstanceENIs
 	listENIsErr     error
-	updateErr       error                 // when set, UpdateENIPublicIP fails for a non-empty address
-	onUpdate        func(publicIP string) // runs after a non-empty UpdateENIPublicIP succeeds
-	clearIfCalls    []string              // the address each clearing SwapENIPublicIP was conditional on
-	beforeSwap      func()                // runs before a non-empty SwapENIPublicIP reads the record
-	eniHasEIP       bool                  // what ENIHasEIP reports for every ENI
-	eniHasEIPErr    error                 // when set, ENIHasEIP fails instead
+	swapErr         error  // when set, SwapENIPublicIP fails for a non-empty address
+	swapLands       bool   // a failed swap still writes, as a write whose reply was lost
+	clearErr        error  // when set, SwapENIPublicIP fails for an empty address
+	beforeSwap      func() // runs before a SwapENIPublicIP to a non-empty address
+	onSwap          func() // runs after a SwapENIPublicIP to a non-empty address lands
+	clears          []string
+	eniHasEIP       bool  // what ENIHasEIP reports for every ENI
+	eniHasEIPErr    error // when set, ENIHasEIP fails instead
 	eniHasEIPCalls  int
 	setSGsErr       error // when set, SetENISecurityGroups fails instead
 	setSGsENIs      []string
@@ -4182,18 +4184,24 @@ func (f *fakeENICreator) ENIHasEIP(_ context.Context, _, _ string) (bool, error)
 	return f.eniHasEIP, f.eniHasEIPErr
 }
 
-// SwapENIPublicIP writes the configured ENI record's address only while it
-// names from, as the VPC service does. A write fails like UpdateENIPublicIP.
+// SwapENIPublicIP writes to over the configured ENI record's address only
+// while it names from, as the VPC service does.
 func (f *fakeENICreator) SwapENIPublicIP(_ context.Context, _, eniID, from, to, pool string) (bool, error) {
 	if to == "" {
-		f.clearIfCalls = append(f.clearIfCalls, from)
+		f.clears = append(f.clears, from)
+		if f.clearErr != nil {
+			return false, f.clearErr
+		}
 	} else {
 		f.updateCalls++
 		if f.beforeSwap != nil {
 			f.beforeSwap()
 		}
-		if f.updateErr != nil {
-			return false, f.updateErr
+		if f.swapErr != nil {
+			if info, ok := f.getENIByID[eniID]; ok && f.swapLands && info.PublicIpAddress == from {
+				info.PublicIpAddress, info.PublicIpPool = to, pool
+			}
+			return false, f.swapErr
 		}
 	}
 	info, ok := f.getENIByID[eniID]
@@ -4201,8 +4209,8 @@ func (f *fakeENICreator) SwapENIPublicIP(_ context.Context, _, eniID, from, to, 
 		return false, nil
 	}
 	info.PublicIpAddress, info.PublicIpPool = to, pool
-	if to != "" && f.onUpdate != nil {
-		f.onUpdate(to)
+	if to != "" && f.onSwap != nil {
+		f.onSwap()
 	}
 	return true, nil
 }
@@ -4265,13 +4273,6 @@ func (f *fakeENICreator) UpdateENIPublicIP(_ context.Context, _, _, publicIP, _ 
 	f.updateCalls++
 	if publicIP == "" {
 		f.clearCalls++
-		return nil
-	}
-	if f.updateErr != nil {
-		return f.updateErr
-	}
-	if f.onUpdate != nil {
-		f.onUpdate(publicIP)
 	}
 	return nil
 }

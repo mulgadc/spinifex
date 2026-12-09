@@ -123,3 +123,38 @@ func TestCASENIGivesUpAfterBoundedConflicts(t *testing.T) {
 	assert.ErrorIs(t, err, jetstream.ErrKeyExists, "the conflict is reported, not hidden")
 	assert.Equal(t, eniCASAttempts, conflicts)
 }
+
+// A rollback clear read from a replica that has not applied the start's own
+// write sees no address. The clear must still take the address off the ENI,
+// or the pool gets back an address the ENI names.
+func TestSwapENIPublicIPClearsAfterAStaleReadOfItsOwnWrite(t *testing.T) {
+	t.Parallel()
+	svc, eniID, stored := newStaleReadENI(t)
+	ctx := context.Background()
+
+	swapped, err := svc.SwapENIPublicIP(ctx, testAccountID, eniID, "", "203.0.113.20", "wan")
+	require.NoError(t, err)
+	require.True(t, swapped)
+
+	swapped, err = svc.SwapENIPublicIP(ctx, testAccountID, eniID, "203.0.113.20", "", "")
+	require.NoError(t, err)
+	assert.True(t, swapped, "a stale read refused the clear of an address the ENI names")
+	assert.Empty(t, stored().PublicIpAddress)
+}
+
+// A swap whose read predates a description change is tried again on the
+// fresh record, so the start is not refused and the description is kept.
+func TestSwapENIPublicIPKeepsAConcurrentDescriptionChange(t *testing.T) {
+	t.Parallel()
+	svc, eniID, stored := newStaleReadENI(t)
+	ctx := context.Background()
+
+	require.NoError(t, svc.UpdateENI(testAccountID, eniID, func(r *ENIRecord) { r.Description = "managed" }))
+
+	swapped, err := svc.SwapENIPublicIP(ctx, testAccountID, eniID, "", "203.0.113.20", "wan")
+	require.NoError(t, err)
+	assert.True(t, swapped)
+	rec := stored()
+	assert.Equal(t, "203.0.113.20", rec.PublicIpAddress)
+	assert.Equal(t, "managed", rec.Description)
+}

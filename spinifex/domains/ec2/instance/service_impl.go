@@ -3557,15 +3557,18 @@ func (s *InstanceServiceImpl) reassignAutoAssignedPublicIP(ctx context.Context, 
 	if err != nil {
 		return nil, fmt.Errorf("allocate public IP for %s: %w", instance.ID, err)
 	}
-	addr := &startAddress{accountID: accountID, eniID: eniID, ip: publicIP, pool: poolName,
-		vpcID: eni.VpcID, privateIP: eni.PrivateIpAddress, mac: eni.MacAddress}
+	addr := &startAddress{accountID: accountID, eniID: eniID, ip: publicIP, pool: poolName}
 	// The reconciler builds the NAT rule from the ENI record, so an address the
-	// record does not hold is an address nothing routes: refuse the start. The
-	// write goes only over the address read above, so an Elastic IP stamped since is kept.
+	// record does not hold is one nothing routes. The write goes only over the
+	// address read above, so an Elastic IP stamped since is kept.
 	swapped, err := s.eniCreator.SwapENIPublicIP(ctx, accountID, eniID, eni.PublicIpAddress, publicIP, poolName)
 	switch {
 	case err != nil:
-		s.releaseStartLease(ctx, addr)
+		// The write may have landed with its reply lost, so the lease goes back
+		// only once the ENI is known not to name the address.
+		if !s.giveBackStartAddress(ctx, addr) {
+			s.setStartAddress(instance, publicIP, poolName)
+		}
 		return nil, fmt.Errorf("record public IP on ENI %s: %w", eniID, err)
 	case !swapped:
 		s.releaseStartLease(ctx, addr)
@@ -3573,12 +3576,8 @@ func (s *InstanceServiceImpl) reassignAutoAssignedPublicIP(ctx context.Context, 
 			"instanceId", instance.ID, "eniId", eniID)
 		return nil, errors.New(awserrors.ErrorIncorrectInstanceState)
 	}
-	if natErr := projection.New(s.natsConn).AddNAT(addr.vpcID, publicIP, addr.privateIP,
-		topology.Port(eniID), addr.mac); natErr != nil {
-		// Neutralise before releasing in case the timeout committed the rule.
-		s.giveBackStartAddress(ctx, addr)
-		return nil, natErr
-	}
+	// No NAT add is sent: vpcd's reconciler watches the ENI record, and a late
+	// add could replace an Elastic IP rule installed after this write.
 
 	switch s.setStartAddress(instance, publicIP, poolName) {
 	case startAddressSet:
@@ -3599,7 +3598,6 @@ func (s *InstanceServiceImpl) reassignAutoAssignedPublicIP(ctx context.Context, 
 // it back without touching an address another request wrote since.
 type startAddress struct {
 	accountID, eniID, ip, pool string
-	vpcID, privateIP, mac      string
 }
 
 type startAddressResult int
@@ -3649,12 +3647,11 @@ func (s *InstanceServiceImpl) eniInfoForStart(ctx context.Context, accountID, en
 
 // rollbackStartPublicIP returns the address a start took when the launch that
 // followed failed, so a refused start does not cost the pool a slot per attempt.
-// The instance stays owed an address unless another request gave it one.
+// An address that cannot be given back stays the instance's for the retry.
 func (s *InstanceServiceImpl) rollbackStartPublicIP(ctx context.Context, instance *vm.VM, addr *startAddress) {
-	if addr == nil {
+	if addr == nil || !s.giveBackStartAddress(ctx, addr) {
 		return
 	}
-	s.giveBackStartAddress(ctx, addr)
 	s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) {
 		if v != instance || v.PublicIP != addr.ip {
 			return
@@ -3669,15 +3666,17 @@ func (s *InstanceServiceImpl) rollbackStartPublicIP(ctx context.Context, instanc
 	})
 }
 
-// giveBackStartAddress removes the NAT rule for a start's address, clears the
-// ENI only while it still names that address, and releases the lease.
-func (s *InstanceServiceImpl) giveBackStartAddress(ctx context.Context, addr *startAddress) {
-	projection.New(s.natsConn).RemoveNAT(addr.vpcID, addr.ip, addr.privateIP, topology.Port(addr.eniID), addr.mac)
+// giveBackStartAddress clears a start's address from the ENI and releases the
+// lease, reporting whether it did. If the clear fails the lease is kept, so the
+// pool cannot give out an address the ENI still names. The reconciler drops the NAT rule.
+func (s *InstanceServiceImpl) giveBackStartAddress(ctx context.Context, addr *startAddress) bool {
 	if _, err := s.eniCreator.SwapENIPublicIP(ctx, addr.accountID, addr.eniID, addr.ip, "", ""); err != nil {
-		slog.WarnContext(ctx, "StartStoppedInstance: failed to clear the start's public IP from the ENI",
-			"eniId", addr.eniID, "publicIp", addr.ip, "err", err)
+		slog.ErrorContext(ctx, "StartStoppedInstance: failed to clear the start's public IP from the ENI, keeping its lease",
+			"eniId", addr.eniID, "publicIp", addr.ip, "pool", addr.pool, "err", err)
+		return false
 	}
 	s.releaseStartLease(ctx, addr)
+	return true
 }
 
 // releaseStartLease returns a start's address to its pool. The release is

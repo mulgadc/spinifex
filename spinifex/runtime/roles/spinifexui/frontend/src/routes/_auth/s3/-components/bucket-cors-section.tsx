@@ -1,5 +1,5 @@
 import type { CORSRule } from "@aws-sdk/client-s3"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 
 import {
@@ -15,8 +15,8 @@ import { FormActions } from "@/components/form-actions"
 import { FormLock } from "@/components/form-lock"
 import { Button } from "@/components/ui/button"
 import { Field, FieldError, FieldTitle } from "@/components/ui/field"
-import { JsonEditor } from "@/components/ui/json-editor"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Textarea } from "@/components/ui/textarea"
 import { corsRulesJson, parseCorsRules } from "@/lib/s3-cors"
 import { useDeleteBucketCors, usePutBucketCors } from "@/mutations/s3"
 import { s3BucketCorsQueryOptions } from "@/queries/s3"
@@ -81,14 +81,18 @@ function CorsForm({
           <FieldTitle>
             <label htmlFor="corsConfiguration">CORS configuration</label>
           </FieldTitle>
-          <JsonEditor
-            error={problem !== undefined}
+          {/* Not JsonEditor: its reformat on blur moves Save under the pointer. */}
+          <Textarea
+            aria-invalid={problem !== undefined}
             id="corsConfiguration"
-            onChange={setText}
+            onChange={(event) => {
+              setText(event.target.value)
+            }}
             placeholder="A JSON array of CORS rules"
             rows={14}
             size="sm"
             value={text}
+            variant="code"
           />
           <FieldError errors={[problem ? { message: problem } : undefined]} />
         </Field>
@@ -110,13 +114,33 @@ function CorsForm({
   )
 }
 
-// The form takes the rules once when it opens and stays mounted while open,
-// so a refresh, or a failed one, cannot replace or drop the draft.
+// The form reads the rules afresh when it opens, then stays mounted while
+// open, so a refresh, or a failed one, cannot replace or drop the draft.
 export function BucketCorsSection({ bucket }: { bucket: string }) {
+  const queryClient = useQueryClient()
   const cors = useQuery(s3BucketCorsQueryOptions(bucket))
   const remove = useDeleteBucketCors(bucket)
   const [seed, setSeed] = useState<string | null>(null)
+  const [opening, setOpening] = useState(false)
   const [confirming, setConfirming] = useState(false)
+
+  async function openForm() {
+    remove.reset()
+    setOpening(true)
+
+    try {
+      const rules = await queryClient.query({
+        ...s3BucketCorsQueryOptions(bucket),
+        staleTime: 0,
+      })
+
+      setSeed(rules ? corsRulesJson(rules) : "")
+    } catch {
+      // The failed read shows in the section through the query.
+    } finally {
+      setOpening(false)
+    }
+  }
 
   async function onDelete() {
     try {
@@ -173,10 +197,9 @@ export function BucketCorsSection({ bucket }: { bucket: string }) {
           <div className="flex gap-2">
             <Button
               aria-label="Edit CORS configuration"
-              disabled={remove.isPending}
+              disabled={remove.isPending || opening}
               onClick={() => {
-                remove.reset()
-                setSeed(rules ? corsRulesJson(rules) : "")
+                void openForm()
               }}
               size="sm"
               variant="outline"

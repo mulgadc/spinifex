@@ -75,7 +75,7 @@ async function openCorsForm() {
     await screen.findByRole("button", { name: "Edit CORS configuration" }),
   )
 
-  return screen.getByLabelText<HTMLTextAreaElement>("CORS configuration")
+  return await screen.findByLabelText<HTMLTextAreaElement>("CORS configuration")
 }
 
 async function replaceDraft(editor: HTMLElement, text: string) {
@@ -252,6 +252,18 @@ describe("BucketPropertiesPage", () => {
       const editor = await openCorsForm()
 
       expect(JSON.parse(editor.value)).toStrictEqual(RULES)
+    })
+
+    it("seeds the editor from a fresh read, not the rules on screen", async () => {
+      cors(RULES)
+      renderPage()
+      await screen.findByText(/"https:\/\/app\.example\.com"/u)
+
+      const changed = [{ AllowedMethods: ["PUT"], AllowedOrigins: ["*"] }]
+      cors(changed)
+      const editor = await openCorsForm()
+
+      expect(JSON.parse(editor.value)).toStrictEqual(changed)
     })
 
     it("refuses an unknown key before anything is sent", async () => {

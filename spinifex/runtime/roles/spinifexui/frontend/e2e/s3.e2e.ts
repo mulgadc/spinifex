@@ -436,9 +436,6 @@ test.describe("bucket CORS", () => {
     await page
       .getByLabel("CORS configuration", { exact: true })
       .fill(AWS_CORS_EXAMPLE)
-    // Leave the editor first: it reformats on blur, grows, and moves Save
-    // between mousedown and mouseup.
-    await page.getByLabel("CORS configuration", { exact: true }).blur()
     await page.getByRole("button", { name: "Save changes" }).click()
 
     await expect(
@@ -447,13 +444,21 @@ test.describe("bucket CORS", () => {
     await expect(page.getByText(/http:\/\/www\.example\.com/u)).toBeVisible()
     expect(puts).toHaveLength(1)
     expect(puts[0]?.checksum).toBeTruthy()
-    expect(puts[0]?.body).toContain(
+    const body = puts[0]?.body ?? ""
+    expect(body.match(/<CORSRule>/gu)).toHaveLength(1)
+    expect(body.match(/<Allowed\w+>[^<]*<\/Allowed\w+>/gu)).toStrictEqual([
+      "<AllowedMethod>PUT</AllowedMethod>",
+      "<AllowedMethod>POST</AllowedMethod>",
+      "<AllowedMethod>DELETE</AllowedMethod>",
       "<AllowedOrigin>http://www.example.com</AllowedOrigin>",
-    )
-    expect(puts[0]?.body).toContain("<MaxAgeSeconds>3000</MaxAgeSeconds>")
-    expect(puts[0]?.body).toContain(
+      "<AllowedHeader>*</AllowedHeader>",
+    ])
+    expect(body.match(/<ExposeHeader>[^<]*<\/ExposeHeader>/gu)).toStrictEqual([
+      "<ExposeHeader>x-amz-server-side-encryption</ExposeHeader>",
       "<ExposeHeader>x-amz-request-id</ExposeHeader>",
-    )
+      "<ExposeHeader>x-amz-id-2</ExposeHeader>",
+    ])
+    expect(body).toContain("<MaxAgeSeconds>3000</MaxAgeSeconds>")
   })
 
   test("shows predastore's refusal beside Save", async ({ api, page }) => {

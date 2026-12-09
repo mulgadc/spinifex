@@ -132,14 +132,15 @@ time.sleep(300)' "$sock"
 	return pidFile
 }
 
-// shortRuntimeDir sets a runtime dir short enough for a unix socket path,
-// which the long test names in t.TempDir() can exceed.
+// shortRuntimeDir sets runtime and NBD socket dirs short enough for a unix
+// socket path, which the long test names in t.TempDir() can exceed.
 func shortRuntimeDir(t *testing.T) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "vbl") //nolint:usetesting // t.TempDir() yields a path too long for the unix socket
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("XDG_RUNTIME_DIR", dir)
+	nbd.SetNBDSocketDirForTest(t, dir)
 }
 
 // Where sVirt is active, nbdkit starts in its own domain; elsewhere it starts

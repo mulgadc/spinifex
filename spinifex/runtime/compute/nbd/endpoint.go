@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"testing"
 	"time"
 
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
@@ -46,11 +48,25 @@ func GenerateUniqueSocketFile(volname string) (string, error) {
 	return filepath.Join(dir, filename), nil
 }
 
+var systemdNBDDir atomic.Pointer[string]
+
+func init() {
+	dir := "/run/spinifex/nbd"
+	systemdNBDDir.Store(&dir)
+}
+
+// SetNBDSocketDirForTest points NBDSocketDir at dir for one test, so a test
+// never binds in the live socket directory of a host that runs spinifex.
+func SetNBDSocketDirForTest(tb testing.TB, dir string) {
+	tb.Helper()
+	prev := systemdNBDDir.Swap(&dir)
+	tb.Cleanup(func() { systemdNBDDir.Store(prev) })
+}
+
 // NBDSocketDir returns the NBD socket directory (/run/spinifex/nbd under systemd; RuntimeDir() as fallback).
 func NBDSocketDir() string {
-	const systemdNBDDir = "/run/spinifex/nbd"
-	if dirExists(systemdNBDDir) {
-		return systemdNBDDir
+	if dir := *systemdNBDDir.Load(); dirExists(dir) {
+		return dir
 	}
 	return hostprocess.RuntimeDir()
 }

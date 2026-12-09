@@ -49,6 +49,8 @@ type verifiedWebIdentity struct {
 	audience []string
 	// provider is the Provider value of the response.
 	provider string
+	// external is true when an external issuer's keys verified the token.
+	external bool
 }
 
 // verifyWebIdentityToken verifies rawToken. With external issuers enabled, the
@@ -137,7 +139,7 @@ func (s *STSServiceImpl) verifyExternalWebIdentity(ctx context.Context, roleARN,
 			"role_arn", roleARN, "issuer_host", oidcdiscovery.LogHost(issuer), "aud", audience)
 		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
 	}
-	return &verifiedWebIdentity{claims: claims, audience: audience, provider: issuer}, nil
+	return &verifiedWebIdentity{claims: claims, audience: audience, provider: issuer, external: true}, nil
 }
 
 // effectiveAudience is azp when the token carries it, and aud otherwise.

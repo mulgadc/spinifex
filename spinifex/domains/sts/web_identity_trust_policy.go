@@ -36,6 +36,10 @@ type webIdentityContext struct {
 
 	// rawAudience is the verified `aud` claim, which `{issuer}:oaud` matches.
 	rawAudience []string
+
+	// external is true only for a token verified with an external issuer's
+	// keys. Only then is `{issuer}:oaud` a supported condition key.
+	external bool
 }
 
 // evalTrustPolicyForWebIdentity evaluates an AssumeRoleWithWebIdentity trust policy.
@@ -223,7 +227,7 @@ func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, con
 				if !match(expected, identity.audience) {
 					return false, condDenial{operator: op, key: key}
 				}
-			case slices.Contains(oaudKeys, key):
+			case identity.external && slices.Contains(oaudKeys, key):
 				if !match(expected, identity.rawAudience) {
 					return false, condDenial{operator: op, key: key}
 				}

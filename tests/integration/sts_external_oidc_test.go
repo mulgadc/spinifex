@@ -125,8 +125,21 @@ func TestSTSExternalOIDC_ProviderExchangeAndRead(t *testing.T) {
 		})
 		require.NoError(t, err, "cluster-local provider registration")
 
-		exchangeAndRead(t, gw, tenant, accountID, "eks-oidc-reader", aws.StringValue(provider.OpenIDConnectProviderArn),
+		providerARN := aws.StringValue(provider.OpenIDConnectProviderArn)
+		exchangeAndRead(t, gw, tenant, accountID, "eks-oidc-reader", providerARN,
 			issuer, eksControlAudience, "system:serviceaccount:default:reader", token, strings.TrimPrefix(issuer, "https://"))
+
+		// :oaud is not a condition key for a cluster issuer, so a trust
+		// statement that needs it grants nothing to the same token.
+		hostPath := strings.TrimPrefix(issuer, "https://")
+		trust := `{"Version":"2012-10-17","Statement":[` +
+			`{"Effect":"Allow","Principal":{"Federated":"` + providerARN + `"},"Action":"sts:AssumeRoleWithWebIdentity",` +
+			`"Condition":{"StringEquals":{"` + hostPath + `:oaud":"` + eksControlAudience + `","` + hostPath + `:sub":"system:serviceaccount:default:reader"}}}]}`
+		role, err := tenant.IAM.CreateRole(&iam.CreateRoleInput{RoleName: aws.String("eks-oaud-only"), AssumeRolePolicyDocument: aws.String(trust)})
+		require.NoError(t, err)
+		out, err := assumeWebIdentity(t, gw, aws.StringValue(role.Role.Arn), token)
+		requireAWSErrorCode(t, err, awserrors.ErrorAccessDenied)
+		require.Nil(t, out.Credentials)
 	})
 }
 

@@ -274,6 +274,7 @@ func TestEvalWebIdentity_OriginalAudience(t *testing.T) {
 	identity := irsaIdentity()
 	identity.audience = []string{"client-azp"}
 	identity.rawAudience = []string{"raw-aud"}
+	identity.external = true
 
 	require.NoError(t, evalTrustPolicyForWebIdentity(irsaPolicy(fmt.Sprintf(`{"StringEquals":{%q:"raw-aud"}}`, awsKey+":oaud")), identity))
 	require.Error(t, evalTrustPolicyForWebIdentity(irsaPolicy(fmt.Sprintf(`{"StringEquals":{%q:"client-azp"}}`, awsKey+":oaud")), identity),
@@ -288,6 +289,20 @@ func TestEvalWebIdentity_OriginalAudience(t *testing.T) {
 	var denied *trustPolicyDeniedError
 	require.ErrorAs(t, err, &denied)
 	assert.Equal(t, denyReasonExplicitDeny, denied.reason)
+}
+
+// On the cluster path :oaud is an unsupported key, so an Allow that needs it
+// grants nothing.
+func TestEvalWebIdentity_OriginalAudienceClusterPath(t *testing.T) {
+	t.Parallel()
+	awsKey := strings.TrimPrefix(testIRSAIssuer, "https://")
+	identity := irsaIdentity()
+	identity.rawAudience = []string{"sts.amazonaws.com"}
+
+	err := evalTrustPolicyForWebIdentity(irsaPolicy(fmt.Sprintf(`{"StringEquals":{%q:"sts.amazonaws.com"}}`, awsKey+":oaud")), identity)
+	var denied *trustPolicyDeniedError
+	require.ErrorAs(t, err, &denied)
+	assert.Equal(t, denyReasonCondUnsupport, denied.reason)
 }
 
 // A stored GitHub Actions statement with no limiting :sub grants nothing,

@@ -97,6 +97,7 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 		subject:               claims.Subject,
 		audience:              audience,
 		rawAudience:           []string(claims.Audience),
+		external:              verified.external,
 	}
 	if err := evalTrustPolicyForWebIdentity(aws.StringValue(role.AssumeRolePolicyDocument), identity); err != nil {
 		if denial, ok := errors.AsType[*trustPolicyDeniedError](err); ok {

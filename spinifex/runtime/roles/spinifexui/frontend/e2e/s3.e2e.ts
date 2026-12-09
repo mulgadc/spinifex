@@ -512,3 +512,217 @@ test.describe("bucket CORS", () => {
     expect(deletes).toStrictEqual(["cors="])
   })
 })
+
+interface VersionEntry {
+  key: string
+  versionId: string
+  marker?: boolean
+}
+
+// a.txt with two versions under a delete marker, then 120 one-version keys:
+// enough for predastore's key-by-key paging to end page 1 inside the k- run.
+const VERSION_ENTRIES: VersionEntry[] = [
+  { key: "a.txt", versionId: "m1", marker: true },
+  { key: "a.txt", versionId: "v2" },
+  { key: "a.txt", versionId: "v1" },
+  ...Array.from({ length: 120 }, (_, index) => ({
+    key: `k-${String(index).padStart(3, "0")}`,
+    versionId: `kv${index}`,
+  })),
+]
+
+// One Version or DeleteMarker element. The first entry of a key is current.
+function versionXml({ key, versionId, marker }: VersionEntry) {
+  const current = VERSION_ENTRIES.find((other) => other.key === key)
+  const common = `<Key>${key}</Key><VersionId>${versionId}</VersionId><IsLatest>${current?.versionId === versionId}</IsLatest><LastModified>2026-10-30T09:00:00.000Z</LastModified>`
+
+  return marker
+    ? `<DeleteMarker>${common}</DeleteMarker>`
+    : `<Version>${common}<ETag>"e2e"</ETag><Size>5</Size><StorageClass>STANDARD</StorageClass></Version>`
+}
+
+// ListObjectVersions as predastore answers it: every version of a key on one
+// page, newest first, and both next markers when cut short. `folders` adds the
+// CommonPrefixes that AWS sends for a delimiter.
+function listVersions(params: URLSearchParams, folders: string[] = []) {
+  const prefix = params.get("prefix") ?? ""
+  const maxKeys = Number(params.get("max-keys") ?? "1000")
+  const keyMarker = params.get("key-marker") ?? ""
+  const keys = new Set(VERSION_ENTRIES.map(({ key }) => key))
+  const page: VersionEntry[] = []
+  let truncated = false
+
+  for (const key of keys) {
+    if (!key.startsWith(prefix) || (keyMarker && key <= keyMarker)) {
+      continue
+    }
+
+    const entries = VERSION_ENTRIES.filter((entry) => entry.key === key)
+
+    if (page.length > 0 && page.length + entries.length > maxKeys) {
+      truncated = true
+      break
+    }
+
+    page.push(...entries)
+  }
+
+  const last = page.at(-1)
+
+  const next =
+    truncated && last
+      ? `<NextKeyMarker>${last.key}</NextKeyMarker><NextVersionIdMarker>${last.versionId}</NextVersionIdMarker>`
+      : ""
+
+  const versions = page.flatMap((item) =>
+    item.marker ? [] : [versionXml(item)],
+  )
+
+  const markers = page.flatMap((item) =>
+    item.marker ? [versionXml(item)] : [],
+  )
+
+  const prefixes = folders.map(
+    (folder) => `<CommonPrefixes><Prefix>${folder}</Prefix></CommonPrefixes>`,
+  )
+
+  return {
+    body: `<ListVersionsResult xmlns="${S3_NAMESPACE}"><Name>photos</Name><Prefix>${prefix}</Prefix><KeyMarker>${keyMarker}</KeyMarker><VersionIdMarker></VersionIdMarker><MaxKeys>${maxKeys}</MaxKeys><IsTruncated>${truncated}</IsTruncated>${next}${versions.join("")}${markers.join("")}${prefixes.join("")}</ListVersionsResult>`,
+  }
+}
+
+function versionedBucket(api: ConsoleApi, folders: string[] = []) {
+  photosBucket(api)
+  const requests: URLSearchParams[] = []
+
+  api.handle("GET /proxy/s3/photos", (params) => {
+    if (params.has("versions")) {
+      requests.push(params)
+
+      return listVersions(params, folders)
+    }
+
+    return listObjects(params)
+  })
+
+  return requests
+}
+
+async function selectVersion(page: Page, versionId: string) {
+  await page
+    .getByRole("checkbox", { name: new RegExp(` version ${versionId}$`, "u") })
+    .check()
+}
+
+test.describe("object versions", () => {
+  test("shows versions and delete markers from the switch", async ({
+    api,
+    page,
+  }) => {
+    versionedBucket(api)
+    await page.goto("/s3/ls/photos")
+
+    await page.getByRole("switch", { name: "Show versions" }).click()
+
+    await expect(page).toHaveURL(/versions=true/u)
+    const marker = page.getByRole("row", { name: /\bm1\b/u })
+    await expect(marker).toContainText("Delete marker")
+    await expect(marker).toContainText("current")
+    await expect(page.getByRole("row", { name: /\bv2\b/u })).toBeVisible()
+    await expect(page.getByRole("row", { name: /\bv1\b/u })).toBeVisible()
+  })
+
+  test("pages with both markers, and Previous shows the first page again", async ({
+    api,
+    page,
+  }) => {
+    const requests = versionedBucket(api)
+    await page.goto("/s3/ls/photos?versions=true")
+    await expect(page.getByRole("row", { name: /m1/u })).toBeVisible()
+
+    await page.getByRole("button", { name: "Next" }).click()
+
+    await expect(page.getByRole("row", { name: /k-097/u })).toBeVisible()
+    await expect(page.getByRole("row", { name: /m1/u })).toBeHidden()
+    await expect(page.getByRole("row", { name: /k-096/u })).toBeHidden()
+    const next = requests.at(-1)
+    expect(next?.get("key-marker")).toBe("k-096")
+    expect(next?.get("version-id-marker")).toBe("kv96")
+
+    await page.getByRole("button", { name: "Previous" }).click()
+    await expect(page.getByRole("row", { name: /m1/u })).toBeVisible()
+    await expect(page.getByRole("row", { name: /k-097/u })).toBeHidden()
+  })
+
+  test("downloads the selected older version", async ({ api, page }) => {
+    versionedBucket(api)
+    const read: string[] = []
+    api.handle("GET /proxy/s3/photos/a.txt", (params) => {
+      read.push(params.get("versionId") ?? "")
+
+      return { body: "older", contentType: "text/plain" }
+    })
+    await page.goto("/s3/ls/photos?versions=true")
+
+    await selectVersion(page, "v1")
+    const download = page.waitForEvent("download")
+    await page
+      .getByRole("toolbar", { name: "Selection actions" })
+      .getByRole("button", { name: "Download" })
+      .click()
+
+    const file = await download
+    expect(file.suggestedFilename()).toBe("a.txt")
+    expect(read).toStrictEqual(["v1"])
+  })
+
+  test("permanently deletes a delete marker after the phrase", async ({
+    api,
+    page,
+  }) => {
+    versionedBucket(api)
+    const bodies: string[] = []
+    api.handle("POST /proxy/s3/photos", () => ({
+      body: `<DeleteResult xmlns="${S3_NAMESPACE}"><Deleted><Key>a.txt</Key><VersionId>m1</VersionId><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>m1</DeleteMarkerVersionId></Deleted></DeleteResult>`,
+    }))
+    await page.route("**/proxy/s3/photos?delete*", async (route) => {
+      bodies.push(route.request().postData() ?? "")
+      await route.fallback()
+    })
+    await page.goto("/s3/ls/photos?versions=true")
+
+    await selectVersion(page, "m1")
+    await page
+      .getByRole("toolbar", { name: "Selection actions" })
+      .getByRole("button", { name: "Delete" })
+      .click()
+    const dialog = page.getByRole("alertdialog")
+    await expect(
+      dialog.getByRole("button", { name: "Delete 1" }),
+    ).toBeDisabled()
+    await dialog.getByLabel(/^To confirm, type/u).fill("permanently delete")
+    await dialog.getByRole("button", { name: "Delete 1" }).click()
+
+    await expect(dialog).toBeHidden()
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).toContain(
+      "<Object><Key>a.txt</Key><VersionId>m1</VersionId></Object>",
+    )
+    expect(bodies[0]).toContain("<Quiet>false</Quiet>")
+  })
+
+  test("enters a folder that S3 groups, with versions still shown", async ({
+    api,
+    page,
+  }) => {
+    versionedBucket(api, ["docs/"])
+    await page.goto("/s3/ls/photos?versions=true")
+
+    await page.getByRole("link", { name: "docs/" }).click()
+
+    await expect(page).toHaveURL(/\/s3\/ls\/photos\/docs\/?\?versions=true$/u)
+    await expect(
+      page.getByRole("switch", { name: "Show versions" }),
+    ).toBeChecked()
+  })
+})

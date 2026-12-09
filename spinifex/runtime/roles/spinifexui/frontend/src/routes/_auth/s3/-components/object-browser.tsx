@@ -1,4 +1,3 @@
-import type { ListObjectsV2CommandOutput } from "@aws-sdk/client-s3"
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
@@ -28,84 +27,78 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from "@/components/ui/input-group"
-import { useRowSelection } from "@/hooks/use-row-selection"
-import { CLOSED_PANEL, type PanelSearch } from "@/lib/panel-search"
+import { Label } from "@/components/ui/label"
+import { Switch } from "@/components/ui/switch"
+import { type RowSelection, useRowSelection } from "@/hooks/use-row-selection"
+import { CLOSED_PANEL } from "@/lib/panel-search"
 import { formatDateTime, formatSize } from "@/lib/utils"
-import { downloadObject, useDeleteObjects } from "@/mutations/s3"
-import { s3BucketObjectsQueryOptions } from "@/queries/s3"
+import {
+  downloadObject,
+  useDeleteObjects,
+  useDeleteVersions,
+} from "@/mutations/s3"
+import {
+  s3BucketObjectsQueryOptions,
+  s3BucketVersionsQueryOptions,
+  type VersionMarker,
+} from "@/queries/s3"
 
+import type { BrowserSearch } from "./browser-search"
 import { BucketSectionNav } from "./bucket-section-nav"
 import { ObjectDetails } from "./object-details"
 import { extension, storageClassLabel } from "./object-labels"
+import { type BrowserRow, browserRows, versionRows } from "./object-rows"
 import { UploadButton } from "./upload-button"
 
 // Each keystroke would otherwise be its own ListObjectsV2.
 const FIND_DELAY_MS = 250
 
-interface BrowserRow {
-  bucket: string
-  // The full key, or for a folder the full prefix ending in "/".
-  id: string
-  name: string
-  folder: boolean
-  size?: number
-  modified?: Date
-  storageClass?: string
+function typeLabel(row: BrowserRow): string {
+  if (row.folder) {
+    return "Folder"
+  }
+
+  if (row.deleteMarker) {
+    return "Delete marker"
+  }
+
+  return extension(row.name) || "—"
 }
 
-// Folders first, as S3 lists them separately, then the page's objects. The
-// folder itself can appear as a zero-byte key and is left out.
-function browserRows(
-  page: ListObjectsV2CommandOutput | undefined,
-  bucket: string,
-  folder: string,
-): BrowserRow[] {
-  const folders = (page?.CommonPrefixes ?? []).flatMap(({ Prefix }) =>
-    Prefix
-      ? [
-          {
-            bucket,
-            id: Prefix,
-            name: Prefix.slice(folder.length),
-            folder: true,
-          },
-        ]
-      : [],
-  )
+const NAME_COLUMN: DataColumn<BrowserRow> = {
+  id: "name",
+  header: "Name",
+  sortValue: (row) => row.name,
+  cell: (row) => <NameCell row={row} />,
+}
 
-  const objects = (page?.Contents ?? []).flatMap((object) =>
-    object.Key && object.Key !== folder
-      ? [
-          {
-            bucket,
-            id: object.Key,
-            name: object.Key.slice(folder.length),
-            folder: false,
-            size: object.Size,
-            modified: object.LastModified,
-            storageClass: object.StorageClass,
-          },
-        ]
-      : [],
-  )
+const TYPE_COLUMN: DataColumn<BrowserRow> = {
+  id: "type",
+  header: "Type",
+  sortValue: (row) => (row.folder ? "" : typeLabel(row)),
+  hideBelow: "md",
+  cell: typeLabel,
+}
 
-  return [...folders, ...objects]
+const VERSION_COLUMN: DataColumn<BrowserRow> = {
+  id: "version",
+  header: "Version ID",
+  cell: (row) =>
+    row.versionId === undefined ? (
+      "—"
+    ) : (
+      <span className="font-mono text-xs">
+        {row.versionId}
+        {row.latest && (
+          <span className="ml-2 font-sans text-muted-foreground">current</span>
+        )}
+      </span>
+    ),
 }
 
 const COLUMNS: DataColumn<BrowserRow>[] = [
-  {
-    id: "name",
-    header: "Name",
-    sortValue: (row) => row.name,
-    cell: (row) => <NameCell row={row} />,
-  },
-  {
-    id: "type",
-    header: "Type",
-    sortValue: (row) => (row.folder ? "" : extension(row.name)),
-    hideBelow: "md",
-    cell: (row) => (row.folder ? "Folder" : extension(row.name) || "—"),
-  },
+  NAME_COLUMN,
+  TYPE_COLUMN,
   {
     id: "modified",
     header: "Last modified",
@@ -125,9 +118,24 @@ const COLUMNS: DataColumn<BrowserRow>[] = [
     header: "Storage class",
     hideBelow: "lg",
     cell: (row) =>
-      row.folder ? "—" : storageClassLabel(row.storageClass ?? "STANDARD"),
+      row.folder || row.deleteMarker
+        ? "—"
+        : storageClassLabel(row.storageClass ?? "STANDARD"),
   },
 ]
+
+const VERSION_COLUMNS = [
+  NAME_COLUMN,
+  TYPE_COLUMN,
+  VERSION_COLUMN,
+  ...COLUMNS.slice(2),
+]
+
+// A null version is the key's placement record, which an unversioned or
+// suspended write replaces, so a delete of it could remove unseen data.
+function permanentlyDeletable(row: BrowserRow): boolean {
+  return !row.folder && row.versionId !== "null"
+}
 
 function useDebounced(value: string, delay: number) {
   const [settled, setSettled] = useState(value)
@@ -145,10 +153,10 @@ function useDebounced(value: string, delay: number) {
   return settled
 }
 
-// Continuation tokens only run forward, so the pages already visited are
-// kept as a stack of the tokens that opened them.
-function usePages(query: string) {
-  const [tokens, setTokens] = useState<(string | undefined)[]>([undefined])
+// Continuation tokens and markers only run forward, so the pages already
+// visited are kept as a stack of the cursors that opened them.
+function usePages<Cursor>(query: string) {
+  const [tokens, setTokens] = useState<(Cursor | undefined)[]>([undefined])
   const [forQuery, setForQuery] = useState(query)
 
   if (query !== forQuery) {
@@ -159,7 +167,7 @@ function usePages(query: string) {
   return {
     index: tokens.length - 1,
     token: tokens.at(-1),
-    next: (token: string) => {
+    next: (token: Cursor) => {
       setTokens([...tokens, token])
     },
     previous: () => {
@@ -168,12 +176,75 @@ function usePages(query: string) {
   }
 }
 
+// The folder's listing in either mode: ListObjectsV2 pages by continuation
+// token, and ListObjectVersions by its key and version ID markers.
+function useListing(
+  bucket: string,
+  folder: string,
+  query: string,
+  versions: boolean,
+) {
+  // Turning versions on or off starts again from the first page.
+  const pageKey = `${versions}:${query}`
+  const objectPages = usePages<string>(pageKey)
+  const versionPages = usePages<VersionMarker>(pageKey)
+
+  const objects = useQuery({
+    ...s3BucketObjectsQueryOptions(bucket, query, objectPages.token),
+    placeholderData: keepPreviousData,
+    enabled: !versions,
+  })
+
+  const versionList = useQuery({
+    ...s3BucketVersionsQueryOptions(bucket, query, versionPages.token),
+    placeholderData: keepPreviousData,
+    enabled: versions,
+  })
+
+  if (versions) {
+    const { data } = versionList
+
+    return {
+      ...versionPages,
+      error: versionList.error,
+      loaded: data !== undefined,
+      loading: versionList.isPlaceholderData,
+      truncated: data?.IsTruncated === true,
+      rows: versionRows(data, bucket, folder),
+      next: () => {
+        if (data?.NextKeyMarker) {
+          versionPages.next({
+            keyMarker: data.NextKeyMarker,
+            versionIdMarker: data.NextVersionIdMarker,
+          })
+        }
+      },
+    }
+  }
+
+  const { data } = objects
+
+  return {
+    ...objectPages,
+    error: objects.error,
+    loaded: data !== undefined,
+    loading: objects.isPlaceholderData,
+    truncated: data?.IsTruncated === true,
+    rows: browserRows(data, bucket, folder),
+    next: () => {
+      if (data?.NextContinuationToken) {
+        objectPages.next(data.NextContinuationToken)
+      }
+    },
+  }
+}
+
 interface ObjectBrowserProps {
   bucket: string
   // Empty at the bucket root, otherwise ends in "/".
   folder: string
-  search: PanelSearch
-  onSearchChange: (search: Partial<PanelSearch>) => void
+  search: BrowserSearch
+  onSearchChange: (search: Partial<BrowserSearch>) => void
 }
 
 export function ObjectBrowser({
@@ -185,28 +256,11 @@ export function ObjectBrowser({
   const navigate = useNavigate()
   const [find, setFind] = useState("")
   const query = folder + useDebounced(find, FIND_DELAY_MS)
-  const pages = usePages(query)
+  const { versions } = search
+  const listing = useListing(bucket, folder, query, versions)
+  const { rows } = listing
   const [sort, setSort] = useState<SortState>()
-  const deleteObjects = useDeleteObjects(bucket)
-  const [downloadError, setDownloadError] = useState<Error | null>(null)
-
-  async function download(key: string) {
-    setDownloadError(null)
-
-    try {
-      await downloadObject(bucket, key)
-    } catch (error) {
-      setDownloadError(new Error("Failed to download object", { cause: error }))
-    }
-  }
-
-  const listing = useQuery({
-    ...s3BucketObjectsQueryOptions(bucket, query, pages.token),
-    placeholderData: keepPreviousData,
-  })
-
-  const rows = browserRows(listing.data, bucket, folder)
-  const open = search.selected
+  const open = versions ? "" : search.selected
 
   function closePanel() {
     onSearchChange(CLOSED_PANEL)
@@ -222,17 +276,20 @@ export function ObjectBrowser({
     void navigate({
       to: "/s3/ls/$bucket/$",
       params: { bucket, _splat: prefix },
+      search: { versions },
     })
   }
-
-  const objectIds = selection.ids.filter((id) => !id.endsWith("/"))
-  const [single] = objectIds
 
   let table: ReactNode = <PanelSpinner />
 
   if (listing.error) {
-    table = <ErrorBanner error={listing.error} msg="Failed to list objects" />
-  } else if (listing.data) {
+    table = (
+      <ErrorBanner
+        error={listing.error}
+        msg={versions ? "Failed to list versions" : "Failed to list objects"}
+      />
+    )
+  } else if (listing.loaded) {
     let empty = `No objects in this ${folder ? "folder" : "bucket"} yet.`
 
     if (query !== folder) {
@@ -243,13 +300,15 @@ export function ObjectBrowser({
       <DataTable
         activeId={open || undefined}
         caption={`Objects in ${bucket}/${folder}`}
-        columns={COLUMNS}
+        columns={versions ? VERSION_COLUMNS : COLUMNS}
         empty={empty}
         getRowId={(row) => row.id}
+        isRowActionable={versions ? permanentlyDeletable : undefined}
+        // A version row opens nothing: the panel shows the current object.
         onRowClick={(id) => {
           if (id.endsWith("/")) {
             openFolder(id)
-          } else {
+          } else if (!versions) {
             onSearchChange({ ...CLOSED_PANEL, selected: id })
           }
         }}
@@ -288,64 +347,50 @@ export function ObjectBrowser({
 
       <BucketSectionNav bucket={bucket} />
 
-      <PathCrumbs bucket={bucket} folder={folder} />
+      <PathCrumbs bucket={bucket} folder={folder} versions={versions} />
 
-      <InputGroup className="mb-3 w-full sm:w-96">
-        <InputGroupAddon>
-          <Search />
-        </InputGroupAddon>
-        <InputGroupInput
-          aria-label="Find objects by prefix"
-          onChange={(event) => {
-            setFind(event.target.value)
-          }}
-          placeholder={`Find by prefix in ${folder || `${bucket}/`}`}
-          type="search"
-          value={find}
-        />
-      </InputGroup>
-
-      {selection.ids.length > 0 && (
-        <SelectionBar
-          count={selection.ids.length}
-          footer={
-            downloadError && (
-              <ErrorBanner
-                error={downloadError}
-                msg="Failed to download object"
-              />
-            )
-          }
-          onClear={selection.clear}
-        >
-          {single !== undefined && objectIds.length === 1 && (
-            <Button
-              onClick={() => {
-                void download(single)
-              }}
-              size="sm"
-              variant="outline"
-            >
-              <Download data-icon="inline-start" />
-              Download
-            </Button>
-          )}
-          <BulkDelete
-            confirmPhrase="delete"
-            deleteMany={deleteObjects}
-            description="Deleting a folder deletes every object under it. This cannot be undone."
-            ids={selection.ids}
-            label={(id) => id.slice(folder.length)}
-            noun={["item", "items"]}
-            onDeleted={(ids) => {
-              selection.drop(ids)
-
-              if (ids.includes(open)) {
-                closePanel()
-              }
+      <div className="mb-3 flex flex-wrap items-center gap-x-6 gap-y-3">
+        <InputGroup className="w-full sm:w-96">
+          <InputGroupAddon>
+            <Search />
+          </InputGroupAddon>
+          <InputGroupInput
+            aria-label="Find objects by prefix"
+            onChange={(event) => {
+              setFind(event.target.value)
+            }}
+            placeholder={`Find by prefix in ${folder || `${bucket}/`}`}
+            type="search"
+            value={find}
+          />
+        </InputGroup>
+        <div className="flex items-center gap-2 text-sm">
+          <Switch
+            checked={versions}
+            id="show-versions"
+            onCheckedChange={(checked) => {
+              onSearchChange({ ...CLOSED_PANEL, versions: checked })
             }}
           />
-        </SelectionBar>
+          <Label htmlFor="show-versions">Show versions</Label>
+        </div>
+      </div>
+
+      {selection.ids.length > 0 && (
+        <BrowserSelectionBar
+          bucket={bucket}
+          folder={folder}
+          onDeleted={(ids) => {
+            selection.drop(ids)
+
+            if (ids.includes(open)) {
+              closePanel()
+            }
+          }}
+          rows={rows}
+          selection={selection}
+          versions={versions}
+        />
       )}
 
       {table}
@@ -355,19 +400,19 @@ export function ObjectBrowser({
         className="mt-3 flex items-center justify-end gap-2 text-sm text-muted-foreground"
       >
         <span aria-live="polite" className="mr-auto">
-          {listing.isPlaceholderData
-            ? `Loading page ${pages.index + 1}…`
-            : listing.data &&
-              `Page ${pages.index + 1} · ${rows.length} ${rows.length === 1 ? "item" : "items"}`}
+          {listing.loading
+            ? `Loading page ${listing.index + 1}…`
+            : listing.loaded &&
+              `Page ${listing.index + 1} · ${rows.length} ${rows.length === 1 ? "item" : "items"}`}
         </span>
         {/* A listing that fits on one page has nowhere to go. */}
-        {(pages.index > 0 || listing.data?.IsTruncated) && (
+        {(listing.index > 0 || listing.truncated) && (
           <>
             <Button
-              disabled={pages.index === 0}
+              disabled={listing.index === 0}
               onClick={() => {
                 selection.clear()
-                pages.previous()
+                listing.previous()
               }}
               size="sm"
               variant="outline"
@@ -376,14 +421,10 @@ export function ObjectBrowser({
               Previous
             </Button>
             <Button
-              disabled={!listing.data?.IsTruncated || listing.isPlaceholderData}
+              disabled={!listing.truncated || listing.loading}
               onClick={() => {
-                const token = listing.data?.NextContinuationToken
-
-                if (token) {
-                  selection.clear()
-                  pages.next(token)
-                }
+                selection.clear()
+                listing.next()
               }}
               size="sm"
               variant="outline"
@@ -395,6 +436,100 @@ export function ObjectBrowser({
         )}
       </nav>
     </ResourceView>
+  )
+}
+
+interface BrowserSelectionBarProps {
+  bucket: string
+  folder: string
+  versions: boolean
+  rows: BrowserRow[]
+  selection: RowSelection
+  onDeleted: (ids: string[]) => void
+}
+
+// With versions shown, Download fetches the selected version and Delete
+// removes versions for good, behind the phrase the S3 console asks for.
+function BrowserSelectionBar({
+  bucket,
+  folder,
+  versions,
+  rows,
+  selection,
+  onDeleted,
+}: BrowserSelectionBarProps) {
+  const deleteObjects = useDeleteObjects(bucket)
+  const deleteVersions = useDeleteVersions(bucket)
+  const [downloadError, setDownloadError] = useState<Error | null>(null)
+  const rowsById = new Map(rows.map((row) => [row.id, row]))
+  const objectIds = selection.ids.filter((id) => !id.endsWith("/"))
+  const [single] = objectIds
+  const singleRow = single === undefined ? undefined : rowsById.get(single)
+
+  async function download(row: BrowserRow) {
+    setDownloadError(null)
+
+    try {
+      await downloadObject(bucket, row.key, row.versionId)
+    } catch (error) {
+      setDownloadError(new Error("Failed to download object", { cause: error }))
+    }
+  }
+
+  function versionLabel(id: string) {
+    const row = rowsById.get(id)
+
+    if (!row) {
+      return id
+    }
+
+    return `${row.name} · ${row.deleteMarker ? "delete marker " : ""}${row.versionId ?? ""}`
+  }
+
+  return (
+    <SelectionBar
+      count={selection.ids.length}
+      footer={
+        downloadError && (
+          <ErrorBanner error={downloadError} msg="Failed to download object" />
+        )
+      }
+      onClear={selection.clear}
+    >
+      {singleRow && objectIds.length === 1 && !singleRow.deleteMarker && (
+        <Button
+          onClick={() => {
+            void download(singleRow)
+          }}
+          size="sm"
+          variant="outline"
+        >
+          <Download data-icon="inline-start" />
+          Download
+        </Button>
+      )}
+      {versions ? (
+        <BulkDelete
+          confirmPhrase="permanently delete"
+          deleteMany={deleteVersions}
+          description="Deleting a version or a delete marker cannot be undone. When the current entry of an object is deleted, its newest remaining entry becomes current, and the object stays hidden if that entry is a delete marker or none remains."
+          ids={selection.ids}
+          label={versionLabel}
+          noun={["version", "versions"]}
+          onDeleted={onDeleted}
+        />
+      ) : (
+        <BulkDelete
+          confirmPhrase="delete"
+          deleteMany={deleteObjects}
+          description="Deleting a folder deletes every object under it. This cannot be undone."
+          ids={selection.ids}
+          label={(id) => id.slice(folder.length)}
+          noun={["item", "items"]}
+          onDeleted={onDeleted}
+        />
+      )}
+    </SelectionBar>
   )
 }
 
@@ -414,11 +549,21 @@ function NameCell({ row }: { row: BrowserRow }) {
       <Link
         className={NAME_LINK}
         params={{ bucket: row.bucket, _splat: row.id }}
+        search={(previous) => ({ versions: previous.versions })}
         to="/s3/ls/$bucket/$"
       >
         <Folder aria-hidden className="size-4 shrink-0" />
         {name}
       </Link>
+    )
+  }
+
+  if (row.versionId !== undefined) {
+    return (
+      <span className="inline-flex max-w-xl min-w-0 items-center gap-2">
+        <File aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        {name}
+      </span>
     )
   }
 
@@ -438,7 +583,15 @@ function NameCell({ row }: { row: BrowserRow }) {
   )
 }
 
-function PathCrumbs({ bucket, folder }: { bucket: string; folder: string }) {
+function PathCrumbs({
+  bucket,
+  folder,
+  versions,
+}: {
+  bucket: string
+  folder: string
+  versions: boolean
+}) {
   const parts = folder.split("/").filter(Boolean)
 
   return (
@@ -461,6 +614,7 @@ function PathCrumbs({ bucket, folder }: { bucket: string; folder: string }) {
             <Link
               className="rounded-sm hover:text-foreground hover:underline"
               params={{ bucket }}
+              search={{ versions }}
               to="/s3/ls/$bucket"
             >
               {bucket}
@@ -484,6 +638,7 @@ function PathCrumbs({ bucket, folder }: { bucket: string; folder: string }) {
                 <Link
                   className="rounded-sm hover:text-foreground hover:underline"
                   params={{ bucket, _splat: prefix }}
+                  search={{ versions }}
                   to="/s3/ls/$bucket/$"
                 >
                   {part}

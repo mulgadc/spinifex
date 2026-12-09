@@ -13,6 +13,7 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 
 import { getS3Client } from "@/lib/aws-client"
+import { splitVersionRowId, versionRowId } from "@/lib/s3-versions"
 import {
   s3BucketCorsQueryOptions,
   s3BucketVersioningQueryOptions,
@@ -223,11 +224,88 @@ export function useDeleteObjects(bucket: string) {
   }
 }
 
+// Permanently deletes version rows (see versionRowId), 1000 to a call. A row
+// is done only when S3 names its key and version in Deleted; a call that fails
+// whole fails its rows and every row not yet sent.
+export function useDeleteVersions(bucket: string) {
+  const queryClient = useQueryClient()
+
+  return async (ids: readonly string[]) => {
+    const failed = new Map<string, string>()
+
+    try {
+      for (let start = 0; start < ids.length; start += DELETE_BATCH) {
+        const batch = ids.slice(start, start + DELETE_BATCH)
+        let result
+
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- one batch at a time keeps the load on the store even
+          result = await getS3Client().send(
+            new DeleteObjectsCommand({
+              Bucket: bucket,
+              Delete: {
+                Objects: batch.map((id) => {
+                  const { key, versionId } = splitVersionRowId(id)
+
+                  return { Key: key, VersionId: versionId }
+                }),
+                Quiet: false,
+              },
+            }),
+          )
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+
+          for (const id of ids.slice(start)) {
+            failed.set(id, message)
+          }
+
+          break
+        }
+
+        const done = new Set<string>()
+        const refused = new Map<string, string>()
+
+        for (const { Key, VersionId } of result.Deleted ?? []) {
+          if (Key !== undefined && VersionId !== undefined) {
+            done.add(versionRowId(Key, VersionId))
+          }
+        }
+
+        for (const { Key, VersionId, Message, Code } of result.Errors ?? []) {
+          if (Key !== undefined && VersionId !== undefined) {
+            refused.set(
+              versionRowId(Key, VersionId),
+              Message ?? Code ?? "Refused",
+            )
+          }
+        }
+
+        for (const id of batch) {
+          if (!done.has(id)) {
+            failed.set(id, refused.get(id) ?? "S3 did not confirm the delete")
+          }
+        }
+      }
+    } finally {
+      await queryClient.invalidateQueries({
+        queryKey: ["s3", "buckets", bucket],
+      })
+    }
+
+    return failed
+  }
+}
+
 // Saves an object through the browser. The body is read whole, which suits
 // the console's use; a very large object is better fetched with the CLI.
-export async function downloadObject(bucket: string, key: string) {
+export async function downloadObject(
+  bucket: string,
+  key: string,
+  versionId?: string,
+) {
   const response = await getS3Client().send(
-    new GetObjectCommand({ Bucket: bucket, Key: key }),
+    new GetObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }),
   )
 
   if (!response.Body) {

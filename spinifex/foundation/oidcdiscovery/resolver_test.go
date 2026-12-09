@@ -726,3 +726,108 @@ func TestLogHost(t *testing.T) {
 	assert.Equal(t, "idp.example.test", LogHost("https://user:pw@idp.example.test:8443/t?X-Amz-Signature=s#f"))
 	assert.Empty(t, LogHost("https://idp.example.test/%zz?X-Amz-Signature=s"))
 }
+
+// inventory is a synthetic interface address list. onRead runs after each read
+// and can change the list before the next one.
+type inventory struct {
+	mu     sync.Mutex
+	addrs  []netip.Addr
+	err    error
+	reads  int
+	onRead func(reads int)
+}
+
+func (v *inventory) read() ([]netip.Addr, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.reads++
+	addrs, err := append([]netip.Addr(nil), v.addrs...), v.err
+	if v.onRead != nil {
+		v.onRead(v.reads)
+	}
+	return addrs, err
+}
+
+func (v *inventory) set(addrs ...string) {
+	v.addrs = nil
+	for _, a := range addrs {
+		v.addrs = append(v.addrs, netip.MustParseAddr(a))
+	}
+}
+
+func TestResolve_AddressAddedToGatewayGetsNoConnection(t *testing.T) {
+	p := newPKI(t, "public")
+	n, ep := singleHost(t, p)
+	inv := &inventory{}
+	r := n.resolver(poolOf(p.root), func(c *Config) { c.LocalAddrs = inv.read })
+
+	_, err := r.Resolve(context.Background(), issuer, nil)
+	require.NoError(t, err, "the address is not local yet")
+	dials, accepts := n.dialCount(), ep.accepts.Load()
+	require.Positive(t, dials)
+
+	inv.mu.Lock()
+	inv.set("::ffff:8.8.8.8")
+	inv.mu.Unlock()
+	_, err = r.Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrEgressDenied)
+	assert.Equal(t, dials, n.dialCount(), "no dial after the address became local")
+	assert.Equal(t, accepts, ep.accepts.Load())
+}
+
+func TestResolve_FallbackDialRechecksLocalAddresses(t *testing.T) {
+	p := newPKI(t, "public")
+	leaf := newLeaf(t, idpHost, p.upper, nil)
+	ep := startEndpoint(t, leaf, p.upper)
+	serveProvider(t, ep, ep, issuer+"/keys", rsaJWK(t, "rsa-1"))
+	n := newNetwork()
+	n.place(idpHost, "8.8.4.4", nil)
+	n.place(idpHost, "8.8.8.8", ep)
+	inv := &inventory{}
+	inv.onRead = func(reads int) {
+		if reads == 1 {
+			inv.set("8.8.8.8")
+		}
+	}
+	r := n.resolver(poolOf(p.root), func(c *Config) { c.LocalAddrs = inv.read })
+
+	_, err := r.Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrEgressDenied)
+	inv.mu.Lock()
+	assert.Equal(t, 2, inv.reads, "each candidate reads the inventory just before its dial")
+	inv.mu.Unlock()
+	n.mu.Lock()
+	assert.Equal(t, []string{"8.8.4.4:443"}, n.dials, "only the first candidate was dialled")
+	n.mu.Unlock()
+	assert.Zero(t, ep.accepts.Load(), "the address that became local accepted no connection")
+}
+
+func TestResolve_AnyLocalAnswerRefusesWholeHost(t *testing.T) {
+	p := newPKI(t, "public")
+	leaf := newLeaf(t, idpHost, p.upper, nil)
+	ep := startEndpoint(t, leaf, p.upper)
+	serveProvider(t, ep, ep, issuer+"/keys", rsaJWK(t, "rsa-1"))
+	n := newNetwork()
+	n.place(idpHost, "8.8.8.8", ep)
+	n.place(idpHost, "8.8.4.4", nil)
+	inv := &inventory{}
+	inv.set("8.8.4.4")
+	r := n.resolver(poolOf(p.root), func(c *Config) { c.LocalAddrs = inv.read })
+
+	_, err := r.Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrEgressDenied)
+	assert.Zero(t, n.dialCount(), "a safe first answer is not dialled when another answer is local")
+	assert.Zero(t, ep.accepts.Load())
+}
+
+func TestResolve_UnreadableLocalAddressesRefuseDial(t *testing.T) {
+	p := newPKI(t, "public")
+	n, ep := singleHost(t, p)
+	inv := &inventory{err: errors.New("netlink unavailable")}
+	r := n.resolver(poolOf(p.root), func(c *Config) { c.LocalAddrs = inv.read })
+
+	_, err := r.Resolve(context.Background(), issuer, nil)
+	require.ErrorIs(t, err, ErrEgressDenied)
+	assert.Zero(t, n.dialCount(), "no dial without a current inventory")
+	assert.Zero(t, ep.accepts.Load())
+}

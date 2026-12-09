@@ -105,6 +105,9 @@ func (r *Resolver) guardedDial(ctx context.Context, network, hostport string) (n
 	}
 	var lastErr error
 	for _, a := range addrs {
+		if err := r.checkLocalAddrs(host, addrs); err != nil {
+			return nil, err
+		}
 		conn, err := r.dial(ctx, network, net.JoinHostPort(a.Unmap().String(), port))
 		if err == nil {
 			return conn, nil
@@ -112,6 +115,41 @@ func (r *Resolver) guardedDial(ctx context.Context, network, hostport string) (n
 		lastErr = err
 	}
 	return nil, fmt.Errorf("%w: %w", ErrUnreachable, lastErr)
+}
+
+// checkLocalAddrs refuses the whole host when any of addrs is a current
+// interface address of the gateway, or when those addresses cannot be read.
+func (r *Resolver) checkLocalAddrs(host string, addrs []netip.Addr) error {
+	local, err := r.localAddrs()
+	if err != nil {
+		return fmt.Errorf("%w: local interface addresses unavailable: %w", ErrEgressDenied, err)
+	}
+	for _, a := range addrs {
+		a = a.Unmap()
+		for _, l := range local {
+			if l.Unmap() == a {
+				return fmt.Errorf("%w: %s resolves to local address %s", ErrEgressDenied, host, a)
+			}
+		}
+	}
+	return nil
+}
+
+// interfaceAddrs returns the host's current interface addresses.
+func interfaceAddrs() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok {
+			if addr, ok := netip.AddrFromSlice(ipnet.IP); ok {
+				out = append(out, addr.Unmap())
+			}
+		}
+	}
+	return out, nil
 }
 
 func (r *Resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error) {

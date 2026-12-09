@@ -86,15 +86,11 @@ func externalOIDCHostAddrs(cfg *config.ClusterConfig) map[string][]netip.Addr {
 	return out
 }
 
-// externalOIDCConfig denies every control host and local interface address to
-// external OIDC fetches: IP literals as prefixes, names by name and by their
-// known addresses.
-func externalOIDCConfig(controlHosts []string, hostAddrs map[string][]netip.Addr, interfaceAddrs []netip.Addr) oidcdiscovery.Config {
+// externalOIDCConfig denies every control host to external OIDC fetches: IP
+// literals as prefixes, names by name and by their known addresses. The
+// resolver reads the current interface addresses itself at each dial.
+func externalOIDCConfig(controlHosts []string, hostAddrs map[string][]netip.Addr) oidcdiscovery.Config {
 	cfg := oidcdiscovery.Config{DeniedHostAddrs: hostAddrs}
-	for _, addr := range interfaceAddrs {
-		addr = addr.Unmap()
-		cfg.Denied = append(cfg.Denied, netip.PrefixFrom(addr, addr.BitLen()))
-	}
 	for _, h := range controlHosts {
 		if addr, err := netip.ParseAddr(h); err == nil {
 			cfg.Denied = append(cfg.Denied, netip.PrefixFrom(addr, addr.BitLen()))
@@ -103,25 +99,6 @@ func externalOIDCConfig(controlHosts []string, hostAddrs map[string][]netip.Addr
 		cfg.DeniedHosts = append(cfg.DeniedHosts, h)
 	}
 	return cfg
-}
-
-// gatewayInterfaceAddrs returns this host's interface addresses, which a
-// gateway that listens on all interfaces serves on.
-func gatewayInterfaceAddrs() []netip.Addr {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		slog.Warn("external OIDC: interface addresses unavailable", "err", err)
-		return nil
-	}
-	var out []netip.Addr
-	for _, a := range addrs {
-		if ipnet, ok := a.(*net.IPNet); ok {
-			if addr, ok := netip.AddrFromSlice(ipnet.IP); ok {
-				out = append(out, addr.Unmap())
-			}
-		}
-	}
-	return out
 }
 
 // startExternalOIDCHostRefresh resolves the named control hosts once before

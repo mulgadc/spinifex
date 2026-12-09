@@ -53,6 +53,9 @@ type Config struct {
 	LookupNetIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	// DialContext opens a connection to an already checked IP address and port.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// LocalAddrs returns the gateway's current interface addresses. Each dial
+	// reads it first and is refused on an error; nil reads the host interfaces.
+	LocalAddrs func() ([]netip.Addr, error)
 	// Timeout bounds each fetch, including connection and body read.
 	Timeout time.Duration
 	// MaxDiscoveryBytes and MaxKeySetBytes bound each response body.
@@ -72,6 +75,7 @@ type Resolver struct {
 	deniedAddrs map[string][]netip.Addr
 	lookupHost  func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	dial        func(ctx context.Context, network, addr string) (net.Conn, error)
+	localAddrs  func() ([]netip.Addr, error)
 	timeout     time.Duration
 	maxDiscover int64
 	maxKeySet   int64
@@ -87,6 +91,7 @@ func New(cfg Config) *Resolver {
 		deniedAddrs: knownHostAddrs(cfg.DeniedHostAddrs),
 		lookupHost:  cfg.LookupNetIP,
 		dial:        cfg.DialContext,
+		localAddrs:  cfg.LocalAddrs,
 		timeout:     cfg.Timeout,
 		maxDiscover: cfg.MaxDiscoveryBytes,
 		maxKeySet:   cfg.MaxKeySetBytes,
@@ -97,6 +102,9 @@ func New(cfg Config) *Resolver {
 	}
 	if r.dial == nil {
 		r.dial = (&net.Dialer{}).DialContext
+	}
+	if r.localAddrs == nil {
+		r.localAddrs = interfaceAddrs
 	}
 	if r.timeout <= 0 {
 		r.timeout = defaultTimeout

@@ -301,7 +301,7 @@ func launchService(config *config.ClusterConfig) error {
 	// External OIDC issuers share one verified resolver; EKS issuers stay offline.
 	controlHosts := externalOIDCControlHosts(config)
 	localOIDC := iamdomain.LocalOIDC{Clusters: jwksResolver, Hosts: controlHosts}
-	externalOIDC := oidcdiscovery.New(externalOIDCConfig(controlHosts, externalOIDCHostAddrs(config), gatewayInterfaceAddrs()))
+	externalOIDC := oidcdiscovery.New(externalOIDCConfig(controlHosts, externalOIDCHostAddrs(config)))
 	startExternalOIDCHostRefresh(janitorCtx, externalOIDC)
 	iamService.SetOIDCIssuers(localOIDC, externalOIDC)
 	stsService.SetExternalOIDC(localOIDC, externalOIDC, 0)

@@ -249,3 +249,130 @@ test.describe("object browser", () => {
     await expect(dialog.getByText("Cancelled", { exact: true })).toBeVisible()
   })
 })
+
+interface BucketSettings {
+  // The bodies of the PUTs the page sent.
+  tagging: string[]
+  versioning: string[]
+  tags: string
+  status: string
+}
+
+// A bucket's settings sub-resources, answered as predastore answers a new
+// bucket with one tag: an empty LocationConstraint and no versioning Status.
+function bucketSettings(api: ConsoleApi) {
+  const state: BucketSettings = {
+    tagging: [],
+    versioning: [],
+    tags: "<Tag><Key>env</Key><Value>prod</Value></Tag>",
+    status: "",
+  }
+
+  api.handle("GET /proxy/s3/photos", (params) => {
+    if (params.has("location")) {
+      return {
+        body: `<LocationConstraint xmlns="${S3_NAMESPACE}"></LocationConstraint>`,
+      }
+    }
+
+    if (params.has("versioning")) {
+      return {
+        body: `<VersioningConfiguration xmlns="${S3_NAMESPACE}">${state.status && `<Status>${state.status}</Status>`}</VersioningConfiguration>`,
+      }
+    }
+
+    if (params.has("tagging")) {
+      return {
+        body: `<Tagging xmlns="${S3_NAMESPACE}"><TagSet>${state.tags}</TagSet></Tagging>`,
+      }
+    }
+
+    return listObjects(params)
+  })
+
+  return state
+}
+
+test.describe("bucket properties", () => {
+  test("opens from the object browser and shows a new bucket's settings", async ({
+    api,
+    page,
+  }) => {
+    photosBucket(api)
+    bucketSettings(api)
+    await page.goto("/s3/ls/photos")
+
+    const tabs = page.getByRole("navigation", { name: "Bucket" })
+    await expect(tabs.getByRole("link", { name: "Objects" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    )
+    await tabs.getByRole("link", { name: "Properties" }).click()
+
+    await expect(page).toHaveURL(/\/s3\/buckets\/photos\/properties$/u)
+    await expect(
+      tabs.getByRole("link", { name: "Properties" }),
+    ).toHaveAttribute("aria-current", "page")
+    await expect(page.getByText("us-east-1")).toBeVisible()
+    await expect(page.getByText("Disabled")).toBeVisible()
+    await expect(page.getByText("prod")).toBeVisible()
+
+    await tabs.getByRole("link", { name: "Objects" }).click()
+    await expect(page).toHaveURL(/\/s3\/ls\/photos$/u)
+  })
+
+  test("adds a tag to the set the bucket has", async ({ api, page }) => {
+    photosBucket(api)
+    const state = bucketSettings(api)
+    api.handle("PUT /proxy/s3/photos", (params) => {
+      expect(params.has("tagging")).toBeTruthy()
+
+      return { body: "", status: 204 }
+    })
+    await page.route("**/proxy/s3/photos?tagging*", async (route) => {
+      if (route.request().method() === "PUT") {
+        state.tagging.push(route.request().postData() ?? "")
+      }
+
+      await route.fallback()
+    })
+    await page.goto("/s3/buckets/photos/properties")
+
+    await page.getByRole("button", { name: "Add tag" }).click()
+    await page.getByPlaceholder("Key").fill("team")
+    await page.getByLabel("Tag value").fill("web")
+    await page.getByRole("button", { name: "Save tag new tag" }).click()
+
+    await expect.poll(() => state.tagging).toHaveLength(1)
+    expect(state.tagging[0]).toContain("<Key>env</Key><Value>prod</Value>")
+    expect(state.tagging[0]).toContain("<Key>team</Key><Value>web</Value>")
+  })
+
+  test("enables versioning after the warning", async ({ api, page }) => {
+    photosBucket(api)
+    const state = bucketSettings(api)
+    api.handle("PUT /proxy/s3/photos", () => {
+      state.status = "Enabled"
+
+      return { body: "" }
+    })
+    await page.route("**/proxy/s3/photos?versioning*", async (route) => {
+      if (route.request().method() === "PUT") {
+        state.versioning.push(route.request().postData() ?? "")
+      }
+
+      await route.fallback()
+    })
+    await page.goto("/s3/buckets/photos/properties")
+
+    await page.getByRole("button", { name: "Edit bucket versioning" }).click()
+    await page.getByRole("radio", { name: "Enable" }).click()
+    await expect(page.getByText(/cannot turn it off/u)).toBeVisible()
+    await page.getByRole("button", { name: "Save" }).click()
+
+    await expect(page.getByText("Enabled")).toBeVisible()
+    expect(state.versioning).toHaveLength(1)
+    expect(state.versioning[0]).toContain("<Status>Enabled</Status>")
+    expect(state.versioning[0]).not.toContain("MfaDelete")
+  })
+})

@@ -13,7 +13,7 @@ interface Tag {
 interface InlineTagsProps {
   tags: readonly Tag[] | undefined
   // Both absent means the tags cannot be changed, and the rows are read-only.
-  onPut?: (key: string, value: string) => Promise<void>
+  onPut?: (key: string, value: string, originalKey?: string) => Promise<void>
   onRemove?: (key: string) => Promise<void>
 }
 
@@ -51,7 +51,7 @@ interface TagRowProps {
   original?: { key: string; value: string }
   otherKeys: readonly string[]
   editable: boolean
-  onPut?: (key: string, value: string) => Promise<void>
+  onPut?: (key: string, value: string, originalKey?: string) => Promise<void>
   onRemove?: (key: string) => Promise<void>
   onDone?: () => void
 }
@@ -97,7 +97,7 @@ function TagRow({
     setError(undefined)
 
     try {
-      await onPut(key, value)
+      await onPut(key, value, original?.key)
     } catch (error_) {
       setError(error_ instanceof Error ? error_.message : "The request failed")
       setPending(false)
@@ -282,7 +282,7 @@ export function InlineTags({ tags, onPut, onRemove }: InlineTagsProps) {
             <TagRow
               editable={editable}
               // The value is in the key so a refetch resets a row's draft.
-              key={`${row.key}=${row.value}`}
+              key={JSON.stringify([row.key, row.value])}
               onPut={onPut}
               onRemove={onRemove}
               original={row}

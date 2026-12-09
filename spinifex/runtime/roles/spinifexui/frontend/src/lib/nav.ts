@@ -423,6 +423,8 @@ export const NAV: readonly NavGroup[] = [
         label: "Buckets",
         icon: FolderOpen,
         to: "/s3/ls",
+        // A bucket's properties page is a sibling of its object browser.
+        match: ["/s3/ls", "/s3/buckets"],
         create: { label: "Create bucket", to: "/s3/create-bucket" },
       },
       {

@@ -5,10 +5,12 @@ import {
   DeleteObjectsCommand,
   GetObjectCommand,
   ListObjectsV2Command,
+  PutBucketVersioningCommand,
 } from "@aws-sdk/client-s3"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 
 import { getS3Client } from "@/lib/aws-client"
+import { s3BucketVersioningQueryOptions } from "@/queries/s3"
 import type { CreateBucketFormData } from "@/types/s3"
 
 export function useCreateBucket() {
@@ -59,6 +61,27 @@ export function useDeleteBucket() {
       await getS3Client().send(new DeleteBucketCommand({ Bucket: bucket })),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["s3", "buckets"] })
+    },
+  })
+}
+
+// Resolves after the state on screen is refreshed, so a form that closes on
+// success shows the new state.
+export function usePutBucketVersioning(bucket: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (status: "Enabled" | "Suspended") =>
+      await getS3Client().send(
+        new PutBucketVersioningCommand({
+          Bucket: bucket,
+          VersioningConfiguration: { Status: status },
+        }),
+      ),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: s3BucketVersioningQueryOptions(bucket).queryKey,
+      })
     },
   })
 }

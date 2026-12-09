@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 )
 
 // ErrUnreachable is returned when an endpoint cannot be resolved, reached or
@@ -214,8 +216,9 @@ func (r *Resolver) fetch(ctx context.Context, u *url.URL, pins []string, limit i
 		Proxy:       nil,
 		DialContext: r.guardedDial,
 		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ServerName: u.Hostname(),
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: tlsconfig.Curves,
+			ServerName:       u.Hostname(),
 			// Verification is done in VerifyConnection, which applies the
 			// platform roots first and the thumbprint fallback second.
 			InsecureSkipVerify: true, //nolint:gosec // VerifyConnection performs full chain, time and host checks.

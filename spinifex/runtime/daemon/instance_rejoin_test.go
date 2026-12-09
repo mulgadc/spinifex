@@ -327,6 +327,10 @@ func TestIsolationFenceStopsBeforeASurvivorMayClaim(t *testing.T) {
 	earliestClaim := recoveryVolumelessDelay
 	assert.LessOrEqualf(t, latestStop+isolationSkewMargin, earliestClaim,
 		"stop by %s, claim from %s: the margin for skew is under %s", latestStop, earliestClaim, isolationSkewMargin)
+	// A survivor of the previous release claims at 95 s, and runs beside this one.
+	const previousReleaseClaim = 95 * time.Second
+	assert.LessOrEqualf(t, latestStop+isolationSkewMargin, previousReleaseClaim,
+		"stop by %s, a previous-release survivor claims from %s", latestStop, previousReleaseClaim)
 }
 
 // A candidate without a volume needs more stale passes than one a lease fences.

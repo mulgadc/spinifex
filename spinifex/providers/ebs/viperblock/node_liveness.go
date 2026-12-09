@@ -14,7 +14,8 @@ import (
 )
 
 // nodeLivenessWindow is how recently a node must have been seen for its dirty
-// marker to bar a takeover: the cluster's heartbeat rule, above volumeLeaseTTL.
+// marker to bar a takeover: the cluster's heartbeat rule. A dead node's lease
+// bars the open until volumeLeaseTTL, which is the longer of the two.
 const nodeLivenessWindow = clusterv1.LivenessWindow
 
 // nodeLiveness reports when a node was last seen alive. found is false for a

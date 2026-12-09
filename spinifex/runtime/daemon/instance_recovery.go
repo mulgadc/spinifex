@@ -41,9 +41,9 @@ const recoverySettleWindow = 5 * time.Minute
 
 // recoveryVolumelessPasses is how many consecutive stale passes a candidate
 // without a volume needs. No lease holds such a guest back, so the wait is what
-// gives its owner time to stop it first: the earliest claim is four passes
-// after NodeStaleAfter, well after isolationFenceAfter.
-const recoveryVolumelessPasses = 5
+// gives its owner time to stop it first: the earliest claim is nine passes
+// after NodeStaleAfter, after isolationFenceAfter and the skew margin.
+const recoveryVolumelessPasses = 10
 
 // recoveryVolumelessDelay is that earliest claim measured from the owner's last
 // heartbeat. The claim checks it against the heartbeat itself, so passes
@@ -73,8 +73,8 @@ const (
 // something: the node this instance was taken from still holds its volume
 // lease, and will stop holding it within a TTL. Retrying that on the general
 // backoff would spend minutes waiting for something already over, so it is
-// faster and it is capped near two TTLs — past which the cause is no longer the
-// one being waited for, and the attempt budget should be spent finding out.
+// faster and it is capped below one TTL, so a retry follows the old lease's
+// expiry by less than the cap rather than by a doubling of it.
 const (
 	recoveryLeaseBackoffBase = 15 * time.Second
 	recoveryLeaseBackoffMax  = 90 * time.Second

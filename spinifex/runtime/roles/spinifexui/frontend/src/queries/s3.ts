@@ -138,7 +138,10 @@ export const s3BucketCorsQueryOptions = (bucketName: string) =>
 
         return response.CORSRules ?? []
       } catch (error) {
-        if (error instanceof Error && error.name === "NoSuchCORSConfiguration") {
+        if (
+          error instanceof Error &&
+          error.name === "NoSuchCORSConfiguration"
+        ) {
           return null
         }
 

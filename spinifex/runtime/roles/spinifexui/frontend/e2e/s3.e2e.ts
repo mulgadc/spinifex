@@ -433,13 +433,17 @@ test.describe("bucket CORS", () => {
       page.getByText("No CORS configuration is set on this bucket."),
     ).toBeVisible()
     await page.getByRole("button", { name: "Edit CORS configuration" }).click()
-    await page.getByLabel("CORS configuration", { exact: true }).fill(AWS_CORS_EXAMPLE)
+    await page
+      .getByLabel("CORS configuration", { exact: true })
+      .fill(AWS_CORS_EXAMPLE)
     // Leave the editor first: it reformats on blur, grows, and moves Save
     // between mousedown and mouseup.
     await page.getByLabel("CORS configuration", { exact: true }).blur()
     await page.getByRole("button", { name: "Save changes" }).click()
 
-    await expect(page.getByLabel("CORS configuration", { exact: true })).toBeHidden()
+    await expect(
+      page.getByLabel("CORS configuration", { exact: true }),
+    ).toBeHidden()
     await expect(page.getByText(/http:\/\/www\.example\.com/u)).toBeVisible()
     expect(puts).toHaveLength(1)
     expect(puts[0]?.checksum).toBeTruthy()
@@ -466,7 +470,9 @@ test.describe("bucket CORS", () => {
     await page.getByRole("button", { name: "Save changes" }).click()
 
     await expect(page.getByText(/not well-formed/u)).toBeVisible()
-    await expect(page.getByLabel("CORS configuration", { exact: true })).toHaveValue("[]")
+    await expect(
+      page.getByLabel("CORS configuration", { exact: true }),
+    ).toHaveValue("[]")
   })
 
   test("deletes the configuration after the confirmation", async ({
@@ -487,7 +493,9 @@ test.describe("bucket CORS", () => {
     await page.goto("/s3/buckets/photos/properties")
 
     await expect(page.getByText(/https:\/\/app\.example\.com/u)).toBeVisible()
-    await page.getByRole("button", { name: "Delete CORS configuration" }).click()
+    await page
+      .getByRole("button", { name: "Delete CORS configuration" })
+      .click()
     await page
       .getByRole("alertdialog")
       .getByRole("button", { name: "Delete" })

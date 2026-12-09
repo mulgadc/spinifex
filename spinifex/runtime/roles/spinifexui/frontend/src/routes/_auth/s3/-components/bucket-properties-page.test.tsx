@@ -251,9 +251,7 @@ describe("BucketPropertiesPage", () => {
 
       const editor = await openCorsForm()
 
-      expect(JSON.parse(editor.value)).toStrictEqual(
-        RULES,
-      )
+      expect(JSON.parse(editor.value)).toStrictEqual(RULES)
     })
 
     it("refuses an unknown key before anything is sent", async () => {
@@ -267,7 +265,9 @@ describe("BucketPropertiesPage", () => {
         '[{"AllowedOrigin": ["*"], "AllowedMethods": ["GET"]}]',
       )
 
-      expect(screen.getByText(/unknown key "AllowedOrigin"/u)).toBeInTheDocument()
+      expect(
+        screen.getByText(/unknown key "AllowedOrigin"/u),
+      ).toBeInTheDocument()
       expect(
         screen.getByRole("button", { name: "Save changes" }),
       ).toBeDisabled()
@@ -286,7 +286,9 @@ describe("BucketPropertiesPage", () => {
 
       const editor = await openCorsForm()
       await replaceDraft(editor, JSON.stringify(RULES))
-      await userEvent.click(screen.getByRole("button", { name: "Save changes" }))
+      await userEvent.click(
+        screen.getByRole("button", { name: "Save changes" }),
+      )
 
       await expect(
         screen.findByText(/"https:\/\/app\.example\.com"/u),
@@ -312,16 +314,20 @@ describe("BucketPropertiesPage", () => {
 
       const editor = await openCorsForm()
       await replaceDraft(editor, draft)
-      await userEvent.click(screen.getByRole("button", { name: "Save changes" }))
-
-      await expect(screen.findByText(new RegExp(message, "u"))).resolves.toBeInTheDocument()
-      expect(JSON.parse(editor.value)).toStrictEqual(
-        JSON.parse(draft),
+      await userEvent.click(
+        screen.getByRole("button", { name: "Save changes" }),
       )
+
+      await expect(
+        screen.findByText(new RegExp(message, "u")),
+      ).resolves.toBeInTheDocument()
+      expect(JSON.parse(editor.value)).toStrictEqual(JSON.parse(draft))
 
       await userEvent.click(screen.getByRole("button", { name: "Cancel" }))
 
-      expect(screen.getByText(/"https:\/\/app\.example\.com"/u)).toBeInTheDocument()
+      expect(
+        screen.getByText(/"https:\/\/app\.example\.com"/u),
+      ).toBeInTheDocument()
     })
 
     it("keeps the draft when a refresh fails while the form is open", async () => {
@@ -366,7 +372,9 @@ describe("BucketPropertiesPage", () => {
       renderPage()
 
       await userEvent.click(
-        await screen.findByRole("button", { name: "Delete CORS configuration" }),
+        await screen.findByRole("button", {
+          name: "Delete CORS configuration",
+        }),
       )
       await userEvent.click(screen.getByRole("button", { name: "Delete" }))
 
@@ -382,14 +390,18 @@ describe("BucketPropertiesPage", () => {
       renderPage()
 
       await userEvent.click(
-        await screen.findByRole("button", { name: "Delete CORS configuration" }),
+        await screen.findByRole("button", {
+          name: "Delete CORS configuration",
+        }),
       )
       await userEvent.click(screen.getByRole("button", { name: "Delete" }))
 
       await expect(
         screen.findByText(/Failed to delete the CORS configuration/u),
       ).resolves.toBeInTheDocument()
-      expect(screen.getByText(/"https:\/\/app\.example\.com"/u)).toBeInTheDocument()
+      expect(
+        screen.getByText(/"https:\/\/app\.example\.com"/u),
+      ).toBeInTheDocument()
     })
 
     it("shows a refused read in the section and still shows the Region", async () => {

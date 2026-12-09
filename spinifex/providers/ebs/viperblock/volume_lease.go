@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
@@ -22,6 +23,9 @@ import (
 // engine open on. JetStream serialises the create, so the entry is the
 // exclusion rather than a record of it.
 const volumeLeaseBucket = "VIPERBLOCK_VOLUME_LEASES"
+
+// volumeLeaseStream is the JetStream stream behind the lease bucket.
+const volumeLeaseStream = "KV_" + volumeLeaseBucket
 
 // ErrLeaseStoreUnavailable marks a lease claim that failed because JetStream
 // could not be reached, as distinct from one that failed on its merits. The
@@ -55,7 +59,7 @@ func leaseStoreUnavailable(err error) bool {
 // volumeLeaseTTL is how long a lease outlives the node holding it. A node that
 // dies mid-mount leaves its entry behind and nothing else may open the volume
 // until the entry ages out.
-const volumeLeaseTTL = 45 * time.Second
+const volumeLeaseTTL = 125 * time.Second
 
 // volumeLeaseRenewInterval keeps a live holder's entry young. It also bounds
 // how stale a confirmation can be when an outage starts, which is subtracted
@@ -161,6 +165,12 @@ type volumeLeases struct {
 	// answer, so a stall of this node's own server does not cost its leases.
 	failover *natsmsg.NoAnswerFailover
 
+	// streams raises and reads the bucket's TTL at each acquisition; nil skips it.
+	streams jetstream.StreamManager
+	// ttl is the bucket's TTL as the server last reported it, in ns. Zero is
+	// unknown, and leaves validity at volumeLeaseValidity.
+	ttl atomic.Int64
+
 	mu   sync.Mutex
 	held map[string]*volumeLease
 }
@@ -171,6 +181,42 @@ func (l *volumeLeases) clock() time.Time {
 		return l.now()
 	}
 	return time.Now()
+}
+
+// validity is how long a holder may write after its last confirmed renewal:
+// volumeLeaseValidity, and never past the bucket's own TTL less the margin.
+func (l *volumeLeases) validity() time.Duration {
+	if ttl := time.Duration(l.ttl.Load()); ttl > 0 {
+		return min(volumeLeaseValidity, ttl-volumeLeaseAcquireMargin)
+	}
+	return volumeLeaseValidity
+}
+
+// syncTTL raises the bucket's TTL to volumeLeaseTTL when it is lower, and
+// records the TTL the server holds. An existing bucket keeps the TTL it was
+// created with, and an older build's replica raise can write an old one back.
+func (l *volumeLeases) syncTTL(ctx context.Context) error {
+	if l.streams == nil {
+		return nil
+	}
+	stream, err := l.streams.Stream(ctx, volumeLeaseStream)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", volumeLeaseStream, err)
+	}
+	cfg := stream.CachedInfo().Config
+	if was := cfg.MaxAge; was > 0 && was < volumeLeaseTTL {
+		cfg.MaxAge = volumeLeaseTTL
+		if info, uerr := l.streams.UpdateStream(ctx, cfg); uerr != nil {
+			slog.Warn("volume lease: could not raise the bucket's TTL, so validity stays below it",
+				"ttl_ms", otelsetup.Millis(was), "want_ms", otelsetup.Millis(volumeLeaseTTL), "err", uerr)
+			cfg.MaxAge = was
+		} else {
+			slog.Info("volume lease: raised the bucket's TTL", "was_ms", otelsetup.Millis(was), "now_ms", otelsetup.Millis(info.CachedInfo().Config.MaxAge))
+			cfg.MaxAge = info.CachedInfo().Config.MaxAge
+		}
+	}
+	l.ttl.Store(int64(cfg.MaxAge))
+	return nil
 }
 
 // renewBound bounds one renewal attempt.
@@ -207,10 +253,15 @@ func newVolumeLeases(ctx context.Context, nc *nats.Conn, owner string) (*volumeL
 	if err != nil {
 		return nil, fmt.Errorf("volume lease bucket: %w", err)
 	}
-	return &volumeLeases{
+	leases := &volumeLeases{
 		kv: &leaderReadKV{KeyValue: kv, nc: nc}, owner: owner, held: make(map[string]*volumeLease),
 		failover: natsmsg.NewNoAnswerFailover(nc, volumeLeaseRenewTimeout),
-	}, nil
+		streams:  js,
+	}
+	if err := leases.syncTTL(ctx); err != nil {
+		return nil, fmt.Errorf("volume lease bucket: %w", err)
+	}
+	return leases, nil
 }
 
 // newVolumeLeasesWaiting is newVolumeLeases for a daemon that is starting. On a
@@ -288,7 +339,7 @@ func (l *volumeLeases) acquire(ctx context.Context, volumeName string) (*volumeL
 		lease.mu.Lock()
 		// A lost or lapsed lease stays held until its fence releases it, and
 		// sharing it then would authorize an open the lease no longer covers.
-		usable := !lease.lost && l.clock().Sub(lease.confirmed) < volumeLeaseValidity
+		usable := !lease.lost && l.clock().Sub(lease.confirmed) < l.validity()
 		if usable {
 			lease.refs++
 		}
@@ -301,6 +352,10 @@ func (l *volumeLeases) acquire(ctx context.Context, volumeName string) (*volumeL
 	}
 	l.mu.Unlock()
 
+	// A failed read keeps the last TTL, which validity is already bounded by.
+	if err := l.syncTTL(ctx); err != nil {
+		slog.Warn("volume lease: could not read the bucket's TTL, keeping the last one", "volume", volumeName, "err", err)
+	}
 	record := volumeLeaseRecord{Owner: l.owner, AcquiredAt: time.Now().UTC()}
 	payload, err := json.Marshal(record)
 	if err != nil {
@@ -349,7 +404,7 @@ func (l *volumeLeases) acquire(ctx context.Context, volumeName string) (*volumeL
 	// An acknowledgement that took the whole validity window proves nothing
 	// about now: a peer may already hold the entry. It is left to expire,
 	// since a reclaimed one can still cover exports from this node's last run.
-	if l.clock().Sub(lease.confirmed) >= volumeLeaseValidity {
+	if l.clock().Sub(lease.confirmed) >= l.validity() {
 		return nil, fmt.Errorf("lease for %s was acknowledged after its validity lapsed: %w", volumeName, ErrLeaseStoreUnavailable)
 	}
 
@@ -395,7 +450,7 @@ func (lease *volumeLease) launchEpoch(ctx context.Context) (uint64, error) {
 		lease.mu.Unlock()
 		return 0, fmt.Errorf("lease for %s was given up while taking a launch epoch: %w", lease.volume, ErrLeaseStoreUnavailable)
 	}
-	if lease.leases.clock().Sub(lease.confirmed) >= volumeLeaseValidity {
+	if lease.leases.clock().Sub(lease.confirmed) >= lease.leases.validity() {
 		lease.mu.Unlock()
 		lease.surrender(ctx)
 		return 0, fmt.Errorf("lease for %s lapsed while taking a launch epoch: %w", lease.volume, ErrLeaseStoreUnavailable)
@@ -576,16 +631,16 @@ func (lease *volumeLease) renewLoop(ctx context.Context) {
 	}
 }
 
-// expiredLocally reports that this holder has gone longer than
-// volumeLeaseValidity without a confirmed renewal, so the server may be about
+// expiredLocally reports that this holder has gone longer than its
+// validity without a confirmed renewal, so the server may be about
 // to grant the entry to somebody else.
 func (lease *volumeLease) expiredLocally() bool {
-	return lease.leases.clock().Sub(lease.lastConfirmed()) >= volumeLeaseValidity
+	return lease.leases.clock().Sub(lease.lastConfirmed()) >= lease.leases.validity()
 }
 
 // untilLapse is how long this holder may still write, and never negative.
 func (lease *volumeLease) untilLapse() time.Duration {
-	return max(lease.lastConfirmed().Add(volumeLeaseValidity).Sub(lease.leases.clock()), 0)
+	return max(lease.lastConfirmed().Add(lease.leases.validity()).Sub(lease.leases.clock()), 0)
 }
 
 func (lease *volumeLease) lastConfirmed() time.Time {
@@ -645,7 +700,7 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 
 	lease.mu.Lock()
 	revision, lost := lease.revision, lease.lost
-	lapsed := lease.leases.clock().Sub(lease.confirmed) >= volumeLeaseValidity
+	lapsed := lease.leases.clock().Sub(lease.confirmed) >= lease.leases.validity()
 	lease.mu.Unlock()
 	// A write sent after the lease is over would restart the entry's TTL and
 	// hold off the next opener for nothing; the holder gives the volume up instead.
@@ -675,7 +730,7 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 			slog.Warn("volume lease: a renewal succeeded after the lease was given up, ignoring it", "volume", lease.volume, "generation", lease.generation)
 			return false
 		}
-		if lease.leases.clock().Sub(lease.confirmed) >= volumeLeaseValidity {
+		if lease.leases.clock().Sub(lease.confirmed) >= lease.leases.validity() {
 			lease.mu.Unlock()
 			slog.Warn("volume lease: a renewal succeeded after validity lapsed, giving the volume up", "volume", lease.volume, "generation", lease.generation)
 			lease.surrender(ctx)
@@ -774,7 +829,7 @@ func (lease *volumeLease) readopt(ctx context.Context, cause error) bool {
 		return false
 	}
 	// A lapsed lease is never revived, even before the watchdog has seen it.
-	if lease.leases.clock().Sub(lease.confirmed) >= volumeLeaseValidity {
+	if lease.leases.clock().Sub(lease.confirmed) >= lease.leases.validity() {
 		lease.mu.Unlock()
 		slog.Warn("volume lease: re-read this node's own entry after validity lapsed, giving the volume up",
 			"volume", lease.volume, "generation", lease.generation)

@@ -526,7 +526,7 @@ func TestVolumeLease_ValidityIsBoundedBelowTheServerTTL(t *testing.T) {
 		"a renewal that comes due after validity lapses can never confirm one in time")
 	require.Less(t, volumeLeaseCheckInterval, volumeLeaseValidity-volumeLeaseRenewInterval,
 		"validity has to be tested at least once between a missed renewal and the deadline it enforces")
-	require.Equal(t, volumeLeaseTTL, volumeLeaseValidity+volumeLeaseAcquireMargin,
+	require.GreaterOrEqual(t, volumeLeaseTTL, volumeLeaseValidity+volumeLeaseAcquireMargin,
 		"the margin between validity and the server TTL is the whole reason a holder stops before its successor starts")
 }
 
@@ -776,4 +776,53 @@ func TestVolumeLease_UnreachableStoreIsRetryable(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLeaseStoreUnavailable,
 		"a store that cannot answer must be reported as retryable, not as a refusal")
 	assert.NotErrorIs(t, err, errVolumeLeaseHeld)
+}
+
+// TestVolumeLease_OpeningAnOlderBucketRaisesItsTTL: a bucket keeps the TTL it
+// was created with, so the holder raises it in place and never trusts the
+// constant. A TTL an older build writes back is raised at the next acquisition.
+func TestVolumeLease_OpeningAnOlderBucketRaisesItsTTL(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	nc, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	_, err = js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: volumeLeaseBucket, TTL: 45 * time.Second, History: 1})
+	require.NoError(t, err)
+	ttl := func() time.Duration {
+		s, err := js.Stream(t.Context(), volumeLeaseStream)
+		require.NoError(t, err)
+		return s.CachedInfo().Config.MaxAge
+	}
+
+	leases, err := newVolumeLeases(t.Context(), nc, "node-a")
+	require.NoError(t, err)
+	require.Equal(t, volumeLeaseTTL, ttl(), "opening the bucket did not raise its TTL")
+
+	s, err := js.Stream(t.Context(), volumeLeaseStream)
+	require.NoError(t, err)
+	cfg := s.CachedInfo().Config
+	cfg.MaxAge = 45 * time.Second
+	_, err = js.UpdateStream(t.Context(), cfg)
+	require.NoError(t, err)
+	lease, err := leases.acquire(t.Context(), "vol-ttlraise")
+	require.NoError(t, err)
+	stopRenewals(lease)
+	assert.Equal(t, volumeLeaseTTL, ttl(), "an acquisition did not raise a TTL written back to 45 s")
+}
+
+// TestVolumeLease_ValidityNeverPassesTheTTLTheServerReported: a holder that
+// kept writing past the server's own TTL would overlap the next opener.
+func TestVolumeLease_ValidityNeverPassesTheTTLTheServerReported(t *testing.T) {
+	t.Parallel()
+
+	leases := &volumeLeases{}
+	assert.Equal(t, volumeLeaseValidity, leases.validity(), "an unknown TTL leaves the constant")
+	leases.ttl.Store(int64(30 * time.Second))
+	assert.Equal(t, 30*time.Second-volumeLeaseAcquireMargin, leases.validity())
+	leases.ttl.Store(int64(volumeLeaseTTL))
+	assert.Equal(t, volumeLeaseValidity, leases.validity())
 }

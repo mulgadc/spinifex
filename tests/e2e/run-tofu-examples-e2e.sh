@@ -558,16 +558,16 @@ cors_response() {
 }
 
 # expect_cors checks one response: its status, and that it carries the CORS
-# headers for $origin, or none and no Vary when $origin is empty.
+# headers for $origin allowing $method (default put), or none and no Vary.
 expect_cors() {
-    local step="$1" resp="$2" status="$3" origin="$4"
+    local step="$1" resp="$2" status="$3" origin="$4" method="${5:-put}"
     local got
     got=$(awk 'NR==1 {print $2}' <<<"$resp")
     if [ "$got" = "$status" ]; then
         if [ -z "$origin" ]; then
             ! grep -qE '^(access-control-|vary:)' <<<"$resp" && return 0
         elif grep -qx "access-control-allow-origin: ${origin}" <<<"$resp" &&
-            grep -q '^access-control-allow-methods: .*put' <<<"$resp" &&
+            grep -qE "^access-control-allow-methods: (.*[ ,])?${method}(,|$)" <<<"$resp" &&
             grep -q '^vary: .*origin' <<<"$resp"; then
             return 0
         fi
@@ -604,7 +604,7 @@ assert_s3_cors_browser_flow() {
     # A browser asks first whether it may send the signed GET's SigV4 headers.
     resp=$(cors_response "$allowed" -X OPTIONS -H 'Access-Control-Request-Method: GET' \
         -H "Access-Control-Request-Headers: ${signed_headers}" "https://${host}/${bucket}/${key}")
-    expect_cors "signed GET preflight" "$resp" 200 "$allowed" || rc=1
+    expect_cors "signed GET preflight" "$resp" 200 "$allowed" get || rc=1
     for header in ${signed_headers//,/ }; do
         if ! grep -qE "^access-control-allow-headers: (.*[ ,])?${header}(,|$)" <<<"$resp"; then
             log "  s3-webapp: signed GET preflight does not allow ${header}"

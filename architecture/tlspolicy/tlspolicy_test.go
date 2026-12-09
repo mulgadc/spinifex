@@ -28,6 +28,7 @@ var exemptions = []exemption{
 	{File: "spinifex/agents/elbv2/healthcheck.go", Scope: "probeHTTP", Index: 0, Reason: "target health checks reach customer instances; AWS health checks accept TLS 1.2 targets"},
 	{File: "spinifex/providers/object/s3compat/store.go", Scope: "finalTransport", Index: 0, Reason: "operator-configured S3 endpoint outside Mulga; TLS 1.3 is a follow-up (mulga-qvg08)"},
 	{File: "spinifex/operator/imagecatalog/images.go", Scope: "fetchExpectedDigest", Index: 0, Reason: "image download hosts outside Mulga; TLS 1.3 is a follow-up (mulga-qvg08)"},
+	{File: "spinifex/operator/cli/admin_remote.go", Scope: "adminHTTPClient", Index: 0, Reason: "operator-supplied --endpoint may sit behind a proxy outside Mulga; TLS 1.3 is a follow-up (mulga-qvg08)"},
 }
 
 type literal struct {

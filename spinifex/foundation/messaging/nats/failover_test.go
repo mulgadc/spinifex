@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,4 +152,74 @@ func TestNoAnswerFailover_ANoRespondersAnswerMovesTheConnectionToAListedPeer(t *
 		return err == nil
 	}, 10*time.Second, 50*time.Millisecond, "no request was answered after the move")
 	assert.Equal(t, c.Servers[1].ClientURL(), nc.ConnectedUrl())
+}
+
+// TestNoAnswerFailover_ANoRespondersAnswerAfterAMoveMovesAgainAtOnce is the F7
+// sequence on ironbark: the own server's request timed out behind a stalled
+// leader, the move landed on a server cut off from the cluster, and that
+// server's no-responders answer must not hold the connection for the bound.
+func TestNoAnswerFailover_ANoRespondersAnswerAfterAMoveMovesAgainAtOnce(t *testing.T) {
+	own, _ := testutil.StartTestNATS(t)
+	cut, _ := testutil.StartTestNATS(t)
+
+	var stalled atomic.Bool
+	stalled.Store(true)
+	responder, err := nats.Connect(own.ClientURL())
+	require.NoError(t, err)
+	t.Cleanup(responder.Close)
+	_, err = responder.Subscribe("svc", func(m *nats.Msg) {
+		if !stalled.Load() {
+			_ = m.Respond([]byte("ok"))
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, responder.Flush())
+
+	nc, err := natsmsg.ConnectNATS(own.ClientURL(), "", "", natsmsg.WithPeers(cut.ClientURL()))
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	f := natsmsg.NewNoAnswerFailover(nc, time.Minute)
+
+	_, err = nc.Request("svc", nil, 200*time.Millisecond)
+	require.ErrorIs(t, err, nats.ErrTimeout, "the stalled request was answered")
+	require.True(t, f.NoAnswer(err), "a request with no answer did not move the connection")
+	require.Eventually(t, func() bool { return nc.IsConnected() && nc.ConnectedUrl() == cut.ClientURL() },
+		10*time.Second, 20*time.Millisecond, "the connection did not reach the other server")
+	stalled.Store(false) // the leader stepped down while the connection moved
+
+	_, err = nc.Request("svc", nil, time.Second)
+	require.ErrorIs(t, err, nats.ErrNoResponders, "the server cut off from the cluster answered")
+	require.True(t, f.NoAnswer(err), "a no-responders answer waited for the bound of the timeout before it")
+	require.Eventually(t, func() bool {
+		_, err := nc.Request("svc", nil, 200*time.Millisecond)
+		return err == nil
+	}, 5*time.Second, 50*time.Millisecond, "no request was answered after the second move")
+	assert.Equal(t, own.ClientURL(), nc.ConnectedUrl())
+}
+
+// TestNoAnswerFailover_AMoveNeverLandsOnTheServerItLeft: while another server
+// takes the connection, a move does not return to the one that did not answer,
+// and each server is tried before one is used again.
+func TestNoAnswerFailover_AMoveNeverLandsOnTheServerItLeft(t *testing.T) {
+	a, _ := testutil.StartTestNATS(t)
+	b, _ := testutil.StartTestNATS(t)
+	c, _ := testutil.StartTestNATS(t)
+	nc, err := natsmsg.ConnectNATS(a.ClientURL(), "", "", natsmsg.WithPeers(b.ClientURL(), c.ClientURL()))
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	f := natsmsg.NewNoAnswerFailover(nc, 0)
+
+	seen := []string{nc.ConnectedUrl()}
+	for range 6 {
+		left := nc.ConnectedUrl()
+		require.True(t, f.NoAnswer(nats.ErrTimeout))
+		require.Eventually(t, func() bool { return nc.IsConnected() && nc.ConnectedUrl() != "" },
+			10*time.Second, 20*time.Millisecond, "the connection did not come back")
+		require.NotEqual(t, left, nc.ConnectedUrl(), "the move landed on the server that did not answer")
+		seen = append(seen, nc.ConnectedUrl())
+	}
+	for i := 0; i+3 <= len(seen); i++ {
+		assert.ElementsMatch(t, []string{a.ClientURL(), b.ClientURL(), c.ClientURL()}, seen[i:i+3],
+			"a server was used again before every server was tried: %v", seen)
+	}
 }

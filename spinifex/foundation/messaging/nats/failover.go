@@ -19,28 +19,48 @@ type NoAnswerFailover struct {
 	nc    *nats.Conn
 	every time.Duration
 
-	mu   sync.Mutex
-	last time.Time
+	mu sync.Mutex
+	// last is when a timeout, and when a no-responders answer, last moved it.
+	last [2]time.Time
 }
 
-// NewNoAnswerFailover moves nc at most once in every.
+// noRespondersFloor is the least time between two moves on a no-responders
+// answer, so a cluster where every server answers that does not spin.
+const noRespondersFloor = time.Second
+
+// NewNoAnswerFailover moves nc at most once in every after a timeout.
 func NewNoAnswerFailover(nc *nats.Conn, every time.Duration) *NoAnswerFailover {
 	return &NoAnswerFailover{nc: nc, every: every}
 }
 
-// noAnswer is a request the connected server did not get answered: it timed
-// out, the server knew nobody to send it to, or the server stopped reading.
-func noAnswer(err error) bool {
+// timedOut is a request the connected server did not get answered in time, or
+// a write the server stopped reading.
+func timedOut(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, nats.ErrTimeout) ||
-		errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
 		errors.Is(err, os.ErrDeadlineExceeded)
 }
 
+// noResponders is an answer from a server that knew nobody to send the request
+// to: it cannot reach the cluster, and asking it again will not change that.
+func noResponders(err error) bool {
+	return errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrNoStreamResponse)
+}
+
 // NoAnswer is told the error of a request on the connection, and reports
-// whether it moved the connection. Only a request with no answer moves it, and
-// only when the connection is up and knows another server.
+// whether it moved it. A timeout moves it at most once in every, a no-responders
+// answer at once; only a connection that is up and knows another server moves.
 func (f *NoAnswerFailover) NoAnswer(err error) bool {
-	if f == nil || !noAnswer(err) {
+	if f == nil {
+		return false
+	}
+	var bound time.Duration
+	var cause int
+	switch {
+	case timedOut(err):
+		bound = f.every
+	case noResponders(err):
+		bound, cause = noRespondersFloor, 1
+	default:
 		return false
 	}
 	if !f.nc.IsConnected() || len(f.nc.Servers()) < 2 {
@@ -48,11 +68,11 @@ func (f *NoAnswerFailover) NoAnswer(err error) bool {
 	}
 	f.mu.Lock()
 	now := time.Now()
-	if !f.last.IsZero() && now.Sub(f.last) < f.every {
+	if last := f.last[cause]; !last.IsZero() && now.Sub(last) < bound {
 		f.mu.Unlock()
 		return false
 	}
-	f.last = now
+	f.last[cause] = now
 	f.mu.Unlock()
 
 	left := f.nc.ConnectedServerName()

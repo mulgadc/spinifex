@@ -3560,10 +3560,18 @@ func (s *InstanceServiceImpl) reassignAutoAssignedPublicIP(ctx context.Context, 
 	addr := &startAddress{accountID: accountID, eniID: eniID, ip: publicIP, pool: poolName,
 		vpcID: eni.VpcID, privateIP: eni.PrivateIpAddress, mac: eni.MacAddress}
 	// The reconciler builds the NAT rule from the ENI record, so an address the
-	// record does not hold is an address nothing routes: refuse the start.
-	if err := s.eniCreator.UpdateENIPublicIP(ctx, accountID, eniID, publicIP, poolName); err != nil {
+	// record does not hold is an address nothing routes: refuse the start. The
+	// write goes only over the address read above, so an Elastic IP stamped since is kept.
+	swapped, err := s.eniCreator.SwapENIPublicIP(ctx, accountID, eniID, eni.PublicIpAddress, publicIP, poolName)
+	switch {
+	case err != nil:
 		s.releaseStartLease(ctx, addr)
 		return nil, fmt.Errorf("record public IP on ENI %s: %w", eniID, err)
+	case !swapped:
+		s.releaseStartLease(ctx, addr)
+		slog.WarnContext(ctx, "StartStoppedInstance: the interface took another address during the start, refusing it",
+			"instanceId", instance.ID, "eniId", eniID)
+		return nil, errors.New(awserrors.ErrorIncorrectInstanceState)
 	}
 	if natErr := projection.New(s.natsConn).AddNAT(addr.vpcID, publicIP, addr.privateIP,
 		topology.Port(eniID), addr.mac); natErr != nil {
@@ -3665,7 +3673,7 @@ func (s *InstanceServiceImpl) rollbackStartPublicIP(ctx context.Context, instanc
 // ENI only while it still names that address, and releases the lease.
 func (s *InstanceServiceImpl) giveBackStartAddress(ctx context.Context, addr *startAddress) {
 	projection.New(s.natsConn).RemoveNAT(addr.vpcID, addr.ip, addr.privateIP, topology.Port(addr.eniID), addr.mac)
-	if err := s.eniCreator.ClearENIPublicIPIf(ctx, addr.accountID, addr.eniID, addr.ip); err != nil {
+	if _, err := s.eniCreator.SwapENIPublicIP(ctx, addr.accountID, addr.eniID, addr.ip, "", ""); err != nil {
 		slog.WarnContext(ctx, "StartStoppedInstance: failed to clear the start's public IP from the ENI",
 			"eniId", addr.eniID, "publicIp", addr.ip, "err", err)
 	}

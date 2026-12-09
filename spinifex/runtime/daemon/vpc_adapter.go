@@ -80,8 +80,8 @@ func (a *daemonENICreator) UpdateENIPublicIP(_ context.Context, accountID, eniID
 	return a.d.vpcService.UpdateENIPublicIP(accountID, eniID, publicIP, poolName)
 }
 
-func (a *daemonENICreator) ClearENIPublicIPIf(ctx context.Context, accountID, eniID, publicIP string) error {
-	return a.d.vpcService.ClearENIPublicIPIf(ctx, accountID, eniID, publicIP)
+func (a *daemonENICreator) SwapENIPublicIP(ctx context.Context, accountID, eniID, from, to, poolName string) (bool, error) {
+	return a.d.vpcService.SwapENIPublicIP(ctx, accountID, eniID, from, to, poolName)
 }
 
 func (a *daemonENICreator) ENIHasEIP(ctx context.Context, accountID, eniID string) (bool, error) {

@@ -12,8 +12,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
-	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	vmmock "github.com/mulgadc/spinifex/spinifex/runtime/compute/vm/mock"
 	"github.com/nats-io/nats.go"
@@ -40,6 +40,7 @@ func (refusingMounter) UnmountOne(context.Context, string, vm.EBSRequest) error 
 // VM and its ENI take an Elastic IP, then the launch fails.
 type associatingMounter struct {
 	refusingMounter
+
 	eni *ENIInfo
 	eip string
 }
@@ -353,4 +354,22 @@ func TestAFailedLaunchKeepsAnElasticIPAssociatedDuringIt(t *testing.T) {
 	assert.Equal(t, "198.51.100.9", eni.PublicIpAddress, "the rollback cleared the Elastic IP from the ENI")
 	assert.Equal(t, "198.51.100.9", stopped.PublicIP, "the rollback cleared the Elastic IP from the VM")
 	assert.False(t, stopped.AutoAssignPublicIP, "the rollback marked an instance holding an Elastic IP as owed an address")
+}
+
+// An Elastic IP stamped on the interface after the start read it, but before
+// the start's write, stays: the start gives its address back and is refused.
+func TestAStartDoesNotWriteOverAnElasticIPStampedBeforeItsWrite(t *testing.T) {
+	stopped := releasedOnStop("i-stampedfirst")
+	f := newStartFixture(t, stopped)
+	f.svc.vmMgr.Insert(stopped)
+	eni := f.eni.getENIByID["eni-1"]
+	f.eni.beforeSwap = func() { eni.PublicIpAddress = "198.51.100.9" }
+
+	err := f.svc.StartInstance(context.Background(), stopped, ec2v1.EC2InstanceCommand{ID: stopped.ID})
+
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorIncorrectInstanceState, err.Error())
+	assert.Equal(t, "198.51.100.9", eni.PublicIpAddress, "the start wrote over the Elastic IP on the ENI")
+	assert.Equal(t, []string{"203.0.113.20"}, f.rel.released, "the refused start kept the address it took")
+	assert.True(t, stopped.AutoAssignPublicIP)
 }

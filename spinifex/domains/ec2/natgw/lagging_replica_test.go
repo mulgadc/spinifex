@@ -63,6 +63,7 @@ func TestCreateNatGateway_SubnetVisibleBehindLaggingReplica(t *testing.T) {
 // yet applied the delete of that key.
 type staleAfterDeleteKV struct {
 	jetstream.KeyValue
+
 	stale map[string]jetstream.KeyValueEntry
 }
 

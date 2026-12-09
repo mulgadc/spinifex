@@ -233,9 +233,20 @@ export function useDeleteVersions(bucket: string) {
   return async (ids: readonly string[]) => {
     const failed = new Map<string, string>()
 
+    // A write can replace a null version, so the console never deletes one.
+    const targets = ids.filter((id) => {
+      if (splitVersionRowId(id).versionId !== "null") {
+        return true
+      }
+
+      failed.set(id, "The console does not delete a null version")
+
+      return false
+    })
+
     try {
-      for (let start = 0; start < ids.length; start += DELETE_BATCH) {
-        const batch = ids.slice(start, start + DELETE_BATCH)
+      for (let start = 0; start < targets.length; start += DELETE_BATCH) {
+        const batch = targets.slice(start, start + DELETE_BATCH)
         let result
 
         try {
@@ -256,7 +267,7 @@ export function useDeleteVersions(bucket: string) {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
 
-          for (const id of ids.slice(start)) {
+          for (const id of targets.slice(start)) {
             failed.set(id, message)
           }
 
@@ -288,7 +299,8 @@ export function useDeleteVersions(bucket: string) {
         }
       }
     } finally {
-      await queryClient.invalidateQueries({
+      // The result does not wait for the refetch, which can scan the bucket.
+      void queryClient.invalidateQueries({
         queryKey: ["s3", "buckets", bucket],
       })
     }

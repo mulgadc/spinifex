@@ -235,6 +235,20 @@ function answerDeletes(
 }
 
 describe("useDeleteVersions", () => {
+  it("never sends a null version", async () => {
+    const nullRow = versionRowId("a.txt", "null")
+
+    answerDeletes()
+    const { result } = renderMutationHook(() => useDeleteVersions("bkt"))
+
+    const failed = await result.current([nullRow, versionRowId("a.txt", "v1")])
+
+    expect([...failed.keys()]).toStrictEqual([nullRow])
+    expect(sent("DeleteObjectsCommand")[0]?.Delete?.Objects).toStrictEqual([
+      { Key: "a.txt", VersionId: "v1" },
+    ])
+  })
+
   it("names every version, with Quiet off, 1000 to a call", async () => {
     const ids = Array.from({ length: 1001 }, (_, index) =>
       versionRowId(`k${index}`, `v${index}`),

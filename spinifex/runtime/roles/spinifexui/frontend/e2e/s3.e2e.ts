@@ -621,15 +621,37 @@ test.describe("object versions", () => {
   }) => {
     versionedBucket(api)
     await page.goto("/s3/ls/photos")
+    const entries = await page.evaluate(() => history.length)
 
     await page.getByRole("switch", { name: "Show versions" }).click()
 
     await expect(page).toHaveURL(/versions=true/u)
+    // The switch replaces the history entry, so Back leaves the bucket.
+    expect(await page.evaluate(() => history.length)).toBe(entries)
     const marker = page.getByRole("row", { name: /\bm1\b/u })
     await expect(marker).toContainText("Delete marker")
     await expect(marker).toContainText("current")
     await expect(page.getByRole("row", { name: /\bv2\b/u })).toBeVisible()
     await expect(page.getByRole("row", { name: /\bv1\b/u })).toBeVisible()
+  })
+
+  test("opens a versions link with only s3:ListBucketVersions", async ({
+    api,
+    page,
+  }) => {
+    versionedBucket(api)
+    api.handle("GET /proxy/s3/photos", (params) =>
+      params.has("versions")
+        ? listVersions(params, [])
+        : {
+            status: 403,
+            body: "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+          },
+    )
+
+    await page.goto("/s3/ls/photos?versions=true")
+
+    await expect(page.getByRole("row", { name: /\bm1\b/u })).toBeVisible()
   })
 
   test("pages with both markers, and Previous shows the first page again", async ({

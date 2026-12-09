@@ -8,6 +8,42 @@ const older = new Date("2026-12-01T00:00:00Z")
 const newer = new Date("2026-12-02T00:00:00Z")
 
 describe("versionRows", () => {
+  it("places a delete marker between versions by its date", () => {
+    const middle = new Date("2026-12-01T12:00:00Z")
+
+    const rows = versionRows(
+      {
+        $metadata: {},
+        Versions: [
+          {
+            Key: "c.txt",
+            VersionId: "c2",
+            IsLatest: true,
+            LastModified: newer,
+          },
+          {
+            Key: "c.txt",
+            VersionId: "c1",
+            IsLatest: false,
+            LastModified: older,
+          },
+        ],
+        DeleteMarkers: [
+          {
+            Key: "c.txt",
+            VersionId: "cm",
+            IsLatest: false,
+            LastModified: middle,
+          },
+        ],
+      },
+      "photos",
+      "",
+    )
+
+    expect(rows.map((row) => row.versionId)).toStrictEqual(["c2", "cm", "c1"])
+  })
+
   it("merges versions and delete markers per key, current first, then newest", () => {
     // Predastore's order: each list in key order, newest first in each key.
     const rows = versionRows(

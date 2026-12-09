@@ -168,6 +168,34 @@ describe("ObjectBrowser with versions shown", () => {
     expect(screen.queryByRole("table")).toBeNull()
   })
 
+  it("drops a selection made with versions hidden when they are shown", async () => {
+    // This object key is also the row ID of the null version of b.txt.
+    sdk.setHandler("ListObjectsV2Command", () => ({
+      Contents: [
+        { Key: "b.txt version null", Size: 1, LastModified: modified },
+      ],
+    }))
+    const props = { bucket: "photos", folder: "", onSearchChange: vi.fn() }
+    const shown = { ...BROWSER_DEFAULTS, versions: true }
+
+    const { rerender } = renderWithClient(
+      <ObjectBrowser {...props} search={shown} />,
+      createTestQueryClient(),
+    )
+
+    // The versions page is cached, so showing it again has its rows at once.
+    await screen.findByRole("row", { name: /m1/ })
+
+    rerender(<ObjectBrowser {...props} search={BROWSER_DEFAULTS} />)
+    await select("b.txt version null")
+    expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument()
+
+    rerender(<ObjectBrowser {...props} search={shown} />)
+
+    await screen.findByRole("row", { name: /m1/ })
+    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull()
+  })
+
   it("turns versions off through the URL, closing any panel", async () => {
     const onSearchChange = renderBrowser()
 

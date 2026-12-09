@@ -239,6 +239,30 @@ function useListing(
   }
 }
 
+// An object key can equal a version row ID, so a selection made in one mode
+// never carries into the other.
+function useBrowserSelection(
+  rows: BrowserRow[],
+  versions: boolean,
+  open: string,
+  closePanel: () => void,
+) {
+  const selection = useRowSelection(
+    rows.map((row) => row.id),
+    open !== "",
+    closePanel,
+  )
+
+  const [mode, setMode] = useState(versions)
+
+  if (mode !== versions) {
+    setMode(versions)
+    selection.clear()
+  }
+
+  return selection
+}
+
 interface ObjectBrowserProps {
   bucket: string
   // Empty at the bucket root, otherwise ends in "/".
@@ -266,11 +290,7 @@ export function ObjectBrowser({
     onSearchChange(CLOSED_PANEL)
   }
 
-  const selection = useRowSelection(
-    rows.map((row) => row.id),
-    open !== "",
-    closePanel,
-  )
+  const selection = useBrowserSelection(rows, versions, open, closePanel)
 
   function openFolder(prefix: string) {
     void navigate({
@@ -313,10 +333,10 @@ export function ObjectBrowser({
           }
         }}
         onSelectedChange={selection.onSelectedChange}
-        onSortChange={setSort}
+        // Version rows keep S3's order, which groups each key's history.
+        {...(versions ? {} : { sort, onSortChange: setSort })}
         rows={rows}
         selected={selection.selected}
-        sort={sort}
       />
     )
   }

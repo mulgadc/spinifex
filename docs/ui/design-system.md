@@ -300,7 +300,7 @@ Each section reads on its own query, so a refused read shows in that section onl
 
 - **Region** is `GetBucketLocation`'s constraint: none is `us-east-1`, and `EU` is `eu-west-1`.
 - **Versioning** is Disabled, Enabled or Suspended; a bucket that was never versioned has no `Status`. Edit opens a form with Enable and Suspend. Enabling a disabled bucket warns that it cannot be turned off, and suspending warns that a later write or delete replaces the key's null version.
-- **Tags** use `InlineTags`. `PutBucketTagging` replaces the whole set, so each change reads the set, edits one key and writes the set back, and removing the last tag is `DeleteBucketTagging`. Changes run one at a time from read to write, so two rows saved together cannot drop each other's change.
+- **Tags** use `InlineTags`. `PutBucketTagging` replaces the whole set, so each change reads the set, edits one key and writes the set back, and removing the last tag is `DeleteBucketTagging`. Changes to one bucket run one at a time from read to write, on a queue that outlives the page, so two saves cannot drop each other's change. A new or renamed key that another save took since the editor read is refused, not overwritten.
 
 #### Uploads
 

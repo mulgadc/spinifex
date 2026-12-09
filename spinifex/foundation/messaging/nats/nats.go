@@ -83,6 +83,9 @@ func ConnectNATS(host, token, caCertPath string, opts ...RetryOption) (*nats.Con
 	if token != "" {
 		natsOpts = append(natsOpts, nats.Token(token))
 	}
+	if cfg.writeTimeout > 0 {
+		natsOpts = append(natsOpts, nats.FlusherTimeout(cfg.writeTimeout))
+	}
 
 	if caCertPath != "" {
 		pool, err := LoadCertPool(caCertPath)
@@ -111,6 +114,7 @@ type retryConfig struct {
 	retryDelay    time.Duration
 	maxRetryDelay time.Duration
 	reconnectWait time.Duration
+	writeTimeout  time.Duration
 	onDisconnect  func(*nats.Conn, error)
 	onReconnect   func(*nats.Conn)
 	onAttemptErr  func(err error, attempt int)
@@ -140,6 +144,12 @@ func WithMaxRetryDelay(d time.Duration) RetryOption {
 // attempts to the same server (default 1s).
 func WithReconnectWait(d time.Duration) RetryOption {
 	return func(c *retryConfig) { c.reconnectWait = d }
+}
+
+// WithWriteTimeout bounds one write to the server (default 1 min). A server
+// that stops reading then ends the connection, which moves to another server.
+func WithWriteTimeout(d time.Duration) RetryOption {
+	return func(c *retryConfig) { c.writeTimeout = d }
 }
 
 // WithDisconnectHandler registers a callback invoked after the default disconnect log line.

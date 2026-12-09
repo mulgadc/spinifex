@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"log/slog"
 	"sync"
 	"time"
 
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock/dirty"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -152,6 +153,10 @@ type volumeLeases struct {
 	// acknowledgement that arrives long after its write was applied.
 	now func() time.Time
 
+	// failover moves the connection to another server when a renewal gets no
+	// answer, so a stall of this node's own server does not cost its leases.
+	failover *natsmsg.NoAnswerFailover
+
 	mu   sync.Mutex
 	held map[string]*volumeLease
 }
@@ -190,7 +195,10 @@ func newVolumeLeases(ctx context.Context, nc *nats.Conn, owner string) (*volumeL
 	if err != nil {
 		return nil, fmt.Errorf("volume lease bucket: %w", err)
 	}
-	return &volumeLeases{kv: &leaderReadKV{KeyValue: kv, nc: nc}, owner: owner, held: make(map[string]*volumeLease)}, nil
+	return &volumeLeases{
+		kv: &leaderReadKV{KeyValue: kv, nc: nc}, owner: owner, held: make(map[string]*volumeLease),
+		failover: natsmsg.NewNoAnswerFailover(nc, volumeLeaseRenewTimeout),
+	}, nil
 }
 
 // newVolumeLeasesWaiting is newVolumeLeases for a daemon that is starting. On a
@@ -692,6 +700,8 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 		lease.mu.Unlock()
 		slog.Warn("volume lease: renewal failed", "volume", lease.volume,
 			"consecutive", attempts, "failing_for_ms", otelsetup.Millis(failingFor), "err", err)
+		// The next attempt is sent at once, so it goes to the server moved to.
+		lease.leases.failover.NoAnswer(err)
 		return true
 	}
 }

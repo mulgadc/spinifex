@@ -1,12 +1,18 @@
 package daemon
 
 import (
+	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 
 	"github.com/mulgadc/spinifex/tests/natsgate"
 	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,6 +21,12 @@ import (
 // mutedServerHeartbeats is a daemon whose heartbeat connection is to the muted
 // cluster's first server, made as the daemon makes it, with every server known.
 func mutedServerHeartbeats(t *testing.T, c *natsgate.MutedCluster) (*Daemon, *nats.Conn) {
+	t.Helper()
+	return mutedServerHeartbeatsOn(t, c, heartbeatDaemon(t, "muted-node"))
+}
+
+// mutedServerHeartbeatsOn gives d that heartbeat connection.
+func mutedServerHeartbeatsOn(t *testing.T, c *natsgate.MutedCluster, d *Daemon) (*Daemon, *nats.Conn) {
 	t.Helper()
 	nc, err := nats.Connect(c.Servers[1].ClientURL())
 	require.NoError(t, err)
@@ -30,7 +42,6 @@ func mutedServerHeartbeats(t *testing.T, c *natsgate.MutedCluster) (*Daemon, *na
 	require.Eventually(t, func() bool { return len(hb.Servers()) == len(c.Servers) }, 10*time.Second, 20*time.Millisecond,
 		"the heartbeat connection did not learn the other servers")
 
-	d := heartbeatDaemon(t, "muted-node")
 	d.jsManager = jsm
 	require.Eventually(t, func() bool { return d.publishHeartbeat() }, 30*time.Second, 200*time.Millisecond,
 		"a heartbeat with every server up was not acknowledged")
@@ -79,4 +90,37 @@ func TestAHeartbeatIsNotAcknowledgedWhenNoServerWithAQuorumAnswers(t *testing.T)
 	}
 	assert.Equal(t, last, d.rejoin.confirmedAt.Load(), "a failed heartbeat moved the fence clock")
 	assert.Greater(t, d.rejoin.unconfirmedFor(time.Now()), gap, "the fence clock did not keep running without a quorum")
+}
+
+// TestANodeThatReachesNoQuorumFencesItsVolumelessGuestAtTheDeadline: with the
+// node's own server muted and no quorum left, the heartbeat connection moves
+// and confirms nothing, and the isolation fence stops the guest on time.
+func TestANodeThatReachesNoQuorumFencesItsVolumelessGuestAtTheDeadline(t *testing.T) {
+	clustersize.RedeclareForTest(t, 3)
+	c := natsgate.StartMutedCluster(t)
+	d, _ := recoveryDaemon(t, newRecoveryStore(t))
+	mutedServerHeartbeatsOn(t, c, d)
+
+	lb := &vm.VM{ID: "i-muted-lb", Status: vm.StateRunning, DesiredState: vm.DesiredRunning,
+		Instance: &ec2.Instance{InstanceId: aws.String("i-muted-lb")}}
+	d.vmMgr.Insert(lb)
+	guest := exec.Command("sleep", "300")
+	require.NoError(t, guest.Start())
+	t.Cleanup(func() { _ = guest.Process.Kill() })
+	go func() { _ = guest.Wait() }()
+	require.NoError(t, hostprocess.WritePidFile("i-muted-lb", guest.Process.Pid))
+
+	c.Servers[1].Shutdown()
+	c.Servers[2].Shutdown()
+	c.Mute()
+	fence := time.Unix(0, d.rejoin.confirmedAt.Load()).Add(isolationFenceAfter)
+	for range 2 {
+		require.False(t, d.publishHeartbeat(), "a heartbeat with no quorum reachable must not count")
+	}
+
+	assert.Zero(t, d.checkIsolation(t.Context(), fence.Add(-time.Second)), "the guest was stopped before the deadline")
+	assert.Equal(t, 1, d.checkIsolation(t.Context(), fence), "the guest was not stopped at the deadline")
+	assert.True(t, hostprocess.ProcessExited(guest.Process.Pid), "the guest is killed before the check returns")
+	d.vmMgr.WaitForBackgroundWork()
+	assert.True(t, vm.IsolationFenced(lb.Instance))
 }

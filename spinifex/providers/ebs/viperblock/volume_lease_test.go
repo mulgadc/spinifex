@@ -879,6 +879,7 @@ func TestVolumeLease_AShortBucketTTLFencesTheHolderBeforeTheServerRegrants(t *te
 // stores nothing.
 type stalledLeaderKV struct {
 	jetstream.KeyValue
+
 	stalled atomic.Bool
 }
 

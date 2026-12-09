@@ -82,7 +82,7 @@ describe("useS3BucketTagWriter", () => {
       { Key: "team", Value: "web" },
     ]
 
-    await writer().onPut("env", "dev")
+    await writer().onPut("env", "dev", "env")
 
     expect(stored).toStrictEqual([
       { Key: "env", Value: "dev" },
@@ -129,7 +129,7 @@ describe("useS3BucketTagWriter", () => {
     expect(sent("DeleteBucketTaggingCommand")).toHaveLength(0)
   })
 
-  it("runs one edit at a time, so an add survives removing the last tag", async () => {
+  it("runs one edit a bucket at a time across writers, so an add survives removing the last tag", async () => {
     let released = false
 
     sdk.setHandler("GetBucketTaggingCommand", async () => {
@@ -141,9 +141,9 @@ describe("useS3BucketTagWriter", () => {
       return read()
     })
 
-    const tags = writer()
-    const add = tags.onPut("team", "web")
-    const remove = tags.onRemove("env")
+    // A second writer, as the page has after leaving and coming back.
+    const add = writer().onPut("team", "web")
+    const remove = writer().onRemove("env")
 
     await vi.waitFor(() => {
       expect(sent("GetBucketTaggingCommand")).toHaveLength(1)
@@ -154,6 +154,29 @@ describe("useS3BucketTagWriter", () => {
     expect(sent("GetBucketTaggingCommand")).toHaveLength(2)
     expect(sent("DeleteBucketTaggingCommand")).toHaveLength(0)
     expect(stored).toStrictEqual([{ Key: "team", Value: "web" }])
+  })
+
+  it("refuses a rename onto a key that was added since the editor read", async () => {
+    stored = [
+      { Key: "env", Value: "prod" },
+      { Key: "owner", Value: "web" },
+    ]
+
+    await expect(writer().onPut("owner", "prod", "env")).rejects.toThrow(
+      "A tag with key owner already exists",
+    )
+    expect(sent("PutBucketTaggingCommand")).toHaveLength(0)
+    expect(stored).toStrictEqual([
+      { Key: "env", Value: "prod" },
+      { Key: "owner", Value: "web" },
+    ])
+  })
+
+  it("refuses a new tag whose key was added since the editor read", async () => {
+    await expect(writer().onPut("env", "dev")).rejects.toThrow(
+      "A tag with key env already exists",
+    )
+    expect(sent("PutBucketTaggingCommand")).toHaveLength(0)
   })
 
   it("runs the next edit after one that failed", async () => {

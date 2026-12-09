@@ -92,7 +92,7 @@ function VersioningWarning({
 
 function versioningCommands(
   bucket: string,
-  choice: VersioningChoice | undefined,
+  choice: VersioningChoice,
 ): CliCommand[] {
   return [
     {
@@ -103,10 +103,7 @@ function versioningCommands(
           value: "AWS_PROFILE=spinifex aws s3api put-bucket-versioning",
         },
         ...commandFlag("\\\n  --bucket", bucket),
-        ...commandFlag(
-          "\\\n  --versioning-configuration",
-          `Status=${choice ?? "<Enabled|Suspended>"}`,
-        ),
+        ...commandFlag("\\\n  --versioning-configuration", `Status=${choice}`),
       ],
     },
   ]
@@ -168,7 +165,9 @@ function VersioningForm({
         </RadioGroup>
         <VersioningWarning choice={choice} current={current} />
       </FormLock>
-      <CliCommandPanel commands={versioningCommands(bucket, choice)} />
+      {choice && (
+        <CliCommandPanel commands={versioningCommands(bucket, choice)} />
+      )}
       <FormActions
         error={put.error}
         errorMsg="Failed to change bucket versioning"

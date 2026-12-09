@@ -33,7 +33,6 @@ import {
   PutBucketTaggingCommand,
 } from "@aws-sdk/client-s3"
 import { type QueryKey, useQueryClient } from "@tanstack/react-query"
-import { useRef } from "react"
 
 import {
   getEc2Client,
@@ -47,7 +46,8 @@ import {
 import { readBucketTags, s3BucketTaggingQueryOptions } from "@/queries/s3"
 
 export interface TagWriter {
-  onPut: (key: string, value: string) => Promise<void>
+  // `originalKey` is the key the row had, absent for a new tag.
+  onPut: (key: string, value: string, originalKey?: string) => Promise<void>
   onRemove: (key: string) => Promise<void>
 }
 
@@ -58,7 +58,7 @@ type Send = Promise<object>
 // and every write refreshes the queries that carry the resource's tags.
 function useTagWriter(
   invalidate: QueryKey,
-  put: (key: string, value: string) => Send,
+  put: (key: string, value: string, originalKey?: string) => Send,
   remove: (key: string) => Send,
 ): TagWriter {
   const queryClient = useQueryClient()
@@ -69,8 +69,8 @@ function useTagWriter(
   }
 
   return {
-    onPut: async (key, value) => {
-      await then(put(key, value))
+    onPut: async (key, value, originalKey) => {
+      await then(put(key, value, originalKey))
     },
     onRemove: async (key) => {
       await then(remove(key))
@@ -281,33 +281,51 @@ async function settled(work: Send): Promise<void> {
   }
 }
 
-// Edits run one at a time from read to write, so two rows saved together
+// The edits waiting on each bucket. Module scope, so leaving the page and
+// coming back while a write is in flight still queues behind it.
+const bucketQueues = new Map<string, Promise<void>>()
+
+// Edits to one bucket run one at a time from read to write, so two saves
 // cannot each write back a set that drops the other's change.
-export function useS3BucketTagWriter(bucket: string): TagWriter {
-  const queue = useRef<Promise<void>>(Promise.resolve())
+async function oneAtATime(
+  bucket: string,
+  edit: (tags: Map<string, string>) => void,
+): Send {
+  const previous = bucketQueues.get(bucket)
 
-  async function oneAtATime(edit: (tags: Map<string, string>) => void): Send {
-    const previous = queue.current
+  const run = (async () => {
+    await previous
 
-    const run = (async () => {
-      await previous
+    return await rewriteBucketTags(bucket, edit)
+  })()
 
-      return await rewriteBucketTags(bucket, edit)
-    })()
+  const done = settled(run)
 
-    queue.current = settled(run)
+  bucketQueues.set(bucket, done)
 
+  try {
     return await run
+  } finally {
+    if (bucketQueues.get(bucket) === done) {
+      bucketQueues.delete(bucket)
+    }
   }
+}
 
+export function useS3BucketTagWriter(bucket: string): TagWriter {
   return useTagWriter(
     s3BucketTaggingQueryOptions(bucket).queryKey,
-    async (key, value) =>
-      await oneAtATime((tags) => {
+    async (key, value, originalKey) =>
+      await oneAtATime(bucket, (tags) => {
+        // A new or renamed key may have been taken since the editor read.
+        if (key !== originalKey && tags.has(key)) {
+          throw new Error(`A tag with key ${key} already exists`)
+        }
+
         tags.set(key, value)
       }),
     async (key) =>
-      await oneAtATime((tags) => {
+      await oneAtATime(bucket, (tags) => {
         tags.delete(key)
       }),
   )

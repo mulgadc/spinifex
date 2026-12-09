@@ -98,6 +98,16 @@ describe("BucketPropertiesPage", () => {
     expect(screen.getByText(CANNOT_TURN_OFF)).toBeInTheDocument()
   })
 
+  it("shows the CLI command only once a state is chosen", async () => {
+    await openVersioningForm()
+
+    expect(screen.queryByRole("button", { name: "AWS CLI" })).toBeNull()
+
+    await userEvent.click(screen.getByRole("radio", { name: "Enable" }))
+
+    expect(screen.getByRole("button", { name: "AWS CLI" })).toBeInTheDocument()
+  })
+
   it("warns that suspending exposes null versions", async () => {
     versioning("Enabled")
     await openVersioningForm()

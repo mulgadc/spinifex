@@ -1,1 +1,0 @@
-import{c as e,l as t,u as n}from"./tags-Cb4MNPFT.js";import{gn as r}from"./aws-client-DrxlyLX7.js";var i=class extends n(e,t,`DescribeLoadBalancers`,r){};export{i as t};

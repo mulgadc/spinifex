@@ -139,9 +139,6 @@ type Config struct {
 	NatsHost       string
 	NatsToken      string
 	NatsCACert     string
-	// NatsPeers are the other nodes' NATS client addresses, kept so the
-	// connection can move off this node's server when it stops answering.
-	NatsPeers      []string
 	MountedVolumes []MountedVolume
 	S3Host         string
 	Bucket         string
@@ -149,6 +146,10 @@ type Config struct {
 	AccessKey      string
 	SecretKey      string
 	BaseDir        string
+
+	// NatsPeers are the other nodes' NATS client addresses, kept so the
+	// connection can move off this node's server when it stops answering.
+	NatsPeers []string
 
 	// NodeName identifies this node in the cluster (e.g. "node1") and addresses
 	// its node-specific ebs.provider.v1.<node>.* subjects. It must be set.

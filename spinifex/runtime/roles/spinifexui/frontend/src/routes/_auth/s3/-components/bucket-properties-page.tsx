@@ -29,6 +29,7 @@ import {
   s3BucketVersioningQueryOptions,
 } from "@/queries/s3"
 
+import { BucketCorsSection } from "./bucket-cors-section"
 import { BucketSectionNav } from "./bucket-section-nav"
 
 type VersioningChoice = Exclude<BucketVersioning, "Disabled">
@@ -261,6 +262,7 @@ export function BucketPropertiesPage({ bucket }: { bucket: string }) {
         <OverviewSection bucket={bucket} />
         <VersioningSection bucket={bucket} />
         <TagsSection bucket={bucket} />
+        <BucketCorsSection bucket={bucket} />
       </div>
     </>
   )

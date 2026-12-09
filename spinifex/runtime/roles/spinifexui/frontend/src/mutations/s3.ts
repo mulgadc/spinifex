@@ -1,16 +1,22 @@
 import {
+  type CORSRule,
   CreateBucketCommand,
   DeleteBucketCommand,
+  DeleteBucketCorsCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
   ListObjectsV2Command,
+  PutBucketCorsCommand,
   PutBucketVersioningCommand,
 } from "@aws-sdk/client-s3"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 
 import { getS3Client } from "@/lib/aws-client"
-import { s3BucketVersioningQueryOptions } from "@/queries/s3"
+import {
+  s3BucketCorsQueryOptions,
+  s3BucketVersioningQueryOptions,
+} from "@/queries/s3"
 import type { CreateBucketFormData } from "@/types/s3"
 
 export function useCreateBucket() {
@@ -81,6 +87,41 @@ export function usePutBucketVersioning(bucket: string) {
     onSuccess: async () => {
       await queryClient.invalidateQueries({
         queryKey: s3BucketVersioningQueryOptions(bucket).queryKey,
+      })
+    },
+  })
+}
+
+// PutBucketCors replaces every rule. Both CORS writes resolve after the rules
+// on screen are refreshed.
+export function usePutBucketCors(bucket: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (rules: CORSRule[]) =>
+      await getS3Client().send(
+        new PutBucketCorsCommand({
+          Bucket: bucket,
+          CORSConfiguration: { CORSRules: rules },
+        }),
+      ),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: s3BucketCorsQueryOptions(bucket).queryKey,
+      })
+    },
+  })
+}
+
+export function useDeleteBucketCors(bucket: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async () =>
+      await getS3Client().send(new DeleteBucketCorsCommand({ Bucket: bucket })),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: s3BucketCorsQueryOptions(bucket).queryKey,
       })
     },
   })

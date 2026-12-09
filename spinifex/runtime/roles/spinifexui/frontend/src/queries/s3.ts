@@ -1,4 +1,6 @@
 import {
+  type CORSRule,
+  GetBucketCorsCommand,
   GetBucketLocationCommand,
   GetBucketTaggingCommand,
   GetBucketVersioningCommand,
@@ -121,5 +123,26 @@ export const s3BucketVersioningQueryOptions = (bucketName: string) =>
       )
 
       return response.Status ?? "Disabled"
+    },
+  })
+
+// A bucket with no rules is NoSuchCORSConfiguration, read here as null.
+export const s3BucketCorsQueryOptions = (bucketName: string) =>
+  queryOptions({
+    queryKey: ["s3", "buckets", bucketName, "cors"],
+    queryFn: async (): Promise<CORSRule[] | null> => {
+      try {
+        const response = await getS3Client().send(
+          new GetBucketCorsCommand({ Bucket: bucketName }),
+        )
+
+        return response.CORSRules ?? []
+      } catch (error) {
+        if (error instanceof Error && error.name === "NoSuchCORSConfiguration") {
+          return null
+        }
+
+        throw error
+      }
     },
   })

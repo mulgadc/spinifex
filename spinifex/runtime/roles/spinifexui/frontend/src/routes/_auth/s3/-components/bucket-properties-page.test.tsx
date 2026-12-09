@@ -1,8 +1,10 @@
 import type {
+  CORSRule,
+  PutBucketCorsCommandInput,
   PutBucketTaggingCommandInput,
   PutBucketVersioningCommandInput,
 } from "@aws-sdk/client-s3"
-import { screen, within } from "@testing-library/react"
+import { act, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -41,6 +43,19 @@ function versioning(status?: "Enabled" | "Suspended") {
   )
 }
 
+function cors(rules: CORSRule[] | null) {
+  sdk.setHandler("GetBucketCorsCommand", () => {
+    if (!rules) {
+      throw s3Error(
+        "NoSuchCORSConfiguration",
+        "The CORS configuration does not exist",
+      )
+    }
+
+    return { CORSRules: rules }
+  })
+}
+
 function renderPage() {
   return renderWithClient(
     <BucketPropertiesPage bucket="photos" />,
@@ -55,6 +70,20 @@ async function openVersioningForm() {
   )
 }
 
+async function openCorsForm() {
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Edit CORS configuration" }),
+  )
+
+  return screen.getByLabelText<HTMLTextAreaElement>("CORS configuration")
+}
+
+async function replaceDraft(editor: HTMLElement, text: string) {
+  await userEvent.clear(editor)
+  await userEvent.click(editor)
+  await userEvent.paste(text)
+}
+
 const CANNOT_TURN_OFF = /cannot turn it off/u
 const NULL_VERSION = /replaces or removes its null version/u
 
@@ -67,6 +96,7 @@ describe("BucketPropertiesPage", () => {
       throw s3Error("NoSuchTagSet", "The TagSet does not exist")
     })
     versioning()
+    cors(null)
   })
 
   it("links the bucket's Objects and Properties tabs", () => {
@@ -193,5 +223,185 @@ describe("BucketPropertiesPage", () => {
 
     await expect(screen.findByText(message)).resolves.toBeInTheDocument()
     expect(screen.getByLabelText(/key/iu)).toHaveValue("é".repeat(65))
+  })
+
+  describe("CORS", () => {
+    const RULES: CORSRule[] = [
+      { AllowedMethods: ["GET"], AllowedOrigins: ["https://app.example.com"] },
+    ]
+
+    const NO_CORS = "No CORS configuration is set on this bucket."
+
+    it("says when a bucket has no configuration, and offers no Delete", async () => {
+      renderPage()
+
+      await expect(screen.findByText(NO_CORS)).resolves.toBeInTheDocument()
+      expect(
+        screen.queryByRole("button", { name: "Delete CORS configuration" }),
+      ).toBeNull()
+    })
+
+    it("shows the rules as JSON and seeds the editor with them", async () => {
+      cors(RULES)
+      renderPage()
+
+      await expect(
+        screen.findByText(/"https:\/\/app\.example\.com"/u),
+      ).resolves.toBeInTheDocument()
+
+      const editor = await openCorsForm()
+
+      expect(JSON.parse(editor.value)).toStrictEqual(
+        RULES,
+      )
+    })
+
+    it("refuses an unknown key before anything is sent", async () => {
+      const put = vi.fn(() => ({}))
+      sdk.setHandler("PutBucketCorsCommand", put)
+      renderPage()
+
+      const editor = await openCorsForm()
+      await replaceDraft(
+        editor,
+        '[{"AllowedOrigin": ["*"], "AllowedMethods": ["GET"]}]',
+      )
+
+      expect(screen.getByText(/unknown key "AllowedOrigin"/u)).toBeInTheDocument()
+      expect(
+        screen.getByRole("button", { name: "Save changes" }),
+      ).toBeDisabled()
+      expect(put).not.toHaveBeenCalled()
+    })
+
+    it("saves the draft and shows the new rules", async () => {
+      const put = vi.fn((input: PutBucketCorsCommandInput) => {
+        cors(input.CORSConfiguration?.CORSRules ?? null)
+
+        return {}
+      })
+
+      sdk.setHandler("PutBucketCorsCommand", put)
+      renderPage()
+
+      const editor = await openCorsForm()
+      await replaceDraft(editor, JSON.stringify(RULES))
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }))
+
+      await expect(
+        screen.findByText(/"https:\/\/app\.example\.com"/u),
+      ).resolves.toBeInTheDocument()
+      expect(put).toHaveBeenCalledWith({
+        Bucket: "photos",
+        CORSConfiguration: { CORSRules: RULES },
+      })
+      expect(screen.queryByLabelText("CORS configuration")).toBeNull()
+    })
+
+    it("shows predastore's refusal beside Save and keeps the draft", async () => {
+      const message =
+        "Found unsupported HTTP method in CORS config. Unsupported method is PATCH"
+
+      const draft = '[{"AllowedOrigins": ["*"], "AllowedMethods": ["PATCH"]}]'
+
+      cors(RULES)
+      sdk.setHandler("PutBucketCorsCommand", () => {
+        throw s3Error("InvalidRequest", message)
+      })
+      renderPage()
+
+      const editor = await openCorsForm()
+      await replaceDraft(editor, draft)
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }))
+
+      await expect(screen.findByText(new RegExp(message, "u"))).resolves.toBeInTheDocument()
+      expect(JSON.parse(editor.value)).toStrictEqual(
+        JSON.parse(draft),
+      )
+
+      await userEvent.click(screen.getByRole("button", { name: "Cancel" }))
+
+      expect(screen.getByText(/"https:\/\/app\.example\.com"/u)).toBeInTheDocument()
+    })
+
+    it("keeps the draft when a refresh fails while the form is open", async () => {
+      const client = createTestQueryClient()
+
+      renderWithClient(<BucketPropertiesPage bucket="photos" />, client)
+
+      const editor = await openCorsForm()
+      await replaceDraft(editor, "[{")
+      sdk.setHandler("GetBucketCorsCommand", () => {
+        throw s3Error("AccessDenied", "Access Denied")
+      })
+      // The query client tells observers on the next tick, which act must wait for.
+      await act(async () => {
+        await client.refetchQueries({
+          queryKey: ["s3", "buckets", "photos", "cors"],
+        })
+        // oxlint-disable-next-line promise/avoid-new -- a timer is the only way to reach the query client's next tick
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0)
+        })
+      })
+
+      expect(screen.getByLabelText("CORS configuration")).toHaveValue("[{")
+
+      await userEvent.click(screen.getByRole("button", { name: "Cancel" }))
+
+      expect(
+        screen.getByText(/Failed to load the CORS configuration/u),
+      ).toBeInTheDocument()
+    })
+
+    it("deletes the configuration after the confirmation", async () => {
+      const remove = vi.fn(() => {
+        cors(null)
+
+        return {}
+      })
+
+      cors(RULES)
+      sdk.setHandler("DeleteBucketCorsCommand", remove)
+      renderPage()
+
+      await userEvent.click(
+        await screen.findByRole("button", { name: "Delete CORS configuration" }),
+      )
+      await userEvent.click(screen.getByRole("button", { name: "Delete" }))
+
+      await expect(screen.findByText(NO_CORS)).resolves.toBeInTheDocument()
+      expect(remove).toHaveBeenCalledWith({ Bucket: "photos" })
+    })
+
+    it("shows a refused delete in the section", async () => {
+      cors(RULES)
+      sdk.setHandler("DeleteBucketCorsCommand", () => {
+        throw s3Error("AccessDenied", "Access Denied")
+      })
+      renderPage()
+
+      await userEvent.click(
+        await screen.findByRole("button", { name: "Delete CORS configuration" }),
+      )
+      await userEvent.click(screen.getByRole("button", { name: "Delete" }))
+
+      await expect(
+        screen.findByText(/Failed to delete the CORS configuration/u),
+      ).resolves.toBeInTheDocument()
+      expect(screen.getByText(/"https:\/\/app\.example\.com"/u)).toBeInTheDocument()
+    })
+
+    it("shows a refused read in the section and still shows the Region", async () => {
+      sdk.setHandler("GetBucketCorsCommand", () => {
+        throw s3Error("AccessDenied", "Access Denied")
+      })
+      renderPage()
+
+      await expect(
+        screen.findByText(/Failed to load the CORS configuration/u),
+      ).resolves.toBeInTheDocument()
+      expect(screen.getByText("us-east-1")).toBeInTheDocument()
+    })
   })
 })

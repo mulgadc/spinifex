@@ -12,6 +12,7 @@ import (
 
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
 	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock/dirty"
@@ -165,7 +166,7 @@ type volumeLeases struct {
 	// answer, so a stall of this node's own server does not cost its leases.
 	failover *natsmsg.NoAnswerFailover
 
-	// streams raises and reads the bucket's TTL at each acquisition; nil skips it.
+	// streams reads the bucket's TTL at each acquisition; nil skips it.
 	streams jetstream.StreamManager
 	// ttl is the bucket's TTL as the server last reported it, in ns. Zero is
 	// unknown, and leaves validity at volumeLeaseValidity.
@@ -192,10 +193,10 @@ func (l *volumeLeases) validity() time.Duration {
 	return volumeLeaseValidity
 }
 
-// syncTTL raises the bucket's TTL to volumeLeaseTTL when it is lower, and
-// records the TTL the server holds. An existing bucket keeps the TTL it was
-// created with, and an older build's replica raise can write an old one back.
-func (l *volumeLeases) syncTTL(ctx context.Context) error {
+// syncTTL records the TTL the server holds for the bucket. With raise, it first
+// raises a lower TTL to volumeLeaseTTL, which only startup does: an existing
+// bucket keeps the TTL it was created with.
+func (l *volumeLeases) syncTTL(ctx context.Context, raise bool) error {
 	if l.streams == nil {
 		return nil
 	}
@@ -204,8 +205,12 @@ func (l *volumeLeases) syncTTL(ctx context.Context) error {
 		return fmt.Errorf("read %s: %w", volumeLeaseStream, err)
 	}
 	cfg := stream.CachedInfo().Config
-	if was := cfg.MaxAge; was > 0 && was < volumeLeaseTTL {
+	if was := cfg.MaxAge; raise && was > 0 && was < volumeLeaseTTL {
 		cfg.MaxAge = volumeLeaseTTL
+		// The update carries the whole config, so it must not lower the replicas.
+		if want, rerr := clustersize.Replicas(); rerr == nil {
+			cfg.Replicas = max(cfg.Replicas, want)
+		}
 		if info, uerr := l.streams.UpdateStream(ctx, cfg); uerr != nil {
 			slog.Warn("volume lease: could not raise the bucket's TTL, so validity stays below it",
 				"ttl_ms", otelsetup.Millis(was), "want_ms", otelsetup.Millis(volumeLeaseTTL), "err", uerr)
@@ -258,7 +263,7 @@ func newVolumeLeases(ctx context.Context, nc *nats.Conn, owner string) (*volumeL
 		failover: natsmsg.NewNoAnswerFailover(nc, volumeLeaseRenewTimeout),
 		streams:  js,
 	}
-	if err := leases.syncTTL(ctx); err != nil {
+	if err := leases.syncTTL(ctx, true); err != nil {
 		return nil, fmt.Errorf("volume lease bucket: %w", err)
 	}
 	return leases, nil
@@ -353,7 +358,7 @@ func (l *volumeLeases) acquire(ctx context.Context, volumeName string) (*volumeL
 	l.mu.Unlock()
 
 	// A failed read keeps the last TTL, which validity is already bounded by.
-	if err := l.syncTTL(ctx); err != nil {
+	if err := l.syncTTL(ctx, false); err != nil {
 		slog.Warn("volume lease: could not read the bucket's TTL, keeping the last one", "volume", volumeName, "err", err)
 	}
 	record := volumeLeaseRecord{Owner: l.owner, AcquiredAt: time.Now().UTC()}

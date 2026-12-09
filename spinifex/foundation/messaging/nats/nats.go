@@ -73,7 +73,7 @@ func ConnectNATS(host, token, caCertPath string, opts ...RetryOption) (*nats.Con
 			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
-			slog.Warn("NATS reconnected", "url", nc.ConnectedUrl())
+			slog.Warn("NATS reconnected", "addr", nc.ConnectedAddr())
 			if cfg.onReconnect != nil {
 				cfg.onReconnect(nc)
 			}

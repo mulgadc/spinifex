@@ -1799,3 +1799,14 @@ func TestLoadConfig_AZShortCodeParsedAndInvalidRefused(t *testing.T) {
 		assert.Contains(t, err.Error(), "az_short_code")
 	}
 }
+
+func TestNATSPeersNamesEveryOtherNodeThatCanBeDialled(t *testing.T) {
+	c := &ClusterConfig{Nodes: map[string]Config{
+		"node4": {NATS: NATSConfig{Host: "10.2.0.5:4222"}},
+		"node1": {NATS: NATSConfig{Host: "10.2.0.2:4222"}},
+		"node2": {NATS: NATSConfig{Host: "0.0.0.0:4222"}},
+		"node3": {NATS: NATSConfig{Host: "10.2.0.4:4222"}},
+		"node5": {},
+	}}
+	assert.Equal(t, []string{"10.2.0.2:4222", "10.2.0.4:4222"}, c.NATSPeers("node4"))
+}

@@ -77,11 +77,12 @@ func TestAHeartbeatIsAcknowledgedThroughAnotherServerWhenItsOwnStopsAnswering(t 
 func TestAHeartbeatIsNotAcknowledgedWhenNoServerWithAQuorumAnswers(t *testing.T) {
 	clustersize.RedeclareForTest(t, 3)
 	c := natsgate.StartMutedCluster(t)
-	d, _ := mutedServerHeartbeats(t, c)
+	d, hb := mutedServerHeartbeats(t, c)
 
+	// Muted first, so the connection still knows the two servers it will try.
+	c.Mute()
 	c.Servers[1].Shutdown()
 	c.Servers[2].Shutdown()
-	c.Mute()
 	last := d.rejoin.confirmedAt.Load()
 	gap := d.rejoin.unconfirmedFor(time.Now())
 	for range 3 {
@@ -89,6 +90,7 @@ func TestAHeartbeatIsNotAcknowledgedWhenNoServerWithAQuorumAnswers(t *testing.T)
 	}
 	assert.Equal(t, last, d.rejoin.confirmedAt.Load(), "a failed heartbeat moved the fence clock")
 	assert.Greater(t, d.rejoin.unconfirmedFor(time.Now()), gap, "the fence clock did not keep running without a quorum")
+	assert.NotEqual(t, c.GateURL(), hb.ConnectedUrl(), "the connection never left the server that stopped answering")
 }
 
 // TestANodeThatReachesNoQuorumFencesItsVolumelessGuestAtTheDeadline: with the
@@ -98,7 +100,7 @@ func TestANodeThatReachesNoQuorumFencesItsVolumelessGuestAtTheDeadline(t *testin
 	clustersize.RedeclareForTest(t, 3)
 	c := natsgate.StartMutedCluster(t)
 	d, _ := recoveryDaemon(t, newRecoveryStore(t))
-	mutedServerHeartbeatsOn(t, c, d)
+	_, hb := mutedServerHeartbeatsOn(t, c, d)
 
 	lb := &vm.VM{ID: "i-muted-lb", Status: vm.StateRunning, DesiredState: vm.DesiredRunning,
 		Instance: &ec2.Instance{InstanceId: aws.String("i-muted-lb")}}
@@ -109,9 +111,9 @@ func TestANodeThatReachesNoQuorumFencesItsVolumelessGuestAtTheDeadline(t *testin
 	go func() { _ = guest.Wait() }()
 	require.NoError(t, hostprocess.WritePidFile("i-muted-lb", guest.Process.Pid))
 
+	c.Mute()
 	c.Servers[1].Shutdown()
 	c.Servers[2].Shutdown()
-	c.Mute()
 	fence := time.Unix(0, d.rejoin.confirmedAt.Load()).Add(isolationFenceAfter)
 	for range 2 {
 		require.False(t, d.publishHeartbeat(), "a heartbeat with no quorum reachable must not count")
@@ -122,4 +124,5 @@ func TestANodeThatReachesNoQuorumFencesItsVolumelessGuestAtTheDeadline(t *testin
 	assert.True(t, hostprocess.ProcessExited(guest.Process.Pid), "the guest is killed before the check returns")
 	d.vmMgr.WaitForBackgroundWork()
 	assert.True(t, vm.IsolationFenced(lb.Instance))
+	assert.NotEqual(t, c.GateURL(), hb.ConnectedUrl(), "the connection never left the server that stopped answering")
 }

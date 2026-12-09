@@ -73,7 +73,7 @@ func TestVolumeLease_AServerThatStopsAnsweringDoesNotCostTheLease(t *testing.T) 
 func TestVolumeLease_ANodeThatReachesNoQuorumStillGivesTheLeaseUp(t *testing.T) {
 	clustersize.RedeclareForTest(t, 3)
 	c := natsgate.StartMutedCluster(t)
-	leases, _ := mutedServerLeases(t, c)
+	leases, nc := mutedServerLeases(t, c)
 	lost := make(chan leaseLossKind, 1)
 	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
 
@@ -89,9 +89,10 @@ func TestVolumeLease_ANodeThatReachesNoQuorumStillGivesTheLeaseUp(t *testing.T) 
 	lease.done = make(chan struct{})
 	lease.mu.Unlock()
 
+	// Muted first, so the client still knows the two servers it will try.
+	c.Mute()
 	c.Servers[1].Shutdown()
 	c.Servers[2].Shutdown()
-	c.Mute()
 	go lease.renewLoop(t.Context())
 	t.Cleanup(func() { stopRenewals(lease) })
 
@@ -102,4 +103,5 @@ func TestVolumeLease_ANodeThatReachesNoQuorumStillGivesTheLeaseUp(t *testing.T) 
 		t.Fatal("a holder that reaches no quorum kept the lease past its validity")
 	}
 	assert.Equal(t, was, lease.lastConfirmed(), "a renewal was confirmed with no quorum reachable")
+	assert.NotEqual(t, c.GateURL(), nc.ConnectedUrl(), "the connection never left the server that stopped answering")
 }

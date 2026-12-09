@@ -64,7 +64,7 @@ const natsWriteTimeout = 5 * time.Second
 // adapter down.
 func launchService(cfg *viperblock.Config) error {
 	nc, err := natsmsg.ConnectNATSWithRetry(netaddr.DialTarget(cfg.NatsHost), cfg.NatsToken, cfg.NatsCACert,
-		natsmsg.WithWriteTimeout(natsWriteTimeout))
+		natsmsg.WithWriteTimeout(natsWriteTimeout), natsmsg.WithPeers(cfg.NatsPeers...))
 	if err != nil {
 		slog.Error("Failed to connect to NATS", "err", err)
 		return err

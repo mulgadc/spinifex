@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -28,10 +29,11 @@ func NewNoAnswerFailover(nc *nats.Conn, every time.Duration) *NoAnswerFailover {
 }
 
 // noAnswer is a request the connected server did not get answered: it timed
-// out, or the server knew nobody to send it to.
+// out, the server knew nobody to send it to, or the server stopped reading.
 func noAnswer(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, nats.ErrTimeout) ||
-		errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrNoStreamResponse)
+		errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
+		errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // NoAnswer is told the error of a request on the connection, and reports

@@ -3,6 +3,7 @@ package natsmsg_test
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestNoAnswerFailover_OnlyARequestWithNoAnswerMovesTheConnection(t *testing.
 
 	// A server with no route to the stream's interest answers at once with no
 	// responders, and a JetStream publish reports that as no stream response.
-	for _, err := range []error{context.DeadlineExceeded, nats.ErrTimeout, nats.ErrNoResponders, jetstream.ErrNoStreamResponse} {
+	for _, err := range []error{context.DeadlineExceeded, nats.ErrTimeout, nats.ErrNoResponders, jetstream.ErrNoStreamResponse, os.ErrDeadlineExceeded} {
 		require.Eventually(t, nc.IsConnected, 10*time.Second, 20*time.Millisecond)
 		assert.True(t, natsmsg.NewNoAnswerFailover(nc, time.Minute).NoAnswer(err), "%v did not move the connection", err)
 	}
@@ -126,17 +127,20 @@ func TestNoAnswerFailover_NoneIsSetMovesNothing(t *testing.T) {
 	assert.False(t, f.NoAnswer(context.DeadlineExceeded))
 }
 
-// TestNoAnswerFailover_ANoRespondersAnswerMovesTheConnectionToAPeerThatAnswers:
-// the first server has no route to the subject's interest and answers at once
-// with no responders, while a peer it can also reach has the responder.
-func TestNoAnswerFailover_ANoRespondersAnswerMovesTheConnectionToAPeerThatAnswers(t *testing.T) {
+// TestNoAnswerFailover_ANoRespondersAnswerMovesTheConnectionToAListedPeer: the
+// node's own server has no routes, so it advertises no other server and
+// answers at once with no responders. The peer listed at connect is kept, and
+// the move reaches it.
+func TestNoAnswerFailover_ANoRespondersAnswerMovesTheConnectionToAListedPeer(t *testing.T) {
 	cut, _ := testutil.StartTestNATS(t)
 	c := natsgate.StartMutedCluster(t)
 	answerOn(t, c.Servers[1].ClientURL())
-	nc, err := nats.Connect(cut.ClientURL()+","+c.Servers[1].ClientURL(), nats.DontRandomize(), nats.MaxReconnects(-1))
+	nc, err := natsmsg.ConnectNATS(cut.ClientURL(), "", "", natsmsg.WithPeers(c.Servers[1].ClientURL()))
 	require.NoError(t, err)
 	t.Cleanup(nc.Close)
-	require.Equal(t, cut.ClientURL(), nc.ConnectedUrl())
+	require.Equal(t, cut.ClientURL(), nc.ConnectedUrl(), "the node's own server is not tried first")
+	require.NoError(t, nc.Flush())
+	require.Len(t, nc.Servers(), 2, "the listed peer was dropped by a server that advertises none")
 	f := natsmsg.NewNoAnswerFailover(nc, time.Minute)
 
 	_, err = nc.Request("svc", nil, time.Second)

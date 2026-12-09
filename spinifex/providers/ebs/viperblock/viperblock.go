@@ -139,6 +139,9 @@ type Config struct {
 	NatsHost       string
 	NatsToken      string
 	NatsCACert     string
+	// NatsPeers are the other nodes' NATS client addresses, kept so the
+	// connection can move off this node's server when it stops answering.
+	NatsPeers      []string
 	MountedVolumes []MountedVolume
 	S3Host         string
 	Bucket         string

@@ -37,13 +37,14 @@ func TestVolumeLease_AServerThatStopsAnsweringDoesNotCostTheLease(t *testing.T) 
 	lost := make(chan leaseLossKind, 1)
 	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
 
+	leases.renewTimeout = time.Second
 	lease, err := leases.acquire(t.Context(), "vol-mutedserver")
 	require.NoError(t, err)
 	stopRenewals(lease)
 
 	// A renewal is due, and there is room for one renewal that gets no answer
 	// and one more attempt after it, as there is when a stall starts.
-	left := volumeLeaseRenewTimeout + volumeLeaseRetryFloor + 2*time.Second
+	left := leases.renewTimeout + volumeLeaseRetryFloor + 2*time.Second
 	lease.mu.Lock()
 	lease.confirmed = time.Now().Add(-volumeLeaseValidity + left)
 	was := lease.confirmed
@@ -77,12 +78,13 @@ func TestVolumeLease_ANodeThatReachesNoQuorumStillGivesTheLeaseUp(t *testing.T) 
 	lost := make(chan leaseLossKind, 1)
 	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
 
+	leases.renewTimeout = time.Second
 	lease, err := leases.acquire(t.Context(), "vol-noquorum")
 	require.NoError(t, err)
 	stopRenewals(lease)
 
 	// Room for a renewal with no answer and a move, so the lapse comes after both.
-	left := volumeLeaseRenewTimeout + volumeLeaseRetryFloor + 2*time.Second
+	left := leases.renewTimeout + volumeLeaseRetryFloor + 2*time.Second
 	lease.mu.Lock()
 	lease.confirmed = time.Now().Add(-volumeLeaseValidity + left)
 	was := lease.confirmed

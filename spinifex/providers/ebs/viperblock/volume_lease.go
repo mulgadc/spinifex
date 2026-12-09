@@ -149,6 +149,10 @@ type volumeLeases struct {
 	// production interval; tests shorten it to reach a deadline quickly.
 	checkEvery time.Duration
 
+	// renewTimeout overrides volumeLeaseRenewTimeout when set. Zero means the
+	// production bound; tests shorten it to reach a renewal with no answer.
+	renewTimeout time.Duration
+
 	// now overrides time.Now when set, so a test can stand in for an
 	// acknowledgement that arrives long after its write was applied.
 	now func() time.Time
@@ -167,6 +171,14 @@ func (l *volumeLeases) clock() time.Time {
 		return l.now()
 	}
 	return time.Now()
+}
+
+// renewBound bounds one renewal attempt.
+func (l *volumeLeases) renewBound() time.Duration {
+	if l.renewTimeout > 0 {
+		return l.renewTimeout
+	}
+	return volumeLeaseRenewTimeout
 }
 
 // checkInterval is how often a renew loop tests validity.
@@ -647,7 +659,7 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 
 	// Bounded so a hung JetStream call cannot hold this goroutine past the
 	// point where the server has already re-granted the entry.
-	updateCtx, cancel := context.WithTimeout(ctx, volumeLeaseRenewTimeout)
+	updateCtx, cancel := context.WithTimeout(ctx, lease.leases.renewBound())
 	defer cancel()
 
 	sent := lease.markConditionedSend(revision)

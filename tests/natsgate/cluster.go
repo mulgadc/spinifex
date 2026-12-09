@@ -68,6 +68,15 @@ func StartMutedCluster(t *testing.T) *MutedCluster {
 		}
 		return true
 	}, 10*time.Second, 20*time.Millisecond, "the servers did not route to each other")
+	// Callers create buckets at once, so the JetStream meta leader comes first.
+	require.Eventually(t, func() bool {
+		for _, ns := range c.Servers {
+			if ns.JetStreamIsLeader() {
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 20*time.Millisecond, "no JetStream meta leader was elected")
 	return c
 }
 

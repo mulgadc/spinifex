@@ -1,5 +1,7 @@
 package vm
 
+import "time"
+
 // InstanceTypeSpec carries the QEMU-relevant numbers for an instance type
 // (vCPU/memory/architecture) without dragging the EC2 SDK type into the vm
 // package.
@@ -40,8 +42,24 @@ type ResourceController interface {
 	CanAllocate(instanceType string, count int) int
 }
 
+// VolumeAttachment identifies one attachment of a volume. AttachedAt tells
+// apart successive attachments of the same instance.
+type VolumeAttachment struct {
+	InstanceID string
+	AttachedAt time.Time
+	// Device is the API-form device the document records. It is not part
+	// of the attachment's identity.
+	Device string
+}
+
 // VolumeStateUpdater is the narrow slice of the volume service the manager
-// touches: marking boot volumes "in-use" once a VM is confirmed running.
+// touches to record attachments. Each write is a compare-and-set.
 type VolumeStateUpdater interface {
-	UpdateVolumeState(accountID, volumeID, state, instanceID, attachmentDevice string) error
+	// MarkVolumeAttached records attachment on an available volume and
+	// returns it, or returns the attachment the same instance already holds.
+	MarkVolumeAttached(accountID, volumeID, device string, attachment VolumeAttachment) (VolumeAttachment, error)
+	// MarkVolumeDetached clears exactly attachment, and is nil when it is gone.
+	MarkVolumeDetached(accountID, volumeID string, attachment VolumeAttachment) error
+	// VolumeAttachment reads the attachment the volume's document records.
+	VolumeAttachment(accountID, volumeID string) (VolumeAttachment, error)
 }

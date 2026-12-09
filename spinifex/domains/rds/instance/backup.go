@@ -453,7 +453,7 @@ func (s *Service) DescribeDBInstanceAutomatedBackups(ctx context.Context,
 		}
 		backups = append(backups, backup)
 	}
-	backups, next, err := Page(backups, automatedBackupPageKey, input.MaxRecords, input.Marker)
+	backups, next, err := Page("DescribeDBInstanceAutomatedBackups", backups, automatedBackupPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

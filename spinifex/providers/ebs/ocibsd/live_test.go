@@ -26,7 +26,7 @@ import (
 )
 
 // The live run reads API-key credentials from the local OCI CLI config and
-// drives iscsiadm on the instance over SSH; see docs/oci-integration/README.md.
+// drives iscsiadm on the instance over SSH; see docs/cloud/oci-integration/README.md.
 const (
 	liveEnv          = "SPINIFEX_OCIBSD_LIVE"
 	liveCompartment  = "SPINIFEX_OCIBSD_COMPARTMENT_ID"
@@ -54,7 +54,7 @@ type liveEnvironment struct {
 func liveSetup(t *testing.T) *liveEnvironment {
 	t.Helper()
 	if os.Getenv(liveEnv) == "" {
-		t.Skipf("skipping: set %s=1, with the inputs in docs/oci-integration/README.md, to run against real OCI", liveEnv)
+		t.Skipf("skipping: set %s=1, with the inputs in docs/cloud/oci-integration/README.md, to run against real OCI", liveEnv)
 	}
 	need := func(name string) string {
 		value := os.Getenv(name)

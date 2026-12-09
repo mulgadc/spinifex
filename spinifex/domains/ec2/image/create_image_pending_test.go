@@ -306,3 +306,16 @@ func TestDeregisterImage_DuringCreateImagesAMIWriteStaysDeleted(t *testing.T) {
 
 	assertDeregistrationStaysDeleted(t, f, imageID, deregErr, func() { f.sweep(t) })
 }
+
+func (s *putHookStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	if s.match(aws.StringValue(input.Key)) {
+		s.mu.Lock()
+		fire := s.seen == s.skip
+		s.seen++
+		s.mu.Unlock()
+		if fire {
+			s.onPut()
+		}
+	}
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
+}

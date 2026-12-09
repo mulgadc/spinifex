@@ -177,8 +177,11 @@ func (s *LaunchTemplateServiceImpl) resolveHeader(ctx context.Context, accountID
 // guard that turns a dangling default or deleted version into VersionNotFound.
 func (s *LaunchTemplateServiceImpl) getVersion(ctx context.Context, accountID, ltID string, n int64) (*LaunchTemplateVersionRec, error) {
 	entry, err := s.kv.Get(ctx, versionKey(accountID, ltID, n))
-	if err != nil {
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, errors.New(awserrors.ErrorInvalidLaunchTemplateIdVersionNotFound)
+	}
+	if err != nil {
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var rec LaunchTemplateVersionRec
 	if err := json.Unmarshal(entry.Value(), &rec); err != nil {
@@ -761,6 +764,11 @@ func (s *LaunchTemplateServiceImpl) DeleteLaunchTemplateVersions(ctx context.Con
 			continue
 		}
 		body, err := s.kv.Get(ctx, versionKey(accountID, header.LaunchTemplateId, n))
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			out.UnsuccessfullyDeletedLaunchTemplateVersions = append(out.UnsuccessfullyDeletedLaunchTemplateVersions,
+				deleteErrorItem(header, n, awserrors.ErrorServerInternal, "failed to read version"))
+			continue
+		}
 		if err != nil {
 			out.UnsuccessfullyDeletedLaunchTemplateVersions = append(out.UnsuccessfullyDeletedLaunchTemplateVersions,
 				deleteErrorItem(header, n, launchTemplateVersionDoesNotExist, "The launch template version does not exist."))
@@ -878,7 +886,7 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplates(ctx context.Context,
 		}
 	}
 
-	pageReq, err := parsePageToken(input.MaxResults, input.NextToken)
+	pageReq, err := parsePageToken("DescribeLaunchTemplates", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -904,9 +912,12 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplates(ctx context.Context,
 			continue
 		}
 		entry, err := s.kv.Get(ctx, k)
-		if err != nil {
-			slog.WarnContext(ctx, "DescribeLaunchTemplates: header read failed", "key", k, "err", err)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
+		}
+		if err != nil {
+			slog.ErrorContext(ctx, "DescribeLaunchTemplates: header read failed", "key", k, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		var h LaunchTemplateHeader
 		if err := json.Unmarshal(entry.Value(), &h); err != nil {
@@ -946,8 +957,8 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplates(ctx context.Context,
 }
 
 // parsePageToken checks only NextToken: the gateway checks the MaxResults range.
-func parsePageToken(maxResults *int64, nextToken *string) (paging.Request, error) {
-	req, err := paging.EC2{}.Parse(nil, nextToken, 0)
+func parsePageToken(scope string, maxResults *int64, nextToken *string) (paging.Request, error) {
+	req, err := paging.EC2{}.Parse(scope, nil, nextToken, 0)
 	req.Limit = int(aws.Int64Value(maxResults))
 	return req, err
 }
@@ -995,7 +1006,7 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplateVersions(ctx context.C
 		return nil, err
 	}
 
-	pageReq, err := parsePageToken(input.MaxResults, input.NextToken)
+	pageReq, err := parsePageToken("DescribeLaunchTemplateVersions", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -1024,7 +1035,7 @@ func (s *LaunchTemplateServiceImpl) DescribeLaunchTemplateVersions(ctx context.C
 
 	// Paging sorts by key, so only a paged request reorders explicit Versions.
 	var nextToken *string
-	if pageReq != (paging.Request{}) {
+	if pageReq.Limit > 0 || pageReq.From != "" {
 		versions, nextToken = paging.EC2Page(versions, func(v *ec2.LaunchTemplateVersion) string {
 			return fmt.Sprintf("%020d", aws.Int64Value(v.VersionNumber))
 		}, pageReq)

@@ -1,14 +1,16 @@
 package nats
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"text/template"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/spinifex/operator/admin"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -21,9 +23,9 @@ import (
 // ensures the test always validates the real template.
 func templatePath(t *testing.T) string {
 	t.Helper()
-	_, thisFile, _, ok := runtime.Caller(0)
-	require.True(t, ok)
-	return filepath.Join(filepath.Dir(thisFile), "..", "..", "..", "..", "spinifex", "operator", "cli", "templates", "nats.conf")
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	return filepath.Join(wd, "..", "..", "..", "..", "spinifex", "operator", "cli", "templates", "nats.conf")
 }
 
 // TestRenderedConfig_EnforcesAuth renders the production nats.conf template,
@@ -53,13 +55,13 @@ func TestRenderedConfig_EnforcesAuth(t *testing.T) {
 	f, err := os.Create(confPath)
 	require.NoError(t, err)
 
-	err = tmpl.Execute(f, map[string]any{
-		"BindIP":    "127.0.0.1",
-		"Node":      "test-node",
-		"NatsToken": token,
-		"DataDir":   tmpDir,
-		"LogDir":    tmpDir,
-		"ConfigDir": tmpDir,
+	err = tmpl.Execute(f, admin.ConfigSettings{
+		BindIP:    "127.0.0.1",
+		Node:      "test-node",
+		NatsToken: token,
+		DataDir:   tmpDir,
+		LogDir:    tmpDir,
+		ConfigDir: tmpDir,
 	})
 	f.Close()
 	require.NoError(t, err)
@@ -131,4 +133,86 @@ func TestNew_InvalidConfigType(t *testing.T) {
 	assert.Nil(t, svc)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid config type")
+}
+
+// TestRenderedConfig_RequiresTLS13 renders the clustered template, so the route
+// block is present, and checks that nats-server parses TLS 1.3 and the pinned
+// curves on both the client and the route listener. Then it proves the client
+// listener refuses a TLS 1.2 client.
+func TestRenderedConfig_RequiresTLS13(t *testing.T) {
+	tmpDir := t.TempDir()
+	admin.ShortenCertKeyBitsForTest(t, 2048)
+	caCertPath := filepath.Join(tmpDir, "ca.pem")
+	caKeyPath := filepath.Join(tmpDir, "ca.key")
+	require.NoError(t, admin.GenerateCACert(caCertPath, caKeyPath))
+	require.NoError(t, admin.GenerateSignedCert(filepath.Join(tmpDir, "server.pem"), filepath.Join(tmpDir, "server.key"), caCertPath, caKeyPath, []string{"127.0.0.1"}, nil))
+
+	raw, err := os.ReadFile(templatePath(t))
+	require.NoError(t, err)
+	tmpl, err := template.New("nats.conf").Parse(string(raw))
+	require.NoError(t, err)
+	confPath := filepath.Join(tmpDir, "nats.conf")
+	f, err := os.Create(confPath)
+	require.NoError(t, err)
+	err = tmpl.Execute(f, admin.ConfigSettings{
+		BindIP:        "127.0.0.1",
+		Node:          "test-node",
+		NatsToken:     "nats_test-secret-token-1234",
+		DataDir:       tmpDir,
+		LogDir:        tmpDir,
+		ConfigDir:     tmpDir,
+		ClusterBindIP: "127.0.0.1",
+		ClusterRoutes: []string{"127.0.0.1:4249"},
+		ClusterName:   "test-cluster",
+	})
+	f.Close()
+	require.NoError(t, err)
+
+	opts, err := server.ProcessConfigFile(confPath)
+	require.NoError(t, err)
+	require.NotNil(t, opts.TLSConfig, "client listener has no TLS config")
+	require.NotNil(t, opts.Cluster.TLSConfig, "route listener has no TLS config")
+	for name, cfg := range map[string]*tls.Config{"client": opts.TLSConfig, "cluster": opts.Cluster.TLSConfig} {
+		assert.Equal(t, uint16(tls.VersionTLS13), cfg.MinVersion, "%s listener MinVersion", name)
+		assert.Equal(t, tlsconfig.Curves, cfg.CurvePreferences, "%s listener curves", name)
+	}
+
+	// Serve the client port only; the route peer does not exist.
+	opts.Port = -1
+	opts.Cluster.Port = 0
+	opts.Cluster.Host = ""
+	opts.Routes = nil
+	opts.LogFile = ""
+	opts.HTTPHost = ""
+	opts.HTTPPort = 0
+	opts.JetStream = false
+	ns, err := server.NewServer(opts)
+	require.NoError(t, err)
+	ns.Start()
+	require.True(t, ns.ReadyForConnections(5*time.Second))
+	t.Cleanup(ns.Shutdown)
+
+	pool := x509Pool(t, caCertPath)
+	tok := nats.Token("nats_test-secret-token-1234")
+
+	_, err = nats.Connect(ns.ClientURL(), tok, nats.MaxReconnects(0),
+		nats.Secure(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}))
+	require.Error(t, err, "a TLS 1.2-only client must be refused")
+
+	nc, err := nats.Connect(ns.ClientURL(), tok, nats.MaxReconnects(0),
+		nats.Secure(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}))
+	require.NoError(t, err)
+	defer nc.Close()
+	state, err := nc.TLSConnectionState()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(tls.VersionTLS13), state.Version)
+}
+
+func x509Pool(t *testing.T, caCertPath string) *x509.CertPool {
+	t.Helper()
+	pem, err := os.ReadFile(caCertPath)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(pem))
+	return pool
 }

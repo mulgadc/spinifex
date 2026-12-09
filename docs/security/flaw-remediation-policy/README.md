@@ -68,9 +68,9 @@ Sections map to the three scored objectives: [§1](#1-identification) names the 
 |--------|-----------|----------|
 | Dependabot security updates | Immediate — raised as soon as GitHub links an advisory to a dependency | Go modules, GitHub Actions, UI npm packages |
 | Dependabot version updates | Weekly | Routine version bumps (non-security) |
-| `govulncheck` (CI `lint_and_security` job) | Every PR and push to `main` | Go stdlib + module CVEs reachable in the binary |
+| `govulncheck` (CI `Lint and Govulncheck` job) | Every PR into `main` or `dev`, and every push to `main` or `dev` that changes Go code | Go stdlib + module CVEs reachable in the binary |
 | GitHub Security Advisories | Continuous | `mulgadc/spinifex`, `mulgadc/predastore`, `mulgadc/viperblock` |
-| Third-party reports (sensitive) | Ad hoc | [GitHub private vulnerability reporting](https://github.com/mulgadc/spinifex/security/advisories/new) |
+| Third-party reports (sensitive) | Ad hoc | [GitHub private vulnerability reporting](https://github.com/mulgadc/spinifex/security/advisories/new) or email to `security@mulgadc.com` |
 | Third-party reports (non-sensitive) | Ad hoc | Public GitHub issue, labelled `security` |
 | Internal discovery | Ad hoc | Review, audit, red team, incident response |
 

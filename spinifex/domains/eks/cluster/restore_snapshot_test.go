@@ -120,8 +120,8 @@ func restoreSnapshotFixtureMeta(name string) *ClusterMeta {
 	tmpl.PredastoreSecretKey = ""
 
 	meta := sampleClusterMeta(name)
-	meta.NLBTargetGroupArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + ClusterTargetGroupName(name) + "/tg-001"
-	meta.KonnTargetGroupArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + ClusterTargetGroupName(name) + "-konn/tg-002"
+	meta.NLBTargetGroupArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + ClusterTargetGroupName(testAccountID, name) + "/tg-001"
+	meta.KonnTargetGroupArn = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/" + ClusterTargetGroupName(testAccountID, name) + "-konn/tg-002"
 	meta.ControlPlaneTemplate = &tmpl
 	meta.ControlPlaneNodes = []ControlPlaneNode{{
 		NodeID:     "node-old",

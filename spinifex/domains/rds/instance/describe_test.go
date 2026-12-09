@@ -1,7 +1,9 @@
 package instance
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/rds"
@@ -438,4 +440,38 @@ func TestProjectDBInstance_ReportsTheParameterGroupApplyStatus(t *testing.T) {
 	rec.ParameterApplyFailed = false
 	rec.ParametersRolledBack = true
 	assert.Equal(t, "failed-to-apply", statusOf(rec))
+}
+
+// The account-termination reaper walks every page, and each page re-reads the
+// whole inventory, so this measures that walk at 1000 instances.
+func TestDescribeDBInstances_WalksAThousandInstancesInTenPages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("seeds 1000 records")
+	}
+	h := newCreateHarness(t, "")
+	rec := seedCreated(t, h, "db-0000")
+	kv, err := h.svc.bucket(t.Context(), testAccountID)
+	require.NoError(t, err)
+	const total = 1000
+	for i := 1; i < total; i++ {
+		rec.DBInstanceIdentifier = fmt.Sprintf("db-%04d", i)
+		require.NoError(t, putJSON(t.Context(), kv, DBInstanceKey(rec.DBInstanceIdentifier), rec))
+	}
+
+	start := time.Now()
+	var seen, pages int
+	input := &rds.DescribeDBInstancesInput{}
+	for {
+		out, err := h.svc.DescribeDBInstances(t.Context(), input, testAccountID)
+		require.NoError(t, err)
+		pages++
+		seen += len(out.DBInstances)
+		if out.Marker == nil {
+			break
+		}
+		input.Marker = out.Marker
+	}
+	t.Logf("walked %d instances in %d pages in %d ms", seen, pages, time.Since(start).Milliseconds())
+	assert.Equal(t, total, seen)
+	assert.Equal(t, total/defaultMaxRecords, pages)
 }

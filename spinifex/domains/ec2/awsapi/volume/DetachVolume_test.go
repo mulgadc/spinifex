@@ -118,6 +118,7 @@ func TestDetachVolume_ForceFallsBackWhenTheInstanceIsGone(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	replyAsNode(t, nc, "ec2.DescribeStoppedInstances", "", []byte(`{}`))
 	require.NoError(t, nc.Flush())
 
 	// No subscriber on ec2.cmd.i-gone, which is exactly a terminated instance.
@@ -130,6 +131,9 @@ func TestDetachVolume_ForceFallsBackWhenTheInstanceIsGone(t *testing.T) {
 
 	assert.Equal(t, "detached", aws.StringValue(out.State))
 	assert.Contains(t, string(forced), "vol-orphan", "the force detach must name the volume")
+	var sent ec2.DetachVolumeInput
+	require.NoError(t, json.Unmarshal(forced, &sent))
+	assert.Equal(t, "i-gone", aws.StringValue(sent.InstanceId), "a volume attached elsewhere must not be cleared")
 }
 
 // TestDetachVolume_WithoutForceStillReportsTheMissingInstance guards the other
@@ -145,6 +149,7 @@ func TestDetachVolume_WithoutForceStillReportsTheMissingInstance(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	replyAsNode(t, nc, "ec2.DescribeStoppedInstances", "", []byte(`{}`))
 	require.NoError(t, nc.Flush())
 
 	_, err = DetachVolume(context.Background(), &ec2.DetachVolumeInput{
@@ -196,6 +201,7 @@ func TestVolumeAttachment_DaemonMessageReachesTheCaller(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	replyAsNode(t, nc, "ec2.DescribeStoppedInstances", "", []byte(`{}`))
 	require.NoError(t, nc.Flush())
 
 	_, attachErr := AttachVolume(context.Background(), &ec2.AttachVolumeInput{

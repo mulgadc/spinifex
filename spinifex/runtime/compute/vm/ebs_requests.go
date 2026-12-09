@@ -33,6 +33,12 @@ type EBSRequest struct {
 	// of NBDURI and BlockDevice may be set.
 	BlockDevice    string `json:"BlockDevice,omitempty"`
 	BlockSizeBytes uint64 `json:"BlockSizeBytes,omitempty"`
+	// ExportLabel is the SELinux label the export owner gives this mount's
+	// socket or device. It holds for one mount only, so it is not persisted.
+	ExportLabel string `json:"-" mapstructure:"-"`
+	// Detaching marks a mapping whose detach began, so the guest may no
+	// longer hold the disk. It lives in memory only and is never saved.
+	Detaching bool `json:"-"`
 }
 
 // volumeExportKind is how a volume's backing store reaches QEMU.

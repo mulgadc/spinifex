@@ -55,7 +55,10 @@ func DetachVolume(ctx context.Context, input *ec2.DetachVolumeInput, natsConn *n
 		}, accountID)
 		if err != nil {
 			slog.ErrorContext(ctx, "DetachVolume: failed to describe volume", "volumeId", volumeID, "err", err)
-			return output, errors.New(awserrors.ErrorInvalidVolumeNotFound)
+			if _, ok := awserrors.ResolveErrorCode(err); ok {
+				return output, err
+			}
+			return output, errors.New(awserrors.ErrorServerInternal)
 		}
 		if len(descOutput.Volumes) == 0 {
 			return output, errors.New(awserrors.ErrorInvalidVolumeNotFound)
@@ -76,7 +79,11 @@ func DetachVolume(ctx context.Context, input *ec2.DetachVolumeInput, natsConn *n
 
 	// The shared record decides: a stopped instance has no QMP to unplug from,
 	// so its record is edited first and the volume released after.
-	if isStoppedInstance(ctx, instanceID, natsConn, accountID) {
+	stopped, err := isStoppedInstance(ctx, instanceID, natsConn, accountID)
+	if err != nil {
+		return output, err
+	}
+	if stopped {
 		return detachFromStopped(ctx, natsConn, accountID, volumeID, instanceID, device)
 	}
 
@@ -150,7 +157,7 @@ const detachFromStoppedSubject = "ec2.DetachVolumeFromStopped"
 // the caller stating that no clean guest unmount is expected.
 func forceDetach(ctx context.Context, natsConn *nats.Conn, accountID, volumeID, instanceID string) (ec2.VolumeAttachment, error) {
 	attachment, err := natsmsg.NATSRequest[ec2.VolumeAttachment](ctx, natsConn, forceDetachSubject,
-		&ec2.DetachVolumeInput{VolumeId: &volumeID, Force: aws.Bool(true)}, 30*time.Second, accountID)
+		&ec2.DetachVolumeInput{VolumeId: &volumeID, InstanceId: &instanceID, Force: aws.Bool(true)}, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "DetachVolume: force detach failed", "volumeId", volumeID, "instanceId", instanceID, "err", err)
 		return ec2.VolumeAttachment{}, err
@@ -177,7 +184,7 @@ func detachFromStopped(ctx context.Context, natsConn *nats.Conn, accountID, volu
 		return ec2.VolumeAttachment{}, err
 	}
 	attachment, err := natsmsg.NATSRequest[ec2.VolumeAttachment](ctx, natsConn, forceDetachSubject,
-		&ec2.DetachVolumeInput{VolumeId: &volumeID, Force: aws.Bool(true)}, 30*time.Second, accountID)
+		&ec2.DetachVolumeInput{VolumeId: &volumeID, InstanceId: &instanceID, Force: aws.Bool(true)}, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "DetachVolume: release after record edit failed", "volumeId", volumeID, "instanceId", instanceID, "err", err)
 		return ec2.VolumeAttachment{}, err

@@ -1664,6 +1664,43 @@ func TestUpdateENIPublicIP_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "eni-missing")
 }
 
+// A start writes and clears the ENI's address only over the address it
+// expects, so an Elastic IP another request stamped is kept.
+func TestSwapENIPublicIP_WritesOnlyOverTheExpectedAddress(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	vpcId := createTestVPC(t, svc, "10.0.0.0/16")
+	subnetId := createTestSubnet(t, svc, vpcId, "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+	ctx := context.Background()
+	publicIP := func() string {
+		rec, err := svc.GetENIRecord(testAccountID, eniId)
+		require.NoError(t, err)
+		return rec.PublicIpAddress
+	}
+
+	swapped, err := svc.SwapENIPublicIP(ctx, testAccountID, eniId, "", "203.0.113.20", "wan")
+	require.NoError(t, err)
+	assert.True(t, swapped)
+	assert.Equal(t, "203.0.113.20", publicIP())
+
+	require.NoError(t, svc.UpdateENIPublicIP(testAccountID, eniId, "198.51.100.9", "wan"))
+	swapped, err = svc.SwapENIPublicIP(ctx, testAccountID, eniId, "203.0.113.20", "", "")
+	require.NoError(t, err)
+	assert.False(t, swapped)
+	assert.Equal(t, "198.51.100.9", publicIP(), "a clear for another address removed the Elastic IP")
+
+	swapped, err = svc.SwapENIPublicIP(ctx, testAccountID, eniId, "", "203.0.113.21", "wan")
+	require.NoError(t, err)
+	assert.False(t, swapped)
+	assert.Equal(t, "198.51.100.9", publicIP(), "a start wrote over the Elastic IP")
+
+	swapped, err = svc.SwapENIPublicIP(ctx, testAccountID, eniId, "198.51.100.9", "", "")
+	require.NoError(t, err)
+	assert.True(t, swapped)
+	assert.Empty(t, publicIP())
+}
+
 // AWS checks the attribute combination before it looks the interface up, and
 // its order of names is unstable, so only the names are asserted.
 func TestModifyNetworkInterfaceAttribute_MultipleAttributes(t *testing.T) {

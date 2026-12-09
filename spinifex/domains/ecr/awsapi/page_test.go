@@ -79,6 +79,21 @@ func TestDescribeImages_PagesByDigest(t *testing.T) {
 	assert.Equal(t, []string{"sha256:a", "sha256:b", "sha256:c"}, seen)
 }
 
+func TestListImages_RefusesATokenFromDescribeImages(t *testing.T) {
+	catalog := fakeImageCatalog{records: []ecrregistry.ImageRecord{
+		{Digest: "sha256:a", Tags: []string{"v1"}}, {Digest: "sha256:b", Tags: []string{"v2"}},
+	}}
+	described, err := DescribeImages(context.Background(), catalog, "123456789012", []byte(`{"repositoryName":"team/app","maxResults":1}`))
+	require.NoError(t, err)
+	require.NotNil(t, described.NextToken)
+
+	_, err = ListImages(context.Background(), catalog, "123456789012",
+		[]byte(`{"repositoryName":"team/app"`+tokenField(*described.NextToken)+`}`))
+	code, _, ok := awserrors.ResolveErrorDetail(err)
+	require.True(t, ok, "err = %v", err)
+	assert.Equal(t, awserrors.ErrorECRInvalidParameter, code)
+}
+
 func TestListImages_PagesAfterTagStatusFilter(t *testing.T) {
 	// sha256:a is untagged and sorts first, so a page cut before the filter
 	// would return a short first page.

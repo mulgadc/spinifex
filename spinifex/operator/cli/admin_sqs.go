@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -122,6 +123,29 @@ func ensureSQSWorkerRemote(ctx context.Context, target adminTarget, node, instan
 func callSpinifexAction(ctx context.Context, target adminTarget, form url.Values, out any) error {
 	return signedPost(ctx, target, "/", "application/x-www-form-urlencoded; charset=utf-8",
 		[]byte(form.Encode()), decodeQueryError, out)
+}
+
+// decodeQueryError reads the EC2-shaped XML error envelope the gateway returns
+// for spinifex actions. Any other body is reported verbatim.
+func decodeQueryError(statusCode int, payload []byte) error {
+	var body struct {
+		Errors struct {
+			Error struct {
+				Code    string `xml:"Code"`
+				Message string `xml:"Message"`
+			} `xml:"Error"`
+		} `xml:"Errors"`
+		RequestID string `xml:"RequestID"`
+	}
+	if err := xml.Unmarshal(payload, &body); err != nil || body.Errors.Error.Code == "" {
+		return fmt.Errorf("gateway returned HTTP %d: %s", statusCode, payload)
+	}
+	return &adminError{
+		Code:       body.Errors.Error.Code,
+		Message:    body.Errors.Error.Message,
+		RequestID:  body.RequestID,
+		StatusCode: statusCode,
+	}
 }
 
 func renderSQSWorkerEnsure(w io.Writer, out *sqsWorkerEnsureOutput) {

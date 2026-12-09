@@ -248,8 +248,10 @@ func New(cfg Config) (Reconciler, error) {
 		return nil, errors.New("reconcile: Topology manager required")
 	case cfg.NodeHostname == "":
 		return nil, errors.New("reconcile: NodeHostname required")
-	case cfg.NLB != nil && (cfg.NLB.Source == nil || cfg.NLB.Observer == nil):
-		return nil, errors.New("reconcile: NLB stage needs a source and an observer")
+	case cfg.NLB != nil && (cfg.NLB.Source == nil || (cfg.NLB.Observer == nil && cfg.NLB.Writer == nil)):
+		return nil, errors.New("reconcile: NLB stage needs a source and an observer or a writer")
+	case cfg.NLB != nil && (cfg.NLB.Withdrawals == nil) != (cfg.NLB.Unpublisher == nil):
+		return nil, errors.New("reconcile: NLB withdrawal needs both a withdrawal source and an unpublisher")
 	}
 	dnsServer := cfg.DNSServer
 	if dnsServer == "" {

@@ -5,22 +5,22 @@ package preflightgate_test
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
-// scriptPath resolves scripts/run-gate.sh relative to this test file, so the
-// test does not depend on the working directory.
+// scriptPath resolves scripts/run-gate.sh from the package directory, which is
+// the working directory of go test.
 func scriptPath(t *testing.T) string {
 	t.Helper()
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return filepath.Join(filepath.Dir(thisFile), "..", "..", "scripts", "run-gate.sh")
+	return filepath.Join(wd, "..", "..", "scripts", "run-gate.sh")
 }
 
 func runGate(t *testing.T, args ...string) (string, int) {

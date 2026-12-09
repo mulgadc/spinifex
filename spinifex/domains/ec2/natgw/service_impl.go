@@ -38,7 +38,13 @@ type NatGatewayServiceImpl struct {
 	subnetKV       jetstream.KeyValue
 	vpcKV          jetstream.KeyValue
 	natsConn       *nats.Conn
+	// publicRefusal, when set, refuses public gateways: the cluster has no public IP pool.
+	publicRefusal error
 }
+
+// RefusePublic makes CreateNatGateway return err; the gateway already refuses private ones.
+// Call it before the service serves requests.
+func (s *NatGatewayServiceImpl) RefusePublic(err error) { s.publicRefusal = err }
 
 // NewNatGatewayServiceImplWithNATS creates a NAT Gateway service.
 func NewNatGatewayServiceImplWithNATS(ctx context.Context, natsConn *nats.Conn) (*NatGatewayServiceImpl, error) {
@@ -115,6 +121,9 @@ func getOrCreateDeletedBucket(ctx context.Context, js jetstream.KeyValueManager)
 
 // CreateNatGateway creates a NAT Gateway in a public subnet with an EIP.
 func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2.CreateNatGatewayInput, accountID string) (*ec2.CreateNatGatewayOutput, error) {
+	if s.publicRefusal != nil {
+		return nil, s.publicRefusal
+	}
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -128,7 +137,10 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 	// Validate subnet exists and get its VPC
 	subnetEntry, err := s.subnetKV.Get(ctx, kvstore.AccountKey(accountID, subnetID))
 	if err != nil {
-		return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var subnetRecord ec2vpc.SubnetRecord
 	if err := json.Unmarshal(subnetEntry.Value(), &subnetRecord); err != nil {
@@ -138,7 +150,10 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 	// Validate EIP exists and is not already associated
 	eipEntry, err := s.eipKV.Get(ctx, kvstore.AccountKey(accountID, allocID))
 	if err != nil {
-		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidElasticIpIDNotFound, "elasticIp", allocID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidElasticIpIDNotFound, "elasticIp", allocID)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var eipRecord ec2eip.EIPRecord
 	if err := json.Unmarshal(eipEntry.Value(), &eipRecord); err != nil {
@@ -452,7 +467,7 @@ var describeNatGatewaysValidFilters = map[string]bool{
 // DescribeNatGateways lists NAT Gateways, optionally filtered.
 func (s *NatGatewayServiceImpl) DescribeNatGateways(ctx context.Context, input *ec2.DescribeNatGatewaysInput, accountID string) (*ec2.DescribeNatGatewaysOutput, error) {
 	// The gateway refuses an out-of-range MaxResults with this action's own text.
-	pageReq, err := paging.EC2{}.Parse(nil, input.NextToken, 0)
+	pageReq, err := paging.EC2{}.Parse("DescribeNatGateways", nil, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

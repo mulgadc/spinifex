@@ -356,6 +356,12 @@ func (s *Store) ListPublished(ctx context.Context) (map[string]PublishedZone, er
 	return out, nil
 }
 
+// GetPublished returns what was last written for apex, or kvstore.ErrNotFound.
+func (s *Store) GetPublished(ctx context.Context, apex string) (*PublishedZone, error) {
+	p, _, err := s.publish.Get(ctx, keyPrefixPublish+apex)
+	return p, err
+}
+
 // SetPublished records what was written for p.Apex.
 func (s *Store) SetPublished(ctx context.Context, p *PublishedZone) error {
 	return s.publish.Set(ctx, keyPrefixPublish+p.Apex, p)

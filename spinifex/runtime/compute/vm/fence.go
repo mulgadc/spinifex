@@ -136,6 +136,7 @@ func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason str
 				Message: aws.String(reason),
 			}
 		}
+		v.fenceSettling.Store(true)
 	})
 	if skip {
 		slog.InfoContext(ctx, "Fence: instance already in a terminal state",
@@ -146,16 +147,27 @@ func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason str
 	if err := m.transitionWithPrecheck(instance, StateError); err != nil {
 		slog.ErrorContext(ctx, "FenceVolume transition failed", "instanceId", instance.ID, "err", err)
 		if m.Status(instance) != StateError {
+			m.Inspect(instance, func(v *VM) { v.fenceSettling.Store(false) })
 			return instance.ID
 		}
 	}
 	slog.ErrorContext(ctx, msg, append([]any{"instanceId", instance.ID, "reason", reason}, attrs...)...)
 
 	m.goroutineWg.Go(func() {
-		m.killFencedQEMU(ctx, instance)
+		_, exited := m.stopFencedQEMU(ctx, instance)
 		m.dropUEFIWriter(instance.ID, "fence", true)
 		cleanupTaps(instance)
-		m.Inspect(instance, func(v *VM) { v.LastNode = m.deps.NodeID })
+		// A process not shown gone keeps its charge, which a start or terminate settles.
+		if exited {
+			m.deallocateResources(instance)
+		}
+		m.Inspect(instance, func(v *VM) {
+			v.LastNode = m.deps.NodeID
+			if exited {
+				v.CapacityReservationId = ""
+			}
+			v.fenceSettling.Store(false)
+		})
 		if err := m.writeRunningState(); err != nil {
 			slog.ErrorContext(ctx, "FenceVolume: failed to persist state after fencing",
 				"instanceId", instance.ID, "err", err)
@@ -172,34 +184,42 @@ const fencedQEMUKillTimeout = 10 * time.Second
 // graceful shutdown has nothing to flush to, and while it waits the guest's taps
 // and process outlive its ownership as a survivor starts it again.
 func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
-	pid, err := hostprocess.ReadPidFile(instance.ID)
+	stopped, _ := m.stopFencedQEMU(ctx, instance)
+	return stopped
+}
+
+// stopFencedQEMU is killFencedQEMU that also reports whether the PID file
+// proves the exit. An answered quit without a PID file stops the guest but
+// proves nothing, since the process can still be running.
+func (m *Manager) stopFencedQEMU(ctx context.Context, instance *VM) (stopped, exited bool) {
+	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err != nil || pid <= 0 {
 		// No PID to kill, so ask QEMU itself; quit skips the guest's shutdown.
 		// Without a PID, only an answered quit shows the guest is going.
 		if instance.QMPClient == nil || instance.QMPClient.Conn == nil {
 			slog.WarnContext(ctx, "Fence: no PID file and no QMP connection, so the guest cannot be shown stopped",
 				"instanceId", instance.ID)
-			return false
+			return false, false
 		}
 		if _, qerr := sendQMPCommandWithTimeout(ctx, instance.QMPClient,
 			qmp.QMPCommand{Execute: "quit"}, instance.ID, qmpCommandTimeout); qerr != nil {
 			slog.WarnContext(ctx, "FenceVolume: QMP quit failed (VM may already be stopped)",
 				"instanceId", instance.ID, "err", qerr)
-			return false
+			return false, false
 		}
-		return true
+		return true, false
 	}
 	if hostprocess.ProcessExited(pid) {
-		_ = hostprocess.RemovePidFile(instance.ID)
-		return true
+		_ = hostprocess.RemoveGuestPid(instance.ID)
+		return true, true
 	}
 	if err := hostprocess.ForceKillProcess(pid, fencedQEMUKillTimeout); err != nil {
 		slog.ErrorContext(ctx, "FenceVolume: failed to kill the fenced guest",
 			"instanceId", instance.ID, "pid", pid, "err", err)
-		return false
+		return false, false
 	}
-	_ = hostprocess.RemovePidFile(instance.ID)
-	return true
+	_ = hostprocess.RemoveGuestPid(instance.ID)
+	return true, true
 }
 
 // instanceUsingVolume returns the local instance holding volumeID, or nil. The

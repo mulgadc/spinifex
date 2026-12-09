@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUnmarshalJsonPayload(t *testing.T) {
@@ -127,16 +128,6 @@ func TestValidateErrorPayload(t *testing.T) {
 			payload:     `{"ReservationId":"r-123","Instances":[]}`,
 			expectError: false,
 		},
-		{
-			name:        "Empty payload",
-			payload:     `{}`,
-			expectError: true, // Empty payload treated as error by ValidateErrorPayload
-		},
-		{
-			name:        "Invalid JSON",
-			payload:     `{invalid}`,
-			expectError: true,
-		},
 	}
 
 	for _, tt := range tests {
@@ -144,13 +135,9 @@ func TestValidateErrorPayload(t *testing.T) {
 			responseError, err := ValidateErrorPayload([]byte(tt.payload))
 
 			if tt.expectError {
-				if tt.expectedCode != "" {
-					// Check for specific error code
-					assert.Error(t, err)
-					if responseError.Code != nil {
-						assert.Equal(t, tt.expectedCode, *responseError.Code)
-					}
-				}
+				require.Error(t, err)
+				require.NotNil(t, responseError.Code)
+				assert.Equal(t, tt.expectedCode, *responseError.Code)
 			} else {
 				// No error expected
 				assert.NoError(t, err)

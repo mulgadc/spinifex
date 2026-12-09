@@ -1,0 +1,1 @@
+import{M as e,ut as t}from"./fetch-http-handler-CSO04FSh.js";import{Ma as n}from"./aws-client-Zro8CV-4.js";var r=e(n,`AmazonBedrockFrontendService`,`BedrockRuntimeClient`,t),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 
@@ -81,6 +82,10 @@ func TestValidateMaxResults_EveryRangeAtBothBounds(t *testing.T) {
 			{4, awserrors.ErrorInvalidParameter, "1 validation error detected: Value '4' at 'maxResults' failed to satisfy constraint: Member must have value greater than or equal to 5"},
 			{1001, awserrors.ErrorInvalidParameter, "1 validation error detected: Value '1001' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 1000"},
 		}},
+		"DescribeTags": {[]int64{5, 1000}, []refusal{
+			{4, awserrors.ErrorInvalidParameterValue, "Value ( 4 ) for parameter maxResults is invalid. Expecting a value greater than 5."},
+			{1001, awserrors.ErrorInvalidParameterValue, "Value ( 1001 ) for parameter maxResults is invalid. Expecting a value less than 1000."},
+		}},
 		"DescribePrincipalIdFormat": {[]int64{1, 1000}, []refusal{
 			{0, awserrors.ErrorInvalidParameterValue, "Value ( 0 ) for parameter maxResults is invalid. Expecting a value between 1 and 1000."},
 			{1001, awserrors.ErrorInvalidParameterValue, "Value ( 1001 ) for parameter maxResults is invalid. Expecting a value between 1 and 1000."},
@@ -105,4 +110,15 @@ func TestValidateMaxResults_EveryRangeAtBothBounds(t *testing.T) {
 			testutil.RequireAWSError(t, validateMaxResults(action, withMaxResults(action, r.n)), r.code, r.msg)
 		}
 	}
+}
+
+// AWS caps a DescribeVpcEndpoints MaxResults above 1000 instead of refusing
+// it, so the gateway must pass the query value through to the service.
+func TestValidateMaxResults_PassesDescribeVpcEndpointsAbove1000(t *testing.T) {
+	handler, ok := ec2Actions["DescribeVpcEndpoints"]
+	require.True(t, ok)
+	input, err := handler.parse(map[string]string{"Action": "DescribeVpcEndpoints", "MaxResults": "2000"})
+	require.NoError(t, err)
+	require.Equal(t, int64(2000), aws.Int64Value(input.(*ec2.DescribeVpcEndpointsInput).MaxResults))
+	assert.NoError(t, validateMaxResults("DescribeVpcEndpoints", input))
 }

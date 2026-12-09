@@ -357,12 +357,6 @@ func TestGetRootUser(t *testing.T) {
 	require.EqualError(t, err, awserrors.ErrorInternalError)
 }
 
-func TestListUsers(t *testing.T) {
-	svc := &stubIAMService{}
-	_, err := ListUsers(testAccountID, &iam.ListUsersInput{}, svc)
-	require.NoError(t, err)
-}
-
 func TestDeleteUser(t *testing.T) {
 	svc := &stubIAMService{}
 	tests := []struct {
@@ -671,12 +665,6 @@ func TestListPolicyVersions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestListPolicies(t *testing.T) {
-	svc := &stubIAMService{}
-	_, err := ListPolicies(testAccountID, &iam.ListPoliciesInput{}, svc)
-	require.NoError(t, err)
 }
 
 func TestDeletePolicy(t *testing.T) {

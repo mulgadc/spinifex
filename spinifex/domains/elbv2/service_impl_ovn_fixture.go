@@ -125,13 +125,16 @@ func (s *ELBv2ServiceImpl) createOVNFixtureLoadBalancer(ctx context.Context, inp
 	}
 	want := &LoadBalancerRecord{Type: LoadBalancerTypeNetwork, Scheme: SchemeInternal, Subnets: []string{subnetID}, SecurityGroups: groups, Tags: tags}
 
-	existing, err := s.ovn.owners.GetSealed(ctx, name, accountID)
+	existing, err := s.ovn.owners.GetSealedOwner(ctx, name, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: fixture name read failed", "name", name, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	if existing != nil && existing.Deleting {
+		return nil, errDuplicateLoadBalancerName(name)
+	}
 	if existing != nil {
-		return ovnFixtureRetry(existing, want, name)
+		return ovnFixtureRetry(existing.Root, want, name)
 	}
 
 	subnet, _, err := s.ovn.parents.Subnet(ctx, accountID, subnetID)
@@ -231,13 +234,13 @@ func ovnFixtureToSDK(r *LoadBalancerRecord) *elbv2.LoadBalancer {
 }
 
 // describeOVNFixtureLoadBalancer resolves exactly one load balancer ARN to its
-// sealed root by point reads. The caller already refuses pagination with ARNs.
+// active root by point reads. The caller already refuses pagination with ARNs.
 func (s *ELBv2ServiceImpl) describeOVNFixtureLoadBalancer(ctx context.Context, input *elbv2.DescribeLoadBalancersInput, accountID string) (*elbv2.DescribeLoadBalancersOutput, error) {
 	if len(input.Names) > 0 || len(input.LoadBalancerArns) != 1 {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Specify exactly one load balancer ARN")
 	}
 	arn := aws.StringValue(input.LoadBalancerArns[0])
-	root, err := s.ovn.owners.GetSealedByArn(ctx, arn, s.region, accountID)
+	root, err := s.ovn.owners.GetActiveByArn(ctx, arn, s.region, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "DescribeLoadBalancers: fixture root read failed", "arn", arn, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -248,16 +251,21 @@ func (s *ELBv2ServiceImpl) describeOVNFixtureLoadBalancer(ctx context.Context, i
 	return &elbv2.DescribeLoadBalancersOutput{LoadBalancers: []*elbv2.LoadBalancer{ovnFixtureToSDK(root)}}, nil
 }
 
-// refuseOVNFixtureDelete refuses deletion of a sealed root: its data path and
-// parent release are not built yet. Other ARNs take the existing delete path.
-func (s *ELBv2ServiceImpl) refuseOVNFixtureDelete(ctx context.Context, arn, accountID string) error {
-	root, err := s.ovn.owners.GetSealedByArn(ctx, arn, s.region, accountID)
-	if err != nil {
-		slog.ErrorContext(ctx, "DeleteLoadBalancer: fixture root read failed", "arn", arn, "err", err)
-		return errors.New(awserrors.ErrorServerInternal)
+// deleteOVNFixtureLoadBalancer marks the sealed owner of arn for deletion and
+// keeps its name, parents, address and snapshot. handled is false for an ARN
+// with no sealed owner, which takes the existing delete path.
+func (s *ELBv2ServiceImpl) deleteOVNFixtureLoadBalancer(ctx context.Context, arn, accountID string) (handled bool, err error) {
+	owner, err := s.ovn.owners.MarkDeleting(ctx, arn, s.region, accountID)
+	switch {
+	case errors.Is(err, errFixtureProtected):
+		return true, awserrors.Errorf(awserrors.ErrorOperationNotPermitted,
+			"Load balancer '%s' cannot be deleted because deletion protection is enabled", arn)
+	case err != nil:
+		slog.ErrorContext(ctx, "DeleteLoadBalancer: fixture deletion mark failed", "arn", arn, "err", err)
+		return true, errors.New(awserrors.ErrorServerInternal)
+	case owner == nil:
+		return false, nil
 	}
-	if root != nil {
-		return awserrors.Errorf(awserrors.ErrorOperationNotPermitted, "Load balancer '%s' cannot be deleted yet", arn)
-	}
-	return nil
+	slog.InfoContext(ctx, "DeleteLoadBalancer accepted", "lbArn", arn, "ownerRevision", owner.OwnerRevision, "realization", realizationOVN, "accountID", accountID)
+	return true, nil
 }

@@ -75,11 +75,11 @@ func (r *getLifecyclePreviewRequest) parse(body []byte) (paging.Request, error) 
 	if r.Filter != nil && r.Filter.TagStatus != "" && !slices.Contains(TagStatusValues, r.Filter.TagStatus) {
 		return paging.Request{}, EnumValueError("filter.tagStatus", TagStatusValues...)
 	}
-	from, err := paging.DecodeToken(aws.StringValue(r.NextToken))
+	req, err := paging.NewRequest("GetLifecyclePolicyPreview", int(limit), aws.StringValue(r.NextToken))
 	if err != nil {
 		return paging.Request{}, awserrors.Errorf(awserrors.ErrorECRInvalidParameter, "Invalid parameter at 'nextToken': the token is not valid")
 	}
-	return paging.Request{Limit: int(limit), From: from}, nil
+	return req, nil
 }
 
 // wants reports whether expiry passes the imageIds and filter.tagStatus members.

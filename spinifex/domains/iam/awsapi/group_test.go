@@ -60,12 +60,6 @@ func TestGetGroup(t *testing.T) {
 	}
 }
 
-func TestListGroups(t *testing.T) {
-	svc := &stubIAMService{}
-	_, err := ListGroups(testAccountID, &iam.ListGroupsInput{}, svc)
-	require.NoError(t, err)
-}
-
 func TestDeleteGroup(t *testing.T) {
 	svc := &stubIAMService{}
 	tests := []struct {

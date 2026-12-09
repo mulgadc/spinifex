@@ -493,3 +493,30 @@ func TestBuildArgs_ReadOnlyOmittedByDefault(t *testing.T) {
 		t.Errorf("-r must be absent unless ReadOnly is set, got: %v", args)
 	}
 }
+
+// An older plugin refuses an unknown parameter, so fallback_hosts is sent
+// only when there is a list to send.
+func TestBuildArgs_FallbackHosts(t *testing.T) {
+	base := NBDKitConfig{Socket: "/tmp/nbd.sock", PidFile: "/tmp/nbd.pid", PluginPath: "/plugin.so"}
+
+	with := base
+	with.FallbackHosts = []string{"https://10.10.8.4:8443", "https://192.168.1.14:8443"}
+	args, err := with.buildArgs()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "fallback_hosts=https://10.10.8.4:8443,https://192.168.1.14:8443"
+	if slices.Index(args, want) < 0 {
+		t.Errorf("expected %q in args, got: %v", want, args)
+	}
+
+	args, err = base.buildArgs()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "fallback_hosts") {
+			t.Errorf("fallback_hosts must be absent when the list is empty, got: %q", arg)
+		}
+	}
+}

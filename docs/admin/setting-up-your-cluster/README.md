@@ -1,7 +1,7 @@
 ---
 title: "Setting Up Your Cluster"
 seoTitle: "Set Up Your First Spinifex Cluster — Spinifex Docs"
-description: "Import an AMI and the RDS, ECS and EKS base images, create an SSH key pair and a VPC with a public subnet, then launch your first EC2 instance on a fresh Spinifex cluster."
+description: "Import an AMI and the RDS, ECS and EKS base images, create an SSH key pair and a VPC with a public subnet, then launch your first EC2 instance on a new cluster."
 category: "Admin"
 tags:
   - setup
@@ -38,8 +38,6 @@ resources:
 
 This guide walks through the first steps on a freshly installed cluster: importing an AMI and the system base images RDS, ECS and EKS need, creating an SSH key and a VPC with a public subnet, launching an instance, and connecting to it.
 
-## Instructions
-
 ## Prerequisites
 
 - Spinifex installed and running — see [Single-Node Install](/docs/install), [Multi-Node Install](/docs/install-multi-node), or [Source Install](/docs/install-source)
@@ -48,6 +46,8 @@ This guide walks through the first steps on a freshly installed cluster: importi
 ```bash
 export AWS_PROFILE=spinifex
 ```
+
+## Instructions
 
 ## 1. Import an AMI
 
@@ -356,7 +356,7 @@ https://YOUR_NODE_IP:3000
 On first load, your browser will show a TLS warning — Spinifex generates a self-signed certificate at install time. This is expected.
 
 1. Accept the warning to reach the login page (exact wording varies by browser — e.g. Chrome: _Advanced → Proceed to ..._, Firefox: _Advanced → Accept the Risk and Continue_).
-2. On the login page, click **Download Certificate** and save `spinifex-ca.pem` to your machine.
+2. On the login page, click **Download CA Certificate** and save `spinifex-ca.pem` to your machine.
 3. Install the certificate as a **trusted root** on your workstation, following the steps for your platform below.
 4. Restart your browser and reload `https://YOUR_NODE_IP:3000`. The padlock should now show a valid certificate.
 

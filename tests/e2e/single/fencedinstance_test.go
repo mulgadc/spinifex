@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/tests/e2e/harness"
 	"github.com/nats-io/nats.go/jetstream"
@@ -25,6 +26,11 @@ const (
 
 	// fenceForgedOwner names no node, so the holder reads the entry as taken.
 	fenceForgedOwner = "e2e-fence-forged-owner"
+
+	// The fence shows stopped before its kill of QEMU ends, and a detach is
+	// refused until the guest is gone. The kill is bounded at 10s.
+	fencedDetachTimeout = 30 * time.Second
+	fencedDetachPoll    = 500 * time.Millisecond
 
 	// The holder renews every 10s and fences on the first refused renewal,
 	// so a fence takes about one interval. The rest is margin.
@@ -92,11 +98,7 @@ func runFencedInstanceAPIParity(t *testing.T, fix *Fixture) {
 		"the no-op stop must keep the fence reason, which keeps the guest out of automatic relaunch")
 
 	harness.Step(t, "detach-volume %s from the fenced instance", volumeID)
-	_, err = fix.AWS.EC2.DetachVolume(&ec2.DetachVolumeInput{
-		VolumeId:   aws.String(volumeID),
-		InstanceId: aws.String(instanceID),
-	})
-	require.NoError(t, err, "AWS detaches a volume from a stopped instance; a fenced instance shows stopped")
+	detachFencedVolume(t, fix, volumeID, instanceID)
 	vol := harness.WaitForVolumeState(t, fix.AWS, volumeID, "available", harness.WithTimeout(2*time.Minute))
 	assert.Empty(t, vol.Attachments, "a detached volume has no attachment")
 
@@ -106,6 +108,38 @@ func runFencedInstanceAPIParity(t *testing.T, fix *Fixture) {
 			assert.NotEqualf(t, volumeID, aws.StringValue(bdm.Ebs.VolumeId),
 				"%s still lists the detached volume %s", instanceID, volumeID)
 		}
+	}
+}
+
+// detachFencedVolume detaches volumeID, and retries only the refusal that the
+// fence gives while it still kills the guest. Any other error fails at once.
+func detachFencedVolume(t *testing.T, fix *Fixture, volumeID, instanceID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), fencedDetachTimeout)
+	defer cancel()
+	refusals := 0
+	var lastRefusal error
+	for {
+		_, err := fix.AWS.EC2.DetachVolumeWithContext(ctx, &ec2.DetachVolumeInput{
+			VolumeId:   aws.String(volumeID),
+			InstanceId: aws.String(instanceID),
+		})
+		var aerr awserr.Error
+		if errors.As(err, &aerr) && aerr.Code() == "IncorrectInstanceState" {
+			refusals++
+			lastRefusal = err
+			select {
+			case <-ctx.Done():
+				err = fmt.Errorf("still refused after %s: %w", fencedDetachTimeout, err)
+			case <-time.After(fencedDetachPoll):
+				continue
+			}
+		} else if err != nil && ctx.Err() != nil && lastRefusal != nil {
+			err = fmt.Errorf("%w (last refusal: %v)", err, lastRefusal)
+		}
+		harness.Detail(t, "detach_refusals", refusals)
+		require.NoError(t, err, "AWS detaches a volume from a stopped instance; a fenced instance shows stopped")
+		return
 	}
 }
 

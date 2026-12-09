@@ -175,7 +175,7 @@ func (s *ELBv2ServiceImpl) DescribeListenerCertificates(ctx context.Context, inp
 		return nil, errors.New(awserrors.ErrorELBv2ListenerNotFound)
 	}
 
-	page, nextMarker, err := pageResults(listenerCertsToSDK(listener.Certificates), input.Marker, input.PageSize)
+	page, nextMarker, err := PageResults("DescribeListenerCertificates", listenerCertsToSDK(listener.Certificates), certPageKey, input.Marker, input.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +199,9 @@ func (s *ELBv2ServiceImpl) DescribeSSLPolicies(ctx context.Context, input *elbv2
 			if !isKnownSslPolicy(*n) {
 				return nil, errors.New(awserrors.ErrorELBv2SSLPolicyNotFound)
 			}
-			names = append(names, *n)
+			if !slices.Contains(names, *n) {
+				names = append(names, *n)
+			}
 		}
 	} else {
 		names = sslPolicyOrder
@@ -218,5 +220,24 @@ func (s *ELBv2ServiceImpl) DescribeSSLPolicies(ctx context.Context, input *elbv2
 		policies = append(policies, sslPolicyToSDK(def))
 	}
 
-	return &elbv2.DescribeSSLPoliciesOutput{SslPolicies: policies}, nil
+	var marker *string
+	var pageSize *int64
+	if input != nil {
+		marker, pageSize = input.Marker, input.PageSize
+	}
+	page, nextMarker, err := PageResults("DescribeSSLPolicies", policies, func(p *elbv2.SslPolicy) string {
+		return aws.StringValue(p.Name)
+	}, marker, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	return &elbv2.DescribeSSLPoliciesOutput{SslPolicies: page, NextMarker: nextMarker}, nil
+}
+
+// certPageKey orders the default certificate first, then the others by ARN.
+func certPageKey(c *elbv2.Certificate) string {
+	if aws.BoolValue(c.IsDefault) {
+		return "0/" + aws.StringValue(c.CertificateArn)
+	}
+	return "1/" + aws.StringValue(c.CertificateArn)
 }

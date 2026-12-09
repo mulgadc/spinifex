@@ -379,7 +379,7 @@ func ListGuardrails(ctx context.Context, accountID string, store *GuardrailStore
 	if input == nil {
 		input = &bedrock.ListGuardrailsInput{}
 	}
-	req, err := bedrockPageRequest(input.MaxResults, input.NextToken)
+	req, err := bedrockPageRequest("ListGuardrails", input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}

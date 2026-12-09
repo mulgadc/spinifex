@@ -173,7 +173,7 @@ func TestEnsureClusterNLB_ThreadsCrossAccountENIToSyncCreate(t *testing.T) {
 		AccountID: "111122223333",
 	}}
 
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "000000000000", "alpha", []string{"subnet-cp"}, false, nil, extras)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "000000000000", testAccountID, "alpha", []string{"subnet-cp"}, false, nil, extras)
 	require.NoError(t, err)
 
 	require.Len(t, nlbp.createClusterNLBExtras, 1, "extras present must route through CreateClusterNLBSync")
@@ -186,7 +186,7 @@ func TestEnsureClusterNLB_NoExtrasUsesPlainSync(t *testing.T) {
 	t.Parallel()
 	nlbp := newFakeNLBProvisioner()
 
-	_, err := EnsureClusterNLB(context.Background(), nlbp, "000000000000", "alpha", []string{"subnet-cp"}, false, nil, nil)
+	_, err := EnsureClusterNLB(context.Background(), nlbp, "000000000000", testAccountID, "alpha", []string{"subnet-cp"}, false, nil, nil)
 	require.NoError(t, err)
 
 	assert.Empty(t, nlbp.createClusterNLBExtras, "no extras must use the plain sync create path")

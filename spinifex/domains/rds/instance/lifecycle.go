@@ -140,14 +140,17 @@ func (s *Service) StopDBInstance(ctx context.Context, input *rds.StopDBInstanceI
 			fmt.Sprintf("the DB instance could not be stopped: %v", err))
 	}
 
-	stopped, err := s.completeTransition(ctx, kv, rec.DBInstanceIdentifier, StatusStopped)
+	stored, landed, err := s.completeTransition(ctx, kv, rec, StatusStopped)
 	if err != nil {
 		return nil, err
 	}
-	s.RecordEvent(ctx, accountID, EventSourceTypeDBInstance, rec.DBInstanceIdentifier,
-		"DB instance stopped.", EventCategoryAvailability)
+	// A call that took the record over meanwhile owns it; the answer is its state.
+	if landed {
+		s.RecordEvent(ctx, accountID, EventSourceTypeDBInstance, rec.DBInstanceIdentifier,
+			"DB instance stopped.", EventCategoryAvailability)
+	}
 
-	return &rds.StopDBInstanceOutput{DBInstance: s.projectDBInstance(stopped)}, nil
+	return &rds.StopDBInstanceOutput{DBInstance: s.projectDBInstance(stored)}, nil
 }
 
 // StartDBInstance brings a stopped instance back on its retained data volume and customer ENI. The
@@ -340,27 +343,37 @@ func (s *Service) beginTransition(ctx context.Context, accountID, id string, sta
 	return rec, kv, nil
 }
 
-// Lands the instance in its post-transition state and clears the transition
-// stamp, returning the record as written.
-func (s *Service) completeTransition(ctx context.Context, kv *kvstore.Bucket, id string, to Status) (*DBInstanceRecord, error) {
+// Lands op in its post-transition state when the record is still op, and
+// returns the stored record. landed is true when op's result stands, written
+// here or by the reconciler resuming op.
+func (s *Service) completeTransition(ctx context.Context, kv *kvstore.Bucket, op *DBInstanceRecord, to Status) (*DBInstanceRecord, bool, error) {
 	var stored *DBInstanceRecord
-	err := s.updateInstance(ctx, kv, id, func(rec *DBInstanceRecord) {
+	var landed bool
+	if _, err := s.updateInstanceIf(ctx, kv, op.DBInstanceIdentifier, func(rec *DBInstanceRecord) bool {
+		stored = rec
+		landed = sameOperation(rec, op) && (rec.Status == op.Status || rec.Status == to)
+		if !landed || rec.Status == to {
+			return false
+		}
 		rec.Status = to
 		rec.TransitionStartedAt = nil
-		stored = rec
-	})
-	if err != nil {
-		return nil, err
+		return true
+	}); err != nil {
+		return nil, false, err
 	}
-	return stored, nil
+	// The identifier now names another DB; the one this call acted on is gone.
+	if stored.DbiResourceID != op.DbiResourceID {
+		return nil, false, awserrors.Errorf(awserrors.ErrorDBInstanceNotFound, "DBInstance %s not found.", op.DBInstanceIdentifier)
+	}
+	return stored, landed, nil
 }
 
 // Records why an operation failed and returns the error the caller surfaces, so
-// a failed transition cannot be left looking like one still in progress.
-func (s *Service) failTransition(ctx context.Context, kv *kvstore.Bucket, accountID string, rec *DBInstanceRecord, reason string) error {
-	// A delete accepted meanwhile owns the record; failing it would drop the delete.
-	if _, err := s.updateInstanceIf(ctx, kv, rec.DBInstanceIdentifier, func(stored *DBInstanceRecord) bool {
-		if stored.Status == StatusDeleting {
+// a failed transition cannot be left looking like one still in progress. Only
+// op's own transitional state is marked failed; a newer state owns the record.
+func (s *Service) failTransition(ctx context.Context, kv *kvstore.Bucket, accountID string, op *DBInstanceRecord, reason string) error {
+	if _, err := s.updateInstanceIf(ctx, kv, op.DBInstanceIdentifier, func(stored *DBInstanceRecord) bool {
+		if !sameOperation(stored, op) || stored.Status != op.Status {
 			return false
 		}
 		stored.Status = StatusFailed
@@ -369,10 +382,19 @@ func (s *Service) failTransition(ctx context.Context, kv *kvstore.Bucket, accoun
 		return true
 	}); err != nil {
 		slog.ErrorContext(ctx, "rds: marking a failed lifecycle transition failed",
-			"dbInstance", rec.DBInstanceIdentifier, "err", err)
+			"dbInstance", op.DBInstanceIdentifier, "err", err)
 	}
-	s.RecordEvent(ctx, accountID, EventSourceTypeDBInstance, rec.DBInstanceIdentifier, reason, EventCategoryFailure)
+	s.RecordEvent(ctx, accountID, EventSourceTypeDBInstance, op.DBInstanceIdentifier, reason, EventCategoryFailure)
 	return awserrors.Errorf(awserrors.ErrorDBInstanceInvalidState, "%s", reason)
+}
+
+// Reports whether stored is the operation beginTransition wrote as op. The
+// reconciler keeps the start stamp when it settles an operation, and every new
+// operation writes its own, so the stamp tells one operation from the next.
+func sameOperation(stored, op *DBInstanceRecord) bool {
+	return op.TransitionStartedAt != nil && stored.TransitionStartedAt != nil &&
+		stored.DbiResourceID == op.DbiResourceID &&
+		stored.TransitionStartedAt.Equal(*op.TransitionStartedAt)
 }
 
 // A read-modify-write under CAS, replayed on contention so a concurrent agent

@@ -40,8 +40,6 @@ resources:
 
 Spinifex provides EC2-compatible VM management built on QEMU/KVM. Instances support cloud-init, SSH key injection, VPC networking, and standard AWS lifecycle operations.
 
-## Instructions
-
 ## Prerequisites
 
 - A running Spinifex cluster (see [Setting Up Your Cluster](/docs/setting-up-your-cluster))
@@ -50,6 +48,8 @@ Spinifex provides EC2-compatible VM management built on QEMU/KVM. Instances supp
 ```bash
 export AWS_PROFILE=spinifex
 ```
+
+## Instructions
 
 ## Launch
 
@@ -101,7 +101,7 @@ A missing root volume fails the start with the same `InvalidParameterValue` answ
 
 ## Modify Instance Attributes
 
-Change instance type, user data, or termination protection. Instance type and user data require the instance to be **stopped** first.
+Change instance type, user data, termination protection or security groups. Instance type and user data require the instance to be **stopped** first.
 
 ### Change Instance Type
 
@@ -123,9 +123,19 @@ aws ec2 modify-instance-attribute \
   --disable-api-termination
 ```
 
+### Security Groups
+
+The list replaces all the security groups of the instance. Each group must be in the VPC of the instance. The change applies to a running or stopped instance without a restart. An instance with more than one network interface is rejected with `InvalidInstanceID`: use `modify-network-interface-attribute --groups` on each interface.
+
+```bash
+aws ec2 modify-instance-attribute \
+  --instance-id $INSTANCE_ID \
+  --groups $DEFAULT_SG_ID $NEW_SG_ID
+```
+
 ## Instance Metadata Options
 
-IMDSv2 is always enforced — `--http-tokens optional` and `--http-endpoint disabled` are rejected with `UnsupportedOperation`, matching AWS account-level IMDSv2 enforcement. The hop limit is adjustable (raise it for containerised workloads that reach IMDS through an extra network hop):
+An instance requires IMDSv2 by default. An instance launched from a Windows image permits IMDSv1 by default, because cloudbase-init cannot use IMDSv2 tokens. To permit IMDSv1 on one instance, set `--http-tokens optional` at launch or with `modify-instance-metadata-options`, as on AWS. AWS also accepts `--http-endpoint disabled`, `--http-protocol-ipv6 enabled` and `--instance-metadata-tags enabled`, but Spinifex rejects them with `UnsupportedOperation`. You can change the hop limit (1 to 64). Raise it for containerised workloads that reach IMDS through an extra network hop:
 
 ```bash
 aws ec2 modify-instance-metadata-options \
@@ -187,7 +197,7 @@ Known limits:
 
 ## Instance Types
 
-List instance types available on the current host. The catalog is generated from the host CPU (Intel, AMD, or ARM) and includes burstable (t-family), general purpose (m-family), compute optimised (c-family), and memory optimised (r-family) types.
+List the instance types that the nodes of the cluster offer. Each node generates its catalog from its CPU (Intel, AMD, or ARM), with burstable (t-family), general purpose (m-family), compute optimised (c-family), and memory optimised (r-family) types. A node with GPU passthrough enabled also offers GPU types (see [GPU Passthrough](/docs/gpu-passthrough)).
 
 ```bash
 aws ec2 describe-instance-types
@@ -245,7 +255,7 @@ aws ec2 authorize-security-group-ingress \
   --group-id $SG_ID --protocol tcp --port 22 --cidr 0.0.0.0/0
 ```
 
-See [VPC Networking — Security Groups](/docs/vpc-networking#security-groups) for scoping rules to a trusted CIDR.
+See [Security Groups and Egress](/docs/security-groups) for scoping rules to a trusted CIDR.
 
 Verify the SSH key was specified correctly when launching:
 

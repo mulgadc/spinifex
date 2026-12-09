@@ -31,10 +31,11 @@ func TestCreateSnapshot_RefusesACreatingVolume(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, snaps)
 
-	meta, err := svc.metadata.GetVolume(ctx, testAccountID, "vol-preparing")
+	_, err = svc.metadata.UpdateVolume(ctx, testAccountID, "vol-preparing", func(v *ebsmetadata.Volume) error {
+		v.State = "available"
+		return nil
+	})
 	require.NoError(t, err)
-	meta.State = "available"
-	require.NoError(t, svc.metadata.PutVolume(ctx, meta))
 	_, err = svc.CreateSnapshot(ctx, &ec2.CreateSnapshotInput{VolumeId: aws.String("vol-preparing")}, testAccountID)
 	require.NoError(t, err)
 }

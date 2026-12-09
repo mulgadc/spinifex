@@ -243,6 +243,10 @@ func (s *SnapshotServiceImpl) CreateSnapshot(ctx context.Context, input *ec2.Cre
 	// The read is already scoped to the caller's prefix, so a returned document
 	// is the caller's by construction. The comparison stays as an assertion.
 	volume, err := s.metadata.GetVolume(ctx, accountID, volumeID)
+	if err != nil && !ebsmetadata.IsAbsent(err) {
+		slog.ErrorContext(ctx, "CreateSnapshot: volume read failed", "volumeId", volumeID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if err != nil || volume.TenantID != accountID {
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}
@@ -294,9 +298,34 @@ type ImageSnapshotHooks struct {
 // same document, reference, claim and provider path as CreateSnapshot.
 type ImageSnapshotCreator interface {
 	CreateImageSnapshot(ctx context.Context, volume ebsmetadata.Volume, snapshotID, accountID, description string, tags map[string]string, hooks ImageSnapshotHooks) (*ec2.Snapshot, error)
+	// AddCopiedImageRef records a CopyImage snapshot against the volume whose
+	// blocks it reads, so DeleteVolume keeps them; IncorrectState if deleting.
+	AddCopiedImageRef(ctx context.Context, volumeID, snapshotID string) error
+	// RemoveCopiedImageRef removes a reference a failed CopyImage recorded.
+	RemoveCopiedImageRef(ctx context.Context, volumeID, snapshotID string) error
 }
 
 var _ ImageSnapshotCreator = (*SnapshotServiceImpl)(nil)
+
+// AddCopiedImageRef adds snapshotID to volumeID's index, refused with
+// IncorrectState when DeleteVolume has fenced the volume.
+func (s *SnapshotServiceImpl) AddCopiedImageRef(ctx context.Context, volumeID, snapshotID string) error {
+	err := s.addSnapshotRef(ctx, volumeID, snapshotID)
+	if errors.Is(err, errVolumeDeleting) {
+		return errors.New(awserrors.ErrorIncorrectState)
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "CopyImage failed to add snapshot ref to KV", "snapshotId", snapshotID, "volumeId", volumeID, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
+	}
+	return nil
+}
+
+// RemoveCopiedImageRef removes snapshotID from volumeID's index with a
+// cleanup context that outlives the request.
+func (s *SnapshotServiceImpl) RemoveCopiedImageRef(ctx context.Context, volumeID, snapshotID string) error {
+	return s.removeSnapshotRefForCleanup(ctx, volumeID, snapshotID)
+}
 
 // ImageClaims serialises the settling of a pending AMI with DeregisterImage:
 // each holds the image's claim, in the snapshot claim group keyed by image ID.
@@ -601,7 +630,7 @@ func (s *SnapshotServiceImpl) describeSnapshots(ctx context.Context, input *ec2.
 		return nil, err
 	}
 
-	pageReq, err := describeSnapshotsPaging.Parse(input.MaxResults, input.NextToken, len(input.SnapshotIds))
+	pageReq, err := describeSnapshotsPaging.Parse("DescribeSnapshots", input.MaxResults, input.NextToken, len(input.SnapshotIds))
 	if err != nil {
 		return nil, err
 	}

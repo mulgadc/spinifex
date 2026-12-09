@@ -433,3 +433,21 @@ func (d *Daemon) handleSetDisableApiTermination(ctx context.Context, msg *nats.M
 	}
 	return respondHandledJSON(d.node, msg, out)
 }
+
+// handleSetSecurityGroups replaces the security groups of an instance on the
+// node that runs it. Absent data is a validation error, never an empty set.
+func (d *Daemon) handleSetSecurityGroups(ctx context.Context, msg *nats.Msg, command ec2v1.EC2InstanceCommand, instance *vm.VM) string {
+	data := command.SecurityGroupsData
+	if data == nil || len(data.GroupIDs) == 0 {
+		return respondHandledError(d.node, msg, errors.New(awserrors.ErrorMissingParameter))
+	}
+	input := &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(instance.ID),
+		Groups:     aws.StringSlice(data.GroupIDs),
+	}
+	out, err := d.instanceService.ModifyInstanceAttribute(ctx, input, natsmsg.AccountIDFromMsg(msg))
+	if err != nil {
+		return respondHandledError(d.node, msg, err)
+	}
+	return respondHandledJSON(d.node, msg, out)
+}

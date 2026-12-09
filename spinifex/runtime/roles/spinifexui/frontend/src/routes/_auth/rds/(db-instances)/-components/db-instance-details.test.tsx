@@ -411,11 +411,11 @@ describe("DBInstanceDetails", () => {
     })
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }))
 
-    await waitFor(() =>
+    await waitFor(() => {
       expect(
         screen.getByText("None — automated backups are off"),
-      ).toBeInTheDocument(),
-    )
+      ).toBeInTheDocument()
+    })
     expect(screen.getByText("Disabled")).toBeInTheDocument()
   })
 

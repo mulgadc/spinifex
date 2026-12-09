@@ -48,7 +48,10 @@ backend {{.Name}}
 {{- else if .FixedResponse}}
     http-request return status {{.FixedResponse.StatusCode}}{{if .FixedResponse.ContentType}} content-type {{squote .FixedResponse.ContentType}}{{end}}{{if .FixedResponse.Body}} string {{squote .FixedResponse.Body}}{{end}}
 {{- else}}
-    balance roundrobin{{if .HealthCheckPath}}
+    balance roundrobin
+{{- if .HealthCheckTimeout}}
+    timeout check {{.HealthCheckTimeout}}s
+{{- end}}{{if .HealthCheckPath}}
     option httpchk
     http-check send meth GET ver HTTP/1.1 hdr Host %[bc_dst]%[bc_dst_port,regsub(^,:),regsub(^:{{.HealthCheckDefaultPort}}$,)] hdr User-Agent ELB-HealthChecker/2.0 uri {{.HealthCheckPath}}
     http-check expect status {{.HealthCheckMatcher}}{{end}}
@@ -72,6 +75,23 @@ var haproxyHTTPTmpl = template.Must(template.New("haproxy").Funcs(template.FuncM
 // text is single-quoted with each embedded quote closed, escaped and reopened.
 func haproxySingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// haproxyConnectTimeout is the `timeout connect` of the template's defaults.
+const haproxyConnectTimeout = 5
+
+// haproxyCheckTimeout returns the `timeout check` seconds for a target group,
+// or 0 when a check could then outlast inter: HAProxy connects a check within
+// min(timeout connect, inter) and then reads for timeout check.
+func haproxyCheckTimeout(hc HealthCheckConfig) int64 {
+	timeout := hc.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = DefaultHealthCheckTimeout
+	}
+	if min(haproxyConnectTimeout, hc.IntervalSeconds)+timeout > hc.IntervalSeconds {
+		return 0
+	}
+	return timeout
 }
 
 // HAProxyConfig holds the full configuration for rendering the HAProxy template.
@@ -125,7 +145,10 @@ type HAProxyBackend struct {
 	// HealthCheckDefaultPort is left out of the check's Host header, as AWS
 	// sends "Host: <ip>" on the scheme's default port and "<ip>:<port>" otherwise.
 	HealthCheckDefaultPort int64
-	Servers                []HAProxyServer
+	// HealthCheckTimeout is the check's read timeout in seconds; 0 renders no
+	// line, and HAProxy then bounds the whole check by the server's inter.
+	HealthCheckTimeout int64
+	Servers            []HAProxyServer
 	// Backups are unchecked copies of Servers that HAProxy routes to only when
 	// every checked server is down, so an all-unhealthy group fails open.
 	Backups       []HAProxyServer
@@ -217,6 +240,7 @@ func buildHAProxyConfig(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgB
 			HealthCheckPath:        tg.HealthCheck.Path,
 			HealthCheckMatcher:     tg.HealthCheck.Matcher,
 			HealthCheckDefaultPort: 80,
+			HealthCheckTimeout:     haproxyCheckTimeout(tg.HealthCheck),
 		}
 		if secure {
 			backend.HealthCheckDefaultPort = 443
@@ -226,7 +250,7 @@ func buildHAProxyConfig(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgB
 			if target.PrivateIP == "" || target.HealthState == TargetHealthDraining {
 				continue
 			}
-			name := sanitizeName("srv", target.Id)
+			name := targetServerName(tg, target)
 			backend.Servers = append(backend.Servers, HAProxyServer{
 				Name:          name,
 				Addr:          target.PrivateIP,

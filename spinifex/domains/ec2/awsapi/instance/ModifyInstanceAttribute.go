@@ -2,14 +2,13 @@ package instance
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -43,6 +42,9 @@ func ValidateModifyInstanceAttributeInput(input *ec2.ModifyInstanceAttributeInpu
 	if input.DisableApiTermination != nil {
 		count++
 	}
+	if len(input.Groups) > 0 {
+		count++
+	}
 	switch {
 	case count == 0:
 		return awserrors.Errorf(awserrors.ErrorInvalidParameterCombination, "No attributes specified.")
@@ -58,7 +60,7 @@ func ValidateModifyInstanceAttributeInput(input *ec2.ModifyInstanceAttributeInpu
 }
 
 // ModifyInstanceAttribute sends a modify request to the daemon via NATS.
-// The daemon updates the stopped instance in KV and returns an empty response on success.
+// The daemon updates the instance record and returns an empty response on success.
 func ModifyInstanceAttribute(ctx context.Context, input *ec2.ModifyInstanceAttributeInput, natsConn *nats.Conn, accountID string) (ec2.ModifyInstanceAttributeOutput, error) {
 	if err := ValidateModifyInstanceAttributeInput(input); err != nil {
 		return ec2.ModifyInstanceAttributeOutput{}, err
@@ -80,28 +82,24 @@ func ModifyInstanceAttribute(ctx context.Context, input *ec2.ModifyInstanceAttri
 		return ec2.ModifyInstanceAttributeOutput{}, nil
 	}
 
-	jsonData, err := json.Marshal(input)
-	if err != nil {
-		slog.ErrorContext(ctx, "ModifyInstanceAttribute: Failed to marshal request", "instance_id", *input.InstanceId, "err", err)
-		return ec2.ModifyInstanceAttributeOutput{}, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	reqMsg := nats.NewMsg("ec2.ModifyInstanceAttribute")
-	reqMsg.Data = jsonData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 30*time.Second)
-	if err != nil {
-		slog.ErrorContext(ctx, "ModifyInstanceAttribute: Failed to send request", "instance_id", *input.InstanceId, "err", err)
-		return ec2.ModifyInstanceAttributeOutput{}, fmt.Errorf("failed to send modify request: %w", err)
-	}
-
-	if responseError, parseErr := awserrors.ValidateErrorPayload(msg.Data); parseErr != nil {
-		slog.ErrorContext(ctx, "ModifyInstanceAttribute: Daemon returned error", "instance_id", *input.InstanceId, "code", *responseError.Code)
-		if responseError.Message != nil && *responseError.Message != "" {
-			return ec2.ModifyInstanceAttributeOutput{}, awserrors.Errorf(*responseError.Code, "%s", *responseError.Message)
+	// The owner of a running instance holds its record; a stopped one has no
+	// owner, so the queue group updates the shared record. The queue subject is
+	// new, so a previous-release daemon cannot answer it with a silent no-op.
+	if len(input.Groups) > 0 {
+		cmd := ec2v1.EC2InstanceCommand{
+			ID:                 *input.InstanceId,
+			Attributes:         ec2v1.EC2CommandAttributes{SetSecurityGroups: true},
+			SecurityGroupsData: &ec2v1.SecurityGroupsData{GroupIDs: aws.StringValueSlice(input.Groups)},
 		}
-		return ec2.ModifyInstanceAttributeOutput{}, errors.New(*responseError.Code)
+		if _, err := routeInstanceMutation[ec2.ModifyInstanceAttributeOutput](ctx, natsConn, *input.InstanceId, accountID, cmd, "ec2.ModifyInstanceGroups", input); err != nil {
+			return ec2.ModifyInstanceAttributeOutput{}, err
+		}
+		return ec2.ModifyInstanceAttributeOutput{}, nil
+	}
+
+	if _, err := natsmsg.NATSRequest[ec2.ModifyInstanceAttributeOutput](ctx, natsConn, "ec2.ModifyInstanceAttribute", input, 30*time.Second, accountID); err != nil {
+		slog.ErrorContext(ctx, "ModifyInstanceAttribute: request failed", "instance_id", *input.InstanceId, "err", err)
+		return ec2.ModifyInstanceAttributeOutput{}, err
 	}
 
 	slog.InfoContext(ctx, "ModifyInstanceAttribute: Completed successfully", "instance_id", *input.InstanceId)

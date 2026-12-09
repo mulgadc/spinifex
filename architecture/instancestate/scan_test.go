@@ -4,7 +4,6 @@
 package instancestate
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/build/constraint"
@@ -13,7 +12,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,11 +95,11 @@ func (u use) String() string { return u.File + " uses " + u.Symbol }
 type scan map[use]string
 
 func moduleRoot() (string, error) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		return "", errors.New("cannot locate test source")
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
 	}
-	return filepath.Abs(filepath.Join(filepath.Dir(file), "..", ".."))
+	return filepath.Abs(filepath.Join(wd, "..", ".."))
 }
 
 var excludedTopDirs = map[string]bool{"tests": true, "docs": true, "architecture": true}

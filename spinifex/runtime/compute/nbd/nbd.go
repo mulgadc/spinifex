@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 )
 
 // accessKeyEnv and secretKeyEnv name the environment variables the nbdkit
@@ -37,9 +38,20 @@ type NBDKitConfig struct {
 	BaseDir    string `json:"base_dir"`
 	WALBaseDir string `json:"wal_base_dir"`
 	Host       string `json:"host"`
-	CacheSize  int    `json:"cache_size"`
-	ShardWAL   bool   `json:"shardwal"` // Enable sharded WAL (default false)
-	UseTCP     bool   `json:"use_tcp"`  // If true, use TCP transport; otherwise use Unix socket
+
+	// FallbackHosts are the peer S3 gates, most preferred first, forwarded as
+	// fallback_hosts. Empty omits the parameter.
+	FallbackHosts []string `json:"fallback_hosts"`
+
+	CacheSize int  `json:"cache_size"`
+	ShardWAL  bool `json:"shardwal"` // Enable sharded WAL (default false)
+
+	// ReadCacheDir and ReadCacheMB give the plugin its local read cache. Both
+	// are sent only when the directory is set and the cap is above zero.
+	ReadCacheDir string `json:"read_cache_dir"`
+	ReadCacheMB  int64  `json:"read_cache_mb"`
+
+	UseTCP bool `json:"use_tcp"` // If true, use TCP transport; otherwise use Unix socket
 
 	// EncryptionKeyFile is the path to the shared AES-256 master key. When set,
 	// it is forwarded to the viperblock plugin so encrypted volumes open with
@@ -137,6 +149,12 @@ func (cfg *NBDKitConfig) buildArgs() ([]string, error) {
 	if cfg.WALBaseDir != "" {
 		pluginArgs = append(pluginArgs, fmt.Sprintf("wal_base_dir=%s", cfg.WALBaseDir))
 	}
+	if cfg.ReadCacheDir != "" && cfg.ReadCacheMB > 0 {
+		pluginArgs = append(pluginArgs, "read_cache_dir="+cfg.ReadCacheDir, fmt.Sprintf("read_cache_mb=%d", cfg.ReadCacheMB))
+	}
+	if len(cfg.FallbackHosts) > 0 {
+		pluginArgs = append(pluginArgs, "fallback_hosts="+strings.Join(cfg.FallbackHosts, ","))
+	}
 	if cfg.LeaseEpoch != 0 {
 		pluginArgs = append(pluginArgs, fmt.Sprintf("lease_epoch=%d", cfg.LeaseEpoch))
 	}
@@ -174,10 +192,15 @@ func (cfg *NBDKitConfig) buildCmd() (*exec.Cmd, error) {
 }
 
 func (cfg *NBDKitConfig) Execute() (*exec.Cmd, error) {
+	return cfg.ExecuteWith((*exec.Cmd).Start)
+}
+
+// ExecuteWith builds the nbdkit command and starts it with start, so a caller
+// can start it under an SELinux label.
+func (cfg *NBDKitConfig) ExecuteWith(start func(*exec.Cmd) error) (*exec.Cmd, error) {
 	cmd, err := cfg.buildCmd()
 	if err != nil {
 		return nil, err
 	}
-
-	return cmd, cmd.Start()
+	return cmd, start(cmd)
 }

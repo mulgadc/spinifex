@@ -105,7 +105,7 @@ func (s *ServiceImpl) DescribeTransitGateways(ctx context.Context, input *ec2.De
 			return nil, err
 		}
 	}
-	pageReq, err := describePaging.Parse(input.MaxResults, input.NextToken, 0)
+	pageReq, err := describePaging.Parse("DescribeTransitGateways", input.MaxResults, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +162,7 @@ func (s *ServiceImpl) DescribeTransitGatewayVpcAttachments(ctx context.Context, 
 			return nil, err
 		}
 	}
-	pageReq, err := describePaging.Parse(input.MaxResults, input.NextToken, 0)
+	pageReq, err := describePaging.Parse("DescribeTransitGatewayVpcAttachments", input.MaxResults, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}

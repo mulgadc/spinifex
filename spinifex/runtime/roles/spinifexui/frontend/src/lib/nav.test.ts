@@ -123,6 +123,16 @@ describe("breadcrumbTrail", () => {
     })
   })
 
+  it("keeps a bucket's properties page under Buckets", () => {
+    expect(breadcrumbTrail(NAV, "/s3/buckets/photos/properties")).toStrictEqual(
+      [
+        { label: "Object Storage" },
+        { label: "Buckets", to: "/s3/ls" },
+        { label: "properties" },
+      ],
+    )
+  })
+
   it("decodes an encoded segment", () => {
     expect(breadcrumbTrail(NAV, "/s3/ls/my%20bucket").at(-1)).toStrictEqual({
       label: "my bucket",

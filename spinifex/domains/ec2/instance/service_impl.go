@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -33,11 +35,13 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsfilters "github.com/mulgadc/spinifex/spinifex/foundation/aws/filters"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // bytesPerGiB converts the byte sizes the launch path works in to the GiB
@@ -272,7 +276,15 @@ type InstanceServiceImpl struct {
 	ipAllocator       PublicIPAllocator
 	dnsBaseDomain     string
 	dnsInternalDomain string
+
+	// launchSlots bounds the launches running at once on this node.
+	launchSlots chan struct{}
+	// gpuClaimMu keeps GPU claims serial, so two multi-GPU claims cannot interleave.
+	gpuClaimMu sync.Mutex
 }
+
+// maxConcurrentLaunches is the most instance launches one node runs at once.
+const maxConcurrentLaunches = 4
 
 // SetEBSProvider injects the provider boundary used for instance-created
 // volumes. Once set, root volumes are allocated through it instead of a
@@ -328,6 +340,7 @@ func NewInstanceServiceImpl(
 		metadata:          ebsmetadata.NewStore(store, bucket),
 		dnsBaseDomain:     dns.ResolveBaseDomain(cfg),
 		dnsInternalDomain: dns.ResolveInternalDomain(cfg),
+		launchSlots:       make(chan struct{}, maxConcurrentLaunches),
 	}
 }
 
@@ -1153,96 +1166,129 @@ func (s *InstanceServiceImpl) attachPreCreatedENI(ctx context.Context, accountID
 // LaunchRunInstances runs the heavyweight launch loop for VMs already inserted
 // into vmMgr: volume prep, GPU claim, vmMgr.Run. Partial failures are tolerated.
 func (s *InstanceServiceImpl) LaunchRunInstances(ctx context.Context, instances []*vm.VM, input *ec2.RunInstancesInput, instanceType *ec2.InstanceTypeInfo) {
-	var successCount int
+	// A user-mode NIC probes its forwarding ports before QEMU binds them, so
+	// those batches launch one instance at a time.
+	serial := s.config.Daemon.DevNetworking || slices.ContainsFunc(instances, func(v *vm.VM) bool { return v.ENIId == "" })
+	var wg sync.WaitGroup
+	var successCount atomic.Int32
 	for _, instance := range instances {
-		// Skip if a concurrent terminate raced with prepare.
-		status := s.vmMgr.Status(instance)
-		if status != vm.StatePending && status != vm.StateProvisioning {
-			slog.InfoContext(ctx, "LaunchRunInstances: instance state changed during provisioning, skipping launch",
-				"instanceId", instance.ID, "status", string(status))
-			continue
-		}
-
-		// Pre-compute dev MAC for per-interface cloud-init netplan (route suppression).
-		if s.config.Daemon.DevNetworking && instance.ENIId != "" {
-			instance.DevMAC = vm.GenerateDevMAC(instance.ID)
-		}
-
-		volumeInfos, err := s.GenerateVolumes(ctx, input, instance)
-		if err != nil {
-			slog.ErrorContext(ctx, "LaunchRunInstances: GenerateVolumes failed", "instanceId", instance.ID, "err", err)
-			s.vmMgr.MarkFailed(ctx, instance, "volume_preparation_failed")
-			continue
-		}
-
-		instance.Instance.BlockDeviceMappings = make([]*ec2.InstanceBlockDeviceMapping, 0, len(volumeInfos))
-		for _, vi := range volumeInfos {
-			mapping := &ec2.InstanceBlockDeviceMapping{}
-			mapping.SetDeviceName(vi.DeviceName)
-			mapping.Ebs = &ec2.EbsInstanceBlockDevice{}
-			mapping.Ebs.SetVolumeId(vi.VolumeId)
-			mapping.Ebs.SetAttachTime(vi.AttachTime)
-			mapping.Ebs.SetDeleteOnTermination(vi.DeleteOnTermination)
-			mapping.Ebs.SetStatus("attached")
-			instance.Instance.BlockDeviceMappings = append(instance.Instance.BlockDeviceMappings, mapping)
-		}
-
-		if instancetypes.IsGPUType(instanceType) {
-			// Admission gates on the daemon's GPU manager, which is a different
-			// field wired at a different moment. Booting a GPU type without a
-			// claimer would hand the customer a running, GPU-less instance.
-			if s.gpuClaimer == nil {
-				slog.ErrorContext(ctx, "LaunchRunInstances: GPU type admitted with no GPU claimer wired",
-					"instanceId", instance.ID, "instanceType", aws.StringValue(instanceType.InstanceType))
-				s.vmMgr.MarkFailed(ctx, instance, "gpu_claim_failed")
-				continue
+		launch := func() {
+			s.launchSlots <- struct{}{}
+			defer func() { <-s.launchSlots }()
+			if s.launchOne(ctx, instance, input, instanceType) {
+				successCount.Add(1)
 			}
-			profileName := instancetypes.MIGProfileFromType(aws.StringValue(instanceType.InstanceType))
-			gpuCount := instancetypes.GPUCountForType(aws.StringValue(instanceType.InstanceType))
-			attachments, gpuErr := s.gpuClaimer.Claim(instance.ID, profileName, gpuCount)
-			if gpuErr != nil {
-				slog.ErrorContext(ctx, "LaunchRunInstances: GPU claim failed", "instanceId", instance.ID, "count", gpuCount, "err", gpuErr)
-				s.vmMgr.MarkFailed(ctx, instance, "gpu_claim_failed")
-				continue
-			}
-			if len(attachments) != gpuCount {
-				slog.ErrorContext(ctx, "LaunchRunInstances: GPU claim returned the wrong count",
-					"instanceId", instance.ID, "requested", gpuCount, "got", len(attachments))
-				if releaseErr := s.gpuClaimer.Release(instance.ID); releaseErr != nil {
-					slog.ErrorContext(ctx, "LaunchRunInstances: GPU release after short claim failed",
-						"instanceId", instance.ID, "err", releaseErr)
-				}
-				s.vmMgr.MarkFailed(ctx, instance, "gpu_claim_failed")
-				continue
-			}
-			instance.GPUAttachments = attachments
-			slog.InfoContext(ctx, "LaunchRunInstances: GPUs claimed for instance", "instanceId", instance.ID,
-				"count", len(attachments), "attachments", attachments)
 		}
-
-		if err := s.vmMgr.Run(ctx, instance); err != nil {
-			slog.ErrorContext(ctx, "LaunchRunInstances: vmMgr.Run failed", "instanceId", instance.ID, "err", err)
-			if len(instance.GPUAttachments) > 0 && s.gpuClaimer != nil {
-				if releaseErr := s.gpuClaimer.Release(instance.ID); releaseErr != nil {
-					slog.ErrorContext(ctx, "LaunchRunInstances: GPU release failed after launch failure",
-						"instanceId", instance.ID, "err", releaseErr)
-				}
-			}
-			s.vmMgr.MarkFailed(ctx, instance, "launch_failed")
-			continue
+		if serial {
+			launch()
+		} else {
+			wg.Go(launch)
 		}
+	}
+	wg.Wait()
 
-		if s.vmMgr.Status(instance) != vm.StateRunning {
-			slog.InfoContext(ctx, "LaunchRunInstances: launch did not reach running state", "instanceId", instance.ID)
-			continue
-		}
-		s.vmMgr.LogGuestDeviceMap(instance)
+	slog.InfoContext(ctx, "LaunchRunInstances: completed", "requested", len(instances), "launched", successCount.Load())
+}
 
-		successCount++
-		slog.InfoContext(ctx, "LaunchRunInstances: launched instance", "instanceId", instance.ID)
+// launchOne launches one instance of a batch and reports whether it reached
+// running. Fields of the VM record are set under the manager lock, because
+// another launch can persist every VM at the same time.
+func (s *InstanceServiceImpl) launchOne(ctx context.Context, instance *vm.VM, input *ec2.RunInstancesInput, instanceType *ec2.InstanceTypeInfo) bool {
+	// Skip if a concurrent terminate raced with prepare.
+	status := s.vmMgr.Status(instance)
+	if status != vm.StatePending && status != vm.StateProvisioning {
+		slog.InfoContext(ctx, "LaunchRunInstances: instance state changed during provisioning, skipping launch",
+			"instanceId", instance.ID, "status", string(status))
+		return false
 	}
 
-	slog.InfoContext(ctx, "LaunchRunInstances: completed", "requested", len(instances), "launched", successCount)
+	// Pre-compute dev MAC for per-interface cloud-init netplan (route suppression).
+	if s.config.Daemon.DevNetworking && instance.ENIId != "" {
+		devMAC := vm.GenerateDevMAC(instance.ID)
+		s.vmMgr.Inspect(instance, func(v *vm.VM) { v.DevMAC = devMAC })
+	}
+
+	volumeInfos, err := s.GenerateVolumes(ctx, input, instance)
+	if err != nil {
+		slog.ErrorContext(ctx, "LaunchRunInstances: GenerateVolumes failed", "instanceId", instance.ID, "err", err)
+		s.vmMgr.MarkFailed(ctx, instance, "volume_preparation_failed")
+		return false
+	}
+
+	mappings := make([]*ec2.InstanceBlockDeviceMapping, 0, len(volumeInfos))
+	for _, vi := range volumeInfos {
+		mapping := &ec2.InstanceBlockDeviceMapping{}
+		mapping.SetDeviceName(vi.DeviceName)
+		mapping.Ebs = &ec2.EbsInstanceBlockDevice{}
+		mapping.Ebs.SetVolumeId(vi.VolumeId)
+		mapping.Ebs.SetAttachTime(vi.AttachTime)
+		mapping.Ebs.SetDeleteOnTermination(vi.DeleteOnTermination)
+		mapping.Ebs.SetStatus("attached")
+		mappings = append(mappings, mapping)
+	}
+	s.vmMgr.Inspect(instance, func(v *vm.VM) { v.Instance.BlockDeviceMappings = mappings })
+
+	if instancetypes.IsGPUType(instanceType) && !s.claimGPUs(ctx, instance, instanceType) {
+		s.vmMgr.MarkFailed(ctx, instance, "gpu_claim_failed")
+		return false
+	}
+
+	if err := s.vmMgr.Run(ctx, instance); err != nil {
+		slog.ErrorContext(ctx, "LaunchRunInstances: vmMgr.Run failed", "instanceId", instance.ID, "err", err)
+		if len(instance.GPUAttachments) > 0 && s.gpuClaimer != nil {
+			if releaseErr := s.gpuClaimer.Release(instance.ID); releaseErr != nil {
+				slog.ErrorContext(ctx, "LaunchRunInstances: GPU release failed after launch failure",
+					"instanceId", instance.ID, "err", releaseErr)
+			}
+		}
+		s.vmMgr.MarkFailed(ctx, instance, "launch_failed")
+		return false
+	}
+
+	if s.vmMgr.Status(instance) != vm.StateRunning {
+		slog.InfoContext(ctx, "LaunchRunInstances: launch did not reach running state", "instanceId", instance.ID)
+		return false
+	}
+	s.vmMgr.LogGuestDeviceMap(instance)
+
+	slog.InfoContext(ctx, "LaunchRunInstances: launched instance", "instanceId", instance.ID)
+	return true
+}
+
+// claimGPUs claims the GPUs instanceType needs for instance and reports
+// whether it got all of them. The caller marks the instance failed if not.
+func (s *InstanceServiceImpl) claimGPUs(ctx context.Context, instance *vm.VM, instanceType *ec2.InstanceTypeInfo) bool {
+	s.gpuClaimMu.Lock()
+	defer s.gpuClaimMu.Unlock()
+
+	// Admission gates on the daemon's GPU manager, which is a different
+	// field wired at a different moment. Booting a GPU type without a
+	// claimer would hand the customer a running, GPU-less instance.
+	if s.gpuClaimer == nil {
+		slog.ErrorContext(ctx, "LaunchRunInstances: GPU type admitted with no GPU claimer wired",
+			"instanceId", instance.ID, "instanceType", aws.StringValue(instanceType.InstanceType))
+		return false
+	}
+	profileName := instancetypes.MIGProfileFromType(aws.StringValue(instanceType.InstanceType))
+	gpuCount := instancetypes.GPUCountForType(aws.StringValue(instanceType.InstanceType))
+	attachments, gpuErr := s.gpuClaimer.Claim(instance.ID, profileName, gpuCount)
+	if gpuErr != nil {
+		slog.ErrorContext(ctx, "LaunchRunInstances: GPU claim failed", "instanceId", instance.ID, "count", gpuCount, "err", gpuErr)
+		return false
+	}
+	if len(attachments) != gpuCount {
+		slog.ErrorContext(ctx, "LaunchRunInstances: GPU claim returned the wrong count",
+			"instanceId", instance.ID, "requested", gpuCount, "got", len(attachments))
+		if releaseErr := s.gpuClaimer.Release(instance.ID); releaseErr != nil {
+			slog.ErrorContext(ctx, "LaunchRunInstances: GPU release after short claim failed",
+				"instanceId", instance.ID, "err", releaseErr)
+		}
+		return false
+	}
+	s.vmMgr.Inspect(instance, func(v *vm.VM) { v.GPUAttachments = attachments })
+	slog.InfoContext(ctx, "LaunchRunInstances: GPUs claimed for instance", "instanceId", instance.ID,
+		"count", len(attachments), "attachments", attachments)
+	return true
 }
 
 // RunInstances is for non-daemon callers (tests). The daemon calls
@@ -1299,13 +1345,38 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 		return errors.New(awserrors.ErrorIncorrectInstanceState)
 	}
 
+	// A guest a fence could not show stopped still holds its charge, and uses it.
+	needCharge, err := s.vmMgr.StartCharge(instance)
+	if err != nil {
+		slog.WarnContext(ctx, "StartInstance: refused", "instanceId", command.ID, "err", err)
+		return errors.New(awserrors.ErrorIncorrectInstanceState)
+	}
 	instanceType, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]
-	if ok {
+	charged := false
+	if ok && needCharge {
 		if err := s.resourceMgr.Allocate(instanceType); err != nil {
 			slog.ErrorContext(ctx, "StartInstance: failed to allocate resources", "id", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInsufficientInstanceCapacity)
 		}
 		s.resourceMgr.BindExport(instance.ID)
+		if !s.vmMgr.ChargeTaken(instance) {
+			s.resourceMgr.Deallocate(instanceType)
+			slog.WarnContext(ctx, "StartInstance: refused, a terminate took the instance", "instanceId", command.ID)
+			return errors.New(awserrors.ErrorIncorrectInstanceState)
+		}
+		charged = true
+	}
+
+	// A stop that released the automatic address leaves the instance owed a new
+	// one. Before the launch, so an empty pool refuses the start.
+	startAddr, err := s.reassignAutoAssignedPublicIP(ctx, instance)
+	if err != nil {
+		if charged {
+			s.vmMgr.ReleaseCharge(instance)
+		}
+		slog.ErrorContext(ctx, "StartInstance: public IP allocation failed, refusing the start",
+			"instanceId", command.ID, "err", err)
+		return errors.New(awserrors.ValidErrorCodeFromError(err))
 	}
 
 	// Clear the stop intent before launch; a stale DesiredStopped would cause
@@ -1313,8 +1384,9 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 	s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) { v.DesiredState = vm.DesiredRunning })
 
 	if err := s.vmMgr.Start(ctx, instance.ID); err != nil {
-		if ok {
-			s.resourceMgr.Deallocate(instanceType)
+		s.rollbackStartPublicIP(ctx, instance, startAddr)
+		if charged {
+			s.vmMgr.ReleaseCharge(instance)
 		}
 		switch {
 		case errors.Is(err, vm.ErrInstanceNotFound):
@@ -1800,7 +1872,7 @@ func (s *InstanceServiceImpl) prepareDataVolumes(ctx context.Context, input *ec2
 			return nil, err
 		}
 		volumeID := aws.StringValue(created.VolumeId)
-		appendDataEBSRequest(instance, volumeID, p.deviceName, p.deleteOnTermination)
+		s.vmMgr.InspectRequests(instance, func(v *vm.VM) { appendDataEBSRequest(v, volumeID, p.deviceName, p.deleteOnTermination) })
 		infos = append(infos, VolumeInfo{
 			VolumeId:            volumeID,
 			DeviceName:          p.deviceName,
@@ -1837,14 +1909,10 @@ func (s *InstanceServiceImpl) createDataVolume(ctx context.Context, input *ec2.R
 	if !p.deleteOnTermination {
 		return created, nil
 	}
-	meta, err := s.metadata.GetVolume(ctx, accountID, aws.StringValue(created.VolumeId))
-	if err != nil {
-		slog.ErrorContext(ctx, "launch data volume metadata read failed",
-			"volumeId", aws.StringValue(created.VolumeId), "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	meta.DeleteOnTermination = true
-	if err := s.metadata.PutVolume(ctx, meta); err != nil {
+	if _, err := s.metadata.UpdateVolume(ctx, accountID, aws.StringValue(created.VolumeId), func(meta *ebsmetadata.Volume) error {
+		meta.DeleteOnTermination = true
+		return nil
+	}); err != nil {
 		slog.ErrorContext(ctx, "launch data volume metadata write failed",
 			"volumeId", aws.StringValue(created.VolumeId), "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -1882,35 +1950,31 @@ func (s *InstanceServiceImpl) prepareRootVolume(ctx context.Context, input *ec2.
 	}); err != nil {
 		return err
 	}
-	appendRootEBSRequest(instance, imageId, deviceName, deleteOnTermination)
+	// Under the manager lock, because the daemon persists the VM record under it.
+	s.vmMgr.InspectRequests(instance, func(v *vm.VM) { appendRootEBSRequest(v, imageId, deviceName, deleteOnTermination) })
 	return nil
 }
 
-// appendRootEBSRequest records the boot volume the launcher must attach. The
-// device name travels with it because the launcher writes it to the volume's
-// metadata, which is what DescribeVolumes reports as Attachments[].Device.
+// appendRootEBSRequest records the boot volume the launcher must attach; the
+// caller holds EBSRequests.Mu. The device name travels with it because the
+// volume's metadata, which DescribeVolumes reports, records it.
 func appendRootEBSRequest(instance *vm.VM, volumeID, deviceName string, deleteOnTermination bool) {
-	instance.EBSRequests.Mu.Lock()
 	instance.EBSRequests.Requests = append(instance.EBSRequests.Requests, vm.EBSRequest{
 		Name:                volumeID,
 		DeviceName:          deviceName,
 		Boot:                true,
 		DeleteOnTermination: deleteOnTermination,
 	})
-	instance.EBSRequests.Mu.Unlock()
 }
 
 // appendDataEBSRequest records a non-boot volume the launcher must attach at
-// the device name the request named, which is what DescribeVolumes reports as
-// Attachments[].Device.
+// the device name the request named; the caller holds EBSRequests.Mu.
 func appendDataEBSRequest(instance *vm.VM, volumeID, deviceName string, deleteOnTermination bool) {
-	instance.EBSRequests.Mu.Lock()
 	instance.EBSRequests.Requests = append(instance.EBSRequests.Requests, vm.EBSRequest{
 		Name:                volumeID,
 		DeviceName:          deviceName,
 		DeleteOnTermination: deleteOnTermination,
 	})
-	instance.EBSRequests.Mu.Unlock()
 }
 
 // rootVolumeSpec describes the boot volume a launch needs, in provider-neutral
@@ -1964,6 +2028,10 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 		slog.ErrorContext(ctx, "Encode root volume provider parameters failed", "volumeId", spec.volumeID, "err", err)
 		return errors.New(awserrors.ErrorServerInternal)
 	}
+	if err := s.metadata.CheckVolumeCreate(spec.accountID, spec.volumeID); err != nil {
+		slog.ErrorContext(ctx, "The root volume document cannot be written", "volumeId", spec.volumeID, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
+	}
 
 	created, err := s.ebsProvider.CreateVolume(ctx, ebsprovider.CreateVolumeRequest{
 		Versioned:              ebsprovider.NewVersioned(),
@@ -1986,7 +2054,7 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 
 	// DescribeVolumes enumerates ebsmetadata documents only, so a root volume
 	// without one is invisible and its attach-time state write fails.
-	if err := s.metadata.PutVolume(ctx, ebsmetadata.Volume{
+	if err := s.metadata.CreateVolume(ctx, ebsmetadata.Volume{
 		VolumeID: spec.volumeID, TenantID: spec.accountID,
 		CapacityGiB: safecast.IntToUint64(spec.sizeBytes / bytesPerGiB),
 		State:       string(ebsprovider.VolumeStateAvailable),
@@ -1998,11 +2066,8 @@ func (s *InstanceServiceImpl) createRootVolumeViaProvider(ctx context.Context, s
 		ProviderHandle: created.Handle,
 	}); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist root volume metadata", "volumeId", spec.volumeID, "err", err)
-		if delErr := s.ebsProvider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{
-			Versioned: ebsprovider.NewVersioned(), VolumeID: spec.volumeID, Handle: created.Handle,
-		}); delErr != nil {
-			slog.ErrorContext(ctx, "Failed to roll back untracked root volume", "volumeId", spec.volumeID, "err", delErr)
-		}
+		// A failed write may still land later, so the provider volume stays; the
+		// orphan listing shows it if no document ever names it.
 		return errors.New(awserrors.ErrorServerInternal)
 	}
 	return nil
@@ -2186,6 +2251,8 @@ func (s *InstanceServiceImpl) DescribeInstances(ctx context.Context, input *ec2.
 	}
 
 	reservationMap := make(map[string]*ec2.Reservation)
+	strict := natsmsg.StrictProjection(ctx)
+	var malformed []string
 
 	// Iterate under the manager lock to avoid races on Status, Instance, PublicIP, etc.
 	s.vmMgr.View(func(vms map[string]*vm.VM) {
@@ -2197,6 +2264,10 @@ func (s *InstanceServiceImpl) DescribeInstances(ctx context.Context, input *ec2.
 				continue
 			}
 			if instance.Reservation == nil || instance.Instance == nil {
+				// A strict caller must not read a skipped instance as absent.
+				if strict {
+					malformed = append(malformed, instance.ID)
+				}
 				continue
 			}
 
@@ -2243,6 +2314,11 @@ func (s *InstanceServiceImpl) DescribeInstances(ctx context.Context, input *ec2.
 			reservationMap[resID].Instances = append(reservationMap[resID].Instances, projected)
 		}
 	})
+	if len(malformed) > 0 {
+		slog.ErrorContext(ctx, "DescribeInstances: strict listing refused, instance has no reservation or instance projection",
+			"instances", malformed)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 
 	reservations := slices.Collect(maps.Values(reservationMap))
 
@@ -2455,6 +2531,10 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 			"The instance '%s' must be in a 'running', 'pending', 'stopping' or 'stopped' state for this operation.", instanceID)
 	}
 
+	if len(input.Groups) > 0 {
+		return s.modifyInstanceGroups(ctx, instanceID, accountID, aws.StringValueSlice(input.Groups))
+	}
+
 	if input.SourceDestCheck != nil {
 		if input.SourceDestCheck.Value != nil && !*input.SourceDestCheck.Value {
 			return nil, errors.New(awserrors.ErrorUnsupported)
@@ -2576,6 +2656,107 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 
 	slog.InfoContext(ctx, "ModifyInstanceAttribute: completed successfully", "instanceId", instanceID)
 	return &ec2.ModifyInstanceAttributeOutput{}, nil
+}
+
+// modifyInstanceGroups replaces the security groups of the instance's only
+// interface, then records the new set on the instance. A running instance is
+// changed by its owner; a stopped one through the shared record.
+func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instanceID, accountID string, groupIDs []string) (*ec2.ModifyInstanceAttributeOutput, error) {
+	var eniIDs []string
+	var running bool
+	if s.vmMgr != nil {
+		var v *vm.VM
+		if v, running = s.vmMgr.Get(instanceID); running {
+			var primary string
+			var extra []vm.ExtraENI
+			s.vmMgr.Inspect(v, func(v *vm.VM) { primary, extra = v.ENIId, v.ExtraENIs })
+			eniIDs = instanceENIIDs(primary, s.vmMgr.ENISlotMapKeys(v), extra)
+		}
+	}
+	if !running {
+		v, err := s.stoppedStore.LoadStoppedInstance(instanceID)
+		if err != nil {
+			slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to load stopped instance", "instanceId", instanceID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		if v == nil || v.Status != vm.StateStopped {
+			return nil, notStoppedError(instanceID)
+		}
+		eniIDs = instanceENIIDs(v.ENIId, slices.Collect(maps.Keys(v.ENIRequests.AttachedByENIID)), v.ExtraENIs)
+	}
+
+	switch {
+	case len(eniIDs) > 1:
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+			"There are multiple interfaces attached to instance '%s'. Please specify an interface ID for the operation instead.", instanceID)
+	case len(eniIDs) == 0:
+		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+			"The instance '%s' has no network interface.", instanceID)
+	}
+	eniID := eniIDs[0]
+
+	if s.eniCreator == nil {
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+
+	groups, err := s.eniCreator.SetENISecurityGroups(ctx, accountID, eniID, groupIDs)
+	if err != nil {
+		slog.WarnContext(ctx, "ModifyInstanceAttribute: security group change refused", "instanceId", instanceID, "eniId", eniID, "err", err)
+		return nil, err
+	}
+
+	setGroups := func(v *vm.VM) {
+		if v.Instance == nil {
+			return
+		}
+		v.Instance.SecurityGroups = groups
+		for _, nic := range v.Instance.NetworkInterfaces {
+			if nic != nil && aws.StringValue(nic.NetworkInterfaceId) == eniID {
+				nic.Groups = groups
+			}
+		}
+	}
+	if running {
+		found, err := s.vmMgr.UpdateAndPersist(instanceID, func(v *vm.VM) bool {
+			setGroups(v)
+			return true
+		})
+		if err != nil {
+			slog.ErrorContext(ctx, "ModifyInstanceAttribute: persist failed", "instanceId", instanceID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+		if !found {
+			return nil, notStoppedError(instanceID)
+		}
+	} else if _, err := s.stoppedStore.UpdateStoppedInstance(instanceID, setGroups); err != nil {
+		if errors.Is(err, kvstore.ErrNotFound) {
+			return nil, notStoppedError(instanceID)
+		}
+		slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to write modified instance to KV", "instanceId", instanceID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+
+	slog.InfoContext(ctx, "ModifyInstanceAttribute: replaced security groups", "instanceId", instanceID, "eniId", eniID, "groups", groupIDs)
+	return &ec2.ModifyInstanceAttributeOutput{}, nil
+}
+
+// instanceENIIDs lists the interfaces an instance record holds: the launch
+// interface, each hot-plugged one and each system extra. It reads no ENI
+// records, so its cost does not grow with the account's interfaces.
+func instanceENIIDs(primary string, hotPlugged []string, extra []vm.ExtraENI) []string {
+	var ids []string
+	if primary != "" {
+		ids = append(ids, primary)
+	}
+	for _, id := range hotPlugged {
+		if id != primary {
+			ids = append(ids, id)
+		}
+	}
+	for _, e := range extra {
+		ids = append(ids, e.ENIID)
+	}
+	return ids
 }
 
 // modifiableInstanceState reads instanceID's state from this node's running set,
@@ -2733,6 +2914,24 @@ func (s *InstanceServiceImpl) StoppedInstanceNode(instanceID string) string {
 	return instance.LastNode
 }
 
+// StoppedInstanceConsole returns the node that last ran a stopped instance the
+// caller can see, and the console file path it wrote there. An unknown ID or
+// another account's instance is InvalidInstanceID.NotFound.
+func (s *InstanceServiceImpl) StoppedInstanceConsole(ctx context.Context, instanceID, accountID string) (lastNode, logPath string, err error) {
+	if s.stoppedStore == nil {
+		return "", "", errors.New(awserrors.ErrorServerInternal)
+	}
+	instance, err := s.stoppedStore.LoadStoppedInstance(instanceID)
+	if err != nil && !errors.Is(err, jetstream.ErrInvalidKey) {
+		slog.ErrorContext(ctx, "StoppedInstanceConsole: failed to load stopped instance", "instanceId", instanceID, "err", err)
+		return "", "", errors.New(awserrors.ErrorServerInternal)
+	}
+	if instance == nil || !IsInstanceVisible(accountID, instance.AccountID) {
+		return "", "", awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", instanceID)
+	}
+	return instance.LastNode, instance.Config.ConsoleLogPath, nil
+}
+
 // startLocalRecord answers a start for an instance this node holds locally but
 // the stopped store does not, reading the record's state rather than its mere
 // presence. Only an error-state record is started here: it is what a failed
@@ -2810,6 +3009,19 @@ func (s *InstanceServiceImpl) StartStoppedInstance(ctx context.Context, input *S
 		slog.WarnContext(ctx, "StartStoppedInstance: instance not visible",
 			"instanceId", input.InstanceID, "callerAccount", accountID, "ownerAccount", instance.AccountID)
 		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", input.InstanceID)
+	}
+
+	// Refuse a start this node cannot place before the claim changes the
+	// record's intent. Allocate after the claim still decides, and its undo
+	// covers capacity that goes in between.
+	if it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]; !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
+		// A start with no root volume fails on that, not on capacity.
+		if s.missingRootRequest(instance) {
+			return nil, noRootVolumeError(instance)
+		}
+		slog.WarnContext(ctx, "StartStoppedInstance: no capacity on this node, refusing before the claim",
+			"instanceId", instance.ID, "instanceType", instance.InstanceType)
+		return nil, s.capacityRefusal(ctx, instance)
 	}
 
 	// Atomic claim: at most one caller across the cluster can win this race
@@ -2997,7 +3209,7 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 
 	// Before Run, so a pool with nothing left refuses the start instead of
 	// booting a guest the customer cannot reach.
-	addressAllocated, err := s.reassignAutoAssignedPublicIP(ctx, instance)
+	startAddr, err := s.reassignAutoAssignedPublicIP(ctx, instance)
 	if err != nil {
 		slog.ErrorContext(ctx, "launchClaimedInstance: public IP allocation failed — refusing the start",
 			"instanceId", instance.ID, "err", err)
@@ -3026,16 +3238,15 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 	}
 	if err := launchErr; err != nil {
 		slog.ErrorContext(ctx, "launchClaimedInstance: relaunch failed", "instanceId", instance.ID, "err", err)
-		if addressAllocated {
-			s.rollbackStartPublicIP(ctx, instance)
-		}
+		s.rollbackStartPublicIP(ctx, instance, startAddr)
 		if gpuClaimed {
 			if relErr := s.gpuClaimer.Release(instance.ID); relErr != nil {
 				slog.ErrorContext(ctx, "launchClaimedInstance: GPU release failed after launch failure",
 					"instanceId", instance.ID, "err", relErr)
 			}
 		}
-		s.resourceMgr.Deallocate(instanceType)
+		// Through the one return point, since a fence during the launch may have returned it.
+		s.vmMgr.ReleaseCharge(instance)
 		s.vmMgr.Delete(instance.ID)
 		undo()
 		if refusal := volumeHeldElsewhereError(err); refusal != nil {
@@ -3085,13 +3296,9 @@ func volumeHeldElsewhereError(err error) error {
 		awserrors.Errorf(awserrors.ErrorIncorrectState, "%s", err.Error()))
 }
 
-// restoreClaimedStoppedInstance writes instance back to the shared
-// stopped-instance store after a downstream failure that follows a
-// successful ClaimStoppedInstance (which already removed it), so the claim
-// does not silently lose the instance. Best-effort: the caller already has
-// an error to return, so a restore failure is logged, not surfaced — the
-// instance is still safely stopped in the local vm.Manager's view (it was
-// never inserted, or was removed again above).
+// restoreClaimedStoppedInstance writes a claimed instance back as stopped after
+// a failed start. It writes once: a retry after a write that landed could
+// overwrite a newer claim. The caller has an error to return, so this only logs.
 func (s *InstanceServiceImpl) restoreClaimedStoppedInstance(ctx context.Context, instance *vm.VM) {
 	if err := s.stoppedStore.WriteStoppedInstance(instance.ID, instance); err != nil {
 		slog.ErrorContext(ctx, "StartStoppedInstance: failed to restore claimed instance to shared KV after downstream failure",
@@ -3243,7 +3450,7 @@ func (s *InstanceServiceImpl) deleteInstanceVolumes(ctx context.Context, instanc
 				continue
 			}
 			// A volume already gone is the detach's own goal, not a failure.
-			if err := s.volumeDeleter.DetachVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, owedFor(ebsRequest.Name)); err != nil &&
+			if err := s.volumeDeleter.DetachVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, instance.ID, owedFor(ebsRequest.Name)); err != nil &&
 				!awserrors.IsNotFound(err) && !objectstore.IsNoSuchKeyError(err) {
 				slog.ErrorContext(ctx, "TerminateStoppedInstance: failed to detach volume", "name", ebsRequest.Name, "err", err)
 				lastErr = err
@@ -3262,7 +3469,7 @@ func (s *InstanceServiceImpl) deleteInstanceVolumes(ctx context.Context, instanc
 		// clears a Boot volume, runtime/daemon/vm_adapters.go) before deleting, so
 		// DeleteVolume's in-use guard does not reject an otherwise-legitimate
 		// delete. The resulting error is surfaced into lastErr, not swallowed.
-		if err := s.volumeDeleter.DeleteVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, owedFor(ebsRequest.Name)); err != nil {
+		if err := s.volumeDeleter.DeleteVolumeOnTerminate(ctx, ebsRequest.Name, instance.AccountID, instance.ID, owedFor(ebsRequest.Name)); err != nil {
 			slog.ErrorContext(ctx, "TerminateStoppedInstance: failed to delete volume", "name", ebsRequest.Name, "err", err)
 			lastErr = err
 		}
@@ -3305,98 +3512,184 @@ func (s *InstanceServiceImpl) allocatePublicIP(ctx context.Context, eniID, insta
 // An exhausted pool is returned as an error so the caller refuses the start
 // rather than booting a guest the customer cannot reach.
 //
-// allocated reports whether an address came out of the pool here, which is the
-// only case a later failure may hand back: an Elastic IP adopted below is the
-// customer's and a rollback must not touch it.
-func (s *InstanceServiceImpl) reassignAutoAssignedPublicIP(ctx context.Context, instance *vm.VM) (allocated bool, err error) {
-	if !instance.AutoAssignPublicIP || instance.PublicIP != "" || instance.ENIId == "" {
-		return false, nil
+// The address fields are written under the manager lock, and only on the record
+// this start holds. An address that came out of the pool is returned, and only
+// that lease may be handed back by rollbackStartPublicIP.
+func (s *InstanceServiceImpl) reassignAutoAssignedPublicIP(ctx context.Context, instance *vm.VM) (*startAddress, error) {
+	var owed, held bool
+	var accountID, eniID string
+	// An absent record is left to the launch, which reports it as not found.
+	found := s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) {
+		held = v == instance
+		owed = held && v.AutoAssignPublicIP && v.PublicIP == "" && v.ENIId != ""
+		accountID, eniID = v.AccountID, v.ENIId
+	})
+	if found && !held {
+		return nil, errors.New(awserrors.ErrorIncorrectInstanceState)
+	}
+	if !owed {
+		return nil, nil
 	}
 	// The flag is cleared only once the instance is holding an address, so a
 	// refused start stays owed one and the retry does not bring it up with none.
-	eni, err := s.eniInfoForStart(ctx, instance)
+	eni, err := s.eniInfoForStart(ctx, accountID, eniID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
-	// An Elastic IP associated while the instance was stopped is what it comes
-	// back on. Auto-assigning here would hand the customer a second address they
-	// never asked for, so adopt the EIP instead and take nothing from the pool.
-	if s.eniCreator != nil {
-		owned, eipErr := s.eniCreator.ENIHasEIP(ctx, instance.AccountID, instance.ENIId)
+	// The stop clears the ENI's address, so one here is an Elastic IP associated
+	// while the instance was stopped, or a clear that failed. Only then is the
+	// association scan worth its cost. An EIP is adopted and nothing is allocated.
+	if eni.PublicIpAddress != "" {
+		owned, eipErr := s.eniCreator.ENIHasEIP(ctx, accountID, eniID)
 		if eipErr != nil {
-			return false, fmt.Errorf("check EIP association for %s: %w", instance.ENIId, eipErr)
+			return nil, fmt.Errorf("check EIP association for %s: %w", eniID, eipErr)
 		}
 		if owned {
-			instance.PublicIP = eni.PublicIpAddress
-			instance.PublicIPPool = eni.PublicIpPool
-			instance.AutoAssignPublicIP = false
+			s.setStartAddress(instance, eni.PublicIpAddress, eni.PublicIpPool)
 			slog.InfoContext(ctx, "StartStoppedInstance: instance starts on the Elastic IP associated to its interface",
-				"instanceId", instance.ID, "eniId", instance.ENIId, "publicIp", instance.PublicIP)
-			return false, nil
+				"instanceId", instance.ID, "eniId", eniID, "publicIp", eni.PublicIpAddress)
+			return nil, nil
 		}
 	}
 
-	publicIP, poolName, err := s.allocatePublicIP(ctx, instance.ENIId, instance.ID)
+	publicIP, poolName, err := s.allocatePublicIP(ctx, eniID, instance.ID)
 	if err != nil {
-		return false, fmt.Errorf("allocate public IP for %s: %w", instance.ID, err)
+		return nil, fmt.Errorf("allocate public IP for %s: %w", instance.ID, err)
 	}
-	if updateErr := s.eniCreator.UpdateENIPublicIP(ctx, instance.AccountID, instance.ENIId, publicIP, poolName); updateErr != nil {
-		// The reconciler builds the NAT rule from this record, so an address the
-		// instance holds but the record does not is an address nothing routes.
-		slog.WarnContext(ctx, "StartStoppedInstance: failed to update ENI with public IP",
-			"instanceId", instance.ID, "eniId", instance.ENIId, "err", updateErr)
+	addr := &startAddress{accountID: accountID, eniID: eniID, ip: publicIP, pool: poolName,
+		vpcID: eni.VpcID, privateIP: eni.PrivateIpAddress, mac: eni.MacAddress}
+	// The reconciler builds the NAT rule from the ENI record, so an address the
+	// record does not hold is an address nothing routes: refuse the start. The
+	// write goes only over the address read above, so an Elastic IP stamped since is kept.
+	swapped, err := s.eniCreator.SwapENIPublicIP(ctx, accountID, eniID, eni.PublicIpAddress, publicIP, poolName)
+	switch {
+	case err != nil:
+		s.releaseStartLease(ctx, addr)
+		return nil, fmt.Errorf("record public IP on ENI %s: %w", eniID, err)
+	case !swapped:
+		s.releaseStartLease(ctx, addr)
+		slog.WarnContext(ctx, "StartStoppedInstance: the interface took another address during the start, refusing it",
+			"instanceId", instance.ID, "eniId", eniID)
+		return nil, errors.New(awserrors.ErrorIncorrectInstanceState)
 	}
-	if natErr := projection.New(s.natsConn).AddNAT(eni.VpcID, publicIP, eni.PrivateIpAddress,
-		topology.Port(instance.ENIId), eni.MacAddress); natErr != nil {
+	if natErr := projection.New(s.natsConn).AddNAT(addr.vpcID, publicIP, addr.privateIP,
+		topology.Port(eniID), addr.mac); natErr != nil {
 		// Neutralise before releasing in case the timeout committed the rule.
-		projection.New(s.natsConn).RemoveNAT(eni.VpcID, publicIP, eni.PrivateIpAddress,
-			topology.Port(instance.ENIId), eni.MacAddress)
-		s.releaseAutoAssignedPublicIP(ctx, instance.AccountID, instance.ENIId, publicIP, poolName)
-		return false, natErr
+		s.giveBackStartAddress(ctx, addr)
+		return nil, natErr
 	}
 
-	instance.PublicIP = publicIP
-	instance.PublicIPPool = poolName
-	instance.AutoAssignPublicIP = false
-	slog.InfoContext(ctx, "StartStoppedInstance: auto-assigned a new public IP",
-		"instanceId", instance.ID, "publicIp", publicIP, "pool", poolName)
-	return true, nil
+	switch s.setStartAddress(instance, publicIP, poolName) {
+	case startAddressSet:
+		slog.InfoContext(ctx, "StartStoppedInstance: auto-assigned a new public IP",
+			"instanceId", instance.ID, "publicIp", publicIP, "pool", poolName)
+		return addr, nil
+	case startAddressKept:
+		// An AssociateAddress landed first; the instance keeps what it gave.
+		s.giveBackStartAddress(ctx, addr)
+		return nil, nil
+	default:
+		s.giveBackStartAddress(ctx, addr)
+		return nil, errors.New(awserrors.ErrorIncorrectInstanceState)
+	}
+}
+
+// startAddress is a pool address one start took, with what is needed to give
+// it back without touching an address another request wrote since.
+type startAddress struct {
+	accountID, eniID, ip, pool string
+	vpcID, privateIP, mac      string
+}
+
+type startAddressResult int
+
+const (
+	startAddressGone startAddressResult = iota
+	startAddressKept
+	startAddressSet
+)
+
+// setStartAddress writes ip to the record this start holds, if it still has
+// no address. It reports whether the record was gone or replaced, already had
+// an address, or took ip.
+func (s *InstanceServiceImpl) setStartAddress(instance *vm.VM, ip, pool string) startAddressResult {
+	result := startAddressGone
+	s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) {
+		switch {
+		case v != instance:
+		case v.PublicIP != "":
+			result = startAddressKept
+		default:
+			v.PublicIP = ip
+			v.PublicIPPool = pool
+			v.AutoAssignPublicIP = false
+			if v.Instance != nil {
+				v.Instance.PublicIpAddress = aws.String(ip)
+			}
+			result = startAddressSet
+		}
+	})
+	return result
 }
 
 // eniInfoForStart reads the interface a start is bringing back up. The stored
 // instance carries the launch-time copy, which a cross-node start and an EIP
 // associated while stopped both outdate, so the record is read fresh.
-func (s *InstanceServiceImpl) eniInfoForStart(ctx context.Context, instance *vm.VM) (*ENIInfo, error) {
+func (s *InstanceServiceImpl) eniInfoForStart(ctx context.Context, accountID, eniID string) (*ENIInfo, error) {
 	if s.eniCreator == nil {
 		return nil, fmt.Errorf("no ENI service on this node: %w", errors.New(awserrors.ErrorServerInternal))
 	}
-	eni, err := s.eniCreator.GetENI(ctx, instance.AccountID, instance.ENIId)
+	eni, err := s.eniCreator.GetENI(ctx, accountID, eniID)
 	if err != nil {
-		return nil, fmt.Errorf("read ENI %s: %w", instance.ENIId, err)
+		return nil, fmt.Errorf("read ENI %s: %w", eniID, err)
 	}
 	return eni, nil
 }
 
 // rollbackStartPublicIP returns the address a start took when the launch that
 // followed failed, so a refused start does not cost the pool a slot per attempt.
-// The instance goes back to the stopped store still marked for re-assignment.
-func (s *InstanceServiceImpl) rollbackStartPublicIP(ctx context.Context, instance *vm.VM) {
-	if instance.PublicIP == "" || instance.PublicIPPool == "" {
+// The instance stays owed an address unless another request gave it one.
+func (s *InstanceServiceImpl) rollbackStartPublicIP(ctx context.Context, instance *vm.VM, addr *startAddress) {
+	if addr == nil {
 		return
 	}
-	vpcID := ""
-	privateIP := ""
-	if instance.Instance != nil {
-		vpcID = aws.StringValue(instance.Instance.VpcId)
-		privateIP = aws.StringValue(instance.Instance.PrivateIpAddress)
+	s.giveBackStartAddress(ctx, addr)
+	s.vmMgr.UpdateState(instance.ID, func(v *vm.VM) {
+		if v != instance || v.PublicIP != addr.ip {
+			return
+		}
+		v.PublicIP = ""
+		v.PublicIPPool = ""
+		v.AutoAssignPublicIP = true
+		if v.Instance != nil {
+			v.Instance.PublicIpAddress = nil
+			v.Instance.PublicDnsName = nil
+		}
+	})
+}
+
+// giveBackStartAddress removes the NAT rule for a start's address, clears the
+// ENI only while it still names that address, and releases the lease.
+func (s *InstanceServiceImpl) giveBackStartAddress(ctx context.Context, addr *startAddress) {
+	projection.New(s.natsConn).RemoveNAT(addr.vpcID, addr.ip, addr.privateIP, topology.Port(addr.eniID), addr.mac)
+	if _, err := s.eniCreator.SwapENIPublicIP(ctx, addr.accountID, addr.eniID, addr.ip, "", ""); err != nil {
+		slog.WarnContext(ctx, "StartStoppedInstance: failed to clear the start's public IP from the ENI",
+			"eniId", addr.eniID, "publicIp", addr.ip, "err", err)
 	}
-	projection.New(s.natsConn).RemoveNAT(vpcID, instance.PublicIP, privateIP,
-		topology.Port(instance.ENIId), instance.ENIMac)
-	s.releaseAutoAssignedPublicIP(ctx, instance.AccountID, instance.ENIId, instance.PublicIP, instance.PublicIPPool)
-	instance.PublicIP = ""
-	instance.PublicIPPool = ""
-	instance.AutoAssignPublicIP = true
+	s.releaseStartLease(ctx, addr)
+}
+
+// releaseStartLease returns a start's address to its pool. The release is
+// scoped to the ENI, so an address the pool has since given out is not freed.
+func (s *InstanceServiceImpl) releaseStartLease(ctx context.Context, addr *startAddress) {
+	if s.ipReleaser == nil {
+		return
+	}
+	if err := s.ipReleaser.ReleaseIP(ctx, addr.pool, addr.ip, addr.eniID); err != nil {
+		slog.WarnContext(ctx, "StartStoppedInstance: failed to release the start's public IP",
+			"publicIp", addr.ip, "pool", addr.pool, "err", err)
+	}
 }
 
 // rollbackAutoAssignedPublicIP unwinds a failed auto-assign: clears the ENI
@@ -4065,10 +4358,10 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 	if meta.TenantID != accountID {
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}
-	if meta.State == "in-use" {
+	if meta.EffectiveState() == ebsmetadata.VolumeStateInUse {
 		return nil, awserrors.Errorf(awserrors.ErrorVolumeInUse, "%s is already attached to an instance", volumeID)
 	}
-	if meta.State != "available" {
+	if meta.EffectiveState() != ebsmetadata.VolumeStateAvailable {
 		return nil, errors.New(awserrors.ErrorVolumeInUse)
 	}
 	if meta.AvailabilityZone != "" && s.config != nil && s.config.AZ != "" && meta.AvailabilityZone != s.config.AZ {
@@ -4080,12 +4373,28 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 		return nil, err
 	}
 
-	meta.State = "in-use"
-	meta.AttachedInstance = instanceID
-	meta.DeviceName = device
-	meta.AttachedAt = time.Now()
-	if err := s.metadata.PutVolume(ctx, meta); err != nil {
+	// The claim repeats the checks above in one compare-and-set, so a delete
+	// or attach that landed since the read refuses it.
+	claimed := ebsmetadata.Attachment{InstanceID: instanceID, AttachedAt: time.Now().UTC()}
+	if _, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(v *ebsmetadata.Volume) error {
+		switch {
+		case v.EffectiveState() == ebsmetadata.VolumeStateInUse:
+			return awserrors.Errorf(awserrors.ErrorVolumeInUse, "%s is already attached to an instance", volumeID)
+		case v.EffectiveState() != ebsmetadata.VolumeStateAvailable || v.AttachedInstance != "":
+			return errors.New(awserrors.ErrorVolumeInUse)
+		}
+		v.State = ebsmetadata.VolumeStateInUse
+		v.AttachedInstance = claimed.InstanceID
+		v.AttachedAt = claimed.AttachedAt
+		v.DeviceName = device
+		return nil
+	}); err != nil {
+		if _, coded := awserrors.ResolveErrorCode(err); coded {
+			return nil, err
+		}
 		slog.ErrorContext(ctx, "AttachVolumeToStopped: failed to claim volume", "volumeId", volumeID, "err", err)
+		// An ambiguous claim may have landed; release exactly it.
+		s.releaseStoppedClaim(ctx, accountID, volumeID, claimed)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
@@ -4103,13 +4412,7 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 		err = conflict
 	}
 	if err != nil {
-		meta.State = "available"
-		meta.AttachedInstance = ""
-		meta.DeviceName = ""
-		meta.AttachedAt = time.Time{}
-		if rerr := s.metadata.PutVolume(ctx, meta); rerr != nil {
-			slog.ErrorContext(ctx, "AttachVolumeToStopped: failed to release volume after a failed record edit", "volumeId", volumeID, "err", rerr)
-		}
+		s.releaseStoppedClaim(ctx, accountID, volumeID, claimed)
 		if conflict != nil {
 			return nil, conflict
 		}
@@ -4128,6 +4431,27 @@ func (s *InstanceServiceImpl) AttachVolumeToStopped(ctx context.Context, input *
 		State:      aws.String(ec2.VolumeAttachmentStateAttaching),
 	}, nil
 }
+
+// releaseStoppedClaim clears exactly the attachment a stopped attach made, so
+// a later attachment of the volume is never cleared.
+func (s *InstanceServiceImpl) releaseStoppedClaim(ctx context.Context, accountID, volumeID string, claimed ebsmetadata.Attachment) {
+	_, err := s.metadata.UpdateVolume(ctx, accountID, volumeID, func(v *ebsmetadata.Volume) error {
+		if !v.Attachment().Same(claimed) {
+			return errClaimGone
+		}
+		v.State = ebsmetadata.VolumeStateAvailable
+		v.AttachedInstance = ""
+		v.DeviceName = ""
+		v.AttachedAt = time.Time{}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errClaimGone) && !objectstore.IsNoSuchKeyError(err) {
+		slog.ErrorContext(ctx, "AttachVolumeToStopped: failed to release the volume claim", "volumeId", volumeID, "err", err)
+	}
+}
+
+// errClaimGone ends a release that finds the claim already gone.
+var errClaimGone = errors.New("volume claim already gone")
 
 // AccountTeardownOutstanding reports instances not terminated with every dependent done.
 // Terminated records expire after 1h, so it is never sole evidence an account is clear.

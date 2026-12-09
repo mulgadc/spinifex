@@ -36,7 +36,7 @@ func runningSet(vms ...*vm.VM) map[string]*vm.VM {
 func writeRunningSet(t *testing.T, m *daemon.JetStreamManager, vms ...*vm.VM) {
 	t.Helper()
 	require.NoError(t, m.WriteNodeMarker(localNode))
-	m.WriteRunningSet(localNode, localAZ, runningSet(vms...))
+	m.WriteRunningSetOf(localNode, localAZ, runningSet(vms...))
 }
 
 // recordRevision reads the revision of a record straight from the bucket, so a
@@ -170,7 +170,7 @@ func TestWriteRunningSet_StampsOwnership(t *testing.T) {
 	unowned := &vm.VM{ID: "i-1", InstanceType: "t3.nano", Status: vm.StateRunning}
 
 	require.NoError(t, m.WriteNodeMarker(localNode))
-	m.WriteRunningSet(localNode, localAZ, runningSet(unowned))
+	m.WriteRunningSetOf(localNode, localAZ, runningSet(unowned))
 
 	record, err := m.LoadInstanceRecord("i-1")
 	require.NoError(t, err)

@@ -8,7 +8,6 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
-	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
@@ -50,26 +49,39 @@ func providerHolds(t *testing.T, svc *VolumeServiceImpl, volumeID string) bool {
 	return err == nil
 }
 
-// Verifies: ADR-0003:S2. A snapshot recorded while DeleteVolume decides keeps
-// the volume: the delete is refused, nothing is fenced, and a reclaim sweep
-// leaves the provider's data alone.
-func TestS2_DeleteVolumeRefusesASnapshotRecordedDuringTheDelete(t *testing.T) {
+// requireDeleteWaitsForTheLateSnapshot checks a delete that a snapshot raced:
+// the volume stays deleting while the snapshot names it, the reaper keeps the
+// provider's data, and once the snapshot is gone a sweep reclaims the volume.
+func requireDeleteWaitsForTheLateSnapshot(t *testing.T, svc *VolumeServiceImpl, kv jetstream.KeyValue, volumeID string) {
+	t.Helper()
+	meta, err := svc.GetVolumeMetadata(testVolAccountID, volumeID)
+	require.NoError(t, err)
+	assert.Equalf(t, volumeStateDeleting, meta.State, "ADR-0003:S2: a recorded delete is never reverted (service_impl.go DeleteVolume)")
+
+	reclaimed, err := svc.NewVolumeReclaimReaper().Sweep(context.Background())
+	require.NoError(t, err)
+	assert.Zerof(t, reclaimed, "ADR-0003:S2: the reaper keeps a volume a snapshot names (volume_reclaim_reaper.go Sweep)")
+	assert.True(t, providerHolds(t, svc, volumeID))
+
+	_, err = kv.Put(context.Background(), volumeID, []byte(`[]`))
+	require.NoError(t, err)
+	reclaimed, err = svc.NewVolumeReclaimReaper().Sweep(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, reclaimed, "the volume is reclaimed once no snapshot names it")
+	assert.False(t, providerHolds(t, svc, volumeID))
+}
+
+// Verifies: ADR-0003:S2. A snapshot recorded between DeleteVolume's index check
+// and its fence: the delete is already recorded, so it answers success, as AWS
+// does, and the volume waits for the snapshot.
+func TestS2_DeleteVolumeWithASnapshotRecordedDuringTheDeleteWaitsForIt(t *testing.T) {
 	svc, kv := fenceTestService(t)
 	svc.snapshotKV = &lateSnapshotKV{KeyValue: kv}
 	seedVolume(t, svc, "vol-racing0000000", "available", "")
 
 	_, err := svc.DeleteVolume(context.Background(), &ec2.DeleteVolumeInput{VolumeId: aws.String("vol-racing0000000")}, testVolAccountID)
-	require.Errorf(t, err, "ADR-0003:S2: DeleteVolume must decide on the index by compare-and-set (service_impl.go fenceVolumeForDelete)")
-	code, _, ok := awserrors.ResolveErrorDetail(err)
-	require.True(t, ok)
-	assert.Equal(t, awserrors.ErrorVolumeInUse, code)
-
-	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-racing0000000")
 	require.NoError(t, err)
-	assert.Equalf(t, "available", meta.State, "ADR-0003:S2: a refused delete leaves the volume as it was")
-	_, err = svc.NewVolumeReclaimReaper().Sweep(context.Background())
-	require.NoError(t, err)
-	assert.Truef(t, providerHolds(t, svc, "vol-racing0000000"), "ADR-0003:S2: a refused delete leaves the provider's data")
+	requireDeleteWaitsForTheLateSnapshot(t, svc, kv, "vol-racing0000000")
 }
 
 // Verifies: ADR-0003:S2. The reclaim reaper never deletes a volume that a
@@ -130,15 +142,15 @@ func TestS2_TerminateCompletesADeleteInProgress(t *testing.T) {
 	_, err := kv.Put(context.Background(), "vol-terminate0000", []byte(`["`+ebsmetadata.SnapshotIndexDeleteFence+`"]`))
 	require.NoError(t, err)
 
-	require.NoError(t, svc.DeleteVolumeOnTerminate(context.Background(), "vol-terminate0000", testVolAccountID, ec2instance.OwedUnpublish{}))
+	require.NoError(t, svc.DeleteVolumeOnTerminate(context.Background(), "vol-terminate0000", testVolAccountID, "i-terminating0000", ec2instance.OwedUnpublish{}))
 	meta, err := svc.GetVolumeMetadata(testVolAccountID, "vol-terminate0000")
 	require.NoError(t, err)
 	assert.Equal(t, volumeStateDeleting, meta.State)
 }
 
 // Verifies: ADR-0003:S2. The same race on an existing, empty index key: the
-// fence's Update loses on revision, is read again, and the delete is refused.
-func TestS2_DeleteVolumeRefusesASnapshotRecordedOnAnExistingKey(t *testing.T) {
+// fence's Update loses on revision, is read again, and finds the snapshot.
+func TestS2_DeleteVolumeWithASnapshotRecordedOnAnExistingKeyWaitsForIt(t *testing.T) {
 	svc, kv := fenceTestService(t)
 	_, err := kv.Put(context.Background(), "vol-existing00000", []byte(`[]`))
 	require.NoError(t, err)
@@ -146,8 +158,6 @@ func TestS2_DeleteVolumeRefusesASnapshotRecordedOnAnExistingKey(t *testing.T) {
 	seedVolume(t, svc, "vol-existing00000", "available", "")
 
 	_, err = svc.DeleteVolume(context.Background(), &ec2.DeleteVolumeInput{VolumeId: aws.String("vol-existing00000")}, testVolAccountID)
-	require.Error(t, err)
-	code, _, ok := awserrors.ResolveErrorDetail(err)
-	require.True(t, ok)
-	assert.Equalf(t, awserrors.ErrorVolumeInUse, code, "ADR-0003:S2: a lost compare-and-set is read again, not an internal error")
+	require.NoErrorf(t, err, "ADR-0003:S2: a lost compare-and-set is read again, not an internal error")
+	requireDeleteWaitsForTheLateSnapshot(t, svc, kv, "vol-existing00000")
 }

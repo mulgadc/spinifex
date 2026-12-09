@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -376,16 +378,16 @@ func reportGuestsLeftRunning(severe bool, msg string) {
 	defer nc.Close()
 	node := cfg.Node
 
-	responses, err := collectResponses(nc, clusterv1.NodeVMsSubject, guestEnumerationTimeout)
+	frames, _, err := natsmsg.Gather(context.Background(), nc, clusterv1.NodeVMsSubject, nil, natsmsg.GatherOpts{Timeout: guestEnumerationTimeout})
 	if err != nil {
 		slog.Warn("could not enumerate local guests", "node", node, "error", err)
 		return
 	}
 
 	var running []string
-	for _, data := range responses {
+	for _, frame := range frames {
 		var resp clusterv1.NodeVMsResponse
-		if err := json.Unmarshal(data, &resp); err != nil {
+		if err := json.Unmarshal(frame.Data, &resp); err != nil {
 			continue
 		}
 		if resp.Node != node {

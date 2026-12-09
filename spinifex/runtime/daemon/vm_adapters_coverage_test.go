@@ -71,13 +71,13 @@ func TestStateStoreAdapter_DelegatesToJetStream(t *testing.T) {
 	require.NoError(t, jsm.InitTerminatedInstanceBucket())
 
 	var persistedNode string
-	adapter := newStateStoreAdapter(jsm, func(nodeID string, _ map[string]*vm.VM) error {
+	adapter := newStateStoreAdapter(jsm, func(nodeID string, _ func(func(map[string]*vm.VM))) error {
 		persistedNode = nodeID
 		return nil
 	})
 
 	t.Run("running set goes through persist", func(t *testing.T) {
-		require.NoError(t, adapter.SaveRunningState("node-persist", map[string]*vm.VM{}))
+		require.NoError(t, adapter.SaveRunningState("node-persist", func(fn func(map[string]*vm.VM)) { fn(map[string]*vm.VM{}) }))
 		assert.Equal(t, "node-persist", persistedNode)
 
 		vms, found, err := adapter.LoadRunningState(uniqueAdapterID("node-none"))
@@ -457,6 +457,10 @@ func (getFailingStore) GetObject(context.Context, *s3.GetObjectInput) (*s3.GetOb
 	return nil, errInjected
 }
 
+func (s getFailingStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	return s.ObjectStore.(objectstore.ConditionalPutter).PutObjectIf(ctx, input, cond)
+}
+
 func TestInstanceCleaner_DeleteVolumes_Errors(t *testing.T) {
 	instanceWith := func(reqs ...vm.EBSRequest) *vm.VM {
 		v := &vm.VM{ID: "i-delvol", AccountID: testAccountID}
@@ -733,6 +737,8 @@ func TestInstanceCleaner_DisassociateEIPFailureDoesNotFailTerminate(t *testing.T
 	f := newENIHotPlugFixture(t)
 	f.vmInst.AccountID = testAccountID
 	f.vmInst.ENIId = f.eniID
+	_, err := f.daemon.vpcService.AttachENI(testAccountID, f.eniID, f.vmInst.ID, 0)
+	require.NoError(t, err)
 	eip := &failingEIPDisassociator{}
 	f.daemon.eipService = eip
 

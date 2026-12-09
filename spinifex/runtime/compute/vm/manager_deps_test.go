@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 )
 
 // fakeStateStore is a minimal in-memory StateStore used to verify Deps wiring.
@@ -28,7 +29,9 @@ func newFakeStateStore() *fakeStateStore {
 	}
 }
 
-func (f *fakeStateStore) SaveRunningState(nodeID string, snap map[string]*VM) error {
+func (f *fakeStateStore) SaveRunningState(nodeID string, view func(func(map[string]*VM))) error {
+	var snap map[string]*VM
+	view(func(vms map[string]*VM) { snap = maps.Clone(vms) })
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.saveErr != nil {
@@ -210,17 +213,17 @@ func (f *fakeVolumeMounter) UnmountOne(_ context.Context, _ string, req EBSReque
 
 var _ VolumeMounter = (*fakeVolumeMounter)(nil)
 
-// fakeVolumeStateUpdater records every UpdateVolumeState call so tests can
-// assert that AttachVolume / DetachVolume / boot-volume promotion pass the
-// correct attachment-device name. The arguments captured here back the
-// AWS-spec round-trip through DescribeVolumes' attachment.device filter,
-// so a regression that passes the in-guest path (e.g. /dev/vdc) instead
-// of the API-form name (e.g. /dev/sdf) shows up as the wrong stored
-// device on the recorded call.
+// fakeVolumeStateUpdater records every attach and detach record so tests can
+// assert the attachment-device name each one passes: a regression that passes
+// the in-guest path (e.g. /dev/vdc) instead of the API-form name (e.g.
+// /dev/sdf) shows up as the wrong stored device on the recorded call. It also
+// keeps the attachment each volume holds, which the detach path reads.
 type fakeVolumeStateUpdater struct {
 	mu       sync.Mutex
 	calls    []volumeStateUpdate
+	held     map[string]VolumeAttachment
 	err      error
+	readErr  error
 	onUpdate func(volumeStateUpdate)
 }
 
@@ -235,25 +238,81 @@ type volumeStateUpdate struct {
 	AttachmentDevice string
 }
 
-func (f *fakeVolumeStateUpdater) UpdateVolumeState(accountID, volumeID, state, instanceID, attachmentDevice string) error {
-	update := volumeStateUpdate{
-		AccountID:        accountID,
-		VolumeID:         volumeID,
-		State:            state,
-		InstanceID:       instanceID,
-		AttachmentDevice: attachmentDevice,
+// holding seeds an attachment the volume already holds.
+func (f *fakeVolumeStateUpdater) holding(volumeID, instanceID string) *fakeVolumeStateUpdater {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.held == nil {
+		f.held = map[string]VolumeAttachment{}
 	}
+	f.held[volumeID] = VolumeAttachment{InstanceID: instanceID, AttachedAt: time.Unix(1_700_000_000, 0).UTC(), Device: "/dev/sdf"}
+	return f
+}
 
+func (f *fakeVolumeStateUpdater) record(update volumeStateUpdate) error {
 	f.mu.Lock()
 	f.calls = append(f.calls, update)
 	err := f.err
 	hook := f.onUpdate
 	f.mu.Unlock()
-
 	if hook != nil {
 		hook(update)
 	}
 	return err
+}
+
+func (f *fakeVolumeStateUpdater) MarkVolumeAttached(accountID, volumeID, device string, attachment VolumeAttachment) (VolumeAttachment, error) {
+	if err := f.record(volumeStateUpdate{AccountID: accountID, VolumeID: volumeID, State: "in-use",
+		InstanceID: attachment.InstanceID, AttachmentDevice: device}); err != nil {
+		return VolumeAttachment{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.held == nil {
+		f.held = map[string]VolumeAttachment{}
+	}
+	if current, ok := f.held[volumeID]; ok {
+		if current.InstanceID != attachment.InstanceID {
+			return VolumeAttachment{}, errVolumeHeldElsewhere
+		}
+		return current, nil
+	}
+	attachment.Device = device
+	f.held[volumeID] = attachment
+	return attachment, nil
+}
+
+func (f *fakeVolumeStateUpdater) MarkVolumeDetached(accountID, volumeID string, attachment VolumeAttachment) error {
+	if err := f.record(volumeStateUpdate{AccountID: accountID, VolumeID: volumeID, State: "available"}); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if current, ok := f.held[volumeID]; ok && current.InstanceID == attachment.InstanceID && current.AttachedAt.Equal(attachment.AttachedAt) {
+		delete(f.held, volumeID)
+	}
+	return nil
+}
+
+func (f *fakeVolumeStateUpdater) VolumeAttachment(_, volumeID string) (VolumeAttachment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.readErr != nil {
+		return VolumeAttachment{}, f.readErr
+	}
+	return f.held[volumeID], nil
+}
+
+func (f *fakeVolumeStateUpdater) attachmentOf(volumeID string) VolumeAttachment {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.held[volumeID]
+}
+
+func (f *fakeVolumeStateUpdater) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
 }
 
 func (f *fakeVolumeStateUpdater) snapshot() []volumeStateUpdate {
@@ -263,5 +322,9 @@ func (f *fakeVolumeStateUpdater) snapshot() []volumeStateUpdate {
 	copy(out, f.calls)
 	return out
 }
+
+// errVolumeHeldElsewhere is the fake's refusal of a claim on a volume
+// another instance holds.
+var errVolumeHeldElsewhere = errors.New("VolumeInUse")
 
 var _ VolumeStateUpdater = (*fakeVolumeStateUpdater)(nil)

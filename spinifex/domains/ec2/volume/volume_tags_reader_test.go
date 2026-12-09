@@ -2,12 +2,18 @@ package volume
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/aws/aws-sdk-go/service/s3"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ec2tags "github.com/mulgadc/spinifex/spinifex/domains/ec2/tags"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/stretchr/testify/assert"
@@ -63,4 +69,53 @@ func TestVolumeTags_SnapshotBackedCreateVolumeTagsReachDescribeTags(t *testing.T
 
 	assert.Empty(t, describeVolumeRows(t, svc, cfg, store, "000000000002"))
 	assert.Empty(t, describeVolumeRows(t, svc, cfg, store, "000000000002", byID))
+}
+
+// countingStore counts the volume documents read, to show how many records a
+// DescribeTags page fetches.
+type countingStore struct {
+	*objectstore.MemoryObjectStore
+
+	volumeReads atomic.Int64
+}
+
+func (c *countingStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	if strings.Contains(aws.StringValue(input.Key), "/ebsmetadata/v2/volumes/") {
+		c.volumeReads.Add(1)
+	}
+	return c.MemoryObjectStore.GetObject(ctx, input)
+}
+
+func TestVolumeTags_DescribeTagsPageReadsOnlyItsVolumeDocuments(t *testing.T) {
+	store := &countingStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	cfg := &config.Config{AZ: providerTestAZ, Predastore: config.PredastoreConfig{Bucket: "test-bucket"}}
+	svc := NewVolumeServiceImplWithStore(cfg, store, nil)
+	const volumes = 12
+	for i := range volumes {
+		seedVolumeDocument(t, store, ebsmetadata.Volume{VolumeID: fmt.Sprintf("vol-%017d", i), Tags: map[string]string{"Name": "data"}})
+	}
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := ec2tags.GetOrCreateTagsBucket(t.Context(), js)
+	require.NoError(t, err)
+	tags := ec2tags.NewTagsServiceImplWithStore(cfg, store, kv)
+	tags.SetVolumeTagReader(svc)
+
+	input := &ec2.DescribeTagsInput{MaxResults: aws.Int64(5)}
+	var seen []string
+	for range volumes {
+		store.volumeReads.Store(0)
+		out, err := tags.DescribeTags(t.Context(), input, testVolAccountID)
+		require.NoError(t, err)
+		assert.LessOrEqual(t, store.volumeReads.Load(), int64(5), "a page reads at most MaxResults volume documents")
+		for _, tag := range out.Tags {
+			seen = append(seen, aws.StringValue(tag.ResourceId))
+		}
+		if out.NextToken == nil {
+			break
+		}
+		input.NextToken = out.NextToken
+	}
+	assert.Len(t, seen, volumes, "the pages together return every volume once")
+	assert.True(t, slices.IsSorted(seen))
+	assert.Len(t, slices.Compact(seen), volumes)
 }

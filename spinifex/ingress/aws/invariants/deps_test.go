@@ -4,8 +4,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,11 +21,11 @@ var forbiddenRoots = []string{
 
 func ingressAWSDir(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot locate test source")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return filepath.Dir(filepath.Dir(file))
+	return filepath.Dir(wd)
 }
 
 // ADR-0002 S4: "ingress/aws imports neither domains/* nor runtime/*." ADR-0001

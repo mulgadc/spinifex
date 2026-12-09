@@ -107,8 +107,8 @@ forms the cluster, and verifies the OCI address allocator.
                           vm-single-principal is vm-single authenticating as the
                           instance, and implies --instance-principal.
                           Every topology backs EBS with ocibsd, which init
-                          detects on the OCI instance, runs the ebs provider
-                          gate, and needs --distro. Its OCI volumes and
+                          detects on the OCI instance, and runs the ebs
+                          provider gate. Its OCI volumes and
                           backups are in no Terraform state: the destroy here
                           leaves any a failed run made, and e2e-oci.sh sweeps
                           them by tag. vm-single-ocibsd and vm-multi-ocibsd are
@@ -243,15 +243,12 @@ fi
 
 # ocibsd needs a node credential, which a run with no pool never installs, and the
 # compartment and region from the state, which a hosts file does not carry, to
-# sweep and check its volumes. setup.sh stages its files from the tarball, and a
-# published release predates them.
+# sweep and check its volumes.
 if [ "$TOPO_EBS_PROVIDER" = ocibsd ] && [ "$DESTROY_ONLY" = 0 ]; then
     [ "$SKIP_POOL" != 1 ] \
         || die "--no-external-pool installs no OCI credential, so ocibsd on $TOPOLOGY could not reach the OCI API"
     [ -z "$EXISTING_HOSTS_FILE" ] \
         || die "$TOPOLOGY reads its compartment and availability domain from Terraform state; use --existing-state-file"
-    [ -n "$DISTRO" ] || [ "$DRY_RUN" = 1 ] \
-        || die "$TOPOLOGY needs --distro: a published release predates the ocibsd files setup.sh stages and init installs"
 fi
 if [ -n "$EXISTING_HOSTS_FILE" ] || [ -n "$EXISTING_STATE_FILE" ]; then
     EXISTING_INFRA=1

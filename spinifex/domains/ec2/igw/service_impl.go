@@ -214,7 +214,7 @@ var describeIGWValidFilters = map[string]bool{
 func (s *IGWServiceImpl) DescribeInternetGateways(ctx context.Context, input *ec2.DescribeInternetGatewaysInput, accountID string) (*ec2.DescribeInternetGatewaysOutput, error) {
 	var igws []*ec2.InternetGateway
 
-	pageReq, err := describeIGWPaging.Parse(input.MaxResults, input.NextToken, len(input.InternetGatewayIds))
+	pageReq, err := describeIGWPaging.Parse("DescribeInternetGateways", input.MaxResults, input.NextToken, len(input.InternetGatewayIds))
 	if err != nil {
 		return nil, err
 	}
@@ -245,8 +245,11 @@ func (s *IGWServiceImpl) DescribeInternetGateways(ctx context.Context, input *ec
 
 		entry, err := s.igwKV.Get(ctx, key)
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to get IGW record", "key", key, "error", err)
-			continue
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue // deleted between Keys() and Get()
+			}
+			slog.ErrorContext(ctx, "Failed to get IGW record", "key", key, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record IGWRecord
@@ -333,7 +336,10 @@ func (s *IGWServiceImpl) AttachInternetGateway(ctx context.Context, input *ec2.A
 
 	entry, err := s.igwKV.Get(ctx, key)
 	if err != nil {
-		return nil, igwNotFoundError(igwID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return nil, igwNotFoundError(igwID)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	var record IGWRecord
@@ -351,6 +357,10 @@ func (s *IGWServiceImpl) AttachInternetGateway(ctx context.Context, input *ec2.A
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	if _, err := s.vpcKV.Get(ctx, kvstore.AccountKey(accountID, vpcID)); err != nil {
+		if !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrInvalidKey) {
+			slog.ErrorContext(ctx, "AttachInternetGateway: failed to read VPC", "vpcId", vpcID, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 		slog.WarnContext(ctx, "AttachInternetGateway: VPC not found for account", "vpcId", vpcID, "accountID", accountID)
 		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidVpcIDNotFound, "vpc", vpcID)
 	}
@@ -395,7 +405,10 @@ func (s *IGWServiceImpl) DetachInternetGateway(ctx context.Context, input *ec2.D
 
 	entry, err := s.igwKV.Get(ctx, key)
 	if err != nil {
-		return nil, igwNotFoundError(igwID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return nil, igwNotFoundError(igwID)
+		}
+		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	var record IGWRecord
@@ -497,7 +510,10 @@ func (s *IGWServiceImpl) CreateAttachedInternetGateway(ctx context.Context, acco
 		return false, errors.New(awserrors.ErrorServerInternal)
 	}
 	if _, err := s.vpcKV.Get(ctx, kvstore.AccountKey(accountID, vpcID)); err != nil {
-		return false, awserrors.IDNotFound(awserrors.ErrorInvalidVpcIDNotFound, "vpc", vpcID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+			return false, awserrors.IDNotFound(awserrors.ErrorInvalidVpcIDNotFound, "vpc", vpcID)
+		}
+		return false, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	key := kvstore.AccountKey(accountID, igwID)

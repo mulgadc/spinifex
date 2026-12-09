@@ -40,3 +40,35 @@ func TestStore_RevisionsGuardEveryChange(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 }
+
+func TestStore_PageSkipsRemovedAndUnmatchedMappings(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	s, err := eventsource.Open(t.Context(), js)
+	require.NoError(t, err)
+	_, _, err = s.Page(t.Context(), 0, eventsource.MaxPage+1, func(eventsource.Mapping) bool { return true })
+	require.Error(t, err, "a page larger than MaxPage is refused")
+
+	for _, u := range []string{"a", "skip", "gone", "b", "c"} {
+		require.NoError(t, s.Create(t.Context(), eventsource.Mapping{FormatVersion: eventsource.FormatVersion, UUID: u}))
+	}
+	_, rev, err := s.Get(t.Context(), "gone")
+	require.NoError(t, err)
+	require.NoError(t, s.Remove(t.Context(), "gone", rev))
+
+	match := func(m eventsource.Mapping) bool { return m.UUID != "skip" }
+	var got []string
+	after := uint64(0)
+	for {
+		page, next, err := s.Page(t.Context(), after, 2, match)
+		require.NoError(t, err)
+		for _, e := range page {
+			got = append(got, e.Mapping.UUID)
+		}
+		if next == 0 {
+			break
+		}
+		require.Len(t, page, 2, "a page before the last is full")
+		after = next
+	}
+	assert.Equal(t, []string{"a", "b", "c"}, got)
+}

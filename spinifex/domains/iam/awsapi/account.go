@@ -15,7 +15,7 @@ func GetAccountSummary(accountID string, input *iam.GetAccountSummaryInput, svc 
 // ListAccountAliases implements the IAM ListAccountAliases action. Aliases are paged here by
 // Marker and MaxItems; a bad Marker or MaxItems is a ValidationError.
 func ListAccountAliases(accountID string, input *iam.ListAccountAliasesInput, svc iamdomain.IAMService) (*iam.ListAccountAliasesOutput, error) {
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListAccountAliases", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -23,7 +23,7 @@ func ListAccountAliases(accountID string, input *iam.ListAccountAliasesInput, sv
 	if err != nil {
 		return nil, err
 	}
-	out.AccountAliases, out.Marker = paginate(p, out.AccountAliases, aws.StringValue)
+	out.AccountAliases, out.Marker = pageByKey(p, out.AccountAliases, aws.StringValue)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

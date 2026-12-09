@@ -588,6 +588,11 @@ type PublishVolumeRequest struct {
 	Handle   string `json:"handle,omitempty"`
 	NodeID   string `json:"node_id"`
 	ReadOnly bool   `json:"read_only,omitempty"`
+
+	// Label is the SELinux label of the guest that opens the export; the
+	// provider labels its socket or device before it replies, or fails. A
+	// provider that drops it leaves an export no guest can open.
+	Label string `json:"label,omitempty"`
 }
 
 // ExportKind names how a published volume is reached on its node, and so

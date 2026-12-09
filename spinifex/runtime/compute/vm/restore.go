@@ -46,6 +46,12 @@ var runForRelaunch = (*Manager).Run
 // running instances with live QEMU reconnect via QMP; others relaunch via Run.
 // All errors are logged; Restore never fails fatally.
 func (m *Manager) Restore() {
+	// Before any guest starts, so no retained file of a stopped guest carries
+	// a pair that a new guest can be given.
+	if err := m.deps.GuestLabels.Sweep(); err != nil {
+		slog.Error("Failed to close the files of stopped guests", "err", err)
+	}
+
 	cleanShutdown := false
 	if m.deps.ConsumeCleanShutdownMarker != nil {
 		cleanShutdown = m.deps.ConsumeCleanShutdownMarker()
@@ -107,6 +113,14 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		instance.EBSRequests.Mu = sync.Mutex{}
 		instance.ENIRequests.Mu = sync.Mutex{}
 		instance.QMPClient = &qmp.QMPClient{}
+		// The charges went with the old process, so a record holds one only
+		// once restore takes it below.
+		instance.chargeReturned.Store(true)
+		drainRelaunch := false
+
+		if m.holdIsolationFenced(instance) {
+			continue
+		}
 
 		if instance.Status == StateTerminated {
 			if !m.MigrateTerminatedToKV(instance) {
@@ -139,6 +153,18 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 			// exited: reset to Pending and relaunch.
 			slog.Info("Instance was drain-stopped (not operator-stopped), relaunching", "instance", instance.ID)
 			instance.Status = StatePending
+			drainRelaunch = true
+		}
+
+		// A Stopping nobody asked for is a drain stop the restart cut short. Finish
+		// it so the guest is not adopted mid-shutdown, then relaunch it.
+		if instance.Status == StateStopping && instance.DesiredState != DesiredStopped {
+			if isInstanceProcessRunning(instance) && !killOrphanedQEMU(instance) {
+				continue
+			}
+			slog.Info("Instance was drain-stopping (not operator-stopped), relaunching", "instance", instance.ID)
+			instance.Status = StatePending
+			drainRelaunch = true
 		}
 
 		// A recovery-failed instance is retried while its restart window still
@@ -147,6 +173,16 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		// stays in StateError for the operator. Either way the per-instance
 		// command topic is bound, because an operator who cannot reach the
 		// instance cannot retry or terminate it either.
+		// A refused drain relaunch is retried free of the crash budget: a full node
+		// says nothing about the guest, so capacity that returns must still relaunch it.
+		if reason, _ := recoveryFailureReason(instance); instance.Status == StateError && reason == drainAdmissionFailed {
+			slog.Info("Retrying drain relaunch the node could not admit", "instance", instance.ID)
+			instance.Status = StatePending
+			drainRelaunch = true
+		}
+		if instance.Status == StateError && VolumeFenced(instance.Instance) {
+			m.holdSurvivingFencedQEMU(instance)
+		}
 		if instance.Status == StateError && !m.resumeRecoveryFailed(instance) {
 			slog.Warn("Instance in error state and out of restart budget; skipping recovery relaunch (operator must retry or terminate)",
 				"instance", instance.ID, "managedBy", instance.ManagedBy, "instanceType", instance.InstanceType)
@@ -196,6 +232,10 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 				allocate = m.deps.Resources.AllocateAdopted
 			}
 			if err := allocate(instance.InstanceType); err != nil {
+				if drainRelaunch {
+					m.parkDrainRelaunch(instance, err)
+					continue
+				}
 				slog.Error("Failed to re-allocate resources for instance on startup, moving to stopped",
 					"instanceId", instance.ID, "err", err)
 				markUnschedulable(instance,
@@ -203,6 +243,7 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 				m.MigrateStoppedToSharedKV(instance)
 				continue
 			}
+			instance.chargeReturned.Store(false)
 			if !finishing && !reconnects {
 				m.deps.Resources.BindExport(instance.ID)
 			}
@@ -274,11 +315,6 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 			"instance", instance.ID, "lastNode", instance.LastNode)
 		return false
 	}
-	if IsolationFenced(instance.Instance) {
-		slog.Warn("Instance was stopped while this node was cut off; the rejoin reconcile decides whether it runs here",
-			"instance", instance.ID)
-		return false
-	}
 	if !rollRestartWindow(instance, time.Now()) {
 		return false
 	}
@@ -287,6 +323,41 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 	slog.Info("Retrying recovery-failed instance",
 		"instance", instance.ID, "restartCount", instance.Health.RestartCount,
 		"failures", instance.Health.CrashCount, "lastReason", instance.Health.LastCrashReason)
+	return true
+}
+
+// holdIsolationFenced leaves a guest the isolation fence stopped in StateError
+// for the rejoin reconcile, whatever status the last state write caught it in.
+// A stop or terminate that came after the fence is not held.
+func (m *Manager) holdIsolationFenced(instance *VM) bool {
+	if !IsolationFenced(instance.Instance) || instance.DesiredState == DesiredStopped {
+		return false
+	}
+	switch instance.Status {
+	case StateRunning, StatePending, StateStopped, StateError:
+	default:
+		return false
+	}
+	if isInstanceProcessRunning(instance) && !killOrphanedQEMU(instance) {
+		return true
+	}
+	// A restart between the fence's kill and its tap removal leaves the taps,
+	// whose port binding would block the guest's replacement on a survivor.
+	m.cleanupVPCTaps(instance)
+	instance.Status = StateError
+	// Counted as the fence left it, since a rejoin restart or a teardown here releases it.
+	if m.deps.Resources != nil && instance.InstanceType != "" {
+		if err := m.deps.Resources.AllocateAdopted(instance.InstanceType); err != nil {
+			slog.Warn("Could not count a held isolation-fenced instance", "instance", instance.ID, "err", err)
+		} else {
+			instance.chargeReturned.Store(false)
+		}
+	}
+	slog.Warn("Instance was stopped while this node was cut off; the rejoin reconcile decides whether it runs here",
+		"instance", instance.ID)
+	if m.deps.Hooks.OnInstanceRecovering != nil {
+		m.deps.Hooks.OnInstanceRecovering(instance)
+	}
 	return true
 }
 
@@ -304,11 +375,32 @@ func markUnschedulable(instance *VM, reason string) {
 	}
 }
 
+// drainAdmissionFailed is the recovery-failed reason for a drain relaunch the
+// node could not admit. Every later restore retries it without spending restart budget.
+const drainAdmissionFailed = "drain_relaunch_admission_failed"
+
+// parkDrainRelaunch keeps a drain relaunch the node cannot admit as recovery-failed,
+// never stopped by the customer, so a later restore retries it. The command topic is
+// bound so an operator can still terminate it.
+func (m *Manager) parkDrainRelaunch(instance *VM, err error) {
+	slog.Error("Failed to admit drain relaunch on startup, leaving it recovery-failed for a later restore",
+		"instanceId", instance.ID, "err", err)
+	instance.Status = StateError
+	if instance.Instance != nil {
+		instance.Instance.StateReason = &ec2.StateReason{}
+		instance.Instance.StateReason.SetCode("Server.InsufficientInstanceCapacity")
+		instance.Instance.StateReason.SetMessage(drainAdmissionFailed)
+	}
+	if m.deps.Hooks.OnInstanceRecovering != nil {
+		m.deps.Hooks.OnInstanceRecovering(instance)
+	}
+}
+
 // killOrphanedQEMU SIGKILLs a QEMU whose NBD storage is no longer reachable.
 // Returns true when the process is gone and classification can proceed.
 // SIGKILL is used directly to avoid the 120s SIGTERM timeout blocking startup.
 func killOrphanedQEMU(instance *VM) bool {
-	pid, pidErr := hostprocess.ReadPidFile(instance.ID)
+	pid, pidErr := hostprocess.ReadGuestPid(instance.ID)
 	if pidErr != nil || pid <= 0 {
 		slog.Error("Cannot read PID for orphaned QEMU, skipping relaunch",
 			"instanceId", instance.ID, "err", pidErr)
@@ -329,7 +421,7 @@ func killOrphanedQEMU(instance *VM) bool {
 			"instanceId", instance.ID, "pid", pid)
 		return false
 	}
-	_ = hostprocess.RemovePidFile(instance.ID)
+	_ = hostprocess.RemoveGuestPid(instance.ID)
 	return true
 }
 
@@ -498,6 +590,10 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 		return fmt.Errorf("refusing to reconnect instance in transitional state %s", instance.Status)
 	}
 
+	if pid, err := hostprocess.ReadGuestPid(instance.ID); err == nil {
+		m.adoptGuestPair(instance.ID, pid)
+	}
+
 	if err := attachQMPForReconnect(m, instance); err != nil {
 		return fmt.Errorf("failed to reconnect QMP: %w", err)
 	}
@@ -537,7 +633,7 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 // isInstanceProcessRunning reports whether the QEMU process in the PID file
 // is still alive. Returns false on any failure (missing file, dead PID).
 func isInstanceProcessRunning(instance *VM) bool {
-	pid, err := hostprocess.ReadPidFile(instance.ID)
+	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err != nil || pid <= 0 {
 		return false
 	}

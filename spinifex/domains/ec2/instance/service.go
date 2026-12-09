@@ -165,18 +165,19 @@ type VolumeDeleter interface {
 	DeleteVolume(ctx context.Context, input *ec2.DeleteVolumeInput, accountID string) (*ec2.DeleteVolumeOutput, error)
 
 	// DeleteVolumeOnTerminate deletes a DeleteOnTermination volume as part of
-	// an instance terminate: it clears any stale attachment (terminate
+	// instanceID's terminate: it clears that instance's attachment (terminate
 	// implies detach) before deleting, so a still-attached boot volume left
-	// over from Stop is not rejected by DeleteVolume's in-use guard. When owed
-	// names a publish, an unpublish obligation is recorded before the clear.
-	DeleteVolumeOnTerminate(ctx context.Context, volumeID, accountID string, owed OwedUnpublish) error
+	// over from Stop is not rejected by DeleteVolume's in-use guard. A volume
+	// attached elsewhere or already deleting is left alone. When owed names a
+	// publish, an unpublish obligation is recorded before the clear.
+	DeleteVolumeOnTerminate(ctx context.Context, volumeID, accountID, instanceID string, owed OwedUnpublish) error
 
-	// DetachVolumeOnTerminate clears a still-attached volume's attachment on
-	// terminate without deleting it, matching AWS semantics for a
-	// DeleteOnTermination=false volume: terminate still implies detach, it
-	// just leaves the volume behind as available rather than deleting it.
-	// When owed names a publish, an unpublish obligation is recorded first.
-	DetachVolumeOnTerminate(ctx context.Context, volumeID, accountID string, owed OwedUnpublish) error
+	// DetachVolumeOnTerminate clears instanceID's attachment on terminate
+	// without deleting the volume, matching AWS semantics for a
+	// DeleteOnTermination=false volume. A volume attached elsewhere or
+	// deleting is not changed. When owed names a publish, an unpublish
+	// obligation is recorded first.
+	DetachVolumeOnTerminate(ctx context.Context, volumeID, accountID, instanceID string, owed OwedUnpublish) error
 }
 
 // VolumeCreator creates the volumes a launch names beyond the root device, and
@@ -265,6 +266,10 @@ type ENICreator interface {
 	AttachENI(ctx context.Context, accountID, eniID, instanceID string, deviceIndex int64) (string, error)
 	DetachENI(ctx context.Context, accountID, eniID string) error
 	UpdateENIPublicIP(ctx context.Context, accountID, eniID, publicIP, poolName string) error
+	// SwapENIPublicIP sets the ENI's public address to to only while the record
+	// names from, so an address another request wrote is kept. swapped is
+	// false when the record names another address or is gone.
+	SwapENIPublicIP(ctx context.Context, accountID, eniID, from, to, poolName string) (swapped bool, err error)
 	// ENIHasEIP reports whether an Elastic IP is associated with the ENI. A
 	// start must not auto-assign an address beside one the customer already
 	// owns: the EIP is what the instance is reachable on, and a second address
@@ -274,6 +279,9 @@ type ENICreator interface {
 	// Used by the terminate sweep for post-launch attachments the launch-time
 	// ENIId scalar on vm.VM never carries.
 	ListInstanceENIs(ctx context.Context, accountID, instanceID string) ([]ENIInfo, error)
+	// SetENISecurityGroups replaces the ENI's security groups after checking
+	// each exists in the ENI's VPC, and returns the new set with group names.
+	SetENISecurityGroups(ctx context.Context, accountID, eniID string, groupIDs []string) ([]*ec2.GroupIdentifier, error)
 }
 
 // PublicIPAllocator allocates a public IP to an instance/ENI from a pool.

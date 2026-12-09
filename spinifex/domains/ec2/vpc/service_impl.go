@@ -451,11 +451,20 @@ func (s *VPCServiceImpl) CreateVpc(ctx context.Context, input *ec2.CreateVpcInpu
 	return &ec2.CreateVpcOutput{Vpc: vpc}, nil
 }
 
+// kvReadError answers notFound only when the key is absent or malformed.
+// Any other KV read failure is ServerInternal, because the resource may exist.
+func kvReadError(err, notFound error) error {
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+		return notFound
+	}
+	return &storeError{err}
+}
+
 // requireVPCExists returns InvalidVpcID.NotFound if the VPC doesn't exist for
 // this account.
 func (s *VPCServiceImpl) requireVPCExists(ctx context.Context, accountID, vpcId string) error {
 	if _, err := s.vpcKV.Get(ctx, kvstore.AccountKey(accountID, vpcId)); err != nil {
-		return vpcNotFoundError(vpcId)
+		return kvReadError(err, vpcNotFoundError(vpcId))
 	}
 	return nil
 }
@@ -780,7 +789,7 @@ func SupportsDescribeVpcsFilter(name string) bool {
 func (s *VPCServiceImpl) DescribeVpcs(ctx context.Context, input *ec2.DescribeVpcsInput, accountID string) (*ec2.DescribeVpcsOutput, error) {
 	var vpcs []*ec2.Vpc
 
-	pageReq, err := describeVpcsPaging.Parse(input.MaxResults, input.NextToken, len(input.VpcIds))
+	pageReq, err := describeVpcsPaging.Parse("DescribeVpcs", input.MaxResults, input.NextToken, len(input.VpcIds))
 	if err != nil {
 		return nil, err
 	}
@@ -808,9 +817,12 @@ func (s *VPCServiceImpl) DescribeVpcs(ctx context.Context, input *ec2.DescribeVp
 		}
 
 		entry, err := s.vpcKV.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue // deleted after Keys()
+		}
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to get VPC record", "key", key, "error", err)
-			continue
+			slog.ErrorContext(ctx, "Failed to get VPC record", "key", key, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record VPCRecord
@@ -875,7 +887,7 @@ func (s *VPCServiceImpl) CreateSubnet(ctx context.Context, input *ec2.CreateSubn
 	// Verify VPC exists and belongs to this account
 	vpcEntry, err := s.vpcKV.Get(ctx, kvstore.AccountKey(accountID, vpcID))
 	if err != nil {
-		return nil, vpcNotFoundError(vpcID)
+		return nil, kvReadError(err, vpcNotFoundError(vpcID))
 	}
 
 	var vpcRecord VPCRecord
@@ -1192,7 +1204,7 @@ func (s *VPCServiceImpl) clearRouteTableAssociationsForSubnet(ctx context.Contex
 func (s *VPCServiceImpl) DescribeSubnets(ctx context.Context, input *ec2.DescribeSubnetsInput, accountID string) (*ec2.DescribeSubnetsOutput, error) {
 	var subnets []*ec2.Subnet
 
-	pageReq, err := describeSubnetsPaging.Parse(input.MaxResults, input.NextToken, len(input.SubnetIds))
+	pageReq, err := describeSubnetsPaging.Parse("DescribeSubnets", input.MaxResults, input.NextToken, len(input.SubnetIds))
 	if err != nil {
 		return nil, err
 	}
@@ -1220,9 +1232,12 @@ func (s *VPCServiceImpl) DescribeSubnets(ctx context.Context, input *ec2.Describ
 		}
 
 		entry, err := s.subnetKV.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue // deleted after Keys()
+		}
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to get subnet record", "key", key, "error", err)
-			continue
+			slog.ErrorContext(ctx, "Failed to get subnet record", "key", key, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record SubnetRecord
@@ -1567,7 +1582,7 @@ func (s *VPCServiceImpl) ModifySubnetAttribute(ctx context.Context, input *ec2.M
 
 	entry, err := s.subnetKV.Get(ctx, key)
 	if err != nil {
-		return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
+		return nil, kvReadError(err, errors.New(awserrors.ErrorInvalidSubnetIDNotFound))
 	}
 
 	var record SubnetRecord
@@ -1619,7 +1634,7 @@ func (s *VPCServiceImpl) ModifyVpcAttribute(ctx context.Context, input *ec2.Modi
 
 	entry, err := s.vpcKV.Get(ctx, key)
 	if err != nil {
-		return nil, vpcNotFoundError(vpcID)
+		return nil, kvReadError(err, vpcNotFoundError(vpcID))
 	}
 
 	var record VPCRecord
@@ -1667,7 +1682,7 @@ func (s *VPCServiceImpl) DescribeVpcAttribute(ctx context.Context, input *ec2.De
 
 	entry, err := s.vpcKV.Get(ctx, key)
 	if err != nil {
-		return nil, vpcNotFoundError(vpcID)
+		return nil, kvReadError(err, vpcNotFoundError(vpcID))
 	}
 
 	var record VPCRecord

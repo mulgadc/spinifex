@@ -76,7 +76,7 @@ func ListOpenIDConnectProviderTags(accountID string, input *iam.ListOpenIDConnec
 	if input.OpenIDConnectProviderArn == nil || *input.OpenIDConnectProviderArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	p, err := newPager(input.Marker, input.MaxItems)
+	p, err := newPager("ListOpenIDConnectProviderTags", input.Marker, input.MaxItems)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func ListOpenIDConnectProviderTags(accountID string, input *iam.ListOpenIDConnec
 	if err != nil {
 		return nil, err
 	}
-	out.Tags, out.Marker = paginate(p, out.Tags, tagKey)
+	out.Tags, out.Marker = pageByKey(p, out.Tags, tagKey)
 	out.IsTruncated = aws.Bool(out.Marker != nil)
 	return out, nil
 }

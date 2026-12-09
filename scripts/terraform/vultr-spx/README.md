@@ -1,6 +1,6 @@
 # Spinifex on Vultr
 
-`deploy-vultr.sh` builds a one- or three-node Spinifex deployment on Vultr VX VMs or bare-metal servers in their own VPC, and tears it down again leaving nothing billing. The customer guide is [`docs/vultr-integration/README.md`](../../../docs/vultr-integration/README.md).
+`deploy-vultr.sh` builds a one- or three-node Spinifex deployment on Vultr VX VMs or bare-metal servers in their own VPC, and tears it down again leaving nothing billing. The customer guide is [`docs/vultr-integration/README.md`](../../../docs/cloud/vultr-integration/README.md).
 
 ```bash
 export VULTR_API_KEY=...            # the key's IP allowlist must admit this host and every node

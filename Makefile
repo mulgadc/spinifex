@@ -182,7 +182,7 @@ import-rds-mariadb-image: ## Build + register the rds-mariadb AMI (requires a ru
 
 MICROVM_OUT_DIR := build/microvm
 MICROVM_ARTIFACTS := $(MICROVM_OUT_DIR)/vmlinuz $(MICROVM_OUT_DIR)/initramfs.cpio.gz
-MICROVM_INPUTS := scripts/build-microvm-image.sh $(MICROVM_OUT_DIR)/init.sh $(MICROVM_OUT_DIR)/inittab bin/lb-agent
+MICROVM_INPUTS := scripts/build-microvm-image.sh scripts/lib/microvm-image.sh $(MICROVM_OUT_DIR)/init.sh $(MICROVM_OUT_DIR)/inittab bin/lb-agent
 
 # Grouped target — script writes both files in one run.
 $(MICROVM_ARTIFACTS) &: $(MICROVM_INPUTS)
@@ -284,10 +284,14 @@ install-microvm: $(MICROVM_ARTIFACTS) $(QBOOT_ARTIFACTS) ## Install microVM arti
 # -Otarget keeps each gate's output in one block instead of interleaving them.
 # The shell suites mostly wait rather than compute, so they run beside the -j2
 # Go gates instead of taking one of their two slots.
+# Without -trimpath, Go keys its cache on each package's absolute directory, so a
+# new worktree recompiles and retests everything. The effective GOFLAGS follows
+# it, so a saved, process or command-line -trimpath=false still turns it off.
 preflight:
-	@sh_log=$$(mktemp); trap 'rm -f "$$sh_log"' EXIT; \
-	$(MAKE) --no-print-directory QUIET=1 test-build-scripts > "$$sh_log" 2>&1 & sh_pid=$$!; \
-	$(MAKE) --no-print-directory -j2 -Otarget QUIET=1 lint govulncheck test-cover diff-coverage test-harness; go_rc=$$?; \
+	@goflags="-trimpath $$(go env GOFLAGS)"; \
+	sh_log=$$(mktemp); trap 'rm -f "$$sh_log"' EXIT; \
+	$(MAKE) --no-print-directory QUIET=1 GOFLAGS="$$goflags" test-build-scripts > "$$sh_log" 2>&1 & sh_pid=$$!; \
+	$(MAKE) --no-print-directory -j2 -Otarget QUIET=1 GOFLAGS="$$goflags" lint govulncheck test-cover diff-coverage test-harness; go_rc=$$?; \
 	wait $$sh_pid; sh_rc=$$?; \
 	cat "$$sh_log"; \
 	[ "$$go_rc" -eq 0 ] && [ "$$sh_rc" -eq 0 ]
@@ -366,7 +370,7 @@ test-gated:
 	$(_Q)LOG_IGNORE=1 SPINIFEX_SQS_R3=1 go test $(GOTESTFLAGS) -timeout 180s -run '^TestR3$$' ./spinifex/domains/sqs/message/jetstream/ $(_RACEQ)
 	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink -timeout 120s ./cmd/lambda-agent/ ./spinifex/agents/lambda/hostlink/ ./spinifex/runtime/compute/lambda/guestconn/ ./spinifex/runtime/compute/lambda/testlink/ ./spinifex/domains/network/host/ $(_RACEQ)
 	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink -timeout 120s -run '^TestLambdaTestLink(Executor|Reply)_' ./spinifex/runtime/roles/awsgw/ $(_RACEQ)
-	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink,lambdatestlinkseam -timeout 120s -run '^TestLambdaTestLinkSeam_' ./spinifex/runtime/roles/awsgw/ $(_RACEQ)
+	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink,lambdatestlinkseam -timeout 120s -run '^TestLambdaTestLinkSeam_' ./spinifex/runtime/roles/awsgw/ ./cmd/lambda-agent/ $(_RACEQ)
 	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink -timeout 120s -run '^TestLambdaTestLink' ./spinifex/runtime/daemon/ $(_RACEQ)
 
 generate-aws-model-coverage:

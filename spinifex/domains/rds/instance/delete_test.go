@@ -659,23 +659,6 @@ func TestTeardownDBInstance_UsesTheVMAModifyLeftBehind(t *testing.T) {
 	assert.False(t, h.recordExists(t, testDBID))
 }
 
-// A modify that fails after a delete was accepted must not turn the record to
-// failed, or the reconciler would never finish the delete.
-func TestFailTransition_KeepsAnAcceptedDelete(t *testing.T) {
-	t.Parallel()
-	h := newLifecycleHarness(t, false)
-	rec := availableRecord()
-	rec.Status = StatusDeleting
-	seedInstance(t, h.svc, rec)
-
-	kv, err := h.svc.bucket(t.Context(), testAccountID)
-	require.NoError(t, err)
-	err = h.svc.failTransition(t.Context(), kv, testAccountID, &rec, "the DB instance could not be modified: boom")
-	require.Error(t, err)
-
-	assert.Equal(t, StatusDeleting, h.record(t).Status)
-}
-
 // A delete that handed off and then failed is retried with a final snapshot; a
 // reconciler pass inside the new handler's claim must not release the volume.
 func TestS7_RetriedDeleteKeepsTheVolumeUntilItsFinalSnapshot(t *testing.T) {
@@ -698,4 +681,18 @@ func TestS7_RetriedDeleteKeepsTheVolumeUntilItsFinalSnapshot(t *testing.T) {
 	}, testAccountID)
 	require.NoError(t, err)
 	assert.Empty(t, h.volumes.deleted, "the volume must outlive the cut of its final snapshot")
+}
+
+// The volume moves to another instance after the release checked it; the
+// forced detach names the checked instance, so the new attachment stays.
+func TestReleaseDataVolumeFromStopped_LeavesAnAttachmentMadeAfterItsCheck(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.storage.attachedTo = map[string]string{"vol-rdsdata01": testInstance}
+	h.storage.beforeDetach = func() { h.storage.attachedTo["vol-rdsdata01"] = "i-newowner" }
+
+	require.NoError(t, h.svc.releaseDataVolumeFromStopped(t.Context(), testInstance, "vol-rdsdata01"))
+
+	assert.Equal(t, "i-newowner", h.storage.attachedTo["vol-rdsdata01"])
+	assert.Empty(t, h.storage.detached)
 }

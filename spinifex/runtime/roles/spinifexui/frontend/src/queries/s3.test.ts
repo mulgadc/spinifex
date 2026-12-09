@@ -10,7 +10,15 @@ vi.mock("@/lib/aws-client", async () => {
 
 import { callQueryFn } from "@/test/query"
 
-import { s3BucketObjectsQueryOptions, s3BucketsQueryOptions } from "./s3"
+import {
+  bucketRegion,
+  s3BucketCorsQueryOptions,
+  s3BucketLocationQueryOptions,
+  s3BucketObjectsQueryOptions,
+  s3BucketsQueryOptions,
+  s3BucketTaggingQueryOptions,
+  s3BucketVersioningQueryOptions,
+} from "./s3"
 
 describe("queryFn", () => {
   it("s3BucketsQueryOptions sends ListBucketsCommand", async () => {
@@ -55,5 +63,97 @@ describe("queryFn", () => {
     ).not.toStrictEqual(
       s3BucketObjectsQueryOptions("my-bucket", "docs/").queryKey,
     )
+  })
+})
+
+describe("bucketRegion", () => {
+  it.each([
+    ["", "us-east-1"],
+    [undefined, "us-east-1"],
+    ["EU", "eu-west-1"],
+    ["ap-southeast-2", "ap-southeast-2"],
+  ])("reads constraint %o as %s", (constraint, region) => {
+    expect(bucketRegion(constraint)).toBe(region)
+  })
+})
+
+describe("bucket properties", () => {
+  it("reads the Region from GetBucketLocation", async () => {
+    mockSend.mockResolvedValueOnce({})
+
+    await expect(
+      callQueryFn(s3BucketLocationQueryOptions("photos")),
+    ).resolves.toBe("us-east-1")
+    expect(mockSend.mock.calls.at(-1)?.[0].input).toStrictEqual({
+      Bucket: "photos",
+    })
+  })
+
+  it("reads an untagged bucket's NoSuchTagSet as no tags", async () => {
+    const error = new Error("The TagSet does not exist")
+    error.name = "NoSuchTagSet"
+    mockSend.mockRejectedValueOnce(error)
+
+    await expect(
+      callQueryFn(s3BucketTaggingQueryOptions("photos")),
+    ).resolves.toStrictEqual([])
+  })
+
+  it("passes any other tagging error through", async () => {
+    const error = new Error("Access Denied")
+    error.name = "AccessDenied"
+    mockSend.mockRejectedValueOnce(error)
+
+    await expect(
+      callQueryFn(s3BucketTaggingQueryOptions("photos")),
+    ).rejects.toThrow("Access Denied")
+  })
+
+  it("reads a never-versioned bucket as Disabled", async () => {
+    mockSend.mockResolvedValueOnce({})
+
+    await expect(
+      callQueryFn(s3BucketVersioningQueryOptions("photos")),
+    ).resolves.toBe("Disabled")
+  })
+
+  it("reads the versioning Status when the bucket has one", async () => {
+    mockSend.mockResolvedValueOnce({ Status: "Suspended" })
+
+    await expect(
+      callQueryFn(s3BucketVersioningQueryOptions("photos")),
+    ).resolves.toBe("Suspended")
+  })
+
+  it("reads NoSuchCORSConfiguration as no configuration", async () => {
+    const error = new Error("The CORS configuration does not exist")
+    error.name = "NoSuchCORSConfiguration"
+    mockSend.mockRejectedValueOnce(error)
+
+    await expect(
+      callQueryFn(s3BucketCorsQueryOptions("photos")),
+    ).resolves.toBeNull()
+  })
+
+  it("returns the rules of a CORS configuration", async () => {
+    const rules = [{ AllowedOrigins: ["*"], AllowedMethods: ["GET"] }]
+    mockSend.mockResolvedValueOnce({ CORSRules: rules })
+
+    await expect(
+      callQueryFn(s3BucketCorsQueryOptions("photos")),
+    ).resolves.toStrictEqual(rules)
+    expect(mockSend.mock.calls.at(-1)?.[0].input).toStrictEqual({
+      Bucket: "photos",
+    })
+  })
+
+  it("passes any other CORS error through", async () => {
+    const error = new Error("Access Denied")
+    error.name = "AccessDenied"
+    mockSend.mockRejectedValueOnce(error)
+
+    await expect(
+      callQueryFn(s3BucketCorsQueryOptions("photos")),
+    ).rejects.toThrow("Access Denied")
   })
 })

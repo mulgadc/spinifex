@@ -5,6 +5,7 @@
 package viperblock
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,9 +22,11 @@ import (
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
+	"github.com/mulgadc/spinifex/spinifex/foundation/s3gates"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	"github.com/mulgadc/viperblock/types"
 	"github.com/mulgadc/viperblock/viperblock"
 	"github.com/mulgadc/viperblock/viperblock/backends/s3"
@@ -112,6 +115,9 @@ type MountedVolume struct {
 	// Lease is the cluster-wide claim on this volume, held for as long as the
 	// export is up and given back when this entry leaves cfg.MountedVolumes.
 	Lease *volumeLease
+
+	// ReadCacheMB is the read cache cap nbdkit was started with; 0 is none.
+	ReadCacheMB int64
 }
 
 // leaseGeneration is the epoch this export writes under, or 0 for a mount that
@@ -179,9 +185,34 @@ type Config struct {
 	// Empty keeps the WAL under BaseDir.
 	WALBaseDir string
 
+	// ReadCache gives each encrypted, writable main volume a local read cache
+	// under ReadCacheDir (or WALBaseDir, or BaseDir).
+	ReadCache    bool
+	ReadCacheDir string
+
+	// readCacheMu orders read cache budget decisions; readCacheReserved holds
+	// the caps of mounts that have not yet joined MountedVolumes.
+	readCacheMu       sync.Mutex
+	readCacheReserved map[string]int64
+	// readCacheStatfs is statfs on the cache root; tests replace it.
+	readCacheStatfs func(path string) (total uint64, err error)
+	// readCacheAcct is the background loop's latest accounts; nil until its
+	// first pass.
+	readCacheAcct *readCacheAccounts
+	// readCacheDetached carries caps of volumes that left MountedVolumes;
+	// readCacheSweeping marks caches the sweep is removing.
+	readCacheDetached  map[string]detachedCache
+	readCacheSweeping  map[string]bool
+	readCacheSweepHook func()
+
 	// EncryptionKeyFile is the path to the shared AES-256 master key for at-rest
 	// encryption. Empty → cleartext mode (legacy).
 	EncryptionKeyFile string
+
+	// S3GateListPath is the peer gate list the daemon renders, and
+	// S3GateListOwner its only allowed writer. Empty means the defaults.
+	S3GateListPath  string
+	S3GateListOwner string
 
 	masterKey *masterkey.Key
 
@@ -201,10 +232,18 @@ type Config struct {
 	// at a fabricated directory.
 	procRoot string
 
+	// labeler labels export sockets for the guest that opens them. Nil means
+	// the running kernel.
+	labeler selinux.Labeler
+
 	// terminateNbdkit overrides how a reaped nbdkit is sent SIGTERM. Nil means
 	// sigtermProcess. Tests whose /proc entries are fabricated inject here, so a
 	// fake PID never reaches a real process.
 	terminateNbdkit func(pid int) error
+
+	// killNbdkit overrides how unmount kills nbdkit and waits for its exit. Nil
+	// means hostprocess.ForceKillProcess. Tests inject a kill that fails.
+	killNbdkit func(pid int, wait time.Duration) error
 
 	// sealVolume overrides how a detached volume is sealed to predastore.
 	// Nil means sealVolumeVB, the real seal. Tests that need a seal to FAIL
@@ -351,6 +390,33 @@ func (cfg *Config) procScanRoot() string {
 	return cfg.procRoot
 }
 
+// exportLabeler returns cfg.labeler, or the running kernel's.
+func (cfg *Config) exportLabeler() selinux.Labeler {
+	if cfg.labeler != nil {
+		return cfg.labeler
+	}
+	return selinux.Host{}
+}
+
+// startNbdkit starts nbdkit in its own SELinux domain where sVirt is active,
+// so guests may connect to it and to no other service.
+func (cfg *Config) startNbdkit(cmd *exec.Cmd) error {
+	l := cfg.exportLabeler()
+	if !l.Active() {
+		return cmd.Start()
+	}
+	return l.StartLabelled(cmd, selinux.NBDKitLabel)
+}
+
+// forceKill kills pid and waits for it to exit through cfg.killNbdkit, or the
+// real kill when none is set.
+func (cfg *Config) forceKill(pid int) error {
+	if cfg.killNbdkit != nil {
+		return cfg.killNbdkit(pid, cfg.exportKillWait())
+	}
+	return hostprocess.ForceKillProcess(pid, cfg.exportKillWait())
+}
+
 // terminateProcess sends pid SIGTERM through cfg.terminateNbdkit, or the real
 // signal when none is set.
 func (cfg *Config) terminateProcess(pid int) error {
@@ -386,14 +452,27 @@ func applyConfigUpdate(ctx context.Context, vb *viperblock.VB, volumeConfig json
 func (cfg *Config) volumeS3Config(volumeName string) s3.S3Config {
 	cfg.s3HTTPClientOnce.Do(func() { cfg.s3HTTPClient = s3.NewHTTPClient() })
 	return s3.S3Config{
-		VolumeName: volumeName,
-		Bucket:     cfg.Bucket,
-		Region:     cfg.Region,
-		AccessKey:  cfg.AccessKey,
-		SecretKey:  cfg.SecretKey,
-		Host:       netaddr.DialTarget(cfg.S3Host),
-		HTTPClient: cfg.s3HTTPClient,
+		VolumeName:    volumeName,
+		Bucket:        cfg.Bucket,
+		Region:        cfg.Region,
+		AccessKey:     cfg.AccessKey,
+		SecretKey:     cfg.SecretKey,
+		Host:          netaddr.DialTarget(cfg.S3Host),
+		FallbackHosts: cfg.s3FallbackHosts(),
+		HTTPClient:    cfg.s3HTTPClient,
 	}
+}
+
+// s3FallbackHosts reads the peer gates this node fails over to. It is read
+// at each use so a list the daemon rewrites applies to the next mount.
+func (cfg *Config) s3FallbackHosts() []string {
+	path := cmp.Or(cfg.S3GateListPath, s3gates.DefaultPath)
+	gates, err := s3gates.Read(path, cmp.Or(cfg.S3GateListOwner, s3gates.DefaultOwner))
+	if err != nil {
+		slog.Warn("S3 gate list unreadable; volumes use the local gate only", "path", path, "err", err)
+		return nil
+	}
+	return gates
 }
 
 // volumeVBConfig builds the engine and backend config for one volume. Shared
@@ -827,13 +906,14 @@ func (cfg *Config) Run(nc *nats.Conn) error {
 	}
 
 	slog.Info("Viperblock config", "shardwal", cfg.ShardWAL, "gc_enabled", cfg.GCEnabled,
-		"nbdkit_threads", cfg.Threads, "cache_size_mb", cfg.CacheSizeMB)
+		"nbdkit_threads", cfg.Threads, "cache_size_mb", cfg.CacheSizeMB, "read_cache", cfg.ReadCache)
 
 	if err := cfg.InitLeases(context.Background(), nc); err != nil {
 		return err
 	}
 
 	cfg.RecoverMountedVolumes(context.Background(), nc)
+	cfg.startReadCacheLoop(context.Background())
 
 	slog.Info("Waiting for EBS events", "node", cfg.NodeName)
 

@@ -2,8 +2,11 @@ package awsapi_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -137,18 +140,143 @@ func TestEventSourceMapping_ConcurrentDuplicateCreatesYieldOneMapping(t *testing
 	assert.Len(t, entries, 1)
 }
 
-func TestEventSourceMapping_ListIsRefusedWithoutReadingTheStore(t *testing.T) {
+type mappingPage struct {
+	EventSourceMappings []struct {
+		FunctionArn    string `json:"FunctionArn"`
+		EventSourceArn string `json:"EventSourceArn"`
+	} `json:"EventSourceMappings"`
+	NextMarker string `json:"NextMarker"`
+}
+
+func listMappings(t *testing.T, e *env, query string) (mappingPage, error) {
+	t.Helper()
+	var page mappingPage
+	rec, err := e.do(http.MethodGet, mappingsPath+"?"+query, nil)
+	if err != nil {
+		return page, err
+	}
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.NotNil(t, page.EventSourceMappings, "an empty page still names the list")
+	return page, nil
+}
+
+// walkMappings follows NextMarker and requires every page before the last to be full.
+func walkMappings(t *testing.T, e *env, query string, size int) []string {
+	t.Helper()
+	var got []string
+	marker := ""
+	for {
+		q := query + "&MaxItems=" + strconv.Itoa(size)
+		if marker != "" {
+			q += "&Marker=" + url.QueryEscape(marker)
+		}
+		page, err := listMappings(t, e, q)
+		require.NoError(t, err)
+		for _, m := range page.EventSourceMappings {
+			got = append(got, m.FunctionArn+" "+m.EventSourceArn)
+		}
+		if page.NextMarker == "" {
+			return got
+		}
+		require.Len(t, page.EventSourceMappings, size, "a page before the last is full")
+		marker = page.NextMarker
+	}
+}
+
+func foreignMapping(i int) eventsource.Mapping {
+	return eventsource.Mapping{
+		FormatVersion: eventsource.FormatVersion, UUID: "foreign-" + strconv.Itoa(i), AccountID: "210987654321",
+		Region: gwtest.Region, FunctionName: "hello", EventSourceARN: queueARN, State: eventsource.StateEnabled,
+	}
+}
+
+func TestEventSourceMapping_ListPagesByFilter(t *testing.T) {
 	t.Parallel()
 	e, store, _ := newMappingEnv(t)
-	_, err := e.do(http.MethodPost, mappingsPath, mappingBody(nil))
+	_, err := e.do(http.MethodPost, "/2015-03-31/functions", createBody("other", func(b map[string]any) { b["Timeout"] = 30 }))
 	require.NoError(t, err)
-	for _, path := range []string{mappingsPath, mappingsPath + "?FunctionName=hello", mappingsPath + "?MaxItems=2"} {
-		_, err = e.do(http.MethodGet, path, nil)
+	fn := func(name string) string {
+		return "arn:aws:lambda:" + gwtest.Region + ":" + gwtest.AccountID + ":function:" + name
+	}
+	q2 := queueARN + "-2"
+	// Mappings the filters exclude sort inside the first page.
+	require.NoError(t, store.Create(t.Context(), foreignMapping(0)))
+	for _, b := range []map[string]any{
+		{"FunctionName": "other", "EventSourceArn": q2},
+		{"FunctionName": "hello", "EventSourceArn": queueARN},
+		{"FunctionName": "other", "EventSourceArn": queueARN},
+		{"FunctionName": "hello", "EventSourceArn": q2},
+	} {
+		_, err := e.do(http.MethodPost, mappingsPath, b)
+		require.NoError(t, err)
+	}
+
+	assert.Equal(t, []string{fn("hello") + " " + queueARN, fn("hello") + " " + q2},
+		walkMappings(t, e, "FunctionName=hello", 1))
+	assert.Equal(t, []string{fn("hello") + " " + q2},
+		walkMappings(t, e, "FunctionName="+url.QueryEscape(fn("hello"))+"&EventSourceArn="+url.QueryEscape(q2), 1))
+	assert.Equal(t, []string{fn("hello") + " " + queueARN, fn("other") + " " + queueARN},
+		walkMappings(t, e, "EventSourceArn="+url.QueryEscape(queueARN), 1))
+	assert.Equal(t, []string{fn("other") + " " + q2, fn("hello") + " " + queueARN, fn("other") + " " + queueARN, fn("hello") + " " + q2},
+		walkMappings(t, e, "", 3))
+	assert.Empty(t, walkMappings(t, e, "FunctionName=hello:live", 2), "no mapping names a qualified function")
+}
+
+func TestEventSourceMapping_ListRefusesBadMarkerAndMaxItems(t *testing.T) {
+	t.Parallel()
+	e, _, _ := newMappingEnv(t)
+	for _, q := range []string{"queue-a", "queue-b"} {
+		_, err := e.do(http.MethodPost, mappingsPath, mappingBody(func(b map[string]any) { b["EventSourceArn"] = queueARN + q }))
+		require.NoError(t, err)
+	}
+	page, err := listMappings(t, e, "FunctionName=hello&MaxItems=1")
+	require.NoError(t, err)
+	require.NotEmpty(t, page.NextMarker)
+
+	// A ListFunctions marker of the same account and Region, without filters.
+	functionsMarker := base64.RawURLEncoding.EncodeToString([]byte(
+		`{"v":1,"o":"ListFunctions","a":"` + gwtest.AccountID + `","r":"` + gwtest.Region + `","s":1}`))
+	for _, q := range []string{
+		"Marker=not-a-marker",
+		"Marker=" + functionsMarker,
+		"FunctionName=other&Marker=" + url.QueryEscape(page.NextMarker),
+		"Marker=" + url.QueryEscape(page.NextMarker),
+		"MaxItems=0",
+		"MaxItems=10001",
+		"MaxItems=x",
+		"EventSourceArn=orders",
+		"EventSourceArn=" + url.QueryEscape("arn:aws:kinesis:"+gwtest.Region+":"+gwtest.AccountID+":stream/s"),
+		"EventSourceArn=" + url.QueryEscape(queueARN+".fifo"),
+		"EventSourceArn=" + url.QueryEscape("arn:aws:sqs:"+gwtest.Region+":210987654321:orders"),
+		"FunctionName=bad%20name",
+	} {
+		_, err := listMappings(t, e, q)
 		testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
 	}
-	entries, err := store.List(t.Context())
+	page, err = listMappings(t, e, "FunctionName=hello&MaxItems=10000&Marker="+url.QueryEscape(page.NextMarker))
 	require.NoError(t, err)
-	assert.Len(t, entries, 1, "the refusal leaves the mapping in place")
+	assert.Len(t, page.EventSourceMappings, 1, "the marker resumes after the first page")
+	assert.Empty(t, page.NextMarker)
+}
+
+func TestEventSourceMapping_ListPageDoesNotReadTheWholeStore(t *testing.T) {
+	t.Parallel()
+	e, store, _ := newMappingEnv(t)
+	for i := range 250 {
+		require.NoError(t, store.Create(t.Context(), foreignMapping(i)))
+	}
+	_, err := e.do(http.MethodPost, mappingsPath, mappingBody(nil))
+	require.NoError(t, err)
+
+	page, err := listMappings(t, e, "")
+	require.NoError(t, err)
+	assert.Empty(t, page.EventSourceMappings, "the scan stops before the store end")
+	require.NotEmpty(t, page.NextMarker)
+	page, err = listMappings(t, e, "Marker="+url.QueryEscape(page.NextMarker))
+	require.NoError(t, err)
+	assert.Len(t, page.EventSourceMappings, 1)
+	assert.Empty(t, page.NextMarker)
 }
 
 func TestEventSourceMapping_RefusesWhatThisBuildDoesNotImplement(t *testing.T) {

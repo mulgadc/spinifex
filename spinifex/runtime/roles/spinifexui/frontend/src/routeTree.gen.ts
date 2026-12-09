@@ -131,6 +131,7 @@ import { Route as AuthRdssubnetGroupsDescribeDbSubnetGroupsIndexRouteImport } fr
 import { Route as AuthRdssubnetGroupsDescribeDbSubnetGroupsNameRouteImport } from './routes/_auth/rds/(subnet-groups)/describe-db-subnet-groups/$name'
 import { Route as AuthRoute53hostedZonesListHostedZonesIndexRouteImport } from './routes/_auth/route53/(hosted-zones)/list-hosted-zones/index'
 import { Route as AuthRoute53hostedZonesListHostedZonesIdRouteImport } from './routes/_auth/route53/(hosted-zones)/list-hosted-zones/$id'
+import { Route as AuthS3BucketsBucketPropertiesRouteImport } from './routes/_auth/s3/buckets/$bucket/properties'
 import { Route as AuthS3LsBucketIndexRouteImport } from './routes/_auth/s3/ls/$bucket/index'
 import { Route as AuthS3LsBucketSplatRouteImport } from './routes/_auth/s3/ls/$bucket/$'
 import { Route as AuthBedrockguardrailsListGuardrailsGuardrailIdIndexRouteImport } from './routes/_auth/bedrock/(guardrails)/list-guardrails/$guardrailId.index'
@@ -864,6 +865,12 @@ const AuthRoute53hostedZonesListHostedZonesIdRoute =
     path: '/route53/list-hosted-zones/$id',
     getParentRoute: () => AuthRouteRoute,
   } as any)
+const AuthS3BucketsBucketPropertiesRoute =
+  AuthS3BucketsBucketPropertiesRouteImport.update({
+    id: '/s3/buckets/$bucket/properties',
+    path: '/s3/buckets/$bucket/properties',
+    getParentRoute: () => AuthRouteRoute,
+  } as any)
 const AuthS3LsBucketIndexRoute = AuthS3LsBucketIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -983,6 +990,7 @@ export interface FileRoutesByFullPath {
   '/rds/restore-db-instance-from-db-snapshot/$id': typeof AuthRdssnapshotsRestoreDbInstanceFromDbSnapshotIdRoute
   '/rds/describe-db-subnet-groups/$name': typeof AuthRdssubnetGroupsDescribeDbSubnetGroupsNameRoute
   '/route53/list-hosted-zones/$id': typeof AuthRoute53hostedZonesListHostedZonesIdRoute
+  '/s3/buckets/$bucket/properties': typeof AuthS3BucketsBucketPropertiesRoute
   '/s3/ls/$bucket/$': typeof AuthS3LsBucketSplatRoute
   '/bedrock/list-model-catalog/': typeof AuthBedrockcatalogListModelCatalogIndexRoute
   '/bedrock/list-guardrails/': typeof AuthBedrockguardrailsListGuardrailsIndexRoute
@@ -1111,6 +1119,7 @@ export interface FileRoutesByTo {
   '/rds/restore-db-instance-from-db-snapshot/$id': typeof AuthRdssnapshotsRestoreDbInstanceFromDbSnapshotIdRoute
   '/rds/describe-db-subnet-groups/$name': typeof AuthRdssubnetGroupsDescribeDbSubnetGroupsNameRoute
   '/route53/list-hosted-zones/$id': typeof AuthRoute53hostedZonesListHostedZonesIdRoute
+  '/s3/buckets/$bucket/properties': typeof AuthS3BucketsBucketPropertiesRoute
   '/s3/ls/$bucket/$': typeof AuthS3LsBucketSplatRoute
   '/bedrock/list-model-catalog': typeof AuthBedrockcatalogListModelCatalogIndexRoute
   '/bedrock/list-guardrails': typeof AuthBedrockguardrailsListGuardrailsIndexRoute
@@ -1242,6 +1251,7 @@ export interface FileRoutesById {
   '/_auth/rds/(snapshots)/restore-db-instance-from-db-snapshot/$id': typeof AuthRdssnapshotsRestoreDbInstanceFromDbSnapshotIdRoute
   '/_auth/rds/(subnet-groups)/describe-db-subnet-groups/$name': typeof AuthRdssubnetGroupsDescribeDbSubnetGroupsNameRoute
   '/_auth/route53/(hosted-zones)/list-hosted-zones/$id': typeof AuthRoute53hostedZonesListHostedZonesIdRoute
+  '/_auth/s3/buckets/$bucket/properties': typeof AuthS3BucketsBucketPropertiesRoute
   '/_auth/s3/ls/$bucket/$': typeof AuthS3LsBucketSplatRoute
   '/_auth/bedrock/(catalog)/list-model-catalog/': typeof AuthBedrockcatalogListModelCatalogIndexRoute
   '/_auth/bedrock/(guardrails)/list-guardrails/': typeof AuthBedrockguardrailsListGuardrailsIndexRoute
@@ -1373,6 +1383,7 @@ export interface FileRouteTypes {
     | '/rds/restore-db-instance-from-db-snapshot/$id'
     | '/rds/describe-db-subnet-groups/$name'
     | '/route53/list-hosted-zones/$id'
+    | '/s3/buckets/$bucket/properties'
     | '/s3/ls/$bucket/$'
     | '/bedrock/list-model-catalog/'
     | '/bedrock/list-guardrails/'
@@ -1501,6 +1512,7 @@ export interface FileRouteTypes {
     | '/rds/restore-db-instance-from-db-snapshot/$id'
     | '/rds/describe-db-subnet-groups/$name'
     | '/route53/list-hosted-zones/$id'
+    | '/s3/buckets/$bucket/properties'
     | '/s3/ls/$bucket/$'
     | '/bedrock/list-model-catalog'
     | '/bedrock/list-guardrails'
@@ -1631,6 +1643,7 @@ export interface FileRouteTypes {
     | '/_auth/rds/(snapshots)/restore-db-instance-from-db-snapshot/$id'
     | '/_auth/rds/(subnet-groups)/describe-db-subnet-groups/$name'
     | '/_auth/route53/(hosted-zones)/list-hosted-zones/$id'
+    | '/_auth/s3/buckets/$bucket/properties'
     | '/_auth/s3/ls/$bucket/$'
     | '/_auth/bedrock/(catalog)/list-model-catalog/'
     | '/_auth/bedrock/(guardrails)/list-guardrails/'
@@ -2538,6 +2551,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthRoute53hostedZonesListHostedZonesIdRouteImport
       parentRoute: typeof AuthRouteRoute
     }
+    '/_auth/s3/buckets/$bucket/properties': {
+      id: '/_auth/s3/buckets/$bucket/properties'
+      path: '/s3/buckets/$bucket/properties'
+      fullPath: '/s3/buckets/$bucket/properties'
+      preLoaderRoute: typeof AuthS3BucketsBucketPropertiesRouteImport
+      parentRoute: typeof AuthRouteRoute
+    }
     '/_auth/s3/ls/$bucket/': {
       id: '/_auth/s3/ls/$bucket/'
       path: '/'
@@ -2715,6 +2735,7 @@ interface AuthRouteRouteChildren {
   AuthRdssnapshotsRestoreDbInstanceFromDbSnapshotIdRoute: typeof AuthRdssnapshotsRestoreDbInstanceFromDbSnapshotIdRoute
   AuthRdssubnetGroupsDescribeDbSubnetGroupsNameRoute: typeof AuthRdssubnetGroupsDescribeDbSubnetGroupsNameRoute
   AuthRoute53hostedZonesListHostedZonesIdRoute: typeof AuthRoute53hostedZonesListHostedZonesIdRoute
+  AuthS3BucketsBucketPropertiesRoute: typeof AuthS3BucketsBucketPropertiesRoute
   AuthEc2elasticIpsDescribeAddressesIndexRoute: typeof AuthEc2elasticIpsDescribeAddressesIndexRoute
   AuthEc2imagesDescribeImagesIndexRoute: typeof AuthEc2imagesDescribeImagesIndexRoute
   AuthEc2instancesDescribeInstancesIndexRoute: typeof AuthEc2instancesDescribeInstancesIndexRoute
@@ -2876,6 +2897,7 @@ const AuthRouteRouteChildren: AuthRouteRouteChildren = {
     AuthRdssubnetGroupsDescribeDbSubnetGroupsNameRoute,
   AuthRoute53hostedZonesListHostedZonesIdRoute:
     AuthRoute53hostedZonesListHostedZonesIdRoute,
+  AuthS3BucketsBucketPropertiesRoute: AuthS3BucketsBucketPropertiesRoute,
   AuthEc2elasticIpsDescribeAddressesIndexRoute:
     AuthEc2elasticIpsDescribeAddressesIndexRoute,
   AuthEc2imagesDescribeImagesIndexRoute: AuthEc2imagesDescribeImagesIndexRoute,

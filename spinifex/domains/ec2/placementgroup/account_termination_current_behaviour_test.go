@@ -96,24 +96,25 @@ func TestCurrentBehaviour_AccountTermination_PlacementGroupStorageLayout(t *test
 	assert.Empty(t, record.NodeInstances)
 }
 
-// Describe skips a record it cannot read or decode, and still succeeds. Such
-// a record cannot be removed through DeletePlacementGroup either, and a read
-// failure is an internal error, never an unknown group.
+// Describe skips a record it cannot decode, and fails on one it cannot read.
+// Neither can be removed through DeletePlacementGroup, and a read failure is
+// an internal error, never an unknown group.
 func TestCurrentBehaviour_AccountTermination_DescribePlacementGroupsHidesUnreadableRecords(t *testing.T) {
 	brokenKey := kvstore.AccountKey(testAccountID, "broken")
 	tests := []struct {
-		name       string
-		seed       func(t *testing.T, svc *PlacementGroupServiceImpl)
-		deleteCode string
+		name         string
+		seed         func(t *testing.T, svc *PlacementGroupServiceImpl)
+		describeCode string
+		deleteCode   string
 	}{
 		{"undecodable record", func(t *testing.T, svc *PlacementGroupServiceImpl) {
 			_, err := svc.kv.Put(t.Context(), brokenKey, []byte("{not json"))
 			require.NoError(t, err)
-		}, awserrors.ErrorServerInternal},
+		}, "", awserrors.ErrorServerInternal},
 		{"record the store cannot read", func(t *testing.T, svc *PlacementGroupServiceImpl) {
 			createTestGroup(t, svc, "broken", ec2.PlacementStrategySpread)
 			svc.kv = &hookedKV{KeyValue: svc.kv, failGet: brokenKey}
-		}, awserrors.ErrorServerInternal},
+		}, awserrors.ErrorServerInternal, awserrors.ErrorServerInternal},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,7 +123,13 @@ func TestCurrentBehaviour_AccountTermination_DescribePlacementGroupsHidesUnreada
 			tc.seed(t, svc)
 
 			assert.Contains(t, bucketKeys(t, svc.kv), brokenKey)
-			assert.Equal(t, []string{"live"}, describedGroupNames(t, svc, testAccountID))
+			if tc.describeCode == "" {
+				assert.Equal(t, []string{"live"}, describedGroupNames(t, svc, testAccountID))
+			} else {
+				_, err := svc.DescribePlacementGroups(context.Background(), &ec2.DescribePlacementGroupsInput{}, testAccountID)
+				code, _ := awserrors.ResolveErrorCode(err)
+				assert.Equal(t, tc.describeCode, code)
+			}
 
 			_, err := svc.DeletePlacementGroup(context.Background(), &ec2.DeletePlacementGroupInput{GroupName: aws.String("broken")}, testAccountID)
 			require.Error(t, err)

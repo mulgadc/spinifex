@@ -22,6 +22,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	vbtypes "github.com/mulgadc/viperblock/types"
 	"github.com/mulgadc/viperblock/viperblock"
 	"github.com/nats-io/nats.go"
@@ -1289,7 +1290,8 @@ func snapshotErrorCode(err error) ebsprovider.ErrorCode {
 		return ebsprovider.ErrorCodeNotFound
 	case errors.Is(err, errSnapshotExistsElsewhere):
 		return ebsprovider.ErrorCodeAlreadyExists
-	case errors.Is(err, errVolumeLeaseHeld), errors.Is(err, errNoVolumeLeaseStore), errors.Is(err, errExportSettling):
+	case errors.Is(err, errVolumeLeaseHeld), errors.Is(err, errNoVolumeLeaseStore), errors.Is(err, errExportSettling),
+		errors.Is(err, ErrLeaseStoreUnavailable):
 		// Exclusive access could not be established. The holder gives the
 		// volume up on detach, so this is worth repeating rather than the
 		// permanent failure an internal error reads as.
@@ -1645,8 +1647,9 @@ type unmountResult struct {
 
 // mountVolume starts (or fails to start) nbdkit for volumeName and registers
 // the result in cfg.MountedVolumes; it does not publish a response, that stays
-// with the caller.
-func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName string, readOnly bool) (mountResult, error) {
+// with the caller. A non-empty label is the SELinux label of the guest that
+// opens the export: the socket carries it before mountVolume returns.
+func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName string, readOnly bool, label string) (mountResult, error) {
 	// A volume this node already exports must not get a second nbdkit, which
 	// is the double-writer hazard the provider boundary exists to prevent: a
 	// retried publish racing a fresh one would otherwise start two exports.
@@ -1667,9 +1670,18 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 				err := fmt.Errorf("volume %s is already mounted read_only=%t on this node: %w", volumeName, mv.ReadOnly, errReadOnlyMismatch)
 				return mountResult{Error: err.Error()}, err
 			}
+			// The guest that opens it now may not be the one it was labelled for.
+			if err := selinux.LabelExport(cfg.exportLabeler(), mv.Socket, label); err != nil {
+				return mountResult{Error: err.Error()}, err
+			}
 			slog.InfoContext(ctx, "ebs.mount: already mounted, returning existing export", "volume", volumeName, "uri", mv.NBDURI)
 			return mountResult{URI: mv.NBDURI, Mounted: true}, nil
 		}
+	}
+
+	if cfg.NBDTransport == NBDTransportTCP && label != "" {
+		err := fmt.Errorf("volume %s: a TCP export cannot carry an SELinux label; use the socket transport", volumeName)
+		return mountResult{Error: err.Error()}, err
 	}
 
 	// Clear any receipt left by a previous mount before anything else can
@@ -1711,6 +1723,9 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		ebsResponse.Retryable = true
 		return ebsResponse, err
 	}
+
+	readCacheDir, readCacheMB := cfg.reserveReadCache(ctx, volumeName, vb.GetVolumeSize(), readOnly)
+	defer cfg.releaseReadCache(volumeName)
 
 	useTCP := cfg.NBDTransport == NBDTransportTCP
 
@@ -1765,6 +1780,7 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		PluginPath:        cfg.PluginPath,
 		BaseDir:           cfg.BaseDir,
 		Host:              netaddr.DialTarget(cfg.S3Host),
+		FallbackHosts:     cfg.s3FallbackHosts(),
 		Verbose:           false,
 		Size:              safecast.Uint64ToInt64(vb.GetVolumeSize()),
 		Volume:            volumeName,
@@ -1776,6 +1792,8 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		ShardWAL:          cfg.ShardWAL,
 		GCEnabled:         cfg.GCEnabled,
 		WALBaseDir:        cfg.WALBaseDir,
+		ReadCacheDir:      readCacheDir,
+		ReadCacheMB:       readCacheMB,
 		EncryptionKeyFile: cfg.EncryptionKeyFile,
 		ReadOnly:          readOnly,
 		Threads:           cfg.Threads,
@@ -1790,7 +1808,7 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 	go func() {
 		slog.Debug("Executing nbdkit")
 
-		cmd, err := nbdConfig.Execute()
+		cmd, err := nbdConfig.ExecuteWith(cfg.startNbdkit)
 		if err != nil {
 			slog.Error("Failed to execute nbdkit", "err", err)
 			// Signal error (no PID) to parent goroutine
@@ -1842,6 +1860,24 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		if err := os.Chmod(nbdSocket, 0770); err != nil { //nolint:gosec // socket needs group-write for cross-service access
 			slog.WarnContext(ctx, "Failed to chmod NBD socket", "socket", nbdSocket, "err", err)
 		}
+		// Only this process's user owns the socket, so only it can relabel it.
+		// An export it cannot label goes through unmount, which keeps the
+		// entry and the lease until nbdkit is known to have exited.
+		if err := selinux.LabelExport(cfg.exportLabeler(), nbdSocket, label); err != nil {
+			readySpan.End()
+			cfg.mu.Lock()
+			cfg.MountedVolumes = append(cfg.MountedVolumes, MountedVolume{
+				Name: volumeName, Socket: nbdSocket, NBDURI: nbdURI, PID: pid, VB: vb, ReadOnly: readOnly, Lease: lease,
+			})
+			cfg.mu.Unlock()
+			mounted = true
+			if _, uerr := unmountVolume(ctx, cfg, volumeName); uerr != nil {
+				slog.ErrorContext(ctx, "ebs.mount: cannot stop an export that failed its label; it stays registered",
+					"volume", volumeName, "err", uerr)
+			}
+			ebsResponse.Error = err.Error()
+			return ebsResponse, err
+		}
 	}
 
 	if err := waitForNBDDial(ctx, network, address, exitChan, readyDeadline); err != nil {
@@ -1863,15 +1899,16 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 
 	cfg.mu.Lock()
 	cfg.MountedVolumes = append(cfg.MountedVolumes, MountedVolume{
-		Name:      volumeName,
-		Port:      nbdPort,
-		Socket:    nbdSocket,
-		NBDURI:    nbdURI,
-		PID:       pid,
-		VB:        vb,
-		OwnerSubs: ownerSubs,
-		ReadOnly:  readOnly,
-		Lease:     lease,
+		Name:        volumeName,
+		Port:        nbdPort,
+		Socket:      nbdSocket,
+		NBDURI:      nbdURI,
+		PID:         pid,
+		VB:          vb,
+		OwnerSubs:   ownerSubs,
+		ReadOnly:    readOnly,
+		Lease:       lease,
+		ReadCacheMB: readCacheMB,
 	})
 	cfg.mu.Unlock()
 
@@ -1928,7 +1965,7 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 		// did not take makes it a concurrent write to that directory. Fail the
 		// unmount instead: the entry stays mounted and a retry re-attempts
 		// both, which is what a failed seal already does.
-		if err := hostprocess.ForceKillProcess(matched.PID, cfg.exportKillWait()); err != nil {
+		if err := cfg.forceKill(matched.PID); err != nil {
 			slog.ErrorContext(ctx, "ebs.unmount: nbdkit did not exit, refusing to seal underneath a live writer",
 				"volume", matched.Name, "pid", matched.PID, "err", err)
 			ebsResponse.Error = fmt.Sprintf("kill nbdkit for %s: %v", matched.Name, err)
@@ -1981,6 +2018,9 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 		// caller seeing "not found" and mistaking a failed seal for a
 		// completed one.
 		if ebsResponse.Error == "" {
+			// The read cache lock spans the removal, so no mount is admitted
+			// between the volume leaving MountedVolumes and its cap moving.
+			cfg.readCacheMu.Lock()
 			cfg.mu.Lock()
 			for i, volume := range cfg.MountedVolumes {
 				if volume.Name == matched.Name {
@@ -1989,6 +2029,8 @@ func unmountVolume(ctx context.Context, cfg *Config, volumeName string) (unmount
 				}
 			}
 			cfg.mu.Unlock()
+			cfg.noteReadCacheDetachLocked(matched.Name, matched.ReadCacheMB)
+			cfg.readCacheMu.Unlock()
 
 			// The export is gone, so the volume may be opened elsewhere. A
 			// failed seal keeps the entry, and so keeps the lease, because the
@@ -2040,7 +2082,7 @@ func handlePublishVolume(ctx context.Context, cfg *Config, nc *nats.Conn, msg *n
 	}
 	// mountVolume returns a live entry's export, and drops and remounts one
 	// whose export has died, so a republish never hands back a dead URI.
-	mountResp, err := mountVolume(ctx, cfg, nc, req.VolumeID, req.ReadOnly)
+	mountResp, err := mountVolume(ctx, cfg, nc, req.VolumeID, req.ReadOnly, req.Label)
 	if err != nil {
 		respondProvider(ctx, msg, ebsprovider.PublishVolumeResponse{Versioned: v, Error: publishError(req.SchemaVersion, req.VolumeID, err)})
 		return
@@ -2202,6 +2244,7 @@ func releaseStaleMount(ctx context.Context, cfg *Config, volumeName string) erro
 		return nil
 	}
 
+	cfg.readCacheMu.Lock()
 	cfg.mu.Lock()
 	var matched MountedVolume
 	found := false
@@ -2213,6 +2256,10 @@ func releaseStaleMount(ctx context.Context, cfg *Config, volumeName string) erro
 		}
 	}
 	cfg.mu.Unlock()
+	if found {
+		cfg.noteReadCacheDetachLocked(matched.Name, matched.ReadCacheMB)
+	}
+	cfg.readCacheMu.Unlock()
 	if !found {
 		return nil
 	}

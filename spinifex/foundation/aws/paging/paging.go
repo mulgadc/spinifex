@@ -14,7 +14,7 @@ import (
 var ErrInvalidToken = errors.New("paging: token was not issued by this service")
 
 // Marks a token as ours, so arbitrary base64 is rejected rather than resumed.
-const tokenPrefix = "spx-page-v1:" //nolint:gosec // a format marker, not a credential
+const tokenPrefix = "spx-page-v2:" //nolint:gosec // a format marker, not a credential
 
 // Request is a validated page request. The zero value asks for everything.
 type Request struct {
@@ -22,15 +22,28 @@ type Request struct {
 	Limit int
 	// From is the key to resume at, decoded from the caller's token.
 	From string
+	// scope is the operation whose tokens Page issues.
+	scope string
 }
 
-// EncodeToken returns the opaque token that resumes a listing at key.
-func EncodeToken(key string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(tokenPrefix + key))
+// NewRequest returns the request for operation scope that resumes at token and
+// caps the page at limit. A token from another operation is ErrInvalidToken.
+func NewRequest(scope string, limit int, token string) (Request, error) {
+	from, err := DecodeToken(scope, token)
+	if err != nil {
+		return Request{}, err
+	}
+	return Request{Limit: limit, From: from, scope: scope}, nil
+}
+
+// EncodeToken returns the opaque token that resumes operation scope at key.
+func EncodeToken(scope, key string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(tokenPrefix + scope + ":" + key))
 }
 
 // DecodeToken returns the key a token resumes at. An empty token is the start.
-func DecodeToken(token string) (string, error) {
+// A token that operation scope did not issue is ErrInvalidToken.
+func DecodeToken(scope, token string) (string, error) {
 	if token == "" {
 		return "", nil
 	}
@@ -38,7 +51,7 @@ func DecodeToken(token string) (string, error) {
 	if err != nil {
 		return "", ErrInvalidToken
 	}
-	key, ok := strings.CutPrefix(string(decoded), tokenPrefix)
+	key, ok := strings.CutPrefix(string(decoded), tokenPrefix+scope+":")
 	if !ok || key == "" {
 		return "", ErrInvalidToken
 	}
@@ -61,5 +74,5 @@ func Page[T any](items []T, key func(T) string, req Request) ([]T, string) {
 	if req.Limit <= 0 || len(rest) <= req.Limit {
 		return rest, ""
 	}
-	return rest[:req.Limit], EncodeToken(key(rest[req.Limit]))
+	return rest[:req.Limit], EncodeToken(req.scope, key(rest[req.Limit]))
 }

@@ -240,6 +240,14 @@ func (s *ELBv2ServiceImpl) recordDataPathEvidence(ctx context.Context, lb *LoadB
 		slog.WarnContext(ctx, "LBAgentHeartbeat: failed to store data-path evidence", "lbId", lb.LoadBalancerID, "err", err)
 		return
 	}
+	// DeleteLoadBalancer removes the LB record before the evidence, so a write
+	// that lands after both is seen here and undone.
+	if fresh, gerr := s.store.GetLoadBalancer(ctx, lb.LoadBalancerID); gerr == nil && fresh == nil {
+		if derr := s.store.DeleteLBHealth(ctx, lb.LoadBalancerID); derr != nil {
+			slog.WarnContext(ctx, "LBAgentHeartbeat: failed to drop evidence of a deleted LB", "lbId", lb.LoadBalancerID, "err", derr)
+		}
+		return
+	}
 	for mac, n := range failing {
 		if _, ok := known[mac]; !ok {
 			slog.WarnContext(ctx, "ELBv2 data-path probe failing",

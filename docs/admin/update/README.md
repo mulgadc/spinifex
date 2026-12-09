@@ -99,7 +99,7 @@ Migrations modify config files on disk but do not restart running services, and 
 sudo systemctl restart spinifex.target
 ```
 
-A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/admin/host-lifecycle/README.md) for the full contract.
+A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/unpublished/admin/host-lifecycle/README.md) for the full contract.
 
 ## Checking for Unit Drift
 
@@ -118,7 +118,7 @@ Each unit is reported as one of:
 
 Run `sudo spx admin upgrade --units-only --yes` to reconcile units without touching config, or `--skip-units` to do the reverse. A replaced unit is backed up alongside the original as `<unit>.pre-reconcile-<from>to<to>.<unix-timestamp>` before being overwritten.
 
-This covers the 16 core units installed by `install_systemd()` (`spinifex-*.service`, `spinifex.target`, `spinifex.slice` and friends). Firstboot, banner, bridge and getty units written by the installer, and the auxiliary units Ansible manages (`wattle-wan-veth-persist`, `wattle-mgmt-bridge-persist`, `obs-agent`), are separate lifecycles with no overlap in unit names and are out of scope for this reconciler.
+This covers the 18 core units installed by `install_systemd()` (`spinifex-*.service`, `spinifex.target`, `spinifex.slice` and friends). Firstboot, banner, bridge and getty units written by the installer, and the auxiliary units Ansible manages (`wattle-wan-veth-persist`, `wattle-mgmt-bridge-persist`, `obs-agent`), are separate lifecycles with no overlap in unit names and are out of scope for this reconciler.
 
 ## Troubleshooting
 
@@ -151,7 +151,7 @@ Migrations edit config files on disk but the running daemons continue to use the
 sudo systemctl restart spinifex.target
 ```
 
-A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/admin/host-lifecycle/README.md) for the full contract.
+A restart preserves any running guests — they are not rebooted, and storage returns within seconds. See [Host and Guest Lifecycle](https://github.com/mulgadc/spinifex/blob/main/docs/unpublished/admin/host-lifecycle/README.md) for the full contract.
 
 ### A Node Answers Some Requests as if It Were Still on the Old Build
 
@@ -191,7 +191,7 @@ AMI has no snapshot ID, cannot perform zero-copy clone
 Or `describe-images --image-ids` reports `InvalidAMIID.NotFound` for an AMI that still appears in the unfiltered `describe-images` list. Two different causes produce this, so check them in order:
 
 1. **A node running a replaced binary**, per the previous entry. Suspect this first if the failure is intermittent — the same command succeeding on some attempts and failing on others is characteristic.
-2. **AMI metadata predating the EBS-provider decoupling**, per the warning at the top of this page. This is consistent rather than intermittent, and is resolved by re-importing the AMI.
+2. **AMI metadata predating the EBS-provider decoupling**. An AMI imported before that change has no metadata where the control plane now reads it. This is consistent rather than intermittent, and is resolved by re-importing the AMI.
 
 ### Root Privileges Required to Write Systemd Units
 

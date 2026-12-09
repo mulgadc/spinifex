@@ -42,15 +42,75 @@ type RunningSetResult struct {
 	Superseded []string
 }
 
+// runningEntry is one instance of a running-set snapshot. The record is a
+// deep copy taken under the manager lock, so it is written with the lock
+// released; a nil record is a member that is kept but not written.
+type runningEntry struct {
+	instance *vm.VM
+	record   *vm.InstanceRecord
+	sum      uint64
+}
+
+// runningSnapshot is a node's running set, copied for writing.
+type runningSnapshot struct {
+	entries map[string]runningEntry
+	failed  int // members that could not be encoded
+}
+
+// snapshotRunningSet copies vms into records stamped with nodeID and az. The
+// caller holds the manager lock, because a record shares fields with its VM.
+func snapshotRunningSet(nodeID, az string, vms map[string]*vm.VM) runningSnapshot {
+	snap := runningSnapshot{entries: make(map[string]runningEntry, len(vms))}
+	for id, instance := range vms {
+		if instance == nil || instance.Superseded() {
+			snap.entries[id] = runningEntry{instance: instance}
+			continue
+		}
+		// Ownership is stamped here rather than taken from the instance. This
+		// is the only place that knows whose running set is being written, and
+		// a record that reaches the key space without it belongs to no node —
+		// so nothing lists it and nothing retires it.
+		record := instance.Record()
+		record.Status.LastNode = nodeID
+		record.Status.AZ = az
+
+		sum, err := recordDigest(record)
+		if err == nil {
+			record, err = copyRecord(record)
+		}
+		if err != nil {
+			slog.Error("Could not encode an instance record", "instanceId", id, "err", err)
+			snap.entries[id] = runningEntry{instance: instance}
+			snap.failed++
+			continue
+		}
+		snap.entries[id] = runningEntry{instance: instance, record: record, sum: sum}
+	}
+	return snap
+}
+
+// copyRecord returns record in its wire form, sharing nothing with the VM.
+func copyRecord(record *vm.InstanceRecord) (*vm.InstanceRecord, error) {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
+	}
+	out := &vm.InstanceRecord{}
+	if err := json.Unmarshal(data, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WriteRunningSet reconciles this node's running instances onto the
-// per-resource key space.
+// per-resource key space, with the manager lock released.
 //
 // Best-effort, like the marker write it follows: the local state file is the
 // source of truth for the node's own instances, so a failure here leaves the
 // cluster's view stale rather than losing anything, and is logged rather than
 // returned. Whatever did not land is repeated by the next state change or by
 // the repair sweep, whichever comes first.
-func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm.VM) RunningSetResult {
+func (m *JetStreamManager) WriteRunningSet(nodeID string, snap runningSnapshot) RunningSetResult {
 	var result RunningSetResult
 	if m.records == nil {
 		return result
@@ -67,33 +127,22 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 			return result
 		}
 	}
+	result.Failed += snap.failed
 
-	for id, instance := range vms {
-		if instance == nil || instance.Superseded() {
+	for id, entry := range snap.entries {
+		// Checked again here: a copy claimed after the snapshot was taken is
+		// skipped, as ForgetPublished cannot run while this lock is held.
+		if entry.record == nil || entry.instance.Superseded() {
 			continue
 		}
-		// Ownership is stamped here rather than taken from the instance. This
-		// is the only place that knows whose running set is being written, and
-		// a record that reaches the key space without it belongs to no node —
-		// so nothing lists it and nothing retires it.
-		record := instance.Record()
-		record.Status.LastNode = nodeID
-		record.Status.AZ = az
-
-		sum, err := recordDigest(record)
-		if err != nil {
-			slog.Error("Could not encode an instance record", "instanceId", id, "err", err)
-			result.Failed++
-			continue
-		}
-		if current, ok := m.running.digest[id]; ok && current == sum {
+		if current, ok := m.running.digest[id]; ok && current == entry.sum {
 			continue
 		}
 
 		// A failed write forgets its digest as well as its record, so the next
 		// state write repeats the attempt rather than reading the failure as
 		// already written.
-		superseded, err := m.writeOwnRecord(nodeID, id, record)
+		superseded, err := m.writeOwnRecord(nodeID, id, entry.record)
 		if superseded {
 			slog.Warn("Refused to write an instance record that names another node",
 				"instanceId", id, "node", nodeID)
@@ -107,12 +156,12 @@ func (m *JetStreamManager) WriteRunningSet(nodeID, az string, vms map[string]*vm
 			result.Failed++
 			continue
 		}
-		m.running.digest[id] = sum
+		m.running.digest[id] = entry.sum
 		result.Written++
 	}
 
 	for id := range m.running.digest {
-		if _, ok := vms[id]; ok {
+		if _, ok := snap.entries[id]; ok {
 			continue
 		}
 		if m.retireRecord(nodeID, id) {

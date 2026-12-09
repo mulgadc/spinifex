@@ -86,6 +86,10 @@ var ErrMountAmbiguous = errors.New("publish reply carried no usable export")
 // is not present in the instance's ENIRequests.AttachedByENIID map.
 var ErrENINotAttached = errors.New("ENI not attached to instance")
 
+// ErrENIAttachmentChanged is returned by HotUnplugENIIf when the caller's
+// attachment no longer holds the ENI, so the device is left alone.
+var ErrENIAttachmentChanged = errors.New("ENI attachment changed before the unplug")
+
 // ErrENIPipelineTimeout is returned by HotPlugENI / HotUnplugENI when the
 // query-pci poll did not observe the expected materialization (attach) or
 // removal (detach) within the configured budget.
@@ -108,3 +112,7 @@ var ErrStoppedInstanceClaimed = errors.New("stopped instance already claimed")
 // record changed underneath the attempt. Losing is ordinary, so the caller
 // moves on rather than retrying.
 var ErrRecoveryClaimLost = errors.New("instance recovery claim lost")
+
+// ErrVolumeInUse is returned by AttachVolume when another attach holds the
+// volume's attachment and the guest does not hold the disk.
+var ErrVolumeInUse = errors.New("volume is in use")

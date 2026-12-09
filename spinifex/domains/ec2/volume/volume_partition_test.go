@@ -34,7 +34,7 @@ func volumePartitionService(t *testing.T) (*VolumeServiceImpl, *recordingstore.S
 		{VolumeID: "vol-theirs", TenantID: otherVolAccountID, CapacityGiB: 16, State: "available",
 			AvailabilityZone: "ap-southeast-2a"},
 	} {
-		require.NoError(t, svc.metadata.PutVolume(ctx, volume))
+		require.NoError(t, svc.metadata.CreateVolume(ctx, volume))
 	}
 	objects.Reset()
 	return svc, objects

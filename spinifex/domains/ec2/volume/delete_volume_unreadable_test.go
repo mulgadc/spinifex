@@ -195,7 +195,7 @@ func TestDeleteVolumeOnTerminate_DeleteReadFailureIsNotSuccess(t *testing.T) {
 	svc.store = failing
 	svc.metadata = ebsmetadata.NewStore(failing, "test-bucket")
 
-	err := svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, ec2instance.OwedUnpublish{})
+	err := svc.DeleteVolumeOnTerminate(context.Background(), volumeID, testVolAccountID, "i-stopped", ec2instance.OwedUnpublish{})
 
 	require.Error(t, err, "a delete-read failure after a successful attachment clear must not be reported as success")
 	assert.False(t, awserrors.IsNotFound(err),
@@ -251,4 +251,23 @@ func TestForceDetachVolume_UnreadableDocumentIsInternalError(t *testing.T) {
 		VolumeId: aws.String(volumeID),
 	}, "999999999999")
 	assert.Equal(t, awserrors.ErrorInvalidVolumeNotFound, awserrors.ValidErrorCodeFromError(err))
+}
+
+// Only a volume document that is not there is InvalidVolume.NotFound. A read
+// that fails says nothing about the volume.
+func TestModifyVolume_UnreadableDocumentIsInternalError(t *testing.T) {
+	memory := objectstore.NewMemoryObjectStore()
+	svc := newTestVolumeServiceWithStore("ap-southeast-2a", memory)
+	volumeID := "vol-unreadable0001"
+	createVolumeInStoreWithMeta(t, svc, memory, volumeID, ebsmetadata.Volume{
+		VolumeID: volumeID, CapacityGiB: 10, State: "available",
+	})
+	failing := &getFailingStore{MemoryObjectStore: memory, failKey: metadataKey(t, volumeID)}
+	svc.store = failing
+	svc.metadata = ebsmetadata.NewStore(failing, "test-bucket")
+
+	_, err := svc.ModifyVolume(context.Background(), &ec2.ModifyVolumeInput{
+		VolumeId: aws.String(volumeID), Size: aws.Int64(20),
+	}, testVolAccountID)
+	assert.EqualError(t, err, awserrors.ErrorServerInternal)
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
@@ -43,6 +44,11 @@ const recoverySettleWindow = 5 * time.Minute
 // gives its owner time to stop it first: the earliest claim is four passes
 // after NodeStaleAfter, well after isolationFenceAfter.
 const recoveryVolumelessPasses = 5
+
+// recoveryVolumelessDelay is that earliest claim measured from the owner's last
+// heartbeat. The claim checks it against the heartbeat itself, so passes
+// counted against an earlier heartbeat cannot shorten it.
+const recoveryVolumelessDelay = instancecache.NodeStaleAfter + (recoveryVolumelessPasses-1)*recoveryPassInterval
 
 // recoveryMinimumNodes is the cluster size below which recovery cannot mean
 // anything: on one or two nodes there is either nowhere to move a guest to, or
@@ -161,7 +167,14 @@ type instanceRecovery struct {
 	settledOnce bool
 	staleOnce   map[string]int
 	staleOwner  map[string]string
+	staleBeat   map[string]time.Time
 	backoff     map[string]recoveryBackoff
+}
+
+// confirmStale checks with the stream leader that node's heartbeat is still at
+// rev, the stale one a claim is about to act on.
+func (r *instanceRecovery) confirmStale(ctx context.Context, node string, rev uint64) error {
+	return r.daemon.jsManager.ConfirmHeartbeatUnchanged(ctx, node, rev)
 }
 
 // recoveryBackoff is how long this node has agreed to leave an instance alone
@@ -328,7 +341,7 @@ func classifyRecoveryFault(err error) recoveryFault {
 //
 // A node that never comes back is covered by the window expiring, which is the
 // genuine-failure case with nothing to compare against.
-func (r *instanceRecovery) settled(state func(string) instancecache.NodeState) bool {
+func (r *instanceRecovery) settled(state peerView) bool {
 	if r.settledOnce {
 		return true
 	}
@@ -340,7 +353,7 @@ func (r *instanceRecovery) settled(state func(string) instancecache.NodeState) b
 		if name == r.daemon.node {
 			continue
 		}
-		if state(name) != instancecache.NodeLive {
+		if live, _ := state(name); live != instancecache.NodeLive {
 			return false
 		}
 	}
@@ -355,7 +368,7 @@ func (r *instanceRecovery) settled(state func(string) instancecache.NodeState) b
 // NodeUnknown is never a candidate. An unreadable heartbeat is not evidence
 // that a node is gone, and treating it as one turns a KV outage into a
 // cluster-wide relaunch.
-func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state func(string) instancecache.NodeState) []recoveryCandidate {
+func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state peerView) []recoveryCandidate {
 	var out []recoveryCandidate
 	seen := map[string]struct{}{}
 
@@ -364,7 +377,8 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		if owner == "" || owner == r.daemon.node || !recoverable(record) {
 			continue
 		}
-		if state(owner) != instancecache.NodeStale {
+		ownerState, beat := state(owner)
+		if ownerState != instancecache.NodeStale {
 			continue
 		}
 
@@ -376,10 +390,14 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		seen[id] = struct{}{}
 		if r.staleOwner == nil {
 			r.staleOwner = map[string]string{}
+			r.staleBeat = map[string]time.Time{}
 		}
-		if r.staleOwner[id] != owner {
+		// A new heartbeat means the owner was back between two passes, so the
+		// passes before it say nothing about this partition.
+		if r.staleOwner[id] != owner || !r.staleBeat[id].Equal(beat) {
 			r.staleOnce[id] = 0
 			r.staleOwner[id] = owner
+			r.staleBeat[id] = beat
 		}
 		passes := r.staleOnce[id] + 1
 		if passes < stalePassesNeeded(record) {
@@ -392,6 +410,7 @@ func (r *instanceRecovery) selectCandidates(records []*vm.InstanceRecord, state 
 		if _, still := seen[id]; !still {
 			delete(r.staleOnce, id)
 			delete(r.staleOwner, id)
+			delete(r.staleBeat, id)
 		}
 	}
 	for id := range seen {
@@ -425,11 +444,14 @@ func (r *instanceRecovery) preference(instanceID string) uint64 {
 	return h.Sum64()
 }
 
+// peerView answers a node's liveness and the timestamp of its last heartbeat.
+type peerView func(node string) (instancecache.NodeState, time.Time)
+
 // peerState is the liveness view as a function, so everything that decides on
 // it stays pure over the answer and testable without a cluster.
-func (r *instanceRecovery) peerState(ctx context.Context) func(string) instancecache.NodeState {
-	return func(node string) instancecache.NodeState {
-		return r.liveness.State(ctx, node)
+func (r *instanceRecovery) peerState(ctx context.Context) peerView {
+	return func(node string) (instancecache.NodeState, time.Time) {
+		return r.liveness.Beat(ctx, node)
 	}
 }
 
@@ -455,10 +477,22 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	defer span.End()
 
 	// A pass that spent minutes on launches must not claim from an owner that
-	// has come back in the meantime, so liveness is read again after the record.
+	// has come back in the meantime, so the heartbeat is read again, uncached,
+	// after the record. A guest without a volume also needs its planned delay.
+	volumeless := len(candidate.record.Status.EBSRequests) == 0
 	ownerStale := func() bool {
-		if r.liveness.State(ctx, candidate.from) == instancecache.NodeStale {
-			return true
+		state, beat, rev := r.liveness.Read(ctx, candidate.from)
+		if state == instancecache.NodeStale && (!volumeless || time.Since(beat) >= recoveryVolumelessDelay) {
+			// A deposed or lagging server can answer with an old beat. Only a
+			// quorum leader stores this check, and only if no beat came after.
+			err := r.confirmStale(ctx, candidate.from, rev)
+			if err == nil {
+				return true
+			}
+			slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner's stale heartbeat could not be confirmed",
+				"instanceId", id, "from", candidate.from, "err", err)
+			delete(r.staleOnce, id)
+			return false
 		}
 		slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner is no longer stale",
 			"instanceId", id, "from", candidate.from)
@@ -506,6 +540,8 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	delete(r.staleOnce, id)
 	delete(r.backoff, id)
 
+	r.followPlacementGroup(ctx, instance)
+
 	// The guest is running here and the cloud underneath still delivers its
 	// public address to the node that died, so this is the last thing between a
 	// recovered instance and a reachable one. It runs in line rather than waiting
@@ -515,6 +551,41 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 
 	slog.InfoContext(ctx, "Recovered an instance onto this node",
 		"instanceId", id, "from", candidate.from, "node", r.daemon.node)
+}
+
+// followPlacementGroup moves a recovered instance in its placement group record
+// to this node, so the spread rule and a later terminate name the node it runs
+// on. A move that fails leaves the record and the instance on the old node.
+func (r *instanceRecovery) followPlacementGroup(ctx context.Context, instance *vm.VM) {
+	groups := r.daemon.placementGroupService
+	if groups == nil {
+		return
+	}
+	var group, recorded, accountID string
+	r.daemon.vmMgr.Inspect(instance, func(v *vm.VM) {
+		group, recorded, accountID = v.PlacementGroupName, v.PlacementGroupNode, v.AccountID
+	})
+	if group == "" || recorded == r.daemon.node {
+		return
+	}
+
+	if err := groups.MoveInstance(ctx, &ec2placementgroup.MoveInstanceInput{
+		GroupName:  group,
+		FromNode:   recorded,
+		ToNode:     r.daemon.node,
+		InstanceID: instance.ID,
+	}, accountID); err != nil {
+		slog.ErrorContext(ctx, "Instance recovery could not move the instance in its placement group",
+			"instanceId", instance.ID, "groupName", group, "from", recorded, "err", err)
+		return
+	}
+	if _, err := r.daemon.vmMgr.UpdateAndPersist(instance.ID, func(v *vm.VM) bool {
+		v.PlacementGroupNode = r.daemon.node
+		return true
+	}); err != nil {
+		slog.WarnContext(ctx, "Instance recovery could not persist the placement group node",
+			"instanceId", instance.ID, "err", err)
+	}
 }
 
 // abandon stops trying and leaves the instance stopped with the reason it

@@ -28,8 +28,6 @@ resources:
 
 Spinifex's hybrid mode enables bidirectional data synchronization between local infrastructure and AWS cloud services. Ideal for intermittent connectivity environments.
 
-## Instructions
-
 ## Prerequisites
 
 - A running Spinifex cluster (see [Setting Up Your Cluster](/docs/setting-up-your-cluster))
@@ -38,6 +36,8 @@ Spinifex's hybrid mode enables bidirectional data synchronization between local 
 ```bash
 export AWS_PROFILE=spinifex
 ```
+
+## Instructions
 
 ## Push Local to Cloud
 

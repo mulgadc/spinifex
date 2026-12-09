@@ -104,7 +104,7 @@ Then apply with `sudo netplan apply`. VMs, once provisioned, are reachable from 
 sysctl -w net.ipv4.ip_forward=1
 iptables -t nat -A POSTROUTING -s 192.168.10.0/24 -o br-wan -j MASQUERADE
 ```
-The exact process for this is described in the [VPC Networking](/docs/vpc-networking#host-local-subnet-no-upstream-router) guide.
+The exact process for this is described in the [Network Configuration Reference](/docs/network-configuration-reference#host-local-subnet-no-upstream-router).
 
 
 
@@ -133,7 +133,7 @@ dns_servers = ["8.8.8.8"]
 Then restart all services:
 
 ```bash
-sudo systemctl start spinifex.target
+sudo systemctl restart spinifex.target
 sudo systemctl status spinifex.target
 ```
 
@@ -196,8 +196,10 @@ The demo uses the standard Spinifex NVIDIA GPU AMI (`ubuntu-26.04-nvidia-gpu-x86
 - Python 3 + venv, common utilities (tmux, curl, ffmpeg, etc.)
 
 ```bash
-spx admin images import --name ubuntu-26.04-nvidia-gpu-x86_64
+spx admin images import --name ubuntu-26.04-nvidia-gpu-x86_64 --ami-name ubuntu-26.04-nvidia-gpu-x86_64
 ```
+
+The `--ami-name` flag sets the AMI name that the next command filters on. Without it, the AMI name is `ami-ubuntu-26.04-x86_64`.
 
 Confirm and set the AMI ID:
 ```bash
@@ -208,13 +210,28 @@ AMI_ID=$(aws ec2 describe-images \
 
 ### 7. Create VPC resources
 
+The VPC CIDR must not overlap the `192.168.10.0/24` external pool. An instance gets an address from the external pool only when its subnet has `--map-public-ip-on-launch` set. That address carries traffic only when the subnet has a default route to an internet gateway.
+
 ```bash
 # Create VPC and subnet
-VPC_ID=$(aws ec2 create-vpc --cidr-block 192.168.10.0/24 \
+VPC_ID=$(aws ec2 create-vpc --cidr-block 10.200.0.0/16 \
     --query 'Vpc.VpcId' --output text)
 SUBNET_ID=$(aws ec2 create-subnet --vpc-id $VPC_ID \
-    --cidr-block 192.168.10.0/24 \
+    --cidr-block 10.200.1.0/24 \
     --query 'Subnet.SubnetId' --output text)
+
+# Internet gateway and default route
+IGW_ID=$(aws ec2 create-internet-gateway \
+    --query 'InternetGateway.InternetGatewayId' --output text)
+aws ec2 attach-internet-gateway --internet-gateway-id $IGW_ID --vpc-id $VPC_ID
+RT_ID=$(aws ec2 create-route-table --vpc-id $VPC_ID \
+    --query 'RouteTable.RouteTableId' --output text)
+aws ec2 create-route --route-table-id $RT_ID \
+    --destination-cidr-block 0.0.0.0/0 --gateway-id $IGW_ID
+aws ec2 associate-route-table --route-table-id $RT_ID --subnet-id $SUBNET_ID
+
+# Give each instance an address from the external pool
+aws ec2 modify-subnet-attribute --subnet-id $SUBNET_ID --map-public-ip-on-launch
 
 # Security group — allow SSH + all vLLM/YOLO ports
 SG_ID=$(aws ec2 create-security-group \

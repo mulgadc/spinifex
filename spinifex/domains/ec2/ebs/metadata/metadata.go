@@ -22,6 +22,9 @@ const SchemaVersion uint16 = 2
 // two deserve different answers: salvage versus not-found.
 var ErrCorruptDocument = errors.New("corrupt EBS metadata document")
 
+// ErrInvalidID is an ID that cannot name a document, so no document has it.
+var ErrInvalidID = errors.New("invalid EBS metadata ID")
+
 // Volume is the control-plane record used for EC2 Describe/Modify/attachment
 // operations. ProviderHandle is opaque and is never decoded by the API layer.
 type Volume struct {
@@ -283,7 +286,7 @@ func partitionedKey(kind, accountID, id string) (string, error) {
 // key rejects an ID that would escape or rename its own path segment.
 func key(kind, id string) (string, error) {
 	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
-		return "", fmt.Errorf("invalid EBS metadata ID %q", id)
+		return "", fmt.Errorf("%w %q", ErrInvalidID, id)
 	}
 	return "spinifex/ebsmetadata/v2/" + kind + "/" + id + ".json", nil
 }

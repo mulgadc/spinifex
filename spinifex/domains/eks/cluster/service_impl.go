@@ -1037,7 +1037,7 @@ func (s *EKSServiceImpl) launchClusterInfra(ctx context.Context, lc clusterLaunc
 	// scheme (internet-facing external-pool IP vs internal VPC IP); the CP VPC IGW
 	// (attached by EnsureClusterCPVPC) makes an internet-facing front-end IP
 	// answerable on the wire.
-	nlb, err := EnsureClusterNLB(ctx, s.deps.NLB, sysAcct, name, []string{cpRefs.PublicSubnetID}, publicAccess, publicCidrs, crossAccountENIs)
+	nlb, err := EnsureClusterNLB(ctx, s.deps.NLB, sysAcct, accountID, name, []string{cpRefs.PublicSubnetID}, publicAccess, publicCidrs, crossAccountENIs)
 	if err != nil {
 		s.failClusterLaunch(ctx, acctKV, name, accountID, meta, "ensure cluster NLB", err)
 		return
@@ -1286,7 +1286,7 @@ func (s *EKSServiceImpl) DescribeCluster(ctx context.Context, input *eks.Describ
 func (s *EKSServiceImpl) ListClusters(ctx context.Context, input *eks.ListClustersInput, accountID string) (*eks.ListClustersOutput, error) {
 	acctKV, err := s.openAccountBucket(ctx, accountID)
 	if errors.Is(err, ErrClusterNotFound) {
-		if _, _, err := pageEKSList([]string(nil), func(n string) string { return n }, input.MaxResults, input.NextToken); err != nil {
+		if _, _, err := pageEKSList("eks:ListClusters", []string(nil), func(n string) string { return n }, input.MaxResults, input.NextToken); err != nil {
 			return nil, err
 		}
 		return &eks.ListClustersOutput{Clusters: []*string{}}, nil
@@ -1298,7 +1298,7 @@ func (s *EKSServiceImpl) ListClusters(ctx context.Context, input *eks.ListCluste
 	if err != nil {
 		return nil, eksReadUnavailableOr(err, "list cluster names")
 	}
-	page, next, err := pageEKSList(names, func(n string) string { return n }, input.MaxResults, input.NextToken)
+	page, next, err := pageEKSList("eks:ListClusters", names, func(n string) string { return n }, input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -1507,7 +1507,8 @@ func (s *EKSServiceImpl) teardownClusterInfra(ctx context.Context, accountID, na
 				slog.WarnContext(ctx, "purgeClusterInfra: deregister NLB target failed", "cluster", name, "err", err)
 			}
 		}
-		if err := DeleteClusterNLB(ctx, s.deps.NLB, infraAcct, name); err != nil {
+		recorded := ClusterNLB{LoadBalancerArn: meta.NLBArn, TargetGroupArn: meta.NLBTargetGroupArn, KonnTargetGroupArn: meta.KonnTargetGroupArn}
+		if err := DeleteClusterNLB(ctx, s.deps.NLB, infraAcct, recorded); err != nil {
 			fail(stepEndpointLB, fmt.Errorf("delete NLB: %w", err))
 		}
 	}
@@ -1861,7 +1862,7 @@ func (s *EKSServiceImpl) ListAccessEntries(ctx context.Context, input *eks.ListA
 	for _, rec := range recs {
 		arns = append(arns, rec.PrincipalARN)
 	}
-	page, next, err := pageEKSList(arns, func(a string) string { return a }, input.MaxResults, input.NextToken)
+	page, next, err := pageEKSList("ListAccessEntries", arns, func(a string) string { return a }, input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
 	}
@@ -1985,7 +1986,7 @@ func (s *EKSServiceImpl) ListAssociatedAccessPolicies(ctx context.Context, input
 	for _, p := range rec.AssociatedPolicies {
 		policies = append(policies, associatedPolicyToAWS(p))
 	}
-	page, next, err := pageEKSList(policies, func(p *eks.AssociatedAccessPolicy) string { return aws.StringValue(p.PolicyArn) },
+	page, next, err := pageEKSList("ListAssociatedAccessPolicies", policies, func(p *eks.AssociatedAccessPolicy) string { return aws.StringValue(p.PolicyArn) },
 		input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err
@@ -2002,7 +2003,7 @@ func (s *EKSServiceImpl) ListAccessPolicies(ctx context.Context, input *eks.List
 	if input == nil {
 		input = &eks.ListAccessPoliciesInput{}
 	}
-	arns, next, err := pageEKSList(slices.Collect(maps.Keys(access.SupportedPolicies)), func(a string) string { return a },
+	arns, next, err := pageEKSList("ListAccessPolicies", slices.Collect(maps.Keys(access.SupportedPolicies)), func(a string) string { return a },
 		input.MaxResults, input.NextToken)
 	if err != nil {
 		return nil, err

@@ -115,6 +115,10 @@ func (s *Service) DescribeDBParameterGroups(ctx context.Context, input *rds.Desc
 			}
 		}
 	}
+	// A named item skips the page cut, not the paging checks.
+	if _, err := pageRequest("DescribeDBParameterGroups", input.MaxRecords, input.Marker); err != nil {
+		return nil, err
+	}
 	if name := aws.StringValue(input.DBParameterGroupName); name != "" {
 		rec, err := s.parameterGroups().Get(ctx, accountID, name)
 		if err != nil {
@@ -135,7 +139,7 @@ func (s *Service) DescribeDBParameterGroups(ctx context.Context, input *rds.Desc
 	for i := range recs {
 		groups = append(groups, s.projectParameterGroupRecord(&recs[i]))
 	}
-	groups, next, err := Page(groups, parameterGroupPageKey, input.MaxRecords, input.Marker)
+	groups, next, err := Page("DescribeDBParameterGroups", groups, parameterGroupPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +297,7 @@ func (s *Service) DescribeDBParameters(ctx context.Context, input *rds.DescribeD
 		}
 		out.Parameters = append(out.Parameters, projectParameter(spec, value, override.ApplyMethod, isOverride))
 	}
-	out.Parameters, out.Marker, err = Page(out.Parameters, parameterPageKey, input.MaxRecords, input.Marker)
+	out.Parameters, out.Marker, err = Page("DescribeDBParameters", out.Parameters, parameterPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

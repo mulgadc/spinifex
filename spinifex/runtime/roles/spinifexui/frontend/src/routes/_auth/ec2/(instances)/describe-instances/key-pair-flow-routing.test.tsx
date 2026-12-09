@@ -5,7 +5,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router"
-import { render, screen, waitFor } from "@testing-library/react"
+import { act, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
 
@@ -134,7 +134,10 @@ describe("launch form key pair flow routing", () => {
       keyPair: "create",
     })
 
-    router.history.back()
+    // The router updates its state when history moves; act flushes that render.
+    act(() => {
+      router.history.back()
+    })
 
     await waitFor(() => {
       expect(

@@ -313,13 +313,17 @@ func TestList_RefusesForeignMalformedAndExhaustedMarkers(t *testing.T) {
 	_, err = svc.List(t.Context(), &ListRequest{Region: "us-east-1", Marker: marker, MaxItems: 1}, testAccount)
 	testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
 
-	exhausted, err := encodeCursor(listCursor{Version: 1, AccountID: testAccount, Region: testRegion, After: math.MaxUint64})
+	exhausted, err := encodeCursor(listCursor{Version: 1, Action: listCursorAction, AccountID: testAccount, Region: testRegion, After: math.MaxUint64})
 	require.NoError(t, err)
-	zero, err := encodeCursor(listCursor{Version: 1, AccountID: testAccount, Region: testRegion})
+	zero, err := encodeCursor(listCursor{Version: 1, Action: listCursorAction, AccountID: testAccount, Region: testRegion})
 	require.NoError(t, err)
-	future, err := encodeCursor(listCursor{Version: 2, AccountID: testAccount, Region: testRegion, After: 1})
+	future, err := encodeCursor(listCursor{Version: 2, Action: listCursorAction, AccountID: testAccount, Region: testRegion, After: 1})
 	require.NoError(t, err)
-	for _, bad := range []string{"not base64!", "e30", exhausted, zero, future} {
+	otherAction, err := encodeCursor(listCursor{Version: 1, Action: "ListEventSourceMappings", AccountID: testAccount, Region: testRegion, After: 1})
+	require.NoError(t, err)
+	unnamed, err := encodeCursor(listCursor{Version: 1, AccountID: testAccount, Region: testRegion, After: 1})
+	require.NoError(t, err)
+	for _, bad := range []string{"not base64!", "e30", exhausted, zero, future, otherAction, unnamed} {
 		_, err := svc.List(t.Context(), &ListRequest{Region: testRegion, Marker: bad, MaxItems: 1}, testAccount)
 		testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
 	}

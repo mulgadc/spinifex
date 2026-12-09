@@ -2,9 +2,12 @@ package daemon
 
 import (
 	"context"
+	"errors"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // daemonENICreator adapts the daemon's VPCServiceImpl to the
@@ -47,18 +50,17 @@ func (a *daemonENICreator) GetENI(_ context.Context, accountID, eniID string) (*
 		return nil, err
 	}
 	return &ec2instance.ENIInfo{
-		NetworkInterfaceID: rec.NetworkInterfaceId,
-		SubnetID:           rec.SubnetId,
-		VpcID:              rec.VpcId,
-		PrivateIpAddress:   rec.PrivateIpAddress,
-		MacAddress:         rec.MacAddress,
-		Description:        rec.Description,
-		Status:             rec.Status,
-		SecurityGroupIDs:   rec.SecurityGroupIds,
-		PublicIpAddress:    rec.PublicIpAddress,
-		PublicIpPool:       rec.PublicIpPool,
-		DeleteOnTermination: rec.DeleteOnTermination == nil ||
-			*rec.DeleteOnTermination,
+		NetworkInterfaceID:  rec.NetworkInterfaceId,
+		SubnetID:            rec.SubnetId,
+		VpcID:               rec.VpcId,
+		PrivateIpAddress:    rec.PrivateIpAddress,
+		MacAddress:          rec.MacAddress,
+		Description:         rec.Description,
+		Status:              rec.Status,
+		SecurityGroupIDs:    rec.SecurityGroupIds,
+		PublicIpAddress:     rec.PublicIpAddress,
+		PublicIpPool:        rec.PublicIpPool,
+		DeleteOnTermination: rec.DeletesOnTermination(),
 	}, nil
 }
 
@@ -78,6 +80,10 @@ func (a *daemonENICreator) UpdateENIPublicIP(_ context.Context, accountID, eniID
 	return a.d.vpcService.UpdateENIPublicIP(accountID, eniID, publicIP, poolName)
 }
 
+func (a *daemonENICreator) SwapENIPublicIP(ctx context.Context, accountID, eniID, from, to, poolName string) (bool, error) {
+	return a.d.vpcService.SwapENIPublicIP(ctx, accountID, eniID, from, to, poolName)
+}
+
 func (a *daemonENICreator) ENIHasEIP(ctx context.Context, accountID, eniID string) (bool, error) {
 	return a.d.vpcService.ENIHasEIP(ctx, accountID, eniID)
 }
@@ -90,16 +96,34 @@ func (a *daemonENICreator) ListInstanceENIs(_ context.Context, accountID, instan
 	out := make([]ec2instance.ENIInfo, 0, len(records))
 	for _, rec := range records {
 		out = append(out, ec2instance.ENIInfo{
-			NetworkInterfaceID: rec.NetworkInterfaceId,
-			SubnetID:           rec.SubnetId,
-			VpcID:              rec.VpcId,
-			PrivateIpAddress:   rec.PrivateIpAddress,
-			MacAddress:         rec.MacAddress,
-			Status:             rec.Status,
-			SecurityGroupIDs:   rec.SecurityGroupIds,
-			DeleteOnTermination: rec.DeleteOnTermination == nil ||
-				*rec.DeleteOnTermination,
+			NetworkInterfaceID:  rec.NetworkInterfaceId,
+			SubnetID:            rec.SubnetId,
+			VpcID:               rec.VpcId,
+			PrivateIpAddress:    rec.PrivateIpAddress,
+			MacAddress:          rec.MacAddress,
+			Status:              rec.Status,
+			SecurityGroupIDs:    rec.SecurityGroupIds,
+			DeleteOnTermination: rec.DeletesOnTermination(),
 		})
 	}
 	return out, nil
+}
+
+func (a *daemonENICreator) SetENISecurityGroups(ctx context.Context, accountID, eniID string, groupIDs []string) ([]*ec2.GroupIdentifier, error) {
+	if _, err := a.d.vpcService.ModifyNetworkInterfaceAttribute(ctx, &ec2.ModifyNetworkInterfaceAttributeInput{
+		NetworkInterfaceId: aws.String(eniID),
+		Groups:             aws.StringSlice(groupIDs),
+	}, accountID); err != nil {
+		return nil, err
+	}
+	out, err := a.d.vpcService.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
+		NetworkInterfaceIds: []*string{aws.String(eniID)},
+	}, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if len(out.NetworkInterfaces) != 1 {
+		return nil, errors.New(awserrors.ErrorInvalidNetworkInterfaceIDNotFound)
+	}
+	return out.NetworkInterfaces[0].Groups, nil
 }

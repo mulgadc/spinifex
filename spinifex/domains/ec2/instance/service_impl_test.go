@@ -39,6 +39,12 @@ func mgrWith(vms map[string]*vm.VM) *vm.Manager {
 	if len(vms) > 0 {
 		m.Replace(vms)
 	}
+	// A stopped or errored guest has returned its charge, as its stop or crash did.
+	for _, v := range vms {
+		if v.Status == vm.StateStopped || v.Status == vm.StateError {
+			m.ReleaseCharge(v)
+		}
+	}
 	return m
 }
 
@@ -2144,11 +2150,12 @@ func TestModifyInstanceAttribute_ConcurrentClaimDoesNotResurrect(t *testing.T) {
 // --- TerminateStoppedInstance tests ---
 
 type fakeVolumeDeleter struct {
-	calls    []string
-	deleted  []string
-	detached []string
-	owed     []OwedUnpublish
-	err      error
+	calls     []string
+	deleted   []string
+	detached  []string
+	instances []string
+	owed      []OwedUnpublish
+	err       error
 }
 
 func (f *fakeVolumeDeleter) DeleteVolume(_ context.Context, input *ec2.DeleteVolumeInput, _ string) (*ec2.DeleteVolumeOutput, error) {
@@ -2163,7 +2170,8 @@ func (f *fakeVolumeDeleter) DeleteVolume(_ context.Context, input *ec2.DeleteVol
 
 // DeleteVolumeOnTerminate mirrors DeleteVolume's call/error bookkeeping; the
 // stopped-instance terminate path calls this instead of DeleteVolume.
-func (f *fakeVolumeDeleter) DeleteVolumeOnTerminate(_ context.Context, volumeID, _ string, owed OwedUnpublish) error {
+func (f *fakeVolumeDeleter) DeleteVolumeOnTerminate(_ context.Context, volumeID, _, instanceID string, owed OwedUnpublish) error {
+	f.instances = append(f.instances, instanceID)
 	f.owed = append(f.owed, owed)
 	f.calls = append(f.calls, volumeID)
 	if f.err != nil {
@@ -2176,7 +2184,8 @@ func (f *fakeVolumeDeleter) DeleteVolumeOnTerminate(_ context.Context, volumeID,
 // DetachVolumeOnTerminate mirrors DeleteVolumeOnTerminate's call/error
 // bookkeeping but records into detached instead of deleted; the non-DoT
 // Boot-volume branch calls this instead of deleting.
-func (f *fakeVolumeDeleter) DetachVolumeOnTerminate(_ context.Context, volumeID, _ string, owed OwedUnpublish) error {
+func (f *fakeVolumeDeleter) DetachVolumeOnTerminate(_ context.Context, volumeID, _, instanceID string, owed OwedUnpublish) error {
+	f.instances = append(f.instances, instanceID)
 	f.owed = append(f.owed, owed)
 	f.calls = append(f.calls, volumeID)
 	if f.err != nil {
@@ -3093,11 +3102,9 @@ func TestStartStoppedInstance_InstanceTypeUnknown(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error())
 	assert.Empty(t, prov.allocated, "no allocation should occur for unknown type")
 
-	// The claim removed the entry from KV before the instance-type check;
-	// the rollback must write it back so the instance is not lost.
-	assert.Contains(t, store.ClaimedStopped, id, "claim must run before the instance-type check")
-	require.NotNil(t, store.WroteStopped[id], "claimed instance must be restored to KV after a downstream failure")
-	assert.Equal(t, vm.StateStopped, store.WroteStopped[id].Status)
+	// A type this node does not offer is refused before the claim changes the record.
+	assert.Zero(t, store.ClaimAttempts, "the refusal must come before the claim")
+	assert.Contains(t, store.Stopped, id, "the instance stays claimable")
 }
 
 // A UEFI instance with no variable store pointer is refused before anything is
@@ -4159,12 +4166,45 @@ type fakeENICreator struct {
 	detachErr       error                // returned by every DetachENI call when set
 	instanceENIs    map[string][]ENIInfo // keyed by instanceID, for ListInstanceENIs
 	listENIsErr     error
-	eniHasEIP       bool  // what ENIHasEIP reports for every ENI
-	eniHasEIPErr    error // when set, ENIHasEIP fails instead
+	updateErr       error                 // when set, UpdateENIPublicIP fails for a non-empty address
+	onUpdate        func(publicIP string) // runs after a non-empty UpdateENIPublicIP succeeds
+	clearIfCalls    []string              // the address each clearing SwapENIPublicIP was conditional on
+	beforeSwap      func()                // runs before a non-empty SwapENIPublicIP reads the record
+	eniHasEIP       bool                  // what ENIHasEIP reports for every ENI
+	eniHasEIPErr    error                 // when set, ENIHasEIP fails instead
+	eniHasEIPCalls  int
+	setSGsErr       error // when set, SetENISecurityGroups fails instead
+	setSGsENIs      []string
 }
 
 func (f *fakeENICreator) ENIHasEIP(_ context.Context, _, _ string) (bool, error) {
+	f.eniHasEIPCalls++
 	return f.eniHasEIP, f.eniHasEIPErr
+}
+
+// SwapENIPublicIP writes the configured ENI record's address only while it
+// names from, as the VPC service does. A write fails like UpdateENIPublicIP.
+func (f *fakeENICreator) SwapENIPublicIP(_ context.Context, _, eniID, from, to, pool string) (bool, error) {
+	if to == "" {
+		f.clearIfCalls = append(f.clearIfCalls, from)
+	} else {
+		f.updateCalls++
+		if f.beforeSwap != nil {
+			f.beforeSwap()
+		}
+		if f.updateErr != nil {
+			return false, f.updateErr
+		}
+	}
+	info, ok := f.getENIByID[eniID]
+	if !ok || info.PublicIpAddress != from {
+		return false, nil
+	}
+	info.PublicIpAddress, info.PublicIpPool = to, pool
+	if to != "" && f.onUpdate != nil {
+		f.onUpdate(to)
+	}
+	return true, nil
 }
 
 func (f *fakeENICreator) GetDefaultSubnet(_ context.Context, _ string) (*SubnetInfo, error) {
@@ -4225,6 +4265,13 @@ func (f *fakeENICreator) UpdateENIPublicIP(_ context.Context, _, _, publicIP, _ 
 	f.updateCalls++
 	if publicIP == "" {
 		f.clearCalls++
+		return nil
+	}
+	if f.updateErr != nil {
+		return f.updateErr
+	}
+	if f.onUpdate != nil {
+		f.onUpdate(publicIP)
 	}
 	return nil
 }
@@ -4234,6 +4281,18 @@ func (f *fakeENICreator) ListInstanceENIs(_ context.Context, _, instanceID strin
 		return nil, f.listENIsErr
 	}
 	return f.instanceENIs[instanceID], nil
+}
+
+func (f *fakeENICreator) SetENISecurityGroups(_ context.Context, _, eniID string, groupIDs []string) ([]*ec2.GroupIdentifier, error) {
+	if f.setSGsErr != nil {
+		return nil, f.setSGsErr
+	}
+	f.setSGsENIs = append(f.setSGsENIs, eniID)
+	groups := make([]*ec2.GroupIdentifier, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		groups = append(groups, &ec2.GroupIdentifier{GroupId: aws.String(id), GroupName: aws.String("name-" + id)})
+	}
+	return groups, nil
 }
 
 type fakeIPAllocator struct {
@@ -5925,4 +5984,138 @@ func TestPrepareRunInstances_ResponseIsProjectedInstance(t *testing.T) {
 	described := *out.Reservations[0].Instances[0]
 	described.StateReason = inst.StateReason
 	assert.Equal(t, inst, &described)
+}
+
+func groupsInstance(id string, status vm.InstanceState) *vm.VM {
+	old := []*ec2.GroupIdentifier{{GroupId: aws.String("sg-old")}}
+	return &vm.VM{
+		ID: id, AccountID: "acc", Status: status, ENIId: "eni-1",
+		Instance: &ec2.Instance{
+			InstanceId:     aws.String(id),
+			SecurityGroups: old,
+			NetworkInterfaces: []*ec2.InstanceNetworkInterface{
+				{NetworkInterfaceId: aws.String("eni-1"), Groups: old},
+			},
+		},
+	}
+}
+
+func assertGroups(t *testing.T, v *vm.VM, want ...string) {
+	t.Helper()
+	var got, nicGot []string
+	for _, g := range v.Instance.SecurityGroups {
+		got = append(got, aws.StringValue(g.GroupId)+"/"+aws.StringValue(g.GroupName))
+	}
+	for _, g := range v.Instance.NetworkInterfaces[0].Groups {
+		nicGot = append(nicGot, aws.StringValue(g.GroupId)+"/"+aws.StringValue(g.GroupName))
+	}
+	assert.Equal(t, want, got)
+	assert.Equal(t, want, nicGot)
+}
+
+func TestModifyInstanceAttribute_Groups_Running(t *testing.T) {
+	const id = "i-groups-run"
+	mgr := mgrWith(map[string]*vm.VM{id: groupsInstance(id, vm.StateRunning)})
+	eni := &fakeENICreator{listENIsErr: errors.New("ENI inventory scanned")}
+	svc := &InstanceServiceImpl{vmMgr: mgr, eniCreator: eni}
+
+	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(id),
+		Groups:     aws.StringSlice([]string{"sg-a", "sg-b"}),
+	}, "acc")
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"eni-1"}, eni.setSGsENIs)
+	got, _ := mgr.Get(id)
+	assertGroups(t, got, "sg-a/name-sg-a", "sg-b/name-sg-b")
+}
+
+func TestModifyInstanceAttribute_Groups_Stopped(t *testing.T) {
+	const id = "i-groups-stop"
+	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{id: groupsInstance(id, vm.StateStopped)}}
+	eni := &fakeENICreator{listENIsErr: errors.New("ENI inventory scanned")}
+	svc := &InstanceServiceImpl{vmMgr: mgrWith(map[string]*vm.VM{}), stoppedStore: store, eniCreator: eni}
+
+	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(id),
+		Groups:     aws.StringSlice([]string{"sg-new"}),
+	}, "acc")
+	require.NoError(t, err)
+
+	assertGroups(t, store.Stopped[id], "sg-new/name-sg-new")
+}
+
+func TestModifyInstanceAttribute_Groups_Refused(t *testing.T) {
+	const id = "i-groups-refused"
+	tests := []struct {
+		name     string
+		status   vm.InstanceState
+		edit     func(*vm.VM)
+		setErr   error
+		wantCode string
+	}{
+		{
+			name:     "running with a hot-plugged interface",
+			status:   vm.StateRunning,
+			edit:     func(v *vm.VM) { v.ENIRequests.AttachedByENIID = map[string]int{"eni-2": 1} },
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "stopped with a hot-plugged interface",
+			status:   vm.StateStopped,
+			edit:     func(v *vm.VM) { v.ENIRequests.AttachedByENIID = map[string]int{"eni-2": 1} },
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "system extra interface",
+			status:   vm.StateRunning,
+			edit:     func(v *vm.VM) { v.ExtraENIs = []vm.ExtraENI{{ENIID: "eni-3"}} },
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "no interface",
+			status:   vm.StateRunning,
+			edit:     func(v *vm.VM) { v.ENIId = "" },
+			wantCode: awserrors.ErrorInvalidInstanceID,
+		},
+		{
+			name:     "group in another VPC",
+			status:   vm.StateRunning,
+			setErr:   errors.New(awserrors.ErrorInvalidParameterValue),
+			wantCode: awserrors.ErrorInvalidParameterValue,
+		},
+		{
+			name:     "unknown group",
+			status:   vm.StateRunning,
+			setErr:   errors.New(awserrors.ErrorInvalidGroupNotFound),
+			wantCode: awserrors.ErrorInvalidGroupNotFound,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := groupsInstance(id, tc.status)
+			if tc.edit != nil {
+				tc.edit(inst)
+			}
+			running := map[string]*vm.VM{}
+			store := &vmmock.StateStore{Stopped: map[string]*vm.VM{}}
+			if tc.status == vm.StateRunning {
+				running[id] = inst
+			} else {
+				store.Stopped[id] = inst
+			}
+			eni := &fakeENICreator{listENIsErr: errors.New("ENI inventory scanned"), setSGsErr: tc.setErr}
+			svc := &InstanceServiceImpl{vmMgr: mgrWith(running), stoppedStore: store, eniCreator: eni}
+
+			_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+				InstanceId: aws.String(id),
+				Groups:     aws.StringSlice([]string{"sg-a"}),
+			}, "acc")
+			code, _, ok := awserrors.ResolveErrorDetail(err)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantCode, code)
+			assert.Empty(t, eni.setSGsENIs)
+			assertGroups(t, inst, "sg-old/")
+		})
+	}
 }

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 )
 
 // ManagerHooks are callbacks the manager fires synchronously on running/terminated
@@ -96,6 +98,10 @@ type Deps struct {
 
 	// UEFIVarStore is where UEFI variable stores are read from and kept.
 	UEFIVarStore UEFIVarStoreDeps
+
+	// GuestLabels gives each guest its SELinux category pair. Nil runs every
+	// guest with no label, as on a host where sVirt is inactive.
+	GuestLabels *selinux.Allocator
 }
 
 // Manager owns the in-memory map of running VMs on this node and every
@@ -284,6 +290,28 @@ func (m *Manager) Inspect(v *VM, fn func(*VM)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	fn(v)
+}
+
+// InspectRequests runs fn(v) under the manager lock and v.EBSRequests.Mu. An
+// unmount holds EBSRequests.Mu across its seals, so the wait for that lock is
+// outside the manager lock.
+func (m *Manager) InspectRequests(v *VM, fn func(*VM)) {
+	for {
+		done := false
+		m.Inspect(v, func(v *VM) {
+			if !v.EBSRequests.Mu.TryLock() {
+				return
+			}
+			defer v.EBSRequests.Mu.Unlock()
+			done = true
+			fn(v)
+		})
+		if done {
+			return
+		}
+		v.EBSRequests.Mu.Lock()
+		v.EBSRequests.Mu.Unlock() //nolint:staticcheck // an empty section waits for the holder
+	}
 }
 
 // View runs fn with the live id→VM map under the manager lock. fn must not

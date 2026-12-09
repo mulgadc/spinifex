@@ -332,7 +332,21 @@ func (reg *Registry) patchUpload(w http.ResponseWriter, r *http.Request, name, u
 		return
 	}
 
-	prior := reg.readUploadBytesAt(ctx, st.BytesKey)
+	// A failed or short read keeps the record and the prior object, so the
+	// acknowledged bytes survive for a retry. A short read after a concurrent
+	// PATCH moved the record is the lost race, so it answers 409.
+	prior, err := reg.readUploadBytesAt(ctx, st.BytesKey)
+	if err == nil && int64(len(prior)) != st.CommittedBytes {
+		if _, cur, getErr := reg.Meta.GetUpload(ctx, reg.AccountID, uploadID); getErr == nil && cur != rev {
+			WriteError(w, http.StatusConflict, "BLOB_UPLOAD_INVALID", "concurrent upload modification")
+			return
+		}
+		err = fmt.Errorf("read %d staged bytes, want %d", len(prior), st.CommittedBytes)
+	}
+	if err != nil {
+		reg.internal(ctx, w, "read committed chunk", err)
+		return
+	}
 	assembled := append(prior, chunk...)
 	newKey := ecr.UploadChunkKey(uploadID, uuid.NewV4().String())
 	if err := reg.putUploadBytesAt(ctx, newKey, assembled); err != nil {
@@ -412,13 +426,20 @@ func (reg *Registry) finishUpload(w http.ResponseWriter, r *http.Request, name, 
 		return
 	}
 
-	var assembled []byte
+	// A failed or short read keeps the staged upload so the client can retry the
+	// PUT; a concurrent PATCH can delete the object this record names.
+	assembled, err := reg.readUploadBytesAt(ctx, st.BytesKey)
+	if err == nil && int64(len(assembled)) != st.CommittedBytes {
+		err = fmt.Errorf("read %d staged bytes, want %d", len(assembled), st.CommittedBytes)
+	}
+	if err != nil {
+		reg.internal(ctx, w, "read committed chunk", err)
+		return
+	}
 	if len(finalChunk) > 0 {
-		assembled = append(reg.readUploadBytesAt(ctx, st.BytesKey), finalChunk...)
+		assembled = append(assembled, finalChunk...)
 		h.Write(finalChunk)
 		st.CommittedBytes += int64(len(finalChunk))
-	} else {
-		assembled = reg.readUploadBytesAt(ctx, st.BytesKey)
 	}
 
 	computed := "sha256:" + hex.EncodeToString(h.Sum(nil))
@@ -509,27 +530,38 @@ func (reg *Registry) routeManifests(w http.ResponseWriter, r *http.Request, name
 }
 
 // resolveManifestDigest maps a reference (tag or digest) to a stored digest.
-func (reg *Registry) resolveManifestDigest(ctx context.Context, name, reference string) (string, bool) {
+// An absent tag yields ecr.ErrNotFound; any other read error is returned as is.
+func (reg *Registry) resolveManifestDigest(ctx context.Context, name, reference string) (string, error) {
 	if ecr.ValidateDigest(reference) {
-		return reference, true
+		return reference, nil
 	}
-	digest, err := reg.Meta.GetTag(ctx, reg.AccountID, name, reference)
-	if err != nil {
-		return "", false
+	return reg.Meta.GetTag(ctx, reg.AccountID, name, reference)
+}
+
+// manifestMetaFor resolves reference and reads its manifest meta. It writes
+// MANIFEST_UNKNOWN for an absent tag or manifest and a 500 for any other read
+// error, and then returns ok=false.
+func (reg *Registry) manifestMetaFor(ctx context.Context, w http.ResponseWriter, name, reference string) (string, ecr.ManifestMeta, bool) {
+	digest, err := reg.resolveManifestDigest(ctx, name, reference)
+	if err == nil {
+		var meta ecr.ManifestMeta
+		meta, err = reg.Meta.GetManifestMeta(ctx, reg.AccountID, name, digest)
+		if err == nil {
+			return digest, meta, true
+		}
 	}
-	return digest, true
+	if errors.Is(err, ecr.ErrNotFound) {
+		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
+	} else {
+		reg.internal(ctx, w, "get manifest meta", err)
+	}
+	return "", ecr.ManifestMeta{}, false
 }
 
 func (reg *Registry) headManifest(w http.ResponseWriter, r *http.Request, name, reference string) {
 	ctx := r.Context()
-	digest, ok := reg.resolveManifestDigest(ctx, name, reference)
+	digest, meta, ok := reg.manifestMetaFor(ctx, w, name, reference)
 	if !ok {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
-		return
-	}
-	meta, err := reg.Meta.GetManifestMeta(ctx, reg.AccountID, name, digest)
-	if err != nil {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
 		return
 	}
 	w.Header().Set("Docker-Content-Digest", digest)
@@ -540,14 +572,8 @@ func (reg *Registry) headManifest(w http.ResponseWriter, r *http.Request, name, 
 
 func (reg *Registry) getManifest(w http.ResponseWriter, r *http.Request, name, reference string) {
 	ctx := r.Context()
-	digest, ok := reg.resolveManifestDigest(ctx, name, reference)
+	digest, meta, ok := reg.manifestMetaFor(ctx, w, name, reference)
 	if !ok {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
-		return
-	}
-	meta, err := reg.Meta.GetManifestMeta(ctx, reg.AccountID, name, digest)
-	if err != nil {
-		WriteError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
 		return
 	}
 	if !acceptsType(strings.Join(r.Header.Values("Accept"), ","), meta.MediaType) {
@@ -792,7 +818,11 @@ func (reg *Registry) routeTags(w http.ResponseWriter, r *http.Request, name, ref
 		return
 	}
 	if _, err := reg.Meta.GetRepo(ctx, reg.AccountID, name); err != nil {
-		WriteError(w, http.StatusNotFound, "NAME_UNKNOWN", "repository unknown")
+		if errors.Is(err, ecr.ErrNotFound) {
+			WriteError(w, http.StatusNotFound, "NAME_UNKNOWN", "repository unknown")
+			return
+		}
+		reg.internal(ctx, w, "get repository", err)
 		return
 	}
 	tags, err := reg.Meta.ListTags(ctx, reg.AccountID, name)
@@ -902,24 +932,24 @@ func (reg *Registry) mountedFromValidSource(ctx context.Context, source, digest 
 }
 
 // readUploadBytesAt returns the bytes at key, or nil for an empty key or a miss
-// (a fresh upload has no committed bytes yet).
-func (reg *Registry) readUploadBytesAt(ctx context.Context, key string) []byte {
+// (a fresh upload has no committed bytes yet). Any other failure is an error, so
+// acknowledged bytes are never taken as empty.
+func (reg *Registry) readUploadBytesAt(ctx context.Context, key string) ([]byte, error) {
 	if key == "" {
-		return nil
+		return nil, nil
 	}
 	out, err := reg.Store.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(reg.bucket()),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return nil
+		if objectstore.IsNoSuchKeyError(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	defer func() { _ = out.Body.Close() }()
-	data, err := io.ReadAll(out.Body)
-	if err != nil {
-		return nil
-	}
-	return data
+	return io.ReadAll(out.Body)
 }
 
 func (reg *Registry) putUploadBytesAt(ctx context.Context, key string, data []byte) error {

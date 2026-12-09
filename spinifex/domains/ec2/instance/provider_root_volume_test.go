@@ -47,6 +47,7 @@ func providerRootVolumeService(t *testing.T, provider ebsprovider.EBSProvider, l
 		metadata:    ebsmetadata.NewStore(store, testRootBucket),
 		amiLoader:   loader,
 		ebsProvider: provider,
+		vmMgr:       vm.NewManager(),
 	}
 }
 
@@ -204,11 +205,26 @@ func TestPrepareRootVolume_Provider_HonoursRequestedIOPS(t *testing.T) {
 }
 
 // failingPutObjectStore fails writes under failPrefix, so a test can break the
-// metadata write without disturbing any other object the launch touches.
+// metadata write without disturbing any other object the launch touches. With
+// commit set, a conditional write lands before it fails.
 type failingPutObjectStore struct {
 	objectstore.ObjectStore
 
 	failPrefix string
+	commit     bool
+}
+
+func (s *failingPutObjectStore) PutObjectIf(ctx context.Context, input *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
+	conditional := s.ObjectStore.(objectstore.ConditionalPutter)
+	if !strings.HasPrefix(aws.StringValue(input.Key), s.failPrefix) {
+		return conditional.PutObjectIf(ctx, input, cond)
+	}
+	if s.commit {
+		if _, err := conditional.PutObjectIf(ctx, input, cond); err != nil {
+			return nil, err
+		}
+	}
+	return nil, errors.New("simulated metadata write failure")
 }
 
 func (s *failingPutObjectStore) PutObject(ctx context.Context, input *s3.PutObjectInput) (*s3.PutObjectOutput, error) {
@@ -221,7 +237,9 @@ func (s *failingPutObjectStore) PutObject(ctx context.Context, input *s3.PutObje
 // TestPrepareRootVolume_Provider_RollbackOnMetadataWriteFailure locks that a
 // failed document write deletes the volume the provider just allocated, so a
 // failed launch cannot strand an untracked volume.
-func TestPrepareRootVolume_Provider_RollbackOnMetadataWriteFailure(t *testing.T) {
+// A failed write may land later, so the provider volume stays even when the
+// document is absent.
+func TestPrepareRootVolume_Provider_FailedWriteKeepsTheVolume(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})
@@ -242,27 +260,95 @@ func TestPrepareRootVolume_Provider_RollbackOnMetadataWriteFailure(t *testing.T)
 	_, getErr := provider.GetVolume(context.Background(), ebsprovider.GetVolumeRequest{
 		Versioned: ebsprovider.NewVersioned(), VolumeID: "vol-root",
 	})
-	require.ErrorIs(t, getErr, ebsprovider.ErrNotFound, "rollback must delete the just-created provider volume")
+	require.NoError(t, getErr, "the provider volume is kept")
 }
 
-// TestPrepareRootVolume_Provider_RepeatIsIdempotent locks that re-running the
-// same launch does not re-clone or error: the provider returns the existing
-// volume when the requested capacity matches.
-func TestPrepareRootVolume_Provider_RepeatIsIdempotent(t *testing.T) {
+type countingCreateProvider struct {
+	ebsprovider.EBSProvider
+
+	creates int
+}
+
+func (p *countingCreateProvider) CreateVolume(ctx context.Context, req ebsprovider.CreateVolumeRequest) (*ebsprovider.Volume, error) {
+	p.creates++
+	return p.EBSProvider.CreateVolume(ctx, req)
+}
+
+// plainStore hides the memory store's conditional write.
+type plainStore struct{ objectstore.ObjectStore }
+
+func TestPrepareRootVolume_Provider_NoConditionalWritesFailsBeforeAllocation(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	provider := &countingCreateProvider{EBSProvider: ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})}
+	seedProviderSnapshot(t, provider.EBSProvider, "vol-origin", "snap-source")
+	svc := providerRootVolumeService(t, provider, rootVolumeAMILoader(), plainStore{objectstore.NewMemoryObjectStore()})
+
+	err := svc.prepareRootVolume(context.Background(), &ec2.RunInstancesInput{ImageId: aws.String("ami-1")},
+		"vol-root", ebsmetadata.RootDeviceName, testRootVolumeBytes, 0, &vm.VM{AccountID: testRootAccount}, true)
+
+	require.Error(t, err)
+	assert.Zero(t, provider.creates)
+}
+
+// A document write that lands and then fails may name the provider volume, so
+// the volume is kept.
+func TestPrepareRootVolume_Provider_AmbiguousWriteKeepsTheVolume(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})
 	seedProviderSnapshot(t, provider, "vol-origin", "snap-source")
-	svc := providerRootVolumeService(t, provider, rootVolumeAMILoader(), objectstore.NewMemoryObjectStore())
+	store := &failingPutObjectStore{
+		ObjectStore: objectstore.NewMemoryObjectStore(),
+		failPrefix:  "spinifex/ebsmetadata/v2/volumes/",
+		commit:      true,
+	}
+	svc := providerRootVolumeService(t, provider, rootVolumeAMILoader(), store)
+
+	instance := &vm.VM{AccountID: testRootAccount}
+	err := svc.prepareRootVolume(context.Background(), &ec2.RunInstancesInput{ImageId: aws.String("ami-1")},
+		"vol-root", ebsmetadata.RootDeviceName, testRootVolumeBytes, 0, instance, true)
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
+
+	_, err = provider.GetVolume(context.Background(), ebsprovider.GetVolumeRequest{
+		Versioned: ebsprovider.NewVersioned(), VolumeID: "vol-root",
+	})
+	require.NoError(t, err, "the document that landed names the provider volume")
+}
+
+// A repeat create of the same volume ID gets the existing provider volume back
+// and a refused document create. The document names that volume, so both stay.
+func TestPrepareRootVolume_Provider_RefusedRepeatKeepsTheExistingVolume(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	provider := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{})
+	seedProviderSnapshot(t, provider, "vol-origin", "snap-source")
+	store := objectstore.NewMemoryObjectStore()
+	svc := providerRootVolumeService(t, provider, rootVolumeAMILoader(), store)
 	input := &ec2.RunInstancesInput{ImageId: aws.String("ami-1")}
 
-	for range 2 {
-		instance := &vm.VM{AccountID: testRootAccount}
-		err := svc.prepareRootVolume(context.Background(), input, "vol-root", ebsmetadata.RootDeviceName, testRootVolumeBytes, 0,
-			instance, true)
-		require.NoError(t, err)
-		require.Len(t, instance.EBSRequests.Requests, 1)
-	}
+	first := &vm.VM{AccountID: testRootAccount}
+	require.NoError(t, svc.prepareRootVolume(context.Background(), input, "vol-root", ebsmetadata.RootDeviceName,
+		testRootVolumeBytes, 0, first, true))
+	doc, err := svc.metadata.GetVolume(context.Background(), testRootAccount, "vol-root")
+	require.NoError(t, err)
+
+	repeat := &vm.VM{AccountID: testRootAccount}
+	err = svc.prepareRootVolume(context.Background(), input, "vol-root", ebsmetadata.RootDeviceName,
+		testRootVolumeBytes, 0, repeat, true)
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
+	assert.Empty(t, repeat.EBSRequests.Requests)
+
+	_, err = provider.GetVolume(context.Background(), ebsprovider.GetVolumeRequest{
+		Versioned: ebsprovider.NewVersioned(), VolumeID: "vol-root",
+	})
+	require.NoError(t, err, "the provider volume the document names is kept")
+	after, err := svc.metadata.GetVolume(context.Background(), testRootAccount, "vol-root")
+	require.NoError(t, err)
+	assert.Equal(t, doc.ProviderHandle, after.ProviderHandle)
+	assert.Equal(t, doc.CreatedAt.UTC(), after.CreatedAt.UTC(), "the refused create did not replace the document")
 }
 
 // TestPrepareRootVolume_Provider_AMIWithoutSnapshotFails locks that an AMI with

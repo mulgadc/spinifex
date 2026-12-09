@@ -76,7 +76,7 @@ func DescribeInstanceTypeOfferings(ctx context.Context, input *ec2.DescribeInsta
 
 	// A space sorts below every character of a type name, so the key orders by
 	// type, then location.
-	page, nextToken, err := pageByKey(offerings, func(o *ec2.InstanceTypeOffering) string {
+	page, nextToken, err := pageByKey("DescribeInstanceTypeOfferings", offerings, func(o *ec2.InstanceTypeOffering) string {
 		return *o.InstanceType + " " + *o.Location
 	}, input.NextToken, input.MaxResults)
 	if err != nil {
@@ -118,16 +118,16 @@ func offeringLocations(ctx context.Context, locationType, region, az string, ids
 
 // pageByKey pages items by key with an opaque resume token. A token this
 // service did not issue is refused. The last page carries a nil token.
-func pageByKey[T any](items []T, key func(T) string, token *string, maxResults *int64) ([]T, *string, error) {
-	from, err := paging.DecodeToken(aws.StringValue(token))
-	if err != nil {
-		return nil, nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
-			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", aws.StringValue(token))
-	}
+func pageByKey[T any](scope string, items []T, key func(T) string, token *string, maxResults *int64) ([]T, *string, error) {
 	size := defaultPageSize
 	if maxResults != nil && *maxResults > 0 {
 		size = int(*maxResults)
 	}
-	page, next := paging.EC2Page(items, key, paging.Request{Limit: size, From: from})
+	req, err := paging.NewRequest(scope, size, aws.StringValue(token))
+	if err != nil {
+		return nil, nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", aws.StringValue(token))
+	}
+	page, next := paging.EC2Page(items, key, req)
 	return page, next, nil
 }

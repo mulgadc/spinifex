@@ -13,9 +13,9 @@ const (
 	// the per-instance command route, rather than the broader descendant match.
 	InstanceCommandSubjectWildcard = InstanceCommandSubjectPrefix + "*"
 
-	// HandledHeader is set to "1" on every reply an owner sends to a
-	// modify-instance-metadata-options or set-disable-api-termination command.
-	// An owner that predates those commands cannot set it.
+	// HandledHeader is set to "1" on every reply an owner sends to a metadata
+	// options, termination protection or security groups command. An owner
+	// that predates those commands cannot set it.
 	HandledHeader = "Spinifex-Ec2-Cmd-Handled"
 )
 
@@ -29,8 +29,8 @@ func InstanceCommandSubject(instanceID string) string {
 
 // EC2InstanceCommand is the NATS wire format for EC2 instance commands
 // (stop, terminate, start, reboot, attach/detach-volume, attach/detach-eni,
-// IAM profile, spot lineage, tags, monitoring, metadata options and
-// termination protection).
+// IAM profile, spot lineage, tags, monitoring, metadata options,
+// termination protection and security groups).
 type EC2InstanceCommand struct {
 	ID                        string                     `json:"id"`
 	Attributes                EC2CommandAttributes       `json:"attributes"`
@@ -45,6 +45,7 @@ type EC2InstanceCommand struct {
 
 	InstanceMetadataOptionsData *InstanceMetadataOptionsData `json:"instance_metadata_options_data,omitempty"`
 	DisableApiTerminationData   *DisableApiTerminationData   `json:"disable_api_termination_data,omitempty"`
+	SecurityGroupsData          *SecurityGroupsData          `json:"security_groups_data,omitempty"`
 }
 
 // EC2CommandAttributes indicates which action the daemon should perform.
@@ -65,6 +66,7 @@ type EC2CommandAttributes struct {
 
 	ModifyInstanceMetadataOptions bool `json:"modify_instance_metadata_options,omitempty"`
 	SetDisableApiTermination      bool `json:"set_disable_api_termination,omitempty"`
+	SetSecurityGroups             bool `json:"set_security_groups,omitempty"`
 }
 
 // AttachVolumeData carries parameters for an attach-volume command.
@@ -134,6 +136,12 @@ type InstanceMetadataOptionsData struct {
 // explicit value, not the absence of one.
 type DisableApiTerminationData struct {
 	Value bool `json:"value"`
+}
+
+// SecurityGroupsData carries the full replacement security group set for a
+// set-security-groups command on the instance's primary interface.
+type SecurityGroupsData struct {
+	GroupIDs []string `json:"group_ids"`
 }
 
 // SpotLineageData carries the SIR id stamped onto a spot-launched instance.

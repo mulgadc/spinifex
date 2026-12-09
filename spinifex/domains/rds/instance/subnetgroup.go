@@ -64,6 +64,10 @@ func (s *Service) DescribeDBSubnetGroups(ctx context.Context, input *rds.Describ
 	if input == nil {
 		input = &rds.DescribeDBSubnetGroupsInput{}
 	}
+	// A named item skips the page cut, not the paging checks.
+	if _, err := pageRequest("DescribeDBSubnetGroups", input.MaxRecords, input.Marker); err != nil {
+		return nil, err
+	}
 	if name := aws.StringValue(input.DBSubnetGroupName); name != "" {
 		rec, err := s.subnetGroups().Get(ctx, accountID, name)
 		if err != nil {
@@ -80,7 +84,7 @@ func (s *Service) DescribeDBSubnetGroups(ctx context.Context, input *rds.Describ
 	for i := range recs {
 		groups = append(groups, s.projectSubnetGroup(&recs[i]))
 	}
-	groups, next, err := Page(groups, subnetGroupPageKey, input.MaxRecords, input.Marker)
+	groups, next, err := Page("DescribeDBSubnetGroups", groups, subnetGroupPageKey, input.MaxRecords, input.Marker)
 	if err != nil {
 		return nil, err
 	}

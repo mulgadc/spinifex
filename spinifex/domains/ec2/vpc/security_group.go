@@ -387,7 +387,7 @@ func (s *VPCServiceImpl) validateSGRuleReferences(ctx context.Context, accountID
 		}
 		entry, err := s.sgKV.Get(ctx, kvstore.AccountKey(accountID, r.SourceSG))
 		if err != nil {
-			return sgNotFoundError(r.SourceSG)
+			return kvReadError(err, sgNotFoundError(r.SourceSG))
 		}
 		var rec SecurityGroupRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
@@ -616,7 +616,7 @@ var describeSecurityGroupsPaging = paging.EC2{
 func (s *VPCServiceImpl) DescribeSecurityGroups(ctx context.Context, input *ec2.DescribeSecurityGroupsInput, accountID string) (*ec2.DescribeSecurityGroupsOutput, error) {
 	groups := []*ec2.SecurityGroup{}
 
-	pageReq, err := describeSecurityGroupsPaging.Parse(input.MaxResults, input.NextToken, len(input.GroupIds))
+	pageReq, err := describeSecurityGroupsPaging.Parse("DescribeSecurityGroups", input.MaxResults, input.NextToken, len(input.GroupIds))
 	if err != nil {
 		return nil, err
 	}
@@ -652,9 +652,12 @@ func (s *VPCServiceImpl) DescribeSecurityGroups(ctx context.Context, input *ec2.
 		}
 
 		entry, err := s.sgKV.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue // deleted after Keys()
+		}
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to get security group record", "key", key, "error", err)
-			continue
+			slog.ErrorContext(ctx, "Failed to get security group record", "key", key, "error", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 
 		var record SecurityGroupRecord
@@ -772,7 +775,7 @@ func (s *VPCServiceImpl) GetSecurityGroupsForVpc(ctx context.Context, input *ec2
 	}
 	vpcID := *input.VpcId
 
-	pageReq, err := GetSecurityGroupsForVpcPaging.Parse(input.MaxResults, input.NextToken, 0)
+	pageReq, err := GetSecurityGroupsForVpcPaging.Parse("GetSecurityGroupsForVpc", input.MaxResults, input.NextToken, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -901,7 +904,7 @@ func (s *VPCServiceImpl) DescribeSecurityGroupRules(ctx context.Context, input *
 	if input == nil {
 		input = &ec2.DescribeSecurityGroupRulesInput{}
 	}
-	pageReq, err := describeSecurityGroupRulesPaging.Parse(input.MaxResults, input.NextToken, len(input.SecurityGroupRuleIds))
+	pageReq, err := describeSecurityGroupRulesPaging.Parse("DescribeSecurityGroupRules", input.MaxResults, input.NextToken, len(input.SecurityGroupRuleIds))
 	if err != nil {
 		return nil, err
 	}
@@ -1139,83 +1142,15 @@ func sgRuleToSecurityGroupRule(record *SecurityGroupRecord, rule SGRule, isEgres
 
 // AuthorizeSecurityGroupIngress adds ingress rules to a security group.
 func (s *VPCServiceImpl) AuthorizeSecurityGroupIngress(ctx context.Context, input *ec2.AuthorizeSecurityGroupIngressInput, accountID string) (*ec2.AuthorizeSecurityGroupIngressOutput, error) {
-	if input.GroupId == nil || *input.GroupId == "" {
-		return nil, errors.New(awserrors.ErrorMissingParameter)
-	}
-
-	groupId := *input.GroupId
-	key := kvstore.AccountKey(accountID, groupId)
-
-	entry, err := s.sgKV.Get(ctx, key)
-	if err != nil {
-		return nil, sgNotFoundError(groupId)
-	}
-
-	var record SecurityGroupRecord
-	if err := json.Unmarshal(entry.Value(), &record); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	if err := s.requireVPCExists(ctx, accountID, record.VpcId); err != nil {
-		return nil, err
-	}
-
-	if err := s.validatePermissionPrefixLists(input.IpPermissions); err != nil {
-		return nil, err
-	}
-	newRules, err := ipPermissionsToSGRules(input.IpPermissions, sgParseAuthorize)
-	if err != nil {
-		slog.WarnContext(ctx, "AuthorizeSecurityGroupIngress: invalid rule", "groupId", groupId, "err", err)
-		if _, ok := awserrors.ResolveErrorCode(err); ok {
-			return nil, err
-		}
-		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "%s", err)
-	}
-	newRules = applySGRuleTags(newRules, input.TagSpecifications)
-	if err := s.validateSGRuleReferences(ctx, accountID, record.VpcId, newRules); err != nil {
-		return nil, err
-	}
-	admitted, err := s.admitPrefixListPeers(ctx, newRules)
+	ruleSet, err := s.authorizeSGRules(ctx, accountID, sgRuleChangeRequest{
+		op:          "AuthorizeSecurityGroupIngress",
+		groupId:     aws.StringValue(input.GroupId),
+		permissions: input.IpPermissions,
+		tagSpecs:    input.TagSpecifications,
+		egress:      false,
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer admitted()
-	existing := make(map[string]struct{}, len(record.IngressRules))
-	for _, r := range record.IngressRules {
-		existing[sgRuleKey(r)] = struct{}{}
-	}
-	for _, nr := range newRules {
-		if _, ok := existing[sgRuleKey(nr)]; ok {
-			return nil, sgRuleDuplicateError(nr)
-		}
-	}
-	if len(record.IngressRules)+len(newRules) > maxRulesPerSGSide {
-		return nil, errors.New(awserrors.ErrorRulesPerSecurityGroupLimitExceeded)
-	}
-	record.IngressRules = append(record.IngressRules, newRules...)
-
-	data, err := json.Marshal(record)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal security group record: %w", err)
-	}
-	if _, err := s.sgKV.Update(ctx, key, data, entry.Revision()); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	for _, nr := range newRules {
-		s.projectRecordTags(ctx, accountID, nr.RuleId, nr.Tags)
-	}
-
-	slog.InfoContext(ctx, "AuthorizeSecurityGroupIngress completed", "groupId", groupId, "newRules", len(newRules), "accountID", accountID)
-
-	if err := s.requestSGEvent(networkv1.SecurityGroupUpdateSubject, buildSecurityGroupEvent(groupId, record.VpcId, record.IngressRules, record.EgressRules)); err != nil {
-		slog.ErrorContext(ctx, "AuthorizeSecurityGroupIngress: vpcd request failed", "groupId", groupId, "err", err)
-		return nil, err
-	}
-
-	ruleSet := make([]*ec2.SecurityGroupRule, 0, len(newRules))
-	for _, nr := range newRules {
-		ruleSet = append(ruleSet, sgRuleToSecurityGroupRule(&record, nr, false, accountID))
 	}
 	return &ec2.AuthorizeSecurityGroupIngressOutput{
 		Return:             aws.Bool(true),
@@ -1225,39 +1160,110 @@ func (s *VPCServiceImpl) AuthorizeSecurityGroupIngress(ctx context.Context, inpu
 
 // AuthorizeSecurityGroupEgress adds egress rules to a security group.
 func (s *VPCServiceImpl) AuthorizeSecurityGroupEgress(ctx context.Context, input *ec2.AuthorizeSecurityGroupEgressInput, accountID string) (*ec2.AuthorizeSecurityGroupEgressOutput, error) {
-	if input.GroupId == nil || *input.GroupId == "" {
-		return nil, errors.New(awserrors.ErrorMissingParameter)
+	ruleSet, err := s.authorizeSGRules(ctx, accountID, sgRuleChangeRequest{
+		op:          "AuthorizeSecurityGroupEgress",
+		groupId:     aws.StringValue(input.GroupId),
+		permissions: input.IpPermissions,
+		tagSpecs:    input.TagSpecifications,
+		egress:      true,
+	})
+	if err != nil {
+		return nil, err
 	}
+	return &ec2.AuthorizeSecurityGroupEgressOutput{
+		Return:             aws.Bool(true),
+		SecurityGroupRules: ruleSet,
+	}, nil
+}
 
-	groupId := *input.GroupId
+// RevokeSecurityGroupIngress removes ingress rules from a security group.
+func (s *VPCServiceImpl) RevokeSecurityGroupIngress(ctx context.Context, input *ec2.RevokeSecurityGroupIngressInput, accountID string) (*ec2.RevokeSecurityGroupIngressOutput, error) {
+	if err := s.revokeSGRules(ctx, accountID, sgRuleChangeRequest{
+		op:          "RevokeSecurityGroupIngress",
+		groupId:     aws.StringValue(input.GroupId),
+		permissions: input.IpPermissions,
+		ruleIDs:     input.SecurityGroupRuleIds,
+		egress:      false,
+	}); err != nil {
+		return nil, err
+	}
+	return &ec2.RevokeSecurityGroupIngressOutput{Return: aws.Bool(true)}, nil
+}
+
+// RevokeSecurityGroupEgress removes egress rules from a security group.
+func (s *VPCServiceImpl) RevokeSecurityGroupEgress(ctx context.Context, input *ec2.RevokeSecurityGroupEgressInput, accountID string) (*ec2.RevokeSecurityGroupEgressOutput, error) {
+	if err := s.revokeSGRules(ctx, accountID, sgRuleChangeRequest{
+		op:          "RevokeSecurityGroupEgress",
+		groupId:     aws.StringValue(input.GroupId),
+		permissions: input.IpPermissions,
+		ruleIDs:     input.SecurityGroupRuleIds,
+		egress:      true,
+	}); err != nil {
+		return nil, err
+	}
+	return &ec2.RevokeSecurityGroupEgressOutput{Return: aws.Bool(true)}, nil
+}
+
+// sgRuleChangeRequest carries the Authorize and Revoke variants into one
+// implementation each; egress selects which side of the record changes.
+type sgRuleChangeRequest struct {
+	op          string
+	groupId     string
+	permissions []*ec2.IpPermission
+	tagSpecs    []*ec2.TagSpecification
+	ruleIDs     []*string
+	egress      bool
+}
+
+// sgRuleSide returns a pointer to the ingress or egress rule slice of record.
+func sgRuleSide(record *SecurityGroupRecord, egress bool) *[]SGRule {
+	if egress {
+		return &record.EgressRules
+	}
+	return &record.IngressRules
+}
+
+// loadSGRecord reads the security group record for groupId.
+func (s *VPCServiceImpl) loadSGRecord(ctx context.Context, accountID, groupId string) (string, jetstream.KeyValueEntry, *SecurityGroupRecord, error) {
+	if groupId == "" {
+		return "", nil, nil, errors.New(awserrors.ErrorMissingParameter)
+	}
 	key := kvstore.AccountKey(accountID, groupId)
-
 	entry, err := s.sgKV.Get(ctx, key)
 	if err != nil {
-		return nil, sgNotFoundError(groupId)
+		return "", nil, nil, kvReadError(err, sgNotFoundError(groupId))
 	}
-
 	var record SecurityGroupRecord
 	if err := json.Unmarshal(entry.Value(), &record); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
+		return "", nil, nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	return key, entry, &record, nil
+}
+
+// authorizeSGRules adds req.permissions to one side of a security group and
+// returns the stored rules in their API shape.
+func (s *VPCServiceImpl) authorizeSGRules(ctx context.Context, accountID string, req sgRuleChangeRequest) ([]*ec2.SecurityGroupRule, error) {
+	key, entry, record, err := s.loadSGRecord(ctx, accountID, req.groupId)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := s.requireVPCExists(ctx, accountID, record.VpcId); err != nil {
 		return nil, err
 	}
 
-	if err := s.validatePermissionPrefixLists(input.IpPermissions); err != nil {
+	if err := s.validatePermissionPrefixLists(req.permissions); err != nil {
 		return nil, err
 	}
-	newRules, err := ipPermissionsToSGRules(input.IpPermissions, sgParseAuthorize)
+	newRules, err := ipPermissionsToSGRules(req.permissions, sgParseAuthorize)
 	if err != nil {
-		slog.WarnContext(ctx, "AuthorizeSecurityGroupEgress: invalid rule", "groupId", groupId, "err", err)
+		slog.WarnContext(ctx, req.op+": invalid rule", "groupId", req.groupId, "err", err)
 		if _, ok := awserrors.ResolveErrorCode(err); ok {
 			return nil, err
 		}
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "%s", err)
 	}
-	newRules = applySGRuleTags(newRules, input.TagSpecifications)
+	newRules = applySGRuleTags(newRules, req.tagSpecs)
 	if err := s.validateSGRuleReferences(ctx, accountID, record.VpcId, newRules); err != nil {
 		return nil, err
 	}
@@ -1266,8 +1272,9 @@ func (s *VPCServiceImpl) AuthorizeSecurityGroupEgress(ctx context.Context, input
 		return nil, err
 	}
 	defer admitted()
-	existing := make(map[string]struct{}, len(record.EgressRules))
-	for _, r := range record.EgressRules {
+	side := sgRuleSide(record, req.egress)
+	existing := make(map[string]struct{}, len(*side))
+	for _, r := range *side {
 		existing[sgRuleKey(r)] = struct{}{}
 	}
 	for _, nr := range newRules {
@@ -1275,10 +1282,10 @@ func (s *VPCServiceImpl) AuthorizeSecurityGroupEgress(ctx context.Context, input
 			return nil, sgRuleDuplicateError(nr)
 		}
 	}
-	if len(record.EgressRules)+len(newRules) > maxRulesPerSGSide {
+	if len(*side)+len(newRules) > maxRulesPerSGSide {
 		return nil, errors.New(awserrors.ErrorRulesPerSecurityGroupLimitExceeded)
 	}
-	record.EgressRules = append(record.EgressRules, newRules...)
+	*side = append(*side, newRules...)
 
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -1292,157 +1299,73 @@ func (s *VPCServiceImpl) AuthorizeSecurityGroupEgress(ctx context.Context, input
 		s.projectRecordTags(ctx, accountID, nr.RuleId, nr.Tags)
 	}
 
-	slog.InfoContext(ctx, "AuthorizeSecurityGroupEgress completed", "groupId", groupId, "newRules", len(newRules), "accountID", accountID)
+	slog.InfoContext(ctx, req.op+" completed", "groupId", req.groupId, "newRules", len(newRules), "accountID", accountID)
 
-	if err := s.requestSGEvent(networkv1.SecurityGroupUpdateSubject, buildSecurityGroupEvent(groupId, record.VpcId, record.IngressRules, record.EgressRules)); err != nil {
-		slog.ErrorContext(ctx, "AuthorizeSecurityGroupEgress: vpcd request failed", "groupId", groupId, "err", err)
+	if err := s.requestSGEvent(networkv1.SecurityGroupUpdateSubject, buildSecurityGroupEvent(req.groupId, record.VpcId, record.IngressRules, record.EgressRules)); err != nil {
+		slog.ErrorContext(ctx, req.op+": vpcd request failed", "groupId", req.groupId, "err", err)
 		return nil, err
 	}
 
 	ruleSet := make([]*ec2.SecurityGroupRule, 0, len(newRules))
 	for _, nr := range newRules {
-		ruleSet = append(ruleSet, sgRuleToSecurityGroupRule(&record, nr, true, accountID))
+		ruleSet = append(ruleSet, sgRuleToSecurityGroupRule(record, nr, req.egress, accountID))
 	}
-	return &ec2.AuthorizeSecurityGroupEgressOutput{
-		Return:             aws.Bool(true),
-		SecurityGroupRules: ruleSet,
-	}, nil
+	return ruleSet, nil
 }
 
-// RevokeSecurityGroupIngress removes ingress rules from a security group.
-func (s *VPCServiceImpl) RevokeSecurityGroupIngress(ctx context.Context, input *ec2.RevokeSecurityGroupIngressInput, accountID string) (*ec2.RevokeSecurityGroupIngressOutput, error) {
-	if input.GroupId == nil || *input.GroupId == "" {
-		return nil, errors.New(awserrors.ErrorMissingParameter)
-	}
-
-	groupId := *input.GroupId
-	key := kvstore.AccountKey(accountID, groupId)
-
-	entry, err := s.sgKV.Get(ctx, key)
+// revokeSGRules removes the rules named by req.permissions and req.ruleIDs
+// from one side of a security group.
+func (s *VPCServiceImpl) revokeSGRules(ctx context.Context, accountID string, req sgRuleChangeRequest) error {
+	key, entry, record, err := s.loadSGRecord(ctx, accountID, req.groupId)
 	if err != nil {
-		return nil, sgNotFoundError(groupId)
+		return err
 	}
 
-	var record SecurityGroupRecord
-	if err := json.Unmarshal(entry.Value(), &record); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
+	if err := s.validatePermissionPrefixLists(req.permissions); err != nil {
+		return err
 	}
-
-	if err := s.validatePermissionPrefixLists(input.IpPermissions); err != nil {
-		return nil, err
-	}
-	revokeRules, err := ipPermissionsToSGRules(input.IpPermissions, sgParseRevoke)
+	revokeRules, err := ipPermissionsToSGRules(req.permissions, sgParseRevoke)
 	if err != nil {
-		slog.WarnContext(ctx, "RevokeSecurityGroupIngress: invalid rule", "groupId", groupId, "err", err)
+		slog.WarnContext(ctx, req.op+": invalid rule", "groupId", req.groupId, "err", err)
 		if _, ok := awserrors.ResolveErrorCode(err); ok {
-			return nil, err
+			return err
 		}
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+		return errors.New(awserrors.ErrorInvalidParameterValue)
 	}
-	idRules, err := resolveRuleIDsToRemove(record.IngressRules, input.SecurityGroupRuleIds)
+	side := sgRuleSide(record, req.egress)
+	idRules, err := resolveRuleIDsToRemove(*side, req.ruleIDs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	revokeRules = append(revokeRules, idRules...)
 	if len(revokeRules) == 0 {
-		return &ec2.RevokeSecurityGroupIngressOutput{Return: aws.Bool(true)}, nil
+		return nil
 	}
-	if err := assertRulesPresent(record.IngressRules, revokeRules); err != nil {
-		return nil, err
+	if err := assertRulesPresent(*side, revokeRules); err != nil {
+		return err
 	}
-	revokedIDs := removedSGRuleIDs(record.IngressRules, revokeRules)
-	record.IngressRules = removeSGRules(record.IngressRules, revokeRules)
+	revokedIDs := removedSGRuleIDs(*side, revokeRules)
+	*side = removeSGRules(*side, revokeRules)
 
 	data, err := json.Marshal(record)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal security group record: %w", err)
+		return fmt.Errorf("failed to marshal security group record: %w", err)
 	}
 	if _, err := s.sgKV.Update(ctx, key, data, entry.Revision()); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
+		return errors.New(awserrors.ErrorServerInternal)
 	}
 
 	for _, id := range revokedIDs {
 		s.clearRecordTags(ctx, accountID, id)
 	}
 
-	slog.InfoContext(ctx, "RevokeSecurityGroupIngress completed", "groupId", groupId, "revokedRules", len(revokeRules), "accountID", accountID)
+	slog.InfoContext(ctx, req.op+" completed", "groupId", req.groupId, "revokedRules", len(revokeRules), "accountID", accountID)
 
-	if err := s.requestSGEvent(networkv1.SecurityGroupUpdateSubject, buildSecurityGroupEvent(groupId, record.VpcId, record.IngressRules, record.EgressRules)); err != nil {
-		slog.ErrorContext(ctx, "RevokeSecurityGroupIngress: vpcd request failed", "groupId", groupId, "err", err)
-		return nil, err
+	if err := s.requestSGEvent(networkv1.SecurityGroupUpdateSubject, buildSecurityGroupEvent(req.groupId, record.VpcId, record.IngressRules, record.EgressRules)); err != nil {
+		slog.ErrorContext(ctx, req.op+": vpcd request failed", "groupId", req.groupId, "err", err)
+		return err
 	}
-
-	return &ec2.RevokeSecurityGroupIngressOutput{
-		Return: aws.Bool(true),
-	}, nil
-}
-
-// RevokeSecurityGroupEgress removes egress rules from a security group.
-func (s *VPCServiceImpl) RevokeSecurityGroupEgress(ctx context.Context, input *ec2.RevokeSecurityGroupEgressInput, accountID string) (*ec2.RevokeSecurityGroupEgressOutput, error) {
-	if input.GroupId == nil || *input.GroupId == "" {
-		return nil, errors.New(awserrors.ErrorMissingParameter)
-	}
-
-	groupId := *input.GroupId
-	key := kvstore.AccountKey(accountID, groupId)
-
-	entry, err := s.sgKV.Get(ctx, key)
-	if err != nil {
-		return nil, sgNotFoundError(groupId)
-	}
-
-	var record SecurityGroupRecord
-	if err := json.Unmarshal(entry.Value(), &record); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	if err := s.validatePermissionPrefixLists(input.IpPermissions); err != nil {
-		return nil, err
-	}
-	revokeRules, err := ipPermissionsToSGRules(input.IpPermissions, sgParseRevoke)
-	if err != nil {
-		slog.WarnContext(ctx, "RevokeSecurityGroupEgress: invalid rule", "groupId", groupId, "err", err)
-		if _, ok := awserrors.ResolveErrorCode(err); ok {
-			return nil, err
-		}
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-	idRules, err := resolveRuleIDsToRemove(record.EgressRules, input.SecurityGroupRuleIds)
-	if err != nil {
-		return nil, err
-	}
-	revokeRules = append(revokeRules, idRules...)
-	if len(revokeRules) == 0 {
-		return &ec2.RevokeSecurityGroupEgressOutput{Return: aws.Bool(true)}, nil
-	}
-	if err := assertRulesPresent(record.EgressRules, revokeRules); err != nil {
-		return nil, err
-	}
-	revokedIDs := removedSGRuleIDs(record.EgressRules, revokeRules)
-	record.EgressRules = removeSGRules(record.EgressRules, revokeRules)
-
-	data, err := json.Marshal(record)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal security group record: %w", err)
-	}
-	if _, err := s.sgKV.Update(ctx, key, data, entry.Revision()); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	for _, id := range revokedIDs {
-		s.clearRecordTags(ctx, accountID, id)
-	}
-
-	slog.InfoContext(ctx, "RevokeSecurityGroupEgress completed", "groupId", groupId, "revokedRules", len(revokeRules), "accountID", accountID)
-
-	if err := s.requestSGEvent(networkv1.SecurityGroupUpdateSubject, buildSecurityGroupEvent(groupId, record.VpcId, record.IngressRules, record.EgressRules)); err != nil {
-		slog.ErrorContext(ctx, "RevokeSecurityGroupEgress: vpcd request failed", "groupId", groupId, "err", err)
-		return nil, err
-	}
-
-	return &ec2.RevokeSecurityGroupEgressOutput{
-		Return: aws.Bool(true),
-	}, nil
+	return nil
 }
 
 // UpdateSecurityGroupRuleDescriptionsIngress sets the description on existing
@@ -1513,7 +1436,7 @@ func (s *VPCServiceImpl) updateSGRuleDescriptions(ctx context.Context, accountID
 	key := kvstore.AccountKey(accountID, req.groupId)
 	entry, err := s.sgKV.Get(ctx, key)
 	if err != nil {
-		return sgNotFoundError(req.groupId)
+		return kvReadError(err, sgNotFoundError(req.groupId))
 	}
 
 	var record SecurityGroupRecord
@@ -1706,7 +1629,7 @@ func (s *VPCServiceImpl) ModifySecurityGroupRules(ctx context.Context, input *ec
 
 	entry, err := s.sgKV.Get(ctx, key)
 	if err != nil {
-		return nil, sgNotFoundError(groupId)
+		return nil, kvReadError(err, sgNotFoundError(groupId))
 	}
 
 	var record SecurityGroupRecord

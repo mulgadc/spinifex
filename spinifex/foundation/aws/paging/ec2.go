@@ -30,8 +30,8 @@ type EC2 struct {
 }
 
 // Parse validates MaxResults, its combination with ids explicit resource IDs,
-// and NextToken, and returns the page they request.
-func (p EC2) Parse(maxResults *int64, nextToken *string, ids int) (Request, error) {
+// and NextToken, and returns the page they request of operation scope.
+func (p EC2) Parse(scope string, maxResults *int64, nextToken *string, ids int) (Request, error) {
 	if maxResults != nil {
 		n := *maxResults
 		if p.Clamp && n > p.MaxResults {
@@ -50,7 +50,7 @@ func (p EC2) Parse(maxResults *int64, nextToken *string, ids int) (Request, erro
 	}
 
 	token := aws.StringValue(nextToken)
-	from, err := DecodeToken(token)
+	req, err := NewRequest(scope, int(aws.Int64Value(maxResults)), token)
 	if errors.Is(err, ErrInvalidToken) {
 		if p.PaginationTokenError {
 			return Request{}, awserrors.Errorf(awserrors.ErrorInvalidPaginationToken, "Next token '%s' is invalid", token)
@@ -58,7 +58,7 @@ func (p EC2) Parse(maxResults *int64, nextToken *string, ids int) (Request, erro
 		return Request{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", token)
 	}
-	return Request{Limit: int(aws.Int64Value(maxResults)), From: from}, nil
+	return req, nil
 }
 
 // EC2Page is Page with the next token in the SDK's form: nil on the last page.

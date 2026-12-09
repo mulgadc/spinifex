@@ -9,8 +9,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
@@ -23,11 +23,11 @@ var overrideWriteFiles = []string{"override.go", "seal.go"}
 
 func quotaPackageDir(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot locate test source")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return filepath.Dir(file)
+	return wd
 }
 
 // No file owning the override bucket may call Put, PutString, or Delete

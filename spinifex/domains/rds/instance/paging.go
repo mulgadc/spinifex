@@ -1,8 +1,6 @@
 package instance
 
 import (
-	"encoding/base64"
-	"fmt"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -11,38 +9,45 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 )
 
-// AWS's page size when a Describe call names none.
-const defaultMaxRecords = 100
+// AWS's page size when a Describe call names none, and the range it accepts.
+const (
+	defaultMaxRecords = 100
+	minMaxRecords     = 20
+)
 
 // Joins the fields of a compound page key. It sorts below every printable byte,
 // so a key compares field by field exactly as the fields do.
 const pageKeySeparator = "\x00"
 
-// Page returns one page of items, sorted by key. The Marker is base64 of the next item's key, as AWS
-// issues it; a resume starts at the first key not below it, so that item's deletion skips nothing.
-// MaxRecords outside 1-100 is 100.
-func Page[T any](items []T, key func(T) string, maxRecords *int64, marker *string) ([]T, *string, error) {
-	req := paging.Request{Limit: defaultMaxRecords}
-	if encoded := aws.StringValue(marker); encoded != "" {
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			return nil, nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
-				"Marker %q was not issued by this service", encoded)
-		}
-		req.From = string(decoded)
-	}
-	if requested := aws.Int64Value(maxRecords); requested > 0 && requested < defaultMaxRecords {
-		req.Limit = int(requested)
-	}
-	page, token := paging.Page(items, key, req)
-	if token == "" {
-		return page, nil, nil
-	}
-	next, err := paging.DecodeToken(token)
+// Page returns one page of the items operation scope lists, sorted by key, and the
+// Marker for the next page. A resume starts at the first key not below the Marker's,
+// so that item's deletion skips nothing. A Marker another operation issued is refused.
+func Page[T any](scope string, items []T, key func(T) string, maxRecords *int64, marker *string) ([]T, *string, error) {
+	req, err := pageRequest(scope, maxRecords, marker)
 	if err != nil {
-		return nil, nil, fmt.Errorf("re-encode page marker: %w", err)
+		return nil, nil, err
 	}
-	return page, aws.String(base64.StdEncoding.EncodeToString([]byte(next))), nil
+	page, next := paging.EC2Page(items, key, req)
+	return page, next, nil
+}
+
+// pageRequest refuses a MaxRecords outside 20-100 and a Marker operation scope did not issue.
+func pageRequest(scope string, maxRecords *int64, marker *string) (paging.Request, error) {
+	limit := defaultMaxRecords
+	if maxRecords != nil {
+		requested := *maxRecords
+		if requested < minMaxRecords || requested > defaultMaxRecords {
+			return paging.Request{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+				"Invalid value for MaxRecords: %d. Valid values are between %d and %d.", requested, minMaxRecords, defaultMaxRecords)
+		}
+		limit = int(requested)
+	}
+	req, err := paging.NewRequest(scope, limit, aws.StringValue(marker))
+	if err != nil {
+		return paging.Request{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+			"Marker %q was not issued by this service", aws.StringValue(marker))
+	}
+	return req, nil
 }
 
 func pageKey(fields ...string) string {

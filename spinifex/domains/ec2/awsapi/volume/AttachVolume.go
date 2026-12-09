@@ -2,7 +2,6 @@ package volume
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
@@ -51,7 +50,11 @@ func AttachVolume(ctx context.Context, input *ec2.AttachVolumeInput, natsConn *n
 
 	// The shared record decides: a stopped instance has no QMP to plug into, so
 	// its record is edited and the volume claimed there instead.
-	if isStoppedInstance(ctx, instanceID, natsConn, accountID) {
+	stopped, err := isStoppedInstance(ctx, instanceID, natsConn, accountID)
+	if err != nil {
+		return output, err
+	}
+	if stopped {
 		return attachToStopped(ctx, natsConn, accountID, input)
 	}
 
@@ -66,38 +69,25 @@ func AttachVolume(ctx context.Context, input *ec2.AttachVolumeInput, natsConn *n
 		},
 	}
 
-	jsonData, err := json.Marshal(command)
-	if err != nil {
-		slog.ErrorContext(ctx, "AttachVolume: Failed to marshal command", "err", err)
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	subject := ec2v1.InstanceCommandSubject(instanceID)
-	reqMsg := nats.NewMsg(subject)
-	reqMsg.Data = jsonData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 30*time.Second)
+	resp, err := natsmsg.NATSRequest[ec2.VolumeAttachment](ctx, natsConn, ec2v1.InstanceCommandSubject(instanceID), command, 30*time.Second, accountID)
 	if err != nil {
 		slog.ErrorContext(ctx, "AttachVolume: NATS request failed", "instanceId", instanceID, "volumeId", volumeID, "err", err)
 		if errors.Is(err, nats.ErrNoResponders) {
-			if isStoppedInstance(ctx, instanceID, natsConn, accountID) {
+			stopped, lookupErr := isStoppedInstance(ctx, instanceID, natsConn, accountID)
+			if lookupErr != nil {
+				return output, lookupErr
+			}
+			if stopped {
 				return output, errors.New(awserrors.ErrorIncorrectInstanceState)
 			}
 			return output, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", instanceID)
 		}
+		if _, ok := awserrors.ResolveErrorCode(err); ok {
+			return output, err
+		}
 		return output, errors.New(awserrors.ErrorServerInternal)
 	}
-
-	responseError, err := awserrors.ValidateErrorPayload(msg.Data)
-	if err != nil {
-		return output, awserrors.ResponseErrorToError(responseError)
-	}
-
-	if err := json.Unmarshal(msg.Data, &output); err != nil {
-		slog.ErrorContext(ctx, "AttachVolume: Failed to unmarshal response", "err", err)
-		return output, errors.New(awserrors.ErrorServerInternal)
-	}
+	output = *resp
 
 	slog.InfoContext(ctx, "AttachVolume completed", "instanceId", instanceID, "volumeId", volumeID)
 	return output, nil
@@ -122,35 +112,22 @@ func attachToStopped(ctx context.Context, natsConn *nats.Conn, accountID string,
 }
 
 // isStoppedInstance checks the shared KV (via ec2.DescribeStoppedInstances) to
-// determine whether instanceID exists as a stopped instance.
-func isStoppedInstance(ctx context.Context, instanceID string, natsConn *nats.Conn, accountID string) bool {
+// determine whether instanceID exists as a stopped instance. A lookup that
+// fails says nothing about the instance, so it is ServerInternal.
+func isStoppedInstance(ctx context.Context, instanceID string, natsConn *nats.Conn, accountID string) (bool, error) {
 	input := &ec2.DescribeInstancesInput{
 		InstanceIds: []*string{aws.String(instanceID)},
 	}
-	reqData, err := json.Marshal(input)
+	output, err := natsmsg.NATSRequest[ec2.DescribeInstancesOutput](ctx, natsConn, "ec2.DescribeStoppedInstances", input, 3*time.Second, accountID)
 	if err != nil {
-		return false
-	}
-
-	reqMsg := nats.NewMsg("ec2.DescribeStoppedInstances")
-	reqMsg.Data = reqData
-	reqMsg.Header.Set(natsmsg.AccountIDHeader, accountID)
-	natsmsg.InjectTraceContext(ctx, reqMsg.Header)
-	msg, err := natsConn.RequestMsg(reqMsg, 3*time.Second)
-	if err != nil {
-		return false
-	}
-
-	if _, err := awserrors.ValidateErrorPayload(msg.Data); err != nil {
-		return false
-	}
-
-	var output ec2.DescribeInstancesOutput
-	if err := json.Unmarshal(msg.Data, &output); err != nil {
-		return false
+		slog.ErrorContext(ctx, "stopped-instance lookup failed", "instanceId", instanceID, "err", err)
+		if _, ok := awserrors.ResolveErrorCode(err); ok {
+			return false, err
+		}
+		return false, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	return slices.ContainsFunc(output.Reservations, func(res *ec2.Reservation) bool {
 		return len(res.Instances) > 0
-	})
+	}), nil
 }

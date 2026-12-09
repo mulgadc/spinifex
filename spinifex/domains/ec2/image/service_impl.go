@@ -161,7 +161,7 @@ func (s *ImageServiceImpl) DescribeImages(ctx context.Context, input *ec2.Descri
 		return nil, err
 	}
 
-	pageReq, err := describeImagesPaging.Parse(input.MaxResults, input.NextToken, len(input.ImageIds))
+	pageReq, err := describeImagesPaging.Parse("DescribeImages", input.MaxResults, input.NextToken, len(input.ImageIds))
 	if err != nil {
 		return nil, err
 	}
@@ -920,13 +920,22 @@ func (s *ImageServiceImpl) CopyImage(ctx context.Context, input *ec2.CopyImageIn
 	newSnapshotID := awsidentifiers.GenerateResourceID("snap")
 	newImageID := awsidentifiers.GenerateResourceID("ami")
 
-	// New snap shares source VolumeID — no block copy.
+	// New snap shares source VolumeID — no block copy. It reads that volume's
+	// blocks, so it joins the volume's snapshot index before it is visible.
+	if s.snapshots == nil {
+		slog.ErrorContext(ctx, "CopyImage: no snapshot service wired", "sourceImageId", sourceImageID)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	if err := s.snapshots.AddCopiedImageRef(ctx, srcSnap.VolumeID, newSnapshotID); err != nil {
+		return nil, err
+	}
 	snapSizeGiB := uint64(0)
 	if srcSnap.VolumeSize > 0 {
 		snapSizeGiB = uint64(srcSnap.VolumeSize)
 	}
 	if err := s.putSnapshotMetadata(ctx, newSnapshotID, srcSnap.VolumeID, snapSizeGiB, srcSnap.Encrypted, accountID); err != nil {
 		slog.ErrorContext(ctx, "CopyImage: failed to write snapshot metadata", "snapshotId", newSnapshotID, "err", err)
+		s.removeCopiedImageRef(ctx, srcSnap.VolumeID, newSnapshotID)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
@@ -949,6 +958,8 @@ func (s *ImageServiceImpl) CopyImage(ctx context.Context, input *ec2.CopyImageIn
 		if delErr := s.metadata.DeleteSnapshot(ctx, accountID, newSnapshotID); delErr != nil {
 			slog.ErrorContext(ctx, "CopyImage: failed to roll back orphaned snapshot metadata",
 				"snapshotId", newSnapshotID, "err", delErr)
+		} else {
+			s.removeCopiedImageRef(ctx, srcSnap.VolumeID, newSnapshotID)
 		}
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
@@ -989,6 +1000,8 @@ func (s *ImageServiceImpl) CopyImage(ctx context.Context, input *ec2.CopyImageIn
 		if delErr := s.metadata.DeleteSnapshot(ctx, accountID, newSnapshotID); delErr != nil {
 			slog.ErrorContext(ctx, "CopyImage: failed to roll back orphaned snapshot metadata",
 				"snapshotId", newSnapshotID, "err", delErr)
+		} else {
+			s.removeCopiedImageRef(ctx, srcSnap.VolumeID, newSnapshotID)
 		}
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
@@ -999,6 +1012,14 @@ func (s *ImageServiceImpl) CopyImage(ctx context.Context, input *ec2.CopyImageIn
 		"accountId", accountID)
 
 	return &ec2.CopyImageOutput{ImageId: aws.String(newImageID)}, nil
+}
+
+// removeCopiedImageRef rolls back a failed copy's snapshot reference. A
+// reference it cannot remove only keeps the source volume's blocks.
+func (s *ImageServiceImpl) removeCopiedImageRef(ctx context.Context, volumeID, snapshotID string) {
+	if err := s.snapshots.RemoveCopiedImageRef(ctx, volumeID, snapshotID); err != nil {
+		slog.ErrorContext(ctx, "CopyImage: failed to roll back snapshot ref", "snapshotId", snapshotID, "volumeId", volumeID, "err", err)
+	}
 }
 
 // mergeCopyImageTags seeds with source tags but the platform key when

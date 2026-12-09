@@ -119,3 +119,28 @@ func TestLiveness_MemoExpires(t *testing.T) {
 	require.Equal(t, instancecache.NodeStale, l.State(ctx, "node-a"),
 		"staleness is judged against the current clock, not the read time")
 }
+
+// Read goes past the memo, so a heartbeat written after a memoised answer is
+// seen at once; a node with no heartbeat is still Unknown.
+func TestLiveness_ReadBypassesTheMemo(t *testing.T) {
+	t.Parallel()
+	l, kv := newTestLiveness(t)
+	now := time.Now()
+	l.SetClock(func() time.Time { return now })
+	ctx := context.Background()
+
+	putHeartbeat(t, kv, "node-a", now, time.Hour)
+	require.Equal(t, instancecache.NodeStale, l.State(ctx, "node-a"))
+
+	putHeartbeat(t, kv, "node-a", now, time.Second)
+	require.Equal(t, instancecache.NodeStale, l.State(ctx, "node-a"), "the memo still holds the old beat")
+	state, written, rev := l.Read(ctx, "node-a")
+	require.Equal(t, instancecache.NodeLive, state)
+	require.Equal(t, now.Add(-time.Second).UTC().Truncate(time.Second), written)
+	entry, err := kv.Get(ctx, "heartbeat.node-a")
+	require.NoError(t, err)
+	require.Equal(t, entry.Revision(), rev, "Read returns the revision a check write is conditioned on")
+
+	state, _, _ = l.Read(ctx, "never-seen")
+	require.Equal(t, instancecache.NodeUnknown, state)
+}

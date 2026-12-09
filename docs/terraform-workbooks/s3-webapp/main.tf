@@ -32,7 +32,7 @@
 #     (e.g. the host's br-wan IP, NOT localhost).
 #
 # Usage:
-#   cd spinifex/scripts/iac/aws/examples/03-s3-webapp
+#   cd spinifex/docs/terraform-workbooks/s3-webapp
 #   export AWS_PROFILE=spinifex
 #   tofu init && tofu apply
 #
@@ -106,6 +106,12 @@ variable "bucket_name" {
   default = "webapp-uploads"
 }
 
+variable "cors_allowed_origins" {
+  type        = list(string)
+  default     = ["https://app.example.com"]
+  description = "Origins whose pages may upload to and read from the bucket directly in the browser"
+}
+
 # ---------------------------------------------------------------------------
 # Provider — EC2 via Spinifex gateway, S3 via Predastore
 # ---------------------------------------------------------------------------
@@ -176,6 +182,20 @@ resource "aws_s3_bucket" "uploads" {
   tags = {
     Name    = var.bucket_name
     Example = "s3-webapp"
+  }
+}
+
+# A page served from another origin uploads with a presigned PUT and reads the
+# files back, so the browser needs the bucket to allow that origin.
+resource "aws_s3_bucket_cors_configuration" "uploads" {
+  bucket = aws_s3_bucket.uploads.id
+
+  cors_rule {
+    allowed_origins = var.cors_allowed_origins
+    allowed_methods = ["GET", "PUT"]
+    allowed_headers = ["*"]
+    expose_headers  = ["ETag"]
+    max_age_seconds = 3000
   }
 }
 

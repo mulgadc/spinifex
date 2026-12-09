@@ -74,9 +74,11 @@ The cluster plane is peer-scoped. On a single-NIC node the planes collapse onto 
 |---|---|
 | TCP 4222, 4248 | NATS client and cluster routes |
 | TCP 4432 | Formation, then the daemon cluster manager |
+| TCP 5001 | The admin network test, which listens only while a test runs |
 | TCP and UDP 5300 | Internal DNS |
 | TCP 6641, 6642 | OVN northbound and southbound |
 | TCP 6643, 6644 | OVN database clustering |
+| TCP 8474 | Predastore's endpoint listener, which only a peer node's VPC endpoint proxy dials |
 | TCP 8660 | Predastore's admin listener |
 | UDP 6660, 7660 | Object shards and metadata consensus |
 | UDP 6081, 500, 4500, and ESP | Geneve, IKE, NAT-T and IPsec |
@@ -85,7 +87,7 @@ Two of those are peer-scoped for reasons worth knowing. Outside a formation wind
 
 **The formation port needs nothing from you.** `spx admin init` opens 4432 to any source for the length of the formation window and closes it again afterwards, because a node dialling in to join is not a peer yet. It is one slot rather than a list, so it cannot be grown into a general-purpose hole. The handshake behind it is TLS 1.3 with a bearer token.
 
-Beyond those groups the policy accepts what the platform cannot work without: established and related connections, loopback, the ICMP types PMTUD needs under a Geneve overlay, broadcast DHCP replies for the uplink and external-pool leases, and guest traffic to the metadata and VPC DNS endpoints on `169.254.169.254` and `169.254.169.253`. The guest rules are scoped to those two addresses and their ports rather than accepting everything arriving on a guest port, which would expose every wildcard-bound host service to any tenant.
+Beyond those groups the policy accepts what the platform cannot work without: established and related connections, loopback, the ICMP types PMTUD needs under a Geneve overlay, broadcast DHCP replies for the uplink and external-pool leases, and guest traffic to the metadata and VPC DNS endpoints on `169.254.169.254` and `169.254.169.253`. The guest rules are scoped to those two addresses and their ports rather than accepting everything arriving on a guest port, which would expose every wildcard-bound host service to any tenant. One more guest rule accepts VPC gateway endpoint traffic. It accepts only packets that carry the mark that the endpoint proxy rule sets.
 
 ## Cluster Membership
 
@@ -100,8 +102,12 @@ One consequence matters in practice. **A node only recognises the members of the
 | From the ISO | **on** |
 | Binary installer (`curl \| bash`) or `setup.sh` | **off** |
 | `setup.sh --firewall=on` | **on** |
+| Binary installer or `setup.sh` on a host where firewalld or ufw is active | **on** |
+| A re-run of the installer with no `--firewall` option | The mode that the last install recorded |
 
 The binary installer defaults to off deliberately: it runs on servers that already have an operating system and services on them, and switching on a default-deny policy uninvited could cut off something Spinifex knows nothing about. The ISO is an appliance on hardware we define, so there the policy is the product.
+
+When firewalld or ufw is active, the installer stops and masks firewalld, or disables ufw, and arms the Spinifex policy in its place. The installer does not copy their rules. Put each restriction that you need again in `custom.nft`.
 
 **For production, turn it on** — either at install time:
 

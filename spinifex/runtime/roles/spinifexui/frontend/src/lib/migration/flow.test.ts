@@ -1,17 +1,13 @@
 import { describe, expect, it } from "vitest"
 
 import {
-  CUTOVER_ITEMS,
   currentFlow,
   currentStep,
-  type LocalFlow,
   STEPS,
   stepsDone,
   stepsReachable,
 } from "./flow"
 import type { Assessment, Connection, MigrationRun } from "./types"
-
-const LOCAL: LocalFlow = { cutover: {} }
 
 function connection(id: string, status: Connection["Status"]): Connection {
   return {
@@ -93,7 +89,6 @@ describe("currentFlow", () => {
       [connection("conn-new", "active"), connection("conn-old", "active")],
       [assessment("asmt-old", "conn-old", "ready")],
       [],
-      LOCAL,
     )
 
     expect(flow.connection?.ConnectionId).toBe("conn-new")
@@ -103,7 +98,7 @@ describe("currentFlow", () => {
 
 describe("stepsDone and stepsReachable", () => {
   it("opens only connect for a new migration", () => {
-    const reachable = stepsReachable(stepsDone(currentFlow([], [], [], LOCAL)))
+    const reachable = stepsReachable(stepsDone(currentFlow([], [], [])))
 
     expect(STEPS.filter((s) => reachable[s.id]).map((s) => s.id)).toStrictEqual(
       ["connect"],
@@ -115,7 +110,6 @@ describe("stepsDone and stepsReachable", () => {
       [connection("conn-new", "active")],
       [assessment("asmt", "conn-new", "blocked")],
       [],
-      LOCAL,
     )
 
     expect(stepsReachable(stepsDone(flow)).migrate).toBeFalsy()
@@ -127,7 +121,6 @@ describe("stepsDone and stepsReachable", () => {
       [connection("conn-new", "active")],
       [assessment("asmt", "conn-new", "ready")],
       [run("asmt", "running")],
-      LOCAL,
     )
 
     expect(stepsReachable(stepsDone(flow)).result).toBeFalsy()
@@ -139,22 +132,12 @@ describe("stepsDone and stepsReachable", () => {
       [connection("conn-new", "active")],
       [assessment("asmt", "conn-new", "ready-with-differences")],
       [run("asmt", "succeeded")],
-      LOCAL,
     )
 
     const done = stepsDone(flow)
 
     expect(stepsReachable(done).result).toBeTruthy()
+    // The cutover is not available yet, so the step is never done.
     expect(done.result).toBeFalsy()
-
-    const all = stepsDone({
-      ...flow,
-      local: {
-        ...flow.local,
-        cutover: Object.fromEntries(CUTOVER_ITEMS.map((i) => [i, true])),
-      },
-    })
-
-    expect(all.result).toBeTruthy()
   })
 })

@@ -12,18 +12,18 @@ import (
 )
 
 func opts() generate.Options {
-	ep := "https://192.168.0.15:9999"
-	return generate.Options{MigrationID: "mig-1", AccountID: "000000000002", Region: "ap-southeast-2",
-		Endpoints:       generate.Endpoints{EC2: ep, ELBv2: ep, IAM: ep, STS: ep, S3: "https://192.168.0.15:8443"},
-		GuestS3Endpoint: "https://192.168.0.15:8443", CAPEM: []byte("-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n"),
-		CidrMap: map[string]string{"203.0.113.7/32": "192.168.1.33/32"},
+	ep := "https://192.0.2.15:9999"
+	return generate.Options{MigrationID: "mig-1", AccountID: "444455556666", Region: "ap-southeast-2",
+		Endpoints:       generate.Endpoints{EC2: ep, ELBv2: ep, IAM: ep, STS: ep, S3: "https://192.0.2.15:8443"},
+		GuestS3Endpoint: "https://192.0.2.15:8443", CAPEM: []byte("-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n"),
+		CidrMap: map[string]string{"203.0.113.7/32": "198.51.100.33/32"},
 		AZMap:   map[string]string{"ap-southeast-2a": "ap-southeast-2a"}}
 }
 
 func shop(t *testing.T) (*discover.Map, *generate.Project) {
 	t.Helper()
 	m := discovertest.Shop()
-	discover.Assess(m, discover.Destination{AccountID: "000000000002", AvailabilityZones: []string{"ap-southeast-2a"}})
+	discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
 	p, err := generate.Generate(m, opts())
 	require.NoError(t, err)
 	return m, p
@@ -33,11 +33,11 @@ func TestGenerateShop(t *testing.T) {
 	_, p := shop(t)
 	main := string(p.Files["main.tf"])
 
-	assert.Contains(t, main, `ec2   = "https://192.168.0.15:9999"`)
+	assert.Contains(t, main, `ec2   = "https://192.0.2.15:9999"`)
 	assert.Contains(t, main, `ami                    = var.copy_results.root_ami["aws_instance.shop_web_1"]`)
 	assert.Contains(t, main, "import {\n  to = aws_ebs_volume.shop_db_data\n  id = var.copy_results.volumes[\"aws_ebs_volume.shop_db_data\"]\n}")
 	assert.Contains(t, main, "import {\n  to = aws_s3_bucket.shop_assets\n  id = \"shop-assets\"\n}")
-	assert.Contains(t, main, `cidr_ipv4         = "192.168.1.33/32"`, "mapped admin CIDR")
+	assert.Contains(t, main, `cidr_ipv4         = "198.51.100.33/32"`, "mapped admin CIDR")
 	assert.Contains(t, main, `"arn:aws:s3:::shop-assets/*"`)
 	assert.Contains(t, main, `description = "web $${tier}"`, "interpolation in a value is escaped")
 	assert.Contains(t, main, "enable_cross_zone_load_balancing = true")
@@ -70,7 +70,7 @@ func TestGenerateUserDataPointsAppAtSpinifex(t *testing.T) {
 	web := string(p.Files["user-data/shop_web_1.sh"])
 	assert.Contains(t, web, `p = "/etc/shop/shop.json"`)
 	assert.Contains(t, web, `s3_endpoint`)
-	assert.Contains(t, web, `https://192.168.0.15:8443`)
+	assert.Contains(t, web, `https://192.0.2.15:8443`)
 	assert.Contains(t, web, "/etc/spinifex-migration/ca.pem")
 	assert.NotContains(t, web, "db_host", "private IPs are kept, so the db host is not rewritten")
 	assert.Contains(t, web, "systemctl restart shop.service")

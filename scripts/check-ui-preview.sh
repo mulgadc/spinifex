@@ -13,8 +13,8 @@ if [ $# -ne 1 ]; then
 fi
 dist=$1
 
-# The mock client's storage key: present only in a flag-on bundle.
-SENTINEL=spinifex-migration-mock
+# The migration area marker: present only in a flag-on bundle.
+SENTINEL=spinifex-migration-area
 
 if [ "${SPINIFEXUI_ALLOW_PREVIEW:-}" = true ]; then
     exit 0

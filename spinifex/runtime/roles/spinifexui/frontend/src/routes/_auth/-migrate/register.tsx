@@ -6,26 +6,16 @@ import {
 } from "@tanstack/react-router"
 import { type ReactNode, useEffect } from "react"
 
-import { currentStep } from "@/lib/migration/flow"
+import { currentStep, MIGRATION_BUNDLE_MARKER } from "@/lib/migration/flow"
 import { MigrationClientContext } from "@/lib/migration/queries"
 
-import {
-  useMigrationSessionClient,
-  useMockStackSignal,
-} from "./-components/client"
+import { useMigrationSessionClient } from "./-components/client"
 import { useMigrateNavigate } from "./-components/links"
 import { useMigrationFlow } from "./-components/use-flow"
-import { AwsStackPage } from "./aws-stack-page"
 import { ConnectPage } from "./connect-page"
 import { DiscoverPage } from "./discover-page"
 import { ResultPage } from "./result-page"
 import { RunPage } from "./run-page"
-
-function StackSignal() {
-  useMockStackSignal()
-
-  return null
-}
 
 // /migrate opens the first step that is not done.
 function ResumePage() {
@@ -47,8 +37,9 @@ function MigrateArea() {
 
   return (
     <MigrationClientContext value={migrationClient}>
-      <StackSignal />
-      <Outlet />
+      <div className="contents" data-area={MIGRATION_BUNDLE_MARKER}>
+        <Outlet />
+      </div>
     </MigrationClientContext>
   )
 }
@@ -56,7 +47,6 @@ function MigrateArea() {
 const PAGES: { path: string; title: string; component: () => ReactNode }[] = [
   { path: "/", title: "Migrate from AWS", component: ResumePage },
   { path: "connect", title: "Connect", component: ConnectPage },
-  { path: "aws-stack", title: "Quick create stack", component: AwsStackPage },
   { path: "discover", title: "Discover", component: DiscoverPage },
   { path: "run", title: "Migrate", component: RunPage },
   { path: "result", title: "Cut over", component: ResultPage },

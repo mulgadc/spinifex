@@ -23,7 +23,7 @@ export interface Connection {
   CreateStackUrl: string
   // The name the console saves the connection's template under.
   TemplateFileName: string
-  // Mock only: the stand-in AWS page plays the stack creation.
+  // Set only by the test fake of the stack setup.
   SetupStage?: "waiting-for-stack" | "stack-creating" | "verifying"
   // Bound by the first successful verification, from the connection code.
   AwsAccountId?: string
@@ -269,7 +269,7 @@ export interface WorkloadCheck {
   Detail: string
 }
 
-export interface SpikeVolume {
+export interface SampleVolume {
   SourceVolumeId: string
   SourceSnapshotId: string
   Name: string
@@ -289,7 +289,7 @@ export interface SpikeVolume {
   ImageName?: string
 }
 
-export interface SpikeFixture {
+export interface SampleFixture {
   Source: {
     AwsAccountId: string
     Region: string
@@ -300,7 +300,7 @@ export interface SpikeFixture {
   Resources: AssessedResource[]
   Links: ResourceLink[]
   Verdict: { Verdict: Verdict; Banner: string }
-  Volumes: SpikeVolume[]
+  Volumes: SampleVolume[]
   Bucket: {
     SourceBucket: string
     TargetBucket: string

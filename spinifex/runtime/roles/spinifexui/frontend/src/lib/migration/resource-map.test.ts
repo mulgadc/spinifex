@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest"
 
 import { buildResourceMap, displayName, linksOf } from "./resource-map"
-import { SPIKE_FIXTURE } from "./spike-fixture"
+import { SAMPLE_FIXTURE } from "./sample-fixture.test-utils"
 
-const { Resources, Links } = SPIKE_FIXTURE
+const { Resources, Links } = SAMPLE_FIXTURE
 const model = buildResourceMap(Resources, Links)
 
 const members = model.vpcs.flatMap((v) =>
@@ -22,7 +22,7 @@ describe("buildResourceMap", () => {
   })
 
   it("attaches each volume to its instance by device", () => {
-    const db = members.find((m) => displayName(m.resource) === "spinny-db-1")
+    const db = members.find((m) => displayName(m.resource) === "shop-db-1")
 
     expect(db?.volumes.map((v) => v.device)).toStrictEqual([
       "/dev/sda1 (root)",

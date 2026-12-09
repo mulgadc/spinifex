@@ -5,13 +5,13 @@ import { ErrorBanner } from "@/components/error-banner"
 import { Button } from "@/components/ui/button"
 import type { MigrationFlow, StepId } from "@/lib/migration/flow"
 
-import { useResetMock } from "./client"
+import { useStartOver } from "./client"
 import { useMigrateNavigate } from "./links"
-import { MockBadge } from "./mock-banner"
+import { LiveBadge } from "./live-badge"
 import { StepList } from "./step-list"
 import { useMigrationFlow } from "./use-flow"
 
-// The frame of every migration step: title, steps and the mock marker, then
+// The frame of every migration step: title, steps and the live marker, then
 // the step once the current migration has loaded.
 export function MigratePage({
   step,
@@ -21,7 +21,7 @@ export function MigratePage({
   children: (flow: MigrationFlow) => ReactNode
 }) {
   const { flow, isPending, error } = useMigrationFlow()
-  const reset = useResetMock()
+  const startOver = useStartOver()
   const navigate = useMigrateNavigate()
 
   return (
@@ -31,12 +31,12 @@ export function MigratePage({
           <h1 className="text-2xl font-semibold tracking-tight">
             Migrate from AWS
           </h1>
-          <MockBadge live={step !== "result"} />
+          {step !== "result" && <LiveBadge />}
           <Button
-            data-testid="reset-mock"
+            data-testid="start-over"
             title="Ends the Spinifex side of the connection. Delete the stack in AWS to remove its access."
             onClick={async () => {
-              await reset()
+              await startOver()
               navigate("/migrate/connect")
             }}
             size="xs"

@@ -164,7 +164,7 @@ func TestServiceCreate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, r.ConnectionID, again.ConnectionID, "a repeated client token returns the first connection")
 
-	other, err := svc.Create(ctx, "000000000002", "aws-account", "tok-1")
+	other, err := svc.Create(ctx, "444455556666", "aws-account", "tok-1")
 	require.NoError(t, err)
 	assert.NotEqual(t, r.ConnectionID, other.ConnectionID, "a token is scoped to its account")
 
@@ -172,7 +172,7 @@ func TestServiceCreate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, list, 1)
 
-	_, err = svc.Parameters(ctx, "000000000002", r.ConnectionID)
+	_, err = svc.Parameters(ctx, "444455556666", r.ConnectionID)
 	require.ErrorIs(t, err, connect.ErrNotFound, "another account cannot read the parameters")
 
 	_, err = svc.Create(ctx, testSpinifexAccount, "  ", "")

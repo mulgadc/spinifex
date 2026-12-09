@@ -14,7 +14,7 @@ import {
   recordBuild,
   STAMP_PATH,
 } from "./build-flags"
-import { MOCK_STORAGE_KEY } from "./src/lib/migration/mock-client"
+import { MIGRATION_BUNDLE_MARKER } from "./src/lib/migration/flow"
 
 let dir = ""
 
@@ -129,6 +129,6 @@ describe("build flags", () => {
       "utf-8",
     )
 
-    expect(guard).toContain(`SENTINEL=${MOCK_STORAGE_KEY}\n`)
+    expect(guard).toContain(`SENTINEL=${MIGRATION_BUNDLE_MARKER}\n`)
   })
 })

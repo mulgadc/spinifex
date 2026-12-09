@@ -1,7 +1,7 @@
 import { SignedFetchError } from "@/lib/signed-fetch"
 
-import type { MigrationClient } from "./client"
-import { SPIKE_FIXTURE } from "./spike-fixture"
+import type { CopyTaskActions, MigrationClient } from "./client"
+import { SAMPLE_FIXTURE } from "./sample-fixture.test-utils"
 import type {
   AssessedResource,
   Assessment,
@@ -15,11 +15,11 @@ import type {
   MigrationRun,
   PlannedResource,
   ResourceStatus,
-  SpikeFixture,
-  Verdict,
+  SampleFixture,
   VolumeCopy,
   WorkloadCheck,
 } from "./types"
+import { isVerdictReady } from "./verdict"
 
 export const CONNECTION_CODE_PREFIX = "spxmig1."
 
@@ -27,7 +27,7 @@ export const CONNECTION_CODE_PREFIX = "spxmig1."
 // customer created the stack.
 export const MOCK_STACK_CHANNEL = "spinifex-migration-mock-stack"
 
-// Job lengths, shortened from the spike so one walkthrough takes about a minute.
+// Job lengths, shortened so one walkthrough takes about a minute.
 export const STACK_CREATE_MS = 6000
 export const VERIFY_MS = 2000
 export const DISCOVERY_MS = 8000
@@ -42,7 +42,7 @@ const FINAL_PASS_SCALE = 0.1
 // The share of blocks that changed on AWS between the two passes.
 const FINAL_PASS_BLOCKS = 0.04
 
-// The footprint that the spike measured for a copied volume.
+// The footprint measured for a copied volume.
 const FOOTPRINT = 1.3
 const TARGET_FREE_GIB = 129
 const MAX_RESULTS = 100
@@ -104,17 +104,18 @@ type KeyValueStore = Pick<Storage, "getItem" | "setItem" | "removeItem">
 export interface MockOptions {
   now?: () => number
   storage?: KeyValueStore
-  fixture?: SpikeFixture
+  fixture?: SampleFixture
 }
 
-export type MockMigrationClient = MigrationClient & {
-  reset: () => void
-  // Stands in for the stack's upload of its ARNs, which AWS does in the real flow.
-  stackCreated: (connectionId: string) => void
-  // Copies a connection that the backend owns, so that the later mocked
-  // steps can run from it.
-  adoptConnection: (connection: Connection) => void
-}
+export type MockMigrationClient = MigrationClient &
+  CopyTaskActions & {
+    reset: () => void
+    // Stands in for the stack's upload of its ARNs, which AWS does in the real flow.
+    stackCreated: (connectionId: string) => void
+    // Copies a connection that the backend owns, so that the later mocked
+    // steps can run from it.
+    adoptConnection: (connection: Connection) => void
+  }
 
 function emptyState(): MockState {
   return {
@@ -252,7 +253,7 @@ function mockTemplate(connectionId: string, region?: string) {
 
   return {
     TemplateBody: [
-      "# Mock template from the Spinifex console preview. Do not create it in AWS.",
+      "# Mock template from the test fake. Do not create it in AWS.",
       'AWSTemplateFormatVersion: "2010-09-09"',
       "Resources: {}",
       "",
@@ -271,9 +272,9 @@ export function sampleConnectionCode(
   accounts?: { anchor: string; roles: string },
   options?: { discoveryOnly?: boolean; discoveryRole?: string },
 ): string {
-  const anchor = accounts?.anchor ?? SPIKE_FIXTURE.Source.AwsAccountId
-  const roles = accounts?.roles ?? SPIKE_FIXTURE.Source.AwsAccountId
-  const region = SPIKE_FIXTURE.Source.Region
+  const anchor = accounts?.anchor ?? SAMPLE_FIXTURE.Source.AwsAccountId
+  const roles = accounts?.roles ?? SAMPLE_FIXTURE.Source.AwsAccountId
+  const region = SAMPLE_FIXTURE.Source.Region
 
   const body: CodeBody = {
     Region: region,
@@ -322,7 +323,7 @@ function arnAccount(arn: string): string {
   return arn.split(":")[4] ?? ""
 }
 
-function forecast(fixture: SpikeFixture): Assessment["CapacityForecast"] {
+function forecast(fixture: SampleFixture): Assessment["CapacityForecast"] {
   const instances = fixture.Resources.filter((r) => r.Kind === "instance")
 
   const sizes = instances.map(
@@ -353,9 +354,9 @@ function countBy(resources: AssessedResource[]): Map<string, number> {
   return counts
 }
 
-function differencesMarkdown(fixture: SpikeFixture): string {
+function differencesMarkdown(fixture: SampleFixture): string {
   const lines = [
-    "> Mock output from the Spinifex console preview. It is not a generated bundle.",
+    "> Mock output from the test fake. It is not a generated bundle.",
     "",
     "# DIFFERENCES",
     "",
@@ -381,7 +382,7 @@ function differencesMarkdown(fixture: SpikeFixture): string {
   return lines.join("\n")
 }
 
-function bundleSample(fixture: SpikeFixture): string {
+function bundleSample(fixture: SampleFixture): string {
   const imports = fixture.Volumes.filter((v) => !v.Root)
     .map(
       (v) =>
@@ -390,7 +391,7 @@ function bundleSample(fixture: SpikeFixture): string {
     .join("\n\n")
 
   return [
-    "# Mock output from the Spinifex console preview. It is not a generated bundle.",
+    "# Mock output from the test fake. It is not a generated bundle.",
     "# A real bundle is a Terraform project: providers.tf, main.tf, variables.tf,",
     "# imports.tf, README.md and DIFFERENCES.md.",
     "",
@@ -449,7 +450,7 @@ function slug(name: string): string {
 
 // The generated project: every resource except the source image and the root
 // volumes, which become the copied images. Copied data is imported.
-export function plannedResources(fixture: SpikeFixture): PlannedResource[] {
+export function plannedResources(fixture: SampleFixture): PlannedResource[] {
   const roots = new Set(
     fixture.Volumes.filter((v) => v.Root).map((v) => v.SourceVolumeId),
   )
@@ -479,20 +480,19 @@ export function plannedResources(fixture: SpikeFixture): PlannedResource[] {
     })
 }
 
-function copyDurationMs(fixture: SpikeFixture): number {
+function copyDurationMs(fixture: SampleFixture): number {
   return Math.max(
     S3_COPY_MS,
     ...fixture.Volumes.map((v) => v.Seconds * 1000 * COPY_SCALE),
   )
 }
 
-const MOCK_ENDPOINT = "spinny-shop-7c41e2d09b.elb.spx3.net"
+const MOCK_ENDPOINT = "shop-7c41e2d09b.elb.spx3.net"
 
 function copyResultsJson(task: CopyTask): string {
   return JSON.stringify(
     {
-      _comment:
-        "Mock output from the Spinifex console preview. Do not use it with tofu.",
+      _comment: "Mock output from the test fake. Do not use it with tofu.",
       copied_volume_ids: Object.fromEntries(
         task.Volumes.filter((v) => !v.Root).map((v) => [
           v.TargetAddress,
@@ -521,7 +521,7 @@ export function createMockMigrationClient(
 ): MockMigrationClient {
   const now = options.now ?? Date.now
   const { storage } = options
-  const fixture = options.fixture ?? SPIKE_FIXTURE
+  const fixture = options.fixture ?? SAMPLE_FIXTURE
   let state = loadState(storage)
 
   function save() {
@@ -602,7 +602,7 @@ export function createMockMigrationClient(
 
   function bundleView(stored: StoredBundle): Bundle {
     const done = fraction(now() - stored.CreatedAt, BUNDLE_MS)
-    const base = `${stored.TargetBucketS3Uri.replace(/\/+$/u, "")}/spinny-shop-${stored.BundleId}`
+    const base = `${stored.TargetBucketS3Uri.replace(/\/+$/u, "")}/shop-${stored.BundleId}`
 
     const bundle: Bundle = {
       BundleId: stored.BundleId,
@@ -727,7 +727,7 @@ export function createMockMigrationClient(
     }
 
     if (succeeded) {
-      task.ResultsS3Uri = `s3://spinny-shop-migration/${stored.CopyTaskId}/copy-results.auto.tfvars.json`
+      task.ResultsS3Uri = `s3://shop-migration/${stored.CopyTaskId}/copy-results.auto.tfvars.json`
     }
 
     return task
@@ -1192,7 +1192,7 @@ export function createMockMigrationClient(
       }
 
       return await Promise.resolve({
-        FileName: "spinny-shop-bundle-sample.txt",
+        FileName: "shop-bundle-sample.txt",
         Body: textBlob(bundleSample(fixture)),
       })
     },
@@ -1280,7 +1280,7 @@ export function createMockMigrationClient(
 
       assessment.Bundles.push({
         BundleId: bundleId,
-        TargetBucketS3Uri: "s3://spinny-shop-migration/",
+        TargetBucketS3Uri: "s3://shop-migration/",
         CreatedAt: created,
         Token: ClientToken,
       })
@@ -1360,8 +1360,4 @@ export function createMockMigrationClient(
   }
 
   return client
-}
-
-export function isVerdictReady(verdict: Verdict | undefined): boolean {
-  return verdict === "ready" || verdict === "ready-with-differences"
 }

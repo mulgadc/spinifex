@@ -1,4 +1,4 @@
-import { currentFlow, useLocalFlow } from "@/lib/migration/flow"
+import { currentFlow } from "@/lib/migration/flow"
 import {
   useAssessments,
   useConnections,
@@ -9,14 +9,12 @@ export function useMigrationFlow() {
   const connections = useConnections()
   const assessments = useAssessments()
   const migrations = useMigrations()
-  const local = useLocalFlow()
 
   return {
     flow: currentFlow(
       connections.data ?? [],
       assessments.data ?? [],
       migrations.data ?? [],
-      local,
     ),
     isPending:
       connections.isPending || assessments.isPending || migrations.isPending,

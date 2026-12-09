@@ -11,8 +11,6 @@ import type {
   AssessedResource,
   Assessment,
   Connection,
-  CopyTask,
-  CreateCopyTaskInput,
   GenerateBundleInput,
   StartAssessmentInput,
   MigrationRun,
@@ -41,7 +39,6 @@ export const migrationKeys = {
   assessments: ["migration", "assessments"] as const,
   results: (id: string, stage: string) =>
     ["migration", "assessments", id, "results", stage] as const,
-  copyTasks: ["migration", "copy-tasks"] as const,
   migrations: ["migration", "runs"] as const,
   checks: (id: string) => ["migration", "checks", id] as const,
 }
@@ -72,10 +69,6 @@ export function connectionsQueryOptions(client: MigrationClient) {
 
       return newestFirst(connections)
     },
-    // Only the mock's stand-in stack turns a connection active by itself; a
-    // real one turns active when the customer pastes the code.
-    refetchInterval: (query) =>
-      query.state.data?.[0]?.SetupStage === undefined ? false : POLL_MS,
   })
 }
 
@@ -102,28 +95,6 @@ export function assessmentsQueryOptions(client: MigrationClient) {
       )
         ? POLL_MS
         : false,
-  })
-}
-
-export function copyTasksQueryOptions(client: MigrationClient) {
-  return queryOptions({
-    queryKey: migrationKeys.copyTasks,
-    queryFn: async () => {
-      const tasks: CopyTask[] = []
-      let nextToken: string | undefined
-
-      do {
-        // oxlint-disable-next-line no-await-in-loop
-        const page = await client.DescribeCopyTasks({ NextToken: nextToken })
-
-        tasks.push(...page.CopyTasks)
-        nextToken = page.NextToken
-      } while (nextToken)
-
-      return newestFirst(tasks)
-    },
-    refetchInterval: (query) =>
-      query.state.data?.some((t) => running(t.Status)) ? POLL_MS : false,
   })
 }
 
@@ -184,10 +155,6 @@ export function useConnections() {
 
 export function useAssessments() {
   return useQuery(assessmentsQueryOptions(useMigrationClient()))
-}
-
-export function useCopyTasks() {
-  return useQuery(copyTasksQueryOptions(useMigrationClient()))
 }
 
 // The results change only when the job moves to its next stage, so the stage
@@ -345,31 +312,6 @@ export function useGenerateBundle() {
         ...input,
         ClientToken: crypto.randomUUID(),
       }),
-    onSuccess: invalidate,
-  })
-}
-
-export function useCreateCopyTask() {
-  const client = useMigrationClient()
-  const invalidate = useInvalidate()
-
-  return useMutation({
-    mutationFn: async (input: Omit<CreateCopyTaskInput, "ClientToken">) =>
-      await client.CreateCopyTask({
-        ...input,
-        ClientToken: crypto.randomUUID(),
-      }),
-    onSuccess: invalidate,
-  })
-}
-
-export function useCancelCopyTask() {
-  const client = useMigrationClient()
-  const invalidate = useInvalidate()
-
-  return useMutation({
-    mutationFn: async (copyTaskId: string) =>
-      await client.CancelCopyTask({ CopyTaskId: copyTaskId }),
     onSuccess: invalidate,
   })
 }

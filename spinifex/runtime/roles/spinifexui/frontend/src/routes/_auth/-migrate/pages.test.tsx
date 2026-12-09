@@ -18,9 +18,9 @@ import {
   sampleConnectionCode,
   STACK_CREATE_MS,
   VERIFY_MS,
-} from "@/lib/migration/mock-client"
+} from "@/lib/migration/mock-client.test-utils"
 import { MigrationClientContext } from "@/lib/migration/queries"
-import { SPIKE_FIXTURE } from "@/lib/migration/spike-fixture"
+import { SAMPLE_FIXTURE } from "@/lib/migration/sample-fixture.test-utils"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
 import { CONNECT_INSTRUCTIONS, ConnectPage, ROLES_NOTE } from "./connect-page"
@@ -45,7 +45,7 @@ function renderPage(page: ReactElement) {
 
 async function connected(): Promise<string> {
   const { Connection } = await client.CreateConnection({
-    Name: "spinny-shop",
+    Name: "shop",
     ClientToken: "conn",
   })
 
@@ -116,7 +116,7 @@ describe("migration pages", () => {
     it("keeps the console steps in the fallback", async () => {
       const user = userEvent.setup()
 
-      await client.CreateConnection({ Name: "spinny-shop", ClientToken: "c" })
+      await client.CreateConnection({ Name: "shop", ClientToken: "c" })
       renderPage(<ConnectPage />)
       await user.click(
         await screen.findByText("Use the CloudFormation console instead"),
@@ -130,7 +130,7 @@ describe("migration pages", () => {
     it("shows the reason when the code is refused", async () => {
       const user = userEvent.setup()
 
-      await client.CreateConnection({ Name: "spinny-shop", ClientToken: "c" })
+      await client.CreateConnection({ Name: "shop", ClientToken: "c" })
       renderPage(<ConnectPage />)
 
       await user.type(
@@ -150,7 +150,7 @@ describe("migration pages", () => {
       const user = userEvent.setup()
 
       const { Connection } = await client.CreateConnection({
-        Name: "spinny-shop",
+        Name: "shop",
         ClientToken: "c",
       })
 
@@ -164,7 +164,7 @@ describe("migration pages", () => {
       const card = await screen.findByTestId("connected")
 
       expect(card).toHaveTextContent(
-        `${SPIKE_FIXTURE.Source.AwsAccountId.replaceAll(/(?<group>\d{4})(?=\d)/gu, "$<group>-")}, ${SPIKE_FIXTURE.Source.Region}`,
+        `${SAMPLE_FIXTURE.Source.AwsAccountId.replaceAll(/(?<group>\d{4})(?=\d)/gu, "$<group>-")}, ${SAMPLE_FIXTURE.Source.Region}`,
       )
       expect(screen.getByTestId("live-badge")).toBeInTheDocument()
 
@@ -212,7 +212,7 @@ describe("migration pages", () => {
 
       const map = await screen.findByTestId("resource-map")
 
-      expect(within(map).getAllByText("spinny-vpc").length).toBeGreaterThan(0)
+      expect(within(map).getAllByText("shop-vpc").length).toBeGreaterThan(0)
       expect(
         within(map).getAllByText("Supported with differences").length,
       ).toBeGreaterThan(0)
@@ -228,7 +228,7 @@ describe("migration pages", () => {
       renderPage(<RunPage />)
 
       const ebs = await screen.findByTestId("ebs-card")
-      const data = SPIKE_FIXTURE.Volumes.find((v) => !v.Root)
+      const data = SAMPLE_FIXTURE.Volumes.find((v) => !v.Root)
 
       if (!data) {
         throw new Error("the fixture has no data volume")
@@ -292,7 +292,7 @@ describe("migration pages", () => {
   })
 
   describe("ResultPage", () => {
-    it("shows the endpoint and the cutover checklist", async () => {
+    it("shows the endpoint and that the cutover is not available yet", async () => {
       const id = await assessed()
 
       await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
@@ -301,13 +301,12 @@ describe("migration pages", () => {
 
       await expect(screen.findByTestId("endpoint")).resolves.toBeInTheDocument()
 
-      const checklist = screen.getByTestId("cutover-card")
+      const card = screen.getByTestId("cutover-card")
 
       expect(
-        within(checklist).getByText(/Final data sync/u),
+        within(card).getByText(/Cutover is not available yet/u),
       ).toBeInTheDocument()
-      expect(within(checklist).getByText(/Switch DNS/u)).toBeInTheDocument()
-      expect(within(checklist).getByText(/Retire AWS/u)).toBeInTheDocument()
+      expect(screen.queryByText(/Mark done/u)).not.toBeInTheDocument()
     })
   })
 })

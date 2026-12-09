@@ -12,8 +12,8 @@ import {
   sampleConnectionCode,
   STACK_CREATE_MS,
   VERIFY_MS,
-} from "./mock-client"
-import { SPIKE_FIXTURE } from "./spike-fixture"
+} from "./mock-client.test-utils"
+import { SAMPLE_FIXTURE } from "./sample-fixture.test-utils"
 
 const ROLE = "arn:aws:iam::000000000000:role/spinifex-migration-copy"
 
@@ -48,7 +48,7 @@ async function copyTaskOf(id: string) {
 
 async function connected(): Promise<string> {
   const { Connection } = await client.CreateConnection({
-    Name: "spinny-shop",
+    Name: "shop",
     ClientToken: "conn-token",
   })
 
@@ -89,8 +89,8 @@ describe("createMockMigrationClient", () => {
       expect(Connections[0]).toMatchObject({
         ConnectionId: id,
         Status: "active",
-        AwsAccountId: SPIKE_FIXTURE.Source.AwsAccountId,
-        Region: SPIKE_FIXTURE.Source.Region,
+        AwsAccountId: SAMPLE_FIXTURE.Source.AwsAccountId,
+        Region: SAMPLE_FIXTURE.Source.Region,
       })
     })
 
@@ -247,8 +247,8 @@ describe("createMockMigrationClient", () => {
         Stage: "complete",
         Status: "succeeded",
         Progress: 100,
-        Verdict: SPIKE_FIXTURE.Verdict.Verdict,
-        VerdictBanner: SPIKE_FIXTURE.Verdict.Banner,
+        Verdict: SAMPLE_FIXTURE.Verdict.Verdict,
+        VerdictBanner: SAMPLE_FIXTURE.Verdict.Banner,
       })
     })
 
@@ -287,7 +287,7 @@ describe("createMockMigrationClient", () => {
 
       expect(rest.NextToken).toBeUndefined()
       expect(first.Resources.length + rest.Resources.length).toBe(
-        SPIKE_FIXTURE.Resources.length,
+        SAMPLE_FIXTURE.Resources.length,
       )
     })
 
@@ -302,7 +302,7 @@ describe("createMockMigrationClient", () => {
 
       const generate = client.GenerateBundle({
         AssessmentId,
-        TargetBucketS3Uri: "s3://spinny-shop-migration",
+        TargetBucketS3Uri: "s3://shop-migration",
         Mappings: NO_MAPPINGS,
         ClientToken: "b",
       })
@@ -317,7 +317,7 @@ describe("createMockMigrationClient", () => {
       client = createMockMigrationClient({
         now: () => clock,
         fixture: {
-          ...SPIKE_FIXTURE,
+          ...SAMPLE_FIXTURE,
           Verdict: { Verdict: "blocked", Banner: "Blocked." },
         },
       })
@@ -326,7 +326,7 @@ describe("createMockMigrationClient", () => {
 
       const generate = client.GenerateBundle({
         AssessmentId: id,
-        TargetBucketS3Uri: "s3://spinny-shop-migration",
+        TargetBucketS3Uri: "s3://shop-migration",
         Mappings: NO_MAPPINGS,
         ClientToken: "b",
       })
@@ -342,7 +342,7 @@ describe("createMockMigrationClient", () => {
 
       await client.GenerateBundle({
         AssessmentId: id,
-        TargetBucketS3Uri: "s3://spinny-shop-migration/",
+        TargetBucketS3Uri: "s3://shop-migration/",
         Mappings: NO_MAPPINGS,
         ClientToken: "b",
       })
@@ -355,7 +355,7 @@ describe("createMockMigrationClient", () => {
 
       expect(bundle?.Status).toBe("succeeded")
       expect(bundle?.DifferencesS3Uri).toMatch(
-        /^s3:\/\/spinny-shop-migration\/spinny-shop-bndl-\w+\/DIFFERENCES\.md$/u,
+        /^s3:\/\/shop-migration\/shop-bndl-\w+\/DIFFERENCES\.md$/u,
       )
 
       const differences = await client.GetBundleObject({
@@ -403,7 +403,7 @@ describe("createMockMigrationClient", () => {
       }
 
       expect(done?.Buckets[0]?.ObjectsCopied).toBe(
-        SPIKE_FIXTURE.Bucket.ObjectsTotal,
+        SAMPLE_FIXTURE.Bucket.ObjectsTotal,
       )
 
       const results = await client.GetBundleObject({
@@ -493,7 +493,7 @@ describe("createMockMigrationClient", () => {
   describe("automatic connect", () => {
     it("binds the account only after the stack exists and is verified", async () => {
       const { Connection } = await client.CreateConnection({
-        Name: "spinny-shop",
+        Name: "shop",
         ClientToken: "auto",
       })
 
@@ -514,7 +514,7 @@ describe("createMockMigrationClient", () => {
       await expect(connectionsOf(client)).resolves.toMatchObject([
         {
           Status: "active",
-          AwsAccountId: SPIKE_FIXTURE.Source.AwsAccountId,
+          AwsAccountId: SAMPLE_FIXTURE.Source.AwsAccountId,
         },
       ])
     })
@@ -575,7 +575,7 @@ describe("createMockMigrationClient", () => {
       tick(3_600_000)
 
       const done = await runOf()
-      const planned = plannedResources(SPIKE_FIXTURE)
+      const planned = plannedResources(SAMPLE_FIXTURE)
 
       expect(done).toMatchObject({ Status: "succeeded", Phase: "complete" })
       expect(done?.Applied.map((r) => r.Address)).toStrictEqual(

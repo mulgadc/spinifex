@@ -35,6 +35,6 @@ describe("registerMigrationRoutes", () => {
       childrenOf(after.at(-1) ?? auth).map((route): unknown =>
         "path" in route.options ? route.options.path : "",
       ),
-    ).toStrictEqual(["/", "connect", "aws-stack", "discover", "run", "result"])
+    ).toStrictEqual(["/", "connect", "discover", "run", "result"])
   })
 })

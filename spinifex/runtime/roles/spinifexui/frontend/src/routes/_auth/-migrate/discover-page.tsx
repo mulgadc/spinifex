@@ -11,13 +11,13 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { isVerdictReady } from "@/lib/migration/mock-client"
 import {
   useAssessmentResults,
   useStartAssessment,
 } from "@/lib/migration/queries"
 import { buildResourceMap, mapOrder } from "@/lib/migration/resource-map"
 import type { Assessment, Connection } from "@/lib/migration/types"
+import { isVerdictReady } from "@/lib/migration/verdict"
 
 import { useMigrateNavigate } from "./-components/links"
 import { MigratePage } from "./-components/migrate-page"
@@ -78,7 +78,7 @@ function StartCard({
               onChange={(e) => {
                 setSelector(e.target.value)
               }}
-              placeholder="Project=spinny-outfitters"
+              placeholder="Key=Value, e.g. Project=my-app"
               value={selector}
               variant="code"
             />
@@ -102,7 +102,7 @@ function StartCard({
           <button
             aria-disabled
             className="w-fit cursor-default text-xs text-muted-foreground"
-            title="Shown only. The preview does not upload a bundle."
+            title="Uploading an IaC bundle is not available yet."
             type="button"
           >
             Already have Terraform? Upload an IaC bundle

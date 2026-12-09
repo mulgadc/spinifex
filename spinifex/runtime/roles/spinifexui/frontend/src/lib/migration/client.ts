@@ -57,6 +57,7 @@ export interface AssessmentActions {
   GenerateBundle: (input: GenerateBundleInput) => Promise<{ BundleId: string }>
 }
 
+// The cutover is not available yet; only the test fake implements this.
 export interface CopyTaskActions {
   CreateCopyTask: (
     input: CreateCopyTaskInput,
@@ -94,30 +95,5 @@ export interface WorkloadReads {
 
 export type MigrationClient = ConnectionActions &
   AssessmentActions &
-  CopyTaskActions &
   MigrationRunActions &
   WorkloadReads
-
-// A group moves to the backend whole, so a record and the reads that follow
-// it always reach the same store.
-export interface RealGroups {
-  connection?: ConnectionActions
-  assessment?: AssessmentActions
-  copyTask?: CopyTaskActions
-  migration?: MigrationRunActions
-  workload?: WorkloadReads
-}
-
-export function createMigrationClient(
-  mock: MigrationClient,
-  real: RealGroups,
-): MigrationClient {
-  return {
-    ...mock,
-    ...real.connection,
-    ...real.assessment,
-    ...real.copyTask,
-    ...real.migration,
-    ...real.workload,
-  }
-}

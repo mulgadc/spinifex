@@ -79,12 +79,12 @@ func TestStoreRoundTrip(t *testing.T) {
 	ctx := t.Context()
 
 	require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: "asmt-1", AccountID: "000000000001", Status: StatusRunning}))
-	require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: "asmt-2", AccountID: "000000000002", Status: StatusRunning}))
+	require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: "asmt-2", AccountID: "444455556666", Status: StatusRunning}))
 	got, err := st.ListAssessments(ctx, "000000000001")
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "asmt-1", got[0].AssessmentID)
-	_, err = st.GetAssessment(ctx, "000000000002", "asmt-1")
+	_, err = st.GetAssessment(ctx, "444455556666", "asmt-1")
 	require.ErrorIs(t, err, ErrNotFound)
 
 	require.NoError(t, st.PutProject(ctx, "000000000001", "mig-1", map[string][]byte{"main.tf": []byte("x")}))
@@ -141,7 +141,7 @@ func TestStateFileAttrs(t *testing.T) {
 }
 
 func TestSanitizeName(t *testing.T) {
-	assert.Equal(t, "spinny-web-1", sanitizeName("spinny web/1"))
+	assert.Equal(t, "shop-web-1", sanitizeName("shop web/1"))
 	assert.Equal(t, "instance", sanitizeName(""))
 }
 

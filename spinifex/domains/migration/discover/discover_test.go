@@ -11,26 +11,26 @@ import (
 
 const webUserData = `#!/bin/bash
 set -euo pipefail
-cat > /etc/spinny/shop.json <<'JSON'
+cat > /etc/shop/shop.json <<'JSON'
 {"platform":"AWS","s3_endpoint":"","db_password":"secret-value","db_host":"10.50.10.71"}
 JSON
-cat > /etc/systemd/system/spinny-shop.service <<'UNIT'
+cat > /etc/systemd/system/shop-web.service <<'UNIT'
 [Unit]
 UNIT
 systemctl disable --now postgresql || true
 systemctl daemon-reload
-systemctl enable spinny-shop.service
-systemctl restart spinny-shop.service
-systemctl start --no-block spinny-db-setup.service
+systemctl enable shop-web.service
+systemctl restart shop-web.service
+systemctl start --no-block shop-db-setup.service
 `
 
 func TestReadUserDataHintsKeepsKeysNotValues(t *testing.T) {
 	h := discover.ReadUserDataHints([]byte(webUserData))
 	require.True(t, h.Present)
 	require.Len(t, h.ConfigFiles, 1)
-	assert.Equal(t, "/etc/spinny/shop.json", h.ConfigFiles[0].Path)
+	assert.Equal(t, "/etc/shop/shop.json", h.ConfigFiles[0].Path)
 	assert.Equal(t, []string{"db_host", "db_password", "platform", "s3_endpoint"}, h.ConfigFiles[0].Keys)
-	assert.Equal(t, []string{"spinny-shop.service", "spinny-db-setup.service"}, h.Units)
+	assert.Equal(t, []string{"shop-web.service", "shop-db-setup.service"}, h.Units)
 	assert.NotContains(t, h.ConfigFiles[0].Keys, "secret-value")
 }
 
@@ -51,7 +51,7 @@ func TestParseSelector(t *testing.T) {
 
 func TestAssessShopIsReadyWithDifferences(t *testing.T) {
 	m := discovertest.Shop()
-	s := discover.Assess(m, discover.Destination{AccountID: "000000000002", AvailabilityZones: []string{"ap-southeast-2a"}})
+	s := discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
 	assert.Equal(t, discover.VerdictReadyWithChanges, s.Verdict)
 	assert.Zero(t, s.Counts[discover.StatusNotSupported])
 	assert.Equal(t, "ap-southeast-2a", s.AZMap["ap-southeast-2a"])
@@ -93,8 +93,8 @@ func TestAssessMapsMissingAZToFirstTargetAZ(t *testing.T) {
 
 func TestAssessRewritesMappedCidr(t *testing.T) {
 	m := discovertest.Shop()
-	discover.Assess(m, discover.Destination{AvailabilityZones: []string{"ap-southeast-2a"}, CidrMap: map[string]string{"203.0.113.7/32": "192.168.1.33/32"}})
+	discover.Assess(m, discover.Destination{AvailabilityZones: []string{"ap-southeast-2a"}, CidrMap: map[string]string{"203.0.113.7/32": "198.51.100.33/32"}})
 	r := m.ByID()["sgr-1"]
 	assert.Equal(t, discover.StatusWithDifferences, r.Status)
-	assert.Contains(t, r.Differences[0], "192.168.1.33/32")
+	assert.Contains(t, r.Differences[0], "198.51.100.33/32")
 }

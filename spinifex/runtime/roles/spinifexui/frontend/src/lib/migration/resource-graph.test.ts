@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest"
 
 import { buildResourceGraph, CARD_HEIGHT, CARD_WIDTH } from "./resource-graph"
 import { buildResourceMap, displayName } from "./resource-map"
-import { SPIKE_FIXTURE } from "./spike-fixture"
+import { SAMPLE_FIXTURE } from "./sample-fixture.test-utils"
 
-const { Resources, Links } = SPIKE_FIXTURE
+const { Resources, Links } = SAMPLE_FIXTURE
 const model = buildResourceMap(Resources, Links)
 
 const wide = buildResourceGraph(model, Links, false)
@@ -27,8 +27,8 @@ describe("buildResourceGraph", () => {
   })
 
   it("puts the subnet with an internet route first", () => {
-    const first = wide.places.get(idOf("spinny-public-a"))
-    const second = wide.places.get(idOf("spinny-private-a"))
+    const first = wide.places.get(idOf("shop-public-a"))
+    const second = wide.places.get(idOf("shop-private-a"))
 
     expect(first?.x).toBeLessThan(second?.x ?? 0)
   })
@@ -41,21 +41,19 @@ describe("buildResourceGraph", () => {
           (e.b === idOf(a) && e.a === idOf(b)),
       )
 
-    expect(has("spinny-db-1", "spinny-db-data")).toBeTruthy()
-    expect(has("spinny-shop-nlb", "spinny-web-2")).toBeTruthy()
-    expect(has("spinny-nat", "spinny-nat-eip")).toBeTruthy()
-    expect(has("spinny-public-a", "spinny-igw")).toBeTruthy()
+    expect(has("shop-db-1", "shop-db-data")).toBeTruthy()
+    expect(has("shop-nlb", "shop-web-2")).toBeTruthy()
+    expect(has("shop-nat", "shop-nat-eip")).toBeTruthy()
+    expect(has("shop-public-a", "shop-igw")).toBeTruthy()
 
-    const route = wide.edges.find((e) => e.b === idOf("spinny-igw") && e.label)
+    const route = wide.edges.find((e) => e.b === idOf("shop-igw") && e.label)
 
     expect(route).toMatchObject({ label: "0.0.0.0/0", heavy: true })
-    expect(
-      wide.edges.find((e) => e.b === idOf("spinny-nat"))?.heavy,
-    ).toBeFalsy()
+    expect(wide.edges.find((e) => e.b === idOf("shop-nat"))?.heavy).toBeFalsy()
   })
 
   it("labels a volume's line with its device", () => {
-    const line = wide.edges.find((e) => e.b === idOf("spinny-db-data"))
+    const line = wide.edges.find((e) => e.b === idOf("shop-db-data"))
 
     expect(line?.label).toBe("/dev/sdf")
   })
@@ -85,11 +83,9 @@ describe("buildResourceGraph", () => {
   })
 
   it("encloses each subnet's cards in its box", () => {
-    const box = wide.boxes.find(
-      (b) => b.id === `box:${idOf("spinny-private-a")}`,
-    )
+    const box = wide.boxes.find((b) => b.id === `box:${idOf("shop-private-a")}`)
 
-    const card = wide.places.get(idOf("spinny-db-data"))
+    const card = wide.places.get(idOf("shop-db-data"))
 
     expect(box && card).toBeTruthy()
     expect(card?.x).toBeGreaterThan(box?.x ?? 0)

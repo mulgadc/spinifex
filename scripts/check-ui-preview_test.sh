@@ -16,7 +16,7 @@ echo "-- check-ui-preview.sh"
 mkdir -p "$TMP/clean/assets" "$TMP/marked" "$TMP/unmarked/assets"
 echo 'console.log("default")' >"$TMP/clean/assets/index.js"
 touch "$TMP/marked/PREVIEW-BUILD"
-echo 'sessionStorage.getItem("spinifex-migration-mock")' >"$TMP/unmarked/assets/register.js"
+echo 'el.setAttribute("data-area", "spinifex-migration-area")' >"$TMP/unmarked/assets/register.js"
 
 if "$CHECK" "$TMP/clean" 2>/dev/null; then pass "a default dist passes"; else fail "a default dist fails"; fi
 if "$CHECK" "$TMP/missing" 2>/dev/null; then pass "a missing dist passes"; else fail "a missing dist fails"; fi

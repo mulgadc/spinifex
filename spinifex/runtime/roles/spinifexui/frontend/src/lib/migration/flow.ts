@@ -1,7 +1,8 @@
-import { useSyncExternalStore } from "react"
-import { z } from "zod"
-
 import type { Assessment, Connection, MigrationRun } from "./types"
+
+// Marks the migration area in the DOM. scripts/check-ui-preview.sh looks for it
+// in a built dist/, where it appears only when the build flag is on.
+export const MIGRATION_BUNDLE_MARKER = "spinifex-migration-area"
 
 export const STEPS = [
   { id: "connect", label: "Connect", path: "/migrate/connect" },
@@ -12,25 +13,12 @@ export const STEPS = [
 
 export type StepId = (typeof STEPS)[number]["id"]
 
-export type MigratePath =
-  | "/migrate"
-  | "/migrate/aws-stack"
-  | (typeof STEPS)[number]["path"]
-
-export const CUTOVER_ITEMS = ["final-sync", "switch-dns", "retire-aws"] as const
-
-export type CutoverItem = (typeof CUTOVER_ITEMS)[number]
-
-// Cutover steps the customer confirms in the console, with no API action.
-export interface LocalFlow {
-  cutover: Partial<Record<CutoverItem, boolean>>
-}
+export type MigratePath = "/migrate" | (typeof STEPS)[number]["path"]
 
 export interface MigrationFlow {
   connection?: Connection
   assessment?: Assessment
   migration?: MigrationRun
-  local: LocalFlow
 }
 
 // The current migration is the newest connection and the newest records made
@@ -39,7 +27,6 @@ export function currentFlow(
   connections: Connection[],
   assessments: Assessment[],
   migrations: MigrationRun[],
-  local: LocalFlow,
 ): MigrationFlow {
   const [connection] = connections
 
@@ -53,7 +40,6 @@ export function currentFlow(
     migration: migrations.find(
       (m) => m.AssessmentId === assessment?.AssessmentId,
     ),
-    local,
   }
 }
 
@@ -65,7 +51,8 @@ export function stepsDone(flow: MigrationFlow): Record<StepId, boolean> {
     discover:
       assessment?.Status === "succeeded" && assessment.Verdict !== "blocked",
     migrate: flow.migration?.Status === "succeeded",
-    result: CUTOVER_ITEMS.every((item) => flow.local.cutover[item] === true),
+    // The cutover is not available yet, so this step is never done.
+    result: false,
   }
 }
 
@@ -92,63 +79,4 @@ export function currentStep(flow: MigrationFlow): (typeof STEPS)[number] {
   const done = stepsDone(flow)
 
   return STEPS.find((step) => !done[step.id]) ?? STEPS[3]
-}
-
-export const LOCAL_FLOW_KEY = "spinifex-migration-flow"
-const EMPTY: LocalFlow = { cutover: {} }
-const listeners = new Set<() => void>()
-let cached: { raw: string | null; value: LocalFlow } | undefined
-
-const localSchema = z.object({
-  cutover: z.partialRecord(z.enum(CUTOVER_ITEMS), z.boolean()),
-})
-
-function parseLocal(raw: string): LocalFlow {
-  try {
-    const parsed = localSchema.safeParse(JSON.parse(raw))
-
-    return parsed.success ? parsed.data : EMPTY
-  } catch {
-    return EMPTY
-  }
-}
-
-function readLocal(): LocalFlow {
-  const raw = sessionStorage.getItem(LOCAL_FLOW_KEY)
-
-  if (cached?.raw === raw) {
-    return cached.value
-  }
-
-  const value = raw ? parseLocal(raw) : EMPTY
-
-  cached = { raw, value }
-
-  return value
-}
-
-export function updateLocalFlow(change: (flow: LocalFlow) => LocalFlow) {
-  sessionStorage.setItem(LOCAL_FLOW_KEY, JSON.stringify(change(readLocal())))
-
-  for (const listener of listeners) {
-    listener()
-  }
-}
-
-export function resetLocalFlow() {
-  sessionStorage.removeItem(LOCAL_FLOW_KEY)
-
-  for (const listener of listeners) {
-    listener()
-  }
-}
-
-export function useLocalFlow(): LocalFlow {
-  return useSyncExternalStore((listener) => {
-    listeners.add(listener)
-
-    return () => {
-      listeners.delete(listener)
-    }
-  }, readLocal)
 }

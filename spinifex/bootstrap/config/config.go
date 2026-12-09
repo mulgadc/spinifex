@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1227,4 +1228,22 @@ func validateClusterConfig(cc *ClusterConfig) error {
 		ranges = append(ranges, poolRange{name: p.Name, start: start, end: end})
 	}
 	return nil
+}
+
+// NATSPeers is the NATS client address of every node but self, in node name
+// order. A node with no address, or one that listens on every address, names
+// nothing another node can dial, so it is left out.
+func (c *ClusterConfig) NATSPeers(self string) []string {
+	var peers []string
+	for _, name := range slices.Sorted(maps.Keys(c.Nodes)) {
+		host := c.Nodes[name].NATS.Host
+		if name == self || host == "" {
+			continue
+		}
+		if ip, _, err := net.SplitHostPort(host); err == nil && (ip == "" || ip == "0.0.0.0" || ip == "::") {
+			continue
+		}
+		peers = append(peers, host)
+	}
+	return peers
 }

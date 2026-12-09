@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"log/slog"
 	"sync"
 	"time"
 
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock/dirty"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -153,9 +154,17 @@ type volumeLeases struct {
 	// production interval; tests shorten it to reach a deadline quickly.
 	checkEvery time.Duration
 
+	// renewTimeout overrides volumeLeaseRenewTimeout when set. Zero means the
+	// production bound; tests shorten it to reach a renewal with no answer.
+	renewTimeout time.Duration
+
 	// now overrides time.Now when set, so a test can stand in for an
 	// acknowledgement that arrives long after its write was applied.
 	now func() time.Time
+
+	// failover moves the connection to another server when a renewal gets no
+	// answer, so a stall of this node's own server does not cost its leases.
+	failover *natsmsg.NoAnswerFailover
 
 	mu   sync.Mutex
 	held map[string]*volumeLease
@@ -167,6 +176,14 @@ func (l *volumeLeases) clock() time.Time {
 		return l.now()
 	}
 	return time.Now()
+}
+
+// renewBound bounds one renewal attempt.
+func (l *volumeLeases) renewBound() time.Duration {
+	if l.renewTimeout > 0 {
+		return l.renewTimeout
+	}
+	return volumeLeaseRenewTimeout
 }
 
 // checkInterval is how often a renew loop tests validity.
@@ -195,7 +212,10 @@ func newVolumeLeases(ctx context.Context, nc *nats.Conn, owner string) (*volumeL
 	if err != nil {
 		return nil, fmt.Errorf("volume lease bucket: %w", err)
 	}
-	return &volumeLeases{kv: &leaderReadKV{KeyValue: kv, nc: nc}, owner: owner, held: make(map[string]*volumeLease)}, nil
+	return &volumeLeases{
+		kv: &leaderReadKV{KeyValue: kv, nc: nc}, owner: owner, held: make(map[string]*volumeLease),
+		failover: natsmsg.NewNoAnswerFailover(nc, volumeLeaseRenewTimeout),
+	}, nil
 }
 
 // newVolumeLeasesWaiting is newVolumeLeases for a daemon that is starting. On a
@@ -644,7 +664,7 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 
 	// Bounded so a hung JetStream call cannot hold this goroutine past the
 	// point where the server has already re-granted the entry.
-	updateCtx, cancel := context.WithTimeout(ctx, volumeLeaseRenewTimeout)
+	updateCtx, cancel := context.WithTimeout(ctx, lease.leases.renewBound())
 	defer cancel()
 
 	sent := lease.markConditionedSend(revision)
@@ -697,6 +717,8 @@ func (lease *volumeLease) renew(ctx context.Context) bool {
 		lease.mu.Unlock()
 		slog.Warn("volume lease: renewal failed", "volume", lease.volume,
 			"consecutive", attempts, "failing_for_ms", otelsetup.Millis(failingFor), "err", err)
+		// The next attempt is sent at once, so it goes to the server moved to.
+		lease.leases.failover.NoAnswer(err)
 		return true
 	}
 }

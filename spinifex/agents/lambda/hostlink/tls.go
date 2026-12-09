@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	lambdav1 "github.com/mulgadc/spinifex/contracts/lambda/v1"
 	"github.com/mulgadc/spinifex/spinifex/foundation/pki"
 )
@@ -85,6 +86,7 @@ func (id Identity) ClientConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
 		MaxVersion:         tls.VersionTLS13,
+		CurvePreferences:   tlsconfig.Curves,
 		Certificates:       []tls.Certificate{id.Cert},
 		NextProtos:         []string{Protocol},
 		InsecureSkipVerify: true, //nolint:gosec // VerifyConnection performs full validation against the pinned host certificate.

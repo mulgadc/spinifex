@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	operatorv1 "github.com/mulgadc/spinifex/contracts/operator/v1"
 	"io"
 	"net"
@@ -271,7 +272,7 @@ func adminHTTPClient(caBundle string) (*http.Client, error) {
 		if !pool.AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("CA bundle %s contains no certificates", caBundle)
 		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}
 	}
 	return &http.Client{Transport: transport}, nil
 }

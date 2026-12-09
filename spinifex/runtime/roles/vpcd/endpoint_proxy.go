@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/predastore/endpointproxy"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
@@ -454,10 +455,11 @@ func newEndpointDialer(certFile, keyFile, caFile string, port uint16) (guestmeta
 		d := tls.Dialer{
 			NetDialer: &net.Dialer{Timeout: endpointDialTimeout},
 			Config: &tls.Config{
-				Certificates: []tls.Certificate{cert},
-				RootCAs:      pool,
-				ServerName:   addr.String(),
-				MinVersion:   tls.VersionTLS13,
+				Certificates:     []tls.Certificate{cert},
+				RootCAs:          pool,
+				ServerName:       addr.String(),
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: tlsconfig.Curves,
 			},
 		}
 		return d.DialContext(ctx, "tcp4", netip.AddrPortFrom(addr, port).String())
@@ -520,7 +522,7 @@ func gateAcceptsWithin(dial guestmetadata.EndpointDialFunc, wait time.Duration) 
 // it start the guest's TLS session, so a slow refusal cannot read as consent.
 // Nothing is sent inside, so the gate's certificate is not checked.
 func innerHandshake(c net.Conn) error {
-	inner := tls.Client(c, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // G402: proves the gate answered; no data is sent.
+	inner := tls.Client(c, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}) //nolint:gosec // G402: proves the gate answered; no data is sent.
 	if err := inner.Handshake(); err != nil {
 		return fmt.Errorf("gate did not answer after the header: %w", err)
 	}

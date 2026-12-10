@@ -68,8 +68,8 @@ jobs:
       - name: Run Lint
         run: pnpm lint
 
-      - name: Run Tests with Coverage
-        run: pnpm test:coverage
+      - name: Run Tests
+        run: pnpm test
 
       - name: Build Frontend
         run: pnpm build

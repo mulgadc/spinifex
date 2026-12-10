@@ -570,8 +570,13 @@ func (e *enumerator) profile(ctx context.Context, arn string) {
 		}
 		rarn := aws.ToString(role.Role.Arn)
 		tags := tagMap(role.Role.Tags, func(t iamTag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })
+		var boundary string
+		if role.Role.PermissionsBoundary != nil {
+			boundary = aws.ToString(role.Role.PermissionsBoundary.PermissionsBoundaryArn)
+		}
 		e.add(Resource{AwsID: rarn, Kind: KindRole, TerraformType: "aws_iam_role", Name: roleName, Tags: tags, Role: &Role{RoleName: roleName,
-			Path: aws.ToString(role.Role.Path), AssumeRolePolicy: decodePolicy(role.Role.AssumeRolePolicyDocument), MaxSessionDuration: aws.ToInt32(role.Role.MaxSessionDuration)}})
+			Path: aws.ToString(role.Role.Path), AssumeRolePolicy: decodePolicy(role.Role.AssumeRolePolicyDocument), MaxSessionDuration: aws.ToInt32(role.Role.MaxSessionDuration),
+			PermissionsBoundary: boundary}})
 		e.link(arn, rarn, "role", "")
 		e.calls++
 		if pols, err := e.c.IAM.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: aws.String(roleName)}); err == nil {

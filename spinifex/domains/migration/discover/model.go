@@ -263,6 +263,8 @@ type Role struct {
 	Path               string `json:"path"`
 	AssumeRolePolicy   string `json:"assumeRolePolicy"`
 	MaxSessionDuration int32  `json:"maxSessionDuration"`
+	// PermissionsBoundary is the ARN of the role's permissions boundary, if any.
+	PermissionsBoundary string `json:"permissionsBoundary,omitempty"`
 }
 
 // RolePolicy is an inline policy of a role.

@@ -98,3 +98,17 @@ func TestAssessRewritesMappedCidr(t *testing.T) {
 	assert.Equal(t, discover.StatusWithDifferences, r.Status)
 	assert.Contains(t, r.Differences[0], "198.51.100.33/32")
 }
+
+func TestAssessBlocksARoleWithAPermissionsBoundary(t *testing.T) {
+	m := discovertest.Shop()
+	const boundary = "arn:aws:iam::111122223333:policy/shop-boundary"
+	m.ByID()["arn:aws:iam::111122223333:role/shop-web"].Role.PermissionsBoundary = boundary
+
+	s := discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
+
+	assert.Equal(t, discover.VerdictBlocked, s.Verdict)
+	r := m.ByID()["arn:aws:iam::111122223333:role/shop-web"]
+	assert.Equal(t, discover.StatusNotSupported, r.Status)
+	require.Len(t, r.Differences, 1)
+	assert.Contains(t, r.Differences[0], boundary)
+}

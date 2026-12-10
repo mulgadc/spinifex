@@ -206,8 +206,13 @@ func Assess(m *Map, t Destination) Summary {
 		case KindInstanceProfile:
 			r.Status = StatusSupported
 		case KindRole:
-			set(r, StatusSupported, accountNote(r, r.Role.AssumeRolePolicy)...)
-			r.Status = withNotes(r)
+			if pb := r.Role.PermissionsBoundary; pb != "" {
+				// The generated role has no boundary, so it could allow more than the source.
+				set(r, StatusNotSupported, "permissions boundary "+pb+" is not migrated")
+			} else {
+				set(r, StatusSupported, accountNote(r, r.Role.AssumeRolePolicy)...)
+				r.Status = withNotes(r)
+			}
 		case KindRolePolicy:
 			set(r, StatusSupported, accountNote(r, r.RolePolicy.Document)...)
 			r.Status = withNotes(r)

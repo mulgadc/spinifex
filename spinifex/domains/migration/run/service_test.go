@@ -14,6 +14,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover/discovertest"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
 
@@ -466,4 +467,22 @@ func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
 	_, err = svc.StartMigration(t.Context(), principal, "asmt-big", "")
 	require.ErrorIs(t, err, ErrRefused)
 	assert.Contains(t, err.Error(), "cannot create")
+}
+
+func TestStartRefusesARoleWithAPermissionsBoundaryBeforeCopyOrApply(t *testing.T) {
+	h := newHarness(t)
+	m := discovertest.Shop()
+	m.ByID()["arn:aws:iam::111122223333:role/shop-web"].Role.PermissionsBoundary = "arn:aws:iam::111122223333:policy/shop-boundary"
+	sum := discover.Assess(m, discover.Destination{AccountID: testAccount, AvailabilityZones: []string{"ap-southeast-2a"}})
+	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-pb", AccountID: testAccount, ConnectionID: "conn-1",
+		Status: StatusSucceeded, Map: m, Summary: &sum}))
+	svc, _ := newService(t, h, "gw-1")
+
+	_, err := svc.StartMigration(t.Context(), principal, "asmt-pb", "")
+
+	require.ErrorIs(t, err, ErrRefused)
+	all, err := h.store.ListAllMigrations(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, all, "no migration record, so no copy or apply starts")
+	assert.Equal(t, 0, h.vols.createdCount())
 }

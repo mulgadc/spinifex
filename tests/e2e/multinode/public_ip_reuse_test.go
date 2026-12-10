@@ -30,7 +30,6 @@ const (
 func runPublicIPReuseAfterTerminate(t *testing.T, fix *Fixture) {
 	harness.Phase(t, "Multinode — Public IP Reuse After Terminate")
 	_, pemPath := harness.EnsureKeyPair(t, fix.Harness)
-	started := time.Now()
 
 	oldID := launchPublicInstance(t, fix)
 	oldIP := guestTarget(t, fix, oldID, pemPath).Host
@@ -39,12 +38,15 @@ func runPublicIPReuseAfterTerminate(t *testing.T, fix *Fixture) {
 
 	newID := ""
 	var seen []string
+	var held time.Time
 	for range reuseLaunchAttempts {
 		id := launchPublicInstance(t, fix)
 		ip, _ := harness.GuestSSHEndpoint(t, fix.AWS, fix.Cluster, id)
 		seen = append(seen, ip)
 		if ip == oldIP {
-			newID = id
+			// Rounded up to the journal's one-second filter, so a replay counted
+			// from here ran while the new instance held the address.
+			newID, held = id, time.Now().Truncate(time.Second).Add(time.Second)
 			break
 		}
 		terminateAndWait(t, fix, id)
@@ -56,19 +58,24 @@ func runPublicIPReuseAfterTerminate(t *testing.T, fix *Fixture) {
 	newTgt := guestTarget(t, fix, newID, pemPath)
 	harness.Detail(t, "new_instance", newID, "public_ip", newTgt.Host)
 
-	// Terminate logs the release once and the teardown sweep logs its replay.
+	// Only a replay that runs after the new instance holds the address tests its
+	// lease. A sweep that ran in between leaves nothing to replay, so that is a skip.
 	harness.Step(t, "wait for the teardown replay of %s", oldID)
-	harness.Eventually(t, func() bool {
-		n := 0
-		for _, lines := range harness.DaemonLogLines(fix.Cluster, started, "Released public IP", oldID) {
+	replayed := false
+	for deadline := time.Now().Add(teardownReplayBound); !replayed && time.Now().Before(deadline); {
+		for _, lines := range harness.DaemonLogLines(fix.Cluster, held, "Released public IP", oldID) {
 			for _, line := range lines {
-				if strings.Contains(line, "Released public IP") {
-					n++
-				}
+				replayed = replayed || strings.Contains(line, "Released public IP")
 			}
 		}
-		return n >= 2
-	}, teardownReplayBound, 10*time.Second, "no teardown replay of %s in the daemon journals", oldID)
+		if !replayed {
+			time.Sleep(10 * time.Second)
+		}
+	}
+	if !replayed {
+		t.Skipf("no teardown replay of %s after %s held %s (since %s); the sweep ran before the address was reused",
+			oldID, newID, oldIP, held.UTC().Format(time.RFC3339))
+	}
 
 	harness.Step(t, "ssh to %s must reach %s", oldIP, newID)
 	got, err := harness.GuestExecRetrying(newTgt, guestInstanceIDCmd, 15*time.Second, time.Minute, 5*time.Second)

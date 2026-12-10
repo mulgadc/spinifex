@@ -807,7 +807,9 @@ func (m *Manager) handleDrainMsg(msg *nats.Msg) {
 // while that lease holds the requested address. Anything else is a success with
 // nothing sent: the interface no longer has that address to give up.
 func (m *Manager) releaseForOwner(ctx context.Context, req releaseWireRequest) error {
-	entry, err := m.store.Get(ctx, req.OwnerENIID)
+	// The leader answers: a lagging replica's "absent" would end the release
+	// here with the lease still held and renewing.
+	entry, err := m.store.LeaderGet(ctx, req.OwnerENIID)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		slog.Info("dhcp manager: release skip — interface holds no lease",
 			"pool", req.PoolName, "ip", req.IP, "owner_eni", req.OwnerENIID)

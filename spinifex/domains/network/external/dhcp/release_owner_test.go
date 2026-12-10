@@ -2,6 +2,7 @@ package dhcp_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,27 +101,33 @@ func TestAReplayedOwnerReleaseSucceedsAndAnUnscopedReleaseOfNoLeaseDoesNot(t *te
 	assert.Zero(t, fake.ReleaseCount())
 }
 
-// leaseListings counts the key listings a request makes on the lease bucket. A
-// listing reads every lease in the zone, so its cost grows with the store.
-func leaseListings(t *testing.T, nc *nats.Conn, az string) func() int {
+// leaseBucketCalls records the JetStream API subjects that name the lease
+// bucket, so a test can tell a leader read from a replica read or a key listing.
+func leaseBucketCalls(t *testing.T, nc *nats.Conn, az string) func() []string {
 	t.Helper()
-	sub, err := nc.SubscribeSync("$JS.API.CONSUMER.CREATE.KV_" + dhcp.BucketName(az) + ".>")
+	sub, err := nc.SubscribeSync("$JS.API.>")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
-	return func() int {
-		n := 0
+	stream := "KV_" + dhcp.BucketName(az)
+	return func() []string {
+		var calls []string
 		for {
-			if _, err := sub.NextMsg(50 * time.Millisecond); err != nil {
-				return n
+			msg, err := sub.NextMsg(50 * time.Millisecond)
+			if err != nil {
+				return calls
 			}
-			n++
+			if rest, ok := strings.CutPrefix(msg.Subject, "$JS.API."); ok && strings.Contains(rest, stream) {
+				op, _, _ := strings.Cut(rest, "."+stream)
+				calls = append(calls, op)
+			}
 		}
 	}
 }
 
-// A release made for an interface is one key read, whether the interface holds
-// the address, holds nothing, or the address is with another interface.
-func TestAnOwnerReleaseNeverListsTheLeaseStore(t *testing.T) {
+// A release made for an interface decides on one read that the stream leader
+// answers: a replica that lags would report a live lease as absent, and a key
+// listing reads every lease in the zone.
+func TestAnOwnerReleaseReadsItsLeaseFromTheLeaderAndNeverListsTheStore(t *testing.T) {
 	fake := dhcp.NewFake()
 	mgr, store, nc := newTestManager(t, "az1", fake, time.Now)
 	seedLeaseFor(t, fake, store, dhcp.PurposeENIPublic, "eni-1", "192.0.2.81")
@@ -129,16 +136,35 @@ func TestAnOwnerReleaseNeverListsTheLeaseStore(t *testing.T) {
 	_, err := mgr.Subscribe(nc)
 	require.NoError(t, err)
 	client := dhcp.NewNATSClient(nc, 3*time.Second)
-	listings := leaseListings(t, nc, "az1")
+	calls := leaseBucketCalls(t, nc, "az1")
 
+	// The holder, then its replay, then an address that eni-2 holds.
 	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", "192.0.2.81", "eni-1"))
 	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", "192.0.2.81", "eni-1"))
 	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", "192.0.2.82", "eni-1"))
 	require.Equal(t, 1, fake.ReleaseCount())
-	assert.Zero(t, listings(), "a release made for an interface listed the lease store")
+	assert.Equal(t, []string{"STREAM.MSG.GET", "STREAM.MSG.GET", "STREAM.MSG.GET"}, calls(),
+		"each release for an interface must make one leader read, no replica read and no listing")
 
 	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", "192.0.2.83", ""))
-	assert.Positive(t, listings(), "the counter did not see the listing an unscoped release makes")
+	assert.Contains(t, calls(), "CONSUMER.CREATE", "the recorder did not see the listing an unscoped release makes")
+}
+
+// An owner that is not one literal key must select no lease at all.
+func TestAReleaseWithAWildcardOwnerFreesNothing(t *testing.T) {
+	fake := dhcp.NewFake()
+	mgr, store, nc := newTestManager(t, "az1", fake, time.Now)
+	seedLeaseFor(t, fake, store, dhcp.PurposeENIPublic, "eni-1", "192.0.2.85")
+	_, err := mgr.Subscribe(nc)
+	require.NoError(t, err)
+	client := dhcp.NewNATSClient(nc, 3*time.Second)
+
+	for _, owner := range []string{"*", ">", "eni-*", "eni-1.x"} {
+		assert.Error(t, client.RequestReleaseByIP(t.Context(), "wan", "192.0.2.85", owner), "owner %q", owner)
+	}
+	assert.Zero(t, fake.ReleaseCount())
+	_, err = store.Get(t.Context(), "eni-1")
+	assert.NoError(t, err, "a wildcard owner deleted a lease")
 }
 
 // A daemon that predates the owner field sends only the flag. Its release keeps

@@ -52,7 +52,7 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 	var tgs []*TargetGroupRecord
 	var err error
 	if report.LBID != "" {
-		tgs, err = hc.store.TargetGroupsForLB(ctx, report.LBID)
+		_, tgs, err = hc.store.TargetGroupsForLB(ctx, report.LBID)
 	} else {
 		tgs, err = hc.store.ListTargetGroups(ctx)
 	}

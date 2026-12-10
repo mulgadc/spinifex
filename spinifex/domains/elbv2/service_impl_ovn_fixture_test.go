@@ -384,7 +384,7 @@ func (h *ovnCreateHarness) restart() {
 	h.vpcKV = &opKV{KeyValue: h.bucket(ec2vpc.KVBucketVPCs)}
 	h.subnetKV = &opKV{KeyValue: h.bucket(ec2vpc.KVBucketSubnets)}
 	h.sgKV = &opKV{KeyValue: h.bucket(ec2vpc.KVBucketSecurityGroups)}
-	svc.store.kv = h.elbKV
+	svc.store.kv, svc.store.leaderGet = h.elbKV, h.elbKV.leaderGet(h.js)
 	parents := ec2vpc.NewParents(h.vpcKV, h.subnetKV)
 	owners := &fixtureOwnerStore{kv: h.elbKV, leaderGet: h.elbKV.leaderGet(h.js), parents: parents, now: h.clock.now, claimTTL: lbNameClaimTTL}
 	if h.instance == nil {

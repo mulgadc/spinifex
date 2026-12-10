@@ -490,7 +490,7 @@ func TestTargetGroupsForLB_IncludesRuleTGs(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, lb)
 
-	tgs, err := env.svc.store.TargetGroupsForLB(t.Context(), lb.LoadBalancerID)
+	_, tgs, err := env.svc.store.TargetGroupsForLB(t.Context(), lb.LoadBalancerID)
 	require.NoError(t, err)
 
 	arns := make(map[string]bool, len(tgs))

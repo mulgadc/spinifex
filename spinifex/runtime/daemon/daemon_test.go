@@ -175,13 +175,15 @@ func getTestInstanceType(t *testing.T) string {
 	require.NoError(t, err)
 	// Find any .micro instance type
 	for key := range rm.instanceTypes {
-		if strings.HasSuffix(key, ".micro") {
+		if !instancetypes.IsSystemType(key) && strings.HasSuffix(key, ".micro") {
 			return key
 		}
 	}
 	// Fallback: return first available instance type
 	for key := range rm.instanceTypes {
-		return key
+		if !instancetypes.IsSystemType(key) {
+			return key
+		}
 	}
 	return "t3.micro" // Default fallback
 }

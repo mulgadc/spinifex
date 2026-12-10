@@ -33,7 +33,7 @@ func instanceRecordAt(t *testing.T, d *Daemon, id string) *vm.InstanceRecord {
 // the next state write recreates the shared record from it, owned by this node.
 func TestCurrentBehaviour_RestoreMissingCanonicalKeyRepublishesFromLocal(t *testing.T) {
 	d := createDaemonWithJetStream(t)
-	d.vmMgr.Insert(&vm.VM{ID: "i-nokey", Status: vm.StateError, InstanceType: "t3.micro"})
+	d.vmMgr.Insert(&vm.VM{ID: "i-nokey", Status: vm.StateError, InstanceType: getTestInstanceType(t)})
 	require.NoError(t, d.WriteState())
 	require.NoError(t, d.jsManager.DeleteInstanceRecord("i-nokey"))
 	require.Nil(t, instanceRecordAt(t, d, "i-nokey"), "precondition: the marker stays, the record is gone")
@@ -55,7 +55,7 @@ func TestCurrentBehaviour_RestoreMissingCanonicalKeyRepublishesFromLocal(t *test
 // revived from the local file and republished as live.
 func TestCurrentBehaviour_RestoreIgnoresTerminatedBucket(t *testing.T) {
 	d := createDaemonWithJetStream(t)
-	d.vmMgr.Insert(&vm.VM{ID: "i-gone", Status: vm.StateError, InstanceType: "t3.micro"})
+	d.vmMgr.Insert(&vm.VM{ID: "i-gone", Status: vm.StateError, InstanceType: getTestInstanceType(t)})
 	require.NoError(t, d.WriteState())
 	require.NoError(t, d.jsManager.DeleteInstanceRecord("i-gone"))
 	require.NoError(t, d.jsManager.WriteTerminatedInstance("i-gone",

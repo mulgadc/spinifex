@@ -101,6 +101,25 @@ func TestAssessRewritesMappedCidr(t *testing.T) {
 	assert.Contains(t, r.Differences[0], "198.51.100.33/32")
 }
 
+func TestAssessBlocksAReferenceToTheDefaultGroup(t *testing.T) {
+	m := discovertest.Shop()
+	var def string
+	for _, r := range m.OfKind(discover.KindSecurityGroup) {
+		if r.SecurityGroup.GroupName == "default" {
+			def = r.AwsID
+		}
+	}
+	require.NotEmpty(t, def, "the fixture has a VPC default group")
+	web := m.ByID()["i-web1"]
+	web.Instance.SecurityGroups = append(web.Instance.SecurityGroups, def)
+
+	s := discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
+
+	assert.Equal(t, discover.VerdictBlocked, s.Verdict)
+	assert.Equal(t, discover.StatusNotSupported, web.Status)
+	assert.Contains(t, web.Differences[0], def)
+}
+
 func TestAssessBlocksARoleWithAPermissionsBoundary(t *testing.T) {
 	m := discovertest.Shop()
 	const boundary = "arn:aws:iam::111122223333:policy/shop-boundary"

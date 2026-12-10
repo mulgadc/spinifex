@@ -121,6 +121,16 @@ func Assess(m *Map, t Destination) Summary {
 		}
 		return true
 	}
+	// usesDefaultSG names the first VPC default group in ids. The bundle does not
+	// generate that group, so a reference to it cannot resolve.
+	usesDefaultSG := func(ids []string) string {
+		for _, id := range ids {
+			if sg := byID[id]; sg != nil && sg.SecurityGroup != nil && sg.SecurityGroup.GroupName == "default" {
+				return id
+			}
+		}
+		return ""
+	}
 	withNotes := func(r *Resource) string {
 		if len(r.Differences) > 0 {
 			return StatusWithDifferences
@@ -164,6 +174,10 @@ func Assess(m *Map, t Destination) Summary {
 				set(r, StatusWithDifferences, "rule of the default group: the Spinifex default group has its own")
 				continue
 			}
+			if id := usesDefaultSG([]string{r.SecurityRule.ReferencedGroupID}); id != "" {
+				set(r, StatusNotSupported, "references the VPC default group "+id+", which is not migrated")
+				continue
+			}
 			if dst, ok := t.CidrMap[r.SecurityRule.CidrIPv4]; ok {
 				set(r, StatusWithDifferences, fmt.Sprintf("source CIDR %s rewritten to %s", r.SecurityRule.CidrIPv4, dst))
 				continue
@@ -181,6 +195,10 @@ func Assess(m *Map, t Destination) Summary {
 			}
 			if in.Architecture != "" && in.Architecture != "x86_64" {
 				set(r, StatusNotSupported, fmt.Sprintf("architecture %s is not offered", in.Architecture))
+				continue
+			}
+			if id := usesDefaultSG(in.SecurityGroups); id != "" {
+				set(r, StatusNotSupported, "uses the VPC default group "+id+", which is not migrated")
 				continue
 			}
 			if !az(r, r.AvailabilityZone) {
@@ -250,6 +268,10 @@ func Assess(m *Map, t Destination) Summary {
 				r.Status = withNotes(r)
 			}
 		case KindLoadBalancer:
+			if id := usesDefaultSG(r.LoadBalancer.SecurityGroups); id != "" {
+				set(r, StatusNotSupported, "uses the VPC default group "+id+", which is not migrated")
+				continue
+			}
 			assessLB(r, t, az)
 		case KindListener:
 			l := r.Listener

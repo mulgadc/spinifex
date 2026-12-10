@@ -11,7 +11,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
@@ -586,7 +585,7 @@ func TestPidFileOwners_ReadsGuestDirsAndTheFlatPath(t *testing.T) {
 // A labelling failure on the start of an instance that has run before fails
 // before QEMU starts, and the failure path keeps the instance and its volumes.
 func TestLaunch_LabelFailureOnAStartedBeforeInstanceKeepsItsVolumes(t *testing.T) {
-	m, _, mounter, cleaner, rt := shutdownTestManager(t)
+	m, _, mounter, cleaner, _ := shutdownTestManager(t)
 	f := &guestLabelFixture{m: m, labels: newOrderLabeler(), runDir: hostprocess.RuntimeDir(), dataDir: t.TempDir(), nbdDir: shortTempDir(t)}
 	f.alloc = selinux.NewAllocator(f.labels, filepath.Join(f.runDir, "svirt.lock"), t.TempDir(), nil)
 	m.deps.GuestLabels = f.alloc
@@ -605,14 +604,9 @@ func TestLaunch_LabelFailureOnAStartedBeforeInstanceKeepsItsVolumes(t *testing.T
 	assert.Empty(t, launches())
 	assert.Equal(t, []string{instance.ID}, mounter.mounted)
 
-	errored := rt.waitFor(instance.ID, StateError)
 	m.MarkFailed(t.Context(), instance, "launch_failed")
-	select {
-	case <-errored:
-	case <-time.After(markFailedDeadline):
-		t.Fatalf("the instance did not settle within %s", markFailedDeadline)
-	}
-	assert.NotEqual(t, StateTerminated, m.Status(instance))
+	m.goroutineWg.Wait()
+	assert.Equal(t, StateError, m.Status(instance))
 	cleaner.mu.Lock()
 	defer cleaner.mu.Unlock()
 	assert.Empty(t, cleaner.deleteVolumes, "a started-before instance keeps its volumes")

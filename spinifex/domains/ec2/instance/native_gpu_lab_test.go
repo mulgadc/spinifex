@@ -159,6 +159,9 @@ func TestNativeGPULab_PrepareRefusals(t *testing.T) {
 		{name: "placement group", mutate: func(in *ec2.RunInstancesInput) {
 			in.Placement = &ec2.Placement{AvailabilityZone: aws.String("ap-southeast-2a"), GroupName: aws.String("pg")}
 		}, wantErr: awserrors.ErrorInvalidParameterCombination},
+		{name: "other availability zone", mutate: func(in *ec2.RunInstancesInput) {
+			in.Placement = &ec2.Placement{AvailabilityZone: aws.String("ap-southeast-2b")}
+		}, wantErr: awserrors.ErrorInvalidParameterValue},
 		{name: "volume tags", mutate: func(in *ec2.RunInstancesInput) {
 			in.TagSpecifications = []*ec2.TagSpecification{{ResourceType: aws.String(ec2.ResourceTypeVolume), Tags: []*ec2.Tag{{Key: aws.String("k"), Value: aws.String("v")}}}}
 		}, wantErr: awserrors.ErrorInvalidParameterCombination},

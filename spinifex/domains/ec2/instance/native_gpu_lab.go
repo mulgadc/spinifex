@@ -40,6 +40,14 @@ func (s *InstanceServiceImpl) validateNativeGPULabLaunch(input *ec2.RunInstances
 	if reservationID != "" || !nativeGPULabInputSupported(input) {
 		return errors.New(awserrors.ErrorInvalidParameterCombination)
 	}
+	// The record reports this node's zone, so a request for any other zone
+	// must not launch here.
+	if input.Placement != nil {
+		az := aws.StringValue(input.Placement.AvailabilityZone)
+		if az != "" && (s.config == nil || az != s.config.AZ) {
+			return errors.New(awserrors.ErrorInvalidParameterValue)
+		}
+	}
 	return nil
 }
 

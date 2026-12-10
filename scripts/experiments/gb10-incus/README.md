@@ -25,31 +25,39 @@ The approved archive was built from branch `exp/gb10-incus-spark` at `a13dd0efc`
 | `spx` in the archive | `7d0398cc7d4a596cadbbbe4def2643983faa74666addf2b4b655df83b3036c91` |
 | `nbdkit-viperblock-plugin.so` in the archive | `0b3f3369edfd74deb3a9f20be809d631d55529bf8f76bc1318f1fbd9aa0194e6` |
 
-The archive and its build record (`BUILDINFO.txt`) are in `gb10-spark-artifacts/step2/archive/` in the rig workspace. The archive is not published for download. Copy it and its `.sha256` file to the Spark, then check it:
+The archive and its build record (`BUILDINFO.txt`) are in `gb10-spark-artifacts/step2/archive/` in the rig workspace. The archive is not published for download. Later commits on this branch change only this directory, so the archive stays valid for them.
+
+On the Spark, make the work directory `$HOME/gb10-lab`. Copy into it the archive, its `.sha256` file and the contents of this directory (`scripts/experiments/gb10-incus` from the branch). All Spark commands below start in that directory and use one shell, because later steps use the variables that earlier steps set. Check the archive:
 
 ```sh
-sha256sum -c spinifex-v1.25.0-43-ga13dd0efc-linux-arm64.tar.gz.sha256
+cd "$HOME/gb10-lab"
+ARCHIVE=spinifex-v1.25.0-43-ga13dd0efc-linux-arm64.tar.gz
+sha256sum -c "$ARCHIVE.sha256"
 ```
-
-Later commits on this branch change only this directory, so the archive stays valid for them.
 
 ### Build the archive again
 
-The builder runs on any x86-64 or arm64 Linux host with `docker`, `go`, `git` and `readelf`. It cross-compiles in the Go release builder image, so the host needs no arm64 emulation and no extra packages.
+Build and verify on an x86-64 Linux host with `docker`, `go`, `git` and `readelf`. The builder runs the Go release builder image as `linux/amd64` and cross-compiles for arm64, so the host needs no arm64 emulation and no extra packages. The wrong-architecture fixture in the tests needs a host Go binary that is not AArch64. Install the archive on the arm64 Spark only.
+
+Start in a checkout of the Spinifex repository at branch `exp/gb10-incus-spark`. `WORK` is a new scratch directory:
 
 ```sh
-git -C viperblock worktree add --detach ../viperblock-spark 6ac0cd50f30eb2a6052bdad859920a65981e8bd3
-scripts/experiments/gb10-incus/build-spark-archive.sh ../viperblock-spark ./spark-archive
+WORK="$HOME/spark-build"
+mkdir -p "$WORK"
+git clone --quiet https://github.com/mulgadc/viperblock.git "$WORK/viperblock"
+git -C "$WORK/viperblock" checkout --quiet --detach 6ac0cd50f30eb2a6052bdad859920a65981e8bd3
+scripts/experiments/gb10-incus/build-spark-archive.sh "$WORK/viperblock" "$WORK/archive"
 ```
 
 The builder stops if the Spinifex or Viperblock tree has a change or an untracked file, if Viperblock is not at the pin, or if the output directory exists. After the build, it stops unless each ELF file is AArch64, built for `linux/arm64` from the expected revision with an unmodified tree, and needs glibc 2.34 or older. The archive has the file layout of `build/Dockerfile.distro`, without microVM images.
 
-Verify an archive:
+Verify the archive from the same checkout:
 
 ```sh
-SPARK_ARCHIVE=./spark-archive/spinifex-<version>-linux-arm64.tar.gz \
-SPARK_SPX_REV=$(git rev-parse HEAD) \
-scripts/experiments/gb10-incus/build-spark-archive_test.sh
+SPARK_ARCHIVE=$(ls "$WORK"/archive/spinifex-*-linux-arm64.tar.gz)
+SPARK_SPX_REV=$(git rev-parse HEAD)
+SPARK_ARCHIVE="$SPARK_ARCHIVE" SPARK_SPX_REV="$SPARK_SPX_REV" \
+  scripts/experiments/gb10-incus/build-spark-archive_test.sh
 ```
 
 This checks both ELF files and the file set. Then it installs the archive with the `download_spinifex` and `install_files` functions of `setup.sh` into a fixture root, with a stub `sudo` and a stub `nbdkit`, and compares each installed file.
@@ -59,8 +67,28 @@ This checks both ELF files and the file set. Then it installs the archive with t
 - One DGX Spark with DGX OS (based on Ubuntu 24.04, arm64), the NVIDIA driver, `nvidia-smi` and `nvidia-container-cli` (libnvidia-container). No other important work runs on it.
 - Local console or SSH access to the Spark as a user with `sudo`.
 - `/dev/kvm` is present (`ls -l /dev/kvm`).
-- Incus from the Ubuntu archive (6.0 on noble): `sudo apt install incus`, then `sudo incus admin init --minimal`. This makes the `default` directory pool. Do not enable the Incus HTTPS listener. The lab uses only the local unix socket.
-- The full GB10 PCI address, for example `000f:01:00.0`. Get it with `lspci -D -d 10de:`. The driver must be `nvidia`: `readlink /sys/bus/pci/devices/<address>/driver`.
+- Incus from the Ubuntu archive (6.0 on noble), with the default directory pool. Do not enable the Incus HTTPS listener. The lab uses only the local unix socket.
+
+```sh
+sudo apt install incus jq
+sudo incus admin init --minimal
+```
+
+- The full GB10 PCI address, bound to the `nvidia` driver. Set `GPU_PCI` to the address that `lspci` shows for the GB10:
+
+```sh
+lspci -D -d 10de:
+GPU_PCI=000f:01:00.0
+readlink "/sys/bus/pci/devices/$GPU_PCI/driver"
+```
+
+- Incus can create device nodes. On the Wattle prototype, the first container start failed with `Can't create device as devices path is mounted nodev`, because the root file system had the `nodev` option. Check before the first run:
+
+```sh
+findmnt -no OPTIONS --target /var/lib/incus/devices
+```
+
+If the output contains `nodev`, stop. The Wattle workaround, a `tmpfs` mount on `/var/lib/incus/devices`, does not persist across a reboot and is not part of this runbook.
 
 Stage every image and package before you launch a guest. In the Wattle prototype, a guest's link-local resolver blocked a package fetch while another guest ran.
 
@@ -69,7 +97,9 @@ Stage every image and package before you launch a guest. In the Wattle prototype
 Build on the Spark, so the binary is aarch64 and links against the host glibc:
 
 ```sh
-probe/build.sh --nvcc /usr/local/cuda/bin/nvcc --out /tmp/gb10-probe
+cd "$HOME/gb10-lab"
+PROBE="$HOME/gb10-lab/gb10-probe"
+probe/build.sh --nvcc /usr/local/cuda/bin/nvcc --out "$PROBE"
 ```
 
 The script compiles `sm_121` code and `compute_121` PTX, and links the CUDA runtime statically. A container then needs only the driver library, which `nvidia.runtime` supplies. CUDA 12.9 or later is necessary for `sm_121`. If `cuobjdump` is present, the script uses it to confirm the code in the binary. If not, the script looks for the `-arch sm_121` option that `nvcc` embeds, which is a weaker check. The guest image must have the same or a newer glibc than the Spark.
@@ -88,7 +118,7 @@ The probe runs a fixed two-layer MLP (64 inputs, 32 hidden units, 10 outputs, ba
 Run it on the host first. It must pass with `"device":"NVIDIA GB10"` and `"cc":"12.1"`. Record the `uuid`.
 
 ```sh
-/tmp/gb10-probe --expect-cc 12.1
+"$PROBE" --expect-cc 12.1
 ```
 
 ## 2. Pin the Incus image
@@ -99,17 +129,22 @@ The lab container image must be a local arm64 system container image. Use Ubuntu
 sudo incus image copy images:ubuntu/26.04 local: --alias gb10-lab
 sudo incus image list local:gb10-lab --format json \
   | jq -r '.[] | "\(.fingerprint) \(.architecture) \(.type)"'
+LAB_FP=$(sudo incus image list local:gb10-lab --format json | jq -r '.[0].fingerprint')
+echo "$LAB_FP"
 ```
 
-The output must be one line with the full 64-digit fingerprint, `aarch64` and `container`. Record the full fingerprint. Spinifex does not enable the lab unless exactly one local image matches the configured fingerprint and that image is an `aarch64` container.
+The list must be one line with the full 64-digit fingerprint, `aarch64` and `container`. Spinifex does not enable the lab unless exactly one local image matches the configured fingerprint and that image is an `aarch64` container.
 
 ## 3. Check Incus and the GPU without Spinifex
 
 `run.sh` runs the probe on the host and in three disposable unprivileged containers: one with the GPU, one without it (the negative control) and a fresh one with the GPU. It creates and deletes only its own containers. It changes no profile or project.
 
+The Incus socket belongs to `root` and the group `incus-admin`, so run the check with `sudo`. The evidence files are then owned by `root`.
+
 ```sh
-./run.sh --image gb10-lab --pool default --gpu pci=000f:01:00.0 \
-  --probe /tmp/gb10-probe --out ./runs/spark-precheck
+cd "$HOME/gb10-lab"
+sudo ./run.sh --image gb10-lab --pool default --gpu "pci=$GPU_PCI" \
+  --probe "$PROBE" --out "$HOME/gb10-lab/runs/spark-precheck"
 ```
 
 | Exit | Meaning |
@@ -119,19 +154,25 @@ The output must be one line with the full 64-digit fingerprint, `aarch64` and `c
 | 2 | Usage or preflight failure; nothing was created |
 | 3 | Cleanup failed; see the `cleanup:` rows in `summary.tsv` |
 
+If the `launch:` row of guest `-a` fails with `devices path is mounted nodev`, see the `nodev` check in [Preconditions](#preconditions).
+
 Guests are named `gb10spike-<run>-{a,n,b}` and carry `user.gb10spike.run=<run id>`. Cleanup deletes only the guests that still carry that key. Each guest uses `--no-profiles`, a root disk in `--pool`, no network device, `security.privileged=false` and `nvidia.runtime=true`. The `--out` directory must not exist. It receives `summary.tsv`, `run.log`, `host-env.txt`, the probe output and the configuration of each guest.
 
 Do not continue until this check passes.
 
 ## 4. Install Spinifex
 
-Extract `setup.sh` from the archive and run it with the archive as the local tarball. Then set up OVN, initialize one node and start the services:
+Extract `setup.sh` from the archive and run it with the archive as the local tarball. Then set up OVN, initialize one node and start the services.
+
+OVN uses routed NAT mode (`--nat-uplink`), so it bridges no physical NIC. `--management` alone can put the live uplink of the Spark into an OVS bridge and cut your connection. Do not use `--force` on a fresh node.
 
 ```sh
-tar -xzf spinifex-v1.25.0-43-ga13dd0efc-linux-arm64.tar.gz ./setup.sh
-sudo INSTALL_SPINIFEX_TARBALL="$PWD/spinifex-v1.25.0-43-ga13dd0efc-linux-arm64.tar.gz" bash ./setup.sh
-sudo /usr/local/share/spinifex/setup-ovn.sh --management
-sudo spx admin init --force --region ap-southeast-2 --az ap-southeast-2a --node node1 --nodes 1
+cd "$HOME/gb10-lab"
+tar -xzf "$ARCHIVE" ./setup.sh
+sudo INSTALL_SPINIFEX_TARBALL="$HOME/gb10-lab/$ARCHIVE" bash ./setup.sh
+sudo /usr/local/share/spinifex/setup-ovn.sh --management --nat-uplink
+sudo spx admin init --region ap-southeast-2 --az ap-southeast-2a --node node1 --nodes 1 \
+  --external-mode=nat --skip-host-dns --no-telemetry
 sudo systemctl start spinifex.target
 spx version
 ```
@@ -140,7 +181,8 @@ spx version
 
 ```sh
 export AWS_PROFILE=spinifex
-aws sts get-caller-identity --query Account --output text
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+echo "$ACCOUNT_ID"
 aws ec2 describe-instance-types --instance-types gb10.large
 ```
 
@@ -152,37 +194,44 @@ Before you enable the lab, the last command must fail with `InvalidInstanceType`
 sudo spx admin images import --name ubuntu-26.04-arm64
 sudo spx admin images import --name debian-13-arm64
 aws ec2 describe-images --query 'Images[].[ImageId,Name,Architecture,State]' --output table
+LAB_AMI=$(aws ec2 describe-images --query "Images[?Name=='ami-ubuntu-26.04-arm64'].ImageId" --output text)
+CTRL_AMI=$(aws ec2 describe-images --query "Images[?Name=='ami-debian-13-arm64'].ImageId" --output text)
+echo "lab=$LAB_AMI control=$CTRL_AMI"
 ```
 
-The Ubuntu 26.04 arm64 AMI is the lab AMI. It pairs with the Incus image from step 2. The Debian 13 arm64 AMI is the ordinary QEMU control and the wrong-AMI control for `gb10.large`. Both must be `arm64` and `available`.
+`LAB_AMI` is the lab AMI. It pairs with the Incus image from step 2. `CTRL_AMI` is the ordinary QEMU control and the wrong-AMI control for `gb10.large`. Each must be exactly one AMI ID, and the table must show both as `arm64` and `available`.
 
 ## 6. Enable the lab
 
-Keep a copy of `/etc/spinifex/spinifex.toml`, then add this section to it:
+Keep a copy of `/etc/spinifex/spinifex.toml`, then append the lab section. The section uses the values from the earlier steps:
 
-```toml
-# Disposable GB10 lab only. Remove this section to disable it.
-[nodes.node1.daemon.native_gpu_lab]
-enabled = true
-disposable = true
-account_id = "<the account ID from step 4>"
-image_id = "<the ubuntu-26.04-arm64 AMI ID>"
-incus_image_fingerprint = "<the full 64-digit fingerprint from step 2>"
-incus_project = "default"
-incus_pool = "default"
-incus_socket = "/var/lib/incus/unix.socket"
-gpu_pci_address = "<the full GB10 PCI address, for example 000f:01:00.0>"
+```sh
+cd "$HOME/gb10-lab"
+sudo cp /etc/spinifex/spinifex.toml "$HOME/gb10-lab/spinifex.toml.before-lab"
+printf '%s\n' '' \
+  '# Disposable GB10 lab only. Remove this section to disable it.' \
+  '[nodes.node1.daemon.native_gpu_lab]' \
+  'enabled = true' \
+  'disposable = true' \
+  "account_id = \"$ACCOUNT_ID\"" \
+  "image_id = \"$LAB_AMI\"" \
+  "incus_image_fingerprint = \"$LAB_FP\"" \
+  'incus_project = "default"' \
+  'incus_pool = "default"' \
+  'incus_socket = "/var/lib/incus/unix.socket"' \
+  "gpu_pci_address = \"$GPU_PCI\"" \
+  | sudo tee -a /etc/spinifex/spinifex.toml
 ```
 
-Keep `gpu_passthrough` off. The lab and VFIO passthrough cannot run together.
+Check that no value in the output is empty. Keep `gpu_passthrough` off. The lab and VFIO passthrough cannot run together.
 
-The daemon runs as `spinifex-daemon` with `DevicePolicy=closed`. Give it only what the lab needs with the drop-in `/etc/systemd/system/spinifex-daemon.service.d/50-native-gpu-lab.conf`:
+The daemon runs as `spinifex-daemon` with `DevicePolicy=closed`. Give it only what the lab needs with a drop-in:
 
-```ini
-[Service]
-SupplementaryGroups=incus-admin
-DeviceAllow=/dev/nvidiactl rw
-DeviceAllow=/dev/nvidia0 rw
+```sh
+sudo mkdir -p /etc/systemd/system/spinifex-daemon.service.d
+printf '%s\n' '[Service]' 'SupplementaryGroups=incus-admin' \
+  'DeviceAllow=/dev/nvidiactl rw' 'DeviceAllow=/dev/nvidia0 rw' \
+  | sudo tee /etc/systemd/system/spinifex-daemon.service.d/50-native-gpu-lab.conf
 ```
 
 The `incus-admin` group gives access to the root-owned Incus socket. That access is equal to root on the Spark, which is one reason this lab is for a disposable node only. The two NVIDIA devices let the daemon run `nvidia-smi` to read the GPU name at the configured address. This set was sufficient for the Wattle A1000 prototype. If the daemon log shows an `nvidia-smi` error on the Spark, add only the device node that the error names.
@@ -212,23 +261,35 @@ Expect `gb10.large`, `arm64`, 2 vCPUs, 8192 MiB and one NVIDIA GB10 with no GPU 
 
 ## 7. Prove ordinary QEMU EC2 with KVM
 
-Launch a CPU-only arm64 instance from the Debian AMI. Select an arm64 type from `aws ec2 describe-instance-types --filters Name=processor-info.supported-architecture,Values=arm64`.
+Launch a CPU-only arm64 instance from the Debian AMI. List the arm64 types, then set `ARM_TYPE` to one of them:
 
 ```sh
-aws ec2 run-instances --image-id <debian-13-arm64 AMI> --instance-type <arm64 type> --count 1
-aws ec2 describe-instances --instance-ids <cpu id> --query 'Reservations[].Instances[].State.Name'
+aws ec2 describe-instance-types --filters Name=processor-info.supported-architecture,Values=arm64 \
+  --query 'InstanceTypes[].InstanceType' --output text
+ARM_TYPE=t4g.small
+CPU_ID=$(aws ec2 run-instances --image-id "$CTRL_AMI" --instance-type "$ARM_TYPE" --count 1 \
+  --query 'Instances[0].InstanceId' --output text)
+echo "$CPU_ID"
+aws ec2 describe-instances --instance-ids "$CPU_ID" --query 'Reservations[].Instances[].State.Name'
 ```
 
-When the state is `running`, find the QEMU process of the instance and check that it uses KVM. Use the process argv and its file descriptors. Do not connect to the QMP monitor: it serves one client, and Spinifex is already attached.
+When the state is `running`, find the QEMU process of the instance and check that it uses KVM. A process matches only if its executable is `qemu-system-aarch64` and its argv contains the instance ID. Use the argv and the file descriptors. Do not connect to the QMP monitor: it serves one client, and Spinifex is already attached.
 
 ```sh
-pid=$(pgrep -f -- "<cpu id>" | head -n1)
-tr '\0' ' ' < /proc/$pid/cmdline | grep -o -- '-enable-kvm\|accel=kvm'
-sudo ls -l /proc/$pid/fd | grep -c 'anon_inode:kvm-vm'
-sudo ls -l /proc/$pid/fd | grep -c vfio
+QEMU_PIDS=""
+for p in $(pgrep -f qemu-system-aarch64); do
+  exe=$(sudo readlink "/proc/$p/exe") || continue
+  [ "${exe##*/}" = qemu-system-aarch64 ] || continue
+  sudo cat "/proc/$p/cmdline" | tr '\0' '\n' | grep -qwF -- "$CPU_ID" && QEMU_PIDS="$QEMU_PIDS $p"
+done
+echo "QEMU processes for $CPU_ID:$QEMU_PIDS"
+QEMU_PID=${QEMU_PIDS# }
+sudo cat "/proc/$QEMU_PID/cmdline" | tr '\0' ' ' | grep -o -- '-enable-kvm\|accel=kvm'
+sudo ls -l "/proc/$QEMU_PID/fd" | grep -c 'anon_inode:kvm-vm'
+sudo ls -l "/proc/$QEMU_PID/fd" | grep -c vfio
 ```
 
-Expect KVM in the argv, at least one `anon_inode:kvm-vm` descriptor and no VFIO descriptor. Keep this instance running for the next step.
+Expect exactly one PID, KVM in the argv, at least one `anon_inode:kvm-vm` descriptor and a VFIO count of 0. Keep this instance running for the next step.
 
 ## 8. Prove gb10.large through EC2
 
@@ -237,15 +298,16 @@ The lab type accepts only the image, type, counts, client token, instance tags a
 A wrong AMI must fail with `InvalidParameterCombination` and create no instance:
 
 ```sh
-aws ec2 run-instances --image-id <debian-13-arm64 AMI> --instance-type gb10.large --count 1
+aws ec2 run-instances --image-id "$CTRL_AMI" --instance-type gb10.large --count 1
 ```
 
 Launch with a client token that you keep:
 
 ```sh
-aws ec2 run-instances --image-id <ubuntu-26.04-arm64 AMI> --instance-type gb10.large \
-  --count 1 --client-token spark-lab-1
-aws ec2 describe-instances --instance-ids <lab id> \
+LAB_ID=$(aws ec2 run-instances --image-id "$LAB_AMI" --instance-type gb10.large \
+  --count 1 --client-token spark-lab-1 --query 'Instances[0].InstanceId' --output text)
+echo "$LAB_ID"
+aws ec2 describe-instances --instance-ids "$LAB_ID" \
   --query 'Reservations[].Instances[].[InstanceId,State.Name,InstanceType,ImageId,Placement.AvailabilityZone]'
 ```
 
@@ -253,44 +315,71 @@ When the state is `running`, check that the EC2 instance ID names the Incus cont
 
 ```sh
 sudo incus list local: --format csv -c n,s,t
-sudo incus config show local:spx-<lab id> --expanded | grep -E 'privileged|nvidia.runtime|limits|base_image|pci'
-pgrep -f -- "<lab id>" | xargs -r ps -o pid=,comm= -p
+sudo incus config show "local:spx-$LAB_ID" --expanded | grep -E 'privileged|nvidia.runtime|limits|base_image|pci'
+for p in $(pgrep -f qemu-system-aarch64); do
+  sudo cat "/proc/$p/cmdline" | tr '\0' '\n' | grep -qF -- "$LAB_ID" && echo "QEMU process $p names $LAB_ID"
+done
+echo "QEMU check for $LAB_ID done"
 ```
 
-Expect `spx-<lab id>`, `RUNNING`, `CONTAINER`, `security.privileged: "false"`, `limits.cpu: "2"`, `limits.memory: 8192MiB`, the pinned fingerprint and the GB10 PCI address. No `qemu-system-aarch64` process can match the lab ID.
+Expect `spx-$LAB_ID`, `RUNNING`, `CONTAINER`, `security.privileged: "false"`, `limits.cpu: "2"`, `limits.memory: 8192MiB`, the pinned fingerprint and the GB10 PCI address. The QEMU check must print no `QEMU process` line.
 
 Run the probe in the container. Its checksum and GPU UUID must be equal to the host run in step 1:
 
 ```sh
-sudo incus file push /tmp/gb10-probe local:spx-<lab id>/root/gb10-probe --mode 0755
-sudo incus exec local:spx-<lab id> -- /root/gb10-probe --expect-cc 12.1
+sudo incus file push "$PROBE" "local:spx-$LAB_ID/root/gb10-probe" --mode 0755
+sudo incus exec "local:spx-$LAB_ID" -- /root/gb10-probe --expect-cc 12.1
 ```
 
 Check token replay and one-slot admission. The replay must return the same instance ID. A new token must fail with `InsufficientInstanceCapacity` while the slot is in use. Neither request can create a container.
 
 ```sh
-aws ec2 run-instances --image-id <ubuntu-26.04-arm64 AMI> --instance-type gb10.large --count 1 --client-token spark-lab-1
-aws ec2 run-instances --image-id <ubuntu-26.04-arm64 AMI> --instance-type gb10.large --count 1 --client-token spark-lab-2
+aws ec2 run-instances --image-id "$LAB_AMI" --instance-type gb10.large --count 1 \
+  --client-token spark-lab-1 --query 'Instances[0].InstanceId' --output text
+aws ec2 run-instances --image-id "$LAB_AMI" --instance-type gb10.large --count 1 \
+  --client-token spark-lab-2
 sudo incus list local: --format csv -c n
 ```
 
 Terminate the instance. The container must be absent after termination.
 
 ```sh
-aws ec2 terminate-instances --instance-ids <lab id>
-aws ec2 describe-instances --instance-ids <lab id> --query 'Reservations[].Instances[].State.Name'
-sudo incus info local:spx-<lab id>
+aws ec2 terminate-instances --instance-ids "$LAB_ID"
+aws ec2 describe-instances --instance-ids "$LAB_ID" --query 'Reservations[].Instances[].State.Name'
+sudo incus info "local:spx-$LAB_ID"
 ```
 
-Expect `terminated` and `Instance not found`. Then launch a new `gb10.large` with a new client token to prove that the slot is free, run the probe again and terminate it. Check that the CPU-only instance from step 7 is still `running`, then terminate it.
+Expect `terminated` and `Instance not found`. Then prove that the slot is free with a new client token:
+
+```sh
+LAB_ID2=$(aws ec2 run-instances --image-id "$LAB_AMI" --instance-type gb10.large \
+  --count 1 --client-token spark-lab-3 --query 'Instances[0].InstanceId' --output text)
+aws ec2 describe-instances --instance-ids "$LAB_ID2" --query 'Reservations[].Instances[].State.Name'
+```
+
+When the state is `running`, run the probe again and terminate the instance:
+
+```sh
+sudo incus file push "$PROBE" "local:spx-$LAB_ID2/root/gb10-probe" --mode 0755
+sudo incus exec "local:spx-$LAB_ID2" -- /root/gb10-probe --expect-cc 12.1
+aws ec2 terminate-instances --instance-ids "$LAB_ID2"
+```
+
+Check that the CPU-only instance from step 7 is still `running`, then terminate it:
+
+```sh
+aws ec2 describe-instances --instance-ids "$CPU_ID" --query 'Reservations[].Instances[].State.Name'
+aws ec2 terminate-instances --instance-ids "$CPU_ID"
+```
 
 ## Disable and revert
 
-Terminate every `gb10.large` instance first, and confirm that `sudo incus list local:` shows no `spx-` container. Then:
+Terminate every `gb10.large` instance first, and confirm that `sudo incus list local:` shows no `spx-` container. Then remove the drop-in, restore the saved configuration and restart the daemon:
 
 ```sh
+cd "$HOME/gb10-lab"
 sudo rm /etc/systemd/system/spinifex-daemon.service.d/50-native-gpu-lab.conf
-# Remove the [nodes.node1.daemon.native_gpu_lab] section, or restore the saved spinifex.toml.
+sudo cp "$HOME/gb10-lab/spinifex.toml.before-lab" /etc/spinifex/spinifex.toml
 sudo systemctl daemon-reload
 sudo systemctl restart spinifex-daemon
 aws ec2 describe-instance-types --instance-types gb10.large
@@ -307,6 +396,8 @@ The last command must fail with `InvalidInstanceType`. To remove Spinifex from t
 - **Not qualified here:** a real restart, stop and start, the customer network and storage contracts, and the production executor trust boundary. The GB10 feature plan owns these items.
 
 ## Tests
+
+Run the tests from this directory on the x86-64 build host:
 
 ```sh
 tests/run_test.sh

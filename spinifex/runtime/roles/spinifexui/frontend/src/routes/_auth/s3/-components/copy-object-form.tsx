@@ -127,7 +127,14 @@ export function CopyObjectForm({
   })
 
   const values = { destinationBucket, destinationKey }
-  const versioning = useQuery(s3BucketVersioningQueryOptions(destinationBucket))
+
+  // Read on open and on each bucket change, so the warning goes only after a
+  // read of this form's own, and a cached Enabled cannot hide it.
+  const versioning = useQuery({
+    ...s3BucketVersioningQueryOptions(destinationBucket),
+    staleTime: 0,
+    refetchOnMount: "always",
+  })
 
   const names = (buckets.data?.Buckets ?? []).flatMap(({ Name }) =>
     Name ? [Name] : [],

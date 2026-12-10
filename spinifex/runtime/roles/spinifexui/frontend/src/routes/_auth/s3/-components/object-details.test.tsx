@@ -194,7 +194,9 @@ describe("CopyObjectForm", () => {
     queryClient.setQueryData(versioningKey, "Enabled")
     const { form } = await openCopyForm(queryClient)
 
-    expect(within(form).queryByText(/cannot be recovered/u)).toBeNull()
+    await waitFor(() => {
+      expect(within(form).queryByText(/cannot be recovered/u)).toBeNull()
+    })
 
     // A window-focus refresh, made by hand as the test client never refetches.
     versioning(s3Error("AccessDenied", 403))
@@ -204,6 +206,38 @@ describe("CopyObjectForm", () => {
     await expect(
       within(form).findByText(/cannot be recovered/u),
     ).resolves.toBeInTheDocument()
+  })
+
+  it("reads versioning again over a fresh cached Enabled", async () => {
+    const queryClient = createTestQueryClient()
+    const versioningKey = ["s3", "buckets", "photos", "versioning"]
+    queryClient.setQueryData(versioningKey, "Enabled")
+    versioning("Suspended")
+    const { form } = await openCopyForm(queryClient)
+
+    await waitFor(() => {
+      expect(queryClient.getQueryData(versioningKey)).toBe("Suspended")
+    })
+    expect(within(form).getByText(/cannot be recovered/u)).toBeInTheDocument()
+  })
+
+  it("reads versioning again for a chosen bucket with a fresh cached Enabled", async () => {
+    const queryClient = createTestQueryClient()
+    const archiveKey = ["s3", "buckets", "archive", "versioning"]
+    queryClient.setQueryData(archiveKey, "Enabled")
+    const { user, form } = await openCopyForm(queryClient)
+
+    await waitFor(() => {
+      expect(within(form).queryByText(/cannot be recovered/u)).toBeNull()
+    })
+    versioning("Suspended")
+    await user.click(within(form).getByLabelText("Destination bucket"))
+    await user.click(screen.getByRole("option", { name: "archive" }))
+
+    await waitFor(() => {
+      expect(queryClient.getQueryData(archiveKey)).toBe("Suspended")
+    })
+    expect(within(form).getByText(/cannot be recovered/u)).toBeInTheDocument()
   })
 
   // A pending read warns, so the warning leaves once Enabled arrives.

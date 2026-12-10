@@ -1,5 +1,5 @@
 import type { Listener } from "@aws-sdk/client-elastic-load-balancing-v2"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries } from "@tanstack/react-query"
 import { Pencil, Trash2 } from "lucide-react"
 import { useState } from "react"
 
@@ -55,16 +55,20 @@ export function ListenersTab({
 }: ListenersTabProps) {
   const protocols = protocolsForType(lbType)
 
-  const { data: listenersData } = useSuspenseQuery(
-    elbv2ListenersQueryOptions(loadBalancerArn),
-  )
-
-  const { data: tgsData } = useSuspenseQuery(elbv2TargetGroupsQueryOptions)
-  const { data: certsData } = useSuspenseQuery(acmCertificatesQueryOptions)
-
-  const { data: sslPoliciesData } = useSuspenseQuery(
-    elbv2SslPoliciesQueryOptions,
-  )
+  const [
+    { data: listenersData },
+    { data: tgsData },
+    { data: certsData },
+    { data: sslPoliciesData },
+  ] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [
+      elbv2ListenersQueryOptions(loadBalancerArn),
+      elbv2TargetGroupsQueryOptions,
+      acmCertificatesQueryOptions,
+      elbv2SslPoliciesQueryOptions,
+    ],
+  })
 
   const createMutation = useCreateListener()
   const deleteMutation = useDeleteListener()

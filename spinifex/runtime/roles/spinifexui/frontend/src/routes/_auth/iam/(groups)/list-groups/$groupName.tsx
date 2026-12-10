@@ -4,13 +4,7 @@ import { z } from "zod"
 
 import { BackLink } from "@/components/back-link"
 import { panelSearchFields } from "@/lib/panel-search"
-import {
-  iamAttachedGroupPoliciesQueryOptions,
-  iamGroupPoliciesQueryOptions,
-  iamGroupQueryOptions,
-  iamPoliciesQueryOptions,
-  iamUsersQueryOptions,
-} from "@/queries/iam"
+import { iamGroupQueryOptions, loadIamGroupDetail } from "@/queries/iam"
 
 import { GroupDetails } from "../-components/group-details"
 
@@ -20,28 +14,7 @@ export const Route = createFileRoute(
   validateSearch: z.object({ tab: panelSearchFields.tab }),
   search: { middlewares: [stripSearchParams({ tab: "overview" })] },
   loader: async ({ context, params }) => {
-    await Promise.all([
-      context.queryClient.query({
-        ...iamGroupQueryOptions(params.groupName),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...iamAttachedGroupPoliciesQueryOptions(params.groupName),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...iamPoliciesQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...iamUsersQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...iamGroupPoliciesQueryOptions(params.groupName),
-        staleTime: "static",
-      }),
-    ])
+    await loadIamGroupDetail(context.queryClient, params.groupName)
   },
   head: ({ params }) => ({
     meta: [{ title: `${params.groupName} | IAM` }],

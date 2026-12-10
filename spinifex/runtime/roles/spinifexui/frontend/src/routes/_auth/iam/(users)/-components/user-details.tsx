@@ -1,5 +1,5 @@
 import type { AccessKeyMetadata, User } from "@aws-sdk/client-iam"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { usePrefetchQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import {
   Eye,
@@ -350,6 +350,9 @@ function Settings({
 }) {
   const remove = useDeleteUser()
   const [confirm, setConfirm] = useState(false)
+  // Both start here, so the second section does not wait for the first.
+  usePrefetchQuery(iamAccessKeysQueryOptions(userName))
+  usePrefetchQuery(iamUserQueryOptions(userName))
 
   return (
     <>

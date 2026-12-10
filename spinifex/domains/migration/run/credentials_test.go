@@ -41,7 +41,7 @@ func (s *switchableState) CheckActive(context.Context, string, string) error {
 	return nil
 }
 
-// Verifies: Q-434
+// Verifies: Q-434. A deleted connection stops the next AWS call.
 func TestDiscoveryStopsOnceConnectionIsDeleted(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

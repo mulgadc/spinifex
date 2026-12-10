@@ -36,10 +36,11 @@ func TestRunInstancesBurstIsNotCountedTwice(t *testing.T) {
 	rm.nbdkitMainMiB = 1024
 	rm.mu.Unlock()
 
+	instanceType := getTestInstanceType(t)
 	nc := daemon.natsConn
 	for subject, h := range map[string]func(*Daemon) natsHandler{
-		clusterv1.NodeStatusSubject:   func(d *Daemon) natsHandler { return d.handleNodeStatus },
-		"ec2.RunInstances.t3.micro.*": func(d *Daemon) natsHandler { return d.handleEC2RunInstances },
+		clusterv1.NodeStatusSubject:               func(d *Daemon) natsHandler { return d.handleNodeStatus },
+		"ec2.RunInstances." + instanceType + ".*": func(d *Daemon) natsHandler { return d.handleEC2RunInstances },
 		"ec2.DescribeInstanceTypes": func(d *Daemon) natsHandler {
 			return handleNATSRequest(d.node, d.instanceService.DescribeInstanceTypes)
 		},
@@ -52,7 +53,7 @@ func TestRunInstancesBurstIsNotCountedTwice(t *testing.T) {
 	launch := func() (string, error) {
 		res, err := ec2instanceapi.RunInstances(t.Context(), &ec2.RunInstancesInput{
 			ImageId:      aws.String("ami-burst"),
-			InstanceType: aws.String("t3.micro"),
+			InstanceType: aws.String(instanceType),
 			MinCount:     aws.Int64(1),
 			MaxCount:     aws.Int64(1),
 		}, nc, nil, nil, testAccountID, nil, nil, 1)

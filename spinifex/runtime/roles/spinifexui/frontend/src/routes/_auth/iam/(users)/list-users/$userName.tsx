@@ -6,11 +6,8 @@ import { BackLink } from "@/components/back-link"
 import { panelSearchFields } from "@/lib/panel-search"
 import {
   iamAccessKeysQueryOptions,
-  iamAttachedUserPoliciesQueryOptions,
-  iamGroupsForUserQueryOptions,
-  iamPoliciesQueryOptions,
-  iamUserPoliciesQueryOptions,
   iamUserQueryOptions,
+  loadIamUserOverview,
 } from "@/queries/iam"
 
 import { UserDetails } from "../-components/user-details"
@@ -21,28 +18,13 @@ export const Route = createFileRoute("/_auth/iam/(users)/list-users/$userName")(
     search: { middlewares: [stripSearchParams({ tab: "overview" })] },
     loader: async ({ context, params }) => {
       await Promise.all([
+        loadIamUserOverview(context.queryClient, params.userName),
         context.queryClient.query({
           ...iamUserQueryOptions(params.userName),
           staleTime: "static",
         }),
         context.queryClient.query({
           ...iamAccessKeysQueryOptions(params.userName),
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamAttachedUserPoliciesQueryOptions(params.userName),
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamPoliciesQueryOptions,
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamGroupsForUserQueryOptions(params.userName),
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamUserPoliciesQueryOptions(params.userName),
           staleTime: "static",
         }),
       ])

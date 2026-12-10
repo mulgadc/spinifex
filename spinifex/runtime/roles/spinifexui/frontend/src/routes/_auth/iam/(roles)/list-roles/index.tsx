@@ -7,7 +7,7 @@ import {
   type PanelSearch,
   panelSearchFields,
 } from "@/lib/panel-search"
-import { iamRolesQueryOptions } from "@/queries/iam"
+import { iamRolesQueryOptions, loadIamRoleDetail } from "@/queries/iam"
 
 import { RolesPage } from "../-components/roles-page"
 
@@ -15,7 +15,16 @@ export const Route = createFileRoute("/_auth/iam/(roles)/list-roles/")({
   validateSearch: z.object(panelSearchFields),
   // Defaults stay out of the URL, so the plain list keeps its plain address.
   search: { middlewares: [stripSearchParams(CLOSED_PANEL)] },
-  loader: async ({ context }) => {
+  loaderDeps: ({ search }) => ({ selected: search.selected }),
+  loader: async ({ context, deps }) => {
+    // The open panel's queries start beside the list's, so none waits for
+    // another. The panel shows their errors, so this start ignores them.
+    if (deps.selected !== "") {
+      void loadIamRoleDetail(context.queryClient, deps.selected).catch(
+        () => null,
+      )
+    }
+
     await context.queryClient.query({
       ...iamRolesQueryOptions,
       staleTime: "static",

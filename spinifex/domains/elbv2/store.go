@@ -54,9 +54,9 @@ type Store struct {
 	// js is what a watcher's bucket reopens against after the stream is lost.
 	js jetstream.JetStream
 
-	// leaderGet reads one load balancer, target group or listener record. A
-	// replica that has not applied a create or a delete is never its source.
-	leaderGet fixtureLeaderGet
+	// pointGet reads one load balancer, target group or listener record. It asks
+	// the stream leader, so a replica that is behind is never its source.
+	pointGet fixtureLeaderGet
 
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
@@ -103,7 +103,15 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 	}
 
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
-	return &Store{kv: kv, js: js, leaderGet: leaderGetOf(js, KVBucketELBv2), now: time.Now, claimTTL: lbNameClaimTTL}, nil
+	return &Store{kv: kv, js: js, pointGet: leaderGetOf(js, KVBucketELBv2), now: time.Now, claimTTL: lbNameClaimTTL}, nil
+}
+
+// replicaReads returns the store with point reads that any replica answers. It
+// is for a config rebuild, which reads one record for each stored relationship.
+func (s *Store) replicaReads() *Store {
+	r := *s
+	r.pointGet = s.kv.Get
+	return &r
 }
 
 // --- Load Balancer CRUD ---
@@ -261,23 +269,18 @@ func (s *Store) UpdateLoadBalancer(ctx context.Context, lbID string, mutate func
 
 // GetLoadBalancer retrieves a load balancer by its short ID.
 func (s *Store) GetLoadBalancer(ctx context.Context, lbID string) (*LoadBalancerRecord, error) {
-	return readRecord[LoadBalancerRecord](ctx, s.leaderGet, KeyPrefixLB+lbID, "load balancer")
-}
-
-// readRecord decodes the record that get answers for key. An absent key is nil.
-func readRecord[T any](ctx context.Context, get func(context.Context, string) (jetstream.KeyValueEntry, error), key, what string) (*T, error) {
-	entry, err := get(ctx, key)
+	entry, err := s.pointGet(ctx, KeyPrefixLB+lbID)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	var rec T
-	if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-		return nil, fmt.Errorf("unmarshal %s: %w", what, err)
+	var lb LoadBalancerRecord
+	if err := json.Unmarshal(entry.Value(), &lb); err != nil {
+		return nil, fmt.Errorf("unmarshal load balancer: %w", err)
 	}
-	return &rec, nil
+	return &lb, nil
 }
 
 // DeleteLoadBalancer removes a load balancer by its short ID.
@@ -401,7 +404,18 @@ func (s *Store) PutTargetGroup(ctx context.Context, tg *TargetGroupRecord) error
 
 // GetTargetGroup retrieves a target group by its short ID.
 func (s *Store) GetTargetGroup(ctx context.Context, tgID string) (*TargetGroupRecord, error) {
-	return readRecord[TargetGroupRecord](ctx, s.leaderGet, KeyPrefixTG+tgID, "target group")
+	entry, err := s.pointGet(ctx, KeyPrefixTG+tgID)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var tg TargetGroupRecord
+	if err := json.Unmarshal(entry.Value(), &tg); err != nil {
+		return nil, fmt.Errorf("unmarshal target group: %w", err)
+	}
+	return &tg, nil
 }
 
 // DeleteTargetGroup removes a target group by its short ID.
@@ -442,21 +456,22 @@ func (s *Store) GetTargetGroupByArn(ctx context.Context, arn string) (*TargetGro
 	return tg, nil
 }
 
-// TargetGroupsForLB returns a load balancer and the target groups attached to
-// it via its listeners and rules; both are nil for an absent load balancer.
-// Its callers run it for every load balancer, so its reads stay replica gets.
-func (s *Store) TargetGroupsForLB(ctx context.Context, lbID string) (*LoadBalancerRecord, []*TargetGroupRecord, error) {
-	lb, err := readRecord[LoadBalancerRecord](ctx, s.kv.Get, KeyPrefixLB+lbID, "load balancer")
+// TargetGroupsForLB returns only the target groups attached to a load balancer
+// via its listeners. It follows LB ID → LB ARN → listeners → TG ARNs → TGs.
+// Its callers run it for every load balancer, so its reads stay replica reads.
+func (s *Store) TargetGroupsForLB(ctx context.Context, lbID string) ([]*TargetGroupRecord, error) {
+	s = s.replicaReads()
+	lb, err := s.GetLoadBalancer(ctx, lbID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("get load balancer %s: %w", lbID, err)
+		return nil, fmt.Errorf("get load balancer %s: %w", lbID, err)
 	}
 	if lb == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 
 	listeners, err := s.ListListenersByLB(ctx, lb.LoadBalancerArn)
 	if err != nil {
-		return nil, nil, fmt.Errorf("list listeners for %s: %w", lbID, err)
+		return nil, fmt.Errorf("list listeners for %s: %w", lbID, err)
 	}
 
 	// Collect unique TG IDs from default actions and rule actions; rule TGs must
@@ -477,7 +492,7 @@ func (s *Store) TargetGroupsForLB(ctx context.Context, lbID string) (*LoadBalanc
 		}
 		rules, err := s.ListRulesByListener(ctx, l.ListenerArn)
 		if err != nil {
-			return nil, nil, fmt.Errorf("list rules for listener %s: %w", l.ListenerArn, err)
+			return nil, fmt.Errorf("list rules for listener %s: %w", l.ListenerArn, err)
 		}
 		for _, r := range rules {
 			for _, a := range r.Actions {
@@ -488,15 +503,15 @@ func (s *Store) TargetGroupsForLB(ctx context.Context, lbID string) (*LoadBalanc
 
 	tgs := make([]*TargetGroupRecord, 0, len(seen))
 	for tgID := range seen {
-		tg, err := readRecord[TargetGroupRecord](ctx, s.kv.Get, KeyPrefixTG+tgID, "target group")
+		tg, err := s.GetTargetGroup(ctx, tgID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("get target group %s: %w", tgID, err)
+			return nil, fmt.Errorf("get target group %s: %w", tgID, err)
 		}
 		if tg != nil {
 			tgs = append(tgs, tg)
 		}
 	}
-	return lb, tgs, nil
+	return tgs, nil
 }
 
 // TargetGroupInUse reports whether any listener default action or rule action
@@ -560,7 +575,18 @@ func (s *Store) PutListener(ctx context.Context, l *ListenerRecord) error {
 
 // GetListener retrieves a listener by its short ID.
 func (s *Store) GetListener(ctx context.Context, listenerID string) (*ListenerRecord, error) {
-	return readRecord[ListenerRecord](ctx, s.leaderGet, KeyPrefixListener+listenerID, "listener")
+	entry, err := s.pointGet(ctx, KeyPrefixListener+listenerID)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var l ListenerRecord
+	if err := json.Unmarshal(entry.Value(), &l); err != nil {
+		return nil, fmt.Errorf("unmarshal listener: %w", err)
+	}
+	return &l, nil
 }
 
 // DeleteListener removes a listener by its short ID.

@@ -412,7 +412,7 @@ func TestLBAgentHeartbeatLosingToTimeoutDoesNotActivate(t *testing.T) {
 	l := tcpListener(lb.LoadBalancerArn+"/l1", "racetmo-l1", ProtocolTCP, 5432, tgArn)
 	l.LoadBalancerArn = lb.LoadBalancerArn
 	require.NoError(t, svc.store.PutListener(t.Context(), l))
-	_, tgs, err := svc.store.TargetGroupsForLB(t.Context(), lb.LoadBalancerID)
+	tgs, err := svc.store.TargetGroupsForLB(t.Context(), lb.LoadBalancerID)
 	require.NoError(t, err)
 	require.Len(t, tgs, 1, "the listener associates the target group with the LB")
 

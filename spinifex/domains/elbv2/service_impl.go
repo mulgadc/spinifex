@@ -677,12 +677,6 @@ func (s *ELBv2ServiceImpl) resolveENIBindAddr(ctx context.Context, lb *LoadBalan
 // updateStoredConfig generates the data-plane config, hashes it, and stores it
 // on the LB record. The agent fetches it on the next heartbeat when the hash changes.
 func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalancerRecord) error {
-	return s.storeConfig(ctx, lb, nil)
-}
-
-// storeConfig is updateStoredConfig for a caller that holds the load balancer's
-// target groups: a non-nil known is the whole set, and no target group is read.
-func (s *ELBv2ServiceImpl) storeConfig(ctx context.Context, lb *LoadBalancerRecord, known []*TargetGroupRecord) error {
 	if lb.InstanceID == "" {
 		return nil
 	}
@@ -698,36 +692,25 @@ func (s *ELBv2ServiceImpl) storeConfig(ctx context.Context, lb *LoadBalancerReco
 	// Collect rules per listener and target groups referenced by listeners + rules.
 	rulesByListener := make(map[string][]*RuleRecord)
 	tgByArn := make(map[string]*TargetGroupRecord)
-	for _, tg := range known {
-		tgByArn[tg.TargetGroupArn] = tg
-	}
 
-	// A failed read stops the render: a config with no backends must not replace a good one.
-	loadTG := func(tgArn string) error {
-		if tgArn == "" || known != nil {
-			return nil
+	loadTG := func(tgArn string) {
+		if tgArn == "" {
+			return
 		}
 		if _, ok := tgByArn[tgArn]; ok {
-			return nil
+			return
 		}
-		tg, tgErr := s.store.GetTargetGroupByArn(ctx, tgArn)
-		if tgErr != nil {
-			slog.ErrorContext(ctx, "updateStoredConfig: failed to get target group", "tgArn", tgArn, "err", tgErr)
-			return fmt.Errorf("get target group: %w", tgErr)
-		}
-		if tg == nil {
+		tg, tgErr := s.store.replicaReads().GetTargetGroupByArn(ctx, tgArn)
+		if tgErr != nil || tg == nil {
 			slog.DebugContext(ctx, "updateStoredConfig: target group not found", "tgArn", tgArn)
-			return nil
+			return
 		}
 		tgByArn[tgArn] = tg
-		return nil
 	}
 
 	for _, l := range listeners {
 		for _, a := range l.DefaultActions {
-			if err := loadTG(a.TargetGroupArn); err != nil {
-				return err
-			}
+			loadTG(a.TargetGroupArn)
 		}
 		rules, rErr := s.store.ListRulesByListener(ctx, l.ListenerArn)
 		if rErr != nil {
@@ -739,9 +722,7 @@ func (s *ELBv2ServiceImpl) storeConfig(ctx context.Context, lb *LoadBalancerReco
 		}
 		for _, r := range rules {
 			for _, a := range r.Actions {
-				if err := loadTG(a.TargetGroupArn); err != nil {
-					return err
-				}
+				loadTG(a.TargetGroupArn)
 			}
 		}
 	}
@@ -798,7 +779,7 @@ func (s *ELBv2ServiceImpl) storeConfig(ctx context.Context, lb *LoadBalancerReco
 
 // reRenderForTargetGroups regenerates the stored config of every load balancer
 // that references one of tgIDs, so a target health change reaches the data plane.
-// The LB is read just before rendering and failures are logged, never returned.
+// The LB is re-read just before rendering and failures are logged, never returned.
 func (s *ELBv2ServiceImpl) reRenderForTargetGroups(ctx context.Context, tgIDs []string) {
 	changed := make(map[string]struct{}, len(tgIDs))
 	for _, id := range tgIDs {
@@ -810,7 +791,7 @@ func (s *ELBv2ServiceImpl) reRenderForTargetGroups(ctx context.Context, tgIDs []
 		return
 	}
 	for _, listed := range lbs {
-		lb, tgs, err := s.store.TargetGroupsForLB(ctx, listed.LoadBalancerID)
+		tgs, err := s.store.TargetGroupsForLB(ctx, listed.LoadBalancerID)
 		if err != nil {
 			slog.ErrorContext(ctx, "reRenderForTargetGroups: failed to resolve target groups", "lbId", listed.LoadBalancerID, "err", err)
 			continue
@@ -825,7 +806,12 @@ func (s *ELBv2ServiceImpl) reRenderForTargetGroups(ctx context.Context, tgIDs []
 		if !uses {
 			continue
 		}
-		if err := s.storeConfig(ctx, lb, tgs); err != nil {
+		lb, err := s.store.replicaReads().GetLoadBalancer(ctx, listed.LoadBalancerID)
+		if err != nil || lb == nil {
+			slog.ErrorContext(ctx, "reRenderForTargetGroups: failed to re-read load balancer", "lbId", listed.LoadBalancerID, "err", err)
+			continue
+		}
+		if err := s.updateStoredConfig(ctx, lb); err != nil {
 			slog.ErrorContext(ctx, "reRenderForTargetGroups: re-render failed", "lbId", lb.LoadBalancerID, "err", err)
 		}
 	}
@@ -968,7 +954,7 @@ func (s *ELBv2ServiceImpl) updateStoredConfigForTargetGroup(ctx context.Context,
 	}
 
 	for lbArn := range lbArns {
-		lb, lbErr := s.store.GetLoadBalancerByArn(ctx, lbArn)
+		lb, lbErr := s.store.replicaReads().GetLoadBalancerByArn(ctx, lbArn)
 		if lbErr != nil || lb == nil {
 			continue
 		}
@@ -1007,7 +993,7 @@ func (s *ELBv2ServiceImpl) UpdateStoredConfigForCert(ctx context.Context, certAr
 	}
 
 	for lbArn := range lbArns {
-		lb, lbErr := s.store.GetLoadBalancerByArn(ctx, lbArn)
+		lb, lbErr := s.store.replicaReads().GetLoadBalancerByArn(ctx, lbArn)
 		if lbErr != nil || lb == nil {
 			continue
 		}
@@ -3263,7 +3249,7 @@ func (s *ELBv2ServiceImpl) DeleteListener(ctx context.Context, input *elbv2.Dele
 	}
 
 	// Reload or stop HAProxy after listener removal
-	lb, lbErr := s.store.GetLoadBalancerByArn(ctx, listener.LoadBalancerArn)
+	lb, lbErr := s.store.replicaReads().GetLoadBalancerByArn(ctx, listener.LoadBalancerArn)
 	if lbErr == nil && lb != nil {
 		// Close the listener port on the NLB's managed front-end SG.
 		if lb.Type == LoadBalancerTypeNetwork && lb.NLBManagedSGID != "" && s.VPCService != nil {

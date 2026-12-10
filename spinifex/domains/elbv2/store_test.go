@@ -455,9 +455,8 @@ func TestTargetGroupsForLB(t *testing.T) {
 	store := setupTestStore(t)
 
 	// Non-existent LB returns nil, nil
-	none, tgs, err := store.TargetGroupsForLB(t.Context(), "nonexistent")
+	tgs, err := store.TargetGroupsForLB(t.Context(), "nonexistent")
 	require.NoError(t, err)
-	assert.Nil(t, none)
 	assert.Nil(t, tgs)
 
 	lb := newTestLB("tgflb1", "my-alb")
@@ -479,10 +478,8 @@ func TestTargetGroupsForLB(t *testing.T) {
 	}
 	require.NoError(t, store.PutListener(t.Context(), listener))
 
-	found, tgs, err := store.TargetGroupsForLB(t.Context(), "tgflb1")
+	tgs, err = store.TargetGroupsForLB(t.Context(), "tgflb1")
 	require.NoError(t, err)
-	require.NotNil(t, found)
-	assert.Equal(t, lb.LoadBalancerArn, found.LoadBalancerArn)
 	require.Len(t, tgs, 1)
 	assert.Equal(t, "tg001", tgs[0].TargetGroupID)
 }

@@ -344,3 +344,23 @@ func TestNoSuchKeyError(t *testing.T) {
 // Test that the interface is properly defined.
 var _ ObjectStore = (*MemoryObjectStore)(nil)
 var _ ObjectStore = (*S3ObjectStore)(nil)
+
+// A ranged read returns only the bytes of the range, as S3 does.
+func TestMemoryObjectStore_GetRange(t *testing.T) {
+	store := NewMemoryObjectStore()
+	_, err := store.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String("b"), Key: aws.String("k"), Body: bytes.NewReader([]byte("0123456789"))})
+	require.NoError(t, err)
+
+	out, err := store.GetObject(t.Context(), &s3.GetObjectInput{Bucket: aws.String("b"), Key: aws.String("k"), Range: aws.String("bytes=2-4")})
+	require.NoError(t, err)
+	data, _ := io.ReadAll(out.Body)
+	assert.Equal(t, "234", string(data))
+
+	out, err = store.GetObject(t.Context(), &s3.GetObjectInput{Bucket: aws.String("b"), Key: aws.String("k"), Range: aws.String("bytes=8-100")})
+	require.NoError(t, err)
+	data, _ = io.ReadAll(out.Body)
+	assert.Equal(t, "89", string(data), "a range past the end stops at the end")
+
+	_, err = store.GetObject(t.Context(), &s3.GetObjectInput{Bucket: aws.String("b"), Key: aws.String("k"), Range: aws.String("bytes=10-12")})
+	require.Error(t, err, "a range that starts past the end is not satisfiable")
+}

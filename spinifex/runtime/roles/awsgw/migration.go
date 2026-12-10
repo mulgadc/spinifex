@@ -43,6 +43,9 @@ type migrationEnv struct {
 	// ConnectTemplateURL is the hosted connection template; empty means no
 	// quick-create link.
 	ConnectTemplateURL string
+	// Objects and Bucket are the platform object store and bucket.
+	Objects run.Objects
+	Bucket  string
 }
 
 // migrationSetup serves the migration API only on a node that enables it. A
@@ -101,6 +104,9 @@ func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyVa
 	if env.NATS == nil || env.STS == nil || env.GatewayURL == "" || env.S3URL == "" || env.WorkDir == "" {
 		return nil, fmt.Errorf("gateway or S3 endpoint unknown")
 	}
+	if env.Objects == nil || env.Bucket == "" {
+		return nil, fmt.Errorf("the platform bucket is not configured")
+	}
 	caPEM, err := os.ReadFile(env.CAPath)
 	if err != nil {
 		return nil, fmt.Errorf("read cluster CA: %w", err)
@@ -114,7 +120,7 @@ func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyVa
 	remote := &http.Client{Timeout: migrationJobHTTPTimeout, Transport: &http.Transport{MaxIdleConnsPerHost: 32}}
 	cache := issuer.NewCache(svc.Issuer, svc.Sessions, svc, nil)
 	return &run.Service{
-		Store:       &run.Store{KV: kv},
+		Store:       &run.Store{KV: kv, Objects: env.Objects, Bucket: env.Bucket},
 		Connections: svc,
 		AWS:         cache,
 		Local:       env.STS,

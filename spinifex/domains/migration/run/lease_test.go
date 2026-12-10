@@ -115,7 +115,7 @@ func TestUpdateMigrationRetriesALostRace(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
-	st := &Store{KV: kv}
+	st := testStore(kv)
 	ctx := t.Context()
 	require.NoError(t, st.CreateMigration(ctx, &Migration{MigrationID: "mig-1", AccountID: "000000000001", CopyState: CopyRequested}))
 	require.ErrorIs(t, st.CreateMigration(ctx, &Migration{MigrationID: "mig-1", AccountID: "000000000001"}), ErrExists)

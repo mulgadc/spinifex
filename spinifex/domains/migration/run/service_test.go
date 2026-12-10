@@ -81,9 +81,8 @@ func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {
 	assert.Equal(t, "u", m.Principal.UserName)
 	assert.Empty(t, m.Volumes, "the project is not generated in the request")
 	assert.Equal(t, 0, h.vols.createdCount())
-	proj, err := h.store.GetProject(t.Context(), testAccount, id)
-	require.Error(t, err)
-	assert.Empty(t, proj)
+	_, err = h.store.ReadProjectFile(t.Context(), testAccount, id, archiveName, "")
+	require.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestStartMigrationClientTokenGivesOneRecord(t *testing.T) {

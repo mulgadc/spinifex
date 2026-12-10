@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest"
 
-import { migrationError, parseFileUri } from "./real-client"
+import {
+  type MigrationFilePart,
+  migrationError,
+  parseFileUri,
+  readMigrationFile,
+} from "./real-client"
 
 describe("migrationError", () => {
   it("keeps the code and the text that AWS returned", () => {
@@ -50,5 +55,37 @@ describe("parseFileUri", () => {
 
   it("refuses another scheme", () => {
     expect(parseFileUri("s3://bucket/key")).toBeUndefined()
+  })
+})
+
+describe("readMigrationFile", () => {
+  it("reads the parts in order and joins them", async () => {
+    const tokens: (string | undefined)[] = []
+
+    const parts: MigrationFilePart[] = [
+      { FileName: "z.zip", Body: btoa("first "), NextToken: "6:e" },
+      { FileName: "z.zip", Body: btoa("second"), NextToken: "12:e" },
+      { FileName: "z.zip", Body: btoa(" third") },
+    ]
+
+    const out = await readMigrationFile(
+      { MigrationId: "mig-1", FileName: "project.zip" },
+      async (input) => {
+        const part = parts[tokens.length]
+
+        tokens.push(input.NextToken)
+
+        if (!part) {
+          throw new Error("read past the last part")
+        }
+
+        return await Promise.resolve(part)
+      },
+    )
+
+    expect(tokens).toStrictEqual([undefined, "6:e", "12:e"])
+    expect(out.FileName).toBe("z.zip")
+    expect(out.Body.type).toBe("application/zip")
+    await expect(out.Body.text()).resolves.toBe("first second third")
   })
 })

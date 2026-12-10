@@ -33,6 +33,8 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/datacopy"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -503,7 +505,7 @@ func newHarness(t *testing.T) *harness {
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
-	h := &harness{t: t, store: &Store{KV: kv}, clock: &clock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+	h := &harness{t: t, store: testStore(kv), clock: &clock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
 		vols: &fakeVolumes{vols: map[string]*fakeVol{}},
 		exp:  &fakeExports{failNode: map[string]error{}, targets: map[string]*memTarget{}},
 		aws:  &fakeAWS{snaps: map[string]bool{}, blocks: map[int32][]byte{}, buckets: map[string]map[string][]byte{}},
@@ -588,4 +590,9 @@ func (h *harness) wantSourceContent(volumeID string) {
 	for i, b := range h.aws.blocks {
 		require.Equal(h.t, b, got.data[int(i)*testBlock:int(i+1)*testBlock], "block %d of %s", i, volumeID)
 	}
+}
+
+// testStore is a store on kv with an object store in memory.
+func testStore(kv jetstream.KeyValue) *Store {
+	return &Store{KV: kv, Objects: objectstore.NewMemoryObjectStore(), Bucket: "spinifex-platform"}
 }

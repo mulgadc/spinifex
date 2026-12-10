@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -20,15 +21,14 @@ import (
 // Jobs is the assessment and migration service the actions call.
 type Jobs interface {
 	StartAssessment(ctx context.Context, p run.Principal, connectionID, selector, clientToken string) (string, error)
-	GetAssessment(ctx context.Context, accountID, id string) (*run.Assessment, error)
+	GetMapPage(ctx context.Context, accountID, id string, n int) (*run.MapPage, error)
 	GetAssessmentStatus(ctx context.Context, accountID, id string) (*run.AssessmentStatus, error)
 	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.AssessmentStatus, string, error)
 	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
 	RetryMigration(ctx context.Context, p run.Principal, migrationID string) error
 	GetMigrations(ctx context.Context, accountID string, ids []string) ([]run.Migration, error)
 	PageMigrations(ctx context.Context, accountID, after string, limit int) ([]run.Migration, string, error)
-	Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error)
-	ProjectArchive(ctx context.Context, accountID, migrationID string) ([]byte, error)
+	ReadProjectFile(ctx context.Context, accountID, migrationID, name, token string) (*run.FilePart, error)
 }
 
 var _ Jobs = (*run.Service)(nil)
@@ -304,6 +304,7 @@ func getAssessmentResults(ctx context.Context, d Deps, accountID string, body []
 	var in struct {
 		AssessmentId string
 		Filter       string
+		NextToken    string
 	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
@@ -311,23 +312,39 @@ func getAssessmentResults(ctx context.Context, d Deps, accountID string, body []
 	if err := required("AssessmentId", in.AssessmentId); err != nil {
 		return nil, err
 	}
-	a, err := d.Jobs.GetAssessment(ctx, accountID, in.AssessmentId)
+	st, err := d.Jobs.GetAssessmentStatus(ctx, accountID, in.AssessmentId)
 	if err != nil {
 		return nil, err
 	}
 	res, links := []AssessedResource{}, []ResourceLink{}
-	if a.Map != nil {
-		for _, r := range a.Map.Resources {
-			if in.Filter != "" && r.Status != in.Filter {
-				continue
-			}
-			res = append(res, resourceWire(r, a.Map.Source.Region))
-		}
-		for _, l := range a.Map.Links {
-			links = append(links, ResourceLink{From: l.From, To: l.To, Type: l.Type, Detail: l.Detail})
+	out := map[string]any{"Resources": res, "Links": links}
+	n := 0
+	if in.NextToken != "" {
+		if n, err = strconv.Atoi(in.NextToken); err != nil || n < 1 || n >= st.MapPages {
+			return nil, awserrors.Errorf(awserrors.ErrorValidationException, "NextToken is not valid.")
 		}
 	}
-	return map[string]any{"Resources": res, "Links": links}, nil
+	if st.MapPages == 0 {
+		return out, nil
+	}
+	p, err := d.Jobs.GetMapPage(ctx, accountID, in.AssessmentId, n)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range p.Resources {
+		if in.Filter != "" && r.Status != in.Filter {
+			continue
+		}
+		res = append(res, resourceWire(r, st.Region))
+	}
+	for _, l := range p.Links {
+		links = append(links, ResourceLink{From: l.From, To: l.To, Type: l.Type, Detail: l.Detail})
+	}
+	out["Resources"], out["Links"] = res, links
+	if n+1 < st.MapPages {
+		out["NextToken"] = strconv.Itoa(n + 1)
+	}
+	return out, nil
 }
 
 func startMigration(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
@@ -472,6 +489,7 @@ func getMigrationFile(ctx context.Context, d Deps, accountID string, body []byte
 	var in struct {
 		MigrationId string
 		FileName    string
+		NextToken   string
 	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
@@ -479,21 +497,20 @@ func getMigrationFile(ctx context.Context, d Deps, accountID string, body []byte
 	if err := required("MigrationId", in.MigrationId); err != nil {
 		return nil, err
 	}
-	name := in.FileName
+	name, wire := in.FileName, in.FileName
 	if name == "" || name == "project.zip" {
-		b, err := d.Jobs.ProjectArchive(ctx, accountID, in.MigrationId)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"FileName": "spinifex-migration-" + in.MigrationId + ".zip", "Body": b}, nil
+		name, wire = "project.zip", "spinifex-migration-"+in.MigrationId+".zip"
 	}
-	files, err := d.Jobs.Project(ctx, accountID, in.MigrationId)
+	part, err := d.Jobs.ReadProjectFile(ctx, accountID, in.MigrationId, name, in.NextToken)
+	if errors.Is(err, run.ErrNotFound) {
+		return nil, awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The migration has no file %s.", name)
+	}
 	if err != nil {
 		return nil, err
 	}
-	b, ok := files[name]
-	if !ok {
-		return nil, awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The migration has no file %s.", name)
+	out := map[string]any{"FileName": wire, "Body": part.Body, "ContentLength": part.Size}
+	if part.Next != "" {
+		out["NextToken"] = part.Next
 	}
-	return map[string]any{"FileName": name, "Body": b}, nil
+	return out, nil
 }

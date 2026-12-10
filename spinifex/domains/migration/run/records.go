@@ -4,8 +4,6 @@
 package run
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -57,6 +55,8 @@ type Assessment struct {
 	DiscoveredCount map[string]int    `json:"discoveredCounts"`
 	Summary         *discover.Summary `json:"summary,omitempty"`
 	Map             *discover.Map     `json:"map,omitempty"`
+	// MapPages is the number of page objects that hold the map. The KV record holds no map.
+	MapPages int `json:"mapPages,omitempty"`
 	// Sizes are measured when the assessment completes with a verdict that is not blocked.
 	Sizes *JobSizes `json:"sizes,omitempty"`
 }
@@ -281,17 +281,18 @@ var ErrConflict = errors.New("job record changed too often")
 // casAttempts bounds the retries of one compare-and-swap write.
 const casAttempts = 20
 
-// Store keeps the job records and generated projects in the migration bucket.
+// Store keeps the job records in the migration bucket, and the assessment
+// maps and generated projects as objects in the platform bucket.
 type Store struct {
-	KV jetstream.KeyValue
+	KV      jetstream.KeyValue
+	Objects Objects
+	Bucket  string
 }
 
 func admissionKey(accountID, id string) string  { return "admit." + accountID + "." + id }
 func assessmentKey(accountID, id string) string { return "assess." + accountID + "." + id }
 func statusKey(accountID, id string) string     { return "asum." + accountID + "." + id }
 func migrationKey(accountID, id string) string  { return "mig." + accountID + "." + id }
-func projectKey(accountID, id string) string    { return "proj." + accountID + "." + id }
-func archiveKey(accountID, id string) string    { return "projzip." + accountID + "." + id }
 func tokenKey(accountID, token string) string {
 	h := sha256.Sum256([]byte(token))
 	return "jobtoken." + accountID + "." + hex.EncodeToString(h[:16])
@@ -367,9 +368,18 @@ type Admission struct {
 	ProjectBytes int64  `json:"projectBytes,omitempty"`
 }
 
-// PutAssessment writes the record, its admission record and its status record.
+// PutAssessment writes the map pages, then the record, its admission record
+// and its status record, so a reader never sees a part of a map.
 func (s *Store) PutAssessment(ctx context.Context, a *Assessment) error {
-	if err := s.put(ctx, assessmentKey(a.AccountID, a.AssessmentID), a); err != nil {
+	rec := *a
+	if a.Map != nil {
+		pages, err := s.putMap(ctx, a.AccountID, a.AssessmentID, a.Map)
+		if err != nil {
+			return err
+		}
+		rec.Map, rec.MapPages = nil, pages
+	}
+	if err := s.put(ctx, assessmentKey(a.AccountID, a.AssessmentID), &rec); err != nil {
 		return err
 	}
 	adm := Admission{AssessmentID: a.AssessmentID, ConnectionID: a.ConnectionID, Status: a.Status,
@@ -378,6 +388,7 @@ func (s *Store) PutAssessment(ctx context.Context, a *Assessment) error {
 		adm.RecordBytes, adm.ProjectBytes = a.Sizes.RecordBytes, a.Sizes.ProjectBytes
 	}
 	st := statusOf(a)
+	st.MapPages = rec.MapPages
 	var err error
 	for range 3 {
 		if err = s.put(ctx, admissionKey(a.AccountID, a.AssessmentID), adm); err == nil {
@@ -582,11 +593,19 @@ func (s *Store) GetAssessmentStatus(ctx context.Context, accountID, id string) (
 	return &st, nil
 }
 
-// GetAssessment reads one record.
+// GetAssessment reads one record and every page of its map. Only the
+// background jobs read the whole map.
 func (s *Store) GetAssessment(ctx context.Context, accountID, id string) (*Assessment, error) {
 	var a Assessment
 	if err := s.get(ctx, assessmentKey(accountID, id), &a); err != nil {
 		return nil, err
+	}
+	if a.MapPages > 0 {
+		m, err := s.getMap(ctx, accountID, id, a.MapPages)
+		if err != nil {
+			return nil, err
+		}
+		a.Map = m
 	}
 	return &a, nil
 }
@@ -694,61 +713,6 @@ func (s *Store) GetMigration(ctx context.Context, accountID, id string) (*Migrat
 // ListMigrations reads every record of the account.
 func (s *Store) ListMigrations(ctx context.Context, accountID string) ([]Migration, error) {
 	return list[Migration](ctx, s, "mig."+accountID)
-}
-
-// PutProject stores the generated files and the zip archive of them, so a
-// download serves the stored archive.
-func (s *Store) PutProject(ctx context.Context, accountID, migrationID string, files map[string][]byte) error {
-	if err := s.put(ctx, projectKey(accountID, migrationID), files); err != nil {
-		return err
-	}
-	archive, err := zipProject(migrationID, files)
-	if err != nil {
-		return err
-	}
-	if _, err := s.KV.Put(ctx, archiveKey(accountID, migrationID), archive); err != nil {
-		return fmt.Errorf("write project archive: %w", err)
-	}
-	return nil
-}
-
-func zipProject(migrationID string, files map[string][]byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, n := range slices.Sorted(maps.Keys(files)) {
-		w, err := zw.Create("spinifex-migration-" + migrationID + "/" + n)
-		if err != nil {
-			return nil, fmt.Errorf("zip project: %w", err)
-		}
-		if _, err := w.Write(files[n]); err != nil {
-			return nil, fmt.Errorf("zip project: %w", err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		return nil, fmt.Errorf("zip project: %w", err)
-	}
-	return buf.Bytes(), nil
-}
-
-// GetProjectArchive reads the stored zip archive of the generated files.
-func (s *Store) GetProjectArchive(ctx context.Context, accountID, migrationID string) ([]byte, error) {
-	e, err := s.KV.Get(ctx, archiveKey(accountID, migrationID))
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read project archive: %w", err)
-	}
-	return e.Value(), nil
-}
-
-// GetProject reads the generated files.
-func (s *Store) GetProject(ctx context.Context, accountID, migrationID string) (map[string][]byte, error) {
-	files := map[string][]byte{}
-	if err := s.get(ctx, projectKey(accountID, migrationID), &files); err != nil {
-		return nil, err
-	}
-	return files, nil
 }
 
 // ClaimToken binds a client token to a job ID, or returns the bound ID.

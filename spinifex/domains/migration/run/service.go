@@ -321,12 +321,12 @@ func (s *Service) PageMigrations(ctx context.Context, accountID, after string, l
 	return s.Store.PageMigrations(ctx, accountID, after, limit)
 }
 
-// Project returns the generated files of a migration.
-func (s *Service) Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error) {
-	return s.Store.GetProject(ctx, accountID, migrationID)
+// GetMapPage reads one page object of the map of an assessment.
+func (s *Service) GetMapPage(ctx context.Context, accountID, id string, n int) (*MapPage, error) {
+	return s.Store.GetMapPage(ctx, accountID, id, n)
 }
 
-// ProjectArchive reads the zip archive of the generated files.
-func (s *Service) ProjectArchive(ctx context.Context, accountID, migrationID string) ([]byte, error) {
-	return s.Store.GetProjectArchive(ctx, accountID, migrationID)
+// ReadProjectFile reads one part of a generated file of a migration.
+func (s *Service) ReadProjectFile(ctx context.Context, accountID, migrationID, name, token string) (*FilePart, error) {
+	return s.Store.ReadProjectFile(ctx, accountID, migrationID, name, token)
 }

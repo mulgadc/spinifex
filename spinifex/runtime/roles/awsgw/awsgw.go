@@ -745,6 +745,7 @@ func launchService(config *config.ClusterConfig) error {
 		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
 		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
+		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
 	})
 	stsDeps := stsawsapi.Deps{STS: stsService, IAM: iamService}
 	stsControlPlane := stsawsapi.NewRegistration(stsDeps)

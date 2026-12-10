@@ -80,7 +80,7 @@ func TestStoreRoundTrip(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
-	st := &Store{KV: kv}
+	st := testStore(kv)
 	ctx := t.Context()
 
 	require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: "asmt-1", AccountID: "000000000001", Status: StatusRunning}))
@@ -93,17 +93,19 @@ func TestStoreRoundTrip(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 
 	require.NoError(t, st.PutProject(ctx, "000000000001", "mig-1", map[string][]byte{"main.tf": []byte("x")}))
-	files, err := st.GetProject(ctx, "000000000001", "mig-1")
+	file, err := st.ReadProjectFile(ctx, "000000000001", "mig-1", "main.tf", "")
 	require.NoError(t, err)
-	assert.Equal(t, []byte("x"), files["main.tf"])
-	archive, err := st.GetProjectArchive(ctx, "000000000001", "mig-1")
+	assert.Equal(t, []byte("x"), file.Body)
+	archive, err := st.ReadProjectFile(ctx, "000000000001", "mig-1", archiveName, "")
 	require.NoError(t, err)
-	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	zr, err := zip.NewReader(bytes.NewReader(archive.Body), archive.Size)
 	require.NoError(t, err)
 	require.Len(t, zr.File, 1)
 	assert.Equal(t, "spinifex-migration-mig-1/main.tf", zr.File[0].Name)
-	_, err = st.GetProjectArchive(ctx, "000000000001", "mig-2")
+	_, err = st.ReadProjectFile(ctx, "000000000001", "mig-2", archiveName, "")
 	require.ErrorIs(t, err, ErrNotFound)
+	_, err = st.ReadProjectFile(ctx, "000000000001", "mig-1", "main.tf/../../mig-2/x", "")
+	require.ErrorIs(t, err, ErrRefused)
 
 	id, err := st.ClaimToken(ctx, "000000000001", "tok with spaces", "mig-1")
 	require.NoError(t, err)
@@ -230,7 +232,7 @@ func TestPageReadsBoundedRecordsNewestFirst(t *testing.T) {
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
 	counted := &countingKV{KeyValue: kv}
-	st := &Store{KV: counted}
+	st := testStore(counted)
 	ctx := t.Context()
 
 	const jobs = 2*indexChunk + 5
@@ -276,7 +278,7 @@ func TestAssessmentStatusDoesNotGrowWithTheMap(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
-	st := &Store{KV: kv}
+	st := testStore(kv)
 	ctx := t.Context()
 
 	statusSize := func(resources int) int {
@@ -309,7 +311,7 @@ func TestPageRefusesATokenPastTheIndexHead(t *testing.T) {
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
 	counted := &countingKV{KeyValue: kv}
-	st := &Store{KV: counted}
+	st := testStore(counted)
 	ctx := t.Context()
 	require.NoError(t, st.CreateAssessment(ctx, &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, Status: StatusRunning}))
 

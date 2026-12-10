@@ -23,8 +23,10 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
 	toml "github.com/pelletier/go-toml/v2"
 )
@@ -138,6 +140,9 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 	if gatewayURL == "" || s3URL == "" {
 		return nil, fmt.Errorf("%w: gateway or S3 endpoint unknown", errMigrationCopyUnavailable)
 	}
+	if d.config.Predastore.Bucket == "" {
+		return nil, fmt.Errorf("%w: the platform bucket is not configured", errMigrationCopyUnavailable)
+	}
 	caPEM, err := os.ReadFile(d.config.NATS.CACert)
 	if err != nil {
 		return nil, fmt.Errorf("%w: read cluster CA: %w", errMigrationCopyUnavailable, err)
@@ -191,7 +196,8 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		AWSHTTP: &http.Client{Timeout: migrationCopyCallTimeout, Transport: &http.Transport{MaxIdleConnsPerHost: 32}},
 	}
 	return &run.Executor{
-		Store:       &run.Store{KV: kv},
+		Store: &run.Store{KV: kv, Bucket: d.config.Predastore.Bucket, Objects: objectstore.NewS3ObjectStoreFromConfig(
+			netaddr.DialTarget(d.config.Predastore.Host), d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey)},
 		Connections: conns,
 		Local:       sts,
 		Clients:     run.Clients{Config: cfg, Sessions: issuer.NewCache(iss, conns.Sessions, conns, nil)},

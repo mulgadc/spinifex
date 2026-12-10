@@ -148,18 +148,43 @@ export const realWorkloadReads: WorkloadReads = {
       )
     }
 
-    const out = await call<{ FileName: string; Body: string }>(
-      "GetMigrationFile",
-      JSON.stringify(file),
+    return await readMigrationFile(
+      file,
+      async (input) => await call("GetMigrationFile", JSON.stringify(input)),
     )
-
-    const type = out.FileName.endsWith(".zip")
-      ? "application/zip"
-      : "text/plain"
-
-    return {
-      FileName: out.FileName,
-      Body: new Blob([base64Bytes(out.Body)], { type }),
-    }
   },
+}
+
+export interface MigrationFilePart {
+  FileName: string
+  Body: string
+  NextToken?: string
+}
+
+// Reads a generated file part by part, in order, and joins the parts.
+// The gateway returns at most 1 MiB in one part.
+export async function readMigrationFile(
+  file: { MigrationId: string; FileName: string },
+  readPart: (input: {
+    MigrationId: string
+    FileName: string
+    NextToken?: string
+  }) => Promise<MigrationFilePart>,
+): Promise<{ FileName: string; Body: Blob }> {
+  const parts: Uint8Array<ArrayBuffer>[] = []
+  let fileName = file.FileName
+  let nextToken: string | undefined
+
+  do {
+    // oxlint-disable-next-line no-await-in-loop
+    const part = await readPart({ ...file, NextToken: nextToken })
+
+    fileName = part.FileName
+    parts.push(base64Bytes(part.Body))
+    nextToken = part.NextToken
+  } while (nextToken)
+
+  const type = fileName.endsWith(".zip") ? "application/zip" : "text/plain"
+
+  return { FileName: fileName, Body: new Blob(parts, { type }) }
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/stretchr/testify/assert"
@@ -24,8 +26,8 @@ type pagedJobs struct {
 	gets, fullReads, pages int
 }
 
-// GetAssessment reads the whole resource map, which polling must not do.
-func (j *pagedJobs) GetAssessment(context.Context, string, string) (*run.Assessment, error) {
+// GetMapPage reads the resource map, which polling must not do.
+func (j *pagedJobs) GetMapPage(context.Context, string, string, int) (*run.MapPage, error) {
 	j.fullReads++
 	return nil, run.ErrNotFound
 }
@@ -91,28 +93,87 @@ func TestDescribeAssessmentsPages(t *testing.T) {
 	assert.ErrorContains(t, err, "MaxResults")
 }
 
-// storedProject serves a stored archive and counts reads of the files.
-type storedProject struct {
+// pagedResults serves the pages of a three-page map and counts the reads.
+type pagedResults struct {
 	awsapi.Jobs
 
-	fileReads int
+	read []int
 }
 
-func (p *storedProject) Project(context.Context, string, string) (map[string][]byte, error) {
-	p.fileReads++
-	return map[string][]byte{"main.tf": []byte("x")}, nil
+func (p *pagedResults) GetAssessmentStatus(_ context.Context, _, id string) (*run.AssessmentStatus, error) {
+	return &run.AssessmentStatus{Assessment: run.Assessment{AssessmentID: id, Region: "ap-southeast-2", MapPages: 3}}, nil
 }
 
-func (p *storedProject) ProjectArchive(context.Context, string, string) ([]byte, error) {
-	return []byte("stored archive"), nil
+func (p *pagedResults) GetMapPage(_ context.Context, _, _ string, n int) (*run.MapPage, error) {
+	p.read = append(p.read, n)
+	return &run.MapPage{Pages: 3, Resources: []discover.Resource{
+		{AwsID: fmt.Sprintf("i-%d", n), Kind: discover.KindInstance, Status: discover.StatusSupported},
+		{AwsID: fmt.Sprintf("i-x%d", n), Kind: discover.KindInstance, Status: discover.StatusNotSupported},
+	}}, nil
 }
 
-// A download of project.zip serves the stored archive and builds nothing.
-func TestGetMigrationFileServesTheStoredArchive(t *testing.T) {
-	p := &storedProject{}
-	out, err := call(t, p, "GetMigrationFile", `{"MigrationId":"mig-1","FileName":"project.zip"}`)
+// Each results request reads one page object, and the pages chain through NextToken.
+func TestGetAssessmentResultsReadsOnePagePerRequest(t *testing.T) {
+	p := &pagedResults{}
+	var ids []any
+	token := ""
+	for {
+		body := `{"AssessmentId":"asmt-1","Filter":"supported"}`
+		if token != "" {
+			body = `{"AssessmentId":"asmt-1","Filter":"supported","NextToken":"` + token + `"}`
+		}
+		out, err := call(t, p, "GetAssessmentResults", body)
+		require.NoError(t, err)
+		for _, r := range out["Resources"].([]any) {
+			ids = append(ids, r.(map[string]any)["AwsId"])
+		}
+		next, _ := out["NextToken"].(string)
+		if next == "" {
+			break
+		}
+		token = next
+	}
+	assert.Equal(t, []int{0, 1, 2}, p.read, "one page object for each request")
+	assert.Equal(t, []any{"i-0", "i-1", "i-2"}, ids)
+
+	_, err := call(t, p, "GetAssessmentResults", `{"AssessmentId":"asmt-1","NextToken":"3"}`)
+	assert.ErrorContains(t, err, "NextToken")
+}
+
+// partedFile serves a file in two parts.
+type partedFile struct {
+	awsapi.Jobs
+
+	names, tokens []string
+}
+
+func (f *partedFile) ReadProjectFile(_ context.Context, _, _, name, token string) (*run.FilePart, error) {
+	f.names, f.tokens = append(f.names, name), append(f.tokens, token)
+	if name == "missing.tf" {
+		return nil, fmt.Errorf("%w: no file", run.ErrNotFound)
+	}
+	if token == "" {
+		return &run.FilePart{Body: []byte("first"), Size: 11, Next: "5:etag"}, nil
+	}
+	return &run.FilePart{Body: []byte(" part"), Size: 11}, nil
+}
+
+// A download of project.zip reads the stored archive in parts.
+func TestGetMigrationFileServesTheStoredArchiveInParts(t *testing.T) {
+	f := &partedFile{}
+	out, err := call(t, f, "GetMigrationFile", `{"MigrationId":"mig-1","FileName":"project.zip"}`)
 	require.NoError(t, err)
 	assert.Equal(t, "spinifex-migration-mig-1.zip", out["FileName"])
-	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("stored archive")), out["Body"])
-	assert.Zero(t, p.fileReads, "the request must not read the files to zip them")
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("first")), out["Body"])
+	assert.InDelta(t, 11, out["ContentLength"], 0)
+	assert.Equal(t, "5:etag", out["NextToken"])
+
+	out, err = call(t, f, "GetMigrationFile", `{"MigrationId":"mig-1","FileName":"project.zip","NextToken":"5:etag"}`)
+	require.NoError(t, err)
+	assert.NotContains(t, out, "NextToken")
+	assert.Equal(t, []string{"project.zip", "project.zip"}, f.names)
+	assert.Equal(t, []string{"", "5:etag"}, f.tokens)
+
+	_, err = call(t, f, "GetMigrationFile", `{"MigrationId":"mig-1","FileName":"missing.tf"}`)
+	assert.ErrorContains(t, err, "no file missing.tf")
 }

@@ -46,7 +46,7 @@ function seed(): QueryClient {
       },
     ],
   })
-  qc.setQueryData(["ec2", "instanceTypes"], {
+  qc.setQueryData(["ec2", "instances", "types"], {
     InstanceTypes: [
       {
         InstanceType: "t3.micro",

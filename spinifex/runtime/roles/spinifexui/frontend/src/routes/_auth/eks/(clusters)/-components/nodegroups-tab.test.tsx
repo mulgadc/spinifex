@@ -58,7 +58,7 @@ function seed(opts?: { nodegroupVersion?: string; gpuNodegroup?: boolean }) {
       { SubnetId: "subnet-a", CidrBlock: "10.0.1.0/24", VpcId: "vpc-1" },
     ],
   })
-  qc.setQueryData(["ec2", "instanceTypes"], {
+  qc.setQueryData(["ec2", "instances", "types"], {
     InstanceTypes: INSTANCE_TYPES,
   })
 

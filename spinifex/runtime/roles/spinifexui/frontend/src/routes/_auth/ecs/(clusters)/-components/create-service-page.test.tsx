@@ -2,6 +2,7 @@ import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { CreatePanel } from "@/components/create-panel"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
 const sdk = await vi.hoisted(async () => {
@@ -55,6 +56,40 @@ describe("CreateServicePage", () => {
   beforeEach(() => {
     sdk.reset()
     onClose.mockReset()
+  })
+
+  it("opens its panel and requests its catalogues together", async () => {
+    // The task definitions come from a paginator, so they are seeded. The
+    // other calls never answer: a call that waits for another is never sent.
+    const catalogues = [
+      "DescribeSubnetsCommand",
+      "DescribeSecurityGroupsCommand",
+      "DescribeTargetGroupsCommand",
+    ]
+
+    for (const name of catalogues) {
+      // oxlint-disable-next-line promise/avoid-new -- a call that never answers
+      sdk.setHandler(name, async () => await new Promise(() => {}))
+    }
+
+    const qc = createTestQueryClient()
+    qc.setQueryData(["ecs", "task-definitions"], [TASK_DEF_ARN])
+    renderWithClient(
+      <CreatePanel onClose={onClose} title="Create service">
+        <CreateServicePage cluster="web" onClose={onClose} />
+      </CreatePanel>,
+      qc,
+    )
+
+    const panel = await screen.findByRole("region", { name: "Create service" })
+    expect(panel).toContainElement(
+      screen.getByRole("status", { name: "Loading" }),
+    )
+    await waitFor(() => {
+      expect(
+        sdk.send.mock.calls.map(([command]) => command.constructor.name),
+      ).toStrictEqual(catalogues)
+    })
   })
 
   it("creates a REPLICA service without a load balancer and closes the panel", async () => {

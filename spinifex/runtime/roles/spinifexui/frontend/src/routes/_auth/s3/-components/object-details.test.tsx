@@ -176,6 +176,30 @@ describe("CopyObjectForm", () => {
     expect(submit).toBeEnabled()
   })
 
+  it.each(["reports/../copy.txt", "./copy.txt", "reports/.", ".."])(
+    "refuses the dot part in %s",
+    async (destination) => {
+      const { user, form } = await openCopyForm()
+      const key = within(form).getByLabelText("Destination key")
+
+      await user.clear(key)
+      await user.type(key, destination)
+
+      expect(within(form).getByRole("button", { name: "Copy" })).toBeDisabled()
+      expect(within(form).getByText(/no “.” or “..” part/u)).toBeInTheDocument()
+    },
+  )
+
+  it("accepts dots inside a key part", async () => {
+    const { user, form } = await openCopyForm()
+    const key = within(form).getByLabelText("Destination key")
+
+    await user.clear(key)
+    await user.type(key, "reports/..copy/.hidden.txt")
+
+    expect(within(form).getByRole("button", { name: "Copy" })).toBeEnabled()
+  })
+
   it.each([
     ["Suspended", "Suspended" as const],
     ["never versioned", undefined],

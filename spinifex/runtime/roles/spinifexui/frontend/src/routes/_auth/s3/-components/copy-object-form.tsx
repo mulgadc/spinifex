@@ -155,6 +155,12 @@ export function CopyObjectForm({
     // The S3 client drops a trailing "/" from the path, so the copy would
     // land on the key without it.
     keyProblem = "Enter a key that does not end in “/”."
+  } else if (
+    destinationKey.split("/").some((part) => part === "." || part === "..")
+  ) {
+    // The browser removes these parts from the URL after the request is
+    // signed, so S3 would refuse the signature.
+    keyProblem = "Enter a key that has no “.” or “..” part between slashes."
   } else if (sameObject) {
     keyProblem =
       "Choose another bucket or key. The copy cannot replace its source."

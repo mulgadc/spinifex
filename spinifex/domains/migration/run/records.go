@@ -473,15 +473,15 @@ func (s *Store) addToIndex(ctx context.Context, kind, accountID, id string) erro
 // The token is "<chunk>.<position>" of the next ID to read, so a page reads
 // at most limit records and limit/indexChunk+2 index chunks.
 func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token string, limit int) ([]T, string, error) {
-	n, pos := 0, -1
-	if token == "" {
-		var head indexHead
-		if _, err := s.getRev(ctx, indexHeadKey(kind, accountID), &head); err != nil {
-			return nil, "", err
+	var head indexHead
+	if _, err := s.getRev(ctx, indexHeadKey(kind, accountID), &head); err != nil {
+		return nil, "", err
+	}
+	n, pos := head.Last, -1
+	if token != "" {
+		if _, err := fmt.Sscanf(token, "%d.%d", &n, &pos); err != nil || n < 0 || pos < -1 || n > head.Last {
+			return nil, "", refused("NextToken is not valid")
 		}
-		n = head.Last
-	} else if _, err := fmt.Sscanf(token, "%d.%d", &n, &pos); err != nil || n < 0 || pos < -1 {
-		return nil, "", refused("NextToken is not valid")
 	}
 	var out []T
 	for n >= 0 && len(out) < limit {

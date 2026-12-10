@@ -301,3 +301,21 @@ func TestAssessmentStatusDoesNotGrowWithTheMap(t *testing.T) {
 	small, large := statusSize(maxBlockers), statusSize(50*maxBlockers)
 	assert.InDelta(t, small, large, 16, "the status record must not grow with the map")
 }
+
+// A token that names a chunk past the index head is refused before the
+// request reads any chunk or record.
+func TestPageRefusesATokenPastTheIndexHead(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
+	counted := &countingKV{KeyValue: kv}
+	st := &Store{KV: counted}
+	ctx := t.Context()
+	require.NoError(t, st.CreateAssessment(ctx, &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, Status: StatusRunning}))
+
+	counted.gets = 0
+	_, _, err = st.PageAssessments(ctx, testAccount, "1000000.0", 100)
+
+	require.ErrorIs(t, err, ErrRefused)
+	assert.Equal(t, 1, counted.gets, "the request reads only the index head")
+}

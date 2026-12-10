@@ -275,6 +275,15 @@ func (s *Service) runAssessment(a *Assessment, rec connect.Record, sel discover.
 	}
 	sum := discover.Assess(m, discover.Destination{AccountID: a.AccountID, Region: s.Config.Region, AvailabilityZones: azs})
 	a.Map, a.Summary = m, &sum
+	if sum.Verdict != discover.VerdictBlocked {
+		sizes, err := assessmentSizes(s.Config, a)
+		if err != nil {
+			a.Map, a.Summary = nil, nil
+			fail(err)
+			return
+		}
+		a.Sizes = sizes
+	}
 	a.Status, a.Stage, a.StatusMessage = StatusSucceeded, StageComplete, "Assessment complete"
 	if err := s.Store.PutAssessment(ctx, a); err != nil {
 		slog.ErrorContext(ctx, "store migration assessment", "assessmentId", a.AssessmentID, "err", err)
@@ -300,6 +309,11 @@ func (s *Service) PageAssessments(ctx context.Context, accountID, after string, 
 // GetMigration reads a migration. The executor and the apply write its progress.
 func (s *Service) GetMigration(ctx context.Context, accountID, id string) (*Migration, error) {
 	return s.Store.GetMigration(ctx, accountID, id)
+}
+
+// GetMigrations reads the named migrations, within the read limit of one page.
+func (s *Service) GetMigrations(ctx context.Context, accountID string, ids []string) ([]Migration, error) {
+	return s.Store.GetMigrations(ctx, accountID, ids)
 }
 
 // PageMigrations reads one page of the account's migrations.

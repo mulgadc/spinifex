@@ -25,7 +25,7 @@ type Jobs interface {
 	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.AssessmentStatus, string, error)
 	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
 	RetryMigration(ctx context.Context, p run.Principal, migrationID string) error
-	GetMigration(ctx context.Context, accountID, id string) (*run.Migration, error)
+	GetMigrations(ctx context.Context, accountID string, ids []string) ([]run.Migration, error)
 	PageMigrations(ctx context.Context, accountID, after string, limit int) ([]run.Migration, string, error)
 	Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error)
 	ProjectArchive(ctx context.Context, accountID, migrationID string) ([]byte, error)
@@ -450,12 +450,8 @@ func describeMigrations(ctx context.Context, d Deps, accountID string, body []by
 	var page []run.Migration
 	next := ""
 	if len(in.MigrationIds) > 0 {
-		for _, id := range in.MigrationIds {
-			m, err := d.Jobs.GetMigration(ctx, accountID, id)
-			if err != nil {
-				return nil, err
-			}
-			page = append(page, *m)
+		if page, err = d.Jobs.GetMigrations(ctx, accountID, in.MigrationIds); err != nil {
+			return nil, err
 		}
 	} else if page, next, err = d.Jobs.PageMigrations(ctx, accountID, in.NextToken, limit); err != nil {
 		return nil, err

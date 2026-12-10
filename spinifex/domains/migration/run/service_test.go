@@ -61,7 +61,8 @@ var principal = Principal{AccountID: testAccount, PrincipalType: "user", UserNam
 func completeAssessment(t *testing.T, h *harness) {
 	t.Helper()
 	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, ConnectionID: "conn-1",
-		Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady}}))
+		Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady},
+		Sizes: &JobSizes{RecordBytes: recordFixed, ProjectBytes: 1}}))
 }
 
 func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {

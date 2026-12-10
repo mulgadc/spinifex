@@ -57,6 +57,8 @@ type Assessment struct {
 	DiscoveredCount map[string]int    `json:"discoveredCounts"`
 	Summary         *discover.Summary `json:"summary,omitempty"`
 	Map             *discover.Map     `json:"map,omitempty"`
+	// Sizes are measured when the assessment completes with a verdict that is not blocked.
+	Sizes *JobSizes `json:"sizes,omitempty"`
 }
 
 // maxBlockers bounds the blockers that a status record names. The results
@@ -307,17 +309,23 @@ func (s *Store) put(ctx context.Context, key string, v any) error {
 }
 
 func (s *Store) get(ctx context.Context, key string, v any) error {
+	_, err := s.getSized(ctx, key, v)
+	return err
+}
+
+// getSized reads a record and returns its encoded size.
+func (s *Store) getSized(ctx context.Context, key string, v any) (int, error) {
 	e, err := s.KV.Get(ctx, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return ErrNotFound
+		return 0, ErrNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("read %s: %w", key, err)
+		return 0, fmt.Errorf("read %s: %w", key, err)
 	}
 	if err := json.Unmarshal(e.Value(), v); err != nil {
-		return fmt.Errorf("decode %s: %w", key, err)
+		return 0, fmt.Errorf("decode %s: %w", key, err)
 	}
-	return nil
+	return len(e.Value()), nil
 }
 
 func list[T any](ctx context.Context, s *Store, prefix string) ([]T, error) {
@@ -355,6 +363,8 @@ type Admission struct {
 	Status       string `json:"status"`
 	Complete     bool   `json:"complete"`
 	Blocked      bool   `json:"blocked"`
+	RecordBytes  int64  `json:"recordBytes,omitempty"`
+	ProjectBytes int64  `json:"projectBytes,omitempty"`
 }
 
 // PutAssessment writes the record, its admission record and its status record.
@@ -364,6 +374,9 @@ func (s *Store) PutAssessment(ctx context.Context, a *Assessment) error {
 	}
 	adm := Admission{AssessmentID: a.AssessmentID, ConnectionID: a.ConnectionID, Status: a.Status,
 		Complete: a.Map != nil && a.Summary != nil, Blocked: a.Summary != nil && a.Summary.Verdict == discover.VerdictBlocked}
+	if a.Sizes != nil {
+		adm.RecordBytes, adm.ProjectBytes = a.Sizes.RecordBytes, a.Sizes.ProjectBytes
+	}
 	st := statusOf(a)
 	var err error
 	for range 3 {
@@ -469,10 +482,14 @@ func (s *Store) addToIndex(ctx context.Context, kind, accountID, id string) erro
 	return fmt.Errorf("index %s: %w", id, ErrConflict)
 }
 
+// maxPageBytes bounds the migration records that one request reads.
+const maxPageBytes = 2 << 20
+
 // page reads at most limit records of kind, newest first, through the index.
 // The token is "<chunk>.<position>" of the next ID to read, so a page reads
-// at most limit records and limit/indexChunk+2 index chunks.
-func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token string, limit int) ([]T, string, error) {
+// at most limit records and limit/indexChunk+2 index chunks. A maxBytes above
+// zero also stops the page before a record of maxRecordBytes could pass it.
+func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token string, limit, maxBytes int) ([]T, string, error) {
 	var head indexHead
 	if _, err := s.getRev(ctx, indexHeadKey(kind, accountID), &head); err != nil {
 		return nil, "", err
@@ -484,7 +501,11 @@ func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token s
 		}
 	}
 	var out []T
-	for n >= 0 && len(out) < limit {
+	read := 0
+	full := func() bool {
+		return len(out) >= limit || (maxBytes > 0 && len(out) > 0 && read+maxRecordBytes > maxBytes)
+	}
+	for n >= 0 && !full() {
 		var chunk indexIDs
 		if _, err := s.getRev(ctx, indexChunkKey(kind, accountID, n), &chunk); err != nil {
 			return nil, "", err
@@ -492,15 +513,17 @@ func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token s
 		if pos < 0 || pos > len(chunk.IDs) {
 			pos = len(chunk.IDs)
 		}
-		for pos > 0 && len(out) < limit {
+		for pos > 0 && !full() {
 			pos--
 			var v T
-			if err := s.get(ctx, prefix+"."+accountID+"."+chunk.IDs[pos], &v); err != nil {
+			size, err := s.getSized(ctx, prefix+"."+accountID+"."+chunk.IDs[pos], &v)
+			if err != nil {
 				if errors.Is(err, ErrNotFound) {
 					continue
 				}
 				return nil, "", err
 			}
+			read += size
 			out = append(out, v)
 		}
 		if pos == 0 {
@@ -515,12 +538,31 @@ func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token s
 
 // PageAssessments reads one page of the account's status records, newest first.
 func (s *Store) PageAssessments(ctx context.Context, accountID, token string, limit int) ([]AssessmentStatus, string, error) {
-	return page[AssessmentStatus](ctx, s, "assess", "asum", accountID, token, limit)
+	return page[AssessmentStatus](ctx, s, "assess", "asum", accountID, token, limit, 0)
 }
 
 // PageMigrations reads one page of the account's records, newest first.
 func (s *Store) PageMigrations(ctx context.Context, accountID, token string, limit int) ([]Migration, string, error) {
-	return page[Migration](ctx, s, "mig", "mig", accountID, token, limit)
+	return page[Migration](ctx, s, "mig", "mig", accountID, token, limit, maxPageBytes)
+}
+
+// GetMigrations reads the named records. It refuses names whose records
+// are larger than maxPageBytes together.
+func (s *Store) GetMigrations(ctx context.Context, accountID string, ids []string) ([]Migration, error) {
+	out := make([]Migration, 0, len(ids))
+	read := 0
+	for _, id := range ids {
+		var m Migration
+		size, err := s.getSized(ctx, migrationKey(accountID, id), &m)
+		if err != nil {
+			return nil, err
+		}
+		if read += size; read > maxPageBytes {
+			return nil, refused("the named migrations are larger than %d MiB together; name fewer MigrationIds", maxPageBytes>>20)
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 // CreateAssessment lists a new assessment and writes its first version.
@@ -556,12 +598,14 @@ func (s *Store) ListAssessments(ctx context.Context, accountID string) ([]Assess
 
 // PutMigration writes the record.
 func (s *Store) PutMigration(ctx context.Context, m *Migration) error {
+	boundText(m)
 	return s.put(ctx, migrationKey(m.AccountID, m.MigrationID), m)
 }
 
 // CreateMigration writes the first version of a record. It fails with
 // ErrExists when the record is there already.
 func (s *Store) CreateMigration(ctx context.Context, m *Migration) error {
+	boundText(m)
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return fmt.Errorf("encode migration: %w", err)
@@ -598,6 +642,7 @@ func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn fu
 		if err := fn(&m); err != nil {
 			return nil, err
 		}
+		boundText(&m)
 		raw, err := json.Marshal(&m)
 		if err != nil {
 			return nil, fmt.Errorf("encode %s: %w", key, err)

@@ -554,19 +554,8 @@ func (e *Executor) generatePlan(ctx context.Context, accountID, id, assessmentID
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate the project: %w", err)
 	}
-	byID := a.Map.ByID()
 	plan := &copyPlan{Planned: len(proj.Resources), Differences: proj.Differences}
-	for _, it := range proj.CopyPlan {
-		if it.SourceBucket != "" {
-			plan.Buckets = append(plan.Buckets, BucketCopy{Address: it.Address, SourceBucket: it.SourceBucket, TargetBucket: it.SourceBucket, Status: "pending"})
-			continue
-		}
-		name := it.SourceVolumeID
-		if r := byID[it.SourceVolumeID]; r != nil && r.Name != "" {
-			name = r.Name
-		}
-		plan.Volumes = append(plan.Volumes, VolumeCopy{CopyItem: it, Name: name, Status: "pending", Step: StepPending})
-	}
+	plan.Volumes, plan.Buckets = copyEntries(proj, a.Map)
 	zones := map[string]struct{}{}
 	for _, v := range plan.Volumes {
 		zones[v.AZ] = struct{}{}

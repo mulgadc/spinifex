@@ -80,6 +80,14 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 	if a.Blocked {
 		return "", refused("assessment %s holds resources that Spinifex cannot create", assessmentID)
 	}
+	switch {
+	case a.RecordBytes == 0 || a.ProjectBytes == 0:
+		return "", refused("assessment %s has no size record, for example because it was made before this release; run a new assessment", assessmentID)
+	case a.RecordBytes > maxRecordBytes:
+		return "", refused("a migration of assessment %s needs a record of %d KiB, above the limit of %d KiB; split the workload with the selector", assessmentID, a.RecordBytes>>10, maxRecordBytes>>10)
+	case a.ProjectBytes > maxProjectBytes:
+		return "", refused("the project of assessment %s is %d KiB, above the limit of %d MiB; split the workload with the selector", assessmentID, a.ProjectBytes>>10, maxProjectBytes>>20)
+	}
 	rec, err := s.activeConnection(ctx, p.AccountID, a.ConnectionID)
 	if err != nil {
 		return "", err

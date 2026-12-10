@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"regexp"
 	"strings"
 	"time"
 
@@ -43,17 +44,19 @@ type Entry struct {
 // NewStoreWithKV constructor.
 type Store struct {
 	kv jetstream.KeyValue
+	// js is nil on a store built over a bare bucket, which cannot read the leader.
+	js jetstream.JetStream
 	az string
 }
 
 // NewStore creates/opens the per-AZ lease bucket and returns a Store. ctx bounds
 // the bucket get-or-create only; each operation carries its own.
-func NewStore(ctx context.Context, js jetstream.KeyValueManager, az string) (*Store, error) {
+func NewStore(ctx context.Context, js jetstream.JetStream, az string) (*Store, error) {
 	kv, err := kvstore.GetOrCreateBucket(ctx, js, BucketName(az), 5)
 	if err != nil {
 		return nil, fmt.Errorf("create dhcp lease KV bucket: %w", err)
 	}
-	return &Store{kv: kv, az: az}, nil
+	return &Store{kv: kv, js: js, az: az}, nil
 }
 
 // NewStoreWithKV is the test constructor — caller owns the bucket.
@@ -103,6 +106,46 @@ func (s *Store) Get(ctx context.Context, clientID string) (*Entry, error) {
 	}
 	return &e, nil
 }
+
+// LeaderGet is Get answered by the stream leader. A replica that has not yet
+// applied a lease write answers "absent" to Get, and a caller that treats an
+// absent lease as nothing to do would leave that lease held and renewing.
+func (s *Store) LeaderGet(ctx context.Context, clientID string) (*Entry, error) {
+	if s.js == nil {
+		return nil, errors.New("dhcp store leader get: store has no JetStream handle")
+	}
+	if !literalLeaseKey.MatchString(clientID) {
+		return nil, jetstream.ErrInvalidKey
+	}
+	bucket := s.kv.Bucket()
+	subject := "$KV." + bucket + "." + clientID
+	msg, err := kvstore.LeaderMsgGet(ctx, s.js, "KV_"+bucket, kvstore.MsgGetRequest{LastFor: subject})
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("leader get lease entry %q: %w", clientID, err)
+	}
+	if msg.Subject != subject {
+		return nil, fmt.Errorf("leader get lease entry %q: reply is for subject %q", clientID, msg.Subject)
+	}
+	if op := msg.Header.Get("KV-Operation"); op == "DEL" || op == "PURGE" || msg.Header.Get(jetstream.MarkerReasonHeader) != "" {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	var w wireEntry
+	if err := json.Unmarshal(msg.Data, &w); err != nil {
+		return nil, fmt.Errorf("unmarshal lease entry %q: %w", clientID, err)
+	}
+	e, err := fromWireEntry(w)
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// literalLeaseKey admits a client ID that is one literal subject token, so a
+// wildcard in a request can never select another client's lease.
+var literalLeaseKey = regexp.MustCompile(`^[-/_=a-zA-Z0-9]+$`)
 
 // Delete removes the entry. Idempotent: missing keys return nil.
 func (s *Store) Delete(ctx context.Context, clientID string) error {

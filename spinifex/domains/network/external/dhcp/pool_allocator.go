@@ -83,10 +83,8 @@ func (a *DHCPPoolAllocator) Allocate(ctx context.Context, req external.AllocateR
 }
 
 // Release issues vpc.dhcp.release for ip. Errors if poolName doesn't match
-// this allocator's pool to prevent cross-pool release. ownerENIID is not a
-// lease key — leases are keyed by client-ID — but its presence still carries
-// meaning: it marks a release made for a departing interface, which vpcd
-// refuses for an EIP.
+// this allocator's pool to prevent cross-pool release. ownerENIID scopes the
+// release to that interface's own lease; empty releases whichever lease holds ip.
 func (a *DHCPPoolAllocator) Release(ctx context.Context, poolName string, ip netip.Addr, ownerENIID string) error {
 	if a == nil || a.client == nil {
 		return errors.New("dhcp pool allocator: nil client")
@@ -97,7 +95,7 @@ func (a *DHCPPoolAllocator) Release(ctx context.Context, poolName string, ip net
 	if !ip.IsValid() {
 		return errors.New("dhcp pool allocator: invalid ip")
 	}
-	return a.client.RequestReleaseByIP(ctx, a.pool.Name, ip.String(), ownerENIID != "")
+	return a.client.RequestReleaseByIP(ctx, a.pool.Name, ip.String(), ownerENIID)
 }
 
 func (a *DHCPPoolAllocator) hwAddrFor(clientID string) net.HardwareAddr {

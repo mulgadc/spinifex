@@ -41,10 +41,28 @@ func TestAnOwnerScopedReleaseLeavesAnEIPLeaseAlone(t *testing.T) {
 	require.NoError(t, err)
 	client := dhcp.NewNATSClient(nc, 3*time.Second)
 
-	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, true))
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, "eni-1"))
 
 	assert.Zero(t, fake.ReleaseCount(),
 		"terminating an instance sent DHCPRELEASE for a customer's Elastic IP")
+	_, err = store.Get(t.Context(), "eipalloc-1")
+	assert.NoError(t, err, "the EIP's lease was deleted, so nothing is renewing it")
+}
+
+// The guard must also hold when the release names the very key the Elastic IP
+// lease is stored under, where the lease is found and holds the address.
+func TestAnOwnerReleaseLeavesAnEIPLeaseStoredUnderTheNamedKey(t *testing.T) {
+	fake := dhcp.NewFake()
+	mgr, store, nc := newTestManager(t, "az1", fake, time.Now)
+	ip := seedLeaseFor(t, fake, store, dhcp.PurposeEIP, "eipalloc-1", "192.0.2.50")
+
+	_, err := mgr.Subscribe(nc)
+	require.NoError(t, err)
+	client := dhcp.NewNATSClient(nc, 3*time.Second)
+
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, "eipalloc-1"))
+
+	assert.Zero(t, fake.ReleaseCount(), "an owner-scoped release sent DHCPRELEASE for an Elastic IP")
 	_, err = store.Get(t.Context(), "eipalloc-1")
 	assert.NoError(t, err, "the EIP's lease was deleted, so nothing is renewing it")
 }
@@ -60,7 +78,7 @@ func TestAnUnscopedReleaseStillFreesAnEIPLease(t *testing.T) {
 	require.NoError(t, err)
 	client := dhcp.NewNATSClient(nc, 3*time.Second)
 
-	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, false))
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, ""))
 
 	assert.Equal(t, 1, fake.ReleaseCount(), "ReleaseAddress could not free its own address")
 }
@@ -76,7 +94,7 @@ func TestAnOwnerScopedReleaseStillFreesAnAutoAssignedLease(t *testing.T) {
 	require.NoError(t, err)
 	client := dhcp.NewNATSClient(nc, 3*time.Second)
 
-	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, true))
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, "eni-1"))
 
 	assert.Equal(t, 1, fake.ReleaseCount(), "an auto-assigned lease leaked on teardown")
 	_, err = store.Get(t.Context(), "eni-1")

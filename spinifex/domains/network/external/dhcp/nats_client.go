@@ -90,15 +90,17 @@ func (c *NATSClient) RequestAcquire(ctx context.Context, p AcquireParams) (*Leas
 }
 
 // RequestReleaseByIP releases the lease that holds (poolName, ip).
-// Used by DHCPPoolAllocator.Release, whose external.Allocator signature
-// only carries the IP — vpcd looks up the client-id from the lease store.
-// ownerScoped marks a release made for a departing interface rather than by the
-// address's owner, which vpcd refuses for an EIP.
-func (c *NATSClient) RequestReleaseByIP(ctx context.Context, poolName, ip string, ownerScoped bool) error {
+// ownerENIID names the departing interface a release is made for; vpcd then
+// frees only that interface's lease, and never an EIP. Empty is the address's
+// own owner, which vpcd resolves from the lease store by IP.
+func (c *NATSClient) RequestReleaseByIP(ctx context.Context, poolName, ip, ownerENIID string) error {
 	if ip == "" {
 		return errors.New("dhcp NATSClient: ip required")
 	}
-	return c.requestRelease(ctx, releaseWireRequest{PoolName: poolName, IP: ip, OwnerScoped: ownerScoped})
+	// OwnerScoped still goes out so a vpcd that predates OwnerENIID keeps its EIP guard.
+	return c.requestRelease(ctx, releaseWireRequest{
+		PoolName: poolName, IP: ip, OwnerScoped: ownerENIID != "", OwnerENIID: ownerENIID,
+	})
 }
 
 func (c *NATSClient) requestRelease(ctx context.Context, req releaseWireRequest) error {

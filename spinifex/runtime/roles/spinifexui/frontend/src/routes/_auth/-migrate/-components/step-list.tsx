@@ -16,7 +16,7 @@ function Marker({ index, done }: { index: number; done: boolean }) {
     <span
       className={cn(
         "flex size-5 items-center justify-center rounded-full border text-xs",
-        done && "border-success-border bg-success-subtle text-success",
+        done && "border-primary bg-primary text-primary-foreground",
       )}
     >
       {done ? <Check aria-hidden className="size-3" /> : index + 1}

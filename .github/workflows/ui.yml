@@ -12,6 +12,7 @@ on:
       - spinifex/operator/admin/live_streams*.go
       - spinifex/runtime/roles/qmpcollector/**
       - contracts/telemetry/**
+      - scripts/check-ui-preview.sh
       - .github/workflows/ui.yml
   pull_request:
     branches:
@@ -24,6 +25,7 @@ on:
       - spinifex/operator/admin/live_streams*.go
       - spinifex/runtime/roles/qmpcollector/**
       - contracts/telemetry/**
+      - scripts/check-ui-preview.sh
       - .github/workflows/ui.yml
   workflow_dispatch:
 
@@ -45,10 +47,15 @@ jobs:
         working-directory: spinifex/runtime/roles/spinifexui/frontend
 
     steps:
+      # build-flags.test.ts reads the spx preview guard script, so the
+      # checkout carries it beside the frontend.
       - name: Checkout Code
         uses: actions/checkout@v7.0.1
         with:
-          sparse-checkout: spinifex/runtime/roles/spinifexui/frontend
+          sparse-checkout: |
+            spinifex/runtime/roles/spinifexui/frontend
+            scripts/check-ui-preview.sh
+          sparse-checkout-cone-mode: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6.1.1

@@ -785,6 +785,12 @@ func (m *Manager) shutdownQEMU(instance *VM) {
 	instance.relaunchMu.Lock()
 	defer instance.relaunchMu.Unlock()
 
+	if isContainer(instance) {
+		m.stopContainerUnit(instance)
+		m.retireGuest(instance.ID)
+		return
+	}
+
 	if instance.QMPClient != nil {
 		ctx := context.Background()
 		// The whole graceful budget is the pid-file wait it replaces, so a stop

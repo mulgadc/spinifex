@@ -28,6 +28,7 @@ INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.mulgadc.com}"
 # Referenced by both the sudoers grant and the daemon, so the paths are fixed here.
 ENDPOINT_SYSCTL_HELPER="/usr/local/lib/spinifex/spinifex-set-endpoint-sysctl"
 IPSEC_STATE_HELPER="/usr/local/lib/spinifex/spinifex-set-ipsec-state"
+GUEST_CTL_HELPER="/usr/local/lib/spinifex/spx-guest-ctl"
 
 # The firewall policy and the peer addresses it scopes cluster ports to. The
 # policy ships with the node; the peers are written by spinifex-daemon, which is
@@ -1303,6 +1304,7 @@ install_sudoers() {
     stage "installing scoped sudoers rules"
     install_endpoint_sysctl_helper
     install_ipsec_state_helper
+    is_gb10_host && install_guest_ctl_helper
 
     if sudo_is_sudo_rs; then
         $SUDO tee /etc/sudoers.d/spinifex-network > /dev/null << 'SUDOERS'
@@ -1351,9 +1353,111 @@ spinifex-daemon ALL=(root) NOPASSWD: ${ENDPOINT_SYSCTL_HELPER}
 spinifex-daemon ALL=(root) NOPASSWD: ${IPSEC_STATE_HELPER}
 spinifex-daemon ALL=(root) NOPASSWD: ${FIREWALL_APPLY}
 SUDOERS
+    if is_gb10_host; then
+        echo "spinifex-daemon ALL=(root) NOPASSWD: ${GUEST_CTL_HELPER}" \
+            | $SUDO tee -a /etc/sudoers.d/spinifex-network > /dev/null
+    fi
     $SUDO chmod 0440 /etc/sudoers.d/spinifex-network
     $SUDO visudo -cf /etc/sudoers.d/spinifex-network || fatal "Invalid sudoers syntax in spinifex-network"
     info "Scoped sudoers rules installed for spinifex-daemon (spinifex-vpcd needs none)"
+}
+
+# --- GB10 container guests ---
+# A GB10 host also runs gb10.* instances as system containers under runc. Only
+# such a host gets the packages, NBD module, unit and helper below. The PCI ID
+# check matches the daemon's GB10HostReady.
+is_gb10_host() {
+    [ "$(uname -m)" = "aarch64" ] || return 1
+    local d
+    for d in /sys/bus/pci/devices/*; do
+        [ "$(cat "$d/vendor" 2> /dev/null):$(cat "$d/device" 2> /dev/null)" = "0x10de:0x2e12" ] && return 0
+    done
+    return 1
+}
+
+GB10_APT_PACKAGES="runc nbd-client"
+
+# The daemon controls a guest's unit through this helper only. A NOPASSWD
+# systemctl grant takes any unit name, so the unit is fixed here and only an
+# instance ID is an input.
+install_guest_ctl_helper() {
+    $SUDO install -d -m 0755 /usr/local/lib/spinifex
+    $SUDO tee "${GUEST_CTL_HELPER}" > /dev/null << 'HELPER'
+#!/bin/sh
+# Starts, stops, kills or shows one GB10 container guest unit. Runs as root
+# under a NOPASSWD grant, so it acts on spinifex-guest@<instance-id> only.
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 <start|stop|kill|show> <instance-id>" >&2
+    exit 2
+fi
+verb=$1
+id=$2
+hex=${id#i-}
+case "${id}" in i-*) ;; *) echo "invalid instance ID: ${id}" >&2; exit 2 ;; esac
+case "${hex}" in ''|*[!0-9a-f]*) echo "invalid instance ID: ${id}" >&2; exit 2 ;; esac
+if [ "${#hex}" -lt 8 ] || [ "${#hex}" -gt 17 ]; then
+    echo "invalid instance ID: ${id}" >&2
+    exit 2
+fi
+unit="spinifex-guest@${id}.service"
+
+case "${verb}" in
+    start) exec systemctl start "${unit}" ;;
+    stop) exec systemctl stop "${unit}" ;;
+    kill)
+        systemctl kill --signal=SIGKILL "${unit}" || true
+        exec systemctl stop "${unit}"
+        ;;
+    show) exec systemctl show -p ActiveState -p SubState -p ExecMainCode -p ExecMainStatus -p MainPID "${unit}" ;;
+    *) echo "verb not permitted: ${verb}" >&2; exit 2 ;;
+esac
+HELPER
+    $SUDO chown root:root "${GUEST_CTL_HELPER}"
+    $SUDO chmod 0755 "${GUEST_CTL_HELPER}"
+}
+
+# The guest's init gets SIGRTMIN+4, its power-off request. runc puts the guest
+# in its own cgroup, so cleanup removes what the final SIGKILL cannot reach.
+install_guest_unit() {
+    $SUDO tee /etc/systemd/system/spinifex-guest@.service > /dev/null << 'UNIT'
+[Unit]
+Description=Spinifex GB10 container guest %i
+After=openvswitch-switch.service spinifex-viperblock.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/spx guest prepare %i
+ExecStart=/usr/local/bin/spx guest run %i
+ExecStopPost=/usr/local/bin/spx guest cleanup %i
+KillMode=mixed
+KillSignal=SIGRTMIN+4
+TimeoutStartSec=60
+TimeoutStopSec=90
+SuccessExitStatus=129 130
+Restart=no
+UNIT
+    $SUDO chmod 0644 /etc/systemd/system/spinifex-guest@.service
+}
+
+install_gb10_modules() {
+    printf '# Managed by spinifex setup.sh — do not edit.\nnbd\n' \
+        | $SUDO tee /etc/modules-load.d/spinifex-gb10.conf > /dev/null
+    printf '# Managed by spinifex setup.sh — do not edit.\noptions nbd nbds_max=16 max_part=15\n' \
+        | $SUDO tee /etc/modprobe.d/spinifex-nbd.conf > /dev/null
+    $SUDO chmod 0644 /etc/modules-load.d/spinifex-gb10.conf /etc/modprobe.d/spinifex-nbd.conf
+    if [ "${ISO_BUILD:-0}" != "1" ]; then
+        load_kernel_modules nbd
+    fi
+    if [ ! -f /etc/cdi/nvidia.yaml ] && [ ! -f /var/run/cdi/nvidia.yaml ]; then
+        if command -v nvidia-ctk > /dev/null 2>&1; then
+            $SUDO nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml > /dev/null
+        else
+            warn "GB10 host has no CDI spec and no nvidia-ctk: gb10.* types stay unavailable"
+        fi
+    fi
+    info "GB10 guests: nbd module and CDI spec ready"
 }
 
 # --- Install system dependencies ---
@@ -1434,6 +1538,10 @@ install_apt_deps() {
     DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq \
         $QEMU_PACKAGES $APT_RUNTIME_PACKAGES \
         > /dev/null
+    if is_gb10_host; then
+        # shellcheck disable=SC2086
+        DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq $GB10_APT_PACKAGES > /dev/null
+    fi
 
     info "System dependencies installed"
 
@@ -2108,6 +2216,7 @@ install_systemd() {
         $SUDO install -m 0644 "$unit" "/etc/systemd/system/$(basename "$unit")"
         info "  /etc/systemd/system/$(basename "$unit")"
     done
+    is_gb10_host && install_guest_unit
 
     # Reserve RAM + CPU priority for system.slice (sshd, journald, the operator)
     # so a maxed spinifex.slice cannot starve them — the "stay sshable" guarantee.
@@ -2169,6 +2278,7 @@ install_kernel_modules() {
         load_kernel_modules $SPINIFEX_KERNEL_MODULES
     fi
     info "Kernel modules: $SPINIFEX_KERNEL_MODULES (/etc/modules-load.d/spinifex.conf)"
+    if is_gb10_host; then install_gb10_modules; fi
 }
 
 # --- Install kernel tunables ---

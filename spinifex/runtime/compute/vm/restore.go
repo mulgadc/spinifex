@@ -400,6 +400,11 @@ func (m *Manager) parkDrainRelaunch(instance *VM, err error) {
 // Returns true when the process is gone and classification can proceed.
 // SIGKILL is used directly to avoid the 120s SIGTERM timeout blocking startup.
 func killOrphanedQEMU(instance *VM) bool {
+	if isContainer(instance) {
+		ctx, cancel := context.WithTimeout(context.Background(), containerStopTimeout)
+		defer cancel()
+		return killContainer(ctx, instance)
+	}
 	pid, pidErr := hostprocess.ReadGuestPid(instance.ID)
 	if pidErr != nil || pid <= 0 {
 		slog.Error("Cannot read PID for orphaned QEMU, skipping relaunch",
@@ -594,7 +599,11 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 		m.adoptGuestPair(instance.ID, pid)
 	}
 
-	if err := attachQMPForReconnect(m, instance); err != nil {
+	if isContainer(instance) {
+		if err := m.adoptContainer(instance); err != nil {
+			return err
+		}
+	} else if err := attachQMPForReconnect(m, instance); err != nil {
 		return fmt.Errorf("failed to reconnect QMP: %w", err)
 	}
 
@@ -633,6 +642,9 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 // isInstanceProcessRunning reports whether the QEMU process in the PID file
 // is still alive. Returns false on any failure (missing file, dead PID).
 func isInstanceProcessRunning(instance *VM) bool {
+	if isContainer(instance) {
+		return containerActive(instance.ID)
+	}
 	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err != nil || pid <= 0 {
 		return false

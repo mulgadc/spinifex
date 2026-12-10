@@ -135,7 +135,7 @@ func isUEFIBootMode(bootMode string) bool {
 // usesUEFIVarStore reports whether v boots through UEFI and so needs a
 // variable store. A direct-boot microvm boots qboot and has none.
 func usesUEFIVarStore(v *VM) bool {
-	return !v.DirectBoot && isUEFIBootMode(v.BootMode)
+	return !v.DirectBoot && !isContainer(v) && isUEFIBootMode(v.BootMode)
 }
 
 // UsesUEFIVarStore reports whether v boots through UEFI and so has a

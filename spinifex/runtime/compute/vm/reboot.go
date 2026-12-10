@@ -116,6 +116,12 @@ func (m *Manager) Reboot(ctx context.Context, id string) error {
 // rebootNow shuts the guest down, replaces its QEMU, and watches the new one
 // reach the console. The instance stays in StateRunning throughout.
 func (m *Manager) rebootNow(ctx context.Context, instance *VM) error {
+	if isContainer(instance) {
+		if err := m.relaunchContainer(ctx, instance); err != nil {
+			return fmt.Errorf("%w: %w", errRelaunchFailed, err)
+		}
+		return nil
+	}
 	// Ending QEMU on a running guest syncs nothing and every dirty page is
 	// lost. Ask first; force it only once asking has failed.
 	if err := m.gracefulPowerdown(ctx, instance, rebootPowerdownTimeout); err != nil {

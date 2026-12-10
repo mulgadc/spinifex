@@ -149,6 +149,9 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	if !m.launchStillValid(instance) {
 		return nil
 	}
+	if isContainer(instance) {
+		return m.launchContainer(ctx, instance)
+	}
 
 	// Before the reason below is cleared, so a refused start changes nothing.
 	if pre == nil {

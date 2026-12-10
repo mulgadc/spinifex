@@ -410,6 +410,33 @@ func TestReapOrphanedNbdkit_NoReferencer_SignalsAndRemovesSocket(t *testing.T) {
 	assert.Contains(t, logs.String(), "reason=unadoptable")
 }
 
+// TestReapOrphanedNbdkit_ConnectedKernelClient_LeftRunning covers a kernel
+// NBD client: it holds the socket with no process descriptor to find, so only
+// the connection shows the export is in use.
+func TestReapOrphanedNbdkit_ConnectedKernelClient_LeftRunning(t *testing.T) {
+	pid := spawnLongRunningProcess(t)
+	socket := filepath.Join(t.TempDir(), "vol-reap-connected.sock")
+	ln, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	conn, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	served, err := ln.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = served.Close() })
+	procRoot := t.TempDir()
+
+	logs := captureLogs(t)
+	disc := discoveredNbdkit{PID: pid, Volume: "vol-reap-connected1", Socket: socket}
+	assert.False(t, reapOrphanedNbdkit(procRoot, disc, reapReasonUnadoptable, sigtermProcess),
+		"an export with a connected client must never be signalled")
+	assert.True(t, hostprocess.ProcessAlive(pid))
+	_, err = os.Stat(socket)
+	require.NoError(t, err, "the socket of a connected export must stay")
+	assert.Contains(t, logs.String(), "has a connected client")
+}
+
 // TestReapOrphanedNbdkit_LiveReferencer_LeftRunningAndLogged proves the
 // safety rule: an unclaimed nbdkit whose endpoint is still named on another
 // process's cmdline must never be signalled, however unadoptable it looked.

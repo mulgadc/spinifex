@@ -286,7 +286,11 @@ func gpuInstanceTypeInfo(name string, size instanceSize, model GPUModel, arch st
 }
 
 // IsGPUType returns true if the instance type has GPU resources.
+// gb10.* shares the host GPU and claims none, so it is not a GPU type here.
 func IsGPUType(info *ec2.InstanceTypeInfo) bool {
+	if info.InstanceType != nil && IsContainerTypeName(*info.InstanceType) {
+		return false
+	}
 	return info.GpuInfo != nil && len(info.GpuInfo.Gpus) > 0
 }
 

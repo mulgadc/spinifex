@@ -20,6 +20,7 @@ type OVSPlumber struct{}
 
 var _ vm.NetworkPlumber = (*OVSPlumber)(nil)
 var _ vm.EndpointDemuxer = (*OVSPlumber)(nil)
+var _ vm.VethPlumber = (*OVSPlumber)(nil)
 
 // NewOVSPlumber returns the default plumber wired to hostcommand.SudoCommand.
 func NewOVSPlumber() *OVSPlumber { return &OVSPlumber{} }
@@ -36,14 +37,7 @@ func deleteTapLink(name string) *exec.Cmd {
 // Pre-create del-port is unconditional: OVS conf.db survives reboot but kernel
 // taps don't, and --may-exist would silently keep stale external_ids.
 func (p *OVSPlumber) SetupTap(spec vm.TapSpec) error {
-	if err := hostcommand.SudoCommand("ovs-vsctl", "--if-exists", "del-port", spec.Bridge, spec.Name).Run(); err != nil {
-		slog.Warn("Pre-create del-port failed (continuing)", "tap", spec.Name, "bridge", spec.Bridge, "err", err)
-	}
-	if _, err := os.Stat("/sys/class/net/" + spec.Name); err == nil {
-		if err := deleteTapLink(spec.Name).Run(); err != nil {
-			slog.Warn("Pre-create tap del failed (continuing)", "tap", spec.Name, "err", err)
-		}
-	}
+	removeStaleLink(spec)
 
 	// Non-root daemon: QEMU inherits the uid without CAP_NET_ADMIN, so the tap
 	// must be owned by the calling euid (kernel TUNSETIFF check). Use numeric
@@ -61,7 +55,42 @@ func (p *OVSPlumber) SetupTap(spec vm.TapSpec) error {
 	if out, err := hostcommand.SudoCommand("ip", addArgs...).CombinedOutput(); err != nil {
 		return fmt.Errorf("create tap %s: %s: %w", spec.Name, strings.TrimSpace(string(out)), err)
 	}
+	return bringUpAndAttach(spec)
+}
 
+// SetupVeth creates a veth pair whose host end takes spec.Name and joins
+// spec.Bridge as a tap would. The peer stays in the host namespace until the
+// guest runtime moves it into the guest's network namespace.
+func (p *OVSPlumber) SetupVeth(spec vm.TapSpec, peer string) error {
+	removeStaleLink(spec)
+	if _, err := os.Stat("/sys/class/net/" + peer); err == nil {
+		if err := deleteTapLink(peer).Run(); err != nil {
+			slog.Warn("Pre-create veth peer del failed (continuing)", "peer", peer, "err", err)
+		}
+	}
+	if out, err := hostcommand.SudoCommand("ip", "link", "add", spec.Name, "type", "veth", "peer", "name", peer).CombinedOutput(); err != nil {
+		return fmt.Errorf("create veth %s: %s: %w", spec.Name, strings.TrimSpace(string(out)), err)
+	}
+	return bringUpAndAttach(spec)
+}
+
+// removeStaleLink drops a port and link left by an earlier launch. OVS
+// conf.db survives reboot but kernel links don't, and --may-exist would keep
+// stale external_ids.
+func removeStaleLink(spec vm.TapSpec) {
+	if err := hostcommand.SudoCommand("ovs-vsctl", "--if-exists", "del-port", spec.Bridge, spec.Name).Run(); err != nil {
+		slog.Warn("Pre-create del-port failed (continuing)", "tap", spec.Name, "bridge", spec.Bridge, "err", err)
+	}
+	if _, err := os.Stat("/sys/class/net/" + spec.Name); err == nil {
+		if err := deleteTapLink(spec.Name).Run(); err != nil {
+			slog.Warn("Pre-create tap del failed (continuing)", "tap", spec.Name, "err", err)
+		}
+	}
+}
+
+// bringUpAndAttach brings the host link up and adds it to spec.Bridge,
+// deleting the link if either step fails.
+func bringUpAndAttach(spec vm.TapSpec) error {
 	// MTU is set in the same call as bring-up so a fabric that cannot carry the
 	// requested size fails the launch here, rather than leaving the tap at 1500
 	// while the guest believes it has more and blackholes every large frame.

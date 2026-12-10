@@ -1,0 +1,513 @@
+package guestctr
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// DaemonRuntimeDir is the daemon's XDG_RUNTIME_DIR, where it writes params and reads console logs.
+	DaemonRuntimeDir = "/run/spinifex"
+	netnsDir         = "/run/netns"
+	partitionWait    = 10 * time.Second
+)
+
+// GPT partition types of a Linux root file system.
+var rootPartTypes = []string{
+	"b921b045-1df0-41c3-af44-4c6f280d3fae", // root (ARM-64)
+	"4f68bce3-e8cd-4db1-96e7-fbcaf984b709", // root (x86-64)
+}
+
+type paths struct {
+	dir, bundle, rootfs, disk, dmi, nbdFile, userns, netns, cgroup, runcRoot string
+}
+
+func pathsFor(id string) paths {
+	dir := filepath.Join(StateRoot, id)
+	return paths{
+		dir:      dir,
+		bundle:   filepath.Join(dir, "bundle"),
+		rootfs:   filepath.Join(dir, "bundle", "rootfs"),
+		disk:     filepath.Join(dir, "disk"),
+		dmi:      filepath.Join(dir, "dmi"),
+		nbdFile:  filepath.Join(dir, "nbd"),
+		userns:   filepath.Join(StateRoot, "ns", id+".user"),
+		netns:    filepath.Join(netnsDir, NetnsName(id)),
+		cgroup:   filepath.Join(CgroupParent, id),
+		runcRoot: filepath.Join(StateRoot, "runc"),
+	}
+}
+
+// ConsoleLogPath is the file GetConsoleOutput reads for id.
+func ConsoleLogPath(id string) string {
+	return filepath.Join(DaemonRuntimeDir, fmt.Sprintf("console-%s.log", id))
+}
+
+func run(name string, args ...string) error {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s: %s: %w", name, strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// Prepare checks the daemon's params for id and sets up everything runc
+// needs: namespaces, the guest network link, the root volume on a host NBD
+// device, the delegated cgroup and the bundle. It runs as root.
+func Prepare(id string) error {
+	if !ValidInstanceID(id) {
+		return fmt.Errorf("invalid instance id %q", id)
+	}
+	p, err := ReadParams(ParamsPath(DaemonRuntimeDir, id), id, runtime.NumCPU())
+	if err != nil {
+		return fmt.Errorf("params: %w", err)
+	}
+	// A failed earlier start can leave state behind; start from nothing.
+	if err := Cleanup(id); err != nil {
+		return fmt.Errorf("clean earlier state: %w", err)
+	}
+	ps := pathsFor(id)
+	for _, d := range []string{StateRoot, ps.dir, ps.bundle, ps.rootfs, ps.disk, ps.dmi, filepath.Dir(ps.userns)} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+	}
+	// The guest's mapped root resolves the rootfs and DMI paths, so it may
+	// pass through these directories but list none of them.
+	for _, d := range []string{StateRoot, ps.dir, ps.bundle, ps.dmi} {
+		if err := os.Chmod(d, 0o711); err != nil { //nolint:gosec // traverse-only for the mapped guest root
+			return err
+		}
+	}
+	if err := createNamespaces(p.UIDBase, ps.userns, ps.netns); err != nil {
+		return err
+	}
+	if err := moveGuestLink(p, ps.netns); err != nil {
+		return err
+	}
+	dev, err := attachNBD(filepath.Join(NBDSocketDir, p.NBDSocket))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(ps.nbdFile, []byte(dev), 0o600); err != nil {
+		return err
+	}
+	part, fstype, err := findRootPartition(dev)
+	if err != nil {
+		return err
+	}
+	opts := "nodev"
+	if strings.HasPrefix(fstype, "ext") {
+		opts += ",errors=remount-ro"
+	}
+	if err := run("mount", "-t", fstype, "-o", opts, part, ps.disk); err != nil {
+		return err
+	}
+	if err := run("mount", "--bind", "-o", "X-mount.idmap="+ps.userns, ps.disk, ps.rootfs); err != nil {
+		return err
+	}
+	for name, v := range DMIValues(p) {
+		if err := os.WriteFile(filepath.Join(ps.dmi, name), []byte(v+"\n"), 0o444); err != nil { //nolint:gosec // read by the mapped guest root
+			return err
+		}
+	}
+	hv := filepath.Join(ps.dmi, "hypervisor")
+	if err := os.Mkdir(hv, 0o755); err != nil { //nolint:gosec // read by the mapped guest root
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(hv, "uuid"), []byte(p.SMBIOSUUID+"\n"), 0o444); err != nil { //nolint:gosec // read by the mapped guest root
+		return err
+	}
+	if err := delegateCgroup(ps.cgroup, p.UIDBase); err != nil {
+		return err
+	}
+	gpu, err := LoadGPUEdits()
+	if err != nil {
+		return err
+	}
+	var nodes []DeviceNode
+	for _, path := range gpu.DeviceNodes {
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			return fmt.Errorf("stat %s: %w", path, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFCHR {
+			return fmt.Errorf("%s is not a character device", path)
+		}
+		nodes = append(nodes, DeviceNode{Path: path, Major: int64(unix.Major(st.Rdev)), Minor: int64(unix.Minor(st.Rdev))})
+	}
+	spec := BuildSpec(p, SpecInput{RootFS: ps.rootfs, UserNS: ps.userns, NetNS: ps.netns, DMIDir: ps.dmi, GPUDevices: nodes, GPUBinds: gpu.Binds})
+	data, err := json.MarshalIndent(spec, "", " ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(ps.bundle, "config.json"), data, 0o600)
+}
+
+// createNamespaces makes a user namespace with the guest's id map and a
+// network namespace it owns, and pins both to files. The guest must own its
+// network namespace, or the kernel refuses to mount sysfs in it.
+func createNamespaces(base uint32, userFile, netFile string) error {
+	for _, d := range []string{filepath.Dir(userFile), filepath.Dir(netFile)} {
+		if err := ensurePrivateMount(d); err != nil {
+			return err
+		}
+	}
+	for _, f := range []string{userFile, netFile} {
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			return err
+		}
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		return err
+	}
+	holder := exec.Command(sleep, "60")
+	holder.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: int(base), Size: IDMapSize}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: int(base), Size: IDMapSize}},
+		GidMappingsEnableSetgroups: true,
+	}
+	if err := holder.Start(); err != nil {
+		return fmt.Errorf("start namespace holder: %w", err)
+	}
+	defer func() {
+		_ = holder.Process.Kill()
+		_ = holder.Wait()
+	}()
+	for ns, f := range map[string]string{"user": userFile, "net": netFile} {
+		src := fmt.Sprintf("/proc/%d/ns/%s", holder.Process.Pid, ns)
+		if err := unix.Mount(src, f, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("pin %s namespace: %w", ns, err)
+		}
+	}
+	return nil
+}
+
+// ensurePrivateMount makes dir a private mount point, as `ip netns` does, so
+// a namespace bind mount does not propagate to other mount namespaces.
+func ensurePrivateMount(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // same mode as /run/netns
+		return err
+	}
+	if !isMountpoint(dir) {
+		if err := unix.Mount(dir, dir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind %s: %w", dir, err)
+		}
+	}
+	if err := unix.Mount("", dir, "", unix.MS_PRIVATE|unix.MS_REC, ""); err != nil {
+		return fmt.Errorf("make %s private: %w", dir, err)
+	}
+	return nil
+}
+
+// moveGuestLink moves the veth peer into the guest namespace as eth0.
+func moveGuestLink(p Params, netns string) error {
+	name := NetnsName(p.InstanceID)
+	if err := run("ip", "link", "set", p.VethPeer, "netns", name); err != nil {
+		return err
+	}
+	if err := run("ip", "-n", name, "link", "set", p.VethPeer, "name", "eth0", "address", p.MAC, "mtu", strconv.Itoa(p.MTU)); err != nil {
+		return err
+	}
+	return run("ip", "-n", name, "link", "set", "lo", "up")
+}
+
+// attachNBD connects the export behind socket to the first free /dev/nbdN.
+// nbd-client runs without -persist, so it never reconnects after
+// viperblockd removes the export.
+func attachNBD(socket string) (string, error) {
+	if st, err := os.Lstat(socket); err != nil || st.Mode()&os.ModeSocket == 0 {
+		return "", fmt.Errorf("NBD socket %s is not a socket", socket)
+	}
+	for i := range 64 {
+		dev := fmt.Sprintf("nbd%d", i)
+		sys := filepath.Join("/sys/block", dev)
+		if _, err := os.Stat(sys); err != nil {
+			break
+		}
+		if _, err := os.Stat(filepath.Join(sys, "pid")); err == nil {
+			continue
+		}
+		if size, _ := os.ReadFile(filepath.Join(sys, "size")); strings.TrimSpace(string(size)) != "0" {
+			continue
+		}
+		if err := run("nbd-client", "-u", socket, "/dev/"+dev); err != nil {
+			return "", err
+		}
+		return "/dev/" + dev, nil
+	}
+	return "", errors.New("no free /dev/nbd device")
+}
+
+type partition struct {
+	dev, fstype, label, partType string
+	sectors                      int64
+}
+
+// findRootPartition picks the partition with a GPT root type or a root label,
+// else the largest ext4 or XFS partition.
+func findRootPartition(dev string) (string, string, error) {
+	base := filepath.Base(dev)
+	var parts []partition
+	deadline := time.Now().Add(partitionWait)
+	for {
+		entries, _ := filepath.Glob(filepath.Join("/sys/block", base, base+"p*"))
+		if len(entries) > 0 {
+			for _, e := range entries {
+				name := filepath.Base(e)
+				sz, _ := os.ReadFile(filepath.Join(e, "size"))
+				sectors, _ := strconv.ParseInt(strings.TrimSpace(string(sz)), 10, 64)
+				parts = append(parts, probePartition("/dev/"+name, sectors))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			return "", "", fmt.Errorf("%s has no partitions", dev)
+		}
+		_ = run("partx", "-u", dev)
+		time.Sleep(200 * time.Millisecond)
+	}
+	usable := slices.DeleteFunc(parts, func(p partition) bool { return p.fstype != "ext4" && p.fstype != "xfs" })
+	for _, p := range usable {
+		if slices.Contains(rootPartTypes, p.partType) || p.label == "cloudimg-rootfs" || p.label == "root" {
+			return p.dev, p.fstype, nil
+		}
+	}
+	if len(usable) == 0 {
+		return "", "", fmt.Errorf("%s has no ext4 or XFS partition", dev)
+	}
+	sort.Slice(usable, func(i, j int) bool { return usable[i].sectors > usable[j].sectors })
+	return usable[0].dev, usable[0].fstype, nil
+}
+
+func probePartition(dev string, sectors int64) partition {
+	p := partition{dev: dev, sectors: sectors}
+	out, err := exec.Command("blkid", "-p", "-o", "export", dev).Output()
+	if err != nil {
+		return p
+	}
+	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	for sc.Scan() {
+		k, v, ok := strings.Cut(sc.Text(), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "TYPE":
+			p.fstype = v
+		case "LABEL":
+			p.label = v
+		case "PART_ENTRY_TYPE":
+			p.partType = strings.ToLower(v)
+		}
+	}
+	return p
+}
+
+// delegateCgroup creates the guest's cgroup and gives it to the guest root,
+// so systemd in the guest can manage its own subtree.
+func delegateCgroup(dir string, base uint32) error {
+	if err := os.MkdirAll(CgroupParent, 0o755); err != nil { //nolint:gosec // cgroupfs directory mode
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(CgroupParent, "cgroup.subtree_control"), []byte("+cpuset +cpu +memory +pids +io"), 0); err != nil {
+		return fmt.Errorf("enable guest cgroup controllers: %w", err)
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil { //nolint:gosec // cgroupfs directory mode
+		return err
+	}
+	for _, f := range []string{"", "cgroup.procs", "cgroup.subtree_control", "cgroup.threads"} {
+		if err := os.Chown(filepath.Join(dir, f), int(base), int(base)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isMountpoint(path string) bool {
+	return mountsUnder(path, true) > 0
+}
+
+// mountsUnder counts mount points at path, or at or below it when exact is false.
+func mountsUnder(path string, exact bool) int {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	n := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 5 {
+			continue
+		}
+		mp := fields[4]
+		if mp == path || (!exact && strings.HasPrefix(mp, path+"/")) {
+			n++
+		}
+	}
+	return n
+}
+
+// Cleanup removes everything Prepare and Run made for id, in the order that
+// keeps data safe: stop the container, unmount, then disconnect NBD. It is
+// safe to call when nothing exists.
+func Cleanup(id string) error {
+	if !ValidInstanceID(id) {
+		return fmt.Errorf("invalid instance id %q", id)
+	}
+	ps := pathsFor(id)
+	var errs []error
+	if _, err := os.Stat(filepath.Join(ps.runcRoot, id)); err == nil {
+		if err := run("runc", "--root", ps.runcRoot, "delete", "--force", id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, mp := range []string{ps.rootfs, ps.disk} {
+		if isMountpoint(mp) {
+			if err := unix.Unmount(mp, 0); err != nil {
+				errs = append(errs, fmt.Errorf("unmount %s: %w", mp, err))
+			}
+		}
+	}
+	if dev, err := os.ReadFile(ps.nbdFile); err == nil && mountsUnder(ps.dir, false) == 0 {
+		if err := run("nbd-client", "-d", strings.TrimSpace(string(dev))); err != nil {
+			errs = append(errs, err)
+		} else {
+			_ = os.Remove(ps.nbdFile)
+		}
+	}
+	for _, f := range []string{ps.netns, ps.userns} {
+		if isMountpoint(f) {
+			if err := unix.Unmount(f, unix.MNT_DETACH); err != nil {
+				errs = append(errs, fmt.Errorf("unmount %s: %w", f, err))
+			}
+		}
+		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
+	if err := os.Remove(ps.cgroup); err != nil && !os.IsNotExist(err) {
+		errs = append(errs, fmt.Errorf("remove cgroup: %w", err))
+	}
+	if len(errs) == 0 && mountsUnder(ps.dir, false) == 0 {
+		if err := os.RemoveAll(ps.dir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Run runs the guest in the foreground under runc. runc gets a pty as its
+// terminal and the guest console is copied to the console log. Signals are
+// forwarded to runc, which passes them to the guest's PID 1. Run returns the
+// exit code of runc, which is 128+signal when PID 1 was killed by a signal.
+func Run(id string) (int, error) {
+	if !ValidInstanceID(id) {
+		return 1, fmt.Errorf("invalid instance id %q", id)
+	}
+	ps := pathsFor(id)
+	logf, err := openConsoleLog(id)
+	if err != nil {
+		return 1, err
+	}
+	defer logf.Close()
+
+	master, slave, err := openPTY()
+	if err != nil {
+		return 1, err
+	}
+	defer master.Close()
+
+	cmd := exec.Command("runc", "--root", ps.runcRoot, "run", "--bundle", ps.bundle, id)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Start(); err != nil {
+		slave.Close()
+		return 1, err
+	}
+	slave.Close()
+
+	go func() { _, _ = io.Copy(logf, master) }()
+
+	sigs := make(chan os.Signal, 16)
+	signal.Notify(sigs)
+	go func() {
+		for s := range sigs {
+			switch s {
+			case unix.SIGCHLD, unix.SIGURG, unix.SIGWINCH, unix.SIGPIPE:
+				continue
+			}
+			if err := cmd.Process.Signal(s); err != nil {
+				slog.Warn("forward signal to runc", "signal", s, "err", err)
+			}
+		}
+	}()
+
+	err = cmd.Wait()
+	signal.Stop(sigs)
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode(), nil
+	}
+	if err != nil {
+		return 1, err
+	}
+	return 0, nil
+}
+
+// openConsoleLog opens the console log for append, readable by the daemon's group.
+func openConsoleLog(id string) (*os.File, error) {
+	path := ConsoleLogPath(id)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o640) //nolint:gosec // the daemon's group reads the console log
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(DaemonRuntimeDir, &st); err == nil {
+		_ = f.Chown(0, int(st.Gid))
+	}
+	return f, nil
+}
+
+func openPTY() (*os.File, *os.File, error) {
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fd := int(master.Fd())
+	if err := unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
+		master.Close()
+		return nil, nil, fmt.Errorf("unlock pty: %w", err)
+	}
+	n, err := unix.IoctlGetInt(fd, unix.TIOCGPTN)
+	if err != nil {
+		master.Close()
+		return nil, nil, fmt.Errorf("pty number: %w", err)
+	}
+	slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		master.Close()
+		return nil, nil, err
+	}
+	return master, slave, nil
+}

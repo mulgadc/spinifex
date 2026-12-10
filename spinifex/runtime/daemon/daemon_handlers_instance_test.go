@@ -574,7 +574,14 @@ func TestHandleEC2RunInstances_GatewayReservationAndTagStoreFailure(t *testing.T
 	subject := "ec2.RunInstances.p1-gateway"
 	sub, err := d.natsConn.Subscribe(subject, asMsgHandler(d.handleEC2RunInstances))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	// The handler launches after it replies. Join it before the background-work
+	// wait, so the work its launch starts is counted.
+	handlerDone := make(chan struct{})
+	sub.SetClosedHandler(func(string) { close(handlerDone) })
+	t.Cleanup(func() {
+		_ = sub.Unsubscribe()
+		<-handlerDone
+	})
 
 	msg := nats.NewMsg(subject)
 	msg.Data = mustMarshal(t, &ec2.RunInstancesInput{

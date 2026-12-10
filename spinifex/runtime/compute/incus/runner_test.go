@@ -2,7 +2,6 @@ package incus
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -29,7 +28,7 @@ func TestExecRunner_DeadlineKillsTheProcessGroup(t *testing.T) {
 	started := time.Now()
 	_, _, err := r.Run(ctx, "-c", "sleep 30 & sleep 30; wait")
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, context.DeadlineExceeded))
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(started), 5*time.Second)
 }
 

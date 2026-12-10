@@ -641,7 +641,7 @@ type NativeGPULabConfig struct {
 	Disposable bool `json:"Disposable" mapstructure:"disposable"`
 	// ImageID is the one AMI the lab type launches; IncusImageFingerprint is
 	// the local Incus image that backs it.
-	ImageID               string `json:"ImageID" mapstructure:"image_id"`
+	ImageID string `json:"ImageID" mapstructure:"image_id"`
 	// AccountID is the one account allowed to launch the lab type.
 	AccountID             string `json:"AccountID" mapstructure:"account_id"`
 	IncusImageFingerprint string `json:"IncusImageFingerprint" mapstructure:"incus_image_fingerprint"`

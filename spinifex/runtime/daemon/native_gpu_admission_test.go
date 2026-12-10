@@ -101,12 +101,10 @@ func TestNativeGPU_CompetingAllocationsAdmitOne(t *testing.T) {
 	start := make(chan struct{})
 	errs := make([]error, racers)
 	for i := range racers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			errs[i] = rm.allocate(lab)
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

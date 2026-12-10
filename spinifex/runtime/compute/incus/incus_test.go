@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -191,12 +192,7 @@ func (f *fakeDaemon) subcommands() []string {
 }
 
 func (f *fakeDaemon) called(sub string) bool {
-	for _, s := range f.subcommands() {
-		if s == sub {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(f.subcommands(), sub)
 }
 
 func testConfig() Config {

@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	labTestFP  = "0439c638f4bbdef7bff28ed73f9b7c4600dd909827e4852e5620b74c1b5fe608"
-	labTestAMI = "ami-7cfa40168dac98ba0"
+	labTestFP      = "0439c638f4bbdef7bff28ed73f9b7c4600dd909827e4852e5620b74c1b5fe608"
+	labTestAMI     = "ami-7cfa40168dac98ba0"
 	labTestPCI     = "000f:01:00.0"
 	labTestAccount = "111122223333"
 )

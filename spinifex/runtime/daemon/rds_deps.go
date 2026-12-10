@@ -13,6 +13,7 @@ import (
 	ec2instanceapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/instance"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/systemvpc"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // A launch can only arrive over the gateway, long after service init, so unlike
@@ -66,6 +67,7 @@ func (d *Daemon) buildRDSDeps() (rdsinstance.Deps, error) {
 		Network:       d.vpcService,
 		IAM:           d.systemRoleEnsurer,
 		InstanceState: rdsinstance.NewDescribeInstanceState(d.describeInstancesFanOut),
+		StoppedState:  rdsinstance.NewDescribeInstanceState(d.describeInstancesProven),
 		Instances:     rdsinstance.NewNATSInstanceCommander(d.natsConn),
 		Snapshots:     d.snapshotService,
 		Storage:       d.volumeService,
@@ -95,4 +97,18 @@ func (d *Daemon) describeInstancesFanOut(input *ec2.DescribeInstancesInput, acco
 		expected = len(d.clusterConfig.Nodes)
 	}
 	return ec2instanceapi.DescribeInstances(context.Background(), input, d.natsConn, expected, accountID)
+}
+
+// The same fan-out for a caller that acts on a VM being gone: a named instance
+// is absent only when every node answered, and a partial view is an error.
+func (d *Daemon) describeInstancesProven(input *ec2.DescribeInstancesInput, accountID string) (*ec2.DescribeInstancesOutput, error) {
+	expected := 1
+	if d.clusterConfig != nil && len(d.clusterConfig.Nodes) > 0 {
+		expected = len(d.clusterConfig.Nodes)
+	}
+	out, err := ec2instanceapi.DescribeInstancesChecked(context.Background(), input, d.natsConn, expected, nil, accountID)
+	if awserrors.IsErrorCode(err, awserrors.ErrorInvalidInstanceIDNotFound) {
+		return &ec2.DescribeInstancesOutput{}, nil
+	}
+	return out, err
 }

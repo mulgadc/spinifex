@@ -287,9 +287,9 @@ func (s *Service) GetAssessment(ctx context.Context, accountID, id string) (*Ass
 	return s.Store.GetAssessment(ctx, accountID, id)
 }
 
-// ListAssessments reads every assessment of the account.
-func (s *Service) ListAssessments(ctx context.Context, accountID string) ([]Assessment, error) {
-	return s.Store.ListAssessments(ctx, accountID)
+// PageAssessments reads one page of the account's assessments.
+func (s *Service) PageAssessments(ctx context.Context, accountID, after string, limit int) ([]Assessment, string, error) {
+	return s.Store.PageAssessments(ctx, accountID, after, limit)
 }
 
 // GetMigration reads a migration. The executor and the apply write its progress.
@@ -297,9 +297,9 @@ func (s *Service) GetMigration(ctx context.Context, accountID, id string) (*Migr
 	return s.Store.GetMigration(ctx, accountID, id)
 }
 
-// ListMigrations reads every migration of the account.
-func (s *Service) ListMigrations(ctx context.Context, accountID string) ([]Migration, error) {
-	return s.Store.ListMigrations(ctx, accountID)
+// PageMigrations reads one page of the account's migrations.
+func (s *Service) PageMigrations(ctx context.Context, accountID, after string, limit int) ([]Migration, string, error) {
+	return s.Store.PageMigrations(ctx, accountID, after, limit)
 }
 
 // Project returns the generated files of a migration.

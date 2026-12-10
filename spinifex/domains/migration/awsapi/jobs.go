@@ -23,11 +23,11 @@ import (
 type Jobs interface {
 	StartAssessment(ctx context.Context, p run.Principal, connectionID, selector, clientToken string) (string, error)
 	GetAssessment(ctx context.Context, accountID, id string) (*run.Assessment, error)
-	ListAssessments(ctx context.Context, accountID string) ([]run.Assessment, error)
+	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.Assessment, string, error)
 	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
 	RetryMigration(ctx context.Context, p run.Principal, migrationID string) error
 	GetMigration(ctx context.Context, accountID, id string) (*run.Migration, error)
-	ListMigrations(ctx context.Context, accountID string) ([]run.Migration, error)
+	PageMigrations(ctx context.Context, accountID, after string, limit int) ([]run.Migration, string, error)
 	Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error)
 }
 
@@ -256,23 +256,57 @@ func startAssessment(ctx context.Context, d Deps, accountID string, body []byte)
 }
 
 func describeAssessments(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
-	var in struct{ AssessmentIds []string }
+	var in struct {
+		AssessmentIds []string
+		MaxResults    int
+		NextToken     string
+	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	all, err := d.Jobs.ListAssessments(ctx, accountID)
+	limit, err := pageLimit(len(in.AssessmentIds), in.MaxResults)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(all, func(a, b run.Assessment) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
-	out := []Assessment{}
-	for i := range all {
-		if len(in.AssessmentIds) > 0 && !slices.Contains(in.AssessmentIds, all[i].AssessmentID) {
-			continue
+	var page []run.Assessment
+	next := ""
+	if len(in.AssessmentIds) > 0 {
+		for _, id := range in.AssessmentIds {
+			a, err := d.Jobs.GetAssessment(ctx, accountID, id)
+			if err != nil {
+				return nil, err
+			}
+			page = append(page, *a)
 		}
-		out = append(out, assessmentWire(&all[i]))
+	} else if page, next, err = d.Jobs.PageAssessments(ctx, accountID, in.NextToken, limit); err != nil {
+		return nil, err
 	}
-	return map[string]any{"Assessments": out}, nil
+	slices.SortFunc(page, func(a, b run.Assessment) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
+	out := []Assessment{}
+	for i := range page {
+		out = append(out, assessmentWire(&page[i]))
+	}
+	w := map[string]any{"Assessments": out}
+	if next != "" {
+		w["NextToken"] = next
+	}
+	return w, nil
+}
+
+// maxPage bounds the records that one describe request reads.
+const maxPage = 100
+
+func pageLimit(ids, maxResults int) (int, error) {
+	if ids > maxPage {
+		return 0, awserrors.Errorf(awserrors.ErrorValidationException, "At most %d IDs are allowed.", maxPage)
+	}
+	switch {
+	case maxResults == 0:
+		return maxPage, nil
+	case maxResults < 1 || maxResults > maxPage:
+		return 0, awserrors.Errorf(awserrors.ErrorValidationException, "MaxResults must be from 1 to %d.", maxPage)
+	}
+	return maxResults, nil
 }
 
 func getAssessmentResults(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
@@ -410,23 +444,41 @@ func migrationWire(m *run.Migration) map[string]any {
 }
 
 func describeMigrations(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
-	var in struct{ MigrationIds []string }
+	var in struct {
+		MigrationIds []string
+		MaxResults   int
+		NextToken    string
+	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	all, err := d.Jobs.ListMigrations(ctx, accountID)
+	limit, err := pageLimit(len(in.MigrationIds), in.MaxResults)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(all, func(a, b run.Migration) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
-	out := []map[string]any{}
-	for i := range all {
-		if len(in.MigrationIds) > 0 && !slices.Contains(in.MigrationIds, all[i].MigrationID) {
-			continue
+	var page []run.Migration
+	next := ""
+	if len(in.MigrationIds) > 0 {
+		for _, id := range in.MigrationIds {
+			m, err := d.Jobs.GetMigration(ctx, accountID, id)
+			if err != nil {
+				return nil, err
+			}
+			page = append(page, *m)
 		}
-		out = append(out, migrationWire(&all[i]))
+	} else if page, next, err = d.Jobs.PageMigrations(ctx, accountID, in.NextToken, limit); err != nil {
+		return nil, err
 	}
-	return map[string]any{"Migrations": out}, nil
+	slices.SortFunc(page, func(a, b run.Migration) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
+	out := []map[string]any{}
+	for i := range page {
+		out = append(out, migrationWire(&page[i]))
+	}
+	w := map[string]any{"Migrations": out}
+	if next != "" {
+		w["NextToken"] = next
+	}
+	return w, nil
 }
 
 func getMigrationFile(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {

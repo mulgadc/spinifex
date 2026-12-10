@@ -86,6 +86,19 @@ func TestStoreRoundTrip(t *testing.T) {
 	_, err = st.GetAssessment(ctx, "444455556666", "asmt-1")
 	require.ErrorIs(t, err, ErrNotFound)
 
+	for _, id := range []string{"asmt-3", "asmt-4"} {
+		require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: id, AccountID: "000000000001", Status: StatusRunning}))
+	}
+	page, next, err := st.PageAssessments(ctx, "000000000001", "", 2)
+	require.NoError(t, err)
+	require.Len(t, page, 2)
+	assert.Equal(t, "asmt-3", next)
+	page, next, err = st.PageAssessments(ctx, "000000000001", next, 2)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	assert.Equal(t, "asmt-4", page[0].AssessmentID)
+	assert.Empty(t, next)
+
 	require.NoError(t, st.PutProject(ctx, "000000000001", "mig-1", map[string][]byte{"main.tf": []byte("x")}))
 	files, err := st.GetProject(ctx, "000000000001", "mig-1")
 	require.NoError(t, err)

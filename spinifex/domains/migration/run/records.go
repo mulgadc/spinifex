@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -335,6 +336,51 @@ func (s *Store) GetAdmission(ctx context.Context, accountID, id string) (*Admiss
 		return nil, err
 	}
 	return &adm, nil
+}
+
+// page reads at most limit records under prefix whose ID sorts after the ID
+// after, in ID order. It lists keys but decodes only the records it returns.
+func page[T any](ctx context.Context, s *Store, prefix, after string, limit int) ([]T, string, error) {
+	lister, err := s.KV.ListKeysFiltered(ctx, prefix+".*")
+	if err != nil {
+		if errors.Is(err, jetstream.ErrNoKeysFound) {
+			return nil, "", nil
+		}
+		return nil, "", fmt.Errorf("list %s: %w", prefix, err)
+	}
+	var ids []string
+	for key := range lister.Keys() {
+		if id := strings.TrimPrefix(key, prefix+"."); id > after {
+			ids = append(ids, id)
+		}
+	}
+	_ = lister.Stop()
+	slices.Sort(ids)
+	var out []T
+	for i, id := range ids {
+		if len(out) == limit {
+			return out, ids[i-1], nil
+		}
+		var v T
+		if err := s.get(ctx, prefix+"."+id, &v); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return nil, "", err
+		}
+		out = append(out, v)
+	}
+	return out, "", nil
+}
+
+// PageAssessments reads one page of the account's records in ID order.
+func (s *Store) PageAssessments(ctx context.Context, accountID, after string, limit int) ([]Assessment, string, error) {
+	return page[Assessment](ctx, s, "assess."+accountID, after, limit)
+}
+
+// PageMigrations reads one page of the account's records in ID order.
+func (s *Store) PageMigrations(ctx context.Context, accountID, after string, limit int) ([]Migration, string, error) {
+	return page[Migration](ctx, s, "mig."+accountID, after, limit)
 }
 
 // GetAssessment reads one record.

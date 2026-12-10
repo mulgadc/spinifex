@@ -13,7 +13,7 @@ import {
 } from "@aws-sdk/client-s3"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 
-import { getS3Client } from "@/lib/aws-client"
+import { getS3Client, getS3SingleAttemptClient } from "@/lib/aws-client"
 import { splitVersionRowId, versionRowId } from "@/lib/s3-versions"
 import {
   s3BucketCorsQueryOptions,
@@ -56,13 +56,14 @@ export interface CopyObjectInput {
 }
 
 // Copies one object and keeps its metadata, as the default COPY directive
-// does. Resolves after the destination's listing is refreshed.
+// does. It is sent once, and resolves after the destination's listing is
+// refreshed.
 export function useCopyObject() {
   const queryClient = useQueryClient()
 
   return useMutation({
     mutationFn: async (input: CopyObjectInput) =>
-      await getS3Client().send(
+      await getS3SingleAttemptClient().send(
         new CopyObjectCommand({
           Bucket: input.destinationBucket,
           Key: input.destinationKey,

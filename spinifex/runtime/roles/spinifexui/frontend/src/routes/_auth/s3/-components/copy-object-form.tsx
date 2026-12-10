@@ -14,7 +14,7 @@ import { FormActions } from "@/components/form-actions"
 import { SelectField, selectOptions, TextField } from "@/components/form-fields"
 import { FormLock } from "@/components/form-lock"
 import { FormPanel } from "@/components/form-panel"
-import { copySource, useCopyObject } from "@/mutations/s3"
+import { useCopyObject } from "@/mutations/s3"
 import {
   s3BucketsQueryOptions,
   s3BucketVersioningQueryOptions,
@@ -44,9 +44,10 @@ export function buildCopyObjectCommands(
       label: "Copy Object",
       parts: [
         { type: "bin", value: "AWS_PROFILE=spinifex aws s3api copy-object" },
+        // The CLI encodes the source itself, so it gets the key as is.
         ...commandFlag(
           "\\\n  --copy-source",
-          shellSingleQuote(copySource(bucket, objectKey)),
+          shellSingleQuote(`${bucket}/${objectKey}`),
         ),
         ...commandFlag("\\\n  --copy-source-if-match", shellSingleQuote(etag)),
         ...commandFlag(
@@ -143,13 +144,21 @@ export function CopyObjectForm({
 
   if (!destinationKey) {
     keyProblem = "Enter the key for the copy."
+  } else if (destinationKey.endsWith("/")) {
+    // The S3 client drops a trailing "/" from the path, so the copy would
+    // land on the key without it.
+    keyProblem = "Enter a key that does not end in “/”."
   } else if (sameObject) {
     keyProblem =
       "Choose another bucket or key. The copy cannot replace its source."
   }
 
-  // Pending and failed reads warn too: the console cannot show it is safe.
-  const unversioned = versioning.data !== "Enabled"
+  // Pending, refreshing and failed reads warn too, also over a cached Enabled:
+  // the console cannot show that the replaced object is kept.
+  const versioned =
+    versioning.status === "success" &&
+    !versioning.isFetching &&
+    versioning.data === "Enabled"
 
   async function onSubmit(submitted: CopyObjectValues) {
     try {
@@ -202,7 +211,7 @@ export function CopyObjectForm({
             label="Destination key"
             spellCheck={false}
             warning={
-              unversioned &&
+              !versioned &&
               "Versioning is not enabled on this bucket, or the console could not read it. An object at the destination key is replaced and cannot be recovered."
             }
             {...register("destinationKey")}

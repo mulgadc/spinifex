@@ -209,7 +209,7 @@ export function ObjectDetails({
 
 // The proxy stops waiting for CopyObject's answer after 30 seconds, and
 // 1 GiB took 6.4 seconds on one node, which leaves room for a slower cluster.
-export const MAX_CONSOLE_COPY_BYTES = 1024 ** 3
+const MAX_CONSOLE_COPY_BYTES = 1024 ** 3
 
 // Why Copy is disabled, or undefined when it is not. Copy needs the ETag so
 // that it copies the object this panel read.
@@ -243,7 +243,9 @@ function Settings({
   const head = useQuery(s3ObjectHeadQueryOptions(bucket, objectKey))
   const remove = useDeleteObject()
   const [confirm, setConfirm] = useState(false)
-  const [copying, setCopying] = useState(false)
+  // The ETag of the HEAD that passed the checks, kept while the form is open
+  // so a background refresh cannot change the source being copied.
+  const [copyEtag, setCopyEtag] = useState<string | null>(null)
   const blocker = copyBlocker(head.data)
 
   return (
@@ -253,7 +255,7 @@ function Settings({
           <Button
             disabled={blocker !== undefined}
             onClick={() => {
-              setCopying(true)
+              setCopyEtag(head.data?.ETag ?? null)
             }}
             size="sm"
             variant="outline"
@@ -277,13 +279,13 @@ function Settings({
           </Button>
         </div>
       </PanelSection>
-      {copying && head.data?.ETag && (
+      {copyEtag && (
         <CopyObjectForm
           bucket={bucket}
-          etag={head.data.ETag}
+          etag={copyEtag}
           objectKey={objectKey}
           onClose={() => {
-            setCopying(false)
+            setCopyEtag(null)
           }}
         />
       )}

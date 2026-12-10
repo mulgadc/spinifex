@@ -2,6 +2,7 @@ import {
   type HeadObjectCommandOutput,
   S3ServiceException,
 } from "@aws-sdk/client-s3"
+import type { QueryClient } from "@tanstack/react-query"
 import { screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -29,7 +30,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 import { partsToText } from "@/components/cli-command-panel"
 
 import { buildCopyObjectCommands } from "./copy-object-form"
-import { MAX_CONSOLE_COPY_BYTES, ObjectDetails } from "./object-details"
+import { ObjectDetails } from "./object-details"
 
 const KEY = "docs/a b.txt"
 
@@ -60,7 +61,7 @@ function s3Error(name: string, httpStatusCode: number) {
   })
 }
 
-function renderSettings() {
+function renderSettings(queryClient = createTestQueryClient()) {
   renderWithClient(
     <ObjectDetails
       bucket="photos"
@@ -69,13 +70,15 @@ function renderSettings() {
       onTabChange={vi.fn()}
       tab="settings"
     />,
-    createTestQueryClient(),
+    queryClient,
   )
+
+  return queryClient
 }
 
-async function openCopyForm() {
+async function openCopyForm(queryClient?: QueryClient) {
   const user = userEvent.setup()
-  renderSettings()
+  const client = renderSettings(queryClient)
 
   const button = await screen.findByRole("button", { name: "Copy object" })
 
@@ -86,6 +89,7 @@ async function openCopyForm() {
 
   return {
     user,
+    client,
     form: await screen.findByRole("region", { name: "Copy object" }),
   }
 }
@@ -105,7 +109,7 @@ describe("Copy object in the object panel", () => {
   beforeEach(resetSdk)
 
   it("is disabled with a reason one byte over 1 GiB", async () => {
-    head({ ContentLength: MAX_CONSOLE_COPY_BYTES + 1 })
+    head({ ContentLength: 1_073_741_825 })
     renderSettings()
 
     await expect(
@@ -115,7 +119,7 @@ describe("Copy object in the object panel", () => {
   })
 
   it("is enabled for an object of exactly 1 GiB", async () => {
-    head({ ContentLength: MAX_CONSOLE_COPY_BYTES })
+    head({ ContentLength: 1_073_741_824 })
     renderSettings()
 
     await waitFor(() => {
@@ -145,7 +149,7 @@ describe("Copy object in the object panel", () => {
 describe("CopyObjectForm", () => {
   beforeEach(resetSdk)
 
-  it("refuses the source itself and an empty key", async () => {
+  it("refuses the source itself, an empty key and a key ending in a slash", async () => {
     const { user, form } = await openCopyForm()
     const submit = within(form).getByRole("button", { name: "Copy" })
     const key = within(form).getByLabelText("Destination key")
@@ -162,7 +166,12 @@ describe("CopyObjectForm", () => {
       within(form).getByText("Enter the key for the copy."),
     ).toBeInTheDocument()
 
-    await user.type(key, "docs/b.txt")
+    await user.type(key, "docs/")
+
+    expect(submit).toBeDisabled()
+    expect(within(form).getByText(/does not end in/u)).toBeInTheDocument()
+
+    await user.type(key, "b.txt")
 
     expect(submit).toBeEnabled()
   })
@@ -170,11 +179,28 @@ describe("CopyObjectForm", () => {
   it.each([
     ["Suspended", "Suspended" as const],
     ["never versioned", undefined],
-    ["unreadable", s3Error("AccessDenied", 403)],
   ])("warns of a replace when versioning is %s", async (_label, status) => {
     versioning(status)
     const { form } = await openCopyForm()
 
+    await expect(
+      within(form).findByText(/cannot be recovered/u),
+    ).resolves.toBeInTheDocument()
+  })
+
+  it("warns when a refresh of a cached Enabled fails", async () => {
+    const queryClient = createTestQueryClient()
+    const versioningKey = ["s3", "buckets", "photos", "versioning"]
+    queryClient.setQueryData(versioningKey, "Enabled")
+    const { form } = await openCopyForm(queryClient)
+
+    expect(within(form).queryByText(/cannot be recovered/u)).toBeNull()
+
+    // A window-focus refresh, made by hand as the test client never refetches.
+    versioning(s3Error("AccessDenied", 403))
+    await queryClient.refetchQueries({ queryKey: versioningKey })
+
+    expect(queryClient.getQueryState(versioningKey)?.status).toBe("error")
     await expect(
       within(form).findByText(/cannot be recovered/u),
     ).resolves.toBeInTheDocument()
@@ -197,11 +223,38 @@ describe("CopyObjectForm", () => {
 
     expect(partsToText(commands)).toBe(
       `AWS_PROFILE=spinifex aws s3api copy-object \\
-  --copy-source 'photos/docs/a%20b.txt' \\
+  --copy-source 'photos/docs/a b.txt' \\
   --copy-source-if-match '"abc"' \\
   --bucket archive \\
   --key 'it'"'"'s/a b.txt'`,
     )
+  })
+
+  it("keeps the ETag it opened with when the HEAD refreshes", async () => {
+    sdk.setHandler("CopyObjectCommand", () => ({ CopyObjectResult: {} }))
+    const { user, client, form } = await openCopyForm()
+    const headKey = ["s3", "buckets", "photos", "head", KEY]
+    head({ ETag: '"replaced"', ContentLength: 2_000_000_000 })
+
+    await client.refetchQueries({ queryKey: headKey })
+
+    expect(client.getQueryData<{ ETag?: string }>(headKey)?.ETag).toBe(
+      '"replaced"',
+    )
+
+    const key = within(form).getByLabelText("Destination key")
+    await user.clear(key)
+    await user.type(key, "docs/b.txt")
+    await user.click(within(form).getByRole("button", { name: "Copy" }))
+
+    await waitFor(() => {
+      expect(navigate).toHaveBeenCalled()
+    })
+    expect(
+      sdk.send.mock.calls.find(
+        ([command]) => command.constructor.name === "CopyObjectCommand",
+      )?.[0].input,
+    ).toMatchObject({ CopySourceIfMatch: '"abc"' })
   })
 
   it("copies with the ETag and opens the copy in its folder", async () => {

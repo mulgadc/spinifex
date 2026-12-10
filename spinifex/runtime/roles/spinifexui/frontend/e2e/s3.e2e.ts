@@ -831,6 +831,31 @@ test.describe("object copy", () => {
     expect(copies[0]?.["x-amz-copy-source-if-match"]).toBe('"e2e"')
   })
 
+  // The proxy answers 502 when predastore misses its header deadline, and the
+  // copy may be done; the SDK would otherwise retry it.
+  test("sends a copy once when the proxy answers 502", async ({
+    api,
+    page,
+  }) => {
+    copyBuckets(api)
+    let puts = 0
+    api.handle("PUT /proxy/s3/archive/copies/img-0003.jpg", () => {
+      puts += 1
+
+      return {
+        status: 502,
+        body: "<Error><Code>BadGateway</Code><Message>upstream connection failed</Message></Error>",
+      }
+    })
+
+    const form = await copyTo(page, "archive", "copies/img-0003.jpg")
+
+    await expect(
+      form.getByText(/does not know if the copy is done/u),
+    ).toBeVisible()
+    expect(puts).toBe(1)
+  })
+
   test("shows a changed source beside Copy and stays open", async ({
     api,
     page,

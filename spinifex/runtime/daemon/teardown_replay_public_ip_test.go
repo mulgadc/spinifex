@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"testing"
 
 	"github.com/mulgadc/spinifex/internal/testkit"
@@ -55,6 +57,11 @@ func TestTeardownReplayLeavesARecycledPublicIPWithItsNewInstance(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, oldIP, newIP, "the DHCP server did not hand the address to the new instance")
 
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
 	store := vmmock.New()
 	require.NoError(t, store.WriteTerminatedInstance(terminated.ID, terminated))
 	m := vm.NewManagerWithDeps(vm.Deps{NodeID: "node-a", StateStore: store, InstanceCleaner: cleaner})
@@ -68,4 +75,6 @@ func TestTeardownReplayLeavesARecycledPublicIPWithItsNewInstance(t *testing.T) {
 	assert.Equal(t, newIP, held.Lease.IP.String())
 	assert.Equal(t, string(vm.TeardownDone), terminated.Teardown[vm.TeardownNAT],
 		"the replay did not complete, so the reaper runs it again")
+	assert.NotContains(t, logged.String(), "Public IP lease stranded",
+		"the replay of a release that succeeded was recorded as a leaked address")
 }

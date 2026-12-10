@@ -47,6 +47,12 @@ func TestMultinodeVolumeDurability(t *testing.T) {
 	runVolumeDurability(t, requireMultiNodeFixture(t))
 }
 
+// TestMultinodePublicIPReuseAfterTerminate is sequential: it needs the pool to
+// hand a just-released address to its next launch, with no other launch between.
+func TestMultinodePublicIPReuseAfterTerminate(t *testing.T) {
+	runPublicIPReuseAfterTerminate(t, requireMultiNodeFixture(t))
+}
+
 // TestMultinodeCrossNodeGateway is sequential: asserts a stable per-gateway instance count
 // that concurrent launches/terminates would break.
 func TestMultinodeCrossNodeGateway(t *testing.T) {

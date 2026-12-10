@@ -41,7 +41,7 @@ func TestAnOwnerScopedReleaseLeavesAnEIPLeaseAlone(t *testing.T) {
 	require.NoError(t, err)
 	client := dhcp.NewNATSClient(nc, 3*time.Second)
 
-	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, true))
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, "eni-1"))
 
 	assert.Zero(t, fake.ReleaseCount(),
 		"terminating an instance sent DHCPRELEASE for a customer's Elastic IP")
@@ -60,7 +60,7 @@ func TestAnUnscopedReleaseStillFreesAnEIPLease(t *testing.T) {
 	require.NoError(t, err)
 	client := dhcp.NewNATSClient(nc, 3*time.Second)
 
-	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, false))
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, ""))
 
 	assert.Equal(t, 1, fake.ReleaseCount(), "ReleaseAddress could not free its own address")
 }
@@ -76,7 +76,7 @@ func TestAnOwnerScopedReleaseStillFreesAnAutoAssignedLease(t *testing.T) {
 	require.NoError(t, err)
 	client := dhcp.NewNATSClient(nc, 3*time.Second)
 
-	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, true))
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, "eni-1"))
 
 	assert.Equal(t, 1, fake.ReleaseCount(), "an auto-assigned lease leaked on teardown")
 	_, err = store.Get(t.Context(), "eni-1")

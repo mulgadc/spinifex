@@ -53,6 +53,8 @@ type CopyItem struct {
 	AZ             string `json:"availabilityZone,omitempty"`
 	Architecture   string `json:"architecture,omitempty"`
 	BootMode       string `json:"bootMode,omitempty"`
+	// KeepOnTermination is true when the source root has DeleteOnTermination false.
+	KeepOnTermination bool `json:"keepOnTermination,omitempty"`
 }
 
 // CopyResults are the Spinifex IDs the copy made, keyed by address.
@@ -645,6 +647,7 @@ func (g *gen) instances() error {
 		name := g.names[r.AwsID]
 		addr := "aws_instance." + name
 		var root *discover.Resource
+		var rootDelete bool
 		var data []discover.BlockDevice
 		for _, b := range in.BlockDevices {
 			v, ok := g.byID[b.VolumeID]
@@ -655,7 +658,8 @@ func (g *gen) instances() error {
 				root = v
 				g.plan = append(g.plan, CopyItem{Address: addr, SourceVolumeID: v.AwsID, SizeGiB: v.Volume.SizeGiB, Root: true,
 					InstanceID: r.AwsID, InstanceName: displayName(r), Device: b.DeviceName, AZ: g.az(v.AvailabilityZone),
-					Architecture: in.Architecture, BootMode: in.BootMode})
+					Architecture: in.Architecture, BootMode: in.BootMode, KeepOnTermination: !b.DeleteOnTermination})
+				rootDelete = b.DeleteOnTermination
 			} else {
 				data = append(data, b)
 			}
@@ -690,7 +694,8 @@ func (g *gen) instances() error {
 		if in.HTTPTokens != "" {
 			fmt.Fprintf(&mb, "  metadata_options {\n    http_tokens                 = %q\n    http_put_response_hop_limit = %d\n  }\n", in.HTTPTokens, max(in.HTTPHopLimit, 1))
 		}
-		fmt.Fprintf(&mb, "  root_block_device {\n    volume_size = %d\n    volume_type = %q\n  }\n", root.Volume.SizeGiB, root.Volume.VolumeType)
+		fmt.Fprintf(&mb, "  root_block_device {\n    volume_size           = %d\n    volume_type           = %q\n    delete_on_termination = %t\n  }\n",
+			root.Volume.SizeGiB, root.Volume.VolumeType, rootDelete)
 		ud := "user-data/" + name + ".sh"
 		g.files[ud] = []byte(g.userData(r, len(data) > 0))
 		fs = append(fs, raw(mb.String()), field{"user_data", fmt.Sprintf("file(\"${path.module}/%s\")", ud)},

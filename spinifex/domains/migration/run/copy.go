@@ -509,11 +509,17 @@ func (t *task) ensureImage(i int, v VolumeCopy) error {
 		if v.Architecture == "arm64" {
 			arch = ec2types.ArchitectureValuesArm64
 		}
-		im, err := t.dst.EC2.RegisterImage(t.ctx, &ec2.RegisterImageInput{Name: aws.String(name), Architecture: arch,
+		in := &ec2.RegisterImageInput{Name: aws.String(name), Architecture: arch,
 			RootDeviceName: aws.String(device), VirtualizationType: aws.String("hvm"), EnaSupport: aws.Bool(true),
 			Description: aws.String("Root volume of " + v.InstanceName + " copied from AWS"),
 			BlockDeviceMappings: []ec2types.BlockDeviceMapping{{DeviceName: aws.String(device), Ebs: &ec2types.EbsBlockDevice{
-				SnapshotId: aws.String(snapID), VolumeSize: aws.Int32(v.SizeGiB), VolumeType: ec2types.VolumeTypeGp3, DeleteOnTermination: aws.Bool(true)}}}})
+				SnapshotId: aws.String(snapID), VolumeSize: aws.Int32(v.SizeGiB), VolumeType: ec2types.VolumeTypeGp3,
+				DeleteOnTermination: aws.Bool(!v.KeepOnTermination)}}}}
+		// A UEFI-only disk does not boot under BIOS, which is the default.
+		if v.BootMode == string(ec2types.BootModeValuesUefi) {
+			in.BootMode = ec2types.BootModeValuesUefi
+		}
+		im, err := t.dst.EC2.RegisterImage(t.ctx, in)
 		if err != nil {
 			return fmt.Errorf("register AMI from %s: %w", snapID, err)
 		}

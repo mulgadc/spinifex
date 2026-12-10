@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -185,6 +187,32 @@ func TestCrashAfterReleaseGoesOnToImageWithNoSecondWrite(t *testing.T) {
 	assert.Equal(t, 0, h.exp.target("vol-old").writeCount())
 	assert.NotEmpty(t, m.Volumes[0].ImageID)
 	assert.Equal(t, 1, h.loc.registeredCount())
+}
+
+func TestImageKeepsTheSourceBootModeAndRootRetention(t *testing.T) {
+	for _, c := range []struct {
+		bootMode string
+		keep     bool
+		want     ec2types.BootModeValues
+	}{
+		{"uefi", true, ec2types.BootModeValuesUefi},
+		{"legacy-bios", false, ""},
+	} {
+		h := newHarness(t)
+		h.vols.add("vol-old", "available", ownerTags("aws_instance.web"))
+		h.aws.snaps["snap-old"] = true
+		h.resumed(h.volumeCopy("aws_instance.web", "vol-src1", true, func(v *VolumeCopy) {
+			v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+			v.BootMode, v.KeepOnTermination = c.bootMode, c.keep
+		}))
+		h.executor("node-b").Scan(t.Context())
+
+		require.Equal(t, CopyCopied, h.record().CopyState, h.record().StatusMessage)
+		in := h.loc.lastImage
+		require.NotNil(t, in)
+		assert.Equal(t, c.want, in.BootMode, c.bootMode)
+		assert.Equal(t, !c.keep, aws.ToBool(in.BlockDeviceMappings[0].Ebs.DeleteOnTermination), c.bootMode)
+	}
 }
 
 func TestImagedVolumeFindsItsAMIInsteadOfRegisteringAnother(t *testing.T) {

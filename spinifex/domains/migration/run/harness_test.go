@@ -348,6 +348,7 @@ type fakeLocal struct {
 	snapCount  int
 	images     map[string]fakeImage
 	registered int
+	lastImage  *ec2.RegisterImageInput
 	bucketErr  error
 	objects    map[string]map[string][]byte
 }
@@ -383,6 +384,7 @@ func (f *fakeLocal) RegisterImage(_ context.Context, in *ec2.RegisterImageInput,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.registered++
+	f.lastImage = in
 	id := fmt.Sprintf("ami-t%d", f.registered)
 	snap, dev := "", ""
 	for _, bd := range in.BlockDeviceMappings {

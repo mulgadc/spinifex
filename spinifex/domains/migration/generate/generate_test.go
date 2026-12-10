@@ -63,6 +63,25 @@ func TestGenerateKeepsTheSelectorOutOfMainTF(t *testing.T) {
 	assert.NotContains(t, main, "Project=shop")
 }
 
+func TestGenerateKeepsARetainedRoot(t *testing.T) {
+	m := discovertest.Shop()
+	web := m.ByID()["i-web1"]
+	require.NotNil(t, web)
+	web.Instance.BlockDevices[0].DeleteOnTermination = false
+	discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
+	p, err := generate.Generate(m, opts())
+	require.NoError(t, err)
+
+	main := string(p.Files["main.tf"])
+	assert.Contains(t, main, "delete_on_termination = false")
+	assert.Contains(t, main, "delete_on_termination = true", "the other roots keep the source default")
+	for _, c := range p.CopyPlan {
+		if c.Root {
+			assert.Equal(t, c.InstanceID == "i-web1", c.KeepOnTermination, c.Address)
+		}
+	}
+}
+
 func TestGenerateCopyPlan(t *testing.T) {
 	_, p := shop(t)
 	byAddr := map[string]generate.CopyItem{}

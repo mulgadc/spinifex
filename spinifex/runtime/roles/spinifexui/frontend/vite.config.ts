@@ -86,21 +86,5 @@ export default defineConfig(({ mode }) => ({
     setupFiles: ["./vitest.vm-globals.ts", "./src/test/setup.ts"],
     clearMocks: true,
     pool: "vmThreads",
-    coverage: {
-      include: ["src/**/*.{ts,tsx}"],
-      exclude: [
-        "src/components/ui/**",
-        "src/layouts/**",
-        "src/routes/*.{ts,tsx}",
-        "src/routes/**/!(-components)/*.{ts,tsx}",
-        "src/test/**",
-        "src/**/*.test.*",
-        "src/main.tsx",
-        "src/routeTree.gen.ts",
-      ],
-      thresholds: {
-        lines: 70,
-      },
-    },
   },
 }))

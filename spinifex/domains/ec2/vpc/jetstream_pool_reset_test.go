@@ -15,8 +15,8 @@ import (
 // messages stay on disk, so reset must leave nothing for the next stream to recover.
 func TestPoolReset_DeleteLeftoverRecoversNoMessages(t *testing.T) {
 	t.Parallel()
-	p := newPooledJetStream(t)
-	js := testutil.NewJetStream(t, p.connect(t))
+	ns, _, js := testutil.StartTestJetStream(t)
+	p := &pooledJetStream{ns: ns}
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "leak"})
 	require.NoError(t, err)
 	_, err = kv.Put(t.Context(), "k", []byte("v"))

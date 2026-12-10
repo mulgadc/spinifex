@@ -49,7 +49,7 @@ async function renderPage() {
   })
   // The new-version form in the Settings tab reads these.
   qc.setQueryData(["ec2", "images"], { Images: [] })
-  qc.setQueryData(["ec2", "instances", "types"], { InstanceTypes: [] })
+  qc.setQueryData(["ec2", "instanceTypes"], { InstanceTypes: [] })
   qc.setQueryData(["ec2", "keypairs"], { KeyPairs: [] })
   qc.setQueryData(["ec2", "subnets"], { Subnets: [] })
   qc.setQueryData(["ec2", "securityGroups"], { SecurityGroups: [] })

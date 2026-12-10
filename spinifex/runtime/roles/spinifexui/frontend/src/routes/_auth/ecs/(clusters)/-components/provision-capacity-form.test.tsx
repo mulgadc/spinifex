@@ -52,7 +52,7 @@ function seed(images = [ECS_NODE_IMAGE]) {
   qc.setQueryData(["ec2", "keypairs"], {
     KeyPairs: [{ KeyPairId: "key-1", KeyName: "my-key" }],
   })
-  qc.setQueryData(["ec2", "instances", "types"], {
+  qc.setQueryData(["ec2", "instanceTypes"], {
     InstanceTypes: [
       { InstanceType: "t3.small" },
       {

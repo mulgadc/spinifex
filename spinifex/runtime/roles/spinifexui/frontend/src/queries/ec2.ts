@@ -97,7 +97,7 @@ export const ec2IamInstanceProfileAssociationsQueryOptions = (
 // This is a catalogue: it changes when a node joins or leaves, not as instances
 // come and go, so it is not polled. The free-slot figure is a separate query.
 export const ec2InstanceTypesQueryOptions = queryOptions({
-  queryKey: ["ec2", "instances", "types"],
+  queryKey: ["ec2", "instanceTypes"],
   queryFn: async () => {
     const command = new DescribeInstanceTypesCommand({
       Filters: [

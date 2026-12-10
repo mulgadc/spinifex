@@ -26,11 +26,11 @@ func (d *Daemon) handleEC2CreateCapacityReservation(msg *nats.Msg) string {
 		return outcomeError
 	}
 
-	// GPU capacity reservations are out of scope; an unknown type is equally
-	// unreservable. Both reject as InvalidInstanceType.
+	// GPU capacity reservations are out of scope, native-GPU lab types too; an
+	// unknown type is equally unreservable. All reject as InvalidInstanceType.
 	instanceType := aws.StringValue(input.InstanceType)
 	it := d.resourceMgr.instanceTypes[instanceType]
-	if it == nil || instancetypes.IsGPUType(it) {
+	if it == nil || instancetypes.IsGPUType(it) || instancetypes.IsNativeGPUTypeName(instanceType) {
 		respondWithError(d.node, msg, awserrors.ErrorInvalidInstanceType)
 		return outcomeError
 	}

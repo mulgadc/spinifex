@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
@@ -118,6 +119,8 @@ func TestHandleEC2CreateCapacityReservation_Rejections(t *testing.T) {
 		GpuInfo:      &ec2.GpuInfo{Gpus: []*ec2.GpuDeviceInfo{{Name: aws.String("T4"), Count: aws.Int64(1)}}},
 	}
 
+	withNativeGPULab(daemon.resourceMgr)
+
 	instType := getTestInstanceType(t)
 	it := daemon.resourceMgr.instanceTypes[instType]
 	require.NotNil(t, it)
@@ -145,6 +148,14 @@ func TestHandleEC2CreateCapacityReservation_Rejections(t *testing.T) {
 			name: "gpu type",
 			input: &ec2.CreateCapacityReservationInput{
 				InstanceType: aws.String("g4dn.xlarge"), InstanceCount: aws.Int64(1),
+				AvailabilityZone: aws.String("ap-southeast-2a"),
+			},
+			wantErr: awserrors.ErrorInvalidInstanceType,
+		},
+		{
+			name: "native gpu lab type",
+			input: &ec2.CreateCapacityReservationInput{
+				InstanceType: aws.String(instancetypes.NativeGPULabTypeName), InstanceCount: aws.Int64(1),
 				AvailabilityZone: aws.String("ap-southeast-2a"),
 			},
 			wantErr: awserrors.ErrorInvalidInstanceType,

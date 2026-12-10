@@ -130,6 +130,9 @@ type ResourceManager struct {
 	nbdkitAuxMiB  int
 	instanceTypes map[string]*ec2.InstanceTypeInfo
 	gpuManager    *gpu.Manager // nil if GPU passthrough is disabled or no GPUs present
+	// nativeGPU is the single host-driver GPU slot of a native-GPU lab type.
+	// nil disables it; only tests set it. Read and written under mu.
+	nativeGPU *nativeGPUSlot
 
 	// readMemAvailableGB is the live second admission gate (MemAvailable from
 	// /proc/meminfo). Catches real overcommit the static -m accounting misses.
@@ -660,12 +663,13 @@ func (rm *ResourceManager) GetInstanceTypeAvailability() []ec2instance.InstanceT
 		if instancetypes.IsGPUType(it) {
 			count = int64(rm.admissibleGPUInstances(name))
 		} else {
+			availNative, requiresNative := rm.nativeGPUGateLocked(name)
 			count = int64(canAllocateCount(
 				rm.hostVCPU-rm.reservedVCPU-rm.reservedCRVCPU, rm.allocatedVCPU,
 				rm.hostMemGB-rm.reservedMem-rm.reservedCRMem, rm.allocatedMem,
 				vCPUs, rm.instanceMemChargeMiB(it),
 				1<<30, // effectively unlimited — let resources be the constraint
-				0, false,
+				availNative, requiresNative,
 			))
 		}
 
@@ -745,6 +749,9 @@ func (rm *ResourceManager) GetResourceStats() (totalVCPU int, totalMemGB float64
 		// host selection and reservation creation both read this figure.
 		if instancetypes.IsGPUType(it) {
 			typeCap.Available = min(typeCap.Available, rm.admissibleGPUInstances(name))
+		}
+		if availNative, requiresNative := rm.nativeGPUGateLocked(name); requiresNative {
+			typeCap.Available = min(typeCap.Available, availNative)
 		}
 		caps = append(caps, typeCap)
 	}
@@ -3642,6 +3649,8 @@ func (rm *ResourceManager) admitLocked(instanceType *ec2.InstanceTypeInfo, count
 	availGPU := 0
 	if requiresGPU {
 		availGPU = rm.admissibleGPUInstances(instanceTypeName)
+	} else {
+		availGPU, requiresGPU = rm.nativeGPUGateLocked(instanceTypeName)
 	}
 
 	budget := canAllocateCount(
@@ -3677,6 +3686,26 @@ func (rm *ResourceManager) admissibleGPUInstances(instanceTypeName string) int {
 	return rm.gpuManager.AvailableWhole() / gpusNeeded
 }
 
+// nativeGPUSlot is one whole GPU that a native-GPU lab type uses on its host
+// driver. It is never in the passthrough pool.
+type nativeGPUSlot struct {
+	typeName string
+	inUse    bool
+}
+
+// nativeGPUGateLocked returns the free native-GPU slots for instanceTypeName
+// and whether the type needs one. A native-GPU type with no configured slot
+// needs one and has none. Caller must hold rm.mu.
+func (rm *ResourceManager) nativeGPUGateLocked(instanceTypeName string) (avail int, requires bool) {
+	if !instancetypes.IsNativeGPUTypeName(instanceTypeName) {
+		return 0, false
+	}
+	if rm.nativeGPU == nil || rm.nativeGPU.typeName != instanceTypeName || rm.nativeGPU.inUse {
+		return 0, true
+	}
+	return 1, true
+}
+
 // liveMemGate clamps n by current MemAvailable, catching overcommit that the
 // static -m budget misses. Returns n unchanged when disabled or on read error.
 func (rm *ResourceManager) liveMemGate(n int, instanceType *ec2.InstanceTypeInfo) int {
@@ -3710,6 +3739,9 @@ func (rm *ResourceManager) allocate(instanceType *ec2.InstanceTypeInfo) error {
 	memoryGB := float64(rm.instanceMemChargeMiB(instanceType)) / 1024.0
 	rm.allocatedVCPU += int(vCPUs)
 	rm.allocatedMem += memoryGB
+	if _, requiresNative := rm.nativeGPUGateLocked(aws.StringValue(instanceType.InstanceType)); requiresNative {
+		rm.nativeGPU.inUse = true
+	}
 	rm.mu.Unlock()
 
 	rm.updateInstanceSubscriptions()
@@ -3723,6 +3755,9 @@ func (rm *ResourceManager) deallocate(instanceType *ec2.InstanceTypeInfo) {
 	memoryGB := float64(rm.instanceMemChargeMiB(instanceType)) / 1024.0
 	rm.allocatedVCPU -= int(vCPUs)
 	rm.allocatedMem -= memoryGB
+	if name := aws.StringValue(instanceType.InstanceType); rm.nativeGPU != nil && rm.nativeGPU.typeName == name {
+		rm.nativeGPU.inUse = false
+	}
 	rm.mu.Unlock()
 
 	rm.updateInstanceSubscriptions()

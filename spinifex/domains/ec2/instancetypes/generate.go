@@ -285,8 +285,13 @@ func gpuInstanceTypeInfo(name string, size instanceSize, model GPUModel, arch st
 	}
 }
 
-// IsGPUType returns true if the instance type has GPU resources.
+// IsGPUType returns true if the instance type has GPU resources that the VFIO
+// passthrough pool backs. A native-GPU lab type is not one: its GPU stays on
+// the host driver, so it must never reach the passthrough claim path.
 func IsGPUType(info *ec2.InstanceTypeInfo) bool {
+	if IsNativeGPUTypeName(aws.StringValue(info.InstanceType)) {
+		return false
+	}
 	return info.GpuInfo != nil && len(info.GpuInfo.Gpus) > 0
 }
 

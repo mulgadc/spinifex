@@ -92,18 +92,45 @@ vi.mock("@/lib/auth", async (importOriginal) => {
 
 import { ThemeProvider } from "@/components/theme-provider"
 import { SidebarProvider } from "@/components/ui/sidebar"
+import {
+  ec2ImagesQueryOptions,
+  ec2InstanceTypesQueryOptions,
+  ec2KeyPairsQueryOptions,
+  ec2LaunchTemplatesQueryOptions,
+  ec2PlacementGroupsQueryOptions,
+  ec2SecurityGroupsQueryOptions,
+  ec2SubnetsQueryOptions,
+  ec2VpcsQueryOptions,
+} from "@/queries/ec2"
 import { createTestQueryClient } from "@/test/render"
 
 import { routeTree } from "../../../../../routeTree.gen"
 
-function renderAppAt(path: string) {
+// The route and the launch form data load before render, so render draws the
+// form at once. Else the slow first render of the whole app falls in the
+// findBy wait, and under full-suite load it can take more than 1 s.
+async function renderLaunchForm() {
   const queryClient = createTestQueryClient()
 
   const router = createRouter({
     routeTree,
     context: { queryClient },
-    history: createMemoryHistory({ initialEntries: [path] }),
+    history: createMemoryHistory({
+      initialEntries: ["/ec2/describe-instances?create=true"],
+    }),
   })
+
+  await Promise.all([
+    router.load(),
+    queryClient.query(ec2ImagesQueryOptions),
+    queryClient.query(ec2KeyPairsQueryOptions),
+    queryClient.query(ec2InstanceTypesQueryOptions),
+    queryClient.query(ec2SubnetsQueryOptions),
+    queryClient.query(ec2PlacementGroupsQueryOptions),
+    queryClient.query(ec2VpcsQueryOptions),
+    queryClient.query(ec2SecurityGroupsQueryOptions),
+    queryClient.query(ec2LaunchTemplatesQueryOptions),
+  ])
 
   render(
     <ThemeProvider defaultTheme="dark" storageKey="spinifex-ui-theme">
@@ -121,9 +148,9 @@ function renderAppAt(path: string) {
 describe("launch form key pair flow routing", () => {
   it("returns to the launch form with its entries on Back", async () => {
     const user = userEvent.setup()
-    const { router } = renderAppAt("/ec2/describe-instances?create=true")
+    const { router } = await renderLaunchForm()
 
-    await user.type(await screen.findByLabelText("Name (optional)"), "web-1")
+    await user.type(screen.getByLabelText("Name (optional)"), "web-1")
     await user.click(screen.getByRole("button", { name: "Create key pair" }))
 
     await expect(

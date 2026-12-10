@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/incus"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 )
@@ -28,6 +30,10 @@ const (
 	// nativeGPULabHostDriver is the only driver the lab GPU may be bound to.
 	// A GPU on vfio-pci belongs to the passthrough path.
 	nativeGPULabHostDriver = "nvidia"
+	// nativeGPULabHostArch is the only Go host architecture the lab runs on,
+	// and nativeGPULabImageArch is the Incus name for its image architecture.
+	nativeGPULabHostArch  = "arm64"
+	nativeGPULabImageArch = "aarch64"
 )
 
 var (
@@ -38,12 +44,13 @@ var (
 // nativeGPULabEnv is what enabling the lab reads from the host. Tests replace it.
 type nativeGPULabEnv struct {
 	runner    incus.Runner // nil runs the incus CLI
+	goarch    string
 	pciDriver func(pciAddr string) (string, error)
-	vramMiB   func(ctx context.Context, pciAddr string) (int64, error)
+	gpuName   func(ctx context.Context, pciAddr string) (string, error)
 }
 
 func defaultNativeGPULabEnv() nativeGPULabEnv {
-	return nativeGPULabEnv{pciDriver: sysfsPCIDriver, vramMiB: nvidiaSMIVRAM}
+	return nativeGPULabEnv{goarch: runtime.GOARCH, pciDriver: sysfsPCIDriver, gpuName: nvidiaSMIName}
 }
 
 // nativeGPULab is a validated, ready lab: the AMI mapping, the type it serves
@@ -67,6 +74,12 @@ func buildNativeGPULab(ctx context.Context, daemonCfg config.DaemonConfig, env n
 	if daemonCfg.GPUPassthrough {
 		return nil, errors.New("native-GPU lab cannot run with GPU passthrough enabled")
 	}
+	if env.goarch != nativeGPULabHostArch {
+		return nil, fmt.Errorf("native-GPU lab needs an %s host, not %q", nativeGPULabHostArch, env.goarch)
+	}
+	if !awsidentifiers.IsAccountID(cfg.AccountID) {
+		return nil, fmt.Errorf("native-GPU lab account_id %q is not an account ID", cfg.AccountID)
+	}
 	if !labAMIPattern.MatchString(cfg.ImageID) {
 		return nil, fmt.Errorf("native-GPU lab image_id %q is not an AMI ID", cfg.ImageID)
 	}
@@ -86,6 +99,7 @@ func buildNativeGPULab(ctx context.Context, daemonCfg config.DaemonConfig, env n
 		Project:          cfg.IncusProject,
 		Pool:             cfg.IncusPool,
 		ImageFingerprint: cfg.IncusImageFingerprint,
+		ImageArch:        nativeGPULabImageArch,
 		GPU:              "pci=" + cfg.GPUPCIAddress,
 		NvidiaRuntime:    true,
 		OpTimeout:        opTimeout,
@@ -101,25 +115,24 @@ func buildNativeGPULab(ctx context.Context, daemonCfg config.DaemonConfig, env n
 	if driver != nativeGPULabHostDriver {
 		return nil, fmt.Errorf("native-GPU lab GPU %s is bound to %q, not %q", cfg.GPUPCIAddress, driver, nativeGPULabHostDriver)
 	}
-	vram, err := env.vramMiB(ctx, cfg.GPUPCIAddress)
+	name, err := env.gpuName(ctx, cfg.GPUPCIAddress)
 	if err != nil {
-		return nil, fmt.Errorf("native-GPU lab GPU %s memory: %w", cfg.GPUPCIAddress, err)
+		return nil, fmt.Errorf("native-GPU lab GPU %s name: %w", cfg.GPUPCIAddress, err)
 	}
-	if vram <= 0 {
-		return nil, fmt.Errorf("native-GPU lab GPU %s reports no memory", cfg.GPUPCIAddress)
+	if name != instancetypes.NativeGPULabGPUName {
+		return nil, fmt.Errorf("native-GPU lab GPU %s is %q, not %q", cfg.GPUPCIAddress, name, instancetypes.NativeGPULabGPUName)
 	}
 	if err := client.Ready(ctx); err != nil {
 		return nil, fmt.Errorf("native-GPU lab: %w", err)
 	}
 
 	it := instancetypes.NativeGPULabType()
-	it.GpuInfo.Gpus[0].MemoryInfo.SizeInMiB = aws.Int64(vram)
-	it.GpuInfo.TotalGpuMemoryInMiB = aws.Int64(vram)
 
 	return &nativeGPULab{
 		mapping: ec2instance.NativeGPULabMapping{
 			ImageID:               cfg.ImageID,
 			IncusImageFingerprint: cfg.IncusImageFingerprint,
+			AccountID:             cfg.AccountID,
 		},
 		typeInfo: it,
 		executor: &incusLabExecutor{
@@ -148,7 +161,7 @@ func (d *Daemon) enableNativeGPULab(env nativeGPULabEnv) {
 	d.resourceMgr.enableNativeGPU(lab.typeInfo)
 	slog.Warn("Native-GPU lab enabled on this disposable node",
 		"instanceType", instancetypes.NativeGPULabTypeName, "imageId", lab.mapping.ImageID,
-		"gpuMemoryMiB", aws.Int64Value(lab.typeInfo.GpuInfo.TotalGpuMemoryInMiB))
+		"accountId", lab.mapping.AccountID)
 }
 
 // enableNativeGPU adds the lab type and its single slot.
@@ -203,30 +216,30 @@ func sysfsPCIDriver(pciAddr string) (string, error) {
 	return filepath.Base(target), nil
 }
 
-// nvidiaSMIVRAM reads the driver-reported memory of the GPU at pciAddr.
-func nvidiaSMIVRAM(ctx context.Context, pciAddr string) (int64, error) {
+// nvidiaSMIName reads the driver-reported name of the GPU at pciAddr.
+func nvidiaSMIName(ctx context.Context, pciAddr string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, nativeGPULabProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=pci.bus_id,memory.total", "--format=csv,noheader,nounits")
+	cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=pci.bus_id,name", "--format=csv,noheader")
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
-		return 0, fmt.Errorf("nvidia-smi: %w", err)
+		return "", fmt.Errorf("nvidia-smi: %w", err)
 	}
-	return parseNvidiaSMIVRAM(string(out), pciAddr)
+	return parseNvidiaSMIName(string(out), pciAddr)
 }
 
-// parseNvidiaSMIVRAM finds pciAddr in nvidia-smi CSV output. nvidia-smi pads
+// parseNvidiaSMIName finds pciAddr in nvidia-smi CSV output. nvidia-smi pads
 // the PCI domain to eight digits, so the domain is compared as a number.
-func parseNvidiaSMIVRAM(out, pciAddr string) (int64, error) {
+func parseNvidiaSMIName(out, pciAddr string) (string, error) {
 	for line := range strings.Lines(out) {
-		busID, mem, ok := strings.Cut(strings.TrimSpace(line), ",")
+		busID, name, ok := strings.Cut(strings.TrimSpace(line), ",")
 		if !ok || !samePCIAddress(strings.TrimSpace(busID), pciAddr) {
 			continue
 		}
-		return strconv.ParseInt(strings.TrimSpace(mem), 10, 64)
+		return strings.TrimSpace(name), nil
 	}
-	return 0, fmt.Errorf("GPU %s not listed by nvidia-smi", pciAddr)
+	return "", fmt.Errorf("GPU %s not listed by nvidia-smi", pciAddr)
 }
 
 func samePCIAddress(a, b string) bool {

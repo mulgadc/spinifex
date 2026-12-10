@@ -40,6 +40,7 @@ type fakeDaemon struct {
 	garbled    map[string]bool
 	finishLate bool
 	calls      [][]string
+	images     []listedImage
 }
 
 func newFakeDaemon() *fakeDaemon {
@@ -48,6 +49,7 @@ func newFakeDaemon() *fakeDaemon {
 		fail:       map[string]bool{},
 		hang:       map[string]bool{},
 		garbled:    map[string]bool{},
+		images:     []listedImage{{Fingerprint: testFP + "00", Architecture: "aarch64", Type: "container"}},
 	}
 }
 
@@ -113,8 +115,13 @@ func (f *fakeDaemon) apply(args []string) ([]byte, error) {
 		return json.Marshal(listed)
 	case "operation":
 		return json.Marshal(append([]listedOperation{}, f.ops...))
-	case "project", "storage", "image":
-		want := map[string]string{"project": testProject, "storage": "default", "image": testFP}[args[0]]
+	case "image":
+		if args[1] != "list" || args[2] != "local:"+testFP || args[3] != "--format" || args[4] != "json" {
+			return nil, errors.New("image not found")
+		}
+		return json.Marshal(append([]listedImage{}, f.images...))
+	case "project", "storage":
+		want := map[string]string{"project": testProject, "storage": "default"}[args[0]]
 		if args[1] != "show" || args[2] != "local:"+want {
 			return nil, fmt.Errorf("%s not found", args[0])
 		}
@@ -495,7 +502,7 @@ func TestReady_ChecksProjectPoolAndImage(t *testing.T) {
 	require.NoError(t, c.Ready(context.Background()))
 	assert.Equal(t, []string{"project", "storage", "image"}, d.subcommands())
 
-	for _, sub := range []string{"project show", "storage show", "image show"} {
+	for _, sub := range []string{"project show", "storage show", "image list"} {
 		d := newFakeDaemon()
 		d.fail[sub] = true
 		require.Error(t, newTestClient(t, d).Ready(context.Background()), sub)
@@ -506,4 +513,47 @@ func TestReady_ChecksProjectPoolAndImage(t *testing.T) {
 		require.Error(t, err, sub)
 		assert.True(t, IsUncertain(err), sub)
 	}
+}
+
+func TestReady_RequiresOneLocalContainerImageOfTheConfiguredArch(t *testing.T) {
+	arm := listedImage{Fingerprint: testFP + "00", Architecture: "aarch64", Type: "container"}
+	cfg := testConfig()
+	cfg.ImageArch = "aarch64"
+
+	d := newFakeDaemon()
+	c, err := New(cfg, d)
+	require.NoError(t, err)
+	require.NoError(t, c.Ready(context.Background()))
+	assert.Contains(t, d.calls, []string{"--project", testProject, "image", "list", "local:" + testFP, "--format", "json"})
+
+	vm := arm
+	vm.Type = "virtual-machine"
+	x86 := arm
+	x86.Architecture = "x86_64"
+	other := arm
+	other.Fingerprint = "ffff" + testFP
+	for name, images := range map[string][]listedImage{
+		"no image":          {},
+		"two images":        {arm, arm},
+		"virtual-machine":   {vm},
+		"x86_64 image":      {x86},
+		"other fingerprint": {other},
+	} {
+		d := newFakeDaemon()
+		d.images = images
+		c, err := New(cfg, d)
+		require.NoError(t, err)
+		assert.Error(t, c.Ready(context.Background()), name)
+	}
+
+	d = newFakeDaemon()
+	d.garbled["image list"] = true
+	c, err = New(cfg, d)
+	require.NoError(t, err)
+	assert.Error(t, c.Ready(context.Background()), "an unreadable list is not a ready image")
+
+	// Without a configured architecture only the type is checked.
+	d = newFakeDaemon()
+	d.images = []listedImage{x86}
+	require.NoError(t, newTestClient(t, d).Ready(context.Background()))
 }

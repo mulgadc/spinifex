@@ -629,11 +629,11 @@ type DaemonConfig struct {
 	GPUModelOverrides []GPUModelOverride `json:"GPUModelOverrides" mapstructure:"gpu_model_overrides"` // Dev/test GPU mappings not in the production model list
 	// MIGProfile enables NVIDIA MIG on all eligible GPUs (e.g. "1g.10gb"); empty disables. Per-GPU override via GPUModelOverrides[].MIGProfile.
 	MIGProfile string `json:"MIGProfile" mapstructure:"mig_profile"`
-	// NativeGPULab opts a disposable lab node into the incus-a1000.lab type.
+	// NativeGPULab opts a disposable lab node into the gb10.large type.
 	NativeGPULab NativeGPULabConfig `json:"NativeGPULab" mapstructure:"native_gpu_lab"`
 }
 
-// NativeGPULabConfig runs the incus-a1000.lab type as an Incus container that
+// NativeGPULabConfig runs the gb10.large type as an Incus container that
 // shares one host-driver GPU. Both Enabled and Disposable must be set, and
 // GPU passthrough must be off.
 type NativeGPULabConfig struct {
@@ -642,11 +642,13 @@ type NativeGPULabConfig struct {
 	// ImageID is the one AMI the lab type launches; IncusImageFingerprint is
 	// the local Incus image that backs it.
 	ImageID               string `json:"ImageID" mapstructure:"image_id"`
+	// AccountID is the one account allowed to launch the lab type.
+	AccountID             string `json:"AccountID" mapstructure:"account_id"`
 	IncusImageFingerprint string `json:"IncusImageFingerprint" mapstructure:"incus_image_fingerprint"`
 	IncusProject          string `json:"IncusProject" mapstructure:"incus_project"`
 	IncusPool             string `json:"IncusPool" mapstructure:"incus_pool"`
 	IncusSocket           string `json:"IncusSocket" mapstructure:"incus_socket"`
-	// GPUPCIAddress is the full PCI address, e.g. 0000:00:12.0.
+	// GPUPCIAddress is the full PCI address, e.g. 000f:01:00.0.
 	GPUPCIAddress    string `json:"GPUPCIAddress" mapstructure:"gpu_pci_address"`
 	OpTimeoutSeconds int    `json:"OpTimeoutSeconds" mapstructure:"op_timeout_seconds"`
 }

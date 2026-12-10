@@ -120,7 +120,7 @@ func TestNativeGPU_CompetingAllocationsAdmitOne(t *testing.T) {
 	assert.Equal(t, 1, admitted)
 	rm.mu.RLock()
 	defer rm.mu.RUnlock()
-	assert.Equal(t, 1, rm.allocatedVCPU, "only the admitted instance is charged")
+	assert.EqualValues(t, aws.Int64Value(lab.VCpuInfo.DefaultVCpus), rm.allocatedVCPU, "only the admitted instance is charged")
 	assert.True(t, rm.nativeGPU.inUse)
 }
 
@@ -135,7 +135,7 @@ func TestNativeGPU_ReleasedSlotIsReusable(t *testing.T) {
 	rm.deallocate(lab)
 	assert.Equal(t, 1, rm.canAllocate(lab, 1))
 	require.NoError(t, rm.allocate(lab))
-	assert.Equal(t, 1, rm.allocatedVCPU)
+	assert.EqualValues(t, aws.Int64Value(lab.VCpuInfo.DefaultVCpus), rm.allocatedVCPU)
 }
 
 func TestNativeGPU_CPUTypesAdmittedAlongside(t *testing.T) {

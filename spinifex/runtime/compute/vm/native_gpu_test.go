@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const labType = "incus-a1000.lab"
+const labType = "gb10.large"
 
 // fakeNativeExecutor records calls in order. gate, when set, blocks Launch
 // until it is closed, after entered is closed.

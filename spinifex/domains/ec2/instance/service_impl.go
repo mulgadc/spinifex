@@ -711,7 +711,7 @@ func (s *InstanceServiceImpl) PrepareRunInstances(ctx context.Context, input *ec
 
 	nativeGPULab := instancetypes.IsNativeGPUTypeName(*input.InstanceType)
 	if nativeGPULab {
-		if err := s.validateNativeGPULabLaunch(input, reservationID); err != nil {
+		if err := s.validateNativeGPULabLaunch(input, reservationID, accountID, amiMeta.Architecture); err != nil {
 			slog.WarnContext(ctx, "PrepareRunInstances: native-GPU lab launch refused", "imageId", *input.ImageId, "err", err)
 			return nil, nil, nil, err
 		}

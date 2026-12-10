@@ -87,12 +87,14 @@ func newLabHarness(t *testing.T, mapping *NativeGPULabMapping) *labHarness {
 		instanceTypes: types,
 		resourceMgr:   h.rm,
 		amiLoader: &fakeAMILoader{byID: map[string]ebsmetadata.AMI{
-			labAMI:         {ImageOwnerAlias: labAccount, Architecture: "x86_64", PlatformDetails: "Linux/UNIX"},
-			"ami-other":    {ImageOwnerAlias: labAccount, Architecture: "x86_64"},
-			"ami-foreign":  {ImageOwnerAlias: "000000000002", Architecture: "x86_64"},
-			"ami-arm64":    {ImageOwnerAlias: labAccount, Architecture: "arm64"},
+			labAMI:         {ImageOwnerAlias: labAccount, Architecture: "arm64", PlatformDetails: "Linux/UNIX"},
+			"ami-other":    {ImageOwnerAlias: labAccount, Architecture: "arm64"},
+			"ami-foreign":  {ImageOwnerAlias: "000000000002", Architecture: "arm64"},
+			"ami-x86":      {ImageOwnerAlias: labAccount, Architecture: "x86_64"},
+			"ami-no-arch":  {ImageOwnerAlias: labAccount},
+			"ami-public":   {Architecture: "arm64"},
 			"ami-cpu-only": {ImageOwnerAlias: labAccount, Architecture: "x86_64"},
-			"ami-pending":  {ImageOwnerAlias: labAccount, Architecture: "x86_64", State: "pending"},
+			"ami-pending":  {ImageOwnerAlias: labAccount, Architecture: "arm64", State: "pending"},
 		}},
 		keyValidator:  h.keys,
 		eniCreator:    h.eni,
@@ -103,7 +105,7 @@ func newLabHarness(t *testing.T, mapping *NativeGPULabMapping) *labHarness {
 }
 
 func labMapping() *NativeGPULabMapping {
-	return &NativeGPULabMapping{ImageID: labAMI, IncusImageFingerprint: labFingerprint}
+	return &NativeGPULabMapping{ImageID: labAMI, IncusImageFingerprint: labFingerprint, AccountID: labAccount}
 }
 
 func labInput() *ec2.RunInstancesInput {
@@ -133,15 +135,30 @@ func TestNativeGPULab_PrepareRefusals(t *testing.T) {
 		mapping       *NativeGPULabMapping
 		mutate        func(*ec2.RunInstancesInput)
 		reservationID string
+		account       string
 		wantErr       string
 	}{
 		{name: "no mapping", mapping: nil, wantErr: awserrors.ErrorUnsupported},
-		{name: "mapping without fingerprint", mapping: &NativeGPULabMapping{ImageID: labAMI}, wantErr: awserrors.ErrorUnsupported},
+		{name: "mapping without fingerprint", mapping: &NativeGPULabMapping{ImageID: labAMI, AccountID: labAccount}, wantErr: awserrors.ErrorUnsupported},
+		{name: "mapping without account", mapping: &NativeGPULabMapping{ImageID: labAMI, IncusImageFingerprint: labFingerprint}, wantErr: awserrors.ErrorUnsupported},
+		{
+			name:    "other account",
+			mapping: &NativeGPULabMapping{ImageID: "ami-public", IncusImageFingerprint: labFingerprint, AccountID: labAccount},
+			mutate:  func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-public") },
+			account: "000000000002",
+			wantErr: awserrors.ErrorUnsupported,
+		},
+		{
+			name:    "pinned AMI without architecture",
+			mapping: &NativeGPULabMapping{ImageID: "ami-no-arch", IncusImageFingerprint: labFingerprint, AccountID: labAccount},
+			mutate:  func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-no-arch") },
+			wantErr: awserrors.ErrorInvalidParameterCombination,
+		},
 		{name: "different AMI", mutate: func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-other") }, wantErr: awserrors.ErrorInvalidParameterCombination},
 		{name: "foreign AMI", mutate: func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-foreign") }, wantErr: awserrors.ErrorInvalidAMIIDNotFound},
 		{name: "unknown AMI", mutate: func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-missing") }, wantErr: awserrors.ErrorInvalidAMIIDNotFound},
 		{name: "pending AMI", mutate: func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-pending") }, wantErr: awserrors.ErrorInvalidAMIIDUnavailable},
-		{name: "wrong architecture", mutate: func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-arm64") }, wantErr: awserrors.ErrorInvalidParameterValue},
+		{name: "x86_64 AMI", mutate: func(in *ec2.RunInstancesInput) { in.ImageId = aws.String("ami-x86") }, wantErr: awserrors.ErrorInvalidParameterValue},
 		{name: "subnet", mutate: func(in *ec2.RunInstancesInput) { in.SubnetId = aws.String("subnet-1") }, wantErr: awserrors.ErrorInvalidParameterCombination},
 		{name: "security group", mutate: func(in *ec2.RunInstancesInput) { in.SecurityGroupIds = []*string{aws.String("sg-1")} }, wantErr: awserrors.ErrorInvalidParameterCombination},
 		{name: "network interface", mutate: func(in *ec2.RunInstancesInput) {
@@ -184,7 +201,11 @@ func TestNativeGPULab_PrepareRefusals(t *testing.T) {
 				tt.mutate(in)
 			}
 
-			reservation, instances, _, err := h.svc.PrepareRunInstances(context.Background(), in, labAccount, tt.reservationID)
+			account := labAccount
+			if tt.account != "" {
+				account = tt.account
+			}
+			reservation, instances, _, err := h.svc.PrepareRunInstances(context.Background(), in, account, tt.reservationID)
 
 			require.Error(t, err)
 			assert.Equal(t, tt.wantErr, awserrors.ValidErrorCodeFromError(err))
@@ -238,7 +259,7 @@ func TestNativeGPULab_PrepareValidLaunch(t *testing.T) {
 	assert.Equal(t, v.ID, aws.StringValue(got.InstanceId))
 	assert.Equal(t, "pending", aws.StringValue(got.State.Name))
 	assert.Equal(t, labAMI, aws.StringValue(got.ImageId))
-	assert.Equal(t, "x86_64", aws.StringValue(got.Architecture))
+	assert.Equal(t, "arm64", aws.StringValue(got.Architecture))
 	assert.Equal(t, "tok-1", aws.StringValue(got.ClientToken))
 	assert.Equal(t, "ap-southeast-2a", aws.StringValue(got.Placement.AvailabilityZone))
 	assert.Equal(t, "Linux/UNIX", aws.StringValue(got.PlatformDetails))

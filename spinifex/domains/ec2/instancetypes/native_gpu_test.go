@@ -11,15 +11,21 @@ import (
 func TestNativeGPULabType_Profile(t *testing.T) {
 	it := NativeGPULabType()
 
-	assert.Equal(t, "incus-a1000.lab", aws.StringValue(it.InstanceType))
+	assert.Equal(t, "gb10.large", aws.StringValue(it.InstanceType))
 	require.Len(t, it.ProcessorInfo.SupportedArchitectures, 1)
-	assert.Equal(t, "x86_64", aws.StringValue(it.ProcessorInfo.SupportedArchitectures[0]))
-	assert.EqualValues(t, 1, aws.Int64Value(it.VCpuInfo.DefaultVCpus))
-	assert.EqualValues(t, 4096, aws.Int64Value(it.MemoryInfo.SizeInMiB))
+	assert.Equal(t, "arm64", aws.StringValue(it.ProcessorInfo.SupportedArchitectures[0]))
+	assert.EqualValues(t, 2, aws.Int64Value(it.VCpuInfo.DefaultVCpus))
+	assert.EqualValues(t, 2, aws.Int64Value(it.VCpuInfo.DefaultCores))
+	assert.EqualValues(t, 1, aws.Int64Value(it.VCpuInfo.DefaultThreadsPerCore))
+	assert.EqualValues(t, 8192, aws.Int64Value(it.MemoryInfo.SizeInMiB))
 	require.Len(t, it.GpuInfo.Gpus, 1)
-	assert.Equal(t, "RTX A1000", aws.StringValue(it.GpuInfo.Gpus[0].Name))
+	assert.Equal(t, "GB10", aws.StringValue(it.GpuInfo.Gpus[0].Name))
 	assert.Equal(t, "NVIDIA", aws.StringValue(it.GpuInfo.Gpus[0].Manufacturer))
 	assert.EqualValues(t, 1, aws.Int64Value(it.GpuInfo.Gpus[0].Count))
+
+	// The GB10 shares system memory, so no dedicated GPU memory is claimed.
+	assert.Nil(t, it.GpuInfo.Gpus[0].MemoryInfo)
+	assert.Nil(t, it.GpuInfo.TotalGpuMemoryInMiB)
 
 	// The lab executor is not proven to back these, so the profile claims none.
 	assert.Nil(t, it.Hypervisor)
@@ -45,7 +51,9 @@ func TestNativeGPULabType_NotAPassthroughGPUType(t *testing.T) {
 }
 
 func TestNativeGPULabType_NotInGeneratedCatalogue(t *testing.T) {
-	types := DetectAndGenerate(HostCPU{}, "x86_64", []GPUModel{NVIDIAa10g})
-	require.NotEmpty(t, types)
-	assert.NotContains(t, types, NativeGPULabTypeName)
+	for _, arch := range []string{"x86_64", "arm64"} {
+		types := DetectAndGenerate(HostCPU{}, arch, []GPUModel{NVIDIAa10g})
+		require.NotEmpty(t, types, arch)
+		assert.NotContains(t, types, NativeGPULabTypeName, arch)
+	}
 }

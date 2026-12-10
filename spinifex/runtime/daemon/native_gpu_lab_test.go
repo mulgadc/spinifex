@@ -26,14 +26,17 @@ import (
 const (
 	labTestFP  = "0439c638f4bbdef7bff28ed73f9b7c4600dd909827e4852e5620b74c1b5fe608"
 	labTestAMI = "ami-7cfa40168dac98ba0"
-	labTestPCI = "0000:00:12.0"
+	labTestPCI     = "000f:01:00.0"
+	labTestAccount = "111122223333"
 )
 
-// labRunner answers the incus CLI; fail names subcommands that exit non-zero.
+// labRunner answers the incus CLI; fail names subcommands that exit non-zero
+// and image replaces the image list entry.
 type labRunner struct {
 	mu    sync.Mutex
 	calls [][]string
 	fail  map[string]bool
+	image string
 }
 
 func (r *labRunner) Run(_ context.Context, args ...string) ([]byte, []byte, error) {
@@ -42,6 +45,13 @@ func (r *labRunner) Run(_ context.Context, args ...string) ([]byte, []byte, erro
 	r.calls = append(r.calls, args)
 	if r.fail[args[2]] {
 		return nil, []byte("Error: not found"), errors.New("exit status 1")
+	}
+	if args[2] == "image" {
+		image := r.image
+		if image == "" {
+			image = `{"fingerprint":"` + labTestFP + `","architecture":"aarch64","type":"container"}`
+		}
+		return []byte("[" + image + "]"), nil, nil
 	}
 	return []byte("ok"), nil, nil
 }
@@ -53,6 +63,7 @@ func labTestConfig() config.DaemonConfig {
 		Enabled:               true,
 		Disposable:            true,
 		ImageID:               labTestAMI,
+		AccountID:             labTestAccount,
 		IncusImageFingerprint: labTestFP,
 		IncusProject:          "default",
 		IncusPool:             "default",
@@ -63,12 +74,13 @@ func labTestConfig() config.DaemonConfig {
 func labTestEnv(r *labRunner) nativeGPULabEnv {
 	return nativeGPULabEnv{
 		runner:    r,
+		goarch:    "arm64",
 		pciDriver: func(string) (string, error) { return "nvidia", nil },
-		vramMiB:   func(context.Context, string) (int64, error) { return 8188, nil },
+		gpuName:   func(context.Context, string) (string, error) { return "NVIDIA GB10", nil },
 	}
 }
 
-func TestBuildNativeGPULab_ReadyLabPublishesObservedVRAM(t *testing.T) {
+func TestBuildNativeGPULab_ReadyLabPublishesGB10Profile(t *testing.T) {
 	r := &labRunner{}
 	lab, err := buildNativeGPULab(context.Background(), labTestConfig(), labTestEnv(r))
 	require.NoError(t, err)
@@ -76,16 +88,21 @@ func TestBuildNativeGPULab_ReadyLabPublishesObservedVRAM(t *testing.T) {
 
 	assert.Equal(t, labTestAMI, lab.mapping.ImageID)
 	assert.Equal(t, labTestFP, lab.mapping.IncusImageFingerprint)
-	assert.EqualValues(t, 8188, aws.Int64Value(lab.typeInfo.GpuInfo.TotalGpuMemoryInMiB))
-	assert.EqualValues(t, 8188, aws.Int64Value(lab.typeInfo.GpuInfo.Gpus[0].MemoryInfo.SizeInMiB))
-	assert.Equal(t, 1, lab.executor.vcpus)
-	assert.Equal(t, 4096, lab.executor.memoryMiB)
+	assert.Equal(t, labTestAccount, lab.mapping.AccountID)
+	assert.Equal(t, "gb10.large", aws.StringValue(lab.typeInfo.InstanceType))
+	assert.Equal(t, "arm64", aws.StringValue(lab.typeInfo.ProcessorInfo.SupportedArchitectures[0]))
+	assert.Equal(t, "GB10", aws.StringValue(lab.typeInfo.GpuInfo.Gpus[0].Name))
+	assert.Nil(t, lab.typeInfo.GpuInfo.TotalGpuMemoryInMiB, "the GB10 shares system memory")
+	assert.Nil(t, lab.typeInfo.GpuInfo.Gpus[0].MemoryInfo)
+	assert.Equal(t, 2, lab.executor.vcpus)
+	assert.Equal(t, 8192, lab.executor.memoryMiB)
 
 	var kinds []string
 	for _, c := range r.calls {
 		kinds = append(kinds, c[2])
 	}
 	assert.Equal(t, []string{"project", "storage", "image"}, kinds)
+	assert.Equal(t, []string{"image", "list", "local:" + labTestFP, "--format", "json"}, r.calls[2][2:])
 }
 
 func TestBuildNativeGPULab_RefusesUnsafeOrUnreadyLab(t *testing.T) {
@@ -117,9 +134,36 @@ func TestBuildNativeGPULab_RefusesUnsafeOrUnreadyLab(t *testing.T) {
 		"GPU driver unreadable": {func(_ *config.DaemonConfig, e *nativeGPULabEnv, _ *labRunner) {
 			e.pciDriver = func(string) (string, error) { return "", errors.New("no such file") }
 		}, "driver"},
-		"VRAM unreadable": {func(_ *config.DaemonConfig, e *nativeGPULabEnv, _ *labRunner) {
-			e.vramMiB = func(context.Context, string) (int64, error) { return 0, errors.New("nvidia-smi failed") }
-		}, "memory"},
+		"x86_64 host": {func(_ *config.DaemonConfig, e *nativeGPULabEnv, _ *labRunner) {
+			e.goarch = "amd64"
+		}, "arm64 host"},
+		"missing account": {func(c *config.DaemonConfig, _ *nativeGPULabEnv, _ *labRunner) {
+			c.NativeGPULab.AccountID = ""
+		}, "account_id"},
+		"bad account": {func(c *config.DaemonConfig, _ *nativeGPULabEnv, _ *labRunner) {
+			c.NativeGPULab.AccountID = "lab"
+		}, "account_id"},
+		"missing AMI": {func(c *config.DaemonConfig, _ *nativeGPULabEnv, _ *labRunner) {
+			c.NativeGPULab.ImageID = ""
+		}, "image_id"},
+		"missing PCI address": {func(c *config.DaemonConfig, _ *nativeGPULabEnv, _ *labRunner) {
+			c.NativeGPULab.GPUPCIAddress = ""
+		}, "gpu_pci_address"},
+		"missing fingerprint": {func(c *config.DaemonConfig, _ *nativeGPULabEnv, _ *labRunner) {
+			c.NativeGPULab.IncusImageFingerprint = ""
+		}, "fingerprint"},
+		"other GPU model": {func(_ *config.DaemonConfig, e *nativeGPULabEnv, _ *labRunner) {
+			e.gpuName = func(context.Context, string) (string, error) { return "NVIDIA RTX A1000", nil }
+		}, "NVIDIA GB10"},
+		"GPU name unreadable": {func(_ *config.DaemonConfig, e *nativeGPULabEnv, _ *labRunner) {
+			e.gpuName = func(context.Context, string) (string, error) { return "", errors.New("nvidia-smi failed") }
+		}, "name"},
+		"x86_64 image": {func(_ *config.DaemonConfig, _ *nativeGPULabEnv, r *labRunner) {
+			r.image = `{"fingerprint":"` + labTestFP + `","architecture":"x86_64","type":"container"}`
+		}, "aarch64"},
+		"virtual-machine image": {func(_ *config.DaemonConfig, _ *nativeGPULabEnv, r *labRunner) {
+			r.image = `{"fingerprint":"` + labTestFP + `","architecture":"aarch64","type":"virtual-machine"}`
+		}, "container"},
 		"image missing": {func(_ *config.DaemonConfig, _ *nativeGPULabEnv, r *labRunner) {
 			r.fail = map[string]bool{"image": true}
 		}, "image"},
@@ -162,7 +206,7 @@ func TestEnableNativeGPULab(t *testing.T) {
 
 		it := d.resourceMgr.instanceTypes[instancetypes.NativeGPULabTypeName]
 		require.NotNil(t, it)
-		assert.EqualValues(t, 8188, aws.Int64Value(it.GpuInfo.TotalGpuMemoryInMiB))
+		assert.Equal(t, "arm64", aws.StringValue(it.ProcessorInfo.SupportedArchitectures[0]))
 		require.NotNil(t, d.resourceMgr.nativeGPU)
 		assert.NotNil(t, d.nativeGPUExecutor)
 		assert.NotNil(t, d.buildVMManagerDeps().NativeGPU)
@@ -249,17 +293,15 @@ func TestLabExecutorError_OnlyMutatingTimeoutsAreUncertain(t *testing.T) {
 	assert.NoError(t, labExecutorError(nil))
 }
 
-func TestParseNvidiaSMIVRAM(t *testing.T) {
-	out := "00000000:00:11.0, 16384\n00000000:00:12.0, 8188\n"
-	mib, err := parseNvidiaSMIVRAM(out, labTestPCI)
+func TestParseNvidiaSMIName(t *testing.T) {
+	out := "00000000:00:11.0, NVIDIA RTX A1000\n0000000F:01:00.0, NVIDIA GB10\n"
+	name, err := parseNvidiaSMIName(out, labTestPCI)
 	require.NoError(t, err)
-	assert.EqualValues(t, 8188, mib)
+	assert.Equal(t, "NVIDIA GB10", name)
 
-	_, err = parseNvidiaSMIVRAM(out, "0000:00:13.0")
+	_, err = parseNvidiaSMIName(out, "000f:02:00.0")
 	require.Error(t, err)
-	_, err = parseNvidiaSMIVRAM("00000000:00:12.0, [N/A]\n", labTestPCI)
-	require.Error(t, err)
-	_, err = parseNvidiaSMIVRAM(strings.Repeat(" ", 3), labTestPCI)
+	_, err = parseNvidiaSMIName(strings.Repeat(" ", 3), labTestPCI)
 	require.Error(t, err)
 }
 

@@ -66,6 +66,7 @@ type Config struct {
 	Project          string
 	Pool             string
 	ImageFingerprint string // local image, pinned by fingerprint
+	ImageArch        string // required Incus image architecture, e.g. aarch64; empty skips the check
 	GPU              string // physical GPU match, e.g. pci=0000:5e:00.0
 	NvidiaRuntime    bool
 	OpTimeout        time.Duration
@@ -157,12 +158,43 @@ func (c *Client) Ready(ctx context.Context) error {
 	checks := []struct{ op, kind, name string }{
 		{"project show", "project", c.cfg.Project},
 		{"storage show", "storage", c.cfg.Pool},
-		{"image show", "image", c.cfg.ImageFingerprint},
 	}
 	for _, chk := range checks {
 		if _, err := c.call(ctx, chk.op, chk.kind, "show", ref(chk.name)); err != nil {
 			return fmt.Errorf("incus: %s %q not ready: %w", chk.kind, chk.name, err)
 		}
+	}
+	return c.imageReady(ctx)
+}
+
+// listedImage is the part of an incus image list JSON entry the client reads.
+type listedImage struct {
+	Fingerprint  string `json:"fingerprint"`
+	Architecture string `json:"architecture"`
+	Type         string `json:"type"`
+}
+
+// imageReady checks the pinned image is one local system-container image of
+// the configured architecture.
+func (c *Client) imageReady(ctx context.Context) error {
+	fp := c.cfg.ImageFingerprint
+	out, err := c.call(ctx, "image list", "image", "list", ref(fp), "--format", "json")
+	if err != nil {
+		return fmt.Errorf("incus: image %q not ready: %w", fp, err)
+	}
+	var images []listedImage
+	if err := json.Unmarshal(out, &images); err != nil {
+		return fmt.Errorf("incus: image %q: unreadable image list: %w", fp, err)
+	}
+	if len(images) != 1 || !strings.HasPrefix(images[0].Fingerprint, fp) {
+		return fmt.Errorf("incus: image %q not ready: %d local images match", fp, len(images))
+	}
+	img := images[0]
+	if img.Type != "container" {
+		return fmt.Errorf("incus: image %q is a %q image, not a container image", fp, img.Type)
+	}
+	if c.cfg.ImageArch != "" && img.Architecture != c.cfg.ImageArch {
+		return fmt.Errorf("incus: image %q is %q, not %q", fp, img.Architecture, c.cfg.ImageArch)
 	}
 	return nil
 }

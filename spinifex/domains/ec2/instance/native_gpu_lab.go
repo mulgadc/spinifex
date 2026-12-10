@@ -14,10 +14,11 @@ import (
 const nativeGPULabExecutor = "incus"
 
 // NativeGPULabMapping pins the one AMI a native-GPU lab type launches to the
-// local Incus image that backs it.
+// local Incus image that backs it, and the one account allowed to launch it.
 type NativeGPULabMapping struct {
 	ImageID               string
 	IncusImageFingerprint string
+	AccountID             string
 }
 
 // SetNativeGPULab wires the operator-pinned lab mapping. nil leaves every
@@ -29,12 +30,19 @@ func (s *InstanceServiceImpl) SetNativeGPULab(m *NativeGPULabMapping) {
 // validateNativeGPULabLaunch refuses a lab launch the lab executor cannot
 // serve. It runs before capacity, ENI or volume work, so a refusal holds
 // nothing.
-func (s *InstanceServiceImpl) validateNativeGPULabLaunch(input *ec2.RunInstancesInput, reservationID string) error {
+func (s *InstanceServiceImpl) validateNativeGPULabLaunch(input *ec2.RunInstancesInput, reservationID, accountID, amiArch string) error {
 	m := s.nativeGPULab
-	if m == nil || m.ImageID == "" || m.IncusImageFingerprint == "" {
+	if m == nil || m.ImageID == "" || m.IncusImageFingerprint == "" || m.AccountID == "" {
+		return errors.New(awserrors.ErrorUnsupported)
+	}
+	if accountID != m.AccountID {
 		return errors.New(awserrors.ErrorUnsupported)
 	}
 	if aws.StringValue(input.ImageId) != m.ImageID {
+		return errors.New(awserrors.ErrorInvalidParameterCombination)
+	}
+	// The type is arm64 only, so an AMI with no recorded architecture is refused.
+	if amiArch != "arm64" && amiArch != "aarch64" {
 		return errors.New(awserrors.ErrorInvalidParameterCombination)
 	}
 	if reservationID != "" || !nativeGPULabInputSupported(input) {

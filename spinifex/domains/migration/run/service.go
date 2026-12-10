@@ -231,7 +231,7 @@ func (s *Service) StartAssessment(ctx context.Context, p Principal, connectionID
 	a := &Assessment{AssessmentID: id, AccountID: p.AccountID, ConnectionID: connectionID, Region: rec.Region,
 		Selector: sel.String(), Status: StatusRunning, Stage: StageDiscovery, StatusMessage: "Reading the AWS account",
 		CreatedAt: s.now().UnixMilli(), DiscoveredCount: map[string]int{}}
-	if err := s.Store.PutAssessment(ctx, a); err != nil {
+	if err := s.Store.CreateAssessment(ctx, a); err != nil {
 		return "", err
 	}
 	go s.runAssessment(a, rec, sel, lc)

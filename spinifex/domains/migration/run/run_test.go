@@ -1,11 +1,14 @@
 package run
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -85,19 +88,6 @@ func TestStoreRoundTrip(t *testing.T) {
 	assert.Equal(t, "asmt-1", got[0].AssessmentID)
 	_, err = st.GetAssessment(ctx, "444455556666", "asmt-1")
 	require.ErrorIs(t, err, ErrNotFound)
-
-	for _, id := range []string{"asmt-3", "asmt-4"} {
-		require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: id, AccountID: "000000000001", Status: StatusRunning}))
-	}
-	page, next, err := st.PageAssessments(ctx, "000000000001", "", 2)
-	require.NoError(t, err)
-	require.Len(t, page, 2)
-	assert.Equal(t, "asmt-3", next)
-	page, next, err = st.PageAssessments(ctx, "000000000001", next, 2)
-	require.NoError(t, err)
-	require.Len(t, page, 1)
-	assert.Equal(t, "asmt-4", page[0].AssessmentID)
-	assert.Empty(t, next)
 
 	require.NoError(t, st.PutProject(ctx, "000000000001", "mig-1", map[string][]byte{"main.tf": []byte("x")}))
 	files, err := st.GetProject(ctx, "000000000001", "mig-1")
@@ -203,4 +193,68 @@ func TestOnEventRecordsTheIDOfAnAppliedResource(t *testing.T) {
 
 	require.Len(t, m.Applied, 1)
 	assert.Equal(t, "vpc-123", m.Applied[0].ID)
+}
+
+// countingKV counts the reads and key listings that reach the bucket.
+type countingKV struct {
+	jetstream.KeyValue
+
+	gets, lists int
+}
+
+func (c *countingKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	c.gets++
+	return c.KeyValue.Get(ctx, key)
+}
+
+func (c *countingKV) ListKeysFiltered(ctx context.Context, filters ...string) (jetstream.KeyLister, error) {
+	c.lists++
+	return c.KeyValue.ListKeysFiltered(ctx, filters...)
+}
+
+// A page reads a bounded number of records, however many jobs the account
+// has made, and the pages together name every job once, newest first.
+func TestPageReadsBoundedRecordsNewestFirst(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
+	counted := &countingKV{KeyValue: kv}
+	st := &Store{KV: counted}
+	ctx := t.Context()
+
+	const jobs = 2*indexChunk + 5
+	var want []string
+	for i := range jobs {
+		id := fmt.Sprintf("asmt-%03d", i)
+		require.NoError(t, st.CreateAssessment(ctx, &Assessment{AssessmentID: id, AccountID: testAccount, Status: StatusRunning}))
+		want = append([]string{id}, want...)
+	}
+	require.NoError(t, st.CreateAssessment(ctx, &Assessment{AssessmentID: "asmt-other", AccountID: "444455556666"}))
+
+	counted.gets, counted.lists = 0, 0
+	first, next, err := st.PageAssessments(ctx, testAccount, "", 1)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	assert.Equal(t, want[0], first[0].AssessmentID)
+	assert.NotEmpty(t, next)
+	assert.Zero(t, counted.lists, "a page lists no keys")
+	assert.LessOrEqual(t, counted.gets, 3, "a page of one reads the head, one chunk and one record")
+
+	var got []string
+	token := ""
+	for {
+		page, next, err := st.PageAssessments(ctx, testAccount, token, 7)
+		require.NoError(t, err)
+		for _, a := range page {
+			got = append(got, a.AssessmentID)
+		}
+		if next == "" {
+			break
+		}
+		token = next
+	}
+	assert.Equal(t, want, got)
+
+	_, _, err = st.PageAssessments(ctx, testAccount, "not-a-token", 1)
+	require.ErrorIs(t, err, ErrRefused)
 }

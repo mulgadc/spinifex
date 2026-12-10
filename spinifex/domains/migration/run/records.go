@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
+	"strconv"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -338,49 +338,146 @@ func (s *Store) GetAdmission(ctx context.Context, accountID, id string) (*Admiss
 	return &adm, nil
 }
 
-// page reads at most limit records under prefix whose ID sorts after the ID
-// after, in ID order. It lists keys but decodes only the records it returns.
-func page[T any](ctx context.Context, s *Store, prefix, after string, limit int) ([]T, string, error) {
-	lister, err := s.KV.ListKeysFiltered(ctx, prefix+".*")
+// indexChunk is the number of job IDs one index record holds. An account's
+// jobs are listed newest first from chunks, so a page reads few records.
+const indexChunk = 100
+
+type indexHead struct {
+	Last int `json:"last"`
+}
+
+type indexIDs struct {
+	IDs []string `json:"ids"`
+}
+
+func indexHeadKey(kind, accountID string) string { return "jobidx." + kind + "." + accountID }
+func indexChunkKey(kind, accountID string, n int) string {
+	return indexHeadKey(kind, accountID) + "." + strconv.Itoa(n)
+}
+
+// getRev reads a record and its revision. A missing record has revision 0.
+func (s *Store) getRev(ctx context.Context, key string, v any) (uint64, error) {
+	e, err := s.KV.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return 0, nil
+	}
 	if err != nil {
-		if errors.Is(err, jetstream.ErrNoKeysFound) {
-			return nil, "", nil
-		}
-		return nil, "", fmt.Errorf("list %s: %w", prefix, err)
+		return 0, fmt.Errorf("read %s: %w", key, err)
 	}
-	var ids []string
-	for key := range lister.Keys() {
-		if id := strings.TrimPrefix(key, prefix+"."); id > after {
-			ids = append(ids, id)
-		}
+	if err := json.Unmarshal(e.Value(), v); err != nil {
+		return 0, fmt.Errorf("decode %s: %w", key, err)
 	}
-	_ = lister.Stop()
-	slices.Sort(ids)
-	var out []T
-	for i, id := range ids {
-		if len(out) == limit {
-			return out, ids[i-1], nil
+	return e.Revision(), nil
+}
+
+// putRev writes a record if it is still at revision rev; 0 means absent.
+func (s *Store) putRev(ctx context.Context, key string, v any, rev uint64) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", key, err)
+	}
+	if rev == 0 {
+		_, err = s.KV.Create(ctx, key, raw)
+	} else {
+		_, err = s.KV.Update(ctx, key, raw, rev)
+	}
+	return err
+}
+
+// addToIndex appends a new job ID to the account's last index chunk, and
+// starts a new chunk when that one is full.
+func (s *Store) addToIndex(ctx context.Context, kind, accountID, id string) error {
+	for range casAttempts {
+		var head indexHead
+		headRev, err := s.getRev(ctx, indexHeadKey(kind, accountID), &head)
+		if err != nil {
+			return err
 		}
-		var v T
-		if err := s.get(ctx, prefix+"."+id, &v); err != nil {
-			if errors.Is(err, ErrNotFound) {
-				continue
+		key := indexChunkKey(kind, accountID, head.Last)
+		var chunk indexIDs
+		rev, err := s.getRev(ctx, key, &chunk)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(chunk.IDs, id) {
+			return nil
+		}
+		if len(chunk.IDs) >= indexChunk {
+			key = indexHeadKey(kind, accountID)
+			err = s.putRev(ctx, key, indexHead{Last: head.Last + 1}, headRev)
+		} else {
+			chunk.IDs = append(chunk.IDs, id)
+			if err = s.putRev(ctx, key, chunk, rev); err == nil {
+				return nil
 			}
+		}
+		if err != nil && !isRevisionConflict(err) {
+			return fmt.Errorf("write %s: %w", key, err)
+		}
+	}
+	return fmt.Errorf("index %s: %w", id, ErrConflict)
+}
+
+// page reads at most limit records of kind, newest first, through the index.
+// The token is "<chunk>.<position>" of the next ID to read, so a page reads
+// at most limit records and limit/indexChunk+2 index chunks.
+func page[T any](ctx context.Context, s *Store, kind, accountID, token string, limit int) ([]T, string, error) {
+	n, pos := 0, -1
+	if token == "" {
+		var head indexHead
+		if _, err := s.getRev(ctx, indexHeadKey(kind, accountID), &head); err != nil {
 			return nil, "", err
 		}
-		out = append(out, v)
+		n = head.Last
+	} else if _, err := fmt.Sscanf(token, "%d.%d", &n, &pos); err != nil || n < 0 || pos < -1 {
+		return nil, "", refused("NextToken is not valid")
 	}
-	return out, "", nil
+	var out []T
+	for n >= 0 && len(out) < limit {
+		var chunk indexIDs
+		if _, err := s.getRev(ctx, indexChunkKey(kind, accountID, n), &chunk); err != nil {
+			return nil, "", err
+		}
+		if pos < 0 || pos > len(chunk.IDs) {
+			pos = len(chunk.IDs)
+		}
+		for pos > 0 && len(out) < limit {
+			pos--
+			var v T
+			if err := s.get(ctx, kind+"."+accountID+"."+chunk.IDs[pos], &v); err != nil {
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				return nil, "", err
+			}
+			out = append(out, v)
+		}
+		if pos == 0 {
+			n, pos = n-1, -1
+		}
+	}
+	if n < 0 {
+		return out, "", nil
+	}
+	return out, fmt.Sprintf("%d.%d", n, pos), nil
 }
 
-// PageAssessments reads one page of the account's records in ID order.
-func (s *Store) PageAssessments(ctx context.Context, accountID, after string, limit int) ([]Assessment, string, error) {
-	return page[Assessment](ctx, s, "assess."+accountID, after, limit)
+// PageAssessments reads one page of the account's records, newest first.
+func (s *Store) PageAssessments(ctx context.Context, accountID, token string, limit int) ([]Assessment, string, error) {
+	return page[Assessment](ctx, s, "assess", accountID, token, limit)
 }
 
-// PageMigrations reads one page of the account's records in ID order.
-func (s *Store) PageMigrations(ctx context.Context, accountID, after string, limit int) ([]Migration, string, error) {
-	return page[Migration](ctx, s, "mig."+accountID, after, limit)
+// PageMigrations reads one page of the account's records, newest first.
+func (s *Store) PageMigrations(ctx context.Context, accountID, token string, limit int) ([]Migration, string, error) {
+	return page[Migration](ctx, s, "mig", accountID, token, limit)
+}
+
+// CreateAssessment lists a new assessment and writes its first version.
+func (s *Store) CreateAssessment(ctx context.Context, a *Assessment) error {
+	if err := s.addToIndex(ctx, "assess", a.AccountID, a.AssessmentID); err != nil {
+		return err
+	}
+	return s.PutAssessment(ctx, a)
 }
 
 // GetAssessment reads one record.
@@ -408,6 +505,9 @@ func (s *Store) CreateMigration(ctx context.Context, m *Migration) error {
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return fmt.Errorf("encode migration: %w", err)
+	}
+	if err := s.addToIndex(ctx, "mig", m.AccountID, m.MigrationID); err != nil {
+		return err
 	}
 	if _, err := s.KV.Create(ctx, migrationKey(m.AccountID, m.MigrationID), raw); err != nil {
 		if errors.Is(err, jetstream.ErrKeyExists) {

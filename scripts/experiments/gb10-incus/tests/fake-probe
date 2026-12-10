@@ -1,0 +1,23 @@
+#!/bin/sh
+# fake-probe: prints what gb10-probe prints. FAKE_GPU=1 means a usable GPU;
+# FAKE_HOST_MODE and FAKE_GUEST_MODE change the result on the host or in a guest.
+mode=${FAKE_HOST_MODE:-pass}
+[ "${FAKE_IN_GUEST:-0}" = 1 ] && mode=${FAKE_GUEST_MODE:-pass}
+[ "$mode" = empty ] && exit 0
+if [ "$mode" = status-not-pass ]; then
+  echo '{"probe":"gb10-probe/1","status":"cc_mismatch","uuid":"0123456789abcdef0123456789abcdef","checksum":-10674,"exit_code":0}'
+  exit 0
+fi
+if [ "${FAKE_GPU:-0}" != 1 ]; then
+  case "$mode" in
+  nogpu-crash) kill -SEGV $$ ;;
+  nogpu-hang) sleep 30 ;;
+  esac
+  echo '{"probe":"gb10-probe/1","status":"no_gpu","stage":"device_count","cuda_error":"cudaErrorNoDevice","exit_code":10}'
+  exit 10
+fi
+if [ "$mode" = wrong ]; then
+  echo '{"probe":"gb10-probe/1","status":"result_mismatch","device":"NVIDIA GB10","uuid":"0123456789abcdef0123456789abcdef","cc":"12.1","checksum":1,"exit_code":12}'
+  exit 12
+fi
+echo '{"probe":"gb10-probe/1","status":"pass","device":"NVIDIA GB10","uuid":"0123456789abcdef0123456789abcdef","cc":"12.1","integrated":1,"checksum":-10674,"expected_checksum":-10674,"classes":[8,4,5,7,3,1,1,8],"exit_code":0}'

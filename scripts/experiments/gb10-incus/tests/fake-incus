@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# fake-incus: the subset of the incus CLI that run.sh uses, backed by one
+# directory per instance under $FAKE_STATE. FAKE_FAIL=<op>:<name-suffix>
+# makes that operation fail for matching instances.
+set -u
+st=${FAKE_STATE:?}
+mkdir -p "$st/inst"
+echo "$*" >>"$st/calls.log"
+[ "${1-}" = --project ] && shift 2
+
+# A resource without the local: remote would go to the default remote.
+r() {
+  [[ "$1" == local:* ]] || { echo "fake-incus: unanchored resource: $1" >&2; exit 65; }
+  printf '%s' "${1#local:}"
+}
+fails() { [[ "${FAKE_FAIL-}" == "$1:"* && "$2" == *"${FAKE_FAIL#*:}" ]]; }
+need() { [ -d "$st/inst/$1" ] || { echo "Error: Instance not found" >&2; exit 1; }; }
+
+case "$1" in
+version) [ "${2-}" = local: ] || exit 65; echo "Client version: 6.0.0-fake" ;;
+image)
+  img=$(r "$3") || exit 65
+  [ "$img" = "${FAKE_IMAGE-}" ] || { echo "Error: Image not found" >&2; exit 1; }; echo "Fingerprint: fake" ;;
+storage)
+  pool=$(r "$3") || exit 65
+  [ "$pool" = "${FAKE_POOL-}" ] || { echo "Error: Storage pool not found" >&2; exit 1; }; echo "name: $pool" ;;
+info)
+  name=$(r "$2") || exit 65
+  if fails info-error "$name"; then echo "Error: connection refused" >&2; exit 1; fi
+  need "$name"; echo "Name: $name"; echo "Status: $(cat "$st/inst/$name/status")" ;;
+init)
+  r "$2" >/dev/null || exit 65
+  name=$(r "$3") || exit 65; d=$st/inst/$name
+  [ -d "$d" ] && { echo "Error: Instance already exists" >&2; exit 1; }
+  mkdir -p "$d/cfg" "$d/dev" "$d/files"; echo Stopped >"$d/status"
+  shift 3
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    -c) echo "${2#*=}" >"$d/cfg/${2%%=*}"; shift 2 ;;
+    --storage) echo "$2" >"$d/pool"; shift 2 ;;
+    --no-profiles) touch "$d/no-profiles"; shift ;;
+    *) shift ;;
+    esac
+  done
+  if fails init-partial "$name"; then echo "Error: create interrupted" >&2; exit 1; fi
+  ;;
+config)
+  arg=3; [ "$2" = device ] && arg=4
+  name=$(r "${!arg}") || exit 65
+  case "$2" in
+  device)
+    need "$name"
+    if fails attach "$name"; then echo "Error: Failed to add device \"$5\": no matching GPU" >&2; exit 1; fi
+    shift 6; printf '%s\n' "$@" >"$st/inst/$name/dev/gpu0" ;;
+  get)
+    need "$name"
+    if fails config-get "$name"; then echo "Error: connection reset" >&2; exit 1; fi
+    cat "$st/inst/$name/cfg/$4" 2>/dev/null || echo ;;
+  show) need "$name"; for f in "$st/inst/$name"/cfg/*; do echo "$(basename "$f"): $(cat "$f")"; done ;;
+  esac ;;
+start)
+  name=$(r "$2") || exit 65; need "$name"
+  if fails start "$name"; then echo "Error: Failed to start" >&2; exit 1; fi
+  echo Running >"$st/inst/$name/status" ;;
+stop)
+  name=$(r "$3") || exit 65; need "$name"
+  if fails stop "$name"; then echo "Error: Failed to stop instance" >&2; exit 1; fi
+  echo Stopped >"$st/inst/$name/status" ;;
+file)
+  tgt=$(r "$4") || exit 65
+  name=${tgt%%/*}; path=/${tgt#*/}; need "$name"
+  mkdir -p "$st/inst/$name/files$(dirname "$path")"
+  cp "$3" "$st/inst/$name/files$path" ;;
+exec)
+  name=$(r "$2") || exit 65; need "$name"
+  [ "$(cat "$st/inst/$name/status")" = Running ] || { echo "Error: Instance is not running" >&2; exit 1; }
+  shift 3
+  if [ "$1" = /root/gb10-probe ]; then
+    shift
+    gpu=0; [ -s "$st/inst/$name/dev/gpu0" ] && gpu=1
+    FAKE_GPU=$gpu FAKE_IN_GUEST=1 exec "$st/inst/$name/files/root/gb10-probe" "$@"
+  fi ;;
+delete)
+  [ "$2" = --force ] && shift
+  name=$(r "$2") || exit 65; need "$name"
+  if fails delete "$name"; then echo "Error: Failed to delete storage volume" >&2; exit 1; fi
+  rm -rf "${st:?}/inst/$name" ;;
+*) echo "fake-incus: unsupported: $*" >&2; exit 64 ;;
+esac

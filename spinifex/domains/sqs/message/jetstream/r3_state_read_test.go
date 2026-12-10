@@ -40,7 +40,7 @@ func testR3GetStateAfterDeleteFromFollower(t *testing.T) {
 		require.Equal(t, srv.Name(), nc.ConnectedServerName())
 		js, err := jsapi.New(nc)
 		require.NoError(t, err)
-		fs, err := sqsjs.New(ctx, js, testConfig)
+		fs, err := sqsjs.Attach(ctx, js, testConfig)
 		require.NoError(t, err)
 		followers = append(followers, fs)
 	}
@@ -97,7 +97,7 @@ func testR3StateEnumerationAfterDeleteFromFollower(t *testing.T) {
 		require.Equal(t, srv.Name(), nc.ConnectedServerName())
 		js, err := jsapi.New(nc)
 		require.NoError(t, err)
-		fs, err := sqsjs.New(ctx, js, testConfig)
+		fs, err := sqsjs.Attach(ctx, js, testConfig)
 		require.NoError(t, err)
 		followers = append(followers, fs)
 	}

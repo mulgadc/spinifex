@@ -2,6 +2,7 @@ package elbv2
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,9 @@ import (
 // entry for one Get. Every other call passes through.
 type replicaKV struct {
 	jetstream.KeyValue
+
+	// lagPuts names a key prefix: the Get that follows each Put of such a key is absent.
+	lagPuts string
 
 	mu     sync.Mutex
 	absent map[string]bool
@@ -44,6 +48,14 @@ func (k *replicaKV) keep(key string, old jetstream.KeyValueEntry) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.stale[key] = old
+}
+
+func (k *replicaKV) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	rev, err := k.KeyValue.Put(ctx, key, value)
+	if err == nil && k.lagPuts != "" && strings.HasPrefix(key, k.lagPuts) {
+		k.lag(key)
+	}
+	return rev, err
 }
 
 func (k *replicaKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
@@ -199,6 +211,32 @@ func TestCreateListener_DeletedLoadBalancerRefusedBehindLaggingReplica(t *testin
 	listeners, err := svc.store.ListListenersByLB(ctx, *lbArn)
 	require.NoError(t, err)
 	assert.Empty(t, listeners, "no listener is stored for a deleted load balancer")
+}
+
+// The second failure of the nightly: the reload after the VM launch finds the
+// record, so the launch result is stored and the load balancer is not rolled back.
+func TestCreateLoadBalancerSync_LaunchResultStoredBehindLaggingReplica(t *testing.T) {
+	svc, vpcSvc, mock := setupSubnetTestService(t)
+	mock.launchResult.PublicIP = "203.0.113.10"
+	sub := getTestSubnetID(t, vpcSvc, vpcID(t, vpcSvc), "10.0.32.0/24", "us-east-1a")
+	replica := behindReplica(svc)
+	replica.lagPuts = KeyPrefixLB
+
+	out, err := svc.CreateLoadBalancerSync(&elbv2.CreateLoadBalancerInput{
+		Name:    aws.String("lag-launch"),
+		Type:    aws.String("network"),
+		Scheme:  aws.String(elbv2.LoadBalancerSchemeEnumInternetFacing),
+		Subnets: []*string{aws.String(sub)},
+	}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.LoadBalancers, 1)
+	assert.Equal(t, "203.0.113.10", frontendPublicIP(out.LoadBalancers[0]))
+
+	entry, err := replica.KeyValue.Get(t.Context(), KeyPrefixLB+lastSegment(out.LoadBalancers[0].LoadBalancerArn))
+	require.NoError(t, err, "the record is not rolled back")
+	var stored LoadBalancerRecord
+	require.NoError(t, json.Unmarshal(entry.Value(), &stored))
+	assert.NotEmpty(t, stored.InstanceID, "the launch result is stored")
 }
 
 // elbv2APISubjects records the JetStream API subjects that run sends for the

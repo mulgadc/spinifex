@@ -831,6 +831,18 @@ test.describe("object copy", () => {
     expect(copies[0]?.["x-amz-copy-source-if-match"]).toBe('"e2e"')
   })
 
+  test("draws the copy form over the object panel", async ({ api, page }) => {
+    copyBuckets(api)
+    await page.goto("/s3/ls/photos?selected=img-0003.jpg&tab=settings")
+    await page.getByRole("button", { name: "Copy object" }).click()
+
+    const form = page.getByRole("region", { name: "Copy object" })
+    await form.getByLabel("Destination key").fill("copies/img-0003.jpg")
+    await expect(form.getByText(/cannot be recovered/u)).toBeVisible()
+    await page.evaluate(async () => await document.fonts.ready)
+    await expect(page).toHaveScreenshot("copy-object-form.png")
+  })
+
   // The proxy answers 502 when predastore misses its header deadline, and the
   // copy may be done; the SDK would otherwise retry it.
   test("sends a copy once when the proxy answers 502", async ({

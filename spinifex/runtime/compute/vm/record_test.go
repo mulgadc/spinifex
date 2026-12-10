@@ -269,6 +269,11 @@ func populatedVM() *vm.VM {
 			CACert:       "ca-1",
 			Netcfg:       "netcfg-2",
 		},
+		NativeGPU: &vm.NativeGPURuntime{
+			Executor:         "incus",
+			ImageFingerprint: "fp-1",
+			Name:             "i-round-trip",
+		},
 
 		QMPClient: &qmp.QMPClient{},
 	}

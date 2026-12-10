@@ -99,6 +99,15 @@ type SQSStoreGuest struct {
 	Netcfg       string `json:"netcfg"`
 }
 
+// NativeGPURuntime names what runs a native-GPU lab instance in place of
+// QEMU: the executor, the local image it starts from, and the name the
+// executor knows the instance by.
+type NativeGPURuntime struct {
+	Executor         string `json:"executor"`
+	ImageFingerprint string `json:"image_fingerprint"`
+	Name             string `json:"name"`
+}
+
 // SQSWorkerGuest is what an SQS worker guest's fw_cfg files are rebuilt from.
 // None of it is secret: the CA is a public certificate. NodeID is the only
 // node allowed to relaunch it from this record.
@@ -258,6 +267,10 @@ type VM struct {
 	// SQSWorkerGuest is the guest config of an SQS worker instance, kept so a
 	// relaunch on the same node can rewrite its fw_cfg files. Nil otherwise.
 	SQSWorkerGuest *SQSWorkerGuest `json:"sqs_worker_guest,omitempty"`
+
+	// NativeGPU is set when a native-GPU lab executor, not QEMU, runs the
+	// instance. Nil otherwise.
+	NativeGPU *NativeGPURuntime `json:"native_gpu,omitempty"`
 
 	// IamInstanceProfileArn is the ARN of the instance profile attached at
 	// launch or via AssociateIamInstanceProfile. Empty when no profile is

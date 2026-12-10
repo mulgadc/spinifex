@@ -215,6 +215,10 @@ func ProjectInstance(v *vm.VM, cfg InstanceProjection) (inst *ec2.Instance, stat
 		instanceCopy.NetworkInterfaces = nics
 	}
 
+	if v.NativeGPU != nil {
+		stripNativeGPULabProjection(&instanceCopy)
+	}
+
 	// A terminated instance has given up its interfaces, volumes and addresses,
 	// so AWS reports them empty and drops the fields derived from them.
 	if v.Status == vm.StateTerminated {

@@ -246,6 +246,7 @@ type InstanceServiceImpl struct {
 	tagWriter         InstanceTagWriter
 	uefiStores        UEFIStoreMarker
 	gpuClaimer        GPUClaimer
+	nativeGPULab      *NativeGPULabMapping
 	amiLoader         AMIMetaLoader
 	ebsProvider       ebsprovider.EBSProvider
 	unsealedChecker   ebsprovider.UnsealedWritesChecker
@@ -708,6 +709,14 @@ func (s *InstanceServiceImpl) PrepareRunInstances(ctx context.Context, input *ec
 		return nil, nil, nil, err
 	}
 
+	nativeGPULab := instancetypes.IsNativeGPUTypeName(*input.InstanceType)
+	if nativeGPULab {
+		if err := s.validateNativeGPULabLaunch(input, reservationID); err != nil {
+			slog.WarnContext(ctx, "PrepareRunInstances: native-GPU lab launch refused", "imageId", *input.ImageId, "err", err)
+			return nil, nil, nil, err
+		}
+	}
+
 	if input.KeyName != nil && *input.KeyName != "" {
 		if s.keyValidator == nil {
 			slog.ErrorContext(ctx, "PrepareRunInstances: key validator not initialized")
@@ -810,6 +819,14 @@ func (s *InstanceServiceImpl) PrepareRunInstances(ctx context.Context, input *ec
 		if op := ec2platform.UsageOperationFromDetails(amiMeta.PlatformDetails); op != nil {
 			ec2Instance.UsageOperation = op
 			ec2Instance.UsageOperationUpdateTime = ec2Instance.LaunchTime
+		}
+
+		// The lab executor runs the instance with no ENI, EBS root or IMDS.
+		if nativeGPULab {
+			s.prepareNativeGPULabRecord(instance, ec2Instance)
+			ec2Instance.SetAmiLaunchIndex(int64(len(instances)))
+			instances = append(instances, instance)
+			continue
 		}
 
 		// RunInstance has no image in hand, so the platform-derived IMDS default
@@ -1140,6 +1157,13 @@ func (s *InstanceServiceImpl) LaunchRunInstances(ctx context.Context, instances 
 		if status != vm.StatePending && status != vm.StateProvisioning {
 			slog.InfoContext(ctx, "LaunchRunInstances: instance state changed during provisioning, skipping launch",
 				"instanceId", instance.ID, "status", string(status))
+			continue
+		}
+
+		// No lab executor is composed yet. A lab record must not reach the
+		// volume, GPU passthrough or QEMU steps below.
+		if instance.NativeGPU != nil {
+			slog.ErrorContext(ctx, "LaunchRunInstances: no native-GPU lab executor wired", "instanceId", instance.ID)
 			continue
 		}
 

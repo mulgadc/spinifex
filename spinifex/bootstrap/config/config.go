@@ -552,6 +552,10 @@ const BedrockDefaultSystemVPCSupernet = "10.244.0.0/14"
 
 // MigrationConfig is a node's [migration] section.
 type MigrationConfig struct {
+	// Enabled serves the spinifex-migration API and runs the copy executor on
+	// this node. It is off by default and is for lab clusters only: the API
+	// does not yet meet every condition for tenant use.
+	Enabled bool `json:"Enabled" mapstructure:"enabled"`
 	// ConnectTemplateURL is the https URL of the hosted connection template.
 	// Empty hides the quick-create link in the console.
 	ConnectTemplateURL string `json:"ConnectTemplateURL" mapstructure:"connect_template_url"`

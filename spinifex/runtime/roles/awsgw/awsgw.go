@@ -48,7 +48,6 @@ import (
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	lambdaawsapi "github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
-	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
@@ -731,14 +730,13 @@ func launchService(config *config.ClusterConfig) error {
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
 	})
-	migrationDeps := migrationRegistration(janitorCtx, js, masterKey, migrationEnv{
+	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnv{
 		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,
 		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
 		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
 		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 	})
-	migrationControlPlane := migrationawsapi.NewRegistration(migrationDeps)
 	stsDeps := stsawsapi.Deps{STS: stsService, IAM: iamService}
 	stsControlPlane := stsawsapi.NewRegistration(stsDeps)
 	// The relay hands queued SQS work to the worker polling this gateway; the
@@ -792,7 +790,7 @@ func launchService(config *config.ClusterConfig) error {
 		Admission:    admission,
 		PublicRoutes: publicRoutes,
 		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsDeps)},
-	}, append([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane, migrationControlPlane, ec2ControlPlane}, append(sqsControlPlane, lambdaTestRoutes(lambdaControlPlane)...)...)...)
+	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
 	if err != nil {
 		return fmt.Errorf("awsgw: %w", err)
 	}

@@ -23,7 +23,16 @@ func TestMigrationCopyWithoutMasterKeyDoesNotStart(t *testing.T) {
 	assert.Contains(t, err.Error(), "master key")
 	assert.Nil(t, ex)
 
-	assert.NotPanics(t, d.startMigrationCopy, "the daemon starts without the executor")
+	d.config.Migration.Enabled = true
+	assert.NotPanics(t, func() { assert.True(t, d.startMigrationCopy()) }, "the daemon starts without the executor")
+}
+
+func TestMigrationCopyIsOffUnlessTheNodeEnablesIt(t *testing.T) {
+	_, nc, _ := testutil.StartTestJetStream(t)
+	d := createTestDaemon(t, nc.ConnectedUrl())
+	require.False(t, d.config.Migration.Enabled, "migration is off by default")
+
+	assert.False(t, d.startMigrationCopy())
 }
 
 func TestMigrationEndpointTakesTheAdvertisedAddressForAWildcardBind(t *testing.T) {

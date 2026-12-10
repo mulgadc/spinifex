@@ -16,6 +16,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -41,6 +42,16 @@ type migrationEnv struct {
 	// ConnectTemplateURL is the hosted connection template; empty means no
 	// quick-create link.
 	ConnectTemplateURL string
+}
+
+// migrationSetup serves the migration API only on a node that enables it. A
+// disabled node registers no spinifex-migration service and opens no CA.
+func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byte, enabled bool, env migrationEnv) (migrationawsapi.Deps, []dispatch.Registration) {
+	if !enabled {
+		return migrationawsapi.Deps{}, nil
+	}
+	deps := migrationRegistration(ctx, js, masterKey, env)
+	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
 }
 
 // migrationRegistration serves the connection actions. A gateway that cannot

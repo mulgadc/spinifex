@@ -39,9 +39,13 @@ const (
 	migrationExportTimeout     = 30 * time.Second
 )
 
-// startMigrationCopy runs the migration copy executor in the background. A
-// node that cannot build it still runs: it logs why and copies nothing.
-func (d *Daemon) startMigrationCopy() {
+// startMigrationCopy runs the migration copy executor in the background when
+// the node enables migration, and reports whether it started. A node that
+// cannot build the executor still runs: it logs why and copies nothing.
+func (d *Daemon) startMigrationCopy() bool {
+	if d.config == nil || !d.config.Migration.Enabled {
+		return false
+	}
 	go func() {
 		var ex *run.Executor
 		var err error
@@ -64,6 +68,7 @@ func (d *Daemon) startMigrationCopy() {
 		}
 		ex.Run(d.ctx)
 	}()
+	return true
 }
 
 // errMigrationCopyUnavailable marks a missing input that a retry does not supply.

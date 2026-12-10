@@ -135,7 +135,8 @@ func issuerConnection(rec connect.Record) issuer.Connection {
 		TrustAnchorARN: rec.TrustAnchorARN, ProfileARN: rec.ProfileARN, Roles: roles}
 }
 
-// roleProvider renews a role session through the cache before it expires.
+// roleProvider reads a role session from the issuer cache on every request,
+// so the cache's connection state check runs before each AWS call.
 type roleProvider struct {
 	aws  AWSSessions
 	conn issuer.Connection
@@ -161,8 +162,7 @@ func awsConfigOf(c Config, sessions AWSSessions, rec connect.Record, role, regio
 	}
 	cfg := aws.Config{
 		Region: region,
-		Credentials: aws.NewCredentialsCache(roleProvider{aws: sessions, conn: issuerConnection(rec), role: role},
-			func(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = issuer.RenewBefore }),
+		Credentials:      roleProvider{aws: sessions, conn: issuerConnection(rec), role: role},
 		RetryMaxAttempts: 8,
 	}
 	if c.AWSHTTP != nil {

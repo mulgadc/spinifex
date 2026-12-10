@@ -63,10 +63,12 @@ var actions = map[string]handler{
 	"RetryMigration":        retryMigration,
 	"DescribeMigrations":    describeMigrations,
 	"GetMigrationFile":      getMigrationFile,
+	"GetMigrationResults":   getMigrationResults,
 }
 
 var jobActions = map[string]bool{"StartAssessment": true, "DescribeAssessments": true, "GetAssessmentResults": true,
-	"StartMigration": true, "DescribeMigrations": true, "GetMigrationFile": true}
+	"StartMigration": true, "DescribeMigrations": true, "GetMigrationFile": true,
+	"GetMigrationResults": true}
 
 // NewRegistration returns the spinifex-migration registration.
 func NewRegistration(deps Deps) dispatch.Registration {

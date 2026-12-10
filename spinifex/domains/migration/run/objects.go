@@ -25,6 +25,7 @@ type Objects interface {
 	GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error)
 	HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error)
 	PutObject(ctx context.Context, input *s3.PutObjectInput) (*s3.PutObjectOutput, error)
+	DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error)
 }
 
 var _ Objects = (*objectstore.S3ObjectStore)(nil)

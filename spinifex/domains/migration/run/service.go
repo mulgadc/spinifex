@@ -83,6 +83,10 @@ type Service struct {
 	applies     sync.WaitGroup
 	// dirs are the project directories with a run in this process.
 	dirs map[string]struct{}
+	// results writes the results snapshots of the migrations that this gateway applies.
+	results *resultsWriter
+	// resultsEvery overrides the time between two snapshots of a migration.
+	resultsEvery time.Duration
 }
 
 // ErrRefused means the request is not valid for the job's state.
@@ -311,14 +315,19 @@ func (s *Service) GetMigration(ctx context.Context, accountID, id string) (*Migr
 	return s.Store.GetMigration(ctx, accountID, id)
 }
 
-// GetMigrations reads the named migrations, within the read limit of one page.
-func (s *Service) GetMigrations(ctx context.Context, accountID string, ids []string) ([]Migration, error) {
+// GetMigrations reads the status records of the named migrations.
+func (s *Service) GetMigrations(ctx context.Context, accountID string, ids []string) ([]MigrationStatus, error) {
 	return s.Store.GetMigrations(ctx, accountID, ids)
 }
 
-// PageMigrations reads one page of the account's migrations.
-func (s *Service) PageMigrations(ctx context.Context, accountID, after string, limit int) ([]Migration, string, error) {
+// PageMigrations reads one page of the account's migration statuses.
+func (s *Service) PageMigrations(ctx context.Context, accountID, after string, limit int) ([]MigrationStatus, string, error) {
 	return s.Store.PageMigrations(ctx, accountID, after, limit)
+}
+
+// GetResultsPage reads one page of the results snapshot of a migration.
+func (s *Service) GetResultsPage(ctx context.Context, accountID, id, token string) (*ResultsPage, error) {
+	return s.Store.GetResultsPage(ctx, accountID, id, token)
 }
 
 // GetMapPage reads one page object of the map of an assessment.

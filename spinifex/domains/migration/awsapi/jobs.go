@@ -26,8 +26,9 @@ type Jobs interface {
 	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.AssessmentStatus, string, error)
 	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
 	RetryMigration(ctx context.Context, p run.Principal, migrationID string) error
-	GetMigrations(ctx context.Context, accountID string, ids []string) ([]run.Migration, error)
-	PageMigrations(ctx context.Context, accountID, after string, limit int) ([]run.Migration, string, error)
+	GetMigrations(ctx context.Context, accountID string, ids []string) ([]run.MigrationStatus, error)
+	PageMigrations(ctx context.Context, accountID, after string, limit int) ([]run.MigrationStatus, string, error)
+	GetResultsPage(ctx context.Context, accountID, id, token string) (*run.ResultsPage, error)
 	ReadProjectFile(ctx context.Context, accountID, migrationID, name, token string) (*run.FilePart, error)
 }
 
@@ -392,34 +393,40 @@ func fileURI(migrationID, name string) string {
 	return "spinifex-migration://" + migrationID + "/" + name
 }
 
-func migrationWire(m *run.Migration) map[string]any {
-	vols := []map[string]any{}
-	for _, v := range m.Volumes {
-		w := map[string]any{"SourceVolumeId": v.SourceVolumeID, "SourceSnapshotId": v.SourceSnapshotID, "Name": v.Name,
-			"InstanceName": v.InstanceName, "TargetAddress": v.Address, "Device": v.Device, "SizeGiB": v.SizeGiB, "Root": v.Root,
-			"Status": v.Status, "BlocksTotal": v.BlocksTotal, "BlocksChecked": v.BlocksChecked, "BlocksZero": v.BlocksZero,
-			"BlocksMismatched": v.BlocksMismatched, "MiBps": v.MiBps}
-		if v.TargetVolumeID != "" {
-			w["TargetVolumeId"] = v.TargetVolumeID
-		}
-		if v.ImageID != "" {
-			w["ImageId"], w["ImageName"] = v.ImageID, v.ImageName
-		}
-		if v.Error != "" {
-			w["StatusMessage"] = v.Error
-		}
-		vols = append(vols, w)
+func volumeWire(v *run.VolumeCopy) map[string]any {
+	w := map[string]any{"SourceVolumeId": v.SourceVolumeID, "SourceSnapshotId": v.SourceSnapshotID, "Name": v.Name,
+		"InstanceName": v.InstanceName, "TargetAddress": v.Address, "Device": v.Device, "SizeGiB": v.SizeGiB, "Root": v.Root,
+		"Status": v.Status, "BlocksTotal": v.BlocksTotal, "BlocksChecked": v.BlocksChecked, "BlocksZero": v.BlocksZero,
+		"BlocksMismatched": v.BlocksMismatched, "MiBps": v.MiBps}
+	if v.TargetVolumeID != "" {
+		w["TargetVolumeId"] = v.TargetVolumeID
 	}
-	buckets := []map[string]any{}
-	for _, b := range m.Buckets {
-		w := map[string]any{"SourceBucket": b.SourceBucket, "TargetBucket": b.TargetBucket, "TargetAddress": b.Address, "Status": b.Status,
-			"ObjectsTotal": b.ObjectsTotal, "ObjectsCopied": b.ObjectsCopied, "BytesCopied": b.BytesCopied, "Conflicts": 0,
-			"TagsNotCopied": b.TagsNotCopied}
-		if b.Error != "" {
-			w["StatusMessage"] = b.Error
-		}
-		buckets = append(buckets, w)
+	if v.ImageID != "" {
+		w["ImageId"], w["ImageName"] = v.ImageID, v.ImageName
 	}
+	if v.Error != "" {
+		w["StatusMessage"] = v.Error
+	}
+	return w
+}
+
+func bucketWire(b *run.BucketCopy) map[string]any {
+	w := map[string]any{"SourceBucket": b.SourceBucket, "TargetBucket": b.TargetBucket, "TargetAddress": b.Address, "Status": b.Status,
+		"ObjectsTotal": b.ObjectsTotal, "ObjectsCopied": b.ObjectsCopied, "BytesCopied": b.BytesCopied, "Conflicts": 0,
+		"TagsNotCopied": b.TagsNotCopied}
+	if b.Error != "" {
+		w["StatusMessage"] = b.Error
+	}
+	return w
+}
+
+func appliedWire(a *run.AppliedResource) map[string]any {
+	return map[string]any{"Address": a.Address, "Kind": a.Kind, "Name": a.Name, "Action": a.Action, "State": a.State}
+}
+
+// migrationWire is the status of a migration. The lists are empty;
+// GetMigrationResults reads them one page at a time.
+func migrationWire(m *run.MigrationStatus) map[string]any {
 	copyStatus, copyProgress := run.StatusRunning, min(100, m.Progress*100/60)
 	if m.Phase != run.PhaseCopy {
 		copyStatus, copyProgress = run.StatusSucceeded, 100
@@ -428,20 +435,22 @@ func migrationWire(m *run.Migration) map[string]any {
 	}
 	cp := map[string]any{"CopyTaskId": m.MigrationID + "-copy", "ConnectionId": m.ConnectionID, "AssessmentId": m.AssessmentID,
 		"ServiceRoleArn": "", "Pass": "initial", "Status": copyStatus, "Progress": copyProgress, "StatusMessage": "",
-		"CreatedAt": m.CreatedAt, "Volumes": vols, "Buckets": buckets}
+		"CreatedAt": m.CreatedAt, "Volumes": []any{}, "Buckets": []any{}, "VolumeCount": m.VolumeCount, "BucketCount": m.BucketCount}
 	if copyStatus == run.StatusSucceeded {
 		cp["ResultsS3Uri"] = fileURI(m.MigrationID, "copy-results.auto.tfvars.json")
 	}
 	bundle := map[string]any{"BundleId": m.MigrationID + "-project", "Status": run.StatusSucceeded, "Progress": 100,
 		"TargetBucketS3Uri": "", "BundleS3Uri": fileURI(m.MigrationID, "project.zip"),
 		"DifferencesS3Uri": fileURI(m.MigrationID, "DIFFERENCES.md")}
-	applied := []map[string]any{}
-	for _, a := range m.Applied {
-		applied = append(applied, map[string]any{"Address": a.Address, "Kind": a.Kind, "Name": a.Name, "Action": a.Action, "State": a.State})
+	kinds := m.AppliedKinds
+	if kinds == nil {
+		kinds = map[string]int{}
 	}
 	w := map[string]any{"MigrationId": m.MigrationID, "AssessmentId": m.AssessmentID, "ConnectionId": m.ConnectionID,
 		"Status": m.Status, "Phase": m.Phase, "Progress": m.Progress, "StatusMessage": m.StatusMessage, "CreatedAt": m.CreatedAt,
-		"Copy": cp, "Bundle": bundle, "Applied": applied, "Planned": m.Planned, "Differences": m.Differences, "Log": m.Log}
+		"Copy": cp, "Bundle": bundle, "Applied": []any{}, "Planned": m.Planned, "Differences": []string{}, "Log": []string{},
+		"AppliedCount": m.AppliedCount, "AppliedKinds": kinds, "DifferenceCount": m.DifferenceCount,
+		"ResultsRevision": m.ResultsRevision, "ResultsPages": m.ResultsPages}
 	if m.Plan != nil {
 		w["Plan"] = map[string]int{"Add": m.Plan.Add, "Import": m.Plan.Import, "Change": m.Plan.Change, "Destroy": m.Plan.Destroy}
 	}
@@ -449,6 +458,46 @@ func migrationWire(m *run.Migration) map[string]any {
 		w["Endpoint"] = m.Endpoint
 	}
 	return w
+}
+
+func getMigrationResults(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
+	var in struct {
+		MigrationId string
+		NextToken   string
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := required("MigrationId", in.MigrationId); err != nil {
+		return nil, err
+	}
+	p, err := d.Jobs.GetResultsPage(ctx, accountID, in.MigrationId, in.NextToken)
+	if err != nil {
+		return nil, err
+	}
+	vols, buckets, applied := []map[string]any{}, []map[string]any{}, []map[string]any{}
+	for i := range p.Volumes {
+		vols = append(vols, volumeWire(&p.Volumes[i]))
+	}
+	for i := range p.Buckets {
+		buckets = append(buckets, bucketWire(&p.Buckets[i]))
+	}
+	for i := range p.Applied {
+		applied = append(applied, appliedWire(&p.Applied[i]))
+	}
+	diffs, log := p.Differences, p.Log
+	if diffs == nil {
+		diffs = []string{}
+	}
+	if log == nil {
+		log = []string{}
+	}
+	w := map[string]any{"MigrationId": in.MigrationId, "ResultsRevision": p.Revision, "ResultsPages": p.Pages,
+		"Volumes": vols, "Buckets": buckets, "Applied": applied, "Differences": diffs, "Log": log}
+	if p.Next != "" {
+		w["NextToken"] = p.Next
+	}
+	return w, nil
 }
 
 func describeMigrations(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
@@ -464,7 +513,7 @@ func describeMigrations(ctx context.Context, d Deps, accountID string, body []by
 	if err != nil {
 		return nil, err
 	}
-	var page []run.Migration
+	var page []run.MigrationStatus
 	next := ""
 	if len(in.MigrationIds) > 0 {
 		if page, err = d.Jobs.GetMigrations(ctx, accountID, in.MigrationIds); err != nil {
@@ -473,7 +522,7 @@ func describeMigrations(ctx context.Context, d Deps, accountID string, body []by
 	} else if page, next, err = d.Jobs.PageMigrations(ctx, accountID, in.NextToken, limit); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(page, func(a, b run.Migration) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
+	slices.SortFunc(page, func(a, b run.MigrationStatus) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
 	out := []map[string]any{}
 	for i := range page {
 		out = append(out, migrationWire(&page[i]))

@@ -32,12 +32,19 @@ func TestResourceWireCarriesConsoleAttributes(t *testing.T) {
 }
 
 func TestMigrationWirePhases(t *testing.T) {
-	m := &run.Migration{MigrationID: "mig-1", Status: run.StatusRunning, Phase: run.PhaseCopy, Progress: 30,
-		Volumes: []run.VolumeCopy{{Name: "root", Status: run.StatusRunning, TargetVolumeID: "vol-9"}}}
+	m := &run.MigrationStatus{MigrationID: "mig-1", Status: run.StatusRunning, Phase: run.PhaseCopy, Progress: 30,
+		VolumeCount: 1, AppliedCount: 2, AppliedKinds: map[string]int{"instance": 2}, ResultsRevision: 7, ResultsPages: 3}
 	w := migrationWire(m)
 	cp := w["Copy"].(map[string]any)
 	assert.Equal(t, run.StatusRunning, cp["Status"])
 	assert.Equal(t, 50, cp["Progress"])
+	assert.Equal(t, 1, cp["VolumeCount"])
+	assert.Empty(t, cp["Volumes"], "the lists come from GetMigrationResults")
+	assert.Empty(t, w["Applied"])
+	assert.Equal(t, 2, w["AppliedCount"])
+	assert.Equal(t, map[string]int{"instance": 2}, w["AppliedKinds"])
+	assert.Equal(t, uint64(7), w["ResultsRevision"])
+	assert.Equal(t, 3, w["ResultsPages"])
 	assert.NotContains(t, cp, "ResultsS3Uri")
 	assert.NotContains(t, w, "Plan")
 

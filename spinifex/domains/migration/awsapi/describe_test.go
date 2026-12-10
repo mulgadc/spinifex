@@ -177,3 +177,38 @@ func TestGetMigrationFileServesTheStoredArchiveInParts(t *testing.T) {
 	_, err = call(t, f, "GetMigrationFile", `{"MigrationId":"mig-1","FileName":"missing.tf"}`)
 	assert.ErrorContains(t, err, "no file missing.tf")
 }
+
+// resultsJobs serves one results page for each token.
+type resultsJobs struct {
+	awsapi.Jobs
+
+	tokens []string
+}
+
+func (j *resultsJobs) GetResultsPage(_ context.Context, _, _, token string) (*run.ResultsPage, error) {
+	j.tokens = append(j.tokens, token)
+	if token == "" {
+		return &run.ResultsPage{Pages: 2, Revision: 4, Volumes: []run.VolumeCopy{{Name: "root", Status: run.StatusSucceeded}}, Next: "4.1"}, nil
+	}
+	return &run.ResultsPage{Pages: 2, Revision: 4, Applied: []run.AppliedResource{{Address: "aws_vpc.main", Kind: "vpc"}}}, nil
+}
+
+// GetMigrationResults passes the token through and returns one page in its wire form.
+func TestGetMigrationResultsServesOnePagePerRequest(t *testing.T) {
+	j := &resultsJobs{}
+	out, err := call(t, j, "GetMigrationResults", `{"MigrationId":"mig-1"}`)
+	require.NoError(t, err)
+	assert.Equal(t, "4.1", out["NextToken"])
+	assert.Len(t, out["Volumes"], 1)
+	assert.Empty(t, out["Applied"])
+	assert.Equal(t, []any{}, out["Log"])
+
+	out, err = call(t, j, "GetMigrationResults", `{"MigrationId":"mig-1","NextToken":"4.1"}`)
+	require.NoError(t, err)
+	assert.NotContains(t, out, "NextToken")
+	assert.Equal(t, "aws_vpc.main", out["Applied"].([]any)[0].(map[string]any)["Address"])
+	assert.Equal(t, []string{"", "4.1"}, j.tokens)
+
+	_, err = call(t, j, "GetMigrationResults", `{}`)
+	require.Error(t, err)
+}

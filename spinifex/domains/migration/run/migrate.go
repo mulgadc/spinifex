@@ -1,6 +1,7 @@
 package run
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -377,6 +378,11 @@ func (s *Service) RunApplyWatcher(ctx context.Context) {
 		return
 	}
 	defer func() { _ = w.Stop() }()
+	s.mu.Lock()
+	if s.results == nil {
+		s.results = &resultsWriter{store: s.Store, now: s.now, interval: cmp.Or(s.resultsEvery, resultsEvery), ctx: ctx, jobs: map[string]*resultsJob{}}
+	}
+	s.mu.Unlock()
 	s.scanApplies(ctx, true)
 	for {
 		select {
@@ -391,6 +397,7 @@ func (s *Service) RunApplyWatcher(ctx context.Context) {
 			}
 			var m Migration
 			if json.Unmarshal(e.Value(), &m) == nil {
+				s.followRecord(ctx, &m, e.Revision())
 				s.dispatchApply(ctx, m, false)
 			}
 		}
@@ -398,13 +405,27 @@ func (s *Service) RunApplyWatcher(ctx context.Context) {
 }
 
 func (s *Service) scanApplies(ctx context.Context, atStart bool) {
-	all, err := s.Store.ListAllMigrations(ctx)
+	all, err := s.Store.ListAllMigrationRevisions(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "list migrations for the apply watcher", "err", err)
 		return
 	}
 	for _, m := range all {
-		s.dispatchApply(ctx, m, atStart)
+		s.followRecord(ctx, &m.Migration, m.Revision)
+		s.dispatchApply(ctx, m.Migration, atStart)
+	}
+}
+
+// followRecord writes the status of a record revision when the stored status
+// is older, and notes a results snapshot when this gateway applies the migration.
+func (s *Service) followRecord(ctx context.Context, m *Migration, rev uint64) {
+	st, err := s.Store.syncStatus(ctx, m, rev)
+	if err != nil {
+		slog.WarnContext(ctx, "store migration status", "migrationId", m.MigrationID, "err", err)
+		return
+	}
+	if m.ApplyNode == s.NodeID && st.ResultsRevision < rev && s.results != nil {
+		s.results.note(m, rev)
 	}
 }
 

@@ -732,35 +732,38 @@ func (g *gen) targets() error {
 	return nil
 }
 
-// configUpdates are the keys of an app config file that point at AWS
-// services, and the Spinifex values that replace them.
-func (g *gen) configUpdates(keys []string) map[string]string {
-	known := map[string]string{
-		"s3_endpoint": g.opt.GuestS3Endpoint,
-		"ca_bundle":   guestCAPath,
-		"region":      g.opt.Region,
-		"platform":    "Spinifex " + g.opt.Region,
-	}
-	out := map[string]string{}
-	for _, k := range keys {
-		if v, ok := known[k]; ok {
-			out[k] = v
+// awsConfigKeys are app config keys that usually name an AWS endpoint, Region
+// or CA bundle. The generator reports them and leaves the file alone.
+var awsConfigKeys = []string{"ca_bundle", "region", "s3_endpoint"}
+
+// noteConfigKeys lists, for the customer, the config keys of an instance that
+// may still point at AWS.
+func (g *gen) noteConfigKeys(r *discover.Resource) {
+	for _, cf := range r.Instance.UserData.ConfigFiles {
+		var hits []string
+		for _, k := range cf.Keys {
+			if slices.Contains(awsConfigKeys, k) {
+				hits = append(hits, k)
+			}
+		}
+		if len(hits) > 0 {
+			g.diffs = append(g.diffs, fmt.Sprintf("instance %s: %s sets %s; Spinifex does not change it, so check that it does not point at AWS",
+				displayName(r), cf.Path, strings.Join(hits, ", ")))
 		}
 	}
-	return out
 }
 
 const guestCAPath = "/etc/spinifex-migration/ca.pem"
 
 // userData is a script for the copied root: the instance is already set up,
-// so it only trusts the Spinifex CA, points app config at Spinifex, waits for
-// copied data volumes, and restarts what the user data started on AWS.
+// so it only trusts the Spinifex CA and waits for the copied data volumes. It
+// does not change the application.
 func (g *gen) userData(r *discover.Resource, hasData bool) string {
-	in := r.Instance
+	g.noteConfigKeys(r)
 	var b strings.Builder
 	b.WriteString(`#!/bin/bash
 # Spinifex migration: this root is a copy of the AWS root and is already set
-# up. Trust the Spinifex CA, point the app at Spinifex, then restart it.
+# up. Trust the Spinifex CA and mount the copied data volumes.
 set -uo pipefail
 exec >> /var/log/spinifex-migration.log 2>&1
 echo "spinifex-migration: start $(date -Is)"
@@ -772,31 +775,6 @@ install -d -m 0755 /etc/spinifex-migration
   update-ca-certificates >/dev/null 2>&1 || true
 fi
 `)
-	for _, cf := range in.UserData.ConfigFiles {
-		up := g.configUpdates(cf.Keys)
-		if len(up) == 0 {
-			continue
-		}
-		j, _ := json.Marshal(up) //nolint:errchkjson // a map of strings always encodes
-		fmt.Fprintf(&b, `python3 - <<'PY'
-import json, os
-p = %q
-u = json.loads(%q)
-if os.path.exists(p):
-    c = json.load(open(p))
-    c.update({k: v for k, v in u.items() if k in c})
-    tmp = p + ".spinifex"
-    with open(tmp, "w") as f:
-        json.dump(c, f, indent=2)
-    st = os.stat(p)
-    os.chown(tmp, st.st_uid, st.st_gid)
-    os.chmod(tmp, st.st_mode & 0o7777)
-    os.replace(tmp, p)
-    print("spinifex-migration: updated", p)
-PY
-`, cf.Path, string(j))
-	}
-	units := slices.Clone(in.UserData.Units)
 	b.WriteString(`cat > /usr/local/sbin/spinifex-migration-settle <<'SH'
 #!/bin/bash
 # Mount every fstab entry once its copied volume is attached, then start the
@@ -814,15 +792,12 @@ done < /etc/fstab
 systemctl reset-failed
 systemctl start --no-block default.target
 `)
-	for _, u := range units {
-		fmt.Fprintf(&b, "systemctl restart %s || true\n", u)
-	}
 	b.WriteString(`echo "spinifex-migration: settled $(date -Is)"
 SH
 chmod 0755 /usr/local/sbin/spinifex-migration-settle
 cat > /etc/systemd/system/spinifex-migration-settle.service <<'UNIT'
 [Unit]
-Description=Spinifex migration: wait for copied volumes and restart the app
+Description=Spinifex migration: wait for the copied data volumes
 After=network-online.target
 StartLimitIntervalSec=0
 [Service]

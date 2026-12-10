@@ -65,19 +65,21 @@ func TestGenerateCopyPlan(t *testing.T) {
 	assert.Equal(t, "shop-assets", byAddr["aws_s3_bucket.shop_assets"].SourceBucket)
 }
 
-func TestGenerateUserDataPointsAppAtSpinifex(t *testing.T) {
+func TestGenerateUserDataLeavesTheAppAlone(t *testing.T) {
 	_, p := shop(t)
 	web := string(p.Files["user-data/shop_web_1.sh"])
-	assert.Contains(t, web, `p = "/etc/shop/shop.json"`)
-	assert.Contains(t, web, `s3_endpoint`)
-	assert.Contains(t, web, `https://192.0.2.15:8443`)
 	assert.Contains(t, web, "/etc/spinifex-migration/ca.pem")
-	assert.NotContains(t, web, "db_host", "private IPs are kept, so the db host is not rewritten")
-	assert.Contains(t, web, "systemctl restart shop.service")
+	for _, gone := range []string{"/etc/shop/shop.json", "python3", "https://192.0.2.15:8443", "systemctl restart shop.service"} {
+		assert.NotContains(t, web, gone, "the script does not change the application")
+	}
 
 	db := string(p.Files["user-data/shop_db.sh"])
-	assert.NotContains(t, db, "python3", "no config file to update")
+	assert.NotContains(t, db, "systemctl restart db-setup.service")
 	assert.Contains(t, db, "systemctl start --no-block spinifex-migration-settle.service", "waits for the data volume")
+
+	diffs := string(p.Files["DIFFERENCES.md"])
+	assert.Contains(t, diffs, "/etc/shop/shop.json sets ca_bundle, region, s3_endpoint")
+	assert.NotContains(t, diffs, "db_host")
 }
 
 func TestGenerateRefusesBlocked(t *testing.T) {

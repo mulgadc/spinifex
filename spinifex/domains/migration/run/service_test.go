@@ -469,6 +469,25 @@ func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
 	assert.Contains(t, err.Error(), "cannot create")
 }
 
+// Verifies: ADR-0021:S8
+func TestS8_StartRefusesAWildcardAllowBeforeCopyOrApply(t *testing.T) {
+	h := newHarness(t)
+	m := discovertest.Shop()
+	m.ByID()["arn:aws:iam::111122223333:policy/shop-s3"].ManagedPolicy.Document = `{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`
+	sum := discover.Assess(m, discover.Destination{AccountID: testAccount, AvailabilityZones: []string{"ap-southeast-2a"}})
+	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-star", AccountID: testAccount, ConnectionID: "conn-1",
+		Status: StatusSucceeded, Map: m, Summary: &sum}))
+	svc, _ := newService(t, h, "gw-1")
+
+	_, err := svc.StartMigration(t.Context(), principal, "asmt-star", "")
+
+	require.ErrorIs(t, err, ErrRefused, "ADR-0021:S8: an Allow of a Spinifex-only action is not-supported")
+	all, err := h.store.ListAllMigrations(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, all, "no migration record, so no copy or apply starts")
+	assert.Equal(t, 0, h.vols.createdCount())
+}
+
 func TestStartRefusesARoleWithAPermissionsBoundaryBeforeCopyOrApply(t *testing.T) {
 	h := newHarness(t)
 	m := discovertest.Shop()

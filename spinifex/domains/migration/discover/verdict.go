@@ -107,6 +107,20 @@ func Assess(m *Map, t Destination) Summary {
 		}
 		return nil
 	}
+	// policy sets r to not-supported when a document can grant a Spinifex-only action.
+	policy := func(r *Resource, docs ...string) bool {
+		for _, d := range docs {
+			note, err := spinifexOnlyAllow(d)
+			if err != nil {
+				note = err.Error()
+			}
+			if note != "" {
+				set(r, StatusNotSupported, note)
+				return false
+			}
+		}
+		return true
+	}
 	withNotes := func(r *Resource) string {
 		if len(r.Differences) > 0 {
 			return StatusWithDifferences
@@ -204,25 +218,37 @@ func Assess(m *Map, t Destination) Summary {
 		case KindImage:
 			set(r, StatusWithDifferences, "not generated: each instance boots its copied root")
 		case KindInstanceProfile:
-			r.Status = StatusSupported
-		case KindRole:
-			if pb := r.Role.PermissionsBoundary; pb != "" {
-				// The generated role has no boundary, so it could allow more than the source.
-				set(r, StatusNotSupported, "permissions boundary "+pb+" is not migrated")
+			if errs := r.InstanceProfile.ReadErrors; len(errs) > 0 {
+				set(r, StatusNotSupported, "IAM read failed, so the map can miss a role: "+strings.Join(errs, "; "))
 			} else {
+				r.Status = StatusSupported
+			}
+		case KindRole:
+			switch {
+			case r.Role.PermissionsBoundary != "":
+				// The generated role has no boundary, so it could allow more than the source.
+				set(r, StatusNotSupported, "permissions boundary "+r.Role.PermissionsBoundary+" is not migrated")
+			case len(r.Role.ReadErrors) > 0:
+				// A policy that was not read can hold a Deny that the migrated role would lose.
+				set(r, StatusNotSupported, "IAM read failed, so the map can miss a policy: "+strings.Join(r.Role.ReadErrors, "; "))
+			case policy(r, r.Role.AssumeRolePolicy):
 				set(r, StatusSupported, accountNote(r, r.Role.AssumeRolePolicy)...)
 				r.Status = withNotes(r)
 			}
 		case KindRolePolicy:
-			set(r, StatusSupported, accountNote(r, r.RolePolicy.Document)...)
-			r.Status = withNotes(r)
-		case KindManagedPolicy:
-			notes := accountNote(r, r.ManagedPolicy.Document)
-			if r.ManagedPolicy.AWSManaged {
-				notes = append(notes, "AWS managed policy: generated as a customer managed copy")
+			if policy(r, r.RolePolicy.Document) {
+				set(r, StatusSupported, accountNote(r, r.RolePolicy.Document)...)
+				r.Status = withNotes(r)
 			}
-			set(r, StatusSupported, notes...)
-			r.Status = withNotes(r)
+		case KindManagedPolicy:
+			if policy(r, r.ManagedPolicy.Document) {
+				notes := accountNote(r, r.ManagedPolicy.Document)
+				if r.ManagedPolicy.AWSManaged {
+					notes = append(notes, "AWS managed policy: generated as a customer managed copy")
+				}
+				set(r, StatusSupported, notes...)
+				r.Status = withNotes(r)
+			}
 		case KindLoadBalancer:
 			assessLB(r, t, az)
 		case KindListener:

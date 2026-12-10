@@ -255,6 +255,8 @@ type InstanceProfile struct {
 	ProfileName string   `json:"profileName"`
 	Path        string   `json:"path"`
 	Roles       []string `json:"roles"`
+	// ReadErrors are the IAM reads of the profile's roles that failed.
+	ReadErrors []string `json:"readErrors,omitempty"`
 }
 
 // Role attributes. Policy documents are JSON text.
@@ -265,6 +267,8 @@ type Role struct {
 	MaxSessionDuration int32  `json:"maxSessionDuration"`
 	// PermissionsBoundary is the ARN of the role's permissions boundary, if any.
 	PermissionsBoundary string `json:"permissionsBoundary,omitempty"`
+	// ReadErrors are the reads of the role's policies that failed.
+	ReadErrors []string `json:"readErrors,omitempty"`
 }
 
 // RolePolicy is an inline policy of a role.

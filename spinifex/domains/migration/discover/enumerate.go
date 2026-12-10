@@ -25,11 +25,24 @@ import (
 	"github.com/aws/smithy-go"
 )
 
+// IAMAPI is the part of the IAM client that discovery calls.
+type IAMAPI interface {
+	GetInstanceProfile(context.Context, *iam.GetInstanceProfileInput, ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error)
+	GetRole(context.Context, *iam.GetRoleInput, ...func(*iam.Options)) (*iam.GetRoleOutput, error)
+	ListRolePolicies(context.Context, *iam.ListRolePoliciesInput, ...func(*iam.Options)) (*iam.ListRolePoliciesOutput, error)
+	GetRolePolicy(context.Context, *iam.GetRolePolicyInput, ...func(*iam.Options)) (*iam.GetRolePolicyOutput, error)
+	ListAttachedRolePolicies(context.Context, *iam.ListAttachedRolePoliciesInput, ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error)
+	GetPolicy(context.Context, *iam.GetPolicyInput, ...func(*iam.Options)) (*iam.GetPolicyOutput, error)
+	GetPolicyVersion(context.Context, *iam.GetPolicyVersionInput, ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error)
+}
+
+var _ IAMAPI = (*iam.Client)(nil)
+
 // Clients are the AWS service clients of a discovery-role session.
 type Clients struct {
 	EC2 *ec2.Client
 	ELB *elb.Client
-	IAM *iam.Client
+	IAM IAMAPI
 	S3  *s3.Client
 	STS *sts.Client
 }
@@ -566,66 +579,97 @@ func (e *enumerator) profile(ctx context.Context, arn string) {
 	}
 	e.add(Resource{AwsID: arn, Kind: KindInstanceProfile, TerraformType: "aws_iam_instance_profile", Name: attrs.ProfileName, InstanceProfile: attrs})
 	for _, roleName := range attrs.Roles {
-		e.calls++
-		role, err := e.c.IAM.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(roleName)})
-		if err != nil {
-			e.finding("iam GetRole", err)
-			continue
-		}
-		rarn := aws.ToString(role.Role.Arn)
-		tags := tagMap(role.Role.Tags, func(t iamTag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })
-		var boundary string
-		if role.Role.PermissionsBoundary != nil {
-			boundary = aws.ToString(role.Role.PermissionsBoundary.PermissionsBoundaryArn)
-		}
-		e.add(Resource{AwsID: rarn, Kind: KindRole, TerraformType: "aws_iam_role", Name: roleName, Tags: tags, Role: &Role{RoleName: roleName,
-			Path: aws.ToString(role.Role.Path), AssumeRolePolicy: decodePolicy(role.Role.AssumeRolePolicyDocument), MaxSessionDuration: aws.ToInt32(role.Role.MaxSessionDuration),
-			PermissionsBoundary: boundary}})
-		e.link(arn, rarn, "role", "")
-		e.calls++
-		if pols, err := e.c.IAM.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: aws.String(roleName)}); err == nil {
-			for _, pn := range pols.PolicyNames {
-				e.calls++
-				doc, err := e.c.IAM.GetRolePolicy(ctx, &iam.GetRolePolicyInput{RoleName: aws.String(roleName), PolicyName: aws.String(pn)})
-				if err != nil {
-					e.finding("iam GetRolePolicy", err)
-					continue
-				}
-				pid := rarn + ":" + pn
-				e.add(Resource{AwsID: pid, Kind: KindRolePolicy, TerraformType: "aws_iam_role_policy", Name: pn,
-					RolePolicy: &RolePolicy{PolicyName: pn, RoleName: roleName, Document: decodePolicy(doc.PolicyDocument)}})
-				e.link(pid, rarn, "inline", "")
-			}
-		} else {
-			e.finding("iam ListRolePolicies", err)
-		}
-		e.calls++
-		if att, err := e.c.IAM.ListAttachedRolePolicies(ctx, &iam.ListAttachedRolePoliciesInput{RoleName: aws.String(roleName)}); err == nil {
-			for _, ap := range att.AttachedPolicies {
-				parn := aws.ToString(ap.PolicyArn)
-				e.link(rarn, parn, "attached", "")
-				if _, seen := e.m.ByID()[parn]; seen {
-					continue
-				}
-				e.calls += 2
-				pol, err := e.c.IAM.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: ap.PolicyArn})
-				if err != nil {
-					e.finding("iam GetPolicy", err)
-					continue
-				}
-				ver, err := e.c.IAM.GetPolicyVersion(ctx, &iam.GetPolicyVersionInput{PolicyArn: ap.PolicyArn, VersionId: pol.Policy.DefaultVersionId})
-				if err != nil {
-					e.finding("iam GetPolicyVersion", err)
-					continue
-				}
-				e.add(Resource{AwsID: parn, Kind: KindManagedPolicy, TerraformType: "aws_iam_policy", Name: aws.ToString(pol.Policy.PolicyName),
-					ManagedPolicy: &ManagedPolicy{PolicyName: aws.ToString(pol.Policy.PolicyName), Path: aws.ToString(pol.Policy.Path),
-						AWSManaged: strings.HasPrefix(parn, "arn:aws:iam::aws:"), Document: decodePolicy(ver.PolicyVersion.Document)}})
-			}
-		} else {
-			e.finding("iam ListAttachedRolePolicies", err)
+		if err := e.role(ctx, arn, roleName); err != nil {
+			attrs.ReadErrors = append(attrs.ReadErrors, err.Error())
 		}
 	}
+}
+
+// role reads one role and every policy of it. A failed policy read is kept on
+// the role; a failed role read is returned for the instance profile.
+func (e *enumerator) role(ctx context.Context, profileARN, roleName string) error {
+	e.calls++
+	role, err := e.c.IAM.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(roleName)})
+	if err != nil {
+		e.finding("iam GetRole", err)
+		return fmt.Errorf("GetRole %s: %w", roleName, err)
+	}
+	rarn := aws.ToString(role.Role.Arn)
+	tags := tagMap(role.Role.Tags, func(t iamTag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })
+	var boundary string
+	if role.Role.PermissionsBoundary != nil {
+		boundary = aws.ToString(role.Role.PermissionsBoundary.PermissionsBoundaryArn)
+	}
+	attrs := &Role{RoleName: roleName, Path: aws.ToString(role.Role.Path), AssumeRolePolicy: decodePolicy(role.Role.AssumeRolePolicyDocument),
+		MaxSessionDuration: aws.ToInt32(role.Role.MaxSessionDuration), PermissionsBoundary: boundary}
+	e.add(Resource{AwsID: rarn, Kind: KindRole, TerraformType: "aws_iam_role", Name: roleName, Tags: tags, Role: attrs})
+	e.link(profileARN, rarn, "role", "")
+	readErr := func(call string, err error) {
+		e.finding("iam "+call, err)
+		attrs.ReadErrors = append(attrs.ReadErrors, call+": "+err.Error())
+	}
+
+	var marker *string
+	for {
+		e.calls++
+		pols, err := e.c.IAM.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: aws.String(roleName), Marker: marker})
+		if err != nil {
+			readErr("ListRolePolicies", err)
+			break
+		}
+		for _, pn := range pols.PolicyNames {
+			e.calls++
+			doc, err := e.c.IAM.GetRolePolicy(ctx, &iam.GetRolePolicyInput{RoleName: aws.String(roleName), PolicyName: aws.String(pn)})
+			if err != nil {
+				readErr("GetRolePolicy "+pn, err)
+				continue
+			}
+			pid := rarn + ":" + pn
+			e.add(Resource{AwsID: pid, Kind: KindRolePolicy, TerraformType: "aws_iam_role_policy", Name: pn,
+				RolePolicy: &RolePolicy{PolicyName: pn, RoleName: roleName, Document: decodePolicy(doc.PolicyDocument)}})
+			e.link(pid, rarn, "inline", "")
+		}
+		if !pols.IsTruncated || aws.ToString(pols.Marker) == "" {
+			break
+		}
+		marker = pols.Marker
+	}
+
+	marker = nil
+	for {
+		e.calls++
+		att, err := e.c.IAM.ListAttachedRolePolicies(ctx, &iam.ListAttachedRolePoliciesInput{RoleName: aws.String(roleName), Marker: marker})
+		if err != nil {
+			readErr("ListAttachedRolePolicies", err)
+			break
+		}
+		for _, ap := range att.AttachedPolicies {
+			parn := aws.ToString(ap.PolicyArn)
+			e.link(rarn, parn, "attached", "")
+			if _, seen := e.m.ByID()[parn]; seen {
+				continue
+			}
+			e.calls += 2
+			pol, err := e.c.IAM.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: ap.PolicyArn})
+			if err != nil {
+				readErr("GetPolicy "+parn, err)
+				continue
+			}
+			ver, err := e.c.IAM.GetPolicyVersion(ctx, &iam.GetPolicyVersionInput{PolicyArn: ap.PolicyArn, VersionId: pol.Policy.DefaultVersionId})
+			if err != nil {
+				readErr("GetPolicyVersion "+parn, err)
+				continue
+			}
+			e.add(Resource{AwsID: parn, Kind: KindManagedPolicy, TerraformType: "aws_iam_policy", Name: aws.ToString(pol.Policy.PolicyName),
+				ManagedPolicy: &ManagedPolicy{PolicyName: aws.ToString(pol.Policy.PolicyName), Path: aws.ToString(pol.Policy.Path),
+					AWSManaged: strings.HasPrefix(parn, "arn:aws:iam::aws:"), Document: decodePolicy(ver.PolicyVersion.Document)}})
+		}
+		if !att.IsTruncated || aws.ToString(att.Marker) == "" {
+			break
+		}
+		marker = att.Marker
+	}
+	return nil
 }
 
 func elbTags(ctx context.Context, e *enumerator, arn string) map[string]string {

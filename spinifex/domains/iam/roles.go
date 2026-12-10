@@ -582,7 +582,7 @@ func (s *IAMServiceImpl) updateRoleCAS(ctx context.Context, accountID, roleName 
 			// broken; say so, or the caller's InternalError has no cause anywhere.
 			slog.Error("IAM role CAS retries exhausted under contention",
 				"accountID", accountID, "roleName", roleName, "attempts", roleCASMaxRetries)
-			return errors.New(awserrors.ErrorServerInternal)
+			return errors.New(awserrors.ErrorIAMConcurrentModification)
 		},
 	}, mutate)
 	return err

@@ -537,6 +537,8 @@ var (
 
 	// ErrorIAMOpenIDIdPCommunication is the IAM code when the provider URL cannot be reached.
 	ErrorIAMOpenIDIdPCommunication = "OpenIdIdpCommunicationError"
+	// ErrorIAMConcurrentModification is the IAM code for a write that lost every revision race.
+	ErrorIAMConcurrentModification = "ConcurrentModification"
 
 	// RDS-specific error codes. The "Fault" suffix is AWS's own for the group
 	// lookups, so the SDK's typed error matching round-trips.
@@ -1366,6 +1368,7 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorIAMMalformedPolicyDocument: {HTTPCode: 400, Message: "The policy document is malformed."},
 	ErrorAccessDenied:               {HTTPCode: 403, Message: "User is not authorized to perform this action."},
 	ErrorIAMOpenIDIdPCommunication:  {HTTPCode: 400, Message: "The request failed because IAM cannot connect to the OpenID Connect identity provider URL."},
+	ErrorIAMConcurrentModification:  {HTTPCode: 409, Message: "The request was rejected because multiple requests to change this object were submitted simultaneously. Wait a few minutes and submit your request again."},
 
 	// RDS error codes
 	ErrorDBInstanceNotFound:       {HTTPCode: 404, Message: "DBInstanceIdentifier does not refer to an existing DB instance."},

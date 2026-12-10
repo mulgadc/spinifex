@@ -260,6 +260,28 @@ func TestSpinifexTomlTemplate_NorthstarDomains(t *testing.T) {
 	assert.Equal(t, "compute.internal", cfg.Nodes["node1"].Northstar.InternalDomain)
 }
 
+// A rendered cluster config names each peer by its node address only, and the
+// lease and heartbeat connections must still be able to move to its server.
+func TestSpinifexTomlTemplate_NATSPeersFromRemoteNodes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "spinifex.toml")
+	settings := admin.ConfigSettings{
+		Node: "node1", Az: "ap-southeast-2a", Port: "4432", Region: "ap-southeast-2", BindIP: "10.11.12.1",
+		AccessKey: "AKIATEST", SecretKey: "SECRET", AccountID: "123456789012", NatsToken: "token", ConfigDir: dir,
+		OVNNBAddr: "tcp:127.0.0.1:6641", OVNSBAddr: "tcp:127.0.0.1:6642",
+		RemoteNodes: buildRemoteNodes(map[string]formation.NodeInfo{
+			"node1": {Name: "node1", BindIP: "10.11.12.1"},
+			"node2": {Name: "node2", BindIP: "10.11.12.2"},
+			"node3": {Name: "node3", BindIP: "10.11.12.3", AdvertiseIP: "203.0.113.3"},
+		}, "node1", ""),
+	}
+	require.NoError(t, admin.GenerateConfigFile(path, spinifexTomlTemplate, settings))
+
+	cfg, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.11.12.2:4222", "203.0.113.3:4222"}, cfg.NATSPeers("node1"))
+}
+
 // Legacy `wan_bridge` TOML key must fail-start vpcd with guidance, not silently
 // alias. Prevents the footgun where operators inherited the
 // old key pointing at 'br-ext' and got broken DHCP on veth-mode hosts.

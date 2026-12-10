@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instance/uefistore"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/migrate"
@@ -99,6 +100,10 @@ type JetStreamManager struct {
 	// heartbeatJS writes heartbeats on a connection that carries nothing else,
 	// so a read the local replica serves inline cannot hold them up.
 	heartbeatJS jetstream.JetStream
+	// heartbeatFailover moves that connection to another server when a
+	// heartbeat gets no answer, so a stall of this node's own server does not
+	// fence its guests.
+	heartbeatFailover *natsmsg.NoAnswerFailover
 }
 
 // SetClaimant names the node this manager claims stopped instances for.
@@ -308,6 +313,7 @@ func (m *JetStreamManager) WriteHeartbeat(h *Heartbeat) error {
 	ctx, cancel := context.WithTimeout(context.Background(), heartbeatWriteTimeout)
 	defer cancel()
 	_, err = m.heartbeatJS.Publish(ctx, "$KV."+ClusterStateBucket+"."+clusterv1.HeartbeatKey(h.Node), data)
+	m.heartbeatFailover.NoAnswer(err)
 	return err
 }
 
@@ -332,6 +338,7 @@ func (m *JetStreamManager) SetHeartbeatConn(nc *nats.Conn) error {
 		return err
 	}
 	m.heartbeatJS = js
+	m.heartbeatFailover = natsmsg.NewNoAnswerFailover(nc, heartbeatWriteTimeout)
 	return nil
 }
 

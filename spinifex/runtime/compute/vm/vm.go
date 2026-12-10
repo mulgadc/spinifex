@@ -106,6 +106,9 @@ type NativeGPURuntime struct {
 	Executor         string `json:"executor"`
 	ImageFingerprint string `json:"image_fingerprint"`
 	Name             string `json:"name"`
+	// Unresolved names a mutating executor call whose outcome is unknown.
+	// While set, the instance keeps its slot and is never launched again.
+	Unresolved string `json:"unresolved,omitempty"`
 }
 
 // SQSWorkerGuest is what an SQS worker guest's fw_cfg files are rebuilt from.

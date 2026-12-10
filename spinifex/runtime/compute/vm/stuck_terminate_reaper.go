@@ -46,7 +46,9 @@ func (r *StuckTerminateReaper) Scope() ReaperScope { return ScopeNodeLocal }
 func (r *StuckTerminateReaper) Sweep(context.Context) (int, error) {
 	reaped := 0
 	for _, v := range r.m.Snapshot() {
-		if r.m.Status(v) != StateShuttingDown {
+		// A native-GPU lab instance has no QEMU to kill and frees its slot
+		// only on a confirmed removal.
+		if r.m.Status(v) != StateShuttingDown || v.NativeGPU != nil {
 			continue
 		}
 		// A terminate still shutting-down only briefly is progressing normally,

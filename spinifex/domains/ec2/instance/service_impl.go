@@ -1160,10 +1160,17 @@ func (s *InstanceServiceImpl) LaunchRunInstances(ctx context.Context, instances 
 			continue
 		}
 
-		// No lab executor is composed yet. A lab record must not reach the
-		// volume, GPU passthrough or QEMU steps below.
+		// A lab record must not reach the volume, GPU passthrough or QEMU
+		// steps below; the manager hands it to the native-GPU executor.
 		if instance.NativeGPU != nil {
-			slog.ErrorContext(ctx, "LaunchRunInstances: no native-GPU lab executor wired", "instanceId", instance.ID)
+			if err := s.vmMgr.Run(ctx, instance); err != nil {
+				slog.ErrorContext(ctx, "LaunchRunInstances: native-GPU launch failed", "instanceId", instance.ID, "err", err)
+				s.vmMgr.MarkFailed(ctx, instance, "launch_failed")
+				continue
+			}
+			if s.vmMgr.Status(instance) == vm.StateRunning {
+				successCount++
+			}
 			continue
 		}
 

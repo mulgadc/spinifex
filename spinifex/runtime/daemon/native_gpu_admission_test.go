@@ -12,14 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// withNativeGPULab registers the lab type and its one slot. It is the only
-// place that configures the slot.
+// withNativeGPULab registers the lab type and its one slot as enablement does.
 func withNativeGPULab(rm *ResourceManager) *ec2.InstanceTypeInfo {
 	lab := instancetypes.NativeGPULabType()
-	rm.mu.Lock()
-	defer rm.mu.Unlock()
-	rm.instanceTypes[instancetypes.NativeGPULabTypeName] = lab
-	rm.nativeGPU = &nativeGPUSlot{typeName: instancetypes.NativeGPULabTypeName}
+	rm.enableNativeGPU(lab)
 	return lab
 }
 

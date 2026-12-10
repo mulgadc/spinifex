@@ -139,6 +139,11 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 		return nil
 	}
 
+	// A native-GPU lab instance has no UEFI store, volumes or QEMU process.
+	if instance.NativeGPU != nil {
+		return m.launchNativeGPU(ctx, instance)
+	}
+
 	// Before the reason below is cleared, so a refused start changes nothing.
 	if pre == nil {
 		rec, err := m.checkUEFIVarStore(ctx, instance)

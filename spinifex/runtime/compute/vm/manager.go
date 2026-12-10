@@ -100,6 +100,9 @@ type Deps struct {
 
 	// UEFIVarStore is where UEFI variable stores are read from and kept.
 	UEFIVarStore UEFIVarStoreDeps
+
+	// NativeGPU runs native-GPU lab instances. Nil refuses every such launch.
+	NativeGPU NativeGPUExecutor
 }
 
 // Manager owns the in-memory map of running VMs on this node and every
@@ -118,6 +121,9 @@ type Manager struct {
 
 	// uefi is each running UEFI instance's variable store writer.
 	uefi uefiWriterState
+
+	// nativeMu serialises native-GPU launch and removal on this node.
+	nativeMu sync.Mutex
 }
 
 // NewManager returns a Manager with no collaborators wired. Tests that only

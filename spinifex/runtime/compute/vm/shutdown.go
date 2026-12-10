@@ -196,6 +196,11 @@ func (m *Manager) StopAll() error {
 	)
 	var wg sync.WaitGroup
 	for _, instance := range snapshot {
+		// A native-GPU lab instance runs outside this process and has no
+		// volumes to seal, so a daemon stop leaves it to the next restore.
+		if instance.NativeGPU != nil {
+			continue
+		}
 		wg.Add(1)
 		go func(v *VM) {
 			defer wg.Done()
@@ -240,6 +245,10 @@ func (m *Manager) Terminate(id string) error {
 
 	if err := m.transitionWithPrecheck(instance, StateShuttingDown); err != nil {
 		return err
+	}
+
+	if instance.NativeGPU != nil {
+		return m.terminateNativeGPU(instance)
 	}
 
 	m.terminateCleanup(instance)
@@ -295,6 +304,10 @@ func (m *Manager) MarkFailed(ctx context.Context, instance *VM, reason string) {
 	slog.ErrorContext(ctx, "Instance marked as failed", "instanceId", instance.ID, "reason", reason)
 
 	m.goroutineWg.Go(func() {
+		if instance.NativeGPU != nil {
+			_ = m.terminateNativeGPU(instance)
+			return
+		}
 		m.terminateCleanup(instance)
 		if err := m.finalizeTerminated(instance); err != nil {
 			slog.Error("MarkFailed finalize failed", "instanceId", instance.ID, "err", err)
@@ -343,6 +356,14 @@ func (m *Manager) MarkRecoveryFailed(instance *VM, reason string) {
 		"instanceId", instance.ID, "reason", reason)
 
 	m.goroutineWg.Go(func() {
+		// A native-GPU instance keeps its slot until a confirmed removal.
+		if instance.NativeGPU != nil {
+			if err := m.writeRunningState(); err != nil {
+				slog.Error("Failed to persist state after recovery failure",
+					"instanceId", instance.ID, "err", err)
+			}
+			return
+		}
 		if err := m.stopCleanup(instance); err != nil {
 			slog.Error("Volume seal failed during recovery cleanup; volume left unsealed for operator action",
 				"instanceId", instance.ID, "err", err)

@@ -98,7 +98,7 @@ func (r *OrphanQEMUReaper) Sweep(context.Context) (int, error) {
 	// migrated them to the terminated bucket), so scan the local snapshot. A
 	// still-alive QEMU means the terminate is progressing normally — leave it.
 	for _, v := range r.m.Snapshot() {
-		if r.m.Status(v) != StateShuttingDown {
+		if r.m.Status(v) != StateShuttingDown || v.NativeGPU != nil {
 			continue
 		}
 		if !qemuProvenGone(v.ID) {

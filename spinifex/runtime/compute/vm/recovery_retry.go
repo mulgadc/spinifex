@@ -58,7 +58,7 @@ func (m *Manager) RetryRecoveryFailed() int {
 	var toRetry []*VM
 
 	for _, instance := range m.Snapshot() {
-		if m.Status(instance) != StateError {
+		if m.Status(instance) != StateError || instance.NativeGPU != nil {
 			continue
 		}
 

@@ -897,6 +897,7 @@ func (d *Daemon) buildVMManagerDeps() vm.Deps {
 			Claims:   d.uefiClaims(),
 			Liveness: d.heartbeatLiveness(),
 		},
+		NativeGPU: d.nativeGPUExecutor,
 	}
 }
 

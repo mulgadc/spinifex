@@ -108,6 +108,11 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		instance.ENIRequests.Mu = sync.Mutex{}
 		instance.QMPClient = &qmp.QMPClient{}
 
+		if instance.NativeGPU != nil && instance.Status != StateTerminated {
+			m.restoreNativeGPU(instance)
+			continue
+		}
+
 		if instance.Status == StateTerminated {
 			if !m.MigrateTerminatedToKV(instance) {
 				// KV write failed — keep in local state so the next restart

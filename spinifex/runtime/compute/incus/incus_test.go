@@ -60,6 +60,9 @@ func (f *fakeDaemon) Run(ctx context.Context, args ...string) ([]byte, []byte, e
 	}
 	args = args[2:]
 	sub := args[0]
+	if args[0] == "project" || args[0] == "storage" || args[0] == "image" {
+		sub = args[0] + " " + args[1]
+	}
 	if args[0] == "config" || args[0] == "operation" {
 		sub = args[0] + " " + args[1]
 		if args[0] == "config" {
@@ -110,6 +113,12 @@ func (f *fakeDaemon) apply(args []string) ([]byte, error) {
 		return json.Marshal(listed)
 	case "operation":
 		return json.Marshal(append([]listedOperation{}, f.ops...))
+	case "project", "storage", "image":
+		want := map[string]string{"project": testProject, "storage": "default", "image": testFP}[args[0]]
+		if args[1] != "show" || args[2] != "local:"+want {
+			return nil, fmt.Errorf("%s not found", args[0])
+		}
+		return []byte("name: " + want), nil
 	case "init":
 		name := strings.TrimPrefix(args[2], "local:")
 		if _, ok := f.containers[name]; ok {
@@ -478,4 +487,23 @@ type runnerFunc func(ctx context.Context, args ...string) ([]byte, []byte, error
 
 func (r runnerFunc) Run(ctx context.Context, args ...string) ([]byte, []byte, error) {
 	return r(ctx, args...)
+}
+
+func TestReady_ChecksProjectPoolAndImage(t *testing.T) {
+	d := newFakeDaemon()
+	c := newTestClient(t, d)
+	require.NoError(t, c.Ready(context.Background()))
+	assert.Equal(t, []string{"project", "storage", "image"}, d.subcommands())
+
+	for _, sub := range []string{"project show", "storage show", "image show"} {
+		d := newFakeDaemon()
+		d.fail[sub] = true
+		require.Error(t, newTestClient(t, d).Ready(context.Background()), sub)
+
+		d = newFakeDaemon()
+		d.hang[sub] = true
+		err := newTestClient(t, d).Ready(context.Background())
+		require.Error(t, err, sub)
+		assert.True(t, IsUncertain(err), sub)
+	}
 }

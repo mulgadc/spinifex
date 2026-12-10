@@ -55,6 +55,10 @@ func recoverable(record *vm.InstanceRecord) bool {
 	if record == nil || record.Spec.DesiredState != vm.DesiredRunning {
 		return false
 	}
+	// A native-GPU lab instance runs on one node's host GPU and never moves.
+	if record.Spec.NativeGPU != nil {
+		return false
+	}
 	if record.Metadata.MarkedForDeletion() {
 		return false
 	}

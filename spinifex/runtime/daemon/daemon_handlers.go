@@ -236,6 +236,11 @@ func (d *Daemon) dispatchEC2Command(msg *nats.Msg) (string, string) {
 		return name, outcomeClientError
 	}
 
+	if instance.NativeGPU != nil && !nativeGPULabCommandAllowed(command.Attributes) {
+		slog.WarnContext(ctx, "Command not supported for a native-GPU lab instance", "id", command.ID, "command", name)
+		return name, respondErrorOutcome(d.node, msg, awserrors.ErrorUnsupportedOperation)
+	}
+
 	switch {
 	case command.Attributes.AttachVolume:
 		return name, d.handleAttachVolume(ctx, msg, command, instance)

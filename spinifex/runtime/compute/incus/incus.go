@@ -151,6 +151,22 @@ func New(cfg Config, run Runner) (*Client, error) {
 	return &Client{cfg: cfg, gpuArgs: gpuArgs, run: run}, nil
 }
 
+// Ready confirms that the daemon has the configured project, storage pool
+// and image. Any failure, including a timeout, is an error.
+func (c *Client) Ready(ctx context.Context) error {
+	checks := []struct{ op, kind, name string }{
+		{"project show", "project", c.cfg.Project},
+		{"storage show", "storage", c.cfg.Pool},
+		{"image show", "image", c.cfg.ImageFingerprint},
+	}
+	for _, chk := range checks {
+		if _, err := c.call(ctx, chk.op, chk.kind, "show", ref(chk.name)); err != nil {
+			return fmt.Errorf("incus: %s %q not ready: %w", chk.kind, chk.name, err)
+		}
+	}
+	return nil
+}
+
 // Name is the container name of an EC2 instance.
 func Name(instanceID string) string {
 	return namePrefix + instanceID

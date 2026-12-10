@@ -3,6 +3,8 @@ package instance
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -295,16 +297,92 @@ func TestNativeGPULab_OrdinaryPrepareUnchanged(t *testing.T) {
 
 // With no lab executor composed, launch leaves a lab record before the volume,
 // GPU passthrough and QEMU steps.
+// labExecutor answers every launch with launchErr and records each call.
+type labExecutor struct {
+	mu        sync.Mutex
+	calls     []string
+	launchErr error
+}
+
+func (e *labExecutor) Launch(_ context.Context, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls = append(e.calls, "launch "+id)
+	return e.launchErr
+}
+
+func (e *labExecutor) Remove(_ context.Context, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls = append(e.calls, "remove "+id)
+	return nil
+}
+
+var _ vm.NativeGPUExecutor = (*labExecutor)(nil)
+
+// labSlots counts the slot releases a launch makes.
+type labSlots struct {
+	mu       sync.Mutex
+	released int
+}
+
+func (r *labSlots) Allocate(string) error { return nil }
+func (r *labSlots) Deallocate(string) {
+	r.mu.Lock()
+	r.released++
+	r.mu.Unlock()
+}
+func (r *labSlots) ReleaseToReservation(string, string) {}
+func (r *labSlots) CanAllocate(_ string, n int) int     { return n }
+
+var _ vm.ResourceController = (*labSlots)(nil)
+
 func TestNativeGPULab_LaunchDoesNotReachQEMU(t *testing.T) {
-	h := newLabHarness(t, labMapping())
-	_, instances, it, err := h.svc.PrepareRunInstances(context.Background(), labInput(), labAccount, "")
-	require.NoError(t, err)
-	h.svc.vmMgr = mgrWith(map[string]*vm.VM{instances[0].ID: instances[0]})
+	launch := func(t *testing.T, exec vm.NativeGPUExecutor) (*vm.Manager, *vm.VM, *labSlots, *labHarness) {
+		h := newLabHarness(t, labMapping())
+		_, instances, it, err := h.svc.PrepareRunInstances(context.Background(), labInput(), labAccount, "")
+		require.NoError(t, err)
+		m := mgrWith(map[string]*vm.VM{instances[0].ID: instances[0]})
+		slots := &labSlots{}
+		m.SetDeps(vm.Deps{
+			NodeID: "lab-node", Resources: slots, NativeGPU: exec,
+			TransitionState: func(v *vm.VM, to vm.InstanceState) error {
+				v.Status = to
+				return nil
+			},
+		})
+		h.svc.vmMgr = m
 
-	h.svc.LaunchRunInstances(context.Background(), instances, labInput(), it)
+		h.svc.LaunchRunInstances(context.Background(), instances, labInput(), it)
+		m.WaitForBackgroundWork()
 
-	assert.Equal(t, vm.StateProvisioning, h.svc.vmMgr.Status(instances[0]))
-	assert.Empty(t, h.vols.created)
-	assert.Empty(t, instances[0].Instance.BlockDeviceMappings)
-	assert.Empty(t, instances[0].GPUAttachments)
+		assert.Empty(t, h.vols.created)
+		assert.Empty(t, instances[0].Instance.BlockDeviceMappings)
+		assert.Empty(t, instances[0].GPUAttachments)
+		return m, instances[0], slots, h
+	}
+
+	t.Run("executor reports running", func(t *testing.T) {
+		exec := &labExecutor{}
+		m, inst, slots, _ := launch(t, exec)
+		assert.Equal(t, vm.StateRunning, m.Status(inst))
+		assert.Equal(t, []string{"launch " + inst.ID}, exec.calls)
+		assert.Zero(t, slots.released)
+	})
+
+	t.Run("no executor fails the launch and holds the slot", func(t *testing.T) {
+		m, inst, slots, _ := launch(t, nil)
+		assert.Equal(t, vm.StateShuttingDown, m.Status(inst))
+		assert.Zero(t, slots.released, "an unconfirmed removal never frees the slot")
+		_, inMap := m.Get(inst.ID)
+		assert.True(t, inMap)
+	})
+
+	t.Run("failed launch is removed, then the slot is freed", func(t *testing.T) {
+		exec := &labExecutor{launchErr: errors.New("start failed")}
+		m, inst, slots, _ := launch(t, exec)
+		assert.Equal(t, vm.StateTerminated, m.Status(inst))
+		assert.Equal(t, []string{"launch " + inst.ID, "remove " + inst.ID}, exec.calls)
+		assert.Equal(t, 1, slots.released)
+	})
 }

@@ -300,6 +300,8 @@ type Daemon struct {
 
 	// gpuManager: VFIO bind/unbind for GPU passthrough. Nil when disabled or no GPUs found.
 	gpuManager *gpu.Manager
+	// nativeGPUExecutor runs the native-GPU lab type. nil when the lab is off.
+	nativeGPUExecutor vm.NativeGPUExecutor
 
 	// shuttingDown: set during GATE or SIGTERM; daemon rejects new work and
 	// crash handlers bail out.
@@ -2629,6 +2631,7 @@ func (d *Daemon) startCluster() error {
 		d.ensureDefaultVPCInfrastructure(failedDefaultVPCs)
 	}
 
+	d.enableNativeGPULab(defaultNativeGPULabEnv())
 	d.vmMgr.SetDeps(d.buildVMManagerDeps())
 
 	d.waitForClusterReady()
@@ -3479,6 +3482,10 @@ func (d *Daemon) applyGPUConfig(enabled bool) {
 	}
 
 	if enabled {
+		if d.nativeGPUExecutor != nil {
+			slog.Warn("GPU passthrough enable refused: the native-GPU lab owns this node's GPU")
+			return
+		}
 		probe := probeGPU()
 		d.gpuProbe = probe
 		if !probe.Capable {

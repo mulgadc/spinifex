@@ -20,20 +20,26 @@ import (
 type pagedJobs struct {
 	awsapi.Jobs
 
-	gets, pages int
+	gets, fullReads, pages int
 }
 
-func (j *pagedJobs) GetAssessment(_ context.Context, _, id string) (*run.Assessment, error) {
+// GetAssessment reads the whole resource map, which polling must not do.
+func (j *pagedJobs) GetAssessment(context.Context, string, string) (*run.Assessment, error) {
+	j.fullReads++
+	return nil, run.ErrNotFound
+}
+
+func (j *pagedJobs) GetAssessmentStatus(_ context.Context, _, id string) (*run.AssessmentStatus, error) {
 	j.gets++
-	return &run.Assessment{AssessmentID: id, Status: run.StatusSucceeded}, nil
+	return &run.AssessmentStatus{Assessment: run.Assessment{AssessmentID: id, Status: run.StatusSucceeded}}, nil
 }
 
-func (j *pagedJobs) PageAssessments(_ context.Context, _, after string, limit int) ([]run.Assessment, string, error) {
+func (j *pagedJobs) PageAssessments(_ context.Context, _, after string, limit int) ([]run.AssessmentStatus, string, error) {
 	j.pages++
 	if after == "" {
-		return []run.Assessment{{AssessmentID: "asmt-1"}}, "asmt-1", nil
+		return []run.AssessmentStatus{{Assessment: run.Assessment{AssessmentID: "asmt-1"}}}, "asmt-1", nil
 	}
-	return []run.Assessment{{AssessmentID: "asmt-2"}}, "", nil
+	return []run.AssessmentStatus{{Assessment: run.Assessment{AssessmentID: "asmt-2"}}}, "", nil
 }
 
 func describe(t *testing.T, j awsapi.Jobs, body string) (map[string]any, error) {
@@ -59,6 +65,7 @@ func TestDescribeAssessmentsByIDReadsOnlyThoseRecords(t *testing.T) {
 	out, err := describe(t, j, `{"AssessmentIds":["asmt-9"]}`)
 	require.NoError(t, err)
 	assert.Equal(t, 1, j.gets)
+	assert.Equal(t, 0, j.fullReads, "polling reads the status record, not the resource map")
 	assert.Equal(t, 0, j.pages, "no list of the account's records")
 	assert.Len(t, out["Assessments"], 1)
 	assert.NotContains(t, out, "NextToken")

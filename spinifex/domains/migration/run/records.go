@@ -57,6 +57,50 @@ type Assessment struct {
 	Map             *discover.Map     `json:"map,omitempty"`
 }
 
+// maxBlockers bounds the blockers that a status record names. The results
+// of the assessment name every resource.
+const maxBlockers = 20
+
+// Blocker is a resource that stops the migration, and the setting that does.
+type Blocker struct {
+	AwsID   string `json:"awsId"`
+	Setting string `json:"setting"`
+}
+
+// AssessmentStatus is an assessment without its resource map. Its size does
+// not grow with the workload, so polling reads it instead of the assessment.
+type AssessmentStatus struct {
+	Assessment
+
+	ResourcesChecked int       `json:"resourcesChecked"`
+	Blockers         []Blocker `json:"blockers,omitempty"`
+}
+
+func statusOf(a *Assessment) AssessmentStatus {
+	st := AssessmentStatus{Assessment: *a}
+	st.Map = nil
+	if a.Map == nil {
+		return st
+	}
+	st.ResourcesChecked = len(a.Map.Resources)
+	if a.Summary == nil {
+		return st
+	}
+	for _, r := range a.Map.Resources {
+		if len(st.Blockers) == maxBlockers {
+			break
+		}
+		if r.Status == discover.StatusNotSupported {
+			b := Blocker{AwsID: r.AwsID}
+			if len(r.Differences) > 0 {
+				b.Setting = r.Differences[0]
+			}
+			st.Blockers = append(st.Blockers, b)
+		}
+	}
+	return st
+}
+
 // VolumeCopy is the progress of one EBS volume.
 type VolumeCopy struct {
 	generate.CopyItem
@@ -240,6 +284,7 @@ type Store struct {
 
 func admissionKey(accountID, id string) string  { return "admit." + accountID + "." + id }
 func assessmentKey(accountID, id string) string { return "assess." + accountID + "." + id }
+func statusKey(accountID, id string) string     { return "asum." + accountID + "." + id }
 func migrationKey(accountID, id string) string  { return "mig." + accountID + "." + id }
 func projectKey(accountID, id string) string    { return "proj." + accountID + "." + id }
 func tokenKey(accountID, token string) string {
@@ -309,23 +354,26 @@ type Admission struct {
 	Blocked      bool   `json:"blocked"`
 }
 
-// PutAssessment writes the record and its admission record.
+// PutAssessment writes the record, its admission record and its status record.
 func (s *Store) PutAssessment(ctx context.Context, a *Assessment) error {
 	if err := s.put(ctx, assessmentKey(a.AccountID, a.AssessmentID), a); err != nil {
 		return err
 	}
 	adm := Admission{AssessmentID: a.AssessmentID, ConnectionID: a.ConnectionID, Status: a.Status,
 		Complete: a.Map != nil && a.Summary != nil, Blocked: a.Summary != nil && a.Summary.Verdict == discover.VerdictBlocked}
+	st := statusOf(a)
 	var err error
 	for range 3 {
 		if err = s.put(ctx, admissionKey(a.AccountID, a.AssessmentID), adm); err == nil {
-			return nil
+			if err = s.put(ctx, statusKey(a.AccountID, a.AssessmentID), st); err == nil {
+				return nil
+			}
 		}
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	return fmt.Errorf("the assessment %s is stored, but its admission record is not: %w", a.AssessmentID, err)
+	return fmt.Errorf("the assessment %s is stored, but its admission or status record is not: %w", a.AssessmentID, err)
 }
 
 // GetAdmission reads the admission record of an assessment. An assessment
@@ -421,7 +469,7 @@ func (s *Store) addToIndex(ctx context.Context, kind, accountID, id string) erro
 // page reads at most limit records of kind, newest first, through the index.
 // The token is "<chunk>.<position>" of the next ID to read, so a page reads
 // at most limit records and limit/indexChunk+2 index chunks.
-func page[T any](ctx context.Context, s *Store, kind, accountID, token string, limit int) ([]T, string, error) {
+func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token string, limit int) ([]T, string, error) {
 	n, pos := 0, -1
 	if token == "" {
 		var head indexHead
@@ -444,7 +492,7 @@ func page[T any](ctx context.Context, s *Store, kind, accountID, token string, l
 		for pos > 0 && len(out) < limit {
 			pos--
 			var v T
-			if err := s.get(ctx, kind+"."+accountID+"."+chunk.IDs[pos], &v); err != nil {
+			if err := s.get(ctx, prefix+"."+accountID+"."+chunk.IDs[pos], &v); err != nil {
 				if errors.Is(err, ErrNotFound) {
 					continue
 				}
@@ -462,14 +510,14 @@ func page[T any](ctx context.Context, s *Store, kind, accountID, token string, l
 	return out, fmt.Sprintf("%d.%d", n, pos), nil
 }
 
-// PageAssessments reads one page of the account's records, newest first.
-func (s *Store) PageAssessments(ctx context.Context, accountID, token string, limit int) ([]Assessment, string, error) {
-	return page[Assessment](ctx, s, "assess", accountID, token, limit)
+// PageAssessments reads one page of the account's status records, newest first.
+func (s *Store) PageAssessments(ctx context.Context, accountID, token string, limit int) ([]AssessmentStatus, string, error) {
+	return page[AssessmentStatus](ctx, s, "assess", "asum", accountID, token, limit)
 }
 
 // PageMigrations reads one page of the account's records, newest first.
 func (s *Store) PageMigrations(ctx context.Context, accountID, token string, limit int) ([]Migration, string, error) {
-	return page[Migration](ctx, s, "mig", accountID, token, limit)
+	return page[Migration](ctx, s, "mig", "mig", accountID, token, limit)
 }
 
 // CreateAssessment lists a new assessment and writes its first version.
@@ -478,6 +526,15 @@ func (s *Store) CreateAssessment(ctx context.Context, a *Assessment) error {
 		return err
 	}
 	return s.PutAssessment(ctx, a)
+}
+
+// GetAssessmentStatus reads the status record of an assessment.
+func (s *Store) GetAssessmentStatus(ctx context.Context, accountID, id string) (*AssessmentStatus, error) {
+	var st AssessmentStatus
+	if err := s.get(ctx, statusKey(accountID, id), &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 
 // GetAssessment reads one record.

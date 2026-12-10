@@ -23,7 +23,8 @@ import (
 type Jobs interface {
 	StartAssessment(ctx context.Context, p run.Principal, connectionID, selector, clientToken string) (string, error)
 	GetAssessment(ctx context.Context, accountID, id string) (*run.Assessment, error)
-	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.Assessment, string, error)
+	GetAssessmentStatus(ctx context.Context, accountID, id string) (*run.AssessmentStatus, error)
+	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.AssessmentStatus, string, error)
 	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
 	RetryMigration(ctx context.Context, p run.Principal, migrationID string) error
 	GetMigration(ctx context.Context, accountID, id string) (*run.Migration, error)
@@ -107,10 +108,10 @@ type Blocker struct {
 	Setting string
 }
 
-func assessmentWire(a *run.Assessment) Assessment {
+func assessmentWire(a *run.AssessmentStatus) Assessment {
 	w := Assessment{AssessmentId: a.AssessmentID, ConnectionId: a.ConnectionID, Regions: []string{a.Region}, Selector: a.Selector,
 		Status: a.Status, StatusMessage: a.StatusMessage, CreatedAt: a.CreatedAt, Stage: a.Stage,
-		DiscoveredCounts: a.DiscoveredCount, Bundles: []any{}}
+		DiscoveredCounts: a.DiscoveredCount, ResourcesChecked: a.ResourcesChecked, Bundles: []any{}}
 	if w.DiscoveredCounts == nil {
 		w.DiscoveredCounts = map[string]int{}
 	}
@@ -122,21 +123,12 @@ func assessmentWire(a *run.Assessment) Assessment {
 	case run.StageComplete:
 		w.Progress = 100
 	}
-	if a.Map != nil {
-		w.ResourcesChecked = len(a.Map.Resources)
-	}
 	if a.Summary != nil {
 		w.Verdict, w.VerdictBanner, w.AvailabilityZone = a.Summary.Verdict, a.Summary.Banner, a.Summary.AZMap
 		w.ResourceCounts = map[string]int{discover.StatusSupported: 0, discover.StatusWithDifferences: 0, discover.StatusNotSupported: 0}
 		maps.Copy(w.ResourceCounts, a.Summary.Counts)
-		for _, r := range a.Map.Resources {
-			if r.Status == discover.StatusNotSupported {
-				setting := ""
-				if len(r.Differences) > 0 {
-					setting = r.Differences[0]
-				}
-				w.Blockers = append(w.Blockers, Blocker{AwsId: r.AwsID, Setting: setting})
-			}
+		for _, b := range a.Blockers {
+			w.Blockers = append(w.Blockers, Blocker{AwsId: b.AwsID, Setting: b.Setting})
 		}
 	}
 	return w
@@ -268,11 +260,11 @@ func describeAssessments(ctx context.Context, d Deps, accountID string, body []b
 	if err != nil {
 		return nil, err
 	}
-	var page []run.Assessment
+	var page []run.AssessmentStatus
 	next := ""
 	if len(in.AssessmentIds) > 0 {
 		for _, id := range in.AssessmentIds {
-			a, err := d.Jobs.GetAssessment(ctx, accountID, id)
+			a, err := d.Jobs.GetAssessmentStatus(ctx, accountID, id)
 			if err != nil {
 				return nil, err
 			}
@@ -281,7 +273,7 @@ func describeAssessments(ctx context.Context, d Deps, accountID string, body []b
 	} else if page, next, err = d.Jobs.PageAssessments(ctx, accountID, in.NextToken, limit); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(page, func(a, b run.Assessment) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
+	slices.SortFunc(page, func(a, b run.AssessmentStatus) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
 	out := []Assessment{}
 	for i := range page {
 		out = append(out, assessmentWire(&page[i]))

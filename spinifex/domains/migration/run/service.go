@@ -287,8 +287,13 @@ func (s *Service) GetAssessment(ctx context.Context, accountID, id string) (*Ass
 	return s.Store.GetAssessment(ctx, accountID, id)
 }
 
-// PageAssessments reads one page of the account's assessments.
-func (s *Service) PageAssessments(ctx context.Context, accountID, after string, limit int) ([]Assessment, string, error) {
+// GetAssessmentStatus reads the status of one assessment, without its map.
+func (s *Service) GetAssessmentStatus(ctx context.Context, accountID, id string) (*AssessmentStatus, error) {
+	return s.Store.GetAssessmentStatus(ctx, accountID, id)
+}
+
+// PageAssessments reads one page of the account's assessment statuses.
+func (s *Service) PageAssessments(ctx context.Context, accountID, after string, limit int) ([]AssessmentStatus, string, error) {
 	return s.Store.PageAssessments(ctx, accountID, after, limit)
 }
 

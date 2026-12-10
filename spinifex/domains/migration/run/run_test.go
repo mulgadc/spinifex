@@ -14,6 +14,7 @@ import (
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
 
@@ -257,4 +258,36 @@ func TestPageReadsBoundedRecordsNewestFirst(t *testing.T) {
 
 	_, _, err = st.PageAssessments(ctx, testAccount, "not-a-token", 1)
 	require.ErrorIs(t, err, ErrRefused)
+}
+
+// The status record that polling reads holds no resource map, so its size
+// stays the same however many resources the assessment found.
+func TestAssessmentStatusDoesNotGrowWithTheMap(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
+	st := &Store{KV: kv}
+	ctx := t.Context()
+
+	statusSize := func(resources int) int {
+		m := &discover.Map{}
+		for i := range resources {
+			m.Resources = append(m.Resources, discover.Resource{AwsID: fmt.Sprintf("i-%06d", i), Kind: "instance",
+				Status: discover.StatusNotSupported, Differences: []string{"tenancy dedicated"}})
+		}
+		id := fmt.Sprintf("asmt-%d", resources)
+		require.NoError(t, st.PutAssessment(ctx, &Assessment{AssessmentID: id, AccountID: testAccount,
+			Status: StatusSucceeded, Stage: StageComplete, Map: m, Summary: &discover.Summary{Verdict: discover.VerdictBlocked}}))
+		got, err := st.GetAssessmentStatus(ctx, testAccount, id)
+		require.NoError(t, err)
+		assert.Nil(t, got.Map)
+		assert.Equal(t, resources, got.ResourcesChecked)
+		assert.Len(t, got.Blockers, min(resources, maxBlockers))
+		e, err := kv.Get(ctx, statusKey(testAccount, id))
+		require.NoError(t, err)
+		return len(e.Value())
+	}
+
+	small, large := statusSize(maxBlockers), statusSize(50*maxBlockers)
+	assert.InDelta(t, small, large, 16, "the status record must not grow with the map")
 }

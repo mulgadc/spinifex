@@ -1,6 +1,8 @@
 package run
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -94,6 +96,14 @@ func TestStoreRoundTrip(t *testing.T) {
 	files, err := st.GetProject(ctx, "000000000001", "mig-1")
 	require.NoError(t, err)
 	assert.Equal(t, []byte("x"), files["main.tf"])
+	archive, err := st.GetProjectArchive(ctx, "000000000001", "mig-1")
+	require.NoError(t, err)
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	require.NoError(t, err)
+	require.Len(t, zr.File, 1)
+	assert.Equal(t, "spinifex-migration-mig-1/main.tf", zr.File[0].Name)
+	_, err = st.GetProjectArchive(ctx, "000000000001", "mig-2")
+	require.ErrorIs(t, err, ErrNotFound)
 
 	id, err := st.ClaimToken(ctx, "000000000001", "tok with spaces", "mig-1")
 	require.NoError(t, err)

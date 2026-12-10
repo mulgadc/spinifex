@@ -2,6 +2,7 @@ package awsapi_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -44,8 +45,13 @@ func (j *pagedJobs) PageAssessments(_ context.Context, _, after string, limit in
 
 func describe(t *testing.T, j awsapi.Jobs, body string) (map[string]any, error) {
 	t.Helper()
+	return call(t, j, "DescribeAssessments", body)
+}
+
+func call(t *testing.T, j awsapi.Jobs, action, body string) (map[string]any, error) {
+	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
-	r.Header.Set("X-Amz-Target", "SpinifexMigration.DescribeAssessments")
+	r.Header.Set("X-Amz-Target", "SpinifexMigration."+action)
 	w := httptest.NewRecorder()
 	err := awsapi.NewRegistration(awsapi.Deps{Connections: &fakeConnections{}, Jobs: j}).Dispatch(w, dispatch.Invocation{
 		Request: r, AccountID: "000000000001", Service: awsapi.ServiceName, Region: "ap-southeast-2",
@@ -83,4 +89,30 @@ func TestDescribeAssessmentsPages(t *testing.T) {
 
 	_, err = describe(t, j, `{"MaxResults":101}`)
 	assert.ErrorContains(t, err, "MaxResults")
+}
+
+// storedProject serves a stored archive and counts reads of the files.
+type storedProject struct {
+	awsapi.Jobs
+
+	fileReads int
+}
+
+func (p *storedProject) Project(context.Context, string, string) (map[string][]byte, error) {
+	p.fileReads++
+	return map[string][]byte{"main.tf": []byte("x")}, nil
+}
+
+func (p *storedProject) ProjectArchive(context.Context, string, string) ([]byte, error) {
+	return []byte("stored archive"), nil
+}
+
+// A download of project.zip serves the stored archive and builds nothing.
+func TestGetMigrationFileServesTheStoredArchive(t *testing.T) {
+	p := &storedProject{}
+	out, err := call(t, p, "GetMigrationFile", `{"MigrationId":"mig-1","FileName":"project.zip"}`)
+	require.NoError(t, err)
+	assert.Equal(t, "spinifex-migration-mig-1.zip", out["FileName"])
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("stored archive")), out["Body"])
+	assert.Zero(t, p.fileReads, "the request must not read the files to zip them")
 }

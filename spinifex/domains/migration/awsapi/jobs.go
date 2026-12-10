@@ -1,8 +1,6 @@
 package awsapi
 
 import (
-	"archive/zip"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -30,6 +28,7 @@ type Jobs interface {
 	GetMigration(ctx context.Context, accountID, id string) (*run.Migration, error)
 	PageMigrations(ctx context.Context, accountID, after string, limit int) ([]run.Migration, string, error)
 	Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error)
+	ProjectArchive(ctx context.Context, accountID, migrationID string) ([]byte, error)
 }
 
 var _ Jobs = (*run.Service)(nil)
@@ -484,27 +483,17 @@ func getMigrationFile(ctx context.Context, d Deps, accountID string, body []byte
 	if err := required("MigrationId", in.MigrationId); err != nil {
 		return nil, err
 	}
+	name := in.FileName
+	if name == "" || name == "project.zip" {
+		b, err := d.Jobs.ProjectArchive(ctx, accountID, in.MigrationId)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"FileName": "spinifex-migration-" + in.MigrationId + ".zip", "Body": b}, nil
+	}
 	files, err := d.Jobs.Project(ctx, accountID, in.MigrationId)
 	if err != nil {
 		return nil, err
-	}
-	name := in.FileName
-	if name == "" || name == "project.zip" {
-		var buf bytes.Buffer
-		zw := zip.NewWriter(&buf)
-		for _, n := range slices.Sorted(maps.Keys(files)) {
-			w, err := zw.Create("spinifex-migration-" + in.MigrationId + "/" + n)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := w.Write(files[n]); err != nil {
-				return nil, err
-			}
-		}
-		if err := zw.Close(); err != nil {
-			return nil, err
-		}
-		return map[string]any{"FileName": "spinifex-migration-" + in.MigrationId + ".zip", "Body": buf.Bytes()}, nil
 	}
 	b, ok := files[name]
 	if !ok {

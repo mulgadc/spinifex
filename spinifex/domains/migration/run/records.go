@@ -4,6 +4,8 @@
 package run
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -287,6 +289,7 @@ func assessmentKey(accountID, id string) string { return "assess." + accountID +
 func statusKey(accountID, id string) string     { return "asum." + accountID + "." + id }
 func migrationKey(accountID, id string) string  { return "mig." + accountID + "." + id }
 func projectKey(accountID, id string) string    { return "proj." + accountID + "." + id }
+func archiveKey(accountID, id string) string    { return "projzip." + accountID + "." + id }
 func tokenKey(accountID, token string) string {
 	h := sha256.Sum256([]byte(token))
 	return "jobtoken." + accountID + "." + hex.EncodeToString(h[:16])
@@ -648,9 +651,50 @@ func (s *Store) ListMigrations(ctx context.Context, accountID string) ([]Migrati
 	return list[Migration](ctx, s, "mig."+accountID)
 }
 
-// PutProject stores the generated files.
+// PutProject stores the generated files and the zip archive of them, so a
+// download serves the stored archive.
 func (s *Store) PutProject(ctx context.Context, accountID, migrationID string, files map[string][]byte) error {
-	return s.put(ctx, projectKey(accountID, migrationID), files)
+	if err := s.put(ctx, projectKey(accountID, migrationID), files); err != nil {
+		return err
+	}
+	archive, err := zipProject(migrationID, files)
+	if err != nil {
+		return err
+	}
+	if _, err := s.KV.Put(ctx, archiveKey(accountID, migrationID), archive); err != nil {
+		return fmt.Errorf("write project archive: %w", err)
+	}
+	return nil
+}
+
+func zipProject(migrationID string, files map[string][]byte) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, n := range slices.Sorted(maps.Keys(files)) {
+		w, err := zw.Create("spinifex-migration-" + migrationID + "/" + n)
+		if err != nil {
+			return nil, fmt.Errorf("zip project: %w", err)
+		}
+		if _, err := w.Write(files[n]); err != nil {
+			return nil, fmt.Errorf("zip project: %w", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, fmt.Errorf("zip project: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// GetProjectArchive reads the stored zip archive of the generated files.
+func (s *Store) GetProjectArchive(ctx context.Context, accountID, migrationID string) ([]byte, error) {
+	e, err := s.KV.Get(ctx, archiveKey(accountID, migrationID))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read project archive: %w", err)
+	}
+	return e.Value(), nil
 }
 
 // GetProject reads the generated files.

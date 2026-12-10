@@ -311,3 +311,8 @@ func (s *Service) PageMigrations(ctx context.Context, accountID, after string, l
 func (s *Service) Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error) {
 	return s.Store.GetProject(ctx, accountID, migrationID)
 }
+
+// ProjectArchive reads the zip archive of the generated files.
+func (s *Service) ProjectArchive(ctx context.Context, accountID, migrationID string) ([]byte, error) {
+	return s.Store.GetProjectArchive(ctx, accountID, migrationID)
+}

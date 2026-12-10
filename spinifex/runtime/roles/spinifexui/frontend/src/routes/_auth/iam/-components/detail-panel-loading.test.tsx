@@ -57,13 +57,25 @@ import { routeTree } from "../../../../routeTree.gen"
 const NAME = "web"
 const CREATED = new Date("2026-01-01T00:00:00Z")
 
-const CASES = [
+interface Case {
+  name: string
+  path: string
+  panel: string
+  list: string
+  listReply: object
+  detail: string[]
+  later: string[]
+}
+
+const CASES: Case[] = [
   {
     name: "users",
     path: "/iam/list-users",
     panel: "User details",
     list: "ListUsersCommand",
     listReply: { Users: [{ UserName: NAME, CreateDate: CREATED }] },
+    // Only the Settings tab reads these.
+    later: ["GetUserCommand", "ListAccessKeysCommand"],
     detail: [
       "ListAttachedUserPoliciesCommand",
       "ListPoliciesCommand",
@@ -73,6 +85,7 @@ const CASES = [
   },
   {
     name: "roles",
+    later: [],
     path: "/iam/list-roles",
     panel: "Role details",
     list: "ListRolesCommand",
@@ -87,6 +100,7 @@ const CASES = [
   },
   {
     name: "groups",
+    later: [],
     path: "/iam/list-groups",
     panel: "Group details",
     list: "ListGroupsCommand",
@@ -101,6 +115,7 @@ const CASES = [
   },
   {
     name: "instance profiles",
+    later: [],
     path: "/iam/list-instance-profiles",
     panel: "Instance profile details",
     list: "ListInstanceProfilesCommand",
@@ -154,7 +169,7 @@ function renderAppAt(path: string) {
 
 describe.each(CASES)(
   "IAM $name list",
-  ({ path, panel, list, listReply, detail }) => {
+  ({ path, panel, list, listReply, detail, later }) => {
     beforeEach(() => {
       mockSend.mockReset()
       // The list answers. The panel's calls never do.
@@ -180,6 +195,9 @@ describe.each(CASES)(
       await waitFor(() => {
         expect(sentCommands()).toStrictEqual(expect.arrayContaining(detail))
       })
+      expect(
+        sentCommands().filter((name) => later.includes(name)),
+      ).toStrictEqual([])
     })
 
     it("sends none of the panel's calls with no panel open", async () => {
@@ -189,7 +207,9 @@ describe.each(CASES)(
 
       expect(sentCommands()).toContain(list)
       expect(
-        sentCommands().filter((name) => detail.includes(name)),
+        sentCommands().filter(
+          (name) => detail.includes(name) || later.includes(name),
+        ),
       ).toStrictEqual([])
     })
   },

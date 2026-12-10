@@ -31,11 +31,15 @@ const (
 	recoveryStorageJournalThisRun = `sudo journalctl --no-pager ` +
 		`_SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value spinifex-viperblock)"`
 
-	// The owner has to be seen stale across two passes before anything is
-	// claimed, then the volume leases have to expire before the launch can open
-	// them. That is roughly a minute of unavoidable waiting before the first
-	// attempt can succeed, and a boot on top of it.
+	// A dead owner's volume lease bars the open for its 125 s TTL, so the first
+	// claim that can succeed is near 155 s after the stop, or 245 s if it misses
+	// one retry. 8 min still covers that and a boot.
 	recoveryBudget = 8 * time.Minute
+
+	// recoveryRefusalHold outlasts the latest claim a reconciler that ignored the
+	// storage fault could make (a held-lease retry near 245 s after the stop,
+	// with the 125 s lease TTL), plus its launch.
+	recoveryRefusalHold = 6 * time.Minute
 
 	// How long the guest is given to notice its storage has gone and pause.
 	// Generous because nothing about it is prompt: viperblock serves what it
@@ -204,10 +208,9 @@ func runInstanceRecoveryRefusesStorageFault(t *testing.T, fix *Fixture) {
 	fix.Cluster.WaitNATSPeers(t, 1, harness.WithTimeout(60*time.Second),
 		harness.WithPoll(2*time.Second), harness.WithSkipNodes(victim.Name))
 
-	// Long enough that a reconciler which was going to move it would have. Two
-	// stale passes plus a lease TTL is about a minute; this is four.
-	harness.Step(t, "hold for %s and assert no survivor claims it", 4*time.Minute)
-	deadline := time.Now().Add(4 * time.Minute)
+	// Long enough that a reconciler which was going to move it would have.
+	harness.Step(t, "hold for %s and assert no survivor claims it", recoveryRefusalHold)
+	deadline := time.Now().Add(recoveryRefusalHold)
 	for time.Now().Before(deadline) {
 		hosting := harness.InstanceHostingNodes(t, fix.Cluster, instanceID, []string{victim.Name})
 		require.Emptyf(t, hosting,

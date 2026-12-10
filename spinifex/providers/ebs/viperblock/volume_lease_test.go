@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -526,7 +527,7 @@ func TestVolumeLease_ValidityIsBoundedBelowTheServerTTL(t *testing.T) {
 		"a renewal that comes due after validity lapses can never confirm one in time")
 	require.Less(t, volumeLeaseCheckInterval, volumeLeaseValidity-volumeLeaseRenewInterval,
 		"validity has to be tested at least once between a missed renewal and the deadline it enforces")
-	require.Equal(t, volumeLeaseTTL, volumeLeaseValidity+volumeLeaseAcquireMargin,
+	require.GreaterOrEqual(t, volumeLeaseTTL, volumeLeaseValidity+volumeLeaseAcquireMargin,
 		"the margin between validity and the server TTL is the whole reason a holder stops before its successor starts")
 }
 
@@ -776,4 +777,128 @@ func TestVolumeLease_UnreachableStoreIsRetryable(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLeaseStoreUnavailable,
 		"a store that cannot answer must be reported as retryable, not as a refusal")
 	assert.NotErrorIs(t, err, errVolumeLeaseHeld)
+}
+
+// TestVolumeLease_OpeningAnOlderBucketRaisesItsTTL: a bucket keeps the TTL it
+// was created with, so the holder raises it in place at startup and never
+// trusts the constant. A TTL an older build writes back is raised at the next.
+func TestVolumeLease_OpeningAnOlderBucketRaisesItsTTL(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	nc, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	_, err = js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: volumeLeaseBucket, TTL: 45 * time.Second, History: 1})
+	require.NoError(t, err)
+
+	_, err = newVolumeLeases(t.Context(), nc, "node-a")
+	require.NoError(t, err)
+	require.Equal(t, volumeLeaseTTL, leaseBucketTTL(t, js), "opening the bucket did not raise its TTL")
+
+	setLeaseBucketTTL(t, js, 45*time.Second)
+	_, err = newVolumeLeases(t.Context(), nc, "node-a")
+	require.NoError(t, err)
+	assert.Equal(t, volumeLeaseTTL, leaseBucketTTL(t, js), "a restart did not raise a TTL written back to 45 s")
+}
+
+func leaseBucketTTL(t *testing.T, js jetstream.JetStream) time.Duration {
+	t.Helper()
+	s, err := js.Stream(t.Context(), volumeLeaseStream)
+	require.NoError(t, err)
+	return s.CachedInfo().Config.MaxAge
+}
+
+func setLeaseBucketTTL(t *testing.T, js jetstream.JetStream, ttl time.Duration) {
+	t.Helper()
+	s, err := js.Stream(t.Context(), volumeLeaseStream)
+	require.NoError(t, err)
+	cfg := s.CachedInfo().Config
+	cfg.MaxAge = ttl
+	_, err = js.UpdateStream(t.Context(), cfg)
+	require.NoError(t, err)
+}
+
+// refusingStreams refuses every stream update, as a server that cannot apply
+// the TTL raise does.
+type refusingStreams struct{ jetstream.JetStream }
+
+func (refusingStreams) UpdateStream(context.Context, jetstream.StreamConfig) (jetstream.Stream, error) {
+	return nil, errors.New("refused")
+}
+
+// TestVolumeLease_AShortBucketTTLFencesTheHolderBeforeTheServerRegrants: the
+// raise is refused and the bucket keeps 30 s, so a holder that kept its 40 s
+// would write for 10 s after the server may give the volume to another node.
+func TestVolumeLease_AShortBucketTTLFencesTheHolderBeforeTheServerRegrants(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	nc, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	_, err = js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: volumeLeaseBucket, TTL: 30 * time.Second, History: 1})
+	require.NoError(t, err)
+
+	leases := &volumeLeases{owner: "node-a", held: map[string]*volumeLease{}, streams: refusingStreams{js}}
+	kv, err := js.KeyValue(t.Context(), volumeLeaseBucket)
+	require.NoError(t, err)
+	leases.kv = &leaderReadKV{KeyValue: kv, nc: nc}
+	require.NoError(t, leases.syncTTL(t.Context(), true))
+	require.Equal(t, 30*time.Second, leaseBucketTTL(t, js), "the refused raise changed the bucket")
+	lost := make(chan leaseLossKind, 1)
+	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
+	start := time.Now()
+	clock := &fakeClock{now: start}
+	leases.now = clock.Now
+
+	lease, err := leases.acquire(t.Context(), "vol-shortttl")
+	require.NoError(t, err)
+	stopRenewals(lease)
+	leases.kv = &stalledLeaderKV{KeyValue: leases.kv}
+	leases.kv.(*stalledLeaderKV).stalled.Store(true)
+
+	clock.set(start.Add(30*time.Second - volumeLeaseAcquireMargin - time.Second))
+	require.False(t, lease.expiredLocally(), "the holder gave the lease up before the server's TTL less the margin")
+	require.True(t, lease.renew(t.Context()))
+	clock.set(start.Add(30*time.Second - volumeLeaseAcquireMargin))
+	require.False(t, lease.renew(t.Context()), "the holder kept writing past the bucket's TTL less the margin")
+	select {
+	case kind := <-lost:
+		assert.Equal(t, leaseLostStalled, kind)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease was not surrendered")
+	}
+}
+
+// stalledLeaderKV times out every conditional update while stalled, and
+// stores nothing.
+type stalledLeaderKV struct {
+	jetstream.KeyValue
+
+	stalled atomic.Bool
+}
+
+func (k *stalledLeaderKV) Update(ctx context.Context, key string, value []byte, revision uint64) (uint64, error) {
+	if k.stalled.Load() {
+		return 0, context.DeadlineExceeded
+	}
+	return k.KeyValue.Update(ctx, key, value, revision)
+}
+
+// TestVolumeLease_ValidityNeverPassesTheTTLTheServerReported: a holder that
+// kept writing past the server's own TTL would overlap the next opener.
+func TestVolumeLease_ValidityNeverPassesTheTTLTheServerReported(t *testing.T) {
+	t.Parallel()
+
+	leases := &volumeLeases{}
+	assert.Equal(t, volumeLeaseValidity, leases.validity(), "an unknown TTL leaves the constant")
+	leases.ttl.Store(int64(30 * time.Second))
+	assert.Equal(t, 30*time.Second-volumeLeaseAcquireMargin, leases.validity())
+	leases.ttl.Store(int64(volumeLeaseTTL))
+	assert.Equal(t, volumeLeaseValidity, leases.validity())
 }

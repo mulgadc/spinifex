@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -109,7 +110,7 @@ func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyVa
 		return nil, fmt.Errorf("cluster CA %s holds no certificate", env.CAPath)
 	}
 	local := &http.Client{Timeout: migrationJobHTTPTimeout, Transport: &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, MaxIdleConnsPerHost: 32}}
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}, MaxIdleConnsPerHost: 32}}
 	remote := &http.Client{Timeout: migrationJobHTTPTimeout, Transport: &http.Transport{MaxIdleConnsPerHost: 32}}
 	cache := issuer.NewCache(svc.Issuer, svc.Sessions, svc, nil)
 	return &run.Service{

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
 	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
@@ -186,7 +187,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		CAPath:          d.config.NATS.CACert,
 		CAPEM:           caPEM,
 		HTTP: &http.Client{Timeout: migrationCopyCallTimeout, Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, MaxIdleConnsPerHost: 32}},
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}, MaxIdleConnsPerHost: 32}},
 		AWSHTTP: &http.Client{Timeout: migrationCopyCallTimeout, Transport: &http.Transport{MaxIdleConnsPerHost: 32}},
 	}
 	return &run.Executor{

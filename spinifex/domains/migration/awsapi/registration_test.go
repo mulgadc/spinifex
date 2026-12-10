@@ -76,8 +76,8 @@ func TestDispatch_CreateConnection(t *testing.T) {
 	w, err := invoke(t, awsapi.Deps{Connections: f}, "CreateConnection", `{"Name":"aws-account","ClientToken":"t"}`, false)
 	require.NoError(t, err)
 	var out struct {
-		Connection   awsapi.Connection `json:"Connection"`
-		TemplateBody string            `json:"TemplateBody"`
+		Connection   awsapi.Connection          `json:"Connection"`
+		TemplateBody string                     `json:"TemplateBody"`
 		Parameters   []awsapi.TemplateParameter `json:"Parameters"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))

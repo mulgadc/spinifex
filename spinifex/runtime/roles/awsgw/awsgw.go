@@ -58,6 +58,7 @@ import (
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/foundation/lifecycle/reconciler"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
@@ -296,6 +297,14 @@ func launchService(config *config.ClusterConfig) error {
 
 	// DeleteUser and DeleteRole revoke the deleted principal's sessions through STS.
 	iamService.SetSessionRevoker(stsService)
+
+	// External OIDC issuers share one verified resolver; EKS issuers stay offline.
+	controlHosts := externalOIDCControlHosts(config)
+	localOIDC := iamdomain.LocalOIDC{Clusters: jwksResolver, Hosts: controlHosts}
+	externalOIDC := oidcdiscovery.New(externalOIDCConfig(controlHosts, externalOIDCHostAddrs(config)))
+	startExternalOIDCHostRefresh(janitorCtx, externalOIDC)
+	iamService.SetOIDCIssuers(localOIDC, externalOIDC)
+	stsService.SetExternalOIDC(localOIDC, externalOIDC, 0)
 
 	// Janitor sweeps expired session credentials.
 	go stsService.RunJanitor(janitorCtx)

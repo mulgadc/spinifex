@@ -216,6 +216,10 @@ func (s *stubIAMService) ListInstanceProfileTags(_ string, _ *iam.ListInstancePr
 func (s *stubIAMService) TagOpenIDConnectProvider(_ string, _ *iam.TagOpenIDConnectProviderInput) (*iam.TagOpenIDConnectProviderOutput, error) {
 	return &iam.TagOpenIDConnectProviderOutput{}, nil
 }
+func (s *stubIAMService) UpdateOpenIDConnectProviderThumbprint(_ string, _ *iam.UpdateOpenIDConnectProviderThumbprintInput) (*iam.UpdateOpenIDConnectProviderThumbprintOutput, error) {
+	return &iam.UpdateOpenIDConnectProviderThumbprintOutput{}, nil
+}
+
 func (s *stubIAMService) UntagOpenIDConnectProvider(_ string, _ *iam.UntagOpenIDConnectProviderInput) (*iam.UntagOpenIDConnectProviderOutput, error) {
 	return &iam.UntagOpenIDConnectProviderOutput{}, nil
 }

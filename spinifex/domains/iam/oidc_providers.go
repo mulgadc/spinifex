@@ -20,6 +20,7 @@ import (
 
 	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 )
 
@@ -86,7 +87,7 @@ func OIDCProviderHostPathFromURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("parse url: %w", err)
+		return "", errors.New("url is not a valid URL")
 	}
 	if u.Scheme != "https" {
 		return "", fmt.Errorf("url scheme must be https, got %q", u.Scheme)
@@ -118,6 +119,9 @@ const (
 	eksIssuerSegCluster   = 4
 )
 
+// maxOIDCThumbprints is the AWS limit on a provider's thumbprint list.
+const maxOIDCThumbprints = 5
+
 // ParseEKSIssuerURL extracts (accountID, clusterName) from a spinifex EKS OIDC issuer URL:
 //
 //	https://{gateway-host}/oidc/eks/{region}/{accountID}/{clusterName}
@@ -127,7 +131,7 @@ const (
 func ParseEKSIssuerURL(issuer string) (accountID, clusterName string, err error) {
 	u, err := url.Parse(issuer)
 	if err != nil {
-		return "", "", fmt.Errorf("parse issuer URL: %w", err)
+		return "", "", errors.New("issuer URL is not a valid URL")
 	}
 	if u.Scheme != "https" {
 		return "", "", errors.New("issuer URL must use https scheme")
@@ -177,11 +181,27 @@ func validateOIDCProviderLists(clientIDs, thumbprints []*string) error {
 		violations = append(violations, "Value at 'clientIDList' failed to satisfy constraint: Member must satisfy constraint: "+
 			"[Member must have length less than or equal to 255, Member must have length greater than or equal to 1]")
 	}
+	if len(thumbprints) > maxOIDCThumbprints {
+		violations = append(violations, "Value at 'thumbprintList' failed to satisfy constraint: "+
+			"Member must have length less than or equal to 5")
+	}
 	if slices.ContainsFunc(thumbprints, outside(40, 40)) {
 		violations = append(violations, "Value at 'thumbprintList' failed to satisfy constraint: Member must satisfy constraint: "+
 			"[Member must have length less than or equal to 40, Member must have length greater than or equal to 40]")
 	}
 	return validationError(violations)
+}
+
+// validateOIDCThumbprintHex refuses a pin that is not hex. TLS ignores such a
+// pin, so storing one would silently drop trust.
+func validateOIDCThumbprintHex(thumbprints []string) error {
+	for _, t := range thumbprints {
+		if _, err := hex.DecodeString(t); err != nil {
+			return awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
+				"Thumbprint list contains a value that is not a 40-character hexadecimal SHA-1 thumbprint.")
+		}
+	}
+	return nil
 }
 
 func (s *IAMServiceImpl) CreateOpenIDConnectProvider(accountID string, input *iam.CreateOpenIDConnectProviderInput) (*iam.CreateOpenIDConnectProviderOutput, error) {
@@ -191,25 +211,21 @@ func (s *IAMServiceImpl) CreateOpenIDConnectProvider(accountID string, input *ia
 	}
 	issuer := aws.StringValue(input.Url)
 	if err := validateOIDCProviderURL(issuer); err != nil {
-		slog.Debug("CreateOpenIDConnectProvider: invalid Url", "url", issuer, "err", err)
+		slog.Debug("CreateOpenIDConnectProvider: invalid Url", "host", oidcdiscovery.LogHost(issuer), "err", err)
 		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput, "The specified value for url is invalid: %v", err)
 	}
-	// STS verifies tokens only from Spinifex EKS issuers, so refuse any other
-	// issuer here rather than accept one whose every login would fail.
-	if _, _, err := ParseEKSIssuerURL(issuer); err != nil {
-		slog.Debug("CreateOpenIDConnectProvider: issuer not cluster-local", "url", issuer, "err", err)
-		return nil, awserrors.Errorf(awserrors.ErrorIAMInvalidInput,
-			"The specified value for url is invalid: only Spinifex EKS cluster issuers are supported, because tokens from other issuers cannot be verified: %v", err)
-	}
-
 	if err := validateTags(input.Tags, exactKeys); err != nil {
+		return nil, err
+	}
+	thumbprints, err := s.checkOIDCProviderIssuer(ctx, issuer, awsStrings(input.ClientIDList), awsStrings(input.ThumbprintList))
+	if err != nil {
 		return nil, err
 	}
 
 	record := OIDCProviderRecord{
 		Url:            issuer,
 		ClientIDList:   awsStrings(input.ClientIDList),
-		ThumbprintList: awsStrings(input.ThumbprintList),
+		ThumbprintList: thumbprints,
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 		Tags:           copyTags(input.Tags),
 	}
@@ -333,6 +349,34 @@ func (s *IAMServiceImpl) DeleteOpenIDConnectProvider(accountID string, input *ia
 
 	slog.Info("IAM OIDC provider deleted", "accountID", accountID, "arn", arn)
 	return &iam.DeleteOpenIDConnectProviderOutput{}, nil
+}
+
+// UpdateOpenIDConnectProviderThumbprint replaces a provider's thumbprint list.
+// Exchanges after the update trust only the new list.
+func (s *IAMServiceImpl) UpdateOpenIDConnectProviderThumbprint(accountID string, input *iam.UpdateOpenIDConnectProviderThumbprintInput) (*iam.UpdateOpenIDConnectProviderThumbprintOutput, error) {
+	if err := validateOIDCProviderLists(nil, input.ThumbprintList); err != nil {
+		return nil, err
+	}
+	thumbprints := awsStrings(input.ThumbprintList)
+	if err := validateOIDCThumbprintHex(thumbprints); err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	arn := aws.StringValue(input.OpenIDConnectProviderArn)
+	// Only the caller's own provider ARN names a provider this call may change.
+	if hostPath, err := OIDCProviderHostPathFromARN(arn); err != nil || arn != OIDCProviderARN(accountID, hostPath) {
+		return nil, oidcProviderNotFound(arn)
+	}
+	err := s.updateOIDCProviderCAS(ctx, accountID, arn, func(record *OIDCProviderRecord) (bool, error) {
+		record.ThumbprintList = thumbprints
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	slog.Info("IAM OIDC provider thumbprints updated", "accountID", accountID, "arn", arn, "count", len(thumbprints))
+	return &iam.UpdateOpenIDConnectProviderThumbprintOutput{}, nil
 }
 
 // TagOpenIDConnectProvider upserts tags on an OIDC provider.

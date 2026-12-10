@@ -2,6 +2,7 @@ package sts
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/sts"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -262,4 +264,130 @@ func TestEvalWebIdentity_DenialReasons(t *testing.T) {
 			assert.Equal(t, awserrors.ErrorAccessDenied, err.Error())
 		})
 	}
+}
+
+// :oaud matches the verified aud claim even when :aud is mapped from azp,
+// and an explicit Deny on :oaud wins over a matching Allow.
+func TestEvalWebIdentity_OriginalAudience(t *testing.T) {
+	t.Parallel()
+	awsKey := strings.TrimPrefix(testIRSAIssuer, "https://")
+	identity := irsaIdentity()
+	identity.audience = []string{"client-azp"}
+	identity.rawAudience = []string{"raw-aud"}
+	identity.external = true
+
+	require.NoError(t, evalTrustPolicyForWebIdentity(irsaPolicy(fmt.Sprintf(`{"StringEquals":{%q:"raw-aud"}}`, awsKey+":oaud")), identity))
+	require.Error(t, evalTrustPolicyForWebIdentity(irsaPolicy(fmt.Sprintf(`{"StringEquals":{%q:"client-azp"}}`, awsKey+":oaud")), identity),
+		":oaud does not match the mapped audience")
+
+	policy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Principal":{"Federated":%q},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{%q:"client-azp"}}},
+		{"Effect":"Deny","Principal":{"Federated":%q},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringLike":{%q:"raw-*"}}}
+	]}`, testIRSAFedARN, awsKey+":aud", testIRSAFedARN, awsKey+":oaud")
+	err := evalTrustPolicyForWebIdentity(policy, identity)
+	require.Error(t, err)
+	var denied *trustPolicyDeniedError
+	require.ErrorAs(t, err, &denied)
+	assert.Equal(t, denyReasonExplicitDeny, denied.reason)
+}
+
+// On the cluster path :oaud is an unsupported key, so an Allow that needs it
+// grants nothing.
+func TestEvalWebIdentity_OriginalAudienceClusterPath(t *testing.T) {
+	t.Parallel()
+	awsKey := strings.TrimPrefix(testIRSAIssuer, "https://")
+	identity := irsaIdentity()
+	identity.rawAudience = []string{"sts.amazonaws.com"}
+
+	err := evalTrustPolicyForWebIdentity(irsaPolicy(fmt.Sprintf(`{"StringEquals":{%q:"sts.amazonaws.com"}}`, awsKey+":oaud")), identity)
+	var denied *trustPolicyDeniedError
+	require.ErrorAs(t, err, &denied)
+	assert.Equal(t, denyReasonCondUnsupport, denied.reason)
+}
+
+// A stored GitHub Actions statement with no limiting :sub grants nothing,
+// even when its other conditions match.
+func TestEvalWebIdentity_SharedIssuerNeedsSubject(t *testing.T) {
+	t.Parallel()
+	const host = iamdomain.GitHubActionsIssuerHost
+	fedARN := "arn:aws:iam::000000000001:oidc-provider/" + host
+	identity := webIdentityContext{
+		federatedPrincipalARN: fedARN,
+		issuer:                "https://" + host,
+		subject:               "repo:attacker/any:ref:refs/heads/main",
+		audience:              []string{"sts.amazonaws.com"},
+		rawAudience:           []string{"sts.amazonaws.com"},
+	}
+	policyFor := func(cond string) string {
+		return fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":%q},"Action":"sts:AssumeRoleWithWebIdentity","Condition":%s}]}`, fedARN, cond)
+	}
+	for name, cond := range map[string]string{
+		"aud only":       fmt.Sprintf(`{"StringEquals":{%q:"sts.amazonaws.com"}}`, host+":aud"),
+		"sub wildcard":   fmt.Sprintf(`{"StringLike":{%q:"*"}}`, host+":sub"),
+		"sub wildcard ?": fmt.Sprintf(`{"StringLike":{%q:["repo:attacker/*","?*"]}}`, host+":sub"),
+	} {
+		err := evalTrustPolicyForWebIdentity(policyFor(cond), identity)
+		var denied *trustPolicyDeniedError
+		require.ErrorAs(t, err, &denied, name)
+		assert.Equal(t, denyReasonSubjectOpen, denied.reason, name)
+	}
+	require.NoError(t, evalTrustPolicyForWebIdentity(policyFor(fmt.Sprintf(`{"StringLike":{%q:"repo:attacker/*"}}`, host+":sub")), identity))
+}
+
+// countingClusters counts every cluster read.
+type countingClusters struct{ reads int }
+
+func (c *countingClusters) LookupClusterOIDCIssuer(context.Context, string, string) (string, bool, error) {
+	c.reads++
+	return "", false, nil
+}
+
+func (c *countingClusters) LookupClusterJWKS(context.Context, string, string) ([]byte, bool, error) {
+	c.reads++
+	return nil, false, nil
+}
+
+// refusingResolver fails the test if an external fetch starts.
+type refusingResolver struct{ t *testing.T }
+
+func (r refusingResolver) Resolve(context.Context, string, []string) (*oidcdiscovery.Provider, error) {
+	r.t.Error("an unregistered issuer started an external fetch")
+	return nil, oidcdiscovery.ErrUnreachable
+}
+
+// An issuer that the role account has not registered is refused before any
+// cluster read or fetch, and the log names only its host.
+func TestAssumeRoleWithWebIdentity_UnregisteredIssuerLogsHostOnly(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	svc, _ := newTestSetup(t)
+	f := newWebIdentityFixture(t, svc, testCallerAccountID)
+	role := createRoleForFixture(t, svc, testCallerAccountID, "unregistered-issuer", fmt.Sprintf(
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":%q},"Action":"sts:AssumeRoleWithWebIdentity"}]}`, f.federatedARN))
+	clusters := &countingClusters{}
+	svc.SetExternalOIDC(iamdomain.LocalOIDC{Clusters: clusters}, refusingResolver{t: t}, 0)
+
+	for _, iss := range []string{
+		"https://user:pw-secret@idp.unregistered.test/t?X-Amz-Signature=sig-secret",
+		fmt.Sprintf("https://gw.%s/oidc/eks/%s/%s/unregistered", testWebSuffix, testWebRegion, testCallerAccountID),
+	} {
+		claims := f.defaultClaims()
+		claims["iss"] = iss
+		_, err := svc.AssumeRoleWithWebIdentity(&sts.AssumeRoleWithWebIdentityInput{
+			RoleArn:          role.Arn,
+			RoleSessionName:  aws.String("sess"),
+			WebIdentityToken: aws.String(f.signToken(claims)),
+		})
+		require.Error(t, err)
+		assert.Equal(t, awserrors.ErrorInvalidIdentityToken, err.Error())
+	}
+	assert.Zero(t, clusters.reads, "no cluster state is read for an unregistered issuer")
+
+	logged := buf.String()
+	assert.Contains(t, logged, "issuer_host=idp.unregistered.test")
+	assert.NotContains(t, logged, "secret")
+	assert.NotContains(t, logged, "Signature")
 }

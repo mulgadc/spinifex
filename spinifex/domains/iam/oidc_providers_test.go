@@ -281,3 +281,55 @@ func TestCreateOpenIDConnectProvider_ListEntryLengths(t *testing.T) {
 		t.Fatalf("entries at the length bounds: %v", err)
 	}
 }
+
+func TestUpdateOpenIDConnectProviderThumbprint(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	oldPin, newPin := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	out, err := svc.CreateOpenIDConnectProvider(testAccountID, &iam.CreateOpenIDConnectProviderInput{
+		Url:            aws.String(testIssuer),
+		ClientIDList:   aws.StringSlice([]string{"sts.amazonaws.com"}),
+		ThumbprintList: aws.StringSlice([]string{oldPin}),
+	})
+	require.NoError(t, err)
+	arn := out.OpenIDConnectProviderArn
+	update := func(pins ...string) error {
+		_, err := svc.UpdateOpenIDConnectProviderThumbprint(testAccountID, &iam.UpdateOpenIDConnectProviderThumbprintInput{
+			OpenIDConnectProviderArn: arn, ThumbprintList: aws.StringSlice(pins),
+		})
+		return err
+	}
+	pins := func() []string {
+		got, err := svc.GetOpenIDConnectProvider(testAccountID, &iam.GetOpenIDConnectProviderInput{OpenIDConnectProviderArn: arn})
+		require.NoError(t, err)
+		return aws.StringValueSlice(got.ThumbprintList)
+	}
+
+	require.NoError(t, update(oldPin, newPin))
+	assert.Equal(t, []string{oldPin, newPin}, pins(), "overlap holds both pins")
+	require.NoError(t, update(newPin))
+	assert.Equal(t, []string{newPin}, pins(), "the update replaces the list")
+
+	nonHex := strings.Repeat("g", 40)
+	requireIAMError(t, update(oldPin, nonHex), awserrors.ErrorIAMInvalidInput,
+		"Thumbprint list contains a value that is not a 40-character hexadecimal SHA-1 thumbprint.")
+	six := []string{oldPin, newPin, strings.Repeat("c", 40), strings.Repeat("d", 40), strings.Repeat("e", 40), strings.Repeat("f", 40)}
+	requireIAMError(t, update(six...), awserrors.ErrorValidationError,
+		"1 validation error detected: Value at 'thumbprintList' failed to satisfy constraint: Member must have length less than or equal to 5")
+	assert.Equal(t, []string{newPin}, pins(), "a refused update leaves the pins unchanged")
+
+	_, err = svc.UpdateOpenIDConnectProviderThumbprint(testAccountID, &iam.UpdateOpenIDConnectProviderThumbprintInput{
+		OpenIDConnectProviderArn: aws.String(OIDCProviderARN(testAccountID, "missing.example.com")),
+		ThumbprintList:           aws.StringSlice([]string{newPin}),
+	})
+	require.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIAMNoSuchEntity), "unknown provider: %v", err)
+
+	hostPath, err := OIDCProviderHostPathFromARN(aws.StringValue(arn))
+	require.NoError(t, err)
+	_, err = svc.UpdateOpenIDConnectProviderThumbprint(testAccountID, &iam.UpdateOpenIDConnectProviderThumbprintInput{
+		OpenIDConnectProviderArn: aws.String(OIDCProviderARN("999999999999", hostPath)),
+		ThumbprintList:           aws.StringSlice([]string{oldPin}),
+	})
+	require.True(t, awserrors.IsErrorCode(err, awserrors.ErrorIAMNoSuchEntity), "another account's ARN: %v", err)
+	assert.Equal(t, []string{newPin}, pins(), "an ARN for another account leaves the pins unchanged")
+}

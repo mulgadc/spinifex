@@ -19,24 +19,25 @@ func TestDescribeInclude(t *testing.T) {
 	cases := []struct {
 		name     string
 		handler  describeHandler
+		list     string
 		valid    []string
 		wantCode string
 		wantMsg  string
 	}{
-		{"DescribeClusters", DescribeClusters, []string{"ATTACHMENTS", "CONFIGURATIONS", "SETTINGS", "STATISTICS", "TAGS"},
+		{"DescribeClusters", DescribeClusters, "clusters", []string{"ATTACHMENTS", "CONFIGURATIONS", "SETTINGS", "STATISTICS", "TAGS"},
 			awserrors.ErrorECSInvalidParameter, "include should be one of [ATTACHMENTS,CONFIGURATIONS,SETTINGS,STATISTICS,TAGS]"},
-		{"DescribeServices", DescribeServices, []string{"TAGS"},
+		{"DescribeServices", DescribeServices, "services", []string{"TAGS"},
 			awserrors.ErrorECSInvalidParameter, "include should be one of [TAGS]"},
-		{"DescribeTasks", DescribeTasks, []string{"TAGS"},
+		{"DescribeTasks", DescribeTasks, "tasks", []string{"TAGS"},
 			awserrors.ErrorECSInvalidParameter, "include contains an invalid value, should be one of [TAGS]"},
-		{"DescribeContainerInstances", DescribeContainerInstances, []string{"TAGS", "CONTAINER_INSTANCE_HEALTH"},
+		{"DescribeContainerInstances", DescribeContainerInstances, "containerInstances", []string{"TAGS", "CONTAINER_INSTANCE_HEALTH"},
 			awserrors.ErrorECSInvalidParameter, "include should be one of [TAGS,CONTAINER_INSTANCE_HEALTH]"},
-		{"DescribeCapacityProviders", DescribeCapacityProviders, []string{"TAGS"},
+		{"DescribeCapacityProviders", DescribeCapacityProviders, "capacityProviders", []string{"TAGS"},
 			awserrors.ErrorECSClientException, "BOGUS is not a valid value for include. The value must be one of [[TAGS]]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+"/invalid", func(t *testing.T) {
-			_, err := tc.handler(context.Background(), nil, "123456789012", []byte(`{"include":["TAGS","BOGUS"]}`), nil)
+			_, err := tc.handler(context.Background(), nil, "123456789012", []byte(`{"`+tc.list+`":["x"],"include":["TAGS","BOGUS"]}`), nil)
 			code, msg, ok := awserrors.ResolveErrorDetail(err)
 			require.True(t, ok, "err = %v", err)
 			assert.Equal(t, tc.wantCode, code)
@@ -44,7 +45,7 @@ func TestDescribeInclude(t *testing.T) {
 		})
 		for _, v := range tc.valid {
 			t.Run(tc.name+"/"+v, func(t *testing.T) {
-				_, err := tc.handler(context.Background(), nil, "123456789012", []byte(`{"include":["`+v+`"]}`), nil)
+				_, err := tc.handler(context.Background(), nil, "123456789012", []byte(`{"`+tc.list+`":["x"],"include":["`+v+`"]}`), nil)
 				_, _, refused := awserrors.ResolveErrorDetail(err)
 				assert.False(t, refused, "err = %v", err)
 			})

@@ -19,7 +19,6 @@ import type {
   StartAssessmentInput,
   RetryMigrationInput,
   StartMigrationInput,
-  WorkloadCheck,
 } from "./types"
 
 // One method per spinifex-migration action that a console screen calls, with
@@ -84,13 +83,10 @@ export interface MigrationRunActions {
   ) => Promise<DescribeMigrationsOutput>
 }
 
-// Not migration actions: a bundle object is an S3 GetObject on the customer's
-// bucket, and the checks compose existing EC2, ELBv2 and S3 reads.
+// Not a migration action: a bundle object is an S3 GetObject on the
+// customer's bucket.
 export interface WorkloadReads {
   GetBundleObject: (input: { S3Uri: string }) => Promise<BundleObject>
-  VerifyWorkload: (input: {
-    AssessmentId: string
-  }) => Promise<{ Checks: WorkloadCheck[] }>
 }
 
 export type MigrationClient = ConnectionActions &

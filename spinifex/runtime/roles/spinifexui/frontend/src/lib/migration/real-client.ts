@@ -135,7 +135,7 @@ function base64Bytes(text: string): Uint8Array<ArrayBuffer> {
   return bytes
 }
 
-// The generated files and the checks of the migrated workload.
+// The generated files of a migration.
 export const realWorkloadReads: WorkloadReads = {
   GetBundleObject: async ({ S3Uri }) => {
     const file = parseFileUri(S3Uri)
@@ -161,18 +161,5 @@ export const realWorkloadReads: WorkloadReads = {
       FileName: out.FileName,
       Body: new Blob([base64Bytes(out.Body)], { type }),
     }
-  },
-  VerifyWorkload: async ({ AssessmentId }) => {
-    const { Migrations } = await realMigrationActions.DescribeMigrations({})
-    const run = Migrations.find((m) => m.AssessmentId === AssessmentId)
-
-    if (!run) {
-      return { Checks: [] }
-    }
-
-    return await call(
-      "VerifyMigration",
-      JSON.stringify({ MigrationId: run.MigrationId }),
-    )
   },
 }

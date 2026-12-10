@@ -29,7 +29,6 @@ type Jobs interface {
 	GetMigration(ctx context.Context, accountID, id string) (*run.Migration, error)
 	ListMigrations(ctx context.Context, accountID string) ([]run.Migration, error)
 	Project(ctx context.Context, accountID, migrationID string) (map[string][]byte, error)
-	Verify(ctx context.Context, p run.Principal, migrationID string) ([]run.Check, error)
 }
 
 var _ Jobs = (*run.Service)(nil)
@@ -468,27 +467,4 @@ func getMigrationFile(ctx context.Context, d Deps, accountID string, body []byte
 		return nil, awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The migration has no file %s.", name)
 	}
 	return map[string]any{"FileName": name, "Body": b}, nil
-}
-
-func verifyMigration(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
-	var in struct{ MigrationId string }
-	if err := decode(body, &in); err != nil {
-		return nil, err
-	}
-	if err := required("MigrationId", in.MigrationId); err != nil {
-		return nil, err
-	}
-	p, err := principal(ctx, accountID)
-	if err != nil {
-		return nil, err
-	}
-	checks, err := d.Jobs.Verify(ctx, p, in.MigrationId)
-	if err != nil {
-		return nil, err
-	}
-	out := []map[string]string{}
-	for _, c := range checks {
-		out = append(out, map[string]string{"Id": c.ID, "Label": c.Label, "Status": c.Status, "Detail": c.Detail})
-	}
-	return map[string]any{"Checks": out}, nil
 }

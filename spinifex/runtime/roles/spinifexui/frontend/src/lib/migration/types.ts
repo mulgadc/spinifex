@@ -260,15 +260,6 @@ export interface BundleObject {
   Body: Blob
 }
 
-export type CheckStatus = "passed" | "failed" | "pending"
-
-export interface WorkloadCheck {
-  Id: string
-  Label: string
-  Status: CheckStatus
-  Detail: string
-}
-
 export interface SampleVolume {
   SourceVolumeId: string
   SourceSnapshotId: string

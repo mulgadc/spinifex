@@ -40,7 +40,6 @@ export const migrationKeys = {
   results: (id: string, stage: string) =>
     ["migration", "assessments", id, "results", stage] as const,
   migrations: ["migration", "runs"] as const,
-  checks: (id: string) => ["migration", "checks", id] as const,
 }
 
 function newestFirst<T extends { CreatedAt: number }>(items: T[]): T[] {
@@ -185,22 +184,6 @@ export function useAssessmentResults(assessment: Assessment | undefined) {
       } while (nextToken)
 
       return { resources, links }
-    },
-  })
-}
-
-export function useWorkloadChecks(assessmentId: string | undefined) {
-  const client = useMigrationClient()
-
-  return useQuery({
-    queryKey: migrationKeys.checks(assessmentId ?? ""),
-    enabled: assessmentId !== undefined,
-    queryFn: async () => {
-      const { Checks } = await client.VerifyWorkload({
-        AssessmentId: assessmentId ?? "",
-      })
-
-      return Checks
     },
   })
 }

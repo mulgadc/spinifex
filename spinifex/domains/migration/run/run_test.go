@@ -1,7 +1,6 @@
 package run
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,16 +127,6 @@ func TestExecRunnerFailsOnOutputItCannotRead(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read output")
-}
-
-func TestStateFileAttrs(t *testing.T) {
-	raw := `{"resources":[{"type":"aws_instance","name":"web","instances":[{"attributes":{"id":"i-1"}},{"attributes":{"id":"i-2"}}]},{"type":"aws_vpc","name":"v","instances":[{"attributes":{"id":"vpc-1"}}]}]}`
-	var st stateFile
-	require.NoError(t, json.Unmarshal([]byte(raw), &st))
-	in := st.attrs("aws_instance")
-	require.Len(t, in, 2)
-	assert.Equal(t, "i-2", str(in[1], "id"))
-	assert.Empty(t, st.attrs("aws_lb"))
 }
 
 func TestSanitizeName(t *testing.T) {

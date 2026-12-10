@@ -17,7 +17,6 @@ import type {
   ResourceStatus,
   SampleFixture,
   VolumeCopy,
-  WorkloadCheck,
 } from "./types"
 import { isVerdictReady } from "./verdict"
 
@@ -1195,54 +1194,6 @@ export function createMockMigrationClient(
         FileName: "shop-bundle-sample.txt",
         Body: textBlob(bundleSample(fixture)),
       })
-    },
-
-    async VerifyWorkload({ AssessmentId }) {
-      const copied = state.copyTasks
-        .filter((t) => t.AssessmentId === AssessmentId)
-        .map((t) => copyTaskView(t))
-        .some((t) => t.Pass === "initial" && t.Status === "succeeded")
-
-      const status = copied ? "passed" : "pending"
-      const instances = fixture.Resources.filter((r) => r.Kind === "instance")
-      const data = fixture.Volumes.find((v) => !v.Root)
-
-      const checks: WorkloadCheck[] = [
-        {
-          Id: "instances",
-          Label: "Instances run from their copied root volumes",
-          Status: status,
-          Detail: instances.map((i) => i.Name ?? i.AwsId).join(", "),
-        },
-        {
-          Id: "targets",
-          Label: "Load balancer targets are healthy",
-          Status: status,
-          Detail: "3 of 3 targets healthy on port 80",
-        },
-        {
-          Id: "volume",
-          Label: "Data volume is attached",
-          Status: status,
-          Detail: data
-            ? `${data.Name} at ${data.Device} on ${data.InstanceName}`
-            : "",
-        },
-        {
-          Id: "bucket",
-          Label: "Bucket object count matches the source",
-          Status: status,
-          Detail: `${fixture.Bucket.ObjectsTotal} of ${fixture.Bucket.ObjectsTotal} objects in ${fixture.Bucket.TargetBucket}`,
-        },
-        {
-          Id: "http",
-          Label: "The application answers through the load balancer",
-          Status: status,
-          Detail: "HTTP 200 from / and /health",
-        },
-      ]
-
-      return await Promise.resolve({ Checks: checks })
     },
 
     async StartMigration({ AssessmentId, ClientToken }) {

@@ -134,7 +134,7 @@ func TestAssessBlocksARoleWithAPermissionsBoundary(t *testing.T) {
 	assert.Contains(t, r.Differences[0], boundary)
 }
 
-// Verifies: ADR-0021:S8. A trust policy that names an IAM user or role blocks the role.
+// Verifies: ADR-0021:S8. A trust policy that names an IAM identity or another account blocks the role.
 func TestS8_AssessBlocksARoleThatTrustsANamedPrincipal(t *testing.T) {
 	const roleID = "arn:aws:iam::111122223333:role/shop-web"
 	for name, c := range map[string]struct {
@@ -148,6 +148,9 @@ func TestS8_AssessBlocksARoleThatTrustsANamedPrincipal(t *testing.T) {
 		"service":          {`{"Service":"ec2.amazonaws.com"}`, false},
 		"account root":     {`{"AWS":"arn:aws:iam::111122223333:root"}`, false},
 		"account ID":       {`{"AWS":"111122223333"}`, false},
+		"other account ID": {`{"AWS":"999988887777"}`, true},
+		"other root":       {`{"AWS":"arn:aws:iam::999988887777:root"}`, true},
+		"EC2 and other":    {`{"Service":"ec2.amazonaws.com","AWS":"999988887777"}`, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := discovertest.Shop()

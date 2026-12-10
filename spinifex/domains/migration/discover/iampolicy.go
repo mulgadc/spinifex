@@ -85,11 +85,10 @@ type trustStatement struct {
 	Principal json.RawMessage `json:"Principal"`
 }
 
-// namedTrust returns the first IAM user or role principal that an Allow of a
-// trust policy names, or "" when it names none. Spinifex matches such a
-// principal by name, so another identity of the same name could assume the role.
-// Service principals, the account root and "*" are not named principals.
-func namedTrust(doc string) (string, error) {
+// namedTrust returns the first principal of an Allow of a trust policy that
+// is an IAM identity or another account, or "" when there is none. Spinifex
+// matches an IAM identity by name, so another identity could assume the role.
+func namedTrust(doc, sourceAccount string) (string, error) {
 	var d trustDoc
 	if err := json.Unmarshal([]byte(doc), &d); err != nil {
 		return "", fmt.Errorf("trust policy is not valid JSON: %w", err)
@@ -112,7 +111,7 @@ func namedTrust(doc string) (string, error) {
 			return "", fmt.Errorf("trust policy principal is not valid: %w", err)
 		}
 		for _, a := range p.AWS {
-			if !unnamedPrincipal(a) {
+			if !sourcePrincipal(a, sourceAccount) {
 				return a, nil
 			}
 		}
@@ -120,13 +119,17 @@ func namedTrust(doc string) (string, error) {
 	return "", nil
 }
 
-// unnamedPrincipal is true for "*", an account ID and an account root ARN.
-func unnamedPrincipal(a string) bool {
+// sourcePrincipal is true for "*" and for the ID or root ARN of the source account.
+func sourcePrincipal(a, sourceAccount string) bool {
 	if a == "*" {
 		return true
 	}
-	if len(a) == 12 && strings.Trim(a, "0123456789") == "" {
+	if sourceAccount == "" {
+		return false
+	}
+	if a == sourceAccount {
 		return true
 	}
-	return strings.HasPrefix(a, "arn:") && strings.Contains(a, ":iam::") && strings.HasSuffix(a, ":root")
+	part := strings.Split(a, ":")
+	return len(part) == 6 && part[0] == "arn" && part[2] == "iam" && part[4] == sourceAccount && part[5] == "root"
 }

@@ -121,14 +121,14 @@ func Assess(m *Map, t Destination) Summary {
 		}
 		return true
 	}
-	// trustNamesPrincipal sets r to not-supported when its trust policy lets a named IAM user or role assume it.
+	// trustNamesPrincipal sets r to not-supported when its trust policy lets an IAM identity or another account assume it.
 	trustNamesPrincipal := func(r *Resource) bool {
-		p, err := namedTrust(r.Role.AssumeRolePolicy)
+		p, err := namedTrust(r.Role.AssumeRolePolicy, m.Source.AwsAccountID)
 		switch {
 		case err != nil:
 			set(r, StatusNotSupported, err.Error())
 		case p != "":
-			set(r, StatusNotSupported, fmt.Sprintf("trust policy of role %s allows the IAM principal %s; Spinifex matches it by name, so another identity of that name could assume the role", r.Role.RoleName, p))
+			set(r, StatusNotSupported, fmt.Sprintf("trust policy of role %s allows the IAM principal %s; only service principals and the source account are migrated, because Spinifex would match the principal by name", r.Role.RoleName, p))
 		default:
 			return false
 		}

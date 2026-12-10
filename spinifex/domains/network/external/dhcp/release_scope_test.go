@@ -49,6 +49,24 @@ func TestAnOwnerScopedReleaseLeavesAnEIPLeaseAlone(t *testing.T) {
 	assert.NoError(t, err, "the EIP's lease was deleted, so nothing is renewing it")
 }
 
+// The guard must also hold when the release names the very key the Elastic IP
+// lease is stored under, where the lease is found and holds the address.
+func TestAnOwnerReleaseLeavesAnEIPLeaseStoredUnderTheNamedKey(t *testing.T) {
+	fake := dhcp.NewFake()
+	mgr, store, nc := newTestManager(t, "az1", fake, time.Now)
+	ip := seedLeaseFor(t, fake, store, dhcp.PurposeEIP, "eipalloc-1", "192.0.2.50")
+
+	_, err := mgr.Subscribe(nc)
+	require.NoError(t, err)
+	client := dhcp.NewNATSClient(nc, 3*time.Second)
+
+	require.NoError(t, client.RequestReleaseByIP(t.Context(), "wan", ip, "eipalloc-1"))
+
+	assert.Zero(t, fake.ReleaseCount(), "an owner-scoped release sent DHCPRELEASE for an Elastic IP")
+	_, err = store.Get(t.Context(), "eipalloc-1")
+	assert.NoError(t, err, "the EIP's lease was deleted, so nothing is renewing it")
+}
+
 // ReleaseAddress is the address's own owner and names no interface, so it must
 // still be able to give the EIP up.
 func TestAnUnscopedReleaseStillFreesAnEIPLease(t *testing.T) {

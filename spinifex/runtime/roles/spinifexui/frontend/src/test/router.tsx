@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import type { MouseEvent, ReactNode } from "react"
 import { vi } from "vitest"
 
 type RouterModule = typeof import("@tanstack/react-router")
@@ -13,6 +13,7 @@ interface MockLinkProps {
 
 // Renders the href the real router would build: `$param` segments are
 // substituted and percent-encoded once, as the router encodes path params.
+// A click stays in the page, as with the real Link, so happy-dom never loads it.
 function MockLink({ children, className, onClick, params, to }: MockLinkProps) {
   let href = to
 
@@ -21,7 +22,14 @@ function MockLink({ children, className, onClick, params, to }: MockLinkProps) {
   }
 
   return (
-    <a className={className} href={href} onClick={onClick}>
+    <a
+      className={className}
+      href={href}
+      onClick={(event: MouseEvent) => {
+        event.preventDefault()
+        onClick?.()
+      }}
+    >
       {children}
     </a>
   )

@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -100,13 +102,19 @@ func (d *Daemon) describeInstancesFanOut(input *ec2.DescribeInstancesInput, acco
 }
 
 // The same fan-out for a caller that acts on a VM being gone: a named instance
-// is absent only when every node answered, and a partial view is an error.
+// is absent only when every configured node answered under its own identity,
+// and a partial view is an error.
 func (d *Daemon) describeInstancesProven(input *ec2.DescribeInstancesInput, accountID string) (*ec2.DescribeInstancesOutput, error) {
-	expected := 1
-	if d.clusterConfig != nil && len(d.clusterConfig.Nodes) > 0 {
-		expected = len(d.clusterConfig.Nodes)
+	var nodeIDs []string
+	if d.clusterConfig != nil {
+		nodeIDs = slices.Sorted(maps.Keys(d.clusterConfig.Nodes))
 	}
-	out, err := ec2instanceapi.DescribeInstancesChecked(context.Background(), input, d.natsConn, expected, nil, accountID)
+	// With no cluster config there is one daemon, and its one reply is the fleet.
+	expected := 0
+	if len(nodeIDs) == 0 {
+		expected = 1
+	}
+	out, err := ec2instanceapi.DescribeInstancesChecked(context.Background(), input, d.natsConn, expected, nodeIDs, accountID)
 	if awserrors.IsErrorCode(err, awserrors.ErrorInvalidInstanceIDNotFound) {
 		return &ec2.DescribeInstancesOutput{}, nil
 	}

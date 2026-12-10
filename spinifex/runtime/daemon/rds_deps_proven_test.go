@@ -8,31 +8,42 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// provenFleet is a two-node daemon view with the stopped and terminated records
-// empty. Each call of node adds one node that answers the describe fan-out.
-func provenFleet(t *testing.T) (d *Daemon, node func(instanceIDs ...string)) {
+const provenVM = "i-0123456789abcdef0"
+
+// provenFleet is a daemon configured with node-1 and node-2, with the stopped
+// and terminated records empty. Each call of node adds one daemon that answers
+// the describe fan-out under that node ID, holding the named instances.
+func provenFleet(t *testing.T) (d *Daemon, node func(nodeID string, instanceIDs ...string)) {
 	t.Helper()
 	_, nc := testutil.StartTestNATS(t)
-	respond := func(subject string, out *ec2.DescribeInstancesOutput) {
+	respond := func(subject, nodeID string, out *ec2.DescribeInstancesOutput) {
 		t.Helper()
 		payload, err := json.Marshal(out)
 		require.NoError(t, err)
-		_, err = nc.Subscribe(subject, func(msg *nats.Msg) { _ = msg.Respond(payload) })
+		_, err = nc.Subscribe(subject, func(msg *nats.Msg) {
+			reply := nats.NewMsg(msg.Reply)
+			reply.Data = payload
+			if nodeID != "" {
+				reply.Header.Set(natsmsg.NodeIDHeader, nodeID)
+			}
+			_ = msg.RespondMsg(reply)
+		})
 		require.NoError(t, err)
 		require.NoError(t, nc.Flush())
 	}
-	respond("ec2.DescribeStoppedInstances", &ec2.DescribeInstancesOutput{})
-	respond("ec2.DescribeTerminatedInstances", &ec2.DescribeInstancesOutput{})
+	respond("ec2.DescribeStoppedInstances", "", &ec2.DescribeInstancesOutput{})
+	respond("ec2.DescribeTerminatedInstances", "", &ec2.DescribeInstancesOutput{})
 
 	d = &Daemon{natsConn: nc, clusterConfig: &config.ClusterConfig{
 		Nodes: map[string]config.Config{"node-1": {}, "node-2": {}},
 	}}
-	return d, func(instanceIDs ...string) {
+	return d, func(nodeID string, instanceIDs ...string) {
 		t.Helper()
 		out := &ec2.DescribeInstancesOutput{Reservations: []*ec2.Reservation{}}
 		for _, id := range instanceIDs {
@@ -44,47 +55,64 @@ func provenFleet(t *testing.T) (d *Daemon, node func(instanceIDs ...string)) {
 				}},
 			})
 		}
-		respond("ec2.DescribeInstances", out)
+		respond("ec2.DescribeInstances", nodeID, out)
 	}
 }
 
-func describeNamed(id string) *ec2.DescribeInstancesInput {
-	return &ec2.DescribeInstancesInput{InstanceIds: []*string{aws.String(id)}}
+func describeProvenVM(d *Daemon) (*ec2.DescribeInstancesOutput, error) {
+	return d.describeInstancesProven(&ec2.DescribeInstancesInput{InstanceIds: []*string{aws.String(provenVM)}}, testAccountID)
 }
 
 // A stop is called complete on this answer, so a VM is absent only when every
-// node said so. One silent node may be the one that still runs it.
+// configured node said so. A silent node may be the one that still runs it.
 func TestDescribeInstancesProven(t *testing.T) {
 	t.Parallel()
 
-	t.Run("AbsentWhenEveryNodeAnswers", func(t *testing.T) {
+	t.Run("AbsentWhenEveryConfiguredNodeAnswers", func(t *testing.T) {
 		t.Parallel()
 		d, node := provenFleet(t)
-		node()
-		node()
+		node("node-1")
+		node("node-2")
 
-		out, err := d.describeInstancesProven(describeNamed("i-0123456789abcdef0"), testAccountID)
+		out, err := describeProvenVM(d)
 		require.NoError(t, err)
 		assert.Empty(t, out.Reservations)
 	})
 
-	t.Run("AnErrorWhenANodeIsSilent", func(t *testing.T) {
+	t.Run("AnErrorWhenAConfiguredNodeIsSilent", func(t *testing.T) {
 		t.Parallel()
 		d, node := provenFleet(t)
-		node()
+		node("node-1")
 
-		_, err := d.describeInstancesProven(describeNamed("i-0123456789abcdef0"), testAccountID)
+		_, err := describeProvenVM(d)
 		require.Error(t, err, "the silent node may hold the VM")
 	})
 
-	t.Run("AFoundVMNeedsNoCompleteView", func(t *testing.T) {
+	// Two replies arrive for two configured nodes, but one is from a daemon the
+	// cluster does not list, so it cannot answer for the silent node-2.
+	t.Run("AnUnconfiguredReplyDoesNotStandInForASilentNode", func(t *testing.T) {
 		t.Parallel()
 		d, node := provenFleet(t)
-		node("i-0123456789abcdef0")
+		node("node-1")
+		node("node-9")
 
-		out, err := d.describeInstancesProven(describeNamed("i-0123456789abcdef0"), testAccountID)
-		require.NoError(t, err)
-		require.Len(t, out.Reservations, 1)
-		assert.Equal(t, ec2.InstanceStateNameStopping, aws.StringValue(out.Reservations[0].Instances[0].State.Name))
+		_, err := describeProvenVM(d)
+		require.Error(t, err)
 	})
+
+	for name, secondNode := range map[string]bool{"WithTheOtherNodeSilent": false, "WithTheOtherNodeAnswering": true} {
+		t.Run("AFoundVMIsReturned"+name, func(t *testing.T) {
+			t.Parallel()
+			d, node := provenFleet(t)
+			node("node-1", provenVM)
+			if secondNode {
+				node("node-2")
+			}
+
+			out, err := describeProvenVM(d)
+			require.NoError(t, err)
+			require.Len(t, out.Reservations, 1)
+			assert.Equal(t, ec2.InstanceStateNameStopping, aws.StringValue(out.Reservations[0].Instances[0].State.Name))
+		})
+	}
 }

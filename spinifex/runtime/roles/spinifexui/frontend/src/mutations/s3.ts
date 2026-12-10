@@ -1,4 +1,5 @@
 import {
+  CopyObjectCommand,
   type CORSRule,
   CreateBucketCommand,
   DeleteBucketCommand,
@@ -34,6 +35,45 @@ export function useCreateBucket() {
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: ["s3", "buckets"],
+      })
+    },
+  })
+}
+
+// The x-amz-copy-source header names "<bucket>/<key>" URL-encoded. Each key
+// segment is encoded alone, so "/" stays a separator and "?" stays in the key.
+export function copySource(bucket: string, key: string): string {
+  return `${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`
+}
+
+export interface CopyObjectInput {
+  bucket: string
+  key: string
+  // The source ETag the console read; S3 refuses the copy if it changed.
+  etag: string
+  destinationBucket: string
+  destinationKey: string
+}
+
+// Copies one object and keeps its metadata, as the default COPY directive
+// does. Resolves after the destination's listing is refreshed.
+export function useCopyObject() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (input: CopyObjectInput) =>
+      await getS3Client().send(
+        new CopyObjectCommand({
+          Bucket: input.destinationBucket,
+          Key: input.destinationKey,
+          CopySource: copySource(input.bucket, input.key),
+          CopySourceIfMatch: input.etag,
+        }),
+      ),
+    // A copy that timed out at the proxy can still have written the object.
+    onSettled: async (_data, _error, input) => {
+      await queryClient.invalidateQueries({
+        queryKey: ["s3", "buckets", input.destinationBucket],
       })
     },
   })

@@ -18,7 +18,9 @@ import {
 } from "@/queries/s3"
 
 import {
+  copySource,
   downloadObject,
+  useCopyObject,
   useCreateBucket,
   useDeleteBucket,
   useDeleteBucketCors,
@@ -56,6 +58,60 @@ describe("useCreateBucket", () => {
     expect(
       queryClient.getQueryState(s3BucketsQueryOptions.queryKey)?.isInvalidated,
     ).toBeTruthy()
+  })
+})
+
+describe("copySource", () => {
+  it("encodes each key segment once and keeps the separators", () => {
+    expect(copySource("src", "a b/c+d%e?f#g/é.txt")).toBe(
+      "src/a%20b/c%2Bd%25e%3Ff%23g/%C3%A9.txt",
+    )
+  })
+})
+
+describe("useCopyObject", () => {
+  const input = {
+    bucket: "src",
+    key: "dir/a b.txt",
+    etag: '"abc"',
+    destinationBucket: "dst",
+    destinationKey: "copy/a b.txt",
+  }
+
+  it("copies with the source ETag condition and the default directive", async () => {
+    mockSend.mockClear()
+    const { result } = renderMutationHook(() => useCopyObject())
+
+    result.current.mutate(input)
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBeTruthy()
+    })
+    expect(mockSend.mock.calls[0]?.[0].constructor.name).toBe(
+      "CopyObjectCommand",
+    )
+    expect(mockSend.mock.calls[0]?.[0].input).toStrictEqual({
+      Bucket: "dst",
+      Key: "copy/a b.txt",
+      CopySource: "src/dir/a%20b.txt",
+      CopySourceIfMatch: '"abc"',
+    })
+  })
+
+  it("marks the destination listing stale when the copy fails", async () => {
+    mockSend.mockClear()
+    mockSend.mockRejectedValueOnce(new Error("timed out"))
+    const queryClient = createTestQueryClient()
+    const key = s3BucketObjectsQueryOptions("dst", "").queryKey
+    queryClient.setQueryData(key, { $metadata: {} })
+    const { result } = renderMutationHook(() => useCopyObject(), queryClient)
+
+    result.current.mutate(input)
+
+    await waitFor(() => {
+      expect(result.current.isError).toBeTruthy()
+    })
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBeTruthy()
   })
 })
 

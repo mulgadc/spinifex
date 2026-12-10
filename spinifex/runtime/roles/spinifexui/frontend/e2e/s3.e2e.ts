@@ -748,3 +748,104 @@ test.describe("object versions", () => {
     ).toBeChecked()
   })
 })
+
+// Two buckets: photos as the browser lists it, and archive with versioning
+// on, whose copies/ folder lists whatever the copy wrote.
+function copyBuckets(api: ConsoleApi) {
+  api.handle("GET /proxy/s3/", () => ({
+    body: `<ListAllMyBucketsResult xmlns="${S3_NAMESPACE}"><Owner><ID>e2e</ID></Owner><Buckets><Bucket><Name>archive</Name><CreationDate>2026-10-01T00:00:00.000Z</CreationDate></Bucket><Bucket><Name>photos</Name><CreationDate>2026-10-01T00:00:00.000Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>`,
+  }))
+  api.handle("GET /proxy/s3/photos", (params) =>
+    params.has("versioning")
+      ? {
+          body: `<VersioningConfiguration xmlns="${S3_NAMESPACE}"></VersioningConfiguration>`,
+        }
+      : listObjects(params),
+  )
+  api.handle("GET /proxy/s3/archive", (params) =>
+    params.has("versioning")
+      ? {
+          body: `<VersioningConfiguration xmlns="${S3_NAMESPACE}"><Status>Enabled</Status></VersioningConfiguration>`,
+        }
+      : {
+          body: `<ListBucketResult xmlns="${S3_NAMESPACE}"><Name>archive</Name><Prefix>copies/</Prefix><KeyCount>1</KeyCount><MaxKeys>100</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated><Contents><Key>copies/img-0003.jpg</Key><LastModified>2026-12-10T09:00:00.000Z</LastModified><ETag>"e2e"</ETag><Size>48213</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>`,
+        },
+  )
+
+  for (const path of ["photos/img-0003.jpg", "archive/copies/img-0003.jpg"]) {
+    api.handle(`HEAD /proxy/s3/${path}`, () => ({
+      body: "",
+      contentType: "image/jpeg",
+      headers: {
+        "content-length": "48213",
+        etag: '"e2e"',
+        "last-modified": "Fri, 30 Oct 2026 09:00:00 GMT",
+      },
+    }))
+  }
+}
+
+async function copyTo(page: Page, bucket: string, key: string) {
+  await page.goto("/s3/ls/photos?selected=img-0003.jpg&tab=settings")
+  await page.getByRole("button", { name: "Copy object" }).click()
+
+  const form = page.getByRole("region", { name: "Copy object" })
+  await form.getByLabel("Destination bucket").click()
+  await page.getByRole("option", { name: bucket, exact: true }).click()
+  await form.getByLabel("Destination key").fill(key)
+  await form.getByRole("button", { name: "Copy", exact: true }).click()
+
+  return form
+}
+
+test.describe("object copy", () => {
+  test("copies to another bucket with the ETag condition and opens the copy", async ({
+    api,
+    page,
+  }) => {
+    copyBuckets(api)
+    const copies: Record<string, string>[] = []
+    api.handle("PUT /proxy/s3/archive/copies/img-0003.jpg", () => ({
+      body: `<CopyObjectResult><ETag>"e2e"</ETag><LastModified>2026-12-10T09:00:00.000Z</LastModified></CopyObjectResult>`,
+    }))
+    await page.route("**/proxy/s3/archive/copies/*", async (route) => {
+      if (route.request().method() === "PUT") {
+        copies.push(route.request().headers())
+      }
+
+      await route.fallback()
+    })
+
+    await copyTo(page, "archive", "copies/img-0003.jpg")
+
+    await expect(page).toHaveURL(
+      /\/s3\/ls\/archive\/copies\/\?selected=copies%2Fimg-0003\.jpg/u,
+    )
+    await expect(
+      page
+        .getByRole("region", { name: "Object details" })
+        .getByText("s3://archive/copies/img-0003.jpg"),
+    ).toBeVisible()
+    expect(copies).toHaveLength(1)
+    expect(copies[0]?.["x-amz-copy-source"]).toBe("photos/img-0003.jpg")
+    expect(copies[0]?.["x-amz-copy-source-if-match"]).toBe('"e2e"')
+  })
+
+  test("shows a changed source beside Copy and stays open", async ({
+    api,
+    page,
+  }) => {
+    copyBuckets(api)
+    api.handle("PUT /proxy/s3/archive/copies/img-0003.jpg", () => ({
+      status: 412,
+      body: "<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+    }))
+
+    const form = await copyTo(page, "archive", "copies/img-0003.jpg")
+
+    await expect(
+      form.getByText(/The object changed after this panel read it/u),
+    ).toBeVisible()
+    await expect(page).toHaveURL(/\/s3\/ls\/photos\?/u)
+  })
+})

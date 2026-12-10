@@ -29,6 +29,7 @@ const CLIENT_GETTERS: Record<ClientGetter, true> = {
   getRdsClient: true,
   getRoute53Client: true,
   getS3Client: true,
+  getS3SingleAttemptClient: true,
 }
 
 // Builds the awsClient module for a vi.mock factory: every getter returns

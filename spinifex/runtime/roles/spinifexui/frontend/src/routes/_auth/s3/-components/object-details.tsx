@@ -1,5 +1,6 @@
+import type { HeadObjectCommandOutput } from "@aws-sdk/client-s3"
 import { useQuery } from "@tanstack/react-query"
-import { Download, Eye, SlidersHorizontal, Trash2 } from "lucide-react"
+import { Copy, Download, Eye, SlidersHorizontal, Trash2 } from "lucide-react"
 import { useState } from "react"
 
 import {
@@ -17,6 +18,7 @@ import { formatDateTime, formatSize } from "@/lib/utils"
 import { downloadObject, useDeleteObject } from "@/mutations/s3"
 import { s3ObjectHeadQueryOptions } from "@/queries/s3"
 
+import { CopyObjectForm } from "./copy-object-form"
 import { storageClassLabel } from "./object-labels"
 
 interface ObjectDetailsProps {
@@ -205,6 +207,30 @@ export function ObjectDetails({
   )
 }
 
+// The proxy stops waiting for CopyObject's answer after 30 seconds, and
+// 1 GiB took 6.4 seconds on one node, which leaves room for a slower cluster.
+const MAX_CONSOLE_COPY_BYTES = 1024 ** 3
+
+// Why Copy is disabled, or undefined when it is not. Copy needs the ETag so
+// that it copies the object this panel read.
+function copyBlocker(
+  head: HeadObjectCommandOutput | undefined,
+): string | undefined {
+  if (head?.ContentLength === undefined) {
+    return ""
+  }
+
+  if (head.ContentLength > MAX_CONSOLE_COPY_BYTES) {
+    return "The console copies objects up to 1 GiB. Copy a larger object with the AWS CLI."
+  }
+
+  if (!head.ETag) {
+    return "S3 gave no ETag for this object, so the console cannot make sure it copies this version. Copy it with the AWS CLI."
+  }
+
+  return undefined
+}
+
 function Settings({
   bucket,
   objectKey,
@@ -214,13 +240,32 @@ function Settings({
   objectKey: string
   onDeleted: () => void
 }) {
+  const head = useQuery(s3ObjectHeadQueryOptions(bucket, objectKey))
   const remove = useDeleteObject()
   const [confirm, setConfirm] = useState(false)
+  // The ETag of the HEAD that passed the checks, kept while the form is open
+  // so a background refresh cannot change the source being copied.
+  const [copyEtag, setCopyEtag] = useState<string | null>(null)
+  const blocker = copyBlocker(head.data)
 
   return (
     <>
       <PanelSection title="Manage">
         <div className="flex flex-col items-start gap-3">
+          <Button
+            disabled={blocker !== undefined}
+            onClick={() => {
+              setCopyEtag(head.data?.ETag ?? null)
+            }}
+            size="sm"
+            variant="outline"
+          >
+            <Copy data-icon="inline-start" />
+            Copy object
+          </Button>
+          {blocker && (
+            <p className="text-sm text-muted-foreground">{blocker}</p>
+          )}
           <Button
             disabled={remove.isPending}
             onClick={() => {
@@ -234,6 +279,16 @@ function Settings({
           </Button>
         </div>
       </PanelSection>
+      {copyEtag && (
+        <CopyObjectForm
+          bucket={bucket}
+          etag={copyEtag}
+          objectKey={objectKey}
+          onClose={() => {
+            setCopyEtag(null)
+          }}
+        />
+      )}
       <ResourceDeleteDialog
         confirmPhrase="delete"
         description={`Delete ${objectKey} from ${bucket}? This cannot be undone.`}

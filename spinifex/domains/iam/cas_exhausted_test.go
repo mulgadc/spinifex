@@ -3,6 +3,7 @@ package iam
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -14,23 +15,23 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
-// lostRaceKV loses every revision-checked write to key, as when a writer on
+// lostRaceKV loses every revision-checked write to keys, as when a writer on
 // another node changes the record before each retry of this node commits.
 type lostRaceKV struct {
 	jetstream.KeyValue
 
-	key string
+	keys []string
 }
 
 func (k *lostRaceKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
-	if key == k.key {
+	if slices.Contains(k.keys, key) {
 		return 0, jetstream.ErrKeyRevisionMismatch
 	}
 	return k.KeyValue.Update(ctx, key, value, last)
 }
 
 func (k *lostRaceKV) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
-	if key == k.key && len(opts) > 0 {
+	if slices.Contains(k.keys, key) && len(opts) > 0 {
 		return jetstream.ErrKeyRevisionMismatch
 	}
 	return k.KeyValue.Delete(ctx, key, opts...)
@@ -99,6 +100,18 @@ func TestIAMWrites_LosingEveryRevisionRaceReturnConcurrentModification(t *testin
 			},
 		},
 		{
+			name:   "DeletePolicy",
+			bucket: func(svc *IAMServiceImpl) *jetstream.KeyValue { return &svc.policiesBucket },
+			key:    testAccountID + ".Doomed",
+			setup:  func(t *testing.T, svc *IAMServiceImpl) { createTestPolicy(t, svc, "Doomed") },
+			write: func(svc *IAMServiceImpl) error {
+				_, err := svc.DeletePolicy(testAccountID, &iam.DeletePolicyInput{
+					PolicyArn: aws.String("arn:aws:iam::" + testAccountID + ":policy/Doomed"),
+				})
+				return err
+			},
+		},
+		{
 			name:   "TagInstanceProfile",
 			bucket: func(svc *IAMServiceImpl) *jetstream.KeyValue { return &svc.instanceProfilesBucket },
 			key:    testAccountID + ".web",
@@ -138,7 +151,7 @@ func TestIAMWrites_LosingEveryRevisionRaceReturnConcurrentModification(t *testin
 			bucket := tc.bucket(svc)
 			before, err := (*bucket).Get(t.Context(), tc.key)
 			require.NoError(t, err)
-			*bucket = &lostRaceKV{KeyValue: *bucket, key: tc.key}
+			*bucket = &lostRaceKV{KeyValue: *bucket, keys: []string{tc.key}}
 
 			err = tc.write(svc)
 			require.Error(t, err)
@@ -153,4 +166,25 @@ func TestIAMWrites_LosingEveryRevisionRaceReturnConcurrentModification(t *testin
 			}
 		})
 	}
+}
+
+// A rename whose rollback also loses leaves the new record, so it must not
+// answer ConcurrentModification, which tells the client nothing changed.
+func TestUpdateUser_RenameWhoseRollbackLosesIsNotConcurrentModification(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	createTestUser(t, svc, "erin")
+	oldKey := testAccountID + ".erin"
+	before, err := svc.usersBucket.Get(t.Context(), oldKey)
+	require.NoError(t, err)
+	svc.usersBucket = &lostRaceKV{KeyValue: svc.usersBucket, keys: []string{oldKey, testAccountID + ".fay"}}
+
+	_, err = svc.UpdateUser(testAccountID, &iam.UpdateUserInput{UserName: aws.String("erin"), NewUserName: aws.String("fay")})
+	require.Error(t, err)
+	assert.NotEqual(t, awserrors.ErrorIAMConcurrentModification, awserrors.ValidErrorCodeFromError(err))
+	assert.Equal(t, http.StatusInternalServerError, awserrors.HTTPStatusForError(err))
+
+	after, err := svc.usersBucket.Get(t.Context(), oldKey)
+	require.NoError(t, err)
+	assert.Equal(t, before.Revision(), after.Revision(), "the old record must be unchanged")
 }

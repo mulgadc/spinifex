@@ -1,6 +1,7 @@
 package iam
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -718,14 +719,17 @@ func (s *IAMServiceImpl) renameUser(ctx context.Context, accountID, oldName, new
 				return nil
 			}
 		}
-		s.undoRenameUser(ctx, accountID, user.AccessKeys, oldName, newKey, newRev)
+		// A failed rollback leaves the new record, so the rename did change state.
+		if uerr := s.undoRenameUser(ctx, accountID, user.AccessKeys, oldName, newKey, newRev); uerr != nil {
+			return fmt.Errorf("rename user: rollback: %w", uerr)
+		}
 		if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
 			return fmt.Errorf("rename user: %w", err)
 		}
 	}
 	slog.Error("IAM user rename lost every revision race on the old record",
 		"accountID", accountID, "userName", oldName, "attempts", roleCASMaxRetries)
-	return errors.New(awserrors.ErrorServerInternal)
+	return errors.New(awserrors.ErrorIAMConcurrentModification)
 }
 
 // setAccessKeysOwner points each access key at userName. A listed key with no
@@ -749,14 +753,18 @@ func (s *IAMServiceImpl) setAccessKeysOwner(ctx context.Context, accountID strin
 }
 
 // undoRenameUser returns the access keys to oldName and drops the record
-// written under the new name, unless a writer has changed it since.
-func (s *IAMServiceImpl) undoRenameUser(ctx context.Context, accountID string, keyIDs []string, oldName, newKey string, newRev uint64) {
-	if err := s.setAccessKeysOwner(ctx, accountID, keyIDs, oldName); err != nil {
-		slog.Error("Rollback failed: access keys left on renamed user", "accountID", accountID, "userName", oldName, "err", err)
+// written under the new name, unless a writer has changed it since. It
+// returns the first step that failed.
+func (s *IAMServiceImpl) undoRenameUser(ctx context.Context, accountID string, keyIDs []string, oldName, newKey string, newRev uint64) error {
+	keysErr := s.setAccessKeysOwner(ctx, accountID, keyIDs, oldName)
+	if keysErr != nil {
+		slog.Error("Rollback failed: access keys left on renamed user", "accountID", accountID, "userName", oldName, "err", keysErr)
 	}
-	if err := s.usersBucket.Delete(ctx, newKey, jetstream.LastRevision(newRev)); err != nil {
-		slog.Error("Rollback failed: renamed user record left behind", "accountID", accountID, "userName", oldName, "key", newKey, "err", err)
+	recordErr := s.usersBucket.Delete(ctx, newKey, jetstream.LastRevision(newRev))
+	if recordErr != nil {
+		slog.Error("Rollback failed: renamed user record left behind", "accountID", accountID, "userName", oldName, "key", newKey, "err", recordErr)
 	}
+	return cmp.Or(keysErr, recordErr)
 }
 
 // ---------------------------------------------------------------------------
@@ -2419,7 +2427,7 @@ func iamRecordCASConfig(kind, accountID, name string) kvstore.CASConfig {
 		Exhausted: func(string, int) error {
 			slog.Error("IAM record CAS retries exhausted under contention",
 				"kind", kind, "accountID", accountID, "name", name, "attempts", roleCASMaxRetries)
-			return errors.New(awserrors.ErrorServerInternal)
+			return errors.New(awserrors.ErrorIAMConcurrentModification)
 		},
 	}
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/nats-io/nats.go/jetstream"
@@ -46,15 +45,6 @@ func fastPoll[T any](o *T) {
 
 func (s *Service) localEC2(lc localCredentials) *ec2.Client {
 	return ec2.NewFromConfig(s.localConfig(lc), func(o *ec2.Options) { o.BaseEndpoint = aws.String(s.Config.Endpoints.EC2) })
-}
-
-func (s *Service) localS3(lc localCredentials) *s3.Client {
-	return s3.NewFromConfig(s.localConfig(lc), func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(s.Config.Endpoints.S3)
-		o.UsePathStyle = true
-		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
-		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
-	})
 }
 
 func (s *Service) localELB(lc localCredentials) *elbv2.Client {

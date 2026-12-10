@@ -4,7 +4,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -82,9 +81,9 @@ func TestTemplate_DeclaresParameters(t *testing.T) {
 		assert.Equal(t, "String", find(t, decl, "Type").Value)
 		assert.Nil(t, findOptional(decl, "Default"), "a parameter must never default to a value")
 		pattern := find(t, decl, "AllowedPattern").Value
-		assert.Regexp(t, regexp.MustCompile(pattern), p.Value, p.Name)
-		if max := findOptional(decl, "MaxLength"); max != nil {
-			n, err := strconv.Atoi(max.Value)
+		assert.Regexp(t, pattern, p.Value, p.Name)
+		if limit := findOptional(decl, "MaxLength"); limit != nil {
+			n, err := strconv.Atoi(limit.Value)
 			require.NoError(t, err)
 			assert.LessOrEqual(t, len(p.Value), n, p.Name)
 		}

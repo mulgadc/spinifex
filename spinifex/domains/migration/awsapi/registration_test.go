@@ -78,7 +78,7 @@ func TestDispatch_CreateConnection(t *testing.T) {
 	var out struct {
 		Connection   awsapi.Connection `json:"Connection"`
 		TemplateBody string            `json:"TemplateBody"`
-		Parameters   []awsapi.TemplateParameter
+		Parameters   []awsapi.TemplateParameter `json:"Parameters"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
 	assert.Equal(t, "conn-1", out.Connection.ConnectionId)
@@ -154,10 +154,10 @@ func TestDispatch_GetConnectionTemplateQuickCreate(t *testing.T) {
 	w, err := invoke(t, deps, "GetConnectionTemplate", `{"ConnectionId":"conn-1","Region":"ap-southeast-2"}`, false)
 	require.NoError(t, err)
 	var out struct {
-		TemplateBody   string
-		StackName      string
-		QuickCreateUrl string
-		Parameters     []awsapi.TemplateParameter
+		TemplateBody   string                     `json:"TemplateBody"`
+		StackName      string                     `json:"StackName"`
+		QuickCreateUrl string                     `json:"QuickCreateUrl"`
+		Parameters     []awsapi.TemplateParameter `json:"Parameters"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
 	assert.Contains(t, out.QuickCreateUrl, "https://ap-southeast-2.console.aws.amazon.com/cloudformation/home?region=ap-southeast-2#/stacks/quickcreate?")

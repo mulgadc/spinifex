@@ -8,9 +8,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
-	testutil "github.com/mulgadc/spinifex/internal/testkit"
 )
 
 func TestMigrationRegistration(t *testing.T) {

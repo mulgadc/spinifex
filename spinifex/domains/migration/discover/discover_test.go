@@ -44,6 +44,8 @@ func TestParseSelector(t *testing.T) {
 	assert.Equal(t, discover.Selector{TagKey: "Project", TagValue: "shop"}, s)
 	_, err = discover.ParseSelector("noequals")
 	assert.Error(t, err)
+	_, err = discover.ParseSelector("Project=shop\nresource \"x\" \"y\" {}")
+	assert.ErrorContains(t, err, "control character")
 	s, err = discover.ParseSelector("")
 	require.NoError(t, err)
 	assert.Equal(t, "all non-default VPCs", s.String())

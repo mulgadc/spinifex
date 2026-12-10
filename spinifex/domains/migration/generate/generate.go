@@ -287,7 +287,6 @@ variable "copy_results" {
   })
 }
 
-# Source: AWS account %s, %s, selector %s.
 provider "aws" {
   region = %q
   endpoints {
@@ -303,7 +302,7 @@ provider "aws" {
   skip_credentials_validation = true
   skip_requesting_account_id  = true
 }
-`, g.m.Source.AwsAccountID, g.m.Source.Region, g.m.Source.Selector, g.opt.Region, ep.EC2, ep.ELBv2, ep.IAM, ep.STS, ep.S3))
+`, g.opt.Region, ep.EC2, ep.ELBv2, ep.IAM, ep.STS, ep.S3))
 	g.diffs = append(g.diffs, "provider: AWS endpoints replaced with the Spinifex endpoints, path-style S3, account lookup skipped")
 
 	steps := []func() error{g.network, g.securityGroups, g.keyPairs, g.iam, g.buckets, g.loadBalancers, g.instances, g.targets}

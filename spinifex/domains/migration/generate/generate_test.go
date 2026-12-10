@@ -51,6 +51,18 @@ func TestGenerateShop(t *testing.T) {
 	assert.Equal(t, 2, strings.Count(main, `resource "aws_route_table" `), "main table with only the local route is skipped")
 }
 
+// A request value never reaches the OpenTofu configuration, even inside a comment.
+func TestGenerateKeepsTheSelectorOutOfMainTF(t *testing.T) {
+	m := discovertest.Shop()
+	m.Source.Selector = "Project=shop\nresource \"null_resource\" \"x\" {}"
+	discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
+	p, err := generate.Generate(m, opts())
+	require.NoError(t, err)
+	main := string(p.Files["main.tf"])
+	assert.NotContains(t, main, "null_resource")
+	assert.NotContains(t, main, "Project=shop")
+}
+
 func TestGenerateCopyPlan(t *testing.T) {
 	_, p := shop(t)
 	byAddr := map[string]generate.CopyItem{}

@@ -1799,3 +1799,27 @@ func TestLoadConfig_AZShortCodeParsedAndInvalidRefused(t *testing.T) {
 		assert.Contains(t, err.Error(), "az_short_code")
 	}
 }
+
+func TestNATSPeersNamesEveryOtherNodeThatCanBeDialled(t *testing.T) {
+	c := &ClusterConfig{Nodes: map[string]Config{
+		"node4": {NATS: NATSConfig{Host: "10.2.0.5:4222"}},
+		"node1": {NATS: NATSConfig{Host: "10.2.0.2:4222"}},
+		"node2": {NATS: NATSConfig{Host: "0.0.0.0:4222"}},
+		"node3": {NATS: NATSConfig{Host: "10.2.0.4:4222"}},
+		"node5": {},
+	}}
+	assert.Equal(t, []string{"10.2.0.2:4222", "10.2.0.4:4222"}, c.NATSPeers("node4"))
+}
+
+// The cluster template writes a remote node's address and no NATS section, so
+// its server is dialled on that address and the port this node's server uses.
+func TestNATSPeersDialsAPeerWithoutANATSSectionOnItsNodeAddress(t *testing.T) {
+	c := &ClusterConfig{Nodes: map[string]Config{
+		"bottlebrush": {Host: "10.10.8.5", NATS: NATSConfig{Host: "10.10.8.5:4333"}},
+		"ironbark":    {Host: "10.10.8.4"},
+		"casuarina":   {Host: "casuarina", AdvertiseIP: "10.10.8.6"},
+		"spare":       {Host: "0.0.0.0"},
+	}}
+	assert.Equal(t, []string{"10.10.8.6:4333", "10.10.8.4:4333"}, c.NATSPeers("bottlebrush"))
+	assert.Equal(t, []string{"10.10.8.5:4333", "10.10.8.6:4222"}, c.NATSPeers("ironbark"))
+}

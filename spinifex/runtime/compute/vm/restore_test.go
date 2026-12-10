@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -772,6 +773,9 @@ func TestIsInstanceProcessRunning(t *testing.T) {
 	t.Run("signal EPERM returns false (regression guard)", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("running as root: cannot trigger EPERM by signalling PID 1")
+		}
+		if syscall.Kill(1, 0) == nil {
+			t.Skip("running as the owner of PID 1: cannot trigger EPERM by signalling PID 1")
 		}
 		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 		require.NoError(t, hostprocess.WritePidFile("i-eperm", 1))

@@ -179,7 +179,7 @@ e2e_suite_timeout() {
     storagefault) echo "90m" ;;
     # instancerecovery is almost entirely waiting, and none of it is avoidable:
     # a dead owner has to be seen stale twice, a guest has to boot, and the
-    # storage case waits for a pause measured at 4m47s and then holds four
+    # storage case waits for a pause measured at 4m47s and then holds six
     # minutes to prove nothing moved. Three tests, each taking a node away and
     # bringing it back, and the partition case adds a lease validity, a lease
     # TTL and a boot on top of everything the other two wait for. The data

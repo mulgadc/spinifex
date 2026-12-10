@@ -95,16 +95,19 @@ func (d *Daemon) publishHeartbeat() bool {
 	return true
 }
 
-// connectHeartbeat opens the connection heartbeats are written on, to the
-// same server as the daemon's. It reports false when the dial failed, to be
-// tried again; with no host configured there is nothing to dial.
-// Without it heartbeats share the daemon's connection, where a read the local
-// replica serves inline can hold them past the fence.
+// connectHeartbeat opens the heartbeat's own connection, to the daemon's
+// server with the other nodes' servers kept to move to. It reports false when
+// the dial failed, to be tried again; with no host there is nothing to dial.
 func (d *Daemon) connectHeartbeat() bool {
 	if d.config == nil || d.config.NATS.Host == "" {
 		return true
 	}
-	nc, err := natsmsg.ConnectNATS(netaddr.DialTarget(d.config.NATS.Host), d.config.NATS.ACL.Token, d.config.NATS.CACert)
+	var peers []string
+	if d.clusterConfig != nil {
+		peers = d.clusterConfig.NATSPeers(d.node)
+	}
+	nc, err := natsmsg.ConnectNATS(netaddr.DialTarget(d.config.NATS.Host), d.config.NATS.ACL.Token, d.config.NATS.CACert,
+		natsmsg.WithPeers(peers...))
 	if err != nil {
 		slog.Warn("Heartbeat: no connection of its own, sharing the daemon's", "error", err)
 		return false

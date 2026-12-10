@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,8 +53,7 @@ func TestDescribeItemLimits(t *testing.T) {
 	reaches := func(t *testing.T, h describeHandler, body []byte) {
 		t.Helper()
 		_, err := h(context.Background(), nil, "123456789012", body, nil)
-		_, _, refused := awserrors.ResolveErrorDetail(err)
-		assert.False(t, refused, "err = %v", err)
+		assert.ErrorIs(t, err, natsmsg.ErrClusterUnavailable)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

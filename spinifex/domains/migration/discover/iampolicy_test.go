@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Verifies: ADR-0021:S8
+// Verifies: ADR-0021:S8. An Allow that can match a Spinifex-only action is found.
 func TestS8_AllowThatMatchesSpinifexOnlyActionsIsFound(t *testing.T) {
 	for _, c := range []struct {
 		doc  string
@@ -99,7 +99,7 @@ func discoverRole(t *testing.T, f *fakeIAM) *Map {
 	return e.m
 }
 
-// Verifies: ADR-0021:S7
+// Verifies: ADR-0021:S7. The closure reads every page of a role's policies.
 func TestS7_DenyOnASecondPolicyPageIsDiscovered(t *testing.T) {
 	m := discoverRole(t, &fakeIAM{inline: [][]string{{"allow"}, {"deny"}}, docs: map[string]string{"allow": allowS3, "deny": denyPut}})
 
@@ -108,7 +108,7 @@ func TestS7_DenyOnASecondPolicyPageIsDiscovered(t *testing.T) {
 	assert.Equal(t, StatusSupported, m.ByID()["arn:aws:iam::111122223333:role/web"].Status)
 }
 
-// Verifies: ADR-0021:S7
+// Verifies: ADR-0021:S7. A failed policy read blocks the role.
 func TestS7_RefusedPolicyReadBlocksTheRole(t *testing.T) {
 	m := discoverRole(t, &fakeIAM{inline: [][]string{{"allow", "deny"}}, docs: map[string]string{"allow": allowS3, "deny": denyPut}, refuseDoc: "deny"})
 
@@ -117,7 +117,7 @@ func TestS7_RefusedPolicyReadBlocksTheRole(t *testing.T) {
 	assert.Contains(t, role.Differences[0], "GetRolePolicy deny")
 }
 
-// Verifies: ADR-0021:S7
+// Verifies: ADR-0021:S7. A failed role read blocks the instance profile.
 func TestS7_RefusedRoleReadBlocksTheProfile(t *testing.T) {
 	m := discoverRole(t, &fakeIAM{refuseRole: true})
 

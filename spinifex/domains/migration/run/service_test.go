@@ -469,7 +469,7 @@ func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
 	assert.Contains(t, err.Error(), "cannot create")
 }
 
-// Verifies: ADR-0021:S8
+// Verifies: ADR-0021:S8. A wildcard Allow stops the start before copy or apply.
 func TestS8_StartRefusesAWildcardAllowBeforeCopyOrApply(t *testing.T) {
 	h := newHarness(t)
 	m := discovertest.Shop()

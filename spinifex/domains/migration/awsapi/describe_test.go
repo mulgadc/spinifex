@@ -19,6 +19,7 @@ import (
 // pagedJobs serves describe calls and counts the reads that they make.
 type pagedJobs struct {
 	awsapi.Jobs
+
 	gets, pages int
 }
 

@@ -245,10 +245,11 @@ func (s *Store) DeleteState(ctx context.Context, ns message.Namespace, pos messa
 	return nil
 }
 
-// casError maps a lost compare-and-set to message.ErrRevisionMismatch.
+// casError maps a lost compare-and-set to message.ErrRevisionMismatch. It
+// keeps the server error, whose code and last sequence tell why it was lost.
 func casError(err error, format string, args ...any) error {
 	if errors.Is(err, jsapi.ErrKeyExists) || errors.Is(err, jsapi.ErrKeyRevisionMismatch) {
-		return message.ErrRevisionMismatch
+		return fmt.Errorf("%w: %w", message.ErrRevisionMismatch, err)
 	}
 	return fmt.Errorf(format+": %w", append(args, err)...)
 }

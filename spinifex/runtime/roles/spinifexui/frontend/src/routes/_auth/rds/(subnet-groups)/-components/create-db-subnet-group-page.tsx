@@ -1,6 +1,6 @@
 import type { Subnet } from "@aws-sdk/client-ec2"
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries } from "@tanstack/react-query"
 import { useForm, useWatch } from "react-hook-form"
 
 import {
@@ -45,8 +45,11 @@ export function CreateDBSubnetGroupPage({
   onClose,
 }: CreateDBSubnetGroupPageProps) {
   const createGroup = useCreateDBSubnetGroup()
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
+
+  const [{ data: subnetsData }, { data: vpcsData }] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [ec2SubnetsQueryOptions, ec2VpcsQueryOptions],
+  })
 
   const {
     control,

@@ -33,6 +33,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,6 +114,27 @@ func TestErrorHandler_IAMService(t *testing.T) {
 	assert.Contains(t, xmlStr, "<Type>Sender</Type>")
 	assert.Contains(t, xmlStr, "<Code>NoSuchEntity</Code>")
 	assert.NotContains(t, xmlStr, "<Errors>")
+}
+
+// An IAM write that loses every revision race returns its code wrapped around
+// the last NATS conflict; the client gets 409 and the code, not the NATS text.
+func TestErrorHandler_IAMConcurrentModification(t *testing.T) {
+	t.Parallel()
+	gw := withIAM(withEC2Verifier(gwfix.WithDeps(&Config{DisableLogging: true}, gwfix.Deps{IAM: allowAllIAMService()})))
+	lost := fmt.Errorf("%w: %w", errors.New(awserrors.ErrorIAMConcurrentModification), jetstream.ErrKeyRevisionMismatch)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gw.ErrorHandler(w, r.WithContext(reqctx.WithService(r.Context(), "iam")), lost)
+	})
+	resp := doRequest(handler, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+
+	body, _ := io.ReadAll(resp.Body)
+	xmlStr := string(body)
+	assert.Contains(t, xmlStr, "<ErrorResponse>")
+	assert.Contains(t, xmlStr, "<Code>ConcurrentModification</Code>")
+	assert.Contains(t, xmlStr, "multiple requests to change this object were submitted simultaneously")
+	assert.NotContains(t, xmlStr, "revision mismatch")
 }
 
 func TestErrorHandler_UnknownError(t *testing.T) {

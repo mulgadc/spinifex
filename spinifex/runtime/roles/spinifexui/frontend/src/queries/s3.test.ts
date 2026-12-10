@@ -18,6 +18,7 @@ import {
   s3BucketsQueryOptions,
   s3BucketTaggingQueryOptions,
   s3BucketVersioningQueryOptions,
+  s3BucketVersionsQueryOptions,
 } from "./s3"
 
 describe("queryFn", () => {
@@ -54,6 +55,32 @@ describe("queryFn", () => {
     expect(mockSend.mock.calls[0]?.[0].input).toMatchObject({
       Prefix: "docs/",
       ContinuationToken: "t2",
+    })
+  })
+
+  it("s3BucketVersionsQueryOptions lists a folder's first page of versions", async () => {
+    await callQueryFn(s3BucketVersionsQueryOptions("my-bucket", "docs/"))
+    expect(mockSend.mock.calls[0]?.[0].input).toStrictEqual({
+      Bucket: "my-bucket",
+      Prefix: "docs/",
+      Delimiter: "/",
+      MaxKeys: 100,
+      KeyMarker: undefined,
+      VersionIdMarker: undefined,
+    })
+  })
+
+  it("s3BucketVersionsQueryOptions continues from both markers", async () => {
+    await callQueryFn(
+      s3BucketVersionsQueryOptions("my-bucket", "", {
+        keyMarker: "k",
+        versionIdMarker: "v",
+      }),
+    )
+    expect(mockSend.mock.calls[0]?.[0].input).toMatchObject({
+      Prefix: undefined,
+      KeyMarker: "k",
+      VersionIdMarker: "v",
     })
   })
 

@@ -7,6 +7,7 @@ import {
   HeadObjectCommand,
   ListBucketsCommand,
   ListObjectsV2Command,
+  ListObjectVersionsCommand,
   type Tag,
 } from "@aws-sdk/client-s3"
 import { queryOptions } from "@tanstack/react-query"
@@ -50,6 +51,44 @@ export const s3BucketObjectsQueryOptions = (
         Delimiter: "/",
         MaxKeys: OBJECT_PAGE_SIZE,
         ContinuationToken: token,
+      })
+
+      return await getS3Client().send(command)
+    },
+  })
+
+// Where a page of ListObjectVersions starts: the markers the previous page
+// returned, or none for the first page.
+export interface VersionMarker {
+  keyMarker?: string
+  versionIdMarker?: string
+}
+
+// One page of a folder's versions and delete markers, paged as the object
+// listing is but with S3's marker pair in place of a continuation token.
+export const s3BucketVersionsQueryOptions = (
+  bucketName: string,
+  prefix: string,
+  marker: VersionMarker = {},
+) =>
+  queryOptions({
+    queryKey: [
+      "s3",
+      "buckets",
+      bucketName,
+      "versions",
+      prefix,
+      marker.keyMarker ?? "",
+      marker.versionIdMarker ?? "",
+    ],
+    queryFn: async () => {
+      const command = new ListObjectVersionsCommand({
+        Bucket: bucketName,
+        Prefix: prefix || undefined,
+        Delimiter: "/",
+        MaxKeys: OBJECT_PAGE_SIZE,
+        KeyMarker: marker.keyMarker,
+        VersionIdMarker: marker.versionIdMarker,
       })
 
       return await getS3Client().send(command)

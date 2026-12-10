@@ -1,4 +1,4 @@
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries } from "@tanstack/react-query"
 import { ChevronDown } from "lucide-react"
 import type { Control, FieldErrors, UseFormRegister } from "react-hook-form"
 import { Controller, useWatch } from "react-hook-form"
@@ -51,15 +51,22 @@ export function LaunchTemplateDataFields({
   register,
   errors,
 }: LaunchTemplateDataFieldsProps) {
-  const { data: imagesData } = useSuspenseQuery(ec2ImagesQueryOptions)
-
-  const { data: instanceTypesData } = useSuspenseQuery(
-    ec2InstanceTypesQueryOptions,
-  )
-
-  const { data: keyPairsData } = useSuspenseQuery(ec2KeyPairsQueryOptions)
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
-  const { data: sgData } = useSuspenseQuery(ec2SecurityGroupsQueryOptions)
+  const [
+    { data: imagesData },
+    { data: instanceTypesData },
+    { data: keyPairsData },
+    { data: subnetsData },
+    { data: sgData },
+  ] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [
+      ec2ImagesQueryOptions,
+      ec2InstanceTypesQueryOptions,
+      ec2KeyPairsQueryOptions,
+      ec2SubnetsQueryOptions,
+      ec2SecurityGroupsQueryOptions,
+    ],
+  })
 
   const images = imagesData.Images ?? []
   const keyPairs = keyPairsData.KeyPairs ?? []

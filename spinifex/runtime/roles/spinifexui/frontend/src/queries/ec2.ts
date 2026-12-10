@@ -93,9 +93,9 @@ export const ec2IamInstanceProfileAssociationsQueryOptions = (
     refetchInterval: 5000,
   })
 
-// The admissible instance types, read once when a panel that needs them opens.
-// This is a catalogue: it changes when a node joins or leaves, not as instances
-// come and go, so it is not polled. The free-slot figure is a separate query.
+// The instance types with a free slot. A launch or terminate changes the list,
+// so the key stays under ["ec2", "instances"], which instance mutations
+// invalidate. It is not polled.
 export const ec2InstanceTypesQueryOptions = queryOptions({
   queryKey: ["ec2", "instances", "types"],
   queryFn: async () => {

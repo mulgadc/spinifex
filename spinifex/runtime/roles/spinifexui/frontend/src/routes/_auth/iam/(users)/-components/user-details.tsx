@@ -1,5 +1,5 @@
 import type { AccessKeyMetadata, User } from "@aws-sdk/client-iam"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries, useSuspenseQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import {
   Eye,
@@ -341,6 +341,23 @@ function Overview({ user }: { user: User }) {
   )
 }
 
+// Reads both sections' data together, so the second does not wait for the first.
+function SettingsSections({ userName }: { userName: string }) {
+  useSuspenseQueries({
+    queries: [
+      iamAccessKeysQueryOptions(userName),
+      iamUserQueryOptions(userName),
+    ],
+  })
+
+  return (
+    <>
+      <AccessKeys userName={userName} />
+      <Tags userName={userName} />
+    </>
+  )
+}
+
 function Settings({
   userName,
   onDeleted,
@@ -354,8 +371,7 @@ function Settings({
   return (
     <>
       <Suspense fallback={<PanelSpinner />}>
-        <AccessKeys userName={userName} />
-        <Tags userName={userName} />
+        <SettingsSections userName={userName} />
       </Suspense>
       <PanelSection title="Manage">
         <div className="flex flex-col items-start gap-3">

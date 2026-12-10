@@ -50,3 +50,33 @@ func (r *OIDCJWKSReader) LookupClusterJWKS(ctx context.Context, accountID, clust
 	}
 	return entry.Value(), true, nil
 }
+
+// LookupClusterOIDCIssuer returns the issuer published in clusterName's record
+// in accountID's EKS bucket. A missing bucket, record or issuer reads as
+// ("", false, nil); any other KV failure is ("", false, err).
+func (r *OIDCJWKSReader) LookupClusterOIDCIssuer(ctx context.Context, accountID, clusterName string) (string, bool, error) {
+	if r == nil || r.js == nil {
+		return "", false, errors.New("nil JetStream context")
+	}
+	if accountID == "" || clusterName == "" {
+		return "", false, errors.New("accountID and clusterName must be non-empty")
+	}
+	kv, err := OpenAccountBucket(ctx, r.js, accountID)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrBucketNotFound) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("open EKS account bucket %s: %w", AccountBucketName(accountID), err)
+	}
+	meta, err := GetClusterMeta(ctx, kv, clusterName)
+	if err != nil {
+		if errors.Is(err, ErrClusterNotFound) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("read cluster %s: %w", clusterName, err)
+	}
+	if meta.OIDCIssuer == "" {
+		return "", false, nil
+	}
+	return meta.OIDCIssuer, true, nil
+}

@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries } from "@tanstack/react-query"
 import {
   Controller,
   type DeepPartialSkipArrayKey,
@@ -41,8 +41,11 @@ interface CreateSubnetPageProps {
 }
 
 export function CreateSubnetPage({ onClose }: CreateSubnetPageProps) {
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
-  const { data: azsData } = useSuspenseQuery(ec2AvailabilityZonesQueryOptions)
+  const [{ data: vpcsData }, { data: azsData }] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [ec2VpcsQueryOptions, ec2AvailabilityZonesQueryOptions],
+  })
+
   const createMutation = useCreateSubnet()
 
   const vpcs = vpcsData.Vpcs ?? []

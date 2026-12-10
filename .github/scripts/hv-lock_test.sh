@@ -7,7 +7,7 @@ set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 lock="$here/hv-lock.sh"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'touch "$tmp/release"; wait; rm -rf "$tmp"' EXIT
 export HV_LOCK_DIR="$tmp/locks"
 
 fail=0
@@ -46,31 +46,47 @@ check "refuses a file with no nodes" "$?" "2"
 "$lock" "$tmp/a.tfvars" true 2>/dev/null
 check "requires the -- separator" "$?" "2"
 
+# Each holder keeps its locks until release creates $tmp/release, so no check
+# depends on how long a holder sleeps or how fast this runner is.
+# shellcheck disable=SC2016 # $1 expands in the holder's shell.
+hold='until [ -e "$1" ]; do sleep 0.05; done'
+release() { touch "$tmp/release"; wait "$1"; rm -f "$tmp/release"; }
+
+# await <file> <pattern> <pid>: polls until the file has a matching line, and
+# returns 1 if the process exits without writing one or 30s pass.
+await() {
+  local end=$(( SECONDS + 30 ))
+  while kill -0 "$3" 2>/dev/null && (( SECONDS < end )); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.05; done
+  grep -q "$2" "$1" 2>/dev/null
+}
+
 # Sourced: the lock is held by the calling shell until it exits.
 # shellcheck source=hv-lock.sh
-( . "$lock"; hv_lock_acquire "$tmp/c.tfvars" >/dev/null; sleep 2 ) &
-sleep 0.5
+( . "$lock"; hv_lock_acquire "$tmp/c.tfvars" && bash -c "$hold" _ "$tmp/release" ) >"$tmp/held" &
+holder=$!
+await "$tmp/held" '^hv-lock: holding' "$holder"
+check "a sourced acquire takes the lock" "$?" "0"
 HV_LOCK_TIMEOUT_S=1 "$lock" "$tmp/c.tfvars" -- true >/dev/null 2>&1
 check "a sourced acquire holds the lock in its shell" "$?" "1"
-wait
+release "$holder"
 "$lock" "$tmp/c.tfvars" -- true >/dev/null
 check "and releases it when that shell exits" "$?" "0"
 
-# A holds bottlebrush for 2s; B shares it and must wait, C shares nothing.
-"$lock" "$tmp/a.tfvars" -- sleep 2 >/dev/null &
-sleep 0.5
-t0=$SECONDS
-HV_LOCK_TIMEOUT_S=10 "$lock" "$tmp/b.tfvars" -- true >/dev/null
-check "a shared hypervisor waits" "$(( SECONDS - t0 >= 1 ))" "1"
-wait
-
-"$lock" "$tmp/a.tfvars" -- sleep 3 >/dev/null &
-sleep 0.5
-t0=$SECONDS
-"$lock" "$tmp/c.tfvars" -- true >/dev/null
-check "a disjoint env does not wait" "$(( SECONDS - t0 ))" "0"
+# A holds bottlebrush; B shares it and finds it locked, C shares nothing.
+"$lock" "$tmp/a.tfvars" -- bash -c "$hold" _ "$tmp/release" >"$tmp/held" &
+holder=$!
+await "$tmp/held" '^hv-lock: holding' "$holder"
+check "the holder takes the lock" "$?" "0"
+HV_LOCK_TIMEOUT_S=0 "$lock" "$tmp/c.tfvars" -- true >/dev/null 2>&1
+check "a disjoint env does not wait" "$?" "0"
 HV_LOCK_TIMEOUT_S=1 "$lock" "$tmp/b.tfvars" -- true >/dev/null 2>&1
 check "gives up after the timeout" "$?" "1"
-wait
+HV_LOCK_TIMEOUT_S=30 "$lock" "$tmp/b.tfvars" -- true >"$tmp/waiter" &
+waiter=$!
+await "$tmp/waiter" '^hv-lock: waiting for bottlebrush' "$waiter"
+check "a shared hypervisor is found locked" "$?" "0"
+release "$holder"
+wait "$waiter"
+check "and the waiter runs once the holder releases it" "$?" "0"
 
 exit "$fail"

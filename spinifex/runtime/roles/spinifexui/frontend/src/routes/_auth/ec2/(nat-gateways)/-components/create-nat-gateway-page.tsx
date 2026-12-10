@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQueries } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import {
   Controller,
@@ -45,10 +45,14 @@ interface CreateNatGatewayPageProps {
 }
 
 export function CreateNatGatewayPage({ onClose }: CreateNatGatewayPageProps) {
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
   // Not a suspense query: without route tables the form offers every subnet.
   const { data: routeTablesData } = useQuery(ec2RouteTablesQueryOptions)
-  const { data: addressesData } = useSuspenseQuery(ec2AddressesQueryOptions)
+
+  const [{ data: subnetsData }, { data: addressesData }] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [ec2SubnetsQueryOptions, ec2AddressesQueryOptions],
+  })
+
   const createMutation = useCreateNatGateway()
 
   const subnets = subnetsData.Subnets ?? []

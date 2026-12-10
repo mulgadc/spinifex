@@ -45,6 +45,19 @@ func DeleteOpenIDConnectProvider(accountID string, input *iam.DeleteOpenIDConnec
 	return svc.DeleteOpenIDConnectProvider(accountID, input)
 }
 
+// UpdateOpenIDConnectProviderThumbprint implements the IAM UpdateOpenIDConnectProviderThumbprint
+// action, replacing a provider's thumbprint list. It returns MissingParameter when
+// OpenIDConnectProviderArn or ThumbprintList is absent.
+func UpdateOpenIDConnectProviderThumbprint(accountID string, input *iam.UpdateOpenIDConnectProviderThumbprintInput, svc iamdomain.IAMService) (*iam.UpdateOpenIDConnectProviderThumbprintOutput, error) {
+	if input.OpenIDConnectProviderArn == nil || *input.OpenIDConnectProviderArn == "" {
+		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	if len(input.ThumbprintList) == 0 {
+		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	return svc.UpdateOpenIDConnectProviderThumbprint(accountID, input)
+}
+
 // TagOpenIDConnectProvider implements the IAM TagOpenIDConnectProvider action. It returns
 // MissingParameter when OpenIDConnectProviderArn is absent or Tags is empty.
 func TagOpenIDConnectProvider(accountID string, input *iam.TagOpenIDConnectProviderInput, svc iamdomain.IAMService) (*iam.TagOpenIDConnectProviderOutput, error) {

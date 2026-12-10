@@ -184,4 +184,22 @@ describe("isValidCidr", () => {
   it("rejects octets > 255", () => {
     expect(isValidCidr("256.0.0.0/16")).toBeFalsy()
   })
+
+  // The backend parses CIDRs with Go net.ParseCIDR, which refuses these.
+  it.each([
+    "010.0.0.0/16",
+    "00.0.0.0/16",
+    "10.00.0.0/16",
+    "10.0.0.01/16",
+    "10.0.0.0/08",
+  ])("rejects %s, with a leading zero in an octet or the prefix", (cidr) => {
+    expect(isValidCidr(cidr, 0, 32)).toBeFalsy()
+  })
+
+  it.each(["0.0.0.0/0", "10.100.200.0/24", "255.255.255.255/32"])(
+    "accepts %s, with single-zero and multi-digit octets",
+    (cidr) => {
+      expect(isValidCidr(cidr, 0, 32)).toBeTruthy()
+    },
+  )
 })

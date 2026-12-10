@@ -21,10 +21,15 @@ type lostRaceKV struct {
 	jetstream.KeyValue
 
 	keys []string
+	wins int // revision-checked updates of keys that succeed before every later one loses
 }
 
 func (k *lostRaceKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
 	if slices.Contains(k.keys, key) {
+		if k.wins > 0 {
+			k.wins--
+			return k.KeyValue.Update(ctx, key, value, last)
+		}
 		return 0, jetstream.ErrKeyRevisionMismatch
 	}
 	return k.KeyValue.Update(ctx, key, value, last)
@@ -187,4 +192,22 @@ func TestUpdateUser_RenameWhoseRollbackLosesIsNotConcurrentModification(t *testi
 	after, err := svc.usersBucket.Get(t.Context(), oldKey)
 	require.NoError(t, err)
 	assert.Equal(t, before.Revision(), after.Revision(), "the old record must be unchanged")
+}
+
+// A rename whose access-key rollback loses every race leaves the key on the new
+// name, so it must not answer ConcurrentModification either.
+func TestUpdateUser_RenameWhoseKeyRollbackLosesIsNotConcurrentModification(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	createTestUser(t, svc, "gail")
+	key, err := svc.CreateAccessKey(testAccountID, &iam.CreateAccessKeyInput{UserName: aws.String("gail")})
+	require.NoError(t, err)
+	keyID := *key.AccessKey.AccessKeyId
+	svc.usersBucket = &lostRaceKV{KeyValue: svc.usersBucket, keys: []string{testAccountID + ".gail"}}
+	svc.accessKeysBucket = &lostRaceKV{KeyValue: svc.accessKeysBucket, keys: []string{keyID}, wins: 1}
+
+	_, err = svc.UpdateUser(testAccountID, &iam.UpdateUserInput{UserName: aws.String("gail"), NewUserName: aws.String("hana")})
+	require.Error(t, err)
+	assert.NotEqual(t, awserrors.ErrorIAMConcurrentModification, awserrors.ValidErrorCodeFromError(err))
+	assert.Equal(t, http.StatusInternalServerError, awserrors.HTTPStatusForError(err))
 }

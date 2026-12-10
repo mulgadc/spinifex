@@ -719,9 +719,10 @@ func (s *IAMServiceImpl) renameUser(ctx context.Context, accountID, oldName, new
 				return nil
 			}
 		}
-		// A failed rollback leaves the new record, so the rename did change state.
-		if uerr := s.undoRenameUser(ctx, accountID, user.AccessKeys, oldName, newKey, newRev); uerr != nil {
-			return fmt.Errorf("rename user: rollback: %w", uerr)
+		// A failed rollback changed state, so it must not answer the 409 that
+		// says nothing changed. undoRenameUser logs the cause.
+		if s.undoRenameUser(ctx, accountID, user.AccessKeys, oldName, newKey, newRev) != nil {
+			return errors.New(awserrors.ErrorServerInternal)
 		}
 		if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
 			return fmt.Errorf("rename user: %w", err)
@@ -826,6 +827,7 @@ func (s *IAMServiceImpl) CreateAccessKey(accountID string, input *iam.CreateAcce
 	if err != nil {
 		if rbErr := s.accessKeysBucket.Delete(ctx, accessKeyID); rbErr != nil {
 			slog.Error("Rollback failed: orphaned access key", "accessKeyID", accessKeyID, "err", rbErr)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		return nil, err
 	}

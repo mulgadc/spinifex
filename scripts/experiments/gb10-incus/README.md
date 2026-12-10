@@ -17,7 +17,7 @@ Use it only on a Spark that you can erase, with one trusted account. The lab has
 
 ## The archive
 
-The approved archive was built from branch `exp/gb10-incus-spark` at `a13dd0efc` with Viperblock `v1.25.0` (`6ac0cd50f30eb2a6052bdad859920a65981e8bd3`):
+The initial verified archive was built at `a13dd0efc`, on the branch before its rename to `exp/gb10-system-container`, with Viperblock `v1.25.0` (`6ac0cd50f30eb2a6052bdad859920a65981e8bd3`):
 
 | File | SHA256 |
 |---|---|
@@ -25,7 +25,7 @@ The approved archive was built from branch `exp/gb10-incus-spark` at `a13dd0efc`
 | `spx` in the archive | `7d0398cc7d4a596cadbbbe4def2643983faa74666addf2b4b655df83b3036c91` |
 | `nbdkit-viperblock-plugin.so` in the archive | `0b3f3369edfd74deb3a9f20be809d631d55529bf8f76bc1318f1fbd9aa0194e6` |
 
-The archive and its build record (`BUILDINFO.txt`) are in `gb10-spark-artifacts/step2/archive/` in the rig workspace. The archive is not published for download. Later commits on this branch change only this directory, so the archive stays valid for them.
+The archive and its build record (`BUILDINFO.txt`) are in `gb10-spark-artifacts/step2/archive/` in the rig workspace. The archive is not published for download. Later commits on this branch change the Incus ownership checks in `spinifex/runtime/compute/incus`, so this archive does not include them. To get them, build the archive again from the branch head.
 
 On the Spark, make the work directory `$HOME/gb10-lab`. Copy into it the archive, its `.sha256` file and the contents of this directory (`scripts/experiments/gb10-incus` from the branch). All Spark commands below start in that directory and use one shell, because later steps use the variables that earlier steps set. Check the archive:
 
@@ -39,7 +39,7 @@ sha256sum -c "$ARCHIVE.sha256"
 
 Build and verify on an x86-64 Linux host with `docker`, `go`, `git` and `readelf`. The builder runs the Go release builder image as `linux/amd64` and cross-compiles for arm64, so the host needs no arm64 emulation and no extra packages. The wrong-architecture fixture in the tests needs a host Go binary that is not AArch64. Install the archive on the arm64 Spark only.
 
-Start in a checkout of the Spinifex repository at branch `exp/gb10-incus-spark`. `WORK` is a new scratch directory:
+Start in a checkout of the Spinifex repository at branch `exp/gb10-system-container`. `WORK` is a new scratch directory:
 
 ```sh
 WORK="$HOME/spark-build"

@@ -161,7 +161,7 @@ func awsConfigOf(c Config, sessions AWSSessions, rec connect.Record, role, regio
 		region = rec.Region
 	}
 	cfg := aws.Config{
-		Region: region,
+		Region:           region,
 		Credentials:      roleProvider{aws: sessions, conn: issuerConnection(rec), role: role},
 		RetryMaxAttempts: 8,
 	}

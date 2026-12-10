@@ -98,8 +98,9 @@ func (p Presence) String() string {
 		return "owned"
 	case Foreign:
 		return "foreign"
+	default:
+		return "unknown"
 	}
-	return "unknown"
 }
 
 // Observation is the daemon's answer for one container name. Status is the
@@ -271,10 +272,13 @@ func (c *Client) Create(ctx context.Context, spec Spec) (Observation, error) {
 		return Observation{}, err
 	}
 	switch obs.Presence {
+	case Absent:
 	case Foreign:
 		return obs, ErrForeign
 	case Owned:
 		return obs, ErrExists
+	default:
+		return obs, fmt.Errorf("incus: container %s is %s, not created", Name(spec.InstanceID), obs.Presence)
 	}
 
 	name := ref(Name(spec.InstanceID))
@@ -318,10 +322,13 @@ func (c *Client) Stop(ctx context.Context, instanceID string) (Observation, erro
 		return Observation{}, err
 	}
 	switch obs.Presence {
+	case Owned:
 	case Absent:
 		return obs, nil
 	case Foreign:
 		return obs, ErrForeign
+	default:
+		return obs, fmt.Errorf("incus: container %s is %s, not stopped", Name(instanceID), obs.Presence)
 	}
 	if _, err := c.call(ctx, "stop", "stop", "--force", ref(Name(instanceID))); err != nil {
 		return obs, err
@@ -337,10 +344,13 @@ func (c *Client) Delete(ctx context.Context, instanceID string) error {
 		return err
 	}
 	switch obs.Presence {
+	case Owned:
 	case Absent:
 		return nil
 	case Foreign:
 		return ErrForeign
+	default:
+		return fmt.Errorf("incus: container %s is %s, not deleted", Name(instanceID), obs.Presence)
 	}
 	if _, err := c.call(ctx, "delete", "delete", "--force", ref(Name(instanceID))); err != nil {
 		return err

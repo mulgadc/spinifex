@@ -406,6 +406,12 @@ func TestForeignObjectIsNeverStoppedOrDeleted(t *testing.T) {
 	assert.Equal(t, "Running", f.containers[testName].status)
 }
 
+// A presence outside the known set never reads as absent, owned or foreign.
+func TestPresenceString_UnknownByDefault(t *testing.T) {
+	assert.Equal(t, "unknown", Unknown.String())
+	assert.Equal(t, "unknown", Presence(99).String())
+}
+
 // A failed or unreadable inspection is an error and never absence, so no
 // cleanup decision rests on it.
 func TestUninspectable(t *testing.T) {

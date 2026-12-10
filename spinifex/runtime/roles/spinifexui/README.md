@@ -64,6 +64,10 @@ The forwarder trusts the cluster CA at `/etc/spinifex/ca.pem`; set `SPINIFEX_CA`
 The **Migrate from AWS** area is a preview behind the build flag `VITE_FEATURE_AWS_MIGRATION`.
 Connect, Discover and Migrate call the gateway: they read the customer's AWS account and create Spinifex resources.
 When the flag is off, which is the default, the build has no migration route, nav entry or code.
+The gateway serves the migration API only on a node with `[nodes.<n>.migration] enabled = true` in `spinifex.toml`, and the daemon runs the copy executor only on such a node.
+The setting is `false` by default and is for lab clusters only: the API does not yet meet every condition for tenant use.
+Set it on every node of the cluster. A flag-on console against a node without the setting shows a service error on each page.
+`connect_template_url` in the same section is the `https` URL of the hosted connection template. When it is empty, Connect offers the template as a download and shows no quick-create link.
 
 - **Dev server:** run `VITE_FEATURE_AWS_MIGRATION=true pnpm dev` in `frontend/`, or put `VITE_FEATURE_AWS_MIGRATION=true` in `spinifexui/.env.development.local`.
   The sidebar then shows **Migrate from AWS**.

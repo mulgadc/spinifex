@@ -22,6 +22,7 @@ vi.mock("@/lib/aws-client", async () => {
 import {
   ec2InstanceQueryOptions,
   ec2InstancesQueryOptions,
+  ec2InstanceTypesQueryOptions,
 } from "@/queries/ec2"
 import type { CreateVpcWizardFormData } from "@/types/ec2"
 
@@ -105,8 +106,11 @@ describe("useStartInstance", () => {
     expect(command.input).toStrictEqual({ InstanceIds: ["i-abc123"] })
   })
 
-  it("marks the cached instance list and detail stale on success", async () => {
+  it("marks the cached instance list, detail and free types stale on success", async () => {
     const queryClient = createTestQueryClient()
+    queryClient.setQueryData(ec2InstanceTypesQueryOptions.queryKey, {
+      $metadata: {},
+    })
     queryClient.setQueryData(ec2InstancesQueryOptions.queryKey, {
       $metadata: {},
     })
@@ -126,6 +130,10 @@ describe("useStartInstance", () => {
     ).toBeTruthy()
     expect(
       queryClient.getQueryState(ec2InstanceQueryOptions("i-abc123").queryKey)
+        ?.isInvalidated,
+    ).toBeTruthy()
+    expect(
+      queryClient.getQueryState(ec2InstanceTypesQueryOptions.queryKey)
         ?.isInvalidated,
     ).toBeTruthy()
   })

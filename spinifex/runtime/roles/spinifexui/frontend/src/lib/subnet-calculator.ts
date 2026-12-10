@@ -158,14 +158,14 @@ export function cidrContains(vpcCidr: string, subnetCidr: string): boolean {
   return sub.network >= vpc.network && subEnd <= vpcEnd
 }
 
-/** Validate a CIDR string for basic format and prefix range. */
+/** Validate a CIDR string for basic format and prefix range. Like the backend, it refuses a leading zero in an octet or the prefix. */
 export function isValidCidr(
   cidr: string,
   minPrefix = 16,
   maxPrefix = 28,
 ): boolean {
   const match =
-    /^(?<octet1>\d{1,3})\.(?<octet2>\d{1,3})\.(?<octet3>\d{1,3})\.(?<octet4>\d{1,3})\/(?<prefix>\d{1,2})$/.exec(
+    /^(?<octet1>0|[1-9]\d{0,2})\.(?<octet2>0|[1-9]\d{0,2})\.(?<octet3>0|[1-9]\d{0,2})\.(?<octet4>0|[1-9]\d{0,2})\/(?<prefix>0|[1-9]\d?)$/.exec(
       cidr,
     )
 

@@ -121,6 +121,19 @@ func Assess(m *Map, t Destination) Summary {
 		}
 		return true
 	}
+	// trustNamesPrincipal sets r to not-supported when its trust policy lets a named IAM user or role assume it.
+	trustNamesPrincipal := func(r *Resource) bool {
+		p, err := namedTrust(r.Role.AssumeRolePolicy)
+		switch {
+		case err != nil:
+			set(r, StatusNotSupported, err.Error())
+		case p != "":
+			set(r, StatusNotSupported, fmt.Sprintf("trust policy of role %s allows the IAM principal %s; Spinifex matches it by name, so another identity of that name could assume the role", r.Role.RoleName, p))
+		default:
+			return false
+		}
+		return true
+	}
 	// usesDefaultSG names the first VPC default group in ids. The bundle does not
 	// generate that group, so a reference to it cannot resolve.
 	usesDefaultSG := func(ids []string) string {
@@ -249,6 +262,7 @@ func Assess(m *Map, t Destination) Summary {
 			case len(r.Role.ReadErrors) > 0:
 				// A policy that was not read can hold a Deny that the migrated role would lose.
 				set(r, StatusNotSupported, "IAM read failed, so the map can miss a policy: "+strings.Join(r.Role.ReadErrors, "; "))
+			case trustNamesPrincipal(r):
 			case policy(r, r.Role.AssumeRolePolicy):
 				set(r, StatusSupported, accountNote(r, r.Role.AssumeRolePolicy)...)
 				r.Status = withNotes(r)

@@ -75,3 +75,58 @@ func spinifexOnlyAllow(doc string) (string, error) {
 	}
 	return "", nil
 }
+
+type trustDoc struct {
+	Statement oneOrMany[trustStatement] `json:"Statement"`
+}
+
+type trustStatement struct {
+	Effect    string          `json:"Effect"`
+	Principal json.RawMessage `json:"Principal"`
+}
+
+// namedTrust returns the first IAM user or role principal that an Allow of a
+// trust policy names, or "" when it names none. Spinifex matches such a
+// principal by name, so another identity of the same name could assume the role.
+// Service principals, the account root and "*" are not named principals.
+func namedTrust(doc string) (string, error) {
+	var d trustDoc
+	if err := json.Unmarshal([]byte(doc), &d); err != nil {
+		return "", fmt.Errorf("trust policy is not valid JSON: %w", err)
+	}
+	for _, s := range d.Statement {
+		if !strings.EqualFold(s.Effect, "Allow") || len(s.Principal) == 0 {
+			continue
+		}
+		var star string
+		if json.Unmarshal(s.Principal, &star) == nil {
+			if star != "*" {
+				return star, nil
+			}
+			continue
+		}
+		var p struct {
+			AWS oneOrMany[string] `json:"AWS"`
+		}
+		if err := json.Unmarshal(s.Principal, &p); err != nil {
+			return "", fmt.Errorf("trust policy principal is not valid: %w", err)
+		}
+		for _, a := range p.AWS {
+			if !unnamedPrincipal(a) {
+				return a, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// unnamedPrincipal is true for "*", an account ID and an account root ARN.
+func unnamedPrincipal(a string) bool {
+	if a == "*" {
+		return true
+	}
+	if len(a) == 12 && strings.Trim(a, "0123456789") == "" {
+		return true
+	}
+	return strings.HasPrefix(a, "arn:") && strings.Contains(a, ":iam::") && strings.HasSuffix(a, ":root")
+}

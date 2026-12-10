@@ -133,3 +133,38 @@ func TestAssessBlocksARoleWithAPermissionsBoundary(t *testing.T) {
 	require.Len(t, r.Differences, 1)
 	assert.Contains(t, r.Differences[0], boundary)
 }
+
+// Verifies: ADR-0021:S8. A trust policy that names an IAM user or role blocks the role.
+func TestS8_AssessBlocksARoleThatTrustsANamedPrincipal(t *testing.T) {
+	const roleID = "arn:aws:iam::111122223333:role/shop-web"
+	for name, c := range map[string]struct {
+		principal string
+		blocked   bool
+	}{
+		"user ARN":         {`{"AWS":"arn:aws:iam::111122223333:user/alice"}`, true},
+		"role ARN in list": {`{"Service":"ec2.amazonaws.com","AWS":["111122223333","arn:aws:iam::999988887777:role/ops"]}`, true},
+		"assumed role":     {`{"AWS":"arn:aws:sts::111122223333:assumed-role/ops/s"}`, true},
+		"unique ID":        {`{"AWS":"AIDAEXAMPLEUSERID1234"}`, true},
+		"service":          {`{"Service":"ec2.amazonaws.com"}`, false},
+		"account root":     {`{"AWS":"arn:aws:iam::111122223333:root"}`, false},
+		"account ID":       {`{"AWS":"111122223333"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := discovertest.Shop()
+			r := m.ByID()[roleID]
+			r.Role.AssumeRolePolicy = `{"Statement":[{"Effect":"Allow","Principal":` + c.principal + `,"Action":"sts:AssumeRole"}]}`
+
+			s := discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
+
+			if !c.blocked {
+				assert.NotEqual(t, discover.StatusNotSupported, r.Status, r.Differences)
+				return
+			}
+			assert.Equal(t, discover.VerdictBlocked, s.Verdict)
+			assert.Equal(t, discover.StatusNotSupported, r.Status)
+			require.NotEmpty(t, r.Differences)
+			assert.Contains(t, r.Differences[0], "shop-web")
+			assert.Contains(t, r.Differences[0], "IAM principal")
+		})
+	}
+}

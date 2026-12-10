@@ -83,6 +83,10 @@ type Deps struct {
 	// behavior); production uses 15s.
 	DeviceDeletedTimeout time.Duration
 
+	// ContainerPollInterval is how often a container guest's unit is read to
+	// see that it stopped. Zero means 2s.
+	ContainerPollInterval time.Duration
+
 	// ConsumeCleanShutdownMarker reports whether the previous run wrote a clean
 	// shutdown marker, consuming it. Nil is treated as "no marker" (cautious recovery).
 	ConsumeCleanShutdownMarker func() bool

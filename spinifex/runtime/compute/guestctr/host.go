@@ -35,12 +35,53 @@ var rootPartTypes = []string{
 	"4f68bce3-e8cd-4db1-96e7-fbcaf984b709", // root (x86-64)
 }
 
+// hostEnv is the host that the root-run steps act on: its directories and the
+// commands and system calls that change it. hostOS is the real host.
+type hostEnv struct {
+	stateRoot, netnsDir, cgroupParent string
+	nbdSocketDir, daemonRuntimeDir    string
+	sysBlock, mountInfo, runc         string
+	cdiPaths                          []string
+	partitionWait, partitionPoll      time.Duration
+
+	run           func(name string, args ...string) error
+	output        func(name string, args ...string) ([]byte, error)
+	mount         func(source, target, fstype string, flags uintptr, data string) error
+	unmount       func(target string, flags int) error
+	chown         func(path string, uid, gid int) error
+	spawnNSHolder func(base uint32) (pid int, stop func(), err error)
+	charDevice    func(path string) (major, minor int64, err error)
+}
+
+func hostOS() hostEnv {
+	return hostEnv{
+		stateRoot:        StateRoot,
+		netnsDir:         netnsDir,
+		cgroupParent:     CgroupParent,
+		nbdSocketDir:     NBDSocketDir,
+		daemonRuntimeDir: DaemonRuntimeDir,
+		sysBlock:         "/sys/block",
+		mountInfo:        "/proc/self/mountinfo",
+		runc:             "runc",
+		cdiPaths:         CDISpecPaths,
+		partitionWait:    partitionWait,
+		partitionPoll:    200 * time.Millisecond,
+		run:              run,
+		output:           func(name string, args ...string) ([]byte, error) { return exec.Command(name, args...).Output() },
+		mount:            unix.Mount,
+		unmount:          unix.Unmount,
+		chown:            os.Chown,
+		spawnNSHolder:    spawnNSHolder,
+		charDevice:       charDevice,
+	}
+}
+
 type paths struct {
 	dir, bundle, rootfs, disk, dmi, nbdFile, userns, netns, cgroup, runcRoot string
 }
 
-func pathsFor(id string) paths {
-	dir := filepath.Join(StateRoot, id)
+func (h hostEnv) pathsFor(id string) paths {
+	dir := filepath.Join(h.stateRoot, id)
 	return paths{
 		dir:      dir,
 		bundle:   filepath.Join(dir, "bundle"),
@@ -48,16 +89,20 @@ func pathsFor(id string) paths {
 		disk:     filepath.Join(dir, "disk"),
 		dmi:      filepath.Join(dir, "dmi"),
 		nbdFile:  filepath.Join(dir, "nbd"),
-		userns:   filepath.Join(StateRoot, "ns", id+".user"),
-		netns:    filepath.Join(netnsDir, NetnsName(id)),
-		cgroup:   filepath.Join(CgroupParent, id),
-		runcRoot: filepath.Join(StateRoot, "runc"),
+		userns:   filepath.Join(h.stateRoot, "ns", id+".user"),
+		netns:    filepath.Join(h.netnsDir, NetnsName(id)),
+		cgroup:   filepath.Join(h.cgroupParent, id),
+		runcRoot: filepath.Join(h.stateRoot, "runc"),
 	}
 }
 
 // ConsoleLogPath is the file GetConsoleOutput reads for id.
 func ConsoleLogPath(id string) string {
-	return filepath.Join(DaemonRuntimeDir, fmt.Sprintf("console-%s.log", id))
+	return consoleLogIn(DaemonRuntimeDir, id)
+}
+
+func consoleLogIn(dir, id string) string {
+	return filepath.Join(dir, fmt.Sprintf("console-%s.log", id))
 }
 
 func run(name string, args ...string) error {
@@ -71,45 +116,47 @@ func run(name string, args ...string) error {
 // Prepare checks the daemon's params for id and sets up everything runc
 // needs: namespaces, the guest network link, the root volume on a host NBD
 // device, the delegated cgroup and the bundle. It runs as root.
-func Prepare(id string) error {
+func Prepare(id string) error { return hostOS().prepare(id) }
+
+func (h hostEnv) prepare(id string) error {
 	if !ValidInstanceID(id) {
 		return fmt.Errorf("invalid instance id %q", id)
 	}
-	p, err := ReadParams(ParamsPath(DaemonRuntimeDir, id), id, runtime.NumCPU())
+	p, err := ReadParams(ParamsPath(h.daemonRuntimeDir, id), id, runtime.NumCPU())
 	if err != nil {
 		return fmt.Errorf("params: %w", err)
 	}
 	// A failed earlier start can leave state behind; start from nothing.
-	if err := Cleanup(id); err != nil {
+	if err := h.cleanup(id); err != nil {
 		return fmt.Errorf("clean earlier state: %w", err)
 	}
-	ps := pathsFor(id)
-	for _, d := range []string{StateRoot, ps.dir, ps.bundle, ps.rootfs, ps.disk, ps.dmi, filepath.Dir(ps.userns)} {
+	ps := h.pathsFor(id)
+	for _, d := range []string{h.stateRoot, ps.dir, ps.bundle, ps.rootfs, ps.disk, ps.dmi, filepath.Dir(ps.userns)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
 	}
 	// The guest's mapped root resolves the rootfs and DMI paths, so it may
 	// pass through these directories but list none of them.
-	for _, d := range []string{StateRoot, ps.dir, ps.bundle, ps.dmi} {
+	for _, d := range []string{h.stateRoot, ps.dir, ps.bundle, ps.dmi} {
 		if err := os.Chmod(d, 0o711); err != nil { //nolint:gosec // traverse-only for the mapped guest root
 			return err
 		}
 	}
-	if err := createNamespaces(p.UIDBase, ps.userns, ps.netns); err != nil {
+	if err := h.createNamespaces(p.UIDBase, ps.userns, ps.netns); err != nil {
 		return err
 	}
-	if err := moveGuestLink(p, ps.netns); err != nil {
+	if err := h.moveGuestLink(p); err != nil {
 		return err
 	}
-	dev, err := attachNBD(filepath.Join(NBDSocketDir, p.NBDSocket))
+	dev, err := h.attachNBD(filepath.Join(h.nbdSocketDir, p.NBDSocket))
 	if err != nil {
 		return err
 	}
 	if err := os.WriteFile(ps.nbdFile, []byte(dev), 0o600); err != nil {
 		return err
 	}
-	part, fstype, err := findRootPartition(dev)
+	part, fstype, err := h.findRootPartition(dev)
 	if err != nil {
 		return err
 	}
@@ -117,10 +164,10 @@ func Prepare(id string) error {
 	if strings.HasPrefix(fstype, "ext") {
 		opts += ",errors=remount-ro"
 	}
-	if err := run("mount", "-t", fstype, "-o", opts, part, ps.disk); err != nil {
+	if err := h.run("mount", "-t", fstype, "-o", opts, part, ps.disk); err != nil {
 		return err
 	}
-	if err := run("mount", "--bind", "-o", "X-mount.idmap="+ps.userns, ps.disk, ps.rootfs); err != nil {
+	if err := h.run("mount", "--bind", "-o", "X-mount.idmap="+ps.userns, ps.disk, ps.rootfs); err != nil {
 		return err
 	}
 	for name, v := range DMIValues(p) {
@@ -135,23 +182,20 @@ func Prepare(id string) error {
 	if err := os.WriteFile(filepath.Join(hv, "uuid"), []byte(p.SMBIOSUUID+"\n"), 0o444); err != nil { //nolint:gosec // read by the mapped guest root
 		return err
 	}
-	if err := delegateCgroup(ps.cgroup, p.UIDBase); err != nil {
+	if err := h.delegateCgroup(ps.cgroup, p.UIDBase); err != nil {
 		return err
 	}
-	gpu, err := LoadGPUEdits()
+	gpu, err := loadGPUEdits(h.cdiPaths)
 	if err != nil {
 		return err
 	}
 	var nodes []DeviceNode
 	for _, path := range gpu.DeviceNodes {
-		var st unix.Stat_t
-		if err := unix.Stat(path, &st); err != nil {
-			return fmt.Errorf("stat %s: %w", path, err)
+		major, minor, err := h.charDevice(path)
+		if err != nil {
+			return err
 		}
-		if st.Mode&unix.S_IFMT != unix.S_IFCHR {
-			return fmt.Errorf("%s is not a character device", path)
-		}
-		nodes = append(nodes, DeviceNode{Path: path, Major: int64(unix.Major(st.Rdev)), Minor: int64(unix.Minor(st.Rdev))})
+		nodes = append(nodes, DeviceNode{Path: path, Major: major, Minor: minor})
 	}
 	spec := BuildSpec(p, SpecInput{RootFS: ps.rootfs, UserNS: ps.userns, NetNS: ps.netns, DMIDir: ps.dmi, GPUDevices: nodes, GPUBinds: gpu.Binds})
 	data, err := json.MarshalIndent(spec, "", " ")
@@ -161,23 +205,24 @@ func Prepare(id string) error {
 	return os.WriteFile(filepath.Join(ps.bundle, "config.json"), data, 0o600)
 }
 
-// createNamespaces makes a user namespace with the guest's id map and a
-// network namespace it owns, and pins both to files. The guest must own its
-// network namespace, or the kernel refuses to mount sysfs in it.
-func createNamespaces(base uint32, userFile, netFile string) error {
-	for _, d := range []string{filepath.Dir(userFile), filepath.Dir(netFile)} {
-		if err := ensurePrivateMount(d); err != nil {
-			return err
-		}
+// charDevice returns the device numbers of a character device node.
+func charDevice(path string) (int64, int64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return 0, 0, fmt.Errorf("stat %s: %w", path, err)
 	}
-	for _, f := range []string{userFile, netFile} {
-		if err := os.WriteFile(f, nil, 0o600); err != nil {
-			return err
-		}
+	if st.Mode&unix.S_IFMT != unix.S_IFCHR {
+		return 0, 0, fmt.Errorf("%s is not a character device", path)
 	}
+	return int64(unix.Major(st.Rdev)), int64(unix.Minor(st.Rdev)), nil
+}
+
+// spawnNSHolder starts a process in a new user and network namespace with
+// the guest's id map. stop ends it once its namespaces are pinned.
+func spawnNSHolder(base uint32) (int, func(), error) {
 	sleep, err := exec.LookPath("sleep")
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	holder := exec.Command(sleep, "60")
 	holder.SysProcAttr = &syscall.SysProcAttr{
@@ -187,16 +232,37 @@ func createNamespaces(base uint32, userFile, netFile string) error {
 		GidMappingsEnableSetgroups: true,
 	}
 	if err := holder.Start(); err != nil {
-		return fmt.Errorf("start namespace holder: %w", err)
+		return 0, nil, fmt.Errorf("start namespace holder: %w", err)
 	}
-	defer func() {
+	return holder.Process.Pid, func() {
 		_ = holder.Process.Kill()
 		_ = holder.Wait()
-	}()
-	for ns, f := range map[string]string{"user": userFile, "net": netFile} {
-		src := fmt.Sprintf("/proc/%d/ns/%s", holder.Process.Pid, ns)
-		if err := unix.Mount(src, f, "", unix.MS_BIND, ""); err != nil {
-			return fmt.Errorf("pin %s namespace: %w", ns, err)
+	}, nil
+}
+
+// createNamespaces makes a user namespace with the guest's id map and a
+// network namespace it owns, and pins both to files. The guest must own its
+// network namespace, or the kernel refuses to mount sysfs in it.
+func (h hostEnv) createNamespaces(base uint32, userFile, netFile string) error {
+	for _, d := range []string{filepath.Dir(userFile), filepath.Dir(netFile)} {
+		if err := h.ensurePrivateMount(d); err != nil {
+			return err
+		}
+	}
+	for _, f := range []string{userFile, netFile} {
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			return err
+		}
+	}
+	pid, stop, err := h.spawnNSHolder(base)
+	if err != nil {
+		return err
+	}
+	defer stop()
+	for _, ns := range []struct{ kind, file string }{{"user", userFile}, {"net", netFile}} {
+		src := fmt.Sprintf("/proc/%d/ns/%s", pid, ns.kind)
+		if err := h.mount(src, ns.file, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("pin %s namespace: %w", ns.kind, err)
 		}
 	}
 	return nil
@@ -204,43 +270,43 @@ func createNamespaces(base uint32, userFile, netFile string) error {
 
 // ensurePrivateMount makes dir a private mount point, as `ip netns` does, so
 // a namespace bind mount does not propagate to other mount namespaces.
-func ensurePrivateMount(dir string) error {
+func (h hostEnv) ensurePrivateMount(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // same mode as /run/netns
 		return err
 	}
-	if !isMountpoint(dir) {
-		if err := unix.Mount(dir, dir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+	if !h.isMountpoint(dir) {
+		if err := h.mount(dir, dir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 			return fmt.Errorf("bind %s: %w", dir, err)
 		}
 	}
-	if err := unix.Mount("", dir, "", unix.MS_PRIVATE|unix.MS_REC, ""); err != nil {
+	if err := h.mount("", dir, "", unix.MS_PRIVATE|unix.MS_REC, ""); err != nil {
 		return fmt.Errorf("make %s private: %w", dir, err)
 	}
 	return nil
 }
 
 // moveGuestLink moves the veth peer into the guest namespace as eth0.
-func moveGuestLink(p Params, netns string) error {
+func (h hostEnv) moveGuestLink(p Params) error {
 	name := NetnsName(p.InstanceID)
-	if err := run("ip", "link", "set", p.VethPeer, "netns", name); err != nil {
+	if err := h.run("ip", "link", "set", p.VethPeer, "netns", name); err != nil {
 		return err
 	}
-	if err := run("ip", "-n", name, "link", "set", p.VethPeer, "name", "eth0", "address", p.MAC, "mtu", strconv.Itoa(p.MTU)); err != nil {
+	if err := h.run("ip", "-n", name, "link", "set", p.VethPeer, "name", "eth0", "address", p.MAC, "mtu", strconv.Itoa(p.MTU)); err != nil {
 		return err
 	}
-	return run("ip", "-n", name, "link", "set", "lo", "up")
+	return h.run("ip", "-n", name, "link", "set", "lo", "up")
 }
 
 // attachNBD connects the export behind socket to the first free /dev/nbdN.
 // nbd-client runs without -persist, so it never reconnects after
 // viperblockd removes the export.
-func attachNBD(socket string) (string, error) {
+func (h hostEnv) attachNBD(socket string) (string, error) {
 	if st, err := os.Lstat(socket); err != nil || st.Mode()&os.ModeSocket == 0 {
 		return "", fmt.Errorf("NBD socket %s is not a socket", socket)
 	}
 	for i := range 64 {
 		dev := fmt.Sprintf("nbd%d", i)
-		sys := filepath.Join("/sys/block", dev)
+		sys := filepath.Join(h.sysBlock, dev)
 		if _, err := os.Stat(sys); err != nil {
 			break
 		}
@@ -250,7 +316,7 @@ func attachNBD(socket string) (string, error) {
 		if size, _ := os.ReadFile(filepath.Join(sys, "size")); strings.TrimSpace(string(size)) != "0" {
 			continue
 		}
-		if err := run("nbd-client", "-u", socket, "/dev/"+dev); err != nil {
+		if err := h.run("nbd-client", "-u", socket, "/dev/"+dev); err != nil {
 			return "", err
 		}
 		return "/dev/" + dev, nil
@@ -265,26 +331,26 @@ type partition struct {
 
 // findRootPartition picks the partition with a GPT root type or a root label,
 // else the largest ext4 or XFS partition.
-func findRootPartition(dev string) (string, string, error) {
+func (h hostEnv) findRootPartition(dev string) (string, string, error) {
 	base := filepath.Base(dev)
 	var parts []partition
-	deadline := time.Now().Add(partitionWait)
+	deadline := time.Now().Add(h.partitionWait)
 	for {
-		entries, _ := filepath.Glob(filepath.Join("/sys/block", base, base+"p*"))
+		entries, _ := filepath.Glob(filepath.Join(h.sysBlock, base, base+"p*"))
 		if len(entries) > 0 {
 			for _, e := range entries {
 				name := filepath.Base(e)
 				sz, _ := os.ReadFile(filepath.Join(e, "size"))
 				sectors, _ := strconv.ParseInt(strings.TrimSpace(string(sz)), 10, 64)
-				parts = append(parts, probePartition("/dev/"+name, sectors))
+				parts = append(parts, h.probePartition("/dev/"+name, sectors))
 			}
 			break
 		}
 		if time.Now().After(deadline) {
 			return "", "", fmt.Errorf("%s has no partitions", dev)
 		}
-		_ = run("partx", "-u", dev)
-		time.Sleep(200 * time.Millisecond)
+		_ = h.run("partx", "-u", dev)
+		time.Sleep(h.partitionPoll)
 	}
 	usable := slices.DeleteFunc(parts, func(p partition) bool { return p.fstype != "ext4" && p.fstype != "xfs" })
 	for _, p := range usable {
@@ -299,9 +365,9 @@ func findRootPartition(dev string) (string, string, error) {
 	return usable[0].dev, usable[0].fstype, nil
 }
 
-func probePartition(dev string, sectors int64) partition {
+func (h hostEnv) probePartition(dev string, sectors int64) partition {
 	p := partition{dev: dev, sectors: sectors}
-	out, err := exec.Command("blkid", "-p", "-o", "export", dev).Output()
+	out, err := h.output("blkid", "-p", "-o", "export", dev)
 	if err != nil {
 		return p
 	}
@@ -325,31 +391,31 @@ func probePartition(dev string, sectors int64) partition {
 
 // delegateCgroup creates the guest's cgroup and gives it to the guest root,
 // so systemd in the guest can manage its own subtree.
-func delegateCgroup(dir string, base uint32) error {
-	if err := os.MkdirAll(CgroupParent, 0o755); err != nil { //nolint:gosec // cgroupfs directory mode
+func (h hostEnv) delegateCgroup(dir string, base uint32) error {
+	if err := os.MkdirAll(h.cgroupParent, 0o755); err != nil { //nolint:gosec // cgroupfs directory mode
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(CgroupParent, "cgroup.subtree_control"), []byte("+cpuset +cpu +memory +pids +io"), 0); err != nil {
+	if err := os.WriteFile(filepath.Join(h.cgroupParent, "cgroup.subtree_control"), []byte("+cpuset +cpu +memory +pids +io"), 0); err != nil {
 		return fmt.Errorf("enable guest cgroup controllers: %w", err)
 	}
 	if err := os.Mkdir(dir, 0o755); err != nil { //nolint:gosec // cgroupfs directory mode
 		return err
 	}
 	for _, f := range []string{"", "cgroup.procs", "cgroup.subtree_control", "cgroup.threads"} {
-		if err := os.Chown(filepath.Join(dir, f), int(base), int(base)); err != nil {
+		if err := h.chown(filepath.Join(dir, f), int(base), int(base)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func isMountpoint(path string) bool {
-	return mountsUnder(path, true) > 0
+func (h hostEnv) isMountpoint(path string) bool {
+	return h.mountsUnder(path, true) > 0
 }
 
 // mountsUnder counts mount points at path, or at or below it when exact is false.
-func mountsUnder(path string, exact bool) int {
-	f, err := os.Open("/proc/self/mountinfo")
+func (h hostEnv) mountsUnder(path string, exact bool) int {
+	f, err := os.Open(h.mountInfo)
 	if err != nil {
 		return 0
 	}
@@ -372,34 +438,36 @@ func mountsUnder(path string, exact bool) int {
 // Cleanup removes everything Prepare and Run made for id, in the order that
 // keeps data safe: stop the container, unmount, then disconnect NBD. It is
 // safe to call when nothing exists.
-func Cleanup(id string) error {
+func Cleanup(id string) error { return hostOS().cleanup(id) }
+
+func (h hostEnv) cleanup(id string) error {
 	if !ValidInstanceID(id) {
 		return fmt.Errorf("invalid instance id %q", id)
 	}
-	ps := pathsFor(id)
+	ps := h.pathsFor(id)
 	var errs []error
 	if _, err := os.Stat(filepath.Join(ps.runcRoot, id)); err == nil {
-		if err := run("runc", "--root", ps.runcRoot, "delete", "--force", id); err != nil {
+		if err := h.run(h.runc, "--root", ps.runcRoot, "delete", "--force", id); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	for _, mp := range []string{ps.rootfs, ps.disk} {
-		if isMountpoint(mp) {
-			if err := unix.Unmount(mp, 0); err != nil {
+		if h.isMountpoint(mp) {
+			if err := h.unmount(mp, 0); err != nil {
 				errs = append(errs, fmt.Errorf("unmount %s: %w", mp, err))
 			}
 		}
 	}
-	if dev, err := os.ReadFile(ps.nbdFile); err == nil && mountsUnder(ps.dir, false) == 0 {
-		if err := run("nbd-client", "-d", strings.TrimSpace(string(dev))); err != nil {
+	if dev, err := os.ReadFile(ps.nbdFile); err == nil && h.mountsUnder(ps.dir, false) == 0 {
+		if err := h.run("nbd-client", "-d", strings.TrimSpace(string(dev))); err != nil {
 			errs = append(errs, err)
 		} else {
 			_ = os.Remove(ps.nbdFile)
 		}
 	}
 	for _, f := range []string{ps.netns, ps.userns} {
-		if isMountpoint(f) {
-			if err := unix.Unmount(f, unix.MNT_DETACH); err != nil {
+		if h.isMountpoint(f) {
+			if err := h.unmount(f, unix.MNT_DETACH); err != nil {
 				errs = append(errs, fmt.Errorf("unmount %s: %w", f, err))
 			}
 		}
@@ -410,7 +478,7 @@ func Cleanup(id string) error {
 	if err := os.Remove(ps.cgroup); err != nil && !os.IsNotExist(err) {
 		errs = append(errs, fmt.Errorf("remove cgroup: %w", err))
 	}
-	if len(errs) == 0 && mountsUnder(ps.dir, false) == 0 {
+	if len(errs) == 0 && h.mountsUnder(ps.dir, false) == 0 {
 		if err := os.RemoveAll(ps.dir); err != nil {
 			errs = append(errs, err)
 		}
@@ -422,12 +490,14 @@ func Cleanup(id string) error {
 // terminal and the guest console is copied to the console log. Signals are
 // forwarded to runc, which passes them to the guest's PID 1. Run returns the
 // exit code of runc, which is 128+signal when PID 1 was killed by a signal.
-func Run(id string) (int, error) {
+func Run(id string) (int, error) { return hostOS().runGuest(id) }
+
+func (h hostEnv) runGuest(id string) (int, error) {
 	if !ValidInstanceID(id) {
 		return 1, fmt.Errorf("invalid instance id %q", id)
 	}
-	ps := pathsFor(id)
-	logf, err := openConsoleLog(id)
+	ps := h.pathsFor(id)
+	logf, err := h.openConsoleLog(id)
 	if err != nil {
 		return 1, err
 	}
@@ -439,7 +509,7 @@ func Run(id string) (int, error) {
 	}
 	defer master.Close()
 
-	cmd := exec.Command("runc", "--root", ps.runcRoot, "run", "--bundle", ps.bundle, id)
+	cmd := exec.Command(h.runc, "--root", ps.runcRoot, "run", "--bundle", ps.bundle, id)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := cmd.Start(); err != nil {
@@ -476,14 +546,14 @@ func Run(id string) (int, error) {
 }
 
 // openConsoleLog opens the console log for append, readable by the daemon's group.
-func openConsoleLog(id string) (*os.File, error) {
-	path := ConsoleLogPath(id)
+func (h hostEnv) openConsoleLog(id string) (*os.File, error) {
+	path := consoleLogIn(h.daemonRuntimeDir, id)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o640) //nolint:gosec // the daemon's group reads the console log
 	if err != nil {
 		return nil, err
 	}
 	var st unix.Stat_t
-	if err := unix.Stat(DaemonRuntimeDir, &st); err == nil {
+	if err := unix.Stat(h.daemonRuntimeDir, &st); err == nil {
 		_ = f.Chown(0, int(st.Gid))
 	}
 	return f, nil

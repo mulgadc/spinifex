@@ -48,8 +48,10 @@ type Bind struct {
 
 // LoadGPUEdits reads the first CDI spec found and takes the edits of the
 // "all" device plus the common edits.
-func LoadGPUEdits() (GPUEdits, error) {
-	for _, p := range CDISpecPaths {
+func LoadGPUEdits() (GPUEdits, error) { return loadGPUEdits(CDISpecPaths) }
+
+func loadGPUEdits(specPaths []string) (GPUEdits, error) {
+	for _, p := range specPaths {
 		data, err := os.ReadFile(p)
 		if os.IsNotExist(err) {
 			continue
@@ -59,7 +61,7 @@ func LoadGPUEdits() (GPUEdits, error) {
 		}
 		return parseGPUEdits(data, resolveSonameLinks)
 	}
-	return GPUEdits{}, fmt.Errorf("no CDI spec in %v", CDISpecPaths)
+	return GPUEdits{}, fmt.Errorf("no CDI spec in %v", specPaths)
 }
 
 func parseGPUEdits(data []byte, links func(map[string]string) []Bind) (GPUEdits, error) {

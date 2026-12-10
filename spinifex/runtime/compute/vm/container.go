@@ -344,9 +344,13 @@ func writeGuestPid(id string, pid int) error {
 // moves the PID file first, so the watcher sees it and leaves the exit alone.
 func (m *Manager) watchContainer(instance *VM, pid int) {
 	instance.qemuPID.Store(int64(pid))
-	go func() {
+	interval := m.deps.ContainerPollInterval
+	if interval <= 0 {
+		interval = containerPollInterval
+	}
+	m.goroutineWg.Go(func() {
 		for {
-			time.Sleep(containerPollInterval)
+			time.Sleep(interval)
 			if instance.qemuPID.Load() != int64(pid) {
 				return
 			}
@@ -359,7 +363,7 @@ func (m *Manager) watchContainer(instance *VM, pid int) {
 			m.handleContainerExit(instance, pid, u.ExecMainStatus)
 			return
 		}
-	}()
+	})
 }
 
 func (m *Manager) handleContainerExit(instance *VM, pid, status int) {

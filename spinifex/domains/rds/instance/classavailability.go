@@ -40,6 +40,6 @@ func (s *Service) requireRunnableClass(ctx context.Context, class, instanceType 
 
 func unsupportedCombination(class string, engine rdsengine.Engine, engineVersion string) error {
 	return awserrors.Errorf(awserrors.ErrorInvalidParameterCombination,
-			"RDS does not support creating a DB instance with the following combination: DBInstanceClass=%s, Engine=%s, EngineVersion=%s, LicenseModel=%s. For supported combinations of instance class and database engine version, see the documentation.",
-			class, engine.Name, engineVersion, engine.LicenseModel())
+		"RDS does not support creating a DB instance with the following combination: DBInstanceClass=%s, Engine=%s, EngineVersion=%s, LicenseModel=%s. For supported combinations of instance class and database engine version, see the documentation.",
+		class, engine.Name, engineVersion, engine.LicenseModel())
 }

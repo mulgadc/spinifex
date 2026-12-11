@@ -30,6 +30,9 @@ func (s *Service) CreateDBInstance(ctx context.Context, input *rds.CreateDBInsta
 	if err != nil {
 		return nil, err
 	}
+	if err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion); err != nil {
+		return nil, err
+	}
 	kv, err := s.bucket(ctx, accountID)
 	if err != nil {
 		return nil, err

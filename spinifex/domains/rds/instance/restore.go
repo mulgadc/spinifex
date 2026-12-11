@@ -53,6 +53,9 @@ func (s *Service) RestoreDBInstanceFromDBSnapshot(ctx context.Context, input *rd
 	if err != nil {
 		return nil, err
 	}
+	if err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion); err != nil {
+		return nil, err
+	}
 	placement, err := s.resolvePlacement(ctx, accountID, req)
 	if err != nil {
 		return nil, err

@@ -16,20 +16,28 @@ set -eu
 K3S_VERSION="v1.32.5+k3s1"
 K3S_URL_BASE="https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION}"
 
-# Pull the upstream signed checksums file and pin the amd64 line. A tampered
-# release replacing both files would still produce a self-consistent download,
-# so the SHA file URL is the trust anchor — anyone forging a Mulga AMI build
-# would need to compromise the k3s-io GitHub release artefacts.
-echo "[eks-node-setup] fetching k3s checksums ${K3S_VERSION}"
-curl -fsSL -o /tmp/k3s-checksums.txt "${K3S_URL_BASE}/sha256sum-amd64.txt"
-K3S_SHA256=$(awk '/[ \t]k3s$/{print $1; exit}' /tmp/k3s-checksums.txt)
+# The appliance runs on a host of the guest architecture, so uname -m is the
+# guest's. k3s names the amd64 binary "k3s" and the arm64 binary "k3s-arm64".
+case "$(uname -m)" in
+    x86_64) K3S_CHECKSUMS="sha256sum-amd64.txt" K3S_ASSET="k3s" ;;
+    aarch64) K3S_CHECKSUMS="sha256sum-arm64.txt" K3S_ASSET="k3s-arm64" ;;
+    *) echo "[eks-node-setup] no k3s build for $(uname -m)"; exit 1 ;;
+esac
+
+# Pull the upstream signed checksums file and pin the line of the asset. A
+# tampered release replacing both files would still produce a self-consistent
+# download, so the SHA file URL is the trust anchor — anyone forging a Mulga AMI
+# build would need to compromise the k3s-io GitHub release artefacts.
+echo "[eks-node-setup] fetching k3s checksums ${K3S_VERSION} (${K3S_CHECKSUMS})"
+curl -fsSL -o /tmp/k3s-checksums.txt "${K3S_URL_BASE}/${K3S_CHECKSUMS}"
+K3S_SHA256=$(awk -v asset="${K3S_ASSET}" '$2 == asset {print $1; exit}' /tmp/k3s-checksums.txt)
 if [ -z "${K3S_SHA256}" ]; then
     echo "[eks-node-setup] could not parse k3s sha256 from upstream checksums"
     cat /tmp/k3s-checksums.txt
     exit 1
 fi
 echo "[eks-node-setup] downloading k3s ${K3S_VERSION} (sha256=${K3S_SHA256})"
-curl -fsSL -o /usr/local/bin/k3s "${K3S_URL_BASE}/k3s"
+curl -fsSL -o /usr/local/bin/k3s "${K3S_URL_BASE}/${K3S_ASSET}"
 echo "${K3S_SHA256}  /usr/local/bin/k3s" > /tmp/k3s.sha256
 if ! sha256sum -c /tmp/k3s.sha256; then
     echo "[eks-node-setup] k3s SHA256 mismatch — refusing to bake AMI"
@@ -116,24 +124,29 @@ touch /var/lib/spinifex-eks/first-boot.pending 2>/dev/null || {
     touch /var/lib/spinifex-eks/first-boot.pending
 }
 
-# Bind /dev/console to the serial port so userspace boot output — OpenRC
-# service starts, cloud-init, role selection, and k3s-first-boot diagnostics —
-# reaches ttyS0, which the orchestrator captures to a host-side log. The stock
-# Alpine cloud image lists `console=tty0` LAST in default_kernel_opts; Linux
-# makes the last console= the controlling /dev/console, so userspace logs to
-# the framebuffer and the serial capture sees only kernel dmesg. Reorder so
-# ttyS0 is last in both the generator config and the rendered extlinux.conf.
-sed -i \
-    's|console=ttyS0,115200n8 console=ttyAMA0,115200n8 console=tty0|console=tty0 console=ttyAMA0,115200n8 console=ttyS0,115200n8|' \
-    /etc/update-extlinux.conf /boot/extlinux.conf
+# Bind /dev/console to the serial port so userspace boot output (OpenRC service
+# starts, cloud-init, role selection, k3s-first-boot diagnostics) reaches the serial console the
+# orchestrator captures host-side. Linux makes the last console= the controlling
+# one, and stock Alpine lists tty0 last, so reorder.
+# The aarch64 UEFI image boots with GRUB and its serial port is ttyAMA0; the
+# x86_64 BIOS image boots with extlinux and its serial port is ttyS0.
+if [ -f /etc/default/grub ]; then
+    sed -i \
+        -e 's|console=ttyS0,115200n8 console=ttyAMA0,115200n8 console=tty0|console=tty0 console=ttyS0,115200n8 console=ttyAMA0,115200n8|' \
+        -e 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=1/' \
+        /etc/default/grub
+    grub-mkconfig -o /boot/grub/grub.cfg
+else
+    sed -i \
+        's|console=ttyS0,115200n8 console=ttyAMA0,115200n8 console=tty0|console=tty0 console=ttyAMA0,115200n8 console=ttyS0,115200n8|' \
+        /etc/update-extlinux.conf /boot/extlinux.conf
 
-# Cut the boot-menu countdown from 10s to ~1s. The stock cloud image waits 10s at
-# the SYSLINUX menu before auto-booting — a fixed, network-independent tax on every
-# VM start. Patch the generator config (timeout in seconds) and the rendered output
-# (TIMEOUT in 1/10s) so a regenerate keeps the short value. A small nonzero value is
-# kept so the menu stays interruptible over serial; TIMEOUT 0 would wait forever.
-sed -i 's/^timeout=.*/timeout=1/' /etc/update-extlinux.conf
-sed -i 's/^TIMEOUT[[:space:]].*/TIMEOUT 10/' /boot/extlinux.conf
+    # Cut the boot-menu countdown from 10s to ~1s, a fixed tax on every VM start.
+    # Both the generator config (seconds) and the rendered output (1/10s) are
+    # patched so a regenerate keeps it; a small nonzero keeps it interruptible.
+    sed -i 's/^timeout=.*/timeout=1/' /etc/update-extlinux.conf
+    sed -i 's/^TIMEOUT[[:space:]].*/TIMEOUT 10/' /boot/extlinux.conf
+fi
 
 # Disable dhcpcd IPv4LL so it never hijacks IMDS on a multi-NIC system VM. The
 # EKS control plane is dual-NIC; the mgmt NIC sits on br-mgmt (no DHCP server),

@@ -870,6 +870,7 @@ func TestResolveEngineAMIMatchesOnManifestTags(t *testing.T) {
 		"tag:engine":                      "postgres",
 		"tag:engine-version":              "18",
 		"tag:" + dataVolumeContractTagKey: dataVolumeContractV1,
+		"state":                           ec2.ImageStateAvailable,
 	}, got)
 }
 

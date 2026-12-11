@@ -550,6 +550,8 @@ func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, ver
 		{Name: aws.String("tag:" + tags.ManagedByKey), Values: aws.StringSlice([]string{tags.ManagedByRDS})},
 		{Name: aws.String("tag:" + engineTagKey), Values: aws.StringSlice([]string{engine})},
 		{Name: aws.String("tag:" + dataVolumeContractTagKey), Values: aws.StringSlice([]string{dataVolumeContractV1})},
+		// A pending build cannot launch, so it must not displace an available one.
+		{Name: aws.String("state"), Values: aws.StringSlice([]string{ec2.ImageStateAvailable})},
 	}
 	if version != "" {
 		filters = append(filters, &ec2.Filter{

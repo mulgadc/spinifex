@@ -122,8 +122,23 @@ fi
 # Only a 404 means there is nothing to back up; any other error stops here.
 if head="$(aws s3api head-object --endpoint-url "${R2_ENDPOINT}" \
         --bucket "${R2_BUCKET}" --key "system-ami/${qcow2}" 2>&1)"; then
+    # The hash is a label from the live sidecar, not proof of the bytes: a
+    # restore verifies the pair first. The timestamp makes each attempt unique.
+    live_sha="$(aws s3 cp --endpoint-url "${R2_ENDPOINT}" "${s3}/${sha}" - | cut -d" " -f1)" || live_sha=""
+    [[ "${live_sha}" =~ ^[0-9a-f]{64}$ ]] || {
+        echo "live ${qcow2} has no readable ${sha}; see the orphan repair in cloudflare-r2.md" >&2
+        exit 1
+    }
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    archive="system-ami/archive/${OBJECT_BASE}-${stamp}.qcow2"
+    archive="system-ami/archive/${OBJECT_BASE}-${stamp}-${live_sha:0:12}.qcow2"
+    if head="$(aws s3api head-object --endpoint-url "${R2_ENDPOINT}" \
+            --bucket "${R2_BUCKET}" --key "${archive}" 2>&1)"; then
+        echo "archive key s3://${R2_BUCKET}/${archive} exists; refusing to overwrite it" >&2
+        exit 1
+    elif ! grep -q "(404)" <<<"${head}"; then
+        echo "${head}" >&2
+        exit 1
+    fi
     echo "+ backing up current object to s3://${R2_BUCKET}/${archive}"
     # R2 implements neither GetObjectTagging, which a multipart copy with the
     # default --copy-props calls, nor x-amz-tagging-directive, which

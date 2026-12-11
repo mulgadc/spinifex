@@ -695,3 +695,18 @@ func TestAvailableImages_RDSPostgresEntry(t *testing.T) {
 	assert.Equal(t, "format-auth-v1", img.Tags["rds-data-volume-contract"],
 		"RDS launches must exclude images that still discover generic data disks")
 }
+
+// Each arm64 RDS entry carries the same resolution tags as its x86_64 entry, so
+// a Graviton class finds it, and boots UEFI, the only arm64 boot mode.
+func TestAvailableImages_RDSArm64EntriesMatchTheirX86Entries(t *testing.T) {
+	for _, engine := range []string{"postgres", "mariadb"} {
+		x86, ok := AvailableImages["spinifex-rds-"+engine]
+		require.True(t, ok, engine)
+		arm, ok := AvailableImages["spinifex-rds-"+engine+"-arm64"]
+		require.True(t, ok, "spinifex-rds-%s-arm64 must be in the system image catalog", engine)
+		assert.Equal(t, x86.Tags, arm.Tags, engine)
+		assert.Equal(t, "arm64", arm.Arch, engine)
+		assert.Equal(t, "uefi", arm.BootMode, engine)
+		assert.Equal(t, "https://iso.mulgadc.com/system-ami/spinifex-rds-"+engine+"-arm64.qcow2", arm.URL, engine)
+	}
+}

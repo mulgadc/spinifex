@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/zoneid"
@@ -20,9 +21,11 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
@@ -736,6 +739,14 @@ func launchService(config *config.ClusterConfig) error {
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
 	})
+	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnv{
+		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,
+		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
+		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
+		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
+		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
+		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
+	})
 	stsDeps := stsawsapi.Deps{STS: stsService, IAM: iamService}
 	stsControlPlane := stsawsapi.NewRegistration(stsDeps)
 	// The relay hands queued SQS work to the worker polling this gateway; the
@@ -789,7 +800,7 @@ func launchService(config *config.ClusterConfig) error {
 		Admission:    admission,
 		PublicRoutes: publicRoutes,
 		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsDeps)},
-	}, append([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane, ec2ControlPlane}, append(sqsControlPlane, lambdaTestRoutes(lambdaControlPlane)...)...)...)
+	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
 	if err != nil {
 		return fmt.Errorf("awsgw: %w", err)
 	}
@@ -836,8 +847,18 @@ func launchService(config *config.ClusterConfig) error {
 		},
 	}
 
+	stopSignals := make(chan os.Signal, 1)
+	signal.Notify(stopSignals, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(stopSignals)
+	go func() {
+		sig := <-stopSignals
+		slog.Info("AWS Gateway stopping", "signal", sig.String())
+		drainMigrations(migrationDeps, migrationDrainTimeout)
+		_ = server.Close()
+	}()
+
 	slog.Info("AWS Gateway listening", "addr", nodeConfig.AWSGW.Host)
-	if err := server.ListenAndServeTLS("", ""); err != nil {
+	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("Failed to start TLS listener", "err", err)
 		os.Exit(1)
 	}

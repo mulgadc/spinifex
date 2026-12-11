@@ -471,6 +471,8 @@ interface TopologyCanvasProps<N extends Node> {
   onNodeClick?: (node: N) => void
   // A new layout remounts the flow, so it fits the view again.
   layoutKey?: string
+  // Fit the view to these cards only, for a map taller than its panel.
+  fitNodes?: string[]
 }
 
 // The React Flow shell every topology shares: themed, fitted, read-only, with
@@ -483,6 +485,7 @@ export function TopologyCanvas<N extends Node>({
   nodeTypes,
   onNodeClick,
   layoutKey,
+  fitNodes,
 }: TopologyCanvasProps<N>) {
   const { theme } = useTheme()
   const [hover, setHover] = useState<Hover>()
@@ -517,6 +520,11 @@ export function TopologyCanvas<N extends Node>({
         edgeTypes={EDGE_TYPES}
         edges={focused}
         fitView
+        fitViewOptions={
+          fitNodes
+            ? { nodes: fitNodes.map((id) => ({ id })), maxZoom: 1 }
+            : undefined
+        }
         key={layoutKey}
         // Low enough for a wide map to fit a side panel whole.
         minZoom={0.2}

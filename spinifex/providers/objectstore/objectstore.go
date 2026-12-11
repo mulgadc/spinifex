@@ -223,10 +223,19 @@ func (m *MemoryObjectStore) GetObject(_ context.Context, input *s3.GetObjectInpu
 		return nil, &NoSuchKeyError{Key: *input.Key}
 	}
 
+	etag := etagOf(data)
+	if r := aws.StringValue(input.Range); r != "" {
+		var first, last int64
+		if _, err := fmt.Sscanf(r, "bytes=%d-%d", &first, &last); err != nil || first < 0 || last < first || first >= int64(len(data)) {
+			return nil, awserr.New("InvalidRange", "The requested range is not satisfiable", nil)
+		}
+		last = min(last, int64(len(data))-1)
+		data = data[first : last+1]
+	}
 	return &s3.GetObjectOutput{
 		Body:          io.NopCloser(bytes.NewReader(data)),
 		ContentLength: aws.Int64(int64(len(data))),
-		ETag:          aws.String(etagOf(data)),
+		ETag:          aws.String(etag),
 	}, nil
 }
 

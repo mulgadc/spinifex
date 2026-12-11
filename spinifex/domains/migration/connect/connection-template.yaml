@@ -1,0 +1,213 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Spinifex migration connection. Grants Spinifex two roles through IAM Roles
+  Anywhere: read-only discovery, and data copy that may only create its own
+  tagged snapshots. Copy the ConnectionCode output into the Spinifex console.
+  Delete the stack to revoke access.
+Parameters:
+  ConnectionId:
+    Type: String
+    Description: The Spinifex connection ID. Spinifex fills this in.
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,35}$"
+    ConstraintDescription: Use the connection ID that Spinifex shows.
+  CaCertificateBody:
+    Type: String
+    Description: Base64 body of the Spinifex migration CA certificate. Spinifex fills this in.
+    AllowedPattern: "^[A-Za-z0-9+/]+={0,2}$"
+    MaxLength: 4000
+    ConstraintDescription: Use the CA certificate value that Spinifex shows.
+  CertificateCommonName:
+    Type: String
+    Description: Subject CN of the Spinifex client certificate. Spinifex fills this in.
+    AllowedPattern: "^spx-[A-Za-z0-9][A-Za-z0-9._-]{0,56}$"
+    ConstraintDescription: Use the value that Spinifex shows.
+  CertificateOrganizationalUnit:
+    Type: String
+    Description: Subject OU of the Spinifex client certificate, the Spinifex account. Spinifex fills this in.
+    AllowedPattern: "^[0-9]{12}$"
+    ConstraintDescription: Use the value that Spinifex shows.
+  CertificateOrganization:
+    Type: String
+    Description: Subject O of the Spinifex client certificate, the Spinifex cluster. Spinifex fills this in.
+    AllowedPattern: "^spinifex-migration-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    MaxLength: 100
+    ConstraintDescription: Use the value that Spinifex shows.
+Resources:
+  TrustAnchor:
+    Type: AWS::RolesAnywhere::TrustAnchor
+    Properties:
+      Name: !Sub "spinifex-${ConnectionId}"
+      Enabled: true
+      Source:
+        SourceType: CERTIFICATE_BUNDLE
+        SourceData:
+          X509CertificateData: !Sub |
+            -----BEGIN CERTIFICATE-----
+            ${CaCertificateBody}
+            -----END CERTIFICATE-----
+  DiscoveryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "SpinifexMigrationDiscovery-${ConnectionId}"
+      Description: !Sub "Spinifex migration discovery for connection ${ConnectionId}: read-only describe of EC2, ELB, Auto Scaling, IAM and S3 configuration"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: rolesanywhere.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+              - sts:SetSourceIdentity
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt TrustAnchor.TrustAnchorArn
+              StringEquals:
+                aws:PrincipalTag/x509Subject/CN: !Ref CertificateCommonName
+                aws:PrincipalTag/x509Subject/OU: !Ref CertificateOrganizationalUnit
+                aws:PrincipalTag/x509Subject/O: !Ref CertificateOrganization
+      Policies:
+        - PolicyName: discovery
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Ec2Describe
+                Effect: Allow
+                Action:
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeVpcAttribute
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeInternetGateways
+                  - ec2:DescribeNatGateways
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSecurityGroupRules
+                  - ec2:DescribeKeyPairs
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceAttribute
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeImages
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeAvailabilityZones
+                  - ec2:DescribeInstanceConnectEndpoints
+                  - ec2:DescribeVpcEndpoints
+                  - ec2:DescribeTags
+                Resource: "*"
+              - Sid: ElbDescribe
+                Effect: Allow
+                Action: elasticloadbalancing:Describe*
+                Resource: "*"
+              - Sid: AsgDescribe
+                Effect: Allow
+                Action: autoscaling:Describe*
+                Resource: "*"
+              - Sid: IamRead
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:GetInstanceProfile
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListRolePolicies
+                  - iam:GetRolePolicy
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                Resource: "*"
+              - Sid: S3Config
+                Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                  - s3:GetBucketTagging
+                  - s3:GetEncryptionConfiguration
+                  - s3:GetLifecycleConfiguration
+                  - s3:GetBucketCORS
+                  - s3:GetBucketWebsite
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:GetBucketOwnershipControls
+                  - s3:GetBucketPolicy
+                  - s3:GetBucketAcl
+                Resource: "*"
+  DataRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "SpinifexMigrationData-${ConnectionId}"
+      Description: !Sub "Spinifex migration data copy for connection ${ConnectionId}: reads EBS snapshots and S3 objects; creates only snapshots tagged spinifex-migration=${ConnectionId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: rolesanywhere.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+              - sts:SetSourceIdentity
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt TrustAnchor.TrustAnchorArn
+              StringEquals:
+                aws:PrincipalTag/x509Subject/CN: !Ref CertificateCommonName
+                aws:PrincipalTag/x509Subject/OU: !Ref CertificateOrganizationalUnit
+                aws:PrincipalTag/x509Subject/O: !Ref CertificateOrganization
+      Policies:
+        - PolicyName: data-copy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EbsDirectRead
+                Effect: Allow
+                Action:
+                  - ebs:ListSnapshotBlocks
+                  - ebs:GetSnapshotBlock
+                Resource: "*"
+              - Sid: SnapshotFromVolume
+                Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: "arn:aws:ec2:*:*:volume/*"
+              - Sid: SnapshotTagged
+                Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: "arn:aws:ec2:*::snapshot/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/spinifex-migration: !Ref ConnectionId
+              - Sid: TagOnCreateOnly
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "arn:aws:ec2:*::snapshot/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: CreateSnapshot
+              - Sid: SnapshotRead
+                Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
+              - Sid: S3Read
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectTagging
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - "arn:aws:s3:::*"
+                  - "arn:aws:s3:::*/*"
+  Profile:
+    Type: AWS::RolesAnywhere::Profile
+    Properties:
+      Name: !Sub "spinifex-${ConnectionId}"
+      Enabled: true
+      DurationSeconds: 900
+      RoleArns:
+        - !GetAtt DiscoveryRole.Arn
+        - !GetAtt DataRole.Arn
+Outputs:
+  ConnectionCode:
+    Description: Paste this value into the Spinifex console.
+    Value: !Join
+      - ""
+      - - "spxmig1."
+        - Fn::Base64: !Sub '{"r":"${AWS::Region}","ta":"${TrustAnchor.TrustAnchorArn}","p":"${Profile.ProfileArn}","d":"${DiscoveryRole.Arn}","x":"${DataRole.Arn}"}'

@@ -21,6 +21,15 @@ const queryClient = createQueryClient()
 
 followSessionChangesInOtherTabs(queryClient)
 
+// A literal comparison, so a default build drops the branch and every module
+// that only this import reaches.
+if (import.meta.env.VITE_FEATURE_AWS_MIGRATION === "true") {
+  const { registerMigrationRoutes } =
+    await import("./routes/_auth/-migrate/register")
+
+  registerMigrationRoutes(routeTree)
+}
+
 const router = createRouter({
   routeTree,
   context: {

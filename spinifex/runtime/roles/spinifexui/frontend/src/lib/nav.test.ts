@@ -87,6 +87,16 @@ describe("visibleNav", () => {
     expect(groups).not.toContain("Ochre")
     expect(groups).toContain("Compute")
   })
+
+  it("has no migration entry while the build flag is off", () => {
+    const nav = visibleNav({ isAdmin: true, ochreEnabled: true })
+
+    expect(import.meta.env.VITE_FEATURE_AWS_MIGRATION).toBeUndefined()
+    expect(nav.map((group) => group.label)).not.toContain("Migration")
+    expect(
+      nav.flatMap((group) => group.items.map((item) => item.to)),
+    ).not.toContain("/migrate")
+  })
 })
 
 describe("breadcrumbTrail", () => {

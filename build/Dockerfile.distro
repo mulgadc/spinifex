@@ -32,6 +32,9 @@ COPY viperblock/ ./viperblock/
 COPY northstar/ ./northstar/
 COPY bluebottle/ ./bluebottle/
 
+# A console preview build must not reach a release binary.
+RUN sh spinifex/scripts/check-ui-preview.sh spinifex/spinifex/runtime/roles/spinifexui/frontend/dist
+
 # Build spinifex binary (spx)
 RUN COMMIT=$(cd spinifex && git rev-parse --short HEAD 2>/dev/null || echo "unknown") && \
     cd spinifex && GOFIPS140=v1.0.0 go build -ldflags "-s -w \

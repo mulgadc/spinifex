@@ -58,7 +58,12 @@ done
 source "$MANIFEST"
 
 DISTRO="${DISTRO:-alpine}"
-ARCH="x86_64" # build-system-image.sh builds x86_64 only today
+# build-system-image.sh builds for the host architecture; name the object the same way.
+case "$(uname -m)" in
+    x86_64)  ARCH="x86_64" ;;
+    aarch64) ARCH="arm64" ;;
+    *) echo "ERROR: unsupported host architecture: $(uname -m)"; exit 1 ;;
+esac
 R2_BUCKET="${R2_BUCKET:-spinifex-iso}" # iso.mulgadc.com is served from this bucket
 
 if [[ -z "${IMAGE_NAME:-}" ]]; then

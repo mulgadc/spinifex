@@ -7,8 +7,8 @@ name: Publish System AMIs
 # so each release ships the newest kernel. Eight images ship:
 #   spinifex-eks-node               Alpine EKS K3s node (server|agent, role at boot)
 #   spinifex-ecs-node               Alpine ECS container instance
-#   spinifex-rds-postgres           Alpine RDS PostgreSQL instance
-#   spinifex-rds-mariadb            Alpine RDS MariaDB instance
+#   spinifex-rds-postgres           Alpine RDS PostgreSQL instance (x86_64 and arm64)
+#   spinifex-rds-mariadb            Alpine RDS MariaDB instance (x86_64 and arm64)
 #   spinifex-eks-node-gpu           Ubuntu EKS K3s GPU worker (mkosi)
 #   spinifex-ecs-node-gpu           Ubuntu ECS GPU container instance (mkosi)
 #   ubuntu-26.04-nvidia-gpu-x86_64  Ubuntu NVIDIA GPU base image (mkosi)
@@ -70,7 +70,9 @@ jobs:
           # R2 object base, which must equal the catalog URL basename.
           cpu='{"name":"spinifex-eks-node","builder":"legacy","manifest":"scripts/images/eks-node/manifest.conf"},{"name":"spinifex-ecs-node","builder":"legacy","manifest":"scripts/images/ecs-agent/manifest.conf"}'
           gpu='{"name":"spinifex-eks-node-gpu","builder":"mkosi","image":"spinifex-eks-node-gpu","object":"spinifex-eks-node-gpu-x86_64"},{"name":"spinifex-ecs-node-gpu","builder":"mkosi","image":"spinifex-ecs-node-gpu","object":"spinifex-ecs-node-gpu-x86_64"},{"name":"ubuntu-26.04-nvidia-gpu","builder":"mkosi","image":"ubuntu-gpu-nvidia","object":"ubuntu-26.04-nvidia-gpu-x86_64"},{"name":"ubuntu-26.04-amd-gpu","builder":"mkosi","image":"ubuntu-gpu-amd","object":"ubuntu-26.04-amd-gpu-x86_64"}'
-          rds='{"name":"spinifex-rds-postgres","builder":"legacy","manifest":"scripts/images/rds-postgres/manifest.conf"},{"name":"spinifex-rds-mariadb","builder":"legacy","manifest":"scripts/images/rds-mariadb/manifest.conf"}'
+          # The arm64 legs build natively on the hosted arm64 runner: the image's own
+          # package and boot tools run in a libguestfs appliance of the host arch.
+          rds='{"name":"spinifex-rds-postgres","builder":"legacy","manifest":"scripts/images/rds-postgres/manifest.conf"},{"name":"spinifex-rds-mariadb","builder":"legacy","manifest":"scripts/images/rds-mariadb/manifest.conf"},{"name":"spinifex-rds-postgres-arm64","builder":"legacy","runner":"arm64","manifest":"scripts/images/rds-postgres/manifest.conf"},{"name":"spinifex-rds-mariadb-arm64","builder":"legacy","runner":"arm64","manifest":"scripts/images/rds-mariadb/manifest.conf"}'
           case "${VARIANT}" in
             cpu) items="${cpu}" ;;
             gpu) items="${gpu}" ;;
@@ -82,7 +84,7 @@ jobs:
   publish:
     name: Build + publish ${{ matrix.name }}
     needs: matrix
-    runs-on: [self-hosted, ci-single]
+    runs-on: ${{ matrix.runner == 'arm64' && fromJSON('["ubuntu-26.04-arm"]') || fromJSON('["self-hosted", "ci-single"]') }}
     strategy:
       fail-fast: false
       # ci-single is one runner and each GPU build needs ~16G of scratch disk;
@@ -109,7 +111,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils isc-dhcp-client
           if ! command -v aws &>/dev/null; then
-            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o /tmp/awscliv2.zip
             unzip -q /tmp/awscliv2.zip -d /tmp/aws-install
             sudo /tmp/aws-install/aws/install
             rm -rf /tmp/awscliv2.zip /tmp/aws-install

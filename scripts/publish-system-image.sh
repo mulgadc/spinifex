@@ -11,6 +11,9 @@ set -euo pipefail
 #
 #   spx admin images import --name <catalog-key>
 #
+# Before the upload, the live pair is copied to
+# system-ami/archive/<object>-<UTC stamp>-<sha256[:12]>.qcow2 for rollback.
+#
 # Object name is <AMI_NAME or IMAGE_NAME>-<arch>.qcow2 — this MUST match the
 # basename of the catalog entry's URL.
 #
@@ -139,6 +142,60 @@ else
 fi
 
 S3_PREFIX="s3://${R2_BUCKET}/system-ami"
+
+# missing_404 <head output> — true when a failed head-object was a 404.
+missing_404() { grep -q "(404)" <<<"$1"; }
+
+# The object path carries no version, so an upload overwrites the live image.
+# Copy the live pair aside first. Only a 404 means there is nothing to keep;
+# any other error, a missing checksum or an existing archive key stops here.
+archive_live() {
+    local head live_sha key
+    if ! head="$(aws s3api head-object --endpoint-url "$R2_ENDPOINT" \
+            --bucket "$R2_BUCKET" --key "system-ami/${OBJECT_QCOW2}" 2>&1)"; then
+        if missing_404 "$head"; then
+            echo "  No live object: nothing to archive"
+            return 0
+        fi
+        echo "$head" >&2
+        return 1
+    fi
+    if ! live_sha="$(aws s3 cp --endpoint-url "$R2_ENDPOINT" "${S3_PREFIX}/${OBJECT_SHA}" - | cut -d' ' -f1)" \
+            || [[ ! "$live_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: live ${OBJECT_QCOW2} has no readable ${OBJECT_SHA}; see the orphan repair in cloudflare-r2.md" >&2
+        return 1
+    fi
+    # The hash is a label from the live sidecar, not proof of the bytes: a
+    # restore verifies the pair first. The timestamp makes each attempt unique.
+    key="system-ami/archive/${OBJECT_BASE}-$(date -u +%Y%m%dT%H%M%SZ)-${live_sha:0:12}.qcow2"
+    if head="$(aws s3api head-object --endpoint-url "$R2_ENDPOINT" \
+            --bucket "$R2_BUCKET" --key "$key" 2>&1)"; then
+        echo "ERROR: archive key s3://${R2_BUCKET}/${key} exists; refusing to overwrite it" >&2
+        return 1
+    elif ! missing_404 "$head"; then
+        echo "$head" >&2
+        return 1
+    fi
+    echo "  Archive: s3://${R2_BUCKET}/${key}"
+    # One CopyObject per object: it sends no tagging request, which R2 does not
+    # implement, and it does not depend on the CLI multipart threshold. Its
+    # 5 GiB limit is far above these images; a larger one fails closed here.
+    aws s3api copy-object --endpoint-url "$R2_ENDPOINT" >/dev/null \
+        --copy-source "${R2_BUCKET}/system-ami/${OBJECT_QCOW2}" \
+        --bucket "$R2_BUCKET" --key "$key" || return 1
+    aws s3api copy-object --endpoint-url "$R2_ENDPOINT" >/dev/null \
+        --copy-source "${R2_BUCKET}/system-ami/${OBJECT_SHA}" \
+        --bucket "$R2_BUCKET" --key "${key}.sha256" || return 1
+}
+
+if [[ "$DRY_RUN" == false ]]; then
+    archive_live || exit 1
+else
+    echo "+ archive the live ${OBJECT_QCOW2} pair to s3://${R2_BUCKET}/system-ami/archive/   (skipped: --dry-run)"
+fi
+
+# Upload the image before its sidecar: the reverse advertises a checksum for
+# bytes that are not there yet, so a concurrent import fails verification.
 run aws s3 cp --endpoint-url "${R2_ENDPOINT:-<R2_ENDPOINT>}" "$QCOW2_OUT" "${S3_PREFIX}/${OBJECT_QCOW2}"
 run aws s3 cp --endpoint-url "${R2_ENDPOINT:-<R2_ENDPOINT>}" "$SHA_OUT" "${S3_PREFIX}/${OBJECT_SHA}"
 

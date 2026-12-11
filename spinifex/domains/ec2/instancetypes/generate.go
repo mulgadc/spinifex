@@ -113,6 +113,7 @@ func generateForGeneration(gen cpuGeneration, arch string) map[string]*ec2.Insta
 				SupportedVirtualizationTypes:  []*string{aws.String("hvm")},
 				SupportedRootDeviceTypes:      []*string{aws.String("ebs")},
 				NetworkInfo:                   NetworkInfoForType(name),
+				EbsInfo:                       EBSInfoForType(),
 				PlacementGroupInfo: &ec2.PlacementGroupInfo{
 					SupportedStrategies: []*string{
 						aws.String("cluster"),
@@ -276,6 +277,7 @@ func gpuInstanceTypeInfo(name string, size instanceSize, model GPUModel, arch st
 		SupportedVirtualizationTypes:  []*string{aws.String("hvm")},
 		SupportedRootDeviceTypes:      []*string{aws.String("ebs")},
 		NetworkInfo:                   NetworkInfoForType(name),
+		EbsInfo:                       EBSInfoForType(),
 		PlacementGroupInfo: &ec2.PlacementGroupInfo{
 			SupportedStrategies: []*string{
 				aws.String("cluster"),
@@ -351,6 +353,7 @@ func GenerateMIGTypes(profiles []MIGProfileSpec, arch string) map[string]*ec2.In
 			SupportedVirtualizationTypes:  []*string{aws.String("hvm")},
 			SupportedRootDeviceTypes:      []*string{aws.String("ebs")},
 			NetworkInfo:                   NetworkInfoForType(name),
+			EbsInfo:                       EBSInfoForType(),
 			PlacementGroupInfo: &ec2.PlacementGroupInfo{
 				SupportedStrategies: []*string{
 					aws.String("cluster"),

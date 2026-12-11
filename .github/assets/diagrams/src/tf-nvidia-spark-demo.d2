@@ -45,6 +45,7 @@ spark.region.s3 -> spark.region.vpc.az.private.vision: "ingest new images" {clas
 spark.region.vpc.az.private.vision -> spark.region.vpc.az.private.llm: "labels" {class: flow}
 spark.region.vpc.az.private.vision -> spark.region.vpc.az.private.rds: "results" {class: flow}
 spark.region.vpc.az.public.web -> spark.region.vpc.az.private.rds: "query" {class: flow}
+spark.region.vpc.az.public.web -> spark.region.vpc.az.private.llm: "chat" {class: flow}
 spark.region.vpc.az.private.vision -> spark.gpu: "CUDA" {class: quiet}
 spark.region.vpc.az.private.llm -> spark.gpu: "CUDA" {class: quiet}
 spark.region.vpc.az.private -> spark.region.vpc.az.public.nat: "packages, models" {class: quiet}

@@ -39,8 +39,11 @@ EOF
 cat > "$TMP/bin/qemu-img" <<'EOF'
 #!/bin/sh
 echo "qemu-img $*" >> "$CALLS"
-for last; do :; done
-case "$1" in convert|create) : > "$last" ;; esac
+# convert: the output is the last argument; create -f <fmt> <file> <size>.
+case "$1" in
+    convert) for last; do :; done; : > "$last" ;;
+    create) : > "$4" ;;
+esac
 EOF
 cat > "$TMP/bin/virt-resize" <<'EOF'
 #!/bin/sh

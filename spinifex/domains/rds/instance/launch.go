@@ -135,15 +135,15 @@ type LaunchInput struct {
 	DBInstanceIdentifier string
 	// The customer account owning the DB, subnet and customer ENI. The VM
 	// itself runs in the system account.
-	AccountID             string
-	SubnetID              string
-	SecurityGroupIDs      []string
-	Engine                string
-	EngineVersion         string
-	InstanceType          string
+	AccountID        string
+	SubnetID         string
+	SecurityGroupIDs []string
+	Engine           string
+	EngineVersion    string
+	InstanceType     string
 	// The engine image the request check already resolved. Empty resolves it
 	// here from Engine, EngineVersion and the InstanceType architecture.
-	ImageID string
+	ImageID               string
 	AllocatedStorage      int64
 	UserData              string
 	IamInstanceProfileArn string

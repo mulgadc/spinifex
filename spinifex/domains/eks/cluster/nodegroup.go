@@ -263,9 +263,20 @@ func (s *EKSServiceImpl) createNodegroup(ctx context.Context, acctKV jetstream.K
 		return nil, err
 	}
 
+	// The AMI type must boot the instance types' architecture, as AWS requires.
+	amiType := aws.StringValue(input.AmiType)
+	amiArch, amiArchKnown := amiTypeArchitecture(amiType)
 	instanceTypes := aws.StringValueSlice(input.InstanceTypes)
 	if len(instanceTypes) == 0 {
-		instanceTypes = []string{defaultNodegroupInstanceType}
+		instanceTypes = []string{defaultNodegroupType(s.deps.HostArchitecture, amiArch)}
+	}
+	typesArch, err := nodegroupArchitecture(instanceTypes)
+	if err != nil {
+		return nil, err
+	}
+	if amiArchKnown && typesArch != "" && amiArch != typesArch {
+		return nil, awserrors.Errorf(awserrors.ErrorEKSInvalidParameter,
+			"AMI type %s does not boot %s instance types", amiType, typesArch)
 	}
 	minSize, maxSize, desired := scalingFromInput(input.ScalingConfig)
 	if err := checkScalingBounds(minSize, desired); err != nil {
@@ -282,9 +293,8 @@ func (s *EKSServiceImpl) createNodegroup(ctx context.Context, acctKV jetstream.K
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 
-	amiType := aws.StringValue(input.AmiType)
 	if amiType == "" {
-		amiType = eks.AMITypesAl2X8664
+		amiType = defaultAMIType(typesArch)
 	}
 	// Worker AMI resolution (resolveWorkerAMI) always picks the GPU node AMI
 	// when GPUEnabled, regardless of the caller-supplied amiType, so the
@@ -450,7 +460,10 @@ func resolveWorkerAMI(ctx context.Context, amiSvc k3sAMIResolver, accountID stri
 	if rec.GPUEnabled {
 		return lookupEKSGPUNodeAMI(ctx, amiSvc, accountID, rec.GPUVendor)
 	}
-	return lookupEKSServerAMI(ctx, amiSvc, accountID)
+	// The type that launches decides, not the recorded AMI type: a group
+	// recorded with a mismatched pair must keep launching a bootable image.
+	arch, _ := instancetypes.DefaultArchitecture(workerInstanceType(rec))
+	return lookupEKSServerAMI(ctx, amiSvc, accountID, arch)
 }
 
 // nodegroupLaunchCtx carries the immutable inputs for an asynchronous nodegroup
@@ -647,10 +660,7 @@ func (s *EKSServiceImpl) launchWorkersUntilDesired(ctx context.Context, acctKV j
 // ID. It performs no durable record write; the caller owns persistence (plain
 // for the single-owner create path, CAS-append for concurrent scale-up).
 func (s *EKSServiceImpl) launchOneWorker(ctx context.Context, rec *NodegroupRecord, meta *ClusterMeta, ngSGID, amiID, token, accountID string) (string, error) {
-	instanceType := defaultNodegroupInstanceType
-	if len(rec.InstanceTypes) > 0 {
-		instanceType = rec.InstanceTypes[0]
-	}
+	instanceType := workerInstanceType(rec)
 	subnet := rec.Subnets[0]
 	shortID := uuid.NewV4().String()[:8]
 

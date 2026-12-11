@@ -62,6 +62,10 @@ type EKSServiceDeps struct {
 	// used to compose the worker's ECR registry host.
 	InternalSuffix string
 
+	// HostArchitecture is this node's ("arm64" or "x86_64"). It picks the
+	// default node group type and a new cluster's control-plane architecture.
+	HostArchitecture string
+
 	// RegistryHosts returns every gateway's ECR registry host:port as it appears
 	// in a repositoryUri, local node first. Nil means only the parity name.
 	RegistryHosts func() []string
@@ -1134,6 +1138,7 @@ func (s *EKSServiceImpl) launchClusterInfra(ctx context.Context, lc clusterLaunc
 		PredastoreEndpoint:  s.deps.SystemPredastoreURL,
 		PredastoreAccessKey: s.deps.SystemAccessKey,
 		PredastoreSecretKey: s.deps.SystemSecretKey,
+		Architecture:        controlPlaneArchitecture(K3sServerInput{Architecture: s.deps.HostArchitecture}),
 	}
 
 	// Prefer IMDS instance-role creds: attach a system instance profile so the

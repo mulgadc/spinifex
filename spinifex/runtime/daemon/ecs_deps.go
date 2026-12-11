@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
 	ecsdomain "github.com/mulgadc/spinifex/spinifex/domains/ecs"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 )
@@ -30,6 +31,8 @@ func (d *Daemon) buildECSServiceDeps() ecsdomain.Deps {
 		GatewayCACert:  gatewayCA,
 		Images:         d.imageService,
 		RunInstances:   d.RunWorkerInstance,
+		// This node runs its own types, so its architecture picks the default.
+		HostArchitecture: instancetypes.HostArchitecture(),
 	}
 
 	// A KV-backed IAM service (sharing the gateway's buckets over NATS) lets ECS

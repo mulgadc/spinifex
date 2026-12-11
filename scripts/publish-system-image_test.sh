@@ -35,7 +35,6 @@ args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --endpoint-url) shift 2 ;;
-        --copy-props) shift 2 ;;
         --bucket) shift 2 ;;
         --key) key="$2"; shift 2 ;;
         --copy-source) src="$(cut -d/ -f2- <<<"$2")"; shift 2 ;;
@@ -49,17 +48,17 @@ case "${args[0]} ${args[1]}" in
         fi
         [[ -f "$BUCKET_DIR/$key" ]] || not_found ;;
     "s3api copy-object")
-        [[ -z "${STUB_FAIL_SHA_COPY:-}" ]] || { echo "copy failed" >&2; exit 1; }
+        if [[ -n "${STUB_FAIL_SHA_COPY:-}" && "$key" == *.sha256 ]]; then
+            echo "copy failed" >&2; exit 1
+        fi
         mkdir -p "$(dirname "$BUCKET_DIR/$key")"
-        cp "$BUCKET_DIR/$src" "$BUCKET_DIR/$key" ;;
+        cp "$BUCKET_DIR/$src" "$BUCKET_DIR/$key"
+        echo "COPY $key" >> "$STUB_LOG" ;;
     "s3 cp")
         from="${args[2]}" to="${args[3]}"
         if [[ "$to" == "-" ]]; then
             [[ -f "$BUCKET_DIR/$(key_of "$from")" ]] || { echo "fatal error: (404)" >&2; exit 1; }
             cat "$BUCKET_DIR/$(key_of "$from")"
-        elif [[ "$from" == s3://* ]]; then
-            mkdir -p "$(dirname "$BUCKET_DIR/$(key_of "$to")")"
-            cp "$BUCKET_DIR/$(key_of "$from")" "$BUCKET_DIR/$(key_of "$to")"
         else
             mkdir -p "$(dirname "$BUCKET_DIR/$(key_of "$to")")"
             if [[ -n "${STUB_FAIL_SHA_PUT:-}" && "$to" == *.sha256 ]]; then
@@ -110,6 +109,8 @@ publish() {
 
 hash_of() { sha256sum <<<"$1" | cut -d' ' -f1; }
 puts() { grep -c '^PUT ' "$STUB_LOG" || true; }
+# writes_after <line> — archive copies and uploads logged after that line.
+writes_after() { tail -n +"$(($1 + 1))" "$STUB_LOG" | grep -c -E '^(COPY|PUT) ' || true; }
 archives() { find "$BUCKET_DIR/system-ami/archive" -name '*.qcow2' 2>/dev/null | wc -l; }
 
 # --- No live object: publish with no archive ---
@@ -131,8 +132,8 @@ then
 else
     fail "the live pair is archived under its stamp and hash, and the archive verifies"; cat "$TMP/out"
 fi
-order="$(grep -n -E 'copy-object|^PUT ' "$STUB_LOG" | tail -3 | cut -d: -f2- | awk '{print $1, $2}' | tr '\n' '|')"
-if [[ "$order" == "s3api copy-object|PUT system-ami/testimg-x86_64.qcow2|PUT system-ami/testimg-x86_64.qcow2.sha256|" ]]; then
+order="$(grep -E '^(COPY|PUT) ' "$STUB_LOG" | tail -4 | sed 's|archive/.*\.qcow2|archive|' | tr '\n' '|')"
+if [[ "$order" == "COPY system-ami/archive|COPY system-ami/archive.sha256|PUT system-ami/testimg-x86_64.qcow2|PUT system-ami/testimg-x86_64.qcow2.sha256|" ]]; then
     pass "the archive runs before the image upload, and the image before its checksum"
 else
     fail "the archive runs before the image upload, and the image before its checksum: $order"
@@ -154,10 +155,10 @@ reset retry
 publish image-a 20261211T000000Z
 STUB_FAIL_SHA_PUT=1 publish image-b 20261211T000100Z || true
 key="$BUCKET_DIR/system-ami/archive/testimg-x86_64-20261211T000100Z-$(hash_of image-a | cut -c1-12).qcow2"
-before="$(puts)"
+mark="$(wc -l < "$STUB_LOG")"
 if publish image-b 20261211T000100Z; then
     fail "a retry in the same second stops the publish"
-elif [[ "$(puts)" -eq "$before" && "$(cat "$key")" == image-a ]]; then
+elif [[ "$(writes_after "$mark")" -eq 0 && "$(cat "$key")" == image-a ]]; then
     pass "a retry in the same second stops and keeps the good archive"
 else
     fail "a retry in the same second stops and keeps the good archive"

@@ -177,11 +177,12 @@ archive_live() {
         return 1
     fi
     echo "  Archive: s3://${R2_BUCKET}/${key}"
-    # R2 implements neither GetObjectTagging, which a multipart copy with the
-    # default --copy-props calls, nor x-amz-tagging-directive, which
-    # metadata-directive sends on a single-part copy. The qcow2 is multipart.
-    aws s3 cp --endpoint-url "$R2_ENDPOINT" --copy-props metadata-directive \
-        "${S3_PREFIX}/${OBJECT_QCOW2}" "s3://${R2_BUCKET}/${key}" || return 1
+    # One CopyObject per object: it sends no tagging request, which R2 does not
+    # implement, and it does not depend on the CLI multipart threshold. Its
+    # 5 GiB limit is far above these images; a larger one fails closed here.
+    aws s3api copy-object --endpoint-url "$R2_ENDPOINT" >/dev/null \
+        --copy-source "${R2_BUCKET}/system-ami/${OBJECT_QCOW2}" \
+        --bucket "$R2_BUCKET" --key "$key" || return 1
     aws s3api copy-object --endpoint-url "$R2_ENDPOINT" >/dev/null \
         --copy-source "${R2_BUCKET}/system-ami/${OBJECT_SHA}" \
         --bucket "$R2_BUCKET" --key "${key}.sha256" || return 1

@@ -110,6 +110,8 @@ This brings up the cluster, the workers, the NAT gateway, the LBC addon, the ACM
 
 ### Step 3. Build and Push the Demo Image
 
+Build the image on a host of the worker architecture. The arm64 workers (`t4g.medium`) cannot run an image built on an x86_64 workstation.
+
 ```bash
 cd ../demo-app
 REGISTRY=$(cd ../eks-https-ingress && tofu output -raw ecr_repository_url)

@@ -120,6 +120,8 @@ aws eks describe-addon --cluster-name eks-gitops --addon-name argocd --query 'ad
 
 ### Step 3. Build and Push the Demo Image
 
+Build the image on a host of the worker architecture. The arm64 workers (`t4g.medium`) cannot run an image built on an x86_64 workstation.
+
 ```bash
 cd ../demo-app
 REGISTRY=$(cd ../eks-gitops-argocd && tofu output -raw ecr_repository_url)

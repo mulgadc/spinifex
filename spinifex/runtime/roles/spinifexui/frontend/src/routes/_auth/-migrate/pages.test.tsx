@@ -15,11 +15,12 @@ import {
   createMockMigrationClient,
   DISCOVERY_MS,
   type MockMigrationClient,
+  plannedResources,
   sampleConnectionCode,
   STACK_CREATE_MS,
   VERIFY_MS,
 } from "@/lib/migration/mock-client.test-utils"
-import { MigrationClientContext } from "@/lib/migration/queries"
+import { MigrationClientContext, migrationKeys } from "@/lib/migration/queries"
 import { SAMPLE_FIXTURE } from "@/lib/migration/sample-fixture.test-utils"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
@@ -34,12 +35,12 @@ const WHOLE_RUN_MS = 3_600_000
 let clock = 0
 let client: MockMigrationClient
 
-function renderPage(page: ReactElement) {
+function renderPage(page: ReactElement, queryClient = createTestQueryClient()) {
   return renderWithClient(
     <ThemeProvider>
       <MigrationClientContext value={client}>{page}</MigrationClientContext>
     </ThemeProvider>,
-    createTestQueryClient(),
+    queryClient,
   )
 }
 
@@ -244,6 +245,66 @@ describe("migration pages", () => {
         screen.getByText(/Matched by Terraform resource address/u),
       ).toBeInTheDocument()
       expect(screen.queryByText(/terraform apply/u)).not.toBeInTheDocument()
+
+      const planned = plannedResources(SAMPLE_FIXTURE)
+      const apply = screen.getByTestId("apply-card")
+
+      expect(apply.querySelectorAll("[data-applied]")).toHaveLength(
+        planned.length,
+      )
+    })
+
+    it("reads a results page again only for a new snapshot", async () => {
+      const id = await assessed()
+
+      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      clock += WHOLE_RUN_MS
+
+      const results = vi.spyOn(client, "GetMigrationResults")
+      const describeRuns = vi.spyOn(client, "DescribeMigrations")
+      const queryClient = createTestQueryClient()
+
+      renderPage(<RunPage />, queryClient)
+      await screen.findByTestId("ebs-card")
+      await vi.waitFor(() => {
+        expect(results).toHaveBeenCalledOnce()
+      })
+
+      const polls = describeRuns.mock.calls.length
+
+      await queryClient.refetchQueries({
+        queryKey: migrationKeys.migrations,
+        exact: true,
+      })
+      expect(describeRuns.mock.calls.length).toBeGreaterThan(polls)
+      expect(results).toHaveBeenCalledOnce()
+    })
+
+    it("shows one results page at a time", async () => {
+      const user = userEvent.setup()
+
+      client = createMockMigrationClient({
+        now: () => clock,
+        resultsPageSize: 3,
+      })
+
+      const id = await assessed()
+
+      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      clock += WHOLE_RUN_MS
+
+      const results = vi.spyOn(client, "GetMigrationResults")
+
+      renderPage(<RunPage />)
+
+      const pager = await screen.findByTestId("results-pager")
+
+      expect(pager).toHaveTextContent(/Page 1 of/u)
+      await user.click(within(pager).getByRole("button", { name: "Next" }))
+      await vi.waitFor(() => {
+        expect(pager).toHaveTextContent(/Page 2 of/u)
+      })
+      expect(results.mock.calls.at(-1)?.[0].NextToken).toMatch(/^\d+\.1$/u)
     })
   })
 
@@ -300,6 +361,14 @@ describe("migration pages", () => {
       renderPage(<ResultPage />)
 
       await expect(screen.findByTestId("endpoint")).resolves.toBeInTheDocument()
+
+      const instances = plannedResources(SAMPLE_FIXTURE).filter(
+        (r) => r.Kind === "instance",
+      ).length
+
+      expect(screen.getByTestId("workload-card")).toHaveTextContent(
+        `${instances} instances running`,
+      )
 
       const card = screen.getByTestId("cutover-card")
 

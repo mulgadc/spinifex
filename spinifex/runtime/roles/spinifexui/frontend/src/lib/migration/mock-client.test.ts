@@ -566,7 +566,7 @@ describe("createMockMigrationClient", () => {
 
       await expect(runOf()).resolves.toMatchObject({
         Phase: "copy",
-        Applied: [],
+        AppliedCount: 0,
       })
       const copying = await runOf()
 
@@ -577,13 +577,23 @@ describe("createMockMigrationClient", () => {
       const done = await runOf()
       const planned = plannedResources(SAMPLE_FIXTURE)
 
-      expect(done).toMatchObject({ Status: "succeeded", Phase: "complete" })
-      expect(done?.Applied.map((r) => r.Address)).toStrictEqual(
+      expect(done).toMatchObject({
+        Status: "succeeded",
+        Phase: "complete",
+        Applied: [],
+        AppliedCount: planned.length,
+      })
+      expect(done?.Copy.Volumes).toStrictEqual([])
+
+      const results = await client.GetMigrationResults({ MigrationId })
+
+      expect(results.ResultsRevision).toBe(done?.ResultsRevision)
+      expect(results.Applied.map((r) => r.Address)).toStrictEqual(
         planned.map((r) => r.Address),
       )
       expect(new Set(planned.map((r) => r.Address)).size).toBe(planned.length)
       expect(
-        done?.Copy.Volumes.every((v) => v.Status === "succeeded"),
+        results.Volumes.every((v) => v.Status === "succeeded"),
       ).toBeTruthy()
       expect(done?.Endpoint).toBeDefined()
     })

@@ -80,6 +80,11 @@ function run(assessmentId: string, status: MigrationRun["Status"]) {
     },
     Bundle: bundle,
     Applied: [],
+    AppliedCount: 0,
+    AppliedKinds: {},
+    DifferenceCount: 0,
+    ResultsRevision: 0,
+    ResultsPages: 0,
   } satisfies MigrationRun
 }
 

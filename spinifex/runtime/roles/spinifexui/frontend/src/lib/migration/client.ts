@@ -13,6 +13,8 @@ import type {
   DescribeCopyTasksOutput,
   DescribeMigrationsInput,
   DescribeMigrationsOutput,
+  GetMigrationResultsInput,
+  MigrationResults,
   GenerateBundleInput,
   GetAssessmentResultsInput,
   GetAssessmentResultsOutput,
@@ -81,6 +83,10 @@ export interface MigrationRunActions {
   DescribeMigrations: (
     input: DescribeMigrationsInput,
   ) => Promise<DescribeMigrationsOutput>
+  // Reads one page of the newest results snapshot, or the page NextToken names.
+  GetMigrationResults: (
+    input: GetMigrationResultsInput,
+  ) => Promise<MigrationResults>
 }
 
 // Not a migration action: a bundle object is an S3 GetObject on the

@@ -232,6 +232,9 @@ export interface CopyTask {
   CreatedAt: number
   Volumes: VolumeCopy[]
   Buckets: BucketCopy[]
+  // DescribeMigrations sends the counts; GetMigrationResults sends the lists.
+  VolumeCount?: number
+  BucketCount?: number
   ResultsS3Uri?: string
 }
 
@@ -327,9 +330,34 @@ export interface MigrationRun {
   Copy: CopyTask
   Bundle: Bundle
   Plan?: { Add: number; Import: number; Change: number; Destroy: number }
-  // The resources of the plan that exist so far, in apply order.
+  // Empty from DescribeMigrations; GetMigrationResults reads the list.
   Applied: PlannedResource[]
+  AppliedCount: number
+  // The count of applied resources for each kind.
+  AppliedKinds: Record<string, number>
+  DifferenceCount: number
+  // The newest results snapshot. 0 means no snapshot yet.
+  ResultsRevision: number
+  ResultsPages: number
   Endpoint?: string
+}
+
+export interface GetMigrationResultsInput {
+  MigrationId: string
+  NextToken?: string
+}
+
+// One page of a results snapshot of a migration.
+export interface MigrationResults {
+  MigrationId: string
+  ResultsRevision: number
+  ResultsPages: number
+  Volumes: VolumeCopy[]
+  Buckets: BucketCopy[]
+  Applied: PlannedResource[]
+  Differences: string[]
+  Log: string[]
+  NextToken?: string
 }
 
 export interface StartMigrationInput {

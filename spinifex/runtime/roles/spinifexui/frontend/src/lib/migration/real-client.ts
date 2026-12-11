@@ -104,6 +104,8 @@ export const realMigrationActions: MigrationRunActions = {
     await call("RetryMigration", JSON.stringify(input)),
   DescribeMigrations: async (input) =>
     await call("DescribeMigrations", JSON.stringify(input)),
+  GetMigrationResults: async (input) =>
+    await call("GetMigrationResults", JSON.stringify(input)),
 }
 
 const FILE_URI = /^spinifex-migration:\/\/(?<id>[^/]+)\/(?<name>.+)$/u

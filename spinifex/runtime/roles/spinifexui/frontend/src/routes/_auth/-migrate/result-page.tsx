@@ -14,8 +14,7 @@ import { MigratePage } from "./-components/migrate-page"
 import { NeedsStep } from "./-components/needs-step"
 
 function Workload({ run }: { run: MigrationRun }) {
-  const count = (kind: string) =>
-    run.Applied.filter((r) => r.Kind === kind).length
+  const count = (kind: string) => run.AppliedKinds[kind] ?? 0
 
   return (
     <Card data-testid="workload-card">

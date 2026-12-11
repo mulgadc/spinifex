@@ -13,6 +13,7 @@ import type {
   Connection,
   GenerateBundleInput,
   StartAssessmentInput,
+  MigrationResults,
   MigrationRun,
   ResourceLink,
 } from "./types"
@@ -116,6 +117,52 @@ export function migrationsQueryOptions(client: MigrationClient) {
     },
     refetchInterval: (query) =>
       query.state.data?.some((m) => running(m.Status)) ? POLL_MS : false,
+  })
+}
+
+// Reads one page of the results of a run. The key holds the snapshot
+// revision, so a poll reads the page again only when a new snapshot exists.
+// A page that the new snapshot refuses reads page 0 of it.
+export function useMigrationResults(run: MigrationRun, page: number) {
+  const client = useMigrationClient()
+
+  return useQuery({
+    queryKey: [
+      ...migrationKeys.migrations,
+      run.MigrationId,
+      "results",
+      run.ResultsRevision,
+      page,
+    ],
+    enabled: run.ResultsRevision > 0,
+    staleTime: Infinity,
+    queryFn: async (): Promise<{ page: number; results: MigrationResults }> => {
+      if (page > 0) {
+        try {
+          return {
+            page,
+            results: await client.GetMigrationResults({
+              MigrationId: run.MigrationId,
+              NextToken: `${run.ResultsRevision}.${page}`,
+            }),
+          }
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            error.name !== "ValidationException"
+          ) {
+            throw error
+          }
+        }
+      }
+
+      return {
+        page: 0,
+        results: await client.GetMigrationResults({
+          MigrationId: run.MigrationId,
+        }),
+      }
+    },
   })
 }
 

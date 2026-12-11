@@ -8,7 +8,7 @@ import {
   LoaderCircle,
   Rocket,
 } from "lucide-react"
-import type { ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 
 import { ErrorBanner } from "@/components/error-banner"
 import { StatusBadge } from "@/components/state-badge"
@@ -25,6 +25,7 @@ import type { MigrationFlow } from "@/lib/migration/flow"
 import {
   useAssessmentResults,
   useDownload,
+  useMigrationResults,
   useRetryMigration,
   useStartMigration,
 } from "@/lib/migration/queries"
@@ -32,6 +33,7 @@ import type {
   Assessment,
   BucketCopy,
   MigrationPhase,
+  MigrationResults,
   MigrationRun,
   PlannedResource,
   VolumeCopy,
@@ -195,8 +197,16 @@ function BucketRow({ bucket }: { bucket: BucketCopy }) {
   )
 }
 
-function DataCards({ run }: { run: MigrationRun }) {
-  const applied = new Set(run.Applied.map((r) => r.Address))
+function DataCards({
+  run,
+  results,
+}: {
+  run: MigrationRun
+  results: MigrationResults | undefined
+}) {
+  const applied = new Set(results?.Applied.map((r) => r.Address))
+  const volumes = results?.Volumes ?? []
+  const buckets = results?.Buckets ?? []
 
   return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
@@ -207,12 +217,13 @@ function DataCards({ run }: { run: MigrationRun }) {
             EBS volumes
           </CardTitle>
           <CardDescription>
-            {run.Copy.Volumes.length} volumes. Root volumes become images.
+            {run.Copy.VolumeCount ?? volumes.length} volumes. Root volumes
+            become images.
           </CardDescription>
         </CardHeader>
         <CardContent>
           <ul className="flex flex-col gap-4 text-sm">
-            {run.Copy.Volumes.map((volume) => (
+            {volumes.map((volume) => (
               <VolumeRow
                 attached={applied.has(volume.TargetAddress)}
                 key={volume.SourceVolumeId}
@@ -229,12 +240,12 @@ function DataCards({ run }: { run: MigrationRun }) {
             S3 buckets
           </CardTitle>
           <CardDescription>
-            {run.Copy.Buckets.length} bucket, one pass
+            {run.Copy.BucketCount ?? buckets.length} bucket, one pass
           </CardDescription>
         </CardHeader>
         <CardContent>
           <ul className="flex flex-col gap-4 text-sm">
-            {run.Copy.Buckets.map((bucket) => (
+            {buckets.map((bucket) => (
               <BucketRow bucket={bucket} key={bucket.SourceBucket} />
             ))}
           </ul>
@@ -253,10 +264,18 @@ function stateTone(resource: PlannedResource) {
     : "neutral"
 }
 
-function Resources({ run }: { run: MigrationRun }) {
+function Resources({
+  run,
+  results,
+}: {
+  run: MigrationRun
+  results: MigrationResults | undefined
+}) {
   if (!run.Plan) {
     return null
   }
+
+  const applied = results?.Applied ?? []
 
   const { Add, Import, Change, Destroy } = run.Plan
 
@@ -273,13 +292,13 @@ function Resources({ run }: { run: MigrationRun }) {
         </CardDescription>
       </CardHeader>
       <CardContent>
-        {run.Applied.length === 0 ? (
+        {run.AppliedCount === 0 ? (
           <span className="text-sm text-muted-foreground">
             Waiting for the first resource.
           </span>
         ) : (
           <ul className="grid grid-cols-1 gap-x-6 gap-y-1 text-sm md:grid-cols-2">
-            {run.Applied.map((resource) => (
+            {applied.map((resource) => (
               <li
                 className="flex items-center justify-between gap-3 border-b py-1"
                 data-applied={resource.Address}
@@ -382,9 +401,62 @@ function Failed({ run }: { run: MigrationRun }) {
   )
 }
 
+// Moves between the pages of the results when they have more than one.
+function ResultsPager({
+  page,
+  pages,
+  onPage,
+}: {
+  page: number
+  pages: number
+  onPage: (page: number) => void
+}) {
+  if (pages <= 1) {
+    return null
+  }
+
+  return (
+    <div
+      className="flex items-center gap-3 text-sm"
+      data-testid="results-pager"
+    >
+      <Button
+        disabled={page === 0}
+        onClick={() => {
+          onPage(page - 1)
+        }}
+        size="sm"
+        variant="outline"
+      >
+        Previous
+      </Button>
+      <span className="text-muted-foreground tabular-nums">
+        Page {page + 1} of {pages}
+      </span>
+      <Button
+        disabled={page + 1 >= pages}
+        onClick={() => {
+          onPage(page + 1)
+        }}
+        size="sm"
+        variant="outline"
+      >
+        Next
+      </Button>
+    </div>
+  )
+}
+
 function Running({ run }: { run: MigrationRun }) {
   const navigate = useMigrateNavigate()
   const complete = run.Status === "succeeded"
+  const [page, setPage] = useState(0)
+  const results = useMigrationResults(run, page)
+
+  // A refused page read falls back to page 0 of the new snapshot.
+  if (results.data && results.data.page !== page) {
+    setPage(results.data.page)
+  }
 
   return (
     <div className="flex flex-col gap-4" data-testid="migration-run">
@@ -402,8 +474,12 @@ function Running({ run }: { run: MigrationRun }) {
         </CardContent>
       </Card>
       {run.Status === "failed" && <Failed run={run} />}
-      <DataCards run={run} />
-      <Resources run={run} />
+      {results.error && (
+        <ErrorBanner error={results.error} msg="Could not read the results" />
+      )}
+      <ResultsPager onPage={setPage} page={page} pages={run.ResultsPages} />
+      <DataCards results={results.data?.results} run={run} />
+      <Resources results={results.data?.results} run={run} />
       <p className="text-xs text-muted-foreground">
         Matched by Terraform resource address, so each volume lands on the right
         instance.

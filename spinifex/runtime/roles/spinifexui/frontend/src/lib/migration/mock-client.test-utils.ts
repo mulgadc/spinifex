@@ -5,6 +5,7 @@ import { SAMPLE_FIXTURE } from "./sample-fixture.test-utils"
 import type {
   AssessedResource,
   Assessment,
+  BucketCopy,
   Bundle,
   BundleObject,
   Connection,
@@ -12,6 +13,7 @@ import type {
   CopyTask,
   JobStatus,
   MigrationPhase,
+  MigrationResults,
   MigrationRun,
   PlannedResource,
   ResourceStatus,
@@ -104,6 +106,8 @@ export interface MockOptions {
   now?: () => number
   storage?: KeyValueStore
   fixture?: SampleFixture
+  // The entries in one results page. The default fits the fixture in one page.
+  resultsPageSize?: number
 }
 
 export type MockMigrationClient = MigrationClient &
@@ -513,6 +517,32 @@ function copyResultsJson(task: CopyTask): string {
   )
 }
 
+// The revision changes only when the lists of the run change.
+function resultsRevision(run: MigrationRun): number {
+  const text = JSON.stringify([run.Copy.Volumes, run.Copy.Buckets, run.Applied])
+
+  let hash = 5381
+
+  for (let i = 0; i < text.length; i++) {
+    hash = (hash * 33 + (text.codePointAt(i) ?? 0)) % 2_147_483_647
+  }
+
+  return hash + 1
+}
+
+type ResultEntry =
+  | { list: "Volumes"; value: VolumeCopy }
+  | { list: "Buckets"; value: BucketCopy }
+  | { list: "Applied"; value: PlannedResource }
+
+function resultEntries(run: MigrationRun): ResultEntry[] {
+  return [
+    ...run.Copy.Volumes.map((value) => ({ list: "Volumes" as const, value })),
+    ...run.Copy.Buckets.map((value) => ({ list: "Buckets" as const, value })),
+    ...run.Applied.map((value) => ({ list: "Applied" as const, value })),
+  ]
+}
+
 // The mock serves the console while the backend action is absent. Job state is
 // derived from the clock at read time, so tests move time without a sleep.
 export function createMockMigrationClient(
@@ -521,6 +551,7 @@ export function createMockMigrationClient(
   const now = options.now ?? Date.now
   const { storage } = options
   const fixture = options.fixture ?? SAMPLE_FIXTURE
+  const resultsPageSize = options.resultsPageSize ?? 500
   let state = loadState(storage)
 
   function save() {
@@ -831,6 +862,11 @@ export function createMockMigrationClient(
       Copy: copyTaskView(task),
       Bundle: bundleView(bundle),
       Applied: planned.slice(0, Math.round(planned.length * applied)),
+      AppliedCount: 0,
+      AppliedKinds: {},
+      DifferenceCount: 0,
+      ResultsRevision: 0,
+      ResultsPages: 0,
     }
 
     if (phase !== "copy") {
@@ -849,6 +885,34 @@ export function createMockMigrationClient(
     }
 
     return run
+  }
+
+  // The status form: the lists are empty, and GetMigrationResults reads them.
+  function migrationStatus(run: MigrationRun): MigrationRun {
+    const kinds: Record<string, number> = {}
+
+    for (const r of run.Applied) {
+      kinds[r.Kind] = (kinds[r.Kind] ?? 0) + 1
+    }
+
+    return {
+      ...run,
+      Copy: {
+        ...run.Copy,
+        Volumes: [],
+        Buckets: [],
+        VolumeCount: run.Copy.Volumes.length,
+        BucketCount: run.Copy.Buckets.length,
+      },
+      Applied: [],
+      AppliedCount: run.Applied.length,
+      AppliedKinds: kinds,
+      ResultsRevision: resultsRevision(run),
+      ResultsPages: Math.max(
+        1,
+        Math.ceil(resultEntries(run).length / resultsPageSize),
+      ),
+    }
   }
 
   const client: MockMigrationClient = {
@@ -1275,8 +1339,72 @@ export function createMockMigrationClient(
       )
 
       return await Promise.resolve({
-        Migrations: runs.map((m) => migrationView(m)),
+        Migrations: runs.map((m) => migrationStatus(migrationView(m))),
       })
+    },
+
+    async GetMigrationResults({ MigrationId, NextToken }) {
+      const stored =
+        state.migrations.find((m) => m.MigrationId === MigrationId) ??
+        notFound("GetMigrationResults", MigrationId)
+
+      const run = migrationView(stored)
+      const status = migrationStatus(run)
+      let page = 0
+
+      if (NextToken) {
+        const [rev, n] = NextToken.split(".").map(Number)
+
+        if (rev !== status.ResultsRevision) {
+          refuse(
+            "GetMigrationResults",
+            "ValidationException",
+            "the results changed during the read; read the results again",
+          )
+        }
+
+        if (n === undefined || !(n >= 0 && n < status.ResultsPages)) {
+          refuse(
+            "GetMigrationResults",
+            "ValidationException",
+            "NextToken is past the last page of the results",
+          )
+        }
+
+        page = n
+      }
+
+      const entries = resultEntries(run).slice(
+        page * resultsPageSize,
+        (page + 1) * resultsPageSize,
+      )
+
+      const results: MigrationResults = {
+        MigrationId,
+        ResultsRevision: status.ResultsRevision,
+        ResultsPages: status.ResultsPages,
+        Volumes: [],
+        Buckets: [],
+        Applied: [],
+        Differences: [],
+        Log: [],
+      }
+
+      for (const entry of entries) {
+        if (entry.list === "Volumes") {
+          results.Volumes.push(entry.value)
+        } else if (entry.list === "Buckets") {
+          results.Buckets.push(entry.value)
+        } else {
+          results.Applied.push(entry.value)
+        }
+      }
+
+      if (page + 1 < status.ResultsPages) {
+        results.NextToken = `${status.ResultsRevision}.${page + 1}`
+      }
+
+      return await Promise.resolve(results)
     },
 
     adoptConnection(connection) {

@@ -1,0 +1,50 @@
+...@style
+direction: right
+
+feeder: "Client\nfeeder (camera)" {class: client}
+user: "User\nbrowser" {class: person}
+
+spark: "Spinifex node\nNVIDIA DGX Spark (GB10)" {
+  class: server
+
+  region: "Region" {
+    class: region
+
+    vpc: "VPC 10.70.0.0/16" {
+      class: vpc
+
+      igw: "Internet gateway" {class: igw}
+
+      az: Availability Zone {
+        class: az
+        public: "Public subnet\n10.70.1.0/24" {
+          class: public-subnet
+          web: "EC2 instance\nt4g.small web app" {class: instance}
+          nat: "NAT gateway" {class: nat}
+        }
+        private: "Private subnet\n10.70.2.0/24" {
+          class: private-subnet
+          vision: "EC2 instance\ngb10.small YOLO" {class: instance}
+          llm: "EC2 instance\ngb10.large Ollama" {class: instance}
+          rds: "RDS PostgreSQL\ndb.t4g.micro" {class: database}
+        }
+      }
+    }
+
+    s3: "S3 API\nPredastore\ncaptures/" {class: bucket}
+  }
+
+  gpu: "GB10 GPU\nshared by the gb10 instances" {class: box}
+}
+
+feeder -> spark.region.s3: "upload images" {class: flow}
+user -> spark.region.vpc.igw: "HTTP: results, upload" {class: flow}
+spark.region.vpc.igw -> spark.region.vpc.az.public.web: {class: flow}
+spark.region.vpc.az.public.web -> spark.region.s3: "upload, read images" {class: flow}
+spark.region.s3 -> spark.region.vpc.az.private.vision: "ingest new images" {class: flow}
+spark.region.vpc.az.private.vision -> spark.region.vpc.az.private.llm: "labels" {class: flow}
+spark.region.vpc.az.private.vision -> spark.region.vpc.az.private.rds: "results" {class: flow}
+spark.region.vpc.az.public.web -> spark.region.vpc.az.private.rds: "query" {class: flow}
+spark.region.vpc.az.private.vision -> spark.gpu: "CUDA" {class: quiet}
+spark.region.vpc.az.private.llm -> spark.gpu: "CUDA" {class: quiet}
+spark.region.vpc.az.private -> spark.region.vpc.az.public.nat: "packages, models" {class: quiet}

@@ -30,7 +30,8 @@ func (s *Service) CreateDBInstance(ctx context.Context, input *rds.CreateDBInsta
 	if err != nil {
 		return nil, err
 	}
-	if err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion); err != nil {
+	imageID, err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion)
+	if err != nil {
 		return nil, err
 	}
 	kv, err := s.bucket(ctx, accountID)
@@ -87,6 +88,7 @@ func (s *Service) CreateDBInstance(ctx context.Context, input *rds.CreateDBInsta
 	}
 
 	launched, err := LaunchDBInstanceVM(ctx, s.deps.Launch, LaunchInput{
+		ImageID:              imageID,
 		DBInstanceIdentifier: req.Identifier,
 		AccountID:            accountID,
 		SubnetID:             placement.SubnetID,

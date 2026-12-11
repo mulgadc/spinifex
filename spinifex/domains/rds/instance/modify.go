@@ -222,7 +222,7 @@ func (s *Service) planModify(ctx context.Context, input *rds.ModifyDBInstanceInp
 		if err != nil {
 			return nil, err
 		}
-		if err := s.requireRunnableClass(ctx, class, instanceType, engine, rec.EngineVersion); err != nil {
+		if _, err := s.requireRunnableClass(ctx, class, instanceType, engine, rec.EngineVersion); err != nil {
 			return nil, err
 		}
 		plan.InstanceClass, plan.InstanceType = class, instanceType

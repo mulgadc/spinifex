@@ -352,11 +352,13 @@ type fakeImages struct {
 	images  []*ec2.Image
 	filters []*ec2.Filter
 	err     error
+	calls   int
 }
 
 var _ launchAMIResolver = (*fakeImages)(nil)
 
 func (f *fakeImages) DescribeImages(_ context.Context, in *ec2.DescribeImagesInput, _ string) (*ec2.DescribeImagesOutput, error) {
+	f.calls++
 	f.filters = in.Filters
 	if f.err != nil {
 		return nil, f.err
@@ -853,7 +855,7 @@ func TestResolveEngineAMIMatchesOnManifestTags(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 
-	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18")
+	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "x86_64")
 	require.NoError(t, err)
 	assert.Equal(t, testEngineAMI, amiID)
 
@@ -875,7 +877,7 @@ func TestResolveEngineAMIOmitsTheVersionFilterWhenUnset(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 
-	_, err := resolveEngineAMI(t.Context(), h.images, "postgres", "")
+	_, err := resolveEngineAMI(t.Context(), h.images, "postgres", "", "x86_64")
 	require.NoError(t, err)
 	for _, f := range h.images.filters {
 		assert.NotEqual(t, "tag:engine-version", aws.StringValue(f.Name),
@@ -892,7 +894,7 @@ func TestResolveEngineAMIPicksTheNewestBuild(t *testing.T) {
 		{ImageId: aws.String("ami-mid"), CreationDate: aws.String("2026-01-01T00:00:00Z")},
 	}
 
-	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18")
+	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "x86_64")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-new", amiID)
 }
@@ -907,7 +909,7 @@ func TestResolveEngineAMISkipsMalformedCatalogEntries(t *testing.T) {
 		{ImageId: aws.String("ami-valid"), CreationDate: aws.String("2026-03-01T00:00:00Z")},
 	}
 
-	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18")
+	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "x86_64")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-valid", amiID)
 }
@@ -924,7 +926,7 @@ func TestResolveEngineAMIExcludesGPUTaggedBuilds(t *testing.T) {
 		},
 	}
 
-	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18")
+	amiID, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "x86_64")
 	require.NoError(t, err)
 	assert.Equal(t, testEngineAMI, amiID,
 		"a newer GPU build carries the same engine tags, so newest-wins alone would boot it for an ordinary instance")
@@ -939,7 +941,7 @@ func TestResolveEngineAMIFailsWhenOnlyGPUBuildsMatch(t *testing.T) {
 		Tags:         []*ec2.Tag{{Key: aws.String(tags.GPUVendorKey), Value: aws.String("nvidia")}},
 	}}
 
-	_, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18")
+	_, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "x86_64")
 	require.ErrorIs(t, err, ErrEngineAMINotFound,
 		"excluding the GPU build must fail the lookup, not fall through to it")
 }
@@ -963,7 +965,7 @@ func TestResolveEngineAMINotFoundCarriesAClientCode(t *testing.T) {
 	h := newLaunchHarness()
 	h.images.images = nil
 
-	_, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18")
+	_, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "x86_64")
 	require.ErrorIs(t, err, ErrEngineAMINotFound)
 
 	code, message, ok := awserrors.ResolveErrorDetail(err)
@@ -980,7 +982,7 @@ func TestResolveEngineAMINotFoundWithoutARequestedVersion(t *testing.T) {
 	h := newLaunchHarness()
 	h.images.images = nil
 
-	_, err := resolveEngineAMI(t.Context(), h.images, "mariadb", "")
+	_, err := resolveEngineAMI(t.Context(), h.images, "mariadb", "", "x86_64")
 	require.ErrorIs(t, err, ErrEngineAMINotFound)
 
 	code, message, ok := awserrors.ResolveErrorDetail(err)

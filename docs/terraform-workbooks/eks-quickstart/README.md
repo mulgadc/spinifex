@@ -65,7 +65,7 @@ Under the hood it keeps things minimal: a VPC with two public subnets, an IAM ro
 **Spinifex specifics**
 
 - The cluster security group is **auto-managed**, as on EKS: Spinifex creates `eks-cluster-sg-<name>-<id>`, attaches it to the workers, and reports it as `vpc_config[0].cluster_security_group_id`. `vpc_config.security_group_ids` is ignored. To reach a NodePort, this workbook adds a single ingress rule to that security group.
-- The worker AMI is always Spinifex's `eks-node` image; `ami_type` is recorded but does **not** select the image.
+- The worker AMI is Spinifex's `eks-node` image for the architecture of the instance type. `ami_type` must match that architecture, as on AWS: on an arm64 host (for example an NVIDIA DGX Spark), set `instance_type=t4g.medium` and `ami_type=AL2_ARM_64`, and build the demo image on a host of the same architecture.
 - `authentication_mode` can be `"API"` or `"API_AND_CONFIG_MAP"`, and bare `"CONFIG_MAP"` is rejected. Access is granted through access entries, as there is no `aws-auth` ConfigMap path.
 - The workers need outbound internet (here via the IGW) to pull the demo container image.
 

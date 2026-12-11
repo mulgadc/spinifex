@@ -60,7 +60,7 @@ The LBC is installed as a managed **addon** (`aws_eks_addon`). Spinifex wires th
 | IAM Roles | `eks-https-cluster-role`, `eks-https-node-role` | Control-plane and worker roles |
 | ECR Repository | `spinifex-demo` | Holds the demo image the workers pull |
 | EKS Cluster | `eks-https` | Public + private endpoints |
-| Node Group | `workers` | `node_desired_size` `t3.medium` worker(s) — 1 or 3 |
+| Node Group | `workers` | `node_desired_size` `t3.medium` worker(s) — 1 or 3. On an arm64 host, set `node_instance_type=t4g.medium` and `ami_type=AL2_ARM_64` |
 | Addon | `aws-load-balancer-controller` | Provisions the ALB from the Ingress |
 | ACM Certificate | `eks-https-ingress` | Self-signed, imported; attached to the HTTPS listener |
 | K8s Deployment + Service | `spinifex-demo` | Themed demo image, 2 replicas, NodePort |

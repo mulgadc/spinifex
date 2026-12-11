@@ -21,6 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/sts"
+	instancetypes "github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
+	awsami "github.com/mulgadc/spinifex/spinifex/foundation/aws/ami"
 	"github.com/mulgadc/spinifex/tests/e2e/harness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,7 +33,6 @@ const (
 	ecsSubnetACIDR = "10.41.1.0/24"
 	ecsSubnetBCIDR = "10.41.2.0/24"
 	ecsClusterPfx  = "ecs-e2e"
-	ecsInstanceTyp = "t3.small"
 	// awsvpc and bridge tasks serve nginx on :80. bridge shares the VM host netns
 	// where the agent credential endpoint used to own 169.254.170.2:80; it now
 	// binds :80 cleanly because the endpoint moved to a high proxy port + DNAT, so
@@ -474,12 +475,17 @@ func launchContainerInstance(t *testing.T, c *harness.AWSClient, env *harness.En
 		_, _ = c.EC2.DeleteKeyPair(&ec2.DeleteKeyPairInput{KeyName: aws.String(fx.KeyName)})
 	})
 
-	amiID := resolveECSNodeAMI(t, c)
+	arch := instancetypes.HostArchitecture()
+	instanceType := "t3.small"
+	if arch == "arm64" {
+		instanceType = "t4g.small"
+	}
+	amiID := resolveECSNodeAMI(t, c, arch)
 	userData := guestUserData(t, env, fx)
 
 	out, err := c.EC2.RunInstances(&ec2.RunInstancesInput{ // The container instance is the subject under test.
 		ImageId:          aws.String(amiID),
-		InstanceType:     aws.String(ecsInstanceTyp),
+		InstanceType:     aws.String(instanceType),
 		KeyName:          aws.String(fx.KeyName),
 		SubnetId:         aws.String(fx.SubnetAID),
 		SecurityGroupIds: aws.StringSlice([]string{fx.SGID}),
@@ -503,21 +509,23 @@ func launchContainerInstance(t *testing.T, c *harness.AWSClient, env *harness.En
 	harness.WaitForInstanceRunning(t, c, fx.InstanceID, 5*time.Minute)
 }
 
-// resolveECSNodeAMI picks the newest AMI tagged spinifex:managed-by=ecs.
-func resolveECSNodeAMI(t *testing.T, c *harness.AWSClient) string {
+// resolveECSNodeAMI picks the newest available AMI tagged
+// spinifex:managed-by=ecs for arch.
+func resolveECSNodeAMI(t *testing.T, c *harness.AWSClient, arch string) string {
 	t.Helper()
 	out, err := c.EC2.DescribeImages(&ec2.DescribeImagesInput{
-		Filters: []*ec2.Filter{{
-			Name:   aws.String("tag:spinifex:managed-by"),
-			Values: aws.StringSlice([]string{"ecs"}),
-		}},
+		Filters: []*ec2.Filter{
+			{Name: aws.String("tag:spinifex:managed-by"), Values: aws.StringSlice([]string{"ecs"})},
+			{Name: aws.String("state"), Values: aws.StringSlice([]string{"available"})},
+		},
 	})
 	require.NoError(t, err, "describe-images")
-	require.NotEmpty(t, out.Images, "no spinifex-ecs-node AMI imported (tag spinifex:managed-by=ecs)")
-	sort.Slice(out.Images, func(i, j int) bool {
-		return aws.StringValue(out.Images[i].CreationDate) > aws.StringValue(out.Images[j].CreationDate)
+	images := awsami.OfArchitecture(out.Images, arch)
+	require.NotEmptyf(t, images, "no available spinifex-ecs-node AMI for %s imported (tag spinifex:managed-by=ecs)", arch)
+	sort.Slice(images, func(i, j int) bool {
+		return aws.StringValue(images[i].CreationDate) > aws.StringValue(images[j].CreationDate)
 	})
-	return aws.StringValue(out.Images[0].ImageId)
+	return aws.StringValue(images[0].ImageId)
 }
 
 // guestUserData builds the cloud-config the node boots with: the agent's gateway

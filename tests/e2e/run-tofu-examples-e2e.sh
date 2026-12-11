@@ -754,7 +754,12 @@ assert_eks_cluster_ready() {
     if ! command -v kubectl >/dev/null 2>&1; then
         local kver
         kver=$(curl -fsSL https://dl.k8s.io/release/stable.txt 2>/dev/null || echo v1.32.0)
-        curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${kver}/bin/linux/amd64/kubectl" &&
+        local karch
+        case "$(uname -m)" in
+            aarch64) karch=arm64 ;;
+            *) karch=amd64 ;;
+        esac
+        curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${kver}/bin/linux/${karch}/kubectl" &&
             sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl || {
             log "  ${label}: kubectl unavailable, cannot check node readiness"
             return 1
@@ -923,6 +928,12 @@ run_workbook() {
         "-var=spinifex_endpoint=https://${WAN_IP}:9999"
         "-var=${size_var}=${instance_type}"
     )
+
+    # A host lists only the instance types of its own architecture, and the
+    # EKS AMI type must match them, as on AWS.
+    case "$example" in
+        eks-*) [ "$(uname -m)" = "aarch64" ] && apply_args+=("-var=ami_type=AL2_ARM_64") ;;
+    esac
 
     # The cluster's own region, which signs every request: a workbook's default
     # is only right on a cluster that happens to use it.

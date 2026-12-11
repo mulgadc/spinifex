@@ -242,12 +242,6 @@ func (c *stepClock) now() time.Time {
 	return c.t
 }
 
-func (c *stepClock) add(d time.Duration) {
-	c.mu.Lock()
-	c.t = c.t.Add(d)
-	c.mu.Unlock()
-}
-
 // Only the apply node writes snapshots, a burst of changes writes one
 // snapshot per interval, and a final change writes at once.
 func TestResultsSnapshotsAreThrottled(t *testing.T) {

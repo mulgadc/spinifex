@@ -686,6 +686,7 @@ func (s *Store) ListAllMigrations(ctx context.Context) ([]Migration, error) {
 // RevisedMigration is a migration record and its KV revision.
 type RevisedMigration struct {
 	Migration
+
 	Revision uint64
 }
 

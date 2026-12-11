@@ -104,6 +104,8 @@ var _ accountlifecycle.IAMBackend = (*iamdomain.IAMServiceImpl)(nil)
 
 var _ stsdomain.ClusterJWKSResolver = (*ekscluster.OIDCJWKSReader)(nil)
 
+var _ rdsawsapi.InstanceTypes = (*ec2instanceapi.InstanceTypeAvailability)(nil)
+
 // AccountStatusReader also serves as the quota override seal's TERMINATING
 // precondition, wired here because domains/iam must not import
 // domains/admission/quota.
@@ -710,9 +712,12 @@ func launchService(config *config.ClusterConfig) error {
 	// load balancer cap through it.
 	elbv2ControlPlane := elbv2awsapi.NewRegistration(elbv2awsapi.Deps{NATS: natsConn, Quota: quotaSvc})
 	rdsControlPlane := rdsawsapi.NewRegistration(rdsawsapi.Deps{
-		NATS:          natsConn,
-		ExpectedNodes: len(config.Nodes),
-		Quota:         quotaSvc,
+		NATS: natsConn,
+		InstanceTypes: ec2instanceapi.InstanceTypeAvailability{
+			NATS:    natsConn,
+			NodeIDs: func() []string { return nodeIDs },
+		},
+		Quota: quotaSvc,
 	})
 	iamControlPlane := iamawsapi.NewRegistration(iamawsapi.Deps{
 		IAM: iamService,

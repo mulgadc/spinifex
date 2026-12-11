@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -14,6 +16,8 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/systemvpc"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 )
+
+var _ rdsinstance.InstanceTypes = (*ec2instanceapi.InstanceTypeAvailability)(nil)
 
 // A launch can only arrive over the gateway, long after service init, so unlike
 // the EKS/ECS IAM deps none of this is built lazily.
@@ -69,6 +73,7 @@ func (d *Daemon) buildRDSDeps() (rdsinstance.Deps, error) {
 		Instances:     rdsinstance.NewNATSInstanceCommander(d.natsConn),
 		Snapshots:     d.snapshotService,
 		Storage:       d.volumeService,
+		InstanceTypes: ec2instanceapi.InstanceTypeAvailability{NATS: d.natsConn, NodeIDs: d.clusterNodeIDs},
 		BaseDomain:    d.dnsBaseDomain,
 		HolderID:      d.node,
 		// A DB VM reaches the daemon only over the mgmt bridge, the same
@@ -85,6 +90,15 @@ func (d *Daemon) buildRDSDeps() (rdsinstance.Deps, error) {
 			SweepDeleteLimit:       d.config.RDS.BackupSweepDeleteLimit,
 		},
 	}, nil
+}
+
+// The configured node set when it is called, so a node that joins after
+// start is waited on too.
+func (d *Daemon) clusterNodeIDs() []string {
+	if d.clusterConfig == nil {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(d.clusterConfig.Nodes))
 }
 
 // Fans out across every host so a DB VM is observed wherever it landed; a

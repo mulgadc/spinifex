@@ -222,10 +222,11 @@ func newRDSGatewayWithResolver(
 	}})), probe
 }
 
-// withRDS registers RDS on gw with the NATS connection and node count it holds,
-// as the awsgw role composes it. Set both on gw before calling.
+// withRDS registers RDS on gw with the NATS connection it holds, as the awsgw
+// role composes it. Set it on gw before calling.
 func withRDS(gw *Config) *Config {
-	deps := rdsawsapi.Deps{NATS: gwfix.DepsOf(gw).NATS, ExpectedNodes: gwfix.DepsOf(gw).Nodes}
+	nc := gwfix.DepsOf(gw).NATS
+	deps := rdsawsapi.Deps{NATS: nc, InstanceTypes: ec2instanceapi.InstanceTypeAvailability{NATS: nc}}
 	if quotaFor(gw) != nil {
 		deps.Quota = quotaFor(gw)
 	}

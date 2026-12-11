@@ -3,15 +3,12 @@ package awsapi
 import (
 	"context"
 	"errors"
-	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"log/slog"
 	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/rds"
-	ec2instanceapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/instance"
 	rdsengine "github.com/mulgadc/spinifex/spinifex/domains/rds/engine"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -82,7 +79,7 @@ func DescribeDBEngineVersions(ctx context.Context, input *rds.DescribeDBEngineVe
 
 // DescribeOrderableDBInstanceOptions requires Engine, so an absent one is MissingParameter and an
 // unknown one is the InvalidParameterValue LookupEngine already words. Everything else narrows.
-func DescribeOrderableDBInstanceOptions(ctx context.Context, input *rds.DescribeOrderableDBInstanceOptionsInput, nc *nats.Conn, _ Caller, env Env) (any, error) {
+func DescribeOrderableDBInstanceOptions(ctx context.Context, input *rds.DescribeOrderableDBInstanceOptionsInput, _ *nats.Conn, _ Caller, env Env) (any, error) {
 	if aws.StringValue(input.AvailabilityZoneGroup) != "" {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"AvailabilityZoneGroup is not supported: this platform exposes a single zone and names none")
@@ -127,7 +124,7 @@ func DescribeOrderableDBInstanceOptions(ctx context.Context, input *rds.Describe
 		}
 	}
 
-	runnable, err := clusterRunnableTypes(ctx, nc, env)
+	runnable, err := clusterRunnableTypes(ctx, env)
 	if err != nil {
 		return nil, err
 	}
@@ -139,37 +136,20 @@ func DescribeOrderableDBInstanceOptions(ctx context.Context, input *rds.Describe
 	return &rds.DescribeOrderableDBInstanceOptionsOutput{OrderableDBInstanceOptions: options, Marker: marker}, nil
 }
 
-// Which EC2 instance types the cluster's nodes report they can run, as a
-// membership test. Capacity is deliberately not consulted: an exhausted cluster
-// still offers the class, and a create that cannot be placed is a create-time
-// failure rather than a class the region does not have.
-//
-// The probe names no instance type, because the union is what tells a cluster
-// that answered nothing apart from one whose nodes run none of the db.* classes:
-// DescribeInstanceTypes filters its reply by the requested types and reports a
-// timed-out gather as an empty list with no error, so asking for the six would
-// collapse both onto the same answer.
-func clusterRunnableTypes(ctx context.Context, nc *nats.Conn, env Env) (func(string) bool, error) {
-	out, err := ec2instanceapi.DescribeInstanceTypes(ctx, &ec2.DescribeInstanceTypesInput{},
-		nc, env.ExpectedNodes, nil, awsidentifiers.GlobalAccountID)
+// Which EC2 instance types the cluster's nodes run, as a membership test.
+// Capacity is not consulted: an exhausted cluster still offers the class. No
+// answer from any node is a failure, never a catalog that offers nothing.
+func clusterRunnableTypes(ctx context.Context, env Env) (func(string) bool, error) {
+	if env.InstanceTypes == nil {
+		slog.ErrorContext(ctx, "RDS: no instance-type availability is composed")
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	running, err := env.InstanceTypes.RunningTypes(ctx)
 	if err != nil {
-		slog.ErrorContext(ctx, "RDS: instance-type capability probe failed", "err", err)
+		slog.ErrorContext(ctx, "RDS: instance-type availability probe failed", "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-
-	supported := make(map[string]bool, len(out.InstanceTypes))
-	for _, info := range out.InstanceTypes {
-		if info != nil && info.InstanceType != nil {
-			supported[*info.InstanceType] = true
-		}
-	}
-	// No node answered. Falling back to the full class list here would offer
-	// classes that cannot launch, which is the failure this probe exists to stop.
-	if len(supported) == 0 {
-		slog.ErrorContext(ctx, "RDS: no node reported any instance type")
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	return func(instanceType string) bool { return supported[instanceType] }, nil
+	return func(instanceType string) bool { return running[instanceType] }, nil
 }
 
 // A bool-shaped filter is parsed rather than compared as text, so it accepts

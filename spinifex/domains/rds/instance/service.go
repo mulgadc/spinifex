@@ -48,6 +48,9 @@ type Deps struct {
 	Snapshots snapshotProvider
 	// Grows the data volume behind an AllocatedStorage modify.
 	Storage volumeResizer
+	// Refuses a class no node runs at create, restore and class change. Nil
+	// skips the check; production always composes it.
+	InstanceTypes InstanceTypes
 	// The northstar base zone. Empty means no vanity hostname, and the endpoint
 	// is the customer-ENI IP instead.
 	BaseDomain string

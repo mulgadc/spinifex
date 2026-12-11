@@ -7,6 +7,7 @@ package awsapi
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit"
 	rdsengine "github.com/mulgadc/spinifex/spinifex/domains/rds/engine"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,7 +39,7 @@ func describeEngineVersions(t *testing.T, query map[string]string) []*rds.DBEngi
 func describeOrderable(t *testing.T, nc *nats.Conn, query map[string]string) []*rds.OrderableDBInstanceOption {
 	t.Helper()
 	query["Action"] = "DescribeOrderableDBInstanceOptions"
-	body, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", query, nc, testCaller, testEnv)
+	body, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", query, nc, testCaller, envFor(nc))
 	require.NoError(t, err)
 
 	var out rds.DescribeOrderableDBInstanceOptionsOutput
@@ -205,7 +207,7 @@ func TestDescribeCatalogs_RejectAnUnrecognisedFilterName(t *testing.T) {
 			_, err := Dispatch(t.Context(), tc.action, "", map[string]string{
 				"Action": tc.action, "Engine": "postgres",
 				"Filters.Filter.1.Name": tc.filter, "Filters.Filter.1.Values.Value.1": "anything",
-			}, nc, testCaller, testEnv)
+			}, nc, testCaller, envFor(nc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), awserrors.ErrorInvalidParameterValue)
 			assert.Contains(t, err.Error(), tc.filter)
@@ -265,7 +267,7 @@ func TestDescribeOrderableDBInstanceOptions_FitsTheCatalogOnOnePage(t *testing.T
 	t.Parallel()
 	nc := newStubbedNATS(t)
 	query := map[string]string{"Action": "DescribeOrderableDBInstanceOptions", "Engine": "postgres", "MaxRecords": "20"}
-	body, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", query, nc, testCaller, testEnv)
+	body, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", query, nc, testCaller, envFor(nc))
 	require.NoError(t, err)
 	var out rds.DescribeOrderableDBInstanceOptionsOutput
 	require.NoError(t, xmlutil.UnmarshalXML(&out, xml.NewDecoder(bytes.NewReader(body)),
@@ -281,7 +283,7 @@ func TestDescribeCatalogs_RejectMaxRecordsOutside20To100(t *testing.T) {
 		for _, maxRecords := range []string{"19", "101"} {
 			_, err := Dispatch(t.Context(), action, "", map[string]string{
 				"Action": action, "Engine": "postgres", "MaxRecords": maxRecords,
-			}, nc, testCaller, testEnv)
+			}, nc, testCaller, envFor(nc))
 			require.Error(t, err, "%s MaxRecords %s", action, maxRecords)
 			assert.Contains(t, err.Error(), awserrors.ErrorInvalidParameterValue)
 		}
@@ -296,7 +298,7 @@ func TestDescribeCatalogs_RejectAMarkerTheyDidNotIssue(t *testing.T) {
 			t.Parallel()
 			_, err := Dispatch(t.Context(), action, "", map[string]string{
 				"Action": action, "Engine": "postgres", "Marker": base64.StdEncoding.EncodeToString([]byte("postgres")),
-			}, nc, testCaller, testEnv)
+			}, nc, testCaller, envFor(nc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), awserrors.ErrorInvalidParameterValue)
 		})
@@ -324,7 +326,7 @@ func TestDescribeOrderableDBInstanceOptions_RequiresAKnownEngine(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tc.query["Action"] = "DescribeOrderableDBInstanceOptions"
-			_, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", tc.query, nc, testCaller, testEnv)
+			_, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", tc.query, nc, testCaller, envFor(nc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.want)
 		})
@@ -377,7 +379,7 @@ func TestDescribeOrderableDBInstanceOptions_ASilentClusterIsServerInternal(t *te
 
 	_, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", map[string]string{
 		"Action": "DescribeOrderableDBInstanceOptions", "Engine": "postgres",
-	}, nc, testCaller, testEnv)
+	}, nc, testCaller, envFor(nc))
 	require.Error(t, err)
 	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
 }
@@ -417,4 +419,47 @@ func TestDescribeOrderableDBInstanceOptions_OffersOnlyWhatTheNodesRun(t *testing
 
 	assert.Equal(t, []string{"db.t3.micro", "db.t3.small"},
 		classNames(describeOrderable(t, nc, map[string]string{"Engine": "postgres"})))
+}
+
+// A mixed cluster offers the classes of each architecture, and the catalog
+// waits for every configured node rather than stopping at the first reply.
+func TestDescribeOrderableDBInstanceOptions_AMixedClusterOffersBothArchitectures(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	respondAsNode(t, nc, "x86-node", instanceTypeInfo("t3.micro", "m5.4xlarge"))
+	respondAsNode(t, nc, "arm-node", instanceTypeInfo("t4g.micro", "m7g.4xlarge"))
+
+	query := map[string]string{"Action": "DescribeOrderableDBInstanceOptions", "Engine": "postgres"}
+	body, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", query, nc, testCaller,
+		envFor(nc, "x86-node", "arm-node"))
+	require.NoError(t, err)
+	var out rds.DescribeOrderableDBInstanceOptionsOutput
+	require.NoError(t, xmlutil.UnmarshalXML(&out, xml.NewDecoder(bytes.NewReader(body)),
+		"DescribeOrderableDBInstanceOptionsResult"))
+	assert.Equal(t, []string{"db.m5.4xlarge", "db.m7g.4xlarge", "db.t3.micro", "db.t4g.micro"},
+		classNames(out.OrderableDBInstanceOptions))
+}
+
+// A catalog with no availability composed is a wiring fault, not an empty list.
+func TestDescribeOrderableDBInstanceOptions_NoAvailabilityIsServerInternal(t *testing.T) {
+	t.Parallel()
+	_, err := Dispatch(t.Context(), "DescribeOrderableDBInstanceOptions", "", map[string]string{
+		"Action": "DescribeOrderableDBInstanceOptions", "Engine": "postgres",
+	}, newStubbedNATS(t), testCaller, testEnv)
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
+}
+
+func respondAsNode(t *testing.T, nc *nats.Conn, nodeID string, types []*ec2.InstanceTypeInfo) {
+	t.Helper()
+	payload, err := json.Marshal(&ec2.DescribeInstanceTypesOutput{InstanceTypes: types})
+	require.NoError(t, err)
+	sub, err := nc.Subscribe("ec2.DescribeInstanceTypes", func(msg *nats.Msg) {
+		reply := nats.NewMsg(msg.Reply)
+		reply.Data = payload
+		reply.Header.Set(natsmsg.NodeIDHeader, nodeID)
+		_ = msg.RespondMsg(reply)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
 }

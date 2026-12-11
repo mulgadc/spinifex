@@ -168,13 +168,34 @@ func TestCreateNodegroup_RefusesAMITypeAndInstanceTypeMismatch(t *testing.T) {
 }
 
 // A group recorded before the AMI type check with t3.medium and AL2_ARM_64
-// still scales with the image its instance type boots.
-func TestResolveWorkerAMI_FollowsTheInstanceTypeNotTheRecordedAMIType(t *testing.T) {
+// still scales up with the image its instance type boots.
+func TestUpdateNodegroupConfig_ScaleUpFollowsTheInstanceTypeNotTheRecordedAMIType(t *testing.T) {
 	t.Parallel()
-	rec := &NodegroupRecord{InstanceTypes: []string{"t3.medium"}, AMIType: eks.AMITypesAl2Arm64}
-	got, err := resolveWorkerAMI(t.Context(), twoArchImages(), testAccountID, rec)
+	f := newEKSServiceFixture(t)
+	seedActiveClusterWithToken(t, f, "c1")
+	f.svc.deps.Image = twoArchImages()
+	in := createNGInput("c1", "ng1", 1)
+	in.InstanceTypes = aws.StringSlice([]string{"t3.medium"})
+	markWorkersReady(t, f, "c1", "ng1", 1)
+	_, err := f.svc.CreateNodegroup(context.Background(), in, testAccountID)
 	require.NoError(t, err)
-	assert.Equal(t, "ami-eks-x86", got)
+	f.svc.WaitLaunches()
+
+	rec, rev, err := getNodegroupEntry(t.Context(), f.kv, "c1", "ng1")
+	require.NoError(t, err)
+	rec.AMIType = eks.AMITypesAl2Arm64
+	ok, err := f.svc.casPutNodegroup(t.Context(), f.kv, rec, rev)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	_, err = f.svc.UpdateNodegroupConfig(context.Background(), &eks.UpdateNodegroupConfigInput{
+		ClusterName:   aws.String("c1"),
+		NodegroupName: aws.String("ng1"),
+		ScalingConfig: &eks.NodegroupScalingConfig{DesiredSize: aws.Int64(2)},
+	}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, f.worker.runCalls, 2)
+	assert.Equal(t, "ami-eks-x86", aws.StringValue(f.worker.runCalls[1].ImageId))
 }
 
 // The control plane launches the image of its template's architecture. A
@@ -225,6 +246,52 @@ func TestCreateCluster_StoresTheHostArchitectureInTheTemplate(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, meta.ControlPlaneTemplate)
 			assert.Equal(t, tc.want, meta.ControlPlaneTemplate.Architecture)
+		})
+	}
+}
+
+// Member replacement and snapshot restore replay the stored template, so they
+// launch the image of the template's architecture.
+func TestControlPlaneReplay_LaunchesTheTemplateArchitecture(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ arch, wantImage string }{
+		{"", "ami-eks-x86"},
+		{"arm64", "ami-eks-arm64"},
+	}
+	for _, tc := range cases {
+		t.Run("replacement/arch="+tc.arch, func(t *testing.T) {
+			t.Parallel()
+			inst := &seqK3sInst{}
+			svc := newPlacerService(&fakeHostScheduler{hosts: []string{"node-a"}}, &fakePlacer{}, &seqK3sVPC{}, inst)
+			svc.deps.Image = twoArchImages()
+			svc.deps.SystemAccessKey, svc.deps.SystemSecretKey = "AKIATEST", "secret"
+			tmpl := validK3sInput()
+			tmpl.Architecture = tc.arch
+
+			_, err := svc.ProvisionReplacementCP(context.Background(), ReplacementCPRequest{
+				ClusterName: "alpha",
+				Template:    &tmpl,
+				JoinURL:     k3sServerJoinURL("10.0.0.10"),
+				MemberCount: haControlPlaneCount,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantImage, inst.imageIDs["node-a"])
+		})
+		t.Run("fresh/arch="+tc.arch, func(t *testing.T) {
+			t.Parallel()
+			inst := &seqK3sInst{}
+			svc := newPlacerService(&fakeHostScheduler{hosts: []string{"node-a"}}, &fakePlacer{}, &seqK3sVPC{}, inst)
+			svc.deps.Image = twoArchImages()
+			svc.deps.SystemAccessKey, svc.deps.SystemSecretKey = "AKIATEST", "secret"
+			tmpl := validK3sInput()
+			tmpl.Architecture = tc.arch
+
+			_, err := svc.ProvisionFreshControlPlane(context.Background(), FreshCPRequest{
+				ClusterName: "alpha",
+				Template:    &tmpl,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantImage, inst.imageIDs["node-a"])
 		})
 	}
 }

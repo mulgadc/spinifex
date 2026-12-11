@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -332,6 +333,63 @@ func TestPrepareStopsWhenAHostStepFails(t *testing.T) {
 	}
 }
 
+func TestPrepareGrowsAnIdentifiedExt4Root(t *testing.T) {
+	const (
+		grow   = "growpart /dev/nbd1 2"
+		resize = "resize2fs /dev/nbd1p2"
+	)
+	cases := map[string]map[string]error{
+		"free space after the root":   nil,
+		"partition already full size": {"growpart": errors.New("NOCHANGE: partition 2 is size 62652383. it cannot be grown")},
+		"growpart fails":              {"growpart": errors.New("failed to resize")},
+		"resize2fs fails":             {"resize2fs": errors.New("bad superblock")},
+	}
+	for name, failRun := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, _ := readyHost(t)
+			maps.Copy(f.failRun, failRun)
+			if err := f.env.prepare(testID); err != nil {
+				t.Fatalf("a best-effort grow stopped the start: %v", err)
+			}
+			ps := f.env.pathsFor(testID)
+			order := []int{
+				f.index(grow),
+				f.index("mount -t ext4 -o nodev,errors=remount-ro /dev/nbd1p2 " + ps.disk),
+				f.index(resize),
+				f.index("mount --bind -o X-mount.idmap=" + ps.userns + " " + ps.disk + " " + ps.rootfs),
+			}
+			if !slices.IsSorted(order) {
+				t.Fatalf("grow steps out of order:\n%s", strings.Join(f.calls, "\n"))
+			}
+			if _, err := os.Stat(filepath.Join(ps.bundle, "config.json")); err != nil {
+				t.Fatalf("no bundle after a best-effort grow: %v", err)
+			}
+		})
+	}
+}
+
+func TestPrepareGrowsNothingWithoutAnIdentifiedExt4Root(t *testing.T) {
+	cases := map[string]func(*fakeHost){
+		"root chosen by size": func(f *fakeHost) { f.blkid["/dev/nbd1p2"] = "TYPE=ext4\n" },
+		"two marked roots":    func(f *fakeHost) { f.addPartition("nbd1", "nbd1p3", 4<<20, "TYPE=ext4\nLABEL=root\n") },
+		"xfs root":            func(f *fakeHost) { f.blkid["/dev/nbd1p2"] = "TYPE=xfs\nLABEL=cloudimg-rootfs\n" },
+	}
+	for name, layout := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, _ := readyHost(t)
+			layout(f)
+			if err := f.env.prepare(testID); err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			for _, call := range f.calls {
+				if strings.HasPrefix(call, "growpart") || strings.HasPrefix(call, "resize2fs") {
+					t.Fatalf("grew a root that is not an identified ext4 root: %q", call)
+				}
+			}
+		})
+	}
+}
+
 func TestCleanupUnmountsBeforeItDisconnectsNBD(t *testing.T) {
 	f, _ := readyHost(t)
 	if err := f.env.prepare(testID); err != nil {
@@ -464,11 +522,13 @@ func TestFindRootPartition(t *testing.T) {
 		parts      []part
 		wantDev    string
 		wantFSType string
+		identified bool
 	}{
-		{"GPT root type wins over size", []part{{"nbd0p1", 100, armRoot}, {"nbd0p2", 900, plainExt4}}, "/dev/nbd0p1", "ext4"},
-		{"root label wins over size", []part{{"nbd0p1", 900, plainExt4}, {"nbd0p2", 100, rootLabel}}, "/dev/nbd0p2", "xfs"},
-		{"largest ext4 or XFS", []part{{"nbd0p1", 50, esp}, {"nbd0p2", 100, plainExt4}, {"nbd0p3", 300, plainXFS}}, "/dev/nbd0p3", "xfs"},
-		{"unknown file system ignored", []part{{"nbd0p1", 900, ""}, {"nbd0p2", 10, plainExt4}}, "/dev/nbd0p2", "ext4"},
+		{"GPT root type wins over size", []part{{"nbd0p1", 100, armRoot}, {"nbd0p2", 900, plainExt4}}, "/dev/nbd0p1", "ext4", true},
+		{"root label wins over size", []part{{"nbd0p1", 900, plainExt4}, {"nbd0p2", 100, rootLabel}}, "/dev/nbd0p2", "xfs", true},
+		{"two marked roots are a guess", []part{{"nbd0p1", 100, armRoot}, {"nbd0p2", 900, rootLabel}}, "/dev/nbd0p1", "ext4", false},
+		{"largest ext4 or XFS is a guess", []part{{"nbd0p1", 50, esp}, {"nbd0p2", 100, plainExt4}, {"nbd0p3", 300, plainXFS}}, "/dev/nbd0p3", "xfs", false},
+		{"unknown file system ignored", []part{{"nbd0p1", 900, ""}, {"nbd0p2", 10, plainExt4}}, "/dev/nbd0p2", "ext4", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -476,9 +536,10 @@ func TestFindRootPartition(t *testing.T) {
 			for _, p := range c.parts {
 				f.addPartition("nbd0", p.name, p.sectors, p.blkid)
 			}
-			dev, fstype, err := f.env.findRootPartition("/dev/nbd0")
-			if err != nil || dev != c.wantDev || fstype != c.wantFSType {
-				t.Fatalf("findRootPartition = %q %q %v; want %q %q", dev, fstype, err, c.wantDev, c.wantFSType)
+			root, err := f.env.findRootPartition("/dev/nbd0")
+			want := rootPartition{dev: c.wantDev, fstype: c.wantFSType, identified: c.identified}
+			if err != nil || root != want {
+				t.Fatalf("findRootPartition = %+v %v; want %+v", root, err, want)
 			}
 		})
 	}
@@ -486,7 +547,7 @@ func TestFindRootPartition(t *testing.T) {
 	t.Run("only an ESP", func(t *testing.T) {
 		f := newFakeHost(t)
 		f.addPartition("nbd0", "nbd0p1", 100, esp)
-		if _, _, err := f.env.findRootPartition("/dev/nbd0"); err == nil {
+		if _, err := f.env.findRootPartition("/dev/nbd0"); err == nil {
 			t.Fatal("picked a vfat partition as root")
 		}
 	})
@@ -494,7 +555,7 @@ func TestFindRootPartition(t *testing.T) {
 		f := newFakeHost(t)
 		f.addNBD("nbd0", "0", false)
 		f.env.partitionWait = time.Millisecond
-		if _, _, err := f.env.findRootPartition("/dev/nbd0"); err == nil {
+		if _, err := f.env.findRootPartition("/dev/nbd0"); err == nil {
 			t.Fatal("found a root on a disk with no partitions")
 		}
 		f.index("partx -u /dev/nbd0")

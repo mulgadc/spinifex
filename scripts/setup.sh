@@ -1375,7 +1375,7 @@ is_gb10_host() {
     return 1
 }
 
-GB10_APT_PACKAGES="runc nbd-client"
+GB10_APT_PACKAGES="runc nbd-client cloud-guest-utils"
 
 # The daemon controls a guest's unit through this helper only. A NOPASSWD
 # systemctl grant takes any unit name, so the unit is fixed here and only an

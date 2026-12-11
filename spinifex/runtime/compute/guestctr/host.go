@@ -156,17 +156,19 @@ func (h hostEnv) prepare(id string) error {
 	if err := os.WriteFile(ps.nbdFile, []byte(dev), 0o600); err != nil {
 		return err
 	}
-	part, fstype, err := h.findRootPartition(dev)
+	root, err := h.findRootPartition(dev)
 	if err != nil {
 		return err
 	}
+	h.growRootPartition(dev, root)
 	opts := "nodev"
-	if strings.HasPrefix(fstype, "ext") {
+	if strings.HasPrefix(root.fstype, "ext") {
 		opts += ",errors=remount-ro"
 	}
-	if err := h.run("mount", "-t", fstype, "-o", opts, part, ps.disk); err != nil {
+	if err := h.run("mount", "-t", root.fstype, "-o", opts, root.dev, ps.disk); err != nil {
 		return err
 	}
+	h.growRootFS(root)
 	if err := h.run("mount", "--bind", "-o", "X-mount.idmap="+ps.userns, ps.disk, ps.rootfs); err != nil {
 		return err
 	}
@@ -329,9 +331,20 @@ type partition struct {
 	sectors                      int64
 }
 
+// rootPartition is the partition the guest boots from. identified is true when
+// exactly one partition has a GPT root type or a root label, not a size guess.
+type rootPartition struct {
+	dev, fstype string
+	identified  bool
+}
+
+func isRootMarked(p partition) bool {
+	return slices.Contains(rootPartTypes, p.partType) || p.label == "cloudimg-rootfs" || p.label == "root"
+}
+
 // findRootPartition picks the partition with a GPT root type or a root label,
 // else the largest ext4 or XFS partition.
-func (h hostEnv) findRootPartition(dev string) (string, string, error) {
+func (h hostEnv) findRootPartition(dev string) (rootPartition, error) {
 	base := filepath.Base(dev)
 	var parts []partition
 	deadline := time.Now().Add(h.partitionWait)
@@ -347,22 +360,46 @@ func (h hostEnv) findRootPartition(dev string) (string, string, error) {
 			break
 		}
 		if time.Now().After(deadline) {
-			return "", "", fmt.Errorf("%s has no partitions", dev)
+			return rootPartition{}, fmt.Errorf("%s has no partitions", dev)
 		}
 		_ = h.run("partx", "-u", dev)
 		time.Sleep(h.partitionPoll)
 	}
 	usable := slices.DeleteFunc(parts, func(p partition) bool { return p.fstype != "ext4" && p.fstype != "xfs" })
-	for _, p := range usable {
-		if slices.Contains(rootPartTypes, p.partType) || p.label == "cloudimg-rootfs" || p.label == "root" {
-			return p.dev, p.fstype, nil
-		}
+	if marked := slices.DeleteFunc(slices.Clone(usable), func(p partition) bool { return !isRootMarked(p) }); len(marked) > 0 {
+		return rootPartition{dev: marked[0].dev, fstype: marked[0].fstype, identified: len(marked) == 1}, nil
 	}
 	if len(usable) == 0 {
-		return "", "", fmt.Errorf("%s has no ext4 or XFS partition", dev)
+		return rootPartition{}, fmt.Errorf("%s has no ext4 or XFS partition", dev)
 	}
 	sort.Slice(usable, func(i, j int) bool { return usable[i].sectors > usable[j].sectors })
-	return usable[0].dev, usable[0].fstype, nil
+	return rootPartition{dev: usable[0].dev, fstype: usable[0].fstype}, nil
+}
+
+// growpart prints this, and exits 1, when no free space follows the partition.
+const growpartNoChange = "NOCHANGE"
+
+// growRootPartition does the guest's cloud-init growpart, which a container
+// guest cannot do: it has no block device. Best effort, ext4 roots only.
+func (h hostEnv) growRootPartition(dev string, root rootPartition) {
+	if !root.identified || root.fstype != "ext4" {
+		return
+	}
+	n := strings.TrimPrefix(filepath.Base(root.dev), filepath.Base(dev)+"p")
+	if err := h.run("growpart", dev, n); err != nil && !strings.Contains(err.Error(), growpartNoChange) {
+		slog.Warn("guest root partition not grown", "partition", root.dev, "err", err)
+	}
+}
+
+// growRootFS grows the mounted ext4 root to its partition on every start, so a
+// resize that failed on one start is done on the next.
+func (h hostEnv) growRootFS(root rootPartition) {
+	if !root.identified || root.fstype != "ext4" {
+		return
+	}
+	if err := h.run("resize2fs", root.dev); err != nil {
+		slog.Warn("guest root file system not grown", "partition", root.dev, "err", err)
+	}
 }
 
 func (h hostEnv) probePartition(dev string, sectors int64) partition {

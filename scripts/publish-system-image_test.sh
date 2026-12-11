@@ -5,6 +5,7 @@
 #
 # A stub aws keeps the bucket as files; stub qemu-img and date replace the
 # convert and the clock. No image is built and nothing reaches R2.
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

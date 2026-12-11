@@ -107,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils isc-dhcp-client
           if ! command -v aws &>/dev/null; then
             curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
             unzip -q /tmp/awscliv2.zip -d /tmp/aws-install

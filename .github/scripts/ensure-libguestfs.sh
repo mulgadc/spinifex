@@ -16,13 +16,15 @@ set -euo pipefail
 # when the tools are already present avoids most of the contention; the lock
 # timeout covers the rest, including apt runs started by anything else on the
 # box.
-if command -v virt-customize >/dev/null && command -v qemu-img >/dev/null; then
-    echo "libguestfs-tools and qemu-utils already present"
+# The appliance needs dhclient for --network; Ubuntu satisfies the package
+# dependency with dhcpcd-base, which the appliance does not copy in.
+if command -v virt-customize >/dev/null && command -v qemu-img >/dev/null && command -v dhclient >/dev/null; then
+    echo "libguestfs-tools, qemu-utils and isc-dhcp-client already present"
 else
     APT_OPTS=(-o DPkg::Lock::Timeout=600)
     sudo apt-get "${APT_OPTS[@]}" update -qq
     sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-        libguestfs-tools qemu-utils
+        libguestfs-tools qemu-utils isc-dhcp-client
 fi
 
 # Debian/Ubuntu ship /boot/vmlinuz-* mode 0600 and the appliance needs to read a

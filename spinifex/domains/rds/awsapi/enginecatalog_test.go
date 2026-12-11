@@ -384,14 +384,26 @@ func TestDescribeOrderableDBInstanceOptions_ASilentClusterIsServerInternal(t *te
 
 // A cluster whose nodes answered but run none of the db.* types is an empty
 // option list, which is the truthful answer and not the same case as above.
-func TestDescribeOrderableDBInstanceOptions_AnArmOnlyClusterOffersNothing(t *testing.T) {
+func TestDescribeOrderableDBInstanceOptions_AClusterRunningNoDBTypeOffersNothing(t *testing.T) {
 	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	respondWith(t, nc, "ec2.DescribeInstanceTypes", &ec2.DescribeInstanceTypesOutput{
-		InstanceTypes: instanceTypeInfo("t4g.micro", "t4g.small", "m6g.large"),
+		InstanceTypes: instanceTypeInfo("t4g.nano", "c7g.large", "m6g.large"),
 	})
 
 	assert.Empty(t, describeOrderable(t, nc, map[string]string{"Engine": "postgres"}))
+}
+
+// An arm64 cluster offers the Graviton classes and none of the x86 ones.
+func TestDescribeOrderableDBInstanceOptions_AnArmClusterOffersGravitonClasses(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	respondWith(t, nc, "ec2.DescribeInstanceTypes", &ec2.DescribeInstanceTypesOutput{
+		InstanceTypes: instanceTypeInfo("t4g.micro", "t4g.2xlarge", "m7g.large", "m7g.8xlarge", "c7g.large"),
+	})
+
+	assert.Equal(t, []string{"db.m7g.large", "db.t4g.2xlarge", "db.t4g.micro"},
+		classNames(describeOrderable(t, nc, map[string]string{"Engine": "postgres"})))
 }
 
 // Only the classes the nodes report are offered, so a class that would fail at
@@ -400,7 +412,7 @@ func TestDescribeOrderableDBInstanceOptions_OffersOnlyWhatTheNodesRun(t *testing
 	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	respondWith(t, nc, "ec2.DescribeInstanceTypes", &ec2.DescribeInstanceTypesOutput{
-		InstanceTypes: instanceTypeInfo("t3.micro", "t3.small", "t4g.micro", "m6g.large"),
+		InstanceTypes: instanceTypeInfo("t3.micro", "t3.small", "c7g.large", "m6g.large"),
 	})
 
 	assert.Equal(t, []string{"db.t3.micro", "db.t3.small"},

@@ -18,6 +18,11 @@ func TestInstanceTypeForClass_KnownClasses(t *testing.T) {
 		"db.t3.large":  "t3.large",
 		"db.m5.large":  "m5.large",
 		"db.m5.xlarge": "m5.xlarge",
+		// Graviton classes, for arm64 hosts such as the GB10.
+		"db.t4g.micro":   "t4g.micro",
+		"db.t4g.2xlarge": "t4g.2xlarge",
+		"db.m7g.large":   "m7g.large",
+		"db.m7g.4xlarge": "m7g.4xlarge",
 	}
 	for class, want := range tests {
 		got, err := testSizing.InstanceTypeForClass(class)
@@ -33,6 +38,7 @@ func TestInstanceTypeForClass_UnmappedClassRejected(t *testing.T) {
 	// guessed at by stripping the db. prefix.
 	for _, class := range []string{
 		"db.r5.large", "db.m5.24xlarge", "db.t3.nano", "db.serverless",
+		"db.t4g.nano", "db.m7g.8xlarge", "db.r7g.large",
 		"m5.large", "", "db.", "DB.T3.MICRO",
 	} {
 		_, err := testSizing.InstanceTypeForClass(class)
@@ -57,7 +63,9 @@ func TestSupportedInstanceClasses_SortedAndComplete(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, []string{
 		"db.m5.large", "db.m5.xlarge",
+		"db.m7g.2xlarge", "db.m7g.4xlarge", "db.m7g.large", "db.m7g.xlarge",
 		"db.t3.large", "db.t3.medium", "db.t3.micro", "db.t3.small",
+		"db.t4g.2xlarge", "db.t4g.large", "db.t4g.medium", "db.t4g.micro", "db.t4g.small", "db.t4g.xlarge",
 	}, SupportedInstanceClasses())
 }
 

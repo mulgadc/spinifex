@@ -18,6 +18,11 @@ func TestInstanceTypeForClass_KnownClasses(t *testing.T) {
 		"db.t3.large":  "t3.large",
 		"db.m5.large":  "m5.large",
 		"db.m5.xlarge": "m5.xlarge",
+		// x86 classes match the Graviton sizes below.
+		"db.t3.xlarge":  "t3.xlarge",
+		"db.t3.2xlarge": "t3.2xlarge",
+		"db.m5.2xlarge": "m5.2xlarge",
+		"db.m5.4xlarge": "m5.4xlarge",
 		// Graviton classes, for arm64 hosts such as the GB10.
 		"db.t4g.micro":   "t4g.micro",
 		"db.t4g.2xlarge": "t4g.2xlarge",
@@ -37,7 +42,7 @@ func TestInstanceTypeForClass_UnmappedClassRejected(t *testing.T) {
 	// class-shaped string that is not one — all must be rejected rather than
 	// guessed at by stripping the db. prefix.
 	for _, class := range []string{
-		"db.r5.large", "db.m5.24xlarge", "db.t3.nano", "db.serverless",
+		"db.r5.large", "db.m5.8xlarge", "db.m5.24xlarge", "db.t3.nano", "db.serverless",
 		"db.t4g.nano", "db.m7g.8xlarge", "db.r7g.large",
 		"m5.large", "", "db.", "DB.T3.MICRO",
 	} {
@@ -62,9 +67,9 @@ func TestDBInstanceClasses_ResolveInSizingTable(t *testing.T) {
 func TestSupportedInstanceClasses_SortedAndComplete(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, []string{
-		"db.m5.large", "db.m5.xlarge",
+		"db.m5.2xlarge", "db.m5.4xlarge", "db.m5.large", "db.m5.xlarge",
 		"db.m7g.2xlarge", "db.m7g.4xlarge", "db.m7g.large", "db.m7g.xlarge",
-		"db.t3.large", "db.t3.medium", "db.t3.micro", "db.t3.small",
+		"db.t3.2xlarge", "db.t3.large", "db.t3.medium", "db.t3.micro", "db.t3.small", "db.t3.xlarge",
 		"db.t4g.2xlarge", "db.t4g.large", "db.t4g.medium", "db.t4g.micro", "db.t4g.small", "db.t4g.xlarge",
 	}, SupportedInstanceClasses())
 }
@@ -94,4 +99,25 @@ func TestSmallestInstanceClass_MemoryIsExactlyOneGiB(t *testing.T) {
 	memoryMiB, err := testSizing.ClassMemoryMiB(testSizing.SmallestInstanceClass())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1024), memoryMiB)
+}
+
+// Each x86 class has the Graviton class of the same family size, so a
+// cluster of either architecture offers the same range of sizes.
+func TestInstanceClasses_SameSizesOnEachArchitecture(t *testing.T) {
+	t.Parallel()
+	pairs := map[string]string{
+		"db.t3.micro": "db.t4g.micro", "db.t3.small": "db.t4g.small",
+		"db.t3.medium": "db.t4g.medium", "db.t3.large": "db.t4g.large",
+		"db.t3.xlarge": "db.t4g.xlarge", "db.t3.2xlarge": "db.t4g.2xlarge",
+		"db.m5.large": "db.m7g.large", "db.m5.xlarge": "db.m7g.xlarge",
+		"db.m5.2xlarge": "db.m7g.2xlarge", "db.m5.4xlarge": "db.m7g.4xlarge",
+	}
+	require.Len(t, SupportedInstanceClasses(), 2*len(pairs))
+	for x86, arm := range pairs {
+		x86Mem, err := testSizing.ClassMemoryMiB(x86)
+		require.NoError(t, err, "class %q", x86)
+		armMem, err := testSizing.ClassMemoryMiB(arm)
+		require.NoError(t, err, "class %q", arm)
+		assert.Equal(t, x86Mem, armMem, "%s and %s", x86, arm)
+	}
 }

@@ -225,7 +225,8 @@ func newStubbedNATS(t *testing.T) *nats.Conn {
 	// ErrNoResponders — Gather publishes and reads an inbox rather than
 	// requesting — so every dispatch over the table would pay its full timeout.
 	respondWith(t, nc, "ec2.DescribeInstanceTypes", &ec2.DescribeInstanceTypesOutput{
-		InstanceTypes: instanceTypeInfo("t3.micro", "t3.small", "t3.medium", "t3.large", "m5.large", "m5.xlarge",
+		InstanceTypes: instanceTypeInfo("t3.micro", "t3.small", "t3.medium", "t3.large", "t3.xlarge", "t3.2xlarge",
+			"m5.large", "m5.xlarge", "m5.2xlarge", "m5.4xlarge",
 			"t4g.micro", "t4g.small", "t4g.medium", "t4g.large", "t4g.xlarge", "t4g.2xlarge",
 			"m7g.large", "m7g.xlarge", "m7g.2xlarge", "m7g.4xlarge"),
 	})

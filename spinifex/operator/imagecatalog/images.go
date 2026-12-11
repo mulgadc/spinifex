@@ -686,6 +686,44 @@ var AvailableImages = map[string]Images{
 			"rds-data-volume-contract": "format-auth-v1",
 		},
 	},
+	// arm64 builds of the two RDS images, for Graviton classes on an arm64 host.
+	// The engine image is chosen by the architecture of the class, so the x86_64
+	// and arm64 entries of one engine install side by side.
+	"spinifex-rds-postgres-arm64": {
+		Name:         "spinifex-rds-postgres-arm64",
+		Description:  "Mulga RDS PostgreSQL image for arm64 — Alpine 3.24.1 + PostgreSQL 18 + rds-init (initdb, master password, parameters and TLS applied at first boot)",
+		Distro:       "alpine",
+		Version:      "3.24.1",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-rds-postgres-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-rds-postgres-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags: map[string]string{
+			"spinifex:managed-by": "rds", "engine": "postgres", "engine-version": "18",
+			"rds-data-volume-contract": "format-auth-v1",
+		},
+	},
+
+	"spinifex-rds-mariadb-arm64": {
+		Name:         "spinifex-rds-mariadb-arm64",
+		Description:  "Mulga RDS MariaDB image for arm64 — Alpine 3.24.1 + MariaDB 11.8 + rds-init (install-db, master password, parameters and TLS applied at first boot)",
+		Distro:       "alpine",
+		Version:      "3.24.1",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-rds-mariadb-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-rds-mariadb-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags: map[string]string{
+			"spinifex:managed-by": "rds", "engine": "mariadb", "engine-version": "11.8",
+			"rds-data-volume-contract": "format-auth-v1",
+		},
+	},
 }
 
 // WithheldImages are catalog entries whose artifact is not published, so an

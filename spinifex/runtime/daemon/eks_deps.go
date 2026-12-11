@@ -72,6 +72,7 @@ func (d *Daemon) buildEKSServiceDeps() ekscluster.EKSServiceDeps {
 		}
 	}
 
+	// This node runs its own instance types, so its architecture picks the defaults.
 	deps := ekscluster.EKSServiceDeps{
 		Config:              d.config,
 		NATSConn:            d.natsConn,
@@ -81,8 +82,7 @@ func (d *Daemon) buildEKSServiceDeps() ekscluster.EKSServiceDeps {
 		HolderID:            d.node,
 		Leases:              d.locks.eks,
 		InternalSuffix:      internalSuffix,
-		// This node runs its own types, so its architecture picks the defaults.
-		HostArchitecture: instancetypes.HostArchitecture(),
+		HostArchitecture:    instancetypes.HostArchitecture(),
 		RegistryHosts:       d.registryHosts,
 		SystemGatewayURL:    d.resolveSystemGatewayBaseURL(),
 		SystemAccessKey:     d.config.Predastore.AccessKey,

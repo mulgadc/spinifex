@@ -1,0 +1,261 @@
+---
+title: "NVIDIA Spark (GB10)"
+seoTitle: "Spinifex on NVIDIA DGX Spark (GB10) — Spinifex Docs"
+description: "EC2, EBS, S3, VPC and RDS on one NVIDIA DGX Spark, with the gb10 instance family that gives instances access to the Blackwell GPU on the GB10 superchip."
+category: "Reference Architectures"
+tags:
+  - nvidia
+  - gb10
+  - dgx-spark
+  - edge
+  - single-node
+  - gpu
+resources:
+  - title: "Single-Node Install"
+    url: "/docs/install"
+  - title: "VPC Networking"
+    url: "/docs/vpc-networking"
+  - title: "Launching Instances"
+    url: "/docs/launching-instances"
+  - title: "Spark demo workbook (nvidia-spark-spinifex-demo)"
+    url: "https://github.com/mulgadc/nvidia-spark-spinifex-demo"
+  - title: "NVIDIA DGX Spark"
+    url: "https://www.nvidia.com/en-us/products/workstations/dgx-spark/"
+sections:
+  - overview
+  - prerequisites
+  - instructions
+---
+
+## Overview
+
+The [NVIDIA DGX Spark](https://www.nvidia.com/en-us/products/workstations/dgx-spark/) is a desktop computer built on the GB10 Grace Blackwell superchip: 20 Arm cores, 128 GB of LPDDR5x memory that the CPU and the GPU share, and a Blackwell GPU on the same chip. Spinifex runs the full service set on it — EC2, EBS, S3, VPC and RDS through the AWS APIs — and adds the `gb10` instance family, whose instances use the GPU.
+
+Use the same tools as on AWS: the `aws` CLI, the SDKs, Terraform or OpenTofu. A model next to a camera or a production line runs on the AWS APIs, on one box on your desk or in your site.
+
+<p align="center"><img src="../../../../.github/assets/images/nvidia/dgx-spark.png" alt="NVIDIA DGX Spark"></p>
+<p align="center"><sub>Photo: 极客湾Geekerwan, <a href="https://commons.wikimedia.org/wiki/File:RTX_50%E7%B3%BB%E6%98%BE%E5%8D%A1%E6%9D%A5%E4%BA%86%EF%BC%81NV%E6%9C%89%E5%93%AA%E4%BA%9B%E5%B9%B2%E8%B4%A7%EF%BC%9F_(2160p_60fps_VP9-128kbit_AAC)-00.18.49.165.png">Wikimedia Commons</a>, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>, cropped.</sub></p>
+
+### Platform
+
+| Component | Specification |
+|---|---|
+| **Host** | NVIDIA DGX Spark — GB10 Grace Blackwell superchip |
+| **CPU** | 20 Arm cores (10 Cortex-X925, 10 Cortex-A725) |
+| **Memory** | 128 GB LPDDR5x, shared by the CPU and the GPU (119 GiB visible to Linux) |
+| **GPU** | Blackwell, compute capability 12.1 |
+| **Storage** | 1 TB NVMe |
+| **Host OS** | DGX OS 7.5.0 (Ubuntu 24.04 arm64), kernel `6.17.0-1022-nvidia`, driver 580.159.03, CUDA 13.0 |
+| **Guest OS** | Debian 13 arm64 |
+| **Instance types** | `gb10.*` (GPU), and the Arm EC2 families such as `t4g` and `m7g` (QEMU/KVM, no GPU) |
+
+### Who it is for
+
+A DGX Spark with Spinifex is a box for one operator: one company, on site, at the edge or in a lab. It is not a multi-tenant data-centre node. Every `gb10` instance shares one GPU, its memory, the driver and the host kernel. Read [Shared memory](#shared-memory-the-operators-responsibility) before you launch.
+
+## Architecture
+
+### AWS services exercised
+
+| Service | Role |
+|---|---|
+| **EC2** | `gb10.*` instances with the GPU, and Arm QEMU/KVM instances, on the same VPC networks |
+| **EBS (Viperblock)** | The root volume of every instance, on the host NVMe |
+| **S3 (Predastore)** | Single-node object storage |
+| **VPC (OVN)** | VPCs, subnets, security groups, Internet gateways, NAT gateways |
+| **RDS** | PostgreSQL and MariaDB on `db.t4g` and `db.m7g` classes, with arm64 engine images |
+
+### How the `gb10` family works
+
+The GPU is part of the GB10 superchip. Linux shows it as a PCI device, but it cannot be passed through to a virtual machine: the GB10 does not support VFIO passthrough, MIG or vGPU.
+
+So a `gb10` instance is not a virtual machine. Spinifex runs it with `runc` as a system container:
+
+- systemd runs as PID 1, in its own user, mount, PID and network namespaces;
+- the root file system is an EBS volume from Viperblock;
+- a veth connects it to the same OVN network as a virtual machine, so security groups, IMDS, cloud-init and SSH keys work as for any instance;
+- the host NVIDIA driver libraries and device nodes are mounted in from the host CDI specification (`/etc/cdi/nvidia.yaml`).
+
+Do not install an NVIDIA driver in a `gb10` instance: the instance uses the host driver. The CUDA toolkit and CUDA libraries are fine.
+
+```text
+                         NVIDIA DGX Spark (GB10)
+ +---------------------------------------------------------------------+
+ |  Spinifex: awsgw, daemon, viperblock, predastore, OVN               |
+ |                                                                     |
+ |  gb10.small (runc)   gb10.large (runc)    t4g.small (QEMU/KVM)       |
+ |     |  GPU              |  GPU               |                       |
+ |     +------- veth ------+------- veth -------+---- tap ----+        |
+ |                          br-int (OVN)                       |        |
+ |                                                                     |
+ |  Blackwell GPU and 128 GB unified memory, shared by the host and     |
+ |  every gb10 instance                                                |
+ +---------------------------------------------------------------------+
+```
+
+### Instance sizes
+
+| Type | vCPU | System memory |
+|---|---:|---:|
+| `gb10.small` | 2 | 2 GiB |
+| `gb10.medium` | 2 | 4 GiB |
+| `gb10.large` | 2 | 8 GiB |
+| `gb10.xlarge` | 4 | 16 GiB |
+| `gb10.2xlarge` | 8 | 32 GiB |
+| `gb10.4xlarge` | 16 | 64 GiB |
+
+The system memory of an instance is a hard limit. GPU memory is not part of it: see the next section.
+
+## Shared memory: the operator's responsibility
+
+**Read this section before you launch a `gb10` instance.**
+
+The CPU and the GPU use the same 128 GB. The size of an instance limits its system memory (`gb10.small` 2 GiB, `gb10.large` 8 GiB). It does not limit GPU memory: a CUDA allocation is not charged to the instance, and the R580 driver has no GPU memory limit for each instance.
+
+An instance that allocates too much GPU memory can make the whole host stop responding: the Spinifex control plane, the storage and every other instance. Only a power cycle recovers it.
+
+Rules:
+
+1. **Plan the GPU memory of all models before you launch them.** Write a table: model, weight size, context or batch size, total. Add the totals of all instances.
+2. **Keep a margin for the host.** Spinifex, the storage services and the host need memory too. Keep the total of all instances, system memory and GPU memory together, well below the 119 GiB that Linux sees.
+3. **Use small and quantized models.** A 4-bit model of a few billion parameters needs a few GB; a detection model such as YOLO needs less than 1 GB.
+4. **Limit each framework.** Set the GPU memory limit of each framework when it has one (for example `--gpu-memory-utilization` in vLLM, or a fixed context size in `llama.cpp`).
+
+The [demo workbook](#next-steps-deploy-the-demo-with-terraform) shows a budget for two models.
+
+## Prerequisites
+
+- An NVIDIA DGX Spark on **DGX OS 7** (or Ubuntu 24.04 arm64 with the `-nvidia` kernel and the R580 driver). `nvidia-smi` on the host shows `NVIDIA GB10`.
+- The NVIDIA Container Toolkit (`nvidia-ctk`). DGX OS includes it. Spinifex uses it once, at install, to write the CDI specification.
+- One wired uplink, enslaved to a Linux bridge named `br-wan` for `pool` mode. See [Host Network Setup](/docs/host-network-setup).
+- A range of addresses on your LAN for instances, or a router that gives addresses to instances by DHCP. See [External Connectivity Modes](/docs/external-connectivity-modes).
+
+Check the host before you install:
+
+```bash
+nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+command -v nvidia-ctk
+ip -br link show br-wan
+```
+
+```text
+NVIDIA GB10, 580.159.03
+/usr/bin/nvidia-ctk
+br-wan           UP             30:c5:99:3e:36:7b <BROADCAST,MULTICAST,UP,LOWER_UP>
+```
+
+## Instructions
+
+### 1. Install Spinifex
+
+Follow the [Single-Node Install](/docs/install) guide with Spinifex **vX.Y.Z** or later, the first release that includes the `gb10` family.
+
+Notes for the GB10:
+
+- `setup.sh` detects the GB10 by its PCI ID. It installs `runc` and `nbd-client`, the `gb10` instance unit and its helper, loads the `nbd` module, and writes `/etc/cdi/nvidia.yaml` with `nvidia-ctk` if the file is not there.
+- Choose `pool` mode, with a static range or with DHCP from your router. The demo workbook needs `pool` mode.
+- `nat` mode also works for instances. In `nat` mode, an instance has no address on your LAN: reach it from the host through the route in [Host access to instances](/docs/external-connectivity-modes#host-access-to-instances-jumpbox-pattern).
+
+### 2. Verify the `gb10` family
+
+```bash
+export AWS_PROFILE=spinifex
+aws ec2 describe-instance-types \
+  --filters Name=instance-type,Values='gb10.*' \
+  --query 'InstanceTypes[].[InstanceType,VCpuInfo.DefaultVCpus,MemoryInfo.SizeInMiB]' \
+  --output text
+```
+
+```text
+gb10.small      2       2048
+gb10.medium     2       4096
+gb10.large      2       8192
+gb10.xlarge     4       16384
+gb10.2xlarge    8       32768
+gb10.4xlarge    16      65536
+```
+
+If the list is empty, the node did not detect the GB10, or `/etc/cdi/nvidia.yaml` is missing. Run `nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` and restart `spinifex.target`.
+
+### 3. Set up the cluster
+
+Create a VPC, a subnet, a key pair and a security group that allows SSH: see [Setting up your cluster](/docs/setting-up-your-cluster). Import the Debian 13 arm64 image:
+
+```bash
+sudo spx admin images import --name debian-13-arm64
+```
+
+### 4. Launch `gb10` instances and a `t4g` instance
+
+```bash
+for TYPE in gb10.small gb10.large t4g.small; do
+  aws ec2 run-instances \
+    --image-id "$AMI" --instance-type "$TYPE" \
+    --subnet-id "$SUBNET" --security-group-ids "$SECURITY_GROUP" \
+    --key-name "$KEY_NAME" \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TYPE}]"
+done
+```
+
+Log in as `debian` and check the size and the GPU:
+
+```bash
+nproc
+cat /sys/fs/cgroup/memory.max
+nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+```
+
+A short CUDA check, with only the driver library that Spinifex mounts in:
+
+```bash
+python3 - <<'EOF'
+import ctypes
+cuda = ctypes.CDLL("libcuda.so.1")
+assert cuda.cuInit(0) == 0
+dev, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+cuda.cuDeviceGet(ctypes.byref(dev), 0)
+name = ctypes.create_string_buffer(100)
+cuda.cuDeviceGetName(name, 100, dev)
+cuda.cuDeviceGetAttribute(ctypes.byref(major), 75, dev)
+cuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev)
+print(f"{name.value.decode()}, compute capability {major.value}.{minor.value}")
+EOF
+```
+
+Results on our GB10:
+
+| | `gb10.small` | `gb10.large` | `t4g.small` |
+|---|---|---|---|
+| `nproc` | 2 | 2 | 2 |
+| `memory.max` | 2147483648 (2 GiB) | 8589934592 (8 GiB) | — (QEMU guest) |
+| `nvidia-smi` | `NVIDIA GB10, 580.159.03` | `NVIDIA GB10, 580.159.03` | not installed |
+| CUDA check | `NVIDIA GB10, compute capability 12.1` | `NVIDIA GB10, compute capability 12.1` | no `libcuda` |
+
+`free` in a `gb10` instance shows the host memory, not the limit. Use `memory.max`.
+
+### 5. Limits of a `gb10` instance
+
+- One network interface.
+- The root volume only: no other EBS volume attached.
+- `CreateImage` only when the instance is stopped.
+- No Docker or Kubernetes in the instance.
+- No limit on GPU memory for each instance: see [Shared memory](#shared-memory-the-operators-responsibility).
+
+## Next steps: deploy the demo with Terraform
+
+The [nvidia-spark-spinifex-demo](https://github.com/mulgadc/nvidia-spark-spinifex-demo) workbook deploys an image pipeline on one Spark with OpenTofu:
+
+- a YOLO detection model on a `gb10.small`;
+- a small quantized LLM with `llama.cpp` on a `gb10.large`, which describes each scene;
+- RDS PostgreSQL (`db.t4g.micro`) for the results;
+- an S3 bucket for the images;
+- a web app on a `t4g.small`.
+
+Clone the repository and follow its README.
+
+## What this architecture unlocks
+
+- **GPU inference on the AWS APIs, on one box:** run vision and language models next to the camera or the line, deployed with the same Terraform you use on AWS.
+- **Managed services next to the model:** S3 for the inputs, RDS for the results, VPC security groups between them, with no extra platform to learn.
+- **Isolation where it matters:** each model runs in its own instance with its own CPU and memory limits, its own root volume and its own security group.
+- **A path back to cloud:** the same API surface at the edge and on AWS. The profile that points your tools at the Spark is the one that points them back at AWS.

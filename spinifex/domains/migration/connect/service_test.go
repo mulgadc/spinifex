@@ -168,9 +168,10 @@ func TestServiceCreate(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, r.ConnectionID, other.ConnectionID, "a token is scoped to its account")
 
-	list, err := svc.List(ctx, testSpinifexAccount)
+	list, next, err := svc.Page(ctx, testSpinifexAccount, "", 100)
 	require.NoError(t, err)
 	assert.Len(t, list, 1)
+	assert.Empty(t, next)
 
 	_, err = svc.Parameters(ctx, "444455556666", r.ConnectionID)
 	require.ErrorIs(t, err, connect.ErrNotFound, "another account cannot read the parameters")

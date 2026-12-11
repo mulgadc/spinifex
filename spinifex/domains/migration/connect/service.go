@@ -158,9 +158,9 @@ func (s *Service) CheckActive(ctx context.Context, accountID, connectionID strin
 
 var _ issuer.StateChecker = (*Service)(nil)
 
-// List reads every connection of the account.
-func (s *Service) List(ctx context.Context, accountID string) ([]Record, error) {
-	return s.Store.List(ctx, accountID)
+// Page reads one page of the account's connections, newest first.
+func (s *Service) Page(ctx context.Context, accountID, token string, limit int) ([]Record, string, error) {
+	return s.Store.Page(ctx, accountID, token, limit)
 }
 
 // Delete marks the connection deleted. Access in AWS ends when the customer

@@ -21,6 +21,8 @@ import (
 type fakeConnections struct {
 	verifyErr error
 	account   string
+	gets      []string
+	pages     []string
 }
 
 func (f *fakeConnections) Create(_ context.Context, accountID, name, _ string) (connect.Record, error) {
@@ -32,15 +34,26 @@ func (f *fakeConnections) Parameters(context.Context, string, string) ([]connect
 	return []connect.Parameter{{Name: "ConnectionId", Value: "conn-1"}, {Name: "CaCertificateBody", Value: "QUJD"}}, nil
 }
 
-func (f *fakeConnections) Get(context.Context, string, string) (connect.Record, error) {
+func (f *fakeConnections) Get(_ context.Context, accountID, id string) (connect.Record, error) {
+	f.gets = append(f.gets, id)
+	switch id {
+	case "conn-old":
+		return connect.Record{ConnectionID: id, AccountID: accountID, CreatedAt: 1}, nil
+	case "conn-new":
+		return connect.Record{ConnectionID: id, AccountID: accountID, CreatedAt: 2}, nil
+	}
 	return connect.Record{}, connect.ErrNotFound
 }
 
-func (f *fakeConnections) List(_ context.Context, accountID string) ([]connect.Record, error) {
-	return []connect.Record{
-		{ConnectionID: "conn-old", AccountID: accountID, CreatedAt: 1},
-		{ConnectionID: "conn-new", AccountID: accountID, CreatedAt: 2},
-	}, nil
+func (f *fakeConnections) Page(_ context.Context, accountID, token string, limit int) ([]connect.Record, string, error) {
+	f.pages = append(f.pages, fmt.Sprintf("%s/%d", token, limit))
+	switch token {
+	case "":
+		return []connect.Record{{ConnectionID: "conn-new", AccountID: accountID, CreatedAt: 2}}, "0.1", nil
+	case "0.1":
+		return []connect.Record{{ConnectionID: "conn-old", AccountID: accountID, CreatedAt: 1}}, "", nil
+	}
+	return nil, "", connect.ErrBadToken
 }
 
 func (f *fakeConnections) Delete(context.Context, string, string) (connect.Record, error) {
@@ -89,15 +102,56 @@ func TestDispatch_CreateConnection(t *testing.T) {
 	assert.Equal(t, "000000000001", f.account, "the account comes from the caller, never the body")
 }
 
-func TestDispatch_DescribeConnectionsNewestFirst(t *testing.T) {
-	w, err := invoke(t, awsapi.Deps{Connections: &fakeConnections{}}, "DescribeConnections", ``, false)
-	require.NoError(t, err)
-	var out struct {
-		Connections []awsapi.Connection `json:"Connections"`
+type describeOut struct {
+	Connections []awsapi.Connection `json:"Connections"`
+	NextToken   string              `json:"NextToken"`
+}
+
+func describeConnections(t *testing.T, f *fakeConnections, body string) (describeOut, error) {
+	t.Helper()
+	var out describeOut
+	w, err := invoke(t, awsapi.Deps{Connections: f}, "DescribeConnections", body, false)
+	if err != nil {
+		return out, err
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+	return out, nil
+}
+
+// Named IDs are read by key, newest first, and no page is read.
+func TestDispatch_DescribeConnectionsReadsNamedIDs(t *testing.T) {
+	f := &fakeConnections{}
+	out, err := describeConnections(t, f, `{"ConnectionIds":["conn-old","conn-new"]}`)
+	require.NoError(t, err)
 	require.Len(t, out.Connections, 2)
 	assert.Equal(t, "conn-new", out.Connections[0].ConnectionId)
+	assert.Empty(t, out.NextToken)
+	assert.Equal(t, []string{"conn-old", "conn-new"}, f.gets)
+	assert.Empty(t, f.pages, "named IDs read no page")
+
+	_, err = describeConnections(t, f, `{"ConnectionIds":["conn-none"]}`)
+	assert.ErrorContains(t, err, "does not exist")
+}
+
+// Without IDs, the handler returns one page and passes the token through.
+func TestDispatch_DescribeConnectionsPages(t *testing.T) {
+	f := &fakeConnections{}
+	out, err := describeConnections(t, f, `{"MaxResults":1}`)
+	require.NoError(t, err)
+	require.Len(t, out.Connections, 1)
+	assert.Equal(t, "conn-new", out.Connections[0].ConnectionId)
+	assert.Equal(t, "0.1", out.NextToken)
+
+	out, err = describeConnections(t, f, `{"NextToken":"0.1"}`)
+	require.NoError(t, err)
+	assert.Equal(t, "conn-old", out.Connections[0].ConnectionId)
+	assert.Empty(t, out.NextToken)
+	assert.Equal(t, []string{"/1", "0.1/100"}, f.pages)
+
+	_, err = describeConnections(t, f, `{"NextToken":"9.9"}`)
+	assert.ErrorContains(t, err, "NextToken is not valid")
+	_, err = describeConnections(t, f, `{"MaxResults":101}`)
+	assert.ErrorContains(t, err, "MaxResults")
 }
 
 func TestDispatch_Errors(t *testing.T) {

@@ -3,6 +3,7 @@ package awsapi
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
@@ -153,21 +154,38 @@ func verifyConnection(ctx context.Context, d Deps, accountID string, body []byte
 func describeConnections(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
 	var in struct {
 		ConnectionIds []string
+		MaxResults    int
 		NextToken     string
 	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	records, err := d.Connections.List(ctx, accountID)
+	limit, err := pageLimit(len(in.ConnectionIds), in.MaxResults)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(records, func(a, b connect.Record) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
-	out := struct{ Connections []Connection }{Connections: []Connection{}}
-	for _, r := range records {
-		if len(in.ConnectionIds) > 0 && !slices.Contains(in.ConnectionIds, r.ConnectionID) {
-			continue
+	var records []connect.Record
+	next := ""
+	if len(in.ConnectionIds) > 0 {
+		for _, id := range in.ConnectionIds {
+			r, err := d.Connections.Get(ctx, accountID, id)
+			if err != nil {
+				return nil, err
+			}
+			records = append(records, r)
 		}
+		slices.SortFunc(records, func(a, b connect.Record) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
+	} else if records, next, err = d.Connections.Page(ctx, accountID, in.NextToken, limit); err != nil {
+		if errors.Is(err, connect.ErrBadToken) {
+			return nil, awserrors.Errorf(awserrors.ErrorValidationException, "NextToken is not valid.")
+		}
+		return nil, err
+	}
+	out := struct {
+		Connections []Connection
+		NextToken   string `json:",omitempty"`
+	}{Connections: []Connection{}, NextToken: next}
+	for _, r := range records {
 		out.Connections = append(out.Connections, toWire(r))
 	}
 	return out, nil

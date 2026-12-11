@@ -489,7 +489,8 @@ func (s *Store) addToIndex(ctx context.Context, kind, accountID, id string) erro
 
 // page reads at most limit records of kind, newest first, through the index.
 // The token is "<chunk>.<position>" of the next ID to read, so a page reads
-// at most limit records and limit/indexChunk+2 index chunks.
+// at most limit records and limit/indexChunk+2 index chunks. A missing
+// record counts against limit, so missing records cannot extend a page.
 func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token string, limit int) ([]T, string, error) {
 	var head indexHead
 	if _, err := s.getRev(ctx, indexHeadKey(kind, accountID), &head); err != nil {
@@ -502,7 +503,8 @@ func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token s
 		}
 	}
 	var out []T
-	full := func() bool { return len(out) >= limit }
+	tried := 0
+	full := func() bool { return tried >= limit }
 	for n >= 0 && !full() {
 		var chunk indexIDs
 		if _, err := s.getRev(ctx, indexChunkKey(kind, accountID, n), &chunk); err != nil {
@@ -513,6 +515,7 @@ func page[T any](ctx context.Context, s *Store, kind, prefix, accountID, token s
 		}
 		for pos > 0 && !full() {
 			pos--
+			tried++
 			var v T
 			if err := s.get(ctx, prefix+"."+accountID+"."+chunk.IDs[pos], &v); err != nil {
 				if errors.Is(err, ErrNotFound) {

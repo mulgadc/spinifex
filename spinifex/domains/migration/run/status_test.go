@@ -274,3 +274,36 @@ func TestResultsSnapshotsAreThrottled(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "a final change writes at once")
 	assert.Equal(t, 2, objs.snapshots())
 }
+
+// Missing records count against the page size of a job page, so they
+// cannot make one page read on.
+func TestJobPageCountsMissingRecords(t *testing.T) {
+	st, reads, _ := statusStore(t)
+	ctx := t.Context()
+	require.NoError(t, st.CreateMigration(ctx, bigMigration("mig-0", 1)))
+	for i := 1; i <= 10; i++ {
+		require.NoError(t, st.addToIndex(ctx, "mig", testAccount, fmt.Sprintf("mig-%d", i)))
+	}
+
+	reads.mu.Lock()
+	reads.keys = nil
+	reads.mu.Unlock()
+	page, next, err := st.PageMigrations(ctx, testAccount, "", 1)
+	require.NoError(t, err)
+	assert.Empty(t, page)
+	assert.NotEmpty(t, next, "IDs remain, so the empty page has a token")
+	assert.Equal(t, 1, reads.read("msum."))
+
+	var got []string
+	for token := ""; ; {
+		page, next, err := st.PageMigrations(ctx, testAccount, token, 1)
+		require.NoError(t, err)
+		for _, m := range page {
+			got = append(got, m.MigrationID)
+		}
+		if token = next; token == "" {
+			break
+		}
+	}
+	assert.Equal(t, []string{"mig-0"}, got)
+}

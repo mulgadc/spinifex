@@ -57,7 +57,8 @@ type Store interface {
 	Create(ctx context.Context, r Record) error
 	Get(ctx context.Context, accountID, connectionID string) (Record, uint64, error)
 	Update(ctx context.Context, r Record, revision uint64) error
-	List(ctx context.Context, accountID string) ([]Record, error)
+	// Page reads one page of the account's records, newest first.
+	Page(ctx context.Context, accountID, token string, limit int) ([]Record, string, error)
 	// ClaimToken binds a client token to a connection ID, or returns the
 	// connection ID that the token already names.
 	ClaimToken(ctx context.Context, accountID, token, connectionID string) (string, error)
@@ -84,11 +85,15 @@ func tokenKey(accountID, token string) string {
 	return "token." + accountID + "." + hex.EncodeToString(h[:16])
 }
 
-// Create stores a new record and fails if the ID exists.
+// Create lists the ID in the index, then stores the new record. It fails if
+// the ID exists.
 func (s *KVStore) Create(ctx context.Context, r Record) error {
 	raw, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("connection %s: %w", r.ConnectionID, err)
+	}
+	if err := s.addToIndex(ctx, r.AccountID, r.ConnectionID); err != nil {
+		return err
 	}
 	if _, err := s.KV.Create(ctx, recordKey(r.AccountID, r.ConnectionID), raw); err != nil {
 		return fmt.Errorf("create connection %s: %w", r.ConnectionID, err)
@@ -127,9 +132,12 @@ func (s *KVStore) Update(ctx context.Context, r Record, revision uint64) error {
 	return nil
 }
 
-// List returns every record of an account.
-func (s *KVStore) List(ctx context.Context, accountID string) ([]Record, error) {
+// listRecords reads every record of an account. Only the seed of the index uses it.
+func (s *KVStore) listRecords(ctx context.Context, accountID string) ([]Record, error) {
 	lister, err := s.KV.ListKeysFiltered(ctx, "conn."+accountID+".*")
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list connections: %w", err)
 	}

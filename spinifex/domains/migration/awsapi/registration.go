@@ -32,7 +32,7 @@ type Connections interface {
 	Create(ctx context.Context, accountID, name, clientToken string) (connect.Record, error)
 	Parameters(ctx context.Context, accountID, connectionID string) ([]connect.Parameter, error)
 	Get(ctx context.Context, accountID, connectionID string) (connect.Record, error)
-	List(ctx context.Context, accountID string) ([]connect.Record, error)
+	Page(ctx context.Context, accountID, token string, limit int) ([]connect.Record, string, error)
 	Delete(ctx context.Context, accountID, connectionID string) (connect.Record, error)
 	Verify(ctx context.Context, accountID, connectionID, code string) (connect.Record, error)
 }

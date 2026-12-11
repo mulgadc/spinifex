@@ -54,22 +54,51 @@ function running(status: string): boolean {
 export function connectionsQueryOptions(client: MigrationClient) {
   return queryOptions({
     queryKey: migrationKeys.connections,
-    queryFn: async () => {
-      const connections: Connection[] = []
-      let nextToken: string | undefined
-
-      do {
-        // Each page needs the token the one before it returned.
-        // oxlint-disable-next-line no-await-in-loop
-        const page = await client.DescribeConnections({ NextToken: nextToken })
-
-        connections.push(...page.Connections)
-        nextToken = page.NextToken
-      } while (nextToken)
-
-      return newestFirst(connections)
-    },
+    queryFn: async () =>
+      newestFirst(
+        await allConnections(
+          async (input) => await client.DescribeConnections(input),
+        ),
+      ),
   })
+}
+
+// Reads every page of DescribeConnections.
+export async function allConnections(
+  describeConnections: MigrationClient["DescribeConnections"],
+): Promise<Connection[]> {
+  const connections: Connection[] = []
+  let nextToken: string | undefined
+
+  do {
+    // Each page needs the token the one before it returned.
+    // oxlint-disable-next-line no-await-in-loop
+    const page = await describeConnections({ NextToken: nextToken })
+
+    connections.push(...page.Connections)
+    nextToken = page.NextToken
+  } while (nextToken)
+
+  return connections
+}
+
+// Ends the Spinifex side of every connection that is not deleted, on every
+// page. The stack in AWS stays until the customer deletes it.
+export async function endConnections(
+  client: Pick<MigrationClient, "DescribeConnections" | "DeleteConnection">,
+): Promise<void> {
+  const connections = await allConnections(
+    async (input) => await client.DescribeConnections(input),
+  )
+
+  await Promise.all(
+    connections
+      .filter((c) => c.Status !== "deleted")
+      .map(
+        async (c) =>
+          await client.DeleteConnection({ ConnectionId: c.ConnectionId }),
+      ),
+  )
 }
 
 export function assessmentsQueryOptions(client: MigrationClient) {

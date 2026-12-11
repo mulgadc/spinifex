@@ -251,6 +251,12 @@ The [nvidia-spark-spinifex-demo](https://github.com/mulgadc/nvidia-spark-spinife
 - an S3 bucket for the images;
 - a web app on a `t4g.small`.
 
+<p align="center">
+  <img src="../../../../.github/assets/diagrams/tf-nvidia-spark-demo.svg" alt="Spark demo: a feeder and the web app's Upload page put images in S3; the vision worker on a gb10.small ingests them, asks the LLM on a gb10.large to describe the scene, and stores the result in RDS; both gb10 instances share the GB10 GPU" width="900">
+</p>
+
+The images live in S3. A feeder (like a camera) and the web app's Upload page put each image in the bucket; the vision worker ingests new images from there. The web app shows each result with a box and a confidence for each object, and links each object to the other images that contain it.
+
 Clone the repository and follow its README.
 
 ## What this architecture unlocks

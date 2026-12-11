@@ -246,7 +246,7 @@ Results on our GB10:
 The [nvidia-spark-spinifex-demo](https://github.com/mulgadc/nvidia-spark-spinifex-demo) workbook deploys an image pipeline on one Spark with OpenTofu:
 
 - a YOLO detection model on a `gb10.small`;
-- a small quantized LLM with `llama.cpp` on a `gb10.large`, which describes each scene;
+- a small quantized LLM served by Ollama on a `gb10.large`, which describes each scene;
 - RDS PostgreSQL (`db.t4g.micro`) for the results;
 - an S3 bucket for the images;
 - a web app on a `t4g.small`.

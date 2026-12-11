@@ -42,3 +42,31 @@ func TestLaunchDBInstanceVMChoosesTheEngineImageOfTheClassArchitecture(t *testin
 		})
 	}
 }
+
+// The import stores "aarch64" or "arm64" as given, and older imports have no
+// architecture at all, which is the x86_64 default.
+func TestResolveEngineAMIReadsEveryArchitectureSpelling(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.images.images = []*ec2.Image{
+		{ImageId: aws.String("ami-legacy"), CreationDate: aws.String("2026-12-01T00:00:00Z")},
+		{ImageId: aws.String("ami-aarch64"), Architecture: aws.String("aarch64"), CreationDate: aws.String("2026-12-02T00:00:00Z")},
+	}
+
+	arm, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "arm64")
+	require.NoError(t, err)
+	assert.Equal(t, "ami-aarch64", arm)
+
+	x86, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "x86_64")
+	require.NoError(t, err)
+	assert.Equal(t, "ami-legacy", x86)
+}
+
+func TestResolveEngineAMINamesTheMissingArchitecture(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+
+	_, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "arm64")
+	require.ErrorIs(t, err, ErrEngineAMINotFound)
+	assert.Contains(t, err.Error(), "on arm64")
+}

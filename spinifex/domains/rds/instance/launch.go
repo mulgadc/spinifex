@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/systemvpc"
 	awsami "github.com/mulgadc/spinifex/spinifex/foundation/aws/ami"
@@ -62,11 +63,12 @@ const engineImageNamePrefix = "spinifex-rds-"
 // An engine image no deployment ever imported is a gap no retry closes, so the
 // failure carries a code: a bare error resolves to ServerInternal, which the
 // caller reads as a transient fault and retries.
-func engineAMINotFound(engine, version string) error {
+func engineAMINotFound(engine, version, arch string) error {
 	requested := "an engine image for " + engine
 	if version != "" {
 		requested = "version " + version + " for " + engine
 	}
+	requested += " on " + arch
 	return fmt.Errorf("%w: %w", ErrEngineAMINotFound, awserrors.Errorf(
 		awserrors.ErrorInvalidParameterCombination,
 		"Cannot find %s; this deployment has no %s%s system image installed",
@@ -139,6 +141,9 @@ type LaunchInput struct {
 	Engine                string
 	EngineVersion         string
 	InstanceType          string
+	// The engine image the request check already resolved. Empty resolves it
+	// here from Engine, EngineVersion and the InstanceType architecture.
+	ImageID string
 	AllocatedStorage      int64
 	UserData              string
 	IamInstanceProfileArn string
@@ -186,9 +191,11 @@ func LaunchDBInstanceVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (o
 	}
 	region, az := deps.Config.Region, deps.Config.AZ
 
-	amiID, err := resolveEngineAMI(ctx, deps.Image, in.Engine, in.EngineVersion)
-	if err != nil {
-		return nil, err
+	amiID := in.ImageID
+	if amiID == "" {
+		if amiID, err = resolveEngineAMIForType(ctx, deps.Image, in.Engine, in.EngineVersion, in.InstanceType); err != nil {
+			return nil, err
+		}
 	}
 
 	sysRefs, err := EnsureSystemVPC(ctx, deps.SystemVPC, &deps.Config.RDS, awsidentifiers.GlobalAccountID, region)
@@ -526,9 +533,19 @@ func deleteLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, accountID
 	}
 }
 
+// resolveEngineAMIForType resolves the engine image for the architecture of an
+// instance type, so a Graviton class never boots an x86_64 build or the reverse.
+func resolveEngineAMIForType(ctx context.Context, amiSvc launchAMIResolver, engine, version, instanceType string) (string, error) {
+	arch, ok := instancetypes.DefaultArchitecture(instanceType)
+	if !ok {
+		return "", fmt.Errorf("rds: no architecture known for instance type %q", instanceType)
+	}
+	return resolveEngineAMI(ctx, amiSvc, engine, version, arch)
+}
+
 // An empty version takes the newest image; a set one requires an exact match,
 // so a request can never be served by a different major version.
-func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, version string) (string, error) {
+func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, version, arch string) (string, error) {
 	filters := []*ec2.Filter{
 		{Name: aws.String("tag:" + tags.ManagedByKey), Values: aws.StringSlice([]string{tags.ManagedByRDS})},
 		{Name: aws.String("tag:" + engineTagKey), Values: aws.StringSlice([]string{engine})},
@@ -546,19 +563,27 @@ func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, ver
 		return "", fmt.Errorf("rds: describe %s AMI: %w", engine, err)
 	}
 	if out == nil {
-		return "", engineAMINotFound(engine, version)
+		return "", engineAMINotFound(engine, version, arch)
+	}
+	// Filtered here, not in the query: the stored value is the import's own
+	// spelling, and an image imported before architectures were recorded is x86_64.
+	images := make([]*ec2.Image, 0, len(out.Images))
+	for _, img := range out.Images {
+		if img != nil && imageArchitecture(img) == arch {
+			images = append(images, img)
+		}
 	}
 
 	// Several builds of one engine version can be registered; select the most
 	// recently imported usable image. A GPU engine build carries the same engine
 	// tags, so it is excluded or a newer GPU image would hijack an ordinary instance.
-	newestID, _, matches := awsami.SelectNewestImage(out.Images, tags.GPUVendorKey)
+	newestID, _, matches := awsami.SelectNewestImage(images, tags.GPUVendorKey)
 	if newestID == "" {
-		return "", engineAMINotFound(engine, version)
+		return "", engineAMINotFound(engine, version, arch)
 	}
 	if matches > 1 {
 		slog.WarnContext(ctx, "rds: multiple AMIs match the requested engine; using newest",
-			"engine", engine, "engineVersion", version, "imageId", newestID, "matches", matches)
+			"engine", engine, "engineVersion", version, "architecture", arch, "imageId", newestID, "matches", matches)
 	}
 	return newestID, nil
 }
@@ -636,4 +661,18 @@ func (a *natsVolumeAttacher) isStoppedInstance(ctx context.Context, accountID, i
 		}
 	}
 	return false, nil
+}
+
+// imageArchitecture reads an image's architecture in the form instance types
+// use. The import accepts "aarch64" as well as "arm64", and an empty value is
+// the x86_64 default every older import had.
+func imageArchitecture(img *ec2.Image) string {
+	switch arch := aws.StringValue(img.Architecture); arch {
+	case "", "x86_64", "amd64":
+		return "x86_64"
+	case "aarch64":
+		return "arm64"
+	default:
+		return arch
+	}
 }

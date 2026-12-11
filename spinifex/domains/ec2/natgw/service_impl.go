@@ -37,7 +37,10 @@ type NatGatewayServiceImpl struct {
 	eipKV          jetstream.KeyValue
 	subnetKV       jetstream.KeyValue
 	vpcKV          jetstream.KeyValue
-	natsConn       *nats.Conn
+	// CreateNatGateway decides that its subnet and its address exist from these.
+	subnetLeader leaderRead
+	eipLeader    leaderRead
+	natsConn     *nats.Conn
 	// publicRefusal, when set, refuses public gateways: the cluster has no public IP pool.
 	publicRefusal error
 }
@@ -103,6 +106,8 @@ func NewNatGatewayServiceImplWithNATS(ctx context.Context, natsConn *nats.Conn) 
 		eipKV:          eipKV,
 		subnetKV:       subnetKV,
 		vpcKV:          vpcKV,
+		subnetLeader:   leaderReadOf(js, ec2vpc.KVBucketSubnets),
+		eipLeader:      leaderReadOf(js, ec2eip.KVBucketEIPs),
 		natsConn:       natsConn,
 	}, nil
 }
@@ -134,8 +139,9 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 	subnetID := *input.SubnetId
 	allocID := *input.AllocationId
 
-	// Validate subnet exists and get its VPC
-	subnetEntry, err := s.subnetKV.Get(ctx, kvstore.AccountKey(accountID, subnetID))
+	// Both checks read the stream leader: a replica can lack a record that the
+	// caller created a moment ago, or still hold one that the caller released.
+	subnetData, _, err := s.subnetLeader(ctx, kvstore.AccountKey(accountID, subnetID))
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
 			return nil, errors.New(awserrors.ErrorInvalidSubnetIDNotFound)
@@ -143,12 +149,12 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var subnetRecord ec2vpc.SubnetRecord
-	if err := json.Unmarshal(subnetEntry.Value(), &subnetRecord); err != nil {
+	if err := json.Unmarshal(subnetData, &subnetRecord); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	// Validate EIP exists and is not already associated
-	eipEntry, err := s.eipKV.Get(ctx, kvstore.AccountKey(accountID, allocID))
+	eipData, eipRevision, err := s.eipLeader(ctx, kvstore.AccountKey(accountID, allocID))
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
 			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidElasticIpIDNotFound, "elasticIp", allocID)
@@ -156,7 +162,7 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	var eipRecord ec2eip.EIPRecord
-	if err := json.Unmarshal(eipEntry.Value(), &eipRecord); err != nil {
+	if err := json.Unmarshal(eipData, &eipRecord); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	if eipRecord.AssociationId != "" {
@@ -202,8 +208,8 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 	eipRecord.NatGatewayId = natgwID
 	eipRecord.VpcId = subnetRecord.VpcId
 	eipRecord.State = "associated"
-	if eipData, err := json.Marshal(eipRecord); err == nil {
-		if _, err := s.eipKV.Update(ctx, kvstore.AccountKey(accountID, allocID), eipData, eipEntry.Revision()); err != nil {
+	if marked, err := json.Marshal(eipRecord); err == nil {
+		if _, err := s.eipKV.Update(ctx, kvstore.AccountKey(accountID, allocID), marked, eipRevision); err != nil {
 			slog.WarnContext(ctx, "CreateNatGateway: failed to mark EIP associated", "natGatewayId", natgwID, "allocationId", allocID, "err", err)
 		}
 	}

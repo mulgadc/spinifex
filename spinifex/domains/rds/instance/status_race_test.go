@@ -94,6 +94,30 @@ func TestStopDBInstance_AnswersStoppedWhenTheReconcilerFinishedTheSameStop(t *te
 	assert.Equal(t, 1, h.countEvents(t, stoppedEvent))
 }
 
+// The reconciler wakes on the stopping write while the stop is still waiting on
+// the VM. The customer must read stopping until the VM is down, and the stop
+// then lands its own result once.
+func TestStopDBInstance_ReadsStoppingWhileTheReconcilerSeesTheVMStillUp(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	// One reading for the reconciler's pass and one for the stop's first poll.
+	h.vmState.detachReads = 2
+	seedInstance(t, h.svc, availableRecord())
+
+	out, err := h.stopDuring(t, func() {
+		require.NoError(t, onePass(t, testReconciler(t, h.svc, "node-a")))
+		described, err := h.svc.DescribeDBInstances(t.Context(),
+			&rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(testDBID)}, testAccountID)
+		require.NoError(t, err)
+		require.Len(t, described.DBInstances, 1)
+		assert.Equal(t, string(StatusStopping), aws.StringValue(described.DBInstances[0].DBInstanceStatus))
+	}, nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(StatusStopped), aws.StringValue(out.DBInstance.DBInstanceStatus))
+	assert.Equal(t, 1, h.countEvents(t, stoppedEvent))
+}
+
 // A stop that returns after a later stop of the same DB began must leave that
 // stop its stopping state, and the later stop still lands its own result.
 func TestStopDBInstance_LeavesALaterStopItsStoppingState(t *testing.T) {

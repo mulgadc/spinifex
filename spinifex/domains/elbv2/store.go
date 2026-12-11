@@ -54,6 +54,10 @@ type Store struct {
 	// js is what a watcher's bucket reopens against after the stream is lost.
 	js jetstream.JetStream
 
+	// pointGet reads one load balancer, target group or listener record. It asks
+	// the stream leader, so a replica that is behind is never its source.
+	pointGet fixtureLeaderGet
+
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
 	// needs a real sleep past the TTL.
@@ -99,7 +103,15 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 	}
 
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
-	return &Store{kv: kv, js: js, now: time.Now, claimTTL: lbNameClaimTTL}, nil
+	return &Store{kv: kv, js: js, pointGet: leaderGetOf(js, KVBucketELBv2), now: time.Now, claimTTL: lbNameClaimTTL}, nil
+}
+
+// replicaReads returns the store with point reads that any replica answers. It
+// is for a config rebuild, which reads one record for each stored relationship.
+func (s *Store) replicaReads() *Store {
+	r := *s
+	r.pointGet = s.kv.Get
+	return &r
 }
 
 // --- Load Balancer CRUD ---
@@ -257,7 +269,7 @@ func (s *Store) UpdateLoadBalancer(ctx context.Context, lbID string, mutate func
 
 // GetLoadBalancer retrieves a load balancer by its short ID.
 func (s *Store) GetLoadBalancer(ctx context.Context, lbID string) (*LoadBalancerRecord, error) {
-	entry, err := s.kv.Get(ctx, KeyPrefixLB+lbID)
+	entry, err := s.pointGet(ctx, KeyPrefixLB+lbID)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, nil
@@ -392,7 +404,7 @@ func (s *Store) PutTargetGroup(ctx context.Context, tg *TargetGroupRecord) error
 
 // GetTargetGroup retrieves a target group by its short ID.
 func (s *Store) GetTargetGroup(ctx context.Context, tgID string) (*TargetGroupRecord, error) {
-	entry, err := s.kv.Get(ctx, KeyPrefixTG+tgID)
+	entry, err := s.pointGet(ctx, KeyPrefixTG+tgID)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, nil
@@ -446,7 +458,9 @@ func (s *Store) GetTargetGroupByArn(ctx context.Context, arn string) (*TargetGro
 
 // TargetGroupsForLB returns only the target groups attached to a load balancer
 // via its listeners. It follows LB ID → LB ARN → listeners → TG ARNs → TGs.
+// Its callers run it for every load balancer, so its reads stay replica reads.
 func (s *Store) TargetGroupsForLB(ctx context.Context, lbID string) ([]*TargetGroupRecord, error) {
+	s = s.replicaReads()
 	lb, err := s.GetLoadBalancer(ctx, lbID)
 	if err != nil {
 		return nil, fmt.Errorf("get load balancer %s: %w", lbID, err)
@@ -561,7 +575,7 @@ func (s *Store) PutListener(ctx context.Context, l *ListenerRecord) error {
 
 // GetListener retrieves a listener by its short ID.
 func (s *Store) GetListener(ctx context.Context, listenerID string) (*ListenerRecord, error) {
-	entry, err := s.kv.Get(ctx, KeyPrefixListener+listenerID)
+	entry, err := s.pointGet(ctx, KeyPrefixListener+listenerID)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, nil

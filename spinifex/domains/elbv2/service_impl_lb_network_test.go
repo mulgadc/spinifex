@@ -2,6 +2,7 @@ package elbv2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -395,13 +396,13 @@ func TestCreateLoadBalancerSync_LaggingReplicaKeepsFrontendIP(t *testing.T) {
 	require.Len(t, out.LoadBalancers, 1)
 	assert.Equal(t, "203.0.113.10", frontendPublicIP(out.LoadBalancers[0]))
 
-	// The bucket holds the launch write, while a read still sees the pre-launch record.
+	// The bucket holds the launch write, while a replica read still sees the pre-launch record.
 	arn := aws.StringValue(out.LoadBalancers[0].LoadBalancerArn)
-	stale, err := svc.store.GetLoadBalancerByArn(t.Context(), arn)
+	entry, err := svc.store.kv.Get(t.Context(), KeyPrefixLB+lastSegment(&arn))
 	require.NoError(t, err)
-	require.NotNil(t, stale)
+	var stale LoadBalancerRecord
+	require.NoError(t, json.Unmarshal(entry.Value(), &stale))
 	assert.Empty(t, stale.AvailZones[0].PublicIP)
-	svc.store.kv = leader
 	current, err := svc.store.GetLoadBalancerByArn(t.Context(), arn)
 	require.NoError(t, err)
 	require.NotNil(t, current)

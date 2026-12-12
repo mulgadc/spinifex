@@ -2986,6 +2986,7 @@
           "UntagUser",
           "UpdateAccessKey",
           "UpdateAssumeRolePolicy",
+          "UpdateOpenIDConnectProviderThumbprint",
           "UpdateRole",
           "UpdateRoleDescription",
           "UpdateUser"
@@ -3070,6 +3071,7 @@
           "UntagUser",
           "UpdateAccessKey",
           "UpdateAssumeRolePolicy",
+          "UpdateOpenIDConnectProviderThumbprint",
           "UpdateRole",
           "UpdateRoleDescription",
           "UpdateUser"
@@ -3145,7 +3147,6 @@
           "UpdateAccountPasswordPolicy",
           "UpdateGroup",
           "UpdateLoginProfile",
-          "UpdateOpenIDConnectProviderThumbprint",
           "UpdateSAMLProvider",
           "UpdateSSHPublicKey",
           "UpdateServerCertificate",

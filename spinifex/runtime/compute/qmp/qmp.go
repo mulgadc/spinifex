@@ -121,6 +121,9 @@ type QMPGreeting struct {
 type QMPCommand struct {
 	Execute   string         `json:"execute"`
 	Arguments map[string]any `json:"arguments,omitempty"`
+	// ID is echoed by QEMU in the reply, so a reply can be matched to its
+	// command even when an older reply arrives first.
+	ID string `json:"id,omitempty"`
 }
 
 // QMPResponse is QEMU's reply to a command. Return is left raw for the caller

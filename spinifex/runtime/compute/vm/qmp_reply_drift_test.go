@@ -1,6 +1,10 @@
 package vm
 
 import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,14 +14,18 @@ import (
 )
 
 // pausedGuestMonitor answers like a guest paused on a backend I/O error whose
-// cont is stuck behind the failing disk until hold is closed.
-func pausedGuestMonitor(t *testing.T, hold <-chan struct{}) *qmptest.Monitor {
+// cont is stuck behind the failing disk until hold is closed. Once recovered
+// is set, query-status reports the guest running.
+func pausedGuestMonitor(t *testing.T, hold <-chan struct{}, recovered *atomic.Bool) *qmptest.Monitor {
 	t.Helper()
 	return qmptest.Start(t, func(c qmptest.Command) qmptest.Reply {
 		switch c.Execute {
 		case "cont":
 			return qmptest.Reply{Return: map[string]any{}, Hold: hold}
 		case "query-status":
+			if recovered != nil && recovered.Load() {
+				return qmptest.Reply{Return: map[string]any{"status": "running", "running": true}}
+			}
 			return qmptest.Reply{Return: map[string]any{"status": "io-error", "running": false}}
 		case "query-pci":
 			return qmptest.Reply{Return: []any{map[string]any{"bus": 0, "devices": []any{}}}}
@@ -37,21 +45,27 @@ func handshakeClient(t *testing.T, path string) *qmp.QMPClient {
 }
 
 // The 2026-12-11 sequence: cont times out on a paused guest, the client
-// redials, and QEMU then answers the old cont on the new connection. Every
-// later command must still decode its own reply.
+// redials, and QEMU then answers the old cont on the new connection, ahead of
+// the new handshake. Every later command must still decode its own reply, and
+// the heartbeat must clear the impairment once the guest runs again.
 func TestSendQMPCommand_LateReplyAfterReconnectDoesNotShiftReplies(t *testing.T) {
 	hold := make(chan struct{})
-	m := pausedGuestMonitor(t, hold)
+	var recovered atomic.Bool
+	m := pausedGuestMonitor(t, hold, &recovered)
 	client := handshakeClient(t, m.Path)
-	instance := &VM{ID: "i-drift", QMPClient: client}
+
+	mgr := NewManager()
+	instance := &VM{ID: "i-drift", Status: StateRunning, QMPClient: client}
+	mgr.Insert(instance)
 
 	_, err := sendQMPCommandWithTimeout(t.Context(), client, qmp.QMPCommand{Execute: "cont"}, instance.ID, 100*time.Millisecond)
 	require.Error(t, err, "cont must time out while the disk holds it")
 	require.True(t, client.Dead)
 
-	// The stuck cont ends once the client has redialled, as it did on prod.
+	// The stuck cont ends once the monitor has read the new client's
+	// handshake, so its reply goes out ahead of the handshake reply.
 	go func() {
-		m.WaitConnections(2)
+		m.WaitCommands(3)
 		close(hold)
 	}()
 
@@ -63,7 +77,116 @@ func TestSendQMPCommand_LateReplyAfterReconnectDoesNotShiftReplies(t *testing.T)
 	require.NoError(t, err, "query-pci must not read the reply of an earlier command")
 	require.Empty(t, devs)
 
-	status, err = queryQMPStatus(t.Context(), instance, 2*time.Second)
+	// The heartbeat failed while the stream was out of step on prod; once the
+	// backend recovers, one good poll must clear what the guest reports.
+	mgr.UpdateState(instance.ID, func(v *VM) {
+		v.Health.QMPConsecutiveFailures = QMPMaxConsecutiveFailures
+		v.Health.ImpairedSince = time.Now()
+	})
+	recovered.Store(true)
+	require.True(t, mgr.qmpHeartbeatPoll(instance))
+	require.Zero(t, instance.Health.QMPConsecutiveFailures)
+	require.True(t, instance.Health.ImpairedSince.IsZero(), "a running guest must stop reporting impaired")
+}
+
+// A daemon from before this change sent cont with no id. If that cont ends
+// while the new daemon runs its first handshake, the untagged reply must not
+// be taken as the handshake's.
+func TestSendQMPCommand_UntaggedReplyFromAnEarlierClientIsSkipped(t *testing.T) {
+	hold := make(chan struct{})
+	m := pausedGuestMonitor(t, hold, nil)
+
+	old, err := net.Dial("unix", m.Path)
+	require.NoError(t, err)
+	r := bufio.NewReader(old)
+	_, err = r.ReadBytes('\n') // greeting
+	require.NoError(t, err)
+	_, err = old.Write([]byte(`{"execute":"qmp_capabilities"}` + "\n"))
+	require.NoError(t, err)
+	_, err = r.ReadBytes('\n')
+	require.NoError(t, err)
+	_, err = old.Write([]byte(`{"execute":"cont"}` + "\n"))
+	require.NoError(t, err)
+	m.WaitCommands(2)
+	require.NoError(t, old.Close())
+	require.Eventually(t, func() bool { return m.Disconnects() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	go func() {
+		m.WaitCommands(3)
+		close(hold)
+	}()
+
+	client := handshakeClient(t, m.Path)
+	instance := &VM{ID: "i-untagged", QMPClient: client}
+	status, err := queryQMPStatus(t.Context(), instance, 2*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "io-error", status.Status)
+}
+
+// A reply to another command that is already in the stream, with no
+// reconnect between, is skipped.
+func TestSendQMPCommand_ReplyWithAnotherIDIsSkipped(t *testing.T) {
+	m := pausedGuestMonitor(t, nil, nil)
+	client := handshakeClient(t, m.Path)
+	require.NoError(t, client.Encoder.Encode(qmp.QMPCommand{Execute: "query-pci", ID: "someone-else"}))
+
+	status, err := queryQMPStatus(t.Context(), &VM{ID: "i-other", QMPClient: client}, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "io-error", status.Status)
+}
+
+// An event between a command and its reply is skipped, and an error reply
+// that carries the command's id is returned as that command's error.
+func TestSendQMPCommand_EventsAndMatchingErrors(t *testing.T) {
+	hold := make(chan struct{})
+	m := qmptest.Start(t, func(c qmptest.Command) qmptest.Reply {
+		switch c.Execute {
+		case "query-status":
+			return qmptest.Reply{Return: map[string]any{"status": "running", "running": true}, Hold: hold}
+		case "device_add":
+			return qmptest.Reply{Error: &qmptest.Error{Class: "GenericError", Desc: "Duplicate ID"}}
+		}
+		return qmptest.Reply{Return: map[string]any{}}
+	})
+	client := handshakeClient(t, m.Path)
+
+	go func() {
+		m.WaitCommands(2)
+		m.Emit("RESUME")
+		close(hold)
+	}()
+	status, err := queryQMPStatus(t.Context(), &VM{ID: "i-events", QMPClient: client}, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "running", status.Status)
+
+	_, err = sendQMPCommandWithTimeout(t.Context(), client, qmp.QMPCommand{Execute: "device_add"}, "i-events", 2*time.Second)
+	require.ErrorContains(t, err, "Duplicate ID")
+	require.False(t, client.Dead, "an error reply is a complete reply")
+}
+
+// withQMPReplyID returns a copy of a reply carrying the command's id, as QEMU
+// echoes it. Events and greetings pass through unchanged.
+func withQMPReplyID(reply map[string]any, id string) map[string]any {
+	_, isReturn := reply["return"]
+	_, isError := reply["error"]
+	if id == "" || (!isReturn && !isError) {
+		return reply
+	}
+	out := make(map[string]any, len(reply)+1)
+	for k, v := range reply {
+		out[k] = v
+	}
+	out["id"] = id
+	return out
+}
+
+// qmpEmptyReply is the {"return":{}} line a fake monitor writes for a command
+// that carried id.
+func qmpEmptyReply(id any) []byte {
+	reply := map[string]any{"return": map[string]any{}}
+	if id != nil {
+		reply["id"] = id
+	}
+	b, _ := json.Marshal(reply)
+	return append(b, '\n')
 }

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1260,6 +1261,9 @@ func sendQMPCommandWithTimeout(ctx context.Context, q *qmp.QMPClient, cmd qmp.QM
 	}
 	defer func() { _ = q.Conn.SetReadDeadline(time.Time{}) }()
 
+	if cmd.ID == "" {
+		cmd.ID = nextQMPCommandID()
+	}
 	if err := q.Encoder.Encode(cmd); err != nil {
 		q.Dead = true
 		return nil, fmt.Errorf("encode error: %w", err)
@@ -1279,6 +1283,9 @@ func sendQMPCommandWithTimeout(ctx context.Context, q *qmp.QMPClient, cmd qmp.QM
 			}
 			continue
 		}
+		if !isQMPReplyTo(msg, cmd.ID, instanceID) {
+			continue
+		}
 		if errObj, ok := msg["error"].(map[string]any); ok {
 			return nil, fmt.Errorf("QMP error: %s: %s", errObj["class"], errObj["desc"])
 		}
@@ -1294,6 +1301,25 @@ func sendQMPCommandWithTimeout(ctx context.Context, q *qmp.QMPClient, cmd qmp.QM
 			return &resp, nil
 		}
 	}
+}
+
+// qmpCommandSeq numbers the commands this process sends, so each reply can be
+// matched to its command by the id QEMU echoes.
+var qmpCommandSeq atomic.Uint64
+
+func nextQMPCommandID() string {
+	return "spx-" + strconv.FormatUint(qmpCommandSeq.Add(1), 10)
+}
+
+// isQMPReplyTo reports whether msg is the reply to the command sent with id.
+// QEMU answers a command whose client has gone to the next client, so a reply
+// with another id, or none, belongs to an earlier command and is dropped.
+func isQMPReplyTo(msg map[string]any, id, instanceID string) bool {
+	if got, _ := msg["id"].(string); got == id {
+		return true
+	}
+	slog.Debug("Dropping QMP reply to an earlier command", "instance", instanceID, "want", id, "got", msg["id"])
+	return false
 }
 
 // reconnectQMP redials a wedged QMP client's socket and re-runs the
@@ -1326,7 +1352,8 @@ func reconnectQMP(q *qmp.QMPClient, instanceID string) error {
 		_ = fresh.Conn.Close()
 		return fmt.Errorf("set capabilities deadline: %w", err)
 	}
-	if err := fresh.Encoder.Encode(qmp.QMPCommand{Execute: "qmp_capabilities"}); err != nil {
+	capsID := nextQMPCommandID()
+	if err := fresh.Encoder.Encode(qmp.QMPCommand{Execute: "qmp_capabilities", ID: capsID}); err != nil {
 		_ = fresh.Conn.Close()
 		return fmt.Errorf("encode qmp_capabilities: %w", err)
 	}
@@ -1337,6 +1364,9 @@ func reconnectQMP(q *qmp.QMPClient, instanceID string) error {
 			return fmt.Errorf("decode qmp_capabilities: %w", err)
 		}
 		if _, ok := msg["event"]; ok {
+			continue
+		}
+		if !isQMPReplyTo(msg, capsID, instanceID) {
 			continue
 		}
 		if errObj, ok := msg["error"].(map[string]any); ok {

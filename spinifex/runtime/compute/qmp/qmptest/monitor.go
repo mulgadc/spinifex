@@ -40,8 +40,8 @@ type Error struct {
 	Desc  string `json:"desc"`
 }
 
-// Handler answers one command. qmp_capabilities is answered by the monitor
-// and never reaches the handler.
+// Handler answers one command when the monitor starts it. qmp_capabilities
+// is answered by the monitor and never reaches the handler.
 type Handler func(Command) Reply
 
 type queued struct {
@@ -124,6 +124,20 @@ func (m *Monitor) WaitConnections(n int) {
 	}
 }
 
+// WaitCommands blocks until the monitor has read n commands in total.
+func (m *Monitor) WaitCommands(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for len(m.commands) < n {
+		select {
+		case <-m.stop:
+			return
+		default:
+		}
+		m.connCond.Wait()
+	}
+}
+
 // Commands returns every command the monitor read, in order.
 func (m *Monitor) Commands() []Command {
 	m.mu.Lock()
@@ -151,15 +165,16 @@ func (m *Monitor) acceptLoop() {
 			return
 		}
 		m.mu.Lock()
-		// A single-client monitor: a new client replaces the old one.
+		// A single-client monitor: a new client replaces the old one. The
+		// greeting goes out before any reply can reach the new client.
 		if m.current != nil {
 			_ = m.current.Close()
 		}
+		_, _ = conn.Write([]byte(greeting + "\r\n"))
 		m.current = conn
 		m.accepted++
 		m.connCond.Broadcast()
 		m.mu.Unlock()
-		_, _ = conn.Write([]byte(greeting + "\r\n"))
 		m.wg.Add(1)
 		go m.readLoop(conn)
 	}
@@ -184,6 +199,7 @@ func (m *Monitor) readLoop(conn net.Conn) {
 		}
 		m.mu.Lock()
 		m.commands = append(m.commands, cmd)
+		m.connCond.Broadcast()
 		m.mu.Unlock()
 		select {
 		case m.queue <- queued{conn: conn, cmd: cmd}:

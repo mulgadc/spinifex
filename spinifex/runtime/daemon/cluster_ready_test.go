@@ -5,9 +5,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"bytes"
 	"log/slog"
 	"net"
 	"net/http"

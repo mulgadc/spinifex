@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"bytes"
 	"log/slog"
 	"net"
@@ -28,7 +29,10 @@ import (
 func stubClusterReadySleep(t *testing.T, fn func(time.Duration)) {
 	t.Helper()
 	prev := clusterReadySleep
-	clusterReadySleep = fn
+	clusterReadySleep = func(ctx context.Context, d time.Duration) bool {
+		fn(d)
+		return ctx.Err() == nil
+	}
 	t.Cleanup(func() { clusterReadySleep = prev })
 }
 
@@ -289,4 +293,58 @@ func TestWaitForClusterReady_ReturnsOnShutdown(t *testing.T) {
 
 	assert.Equal(t, 0, sleeps, "a cancelled daemon must not poll")
 	assert.NotContains(t, logs.String(), "proceeding with recovery anyway")
+}
+
+// TestInitServiceWithRetry_StopsOnShutdown asserts a stop during a startup
+// retry ends it after the failed attempt, instead of retrying for 5 minutes.
+func TestInitServiceWithRetry_StopsOnShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	attempts := 0
+	_, err := initServiceWithRetry(ctx, "svc", func() (int, error) {
+		attempts++
+		return 0, errors.New("no quorum")
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, attempts)
+}
+
+// TestInitJetStream_StopsOnShutdown asserts the JetStream init loop ends on a
+// stop rather than waiting for quorum.
+func TestInitJetStream_StopsOnShutdown(t *testing.T) {
+	_, nc := testutil.StartTestNATS(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d := &Daemon{config: &config.Config{}, ctx: ctx, cancel: cancel, natsConn: nc}
+	require.ErrorIs(t, d.initJetStream(), context.Canceled)
+}
+
+// TestReadyForRecovery_StopDuringWaitRefusesRecovery asserts a stop that
+// arrives while the daemon waits for its dependencies refuses recovery, which
+// startCluster runs only when this returns nil.
+func TestReadyForRecovery_StopDuringWaitRefusesRecovery(t *testing.T) {
+	stubClusterReadyMaxWait(t, time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d := &Daemon{config: &config.Config{}, ctx: ctx, cancel: cancel}
+	polls := 0
+	stubClusterReadySleep(t, func(time.Duration) {
+		polls++
+		cancel()
+	})
+
+	err := d.readyForRecovery()
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, polls, "the wait ends at the first poll after the stop")
+}
+
+// TestReadyForRecovery_TimeoutStillRecovers asserts the existing rule holds for
+// a daemon that is not stopping: a readiness timeout proceeds to recovery.
+func TestReadyForRecovery_TimeoutStillRecovers(t *testing.T) {
+	stubClusterReadyMaxWait(t, 50*time.Millisecond)
+	stubClusterReadySleep(t, func(time.Duration) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d := &Daemon{config: &config.Config{}, ctx: ctx, cancel: cancel}
+	require.NoError(t, d.readyForRecovery())
 }

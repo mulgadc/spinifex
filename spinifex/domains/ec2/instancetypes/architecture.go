@@ -21,6 +21,9 @@ var armFamilies = func() map[string]bool {
 // is false for an unknown type. Like DefaultMemoryMiB it is host-independent,
 // so an x86 node can answer for a Graviton type it cannot run.
 func DefaultArchitecture(instanceType string) (arch string, ok bool) {
+	if isGB10Type(instanceType) {
+		return "arm64", true
+	}
 	if _, known := defaultMemoryMiBByInstanceType[instanceType]; !known {
 		return "", false
 	}

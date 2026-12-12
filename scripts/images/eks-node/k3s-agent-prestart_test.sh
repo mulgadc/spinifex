@@ -47,7 +47,9 @@ reset_env() {
     STDERR="${CASE}/stderr"
     CURL_FAIL=0
     unset CURL_TOK CURL_IID CURL_AZ
-    export ENV_FILE DROPIN CURL_FAIL
+    UID_MAP="${CASE}/uid_map"
+    printf '         0          0 4294967295\n' > "${UID_MAP}"
+    export ENV_FILE DROPIN CURL_FAIL UID_MAP
     printf 'K3S_URL=https://nlb.invalid:443\nK3S_TOKEN=tok123\n' > "${ENV_FILE}"
 }
 
@@ -94,6 +96,16 @@ invoke
 grep -q '^K3S_AGENT_EXTRA_ARGS=--kubelet-arg=provider-id=aws:///au-mel-1a/i-abc123$' "${DROPIN}" \
     && pass "imds-ok: provider-id kubelet arg written" || fail "imds-ok: dropin wrong: $(cat "${DROPIN}" 2>/dev/null)"
 unset CURL_TOK CURL_IID CURL_AZ
+
+# --- Case 5: user namespace (gb10 instance) -> the two k3s arguments added ---
+reset_env userns
+printf '         0     100000      65536\n' > "${UID_MAP}"
+export CURL_FAIL=1
+invoke
+[ "${rc}" -eq 0 ] && pass "userns: exit 0" || fail "userns: expected exit 0 (rc=${rc})"
+grep -q '^K3S_AGENT_EXTRA_ARGS= --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0$' "${DROPIN}" \
+    && pass "userns: user-namespace arguments written" || fail "userns: dropin wrong: $(cat "${DROPIN}" 2>/dev/null)"
+unset CURL_FAIL
 
 if [ "${FAILS}" -eq 0 ]; then
     echo "PASS: all k3s-agent-prestart cases"

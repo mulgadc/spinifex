@@ -45,6 +45,26 @@ mkdir -p /var/lib/containerd /etc/spinifex-ecs
 # cloud-init drop-in are dropped for the same reason; the runtime is instead
 # wired via CDI at first boot by mulga-cdi-generate.service, gated on an
 # NVIDIA GPU actually being present.
+# install_nvidia_toolkit adds NVIDIA's apt repository and installs the headless
+# container toolkit, which generates the CDI spec at boot.
+install_nvidia_toolkit() {
+    # nvidia-container-toolkit lives in its own NVIDIA-hosted apt repo, which
+    # is not enabled on the base Ubuntu cloud image — add it here (same
+    # gpg key + list as scripts/images/ubuntu-gpu-nvidia-setup.sh) and
+    # install only the headless toolkit (no Docker CE).
+    apt-get install -y --no-install-recommends gnupg
+    mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
+    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+        | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+    curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+        | sed 's|deb https://|deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://|g' \
+        > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+    apt-get update -qq
+    apt-get install -y --no-install-recommends nvidia-container-toolkit
+    apt-mark hold nvidia-container-toolkit nvidia-container-toolkit-base \
+        libnvidia-container1 libnvidia-container-tools 2>/dev/null || true
+}
+
 install_nvidia_gpu_stack() {
     KVER=$(ls /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1 | sed 's|/boot/vmlinuz-||') || true
     if [ -z "${KVER}" ]; then
@@ -131,21 +151,7 @@ nvidia_uvm
 nvidia_modeset
 EOF
 
-    # nvidia-container-toolkit lives in its own NVIDIA-hosted apt repo, which
-    # is not enabled on the base Ubuntu cloud image — add it here (same
-    # gpg key + list as scripts/images/ubuntu-gpu-nvidia-setup.sh) and
-    # install only the headless toolkit (no Docker CE).
-    apt-get install -y --no-install-recommends gnupg
-    mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
-    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
-        | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-    curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
-        | sed 's|deb https://|deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://|g' \
-        > /etc/apt/sources.list.d/nvidia-container-toolkit.list
-    apt-get update -qq
-    apt-get install -y --no-install-recommends nvidia-container-toolkit
-    apt-mark hold nvidia-container-toolkit nvidia-container-toolkit-base \
-        libnvidia-container1 libnvidia-container-tools 2>/dev/null || true
+    install_nvidia_toolkit
 
     # Rebuild initramfs with nouveau blacklisted and the NVIDIA module included.
     update-initramfs -u -k "${KVER}"
@@ -153,6 +159,15 @@ EOF
     echo "[nvidia-gpu-stack] done: kernel=${KVER}, NVIDIA headless driver + nvidia-container-toolkit installed"
 }
 
-install_nvidia_gpu_stack
+# A gb10 guest (the only arm64 GPU instance) runs on the host kernel and gets
+# the host driver files through CDI, so it needs the toolkit and no driver.
+# The NVIDIA runtime uses CDI mode: its legacy hook cannot mount in a user
+# namespace.
+if [ "$(uname -m)" = "aarch64" ]; then
+    install_nvidia_toolkit
+    nvidia-ctk config --in-place --set nvidia-container-runtime.mode=cdi
+else
+    install_nvidia_gpu_stack
+fi
 
 echo "[ecs-agent-gpu-setup] done"

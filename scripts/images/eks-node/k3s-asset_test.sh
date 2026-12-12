@@ -5,7 +5,7 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-SETUP="${SCRIPT_DIR}/setup.sh"
+SETUP="${SETUP:-${SCRIPT_DIR}/setup.sh}"
 WORK=$(mktemp -d)
 trap 'rm -rf "${WORK}"' EXIT
 

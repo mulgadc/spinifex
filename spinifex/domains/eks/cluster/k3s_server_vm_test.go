@@ -910,7 +910,7 @@ func TestLookupEKSGPUNodeAMI_SelectsGPUTaggedAMI(t *testing.T) {
 		Images: []*ec2.Image{gpuAMIImage("ami-gpu-001", "2026-06-01T00:00:00.000Z", tags.GPUVendorNVIDIA)},
 	}}
 
-	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA)
+	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA, "")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-gpu-001", got)
 
@@ -930,7 +930,7 @@ func TestLookupEKSGPUNodeAMI_NoGPUAMINoFallback(t *testing.T) {
 	// fall back to the driverless image.
 	ami := &fakeK3sAMI{describeOut: &ec2.DescribeImagesOutput{}}
 
-	_, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA)
+	_, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA, "")
 	require.ErrorIs(t, err, ErrEKSGPUNodeAMINotFound)
 	assert.Contains(t, err.Error(), "gpu-vendor=nvidia")
 }
@@ -945,7 +945,7 @@ func TestLookupEKSGPUNodeAMI_NewestCreationDateWins(t *testing.T) {
 		},
 	}}
 
-	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA)
+	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA, "")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-gpu-new", got)
 }

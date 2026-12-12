@@ -1441,14 +1441,20 @@ UNIT
     $SUDO chmod 0644 /etc/systemd/system/spinifex-guest@.service
 }
 
+# GB10_GUEST_MODULES are the modules Docker, k3s and flannel in a gb10 guest
+# need. A guest runs in a user namespace and cannot load them on purpose, so
+# the host loads a fixed set at boot.
+GB10_GUEST_MODULES="nbd overlay br_netfilter vxlan nf_conntrack nf_nat ip_tables iptable_filter iptable_nat xt_conntrack xt_MASQUERADE xt_addrtype xt_comment xt_mark xt_multiport xt_statistic nft_chain_nat nft_compat"
+
 install_gb10_modules() {
-    printf '# Managed by spinifex setup.sh — do not edit.\nnbd\n' \
+    { echo '# Managed by spinifex setup.sh — do not edit.'; printf '%s\n' $GB10_GUEST_MODULES; } \
         | $SUDO tee /etc/modules-load.d/spinifex-gb10.conf > /dev/null
     printf '# Managed by spinifex setup.sh — do not edit.\noptions nbd nbds_max=16 max_part=15\n' \
         | $SUDO tee /etc/modprobe.d/spinifex-nbd.conf > /dev/null
     $SUDO chmod 0644 /etc/modules-load.d/spinifex-gb10.conf /etc/modprobe.d/spinifex-nbd.conf
     if [ "${ISO_BUILD:-0}" != "1" ]; then
-        load_kernel_modules nbd
+        # shellcheck disable=SC2086
+        load_kernel_modules $GB10_GUEST_MODULES
     fi
     if [ ! -f /etc/cdi/nvidia.yaml ] && [ ! -f /var/run/cdi/nvidia.yaml ]; then
         if command -v nvidia-ctk > /dev/null 2>&1; then
@@ -1457,7 +1463,7 @@ install_gb10_modules() {
             warn "GB10 host has no CDI spec and no nvidia-ctk: gb10.* types stay unavailable"
         fi
     fi
-    info "GB10 guests: nbd module and CDI spec ready"
+    info "GB10 guests: kernel modules and CDI spec ready"
 }
 
 # --- Install system dependencies ---

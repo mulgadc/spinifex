@@ -108,6 +108,8 @@ func (s *Service) ProvisionCapacity(ctx context.Context, input *ProvisionCapacit
 	}
 
 	var amiID string
+	// An unknown type keeps the unfiltered lookup; RunInstances refuses it.
+	arch, _ := instancetypes.DefaultArchitecture(instanceType)
 	if instancetypes.IsGPUTypeName(instanceType) {
 		// Refusing beats the non-GPU AMI: that boots a container instance with
 		// the GPUs passed through and no driver, which registers no GPU
@@ -116,10 +118,8 @@ func (s *Service) ProvisionCapacity(ctx context.Context, input *ProvisionCapacit
 		if vendor == "" {
 			return nil, fmt.Errorf("ecs: instance type %s does not name a GPU vendor, so its GPU node AMI cannot be resolved", instanceType)
 		}
-		amiID, err = lookupECSGPUNodeAMI(ctx, s.deps.Images, accountID, vendor)
+		amiID, err = lookupECSGPUNodeAMI(ctx, s.deps.Images, accountID, vendor, arch)
 	} else {
-		// An unknown type keeps the unfiltered lookup; RunInstances refuses it.
-		arch, _ := instancetypes.DefaultArchitecture(instanceType)
 		amiID, err = lookupECSNodeAMI(ctx, s.deps.Images, accountID, arch)
 	}
 	if err != nil {
@@ -198,16 +198,19 @@ func lookupECSNodeAMI(ctx context.Context, amiSvc ecsImageResolver, accountID, a
 		"ecs: multiple AMIs match managed-by=ecs; using newest")
 }
 
-// lookupECSGPUNodeAMI resolves the GPU-tagged ECS node AMI for vendor (e.g.
-// "nvidia") by the spinifex:managed-by=ecs + gpu-vendor tags. There is no
-// fallback to the non-GPU AMI: a missing GPU image is a hard failure.
-func lookupECSGPUNodeAMI(ctx context.Context, amiSvc ecsImageResolver, accountID, vendor string) (string, error) {
+// lookupECSGPUNodeAMI resolves the GPU-tagged ECS node AMI of arch for vendor
+// (e.g. "nvidia") by the spinifex:managed-by=ecs + gpu-vendor tags. There is
+// no fallback to the non-GPU AMI: a missing GPU image is a hard failure.
+func lookupECSGPUNodeAMI(ctx context.Context, amiSvc ecsImageResolver, accountID, vendor, arch string) (string, error) {
 	filters := []*ec2.Filter{
 		{Name: aws.String("tag:" + tags.ManagedByKey), Values: aws.StringSlice([]string{tags.ManagedByECS})},
 		{Name: aws.String("tag:" + tags.GPUVendorKey), Values: aws.StringSlice([]string{vendor})},
 	}
 	desc := fmt.Sprintf("tag:%s=%s, tag:%s=%s", tags.ManagedByKey, tags.ManagedByECS, tags.GPUVendorKey, vendor)
-	return resolveNewestAMI(ctx, amiSvc, accountID, filters, "", false,
+	if arch != "" {
+		desc += ", architecture " + arch
+	}
+	return resolveNewestAMI(ctx, amiSvc, accountID, filters, arch, false,
 		"describe ecs GPU node AMI ("+desc+")", ErrECSGPUNodeAMINotFound, desc,
 		"ecs: multiple GPU AMIs match managed-by=ecs+gpu-vendor; using newest")
 }

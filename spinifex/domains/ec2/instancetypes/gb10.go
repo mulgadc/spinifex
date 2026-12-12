@@ -33,6 +33,16 @@ func IsContainerTypeName(instanceType string) bool {
 	return strings.HasPrefix(instanceType, GB10Family+".")
 }
 
+// isGB10Type reports whether instanceType is a gb10 size.
+func isGB10Type(instanceType string) bool {
+	for _, s := range gb10Sizes {
+		if instanceType == GB10Family+"."+s.suffix {
+			return true
+		}
+	}
+	return false
+}
+
 // GenerateGB10Types returns the gb10.* family. Each type shares the one host
 // GPU, so GpuInfo is descriptive and no GPU is claimed from the pool.
 func GenerateGB10Types() map[string]*ec2.InstanceTypeInfo {

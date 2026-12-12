@@ -66,6 +66,17 @@ func defaultAMIType(arch string) string {
 	return eks.AMITypesAl2X8664
 }
 
+// amiTypeAL2023ARM64NVIDIA is the arm64 GPU AMI type; AL2 has none for arm64.
+const amiTypeAL2023ARM64NVIDIA = "AL2023_ARM_64_NVIDIA"
+
+// gpuAMIType is the AMI type a GPU node group of arch reports.
+func gpuAMIType(arch string) string {
+	if arch == "arm64" {
+		return amiTypeAL2023ARM64NVIDIA
+	}
+	return eks.AMITypesAl2X8664Gpu
+}
+
 // workerInstanceType is the type launchOneWorker launches for rec.
 func workerInstanceType(rec *NodegroupRecord) string {
 	if len(rec.InstanceTypes) > 0 {

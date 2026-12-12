@@ -56,6 +56,14 @@ var ErrInstanceStateRefused = errors.New("rds: the DB VM is not in a state for t
 // lost. A stop drains and seals the data volume, which is the long pole.
 const instanceCommandTimeout = 90 * time.Second
 
+// vmNotStoppedError means the fleet answered and the VM is not down yet, which
+// is where every stop sits for the seconds it takes to detach the data volume.
+type vmNotStoppedError struct{ state string }
+
+func (e *vmNotStoppedError) Error() string {
+	return fmt.Sprintf("the DB VM is in state %q, not stopped", e.state)
+}
+
 // How often the fleet is re-read while a stop is settling.
 const vmStopPollInterval = 500 * time.Millisecond
 
@@ -240,10 +248,14 @@ func (s *Service) startInstanceVM(ctx context.Context, instanceID string) error 
 //
 // A nil resolver disables the check, matching the reconciler's health path.
 func (s *Service) confirmVMStopped(ctx context.Context, accountID, instanceID string) error {
-	if s.deps.InstanceState == nil {
+	resolver := s.deps.StoppedState
+	if resolver == nil {
+		resolver = s.deps.InstanceState
+	}
+	if resolver == nil {
 		return nil
 	}
-	state, err := s.deps.InstanceState.InstanceState(ctx, instanceID, accountID)
+	state, err := resolver.InstanceState(ctx, instanceID, accountID)
 	if err != nil {
 		return fmt.Errorf("the DB VM's state could not be resolved: %w", err)
 	}
@@ -257,7 +269,7 @@ func (s *Service) confirmVMStopped(ctx context.Context, accountID, instanceID st
 		// A VM the fleet cannot find anywhere is down and holds nothing.
 		return nil
 	}
-	return fmt.Errorf("the DB VM is in state %q, not stopped", state)
+	return &vmNotStoppedError{state: state}
 }
 
 // Asks the engine to shut down cleanly, and records an event rather than

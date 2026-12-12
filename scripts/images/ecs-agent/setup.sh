@@ -22,17 +22,27 @@ ln -sf /usr/libexec/cni /opt/cni/bin
 mkdir -p /var/lib/containerd /etc/spinifex-ecs
 
 # Bind /dev/console to the serial port so userspace boot output (OpenRC service
-# starts, cloud-init, ecs-agent registration) reaches ttyS0, which the
-# orchestrator captures host-side. Stock Alpine lists console=tty0 last and Linux
-# makes the last console= the controlling /dev/console — reorder so ttyS0 wins.
-sed -i \
-    's|console=ttyS0,115200n8 console=ttyAMA0,115200n8 console=tty0|console=tty0 console=ttyAMA0,115200n8 console=ttyS0,115200n8|' \
-    /etc/update-extlinux.conf /boot/extlinux.conf
+# starts, cloud-init, ecs-agent registration) reaches the serial console the
+# orchestrator captures host-side. Linux makes the last console= the controlling
+# one, and stock Alpine lists tty0 last, so reorder.
+# The aarch64 UEFI image boots with GRUB and its serial port is ttyAMA0; the
+# x86_64 BIOS image boots with extlinux and its serial port is ttyS0.
+if [ -f /etc/default/grub ]; then
+    sed -i \
+        -e 's|console=ttyS0,115200n8 console=ttyAMA0,115200n8 console=tty0|console=tty0 console=ttyS0,115200n8 console=ttyAMA0,115200n8|' \
+        -e 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=1/' \
+        /etc/default/grub
+    grub-mkconfig -o /boot/grub/grub.cfg
+else
+    sed -i \
+        's|console=ttyS0,115200n8 console=ttyAMA0,115200n8 console=tty0|console=tty0 console=ttyAMA0,115200n8 console=ttyS0,115200n8|' \
+        /etc/update-extlinux.conf /boot/extlinux.conf
 
-# Cut the boot-menu countdown from 10s to ~1s (a fixed tax on every VM start).
-# Patch the generator config (seconds) and the rendered output (1/10s) so a
-# regenerate keeps the short value; a small nonzero keeps the menu interruptible.
-sed -i 's/^timeout=.*/timeout=1/' /etc/update-extlinux.conf
-sed -i 's/^TIMEOUT[[:space:]].*/TIMEOUT 10/' /boot/extlinux.conf
+    # Cut the boot-menu countdown from 10s to ~1s, a fixed tax on every VM start.
+    # Both the generator config (seconds) and the rendered output (1/10s) are
+    # patched so a regenerate keeps it; a small nonzero keeps it interruptible.
+    sed -i 's/^timeout=.*/timeout=1/' /etc/update-extlinux.conf
+    sed -i 's/^TIMEOUT[[:space:]].*/TIMEOUT 10/' /boot/extlinux.conf
+fi
 
 echo "[ecs-node-setup] done"

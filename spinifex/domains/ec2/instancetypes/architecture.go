@@ -1,6 +1,9 @@
 package instancetypes
 
-import "strings"
+import (
+	"runtime"
+	"strings"
+)
 
 // armFamilies holds every family an ARM CPU generation offers. Any other family
 // in instanceFamilyDefs is x86_64.
@@ -26,4 +29,13 @@ func DefaultArchitecture(instanceType string) (arch string, ok bool) {
 		return "arm64", true
 	}
 	return "x86_64", true
+}
+
+// HostArchitecture returns this host's architecture in the form instance types
+// use: "x86_64" for Go's "amd64", and the Go name ("arm64") otherwise.
+func HostArchitecture() string {
+	if runtime.GOARCH == "amd64" {
+		return "x86_64"
+	}
+	return runtime.GOARCH
 }

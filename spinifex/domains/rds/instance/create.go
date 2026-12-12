@@ -30,10 +30,6 @@ func (s *Service) CreateDBInstance(ctx context.Context, input *rds.CreateDBInsta
 	if err != nil {
 		return nil, err
 	}
-	imageID, err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion)
-	if err != nil {
-		return nil, err
-	}
 	kv, err := s.bucket(ctx, accountID)
 	if err != nil {
 		return nil, err
@@ -79,6 +75,12 @@ func (s *Service) CreateDBInstance(ctx context.Context, input *rds.CreateDBInsta
 		}
 		s.rollbackDBInstanceReservation(ctx, kv, key, req.Identifier, rec.DbiResourceID, rollbackRev)
 	}()
+	// After the reservation, so a taken identifier answers DBInstanceAlreadyExists
+	// first; the rollback above withdraws the record if the class is refused.
+	imageID, err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion)
+	if err != nil {
+		return nil, err
+	}
 
 	// Staged before the launch so no VM can boot ahead of the password it needs,
 	// and bound to the first generation the record will carry. The rollback above

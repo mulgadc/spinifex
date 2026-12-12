@@ -593,6 +593,14 @@ func (m *Manager) handleReleaseMsg(msg *nats.Msg) {
 	// and the KV delete have to stay paired — so it is not tied to a caller
 	// deadline or to manager shutdown.
 	ctx := context.Background()
+	if req.ClientID == "" && req.IP != "" && req.OwnerENIID != "" {
+		if err := m.releaseForOwner(ctx, req); err != nil {
+			respondReleaseErr(msg, err.Error())
+			return
+		}
+		_ = msg.Respond(emptyReleaseReply)
+		return
+	}
 	clientID := req.ClientID
 	if clientID == "" && req.IP != "" {
 		entry, err := m.store.LookupByIP(ctx, req.PoolName, req.IP)
@@ -795,6 +803,50 @@ func (m *Manager) handleDrainMsg(msg *nats.Msg) {
 	_ = msg.Respond(body)
 }
 
+// releaseForOwner frees the lease of the interface a release names, and only
+// while that lease holds the requested address. Anything else is a success with
+// nothing sent: the interface no longer has that address to give up.
+func (m *Manager) releaseForOwner(ctx context.Context, req releaseWireRequest) error {
+	// The leader answers: a lagging replica's "absent" would end the release
+	// here with the lease still held and renewing.
+	entry, err := m.store.LeaderGet(ctx, req.OwnerENIID)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		slog.Info("dhcp manager: release skip — interface holds no lease",
+			"pool", req.PoolName, "ip", req.IP, "owner_eni", req.OwnerENIID)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("look up lease: %w", err)
+	}
+	if entry.Purpose == PurposeEIP {
+		slog.Info("dhcp manager: release skip — address belongs to an Elastic IP allocation",
+			"pool", req.PoolName, "ip", req.IP, "client_id", req.OwnerENIID)
+		return nil
+	}
+	if !entryHolds(entry, req.PoolName, req.IP) {
+		slog.Info("dhcp manager: release skip — interface holds a different address",
+			"pool", req.PoolName, "ip", req.IP, "owner_eni", req.OwnerENIID,
+			"held_pool", entry.PoolName, "held_ip", leaseIP(entry))
+		return nil
+	}
+	return m.releaseEntry(ctx, req.OwnerENIID, entry)
+}
+
+// entryHolds reports whether entry is a lease for ip, in poolName when one is named.
+func entryHolds(entry *Entry, poolName, ip string) bool {
+	if poolName != "" && entry.PoolName != poolName {
+		return false
+	}
+	return leaseIP(entry) == ip
+}
+
+func leaseIP(entry *Entry) string {
+	if entry.Lease == nil || entry.Lease.IP == nil {
+		return ""
+	}
+	return entry.Lease.IP.String()
+}
+
 func (m *Manager) handleRelease(ctx context.Context, clientID string) error {
 	if clientID == "" {
 		return errors.New("client_id required")
@@ -807,7 +859,12 @@ func (m *Manager) handleRelease(ctx context.Context, clientID string) error {
 		}
 		return fmt.Errorf("look up lease: %w", err)
 	}
+	return m.releaseEntry(ctx, clientID, entry)
+}
 
+// releaseEntry sends DHCPRELEASE for the lease in entry and deletes its record.
+// The caller has already decided on this entry, so it is not read again.
+func (m *Manager) releaseEntry(ctx context.Context, clientID string, entry *Entry) error {
 	m.mu.Lock()
 	loop, ok := m.loops[clientID]
 	if ok {

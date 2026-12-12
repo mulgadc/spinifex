@@ -65,7 +65,7 @@ Terraform manages the cluster, the addons, the ACM cert, and the HTTPS Ingress; 
 | IAM Roles | `eks-gitops-cluster-role`, `-node-role`, `-viewer` | Control-plane, worker, and read-only viewer roles |
 | ECR Repository | `spinifex-demo` | Holds the demo image the workers pull |
 | EKS Cluster | `eks-gitops` | Public + private endpoints |
-| Node Group | `workers` | `node_desired_size` `t3.medium` worker(s) — 1 or 3 |
+| Node Group | `workers` | `node_desired_size` `t3.medium` worker(s) — 1 or 3. On an arm64 host, set `node_instance_type=t4g.medium` and `ami_type=AL2_ARM_64` |
 | Addons | `aws-load-balancer-controller`, `argocd`, `aws-ebs-csi-driver` | Ingress, GitOps delivery, persistent storage |
 | ACM Certificate | `eks-gitops-ingress` | Self-signed, imported; on the HTTPS listener |
 | Access Entry + Assoc. | `eks-gitops-viewer` → `AmazonEKSViewPolicy` | Read-only, cluster scope |
@@ -119,6 +119,8 @@ aws eks describe-addon --cluster-name eks-gitops --addon-name argocd --query 'ad
 ```
 
 ### Step 3. Build and Push the Demo Image
+
+Build the image on a host of the worker architecture. The arm64 workers (`t4g.medium`) cannot run an image built on an x86_64 workstation.
 
 ```bash
 cd ../demo-app

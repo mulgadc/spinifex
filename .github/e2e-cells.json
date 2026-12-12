@@ -196,6 +196,19 @@
     "suite": ""
   },
   {
+    "cell": 41,
+    "install": "binary",
+    "topo": "single",
+    "net": "static",
+    "host": "debian-13",
+    "arch": "x86_64",
+    "runner": "ci-single-nvme",
+    "extra": "tofu-containers",
+    "suite": "",
+    "workbooks": "ecs-quickstart eks-quickstart eks-https-ingress eks-gitops-argocd",
+    "timeout_minutes": 90
+  },
+  {
     "cell": 35,
     "install": "binary",
     "topo": "single",

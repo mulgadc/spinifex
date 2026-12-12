@@ -563,17 +563,17 @@ func (r *Reconciler) reconcileModifying(ctx context.Context, kv *kvstore.Bucket,
 }
 
 // A stop whose caller died leaves the VM possibly still running, so the stop is
-// re-issued rather than assumed: it is idempotent, and a VM no node holds is
-// confirmed down against the fleet before the record calls it stopped.
+// re-issued rather than assumed: it is idempotent, and the VM is confirmed down
+// against the fleet before the record calls it stopped.
 func (r *Reconciler) reconcileStopping(ctx context.Context, kv *kvstore.Bucket, rev uint64, accountID string, rec *DBInstanceRecord) error {
 	if r.svc.deps.Instances == nil {
 		return errors.New("rds reconciler: no instance command path configured")
 	}
 	err := r.svc.deps.Instances.StopInstance(ctx, rec.InstanceID)
-	// Refused is the mirror of not-held: the caller this pass assumed had died is
-	// alive and already stopping the VM. Neither says where the VM got to, so both
-	// hand the answer to the fleet rather than treating the command as the truth.
-	if errors.Is(err, ErrInstanceNotOnNode) || errors.Is(err, ErrInstanceStateRefused) {
+	// Accepted, not held and refused all leave the VM's state unsaid: the node
+	// accepts in milliseconds and detaches the data volume seconds later. The
+	// fleet has the answer, so none of the three is treated as the truth.
+	if err == nil || errors.Is(err, ErrInstanceNotOnNode) || errors.Is(err, ErrInstanceStateRefused) {
 		err = r.svc.confirmVMStopped(ctx, accountID, rec.InstanceID)
 	}
 	if err == nil {
@@ -582,6 +582,11 @@ func (r *Reconciler) reconcileStopping(ctx context.Context, kv *kvstore.Bucket, 
 	if time.Since(transitionStarted(rec)) > transitionTimeout {
 		return r.transition(ctx, kv, rev, rec, StatusFailed,
 			fmt.Sprintf("the DB instance could not be stopped within %s: %v", transitionTimeout, err))
+	}
+	if settling, ok := errors.AsType[*vmNotStoppedError](err); ok {
+		slog.InfoContext(ctx, "rds reconciler: the DB VM is still stopping; reading it again next pass",
+			"dbInstance", rec.DBInstanceIdentifier, "state", settling.state)
+		return nil
 	}
 	slog.WarnContext(ctx, "rds reconciler: resuming a stop failed; retrying next pass",
 		"dbInstance", rec.DBInstanceIdentifier, "err", err)

@@ -16,16 +16,23 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/host/hostos"
 )
 
-// microvmMachine is the QEMU machine type load balancer system instances boot on.
-const microvmMachine = "microvm"
+// directBootArch is the host architecture whose system guest machine preflight
+// checks: microvm with qboot on x86_64, virt on arm64. Empty skips the check.
+var directBootArch = hostDirectBootArch(runtime.GOARCH)
 
-// microvmChecked reports whether this host runs system instances. The microvm
-// machine type exists only in x86 QEMU.
-var microvmChecked = runtime.GOARCH == "amd64"
+func hostDirectBootArch(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "arm64"
+	}
+	return ""
+}
 
 // resolveQEMU and machineHelp are variables so tests never run a real QEMU.
 var (
-	resolveQEMU = func() (string, error) { return hostos.QEMUBinary("x86_64") }
+	resolveQEMU = func() (string, error) { return hostos.QEMUBinary(directBootArch) }
 	machineHelp = func(binary string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -34,16 +41,21 @@ var (
 )
 
 // checkMicroVM checks the QEMU binary the daemon will run, and the firmware it
-// passes, can boot a microvm. A QEMU build without microvm, such as Oracle
-// Linux's AppStream qemu-kvm, otherwise surfaces only at the first ALB launch.
+// passes, can boot a system guest. A QEMU build without the machine, such as
+// Oracle Linux's AppStream qemu-kvm, otherwise surfaces only at the first ALB launch.
 func checkMicroVM(root string) []Result {
-	if !microvmChecked {
+	if directBootArch == "" {
 		return nil
 	}
-	return []Result{checkQEMUMicroVM(), checkMicroVMFirmware(root)}
+	m := vm.DirectBootMachineFor(directBootArch)
+	results := []Result{checkQEMUMachine(strings.SplitN(m.Type, ",", 2)[0])}
+	if m.Firmware {
+		results = append(results, checkMicroVMFirmware(root))
+	}
+	return results
 }
 
-func checkQEMUMicroVM() Result {
+func checkQEMUMachine(machine string) Result {
 	binary, err := resolveQEMU()
 	if err != nil {
 		return Result{Path: "qemu", Kind: "qemu", Status: Missing, Detail: err.Error()}
@@ -52,13 +64,12 @@ func checkQEMUMicroVM() Result {
 	if err != nil {
 		return Result{Path: binary, Kind: "qemu", Status: Missing, Detail: fmt.Sprintf("%s -machine help: %v", binary, err)}
 	}
-	if !listsMachine(out, microvmMachine) {
-		return Result{
-			Path:   binary,
-			Kind:   "qemu",
-			Status: Unsupported,
-			Detail: fmt.Sprintf("no %s machine type, so load balancers cannot boot; install a QEMU build that has it (on Oracle Linux, qemu-kvm from ol10_kvm_utils)", microvmMachine),
+	if !listsMachine(out, machine) {
+		detail := fmt.Sprintf("no %s machine type, so load balancers cannot boot; install a QEMU build that has it", machine)
+		if machine == "microvm" {
+			detail += " (on Oracle Linux, qemu-kvm from ol10_kvm_utils)"
 		}
+		return Result{Path: binary, Kind: "qemu", Status: Unsupported, Detail: detail}
 	}
 	return Result{Path: binary, Kind: "qemu", Status: OK}
 }

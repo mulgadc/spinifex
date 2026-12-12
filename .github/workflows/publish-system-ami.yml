@@ -4,9 +4,9 @@ name: Publish System AMIs
 # to the Cloudflare R2 bucket that backs iso.mulgadc.com/system-ami/. The Alpine
 # images build with libguestfs (build-system-image.sh); the Ubuntu GPU images
 # build with mkosi, which installs from resolute-updates and resolute-security,
-# so each release ships the newest kernel. Eight images ship:
-#   spinifex-eks-node               Alpine EKS K3s node (server|agent, role at boot)
-#   spinifex-ecs-node               Alpine ECS container instance
+# so each release ships the newest kernel. These images ship:
+#   spinifex-eks-node               Alpine EKS K3s node (server|agent, role at boot; x86_64 and arm64)
+#   spinifex-ecs-node               Alpine ECS container instance (x86_64 and arm64)
 #   spinifex-rds-postgres           Alpine RDS PostgreSQL instance (x86_64 and arm64)
 #   spinifex-rds-mariadb            Alpine RDS MariaDB instance (x86_64 and arm64)
 #   spinifex-eks-node-gpu           Ubuntu EKS K3s GPU worker (mkosi)
@@ -68,10 +68,10 @@ jobs:
           # builder=legacy entries carry a manifest for build-system-image.sh;
           # builder=mkosi entries carry the mkosi-build.sh --image name and the
           # R2 object base, which must equal the catalog URL basename.
-          cpu='{"name":"spinifex-eks-node","builder":"legacy","manifest":"scripts/images/eks-node/manifest.conf"},{"name":"spinifex-ecs-node","builder":"legacy","manifest":"scripts/images/ecs-agent/manifest.conf"}'
-          gpu='{"name":"spinifex-eks-node-gpu","builder":"mkosi","image":"spinifex-eks-node-gpu","object":"spinifex-eks-node-gpu-x86_64"},{"name":"spinifex-ecs-node-gpu","builder":"mkosi","image":"spinifex-ecs-node-gpu","object":"spinifex-ecs-node-gpu-x86_64"},{"name":"ubuntu-26.04-nvidia-gpu","builder":"mkosi","image":"ubuntu-gpu-nvidia","object":"ubuntu-26.04-nvidia-gpu-x86_64"},{"name":"ubuntu-26.04-amd-gpu","builder":"mkosi","image":"ubuntu-gpu-amd","object":"ubuntu-26.04-amd-gpu-x86_64"}'
           # The arm64 legs build natively on the hosted arm64 runner: the image's own
           # package and boot tools run in a libguestfs appliance of the host arch.
+          cpu='{"name":"spinifex-eks-node","builder":"legacy","manifest":"scripts/images/eks-node/manifest.conf"},{"name":"spinifex-ecs-node","builder":"legacy","manifest":"scripts/images/ecs-agent/manifest.conf"},{"name":"spinifex-eks-node-arm64","builder":"legacy","runner":"arm64","manifest":"scripts/images/eks-node/manifest.conf"},{"name":"spinifex-ecs-node-arm64","builder":"legacy","runner":"arm64","manifest":"scripts/images/ecs-agent/manifest.conf"}'
+          gpu='{"name":"spinifex-eks-node-gpu","builder":"mkosi","image":"spinifex-eks-node-gpu","object":"spinifex-eks-node-gpu-x86_64"},{"name":"spinifex-ecs-node-gpu","builder":"mkosi","image":"spinifex-ecs-node-gpu","object":"spinifex-ecs-node-gpu-x86_64"},{"name":"ubuntu-26.04-nvidia-gpu","builder":"mkosi","image":"ubuntu-gpu-nvidia","object":"ubuntu-26.04-nvidia-gpu-x86_64"},{"name":"ubuntu-26.04-amd-gpu","builder":"mkosi","image":"ubuntu-gpu-amd","object":"ubuntu-26.04-amd-gpu-x86_64"}'
           rds='{"name":"spinifex-rds-postgres","builder":"legacy","manifest":"scripts/images/rds-postgres/manifest.conf"},{"name":"spinifex-rds-mariadb","builder":"legacy","manifest":"scripts/images/rds-mariadb/manifest.conf"},{"name":"spinifex-rds-postgres-arm64","builder":"legacy","runner":"arm64","manifest":"scripts/images/rds-postgres/manifest.conf"},{"name":"spinifex-rds-mariadb-arm64","builder":"legacy","runner":"arm64","manifest":"scripts/images/rds-mariadb/manifest.conf"}'
           case "${VARIANT}" in
             cpu) items="${cpu}" ;;

@@ -41,6 +41,9 @@ type Deps struct {
 	// Lets the reconciler confirm a DB VM is running before calling its
 	// instance available. Nil leaves the transition on the heartbeat alone.
 	InstanceState InstanceStateResolver
+	// Answers a stop confirmation. Its empty state is proof that no node holds
+	// the VM, so it must fail on a partial fleet view. Nil takes InstanceState.
+	StoppedState InstanceStateResolver
 	// Drives the DB VM's power state for reboot, stop and start.
 	Instances instanceCommander
 	// Takes the final snapshot at delete, and reports which snapshots still

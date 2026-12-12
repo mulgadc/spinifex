@@ -70,3 +70,22 @@ func TestResolveEngineAMINamesTheMissingArchitecture(t *testing.T) {
 	require.ErrorIs(t, err, ErrEngineAMINotFound)
 	assert.Contains(t, err.Error(), "on arm64")
 }
+
+// An arm64 build imported with the bios boot mode cannot boot, so a newer one
+// must not displace the UEFI build.
+func TestResolveEngineAMISkipsAnArm64ImageMarkedBIOS(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.images.images = []*ec2.Image{
+		{ImageId: aws.String("ami-uefi"), Architecture: aws.String("arm64"), BootMode: aws.String("uefi"), CreationDate: aws.String("2026-12-01T00:00:00Z")},
+		{ImageId: aws.String("ami-bios"), Architecture: aws.String("arm64"), BootMode: aws.String("bios"), CreationDate: aws.String("2026-12-10T00:00:00Z")},
+	}
+
+	got, err := resolveEngineAMI(t.Context(), h.images, "postgres", "18", "arm64")
+	require.NoError(t, err)
+	assert.Equal(t, "ami-uefi", got)
+
+	h.images.images = h.images.images[1:]
+	_, err = resolveEngineAMI(t.Context(), h.images, "postgres", "18", "arm64")
+	require.Error(t, err)
+}

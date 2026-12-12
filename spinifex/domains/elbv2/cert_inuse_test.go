@@ -473,12 +473,16 @@ func TestACMReimport_FansOutToInUseLoadBalancer(t *testing.T) {
 
 	// Re-import new leaf material under the same ARN — the bug being fixed.
 	newLeaf, newKey := genLeafCertPEM(t, "rotated.example.com")
-	_, err = acmSvc.ImportCertificate(context.Background(), &acm.ImportCertificateInput{
-		Certificate:    newLeaf,
-		PrivateKey:     newKey,
-		CertificateArn: aws.String(certArn),
-	}, testAccountID)
+	subjects := elbv2APISubjects(t, nc, func() {
+		_, err = acmSvc.ImportCertificate(context.Background(), &acm.ImportCertificateInput{
+			Certificate:    newLeaf,
+			PrivateKey:     newKey,
+			CertificateArn: aws.String(certArn),
+		}, testAccountID)
+	})
 	require.NoError(t, err)
+	// The fan-out reads one record for each load balancer in use, from a replica.
+	assert.NotContains(t, subjects, elbv2LeaderGet)
 
 	after, err := elbv2Svc.store.GetLoadBalancer(context.Background(), "lb-reimport1")
 	require.NoError(t, err)

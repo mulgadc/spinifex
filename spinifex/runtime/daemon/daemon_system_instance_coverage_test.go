@@ -18,6 +18,7 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
@@ -671,7 +672,7 @@ func TestLaunchSystemInstance_ConfigAndRun(t *testing.T) {
 		v, ok := d.vmMgr.Get(out.InstanceID)
 		require.True(t, ok)
 		assert.Equal(t, vm.GenerateDevMAC(out.InstanceID), v.DevMAC)
-		assert.Equal(t, vm.MicroVMMachineType(), v.Config.MachineType)
+		assert.Equal(t, vm.DirectBootMachineFor(instancetypes.HostArchitecture()).Type, v.Config.MachineType)
 	})
 }
 
@@ -995,5 +996,30 @@ func TestWriteFwCfgBlobs_LaterWriteErrorsCleanUp(t *testing.T) {
 				assert.ErrorIs(t, statErr, os.ErrNotExist, "the lb-agent-env blob must be removed")
 			}
 		})
+	}
+}
+
+// An arm64 system type boots on virt, which needs no qboot, so a host without
+// the firmware file still launches it.
+func TestBuildDirectBootConfig_Arm64NeedsNoFirmware(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	orig := microvmDir
+	microvmDir = t.TempDir()
+	t.Cleanup(func() { microvmDir = orig })
+	d := &Daemon{resourceMgr: &ResourceManager{instanceTypes: map[string]*ec2.InstanceTypeInfo{
+		"sys.micro": {ProcessorInfo: &ec2.ProcessorInfo{SupportedArchitectures: aws.StringSlice([]string{"arm64"})}},
+	}}}
+
+	cfg, err := d.buildDirectBootConfig("i-arm", &elbv2domain.SystemInstanceInput{
+		InstanceType: "sys.micro",
+		NICs:         []elbv2domain.NICConfig{{MAC: "02:00:00:00:00:07", IsDefault: true}},
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, vm.VirtMachineType, cfg.MachineType)
+	assert.Empty(t, cfg.BIOS)
+	require.NotEmpty(t, cfg.Devices)
+	assert.Contains(t, cfg.Devices[0].Value, "virtio-net-pci")
+	for _, e := range cfg.FwCfg {
+		assert.NoError(t, os.Remove(e.File))
 	}
 }

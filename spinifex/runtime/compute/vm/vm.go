@@ -577,12 +577,10 @@ func (cfg *Config) Execute() (*exec.Cmd, error) {
 		args = append(args, "-display", "none")
 	}
 
-	if IsMicrovm(cfg.MachineType) && cfg.ConsoleLogPath != "" {
-		// microvm with isa-serial=on: the machine creates the ISA serial device.
-		// Use -chardev file so output is captured without a socket client, then
-		// -serial chardev:console0 wires it to the existing device (not a new one).
-		// Do NOT use -device isa-serial here — that adds a second device (ttyS1)
-		// while the kernel talks to ttyS0.
+	if IsDirectBoot(cfg.MachineType) && cfg.ConsoleLogPath != "" {
+		// The machine creates the serial device (microvm ISA, virt PL011); a file
+		// chardev captures it with no socket client. A -device isa-serial would
+		// add a second port (ttyS1) that the kernel does not use.
 		args = append(args, "-chardev", fmt.Sprintf("file,id=console0,path=%s,append=on", cfg.ConsoleLogPath))
 		args = append(args, "-serial", "chardev:console0")
 	} else if cfg.SerialSocket != "" && cfg.ConsoleLogPath != "" {

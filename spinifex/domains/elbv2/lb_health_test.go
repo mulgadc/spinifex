@@ -248,7 +248,7 @@ func TestLBHealth_DeleteLoadBalancerSuspendsBeforeTerminatingTheVM(t *testing.T)
 
 	// The reconciler reads and writes past the gate, as another node would.
 	raw := e.svc.store.kv
-	e.rec.svc = &ELBv2ServiceImpl{store: &Store{kv: raw}}
+	e.rec.svc = &ELBv2ServiceImpl{store: &Store{kv: raw, pointGet: e.svc.store.pointGet}}
 	gate := &terminateGateKV{
 		KeyValue: raw,
 		keys:     []string{KeyPrefixLB + lb.LoadBalancerID, KeyPrefixLBHealth + lb.LoadBalancerID},

@@ -61,7 +61,7 @@ func newMockQMPClient(t *testing.T, responder func(qmp.QMPCommand) map[string]an
 			if resp == nil {
 				resp = map[string]any{"return": map[string]any{}}
 			}
-			if err := enc.Encode(resp); err != nil {
+			if err := enc.Encode(withQMPReplyID(resp, cmd.ID)); err != nil {
 				return
 			}
 		}
@@ -141,7 +141,7 @@ func newMockQMPClientWithEvents(t *testing.T, responder func(qmp.QMPCommand, *mo
 				return
 			}
 			if cmd.Execute == "qmp_capabilities" {
-				if err := srv.pushEvent(map[string]any{"return": map[string]any{}}); err != nil {
+				if err := srv.pushEvent(withQMPReplyID(map[string]any{"return": map[string]any{}}, cmd.ID)); err != nil {
 					return
 				}
 				continue
@@ -153,7 +153,7 @@ func newMockQMPClientWithEvents(t *testing.T, responder func(qmp.QMPCommand, *mo
 			if reply == nil {
 				reply = map[string]any{"return": map[string]any{}}
 			}
-			if err := srv.pushEvent(reply); err != nil {
+			if err := srv.pushEvent(withQMPReplyID(reply, cmd.ID)); err != nil {
 				return
 			}
 		}

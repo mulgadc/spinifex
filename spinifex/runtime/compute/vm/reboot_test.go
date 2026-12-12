@@ -130,7 +130,7 @@ func (f *fakeQEMU) serve(conn net.Conn, gen int) {
 			reply = map[string]any{"return": "RIP=000000000000fff0"}
 		}
 		f.mu.Unlock()
-		if err := enc.Encode(reply); err != nil {
+		if err := enc.Encode(withQMPReplyID(reply, cmd.ID)); err != nil {
 			return
 		}
 		if cmd.Execute == "quit" {

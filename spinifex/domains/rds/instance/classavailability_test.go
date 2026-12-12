@@ -259,3 +259,41 @@ func TestModifyDBInstance_RefusesAClassWithNoEngineImageForItsArchitecture(t *te
 		})
 	}
 }
+
+func requireAlreadyExists(t *testing.T, err error) {
+	t.Helper()
+	code, ok := awserrors.ResolveErrorCode(err)
+	require.True(t, ok, "err %v", err)
+	assert.Equal(t, awserrors.ErrorDBInstanceAlreadyExists, code)
+}
+
+// A taken identifier answers DBInstanceAlreadyExists even when the class can no
+// longer run, and the refusal leaves the existing instance in place.
+func TestCreateDBInstance_ATakenIdentifierIsReportedBeforeTheClassCheck(t *testing.T) {
+	t.Parallel()
+	h := newCreateHarness(t, testBaseDomain)
+	_, err := h.svc.CreateDBInstance(t.Context(), validCreateInput(), testAccountID)
+	require.NoError(t, err)
+
+	h.svc.deps.InstanceTypes = armOnly()
+	_, err = h.svc.CreateDBInstance(t.Context(), validCreateInput(), testAccountID)
+
+	requireAlreadyExists(t, err)
+	assert.Equal(t, "db.t3.medium", h.record(t, testDBInstanceID).DBInstanceClass)
+}
+
+func TestRestoreDBInstanceFromDBSnapshot_ATakenIdentifierIsReportedBeforeTheClassCheck(t *testing.T) {
+	t.Parallel()
+	h := newSnapshotHarness(t, false)
+	h.seedSnapshot(t)
+	_, err := h.svc.RestoreDBInstanceFromDBSnapshot(t.Context(), restoreInput(), testAccountID)
+	require.NoError(t, err)
+	created := len(h.launch.volumes.created)
+
+	h.svc.deps.InstanceTypes = armOnly()
+	_, err = h.svc.RestoreDBInstanceFromDBSnapshot(t.Context(), restoreInput(), testAccountID)
+
+	requireAlreadyExists(t, err)
+	assert.True(t, h.instanceExists(t, testRestoredID))
+	assert.Len(t, h.launch.volumes.created, created)
+}

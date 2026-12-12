@@ -53,10 +53,6 @@ func (s *Service) RestoreDBInstanceFromDBSnapshot(ctx context.Context, input *rd
 	if err != nil {
 		return nil, err
 	}
-	imageID, err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion)
-	if err != nil {
-		return nil, err
-	}
 	placement, err := s.resolvePlacement(ctx, accountID, req)
 	if err != nil {
 		return nil, err
@@ -92,6 +88,12 @@ func (s *Service) RestoreDBInstanceFromDBSnapshot(ctx context.Context, input *rd
 		}
 		s.rollbackDBInstanceReservation(ctx, kv, key, req.Identifier, rec.DbiResourceID, rollbackRev)
 	}()
+	// After the reservation, so a taken identifier answers DBInstanceAlreadyExists
+	// first; the rollback above withdraws the record if the class is refused.
+	imageID, err := s.requireRunnableClass(ctx, req.InstanceClass, req.InstanceType, req.Engine, req.EngineVersion)
+	if err != nil {
+		return nil, err
+	}
 
 	// The datadir the restored engine comes up on. Created before the VM because
 	// the launch attaches an existing volume rather than making one — and unwound

@@ -2695,7 +2695,6 @@ func (d *Daemon) startCluster() error {
 	if err := d.readyForRecovery(); err != nil {
 		return err
 	}
-	d.upgradeJetStreamReplicas()
 	if err := d.restoreInstances(); err != nil {
 		return fmt.Errorf("restore instances: %w", err)
 	}
@@ -2972,6 +2971,7 @@ func (d *Daemon) connectNATS(extraOpts ...natsmsg.RetryOption) error {
 // initJetStream initialises JetStream KV stores, retrying up to 5 minutes to
 // allow late-joining nodes to reach quorum.
 func (d *Daemon) initJetStream() error {
+	ctx := d.runCtx()
 	const maxWait = 5 * time.Minute
 	retryDelay := 500 * time.Millisecond
 	start := time.Now()
@@ -2985,23 +2985,23 @@ func (d *Daemon) initJetStream() error {
 			d.jsManager.SetClaimant(d.node)
 		}
 		if err == nil {
-			err = d.jsManager.InitKVBucket()
+			err = d.jsManager.initKVBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitClusterStateBucket()
+			err = d.jsManager.initClusterStateBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitTerminatedInstanceBucket()
+			err = d.jsManager.initTerminatedInstanceBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitClusterConfigBucket()
+			err = d.jsManager.initClusterConfigBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitUEFIStoreBucket()
+			err = d.jsManager.initUEFIStoreBucket(ctx)
 		}
 
 		if err == nil {
@@ -3026,8 +3026,8 @@ func (d *Daemon) initJetStream() error {
 		}
 
 		slog.Warn("JetStream not ready (waiting for cluster quorum)", "error", err, "attempt", attempt, "elapsed_ms", otelsetup.Millis(elapsed), "retry_in_ms", otelsetup.Millis(retryDelay))
-		if !initRetrySleep(d.runCtx(), retryDelay) {
-			return fmt.Errorf("initialize JetStream: %w", d.runCtx().Err())
+		if !initRetrySleep(ctx, retryDelay) {
+			return fmt.Errorf("initialize JetStream: %w", ctx.Err())
 		}
 		retryDelay = min(retryDelay*2, 10*time.Second)
 	}
@@ -3180,12 +3180,16 @@ func (d *Daemon) waitForClusterReady() bool {
 	return true
 }
 
-// readyForRecovery waits for the cluster and refuses once the daemon is
-// stopping. A stop during startup must not start recovery: the next daemon
-// does it.
+// readyForRecovery waits for the cluster, raises bucket replicas, and refuses
+// once the daemon is stopping. A stop during startup must not start recovery:
+// the next daemon does it.
 func (d *Daemon) readyForRecovery() error {
 	if !d.waitForClusterReady() || d.runCtx().Err() != nil {
 		return fmt.Errorf("startup stopped before instance recovery: %w", d.runCtx().Err())
+	}
+	d.upgradeJetStreamReplicas()
+	if err := d.runCtx().Err(); err != nil {
+		return fmt.Errorf("startup stopped before instance recovery: %w", err)
 	}
 	return nil
 }

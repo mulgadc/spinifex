@@ -348,3 +348,14 @@ func TestReadyForRecovery_TimeoutStillRecovers(t *testing.T) {
 	d := &Daemon{config: &config.Config{}, ctx: ctx, cancel: cancel}
 	require.NoError(t, d.readyForRecovery())
 }
+
+// TestInitKVBucket_StopsOnShutdown asserts a stop ends the startup bucket open,
+// which also bounds the record migration that runs inside it.
+func TestInitKVBucket_StopsOnShutdown(t *testing.T) {
+	_, nc, _ := testutil.StartTestJetStream(t)
+	m, err := NewJetStreamManager(nc)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, m.initKVBucket(ctx), context.Canceled)
+}

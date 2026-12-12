@@ -2179,7 +2179,7 @@ func (d *Daemon) startCluster() error {
 		svc *ec2snapshot.SnapshotServiceImpl
 		kv  jetstream.KeyValue
 	}
-	snap, err := initServiceWithRetry("snapshot service", func() (snapResult, error) {
+	snap, err := initServiceWithRetry(d.runCtx(), "snapshot service", func() (snapResult, error) {
 		svc, kv, err := ec2snapshot.NewSnapshotServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 		return snapResult{svc, kv}, err
 	})
@@ -2198,7 +2198,7 @@ func (d *Daemon) startCluster() error {
 	if err := d.configureUnpublishObligations(); err != nil {
 		return fmt.Errorf("configure EBS unpublish obligations: %w", err)
 	}
-	tagsKV, err := initServiceWithRetry("tags KV bucket", func() (jetstream.KeyValue, error) {
+	tagsKV, err := initServiceWithRetry(d.runCtx(), "tags KV bucket", func() (jetstream.KeyValue, error) {
 		tagsJS, jsErr := jetstream.New(d.natsConn)
 		if jsErr != nil {
 			return nil, fmt.Errorf("jetstream handle: %w", jsErr)
@@ -2211,28 +2211,28 @@ func (d *Daemon) startCluster() error {
 	d.tagsService = ec2tags.NewTagsServiceImpl(d.config, tagsKV)
 	d.tagsService.SetVolumeTagReader(d.volumeService)
 
-	d.eigwService, err = initServiceWithRetry("EIGW service", func() (*ec2eigw.EgressOnlyIGWServiceImpl, error) {
+	d.eigwService, err = initServiceWithRetry(d.runCtx(), "EIGW service", func() (*ec2eigw.EgressOnlyIGWServiceImpl, error) {
 		return ec2eigw.NewEgressOnlyIGWServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize EIGW service: %w", err)
 	}
 
-	d.igwService, err = initServiceWithRetry("IGW service", func() (*ec2igw.IGWServiceImpl, error) {
+	d.igwService, err = initServiceWithRetry(d.runCtx(), "IGW service", func() (*ec2igw.IGWServiceImpl, error) {
 		return ec2igw.NewIGWServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize IGW service: %w", err)
 	}
 
-	d.placementGroupService, err = initServiceWithRetry("placement group service", func() (*ec2placementgroup.PlacementGroupServiceImpl, error) {
+	d.placementGroupService, err = initServiceWithRetry(d.runCtx(), "placement group service", func() (*ec2placementgroup.PlacementGroupServiceImpl, error) {
 		return ec2placementgroup.NewPlacementGroupServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize placement group service: %w", err)
 	}
 
-	d.launchTemplateService, err = initServiceWithRetry("launch template service", func() (*ec2launchtemplate.LaunchTemplateServiceImpl, error) {
+	d.launchTemplateService, err = initServiceWithRetry(d.runCtx(), "launch template service", func() (*ec2launchtemplate.LaunchTemplateServiceImpl, error) {
 		return ec2launchtemplate.NewLaunchTemplateServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
@@ -2240,14 +2240,14 @@ func (d *Daemon) startCluster() error {
 	}
 	d.wirePlatformTagIndex()
 
-	d.spotInstanceService, err = initServiceWithRetry("spot instance service", func() (*ec2spotinstance.SpotInstanceServiceImpl, error) {
+	d.spotInstanceService, err = initServiceWithRetry(d.runCtx(), "spot instance service", func() (*ec2spotinstance.SpotInstanceServiceImpl, error) {
 		return ec2spotinstance.NewSpotInstanceServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize spot instance service: %w", err)
 	}
 
-	d.vpcService, err = initServiceWithRetry("VPC service", func() (*ec2vpc.VPCServiceImpl, error) {
+	d.vpcService, err = initServiceWithRetry(d.runCtx(), "VPC service", func() (*ec2vpc.VPCServiceImpl, error) {
 		return ec2vpc.NewVPCServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
@@ -2269,7 +2269,7 @@ func (d *Daemon) startCluster() error {
 		return private
 	})
 
-	d.routeTableService, err = initServiceWithRetry("RouteTable service", func() (*ec2routetable.RouteTableServiceImpl, error) {
+	d.routeTableService, err = initServiceWithRetry(d.runCtx(), "RouteTable service", func() (*ec2routetable.RouteTableServiceImpl, error) {
 		return ec2routetable.NewRouteTableServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
@@ -2279,14 +2279,14 @@ func (d *Daemon) startCluster() error {
 	// Wire IGW attach/detach to RT-aware per-subnet egress gate fan-out.
 	d.igwService.SetGatePublisher(d.routeTableService)
 
-	d.natGatewayService, err = initServiceWithRetry("NatGateway service", func() (*ec2natgw.NatGatewayServiceImpl, error) {
+	d.natGatewayService, err = initServiceWithRetry(d.runCtx(), "NatGateway service", func() (*ec2natgw.NatGatewayServiceImpl, error) {
 		return ec2natgw.NewNatGatewayServiceImplWithNATS(d.ctx, d.natsConn)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize NatGateway service: %w", err)
 	}
 
-	d.vpcPeeringService, err = initServiceWithRetry("VPC peering service", func() (*ec2vpcpeering.ServiceImpl, error) {
+	d.vpcPeeringService, err = initServiceWithRetry(d.runCtx(), "VPC peering service", func() (*ec2vpcpeering.ServiceImpl, error) {
 		return ec2vpcpeering.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)
 	})
 	if err != nil {
@@ -2302,7 +2302,7 @@ func (d *Daemon) startCluster() error {
 	if d.clusterConfig != nil {
 		endpointSettings.ServicesDomain = strings.TrimSpace(d.clusterConfig.AWS.ServicesDomain)
 	}
-	d.vpcEndpointService, err = initServiceWithRetry("VPC endpoint service", func() (*ec2vpcendpoint.ServiceImpl, error) {
+	d.vpcEndpointService, err = initServiceWithRetry(d.runCtx(), "VPC endpoint service", func() (*ec2vpcendpoint.ServiceImpl, error) {
 		return ec2vpcendpoint.NewServiceImplWithNATS(d.ctx, d.natsConn, endpointSettings)
 	})
 	if err != nil {
@@ -2314,7 +2314,7 @@ func (d *Daemon) startCluster() error {
 	d.routeTableService.SetEndpointLookup(d.vpcEndpointService.Store)
 	d.vpcService.SetDependencyCheck("vpc-endpoint", d.vpcEndpointService.VpcBlocksDeletion)
 
-	d.tgwService, err = initServiceWithRetry("Transit Gateway service", func() (*ec2tgw.ServiceImpl, error) {
+	d.tgwService, err = initServiceWithRetry(d.runCtx(), "Transit Gateway service", func() (*ec2tgw.ServiceImpl, error) {
 		return ec2tgw.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)
 	})
 	if err != nil {
@@ -2341,7 +2341,7 @@ func (d *Daemon) startCluster() error {
 	// answers cluster-wide with an empty address list on the requests it wins.
 	if d.hasPublicIPPools() {
 		pools, anyDHCP := d.externalPoolConfigs()
-		d.externalIPAM, err = initServiceWithRetry("external IPAM", func() (*ec2vpc.ExternalIPAM, error) {
+		d.externalIPAM, err = initServiceWithRetry(d.runCtx(), "external IPAM", func() (*ec2vpc.ExternalIPAM, error) {
 			js, jsErr := jetstream.New(d.natsConn)
 			if jsErr != nil {
 				return nil, fmt.Errorf("jetstream handle: %w", jsErr)
@@ -2375,7 +2375,7 @@ func (d *Daemon) startCluster() error {
 
 	// Initialize EIP service if external IPAM is available
 	if d.externalIPAM != nil && d.vpcService != nil {
-		eipSvc, eipErr := initServiceWithRetry("EIP service", func() (*ec2eip.EIPServiceImpl, error) {
+		eipSvc, eipErr := initServiceWithRetry(d.runCtx(), "EIP service", func() (*ec2eip.EIPServiceImpl, error) {
 			return ec2eip.NewEIPServiceImpl(d.ctx, d.natsConn, d.externalIPAM, d.vpcService, d.config.Region)
 		})
 		if eipErr != nil {
@@ -2386,7 +2386,7 @@ func (d *Daemon) startCluster() error {
 
 		// Inject external IPAM + EIP KV into VPC service so DeleteNetworkInterface
 		// can release auto-assigned public IPs and NAT rules.
-		eipKV, eipKVErr := initServiceWithRetry("EIP KV bucket", func() (jetstream.KeyValue, error) {
+		eipKV, eipKVErr := initServiceWithRetry(d.runCtx(), "EIP KV bucket", func() (jetstream.KeyValue, error) {
 			eipJS, jsErr := jetstream.New(d.natsConn)
 			if jsErr != nil {
 				return nil, fmt.Errorf("jetstream handle: %w", jsErr)
@@ -2435,7 +2435,7 @@ func (d *Daemon) startCluster() error {
 		d.instanceService.SetGPUClaimer(&daemonGPUClaimer{d: d})
 	}
 
-	d.accountService, err = initServiceWithRetry("account settings service", func() (*ec2account.AccountSettingsServiceImpl, error) {
+	d.accountService, err = initServiceWithRetry(d.runCtx(), "account settings service", func() (*ec2account.AccountSettingsServiceImpl, error) {
 		return ec2account.NewAccountSettingsServiceImplWithNATS(d.ctx, d.config, d.natsConn)
 	})
 	if err != nil {
@@ -2453,7 +2453,7 @@ func (d *Daemon) startCluster() error {
 	// the identical master key: unlike EKS/ECS's IAM dependency, there is no
 	// safe degraded mode for certificate private keys, so a missing key must
 	// fail daemon startup rather than leave HTTPS listeners uncreatable.
-	d.elbv2Service, err = initServiceWithRetry("ELBv2 service", func() (*elbv2domain.ELBv2ServiceImpl, error) {
+	d.elbv2Service, err = initServiceWithRetry(d.runCtx(), "ELBv2 service", func() (*elbv2domain.ELBv2ServiceImpl, error) {
 		masterKey, mkErr := masterkey.ReadShared(filepath.Join(filepath.Dir(d.configPath), "master.key"))
 		if mkErr != nil {
 			return nil, fmt.Errorf("load ELBv2 master key: %w", mkErr)
@@ -2502,7 +2502,7 @@ func (d *Daemon) startCluster() error {
 	d.elbv2Service.StartLifecycleReaper(context.Background())
 	d.elbv2Service.StartDataPathReconciler(d.ctx, d.locks.elbv2)
 
-	d.eksService, err = initServiceWithRetry("EKS service", func() (*ekscluster.EKSServiceImpl, error) {
+	d.eksService, err = initServiceWithRetry(d.runCtx(), "EKS service", func() (*ekscluster.EKSServiceImpl, error) {
 		return ekscluster.NewEKSServiceImpl(d.buildEKSServiceDeps())
 	})
 	if err != nil {
@@ -2532,7 +2532,7 @@ func (d *Daemon) startCluster() error {
 	// bootstrap password is encrypted under it, and the fetch is answered by
 	// whichever node the queue group picks, so a node without it would make the
 	// first boot of a DB instance fail intermittently rather than not at all.
-	d.rdsService, err = initServiceWithRetry("RDS service", func() (*rdsinstance.Service, error) {
+	d.rdsService, err = initServiceWithRetry(d.runCtx(), "RDS service", func() (*rdsinstance.Service, error) {
 		if registryErr := rdsengine.ValidateEngineRegistry(); registryErr != nil {
 			return nil, registryErr
 		}
@@ -2583,7 +2583,7 @@ func (d *Daemon) startCluster() error {
 	// backoff — the key file can legitimately not be written yet during a
 	// concurrent boot — but a master key that never arrives fails startCluster
 	// after the retry window instead of leaving acmService permanently nil.
-	d.acmService, err = initServiceWithRetry("ACM service", func() (*acmdomain.ACMServiceImpl, error) {
+	d.acmService, err = initServiceWithRetry(d.runCtx(), "ACM service", func() (*acmdomain.ACMServiceImpl, error) {
 		masterKey, mkErr := masterkey.ReadShared(filepath.Join(filepath.Dir(d.configPath), "master.key"))
 		if mkErr != nil {
 			return nil, fmt.Errorf("load ACM master key: %w", mkErr)
@@ -2692,8 +2692,9 @@ func (d *Daemon) startCluster() error {
 
 	d.vmMgr.SetDeps(d.buildVMManagerDeps())
 
-	d.waitForClusterReady()
-	d.upgradeJetStreamReplicas()
+	if err := d.readyForRecovery(); err != nil {
+		return err
+	}
 	if err := d.restoreInstances(); err != nil {
 		return fmt.Errorf("restore instances: %w", err)
 	}
@@ -2970,6 +2971,7 @@ func (d *Daemon) connectNATS(extraOpts ...natsmsg.RetryOption) error {
 // initJetStream initialises JetStream KV stores, retrying up to 5 minutes to
 // allow late-joining nodes to reach quorum.
 func (d *Daemon) initJetStream() error {
+	ctx := d.runCtx()
 	const maxWait = 5 * time.Minute
 	retryDelay := 500 * time.Millisecond
 	start := time.Now()
@@ -2983,23 +2985,23 @@ func (d *Daemon) initJetStream() error {
 			d.jsManager.SetClaimant(d.node)
 		}
 		if err == nil {
-			err = d.jsManager.InitKVBucket()
+			err = d.jsManager.initKVBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitClusterStateBucket()
+			err = d.jsManager.initClusterStateBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitTerminatedInstanceBucket()
+			err = d.jsManager.initTerminatedInstanceBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitClusterConfigBucket()
+			err = d.jsManager.initClusterConfigBucket(ctx)
 		}
 
 		if err == nil {
-			err = d.jsManager.InitUEFIStoreBucket()
+			err = d.jsManager.initUEFIStoreBucket(ctx)
 		}
 
 		if err == nil {
@@ -3024,7 +3026,9 @@ func (d *Daemon) initJetStream() error {
 		}
 
 		slog.Warn("JetStream not ready (waiting for cluster quorum)", "error", err, "attempt", attempt, "elapsed_ms", otelsetup.Millis(elapsed), "retry_in_ms", otelsetup.Millis(retryDelay))
-		time.Sleep(retryDelay)
+		if !initRetrySleep(ctx, retryDelay) {
+			return fmt.Errorf("initialize JetStream: %w", ctx.Err())
+		}
 		retryDelay = min(retryDelay*2, 10*time.Second)
 	}
 
@@ -3054,7 +3058,7 @@ func (d *Daemon) upgradeJetStreamReplicas() {
 // refuses when the cluster already records a different one.
 func (d *Daemon) claimEBSProvider() error {
 	provider := d.config.EBS.ResolvedProvider()
-	rev, err := initServiceWithRetry("EBS provider lock", func() (uint64, error) {
+	rev, err := initServiceWithRetry(d.runCtx(), "EBS provider lock", func() (uint64, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), ebsProviderClaimTimeout)
 		defer cancel()
 		return d.jsManager.ClaimEBSProvider(ctx, d.node, provider)
@@ -3074,11 +3078,32 @@ const ebsProviderClaimTimeout = 10 * time.Second
 var errStartupPermanent = errors.New("permanent startup refusal")
 
 // initRetrySleep is the sleep seam used by initServiceWithRetry; tests override it.
-var initRetrySleep = time.Sleep
+var initRetrySleep = sleepCtx
+
+// sleepCtx waits for d, and reports false when ctx ends first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// runCtx is the daemon's lifetime context. A Daemon built without one, as in
+// tests, never ends.
+func (d *Daemon) runCtx() context.Context {
+	if d.ctx == nil {
+		return context.Background()
+	}
+	return d.ctx
+}
 
 // initServiceWithRetry initialises a service with exponential backoff (500ms→10s)
 // for up to 5 minutes, allowing time for JetStream quorum during cluster restarts.
-func initServiceWithRetry[T any](name string, initFn func() (T, error)) (T, error) {
+func initServiceWithRetry[T any](ctx context.Context, name string, initFn func() (T, error)) (T, error) {
 	const maxWait = 5 * time.Minute
 	retryDelay := 500 * time.Millisecond
 	start := time.Now()
@@ -3105,7 +3130,10 @@ func initServiceWithRetry[T any](name string, initFn func() (T, error)) (T, erro
 		}
 
 		slog.Warn("Failed to init "+name, "error", err, "attempt", attempt, "elapsed_ms", otelsetup.Millis(elapsed))
-		initRetrySleep(retryDelay)
+		if !initRetrySleep(ctx, retryDelay) {
+			var zero T
+			return zero, fmt.Errorf("%s: %w", name, ctx.Err())
+		}
 		retryDelay = min(retryDelay*2, 10*time.Second)
 	}
 }
@@ -3113,13 +3141,15 @@ func initServiceWithRetry[T any](name string, initFn func() (T, error)) (T, erro
 // clusterReadySleep is the poll delay seam used by waitForClusterReady, and
 // clusterReadyMaxWait bounds the loop; tests override both.
 var (
-	clusterReadySleep   = time.Sleep
+	clusterReadySleep   = sleepCtx
 	clusterReadyMaxWait = 2 * time.Minute
 )
 
 // waitForClusterReady blocks until JetStream, predastore and this node's EBS
-// provider are reachable, preventing races during VM recovery.
-func (d *Daemon) waitForClusterReady() {
+// provider are reachable, preventing races during VM recovery. It returns
+// false when the daemon is stopping, so the caller starts no recovery.
+func (d *Daemon) waitForClusterReady() bool {
+	ctx := d.runCtx()
 	slog.Info("Waiting for cluster readiness...")
 	maxWait := clusterReadyMaxWait
 	start := time.Now()
@@ -3127,19 +3157,41 @@ func (d *Daemon) waitForClusterReady() {
 
 	var reason string
 	for time.Since(start) < maxWait {
+		if ctx.Err() != nil {
+			slog.Info("Daemon stopping, cluster readiness wait ended", "elapsed_ms", otelsetup.Millis(time.Since(start)))
+			return false
+		}
 		var err error
 		reason, err = d.clusterNotReadyReason()
 		if reason == "" {
 			slog.Info("Cluster readiness check passed", "elapsed_ms", otelsetup.Millis(time.Since(start)))
-			return
+			return true
 		}
 
 		slog.Debug("Cluster not ready, waiting...", "reason", reason, "err", err, "elapsed_ms", otelsetup.Millis(time.Since(start)))
-		clusterReadySleep(interval)
+		if !clusterReadySleep(ctx, interval) {
+			slog.Info("Daemon stopping, cluster readiness wait ended", "elapsed_ms", otelsetup.Millis(time.Since(start)))
+			return false
+		}
 	}
 
 	slog.Warn("Cluster readiness timeout, proceeding with recovery anyway",
 		"reason", reason, "max_wait_ms", otelsetup.Millis(maxWait))
+	return true
+}
+
+// readyForRecovery waits for the cluster, raises bucket replicas, and refuses
+// once the daemon is stopping. A stop during startup must not start recovery:
+// the next daemon does it.
+func (d *Daemon) readyForRecovery() error {
+	if !d.waitForClusterReady() || d.runCtx().Err() != nil {
+		return fmt.Errorf("startup stopped before instance recovery: %w", d.runCtx().Err())
+	}
+	d.upgradeJetStreamReplicas()
+	if err := d.runCtx().Err(); err != nil {
+		return fmt.Errorf("startup stopped before instance recovery: %w", err)
+	}
+	return nil
 }
 
 // clusterNotReadyReason returns why recovery should keep waiting, or "" once
@@ -3179,7 +3231,7 @@ func (d *Daemon) checkJetStreamReady() bool {
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(d.runCtx(), 3*time.Second)
 	defer cancel()
 
 	_, err = js.AccountInfo(ctx)
@@ -3197,7 +3249,7 @@ func (d *Daemon) checkEBSProviderReady() error {
 	if d.ebsProvider == nil {
 		return errors.New("no EBS provider configured")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), ebsProviderReadyTimeout)
+	ctx, cancel := context.WithTimeout(d.runCtx(), ebsProviderReadyTimeout)
 	defer cancel()
 	_, err := d.ebsProvider.HoldsUnsealedWrites(ctx, d.node, nil)
 	return err
@@ -3217,7 +3269,7 @@ func (d *Daemon) checkPredastoreReady() bool {
 		return true // no predastore configured, skip check
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(d.runCtx(), 3*time.Second)
 	defer cancel()
 
 	rootCAs, err := loadClusterTrustRoot(d)

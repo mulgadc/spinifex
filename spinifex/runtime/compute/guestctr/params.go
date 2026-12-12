@@ -76,15 +76,9 @@ func VethPeerName(id string) string {
 	return name
 }
 
-// ENIPeerName is the guest end of the veth pair of the hot-plugged interface
-// in slot, before it moves into the guest.
-func ENIPeerName(id string, slot int) string {
-	name := fmt.Sprintf("ve%d%s", slot, strings.TrimPrefix(id, "i-"))
-	if len(name) > 15 {
-		name = name[:15]
-	}
-	return name
-}
+// NetnsPathFromPID1 is the guest's netns file reached through the root of
+// PID 1, so it resolves in a mount namespace that lacks the bind.
+func NetnsPathFromPID1(id string) string { return "/proc/1/root/run/netns/" + NetnsName(id) }
 
 // UIDBaseFor gives each instance a 65536-id range in [2^30, 2^31), chosen by
 // a hash of the instance ID.

@@ -39,8 +39,7 @@ func TestContainerENIAttachPlumbsAVethIntoTheGuest(t *testing.T) {
 	res, err := r.m.HotPlugENI(t.Context(), v, guestENI, guestMAC)
 	require.NoError(t, err)
 	assert.Equal(t, 1, res.Slot)
-	assert.Equal(t, []string{TapDeviceName(guestENI) + " br-int ve10c0ffee00000"}, r.plumber.veths)
-	assert.Equal(t, []string{"ve10c0ffee00000 spx-" + containerID + " eth1 " + guestMAC + " 9000"}, r.plumber.moves)
+	assert.Equal(t, []string{TapDeviceName(guestENI) + " br-int eth1 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
 	assert.Equal(t, map[string]int{guestENI: 1}, v.ENIRequests.AttachedByENIID)
 
 	again, err := r.m.HotPlugENI(t.Context(), v, guestENI, guestMAC)
@@ -49,14 +48,13 @@ func TestContainerENIAttachPlumbsAVethIntoTheGuest(t *testing.T) {
 	assert.Len(t, r.plumber.veths, 1, "a repeated attach plumbs nothing")
 }
 
-func TestContainerENIAttachRollsBackAFailedMove(t *testing.T) {
+func TestContainerENIAttachReturnsTheSlotOnFailure(t *testing.T) {
 	r := newContainerRig(t)
 	v := runningGuestWithSlots(t, r, nil)
-	r.plumber.moveErr = errors.New("no such netns")
+	r.plumber.vethErr = errors.New("no such netns")
 
 	_, err := r.m.HotPlugENI(t.Context(), v, guestENI, guestMAC)
 	require.Error(t, err)
-	assert.Contains(t, r.plumber.cleanupCalls, TapDeviceName(guestENI))
 	assert.Empty(t, v.ENIRequests.AttachedByENIID)
 	assert.ElementsMatch(t, []int{1, 2, 3}, v.ENIRequests.AvailableSlots)
 }
@@ -111,7 +109,7 @@ func TestContainerENIReplug(t *testing.T) {
 		v := runningGuestWithSlots(t, r, nil)
 		useHostLinks(t, nil)
 		require.NoError(t, r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, 2, holds))
-		assert.Equal(t, []string{"ve20c0ffee00000 spx-" + containerID + " eth2 " + guestMAC + " 9000"}, r.plumber.moves)
+		assert.Equal(t, []string{TapDeviceName(guestENI) + " br-int eth2 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
 		assert.Equal(t, map[string]int{guestENI: 2}, v.ENIRequests.AttachedByENIID)
 		assert.ElementsMatch(t, []int{1, 3}, v.ENIRequests.AvailableSlots)
 	})

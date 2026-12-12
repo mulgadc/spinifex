@@ -11,7 +11,7 @@ import (
 )
 
 // A container guest takes a hot-plugged ENI as a veth pair: the host end joins
-// br-int with the ENI's OVN binding, the peer moves into the guest as
+// br-int with the ENI's OVN binding, the peer is made in the guest as
 // eth<slot>. The slot is the device index the attachment reports.
 
 // hostLinkExists reports whether a link is in the host namespace. A seam for
@@ -129,8 +129,8 @@ func (m *Manager) ReplugENIIf(ctx context.Context, instance *VM, eniID, mac stri
 	return nil
 }
 
-// plumbContainerENI creates the veth pair of eniID and moves the peer into the
-// guest as eth<slot>. A failed move removes the pair. A nil plumber (unit-test
+// plumbContainerENI creates the veth pair of eniID with the peer in the guest
+// as eth<slot>. A failed step removes the pair. A nil plumber (unit-test
 // managers) is a noop, as in setupENITap.
 func (m *Manager) plumbContainerENI(instance *VM, eniID, mac string, slot int) error {
 	if m.deps.NetworkPlumber == nil {
@@ -141,13 +141,8 @@ func (m *Manager) plumbContainerENI(instance *VM, eniID, mac string, slot int) e
 		return errors.New("network plumber cannot create a veth pair")
 	}
 	spec := VPCTapSpec(eniID, mac, 1, m.deps.GuestMTU)
-	peer := guestctr.ENIPeerName(instance.ID, slot)
-	if err := plumber.SetupVeth(spec, peer); err != nil {
+	if err := plumber.SetupVethInNetns(spec, fmt.Sprintf("eth%d", slot), guestctr.NetnsPathFromPID1(instance.ID), mac); err != nil {
 		return fmt.Errorf("setup veth for %s: %w", eniID, err)
-	}
-	if err := plumber.MoveLinkToNetns(peer, guestctr.NetnsName(instance.ID), fmt.Sprintf("eth%d", slot), mac, m.deps.GuestMTU); err != nil {
-		m.cleanupENITap(instance.ID, eniID, spec.Name)
-		return fmt.Errorf("move %s into the guest: %w", eniID, err)
 	}
 	return nil
 }

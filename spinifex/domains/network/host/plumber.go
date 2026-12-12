@@ -74,20 +74,19 @@ func (p *OVSPlumber) SetupVeth(spec vm.TapSpec, peer string) error {
 	return bringUpAndAttach(spec)
 }
 
-// MoveLinkToNetns moves link into the named namespace under /run/netns and
-// renames it there, with the given MAC and MTU.
-func (p *OVSPlumber) MoveLinkToNetns(link, netns, name, mac string, mtu int) error {
-	if out, err := hostcommand.SudoCommand("ip", "link", "set", link, "netns", netns).CombinedOutput(); err != nil {
-		return fmt.Errorf("move %s into %s: %s: %w", link, netns, strings.TrimSpace(string(out)), err)
+// SetupVethInNetns makes the peer in the namespace at netnsPath in the same
+// call, so no setns is needed, which the daemon's seccomp filter refuses.
+func (p *OVSPlumber) SetupVethInNetns(spec vm.TapSpec, peer, netnsPath, peerMAC string) error {
+	removeStaleLink(spec)
+	args := []string{"link", "add", spec.Name, "type", "veth", "peer", "name", peer, "address", peerMAC}
+	if spec.MTU > 0 {
+		args = append(args, "mtu", strconv.Itoa(spec.MTU))
 	}
-	args := []string{"-n", netns, "link", "set", link, "name", name, "address", mac}
-	if mtu > 0 {
-		args = append(args, "mtu", strconv.Itoa(mtu))
-	}
+	args = append(args, "netns", netnsPath)
 	if out, err := hostcommand.SudoCommand("ip", args...).CombinedOutput(); err != nil {
-		return fmt.Errorf("rename %s in %s: %s: %w", link, netns, strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("create veth %s with peer in %s: %s: %w", spec.Name, netnsPath, strings.TrimSpace(string(out)), err)
 	}
-	return nil
+	return bringUpAndAttach(spec)
 }
 
 // removeStaleLink drops a port and link left by an earlier launch. OVS

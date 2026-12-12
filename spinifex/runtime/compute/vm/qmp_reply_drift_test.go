@@ -95,7 +95,17 @@ func TestSendQMPCommand_LateReplyAfterReconnectDoesNotShiftReplies(t *testing.T)
 // be taken as the handshake's.
 func TestSendQMPCommand_UntaggedReplyFromAnEarlierClientIsSkipped(t *testing.T) {
 	hold := make(chan struct{})
-	m := pausedGuestMonitor(t, hold, nil)
+	started := make(chan struct{})
+	m := qmptest.Start(t, func(c qmptest.Command) qmptest.Reply {
+		switch c.Execute {
+		case "cont":
+			close(started)
+			return qmptest.Reply{Return: map[string]any{}, Hold: hold}
+		case "query-status":
+			return qmptest.Reply{Return: map[string]any{"status": "io-error", "running": false}}
+		}
+		return qmptest.Reply{Return: map[string]any{}}
+	})
 
 	old, err := net.Dial("unix", m.Path)
 	require.NoError(t, err)
@@ -108,7 +118,7 @@ func TestSendQMPCommand_UntaggedReplyFromAnEarlierClientIsSkipped(t *testing.T) 
 	require.NoError(t, err)
 	_, err = old.Write([]byte(`{"execute":"cont"}` + "\n"))
 	require.NoError(t, err)
-	m.WaitCommands(2)
+	<-started // a queued command of a closed client is dropped; a running one answers
 	require.NoError(t, old.Close())
 	require.Eventually(t, func() bool { return m.Disconnects() == 1 }, 5*time.Second, 5*time.Millisecond)
 
@@ -122,6 +132,59 @@ func TestSendQMPCommand_UntaggedReplyFromAnEarlierClientIsSkipped(t *testing.T) 
 	status, err := queryQMPStatus(t.Context(), instance, 2*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "io-error", status.Status)
+}
+
+// A new daemon process numbers its commands from 1 again. A late error to the
+// previous process's command must not match the new handshake, even when the
+// number is the same.
+func TestSendQMPCommand_LateReplyFromThePreviousDaemonProcessIsSkipped(t *testing.T) {
+	hold := make(chan struct{})
+	started := make(chan struct{})
+	m := qmptest.Start(t, func(c qmptest.Command) qmptest.Reply {
+		switch c.Execute {
+		case "blockdev-add":
+			close(started)
+			return qmptest.Reply{Error: &qmptest.Error{Class: "GenericError", Desc: "stale attach"}, Hold: hold}
+		case "query-status":
+			return qmptest.Reply{Return: map[string]any{"status": "running", "running": true}}
+		}
+		return qmptest.Reply{Return: map[string]any{}}
+	})
+
+	prevPrefix, prevSeq := qmpCommandPrefix, qmpCommandSeq.Load()
+	t.Cleanup(func() {
+		qmpCommandPrefix = prevPrefix
+		qmpCommandSeq.Store(prevSeq)
+	})
+
+	// The previous process: its blockdev-add is still running when it exits.
+	qmpCommandPrefix = newQMPCommandPrefix()
+	qmpCommandSeq.Store(0)
+	old, err := net.Dial("unix", m.Path)
+	require.NoError(t, err)
+	r := bufio.NewReader(old)
+	_, err = r.ReadBytes('\n') // greeting
+	require.NoError(t, err)
+	require.NoError(t, json.NewEncoder(old).Encode(qmp.QMPCommand{Execute: "qmp_capabilities", ID: nextQMPCommandID()}))
+	_, err = r.ReadBytes('\n')
+	require.NoError(t, err)
+	require.NoError(t, json.NewEncoder(old).Encode(qmp.QMPCommand{Execute: "blockdev-add", ID: nextQMPCommandID()}))
+	<-started
+	require.NoError(t, old.Close())
+	require.Eventually(t, func() bool { return m.Disconnects() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	// The new process starts counting again; its handshake reuses number 2.
+	qmpCommandPrefix = newQMPCommandPrefix()
+	qmpCommandSeq.Store(1)
+	go func() {
+		m.WaitCommands(3)
+		close(hold)
+	}()
+
+	client := handshakeClient(t, m.Path)
+	status, err := queryQMPStatus(t.Context(), &VM{ID: "i-restart", QMPClient: client}, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "running", status.Status)
 }
 
 // A reply to another command that is already in the stream, with no

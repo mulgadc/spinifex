@@ -3,6 +3,7 @@ package vm
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1304,11 +1305,21 @@ func sendQMPCommandWithTimeout(ctx context.Context, q *qmp.QMPClient, cmd qmp.QM
 }
 
 // qmpCommandSeq numbers the commands this process sends, so each reply can be
-// matched to its command by the id QEMU echoes.
-var qmpCommandSeq atomic.Uint64
+// matched to its command by the id QEMU echoes. The random prefix keeps a late
+// reply to the previous daemon process from matching a reused number.
+var (
+	qmpCommandSeq    atomic.Uint64
+	qmpCommandPrefix = newQMPCommandPrefix()
+)
+
+func newQMPCommandPrefix() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "spx-" + hex.EncodeToString(b[:]) + "-"
+}
 
 func nextQMPCommandID() string {
-	return "spx-" + strconv.FormatUint(qmpCommandSeq.Add(1), 10)
+	return qmpCommandPrefix + strconv.FormatUint(qmpCommandSeq.Add(1), 10)
 }
 
 // isQMPReplyTo reports whether msg is the reply to the command sent with id.

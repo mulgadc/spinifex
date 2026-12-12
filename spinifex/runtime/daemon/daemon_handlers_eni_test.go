@@ -595,3 +595,29 @@ func TestS7_CustomerAttachedENISurvivesTerminateAndOrphanReaper(t *testing.T) {
 		assertKept(t, f)
 	})
 }
+
+// A gb10 instance is a container guest with no QMP and, as launched, no slot
+// pool. AttachNetworkInterface must attach as for a VM, not fail internally.
+func TestHandleAttachNetworkInterface_ContainerGuestAttaches(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	guest := &vm.VM{ID: "i-gb10-test", InstanceType: "gb10.small", Status: vm.StateRunning}
+	f.daemon.vmMgr.Insert(guest)
+
+	cmd := ec2v1.EC2InstanceCommand{
+		ID:            guest.ID,
+		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 1},
+	}
+	payload := driveHandler(t, f.daemon.natsConn, "test.attach.container", func(msg *nats.Msg) {
+		f.daemon.handleAttachNetworkInterface(context.Background(), msg, cmd, guest)
+	})
+
+	var out ec2.AttachNetworkInterfaceOutput
+	require.NoError(t, json.Unmarshal(payload, &out), "reply: %s", payload)
+	require.NotNil(t, out.AttachmentId, "reply: %s", payload)
+
+	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
+	require.NoError(t, err)
+	assert.Equal(t, "attached", rec.AttachmentStatus)
+	assert.Equal(t, guest.ID, rec.InstanceId)
+	assert.Equal(t, 1, rec.HotPlugSlot)
+}

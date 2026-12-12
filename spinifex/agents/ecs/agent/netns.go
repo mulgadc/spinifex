@@ -84,11 +84,11 @@ func (n *taskNetns) dhcpStep(name, iface string) ([]string, error) {
 	if _, err := n.lookPath("udhcpc"); err == nil && n.fileIsExec(udhcpcScript) {
 		return inNetns(name, "udhcpc", "-i", iface, "-q", "-n"), nil
 	}
-	// Lease state is keyed by interface name, which is unique per task here:
-	// each task ENI is a separate hot-plug, so it lands on its own PCI slot and
-	// gets its own predictable name before being moved into the netns.
+	// A freed slot is reused, so the per-name lease file can belong to an old
+	// task. -L stops dhcpcd from settling on a link-local address while the
+	// NAK of that stale lease and the new offer are still in progress.
 	if _, err := n.lookPath("dhcpcd"); err == nil {
-		return inNetns(name, "dhcpcd", "-q", "-1", "-t", "20", iface), nil
+		return inNetns(name, "dhcpcd", "-q", "-1", "-4", "-L", "-t", "20", iface), nil
 	}
 	return nil, fmt.Errorf("no DHCP client for %s: need udhcpc (with %s) or dhcpcd", iface, udhcpcScript)
 }

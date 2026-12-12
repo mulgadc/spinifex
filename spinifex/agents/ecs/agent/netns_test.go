@@ -181,7 +181,7 @@ func TestNetns_DHCPStepPerPlatform(t *testing.T) {
 			// Ubuntu ships no udhcpc at all — the case that broke awsvpc tasks.
 			name:    "ubuntu: no udhcpc, falls back to dhcpcd",
 			present: map[string]bool{"dhcpcd": true},
-			want:    "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -t 20 eth1",
+			want:    "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -4 -L -t 20 eth1",
 		},
 		{
 			// Debian/Ubuntu busybox ships the applet without the script, so
@@ -189,7 +189,7 @@ func TestNetns_DHCPStepPerPlatform(t *testing.T) {
 			name:     "udhcpc present but config script missing: still dhcpcd",
 			present:  map[string]bool{"udhcpc": true, "dhcpcd": true},
 			scriptOK: false,
-			want:     "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -t 20 eth1",
+			want:     "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -4 -L -t 20 eth1",
 		},
 		{
 			name:    "neither client: explicit error, not a silent bad command",

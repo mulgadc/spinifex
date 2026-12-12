@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"sort"
 	"strings"
 	"syscall"
@@ -148,6 +150,52 @@ func (p *containerdPuller) releaseStdin(containerID string) {
 
 var _ Runner = (*containerdPuller)(nil)
 
+const (
+	hostResolvConf     = "/etc/resolv.conf"
+	upstreamResolvConf = "/run/systemd/resolve/resolv.conf"
+)
+
+// resolvConfSource returns the file to bind as a container's /etc/resolv.conf.
+// A loopback stub resolver (systemd-resolved) is unreachable from a task
+// network namespace, so take the stub's upstream list when it exists.
+func resolvConfSource(host, upstream string) string {
+	data, err := os.ReadFile(host)
+	if err != nil || !onlyLoopbackNameservers(string(data)) {
+		return host
+	}
+	if _, err := os.Stat(upstream); err != nil {
+		return host
+	}
+	return upstream
+}
+
+func onlyLoopbackNameservers(conf string) bool {
+	found := false
+	for line := range strings.SplitSeq(conf, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		ip := net.ParseIP(fields[1])
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// withResolvConf binds src read-only as /etc/resolv.conf, as
+// oci.WithHostResolvconf does for the host file.
+func withResolvConf(src string) oci.SpecOpts {
+	return oci.WithMounts([]specs.Mount{{
+		Destination: "/etc/resolv.conf",
+		Type:        "bind",
+		Source:      src,
+		Options:     []string{"rbind", "ro"},
+	}})
+}
+
 // Run creates a container from an already-pulled image and starts its task. The
 // container joins the host network namespace (bridge/CNI task networking is a
 // later sprint) and carries spec.Labels for the reboot reconciler. id must be
@@ -167,7 +215,7 @@ func (p *containerdPuller) Run(ctx context.Context, id string, spec RunSpec) (st
 	specOpts := []oci.SpecOpts{
 		oci.WithImageConfig(image),
 		oci.WithHostHostsFile,
-		oci.WithHostResolvconf,
+		withResolvConf(resolvConfSource(hostResolvConf, upstreamResolvConf)),
 	}
 	if spec.NetnsPath != "" {
 		// awsvpc: join the task ENI netns built by the agent.

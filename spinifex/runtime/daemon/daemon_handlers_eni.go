@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
 	"time"
@@ -61,6 +62,17 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 		want = 0
 	}
 	res, hotPlugErr := d.vmMgr.HotPlugENIAt(ctx, instance, eniID, record.MacAddress, want)
+	if hotPlugErr == nil {
+		// The slot map is on disk before the record says attached, so a crash
+		// cannot leave an attached ENI whose slot a later launch treats as free.
+		if saveErr := d.WriteState(); saveErr != nil {
+			if unplugErr := d.vmMgr.HotUnplugENI(ctx, instance, eniID, true); unplugErr != nil {
+				slog.ErrorContext(ctx, "AttachNetworkInterface: unplug after a failed state save failed",
+					"eniId", eniID, "instanceId", instance.ID, "err", unplugErr)
+			}
+			hotPlugErr = fmt.Errorf("persist slot map: %w", saveErr)
+		}
+	}
 	if hotPlugErr != nil {
 		slog.ErrorContext(ctx, "AttachNetworkInterface: hot-plug pipeline failed, rolling back KV",
 			"eniId", eniID, "instanceId", instance.ID, "err", hotPlugErr)

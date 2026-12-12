@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -259,6 +261,14 @@ func TestHandleAttachNetworkInterface_Success(t *testing.T) {
 	assert.True(t, f.stub.HasDevice("net-eni-1"))
 	assert.True(t, f.stub.HasNetdev("hostnet-eni-1"))
 
+	// The slot map is on disk before the reply, so a crash cannot free the slot.
+	data, err := os.ReadFile(LocalStatePath(f.daemon.config.DataDir))
+	require.NoError(t, err)
+	var saved LocalState
+	require.NoError(t, json.Unmarshal(data, &saved))
+	require.Contains(t, saved.VMS, f.vmInst.ID)
+	assert.Equal(t, 1, saved.VMS[f.vmInst.ID].ENIRequests.AttachedByENIID[f.eniID])
+
 	select {
 	case evtData := <-gotEvent:
 		var evt map[string]any
@@ -268,6 +278,30 @@ func TestHandleAttachNetworkInterface_Success(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("expected vpc.eni-hotplug.attached event, none received")
 	}
+}
+
+// TestHandleAttachNetworkInterface_StateSaveFails_RollsBack proves an attach
+// whose slot map cannot reach disk ends detached, with no device left behind.
+func TestHandleAttachNetworkInterface_StateSaveFails_RollsBack(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	f.daemon.config.DataDir = filepath.Join(blocker, "data")
+
+	cmd := ec2v1.EC2InstanceCommand{
+		ID:            f.vmInst.ID,
+		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 1},
+	}
+	payload := driveHandler(t, f.daemon.natsConn, "test.attach.savefail", func(msg *nats.Msg) {
+		f.daemon.handleAttachNetworkInterface(context.Background(), msg, cmd, f.vmInst)
+	})
+	assert.Contains(t, string(payload), awserrors.ErrorServerInternal)
+
+	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
+	require.NoError(t, err)
+	assert.Empty(t, rec.AttachmentStatus)
+	assert.False(t, f.stub.HasDevice("net-eni-1"))
+	assert.NotContains(t, f.vmInst.ENIRequests.AttachedByENIID, f.eniID)
 }
 
 func TestHandleAttachNetworkInterface_HotPlugFails_RollsBackKV(t *testing.T) {

@@ -175,3 +175,20 @@ func TestContainerLiveENILinks(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, map[int]string{2: TapDeviceName(guestENI2)}, live)
 }
+
+// TestContainerStaleSnapshotKeepsTheLiveSlot starts from a saved map without
+// an interrupted attach whose link is still in the guest: a second attach to
+// that slot fails on the link name, and the reconciler then adopts the slot.
+func TestContainerStaleSnapshotKeepsTheLiveSlot(t *testing.T) {
+	r := newContainerRig(t)
+	v := runningGuestWithSlots(t, r, nil)
+	r.plumber.vethErr = errors.New("RTNETLINK answers: File exists")
+
+	_, err := r.m.HotPlugENIAt(t.Context(), v, guestENI2, guestMAC, 1)
+	require.Error(t, err)
+	assert.Empty(t, v.ENIRequests.AttachedByENIID)
+
+	r.m.AdoptENISlot(v, guestENI, 1)
+	assert.Equal(t, map[string]int{guestENI: 1}, v.ENIRequests.AttachedByENIID)
+	assert.ElementsMatch(t, []int{2, 3}, v.ENIRequests.AvailableSlots)
+}

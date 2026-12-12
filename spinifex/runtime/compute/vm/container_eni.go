@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/guestctr"
 )
@@ -21,30 +22,31 @@ var hostLinkExists = func(name string) bool {
 	return err == nil
 }
 
-// initContainerENISlots fills the slot pool of a container guest at launch and
-// reserves the slot of each attachment the VPC records hold, so a new attach
-// cannot take it while the guest has no link for it yet.
-func (m *Manager) initContainerENISlots(instance *VM) error {
-	var held map[string]int
-	if m.deps.AttachedENISlots != nil {
-		var err error
-		if held, err = m.deps.AttachedENISlots(instance); err != nil {
-			return fmt.Errorf("read the network interface attachments of %s: %w", instance.ID, err)
-		}
-	}
+// initContainerENISlots fills the slot pool of a container guest at launch
+// without the slots its persisted map holds: those attachments outlive a stop,
+// and the reconciler releases an entry whose record ended.
+func (m *Manager) initContainerENISlots(instance *VM) {
 	m.initENIRequests(instance)
 	m.Inspect(instance, func(v *VM) {
 		v.ENIRequests.Mu.Lock()
 		defer v.ENIRequests.Mu.Unlock()
-		v.ENIRequests.AttachedByENIID = make(map[string]int, len(held))
-		for eniID, slot := range held {
-			adoptENISlotLocked(v, eniID, slot)
+		held := make(map[int]bool, len(v.ENIRequests.AttachedByENIID))
+		for _, slot := range v.ENIRequests.AttachedByENIID {
+			held[slot] = true
 		}
+		free := v.ENIRequests.AvailableSlots[:0]
+		for _, slot := range v.ENIRequests.AvailableSlots {
+			if !held[slot] {
+				free = append(free, slot)
+			}
+		}
+		v.ENIRequests.AvailableSlots = free
 	})
-	return nil
 }
 
-func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, mac string) (HotPlugENIResult, error) {
+// hotPlugContainerENI takes slot want when it is above zero, else the first
+// free slot. A held or out-of-range want is AttachmentLimitExceeded.
+func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, mac string, want int) (HotPlugENIResult, error) {
 	defer refreshTelemetryMeta(instance)
 	instance.ENIRequests.Mu.Lock()
 	defer instance.ENIRequests.Mu.Unlock()
@@ -52,15 +54,16 @@ func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, 
 	if existing, ok := instance.ENIRequests.AttachedByENIID[eniID]; ok {
 		return HotPlugENIResult{Slot: existing}, nil
 	}
-	if len(instance.ENIRequests.AvailableSlots) == 0 {
+	free := instance.ENIRequests.AvailableSlots
+	idx := 0
+	if want > 0 {
+		idx = slices.Index(free, want)
+	}
+	if idx < 0 || len(free) == 0 {
 		return HotPlugENIResult{}, ErrAttachmentLimitExceeded
 	}
-	slot := instance.ENIRequests.AvailableSlots[0]
-	instance.ENIRequests.AvailableSlots = instance.ENIRequests.AvailableSlots[1:]
-	if instance.ENIRequests.AttachedByENIID == nil {
-		instance.ENIRequests.AttachedByENIID = make(map[string]int)
-	}
-	instance.ENIRequests.AttachedByENIID[eniID] = slot
+	slot := free[idx]
+	adoptENISlotLocked(instance, eniID, slot)
 
 	if err := m.plumbContainerENI(instance, eniID, mac, slot); err != nil {
 		m.releaseSlotLocked(instance, eniID, slot)

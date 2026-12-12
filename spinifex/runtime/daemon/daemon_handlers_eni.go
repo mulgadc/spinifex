@@ -56,7 +56,11 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 	}
 	holds := ec2vpc.HoldsAttachment(attachmentID)
 
-	res, hotPlugErr := d.vmMgr.HotPlugENI(ctx, instance, eniID, record.MacAddress)
+	want := int(deviceIndex)
+	if command.AttachENIData.AssignFreeIndex {
+		want = 0
+	}
+	res, hotPlugErr := d.vmMgr.HotPlugENIAt(ctx, instance, eniID, record.MacAddress, want)
 	if hotPlugErr != nil {
 		slog.ErrorContext(ctx, "AttachNetworkInterface: hot-plug pipeline failed, rolling back KV",
 			"eniId", eniID, "instanceId", instance.ID, "err", hotPlugErr)
@@ -73,9 +77,8 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 	applied, err := d.vpcService.UpdateENIIf(ctx, accountID, eniID, holds, func(r *ec2vpc.ENIRecord) {
 		r.AttachmentStatus = "attached"
 		r.HotPlugSlot = res.Slot
-		// The requested device index is a request; the free list decides where the
-		// device lands. Reporting the request would give every ENI on an instance
-		// the same index, which cannot happen on AWS.
+		// A container guest takes the requested index; a VM takes the first free
+		// slot, so the slot is the index the record reports.
 		r.DeviceIndex = int64(res.Slot)
 		r.AttachmentStateAt = time.Now()
 	})

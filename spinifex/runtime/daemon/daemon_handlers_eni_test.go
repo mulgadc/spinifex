@@ -607,7 +607,7 @@ func TestHandleAttachNetworkInterface_ContainerGuestAttaches(t *testing.T) {
 
 	cmd := ec2v1.EC2InstanceCommand{
 		ID:            guest.ID,
-		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 1},
+		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 2},
 	}
 	payload := driveHandler(t, f.daemon.natsConn, "test.attach.container", func(msg *nats.Msg) {
 		f.daemon.handleAttachNetworkInterface(context.Background(), msg, cmd, guest)
@@ -621,5 +621,6 @@ func TestHandleAttachNetworkInterface_ContainerGuestAttaches(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "attached", rec.AttachmentStatus)
 	assert.Equal(t, guest.ID, rec.InstanceId)
-	assert.Equal(t, 1, rec.HotPlugSlot)
+	assert.Equal(t, 2, rec.HotPlugSlot, "a container guest takes the requested index")
+	assert.Equal(t, int64(2), rec.DeviceIndex)
 }

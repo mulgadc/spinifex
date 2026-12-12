@@ -65,6 +65,20 @@ func TestENIReconciler_AttachedPresent_ReadoptsSlot(t *testing.T) {
 	assert.Equal(t, 1, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID))
 }
 
+// The row 1 adopt of a container guest reads the stored record, so a detach
+// that ends the attachment after the sweep's read stops the adopt.
+func TestENIReconciler_StillHolds(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	seedAttached(t, f, "attached", 1, time.Minute, false, false)
+	seen := eniStatus(t, f)
+	assert.True(t, r.stillHolds(f.vmInst, &seen)())
+
+	require.NoError(t, f.daemon.vpcService.UpdateENI(testAccountID, f.eniID, func(r *ec2vpc.ENIRecord) {
+		r.AttachmentStatus = "detaching"
+	}))
+	assert.False(t, r.stillHolds(f.vmInst, &seen)())
+}
+
 // Row 2: KV attached but the guest no longer exposes the device → detach.
 func TestENIReconciler_AttachedAbsent_Detaches(t *testing.T) {
 	f, r := newReconcilerFixture(t)
@@ -97,10 +111,6 @@ func TestENIReconciler_ContainerAttachedAbsent_Replugs(t *testing.T) {
 	assert.Equal(t, 2, rec.HotPlugSlot)
 	assert.True(t, rec.AttachmentStateAt.After(before), "the re-plug claims the record")
 	assert.Equal(t, 2, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID))
-
-	slots, err := f.daemon.attachedENISlots()(f.vmInst)
-	require.NoError(t, err)
-	assert.Equal(t, map[string]int{f.eniID: 2}, slots)
 }
 
 // Row 3: attach interrupted, device made it → finish to attached.

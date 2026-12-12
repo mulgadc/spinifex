@@ -114,9 +114,7 @@ func (m *Manager) launchContainer(ctx context.Context, instance *VM) error {
 	if err := containerShapeAllowed(instance); err != nil {
 		return err
 	}
-	if err := m.initContainerENISlots(instance); err != nil {
-		return err
-	}
+	m.initContainerENISlots(instance)
 	m.dropDetachingVolumes(instance)
 	if err := m.deps.VolumeMounter.Mount(ctx, instance); err != nil {
 		slog.ErrorContext(ctx, "Failed to mount volumes", "err", err)

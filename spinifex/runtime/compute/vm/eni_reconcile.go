@@ -67,6 +67,22 @@ func (m *Manager) AdoptENISlot(instance *VM, eniID string, slot int) {
 	adoptENISlotLocked(instance, eniID, slot)
 }
 
+// AdoptENISlotIf is AdoptENISlot that acts only when the map has no entry for
+// eniID and holds, called under the ENI mutex, reports true. A detach that
+// releases the slot between the sweep's read and the adopt then wins.
+func (m *Manager) AdoptENISlotIf(instance *VM, eniID string, slot int, holds func() bool) bool {
+	if instance == nil {
+		return false
+	}
+	instance.ENIRequests.Mu.Lock()
+	defer instance.ENIRequests.Mu.Unlock()
+	if _, ok := instance.ENIRequests.AttachedByENIID[eniID]; ok || !holds() {
+		return false
+	}
+	adoptENISlotLocked(instance, eniID, slot)
+	return true
+}
+
 // adoptENISlotLocked is AdoptENISlot for a caller that holds
 // instance.ENIRequests.Mu.
 func adoptENISlotLocked(instance *VM, eniID string, slot int) {

@@ -357,6 +357,25 @@ func TestLaunchStartsTheContainerUnitAndReportsRunning(t *testing.T) {
 	assert.Equal(t, filepath.Join(hostprocess.RuntimeDir(), "console-"+containerID+".log"), instance.Config.ConsoleLogPath)
 }
 
+// A start after a stop keeps the slot the persisted map holds for an
+// attachment, so the next attach takes another slot.
+func TestLaunchContainerKeepsTheHeldENISlots(t *testing.T) {
+	r := newContainerRig(t)
+	useGuestCtl(t, stoppedUnit(0), activeUnit(4321))
+	instance := containerVM()
+	instance.ENIRequests.AttachedByENIID = map[string]int{"eni-0held": 1}
+	r.m.Insert(instance)
+
+	require.NoError(t, r.m.launch(t.Context(), instance, nil))
+	t.Cleanup(func() { r.retire(instance) })
+	assert.ElementsMatch(t, []int{2, 3}, instance.ENIRequests.AvailableSlots)
+
+	res, err := r.m.HotPlugENI(t.Context(), instance, "eni-0new", "02:00:00:00:00:0b")
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Slot)
+	assert.Equal(t, map[string]int{"eni-0held": 1, "eni-0new": 2}, instance.ENIRequests.AttachedByENIID)
+}
+
 func TestLaunchContainerRefusesBeforeMounting(t *testing.T) {
 	cases := map[string]struct {
 		show   string

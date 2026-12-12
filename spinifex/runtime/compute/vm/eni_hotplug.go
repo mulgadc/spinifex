@@ -43,6 +43,12 @@ type HotPlugENIResult struct {
 // (3) device_add, (4) poll query-pci. On failure, prior steps are rolled back
 // and the slot is returned. Instance must be running with a live QMPClient.
 func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac string) (HotPlugENIResult, error) {
+	return m.HotPlugENIAt(ctx, instance, eniID, mac, 0)
+}
+
+// HotPlugENIAt is HotPlugENI that puts a container guest's ENI in slot want
+// when want is above zero. A VM takes the first free slot.
+func (m *Manager) HotPlugENIAt(ctx context.Context, instance *VM, eniID, mac string, want int) (HotPlugENIResult, error) {
 	if instance == nil {
 		return HotPlugENIResult{}, ErrInstanceNotFound
 	}
@@ -51,7 +57,7 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 			ErrInvalidTransition, instance.ID, status)
 	}
 	if isContainer(instance) {
-		return m.hotPlugContainerENI(ctx, instance, eniID, mac)
+		return m.hotPlugContainerENI(ctx, instance, eniID, mac, want)
 	}
 	if instance.QMPClient == nil {
 		return HotPlugENIResult{}, fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)

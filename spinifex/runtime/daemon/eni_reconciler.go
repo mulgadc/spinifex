@@ -164,6 +164,10 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 	// Row 1: steady attached, device present — re-adopt the slot if the
 	// in-memory map was lost across restart. Not a reap.
 	case present:
+		if vm.IsContainer(instance) {
+			r.vmMgr.AdoptENISlotIf(instance, eniID, slot, r.stillHolds(instance, rec))
+			return false
+		}
 		r.vmMgr.AdoptENISlot(instance, eniID, slot)
 		return false
 
@@ -203,24 +207,12 @@ func (r *eniReconciler) replug(instance *vm.VM, rec *ec2vpc.ENIRecord, slot int)
 	return true
 }
 
-// attachedENISlots reads the hot-plugged ENIs the VPC records show attached
-// to an instance, as ENI ID -> slot.
-func (d *Daemon) attachedENISlots() func(*vm.VM) (map[string]int, error) {
-	return func(instance *vm.VM) (map[string]int, error) {
-		if d.vpcService == nil {
-			return nil, nil
-		}
-		recs, err := d.vpcService.ListInstanceENIs(instance.AccountID, instance.ID)
-		if err != nil {
-			return nil, err
-		}
-		out := make(map[string]int)
-		for _, rec := range recs {
-			if rec.AttachmentStatus == "attached" && rec.HotPlugSlot > 0 {
-				out[rec.NetworkInterfaceId] = rec.HotPlugSlot
-			}
-		}
-		return out, nil
+// stillHolds reads the stored record and reports whether it is still in the
+// attachment state rec shows.
+func (r *eniReconciler) stillHolds(instance *vm.VM, rec *ec2vpc.ENIRecord) func() bool {
+	return func() bool {
+		stored, err := r.vpc.GetENIRecord(instance.AccountID, rec.NetworkInterfaceId)
+		return err == nil && ec2vpc.SameAttachment(rec)(&stored)
 	}
 }
 

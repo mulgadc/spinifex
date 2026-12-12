@@ -14,14 +14,15 @@ const (
 	guestMAC  = "02:00:00:00:00:0a"
 )
 
-// runningGuestWithSlots is a running gb10 guest with the slot pool a launch fills.
+// runningGuestWithSlots is a running gb10 guest whose persisted slot map holds
+// held, with the slot pool a launch fills.
 func runningGuestWithSlots(t *testing.T, r *containerRig, held map[string]int) *VM {
 	t.Helper()
 	v := containerVM()
 	v.Status = StateRunning
+	v.ENIRequests.AttachedByENIID = held
 	r.m.Insert(v)
-	r.m.deps.AttachedENISlots = func(*VM) (map[string]int, error) { return held, nil }
-	require.NoError(t, r.m.initContainerENISlots(v))
+	r.m.initContainerENISlots(v)
 	return v
 }
 
@@ -68,11 +69,12 @@ func TestContainerENIAttachOverTheLimit(t *testing.T) {
 	assert.Empty(t, r.plumber.veths)
 }
 
-// After a stop the slot map is empty; the launch reserves the recorded slots
-// so a new attach cannot take a slot an existing attachment reports.
-func TestContainerLaunchReservesRecordedSlots(t *testing.T) {
+// The persisted map outlives a stop, so the launch keeps its slots out of the
+// pool and a new attach cannot take a slot an attachment reports.
+func TestContainerLaunchReservesHeldSlots(t *testing.T) {
 	r := newContainerRig(t)
 	v := runningGuestWithSlots(t, r, map[string]int{guestENI: 1})
+	assert.ElementsMatch(t, []int{2, 3}, v.ENIRequests.AvailableSlots)
 
 	res, err := r.m.HotPlugENI(t.Context(), v, guestENI2, guestMAC)
 	require.NoError(t, err)
@@ -80,11 +82,35 @@ func TestContainerLaunchReservesRecordedSlots(t *testing.T) {
 	assert.Equal(t, map[string]int{guestENI: 1, guestENI2: 2}, v.ENIRequests.AttachedByENIID)
 }
 
-func TestContainerLaunchFailsWhenTheAttachmentsCannotBeRead(t *testing.T) {
+func TestContainerENIAttachAtTheRequestedIndex(t *testing.T) {
 	r := newContainerRig(t)
-	v := containerVM()
-	r.m.deps.AttachedENISlots = func(*VM) (map[string]int, error) { return nil, errors.New("kv down") }
-	assert.Error(t, r.m.initContainerENISlots(v))
+	v := runningGuestWithSlots(t, r, nil)
+
+	res, err := r.m.HotPlugENIAt(t.Context(), v, guestENI, guestMAC, 3)
+	require.NoError(t, err)
+	assert.Equal(t, 3, res.Slot)
+	assert.Equal(t, []string{TapDeviceName(guestENI) + " br-int eth3 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
+	assert.ElementsMatch(t, []int{1, 2}, v.ENIRequests.AvailableSlots)
+
+	for _, want := range []int{3, 4} {
+		_, err = r.m.HotPlugENIAt(t.Context(), v, guestENI2, guestMAC, want)
+		assert.ErrorIs(t, err, ErrAttachmentLimitExceeded, "index %d", want)
+	}
+	assert.Len(t, r.plumber.veths, 1)
+}
+
+func TestContainerAdoptENISlotIf(t *testing.T) {
+	yes := func() bool { return true }
+
+	r := newContainerRig(t)
+	v := runningGuestWithSlots(t, r, nil)
+	assert.False(t, r.m.AdoptENISlotIf(v, guestENI, 2, func() bool { return false }), "an ended attachment is not adopted")
+	assert.Empty(t, v.ENIRequests.AttachedByENIID)
+
+	assert.True(t, r.m.AdoptENISlotIf(v, guestENI, 2, yes))
+	assert.Equal(t, map[string]int{guestENI: 2}, v.ENIRequests.AttachedByENIID)
+	assert.False(t, r.m.AdoptENISlotIf(v, guestENI, 3, yes), "a mapped ENI keeps its slot")
+	assert.ElementsMatch(t, []int{1, 3}, v.ENIRequests.AvailableSlots)
 }
 
 func TestContainerENIDetach(t *testing.T) {

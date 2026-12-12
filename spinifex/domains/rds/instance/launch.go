@@ -572,7 +572,7 @@ func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, ver
 	// The arm64 engine image boots only with UEFI, so a build marked bios is skipped.
 	images := make([]*ec2.Image, 0, len(out.Images))
 	for _, img := range out.Images {
-		if img != nil && imageArchitecture(img) == arch && !(arch == "arm64" && aws.StringValue(img.BootMode) == "bios") {
+		if img != nil && imageArchitecture(img) == arch && (arch != "arm64" || aws.StringValue(img.BootMode) != "bios") {
 			images = append(images, img)
 		}
 	}

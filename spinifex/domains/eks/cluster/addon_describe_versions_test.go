@@ -233,3 +233,16 @@ func TestDescribeAddonVersions_ReportsTheNodeArchitectures(t *testing.T) {
 		}
 	}
 }
+
+// The unfiltered list hides the GPU device plugin, so it is asked for by name.
+func TestDescribeAddonVersions_ReportsTheGPUDevicePluginAsAmd64Only(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+
+	addons := describeVersions(t, svc, &eks.DescribeAddonVersionsInput{AddonName: aws.String(addon.NvidiaDevicePlugin)}).Addons
+	require.Len(t, addons, 1)
+	require.NotEmpty(t, addons[0].AddonVersions)
+	for _, v := range addons[0].AddonVersions {
+		assert.Equal(t, []string{"amd64"}, aws.StringValueSlice(v.Architecture))
+	}
+}

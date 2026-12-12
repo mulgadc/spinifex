@@ -222,12 +222,12 @@ func TestLaunchK3sServerVM_UsesTheTemplateArchitecture(t *testing.T) {
 }
 
 // CreateCluster fixes the control-plane architecture in the stored template, so
-// recovery and snapshot restore replay the same architecture.
+// recovery and snapshot restore replay it, and the first launch uses that image.
 func TestCreateCluster_StoresTheHostArchitectureInTheTemplate(t *testing.T) {
 	t.Parallel()
-	cases := []struct{ hostArch, want string }{
-		{"", "x86_64"},
-		{"arm64", "arm64"},
+	cases := []struct{ hostArch, want, wantImage string }{
+		{"", "x86_64", "ami-eks-x86"},
+		{"arm64", "arm64", "ami-eks-arm64"},
 	}
 	for _, tc := range cases {
 		t.Run("host="+tc.hostArch, func(t *testing.T) {
@@ -246,6 +246,8 @@ func TestCreateCluster_StoresTheHostArchitectureInTheTemplate(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, meta.ControlPlaneTemplate)
 			assert.Equal(t, tc.want, meta.ControlPlaneTemplate.Architecture)
+			require.NotEmpty(t, f.inst.launchCalls)
+			assert.Equal(t, tc.wantImage, f.inst.launchCalls[0].ImageID)
 		})
 	}
 }

@@ -58,10 +58,26 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
+      - name: Build microVM artifacts (lb-agent + kernel + initramfs + SQS store and worker images)
+        run: cd spinifex && make build-microvm-image build-sqs-worker-microvm-image
+
       - name: Build arm64 Tarball
         env:
           VERSION: ${{ github.ref_name }}
         run: cd spinifex && make distro-arm64 VERSION="$VERSION"
+
+      # distro-arm64 only warns when an image is missing, so the release checks
+      # the tarball: both guest images present, and no x86 qboot firmware.
+      - name: Check the arm64 tarball holds both microVM images
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          list=$(tar -tzf "spinifex/dist/spinifex-${VERSION}-linux-arm64.tar.gz")
+          for f in microvm/vmlinuz microvm/initramfs.cpio.gz microvm-sqs-worker/vmlinuz microvm-sqs-worker/initramfs.cpio.gz; do
+            grep -qx "\./$f" <<<"$list" || { echo "::error::arm64 tarball has no $f"; exit 1; }
+          done
+          if grep -q qboot <<<"$list"; then echo "::error::arm64 tarball has qboot firmware"; exit 1; fi
 
       - name: Upload arm64 Artifacts
         uses: actions/upload-artifact@v7.0.2

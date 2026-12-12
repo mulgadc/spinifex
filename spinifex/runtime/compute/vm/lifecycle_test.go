@@ -1925,14 +1925,14 @@ func TestDirectBootLaunchConfig_Rejects(t *testing.T) {
 			wantErr:  "vol-both",
 		},
 		{
-			name: "non-microvm base",
+			name: "base that is not direct-boot",
 			base: func() Config {
 				c := directBootBase()
 				c.MachineType = "q35"
 				return c
 			},
 			requests: []EBSRequest{{Name: "vol-data-a", NBDURI: "nbd:unix:/tmp/data-a.sock"}},
-			wantErr:  "microvm",
+			wantErr:  "direct-boot base",
 		},
 	}
 	for _, tt := range tests {
@@ -2373,4 +2373,26 @@ func TestStartQEMU_PrimaryNICUnchangedForIPsecOff(t *testing.T) {
 		assert.Equal(t, wantNetdev, netdev, "vcpus=%d", vcpus)
 		assert.Equal(t, wantDevice, device, "vcpus=%d", vcpus)
 	}
+}
+
+// On arm64 the direct-boot machine is virt. Its data volume renders as on
+// microvm with pcie=on: virtio-blk-pci on the default bus, no hot-plug port.
+func TestDirectBootLaunchConfig_VirtRendersDataVolumeAsMicrovmPCIe(t *testing.T) {
+	requests := []EBSRequest{{Name: "vol-data-a", NBDURI: "nbd:unix:/tmp/data-a.sock"}}
+
+	microvm := directBootBase()
+	microvm.MachineType = MicroVMMachineType()
+	want, err := directBootLaunchConfig(microvm, requests, 2)
+	require.NoError(t, err)
+
+	virt := directBootBase()
+	virt.MachineType = VirtMachineType
+	got, err := directBootLaunchConfig(virt, requests, 2)
+	require.NoError(t, err)
+
+	assert.Equal(t, want.Devices, got.Devices)
+	assert.Equal(t, want.Blockdevs, got.Blockdevs)
+	assert.Contains(t, got.Devices[len(got.Devices)-1].Value, "virtio-blk-pci")
+	assert.NotContains(t, got.Devices[len(got.Devices)-1].Value, "bus=")
+	assert.Zero(t, requests[0].HotplugPort)
 }

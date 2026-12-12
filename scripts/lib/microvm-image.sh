@@ -11,6 +11,18 @@
 #   MICROVM_EXTRA_KEEP_GLOBS bash array of module file globs kept on top of virtio*/*fw_cfg*
 # Functions set CHROOT_DIR, STAGE_DIR, KERNEL_IMG and KERNEL_VER for the caller.
 
+# microvm_host_arch maps a uname -m value to the Alpine arch and the container
+# platform. The image is built for the host only, with no cross build, so the
+# root file system and the guest binaries in it have the same architecture.
+microvm_host_arch() {
+    case "$1" in
+        x86_64) MICROVM_APK_ARCH=x86_64 MICROVM_PLATFORM=linux/amd64 ;;
+        aarch64) MICROVM_APK_ARCH=aarch64 MICROVM_PLATFORM=linux/arm64 ;;
+        *) echo "ERROR: no microVM image build for host architecture $1" >&2; return 1 ;;
+    esac
+}
+microvm_host_arch "$(uname -m)" || exit 1
+
 
 microvm_check_tools() {
     # --- Verify non-negotiable tools ---
@@ -69,7 +81,7 @@ ${ALPINE_MIRROR}/v${ALPINE_VERSION}/community
 EOF
         apk add \
             --root "$CHROOT_DIR" \
-            --arch x86_64 \
+            --arch "$MICROVM_APK_ARCH" \
             --no-cache \
             --allow-untrusted \
             --initdb \
@@ -89,7 +101,7 @@ FROM alpine:${ALPINE_VERSION}
 RUN apk add --no-cache ${ALPINE_PACKAGES}
 DOCKERFILE
         docker buildx build \
-            --platform linux/amd64 \
+            --platform "$MICROVM_PLATFORM" \
             --output "type=local,dest=${CHROOT_DIR}" \
             "$BUILD_CTX"
         rm -rf "$BUILD_CTX"
@@ -190,7 +202,7 @@ module_builtin() {
 # image_kmod runs the image's own kmod (depmod, modprobe) through its musl
 # loader, so module metadata matches the guest's modprobe without a host kmod.
 image_kmod() {
-    "$CHROOT_DIR/lib/ld-musl-x86_64.so.1" --library-path "$CHROOT_DIR/lib:$CHROOT_DIR/usr/lib" \
+    "$CHROOT_DIR/lib/ld-musl-${MICROVM_APK_ARCH}.so.1" --library-path "$CHROOT_DIR/lib:$CHROOT_DIR/usr/lib" \
         --argv0 "$1" "$CHROOT_DIR/bin/kmod" "${@:2}"
 }
 

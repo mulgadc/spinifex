@@ -30,7 +30,7 @@ pc-q35-rhel9.8.0     RHEL-9.8.0 PC (Q35 + ICH9, 2009) (deprecated)
 var microvmFirmwarePath = filepath.Join(vm.MicroVMDir, vm.MicroVMFirmware)
 
 func TestMain(m *testing.M) {
-	microvmChecked = true
+	directBootArch = "x86_64"
 	resolveQEMU = func() (string, error) { return hostos.QEMUKVMPath, nil }
 	machineHelp = func(string) ([]byte, error) { return []byte(helpWithMicroVM), nil }
 	hostnetOVNRemote = func(context.Context) (string, error) { return "", nil }
@@ -121,14 +121,57 @@ func TestCheckHostAt_MicroVMFirmware(t *testing.T) {
 	})
 }
 
-func TestCheckHostAt_NoMicroVMChecksOffX86(t *testing.T) {
-	orig := microvmChecked
-	microvmChecked = false
-	t.Cleanup(func() { microvmChecked = orig })
+func TestCheckHostAt_NoMicroVMChecksOnOtherArchitectures(t *testing.T) {
+	orig := directBootArch
+	directBootArch = ""
+	t.Cleanup(func() { directBootArch = orig })
 
 	for _, r := range CheckHostAt(t.TempDir()) {
 		if r.Kind == "qemu" || r.Kind == "firmware" {
 			t.Errorf("unexpected %s result on a host without system instances: %+v", r.Kind, r)
+		}
+	}
+}
+
+// aarch64 QEMU -machine help, trimmed. It has virt and no microvm.
+const helpArm64 = `Supported machines are:
+sbsa-ref             QEMU 'SBSA Reference' ARM Virtual Machine
+virt                 QEMU 10.0 ARM Virtual Machine (alias of virt-10.0)
+`
+
+// An arm64 host boots system guests on virt with no firmware, so preflight
+// checks for virt and never asks for qboot.
+func TestCheckHostAt_Arm64ChecksVirtAndNoFirmware(t *testing.T) {
+	orig := directBootArch
+	directBootArch = "arm64"
+	t.Cleanup(func() { directBootArch = orig })
+
+	t.Run("virt present", func(t *testing.T) {
+		stubQEMU(t, "/usr/bin/qemu-system-aarch64", nil, helpArm64, nil)
+		results := CheckHostAt(t.TempDir())
+		if r := qemuResult(t, results); r.Status != OK {
+			t.Errorf("got %+v, want OK", r)
+		}
+		for _, r := range results {
+			if r.Kind == "firmware" && r.Path == microvmFirmwarePath {
+				t.Errorf("unexpected qboot result on arm64: %+v", r)
+			}
+		}
+	})
+
+	t.Run("virt absent", func(t *testing.T) {
+		stubQEMU(t, "/usr/bin/qemu-system-aarch64", nil, helpWithMicroVM, nil)
+		r := qemuResult(t, CheckHostAt(t.TempDir()))
+		if r.Status != Unsupported || !strings.Contains(r.Detail, "no virt machine") {
+			t.Errorf("got %+v, want Unsupported naming virt", r)
+		}
+	})
+}
+
+func TestHostDirectBootArch(t *testing.T) {
+	for goarch, want := range map[string]string{"amd64": "x86_64", "arm64": "arm64", "riscv64": ""} {
+		if got := hostDirectBootArch(goarch); got != want {
+			t.Errorf("hostDirectBootArch(%q) = %q, want %q", goarch, got, want)
 		}
 	}
 }

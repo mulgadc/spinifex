@@ -1544,8 +1544,8 @@ type driveConfig struct {
 // with the mounted data volumes appended after its devices. Neither input is
 // modified, so composing again from the same base never accumulates entries.
 func directBootLaunchConfig(base Config, requests []EBSRequest, cpuCount int) (Config, error) {
-	if !IsMicrovm(base.MachineType) {
-		return Config{}, fmt.Errorf("direct-boot launch config needs a microvm base, got machine type %q", base.MachineType)
+	if !IsDirectBoot(base.MachineType) {
+		return Config{}, fmt.Errorf("direct-boot launch config needs a direct-boot base, got machine type %q", base.MachineType)
 	}
 	for _, r := range requests {
 		if r.Boot || r.EFI {
@@ -1634,8 +1634,9 @@ func buildDrives(requests []EBSRequest, cpuCount int, machineType string) (drive
 			cfg.Devices = append(cfg.Devices, dev)
 
 		default:
-			// microvm has no PCIe root ports, so its data volumes take none.
-			microvm := IsMicrovm(machineType)
+			// A direct-boot machine has no PCIe root ports, so its data
+			// volumes take none.
+			microvm := IsDirectBoot(machineType)
 			// A data (non-boot) volume. Allocate a stable hot-plug
 			// port when the persisted state predates port accounting, or the
 			// volume was attached at RunInstances time without one;

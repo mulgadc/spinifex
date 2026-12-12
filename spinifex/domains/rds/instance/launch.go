@@ -569,9 +569,10 @@ func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, ver
 	}
 	// Filtered here, not in the query: the stored value is the import's own
 	// spelling, and an image imported before architectures were recorded is x86_64.
+	// The arm64 engine image boots only with UEFI, so a build marked bios is skipped.
 	images := make([]*ec2.Image, 0, len(out.Images))
 	for _, img := range out.Images {
-		if img != nil && imageArchitecture(img) == arch {
+		if img != nil && imageArchitecture(img) == arch && !(arch == "arm64" && aws.StringValue(img.BootMode) == "bios") {
 			images = append(images, img)
 		}
 	}

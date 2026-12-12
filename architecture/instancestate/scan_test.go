@@ -55,6 +55,7 @@ var jsmMethods = set(
 	"WriteTerminatedInstance", "UpdateTerminatedInstance", "ListTerminatedInstances",
 	"DeleteTerminatedInstance", "LoadTerminatedInstance",
 	"InitKVBucket", "InitTerminatedInstanceBucket",
+	"initKVBucket", "initTerminatedInstanceBucket",
 )
 
 // ambiguousJSMMethods share a name with unrelated methods, so they count only

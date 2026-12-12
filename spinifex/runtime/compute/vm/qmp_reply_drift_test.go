@@ -2,6 +2,8 @@ package vm
 
 import (
 	"bufio"
+	"encoding/json"
+	"maps"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -129,4 +131,122 @@ func TestSendQMPCommand_UntaggedReplyFromAnEarlierClientIsSkipped(t *testing.T) 
 	status, err := queryQMPStatus(t.Context(), instance, 2*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "io-error", status.Status)
+}
+
+// A new daemon process numbers its commands from 1 again. A late error to the
+// previous process's command must not match the new handshake, even when the
+// number is the same.
+func TestSendQMPCommand_LateReplyFromThePreviousDaemonProcessIsSkipped(t *testing.T) {
+	hold := make(chan struct{})
+	started := make(chan struct{})
+	m := startFakeQMPMonitor(t, func(c fakeQMPCommand) fakeQMPReply {
+		switch c.Execute {
+		case "blockdev-add":
+			close(started)
+			return fakeQMPReply{Error: &fakeQMPError{Class: "GenericError", Desc: "stale attach"}, Hold: hold}
+		case "query-status":
+			return fakeQMPReply{Return: map[string]any{"status": "running", "running": true}}
+		}
+		return fakeQMPReply{Return: map[string]any{}}
+	})
+
+	prevPrefix, prevSeq := qmpCommandPrefix, qmpCommandSeq.Load()
+	t.Cleanup(func() {
+		qmpCommandPrefix = prevPrefix
+		qmpCommandSeq.Store(prevSeq)
+	})
+
+	// The previous process: its blockdev-add is still running when it exits.
+	qmpCommandPrefix = newQMPCommandPrefix()
+	qmpCommandSeq.Store(0)
+	old, err := net.Dial("unix", m.Path)
+	require.NoError(t, err)
+	r := bufio.NewReader(old)
+	_, err = r.ReadBytes('\n') // greeting
+	require.NoError(t, err)
+	require.NoError(t, json.NewEncoder(old).Encode(qmp.QMPCommand{Execute: "qmp_capabilities", ID: nextQMPCommandID()}))
+	_, err = r.ReadBytes('\n')
+	require.NoError(t, err)
+	require.NoError(t, json.NewEncoder(old).Encode(qmp.QMPCommand{Execute: "blockdev-add", ID: nextQMPCommandID()}))
+	<-started
+	require.NoError(t, old.Close())
+	require.Eventually(t, func() bool { return m.Disconnects() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	// The new process starts counting again; its handshake reuses number 2.
+	qmpCommandPrefix = newQMPCommandPrefix()
+	qmpCommandSeq.Store(1)
+	go func() {
+		m.WaitCommands(3)
+		close(hold)
+	}()
+
+	client := handshakeClient(t, m.Path)
+	status, err := queryQMPStatus(t.Context(), &VM{ID: "i-restart", QMPClient: client}, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "running", status.Status)
+}
+
+// A reply to another command that is already in the stream, with no
+// reconnect between, is skipped.
+func TestSendQMPCommand_ReplyWithAnotherIDIsSkipped(t *testing.T) {
+	m := pausedGuestMonitor(t, nil, nil)
+	client := handshakeClient(t, m.Path)
+	require.NoError(t, client.Encoder.Encode(qmp.QMPCommand{Execute: "query-pci", ID: "someone-else"}))
+
+	status, err := queryQMPStatus(t.Context(), &VM{ID: "i-other", QMPClient: client}, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "io-error", status.Status)
+}
+
+// An event between a command and its reply is skipped, and an error reply
+// that carries the command's id is returned as that command's error.
+func TestSendQMPCommand_EventsAndMatchingErrors(t *testing.T) {
+	hold := make(chan struct{})
+	m := startFakeQMPMonitor(t, func(c fakeQMPCommand) fakeQMPReply {
+		switch c.Execute {
+		case "query-status":
+			return fakeQMPReply{Return: map[string]any{"status": "running", "running": true}, Hold: hold}
+		case "device_add":
+			return fakeQMPReply{Error: &fakeQMPError{Class: "GenericError", Desc: "Duplicate ID"}}
+		}
+		return fakeQMPReply{Return: map[string]any{}}
+	})
+	client := handshakeClient(t, m.Path)
+
+	go func() {
+		m.WaitCommands(2)
+		m.Emit("RESUME")
+		close(hold)
+	}()
+	status, err := queryQMPStatus(t.Context(), &VM{ID: "i-events", QMPClient: client}, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "running", status.Status)
+
+	_, err = sendQMPCommandWithTimeout(t.Context(), client, qmp.QMPCommand{Execute: "device_add"}, "i-events", 2*time.Second)
+	require.ErrorContains(t, err, "Duplicate ID")
+	require.False(t, client.Dead, "an error reply is a complete reply")
+}
+
+// withQMPReplyID returns a copy of a reply carrying the command's id, as QEMU
+// echoes it. Events and greetings pass through unchanged.
+func withQMPReplyID(reply map[string]any, id string) map[string]any {
+	_, isReturn := reply["return"]
+	_, isError := reply["error"]
+	if id == "" || (!isReturn && !isError) {
+		return reply
+	}
+	out := maps.Clone(reply)
+	out["id"] = id
+	return out
+}
+
+// qmpEmptyReply is the {"return":{}} line a fake monitor writes for a command
+// that carried id.
+func qmpEmptyReply(id any) []byte {
+	reply := map[string]any{"return": map[string]any{}}
+	if id != nil {
+		reply["id"] = id
+	}
+	b, _ := json.Marshal(reply)
+	return append(b, '\n')
 }

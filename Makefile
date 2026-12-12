@@ -189,7 +189,15 @@ bin/lb-agent:
 
 # The dedicated SQS server, built from the go.mod-pinned module so the image
 # ships exactly the reviewed version. Static for the musl guest.
-bin/nats-server: go.mod go.sum
+# Holds the architecture the guest binaries were built for. Its mtime moves only
+# when that changes, so a checkout reused on another host architecture rebuilds them.
+bin/.guest-arch: guest-arch-check
+	@mkdir -p bin
+	@echo $(GO_ARCH) | cmp -s - $@ || echo $(GO_ARCH) > $@
+.PHONY: guest-arch-check
+guest-arch-check:
+
+bin/nats-server: go.mod go.sum bin/.guest-arch
 	@mkdir -p bin
 	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_ARCH) go build -trimpath -ldflags '-s -w' -o $@ github.com/nats-io/nats-server/v2
 
@@ -208,7 +216,7 @@ SQS_WORKER_MICROVM_INPUTS := scripts/build-sqs-store-microvm-image.sh scripts/li
 $(SQS_WORKER_MICROVM_ARTIFACTS) &: $(SQS_WORKER_MICROVM_INPUTS)
 	./scripts/build-sqs-store-microvm-image.sh
 
-bin/sqs-worker: go.mod go.sum $$(call go_local_srcs,./cmd/sqs-worker)
+bin/sqs-worker: go.mod go.sum bin/.guest-arch $$(call go_local_srcs,./cmd/sqs-worker)
 	@mkdir -p bin
 	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_ARCH) go build -trimpath -ldflags '-s -w' -o $@ ./cmd/sqs-worker
 
@@ -222,7 +230,7 @@ LAMBDA_RUNTIME_MICROVM_INPUTS := scripts/build-lambda-runtime-microvm-image.sh s
 $(LAMBDA_RUNTIME_MICROVM_ARTIFACTS) &: $(LAMBDA_RUNTIME_MICROVM_INPUTS)
 	./scripts/build-lambda-runtime-microvm-image.sh
 
-bin/lambda-agent: go.mod go.sum $$(call go_local_srcs,./cmd/lambda-agent)
+bin/lambda-agent: go.mod go.sum bin/.guest-arch $$(call go_local_srcs,./cmd/lambda-agent)
 	@mkdir -p bin
 	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_ARCH) go build -trimpath -ldflags '-s -w' -o $@ ./cmd/lambda-agent
 

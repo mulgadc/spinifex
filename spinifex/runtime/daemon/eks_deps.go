@@ -9,6 +9,7 @@ import (
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
 	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
@@ -71,6 +72,7 @@ func (d *Daemon) buildEKSServiceDeps() ekscluster.EKSServiceDeps {
 		}
 	}
 
+	// This node runs its own instance types, so its architecture picks the defaults.
 	deps := ekscluster.EKSServiceDeps{
 		Config:              d.config,
 		NATSConn:            d.natsConn,
@@ -80,6 +82,7 @@ func (d *Daemon) buildEKSServiceDeps() ekscluster.EKSServiceDeps {
 		HolderID:            d.node,
 		Leases:              d.locks.eks,
 		InternalSuffix:      internalSuffix,
+		HostArchitecture:    instancetypes.HostArchitecture(),
 		RegistryHosts:       d.registryHosts,
 		SystemGatewayURL:    d.resolveSystemGatewayBaseURL(),
 		SystemAccessKey:     d.config.Predastore.AccessKey,

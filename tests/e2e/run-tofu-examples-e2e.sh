@@ -754,7 +754,12 @@ assert_eks_cluster_ready() {
     if ! command -v kubectl >/dev/null 2>&1; then
         local kver
         kver=$(curl -fsSL https://dl.k8s.io/release/stable.txt 2>/dev/null || echo v1.32.0)
-        curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${kver}/bin/linux/amd64/kubectl" &&
+        local karch
+        case "$(uname -m)" in
+            aarch64) karch=arm64 ;;
+            *) karch=amd64 ;;
+        esac
+        curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${kver}/bin/linux/${karch}/kubectl" &&
             sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl || {
             log "  ${label}: kubectl unavailable, cannot check node readiness"
             return 1
@@ -861,16 +866,18 @@ require_rds_image() {
 # fall back to the smallest type meeting the floor (matches the nginx-alb
 # README's documented approach). Defaults to 2 vCPU / 1 GiB; callers that need
 # more headroom, such as an EKS worker, pass their own.
+# gb10.* types run as GPU system containers, not as VMs that boot the workbook
+# images, so the driver never picks one.
 detect_instance_type() {
     local vcpus="${1:-2}" mib="${2:-1024}"
     local endpoint="https://${WAN_IP}:9999"
     local picked
     picked=$(aws --endpoint-url "$endpoint" ec2 describe-instance-types \
-        --query "sort_by(InstanceTypes[?VCpuInfo.DefaultVCpus>=\`${vcpus}\` && MemoryInfo.SizeInMiB>=\`${mib}\`], &MemoryInfo.SizeInMiB)[0].InstanceType" \
+        --query "sort_by(InstanceTypes[?VCpuInfo.DefaultVCpus>=\`${vcpus}\` && MemoryInfo.SizeInMiB>=\`${mib}\` && !starts_with(InstanceType, 'gb10.')], &MemoryInfo.SizeInMiB)[0].InstanceType" \
         --output text 2>/dev/null || true)
     if [ -z "$picked" ] || [ "$picked" = "None" ]; then
         picked=$(aws --endpoint-url "$endpoint" ec2 describe-instance-types \
-            --query 'InstanceTypes[0].InstanceType' --output text 2>/dev/null || true)
+            --query "InstanceTypes[?!starts_with(InstanceType, 'gb10.')] | [0].InstanceType" --output text 2>/dev/null || true)
     fi
     echo "$picked"
 }
@@ -923,6 +930,12 @@ run_workbook() {
         "-var=spinifex_endpoint=https://${WAN_IP}:9999"
         "-var=${size_var}=${instance_type}"
     )
+
+    # A host lists only the instance types of its own architecture, and the
+    # EKS AMI type must match them, as on AWS.
+    case "$example" in
+        eks-*) [ "$(uname -m)" = "aarch64" ] && apply_args+=("-var=ami_type=AL2_ARM_64") ;;
+    esac
 
     # The cluster's own region, which signs every request: a workbook's default
     # is only right on a cluster that happens to use it.
@@ -1007,7 +1020,10 @@ run_workbook() {
 
 install_tofu || { log "tofu install failed"; exit 1; }
 check_public_proxy || { log "the public-address vantage point is unusable" ; exit 1; }
-require_rds_image || { log "required RDS AMI is unavailable"; exit 1; }
+SELECTED_WORKBOOKS="${WORKBOOKS:-nginx-alb bastion-private-subnet nginx-webserver s3-webapp rds-quickstart}"
+case " ${SELECTED_WORKBOOKS} " in
+    *" rds-quickstart "*) require_rds_image || { log "required RDS AMI is unavailable"; exit 1; } ;;
+esac
 
 INSTANCE_TYPE=$(detect_instance_type)
 if [ -z "$INSTANCE_TYPE" ] || [ "$INSTANCE_TYPE" = "None" ]; then
@@ -1033,7 +1049,7 @@ log "Using instance_type=${INSTANCE_TYPE}"
 # coverage were lost that way. STOP_ON_FAIL=1 restores the early abort for a
 # cluster you already know is broken and do not want to spend an hour on.
 SUITE_RC=0
-for workbook in ${WORKBOOKS:-nginx-alb bastion-private-subnet nginx-webserver s3-webapp rds-quickstart}; do
+for workbook in ${SELECTED_WORKBOOKS}; do
     tname="TestTofuWorkbook_${workbook//-/_}"
     wb_start=$SECONDS
     echo "=== RUN   ${tname}"

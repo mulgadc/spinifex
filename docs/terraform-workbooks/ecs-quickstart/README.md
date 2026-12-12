@@ -104,7 +104,7 @@ curl http://<alb_public_ip>
 |---|---|---|
 | `region` | `ap-southeast-2` | AWS region. |
 | `cluster_name` | `ecs-quickstart` | Cluster + resource name prefix. |
-| `instance_type` | `t3.small` | Container instance type. |
+| `instance_type` | `t3.small` | Container instance type. On an arm64 host, use `t4g.small`; the AMI of that architecture is chosen. |
 | `container_count` | `1` | Container instances + service desired count. |
 | `task_image` | `docker.io/library/nginx:1.27-alpine` | Image the task runs. |
 | `spinifex_endpoint` | `https://127.0.0.1:9999` | Gateway as seen from the host running Terraform. |

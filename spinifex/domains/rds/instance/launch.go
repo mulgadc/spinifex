@@ -567,15 +567,7 @@ func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, ver
 	if out == nil {
 		return "", engineAMINotFound(engine, version, arch)
 	}
-	// Filtered here, not in the query: the stored value is the import's own
-	// spelling, and an image imported before architectures were recorded is x86_64.
-	// The arm64 engine image boots only with UEFI, so a build marked bios is skipped.
-	images := make([]*ec2.Image, 0, len(out.Images))
-	for _, img := range out.Images {
-		if img != nil && imageArchitecture(img) == arch && (arch != "arm64" || aws.StringValue(img.BootMode) != "bios") {
-			images = append(images, img)
-		}
-	}
+	images := awsami.OfArchitecture(out.Images, arch)
 
 	// Several builds of one engine version can be registered; select the most
 	// recently imported usable image. A GPU engine build carries the same engine
@@ -664,18 +656,4 @@ func (a *natsVolumeAttacher) isStoppedInstance(ctx context.Context, accountID, i
 		}
 	}
 	return false, nil
-}
-
-// imageArchitecture reads an image's architecture in the form instance types
-// use. The import accepts "aarch64" as well as "arm64", and an empty value is
-// the x86_64 default every older import had.
-func imageArchitecture(img *ec2.Image) string {
-	switch arch := aws.StringValue(img.Architecture); arch {
-	case "", "x86_64", "amd64":
-		return "x86_64"
-	case "aarch64":
-		return "arm64"
-	default:
-		return arch
-	}
 }

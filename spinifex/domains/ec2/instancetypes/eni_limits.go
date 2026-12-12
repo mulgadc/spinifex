@@ -71,3 +71,10 @@ func NetworkInfoForType(instanceType string) *ec2.NetworkInfo {
 		MaximumNetworkInterfaces: aws.Int64(int64(MaxENIsForType(instanceType))),
 	}
 }
+
+// EBSInfoForType returns the EBS block every AWS instance type carries. Guests
+// see virtio-blk, so NVMe is unsupported. EBS optimization and encryption are
+// not properties of the type here, so they stay unset.
+func EBSInfoForType() *ec2.EbsInfo {
+	return &ec2.EbsInfo{NvmeSupport: aws.String(ec2.EbsNvmeSupportUnsupported)}
+}

@@ -107,6 +107,9 @@ type Deps struct {
 	IAM            ecsIAM
 	Images         ecsImageResolver
 	RunInstances   func(context.Context, *ec2.RunInstancesInput, string) (*ec2.Reservation, error)
+	// HostArchitecture is this node's ("arm64" or "x86_64"); it picks the
+	// default capacity type. Empty is x86_64.
+	HostArchitecture string
 }
 
 // Service is the daemon-side ECS control-plane implementation, backed by the

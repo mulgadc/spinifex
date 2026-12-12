@@ -126,7 +126,14 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 
-# Several spinifex-ecs-node revisions may be imported; take the newest.
+# The architecture the container instance type runs: x86_64, or arm64 for a
+# Graviton (t4g) type.
+data "aws_ec2_instance_type" "node" {
+  instance_type = var.instance_type
+}
+
+# Several spinifex-ecs-node revisions may be imported, for each architecture;
+# take the newest one the instance type boots.
 data "aws_ami" "ecs_node" {
   most_recent = true
   owners      = ["000000000000"]
@@ -134,6 +141,12 @@ data "aws_ami" "ecs_node" {
   filter {
     name   = "tag:spinifex:managed-by"
     values = ["ecs"]
+  }
+
+  # An admin import may record arm64 as "aarch64".
+  filter {
+    name   = "architecture"
+    values = contains(data.aws_ec2_instance_type.node.supported_architectures, "arm64") ? ["arm64", "aarch64"] : data.aws_ec2_instance_type.node.supported_architectures
   }
 }
 

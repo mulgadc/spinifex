@@ -456,7 +456,7 @@ jobs:
       # step below, which would repeat the same three lines five times.
       - name: Resolve VM SSH details
         id: vm
-        if: matrix.suite != '' && matrix.topo == 'single'
+        if: (matrix.suite != '' || matrix.extra == 'tofu-containers') && matrix.topo == 'single'
         working-directory: mulga/scripts/tofu-cluster
         run: |
           set -euo pipefail
@@ -465,6 +465,11 @@ jobs:
           echo "wan_ip=$(echo "$INVENTORY" | jq -r '.nodes[0].wan_ip')" >> "$GITHUB_OUTPUT"
           echo "ssh_key=${SSH_KEY/#\~/$HOME}" >> "$GITHUB_OUTPUT"
 
+      # build-system-image.sh reuses a raw image under ten minutes old from its
+      # build directory, and two cells on one runner host would share /tmp.
+      - name: Use a per-job image build directory
+        run: echo "SYSTEM_IMAGE_BUILD_DIR=${RUNNER_TEMP}/system-image-build" >> "$GITHUB_ENV"
+
       # The eks suite's CreateCluster boots a control-plane VM from the eks-node
       # AMI, so that AMI must be in the VM's image store before the suite runs.
       # build-system-image.sh customizes with libguestfs (an isolated userspace
@@ -472,7 +477,7 @@ jobs:
       # runner. The build needs source + network (runner only) and the import
       # needs predastore/NATS (VM only), hence the split.
       - name: Build eks-node AMI (libguestfs, runner)
-        if: matrix.suite == 'eks'
+        if: matrix.suite == 'eks' || matrix.extra == 'tofu-containers'
         working-directory: spinifex
         run: |
           set -euo pipefail
@@ -483,7 +488,7 @@ jobs:
           make build-eks-node-image
 
       - name: Import eks-node AMI on VM
-        if: matrix.suite == 'eks'
+        if: matrix.suite == 'eks' || matrix.extra == 'tofu-containers'
         run: |
           set -euo pipefail
           eval "$(grep -E '^(ALPINE_VERSION|AMI_NAME|SYSTEM_TAG)=' \
@@ -491,7 +496,7 @@ jobs:
           SSH_OPTS=(-o StrictHostKeyChecking=no -i "${{ steps.vm.outputs.ssh_key }}")
           VM=tf-user@${{ steps.vm.outputs.wan_ip }}
           scp "${SSH_OPTS[@]}" \
-            /tmp/eks-node-image-build/eks-node-alpine.raw \
+            "${SYSTEM_IMAGE_BUILD_DIR}/eks-node-image-build/eks-node-alpine.raw" \
             "$VM":/tmp/eks-node-alpine.raw
           ssh "${SSH_OPTS[@]}" "$VM" \
             "spx admin images import --file /tmp/eks-node-alpine.raw \
@@ -505,7 +510,7 @@ jobs:
       # cell reports green having never exercised the data plane. Pinned to the
       # k3s server version (setup.sh K3S_VERSION) and checksum-verified.
       - name: Install kubectl on VM
-        if: matrix.suite == 'eks'
+        if: matrix.suite == 'eks' || matrix.extra == 'tofu-containers'
         run: |
           set -euo pipefail
           SSH_OPTS=(-o StrictHostKeyChecking=no -i "${{ steps.vm.outputs.ssh_key }}")
@@ -530,7 +535,7 @@ jobs:
       # name, so the tag is not optional. The image directory is named for
       # IMAGE_NAME in the manifest (ecs-agent), not for the make target.
       - name: Build ecs-node AMI (libguestfs, runner)
-        if: matrix.suite == 'ecs'
+        if: matrix.suite == 'ecs' || matrix.extra == 'tofu-containers'
         working-directory: spinifex
         run: |
           set -euo pipefail
@@ -541,7 +546,7 @@ jobs:
           make build-ecs-node-image
 
       - name: Import ecs-node AMI on VM
-        if: matrix.suite == 'ecs'
+        if: matrix.suite == 'ecs' || matrix.extra == 'tofu-containers'
         run: |
           set -euo pipefail
           eval "$(grep -E '^(ALPINE_VERSION|AMI_NAME|SYSTEM_TAG)=' \
@@ -549,7 +554,7 @@ jobs:
           SSH_OPTS=(-o StrictHostKeyChecking=no -i "${{ steps.vm.outputs.ssh_key }}")
           VM=tf-user@${{ steps.vm.outputs.wan_ip }}
           scp "${SSH_OPTS[@]}" \
-            /tmp/ecs-agent-image-build/ecs-agent-alpine.raw \
+            "${SYSTEM_IMAGE_BUILD_DIR}/ecs-agent-image-build/ecs-agent-alpine.raw" \
             "$VM":/tmp/ecs-agent-alpine.raw
           ssh "${SSH_OPTS[@]}" "$VM" \
             "spx admin images import --file /tmp/ecs-agent-alpine.raw \
@@ -591,7 +596,7 @@ jobs:
             TAG_ARGS=""
             for tag in ${SYSTEM_TAG}; do TAG_ARGS="${TAG_ARGS} --tag ${tag}"; done
             scp "${SSH_OPTS[@]}" \
-              "/tmp/${IMAGE}-image-build/${IMAGE}-alpine.raw" \
+              "${SYSTEM_IMAGE_BUILD_DIR}/${IMAGE}-image-build/${IMAGE}-alpine.raw" \
               "$VM":"/tmp/${IMAGE}-alpine.raw"
             ssh "${SSH_OPTS[@]}" "$VM" \
               "spx admin images import --file /tmp/${IMAGE}-alpine.raw \
@@ -702,11 +707,14 @@ jobs:
             "spx admin images import --name spinifex-rds-postgres"
 
       - name: Run Tofu Workbooks
-        if: matrix.extra == 'tofu-examples'
+        if: matrix.extra == 'tofu-examples' || matrix.extra == 'tofu-containers'
         working-directory: mulga/scripts/tofu-cluster
         # The driver emits go test -v markers per workbook; teeing to
         # test-tofu.log feeds the same go-junit-report -> e2e-analyze -> upload
-        # chain the Go suites use, so cell 17 produces an RCA bundle too.
+        # chain the Go suites use, so cell 17 produces an RCA bundle too. A cell
+        # with a workbooks value runs only that list.
+        env:
+          WORKBOOKS: ${{ matrix.workbooks }}
         run: |
           set +e
           mkdir -p "${ARTIFACT_DIR}"
@@ -716,7 +724,7 @@ jobs:
           SSH_KEY="${SSH_KEY/#\~/$HOME}"
           date -u +%Y-%m-%dT%H:%M:%SZ > "${ARTIFACT_DIR}/test-tofu.start"
           ssh -o StrictHostKeyChecking=no -i "$SSH_KEY" tf-user@${WAN_IP} \
-            "cd ~/e2e-tests && ./run-tofu-examples-e2e.sh" \
+            "cd ~/e2e-tests && ${WORKBOOKS:+WORKBOOKS='${WORKBOOKS}'} ./run-tofu-examples-e2e.sh" \
             2>&1 | tee "${ARTIFACT_DIR}/test-tofu.log"
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then echo "tofu: FAILED" >> "${ARTIFACT_DIR}/suite-status.txt"; fi

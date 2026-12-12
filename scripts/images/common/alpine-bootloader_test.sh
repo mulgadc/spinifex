@@ -1,5 +1,5 @@
 #!/bin/sh
-# rds-bootloader_test.sh — the boot loader block of both RDS setup.sh files puts
+# alpine-bootloader_test.sh — the boot loader block of every Alpine setup.sh puts
 # the serial console last and shortens the menu, for the aarch64 GRUB image and
 # the x86_64 extlinux image. The block runs against a fixture root, with its
 # absolute paths moved under it and grub-mkconfig replaced.
@@ -22,14 +22,14 @@ chmod +x "${WORK}/bin/grub-mkconfig"
 # Prints the block between the console comment and the done line, with every
 # /etc/ and /boot/ path moved under $1.
 extract_block() {
-    awk '/^# Bind \/dev\/console/{f=1} /^echo "\[rds-.*-setup\] done"/{f=0} f' "$2" |
+    awk '/^# Bind \/dev\/console/{f=1} /^echo "\[.*-setup\] done"/{f=0} f' "$2" |
         sed -e "s|/etc/|$1/etc/|g" -e "s|/boot/|$1/boot/|g"
 }
 
-for engine in rds-postgres rds-mariadb; do
+for engine in rds-postgres rds-mariadb ecs-agent eks-node; do
     setup="${SCRIPT_DIR}/../${engine}/setup.sh"
 
-    # aarch64 UEFI: the real /etc/default/grub of the Alpine 3.24.1 image.
+    # aarch64 UEFI: the /etc/default/grub of the Alpine aarch64 cloud image.
     root="${WORK}/${engine}-grub"
     mkdir -p "${root}/etc/default" "${root}/boot/grub"
     cat > "${root}/etc/default/grub" <<'EOF'
@@ -70,4 +70,4 @@ done
 if [ "${fails}" -ne 0 ]; then
     exit 1
 fi
-echo "PASS: rds-bootloader_test.sh"
+echo "PASS: alpine-bootloader_test.sh"

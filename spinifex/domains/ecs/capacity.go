@@ -17,7 +17,9 @@ import (
 
 const (
 	// defaultCapacityInstanceType is the EC2 type used when the caller omits one.
-	defaultCapacityInstanceType = "t3.small"
+	// defaultCapacityInstanceTypeARM replaces it on an arm64 node.
+	defaultCapacityInstanceType    = "t3.small"
+	defaultCapacityInstanceTypeARM = "t4g.small"
 
 	// defaultCapacityDiskSizeGiB is the container instance's root volume when the
 	// caller omits one, mirroring the 30 GiB the AWS ECS-optimized AMI declares.
@@ -76,7 +78,7 @@ func (s *Service) ProvisionCapacity(ctx context.Context, input *ProvisionCapacit
 	}
 	instanceType := input.InstanceType
 	if instanceType == "" {
-		instanceType = defaultCapacityInstanceType
+		instanceType = defaultCapacityType(s.deps.HostArchitecture)
 	}
 	count := input.Count
 	if count <= 0 {
@@ -116,7 +118,9 @@ func (s *Service) ProvisionCapacity(ctx context.Context, input *ProvisionCapacit
 		}
 		amiID, err = lookupECSGPUNodeAMI(ctx, s.deps.Images, accountID, vendor)
 	} else {
-		amiID, err = lookupECSNodeAMI(ctx, s.deps.Images, accountID)
+		// An unknown type keeps the unfiltered lookup; RunInstances refuses it.
+		arch, _ := instancetypes.DefaultArchitecture(instanceType)
+		amiID, err = lookupECSNodeAMI(ctx, s.deps.Images, accountID, arch)
 	}
 	if err != nil {
 		return nil, err
@@ -169,15 +173,27 @@ func (s *Service) ProvisionCapacity(ctx context.Context, input *ProvisionCapacit
 	return out, nil
 }
 
-// lookupECSNodeAMI resolves the spinifex-ecs-node AMI by the
+// defaultCapacityType is the default type of the handling node's architecture.
+// That node runs its own types, so no other node needs to be asked.
+func defaultCapacityType(hostArch string) string {
+	if hostArch == "arm64" {
+		return defaultCapacityInstanceTypeARM
+	}
+	return defaultCapacityInstanceType
+}
+
+// lookupECSNodeAMI resolves the spinifex-ecs-node AMI of arch by the
 // spinifex:managed-by=ecs tag rather than a brittle exact name. The newest
-// matching image (by CreationDate) wins.
-func lookupECSNodeAMI(ctx context.Context, amiSvc ecsImageResolver, accountID string) (string, error) {
+// matching image (by CreationDate) wins. An empty arch does not filter.
+func lookupECSNodeAMI(ctx context.Context, amiSvc ecsImageResolver, accountID, arch string) (string, error) {
 	filters := []*ec2.Filter{
 		{Name: aws.String("tag:" + tags.ManagedByKey), Values: aws.StringSlice([]string{tags.ManagedByECS})},
 	}
 	desc := fmt.Sprintf("tag:%s=%s", tags.ManagedByKey, tags.ManagedByECS)
-	return resolveNewestAMI(ctx, amiSvc, accountID, filters, true,
+	if arch != "" {
+		desc += ", architecture " + arch
+	}
+	return resolveNewestAMI(ctx, amiSvc, accountID, filters, arch, true,
 		"describe ecs AMI ("+desc+")", ErrECSNodeAMINotFound, desc,
 		"ecs: multiple AMIs match managed-by=ecs; using newest")
 }
@@ -191,19 +207,25 @@ func lookupECSGPUNodeAMI(ctx context.Context, amiSvc ecsImageResolver, accountID
 		{Name: aws.String("tag:" + tags.GPUVendorKey), Values: aws.StringSlice([]string{vendor})},
 	}
 	desc := fmt.Sprintf("tag:%s=%s, tag:%s=%s", tags.ManagedByKey, tags.ManagedByECS, tags.GPUVendorKey, vendor)
-	return resolveNewestAMI(ctx, amiSvc, accountID, filters, false,
+	return resolveNewestAMI(ctx, amiSvc, accountID, filters, "", false,
 		"describe ecs GPU node AMI ("+desc+")", ErrECSGPUNodeAMINotFound, desc,
 		"ecs: multiple GPU AMIs match managed-by=ecs+gpu-vendor; using newest")
 }
 
 // resolveNewestAMI runs DescribeImages with filters and returns the newest
-// (by CreationDate) matching image ID. describeErrCtx prefixes a DescribeImages
-// failure; notFoundDesc/warnMsg describe the filter for the not-found error and
-// the multi-match log line respectively.
-func resolveNewestAMI(ctx context.Context, amiSvc ecsImageResolver, accountID string, filters []*ec2.Filter, excludeGPUTagged bool, describeErrCtx string, notFound error, notFoundDesc, warnMsg string) (string, error) {
+// (by CreationDate) available image ID of arch; an empty arch does not filter.
+// describeErrCtx prefixes a DescribeImages failure; notFoundDesc/warnMsg
+// describe the filter for the not-found error and the multi-match log line.
+func resolveNewestAMI(ctx context.Context, amiSvc ecsImageResolver, accountID string, filters []*ec2.Filter, arch string, excludeGPUTagged bool, describeErrCtx string, notFound error, notFoundDesc, warnMsg string) (string, error) {
+	// A pending import cannot launch, so it must not displace an available one.
+	filters = append(filters, &ec2.Filter{Name: aws.String("state"), Values: aws.StringSlice([]string{ec2.ImageStateAvailable})})
 	out, err := amiSvc.DescribeImages(ctx, &ec2.DescribeImagesInput{Filters: filters}, accountID)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", describeErrCtx, err)
+	}
+	images := out.Images
+	if arch != "" {
+		images = awsami.OfArchitecture(images, arch)
 	}
 
 	// The GPU node AMI also carries managed-by=ecs, so the non-GPU lookup has to
@@ -212,7 +234,7 @@ func resolveNewestAMI(ctx context.Context, amiSvc ecsImageResolver, accountID st
 	if excludeGPUTagged {
 		excludeKey = tags.GPUVendorKey
 	}
-	newestID, newestCreated, matches := awsami.SelectNewestImage(out.Images, excludeKey)
+	newestID, newestCreated, matches := awsami.SelectNewestImage(images, excludeKey)
 	if newestID == "" {
 		return "", fmt.Errorf("%w (%s, account %s)", notFound, notFoundDesc, accountID)
 	}

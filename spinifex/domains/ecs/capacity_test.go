@@ -252,7 +252,7 @@ func TestLookupECSNodeAMI_ExcludesGPUTaggedAMI(t *testing.T) {
 		ecsGPUNodeImage("ami-ecs-gpu-newer", "2026-06-01T00:00:00.000Z"),
 	}}
 
-	got, err := lookupECSNodeAMI(context.Background(), images, testAccountID)
+	got, err := lookupECSNodeAMI(context.Background(), images, testAccountID, "")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-ecs", got, "newer gpu-vendor-tagged AMI must not hijack the plain lookup")
 }

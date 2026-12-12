@@ -589,3 +589,23 @@ func TestIsMIGType_WithGeneratedTypes(t *testing.T) {
 		assert.True(t, IsMIGType(name), "%s should be a MIG type", name)
 	}
 }
+
+// The terraform aws_ec2_instance_type data source reports "no matching EC2
+// Instance Type found" for a type that lacks any of these blocks. System types
+// are never described to a customer.
+func TestEveryTypeCarriesTheBlocksTerraformReads(t *testing.T) {
+	cpu := &mockCPU{vendorID: cpuid.Intel, family: 6, model: 143}
+	types := DetectAndGenerate(cpu, "x86_64", []GPUModel{NVIDIAa10g})
+	maps.Copy(types, GenerateMIGTypes([]MIGProfileSpec{{Name: "1g.10gb", MemoryMiB: 10240}}, "x86_64"))
+
+	for name, it := range types {
+		if IsSystemType(name) {
+			continue
+		}
+		assert.NotNil(t, it.EbsInfo, "%s EbsInfo", name)
+		assert.NotNil(t, it.NetworkInfo, "%s NetworkInfo", name)
+		assert.NotNil(t, it.PlacementGroupInfo, "%s PlacementGroupInfo", name)
+		assert.NotNil(t, it.ProcessorInfo, "%s ProcessorInfo", name)
+		assert.NotNil(t, it.VCpuInfo, "%s VCpuInfo", name)
+	}
+}

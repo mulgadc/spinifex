@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/rds"
 	"github.com/mulgadc/spinifex/internal/testkit"
+	ec2instanceapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/instance"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/nats-io/nats.go"
@@ -172,9 +173,18 @@ func dispatchQuery(action string) map[string]string {
 	return q
 }
 
-// One node, so the orderable action's capability probe early-exits on the first
-// frame instead of paying the gather's full three-second timeout.
-var testEnv = Env{ExpectedNodes: 1}
+// testEnv composes no instance-type availability. A test that reaches the
+// orderable catalog uses envFor, which reads the stubbed NATS.
+var testEnv = Env{}
+
+// envFor reads instance types from nc as the gateway does. With no node IDs the
+// gather stops at the first reply instead of its full timeout.
+func envFor(nc *nats.Conn, nodeIDs ...string) Env {
+	return Env{InstanceTypes: ec2instanceapi.InstanceTypeAvailability{
+		NATS:    nc,
+		NodeIDs: func() []string { return nodeIDs },
+	}}
+}
 
 // What is under test in this file is the action table and the XML envelope, not
 // the orchestration behind the subject, so the responder returns a fixed output.
@@ -225,7 +235,10 @@ func newStubbedNATS(t *testing.T) *nats.Conn {
 	// ErrNoResponders — Gather publishes and reads an inbox rather than
 	// requesting — so every dispatch over the table would pay its full timeout.
 	respondWith(t, nc, "ec2.DescribeInstanceTypes", &ec2.DescribeInstanceTypesOutput{
-		InstanceTypes: instanceTypeInfo("t3.micro", "t3.small", "t3.medium", "t3.large", "m5.large", "m5.xlarge"),
+		InstanceTypes: instanceTypeInfo("t3.micro", "t3.small", "t3.medium", "t3.large", "t3.xlarge", "t3.2xlarge",
+			"m5.large", "m5.xlarge", "m5.2xlarge", "m5.4xlarge",
+			"t4g.micro", "t4g.small", "t4g.medium", "t4g.large", "t4g.xlarge", "t4g.2xlarge",
+			"m7g.large", "m7g.xlarge", "m7g.2xlarge", "m7g.4xlarge"),
 	})
 	return nc
 }
@@ -260,7 +273,7 @@ func TestDispatch_EveryActionResolves(t *testing.T) {
 	for action := range actions {
 		t.Run(action, func(t *testing.T) {
 			t.Parallel()
-			body, err := Dispatch(t.Context(), action, "", dispatchQuery(action), nc, testCaller, testEnv)
+			body, err := Dispatch(t.Context(), action, "", dispatchQuery(action), nc, testCaller, envFor(nc))
 			if err == nil {
 				assert.NotEmpty(t, body, "a successful action must return an XML body")
 				return
@@ -280,7 +293,7 @@ func TestDispatch_LiveActionsAreNotPending(t *testing.T) {
 	t.Parallel()
 	nc := newStubbedNATS(t)
 	for _, action := range liveActions {
-		body, err := Dispatch(t.Context(), action, "", dispatchQuery(action), nc, testCaller, testEnv)
+		body, err := Dispatch(t.Context(), action, "", dispatchQuery(action), nc, testCaller, envFor(nc))
 		require.NoError(t, err, "action %q", action)
 		assert.Contains(t, string(body), "<"+action+"Result", "action %q", action)
 	}
@@ -371,7 +384,7 @@ func TestDispatch_AddTagsToResourceParsesTheTagList(t *testing.T) {
 		"ResourceName":   arn,
 		"Tags.Tag.1.Key": "env", "Tags.Tag.1.Value": "prod",
 		"Tags.Tag.2.Key": "team", "Tags.Tag.2.Value": "platform",
-	}, nc, testCaller, testEnv)
+	}, nc, testCaller, envFor(nc))
 	require.NoError(t, err)
 
 	got := <-requests
@@ -408,7 +421,7 @@ func TestDispatch_RemoveTagsFromResourceParsesMemberTagKeys(t *testing.T) {
 		"ResourceName":     rdsinstance.FormatARN(rdsinstance.ResourceKindDBInstance, "ap-southeast-2", testAccountID, "orders-db"),
 		"TagKeys.member.1": "env",
 		"TagKeys.member.2": "team",
-	}, nc, testCaller, testEnv)
+	}, nc, testCaller, envFor(nc))
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"env", "team"}, aws.StringValueSlice((<-requests).TagKeys))

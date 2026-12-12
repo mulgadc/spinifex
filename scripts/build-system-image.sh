@@ -64,6 +64,20 @@ source "$MANIFEST"
 # Default distro is alpine for backward compatibility
 DISTRO="${DISTRO:-alpine}"
 
+# The image is built for the host architecture: the guest's own package and
+# boot tools run in the libguestfs appliance, which has the host architecture.
+# A manifest lists the architectures it supports in ARCHES (default x86_64).
+HOST_ARCH="$(uname -m)"
+if [[ " ${ARCHES:-x86_64} " != *" ${HOST_ARCH} "* ]]; then
+    echo "ERROR: ${MANIFEST} does not build on ${HOST_ARCH} (manifest ARCHES: ${ARCHES:-x86_64})"
+    exit 1
+fi
+case "$HOST_ARCH" in
+    x86_64)  IMAGE_ARCH="x86_64" ;;
+    aarch64) IMAGE_ARCH="arm64" ;;
+    *) echo "ERROR: unsupported host architecture: ${HOST_ARCH}"; exit 1 ;;
+esac
+
 # Validate required manifest fields
 for field in IMAGE_NAME IMAGE_SIZE; do
     if [[ -z "${!field:-}" ]]; then
@@ -83,12 +97,18 @@ case "$DISTRO" in
             echo "ERROR: Manifest missing required field: ALPINE_VERSION"
             exit 1
         fi
-        SOURCE_IMAGE="generic_alpine-${ALPINE_VERSION}-x86_64-bios-cloudinit-r0.qcow2"
+        # Alpine publishes no BIOS image for aarch64; the arm64 guest boots UEFI.
+        if [[ "$HOST_ARCH" == "aarch64" ]]; then
+            SOURCE_IMAGE="generic_alpine-${ALPINE_VERSION}-aarch64-uefi-cloudinit-r0.qcow2"
+            BOOT_MODE="uefi"
+        else
+            SOURCE_IMAGE="generic_alpine-${ALPINE_VERSION}-x86_64-bios-cloudinit-r0.qcow2"
+            BOOT_MODE="bios"
+        fi
         SOURCE_URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/cloud/${SOURCE_IMAGE}"
         OUTPUT_IMAGE="${BUILD_DIR}/${IMAGE_NAME}-alpine.qcow2"
         OUTPUT_RAW="${BUILD_DIR}/${IMAGE_NAME}-alpine.raw"
         DISTRO_VERSION="${ALPINE_VERSION}"
-        BOOT_MODE="bios"
         ;;
     ubuntu)
         if [[ -z "${UBUNTU_VERSION:-}" ]]; then
@@ -113,7 +133,7 @@ esac
 import_ami() {
     echo "Importing as AMI..."
     rm -f "$OUTPUT_IMAGE"
-    local args=(--file "$OUTPUT_RAW" --distro "${DISTRO}" --version "${DISTRO_VERSION}" --arch x86_64 --boot-mode "${BOOT_MODE}")
+    local args=(--file "$OUTPUT_RAW" --distro "${DISTRO}" --version "${DISTRO_VERSION}" --arch "${IMAGE_ARCH}" --boot-mode "${BOOT_MODE}")
     if [[ -n "${AMI_NAME:-}" ]]; then
         args+=(--ami-name "$AMI_NAME")
     fi
@@ -151,7 +171,7 @@ if [[ "$DISTRO" == "alpine" ]] && ! command -v virt-sparsify &>/dev/null; then
     echo "ERROR: virt-sparsify not found. Install libguestfs-tools."
     exit 1
 fi
-if [[ "$DISTRO" == "ubuntu" ]] && ! command -v virt-resize &>/dev/null; then
+if [[ "$DISTRO" == "ubuntu" || "$BOOT_MODE" == "uefi" ]] && ! command -v virt-resize &>/dev/null; then
     echo "ERROR: virt-resize not found. Install libguestfs-tools."
     exit 1
 fi
@@ -241,7 +261,7 @@ cp "${BUILD_DIR}/${SOURCE_IMAGE}" "$OUTPUT_IMAGE"
 # Step 3: Resize to provide room for packages. Both paths grow the root
 # filesystem entirely inside the libguestfs appliance — no host loop/nbd device.
 echo "Resizing image to ${IMAGE_SIZE}..."
-if [[ "$DISTRO" == "alpine" ]]; then
+if [[ "$DISTRO" == "alpine" && "$BOOT_MODE" == "bios" ]]; then
     # Alpine cloud images have ext4 directly on the whole disk (no partition
     # table); grow the disk file then expand the fs from inside the appliance.
     qemu-img resize "$OUTPUT_IMAGE" "$IMAGE_SIZE"
@@ -249,12 +269,17 @@ if [[ "$DISTRO" == "alpine" ]]; then
         : e2fsck /dev/sda forceall:true \
         : resize2fs /dev/sda
 else
-    # Ubuntu images use a GPT partition table with the root fs on /dev/sda1;
-    # virt-resize expands the partition + fs into a fresh IMAGE_SIZE disk.
+    # GPT images: Ubuntu has root on /dev/sda1, the Alpine UEFI image has the
+    # EFI partition first and root on /dev/sda2. virt-resize expands the root
+    # partition + fs into a fresh IMAGE_SIZE disk.
+    ROOT_PART="/dev/sda1"
+    if [[ "$DISTRO" == "alpine" ]]; then
+        ROOT_PART="/dev/sda2"
+    fi
     RESIZED="${OUTPUT_IMAGE}.resized"
     rm -f "$RESIZED"
     qemu-img create -f qcow2 "$RESIZED" "$IMAGE_SIZE"
-    virt-resize --expand /dev/sda1 "$OUTPUT_IMAGE" "$RESIZED"
+    virt-resize --expand "$ROOT_PART" "$OUTPUT_IMAGE" "$RESIZED"
     mv -f "$RESIZED" "$OUTPUT_IMAGE"
 fi
 
@@ -407,11 +432,11 @@ else
         NAME_HINT=" \\\\\n    --ami-name ${AMI_NAME}"
     fi
     if [[ -n "${SYSTEM_TAG:-}" ]]; then
-        echo -e "    --distro ${DISTRO} --version ${DISTRO_VERSION} --arch x86_64 --boot-mode ${BOOT_MODE}${NAME_HINT} \\"
+        echo -e "    --distro ${DISTRO} --version ${DISTRO_VERSION} --arch ${IMAGE_ARCH} --boot-mode ${BOOT_MODE}${NAME_HINT} \\"
         _tag_line=""
         for _tag in ${SYSTEM_TAG}; do _tag_line="${_tag_line} --tag ${_tag}"; done
         echo "   ${_tag_line}"
     else
-        echo -e "    --distro ${DISTRO} --version ${DISTRO_VERSION} --arch x86_64 --boot-mode ${BOOT_MODE}${NAME_HINT}"
+        echo -e "    --distro ${DISTRO} --version ${DISTRO_VERSION} --arch ${IMAGE_ARCH} --boot-mode ${BOOT_MODE}${NAME_HINT}"
     fi
 fi

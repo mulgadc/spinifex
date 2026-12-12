@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -193,7 +194,7 @@ func TestOperatorQuery_GetVersion_JSONSuccess(t *testing.T) {
 	require.Equal(t, "application/json", resp.Header.Get("Content-Type"))
 	require.Empty(t, resp.Header.Get("X-Amzn-Requestid"))
 	require.JSONEq(t,
-		`{"version":"v9.9.9-test","commit":"abc1234","os":"linux","arch":"amd64","license":"open-source"}`,
+		`{"version":"v9.9.9-test","commit":"abc1234","os":"linux","arch":"`+runtime.GOARCH+`","license":"open-source"}`,
 		opBody(t, resp))
 }
 

@@ -12,12 +12,27 @@ import (
 // db.* is a naming facade, not a second sizing table: every entry resolves
 // through the platform's instance-type definitions.
 var dbInstanceClasses = map[string]string{
-	"db.t3.micro":  "t3.micro",
-	"db.t3.small":  "t3.small",
-	"db.t3.medium": "t3.medium",
-	"db.t3.large":  "t3.large",
-	"db.m5.large":  "m5.large",
-	"db.m5.xlarge": "m5.xlarge",
+	"db.t3.micro":   "t3.micro",
+	"db.t3.small":   "t3.small",
+	"db.t3.medium":  "t3.medium",
+	"db.t3.large":   "t3.large",
+	"db.t3.xlarge":  "t3.xlarge",
+	"db.t3.2xlarge": "t3.2xlarge",
+	"db.m5.large":   "m5.large",
+	"db.m5.xlarge":  "m5.xlarge",
+	"db.m5.2xlarge": "m5.2xlarge",
+	"db.m5.4xlarge": "m5.4xlarge",
+
+	"db.t4g.micro":   "t4g.micro",
+	"db.t4g.small":   "t4g.small",
+	"db.t4g.medium":  "t4g.medium",
+	"db.t4g.large":   "t4g.large",
+	"db.t4g.xlarge":  "t4g.xlarge",
+	"db.t4g.2xlarge": "t4g.2xlarge",
+	"db.m7g.large":   "m7g.large",
+	"db.m7g.xlarge":  "m7g.xlarge",
+	"db.m7g.2xlarge": "m7g.2xlarge",
+	"db.m7g.4xlarge": "m7g.4xlarge",
 }
 
 // InstanceTypes is the narrow EC2 fact this package needs: an instance type's

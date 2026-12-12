@@ -91,7 +91,12 @@ MANIFEST="$TMP/test.conf"
 echo 'IMAGE_NAME=testimg' > "$MANIFEST"
 mkdir -p "$SYSTEM_IMAGE_BUILD_DIR/testimg-image-build"
 RAW="$SYSTEM_IMAGE_BUILD_DIR/testimg-image-build/testimg-alpine.raw"
-LIVE=system-ami/testimg-x86_64.qcow2
+# The publish names the object for the host architecture.
+case "$(uname -m)" in
+    aarch64) ARCH=arm64 ;;
+    *) ARCH=x86_64 ;;
+esac
+LIVE="system-ami/testimg-${ARCH}.qcow2"
 
 # reset <case> — an empty bucket and log for one case.
 reset() {
@@ -124,16 +129,16 @@ fi
 
 # --- Live object: archive under the stamp and live hash, then upload in order ---
 publish image-b 20261211T000100Z || true
-key="$BUCKET_DIR/system-ami/archive/testimg-x86_64-20261211T000100Z-$(hash_of image-a | cut -c1-12).qcow2"
+key="$BUCKET_DIR/system-ami/archive/testimg-${ARCH}-20261211T000100Z-$(hash_of image-a | cut -c1-12).qcow2"
 if [[ -f "$key" && "$(cat "$key")" == image-a ]] \
-    && (cd "$(dirname "$key")" && sha256sum -c --quiet <(sed "s|testimg-x86_64.qcow2|$(basename "$key")|" "$key.sha256"))
+    && (cd "$(dirname "$key")" && sha256sum -c --quiet <(sed "s|testimg-${ARCH}.qcow2|$(basename "$key")|" "$key.sha256"))
 then
     pass "the live pair is archived under its stamp and hash, and the archive verifies"
 else
     fail "the live pair is archived under its stamp and hash, and the archive verifies"; cat "$TMP/out"
 fi
 order="$(grep -E '^(COPY|PUT) ' "$STUB_LOG" | tail -4 | sed 's|archive/.*\.qcow2|archive|' | tr '\n' '|')"
-if [[ "$order" == "COPY system-ami/archive|COPY system-ami/archive.sha256|PUT system-ami/testimg-x86_64.qcow2|PUT system-ami/testimg-x86_64.qcow2.sha256|" ]]; then
+if [[ "$order" == "COPY system-ami/archive|COPY system-ami/archive.sha256|PUT system-ami/testimg-${ARCH}.qcow2|PUT system-ami/testimg-${ARCH}.qcow2.sha256|" ]]; then
     pass "the archive runs before the image upload, and the image before its checksum"
 else
     fail "the archive runs before the image upload, and the image before its checksum: $order"
@@ -154,7 +159,7 @@ fi
 reset retry
 publish image-a 20261211T000000Z
 STUB_FAIL_SHA_PUT=1 publish image-b 20261211T000100Z || true
-key="$BUCKET_DIR/system-ami/archive/testimg-x86_64-20261211T000100Z-$(hash_of image-a | cut -c1-12).qcow2"
+key="$BUCKET_DIR/system-ami/archive/testimg-${ARCH}-20261211T000100Z-$(hash_of image-a | cut -c1-12).qcow2"
 mark="$(wc -l < "$STUB_LOG")"
 if publish image-b 20261211T000100Z; then
     fail "a retry in the same second stops the publish"

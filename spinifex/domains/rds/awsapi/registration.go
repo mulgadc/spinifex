@@ -21,12 +21,18 @@ type Quota interface {
 	EnforceRDSInstances(ctx context.Context, nc *nats.Conn, accountID string, want int) error
 }
 
+// InstanceTypes is the EC2 fact the class catalog needs: the instance types
+// one or more nodes run. No answer from any node is an error.
+type InstanceTypes interface {
+	RunningTypes(ctx context.Context) (map[string]bool, error)
+}
+
 // Deps are the composed capabilities the RDS control plane dispatches to. A
 // nil NATS connection answers every action with ServerInternal and a nil Quota
 // skips the DB-instance cap.
 type Deps struct {
 	NATS          *nats.Conn
-	ExpectedNodes int
+	InstanceTypes InstanceTypes
 	Quota         Quota
 }
 
@@ -102,7 +108,7 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 		return errors.New(awserrors.ErrorServerInternal)
 	}
 
-	env := Env{ExpectedNodes: d.ExpectedNodes}
+	env := Env{InstanceTypes: d.InstanceTypes}
 	if d.Quota != nil {
 		env.QuotaCheck = func(ctx context.Context, accountID string, want int) error {
 			return d.Quota.EnforceRDSInstances(ctx, d.NATS, accountID, want)

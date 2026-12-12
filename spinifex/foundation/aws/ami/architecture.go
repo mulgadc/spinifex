@@ -19,12 +19,12 @@ func Architecture(img *ec2.Image) string {
 	}
 }
 
-// OfArchitecture returns the images of arch, in their original order. It
-// filters after the query because the stored value is the import's own spelling.
+// OfArchitecture returns the images of arch that can boot, in their original
+// order. QEMU has no BIOS on arm64, so an arm64 image marked bios is skipped.
 func OfArchitecture(images []*ec2.Image, arch string) []*ec2.Image {
 	out := make([]*ec2.Image, 0, len(images))
 	for _, img := range images {
-		if img != nil && Architecture(img) == arch {
+		if img != nil && Architecture(img) == arch && (arch != "arm64" || aws.StringValue(img.BootMode) != "bios") {
 			out = append(out, img)
 		}
 	}

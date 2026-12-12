@@ -45,3 +45,20 @@ func TestOfArchitectureKeepsOnlyTheImagesOfTheArchitecture(t *testing.T) {
 	assert.Equal(t, []string{"ami-aarch64", "ami-arm64"}, ids(OfArchitecture(images, "arm64")))
 	assert.Equal(t, []string{"ami-legacy", "ami-x86"}, ids(OfArchitecture(images, "x86_64")))
 }
+
+func TestOfArchitectureSkipsAnArm64ImageMarkedBIOS(t *testing.T) {
+	t.Parallel()
+	images := []*ec2.Image{
+		{ImageId: aws.String("ami-arm-bios"), Architecture: aws.String("arm64"), BootMode: aws.String("bios")},
+		{ImageId: aws.String("ami-arm-uefi"), Architecture: aws.String("arm64"), BootMode: aws.String("uefi")},
+		{ImageId: aws.String("ami-x86-bios"), Architecture: aws.String("x86_64"), BootMode: aws.String("bios")},
+	}
+	arm := OfArchitecture(images, "arm64")
+	if assert.Len(t, arm, 1) {
+		assert.Equal(t, "ami-arm-uefi", aws.StringValue(arm[0].ImageId))
+	}
+	x86 := OfArchitecture(images, "x86_64")
+	if assert.Len(t, x86, 1) {
+		assert.Equal(t, "ami-x86-bios", aws.StringValue(x86[0].ImageId))
+	}
+}

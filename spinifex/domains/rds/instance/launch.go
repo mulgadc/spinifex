@@ -567,11 +567,7 @@ func resolveEngineAMI(ctx context.Context, amiSvc launchAMIResolver, engine, ver
 	if out == nil {
 		return "", engineAMINotFound(engine, version, arch)
 	}
-	// The arm64 engine image boots only with UEFI, so a build marked bios is skipped.
 	images := awsami.OfArchitecture(out.Images, arch)
-	if arch == "arm64" {
-		images = slices.DeleteFunc(images, func(img *ec2.Image) bool { return aws.StringValue(img.BootMode) == "bios" })
-	}
 
 	// Several builds of one engine version can be registered; select the most
 	// recently imported usable image. A GPU engine build carries the same engine

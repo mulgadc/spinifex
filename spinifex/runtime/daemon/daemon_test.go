@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"maps"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -15,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"

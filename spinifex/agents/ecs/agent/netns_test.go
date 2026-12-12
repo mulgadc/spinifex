@@ -181,7 +181,7 @@ func TestNetns_DHCPStepPerPlatform(t *testing.T) {
 			// Ubuntu ships no udhcpc at all — the case that broke awsvpc tasks.
 			name:    "ubuntu: no udhcpc, falls back to dhcpcd",
 			present: map[string]bool{"dhcpcd": true},
-			want:    "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -4 -L -t 20 eth1",
+			want:    "nsenter --net=/var/run/netns/ecs-t-001 unshare --mount --propagation private sh -c " + dhcpcdIsolated + " sh eth1",
 		},
 		{
 			// Debian/Ubuntu busybox ships the applet without the script, so
@@ -189,7 +189,7 @@ func TestNetns_DHCPStepPerPlatform(t *testing.T) {
 			name:     "udhcpc present but config script missing: still dhcpcd",
 			present:  map[string]bool{"udhcpc": true, "dhcpcd": true},
 			scriptOK: false,
-			want:     "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -4 -L -t 20 eth1",
+			want:     "nsenter --net=/var/run/netns/ecs-t-001 unshare --mount --propagation private sh -c " + dhcpcdIsolated + " sh eth1",
 		},
 		{
 			name:    "neither client: explicit error, not a silent bad command",
@@ -215,6 +215,25 @@ func TestNetns_DHCPStepPerPlatform(t *testing.T) {
 				t.Errorf("want %q, got %q", tc.want, joined)
 			}
 		})
+	}
+}
+
+// Two tasks can get the same interface name in turn. dhcpcd keys its control
+// socket and lease file by that name, so each run needs its own state dirs, or
+// the second run becomes a control command to the first and leases nothing.
+func TestNetns_DHCPCDStateIsPrivatePerRun(t *testing.T) {
+	mountRun := strings.Index(dhcpcdIsolated, "mount -t tmpfs")
+	execAt := strings.Index(dhcpcdIsolated, "exec dhcpcd")
+	if mountRun < 0 || execAt < mountRun {
+		t.Fatalf("dhcpcd must start after its state dirs are remounted:\n%s", dhcpcdIsolated)
+	}
+	for _, dir := range []string{"/run/dhcpcd", "/var/lib/dhcpcd"} {
+		if !strings.Contains(dhcpcdIsolated, dir) {
+			t.Errorf("state dir %s is not made private", dir)
+		}
+	}
+	if !strings.Contains(dhcpcdIsolated, " -L ") {
+		t.Error("dhcpcd must not fall back to a link-local address")
 	}
 }
 

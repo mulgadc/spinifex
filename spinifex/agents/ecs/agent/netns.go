@@ -84,14 +84,19 @@ func (n *taskNetns) dhcpStep(name, iface string) ([]string, error) {
 	if _, err := n.lookPath("udhcpc"); err == nil && n.fileIsExec(udhcpcScript) {
 		return inNetns(name, "udhcpc", "-i", iface, "-q", "-n"), nil
 	}
-	// A freed slot is reused, so the per-name lease file can belong to an old
-	// task. -L stops dhcpcd from settling on a link-local address while the
-	// NAK of that stale lease and the new offer are still in progress.
+	// dhcpcd keys its socket and lease by interface name, and a freed slot is
+	// reused, so a fresh tmpfs per run stops a new task talking to an old
+	// task's dhcpcd. -L makes a missing lease fail instead of going link-local.
 	if _, err := n.lookPath("dhcpcd"); err == nil {
-		return inNetns(name, "dhcpcd", "-q", "-1", "-4", "-L", "-t", "20", iface), nil
+		return inNetns(name, "unshare", "--mount", "--propagation", "private", "sh", "-c", dhcpcdIsolated, "sh", iface), nil
 	}
 	return nil, fmt.Errorf("no DHCP client for %s: need udhcpc (with %s) or dhcpcd", iface, udhcpcScript)
 }
+
+// dhcpcdIsolated runs dhcpcd for interface $1 with private state directories.
+const dhcpcdIsolated = `set -e
+for d in /run/dhcpcd /var/lib/dhcpcd; do mkdir -p "$d"; mount -t tmpfs tmpfs "$d"; done
+exec dhcpcd -q -1 -4 -L -t 20 "$1"`
 
 func netnsName(taskID string) string { return "ecs-" + taskID }
 

@@ -47,7 +47,7 @@ func (d *Daemon) buildECSServiceDeps() ecsdomain.Deps {
 	// to have responders. A daemon that started first got one attempt, failed
 	// it, and had capacity provisioning off for the life of the process with no
 	// symptom but a 500 from ProvisionCapacity.
-	iamSvc, iamErr := initServiceWithRetry("ECS IAM service", func() (*iamdomain.IAMServiceImpl, error) {
+	iamSvc, iamErr := initServiceWithRetry(d.runCtx(), "ECS IAM service", func() (*iamdomain.IAMServiceImpl, error) {
 		return iamdomain.NewIAMServiceImpl(d.ctx, d.natsConn, masterKey)
 	})
 	if iamErr != nil {

@@ -1,4 +1,4 @@
-# spinifex-unit-version: 4
+# spinifex-unit-version: 5
 [Unit]
 Description=Spinifex Predastore (S3-compatible Object Storage)
 PartOf=spinifex.target
@@ -18,10 +18,10 @@ ExecStartPre=/var/lib/spinifex/wait-for-nats.sh
 ExecStart=/usr/local/bin/spx service predastore start
 Restart=on-failure
 RestartSec=5
-# Bounds predastore's own graceful stop. viperblock's WAL flush writes into
-# predastore, but After= already stops viperblock first (within its own 150s
-# budget); this is the backstop if that ordering is ever bypassed.
-TimeoutStopSec=30
+# A stop during startup waits for the meta snapshot restore, which cannot be
+# cancelled and took up to 80s on a 4-node cluster. 120s lets it finish and
+# exit rather than be killed mid-restore.
+TimeoutStopSec=120
 OOMScoreAdjust=-500
 # The most memory-hungry infra service. Page cache from shard writes is charged
 # here, so reclaim at High under sustained writes is expected;

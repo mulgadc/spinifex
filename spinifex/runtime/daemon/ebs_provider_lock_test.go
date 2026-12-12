@@ -179,7 +179,7 @@ func TestClaimEBSProvider_ConcurrentDifferentProvidersLeaveOneKeyAndOneRefusal(t
 func TestInitServiceWithRetry_PermanentErrorNotRetried(t *testing.T) {
 	stubInitRetrySleep(t)
 	calls := 0
-	_, err := initServiceWithRetry("svc", func() (int, error) {
+	_, err := initServiceWithRetry(context.Background(), "svc", func() (int, error) {
 		calls++
 		if calls > 1 {
 			t.Fatal("a permanent error was retried")
@@ -195,7 +195,7 @@ func TestInitServiceWithRetry_PermanentErrorNotRetried(t *testing.T) {
 func TestDaemonClaimEBSProvider_MismatchRefusesWithoutRetry(t *testing.T) {
 	ns, _, _ := testutil.StartTestJetStream(t)
 	prev := initRetrySleep
-	initRetrySleep = func(time.Duration) { t.Fatal("a mismatch was retried") }
+	initRetrySleep = func(context.Context, time.Duration) bool { t.Fatal("a mismatch was retried"); return false }
 	t.Cleanup(func() { initRetrySleep = prev })
 
 	first := &Daemon{node: "node1", config: &config.Config{EBS: config.EBSConfig{Provider: config.EBSProviderQEMUNBD}}, jsManager: newLockManager(t, ns.ClientURL())}
@@ -217,9 +217,10 @@ func TestDaemonClaimEBSProvider_RetriesUntilBucketOpens(t *testing.T) {
 
 	sleeps := 0
 	prev := initRetrySleep
-	initRetrySleep = func(time.Duration) {
+	initRetrySleep = func(context.Context, time.Duration) bool {
 		sleeps++
 		m.clusterConfig = bucket
+		return true
 	}
 	t.Cleanup(func() { initRetrySleep = prev })
 

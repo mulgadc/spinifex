@@ -600,7 +600,9 @@ func TestS7_CustomerAttachedENISurvivesTerminateAndOrphanReaper(t *testing.T) {
 // pool. AttachNetworkInterface must attach as for a VM, not fail internally.
 func TestHandleAttachNetworkInterface_ContainerGuestAttaches(t *testing.T) {
 	f := newENIHotPlugFixture(t)
-	guest := &vm.VM{ID: "i-gb10-test", InstanceType: "gb10.small", Status: vm.StateRunning}
+	// The slot pool a container launch fills.
+	guest := &vm.VM{ID: "i-gb10-test", InstanceType: "gb10.small", Status: vm.StateRunning,
+		ENIRequests: vm.ENIRequests{AvailableSlots: []int{1, 2}, AttachedByENIID: map[string]int{}}}
 	f.daemon.vmMgr.Insert(guest)
 
 	cmd := ec2v1.EC2InstanceCommand{

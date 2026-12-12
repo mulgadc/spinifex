@@ -26,7 +26,7 @@ func (f *fakeNetRunner) Run(name string, args ...string) (string, error) {
 	if f.failOn != "" && strings.Contains(joined, f.failOn) {
 		return "", errors.New("boom: " + joined)
 	}
-	if name == "ip" && len(args) >= 2 && args[0] == "-o" && args[1] == "link" {
+	if strings.HasSuffix(joined, "ip -o link") {
 		return f.linkOut, nil
 	}
 	return "", nil
@@ -105,13 +105,13 @@ func TestNetns_SetupSequence(t *testing.T) {
 	want := []string{
 		"ip netns add ecs-t-001",
 		"ip link set eth1 netns ecs-t-001",
-		"ip -n ecs-t-001 link set lo up",
-		"ip -n ecs-t-001 link set eth1 up",
-		"ip netns exec ecs-t-001 udhcpc -i eth1 -q -n",
+		"nsenter --net=/var/run/netns/ecs-t-001 ip link set lo up",
+		"nsenter --net=/var/run/netns/ecs-t-001 ip link set eth1 up",
+		"nsenter --net=/var/run/netns/ecs-t-001 udhcpc -i eth1 -q -n",
 		"ip link add " + hostVeth + " type veth peer name ecsc0 netns ecs-t-001",
 		"ip addr add " + hostIP + "/30 dev " + hostVeth,
-		"ip -n ecs-t-001 addr add " + taskIP + "/30 dev ecsc0",
-		"ip -n ecs-t-001 route add 169.254.170.2/32 via " + hostIP,
+		"nsenter --net=/var/run/netns/ecs-t-001 ip addr add " + taskIP + "/30 dev ecsc0",
+		"nsenter --net=/var/run/netns/ecs-t-001 ip route add 169.254.170.2/32 via " + hostIP,
 	}
 	for _, w := range want {
 		if !f.sawAny(w) {
@@ -175,13 +175,13 @@ func TestNetns_DHCPStepPerPlatform(t *testing.T) {
 			name:     "alpine: udhcpc with its config script",
 			present:  map[string]bool{"udhcpc": true, "dhcpcd": true},
 			scriptOK: true,
-			want:     "ip netns exec ecs-t-001 udhcpc -i eth1 -q -n",
+			want:     "nsenter --net=/var/run/netns/ecs-t-001 udhcpc -i eth1 -q -n",
 		},
 		{
 			// Ubuntu ships no udhcpc at all — the case that broke awsvpc tasks.
 			name:    "ubuntu: no udhcpc, falls back to dhcpcd",
 			present: map[string]bool{"dhcpcd": true},
-			want:    "ip netns exec ecs-t-001 dhcpcd -q -1 -t 20 eth1",
+			want:    "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -t 20 eth1",
 		},
 		{
 			// Debian/Ubuntu busybox ships the applet without the script, so
@@ -189,7 +189,7 @@ func TestNetns_DHCPStepPerPlatform(t *testing.T) {
 			name:     "udhcpc present but config script missing: still dhcpcd",
 			present:  map[string]bool{"udhcpc": true, "dhcpcd": true},
 			scriptOK: false,
-			want:     "ip netns exec ecs-t-001 dhcpcd -q -1 -t 20 eth1",
+			want:     "nsenter --net=/var/run/netns/ecs-t-001 dhcpcd -q -1 -t 20 eth1",
 		},
 		{
 			name:    "neither client: explicit error, not a silent bad command",
@@ -232,13 +232,31 @@ func TestNetns_SetupTearsDownWhenNoDHCPClient(t *testing.T) {
 	}
 }
 
-func TestNetns_Teardown(t *testing.T) {
-	f := &fakeNetRunner{}
+// On a container guest the task ENI is a veth, which a netns delete destroys;
+// the ENI must go back to the host netns first, and lo and the credential veth stay.
+func TestNetns_TeardownReturnsENIBeforeDelete(t *testing.T) {
+	f := &fakeNetRunner{linkOut: `1: lo: <LOOPBACK,UP> mtu 65536 ... link/loopback 00:00:00:00:00:00 ...
+2: ecsc0@if9: <BROADCAST,UP> mtu 1500 ... link/ether 0a:00:00:00:00:01 ...
+3: eth1@if7: <BROADCAST,UP> mtu 9000 ... link/ether 52:54:00:de:ad:01 ...`}
 	n := newTestNetns(f)
 	if err := n.Teardown("t-001"); err != nil {
 		t.Fatalf("teardown: %v", err)
 	}
-	if !f.sawAny("ip netns del ecs-t-001") {
-		t.Errorf("expected netns del, got %v", f.joined())
+	calls := f.joined()
+	move := "nsenter --net=/var/run/netns/ecs-t-001 ip link set eth1 netns 1"
+	moveAt, delAt := -1, -1
+	for i, c := range calls {
+		switch c {
+		case move:
+			moveAt = i
+		case "ip netns del ecs-t-001":
+			delAt = i
+		}
+		if strings.Contains(c, "set lo netns") || strings.Contains(c, "set ecsc0 netns") {
+			t.Errorf("moved a link that is not a task ENI: %q", c)
+		}
+	}
+	if moveAt < 0 || delAt < 0 || moveAt > delAt {
+		t.Errorf("want %q before the netns delete, got %v", move, calls)
 	}
 }

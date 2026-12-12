@@ -35,6 +35,9 @@ func eniSlotFromDeviceID(qdevID string) (slot int, ok bool) {
 // excluded. Returns an error if QMP is unavailable so the reconciler can skip
 // the instance rather than treat an empty list as "no devices".
 func (m *Manager) ListLiveENIDevices(instance *VM) (map[int]string, error) {
+	if instance != nil && isContainer(instance) {
+		return containerLiveENILinks(instance), nil
+	}
 	if instance == nil || instance.QMPClient == nil {
 		return nil, fmt.Errorf("%w: instance %v", ErrQMPUnavailable, instanceID(instance))
 	}
@@ -61,6 +64,12 @@ func (m *Manager) AdoptENISlot(instance *VM, eniID string, slot int) {
 	}
 	instance.ENIRequests.Mu.Lock()
 	defer instance.ENIRequests.Mu.Unlock()
+	adoptENISlotLocked(instance, eniID, slot)
+}
+
+// adoptENISlotLocked is AdoptENISlot for a caller that holds
+// instance.ENIRequests.Mu.
+func adoptENISlotLocked(instance *VM, eniID string, slot int) {
 	if instance.ENIRequests.AttachedByENIID == nil {
 		instance.ENIRequests.AttachedByENIID = make(map[string]int)
 	}
@@ -100,6 +109,10 @@ func (m *Manager) ReleaseENISlot(instance *VM, eniID string) {
 func (m *Manager) RemoveENIDeviceBySlot(instance *VM, slot int) error {
 	if instance == nil {
 		return ErrInstanceNotFound
+	}
+	if isContainer(instance) {
+		m.removeContainerENILinkBySlot(instance, slot)
+		return nil
 	}
 	if instance.QMPClient == nil {
 		return fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)

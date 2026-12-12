@@ -173,11 +173,54 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 		if !r.isStale(rec, at) {
 			return false
 		}
+		if vm.IsContainer(instance) && rec.AttachmentStatus == "attached" && slot > 0 {
+			return r.replug(instance, rec, slot)
+		}
 		slog.Info("eni-reconciler: KV attached but device absent, detaching", "instanceId", instance.ID, "eniId", eniID, "slot", slot)
 		return r.finalizeDetached(instance, rec)
 
 	default:
 		return false
+	}
+}
+
+// replug restores the link of a container guest's attached ENI in its slot.
+// A container guest loses the link when its namespace goes, which ends no
+// attachment on AWS.
+func (r *eniReconciler) replug(instance *vm.VM, rec *ec2vpc.ENIRecord, slot int) bool {
+	claim := func() bool {
+		return r.writeIf(instance, rec, "re-plug claim", func(stored *ec2vpc.ENIRecord) { stored.AttachmentStateAt = r.now() })
+	}
+	slog.Info("eni-reconciler: KV attached but link absent, re-plugging", "instanceId", instance.ID, "eniId", rec.NetworkInterfaceId, "slot", slot)
+	err := r.vmMgr.ReplugENIIf(context.Background(), instance, rec.NetworkInterfaceId, rec.MacAddress, slot, claim)
+	if errors.Is(err, vm.ErrENIAttachmentChanged) {
+		return false
+	}
+	if err != nil {
+		slog.Warn("eni-reconciler: re-plug failed", "instanceId", instance.ID, "eniId", rec.NetworkInterfaceId, "err", err)
+		return false
+	}
+	return true
+}
+
+// attachedENISlots reads the hot-plugged ENIs the VPC records show attached
+// to an instance, as ENI ID -> slot.
+func (d *Daemon) attachedENISlots() func(*vm.VM) (map[string]int, error) {
+	return func(instance *vm.VM) (map[string]int, error) {
+		if d.vpcService == nil {
+			return nil, nil
+		}
+		recs, err := d.vpcService.ListInstanceENIs(instance.AccountID, instance.ID)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]int)
+		for _, rec := range recs {
+			if rec.AttachmentStatus == "attached" && rec.HotPlugSlot > 0 {
+				out[rec.NetworkInterfaceId] = rec.HotPlugSlot
+			}
+		}
+		return out, nil
 	}
 }
 

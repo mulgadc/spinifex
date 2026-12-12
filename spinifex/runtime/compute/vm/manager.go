@@ -83,6 +83,10 @@ type Deps struct {
 	// behavior); production uses 15s.
 	DeviceDeletedTimeout time.Duration
 
+	// AttachedENISlots returns ENI ID -> slot for each hot-plugged ENI the
+	// VPC records show attached to instance. Nil means none.
+	AttachedENISlots func(*VM) (map[string]int, error)
+
 	// ContainerPollInterval is how often a container guest's unit is read to
 	// see that it stopped. Zero means 2s.
 	ContainerPollInterval time.Duration

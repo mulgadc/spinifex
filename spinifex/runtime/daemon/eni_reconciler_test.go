@@ -79,6 +79,30 @@ func TestENIReconciler_AttachedAbsent_Detaches(t *testing.T) {
 	assert.Equal(t, 0, rec.HotPlugSlot)
 }
 
+// Row 2 on a container guest: the link goes with the guest's namespace, which
+// ends no attachment, so the reconciler restores it in the recorded slot.
+func TestENIReconciler_ContainerAttachedAbsent_Replugs(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	f.vmInst.InstanceType = "gb10.small"
+	f.vmInst.QMPClient = nil
+	seedAttached(t, f, "attached", 2, time.Minute, false, false)
+	before := eniStatus(t, f).AttachmentStateAt
+
+	reaped, err := r.Sweep(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, reaped)
+	rec := eniStatus(t, f)
+	assert.Equal(t, "in-use", rec.Status)
+	assert.Equal(t, "attached", rec.AttachmentStatus)
+	assert.Equal(t, 2, rec.HotPlugSlot)
+	assert.True(t, rec.AttachmentStateAt.After(before), "the re-plug claims the record")
+	assert.Equal(t, 2, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID))
+
+	slots, err := f.daemon.attachedENISlots()(f.vmInst)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{f.eniID: 2}, slots)
+}
+
 // Row 3: attach interrupted, device made it → finish to attached.
 func TestENIReconciler_AttachingPresent_Completes(t *testing.T) {
 	f, r := newReconcilerFixture(t)

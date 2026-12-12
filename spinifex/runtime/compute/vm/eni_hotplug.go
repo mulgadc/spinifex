@@ -50,6 +50,9 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 		return HotPlugENIResult{}, fmt.Errorf("%w: cannot hot-plug ENI on instance %s in state %s",
 			ErrInvalidTransition, instance.ID, status)
 	}
+	if isContainer(instance) {
+		return m.hotPlugContainerENI(ctx, instance, eniID, mac)
+	}
 	if instance.QMPClient == nil {
 		return HotPlugENIResult{}, fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)
 	}
@@ -162,6 +165,9 @@ func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string
 	if status := m.Status(instance); status != StateRunning {
 		return fmt.Errorf("%w: cannot hot-unplug ENI from instance %s in state %s",
 			ErrInvalidTransition, instance.ID, status)
+	}
+	if isContainer(instance) {
+		return m.hotUnplugContainerENI(ctx, instance, eniID, holds)
 	}
 	if instance.QMPClient == nil {
 		return fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)

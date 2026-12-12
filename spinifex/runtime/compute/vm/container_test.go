@@ -97,6 +97,8 @@ type fakeVethPlumber struct {
 	mu      sync.Mutex
 	veths   []string
 	vethErr error
+	moves   []string
+	moveErr error
 }
 
 var _ VethPlumber = (*fakeVethPlumber)(nil)
@@ -106,6 +108,13 @@ func (p *fakeVethPlumber) SetupVeth(spec TapSpec, peer string) error {
 	defer p.mu.Unlock()
 	p.veths = append(p.veths, spec.Name+" "+spec.Bridge+" "+peer)
 	return p.vethErr
+}
+
+func (p *fakeVethPlumber) MoveLinkToNetns(link, netns, name, mac string, mtu int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.moves = append(p.moves, fmt.Sprintf("%s %s %s %s %d", link, netns, name, mac, mtu))
+	return p.moveErr
 }
 
 const containerID = "i-0c0ffee000000001"

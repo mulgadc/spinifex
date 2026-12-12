@@ -74,6 +74,22 @@ func (p *OVSPlumber) SetupVeth(spec vm.TapSpec, peer string) error {
 	return bringUpAndAttach(spec)
 }
 
+// MoveLinkToNetns moves link into the named namespace under /run/netns and
+// renames it there, with the given MAC and MTU.
+func (p *OVSPlumber) MoveLinkToNetns(link, netns, name, mac string, mtu int) error {
+	if out, err := hostcommand.SudoCommand("ip", "link", "set", link, "netns", netns).CombinedOutput(); err != nil {
+		return fmt.Errorf("move %s into %s: %s: %w", link, netns, strings.TrimSpace(string(out)), err)
+	}
+	args := []string{"-n", netns, "link", "set", link, "name", name, "address", mac}
+	if mtu > 0 {
+		args = append(args, "mtu", strconv.Itoa(mtu))
+	}
+	if out, err := hostcommand.SudoCommand("ip", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("rename %s in %s: %s: %w", link, netns, strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
 // removeStaleLink drops a port and link left by an earlier launch. OVS
 // conf.db survives reboot but kernel links don't, and --may-exist would keep
 // stale external_ids.

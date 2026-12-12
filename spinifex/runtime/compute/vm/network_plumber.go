@@ -78,4 +78,7 @@ type NetworkPlumber interface {
 // the guest's network namespace by the root-run guest steps.
 type VethPlumber interface {
 	SetupVeth(spec TapSpec, peer string) error
+	// MoveLinkToNetns moves link into the named network namespace and renames
+	// it name, with the given MAC and MTU. The link stays down.
+	MoveLinkToNetns(link, netns, name, mac string, mtu int) error
 }

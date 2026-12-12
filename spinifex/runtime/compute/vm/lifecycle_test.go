@@ -1281,7 +1281,7 @@ func startWorkingQMPListener(t *testing.T) (string, func()) {
 					if err := dec.Decode(&cmd); err != nil {
 						return
 					}
-					if _, err := c.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+					if _, err := c.Write(qmpEmptyReply(cmd["id"])); err != nil {
 						return
 					}
 				}
@@ -1401,7 +1401,7 @@ func serveSingleClientQMPConn(conn net.Conn) {
 		if err := dec.Decode(&cmd); err != nil {
 			return
 		}
-		if _, err := conn.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+		if _, err := conn.Write(qmpEmptyReply(cmd["id"])); err != nil {
 			return
 		}
 	}
@@ -1556,7 +1556,7 @@ func serveQMPConn(c net.Conn) {
 		if err := dec.Decode(&cmd); err != nil {
 			return
 		}
-		if _, err := c.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+		if _, err := c.Write(qmpEmptyReply(cmd["id"])); err != nil {
 			return
 		}
 	}
@@ -1666,16 +1666,15 @@ func startRecordingQMPListener(t *testing.T) (string, func(string) int) {
 				}
 				dec := json.NewDecoder(c)
 				for {
-					var cmd struct {
-						Execute string `json:"execute"`
-					}
+					var cmd map[string]any
 					if err := dec.Decode(&cmd); err != nil {
 						return
 					}
 					mu.Lock()
-					seen[cmd.Execute]++
+					execute, _ := cmd["execute"].(string)
+					seen[execute]++
 					mu.Unlock()
-					if _, err := c.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+					if _, err := c.Write(qmpEmptyReply(cmd["id"])); err != nil {
 						return
 					}
 				}

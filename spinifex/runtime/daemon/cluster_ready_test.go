@@ -5,6 +5,7 @@
 package daemon
 
 import (
+	"context"
 	"bytes"
 	"log/slog"
 	"net"
@@ -269,4 +270,23 @@ func TestWaitForClusterReady_TimesOut(t *testing.T) {
 	assert.Positive(t, sleeps, "must poll before timing out")
 	assert.Contains(t, logs.String(), "Cluster readiness timeout, proceeding with recovery anyway")
 	assert.Contains(t, logs.String(), "jetstream not ready", "the timeout names what was still missing")
+}
+
+// TestWaitForClusterReady_ReturnsOnShutdown asserts a stop signal during the
+// readiness wait ends it at once. A daemon that keeps polling holds its process
+// open after shutdown until systemd kills it, and then runs recovery.
+func TestWaitForClusterReady_ReturnsOnShutdown(t *testing.T) {
+	stubClusterReadyMaxWait(t, 200*time.Millisecond)
+	sleeps := 0
+	stubClusterReadySleep(t, func(time.Duration) { sleeps++ })
+	logs := captureWarnLogs(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d := &Daemon{config: &config.Config{}, ctx: ctx, cancel: cancel}
+
+	d.waitForClusterReady()
+
+	assert.Equal(t, 0, sleeps, "a cancelled daemon must not poll")
+	assert.NotContains(t, logs.String(), "proceeding with recovery anyway")
 }

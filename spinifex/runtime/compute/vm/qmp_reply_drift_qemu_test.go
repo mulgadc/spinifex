@@ -1,9 +1,12 @@
 package vm
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,6 +53,13 @@ func TestSendQMPCommand_LateReplyAfterReconnect_RealQEMU(t *testing.T) {
 	client := handshakeClient(t, qmpSock)
 	instance := &VM{ID: "i-real-qemu", QMPClient: client}
 
+	// The drop is logged at Debug; capture it to prove the late reply crossed
+	// to the new connection rather than staying on the old one.
+	var logs syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
 	_, err := sendQMPCommandWithTimeout(t.Context(), client, qmp.QMPCommand{
 		Execute: "blockdev-add",
 		Arguments: map[string]any{
@@ -67,4 +77,24 @@ func TestSendQMPCommand_LateReplyAfterReconnect_RealQEMU(t *testing.T) {
 	status, err = queryQMPStatus(t.Context(), instance, 10*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "running", status.Status)
+	require.Contains(t, logs.String(), "Dropping QMP reply to an earlier command",
+		"the late blockdev-add reply must reach the new connection and be dropped there")
+}
+
+// syncBuffer is a bytes.Buffer safe for the log handler and the test to share.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

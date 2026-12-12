@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,13 +15,20 @@ import (
 )
 
 // pausedGuestMonitor answers like a guest paused on a backend I/O error whose
-// cont is stuck behind the failing disk until hold is closed. Once recovered
-// is set, query-status reports the guest running.
-func pausedGuestMonitor(t *testing.T, hold <-chan struct{}, recovered *atomic.Bool) *fakeQMPMonitor {
+// cont is stuck behind the failing disk until hold is closed. contFails makes
+// that cont end in an error. Once recovered is set, query-status reports the
+// guest running. The returned channel closes when the monitor starts the cont.
+func pausedGuestMonitor(t *testing.T, hold <-chan struct{}, recovered *atomic.Bool, contFails bool) (*fakeQMPMonitor, <-chan struct{}) {
 	t.Helper()
-	return startFakeQMPMonitor(t, func(c fakeQMPCommand) fakeQMPReply {
+	contStarted := make(chan struct{})
+	var once sync.Once
+	m := startFakeQMPMonitor(t, func(c fakeQMPCommand) fakeQMPReply {
 		switch c.Execute {
 		case "cont":
+			once.Do(func() { close(contStarted) })
+			if contFails {
+				return fakeQMPReply{Error: &fakeQMPError{Class: "GenericError", Desc: "stale cont"}, Hold: hold}
+			}
 			return fakeQMPReply{Return: map[string]any{}, Hold: hold}
 		case "query-status":
 			if recovered != nil && recovered.Load() {
@@ -32,6 +40,17 @@ func pausedGuestMonitor(t *testing.T, hold <-chan struct{}, recovered *atomic.Bo
 		}
 		return fakeQMPReply{Return: map[string]any{}}
 	})
+	return m, contStarted
+}
+
+// waitClosed fails the test if ch does not close within 5 s.
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not happen within 5 s", what)
+	}
 }
 
 func handshakeClient(t *testing.T, path string) *qmp.QMPClient {
@@ -51,7 +70,7 @@ func handshakeClient(t *testing.T, path string) *qmp.QMPClient {
 func TestSendQMPCommand_LateReplyAfterReconnectDoesNotShiftReplies(t *testing.T) {
 	hold := make(chan struct{})
 	var recovered atomic.Bool
-	m := pausedGuestMonitor(t, hold, &recovered)
+	m, contStarted := pausedGuestMonitor(t, hold, &recovered, false)
 	client := handshakeClient(t, m.Path)
 
 	mgr := NewManager()
@@ -61,6 +80,8 @@ func TestSendQMPCommand_LateReplyAfterReconnectDoesNotShiftReplies(t *testing.T)
 	_, err := sendQMPCommandWithTimeout(t.Context(), client, qmp.QMPCommand{Execute: "cont"}, instance.ID, 100*time.Millisecond)
 	require.Error(t, err, "cont must time out while the disk holds it")
 	require.True(t, client.Dead)
+	// Only a running command answers after its client closes; a queued one is dropped.
+	waitClosed(t, contStarted, "the cont start")
 
 	// The stuck cont ends once the monitor has read the new client's
 	// handshake, so its reply goes out ahead of the handshake reply.
@@ -87,6 +108,30 @@ func TestSendQMPCommand_LateReplyAfterReconnectDoesNotShiftReplies(t *testing.T)
 	require.True(t, mgr.qmpHeartbeatPoll(instance))
 	require.Zero(t, instance.Health.QMPConsecutiveFailures)
 	require.True(t, instance.Health.ImpairedSince.IsZero(), "a running guest must stop reporting impaired")
+}
+
+// A late error to the timed-out command reaches the reconnect handshake first.
+// The handshake must skip it, not fail on it.
+func TestReconnectQMP_LateErrorToAnEarlierCommandIsSkipped(t *testing.T) {
+	hold := make(chan struct{})
+	m, contStarted := pausedGuestMonitor(t, hold, nil, true)
+	client := handshakeClient(t, m.Path)
+	instance := &VM{ID: "i-late-error", QMPClient: client}
+
+	_, err := sendQMPCommandWithTimeout(t.Context(), client, qmp.QMPCommand{Execute: "cont"}, instance.ID, 100*time.Millisecond)
+	require.Error(t, err)
+	require.True(t, client.Dead)
+	waitClosed(t, contStarted, "the cont start")
+
+	go func() {
+		m.WaitCommands(3)
+		close(hold)
+	}()
+
+	status, err := queryQMPStatus(t.Context(), instance, 2*time.Second)
+	require.NoError(t, err, "the reconnect must not fail on the late cont error")
+	require.Equal(t, "io-error", status.Status)
+	require.False(t, client.Dead)
 }
 
 // A daemon from before this change sent cont with no id. If that cont ends
@@ -189,7 +234,7 @@ func TestSendQMPCommand_LateReplyFromThePreviousDaemonProcessIsSkipped(t *testin
 // A reply to another command that is already in the stream, with no
 // reconnect between, is skipped.
 func TestSendQMPCommand_ReplyWithAnotherIDIsSkipped(t *testing.T) {
-	m := pausedGuestMonitor(t, nil, nil)
+	m, _ := pausedGuestMonitor(t, nil, nil, false)
 	client := handshakeClient(t, m.Path)
 	require.NoError(t, client.Encoder.Encode(qmp.QMPCommand{Execute: "query-pci", ID: "someone-else"}))
 

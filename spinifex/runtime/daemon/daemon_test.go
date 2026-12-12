@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"maps"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -2287,6 +2288,13 @@ func newMockQMPClient(t *testing.T, responseFunc func(cmd qmp.QMPCommand) map[st
 				resp = responseFunc(cmd)
 			} else {
 				resp = map[string]any{"return": map[string]any{}}
+			}
+			// QEMU echoes the command's id, and the client matches on it.
+			_, isReturn := resp["return"]
+			_, isError := resp["error"]
+			if cmd.ID != "" && (isReturn || isError) {
+				resp = maps.Clone(resp)
+				resp["id"] = cmd.ID
 			}
 			if err := enc.Encode(resp); err != nil {
 				return

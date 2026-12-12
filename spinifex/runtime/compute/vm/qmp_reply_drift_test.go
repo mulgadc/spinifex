@@ -3,6 +3,7 @@ package vm
 import (
 	"bufio"
 	"encoding/json"
+	"maps"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -172,10 +173,7 @@ func withQMPReplyID(reply map[string]any, id string) map[string]any {
 	if id == "" || (!isReturn && !isError) {
 		return reply
 	}
-	out := make(map[string]any, len(reply)+1)
-	for k, v := range reply {
-		out[k] = v
-	}
+	out := maps.Clone(reply)
 	out["id"] = id
 	return out
 }

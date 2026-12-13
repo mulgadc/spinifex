@@ -612,8 +612,8 @@ func (r *reconciler) rebindGatewayChassis(ctx context.Context, vpcID, eipIP stri
 		return false
 	}
 	bound := true
-	for i, chassis := range r.chassis {
-		priority := max(20-(i*5), 1)
+	for _, chassis := range r.chassis {
+		priority := topology.GatewayChassisPriority(vpcID, chassis)
 		if err := r.ovn.SetGatewayChassis(ctx, gwPortName, chassis, priority); err != nil {
 			slog.Warn("reconcile/apply: SetGatewayChassis failed", "vpc_id", vpcID, "chassis", chassis, "err", err)
 			res.fail(classIGW, vpcID, err)

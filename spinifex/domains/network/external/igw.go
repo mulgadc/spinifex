@@ -269,8 +269,8 @@ func (m *igwManager) AttachIGW(ctx context.Context, spec IGWSpec) error {
 		slog.Warn("external: no chassis configured — gateway port has no chassis binding, external traffic will not flow",
 			"vpc_id", spec.VPCID, "gw_port", gwPortName)
 	}
-	for i, chassis := range m.chassis {
-		priority := max(20-(i*5), 1)
+	for _, chassis := range m.chassis {
+		priority := topology.GatewayChassisPriority(spec.VPCID, chassis)
 		if err := m.ovn.SetGatewayChassis(ctx, gwPortName, chassis, priority); err != nil {
 			slog.Warn("external: failed to set gateway chassis",
 				"gw_port", gwPortName, "chassis", chassis, "priority", priority, "err", err)

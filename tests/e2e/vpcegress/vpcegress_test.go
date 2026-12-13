@@ -116,8 +116,8 @@ func TestVPCEgress(t *testing.T) {
 		}
 		return fmt.Errorf("no probe verdicts on the console yet (%d bytes)", len(console))
 	}, verdictBudget, 10*time.Second)
-	require.Containsf(t, console, "VPCEGRESS-EGRESS-OK", "guest %s could not reach %s:443 through the NAT gateway", instanceID, egressTarget)
-	require.Containsf(t, console, "VPCEGRESS-API-OK", "guest %s could not reach the API at %s:%d through the NAT gateway", instanceID, env.WANHost, env.AWSGWPort)
+	assert.Truef(t, strings.Contains(console, "VPCEGRESS-EGRESS-OK"), "guest %s could not reach %s:443 through the NAT gateway", instanceID, egressTarget)
+	assert.Truef(t, strings.Contains(console, "VPCEGRESS-API-OK"), "guest %s could not reach the API at %s:%d through the NAT gateway", instanceID, env.WANHost, env.AWSGWPort)
 }
 
 // launchProbe runs one guest in subnetID and terminates it at cleanup.

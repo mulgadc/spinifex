@@ -28,6 +28,9 @@ func ValidateAttachNetworkInterfaceInput(input *ec2.AttachNetworkInterfaceInput)
 	if input.DeviceIndex == nil {
 		return errors.New(awserrors.ErrorMissingParameter)
 	}
+	if *input.DeviceIndex < 0 {
+		return errors.New(awserrors.ErrorInvalidParameterValue)
+	}
 	return nil
 }
 

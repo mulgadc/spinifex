@@ -60,7 +60,7 @@ NS_LIST="ns1.cloud.example.net ns2.cloud.example.net ns3.cloud.example.net"
 2. Select **Add domain**. Enter the **Domain name**. Use **Comment (optional)** for your own notes. Select **Add domain** again.
 3. The **Name servers** step lists the name servers for the new zone. Copy the full list into `NS_LIST`. Step 3 needs these exact names.
    Check each host name against the domain. If a name ends with the domain you are delegating, such as `ns1.example.com` for `example.com`, stop. That case needs glue records at the parent. Ask your cluster operator.
-4. Select **Skip and add records now**. Select **I have updated my name servers** only after the parent change in step 3.
+4. Select **Skip and add records now**.
 5. The zone opens. On the **Overview** tab, find the **Records** section and select **Add record**. Enter the **Record name**, the **Record type**, the value and the **TTL**. Leave **Record name** blank for the zone name itself.
 6. Copy every record set from the old provider, including the MX records and the TXT records for SPF, DKIM, DMARC and domain verification.
 7. Keep the NS and SOA records at the zone name that Spinifex created. Do not copy the old provider's NS or SOA records for the zone name.
@@ -69,8 +69,8 @@ Notes for the copy:
 
 - For an MX record, enter the **Priority** and the **Mail server**. A value can also carry its own priority, as in `20 backup.example.com.`.
 - The **TTL** list offers fixed choices from 1 min to 1 day. Choose a value that fits your plan for the cutover.
-- A TXT value of 255 characters or fewer is one string. For a longer value, such as a DKIM key, enter several quoted strings, each 255 characters or fewer.
-- Spinifex refuses alias records, routing policies and health checks. For each one in the old zone, prepare a compatible replacement that returns the answers you need, and test it before the cutover. If you cannot, stop.
+- Enter TXT content as plain text without quotes. The console splits a long value, such as a DKIM key, into strings of at most 255 bytes.
+- Stop if the old zone needs a record or behaviour that the console cannot stage. Examples are a wildcard below the first level, a DS record for a child zone, and the types HTTPS, SVCB, TLSA and NAPTR. Spinifex also refuses alias records, routing policies and health checks. Where a compatible replacement exists, prepare it and test it before the cutover. If none exists, stop. A request that the API accepts does not show that DNS serves it.
 
 Compare the staged zone with the old provider. Check each name, type, value and TTL.
 
@@ -127,7 +127,7 @@ The parent change is a separate action from editing the zone. A new lookup that 
    - **active**: the verifier accepted the delegation.
    - **nameservers lost**: an active zone failed the delegation check for 72 hours or more, and Spinifex stopped serving it.
    - **suspended**: an operator suspended the zone. Ask your cluster operator.
-4. Read the sections below the badge. **Expected name servers** lists the names that the parent must return. **What the parent returned** lists the names that the parent gave, and **Answered by** names the source. **Reason** says why a pending zone is not active. In the wizard, the **Verification** step shows **Registered** when the zone is active.
+4. Read the sections below the badge. **Expected name servers** lists the names that the parent must return. **What the parent returned** lists the names that the parent gave, and **Answered by** names the source. **Reason** says why a pending zone is not active.
 
 The verifier accepts a delegation that lists some of the zone's name servers and no others. Configure all the assigned servers at the parent. Compare the parent's list with the console list name by name.
 
@@ -155,10 +155,9 @@ Ask every server for representative staged records, and keep the header lines:
 ```bash
 for ns in $NS_LIST; do
   echo "== $ns"
-  for rr in "A www.$DOMAIN" "MX $DOMAIN" "TXT $DOMAIN"; do
-    set -- $rr
-    dig +norecurse +noall +comments +answer "$2" "$1" @"$ns"
-  done
+  dig +norecurse +noall +comments +answer "www.$DOMAIN" A @"$ns"
+  dig +norecurse +noall +comments +answer "$DOMAIN" MX @"$ns"
+  dig +norecurse +noall +comments +answer "$DOMAIN" TXT @"$ns"
 done
 ```
 
@@ -212,7 +211,7 @@ Your cluster operator must change this state. Fix a wrong delegation at the pare
 
 ### Records differ after the cutover
 
-Compare the zone with the old provider again. Look for missing MX records, missing TXT records for SPF, DKIM, DMARC and verification, and TXT values over 255 characters. Add the missing records in **Records**. If the difference cannot be fixed quickly, roll back with step 5.
+Compare the zone with the old provider again. Look for missing MX records, missing TXT records for SPF, DKIM, DMARC and verification. Check the TXT text against the old value. Add the missing records in **Records**. If the difference cannot be fixed quickly, roll back with step 5.
 
 ### A DS record exists at the parent
 

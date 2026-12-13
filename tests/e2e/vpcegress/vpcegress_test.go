@@ -9,7 +9,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -31,15 +30,20 @@ const (
 
 	egressTarget = "1.1.1.1"
 
-	verdictBudget = 8 * time.Minute
+	verdictBudget  = 8 * time.Minute
+	convergeBudget = time.Minute
 )
 
 // probeUserData reports internet egress and Spinifex API reachability on the
 // serial console, the only channel back from a guest with no public address.
-// bash /dev/tcp keeps the probe independent of the image's packages.
+// Each verdict needs a TLS handshake; cloud-init guarantees python3.
 func probeUserData(apiHost string, apiPort int) string {
 	return fmt.Sprintf(`#!/bin/bash
-probe() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+probe() {
+  python3 -c 'import socket, ssl, sys
+s = ssl._create_unverified_context().wrap_socket(socket.create_connection((sys.argv[1], int(sys.argv[2])), 5))
+s.close()' "$1" "$2" 2>/dev/null
+}
 check() {
   verdict=FAIL
   for i in $(seq 1 24); do
@@ -79,7 +83,7 @@ func TestVPCEgress(t *testing.T) {
 	// Registered first so it runs last, after the teardown below.
 	t.Cleanup(func() {
 		harness.EventuallyErr(t, func() error {
-			if rows := strings.TrimSpace(nbctl(t, "--bare", "--columns=_uuid", "find", "static_mac_binding", "logical_port="+gwPort)); rows != "" {
+			if rows := strings.TrimSpace(harness.OvnNbctl(t, "--bare", "--columns=_uuid", "find", "static_mac_binding", "logical_port="+gwPort)); rows != "" {
 				return fmt.Errorf("static MAC binding rows for %s remain after teardown: %s", gwPort, rows)
 			}
 			return nil
@@ -92,13 +96,23 @@ func TestVPCEgress(t *testing.T) {
 	t.Cleanup(func() { harness.DeleteWorkerEgress(t, c, eg) })
 
 	harness.Phase(t, "VPC egress: the gateway port has a static binding for its nexthop")
-	nexthop := strings.TrimSpace(nbctl(t, "--bare", "--columns=nexthop", "find", "logical_router_static_route",
-		`ip_prefix="0.0.0.0/0"`, "output_port="+gwPort))
-	require.NotEmpty(t, nexthop, "no default route on %s", gwPort)
+	// The attach converges in vpcd after the API returns.
+	var nexthop string
+	harness.EventuallyErr(t, func() error {
+		nexthop = harness.OvnNbctl(t, "--bare", "--columns=nexthop", "find", "logical_router_static_route",
+			`ip_prefix="0.0.0.0/0"`, "output_port="+gwPort)
+		if nexthop == "" {
+			return fmt.Errorf("no default route on %s", gwPort)
+		}
+		return nil
+	}, convergeBudget, 2*time.Second)
 	harness.Detail(t, "gw_port", gwPort, "nexthop", nexthop)
 	if nexthop != linkLocalNexthop {
-		mac := strings.TrimSpace(nbctl(t, "--bare", "--columns=mac", "find", "static_mac_binding",
-			"logical_port="+gwPort, "ip="+nexthop))
+		var mac string
+		for deadline := time.Now().Add(convergeBudget); mac == "" && time.Now().Before(deadline); time.Sleep(2 * time.Second) {
+			mac = harness.OvnNbctl(t, "--bare", "--columns=mac", "find", "static_mac_binding",
+				"logical_port="+gwPort, "ip="+nexthop)
+		}
 		assert.NotEmptyf(t, mac, "%s has no static MAC binding for nexthop %s; egress depends on the upstream router answering ARP from 169.254.0.1", gwPort, nexthop)
 		harness.Detail(t, "nexthop_mac", mac)
 	}
@@ -150,9 +164,3 @@ func launchProbe(t *testing.T, fx *harness.Fixture, c *harness.AWSClient, subnet
 	return id
 }
 
-func nbctl(t *testing.T, args ...string) string {
-	t.Helper()
-	out, err := exec.Command("ovn-nbctl", args...).CombinedOutput()
-	require.NoErrorf(t, err, "ovn-nbctl %s: %s", strings.Join(args, " "), out)
-	return string(out)
-}

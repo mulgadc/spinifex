@@ -124,6 +124,9 @@ sudo ovn-nbctl find static_mac_binding logical_port=gw-$VPC
 If the row is missing, or the upstream gateway was replaced and has a new MAC, set the row in place. Read the gateway MAC from the host, which resolves it from its own LAN address. Do not detach and reattach the IGW: the detach fails while a NAT gateway or an instance holds a public address in the VPC.
 
 ```bash
+# Resolve the gateway from the host, then read its MAC.
+# Use the lladdr value only when the state is REACHABLE, STALE or DELAY.
+ping -c 1 $NEXTHOP
 ip neigh show $NEXTHOP
 sudo ovn-nbctl --if-exists static-mac-binding-del gw-$VPC $NEXTHOP
 sudo ovn-nbctl static-mac-binding-add gw-$VPC $NEXTHOP $GATEWAY_MAC

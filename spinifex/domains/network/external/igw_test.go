@@ -3,6 +3,7 @@ package external
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -924,7 +925,7 @@ func TestAttachIGW_GatewayMTUUpdateErrorNamesThePort(t *testing.T) {
 }
 
 // Static_MAC_Binding is a root table, so DetachIGW must remove the seeded rows
-// itself or they outlive the gateway port.
+// itself, before the ports go, so a racing reattach keeps its new binding.
 func TestDetachIGW_NexthopClear_Called(t *testing.T) {
 	ctx := context.Background()
 	m := mock.New()
@@ -932,6 +933,7 @@ func TestDetachIGW_NexthopClear_Called(t *testing.T) {
 	nm, err := policy.NewNATManager(m, policy.NATModeDistributed)
 	require.NoError(t, err)
 	var cleared []string
+	var portErr error
 	mgr, err := NewIGWManager(IGWManagerConfig{
 		OVN:          m,
 		Routes:       policy.NewRouteManager(m),
@@ -941,8 +943,13 @@ func TestDetachIGW_NexthopClear_Called(t *testing.T) {
 		Chassis:      []string{"chassis-a"},
 		NATMode:      policy.NATModeDistributed,
 		FlowsBarrier: func() error { return nil },
-		NexthopClear: func(_ context.Context, lrpName string) error {
+		NexthopClear: func(ctx context.Context, lrpName string) error {
 			cleared = append(cleared, lrpName)
+			if _, err := m.GetLogicalSwitchPort(ctx, topology.GatewaySwitchPort("vpc-1")); err != nil {
+				portErr = fmt.Errorf("switch gateway port already deleted: %w", err)
+			} else if _, err := m.GetLogicalRouterPort(ctx, lrpName); err != nil {
+				portErr = fmt.Errorf("gateway router port already deleted: %w", err)
+			}
 			return nil
 		},
 	})
@@ -953,4 +960,5 @@ func TestDetachIGW_NexthopClear_Called(t *testing.T) {
 	require.NoError(t, mgr.DetachIGW(ctx, "vpc-1"))
 
 	assert.Equal(t, []string{topology.GatewayRouterPort("vpc-1")}, cleared)
+	assert.NoError(t, portErr, "the bindings must be cleared before the gateway ports are deleted")
 }

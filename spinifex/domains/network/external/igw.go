@@ -529,17 +529,19 @@ func (m *igwManager) DetachIGW(ctx context.Context, vpcID string) error {
 		slog.Warn("external: get router for NAT cleanup failed", "router", routerName, "err", err)
 	}
 
+	// Static_MAC_Binding is a root table, so deleting the port leaves its rows.
+	// Clear them while the port still marks the attachment, so a reattach that
+	// runs after the port deletes keeps its new binding.
+	if m.nexthopClear != nil {
+		if err := m.nexthopClear(ctx, gwPortName); err != nil {
+			slog.Warn("external: clear nexthop MAC bindings failed", "port", gwPortName, "err", err)
+		}
+	}
 	if err := m.ovn.DeleteLogicalSwitchPort(ctx, extSwitchName, switchGWPortName); err != nil {
 		slog.Warn("external: delete switch gateway port failed", "port", switchGWPortName, "err", err)
 	}
 	if err := m.ovn.DeleteLogicalRouterPort(ctx, routerName, gwPortName); err != nil {
 		slog.Warn("external: delete gateway router port failed", "port", gwPortName, "err", err)
-	}
-	// Static_MAC_Binding is a root table, so deleting the port leaves its rows.
-	if m.nexthopClear != nil {
-		if err := m.nexthopClear(ctx, gwPortName); err != nil {
-			slog.Warn("external: clear nexthop MAC bindings failed", "port", gwPortName, "err", err)
-		}
 	}
 
 	if err := m.allocator.Release(ctx, vpcID); err != nil {

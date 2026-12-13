@@ -157,8 +157,11 @@ const (
 
 // resolvConfSource returns the file to bind as a container's /etc/resolv.conf.
 // A loopback stub resolver (systemd-resolved) is unreachable from a task
-// network namespace, so take the stub's upstream list when it exists.
-func resolvConfSource(host, upstream string) string {
+// network namespace, so an awsvpc task takes the stub's upstream list instead.
+func resolvConfSource(netnsPath, host, upstream string) string {
+	if netnsPath == "" {
+		return host
+	}
 	data, err := os.ReadFile(host)
 	if err != nil || !onlyLoopbackNameservers(string(data)) {
 		return host
@@ -215,7 +218,7 @@ func (p *containerdPuller) Run(ctx context.Context, id string, spec RunSpec) (st
 	specOpts := []oci.SpecOpts{
 		oci.WithImageConfig(image),
 		oci.WithHostHostsFile,
-		withResolvConf(resolvConfSource(hostResolvConf, upstreamResolvConf)),
+		withResolvConf(resolvConfSource(spec.NetnsPath, hostResolvConf, upstreamResolvConf)),
 	}
 	if spec.NetnsPath != "" {
 		// awsvpc: join the task ENI netns built by the agent.

@@ -80,6 +80,11 @@ func (w *levelWatch) observe(ctx context.Context) error {
 	}
 	w.fence.Lock()
 	defer w.fence.Unlock()
+	// A read that started before a newer one was applied must not replace it,
+	// or a delayed writer could restore the order a rollback removed.
+	if rev < w.revision.Load() {
+		return nil
+	}
 	// Granted before the revision, so a status reporting this revision
 	// already reflects it.
 	w.grant(rec.Active(featurelevel.GatewayEndpoints))

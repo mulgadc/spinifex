@@ -272,3 +272,17 @@ func TestLevelWatch_GatewayFenceReadsTheRecordFirst(t *testing.T) {
 	require.Error(t, w.GatewayFence(func(bool) error { called = true; return nil }))
 	assert.False(t, called, "no write runs on an unread level")
 }
+
+// A read that returns after a newer revision was applied never replaces it, so
+// a delayed gateway writer cannot restore the order a rollback removed.
+func TestLevelWatch_OlderReadDoesNotReplaceANewerView(t *testing.T) {
+	src := &fixedRecord{rec: Record{Level: 4, Rollback: &featurelevel.Rollback{Target: 3}}, rev: 5}
+	w := &levelWatch{read: src.read, changed: make(chan struct{}, 1)}
+	require.NoError(t, w.observe(t.Context()))
+
+	src.rec, src.rev = Record{Level: 4}, 4
+	var got bool
+	require.NoError(t, w.GatewayFence(func(s bool) error { got = s; return nil }))
+	assert.False(t, got, "the older level-4 read does not turn the per-VPC order back on")
+	assert.Equal(t, uint64(5), w.Revision())
+}

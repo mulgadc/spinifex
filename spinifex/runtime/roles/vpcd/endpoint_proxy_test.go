@@ -456,7 +456,7 @@ func TestSecurityGroupEgress_UsesTheStoredGroups(t *testing.T) {
 
 func mustStatus(t *testing.T, l *endpointLoop) projection.EndpointProxyStatus {
 	t.Helper()
-	st, err := l.status(t.Context(), "n1", true)
+	st, err := l.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountPrefixListACLs: true})
 	require.NoError(t, err)
 	return st
 }
@@ -569,9 +569,9 @@ func TestEndpointLoop_StatusReportsThePrefixListGrant(t *testing.T) {
 	assert.Equal(t, 1, st.PrefixListACLs)
 
 	h.loop.grant.acls = func(context.Context) ([]nbdb.ACL, error) { return nil, errors.New("nb gone") }
-	_, err = h.loop.status(t.Context(), "n1", true)
+	_, err = h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountPrefixListACLs: true})
 	require.Error(t, err, "an unreadable NB view is no answer, never a zero count")
-	st, err = h.loop.status(t.Context(), "n1", false)
+	st, err = h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{})
 	require.NoError(t, err, "a status that does not ask for ACLs never reads them")
 	assert.Equal(t, 2, st.PrefixListApplies)
 	assert.Zero(t, st.PrefixListACLs)
@@ -830,4 +830,24 @@ func TestEndpointLoop_RunSubscribesOnlyForAValidNode(t *testing.T) {
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
 	_, err = nc.Request(projection.EndpointProxyStatusSubject("n1"), []byte(`{"node":"n1"}`), 2*time.Second)
 	require.NoError(t, err)
+}
+
+// The ACL count never reads gateway rows, so an unreadable gateway table cannot
+// block the level-2 drain; the level-4 request returns the count and order.
+func TestStatus_GatewayOrderOnlyWhenAsked(t *testing.T) {
+	h := newLoopHarness(false)
+	h.loop.grant = &prefixListGrant{level: grantedLevel(false, 9), applies: func() int { return 0 }}
+	h.loop.grant.acls = func(context.Context) ([]nbdb.ACL, error) { return nil, nil }
+	h.loop.grant.gatewayOrder = func(context.Context) (int, error) { return 0, errors.New("nb gone") }
+	h.loop.grant.chassis = []string{"node4", "node2"}
+	_, err := h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountPrefixListACLs: true})
+	require.NoError(t, err)
+	_, err = h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountGatewayOrder: true})
+	require.Error(t, err)
+
+	h.loop.grant.gatewayOrder = func(context.Context) (int, error) { return 3, nil }
+	st, err := h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountGatewayOrder: true})
+	require.NoError(t, err)
+	assert.Equal(t, 3, st.GatewayOrderPending)
+	assert.Equal(t, []string{"node4", "node2"}, st.GatewayChassis)
 }

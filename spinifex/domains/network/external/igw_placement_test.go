@@ -114,3 +114,25 @@ func TestAttachIGW_LegacyOrderBelowSpreadLevel(t *testing.T) {
 		assert.Equal(t, "node4", activeChassis(t, m, vpc), "legacy order puts the first listed chassis first")
 	}
 }
+
+// Once a port has chassis rows, attach leaves them to the reconcile pass, so an
+// attach that read an older level cannot restore the order that pass wrote.
+func TestAttachIGW_DoesNotOverwriteExistingChassisRows(t *testing.T) {
+	ctx := context.Background()
+	m := mock.New()
+	pool := &ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24}
+	legacy := func(write func(spread bool) error) error { return write(false) }
+	mgr, err := NewIGWManager(IGWManagerConfig{
+		OVN: m, Routes: policy.NewRouteManager(m), NAT: mustNAT(t, m), Pool: pool,
+		Allocator: LinkLocalAllocator{}, Chassis: []string{"node4", "node2", "node3", "node1"},
+		NATMode: policy.NATModeDistributed, FlowsBarrier: func() error { return nil }, GatewayFence: legacy,
+	})
+	require.NoError(t, err)
+	vpc := testVPCIDs(1)[0]
+	seedVPCRouter(t, m, vpc, "10.0.0.0/16")
+	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: vpc, InternetGatewayID: "igw-" + vpc}))
+	require.Equal(t, 1, m.SetGatewayChassisPrioritiesCalls, "a new port gets its rows from attach")
+
+	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: vpc, InternetGatewayID: "igw-" + vpc}))
+	assert.Equal(t, 1, m.SetGatewayChassisPrioritiesCalls, "a port with rows is left to the reconcile pass")
+}

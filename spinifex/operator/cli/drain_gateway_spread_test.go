@@ -78,3 +78,17 @@ func TestGatewaySpreadDrain_UnconnectedFails(t *testing.T) {
 	_, err := (&gatewaySpreadDrain{}).check(t.Context())
 	require.Error(t, err)
 }
+
+// vpcds with different chassis orders cannot agree on the legacy priorities, so
+// the drain fails and names them rather than waiting forever.
+func TestGatewaySpreadDrain_FailsOnDifferentChassisOrders(t *testing.T) {
+	t.Parallel()
+	d := newSpreadDrain(t, func(rev uint64) map[string]projection.EndpointProxyStatus {
+		return map[string]projection.EndpointProxyStatus{
+			"n1": {Node: "n1", LevelRevision: rev, GatewayChassis: []string{"a", "b"}},
+			"n2": {Node: "n2", LevelRevision: rev, GatewayChassis: []string{"stale", "a", "b"}},
+		}
+	})
+	_, err := d.check(t.Context())
+	require.ErrorContains(t, err, "chassis order")
+}

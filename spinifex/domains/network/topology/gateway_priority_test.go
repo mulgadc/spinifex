@@ -13,11 +13,12 @@ func priorityVPCs(n int) []string {
 	return ids
 }
 
-// active returns the chassis OVN makes active: the highest priority wins.
+// active returns the chassis OVN makes active from the per-VPC map a writer
+// sends it: the highest priority wins.
 func active(vpcID string, chassis []string) string {
 	best, bestPrio := "", 0
-	for _, c := range chassis {
-		if p := GatewayChassisPriority(vpcID, c); p > bestPrio {
+	for c, p := range GatewayChassisPriorities(vpcID, chassis, true) {
+		if p > bestPrio || (p == bestPrio && c < best) {
 			best, bestPrio = c, p
 		}
 	}

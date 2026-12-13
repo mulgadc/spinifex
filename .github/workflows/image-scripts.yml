@@ -51,7 +51,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: spinifex/go.mod
+          go-version-file: "go.mod"
           # Self-hosted: the module + build cache already persists on local
           # disk, and cache-save would re-upload hundreds of MB for nothing.
           cache: false

@@ -631,7 +631,8 @@ func portGroupNames(rows []nbdb.PortGroup) []string {
 
 // conformGatewayChassisPriorities writes a port's whole priority set at once:
 // rows are created and inserted into the port, then moved from a per-VPC order
-// to the legacy order a rollback writes, with no row added or lost.
+// to the legacy order a rollback writes (the four-chassis case, D first), with
+// no row added or lost.
 func conformGatewayChassisPriorities(t *testing.T, cli ovn.Client, ctx context.Context) {
 	seedRouter(t, cli, ctx, "lr-gwp")
 	require.NoError(t, cli.CreateLogicalRouterPort(ctx, "lr-gwp", &nbdb.LogicalRouterPort{
@@ -641,7 +642,7 @@ func conformGatewayChassisPriorities(t *testing.T, cli ovn.Client, ctx context.C
 		lrp, err := cli.GetLogicalRouterPort(ctx, "lrp-gwp")
 		require.NoError(t, err)
 		out := map[string]int{}
-		for _, c := range []string{"A", "B", "C"} {
+		for _, c := range []string{"A", "B", "C", "D"} {
 			gc, err := cli.GetGatewayChassisByName(ctx, "lrp-gwp-"+c)
 			require.NoError(t, err)
 			require.NotNilf(t, gc, "row for %s", c)
@@ -651,16 +652,16 @@ func conformGatewayChassisPriorities(t *testing.T, cli ovn.Client, ctx context.C
 		return out
 	}
 
-	spread := map[string]int{"A": 300, "B": 200, "C": 100}
+	spread := map[string]int{"A": 300, "B": 200, "C": 100, "D": 50}
 	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", spread))
 	assert.Equal(t, spread, read())
 
-	legacy := map[string]int{"C": 20, "A": 15, "B": 10}
+	legacy := map[string]int{"D": 20, "A": 15, "B": 10, "C": 5}
 	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", legacy))
 	assert.Equal(t, legacy, read())
 	rows, err := cli.ListGatewayChassis(ctx)
 	require.NoError(t, err)
-	assert.Len(t, rows, 3, "a priority change updates rows in place")
+	assert.Len(t, rows, 4, "a priority change updates rows in place")
 
 	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", legacy), "an unchanged set is a no-op")
 	assert.Error(t, cli.SetGatewayChassisPriorities(ctx, "no-such-lrp", map[string]int{"A": 1}))

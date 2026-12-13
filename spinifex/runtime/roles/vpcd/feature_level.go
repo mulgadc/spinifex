@@ -46,9 +46,19 @@ func (e *LevelAboveBuildError) Error() string {
 // first successful read.
 func (w *levelWatch) Granted() bool { return w.granted.Load() }
 
-// GatewayFence runs a gateway priority write with the current level view held,
-// so the view cannot change, nor its revision be reported, until write returns.
+// levelReadWait bounds the fresh level read before each gateway priority write.
+const levelReadWait = 2 * time.Second
+
+// GatewayFence reads the level record, then runs a gateway priority write with
+// that view held, so a late watch cannot write an order a newer revision
+// replaced, and the revision is not reported until write returns.
 func (w *levelWatch) GatewayFence(write func(spread bool) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), levelReadWait)
+	err := w.observe(ctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("read feature level before a gateway write: %w", err)
+	}
 	w.fence.RLock()
 	defer w.fence.RUnlock()
 	return write(w.spread.Load())
@@ -73,7 +83,9 @@ func (w *levelWatch) observe(ctx context.Context) error {
 	// Granted before the revision, so a status reporting this revision
 	// already reflects it.
 	w.grant(rec.Active(featurelevel.GatewayEndpoints))
-	w.spread.Store(rec.Active(featurelevel.GatewaySpread))
+	if spread := rec.Active(featurelevel.GatewaySpread); w.spread.Swap(spread) != spread {
+		w.wake()
+	}
 	w.revision.Store(rev)
 	return nil
 }

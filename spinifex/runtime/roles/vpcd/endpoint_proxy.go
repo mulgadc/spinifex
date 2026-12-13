@@ -254,9 +254,15 @@ func (l *endpointLoop) status(ctx context.Context, node string, countACLs bool) 
 			st.PrefixListACLs++
 		}
 	}
+	if l.grant.gatewayOrder != nil {
+		if st.GatewayOrderPending, err = l.grant.gatewayOrder(ctx); err != nil {
+			return st, fmt.Errorf("list gateway chassis: %w", err)
+		}
+	}
 	// An apply on a node that saw the withdrawal late can land after the pass
-	// that removed such ACLs; the drain's poll asks for another.
-	if st.PrefixListACLs > 0 && !l.grant.level.Granted() {
+	// that removed such ACLs, and a gateway can still hold the other order; the
+	// drain's poll asks for another pass.
+	if (st.PrefixListACLs > 0 && !l.grant.level.Granted()) || st.GatewayOrderPending > 0 {
 		l.grant.level.wake()
 	}
 	return st, nil
@@ -356,6 +362,8 @@ type prefixListGrant struct {
 	// set reads a prefix list's NB address set from vpcd's NB cache.
 	set func(ctx context.Context, id string) ([]string, error)
 	id  string
+	// gatewayOrder counts gateway ports not yet in the order of the current view.
+	gatewayOrder func(ctx context.Context) (int, error)
 }
 
 // lists is the proxy's view of the prefix lists: the members of the NB set the

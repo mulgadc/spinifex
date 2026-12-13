@@ -229,3 +229,46 @@ func TestLevelWatch_FenceHoldsTheRevisionUntilTheWriteReturns(t *testing.T) {
 	require.NoError(t, <-observed)
 	assert.Equal(t, uint64(2), w.Revision())
 }
+
+// Turning the per-VPC order on or off wakes the reconcile pass, so a rollback
+// rewrites the gateways without waiting for a resync.
+func TestLevelWatch_SpreadFlipWakesTheReconcilePass(t *testing.T) {
+	src := &fixedRecord{rec: Record{Level: 4}, rev: 1}
+	w := &levelWatch{read: src.read, changed: make(chan struct{}, 1)}
+	require.NoError(t, w.observe(t.Context()))
+	drain := func() bool {
+		select {
+		case <-w.changed:
+			return true
+		default:
+			return false
+		}
+	}
+	drain()
+	src.rec, src.rev = Record{Level: 4, Rollback: &featurelevel.Rollback{Target: 3}}, 2
+	require.NoError(t, w.observe(t.Context()))
+	assert.True(t, drain(), "turning the per-VPC order off wakes the pass")
+	src.rev = 3
+	require.NoError(t, w.observe(t.Context()))
+	assert.False(t, drain(), "an unchanged order does not wake the pass")
+}
+
+// Each gateway write reads the record first: a watch that has not seen a newer
+// revision still writes that revision's order, and an unreadable record fails
+// the write so the pass retries.
+func TestLevelWatch_GatewayFenceReadsTheRecordFirst(t *testing.T) {
+	src := &fixedRecord{rec: Record{Level: 3}, rev: 1}
+	w := &levelWatch{read: src.read, changed: make(chan struct{}, 1)}
+	require.NoError(t, w.observe(t.Context()))
+
+	src.rec, src.rev = Record{Level: 4}, 2
+	var got bool
+	require.NoError(t, w.GatewayFence(func(s bool) error { got = s; return nil }))
+	assert.True(t, got, "the write uses the level read just before it, not the late watch")
+	assert.Equal(t, uint64(2), w.Revision())
+
+	src.err = errors.New("leader unreachable")
+	called := false
+	require.Error(t, w.GatewayFence(func(bool) error { called = true; return nil }))
+	assert.False(t, called, "no write runs on an unread level")
+}

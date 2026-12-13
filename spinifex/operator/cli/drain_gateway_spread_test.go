@@ -57,6 +57,9 @@ func TestGatewaySpreadDrain_FailsWhileAVpcdIsBehindOrSilent(t *testing.T) {
 		"behind": func(rev uint64) map[string]projection.EndpointProxyStatus {
 			return map[string]projection.EndpointProxyStatus{"n1": {Node: "n1", LevelRevision: rev}, "n2": {Node: "n2", LevelRevision: rev - 1}}
 		},
+		"gateway ports outside the legacy order": func(rev uint64) map[string]projection.EndpointProxyStatus {
+			return map[string]projection.EndpointProxyStatus{"n1": {Node: "n1", LevelRevision: rev}, "n2": {Node: "n2", LevelRevision: rev, GatewayOrderPending: 2}}
+		},
 		"silent": func(rev uint64) map[string]projection.EndpointProxyStatus {
 			return map[string]projection.EndpointProxyStatus{"n1": {Node: "n1", LevelRevision: rev}}
 		},

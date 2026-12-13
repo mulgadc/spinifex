@@ -576,6 +576,7 @@ func launchService(cfg *Config) error {
 		set:     nbPrefixListSet(liveClient),
 		id:      s3ListID,
 	}
+	grant.gatewayOrder = gatewayOrderPending(liveClient.ListGatewayChassis, chassisNames, level.spread.Load)
 
 	natOpts := []policy.Option{
 		policy.WithFlowsBarrier(flowsBarrier),

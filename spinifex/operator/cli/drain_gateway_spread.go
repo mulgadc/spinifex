@@ -12,10 +12,9 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// gatewaySpreadDrain is level 4's rollback drain. The level creates no record,
-// so the only obligation is that every vpcd has observed the rollback: a vpcd
-// reports a level revision only once no gateway write using an older view is
-// still running, so after that none writes the per-VPC order again.
+// gatewaySpreadDrain is level 4's rollback drain. Every vpcd must have observed
+// the rollback, so no write using the per-VPC view is still running, and report
+// no gateway port left outside the legacy order the old build writes.
 type gatewaySpreadDrain struct {
 	mu    sync.Mutex
 	store *featurelevel.Store
@@ -60,6 +59,8 @@ func (g *gatewaySpreadDrain) check(ctx context.Context) (int, error) {
 				unread = append(unread, "vpcd on "+node+": "+err.Error())
 			case st.LevelRevision < rev:
 				unread = append(unread, fmt.Sprintf("vpcd on %s: has observed revision %d, need %d", node, st.LevelRevision, rev))
+			case st.GatewayOrderPending > 0:
+				unread = append(unread, fmt.Sprintf("vpcd on %s: %d gateway ports not yet in the legacy order", node, st.GatewayOrderPending))
 			}
 		})
 	}

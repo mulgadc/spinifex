@@ -24,8 +24,8 @@ func EndpointProxyStatusSubject(node string) string {
 // A vpcd refuses a request naming another node.
 type EndpointProxyStatusRequest struct {
 	Node string `json:"node"`
-	// CountPrefixListACLs asks for PrefixListACLs, which reads every ACL; only
-	// the rollback drain asks.
+	// CountPrefixListACLs asks for PrefixListACLs and GatewayOrderPending, which
+	// read every ACL and gateway chassis row; only the rollback drains ask.
 	CountPrefixListACLs bool `json:"count_prefix_list_acls,omitempty"`
 }
 
@@ -48,8 +48,11 @@ type EndpointProxyStatus struct {
 	PrefixListACLs    int    `json:"prefix_list_acls,omitempty"`
 	// GateContract is the highest endpoint contract version the gate vpcd
 	// probed has accepted; 0 when none has, or from an older vpcd.
-	GateContract int    `json:"gate_contract,omitempty"`
-	Error        string `json:"error,omitempty"`
+	GateContract int `json:"gate_contract,omitempty"`
+	// GatewayOrderPending counts gateway ports whose chassis priorities differ
+	// from the order of vpcd's level view; 0 from an older vpcd.
+	GatewayOrderPending int    `json:"gateway_order_pending,omitempty"`
+	Error               string `json:"error,omitempty"`
 }
 
 // RequestEndpointProxyStatus asks node's vpcd for its endpoint proxy status. A

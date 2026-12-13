@@ -360,7 +360,7 @@ func addonSpecToAWS(spec addon.Spec) *eks.AddonInfo {
 	for _, v := range spec.AWSVersions() {
 		versions = append(versions, &eks.AddonVersionInfo{
 			AddonVersion:           aws.String(v),
-			Architecture:           aws.StringSlice(addonArchitectures(spec.Name)),
+			Architecture:           aws.StringSlice(addonArchitectures()),
 			RequiresConfiguration:  aws.Bool(false),
 			RequiresIamPermissions: aws.Bool(spec.RequiresIRSA),
 			Compatibilities: []*eks.Compatibility{{
@@ -419,12 +419,6 @@ func awsAddonVersion(rec *addon.Record) string {
 	return spec.AWSVersion(rec.AddonVersion)
 }
 
-// addonArchitectures lists the node architectures an add-on runs on. Every
-// add-on image has an amd64 and an arm64 build; the GPU device plugin needs a
-// GPU node image, which exists only for amd64.
-func addonArchitectures(name string) []string {
-	if name == addon.NvidiaDevicePlugin {
-		return []string{"amd64"}
-	}
-	return []string{"amd64", "arm64"}
-}
+// addonArchitectures lists the node architectures every add-on runs on: each
+// image has an amd64 and an arm64 build, and the GPU node image has both.
+func addonArchitectures() []string { return []string{"amd64", "arm64"} }

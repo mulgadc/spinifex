@@ -82,18 +82,29 @@ func newTaskNetns(run netCmdRunner) *taskNetns {
 // interface. Neither leaves a daemon behind in the netns.
 func (n *taskNetns) dhcpStep(name, iface string) ([]string, error) {
 	if _, err := n.lookPath("udhcpc"); err == nil && n.fileIsExec(udhcpcScript) {
-		return []string{"ip", "netns", "exec", name, "udhcpc", "-i", iface, "-q", "-n"}, nil
+		return inNetns(name, "udhcpc", "-i", iface, "-q", "-n"), nil
 	}
-	// Lease state is keyed by interface name, which is unique per task here:
-	// each task ENI is a separate hot-plug, so it lands on its own PCI slot and
-	// gets its own predictable name before being moved into the netns.
+	// dhcpcd keys its socket and lease by interface name, and a freed slot is
+	// reused, so a fresh tmpfs per run stops a new task talking to an old
+	// task's dhcpcd. -L makes a missing lease fail instead of going link-local.
 	if _, err := n.lookPath("dhcpcd"); err == nil {
-		return []string{"ip", "netns", "exec", name, "dhcpcd", "-q", "-1", "-t", "20", iface}, nil
+		return inNetns(name, "unshare", "--mount", "--propagation", "private", "sh", "-c", dhcpcdIsolated, "sh", iface), nil
 	}
 	return nil, fmt.Errorf("no DHCP client for %s: need udhcpc (with %s) or dhcpcd", iface, udhcpcScript)
 }
 
+// dhcpcdIsolated runs dhcpcd for interface $1 with private state directories.
+const dhcpcdIsolated = `set -e
+for d in /run/dhcpcd /var/lib/dhcpcd; do mkdir -p "$d"; mount -t tmpfs tmpfs "$d"; done
+exec dhcpcd -q -1 -4 -L -t 20 "$1"`
+
 func netnsName(taskID string) string { return "ecs-" + taskID }
+
+// inNetns runs a command in the named netns. `ip netns exec` and `ip -n` also
+// remount /sys, which fails in a container guest; nsenter enters the netns only.
+func inNetns(name string, cmd ...string) []string {
+	return append([]string{"nsenter", "--net=" + netnsRunDir + "/" + name}, cmd...)
+}
 func netnsPathFor(taskID string) string {
 	return netnsRunDir + "/" + netnsName(taskID)
 }
@@ -119,8 +130,8 @@ func (n *taskNetns) Setup(taskID, mac string) (string, error) {
 	}
 	steps := [][]string{
 		{"ip", "link", "set", iface, "netns", name},
-		{"ip", "-n", name, "link", "set", "lo", "up"},
-		{"ip", "-n", name, "link", "set", iface, "up"},
+		inNetns(name, "ip", "link", "set", "lo", "up"),
+		inNetns(name, "ip", "link", "set", iface, "up"),
 		dhcp,
 		// Credentials path: a veth into the host netns plus a host-routed /32 to the
 		// credential endpoint, so the container reaches 169.254.170.2 without it
@@ -128,9 +139,9 @@ func (n *taskNetns) Setup(taskID, mac string) (string, error) {
 		{"ip", "link", "add", hostVeth, "type", "veth", "peer", "name", credTaskVeth, "netns", name},
 		{"ip", "addr", "add", hostIP + "/30", "dev", hostVeth},
 		{"ip", "link", "set", hostVeth, "up"},
-		{"ip", "-n", name, "addr", "add", taskIP + "/30", "dev", credTaskVeth},
-		{"ip", "-n", name, "link", "set", credTaskVeth, "up"},
-		{"ip", "-n", name, "route", "add", credEndpointCIDR, "via", hostIP},
+		inNetns(name, "ip", "addr", "add", taskIP+"/30", "dev", credTaskVeth),
+		inNetns(name, "ip", "link", "set", credTaskVeth, "up"),
+		inNetns(name, "ip", "route", "add", credEndpointCIDR, "via", hostIP),
 	}
 	for _, s := range steps {
 		if _, err := n.run.Run(s[0], s[1:]...); err != nil {
@@ -159,17 +170,54 @@ func credSubnet(taskID string) (hostIP, taskIP string) {
 	return hostIP, taskIP
 }
 
-// Teardown deletes the task netns (releasing the moved NIC). Idempotent enough
-// for the stop path: a missing netns is reported but not fatal to the caller.
+// Teardown moves the task ENI back to the host netns and deletes the task
+// netns. Idempotent enough for the stop path: a missing netns is reported but
+// not fatal to the caller.
 func (n *taskNetns) Teardown(taskID string) error {
 	name := netnsName(taskID)
 	// Deleting the netns destroys the task-side veth and its host peer; remove the
 	// host side explicitly too so a leaked half from a partial setup is reaped.
 	_, _ = n.run.Run("ip", "link", "del", credVethName(taskID))
+	n.returnENIs(name)
 	if _, err := n.run.Run("ip", "netns", "del", name); err != nil {
 		return fmt.Errorf("netns del %s: %w", name, err)
 	}
 	return nil
+}
+
+// returnENIs moves each task ENI in the netns back to the netns of PID 1.
+// Deleting the netns would destroy an ENI that is a veth, as on a container
+// guest, and the ENI stays attached until the scheduler detaches it.
+func (n *taskNetns) returnENIs(name string) {
+	cmd := inNetns(name, "ip", "-o", "link")
+	out, err := n.run.Run(cmd[0], cmd[1:]...)
+	if err != nil {
+		return
+	}
+	for _, iface := range linkNames(out) {
+		if iface == "lo" || iface == credTaskVeth {
+			continue
+		}
+		mv := inNetns(name, "ip", "link", "set", iface, "netns", "1")
+		_, _ = n.run.Run(mv[0], mv[1:]...)
+	}
+}
+
+// linkNames returns the interface names in `ip -o link` output.
+func linkNames(out string) []string {
+	var names []string
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimSuffix(fields[1], ":")
+		if i := strings.IndexByte(name, '@'); i >= 0 {
+			name = name[:i]
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // waitForNIC polls until a NIC with the given MAC appears in the host netns,

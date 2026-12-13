@@ -195,11 +195,11 @@ func TestENIReconciler_DetachReplayLeavesAReattachAfterTheClaim(t *testing.T) {
 	// once it is, which is after the sweep.
 	deferred := false
 	hookENIKV(f.daemon.vpcService).afterUpdate = onceAt(1, func() {
-		if !f.vmInst.ENIRequests.Mu.TryLock() {
+		if !f.vmInst.ENIRequests.TryLock() {
 			deferred = true
 			return
 		}
-		f.vmInst.ENIRequests.Mu.Unlock()
+		f.vmInst.ENIRequests.Unlock()
 		customer()
 	})
 

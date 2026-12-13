@@ -1535,3 +1535,38 @@ func TestNodegroupCalls_UnreadableClusterSurfacesError(t *testing.T) {
 	_, err = GetNodegroupRecord(ctx, f.kv, "c1", "ng1")
 	require.NoError(t, err, "a failed cluster read must not delete the node group")
 }
+
+// With GPU images of both architectures imported, a node group boots the
+// image of its type's architecture and reports the matching GPU AMI type.
+func TestCreateNodegroup_GPUImageMatchesTypeArchitecture(t *testing.T) {
+	t.Parallel()
+	gpuImage := func(id, arch, created string) *ec2.Image {
+		return &ec2.Image{ImageId: aws.String(id), Architecture: aws.String(arch), CreationDate: aws.String(created),
+			Tags: []*ec2.Tag{
+				{Key: aws.String(tags.ManagedByKey), Value: aws.String(tags.ManagedByEKS)},
+				{Key: aws.String(tags.GPUVendorKey), Value: aws.String(tags.GPUVendorNVIDIA)},
+			}}
+	}
+	cases := []struct{ typ, ami, amiType string }{
+		{"gb10.small", "ami-gpu-arm", amiTypeAL2023ARM64NVIDIA},
+		{"g5.xlarge", "ami-gpu-x86", eks.AMITypesAl2X8664Gpu},
+	}
+	for _, tc := range cases {
+		f := newEKSServiceFixture(t)
+		seedActiveClusterWithToken(t, f, "c1")
+		f.svc.deps.Image = &filteringK3sAMI{images: []*ec2.Image{
+			gpuImage("ami-gpu-x86", "x86_64", "2026-06-01T00:00:00.000Z"),
+			gpuImage("ami-gpu-arm", "arm64", "2026-01-01T00:00:00.000Z"),
+		}}
+		in := createNGInput("c1", "ng-gpu", 1)
+		in.InstanceTypes = aws.StringSlice([]string{tc.typ})
+		markWorkersReady(t, f, "c1", "ng-gpu", 1)
+		out, err := f.svc.CreateNodegroup(context.Background(), in, testAccountID)
+		require.NoError(t, err, tc.typ)
+		assert.Equal(t, tc.amiType, aws.StringValue(out.Nodegroup.AmiType), tc.typ)
+		f.svc.WaitLaunches()
+
+		require.Len(t, f.worker.runCalls, 1, tc.typ)
+		assert.Equal(t, tc.ami, aws.StringValue(f.worker.runCalls[0].ImageId), tc.typ)
+	}
+}

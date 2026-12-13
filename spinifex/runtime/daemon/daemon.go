@@ -583,6 +583,9 @@ func NewResourceManager(gpuModels []instancetypes.GPUModel, migProfiles []instan
 	if len(migProfiles) > 0 {
 		maps.Copy(instanceTypes, instancetypes.GenerateMIGTypes(migProfiles, arch))
 	}
+	if arch == "arm64" && instancetypes.GB10HostReady() {
+		maps.Copy(instanceTypes, instancetypes.GenerateGB10Types())
+	}
 
 	slog.Info("System resources detected",
 		"hostVCPU", hostVCPU, "physicalCores", physicalCoreCount(), "smt", smtState(), "hostMemGB", totalMemGB,

@@ -976,7 +976,7 @@ spot-price: On owned hardware there is no spot-to-on-demand price differential, 
 
 ## iam
 
-`2010-05-08` — 82 of 180 modelled operations implemented (45.6%), 0 stubbed, 21 require SDK v2, 19 not applicable, 0 registered outside the pinned model.
+`2010-05-08` — 83 of 180 modelled operations implemented (46.1%), 0 stubbed, 21 require SDK v2, 19 not applicable, 0 registered outside the pinned model.
 
 ### Not implemented
 
@@ -1034,7 +1034,6 @@ spot-price: On owned hardware there is no spot-to-on-demand price differential, 
 - `UpdateAccountPasswordPolicy`
 - `UpdateGroup`
 - `UpdateLoginProfile`
-- `UpdateOpenIDConnectProviderThumbprint`
 - `UpdateSAMLProvider`
 - `UpdateServerCertificate`
 - `UploadServerCertificate`

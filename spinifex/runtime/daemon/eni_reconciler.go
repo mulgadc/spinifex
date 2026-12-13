@@ -7,6 +7,7 @@ import (
 	"time"
 
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 )
 
@@ -164,6 +165,10 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 	// Row 1: steady attached, device present — re-adopt the slot if the
 	// in-memory map was lost across restart. Not a reap.
 	case present:
+		if vm.IsContainer(instance) {
+			r.vmMgr.AdoptENISlotIf(instance, eniID, slot, r.stillHolds(instance, rec))
+			return false
+		}
 		r.vmMgr.AdoptENISlot(instance, eniID, slot)
 		return false
 
@@ -173,11 +178,58 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 		if !r.isStale(rec, at) {
 			return false
 		}
+		if vm.IsContainer(instance) && rec.AttachmentStatus == "attached" && slot > 0 {
+			return r.replug(instance, rec, slot)
+		}
 		slog.Info("eni-reconciler: KV attached but device absent, detaching", "instanceId", instance.ID, "eniId", eniID, "slot", slot)
 		return r.finalizeDetached(instance, rec)
 
 	default:
 		return false
+	}
+}
+
+// replug restores the link of a container guest's attached ENI in its slot.
+// A container guest loses the link when its namespace goes, which ends no
+// attachment on AWS.
+func (r *eniReconciler) replug(instance *vm.VM, rec *ec2vpc.ENIRecord, slot int) bool {
+	claim := func() bool {
+		return r.writeIf(instance, rec, "re-plug claim", func(stored *ec2vpc.ENIRecord) { stored.AttachmentStateAt = r.now() })
+	}
+	slog.Info("eni-reconciler: KV attached but link absent, re-plugging", "instanceId", instance.ID, "eniId", rec.NetworkInterfaceId, "slot", slot)
+	err := r.vmMgr.ReplugENIIf(context.Background(), instance, rec.NetworkInterfaceId, rec.MacAddress, slot, claim)
+	if errors.Is(err, vm.ErrENIAttachmentChanged) {
+		return false
+	}
+	if err != nil {
+		slog.Warn("eni-reconciler: re-plug failed", "instanceId", instance.ID, "eniId", rec.NetworkInterfaceId, "err", err)
+		return false
+	}
+	return true
+}
+
+// stillHolds reads the stored record and reports whether it is still in the
+// attachment state rec shows.
+func (r *eniReconciler) stillHolds(instance *vm.VM, rec *ec2vpc.ENIRecord) func() bool {
+	return func() bool {
+		stored, err := r.vpc.GetENIRecord(instance.AccountID, rec.NetworkInterfaceId)
+		return err == nil && ec2vpc.SameAttachment(rec)(&stored)
+	}
+}
+
+// unclaimed reads the record of the ENI that holds the slot now. It runs under
+// the ENI lock, so an attach that took the slot after the sweep's listing counts
+// as claimed. A failed read, other than not found, counts as claimed.
+func (r *eniReconciler) unclaimed(instance *vm.VM) func(eniID string) bool {
+	return func(eniID string) bool {
+		if eniID == "" {
+			return true
+		}
+		rec, err := r.vpc.GetENIRecord(instance.AccountID, eniID)
+		if err != nil {
+			return awserrors.IsErrorCode(err, awserrors.ErrorInvalidNetworkInterfaceIDNotFound)
+		}
+		return rec.InstanceId != instance.ID
 	}
 }
 
@@ -190,7 +242,11 @@ func (r *eniReconciler) sweepOrphanDevices(instance *vm.VM, live map[int]string,
 			continue
 		}
 		slog.Info("eni-reconciler: removing orphan hot-plug device", "instanceId", instance.ID, "slot", slot)
-		if err := r.vmMgr.RemoveENIDeviceBySlot(instance, slot); err != nil {
+		err := r.vmMgr.RemoveENIDeviceBySlot(instance, slot, r.unclaimed(instance))
+		if errors.Is(err, vm.ErrENIAttachmentChanged) {
+			continue
+		}
+		if err != nil {
 			slog.Warn("eni-reconciler: orphan device removal failed", "instanceId", instance.ID, "slot", slot, "err", err)
 			continue
 		}
@@ -207,8 +263,10 @@ func (r *eniReconciler) sweepOrphanSlots(instance *vm.VM, knownENIs map[string]b
 		if knownENIs[eniID] {
 			continue
 		}
-		slog.Info("eni-reconciler: releasing orphan slot entry", "instanceId", instance.ID, "eniId", eniID)
-		r.vmMgr.ReleaseENISlot(instance, eniID)
+		if !r.vmMgr.ReleaseENISlotIf(instance, eniID, r.unclaimed(instance)) {
+			continue
+		}
+		slog.Info("eni-reconciler: released orphan slot entry", "instanceId", instance.ID, "eniId", eniID)
 		reaped++
 	}
 	return reaped

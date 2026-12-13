@@ -65,6 +65,20 @@ func TestENIReconciler_AttachedPresent_ReadoptsSlot(t *testing.T) {
 	assert.Equal(t, 1, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID))
 }
 
+// The row 1 adopt of a container guest reads the stored record, so a detach
+// that ends the attachment after the sweep's read stops the adopt.
+func TestENIReconciler_StillHolds(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	seedAttached(t, f, "attached", 1, time.Minute, false, false)
+	seen := eniStatus(t, f)
+	assert.True(t, r.stillHolds(f.vmInst, &seen)())
+
+	require.NoError(t, f.daemon.vpcService.UpdateENI(testAccountID, f.eniID, func(r *ec2vpc.ENIRecord) {
+		r.AttachmentStatus = "detaching"
+	}))
+	assert.False(t, r.stillHolds(f.vmInst, &seen)())
+}
+
 // Row 2: KV attached but the guest no longer exposes the device → detach.
 func TestENIReconciler_AttachedAbsent_Detaches(t *testing.T) {
 	f, r := newReconcilerFixture(t)
@@ -77,6 +91,26 @@ func TestENIReconciler_AttachedAbsent_Detaches(t *testing.T) {
 	assert.Equal(t, "available", rec.Status)
 	assert.Empty(t, rec.AttachmentStatus)
 	assert.Equal(t, 0, rec.HotPlugSlot)
+}
+
+// Row 2 on a container guest: the link goes with the guest's namespace, which
+// ends no attachment, so the reconciler restores it in the recorded slot.
+func TestENIReconciler_ContainerAttachedAbsent_Replugs(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	f.vmInst.InstanceType = "gb10.small"
+	f.vmInst.QMPClient = nil
+	seedAttached(t, f, "attached", 2, time.Minute, false, false)
+	before := eniStatus(t, f).AttachmentStateAt
+
+	reaped, err := r.Sweep(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, reaped)
+	rec := eniStatus(t, f)
+	assert.Equal(t, "in-use", rec.Status)
+	assert.Equal(t, "attached", rec.AttachmentStatus)
+	assert.Equal(t, 2, rec.HotPlugSlot)
+	assert.True(t, rec.AttachmentStateAt.After(before), "the re-plug claims the record")
+	assert.Equal(t, 2, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID))
 }
 
 // Row 3: attach interrupted, device made it → finish to attached.
@@ -147,6 +181,22 @@ func TestENIReconciler_OrphanSlot_Released(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, reaped)
 	assert.Equal(t, 0, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, "eni-ghost"))
+}
+
+// A sweep saw ENI A live in slot 1 and listed no record for it. A then detached
+// and ENI B attached in slot 1 before the orphan passes ran: B keeps its link
+// and its slot.
+func TestENIReconciler_StaleSweep_KeepsReusedSlot(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	f.vmInst.InstanceType = "gb10.small"
+	f.vmInst.QMPClient = nil
+	seedAttached(t, f, "attached", 1, time.Minute, false, false)
+	f.daemon.vmMgr.AdoptENISlot(f.vmInst, f.eniID, 1)
+
+	staleLive := map[int]string{1: vm.TapDeviceName("eni-a")}
+	assert.Equal(t, 0, r.sweepOrphanDevices(f.vmInst, staleLive, map[int]bool{}))
+	assert.Equal(t, 0, r.sweepOrphanSlots(f.vmInst, map[string]bool{}))
+	assert.Equal(t, 1, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID))
 }
 
 // Staleness gate: a fresh attaching transition is left untouched so the

@@ -72,3 +72,13 @@ type NetworkPlumber interface {
 	// is safe for an ENI that never had one.
 	RemoveVPCHostPort(eniID string) error
 }
+
+// VethPlumber is a NetworkPlumber that can also give a container guest a veth
+// pair. The host end joins the bridge as a tap would; the peer is moved into
+// the guest's network namespace by the root-run guest steps.
+type VethPlumber interface {
+	SetupVeth(spec TapSpec, peer string) error
+	// SetupVethInNetns is SetupVeth with the peer made in the network namespace
+	// at netnsPath, named peer, with peerMAC and spec.MTU. The peer stays down.
+	SetupVethInNetns(spec TapSpec, peer, netnsPath, peerMAC string) error
+}

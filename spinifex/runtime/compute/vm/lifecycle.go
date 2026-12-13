@@ -151,6 +151,9 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	if !m.launchStillValid(instance) {
 		return nil
 	}
+	if isContainer(instance) {
+		return m.launchContainer(ctx, instance)
+	}
 
 	// Before the reason below is cleared, so a refused start changes nothing.
 	if pre == nil {
@@ -1522,8 +1525,8 @@ func (m *Manager) initENIRequests(instance *VM) {
 		slots = append(slots, i)
 	}
 	m.Inspect(instance, func(v *VM) {
-		v.ENIRequests.Mu.Lock()
-		defer v.ENIRequests.Mu.Unlock()
+		v.ENIRequests.Lock()
+		defer v.ENIRequests.Unlock()
 		v.ENIRequests.AvailableSlots = slots
 		if v.ENIRequests.AttachedByENIID == nil {
 			v.ENIRequests.AttachedByENIID = make(map[string]int)

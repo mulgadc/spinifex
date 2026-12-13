@@ -301,7 +301,7 @@ func (s *EKSServiceImpl) createNodegroup(ctx context.Context, acctKV jetstream.K
 	// reported amiType is forced to the GPU variant to stay truthful about
 	// what actually launches.
 	if gpuEnabled {
-		amiType = eks.AMITypesAl2X8664Gpu
+		amiType = gpuAMIType(typesArch)
 	}
 	version := aws.StringValue(input.Version)
 	if version == "" {
@@ -457,12 +457,12 @@ func (s *EKSServiceImpl) stageGPUDeviceAddon(ctx context.Context, accountID, clu
 // with no matching GPU AMI errors rather than silently falling back to the
 // non-GPU image.
 func resolveWorkerAMI(ctx context.Context, amiSvc k3sAMIResolver, accountID string, rec *NodegroupRecord) (string, error) {
-	if rec.GPUEnabled {
-		return lookupEKSGPUNodeAMI(ctx, amiSvc, accountID, rec.GPUVendor)
-	}
 	// The type that launches decides, not the recorded AMI type: a group
 	// recorded with a mismatched pair must keep launching a bootable image.
 	arch, _ := instancetypes.DefaultArchitecture(workerInstanceType(rec))
+	if rec.GPUEnabled {
+		return lookupEKSGPUNodeAMI(ctx, amiSvc, accountID, rec.GPUVendor, arch)
+	}
 	return lookupEKSServerAMI(ctx, amiSvc, accountID, arch)
 }
 

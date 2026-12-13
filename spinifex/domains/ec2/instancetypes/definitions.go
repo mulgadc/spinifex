@@ -77,6 +77,11 @@ func GPUVendorForType(instanceType string) string {
 	// gpu.* and mig.* fall through to "": neither names a family, so no
 	// knownGPUModels entry matches and the vendor comes from discovery instead.
 	family, _, _ := strings.Cut(instanceType, ".")
+	// gb10 shares the host GPU and is not a PCI model: a knownGPUModels entry
+	// would make discovery claim the GB10 for passthrough.
+	if family == GB10Family {
+		return "nvidia"
+	}
 	for i := range knownGPUModels {
 		if knownGPUModels[i].Family == family {
 			return strings.ToLower(knownGPUModels[i].Manufacturer)

@@ -375,17 +375,20 @@ func lookupEKSServerAMI(ctx context.Context, amiSvc k3sAMIResolver, accountID, a
 		"eks: multiple AMIs match managed-by=eks; using newest")
 }
 
-// lookupEKSGPUNodeAMI resolves the GPU-tagged EKS node AMI for vendor (e.g.
+// lookupEKSGPUNodeAMI resolves the GPU-tagged EKS node AMI of arch for vendor (e.g.
 // "nvidia") by the spinifex:managed-by=eks + gpu-vendor tags. There is no
 // fallback to the non-GPU AMI: a missing GPU image is a hard failure, since
 // running a GPU workload on a driverless image is worse than a clear error.
-func lookupEKSGPUNodeAMI(ctx context.Context, amiSvc k3sAMIResolver, accountID, vendor string) (string, error) {
+func lookupEKSGPUNodeAMI(ctx context.Context, amiSvc k3sAMIResolver, accountID, vendor, arch string) (string, error) {
 	filters := []*ec2.Filter{
 		{Name: aws.String("tag:" + tags.ManagedByKey), Values: aws.StringSlice([]string{tags.ManagedByEKS})},
 		{Name: aws.String("tag:" + tags.GPUVendorKey), Values: aws.StringSlice([]string{vendor})},
 	}
 	desc := fmt.Sprintf("tag:%s=%s, tag:%s=%s", tags.ManagedByKey, tags.ManagedByEKS, tags.GPUVendorKey, vendor)
-	return resolveNewestAMI(ctx, amiSvc, accountID, filters, "", false,
+	if arch != "" {
+		desc += ", architecture " + arch
+	}
+	return resolveNewestAMI(ctx, amiSvc, accountID, filters, arch, false,
 		"describe eks GPU node AMI ("+desc+")", ErrEKSGPUNodeAMINotFound, desc,
 		"eks: multiple GPU AMIs match managed-by=eks+gpu-vendor; using newest")
 }

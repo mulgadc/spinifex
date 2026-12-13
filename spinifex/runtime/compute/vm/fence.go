@@ -192,6 +192,10 @@ func (m *Manager) killFencedQEMU(ctx context.Context, instance *VM) bool {
 // proves the exit. An answered quit without a PID file stops the guest but
 // proves nothing, since the process can still be running.
 func (m *Manager) stopFencedQEMU(ctx context.Context, instance *VM) (stopped, exited bool) {
+	if isContainer(instance) {
+		gone := killContainer(ctx, instance)
+		return gone, gone
+	}
 	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err != nil || pid <= 0 {
 		// No PID to kill, so ask QEMU itself; quit skips the guest's shutdown.

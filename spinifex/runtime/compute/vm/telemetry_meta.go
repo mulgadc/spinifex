@@ -23,7 +23,7 @@ func telemetryPeriodSeconds(v *VM) int {
 
 // telemetryTaps lists the VPC data-plane taps whose host counters yield
 // NetworkIn/Out: primary ENI, launch-time extra ENIs, and hot-plugged ENIs.
-// Callers must not hold v.ENIRequests.Mu.
+// Callers must not hold v.ENIRequests lock.
 func telemetryTaps(v *VM) []string {
 	seen := map[string]bool{}
 	var taps []string
@@ -41,11 +41,11 @@ func telemetryTaps(v *VM) []string {
 	for _, e := range v.ExtraENIs {
 		add(e.ENIID)
 	}
-	v.ENIRequests.Mu.Lock()
+	v.ENIRequests.Lock()
 	for eniID := range v.ENIRequests.AttachedByENIID {
 		add(eniID)
 	}
-	v.ENIRequests.Mu.Unlock()
+	v.ENIRequests.Unlock()
 	sort.Strings(taps)
 	return taps
 }

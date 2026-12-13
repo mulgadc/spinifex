@@ -215,7 +215,7 @@ func TestLookupECSGPUNodeAMI_SelectsGPUTaggedAMI(t *testing.T) {
 	t.Parallel()
 	images := &stubImages{images: []*ec2.Image{ecsGPUNodeImage("ami-ecs-gpu", "2026-06-01T00:00:00.000Z")}}
 
-	got, err := lookupECSGPUNodeAMI(context.Background(), images, testAccountID, tags.GPUVendorNVIDIA)
+	got, err := lookupECSGPUNodeAMI(context.Background(), images, testAccountID, tags.GPUVendorNVIDIA, "")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-ecs-gpu", got)
 }
@@ -224,7 +224,7 @@ func TestLookupECSGPUNodeAMI_NoGPUAMINoFallback(t *testing.T) {
 	t.Parallel()
 	images := &stubImages{images: nil}
 
-	_, err := lookupECSGPUNodeAMI(context.Background(), images, testAccountID, tags.GPUVendorNVIDIA)
+	_, err := lookupECSGPUNodeAMI(context.Background(), images, testAccountID, tags.GPUVendorNVIDIA, "")
 	require.ErrorIs(t, err, ErrECSGPUNodeAMINotFound)
 	assert.Contains(t, err.Error(), "gpu-vendor=nvidia")
 }
@@ -236,7 +236,7 @@ func TestLookupECSGPUNodeAMI_NewestCreationDateWins(t *testing.T) {
 		ecsGPUNodeImage("ami-ecs-gpu-new", "2026-06-01T00:00:00.000Z"),
 	}}
 
-	got, err := lookupECSGPUNodeAMI(context.Background(), images, testAccountID, tags.GPUVendorNVIDIA)
+	got, err := lookupECSGPUNodeAMI(context.Background(), images, testAccountID, tags.GPUVendorNVIDIA, "")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-ecs-gpu-new", got)
 }
@@ -342,4 +342,31 @@ func TestProvisionCapacity_AMINotFound(t *testing.T) {
 	}, testAccountID)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrECSNodeAMINotFound)
+}
+
+// With GPU images of both architectures imported, the type's architecture
+// picks the image.
+func TestProvisionCapacity_GPUImageMatchesTypeArchitecture(t *testing.T) {
+	t.Parallel()
+	x86 := ecsGPUNodeImage("ami-gpu-x86", "2026-06-01T00:00:00.000Z")
+	x86.Architecture = aws.String("x86_64")
+	arm := ecsGPUNodeImage("ami-gpu-arm", "2026-01-01T00:00:00.000Z")
+	arm.Architecture = aws.String("arm64")
+
+	for typ, want := range map[string]string{"gb10.small": "ami-gpu-arm", "g5.xlarge": "ami-gpu-x86"} {
+		var captured *ec2.RunInstancesInput
+		svc := NewService(nil, testRegion, "internal").WithDeps(Deps{
+			IAM:    newStubIAM(),
+			Images: &filteringStubImages{images: []*ec2.Image{x86, arm}},
+			RunInstances: func(_ context.Context, in *ec2.RunInstancesInput, _ string) (*ec2.Reservation, error) {
+				captured = in
+				return &ec2.Reservation{Instances: []*ec2.Instance{{InstanceId: aws.String("i-gpu-1")}}}, nil
+			},
+		})
+		_, err := svc.ProvisionCapacity(context.Background(), &ProvisionCapacityInput{
+			Cluster: "web", InstanceType: typ, SubnetID: "subnet-1", SecurityGroupID: "sg-1",
+		}, testAccountID)
+		require.NoError(t, err, typ)
+		assert.Equal(t, want, aws.StringValue(captured.ImageId), typ)
+	}
 }

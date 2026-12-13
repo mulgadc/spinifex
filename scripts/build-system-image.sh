@@ -115,7 +115,9 @@ case "$DISTRO" in
             echo "ERROR: Manifest missing required field: UBUNTU_VERSION"
             exit 1
         fi
-        SOURCE_IMAGE="ubuntu-${UBUNTU_VERSION}-minimal-cloudimg-amd64.img"
+        UBUNTU_ARCH="amd64"
+        [[ "$HOST_ARCH" == "aarch64" ]] && UBUNTU_ARCH="arm64"
+        SOURCE_IMAGE="ubuntu-${UBUNTU_VERSION}-minimal-cloudimg-${UBUNTU_ARCH}.img"
         SOURCE_URL="https://cloud-images.ubuntu.com/minimal/releases/${UBUNTU_CODENAME:-noble}/release/${SOURCE_IMAGE}"
         OUTPUT_IMAGE="${BUILD_DIR}/${IMAGE_NAME}-ubuntu.qcow2"
         OUTPUT_RAW="${BUILD_DIR}/${IMAGE_NAME}-ubuntu.raw"

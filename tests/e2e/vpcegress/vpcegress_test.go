@@ -58,7 +58,7 @@ wait
 `, egressTarget, apiHost, apiPort)
 }
 
-// Verifies: Q-98.
+// Verifies: Q-98, Q-275.2.
 func TestVPCEgress(t *testing.T) {
 	env := harness.LoadEnv(t)
 	if env.Mode != harness.ModeSingle {

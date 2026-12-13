@@ -96,10 +96,20 @@ func runGatewaySpread(t *testing.T, fix *Fixture) {
 			if active[vpc] == "" {
 				return fmt.Errorf("%s has no active gateway chassis yet", vpc)
 			}
+			top := 0
 			for _, ch := range names {
-				if _, ok := prios[vpc][ch]; !ok {
+				p, ok := prios[vpc][ch]
+				if !ok {
 					return fmt.Errorf("%s has no Gateway_Chassis row for %s yet", vpc, ch)
 				}
+				if want := topology.GatewayChassisPriority(vpc, ch); p != want {
+					return fmt.Errorf("%s: chassis %s has priority %d, want %d", vpc, ch, p, want)
+				}
+				top = max(top, p)
+			}
+			// Southbound can lag the Northbound priorities, so the binding is polled too.
+			if prios[vpc][active[vpc]] != top {
+				return fmt.Errorf("%s is active on %s, not yet on a top-priority chassis", vpc, active[vpc])
 			}
 		}
 		return nil

@@ -55,4 +55,6 @@ if [ -r "${UID_MAP}" ] && ! awk 'NR == 1 && $1 == 0 && $2 == 0 && $3 == 42949672
     EXTRA_ARGS="${EXTRA_ARGS} --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0"
 fi
 
-echo "K3S_AGENT_EXTRA_ARGS=${EXTRA_ARGS}" > "${DROPIN}"
+# The unit sources this file, so the value is quoted: an unquoted value with a
+# space runs its second word as a command and k3s starts with no arguments.
+printf "K3S_AGENT_EXTRA_ARGS='%s'\n" "${EXTRA_ARGS}" > "${DROPIN}"

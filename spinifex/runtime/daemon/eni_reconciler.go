@@ -7,6 +7,7 @@ import (
 	"time"
 
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 )
 
@@ -216,24 +217,19 @@ func (r *eniReconciler) stillHolds(instance *vm.VM, rec *ec2vpc.ENIRecord) func(
 	}
 }
 
-// unclaimed lists the instance's attachments again. It runs under the ENI lock,
-// so an attach that took a slot after the sweep's listing counts as claimed.
-// A failed listing claims everything.
+// unclaimed reads the record of the ENI that holds the slot now. It runs under
+// the ENI lock, so an attach that took the slot after the sweep's listing counts
+// as claimed. A failed read, other than not found, counts as claimed.
 func (r *eniReconciler) unclaimed(instance *vm.VM) func(eniID string) bool {
 	return func(eniID string) bool {
 		if eniID == "" {
 			return true
 		}
-		enis, err := r.vpc.ListInstanceENIs(instance.AccountID, instance.ID)
+		rec, err := r.vpc.GetENIRecord(instance.AccountID, eniID)
 		if err != nil {
-			return false
+			return awserrors.IsErrorCode(err, awserrors.ErrorInvalidNetworkInterfaceIDNotFound)
 		}
-		for i := range enis {
-			if enis[i].NetworkInterfaceId == eniID {
-				return false
-			}
-		}
-		return true
+		return rec.InstanceId != instance.ID
 	}
 }
 

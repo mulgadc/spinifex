@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,7 +23,11 @@ type levelWatch struct {
 	read func(ctx context.Context) (featurelevel.Record, uint64, error)
 
 	granted  atomic.Bool
+	spread   atomic.Bool   // level 4 active: per-VPC gateway priorities
 	revision atomic.Uint64 // the record revision granted was last set from
+	// fence is held for reading by each gateway priority write and for writing
+	// while the view changes, so a reported revision has no older write in flight.
+	fence sync.RWMutex
 	// changed receives, without blocking, each time the grant flips, so the
 	// reconcile pass re-renders installed ACLs without waiting for a resync.
 	changed chan struct{}
@@ -41,6 +46,14 @@ func (e *LevelAboveBuildError) Error() string {
 // first successful read.
 func (w *levelWatch) Granted() bool { return w.granted.Load() }
 
+// GatewayFence runs a gateway priority write with the current level view held,
+// so the view cannot change, nor its revision be reported, until write returns.
+func (w *levelWatch) GatewayFence(write func(spread bool) error) error {
+	w.fence.RLock()
+	defer w.fence.RUnlock()
+	return write(w.spread.Load())
+}
+
 // Revision is the record revision Granted reflects.
 func (w *levelWatch) Revision() uint64 { return w.revision.Load() }
 
@@ -55,9 +68,12 @@ func (w *levelWatch) observe(ctx context.Context) error {
 		w.grant(false)
 		return &LevelAboveBuildError{Recorded: rec.Level}
 	}
+	w.fence.Lock()
+	defer w.fence.Unlock()
 	// Granted before the revision, so a status reporting this revision
 	// already reflects it.
 	w.grant(rec.Active(featurelevel.GatewayEndpoints))
+	w.spread.Store(rec.Active(featurelevel.GatewaySpread))
 	w.revision.Store(rev)
 	return nil
 }

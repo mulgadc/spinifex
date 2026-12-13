@@ -94,7 +94,7 @@ func ClearNexthopMAC(ctx context.Context, runner Runner, nbAddr, lrpName string)
 	if err != nil {
 		return fmt.Errorf("ovn-nbctl find static_mac_binding logical_port=%s: %w", lrpName, err)
 	}
-	for _, uuid := range strings.Fields(string(out)) {
+	for uuid := range strings.FieldsSeq(string(out)) {
 		if _, err := runner.Run(ctx, "ovn-nbctl", append(append([]string{}, db...),
 			"--if-exists", "destroy", "static_mac_binding", uuid)...); err != nil {
 			return fmt.Errorf("ovn-nbctl destroy static_mac_binding %s: %w", uuid, err)

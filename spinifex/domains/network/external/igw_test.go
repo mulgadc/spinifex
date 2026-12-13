@@ -757,7 +757,7 @@ func TestAttachIGW_NexthopSeed_CalledWhenGatewayOwnsNAT(t *testing.T) {
 
 // The distributed gateway port is link-local, so an upstream router that ignores
 // ARP from 169.254.0.1 never resolves; only the seeded binding gives the VPC egress.
-// Verifies: Q-98
+// Verifies: Q-98.
 func TestAttachIGW_NexthopSeed_CalledWhenModeIsDistributed(t *testing.T) {
 	ctx := context.Background()
 	m := mock.New()

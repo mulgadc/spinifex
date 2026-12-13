@@ -76,6 +76,34 @@ func SeedNexthopMAC(ctx context.Context, runner Runner, nbAddr, lrpName, nexthop
 	return nil
 }
 
+// ClearNexthopMAC removes every static OVN MAC binding on lrpName. Deleting
+// the port does not remove them, because Static_MAC_Binding is a root table.
+func ClearNexthopMAC(ctx context.Context, runner Runner, nbAddr, lrpName string) error {
+	if lrpName == "" {
+		return nil
+	}
+	if runner == nil {
+		runner = NewExecRunner()
+	}
+	var db []string
+	if nbAddr != "" {
+		db = []string{"--db=" + nbAddr, "--no-leader-only"}
+	}
+	out, err := runner.Run(ctx, "ovn-nbctl", append(append([]string{}, db...),
+		"--bare", "--columns=_uuid", "find", "static_mac_binding", "logical_port="+lrpName)...)
+	if err != nil {
+		return fmt.Errorf("ovn-nbctl find static_mac_binding logical_port=%s: %w", lrpName, err)
+	}
+	for _, uuid := range strings.Fields(string(out)) {
+		if _, err := runner.Run(ctx, "ovn-nbctl", append(append([]string{}, db...),
+			"--if-exists", "destroy", "static_mac_binding", uuid)...); err != nil {
+			return fmt.Errorf("ovn-nbctl destroy static_mac_binding %s: %w", uuid, err)
+		}
+		slog.Info("host: removed static OVN MAC binding", "lrp", lrpName, "uuid", uuid)
+	}
+	return nil
+}
+
 // localRouteDev is the dev `ip route get` reports for an address owned by this
 // host; the address itself still lives on a real link.
 const localRouteDev = "lo"

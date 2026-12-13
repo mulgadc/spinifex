@@ -922,3 +922,35 @@ func TestAttachIGW_GatewayMTUUpdateErrorNamesThePort(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), topology.GatewayRouterPort("vpc-1"))
 }
+
+// Static_MAC_Binding is a root table, so DetachIGW must remove the seeded rows
+// itself or they outlive the gateway port.
+func TestDetachIGW_NexthopClear_Called(t *testing.T) {
+	ctx := context.Background()
+	m := mock.New()
+	seedVPCRouter(t, m, "vpc-1", "10.0.0.0/16")
+	nm, err := policy.NewNATManager(m, policy.NATModeDistributed)
+	require.NoError(t, err)
+	var cleared []string
+	mgr, err := NewIGWManager(IGWManagerConfig{
+		OVN:          m,
+		Routes:       policy.NewRouteManager(m),
+		NAT:          nm,
+		Pool:         &ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24},
+		Allocator:    LinkLocalAllocator{},
+		Chassis:      []string{"chassis-a"},
+		NATMode:      policy.NATModeDistributed,
+		FlowsBarrier: func() error { return nil },
+		NexthopClear: func(_ context.Context, lrpName string) error {
+			cleared = append(cleared, lrpName)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: "vpc-1", InternetGatewayID: "igw-1"}))
+	require.Empty(t, cleared)
+
+	require.NoError(t, mgr.DetachIGW(ctx, "vpc-1"))
+
+	assert.Equal(t, []string{topology.GatewayRouterPort("vpc-1")}, cleared)
+}

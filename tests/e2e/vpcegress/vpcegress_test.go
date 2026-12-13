@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/tests/e2e/harness"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,7 +97,7 @@ func TestVPCEgress(t *testing.T) {
 	if nexthop != linkLocalNexthop {
 		mac := strings.TrimSpace(nbctl(t, "--bare", "--columns=mac", "find", "static_mac_binding",
 			"logical_port="+gwPort, "ip="+nexthop))
-		require.NotEmptyf(t, mac, "%s has no static MAC binding for nexthop %s; egress depends on the upstream router answering ARP from 169.254.0.1", gwPort, nexthop)
+		assert.NotEmptyf(t, mac, "%s has no static MAC binding for nexthop %s; egress depends on the upstream router answering ARP from 169.254.0.1", gwPort, nexthop)
 		harness.Detail(t, "nexthop_mac", mac)
 	}
 

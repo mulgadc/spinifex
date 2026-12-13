@@ -36,12 +36,27 @@ func attachVPCs(t *testing.T, chassis []string, vpcs []string) *mock.Client {
 	ctx := context.Background()
 	m := mock.New()
 	pool := &ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24}
-	mgr, _ := newTestIGWManager(t, m, policy.NATModeDistributed, pool, LinkLocalAllocator{}, chassis)
+	mgr, err := NewIGWManager(IGWManagerConfig{
+		OVN: m, Routes: policy.NewRouteManager(m), NAT: mustNAT(t, m), Pool: pool,
+		Allocator: LinkLocalAllocator{}, Chassis: chassis, NATMode: policy.NATModeDistributed,
+		FlowsBarrier: func() error { return nil }, GatewayFence: spreadOn,
+	})
+	require.NoError(t, err)
 	for _, vpc := range vpcs {
 		seedVPCRouter(t, m, vpc, "10.0.0.0/16")
 		require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: vpc, InternetGatewayID: "igw-" + vpc}))
 	}
 	return m
+}
+
+// spreadOn is the fence of a cluster at level 4.
+func spreadOn(write func(spread bool) error) error { return write(true) }
+
+func mustNAT(t *testing.T, m *mock.Client) policy.NATManager {
+	t.Helper()
+	nm, err := policy.NewNATManager(m, policy.NATModeDistributed)
+	require.NoError(t, err)
+	return nm
 }
 
 func testVPCIDs(n int) []string {
@@ -77,5 +92,25 @@ func TestAttachIGW_ActiveGatewayIndependentOfDiscoveryOrder(t *testing.T) {
 	b := attachVPCs(t, []string{"node1", "node2", "node3", "node4"}, vpcs)
 	for _, vpc := range vpcs {
 		assert.Equal(t, activeChassis(t, a, vpc), activeChassis(t, b, vpc), "vpc %s", vpc)
+	}
+}
+
+// Below level 4 every gateway keeps the legacy order an older vpcd writes, so
+// mixed versions never move a gateway.
+func TestAttachIGW_LegacyOrderBelowSpreadLevel(t *testing.T) {
+	ctx := context.Background()
+	m := mock.New()
+	pool := &ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24}
+	mgr, err := NewIGWManager(IGWManagerConfig{
+		OVN: m, Routes: policy.NewRouteManager(m), NAT: mustNAT(t, m), Pool: pool,
+		Allocator: LinkLocalAllocator{}, Chassis: []string{"node4", "node2", "node3", "node1"},
+		NATMode: policy.NATModeDistributed, FlowsBarrier: func() error { return nil },
+		GatewayFence: func(write func(spread bool) error) error { return write(false) },
+	})
+	require.NoError(t, err)
+	for _, vpc := range testVPCIDs(4) {
+		seedVPCRouter(t, m, vpc, "10.0.0.0/16")
+		require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: vpc, InternetGatewayID: "igw-" + vpc}))
+		assert.Equal(t, "node4", activeChassis(t, m, vpc), "legacy order puts the first listed chassis first")
 	}
 }

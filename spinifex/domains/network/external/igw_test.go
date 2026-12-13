@@ -136,8 +136,9 @@ func TestAttachIGW_Distributed_LinkLocalLRP(t *testing.T) {
 	assert.Equal(t, topology.GatewayRouterPort("vpc-1"), policies[0].ExternalIDs["spinifex:output_port"])
 	assert.Contains(t, policies[0].Match, topology.SubnetRouterPort("subnet-pub"))
 
-	// Gateway chassis set once per chassis.
-	assert.Equal(t, 2, m.SetGatewayChassisCalls)
+	// Every chassis priority is written in one call, so OVN never sees a partial set.
+	assert.Equal(t, 1, m.SetGatewayChassisPrioritiesCalls)
+	assert.Equal(t, 0, m.SetGatewayChassisCalls)
 
 	// Flows barrier ran.
 	assert.Equal(t, 1, *calls)
@@ -352,7 +353,7 @@ func TestAttachIGW_NoPoolNoChassis_UsesLinkLocalFallbacks(t *testing.T) {
 	require.Len(t, policies, 1)
 	assert.Nil(t, policies[0].Nexthop)
 	assert.Equal(t, []string{linkLocalGatewayNexthop}, policies[0].Nexthops)
-	assert.Equal(t, 0, m.SetGatewayChassisCalls)
+	assert.Equal(t, 0, m.SetGatewayChassisPrioritiesCalls)
 }
 
 func TestDetachIGW_RemovesVPCAttachmentPreservesSharedSwitch(t *testing.T) {

@@ -171,3 +171,61 @@ func TestLevelWatch_RunStopsVpcdWhenTheLevelRisesAboveItsBuild(t *testing.T) {
 		t.Fatal("the withdrawal wakes the reconcile pass")
 	}
 }
+
+// Per-VPC gateway priorities apply only while level 4 is active; a pending
+// rollback below it turns them off at the revision it is observed.
+func TestLevelWatch_SpreadFollowsLevel4(t *testing.T) {
+	src := &fixedRecord{rec: Record{Level: 3}, rev: 1}
+	w := &levelWatch{read: src.read}
+	spread := func() bool {
+		var got bool
+		require.NoError(t, w.GatewayFence(func(s bool) error { got = s; return nil }))
+		return got
+	}
+	require.NoError(t, w.observe(t.Context()))
+	assert.False(t, spread())
+
+	src.rec, src.rev = Record{Level: 4}, 2
+	require.NoError(t, w.observe(t.Context()))
+	assert.True(t, spread())
+
+	src.rec, src.rev = Record{Level: 4, Rollback: &featurelevel.Rollback{Target: 3}}, 3
+	require.NoError(t, w.observe(t.Context()))
+	assert.False(t, spread(), "a pending rollback below 4 restores the legacy order")
+}
+
+// A gateway write in flight holds the level view, so the new revision is not
+// reported until that write returns: a rollback that waits for the revision
+// cannot finish while a per-VPC write is still running.
+func TestLevelWatch_FenceHoldsTheRevisionUntilTheWriteReturns(t *testing.T) {
+	src := &fixedRecord{rec: Record{Level: 4}, rev: 1}
+	w := &levelWatch{read: src.read}
+	require.NoError(t, w.observe(t.Context()))
+
+	writing, release := make(chan bool), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- w.GatewayFence(func(s bool) error {
+			writing <- s
+			<-release
+			return nil
+		})
+	}()
+	require.True(t, <-writing, "the write sees level 4")
+
+	src.rec, src.rev = Record{Level: 4, Rollback: &featurelevel.Rollback{Target: 3}}, 2
+	observed := make(chan error, 1)
+	go func() { observed <- w.observe(context.Background()) }()
+
+	select {
+	case <-observed:
+		t.Fatal("the rollback revision was observed while a per-VPC write was in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	assert.Equal(t, uint64(1), w.Revision())
+
+	close(release)
+	require.NoError(t, <-done)
+	require.NoError(t, <-observed)
+	assert.Equal(t, uint64(2), w.Revision())
+}

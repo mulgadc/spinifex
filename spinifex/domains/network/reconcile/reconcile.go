@@ -109,6 +109,8 @@ type Config struct {
 	NodeHostname string
 	// Chassis is the SBDB-discovered chassis list for gateway LRP rebinding.
 	Chassis []string
+	// GatewayFence gives the gateway priority order. nil writes the legacy order.
+	GatewayFence topology.GatewayFence
 	// GatewayClaim verifies/repairs the SB chassis claim after rebinding. Optional.
 	GatewayClaim GatewayClaimVerifier
 	// DNSServer is the OVN dhcp_options dns_server value (a single IP or
@@ -191,6 +193,7 @@ type reconciler struct {
 	localAZ      string
 	host         string
 	chassis      []string
+	gatewayFence topology.GatewayFence
 	gwClaim      GatewayClaimVerifier
 	dnsServer    string
 	ipsecEnabled bool
@@ -275,6 +278,7 @@ func New(cfg Config) (Reconciler, error) {
 		localAZ:      cfg.LocalAZ,
 		host:         cfg.NodeHostname,
 		chassis:      cfg.Chassis,
+		gatewayFence: cfg.GatewayFence,
 		gwClaim:      cfg.GatewayClaim,
 		dnsServer:    dnsServer,
 		ipsecEnabled: !cfg.IPSecDisabled,

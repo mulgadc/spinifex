@@ -18,6 +18,7 @@ func rebindPriorities(t *testing.T, vpcID string, chassis []string) map[string]i
 	t.Helper()
 	r, m := newTestReconciler(t)
 	r.chassis = chassis
+	r.gatewayFence = func(write func(spread bool) error) error { return write(true) }
 	ctx := context.Background()
 	router := topology.VPCRouter(vpcID)
 	if err := m.CreateLogicalRouter(ctx, &nbdb.LogicalRouter{Name: router}); err != nil {
@@ -84,6 +85,7 @@ func TestRebindGatewayChassis_MatchesAttachIGW(t *testing.T) {
 		Pool:      &external.ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24},
 		Allocator: external.LinkLocalAllocator{}, Chassis: chassis, NATMode: policy.NATModeDistributed,
 		FlowsBarrier: func() error { return nil },
+		GatewayFence: func(write func(spread bool) error) error { return write(true) },
 	})
 	if err != nil {
 		t.Fatalf("NewIGWManager: %v", err)

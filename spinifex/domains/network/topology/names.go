@@ -44,6 +44,33 @@ func GatewayChassisPriority(vpcID, chassis string) int {
 	return int(binary.BigEndian.Uint64(sum[:8])%32767) + 1
 }
 
+// GatewayChassisPriorities is every chassis priority of one VPC's gateway port:
+// per-VPC when spread is on, else the legacy order an older build writes.
+func GatewayChassisPriorities(vpcID string, chassis []string, spread bool) map[string]int {
+	out := make(map[string]int, len(chassis))
+	for i, c := range chassis {
+		if spread {
+			out[c] = GatewayChassisPriority(vpcID, c)
+		} else {
+			out[c] = max(20-(i*5), 1)
+		}
+	}
+	return out
+}
+
+// GatewayFence runs a gateway priority write with whether the per-VPC order is
+// active. The caller holds the level view until write returns, so a reported
+// level revision means no write that used an older view is still running.
+type GatewayFence func(write func(spread bool) error) error
+
+// Run calls write through the fence; with no fence it writes the legacy order.
+func (f GatewayFence) Run(write func(spread bool) error) error {
+	if f == nil {
+		return write(false)
+	}
+	return f(write)
+}
+
 // ExternalSwitchShared is the single shared external logical switch. Every VPC
 // gateway router port attaches here so only one untagged localnet exists per
 // physical network — multiple per-VPC localnets on one uplink collide on L2.

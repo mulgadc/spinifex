@@ -444,7 +444,7 @@ func TestReconcile_ChassisRebindOnExistingIGW(t *testing.T) {
 	if err := igw.AttachIGW(ctx, external.IGWSpec{VPCID: "vpc-a", InternetGatewayID: "igw-a"}); err != nil {
 		t.Fatalf("seed AttachIGW: %v", err)
 	}
-	setCallsBefore := m.SetGatewayChassisCalls
+	setCallsBefore := m.SetGatewayChassisPrioritiesCalls
 
 	intent := IntentState{
 		VPCs:    map[string]topology.VPCSpec{},
@@ -459,9 +459,9 @@ func TestReconcile_ChassisRebindOnExistingIGW(t *testing.T) {
 		t.Fatalf("Reconcile: %v", err)
 	}
 
-	if m.SetGatewayChassisCalls <= setCallsBefore {
-		t.Errorf("expected SetGatewayChassis to fire on existing IGW for chassis rebind; calls before=%d after=%d",
-			setCallsBefore, m.SetGatewayChassisCalls)
+	if m.SetGatewayChassisPrioritiesCalls <= setCallsBefore {
+		t.Errorf("expected SetGatewayChassisPriorities to fire on existing IGW for chassis rebind; calls before=%d after=%d",
+			setCallsBefore, m.SetGatewayChassisPrioritiesCalls)
 	}
 }
 
@@ -1656,9 +1656,9 @@ func TestReconcile_FailedAttachIGWReportsPassIncomplete(t *testing.T) {
 	if _, ok := m.RouterPorts[topology.GatewayRouterPort("vpc-a")]; ok {
 		t.Errorf("gateway LRP present after a failed attach")
 	}
-	if m.SetGatewayChassisCalls != 0 {
-		t.Errorf("SetGatewayChassis called %d times after a failed attach, want 0 — "+
-			"rebinding chassis onto a gateway LRP that was never created", m.SetGatewayChassisCalls)
+	if m.SetGatewayChassisPrioritiesCalls != 0 {
+		t.Errorf("SetGatewayChassisPriorities called %d times after a failed attach, want 0 — "+
+			"rebinding chassis onto a gateway LRP that was never created", m.SetGatewayChassisPrioritiesCalls)
 	}
 }
 
@@ -1676,8 +1676,8 @@ func TestReconcile_AttachedIGWReportsConverged(t *testing.T) {
 	if _, ok := m.RouterPorts[topology.GatewayRouterPort("vpc-a")]; !ok {
 		t.Errorf("gateway LRP missing after a successful attach")
 	}
-	if m.SetGatewayChassisCalls == 0 {
-		t.Errorf("SetGatewayChassis never called after a successful attach: the rebind " +
+	if m.SetGatewayChassisPrioritiesCalls == 0 {
+		t.Errorf("SetGatewayChassisPriorities never called after a successful attach: the rebind " +
 			"must run, or a rebooted chassis never reclaims the gateway")
 	}
 }

@@ -36,6 +36,7 @@ type Client struct {
 	UpdateLogicalRouterPortCalls int
 
 	SetGatewayChassisCalls            int
+	SetGatewayChassisPrioritiesCalls  int
 	DeleteGatewayChassisCalls         int
 	UpdateGatewayChassisPriorityCalls int
 
@@ -1195,6 +1196,43 @@ func (m *Client) SetGatewayChassis(_ context.Context, lrpName string, chassisNam
 	m.GatewayChassis[gc.UUID] = gc
 	lrp.GatewayChassis = append(lrp.GatewayChassis, gc.UUID)
 	m.SetGatewayChassisCalls++
+	return nil
+}
+
+// SetGatewayChassisPriorities applies every priority of one port under one
+// lock, as the live client does in one transaction, and counts the call.
+func (m *Client) SetGatewayChassisPriorities(_ context.Context, lrpName string, priorities map[string]int) error {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	lrp, exists := m.RouterPorts[lrpName]
+	if !exists {
+		return fmt.Errorf("logical router port %q not found", lrpName)
+	}
+	for chassis, priority := range priorities {
+		gcName := lrpName + "-" + chassis
+		found := false
+		for _, gc := range m.GatewayChassis {
+			if gc.Name == gcName {
+				gc.Priority = priority
+				found = true
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		gc := &nbdb.GatewayChassis{
+			UUID:        awsidentifiers.GenerateResourceID("gc"),
+			Name:        gcName,
+			ChassisName: chassis,
+			Priority:    priority,
+			ExternalIDs: map[string]string{},
+			Options:     map[string]string{},
+		}
+		m.GatewayChassis[gc.UUID] = gc
+		lrp.GatewayChassis = append(lrp.GatewayChassis, gc.UUID)
+	}
+	m.SetGatewayChassisPrioritiesCalls++
 	return nil
 }
 

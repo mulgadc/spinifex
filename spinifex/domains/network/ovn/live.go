@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -707,6 +708,70 @@ func (c *LiveClient) SetGatewayChassis(ctx context.Context, lrpName string, chas
 	ops := append(createOps, mutateOps...)
 	if err := c.transactOps(ctx, ops); err != nil {
 		return fmt.Errorf("set gateway chassis transact: %w", err)
+	}
+	return nil
+}
+
+// SetGatewayChassisPriorities creates the missing Gateway_Chassis rows of one
+// port, inserts them into it and updates changed priorities in one transaction.
+// Rows for chassis not in priorities are left as they are.
+func (c *LiveClient) SetGatewayChassisPriorities(ctx context.Context, lrpName string, priorities map[string]int) error {
+	var ops []ovsdb.Operation
+	var created []string
+	for _, chassis := range slices.Sorted(maps.Keys(priorities)) {
+		priority := priorities[chassis]
+		gcName := lrpName + "-" + chassis
+		existing, err := c.GetGatewayChassisByName(ctx, gcName)
+		if err != nil {
+			return fmt.Errorf("get existing gateway chassis: %w", err)
+		}
+		if existing != nil {
+			if existing.Priority == priority {
+				continue
+			}
+			existing.Priority = priority
+			upd, err := c.client.Where(existing).Update(existing, &existing.Priority)
+			if err != nil {
+				return fmt.Errorf("update gateway_chassis priority ops: %w", err)
+			}
+			ops = append(ops, upd...)
+			continue
+		}
+		gc := &nbdb.GatewayChassis{
+			UUID:        namedUUID("gc_", gcName),
+			Name:        gcName,
+			ChassisName: chassis,
+			Priority:    priority,
+			ExternalIDs: map[string]string{},
+			Options:     map[string]string{},
+		}
+		create, err := c.client.Create(gc)
+		if err != nil {
+			return fmt.Errorf("create gateway chassis ops: %w", err)
+		}
+		ops = append(ops, create...)
+		created = append(created, gc.UUID)
+	}
+	if len(created) > 0 {
+		lrp, err := c.GetLogicalRouterPort(ctx, lrpName)
+		if err != nil {
+			return fmt.Errorf("get logical router port for gateway chassis: %w", err)
+		}
+		mutate, err := c.client.Where(lrp).Mutate(lrp, model.Mutation{
+			Field:   &lrp.GatewayChassis,
+			Mutator: "insert",
+			Value:   created,
+		})
+		if err != nil {
+			return fmt.Errorf("mutate logical router port gateway_chassis ops: %w", err)
+		}
+		ops = append(ops, mutate...)
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	if err := c.transactOps(ctx, ops); err != nil {
+		return fmt.Errorf("set gateway chassis priorities transact: %w", err)
 	}
 	return nil
 }

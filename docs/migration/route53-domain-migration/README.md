@@ -84,10 +84,12 @@ dig +trace NS "$DOMAIN"
 Choose a name server of the parent zone from the step that lists the NS records for `$DOMAIN`, and set `PARENT_NS`. Then ask that server for the delegation, and read the NS records in the authority section. Save them as the old NS set, with any glue addresses that the parent holds for those names. Do not use the last line of the trace:
 
 ```bash
-dig @"$PARENT_NS" "$DOMAIN" NS +norecurse +noall +comments +authority
+dig @"$PARENT_NS" "$DOMAIN" NS +norecurse +noall +comments +authority +additional
 ```
 
-Note the TTL on these records. Step 2 and step 5 use it.
+If the additional section omits glue that the old names need, save the glue from the registrar or parent configuration, or confirm it there.
+
+Note the TTL on these records. This is the old parent TTL, and step 2 uses it for the forward window.
 
 A shared authority can serve both the parent and the domain. Then the server returns the apex NS records in the answer section, with no referral in the authority section. In that case, get the old names, the TTL and the glue from the registrar or from the parent zone configuration.
 
@@ -124,7 +126,7 @@ The parent change is a separate action from editing the zone. A new lookup that 
 ### Step 4: Activate and verify
 
 1. Open the zone. On the **Overview** tab, find the activation badge. The verifier checks the delegation on a schedule, and the badge updates while the page is open.
-2. Watch the badge. If the badge stops updating, open the zone again. Wait for the next scheduled check. The **Check now** button asks for one manual check, and you do not need it for a normal cutover. If you staged the zone more than 48 hours before the parent change, the scheduled check runs about every hour. Budget up to an hour for the badge to change. This describes how often the check runs. It does not promise when the zone becomes active.
+2. Watch the badge. If the badge stops updating, open the zone again. Wait for the next scheduled check. The **Check now** button asks for one manual check, and you do not need it for a normal cutover. If you staged the zone more than 48 hours before the parent change, the scheduled check runs about every hour. Allow for the hourly check. This describes how often the check runs. It does not promise when the zone becomes active.
 3. Read the badge:
    - **pending nameservers**: the verifier has not accepted the delegation. The parent may not delegate the domain to this cluster yet, or another account may hold the active zone for the same name. The zone is stored but not served.
    - **active**: the verifier accepted the delegation.
@@ -141,6 +143,8 @@ Read the delegation again from the parent. It must list exactly the names from t
 ```bash
 dig @"$PARENT_NS" "$DOMAIN" NS +norecurse +noall +comments +authority
 ```
+
+Record the TTL on these records. This is the new parent delegation TTL, and step 5 uses it.
 
 Ask every assigned server for the SOA record of the zone. The option `+norecurse` requests no recursion from the server:
 
@@ -182,9 +186,9 @@ dig +short A "www.$DOMAIN"
 ### Step 5: Roll back if the cutover fails
 
 1. At the registrar or at the parent, restore the old NS set from step 1. Restore the old glue addresses where the old names need them.
-2. Keep both zones, and keep the records in the Spinifex zone correct. Resolvers that cached the Spinifex delegation keep sending queries to Spinifex until the TTL on that delegation ends.
+2. Keep both zones, and keep the records in the Spinifex zone correct. Resolvers that cached the Spinifex delegation keep sending queries to Spinifex until its TTL ends.
 3. Check public DNS with the commands in step 4. Ask the old provider's servers for the expected old answers, and ask a recursive resolver. The activation badge does not show public DNS, so do not wait for it to change.
-4. Keep both zones for at least the longer of two times: the TTL of the parent delegation that you replaced, and the TTL of the NS records at the Spinifex zone name. Read the second TTL in **Records**. Retire a zone only after that time has passed and the public checks pass. Resolvers also cache failure answers, so allow for those as well.
+4. Count the wait from the time the restored parent delegation is published. Keep both zones for at least the longer of two times: the new parent delegation TTL that you recorded in step 4, which is the TTL of the replaced Spinifex delegation, and the TTL of the NS records at the Spinifex zone name. Read the second TTL in **Records**. Retire a zone only after that time has passed and the public checks pass. Resolvers also cache failure answers, so allow for those as well.
 
 An immediate rollback is not guaranteed. A rollback takes effect as caches expire, as the cutover did.
 

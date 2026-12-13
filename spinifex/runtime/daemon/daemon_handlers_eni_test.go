@@ -408,10 +408,10 @@ func attachedFixture(t *testing.T) (*eniHotPlugFixture, string) {
 		r.AttachmentStatus = "attached"
 		r.HotPlugSlot = 1
 	}))
-	f.vmInst.ENIRequests.Mu.Lock()
+	f.vmInst.ENIRequests.Lock()
 	f.vmInst.ENIRequests.AvailableSlots = []int{2, 3, 4}
 	f.vmInst.ENIRequests.AttachedByENIID[f.eniID] = 1
-	f.vmInst.ENIRequests.Mu.Unlock()
+	f.vmInst.ENIRequests.Unlock()
 	// Pre-seed the stub so HotUnplugENI's device_del + query-pci absence
 	// poll has something to remove.
 	require.NoError(t, f.stub.NetdevAdd(map[string]any{"id": "hostnet-eni-1"}))

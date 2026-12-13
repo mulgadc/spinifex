@@ -1525,8 +1525,8 @@ func (m *Manager) initENIRequests(instance *VM) {
 		slots = append(slots, i)
 	}
 	m.Inspect(instance, func(v *VM) {
-		v.ENIRequests.Mu.Lock()
-		defer v.ENIRequests.Mu.Unlock()
+		v.ENIRequests.Lock()
+		defer v.ENIRequests.Unlock()
 		v.ENIRequests.AvailableSlots = slots
 		if v.ENIRequests.AttachedByENIID == nil {
 			v.ENIRequests.AttachedByENIID = make(map[string]int)

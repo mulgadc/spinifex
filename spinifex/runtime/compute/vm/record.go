@@ -117,6 +117,7 @@ type InstanceStatus struct {
 // decode-only fields, which exist to fold records at the keys this record
 // replaces and have no meaning at the new ones.
 func (v *VM) Record() *InstanceRecord {
+	eniSlots, eniAttached := v.ENIRequests.Published()
 	return &InstanceRecord{
 		Metadata: resource.Metadata{
 			Name:              v.ID,
@@ -170,8 +171,8 @@ func (v *VM) Record() *InstanceRecord {
 			FirstLaunch:                     v.FirstLaunch,
 			UEFIStoreUnowned:                v.UEFIStoreUnowned,
 			EBSRequests:                     v.EBSRequests.Requests,
-			ENIAvailableSlots:               v.ENIRequests.AvailableSlots,
-			ENIAttachedByID:                 v.ENIRequests.AttachedByENIID,
+			ENIAvailableSlots:               eniSlots,
+			ENIAttachedByID:                 eniAttached,
 		},
 	}
 }

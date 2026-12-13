@@ -183,6 +183,22 @@ func TestENIReconciler_OrphanSlot_Released(t *testing.T) {
 	assert.Equal(t, 0, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, "eni-ghost"))
 }
 
+// A sweep saw ENI A live in slot 1 and listed no record for it. A then detached
+// and ENI B attached in slot 1 before the orphan passes ran: B keeps its link
+// and its slot.
+func TestENIReconciler_StaleSweep_KeepsReusedSlot(t *testing.T) {
+	f, r := newReconcilerFixture(t)
+	f.vmInst.InstanceType = "gb10.small"
+	f.vmInst.QMPClient = nil
+	seedAttached(t, f, "attached", 1, time.Minute, false, false)
+	f.daemon.vmMgr.AdoptENISlot(f.vmInst, f.eniID, 1)
+
+	staleLive := map[int]string{1: vm.TapDeviceName("eni-a")}
+	assert.Equal(t, 0, r.sweepOrphanDevices(f.vmInst, staleLive, map[int]bool{}))
+	assert.Equal(t, 0, r.sweepOrphanSlots(f.vmInst, map[string]bool{}))
+	assert.Equal(t, 1, f.daemon.vmMgr.ENISlotForReconcile(f.vmInst, f.eniID))
+}
+
 // Staleness gate: a fresh attaching transition is left untouched so the
 // reconciler never races a live attach handler.
 func TestENIReconciler_FreshAttaching_NotTouched(t *testing.T) {

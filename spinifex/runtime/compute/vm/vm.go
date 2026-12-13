@@ -373,7 +373,7 @@ func (v *VM) ResetNodeLocalState() {
 	v.MetadataServerAddress = ""
 	v.QMPClient = &qmp.QMPClient{}
 	v.EBSRequests.Mu = sync.Mutex{}
-	v.ENIRequests.Mu = sync.Mutex{}
+	v.ENIRequests.resetLock()
 }
 
 // IsTerminationProtected reports whether the instance was launched with

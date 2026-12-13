@@ -62,8 +62,8 @@ func (m *Manager) AdoptENISlot(instance *VM, eniID string, slot int) {
 	if instance == nil {
 		return
 	}
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 	adoptENISlotLocked(instance, eniID, slot)
 }
 
@@ -74,8 +74,8 @@ func (m *Manager) AdoptENISlotIf(instance *VM, eniID string, slot int, holds fun
 	if instance == nil {
 		return false
 	}
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 	if _, ok := instance.ENIRequests.AttachedByENIID[eniID]; ok || !holds() {
 		return false
 	}
@@ -84,7 +84,7 @@ func (m *Manager) AdoptENISlotIf(instance *VM, eniID string, slot int, holds fun
 }
 
 // adoptENISlotLocked is AdoptENISlot for a caller that holds
-// instance.ENIRequests.Mu.
+// instance.ENIRequests lock.
 func adoptENISlotLocked(instance *VM, eniID string, slot int) {
 	if instance.ENIRequests.AttachedByENIID == nil {
 		instance.ENIRequests.AttachedByENIID = make(map[string]int)
@@ -108,8 +108,8 @@ func (m *Manager) ReleaseENISlot(instance *VM, eniID string) {
 	if instance == nil {
 		return
 	}
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 	slot, ok := instance.ENIRequests.AttachedByENIID[eniID]
 	if !ok {
 		return
@@ -118,20 +118,52 @@ func (m *Manager) ReleaseENISlot(instance *VM, eniID string) {
 	instance.ENIRequests.AvailableSlots = append(instance.ENIRequests.AvailableSlots, slot)
 }
 
-// RemoveENIDeviceBySlot tears down the QEMU device + netdev for a hot-plug slot
-// the reconciler found orphaned (live device, no KV attachment). Best-effort:
-// netdev_del failure is logged, not returned, so the slot still frees. The
-// caller releases the slot and cleans the tap (when an eniID is known).
-func (m *Manager) RemoveENIDeviceBySlot(instance *VM, slot int) error {
+// ReleaseENISlotIf releases the slot of eniID when unclaimed, called under the
+// ENI lock, reports that no current record claims the ENI. A sweep that listed
+// the records earlier cannot release a slot an attach took since.
+func (m *Manager) ReleaseENISlotIf(instance *VM, eniID string, unclaimed func(eniID string) bool) bool {
+	if instance == nil {
+		return false
+	}
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
+	slot, ok := instance.ENIRequests.AttachedByENIID[eniID]
+	if !ok || !unclaimed(eniID) {
+		return false
+	}
+	delete(instance.ENIRequests.AttachedByENIID, eniID)
+	instance.ENIRequests.AvailableSlots = append(instance.ENIRequests.AvailableSlots, slot)
+	return true
+}
+
+// RemoveENIDeviceBySlot tears down the device of a hot-plug slot the reconciler
+// found orphaned (live device, no KV attachment). Under the ENI lock it asks
+// unclaimed about the ENI that holds the slot now ("" for none), and returns
+// ErrENIAttachmentChanged without a change when a current record claims it.
+// netdev_del failure is logged, not returned. The caller releases the slot.
+func (m *Manager) RemoveENIDeviceBySlot(instance *VM, slot int, unclaimed func(eniID string) bool) error {
 	if instance == nil {
 		return ErrInstanceNotFound
 	}
-	if isContainer(instance) {
-		m.removeContainerENILinkBySlot(instance, slot)
-		return nil
-	}
-	if instance.QMPClient == nil {
+	if !isContainer(instance) && instance.QMPClient == nil {
 		return fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)
+	}
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
+	holder := ""
+	for eniID, s := range instance.ENIRequests.AttachedByENIID {
+		if s == slot {
+			holder = eniID
+		}
+	}
+	if unclaimed != nil && !unclaimed(holder) {
+		return fmt.Errorf("%w: slot %d", ErrENIAttachmentChanged, slot)
+	}
+	if isContainer(instance) {
+		if holder != "" {
+			m.cleanupENITap(instance.ID, holder, TapDeviceName(holder))
+		}
+		return nil
 	}
 	dc := newDeviceController(instance)
 	deviceID := eniDeviceID(slot)
@@ -157,8 +189,8 @@ func (m *Manager) ENISlotForReconcile(instance *VM, eniID string) int {
 	if instance == nil {
 		return 0
 	}
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 	return instance.ENIRequests.AttachedByENIID[eniID]
 }
 
@@ -168,8 +200,8 @@ func (m *Manager) ENISlotMapKeys(instance *VM) []string {
 	if instance == nil {
 		return nil
 	}
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 	return slices.Collect(maps.Keys(instance.ENIRequests.AttachedByENIID))
 }
 

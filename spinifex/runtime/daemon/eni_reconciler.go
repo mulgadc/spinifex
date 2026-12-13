@@ -216,6 +216,27 @@ func (r *eniReconciler) stillHolds(instance *vm.VM, rec *ec2vpc.ENIRecord) func(
 	}
 }
 
+// unclaimed lists the instance's attachments again. It runs under the ENI lock,
+// so an attach that took a slot after the sweep's listing counts as claimed.
+// A failed listing claims everything.
+func (r *eniReconciler) unclaimed(instance *vm.VM) func(eniID string) bool {
+	return func(eniID string) bool {
+		if eniID == "" {
+			return true
+		}
+		enis, err := r.vpc.ListInstanceENIs(instance.AccountID, instance.ID)
+		if err != nil {
+			return false
+		}
+		for i := range enis {
+			if enis[i].NetworkInterfaceId == eniID {
+				return false
+			}
+		}
+		return true
+	}
+}
+
 // sweepOrphanDevices removes live hot-plug devices whose slot no KV record
 // claims (row 7) — a crashed attach that reached QMP but never wrote KV.
 func (r *eniReconciler) sweepOrphanDevices(instance *vm.VM, live map[int]string, claimed map[int]bool) int {
@@ -225,7 +246,11 @@ func (r *eniReconciler) sweepOrphanDevices(instance *vm.VM, live map[int]string,
 			continue
 		}
 		slog.Info("eni-reconciler: removing orphan hot-plug device", "instanceId", instance.ID, "slot", slot)
-		if err := r.vmMgr.RemoveENIDeviceBySlot(instance, slot); err != nil {
+		err := r.vmMgr.RemoveENIDeviceBySlot(instance, slot, r.unclaimed(instance))
+		if errors.Is(err, vm.ErrENIAttachmentChanged) {
+			continue
+		}
+		if err != nil {
 			slog.Warn("eni-reconciler: orphan device removal failed", "instanceId", instance.ID, "slot", slot, "err", err)
 			continue
 		}
@@ -242,8 +267,10 @@ func (r *eniReconciler) sweepOrphanSlots(instance *vm.VM, knownENIs map[string]b
 		if knownENIs[eniID] {
 			continue
 		}
-		slog.Info("eni-reconciler: releasing orphan slot entry", "instanceId", instance.ID, "eniId", eniID)
-		r.vmMgr.ReleaseENISlot(instance, eniID)
+		if !r.vmMgr.ReleaseENISlotIf(instance, eniID, r.unclaimed(instance)) {
+			continue
+		}
+		slog.Info("eni-reconciler: released orphan slot entry", "instanceId", instance.ID, "eniId", eniID)
 		reaped++
 	}
 	return reaped

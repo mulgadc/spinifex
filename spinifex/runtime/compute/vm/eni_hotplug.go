@@ -67,8 +67,8 @@ func (m *Manager) HotPlugENIAt(ctx context.Context, instance *VM, eniID, mac str
 	// the lock to include the hot-plugged ENI's tap in NetworkIn/Out.
 	defer refreshTelemetryMeta(instance)
 
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if existing, ok := instance.ENIRequests.AttachedByENIID[eniID]; ok {
 		// Idempotent re-attach against the same instance is a noop —
@@ -183,8 +183,8 @@ func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string
 	// the lock to drop the detached ENI's tap from NetworkIn/Out.
 	defer refreshTelemetryMeta(instance)
 
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if holds != nil && !holds() {
 		return fmt.Errorf("%w: %s", ErrENIAttachmentChanged, eniID)
@@ -235,7 +235,7 @@ func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string
 }
 
 // releaseSlotLocked returns slot to the free-list and clears the
-// AttachedByENIID entry. Caller must hold instance.ENIRequests.Mu.
+// AttachedByENIID entry. Caller must hold instance.ENIRequests lock.
 func (m *Manager) releaseSlotLocked(instance *VM, eniID string, slot int) {
 	delete(instance.ENIRequests.AttachedByENIID, eniID)
 	instance.ENIRequests.AvailableSlots = append(instance.ENIRequests.AvailableSlots, slot)

@@ -111,7 +111,7 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 
 	for _, instance := range m.Snapshot() {
 		instance.EBSRequests.Mu = sync.Mutex{}
-		instance.ENIRequests.Mu = sync.Mutex{}
+		instance.ENIRequests.resetLock()
 		instance.QMPClient = &qmp.QMPClient{}
 		// The charges went with the old process, so a record holds one only
 		// once restore takes it below.

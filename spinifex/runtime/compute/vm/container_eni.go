@@ -28,8 +28,8 @@ var hostLinkExists = func(name string) bool {
 func (m *Manager) initContainerENISlots(instance *VM) {
 	m.initENIRequests(instance)
 	m.Inspect(instance, func(v *VM) {
-		v.ENIRequests.Mu.Lock()
-		defer v.ENIRequests.Mu.Unlock()
+		v.ENIRequests.Lock()
+		defer v.ENIRequests.Unlock()
 		held := make(map[int]bool, len(v.ENIRequests.AttachedByENIID))
 		for _, slot := range v.ENIRequests.AttachedByENIID {
 			held[slot] = true
@@ -48,8 +48,8 @@ func (m *Manager) initContainerENISlots(instance *VM) {
 // free slot. A held or out-of-range want is AttachmentLimitExceeded.
 func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, mac string, want int) (HotPlugENIResult, error) {
 	defer refreshTelemetryMeta(instance)
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if existing, ok := instance.ENIRequests.AttachedByENIID[eniID]; ok {
 		return HotPlugENIResult{Slot: existing}, nil
@@ -75,8 +75,8 @@ func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, 
 
 func (m *Manager) hotUnplugContainerENI(ctx context.Context, instance *VM, eniID string, holds func() bool) error {
 	defer refreshTelemetryMeta(instance)
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if holds != nil && !holds() {
 		return fmt.Errorf("%w: %s", ErrENIAttachmentChanged, eniID)
@@ -110,8 +110,8 @@ func (m *Manager) ReplugENIIf(ctx context.Context, instance *VM, eniID, mac stri
 		return fmt.Errorf("%w: cannot re-plug ENI on instance %s in state %s", ErrInvalidTransition, instance.ID, status)
 	}
 	defer refreshTelemetryMeta(instance)
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if holds != nil && !holds() {
 		return fmt.Errorf("%w: %s", ErrENIAttachmentChanged, eniID)
@@ -153,8 +153,8 @@ func (m *Manager) plumbContainerENI(instance *VM, eniID, mac string, slot int) e
 // containerLiveENILinks returns slot -> host link for each slot-map ENI whose
 // host link exists. The link goes away when the guest's end is deleted.
 func containerLiveENILinks(instance *VM) map[int]string {
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 	out := make(map[int]string)
 	for eniID, slot := range instance.ENIRequests.AttachedByENIID {
 		if name := TapDeviceName(eniID); hostLinkExists(name) {
@@ -164,23 +164,11 @@ func containerLiveENILinks(instance *VM) map[int]string {
 	return out
 }
 
-// removeContainerENILinkBySlot removes the link of the ENI in slot. The caller
-// releases the slot.
-func (m *Manager) removeContainerENILinkBySlot(instance *VM, slot int) {
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
-	for eniID, s := range instance.ENIRequests.AttachedByENIID {
-		if s == slot {
-			m.cleanupENITap(instance.ID, eniID, TapDeviceName(eniID))
-		}
-	}
-}
-
 // cleanupContainerENILinks removes the host ends of the hot-plugged ENIs of a
 // stopped guest. The slots stay held: the attachments outlive the stop.
 func (m *Manager) cleanupContainerENILinks(instance *VM) {
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 	for eniID := range instance.ENIRequests.AttachedByENIID {
 		m.cleanupENITap(instance.ID, eniID, TapDeviceName(eniID))
 	}

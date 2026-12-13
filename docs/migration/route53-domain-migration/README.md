@@ -61,7 +61,7 @@ NS_LIST="ns1.cloud.example.net ns2.cloud.example.net ns3.cloud.example.net"
 3. The **Name servers** step lists the name servers for the new zone. Copy the full list into `NS_LIST`. Step 3 needs these exact names.
    Check each host name against the domain. If a name ends with the domain you are delegating, such as `ns1.example.com` for `example.com`, stop. That case needs glue records at the parent. Ask your cluster operator.
 4. Select **Skip and add records now**.
-5. The zone opens. On the **Overview** tab, find the **Records** section and select **Add record**. Enter the **Record name**, the **Record type**, the value and the **TTL**. Leave **Record name** blank for the zone name itself.
+5. The zone opens. On the **Overview** tab, find the **Records** section and select **Add record**. Enter the **Record name** relative to the zone, for example `www` for `www.example.com`. Leave **Record name** blank for the zone name itself. Then enter the **Record type**, the value and the **TTL**.
 6. Copy every record set from the old provider, including the MX records and the TXT records for SPF, DKIM, DMARC and domain verification.
 7. Keep the NS and SOA records at the zone name that Spinifex created. Do not copy the old provider's NS or SOA records for the zone name.
 
@@ -70,6 +70,7 @@ Notes for the copy:
 - For an MX record, enter the **Priority** and the **Mail server**. A value can also carry its own priority, as in `20 backup.example.com.`.
 - The **TTL** list offers fixed choices from 1 min to 1 day. Choose a value that fits your plan for the cutover.
 - Enter TXT content as plain text without quotes. The console splits a long value, such as a DKIM key, into strings of at most 255 bytes.
+- Stop if the old zone has an NS record below the zone name. That is a child delegation, and it needs a stop even when no DS record exists. Continue only if a tested replacement preserves resolution below the child.
 - Stop if the old zone needs a record or behaviour that the console cannot stage. Examples are a wildcard below the first level, a DS record for a child zone, and the types HTTPS, SVCB, TLSA and NAPTR. Spinifex also refuses alias records, routing policies and health checks. Where a compatible replacement exists, prepare it and test it before the cutover. If none exists, stop. A request that the API accepts does not show that DNS serves it.
 
 Compare the staged zone with the old provider. Check each name, type, value and TTL.
@@ -80,7 +81,7 @@ Find the parent of the domain and read its delegation. The trace shows each refe
 dig +trace NS "$DOMAIN"
 ```
 
-Choose a name server of the parent zone from the step that lists the NS records for `$DOMAIN`, and set `PARENT_NS`. Then ask that server for the delegation, and read the NS records in the authority section. Save them as the old NS set. Do not use the last line of the trace:
+Choose a name server of the parent zone from the step that lists the NS records for `$DOMAIN`, and set `PARENT_NS`. Then ask that server for the delegation, and read the NS records in the authority section. Save them as the old NS set, with any glue addresses that the parent holds for those names. Do not use the last line of the trace:
 
 ```bash
 dig @"$PARENT_NS" "$DOMAIN" NS +norecurse +noall +comments +authority
@@ -88,21 +89,23 @@ dig @"$PARENT_NS" "$DOMAIN" NS +norecurse +noall +comments +authority
 
 Note the TTL on these records. Step 2 and step 5 use it.
 
-Check for a DS record at the parent:
+A shared authority can serve both the parent and the domain. Then the server returns the apex NS records in the answer section, with no referral in the authority section. In that case, get the old names, the TTL and the glue from the registrar or from the parent zone configuration.
+
+Check for a DS record at the parent. Repeat the query against each name server of the parent zone:
 
 ```bash
 dig @"$PARENT_NS" "$DOMAIN" DS +norecurse +noall +comments +answer +authority
 ```
 
 - `status: NOERROR`, the `aa` flag and a DS record in the answer section: the domain is signed. Stop. Ask your DNS operator for a DNSSEC transition plan.
-- `status: NOERROR`, the `aa` flag and no DS record in the answer section: the parent has no DS record. Go on.
+- `status: NOERROR`, the `aa` flag and no DS record in the answer section: the parent has no DS record. If the domain was never signed, go on. If it was signed recently, ask your DNS operator to confirm that the DS record is removed at all the parent authorities and that the previous DS TTL has expired. Pause until they confirm.
 - A timeout, `SERVFAIL`, `REFUSED` or any other result: the check is inconclusive. Pause, and ask your DNS operator. Do not go on.
 
 ### Step 2: Prepare the old provider
 
 1. At the old provider, lower the TTL of the records that you plan to change, and lower the TTL of the old zone's NS set where the provider allows it.
 2. Wait for the previous TTL to pass.
-3. Keep the old NS set from step 1, and keep the old zone in place. A rollback needs both.
+3. Keep the old NS set and the old glue addresses from step 1, and keep the old zone in place. A rollback needs all of them.
 4. Plan the cutover window.
 
 The parent zone publishes the delegation with its own TTL, which the parent operator sets. Resolvers that cached the delegation keep using it until that TTL ends. TTLs inside the old zone do not shorten it.
@@ -121,7 +124,7 @@ The parent change is a separate action from editing the zone. A new lookup that 
 ### Step 4: Activate and verify
 
 1. Open the zone. On the **Overview** tab, find the activation badge. The verifier checks the delegation on a schedule, and the badge updates while the page is open.
-2. Watch the badge. If the badge stops updating, open the zone again. Wait for the next scheduled check. The **Check now** button asks for one manual check, and you do not need it for a normal cutover.
+2. Watch the badge. If the badge stops updating, open the zone again. Wait for the next scheduled check. The **Check now** button asks for one manual check, and you do not need it for a normal cutover. If you staged the zone more than 48 hours before the parent change, the scheduled check runs about every hour. Budget up to an hour for the badge to change. This describes how often the check runs. It does not promise when the zone becomes active.
 3. Read the badge:
    - **pending nameservers**: the verifier has not accepted the delegation. The parent may not delegate the domain to this cluster yet, or another account may hold the active zone for the same name. The zone is stored but not served.
    - **active**: the verifier accepted the delegation.
@@ -178,10 +181,10 @@ dig +short A "www.$DOMAIN"
 
 ### Step 5: Roll back if the cutover fails
 
-1. At the registrar or at the parent, restore the old NS set from step 1.
+1. At the registrar or at the parent, restore the old NS set from step 1. Restore the old glue addresses where the old names need them.
 2. Keep both zones, and keep the records in the Spinifex zone correct. Resolvers that cached the Spinifex delegation keep sending queries to Spinifex until the TTL on that delegation ends.
 3. Check public DNS with the commands in step 4. Ask the old provider's servers for the expected old answers, and ask a recursive resolver. The activation badge does not show public DNS, so do not wait for it to change.
-4. Retire a zone only after the public checks pass and the TTL of the delegation that you replaced has ended. Resolvers also cache failure answers, so allow for those as well.
+4. Keep both zones for at least the longer of two times: the TTL of the parent delegation that you replaced, and the TTL of the NS records at the Spinifex zone name. Read the second TTL in **Records**. Retire a zone only after that time has passed and the public checks pass. Resolvers also cache failure answers, so allow for those as well.
 
 An immediate rollback is not guaranteed. A rollback takes effect as caches expire, as the cutover did.
 

@@ -755,10 +755,10 @@ func TestAttachIGW_NexthopSeed_CalledWhenGatewayOwnsNAT(t *testing.T) {
 	}
 }
 
-// TestAttachIGW_NexthopSeed_NotCalledWhenModeIsDistributed guards the
-// gatewayOwnsNAT() gate: distributed mode never owns NAT on the gateway
-// chassis, so seeding a static binding there would be meaningless.
-func TestAttachIGW_NexthopSeed_NotCalledWhenModeIsDistributed(t *testing.T) {
+// The distributed gateway port is link-local, so an upstream router that ignores
+// ARP from 169.254.0.1 never resolves; only the seeded binding gives the VPC egress.
+// Verifies: Q-98
+func TestAttachIGW_NexthopSeed_CalledWhenModeIsDistributed(t *testing.T) {
 	ctx := context.Background()
 	m := mock.New()
 	seedVPCRouter(t, m, "vpc-1", "10.0.0.0/16")
@@ -769,7 +769,24 @@ func TestAttachIGW_NexthopSeed_NotCalledWhenModeIsDistributed(t *testing.T) {
 
 	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: "vpc-1", InternetGatewayID: "igw-1"}))
 
-	assert.Empty(t, seedCalls, "NexthopSeed must not be invoked outside gatewayOwnsNAT modes")
+	require.Len(t, seedCalls, 1, "NexthopSeed must be invoked exactly once on attach")
+	assert.Equal(t, topology.GatewayRouterPort("vpc-1"), seedCalls[0].lrpName)
+	assert.Equal(t, "192.168.1.1", seedCalls[0].nexthopIP)
+}
+
+// A link-local nexthop is on the gateway port's own /30 and answers ARP, so
+// there is nothing to seed.
+func TestAttachIGW_NexthopSeed_NotCalledForLinkLocalNexthop(t *testing.T) {
+	ctx := context.Background()
+	m := mock.New()
+	seedVPCRouter(t, m, "vpc-1", "10.0.0.0/16")
+	var seedCalls []nexthopSeedCall
+	mgr, _, err := newTestIGWManagerWithSeed(t, m, policy.NATModeDistributed, nil, LinkLocalAllocator{}, []string{"chassis-a"}, &seedCalls)
+	require.NoError(t, err)
+
+	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: "vpc-1", InternetGatewayID: "igw-1"}))
+
+	assert.Empty(t, seedCalls)
 }
 
 // TestAttachIGW_NexthopSeed_NilHookSkipped asserts a nil NexthopSeed (the

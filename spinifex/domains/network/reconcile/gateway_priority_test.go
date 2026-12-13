@@ -5,8 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 )
 
@@ -60,13 +62,43 @@ func TestRebindGatewayChassis_WritersWithDifferentSetsAgree(t *testing.T) {
 }
 
 // The reconcile pass must write what AttachIGW writes, or every pass moves a
-// gateway that attach placed.
-func TestRebindGatewayChassis_MatchesAttachPriorities(t *testing.T) {
+// gateway that attach placed. Both run against their own fake OVN client.
+func TestRebindGatewayChassis_MatchesAttachIGW(t *testing.T) {
 	const vpc = "vpc-0f1e2d3c4b5a69788"
-	got := rebindPriorities(t, vpc, []string{"node1", "node2", "node3", "node4"})
-	for c, p := range got {
-		if want := topology.GatewayChassisPriority(vpc, c); p != want {
-			t.Errorf("chassis %s: rebind wrote %d, attach writes %d", c, p, want)
+	chassis := []string{"node1", "node2", "node3", "node4"}
+	rebound := rebindPriorities(t, vpc, chassis)
+
+	m := mock.New()
+	ctx := context.Background()
+	if err := m.CreateLogicalRouter(ctx, &nbdb.LogicalRouter{
+		Name: topology.VPCRouter(vpc), ExternalIDs: map[string]string{"spinifex:vpc_id": vpc, "spinifex:cidr": "10.0.0.0/16"},
+	}); err != nil {
+		t.Fatalf("CreateLogicalRouter: %v", err)
+	}
+	nat, err := policy.NewNATManager(m, policy.NATModeDistributed)
+	if err != nil {
+		t.Fatalf("NewNATManager: %v", err)
+	}
+	igw, err := external.NewIGWManager(external.IGWManagerConfig{
+		OVN: m, Routes: policy.NewRouteManager(m), NAT: nat,
+		Pool:      &external.ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24},
+		Allocator: external.LinkLocalAllocator{}, Chassis: chassis, NATMode: policy.NATModeDistributed,
+		FlowsBarrier: func() error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewIGWManager: %v", err)
+	}
+	if err := igw.AttachIGW(ctx, external.IGWSpec{VPCID: vpc, InternetGatewayID: "igw-1"}); err != nil {
+		t.Fatalf("AttachIGW: %v", err)
+	}
+	attached := gatewayPriorities(m, vpc)
+
+	if len(attached) != len(chassis) || len(rebound) != len(chassis) {
+		t.Fatalf("want a row per chassis: attach wrote %v, rebind wrote %v", attached, rebound)
+	}
+	for _, c := range chassis {
+		if attached[c] != rebound[c] {
+			t.Errorf("chassis %s: AttachIGW wrote %d, rebind wrote %d", c, attached[c], rebound[c])
 		}
 	}
 }

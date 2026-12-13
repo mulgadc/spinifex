@@ -4,6 +4,7 @@ package multinode
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,9 +20,9 @@ import (
 const gatewaySpreadVPCs = 6
 
 // runGatewaySpread attaches an internet gateway to several VPCs and asserts
-// that each gateway port is written with the per-VPC priorities and is active
-// on its highest-priority chassis, so the active gateways spread over the hosts
-// instead of all landing on the first chassis the Southbound lists.
+// that every chassis is a gateway row of each VPC with the per-VPC priority,
+// and that the gateway is active on a chassis with the highest priority, so the
+// active gateways spread over the hosts.
 func runGatewaySpread(t *testing.T, fix *Fixture) {
 	harness.Phase(t, "Multinode — VPC gateway spread")
 	c := fix.AWS
@@ -34,16 +35,24 @@ func runGatewaySpread(t *testing.T, fix *Fixture) {
 		vpcOut, err := c.EC2.CreateVpc(&ec2.CreateVpcInput{CidrBlock: aws.String(cidr)})
 		require.NoErrorf(t, err, "create-vpc %s", cidr)
 		vpcID := aws.StringValue(vpcOut.Vpc.VpcId)
-		t.Cleanup(func() { _, _ = c.EC2.DeleteVpc(&ec2.DeleteVpcInput{VpcId: aws.String(vpcID)}) })
+		t.Cleanup(func() {
+			if _, err := c.EC2.DeleteVpc(&ec2.DeleteVpcInput{VpcId: aws.String(vpcID)}); err != nil {
+				t.Errorf("cleanup: delete %s: %v", vpcID, err)
+			}
+		})
 
 		igwOut, err := c.EC2.CreateInternetGateway(&ec2.CreateInternetGatewayInput{})
 		require.NoError(t, err, "create-internet-gateway")
 		igwID := aws.StringValue(igwOut.InternetGateway.InternetGatewayId)
 		t.Cleanup(func() {
-			_, _ = c.EC2.DetachInternetGateway(&ec2.DetachInternetGatewayInput{
+			if _, err := c.EC2.DetachInternetGateway(&ec2.DetachInternetGatewayInput{
 				InternetGatewayId: aws.String(igwID), VpcId: aws.String(vpcID),
-			})
-			_, _ = c.EC2.DeleteInternetGateway(&ec2.DeleteInternetGatewayInput{InternetGatewayId: aws.String(igwID)})
+			}); err != nil {
+				t.Errorf("cleanup: detach %s from %s: %v", igwID, vpcID, err)
+			}
+			if _, err := c.EC2.DeleteInternetGateway(&ec2.DeleteInternetGatewayInput{InternetGatewayId: aws.String(igwID)}); err != nil {
+				t.Errorf("cleanup: delete %s: %v", igwID, err)
+			}
 		})
 		_, err = c.EC2.AttachInternetGateway(&ec2.AttachInternetGatewayInput{
 			InternetGatewayId: aws.String(igwID), VpcId: aws.String(vpcID),
@@ -53,74 +62,108 @@ func runGatewaySpread(t *testing.T, fix *Fixture) {
 	}
 
 	ssh := harness.NewPeerSSH()
-	dbNodes := nodes[:3]
-	nb := nbEndpointList(dbNodes)
+	nb := nbEndpointList(nodes[:3])
 	sb := strings.ReplaceAll(nb, ":6641", ":6642")
-	run := func(cmd string) string {
+	run := func(cmd string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		out, err := ssh.Run(ctx, nodes[0].Addr, cmd)
-		require.NoErrorf(t, err, "%s: %s", cmd, out)
-		return string(out)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w: %s", cmd, err, out)
+		}
+		return string(out), nil
 	}
 
-	// The reconcile pass may still be binding the newest ports, so wait for
-	// every VPC to have an active chassis before reading the placement.
-	var active map[string]string
-	require.Eventuallyf(t, func() bool {
-		active = activeGatewayChassis(run, sb)
+	// The reconcile pass may still be writing the newest rows, so wait until
+	// every VPC has a row for every chassis and an active binding.
+	var (
+		names  map[string]string
+		active map[string]string
+		prios  map[string]map[string]int
+	)
+	harness.EventuallyErr(t, func() error {
+		var err error
+		if names, err = chassisNames(run, sb); err != nil {
+			return err
+		}
+		if active, err = activeGatewayChassis(run, sb, names); err != nil {
+			return err
+		}
+		if prios, err = gatewayPriorityRows(run, nb); err != nil {
+			return err
+		}
 		for _, vpc := range vpcs {
 			if active[vpc] == "" {
-				return false
+				return fmt.Errorf("%s has no active gateway chassis yet", vpc)
+			}
+			for _, ch := range names {
+				if _, ok := prios[vpc][ch]; !ok {
+					return fmt.Errorf("%s has no Gateway_Chassis row for %s yet", vpc, ch)
+				}
 			}
 		}
-		return true
-	}, 2*time.Minute, 2*time.Second, "not every VPC gateway port became active")
+		return nil
+	}, 2*time.Minute, 2*time.Second)
 
-	prios := gatewayPriorityRows(run, nb)
 	hosts := map[string]int{}
 	for _, vpc := range vpcs {
-		rows := prios[vpc]
-		require.NotEmptyf(t, rows, "%s has no Gateway_Chassis rows", vpc)
-		want, wantPrio := "", 0
-		for chassis, p := range rows {
+		top := 0
+		for chassis, p := range prios[vpc] {
 			require.Equalf(t, topology.GatewayChassisPriority(vpc, chassis), p,
 				"%s: chassis %s has priority %d, not the per-VPC value", vpc, chassis, p)
-			if p > wantPrio {
-				want, wantPrio = chassis, p
-			}
+			top = max(top, p)
 		}
-		require.Equalf(t, want, active[vpc], "%s is active on %s, not on its highest-priority chassis %s", vpc, active[vpc], want)
+		// OVN may pick either of two chassis that tie, so any top chassis passes.
+		require.Equalf(t, top, prios[vpc][active[vpc]],
+			"%s is active on %s (priority %d), not on a chassis with the top priority %d",
+			vpc, active[vpc], prios[vpc][active[vpc]], top)
 		hosts[active[vpc]]++
 	}
 	harness.Detail(t, "active_gateways_per_chassis", hosts)
 }
 
-// activeGatewayChassis maps each VPC ID to the chassis name its cr-gw port is
-// bound to in the Southbound database.
-func activeGatewayChassis(run func(string) string, sb string) map[string]string {
+// chassisNames maps each Southbound Chassis row UUID to its name.
+func chassisNames(run func(string) (string, error), sb string) (map[string]string, error) {
+	out, err := run("sudo ovn-sbctl --db=" + sb + " --timeout=20 --format=csv --data=bare --no-headings --columns=_uuid,name list Chassis")
+	if err != nil {
+		return nil, err
+	}
 	names := map[string]string{}
-	for _, l := range strings.Split(run("sudo ovn-sbctl --db="+sb+" --timeout=20 --format=csv --data=bare --no-headings --columns=_uuid,name list Chassis"), "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if f := strings.Split(strings.TrimSpace(l), ","); len(f) == 2 {
 			names[f[0]] = f[1]
 		}
 	}
-	out := map[string]string{}
-	for _, l := range strings.Split(run("sudo ovn-sbctl --db="+sb+" --timeout=20 --format=csv --data=bare --no-headings --columns=logical_port,chassis find Port_Binding type=chassisredirect"), "\n") {
+	return names, nil
+}
+
+// activeGatewayChassis maps each VPC ID to the chassis its cr-gw port is
+// bound to in the Southbound database.
+func activeGatewayChassis(run func(string) (string, error), sb string, names map[string]string) (map[string]string, error) {
+	out, err := run("sudo ovn-sbctl --db=" + sb + " --timeout=20 --format=csv --data=bare --no-headings --columns=logical_port,chassis find Port_Binding type=chassisredirect")
+	if err != nil {
+		return nil, err
+	}
+	active := map[string]string{}
+	for l := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(strings.TrimSpace(l), ",")
 		if len(f) != 2 || !strings.HasPrefix(f[0], "cr-gw-") {
 			continue
 		}
-		out[strings.TrimPrefix(f[0], "cr-gw-")] = names[f[1]]
+		active[strings.TrimPrefix(f[0], "cr-gw-")] = names[f[1]]
 	}
-	return out
+	return active, nil
 }
 
 // gatewayPriorityRows maps each VPC ID to its chassis priorities from the
 // Northbound Gateway_Chassis rows, named gw-<vpc>-<chassis>.
-func gatewayPriorityRows(run func(string) string, nb string) map[string]map[string]int {
-	out := map[string]map[string]int{}
-	for _, l := range strings.Split(run("sudo ovn-nbctl --db="+nb+" --timeout=20 --format=csv --data=bare --no-headings --columns=name,chassis_name,priority list Gateway_Chassis"), "\n") {
+func gatewayPriorityRows(run func(string) (string, error), nb string) (map[string]map[string]int, error) {
+	out, err := run("sudo ovn-nbctl --db=" + nb + " --timeout=20 --format=csv --data=bare --no-headings --columns=name,chassis_name,priority list Gateway_Chassis")
+	if err != nil {
+		return nil, err
+	}
+	rows := map[string]map[string]int{}
+	for l := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(strings.TrimSpace(l), ",")
 		if len(f) != 3 || !strings.HasPrefix(f[0], "gw-") {
 			continue
@@ -128,12 +171,12 @@ func gatewayPriorityRows(run func(string) string, nb string) map[string]map[stri
 		vpc := strings.TrimSuffix(strings.TrimPrefix(f[0], "gw-"), "-"+f[1])
 		p, err := strconv.Atoi(f[2])
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("row %s: priority %q: %w", f[0], f[2], err)
 		}
-		if out[vpc] == nil {
-			out[vpc] = map[string]int{}
+		if rows[vpc] == nil {
+			rows[vpc] = map[string]int{}
 		}
-		out[vpc][f[1]] = p
+		rows[vpc][f[1]] = p
 	}
-	return out
+	return rows, nil
 }

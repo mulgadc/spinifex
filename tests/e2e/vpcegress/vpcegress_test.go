@@ -40,15 +40,17 @@ const (
 func probeUserData(apiHost string, apiPort int) string {
 	return fmt.Sprintf(`#!/bin/bash
 probe() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
-for name in EGRESS:%s:443 API:%s:%d; do
-  IFS=: read -r label host port <<<"$name"
+check() {
   verdict=FAIL
   for i in $(seq 1 24); do
-    if probe "$host" "$port"; then verdict=OK; break; fi
+    if probe "$2" "$3"; then verdict=OK; break; fi
     sleep 5
   done
-  echo "VPCEGRESS-$label-$verdict" | tee /dev/console
-done
+  echo "VPCEGRESS-$1-$verdict" | tee /dev/console
+}
+check EGRESS %s 443 &
+check API %s %d &
+wait
 `, egressTarget, apiHost, apiPort)
 }
 
@@ -59,7 +61,7 @@ func TestVPCEgress(t *testing.T) {
 		t.Skipf("vpcegress reads OVN state on this node and runs on a single node (mode=%s)", env.Mode)
 	}
 	harness.SkipIfNoOVN(t)
-	require.NotEmpty(t, env.WANHost, "the API probe needs the node's public address (SPINIFEX_WAN_HOST)")
+	require.NotEmpty(t, env.WANHost, "the API probe needs the node's public address (SPINIFEX_WAN_IP)")
 
 	c := harness.NewAWSClient(t, env)
 	fx, err := harness.NewProcessFixture(c)
@@ -109,10 +111,10 @@ func TestVPCEgress(t *testing.T) {
 	})
 	harness.EventuallyErr(t, func() error {
 		console, _ = harness.InstanceConsole(c, instanceID)
-		if strings.Contains(console, "VPCEGRESS-API-") {
+		if strings.Contains(console, "VPCEGRESS-API-") && strings.Contains(console, "VPCEGRESS-EGRESS-") {
 			return nil
 		}
-		return fmt.Errorf("no API verdict on the console yet (%d bytes)", len(console))
+		return fmt.Errorf("no probe verdicts on the console yet (%d bytes)", len(console))
 	}, verdictBudget, 10*time.Second)
 	require.Containsf(t, console, "VPCEGRESS-EGRESS-OK", "guest %s could not reach %s:443 through the NAT gateway", instanceID, egressTarget)
 	require.Containsf(t, console, "VPCEGRESS-API-OK", "guest %s could not reach the API at %s:%d through the NAT gateway", instanceID, env.WANHost, env.AWSGWPort)

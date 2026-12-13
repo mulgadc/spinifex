@@ -70,8 +70,8 @@ launched an instance.
 | Service | Role |
 |---|---|
 | **EC2** | Guest instances across all three nodes; spread placement groups distribute across physical nodes |
-| **EBS (Viperblock)** | Root and data volumes per instance, surviving termination independently when `delete_on_termination = false` |
-| **S3 (Predastore)** | Cluster-wide object storage for datasets, model weights, artifacts and backups |
+| **EBS volumes, backed by Viperblock** | Root and data volumes per instance, surviving termination independently when `delete_on_termination = false` |
+| **S3-compatible storage (Predastore)** | Cluster-wide object storage for datasets, model weights, artifacts and backups |
 | **VPC (OVN)** | Overlay networking between instances |
 | **EKS** | (Optional) Kubernetes control plane with pod rescheduling on node failure |
 

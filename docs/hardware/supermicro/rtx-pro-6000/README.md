@@ -82,7 +82,7 @@ In this case, the two workloads demonstrated could both run comfortably on a sin
 | **EKS** | Cluster, GPU nodegroup (`desired_size = 2`), LBC and EBS-CSI managed addons, access entries |
 | **ELBv2** | ALB provisioned by the LBC addon; single shared IngressGroup across all three services |
 | **ACM** | Self-signed cert (`ai-platform.spinifex.local`) imported and attached to the ALB HTTPS listener |
-| **EBS (Viperblock)** | 200 GB root volume per GPU worker node, provisioned by the nodegroup (`disk_size = 200`)|
+| **EBS volumes, backed by Viperblock** | 200 GB root volume per GPU worker node, provisioned by the nodegroup (`disk_size = 200`)|
 
 All permissions for the LBC and EBS-CSI addons are attached directly to the node role. Both addons support IRSA, but fall back to the node's instance profile when no `service_account_role_arn` is supplied — sufficient for a single-cluster deployment.
 

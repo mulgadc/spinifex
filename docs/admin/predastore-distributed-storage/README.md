@@ -12,7 +12,7 @@ tags:
 resources:
   - title: "Predastore Repository"
     url: "https://github.com/mulgadc/predastore"
-  - title: "Viperblock (EBS)"
+  - title: "Viperblock"
     url: "https://github.com/mulgadc/viperblock"
   - title: "Multi-Node Install"
     url: "/docs/install-multi-node"

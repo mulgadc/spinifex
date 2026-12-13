@@ -268,6 +268,12 @@ func TestPrepareBuildsTheBundleOnTheFirstFreeNBDDevice(t *testing.T) {
 			t.Fatalf("%s mode = %v, %v; want traverse-only 0711", d, st.Mode().Perm(), err)
 		}
 	}
+	if st, err := os.Stat(ps.private); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("%s mode = %v, %v; want root-only 0700", ps.private, st.Mode().Perm(), err)
+	}
+	if filepath.Dir(ps.disk) != ps.private {
+		t.Fatalf("raw mount %s is outside %s", ps.disk, ps.private)
+	}
 
 	data, err := os.ReadFile(filepath.Join(ps.bundle, "config.json"))
 	if err != nil {

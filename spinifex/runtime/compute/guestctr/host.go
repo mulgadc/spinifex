@@ -77,22 +77,26 @@ func hostOS() hostEnv {
 }
 
 type paths struct {
-	dir, bundle, rootfs, disk, dmi, nbdFile, userns, netns, cgroup, runcRoot string
+	dir, bundle, rootfs, private, disk, legacyDisk, dmi, nbdFile, userns, netns, cgroup, runcRoot string
 }
 
 func (h hostEnv) pathsFor(id string) paths {
 	dir := filepath.Join(h.stateRoot, id)
+	// The raw root filesystem keeps the guest's host-side owners and setuid
+	// bits, so it sits under a root-only directory. The guest uses rootfs.
 	return paths{
-		dir:      dir,
-		bundle:   filepath.Join(dir, "bundle"),
-		rootfs:   filepath.Join(dir, "bundle", "rootfs"),
-		disk:     filepath.Join(dir, "disk"),
-		dmi:      filepath.Join(dir, "dmi"),
-		nbdFile:  filepath.Join(dir, "nbd"),
-		userns:   filepath.Join(h.stateRoot, "ns", id+".user"),
-		netns:    filepath.Join(h.netnsDir, NetnsName(id)),
-		cgroup:   filepath.Join(h.cgroupParent, id),
-		runcRoot: filepath.Join(h.stateRoot, "runc"),
+		dir:        dir,
+		bundle:     filepath.Join(dir, "bundle"),
+		rootfs:     filepath.Join(dir, "bundle", "rootfs"),
+		private:    filepath.Join(dir, "private"),
+		disk:       filepath.Join(dir, "private", "disk"),
+		legacyDisk: filepath.Join(dir, "disk"),
+		dmi:        filepath.Join(dir, "dmi"),
+		nbdFile:    filepath.Join(dir, "nbd"),
+		userns:     filepath.Join(h.stateRoot, "ns", id+".user"),
+		netns:      filepath.Join(h.netnsDir, NetnsName(id)),
+		cgroup:     filepath.Join(h.cgroupParent, id),
+		runcRoot:   filepath.Join(h.stateRoot, "runc"),
 	}
 }
 
@@ -131,7 +135,7 @@ func (h hostEnv) prepare(id string) error {
 		return fmt.Errorf("clean earlier state: %w", err)
 	}
 	ps := h.pathsFor(id)
-	for _, d := range []string{h.stateRoot, ps.dir, ps.bundle, ps.rootfs, ps.disk, ps.dmi, filepath.Dir(ps.userns)} {
+	for _, d := range []string{h.stateRoot, ps.dir, ps.bundle, ps.rootfs, ps.private, ps.disk, ps.dmi, filepath.Dir(ps.userns)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
@@ -488,7 +492,7 @@ func (h hostEnv) cleanup(id string) error {
 			errs = append(errs, err)
 		}
 	}
-	for _, mp := range []string{ps.rootfs, ps.disk} {
+	for _, mp := range []string{ps.rootfs, ps.disk, ps.legacyDisk} {
 		if h.isMountpoint(mp) {
 			if err := h.unmount(mp, 0); err != nil {
 				errs = append(errs, fmt.Errorf("unmount %s: %w", mp, err))

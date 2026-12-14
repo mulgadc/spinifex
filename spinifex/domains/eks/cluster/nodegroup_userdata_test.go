@@ -168,19 +168,37 @@ func TestBuildAgentUserData_UsesVPCResolver(t *testing.T) {
 			t.Errorf("worker user-data must not name public resolver %s, got:\n%s", public, got)
 		}
 	}
+	// k3s replaces a link-local nameserver with 8.8.8.8 unless the drop-in names the file.
+	if dropin, want := writtenFile(t, got, k3sDropinPath), ecrKubeletArgs+"\nresolv-conf: /etc/resolv.conf"; dropin != want {
+		t.Errorf("k3s drop-in: got\n%s\nwant\n%s", dropin, want)
+	}
 }
 
-func TestWorkerK3sDropin(t *testing.T) {
-	t.Parallel()
-	ecr := "kubelet-arg:\n" +
-		"  - \"image-credential-provider-config=/etc/spinifex-eks/credential-provider-config.yaml\"\n" +
-		"  - \"image-credential-provider-bin-dir=/usr/local/bin\""
-	if got, want := workerK3sDropin(true), ecr+"\nresolv-conf: /etc/resolv.conf"; got != want {
-		t.Errorf("with the VPC resolver: got\n%s\nwant\n%s", got, want)
+// k3sDropinPath is the k3s config file that carries the ECR and resolver flags.
+const k3sDropinPath = "/etc/rancher/k3s/config.yaml.d/20-ecr-credential-provider.yaml"
+
+// ecrKubeletArgs are the kubelet flags every worker drop-in carries.
+const ecrKubeletArgs = "kubelet-arg:\n" +
+	"  - \"image-credential-provider-config=/etc/spinifex-eks/credential-provider-config.yaml\"\n" +
+	"  - \"image-credential-provider-bin-dir=/usr/local/bin\""
+
+// writtenFile returns the content user-data writes to path, as cloud-init reads it.
+func writtenFile(t *testing.T, userData, path string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(userData, "  - path: "+path+"\n")
+	if !ok {
+		t.Fatalf("user-data writes no %s:\n%s", path, userData)
 	}
-	if got := workerK3sDropin(false); got != ecr {
-		t.Errorf("without the VPC resolver: got\n%s\nwant\n%s", got, ecr)
+	_, rest, _ = strings.Cut(rest, "    content: |\n")
+	var lines []string
+	for line := range strings.SplitSeq(rest, "\n") {
+		body, ok := strings.CutPrefix(line, "      ")
+		if !ok {
+			break
+		}
+		lines = append(lines, body)
 	}
+	return strings.Join(lines, "\n")
 }
 
 func TestBuildAgentUserData_NoVPCResolverKeepsPublicResolvers(t *testing.T) {
@@ -193,7 +211,7 @@ func TestBuildAgentUserData_NoVPCResolverKeepsPublicResolvers(t *testing.T) {
 	if strings.Contains(got, "169.254.169.253") {
 		t.Errorf("without the VPC DNS shim the worker must not name 169.254.169.253, got:\n%s", got)
 	}
-	if strings.Contains(got, "resolv-conf:") {
-		t.Errorf("without the VPC DNS shim the worker must leave k3s to pick its resolv.conf, got:\n%s", got)
+	if dropin := writtenFile(t, got, k3sDropinPath); dropin != ecrKubeletArgs {
+		t.Errorf("without the VPC DNS shim the k3s drop-in must carry only the ECR flags: got\n%s\nwant\n%s", dropin, ecrKubeletArgs)
 	}
 }

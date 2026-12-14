@@ -75,7 +75,11 @@ spec:
 		if err != nil {
 			return fmt.Errorf("nslookup %s: %v\n%s", name, err, out)
 		}
-		if want != "" && !slices.Contains(answerAddrs(out), want) {
+		addrs := answerAddrs(out)
+		if len(addrs) == 0 {
+			return fmt.Errorf("nslookup %s returned no address:\n%s", name, out)
+		}
+		if want != "" && !slices.Contains(addrs, want) {
 			return fmt.Errorf("nslookup %s did not return %s:\n%s", name, want, out)
 		}
 		return nil

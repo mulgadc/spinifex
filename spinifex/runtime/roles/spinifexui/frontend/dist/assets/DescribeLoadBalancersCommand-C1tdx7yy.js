@@ -1,0 +1,1 @@
+import{c as e,l as t,u as n}from"./tags-BdkxP74I.js";import{_n as r}from"./aws-client-B4Tb678K.js";var i=class extends n(e,t,`DescribeLoadBalancers`,r){};export{i as t};

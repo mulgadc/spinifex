@@ -27,6 +27,8 @@ export default defineConfig({
     "@tanstack/query/stable-query-client": "error",
     "@tanstack/router/create-route-property-order": "error",
     "@tanstack/router/route-param-names": "error",
+    // oxlint 1.97 crashes this rule on a `declare module` block.
+    "anti-slop/require-readable-spacing": "off",
     "eslint/func-style": [
       "error",
       "declaration",

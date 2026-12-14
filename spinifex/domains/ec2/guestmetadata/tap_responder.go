@@ -49,6 +49,8 @@ type activeTapResponder struct {
 	// connection. proxyLn is nil until the proxy is bound.
 	eni     *eniFacts
 	proxyLn net.Listener
+	// started is when the responder bound; a pass whose tap list is older keeps it.
+	started time.Time
 }
 
 // closeDNS closes the responder's DNS shim sockets, if bound.
@@ -97,6 +99,11 @@ func newTapResponderManager(handler http.Handler, resolve resolveENIFunc, listen
 // the shared handler with that identity. Idempotent per ENI. A missing ENI record
 // is a retryable error — it is written before the tap exists, so a miss is transient.
 func (m *tapResponderManager) start(ctx context.Context, eniID, endpoint string) error {
+	return m.startWith(ctx, eniID, endpoint, m.resolve)
+}
+
+// startWith is start with the ENI record read by resolve.
+func (m *tapResponderManager) startWith(ctx context.Context, eniID, endpoint string, resolve resolveENIFunc) error {
 	if eniID == "" || endpoint == "" {
 		return errors.New("tap responder: eniID and endpoint required")
 	}
@@ -118,7 +125,7 @@ func (m *tapResponderManager) start(ctx context.Context, eniID, endpoint string)
 		m.stop(eniID)
 	}
 
-	eni, err := m.resolve(ctx, eniID)
+	eni, err := resolve(ctx, eniID)
 	if err != nil {
 		return fmt.Errorf("resolve eni %s: %w", eniID, err)
 	}
@@ -156,7 +163,7 @@ func (m *tapResponderManager) start(ctx context.Context, eniID, endpoint string)
 		_ = listener.Close()
 		return nil
 	}
-	m.active[eniID] = &activeTapResponder{listener: listener, server: server, endpoint: endpoint, ifindex: ifindex, eni: eni}
+	m.active[eniID] = &activeTapResponder{listener: listener, server: server, endpoint: endpoint, ifindex: ifindex, eni: eni, started: time.Now()}
 	m.mu.Unlock()
 
 	go func() {
@@ -294,6 +301,15 @@ func (m *tapResponderManager) ensureDNS(ctx context.Context, eniID, endpoint str
 	slog.Info("IMDS: tap DNS shim serving", "eni_id", eniID, "endpoint", endpoint, "addr", pc.LocalAddr().String())
 }
 
+// listenersBound reports whether eniID has a responder whose DNS sockets are bound,
+// or whose DNS shim is off.
+func (m *tapResponderManager) listenersBound(eniID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.active[eniID]
+	return ok && (m.dnsFwd == nil || cur.dnsUDP != nil)
+}
+
 // endpointRecreated reports whether eniID's live endpoint device differs from the
 // one its responder is bound to — the fingerprint of a stop/start the reconcile
 // interval missed, where the endpoint port was torn down and re-added under the
@@ -318,6 +334,12 @@ func (m *tapResponderManager) endpointRecreated(cur *activeTapResponder, endpoin
 // (eniID → endpoint) not yet serving and stops any whose tap has gone. A start
 // failure is logged and retried next reconcile so one stalled tap can't block the rest.
 func (m *tapResponderManager) reconcile(ctx context.Context, live map[string]string) {
+	m.reconcileListedAt(ctx, live, time.Now())
+}
+
+// reconcileListedAt is reconcile for a tap set listed at listedAt. A responder
+// started after that, by a bind request, is not stale: its tap was not yet listed.
+func (m *tapResponderManager) reconcileListedAt(ctx context.Context, live map[string]string, listedAt time.Time) {
 	for eniID, endpoint := range live {
 		m.mu.Lock()
 		_, suspended := m.missing[eniID]
@@ -341,10 +363,10 @@ func (m *tapResponderManager) reconcile(ctx context.Context, live map[string]str
 	}
 
 	m.mu.Lock()
-	var stale []string
-	for eniID := range m.active {
-		if _, ok := live[eniID]; !ok {
-			stale = append(stale, eniID)
+	stale := map[string]*activeTapResponder{}
+	for eniID, r := range m.active {
+		if _, ok := live[eniID]; !ok && !r.started.After(listedAt) {
+			stale[eniID] = r
 		}
 	}
 	// Clear suspensions whose tap has gone so a re-created ENI retries next pass.
@@ -355,16 +377,26 @@ func (m *tapResponderManager) reconcile(ctx context.Context, live map[string]str
 	}
 	m.mu.Unlock()
 
-	for _, eniID := range stale {
-		m.stop(eniID)
+	for eniID, r := range stale {
+		m.stopIf(eniID, r)
 	}
 }
 
 // stop closes the tap's responder. Idempotent; the endpoint port itself is torn
 // down separately by RemoveTapDatapath.
 func (m *tapResponderManager) stop(eniID string) {
+	m.stopIf(eniID, nil)
+}
+
+// stopIf is stop, limited to want when want is not nil, so a pass never stops a
+// responder that a bind started after the pass marked the old one stale.
+func (m *tapResponderManager) stopIf(eniID string, want *activeTapResponder) {
 	m.mu.Lock()
 	responder := m.active[eniID]
+	if want != nil && responder != want {
+		m.mu.Unlock()
+		return
+	}
 	delete(m.active, eniID)
 	m.mu.Unlock()
 

@@ -350,7 +350,7 @@ func TestLaunchStartsTheContainerUnitAndReportsRunning(t *testing.T) {
 	assert.Equal(t, int64(2048)<<20, p.MemoryBytes)
 	assert.Len(t, p.CPUs, min(2, runtime.NumCPU()))
 
-	spec := IMDSPrimaryTapSpec(instance.ENIId, 1, 9000)
+	spec := IMDSTapSpec(instance.ENIId, 1, 9000)
 	assert.Equal(t, []string{spec.Name + " " + spec.Bridge + " " + guestctr.VethPeerName(containerID)}, r.plumber.veths)
 	assert.Equal(t, 1, r.plumber.ensureBridgeCalls)
 	assert.Len(t, r.plumber.imdsAttachCalls, 1)
@@ -370,7 +370,7 @@ func TestLaunchContainerKeepsTheHeldENISlots(t *testing.T) {
 	t.Cleanup(func() { r.retire(instance) })
 	assert.ElementsMatch(t, []int{2, 3}, instance.ENIRequests.AvailableSlots)
 
-	res, err := r.m.HotPlugENI(t.Context(), instance, "eni-0new", "02:00:00:00:00:0b")
+	res, err := r.m.HotPlugENIAt(t.Context(), instance, "eni-0new", "02:00:00:00:00:0b", testSubnetID, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 2, res.Slot)
 	assert.Equal(t, map[string]int{"eni-0held": 1, "eni-0new": 2}, instance.ENIRequests.AttachedByENIID)

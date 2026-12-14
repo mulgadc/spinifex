@@ -847,9 +847,7 @@ func (m *Manager) cleanupVPCTaps(instance *VM) {
 		}
 		unlock()
 		m.cleanupExtraENITaps(instance)
-		if isContainer(instance) {
-			m.cleanupContainerENILinks(instance)
-		}
+		m.cleanupHotENILinks(instance)
 	}
 }
 

@@ -17,11 +17,13 @@ const (
 	tokenBytes = 32
 )
 
-// tokenEntry binds an IMDSv2 token to its issuing ENI and expiry.
-// Bound to the ENI (not the IP) so it survives DHCP-renew but dies on ENI detach.
+// tokenEntry binds an IMDSv2 token to its issuing ENI, the attachment of that
+// ENI at issue, and expiry. A new attachment of the same ENI, to any instance,
+// does not accept the token; a DHCP renew keeps it.
 type tokenEntry struct {
-	eniID     string
-	expiresAt time.Time
+	eniID        string
+	attachmentID string
+	expiresAt    time.Time
 }
 
 // tokenStore holds outstanding IMDSv2 tokens in memory. Tokens are a CSRF defence,
@@ -35,8 +37,9 @@ func newTokenStore() *tokenStore {
 	return &tokenStore{tokens: make(map[string]tokenEntry)}
 }
 
-// issue mints a fresh token bound to eniID, valid for ttl from now.
-func (s *tokenStore) issue(eniID string, ttl time.Duration, now time.Time) (string, error) {
+// issue mints a fresh token bound to eniID and its attachmentID, valid for ttl
+// from now.
+func (s *tokenStore) issue(eniID, attachmentID string, ttl time.Duration, now time.Time) (string, error) {
 	buf := make([]byte, tokenBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
@@ -44,14 +47,14 @@ func (s *tokenStore) issue(eniID string, ttl time.Duration, now time.Time) (stri
 	token := base64.RawURLEncoding.EncodeToString(buf)
 
 	s.mu.Lock()
-	s.tokens[token] = tokenEntry{eniID: eniID, expiresAt: now.Add(ttl)}
+	s.tokens[token] = tokenEntry{eniID: eniID, attachmentID: attachmentID, expiresAt: now.Add(ttl)}
 	s.mu.Unlock()
 	return token, nil
 }
 
-// validate reports whether token is valid and was issued to expectedENI.
-// Wrong-ENI tokens are rejected identically to unknown ones to prevent probing.
-func (s *tokenStore) validate(token, expectedENI string, now time.Time) bool {
+// validate reports whether token is valid and was issued to expectedENI under
+// attachmentID. A wrong ENI or attachment is rejected as an unknown token is.
+func (s *tokenStore) validate(token, expectedENI, attachmentID string, now time.Time) bool {
 	if token == "" {
 		return false
 	}
@@ -66,7 +69,7 @@ func (s *tokenStore) validate(token, expectedENI string, now time.Time) bool {
 		delete(s.tokens, token)
 		return false
 	}
-	return entry.eniID == expectedENI
+	return entry.eniID == expectedENI && entry.attachmentID == attachmentID
 }
 
 // sweep deletes expired tokens to prevent abandoned tokens from leaking.

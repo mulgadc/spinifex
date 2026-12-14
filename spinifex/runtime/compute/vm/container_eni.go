@@ -12,8 +12,8 @@ import (
 )
 
 // A container guest takes a hot-plugged ENI as a veth pair: the host end joins
-// br-int with the ENI's OVN binding, the peer is made in the guest as
-// eth<slot>. The slot is the device index the attachment reports.
+// br-imds with the ENI's datapath, the peer is made in the guest as eth<slot>.
+// The slot is the device index the attachment reports.
 
 // hostLinkExists reports whether a link is in the host namespace. A seam for
 // tests.
@@ -46,7 +46,7 @@ func (m *Manager) initContainerENISlots(instance *VM) {
 
 // hotPlugContainerENI takes slot want when it is above zero, else the first
 // free slot. A held or out-of-range want is AttachmentLimitExceeded.
-func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, mac string, want int) (HotPlugENIResult, error) {
+func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, mac, subnetID string, want int) (HotPlugENIResult, error) {
 	defer refreshTelemetryMeta(instance)
 	instance.ENIRequests.Lock()
 	defer instance.ENIRequests.Unlock()
@@ -65,7 +65,7 @@ func (m *Manager) hotPlugContainerENI(ctx context.Context, instance *VM, eniID, 
 	slot := free[idx]
 	adoptENISlotLocked(instance, eniID, slot)
 
-	if err := m.plumbContainerENI(instance, eniID, mac, slot); err != nil {
+	if err := m.plumbContainerENI(instance, eniID, mac, subnetID, slot); err != nil {
 		m.releaseSlotLocked(instance, eniID, slot)
 		return HotPlugENIResult{}, err
 	}
@@ -86,10 +86,8 @@ func (m *Manager) hotUnplugContainerENI(ctx context.Context, instance *VM, eniID
 		return fmt.Errorf("%w: %s", ErrENINotAttached, eniID)
 	}
 	// Deleting the host end removes the peer wherever the guest moved it.
-	if m.deps.NetworkPlumber != nil {
-		if err := m.deps.NetworkPlumber.CleanupTap(TapDeviceName(eniID)); err != nil {
-			return fmt.Errorf("remove link of %s: %w", eniID, err)
-		}
+	if err := m.teardownENITap(eniID, TapDeviceName(eniID)); err != nil {
+		return fmt.Errorf("remove link of %s: %w", eniID, err)
 	}
 	m.releaseSlotLocked(instance, eniID, slot)
 	slog.InfoContext(ctx, "ENI detached from container guest", "instanceId", instance.ID, "eniId", eniID, "slot", slot)
@@ -99,7 +97,7 @@ func (m *Manager) hotUnplugContainerENI(ctx context.Context, instance *VM, eniID
 // ReplugENIIf gives a running container guest the link of an attached ENI
 // again, in the slot its record names, when holds, called under the ENI
 // mutex, reports true. It changes nothing when the link is already there.
-func (m *Manager) ReplugENIIf(ctx context.Context, instance *VM, eniID, mac string, slot int, holds func() bool) error {
+func (m *Manager) ReplugENIIf(ctx context.Context, instance *VM, eniID, mac, subnetID string, slot int, holds func() bool) error {
 	if instance == nil {
 		return ErrInstanceNotFound
 	}
@@ -125,17 +123,17 @@ func (m *Manager) ReplugENIIf(ctx context.Context, instance *VM, eniID, mac stri
 	if hostLinkExists(TapDeviceName(eniID)) {
 		return nil
 	}
-	if err := m.plumbContainerENI(instance, eniID, mac, slot); err != nil {
+	if err := m.plumbContainerENI(instance, eniID, mac, subnetID, slot); err != nil {
 		return err
 	}
 	slog.InfoContext(ctx, "ENI link restored in container guest", "instanceId", instance.ID, "eniId", eniID, "slot", slot)
 	return nil
 }
 
-// plumbContainerENI creates the veth pair of eniID with the peer in the guest
-// as eth<slot>. A failed step removes the pair. A nil plumber (unit-test
-// managers) is a noop, as in setupENITap.
-func (m *Manager) plumbContainerENI(instance *VM, eniID, mac string, slot int) error {
+// plumbContainerENI creates the veth pair of eniID on br-imds with the peer in
+// the guest as eth<slot>, then installs its datapath. A failed step removes the
+// pair. A nil plumber (unit-test managers) is a noop, as in setupENITap.
+func (m *Manager) plumbContainerENI(instance *VM, eniID, mac, subnetID string, slot int) error {
 	if m.deps.NetworkPlumber == nil {
 		return nil
 	}
@@ -143,11 +141,10 @@ func (m *Manager) plumbContainerENI(instance *VM, eniID, mac string, slot int) e
 	if !ok {
 		return errors.New("network plumber cannot create a veth pair")
 	}
-	spec := VPCTapSpec(eniID, mac, 1, m.deps.GuestMTU)
-	if err := plumber.SetupVethInNetns(spec, fmt.Sprintf("eth%d", slot), guestctr.NetnsPathFromPID1(instance.ID), mac); err != nil {
-		return fmt.Errorf("setup veth for %s: %w", eniID, err)
+	build := func(spec TapSpec) error {
+		return plumber.SetupVethInNetns(spec, fmt.Sprintf("eth%d", slot), guestctr.NetnsPathFromPID1(instance.ID), mac)
 	}
-	return nil
+	return m.setupHotENITap(instance.ID, eniID, mac, subnetID, build, IMDSTapSpec(eniID, 1, m.deps.GuestMTU))
 }
 
 // containerLiveENILinks returns slot -> host link for each slot-map ENI whose
@@ -164,9 +161,9 @@ func containerLiveENILinks(instance *VM) map[int]string {
 	return out
 }
 
-// cleanupContainerENILinks removes the host ends of the hot-plugged ENIs of a
-// stopped guest. The slots stay held: the attachments outlive the stop.
-func (m *Manager) cleanupContainerENILinks(instance *VM) {
+// cleanupHotENILinks removes the datapaths and host links of the hot-plugged
+// ENIs of a stopped guest. The slots stay held: the attachments outlive the stop.
+func (m *Manager) cleanupHotENILinks(instance *VM) {
 	instance.ENIRequests.Lock()
 	defer instance.ENIRequests.Unlock()
 	for eniID := range instance.ENIRequests.AttachedByENIID {

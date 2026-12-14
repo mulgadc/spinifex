@@ -28,13 +28,15 @@ var (
 	imdsRepairTimeout    = 30 * time.Second
 )
 
-// imdsDatapathTarget is a running guest whose primary ENI has an IMDS datapath,
-// copied out of the manager lock with everything a re-install needs.
+// imdsDatapathTarget is a running guest's ENI that has an IMDS datapath,
+// copied out of the manager lock with everything a re-install needs. hot marks
+// a hot-plugged ENI, whose facts come from the manager's in-memory map.
 type imdsDatapathTarget struct {
 	instanceID string
 	eniID      string
 	mac        string
 	subnetID   string
+	hot        bool
 }
 
 // StartIMDSDatapathReconcile re-installs the IMDS datapath of any running guest
@@ -89,18 +91,28 @@ func (m *Manager) reconcileIMDSDatapaths(ctx context.Context) {
 	wg.Wait()
 }
 
-// imdsDatapathTargets returns the running guests attachPrimaryIMDSDatapath
-// gave a datapath: those with a primary ENI and a subnet.
+// imdsDatapathTargets returns the primary ENIs attachPrimaryIMDSDatapath gave a
+// datapath, and the hot-plugged ENIs with known facts, of running guests.
 func (m *Manager) imdsDatapathTargets() []imdsDatapathTarget {
 	var targets []imdsDatapathTarget
+	hot := m.hotENIs.snapshot()
 	m.View(func(vms map[string]*VM) {
 		for _, v := range vms {
 			if t, ok := imdsTargetOf(v); ok {
 				targets = append(targets, t)
 			}
 		}
+		for eniID, f := range hot {
+			if v, ok := vms[f.instanceID]; ok && v.Status == StateRunning {
+				targets = append(targets, hotIMDSTarget(eniID, f))
+			}
+		}
 	})
 	return targets
+}
+
+func hotIMDSTarget(eniID string, f hotENIFact) imdsDatapathTarget {
+	return imdsDatapathTarget{instanceID: f.instanceID, eniID: eniID, mac: f.mac, subnetID: f.subnetID, hot: true}
 }
 
 // imdsTargetOf returns v as a repair target, or false if it should have no
@@ -157,8 +169,13 @@ func (m *Manager) repairIMDSDatapath(ctx context.Context, t imdsDatapathTarget, 
 }
 
 // stillIMDSTarget reports whether t is still the same running guest with the
-// same ENI, MAC and subnet the pass read.
+// same ENI, MAC and subnet the pass read. A hot-plugged ENI's facts are dropped
+// at teardown under the ENI lock, so their presence is enough.
 func (m *Manager) stillIMDSTarget(t imdsDatapathTarget) bool {
+	if t.hot {
+		f, ok := m.hotENIs.get(t.eniID)
+		return ok && hotIMDSTarget(t.eniID, f) == t
+	}
 	var ok bool
 	m.View(func(vms map[string]*VM) {
 		v, found := vms[t.instanceID]

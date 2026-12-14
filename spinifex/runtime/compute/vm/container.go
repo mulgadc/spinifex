@@ -229,7 +229,7 @@ func (m *Manager) plumbContainerNetwork(instance *VM) error {
 	if err := m.deps.NetworkPlumber.EnsureIMDSDatapathBridge(); err != nil {
 		return fmt.Errorf("ensure IMDS bridge: %w", err)
 	}
-	spec := IMDSPrimaryTapSpec(instance.ENIId, 1, m.deps.GuestMTU)
+	spec := IMDSTapSpec(instance.ENIId, 1, m.deps.GuestMTU)
 	if err := plumber.SetupVeth(spec, guestctr.VethPeerName(instance.ID)); err != nil {
 		return fmt.Errorf("setup veth: %w", err)
 	}

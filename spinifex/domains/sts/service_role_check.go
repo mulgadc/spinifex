@@ -51,6 +51,9 @@ func CheckServiceRole(ctx context.Context, roles StoredRoleReader, service, acco
 	lookupCtx, cancel := context.WithTimeout(ctx, serviceRoleLookupTimeout)
 	defer cancel()
 	role, err := roles.Role(lookupCtx, accountID, roleName)
+	if ctxErr := lookupCtx.Err(); ctxErr != nil {
+		return RoleUnknown, fmt.Errorf("role lookup ended: %w", ctxErr)
+	}
 	switch {
 	case err != nil && awserrors.IsErrorCode(err, awserrors.ErrorIAMNoSuchEntity):
 		return RoleRefused, errors.New("role does not exist")

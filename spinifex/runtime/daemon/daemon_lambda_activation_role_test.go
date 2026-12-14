@@ -74,7 +74,7 @@ func lambdaGET(t *testing.T, h *gwtest.Harness, deps lambdaawsapi.Deps, path str
 // The daemon's tagged readiness reads the execution role through IAM: while
 // IAM cannot be read the function stays Pending, a lost role fails the
 // function, and a trusted role activates, all as the Lambda API reports them.
-func TestLambdaActivation_ExecutionRoleThroughTheTaggedComposition(t *testing.T) {
+func TestLambdaTestLinkActivation_ExecutionRoleThroughTheTaggedComposition(t *testing.T) {
 	_, nc, js := testutil.StartTestJetStream(t)
 	ctx := t.Context()
 	const account, region = gwtest.AccountID, gwtest.Region

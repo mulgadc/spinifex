@@ -15,6 +15,7 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 const (
@@ -167,6 +168,34 @@ func TestCheckServiceRole_UndecidedReads(t *testing.T) {
 			got, err := stsdomain.CheckServiceRole(ctx, &countingReader{fn: tc.fn}, checkService, checkAccount, arn)
 			assert.Equal(t, stsdomain.RoleUnknown, got)
 			assert.Error(t, err)
+		})
+	}
+}
+
+// A read that completes after its context ended is not trusted as an answer,
+// whether it found the role or reported it missing.
+func TestCheckServiceRole_ReadAfterCancellationIsUnknown(t *testing.T) {
+	t.Parallel()
+	arn := "arn:aws:iam::" + checkAccount + ":role/r"
+	for _, tc := range []struct {
+		name string
+		fn   func(ctx context.Context) (*iamdomain.Role, error)
+	}{
+		{"role found", func(ctx context.Context) (*iamdomain.Role, error) {
+			<-ctx.Done()
+			return &iamdomain.Role{ARN: arn, AssumeRolePolicyDocument: trustsLambda}, nil
+		}},
+		{"role missing", func(ctx context.Context) (*iamdomain.Role, error) {
+			<-ctx.Done()
+			return nil, errors.New(awserrors.ErrorIAMNoSuchEntity)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			got, err := stsdomain.CheckServiceRole(ctx, &countingReader{fn: tc.fn}, checkService, checkAccount, arn)
+			assert.Equal(t, stsdomain.RoleUnknown, got)
+			assert.ErrorIs(t, err, context.Canceled)
 		})
 	}
 }

@@ -10,10 +10,9 @@ import (
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 )
 
-// Readiness admits a function the test link can run, and only while d serves
-// the pinned image on the cluster's only node and Lambda can still assume its
-// execution role, so no gateway or daemon is handed an Active function it
-// cannot run.
+// Readiness admits a function the test link can run, only while d serves the
+// pinned image on the only node and Lambda can still assume its execution
+// role, so no gateway or daemon is handed an Active function it cannot run.
 func (d *Daemon) Readiness(imagePin string, nodes int) function.Readiness {
 	return func(ctx context.Context, rec function.Record) error {
 		if !validHandler(rec.Handler) {

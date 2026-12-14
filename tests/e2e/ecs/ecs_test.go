@@ -59,6 +59,26 @@ var ecsCredCheckCmd = []string{"sh", "-c",
 		`echo "$body" | grep -q '"Token"'; sleep 600`,
 }
 
+// ecsDNSCheckCmd stops the task with exit 11, 12 or 13 unless its resolver is
+// 169.254.169.253, it resolves the container instance's private name (VPC DNS
+// only) to the instance IP, and it resolves a public name.
+func ecsDNSCheckCmd(t *testing.T, c *harness.AWSClient, fx *ecsFixture) []string {
+	t.Helper()
+	out, err := c.EC2.DescribeInstances(&ec2.DescribeInstancesInput{InstanceIds: aws.StringSlice([]string{fx.InstanceID})})
+	require.NoError(t, err, "describe-instances %s", fx.InstanceID)
+	require.Len(t, out.Reservations, 1, "container instance reservation")
+	require.Len(t, out.Reservations[0].Instances, 1, "container instance")
+	inst := out.Reservations[0].Instances[0]
+	name, ip := aws.StringValue(inst.PrivateDnsName), aws.StringValue(inst.PrivateIpAddress)
+	require.NotEmpty(t, name, "container instance must have a private DNS name")
+	require.NotEmpty(t, ip, "container instance must have a private IP")
+	return []string{"sh", "-c", fmt.Sprintf(
+		`grep -q '^nameserver 169.254.169.253$' /etc/resolv.conf || exit 11; `+
+			`nslookup %[1]s | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: %[2]s( |$)' || exit 12; `+
+			`nslookup public.ecr.aws | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: ' || exit 13; sleep 600`,
+		name, ip)}
+}
+
 // TestECS drives the ECS data plane end-to-end against the local awsgw: a
 // customer VPC + a real container instance launched from the spinifex-ecs-node
 // AMI (which boots, registers over the gateway, and runs tasks through
@@ -118,6 +138,18 @@ func TestECS(t *testing.T) {
 				"the task on any credential-fetch failure, including a dead credential endpoint")
 	})
 
+	t.Run("TaskResolvesVPCDNS", func(t *testing.T) {
+		tdArn := registerTaskDef(t, c, fx, "awsvpc", ecsDNSCheckCmd(t, c, fx))
+		task := runStandaloneTask(t, c, fx, tdArn, &ecs.NetworkConfiguration{
+			AwsvpcConfiguration: &ecs.AwsVpcConfiguration{
+				Subnets:        aws.StringSlice([]string{fx.SubnetAID}),
+				SecurityGroups: aws.StringSlice([]string{fx.SGID}),
+			},
+		})
+		assert.Equal(t, "RUNNING", aws.StringValue(task.LastStatus),
+			"task must stay RUNNING: ecsDNSCheckCmd stops the task when a lookup through the VPC resolver fails")
+	})
+
 	t.Run("TaskBridge", func(t *testing.T) {
 		tdArn := registerTaskDef(t, c, fx, "bridge", nil)
 		task := runStandaloneTask(t, c, fx, tdArn, nil)
@@ -137,7 +169,7 @@ func TestECS(t *testing.T) {
 	// Runs last: terminates the container instance ahead of the fixture's own
 	// teardown so the assertion below observes a clean sweep. By this point the
 	// instance carries its own primary ENI plus a post-launch-attached one per
-	// awsvpc task/service subtest above (TaskAwsvpc, TaskRoleCredentials,
+	// awsvpc task/service subtest above (TaskAwsvpc, TaskRoleCredentials, TaskResolvesVPCDNS,
 	// ServiceWithELB) — none of those ever touch vm.VM.ENIId. Relying on the
 	// launch-time scalar alone would leave every one attached, blocking
 	// SG/subnet/VPC teardown

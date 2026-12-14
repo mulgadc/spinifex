@@ -3,10 +3,13 @@ package ochre
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -293,6 +296,65 @@ func TestUsageConsumer_Run_UnknownModelStillRecordsTokensCostUnknown(t *testing.
 	assert.EqualValues(t, 8, counters.InputTokens)
 	assert.EqualValues(t, 4, counters.OutputTokens)
 	assert.True(t, counters.CostUnknown)
+}
+
+// TestUsageConsumer_Run_OverlongModelIDRecordIsDropped covers a record whose
+// model ID is too long to be a KV key. The consumer drops it, keeps its NATS
+// connection, acks it, and meters the records after it, including ones from
+// before the API bound whose keys NATS still accepts.
+func TestUsageConsumer_Run_OverlongModelIDRecordIsDropped(t *testing.T) {
+	t.Parallel()
+	_, nc, js := testutil.StartTestJetStream(t)
+	ctx := t.Context()
+
+	_, err := EnsureInvocationStream(ctx, js)
+	require.NoError(t, err)
+	consumer, err := EnsureUsageConsumer(ctx, js)
+	require.NoError(t, err)
+
+	now := time.Now()
+	legacyModelIDs := []string{strings.Repeat("b", 2049), strings.Repeat("c", 2676)}
+	period := billingPeriod(now)
+	require.Greater(t, len(usageKey(usageTestAccountA, legacyModelIDs[1], period)), 3500)
+	for _, rec := range []InvocationRecord{
+		{RequestID: "req-overlong", AccountID: usageTestAccountA, ModelID: strings.Repeat("a", 3500), Operation: OperationConverse, Timestamp: now},
+		{RequestID: "req-legacy-1", AccountID: usageTestAccountA, ModelID: legacyModelIDs[0], Operation: OperationConverse, Timestamp: now},
+		{RequestID: "req-legacy-2", AccountID: usageTestAccountA, ModelID: legacyModelIDs[1], Operation: OperationConverse, Timestamp: now},
+		{RequestID: "req-after", AccountID: usageTestAccountA, ModelID: usageTestSelfHostModelID, Operation: OperationConverse, Timestamp: now, InputTokens: 3},
+	} {
+		payload, err := json.Marshal(rec)
+		require.NoError(t, err)
+		_, err = js.Publish(ctx, InvocationStreamSubject, payload)
+		require.NoError(t, err)
+	}
+
+	usage := NewUsageStore(js)
+	go NewUsageConsumer(usage, nil).Run(ctx, consumer)
+
+	require.Eventually(t, func() bool {
+		if nc.Status() != nats.CONNECTED {
+			return true
+		}
+		info, err := consumer.Info(ctx)
+		return err == nil && info.AckFloor.Stream >= 4
+	}, 5*time.Second, 10*time.Millisecond, "every record, the dropped one included, is acked")
+	require.Equal(t, nats.CONNECTED, nc.Status(), "last error: %v", nc.LastError())
+
+	kv, err := usage.store.KV(ctx)
+	require.NoError(t, err)
+	keys, err := kvstore.Keys(ctx, kv)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{
+		usageKey(usageTestAccountA, legacyModelIDs[0], period),
+		usageKey(usageTestAccountA, legacyModelIDs[1], period),
+		usageKey(usageTestAccountA, usageTestSelfHostModelID, period),
+	}, keys)
+	for _, id := range legacyModelIDs {
+		legacy, ok, err := usage.Get(ctx, usageTestAccountA, id, period)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.EqualValues(t, 1, legacy.RequestCount, "a %d-byte model ID record with a writable key is still metered", len(id))
+	}
 }
 
 // TestBillingPeriod_MonthlyFormat pins the period key shape, since

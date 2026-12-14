@@ -15,15 +15,8 @@ import (
 // list and returns the priority written for each chassis.
 func rebindPriorities(t *testing.T, vpcID string, chassis []string) map[string]int {
 	t.Helper()
-	return rebindWith(t, vpcID, chassis, true)
-}
-
-// rebindWith is rebindPriorities at a given level view: spread is level 4.
-func rebindWith(t *testing.T, vpcID string, chassis []string, spread bool) map[string]int {
-	t.Helper()
 	r, m := newTestReconciler(t)
 	r.chassis = chassis
-	r.gatewayFence = func(write func(spread bool) error) error { return write(spread) }
 	ctx := context.Background()
 	router := topology.VPCRouter(vpcID)
 	if err := m.CreateLogicalRouter(ctx, &nbdb.LogicalRouter{Name: router}); err != nil {
@@ -109,16 +102,6 @@ func TestRebindGatewayChassis_ActiveGatewayIndependentOfDiscoveryOrder(t *testin
 		b := activeOf(rebindPriorities(t, vpc, []string{"node1", "node2", "node3", "node4"}))
 		if a != b {
 			t.Errorf("%s: active on %s in one order and %s in the other", vpc, a, b)
-		}
-	}
-}
-
-// Below level 4 every gateway keeps the legacy order an older vpcd writes, so
-// mixed versions never move a gateway.
-func TestRebindGatewayChassis_LegacyOrderBelowSpreadLevel(t *testing.T) {
-	for _, vpc := range testVPCIDs(4) {
-		if got := activeOf(rebindWith(t, vpc, []string{"node4", "node2", "node3", "node1"}, false)); got != "node4" {
-			t.Errorf("%s: legacy order made %s active, want the first listed chassis", vpc, got)
 		}
 	}
 }

@@ -224,7 +224,7 @@ func localServiceAddr(cc *config.ClusterConfig, mgmt string) (netip.Addr, bool) 
 const statusWait = 2 * time.Second
 
 // status is the reply on this node's endpoint proxy status subject.
-func (l *endpointLoop) status(ctx context.Context, node string, req projection.EndpointProxyStatusRequest) (projection.EndpointProxyStatus, error) {
+func (l *endpointLoop) status(ctx context.Context, node string, countACLs bool) (projection.EndpointProxyStatus, error) {
 	st := projection.EndpointProxyStatus{
 		Node:         node,
 		Revision:     l.revision.Load(),
@@ -242,18 +242,7 @@ func (l *endpointLoop) status(ctx context.Context, node string, req projection.E
 	// predate the grant it reports.
 	st.LevelRevision = l.grant.level.Revision()
 	st.PrefixListApplies = l.grant.applies()
-	if req.CountGatewayOrder && l.grant.gatewayOrder != nil {
-		n, err := l.grant.gatewayOrder(ctx)
-		if err != nil {
-			return st, fmt.Errorf("list gateway chassis: %w", err)
-		}
-		st.GatewayOrderPending, st.GatewayChassis = n, l.grant.chassis
-		// A gateway still in the other order needs another pass.
-		if n > 0 {
-			l.grant.level.wake()
-		}
-	}
-	if !req.CountPrefixListACLs {
+	if !countACLs {
 		return st, nil
 	}
 	acls, err := l.grant.acls(ctx)
@@ -285,7 +274,7 @@ func (l *endpointLoop) serveStatus(node string) nats.MsgHandler {
 			reply = statusRefusal{Error: fmt.Sprintf("endpoint proxy status for node %q answered by node %q", req.Node, node)}
 		default:
 			ctx, cancel := context.WithTimeout(context.Background(), statusWait)
-			st, err := l.status(ctx, node, req)
+			st, err := l.status(ctx, node, req.CountPrefixListACLs)
 			cancel()
 			if err != nil {
 				reply = statusRefusal{Error: "endpoint proxy status unavailable: " + err.Error()}
@@ -367,10 +356,6 @@ type prefixListGrant struct {
 	// set reads a prefix list's NB address set from vpcd's NB cache.
 	set func(ctx context.Context, id string) ([]string, error)
 	id  string
-	// gatewayOrder counts gateway ports not yet in the order of the current view;
-	// chassis is the discovery order its legacy priorities follow.
-	gatewayOrder func(ctx context.Context) (int, error)
-	chassis      []string
 }
 
 // lists is the proxy's view of the prefix lists: the members of the NB set the

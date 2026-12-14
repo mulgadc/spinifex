@@ -27,9 +27,6 @@ type EndpointProxyStatusRequest struct {
 	// CountPrefixListACLs asks for PrefixListACLs, which reads every ACL; only
 	// the rollback drain asks.
 	CountPrefixListACLs bool `json:"count_prefix_list_acls,omitempty"`
-	// CountGatewayOrder asks for GatewayOrderPending and GatewayChassis; only
-	// the level-4 rollback drain asks.
-	CountGatewayOrder bool `json:"count_gateway_order,omitempty"`
 }
 
 // EndpointProxyStatus is vpcd's answer: the feature-level revision read before
@@ -51,26 +48,14 @@ type EndpointProxyStatus struct {
 	PrefixListACLs    int    `json:"prefix_list_acls,omitempty"`
 	// GateContract is the highest endpoint contract version the gate vpcd
 	// probed has accepted; 0 when none has, or from an older vpcd.
-	GateContract int `json:"gate_contract,omitempty"`
-	// GatewayOrderPending counts gateway ports whose chassis priorities differ
-	// from the order of vpcd's level view; 0 from an older vpcd.
-	GatewayOrderPending int `json:"gateway_order_pending,omitempty"`
-	// GatewayChassis is vpcd's chassis list in discovery order, the order its
-	// legacy priorities follow.
-	GatewayChassis []string `json:"gateway_chassis,omitempty"`
-	Error          string   `json:"error,omitempty"`
+	GateContract int    `json:"gate_contract,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // RequestEndpointProxyStatus asks node's vpcd for its endpoint proxy status. A
 // refusal, a malformed reply or a reply naming another node is an error.
 func RequestEndpointProxyStatus(ctx context.Context, nc *nats.Conn, node string) (EndpointProxyStatus, error) {
 	return requestEndpointProxyStatus(ctx, nc, EndpointProxyStatusRequest{Node: node})
-}
-
-// RequestGatewayOrderStatus is RequestEndpointProxyStatus with
-// GatewayOrderPending and GatewayChassis, for the level-4 rollback drain.
-func RequestGatewayOrderStatus(ctx context.Context, nc *nats.Conn, node string) (EndpointProxyStatus, error) {
-	return requestEndpointProxyStatus(ctx, nc, EndpointProxyStatusRequest{Node: node, CountGatewayOrder: true})
 }
 
 // RequestPrefixListStatus is RequestEndpointProxyStatus with PrefixListACLs

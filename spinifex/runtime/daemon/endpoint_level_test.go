@@ -50,7 +50,6 @@ func TestAdvertisedFeatureLevel_FollowsLocalVpcd(t *testing.T) {
 		{"vpcd silent", nil, advertised, config.DefaultMgmtBridgeIP, below},
 		{"vpcd omits its build", with(func(s *projection.EndpointProxyStatus) { s.Build = 0 }), advertised, config.DefaultMgmtBridgeIP, below},
 		{"vpcd reports an older build", with(func(s *projection.EndpointProxyStatus) { s.Build = featurelevel.Baseline }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"vpcd one build behind caps the level", with(func(s *projection.EndpointProxyStatus) { s.Build = featurelevel.Build - 1 }), advertised, config.DefaultMgmtBridgeIP, featurelevel.Build - 1},
 		{"entry only at the bridge address", &ready, unadvertised, config.DefaultMgmtBridgeIP, below},
 		{"no entry of its own in either derivation", &ready, peerOnly, "", below},
 		{"gateway bound away from its advertise address", &ready, reboundGateway, config.DefaultMgmtBridgeIP, below},

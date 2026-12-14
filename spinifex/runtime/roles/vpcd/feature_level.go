@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,11 +22,7 @@ type levelWatch struct {
 	read func(ctx context.Context) (featurelevel.Record, uint64, error)
 
 	granted  atomic.Bool
-	spread   atomic.Bool   // level 4 active: per-VPC gateway priorities
 	revision atomic.Uint64 // the record revision granted was last set from
-	// fence is held for reading by each gateway priority write and for writing
-	// while the view changes, so a reported revision has no older write in flight.
-	fence sync.RWMutex
 	// changed receives, without blocking, each time the grant flips, so the
 	// reconcile pass re-renders installed ACLs without waiting for a resync.
 	changed chan struct{}
@@ -46,24 +41,6 @@ func (e *LevelAboveBuildError) Error() string {
 // first successful read.
 func (w *levelWatch) Granted() bool { return w.granted.Load() }
 
-// levelReadWait bounds the fresh level read before each gateway priority write.
-const levelReadWait = 2 * time.Second
-
-// GatewayFence reads the level record, then runs a gateway priority write with
-// that view held, so a late watch cannot write an order a newer revision
-// replaced, and the revision is not reported until write returns.
-func (w *levelWatch) GatewayFence(write func(spread bool) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), levelReadWait)
-	err := w.observe(ctx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("read feature level before a gateway write: %w", err)
-	}
-	w.fence.RLock()
-	defer w.fence.RUnlock()
-	return write(w.spread.Load())
-}
-
 // Revision is the record revision Granted reflects.
 func (w *levelWatch) Revision() uint64 { return w.revision.Load() }
 
@@ -78,19 +55,9 @@ func (w *levelWatch) observe(ctx context.Context) error {
 		w.grant(false)
 		return &LevelAboveBuildError{Recorded: rec.Level}
 	}
-	w.fence.Lock()
-	defer w.fence.Unlock()
-	// A read that started before a newer one was applied must not replace it,
-	// or a delayed writer could restore the order a rollback removed.
-	if rev < w.revision.Load() {
-		return nil
-	}
 	// Granted before the revision, so a status reporting this revision
 	// already reflects it.
 	w.grant(rec.Active(featurelevel.GatewayEndpoints))
-	if spread := rec.Active(featurelevel.GatewaySpread); w.spread.Swap(spread) != spread {
-		w.wake()
-	}
 	w.revision.Store(rev)
 	return nil
 }

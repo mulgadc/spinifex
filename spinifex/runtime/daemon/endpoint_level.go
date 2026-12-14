@@ -30,9 +30,7 @@ func (d *Daemon) advertisedFeatureLevel() int {
 	defer cancel()
 	st, err := projection.RequestEndpointProxyStatus(ctx, d.natsConn, d.node)
 	agree := prefixListDerivationsAgree(d.clusterConfig, d.mgmtBridgeIP)
-	// Capped by the local vpcd's build: a vpcd that cannot write a level's
-	// order must keep the cluster below it.
-	level := min(featurelevel.Build, st.Build)
+	level := featurelevel.Build
 	if err != nil || !st.ProbePassed || st.GateContract < endpointproxy.ContractVersion2 ||
 		st.Build < featurelevel.GatewayEndpoints || !agree {
 		level = featurelevel.GatewayEndpoints - 1

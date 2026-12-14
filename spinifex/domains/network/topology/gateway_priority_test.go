@@ -17,7 +17,7 @@ func priorityVPCs(n int) []string {
 // sends it: the highest priority wins.
 func active(vpcID string, chassis []string) string {
 	best, bestPrio := "", 0
-	for c, p := range GatewayChassisPriorities(vpcID, chassis, true) {
+	for c, p := range GatewayChassisPriorities(vpcID, chassis) {
 		if p > bestPrio || (p == bestPrio && c < best) {
 			best, bestPrio = c, p
 		}
@@ -92,36 +92,17 @@ func TestGatewayChassisPriority_RemovingChassisMovesOnlyItsGateways(t *testing.T
 	}
 }
 
-// Below level 4 the order is the legacy one an older build writes, so mixed
-// versions agree; at level 4 each chassis gets its per-VPC priority.
-func TestGatewayChassisPriorities_LegacyOrSpread(t *testing.T) {
-	chassis := []string{"node4", "node2", "node3", "node1", "node5"}
-	legacy := GatewayChassisPriorities("vpc-a", chassis, false)
-	want := map[string]int{"node4": 20, "node2": 15, "node3": 10, "node1": 5, "node5": 1}
-	for c, p := range want {
-		if legacy[c] != p {
-			t.Errorf("legacy %s = %d, want %d", c, legacy[c], p)
-		}
+// Each chassis gets its per-VPC priority, so the map a writer sends to OVN
+// matches the pairwise priority whatever else is in the chassis list.
+func TestGatewayChassisPriorities_PerVPC(t *testing.T) {
+	chassis := []string{"node4", "node2", "node3", "node1"}
+	got := GatewayChassisPriorities("vpc-a", chassis)
+	if len(got) != len(chassis) {
+		t.Fatalf("priorities = %d, want %d", len(got), len(chassis))
 	}
-	spread := GatewayChassisPriorities("vpc-a", chassis, true)
 	for _, c := range chassis {
-		if spread[c] != GatewayChassisPriority("vpc-a", c) {
-			t.Errorf("spread %s = %d, want its per-VPC priority", c, spread[c])
+		if got[c] != GatewayChassisPriority("vpc-a", c) {
+			t.Errorf("%s = %d, want its per-VPC priority", c, got[c])
 		}
-	}
-}
-
-// A nil fence writes the legacy order; a fence passes its own view through.
-func TestGatewayFence_Run(t *testing.T) {
-	var got []bool
-	record := func(s bool) error { got = append(got, s); return nil }
-	if err := GatewayFence(nil).Run(record); err != nil {
-		t.Fatal(err)
-	}
-	if err := GatewayFence(func(w func(bool) error) error { return w(true) }).Run(record); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 || got[0] || !got[1] {
-		t.Errorf("fence views = %v, want [false true]", got)
 	}
 }

@@ -3,10 +3,13 @@ package ochre
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -293,6 +296,51 @@ func TestUsageConsumer_Run_UnknownModelStillRecordsTokensCostUnknown(t *testing.
 	assert.EqualValues(t, 8, counters.InputTokens)
 	assert.EqualValues(t, 4, counters.OutputTokens)
 	assert.True(t, counters.CostUnknown)
+}
+
+// TestUsageConsumer_Run_OverlongModelIDRecordIsDropped covers a record whose
+// model ID is too long to be a KV key. The consumer drops it, keeps its NATS
+// connection, and meters the records after it.
+func TestUsageConsumer_Run_OverlongModelIDRecordIsDropped(t *testing.T) {
+	t.Parallel()
+	_, nc, js := testutil.StartTestJetStream(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_, err := EnsureInvocationStream(ctx, js)
+	require.NoError(t, err)
+	consumer, err := EnsureUsageConsumer(ctx, js)
+	require.NoError(t, err)
+
+	now := time.Now()
+	for _, rec := range []InvocationRecord{
+		{RequestID: "req-overlong", AccountID: usageTestAccountA, ModelID: strings.Repeat("a", 3500), Operation: OperationConverse, Timestamp: now},
+		{RequestID: "req-after", AccountID: usageTestAccountA, ModelID: usageTestSelfHostModelID, Operation: OperationConverse, Timestamp: now, InputTokens: 3},
+	} {
+		payload, err := json.Marshal(rec)
+		require.NoError(t, err)
+		_, err = js.Publish(ctx, InvocationStreamSubject, payload)
+		require.NoError(t, err)
+	}
+
+	usage := NewUsageStore(js)
+	go NewUsageConsumer(usage, nil).Run(ctx, consumer)
+
+	period := billingPeriod(now)
+	require.Eventually(t, func() bool {
+		if nc.Status() != nats.CONNECTED {
+			return true
+		}
+		_, ok, err := usage.Get(ctx, usageTestAccountA, usageTestSelfHostModelID, period)
+		return err == nil && ok
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, nats.CONNECTED, nc.Status(), "last error: %v", nc.LastError())
+
+	kv, err := usage.store.KV(ctx)
+	require.NoError(t, err)
+	keys, err := kvstore.Keys(ctx, kv)
+	require.NoError(t, err)
+	assert.Equal(t, []string{usageKey(usageTestAccountA, usageTestSelfHostModelID, period)}, keys)
 }
 
 // TestBillingPeriod_MonthlyFormat pins the period key shape, since

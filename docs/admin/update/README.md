@@ -193,6 +193,12 @@ Or `describe-images --image-ids` reports `InvalidAMIID.NotFound` for an AMI that
 1. **A node running a replaced binary**, per the previous entry. Suspect this first if the failure is intermittent — the same command succeeding on some attempts and failing on others is characteristic.
 2. **AMI metadata predating the EBS-provider decoupling**. An AMI imported before that change has no metadata where the control plane now reads it. This is consistent rather than intermittent, and is resolved by re-importing the AMI.
 
+### An ECS Task Loses Its Network After a Downgrade
+
+A release that puts hot-plugged ENIs, such as `awsvpc` task ENIs, on `br-imds` has a daemon that repairs their datapath. An older daemon repairs only primary ENIs. After a downgrade, a task ENI made by the newer release keeps working until `ovs-vswitchd` restarts, and then has no network until the ENI is detached and attached again.
+
+Before you downgrade, drain the ECS tasks: scale each service to 0 and stop each standalone task. Start them again after the downgrade.
+
 ### Root Privileges Required to Write Systemd Units
 
 ```

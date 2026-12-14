@@ -149,10 +149,11 @@ func (s *IMDSServiceImpl) handleMetadata(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// IMDSv2 by default: a valid ENI-bound token is required. Without one the
-	// request is served only if the instance opted into IMDSv1 via
-	// HttpTokens=optional; otherwise 401, to prevent probing.
-	if !s.tokens.validate(r.Header.Get(hdrToken), eni.eniID, eni.attachmentID, s.now()) && !s.imdsV1Allowed(r.Context(), eni) {
+	// IMDSv2 by default: a valid ENI-bound token is required. A request with no
+	// token header is served only if the instance set HttpTokens=optional; an
+	// invalid token is 401 in both modes, as on AWS.
+	token := r.Header.Get(hdrToken)
+	if !s.tokens.validate(token, eni.eniID, eni.attachmentID, s.now()) && (token != "" || !s.imdsV1Allowed(r.Context(), eni)) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}

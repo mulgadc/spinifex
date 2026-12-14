@@ -59,9 +59,9 @@ var ecsCredCheckCmd = []string{"sh", "-c",
 		`echo "$body" | grep -q '"Token"'; sleep 600`,
 }
 
-// ecsDNSCheckCmd stops the task with exit 11 to 14 unless its resolver is
-// 169.254.169.253, it resolves the instance's private name to its IP and a public
-// name, and an IMDSv2 token from the task ENI reads the instance's ID.
+// ecsDNSCheckCmd exits 0 only when the task's resolver is 169.254.169.253, it
+// resolves the instance's private name to its IP and a public name, and an IMDSv2
+// token from the task ENI reads the instance's ID; else it exits 11 to 16.
 func ecsDNSCheckCmd(t *testing.T, c *harness.AWSClient, fx *ecsFixture) []string {
 	t.Helper()
 	out, err := c.EC2.DescribeInstances(&ec2.DescribeInstancesInput{InstanceIds: aws.StringSlice([]string{fx.InstanceID})})
@@ -72,12 +72,17 @@ func ecsDNSCheckCmd(t *testing.T, c *harness.AWSClient, fx *ecsFixture) []string
 	name, ip := aws.StringValue(inst.PrivateDnsName), aws.StringValue(inst.PrivateIpAddress)
 	require.NotEmpty(t, name, "container instance must have a private DNS name")
 	require.NotEmpty(t, ip, "container instance must have a private IP")
+	// nc keeps stdin open until the reply comes: a half-closed connection cancels
+	// the request context in net/http, and the token PUT then fails with 500.
 	return []string{"sh", "-c", fmt.Sprintf(
 		`grep -q '^nameserver 169.254.169.253$' /etc/resolv.conf || exit 11; `+
 			`nslookup %[1]s | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: %[2]s( |$)' || exit 12; `+
 			`nslookup public.ecr.aws | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: ' || exit 13; `+
-			`tok=$(printf 'PUT /latest/api/token HTTP/1.0\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n' | nc 169.254.169.254 80 | tail -n 1); `+
-			`[ "$(wget -qO- --header "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/instance-id)" = %[3]s ] || exit 14; sleep 600`,
+			`put=$( (printf 'PUT /latest/api/token HTTP/1.0\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n'; sleep 3) | nc -w 5 169.254.169.254 80); `+
+			`[ -n "$put" ] || exit 14; `+
+			`echo "$put" | head -n 1 | grep -q ' 200 ' || exit 15; `+
+			`tok=$(echo "$put" | tail -n 1); `+
+			`[ "$(wget -qO- -T 5 --header "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/instance-id)" = %[3]s ] || exit 16; exit 0`,
 		name, ip, fx.InstanceID)}
 }
 
@@ -142,14 +147,17 @@ func TestECS(t *testing.T) {
 
 	t.Run("TaskResolvesVPCDNS", func(t *testing.T) {
 		tdArn := registerTaskDef(t, c, fx, "awsvpc", ecsDNSCheckCmd(t, c, fx))
-		task := runStandaloneTask(t, c, fx, tdArn, &ecs.NetworkConfiguration{
+		taskArn := startStandaloneTask(t, c, fx, tdArn, &ecs.NetworkConfiguration{
 			AwsvpcConfiguration: &ecs.AwsVpcConfiguration{
 				Subnets:        aws.StringSlice([]string{fx.SubnetAID}),
 				SecurityGroups: aws.StringSlice([]string{fx.SGID}),
 			},
 		})
-		assert.Equal(t, "RUNNING", aws.StringValue(task.LastStatus),
-			"task must stay RUNNING: ecsDNSCheckCmd stops the task when a lookup through the VPC resolver fails")
+		task := waitTaskStopped(t, c, fx.ClusterName, taskArn)
+		require.Len(t, task.Containers, 1, "task containers")
+		require.NotNil(t, task.Containers[0].ExitCode, "container exit code: %s", aws.StringValue(task.StoppedReason))
+		assert.Zero(t, aws.Int64Value(task.Containers[0].ExitCode),
+			"ecsDNSCheckCmd exits 0 only when every DNS and IMDS check passed: %s", aws.StringValue(task.StoppedReason))
 	})
 
 	t.Run("TaskBridge", func(t *testing.T) {
@@ -690,6 +698,12 @@ func registerTaskDef(t *testing.T, c *harness.AWSClient, fx *ecsFixture, network
 
 func runStandaloneTask(t *testing.T, c *harness.AWSClient, fx *ecsFixture, tdArn string, netCfg *ecs.NetworkConfiguration) *ecs.Task {
 	t.Helper()
+	return waitTaskRunning(t, c, fx.ClusterName, startStandaloneTask(t, c, fx, tdArn, netCfg))
+}
+
+// startStandaloneTask runs one task and stops it at cleanup. It returns the task ARN.
+func startStandaloneTask(t *testing.T, c *harness.AWSClient, fx *ecsFixture, tdArn string, netCfg *ecs.NetworkConfiguration) string {
+	t.Helper()
 	out, err := c.ECS.RunTask(&ecs.RunTaskInput{
 		Cluster:              aws.String(fx.ClusterName),
 		TaskDefinition:       aws.String(tdArn),
@@ -702,7 +716,7 @@ func runStandaloneTask(t *testing.T, c *harness.AWSClient, fx *ecsFixture, tdArn
 	t.Cleanup(func() {
 		_, _ = c.ECS.StopTask(&ecs.StopTaskInput{Cluster: aws.String(fx.ClusterName), Task: aws.String(taskArn)})
 	})
-	return waitTaskRunning(t, c, fx.ClusterName, taskArn)
+	return taskArn
 }
 
 func waitTaskRunning(t *testing.T, c *harness.AWSClient, cluster, taskArn string) *ecs.Task {
@@ -744,6 +758,31 @@ func waitTaskRunning(t *testing.T, c *harness.AWSClient, cluster, taskArn string
 		"task did not stay RUNNING: %s", aws.StringValue(task.StoppedReason))
 
 	harness.Step(t, "task %s RUNNING", taskArn)
+	return task
+}
+
+// waitTaskStopped waits for a task whose containers exit on their own.
+func waitTaskStopped(t *testing.T, c *harness.AWSClient, cluster, taskArn string) *ecs.Task {
+	t.Helper()
+	harness.Step(t, "waiting for task %s to reach STOPPED", taskArn)
+	var task *ecs.Task
+	harness.EventuallyErr(t, func() error {
+		out, err := c.ECS.DescribeTasks(&ecs.DescribeTasksInput{
+			Cluster: aws.String(cluster), Tasks: aws.StringSlice([]string{taskArn}),
+		})
+		if err != nil {
+			return fmt.Errorf("describe-tasks: %w", err)
+		}
+		if len(out.Tasks) == 0 {
+			return fmt.Errorf("task not found")
+		}
+		task = out.Tasks[0]
+		if s := aws.StringValue(task.LastStatus); s != "STOPPED" {
+			return fmt.Errorf("task status %s", s)
+		}
+		return nil
+	}, 6*time.Minute, 5*time.Second)
+	harness.Step(t, "task %s STOPPED: %s", taskArn, aws.StringValue(task.StoppedReason))
 	return task
 }
 

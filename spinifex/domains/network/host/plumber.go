@@ -93,7 +93,9 @@ func (p *OVSPlumber) SetupVethInNetns(spec vm.TapSpec, peer, netnsPath, peerMAC 
 // conf.db survives reboot but kernel links don't, and --may-exist would keep
 // stale external_ids.
 func removeStaleLink(spec vm.TapSpec) {
-	if err := hostcommand.SudoCommand("ovs-vsctl", "--if-exists", "del-port", spec.Bridge, spec.Name).Run(); err != nil {
+	// No bridge argument: a port left on another bridge, such as br-int before a
+	// hot ENI moved to br-imds, must also go, or add-port fails.
+	if err := hostcommand.SudoCommand("ovs-vsctl", "--if-exists", "del-port", spec.Name).Run(); err != nil {
 		slog.Warn("Pre-create del-port failed (continuing)", "tap", spec.Name, "bridge", spec.Bridge, "err", err)
 	}
 	if _, err := os.Stat("/sys/class/net/" + spec.Name); err == nil {

@@ -66,6 +66,21 @@ func TestHTTP_TokenedGETStillServedWhenTokensOptional(t *testing.T) {
 	assert.Equal(t, "i-0123456789", rec.Body.String())
 }
 
+// AWS rejects an invalid token even when IMDSv1 is allowed, so a token from an
+// earlier attachment of the ENI cannot fall back to an untokened read.
+func TestHTTP_InvalidTokenRejectedWhenTokensOptional(t *testing.T) {
+	t.Parallel()
+	svc, _ := newTestService(v1Resolver(ec2.HttpTokensStateOptional), &fakeIAM{}, &fakeAssumer{})
+	first, second := testENI(), testENI()
+	first.attachmentID, second.attachmentID = "eni-attach-old", "eni-attach-new"
+	tok := issueToken(t, withTapENI(svc.httpHandler(), first))
+
+	h := withTapENI(svc.httpHandler(), second)
+	assert.Equal(t, http.StatusUnauthorized, get(t, h, prefixMetaData+"instance-id", tok).Code, "token from the old attachment")
+	assert.Equal(t, http.StatusUnauthorized, get(t, h, prefixMetaData+"instance-id", "not-a-token").Code, "unknown token")
+	assert.Equal(t, http.StatusOK, get(t, h, prefixMetaData+"instance-id", "").Code, "no token header")
+}
+
 // A valid token short-circuits before the http-tokens lookup, so compliant
 // IMDSv2 clients never pay for the opt-in check.
 func TestIMDSv1_TokenedRequestSkipsLookup(t *testing.T) {

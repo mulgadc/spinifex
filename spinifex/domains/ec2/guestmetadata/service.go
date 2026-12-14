@@ -28,6 +28,9 @@ const tokenSweepInterval = time.Minute
 // guest's responder begins serving; cloud-init's IMDS retries absorb that gap.
 const tapReconcileInterval = 15 * time.Second
 
+// eniAttachedSubject is the daemon's event for an ENI attached to a running guest.
+const eniAttachedSubject = "vpc.eni-hotplug.attached.*"
+
 // listTapsFunc enumerates the local primary-ENI IMDS taps as eniID → endpoint,
 // injected (like the veth hooks) to keep domains/ec2/guestmetadata free of a network/host
 // import cycle. Backed by host.ListIMDSTaps in vpcd.
@@ -83,6 +86,7 @@ type IMDSServiceImpl struct {
 	internalDomain string
 	servicesDomain string
 	caCert         *caCertCache
+	nc             *nats.Conn
 }
 
 // NewIMDSServiceImpl wires the IMDS service. listTaps is injected to avoid a
@@ -178,6 +182,7 @@ func NewIMDSServiceImpl(ctx context.Context, natsConn *nats.Conn, sts stsAssumer
 		roleMiss:       newRoleMissLogger(time.Now),
 		pubKeys:        pubKeys,
 		listTaps:       listTaps,
+		nc:             natsConn,
 		now:            time.Now,
 		region:         region,
 		baseDomain:     baseDomain,
@@ -232,7 +237,7 @@ func (s *IMDSServiceImpl) EnableEndpointProxy(p *EndpointProxy) {
 // until ctx is done. Initial failures are non-fatal; vpcd readiness must not be
 // gated on IMDS.
 func (s *IMDSServiceImpl) Run(ctx context.Context) error {
-	go s.reconcileTaps(ctx)
+	go s.reconcileTaps(ctx, s.attachKicks(ctx))
 	go s.sweepExpired(ctx)
 
 	<-ctx.Done()
@@ -244,9 +249,9 @@ func (s *IMDSServiceImpl) Run(ctx context.Context) error {
 }
 
 // reconcileTaps reconciles the per-tap responders against the live OVS tap set on a
-// ticker (plus once at start), so a freshly launched guest serves within one interval
-// and a vpcd restart re-binds every tap. The daemon installs the datapath; this serves.
-func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context) {
+// ticker, once at start and on each kick, so a guest serves within one interval and a
+// vpcd restart re-binds every tap. The daemon installs the datapath; this serves.
+func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context, kick <-chan struct{}) {
 	s.reconcileTapsOnce(ctx)
 	ticker := time.NewTicker(tapReconcileInterval)
 	defer ticker.Stop()
@@ -256,8 +261,32 @@ func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.reconcileTapsOnce(ctx)
+		case <-kick:
+			s.reconcileTapsOnce(ctx)
 		}
 	}
+}
+
+// attachKicks returns a channel that receives when the daemon attaches an ENI to
+// a running guest, so the new tap's listeners bind before its task starts, not on
+// the next tick. A failed subscribe leaves the ticker alone.
+func (s *IMDSServiceImpl) attachKicks(ctx context.Context) <-chan struct{} {
+	kick := make(chan struct{}, 1)
+	if s.nc == nil {
+		return kick
+	}
+	sub, err := s.nc.Subscribe(eniAttachedSubject, func(*nats.Msg) {
+		select {
+		case kick <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "IMDS: ENI attach subscribe failed; new taps bind on the next tick", "err", err)
+		return kick
+	}
+	context.AfterFunc(ctx, func() { _ = sub.Unsubscribe() })
+	return kick
 }
 
 // reconcileTapsOnce enumerates the local IMDS taps and converges the responders

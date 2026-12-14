@@ -665,4 +665,13 @@ func conformGatewayChassisPriorities(t *testing.T, cli ovn.Client, ctx context.C
 
 	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", legacy), "an unchanged set is a no-op")
 	assert.Error(t, cli.SetGatewayChassisPriorities(ctx, "no-such-lrp", map[string]int{"A": 1}))
+
+	// Chassis names that differ only in '-' and '_' are distinct rows.
+	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", map[string]int{"node-a": 7, "node_a": 9}))
+	for name, want := range map[string]int{"node-a": 7, "node_a": 9} {
+		gc, err := cli.GetGatewayChassisByName(ctx, "lrp-gwp-"+name)
+		require.NoError(t, err)
+		require.NotNilf(t, gc, "row for %s", name)
+		assert.Equal(t, want, gc.Priority, name)
+	}
 }

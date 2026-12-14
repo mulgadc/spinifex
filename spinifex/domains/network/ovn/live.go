@@ -737,8 +737,10 @@ func (c *LiveClient) SetGatewayChassisPriorities(ctx context.Context, lrpName st
 			ops = append(ops, upd...)
 			continue
 		}
+		// The alias is the insert's position, not the name: chassis names that
+		// differ only in characters namedUUID folds would share one alias.
 		gc := &nbdb.GatewayChassis{
-			UUID:        namedUUID("gc_", gcName),
+			UUID:        fmt.Sprintf("gc_new_%d", len(created)),
 			Name:        gcName,
 			ChassisName: chassis,
 			Priority:    priority,

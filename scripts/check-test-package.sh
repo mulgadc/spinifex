@@ -33,12 +33,20 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+base_ref() {
+    if git rev-parse --verify --quiet "refs/remotes/upstream/$1" > /dev/null; then
+        echo "upstream/$1"
+    else
+        echo "origin/$1"
+    fi
+}
+
 if [[ -z "$BASE_REF" ]]; then
     BRANCH="${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD)}"
     case "$BRANCH" in
         main) BASE_REF="HEAD~1" ;;
-        dev)  BASE_REF="origin/main" ;;
-        *)    BASE_REF="origin/dev" ;;
+        dev)  BASE_REF=$(base_ref main) ;;
+        *)    BASE_REF=$(base_ref dev) ;;
     esac
     [[ -z "$QUIET" ]] && echo "Base ref: $BASE_REF (branch: $BRANCH)"
 fi
@@ -46,6 +54,7 @@ fi
 if ! git rev-parse --verify "$BASE_REF" &>/dev/null; then
     echo "Error: base ref '$BASE_REF' not reachable." >&2
     echo "Fetch it first: git fetch origin <branch>" >&2
+    echo "In a fork, add the main repository as 'upstream' and fetch that." >&2
     exit 1
 fi
 

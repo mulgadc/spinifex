@@ -138,7 +138,7 @@ func TestVMFromRecord_RequestWrappersAreUsable(t *testing.T) {
 	rebuilt := vm.VMFromRecord(populatedVM().Record())
 
 	assert.True(t, rebuilt.EBSRequests.Mu.TryLock(), "EBS request lock must arrive unheld")
-	assert.True(t, rebuilt.ENIRequests.Mu.TryLock(), "ENI request lock must arrive unheld")
+	assert.True(t, rebuilt.ENIRequests.TryLock(), "ENI request lock must arrive unheld")
 
 	assert.Nil(t, rebuilt.QMPClient, "the caller attaches a live connection; the record cannot carry one")
 }

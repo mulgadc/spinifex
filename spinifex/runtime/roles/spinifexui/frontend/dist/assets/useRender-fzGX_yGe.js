@@ -1,0 +1,1 @@
+import{Tt as e}from"./schemas-BTvpR6-t.js";function t(t){return e(t.defaultTagName??`div`,t,t)}export{t};

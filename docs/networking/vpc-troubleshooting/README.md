@@ -1,7 +1,7 @@
 ---
 title: "VPC Network Troubleshooting"
 seoTitle: "VPC and OVN Network Troubleshooting Guide — Spinifex Docs"
-description: "Symptoms, causes and fixes for Spinifex VPC networking: missing public IPs, unreachable instances, upstream MAC filtering, OVN database faults and stale ARP."
+description: "Fix VPC networking on Spinifex. Diagnose missing public IPs, unreachable instances, missing gateway MAC bindings, upstream filtering, OVN faults and stale ARP."
 category: "Networking"
 tags:
   - vpc
@@ -107,6 +107,29 @@ On the host, the drop policy installed when a subnet lacks an IGW route appears 
 ```bash
 sudo ovn-nbctl lr-policy-list vpc-$VPC
 # A drop policy matching the subnet CIDR means the subnet is gated.
+```
+
+### Instances in a New VPC Have No Internet
+
+Instances in a new VPC cannot reach the internet through the IGW or a NAT gateway, while older VPCs work. In distributed NAT mode the VPC gateway port uses the link-local address `169.254.0.1`. Some LAN routers do not answer ARP from a link-local sender, so the VPC router cannot learn the upstream gateway MAC. Spinifex adds a static MAC binding for the upstream gateway when it attaches the IGW. Releases before this fix do not, and a VPC whose first attach could not read the MAC has no binding.
+
+```bash
+# The default route nexthop is the upstream gateway
+sudo ovn-nbctl --bare --columns=nexthop find logical_router_static_route \
+  ip_prefix="0.0.0.0/0" output_port=gw-$VPC
+# Expect one row for that port and nexthop
+sudo ovn-nbctl find static_mac_binding logical_port=gw-$VPC
+```
+
+If the row is missing, or the upstream gateway was replaced and has a new MAC, set the row in place. Read the gateway MAC from the host, which resolves it from its own LAN address. Do not detach and reattach the IGW: the detach fails while a NAT gateway or an instance holds a public address in the VPC.
+
+```bash
+# Resolve the gateway from the host, then read its MAC.
+# Use the lladdr value only when the state is REACHABLE, STALE or DELAY.
+ping -c 1 $NEXTHOP
+ip neigh show $NEXTHOP
+sudo ovn-nbctl --if-exists static-mac-binding-del gw-$VPC $NEXTHOP
+sudo ovn-nbctl static-mac-binding-add gw-$VPC $NEXTHOP $GATEWAY_MAC
 ```
 
 ### Public IP Not Reachable from WAN

@@ -68,8 +68,18 @@ func imdsHostAddrsRemapped() bool {
 const (
 	imdsARPPriority     = 250
 	imdsDemuxPriority   = 200
+	imdsDropPriority    = 150
 	imdsForwardPriority = 100
 )
+
+// imdsServicePorts are the only flows the ingress demux sends to the endpoint:
+// metadata on TCP 80, DNS on UDP and TCP 53. Anything else to either captured
+// address is dropped, as on AWS.
+var imdsServicePorts = []struct{ proto, addr, port string }{
+	{"tcp", imdsMetaAddr, "80"},
+	{"udp", imdsDNSAddr, "53"},
+	{"tcp", imdsDNSAddr, "53"},
+}
 
 // shortENIID returns a stable 8-hex-char tag hashed (FNV-32a) from the full ENI.
 // Per-tap port names key off it to stay within the 15-char IFNAMSIZ limit; hashing
@@ -285,9 +295,17 @@ func installIMDSTapFlows(ctx context.Context, r Runner, d IMDSTapDatapath) error
 	// its gateway MAC, and one that resolved it on-link used the MAC the ARP
 	// responder gave out; either way rewrite the dst MAC to the endpoint or the
 	// kernel drops it as OTHERHOST.
+	for _, sp := range imdsServicePorts {
+		spec := fmt.Sprintf("table=0,priority=%d,in_port=%s,%s,nw_dst=%s,tp_dst=%s,actions=mod_dl_dst:%s,output:%s",
+			imdsDemuxPriority, d.Tap, sp.proto, sp.addr, sp.port, d.EndpointMAC, d.Endpoint)
+		if err := installIMDSFlow(ctx, r, cookie, spec); err != nil {
+			return err
+		}
+	}
+	// Other traffic to the captured addresses never reaches the host endpoint,
+	// and must not be forwarded to br-int either, where nothing owns them.
 	for _, addr := range imdsCaptureAddrs {
-		spec := fmt.Sprintf("table=0,priority=%d,in_port=%s,ip,nw_dst=%s,actions=mod_dl_dst:%s,output:%s",
-			imdsDemuxPriority, d.Tap, addr, d.EndpointMAC, d.Endpoint)
+		spec := fmt.Sprintf("table=0,priority=%d,in_port=%s,ip,nw_dst=%s,actions=drop", imdsDropPriority, d.Tap, addr)
 		if err := installIMDSFlow(ctx, r, cookie, spec); err != nil {
 			return err
 		}

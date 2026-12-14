@@ -83,8 +83,8 @@ Qwen2-VL-2B — two instances, two different accelerators, one shared object sto
 | Service | Role |
 |---|---|
 | **EC2** | 3× guest instances (1 GPU, 2 CPU), spread placement group — one instance per physical node |
-| **S3 (Predastore)** | Central image bucket; both YOLO and VLM workers read from it independently over HTTPS |
-| **EBS (Viperblock)** | Root + dedicated data volume per instance — survives instance termination/replacement independently |
+| **S3-compatible storage (Predastore)** | Central image bucket; both YOLO and VLM workers read from it independently over HTTPS |
+| **EBS volumes, backed by Viperblock** | Root + dedicated data volume per instance — survives instance termination/replacement independently |
 | **VPC (OVN)** | Overlay networking between guests |
 
 ## Prerequisites

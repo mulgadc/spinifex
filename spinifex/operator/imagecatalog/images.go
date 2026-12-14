@@ -686,6 +686,108 @@ var AvailableImages = map[string]Images{
 			"rds-data-volume-contract": "format-auth-v1",
 		},
 	},
+	// arm64 builds of the two RDS images, for Graviton classes on an arm64 host.
+	// The engine image is chosen by the architecture of the class, so the x86_64
+	// and arm64 entries of one engine install side by side.
+	"spinifex-rds-postgres-arm64": {
+		Name:         "spinifex-rds-postgres-arm64",
+		Description:  "Mulga RDS PostgreSQL image for arm64 — Alpine 3.24.1 + PostgreSQL 18 + rds-init (initdb, master password, parameters and TLS applied at first boot)",
+		Distro:       "alpine",
+		Version:      "3.24.1",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-rds-postgres-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-rds-postgres-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags: map[string]string{
+			"spinifex:managed-by": "rds", "engine": "postgres", "engine-version": "18",
+			"rds-data-volume-contract": "format-auth-v1",
+		},
+	},
+
+	"spinifex-rds-mariadb-arm64": {
+		Name:         "spinifex-rds-mariadb-arm64",
+		Description:  "Mulga RDS MariaDB image for arm64 — Alpine 3.24.1 + MariaDB 11.8 + rds-init (install-db, master password, parameters and TLS applied at first boot)",
+		Distro:       "alpine",
+		Version:      "3.24.1",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-rds-mariadb-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-rds-mariadb-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags: map[string]string{
+			"spinifex:managed-by": "rds", "engine": "mariadb", "engine-version": "11.8",
+			"rds-data-volume-contract": "format-auth-v1",
+		},
+	},
+
+	// The EKS control plane on an arm64 host runs on this image, also for GPU node groups.
+	"spinifex-eks-node-arm64": {
+		Name:         "spinifex-eks-node-arm64",
+		Description:  "Mulga EKS node image for arm64 — Alpine 3.21.7 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
+		Distro:       "alpine",
+		Version:      "3.21.7",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-eks-node-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-eks-node-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags:         map[string]string{"spinifex:managed-by": "eks"},
+	},
+
+	// GPU EKS workers on arm64 hosts, such as gb10 instances.
+	"spinifex-eks-node-gpu-arm64": {
+		Name:         "spinifex-eks-node-gpu-arm64",
+		Description:  "Mulga EKS GPU node image for arm64 — Ubuntu 26.04 + NVIDIA driver + K3s v1.32.5, agent-only",
+		Distro:       "ubuntu",
+		Version:      "26.04",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-eks-node-gpu-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-eks-node-gpu-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags:         map[string]string{"spinifex:managed-by": "eks", "gpu-vendor": "nvidia"},
+	},
+
+	// ECS container instances on arm64 hosts.
+	"spinifex-ecs-node-arm64": {
+		Name:         "spinifex-ecs-node-arm64",
+		Description:  "Mulga ECS node image for arm64 — Alpine 3.21.7 + containerd + ecs-agent (registers as a container instance at first boot)",
+		Distro:       "alpine",
+		Version:      "3.21.7",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-ecs-node-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-ecs-node-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags:         map[string]string{"spinifex:managed-by": "ecs"},
+	},
+
+	// GPU ECS container instances on arm64 hosts, such as gb10 instances.
+	"spinifex-ecs-node-gpu-arm64": {
+		Name:         "spinifex-ecs-node-gpu-arm64",
+		Description:  "Mulga ECS GPU node image for arm64 — Ubuntu 26.04 + NVIDIA driver + containerd + ecs-agent (registers as a container instance at first boot)",
+		Distro:       "ubuntu",
+		Version:      "26.04",
+		Arch:         "arm64",
+		Platform:     "Linux/UNIX",
+		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+		URL:          "https://iso.mulgadc.com/system-ami/spinifex-ecs-node-gpu-arm64.qcow2",
+		Checksum:     "https://iso.mulgadc.com/system-ami/spinifex-ecs-node-gpu-arm64.qcow2.sha256",
+		ChecksumType: "sha256",
+		BootMode:     "uefi",
+		Tags:         map[string]string{"spinifex:managed-by": "ecs", "gpu-vendor": "nvidia"},
+	},
 }
 
 // WithheldImages are catalog entries whose artifact is not published, so an

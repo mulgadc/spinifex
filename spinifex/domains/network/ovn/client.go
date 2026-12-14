@@ -238,6 +238,9 @@ type Client interface {
 
 	// Gateway Chassis (HA scheduling for gateway router ports)
 	SetGatewayChassis(ctx context.Context, lrpName string, chassisName string, priority int) error
+	// SetGatewayChassisPriorities writes every chassis priority of one gateway
+	// port in one transaction, so OVN never sees an intermediate active chassis.
+	SetGatewayChassisPriorities(ctx context.Context, lrpName string, priorities map[string]int) error
 	GetGatewayChassisByName(ctx context.Context, name string) (*nbdb.GatewayChassis, error)
 	ListGatewayChassis(ctx context.Context) ([]nbdb.GatewayChassis, error)
 	DeleteGatewayChassis(ctx context.Context, lrpName string, gcUUID string) error

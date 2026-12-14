@@ -77,12 +77,10 @@ func VPCTapSpec(eniID, mac string, queues, mtu int) TapSpec {
 // the reverse); a cross-package test in network/host asserts they match.
 const IMDSBridgeName = "br-imds"
 
-// IMDSPrimaryTapSpec returns the TapSpec for a primary ENI's tap on br-imds, where
-// its egress meets the IMDS demux flows. It carries no external_ids — the
-// br-imds<->br-int patch's br-int end carries the OVN iface-id binding instead.
-// queues must match the count the matching netdev asks for, and mtu the
-// figure advertised to the guest.
-func IMDSPrimaryTapSpec(eniID string, queues, mtu int) TapSpec {
+// IMDSTapSpec returns the TapSpec for a primary or hot-plugged ENI's tap on
+// br-imds, where its egress meets the IMDS and DNS demux flows. The patch's
+// br-int end carries the OVN iface-id, so the tap carries no external_ids.
+func IMDSTapSpec(eniID string, queues, mtu int) TapSpec {
 	return TapSpec{
 		Name:   TapDeviceName(eniID),
 		Bridge: IMDSBridgeName,

@@ -218,6 +218,13 @@ func (s *Service) planModify(ctx context.Context, input *rds.ModifyDBInstanceInp
 			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 				"DBInstanceClass %q is not supported; supported classes are %s", class, strings.Join(rdsengine.SupportedInstanceClasses(), ", "))
 		}
+		engine, err := rdsengine.LookupEngine(rec.Engine)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.requireRunnableClass(ctx, class, instanceType, engine, rec.EngineVersion); err != nil {
+			return nil, err
+		}
 		plan.InstanceClass, plan.InstanceType = class, instanceType
 	}
 

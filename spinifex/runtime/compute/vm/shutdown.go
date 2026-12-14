@@ -785,6 +785,12 @@ func (m *Manager) shutdownQEMU(instance *VM) {
 	instance.relaunchMu.Lock()
 	defer instance.relaunchMu.Unlock()
 
+	if isContainer(instance) {
+		m.stopContainerUnit(instance)
+		m.retireGuest(instance.ID)
+		return
+	}
+
 	if instance.QMPClient != nil {
 		ctx := context.Background()
 		// The whole graceful budget is the pid-file wait it replaces, so a stop
@@ -841,6 +847,7 @@ func (m *Manager) cleanupVPCTaps(instance *VM) {
 		}
 		unlock()
 		m.cleanupExtraENITaps(instance)
+		m.cleanupHotENILinks(instance)
 	}
 }
 
@@ -889,11 +896,12 @@ func (m *Manager) ReleaseCharge(instance *VM) {
 // false while the guest still holds one. It refuses while a volume fence tears
 // the guest down, so a start never overlaps that teardown.
 func (m *Manager) StartCharge(instance *VM) (bool, error) {
-	var settling, need bool
+	var settling, relaunching, need bool
 	var status InstanceState
 	m.Inspect(instance, func(v *VM) {
 		status = v.Status
 		settling = v.fenceSettling.Load()
+		relaunching = v.fenceRelaunching.Load()
 		need = v.chargeReturned.Load()
 	})
 	if status != StateStopped && status != StateError {
@@ -901,6 +909,9 @@ func (m *Manager) StartCharge(instance *VM) (bool, error) {
 	}
 	if settling {
 		return false, fmt.Errorf("%w: a fence is still stopping instance %s", ErrInvalidTransition, instance.ID)
+	}
+	if relaunching {
+		return false, fmt.Errorf("%w: a restart in place of instance %s is under way", ErrInvalidTransition, instance.ID)
 	}
 	return need, nil
 }

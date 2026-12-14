@@ -231,6 +231,7 @@ type seqK3sInst struct {
 	terminated []string
 	failNodes  map[string]bool
 	userData   map[string]string // nodeID -> rendered cloud-init
+	imageIDs   map[string]string // nodeID -> launched image
 }
 
 var _ k3sInstanceLauncher = (*seqK3sInst)(nil)
@@ -249,6 +250,10 @@ func (i *seqK3sInst) LaunchSystemInstanceOnNode(nodeID string, in *systeminstanc
 		i.userData = map[string]string{}
 	}
 	i.userData[nodeID] = in.UserData
+	if i.imageIDs == nil {
+		i.imageIDs = map[string]string{}
+	}
+	i.imageIDs[nodeID] = in.ImageID
 	i.nodes = append(i.nodes, nodeID)
 	id := "i-" + nodeID
 	if nodeID == "" {

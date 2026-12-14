@@ -161,6 +161,20 @@ type VM struct {
 	// persisted, so a crash during the teardown leaves the journal unchanged.
 	superseded atomic.Bool `json:"-"`
 
+	// fenceSettled marks a guest this process stopped with a volume fence, once
+	// the fence has shown QEMU gone and removed its taps. Never persisted.
+	fenceSettled atomic.Bool `json:"-"`
+
+	// fenceRelaunching is set while that guest restarts in place.
+	fenceRelaunching atomic.Bool `json:"-"`
+
+	// fenceStarting is set while StartInstances launches a volume-fenced guest,
+	// so the restart in place and a fenced detach keep away from it.
+	fenceStarting atomic.Bool `json:"-"`
+
+	// stopAfterRelaunch records a stop that arrived during that restart.
+	stopAfterRelaunch atomic.Bool `json:"-"`
+
 	// DesiredState is the state this instance has been asked to be in, as
 	// opposed to Status, which is the state it is observed to be in.
 	DesiredState DesiredState `json:"desired_state,omitempty"`
@@ -373,7 +387,19 @@ func (v *VM) ResetNodeLocalState() {
 	v.MetadataServerAddress = ""
 	v.QMPClient = &qmp.QMPClient{}
 	v.EBSRequests.Mu = sync.Mutex{}
-	v.ENIRequests.Mu = sync.Mutex{}
+	v.ENIRequests.resetLock()
+}
+
+// FenceRelaunching reports whether a guest a volume fence stopped is being
+// restarted in place, which a failed mount rolls back without a seal.
+func (v *VM) FenceRelaunching() bool {
+	return v.fenceRelaunching.Load()
+}
+
+// StopAfterRelaunch records a stop that arrived while that restart runs. The
+// caller holds the manager lock and has seen FenceRelaunching.
+func (v *VM) StopAfterRelaunch() {
+	v.stopAfterRelaunch.Store(true)
 }
 
 // IsTerminationProtected reports whether the instance was launched with
@@ -577,12 +603,10 @@ func (cfg *Config) Execute() (*exec.Cmd, error) {
 		args = append(args, "-display", "none")
 	}
 
-	if IsMicrovm(cfg.MachineType) && cfg.ConsoleLogPath != "" {
-		// microvm with isa-serial=on: the machine creates the ISA serial device.
-		// Use -chardev file so output is captured without a socket client, then
-		// -serial chardev:console0 wires it to the existing device (not a new one).
-		// Do NOT use -device isa-serial here — that adds a second device (ttyS1)
-		// while the kernel talks to ttyS0.
+	if IsDirectBoot(cfg.MachineType) && cfg.ConsoleLogPath != "" {
+		// The machine creates the serial device (microvm ISA, virt PL011); a file
+		// chardev captures it with no socket client. A -device isa-serial would
+		// add a second port (ttyS1) that the kernel does not use.
 		args = append(args, "-chardev", fmt.Sprintf("file,id=console0,path=%s,append=on", cfg.ConsoleLogPath))
 		args = append(args, "-serial", "chardev:console0")
 	} else if cfg.SerialSocket != "" && cfg.ConsoleLogPath != "" {

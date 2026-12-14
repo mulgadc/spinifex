@@ -49,7 +49,7 @@ microvm_locate_kernel() { KERNEL_CONFIG="\$CHROOT_DIR/boot/config"; }
 microvm_stage_kernel() { printf 'kernel\n' > "\$STAGE_DIR/vmlinuz"; VMLINUZ_OUT="\$STAGE_DIR/vmlinuz"; }
 microvm_pack_initramfs() {
     INITRAMFS_OUT="\$STAGE_DIR/initramfs.cpio.gz"
-    (cd "\$CHROOT_DIR" && find lib/modules -name '*.ko*' | sort) > "$TMP/modules"
+    (cd "\$CHROOT_DIR" && find lib/modules -name '*.ko*' | LC_ALL=C sort) > "$TMP/modules"
     printf 'initramfs\n' | gzip > "\$INITRAMFS_OUT"
 }
 EOF
@@ -77,7 +77,7 @@ lib/modules/6.0-virt/kernel/net/packet/af_packet.ko'
         fail "kept modules: $(tr '\n' ' ' < "$TMP/modules")"
     fi
     if grep -qx kernel "$OUT/vmlinuz" && gzip -t "$OUT/initramfs.cpio.gz" \
-        && [ "$(ls -A "$OUT" | sort | tr '\n' ' ')" = "init.sh initramfs.cpio.gz inittab vmlinuz " ]; then
+        && [ "$(ls -A "$OUT" | LC_ALL=C sort | tr '\n' ' ')" = "init.sh initramfs.cpio.gz inittab vmlinuz " ]; then
         pass "gated pair published, no stage left"
     else
         fail "output directory: $(ls -A "$OUT" | tr '\n' ' ')"

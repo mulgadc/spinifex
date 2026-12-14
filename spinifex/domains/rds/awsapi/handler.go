@@ -24,9 +24,8 @@ type Caller = dispatch.Caller
 // rather than a ready-made probe, so the next action needing a fan-out gets it without another
 // parameter.
 type Env struct {
-	// How many nodes a fan-out waits for before it stops waiting. Without it a
-	// gather burns its full timeout on every call instead of early-exiting.
-	ExpectedNodes int
+	// InstanceTypes tells the class catalog which instance types the nodes run.
+	InstanceTypes InstanceTypes
 
 	// QuotaCheck gates a create on the account's DB-instance cap. It is a
 	// function so this package stays free of the quota dependency; nil skips

@@ -21,6 +21,7 @@ const kvBucketVPCs = "spinifex-vpc-vpcs"
 // eniFacts is the ENI fields served by the IMDS metadata surface, read live from the ENI record.
 type eniFacts struct {
 	eniID             string
+	attachmentID      string
 	accountID         string
 	instanceAccountID string
 	instanceID        string
@@ -82,6 +83,7 @@ type eniRecord struct {
 	AvailabilityZone   string   `json:"availability_zone"`
 	PrivateIpAddress   string   `json:"private_ip_address"`
 	MacAddress         string   `json:"mac_address"`
+	AttachmentId       string   `json:"attachment_id,omitempty"`
 	InstanceId         string   `json:"instance_id,omitempty"`
 	InstanceOwnerId    string   `json:"instance_owner_id,omitempty"`
 	PublicIpAddress    string   `json:"public_ip_address,omitempty"`
@@ -176,6 +178,7 @@ func (r *metadataResolver) findENIByID(ctx context.Context, eniID string) (strin
 func eniFactsFromRecord(accountID string, rec *eniRecord) *eniFacts {
 	return &eniFacts{
 		eniID:             rec.NetworkInterfaceId,
+		attachmentID:      rec.AttachmentId,
 		accountID:         accountID,
 		instanceAccountID: rec.InstanceOwnerId,
 		instanceID:        rec.InstanceId,

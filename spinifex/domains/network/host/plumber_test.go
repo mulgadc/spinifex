@@ -175,6 +175,26 @@ func TestOVSPlumber_SetupTap_PreExistingKernelTap(t *testing.T) {
 	}
 }
 
+// A port left on another bridge, such as br-int for an ENI now wired on
+// br-imds, must be removed before add-port, so del-port names no bridge.
+func TestOVSPlumber_SetupTap_RemovesStalePortFromAnyBridge(t *testing.T) {
+	var delPort []string
+	t.Cleanup(hostcommand.SetSudoCommandForTest(func(name string, args ...string) *exec.Cmd {
+		if name == "ovs-vsctl" && slices.Contains(args, "del-port") {
+			delPort = args
+		}
+		return exec.Command("/bin/true")
+	}))
+
+	p := NewOVSPlumber()
+	if err := p.SetupTap(vm.TapSpec{Name: "tap-stale", Bridge: IMDSBridge}); err != nil {
+		t.Fatalf("SetupTap: %v", err)
+	}
+	if want := []string{"--if-exists", "del-port", "tap-stale"}; !slices.Equal(delPort, want) {
+		t.Fatalf("pre-create del-port args = %v, want %v", delPort, want)
+	}
+}
+
 func TestOVSPlumber_SetupTap_ErrorBranches(t *testing.T) {
 	cases := []struct {
 		name      string

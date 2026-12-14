@@ -21,6 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/sts"
+	instancetypes "github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
+	awsami "github.com/mulgadc/spinifex/spinifex/foundation/aws/ami"
 	"github.com/mulgadc/spinifex/tests/e2e/harness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,7 +33,6 @@ const (
 	ecsSubnetACIDR = "10.41.1.0/24"
 	ecsSubnetBCIDR = "10.41.2.0/24"
 	ecsClusterPfx  = "ecs-e2e"
-	ecsInstanceTyp = "t3.small"
 	// awsvpc and bridge tasks serve nginx on :80. bridge shares the VM host netns
 	// where the agent credential endpoint used to own 169.254.170.2:80; it now
 	// binds :80 cleanly because the endpoint moved to a high proxy port + DNAT, so
@@ -56,6 +57,33 @@ var ecsCredCheckCmd = []string{"sh", "-c",
 	`set -e; body=$(wget -qO- "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"); ` +
 		`echo "$body"; echo "$body" | grep -q '"AccessKeyId"'; echo "$body" | grep -q '"SecretAccessKey"'; ` +
 		`echo "$body" | grep -q '"Token"'; sleep 600`,
+}
+
+// ecsDNSCheckCmd exits 0 only when the task's resolver is 169.254.169.253, it
+// resolves the instance's private name to its IP and a public name, and an IMDSv2
+// token from the task ENI reads the instance's ID; else it exits 11 to 16.
+func ecsDNSCheckCmd(t *testing.T, c *harness.AWSClient, fx *ecsFixture) []string {
+	t.Helper()
+	out, err := c.EC2.DescribeInstances(&ec2.DescribeInstancesInput{InstanceIds: aws.StringSlice([]string{fx.InstanceID})})
+	require.NoError(t, err, "describe-instances %s", fx.InstanceID)
+	require.Len(t, out.Reservations, 1, "container instance reservation")
+	require.Len(t, out.Reservations[0].Instances, 1, "container instance")
+	inst := out.Reservations[0].Instances[0]
+	name, ip := aws.StringValue(inst.PrivateDnsName), aws.StringValue(inst.PrivateIpAddress)
+	require.NotEmpty(t, name, "container instance must have a private DNS name")
+	require.NotEmpty(t, ip, "container instance must have a private IP")
+	// nc keeps stdin open until the reply comes: a half-closed connection cancels
+	// the request context in net/http, and the token PUT then fails with 500.
+	return []string{"sh", "-c", fmt.Sprintf(
+		`grep -q '^nameserver 169.254.169.253$' /etc/resolv.conf || exit 11; `+
+			`nslookup %[1]s | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: %[2]s( |$)' || exit 12; `+
+			`nslookup public.ecr.aws | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: ' || exit 13; `+
+			`put=$( (printf 'PUT /latest/api/token HTTP/1.0\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n'; sleep 3) | nc -w 5 169.254.169.254 80); `+
+			`[ -n "$put" ] || exit 14; `+
+			`echo "$put" | head -n 1 | grep -q ' 200 ' || exit 15; `+
+			`tok=$(echo "$put" | tail -n 1); `+
+			`[ "$(wget -qO- -T 5 --header "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/instance-id)" = %[3]s ] || exit 16; exit 0`,
+		name, ip, fx.InstanceID)}
 }
 
 // TestECS drives the ECS data plane end-to-end against the local awsgw: a
@@ -117,6 +145,21 @@ func TestECS(t *testing.T) {
 				"the task on any credential-fetch failure, including a dead credential endpoint")
 	})
 
+	t.Run("TaskResolvesVPCDNS", func(t *testing.T) {
+		tdArn := registerTaskDef(t, c, fx, "awsvpc", ecsDNSCheckCmd(t, c, fx))
+		taskArn := startStandaloneTask(t, c, fx, tdArn, &ecs.NetworkConfiguration{
+			AwsvpcConfiguration: &ecs.AwsVpcConfiguration{
+				Subnets:        aws.StringSlice([]string{fx.SubnetAID}),
+				SecurityGroups: aws.StringSlice([]string{fx.SGID}),
+			},
+		})
+		task := waitTaskStopped(t, c, fx.ClusterName, taskArn)
+		require.Len(t, task.Containers, 1, "task containers")
+		require.NotNil(t, task.Containers[0].ExitCode, "container exit code: %s", aws.StringValue(task.StoppedReason))
+		assert.Zero(t, aws.Int64Value(task.Containers[0].ExitCode),
+			"ecsDNSCheckCmd exits 0 only when every DNS and IMDS check passed: %s", aws.StringValue(task.StoppedReason))
+	})
+
 	t.Run("TaskBridge", func(t *testing.T) {
 		tdArn := registerTaskDef(t, c, fx, "bridge", nil)
 		task := runStandaloneTask(t, c, fx, tdArn, nil)
@@ -136,7 +179,7 @@ func TestECS(t *testing.T) {
 	// Runs last: terminates the container instance ahead of the fixture's own
 	// teardown so the assertion below observes a clean sweep. By this point the
 	// instance carries its own primary ENI plus a post-launch-attached one per
-	// awsvpc task/service subtest above (TaskAwsvpc, TaskRoleCredentials,
+	// awsvpc task/service subtest above (TaskAwsvpc, TaskRoleCredentials, TaskResolvesVPCDNS,
 	// ServiceWithELB) — none of those ever touch vm.VM.ENIId. Relying on the
 	// launch-time scalar alone would leave every one attached, blocking
 	// SG/subnet/VPC teardown
@@ -474,12 +517,22 @@ func launchContainerInstance(t *testing.T, c *harness.AWSClient, env *harness.En
 		_, _ = c.EC2.DeleteKeyPair(&ec2.DeleteKeyPairInput{KeyName: aws.String(fx.KeyName)})
 	})
 
-	amiID := resolveECSNodeAMI(t, c)
+	arch := instancetypes.HostArchitecture()
+	instanceType := "t3.small"
+	if arch == "arm64" {
+		instanceType = "t4g.small"
+	}
+	// SPINIFEX_ECS_INSTANCE_TYPE runs the container instance on another type,
+	// such as a gb10 container guest, so the task paths run on that placement.
+	if it := os.Getenv("SPINIFEX_ECS_INSTANCE_TYPE"); it != "" {
+		instanceType = it
+	}
+	amiID := resolveECSNodeAMI(t, c, arch)
 	userData := guestUserData(t, env, fx)
 
 	out, err := c.EC2.RunInstances(&ec2.RunInstancesInput{ // The container instance is the subject under test.
 		ImageId:          aws.String(amiID),
-		InstanceType:     aws.String(ecsInstanceTyp),
+		InstanceType:     aws.String(instanceType),
 		KeyName:          aws.String(fx.KeyName),
 		SubnetId:         aws.String(fx.SubnetAID),
 		SecurityGroupIds: aws.StringSlice([]string{fx.SGID}),
@@ -492,6 +545,7 @@ func launchContainerInstance(t *testing.T, c *harness.AWSClient, env *harness.En
 	})
 	require.NoError(t, err, "run-instances")
 	require.NotEmpty(t, out.Instances, "run-instances returned no instance")
+	require.Equal(t, instanceType, aws.StringValue(out.Instances[0].InstanceType), "launched instance type")
 	fx.InstanceID = aws.StringValue(out.Instances[0].InstanceId)
 	t.Cleanup(func() {
 		_, _ = c.EC2.TerminateInstances(&ec2.TerminateInstancesInput{
@@ -503,21 +557,23 @@ func launchContainerInstance(t *testing.T, c *harness.AWSClient, env *harness.En
 	harness.WaitForInstanceRunning(t, c, fx.InstanceID, 5*time.Minute)
 }
 
-// resolveECSNodeAMI picks the newest AMI tagged spinifex:managed-by=ecs.
-func resolveECSNodeAMI(t *testing.T, c *harness.AWSClient) string {
+// resolveECSNodeAMI picks the newest available AMI tagged
+// spinifex:managed-by=ecs for arch.
+func resolveECSNodeAMI(t *testing.T, c *harness.AWSClient, arch string) string {
 	t.Helper()
 	out, err := c.EC2.DescribeImages(&ec2.DescribeImagesInput{
-		Filters: []*ec2.Filter{{
-			Name:   aws.String("tag:spinifex:managed-by"),
-			Values: aws.StringSlice([]string{"ecs"}),
-		}},
+		Filters: []*ec2.Filter{
+			{Name: aws.String("tag:spinifex:managed-by"), Values: aws.StringSlice([]string{"ecs"})},
+			{Name: aws.String("state"), Values: aws.StringSlice([]string{"available"})},
+		},
 	})
 	require.NoError(t, err, "describe-images")
-	require.NotEmpty(t, out.Images, "no spinifex-ecs-node AMI imported (tag spinifex:managed-by=ecs)")
-	sort.Slice(out.Images, func(i, j int) bool {
-		return aws.StringValue(out.Images[i].CreationDate) > aws.StringValue(out.Images[j].CreationDate)
+	images := awsami.OfArchitecture(out.Images, arch)
+	require.NotEmptyf(t, images, "no available spinifex-ecs-node AMI for %s imported (tag spinifex:managed-by=ecs)", arch)
+	sort.Slice(images, func(i, j int) bool {
+		return aws.StringValue(images[i].CreationDate) > aws.StringValue(images[j].CreationDate)
 	})
-	return aws.StringValue(out.Images[0].ImageId)
+	return aws.StringValue(images[0].ImageId)
 }
 
 // guestUserData builds the cloud-config the node boots with: the agent's gateway
@@ -642,6 +698,12 @@ func registerTaskDef(t *testing.T, c *harness.AWSClient, fx *ecsFixture, network
 
 func runStandaloneTask(t *testing.T, c *harness.AWSClient, fx *ecsFixture, tdArn string, netCfg *ecs.NetworkConfiguration) *ecs.Task {
 	t.Helper()
+	return waitTaskRunning(t, c, fx.ClusterName, startStandaloneTask(t, c, fx, tdArn, netCfg))
+}
+
+// startStandaloneTask runs one task and stops it at cleanup. It returns the task ARN.
+func startStandaloneTask(t *testing.T, c *harness.AWSClient, fx *ecsFixture, tdArn string, netCfg *ecs.NetworkConfiguration) string {
+	t.Helper()
 	out, err := c.ECS.RunTask(&ecs.RunTaskInput{
 		Cluster:              aws.String(fx.ClusterName),
 		TaskDefinition:       aws.String(tdArn),
@@ -654,7 +716,7 @@ func runStandaloneTask(t *testing.T, c *harness.AWSClient, fx *ecsFixture, tdArn
 	t.Cleanup(func() {
 		_, _ = c.ECS.StopTask(&ecs.StopTaskInput{Cluster: aws.String(fx.ClusterName), Task: aws.String(taskArn)})
 	})
-	return waitTaskRunning(t, c, fx.ClusterName, taskArn)
+	return taskArn
 }
 
 func waitTaskRunning(t *testing.T, c *harness.AWSClient, cluster, taskArn string) *ecs.Task {
@@ -696,6 +758,31 @@ func waitTaskRunning(t *testing.T, c *harness.AWSClient, cluster, taskArn string
 		"task did not stay RUNNING: %s", aws.StringValue(task.StoppedReason))
 
 	harness.Step(t, "task %s RUNNING", taskArn)
+	return task
+}
+
+// waitTaskStopped waits for a task whose containers exit on their own.
+func waitTaskStopped(t *testing.T, c *harness.AWSClient, cluster, taskArn string) *ecs.Task {
+	t.Helper()
+	harness.Step(t, "waiting for task %s to reach STOPPED", taskArn)
+	var task *ecs.Task
+	harness.EventuallyErr(t, func() error {
+		out, err := c.ECS.DescribeTasks(&ecs.DescribeTasksInput{
+			Cluster: aws.String(cluster), Tasks: aws.StringSlice([]string{taskArn}),
+		})
+		if err != nil {
+			return fmt.Errorf("describe-tasks: %w", err)
+		}
+		if len(out.Tasks) == 0 {
+			return fmt.Errorf("task not found")
+		}
+		task = out.Tasks[0]
+		if s := aws.StringValue(task.LastStatus); s != "STOPPED" {
+			return fmt.Errorf("task status %s", s)
+		}
+		return nil
+	}, 6*time.Minute, 5*time.Second)
+	harness.Step(t, "task %s STOPPED: %s", taskArn, aws.StringValue(task.StoppedReason))
 	return task
 }
 

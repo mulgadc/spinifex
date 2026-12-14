@@ -56,3 +56,52 @@ func TestNewMicroVMConfig_MitigationsOffOnlyWhenNamed(t *testing.T) {
 	cfg := NewMicroVMConfig(MicroVMSpec{Name: "i-optout", LogLevel: 3, MitigationsOff: true})
 	assert.Contains(t, cfg.KernelCmdline, " mitigations=off ")
 }
+
+// x86 system guests keep microvm with qboot. arm64 has no microvm in QEMU, so
+// they boot virt with no firmware and the PL011 console.
+func TestNewMicroVMConfig_MachineOfTheArchitecture(t *testing.T) {
+	spec := MicroVMSpec{Name: "i-lb", VCPUs: 1, MemoryMiB: 256, Firmware: "/fw/qboot.rom", ImageDir: "/img", LogLevel: 3}
+
+	spec.Architecture = "x86_64"
+	x86 := NewMicroVMConfig(spec)
+	assert.Equal(t, MicroVMMachineType(), x86.MachineType)
+	assert.Equal(t, "/fw/qboot.rom", x86.BIOS)
+	assert.Equal(t, "host,-pmu", x86.CPUType)
+	assert.Equal(t, "console=ttyS0 quiet loglevel=3 tsc=reliable no_timer_check reboot=t i8042.nopnp i8042.noaux i8042.nokbd", x86.KernelCmdline)
+
+	spec.Architecture = "arm64"
+	arm := NewMicroVMConfig(spec)
+	assert.Equal(t, "virt", arm.MachineType)
+	assert.Empty(t, arm.BIOS)
+	assert.Equal(t, "host", arm.CPUType)
+	assert.Equal(t, "console=ttyAMA0 quiet loglevel=3", arm.KernelCmdline)
+}
+
+// An arm64 system guest runs -M virt with direct kernel boot, no -bios, and its
+// console captured to the log file.
+func TestMicroVMDirectBoot_Arm64Arguments(t *testing.T) {
+	cfg := NewMicroVMConfig(MicroVMSpec{
+		Name: "i-lb", Architecture: "arm64", VCPUs: 1, MemoryMiB: 256,
+		Firmware: "/fw/qboot.rom", ImageDir: "/img", LogLevel: 3,
+		NetDevs: []NetDev{TapNetDev("net0", "tap0", 1)},
+		Devices: []Device{NetDevice(VirtMachineType, "net0", "02:00:00:00:00:01", 1, 0)},
+	})
+	cfg.ConsoleLogPath = "/run/console.log"
+
+	cmd, err := cfg.Execute()
+	require.NoError(t, err)
+	args := cmd.Args[1:]
+
+	assert.Equal(t, "virt", argValue(args, "-M"))
+	assert.NotContains(t, args, "-bios")
+	assert.Equal(t, "/img/vmlinuz", argValue(args, "-kernel"))
+	assert.Equal(t, "file,id=console0,path=/run/console.log,append=on", argValue(args, "-chardev"))
+	assert.Equal(t, "chardev:console0", argValue(args, "-serial"))
+	assert.Contains(t, argValue(args, "-device"), "virtio-net-pci")
+}
+
+func TestIsDirectBoot(t *testing.T) {
+	assert.True(t, IsDirectBoot(MicroVMMachineType()))
+	assert.True(t, IsDirectBoot(VirtMachineType))
+	assert.False(t, IsDirectBoot("q35"))
+}

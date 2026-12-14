@@ -140,9 +140,14 @@ func TestInstallTapDatapath(t *testing.T) {
 		// link-local addresses on-link instead of routing via the gateway.
 		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=250,in_port=" + d.Tap + ",arp,arp_tpa=" + imdsMetaAddr + ",arp_op=1,actions=move:NXM_OF_ETH_SRC[]->NXM_OF_ETH_DST[],mod_dl_src:" + d.GatewayMAC + ",load:0x2->NXM_OF_ARP_OP[],move:NXM_NX_ARP_SHA[]->NXM_NX_ARP_THA[],move:NXM_OF_ARP_SPA[]->NXM_OF_ARP_TPA[],load:0x02aaaaaaaaaa->NXM_NX_ARP_SHA[],load:0xa9fea9fe->NXM_OF_ARP_SPA[],IN_PORT",
 		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=250,in_port=" + d.Tap + ",arp,arp_tpa=" + imdsDNSAddr + ",arp_op=1,actions=move:NXM_OF_ETH_SRC[]->NXM_OF_ETH_DST[],mod_dl_src:" + d.GatewayMAC + ",load:0x2->NXM_OF_ARP_OP[],move:NXM_NX_ARP_SHA[]->NXM_NX_ARP_THA[],move:NXM_OF_ARP_SPA[]->NXM_OF_ARP_TPA[],load:0x02aaaaaaaaaa->NXM_NX_ARP_SHA[],load:0xa9fea9fd->NXM_OF_ARP_SPA[],IN_PORT",
-		// Ingress demux (gateway dst MAC -> endpoint MAC), one per captured addr.
-		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Tap + ",ip,nw_dst=" + imdsMetaAddr + ",actions=mod_dl_dst:" + d.EndpointMAC + ",output:" + d.Endpoint,
-		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Tap + ",ip,nw_dst=" + imdsDNSAddr + ",actions=mod_dl_dst:" + d.EndpointMAC + ",output:" + d.Endpoint,
+		// Ingress demux (gateway dst MAC -> endpoint MAC), one per service port.
+		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Tap + ",tcp,nw_dst=" + imdsMetaAddr + ",tp_dst=80,actions=mod_dl_dst:" + d.EndpointMAC + ",output:" + d.Endpoint,
+		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Tap + ",udp,nw_dst=" + imdsDNSAddr + ",tp_dst=53,actions=mod_dl_dst:" + d.EndpointMAC + ",output:" + d.Endpoint,
+		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Tap + ",tcp,nw_dst=" + imdsDNSAddr + ",tp_dst=53,actions=mod_dl_dst:" + d.EndpointMAC + ",output:" + d.Endpoint,
+		// Any other packet to a captured address is dropped, below the demux
+		// and above the tap<->patch forward flows.
+		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=150,in_port=" + d.Tap + ",ip,nw_dst=" + imdsMetaAddr + ",actions=drop",
+		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=150,in_port=" + d.Tap + ",ip,nw_dst=" + imdsDNSAddr + ",actions=drop",
 		// Egress (L2 rewritten to look like the gateway).
 		"ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Endpoint + ",ip,actions=mod_dl_src:" + d.GatewayMAC + ",mod_dl_dst:" + d.GuestMAC + ",output:" + d.Tap,
 	}
@@ -283,5 +288,13 @@ func TestIMDSARPResponderFlowRejectsBadInput(t *testing.T) {
 	}
 	if _, err := imdsARPResponderFlow(testDatapath(), "not-an-ip"); err == nil {
 		t.Error("expected an error for a malformed captured address")
+	}
+}
+
+// The drop sits between the demux and the forward flows: above the demux it
+// would drop metadata and DNS, below the forward it would never match.
+func TestIMDSDropPriorityIsBetweenDemuxAndForward(t *testing.T) {
+	if imdsDropPriority >= imdsDemuxPriority || imdsDropPriority <= imdsForwardPriority {
+		t.Fatalf("drop priority %d not between forward %d and demux %d", imdsDropPriority, imdsForwardPriority, imdsDemuxPriority)
 	}
 }

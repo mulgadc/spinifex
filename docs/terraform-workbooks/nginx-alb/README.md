@@ -1,6 +1,6 @@
 ---
 title: "Nginx Web Server (Load Balanced)"
-seoTitle: "Load-Balanced Nginx Behind an AWS ALB — Spinifex Docs"
+seoTitle: "Nginx with an Application Load Balancer — Spinifex Docs"
 description: "Deploy Nginx EC2 instances behind an internet-facing Application Load Balancer on Spinifex with Terraform, then spread them across nodes and test failover."
 category: "Terraform Workbooks"
 tags:

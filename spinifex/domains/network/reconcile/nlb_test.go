@@ -384,7 +384,7 @@ func snapshotOVN(t *testing.T, m *mock.Client) ovnState {
 	}
 	return ovnState{rows: string(rows), routers: routers, counters: map[string]int{
 		"UpdateLogicalSwitchPort": m.UpdateLogicalSwitchPortCalls, "UpdateLogicalRouterPort": m.UpdateLogicalRouterPortCalls,
-		"SetGatewayChassis": m.SetGatewayChassisCalls, "DeleteGatewayChassis": m.DeleteGatewayChassisCalls,
+		"SetGatewayChassis": m.SetGatewayChassisCalls, "SetGatewayChassisPriorities": m.SetGatewayChassisPrioritiesCalls, "DeleteGatewayChassis": m.DeleteGatewayChassisCalls,
 		"UpdateGatewayChassisPriority": m.UpdateGatewayChassisPriorityCalls, "AddACL": m.AddACLCalls,
 		"ClearACL": m.ClearACLCalls, "ReplaceACL": m.ReplaceACLCalls, "EnsurePeeringLink": m.EnsurePeeringLinkCalls,
 		"EnsureTransitGatewayLink": m.EnsureTransitGatewayLinkWrites,

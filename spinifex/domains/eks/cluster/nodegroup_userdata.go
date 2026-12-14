@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+// workerResolvConf points a worker, and CoreDNS on it, at the VPC DNS shim on
+// the worker's own interface, so pods resolve VPC-private names as on AWS.
+const workerResolvConf = "nameserver 169.254.169.253"
+
 // agentUserDataInput is the input shape for buildAgentUserData. ServerURL is the
 // cluster's published apiserver endpoint (the NLB front-end, https://<ip>:443),
 // the K3s join target reachable from the customer VPC under the Set-B topology;
@@ -38,6 +42,24 @@ type agentUserDataInput struct {
 	// set from the owning NodegroupRecord (see gpuFieldsForInstanceTypes).
 	GPUEnabled bool
 	GPUVendor  string
+
+	// VPCResolver selects workerResolvConf over the public k3sResolvConf.
+	VPCResolver bool
+}
+
+// workerK3sDropin renders the worker's k3s config drop-in: the kubelet ECR
+// credential provider arguments, and with vpcResolver the resolv-conf key.
+func workerK3sDropin(vpcResolver bool) string {
+	lines := []string{
+		"kubelet-arg:",
+		"  - \"image-credential-provider-config=/etc/spinifex-eks/credential-provider-config.yaml\"",
+		"  - \"image-credential-provider-bin-dir=/usr/local/bin\"",
+	}
+	if vpcResolver {
+		// k3s replaces a link-local nameserver with 8.8.8.8 unless resolv-conf names the file.
+		lines = append(lines, "resolv-conf: "+k3sResolvConfPath)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // registryGateways returns the gateway host[:port] endpoints a worker may dial, in
@@ -145,11 +167,7 @@ func buildAgentUserData(in agentUserDataInput) string {
 	}
 	registriesYAML := strings.Join(registryLines, "\n")
 
-	credProviderDropin := strings.Join([]string{
-		"kubelet-arg:",
-		"  - \"image-credential-provider-config=/etc/spinifex-eks/credential-provider-config.yaml\"",
-		"  - \"image-credential-provider-bin-dir=/usr/local/bin\"",
-	}, "\n")
+	credProviderDropin := workerK3sDropin(in.VPCResolver)
 
 	credLines := []string{
 		"apiVersion: kubelet.config.k8s.io/v1",
@@ -188,8 +206,11 @@ func buildAgentUserData(in agentUserDataInput) string {
 	// bootcmd (not write_files): /etc/resolv.conf is a dangling symlink on Alpine; see buildK3sUserData.
 	buf.WriteString("bootcmd:\n")
 	buf.WriteString("  - rm -f " + k3sResolvConfPath + "\n")
-	fmt.Fprintf(&buf, "  - printf '%s\\n' > %s\n",
-		strings.ReplaceAll(k3sResolvConf, "\n", "\\n"), k3sResolvConfPath)
+	resolv := strings.ReplaceAll(k3sResolvConf, "\n", "\\n")
+	if in.VPCResolver {
+		resolv = workerResolvConf
+	}
+	fmt.Fprintf(&buf, "  - printf '%s\\n' > %s\n", resolv, k3sResolvConfPath)
 
 	buf.WriteString("write_files:\n")
 	for _, f := range files {

@@ -111,7 +111,7 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 
 	for _, instance := range m.Snapshot() {
 		instance.EBSRequests.Mu = sync.Mutex{}
-		instance.ENIRequests.Mu = sync.Mutex{}
+		instance.ENIRequests.resetLock()
 		instance.QMPClient = &qmp.QMPClient{}
 		// The charges went with the old process, so a record holds one only
 		// once restore takes it below.
@@ -119,6 +119,10 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		drainRelaunch := false
 
 		if m.holdIsolationFenced(instance) {
+			continue
+		}
+		fencedHeld, fencedKeep := m.holdUnfinishedFencedRestart(instance)
+		if fencedHeld {
 			continue
 		}
 
@@ -209,8 +213,13 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		// be adopted on one reading and relaunched on another.
 		finishing := instance.Status == StateStopping || instance.Status == StateShuttingDown
 		alive := isInstanceProcessRunning(instance)
+		// An unfinished fenced restart kept above is never cold-booted on a later reading.
+		if fencedKeep && !alive {
+			m.holdFencedRestart(instance)
+			continue
+		}
 		socketsValid := alive && AreVolumeSocketsValid(instance)
-		reconnects := !finishing && alive && (socketsValid || !m.backingStoreReady())
+		reconnects := !finishing && alive && (fencedKeep || socketsValid || !m.backingStoreReady())
 
 		// A stale export under a ready store is an orphan: reap it before admission,
 		// so a refusal below never reports stopped while its QEMU still runs.
@@ -275,6 +284,13 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 					"instance", instance.ID)
 			}
 			if err := m.reconnectInstance(instance); err != nil {
+				if fencedKeep {
+					// The fence reason must stay, or a later restore cold-boots it without the marker check.
+					slog.Error("Failed to reconnect to an unfinished fenced restart; holding it",
+						"instanceId", instance.ID, "err", err)
+					m.holdFencedRestart(instance)
+					continue
+				}
 				slog.Error("Failed to reconnect to running instance, marking recovery-failed to preserve user data",
 					"instanceId", instance.ID, "err", err)
 				m.MarkRecoveryFailed(instance, "reconnect_failed")
@@ -324,6 +340,42 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 		"instance", instance.ID, "restartCount", instance.Health.RestartCount,
 		"failures", instance.Health.CrashCount, "lastReason", instance.Health.LastCrashReason)
 	return true
+}
+
+// holdUnfinishedFencedRestart returns a fenced restart that the daemon stopped
+// before its guest ran to StateError with its fence reason, so restore never
+// relaunches it without the dirty-marker check. keep reports a live guest that
+// restore must reconnect to; the caller acts on this one reading only.
+func (m *Manager) holdUnfinishedFencedRestart(instance *VM) (held, keep bool) {
+	if !VolumeFenced(instance.Instance) {
+		return false, false
+	}
+	switch instance.Status {
+	case StatePending, StateProvisioning, StateRunning:
+	default:
+		return false, false
+	}
+	if isInstanceProcessRunning(instance) {
+		if AreVolumeSocketsValid(instance) || !m.backingStoreReady() {
+			return false, true
+		}
+		if !killOrphanedQEMU(instance) {
+			return true, false
+		}
+	}
+	m.holdFencedRestart(instance)
+	return true, false
+}
+
+// holdFencedRestart leaves an unfinished fenced restart in StateError for the
+// rejoin reconcile, which checks the dirty markers before any launch.
+func (m *Manager) holdFencedRestart(instance *VM) {
+	instance.Status = StateError
+	slog.Warn("A restart in place of a fenced instance did not finish; it stays stopped for the operator",
+		"instance", instance.ID)
+	if m.deps.Hooks.OnInstanceRecovering != nil {
+		m.deps.Hooks.OnInstanceRecovering(instance)
+	}
 }
 
 // holdIsolationFenced leaves a guest the isolation fence stopped in StateError
@@ -400,6 +452,11 @@ func (m *Manager) parkDrainRelaunch(instance *VM, err error) {
 // Returns true when the process is gone and classification can proceed.
 // SIGKILL is used directly to avoid the 120s SIGTERM timeout blocking startup.
 func killOrphanedQEMU(instance *VM) bool {
+	if isContainer(instance) {
+		ctx, cancel := context.WithTimeout(context.Background(), containerStopTimeout)
+		defer cancel()
+		return killContainer(ctx, instance)
+	}
 	pid, pidErr := hostprocess.ReadGuestPid(instance.ID)
 	if pidErr != nil || pid <= 0 {
 		slog.Error("Cannot read PID for orphaned QEMU, skipping relaunch",
@@ -594,7 +651,11 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 		m.adoptGuestPair(instance.ID, pid)
 	}
 
-	if err := attachQMPForReconnect(m, instance); err != nil {
+	if isContainer(instance) {
+		if err := m.adoptContainer(instance); err != nil {
+			return err
+		}
+	} else if err := attachQMPForReconnect(m, instance); err != nil {
 		return fmt.Errorf("failed to reconnect QMP: %w", err)
 	}
 
@@ -633,6 +694,9 @@ func (m *Manager) reconnectInstance(instance *VM) error {
 // isInstanceProcessRunning reports whether the QEMU process in the PID file
 // is still alive. Returns false on any failure (missing file, dead PID).
 func isInstanceProcessRunning(instance *VM) bool {
+	if isContainer(instance) {
+		return containerActive(instance.ID)
+	}
 	pid, err := hostprocess.ReadGuestPid(instance.ID)
 	if err != nil || pid <= 0 {
 		return false

@@ -195,14 +195,22 @@ bin/lb-agent:
 
 # The dedicated SQS server, built from the go.mod-pinned module so the image
 # ships exactly the reviewed version. Static for the musl guest.
-bin/nats-server: go.mod go.sum
+# Holds the architecture the guest binaries were built for. Its mtime moves only
+# when that changes, so a checkout reused on another host architecture rebuilds them.
+bin/.guest-arch: guest-arch-check
 	@mkdir -p bin
-	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o $@ github.com/nats-io/nats-server/v2
+	@echo $(GO_ARCH) | cmp -s - $@ || echo $(GO_ARCH) > $@
+.PHONY: guest-arch-check
+guest-arch-check:
+
+bin/nats-server: go.mod go.sum bin/.guest-arch
+	@mkdir -p bin
+	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_ARCH) go build -trimpath -ldflags '-s -w' -o $@ github.com/nats-io/nats-server/v2
 
 # go_local_srcs lists the main module package dirs and files guest package $(1)
 # links, scanned with the guest build settings; a dir's mtime catches a deleted
 # or renamed file. A failed scan names a missing prerequisite, so make stops.
-go_local_srcs = $(shell GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go list -deps -f '{{if and .Module .Module.Main}}{{.Dir}} {{range .GoFiles}}{{$$.Dir}}/{{.}} {{end}}{{range .EmbedFiles}}{{$$.Dir}}/{{.}} {{end}}{{end}}' $(1) || echo go-list-failed-for-$(1))
+go_local_srcs = $(shell GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_ARCH) go list -deps -f '{{if and .Module .Module.Main}}{{.Dir}} {{range .GoFiles}}{{$$.Dir}}/{{.}} {{end}}{{range .EmbedFiles}}{{$$.Dir}}/{{.}} {{end}}{{end}}' $(1) || echo go-list-failed-for-$(1))
 .SECONDEXPANSION:
 
 # The SQS microVM image: one guest running its own SQS nats-server and the SQS
@@ -214,9 +222,9 @@ SQS_WORKER_MICROVM_INPUTS := scripts/build-sqs-store-microvm-image.sh scripts/li
 $(SQS_WORKER_MICROVM_ARTIFACTS) &: $(SQS_WORKER_MICROVM_INPUTS)
 	./scripts/build-sqs-store-microvm-image.sh
 
-bin/sqs-worker: go.mod go.sum $$(call go_local_srcs,./cmd/sqs-worker)
+bin/sqs-worker: go.mod go.sum bin/.guest-arch $$(call go_local_srcs,./cmd/sqs-worker)
 	@mkdir -p bin
-	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o $@ ./cmd/sqs-worker
+	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_ARCH) go build -trimpath -ldflags '-s -w' -o $@ ./cmd/sqs-worker
 
 build-sqs-worker-microvm-image: $(SQS_WORKER_MICROVM_ARTIFACTS) ## Build the SQS microVM kernel and initramfs
 
@@ -228,9 +236,9 @@ LAMBDA_RUNTIME_MICROVM_INPUTS := scripts/build-lambda-runtime-microvm-image.sh s
 $(LAMBDA_RUNTIME_MICROVM_ARTIFACTS) &: $(LAMBDA_RUNTIME_MICROVM_INPUTS)
 	./scripts/build-lambda-runtime-microvm-image.sh
 
-bin/lambda-agent: go.mod go.sum $$(call go_local_srcs,./cmd/lambda-agent)
+bin/lambda-agent: go.mod go.sum bin/.guest-arch $$(call go_local_srcs,./cmd/lambda-agent)
 	@mkdir -p bin
-	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o $@ ./cmd/lambda-agent
+	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_ARCH) go build -trimpath -ldflags '-s -w' -o $@ ./cmd/lambda-agent
 
 build-lambda-runtime-microvm-image: $(LAMBDA_RUNTIME_MICROVM_ARTIFACTS) ## Build the Lambda runtime microVM kernel and initramfs (not shipped)
 	GOWORK=off go run ./cmd/lambda-image-agent-tag $(LAMBDA_RUNTIME_MICROVM_OUT_DIR)/initramfs.cpio.gz absent
@@ -261,7 +269,11 @@ QBOOT_ARTIFACTS := $(MICROVM_OUT_DIR)/qboot.rom $(MICROVM_OUT_DIR)/qboot.LICENSE
 $(QBOOT_ARTIFACTS) &: scripts/build-qboot.sh
 	./scripts/build-qboot.sh
 
-build-microvm-image: $(MICROVM_ARTIFACTS) $(QBOOT_ARTIFACTS) ## Build microVM kernel, initramfs and qboot firmware (incremental — skips when up to date)
+# qboot is x86 firmware. An arm64 host boots system guests on virt with no
+# firmware, so it never builds qboot or runs its linux/amd64 container.
+MICROVM_FIRMWARE := $(if $(filter amd64,$(GO_ARCH)),$(QBOOT_ARTIFACTS))
+
+build-microvm-image: $(MICROVM_ARTIFACTS) $(MICROVM_FIRMWARE) ## Build microVM kernel, initramfs and, on x86, the qboot firmware (incremental — skips when up to date)
 
 install-sqs-worker-microvm: $(SQS_WORKER_MICROVM_ARTIFACTS) ## Install the SQS microVM image to /usr/share/spinifex/microvm/sqs-worker/
 	sudo install -d /usr/share/spinifex/microvm/sqs-worker
@@ -269,12 +281,14 @@ install-sqs-worker-microvm: $(SQS_WORKER_MICROVM_ARTIFACTS) ## Install the SQS m
 	sudo install -m 0644 $(SQS_WORKER_MICROVM_OUT_DIR)/vmlinuz /usr/share/spinifex/microvm/sqs-worker/vmlinuz
 	sudo install -m 0644 $(SQS_WORKER_MICROVM_OUT_DIR)/initramfs.cpio.gz /usr/share/spinifex/microvm/sqs-worker/initramfs.cpio.gz
 
-install-microvm: $(MICROVM_ARTIFACTS) $(QBOOT_ARTIFACTS) ## Install microVM artifacts to /usr/share/spinifex/microvm/
+install-microvm: $(MICROVM_ARTIFACTS) $(MICROVM_FIRMWARE) ## Install microVM artifacts to /usr/share/spinifex/microvm/
 	sudo install -d /usr/share/spinifex/microvm
 	sudo install -m 0644 $(MICROVM_OUT_DIR)/vmlinuz /usr/share/spinifex/microvm/vmlinuz
 	sudo install -m 0644 $(MICROVM_OUT_DIR)/initramfs.cpio.gz /usr/share/spinifex/microvm/initramfs.cpio.gz
+ifeq ($(GO_ARCH),amd64)
 	sudo install -m 0644 $(MICROVM_OUT_DIR)/qboot.rom /usr/share/spinifex/microvm/qboot.rom
 	sudo install -m 0644 $(MICROVM_OUT_DIR)/qboot.LICENSE /usr/share/spinifex/microvm/qboot.LICENSE
+endif
 
 # the pre-commit gate: lint, vuln, and the unit and e2e-harness tiers.
 # integration and race tests skipped to keep quick, they run in CI.
@@ -412,14 +426,14 @@ COVERPROFILE ?= coverage.out
 GO_TEST_PKGS := ./spinifex/... ./cmd/... ./internal/... ./contracts/... ./architecture/...
 test-cover:
 	@echo -e "\n....Running tests with coverage for $(GO_PROJECT_NAME)...."
-	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 180s -coverprofile=$(COVERPROFILE) -covermode=atomic $(GO_TEST_PKGS) $(_COVQ)
+	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 300s -coverprofile=$(COVERPROFILE) -covermode=atomic $(GO_TEST_PKGS) $(_COVQ)
 	@scripts/check-coverage.sh $(COVERPROFILE) $(QUIET)
 
 # One CI shard of test-cover: the packages listed one per line in PKGS_FILE,
 # with no total-coverage gate, which runs once on the merged profile.
 test-cover-pkgs:
 	@test -s "$(PKGS_FILE)" || { echo "test-cover-pkgs: PKGS_FILE is empty or unset"; exit 1; }
-	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 180s -coverprofile=$(COVERPROFILE) -covermode=atomic $$(cat "$(PKGS_FILE)") $(_COVQ)
+	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 300s -coverprofile=$(COVERPROFILE) -covermode=atomic $$(cat "$(PKGS_FILE)") $(_COVQ)
 
 # Print the package list test-cover runs, one import path per line.
 list-test-pkgs:
@@ -635,6 +649,7 @@ distro-amd64:
 		-f build/Dockerfile.distro \
 		--output type=local,dest=dist/amd64/ \
 		../
+ifeq ($(GO_ARCH),amd64)
 	@if [ -f $(MICROVM_OUT_DIR)/vmlinuz ] && [ -f $(MICROVM_OUT_DIR)/initramfs.cpio.gz ] && [ -f $(MICROVM_OUT_DIR)/qboot.rom ] && [ -f $(QBOOT_SOURCE) ]; then \
 		echo "[distro-amd64] staging microvm artifacts into tarball"; \
 		mkdir -p dist/amd64/microvm; \
@@ -645,6 +660,9 @@ distro-amd64:
 		echo "[distro-amd64]          run 'make build-microvm-image' before 'make distro-amd64'"; \
 	fi
 	./scripts/lib/stage-sqs-store-microvm.sh $(SQS_WORKER_MICROVM_OUT_DIR) dist/amd64 sqs-worker
+else
+	@echo "[distro-amd64] WARNING: this host builds $(GO_ARCH) microVM images; the amd64 tarball will not include them"
+endif
 	tar -czf dist/spinifex-$(VERSION)-linux-amd64.tar.gz -C dist/amd64 .
 	sha256sum dist/spinifex-$(VERSION)-linux-amd64.tar.gz > dist/spinifex-$(VERSION)-linux-amd64.tar.gz.sha256
 
@@ -657,6 +675,19 @@ distro-arm64:
 		-f build/Dockerfile.distro \
 		--output type=local,dest=dist/arm64/ \
 		../
+ifeq ($(GO_ARCH),arm64)
+	@if [ -f $(MICROVM_OUT_DIR)/vmlinuz ] && [ -f $(MICROVM_OUT_DIR)/initramfs.cpio.gz ]; then \
+		echo "[distro-arm64] staging microvm artifacts into tarball"; \
+		mkdir -p dist/arm64/microvm; \
+		cp $(MICROVM_OUT_DIR)/vmlinuz $(MICROVM_OUT_DIR)/initramfs.cpio.gz dist/arm64/microvm/; \
+	else \
+		echo "[distro-arm64] WARNING: microvm artifacts missing — tarball will not include them"; \
+		echo "[distro-arm64]          run 'make build-microvm-image' before 'make distro-arm64'"; \
+	fi
+	./scripts/lib/stage-sqs-store-microvm.sh $(SQS_WORKER_MICROVM_OUT_DIR) dist/arm64 sqs-worker
+else
+	@echo "[distro-arm64] WARNING: this host builds $(GO_ARCH) microVM images; the arm64 tarball will not include them"
+endif
 	tar -czf dist/spinifex-$(VERSION)-linux-arm64.tar.gz -C dist/arm64 .
 	sha256sum dist/spinifex-$(VERSION)-linux-arm64.tar.gz > dist/spinifex-$(VERSION)-linux-arm64.tar.gz.sha256
 

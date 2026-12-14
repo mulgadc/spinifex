@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -2288,6 +2289,13 @@ func newMockQMPClient(t *testing.T, responseFunc func(cmd qmp.QMPCommand) map[st
 			} else {
 				resp = map[string]any{"return": map[string]any{}}
 			}
+			// QEMU echoes the command's id, and the client matches on it.
+			_, isReturn := resp["return"]
+			_, isError := resp["error"]
+			if cmd.ID != "" && (isReturn || isError) {
+				resp = maps.Clone(resp)
+				resp["id"] = cmd.ID
+			}
 			if err := enc.Encode(resp); err != nil {
 				return
 			}
@@ -3993,7 +4001,7 @@ func stubInitRetrySleep(t *testing.T) *[]time.Duration {
 	t.Helper()
 	var sleeps []time.Duration
 	prev := initRetrySleep
-	initRetrySleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+	initRetrySleep = func(_ context.Context, d time.Duration) bool { sleeps = append(sleeps, d); return true }
 	t.Cleanup(func() { initRetrySleep = prev })
 	return &sleeps
 }
@@ -4001,7 +4009,7 @@ func stubInitRetrySleep(t *testing.T) *[]time.Duration {
 func TestInitServiceWithRetry_SuccessFirstAttempt(t *testing.T) {
 	sleeps := stubInitRetrySleep(t)
 	calls := 0
-	got, err := initServiceWithRetry("svc", func() (int, error) {
+	got, err := initServiceWithRetry(context.Background(), "svc", func() (int, error) {
 		calls++
 		return 42, nil
 	})
@@ -4014,7 +4022,7 @@ func TestInitServiceWithRetry_SuccessFirstAttempt(t *testing.T) {
 func TestInitServiceWithRetry_SuccessAfterRetries(t *testing.T) {
 	sleeps := stubInitRetrySleep(t)
 	calls := 0
-	got, err := initServiceWithRetry("svc", func() (string, error) {
+	got, err := initServiceWithRetry(context.Background(), "svc", func() (string, error) {
 		calls++
 		if calls < 3 {
 			return "", errors.New("not ready")
@@ -4034,7 +4042,7 @@ func TestInitServiceWithRetry_DelayCappedAt10s(t *testing.T) {
 	// must be 10s (capped), not 16s.
 	sleeps := stubInitRetrySleep(t)
 	calls := 0
-	_, err := initServiceWithRetry("svc", func() (int, error) {
+	_, err := initServiceWithRetry(context.Background(), "svc", func() (int, error) {
 		calls++
 		if calls >= 7 {
 			return 1, nil

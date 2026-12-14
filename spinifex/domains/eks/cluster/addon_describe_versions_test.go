@@ -213,3 +213,21 @@ func TestDescribeAddonVersions_RejectsTokenForUnmatchedVersion(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, awserrors.ErrorEKSInvalidParameter, awserrors.ValidErrorCodeFromError(err))
 }
+
+// Every add-on image has an amd64 and an arm64 build, so each version reports
+// both. The unfiltered list hides the GPU device plugin, so it is asked for by
+// name as well.
+func TestDescribeAddonVersions_ReportsTheNodeArchitectures(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+
+	addons := describeVersions(t, svc, &eks.DescribeAddonVersionsInput{}).Addons
+	addons = append(addons, describeVersions(t, svc, &eks.DescribeAddonVersionsInput{AddonName: aws.String(addon.NvidiaDevicePlugin)}).Addons...)
+	require.NotEmpty(t, addons)
+	for _, a := range addons {
+		require.NotEmpty(t, a.AddonVersions)
+		for _, v := range a.AddonVersions {
+			assert.Equal(t, []string{"amd64", "arm64"}, aws.StringValueSlice(v.Architecture), aws.StringValue(a.AddonName))
+		}
+	}
+}

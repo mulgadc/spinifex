@@ -107,6 +107,12 @@ func TestMultinodeSpread(t *testing.T) {
 	runSpread(t, requireMultiNodeFixture(t))
 }
 
+// TestMultinodeGatewaySpread is sequential: it attaches internet gateways to
+// six VPCs in 10.150.0.0/16 to 10.155.0.0/16 and removes them by id.
+func TestMultinodeGatewaySpread(t *testing.T) {
+	runGatewaySpread(t, requireMultiNodeFixture(t))
+}
+
 // TestMultinodeVPCPeering is sequential: it adds a peering route to the
 // default VPC's main route table, which the trio's guests also use.
 func TestMultinodeVPCPeering(t *testing.T) {

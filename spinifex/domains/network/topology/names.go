@@ -1,6 +1,10 @@
 package topology
 
-import "strings"
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"strings"
+)
 
 // OVN object names form a stable contract; changes require a reconciliation migration.
 
@@ -31,6 +35,24 @@ func GatewaySwitchPort(vpcID string) string { return "gw-port-" + vpcID }
 // GatewayChassisRedirectPort is the OVN chassisredirect Port_Binding (cr-<LRP>).
 // Only this binding carries the gateway-chassis claim; the LRP binding stays chassis-less.
 func GatewayChassisRedirectPort(vpcID string) string { return "cr-" + GatewayRouterPort(vpcID) }
+
+// GatewayChassisPriority is the OVN Gateway_Chassis priority (1 to 32767) of a
+// chassis for a VPC's gateway port. It depends on the pair only, so the active
+// gateways spread over the chassis and every writer agrees whatever set it knows.
+func GatewayChassisPriority(vpcID, chassis string) int {
+	sum := sha256.Sum256([]byte(vpcID + "/" + chassis))
+	return int(binary.BigEndian.Uint64(sum[:8])%32767) + 1
+}
+
+// GatewayChassisPriorities is every chassis priority of one VPC's gateway port,
+// written in one transaction so OVN never acts on a partial set.
+func GatewayChassisPriorities(vpcID string, chassis []string) map[string]int {
+	out := make(map[string]int, len(chassis))
+	for _, c := range chassis {
+		out[c] = GatewayChassisPriority(vpcID, c)
+	}
+	return out
+}
 
 // ExternalSwitchShared is the single shared external logical switch. Every VPC
 // gateway router port attaches here so only one untagged localnet exists per

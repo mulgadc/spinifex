@@ -3,6 +3,7 @@ package external
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -136,8 +137,9 @@ func TestAttachIGW_Distributed_LinkLocalLRP(t *testing.T) {
 	assert.Equal(t, topology.GatewayRouterPort("vpc-1"), policies[0].ExternalIDs["spinifex:output_port"])
 	assert.Contains(t, policies[0].Match, topology.SubnetRouterPort("subnet-pub"))
 
-	// Gateway chassis set once per chassis.
-	assert.Equal(t, 2, m.SetGatewayChassisCalls)
+	// Attach writes no chassis rows: the reconcile pass is their only writer.
+	assert.Equal(t, 0, m.SetGatewayChassisPrioritiesCalls)
+	assert.Equal(t, 0, m.SetGatewayChassisCalls)
 
 	// Flows barrier ran.
 	assert.Equal(t, 1, *calls)
@@ -352,7 +354,7 @@ func TestAttachIGW_NoPoolNoChassis_UsesLinkLocalFallbacks(t *testing.T) {
 	require.Len(t, policies, 1)
 	assert.Nil(t, policies[0].Nexthop)
 	assert.Equal(t, []string{linkLocalGatewayNexthop}, policies[0].Nexthops)
-	assert.Equal(t, 0, m.SetGatewayChassisCalls)
+	assert.Equal(t, 0, m.SetGatewayChassisPrioritiesCalls)
 }
 
 func TestDetachIGW_RemovesVPCAttachmentPreservesSharedSwitch(t *testing.T) {
@@ -755,10 +757,10 @@ func TestAttachIGW_NexthopSeed_CalledWhenGatewayOwnsNAT(t *testing.T) {
 	}
 }
 
-// TestAttachIGW_NexthopSeed_NotCalledWhenModeIsDistributed guards the
-// gatewayOwnsNAT() gate: distributed mode never owns NAT on the gateway
-// chassis, so seeding a static binding there would be meaningless.
-func TestAttachIGW_NexthopSeed_NotCalledWhenModeIsDistributed(t *testing.T) {
+// The distributed gateway port is link-local, so an upstream router that ignores
+// ARP from 169.254.0.1 never resolves; only the seeded binding gives the VPC egress.
+// Verifies: Q-98.
+func TestAttachIGW_NexthopSeed_CalledWhenModeIsDistributed(t *testing.T) {
 	ctx := context.Background()
 	m := mock.New()
 	seedVPCRouter(t, m, "vpc-1", "10.0.0.0/16")
@@ -769,7 +771,24 @@ func TestAttachIGW_NexthopSeed_NotCalledWhenModeIsDistributed(t *testing.T) {
 
 	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: "vpc-1", InternetGatewayID: "igw-1"}))
 
-	assert.Empty(t, seedCalls, "NexthopSeed must not be invoked outside gatewayOwnsNAT modes")
+	require.Len(t, seedCalls, 1, "NexthopSeed must be invoked exactly once on attach")
+	assert.Equal(t, topology.GatewayRouterPort("vpc-1"), seedCalls[0].lrpName)
+	assert.Equal(t, "192.168.1.1", seedCalls[0].nexthopIP)
+}
+
+// A link-local nexthop is on the gateway port's own /30 and answers ARP, so
+// there is nothing to seed.
+func TestAttachIGW_NexthopSeed_NotCalledForLinkLocalNexthop(t *testing.T) {
+	ctx := context.Background()
+	m := mock.New()
+	seedVPCRouter(t, m, "vpc-1", "10.0.0.0/16")
+	var seedCalls []nexthopSeedCall
+	mgr, _, err := newTestIGWManagerWithSeed(t, m, policy.NATModeDistributed, nil, LinkLocalAllocator{}, []string{"chassis-a"}, &seedCalls)
+	require.NoError(t, err)
+
+	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: "vpc-1", InternetGatewayID: "igw-1"}))
+
+	assert.Empty(t, seedCalls)
 }
 
 // TestAttachIGW_NexthopSeed_NilHookSkipped asserts a nil NexthopSeed (the
@@ -904,4 +923,43 @@ func TestAttachIGW_GatewayMTUUpdateErrorNamesThePort(t *testing.T) {
 	err := mgr.AttachIGW(context.Background(), IGWSpec{VPCID: "vpc-1", InternetGatewayID: "igw-1"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), topology.GatewayRouterPort("vpc-1"))
+}
+
+// Static_MAC_Binding is a root table, so DetachIGW must remove the seeded rows
+// itself, before the ports go, so a racing reattach keeps its new binding.
+func TestDetachIGW_NexthopClear_Called(t *testing.T) {
+	ctx := context.Background()
+	m := mock.New()
+	seedVPCRouter(t, m, "vpc-1", "10.0.0.0/16")
+	nm, err := policy.NewNATManager(m, policy.NATModeDistributed)
+	require.NoError(t, err)
+	var cleared []string
+	var portErr error
+	mgr, err := NewIGWManager(IGWManagerConfig{
+		OVN:          m,
+		Routes:       policy.NewRouteManager(m),
+		NAT:          nm,
+		Pool:         &ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24},
+		Allocator:    LinkLocalAllocator{},
+		Chassis:      []string{"chassis-a"},
+		NATMode:      policy.NATModeDistributed,
+		FlowsBarrier: func() error { return nil },
+		NexthopClear: func(ctx context.Context, lrpName string) error {
+			cleared = append(cleared, lrpName)
+			if _, err := m.GetLogicalSwitchPort(ctx, topology.GatewaySwitchPort("vpc-1")); err != nil {
+				portErr = fmt.Errorf("switch gateway port already deleted: %w", err)
+			} else if _, err := m.GetLogicalRouterPort(ctx, lrpName); err != nil {
+				portErr = fmt.Errorf("gateway router port already deleted: %w", err)
+			}
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, mgr.AttachIGW(ctx, IGWSpec{VPCID: "vpc-1", InternetGatewayID: "igw-1"}))
+	require.Empty(t, cleared)
+
+	require.NoError(t, mgr.DetachIGW(ctx, "vpc-1"))
+
+	assert.Equal(t, []string{topology.GatewayRouterPort("vpc-1")}, cleared)
+	assert.NoError(t, portErr, "the bindings must be cleared before the gateway ports are deleted")
 }

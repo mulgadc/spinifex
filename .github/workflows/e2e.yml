@@ -274,7 +274,7 @@ jobs:
           source "${GITHUB_WORKSPACE}/spinifex/.github/scripts/ci-fmt.sh"
           banner "build eks-node AMI (libguestfs — no host devices)"
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils isc-dhcp-client
           # Debian/Ubuntu ship /boot/vmlinuz-* mode 0600; the libguestfs
           # appliance needs to read a host kernel. direct backend = no libvirt.
           export LIBGUESTFS_BACKEND=direct
@@ -385,7 +385,7 @@ jobs:
           set -euo pipefail
           source "${GITHUB_WORKSPACE}/spinifex/.github/scripts/ci-fmt.sh"
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils isc-dhcp-client
           export LIBGUESTFS_BACKEND=direct
           sudo chmod 0644 /boot/vmlinuz-* || true
           for IMAGE in rds-postgres rds-mariadb; do

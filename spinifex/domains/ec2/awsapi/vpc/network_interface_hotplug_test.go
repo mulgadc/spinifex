@@ -85,6 +85,16 @@ func TestAttachNetworkInterface_MissingDeviceIndex(t *testing.T) {
 	assert.EqualError(t, err, awserrors.ErrorMissingParameter)
 }
 
+// A negative index is refused before any daemon sees it.
+func TestAttachNetworkInterface_NegativeDeviceIndex(t *testing.T) {
+	_, err := AttachNetworkInterface(context.Background(), &ec2.AttachNetworkInterfaceInput{
+		NetworkInterfaceId: aws.String("eni-1"),
+		InstanceId:         aws.String("i-abc"),
+		DeviceIndex:        aws.Int64(-1),
+	}, nil, testAccountID)
+	assert.EqualError(t, err, awserrors.ErrorInvalidParameterValue)
+}
+
 func TestAttachNetworkInterface_NoResponders(t *testing.T) {
 	nc := newTestNATS(t)
 	_, err := AttachNetworkInterface(context.Background(), &ec2.AttachNetworkInterfaceInput{

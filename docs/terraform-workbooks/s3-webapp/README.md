@@ -1,7 +1,7 @@
 ---
 title: "S3-Backed Web App"
 seoTitle: "Terraform S3-Backed Flask Web App on EC2 — Spinifex Docs"
-description: "Deploy a Flask file-sharing app on EC2 backed by S3 (Predastore) with Terraform, using an IAM instance profile and short-lived STS credentials from IMDS."
+description: "Deploy a Flask file-sharing app on EC2 with an S3-compatible object store using Terraform, an IAM instance profile and short-lived STS credentials from IMDS."
 category: "Terraform Workbooks"
 tags:
   - terraform
@@ -18,7 +18,7 @@ resources:
     url: "https://registry.terraform.io/providers/hashicorp/aws/latest"
   - title: "Spinifex Repository"
     url: "https://github.com/mulgadc/spinifex"
-  - title: "Predastore (S3)"
+  - title: "Predastore (S3 API)"
     url: "https://github.com/mulgadc/predastore"
   - title: "OpenTofu"
     url: "https://opentofu.org/"
@@ -26,7 +26,7 @@ resources:
 
 # Terraform: S3-Backed Web App
 
-> Deploy a Flask file-sharing web application backed by S3 (Predastore) using Terraform on Spinifex.
+> Deploy a Flask file-sharing web application backed by an S3-compatible object store using Terraform on Spinifex.
 
 ## Table of Contents
 
@@ -38,7 +38,7 @@ resources:
 
 ## Overview
 
-Deploy an EC2 instance running a Flask file-sharing web application backed by S3 (Predastore). Users can upload files through a web form and browse uploaded content — demonstrating Terraform managing both compute and object storage together.
+Deploy an EC2 instance running a Flask file-sharing web application backed by an S3-compatible object store. Users can upload files through a web form and browse uploaded content — demonstrating Terraform managing both compute and object storage together.
 
 This workbook uses the idiomatic AWS credential model: the instance is launched with an **IAM instance profile** and the app pulls short-lived STS credentials from **IMDS** (`169.254.169.254`) through boto3's default credential chain. **No long-lived S3 keys are baked into the instance.** The Terraform run still uses the operator's admin credentials (to create the bucket, role, profile, and instance), but the running instance authenticates to S3 with credentials it fetches at runtime and which expire in ~1 hour.
 

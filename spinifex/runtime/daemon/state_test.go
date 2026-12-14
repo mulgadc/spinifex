@@ -758,13 +758,13 @@ func TestRestoreInstances_MissingKVKeyRepublishesLocalRecord(t *testing.T) {
 func TestRestoreInstances_ClusterRecordWinsForSharedInstance(t *testing.T) {
 	daemon := createDaemonWithJetStream(t)
 
-	daemon.vmMgr.Insert(&vm.VM{ID: "i-shared", Status: vm.StateError, InstanceType: "t3.micro"})
+	daemon.vmMgr.Insert(&vm.VM{ID: "i-shared", Status: vm.StateError, InstanceType: hostType("micro")})
 	daemon.vmMgr.Insert(&vm.VM{ID: "i-local-only", Status: vm.StateError})
 	require.NoError(t, daemon.WriteState())
 
 	// The cluster record covers only i-shared, and disagrees about it.
 	require.NoError(t, writeNodeState(t, daemon.jsManager, daemon.node, map[string]*vm.VM{
-		"i-shared": {ID: "i-shared", Status: vm.StateError, InstanceType: "t3.small"},
+		"i-shared": {ID: "i-shared", Status: vm.StateError, InstanceType: hostType("small")},
 	}))
 
 	daemon.vmMgr.Replace(map[string]*vm.VM{})
@@ -774,7 +774,7 @@ func TestRestoreInstances_ClusterRecordWinsForSharedInstance(t *testing.T) {
 
 	shared, ok := daemon.vmMgr.Get("i-shared")
 	require.True(t, ok)
-	assert.Equal(t, "t3.small", shared.InstanceType,
+	assert.Equal(t, hostType("small"), shared.InstanceType,
 		"the cluster record wins where both stores hold the instance")
 
 	_, ok = daemon.vmMgr.Get("i-local-only")

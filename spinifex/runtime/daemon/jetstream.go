@@ -191,11 +191,17 @@ func (m *JetStreamManager) setInstanceStateBucket(b *kvstore.Bucket) {
 
 // InitKVBucket initializes the KV bucket, creating it if it doesn't exist.
 func (m *JetStreamManager) InitKVBucket() error {
+	return m.initKVBucket(context.Background())
+}
+
+// initKVBucket is InitKVBucket bounded by ctx, which also bounds the record
+// migration that runs when the bucket opens.
+func (m *JetStreamManager) initKVBucket(ctx context.Context) error {
 	m.setInstanceStateBucket(kvstore.NewBucket(m.js, instanceStateConfig()))
 
 	// Opened eagerly: a bucket that cannot be created must fail startup here,
 	// not on the first write, and Tier 1 boot must not reach cluster KV at all.
-	_, err := m.stateB.KV(context.Background())
+	_, err := m.stateB.KV(ctx)
 	return err
 }
 
@@ -218,7 +224,11 @@ func clusterStateConfig() kvstore.Config {
 // The handle is kept rather than the Bucket: this one holds several unrelated
 // record types under one namespace, and its callers still read it as raw keys.
 func (m *JetStreamManager) InitClusterStateBucket() error {
-	kv, err := kvstore.NewBucket(m.js, clusterStateConfig()).KV(context.Background())
+	return m.initClusterStateBucket(context.Background())
+}
+
+func (m *JetStreamManager) initClusterStateBucket(ctx context.Context) error {
+	kv, err := kvstore.NewBucket(m.js, clusterStateConfig()).KV(ctx)
 	if err != nil {
 		return err
 	}
@@ -244,16 +254,24 @@ func clusterConfigConfig() kvstore.Config {
 // InitClusterConfigBucket initializes the cluster-config KV bucket, creating it
 // if it doesn't exist.
 func (m *JetStreamManager) InitClusterConfigBucket() error {
+	return m.initClusterConfigBucket(context.Background())
+}
+
+func (m *JetStreamManager) initClusterConfigBucket(ctx context.Context) error {
 	m.clusterConfig = kvstore.NewBucket(m.js, clusterConfigConfig())
-	_, err := m.clusterConfig.KV(context.Background())
+	_, err := m.clusterConfig.KV(ctx)
 	return err
 }
 
 // InitUEFIStoreBucket opens the UEFI store-record bucket, creating it if it
 // doesn't exist, so a bucket that cannot be created fails startup.
 func (m *JetStreamManager) InitUEFIStoreBucket() error {
+	return m.initUEFIStoreBucket(context.Background())
+}
+
+func (m *JetStreamManager) initUEFIStoreBucket(ctx context.Context) error {
 	m.uefiStores = uefistore.NewStore(m.js)
-	return m.uefiStores.Open(context.Background())
+	return m.uefiStores.Open(ctx)
 }
 
 // UEFIStores returns the store-record bucket opened by InitUEFIStoreBucket.
@@ -264,11 +282,15 @@ func (m *JetStreamManager) UEFIStores() *uefistore.Store {
 // InitTerminatedInstanceBucket initializes the terminated-instances KV bucket with a 1-hour TTL.
 // JetStream automatically purges keys after 1 hour, matching AWS behavior for terminated instances.
 func (m *JetStreamManager) InitTerminatedInstanceBucket() error {
+	return m.initTerminatedInstanceBucket(context.Background())
+}
+
+func (m *JetStreamManager) initTerminatedInstanceBucket(ctx context.Context) error {
 	m.term = kvstore.New[vm.VM](m.js, terminatedInstanceConfig())
 	// A second view over the same handle, for the same reason the instance-state
 	// bucket carries several.
 	m.termRecords = kvstore.On[vm.InstanceRecord](m.term.Bucket)
-	_, err := m.term.KV(context.Background())
+	_, err := m.term.KV(ctx)
 	return err
 }
 
@@ -815,6 +837,29 @@ func (m *JetStreamManager) ReassertAssignment(instanceID, nodeID string) error {
 		record.Status.Status = vm.StatePending
 		return true, nil
 	})
+}
+
+// RecordStopIntent writes a customer's stop into the record of an instance
+// whose guest is already down, under a compare-and-set that requires the record
+// to name nodeID. An absent record has nothing to override and is not an error.
+func (m *JetStreamManager) RecordStopIntent(ctx context.Context, instanceID, nodeID string) error {
+	if m.records == nil {
+		return errors.New("KV bucket not initialized")
+	}
+	err := m.records.Mutate(ctx, instanceRecordKey(instanceID), func(record *vm.InstanceRecord) (bool, error) {
+		if record.Status.LastNode != nodeID {
+			return false, errRecordHeldElsewhere
+		}
+		if record.Spec.DesiredState == vm.DesiredStopped {
+			return false, nil
+		}
+		record.Spec.DesiredState = vm.DesiredStopped
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // ReleaseRecoveredInstance hands a claimed record back to the node it was taken

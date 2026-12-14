@@ -59,7 +59,7 @@ func newHotPlugTestVMWithPlumber(t *testing.T, slots int) (*Manager, *VM, *StubD
 func TestHotPlugENI_SuccessPath(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 2)
 
-	res, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	res, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if err != nil {
 		t.Fatalf("HotPlugENI: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestHotPlugENI_SuccessPath(t *testing.T) {
 func TestHotPlugENI_CallOrder(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 1)
 
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0); err != nil {
 		t.Fatalf("HotPlugENI: %v", err)
 	}
 	calls := stub.Calls()
@@ -103,7 +103,7 @@ func TestHotPlugENI_DeviceAddFailureRollsBack(t *testing.T) {
 	wantErr := errors.New("device_add boom")
 	stub.SetFailNext("device_add", wantErr)
 
-	_, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	_, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if err == nil || !strings.Contains(err.Error(), "device_add") {
 		t.Fatalf("HotPlugENI err = %v, want device_add failure", err)
 	}
@@ -125,7 +125,7 @@ func TestHotPlugENI_NetdevAddFailureRollsBack(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 1)
 	stub.SetFailNext("netdev_add", errors.New("netdev boom"))
 
-	_, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	_, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if err == nil {
 		t.Fatalf("HotPlugENI: want error, got nil")
 	}
@@ -139,7 +139,7 @@ func TestHotPlugENI_NetdevAddFailureRollsBack(t *testing.T) {
 
 func TestHotPlugENI_AttachmentLimitExceeded(t *testing.T) {
 	mgr, v, _ := newHotPlugTestVM(t, 0)
-	_, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	_, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if !errors.Is(err, ErrAttachmentLimitExceeded) {
 		t.Fatalf("err = %v, want ErrAttachmentLimitExceeded", err)
 	}
@@ -148,12 +148,12 @@ func TestHotPlugENI_AttachmentLimitExceeded(t *testing.T) {
 func TestHotPlugENI_IdempotentReattach(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 2)
 
-	res1, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	res1, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if err != nil {
 		t.Fatalf("first attach: %v", err)
 	}
 	callsBefore := len(stub.Calls())
-	res2, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	res2, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if err != nil {
 		t.Fatalf("idempotent reattach: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestHotPlugENI_IdempotentReattach(t *testing.T) {
 func TestHotPlugENI_RejectsNonRunning(t *testing.T) {
 	mgr, v, _ := newHotPlugTestVM(t, 1)
 	v.Status = StateStopped
-	_, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	_, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("err = %v, want ErrInvalidTransition", err)
 	}
@@ -177,7 +177,7 @@ func TestHotPlugENI_RejectsNonRunning(t *testing.T) {
 func TestHotPlugENI_RejectsNilQMP(t *testing.T) {
 	mgr, v, _ := newHotPlugTestVM(t, 1)
 	v.QMPClient = nil
-	_, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01")
+	_, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0)
 	if !errors.Is(err, ErrQMPUnavailable) {
 		t.Fatalf("err = %v, want ErrQMPUnavailable", err)
 	}
@@ -185,7 +185,7 @@ func TestHotPlugENI_RejectsNilQMP(t *testing.T) {
 
 func TestHotUnplugENI_SuccessFreesSlot(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 2)
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
 	if err := mgr.HotUnplugENI(t.Context(), v, "eni-aaaa", false); err != nil {
@@ -215,7 +215,7 @@ func TestHotUnplugENI_NotAttached(t *testing.T) {
 
 func TestHotUnplugENI_DeviceDelFailureWithoutForce(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 1)
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
 	stub.SetFailNext("device_del", errors.New("device_del boom"))
@@ -231,7 +231,7 @@ func TestHotUnplugENI_DeviceDelFailureWithoutForce(t *testing.T) {
 
 func TestHotUnplugENI_ForceContinuesPastFailure(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 1)
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-aaaa", "02:00:00:00:00:01", testSubnetID, 0); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
 	stub.SetFailNext("device_del", errors.New("device_del boom"))
@@ -279,7 +279,7 @@ func TestHotPlugENI_ConcurrentAttachesSerialize(t *testing.T) {
 		mac := fmt.Sprintf("02:00:00:00:00:%02d", i+1)
 		go func() {
 			defer wg.Done()
-			res, err := mgr.HotPlugENI(t.Context(), v, eniID, mac)
+			res, err := mgr.HotPlugENIAt(t.Context(), v, eniID, mac, testSubnetID, 0)
 			if err != nil {
 				errs <- err
 				return
@@ -315,7 +315,7 @@ func TestHotPlugENI_MatchesColdBootNICOptions(t *testing.T) {
 	v.Config.MachineType = "q35"
 	queues := NICQueues(v.Config.CPUCount)
 
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc", testSubnetID, 0); err != nil {
 		t.Fatalf("HotPlugENI: %v", err)
 	}
 
@@ -357,7 +357,7 @@ func TestHotPlugENI_SingleQueueOmitsMultiqueue(t *testing.T) {
 	mgr, v, stub, _ := newHotPlugTestVMWithPlumber(t, 2)
 	v.Config.CPUCount = 1
 
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc", testSubnetID, 0); err != nil {
 		t.Fatalf("HotPlugENI: %v", err)
 	}
 
@@ -381,19 +381,23 @@ func TestHotPlugENI_SingleQueueOmitsMultiqueue(t *testing.T) {
 	}
 }
 
-func TestHotPlugENI_WiresTapOnBrInt(t *testing.T) {
+func TestHotPlugENI_WiresTapOnBrIMDSWithItsSubnet(t *testing.T) {
 	mgr, v, _, plumber := newHotPlugTestVMWithPlumber(t, 2)
 
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc", testSubnetID, 0); err != nil {
 		t.Fatalf("HotPlugENI: %v", err)
 	}
 	if len(plumber.setupCalls) != 1 {
 		t.Fatalf("SetupTap calls = %d, want 1", len(plumber.setupCalls))
 	}
 	got := plumber.setupCalls[0]
-	want := VPCTapSpec("eni-abc123", "02:00:00:aa:bb:cc", NICQueues(v.Config.CPUCount), mgr.deps.GuestMTU)
+	want := IMDSTapSpec("eni-abc123", NICQueues(v.Config.CPUCount), mgr.deps.GuestMTU)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("SetupTap spec = %+v, want %+v", got, want)
+	}
+	wantAttach := []imdsAttachCall{{eniID: "eni-abc123", mac: "02:00:00:aa:bb:cc", subnetID: testSubnetID}}
+	if !reflect.DeepEqual(plumber.imdsAttachCalls, wantAttach) {
+		t.Errorf("AttachIMDSDatapath calls = %+v, want %+v", plumber.imdsAttachCalls, wantAttach)
 	}
 	if len(plumber.cleanupCalls) != 0 {
 		t.Errorf("CleanupTap called %d times on success, want 0", len(plumber.cleanupCalls))
@@ -404,7 +408,7 @@ func TestHotPlugENI_TapSetupFailureAbortsBeforeQMP(t *testing.T) {
 	mgr, v, stub, plumber := newHotPlugTestVMWithPlumber(t, 1)
 	plumber.setupErr = errors.New("ovs add-port boom")
 
-	_, err := mgr.HotPlugENI(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc")
+	_, err := mgr.HotPlugENIAt(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc", testSubnetID, 0)
 	if err == nil || !strings.Contains(err.Error(), "tap/ovs setup") {
 		t.Fatalf("err = %v, want tap/ovs setup failure", err)
 	}
@@ -420,7 +424,7 @@ func TestHotPlugENI_QMPFailureCleansUpTap(t *testing.T) {
 	mgr, v, stub, plumber := newHotPlugTestVMWithPlumber(t, 1)
 	stub.SetFailNext("netdev_add", errors.New("netdev boom"))
 
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc"); err == nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc", testSubnetID, 0); err == nil {
 		t.Fatalf("HotPlugENI: want error, got nil")
 	}
 	wantTap := TapDeviceName("eni-abc123")
@@ -431,7 +435,7 @@ func TestHotPlugENI_QMPFailureCleansUpTap(t *testing.T) {
 
 func TestHotUnplugENI_CleansUpTap(t *testing.T) {
 	mgr, v, _, plumber := newHotPlugTestVMWithPlumber(t, 1)
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc", testSubnetID, 0); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
 	if err := mgr.HotUnplugENI(t.Context(), v, "eni-abc123", false); err != nil {
@@ -455,7 +459,7 @@ func TestHotPlugENI_QueuesFollowVCPUsWithIPsecOn(t *testing.T) {
 	v.Config.CPUCount = 4
 	v.Config.MachineType = "q35"
 
-	if _, err := mgr.HotPlugENI(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc"); err != nil {
+	if _, err := mgr.HotPlugENIAt(t.Context(), v, "eni-abc123", "02:00:00:aa:bb:cc", testSubnetID, 0); err != nil {
 		t.Fatalf("HotPlugENI: %v", err)
 	}
 
@@ -478,3 +482,6 @@ func TestHotPlugENI_QueuesFollowVCPUsWithIPsecOn(t *testing.T) {
 		t.Errorf("SetupTap specs = %+v, want one tap with 4 queues", plumber.setupCalls)
 	}
 }
+
+// testSubnetID is the subnet the hot-plug tests attach ENIs in.
+const testSubnetID = "subnet-0hot"

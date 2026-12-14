@@ -48,4 +48,13 @@ else
     echo "[${LOGTAG}] IMDS token request failed; keeping default providerID" >&2
 fi
 
-echo "K3S_AGENT_EXTRA_ARGS=${EXTRA_ARGS}" > "${DROPIN}"
+# A gb10 instance runs in a user namespace: the kubelet must not touch the
+# host-owned sysctls, and kube-proxy must not set the conntrack table size.
+UID_MAP=${UID_MAP:-/proc/self/uid_map}
+if [ -r "${UID_MAP}" ] && ! awk 'NR == 1 && $1 == 0 && $2 == 0 && $3 == 4294967295 {ok = 1} END {exit !ok}' "${UID_MAP}"; then
+    EXTRA_ARGS="${EXTRA_ARGS} --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0"
+fi
+
+# The unit sources this file, so the value is quoted: an unquoted value with a
+# space runs its second word as a command and k3s starts with no arguments.
+printf "K3S_AGENT_EXTRA_ARGS='%s'\n" "${EXTRA_ARGS}" > "${DROPIN}"

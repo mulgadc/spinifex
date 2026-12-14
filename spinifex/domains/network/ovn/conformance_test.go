@@ -52,6 +52,7 @@ func TestClientConformance(t *testing.T) {
 		{"PortGroups", conformPortGroups},
 		{"ACLs", conformACLs},
 		{"GatewayChassis", conformGatewayChassis},
+		{"GatewayChassisPriorities", conformGatewayChassisPriorities},
 		{"DHCPOptions", conformDHCPOptions},
 		{"PeeringLink", conformPeeringLink},
 		{"RouterPolicyUpdate", conformRouterPolicyUpdate},
@@ -626,4 +627,51 @@ func portGroupNames(rows []nbdb.PortGroup) []string {
 		out = append(out, r.Name)
 	}
 	return out
+}
+
+// conformGatewayChassisPriorities writes a port's whole priority set at once:
+// rows are created and inserted into the port, then moved from a per-VPC order
+// to the legacy order a rollback writes (the four-chassis case, D first), with
+// no row added or lost.
+func conformGatewayChassisPriorities(t *testing.T, cli ovn.Client, ctx context.Context) {
+	seedRouter(t, cli, ctx, "lr-gwp")
+	require.NoError(t, cli.CreateLogicalRouterPort(ctx, "lr-gwp", &nbdb.LogicalRouterPort{
+		Name: "lrp-gwp", MAC: "0a:00:00:00:02:02", Networks: []string{"100.127.1.1/24"},
+	}))
+	read := func() map[string]int {
+		lrp, err := cli.GetLogicalRouterPort(ctx, "lrp-gwp")
+		require.NoError(t, err)
+		out := map[string]int{}
+		for _, c := range []string{"A", "B", "C", "D"} {
+			gc, err := cli.GetGatewayChassisByName(ctx, "lrp-gwp-"+c)
+			require.NoError(t, err)
+			require.NotNilf(t, gc, "row for %s", c)
+			assert.Contains(t, lrp.GatewayChassis, gc.UUID, "row for %s is in the port", c)
+			out[c] = gc.Priority
+		}
+		return out
+	}
+
+	spread := map[string]int{"A": 300, "B": 200, "C": 100, "D": 50}
+	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", spread))
+	assert.Equal(t, spread, read())
+
+	legacy := map[string]int{"D": 20, "A": 15, "B": 10, "C": 5}
+	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", legacy))
+	assert.Equal(t, legacy, read())
+	rows, err := cli.ListGatewayChassis(ctx)
+	require.NoError(t, err)
+	assert.Len(t, rows, 4, "a priority change updates rows in place")
+
+	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", legacy), "an unchanged set is a no-op")
+	assert.Error(t, cli.SetGatewayChassisPriorities(ctx, "no-such-lrp", map[string]int{"A": 1}))
+
+	// Chassis names that differ only in '-' and '_' are distinct rows.
+	require.NoError(t, cli.SetGatewayChassisPriorities(ctx, "lrp-gwp", map[string]int{"node-a": 7, "node_a": 9}))
+	for name, want := range map[string]int{"node-a": 7, "node_a": 9} {
+		gc, err := cli.GetGatewayChassisByName(ctx, "lrp-gwp-"+name)
+		require.NoError(t, err)
+		require.NotNilf(t, gc, "row for %s", name)
+		assert.Equal(t, want, gc.Priority, name)
+	}
 }

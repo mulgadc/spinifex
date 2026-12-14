@@ -222,10 +222,11 @@ func newRDSGatewayWithResolver(
 	}})), probe
 }
 
-// withRDS registers RDS on gw with the NATS connection and node count it holds,
-// as the awsgw role composes it. Set both on gw before calling.
+// withRDS registers RDS on gw with the NATS connection it holds, as the awsgw
+// role composes it. Set it on gw before calling.
 func withRDS(gw *Config) *Config {
-	deps := rdsawsapi.Deps{NATS: gwfix.DepsOf(gw).NATS, ExpectedNodes: gwfix.DepsOf(gw).Nodes}
+	nc := gwfix.DepsOf(gw).NATS
+	deps := rdsawsapi.Deps{NATS: nc, InstanceTypes: ec2instanceapi.InstanceTypeAvailability{NATS: nc}}
 	if quotaFor(gw) != nil {
 		deps.Quota = quotaFor(gw)
 	}
@@ -1980,20 +1981,24 @@ func ec2Pipeline(t *testing.T, mutate func(*ec2PipelineEnv), statements ...iamdo
 		},
 		GetUserPoliciesFn: func(_, _ string) ([]iamdomain.PolicyDocument, error) { return docs, nil },
 	}}
+	nodeIDs := env.NodeIDs
+	if len(nodeIDs) == 0 {
+		nodeIDs = []string{"node-1"}
+	}
 	_, nc, _ := testutil.StartTestJetStream(t)
 	daemon := newEC2Daemon(t, nc)
 
 	cfg := gwfix.WithDeps(&Config{
 		DisableLogging: true,
 		Region:         gwfix.Region,
-	}, gwfix.Deps{NATS: nc, IAM: svc, Nodes: 1})
+	}, gwfix.Deps{NATS: nc, IAM: svc, Nodes: len(nodeIDs)})
 	if env.NoNATS {
 		gwfix.DepsOf(cfg).NATS = nil
 	}
 	gw := withEC2(withRealAuth(cfg), func(d *ec2awsapi.Deps) {
 		d.AZ = gwfix.Region + "a"
 		d.Endpoint = "https://registry.example"
-		d.NodeIDs = []string{"node-1"}
+		d.NodeIDs = nodeIDs
 	})
 	r := chi.NewRouter()
 	for _, mw := range env.Outer {
@@ -2012,6 +2017,8 @@ func ec2Pipeline(t *testing.T, mutate func(*ec2PipelineEnv), statements ...iamdo
 type ec2PipelineEnv struct {
 	NoNATS     bool
 	ResolveErr error
+	// NodeIDs are the configured cluster nodes; empty means node-1 alone.
+	NodeIDs []string
 	// Outer runs ahead of SigV4, as the telemetry and audit middleware do.
 	Outer []func(http.Handler) http.Handler
 	// Throttler, when set, is installed after the action enricher as SetupRoutes does.

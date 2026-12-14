@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
@@ -91,6 +95,8 @@ type eniHotPlugFixture struct {
 	vpcID    string
 	eniID    string
 	mac      string
+	// bindReply is what this node's fake vpcd answers to a bind request.
+	bindReply atomic.Value
 }
 
 func newENIHotPlugFixture(t *testing.T) *eniHotPlugFixture {
@@ -132,7 +138,7 @@ func newENIHotPlugFixture(t *testing.T) *eniHotPlugFixture {
 	)
 	t.Cleanup(restore)
 
-	return &eniHotPlugFixture{
+	f := &eniHotPlugFixture{
 		daemon:   d,
 		vmInst:   v,
 		stub:     stub,
@@ -141,6 +147,14 @@ func newENIHotPlugFixture(t *testing.T) *eniHotPlugFixture {
 		eniID:    rec.NetworkInterfaceId,
 		mac:      rec.MacAddress,
 	}
+	f.bindReply.Store([]byte(nil))
+	bindSub, err := d.natsConn.Subscribe(guestmetadata.BindSubject(d.node), func(m *nats.Msg) {
+		_ = m.Respond(f.bindReply.Load().([]byte))
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bindSub.Unsubscribe() })
+	require.NoError(t, d.natsConn.Flush())
+	return f
 }
 
 // driveHandler subscribes to subject, dispatches the supplied handler
@@ -259,6 +273,14 @@ func TestHandleAttachNetworkInterface_Success(t *testing.T) {
 	assert.True(t, f.stub.HasDevice("net-eni-1"))
 	assert.True(t, f.stub.HasNetdev("hostnet-eni-1"))
 
+	// The slot map is on disk before the reply, so a crash cannot free the slot.
+	data, err := os.ReadFile(LocalStatePath(f.daemon.config.DataDir))
+	require.NoError(t, err)
+	var saved LocalState
+	require.NoError(t, json.Unmarshal(data, &saved))
+	require.Contains(t, saved.VMS, f.vmInst.ID)
+	assert.Equal(t, 1, saved.VMS[f.vmInst.ID].ENIRequests.AttachedByENIID[f.eniID])
+
 	select {
 	case evtData := <-gotEvent:
 		var evt map[string]any
@@ -268,6 +290,53 @@ func TestHandleAttachNetworkInterface_Success(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("expected vpc.eni-hotplug.attached event, none received")
 	}
+}
+
+// TestHandleAttachNetworkInterface_StateSaveFails_RollsBack proves an attach
+// whose slot map cannot reach disk ends detached, with no device left behind.
+func TestHandleAttachNetworkInterface_StateSaveFails_RollsBack(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	f.daemon.config.DataDir = filepath.Join(blocker, "data")
+
+	cmd := ec2v1.EC2InstanceCommand{
+		ID:            f.vmInst.ID,
+		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 1},
+	}
+	payload := driveHandler(t, f.daemon.natsConn, "test.attach.savefail", func(msg *nats.Msg) {
+		f.daemon.handleAttachNetworkInterface(context.Background(), msg, cmd, f.vmInst)
+	})
+	assert.Contains(t, string(payload), awserrors.ErrorServerInternal)
+
+	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
+	require.NoError(t, err)
+	assert.Empty(t, rec.AttachmentStatus)
+	assert.False(t, f.stub.HasDevice("net-eni-1"))
+	assert.NotContains(t, f.vmInst.ENIRequests.AttachedByENIID, f.eniID)
+}
+
+// An attach whose ENI listeners vpcd cannot bind fails and rolls back, so no
+// task is dispatched onto an ENI that cannot resolve names.
+func TestHandleAttachNetworkInterface_BindFails_RollsBack(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	f.bindReply.Store([]byte("DNS listeners of ime-x not bound"))
+
+	cmd := ec2v1.EC2InstanceCommand{
+		ID:            f.vmInst.ID,
+		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 1},
+	}
+	payload := driveHandler(t, f.daemon.natsConn, "test.attach.bindfails", func(msg *nats.Msg) {
+		f.daemon.handleAttachNetworkInterface(context.Background(), msg, cmd, f.vmInst)
+	})
+	assertErrorCode(t, payload, awserrors.ErrorServerInternal)
+
+	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
+	require.NoError(t, err)
+	assert.Equal(t, "available", rec.Status)
+	assert.Contains(t, rec.LastAttachError, "not bound")
+	assert.False(t, f.stub.HasDevice("net-eni-1"), "the device must be unplugged")
+	assert.NotContains(t, f.vmInst.ENIRequests.AttachedByENIID, f.eniID)
 }
 
 func TestHandleAttachNetworkInterface_HotPlugFails_RollsBackKV(t *testing.T) {
@@ -374,10 +443,10 @@ func attachedFixture(t *testing.T) (*eniHotPlugFixture, string) {
 		r.AttachmentStatus = "attached"
 		r.HotPlugSlot = 1
 	}))
-	f.vmInst.ENIRequests.Mu.Lock()
+	f.vmInst.ENIRequests.Lock()
 	f.vmInst.ENIRequests.AvailableSlots = []int{2, 3, 4}
 	f.vmInst.ENIRequests.AttachedByENIID[f.eniID] = 1
-	f.vmInst.ENIRequests.Mu.Unlock()
+	f.vmInst.ENIRequests.Unlock()
 	// Pre-seed the stub so HotUnplugENI's device_del + query-pci absence
 	// poll has something to remove.
 	require.NoError(t, f.stub.NetdevAdd(map[string]any{"id": "hostnet-eni-1"}))
@@ -594,4 +663,33 @@ func TestS7_CustomerAttachedENISurvivesTerminateAndOrphanReaper(t *testing.T) {
 		require.NoError(t, sweepTwice(t, r))
 		assertKept(t, f)
 	})
+}
+
+// A gb10 instance is a container guest with no QMP and, as launched, no slot
+// pool. AttachNetworkInterface must attach as for a VM, not fail internally.
+func TestHandleAttachNetworkInterface_ContainerGuestAttaches(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	// The slot pool a container launch fills.
+	guest := &vm.VM{ID: "i-gb10-test", InstanceType: "gb10.small", Status: vm.StateRunning,
+		ENIRequests: vm.ENIRequests{AvailableSlots: []int{1, 2}, AttachedByENIID: map[string]int{}}}
+	f.daemon.vmMgr.Insert(guest)
+
+	cmd := ec2v1.EC2InstanceCommand{
+		ID:            guest.ID,
+		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 2},
+	}
+	payload := driveHandler(t, f.daemon.natsConn, "test.attach.container", func(msg *nats.Msg) {
+		f.daemon.handleAttachNetworkInterface(context.Background(), msg, cmd, guest)
+	})
+
+	var out ec2.AttachNetworkInterfaceOutput
+	require.NoError(t, json.Unmarshal(payload, &out), "reply: %s", payload)
+	require.NotNil(t, out.AttachmentId, "reply: %s", payload)
+
+	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
+	require.NoError(t, err)
+	assert.Equal(t, "attached", rec.AttachmentStatus)
+	assert.Equal(t, guest.ID, rec.InstanceId)
+	assert.Equal(t, 2, rec.HotPlugSlot, "a container guest takes the requested index")
+	assert.Equal(t, int64(2), rec.DeviceIndex)
 }

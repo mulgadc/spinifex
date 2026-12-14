@@ -39,16 +39,19 @@ type HotPlugENIResult struct {
 	Slot int
 }
 
-// HotPlugENI runs the 4-step attach pipeline: (1) tap+OVS, (2) netdev_add,
-// (3) device_add, (4) poll query-pci. On failure, prior steps are rolled back
-// and the slot is returned. Instance must be running with a live QMPClient.
-func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac string) (HotPlugENIResult, error) {
+// HotPlugENIAt runs the 4-step attach pipeline: (1) tap and datapath,
+// (2) netdev_add, (3) device_add, (4) poll query-pci, rolling back on failure.
+// A container guest takes slot want when it is above zero; a VM the first free.
+func (m *Manager) HotPlugENIAt(ctx context.Context, instance *VM, eniID, mac, subnetID string, want int) (HotPlugENIResult, error) {
 	if instance == nil {
 		return HotPlugENIResult{}, ErrInstanceNotFound
 	}
 	if status := m.Status(instance); status != StateRunning {
 		return HotPlugENIResult{}, fmt.Errorf("%w: cannot hot-plug ENI on instance %s in state %s",
 			ErrInvalidTransition, instance.ID, status)
+	}
+	if isContainer(instance) {
+		return m.hotPlugContainerENI(ctx, instance, eniID, mac, subnetID, want)
 	}
 	if instance.QMPClient == nil {
 		return HotPlugENIResult{}, fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)
@@ -58,8 +61,8 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 	// the lock to include the hot-plugged ENI's tap in NetworkIn/Out.
 	defer refreshTelemetryMeta(instance)
 
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if existing, ok := instance.ENIRequests.AttachedByENIID[eniID]; ok {
 		// Idempotent re-attach against the same instance is a noop —
@@ -89,8 +92,8 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 	// how its NIC arrived.
 	queues := NICQueues(instance.Config.CPUCount)
 
-	// Step 1: tap device + OVS port on br-int (carries OVN iface-id binding).
-	if err := m.setupENITap(instance.ID, eniID, mac, queues); err != nil {
+	// Step 1: tap on br-imds and its datapath; the patch carries the iface-id.
+	if err := m.setupENITap(instance.ID, eniID, mac, subnetID, queues); err != nil {
 		m.releaseSlotLocked(instance, eniID, slot)
 		return HotPlugENIResult{}, fmt.Errorf("tap/ovs setup: %w", err)
 	}
@@ -163,6 +166,9 @@ func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string
 		return fmt.Errorf("%w: cannot hot-unplug ENI from instance %s in state %s",
 			ErrInvalidTransition, instance.ID, status)
 	}
+	if isContainer(instance) {
+		return m.hotUnplugContainerENI(ctx, instance, eniID, holds)
+	}
 	if instance.QMPClient == nil {
 		return fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)
 	}
@@ -171,8 +177,8 @@ func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string
 	// the lock to drop the detached ENI's tap from NetworkIn/Out.
 	defer refreshTelemetryMeta(instance)
 
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if holds != nil && !holds() {
 		return fmt.Errorf("%w: %s", ErrENIAttachmentChanged, eniID)
@@ -223,7 +229,7 @@ func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string
 }
 
 // releaseSlotLocked returns slot to the free-list and clears the
-// AttachedByENIID entry. Caller must hold instance.ENIRequests.Mu.
+// AttachedByENIID entry. Caller must hold instance.ENIRequests lock.
 func (m *Manager) releaseSlotLocked(instance *VM, eniID string, slot int) {
 	delete(instance.ENIRequests.AttachedByENIID, eniID)
 	instance.ENIRequests.AvailableSlots = append(instance.ENIRequests.AvailableSlots, slot)
@@ -277,28 +283,21 @@ func SetHotPlugTestSeams(factory func(*VM) DeviceController, sleep func(time.Dur
 	}
 }
 
-// setupENITap creates the tap on br-int and wires the OVS port carrying the
-// OVN binding (iface-id) and attached MAC, via the shared NetworkPlumber. A
-// nil plumber (unit-test managers) is a noop, mirroring setupExtraENINICs.
-func (m *Manager) setupENITap(instanceID, eniID, mac string, queues int) error {
+// setupENITap puts the ENI's tap on br-imds and installs its datapath. A nil
+// plumber (unit-test managers) is a noop, mirroring setupExtraENINICs.
+func (m *Manager) setupENITap(instanceID, eniID, mac, subnetID string, queues int) error {
 	if m.deps.NetworkPlumber == nil {
 		return nil
 	}
-	spec := VPCTapSpec(eniID, mac, queues, m.deps.GuestMTU)
-	if err := m.deps.NetworkPlumber.SetupTap(spec); err != nil {
-		return fmt.Errorf("setup tap %s for eni %s on instance %s: %w", spec.Name, eniID, instanceID, err)
-	}
-	return nil
+	spec := IMDSTapSpec(eniID, queues, m.deps.GuestMTU)
+	return m.setupHotENITap(instanceID, eniID, mac, subnetID, m.deps.NetworkPlumber.SetupTap, spec)
 }
 
-// cleanupENITap removes the tap and its OVS port. Idempotent (CleanupTap
-// tolerates already-absent state); a nil plumber is a noop. Failures are
-// logged, not returned — rollback/detach must make best-effort progress.
+// cleanupENITap removes the ENI's datapath and tap. Idempotent; a nil plumber
+// is a noop. Failures are logged, not returned: rollback and detach must make
+// best-effort progress.
 func (m *Manager) cleanupENITap(instanceID, eniID, tapName string) {
-	if m.deps.NetworkPlumber == nil {
-		return
-	}
-	if err := m.deps.NetworkPlumber.CleanupTap(tapName); err != nil {
+	if err := m.teardownENITap(eniID, tapName); err != nil {
 		slog.Warn("ENI hot-plug tap cleanup failed",
 			"instanceId", instanceID, "eniId", eniID, "tap", tapName, "err", err)
 	}

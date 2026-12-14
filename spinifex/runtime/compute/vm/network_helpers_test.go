@@ -232,8 +232,8 @@ func TestVPCTapSpec(t *testing.T) {
 	}
 }
 
-func TestIMDSPrimaryTapSpec(t *testing.T) {
-	got := IMDSPrimaryTapSpec("eni-abc123", 4, 1442)
+func TestIMDSTapSpec(t *testing.T) {
+	got := IMDSTapSpec("eni-abc123", 4, 1442)
 	want := TapSpec{
 		Name:   "tapabc123",
 		Bridge: IMDSBridgeName,
@@ -241,14 +241,14 @@ func TestIMDSPrimaryTapSpec(t *testing.T) {
 		MTU:    1442,
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("IMDSPrimaryTapSpec = %+v, want %+v", got, want)
+		t.Errorf("IMDSTapSpec = %+v, want %+v", got, want)
 	}
 	// The primary tap carries no OVN binding — the patch's br-int end does.
 	if got.ExternalIDs != nil {
-		t.Errorf("IMDSPrimaryTapSpec must carry no external_ids, got %v", got.ExternalIDs)
+		t.Errorf("IMDSTapSpec must carry no external_ids, got %v", got.ExternalIDs)
 	}
 	if got.Bridge == "br-int" {
-		t.Error("IMDSPrimaryTapSpec must not place the primary tap on br-int")
+		t.Error("IMDSTapSpec must not place the primary tap on br-int")
 	}
 }
 

@@ -18,7 +18,7 @@ tags:
 
 ## Overview
 
-Spinifex implements **82 operations** in the IAM `2010-05-08` API model.
+Spinifex implements **83 operations** in the IAM `2010-05-08` API model.
 
 ### Operations
 
@@ -103,6 +103,7 @@ Spinifex implements **82 operations** in the IAM `2010-05-08` API model.
 | `UntagUser` |
 | `UpdateAccessKey` |
 | `UpdateAssumeRolePolicy` |
+| `UpdateOpenIDConnectProviderThumbprint` |
 | `UpdateRole` |
 | `UpdateRoleDescription` |
 | `UpdateUser` |

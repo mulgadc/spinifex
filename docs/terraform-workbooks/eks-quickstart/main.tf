@@ -54,6 +54,12 @@ variable "k8s_version" {
   description = "Kubernetes minor version for the control plane and workers"
 }
 
+variable "ami_type" {
+  type        = string
+  default     = "AL2_x86_64"
+  description = "Node AMI type. Must match the instance type architecture: AL2_ARM_64 for a Graviton (t4g) type."
+}
+
 variable "instance_type" {
   type    = string
   default = "t3.medium"
@@ -296,7 +302,7 @@ resource "aws_eks_node_group" "default" {
   }
 
   instance_types = [var.instance_type]
-  ami_type       = "AL2_x86_64"
+  ami_type       = var.ami_type
 
   depends_on = [
     aws_iam_role_policy_attachment.node_worker,

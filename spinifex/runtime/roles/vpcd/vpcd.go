@@ -657,6 +657,9 @@ func launchService(cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("construct IMDS service: %w", err)
 	}
+	if cfg.Cluster != nil {
+		imdsSvc.ServeBindRequests(cfg.Cluster.Node, host.IMDSEndpointName)
+	}
 	endpoints, err := setupEndpointProxy(cfg, js, imdsSvc, grant)
 	if err != nil {
 		return err
@@ -711,6 +714,9 @@ func launchService(cfg *Config) error {
 		GatewayMTU:    topology.GatewayMTU(cfg.UnderlayMTU, cfg.IPSecEnabled),
 		NexthopSeed: func(ctx context.Context, lrpName, nexthopIP string) error {
 			return host.SeedNexthopMAC(ctx, host.NewExecRunner(), cfg.OVNNBAddr, lrpName, nexthopIP)
+		},
+		NexthopClear: func(ctx context.Context, lrpName string) error {
+			return host.ClearNexthopMAC(ctx, host.NewExecRunner(), cfg.OVNNBAddr, lrpName)
 		},
 	})
 	if err != nil {

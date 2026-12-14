@@ -80,6 +80,9 @@ type IGWManagerConfig struct {
 	// upstream nexthop, removing the dependency on lazy dynamic ARP. Optional;
 	// nil skips seeding.
 	NexthopSeed func(ctx context.Context, lrpName, nexthopIP string) error
+	// NexthopClear removes the static MAC bindings NexthopSeed wrote for the
+	// gateway LRP. Optional; nil skips the removal.
+	NexthopClear func(ctx context.Context, lrpName string) error
 	// GatewayMTU is written to the gateway LRP's gateway_mtu option so OVN
 	// emits ICMP frag-needed for oversized packets. 0 = do not manage the option.
 	GatewayMTU int
@@ -96,6 +99,7 @@ type igwManager struct {
 	barrier       FlowsBarrier
 	routedIngress *RoutedIngressHooks
 	nexthopSeed   func(ctx context.Context, lrpName, nexthopIP string) error
+	nexthopClear  func(ctx context.Context, lrpName string) error
 	gatewayMTU    int
 }
 
@@ -130,6 +134,7 @@ func NewIGWManager(cfg IGWManagerConfig) (IGWManager, error) {
 		barrier:       barrier,
 		routedIngress: cfg.RoutedIngress,
 		nexthopSeed:   cfg.NexthopSeed,
+		nexthopClear:  cfg.NexthopClear,
 		gatewayMTU:    cfg.GatewayMTU,
 	}, nil
 }
@@ -244,7 +249,9 @@ func (m *igwManager) AttachIGW(ctx context.Context, spec IGWSpec) error {
 		return fmt.Errorf("add default route on %s: %w", routerName, err)
 	}
 
-	if m.nexthopSeed != nil && m.gatewayOwnsNAT() && wanNexthop != "" {
+	// Seed in every mode: in distributed mode the gateway LRP is link-local, and
+	// some LAN routers ignore ARP from it. The link-local nexthop needs no seed.
+	if m.nexthopSeed != nil && wanNexthop != "" && wanNexthop != linkLocalGatewayNexthop {
 		if err := m.nexthopSeed(ctx, gwPortName, wanNexthop); err != nil {
 			// Routed mode's nexthop is host-local, so nothing answers an ARP for
 			// it and the seed is the only way egress ever resolves.
@@ -269,13 +276,9 @@ func (m *igwManager) AttachIGW(ctx context.Context, spec IGWSpec) error {
 		slog.Warn("external: no chassis configured — gateway port has no chassis binding, external traffic will not flow",
 			"vpc_id", spec.VPCID, "gw_port", gwPortName)
 	}
-	for i, chassis := range m.chassis {
-		priority := max(20-(i*5), 1)
-		if err := m.ovn.SetGatewayChassis(ctx, gwPortName, chassis, priority); err != nil {
-			slog.Warn("external: failed to set gateway chassis",
-				"gw_port", gwPortName, "chassis", chassis, "priority", priority, "err", err)
-		}
-	}
+	// Gateway_Chassis rows are written only by the lease holder's reconcile pass,
+	// which binds the port before it confirms the attachment; a second writer
+	// here could restore an order that pass had replaced.
 
 	slog.Info("external: attached internet gateway",
 		"vpc_id", spec.VPCID,
@@ -522,6 +525,14 @@ func (m *igwManager) DetachIGW(ctx context.Context, vpcID string) error {
 		slog.Warn("external: get router for NAT cleanup failed", "router", routerName, "err", err)
 	}
 
+	// Static_MAC_Binding is a root table, so deleting the port leaves its rows.
+	// Clear them while the port still marks the attachment, so a reattach that
+	// runs after the port deletes keeps its new binding.
+	if m.nexthopClear != nil {
+		if err := m.nexthopClear(ctx, gwPortName); err != nil {
+			slog.Warn("external: clear nexthop MAC bindings failed", "port", gwPortName, "err", err)
+		}
+	}
 	if err := m.ovn.DeleteLogicalSwitchPort(ctx, extSwitchName, switchGWPortName); err != nil {
 		slog.Warn("external: delete switch gateway port failed", "port", switchGWPortName, "err", err)
 	}

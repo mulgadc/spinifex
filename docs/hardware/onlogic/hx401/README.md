@@ -56,8 +56,8 @@ Single-node removes the distributed-storage guarantees of a multi-node cluster �
 | Service | Role |
 |---|---|
 | **EC2** | Guest instances on the host NVMe; no spread placement groups on a single node |
-| **EBS (Viperblock)** | Local NVMe-backed block volumes per instance, surviving termination independently when `delete_on_termination = false` |
-| **S3 (Predastore)** | RS(1,0) single-node object storage — no erasure-coding overhead, no distributed redundancy |
+| **EBS volumes, backed by Viperblock** | Local NVMe-backed block volumes per instance, surviving termination independently when `delete_on_termination = false` |
+| **S3-compatible storage (Predastore)** | RS(1,0) single-node object storage — no erasure-coding overhead, no distributed redundancy |
 | **VPC (OVN)** | Standalone OVN northbound/southbound databases on the node itself |
 
 ## Prerequisites

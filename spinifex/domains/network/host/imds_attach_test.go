@@ -113,11 +113,16 @@ func TestInstallIMDSDatapath(t *testing.T) {
 	// Both forward (priority=100, from installTapPatch) and demux (priority=200,
 	// from installIMDSTapFlows) flows must survive the shared-cookie clear.
 	forward := "ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=100,in_port=" + d.Tap + ",actions=output:" + d.PatchIMDS
-	demux := "ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Tap + ",ip,nw_dst=" + imdsMetaAddr + ",actions=mod_dl_dst:" + d.EndpointMAC + ",output:" + d.Endpoint
+	demux := "ovs-ofctl add-flow " + IMDSBridge + " cookie=" + cookie + ",table=0,priority=200,in_port=" + d.Tap + ",tcp,nw_dst=" + imdsMetaAddr + ",tp_dst=80,actions=mod_dl_dst:" + d.EndpointMAC + ",output:" + d.Endpoint
 	for _, w := range []string{forward, demux} {
 		if !s.called(w) {
 			t.Errorf("missing flow after shared-cookie clear:\n  %q\ncalls: %v", w, s.calls)
 		}
+	}
+	// The drift check expects this many flows; a mismatch repairs an intact
+	// datapath forever or misses a lost one.
+	if n := countCalls(s.calls, "ovs-ofctl add-flow "+IMDSBridge+" cookie="+cookie); n != IMDSTapFlowCount {
+		t.Errorf("install added %d flows, IMDSTapFlowCount = %d", n, IMDSTapFlowCount)
 	}
 }
 

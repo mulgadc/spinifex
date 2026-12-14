@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+// workerResolvConf points a worker, and CoreDNS on it, at the VPC DNS shim on
+// the worker's own interface, so pods resolve VPC-private names as on AWS.
+const workerResolvConf = "nameserver 169.254.169.253"
+
 // agentUserDataInput is the input shape for buildAgentUserData. ServerURL is the
 // cluster's published apiserver endpoint (the NLB front-end, https://<ip>:443),
 // the K3s join target reachable from the customer VPC under the Set-B topology;
@@ -38,6 +42,9 @@ type agentUserDataInput struct {
 	// set from the owning NodegroupRecord (see gpuFieldsForInstanceTypes).
 	GPUEnabled bool
 	GPUVendor  string
+
+	// VPCResolver selects workerResolvConf over the public k3sResolvConf.
+	VPCResolver bool
 }
 
 // registryGateways returns the gateway host[:port] endpoints a worker may dial, in
@@ -188,8 +195,11 @@ func buildAgentUserData(in agentUserDataInput) string {
 	// bootcmd (not write_files): /etc/resolv.conf is a dangling symlink on Alpine; see buildK3sUserData.
 	buf.WriteString("bootcmd:\n")
 	buf.WriteString("  - rm -f " + k3sResolvConfPath + "\n")
-	fmt.Fprintf(&buf, "  - printf '%s\\n' > %s\n",
-		strings.ReplaceAll(k3sResolvConf, "\n", "\\n"), k3sResolvConfPath)
+	resolv := strings.ReplaceAll(k3sResolvConf, "\n", "\\n")
+	if in.VPCResolver {
+		resolv = workerResolvConf
+	}
+	fmt.Fprintf(&buf, "  - printf '%s\\n' > %s\n", resolv, k3sResolvConfPath)
 
 	buf.WriteString("write_files:\n")
 	for _, f := range files {

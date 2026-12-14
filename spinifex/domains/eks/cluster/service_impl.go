@@ -66,6 +66,10 @@ type EKSServiceDeps struct {
 	// default node group type and a new cluster's control-plane architecture.
 	HostArchitecture string
 
+	// VPCResolver is true when guests have the VPC DNS shim at 169.254.169.253;
+	// workers then resolve through it, otherwise through public resolvers.
+	VPCResolver bool
+
 	// RegistryHosts returns every gateway's ECR registry host:port as it appears
 	// in a repositoryUri, local node first. Nil means only the parity name.
 	RegistryHosts func() []string

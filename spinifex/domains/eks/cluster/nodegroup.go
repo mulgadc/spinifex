@@ -693,6 +693,7 @@ func (s *EKSServiceImpl) launchOneWorker(ctx context.Context, rec *NodegroupReco
 		RegistryHosts: registryHosts,
 		GPUEnabled:    rec.GPUEnabled,
 		GPUVendor:     rec.GPUVendor,
+		VPCResolver:   s.deps.VPCResolver,
 	})
 	runInput := &ec2.RunInstancesInput{
 		ImageId:          aws.String(amiID),

@@ -153,3 +153,31 @@ func TestBuildAgentUserData_NonGPUSignalsNodegroupOnly(t *testing.T) {
 		t.Errorf("nodegroup label must not ride the no-op K3S_NODE_LABEL env, got:\n%s", got)
 	}
 }
+
+func TestBuildAgentUserData_UsesVPCResolver(t *testing.T) {
+	t.Parallel()
+	in := baseTestInput()
+	in.VPCResolver = true
+	got := buildAgentUserData(in)
+
+	if !strings.Contains(got, "  - printf 'nameserver 169.254.169.253\\n' > /etc/resolv.conf\n") {
+		t.Errorf("worker must write the VPC resolver to /etc/resolv.conf in bootcmd, got:\n%s", got)
+	}
+	for _, public := range []string{"1.1.1.1", "8.8.8.8"} {
+		if strings.Contains(got, public) {
+			t.Errorf("worker user-data must not name public resolver %s, got:\n%s", public, got)
+		}
+	}
+}
+
+func TestBuildAgentUserData_NoVPCResolverKeepsPublicResolvers(t *testing.T) {
+	t.Parallel()
+	got := buildAgentUserData(baseTestInput())
+
+	if !strings.Contains(got, "  - printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf\n") {
+		t.Errorf("without the VPC DNS shim the worker must keep the public resolvers, got:\n%s", got)
+	}
+	if strings.Contains(got, "169.254.169.253") {
+		t.Errorf("without the VPC DNS shim the worker must not name 169.254.169.253, got:\n%s", got)
+	}
+}

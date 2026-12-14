@@ -300,7 +300,7 @@ func TestUsageConsumer_Run_UnknownModelStillRecordsTokensCostUnknown(t *testing.
 
 // TestUsageConsumer_Run_OverlongModelIDRecordIsDropped covers a record whose
 // model ID is too long to be a KV key. The consumer drops it, keeps its NATS
-// connection, and meters the records after it.
+// connection, and meters the records after it, one just over the API bound.
 func TestUsageConsumer_Run_OverlongModelIDRecordIsDropped(t *testing.T) {
 	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
@@ -313,8 +313,10 @@ func TestUsageConsumer_Run_OverlongModelIDRecordIsDropped(t *testing.T) {
 	require.NoError(t, err)
 
 	now := time.Now()
+	legacyModelID := strings.Repeat("b", MaxModelIDLength+1)
 	for _, rec := range []InvocationRecord{
 		{RequestID: "req-overlong", AccountID: usageTestAccountA, ModelID: strings.Repeat("a", 3500), Operation: OperationConverse, Timestamp: now},
+		{RequestID: "req-legacy", AccountID: usageTestAccountA, ModelID: legacyModelID, Operation: OperationConverse, Timestamp: now},
 		{RequestID: "req-after", AccountID: usageTestAccountA, ModelID: usageTestSelfHostModelID, Operation: OperationConverse, Timestamp: now, InputTokens: 3},
 	} {
 		payload, err := json.Marshal(rec)
@@ -340,7 +342,14 @@ func TestUsageConsumer_Run_OverlongModelIDRecordIsDropped(t *testing.T) {
 	require.NoError(t, err)
 	keys, err := kvstore.Keys(ctx, kv)
 	require.NoError(t, err)
-	assert.Equal(t, []string{usageKey(usageTestAccountA, usageTestSelfHostModelID, period)}, keys)
+	assert.ElementsMatch(t, []string{
+		usageKey(usageTestAccountA, legacyModelID, period),
+		usageKey(usageTestAccountA, usageTestSelfHostModelID, period),
+	}, keys)
+	legacy, ok, err := usage.Get(ctx, usageTestAccountA, legacyModelID, period)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.EqualValues(t, 1, legacy.RequestCount, "a record from before the bound with a writable key is still metered")
 }
 
 // TestBillingPeriod_MonthlyFormat pins the period key shape, since

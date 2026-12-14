@@ -50,6 +50,15 @@ func billingPeriod(t time.Time) string {
 	return t.UTC().Format("2006-01")
 }
 
+// MaxModelIDLength is the AWS bound on a bedrock-runtime modelId and a
+// RetrieveAndGenerate modelArn. It counts bytes; a longer non-ASCII ID also
+// fails the AWS pattern.
+const MaxModelIDLength = 2048
+
+// maxUsageKeyLen keeps a usage put's command line, with its subject prefix,
+// reply inbox and sizes, inside the NATS server's 4,096-byte limit.
+const maxUsageKeyLen = 3072
+
 // usageKey returns the KV key for accountID's modelID usage in period.
 // modelID is base64url-encoded via weightsKey (defined in weights.go, same
 // package) since model IDs contain ':', which NATS rejects in a KV key.
@@ -303,6 +312,16 @@ func (c *UsageConsumer) apply(ctx context.Context, msg jetstream.Msg) {
 		slog.Error("bedrock: usage metering consumer: undecodable record, dropping", "err", err)
 		if ackErr := msg.Ack(); ackErr != nil {
 			slog.Error("bedrock: usage metering consumer: ack failed", "err", ackErr)
+		}
+		return
+	}
+
+	// The API refuses such a model ID; a record from before that bound would
+	// make NATS close the connection when its counter is written.
+	if keyLen := len(usageKey(rec.AccountID, rec.ModelID, billingPeriod(rec.Timestamp))); keyLen > maxUsageKeyLen {
+		slog.Error("bedrock: usage metering consumer: usage key too long, dropping", "request_id", rec.RequestID, "key_bytes", keyLen)
+		if ackErr := msg.Ack(); ackErr != nil {
+			slog.Error("bedrock: usage metering consumer: ack failed", "request_id", rec.RequestID, "err", ackErr)
 		}
 		return
 	}

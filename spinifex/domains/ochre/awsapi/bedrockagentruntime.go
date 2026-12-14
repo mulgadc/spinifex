@@ -21,6 +21,22 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
 )
 
+// checkModelArnLength refuses a RetrieveAndGenerate modelArn over the AWS
+// bound. A body that does not decode is left to the handler to refuse.
+func checkModelArnLength(body []byte) error {
+	var in struct {
+		Config struct {
+			KB struct {
+				ModelArn string `json:"modelArn"`
+			} `json:"knowledgeBaseConfiguration"`
+		} `json:"retrieveAndGenerateConfiguration"`
+	}
+	if json.Unmarshal(body, &in) == nil && len(in.Config.KB.ModelArn) > ochre.MaxModelIDLength {
+		return errors.New(awserrors.ErrorValidationException)
+	}
+	return nil
+}
+
 // converseFn is ochre.Converse partially applied over the request's
 // resolved dependencies (credential/endpoint/access/provisioned/guardrail
 // resolvers), so a route handler needs only this one parameter to reach the
@@ -116,6 +132,9 @@ func (d Deps) bedrockAgentRuntime(w http.ResponseWriter, inv dispatch.Invocation
 	}
 
 	if action == "RetrieveAndGenerate" {
+		if err := checkModelArnLength(body); err != nil {
+			return err
+		}
 		if err := d.checkRPM(accountID); err != nil {
 			return err
 		}

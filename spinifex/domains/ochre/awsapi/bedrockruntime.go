@@ -81,6 +81,9 @@ func (d Deps) bedrockRuntime(w http.ResponseWriter, inv dispatch.Invocation) err
 		slog.DebugContext(r.Context(), "bedrock-runtime: no route for request", "method", r.Method, "path", r.URL.Path)
 		return errors.New(awserrors.ErrorInvalidAction)
 	}
+	if action != "ApplyGuardrail" && len(params[0]) > ochre.MaxModelIDLength {
+		return errors.New(awserrors.ErrorValidationException)
+	}
 
 	// Hoisted above the policy check because the resolver builds ARNs from it.
 	accountID := inv.AccountID

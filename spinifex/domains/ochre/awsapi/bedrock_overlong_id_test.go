@@ -57,20 +57,41 @@ func TestBedrockRuntimeRequest_OverlongModelIDKeepsNATSConnected(t *testing.T) {
 		Logging:  logging,
 	}, region: "ap-southeast-2"}
 
-	for _, suffix := range []string{"converse", "invoke", "converse-stream", "invoke-with-response-stream"} {
-		err := gw.BedrockRuntime_Request(httptest.NewRecorder(), requestForAccount(account, http.MethodPost, "/model/"+overlongID+"/"+suffix, body))
-		assert.EqualError(t, err, "ValidationException", suffix)
+	for _, modelID := range []string{overlongID, strings.Repeat("b", ochre.MaxModelIDLength+1)} {
+		for _, suffix := range []string{"converse", "invoke", "converse-stream", "invoke-with-response-stream"} {
+			err := gw.BedrockRuntime_Request(httptest.NewRecorder(), requestForAccount(account, http.MethodPost, "/model/"+modelID+"/"+suffix, body))
+			assert.EqualError(t, err, "ValidationException", "%s with a %d-byte model ID", suffix, len(modelID))
+		}
 	}
 
-	// The control request is recorded after the four above, so once its
-	// counter exists the consumer has seen every earlier record.
-	err = gw.BedrockRuntime_Request(httptest.NewRecorder(), requestForAccount(account, http.MethodPost, "/model/unknown.model-v1:0/converse", body))
+	// The control request, at the bound, is recorded after the ones above, so
+	// once its counter exists the consumer has seen every earlier record.
+	err = gw.BedrockRuntime_Request(httptest.NewRecorder(), requestForAccount(account, http.MethodPost, "/model/"+strings.Repeat("c", ochre.MaxModelIDLength)+"/converse", body))
 	require.EqualError(t, err, "ResourceNotFoundException")
 	require.Eventually(t, func() bool {
 		return nc.Status() != nats.CONNECTED || usageKeyCount(ctx, js) > 0
 	}, 15*time.Second, 25*time.Millisecond)
 	require.Equal(t, nats.CONNECTED, nc.Status(), "last error: %v", nc.LastError())
 	require.Equal(t, 1, usageKeyCount(ctx, js), "only the control request is metered")
+
+	stream, err := js.Stream(ctx, ochre.InvocationStreamName)
+	require.NoError(t, err)
+	info, err := stream.Info(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, info.State.Msgs, "refused requests publish no invocation record")
+}
+
+// quotaSpy fails the test when a quota check runs.
+type quotaSpy struct{ t *testing.T }
+
+func (q quotaSpy) CheckBedrockRPM(string) error {
+	q.t.Error("RPM quota checked for a request refused at validation")
+	return nil
+}
+
+func (q quotaSpy) CheckBedrockTokens(context.Context, string) error {
+	q.t.Error("token quota checked for a request refused at validation")
+	return nil
 }
 
 func TestBedrockAgentRuntimeRequest_RetrieveAndGenerate_OverlongModelArnReturnsValidationException(t *testing.T) {
@@ -79,6 +100,7 @@ func TestBedrockAgentRuntimeRequest_RetrieveAndGenerate_OverlongModelArnReturnsV
 		Results: []ochrevector.QueryResult{{Chunk: "the dragon lives in a cave", SourceKey: "docs/a.txt", Score: 0.9}},
 	}}
 	gw := newBedrockAgentRuntimeRequestGateway(t, vector, ts.URL)
+	gw.Quota = quotaSpy{t}
 	newTestKnowledgeBaseRecord(t, gw, "kb-1", "idx-1")
 
 	body := `{

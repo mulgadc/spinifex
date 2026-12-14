@@ -29,12 +29,13 @@ type stubENI struct {
 	attachErr    error
 	attachedID   string // returned with attachErr when the attach itself landed
 	releaseErr   error
-	// attachGate, when set, holds Attach until it closes; attachEntered is told first.
-	attachGate    chan struct{}
-	attachEntered chan struct{}
 	lastSubnet   string
 	lastSGs      []string
 	released     []string
+
+	// attachGate, when set, holds Attach until it closes; attachEntered is told first.
+	attachGate    chan struct{}
+	attachEntered chan struct{}
 }
 
 func (s *stubENI) Allocate(_ context.Context, _, subnetID string, sgs []*string) (eniAllocation, error) {

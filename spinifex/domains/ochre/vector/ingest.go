@@ -170,6 +170,9 @@ func (s *IngestService) ReconcileFromSource(ctx context.Context, accountID, inde
 // JobStore write in this method uses ctx, not runCtx, so the terminal write
 // recording a stop is never itself blocked by the cancellation it records.
 func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
+	if job.AccountID == "" {
+		return errors.New("ochrevector: ingest needs the job account to check the source bucket owner")
+	}
 	if err := s.Jobs.SetState(ctx, job.AccountID, job.ID, JobStateRunning); err != nil {
 		return err
 	}
@@ -181,7 +184,7 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 		cancel()
 	}()
 
-	keys, err := s.listObjectKeys(runCtx, job.Source)
+	keys, err := s.listObjectKeys(runCtx, job.AccountID, job.Source)
 	if err != nil {
 		if runCtx.Err() != nil {
 			return s.stopJobRecord(ctx, job, 0, 0, nil)
@@ -364,7 +367,11 @@ func (e *ingestDocError) Unwrap() error { return e.err }
 
 // ingestObject reads, chunks, embeds and replaces one source object's rows.
 func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, key string, source SourceSpec) *ingestDocError {
-	obj, err := s.Store.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(source.Bucket), Key: aws.String(key)})
+	obj, err := s.Store.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:              aws.String(source.Bucket),
+		Key:                 aws.String(key),
+		ExpectedBucketOwner: aws.String(accountID),
+	})
 	if err != nil {
 		return &ingestDocError{err: fmt.Errorf("get object: %w", err)}
 	}
@@ -471,17 +478,19 @@ func rowMetadata(source SourceSpec, key string) map[string]any {
 	return meta
 }
 
-// listObjectKeys pages through job.Source's bucket/prefix via
-// ContinuationToken, returning every object key found.
-func (s *IngestService) listObjectKeys(ctx context.Context, source SourceSpec) ([]string, error) {
+// listObjectKeys pages through source's bucket/prefix via ContinuationToken.
+// The platform key can read every bucket, so each page names accountID as
+// the expected owner and the store refuses a bucket of another account.
+func (s *IngestService) listObjectKeys(ctx context.Context, accountID string, source SourceSpec) ([]string, error) {
 	var keys []string
 	var token *string
 	for {
 		out, err := s.Store.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:            aws.String(source.Bucket),
-			Prefix:            aws.String(source.Prefix),
-			MaxKeys:           aws.Int64(ingestListPageSize),
-			ContinuationToken: token,
+			Bucket:              aws.String(source.Bucket),
+			Prefix:              aws.String(source.Prefix),
+			MaxKeys:             aws.Int64(ingestListPageSize),
+			ContinuationToken:   token,
+			ExpectedBucketOwner: aws.String(accountID),
 		})
 		if err != nil {
 			return nil, err

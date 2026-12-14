@@ -228,6 +228,7 @@ func TestDetachVolume_RefusesWhileAFencedRestartHoldsItsClaim(t *testing.T) {
 // lands just after StartInstances moved the guest to pending.
 type startWinsAllocate struct {
 	*fakeResourceController
+
 	onAllocate func()
 }
 

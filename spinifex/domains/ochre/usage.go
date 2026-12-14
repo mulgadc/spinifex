@@ -55,9 +55,9 @@ func billingPeriod(t time.Time) string {
 // fails the AWS pattern.
 const MaxModelIDLength = 2048
 
-// maxUsageKeyLen keeps a usage put's command line, with its subject prefix,
-// reply inbox and sizes, inside the NATS server's 4,096-byte limit.
-const maxUsageKeyLen = 3072
+// maxUsageKeyLen keeps a usage put's command line inside the NATS server's
+// 4,096-byte limit, with room for the subject prefix, reply inbox and sizes.
+const maxUsageKeyLen = 3584
 
 // usageKey returns the KV key for accountID's modelID usage in period.
 // modelID is base64url-encoded via weightsKey (defined in weights.go, same

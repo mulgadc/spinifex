@@ -57,7 +57,7 @@ func TestBedrockRuntimeRequest_OverlongModelIDKeepsNATSConnected(t *testing.T) {
 		Logging:  logging,
 	}, region: "ap-southeast-2"}
 
-	for _, modelID := range []string{overlongID, strings.Repeat("b", ochre.MaxModelIDLength+1)} {
+	for _, modelID := range []string{overlongID, strings.Repeat("b", 2049)} {
 		for _, suffix := range []string{"converse", "invoke", "converse-stream", "invoke-with-response-stream"} {
 			err := gw.BedrockRuntime_Request(httptest.NewRecorder(), requestForAccount(account, http.MethodPost, "/model/"+modelID+"/"+suffix, body))
 			assert.EqualError(t, err, "ValidationException", "%s with a %d-byte model ID", suffix, len(modelID))
@@ -66,7 +66,7 @@ func TestBedrockRuntimeRequest_OverlongModelIDKeepsNATSConnected(t *testing.T) {
 
 	// The control request, at the bound, is recorded after the ones above, so
 	// once its counter exists the consumer has seen every earlier record.
-	err = gw.BedrockRuntime_Request(httptest.NewRecorder(), requestForAccount(account, http.MethodPost, "/model/"+strings.Repeat("c", ochre.MaxModelIDLength)+"/converse", body))
+	err = gw.BedrockRuntime_Request(httptest.NewRecorder(), requestForAccount(account, http.MethodPost, "/model/"+strings.Repeat("c", 2048)+"/converse", body))
 	require.EqualError(t, err, "ResourceNotFoundException")
 	require.Eventually(t, func() bool {
 		return nc.Status() != nats.CONNECTED || usageKeyCount(ctx, js) > 0
@@ -95,6 +95,16 @@ func (q quotaSpy) CheckBedrockTokens(context.Context, string) error {
 }
 
 func TestBedrockAgentRuntimeRequest_RetrieveAndGenerate_OverlongModelArnReturnsValidationException(t *testing.T) {
+	const prefix = "arn:aws:bedrock:us-east-1::foundation-model/"
+	for _, modelArn := range []string{prefix + overlongID, prefix + strings.Repeat("a", 2049-len(prefix))} {
+		require.EqualError(t, retrieveAndGenerateWithModelArn(t, modelArn), "ValidationException", "%d-byte modelArn", len(modelArn))
+	}
+}
+
+// retrieveAndGenerateWithModelArn sends RetrieveAndGenerate against a ready
+// knowledge base, failing the test if a quota check runs.
+func retrieveAndGenerateWithModelArn(t *testing.T, modelArn string) error {
+	t.Helper()
 	ts := newVLLMStub(t)
 	vector := &fakeBedrockAgentVectorService{queryResp: ochrevector.QueryResponse{
 		Results: []ochrevector.QueryResult{{Chunk: "the dragon lives in a cave", SourceKey: "docs/a.txt", Score: 0.9}},
@@ -109,10 +119,10 @@ func TestBedrockAgentRuntimeRequest_RetrieveAndGenerate_OverlongModelArnReturnsV
 			"type": "KNOWLEDGE_BASE",
 			"knowledgeBaseConfiguration": {
 				"knowledgeBaseId": "kb-1",
-				"modelArn": "arn:aws:bedrock:us-east-1::foundation-model/` + overlongID + `"
+				"modelArn": "` + modelArn + `"
 			}
 		}
 	}`
 	req := bedrockAgentRuntimeRequestWithAccount(http.MethodPost, "/retrieveAndGenerate", body)
-	require.EqualError(t, gw.BedrockAgentRuntime_Request(httptest.NewRecorder(), req), "ValidationException")
+	return gw.BedrockAgentRuntime_Request(httptest.NewRecorder(), req)
 }

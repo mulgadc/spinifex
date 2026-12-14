@@ -109,7 +109,13 @@ func TestPrepareRunInstances_AMILookupErrorClass(t *testing.T) {
 			}, testRootAccount, "")
 
 			require.Error(t, err)
-			assert.Equal(t, tc.want, err.Error())
+			code, message, ok := awserrors.ResolveErrorDetail(err)
+			require.True(t, ok, "unresolvable error: %v", err)
+			assert.Equal(t, tc.want, code)
+			assert.Equal(t, tc.want == awserrors.ErrorServerInternal, ebsmetadata.IsAMIReadError(err),
+				"only a read or decode failure carries the AMI read reason")
+			assert.NotContains(t, message, "InternalError", "the store's error stays in the node log")
+			assert.NotContains(t, message, "invalid character", "the decode error stays in the node log")
 		})
 	}
 }

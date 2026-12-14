@@ -225,6 +225,23 @@ func (a AMI) UnavailableError(imageID string) error {
 	return awserrors.Errorf(awserrors.ErrorInvalidAMIIDUnavailable, "The image '%s' is %s, not available.", imageID, a.State)
 }
 
+// amiReadFailedMessage is the fixed, client-safe reason for an AMI document a
+// node cannot read or decode. Placement matches it after the reply crosses NATS.
+const amiReadFailedMessage = "The image metadata could not be read. Retry your request."
+
+// AMIReadError is the ServerInternal answer for an AMI document a node cannot
+// read or decode.
+func AMIReadError() error {
+	return awserrors.Errorf(awserrors.ErrorServerInternal, "%s", amiReadFailedMessage)
+}
+
+// IsAMIReadError reports whether err carries exactly the AMIReadError code and
+// message, as rebuilt from a node's encoded reply.
+func IsAMIReadError(err error) bool {
+	code, message, ok := awserrors.ResolveErrorDetail(err)
+	return ok && code == awserrors.ErrorServerInternal && message == amiReadFailedMessage
+}
+
 // UEFIDataRef names an image's UEFI variable store object and the firmware it
 // was written under, so a launch can check the firmware without reading it.
 type UEFIDataRef struct {

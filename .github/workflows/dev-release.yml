@@ -21,11 +21,12 @@ on:
 permissions:
   contents: read
 
-# One run at a time, and a running build is never cancelled. GitHub keeps only
-# the newest pending run, so a burst of merges still publishes the newest commit.
+# One run at a time, and no run is cancelled, running or pending: each push to
+# dev publishes in order, so the newest commit publishes last.
 concurrency:
   group: dev-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   version:

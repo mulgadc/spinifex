@@ -294,6 +294,15 @@ func (m *tapResponderManager) ensureDNS(ctx context.Context, eniID, endpoint str
 	slog.Info("IMDS: tap DNS shim serving", "eni_id", eniID, "endpoint", endpoint, "addr", pc.LocalAddr().String())
 }
 
+// listenersBound reports whether eniID has a responder whose DNS sockets are bound,
+// or whose DNS shim is off.
+func (m *tapResponderManager) listenersBound(eniID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.active[eniID]
+	return ok && (m.dnsFwd == nil || cur.dnsUDP != nil)
+}
+
 // endpointRecreated reports whether eniID's live endpoint device differs from the
 // one its responder is bound to — the fingerprint of a stop/start the reconcile
 // interval missed, where the endpoint port was torn down and re-added under the

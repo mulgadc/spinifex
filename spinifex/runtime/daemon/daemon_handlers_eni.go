@@ -223,7 +223,11 @@ func (d *Daemon) bindENIListeners(ctx context.Context, eniID string) {
 	if d.natsConn == nil {
 		return
 	}
-	if _, err := d.natsConn.Request(guestmetadata.BindSubject(d.node), nil, eniBindWait); err != nil {
+	reply, err := d.natsConn.Request(guestmetadata.BindSubject(d.node), []byte(eniID), eniBindWait)
+	if err == nil && len(reply.Data) > 0 {
+		err = errors.New(string(reply.Data))
+	}
+	if err != nil {
 		slog.WarnContext(ctx, "AttachNetworkInterface: vpcd did not confirm the ENI's listeners; they bind on its next pass",
 			"eniId", eniID, "err", err)
 	}

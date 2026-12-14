@@ -658,7 +658,7 @@ func launchService(cfg *Config) error {
 		return fmt.Errorf("construct IMDS service: %w", err)
 	}
 	if cfg.Cluster != nil {
-		imdsSvc.ServeBindRequests(cfg.Cluster.Node)
+		imdsSvc.ServeBindRequests(cfg.Cluster.Node, host.IMDSEndpointName)
 	}
 	endpoints, err := setupEndpointProxy(cfg, js, imdsSvc, grant)
 	if err != nil {

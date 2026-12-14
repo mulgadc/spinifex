@@ -2,51 +2,76 @@ package guestmetadata
 
 import (
 	"context"
+	"errors"
+	"net"
+	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 )
 
-// The daemon's attach waits for this reply, so it must come only after a
-// reconcile pass has bound the new tap's DNS and IMDS listeners.
-func TestBindRequests_ReplyFollowsReconcile(t *testing.T) {
-	t.Parallel()
+// bindTestService serves bind requests for node-a with a DNS bind that fails
+// failures times before it succeeds. A node-wide tap scan fails the test.
+func bindTestService(t *testing.T, failures int32) (*nats.Conn, *sync.Map) {
+	t.Helper()
 	_, nc := testutil.StartTestNATS(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	table := map[string]*eniFacts{"eni-aaa11111": {eniID: "eni-aaa11111", instanceID: "i-aaaa1111"}}
+	var addrs, pairs sync.Map
+	var left atomic.Int32
+	left.Store(failures)
+	flaky := func(ctx context.Context, endpoint string) (net.PacketConn, net.Listener, error) {
+		if left.Add(-1) >= 0 {
+			return nil, nil, errors.New("bind refused")
+		}
+		return loopbackDNSListen(&pairs)(ctx, endpoint)
+	}
+	tapResp := newTapResponderManager(http.NewServeMux(), staticResolve(table), loopbackTapListen(&addrs))
+	tapResp.enableDNS(flaky, newDNSForwarder(nil))
+	t.Cleanup(tapResp.shutdown)
 
-	s := &IMDSServiceImpl{nc: nc}
-	s.ServeBindRequests("node-a")
-	bind := s.bindRequests(ctx)
+	s := &IMDSServiceImpl{nc: nc, tapResp: tapResp, listTaps: func(context.Context) (map[string]string, error) {
+		t.Error("a bind request must not scan every tap on the node")
+		return nil, nil
+	}}
+	s.ServeBindRequests("node-a", func(eniID string) string { return "ime-" + eniID[4:] })
+	s.serveBindRequests(t.Context())
 	require.NoError(t, nc.Flush())
+	return nc, &pairs
+}
 
-	var reconciled atomic.Bool
-	go func() {
-		done := <-bind
-		reconciled.Store(true)
-		close(done)
-	}()
+// A first DNS bind failure is retried inside the request, and the reply comes
+// only when the ENI's DNS listeners are bound.
+func TestBindRequest_RetriesUntilDNSBound(t *testing.T) {
+	t.Parallel()
+	nc, pairs := bindTestService(t, 1)
 
-	_, err := nc.Request(BindSubject("node-a"), nil, 5*time.Second)
-	require.NoError(t, err, "bind request on this node's subject")
-	require.True(t, reconciled.Load(), "reply sent before the reconcile pass")
+	reply, err := nc.Request(BindSubject("node-a"), []byte("eni-aaa11111"), 5*time.Second)
+	require.NoError(t, err)
+	require.Empty(t, string(reply.Data), "bind must succeed after the retry")
+	_, bound := pairs.Load("ime-aaa11111")
+	require.True(t, bound, "reply sent before the DNS listeners were bound")
+}
+
+// A DNS bind that keeps failing is reported to the daemon, not acked.
+func TestBindRequest_ReportsUnboundDNS(t *testing.T) {
+	t.Parallel()
+	nc, _ := bindTestService(t, bindAttempts)
+
+	reply, err := nc.Request(BindSubject("node-a"), []byte("eni-aaa11111"), 5*time.Second)
+	require.NoError(t, err)
+	require.Contains(t, string(reply.Data), "DNS listeners of ime-aaa11111 not bound")
 }
 
 // A request for another node's subject must not reach this node's vpcd.
-func TestBindRequests_OtherNodeNotAnswered(t *testing.T) {
+func TestBindRequest_OtherNodeNotAnswered(t *testing.T) {
 	t.Parallel()
-	_, nc := testutil.StartTestNATS(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	nc, _ := bindTestService(t, 0)
 
-	s := &IMDSServiceImpl{nc: nc}
-	s.ServeBindRequests("node-a")
-	_ = s.bindRequests(ctx)
-	require.NoError(t, nc.Flush())
-
-	_, err := nc.Request(BindSubject("node-b"), nil, 200*time.Millisecond)
+	_, err := nc.Request(BindSubject("node-b"), []byte("eni-aaa11111"), 200*time.Millisecond)
 	require.Error(t, err, "node-b has no responder")
 }

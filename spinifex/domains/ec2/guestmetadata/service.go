@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/iam"
@@ -89,6 +90,8 @@ type IMDSServiceImpl struct {
 	caCert         *caCertCache
 	nc             *nats.Conn
 	bindNode       string
+	endpointFor    func(eniID string) string
+	reconcileMu    sync.Mutex // serialises reconcile passes and bind requests
 }
 
 // NewIMDSServiceImpl wires the IMDS service. listTaps is injected to avoid a
@@ -239,7 +242,8 @@ func (s *IMDSServiceImpl) EnableEndpointProxy(p *EndpointProxy) {
 // until ctx is done. Initial failures are non-fatal; vpcd readiness must not be
 // gated on IMDS.
 func (s *IMDSServiceImpl) Run(ctx context.Context) error {
-	go s.reconcileTaps(ctx, s.bindRequests(ctx))
+	s.serveBindRequests(ctx)
+	go s.reconcileTaps(ctx)
 	go s.sweepExpired(ctx)
 
 	<-ctx.Done()
@@ -250,13 +254,17 @@ func (s *IMDSServiceImpl) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// ServeBindRequests makes Run answer BindSubject(node) requests. Call it before Run.
-func (s *IMDSServiceImpl) ServeBindRequests(node string) { s.bindNode = node }
+// ServeBindRequests makes Run answer BindSubject(node) requests. endpointFor maps
+// an ENI ID to its endpoint port name. Call it before Run.
+func (s *IMDSServiceImpl) ServeBindRequests(node string, endpointFor func(eniID string) string) {
+	s.bindNode = node
+	s.endpointFor = endpointFor
+}
 
 // reconcileTaps reconciles the per-tap responders against the live OVS tap set on a
-// ticker, once at start and on each bind request, so a guest serves within one interval
-// and a vpcd restart re-binds every tap. The daemon installs the datapath; this serves.
-func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context, bind <-chan chan struct{}) {
+// ticker and once at start, so a guest serves within one interval and a vpcd restart
+// re-binds every tap. The daemon installs the datapath; this serves.
+func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context) {
 	s.reconcileTapsOnce(ctx)
 	ticker := time.NewTicker(tapReconcileInterval)
 	defer ticker.Stop()
@@ -266,45 +274,74 @@ func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context, bind <-chan chan st
 			return
 		case <-ticker.C:
 			s.reconcileTapsOnce(ctx)
-		case done := <-bind:
-			s.reconcileTapsOnce(ctx)
-			close(done)
 		}
 	}
 }
 
-// bindRequests answers each bind request after a reconcile pass, so a task on a new
-// ENI starts with its DNS and IMDS listeners bound. Without NATS or a node name, or
-// if the subscribe fails, the ticker alone binds new taps.
-func (s *IMDSServiceImpl) bindRequests(ctx context.Context) <-chan chan struct{} {
-	bind := make(chan chan struct{})
-	if s.nc == nil || s.bindNode == "" {
-		return bind
+// bindAttempts and bindRetryGap bound how long a bind request retries one ENI's
+// listeners. The total stays below the daemon's wait.
+const (
+	bindAttempts = 5
+	bindRetryGap = 200 * time.Millisecond
+)
+
+// serveBindRequests answers each bind request for the ENI it names. The reply is
+// empty when the ENI's IMDS and DNS listeners are bound, and holds the error if not.
+// Without NATS or a node name, the ticker alone binds new taps.
+func (s *IMDSServiceImpl) serveBindRequests(ctx context.Context) {
+	if s.nc == nil || s.bindNode == "" || s.endpointFor == nil {
+		return
 	}
 	sub, err := s.nc.Subscribe(BindSubject(s.bindNode), func(m *nats.Msg) {
-		done := make(chan struct{})
-		select {
-		case bind <- done:
-		case <-ctx.Done():
+		if err := s.bindENI(ctx, string(m.Data)); err != nil {
+			slog.WarnContext(ctx, "IMDS: bind request failed", "eni_id", string(m.Data), "err", err)
+			_ = m.Respond([]byte(err.Error()))
 			return
 		}
-		select {
-		case <-done:
-			_ = m.Respond(nil)
-		case <-ctx.Done():
-		}
+		_ = m.Respond(nil)
 	})
 	if err != nil {
 		slog.WarnContext(ctx, "IMDS: bind request subscribe failed; new taps bind on the next tick", "err", err)
-		return bind
+		return
 	}
 	context.AfterFunc(ctx, func() { _ = sub.Unsubscribe() })
-	return bind
+}
+
+// bindENI binds one ENI's listeners and retries until they are all bound. It holds
+// the reconcile lock, so a pass that listed taps before this ENI's tap existed
+// cannot stop the responder this bind starts.
+func (s *IMDSServiceImpl) bindENI(ctx context.Context, eniID string) error {
+	if eniID == "" {
+		return errors.New("bind request names no ENI")
+	}
+	endpoint := s.endpointFor(eniID)
+	var err error
+	for attempt := range bindAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(bindRetryGap):
+			}
+		}
+		s.reconcileMu.Lock()
+		err = s.tapResp.start(ctx, eniID, endpoint)
+		if err == nil && !s.tapResp.listenersBound(eniID) {
+			err = fmt.Errorf("DNS listeners of %s not bound", endpoint)
+		}
+		s.reconcileMu.Unlock()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // reconcileTapsOnce enumerates the local IMDS taps and converges the responders
 // to them. A list error is logged and skipped so the next tick retries.
 func (s *IMDSServiceImpl) reconcileTapsOnce(ctx context.Context) {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
 	live, err := s.listTaps(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "IMDS: list taps during reconcile failed, retrying next tick", "err", err)

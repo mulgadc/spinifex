@@ -19,13 +19,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
-# Supersede rather than queue: on a run of merges to dev only the newest commit is
-# worth publishing, and the older build would land after it and become the channel.
+# One run at a time, and a running build is never cancelled. GitHub keeps only
+# the newest pending run, so a burst of merges still publishes the newest commit.
 concurrency:
   group: dev-release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   version:
@@ -61,7 +61,13 @@ jobs:
               v*) ;;
               *) echo "::error::git describe gave '$TAG', which is not a v-prefixed version"; exit 1 ;;
           esac
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # gh release create makes a draft before it uploads, so a cancelled publish
+          # leaves one. A draft is not a published release: stop and name it.
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+              if [ "$draft" = true ]; then
+                  echo "::error::$TAG exists as a draft release from an interrupted publish. Delete it (gh release delete $TAG --repo $GITHUB_REPOSITORY --cleanup-tag) and run again"
+                  exit 1
+              fi
               echo "::notice::$TAG already published; nothing to do"
               echo "exists=true" >> "$GITHUB_OUTPUT"
           fi
@@ -141,6 +147,8 @@ jobs:
   publish:
     needs: [version, build]
     runs-on: ubuntu-26.04
+    permissions:
+      contents: write
     env:
       TAG: ${{ needs.version.outputs.tag }}
       DEV_RELEASES_JQ: '[.[] | select(.draft == false and .prerelease and .published_at != null and (.tag_name | test("-dev(\\.|$)")))] | sort_by(.published_at) | reverse'

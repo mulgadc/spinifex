@@ -14,7 +14,7 @@
 #                 App Server (private subnet, no internet)
 #                    │
 #                    ▼ HTTPS via S3 gateway endpoint
-#                 S3 (Predastore)
+#                 S3-compatible storage (Predastore)
 #
 # Usage:
 #   export AWS_PROFILE=spinifex

@@ -1,6 +1,6 @@
 ---
-title: "Move a Domain to Route 53"
-seoTitle: "Move a Public Domain to Spinifex Route 53 — Spinifex Docs"
+title: "Move a Domain to a Spinifex Hosted Zone"
+seoTitle: "Route 53-Compatible Public DNS Cutover — Spinifex Docs"
 description: "Move DNS for a public domain you own to a Spinifex hosted zone. Stage the records, change the parent delegation, verify each name server and plan a rollback."
 category: "Migration"
 tags:
@@ -12,7 +12,7 @@ resources:
     url: "https://github.com/mulgadc/spinifex"
 ---
 
-# Move a Domain to Route 53
+# Move a Domain to a Spinifex Hosted Zone
 
 > Move DNS for a public domain from another provider to a Spinifex hosted zone, with a plan to go back.
 

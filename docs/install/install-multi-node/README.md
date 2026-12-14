@@ -16,9 +16,9 @@ resources:
     url: "/docs/vpc-networking"
   - title: "Spinifex Repository"
     url: "https://github.com/mulgadc/spinifex"
-  - title: "Predastore (S3)"
+  - title: "Predastore (S3 API)"
     url: "https://github.com/mulgadc/predastore"
-  - title: "Viperblock (EBS)"
+  - title: "Viperblock"
     url: "https://github.com/mulgadc/viperblock"
 ---
 
@@ -64,8 +64,8 @@ A Spinifex cluster distributes services across multiple servers for high availab
 | Layer | What three servers gives you |
 |---|---|
 | **VPC networking** — OVN | Control-plane databases run clustered, surviving the loss of any one node. |
-| **Object storage** — Predastore (S3) | Objects are erasure coded `RS(2,1)`, surviving the loss of any one node's shards. |
-| **Block storage** — Viperblock (EBS) | Volumes are stored in Predastore, so they inherit the same durability. |
+| **Object storage** — Predastore (S3 API) | Objects are erasure coded `RS(2,1)`, surviving the loss of any one node's shards. |
+| **Block storage** — Viperblock | Volumes are stored in Predastore, so they inherit the same durability. |
 | **Cluster state** — NATS JetStream | Every key-value bucket is replicated onto all three nodes, so the control plane keeps its own state through the loss of any one. |
 
 On one or two servers none of that holds. OVN runs standalone on the first node, and the storage metadata quorum has no majority to lose. If that node goes down, running instances keep full networking — but nothing can *change*: no new VPCs, no launches, no security group edits. See [OVN control plane on multi-node clusters](/docs/host-network-setup#ovn-control-plane-on-multi-node-clusters).

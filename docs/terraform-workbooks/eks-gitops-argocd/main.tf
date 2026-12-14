@@ -8,7 +8,7 @@
 #
 # What it adds over eks-https-ingress:
 #   * The argocd addon — GitOps continuous delivery, installed via the EKS API.
-#   * The aws-ebs-csi-driver addon — dynamic EBS (Viperblock) PersistentVolumes.
+#   * The aws-ebs-csi-driver addon — dynamic EBS volumes, backed by Viperblock, as PersistentVolumes.
 #   * An access entry granting a second IAM principal read-only cluster access.
 #
 # The workloads/ module registers the (private) git repo with Argo CD, creates an

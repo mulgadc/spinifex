@@ -10,9 +10,9 @@ tags:
 resources:
   - title: "Spinifex Repository"
     url: "https://github.com/mulgadc/spinifex"
-  - title: "Predastore (S3)"
+  - title: "Predastore (S3 API)"
     url: "https://github.com/mulgadc/predastore"
-  - title: "Viperblock (EBS)"
+  - title: "Viperblock"
     url: "https://github.com/mulgadc/viperblock"
 ---
 

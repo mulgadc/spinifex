@@ -118,7 +118,11 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		instance.chargeReturned.Store(true)
 		drainRelaunch := false
 
-		if m.holdIsolationFenced(instance) || m.holdUnfinishedFencedRestart(instance) {
+		if m.holdIsolationFenced(instance) {
+			continue
+		}
+		fencedHeld, fencedKeep := m.holdUnfinishedFencedRestart(instance)
+		if fencedHeld {
 			continue
 		}
 
@@ -209,8 +213,13 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		// be adopted on one reading and relaunched on another.
 		finishing := instance.Status == StateStopping || instance.Status == StateShuttingDown
 		alive := isInstanceProcessRunning(instance)
+		// An unfinished fenced restart kept above is never cold-booted on a later reading.
+		if fencedKeep && !alive {
+			m.holdFencedRestart(instance)
+			continue
+		}
 		socketsValid := alive && AreVolumeSocketsValid(instance)
-		reconnects := !finishing && alive && (socketsValid || !m.backingStoreReady())
+		reconnects := !finishing && alive && (fencedKeep || socketsValid || !m.backingStoreReady())
 
 		// A stale export under a ready store is an orphan: reap it before admission,
 		// so a refusal below never reports stopped while its QEMU still runs.
@@ -328,32 +337,38 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 
 // holdUnfinishedFencedRestart returns a fenced restart that the daemon stopped
 // before its guest ran to StateError with its fence reason, so restore never
-// relaunches it without the dirty-marker check. A guest still running is kept.
-func (m *Manager) holdUnfinishedFencedRestart(instance *VM) bool {
+// relaunches it without the dirty-marker check. keep reports a live guest that
+// restore must reconnect to; the caller acts on this one reading only.
+func (m *Manager) holdUnfinishedFencedRestart(instance *VM) (held, keep bool) {
 	if !VolumeFenced(instance.Instance) {
-		return false
+		return false, false
 	}
 	switch instance.Status {
 	case StatePending, StateProvisioning, StateRunning:
 	default:
-		return false
+		return false, false
 	}
-	// A guest that restore would reconnect to is kept; one it would reap is held.
 	if isInstanceProcessRunning(instance) {
 		if AreVolumeSocketsValid(instance) || !m.backingStoreReady() {
-			return false
+			return false, true
 		}
 		if !killOrphanedQEMU(instance) {
-			return true
+			return true, false
 		}
 	}
+	m.holdFencedRestart(instance)
+	return true, false
+}
+
+// holdFencedRestart leaves an unfinished fenced restart in StateError for the
+// rejoin reconcile, which checks the dirty markers before any launch.
+func (m *Manager) holdFencedRestart(instance *VM) {
 	instance.Status = StateError
 	slog.Warn("A restart in place of a fenced instance did not finish; it stays stopped for the operator",
 		"instance", instance.ID)
 	if m.deps.Hooks.OnInstanceRecovering != nil {
 		m.deps.Hooks.OnInstanceRecovering(instance)
 	}
-	return true
 }
 
 // holdIsolationFenced leaves a guest the isolation fence stopped in StateError

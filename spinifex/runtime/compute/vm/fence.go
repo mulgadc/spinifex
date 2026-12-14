@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"context"
 	"log/slog"
 	"time"
@@ -327,20 +328,45 @@ func (m *Manager) RelaunchVolumeFenced(instance *VM) bool {
 	if !eligible {
 		return false
 	}
+	charged, ok := m.takeFencedRestartCharge(instance)
+	if !ok {
+		m.Inspect(instance, func(v *VM) { v.fenceRelaunching.Store(false) })
+		return false
+	}
 	if err := m.transitionWithPrecheck(instance, StatePending); err != nil {
 		slog.Error("Could not move a volume-fenced instance to pending", "instanceId", instance.ID, "err", err)
+		// A refused transition means another path, such as StartInstances, owns the state.
+		raced := errors.Is(err, ErrInvalidTransition)
 		m.Inspect(instance, func(v *VM) {
-			if v.Status == StatePending {
+			if !raced && v.Status == StatePending {
 				v.Status = StateError
 			}
 			v.fenceRelaunching.Store(false)
 		})
+		if charged && !raced {
+			m.deallocateResources(instance)
+		}
 		return false
 	}
 	m.goroutineWg.Go(func() {
 		m.finishVolumeFencedRelaunch(instance, reason, m.Run(context.Background(), instance))
 	})
 	return true
+}
+
+// takeFencedRestartCharge takes the vCPU and memory charge a fence returned, so
+// the restarted guest is counted. ok is false, with nothing held, when the node
+// cannot admit it; charged reports whether a charge was taken here.
+func (m *Manager) takeFencedRestartCharge(instance *VM) (charged, ok bool) {
+	need := false
+	m.Inspect(instance, func(v *VM) { need = v.chargeReturned.Load() })
+	if !need || m.deps.Resources == nil || instance.InstanceType == "" {
+		return false, true
+	}
+	if !m.chargeForRestart(instance) {
+		return false, false
+	}
+	return true, true
 }
 
 // finishVolumeFencedRelaunch settles a restart RelaunchVolumeFenced started.
@@ -352,6 +378,9 @@ func (m *Manager) finishVolumeFencedRelaunch(instance *VM, reason *ec2.StateReas
 			"instanceId", instance.ID, "err", runErr)
 		m.Inspect(instance, func(v *VM) { v.Instance.StateReason = reason })
 		gone := m.releaseFailedRestart(instance)
+		if gone {
+			m.deallocateResources(instance)
+		}
 		if err := m.transitionWithPrecheck(instance, StateError); err != nil {
 			slog.Error("Could not return a failed restart to error", "instanceId", instance.ID, "err", err)
 		}

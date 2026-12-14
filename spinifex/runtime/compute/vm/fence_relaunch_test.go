@@ -223,3 +223,77 @@ func TestDetachVolume_RefusesWhileAFencedRestartHoldsItsClaim(t *testing.T) {
 
 	assert.ErrorIs(t, err, ErrInvalidTransition)
 }
+
+// startWinsAllocate is a resource controller whose charge for a fenced restart
+// lands just after StartInstances moved the guest to pending.
+type startWinsAllocate struct {
+	*fakeResourceController
+	onAllocate func()
+}
+
+func (s *startWinsAllocate) Allocate(typeName string) error {
+	if s.onAllocate != nil {
+		s.onAllocate()
+	}
+	return s.fakeResourceController.Allocate(typeName)
+}
+
+// The fence returned the guest's charge, so the restart takes it again; a
+// failed launch returns it, leaving the node's count where the fence left it.
+func TestRelaunchVolumeFenced_TakesTheChargeTheFenceReturned(t *testing.T) {
+	m, _, mounter, _, _ := shutdownTestManager(t)
+	rc := newFakeResourceController()
+	m.deps.Resources = rc
+	instance := fencedHere(t, m, "i-fenced")
+	require.True(t, instance.chargeReturned.Load(), "a fence that proved the exit returns the charge")
+	mounter.mountErr = errors.New("lease held by node-2")
+
+	require.True(t, m.RelaunchVolumeFenced(instance))
+	m.goroutineWg.Wait()
+
+	assert.Equal(t, 1, rc.takeCount(), "the restart is counted like a start")
+	assert.True(t, instance.chargeReturned.Load(), "the failed launch gives the charge back")
+}
+
+// A StartInstances that moved the guest to pending first owns it: the restart
+// gives up its claim and leaves the guest pending, not back in error.
+func TestRelaunchVolumeFenced_DoesNotUndoAStartThatMovedFirst(t *testing.T) {
+	m, _, _, _, _ := shutdownTestManager(t)
+	rc := &startWinsAllocate{fakeResourceController: newFakeResourceController()}
+	m.deps.Resources = rc
+	instance := fencedHere(t, m, "i-fenced")
+	rc.onAllocate = func() { m.Inspect(instance, func(v *VM) { v.Status = StatePending }) }
+
+	assert.False(t, m.RelaunchVolumeFenced(instance))
+
+	assert.Equal(t, StatePending, m.Status(instance), "the manual start keeps the state it set")
+	assert.False(t, instance.FenceRelaunching())
+}
+
+// A start refuses while a restart in place holds the guest, so the two never
+// both launch it.
+func TestStartCharge_RefusesWhileAFencedRestartHoldsTheGuest(t *testing.T) {
+	m, _, _, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	instance.fenceRelaunching.Store(true)
+
+	_, err := m.StartCharge(instance)
+
+	assert.ErrorIs(t, err, ErrInvalidTransition)
+}
+
+// The guard decides on one reading. A guest it keeps for reconnect is never
+// reaped and cold-booted when the store turns ready before restore looks again.
+func TestRestore_AFencedRestartKeptByTheGuardIsNotColdBooted(t *testing.T) {
+	m, _, _ := classifyTestManager(t)
+	readings := 0
+	m.deps.BackingStoreReady = func() bool { readings++; return readings > 1 }
+	instance := &VM{ID: "i-restarting", Status: StateRunning, InstanceType: "t3.micro",
+		Instance:    &ec2.Instance{StateReason: &ec2.StateReason{Code: aws.String(fenceStateReasonCode)}},
+		EBSRequests: EBSRequests{Requests: []EBSRequest{{Name: "vol-1", NBDURI: "nbd+unix:///?socket=" + t.TempDir() + "/gone.sock"}}}}
+	guest := stubGuest(t, instance.ID)
+	m.Replace(map[string]*VM{instance.ID: instance})
+
+	assert.Empty(t, m.classifyRestoredInstances(), "a cold boot here would skip the dirty-marker check")
+	assert.False(t, hostprocess.ProcessExited(guest.Process.Pid), "the guest the guard kept is not reaped")
+}

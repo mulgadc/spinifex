@@ -382,3 +382,23 @@ func TestRelaunchVolumeFenced_AFailedLaunchLeavesAnAcceptedTerminate(t *testing.
 	assert.NotContains(t, mounter.abandoned, instance.ID, "the terminate does the teardown")
 	mounter.mu.Unlock()
 }
+
+// A manual start of a volume-fenced guest is an ordinary launch: the fence
+// reason goes before the mount, and a stop is never deferred to it as if the
+// restart in place ran.
+func TestStart_AManualStartOfAFencedGuestIsAnOrdinaryLaunch(t *testing.T) {
+	m, _, mounter, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	var reason *ec2.StateReason
+	relaunching := true
+	mounter.onMount = func(v *VM) {
+		reason = v.Instance.StateReason
+		relaunching = v.FenceRelaunching()
+	}
+	mounter.mountErr = errors.New("stop here")
+
+	_ = m.Start(t.Context(), instance.ID)
+
+	assert.Nil(t, reason, "a started guest is no longer fenced, so survivor recovery covers it")
+	assert.False(t, relaunching, "only the restart in place may take a deferred stop")
+}

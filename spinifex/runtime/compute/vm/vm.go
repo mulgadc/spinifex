@@ -168,6 +168,10 @@ type VM struct {
 	// fenceRelaunching is set while that guest restarts in place.
 	fenceRelaunching atomic.Bool `json:"-"`
 
+	// fenceStarting is set while StartInstances launches a volume-fenced guest,
+	// so the restart in place and a fenced detach keep away from it.
+	fenceStarting atomic.Bool `json:"-"`
+
 	// stopAfterRelaunch records a stop that arrived during that restart.
 	stopAfterRelaunch atomic.Bool `json:"-"`
 

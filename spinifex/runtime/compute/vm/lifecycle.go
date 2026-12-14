@@ -102,24 +102,25 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	if isolated {
 		return fmt.Errorf("%w: %s was stopped by the isolation fence", ErrInvalidTransition, id)
 	}
-	// A manual start of a volume-fenced guest takes the restart's claim, so the
-	// two never both mount its volumes.
+	// A manual start of a volume-fenced guest and the restart in place decide
+	// under one lock, so the two never both mount its volumes.
 	claimed, refused := false, false
 	m.Inspect(instance, func(v *VM) {
 		if !VolumeFenced(v.Instance) {
 			return
 		}
-		if !v.fenceRelaunching.CompareAndSwap(false, true) {
+		if v.fenceRelaunching.Load() || v.fenceStarting.Load() {
 			refused = true
 			return
 		}
+		v.fenceStarting.Store(true)
 		claimed = true
 	})
 	if refused {
-		return fmt.Errorf("%w: a restart in place of %s is under way", ErrInvalidTransition, id)
+		return fmt.Errorf("%w: a restart of %s is under way", ErrInvalidTransition, id)
 	}
 	if claimed {
-		defer m.Inspect(instance, func(v *VM) { v.fenceRelaunching.Store(false) })
+		defer m.Inspect(instance, func(v *VM) { v.fenceStarting.Store(false) })
 	}
 	rec, err := m.checkUEFIVarStore(ctx, instance)
 	if err != nil {

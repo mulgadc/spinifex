@@ -304,7 +304,8 @@ func (m *Manager) CanRelaunchVolumeFenced(instance *VM) bool {
 // volumeFenceRelaunchable is CanRelaunchVolumeFenced under the manager lock.
 func volumeFenceRelaunchable(v *VM) bool {
 	return v.Status == StateError && VolumeFenced(v.Instance) && v.fenceSettled.Load() &&
-		v.DesiredState == DesiredRunning && !v.superseded.Load() && !v.fenceRelaunching.Load()
+		v.DesiredState == DesiredRunning && !v.superseded.Load() && !v.fenceRelaunching.Load() &&
+		!v.fenceStarting.Load()
 }
 
 // RelaunchVolumeFenced restarts in place a guest a volume fence stopped, once

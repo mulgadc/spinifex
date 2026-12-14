@@ -17,10 +17,10 @@ import (
 
 	"github.com/mulgadc/spinifex/internal/testkit"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
 )
 
 // fakeLauncher is the test double for ApplianceLauncher: it counts

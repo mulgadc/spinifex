@@ -34,7 +34,7 @@ func fixtureStore(t *testing.T) *objectstore.S3ObjectStore {
 		Credentials:      credentials.NewStaticCredentials(fx.AccessKey, fx.SecretKey, ""),
 		S3ForcePathStyle: aws.Bool(true),
 		HTTPClient: &http.Client{Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed cert of the localhost-only fixture
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		}},
 	}))
 	return objectstore.NewS3ObjectStore(s3.New(sess))

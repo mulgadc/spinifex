@@ -52,19 +52,12 @@ This guide installs Spinifex on a single server using the binary installer. For 
 
 ## Prerequisites
 
-> [!IMPORTANT]
-> **Prerequisite — WAN bridge required.**
+> [!NOTE]
+> **The installer sets up the WAN bridge.**
 >
-> Before running the installer, the host's WAN interface **must** already be enslaved to a Linux bridge named `br-wan`. The host IP, default route, and DHCP must all live on the bridge — not on the bare NIC.
+> Guests on a public subnet reach the network through a Linux bridge named `br-wan` on the host's wired uplink. On a new install, the installer moves the uplink's address to `br-wan`, with the same MAC address and routes, and checks the result. If a check fails, it puts back the old network config on its own. If it cannot make the change safely (Wi-Fi, a cloud VM, a firewall rule that names the NIC, or an unusual config), it changes nothing and tells you why.
 >
-> The bootstrap installer does **not** create this bridge for you yet. Running it on a host whose default route is still on a bare NIC will leave the install in a non-working state. Auto-provisioning of `br-wan` will land in a future release.
->
-> **Verify before continuing:**
->
-> - `ip -br link show br-wan` — bridge exists and is `UP`
-> - `ip route` — default route's `dev` is `br-wan`
->
-> **Setup references:** [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for the topology.
+> To leave the host network as it is, set `INSTALL_SPINIFEX_BRIDGE=0`. See [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for what the installer does and how to make the bridge by hand.
 
 ### Disk
 
@@ -89,13 +82,13 @@ sudo INSTALL_SPINIFEX_CHANNEL=dev bash /tmp/spx-install.sh
 
 ## Step 2. Setup OVN Networking
 
-If your WAN interface is already a bridge (e.g. `br-wan`), setup-ovn.sh auto-detects it:
+`setup-ovn.sh` finds `br-wan` from the default route:
 
 ```bash
 sudo /usr/local/share/spinifex/setup-ovn.sh --management
 ```
 
-If your WAN is a physical NIC:
+If the installer did not create `br-wan`, it printed the reason. Create the bridge by hand ([Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring)), or, for a dedicated WAN NIC that does not carry your SSH session:
 
 ```bash
 sudo /usr/local/share/spinifex/setup-ovn.sh --management --wan-bridge=br-wan --wan-iface=eth1
@@ -141,6 +134,11 @@ Spinifex is running, but it holds nothing yet — no machine images, no networks
 Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import an AMI, create an SSH key pair, create a VPC with a public subnet, and launch your first instance.
 
 ## Troubleshooting
+
+### NVIDIA Jetson
+
+The NVIDIA L4T kernel on a Jetson is built without the `openvswitch`, `geneve` and `vhost_net` modules, which the VPC datapath needs. The installer checks the running kernel before it installs anything, and stops with this message on an L4T kernel. Boot a kernel built from the NVIDIA L4T source with these modules turned on, then run the installer again. Spinifex does not publish such a kernel yet.
+
 
 ### spx Command Not Found
 

@@ -30,53 +30,257 @@ For a node on WiFi, WWAN or a cloud VNIC, use routed `nat` mode instead: see [Ex
 
 ## Bridge Setup: Physical Network Wiring
 
-The WAN NIC **must** be enslaved to a Linux bridge. This is a hard requirement — `setup-ovn.sh` will not move the NIC that carries the default route into OVS, and macvlan is no longer supported. The Linux bridge owns the host IP, default route, and any DHCP lease, so SSH and management traffic stay up while OVS/OVN are configured underneath. A dedicated WAN NIC that does not carry SSH or the default route is the only exception: `--wan-bridge=br-wan --wan-iface=<nic>` adds it directly to an OVS bridge `br-wan`, and the NIC then has no host IP.
+The WAN NIC must be a port of a Linux bridge named `br-wan`. The bridge owns the host address, the default route and any DHCP lease. OVS connects to the bridge through a veth pair, so the host keeps its address while `setup-ovn.sh` builds the OVS bridges.
 
-The full datapath chain looks like this:
+`setup-ovn.sh` does not move the NIC that carries the default route into OVS, because that removes the host address. A dedicated WAN NIC that carries no SSH and no default route is the only exception: `--wan-bridge=br-wan --wan-iface=<nic>` adds it directly to an OVS bridge, and the NIC has no host address.
 
+<p align="center">
+  <img src="../../../.github/assets/diagrams/host-wan-bridge-wiring.svg" alt="Before and after: the host address moves from the physical NIC to the br-wan Linux bridge with the same MAC address; br-ext connects to br-wan through a veth pair" width="900">
+</p>
+
+The bridge uses the MAC address of the NIC. The DHCP server then sees the same client and gives the same address, and open SSH sessions stay up.
+
+> **Wi-Fi and cellular uplinks cannot be bridged.** An access point drops frames from MAC addresses that did not associate with it, so a guest behind a bridged Wi-Fi NIC gets no traffic. Use routed `nat` mode instead: see [External Connectivity Modes](/docs/external-connectivity-modes).
+
+### What the installer does
+
+On a new install, the installer checks the uplink (the device of the route to the internet) and asks no question:
+
+| Uplink | What the installer does |
+| --- | --- |
+| A bridge (`br-wan` or an OVS bridge) | Reports `WAN bridge: br-wan OK`. |
+| A wired NIC, and the case is clear | Creates `br-wan`, checks it, and reverts on its own if a check fails. |
+| A wired NIC, and the case is not clear | Changes nothing, and gives the reason and a link to this section. |
+| Wi-Fi or cellular | Changes nothing, and points to `nat` mode. If a wired NIC has no cable, it names that NIC. |
+
+The case is clear when one tool (NetworkManager, netplan or ifupdown) manages the NIC, the NIC has one IPv4 address, the host has no policy routing, no firewall rule names the NIC, and the host is not a cloud VM. A netplan NIC must use DHCP; a static netplan config is copied by hand.
+
+The installer copies each file that it changes to `/var/lib/spinifex/hostnet-backup/<time>/`, with a `restore.sh`. It starts a 90-second revert timer, then applies the change in its own systemd unit, so a lost SSH session cannot stop the change halfway. The change is kept only when `br-wan` has the same address, every route that the NIC had, the same route to each SSH session, and internet access if the host had it before. Otherwise the installer runs `restore.sh` at once.
+
+To leave the host network as it is:
+
+```bash
+curl -fsSL https://install.mulgadc.com -o /tmp/spx-install.sh
+sudo INSTALL_SPINIFEX_BRIDGE=0 bash /tmp/spx-install.sh
 ```
-physical NIC (e.g. `wan`)
-   └─ enslaved to ─▶ br-wan         (Linux bridge — host IP, default route, DHCP)
-                       │
-                       └─ veth pair ─▶ br-ext   (OVS bridge — OVN external uplink)
-                                          │
-                                          └─ localnet ─▶ br-int  (OVS integration bridge)
-                                                            │
-                                                            └─▶ TAP devices  (VM NICs)
+
+### Create br-wan by hand
+
+Use these steps when the installer does not create the bridge, or when you want to make the change yourself.
+
+**1. Find the uplink NIC, its MAC address and the tool that manages it.**
+
+```bash
+ip -4 route get 1.1.1.1                       # "dev eno1": the uplink NIC
+cat /sys/class/net/eno1/address               # the MAC address to keep
+nmcli -g GENERAL.STATE device show eno1       # "connected": NetworkManager
+ls /etc/netplan/                              # netplan
+grep -n eno1 /etc/network/interfaces          # ifupdown
+ls /etc/systemd/network/                      # systemd-networkd
 ```
 
-`setup-ovn.sh` auto-detects the Linux bridge that owns the default route (typically `br-wan`, provisioned by cloud-init / netplan / systemd-networkd). You can override the detection with `--wan-bridge=<name>`. Once detected, the script creates the OVS bridge `br-ext` and links it to the WAN bridge with a veth pair. The Linux bridge keeps its IP and routes — no interruption. Bridge-mapping is set to `external:br-ext`.
+Exactly one tool must manage the NIC. Ubuntu Server uses netplan. Ubuntu Desktop and NVIDIA Jetson images use NetworkManager. Debian uses ifupdown. A Spinifex ISO install uses systemd-networkd and creates `br-wan` for you.
 
-If the default route is on a bare physical NIC (no bridge), `setup-ovn.sh` stops and prints guidance on how to convert the NIC to a bridge before re-running.
+**2. Make a revert timer before the change.** If the change cuts off your session, the timer puts back the old config after two minutes. Replace the restore command with the one for your tool, given in each section below.
 
-### Example: Required `br-wan` State
-
-The host must have something resembling this before `setup-ovn.sh` is run:
-
-```
-7: br-wan: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
-    link/ether 26:df:3c:de:d0:c2 brd ff:ff:ff:ff:ff:ff
-    inet 192.168.1.31/23 brd 192.168.1.255 scope global br-wan
-       valid_lft forever preferred_lft forever
-    inet6 fe80::24df:3cff:fede:d0c2/64 scope link proto kernel_ll
-       valid_lft forever preferred_lft forever
+```bash
+sudo systemd-run --on-active=120 --unit=br-wan-revert /bin/sh -c '<restore command>'
 ```
 
-The physical NIC (e.g. `wan`, `eth0`, `eno1`) is enslaved to `br-wan` and has no IP of its own — all L3 state lives on the bridge.
+When the new bridge works and you can open a new SSH session, stop the timer:
 
-Example netplan that produces this:
+```bash
+sudo systemctl stop br-wan-revert.timer
+```
+
+**3. Apply the config for your tool.** Each section gives a DHCP example. For a static address, use the static lines given after it.
+
+#### netplan (Ubuntu Server)
+
+Back up the current config, then replace the NIC stanza with this file. Remove `eno1` from every other file in `/etc/netplan/`, so only this file configures it.
+
+```bash
+sudo cp -a /etc/netplan /root/netplan.bak
+```
+
+`/etc/netplan/60-spinifex-br-wan.yaml`:
 
 ```yaml
 network:
   version: 2
   ethernets:
-    wan:
+    eno1:
       dhcp4: false
+      dhcp6: false
   bridges:
     br-wan:
-      interfaces: [wan]
+      interfaces: [eno1]
+      macaddress: "aa:bb:cc:dd:ee:01"   # the MAC address of eno1
       dhcp4: true
+      parameters:
+        stp: false
 ```
+
+For a static address, replace `dhcp4: true` with:
+
+```yaml
+      addresses: [192.168.1.14/21]
+      routes:
+        - to: default
+          via: 192.168.1.1
+      nameservers:
+        addresses: [192.168.1.1]
+```
+
+If cloud-init wrote the original file (`50-cloud-init.yaml`), stop it writing the file again on the next boot:
+
+```bash
+echo 'network: {config: disabled}' | sudo tee /etc/cloud/cloud.cfg.d/99-spinifex-network.cfg
+```
+
+Apply:
+
+```bash
+sudo chmod 600 /etc/netplan/60-spinifex-br-wan.yaml
+sudo netplan generate
+sudo systemd-run --wait --unit=br-wan-apply netplan apply
+```
+
+Restore command for the revert timer: `cp /root/netplan.bak/* /etc/netplan/ && rm /etc/netplan/60-spinifex-br-wan.yaml; ip link del br-wan; netplan apply`.
+
+Do not use `netplan try` for this change. It cannot revert bridge parameters.
+
+#### NetworkManager (Ubuntu Desktop, NVIDIA Jetson)
+
+```bash
+NIC=eno1
+MAC=$(cat /sys/class/net/$NIC/address)
+OLD=$(nmcli -g GENERAL.CONNECTION device show $NIC)
+
+# The bridge, with the NIC's MAC address. Use ipv4.method manual for a static address.
+sudo nmcli connection add type bridge ifname br-wan con-name br-wan \
+  bridge.stp no bridge.mac-address "$MAC" \
+  ipv4.method auto ipv6.method auto
+
+# The NIC as a port of the bridge.
+sudo nmcli connection add type ethernet ifname $NIC con-name br-wan-port-$NIC \
+  master br-wan slave-type bridge
+
+# Stop NetworkManager making its default "Wired connection" for this NIC again.
+printf '[main]\nno-auto-default=%s\n' "$MAC" | sudo tee /etc/NetworkManager/conf.d/90-spinifex-br-wan.conf
+sudo nmcli general reload conf
+```
+
+For a static address, use these settings in the first command in place of `ipv4.method auto`:
+
+```bash
+  ipv4.method manual ipv4.addresses 192.168.1.14/21 \
+  ipv4.gateway 192.168.1.1 ipv4.dns 192.168.1.1
+```
+
+Apply. This moves the NIC from its old connection to the bridge:
+
+```bash
+sudo systemd-run --wait --unit=br-wan-apply nmcli connection up br-wan-port-$NIC
+```
+
+If the old connection is a file on disk, stop it starting at boot: `sudo nmcli connection modify "$OLD" connection.autoconnect no`. The "Wired connection 1" profile on a Jetson is not on disk, and the `no-auto-default` line above stops it coming back.
+
+Restore command for the revert timer (put in your NIC name): `nmcli connection delete br-wan-port-eno1 br-wan; rm -f /etc/NetworkManager/conf.d/90-spinifex-br-wan.conf; nmcli general reload conf; nmcli device connect eno1`.
+
+#### ifupdown (Debian)
+
+Install `bridge-utils`, back up the config, and write the new config to a second file:
+
+```bash
+sudo apt-get install -y bridge-utils
+sudo cp /etc/network/interfaces /root/interfaces.bak
+```
+
+In `/etc/network/interfaces.new`, replace the `eno1` stanza with:
+
+```
+auto eno1
+iface eno1 inet manual
+
+auto br-wan
+iface br-wan inet dhcp
+    bridge_ports eno1
+    bridge_hw aa:bb:cc:dd:ee:01
+    bridge_stp off
+    bridge_fd 0
+    bridge_maxwait 0
+```
+
+For a static address, replace `inet dhcp` with `inet static` and add:
+
+```
+    address 192.168.1.14/21
+    gateway 192.168.1.1
+```
+
+Apply. ifupdown must take the NIC down with the old config, so the file changes inside the same command:
+
+```bash
+sudo systemd-run --wait --unit=br-wan-apply /bin/sh -c \
+  'ifdown eno1; mv /etc/network/interfaces.new /etc/network/interfaces; ifup eno1; ifup br-wan'
+```
+
+Restore command for the revert timer: `ifdown br-wan; cp /root/interfaces.bak /etc/network/interfaces; ifup eno1`.
+
+#### systemd-networkd
+
+A Spinifex ISO install writes a bridge like this at first boot. On an existing host, `MACAddress=none` keeps the MAC address of the NIC, so the DHCP lease does not change.
+
+`/etc/systemd/network/20-br-wan.netdev`:
+
+```ini
+[NetDev]
+Name=br-wan
+Kind=bridge
+# The bridge takes the MAC address of its port.
+MACAddress=none
+
+[Bridge]
+STP=no
+```
+
+`/etc/systemd/network/05-eno1.network`:
+
+```ini
+[Match]
+Name=eno1
+
+[Network]
+Bridge=br-wan
+```
+
+`/etc/systemd/network/20-br-wan.network`:
+
+```ini
+[Match]
+Name=br-wan
+
+[Network]
+DHCP=ipv4
+```
+
+For a static address, replace `DHCP=ipv4` with `Address=192.168.1.14/21`, `Gateway=192.168.1.1` and `DNS=192.168.1.1`. Remove any other `.network` file that matches `eno1`, then apply with `sudo systemd-run --wait --unit=br-wan-apply networkctl reload`.
+
+### Example: Required `br-wan` State
+
+After the change, the bridge has the address and the NIC has none:
+
+```
+$ ip -br addr show br-wan
+br-wan           UP             192.168.1.14/21 fe80::a8bb:ccff:fedd:ee01/64
+$ ip -br link show master br-wan
+eno1             UP             aa:bb:cc:dd:ee:01 <BROADCAST,MULTICAST,UP,LOWER_UP>
+$ ip -4 route get 1.1.1.1
+1.1.1.1 via 192.168.1.1 dev br-wan src 192.168.1.14 uid 0
+```
+
+Then run `setup-ovn.sh`. It finds `br-wan` from the default route, and creates `br-ext`, the veth pair and `br-int`.
 
 ## Three Bridges, Three Jobs
 
@@ -84,11 +288,11 @@ Every Spinifex node has three bridges in the datapath:
 
 | Bridge   | Type         | Created By                  | Purpose                                       | Ports                        |
 | -------- | ------------ | --------------------------- | --------------------------------------------- | ---------------------------- |
-| `br-wan` | Linux bridge | Host (cloud-init / netplan) | Host WAN uplink — owns host IP and default route | Physical WAN NIC, veth peer  |
+| `br-wan` | Linux bridge | The installer, or the host network config | Host WAN uplink — owns host IP and default route | Physical WAN NIC, veth peer  |
 | `br-ext` | OVS bridge   | `setup-ovn.sh`              | OVN external uplink (`localnet`)              | veth peer to `br-wan`        |
 | `br-int` | OVS bridge   | `setup-ovn.sh`              | VM overlay traffic (Geneve tunnels)           | VM TAP devices, tunnel ports |
 
-`br-wan` is provisioned by your distro's network configuration (cloud-init, netplan, systemd-networkd, ifupdown). `br-int` and `br-ext` are always created by `setup-ovn.sh`. `setup-ovn.sh` accepts a Linux bridge of any name, but vpcd expects the name `br-wan`. On a veth uplink, vpcd does not start if the master of `veth-wan-br` is not `br-wan`.
+`br-wan` comes from the installer or from your distro's network configuration (netplan, NetworkManager, ifupdown, systemd-networkd). `br-int` and `br-ext` are always created by `setup-ovn.sh`. `setup-ovn.sh` accepts a Linux bridge of any name, but vpcd expects the name `br-wan`. On a veth uplink, vpcd does not start if the master of `veth-wan-br` is not `br-wan`.
 
 The link between `br-ext` and the VM datapath is logical, not physical: OVN's `localnet` port type maps the logical external switch to `br-ext` via `ovn-bridge-mappings`. Frames egressing a VM travel TAP → `br-int` → OVN pipeline → `br-ext` → veth → `br-wan` → physical NIC → wire.
 

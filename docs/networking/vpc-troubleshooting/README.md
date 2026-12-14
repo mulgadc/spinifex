@@ -295,21 +295,7 @@ sudo systemctl start ovn-central ovn-controller
 
 **Cause:** Spinifex requires the WAN NIC to be enslaved to a Linux bridge (typically `br-wan`). Macvlan is no longer supported, and attaching the NIC directly to OVS would break SSH and any other host services using the NIC. The same error lists the other options: a dedicated WAN NIC with `--wan-bridge=br-wan --wan-iface=<nic>`, overlay-only networking, or routed `nat` mode with `--nat-uplink`.
 
-**Fix:** Move the host IP and default route onto a Linux bridge. Example netplan:
-
-```yaml
-network:
-  version: 2
-  ethernets:
-    wan:
-      dhcp4: false
-  bridges:
-    br-wan:
-      interfaces: [wan]
-      dhcp4: true
-```
-
-Apply (`sudo netplan apply`), confirm the host IP is now on `br-wan` (`ip -br addr show br-wan`), and re-run `setup-ovn.sh`.
+**Fix:** Run the installer again. On a host that `spx admin init` has not configured, it moves the wired uplink to `br-wan` with the same MAC address and routes, or prints why it cannot. Otherwise create the bridge by hand with the example for your network tool in [Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring). Confirm that the host IP is on `br-wan` (`ip -br addr show br-wan`), and run `setup-ovn.sh` again.
 
 ### Stale ARP on Remote Hosts
 

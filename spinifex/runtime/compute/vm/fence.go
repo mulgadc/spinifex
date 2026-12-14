@@ -2,6 +2,7 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -33,10 +34,9 @@ func IsolationFenced(projection *ec2.Instance) bool {
 // stopped. It reads the projection because that is where the fence writes the
 // reason, and both the node's own VM and the cluster record carry one.
 //
-// It exists to keep a fenced instance out of every automatic relaunch. A fence
-// deliberately does not seal, so the volumes it leaves behind are a state
-// nothing has proven mountable, and relaunching is how that becomes permanent.
-// Restarting one is an operator's decision made against the volumes.
+// It keeps a fenced instance out of every automatic relaunch but one. A fence
+// does not seal, so only the node that fenced it, still named by every dirty
+// marker, may restart it (RelaunchVolumeFenced); otherwise the operator decides.
 func VolumeFenced(projection *ec2.Instance) bool {
 	if projection == nil || projection.StateReason == nil {
 		return false
@@ -62,7 +62,7 @@ func (m *Manager) FenceVolume(ctx context.Context, volumeID, reason string) stri
 	if instance == nil {
 		return ""
 	}
-	return m.fenceLocal(ctx, instance, fenceStateReasonCode, reason, m.cleanupTapDevices,
+	return m.fenceLocal(ctx, instance, fenceStateReasonCode, reason, m.cleanupVPCTaps,
 		"Instance fenced: another node owns its volume, so the guest is being stopped here",
 		"volumeId", volumeID)
 }
@@ -167,6 +167,8 @@ func (m *Manager) fenceLocal(ctx context.Context, instance *VM, code, reason str
 				v.CapacityReservationId = ""
 			}
 			v.fenceSettling.Store(false)
+			// Only a guest whose exit is proven, with its taps removed, may restart in place.
+			v.fenceSettled.Store(exited)
 		})
 		if err := m.writeRunningState(); err != nil {
 			slog.ErrorContext(ctx, "FenceVolume: failed to persist state after fencing",
@@ -287,5 +289,171 @@ func (m *Manager) RelaunchIsolationFenced(instance *VM) bool {
 			}
 		})
 	})
+	return true
+}
+
+// CanRelaunchVolumeFenced reports whether instance is a guest this process
+// stopped with a volume fence and may restart in place: in error, wanted
+// running here, its teardown finished, and no restart or teardown under way.
+func (m *Manager) CanRelaunchVolumeFenced(instance *VM) bool {
+	eligible := false
+	m.Inspect(instance, func(v *VM) { eligible = volumeFenceRelaunchable(v) })
+	return eligible
+}
+
+// volumeFenceRelaunchable is CanRelaunchVolumeFenced under the manager lock.
+func volumeFenceRelaunchable(v *VM) bool {
+	return v.Status == StateError && VolumeFenced(v.Instance) && v.fenceSettled.Load() &&
+		v.DesiredState == DesiredRunning && !v.superseded.Load() && !v.fenceRelaunching.Load() &&
+		!v.fenceStarting.Load()
+}
+
+// RelaunchVolumeFenced restarts in place a guest a volume fence stopped, once
+// the caller has shown the record and every dirty marker still name this node.
+// The mount takes each lease again by compare-and-set; a failure stays fenced.
+func (m *Manager) RelaunchVolumeFenced(instance *VM) bool {
+	// The claim is made under the lock a fenced detach decides under, and only
+	// the claim: a detach after it sees the mark and refuses.
+	var reason *ec2.StateReason
+	eligible := false
+	instance.attachMu.Lock()
+	m.Inspect(instance, func(v *VM) {
+		eligible = volumeFenceRelaunchable(v)
+		if eligible {
+			reason = v.Instance.StateReason
+			v.stopAfterRelaunch.Store(false)
+			v.fenceRelaunching.Store(true)
+		}
+	})
+	instance.attachMu.Unlock()
+	if !eligible {
+		return false
+	}
+	charged, ok := m.takeFencedRestartCharge(instance)
+	if !ok {
+		m.Inspect(instance, func(v *VM) { v.fenceRelaunching.Store(false) })
+		return false
+	}
+	if err := m.transitionWithPrecheck(instance, StatePending); err != nil {
+		slog.Error("Could not move a volume-fenced instance to pending", "instanceId", instance.ID, "err", err)
+		// A refused transition means another path, such as StartInstances, owns the state.
+		raced := errors.Is(err, ErrInvalidTransition)
+		m.Inspect(instance, func(v *VM) {
+			if !raced && v.Status == StatePending {
+				v.Status = StateError
+			}
+			v.fenceRelaunching.Store(false)
+		})
+		if charged && !raced {
+			m.deallocateResources(instance)
+		}
+		return false
+	}
+	m.goroutineWg.Go(func() {
+		m.finishVolumeFencedRelaunch(instance, reason, m.Run(context.Background(), instance))
+	})
+	return true
+}
+
+// takeFencedRestartCharge takes the vCPU and memory charge a fence returned, so
+// the restarted guest is counted. ok is false, with nothing held, when the node
+// cannot admit it; charged reports whether a charge was taken here.
+func (m *Manager) takeFencedRestartCharge(instance *VM) (charged, ok bool) {
+	need := false
+	m.Inspect(instance, func(v *VM) { need = v.chargeReturned.Load() })
+	if !need || m.deps.Resources == nil || instance.InstanceType == "" {
+		return false, true
+	}
+	if !m.chargeForRestart(instance) {
+		return false, false
+	}
+	return true, true
+}
+
+// finishVolumeFencedRelaunch settles a restart RelaunchVolumeFenced started.
+// A failed launch goes back to StateError with the fence reason, so the next
+// pass may try again; a stop that arrived during a launch that ran is done now.
+func (m *Manager) finishVolumeFencedRelaunch(instance *VM, reason *ec2.StateReason, runErr error) {
+	if runErr != nil {
+		owned := false
+		m.Inspect(instance, func(v *VM) {
+			owned = v.Status == StatePending || v.Status == StateProvisioning || v.Status == StateRunning
+		})
+		if !owned {
+			// A terminate or stop accepted during the launch owns the guest and its teardown.
+			slog.Info("A failed fenced restart leaves the instance to the request that took it",
+				"instanceId", instance.ID, "status", m.Status(instance), "err", runErr)
+			m.Inspect(instance, func(v *VM) {
+				v.fenceRelaunching.Store(false)
+				v.stopAfterRelaunch.Store(false)
+			})
+			return
+		}
+		slog.Error("Restart of a volume-fenced instance failed; the next reconcile tries again",
+			"instanceId", instance.ID, "err", runErr)
+		m.Inspect(instance, func(v *VM) { v.Instance.StateReason = reason })
+		gone := m.releaseFailedRestart(instance)
+		if gone {
+			m.deallocateResources(instance)
+		}
+		if err := m.transitionWithPrecheck(instance, StateError); err != nil {
+			slog.Error("Could not return a failed restart to error", "instanceId", instance.ID, "err", err)
+		}
+		m.Inspect(instance, func(v *VM) {
+			v.fenceSettled.Store(gone)
+			v.fenceRelaunching.Store(false)
+			v.stopAfterRelaunch.Store(false)
+		})
+		return
+	}
+
+	stop := false
+	m.Inspect(instance, func(v *VM) {
+		if VolumeFenced(v.Instance) && v.Status == StateRunning {
+			v.Instance.StateReason = nil
+		}
+		v.fenceRelaunching.Store(false)
+		v.fenceSettled.Store(false)
+		stop = v.stopAfterRelaunch.Swap(false) && v.Status == StateRunning
+	})
+	if err := m.writeRunningState(); err != nil {
+		slog.Error("Could not persist a restarted instance", "instanceId", instance.ID, "err", err)
+	}
+	if !stop {
+		return
+	}
+	slog.Info("Stopping a restarted instance: a stop arrived during its restart", "instanceId", instance.ID)
+	if err := m.Stop(instance.ID); err != nil {
+		slog.Error("Could not stop an instance a stop arrived for during its restart",
+			"instanceId", instance.ID, "err", err)
+	}
+}
+
+// releaseFailedRestart undoes what a failed fenced restart left behind: a QEMU
+// it started, its taps, and its exports, given up without a seal. It reports
+// whether the guest is shown gone; if not, the exports stay and no retry runs.
+func (m *Manager) releaseFailedRestart(instance *VM) bool {
+	if pid, err := hostprocess.ReadGuestPid(instance.ID); err == nil && pid > 0 {
+		if !hostprocess.ProcessExited(pid) {
+			if kerr := hostprocess.ForceKillProcess(pid, fencedQEMUKillTimeout); kerr != nil {
+				slog.Error("A failed fenced restart left a QEMU that would not exit; the operator decides",
+					"instanceId", instance.ID, "pid", pid, "err", kerr)
+				return false
+			}
+		}
+		_ = hostprocess.RemoveGuestPid(instance.ID)
+	} else if names, nerr := liveQEMUNames(qemuProcRoot); nerr != nil || names[instance.ID] {
+		// No PID file to prove the exit, so a QEMU that names the guest keeps its exports.
+		slog.Error("A failed fenced restart may have left a QEMU this node cannot show gone; the operator decides",
+			"instanceId", instance.ID, "err", nerr)
+		return false
+	}
+	m.cleanupVPCTaps(instance)
+	if m.deps.VolumeMounter != nil {
+		if err := m.deps.VolumeMounter.Abandon(context.Background(), instance, "fenced restart failed"); err != nil {
+			slog.Warn("Could not give up the exports of a failed fenced restart; the next mount reuses them",
+				"instanceId", instance.ID, "err", err)
+		}
+	}
 	return true
 }

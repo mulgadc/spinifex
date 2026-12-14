@@ -121,6 +121,10 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		if m.holdIsolationFenced(instance) {
 			continue
 		}
+		fencedHeld, fencedKeep := m.holdUnfinishedFencedRestart(instance)
+		if fencedHeld {
+			continue
+		}
 
 		if instance.Status == StateTerminated {
 			if !m.MigrateTerminatedToKV(instance) {
@@ -209,8 +213,13 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 		// be adopted on one reading and relaunched on another.
 		finishing := instance.Status == StateStopping || instance.Status == StateShuttingDown
 		alive := isInstanceProcessRunning(instance)
+		// An unfinished fenced restart kept above is never cold-booted on a later reading.
+		if fencedKeep && !alive {
+			m.holdFencedRestart(instance)
+			continue
+		}
 		socketsValid := alive && AreVolumeSocketsValid(instance)
-		reconnects := !finishing && alive && (socketsValid || !m.backingStoreReady())
+		reconnects := !finishing && alive && (fencedKeep || socketsValid || !m.backingStoreReady())
 
 		// A stale export under a ready store is an orphan: reap it before admission,
 		// so a refusal below never reports stopped while its QEMU still runs.
@@ -275,6 +284,13 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 					"instance", instance.ID)
 			}
 			if err := m.reconnectInstance(instance); err != nil {
+				if fencedKeep {
+					// The fence reason must stay, or a later restore cold-boots it without the marker check.
+					slog.Error("Failed to reconnect to an unfinished fenced restart; holding it",
+						"instanceId", instance.ID, "err", err)
+					m.holdFencedRestart(instance)
+					continue
+				}
 				slog.Error("Failed to reconnect to running instance, marking recovery-failed to preserve user data",
 					"instanceId", instance.ID, "err", err)
 				m.MarkRecoveryFailed(instance, "reconnect_failed")
@@ -324,6 +340,42 @@ func (m *Manager) resumeRecoveryFailed(instance *VM) bool {
 		"instance", instance.ID, "restartCount", instance.Health.RestartCount,
 		"failures", instance.Health.CrashCount, "lastReason", instance.Health.LastCrashReason)
 	return true
+}
+
+// holdUnfinishedFencedRestart returns a fenced restart that the daemon stopped
+// before its guest ran to StateError with its fence reason, so restore never
+// relaunches it without the dirty-marker check. keep reports a live guest that
+// restore must reconnect to; the caller acts on this one reading only.
+func (m *Manager) holdUnfinishedFencedRestart(instance *VM) (held, keep bool) {
+	if !VolumeFenced(instance.Instance) {
+		return false, false
+	}
+	switch instance.Status {
+	case StatePending, StateProvisioning, StateRunning:
+	default:
+		return false, false
+	}
+	if isInstanceProcessRunning(instance) {
+		if AreVolumeSocketsValid(instance) || !m.backingStoreReady() {
+			return false, true
+		}
+		if !killOrphanedQEMU(instance) {
+			return true, false
+		}
+	}
+	m.holdFencedRestart(instance)
+	return true, false
+}
+
+// holdFencedRestart leaves an unfinished fenced restart in StateError for the
+// rejoin reconcile, which checks the dirty markers before any launch.
+func (m *Manager) holdFencedRestart(instance *VM) {
+	instance.Status = StateError
+	slog.Warn("A restart in place of a fenced instance did not finish; it stays stopped for the operator",
+		"instance", instance.ID)
+	if m.deps.Hooks.OnInstanceRecovering != nil {
+		m.deps.Hooks.OnInstanceRecovering(instance)
+	}
 }
 
 // holdIsolationFenced leaves a guest the isolation fence stopped in StateError

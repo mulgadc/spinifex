@@ -19,12 +19,12 @@ import (
 
 const (
 	ecrPullSourceImage = "public.ecr.aws/docker/library/busybox:1.36"
-	ecrReadOnlyPolicy  = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+	ecrPullOnlyPolicy  = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly"
 )
 
 // runPodPullsFromECR pushes an image to the account's ECR repository and runs
 // it in a pod with no imagePullSecret. The kubelet must pull it with the node
-// role, which has only the ECR read-only policy, as on AWS.
+// role, which has only the ECR pull-only policy, as on AWS.
 func runPodPullsFromECR(t *testing.T, c *harness.AWSClient, env *harness.Env, artifacts string, fx *clusterFixture) {
 	repo := strings.ToLower(fx.ClusterName) + "-ecr-pull"
 	out, err := c.ECR.CreateRepository(&ecr.CreateRepositoryInput{RepositoryName: aws.String(repo)})
@@ -36,9 +36,8 @@ func runPodPullsFromECR(t *testing.T, c *harness.AWSClient, env *harness.Env, ar
 	t.Logf("repository URI: %s", uri)
 
 	harness.Phase(t, "Pushing %s to %s", ecrPullSourceImage, ref)
-	dockerConfig := filepath.Join(artifacts, "ecr-pull-docker")
-	require.NoError(t, os.MkdirAll(dockerConfig, 0o700))
-	docker := harness.NewDocker(t, dockerConfig)
+	// Outside the artifact tree, which a failed run uploads: it holds the token.
+	docker := harness.NewDocker(t, t.TempDir())
 	pass := harness.ECRGetLoginPassword(t, c)
 	lout, err := docker.RunStdin(time.Minute, pass, "login", host, "-u", "AWS", "--password-stdin")
 	require.NoErrorf(t, err, "docker login %s: %s", host, lout)
@@ -53,17 +52,23 @@ func runPodPullsFromECR(t *testing.T, c *harness.AWSClient, env *harness.Env, ar
 
 	nodeRoleArn, nodeRoleName := ensureNodeRole(t, c, fx)
 	_, err = c.IAM.AttachRolePolicy(&iam.AttachRolePolicyInput{
-		RoleName: aws.String(nodeRoleName), PolicyArn: aws.String(ecrReadOnlyPolicy),
+		RoleName: aws.String(nodeRoleName), PolicyArn: aws.String(ecrPullOnlyPolicy),
 	})
-	require.NoError(t, err, "attach %s to %s", ecrReadOnlyPolicy, nodeRoleName)
+	require.NoError(t, err, "attach %s to %s", ecrPullOnlyPolicy, nodeRoleName)
 	t.Cleanup(func() {
 		_, _ = c.IAM.DetachRolePolicy(&iam.DetachRolePolicyInput{
-			RoleName: aws.String(nodeRoleName), PolicyArn: aws.String(ecrReadOnlyPolicy),
+			RoleName: aws.String(nodeRoleName), PolicyArn: aws.String(ecrPullOnlyPolicy),
 		})
 	})
 
+	// SPINIFEX_EKS_ECR_INSTANCE_TYPE runs this worker on another type, such as
+	// gb10.large, so the pull is also shown on a container guest worker.
+	var types []string
+	if it := os.Getenv("SPINIFEX_EKS_ECR_INSTANCE_TYPE"); it != "" {
+		types = []string{it}
+	}
 	const nodegroup = "ecr-pull-e2e-ng"
-	createWorkerNodegroup(t, c, fx, nodegroup, nodeRoleArn, nil)
+	createWorkerNodegroup(t, c, fx, nodegroup, nodeRoleArn, nil, types...)
 
 	kc := harness.NewKubectl(t, writeKubeconfig(t, artifacts, fx.Cluster), getTokenEnv(t, env))
 	const podName = "ecr-pull-e2e"

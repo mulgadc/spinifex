@@ -20,18 +20,12 @@ import (
 )
 
 // createWorkerNodegroup creates a one-worker nodegroup (optionally from a launch
-// template), waits for it to be ACTIVE, and deletes it on cleanup.
-func createWorkerNodegroup(t *testing.T, c *harness.AWSClient, fx *clusterFixture, nodegroup, nodeRoleArn string, lt *eks.LaunchTemplateSpecification) {
+// template or of instanceTypes), waits for it to be ACTIVE, and deletes it on cleanup.
+func createWorkerNodegroup(t *testing.T, c *harness.AWSClient, fx *clusterFixture, nodegroup, nodeRoleArn string, lt *eks.LaunchTemplateSpecification, instanceTypes ...string) {
 	t.Helper()
 	harness.Phase(t, "Creating worker nodegroup %s", nodegroup)
-	// SPINIFEX_EKS_INSTANCE_TYPE runs the workers on another type, such as a
-	// container guest type. A launch template keeps its own type.
-	var types []*string
-	if it := os.Getenv("SPINIFEX_EKS_INSTANCE_TYPE"); it != "" && lt == nil {
-		types = aws.StringSlice([]string{it})
-	}
 	_, err := c.EKS.CreateNodegroup(&eks.CreateNodegroupInput{
-		InstanceTypes:  types,
+		InstanceTypes:  aws.StringSlice(instanceTypes),
 		ClusterName:    aws.String(fx.ClusterName),
 		NodegroupName:  aws.String(nodegroup),
 		Subnets:        aws.StringSlice([]string{fx.SubnetID}),

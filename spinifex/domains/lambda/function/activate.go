@@ -13,18 +13,18 @@ import (
 )
 
 // Readiness reports why a function whose code is stored cannot run yet, or nil
-// when it can. Its error text becomes the function's StateReason; a *Failure
-// fails the function instead of leaving it Pending.
+// when it can. Its error text becomes the function's StateReason; an
+// *ActivationFailedError fails the function instead of leaving it Pending.
 type Readiness func(ctx context.Context, rec Record) error
 
-// Failure is a definitive readiness refusal: the function becomes Failed with
-// this reason code and public reason.
-type Failure struct {
+// ActivationFailedError is a definitive readiness refusal: the function
+// becomes Failed with this reason code and public reason.
+type ActivationFailedError struct {
 	ReasonCode string
 	Reason     string
 }
 
-func (f *Failure) Error() string { return f.Reason }
+func (f *ActivationFailedError) Error() string { return f.Reason }
 
 // SetReadiness enables activation. Without it no function ever leaves Pending.
 func (s *MetaService) SetReadiness(r Readiness) {
@@ -139,7 +139,7 @@ func (s *MetaService) activateOne(ctx context.Context, kv jetstream.KeyValue, ke
 	if rec.State != StatePending || rec.Code.State != CodeStored {
 		return nil
 	}
-	var failure *Failure
+	var failure *ActivationFailedError
 	if notReady := ready(ctx, rec); errors.As(notReady, &failure) {
 		rec.State, rec.StateReasonCode, rec.StateReason = StateFailed, failure.ReasonCode, failure.Reason
 	} else if notReady != nil {

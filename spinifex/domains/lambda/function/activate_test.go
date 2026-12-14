@@ -132,7 +132,7 @@ func TestActivation_FailureFailsTheFunction(t *testing.T) {
 	calls := 0
 	svc.SetReadiness(func(context.Context, function.Record) error {
 		calls++
-		return &function.Failure{ReasonCode: function.ReasonCodeInsufficientRolePermissions, Reason: function.ReasonRoleCannotBeAssumed}
+		return &function.ActivationFailedError{ReasonCode: function.ReasonCodeInsufficientRolePermissions, Reason: function.ReasonRoleCannotBeAssumed}
 	})
 
 	require.NoError(t, svc.ActivatePending(t.Context()))
@@ -162,7 +162,7 @@ func TestActivation_ConcurrentChangeWinsOverFailure(t *testing.T) {
 		require.NoError(t, err)
 		_, err = kv.Put(ctx, function.KVFunctionKey(actRegion, rec.FunctionName), data)
 		require.NoError(t, err)
-		return &function.Failure{ReasonCode: function.ReasonCodeInsufficientRolePermissions, Reason: function.ReasonRoleCannotBeAssumed}
+		return &function.ActivationFailedError{ReasonCode: function.ReasonCodeInsufficientRolePermissions, Reason: function.ReasonRoleCannotBeAssumed}
 	})
 
 	require.NoError(t, svc.ActivatePending(t.Context()))

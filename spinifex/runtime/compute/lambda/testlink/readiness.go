@@ -44,7 +44,7 @@ func (d *Daemon) roleReady(ctx context.Context, rec function.Record) error {
 	case stsdomain.RoleRefused:
 		slog.Warn("Lambda test link: execution role refused before activation",
 			"function_id", rec.FunctionID, "err", err)
-		return &function.Failure{
+		return &function.ActivationFailedError{
 			ReasonCode: function.ReasonCodeInsufficientRolePermissions,
 			Reason:     function.ReasonRoleCannotBeAssumed,
 		}

@@ -103,6 +103,7 @@ func TestCheckServiceRole_StoredRoles(t *testing.T) {
 		{"undecodable record", "arn:aws:iam::" + checkAccount + ":role/garbled", stsdomain.RoleUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got, err := stsdomain.CheckServiceRole(t.Context(), reader, checkService, checkAccount, tc.arn)
 			assert.Equal(t, tc.want, got)
 			if tc.want == stsdomain.RoleTrusted {
@@ -159,6 +160,7 @@ func TestCheckServiceRole_UndecidedReads(t *testing.T) {
 		{"cancelled", func(ctx context.Context) (*iamdomain.Role, error) { <-ctx.Done(); return nil, ctx.Err() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			if tc.name == "cancelled" {
 				var cancel context.CancelFunc
@@ -191,6 +193,7 @@ func TestCheckServiceRole_ReadAfterCancellationIsUnknown(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			got, err := stsdomain.CheckServiceRole(ctx, &countingReader{fn: tc.fn}, checkService, checkAccount, arn)

@@ -227,6 +227,11 @@ func TestEKS(t *testing.T) {
 		runWorkerIMDS(t, c, env, artifacts, fx)
 	})
 
+	t.Run("PodPullsFromECR", func(t *testing.T) {
+		requireClusterReady(t, fx)
+		runPodPullsFromECR(t, c, env, artifacts, fx)
+	})
+
 	t.Run("WorkerIMDSLaunchTemplate", func(t *testing.T) {
 		requireClusterReady(t, fx)
 		runWorkerIMDSLaunchTemplate(t, c, fx)

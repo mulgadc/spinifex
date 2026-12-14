@@ -371,7 +371,8 @@ export async function downloadObject(
   const bytes = await response.Body.transformToByteArray()
 
   const url = URL.createObjectURL(
-    new Blob([bytes], { type: response.ContentType }),
+    // The SDK types the bytes over ArrayBufferLike; Blob needs an ArrayBuffer copy.
+    new Blob([new Uint8Array(bytes)], { type: response.ContentType }),
   )
 
   const link = document.createElement("a")

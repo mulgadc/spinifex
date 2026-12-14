@@ -29,6 +29,9 @@ type stubENI struct {
 	attachErr    error
 	attachedID   string // returned with attachErr when the attach itself landed
 	releaseErr   error
+	// attachGate, when set, holds Attach until it closes; attachEntered is told first.
+	attachGate    chan struct{}
+	attachEntered chan struct{}
 	lastSubnet   string
 	lastSGs      []string
 	released     []string
@@ -53,6 +56,10 @@ func (s *stubENI) Allocate(_ context.Context, _, subnetID string, sgs []*string)
 
 func (s *stubENI) Attach(_ context.Context, _, _, _ string) (string, error) {
 	s.attachCalls++
+	if s.attachGate != nil {
+		close(s.attachEntered)
+		<-s.attachGate
+	}
 	if s.attachErr != nil {
 		return s.attachedID, s.attachErr
 	}
@@ -184,6 +191,47 @@ func TestRunTask_Awsvpc_AttachFailure_RollsBack(t *testing.T) {
 	}, testAccountID)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), aws.Int64Value(di.ContainerInstances[0].RunningTasksCount))
+}
+
+// RunTask assigns no task while the ENI attach, which waits for the ENI's DNS
+// listeners, is pending, and none at all when that attach fails.
+func TestRunTask_Awsvpc_NoAssignWhileAttachPending(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		attachErr error
+		assigned  int
+	}{
+		{"listeners bound", nil, 1},
+		{"listeners not bound", errors.New("bind ENI listeners: DNS listeners not bound"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc, _ := newTestService(t)
+			eni := &stubENI{attachErr: tc.attachErr, attachGate: make(chan struct{}), attachEntered: make(chan struct{})}
+			svc.eni = eni
+			_, err := svc.CreateCluster(context.Background(), &ecs.CreateClusterInput{ClusterName: aws.String("web")}, testAccountID)
+			require.NoError(t, err)
+			registerAwsvpcTaskDef(t, svc, "app", 128, 256)
+			registerInstance(t, svc, "web", "i-1", 1024, 2048)
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := svc.RunTask(context.Background(), awsvpcRunInput(), testAccountID)
+				done <- err
+			}()
+			<-eni.attachEntered
+			poll, err := svc.PollAssignments(context.Background(), &PollAssignmentsInput{Cluster: "web", ContainerInstance: "i-1"}, testAccountID)
+			require.NoError(t, err)
+			assert.Empty(t, poll.Assignments, "task assigned before its ENI attach returned")
+
+			close(eni.attachGate)
+			require.NoError(t, <-done)
+			poll, err = svc.PollAssignments(context.Background(), &PollAssignmentsInput{Cluster: "web", ContainerInstance: "i-1"}, testAccountID)
+			require.NoError(t, err)
+			assert.Len(t, poll.Assignments, tc.assigned)
+		})
+	}
 }
 
 // singleTaskRecord returns the sole task record in cluster, or found=false when

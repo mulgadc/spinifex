@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+# wan-bridge.sh: puts the wired uplink on br-wan with its MAC, address and routes,
+# or reverts. Sourced by setup.sh; returns 0 always. Test seams: WB_SYS, WB_ETC,
+# WB_BACKUP_ROOT, WB_REVERT_SECS, WB_CHECK_SECS, WB_CHECK_TRIES, WB_TEST_BREAK.
+
+WB_SYS="${WB_SYS:-/sys}"
+WB_ETC="${WB_ETC:-/etc}"
+WB_BRIDGE="br-wan"
+WB_BACKUP_ROOT="${WB_BACKUP_ROOT:-/var/lib/spinifex/hostnet-backup}"
+WB_CHECK_SECS="${WB_CHECK_SECS:-30}"
+WB_REVERT_SECS="${WB_REVERT_SECS:-90}"
+# The timer must outlast the apply step and its checks, or it reverts a good change.
+if [ "$WB_REVERT_SECS" -lt $((WB_CHECK_SECS + 30)) ]; then
+    WB_REVERT_SECS=$((WB_CHECK_SECS + 30))
+fi
+WB_PROBE_URL="${WB_PROBE_URL:-https://install.mulgadc.com}"
+WB_DOCS="https://docs.mulgadc.com/docs/host-network-setup#bridge-setup-physical-network-wiring"
+WB_NAT_DOCS="https://docs.mulgadc.com/docs/external-connectivity-modes"
+
+wb_say() { echo "  [wan-bridge] $*"; }
+
+# The device of the route the kernel uses, not the first default route listed:
+# a host can carry a lower-priority default on a dead link (Jetson l4tbr0).
+wb_uplink() {
+    ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
+wb_gateway() {
+    ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}'
+}
+
+# IPv4 routes on the NIC other than its connected subnet, as "dest gateway".
+wb_routes() {
+    ip -4 route show dev "$1" 2>/dev/null | awk '$0 !~ /proto kernel/ {via="-"; for(i=2;i<NF;i++) if($i=="via") via=$(i+1); print $1, via}'
+}
+
+# Peers of established SSH sessions that reach this host through the NIC,
+# as "peer gateway". sudo drops SSH_CONNECTION, so read the sockets.
+wb_ssh_peers() {
+    local nic="$1" peer dev via
+    { ss -Htn state established '( sport = :22 )' 2>/dev/null | awk '{print $4}'
+      [ -n "${SSH_CONNECTION:-}" ] && echo "${SSH_CONNECTION%% *}:0"
+    } | sed -n 's/^\(\[::ffff:\)\{0,1\}\([0-9.]*\)\]\{0,1\}:[0-9]*$/\2/p' | sort -u |
+    while read -r peer; do
+        [ -n "$peer" ] || continue
+        dev=$(ip -4 route get "$peer" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        [ "$dev" = "$nic" ] || continue
+        via=$(ip -4 route get "$peer" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}')
+        echo "$peer ${via:--}"
+    done
+}
+
+wb_is_bridge() {
+    [ -d "$WB_SYS/class/net/$1/bridge" ] && return 0
+    command -v ovs-vsctl >/dev/null 2>&1 && ovs-vsctl br-exists "$1" 2>/dev/null
+}
+
+wb_uevent() {
+    sed -n "s/^$2=//p" "$WB_SYS/class/net/$1/uevent" 2>/dev/null
+}
+
+wb_is_wireless() {
+    local nic="$1"
+    [ -e "$WB_SYS/class/net/$nic/wireless" ] && return 0
+    [ -e "$WB_SYS/class/net/$nic/phy80211" ] && return 0
+    case "$(wb_uevent "$nic" DEVTYPE)" in wlan|wwan) return 0 ;; esac
+    case "$nic" in wl*|ww*|ppp*) return 0 ;; esac
+    return 1
+}
+
+# A wired NIC that exists but has no link, for the "connect it" hint.
+wb_unplugged_wired() {
+    local d nic
+    for d in "$WB_SYS"/class/net/*; do
+        nic=$(basename "$d")
+        [ -e "$d/device" ] || continue
+        wb_is_wireless "$nic" && continue
+        [ "$(cat "$d/carrier" 2>/dev/null)" = "0" ] || continue
+        echo "$nic"
+        return 0
+    done
+    return 1
+}
+
+wb_cloud_vendor() {
+    local v
+    v="$(cat "$WB_SYS/class/dmi/id/sys_vendor" "$WB_SYS/class/dmi/id/product_name" 2>/dev/null | tr '\n' ' ')"
+    case "$v" in
+        *"Amazon EC2"*|*Google*|*"Microsoft Corporation"*|*OracleCloud*|*DigitalOcean*|*Hetzner*|*Exoscale*|*Vultr*|*Linode*|*Akamai*|*Scaleway*)
+            echo "$v" | sed 's/ *$//'
+            return 0 ;;
+    esac
+    return 1
+}
+
+wb_firewall_names() {
+    local nic="$1"
+    if command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -qw -- "$nic"; then
+        return 0
+    fi
+    if command -v iptables-save >/dev/null 2>&1 && { iptables-save 2>/dev/null; ip6tables-save 2>/dev/null; } | grep -qw -- "$nic"; then
+        return 0
+    fi
+    return 1
+}
+
+wb_nm_manages() {
+    command -v nmcli >/dev/null 2>&1 || return 1
+    systemctl is-active --quiet NetworkManager 2>/dev/null || return 1
+    local state
+    state=$(nmcli -g GENERAL.STATE device show "$1" 2>/dev/null)
+    case "$state" in
+        *externally*) return 1 ;;
+        100*) return 0 ;;
+    esac
+    return 1
+}
+
+# netplan owns the NIC when netplan lists it under ethernets by name. Only a
+# DHCP stanza is moved; a static stanza is copied by hand.
+wb_netplan_names() {
+    command -v netplan >/dev/null 2>&1 || return 1
+    netplan get ethernets 2>/dev/null | grep -q "^$1:"
+}
+
+wb_netplan_dhcp_only() {
+    local key keys
+    command -v netplan >/dev/null 2>&1 || return 1
+    keys=$(netplan get "ethernets.$1" 2>/dev/null | awk -F: '/^[a-z]/{print $1}')
+    [ -n "$keys" ] || return 1
+    for key in $keys; do
+        case "$key" in
+            dhcp4|dhcp6|match|set-name|optional|dhcp-identifier|wakeonlan|mtu|accept-ra|renderer) ;;
+            *) return 1 ;;
+        esac
+    done
+    [ "$(netplan get "ethernets.$1.dhcp4" 2>/dev/null)" = "true" ]
+}
+
+wb_ifupdown_method() {
+    awk -v nic="$1" '$1=="iface" && $2==nic && $3=="inet" {print $4; exit}' "$WB_ETC/network/interfaces" 2>/dev/null
+}
+
+# Prints nm | netplan | ifupdown, or a reason on stderr.
+wb_owner() {
+    local nic="$1" owners=""
+    wb_nm_manages "$nic" && owners="$owners nm"
+    if wb_netplan_names "$nic"; then
+        case "$owners" in *nm*) ;; *) owners="$owners netplan" ;; esac
+    fi
+    [ -n "$(wb_ifupdown_method "$nic")" ] && owners="$owners ifupdown"
+    owners="${owners# }"
+    case "$owners" in
+        nm|netplan|ifupdown) echo "$owners"; return 0 ;;
+        "") echo "no network tool that this installer supports manages $nic (NetworkManager, netplan or ifupdown)" >&2 ;;
+        *) echo "more than one network tool manages $nic ($owners)" >&2 ;;
+    esac
+    return 1
+}
+
+# Prints nothing and returns 0 when the case is clear; else prints the reason.
+wb_why_not() {
+    local nic="$1" n
+    if [ ! -e "$WB_SYS/class/net/$nic/device" ]; then
+        echo "$nic is not a physical NIC"; return 1
+    fi
+    case "$(wb_uevent "$nic" DEVTYPE)" in
+        vlan|bond|bridge) echo "$nic is a $(wb_uevent "$nic" DEVTYPE)"; return 1 ;;
+    esac
+    if [ -e "$WB_SYS/class/net/$nic/master" ]; then
+        echo "$nic is already a port of $(basename "$(readlink "$WB_SYS/class/net/$nic/master")")"; return 1
+    fi
+    if [ -e "$WB_SYS/class/net/$WB_BRIDGE" ]; then
+        echo "$WB_BRIDGE exists but is not the uplink"; return 1
+    fi
+    n=$(ip -4 -o addr show dev "$nic" 2>/dev/null | wc -l)
+    if [ "$n" -ne 1 ]; then
+        echo "$nic has $n IPv4 addresses (this installer copies exactly one)"; return 1
+    fi
+    if [ "$(ip rule show 2>/dev/null | grep -cvE '^(0|32766|32767):')" -ne 0 ]; then
+        echo "the host has policy routing rules"; return 1
+    fi
+    if wb_firewall_names "$nic"; then
+        echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1
+    fi
+    local cloud
+    if cloud=$(wb_cloud_vendor); then
+        echo "this host is a cloud VM ($cloud); a cloud network drops guest MAC addresses, so use nat mode: $WB_NAT_DOCS"; return 1
+    fi
+    local owner
+    owner=$(wb_owner "$nic" 2>&1) || { echo "$owner"; return 1; }
+    if [ "$owner" = netplan ] && ! wb_netplan_dhcp_only "$nic"; then
+        echo "netplan gives $nic a static config, which this installer does not move"; return 1
+    fi
+    if [ "$owner" = ifupdown ]; then
+        case "$(wb_ifupdown_method "$nic")" in
+            dhcp|static) ;;
+            *) echo "ifupdown configures $nic with inet $(wb_ifupdown_method "$nic")"; return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+wb_render_netplan() {
+    local nic="$1" mac="$2"
+    cat <<EOF
+# Written by the Spinifex installer: $nic is a port of $WB_BRIDGE, which keeps
+# the MAC address and DHCP lease of $nic. Overrides the dhcp4 setting of $nic.
+network:
+  version: 2
+  ethernets:
+    $nic:
+      dhcp4: false
+      dhcp6: false
+  bridges:
+    $WB_BRIDGE:
+      interfaces: [$nic]
+      macaddress: "$mac"
+      dhcp4: true
+      parameters:
+        stp: false
+EOF
+}
+
+# Rewrites an interfaces file: the NIC stanza becomes inet manual and its
+# options move to a new br-wan stanza with the NIC's method.
+wb_render_ifupdown() {
+    local nic="$1" mac="$2" file="$3"
+    awk -v nic="$nic" -v mac="$mac" -v br="$WB_BRIDGE" '
+        function flush() {
+            if (!inside) return
+            printf "\nauto %s\niface %s inet %s\n", br, br, method
+            printf "    bridge_ports %s\n    bridge_hw %s\n    bridge_stp off\n    bridge_fd 0\n    bridge_maxwait 0\n", nic, mac
+            printf "%s%s", opts, gap
+            inside=0; gap=""
+        }
+        /^[ \t]*(iface|auto|allow-|mapping|source|source-directory)[ \t]/ { flush() }
+        $1=="iface" && $2==nic && $3=="inet" {
+            method=$4; inside=1; opts=""
+            print "iface " nic " inet manual"
+            next
+        }
+        inside && /^[ \t]+[^ \t#]/ { opts = opts gap $0 "\n"; gap=""; next }
+        inside && /^[ \t]*(#.*)?$/ { gap = gap $0 "\n"; next }
+        { print }
+        END { flush() }
+    ' "$file"
+}
+
+wb_nm_get() { nmcli -g "$2" connection show "$1" 2>/dev/null; }
+
+wb_write_scripts() {
+    local nic="$1" owner="$2" mac="$3" dir="$4" cidr="$5" gw="$6" probe="$7"
+    local old="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via
+
+    {
+        echo "#!/bin/sh"
+        echo "# Restores the network config from before the Spinifex installer made $WB_BRIDGE."
+        echo "set +e"
+        case "$owner" in
+            nm)
+                echo "nmcli connection delete $WB_BRIDGE-port-$nic $WB_BRIDGE"
+                echo "rm -f $WB_ETC/NetworkManager/conf.d/90-spinifex-br-wan.conf"
+                echo "nmcli general reload conf"
+                ;;
+            netplan)
+                echo "rm -f $WB_ETC/netplan/60-spinifex-br-wan.yaml"
+                echo "ip link del $WB_BRIDGE"
+                echo "netplan apply"
+                ;;
+            ifupdown)
+                echo "ifdown $WB_BRIDGE"
+                echo "cp '$dir/interfaces' $WB_ETC/network/interfaces"
+                echo "ip link del $WB_BRIDGE"
+                echo "ifup $nic"
+                ;;
+        esac
+    } > "$dir/restore.sh"
+
+    {
+        echo "#!/bin/sh"
+        echo "# Applies $WB_BRIDGE, checks it, and keeps it or restores the old config."
+        echo "log() { echo \"\$(date -u +%H:%M:%S) \$*\"; }"
+        case "$owner" in
+            nm)
+                old=$(nmcli -g GENERAL.CONNECTION device show "$nic" 2>/dev/null)
+                old_file=$(nmcli -g DEVICE,FILENAME connection show --active 2>/dev/null | awk -F: -v d="$nic" '$1==d {print $2; exit}')
+                ipv4m=$(wb_nm_get "$old" ipv4.method); ipv4a=$(wb_nm_get "$old" ipv4.addresses)
+                ipv4g=$(wb_nm_get "$old" ipv4.gateway); ipv4d=$(wb_nm_get "$old" ipv4.dns)
+                ipv6m=$(wb_nm_get "$old" ipv6.method); cid=$(wb_nm_get "$old" ipv4.dhcp-client-id)
+                ipv4r=$(wb_nm_get "$old" ipv4.routes)
+                printf 'nmcli connection add type bridge ifname %s con-name %s bridge.stp no bridge.mac-address %s ipv4.method %s' \
+                    "$WB_BRIDGE" "$WB_BRIDGE" "$mac" "${ipv4m:-auto}"
+                [ -n "$ipv4a" ] && printf " ipv4.addresses '%s'" "$ipv4a"
+                [ -n "$ipv4g" ] && printf " ipv4.gateway '%s'" "$ipv4g"
+                [ -n "$ipv4d" ] && printf " ipv4.dns '%s'" "$ipv4d"
+                [ -n "$cid" ] && printf " ipv4.dhcp-client-id '%s'" "$cid"
+                [ -n "$ipv4r" ] && printf " ipv4.routes '%s'" "$ipv4r"
+                printf " ipv6.method %s || exit 1\n" "${ipv6m:-auto}"
+                echo "nmcli connection add type ethernet ifname $nic con-name $WB_BRIDGE-port-$nic master $WB_BRIDGE slave-type bridge || { sh '$dir/restore.sh'; exit 1; }"
+                printf "printf '[main]\\\\nno-auto-default=%s\\\\n' > %s/NetworkManager/conf.d/90-spinifex-br-wan.conf\n" "$mac" "$WB_ETC"
+                echo "nmcli general reload conf"
+                echo "nmcli connection up $WB_BRIDGE-port-$nic"
+                # A profile under /run is in memory only; no-auto-default keeps it away.
+                if [ -n "$old" ] && [ "${old_file#/etc/}" != "$old_file" ]; then
+                    echo "nmcli connection modify '$old' connection.autoconnect no"
+                    echo "nmcli connection modify '$old' connection.autoconnect yes" >> "$dir/restore.sh"
+                fi
+                echo "nmcli device connect $nic" >> "$dir/restore.sh"
+                ;;
+            netplan)
+                echo "cp '$dir/60-spinifex-br-wan.yaml' $WB_ETC/netplan/60-spinifex-br-wan.yaml"
+                echo "chmod 600 $WB_ETC/netplan/60-spinifex-br-wan.yaml"
+                echo "netplan apply"
+                ;;
+            ifupdown)
+                echo "ifdown $nic"
+                echo "cp '$dir/interfaces.new' $WB_ETC/network/interfaces"
+                echo "ifup $nic; ifup $WB_BRIDGE"
+                ;;
+        esac
+        [ "${WB_TEST_BREAK:-}" = gateway ] && echo "ip route replace default via 192.0.2.1 dev $WB_BRIDGE onlink"
+        echo "checks_pass() {"
+        echo "    ip -4 -o addr show dev $WB_BRIDGE | grep -qF ' $cidr ' || return 1"
+        while read -r dest via; do
+            [ -n "$dest" ] || continue
+            echo "    ip -4 route show dev $WB_BRIDGE | awk '\$1==\"$dest\" {v=\"-\"; for(i=2;i<NF;i++) if(\$i==\"via\") v=\$(i+1); if(v==\"$via\") f=1} END{exit !f}' || return 1"
+        done < "$dir/routes"
+        while read -r dest via; do
+            [ -n "$dest" ] || continue
+            echo "    [ \"\$(ip -4 route get $dest | awk 'NR==1 {d=\"\";v=\"-\"; for(i=1;i<NF;i++){if(\$i==\"dev\")d=\$(i+1); if(\$i==\"via\")v=\$(i+1)}; print d, v}')\" = \"$WB_BRIDGE $via\" ] || return 1"
+        done < "$dir/ssh-peers"
+        [ "$probe" = yes ] && echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
+        echo "    return 0"
+        echo "}"
+        cat <<EOF
+ok=0
+i=0
+end=\$((\$(date +%s) + ${WB_CHECK_SECS:-30}))
+while [ \$i -lt ${WB_CHECK_TRIES:-1000} ] && [ \$(date +%s) -lt \$end ]; do
+    i=\$((i+1))
+    if checks_pass; then ok=1; break; fi
+    sleep 1
+done
+if [ \$ok = 1 ]; then
+    systemctl stop spx-wan-bridge-revert.timer
+    log "$WB_BRIDGE is up with $cidr, its routes and its SSH sessions; revert timer stopped"
+    exit 0
+fi
+log "$WB_BRIDGE check failed; restoring the old config"
+ip -4 -o addr show dev $WB_BRIDGE; ip -4 route get 1.1.1.1
+systemctl stop spx-wan-bridge-revert.timer
+sh '$dir/restore.sh'
+exit 1
+EOF
+    } > "$dir/apply.sh"
+    chmod 0755 "$dir/apply.sh" "$dir/restore.sh"
+}
+
+# wan_bridge_run: the installer stage, run as root. Always returns 0.
+wan_bridge_run() {
+    local nic gw cidr mac owner why dir probe=no rc
+    if [ "$(id -u)" -ne 0 ]; then
+        wb_say "$WB_BRIDGE not checked: the stage must run as root"
+        return 0
+    fi
+
+    nic=$(wb_uplink)
+    if [ -z "$nic" ]; then
+        wb_say "no default route: guests on a public subnet get no WAN access. See $WB_DOCS"
+        return 0
+    fi
+    if wb_is_bridge "$nic"; then
+        wb_say "WAN bridge: $nic OK"
+        return 0
+    fi
+    if wb_is_wireless "$nic"; then
+        local wired
+        wb_say "the uplink $nic is Wi-Fi or cellular, which cannot be a bridge port."
+        if wired=$(wb_unplugged_wired); then
+            wb_say "$wired has no link: connect it and run the installer again."
+        fi
+        wb_say "Without a wired uplink, use nat mode: $WB_NAT_DOCS"
+        return 0
+    fi
+    if ! why=$(wb_why_not "$nic"); then
+        wb_say "$WB_BRIDGE not created: $why."
+        wb_say "Create it by hand: $WB_DOCS"
+        return 0
+    fi
+
+    owner=$(wb_owner "$nic")
+    gw=$(wb_gateway)
+    cidr=$(ip -4 -o addr show dev "$nic" | awk '{print $4; exit}')
+    mac=$(cat "$WB_SYS/class/net/$nic/address")
+    if [ "$owner" = ifupdown ] && ! command -v brctl >/dev/null 2>&1; then
+        apt-get install -y -q bridge-utils >/dev/null 2>&1 || {
+            wb_say "$WB_BRIDGE not created: cannot install bridge-utils. Create it by hand: $WB_DOCS"
+            return 0
+        }
+    fi
+    curl -fsS -o /dev/null --max-time 5 "$WB_PROBE_URL" 2>/dev/null && probe=yes
+
+    dir="$WB_BACKUP_ROOT/$(date -u +%Y%m%dT%H%M%SZ)"
+    mkdir -p "$dir"
+    chmod 0700 "$dir"
+    case "$owner" in
+        netplan)
+            cp -a "$WB_ETC/netplan" "$dir/netplan"
+            wb_render_netplan "$nic" "$mac" > "$dir/60-spinifex-br-wan.yaml"
+            ;;
+        ifupdown)
+            cp -a "$WB_ETC/network/interfaces" "$dir/interfaces"
+            wb_render_ifupdown "$nic" "$mac" "$WB_ETC/network/interfaces" > "$dir/interfaces.new"
+            ;;
+        nm)
+            nmcli -g GENERAL.CONNECTION device show "$nic" > "$dir/nm-connection" 2>/dev/null
+            ;;
+    esac
+    wb_routes "$nic" > "$dir/routes"
+    wb_ssh_peers "$nic" > "$dir/ssh-peers"
+    wb_write_scripts "$nic" "$owner" "$mac" "$dir" "$cidr" "$gw" "$probe"
+
+    wb_say "moving $cidr from $nic to $WB_BRIDGE (owner: $owner, MAC $mac kept). The connection pauses for a few seconds."
+    wb_say "backup and restore.sh: $dir"
+    systemctl stop spx-wan-bridge-revert.timer spx-wan-bridge-apply.service >/dev/null 2>&1 || true
+    systemctl reset-failed spx-wan-bridge-revert.service spx-wan-bridge-revert.timer spx-wan-bridge-apply.service >/dev/null 2>&1 || true
+    if ! systemd-run --quiet --on-active="$WB_REVERT_SECS" --unit=spx-wan-bridge-revert /bin/sh "$dir/restore.sh"; then
+        wb_say "$WB_BRIDGE not created: cannot start the revert timer. Create it by hand: $WB_DOCS"
+        return 0
+    fi
+    rc=0
+    systemd-run --quiet --wait --collect --unit=spx-wan-bridge-apply \
+        -p StandardOutput="append:$dir/apply.log" -p StandardError="append:$dir/apply.log" \
+        /bin/sh "$dir/apply.sh" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        wb_say "WAN bridge: $WB_BRIDGE ($nic) OK, $cidr via $gw"
+    else
+        wb_say "$WB_BRIDGE did not pass its checks, so the old config is back. Log: $dir/apply.log"
+        wb_say "Create it by hand: $WB_DOCS"
+    fi
+    return 0
+}

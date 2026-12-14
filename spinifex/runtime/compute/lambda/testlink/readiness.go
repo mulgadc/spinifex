@@ -37,20 +37,21 @@ func (d *Daemon) roleReady(ctx context.Context, rec function.Record) error {
 	if d.ExecutionRole == nil {
 		return notReady(function.ReasonRoleUnchecked)
 	}
-	answer, err := d.ExecutionRole(ctx, rec.AccountID, rec.Role)
+	// The check's error can quote stored policy text, so it is not logged.
+	answer, _ := d.ExecutionRole(ctx, rec.AccountID, rec.Role)
 	switch answer {
 	case stsdomain.RoleTrusted:
 		return nil
 	case stsdomain.RoleRefused:
 		slog.Warn("Lambda test link: execution role refused before activation",
-			"function_id", rec.FunctionID, "err", err)
+			"function_id", rec.FunctionID)
 		return &function.ActivationFailedError{
 			ReasonCode: function.ReasonCodeInsufficientRolePermissions,
 			Reason:     function.ReasonRoleCannotBeAssumed,
 		}
 	default:
 		slog.Warn("Lambda test link: execution role check incomplete; function stays Pending",
-			"function_id", rec.FunctionID, "err", err)
+			"function_id", rec.FunctionID)
 		return notReady(function.ReasonRoleUnchecked)
 	}
 }

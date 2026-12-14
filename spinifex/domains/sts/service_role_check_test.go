@@ -53,6 +53,12 @@ func createRole(t *testing.T, svc *iamdomain.IAMServiceImpl, name, path, trust s
 	return aws.StringValue(out.Role.Arn)
 }
 
+// conditionTrust is a Lambda trust policy whose one statement carries condition.
+func conditionTrust(condition string) string {
+	return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},` +
+		`"Action":"sts:AssumeRole","Condition":` + condition + `}]}`
+}
+
 // countingReader records each lookup and answers from fn.
 type countingReader struct {
 	calls int
@@ -81,6 +87,13 @@ func TestCheckServiceRole_StoredRoles(t *testing.T) {
 	nullCondition := createRole(t, svc, "nullcond", "", nullDoc)
 	require.NoError(t, stsdomain.ServiceTrusts(nullDoc, checkService, checkAccount),
 		"the shared evaluator alone would trust a null condition operator")
+	emptyOperatorDoc := conditionTrust(`{"StringEquals":{}}`)
+	emptyOperator := createRole(t, svc, "emptyop", "", emptyOperatorDoc)
+	require.NoError(t, stsdomain.ServiceTrusts(emptyOperatorDoc, checkService, checkAccount),
+		"the shared evaluator alone would trust an operator with no keys")
+	emptyBlock := createRole(t, svc, "emptyblock", "", conditionTrust(`{}`))
+	nullBlock := createRole(t, svc, "nullblock", "", conditionTrust(`null`))
+	keyed := createRole(t, svc, "keyed", "", conditionTrust(`{"StringEquals":{"aws:SourceAccount":"`+checkAccount+`"}}`))
 
 	roles, err := js.KeyValue(t.Context(), iamdomain.KVBucketRoles)
 	require.NoError(t, err)
@@ -99,7 +112,11 @@ func TestCheckServiceRole_StoredRoles(t *testing.T) {
 		{"deleted role", deleted, stsdomain.RoleRefused},
 		{"trust removed", ec2Only, stsdomain.RoleRefused},
 		{"explicit deny", denied, stsdomain.RoleRefused},
+		{"keyed condition", keyed, stsdomain.RoleTrusted},
 		{"null condition operator", nullCondition, stsdomain.RoleUnknown},
+		{"empty condition operator", emptyOperator, stsdomain.RoleUnknown},
+		{"empty condition block", emptyBlock, stsdomain.RoleUnknown},
+		{"null condition block", nullBlock, stsdomain.RoleUnknown},
 		{"undecodable record", "arn:aws:iam::" + checkAccount + ":role/garbled", stsdomain.RoleUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,9 +171,14 @@ func TestCheckServiceRole_UndecidedReads(t *testing.T) {
 		{"outage", func(context.Context) (*iamdomain.Role, error) { return nil, errors.New("nats: timeout") }},
 		{"no role and no error", func(context.Context) (*iamdomain.Role, error) { return nil, nil }},
 		{"role without ARN", func(context.Context) (*iamdomain.Role, error) {
-			return &iamdomain.Role{AssumeRolePolicyDocument: trustsLambda}, nil
+			return &iamdomain.Role{RoleID: "AROAEXAMPLE", AssumeRolePolicyDocument: trustsLambda}, nil
 		}},
-		{"role without trust", func(context.Context) (*iamdomain.Role, error) { return &iamdomain.Role{ARN: arn}, nil }},
+		{"role without ID", func(context.Context) (*iamdomain.Role, error) {
+			return &iamdomain.Role{ARN: arn, AssumeRolePolicyDocument: trustsLambda}, nil
+		}},
+		{"role without trust", func(context.Context) (*iamdomain.Role, error) {
+			return &iamdomain.Role{ARN: arn, RoleID: "AROAEXAMPLE"}, nil
+		}},
 		{"cancelled", func(ctx context.Context) (*iamdomain.Role, error) { <-ctx.Done(); return nil, ctx.Err() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,7 +207,7 @@ func TestCheckServiceRole_ReadAfterCancellationIsUnknown(t *testing.T) {
 	}{
 		{"role found", func(ctx context.Context) (*iamdomain.Role, error) {
 			<-ctx.Done()
-			return &iamdomain.Role{ARN: arn, AssumeRolePolicyDocument: trustsLambda}, nil
+			return &iamdomain.Role{ARN: arn, RoleID: "AROAEXAMPLE", AssumeRolePolicyDocument: trustsLambda}, nil
 		}},
 		{"role missing", func(ctx context.Context) (*iamdomain.Role, error) {
 			<-ctx.Done()
@@ -211,7 +233,7 @@ func TestCheckServiceRole_LookupHasADeadline(t *testing.T) {
 		if !ok {
 			return nil, errors.New("no deadline")
 		}
-		return &iamdomain.Role{ARN: "arn:aws:iam::" + checkAccount + ":role/r", AssumeRolePolicyDocument: trustsLambda}, nil
+		return &iamdomain.Role{ARN: "arn:aws:iam::" + checkAccount + ":role/r", RoleID: "AROAEXAMPLE", AssumeRolePolicyDocument: trustsLambda}, nil
 	}}
 	got, err := stsdomain.CheckServiceRole(t.Context(), r, checkService, checkAccount, "arn:aws:iam::"+checkAccount+":role/r")
 	require.NoError(t, err)

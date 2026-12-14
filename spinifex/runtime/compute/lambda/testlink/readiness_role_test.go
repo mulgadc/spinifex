@@ -4,9 +4,11 @@
 package testlink
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"testing"
 
@@ -206,4 +208,30 @@ func TestReadiness_RoleCheckedOnlyWhenOtherwiseReady(t *testing.T) {
 	require.NoError(t, svc.ActivatePending(t.Context()))
 	assert.Equal(t, function.StatePending, functionState(t, svc, "hello").State)
 	assert.Zero(t, calls)
+}
+
+// The role check's error can quote stored policy text, so neither the warning
+// nor the function state carries it; the warning names the function only.
+func TestReadiness_RoleCheckErrorStaysOutOfLogsAndState(t *testing.T) {
+	const marker = "synthetic-backend-marker-6b1f"
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	for _, answer := range []stsdomain.RoleAnswer{stsdomain.RoleRefused, stsdomain.RoleUnknown} {
+		svc := readyOwner(t)
+		svc.SetReadiness(servingDaemon(t, func(context.Context, string, string) (stsdomain.RoleAnswer, error) {
+			return answer, errors.New("trust policy version " + marker)
+		}).Readiness(testImageDigest, 1))
+		pendingWithRole(t, svc, "hello", "arn:aws:iam::"+readyAccount+":role/exec")
+		require.NoError(t, svc.ActivatePending(t.Context()))
+		got := functionState(t, svc, "hello")
+		assert.NotContains(t, got.StateReason, marker)
+		assert.NotContains(t, got.StateReasonCode, marker)
+	}
+	assert.Contains(t, logs.String(), "execution role refused before activation")
+	assert.Contains(t, logs.String(), "execution role check incomplete")
+	assert.Contains(t, logs.String(), "function_id=id-hello")
+	assert.NotContains(t, logs.String(), marker)
 }

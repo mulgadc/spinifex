@@ -1,7 +1,6 @@
 package sts
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,7 +24,7 @@ type RoleAnswer int
 
 const (
 	// RoleUnknown means the check could not decide: the read failed, timed
-	// out or was cancelled, or the stored role could not be read.
+	// out or was cancelled, or the stored role was incomplete or unreadable.
 	RoleUnknown RoleAnswer = iota
 	// RoleTrusted means the exact role exists and its trust lets the service in.
 	RoleTrusted
@@ -59,7 +58,7 @@ func CheckServiceRole(ctx context.Context, roles StoredRoleReader, service, acco
 		return RoleRefused, errors.New("role does not exist")
 	case err != nil:
 		return RoleUnknown, fmt.Errorf("read role: %w", err)
-	case role == nil || role.ARN == "" || role.AssumeRolePolicyDocument == "":
+	case role == nil || role.ARN == "" || role.RoleID == "" || role.AssumeRolePolicyDocument == "":
 		return RoleUnknown, errors.New("incomplete role record")
 	case role.ARN != roleARN:
 		return RoleRefused, errors.New("role ARN is not the stored ARN")
@@ -78,7 +77,7 @@ func CheckServiceRole(ctx context.Context, roles StoredRoleReader, service, acco
 }
 
 // readableTrust refuses a trust document the evaluator would misread: one that
-// does not validate, or a Condition whose operator maps to null.
+// does not validate, or an explicit Condition with no operator or no keys.
 func readableTrust(doc string) error {
 	parsed, err := iamdomain.ValidateTrustPolicyDocument(doc)
 	if err != nil {
@@ -92,9 +91,13 @@ func readableTrust(doc string) error {
 		if err := json.Unmarshal(stmt.Condition, &ops); err != nil {
 			return fmt.Errorf("stored trust condition unreadable: %w", err)
 		}
-		for op, kv := range ops {
-			if bytes.Equal(bytes.TrimSpace(kv), []byte("null")) {
-				return fmt.Errorf("stored trust condition operator %s has no keys", op)
+		if len(ops) == 0 {
+			return errors.New("stored trust condition has no operators")
+		}
+		for _, raw := range ops {
+			var keys map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &keys); err != nil || len(keys) == 0 {
+				return errors.New("stored trust condition operator has no keys")
 			}
 		}
 	}

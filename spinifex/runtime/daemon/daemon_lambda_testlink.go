@@ -112,7 +112,27 @@ func (d *Daemon) startLambdaTestLink() {
 	if _, err := os.Lstat(fc); err == nil {
 		tl.Firecracker = fc
 	}
-	err = runLambdaTestLink(
+	d.serveLambdaTestLink(tl, js, lambdaTestLinkServing{
+		imageDir:   imageDir,
+		imagePin:   lambdaImageDigest,
+		trustErr:   trustErr,
+		control:    testlink.ControlName,
+		gatewayUID: func() (int, error) { return testlink.LookupUID(testlink.GatewayUser) },
+	})
+}
+
+// lambdaTestLinkServing is what the test link serves: the pinned image, the
+// control socket name, and the gateway account allowed to dial it.
+type lambdaTestLinkServing struct {
+	imageDir, imagePin, control string
+	trustErr                    error
+	gatewayUID                  func() (int, error)
+}
+
+// serveLambdaTestLink starts recovery, serves new invocations once the checks
+// pass, and only then admits Pending functions through the test link.
+func (d *Daemon) serveLambdaTestLink(tl *testlink.Daemon, js jetstream.JetStream, s lambdaTestLinkServing) {
+	err := runLambdaTestLink(
 		func() { go tl.RecoverLoop(d.ctx, testlink.RecoverFirst, testlink.RecoverMax) },
 		func() error {
 			if tl.Firecracker != "" {
@@ -120,14 +140,14 @@ func (d *Daemon) startLambdaTestLink() {
 					return err
 				}
 			}
-			return lambdaTestLinkReady(tl, imageDir, lambdaImageDigest, trustErr)
+			return lambdaTestLinkReady(tl, s.imageDir, s.imagePin, s.trustErr)
 		},
 		func() error {
-			gatewayUID, err := testlink.LookupUID(testlink.GatewayUser)
+			gatewayUID, err := s.gatewayUID()
 			if err != nil {
 				return err
 			}
-			return tl.ServeControl(d.ctx, testlink.ControlName, gatewayUID)
+			return tl.ServeControl(d.ctx, s.control, gatewayUID)
 		},
 		func() { releaseLambdaTestLinkImage(tl) },
 	)
@@ -138,7 +158,7 @@ func (d *Daemon) startLambdaTestLink() {
 	slog.Warn("Lambda test link serving: test-only, not for production; the guest does not verify owner grant authority",
 		"node", d.node, "image_digest", tl.Image.Digest)
 	if d.lambdaMetaService != nil && d.clusterConfig != nil {
-		d.lambdaMetaService.SetReadiness(lambdaActivationReadiness(tl, js, lambdaImageDigest, len(d.clusterConfig.Nodes)))
+		d.lambdaMetaService.SetReadiness(lambdaActivationReadiness(tl, js, s.imagePin, len(d.clusterConfig.Nodes)))
 		go d.lambdaMetaService.RunActivation(d.ctx, lambdaActivationInterval)
 	}
 }

@@ -1,18 +1,18 @@
 //go:build lambdatestlink
 
-//test:in-package — drives the unexported daemon composition lambdaActivationReadiness and serveLambdaSubjects
+//test:in-package — drives the unexported serving start serveLambdaTestLink with readyFixture and serveLambdaSubjects
 package daemon
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,38 +20,15 @@ import (
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/internal/testkit/gwtest"
+	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	lambdaawsapi "github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/codestore"
+	"github.com/mulgadc/spinifex/spinifex/domains/lambda/execution"
 	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
-	"github.com/mulgadc/spinifex/spinifex/runtime/compute/lambda/testlink"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// servingTestLink prepares a small pinned image and serves the control socket,
-// so the test link's own readiness conditions pass on one node.
-func servingTestLink(t *testing.T) (*testlink.Daemon, string) {
-	t.Helper()
-	dir := t.TempDir()
-	sums := map[string]testlink.FileSum{}
-	for name, b := range map[string][]byte{testlink.FileKernel: []byte("kernel"), testlink.FileInitrd: []byte("initramfs"), testlink.FileFirmware: []byte("firmware")} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), b, 0o600))
-		sum := sha256.Sum256(b)
-		sums[name] = testlink.FileSum{SHA256: hex.EncodeToString(sum[:]), Size: int64(len(b))}
-	}
-	pin, err := testlink.ImageDigest(sums)
-	require.NoError(t, err)
-	im, err := testlink.PrepareImage(dir, pin)
-	require.NoError(t, err)
-	t.Cleanup(im.Close)
-	suffix := make([]byte, 8)
-	_, err = rand.Read(suffix)
-	require.NoError(t, err)
-	tl := &testlink.Daemon{Node: "node1", Image: im}
-	require.NoError(t, tl.ServeControl(t.Context(), "spinifex-test-"+hex.EncodeToString(suffix), os.Getuid()))
-	return tl, pin
-}
 
 // presignOnly is a working code store for GetFunction.
 type presignOnly struct{}
@@ -71,40 +48,64 @@ func lambdaGET(t *testing.T, h *gwtest.Harness, deps lambdaawsapi.Deps, path str
 	return rec.Code, body, rec.Body.String()
 }
 
-// The daemon's tagged readiness reads the execution role through IAM: while
-// IAM cannot be read the function stays Pending, a lost role fails the
-// function, and a trusted role activates, all as the Lambda API reports them.
+// storeFunction records a Pending function whose code is stored, as
+// CreateFunction does.
+func storeFunction(t *testing.T, client lambdafunction.Client, name, role string) {
+	t.Helper()
+	rev, err := client.Create(t.Context(), gwtest.AccountID, gwtest.Region, lambdafunction.Record{
+		FunctionID: "f-" + name, FunctionName: name, Role: role, Runtime: "provided.al2023",
+		Handler: "bootstrap", Timeout: 3, MemorySize: 128, Code: lambdafunction.Code{RevisionID: "rev-" + name},
+	})
+	require.NoError(t, err)
+	_, _, err = client.CodeStored(t.Context(), gwtest.AccountID, gwtest.Region, name, rev, strings.Repeat("a", 64), 9)
+	require.NoError(t, err)
+}
+
+// The tagged daemon's serving start admits Pending functions through the
+// execution role check and runs the activation loop itself: while IAM cannot
+// be read a function stays Pending, a lost role fails the function, and a
+// trusted role activates, all as the Lambda API reports them.
 func TestLambdaTestLinkActivation_ExecutionRoleThroughTheTaggedComposition(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("the test link supports only amd64")
+	}
 	_, nc, js := testutil.StartTestJetStream(t)
 	ctx := t.Context()
-	const account, region = gwtest.AccountID, gwtest.Region
+	const account = gwtest.AccountID
 	svc := lambdafunction.NewMetaService(js)
 	serveLambdaSubjects(t, nc, svc, false)
-	tl, pin := servingTestLink(t)
-	svc.SetReadiness(lambdaActivationReadiness(tl, js, pin, 1))
-
 	client := lambdafunction.NewNATSClient(nc)
 	h := gwtest.Scoped(gwtest.Statement("Allow", "*", "*"))
 	deps := lambdaawsapi.Deps{Meta: client, Codes: func(context.Context) (lambdaawsapi.CodeStore, error) { return presignOnly{}, nil }}
 	keptARN := "arn:aws:iam::" + account + ":role/exec"
 	lostARN := "arn:aws:iam::" + account + ":role/gone"
-	for name, role := range map[string]string{"kept": keptARN, "lost": lostARN} {
-		rev, err := client.Create(ctx, account, region, lambdafunction.Record{
-			FunctionID: "f-" + name, FunctionName: name, Role: role, Runtime: "provided.al2023",
-			Handler: "bootstrap", Timeout: 3, MemorySize: 128, Code: lambdafunction.Code{RevisionID: "rev-" + name},
-		})
-		require.NoError(t, err)
-		_, _, err = client.CodeStored(ctx, account, region, name, rev, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 9)
-		require.NoError(t, err)
-	}
+	storeFunction(t, client, "kept", keptARN)
+
+	tl, imageDir, pin := readyFixture(t)
+	grants, err := execution.Open(ctx, js)
+	require.NoError(t, err)
+	tl.Node, tl.Grants, tl.WorkDir = "node1", grants, t.TempDir()
+	suffix := make([]byte, 8)
+	_, err = rand.Read(suffix)
+	require.NoError(t, err)
+	d := &Daemon{ctx: ctx, node: "node1", lambdaMetaService: svc,
+		clusterConfig: &config.ClusterConfig{Nodes: map[string]config.Config{"node1": {}}}}
+	d.serveLambdaTestLink(tl, js, lambdaTestLinkServing{
+		imageDir: imageDir, imagePin: pin, control: "spinifex-test-" + hex.EncodeToString(suffix),
+		gatewayUID: func() (int, error) { return os.Getuid(), nil },
+	})
+	require.True(t, tl.Serving(), "the fixture serves the test link")
 
 	// IAM has not created its role bucket, so the role cannot be read.
-	require.NoError(t, svc.ActivatePending(ctx))
+	require.Eventually(t, func() bool {
+		_, cfg, _ := lambdaGET(t, h, deps, "/2015-03-31/functions/kept/configuration")
+		return cfg["StateReason"] == lambdafunction.ReasonRoleUnchecked
+	}, 10*time.Second, 20*time.Millisecond, "the activation loop checks the role at start")
 	status, cfg, raw := lambdaGET(t, h, deps, "/2015-03-31/functions/kept/configuration")
 	require.Equal(t, http.StatusOK, status, raw)
 	assert.Equal(t, lambdafunction.StatePending, cfg["State"])
 	assert.Equal(t, lambdafunction.ReasonCodeCreating, cfg["StateReasonCode"])
-	assert.Equal(t, lambdafunction.ReasonRoleUnchecked, cfg["StateReason"])
+	assert.Equal(t, "Successful", cfg["LastUpdateStatus"])
 	assert.NotContains(t, raw, "bucket", "no backend detail reaches the API")
 
 	key, err := iamdomain.GenerateMasterKey()
@@ -125,16 +126,28 @@ func TestLambdaTestLinkActivation_ExecutionRoleThroughTheTaggedComposition(t *te
 	_, err = iamSvc.DeleteRole(account, &iam.DeleteRoleInput{RoleName: aws.String("gone")})
 	require.NoError(t, err)
 
-	require.NoError(t, svc.ActivatePending(ctx))
-	status, fn, raw := lambdaGET(t, h, deps, "/2015-03-31/functions/lost")
-	require.Equal(t, http.StatusOK, status, raw)
-	lost, ok := fn["Configuration"].(map[string]any)
-	require.True(t, ok, raw)
-	assert.Equal(t, lambdafunction.StateFailed, lost["State"])
+	// Storing the next function's code wakes the loop for an early pass.
+	storeFunction(t, client, "lost", lostARN)
+	var lost map[string]any
+	require.Eventually(t, func() bool {
+		_, fn, _ := lambdaGET(t, h, deps, "/2015-03-31/functions/lost")
+		lost, _ = fn["Configuration"].(map[string]any)
+		return lost != nil && lost["State"] == lambdafunction.StateFailed
+	}, 10*time.Second, 20*time.Millisecond, "the activation loop fails the function whose role is gone")
 	assert.Equal(t, lambdafunction.ReasonCodeInsufficientRolePermissions, lost["StateReasonCode"])
 	assert.Equal(t, lambdafunction.ReasonRoleCannotBeAssumed, lost["StateReason"])
-
-	status, cfg, raw = lambdaGET(t, h, deps, "/2015-03-31/functions/kept/configuration")
+	assert.Equal(t, "Failed", lost["LastUpdateStatus"])
+	assert.Equal(t, lambdafunction.ReasonCodeInsufficientRolePermissions, lost["LastUpdateStatusReasonCode"])
+	assert.Equal(t, lambdafunction.ReasonRoleCannotBeAssumed, lost["LastUpdateStatusReason"])
+	status, cfg, raw = lambdaGET(t, h, deps, "/2015-03-31/functions/lost/configuration")
 	require.Equal(t, http.StatusOK, status, raw)
-	assert.Equal(t, lambdafunction.StateActive, cfg["State"], "a later successful read activates the trusted function")
+	assert.Equal(t, lost, cfg, "GetFunctionConfiguration matches GetFunction's configuration")
+
+	require.Eventually(t, func() bool {
+		_, cfg, _ := lambdaGET(t, h, deps, "/2015-03-31/functions/kept/configuration")
+		return cfg["State"] == lambdafunction.StateActive
+	}, 10*time.Second, 20*time.Millisecond, "a later successful read activates the trusted function")
+	_, cfg, _ = lambdaGET(t, h, deps, "/2015-03-31/functions/kept/configuration")
+	assert.Equal(t, "Successful", cfg["LastUpdateStatus"])
+	assert.Nil(t, cfg["LastUpdateStatusReason"])
 }

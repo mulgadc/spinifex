@@ -130,6 +130,12 @@ func (d Deps) bedrockAgent(w http.ResponseWriter, inv dispatch.Invocation) error
 		slog.DebugContext(r.Context(), "bedrock-agent: no route for request", "method", r.Method, "path", r.URL.Path)
 		return errors.New(awserrors.ErrorInvalidAction)
 	}
+	// Every path parameter here is a knowledge base, data source or job ID.
+	for _, id := range params {
+		if !ochrevector.ValidResourceID(id) {
+			return errors.New(awserrors.ErrorValidationException)
+		}
+	}
 
 	// Hoisted above the policy check because the resolver builds ARNs from it.
 	accountID := inv.AccountID

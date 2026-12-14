@@ -27,7 +27,7 @@ var overlongPathID = strings.Repeat("a", 4100)
 
 // startDaemonJobService opens a second connection, as the daemon does, and
 // serves DescribeJob and StopJob on it with the real job store.
-func startDaemonJobService(t *testing.T, url string) *nats.Conn {
+func startDaemonJobService(t *testing.T, url string) (*nats.Conn, *ochrevector.JobStore) {
 	t.Helper()
 	daemonConn, err := natsmsg.ConnectNATS(url, "", "")
 	require.NoError(t, err)
@@ -51,7 +51,7 @@ func startDaemonJobService(t *testing.T, url string) *nats.Conn {
 	})
 	require.NoError(t, err)
 	require.NoError(t, daemonConn.Flush())
-	return daemonConn
+	return daemonConn, jobs
 }
 
 // TestBedrockAgentRequest_OverlongIngestionJobIDKeepsDaemonConnected sends
@@ -67,7 +67,7 @@ func TestBedrockAgentRequest_OverlongIngestionJobIDKeepsDaemonConnected(t *testi
 	} {
 		t.Run(op.name, func(t *testing.T) {
 			ns, gwConn, gwJS := testutil.StartTestJetStream(t)
-			daemonConn := startDaemonJobService(t, ns.ClientURL())
+			daemonConn, jobs := startDaemonJobService(t, ns.ClientURL())
 			gw := &testGateway{Deps: Deps{
 				KB:          ochrevector.NewKBStore(gwJS),
 				DataSources: ochrevector.NewDataSourceStore(gwJS),
@@ -82,7 +82,12 @@ func TestBedrockAgentRequest_OverlongIngestionJobIDKeepsDaemonConnected(t *testi
 			require.NoError(t, gw.BedrockAgent_Request(w, requestForAccount(account, http.MethodPut, "/knowledgebases/kb-1/datasources/", body)))
 			var created bedrockagent.CreateDataSourceOutput
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
-			jobsPath := "/knowledgebases/kb-1/datasources/" + *created.DataSource.DataSourceId + "/ingestionjobs/"
+			dsID := *created.DataSource.DataSourceId
+			jobsPath := "/knowledgebases/kb-1/datasources/" + dsID + "/ingestionjobs/"
+			control := strings.Repeat("j", 63)
+			require.NoError(t, jobs.Reserve(t.Context(), account, ochrevector.JobRecord{
+				ID: control, AccountID: account, IndexID: "kb-1", DataSourceID: dsID, State: ochrevector.JobStateRunning,
+			}))
 			send := func(jobID string) error {
 				return gw.BedrockAgent_Request(httptest.NewRecorder(), requestForAccount(account, op.method, jobsPath+jobID+op.suffix, ""))
 			}
@@ -91,8 +96,8 @@ func TestBedrockAgentRequest_OverlongIngestionJobIDKeepsDaemonConnected(t *testi
 			require.Equal(t, nats.CONNECTED, daemonConn.Status(), "last error: %v", daemonConn.LastError())
 			assert.EqualError(t, send(strings.Repeat("j", 64)), "ValidationException")
 
-			// A 63-byte job ID reaches the daemon's job store and is not found.
-			require.EqualError(t, send(strings.Repeat("j", 63)), "ResourceNotFoundException")
+			// A stored job with a 63-byte ID is found through the daemon.
+			require.NoError(t, send(control))
 			require.Equal(t, nats.CONNECTED, daemonConn.Status(), "last error: %v", daemonConn.LastError())
 		})
 	}

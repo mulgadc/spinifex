@@ -129,7 +129,11 @@ func (s *KBStore) Create(ctx context.Context, accountID string, rec KBRecord) er
 
 // Get reads accountID's record for id, returning (nil, nil) when absent, which
 // is how every caller distinguishes a missing knowledge base from a failure.
+// An id that fails ValidResourceID is absent and never reaches NATS.
 func (s *KBStore) Get(ctx context.Context, accountID, id string) (*KBRecord, error) {
+	if !ValidResourceID(id) {
+		return nil, nil
+	}
 	rec, _, err := s.store.Get(ctx, kbKey(accountID, id))
 	if errors.Is(err, kvstore.ErrNotFound) {
 		return nil, nil
@@ -196,7 +200,11 @@ func (s *DataSourceStore) Create(ctx context.Context, accountID string, rec Data
 
 // Get reads accountID's record for id, returning (nil, nil) when absent, which
 // is how every caller distinguishes a missing data source from a failure.
+// An id that fails ValidResourceID is absent and never reaches NATS.
 func (s *DataSourceStore) Get(ctx context.Context, accountID, id string) (*DataSourceRecord, error) {
+	if !ValidResourceID(id) {
+		return nil, nil
+	}
 	rec, _, err := s.store.Get(ctx, dataSourceKey(accountID, id))
 	if errors.Is(err, kvstore.ErrNotFound) {
 		return nil, nil

@@ -14,6 +14,12 @@ import (
 // than being silently rejected.
 var indexIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$`)
 
+// ValidResourceID reports whether id can be a knowledge base, data source or
+// job ID. Every ID Spinifex makes matches, and its KV key stays short.
+func ValidResourceID(id string) bool {
+	return indexIDPattern.MatchString(id)
+}
+
 // validateAccountID rejects anything that is not a well-formed 12-digit
 // AWS-style account id before it ever reaches a SQL identifier or
 // search_path.

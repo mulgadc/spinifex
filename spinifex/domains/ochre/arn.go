@@ -23,6 +23,11 @@ const knowledgeBaseResourceType = "knowledge-base"
 // guardrailResourceType is the ARN resource-type segment for a guardrail.
 const guardrailResourceType = "guardrail"
 
+// maxBedrockIdentifierLength is the AWS bound on a guardrailIdentifier, also
+// applied to a provisionedModelId. A longer one would make a KV key that NATS
+// refuses by closing the connection.
+const maxBedrockIdentifierLength = 2048
+
 // ParsedBedrockARN is a Bedrock ARN split into the parts a caller acts on.
 // Partition and service are validated rather than returned: only
 // "arn:aws:bedrock" is ever accepted.
@@ -72,6 +77,9 @@ func parseBedrockARN(s, region, accountID, resourceType string) (ParsedBedrockAR
 // resolveBedrockID returns a bare id unchanged, or parses an ARN of
 // resourceType and returns its id after the ownership checks.
 func resolveBedrockID(idOrARN, region, accountID, resourceType string) (string, error) {
+	if len(idOrARN) > maxBedrockIdentifierLength {
+		return "", errors.New(awserrors.ErrorValidationException)
+	}
 	if !strings.HasPrefix(idOrARN, "arn:") {
 		return idOrARN, nil
 	}

@@ -103,7 +103,11 @@ func (s *JobStore) Reserve(ctx context.Context, accountID string, rec JobRecord)
 }
 
 // Get reads accountID's record for jobID, returning (nil, nil) when absent.
+// A jobID that fails ValidResourceID is absent and never reaches NATS.
 func (s *JobStore) Get(ctx context.Context, accountID, jobID string) (*JobRecord, error) {
+	if !ValidResourceID(jobID) {
+		return nil, nil
+	}
 	rec, _, err := s.store.Get(ctx, jobKey(accountID, jobID))
 	if errors.Is(err, kvstore.ErrNotFound) {
 		return nil, nil

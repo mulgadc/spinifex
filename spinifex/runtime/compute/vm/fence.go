@@ -374,6 +374,20 @@ func (m *Manager) takeFencedRestartCharge(instance *VM) (charged, ok bool) {
 // pass may try again; a stop that arrived during a launch that ran is done now.
 func (m *Manager) finishVolumeFencedRelaunch(instance *VM, reason *ec2.StateReason, runErr error) {
 	if runErr != nil {
+		owned := false
+		m.Inspect(instance, func(v *VM) {
+			owned = v.Status == StatePending || v.Status == StateProvisioning || v.Status == StateRunning
+		})
+		if !owned {
+			// A terminate or stop accepted during the launch owns the guest and its teardown.
+			slog.Info("A failed fenced restart leaves the instance to the request that took it",
+				"instanceId", instance.ID, "status", m.Status(instance), "err", runErr)
+			m.Inspect(instance, func(v *VM) {
+				v.fenceRelaunching.Store(false)
+				v.stopAfterRelaunch.Store(false)
+			})
+			return
+		}
 		slog.Error("Restart of a volume-fenced instance failed; the next reconcile tries again",
 			"instanceId", instance.ID, "err", runErr)
 		m.Inspect(instance, func(v *VM) { v.Instance.StateReason = reason })
@@ -418,7 +432,7 @@ func (m *Manager) finishVolumeFencedRelaunch(instance *VM, reason *ec2.StateReas
 // it started, its taps, and its exports, given up without a seal. It reports
 // whether the guest is shown gone; if not, the exports stay and no retry runs.
 func (m *Manager) releaseFailedRestart(instance *VM) bool {
-	if pid, err := hostprocess.ReadPidFile(instance.ID); err == nil && pid > 0 {
+	if pid, err := hostprocess.ReadGuestPid(instance.ID); err == nil && pid > 0 {
 		if !hostprocess.ProcessExited(pid) {
 			if kerr := hostprocess.ForceKillProcess(pid, fencedQEMUKillTimeout); kerr != nil {
 				slog.Error("A failed fenced restart left a QEMU that would not exit; the operator decides",
@@ -426,7 +440,12 @@ func (m *Manager) releaseFailedRestart(instance *VM) bool {
 				return false
 			}
 		}
-		_ = hostprocess.RemovePidFile(instance.ID)
+		_ = hostprocess.RemoveGuestPid(instance.ID)
+	} else if names, nerr := liveQEMUNames(qemuProcRoot); nerr != nil || names[instance.ID] {
+		// No PID file to prove the exit, so a QEMU that names the guest keeps its exports.
+		slog.Error("A failed fenced restart may have left a QEMU this node cannot show gone; the operator decides",
+			"instanceId", instance.ID, "err", nerr)
+		return false
 	}
 	m.cleanupVPCTaps(instance)
 	if m.deps.VolumeMounter != nil {

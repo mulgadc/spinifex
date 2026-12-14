@@ -1,7 +1,10 @@
 package vm
 
 import (
+	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -297,4 +300,85 @@ func TestRestore_AFencedRestartKeptByTheGuardIsNotColdBooted(t *testing.T) {
 
 	assert.Empty(t, m.classifyRestoredInstances(), "a cold boot here would skip the dirty-marker check")
 	assert.False(t, hostprocess.ProcessExited(guest.Process.Pid), "the guest the guard kept is not reaped")
+	assert.True(t, VolumeFenced(instance.Instance), "a failed reconnect keeps the fence, so no later restore cold-boots it")
+	assert.Equal(t, StateError, m.Status(instance))
+}
+
+// stubGuestInRuntimeDir is stubGuest with the PID file where QEMU writes it,
+// in the guest's runtime directory.
+func stubGuestInRuntimeDir(t *testing.T, id string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("sleep", "300")
+	require.NoError(t, cmd.Start())
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-exited })
+	dir, err := hostprocess.GuestDir(id)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, hostprocess.WritePidFileTo(dir, id, cmd.Process.Pid))
+	return cmd
+}
+
+// A failed restart finds the QEMU it started through the guest's own PID file
+// and stops it before it gives the exports up.
+func TestRelaunchVolumeFenced_FailedRestartStopsTheQEMUInTheGuestDir(t *testing.T) {
+	m, _, mounter, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	leftover := stubGuestInRuntimeDir(t, instance.ID)
+	mounter.mountErr = errors.New("lease held by node-2")
+
+	require.True(t, m.RelaunchVolumeFenced(instance))
+	m.goroutineWg.Wait()
+
+	assert.Eventually(t, func() bool { return hostprocess.ProcessExited(leftover.Process.Pid) }, time.Second, 10*time.Millisecond,
+		"the QEMU in the guest directory is stopped")
+	mounter.mu.Lock()
+	assert.Contains(t, mounter.abandoned, instance.ID)
+	mounter.mu.Unlock()
+}
+
+// A manual start and the restart in place take one claim: while one holds a
+// volume-fenced guest, the other refuses it.
+func TestStart_AndTheFencedRestartTakeOneClaim(t *testing.T) {
+	t.Run("the restart holds it", func(t *testing.T) {
+		m, _, _, _, _ := shutdownTestManager(t)
+		instance := fencedHere(t, m, "i-fenced")
+		instance.fenceRelaunching.Store(true)
+
+		assert.ErrorIs(t, m.Start(t.Context(), instance.ID), ErrInvalidTransition)
+	})
+	t.Run("a manual start holds it", func(t *testing.T) {
+		m, _, mounter, _, _ := shutdownTestManager(t)
+		instance := fencedHere(t, m, "i-fenced")
+		mounting := make(chan struct{})
+		release := make(chan struct{})
+		mounter.onMount = func(*VM) { close(mounting); <-release }
+		mounter.mountErr = errors.New("stop here")
+		done := make(chan error, 1)
+		go func() { done <- m.Start(context.Background(), instance.ID) }()
+		<-mounting
+
+		assert.False(t, m.RelaunchVolumeFenced(instance), "the restart refuses a guest a manual start is launching")
+		close(release)
+		<-done
+	})
+}
+
+// A terminate accepted while the restart mounts owns the guest: the failed
+// launch neither moves it back to error nor gives its exports up.
+func TestRelaunchVolumeFenced_AFailedLaunchLeavesAnAcceptedTerminate(t *testing.T) {
+	m, _, mounter, _, _ := shutdownTestManager(t)
+	instance := fencedHere(t, m, "i-fenced")
+	mounter.onMount = func(*VM) { m.Inspect(instance, func(v *VM) { v.Status = StateShuttingDown }) }
+	mounter.mountErr = errors.New("lease held by node-2")
+
+	require.True(t, m.RelaunchVolumeFenced(instance))
+	m.goroutineWg.Wait()
+
+	assert.Equal(t, StateShuttingDown, m.Status(instance))
+	assert.False(t, instance.FenceRelaunching())
+	mounter.mu.Lock()
+	assert.NotContains(t, mounter.abandoned, instance.ID, "the terminate does the teardown")
+	mounter.mu.Unlock()
 }

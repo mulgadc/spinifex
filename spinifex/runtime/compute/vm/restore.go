@@ -284,6 +284,13 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 					"instance", instance.ID)
 			}
 			if err := m.reconnectInstance(instance); err != nil {
+				if fencedKeep {
+					// The fence reason must stay, or a later restore cold-boots it without the marker check.
+					slog.Error("Failed to reconnect to an unfinished fenced restart; holding it",
+						"instanceId", instance.ID, "err", err)
+					m.holdFencedRestart(instance)
+					continue
+				}
 				slog.Error("Failed to reconnect to running instance, marking recovery-failed to preserve user data",
 					"instanceId", instance.ID, "err", err)
 				m.MarkRecoveryFailed(instance, "reconnect_failed")

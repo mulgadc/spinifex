@@ -62,7 +62,20 @@ func createWorkerNodegroup(t *testing.T, c *harness.AWSClient, fx *clusterFixtur
 // the nodegroup's single running worker.
 func workerMetadataOptions(t *testing.T, c *harness.AWSClient, fx *clusterFixture, nodegroup string) *ec2.InstanceMetadataOptionsResponse {
 	t.Helper()
-	var opts *ec2.InstanceMetadataOptionsResponse
+	w := nodegroupWorker(t, c, fx, nodegroup, func(w *ec2.Instance) error {
+		if w.MetadataOptions == nil {
+			return fmt.Errorf("worker %s reports no MetadataOptions", aws.StringValue(w.InstanceId))
+		}
+		return nil
+	})
+	return w.MetadataOptions
+}
+
+// nodegroupWorker returns the nodegroup's single running worker once ready
+// accepts it.
+func nodegroupWorker(t *testing.T, c *harness.AWSClient, fx *clusterFixture, nodegroup string, ready func(*ec2.Instance) error) *ec2.Instance {
+	t.Helper()
+	var worker *ec2.Instance
 	harness.EventuallyErr(t, func() error {
 		out, err := c.EC2.DescribeInstances(&ec2.DescribeInstancesInput{Filters: []*ec2.Filter{
 			{Name: aws.String("tag:spinifex:eks-cluster"), Values: aws.StringSlice([]string{fx.ClusterName})},
@@ -79,13 +92,13 @@ func workerMetadataOptions(t *testing.T, c *harness.AWSClient, fx *clusterFixtur
 		if len(workers) != 1 {
 			return fmt.Errorf("want 1 running worker in nodegroup %s, got %d", nodegroup, len(workers))
 		}
-		if workers[0].MetadataOptions == nil {
-			return fmt.Errorf("worker %s reports no MetadataOptions", aws.StringValue(workers[0].InstanceId))
+		if err := ready(workers[0]); err != nil {
+			return err
 		}
-		opts = workers[0].MetadataOptions
+		worker = workers[0]
 		return nil
 	}, 2*time.Minute, 5*time.Second)
-	return opts
+	return worker
 }
 
 // runWorkerIMDS proves the managed-nodegroup IMDS posture end to end: a worker

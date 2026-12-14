@@ -33,6 +33,7 @@ var (
 	subnetReply      = awserrors.GenerateErrorPayload(awserrors.ErrorInvalidSubnetIDNotFound)
 	notFoundReply    = awserrors.GenerateErrorPayload(awserrors.ErrorInvalidAMIIDNotFound)
 	capacityReply    = awserrors.GenerateErrorPayload(awserrors.ErrorInsufficientInstanceCapacity)
+	keyPairReply     = awserrors.GenerateErrorPayload(awserrors.ErrorInvalidKeyPairNotFound)
 )
 
 func amiReadMessage(t *testing.T) string {
@@ -192,6 +193,7 @@ func TestDistributeInstances_AMIReadFailureMinCount(t *testing.T) {
 			cluster.mu.Lock()
 			defer cluster.mu.Unlock()
 			assert.Equal(t, tc.wantRolled, cluster.terminated)
+			assert.Equal(t, map[string]int{"node-a": 1, "node-b": 1}, cluster.launches)
 		})
 	}
 }
@@ -214,6 +216,8 @@ func TestDistributeInstancesSpread_AMIReadFailurePrecedence(t *testing.T) {
 		{name: "launched then AMI read", first: launched, second: amiReadReply, wantAMIRead: true, wantRolled: []string{"i-0123456789abcdef0"}},
 		{name: "unavailable then legacy bare AMI read", first: unavailableReply, second: legacyAMIReply, wantCode: awserrors.ErrorServiceUnavailable},
 		{name: "subnet not found then AMI read", first: subnetReply, second: amiReadReply, wantCode: awserrors.ErrorInvalidSubnetIDNotFound},
+		{name: "key pair not found then AMI read", first: keyPairReply, second: amiReadReply, wantCode: awserrors.ErrorInvalidKeyPairNotFound},
+		{name: "AMI read then key pair not found", first: amiReadReply, second: keyPairReply, wantCode: awserrors.ErrorInvalidKeyPairNotFound},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

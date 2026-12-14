@@ -304,8 +304,7 @@ func TestUsageConsumer_Run_UnknownModelStillRecordsTokensCostUnknown(t *testing.
 func TestUsageConsumer_Run_OverlongModelIDRecordIsDropped(t *testing.T) {
 	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, err := EnsureInvocationStream(ctx, js)
 	require.NoError(t, err)

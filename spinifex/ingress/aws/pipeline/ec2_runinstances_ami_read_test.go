@@ -50,33 +50,45 @@ func (s *amiGetFailingStore) GetObject(ctx context.Context, input *s3.GetObjectI
 // launch handler encodes it, and sends that error's code on the returned channel.
 func serveNodeLaunch(t *testing.T, app ec2PipelineApp, nc *nats.Conn, store objectstore.ObjectStore) <-chan string {
 	t.Helper()
+	serveNodeStatus(t, nc, "node-1", 1)
+	return servePreparedLaunch(t, app, "node-1", store)
+}
+
+// serveNodeStatus answers each capacity query as node with available t3.micro slots.
+func serveNodeStatus(t *testing.T, nc *nats.Conn, node string, available int) {
+	t.Helper()
 	status, err := json.Marshal(clusterv1.NodeStatusResponse{
-		Node:          "node-1",
-		InstanceTypes: []clusterv1.InstanceTypeCap{{Name: "t3.micro", Available: 1}},
+		Node:          node,
+		InstanceTypes: []clusterv1.InstanceTypeCap{{Name: "t3.micro", Available: available}},
 	})
 	require.NoError(t, err)
 	sub, err := nc.Subscribe(clusterv1.NodeStatusSubject, func(m *nats.Msg) {
 		out := nats.NewMsg(m.Reply)
 		out.Data = status
-		out.Header.Set(natsmsg.NodeIDHeader, "node-1")
+		out.Header.Set(natsmsg.NodeIDHeader, node)
 		_ = m.RespondMsg(out)
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
 	require.NoError(t, nc.Flush())
+}
 
+// servePreparedLaunch answers launches on node through a real instance service
+// reading AMIs from store, and sends each prepare error's code on the channel.
+func servePreparedLaunch(t *testing.T, app ec2PipelineApp, node string, store objectstore.ObjectStore) <-chan string {
+	t.Helper()
 	types := map[string]*ec2.InstanceTypeInfo{"t3.micro": {InstanceType: aws.String("t3.micro")}}
-	node := ec2instance.NewInstanceServiceImpl(nil, types, nil, nil, nil, nil, nil)
-	node.SetRunInstancesDeps(ec2image.NewImageServiceImplWithStore(store, amiReadTestBucket), nil, nil, nil)
+	svc := ec2instance.NewInstanceServiceImpl(nil, types, nil, nil, nil, nil, nil)
+	svc.SetRunInstancesDeps(ec2image.NewImageServiceImplWithStore(store, amiReadTestBucket), nil, nil, nil)
 
 	prepared := make(chan string, 1)
-	app.Daemon.handle("ec2.RunInstances.t3.micro.node-1", func(m *nats.Msg) []byte {
+	app.Daemon.handle("ec2.RunInstances.t3.micro."+node, func(m *nats.Msg) []byte {
 		var input ec2.RunInstancesInput
 		if err := json.Unmarshal(m.Data, &input); err != nil {
 			t.Errorf("the node could not decode the launch: %v", err)
 			return awserrors.GenerateErrorPayload(awserrors.ErrorServerInternal)
 		}
-		_, _, _, err := node.PrepareRunInstances(context.Background(), &input, authzAccountID, "")
+		_, _, _, err := svc.PrepareRunInstances(context.Background(), &input, authzAccountID, "")
 		if err == nil {
 			t.Errorf("the node prepared a launch with no launchable AMI")
 			return awserrors.GenerateErrorPayload(awserrors.ErrorServerInternal)
@@ -140,6 +152,68 @@ func TestEC2Pipeline_RunInstancesAMIReadFailure(t *testing.T) {
 			if tc.failRead {
 				assert.Positive(t, failing.failed.Load(), "the node must read the AMI and get the 500")
 			}
+		})
+	}
+}
+
+// When no node can launch, a failed AMI read answers ServerInternal whichever
+// node's failure placement collects first. A client error from an earlier node
+// still answers with its own code.
+func TestEC2Pipeline_RunInstancesAMIReadFailureAcrossNodes(t *testing.T) {
+	cases := []struct {
+		name       string
+		otherCode  string
+		otherFirst bool
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "AMI read fails first", otherCode: awserrors.ErrorServiceUnavailable,
+			wantStatus: 500, wantCode: awserrors.ErrorServerInternal},
+		{name: "other server error first", otherCode: awserrors.ErrorServiceUnavailable, otherFirst: true,
+			wantStatus: 500, wantCode: awserrors.ErrorServerInternal},
+		{name: "subnet not found first", otherCode: awserrors.ErrorInvalidSubnetIDNotFound, otherFirst: true,
+			wantStatus: 400, wantCode: awserrors.ErrorInvalidSubnetIDNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := objectstore.NewMemoryObjectStore()
+			require.NoError(t, ebsmetadata.NewStore(memory, amiReadTestBucket).PutAMI(context.Background(), ebsmetadata.AMI{
+				ImageID:         amiReadTestImage,
+				ImageOwnerAlias: "spinifex",
+				SnapshotID:      "snap-" + amiReadTestImage,
+				State:           ebsmetadata.AMIStateAvailable,
+			}))
+			key, err := ebsmetadata.AMIKey(amiReadTestImage)
+			require.NoError(t, err)
+			failing := &amiGetFailingStore{MemoryObjectStore: memory, failKey: key}
+
+			app := ec2Pipeline(t, func(env *ec2PipelineEnv) { env.NodeIDs = []string{"node-1", "node-2"} }, allowEC2())
+			// Placement orders nodes by free capacity, so the larger one is collected first.
+			amiAvailable, otherAvailable := 2, 1
+			if tc.otherFirst {
+				amiAvailable, otherAvailable = 1, 2
+			}
+			serveNodeStatus(t, app.NC, "node-1", amiAvailable)
+			serveNodeStatus(t, app.NC, "node-2", otherAvailable)
+			prepared := servePreparedLaunch(t, app, "node-1", failing)
+			app.Daemon.handle("ec2.RunInstances.t3.micro.node-2", func(*nats.Msg) []byte {
+				return awserrors.GenerateErrorPayload(tc.otherCode)
+			})
+
+			got := probeEC2(t, app.Handler,
+				"Action=RunInstances&InstanceType=t3.micro&MinCount=2&MaxCount=2&ImageId="+amiReadTestImage)
+
+			assert.Equal(t, tc.wantStatus, got.Status, got.Body)
+			assert.Equal(t, tc.wantCode, got.Code, got.Body)
+			assert.Equal(t, 1, app.Daemon.count("ec2.RunInstances.t3.micro.node-1"), "one launch on the AMI node")
+			assert.Equal(t, 1, app.Daemon.count("ec2.RunInstances.t3.micro.node-2"), "one launch on the other node")
+			select {
+			case code := <-prepared:
+				assert.Equal(t, awserrors.ErrorServerInternal, code, "the AMI node's own answer")
+			default:
+				t.Fatal("the launch did not reach the AMI node's prepare step")
+			}
+			assert.Positive(t, failing.failed.Load(), "the node must read the AMI and get the 500")
 		})
 	}
 }

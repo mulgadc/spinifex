@@ -554,3 +554,42 @@ func TestSetNATExemptedExtIPs(t *testing.T) {
 		t.Fatalf("missing NAT: err = %v, want ErrNATNotFound", err)
 	}
 }
+
+// One call writes every chassis of a port: missing rows are created and joined
+// to the port, existing rows change priority in place, and an unknown port fails.
+func TestSetGatewayChassisPriorities_CreatesAndUpdatesInPlace(t *testing.T) {
+	m := New()
+	_ = m.Connect(context.Background())
+	ctx := context.Background()
+	if err := m.CreateLogicalRouter(ctx, &nbdb.LogicalRouter{Name: "vpc-A"}); err != nil {
+		t.Fatalf("CreateLogicalRouter: %v", err)
+	}
+	if err := m.CreateLogicalRouterPort(ctx, "vpc-A", &nbdb.LogicalRouterPort{Name: "gw-A"}); err != nil {
+		t.Fatalf("CreateLogicalRouterPort: %v", err)
+	}
+	if err := m.SetGatewayChassisPriorities(ctx, "gw-A", map[string]int{"c1": 300, "c2": 100}); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if err := m.SetGatewayChassisPriorities(ctx, "gw-A", map[string]int{"c1": 10, "c2": 20}); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	rows, _ := m.ListGatewayChassis(ctx)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rows))
+	}
+	for _, r := range rows {
+		want := map[string]int{"c1": 10, "c2": 20}[r.ChassisName]
+		if r.Priority != want {
+			t.Errorf("%s priority = %d, want %d", r.ChassisName, r.Priority, want)
+		}
+	}
+	if got := len(m.RouterPorts["gw-A"].GatewayChassis); got != 2 {
+		t.Errorf("port holds %d rows, want 2", got)
+	}
+	if m.SetGatewayChassisPrioritiesCalls != 2 {
+		t.Errorf("calls = %d, want 2", m.SetGatewayChassisPrioritiesCalls)
+	}
+	if err := m.SetGatewayChassisPriorities(ctx, "no-port", map[string]int{"c1": 1}); err == nil {
+		t.Error("an unknown port must fail")
+	}
+}

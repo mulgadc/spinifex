@@ -612,13 +612,11 @@ func (r *reconciler) rebindGatewayChassis(ctx context.Context, vpcID, eipIP stri
 		return false
 	}
 	bound := true
-	for i, chassis := range r.chassis {
-		priority := max(20-(i*5), 1)
-		if err := r.ovn.SetGatewayChassis(ctx, gwPortName, chassis, priority); err != nil {
-			slog.Warn("reconcile/apply: SetGatewayChassis failed", "vpc_id", vpcID, "chassis", chassis, "err", err)
-			res.fail(classIGW, vpcID, err)
-			bound = false
-		}
+	if err := r.ovn.SetGatewayChassisPriorities(ctx, gwPortName,
+		topology.GatewayChassisPriorities(vpcID, r.chassis)); err != nil {
+		slog.Warn("reconcile/apply: SetGatewayChassisPriorities failed", "vpc_id", vpcID, "chassis", r.chassis, "err", err)
+		res.fail(classIGW, vpcID, err)
+		bound = false
 	}
 	crPortName := topology.GatewayChassisRedirectPort(vpcID)
 	claimed := r.ensureGatewayClaimed(ctx, crPortName)

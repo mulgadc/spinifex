@@ -143,6 +143,11 @@ func TestEC2Pipeline_RunInstancesAMIReadFailure(t *testing.T) {
 
 			assert.Equal(t, tc.wantStatus, got.Status, got.Body)
 			assert.Equal(t, tc.wantCode, got.Code, got.Body)
+			if tc.failRead {
+				_, amiMessage, _ := awserrors.ResolveErrorDetail(ebsmetadata.AMIReadError())
+				assert.Equal(t, amiMessage, got.Message, got.Body)
+				assert.NotContains(t, got.Body, "InternalError", "the store error stays in the node log")
+			}
 			select {
 			case code := <-prepared:
 				assert.Equal(t, tc.wantCode, code, "the node's own answer")
@@ -163,14 +168,20 @@ func TestEC2Pipeline_RunInstancesAMIReadFailureAcrossNodes(t *testing.T) {
 	cases := []struct {
 		name       string
 		otherCode  string
+		otherMsg   string
 		otherFirst bool
 		wantStatus int
 		wantCode   string
+		wantAMI    bool
 	}{
 		{name: "AMI read fails first", otherCode: awserrors.ErrorServiceUnavailable,
-			wantStatus: 500, wantCode: awserrors.ErrorServerInternal},
+			wantStatus: 500, wantCode: awserrors.ErrorServerInternal, wantAMI: true},
 		{name: "other server error first", otherCode: awserrors.ErrorServiceUnavailable, otherFirst: true,
-			wantStatus: 500, wantCode: awserrors.ErrorServerInternal},
+			wantStatus: 500, wantCode: awserrors.ErrorServerInternal, wantAMI: true},
+		{name: "other ServerInternal first", otherCode: awserrors.ErrorServerInternal, otherMsg: "The volume service did not answer.",
+			otherFirst: true, wantStatus: 500, wantCode: awserrors.ErrorServerInternal, wantAMI: true},
+		{name: "AMI read fails before other ServerInternal", otherCode: awserrors.ErrorServerInternal, otherMsg: "The volume service did not answer.",
+			wantStatus: 500, wantCode: awserrors.ErrorServerInternal, wantAMI: true},
 		{name: "subnet not found first", otherCode: awserrors.ErrorInvalidSubnetIDNotFound, otherFirst: true,
 			wantStatus: 400, wantCode: awserrors.ErrorInvalidSubnetIDNotFound},
 	}
@@ -197,7 +208,7 @@ func TestEC2Pipeline_RunInstancesAMIReadFailureAcrossNodes(t *testing.T) {
 			serveNodeStatus(t, app.NC, "node-2", otherAvailable)
 			prepared := servePreparedLaunch(t, app, "node-1", failing)
 			app.Daemon.handle("ec2.RunInstances.t3.micro.node-2", func(*nats.Msg) []byte {
-				return awserrors.GenerateErrorPayload(tc.otherCode)
+				return awserrors.GenerateErrorPayloadWithMessage(tc.otherCode, tc.otherMsg)
 			})
 
 			got := probeEC2(t, app.Handler,
@@ -205,6 +216,11 @@ func TestEC2Pipeline_RunInstancesAMIReadFailureAcrossNodes(t *testing.T) {
 
 			assert.Equal(t, tc.wantStatus, got.Status, got.Body)
 			assert.Equal(t, tc.wantCode, got.Code, got.Body)
+			if tc.wantAMI {
+				_, amiMessage, _ := awserrors.ResolveErrorDetail(ebsmetadata.AMIReadError())
+				assert.Equal(t, amiMessage, got.Message, "the AMI node's reason is the public message")
+				assert.NotContains(t, got.Body, "InternalError", "the store error stays in the node log")
+			}
 			assert.Equal(t, 1, app.Daemon.count("ec2.RunInstances.t3.micro.node-1"), "one launch on the AMI node")
 			assert.Equal(t, 1, app.Daemon.count("ec2.RunInstances.t3.micro.node-2"), "one launch on the other node")
 			select {

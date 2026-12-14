@@ -115,7 +115,7 @@ func (s *IMDSServiceImpl) handleToken(w http.ResponseWriter, r *http.Request) {
 	// Closing the connection keeps the restricted TTL scoped to this response.
 	w.Header().Set("Connection", "close")
 
-	token, err := s.tokens.issue(eni.eniID, ttl, s.now())
+	token, err := s.tokens.issue(eni.eniID, eni.attachmentID, ttl, s.now())
 	if err != nil {
 		slog.ErrorContext(r.Context(), "IMDS: token issuance failed", "eni_id", eni.eniID, "err", err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -152,7 +152,7 @@ func (s *IMDSServiceImpl) handleMetadata(w http.ResponseWriter, r *http.Request)
 	// IMDSv2 by default: a valid ENI-bound token is required. Without one the
 	// request is served only if the instance opted into IMDSv1 via
 	// HttpTokens=optional; otherwise 401, to prevent probing.
-	if !s.tokens.validate(r.Header.Get(hdrToken), eni.eniID, s.now()) && !s.imdsV1Allowed(r.Context(), eni) {
+	if !s.tokens.validate(r.Header.Get(hdrToken), eni.eniID, eni.attachmentID, s.now()) && !s.imdsV1Allowed(r.Context(), eni) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}

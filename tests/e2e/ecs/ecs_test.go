@@ -59,9 +59,9 @@ var ecsCredCheckCmd = []string{"sh", "-c",
 		`echo "$body" | grep -q '"Token"'; sleep 600`,
 }
 
-// ecsDNSCheckCmd stops the task with exit 11, 12 or 13 unless its resolver is
-// 169.254.169.253, it resolves the container instance's private name (VPC DNS
-// only) to the instance IP, and it resolves a public name.
+// ecsDNSCheckCmd stops the task with exit 11 to 14 unless its resolver is
+// 169.254.169.253, it resolves the instance's private name to its IP and a public
+// name, and an IMDSv2 token from the task ENI reads the instance's ID.
 func ecsDNSCheckCmd(t *testing.T, c *harness.AWSClient, fx *ecsFixture) []string {
 	t.Helper()
 	out, err := c.EC2.DescribeInstances(&ec2.DescribeInstancesInput{InstanceIds: aws.StringSlice([]string{fx.InstanceID})})
@@ -75,8 +75,10 @@ func ecsDNSCheckCmd(t *testing.T, c *harness.AWSClient, fx *ecsFixture) []string
 	return []string{"sh", "-c", fmt.Sprintf(
 		`grep -q '^nameserver 169.254.169.253$' /etc/resolv.conf || exit 11; `+
 			`nslookup %[1]s | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: %[2]s( |$)' || exit 12; `+
-			`nslookup public.ecr.aws | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: ' || exit 13; sleep 600`,
-		name, ip)}
+			`nslookup public.ecr.aws | sed '1,/^$/d' | grep -Eq '^Address( [0-9]+)?: ' || exit 13; `+
+			`tok=$(printf 'PUT /latest/api/token HTTP/1.0\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n' | nc 169.254.169.254 80 | tail -n 1); `+
+			`[ "$(wget -qO- --header "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/instance-id)" = %[3]s ] || exit 14; sleep 600`,
+		name, ip, fx.InstanceID)}
 }
 
 // TestECS drives the ECS data plane end-to-end against the local awsgw: a
@@ -512,6 +514,11 @@ func launchContainerInstance(t *testing.T, c *harness.AWSClient, env *harness.En
 	if arch == "arm64" {
 		instanceType = "t4g.small"
 	}
+	// SPINIFEX_ECS_INSTANCE_TYPE runs the container instance on another type,
+	// such as a gb10 container guest, so the task paths run on that placement.
+	if it := os.Getenv("SPINIFEX_ECS_INSTANCE_TYPE"); it != "" {
+		instanceType = it
+	}
 	amiID := resolveECSNodeAMI(t, c, arch)
 	userData := guestUserData(t, env, fx)
 
@@ -530,6 +537,7 @@ func launchContainerInstance(t *testing.T, c *harness.AWSClient, env *harness.En
 	})
 	require.NoError(t, err, "run-instances")
 	require.NotEmpty(t, out.Instances, "run-instances returned no instance")
+	require.Equal(t, instanceType, aws.StringValue(out.Instances[0].InstanceType), "launched instance type")
 	fx.InstanceID = aws.StringValue(out.Instances[0].InstanceId)
 	t.Cleanup(func() {
 		_, _ = c.EC2.TerminateInstances(&ec2.TerminateInstancesInput{

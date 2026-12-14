@@ -15,9 +15,9 @@ import (
 )
 
 // IMDSTapFlowCount is how many flows installIMDSDatapath installs under a tap's
-// cookie: an ARP responder and an ingress demux per captured address, the
-// egress flow, and the two tap<->patch forward flows.
-const IMDSTapFlowCount = 7
+// cookie: an ARP responder and a drop per captured address, a demux per service
+// port, the egress flow, and the two tap<->patch forward flows.
+const IMDSTapFlowCount = 10
 
 // IMDSFlowCookie is the cookie every br-imds flow of eniID's datapath carries.
 func IMDSFlowCookie(eniID string) string {

@@ -120,6 +120,9 @@ type Manager struct {
 	// teardown, which run outside mu.
 	imdsLocks keyedMutex
 
+	// hotENIs holds what a repair needs for each hot-plugged ENI's datapath.
+	hotENIs hotENIFacts
+
 	endpointDemux endpointDemux
 
 	// uefi is each running UEFI instance's variable store writer.

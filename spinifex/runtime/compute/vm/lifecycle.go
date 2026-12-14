@@ -478,7 +478,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			// Single-queue: the pre-built Config's netdevs come from the
 			// launcher, and a tap with more queues than its netdev asks for
 			// would leave the extra queues unopened.
-			tapSpec := IMDSPrimaryTapSpec(instance.ENIId, 1, m.deps.GuestMTU)
+			tapSpec := IMDSTapSpec(instance.ENIId, 1, m.deps.GuestMTU)
 			if err := m.deps.NetworkPlumber.SetupTap(tapSpec); err != nil {
 				slog.Error("Failed to set up tap device (direct-boot)", "eni", instance.ENIId, "err", err)
 				return fmt.Errorf("setup tap device: %w", err)
@@ -513,7 +513,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 				return fmt.Errorf("ensure IMDS bridge: %w", err)
 			}
 			queues := NICQueues(instance.Config.CPUCount)
-			spec := IMDSPrimaryTapSpec(instance.ENIId, queues, m.deps.GuestMTU)
+			spec := IMDSTapSpec(instance.ENIId, queues, m.deps.GuestMTU)
 			if err := m.deps.NetworkPlumber.SetupTap(spec); err != nil {
 				slog.Error("Failed to set up tap device", "eni", instance.ENIId, "err", err)
 				return fmt.Errorf("setup tap device: %w", err)

@@ -162,9 +162,10 @@ func (r *eniReconciler) reconcileENI(instance *vm.VM, rec *ec2vpc.ENIRecord, slo
 		slog.Info("eni-reconciler: rolling back interrupted attach", "instanceId", instance.ID, "eniId", eniID)
 		return r.finalizeDetached(instance, rec)
 
-	// Row 1: steady attached, device present — re-adopt the slot if the
-	// in-memory map was lost across restart. Not a reap.
+	// Row 1: steady attached, device present — re-adopt the slot and the
+	// datapath facts if the in-memory maps were lost across restart. Not a reap.
 	case present:
+		r.vmMgr.NoteHotENI(instance, eniID, rec.MacAddress, rec.SubnetId)
 		if vm.IsContainer(instance) {
 			r.vmMgr.AdoptENISlotIf(instance, eniID, slot, r.stillHolds(instance, rec))
 			return false
@@ -197,7 +198,7 @@ func (r *eniReconciler) replug(instance *vm.VM, rec *ec2vpc.ENIRecord, slot int)
 		return r.writeIf(instance, rec, "re-plug claim", func(stored *ec2vpc.ENIRecord) { stored.AttachmentStateAt = r.now() })
 	}
 	slog.Info("eni-reconciler: KV attached but link absent, re-plugging", "instanceId", instance.ID, "eniId", rec.NetworkInterfaceId, "slot", slot)
-	err := r.vmMgr.ReplugENIIf(context.Background(), instance, rec.NetworkInterfaceId, rec.MacAddress, slot, claim)
+	err := r.vmMgr.ReplugENIIf(context.Background(), instance, rec.NetworkInterfaceId, rec.MacAddress, rec.SubnetId, slot, claim)
 	if errors.Is(err, vm.ErrENIAttachmentChanged) {
 		return false
 	}

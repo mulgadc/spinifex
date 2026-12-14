@@ -23,7 +23,7 @@ func TestIMDSBridgeIsNotBrInt(t *testing.T) {
 }
 
 // TestIMDSBridgeNameMatchesVM keeps the vm-package bridge constant (used by
-// IMDSPrimaryTapSpec to place the primary tap) in sync with the host-package
+// IMDSTapSpec to place the primary tap) in sync with the host-package
 // bridge the datapath installs on. vm cannot import host, so the name is
 // duplicated; this test guards against drift.
 func TestIMDSBridgeNameMatchesVM(t *testing.T) {

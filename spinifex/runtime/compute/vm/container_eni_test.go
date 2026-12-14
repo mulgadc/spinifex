@@ -37,13 +37,13 @@ func TestContainerENIAttachPlumbsAVethIntoTheGuest(t *testing.T) {
 	r := newContainerRig(t)
 	v := runningGuestWithSlots(t, r, nil)
 
-	res, err := r.m.HotPlugENI(t.Context(), v, guestENI, guestMAC)
+	res, err := r.m.HotPlugENIAt(t.Context(), v, guestENI, guestMAC, testSubnetID, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 1, res.Slot)
-	assert.Equal(t, []string{TapDeviceName(guestENI) + " br-int eth1 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
+	assert.Equal(t, []string{TapDeviceName(guestENI) + " br-imds eth1 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
 	assert.Equal(t, map[string]int{guestENI: 1}, v.ENIRequests.AttachedByENIID)
 
-	again, err := r.m.HotPlugENI(t.Context(), v, guestENI, guestMAC)
+	again, err := r.m.HotPlugENIAt(t.Context(), v, guestENI, guestMAC, testSubnetID, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 1, again.Slot)
 	assert.Len(t, r.plumber.veths, 1, "a repeated attach plumbs nothing")
@@ -54,7 +54,7 @@ func TestContainerENIAttachReturnsTheSlotOnFailure(t *testing.T) {
 	v := runningGuestWithSlots(t, r, nil)
 	r.plumber.vethErr = errors.New("no such netns")
 
-	_, err := r.m.HotPlugENI(t.Context(), v, guestENI, guestMAC)
+	_, err := r.m.HotPlugENIAt(t.Context(), v, guestENI, guestMAC, testSubnetID, 0)
 	require.Error(t, err)
 	assert.Empty(t, v.ENIRequests.AttachedByENIID)
 	assert.ElementsMatch(t, []int{1, 2, 3}, v.ENIRequests.AvailableSlots)
@@ -64,7 +64,7 @@ func TestContainerENIAttachOverTheLimit(t *testing.T) {
 	r := newContainerRig(t)
 	v := runningGuestWithSlots(t, r, map[string]int{"eni-1": 1, "eni-2": 2, "eni-3": 3})
 
-	_, err := r.m.HotPlugENI(t.Context(), v, guestENI, guestMAC)
+	_, err := r.m.HotPlugENIAt(t.Context(), v, guestENI, guestMAC, testSubnetID, 0)
 	assert.ErrorIs(t, err, ErrAttachmentLimitExceeded)
 	assert.Empty(t, r.plumber.veths)
 }
@@ -76,7 +76,7 @@ func TestContainerLaunchReservesHeldSlots(t *testing.T) {
 	v := runningGuestWithSlots(t, r, map[string]int{guestENI: 1})
 	assert.ElementsMatch(t, []int{2, 3}, v.ENIRequests.AvailableSlots)
 
-	res, err := r.m.HotPlugENI(t.Context(), v, guestENI2, guestMAC)
+	res, err := r.m.HotPlugENIAt(t.Context(), v, guestENI2, guestMAC, testSubnetID, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 2, res.Slot)
 	assert.Equal(t, map[string]int{guestENI: 1, guestENI2: 2}, v.ENIRequests.AttachedByENIID)
@@ -86,14 +86,14 @@ func TestContainerENIAttachAtTheRequestedIndex(t *testing.T) {
 	r := newContainerRig(t)
 	v := runningGuestWithSlots(t, r, nil)
 
-	res, err := r.m.HotPlugENIAt(t.Context(), v, guestENI, guestMAC, 3)
+	res, err := r.m.HotPlugENIAt(t.Context(), v, guestENI, guestMAC, testSubnetID, 3)
 	require.NoError(t, err)
 	assert.Equal(t, 3, res.Slot)
-	assert.Equal(t, []string{TapDeviceName(guestENI) + " br-int eth3 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
+	assert.Equal(t, []string{TapDeviceName(guestENI) + " br-imds eth3 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
 	assert.ElementsMatch(t, []int{1, 2}, v.ENIRequests.AvailableSlots)
 
 	for _, want := range []int{3, 4} {
-		_, err = r.m.HotPlugENIAt(t.Context(), v, guestENI2, guestMAC, want)
+		_, err = r.m.HotPlugENIAt(t.Context(), v, guestENI2, guestMAC, testSubnetID, want)
 		assert.ErrorIs(t, err, ErrAttachmentLimitExceeded, "index %d", want)
 	}
 	assert.Len(t, r.plumber.veths, 1)
@@ -134,8 +134,8 @@ func TestContainerENIReplug(t *testing.T) {
 		r := newContainerRig(t)
 		v := runningGuestWithSlots(t, r, nil)
 		useHostLinks(t, nil)
-		require.NoError(t, r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, 2, holds))
-		assert.Equal(t, []string{TapDeviceName(guestENI) + " br-int eth2 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
+		require.NoError(t, r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, testSubnetID, 2, holds))
+		assert.Equal(t, []string{TapDeviceName(guestENI) + " br-imds eth2 /proc/1/root/run/netns/spx-" + containerID + " " + guestMAC + " 9000"}, r.plumber.veths)
 		assert.Equal(t, map[string]int{guestENI: 2}, v.ENIRequests.AttachedByENIID)
 		assert.ElementsMatch(t, []int{1, 3}, v.ENIRequests.AvailableSlots)
 	})
@@ -143,14 +143,14 @@ func TestContainerENIReplug(t *testing.T) {
 		r := newContainerRig(t)
 		v := runningGuestWithSlots(t, r, map[string]int{guestENI: 2})
 		useHostLinks(t, map[string]bool{TapDeviceName(guestENI): true})
-		require.NoError(t, r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, 2, holds))
+		require.NoError(t, r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, testSubnetID, 2, holds))
 		assert.Empty(t, r.plumber.veths)
 	})
 	t.Run("does nothing when the attachment changed", func(t *testing.T) {
 		r := newContainerRig(t)
 		v := runningGuestWithSlots(t, r, nil)
 		useHostLinks(t, nil)
-		err := r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, 2, func() bool { return false })
+		err := r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, testSubnetID, 2, func() bool { return false })
 		assert.ErrorIs(t, err, ErrENIAttachmentChanged)
 		assert.Empty(t, r.plumber.veths)
 		assert.Empty(t, v.ENIRequests.AttachedByENIID)
@@ -159,7 +159,7 @@ func TestContainerENIReplug(t *testing.T) {
 		r := newContainerRig(t)
 		v := runningGuestWithSlots(t, r, map[string]int{guestENI2: 2})
 		useHostLinks(t, nil)
-		err := r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, 2, holds)
+		err := r.m.ReplugENIIf(t.Context(), v, guestENI, guestMAC, testSubnetID, 2, holds)
 		assert.ErrorIs(t, err, ErrENISlotTaken)
 		assert.Empty(t, r.plumber.veths)
 		assert.Equal(t, map[string]int{guestENI2: 2}, v.ENIRequests.AttachedByENIID)
@@ -184,7 +184,7 @@ func TestContainerStaleSnapshotKeepsTheLiveSlot(t *testing.T) {
 	v := runningGuestWithSlots(t, r, nil)
 	r.plumber.vethErr = errors.New("RTNETLINK answers: File exists")
 
-	_, err := r.m.HotPlugENIAt(t.Context(), v, guestENI2, guestMAC, 1)
+	_, err := r.m.HotPlugENIAt(t.Context(), v, guestENI2, guestMAC, testSubnetID, 1)
 	require.Error(t, err)
 	assert.Empty(t, v.ENIRequests.AttachedByENIID)
 

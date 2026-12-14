@@ -61,7 +61,7 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 	if command.AttachENIData.AssignFreeIndex {
 		want = 0
 	}
-	res, hotPlugErr := d.vmMgr.HotPlugENIAt(ctx, instance, eniID, record.MacAddress, want)
+	res, hotPlugErr := d.vmMgr.HotPlugENIAt(ctx, instance, eniID, record.MacAddress, record.SubnetId, want)
 	if hotPlugErr == nil {
 		// The slot map is on disk before the record says attached, so a crash
 		// cannot leave an attached ENI whose slot a later launch treats as free.

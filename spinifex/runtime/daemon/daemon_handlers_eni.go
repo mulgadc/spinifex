@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -103,6 +104,8 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 			"eniId", eniID, "instanceId", instance.ID, "attachmentId", attachmentID)
 		return respondErrorOutcome(d.node, msg, awserrors.ErrorServerInternal)
 	}
+
+	d.bindENIListeners(ctx, eniID)
 
 	publishENIHotplugEvent(d.natsConn, "vpc.eni-hotplug.attached", instance.ID, map[string]any{
 		"eniId":        eniID,
@@ -210,6 +213,22 @@ func eniHotplugErrorCode(err error) string {
 // publishENIHotplugEvent emits the per-instance NATS event on best-effort
 // basis — observers such as the ecs-agent and future vpcd subscribers read it
 // for fanout. A publish failure does not roll back the pipeline.
+// eniBindWait bounds how long an attach waits for vpcd to bind the new tap's DNS
+// and IMDS listeners. After it, vpcd still binds them on its next pass.
+const eniBindWait = 2 * time.Second
+
+// bindENIListeners asks this node's vpcd to bind the listeners of a new ENI's tap,
+// so a task that starts on the ENI at once can resolve names.
+func (d *Daemon) bindENIListeners(ctx context.Context, eniID string) {
+	if d.natsConn == nil {
+		return
+	}
+	if _, err := d.natsConn.Request(guestmetadata.BindSubject(d.node), nil, eniBindWait); err != nil {
+		slog.WarnContext(ctx, "AttachNetworkInterface: vpcd did not confirm the ENI's listeners; they bind on its next pass",
+			"eniId", eniID, "err", err)
+	}
+}
+
 func publishENIHotplugEvent(nc *nats.Conn, subject, instanceID string, payload map[string]any) {
 	if nc == nil {
 		return

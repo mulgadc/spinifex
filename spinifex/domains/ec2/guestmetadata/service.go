@@ -28,8 +28,9 @@ const tokenSweepInterval = time.Minute
 // guest's responder begins serving; cloud-init's IMDS retries absorb that gap.
 const tapReconcileInterval = 15 * time.Second
 
-// eniAttachedSubject is the daemon's event for an ENI attached to a running guest.
-const eniAttachedSubject = "vpc.eni-hotplug.attached.*"
+// BindSubject is the request a node's daemon sends after it plugs a guest ENI.
+// vpcd on that node binds the new tap's listeners, then replies.
+func BindSubject(node string) string { return "vpc.imds.bind." + node }
 
 // listTapsFunc enumerates the local primary-ENI IMDS taps as eniID → endpoint,
 // injected (like the veth hooks) to keep domains/ec2/guestmetadata free of a network/host
@@ -87,6 +88,7 @@ type IMDSServiceImpl struct {
 	servicesDomain string
 	caCert         *caCertCache
 	nc             *nats.Conn
+	bindNode       string
 }
 
 // NewIMDSServiceImpl wires the IMDS service. listTaps is injected to avoid a
@@ -237,7 +239,7 @@ func (s *IMDSServiceImpl) EnableEndpointProxy(p *EndpointProxy) {
 // until ctx is done. Initial failures are non-fatal; vpcd readiness must not be
 // gated on IMDS.
 func (s *IMDSServiceImpl) Run(ctx context.Context) error {
-	go s.reconcileTaps(ctx, s.attachKicks(ctx))
+	go s.reconcileTaps(ctx, s.bindRequests(ctx))
 	go s.sweepExpired(ctx)
 
 	<-ctx.Done()
@@ -248,10 +250,13 @@ func (s *IMDSServiceImpl) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// ServeBindRequests makes Run answer BindSubject(node) requests. Call it before Run.
+func (s *IMDSServiceImpl) ServeBindRequests(node string) { s.bindNode = node }
+
 // reconcileTaps reconciles the per-tap responders against the live OVS tap set on a
-// ticker, once at start and on each kick, so a guest serves within one interval and a
-// vpcd restart re-binds every tap. The daemon installs the datapath; this serves.
-func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context, kick <-chan struct{}) {
+// ticker, once at start and on each bind request, so a guest serves within one interval
+// and a vpcd restart re-binds every tap. The daemon installs the datapath; this serves.
+func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context, bind <-chan chan struct{}) {
 	s.reconcileTapsOnce(ctx)
 	ticker := time.NewTicker(tapReconcileInterval)
 	defer ticker.Stop()
@@ -261,32 +266,40 @@ func (s *IMDSServiceImpl) reconcileTaps(ctx context.Context, kick <-chan struct{
 			return
 		case <-ticker.C:
 			s.reconcileTapsOnce(ctx)
-		case <-kick:
+		case done := <-bind:
 			s.reconcileTapsOnce(ctx)
+			close(done)
 		}
 	}
 }
 
-// attachKicks returns a channel that receives when the daemon attaches an ENI to
-// a running guest, so the new tap's listeners bind before its task starts, not on
-// the next tick. A failed subscribe leaves the ticker alone.
-func (s *IMDSServiceImpl) attachKicks(ctx context.Context) <-chan struct{} {
-	kick := make(chan struct{}, 1)
-	if s.nc == nil {
-		return kick
+// bindRequests answers each bind request after a reconcile pass, so a task on a new
+// ENI starts with its DNS and IMDS listeners bound. Without NATS or a node name, or
+// if the subscribe fails, the ticker alone binds new taps.
+func (s *IMDSServiceImpl) bindRequests(ctx context.Context) <-chan chan struct{} {
+	bind := make(chan chan struct{})
+	if s.nc == nil || s.bindNode == "" {
+		return bind
 	}
-	sub, err := s.nc.Subscribe(eniAttachedSubject, func(*nats.Msg) {
+	sub, err := s.nc.Subscribe(BindSubject(s.bindNode), func(m *nats.Msg) {
+		done := make(chan struct{})
 		select {
-		case kick <- struct{}{}:
-		default:
+		case bind <- done:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-done:
+			_ = m.Respond(nil)
+		case <-ctx.Done():
 		}
 	})
 	if err != nil {
-		slog.WarnContext(ctx, "IMDS: ENI attach subscribe failed; new taps bind on the next tick", "err", err)
-		return kick
+		slog.WarnContext(ctx, "IMDS: bind request subscribe failed; new taps bind on the next tick", "err", err)
+		return bind
 	}
 	context.AfterFunc(ctx, func() { _ = sub.Unsubscribe() })
-	return kick
+	return bind
 }
 
 // reconcileTapsOnce enumerates the local IMDS taps and converges the responders

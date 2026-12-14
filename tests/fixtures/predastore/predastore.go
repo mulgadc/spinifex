@@ -86,8 +86,8 @@ const (
 	firstBlobPort = 16660
 	firstMetaPort = 17660
 
-	// accountID owns every bucket the fixture credentials create.
-	accountID = "123456789012"
+	// AccountID owns every bucket the fixture credentials create.
+	AccountID = "123456789012"
 )
 
 // Fixture describes a running predastore cluster ready for real
@@ -329,7 +329,7 @@ func topology(dataDir, certPath, keyPath, encryptionKeyPath string, gatePort int
 	// No policy: a config-defined account is a trusted service account, so the
 	// gate skips the policy check for it entirely.
 	fmt.Fprintf(&b, "[[auth]]\naccess_key_id = %q\nsecret_access_key = %q\naccount_id = %q\n",
-		AccessKey, SecretKey, accountID)
+		AccessKey, SecretKey, AccountID)
 
 	return b.String()
 }

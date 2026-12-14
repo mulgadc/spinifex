@@ -20,6 +20,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
 )
 
 // fakeLauncher is the test double for ApplianceLauncher: it counts
@@ -82,10 +83,13 @@ func (f *fakeLauncher) lastPassword() string {
 }
 
 // TestMain shortens the loser poll interval so concurrent Ensure callers
-// re-check the winner's record promptly instead of sleeping 2s.
+// re-check the winner's record promptly instead of sleeping 2s. It also
+// drains the shared predastore fixture after the last test.
 func TestMain(m *testing.M) {
 	appliancePollInterval = 10 * time.Millisecond
-	os.Exit(m.Run())
+	code := m.Run()
+	testpredastore.Stop()
+	os.Exit(code)
 }
 
 func testMasterKey(t *testing.T) []byte {

@@ -8,6 +8,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
+	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
@@ -473,11 +475,11 @@ func extractClientError(results []nodeLaunchResult) error {
 	return nil
 }
 
-// launchFailure returns the first real node launch error so an RPC or OVN failure is
-// not mislabelled as capacity; a node with no launch subscriber for the type cannot
-// place it, so when only those failed the result is InsufficientInstanceCapacity.
+// launchFailure returns the first real node launch error, or a later AMI read
+// failure when that error would answer 5xx. Only no-responder failures mean the
+// nodes cannot place the type, which is InsufficientInstanceCapacity.
 func launchFailure(ctx context.Context, results []nodeLaunchResult) error {
-	var noResponders error
+	var noResponders, first error
 	for _, r := range results {
 		if r.Err == nil {
 			continue
@@ -488,7 +490,18 @@ func launchFailure(ctx context.Context, results []nodeLaunchResult) error {
 			}
 			continue
 		}
-		return r.Err
+		if first == nil {
+			first = r.Err
+			if awserrors.HTTPStatusForError(first) < http.StatusInternalServerError {
+				return first
+			}
+		}
+		if ebsmetadata.IsAMIReadError(r.Err) {
+			return r.Err
+		}
+	}
+	if first != nil {
+		return first
 	}
 	if noResponders != nil {
 		slog.WarnContext(ctx, "distributeInstances: no launch subscriber on node, reporting InsufficientInstanceCapacity", "err", noResponders)

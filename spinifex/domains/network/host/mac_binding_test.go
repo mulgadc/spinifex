@@ -359,3 +359,36 @@ func TestSeedNexthopMAC_AddFailurePropagates(t *testing.T) {
 		t.Fatal("expected error when static-mac-binding-add fails")
 	}
 }
+
+// Rows are found by port, so a binding for any nexthop on the port is removed.
+func TestClearNexthopMAC_DestroysEveryRowForThePort(t *testing.T) {
+	nb := "tcp:10.2.0.2:6641"
+	find := "ovn-nbctl --db=" + nb + " --no-leader-only --bare --columns=_uuid find static_mac_binding logical_port=gw-vpc-1"
+	r := &scriptedRunner{responses: map[string][]byte{find: []byte("uuid-a\n\nuuid-b\n")}}
+	if err := ClearNexthopMAC(context.Background(), r, nb, "gw-vpc-1"); err != nil {
+		t.Fatalf("ClearNexthopMAC: %v", err)
+	}
+	destroys := r.callArgs("ovn-nbctl --db=" + nb + " --no-leader-only --if-exists destroy static_mac_binding")
+	if len(destroys) != 2 || destroys[0][len(destroys[0])-1] != "uuid-a" || destroys[1][len(destroys[1])-1] != "uuid-b" {
+		t.Fatalf("expected destroys of uuid-a and uuid-b, got %v", r.calls)
+	}
+}
+
+func TestClearNexthopMAC_NoRowsIsANoop(t *testing.T) {
+	r := &scriptedRunner{}
+	if err := ClearNexthopMAC(context.Background(), r, "", "gw-vpc-1"); err != nil {
+		t.Fatalf("ClearNexthopMAC: %v", err)
+	}
+	if len(r.calls) != 1 || len(r.callArgs("ovn-nbctl --if-exists destroy")) != 0 {
+		t.Fatalf("expected only the find call, got %v", r.calls)
+	}
+}
+
+func TestClearNexthopMAC_FindErrorPropagates(t *testing.T) {
+	find := "ovn-nbctl --bare --columns=_uuid find static_mac_binding logical_port=gw-vpc-1"
+	r := &scriptedRunner{errors: map[string]error{find: errors.New("nb unreachable")}}
+	err := ClearNexthopMAC(context.Background(), r, "", "gw-vpc-1")
+	if err == nil || !strings.Contains(err.Error(), "nb unreachable") {
+		t.Fatalf("expected the find error, got %v", err)
+	}
+}

@@ -243,14 +243,14 @@ func TestDistributeInstancesSpread_PartialSuccessMeetsMinCount(t *testing.T) {
 	t.Parallel()
 	_, nc := startTestNATSServer(t)
 
-	// node-3 is reserved but has no responder, so its launch fails.
+	// node-3 cannot read the AMI, so its launch fails.
 	h := mockSpreadCluster(t, nc,
 		map[string]int{"node-1": 2, "node-2": 2, "node-3": 2},
 		[]string{"node-1", "node-2", "node-3"},
 		map[string][]byte{
 			"node-1": spreadReservation(t, "r-p1", "i-456a27c936ac90cbe"),
 			"node-2": spreadReservation(t, "r-p2", "i-a5ac4ef7131e1a178"),
-			"node-3": awserrors.GenerateErrorPayload(awserrors.ErrorServerInternal),
+			"node-3": amiReadReply,
 		}, "")
 
 	reservation, err := distributeInstancesSpread(context.Background(), spreadInput(2, 3), nc, "test-account", "my-spread", 3)
@@ -261,6 +261,7 @@ func TestDistributeInstancesSpread_PartialSuccessMeetsMinCount(t *testing.T) {
 	defer h.mu.Unlock()
 
 	assert.Equal(t, map[string][]string{"node-1": {"i-456a27c936ac90cbe"}, "node-2": {"i-a5ac4ef7131e1a178"}}, h.finalizeInput.NodeInstances)
+	assert.Equal(t, map[string]int64{"node-1": 1, "node-2": 1, "node-3": 1}, h.launchCounts)
 
 	// Only the node that failed to launch gets its slot back.
 	require.Len(t, h.releaseInputs, 1)

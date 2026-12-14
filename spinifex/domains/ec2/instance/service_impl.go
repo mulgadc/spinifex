@@ -81,7 +81,7 @@ func amiLookupError(ctx context.Context, imageID string, err error) error {
 		return errors.New(awserrors.ErrorInvalidAMIIDNotFound)
 	}
 	slog.ErrorContext(ctx, "PrepareRunInstances: failed to read AMI metadata", "imageId", imageID, "err", err)
-	return errors.New(awserrors.ErrorServerInternal)
+	return ebsmetadata.AMIReadError()
 }
 
 // floorVolumeSizeToAMI ensures the requested size is at least the AMI's snapshot

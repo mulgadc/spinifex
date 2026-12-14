@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,4 +111,69 @@ func TestRunJob_FixtureReadsBucketOfJobAccount(t *testing.T) {
 	assert.Equal(t, JobStateReady, got.State)
 	assert.Equal(t, 1, got.DocumentsDone)
 	assert.NotEmpty(t, backend.documentRows(owner, "idx-one", ingestPrefix+"plan.txt"))
+}
+
+// ownerRecordingStore records the expected owner of every source read.
+type ownerRecordingStore struct {
+	*objectstore.MemoryObjectStore
+
+	mu     sync.Mutex
+	owners []string // "list:<owner>" or "get:<owner>", in call order
+}
+
+func (s *ownerRecordingStore) record(op string, owner *string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.owners = append(s.owners, op+":"+aws.StringValue(owner))
+}
+
+func (s *ownerRecordingStore) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) {
+	s.record("list", input.ExpectedBucketOwner)
+	return s.MemoryObjectStore.ListObjectsV2(ctx, input)
+}
+
+func (s *ownerRecordingStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	s.record("get", input.ExpectedBucketOwner)
+	return s.MemoryObjectStore.GetObject(ctx, input)
+}
+
+func (s *ownerRecordingStore) calls() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.owners...)
+}
+
+// Predastore does not yet check the owner on GetObject, so this test is what
+// holds the read, as well as the listing, to the job account.
+func TestRunJob_SendsJobAccountAsExpectedOwner(t *testing.T) {
+	t.Parallel()
+	svc, _, _, mem, _ := newIngestTestSetup(t)
+	store := &ownerRecordingStore{MemoryObjectStore: mem}
+	svc.Store = store
+	putObject(t, mem, ingestPrefix+"doc1.txt", "first document")
+	putObject(t, mem, ingestPrefix+"doc2.txt", "second document")
+	ctx := context.Background()
+
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "")
+	require.NoError(t, err)
+	require.NoError(t, svc.RunJob(ctx, *job))
+
+	assert.Equal(t, []string{
+		"list:" + ingestAccountA,
+		"get:" + ingestAccountA,
+		"get:" + ingestAccountA,
+	}, store.calls())
+}
+
+func TestRunJob_RefusesJobWithoutAccount(t *testing.T) {
+	t.Parallel()
+	svc, _, _, mem, embedder := newIngestTestSetup(t)
+	store := &ownerRecordingStore{MemoryObjectStore: mem}
+	svc.Store = store
+	putObject(t, mem, ingestPrefix+"doc1.txt", "a document")
+
+	err := svc.RunJob(context.Background(), JobRecord{ID: "job-no-account", IndexID: "idx-one", Source: testSource()})
+	require.ErrorContains(t, err, "needs the job account")
+	assert.Empty(t, store.calls())
+	assert.Zero(t, embedder.callCount())
 }

@@ -47,6 +47,7 @@ func bindTestService(t *testing.T, failures int32) (*nats.Conn, *sync.Map) {
 // keyOnlyResolver reads ENI records by key and fails the test on a bucket scan.
 type keyOnlyResolver struct {
 	fakeResolver
+
 	t     *testing.T
 	table map[string]*eniFacts
 }

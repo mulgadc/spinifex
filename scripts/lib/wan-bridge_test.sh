@@ -76,7 +76,7 @@ EOF
 
 cat > "$STUB/ss" <<'EOF'
 #!/usr/bin/env bash
-case "$*" in *-Htn6*) cat "$FIX/ss6" 2>/dev/null ;; *) cat "$FIX/ss" 2>/dev/null ;; esac
+case "$*" in *-Htlnp*) cat "$FIX/ss-listen" 2>/dev/null ;; *-Htn6*) cat "$FIX/ss6" 2>/dev/null ;; *) cat "$FIX/ss" 2>/dev/null ;; esac
 EOF
 for c in nft iptables-save ip6tables-save; do
     printf '#!/usr/bin/env bash\ncat "$FIX/%s" 2>/dev/null\n' "$c" > "$STUB/$c"
@@ -320,11 +320,13 @@ grep -q "^default 192.168.1.1$" "$dir/routes" && ! grep -q "192.168.0.0/21" "$di
 grep -q "connection.autoconnect no" "$dir/apply.sh" && fail "a /run profile got autoconnect no" || pass "a profile under /run is not changed"
 new_case; nm_owner; good_after
 echo "eno1:/etc/NetworkManager/system-connections/eno1.nmconnection" > "$FIX/nm-active-files"
+echo u-1 > "$FIX/nmcon-connection.uuid"; echo no > "$FIX/nmcon-connection.autoconnect"
 lib wan_bridge_run > /dev/null
 dir=$(ls -d "$FIX"/backup/*)
-grep -q "nmcli connection modify 'Wired connection 1' connection.autoconnect no" "$dir/apply.sh" \
-    && grep -q "connection.autoconnect yes" "$dir/restore.sh" \
-    && pass "a profile on disk stops autoconnecting, and restore.sh turns it back on" || fail "on-disk profile autoconnect"
+grep -q "nmcli connection modify uuid u-1 connection.autoconnect no" "$dir/apply.sh" \
+    && grep -q "nmcli connection modify uuid u-1 connection.autoconnect no$" "$dir/restore.sh" \
+    && grep -q "nmcli connection up uuid u-1 ifname eno1" "$dir/restore.sh" \
+    && pass "restore.sh reactivates the original profile by UUID with its saved autoconnect" || fail "on-disk profile restore: $(cat "$dir/restore.sh")"
 
 # A change that loses a route: the checks fail and the old config comes back.
 new_case; nm_owner
@@ -332,7 +334,7 @@ printf 'default via 192.168.1.1 proto dhcp metric 100\n10.20.0.0/16 via 192.168.
 good_after
 out=$(lib wan_bridge_run) && rc=0 || rc=$?
 case "$out" in *"did not pass its checks, so the old config is back"*) pass "a lost route fails the checks" ;; *) fail "lost route: [$out]" ;; esac
-grep -q "nmcli connection delete br-wan-port-eno1 br-wan" "$FIX/calls" && grep -q "nmcli device connect eno1" "$FIX/calls" \
+grep -q "nmcli connection delete br-wan-port-eno1 br-wan" "$FIX/calls" && grep -q -E "nmcli (device connect eno1|connection up uuid)" "$FIX/calls" \
     && pass "a failed check restores the old NetworkManager config" || fail "restore not run: $(cat "$FIX/calls")"
 [ "$rc" = 0 ] && pass "a failed change still returns 0" || fail "failed change rc=$rc"
 
@@ -387,6 +389,18 @@ new_case; nm_owner
 printf '0 0 [2001:db8::14]:22 [2001:db8::50]:51234\n' > "$FIX/ss6"
 echo "2001:db8::50 from :: dev eno1 proto kernel src 2001:db8::14 metric 100 pref medium" > "$FIX/route6-get"
 case "$(why)" in *"IPv6 SSH session uses eno1"*) pass "an IPv6 SSH session on the uplink gives a skip" ;; *) fail "ipv6 ssh not detected: [$(why)]" ;; esac
+new_case; nm_owner
+printf 'LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=1,fd=3))\n' > "$FIX/ss-listen"
+printf '0 0 [2001:db8::14]:2222 [2001:db8::50]:51234\n' > "$FIX/ss6"
+echo "2001:db8::50 from :: dev eno1 proto kernel src 2001:db8::14 metric 100 pref medium" > "$FIX/route6-get"
+case "$(why)" in *"IPv6 SSH session uses eno1"*) pass "an IPv6 SSH session on a custom sshd port gives a skip" ;; *) fail "ipv6 custom port not detected: [$(why)]" ;; esac
+new_case; nm_owner
+echo "2001:db8::50 from :: dev eno1 proto kernel src 2001:db8::14 metric 100 pref medium" > "$FIX/route6-get"
+case "$(SSH_CONNECTION="2001:db8::50 51234 2001:db8::14 22" why)" in *"IPv6 SSH session uses eno1"*) pass "the installing IPv6 session gives a skip" ;; *) fail "installing ipv6 session not detected" ;; esac
+new_case; nm_owner; good_after; rm -f "$FIX/online"
+lib wan_bridge_run > /dev/null
+dir=$(ls -d "$FIX"/backup/*)
+grep -q "^exit 1$" "$dir/apply.sh" && ! grep -q "curl" "$dir/apply.sh" && pass "with no internet before the change, apply.sh is complete and has no probe" || fail "no-probe apply.sh incomplete"
 new_case; nm_owner; touch "$ETC/NetworkManager/conf.d/90-spinifex-br-wan.conf"
 case "$(why)" in *"90-spinifex-br-wan.conf exists already"*) pass "an existing drop-in at the stage's path gives a skip" ;; *) fail "existing drop-in not detected" ;; esac
 new_case; nm_owner; echo br-wan > "$FIX/nm-names"

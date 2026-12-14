@@ -38,11 +38,20 @@ wb_routes() {
     ip -4 route show dev "$1" 2>/dev/null | awk '$0 !~ /proto kernel/ {via="-"; for(i=2;i<NF;i++) if($i=="via") via=$(i+1); print $1, via}'
 }
 
+# The ports sshd listens on (22 when none are found), as an ss filter.
+wb_ssh_filter() {
+    local ports p f=""
+    ports=$(ss -Htlnp 2>/dev/null | awk '/"sshd"/ {n=split($4,a,":"); print a[n]}' | sort -u)
+    for p in ${ports:-22}; do f="${f:+$f or }sport = :$p"; done
+    echo "( $f )"
+}
+
 # Peers of established SSH sessions that reach this host through the NIC,
 # as "peer gateway". sudo drops SSH_CONNECTION, so read the sockets.
 wb_ssh_peers() {
     local nic="$1" peer dev via
-    { ss -Htn state established '( sport = :22 )' 2>/dev/null | awk '{print $4}'
+    { ss -Htn4 state established "$(wb_ssh_filter)" 2>/dev/null | awk '{print $4}'
+      ss -Htn6 state established "$(wb_ssh_filter)" 2>/dev/null | awk '{print $4}' | sed -n 's/^\[::ffff:\([0-9.]*\)\]\(:[0-9]*\)$/\1\2/p'
       [ -n "${SSH_CONNECTION:-}" ] && echo "${SSH_CONNECTION%% *}:0"
     } | sed -n 's/^\(\[::ffff:\)\{0,1\}\([0-9.]*\)\]\{0,1\}:[0-9]*$/\2/p' | sort -u |
     while read -r peer; do
@@ -58,8 +67,9 @@ wb_ssh_peers() {
 # checks IPv4 only, so it does not move a NIC that carries one.
 wb_ipv6_ssh_on() {
     local nic="$1" peer dev
-    ss -Htn6 state established '( sport = :22 )' 2>/dev/null | awk '{print $4}' |
-        sed -n 's/^\[\(.*\)\]:[0-9]*$/\1/p' | grep -v '^::ffff:' | sort -u |
+    { ss -Htn6 state established "$(wb_ssh_filter)" 2>/dev/null | awk '{print $4}' | sed -n 's/^\[\(.*\)\]:[0-9]*$/\1/p'
+      case "${SSH_CONNECTION%% *}" in *:*) echo "${SSH_CONNECTION%% *}" ;; esac
+    } | grep -v '^::ffff:' | sort -u |
     while read -r peer; do
         dev=$(ip -6 route get "$peer" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
         [ "$dev" = "$nic" ] && { echo hit; break; }
@@ -322,6 +332,9 @@ wb_write_scripts() {
         case "$owner" in
             nm)
                 old=$(nmcli -g GENERAL.CONNECTION device show "$nic" 2>/dev/null)
+                local old_uuid old_auto
+                old_uuid=$(wb_nm_get "$old" connection.uuid)
+                old_auto=$(wb_nm_get "$old" connection.autoconnect)
                 old_file=$(nmcli -g DEVICE,FILENAME connection show --active 2>/dev/null | awk -F: -v d="$nic" '$1==d {print $2; exit}')
                 ipv4m=$(wb_nm_get "$old" ipv4.method); ipv4a=$(wb_nm_get "$old" ipv4.addresses)
                 ipv4g=$(wb_nm_get "$old" ipv4.gateway); ipv4d=$(wb_nm_get "$old" ipv4.dns)
@@ -341,11 +354,16 @@ wb_write_scripts() {
                 echo "nmcli general reload conf"
                 echo "nmcli connection up $WB_BRIDGE-port-$nic"
                 # A profile under /run is in memory only; no-auto-default keeps it away.
-                if [ -n "$old" ] && [ "${old_file#/etc/}" != "$old_file" ]; then
-                    echo "nmcli connection modify '$old' connection.autoconnect no"
-                    echo "nmcli connection modify '$old' connection.autoconnect yes" >> "$dir/restore.sh"
+                if [ -n "$old_uuid" ] && [ "${old_file#/etc/}" != "$old_file" ]; then
+                    echo "nmcli connection modify uuid $old_uuid connection.autoconnect no"
+                    echo "nmcli connection modify uuid $old_uuid connection.autoconnect ${old_auto:-yes}" >> "$dir/restore.sh"
                 fi
-                echo "nmcli device connect $nic" >> "$dir/restore.sh"
+                # The original profile, by UUID; an in-memory default profile may be gone.
+                if [ -n "$old_uuid" ]; then
+                    echo "nmcli connection up uuid $old_uuid ifname $nic || nmcli device connect $nic" >> "$dir/restore.sh"
+                else
+                    echo "nmcli device connect $nic" >> "$dir/restore.sh"
+                fi
                 ;;
             netplan)
                 echo "cp '$dir/60-spinifex-br-wan.yaml' $WB_ETC/netplan/60-spinifex-br-wan.yaml"
@@ -369,7 +387,9 @@ wb_write_scripts() {
             [ -n "$dest" ] || continue
             echo "    [ \"\$(ip -4 route get $dest | awk 'NR==1 {d=\"\";v=\"-\"; for(i=1;i<NF;i++){if(\$i==\"dev\")d=\$(i+1); if(\$i==\"via\")v=\$(i+1)}; print d, v}')\" = \"$WB_BRIDGE $via\" ] || return 1"
         done < "$dir/ssh-peers"
-        [ "$probe" = yes ] && echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
+        if [ "$probe" = yes ]; then
+            echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
+        fi
         echo "    return 0"
         echo "}"
         cat <<EOF

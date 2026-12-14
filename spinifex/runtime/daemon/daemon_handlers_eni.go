@@ -72,7 +72,7 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 					"eniId", eniID, "instanceId", instance.ID, "err", unplugErr)
 			}
 			hotPlugErr = fmt.Errorf("persist slot map: %w", saveErr)
-		} else if bindErr := d.bindENIListeners(ctx, eniID); bindErr != nil {
+		} else if bindErr := d.bindENIListeners(ctx, accountID, eniID); bindErr != nil {
 			// A task dispatched now could not resolve names, so the attach fails.
 			if unplugErr := d.vmMgr.HotUnplugENI(ctx, instance, eniID, true); unplugErr != nil {
 				slog.ErrorContext(ctx, "AttachNetworkInterface: unplug after a failed listener bind failed",
@@ -227,13 +227,17 @@ const eniBindWait = 2 * time.Second
 
 // bindENIListeners asks this node's vpcd to bind the listeners of a new ENI's tap,
 // so a task that starts on the ENI at once can resolve names.
-func (d *Daemon) bindENIListeners(ctx context.Context, eniID string) error {
+func (d *Daemon) bindENIListeners(ctx context.Context, accountID, eniID string) error {
 	if d.natsConn == nil {
 		return nil
 	}
+	body, err := json.Marshal(guestmetadata.BindRequest{AccountID: accountID, ENIID: eniID})
+	if err != nil {
+		return fmt.Errorf("marshal bind request: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, eniBindWait)
 	defer cancel()
-	reply, err := d.natsConn.RequestWithContext(ctx, guestmetadata.BindSubject(d.node), []byte(eniID))
+	reply, err := d.natsConn.RequestWithContext(ctx, guestmetadata.BindSubject(d.node), body)
 	if err != nil {
 		return fmt.Errorf("vpcd bind request: %w", err)
 	}

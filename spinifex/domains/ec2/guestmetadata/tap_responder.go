@@ -99,6 +99,11 @@ func newTapResponderManager(handler http.Handler, resolve resolveENIFunc, listen
 // the shared handler with that identity. Idempotent per ENI. A missing ENI record
 // is a retryable error — it is written before the tap exists, so a miss is transient.
 func (m *tapResponderManager) start(ctx context.Context, eniID, endpoint string) error {
+	return m.startWith(ctx, eniID, endpoint, m.resolve)
+}
+
+// startWith is start with the ENI record read by resolve.
+func (m *tapResponderManager) startWith(ctx context.Context, eniID, endpoint string, resolve resolveENIFunc) error {
 	if eniID == "" || endpoint == "" {
 		return errors.New("tap responder: eniID and endpoint required")
 	}
@@ -120,7 +125,7 @@ func (m *tapResponderManager) start(ctx context.Context, eniID, endpoint string)
 		m.stop(eniID)
 	}
 
-	eni, err := m.resolve(ctx, eniID)
+	eni, err := resolve(ctx, eniID)
 	if err != nil {
 		return fmt.Errorf("resolve eni %s: %w", eniID, err)
 	}
@@ -358,10 +363,10 @@ func (m *tapResponderManager) reconcileListedAt(ctx context.Context, live map[st
 	}
 
 	m.mu.Lock()
-	var stale []string
+	stale := map[string]*activeTapResponder{}
 	for eniID, r := range m.active {
 		if _, ok := live[eniID]; !ok && !r.started.After(listedAt) {
-			stale = append(stale, eniID)
+			stale[eniID] = r
 		}
 	}
 	// Clear suspensions whose tap has gone so a re-created ENI retries next pass.
@@ -372,16 +377,26 @@ func (m *tapResponderManager) reconcileListedAt(ctx context.Context, live map[st
 	}
 	m.mu.Unlock()
 
-	for _, eniID := range stale {
-		m.stop(eniID)
+	for eniID, r := range stale {
+		m.stopIf(eniID, r)
 	}
 }
 
 // stop closes the tap's responder. Idempotent; the endpoint port itself is torn
 // down separately by RemoveTapDatapath.
 func (m *tapResponderManager) stop(eniID string) {
+	m.stopIf(eniID, nil)
+}
+
+// stopIf is stop, limited to want when want is not nil, so a pass never stops a
+// responder that a bind started after the pass marked the old one stale.
+func (m *tapResponderManager) stopIf(eniID string, want *activeTapResponder) {
 	m.mu.Lock()
 	responder := m.active[eniID]
+	if want != nil && responder != want {
+		m.mu.Unlock()
+		return
+	}
 	delete(m.active, eniID)
 	m.mu.Unlock()
 

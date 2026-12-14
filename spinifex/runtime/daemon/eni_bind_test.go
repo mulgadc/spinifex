@@ -22,10 +22,10 @@ func TestBindENIListeners_AsksThisNodesVPCD(t *testing.T) {
 	require.NoError(t, nc.Flush())
 
 	d := &Daemon{node: "node-a", natsConn: nc}
-	require.NoError(t, d.bindENIListeners(t.Context(), "eni-0new"))
+	require.NoError(t, d.bindENIListeners(t.Context(), "acct-1", "eni-0new"))
 	select {
-	case eniID := <-asked:
-		require.Equal(t, "eni-0new", eniID, "the request names the attached ENI")
+	case body := <-asked:
+		require.JSONEq(t, `{"accountId":"acct-1","eniId":"eni-0new"}`, body, "the request names the attached ENI by its key")
 	default:
 		t.Fatal("attach returned before this node's vpcd was asked to bind")
 	}
@@ -42,5 +42,5 @@ func TestBindENIListeners_ErrorReplyFails(t *testing.T) {
 	require.NoError(t, nc.Flush())
 
 	d := &Daemon{node: "node-a", natsConn: nc}
-	require.ErrorContains(t, d.bindENIListeners(t.Context(), "eni-0new"), "not bound")
+	require.ErrorContains(t, d.bindENIListeners(t.Context(), "acct-1", "eni-0new"), "not bound")
 }

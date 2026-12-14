@@ -5,6 +5,7 @@ package guestmetadata
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,6 +32,13 @@ const tapReconcileInterval = 15 * time.Second
 // BindSubject is the request a node's daemon sends after it plugs a guest ENI.
 // vpcd on that node binds the new tap's listeners, then replies.
 func BindSubject(node string) string { return "vpc.imds.bind." + node }
+
+// BindRequest names the ENI to bind by its record key, so vpcd reads the record
+// directly and never scans the ENI bucket.
+type BindRequest struct {
+	AccountID string `json:"accountId"`
+	ENIID     string `json:"eniId"`
+}
 
 // listTapsFunc enumerates the local primary-ENI IMDS taps as eniID → endpoint,
 // injected (like the veth hooks) to keep domains/ec2/guestmetadata free of a network/host
@@ -291,8 +299,13 @@ func (s *IMDSServiceImpl) serveBindRequests(ctx context.Context) {
 		return
 	}
 	sub, err := s.nc.Subscribe(BindSubject(s.bindNode), func(m *nats.Msg) {
-		if err := s.bindENI(ctx, string(m.Data)); err != nil {
-			slog.WarnContext(ctx, "IMDS: bind request failed", "eni_id", string(m.Data), "err", err)
+		var req BindRequest
+		err := json.Unmarshal(m.Data, &req)
+		if err == nil {
+			err = s.bindENI(ctx, req)
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "IMDS: bind request failed", "eni_id", req.ENIID, "err", err)
 			_ = m.Respond([]byte(err.Error()))
 			return
 		}
@@ -307,11 +320,15 @@ func (s *IMDSServiceImpl) serveBindRequests(ctx context.Context) {
 
 // bindENI binds one ENI's listeners and retries until they are all bound. It takes
 // no reconcile lock: a pass whose tap list predates this responder keeps it.
-func (s *IMDSServiceImpl) bindENI(ctx context.Context, eniID string) error {
-	if eniID == "" {
-		return errors.New("bind request names no ENI")
+func (s *IMDSServiceImpl) bindENI(ctx context.Context, req BindRequest) error {
+	if req.AccountID == "" || req.ENIID == "" {
+		return errors.New("bind request names no account or ENI")
 	}
+	eniID := req.ENIID
 	endpoint := s.endpointFor(eniID)
+	byKey := func(ctx context.Context, eniID string) (*eniFacts, error) {
+		return s.resolver.refreshENI(ctx, &eniFacts{accountID: req.AccountID, eniID: eniID})
+	}
 	var err error
 	for attempt := range bindAttempts {
 		if attempt > 0 {
@@ -321,7 +338,7 @@ func (s *IMDSServiceImpl) bindENI(ctx context.Context, eniID string) error {
 			case <-time.After(bindRetryGap):
 			}
 		}
-		err = s.tapResp.start(ctx, eniID, endpoint)
+		err = s.tapResp.startWith(ctx, eniID, endpoint, byKey)
 		if err == nil && !s.tapResp.listenersBound(eniID) {
 			err = fmt.Errorf("DNS listeners of %s not bound", endpoint)
 		}

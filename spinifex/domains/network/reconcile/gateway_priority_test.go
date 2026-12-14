@@ -2,13 +2,12 @@ package reconcile
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
-	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
-	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 )
 
@@ -16,9 +15,15 @@ import (
 // list and returns the priority written for each chassis.
 func rebindPriorities(t *testing.T, vpcID string, chassis []string) map[string]int {
 	t.Helper()
+	return rebindWith(t, vpcID, chassis, true)
+}
+
+// rebindWith is rebindPriorities at a given level view: spread is level 4.
+func rebindWith(t *testing.T, vpcID string, chassis []string, spread bool) map[string]int {
+	t.Helper()
 	r, m := newTestReconciler(t)
 	r.chassis = chassis
-	r.gatewayFence = func(write func(spread bool) error) error { return write(true) }
+	r.gatewayFence = func(write func(spread bool) error) error { return write(spread) }
 	ctx := context.Background()
 	router := topology.VPCRouter(vpcID)
 	if err := m.CreateLogicalRouter(ctx, &nbdb.LogicalRouter{Name: router}); err != nil {
@@ -62,45 +67,58 @@ func TestRebindGatewayChassis_WritersWithDifferentSetsAgree(t *testing.T) {
 	}
 }
 
-// The reconcile pass must write what AttachIGW writes, or every pass moves a
-// gateway that attach placed. Both run against their own fake OVN client.
-func TestRebindGatewayChassis_MatchesAttachIGW(t *testing.T) {
-	const vpc = "vpc-0f1e2d3c4b5a69788"
-	chassis := []string{"node1", "node2", "node3", "node4"}
-	rebound := rebindPriorities(t, vpc, chassis)
+// activeOf is the chassis OVN makes active: the highest priority wins.
+func activeOf(prios map[string]int) string {
+	best, bestPrio := "", 0
+	for c, p := range prios {
+		if p > bestPrio || (p == bestPrio && c < best) {
+			best, bestPrio = c, p
+		}
+	}
+	return best
+}
 
-	m := mock.New()
-	ctx := context.Background()
-	if err := m.CreateLogicalRouter(ctx, &nbdb.LogicalRouter{
-		Name: topology.VPCRouter(vpc), ExternalIDs: map[string]string{"spinifex:vpc_id": vpc, "spinifex:cidr": "10.0.0.0/16"},
-	}); err != nil {
-		t.Fatalf("CreateLogicalRouter: %v", err)
+func testVPCIDs(n int) []string {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("vpc-%017x", 0x5eed0000+i*7919)
 	}
-	nat, err := policy.NewNATManager(m, policy.NATModeDistributed)
-	if err != nil {
-		t.Fatalf("NewNATManager: %v", err)
-	}
-	igw, err := external.NewIGWManager(external.IGWManagerConfig{
-		OVN: m, Routes: policy.NewRouteManager(m), NAT: nat,
-		Pool:      &external.ExternalPoolConfig{Name: "p", Gateway: "192.168.1.1", PrefixLen: 24},
-		Allocator: external.LinkLocalAllocator{}, Chassis: chassis, NATMode: policy.NATModeDistributed,
-		FlowsBarrier: func() error { return nil },
-		GatewayFence: func(write func(spread bool) error) error { return write(true) },
-	})
-	if err != nil {
-		t.Fatalf("NewIGWManager: %v", err)
-	}
-	if err := igw.AttachIGW(ctx, external.IGWSpec{VPCID: vpc, InternetGatewayID: "igw-1"}); err != nil {
-		t.Fatalf("AttachIGW: %v", err)
-	}
-	attached := gatewayPriorities(m, vpc)
+	return ids
+}
 
-	if len(attached) != len(chassis) || len(rebound) != len(chassis) {
-		t.Fatalf("want a row per chassis: attach wrote %v, rebind wrote %v", attached, rebound)
+// One host must not be the active gateway for every VPC: prod had all 13
+// active on one node, so all north-south traffic rode one 1 GbE uplink.
+func TestRebindGatewayChassis_ActiveGatewaysSpreadAcrossChassis(t *testing.T) {
+	chassis := []string{"node4", "node2", "node3", "node1"}
+	lead := map[string]int{}
+	for _, vpc := range testVPCIDs(16) {
+		lead[activeOf(rebindPriorities(t, vpc, chassis))]++
 	}
 	for _, c := range chassis {
-		if attached[c] != rebound[c] {
-			t.Errorf("chassis %s: AttachIGW wrote %d, rebind wrote %d", c, attached[c], rebound[c])
+		if lead[c] < 1 || lead[c] > 8 {
+			t.Errorf("chassis %s leads %d of 16 gateways, want 1 to 8: %v", c, lead[c], lead)
+		}
+	}
+}
+
+// The active chassis must not depend on the order the Southbound database
+// lists the chassis in.
+func TestRebindGatewayChassis_ActiveGatewayIndependentOfDiscoveryOrder(t *testing.T) {
+	for _, vpc := range testVPCIDs(16) {
+		a := activeOf(rebindPriorities(t, vpc, []string{"node4", "node2", "node3", "node1"}))
+		b := activeOf(rebindPriorities(t, vpc, []string{"node1", "node2", "node3", "node4"}))
+		if a != b {
+			t.Errorf("%s: active on %s in one order and %s in the other", vpc, a, b)
+		}
+	}
+}
+
+// Below level 4 every gateway keeps the legacy order an older vpcd writes, so
+// mixed versions never move a gateway.
+func TestRebindGatewayChassis_LegacyOrderBelowSpreadLevel(t *testing.T) {
+	for _, vpc := range testVPCIDs(4) {
+		if got := activeOf(rebindWith(t, vpc, []string{"node4", "node2", "node3", "node1"}, false)); got != "node4" {
+			t.Errorf("%s: legacy order made %s active, want the first listed chassis", vpc, got)
 		}
 	}
 }

@@ -92,3 +92,24 @@ func TestGatewaySpreadDrain_FailsOnDifferentChassisOrders(t *testing.T) {
 	_, err := d.check(t.Context())
 	require.ErrorContains(t, err, "chassis order")
 }
+
+// Before a rollback below level 4 is recorded, every vpcd must answer with the
+// same chassis order; a silent vpcd or a differing order refuses to start.
+func TestGatewaySpreadDrain_Precheck(t *testing.T) {
+	t.Parallel()
+	ok := newSpreadDrain(t, func(uint64) map[string]projection.EndpointProxyStatus {
+		return map[string]projection.EndpointProxyStatus{"n1": {GatewayChassis: []string{"a", "b"}}, "n2": {GatewayChassis: []string{"a", "b"}}}
+	})
+	require.NoError(t, ok.precheck(t.Context()))
+
+	differ := newSpreadDrain(t, func(uint64) map[string]projection.EndpointProxyStatus {
+		return map[string]projection.EndpointProxyStatus{"n1": {GatewayChassis: []string{"a", "b"}}, "n2": {GatewayChassis: []string{"x", "a", "b"}}}
+	})
+	require.ErrorContains(t, differ.precheck(t.Context()), "chassis order")
+
+	silent := newSpreadDrain(t, func(uint64) map[string]projection.EndpointProxyStatus {
+		return map[string]projection.EndpointProxyStatus{"n1": {GatewayChassis: []string{"a"}}}
+	})
+	require.Error(t, silent.precheck(t.Context()))
+	require.Error(t, (&gatewaySpreadDrain{}).precheck(t.Context()))
+}

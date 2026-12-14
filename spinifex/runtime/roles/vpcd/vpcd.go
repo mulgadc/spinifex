@@ -711,7 +711,6 @@ func launchService(cfg *Config) error {
 		FlowsBarrier:  flowsBarrier,
 		RoutedIngress: routedIngress,
 		GatewayMTU:    topology.GatewayMTU(cfg.UnderlayMTU, cfg.IPSecEnabled),
-		GatewayFence:  level.GatewayFence,
 		NexthopSeed: func(ctx context.Context, lrpName, nexthopIP string) error {
 			return host.SeedNexthopMAC(ctx, host.NewExecRunner(), cfg.OVNNBAddr, lrpName, nexthopIP)
 		},

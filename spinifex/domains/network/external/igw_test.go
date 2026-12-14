@@ -136,8 +136,8 @@ func TestAttachIGW_Distributed_LinkLocalLRP(t *testing.T) {
 	assert.Equal(t, topology.GatewayRouterPort("vpc-1"), policies[0].ExternalIDs["spinifex:output_port"])
 	assert.Contains(t, policies[0].Match, topology.SubnetRouterPort("subnet-pub"))
 
-	// Every chassis priority is written in one call, so OVN never sees a partial set.
-	assert.Equal(t, 1, m.SetGatewayChassisPrioritiesCalls)
+	// Attach writes no chassis rows: the reconcile pass is their only writer.
+	assert.Equal(t, 0, m.SetGatewayChassisPrioritiesCalls)
 	assert.Equal(t, 0, m.SetGatewayChassisCalls)
 
 	// Flows barrier ran.

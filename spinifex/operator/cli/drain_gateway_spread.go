@@ -98,3 +98,38 @@ func chassisOrderMismatch(seen map[string][]string) []string {
 	}
 	return out
 }
+
+// precheck runs before a rollback below level 4 is recorded, while the
+// per-VPC order is still active: every vpcd must answer with the same chassis
+// order, or the rollback would move gateways and then never drain.
+func (g *gatewaySpreadDrain) precheck(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.proxy == nil {
+		return errors.New("gateway spread drain is not connected")
+	}
+	var problems []string
+	seen := map[string][]string{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, node := range g.nodes {
+		wg.Go(func() {
+			pctx, cancel := context.WithTimeout(ctx, proxyStatusWait)
+			defer cancel()
+			st, err := g.proxy(pctx, node)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				problems = append(problems, "vpcd on "+node+": "+err.Error())
+				return
+			}
+			seen[node] = st.GatewayChassis
+		})
+	}
+	wg.Wait()
+	problems = append(problems, chassisOrderMismatch(seen)...)
+	if len(problems) > 0 {
+		return fmt.Errorf("rollback not started; the vpcds do not agree on the gateway chassis order: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}

@@ -115,6 +115,13 @@ func runClusterRollback(cmd *cobra.Command, _ []string) {
 	endpointDrain.connect(store, nodes, probe.Probe, nc, js, os.Stdout)
 	tgwDrain.connect(js, os.Stdout)
 	spreadDrain.connect(store, nodes, nc)
+	if cur, _, rerr := store.Read(ctx); rerr != nil {
+		fail(rerr)
+	} else if cur.Rollback == nil && cur.Active(featurelevel.GatewaySpread) && rollbackTo < featurelevel.GatewaySpread {
+		if err := spreadDrain.precheck(ctx); err != nil {
+			fail(err)
+		}
+	}
 	rec, err := featurelevel.RunRollback(ctx, rollbackTo, featurelevel.RollbackDeps{
 		Store:      store,
 		Probe:      probe.Probe,

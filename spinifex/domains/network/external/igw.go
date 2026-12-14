@@ -83,8 +83,6 @@ type IGWManagerConfig struct {
 	// GatewayMTU is written to the gateway LRP's gateway_mtu option so OVN
 	// emits ICMP frag-needed for oversized packets. 0 = do not manage the option.
 	GatewayMTU int
-	// GatewayFence gives the gateway priority order. nil writes the legacy order.
-	GatewayFence topology.GatewayFence
 }
 
 type igwManager struct {
@@ -99,7 +97,6 @@ type igwManager struct {
 	routedIngress *RoutedIngressHooks
 	nexthopSeed   func(ctx context.Context, lrpName, nexthopIP string) error
 	gatewayMTU    int
-	gatewayFence  topology.GatewayFence
 }
 
 var _ IGWManager = (*igwManager)(nil)
@@ -134,7 +131,6 @@ func NewIGWManager(cfg IGWManagerConfig) (IGWManager, error) {
 		routedIngress: cfg.RoutedIngress,
 		nexthopSeed:   cfg.NexthopSeed,
 		gatewayMTU:    cfg.GatewayMTU,
-		gatewayFence:  cfg.GatewayFence,
 	}, nil
 }
 
@@ -273,18 +269,9 @@ func (m *igwManager) AttachIGW(ctx context.Context, spec IGWSpec) error {
 		slog.Warn("external: no chassis configured — gateway port has no chassis binding, external traffic will not flow",
 			"vpc_id", spec.VPCID, "gw_port", gwPortName)
 	}
-	// Only a port with no chassis rows yet: once rows exist, the lease holder's
-	// reconcile pass is their only writer, so an attach cannot restore an order
-	// that pass replaced.
-	if len(m.chassis) > 0 && !m.hasGatewayChassis(ctx, gwPortName) {
-		if err := m.gatewayFence.Run(func(spread bool) error {
-			return m.ovn.SetGatewayChassisPriorities(ctx, gwPortName,
-				topology.GatewayChassisPriorities(spec.VPCID, m.chassis, spread))
-		}); err != nil {
-			slog.Warn("external: failed to set gateway chassis",
-				"gw_port", gwPortName, "chassis", m.chassis, "err", err)
-		}
-	}
+	// Gateway_Chassis rows are written only by the lease holder's reconcile pass,
+	// which binds the port before it confirms the attachment; a second writer
+	// here could restore an order that pass had replaced.
 
 	slog.Info("external: attached internet gateway",
 		"vpc_id", spec.VPCID,
@@ -787,14 +774,4 @@ func (m *igwManager) resolveGatewayNetwork(ctx context.Context, vpcID string) (n
 		nexthop = allocNexthop
 	}
 	return fmt.Sprintf("%s/%d", ip, prefix), nexthop, ip, nil
-}
-
-// hasGatewayChassis reports whether the port already has chassis rows. An
-// unreadable port counts as having them, so attach never overwrites on doubt.
-func (m *igwManager) hasGatewayChassis(ctx context.Context, lrpName string) bool {
-	lrp, err := m.ovn.GetLogicalRouterPort(ctx, lrpName)
-	if err != nil || lrp == nil {
-		return err != nil
-	}
-	return len(lrp.GatewayChassis) > 0
 }

@@ -113,7 +113,8 @@ func TestRunJob_FixtureReadsBucketOfJobAccount(t *testing.T) {
 	assert.NotEmpty(t, backend.documentRows(owner, "idx-one", ingestPrefix+"plan.txt"))
 }
 
-// ownerRecordingStore records the expected owner of every source read.
+// ownerRecordingStore records the expected owner of every source read. It
+// lists one key per page, so a source of two objects needs two pages.
 type ownerRecordingStore struct {
 	*objectstore.MemoryObjectStore
 
@@ -129,7 +130,9 @@ func (s *ownerRecordingStore) record(op string, owner *string) {
 
 func (s *ownerRecordingStore) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) {
 	s.record("list", input.ExpectedBucketOwner)
-	return s.MemoryObjectStore.ListObjectsV2(ctx, input)
+	page := *input
+	page.MaxKeys = aws.Int64(1)
+	return s.MemoryObjectStore.ListObjectsV2(ctx, &page)
 }
 
 func (s *ownerRecordingStore) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
@@ -159,6 +162,7 @@ func TestRunJob_SendsJobAccountAsExpectedOwner(t *testing.T) {
 	require.NoError(t, svc.RunJob(ctx, *job))
 
 	assert.Equal(t, []string{
+		"list:" + ingestAccountA,
 		"list:" + ingestAccountA,
 		"get:" + ingestAccountA,
 		"get:" + ingestAccountA,

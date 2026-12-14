@@ -24,8 +24,7 @@ import (
 func createWorkerNodegroup(t *testing.T, c *harness.AWSClient, fx *clusterFixture, nodegroup, nodeRoleArn string, lt *eks.LaunchTemplateSpecification, instanceTypes ...string) {
 	t.Helper()
 	harness.Phase(t, "Creating worker nodegroup %s", nodegroup)
-	_, err := c.EKS.CreateNodegroup(&eks.CreateNodegroupInput{
-		InstanceTypes:  aws.StringSlice(instanceTypes),
+	in := &eks.CreateNodegroupInput{
 		ClusterName:    aws.String(fx.ClusterName),
 		NodegroupName:  aws.String(nodegroup),
 		Subnets:        aws.StringSlice([]string{fx.SubnetID}),
@@ -36,7 +35,12 @@ func createWorkerNodegroup(t *testing.T, c *harness.AWSClient, fx *clusterFixtur
 			MaxSize:     aws.Int64(1),
 			DesiredSize: aws.Int64(1),
 		},
-	})
+	}
+	// Omit the optional field unless a type is given, as the callers did before.
+	if len(instanceTypes) > 0 {
+		in.InstanceTypes = aws.StringSlice(instanceTypes)
+	}
+	_, err := c.EKS.CreateNodegroup(in)
 	require.NoError(t, err, "create-nodegroup")
 	t.Cleanup(func() { harness.DeleteEKSNodegroupAndWait(t, c, fx.ClusterName, nodegroup) })
 	harness.EventuallyErr(t, func() error {

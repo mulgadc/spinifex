@@ -3,9 +3,11 @@
 package eks
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,12 +39,16 @@ func runPodPullsFromECR(t *testing.T, c *harness.AWSClient, env *harness.Env, ar
 
 	harness.Phase(t, "Pushing %s to %s", ecrPullSourceImage, ref)
 	// Outside the artifact tree, which a failed run uploads: it holds the token.
-	docker := harness.NewDocker(t, t.TempDir())
-	pass := harness.ECRGetLoginPassword(t, c)
-	lout, err := docker.RunStdin(time.Minute, pass, "login", host, "-u", "AWS", "--password-stdin")
-	require.NoErrorf(t, err, "docker login %s: %s", host, lout)
+	// The file is written, not made by docker login, which can store the token
+	// in the user's credential helper.
+	cfgDir := t.TempDir()
+	auth := base64.StdEncoding.EncodeToString([]byte("AWS:" + harness.ECRGetLoginPassword(t, c)))
+	cfg := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, host, auth)
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(cfg), 0o600))
+	docker := harness.NewDocker(t, cfgDir)
+	// The workers have the runner's architecture; DOCKER_DEFAULT_PLATFORM must not change it.
 	for _, args := range [][]string{
-		{"pull", ecrPullSourceImage},
+		{"pull", "--platform", "linux/" + runtime.GOARCH, ecrPullSourceImage},
 		{"tag", ecrPullSourceImage, ref},
 		{"push", ref},
 	} {

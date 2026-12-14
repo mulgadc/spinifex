@@ -229,36 +229,21 @@ ECS container instances and EKS managed node groups can use the `gb10` family. T
 
 Use `gb10.large` or a larger type for real GPU workloads. A model server and the CUDA Python libraries do not fit in the 2 GiB of a `gb10.small`.
 
-#### Build and import the GPU worker images
+#### Import the arm64 worker images
 
-The published ECS and EKS GPU images are for x86_64 only. On the Spark, build the arm64 GPU images from a Spinifex source checkout, then import them. Each image is 16 GiB. If `/tmp` is small, set `SYSTEM_IMAGE_BUILD_DIR` to a directory on the NVMe.
-
-```bash
-make build-system-image IMAGE=ecs-agent-gpu
-make build-system-image IMAGE=eks-node-gpu
-```
-
-Import each image with the name and tags of its manifest (`scripts/images/ecs-agent-gpu/manifest.conf` and `scripts/images/eks-node-gpu/manifest.conf`):
+Spinifex publishes arm64 ECS and EKS worker images. Import the GPU images for `gb10` instances, and the CPU EKS image for the control plane of an EKS cluster:
 
 ```bash
-sudo spx admin images import \
-  --file /tmp/ecs-agent-gpu-image-build/ecs-agent-gpu-ubuntu.raw \
-  --distro ubuntu --version 26.04 --arch arm64 --boot-mode uefi \
-  --ami-name spinifex-ecs-node-gpu \
-  --tag spinifex:managed-by=ecs --tag gpu-vendor=nvidia
-
-sudo spx admin images import \
-  --file /tmp/eks-node-gpu-image-build/eks-node-gpu-ubuntu.raw \
-  --distro ubuntu --version 26.04 --arch arm64 --boot-mode uefi \
-  --ami-name spinifex-eks-node-gpu \
-  --tag spinifex:managed-by=eks --tag gpu-vendor=nvidia
+sudo spx admin images import --name spinifex-ecs-node-gpu-arm64
+sudo spx admin images import --name spinifex-eks-node-gpu-arm64
+sudo spx admin images import --name spinifex-eks-node-arm64
 ```
 
-The build prints the import command with the correct file path. The arm64 images do not install an NVIDIA kernel driver, because a `gb10` instance uses the host driver.
+Each import prints the AMI ID of the image. The GPU images are 16 GiB. The arm64 GPU images do not install an NVIDIA kernel driver, because a `gb10` instance uses the host driver.
 
 #### ECS
 
-Add `gb10` capacity to a cluster as for any other GPU instance type: use **Provision capacity** in the console, or launch instances from `spinifex-ecs-node-gpu` with the `ecsInstanceRole` instance profile. See [ECS](/docs/ecs).
+Add `gb10` capacity to a cluster as for any other GPU instance type: use **Provision capacity** in the console, or launch instances from the AMI ID that the `spinifex-ecs-node-gpu-arm64` import printed, with the `ecsInstanceRole` instance profile. See [ECS](/docs/ecs).
 
 - Each `gb10` container instance reports one GPU. A task asks for it with a `resourceRequirements` entry of type `GPU` and value `1`.
 - An `awsvpc` task gets its own network interface in the subnet of its network configuration, public or private, with its own security groups. A load balancer can target the task address (`targetType: ip`).

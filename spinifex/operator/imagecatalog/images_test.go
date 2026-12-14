@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -465,5 +466,28 @@ func TestAvailableImages_EachEntryHasExactlyOneChecksumSource(t *testing.T) {
 				assert.Len(t, img.ChecksumDigest, 64, "sha256 digests are 64 hex characters")
 			}
 		})
+	}
+}
+
+// Each arm64 ECS and EKS node image is the arm64 twin of its x86_64 entry: the
+// same tags, so ECS and EKS resolve it, a UEFI boot, and its own mirror object.
+func TestAvailableImages_ArmNodeImagesMatchTheirX86Twins(t *testing.T) {
+	for _, base := range []string{"spinifex-eks-node", "spinifex-eks-node-gpu", "spinifex-ecs-node", "spinifex-ecs-node-gpu"} {
+		name := base + "-arm64"
+		img, ok := AvailableImages[name]
+		if !ok {
+			t.Errorf("%s: not in AvailableImages", name)
+			continue
+		}
+		twin := AvailableImages[base]
+		if !maps.Equal(img.Tags, twin.Tags) {
+			t.Errorf("%s: tags %v, want those of %s %v", name, img.Tags, base, twin.Tags)
+		}
+		if img.Arch != "arm64" || img.BootMode != "uefi" {
+			t.Errorf("%s: arch %q boot %q, want arm64 uefi", name, img.Arch, img.BootMode)
+		}
+		if want := "https://iso.mulgadc.com/system-ami/" + name + ".qcow2"; img.URL != want || img.Checksum != want+".sha256" {
+			t.Errorf("%s: url %q checksum %q, want %q and its .sha256", name, img.URL, img.Checksum, want)
+		}
 	}
 }

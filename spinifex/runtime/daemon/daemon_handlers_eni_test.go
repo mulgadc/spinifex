@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"sync/atomic"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,6 +95,8 @@ type eniHotPlugFixture struct {
 	vpcID    string
 	eniID    string
 	mac      string
+	// bindReply is what this node's fake vpcd answers to a bind request.
+	bindReply atomic.Value
 }
 
 func newENIHotPlugFixture(t *testing.T) *eniHotPlugFixture {
@@ -134,7 +138,7 @@ func newENIHotPlugFixture(t *testing.T) *eniHotPlugFixture {
 	)
 	t.Cleanup(restore)
 
-	return &eniHotPlugFixture{
+	f := &eniHotPlugFixture{
 		daemon:   d,
 		vmInst:   v,
 		stub:     stub,
@@ -143,6 +147,14 @@ func newENIHotPlugFixture(t *testing.T) *eniHotPlugFixture {
 		eniID:    rec.NetworkInterfaceId,
 		mac:      rec.MacAddress,
 	}
+	f.bindReply.Store([]byte(nil))
+	bindSub, err := d.natsConn.Subscribe(guestmetadata.BindSubject(d.node), func(m *nats.Msg) {
+		_ = m.Respond(f.bindReply.Load().([]byte))
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bindSub.Unsubscribe() })
+	require.NoError(t, d.natsConn.Flush())
+	return f
 }
 
 // driveHandler subscribes to subject, dispatches the supplied handler
@@ -301,6 +313,29 @@ func TestHandleAttachNetworkInterface_StateSaveFails_RollsBack(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, rec.AttachmentStatus)
 	assert.False(t, f.stub.HasDevice("net-eni-1"))
+	assert.NotContains(t, f.vmInst.ENIRequests.AttachedByENIID, f.eniID)
+}
+
+// An attach whose ENI listeners vpcd cannot bind fails and rolls back, so no
+// task is dispatched onto an ENI that cannot resolve names.
+func TestHandleAttachNetworkInterface_BindFails_RollsBack(t *testing.T) {
+	f := newENIHotPlugFixture(t)
+	f.bindReply.Store([]byte("DNS listeners of ime-x not bound"))
+
+	cmd := ec2v1.EC2InstanceCommand{
+		ID:            f.vmInst.ID,
+		AttachENIData: &ec2v1.AttachENIData{NetworkInterfaceID: f.eniID, DeviceIndex: 1},
+	}
+	payload := driveHandler(t, f.daemon.natsConn, "test.attach.bindfails", func(msg *nats.Msg) {
+		f.daemon.handleAttachNetworkInterface(context.Background(), msg, cmd, f.vmInst)
+	})
+	assertErrorCode(t, payload, awserrors.ErrorServerInternal)
+
+	rec, err := f.daemon.vpcService.GetENIRecord(testAccountID, f.eniID)
+	require.NoError(t, err)
+	assert.Equal(t, "available", rec.Status)
+	assert.Contains(t, rec.LastAttachError, "not bound")
+	assert.False(t, f.stub.HasDevice("net-eni-1"), "the device must be unplugged")
 	assert.NotContains(t, f.vmInst.ENIRequests.AttachedByENIID, f.eniID)
 }
 

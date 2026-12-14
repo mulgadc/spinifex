@@ -22,11 +22,25 @@ func TestBindENIListeners_AsksThisNodesVPCD(t *testing.T) {
 	require.NoError(t, nc.Flush())
 
 	d := &Daemon{node: "node-a", natsConn: nc}
-	d.bindENIListeners(t.Context(), "eni-0new")
+	require.NoError(t, d.bindENIListeners(t.Context(), "eni-0new"))
 	select {
 	case eniID := <-asked:
 		require.Equal(t, "eni-0new", eniID, "the request names the attached ENI")
 	default:
 		t.Fatal("attach returned before this node's vpcd was asked to bind")
 	}
+}
+
+// An error reply from vpcd fails the bind, so the attach does not dispatch a task.
+func TestBindENIListeners_ErrorReplyFails(t *testing.T) {
+	_, nc := testutil.StartTestNATS(t)
+	sub, err := nc.Subscribe(guestmetadata.BindSubject("node-a"), func(m *nats.Msg) {
+		_ = m.Respond([]byte("DNS listeners of ime-0new not bound"))
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	require.NoError(t, nc.Flush())
+
+	d := &Daemon{node: "node-a", natsConn: nc}
+	require.ErrorContains(t, d.bindENIListeners(t.Context(), "eni-0new"), "not bound")
 }

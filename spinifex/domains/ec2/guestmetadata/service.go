@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/iam"
@@ -91,7 +90,6 @@ type IMDSServiceImpl struct {
 	nc             *nats.Conn
 	bindNode       string
 	endpointFor    func(eniID string) string
-	reconcileMu    sync.Mutex // serialises reconcile passes and bind requests
 }
 
 // NewIMDSServiceImpl wires the IMDS service. listTaps is injected to avoid a
@@ -307,9 +305,8 @@ func (s *IMDSServiceImpl) serveBindRequests(ctx context.Context) {
 	context.AfterFunc(ctx, func() { _ = sub.Unsubscribe() })
 }
 
-// bindENI binds one ENI's listeners and retries until they are all bound. It holds
-// the reconcile lock, so a pass that listed taps before this ENI's tap existed
-// cannot stop the responder this bind starts.
+// bindENI binds one ENI's listeners and retries until they are all bound. It takes
+// no reconcile lock: a pass whose tap list predates this responder keeps it.
 func (s *IMDSServiceImpl) bindENI(ctx context.Context, eniID string) error {
 	if eniID == "" {
 		return errors.New("bind request names no ENI")
@@ -324,12 +321,10 @@ func (s *IMDSServiceImpl) bindENI(ctx context.Context, eniID string) error {
 			case <-time.After(bindRetryGap):
 			}
 		}
-		s.reconcileMu.Lock()
 		err = s.tapResp.start(ctx, eniID, endpoint)
 		if err == nil && !s.tapResp.listenersBound(eniID) {
 			err = fmt.Errorf("DNS listeners of %s not bound", endpoint)
 		}
-		s.reconcileMu.Unlock()
 		if err == nil {
 			return nil
 		}
@@ -340,14 +335,13 @@ func (s *IMDSServiceImpl) bindENI(ctx context.Context, eniID string) error {
 // reconcileTapsOnce enumerates the local IMDS taps and converges the responders
 // to them. A list error is logged and skipped so the next tick retries.
 func (s *IMDSServiceImpl) reconcileTapsOnce(ctx context.Context) {
-	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
+	listedAt := time.Now()
 	live, err := s.listTaps(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "IMDS: list taps during reconcile failed, retrying next tick", "err", err)
 		return
 	}
-	s.tapResp.reconcile(ctx, live)
+	s.tapResp.reconcileListedAt(ctx, live, listedAt)
 }
 
 // sweepExpired evicts expired tokens and stale credential-cache entries on a ticker.

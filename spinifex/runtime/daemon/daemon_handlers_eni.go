@@ -72,6 +72,16 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 					"eniId", eniID, "instanceId", instance.ID, "err", unplugErr)
 			}
 			hotPlugErr = fmt.Errorf("persist slot map: %w", saveErr)
+		} else if bindErr := d.bindENIListeners(ctx, eniID); bindErr != nil {
+			// A task dispatched now could not resolve names, so the attach fails.
+			if unplugErr := d.vmMgr.HotUnplugENI(ctx, instance, eniID, true); unplugErr != nil {
+				slog.ErrorContext(ctx, "AttachNetworkInterface: unplug after a failed listener bind failed",
+					"eniId", eniID, "instanceId", instance.ID, "err", unplugErr)
+			} else if saveErr := d.WriteState(); saveErr != nil {
+				slog.ErrorContext(ctx, "AttachNetworkInterface: state save after the unplug failed",
+					"eniId", eniID, "instanceId", instance.ID, "err", saveErr)
+			}
+			hotPlugErr = fmt.Errorf("bind ENI listeners: %w", bindErr)
 		}
 	}
 	if hotPlugErr != nil {
@@ -104,8 +114,6 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 			"eniId", eniID, "instanceId", instance.ID, "attachmentId", attachmentID)
 		return respondErrorOutcome(d.node, msg, awserrors.ErrorServerInternal)
 	}
-
-	d.bindENIListeners(ctx, eniID)
 
 	publishENIHotplugEvent(d.natsConn, "vpc.eni-hotplug.attached", instance.ID, map[string]any{
 		"eniId":        eniID,
@@ -214,23 +222,25 @@ func eniHotplugErrorCode(err error) string {
 // basis — observers such as the ecs-agent and future vpcd subscribers read it
 // for fanout. A publish failure does not roll back the pipeline.
 // eniBindWait bounds how long an attach waits for vpcd to bind the new tap's DNS
-// and IMDS listeners. After it, vpcd still binds them on its next pass.
+// and IMDS listeners.
 const eniBindWait = 2 * time.Second
 
 // bindENIListeners asks this node's vpcd to bind the listeners of a new ENI's tap,
 // so a task that starts on the ENI at once can resolve names.
-func (d *Daemon) bindENIListeners(ctx context.Context, eniID string) {
+func (d *Daemon) bindENIListeners(ctx context.Context, eniID string) error {
 	if d.natsConn == nil {
-		return
+		return nil
 	}
-	reply, err := d.natsConn.Request(guestmetadata.BindSubject(d.node), []byte(eniID), eniBindWait)
-	if err == nil && len(reply.Data) > 0 {
-		err = errors.New(string(reply.Data))
-	}
+	ctx, cancel := context.WithTimeout(ctx, eniBindWait)
+	defer cancel()
+	reply, err := d.natsConn.RequestWithContext(ctx, guestmetadata.BindSubject(d.node), []byte(eniID))
 	if err != nil {
-		slog.WarnContext(ctx, "AttachNetworkInterface: vpcd did not confirm the ENI's listeners; they bind on its next pass",
-			"eniId", eniID, "err", err)
+		return fmt.Errorf("vpcd bind request: %w", err)
 	}
+	if len(reply.Data) > 0 {
+		return fmt.Errorf("vpcd bind: %s", reply.Data)
+	}
+	return nil
 }
 
 func publishENIHotplugEvent(nc *nats.Conn, subject, instanceID string, payload map[string]any) {

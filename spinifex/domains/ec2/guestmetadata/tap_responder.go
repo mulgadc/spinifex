@@ -49,6 +49,8 @@ type activeTapResponder struct {
 	// connection. proxyLn is nil until the proxy is bound.
 	eni     *eniFacts
 	proxyLn net.Listener
+	// started is when the responder bound; a pass whose tap list is older keeps it.
+	started time.Time
 }
 
 // closeDNS closes the responder's DNS shim sockets, if bound.
@@ -156,7 +158,7 @@ func (m *tapResponderManager) start(ctx context.Context, eniID, endpoint string)
 		_ = listener.Close()
 		return nil
 	}
-	m.active[eniID] = &activeTapResponder{listener: listener, server: server, endpoint: endpoint, ifindex: ifindex, eni: eni}
+	m.active[eniID] = &activeTapResponder{listener: listener, server: server, endpoint: endpoint, ifindex: ifindex, eni: eni, started: time.Now()}
 	m.mu.Unlock()
 
 	go func() {
@@ -327,6 +329,12 @@ func (m *tapResponderManager) endpointRecreated(cur *activeTapResponder, endpoin
 // (eniID → endpoint) not yet serving and stops any whose tap has gone. A start
 // failure is logged and retried next reconcile so one stalled tap can't block the rest.
 func (m *tapResponderManager) reconcile(ctx context.Context, live map[string]string) {
+	m.reconcileListedAt(ctx, live, time.Now())
+}
+
+// reconcileListedAt is reconcile for a tap set listed at listedAt. A responder
+// started after that, by a bind request, is not stale: its tap was not yet listed.
+func (m *tapResponderManager) reconcileListedAt(ctx context.Context, live map[string]string, listedAt time.Time) {
 	for eniID, endpoint := range live {
 		m.mu.Lock()
 		_, suspended := m.missing[eniID]
@@ -351,8 +359,8 @@ func (m *tapResponderManager) reconcile(ctx context.Context, live map[string]str
 
 	m.mu.Lock()
 	var stale []string
-	for eniID := range m.active {
-		if _, ok := live[eniID]; !ok {
+	for eniID, r := range m.active {
+		if _, ok := live[eniID]; !ok && !r.started.After(listedAt) {
 			stale = append(stale, eniID)
 		}
 	}

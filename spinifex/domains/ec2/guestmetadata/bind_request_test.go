@@ -75,3 +75,21 @@ func TestBindRequest_OtherNodeNotAnswered(t *testing.T) {
 	_, err := nc.Request(BindSubject("node-b"), []byte("eni-aaa11111"), 200*time.Millisecond)
 	require.Error(t, err, "node-b has no responder")
 }
+
+// A pass that listed taps before a bind started the ENI's responder must not
+// stop it, and a later pass that still lacks the tap does.
+func TestReconcile_KeepsResponderStartedAfterTapList(t *testing.T) {
+	t.Parallel()
+	table := map[string]*eniFacts{"eni-aaa11111": {eniID: "eni-aaa11111", instanceID: "i-aaaa1111"}}
+	var addrs sync.Map
+	m := newTapResponderManager(http.NewServeMux(), staticResolve(table), loopbackTapListen(&addrs))
+	t.Cleanup(m.shutdown)
+
+	listedAt := time.Now()
+	require.NoError(t, m.start(t.Context(), "eni-aaa11111", "ime-aaa11111"))
+	m.reconcileListedAt(t.Context(), map[string]string{}, listedAt)
+	assertActive(t, m, "eni-aaa11111")
+
+	m.reconcile(t.Context(), map[string]string{})
+	assertNotActive(t, m, "eni-aaa11111")
+}

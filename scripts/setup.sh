@@ -2284,7 +2284,7 @@ preflight_kernel() {
     for mod in $SPINIFEX_KERNEL_MODULES; do
         modinfo -F filename "$mod" > /dev/null 2>&1 || missing="${missing:+$missing }$mod"
     done
-    [ -e /dev/kvm ] || missing="${missing:+$missing }/dev/kvm"
+    [ -e "${SPINIFEX_KVM_DEV:-/dev/kvm}" ] || missing="${missing:+$missing }/dev/kvm"
     [ -z "$missing" ] && return 0
     case "$(uname -r)" in
         *-tegra)
@@ -2316,7 +2316,6 @@ setup_wan_bridge() {
     fi
     info "Checking the WAN bridge..."
     $SUDO env SSH_CONNECTION="${SSH_CONNECTION:-}" \
-        WB_REVERT_SECS="${SPX_WAN_REVERT_SECS:-90}" WB_TEST_BREAK="${SPX_WAN_TEST_BREAK:-}" \
         bash -c '. "$1"; wan_bridge_run' _ "$lib" || true
 }
 

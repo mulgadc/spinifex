@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # wan-bridge.sh: puts the wired uplink on br-wan with its MAC, address and routes,
 # or reverts. Sourced by setup.sh; returns 0 always. Test seams: WB_SYS, WB_ETC,
-# WB_BACKUP_ROOT, WB_REVERT_SECS, WB_CHECK_SECS, WB_CHECK_TRIES, WB_TEST_BREAK.
+# WB_BACKUP_ROOT, WB_REVERT_SECS, WB_CHECK_SECS, WB_CHECK_TRIES.
 
 WB_SYS="${WB_SYS:-/sys}"
 WB_ETC="${WB_ETC:-/etc}"
@@ -23,6 +23,10 @@ wb_say() { echo "  [wan-bridge] $*"; }
 # a host can carry a lower-priority default on a dead link (Jetson l4tbr0).
 wb_uplink() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
+wb_default_metric() {
+    ip -4 route show default dev "$1" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="metric"){print $(i+1); exit}}'
 }
 
 wb_gateway() {
@@ -48,6 +52,18 @@ wb_ssh_peers() {
         via=$(ip -4 route get "$peer" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}')
         echo "$peer ${via:--}"
     done
+}
+
+# True when an IPv6 SSH session reaches the host through the NIC. The stage
+# checks IPv4 only, so it does not move a NIC that carries one.
+wb_ipv6_ssh_on() {
+    local nic="$1" peer dev
+    ss -Htn6 state established '( sport = :22 )' 2>/dev/null | awk '{print $4}' |
+        sed -n 's/^\[\(.*\)\]:[0-9]*$/\1/p' | grep -v '^::ffff:' | sort -u |
+    while read -r peer; do
+        dev=$(ip -6 route get "$peer" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        [ "$dev" = "$nic" ] && { echo hit; break; }
+    done | grep -q hit
 }
 
 wb_is_bridge() {
@@ -93,15 +109,22 @@ wb_cloud_vendor() {
     return 1
 }
 
+# True when a firewall rule could match the NIC by name, a wildcard included
+# (nft "eno*", iptables eno+). Any token that matches counts: a skip is safe.
 wb_firewall_names() {
-    local nic="$1"
-    if command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -qw -- "$nic"; then
-        return 0
-    fi
-    if command -v iptables-save >/dev/null 2>&1 && { iptables-save 2>/dev/null; ip6tables-save 2>/dev/null; } | grep -qw -- "$nic"; then
-        return 0
-    fi
-    return 1
+    local nic="$1" tok
+    {
+        command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null
+        command -v iptables-save >/dev/null 2>&1 && iptables-save 2>/dev/null
+        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save 2>/dev/null
+    } | tr -s ' \t{},"!' '\n' | sort -u |
+    while read -r tok; do
+        case "$tok" in
+            "$nic") echo hit; break ;;
+            *'*'|*+)
+                case "$nic" in "${tok%[*+]}"*) echo hit; break ;; esac ;;
+        esac
+    done | grep -q hit
 }
 
 wb_nm_manages() {
@@ -180,6 +203,16 @@ wb_why_not() {
     if [ "$(ip rule show 2>/dev/null | grep -cvE '^(0|32766|32767):')" -ne 0 ]; then
         echo "the host has policy routing rules"; return 1
     fi
+    if wb_ipv6_ssh_on "$nic"; then
+        echo "an IPv6 SSH session uses $nic, and this installer checks IPv4 only"; return 1
+    fi
+    local f
+    for f in "$WB_ETC/NetworkManager/conf.d/90-spinifex-br-wan.conf" "$WB_ETC/netplan/60-spinifex-br-wan.yaml"; do
+        if [ -e "$f" ]; then echo "$f exists already"; return 1; fi
+    done
+    if command -v nmcli >/dev/null 2>&1 && nmcli -g NAME connection show 2>/dev/null | grep -qx -e "$WB_BRIDGE" -e "$WB_BRIDGE-port-$nic"; then
+        echo "a NetworkManager connection named $WB_BRIDGE exists already"; return 1
+    fi
     if wb_firewall_names "$nic"; then
         echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1
     fi
@@ -202,7 +235,7 @@ wb_why_not() {
 }
 
 wb_render_netplan() {
-    local nic="$1" mac="$2"
+    local nic="$1" mac="$2" metric="${3:-}"
     cat <<EOF
 # Written by the Spinifex installer: $nic is a port of $WB_BRIDGE, which keeps
 # the MAC address and DHCP lease of $nic. Overrides the dhcp4 setting of $nic.
@@ -220,6 +253,9 @@ network:
       parameters:
         stp: false
 EOF
+    if [ -n "$metric" ]; then
+        printf '      dhcp4-overrides:\n        route-metric: %s\n' "$metric"
+    fi
 }
 
 # Rewrites an interfaces file: the NIC stanza becomes inet manual and its
@@ -250,7 +286,7 @@ wb_render_ifupdown() {
 wb_nm_get() { nmcli -g "$2" connection show "$1" 2>/dev/null; }
 
 wb_write_scripts() {
-    local nic="$1" owner="$2" mac="$3" dir="$4" cidr="$5" gw="$6" probe="$7"
+    local nic="$1" owner="$2" mac="$3" dir="$4" cidr="$5" gw="$6" probe="$7" metric="${8:-}"
     local old="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via
 
     {
@@ -269,9 +305,11 @@ wb_write_scripts() {
                 echo "netplan apply"
                 ;;
             ifupdown)
+                # Down under the new file, so ifupdown forgets both, then up under the old.
                 echo "ifdown $WB_BRIDGE"
-                echo "cp '$dir/interfaces' $WB_ETC/network/interfaces"
+                echo "ifdown $nic"
                 echo "ip link del $WB_BRIDGE"
+                echo "cp '$dir/interfaces' $WB_ETC/network/interfaces"
                 echo "ifup $nic"
                 ;;
         esac
@@ -296,6 +334,7 @@ wb_write_scripts() {
                 [ -n "$ipv4d" ] && printf " ipv4.dns '%s'" "$ipv4d"
                 [ -n "$cid" ] && printf " ipv4.dhcp-client-id '%s'" "$cid"
                 [ -n "$ipv4r" ] && printf " ipv4.routes '%s'" "$ipv4r"
+                [ -n "$metric" ] && printf " ipv4.route-metric %s" "$metric"
                 printf " ipv6.method %s || exit 1\n" "${ipv6m:-auto}"
                 echo "nmcli connection add type ethernet ifname $nic con-name $WB_BRIDGE-port-$nic master $WB_BRIDGE slave-type bridge || { sh '$dir/restore.sh'; exit 1; }"
                 printf "printf '[main]\\\\nno-auto-default=%s\\\\n' > %s/NetworkManager/conf.d/90-spinifex-br-wan.conf\n" "$mac" "$WB_ETC"
@@ -319,9 +358,9 @@ wb_write_scripts() {
                 echo "ifup $nic; ifup $WB_BRIDGE"
                 ;;
         esac
-        [ "${WB_TEST_BREAK:-}" = gateway ] && echo "ip route replace default via 192.0.2.1 dev $WB_BRIDGE onlink"
         echo "checks_pass() {"
         echo "    ip -4 -o addr show dev $WB_BRIDGE | grep -qF ' $cidr ' || return 1"
+        echo "    [ \"\$(ip -4 route get 1.1.1.1 | awk 'NR==1 {d=\"\";v=\"-\"; for(i=1;i<NF;i++){if(\$i==\"dev\")d=\$(i+1); if(\$i==\"via\")v=\$(i+1)}; print d, v}')\" = \"$WB_BRIDGE ${gw:--}\" ] || return 1"
         while read -r dest via; do
             [ -n "$dest" ] || continue
             echo "    ip -4 route show dev $WB_BRIDGE | awk '\$1==\"$dest\" {v=\"-\"; for(i=2;i<NF;i++) if(\$i==\"via\") v=\$(i+1); if(v==\"$via\") f=1} END{exit !f}' || return 1"
@@ -359,7 +398,7 @@ EOF
 
 # wan_bridge_run: the installer stage, run as root. Always returns 0.
 wan_bridge_run() {
-    local nic gw cidr mac owner why dir probe=no rc
+    local nic gw cidr mac metric owner why dir probe=no rc
     if [ "$(id -u)" -ne 0 ]; then
         wb_say "$WB_BRIDGE not checked: the stage must run as root"
         return 0
@@ -393,6 +432,7 @@ wan_bridge_run() {
     gw=$(wb_gateway)
     cidr=$(ip -4 -o addr show dev "$nic" | awk '{print $4; exit}')
     mac=$(cat "$WB_SYS/class/net/$nic/address")
+    metric=$(wb_default_metric "$nic")
     if [ "$owner" = ifupdown ] && ! command -v brctl >/dev/null 2>&1; then
         apt-get install -y -q bridge-utils >/dev/null 2>&1 || {
             wb_say "$WB_BRIDGE not created: cannot install bridge-utils. Create it by hand: $WB_DOCS"
@@ -407,7 +447,7 @@ wan_bridge_run() {
     case "$owner" in
         netplan)
             cp -a "$WB_ETC/netplan" "$dir/netplan"
-            wb_render_netplan "$nic" "$mac" > "$dir/60-spinifex-br-wan.yaml"
+            wb_render_netplan "$nic" "$mac" "$metric" > "$dir/60-spinifex-br-wan.yaml"
             ;;
         ifupdown)
             cp -a "$WB_ETC/network/interfaces" "$dir/interfaces"
@@ -419,7 +459,7 @@ wan_bridge_run() {
     esac
     wb_routes "$nic" > "$dir/routes"
     wb_ssh_peers "$nic" > "$dir/ssh-peers"
-    wb_write_scripts "$nic" "$owner" "$mac" "$dir" "$cidr" "$gw" "$probe"
+    wb_write_scripts "$nic" "$owner" "$mac" "$dir" "$cidr" "$gw" "$probe" "$metric"
 
     wb_say "moving $cidr from $nic to $WB_BRIDGE (owner: $owner, MAC $mac kept). The connection pauses for a few seconds."
     wb_say "backup and restore.sh: $dir"

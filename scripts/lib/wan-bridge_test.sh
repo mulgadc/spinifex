@@ -27,6 +27,8 @@ args="$*"
 case "$args" in
     "-4 route get "*) f "route-get-${args##* }" ;;
     "-4 route show dev "*) f "routes-${args##* }" ;;
+    "-4 route show default dev "*) f "routes-${args##* }" | grep '^default' ;;
+    "-6 route get "*) f "route6-get" ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
     "rule show") f rules ;;
     "route replace "*|"link del "*) echo "ip $args" >> "$FIX/calls" ;;
@@ -40,6 +42,7 @@ echo "nmcli $*" >> "$FIX/calls"
 case "$*" in
     "-g GENERAL.STATE device show "*) cat "$FIX/nm-state-${!#}" 2>/dev/null ;;
     "-g GENERAL.CONNECTION device show "*) echo "Wired connection 1" ;;
+    "-g NAME connection show") cat "$FIX/nm-names" 2>/dev/null ;;
     "-g DEVICE,FILENAME connection show --active") cat "$FIX/nm-active-files" 2>/dev/null ;;
     "-g "*" connection show "*) f=$(echo "$*" | awk '{print $2}'); cat "$FIX/nmcon-$f" 2>/dev/null ;;
     "connection up "*) touch "$FIX/applied" ;;
@@ -71,9 +74,34 @@ echo "systemd-run $*" >> "$FIX/calls"
 case " $* " in *" --wait "*) exec sh "${@: -1}" >> "$FIX/apply.out" 2>&1 ;; esac
 EOF
 
-for c in nft iptables-save ip6tables-save ss; do
+cat > "$STUB/ss" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *-Htn6*) cat "$FIX/ss6" 2>/dev/null ;; *) cat "$FIX/ss" 2>/dev/null ;; esac
+EOF
+for c in nft iptables-save ip6tables-save; do
     printf '#!/usr/bin/env bash\ncat "$FIX/%s" 2>/dev/null\n' "$c" > "$STUB/$c"
 done
+# ifup/ifdown keep state as classic ifupdown does: ifup on a configured
+# interface does nothing, so a restore must take the NIC down first.
+cat > "$STUB/ifup" <<'EOF'
+#!/usr/bin/env bash
+for x in "$@"; do
+    if grep -qx "$x" "$FIX/ifstate" 2>/dev/null; then echo "ifup $x already configured" >> "$FIX/calls"; continue; fi
+    m=$(awk -v n="$x" '$1=="iface" && $2==n {print $4; exit}' "$WB_ETC/network/interfaces")
+    echo "ifup $x inet $m" >> "$FIX/calls"; echo "$x" >> "$FIX/ifstate"
+    [ "$x" = br-wan ] && touch "$FIX/applied"
+done
+exit 0
+EOF
+cat > "$STUB/ifdown" <<'EOF'
+#!/usr/bin/env bash
+for x in "$@"; do
+    grep -vx "$x" "$FIX/ifstate" > "$FIX/ifstate.new" 2>/dev/null; mv "$FIX/ifstate.new" "$FIX/ifstate"
+    echo "ifdown $x" >> "$FIX/calls"
+done
+exit 0
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB/brctl"
 printf '#!/usr/bin/env bash\n[ -e "$FIX/online" ]\n' > "$STUB/curl"
 printf '#!/usr/bin/env bash\n[ "$1" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n' > "$STUB/id"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB/sleep"
@@ -317,10 +345,52 @@ printf "%s\n    cache\n" "192.168.1.50 via 192.168.1.1 dev br-wan src 192.168.1.
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) pass "a changed route to the SSH peer fails the checks" ;; *) fail "ssh peer route change not caught: [$out]" ;; esac
 
-# The test seam breaks the gateway, and the change reverts.
+# A wrong gateway after the change fails the checks.
 new_case; nm_owner; good_after
-out=$(WB_TEST_BREAK=gateway lib wan_bridge_run)
-grep -q "ip route replace default via 192.0.2.1 dev br-wan onlink" "$FIX/calls" && pass "WB_TEST_BREAK=gateway writes a wrong gateway" || fail "test break not applied"
+printf '1.1.1.1 via 192.0.2.1 dev br-wan src 192.168.1.14 uid 0\n    cache\n' > "$FIX/route-get-1.1.1.1.after"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a wrong gateway after the change restores the old config" ;; *) fail "wrong gateway: [$out]" ;; esac
+
+# A backup NIC that wins the uplink after the change fails the checks.
+new_case; nm_owner; good_after
+printf '1.1.1.1 via 192.168.9.1 dev eno2 src 192.168.9.5 uid 0\n    cache\n' > "$FIX/route-get-1.1.1.1.after"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a change that moves the uplink to another NIC restores the old config" ;; *) fail "uplink moved: [$out]" ;; esac
+
+# The default-route metric is carried to the bridge.
+new_case; nm_owner; good_after
+lib wan_bridge_run > /dev/null
+grep -q "ipv4.route-metric 100" "$FIX/calls" && pass "NetworkManager: the bridge keeps the NIC's default-route metric" || fail "nm metric: $(grep 'type bridge' "$FIX/calls")"
+got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 100 | tail -2)
+[ "$got" = "$(printf '      dhcp4-overrides:\n        route-metric: 100')" ] && pass "netplan: the bridge keeps the NIC's default-route metric" || fail "netplan metric: [$got]"
+
+# ifupdown: a failed change brings the NIC back up under its old method.
+new_case
+printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet dhcp\n' > "$ETC/network/interfaces"
+echo eno1 > "$FIX/ifstate"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "ifupdown: a failed change is restored" ;; *) fail "ifupdown restore: [$out]" ;; esac
+tail -1 "$FIX/ifstate" | grep -qx eno1 && grep -q "ifup eno1 inet dhcp" "$FIX/calls" \
+    && [ "$(grep -c "ifup eno1 inet dhcp" "$FIX/calls")" -ge 1 ] \
+    && [ "$(grep -n "ifup eno1" "$FIX/calls" | tail -1 | grep -c "inet dhcp")" = 1 ] \
+    && pass "ifupdown: the restore brings eno1 up again with DHCP" || fail "ifupdown: eno1 not back on DHCP: $(grep -E 'ifup|ifdown' "$FIX/calls" | tr '\n' ';')"
+cmp -s "$ETC/network/interfaces" "$(ls -d "$FIX"/backup/*)/interfaces" && pass "ifupdown: the original interfaces file is back" || fail "ifupdown: interfaces not restored"
+
+# More conditions.
+new_case; nm_owner; echo '    iifname "eno*" tcp dport 8443 drop' > "$FIX/nft"
+case "$(why)" in *"firewall rule names eno1"*) pass "an nft wildcard that matches the NIC gives a skip" ;; *) fail "nft wildcard not detected" ;; esac
+new_case; nm_owner; echo '-A INPUT -i eno+ -p tcp --dport 8443 -j DROP' > "$FIX/iptables-save"
+case "$(why)" in *"firewall rule names eno1"*) pass "an iptables wildcard that matches the NIC gives a skip" ;; *) fail "iptables wildcard not detected" ;; esac
+new_case; nm_owner; echo '    iifname "ime-*" accept' > "$FIX/nft"
+[ -z "$(why)" ] && pass "a wildcard that does not match the NIC is not a reason to skip" || fail "ime-* wildcard skipped: [$(why)]"
+new_case; nm_owner
+printf '0 0 [2001:db8::14]:22 [2001:db8::50]:51234\n' > "$FIX/ss6"
+echo "2001:db8::50 from :: dev eno1 proto kernel src 2001:db8::14 metric 100 pref medium" > "$FIX/route6-get"
+case "$(why)" in *"IPv6 SSH session uses eno1"*) pass "an IPv6 SSH session on the uplink gives a skip" ;; *) fail "ipv6 ssh not detected: [$(why)]" ;; esac
+new_case; nm_owner; touch "$ETC/NetworkManager/conf.d/90-spinifex-br-wan.conf"
+case "$(why)" in *"90-spinifex-br-wan.conf exists already"*) pass "an existing drop-in at the stage's path gives a skip" ;; *) fail "existing drop-in not detected" ;; esac
+new_case; nm_owner; echo br-wan > "$FIX/nm-names"
+case "$(why)" in *"connection named br-wan exists"*) pass "an existing br-wan connection gives a skip" ;; *) fail "existing connection not detected" ;; esac
 
 if [ "$fails" -gt 0 ]; then
     echo "wan-bridge_test.sh: $fails failure(s)"

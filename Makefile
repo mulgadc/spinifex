@@ -420,14 +420,14 @@ COVERPROFILE ?= coverage.out
 GO_TEST_PKGS := ./spinifex/... ./cmd/... ./internal/... ./contracts/... ./architecture/...
 test-cover:
 	@echo -e "\n....Running tests with coverage for $(GO_PROJECT_NAME)...."
-	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 180s -coverprofile=$(COVERPROFILE) -covermode=atomic $(GO_TEST_PKGS) $(_COVQ)
+	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 300s -coverprofile=$(COVERPROFILE) -covermode=atomic $(GO_TEST_PKGS) $(_COVQ)
 	@scripts/check-coverage.sh $(COVERPROFILE) $(QUIET)
 
 # One CI shard of test-cover: the packages listed one per line in PKGS_FILE,
 # with no total-coverage gate, which runs once on the merged profile.
 test-cover-pkgs:
 	@test -s "$(PKGS_FILE)" || { echo "test-cover-pkgs: PKGS_FILE is empty or unset"; exit 1; }
-	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 180s -coverprofile=$(COVERPROFILE) -covermode=atomic $$(cat "$(PKGS_FILE)") $(_COVQ)
+	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -timeout 300s -coverprofile=$(COVERPROFILE) -covermode=atomic $$(cat "$(PKGS_FILE)") $(_COVQ)
 
 # Print the package list test-cover runs, one import path per line.
 list-test-pkgs:

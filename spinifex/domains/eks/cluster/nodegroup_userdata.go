@@ -152,11 +152,16 @@ func buildAgentUserData(in agentUserDataInput) string {
 	}
 	registriesYAML := strings.Join(registryLines, "\n")
 
-	credProviderDropin := strings.Join([]string{
+	dropinLines := []string{
 		"kubelet-arg:",
 		"  - \"image-credential-provider-config=/etc/spinifex-eks/credential-provider-config.yaml\"",
 		"  - \"image-credential-provider-bin-dir=/usr/local/bin\"",
-	}, "\n")
+	}
+	if in.VPCResolver {
+		// k3s replaces a link-local nameserver with 8.8.8.8 unless resolv-conf names the file.
+		dropinLines = append(dropinLines, "resolv-conf: "+k3sResolvConfPath)
+	}
+	credProviderDropin := strings.Join(dropinLines, "\n")
 
 	credLines := []string{
 		"apiVersion: kubelet.config.k8s.io/v1",

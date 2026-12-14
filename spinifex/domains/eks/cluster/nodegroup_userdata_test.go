@@ -168,6 +168,11 @@ func TestBuildAgentUserData_UsesVPCResolver(t *testing.T) {
 			t.Errorf("worker user-data must not name public resolver %s, got:\n%s", public, got)
 		}
 	}
+	for _, want := range []string{"resolv-conf: /etc/resolv.conf", "image-credential-provider-config="} {
+		if !strings.Contains(got, want) {
+			t.Errorf("worker k3s drop-in must contain %q, got:\n%s", want, got)
+		}
+	}
 }
 
 func TestBuildAgentUserData_NoVPCResolverKeepsPublicResolvers(t *testing.T) {
@@ -179,5 +184,11 @@ func TestBuildAgentUserData_NoVPCResolverKeepsPublicResolvers(t *testing.T) {
 	}
 	if strings.Contains(got, "169.254.169.253") {
 		t.Errorf("without the VPC DNS shim the worker must not name 169.254.169.253, got:\n%s", got)
+	}
+	if strings.Contains(got, "resolv-conf:") {
+		t.Errorf("without the VPC DNS shim the worker must leave k3s to pick its resolv.conf, got:\n%s", got)
+	}
+	if !strings.Contains(got, "image-credential-provider-config=") {
+		t.Errorf("worker k3s drop-in must keep the ECR credential provider, got:\n%s", got)
 	}
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/agents/lambda/hostlink"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/execution"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/host"
+	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/lambda/attempt"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/lambda/guestconn"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -96,6 +97,9 @@ type Daemon struct {
 	// Firecracker, when set, is the Firecracker binary each attempt boots
 	// under instead of QEMU.
 	Firecracker string
+	// ExecutionRole checks a function's execution role before activation;
+	// nil leaves every function Pending.
+	ExecutionRole func(ctx context.Context, accountID, roleARN string) (stsdomain.RoleAnswer, error)
 
 	busy    atomic.Bool
 	serving atomic.Bool

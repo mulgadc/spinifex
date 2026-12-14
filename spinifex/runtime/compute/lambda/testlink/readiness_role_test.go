@@ -4,7 +4,9 @@
 package testlink
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/stretchr/testify/assert"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,8 +27,32 @@ const (
 	trustEC2Only    = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
 )
 
+// trustAllRoles is an execution-role check that trusts every role.
+func trustAllRoles(context.Context, string, string) (stsdomain.RoleAnswer, error) {
+	return stsdomain.RoleTrusted, nil
+}
+
+// readerCheck is the daemon's role check over IAM's attach-only reader.
+func readerCheck(js jetstream.JetStream) func(context.Context, string, string) (stsdomain.RoleAnswer, error) {
+	roles := iamdomain.NewRoleReader(js)
+	return func(ctx context.Context, accountID, roleARN string) (stsdomain.RoleAnswer, error) {
+		return stsdomain.CheckServiceRole(ctx, roles, lambdaPrincipal, accountID, roleARN)
+	}
+}
+
+// servingDaemon serves the pinned test image on one node with the given role check.
+func servingDaemon(t *testing.T, check func(context.Context, string, string) (stsdomain.RoleAnswer, error)) *Daemon {
+	t.Helper()
+	im, err := PrepareImage(writeImage(t), testImageDigest)
+	require.NoError(t, err)
+	t.Cleanup(im.Close)
+	d := &Daemon{Node: "node1", Image: im, ExecutionRole: check}
+	require.NoError(t, d.ServeControl(t.Context(), controlName(t), os.Getuid()))
+	return d
+}
+
 // roleIAM is a JetStream-backed IAM service holding the function account.
-func roleIAM(t *testing.T) *iamdomain.IAMServiceImpl {
+func roleIAM(t *testing.T) (*iamdomain.IAMServiceImpl, jetstream.JetStream) {
 	t.Helper()
 	_, nc, js := testutil.StartTestJetStream(t)
 	key, err := iamdomain.GenerateMasterKey()
@@ -38,7 +65,7 @@ func roleIAM(t *testing.T) *iamdomain.IAMServiceImpl {
 	require.NoError(t, err)
 	_, err = kv.Put(t.Context(), readyAccount, acct)
 	require.NoError(t, err)
-	return svc
+	return svc, js
 }
 
 // pendingWithRole stores a function whose execution role is roleARN and
@@ -60,12 +87,6 @@ func pendingWithRole(t *testing.T, svc *function.MetaService, name, roleARN stri
 // A role that Lambda trusted at create, then deleted or no longer trusting
 // Lambda before the activation pass, must fail the function, not activate it.
 func TestReadiness_ExecutionRoleLostBeforeActivation(t *testing.T) {
-	im, err := PrepareImage(writeImage(t), testImageDigest)
-	require.NoError(t, err)
-	t.Cleanup(im.Close)
-	d := &Daemon{Node: "node1", Image: im}
-	require.NoError(t, d.ServeControl(t.Context(), controlName(t), os.Getuid()))
-
 	for _, tc := range []struct {
 		name   string
 		lose   func(t *testing.T, iamSvc *iamdomain.IAMServiceImpl, role string)
@@ -83,7 +104,8 @@ func TestReadiness_ExecutionRoleLostBeforeActivation(t *testing.T) {
 		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			iamSvc := roleIAM(t)
+			iamSvc, js := roleIAM(t)
+			d := servingDaemon(t, readerCheck(js))
 			trusts := stsdomain.RoleTrusts(iamSvc, lambdaPrincipal)
 			out, err := iamSvc.CreateRole(readyAccount, &iam.CreateRoleInput{
 				RoleName: aws.String("exec"), AssumeRolePolicyDocument: aws.String(trustLambda)})
@@ -111,6 +133,77 @@ func TestReadiness_ExecutionRoleLostBeforeActivation(t *testing.T) {
 			}
 			assert.Equal(t, function.StateFailed, got.State)
 			assert.Equal(t, "InsufficientRolePermissions", got.StateReasonCode)
+			assert.Equal(t, function.ReasonRoleCannotBeAssumed, got.StateReason)
 		})
 	}
+}
+
+// Without a role check, or while the check cannot decide, the function stays
+// Pending with a fixed reason; a later decided read activates it.
+func TestReadiness_UndecidedRoleCheckStaysPending(t *testing.T) {
+	t.Run("no role check", func(t *testing.T) {
+		svc := readyOwner(t)
+		svc.SetReadiness(servingDaemon(t, nil).Readiness(testImageDigest, 1))
+		pendingWithRole(t, svc, "hello", "arn:aws:iam::"+readyAccount+":role/exec")
+		require.NoError(t, svc.ActivatePending(t.Context()))
+		got := functionState(t, svc, "hello")
+		assert.Equal(t, function.StatePending, got.State)
+		assert.Equal(t, function.ReasonCodeCreating, got.StateReasonCode)
+		assert.Equal(t, function.ReasonRoleUnchecked, got.StateReason)
+	})
+
+	t.Run("outage then recovery", func(t *testing.T) {
+		answer, cause := stsdomain.RoleUnknown, errors.New("nats: timeout reading spinifex-iam-roles")
+		var seen []string
+		check := func(_ context.Context, accountID, roleARN string) (stsdomain.RoleAnswer, error) {
+			seen = append(seen, accountID+" "+roleARN)
+			return answer, cause
+		}
+		svc := readyOwner(t)
+		svc.SetReadiness(servingDaemon(t, check).Readiness(testImageDigest, 1))
+		roleARN := "arn:aws:iam::" + readyAccount + ":role/team/exec"
+		pendingWithRole(t, svc, "hello", roleARN)
+
+		require.NoError(t, svc.ActivatePending(t.Context()))
+		got := functionState(t, svc, "hello")
+		assert.Equal(t, function.StatePending, got.State)
+		assert.Equal(t, function.ReasonCodeCreating, got.StateReasonCode)
+		assert.Equal(t, function.ReasonRoleUnchecked, got.StateReason)
+		assert.NotContains(t, got.StateReason, "nats", "backend errors stay out of function state")
+		assert.Equal(t, []string{readyAccount + " " + roleARN}, seen, "the check gets the stored account and exact role ARN")
+
+		answer, cause = stsdomain.RoleTrusted, nil
+		require.NoError(t, svc.ActivatePending(t.Context()))
+		assert.Equal(t, function.StateActive, functionState(t, svc, "hello").State)
+	})
+
+	t.Run("null condition operator", func(t *testing.T) {
+		iamSvc, js := roleIAM(t)
+		out, err := iamSvc.CreateRole(readyAccount, &iam.CreateRoleInput{RoleName: aws.String("exec"),
+			AssumeRolePolicyDocument: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole","Condition":{"StringEquals":null}}]}`)})
+		require.NoError(t, err)
+		svc := readyOwner(t)
+		svc.SetReadiness(servingDaemon(t, readerCheck(js)).Readiness(testImageDigest, 1))
+		pendingWithRole(t, svc, "hello", aws.StringValue(out.Role.Arn))
+		require.NoError(t, svc.ActivatePending(t.Context()))
+		got := functionState(t, svc, "hello")
+		assert.Equal(t, function.StatePending, got.State)
+		assert.Equal(t, function.ReasonRoleUnchecked, got.StateReason)
+	})
+}
+
+// Image, handler and node conditions still decide first; a function the test
+// link cannot run never reaches the role check.
+func TestReadiness_RoleCheckedOnlyWhenOtherwiseReady(t *testing.T) {
+	calls := 0
+	d := servingDaemon(t, func(context.Context, string, string) (stsdomain.RoleAnswer, error) {
+		calls++
+		return stsdomain.RoleRefused, errors.New("role does not exist")
+	})
+	svc := readyOwner(t)
+	svc.SetReadiness(d.Readiness(testImageDigest, 2))
+	pendingWithRole(t, svc, "hello", "arn:aws:iam::"+readyAccount+":role/exec")
+	require.NoError(t, svc.ActivatePending(t.Context()))
+	assert.Equal(t, function.StatePending, functionState(t, svc, "hello").State)
+	assert.Zero(t, calls)
 }

@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -18,8 +19,11 @@ import (
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/execution"
+	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/host"
+	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/lambda/testlink"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/nats-io/nats.go/jetstream"
@@ -134,10 +138,23 @@ func (d *Daemon) startLambdaTestLink() {
 	slog.Warn("Lambda test link serving: test-only, not for production; the guest does not verify owner grant authority",
 		"node", d.node, "image_digest", tl.Image.Digest)
 	if d.lambdaMetaService != nil && d.clusterConfig != nil {
-		d.lambdaMetaService.SetReadiness(tl.Readiness(lambdaImageDigest, len(d.clusterConfig.Nodes)))
+		d.lambdaMetaService.SetReadiness(lambdaActivationReadiness(tl, js, lambdaImageDigest, len(d.clusterConfig.Nodes)))
 		go d.lambdaMetaService.RunActivation(d.ctx, lambdaActivationInterval)
 	}
 }
+
+// lambdaActivationReadiness is the test link's readiness with the execution
+// role read through IAM's attach-only role reader.
+func lambdaActivationReadiness(tl *testlink.Daemon, js jetstream.JetStream, imagePin string, nodes int) lambdafunction.Readiness {
+	roles := iamdomain.NewRoleReader(js)
+	tl.ExecutionRole = func(ctx context.Context, accountID, roleARN string) (stsdomain.RoleAnswer, error) {
+		return stsdomain.CheckServiceRole(ctx, roles, lambdaServicePrincipal, accountID, roleARN)
+	}
+	return tl.Readiness(imagePin, nodes)
+}
+
+// lambdaServicePrincipal is the service an execution role must trust.
+const lambdaServicePrincipal = "lambda.amazonaws.com"
 
 // lambdaActivationInterval bounds how long a function whose activation was
 // missed, by a crash or an earlier refusal, waits for the next pass.

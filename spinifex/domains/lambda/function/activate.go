@@ -13,8 +13,18 @@ import (
 )
 
 // Readiness reports why a function whose code is stored cannot run yet, or nil
-// when it can. Its error text becomes the function's StateReason.
+// when it can. Its error text becomes the function's StateReason; a *Failure
+// fails the function instead of leaving it Pending.
 type Readiness func(ctx context.Context, rec Record) error
+
+// Failure is a definitive readiness refusal: the function becomes Failed with
+// this reason code and public reason.
+type Failure struct {
+	ReasonCode string
+	Reason     string
+}
+
+func (f *Failure) Error() string { return f.Reason }
 
 // SetReadiness enables activation. Without it no function ever leaves Pending.
 func (s *MetaService) SetReadiness(r Readiness) {
@@ -129,7 +139,10 @@ func (s *MetaService) activateOne(ctx context.Context, kv jetstream.KeyValue, ke
 	if rec.State != StatePending || rec.Code.State != CodeStored {
 		return nil
 	}
-	if notReady := ready(ctx, rec); notReady != nil {
+	var failure *Failure
+	if notReady := ready(ctx, rec); errors.As(notReady, &failure) {
+		rec.State, rec.StateReasonCode, rec.StateReason = StateFailed, failure.ReasonCode, failure.Reason
+	} else if notReady != nil {
 		if rec.StateReason == notReady.Error() {
 			return nil
 		}
@@ -146,6 +159,10 @@ func (s *MetaService) activateOne(ctx context.Context, kv jetstream.KeyValue, ke
 			return nil
 		}
 		return fmt.Errorf("lambda: write readiness of %s: %w", key, err)
+	}
+	if rec.State == StateFailed {
+		slog.Warn("Lambda: function failed activation", "account_id", rec.AccountID, "region", rec.Region,
+			"function_name", rec.FunctionName, "function_id", rec.FunctionID, "reason_code", rec.StateReasonCode)
 	}
 	if rec.State == StateActive {
 		slog.Info("Lambda: function active", "account_id", rec.AccountID, "region", rec.Region,

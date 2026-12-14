@@ -232,6 +232,11 @@ func TestEKS(t *testing.T) {
 		runPodPullsFromECR(t, c, env, artifacts, fx)
 	})
 
+	t.Run("PodResolvesVPCPrivateName", func(t *testing.T) {
+		requireClusterReady(t, fx)
+		runPodResolvesVPCPrivateName(t, c, env, artifacts, fx)
+	})
+
 	t.Run("WorkerIMDSLaunchTemplate", func(t *testing.T) {
 		requireClusterReady(t, fx)
 		runWorkerIMDSLaunchTemplate(t, c, fx)

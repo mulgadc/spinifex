@@ -82,7 +82,8 @@ chmod +x "$STUB"/*
 # new_case: a fresh fixture and fake sysfs with one wired NIC, eno1, that
 # carries 192.168.1.14/21 and the default route via 192.168.1.1.
 new_case() {
-    FIX="$TMP/case$((++CASE))"
+    CASE=$((CASE + 1))
+    FIX="$TMP/case$CASE"
     SYS="$FIX/sys"
     ETC="$FIX/etc"
     mkdir -p "$SYS/class/net/eno1/device" "$SYS/class/dmi/id" "$ETC/network" "$ETC/NetworkManager/conf.d" "$ETC/netplan"

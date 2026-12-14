@@ -4,8 +4,10 @@ package eks
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,7 +75,7 @@ spec:
 		if err != nil {
 			return fmt.Errorf("nslookup %s: %v\n%s", name, err, out)
 		}
-		if want != "" && !strings.Contains(out, "Address: "+want) {
+		if want != "" && !slices.Contains(answerAddrs(out), want) {
 			return fmt.Errorf("nslookup %s did not return %s:\n%s", name, want, out)
 		}
 		return nil
@@ -82,4 +84,17 @@ spec:
 	harness.EventuallyErr(t, func() error { return lookup(privateName, privateIP) }, 90*time.Second, 10*time.Second)
 	harness.Phase(t, "Resolving %s from the pod", podDNSPublicName)
 	harness.EventuallyErr(t, func() error { return lookup(podDNSPublicName, "") }, 90*time.Second, 10*time.Second)
+}
+
+// answerAddrs returns the answer addresses of busybox nslookup output. The
+// server line carries a port, so it is not a plain IP and is skipped.
+func answerAddrs(out string) []string {
+	var addrs []string
+	for line := range strings.Lines(out) {
+		addr, ok := strings.CutPrefix(strings.TrimSpace(line), "Address:")
+		if addr = strings.TrimSpace(addr); ok && net.ParseIP(addr) != nil {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
 }

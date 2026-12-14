@@ -47,6 +47,21 @@ type agentUserDataInput struct {
 	VPCResolver bool
 }
 
+// workerK3sDropin renders the worker's k3s config drop-in: the kubelet ECR
+// credential provider arguments, and with vpcResolver the resolv-conf key.
+func workerK3sDropin(vpcResolver bool) string {
+	lines := []string{
+		"kubelet-arg:",
+		"  - \"image-credential-provider-config=/etc/spinifex-eks/credential-provider-config.yaml\"",
+		"  - \"image-credential-provider-bin-dir=/usr/local/bin\"",
+	}
+	if vpcResolver {
+		// k3s replaces a link-local nameserver with 8.8.8.8 unless resolv-conf names the file.
+		lines = append(lines, "resolv-conf: "+k3sResolvConfPath)
+	}
+	return strings.Join(lines, "\n")
+}
+
 // registryGateways returns the gateway host[:port] endpoints a worker may dial, in
 // preference order: every advertised gateway, then GatewayIP:9999 when it is not
 // already listed. With neither, the parity hostname at :9999 is the only endpoint.
@@ -152,16 +167,7 @@ func buildAgentUserData(in agentUserDataInput) string {
 	}
 	registriesYAML := strings.Join(registryLines, "\n")
 
-	dropinLines := []string{
-		"kubelet-arg:",
-		"  - \"image-credential-provider-config=/etc/spinifex-eks/credential-provider-config.yaml\"",
-		"  - \"image-credential-provider-bin-dir=/usr/local/bin\"",
-	}
-	if in.VPCResolver {
-		// k3s replaces a link-local nameserver with 8.8.8.8 unless resolv-conf names the file.
-		dropinLines = append(dropinLines, "resolv-conf: "+k3sResolvConfPath)
-	}
-	credProviderDropin := strings.Join(dropinLines, "\n")
+	credProviderDropin := workerK3sDropin(in.VPCResolver)
 
 	credLines := []string{
 		"apiVersion: kubelet.config.k8s.io/v1",

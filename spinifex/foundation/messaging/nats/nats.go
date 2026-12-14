@@ -73,7 +73,7 @@ func ConnectNATS(host, token, caCertPath string, opts ...RetryOption) (*nats.Con
 			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
-			slog.Warn("NATS reconnected", "url", nc.ConnectedUrl())
+			slog.Warn("NATS reconnected", "addr", nc.ConnectedAddr())
 			if cfg.onReconnect != nil {
 				cfg.onReconnect(nc)
 			}
@@ -82,6 +82,9 @@ func ConnectNATS(host, token, caCertPath string, opts ...RetryOption) (*nats.Con
 
 	if token != "" {
 		natsOpts = append(natsOpts, nats.Token(token))
+	}
+	if cfg.writeTimeout > 0 {
+		natsOpts = append(natsOpts, nats.FlusherTimeout(cfg.writeTimeout), nats.ReconnectOnFlusherError())
 	}
 
 	if caCertPath != "" {
@@ -94,6 +97,17 @@ func ConnectNATS(host, token, caCertPath string, opts ...RetryOption) (*nats.Con
 			MinVersion:       tls.VersionTLS13,
 			CurvePreferences: tlsconfig.Curves,
 		}))
+	}
+
+	if len(cfg.peers) > 0 {
+		peers := cfg.peers
+		natsOpts = append(natsOpts, func(o *nats.Options) error {
+			// host stays the first server tried; the peers are kept for a move
+			// even when the connected server stops advertising them.
+			o.Url = host
+			o.Servers = peers
+			return nil
+		})
 	}
 
 	nc, err := nats.Connect(host, natsOpts...)
@@ -111,6 +125,8 @@ type retryConfig struct {
 	retryDelay    time.Duration
 	maxRetryDelay time.Duration
 	reconnectWait time.Duration
+	writeTimeout  time.Duration
+	peers         []string
 	onDisconnect  func(*nats.Conn, error)
 	onReconnect   func(*nats.Conn)
 	onAttemptErr  func(err error, attempt int)
@@ -140,6 +156,20 @@ func WithMaxRetryDelay(d time.Duration) RetryOption {
 // attempts to the same server (default 1s).
 func WithReconnectWait(d time.Duration) RetryOption {
 	return func(c *retryConfig) { c.reconnectWait = d }
+}
+
+// WithWriteTimeout bounds one write to the server (default 1 min). A server
+// that stops reading then ends the connection, also from the background
+// flusher, and the connection moves to another server.
+func WithWriteTimeout(d time.Duration) RetryOption {
+	return func(c *retryConfig) { c.writeTimeout = d }
+}
+
+// WithPeers adds the client URLs of the other servers of the cluster. nats.go
+// drops a server it only learned from the connected server when that server
+// stops advertising it, as one whose routes closed does; a listed one stays.
+func WithPeers(urls ...string) RetryOption {
+	return func(c *retryConfig) { c.peers = urls }
 }
 
 // WithDisconnectHandler registers a callback invoked after the default disconnect log line.
@@ -263,6 +293,27 @@ func ReservationIDFromMsg(msg *nats.Msg) string {
 // NATSHeader is an extra request header passed to NATSRequest beyond the
 // always-set X-Account-ID.
 type NATSHeader struct{ Key, Value string }
+
+// StrictProjectionHeader asks a node listing handler to fail on an entry it
+// cannot project instead of skipping it. An older node ignores the header and
+// still answers, with the skip.
+const StrictProjectionHeader = "X-Strict-Projection"
+
+type strictProjectionKey struct{}
+
+// WithStrictProjection marks ctx strict when msg carries StrictProjectionHeader.
+func WithStrictProjection(ctx context.Context, msg *nats.Msg) context.Context {
+	if msg == nil || msg.Header == nil || msg.Header.Get(StrictProjectionHeader) != "true" {
+		return ctx
+	}
+	return context.WithValue(ctx, strictProjectionKey{}, true)
+}
+
+// StrictProjection reports whether the request in ctx asked for a strict listing.
+func StrictProjection(ctx context.Context) bool {
+	strict, _ := ctx.Value(strictProjectionKey{}).(bool)
+	return strict
+}
 
 // PrincipalARNFromMsg extracts the caller's principal ARN from a NATS message
 // header. Returns "" when absent.
@@ -477,6 +528,7 @@ type GatherOpts struct {
 	Mode               CollectionMode // CollectServeData (default) or CollectUntilDeadline
 	StopOnFirst        bool           // return after the first non-error frame (first-wins)
 	AccountID          string         // sets X-Account-ID header when non-empty
+	Headers            []NATSHeader   // extra request headers
 
 	// Settled ends a CollectUntilDeadline fan-out early; it is ignored in every
 	// other mode. Consulted after each retained frame, it returns true once the
@@ -535,6 +587,9 @@ func Gather(ctx context.Context, conn *nats.Conn, subject string, payload []byte
 	pubMsg.Data = payload
 	if opts.AccountID != "" {
 		pubMsg.Header.Set(AccountIDHeader, opts.AccountID)
+	}
+	for _, h := range opts.Headers {
+		pubMsg.Header.Set(h.Key, h.Value)
 	}
 	InjectTraceContext(ctx, pubMsg.Header)
 	if err := conn.PublishMsg(pubMsg); err != nil {

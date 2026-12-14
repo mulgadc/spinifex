@@ -102,6 +102,13 @@ func TestListUsers_ExactFitIsNotTruncated(t *testing.T) {
 	assert.Nil(t, out.Marker)
 }
 
+func TestListUsers_EmptyAccountIsOneUntruncatedPage(t *testing.T) {
+	out := listUsers(t, &listStub{}, nil, 2)
+	assert.Empty(t, out.Users)
+	assert.False(t, aws.BoolValue(out.IsTruncated))
+	assert.Nil(t, out.Marker)
+}
+
 // The marker names the next user to return, so the next page neither repeats nor
 // skips a user when the list changes around the boundary between calls.
 func TestListUsers_MarkerSurvivesChangesBetweenPages(t *testing.T) {
@@ -611,6 +618,19 @@ func TestPagedActions_WalkOneItemPerPage(t *testing.T) {
 				}
 			}
 			assert.Equal(t, []string{"a", "b", "c"}, seen)
+		})
+	}
+}
+
+// An account with nothing to list answers one empty, untruncated page.
+func TestPagedActions_EmptyListIsOneUntruncatedPage(t *testing.T) {
+	for _, tc := range pagedActions {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := tc.call(&pagedStub{}, nil, nil)
+			require.NoError(t, err)
+			assert.Empty(t, p.keys)
+			assert.Nil(t, p.marker)
+			assert.False(t, p.truncated)
 		})
 	}
 }

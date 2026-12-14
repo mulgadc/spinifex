@@ -168,6 +168,8 @@ func (m *Manager) HandleCrash(instance *VM, waitErr error) {
 				"instance", instance.ID, "err", err)
 		}
 	}
+	// QEMU has exited, so its pair is free and a restart allocates a new one.
+	m.retireGuest(instance.ID)
 
 	if err := m.writeRunningState(); err != nil {
 		slog.Error("Failed to persist state after crash handling",
@@ -246,6 +248,7 @@ func (m *Manager) MaybeRestart(instance *VM) {
 func (m *Manager) RestartCrashedInstance(instance *VM) {
 	var skipReason string
 	var restartCount int
+	needCharge := false
 	m.UpdateState(instance.ID, func(v *VM) {
 		if v.Status != StateError {
 			skipReason = fmt.Sprintf("not in error state (%s)", v.Status)
@@ -261,6 +264,7 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 		}
 		v.Health.RestartCount++
 		restartCount = v.Health.RestartCount
+		needCharge = v.chargeReturned.Load()
 		// Refresh LaunchTime so the pending watchdog gives the relaunch a fresh
 		// window; the stale original time otherwise trips launch_timeout on the
 		// next tick and terminates the crash-restart mid-flight (cf. restore.go).
@@ -284,24 +288,9 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 			"instance", instance.ID)
 		return
 	}
-	if err := m.deps.Resources.Allocate(instance.InstanceType); err != nil {
-		slog.Error("Insufficient resources to restart crashed instance",
-			"instance", instance.ID, "type", instance.InstanceType, "err", err)
-		// No transition follows to persist the reason, so write it here. A fence
-		// reason stays, because it keeps automatic relaunch away from the volumes.
-		m.Inspect(instance, func(v *VM) {
-			if v.Instance != nil && !VolumeFenced(v.Instance) && !IsolationFenced(v.Instance) {
-				v.Instance.StateReason = &ec2.StateReason{Code: aws.String("Server.InsufficientInstanceCapacity"),
-					Message: aws.String(fmt.Sprintf("crash restart failed: %v", err))}
-			}
-		})
-		if werr := m.writeRunningState(); werr != nil {
-			slog.Error("Failed to persist the reason of a refused crash restart",
-				"instance", instance.ID, "err", werr)
-		}
+	if needCharge && !m.chargeForRestart(instance) {
 		return
 	}
-	m.deps.Resources.BindExport(instance.ID)
 
 	if m.deps.TransitionState != nil {
 		if err := m.deps.TransitionState(instance, StatePending); err != nil {
@@ -316,7 +305,7 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 	if err := m.Run(context.Background(), instance); err != nil {
 		slog.Error("Failed to restart crashed instance",
 			"instance", instance.ID, "err", err)
-		m.deps.Resources.Deallocate(instance.InstanceType)
+		m.deallocateResources(instance)
 		// Launch cleared the reason, so a reason here came from a fence or a
 		// refused launch during the attempt and is the more specific one.
 		m.Inspect(instance, func(v *VM) {
@@ -336,6 +325,36 @@ func (m *Manager) RestartCrashedInstance(instance *VM) {
 		// crash rather than leaving it stuck until the daemon restarts.
 		m.releaseGPUOnTerminalCrash(instance)
 	}
+}
+
+// chargeForRestart takes a general-pool charge for a crash restart and gives
+// it to the guest. Reports false, with nothing held, when the restart must not run.
+func (m *Manager) chargeForRestart(instance *VM) bool {
+	if err := m.deps.Resources.Allocate(instance.InstanceType); err != nil {
+		slog.Error("Insufficient resources to restart crashed instance",
+			"instance", instance.ID, "type", instance.InstanceType, "err", err)
+		// No transition follows to persist the reason, so write it here. A fence
+		// reason stays, because it keeps automatic relaunch away from the volumes.
+		m.Inspect(instance, func(v *VM) {
+			if v.Instance != nil && !VolumeFenced(v.Instance) && !IsolationFenced(v.Instance) {
+				v.Instance.StateReason = &ec2.StateReason{Code: aws.String("Server.InsufficientInstanceCapacity"),
+					Message: aws.String(fmt.Sprintf("crash restart failed: %v", err))}
+			}
+		})
+		if werr := m.writeRunningState(); werr != nil {
+			slog.Error("Failed to persist the reason of a refused crash restart",
+				"instance", instance.ID, "err", werr)
+		}
+		return false
+	}
+	m.deps.Resources.BindExport(instance.ID)
+
+	if !m.ChargeTaken(instance) {
+		slog.Info("Skipping restart of crashed instance: a terminate took it", "instance", instance.ID)
+		m.deps.Resources.Deallocate(instance.InstanceType)
+		return false
+	}
+	return true
 }
 
 // releaseGPUOnTerminalCrash frees a crashed instance's GPU pool slot once it

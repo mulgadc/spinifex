@@ -59,12 +59,6 @@ func TestGetInstanceProfile(t *testing.T) {
 	}
 }
 
-func TestListInstanceProfiles(t *testing.T) {
-	svc := &stubIAMService{}
-	_, err := ListInstanceProfiles(testAccountID, &iam.ListInstanceProfilesInput{}, svc)
-	require.NoError(t, err)
-}
-
 func TestDeleteInstanceProfile(t *testing.T) {
 	svc := &stubIAMService{}
 	tests := []struct {

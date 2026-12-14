@@ -106,7 +106,7 @@ func TestKVMetaStore_DeleteRepo(t *testing.T) {
 
 	manifests, err := store.ListManifests(context.Background(), acct, "team/app")
 	require.NoError(t, err)
-	assert.Len(t, manifests, 1)
+	assert.Equal(t, []string{DigestToken(dig)}, manifests)
 
 	require.NoError(t, store.DeleteRepo(context.Background(), acct, "team/app"))
 

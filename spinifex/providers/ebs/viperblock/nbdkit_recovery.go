@@ -285,6 +285,14 @@ func reapOrphanedNbdkit(procRoot string, disc discoveredNbdkit, reason reapReaso
 		return false
 	}
 
+	// A kernel NBD client holds the socket with no process file descriptor,
+	// so the scan above cannot see it.
+	if disc.Socket != "" && endpointConnected(disc.Socket) {
+		slog.Error("recovery: unclaimed nbdkit process has a connected client; left running deliberately, needs operator attention",
+			"pid", disc.PID, "volume", disc.Volume, "reason", reason, "socket", disc.Socket)
+		return false
+	}
+
 	if err := terminate(disc.PID); err != nil {
 		slog.Error("recovery: failed to signal unclaimed nbdkit process",
 			"pid", disc.PID, "volume", disc.Volume, "reason", reason, "err", err)
@@ -301,6 +309,14 @@ func reapOrphanedNbdkit(procRoot string, disc discoveredNbdkit, reason reapReaso
 	slog.Info("recovery: reaped unclaimed nbdkit process with no live referencer",
 		"pid", disc.PID, "volume", disc.Volume, "reason", reason)
 	return true
+}
+
+// endpointConnected reports whether a Unix-socket export has a connected
+// client. nbdkitInUse answers true when it cannot tell.
+func endpointConnected(socket string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return nbdkitInUse(ctx, MountedVolume{Socket: socket})
 }
 
 // sigtermProcess sends the real process pid SIGTERM.

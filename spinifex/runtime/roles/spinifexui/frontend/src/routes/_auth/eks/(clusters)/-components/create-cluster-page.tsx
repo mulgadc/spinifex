@@ -1,6 +1,6 @@
 import type { Subnet, Vpc } from "@aws-sdk/client-ec2"
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query"
+import { useQueryClient, useSuspenseQueries } from "@tanstack/react-query"
 import { useState } from "react"
 import { Controller, useForm, useWatch } from "react-hook-form"
 
@@ -72,10 +72,22 @@ interface CreateClusterPageProps {
 export function CreateClusterPage({ onClose }: CreateClusterPageProps) {
   const queryClient = useQueryClient()
   const [isRoleFormOpen, setIsRoleFormOpen] = useState(false)
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
-  const { data: rolesData } = useSuspenseQuery(iamRolesQueryOptions)
-  const { data: imagesData } = useSuspenseQuery(ec2ImagesQueryOptions)
+
+  const [
+    { data: vpcsData },
+    { data: subnetsData },
+    { data: rolesData },
+    { data: imagesData },
+  ] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [
+      ec2VpcsQueryOptions,
+      ec2SubnetsQueryOptions,
+      iamRolesQueryOptions,
+      ec2ImagesQueryOptions,
+    ],
+  })
+
   const createCluster = useCreateCluster()
 
   const hasEksSystemImage = (imagesData.Images ?? []).some(isEksSystemImage)

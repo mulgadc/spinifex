@@ -47,7 +47,7 @@ func TestClassifyHealth_TheMatrix(t *testing.T) {
 func TestClassifyHealth_SkipsEveryStateItDoesNotOwn(t *testing.T) {
 	for _, status := range []Status{
 		StatusCreating, StatusModifying, StatusBackingUp, StatusRebooting,
-		StatusStopping, StatusStarting, StatusStopped, StatusRecovering,
+		StatusStopping, StatusStarting, StatusStopped,
 		StatusDeleting, StatusDeleted,
 	} {
 		t.Run(string(status), func(t *testing.T) {
@@ -57,6 +57,16 @@ func TestClassifyHealth_SkipsEveryStateItDoesNotOwn(t *testing.T) {
 			serving := healthObservation{status: status, engineHealthy: true, heartbeatFresh: true, vmRunning: true}
 			assert.Equal(t, verdictSkip, classifyHealth(serving))
 		})
+	}
+}
+
+// A status this build does not know, such as one a newer control plane wrote,
+// is not acted on: the classifier never fails an instance it cannot read.
+func TestClassifyHealth_SkipsAnUnknownStatus(t *testing.T) {
+	for _, status := range []Status{"recovering", "running", ""} {
+		require.False(t, status.Valid())
+		dark := healthObservation{status: status}
+		assert.Equal(t, verdictSkip, classifyHealth(dark), "status %q", status)
 	}
 }
 

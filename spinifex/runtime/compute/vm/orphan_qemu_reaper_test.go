@@ -2,7 +2,9 @@ package vm
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -34,7 +36,11 @@ func TestOrphanQEMUReaper(t *testing.T) {
 		wg.Go(func() { _ = cmd.Wait() })
 
 		const id = "i-orphan-term"
-		require.NoError(t, hostprocess.WritePidFile(id, pid))
+		dir, err := hostprocess.GuestDir(id)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		require.NoError(t, hostprocess.WritePidFileTo(dir, id, pid))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "qmp-"+id+".sock"), nil, 0o600))
 		store.terminated[id] = &VM{ID: id, Status: StateTerminated}
 
 		t.Cleanup(func() { _ = cmd.Process.Kill(); wg.Wait() })
@@ -44,8 +50,9 @@ func TestOrphanQEMUReaper(t *testing.T) {
 		assert.Equal(t, 1, reaped, "the orphan QEMU for a terminated instance must be reaped")
 		assert.False(t, hostprocess.ProcessAlive(pid),
 			"a terminated instance must have no surviving process — otherwise it holds OVN ports ")
-		_, perr := hostprocess.ReadPidFile(id)
+		_, perr := hostprocess.ReadGuestPid(id)
 		assert.Error(t, perr, "the PID file must be removed after reaping")
+		assertGuestDirGone(t, id)
 	})
 
 	t.Run("no PID file for a terminated instance is a no-op", func(t *testing.T) {
@@ -60,14 +67,19 @@ func TestOrphanQEMUReaper(t *testing.T) {
 	t.Run("stale PID file (dead process) is cleaned without counting as a reap", func(t *testing.T) {
 		reaper, store := newOrphanReaperManager(t)
 		const id = "i-term-stale"
-		require.NoError(t, hostprocess.WritePidFile(id, deadpid.PID))
+		dir, err := hostprocess.GuestDir(id)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		require.NoError(t, hostprocess.WritePidFileTo(dir, id, deadpid.PID))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "qmp-"+id+".sock"), nil, 0o600))
 		store.terminated[id] = &VM{ID: id, Status: StateTerminated}
 
 		reaped, err := reaper.Sweep(context.Background())
 		require.NoError(t, err)
 		assert.Zero(t, reaped, "a dead process is not a reap")
-		_, perr := hostprocess.ReadPidFile(id)
+		_, perr := hostprocess.ReadGuestPid(id)
 		assert.Error(t, perr, "the stale PID file must be cleaned up")
+		assertGuestDirGone(t, id)
 	})
 
 	t.Run("a running instance with a live process is never touched", func(t *testing.T) {
@@ -164,4 +176,12 @@ func TestOrphanQEMUReaper(t *testing.T) {
 		_, ok := m.Get(id)
 		assert.True(t, ok, "the instance must stay in the running map for its own terminate to finish")
 	})
+}
+
+// assertGuestDirGone checks the guest's runtime directory was removed.
+func assertGuestDirGone(t *testing.T, id string) {
+	t.Helper()
+	dir, err := hostprocess.GuestDir(id)
+	require.NoError(t, err)
+	assert.NoDirExists(t, dir, "the runtime directory of a reaped guest must be removed")
 }

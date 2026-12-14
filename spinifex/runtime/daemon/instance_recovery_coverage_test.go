@@ -14,9 +14,11 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
+	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
@@ -277,6 +279,56 @@ func TestRecoveryAttemptSucceeds(t *testing.T) {
 	assertVMPresent(t, d, "i-recovered")
 	assert.NotContains(t, r.backoff, "i-recovered", "a recovered instance starts a fresh budget")
 	assert.NotContains(t, r.staleOnce, "i-recovered")
+}
+
+// A recovered instance in a placement group is recorded on the node that now
+// runs it, in the group record and on the instance, so terminate names that node.
+func TestRecoveryMovesTheInstanceInItsPlacementGroup(t *testing.T) {
+	s := newRecoveryStore(t)
+	d, r := recoveryDaemon(t, s)
+	d.vmMgr.SetDeps(vm.Deps{
+		NodeID:             d.node,
+		VolumeMounter:      newNATSMounter(d.natsConn, d.node),
+		VolumeStateUpdater: d.volumeService,
+		StateStore:         newStateStoreAdapter(s.m, d.persistState),
+		Hooks: vm.ManagerHooks{BeforeInstanceRelaunch: func(v *vm.VM) error {
+			d.vmMgr.Inspect(v, func(v *vm.VM) { v.Status = vm.StateShuttingDown })
+			return nil
+		}},
+	})
+
+	_, nc, _ := testutil.StartTestJetStream(t)
+	groups, err := ec2placementgroup.NewPlacementGroupServiceImplWithNATS(t.Context(), d.config, nc)
+	require.NoError(t, err)
+	d.placementGroupService = groups
+
+	s.put(t, "i-grouped", "node-dead", schedulableType(t, d))
+	record := s.load(t, "i-grouped")
+	_, err = groups.CreatePlacementGroup(t.Context(), &ec2.CreatePlacementGroupInput{
+		GroupName: aws.String("spread-group"), Strategy: aws.String("spread"),
+	}, record.Metadata.AccountID)
+	require.NoError(t, err)
+	_, err = groups.FinalizeSpreadInstances(t.Context(), &ec2placementgroup.FinalizeSpreadInstancesInput{
+		GroupName:     "spread-group",
+		NodeInstances: map[string][]string{"node-dead": {"i-grouped"}, "node-other": {"i-peer"}},
+	}, record.Metadata.AccountID)
+	require.NoError(t, err)
+	record.Spec.PlacementGroupName = "spread-group"
+	record.Status.PlacementGroupNode = "node-dead"
+	require.NoError(t, s.m.records.Set(t.Context(), instanceRecordKey("i-grouped"), record))
+
+	r.attempt(t.Context(), recoveryCandidate{record: s.load(t, "i-grouped"), from: "node-dead"})
+
+	reserved, err := groups.ReserveSpreadNodes(t.Context(), &ec2placementgroup.ReserveSpreadNodesInput{
+		GroupName: "spread-group", EligibleNodes: []string{"node-dead", d.node, "node-other"}, MinCount: 1, MaxCount: 3,
+	}, record.Metadata.AccountID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node-dead"}, reserved.ReservedNodes, "only the failed node is free once the member has moved")
+
+	v, ok := d.vmMgr.Get("i-grouped")
+	require.True(t, ok)
+	d.vmMgr.Inspect(v, func(v *vm.VM) { assert.Equal(t, d.node, v.PlacementGroupNode) })
+	assert.Equal(t, d.node, s.load(t, "i-grouped").Status.PlacementGroupNode)
 }
 
 func TestAbandonOutcomes(t *testing.T) {

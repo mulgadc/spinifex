@@ -153,3 +153,36 @@ func TestLookupModel_UnknownVendor(t *testing.T) {
 		t.Errorf("want empty for completely unknown vendor:device, got name=%q mem=%d", name, mem)
 	}
 }
+
+func TestLookupModel_ConsumerGPUs(t *testing.T) {
+	tests := []struct {
+		vendorID, deviceID string
+		wantName           string
+		wantMemMiB         int64
+	}{
+		{"10de", "2b85", "NVIDIA GeForce RTX 5090", 32607},
+		{"10de", "2684", "NVIDIA GeForce RTX 4090", 24576},
+		{"10de", "2782", "NVIDIA GeForce RTX 4070 Ti", 12288},
+		{"10de", "2204", "NVIDIA GeForce RTX 3090", 24576},
+		{"10de", "2203", "NVIDIA GeForce RTX 3090 Ti", 24576},
+		{"10de", "2208", "NVIDIA GeForce RTX 3080 Ti", 12288},
+		{"10de", "2206", "NVIDIA GeForce RTX 3080", 10240},
+		{"10de", "2487", "NVIDIA GeForce RTX 3060", 12288},
+		{"10de", "2486", "NVIDIA GeForce RTX 3060 Ti", 8192},
+		{"10de", "2484", "NVIDIA GeForce RTX 3070", 8192},
+		{"10de", "1e04", "NVIDIA GeForce RTX 2080 Ti", 11264},
+		{"1002", "744c", "AMD Radeon RX 7900 XT/XTX/GRE/7900M", 16384},
+		{"1002", "73bf", "AMD Radeon RX 6900 XT", 16384},
+	}
+	for _, tc := range tests {
+		t.Run(tc.vendorID+":"+tc.deviceID, func(t *testing.T) {
+			name, mem := lookupModel(tc.vendorID, tc.deviceID)
+			if name != tc.wantName {
+				t.Errorf("name = %q, want %q", name, tc.wantName)
+			}
+			if mem != tc.wantMemMiB {
+				t.Errorf("memoryMiB = %d, want %d", mem, tc.wantMemMiB)
+			}
+		})
+	}
+}

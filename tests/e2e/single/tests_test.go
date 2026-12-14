@@ -37,6 +37,12 @@ func TestAccountVersionedBucketTeardown(t *testing.T) {
 	runAccountVersionedBucketTeardown(t, requireSingleNodeFixture(t))
 }
 
+// Owns every bucket it creates, as the system account, and removes them.
+func TestS3DumpLoad(t *testing.T) {
+	t.Parallel()
+	runS3DumpLoad(t, requireSingleNodeFixture(t))
+}
+
 // Reaches the public internet rather than the cluster: it asks whether the
 // upstreams our image catalog names are still publishing what it claims.
 func TestImageCatalogReachable(t *testing.T) {
@@ -219,4 +225,10 @@ func TestSGPolicyDatapath(t *testing.T) {
 // lease, then stops it again and detaches its volume as AWS allows.
 func TestFencedInstanceAPIParity(t *testing.T) {
 	runFencedInstanceAPIParity(t, requireSingleNodeFixture(t))
+}
+
+// TestSELinuxGuestIsolation probes one guest's sVirt label against the files
+// of another guest. It runs only in its own audit window on an enforcing node.
+func TestSELinuxGuestIsolation(t *testing.T) {
+	runSELinuxGuestIsolation(t, requireSingleNodeFixture(t))
 }

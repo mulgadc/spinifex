@@ -28,6 +28,10 @@ import {
   AddTagsToResourceCommand,
   RemoveTagsFromResourceCommand,
 } from "@aws-sdk/client-rds"
+import {
+  DeleteBucketTaggingCommand,
+  PutBucketTaggingCommand,
+} from "@aws-sdk/client-s3"
 import { type QueryKey, useQueryClient } from "@tanstack/react-query"
 
 import {
@@ -37,10 +41,13 @@ import {
   getElbv2Client,
   getIamClient,
   getRdsClient,
+  getS3Client,
 } from "@/lib/aws-client"
+import { readBucketTags, s3BucketTaggingQueryOptions } from "@/queries/s3"
 
 export interface TagWriter {
-  onPut: (key: string, value: string) => Promise<void>
+  // `originalKey` is the key the row had, absent for a new tag.
+  onPut: (key: string, value: string, originalKey?: string) => Promise<void>
   onRemove: (key: string) => Promise<void>
 }
 
@@ -51,7 +58,7 @@ type Send = Promise<object>
 // and every write refreshes the queries that carry the resource's tags.
 function useTagWriter(
   invalidate: QueryKey,
-  put: (key: string, value: string) => Send,
+  put: (key: string, value: string, originalKey?: string) => Send,
   remove: (key: string) => Send,
 ): TagWriter {
   const queryClient = useQueryClient()
@@ -62,8 +69,8 @@ function useTagWriter(
   }
 
   return {
-    onPut: async (key, value) => {
-      await then(put(key, value))
+    onPut: async (key, value, originalKey) => {
+      await then(put(key, value, originalKey))
     },
     onRemove: async (key) => {
       await then(remove(key))
@@ -234,5 +241,92 @@ export function useIamTagWriter(kind: IamTaggable, id: string): TagWriter {
     IAM_LIST_KEYS[kind],
     async (key, value) => await calls.put(id, key, value),
     async (key) => await calls.remove(id, key),
+  )
+}
+
+// Reads the bucket's tags, edits them, and writes the whole set back, as
+// PutBucketTagging replaces it. No tags left is DeleteBucketTagging.
+async function rewriteBucketTags(
+  bucket: string,
+  edit: (tags: Map<string, string>) => void,
+): Send {
+  const current = await readBucketTags(bucket)
+
+  const tags = new Map(
+    current.flatMap(({ Key, Value }) =>
+      Key === undefined ? [] : [[Key, Value ?? ""] as const],
+    ),
+  )
+
+  edit(tags)
+
+  return await (tags.size === 0
+    ? getS3Client().send(new DeleteBucketTaggingCommand({ Bucket: bucket }))
+    : getS3Client().send(
+        new PutBucketTaggingCommand({
+          Bucket: bucket,
+          Tagging: {
+            TagSet: [...tags].map(([Key, Value]) => ({ Key, Value })),
+          },
+        }),
+      ))
+}
+
+// The caller sees the edit's failure; the queue only waits for it to end.
+async function settled(work: Send): Promise<void> {
+  try {
+    await work
+  } catch {
+    // Reported by the edit's own promise.
+  }
+}
+
+// The edits waiting on each bucket. Module scope, so leaving the page and
+// coming back while a write is in flight still queues behind it.
+const bucketQueues = new Map<string, Promise<void>>()
+
+// Edits to one bucket run one at a time from read to write, so two saves
+// cannot each write back a set that drops the other's change.
+async function oneAtATime(
+  bucket: string,
+  edit: (tags: Map<string, string>) => void,
+): Send {
+  const previous = bucketQueues.get(bucket)
+
+  const run = (async () => {
+    await previous
+
+    return await rewriteBucketTags(bucket, edit)
+  })()
+
+  const done = settled(run)
+
+  bucketQueues.set(bucket, done)
+
+  try {
+    return await run
+  } finally {
+    if (bucketQueues.get(bucket) === done) {
+      bucketQueues.delete(bucket)
+    }
+  }
+}
+
+export function useS3BucketTagWriter(bucket: string): TagWriter {
+  return useTagWriter(
+    s3BucketTaggingQueryOptions(bucket).queryKey,
+    async (key, value, originalKey) =>
+      await oneAtATime(bucket, (tags) => {
+        // A new or renamed key may have been taken since the editor read.
+        if (key !== originalKey && tags.has(key)) {
+          throw new Error(`A tag with key ${key} already exists`)
+        }
+
+        tags.set(key, value)
+      }),
+    async (key) =>
+      await oneAtATime(bucket, (tags) => {
+        tags.delete(key)
+      }),
   )
 }

@@ -141,7 +141,7 @@ func TestGetPasswordData_Timeout(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Nil(t, output)
-	assert.EqualError(t, err, "The instance ID 'i-slow' does not exist: "+awserrors.ErrorInvalidInstanceIDNotFound)
+	assert.EqualError(t, err, awserrors.ErrorServerInternal, "a timeout says nothing about whether the instance exists")
 }
 
 func TestGetPasswordData_DaemonError(t *testing.T) {
@@ -226,4 +226,28 @@ func TestGetPasswordData_ForwardsIdempotencyKey(t *testing.T) {
 	_, err = GetPasswordData(ctx, &ec2.GetPasswordDataInput{InstanceId: aws.String("i-key")}, nc, "123456789012")
 	require.NoError(t, err)
 	assert.Equal(t, "retry-token-1", <-got)
+}
+
+// TestGetConsoleOutput_StoppedInstanceAsksStoppedSubject asserts that with no
+// node running the instance, the output comes from the stopped-instance
+// subject, and that NotFound stays when nothing answers that either.
+func TestGetConsoleOutput_StoppedInstanceAsksStoppedSubject(t *testing.T) {
+	t.Parallel()
+	_, nc := startTestNATSServer(t)
+	input := &ec2.GetConsoleOutputInput{InstanceId: aws.String("i-stopped")}
+
+	_, err := GetConsoleOutput(context.Background(), input, nc, "123456789012")
+	code, _, ok := awserrors.ResolveErrorDetail(err)
+	require.True(t, ok, "error %v carries no AWS code", err)
+	assert.Equal(t, awserrors.ErrorInvalidInstanceIDNotFound, code)
+
+	sub, err := nc.Subscribe(StoppedConsoleOutputSubject, func(m *nats.Msg) {
+		require.NoError(t, m.Respond([]byte(`{"InstanceId":"i-stopped","Output":"ZG9uZQ=="}`)))
+	})
+	require.NoError(t, err)
+	defer sub.Unsubscribe()
+
+	out, err := GetConsoleOutput(context.Background(), input, nc, "123456789012")
+	require.NoError(t, err)
+	assert.Equal(t, "ZG9uZQ==", aws.StringValue(out.Output))
 }

@@ -28,7 +28,7 @@ func (d *Daemon) volumeMounter() *volumeMounterAdapter {
 // volume service what a cleared attachment needs to record one. A node that
 // cannot open it fails startup rather than its first force detach.
 func (d *Daemon) configureUnpublishObligations() error {
-	store, err := initServiceWithRetry("EBS unpublish obligation bucket", func() (*ebsobligation.Store, error) {
+	store, err := initServiceWithRetry(d.runCtx(), "EBS unpublish obligation bucket", func() (*ebsobligation.Store, error) {
 		js, err := jetstream.New(d.natsConn)
 		if err != nil {
 			return nil, fmt.Errorf("jetstream handle: %w", err)

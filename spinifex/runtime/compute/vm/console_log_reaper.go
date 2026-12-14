@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/runtime/compute/guestctr"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 )
 
@@ -156,10 +157,15 @@ func qemuOpenFiles(procRoot, runtimeDir string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	containers := containerGuestIDs(runtimeDir)
 	if err := checkPidFilesVisible(runtimeDir, pids); err != nil {
 		return nil, err
 	}
 	held := make(map[string]bool)
+	// A container guest's console is held by its root-owned spx guest run.
+	for id := range containers {
+		held[filepath.Join(runtimeDir, fmt.Sprintf("console-%s.log", id))] = true
+	}
 	for _, pid := range pids {
 		fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
 		fds, err := os.ReadDir(fdDir)
@@ -185,13 +191,15 @@ func qemuOpenFiles(procRoot, runtimeDir string) (map[string]bool, error) {
 
 // checkPidFilesVisible fails when an instance pidfile names a process that is
 // alive but absent from seen. Signal 0 answers even when /proc hides the pid.
+// A container guest's pidfile names its spx guest run, which is not QEMU.
 func checkPidFilesVisible(runtimeDir string, seen []int) error {
+	containers := containerGuestIDs(runtimeDir)
 	visible := make(map[int]bool, len(seen))
 	for _, pid := range seen {
 		visible[pid] = true
 	}
 	for pid, id := range pidFileOwners(runtimeDir) {
-		if !strings.HasPrefix(id, "i-") || visible[pid] {
+		if !strings.HasPrefix(id, "i-") || visible[pid] || containers[id] {
 			continue
 		}
 		if err := syscall.Kill(pid, 0); err == nil || err == syscall.EPERM {
@@ -225,4 +233,15 @@ func trimConsoleLog(path string) error {
 		return err
 	}
 	return f.Truncate(consoleKeepBytes)
+}
+
+// containerGuestIDs returns the instances on this node that run as container
+// guests, which have a parameter file and no QEMU process.
+func containerGuestIDs(runtimeDir string) map[string]bool {
+	ids := map[string]bool{}
+	matches, _ := filepath.Glob(guestctr.ParamsPath(runtimeDir, "*"))
+	for _, m := range matches {
+		ids[filepath.Base(filepath.Dir(m))] = true
+	}
+	return ids
 }

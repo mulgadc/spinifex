@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -198,6 +200,7 @@ type conflictKV struct {
 	code     jetstream.ErrorCode
 	getErr   error
 	getValue []byte
+	getEntry jetstream.KeyValueEntry
 }
 
 func (k *conflictKV) Update(context.Context, string, []byte, uint64) (uint64, error) {
@@ -213,6 +216,8 @@ func (k *conflictKV) Get(ctx context.Context, key string) (jetstream.KeyValueEnt
 	switch {
 	case k.getErr != nil:
 		return nil, k.getErr
+	case k.getEntry != nil:
+		return k.getEntry, nil
 	case k.getValue != nil:
 		return stubEntry{value: k.getValue, revision: 99}, nil
 	}
@@ -307,6 +312,7 @@ func TestVolumeLease_RenewalConflictOnThisNodesOwnWriteIsNotATakeover(t *testing
 		getValue: leaseEntry(t, "node-a", lease.generation),
 	}
 
+	sent := time.Now()
 	assert.True(t, lease.renew(t.Context()),
 		"a renewal refused against this node's own entry is not a takeover, so the lease is kept")
 
@@ -315,8 +321,10 @@ func TestVolumeLease_RenewalConflictOnThisNodesOwnWriteIsNotATakeover(t *testing
 	assert.False(t, lease.lost, "nothing took the volume, so nothing may be fenced")
 	assert.Equal(t, uint64(99), lease.revision,
 		"the revision the server actually holds has to be adopted or every later renewal is refused too")
-	assert.Equal(t, before, lease.confirmed,
-		"a re-read is not an acknowledged write, so it must not extend how long this holder may keep writing")
+	// Only a write conditioned on the old revision can have stored a newer one,
+	// and the first such write is the refused renewal, so it bounds the TTL.
+	assert.False(t, lease.confirmed.Before(sent), "confirmed %s is before the renewal's send", lease.confirmed)
+	assert.True(t, lease.confirmed.After(before))
 
 	select {
 	case kind := <-fenced:
@@ -385,30 +393,70 @@ func TestVolumeLease_RenewalConflictWithAnUnreadableEntryKeepsTheLease(t *testin
 }
 
 // TestVolumeLease_RenewalAgainstAMissingEntryIsATakeover covers the entry being
-// gone rather than changed. There is nothing to re-read and nothing to adopt,
-// and the server may already have granted it to somebody else.
+// gone rather than changed. A delete marker newer than the last acknowledged
+// write shows the entry was removed and the server may grant it again, so the
+// lease is lost. A bare "not found" can be a stale server's answer while the
+// record cannot yet have expired, so it is kept until its validity lapses.
 func TestVolumeLease_RenewalAgainstAMissingEntryIsATakeover(t *testing.T) {
 	t.Parallel()
 
 	_, natsURL := setupEmbeddedNATS(t)
-	leases := newTestLeases(t, natsURL, "node-a")
+	for _, tc := range []struct {
+		name   string
+		getErr func(rev uint64) error
+		lost   bool
+	}{
+		{name: "a newer delete marker", getErr: func(rev uint64) error { return leaseRemovedError{revision: rev + 1} }, lost: true},
+		{name: "an older delete marker", getErr: func(rev uint64) error { return leaseRemovedError{revision: rev} }},
+		{name: "a bare not found", getErr: func(uint64) error { return jetstream.ErrKeyNotFound }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			leases := newTestLeases(t, natsURL, "node-a")
+			lease, err := leases.acquire(t.Context(), "vol-renewmissing-"+strings.ReplaceAll(tc.name, " ", "-"))
+			require.NoError(t, err)
+			lease.stop()
+			<-lease.done
 
-	lease, err := leases.acquire(t.Context(), "vol-renewmissing")
+			leases.kv = &conflictKV{
+				KeyValue: leases.kv,
+				code:     jetstream.JSErrCodeStreamWrongLastSequenceConstant,
+				getErr:   tc.getErr(lease.currentRevision()),
+			}
+
+			assert.Equal(t, !tc.lost, lease.renew(t.Context()))
+			lease.mu.Lock()
+			defer lease.mu.Unlock()
+			assert.Equal(t, tc.lost, lease.lost)
+		})
+	}
+}
+
+// TestVolumeLease_AStaleRecordOfAnotherOwnerIsNoTakeover: a re-read that
+// returns a record no newer than the last acknowledged write is a stale
+// server's answer, so another owner named in it fences nothing.
+func TestVolumeLease_AStaleRecordOfAnotherOwnerIsNoTakeover(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	leases := newTestLeases(t, natsURL, "node-a")
+	lease, err := leases.acquire(t.Context(), "vol-staleowner")
 	require.NoError(t, err)
 	lease.stop()
 	<-lease.done
 
+	other, err := json.Marshal(volumeLeaseRecord{Owner: "node-b", Generation: lease.generation + 1})
+	require.NoError(t, err)
 	leases.kv = &conflictKV{
 		KeyValue: leases.kv,
 		code:     jetstream.JSErrCodeStreamWrongLastSequenceConstant,
-		getErr:   jetstream.ErrKeyNotFound,
+		getEntry: &leaderEntry{key: lease.key, value: other, revision: lease.currentRevision()},
 	}
 
-	assert.False(t, lease.renew(t.Context()), "an entry that is gone cannot show this node is the only writer")
-
+	assert.True(t, lease.renew(t.Context()), "a stale record fenced the holder")
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	assert.True(t, lease.lost, "a missing entry is a lost lease")
+	assert.False(t, lease.lost)
 }
 
 // TestVolumeLease_FencingRule states the rule itself, in one place, because the
@@ -479,7 +527,7 @@ func TestVolumeLease_ValidityIsBoundedBelowTheServerTTL(t *testing.T) {
 		"a renewal that comes due after validity lapses can never confirm one in time")
 	require.Less(t, volumeLeaseCheckInterval, volumeLeaseValidity-volumeLeaseRenewInterval,
 		"validity has to be tested at least once between a missed renewal and the deadline it enforces")
-	require.Equal(t, volumeLeaseTTL, volumeLeaseValidity+volumeLeaseAcquireMargin,
+	require.GreaterOrEqual(t, volumeLeaseTTL, volumeLeaseValidity+volumeLeaseAcquireMargin,
 		"the margin between validity and the server TTL is the whole reason a holder stops before its successor starts")
 }
 
@@ -729,4 +777,128 @@ func TestVolumeLease_UnreachableStoreIsRetryable(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLeaseStoreUnavailable,
 		"a store that cannot answer must be reported as retryable, not as a refusal")
 	assert.NotErrorIs(t, err, errVolumeLeaseHeld)
+}
+
+// TestVolumeLease_OpeningAnOlderBucketRaisesItsTTL: a bucket keeps the TTL it
+// was created with, so the holder raises it in place at startup and never
+// trusts the constant. A TTL an older build writes back is raised at the next.
+func TestVolumeLease_OpeningAnOlderBucketRaisesItsTTL(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	nc, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	_, err = js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: volumeLeaseBucket, TTL: 45 * time.Second, History: 1})
+	require.NoError(t, err)
+
+	_, err = newVolumeLeases(t.Context(), nc, "node-a")
+	require.NoError(t, err)
+	require.Equal(t, volumeLeaseTTL, leaseBucketTTL(t, js), "opening the bucket did not raise its TTL")
+
+	setLeaseBucketTTL(t, js, 45*time.Second)
+	_, err = newVolumeLeases(t.Context(), nc, "node-a")
+	require.NoError(t, err)
+	assert.Equal(t, volumeLeaseTTL, leaseBucketTTL(t, js), "a restart did not raise a TTL written back to 45 s")
+}
+
+func leaseBucketTTL(t *testing.T, js jetstream.JetStream) time.Duration {
+	t.Helper()
+	s, err := js.Stream(t.Context(), volumeLeaseStream)
+	require.NoError(t, err)
+	return s.CachedInfo().Config.MaxAge
+}
+
+func setLeaseBucketTTL(t *testing.T, js jetstream.JetStream, ttl time.Duration) {
+	t.Helper()
+	s, err := js.Stream(t.Context(), volumeLeaseStream)
+	require.NoError(t, err)
+	cfg := s.CachedInfo().Config
+	cfg.MaxAge = ttl
+	_, err = js.UpdateStream(t.Context(), cfg)
+	require.NoError(t, err)
+}
+
+// refusingStreams refuses every stream update, as a server that cannot apply
+// the TTL raise does.
+type refusingStreams struct{ jetstream.JetStream }
+
+func (refusingStreams) UpdateStream(context.Context, jetstream.StreamConfig) (jetstream.Stream, error) {
+	return nil, errors.New("refused")
+}
+
+// TestVolumeLease_AShortBucketTTLFencesTheHolderBeforeTheServerRegrants: the
+// raise is refused and the bucket keeps 30 s, so a holder that kept its 40 s
+// would write for 10 s after the server may give the volume to another node.
+func TestVolumeLease_AShortBucketTTLFencesTheHolderBeforeTheServerRegrants(t *testing.T) {
+	t.Parallel()
+
+	_, natsURL := setupEmbeddedNATS(t)
+	nc, err := nats.Connect(natsURL)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	_, err = js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: volumeLeaseBucket, TTL: 30 * time.Second, History: 1})
+	require.NoError(t, err)
+
+	leases := &volumeLeases{owner: "node-a", held: map[string]*volumeLease{}, streams: refusingStreams{js}}
+	kv, err := js.KeyValue(t.Context(), volumeLeaseBucket)
+	require.NoError(t, err)
+	leases.kv = &leaderReadKV{KeyValue: kv, nc: nc}
+	require.NoError(t, leases.syncTTL(t.Context(), true))
+	require.Equal(t, 30*time.Second, leaseBucketTTL(t, js), "the refused raise changed the bucket")
+	lost := make(chan leaseLossKind, 1)
+	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
+	start := time.Now()
+	clock := &fakeClock{now: start}
+	leases.now = clock.Now
+
+	lease, err := leases.acquire(t.Context(), "vol-shortttl")
+	require.NoError(t, err)
+	stopRenewals(lease)
+	leases.kv = &stalledLeaderKV{KeyValue: leases.kv}
+	leases.kv.(*stalledLeaderKV).stalled.Store(true)
+
+	clock.set(start.Add(30*time.Second - volumeLeaseAcquireMargin - time.Second))
+	require.False(t, lease.expiredLocally(), "the holder gave the lease up before the server's TTL less the margin")
+	require.True(t, lease.renew(t.Context()))
+	clock.set(start.Add(30*time.Second - volumeLeaseAcquireMargin))
+	require.False(t, lease.renew(t.Context()), "the holder kept writing past the bucket's TTL less the margin")
+	select {
+	case kind := <-lost:
+		assert.Equal(t, leaseLostStalled, kind)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease was not surrendered")
+	}
+}
+
+// stalledLeaderKV times out every conditional update while stalled, and
+// stores nothing.
+type stalledLeaderKV struct {
+	jetstream.KeyValue
+
+	stalled atomic.Bool
+}
+
+func (k *stalledLeaderKV) Update(ctx context.Context, key string, value []byte, revision uint64) (uint64, error) {
+	if k.stalled.Load() {
+		return 0, context.DeadlineExceeded
+	}
+	return k.KeyValue.Update(ctx, key, value, revision)
+}
+
+// TestVolumeLease_ValidityNeverPassesTheTTLTheServerReported: a holder that
+// kept writing past the server's own TTL would overlap the next opener.
+func TestVolumeLease_ValidityNeverPassesTheTTLTheServerReported(t *testing.T) {
+	t.Parallel()
+
+	leases := &volumeLeases{}
+	assert.Equal(t, volumeLeaseValidity, leases.validity(), "an unknown TTL leaves the constant")
+	leases.ttl.Store(int64(30 * time.Second))
+	assert.Equal(t, 30*time.Second-volumeLeaseAcquireMargin, leases.validity())
+	leases.ttl.Store(int64(volumeLeaseTTL))
+	assert.Equal(t, volumeLeaseValidity, leases.validity())
 }

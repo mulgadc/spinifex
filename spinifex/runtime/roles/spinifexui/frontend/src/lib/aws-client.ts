@@ -31,6 +31,7 @@ let elbv2Client: ElasticLoadBalancingV2Client | null = null
 let acmClient: ACMClient | null = null
 let iamClient: IAMClient | null = null
 let s3Client: S3Client | null = null
+let s3SingleAttemptClient: S3Client | null = null
 let ecrClient: ECRClient | null = null
 let ecsClient: ECSClient | null = null
 let rdsClient: RDSClient | null = null
@@ -350,7 +351,10 @@ export function getRoute53Client(): Route53Client {
   return route53Client
 }
 
-function newS3Client(requestHandler?: XhrHttpHandler): S3Client {
+function newS3Client(
+  requestHandler?: XhrHttpHandler,
+  maxAttempts?: number,
+): S3Client {
   const credentials = getCredentials()
 
   if (!credentials) {
@@ -367,6 +371,7 @@ function newS3Client(requestHandler?: XhrHttpHandler): S3Client {
     },
     forcePathStyle: true,
     requestHandler,
+    maxAttempts,
   })
 
   // Remove trailing slashes from request paths to fix compatibility with
@@ -406,6 +411,14 @@ export function getS3Client(): S3Client {
   s3Client ??= newS3Client()
 
   return s3Client
+}
+
+// For a write that must not be sent twice: after a 502 from the proxy the
+// write may already be done, and a retry could replace a newer object.
+export function getS3SingleAttemptClient(): S3Client {
+  s3SingleAttemptClient ??= newS3Client(undefined, 1)
+
+  return s3SingleAttemptClient
 }
 
 // A client of its own per upload: XHR reports bytes sent as they go, and the
@@ -558,6 +571,7 @@ export function clearClients(): void {
   acmClient = null
   iamClient = null
   s3Client = null
+  s3SingleAttemptClient = null
   ecrClient = null
   ecsClient = null
   rdsClient = null

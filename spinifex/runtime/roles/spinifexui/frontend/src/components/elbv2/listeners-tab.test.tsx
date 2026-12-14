@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import type { ReactNode } from "react"
+import { type ReactNode, Suspense } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 const mockSend = vi.hoisted(() => vi.fn())
@@ -66,6 +66,40 @@ function seedClient(opts: {
 describe("ListenersTab", () => {
   afterEach(() => {
     mockSend.mockReset()
+  })
+
+  it("requests its listeners and catalogues together", async () => {
+    // The calls never answer: a call that waits for another is never sent.
+    // oxlint-disable-next-line promise/avoid-new -- a call that never answers
+    mockSend.mockImplementation(async () => await new Promise(() => {}))
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <Suspense fallback="Loading">
+        <ListenersTab
+          lbType="application"
+          loadBalancerArn={LB_ARN}
+          vpcId="vpc-aaa"
+        />
+      </Suspense>,
+      { wrapper: createWrapper(queryClient) },
+    )
+
+    await waitFor(() => {
+      expect(
+        mockSend.mock.calls.map(([command]) =>
+          String(command.constructor.name),
+        ),
+      ).toStrictEqual([
+        "DescribeListenersCommand",
+        "DescribeTargetGroupsCommand",
+        "ListCertificatesCommand",
+        "DescribeSSLPoliciesCommand",
+      ])
+    })
   })
 
   it("renders empty state when no listeners", () => {

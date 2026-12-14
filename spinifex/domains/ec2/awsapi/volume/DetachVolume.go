@@ -55,7 +55,10 @@ func DetachVolume(ctx context.Context, input *ec2.DetachVolumeInput, natsConn *n
 		}, accountID)
 		if err != nil {
 			slog.ErrorContext(ctx, "DetachVolume: failed to describe volume", "volumeId", volumeID, "err", err)
-			return output, errors.New(awserrors.ErrorInvalidVolumeNotFound)
+			if _, ok := awserrors.ResolveErrorCode(err); ok {
+				return output, err
+			}
+			return output, errors.New(awserrors.ErrorServerInternal)
 		}
 		if len(descOutput.Volumes) == 0 {
 			return output, errors.New(awserrors.ErrorInvalidVolumeNotFound)
@@ -76,7 +79,11 @@ func DetachVolume(ctx context.Context, input *ec2.DetachVolumeInput, natsConn *n
 
 	// The shared record decides: a stopped instance has no QMP to unplug from,
 	// so its record is edited first and the volume released after.
-	if isStoppedInstance(ctx, instanceID, natsConn, accountID) {
+	stopped, err := isStoppedInstance(ctx, instanceID, natsConn, accountID)
+	if err != nil {
+		return output, err
+	}
+	if stopped {
 		return detachFromStopped(ctx, natsConn, accountID, volumeID, instanceID, device)
 	}
 

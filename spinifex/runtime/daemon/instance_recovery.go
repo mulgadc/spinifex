@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	ec2placementgroup "github.com/mulgadc/spinifex/spinifex/domains/ec2/placementgroup"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
@@ -40,9 +41,9 @@ const recoverySettleWindow = 5 * time.Minute
 
 // recoveryVolumelessPasses is how many consecutive stale passes a candidate
 // without a volume needs. No lease holds such a guest back, so the wait is what
-// gives its owner time to stop it first: the earliest claim is four passes
-// after NodeStaleAfter, well after isolationFenceAfter.
-const recoveryVolumelessPasses = 5
+// gives its owner time to stop it first: the earliest claim is nine passes
+// after NodeStaleAfter, after isolationFenceAfter and the skew margin.
+const recoveryVolumelessPasses = 10
 
 // recoveryVolumelessDelay is that earliest claim measured from the owner's last
 // heartbeat. The claim checks it against the heartbeat itself, so passes
@@ -72,8 +73,8 @@ const (
 // something: the node this instance was taken from still holds its volume
 // lease, and will stop holding it within a TTL. Retrying that on the general
 // backoff would spend minutes waiting for something already over, so it is
-// faster and it is capped near two TTLs — past which the cause is no longer the
-// one being waited for, and the attempt budget should be spent finding out.
+// faster and it is capped below one TTL, so a retry follows the old lease's
+// expiry by less than the cap rather than by a doubling of it.
 const (
 	recoveryLeaseBackoffBase = 15 * time.Second
 	recoveryLeaseBackoffMax  = 90 * time.Second
@@ -168,6 +169,12 @@ type instanceRecovery struct {
 	staleOwner  map[string]string
 	staleBeat   map[string]time.Time
 	backoff     map[string]recoveryBackoff
+}
+
+// confirmStale checks with the stream leader that node's heartbeat is still at
+// rev, the stale one a claim is about to act on.
+func (r *instanceRecovery) confirmStale(ctx context.Context, node string, rev uint64) error {
+	return r.daemon.jsManager.ConfirmHeartbeatUnchanged(ctx, node, rev)
 }
 
 // recoveryBackoff is how long this node has agreed to leave an instance alone
@@ -474,9 +481,18 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	// after the record. A guest without a volume also needs its planned delay.
 	volumeless := len(candidate.record.Status.EBSRequests) == 0
 	ownerStale := func() bool {
-		state, beat := r.liveness.Read(ctx, candidate.from)
+		state, beat, rev := r.liveness.Read(ctx, candidate.from)
 		if state == instancecache.NodeStale && (!volumeless || time.Since(beat) >= recoveryVolumelessDelay) {
-			return true
+			// A deposed or lagging server can answer with an old beat. Only a
+			// quorum leader stores this check, and only if no beat came after.
+			err := r.confirmStale(ctx, candidate.from, rev)
+			if err == nil {
+				return true
+			}
+			slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner's stale heartbeat could not be confirmed",
+				"instanceId", id, "from", candidate.from, "err", err)
+			delete(r.staleOnce, id)
+			return false
 		}
 		slog.InfoContext(ctx, "Instance recovery skipped a claim: the owner is no longer stale",
 			"instanceId", id, "from", candidate.from)
@@ -524,6 +540,8 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 	delete(r.staleOnce, id)
 	delete(r.backoff, id)
 
+	r.followPlacementGroup(ctx, instance)
+
 	// The guest is running here and the cloud underneath still delivers its
 	// public address to the node that died, so this is the last thing between a
 	// recovered instance and a reachable one. It runs in line rather than waiting
@@ -533,6 +551,41 @@ func (r *instanceRecovery) attempt(ctx context.Context, candidate recoveryCandid
 
 	slog.InfoContext(ctx, "Recovered an instance onto this node",
 		"instanceId", id, "from", candidate.from, "node", r.daemon.node)
+}
+
+// followPlacementGroup moves a recovered instance in its placement group record
+// to this node, so the spread rule and a later terminate name the node it runs
+// on. A move that fails leaves the record and the instance on the old node.
+func (r *instanceRecovery) followPlacementGroup(ctx context.Context, instance *vm.VM) {
+	groups := r.daemon.placementGroupService
+	if groups == nil {
+		return
+	}
+	var group, recorded, accountID string
+	r.daemon.vmMgr.Inspect(instance, func(v *vm.VM) {
+		group, recorded, accountID = v.PlacementGroupName, v.PlacementGroupNode, v.AccountID
+	})
+	if group == "" || recorded == r.daemon.node {
+		return
+	}
+
+	if err := groups.MoveInstance(ctx, &ec2placementgroup.MoveInstanceInput{
+		GroupName:  group,
+		FromNode:   recorded,
+		ToNode:     r.daemon.node,
+		InstanceID: instance.ID,
+	}, accountID); err != nil {
+		slog.ErrorContext(ctx, "Instance recovery could not move the instance in its placement group",
+			"instanceId", instance.ID, "groupName", group, "from", recorded, "err", err)
+		return
+	}
+	if _, err := r.daemon.vmMgr.UpdateAndPersist(instance.ID, func(v *vm.VM) bool {
+		v.PlacementGroupNode = r.daemon.node
+		return true
+	}); err != nil {
+		slog.WarnContext(ctx, "Instance recovery could not persist the placement group node",
+			"instanceId", instance.ID, "err", err)
+	}
 }
 
 // abandon stops trying and leaves the instance stopped with the reason it

@@ -17,6 +17,30 @@ import { getEcsClient } from "@/lib/aws-client"
 const CLUSTER_STALE_TIME = 30_000
 const TASK_STALE_TIME = 15_000
 
+// AWS refuses a describe call with more items than these.
+const DESCRIBE_CLUSTERS_MAX = 100
+const DESCRIBE_SERVICES_MAX = 10
+const DESCRIBE_TASKS_MAX = 100
+
+// describeInBatches sends one describe call per batch of at most size items, in
+// sequence so a large cluster does not burst the API, and keeps list order.
+export async function describeInBatches<T>(
+  items: string[],
+  size: number,
+  describe: (batch: string[]) => Promise<T[] | undefined>,
+): Promise<T[]> {
+  const out: T[] = []
+
+  for (let i = 0; i < items.length; i += size) {
+    // oxlint-disable-next-line no-await-in-loop -- one batch at a time keeps a large cluster under the API burst quota
+    const described = await describe(items.slice(i, i + size))
+
+    out.push(...(described ?? []))
+  }
+
+  return out
+}
+
 // ecsClustersQueryOptions lists cluster ARNs then describes them so the list can
 // render names and status in one query. ListClusters returns ARNs only.
 export const ecsClustersQueryOptions = queryOptions({
@@ -29,15 +53,17 @@ export const ecsClustersQueryOptions = queryOptions({
       clusterArns.push(...(page.clusterArns ?? []))
     }
 
-    if (clusterArns.length === 0) {
-      return []
-    }
+    return await describeInBatches(
+      clusterArns,
+      DESCRIBE_CLUSTERS_MAX,
+      async (clusters) => {
+        const described = await client.send(
+          new DescribeClustersCommand({ clusters }),
+        )
 
-    const described = await client.send(
-      new DescribeClustersCommand({ clusters: clusterArns }),
+        return described.clusters
+      },
     )
-
-    return described.clusters ?? []
   },
   staleTime: CLUSTER_STALE_TIME,
 })
@@ -73,18 +99,17 @@ export const ecsServicesQueryOptions = (clusterName: string) =>
         serviceArns.push(...(page.serviceArns ?? []))
       }
 
-      if (serviceArns.length === 0) {
-        return []
-      }
+      return await describeInBatches(
+        serviceArns,
+        DESCRIBE_SERVICES_MAX,
+        async (services) => {
+          const described = await client.send(
+            new DescribeServicesCommand({ cluster: clusterName, services }),
+          )
 
-      const described = await client.send(
-        new DescribeServicesCommand({
-          cluster: clusterName,
-          services: serviceArns,
-        }),
+          return described.services
+        },
       )
-
-      return described.services ?? []
     },
     staleTime: CLUSTER_STALE_TIME,
   })
@@ -104,15 +129,17 @@ export const ecsTasksQueryOptions = (clusterName: string) =>
         taskArns.push(...(page.taskArns ?? []))
       }
 
-      if (taskArns.length === 0) {
-        return []
-      }
+      return await describeInBatches(
+        taskArns,
+        DESCRIBE_TASKS_MAX,
+        async (tasks) => {
+          const described = await client.send(
+            new DescribeTasksCommand({ cluster: clusterName, tasks }),
+          )
 
-      const described = await client.send(
-        new DescribeTasksCommand({ cluster: clusterName, tasks: taskArns }),
+          return described.tasks
+        },
       )
-
-      return described.tasks ?? []
     },
     staleTime: TASK_STALE_TIME,
   })

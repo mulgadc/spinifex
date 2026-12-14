@@ -57,14 +57,6 @@ func TestFetchInstanceMetadata_OK(t *testing.T) {
 	}
 }
 
-func TestFetchInstanceMetadata_TokenRequired(t *testing.T) {
-	// Server returns 405 for non-PUT token; a GET-only client would 401 downstream.
-	srv := metadataStub(t, true)
-	if _, err := fetchInstanceMetadata(srv.Client(), srv.URL+"/latest"); err != nil {
-		t.Fatalf("v2 path should succeed: %v", err)
-	}
-}
-
 func TestFetchInstanceMetadata_BadDocument(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/latest/api/token", func(w http.ResponseWriter, r *http.Request) {

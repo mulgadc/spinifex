@@ -86,7 +86,7 @@ func TestS4_FencedGuestIsKilledWithoutAGracefulShutdown(t *testing.T) {
 		"ADR-0007:S4: the fenced guest's QEMU (pid %d) survived its teardown", pid)
 	assert.Zero(t, qmpCalls("system_powerdown"),
 		"ADR-0007:S4: a fenced guest has no disk to flush, so it must not be asked to power down")
-	_, perr := hostprocess.ReadPidFile(instance.ID)
+	_, perr := hostprocess.ReadGuestPid(instance.ID)
 	assert.Error(t, perr, "a SIGKILLed QEMU never removes its own PID file, so the fence must")
 	t.Logf("fenced guest torn down in %s", took)
 }

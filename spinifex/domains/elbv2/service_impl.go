@@ -36,6 +36,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -699,7 +700,7 @@ func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalan
 		if _, ok := tgByArn[tgArn]; ok {
 			return
 		}
-		tg, tgErr := s.store.GetTargetGroupByArn(ctx, tgArn)
+		tg, tgErr := s.store.replicaReads().GetTargetGroupByArn(ctx, tgArn)
 		if tgErr != nil || tg == nil {
 			slog.DebugContext(ctx, "updateStoredConfig: target group not found", "tgArn", tgArn)
 			return
@@ -805,7 +806,7 @@ func (s *ELBv2ServiceImpl) reRenderForTargetGroups(ctx context.Context, tgIDs []
 		if !uses {
 			continue
 		}
-		lb, err := s.store.GetLoadBalancer(ctx, listed.LoadBalancerID)
+		lb, err := s.store.replicaReads().GetLoadBalancer(ctx, listed.LoadBalancerID)
 		if err != nil || lb == nil {
 			slog.ErrorContext(ctx, "reRenderForTargetGroups: failed to re-read load balancer", "lbId", listed.LoadBalancerID, "err", err)
 			continue
@@ -884,9 +885,16 @@ func (s *ELBv2ServiceImpl) validateListenerCerts(ctx context.Context, certs []Li
 		return nil
 	}
 	for _, c := range certs {
-		if _, err := s.resolveCertPEM(ctx, c.CertificateArn, accountID); err != nil {
+		_, err := s.resolveCertPEM(ctx, c.CertificateArn, accountID)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errCertNoMaterial) || errors.Is(err, jetstream.ErrInvalidKey) ||
+			err.Error() == awserrors.ErrorELBv2CertificateNotFound {
 			return errors.New(awserrors.ErrorELBv2CertificateNotFound)
 		}
+		slog.ErrorContext(ctx, "validateListenerCerts: read certificate failed", "certArn", c.CertificateArn, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
 	}
 	return nil
 }
@@ -946,7 +954,7 @@ func (s *ELBv2ServiceImpl) updateStoredConfigForTargetGroup(ctx context.Context,
 	}
 
 	for lbArn := range lbArns {
-		lb, lbErr := s.store.GetLoadBalancerByArn(ctx, lbArn)
+		lb, lbErr := s.store.replicaReads().GetLoadBalancerByArn(ctx, lbArn)
 		if lbErr != nil || lb == nil {
 			continue
 		}
@@ -985,7 +993,7 @@ func (s *ELBv2ServiceImpl) UpdateStoredConfigForCert(ctx context.Context, certAr
 	}
 
 	for lbArn := range lbArns {
-		lb, lbErr := s.store.GetLoadBalancerByArn(ctx, lbArn)
+		lb, lbErr := s.store.replicaReads().GetLoadBalancerByArn(ctx, lbArn)
 		if lbErr != nil || lb == nil {
 			continue
 		}
@@ -3241,7 +3249,7 @@ func (s *ELBv2ServiceImpl) DeleteListener(ctx context.Context, input *elbv2.Dele
 	}
 
 	// Reload or stop HAProxy after listener removal
-	lb, lbErr := s.store.GetLoadBalancerByArn(ctx, listener.LoadBalancerArn)
+	lb, lbErr := s.store.replicaReads().GetLoadBalancerByArn(ctx, listener.LoadBalancerArn)
 	if lbErr == nil && lb != nil {
 		// Close the listener port on the NLB's managed front-end SG.
 		if lb.Type == LoadBalancerTypeNetwork && lb.NLBManagedSGID != "" && s.VPCService != nil {

@@ -101,7 +101,7 @@ A missing root volume fails the start with the same `InvalidParameterValue` answ
 
 ## Modify Instance Attributes
 
-Change instance type, user data, or termination protection. Instance type and user data require the instance to be **stopped** first.
+Change instance type, user data, termination protection or security groups. Instance type and user data require the instance to be **stopped** first.
 
 ### Change Instance Type
 
@@ -121,6 +121,16 @@ aws ec2 start-instances --instance-ids $INSTANCE_ID
 aws ec2 modify-instance-attribute \
   --instance-id $INSTANCE_ID \
   --disable-api-termination
+```
+
+### Security Groups
+
+The list replaces all the security groups of the instance. Each group must be in the VPC of the instance. The change applies to a running or stopped instance without a restart. An instance with more than one network interface is rejected with `InvalidInstanceID`: use `modify-network-interface-attribute --groups` on each interface.
+
+```bash
+aws ec2 modify-instance-attribute \
+  --instance-id $INSTANCE_ID \
+  --groups $DEFAULT_SG_ID $NEW_SG_ID
 ```
 
 ## Instance Metadata Options

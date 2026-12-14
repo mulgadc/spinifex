@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries } from "@tanstack/react-query"
 import { useState } from "react"
 import {
   type DeepPartialSkipArrayKey,
@@ -46,11 +46,10 @@ interface CreateVpcEndpointPageProps {
 }
 
 export function CreateVpcEndpointPage({ onClose }: CreateVpcEndpointPageProps) {
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
-
-  const { data: servicesData } = useSuspenseQuery(
-    ec2GatewayEndpointServicesQueryOptions,
-  )
+  const [{ data: vpcsData }, { data: servicesData }] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [ec2VpcsQueryOptions, ec2GatewayEndpointServicesQueryOptions],
+  })
 
   const createMutation = useCreateVpcEndpoint()
   const vpcs = vpcsData.Vpcs ?? []

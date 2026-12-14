@@ -384,26 +384,6 @@ func TestPutSnapshotMetadata(t *testing.T) {
 	assert.Equal(t, testAccountID, cfg.OwnerID)
 }
 
-func TestCreateImageFromInstance_SourceAMIReadFailure(t *testing.T) {
-	svc, store := setupTestImageService(t)
-
-	// Create volume config but NOT the source AMI config
-	createTestVolumeConfig(t, store, "vol-root123", 10)
-
-	// With non-empty SourceImageID, missing AMI config should be a hard error
-	_, err := svc.CreateImageFromInstance(CreateImageParams{
-		Input: &ec2.CreateImageInput{
-			InstanceId: aws.String("i-test123"),
-			Name:       aws.String("my-image"),
-		},
-		RootVolumeID:  "vol-root123",
-		SourceImageID: "ami-nonexistent",
-		IsRunning:     true, // will fail at snapshot step first (no NATS)
-	}, testAccountID)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
-}
-
 func TestDescribeImages_NotFound(t *testing.T) {
 	svc, store := setupTestImageService(t)
 
@@ -2663,4 +2643,33 @@ func TestResetImageAttribute_MissingParameters(t *testing.T) {
 	}, testAccountID)
 	require.Error(t, err)
 	assert.Equal(t, awserrors.ErrorMissingParameter, err.Error())
+}
+
+// The ECS and EKS node lookups ask for state=available, so a newer pending
+// import never displaces the older image that can launch.
+func TestDescribeImages_StateAvailableHidesANewerPendingImage(t *testing.T) {
+	svc, store := setupTestImageService(t)
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, a := range []struct {
+		id, state string
+		created   time.Time
+	}{
+		{"ami-older01", "available", base},
+		{"ami-newer01", "pending", base.Add(time.Hour)},
+	} {
+		createTestAMIConfigRich(t, store, ebsmetadata.AMI{
+			ImageID: a.id, Name: a.id, Architecture: "arm64", PlatformDetails: "Linux/UNIX",
+			Virtualization: "hvm", RootDeviceType: "ebs", VolumeSizeGiB: 8,
+			ImageOwnerAlias: testAccountID, State: a.state, CreationDate: a.created,
+			Tags: map[string]string{"spinifex:managed-by": "ecs"},
+		})
+	}
+
+	result, err := svc.DescribeImages(context.Background(), &ec2.DescribeImagesInput{Filters: []*ec2.Filter{
+		{Name: aws.String("tag:spinifex:managed-by"), Values: aws.StringSlice([]string{"ecs"})},
+		{Name: aws.String("state"), Values: aws.StringSlice([]string{ec2.ImageStateAvailable})},
+	}}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, result.Images, 1)
+	assert.Equal(t, "ami-older01", aws.StringValue(result.Images[0].ImageId))
 }

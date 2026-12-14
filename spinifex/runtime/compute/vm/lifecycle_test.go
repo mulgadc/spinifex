@@ -18,6 +18,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/gpu"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
+	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -1280,7 +1281,7 @@ func startWorkingQMPListener(t *testing.T) (string, func()) {
 					if err := dec.Decode(&cmd); err != nil {
 						return
 					}
-					if _, err := c.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+					if _, err := c.Write(qmpEmptyReply(cmd["id"])); err != nil {
 						return
 					}
 				}
@@ -1400,7 +1401,7 @@ func serveSingleClientQMPConn(conn net.Conn) {
 		if err := dec.Decode(&cmd); err != nil {
 			return
 		}
-		if _, err := conn.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+		if _, err := conn.Write(qmpEmptyReply(cmd["id"])); err != nil {
 			return
 		}
 	}
@@ -1525,19 +1526,6 @@ func TestQMPGreetingTimeoutAddsBothCosts(t *testing.T) {
 		"the cap has to clear both floors together, or it clips a guest before either cost has been waited out")
 }
 
-// TestRemoveStaleQMPSocket covers the SIGKILL-leftover unlink: a stale socket
-// inode is removed, and a missing file is a no-op (not an error).
-func TestRemoveStaleQMPSocket(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "qmp-i-stale.sock")
-	require.NoError(t, os.WriteFile(path, nil, 0o600))
-
-	require.NoError(t, removeStaleQMPSocket(path))
-	_, statErr := os.Stat(path)
-	assert.True(t, os.IsNotExist(statErr), "stale socket inode must be unlinked")
-
-	require.NoError(t, removeStaleQMPSocket(path), "a missing socket is a no-op")
-}
-
 // TestIsTransientDialError pins which connect failures the QMP dial retries: a
 // listener-not-up-yet (refused), a socket briefly absent (enoent), or a peer
 // resetting mid-greeting (reset/broken pipe from a QEMU still initialising) are
@@ -1568,7 +1556,7 @@ func serveQMPConn(c net.Conn) {
 		if err := dec.Decode(&cmd); err != nil {
 			return
 		}
-		if _, err := c.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+		if _, err := c.Write(qmpEmptyReply(cmd["id"])); err != nil {
 			return
 		}
 	}
@@ -1678,16 +1666,15 @@ func startRecordingQMPListener(t *testing.T) (string, func(string) int) {
 				}
 				dec := json.NewDecoder(c)
 				for {
-					var cmd struct {
-						Execute string `json:"execute"`
-					}
+					var cmd map[string]any
 					if err := dec.Decode(&cmd); err != nil {
 						return
 					}
 					mu.Lock()
-					seen[cmd.Execute]++
+					execute, _ := cmd["execute"].(string)
+					seen[execute]++
 					mu.Unlock()
-					if _, err := c.Write([]byte(`{"return":{}}` + "\n")); err != nil {
+					if _, err := c.Write(qmpEmptyReply(cmd["id"])); err != nil {
 						return
 					}
 				}
@@ -1938,14 +1925,14 @@ func TestDirectBootLaunchConfig_Rejects(t *testing.T) {
 			wantErr:  "vol-both",
 		},
 		{
-			name: "non-microvm base",
+			name: "base that is not direct-boot",
 			base: func() Config {
 				c := directBootBase()
 				c.MachineType = "q35"
 				return c
 			},
 			requests: []EBSRequest{{Name: "vol-data-a", NBDURI: "nbd:unix:/tmp/data-a.sock"}},
-			wantErr:  "microvm",
+			wantErr:  "direct-boot base",
 		},
 	}
 	for _, tt := range tests {
@@ -1988,6 +1975,18 @@ echo $$ >"$pidfile"
 # and test cleanup removes its directory.
 while [ -e "$qmp" ]; do sleep 0.05; done
 `
+
+// endFakeQEMU ends the guest's fake QEMU, as a reboot ends the old process
+// before it starts the new one.
+func endFakeQEMU(t *testing.T, id string) {
+	t.Helper()
+	pid, err := hostprocess.ReadGuestPid(id)
+	require.NoError(t, err)
+	qmp, err := hostprocess.GuestSocket(id, "qmp-")
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(qmp))
+	require.Eventually(t, func() bool { return hostprocess.ProcessExited(pid) }, 5*time.Second, 10*time.Millisecond)
+}
 
 // withFakeQEMU points QEMU resolution at fakeQEMUScript and returns a reader
 // for the argv of every launch so far.
@@ -2083,6 +2082,7 @@ func TestStartQEMU_DirectBoot_LaunchesMountedDataVolumeWithoutSavingIt(t *testin
 
 	// A later launch from the same saved base, after the volume was remounted
 	// on a different endpoint.
+	endFakeQEMU(t, instance.ID)
 	instance.EBSRequests.Requests[0].NBDURI = second
 	require.NoError(t, m.startQEMU(instance))
 
@@ -2373,4 +2373,26 @@ func TestStartQEMU_PrimaryNICUnchangedForIPsecOff(t *testing.T) {
 		assert.Equal(t, wantNetdev, netdev, "vcpus=%d", vcpus)
 		assert.Equal(t, wantDevice, device, "vcpus=%d", vcpus)
 	}
+}
+
+// On arm64 the direct-boot machine is virt. Its data volume renders as on
+// microvm with pcie=on: virtio-blk-pci on the default bus, no hot-plug port.
+func TestDirectBootLaunchConfig_VirtRendersDataVolumeAsMicrovmPCIe(t *testing.T) {
+	requests := []EBSRequest{{Name: "vol-data-a", NBDURI: "nbd:unix:/tmp/data-a.sock"}}
+
+	microvm := directBootBase()
+	microvm.MachineType = MicroVMMachineType()
+	want, err := directBootLaunchConfig(microvm, requests, 2)
+	require.NoError(t, err)
+
+	virt := directBootBase()
+	virt.MachineType = VirtMachineType
+	got, err := directBootLaunchConfig(virt, requests, 2)
+	require.NoError(t, err)
+
+	assert.Equal(t, want.Devices, got.Devices)
+	assert.Equal(t, want.Blockdevs, got.Blockdevs)
+	assert.Contains(t, got.Devices[len(got.Devices)-1].Value, "virtio-blk-pci")
+	assert.NotContains(t, got.Devices[len(got.Devices)-1].Value, "bus=")
+	assert.Zero(t, requests[0].HotplugPort)
 }

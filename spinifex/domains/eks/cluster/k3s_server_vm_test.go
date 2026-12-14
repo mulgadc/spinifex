@@ -797,9 +797,12 @@ func TestLaunchK3sServerVM_AMIFilterShape(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ami.describeCalls, 1)
 	filters := ami.describeCalls[0].Filters
-	require.Len(t, filters, 1)
+	require.Len(t, filters, 2)
 	assert.Equal(t, "tag:"+tags.ManagedByKey, aws.StringValue(filters[0].Name))
 	assert.Equal(t, []string{tags.ManagedByEKS}, aws.StringValueSlice(filters[0].Values))
+	// A pending import cannot launch, so only available images are asked for.
+	assert.Equal(t, "state", aws.StringValue(filters[1].Name))
+	assert.Equal(t, []string{ec2.ImageStateAvailable}, aws.StringValueSlice(filters[1].Values))
 }
 
 func TestTerminateK3sServerVM_BothNoopOnEmpty(t *testing.T) {
@@ -907,17 +910,18 @@ func TestLookupEKSGPUNodeAMI_SelectsGPUTaggedAMI(t *testing.T) {
 		Images: []*ec2.Image{gpuAMIImage("ami-gpu-001", "2026-06-01T00:00:00.000Z", tags.GPUVendorNVIDIA)},
 	}}
 
-	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA)
+	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA, "")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-gpu-001", got)
 
 	require.Len(t, ami.describeCalls, 1)
 	filters := ami.describeCalls[0].Filters
-	require.Len(t, filters, 2)
+	require.Len(t, filters, 3)
 	assert.Equal(t, "tag:"+tags.ManagedByKey, aws.StringValue(filters[0].Name))
 	assert.Equal(t, []string{tags.ManagedByEKS}, aws.StringValueSlice(filters[0].Values))
 	assert.Equal(t, "tag:"+tags.GPUVendorKey, aws.StringValue(filters[1].Name))
 	assert.Equal(t, []string{tags.GPUVendorNVIDIA}, aws.StringValueSlice(filters[1].Values))
+	assert.Equal(t, "state", aws.StringValue(filters[2].Name))
 }
 
 func TestLookupEKSGPUNodeAMI_NoGPUAMINoFallback(t *testing.T) {
@@ -926,7 +930,7 @@ func TestLookupEKSGPUNodeAMI_NoGPUAMINoFallback(t *testing.T) {
 	// fall back to the driverless image.
 	ami := &fakeK3sAMI{describeOut: &ec2.DescribeImagesOutput{}}
 
-	_, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA)
+	_, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA, "")
 	require.ErrorIs(t, err, ErrEKSGPUNodeAMINotFound)
 	assert.Contains(t, err.Error(), "gpu-vendor=nvidia")
 }
@@ -941,7 +945,7 @@ func TestLookupEKSGPUNodeAMI_NewestCreationDateWins(t *testing.T) {
 		},
 	}}
 
-	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA)
+	got, err := lookupEKSGPUNodeAMI(context.Background(), ami, "000000000000", tags.GPUVendorNVIDIA, "")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-gpu-new", got)
 }
@@ -957,7 +961,7 @@ func TestLookupEKSServerAMI_NewestCreationDateWins(t *testing.T) {
 		},
 	}}
 
-	got, err := lookupEKSServerAMI(context.Background(), ami, "000000000000")
+	got, err := lookupEKSServerAMI(context.Background(), ami, "000000000000", "x86_64")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-new", got)
 }
@@ -976,7 +980,7 @@ func TestLookupEKSServerAMI_ExcludesGPUTaggedAMI(t *testing.T) {
 		},
 	}}
 
-	got, err := lookupEKSServerAMI(context.Background(), ami, "000000000000")
+	got, err := lookupEKSServerAMI(context.Background(), ami, "000000000000", "x86_64")
 	require.NoError(t, err)
 	assert.Equal(t, "ami-plain", got, "newer gpu-vendor-tagged AMI must not hijack the plain lookup")
 }

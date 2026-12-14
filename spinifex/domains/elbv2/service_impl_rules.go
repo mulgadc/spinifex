@@ -376,7 +376,7 @@ func (s *ELBv2ServiceImpl) SetRulePriorities(ctx context.Context, input *elbv2.S
 		updated = append(updated, ruleRecordToSDK(&next))
 	}
 
-	listener, err := s.store.GetListenerByArn(ctx, listenerArn)
+	listener, err := s.store.replicaReads().GetListenerByArn(ctx, listenerArn)
 	if err == nil && listener != nil {
 		if err := s.reloadListenerLB(ctx, listener); err != nil {
 			return nil, err
@@ -391,7 +391,7 @@ func (s *ELBv2ServiceImpl) SetRulePriorities(ctx context.Context, input *elbv2.S
 // reloadListenerLB resolves the load balancer that owns the listener and
 // regenerates its HAProxy config.
 func (s *ELBv2ServiceImpl) reloadListenerLB(ctx context.Context, listener *ListenerRecord) error {
-	lb, err := s.store.GetLoadBalancerByArn(ctx, listener.LoadBalancerArn)
+	lb, err := s.store.replicaReads().GetLoadBalancerByArn(ctx, listener.LoadBalancerArn)
 	if err != nil {
 		slog.ErrorContext(ctx, "rule reload: failed to get LB", "arn", listener.LoadBalancerArn, "err", err)
 		return errors.New(awserrors.ErrorServerInternal)

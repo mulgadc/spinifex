@@ -26,6 +26,7 @@ import (
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
 	ec2awsapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 	operatoradmin "github.com/mulgadc/spinifex/spinifex/operator/admin"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/clusterready"
@@ -128,6 +129,20 @@ type Gateway struct {
 	// Config is the pipeline.Config SetupRoutes was built from, exposed so
 	// tests can inspect or further wire fields StartGateway did not set.
 	Config *pipeline.Config
+
+	iam         *iamdomain.IAMServiceImpl
+	sts         *stsdomain.STSServiceImpl
+	clusterOIDC *ekscluster.OIDCJWKSReader
+}
+
+// UseExternalOIDC replaces the external OIDC resolver of IAM and STS, so a
+// test can route provider hosts to local fixtures. localHosts are the
+// platform hosts of the local EKS namespace. Call it before requests.
+func (gw *Gateway) UseExternalOIDC(cfg oidcdiscovery.Config, localHosts []string, maxInFlight int) {
+	local := iamdomain.LocalOIDC{Clusters: gw.clusterOIDC, Hosts: localHosts}
+	resolver := oidcdiscovery.New(cfg)
+	gw.iam.SetOIDCIssuers(local, resolver)
+	gw.sts.SetExternalOIDC(local, resolver, maxInFlight)
 }
 
 // Option customises a Gateway's pipeline.Config before SetupRoutes builds the
@@ -179,8 +194,14 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 	iamSvc, err := iamdomain.NewIAMServiceWithRetry(t.Context(), nc, masterKey)
 	require.NoError(t, err)
 
-	stsSvc, err := stsdomain.NewSTSServiceImpl(t.Context(), nc, iamSvc, masterKey, ekscluster.NewOIDCJWKSReader(js))
+	clusterOIDC := ekscluster.NewOIDCJWKSReader(js)
+	stsSvc, err := stsdomain.NewSTSServiceImpl(t.Context(), nc, iamSvc, masterKey, clusterOIDC)
 	require.NoError(t, err)
+
+	// External OIDC is wired as runtime/roles/awsgw wires it.
+	externalOIDC := oidcdiscovery.New(oidcdiscovery.Config{})
+	iamSvc.SetOIDCIssuers(iamdomain.LocalOIDC{Clusters: clusterOIDC}, externalOIDC)
+	stsSvc.SetExternalOIDC(iamdomain.LocalOIDC{Clusters: clusterOIDC}, externalOIDC, 0)
 
 	encryptedSecret, err := iamdomain.EncryptSecret(testSecretAccessKey, masterKey)
 	require.NoError(t, err)
@@ -301,10 +322,13 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 	t.Cleanup(srv.Close)
 
 	gw := &Gateway{
-		Server:    srv,
-		NATSConn:  nc,
-		AccountID: awsidentifiers.GlobalAccountID,
-		Config:    cfg,
+		Server:      srv,
+		NATSConn:    nc,
+		AccountID:   awsidentifiers.GlobalAccountID,
+		Config:      cfg,
+		iam:         iamSvc,
+		sts:         stsSvc,
+		clusterOIDC: clusterOIDC,
 	}
 
 	nodeReply, err := json.Marshal(clusterv1.NodeDiscoverResponse{Node: "integration-test-node"})

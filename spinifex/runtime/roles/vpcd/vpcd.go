@@ -712,6 +712,9 @@ func launchService(cfg *Config) error {
 		NexthopSeed: func(ctx context.Context, lrpName, nexthopIP string) error {
 			return host.SeedNexthopMAC(ctx, host.NewExecRunner(), cfg.OVNNBAddr, lrpName, nexthopIP)
 		},
+		NexthopClear: func(ctx context.Context, lrpName string) error {
+			return host.ClearNexthopMAC(ctx, host.NewExecRunner(), cfg.OVNNBAddr, lrpName)
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("construct IGW manager: %w", err)

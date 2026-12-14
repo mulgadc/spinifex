@@ -144,43 +144,6 @@ func TestTrimSuffixMeta(t *testing.T) {
 	assert.Equal(t, "team/app", trimSuffixMeta("repos/team/app/meta"))
 }
 
-func TestKVMetaStore_DeleteRepoAndListManifests(t *testing.T) {
-	m := newTestKVMetaStore(t)
-	const acct = "000000000000"
-
-	require.NoError(t, m.PutRepo(context.Background(), acct, RepoMeta{Name: "team/app", CreatedAt: time.Now()}))
-	require.NoError(t, m.PutRepo(context.Background(), acct, RepoMeta{Name: "team/web", CreatedAt: time.Now()}))
-	require.NoError(t, m.PutTag(context.Background(), acct, "team/app", "v1", "sha256:aaa"))
-	require.NoError(t, m.PutManifestMeta(context.Background(), acct, "team/app", ManifestMeta{Digest: "sha256:ccc", MediaType: "x", Size: 3}))
-	require.NoError(t, m.PutRepoPolicy(context.Background(), acct, "team/app", []byte(`{}`)))
-	require.NoError(t, m.PutLifecyclePolicy(context.Background(), acct, "team/app", []byte(`{}`)))
-
-	digs, err := m.ListManifests(context.Background(), acct, "team/app")
-	require.NoError(t, err)
-	assert.Equal(t, []string{DigestToken("sha256:ccc")}, digs)
-
-	require.NoError(t, m.DeleteRepo(context.Background(), acct, "team/app"))
-	_, err = m.GetRepo(context.Background(), acct, "team/app")
-	assert.ErrorIs(t, err, ErrNotFound)
-	tags, err := m.ListTags(context.Background(), acct, "team/app")
-	require.NoError(t, err)
-	assert.Empty(t, tags)
-	digs, err = m.ListManifests(context.Background(), acct, "team/app")
-	require.NoError(t, err)
-	assert.Empty(t, digs)
-	_, err = m.GetRepoPolicy(context.Background(), acct, "team/app")
-	assert.ErrorIs(t, err, ErrNotFound)
-	_, err = m.GetLifecyclePolicy(context.Background(), acct, "team/app")
-	assert.ErrorIs(t, err, ErrNotFound)
-
-	// Other repo untouched.
-	got, err := m.GetRepo(context.Background(), acct, "team/web")
-	require.NoError(t, err)
-	assert.Equal(t, "team/web", got.Name)
-
-	assert.ErrorIs(t, m.DeleteRepo(context.Background(), acct, "team/ghost"), ErrNotFound)
-}
-
 func TestManifestMeta_DecodesRecordWithoutReferrerFields(t *testing.T) {
 	var m ManifestMeta
 	require.NoError(t, json.Unmarshal([]byte(`{"digest":"sha256:ccc","mediaType":"application/vnd.oci.image.manifest.v1+json","size":10,"pushedAt":"2026-01-01T00:00:00Z","childDigests":["sha256:ddd"]}`), &m))

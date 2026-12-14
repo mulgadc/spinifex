@@ -435,7 +435,7 @@ func TestNATSClientAcquireReleaseRoundtrip(t *testing.T) {
 	assert.Equal(t, "eip", got.Purpose)
 	assert.Equal(t, "default", got.PoolName)
 
-	require.NoError(t, client.RequestReleaseByIP(context.Background(), "default", lease.IP.String(), false))
+	require.NoError(t, client.RequestReleaseByIP(context.Background(), "default", lease.IP.String(), ""))
 	_, err = store.Get(t.Context(), "eipalloc-A")
 	assert.ErrorIs(t, err, jetstream.ErrKeyNotFound)
 	assert.Equal(t, 1, fake.ReleaseCount())

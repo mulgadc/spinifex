@@ -119,7 +119,7 @@ func policyCASTarget(accountID, policyARN string) (string, kvstore.CASConfig, er
 		Exhausted: func(string, int) error {
 			slog.Error("IAM policy CAS retries exhausted under contention",
 				"accountID", accountID, "policyName", policyName, "attempts", policyCASMaxRetries)
-			return errors.New(awserrors.ErrorServerInternal)
+			return errors.New(awserrors.ErrorIAMConcurrentModification)
 		},
 	}, nil
 }

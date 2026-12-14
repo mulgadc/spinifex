@@ -113,6 +113,7 @@ func generateForGeneration(gen cpuGeneration, arch string) map[string]*ec2.Insta
 				SupportedVirtualizationTypes:  []*string{aws.String("hvm")},
 				SupportedRootDeviceTypes:      []*string{aws.String("ebs")},
 				NetworkInfo:                   NetworkInfoForType(name),
+				EbsInfo:                       EBSInfoForType(),
 				PlacementGroupInfo: &ec2.PlacementGroupInfo{
 					SupportedStrategies: []*string{
 						aws.String("cluster"),
@@ -276,6 +277,7 @@ func gpuInstanceTypeInfo(name string, size instanceSize, model GPUModel, arch st
 		SupportedVirtualizationTypes:  []*string{aws.String("hvm")},
 		SupportedRootDeviceTypes:      []*string{aws.String("ebs")},
 		NetworkInfo:                   NetworkInfoForType(name),
+		EbsInfo:                       EBSInfoForType(),
 		PlacementGroupInfo: &ec2.PlacementGroupInfo{
 			SupportedStrategies: []*string{
 				aws.String("cluster"),
@@ -286,7 +288,11 @@ func gpuInstanceTypeInfo(name string, size instanceSize, model GPUModel, arch st
 }
 
 // IsGPUType returns true if the instance type has GPU resources.
+// gb10.* shares the host GPU and claims none, so it is not a GPU type here.
 func IsGPUType(info *ec2.InstanceTypeInfo) bool {
+	if info.InstanceType != nil && IsContainerTypeName(*info.InstanceType) {
+		return false
+	}
 	return info.GpuInfo != nil && len(info.GpuInfo.Gpus) > 0
 }
 
@@ -351,6 +357,7 @@ func GenerateMIGTypes(profiles []MIGProfileSpec, arch string) map[string]*ec2.In
 			SupportedVirtualizationTypes:  []*string{aws.String("hvm")},
 			SupportedRootDeviceTypes:      []*string{aws.String("ebs")},
 			NetworkInfo:                   NetworkInfoForType(name),
+			EbsInfo:                       EBSInfoForType(),
 			PlacementGroupInfo: &ec2.PlacementGroupInfo{
 				SupportedStrategies: []*string{
 					aws.String("cluster"),

@@ -81,14 +81,6 @@ func TestGenerateJoinToken(t *testing.T) {
 	assert.NotEqual(t, token1, token2)
 }
 
-func TestNewFormationServer(t *testing.T) {
-	t.Parallel()
-	fs := NewFormationServer(3, testCreds(), "ca-cert-pem", "ca-key-pem", nil, testToken, testTokenTTL)
-
-	assert.Equal(t, 3, fs.expected)
-	assert.Empty(t, fs.nodes)
-}
-
 func TestRegisterNode(t *testing.T) {
 	t.Parallel()
 	fs := NewFormationServer(3, testCreds(), "", "", nil, testToken, testTokenTTL)

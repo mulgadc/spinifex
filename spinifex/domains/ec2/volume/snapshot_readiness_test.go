@@ -46,3 +46,29 @@ func TestCreateVolume_FromSnapshot_RefusesASnapshotThatIsNotCompleted(t *testing
 		})
 	}
 }
+
+// Only a snapshot document that is not there, or an ID that cannot name one, is
+// InvalidSnapshot.NotFound. A read that fails says nothing about the snapshot.
+func TestCreateVolume_FromSnapshot_FailedReadIsNotNotFound(t *testing.T) {
+	memory := objectstore.NewMemoryObjectStore()
+	svc := newTestVolumeServiceWithStore("ap-southeast-2a", memory)
+	snap := ebsmetadata.Snapshot{SnapshotID: "snap-unreadable01", VolumeID: "vol-source", VolumeSize: 8, OwnerID: testVolAccountID, State: "completed"}
+	require.NoError(t, ebsmetadata.NewStore(memory, "test-bucket").PutSnapshot(context.Background(), snap))
+	key, err := ebsmetadata.SnapshotKey(testVolAccountID, snap.SnapshotID)
+	require.NoError(t, err)
+	failing := &getFailingStore{MemoryObjectStore: memory, failKey: key}
+	svc.store = failing
+	svc.metadata = ebsmetadata.NewStore(failing, "test-bucket")
+
+	for snapshotID, want := range map[string]string{
+		"snap-absent00001":  awserrors.ErrorInvalidSnapshotNotFound,
+		"snap-bad/id":       awserrors.ErrorInvalidSnapshotNotFound,
+		"snap-unreadable01": awserrors.ErrorServerInternal,
+	} {
+		_, err := svc.CreateVolume(context.Background(), &ec2.CreateVolumeInput{
+			AvailabilityZone: aws.String("ap-southeast-2a"),
+			SnapshotId:       aws.String(snapshotID),
+		}, testVolAccountID)
+		assert.EqualError(t, err, want, snapshotID)
+	}
+}

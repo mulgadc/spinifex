@@ -113,7 +113,7 @@ func TestMountVolume_SocketGoneProcessAliveIsStoppedBeforeRemount(t *testing.T) 
 		return nil, 0, errNoRemount
 	}
 
-	_, err := mountVolume(t.Context(), cfg, nil, volumeName, false)
+	_, err := mountVolume(t.Context(), cfg, nil, volumeName, false, "")
 	require.ErrorIs(t, err, errNoRemount, "the remount must be reached once the old nbdkit is stopped")
 	assert.Equal(t, []bool{false}, aliveAtRemount, "the old nbdkit must be gone before the volume is opened again")
 	assert.True(t, sealed, "the old export's copy is sealed as a normal unmount would seal it")
@@ -134,7 +134,7 @@ func TestMountVolume_SocketGoneProcessUnstoppableIsUnavailable(t *testing.T) {
 		return nil, 0, errors.New("unreachable")
 	}
 
-	_, err := mountVolume(t.Context(), cfg, nil, volumeName, false)
+	_, err := mountVolume(t.Context(), cfg, nil, volumeName, false, "")
 	require.ErrorIs(t, err, ebsprovider.ErrUnavailable)
 	assert.Equal(t, ebsprovider.ErrorCodeUnavailable, publishError(ebsprovider.SchemaVersion, volumeName, err).Code)
 	_, mounted := findMountedVolume(cfg, volumeName)

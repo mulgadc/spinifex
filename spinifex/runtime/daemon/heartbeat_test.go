@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -216,4 +219,42 @@ func TestPublishHeartbeat_WriteFailure(t *testing.T) {
 
 	_, err := jsm.ReadHeartbeat("hb-fail-node")
 	assert.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}
+
+// TestStartHeartbeat_RetriesItsOwnConnection: a dial of the heartbeat
+// connection that fails at start is tried again, so heartbeats leave the
+// shared connection once their server answers.
+func TestStartHeartbeat_RetriesItsOwnConnection(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	jsm, _ := newFaultInjectedJSM(t)
+	d := heartbeatDaemon(t, "hb-redial-node")
+	d.jsManager = jsm
+	d.config.NATS.Host = fmt.Sprintf("127.0.0.1:%d", port)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d.ctx = ctx
+	d.startHeartbeat()
+
+	// The heartbeat's own server comes up after the start; once the dial is
+	// tried again, the beats land in its bucket.
+	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: port, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true})
+	require.NoError(t, err)
+	ns.Start()
+	require.True(t, ns.ReadyForConnections(5*time.Second))
+	t.Cleanup(ns.Shutdown)
+	nc, err := nats.Connect(ns.ClientURL())
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	own, err := NewJetStreamManager(nc)
+	require.NoError(t, err)
+	require.NoError(t, own.InitClusterStateBucket())
+	require.Eventually(t, func() bool {
+		_, err := own.ReadHeartbeat("hb-redial-node")
+		return err == nil
+	}, 3*heartbeatInterval, 100*time.Millisecond, "the heartbeat connection was never dialled again")
 }

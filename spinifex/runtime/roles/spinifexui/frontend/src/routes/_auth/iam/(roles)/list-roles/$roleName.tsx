@@ -4,13 +4,7 @@ import { z } from "zod"
 
 import { BackLink } from "@/components/back-link"
 import { panelSearchFields } from "@/lib/panel-search"
-import {
-  iamAttachedRolePoliciesQueryOptions,
-  iamInstanceProfilesForRoleQueryOptions,
-  iamPoliciesQueryOptions,
-  iamRolePoliciesQueryOptions,
-  iamRoleQueryOptions,
-} from "@/queries/iam"
+import { iamRoleQueryOptions, loadIamRoleDetail } from "@/queries/iam"
 
 import { RoleDetails } from "../-components/role-details"
 
@@ -19,28 +13,7 @@ export const Route = createFileRoute("/_auth/iam/(roles)/list-roles/$roleName")(
     validateSearch: z.object({ tab: panelSearchFields.tab }),
     search: { middlewares: [stripSearchParams({ tab: "overview" })] },
     loader: async ({ context, params }) => {
-      await Promise.all([
-        context.queryClient.query({
-          ...iamRoleQueryOptions(params.roleName),
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamAttachedRolePoliciesQueryOptions(params.roleName),
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamInstanceProfilesForRoleQueryOptions(params.roleName),
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamPoliciesQueryOptions,
-          staleTime: "static",
-        }),
-        context.queryClient.query({
-          ...iamRolePoliciesQueryOptions(params.roleName),
-          staleTime: "static",
-        }),
-      ])
+      await loadIamRoleDetail(context.queryClient, params.roleName)
     },
     head: ({ params }) => ({
       meta: [{ title: `${params.roleName} | IAM` }],

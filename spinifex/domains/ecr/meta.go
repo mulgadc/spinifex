@@ -593,7 +593,7 @@ func (s *KVMetaStore) DeleteUpload(ctx context.Context, accountID, uploadID stri
 
 // mapKVErr normalizes JetStream KV errors to the MetaStore error vocabulary.
 func mapKVErr(err error) error {
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
 		return ErrNotFound
 	}
 	return err

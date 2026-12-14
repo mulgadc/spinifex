@@ -12,7 +12,7 @@ const TAGS = [
 
 function setup(
   overrides: {
-    onPut?: (key: string, value: string) => Promise<void>
+    onPut?: (key: string, value: string, originalKey?: string) => Promise<void>
     onRemove?: (key: string) => Promise<void>
   } = {},
 ) {
@@ -45,7 +45,7 @@ describe("InlineTags", () => {
       "ops{Enter}",
     )
 
-    expect(onPut).toHaveBeenCalledExactlyOnceWith("owner", "ops")
+    expect(onPut).toHaveBeenCalledExactlyOnceWith("owner", "ops", undefined)
     expect(onRemove).not.toHaveBeenCalled()
     await waitFor(() => {
       expect(screen.queryByRole("textbox", { name: "Tag key" })).toBeNull()
@@ -61,7 +61,7 @@ describe("InlineTags", () => {
     await user.type(value, "staging")
     await user.click(screen.getByRole("button", { name: "Save tag env" }))
 
-    expect(onPut).toHaveBeenCalledExactlyOnceWith("env", "staging")
+    expect(onPut).toHaveBeenCalledExactlyOnceWith("env", "staging", "env")
     expect(onRemove).not.toHaveBeenCalled()
   })
 
@@ -102,10 +102,39 @@ describe("InlineTags", () => {
     await expect(screen.findByRole("alert")).resolves.toHaveTextContent(
       "Saved stage, but env could not be removed: AccessDenied",
     )
-    expect(onPut).toHaveBeenCalledExactlyOnceWith("stage", "prod")
+    expect(onPut).toHaveBeenCalledExactlyOnceWith("stage", "prod", "env")
     expect(screen.getByRole("textbox", { name: "Tag key" })).toHaveValue(
       "stage",
     )
+  })
+
+  it("tells the writer which key a renamed row had", async () => {
+    const { onPut, user } = setup()
+
+    await user.click(screen.getByRole("button", { name: "Edit tag env" }))
+    const key = screen.getByRole("textbox", { name: "Tag key" })
+    await user.clear(key)
+    await user.type(key, "stage{Enter}")
+
+    await waitFor(() => {
+      expect(onPut).toHaveBeenCalledExactlyOnceWith("stage", "prod", "env")
+    })
+  })
+
+  it("keeps rows apart whose key and value join to the same text", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {})
+
+    render(
+      <InlineTags
+        tags={[
+          { Key: "a=b", Value: "c" },
+          { Key: "a", Value: "b=c" },
+        ]}
+      />,
+    )
+
+    expect(error).not.toHaveBeenCalled()
+    error.mockRestore()
   })
 
   it("removes a tag", async () => {

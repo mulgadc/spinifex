@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -241,6 +242,8 @@ func TestClassifyRestoredInstances_SurvivingQEMUIsAdopted(t *testing.T) {
 	assert.Equal(t, StateRunning, m.Status(v), "an adopted guest must stay running, not be marked recovery-failed")
 	bound, _ := rc.exportCalls()
 	assert.Empty(t, bound, "an adopted export is open, so it has no pending charge to bind")
+	assert.FileExists(t, filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), v.ID+".pid"),
+		"a guest started before the per-guest layout keeps its flat pidfile while it runs")
 }
 
 // TestClassifyRestoredInstances_UnschedulableInstanceNotRelaunched covers the
@@ -771,6 +774,9 @@ func TestIsInstanceProcessRunning(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("running as root: cannot trigger EPERM by signalling PID 1")
 		}
+		if syscall.Kill(1, 0) == nil {
+			t.Skip("running as the owner of PID 1: cannot trigger EPERM by signalling PID 1")
+		}
 		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 		require.NoError(t, hostprocess.WritePidFile("i-eperm", 1))
 
@@ -816,7 +822,7 @@ func TestKillOrphanedQEMU(t *testing.T) {
 		ok := killOrphanedQEMU(&VM{ID: "i-dead"})
 
 		assert.True(t, ok, "WaitForProcessExit returns nil for an already-dead pid; caller proceeds with relaunch")
-		_, readErr := hostprocess.ReadPidFile("i-dead")
+		_, readErr := hostprocess.ReadGuestPid("i-dead")
 		assert.Error(t, readErr, "PID file must be removed after a successful wait")
 	})
 
@@ -842,7 +848,7 @@ func TestKillOrphanedQEMU(t *testing.T) {
 		ok := killOrphanedQEMU(&VM{ID: "i-real"})
 
 		assert.True(t, ok, "SIGKILLing the live subprocess must report success")
-		_, readErr := hostprocess.ReadPidFile("i-real")
+		_, readErr := hostprocess.ReadGuestPid("i-real")
 		assert.Error(t, readErr, "PID file must be removed on the success path")
 	})
 }

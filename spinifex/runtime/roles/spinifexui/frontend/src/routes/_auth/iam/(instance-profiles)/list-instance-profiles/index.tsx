@@ -7,7 +7,10 @@ import {
   type PanelSearch,
   panelSearchFields,
 } from "@/lib/panel-search"
-import { iamInstanceProfilesQueryOptions } from "@/queries/iam"
+import {
+  iamInstanceProfilesQueryOptions,
+  loadIamInstanceProfileDetail,
+} from "@/queries/iam"
 
 import { InstanceProfilesPage } from "../-components/instance-profiles-page"
 
@@ -17,7 +20,17 @@ export const Route = createFileRoute(
   validateSearch: z.object(panelSearchFields),
   // Defaults stay out of the URL, so the plain list keeps its plain address.
   search: { middlewares: [stripSearchParams(CLOSED_PANEL)] },
-  loader: async ({ context }) => {
+  loaderDeps: ({ search }) => ({ selected: search.selected }),
+  loader: async ({ context, deps }) => {
+    // The open panel's queries start beside the list's, so none waits for
+    // another. The panel shows their errors, so this start ignores them.
+    if (deps.selected !== "") {
+      void loadIamInstanceProfileDetail(
+        context.queryClient,
+        deps.selected,
+      ).catch(() => null)
+    }
+
     await context.queryClient.query({
       ...iamInstanceProfilesQueryOptions,
       staleTime: "static",

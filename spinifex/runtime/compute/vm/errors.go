@@ -86,6 +86,14 @@ var ErrMountAmbiguous = errors.New("publish reply carried no usable export")
 // is not present in the instance's ENIRequests.AttachedByENIID map.
 var ErrENINotAttached = errors.New("ENI not attached to instance")
 
+// ErrENIAttachmentChanged is returned by HotUnplugENIIf when the caller's
+// attachment no longer holds the ENI, so the device is left alone.
+var ErrENIAttachmentChanged = errors.New("ENI attachment changed before the unplug")
+
+// ErrENISlotTaken is returned by ReplugENIIf when another ENI holds the slot
+// the attachment record names.
+var ErrENISlotTaken = errors.New("ENI slot held by another interface")
+
 // ErrENIPipelineTimeout is returned by HotPlugENI / HotUnplugENI when the
 // query-pci poll did not observe the expected materialization (attach) or
 // removal (detach) within the configured budget.

@@ -1,6 +1,9 @@
 package host
 
 import (
+	"context"
+	"os"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,4 +70,41 @@ func TestParseClusterStatus(t *testing.T) {
 			assert.Equal(t, tt.wantRole, role)
 		})
 	}
+}
+
+// statOnly reports only the named paths as present.
+func statOnly(paths ...string) func(string) (os.FileInfo, error) {
+	return func(p string) (os.FileInfo, error) {
+		if slices.Contains(paths, p) {
+			return nil, nil
+		}
+		return nil, os.ErrNotExist
+	}
+}
+
+func TestOVNDBRoleAddressesUnixctlSocket(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, target, schema, socket, out, wantRole string
+	}{
+		{"trixie NB", OVNNBTarget, OVNNBSchema, "/var/run/ovn/ovnnb_db.ctl", clusterStatusLeader, "leader"},
+		{"older layout SB", OVNSBTarget, OVNSBSchema, "/var/run/openvswitch/ovnsb_db.ctl", clusterStatusFollower, "follower"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := newStubRunner()
+			r.expect("ovn-appctl -t "+tt.socket+" cluster/status "+tt.schema, []byte(tt.out), nil)
+			role := ovnDBRole(context.Background(), r, statOnly(tt.socket), tt.target, tt.schema)
+			assert.Equal(t, tt.wantRole, role)
+			assert.Equal(t, []string{"ovn-appctl -t " + tt.socket + " cluster/status " + tt.schema}, r.calls)
+		})
+	}
+}
+
+func TestOVNDBRoleNoSocketSkipsAppctl(t *testing.T) {
+	t.Parallel()
+	r := newStubRunner()
+	assert.Empty(t, ovnDBRole(context.Background(), r, statOnly(), OVNNBTarget, OVNNBSchema))
+	assert.Empty(t, r.calls)
 }

@@ -102,24 +102,24 @@ func (l *Liveness) Beat(ctx context.Context, node string) (NodeState, time.Time)
 
 // Read is Beat from one read of the node's heartbeat at the stream leader. It
 // bypasses the memo, so a caller that has just read a record sees a heartbeat
-// written before that read.
-func (l *Liveness) Read(ctx context.Context, node string) (NodeState, time.Time) {
+// written before that read. It also returns the heartbeat's revision.
+func (l *Liveness) Read(ctx context.Context, node string) (NodeState, time.Time, uint64) {
 	if l == nil || node == "" {
-		return NodeUnknown, time.Time{}
+		return NodeUnknown, time.Time{}, 0
 	}
-	b, _, err := l.store.LeaderGet(ctx, heartbeatPrefix+node)
+	b, rev, err := l.store.LeaderGet(ctx, heartbeatPrefix+node)
 	if err != nil || b.Node != node {
-		return NodeUnknown, time.Time{}
+		return NodeUnknown, time.Time{}, 0
 	}
 	written, err := time.Parse(time.RFC3339, b.Timestamp)
 	if err != nil {
-		return NodeUnknown, time.Time{}
+		return NodeUnknown, time.Time{}, 0
 	}
 	written = written.UTC()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.judgeLocked(written), written
+	return l.judgeLocked(written), written, rev
 }
 
 func (l *Liveness) judgeLocked(written time.Time) NodeState {

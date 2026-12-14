@@ -461,3 +461,17 @@ func TestDescribeNatGateways_FilterByVpcId(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, out.NatGateways)
 }
+
+func TestCreateNatGateway_PublicRefusedWithoutPublicPool(t *testing.T) {
+	svc := setupTestService(t)
+	svc.RefusePublic(ec2eip.NoPublicIPError(""))
+	// Unknown subnet and allocation: the refusal must come before any lookup.
+	_, err := svc.CreateNatGateway(t.Context(), &ec2.CreateNatGatewayInput{
+		SubnetId:     aws.String("subnet-nope"),
+		AllocationId: aws.String("eipalloc-anything"),
+	}, testAccountID)
+	code, msg, ok := awserrors.ResolveErrorDetail(err)
+	require.True(t, ok, "unresolvable error: %v", err)
+	assert.Equal(t, awserrors.ErrorUnsupportedOperation, code)
+	assert.Contains(t, msg, `external mode "disabled"`)
+}

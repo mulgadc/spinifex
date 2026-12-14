@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instance/uefistore"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/migrate"
@@ -95,6 +96,14 @@ type JetStreamManager struct {
 	// claimant is the node a start claim assigns the record to. Empty leaves
 	// LastNode alone, which is what a CLI-side manager wants.
 	claimant string
+
+	// heartbeatJS writes heartbeats on a connection that carries nothing else,
+	// so a read the local replica serves inline cannot hold them up.
+	heartbeatJS jetstream.JetStream
+	// heartbeatFailover moves that connection to another server when a
+	// heartbeat gets no answer, so a stall of this node's own server does not
+	// fence its guests.
+	heartbeatFailover *natsmsg.NoAnswerFailover
 }
 
 // SetClaimant names the node this manager claims stopped instances for.
@@ -182,11 +191,17 @@ func (m *JetStreamManager) setInstanceStateBucket(b *kvstore.Bucket) {
 
 // InitKVBucket initializes the KV bucket, creating it if it doesn't exist.
 func (m *JetStreamManager) InitKVBucket() error {
+	return m.initKVBucket(context.Background())
+}
+
+// initKVBucket is InitKVBucket bounded by ctx, which also bounds the record
+// migration that runs when the bucket opens.
+func (m *JetStreamManager) initKVBucket(ctx context.Context) error {
 	m.setInstanceStateBucket(kvstore.NewBucket(m.js, instanceStateConfig()))
 
 	// Opened eagerly: a bucket that cannot be created must fail startup here,
 	// not on the first write, and Tier 1 boot must not reach cluster KV at all.
-	_, err := m.stateB.KV(context.Background())
+	_, err := m.stateB.KV(ctx)
 	return err
 }
 
@@ -209,7 +224,11 @@ func clusterStateConfig() kvstore.Config {
 // The handle is kept rather than the Bucket: this one holds several unrelated
 // record types under one namespace, and its callers still read it as raw keys.
 func (m *JetStreamManager) InitClusterStateBucket() error {
-	kv, err := kvstore.NewBucket(m.js, clusterStateConfig()).KV(context.Background())
+	return m.initClusterStateBucket(context.Background())
+}
+
+func (m *JetStreamManager) initClusterStateBucket(ctx context.Context) error {
+	kv, err := kvstore.NewBucket(m.js, clusterStateConfig()).KV(ctx)
 	if err != nil {
 		return err
 	}
@@ -235,16 +254,24 @@ func clusterConfigConfig() kvstore.Config {
 // InitClusterConfigBucket initializes the cluster-config KV bucket, creating it
 // if it doesn't exist.
 func (m *JetStreamManager) InitClusterConfigBucket() error {
+	return m.initClusterConfigBucket(context.Background())
+}
+
+func (m *JetStreamManager) initClusterConfigBucket(ctx context.Context) error {
 	m.clusterConfig = kvstore.NewBucket(m.js, clusterConfigConfig())
-	_, err := m.clusterConfig.KV(context.Background())
+	_, err := m.clusterConfig.KV(ctx)
 	return err
 }
 
 // InitUEFIStoreBucket opens the UEFI store-record bucket, creating it if it
 // doesn't exist, so a bucket that cannot be created fails startup.
 func (m *JetStreamManager) InitUEFIStoreBucket() error {
+	return m.initUEFIStoreBucket(context.Background())
+}
+
+func (m *JetStreamManager) initUEFIStoreBucket(ctx context.Context) error {
 	m.uefiStores = uefistore.NewStore(m.js)
-	return m.uefiStores.Open(context.Background())
+	return m.uefiStores.Open(ctx)
 }
 
 // UEFIStores returns the store-record bucket opened by InitUEFIStoreBucket.
@@ -255,11 +282,15 @@ func (m *JetStreamManager) UEFIStores() *uefistore.Store {
 // InitTerminatedInstanceBucket initializes the terminated-instances KV bucket with a 1-hour TTL.
 // JetStream automatically purges keys after 1 hour, matching AWS behavior for terminated instances.
 func (m *JetStreamManager) InitTerminatedInstanceBucket() error {
+	return m.initTerminatedInstanceBucket(context.Background())
+}
+
+func (m *JetStreamManager) initTerminatedInstanceBucket(ctx context.Context) error {
 	m.term = kvstore.New[vm.VM](m.js, terminatedInstanceConfig())
 	// A second view over the same handle, for the same reason the instance-state
 	// bucket carries several.
 	m.termRecords = kvstore.On[vm.InstanceRecord](m.term.Bucket)
-	_, err := m.term.KV(context.Background())
+	_, err := m.term.KV(ctx)
 	return err
 }
 
@@ -297,8 +328,40 @@ func (m *JetStreamManager) WriteHeartbeat(h *Heartbeat) error {
 	if err != nil {
 		return err
 	}
-	_, err = m.clusterKV.Put(context.Background(), clusterv1.HeartbeatKey(h.Node), data)
+	if m.heartbeatJS == nil {
+		_, err = m.clusterKV.Put(context.Background(), clusterv1.HeartbeatKey(h.Node), data)
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), heartbeatWriteTimeout)
+	defer cancel()
+	_, err = m.heartbeatJS.Publish(ctx, "$KV."+ClusterStateBucket+"."+clusterv1.HeartbeatKey(h.Node), data)
+	m.heartbeatFailover.NoAnswer(err)
 	return err
+}
+
+// ConfirmHeartbeatUnchanged stores a check record conditioned on node's
+// heartbeat still being at rev (0: none), which only a quorum leader can do
+// and only if no heartbeat came after. A stale read is acted on only then.
+func (m *JetStreamManager) ConfirmHeartbeatUnchanged(ctx context.Context, node string, rev uint64) error {
+	if m.js == nil || m.clusterKV == nil {
+		return errors.New("cluster state KV not initialized")
+	}
+	return kvstore.ConfirmUnchanged(ctx, m.js.Conn(), m.clusterKV.Bucket(), clusterv1.HeartbeatCheckKey(node), clusterv1.HeartbeatKey(node), rev)
+}
+
+// heartbeatWriteTimeout bounds one heartbeat write on its own connection.
+const heartbeatWriteTimeout = 5 * time.Second
+
+// SetHeartbeatConn writes heartbeats over nc from now on. It publishes to the
+// key's subject without binding the bucket, so it sends nothing but writes.
+func (m *JetStreamManager) SetHeartbeatConn(nc *nats.Conn) error {
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	m.heartbeatJS = js
+	m.heartbeatFailover = natsmsg.NewNoAnswerFailover(nc, heartbeatWriteTimeout)
+	return nil
 }
 
 // ReadHeartbeat reads the heartbeat entry for the given node from the cluster-state KV.

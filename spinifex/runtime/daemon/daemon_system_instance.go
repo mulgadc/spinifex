@@ -889,8 +889,8 @@ func (d *Daemon) cleanupFailedSystemInstance(instance *vm.VM, _ *ec2.InstanceTyp
 var microvmDir = vm.MicroVMDir
 
 // buildDirectBootConfig constructs a vm.Config for a direct-boot microVM
-// launch. It does not call buildBaseVMConfig — the microvm machine type
-// requires no PCIe root ports, no UEFI, and no drives; it boots qboot. Runtime
+// launch. It does not call buildBaseVMConfig — the direct-boot machine needs
+// no PCIe root ports, no UEFI, and no drives; on x86 it boots qboot. Runtime
 // paths (PID file, console log, serial socket) are filled in later by startQEMU.
 //
 // Network topology from input.NICs is serialised to three fw_cfg tmpfiles
@@ -908,8 +908,9 @@ func (d *Daemon) buildDirectBootConfig(instanceID string, input *elbv2domain.Sys
 		memMiB = int(instanceTypeMemoryMiB(it))
 	}
 
+	machine := vm.DirectBootMachineFor(architecture)
 	firmware := filepath.Join(microvmDir, vm.MicroVMFirmware)
-	if _, err := os.Stat(firmware); err != nil {
+	if _, err := os.Stat(firmware); machine.Firmware && err != nil {
 		return vm.Config{}, fmt.Errorf("microvm firmware %s is missing, so load balancer instances cannot boot; reinstall Spinifex to restore it: %w", firmware, err)
 	}
 
@@ -947,7 +948,7 @@ func (d *Daemon) buildDirectBootConfig(instanceID string, input *elbv2domain.Sys
 
 	// Wire netdevs and devices for each NIC in declaration order.
 	// Tap device creation happens later in startQEMU (host-side only here).
-	allNICs := buildNICNetdevs(instanceID, input, vm.MicroVMMachineType(), d.guestOverlayMTU())
+	allNICs := buildNICNetdevs(instanceID, input, machine.Type, d.guestOverlayMTU())
 	spec.NetDevs = allNICs.netdevs
 	spec.Devices = allNICs.devices
 

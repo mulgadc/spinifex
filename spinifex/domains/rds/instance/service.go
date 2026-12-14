@@ -41,6 +41,9 @@ type Deps struct {
 	// Lets the reconciler confirm a DB VM is running before calling its
 	// instance available. Nil leaves the transition on the heartbeat alone.
 	InstanceState InstanceStateResolver
+	// Answers a stop confirmation. Its empty state is proof that no node holds
+	// the VM, so it must fail on a partial fleet view. Nil takes InstanceState.
+	StoppedState InstanceStateResolver
 	// Drives the DB VM's power state for reboot, stop and start.
 	Instances instanceCommander
 	// Takes the final snapshot at delete, and reports which snapshots still
@@ -48,6 +51,9 @@ type Deps struct {
 	Snapshots snapshotProvider
 	// Grows the data volume behind an AllocatedStorage modify.
 	Storage volumeResizer
+	// Refuses a class no node runs at create, restore and class change. Nil
+	// skips the check; production always composes it.
+	InstanceTypes InstanceTypes
 	// The northstar base zone. Empty means no vanity hostname, and the endpoint
 	// is the customer-ENI IP instead.
 	BaseDomain string

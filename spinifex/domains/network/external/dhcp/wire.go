@@ -117,6 +117,10 @@ type releaseWireRequest struct {
 	// DHCP server gives no guarantee of handing it back. Absent on an older
 	// caller, which reads as false and keeps the previous behaviour.
 	OwnerScoped bool `json:"owner_scoped,omitempty"`
+	// OwnerENIID names the interface the release is made for. Its lease is read
+	// by key and freed only while it holds IP, so a replayed teardown cannot free
+	// an address the server has since given to another interface.
+	OwnerENIID string `json:"owner_eni_id,omitempty"`
 }
 
 // Code is machine-readable and lets callers branch on a condition without

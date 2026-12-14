@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pds "github.com/mulgadc/predastore"
@@ -166,5 +167,24 @@ func TestPredastoreTemplatesServeTheEndpointListener(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The NATS server refuses plaintext, so predastore's IAM client must dial it
+// over TLS on both the single-node and the multi-node install.
+func TestPredastoreTemplatesDialIAMOverTLS(t *testing.T) {
+	t.Parallel()
+
+	single := loadRenderedPredastore(t, renderTemplate(t, predastoreTomlTemplate, singleNodeSettings()))
+	multiContent, err := admin.GenerateMultiNodePredastoreConfig(
+		predastoreMultiNodeTemplate, predastoreMultinodeNodes(), "AK", "SK", "ap-southeast-2", "tok",
+		"/cfg", "/var/lib/spinifex", "10.0.0.1", 0, admin.NorthstarCredentials{},
+	)
+	require.NoError(t, err)
+	multi := loadRenderedPredastore(t, multiContent)
+
+	for name, cfg := range map[string]*pds.Config{"single-node": single, "multi-node": multi} {
+		require.NotNil(t, cfg.IAM, name)
+		assert.True(t, strings.HasPrefix(cfg.IAM.NATSUrl, "tls://"), "%s nats_url %q", name, cfg.IAM.NATSUrl)
 	}
 }

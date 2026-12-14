@@ -285,11 +285,3 @@ func TestPlatformInventorySubjectRefusesARequestWithoutAnAccount(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorMissingParameter, replyErrCode(t, c.request(t, ec2v1.PlatformInventoryRequest{}, inventoryAccount)))
 	assert.Equal(t, awserrors.ErrorInvalidParameterValue, replyErrCode(t, c.request(t, ec2v1.PlatformInventoryRequest{AccountID: "1111"}, "")))
 }
-
-// A daemon that does not serve the subject leaves the request with no responder.
-func TestPlatformInventorySubjectHasNoResponderWithoutTheDaemon(t *testing.T) {
-	t.Parallel()
-	_, nc, _ := testutil.StartTestJetStream(t)
-	_, err := natsRequestAs(nc, ec2v1.PlatformInventorySubject, []byte(`{"account_id":"111122223333"}`), "", time.Second)
-	require.ErrorIs(t, err, nats.ErrNoResponders)
-}

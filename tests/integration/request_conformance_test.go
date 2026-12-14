@@ -82,7 +82,7 @@ func TestRequestConformance(t *testing.T) {
 			sender, err := newRequestSender(gw, service)
 			require.NoError(t, err)
 			options := awsmodel.RequestOptions{AccountID: gw.AccountID, Region: testRegion, AccessKeyID: testAccessKeyID}
-			options.Fixtures = createRequestFixtures(t, sender, service, gw.AccountID)
+			options.Fixtures = createRequestFixtures(t, gw, sender, service)
 			for _, operation := range coverage.Implemented {
 				plan, err := awsmodel.GenerateRequests(service, operation, options)
 				require.NoError(t, err, operation)
@@ -135,8 +135,9 @@ const requestFixture = "conformance-fixture"
 // createRequestFixtures creates one resource of each kind the service's
 // generated requests name, so a case reaches its resource instead of ending
 // in not-found. It returns the members that name them.
-func createRequestFixtures(t *testing.T, sender *requestSender, service awsmodel.Service, accountID string) map[string]string {
+func createRequestFixtures(t *testing.T, gw *Gateway, sender *requestSender, service awsmodel.Service) map[string]string {
 	t.Helper()
+	accountID := gw.AccountID
 	create := func(operation string, input map[string]any) []byte {
 		t.Helper()
 		result, body, err := sender.exchange(awsmodel.RequestCase{Operation: operation, Input: input})
@@ -147,6 +148,8 @@ func createRequestFixtures(t *testing.T, sender *requestSender, service awsmodel
 	switch service {
 	case awsmodel.IAM:
 		oidcHost := "fixture.example.com/oidc/eks/" + testRegion + "/" + accountID + "/" + requestFixture
+		// A published local cluster keeps the fixture provider off the network.
+		seedLocalClusterIssuer(t, gw, accountID, requestFixture, "https://"+oidcHost)
 		create("CreateRole", map[string]any{"RoleName": requestFixture, "AssumeRolePolicyDocument": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}`})
 		create("CreatePolicy", map[string]any{"PolicyName": requestFixture, "PolicyDocument": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`})
 		create("CreateOpenIDConnectProvider", map[string]any{"Url": "https://" + oidcHost, "ClientIDList": []any{"sts.amazonaws.com"}, "ThumbprintList": []any{strings.Repeat("a", 40)}})

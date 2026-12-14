@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -373,4 +374,33 @@ func TestReadCacheUncountedDirectoryStopsAdmission(t *testing.T) {
 	cfg.refreshReadCacheAccounts(ctx)
 	got, _ = cfg.reserveReadCache(ctx, "vol-a", 20*rcGiB, false)
 	assert.NotEmpty(t, got)
+}
+
+// TestReadCacheOffRemovesKeptCachesAtStart starts the loop with the cache off:
+// a kept cache of a volume no nbdkit serves goes, with its trash copy, and the
+// cache of a live export stays.
+func TestReadCacheOffRemovesKeptCachesAtStart(t *testing.T) {
+	cfg := readCacheConfig(t, 1000)
+	cfg.ReadCache = false
+	root := cfg.readCacheRoot()
+	kept := keptCache(t, root, "vol-kept", 1<<20, time.Minute)
+	keptCache(t, root, "vol-live", 1<<20, time.Minute)
+	liveNbdkit(t, cfg, 4242, "vol-live", 8192)
+
+	cfg.startReadCacheLoop(t.Context())
+
+	require.Eventually(t, func() bool {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return false
+		}
+		for _, e := range entries {
+			if e.Name() == "vol-kept" || strings.HasPrefix(e.Name(), readCacheTrash) {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 10*time.Millisecond, "the kept cache and its trash copy are removed")
+	assert.NoDirExists(t, kept)
+	assert.DirExists(t, filepath.Join(root, "vol-live"))
 }

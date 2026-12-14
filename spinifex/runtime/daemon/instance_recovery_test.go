@@ -194,18 +194,6 @@ func TestAFencedInstanceIsNotMoved(t *testing.T) {
 		"a fenced guest's volumes were never sealed, so moving it is how an unproven state becomes a destroyed one")
 }
 
-// A guest that had recovered from an earlier pause is an ordinary candidate.
-// IOErrorSince clears on the first running poll, so a non-zero value means the
-// storage was still failing when the owner last wrote.
-func TestAPastStoragePauseThatClearedDoesNotBlockRecovery(t *testing.T) {
-	t.Parallel()
-	recovered := runningOn("i-1", "node-1")
-	recovered.Status.Health.IOErrorResumes = 0
-
-	r := recoveryFixture("node-2")
-	assert.Len(t, twice(r, []*vm.InstanceRecord{recovered}, stale), 1)
-}
-
 // The settle window asks whether this node is still coming up alongside its
 // peers, which is answered once. Asked afresh every pass it would become
 // "are the peers live now" and refuse to act on the failure it exists for.

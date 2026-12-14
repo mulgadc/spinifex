@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -25,7 +26,16 @@ type selinuxHost struct {
 	module  string            // policy type whose store holds the module; "" for none
 	extra   []string          // more store paths, relative to that type's modules dir
 	labels  map[string]string // fileLabel results, keyed by host path
+	procs   []proc            // processes in the host's /proc
 }
+
+// proc is one process: its comm and its SELinux context.
+type proc struct{ comm, label string }
+
+const (
+	guestA = "system_u:system_r:svirt_t:s0:c1,c2"
+	guestB = "system_u:system_r:svirt_t:s0:c3,c9"
+)
 
 func (h selinuxHost) build(t *testing.T) string {
 	t.Helper()
@@ -44,6 +54,14 @@ func (h selinuxHost) build(t *testing.T) string {
 		id = "ol"
 	}
 	write(osRelease, "NAME=\"test\"\nID=\""+id+"\"\n")
+	if err := os.MkdirAll(filepath.Join(root, guestProcDir, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range h.procs {
+		dir := filepath.Join(guestProcDir, strconv.Itoa(1000+i))
+		write(filepath.Join(dir, "comm"), p.comm+"\n")
+		write(filepath.Join(dir, "attr", "current"), p.label+"\x00")
+	}
 	if h.enforce != "" {
 		write(selinuxEnforce, h.enforce)
 	}
@@ -175,6 +193,40 @@ func TestCheckHostAt_SELinux(t *testing.T) {
 		"swapfile mislabelled": {
 			host: selinuxHost{enforce: "1", config: cfg, module: "targeted", labels: scriptLabels(map[string]string{"/swapfile": "system_u:object_r:etc_runtime_t:s0"})},
 			path: "/swapfile", want: Failed, detail: "want type swapfile_t", problem: true,
+		},
+		"no guest running": {
+			host: selinuxHost{enforce: "1", config: cfg, module: "targeted", labels: scriptLabels(nil)},
+			path: guestProcDir, want: OK, detail: "0 guest QEMU processes",
+		},
+		"every guest in svirt_t with its own pair": {
+			host: selinuxHost{enforce: "1", config: cfg, module: "targeted", labels: scriptLabels(nil), procs: []proc{
+				{"qemu-kvm", guestA}, {"qemu-system-x86", guestB}, {"spinifex", "system_u:system_r:unconfined_service_t:s0"},
+			}},
+			path: guestProcDir, want: OK, detail: "2 guest QEMU processes",
+		},
+		"a guest runs unconfined": {
+			host: selinuxHost{enforce: "1", config: cfg, module: "targeted", labels: scriptLabels(nil), procs: []proc{
+				{"qemu-kvm", guestA}, {"qemu-kvm", "system_u:system_r:unconfined_service_t:s0"},
+			}},
+			path: guestProcDir, want: Failed, detail: "not svirt_t", problem: true,
+		},
+		"a guest in svirt_t with no pair": {
+			host: selinuxHost{enforce: "1", config: cfg, module: "targeted", labels: scriptLabels(nil), procs: []proc{
+				{"qemu-kvm", "system_u:system_r:svirt_t:s0"},
+			}},
+			path: guestProcDir, want: Failed, detail: "not svirt_t", problem: true,
+		},
+		"two guests share a pair": {
+			host: selinuxHost{enforce: "1", config: cfg, module: "targeted", labels: scriptLabels(nil), procs: []proc{
+				{"qemu-kvm", guestA}, {"qemu-kvm", guestA},
+			}},
+			path: guestProcDir, want: Failed, detail: "share the category pair s0:c1,c2", problem: true,
+		},
+		"permissive still checks the guests": {
+			host: selinuxHost{enforce: "0", config: cfg, module: "targeted", labels: scriptLabels(nil), procs: []proc{
+				{"qemu-kvm", "system_u:system_r:unconfined_service_t:s0"},
+			}},
+			path: guestProcDir, want: Failed, detail: "not svirt_t", problem: true,
 		},
 		"label with a category range": {
 			host: selinuxHost{enforce: "1", config: cfg, module: "targeted", labels: scriptLabels(map[string]string{"/etc/ipsec.secrets": "system_u:object_r:ipsec_key_file_t:s0:c0.c1023"})},

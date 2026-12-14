@@ -349,6 +349,7 @@ var viperblockStartCmd = &cobra.Command{
 
 		service, err := service.New("viperblock", &viperblock.Config{
 			NatsHost:          nodeConfig.NATS.Host,
+			NatsPeers:         clusterConfig.NATSPeers(clusterConfig.Node),
 			NatsToken:         nodeConfig.NATS.ACL.Token,
 			NatsCACert:        nodeConfig.NATS.CACert,
 			PluginPath:        pluginPath,

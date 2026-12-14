@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries } from "@tanstack/react-query"
 import { useState } from "react"
 import {
   Controller,
@@ -92,15 +92,24 @@ interface CreateLoadBalancerPageProps {
 export function CreateLoadBalancerPage({
   onClose,
 }: CreateLoadBalancerPageProps) {
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
-  const { data: sgsData } = useSuspenseQuery(ec2SecurityGroupsQueryOptions)
-  const { data: tgsData } = useSuspenseQuery(elbv2TargetGroupsQueryOptions)
-  const { data: certsData } = useSuspenseQuery(acmCertificatesQueryOptions)
-
-  const { data: sslPoliciesData } = useSuspenseQuery(
-    elbv2SslPoliciesQueryOptions,
-  )
+  const [
+    { data: vpcsData },
+    { data: subnetsData },
+    { data: sgsData },
+    { data: tgsData },
+    { data: certsData },
+    { data: sslPoliciesData },
+  ] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [
+      ec2VpcsQueryOptions,
+      ec2SubnetsQueryOptions,
+      ec2SecurityGroupsQueryOptions,
+      elbv2TargetGroupsQueryOptions,
+      acmCertificatesQueryOptions,
+      elbv2SslPoliciesQueryOptions,
+    ],
+  })
 
   const wizardMutation = useCreateLoadBalancerWizard()
 

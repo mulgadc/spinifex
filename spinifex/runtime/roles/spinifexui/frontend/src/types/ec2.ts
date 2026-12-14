@@ -402,11 +402,15 @@ export const createVpcWizardSchema = z
     mode: z.enum(["vpc-only", "vpc-and-more"]),
     namePrefix: z.string().optional(),
     autoGenerateNames: z.boolean(),
+    // CreateVpc refuses the link-local block, as AWS does.
     cidrBlock: cidrField(
       "CIDR block is required",
       "CIDR has invalid octets or prefix length (must be /16 to /28)",
       16,
       28,
+    ).refine(
+      (cidr) => !isValidCidr(cidr) || !cidrsOverlap(cidr, "169.254.0.0/16"),
+      "CIDR must not overlap the link-local block 169.254.0.0/16",
     ),
     tenancy: z.enum(["default", "dedicated"]),
     // NAT gateway for private-subnet egress. Optional so existing callers/tests

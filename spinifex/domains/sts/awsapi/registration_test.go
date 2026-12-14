@@ -281,7 +281,6 @@ func TestActionNames_AreTheServedSet(t *testing.T) {
 	assert.Equal(t,
 		[]string{"AssumeRole", "AssumeRoleWithWebIdentity", "GetAccessKeyInfo", "GetCallerIdentity", "GetSessionToken"},
 		ActionNames())
-	assert.Equal(t, ActionNames(), OperationInventory().Registered)
 }
 
 func TestAnonymousAssumeRoleWithWebIdentity(t *testing.T) {

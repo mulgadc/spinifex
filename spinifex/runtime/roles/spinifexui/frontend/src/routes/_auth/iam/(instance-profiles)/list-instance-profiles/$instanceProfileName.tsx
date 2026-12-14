@@ -6,7 +6,7 @@ import { BackLink } from "@/components/back-link"
 import { panelSearchFields } from "@/lib/panel-search"
 import {
   iamInstanceProfileQueryOptions,
-  iamRolesQueryOptions,
+  loadIamInstanceProfileDetail,
 } from "@/queries/iam"
 
 import { InstanceProfileDetails } from "../-components/instance-profile-details"
@@ -17,16 +17,10 @@ export const Route = createFileRoute(
   validateSearch: z.object({ tab: panelSearchFields.tab }),
   search: { middlewares: [stripSearchParams({ tab: "overview" })] },
   loader: async ({ context, params }) => {
-    await Promise.all([
-      context.queryClient.query({
-        ...iamInstanceProfileQueryOptions(params.instanceProfileName),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...iamRolesQueryOptions,
-        staleTime: "static",
-      }),
-    ])
+    await loadIamInstanceProfileDetail(
+      context.queryClient,
+      params.instanceProfileName,
+    )
   },
   head: ({ params }) => ({
     meta: [{ title: `${params.instanceProfileName} | IAM` }],

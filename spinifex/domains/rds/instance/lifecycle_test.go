@@ -607,6 +607,56 @@ func TestReconciler_DoesNotCallAStillRunningVMStopped(t *testing.T) {
 	assert.Equal(t, StatusStopping, h.record(t).Status)
 }
 
+// A node accepts the reconciler's stop long before the VM is down, so the
+// accepted command alone must leave the record stopping. The pass that reads
+// the VM stopped is the one that says so.
+func TestReconciler_KeepsAnAcceptedStopStoppingUntilTheVMIsDown(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.vmState.detachReads = 1
+	rec := availableRecord()
+	rec.Status = StatusStopping
+	started := time.Now().UTC()
+	rec.TransitionStartedAt = &started
+	seedInstance(t, h.svc, rec)
+	reconciler := testReconciler(t, h.svc, "node-a")
+
+	require.NoError(t, onePass(t, reconciler))
+	require.Equal(t, []string{"stop:" + testInstance}, h.cmdr.calls, "the node accepted the stop")
+	assert.Equal(t, StatusStopping, h.record(t).Status, "the VM still holds its data volume")
+
+	require.NoError(t, onePass(t, reconciler))
+	assert.Equal(t, StatusStopped, h.record(t).Status)
+}
+
+// A node that holds the VM and misses one describe reply leaves it out of the
+// fleet view. A view that cannot say where the VM is must not read as down.
+func TestReconciler_KeepsStoppingWhenTheFleetViewIsIncomplete(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	// The lenient view has lost the VM; the stop confirmation's view says so.
+	h.vmState.state = ""
+	h.cmdr.vm = nil
+	partial := &fakeInstanceState{err: errors.New("describe fan-out did not complete")}
+	h.svc.deps.StoppedState = partial
+	rec := availableRecord()
+	rec.Status = StatusStopping
+	started := time.Now().UTC()
+	rec.TransitionStartedAt = &started
+	seedInstance(t, h.svc, rec)
+	reconciler := testReconciler(t, h.svc, "node-a")
+
+	require.NoError(t, onePass(t, reconciler))
+	require.Equal(t, []string{testInstance}, partial.calls)
+	assert.Equal(t, StatusStopping, h.record(t).Status)
+
+	// Every node answers and the VM is in its stopped record.
+	partial.err = nil
+	partial.state = instanceStateStopped
+	require.NoError(t, onePass(t, reconciler))
+	assert.Equal(t, StatusStopped, h.record(t).Status)
+}
+
 // The caller the pass assumed had died is alive and already stopping the VM, so
 // the reconciler's own command is refused. Retrying that until the bound would
 // fail an instance whose stop is landing.

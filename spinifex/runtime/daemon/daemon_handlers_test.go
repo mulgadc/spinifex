@@ -1083,7 +1083,7 @@ func TestHandleEC2ModifyVolume_VolumeNotFound(t *testing.T) {
 		Size:     aws.Int64(16),
 	}
 	reqData, _ := json.Marshal(input)
-	reply, err := daemon.natsConn.Request("ec2.ModifyVolume", reqData, 5*time.Second)
+	reply, err := natsRequestAs(daemon.natsConn, "ec2.ModifyVolume", reqData, testAccountID, 5*time.Second)
 	require.NoError(t, err)
 
 	var errResp map[string]any

@@ -13,7 +13,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 const DISMISSED_KEY = "spinifex:v1:sandbox-welcome"
 
 function stubHost(hostname: string) {
-  vi.stubGlobal("location", { hostname })
+  vi.stubGlobal("location", new URL(`https://${hostname}/`))
 }
 
 describe("SandboxWelcomeDialog", () => {

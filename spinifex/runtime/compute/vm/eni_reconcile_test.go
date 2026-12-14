@@ -153,7 +153,7 @@ func TestRemoveENIDeviceBySlot(t *testing.T) {
 		t.Fatalf("seed netdev: %v", err)
 	}
 
-	if err := mgr.RemoveENIDeviceBySlot(v, 2); err != nil {
+	if err := mgr.RemoveENIDeviceBySlot(v, 2, nil); err != nil {
 		t.Fatalf("RemoveENIDeviceBySlot: %v", err)
 	}
 	if stub.HasDevice("net-eni-2") {
@@ -167,10 +167,10 @@ func TestRemoveENIDeviceBySlot(t *testing.T) {
 func TestRemoveENIDeviceBySlot_NoQMP(t *testing.T) {
 	mgr := NewManagerWithDeps(Deps{})
 	v := &VM{ID: "i-noqmp"}
-	if err := mgr.RemoveENIDeviceBySlot(v, 1); err == nil {
+	if err := mgr.RemoveENIDeviceBySlot(v, 1, nil); err == nil {
 		t.Fatalf("expected error for nil QMPClient")
 	}
-	if err := mgr.RemoveENIDeviceBySlot(nil, 1); err == nil {
+	if err := mgr.RemoveENIDeviceBySlot(nil, 1, nil); err == nil {
 		t.Fatalf("expected error for nil instance")
 	}
 }
@@ -178,7 +178,7 @@ func TestRemoveENIDeviceBySlot_NoQMP(t *testing.T) {
 func TestRemoveENIDeviceBySlot_DeviceDelFails(t *testing.T) {
 	mgr, v, stub := newHotPlugTestVM(t, 4)
 	// No device seeded → stub device_del returns "not found".
-	if err := mgr.RemoveENIDeviceBySlot(v, 9); err == nil {
+	if err := mgr.RemoveENIDeviceBySlot(v, 9, nil); err == nil {
 		t.Fatalf("expected device_del error for absent device")
 	}
 	_ = stub

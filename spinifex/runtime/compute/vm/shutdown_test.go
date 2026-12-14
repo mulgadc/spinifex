@@ -1484,7 +1484,7 @@ func TestShutdownAndUnmount_PIDFileRemovedBeforeTimeout_NoForceKill(t *testing.T
 
 	go func() {
 		time.Sleep(20 * time.Millisecond)
-		_ = hostprocess.RemovePidFile("i-pid-removed")
+		_ = hostprocess.RemoveGuestPid("i-pid-removed")
 	}()
 
 	instance := &VM{ID: "i-pid-removed", QMPClient: nil}
@@ -1662,7 +1662,7 @@ func TestTerminate_SealFailure_Tolerated(t *testing.T) {
 func TestGracefulPowerdown_ResendReachesALateGuest(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	require.NoError(t, hostprocess.WritePidFile("i-late", os.Getpid()))
-	t.Cleanup(func() { _ = hostprocess.RemovePidFile("i-late") })
+	t.Cleanup(func() { _ = hostprocess.RemoveGuestPid("i-late") })
 
 	var presses int
 	recorder := &qmpRecorder{}
@@ -1697,7 +1697,7 @@ func TestGracefulPowerdown_ResendReachesALateGuest(t *testing.T) {
 func TestGracefulPowerdown_WedgedGuestTimesOut(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	require.NoError(t, hostprocess.WritePidFile("i-wedged", os.Getpid()))
-	t.Cleanup(func() { _ = hostprocess.RemovePidFile("i-wedged") })
+	t.Cleanup(func() { _ = hostprocess.RemoveGuestPid("i-wedged") })
 
 	qmpClient, cancel := newMockQMPClient(t, func(cmd qmp.QMPCommand) map[string]any {
 		if cmd.Execute == "query-status" {

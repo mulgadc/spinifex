@@ -332,18 +332,6 @@ func TestRun_AnUnwatchableSourceStillResyncs(t *testing.T) {
 	p.waitFor(t, 3, "resync passes despite the watch never establishing")
 }
 
-func TestFixed_ReportsItsBucketAndFilter(t *testing.T) {
-	t.Parallel()
-	bucket := kvstore.NewBucket(nil, kvstore.Config{Name: "b"})
-	src := reconciler.Fixed(bucket, "node.*")
-
-	buckets, err := src.Buckets(t.Context())
-	require.NoError(t, err)
-	require.Len(t, buckets, 1)
-	assert.Equal(t, "b", buckets[0].Name())
-	assert.Equal(t, "node.*", src.Filter())
-}
-
 func TestBucket_WatchOnANilJetStreamReportsTheConfiguredMessage(t *testing.T) {
 	t.Parallel()
 	bucket := kvstore.NewBucket(nil, kvstore.Config{

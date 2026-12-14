@@ -234,6 +234,10 @@ func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateV
 		// The ownership check is the key: a snapshot outside the caller's prefix
 		// is not found, so the endpoint never confirms another account's IDs.
 		snapMeta, err := s.metadata.GetSnapshot(ctx, accountID, snapshotID)
+		if err != nil && !ebsmetadata.IsAbsent(err) {
+			slog.ErrorContext(ctx, "CreateVolume: snapshot read failed", "snapshotId", snapshotID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 		if err != nil || snapMeta.Hidden() {
 			slog.ErrorContext(ctx, "CreateVolume: snapshot not found", "snapshotId", snapshotID, "err", err)
 			return nil, errors.New(awserrors.ErrorInvalidSnapshotNotFound)
@@ -871,18 +875,15 @@ type volumeModificationResult struct {
 
 // fetchVolumeModificationsByIDs reads each requested volume's document through
 // fetchVolumeMetasByIDs, returning results positionally aligned with volumeIDs.
-// A read the deadline stopped is ServerInternal; every other failure, including
-// a cross-tenant volume, is InvalidVolume.NotFound.
+// Each per-ID error is the one fetchVolumeMetasByIDs gave.
 func (s *VolumeServiceImpl) fetchVolumeModificationsByIDs(ctx context.Context, volumeIDs []*string, accountID string) []volumeModificationResult {
 	metas := s.fetchVolumeMetasByIDs(ctx, volumeIDs, accountID)
 	results := make([]volumeModificationResult, len(metas))
 	for i, r := range metas {
 		switch {
-		case r.absent:
-		case r.unread:
-			results[i] = volumeModificationResult{err: r.err}
 		case r.err != nil:
-			results[i] = volumeModificationResult{err: errors.New(awserrors.ErrorInvalidVolumeNotFound)}
+			results[i] = volumeModificationResult{err: r.err}
+		case r.absent:
 		default:
 			results[i] = volumeModificationResult{modification: ebsModificationToEC2(r.meta.VolumeID, r.meta.Modification)}
 		}
@@ -916,12 +917,10 @@ func (s *VolumeServiceImpl) fetchVolumesByIDs(ctx context.Context, volumeIDs []*
 }
 
 // volumeMetaResult bundles a per-ID document lookup. absent marks a nil entry
-// in the requested IDs, which is neither a document nor an error. unread marks
-// an ID the deadline stopped, which says nothing about whether it exists.
+// in the requested IDs, which is neither a document nor an error.
 type volumeMetaResult struct {
 	meta   ebsmetadata.Volume
 	absent bool
-	unread bool
 	err    error
 }
 
@@ -954,7 +953,7 @@ func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs
 		}
 		// select picks either ready case, so the deadline is checked again.
 		if ctx.Err() != nil {
-			results[i] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
+			results[i] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal)}
 			continue
 		}
 		wg.Add(1)
@@ -963,7 +962,7 @@ func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs
 			defer func() { <-slots }()
 			// The worker can start after the deadline the dispatcher checked.
 			if ctx.Err() != nil {
-				results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
+				results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal)}
 				return
 			}
 			meta, err := s.metadata.GetVolume(ctx, accountID, volID)
@@ -971,8 +970,6 @@ func (s *VolumeServiceImpl) fetchVolumeMetasByIDs(ctx context.Context, volumeIDs
 				switch {
 				case objectstore.IsNoSuchKeyError(err):
 					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorInvalidVolumeNotFound)}
-				case ctx.Err() != nil:
-					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal), unread: true}
 				default:
 					results[idx] = volumeMetaResult{err: errors.New(awserrors.ErrorServerInternal)}
 				}
@@ -1094,7 +1091,7 @@ func (s *VolumeServiceImpl) GetVolumeMetadata(accountID, volumeID string) (ebsme
 func (s *VolumeServiceImpl) getVolumeMetadata(ctx context.Context, accountID, volumeID string) (ebsmetadata.Volume, error) {
 	meta, err := s.metadata.GetVolume(ctx, accountID, volumeID)
 	if err != nil {
-		if objectstore.IsNoSuchKeyError(err) {
+		if ebsmetadata.IsAbsent(err) {
 			slog.WarnContext(ctx, "volume metadata not found", "volumeId", volumeID)
 			return ebsmetadata.Volume{}, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 		}
@@ -1132,6 +1129,10 @@ func (s *VolumeServiceImpl) modifyVolume(ctx context.Context, input *ec2.ModifyV
 	}
 
 	meta, err := s.metadata.GetVolume(ctx, accountID, volumeID)
+	if err != nil && !ebsmetadata.IsAbsent(err) {
+		slog.ErrorContext(ctx, "ModifyVolume: volume read failed", "volumeId", volumeID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if err != nil || meta.TenantID != accountID {
 		return nil, errors.New(awserrors.ErrorInvalidVolumeNotFound)
 	}

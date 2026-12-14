@@ -101,7 +101,7 @@ func TestOVNFixtureListener_CreateSealsOneListenerAndRepeats(t *testing.T) {
 		Protocol: aws.String(ProtocolTCP), Port: aws.Int64(80),
 		DefaultActions: []*elbv2.Action{{Type: aws.String(ActionTypeForward), TargetGroupArn: aws.String(tgArn)}},
 	}, got)
-	h.requireCalls(map[string][]string{KVBucketELBv2: {"LeaderGet " + nameKey, "Get " + tgKey, "LeaderGet " + nameKey, "Update " + nameKey}})
+	h.requireCalls(map[string][]string{KVBucketELBv2: {"LeaderGet " + nameKey, "LeaderGet " + tgKey, "LeaderGet " + nameKey, "Update " + nameKey}})
 
 	owner := h.owner("ovn-nlb")
 	assert.Equal(t, uint64(2), owner.OwnerRevision)
@@ -122,7 +122,7 @@ func TestOVNFixtureListener_CreateSealsOneListenerAndRepeats(t *testing.T) {
 	again, err := h.listener(listenerInput(lbArn, tgArn, 80))
 	require.NoError(t, err, "the same settings repeat")
 	assert.Equal(t, got, again)
-	h.requireCalls(map[string][]string{KVBucketELBv2: {"LeaderGet " + nameKey, "Get " + tgKey, "LeaderGet " + nameKey}})
+	h.requireCalls(map[string][]string{KVBucketELBv2: {"LeaderGet " + nameKey, "LeaderGet " + tgKey, "LeaderGet " + nameKey}})
 	assert.Equal(t, elbBefore, h.state(KVBucketELBv2))
 	assert.Equal(t, uint64(2), h.owner("ovn-nlb").OwnerRevision)
 

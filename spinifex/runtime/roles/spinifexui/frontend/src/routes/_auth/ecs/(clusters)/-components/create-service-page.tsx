@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQueries } from "@tanstack/react-query"
 import { Controller, useForm, useWatch } from "react-hook-form"
 
 import {
@@ -53,10 +53,21 @@ export function CreateServicePage({
 }: CreateServicePageProps) {
   const createService = useCreateService()
 
-  const { data: taskDefArns } = useSuspenseQuery(ecsTaskDefinitionsQueryOptions)
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
-  const { data: sgData } = useSuspenseQuery(ec2SecurityGroupsQueryOptions)
-  const { data: tgData } = useSuspenseQuery(elbv2TargetGroupsQueryOptions)
+  const [
+    { data: taskDefArns },
+    { data: subnetsData },
+    { data: sgData },
+    { data: tgData },
+  ] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [
+      ecsTaskDefinitionsQueryOptions,
+      ec2SubnetsQueryOptions,
+      ec2SecurityGroupsQueryOptions,
+      elbv2TargetGroupsQueryOptions,
+    ],
+  })
+
   const subnets = subnetsData.Subnets ?? []
   const securityGroups = sgData.SecurityGroups ?? []
   const targetGroups = tgData.TargetGroups ?? []

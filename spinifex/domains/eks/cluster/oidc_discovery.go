@@ -60,6 +60,11 @@ func (p *OIDCPublisher) ServeDiscoveryDocument(w http.ResponseWriter, r *http.Re
 	}
 
 	meta, err := GetClusterMeta(r.Context(), kv, clusterName)
+	if err != nil && !isAbsentKey(err) {
+		slog.Error("OIDC discovery: read cluster meta", "accountID", accountID, "cluster", clusterName, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
 	if err != nil || meta == nil || meta.OIDCIssuer == "" {
 		http.NotFound(w, r)
 		return
@@ -92,7 +97,12 @@ func (p *OIDCPublisher) ServeJWKS(w http.ResponseWriter, r *http.Request, accoun
 
 	entry, err := kv.Get(r.Context(), OIDCJWKSKey(clusterName))
 	if err != nil {
-		http.NotFound(w, r)
+		if isAbsentKey(err) {
+			http.NotFound(w, r)
+			return
+		}
+		slog.Error("OIDC JWKS: read JWKS", "accountID", accountID, "cluster", clusterName, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
@@ -101,6 +111,12 @@ func (p *OIDCPublisher) ServeJWKS(w http.ResponseWriter, r *http.Request, accoun
 	if _, err := w.Write(entry.Value()); err != nil {
 		slog.Debug("OIDC JWKS: write response", "err", err)
 	}
+}
+
+// isAbsentKey reports whether a cluster read failed because the key does not
+// exist. A cluster name that is not a valid key cannot exist either.
+func isAbsentKey(err error) bool {
+	return errors.Is(err, ErrClusterNotFound) || errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey)
 }
 
 func writeOIDCJSON(w http.ResponseWriter, v any) {

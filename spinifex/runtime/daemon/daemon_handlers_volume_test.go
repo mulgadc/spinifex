@@ -545,3 +545,47 @@ func TestDetachVolume_FencedInstanceOwnedElsewhereRefused(t *testing.T) {
 		assert.Equal(t, "vol-kept", v.EBSRequests.Requests[0].Name)
 	})
 }
+
+// A fresh attach to a running instance answers "attaching", as AWS does, and
+// DescribeVolumes then reports the attachment as "attached".
+func TestAttachVolume_RunningInstanceAnswersAttaching(t *testing.T) {
+	daemon, store := createFullTestDaemonWithStore(t, sharedNATSURL)
+	instanceID, volumeID := "i-attach-fresh", "vol-attach-fresh"
+
+	qmpClient, cancelQMP := newMockQMPClient(t, nil)
+	defer cancelQMP()
+	daemon.vmMgr.Insert(&vm.VM{
+		ID: instanceID, Status: vm.StateRunning, AccountID: testAccountID,
+		InstanceType: getTestInstanceType(t), Instance: &ec2.Instance{}, QMPClient: qmpClient,
+	})
+	seedVolumeConfig(t, daemon, store, ebsmetadata.Volume{
+		VolumeID: volumeID, CapacityGiB: 10, State: "available", TenantID: testAccountID,
+	})
+	fake := serveFakeNodeProvider(t, daemon.natsConn, daemon.node)
+	fake.setPublish(func(string) ebsprovider.PublishVolumeResponse { return publishedNBD("nbd://127.0.0.1:10809") })
+
+	sub, err := daemon.natsConn.Subscribe("ec2.cmd."+instanceID, daemon.handleEC2Events)
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
+	cmd, err := json.Marshal(ec2v1.EC2InstanceCommand{
+		ID:               instanceID,
+		Attributes:       ec2v1.EC2CommandAttributes{AttachVolume: true},
+		AttachVolumeData: &ec2v1.AttachVolumeData{VolumeID: volumeID, Device: "/dev/sdf"},
+	})
+	require.NoError(t, err)
+
+	resp, err := natsRequest(daemon.natsConn, "ec2.cmd."+instanceID, cmd, 10*time.Second)
+	require.NoError(t, err)
+	var attachment ec2.VolumeAttachment
+	require.NoError(t, json.Unmarshal(resp.Data, &attachment), string(resp.Data))
+	require.NotNil(t, attachment.State, string(resp.Data))
+	assert.Equal(t, ec2.VolumeAttachmentStateAttaching, *attachment.State)
+	assert.Equal(t, "/dev/sdf", aws.StringValue(attachment.Device))
+
+	out, err := daemon.volumeService.DescribeVolumes(t.Context(),
+		&ec2.DescribeVolumesInput{VolumeIds: []*string{aws.String(volumeID)}}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.Volumes, 1)
+	require.Len(t, out.Volumes[0].Attachments, 1)
+	assert.Equal(t, ec2.VolumeAttachmentStateAttached, aws.StringValue(out.Volumes[0].Attachments[0].State))
+}

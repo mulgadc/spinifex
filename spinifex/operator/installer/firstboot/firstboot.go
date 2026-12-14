@@ -108,6 +108,13 @@ done`
 		setupOVN = `echo "[firstboot] setup-ovn deferred to provisioning controller"`
 	}
 
+	// spinifex.target cannot start without the config that formation writes, so
+	// a start before the controller forms the cluster only waits out its timeout.
+	startServices := "systemctl start spinifex.target"
+	if cfg.SkipFormation {
+		startServices = `echo "[firstboot] spinifex.target not started: node awaits cluster formation by the provisioning controller"`
+	}
+
 	callbackBlock := ""
 	if cfg.InstallCallback != "" {
 		callbackBlock = fmt.Sprintf(
@@ -238,13 +245,14 @@ systemctl enable spinifex-firewall.service
 # JetStream ENOSPC-latch watchdog never runs and a full disk needs a manual restart.
 systemctl enable --now spinifex-nats-watchdog.timer
 
-# Mark complete only after every step above has succeeded. Until this point,
-# any failure (set -e) leaves the marker absent and the next reboot retries
-# firstboot from the top.
+%s
+
+# Mark complete only after every step that can fail, the start above included.
+# Until this point, any failure (set -e) leaves the marker absent and the next
+# reboot retries firstboot from the top.
 mkdir -p "$(dirname "$DONE_MARKER")"
 touch "$DONE_MARKER"
 %s
-systemctl start spinifex.target
 
 # Wait for the daemon to bring up external networking. When external_mode=pool
 # is configured the daemon creates br-ext (the OVN external bridge) during
@@ -263,7 +271,7 @@ if grep -q 'external_mode.*pool' /etc/spinifex/spinifex.toml 2>/dev/null; then
         echo "[firstboot] warning: br-ext not up after 30s — external networking may be delayed"
     fi
 fi
-`, cfg.Hostname, ovnPrestart, setupOVN, clusterCmd, callbackBlock)
+`, cfg.Hostname, ovnPrestart, setupOVN, clusterCmd, startServices, callbackBlock)
 
 	path := filepath.Join(root, "usr/local/bin/spinifex-firstboot.sh")
 	return os.WriteFile(path, []byte(script), 0o755) //nolint:gosec // G306: spinifex-firstboot.sh runs as a systemd ExecStart and must be executable (0755); it is world-readable, so it must never contain credentials or tokenised callback URLs.

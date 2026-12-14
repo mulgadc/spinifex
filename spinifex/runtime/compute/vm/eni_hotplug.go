@@ -43,12 +43,21 @@ type HotPlugENIResult struct {
 // (3) device_add, (4) poll query-pci. On failure, prior steps are rolled back
 // and the slot is returned. Instance must be running with a live QMPClient.
 func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac string) (HotPlugENIResult, error) {
+	return m.HotPlugENIAt(ctx, instance, eniID, mac, 0)
+}
+
+// HotPlugENIAt is HotPlugENI that puts a container guest's ENI in slot want
+// when want is above zero. A VM takes the first free slot.
+func (m *Manager) HotPlugENIAt(ctx context.Context, instance *VM, eniID, mac string, want int) (HotPlugENIResult, error) {
 	if instance == nil {
 		return HotPlugENIResult{}, ErrInstanceNotFound
 	}
 	if status := m.Status(instance); status != StateRunning {
 		return HotPlugENIResult{}, fmt.Errorf("%w: cannot hot-plug ENI on instance %s in state %s",
 			ErrInvalidTransition, instance.ID, status)
+	}
+	if isContainer(instance) {
+		return m.hotPlugContainerENI(ctx, instance, eniID, mac, want)
 	}
 	if instance.QMPClient == nil {
 		return HotPlugENIResult{}, fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)
@@ -58,8 +67,8 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 	// the lock to include the hot-plugged ENI's tap in NetworkIn/Out.
 	defer refreshTelemetryMeta(instance)
 
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
 	if existing, ok := instance.ENIRequests.AttachedByENIID[eniID]; ok {
 		// Idempotent re-attach against the same instance is a noop —
@@ -150,12 +159,21 @@ func (m *Manager) HotPlugENI(ctx context.Context, instance *VM, eniID, mac strin
 // HotUnplugENI runs the reverse 4-step detach pipeline. force=true shortens
 // the poll budget at the cost of potentially leaving a dangling device.
 func (m *Manager) HotUnplugENI(ctx context.Context, instance *VM, eniID string, force bool) error {
+	return m.HotUnplugENIIf(ctx, instance, eniID, force, nil)
+}
+
+// HotUnplugENIIf runs HotUnplugENI only when holds, called under the ENI
+// mutex, reports true; an attach or detach cannot run between the two.
+func (m *Manager) HotUnplugENIIf(ctx context.Context, instance *VM, eniID string, force bool, holds func() bool) error {
 	if instance == nil {
 		return ErrInstanceNotFound
 	}
 	if status := m.Status(instance); status != StateRunning {
 		return fmt.Errorf("%w: cannot hot-unplug ENI from instance %s in state %s",
 			ErrInvalidTransition, instance.ID, status)
+	}
+	if isContainer(instance) {
+		return m.hotUnplugContainerENI(ctx, instance, eniID, holds)
 	}
 	if instance.QMPClient == nil {
 		return fmt.Errorf("%w: instance %s", ErrQMPUnavailable, instance.ID)
@@ -165,9 +183,12 @@ func (m *Manager) HotUnplugENI(ctx context.Context, instance *VM, eniID string, 
 	// the lock to drop the detached ENI's tap from NetworkIn/Out.
 	defer refreshTelemetryMeta(instance)
 
-	instance.ENIRequests.Mu.Lock()
-	defer instance.ENIRequests.Mu.Unlock()
+	instance.ENIRequests.Lock()
+	defer instance.ENIRequests.Unlock()
 
+	if holds != nil && !holds() {
+		return fmt.Errorf("%w: %s", ErrENIAttachmentChanged, eniID)
+	}
 	slot, ok := instance.ENIRequests.AttachedByENIID[eniID]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrENINotAttached, eniID)
@@ -214,7 +235,7 @@ func (m *Manager) HotUnplugENI(ctx context.Context, instance *VM, eniID string, 
 }
 
 // releaseSlotLocked returns slot to the free-list and clears the
-// AttachedByENIID entry. Caller must hold instance.ENIRequests.Mu.
+// AttachedByENIID entry. Caller must hold instance.ENIRequests lock.
 func (m *Manager) releaseSlotLocked(instance *VM, eniID string, slot int) {
 	delete(instance.ENIRequests.AttachedByENIID, eniID)
 	instance.ENIRequests.AvailableSlots = append(instance.ENIRequests.AvailableSlots, slot)

@@ -2,6 +2,7 @@ package awsapi_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -232,5 +233,39 @@ func TestECSRegisterTaskDefinition_UnresolvedRoleARNsAreNotRejected(t *testing.T
 			code, _ := awserrors.ResolveErrorCode(err)
 			assert.NotEqual(t, awserrors.ErrorInvalidParameterValue, code)
 		})
+	}
+}
+
+// A describe list above the AWS limit fails with AWS's error through the
+// gateway, and the gate's own cap still answers first above 1,024 references.
+func TestECSRequest_DescribeItemLimits(t *testing.T) {
+	h := gwtest.Scoped(gwtest.Statement("Allow", "ecs:*", "*"))
+	refs := func(field string, n int) string {
+		items := make([]string, n)
+		for i := range items {
+			items[i] = fmt.Sprintf("r%d", i)
+		}
+		b, err := json.Marshal(map[string]any{"cluster": "prod", field: items})
+		require.NoError(t, err)
+		return string(b)
+	}
+	cases := []struct {
+		action, body, wantCode, wantMsg string
+	}{
+		{"DescribeServices", refs("services", 11), awserrors.ErrorECSInvalidParameter, "service names can have at most 10 items."},
+		{"DescribeTasks", refs("tasks", 101), awserrors.ErrorECSInvalidParameter, "taskIds can have at most 100 items."},
+		{"DescribeTasks", refs("tasks", 1025), awserrors.ErrorMalformedQueryString, ""},
+	}
+	for _, tc := range cases {
+		err := dispatchECS(t, h, tc.action, tc.body)
+		require.Error(t, err)
+		if tc.wantMsg == "" {
+			assert.Equal(t, tc.wantCode, err.Error())
+			continue
+		}
+		code, msg, ok := awserrors.ResolveErrorDetail(err)
+		require.True(t, ok, "%s: err = %v", tc.action, err)
+		assert.Equal(t, tc.wantCode, code, tc.action)
+		assert.Equal(t, tc.wantMsg, msg, tc.action)
 	}
 }

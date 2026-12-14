@@ -180,6 +180,18 @@ func (p *pooledJetStream) reset() error {
 		name := info.Config.Name
 		want, keep := p.buckets[name]
 		if !keep || !reflect.DeepEqual(want, info.Config) {
+			// A delete leaves the files on disk while an earlier delete of the
+			// same name is still being removed, and the next stream of that
+			// name recovers them. A purged stream leaves nothing to recover.
+			if info.State.Msgs > 0 {
+				s, err := js.Stream(ctx, name)
+				if err != nil {
+					return err
+				}
+				if err := s.Purge(ctx); err != nil {
+					return err
+				}
+			}
 			if err := js.DeleteStream(ctx, name); err != nil {
 				return err
 			}

@@ -205,7 +205,7 @@ func TestLiveManager_DeletePort(t *testing.T) {
 // TestLiveManager_DeletePort_AlreadyAbsentIsNoop proves DeletePort is
 // idempotent: a retry (or a race with the reconciler's orphan prune) against
 // an already-gone LSP must not error, matching how the codebase treats
-// already-gone resources elsewhere (e.g. ForceDeleteInstanceENI).
+// already-gone resources elsewhere (e.g. DetachAndDeleteENI).
 func TestLiveManager_DeletePort_AlreadyAbsentIsNoop(t *testing.T) {
 	mgr, _ := newLiveManagerForTest(t)
 	ctx := context.Background()

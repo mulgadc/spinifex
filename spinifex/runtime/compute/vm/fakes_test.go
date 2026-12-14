@@ -15,6 +15,7 @@ type fakeResourceController struct {
 	canAllocateRet int
 	bound          []string
 	opened         []string
+	takes          int // every successful Allocate and AllocateAdopted
 }
 
 func newFakeResourceController() *fakeResourceController {
@@ -28,6 +29,7 @@ func (f *fakeResourceController) Allocate(typeName string) error {
 		return f.allocateErr
 	}
 	f.allocated[typeName]++
+	f.takes++
 	return nil
 }
 
@@ -38,6 +40,7 @@ func (f *fakeResourceController) AllocateAdopted(typeName string) error {
 	defer f.mu.Unlock()
 	f.allocated[typeName]++
 	f.adopted[typeName]++
+	f.takes++
 	return nil
 }
 

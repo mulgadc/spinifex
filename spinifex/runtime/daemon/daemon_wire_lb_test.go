@@ -232,7 +232,7 @@ func newSubscribeTestDaemon(t *testing.T, nc *nats.Conn, gatewayURL, accessKey s
 		// subscribeAll now binds d.eipService.Method eagerly; production always
 		// sets the disabled stub when EIP is unconfigured, so mirror that here to
 		// avoid a nil-interface method-value panic while building the table.
-		eipService: ec2eip.NewDisabledEIPService(),
+		eipService: ec2eip.NewDisabledEIPService(""),
 	}
 }
 

@@ -23,7 +23,7 @@ import {
   ListUserPoliciesCommand,
   ListUsersCommand,
 } from "@aws-sdk/client-iam"
-import { queryOptions } from "@tanstack/react-query"
+import { type QueryClient, queryOptions } from "@tanstack/react-query"
 
 import { getIamClient } from "@/lib/aws-client"
 import { decodePolicyDocument } from "@/lib/json"
@@ -332,3 +332,87 @@ export const iamGroupsForUserQueryOptions = (userName: string) =>
     },
     staleTime: 300_000,
   })
+
+// Each detail view's queries, started together so none waits for another.
+// Cached data counts as loaded: the view refetches stale data when it mounts.
+// The user's set is its Overview tab: Settings reads the user and access keys.
+export async function loadIamUserOverview(
+  queryClient: QueryClient,
+  userName: string,
+) {
+  await Promise.all([
+    queryClient.query({
+      ...iamAttachedUserPoliciesQueryOptions(userName),
+      staleTime: "static",
+    }),
+    queryClient.query({ ...iamPoliciesQueryOptions, staleTime: "static" }),
+    queryClient.query({
+      ...iamGroupsForUserQueryOptions(userName),
+      staleTime: "static",
+    }),
+    queryClient.query({
+      ...iamUserPoliciesQueryOptions(userName),
+      staleTime: "static",
+    }),
+  ])
+}
+
+export async function loadIamRoleDetail(
+  queryClient: QueryClient,
+  roleName: string,
+) {
+  await Promise.all([
+    queryClient.query({
+      ...iamRoleQueryOptions(roleName),
+      staleTime: "static",
+    }),
+    queryClient.query({
+      ...iamAttachedRolePoliciesQueryOptions(roleName),
+      staleTime: "static",
+    }),
+    queryClient.query({
+      ...iamInstanceProfilesForRoleQueryOptions(roleName),
+      staleTime: "static",
+    }),
+    queryClient.query({ ...iamPoliciesQueryOptions, staleTime: "static" }),
+    queryClient.query({
+      ...iamRolePoliciesQueryOptions(roleName),
+      staleTime: "static",
+    }),
+  ])
+}
+
+export async function loadIamGroupDetail(
+  queryClient: QueryClient,
+  groupName: string,
+) {
+  await Promise.all([
+    queryClient.query({
+      ...iamGroupQueryOptions(groupName),
+      staleTime: "static",
+    }),
+    queryClient.query({
+      ...iamAttachedGroupPoliciesQueryOptions(groupName),
+      staleTime: "static",
+    }),
+    queryClient.query({ ...iamPoliciesQueryOptions, staleTime: "static" }),
+    queryClient.query({ ...iamUsersQueryOptions, staleTime: "static" }),
+    queryClient.query({
+      ...iamGroupPoliciesQueryOptions(groupName),
+      staleTime: "static",
+    }),
+  ])
+}
+
+export async function loadIamInstanceProfileDetail(
+  queryClient: QueryClient,
+  instanceProfileName: string,
+) {
+  await Promise.all([
+    queryClient.query({
+      ...iamInstanceProfileQueryOptions(instanceProfileName),
+      staleTime: "static",
+    }),
+    queryClient.query({ ...iamRolesQueryOptions, staleTime: "static" }),
+  ])
+}

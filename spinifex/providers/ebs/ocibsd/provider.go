@@ -23,6 +23,7 @@ import (
 	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/providers/cloud/oci"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 )
 
 // Freeform tags ocibsd sets on the OCI resources it creates. They carry a
@@ -82,6 +83,17 @@ type Config struct {
 	DetachTimeout time.Duration
 	// PublishTimeout bounds a whole publish, attach and login included.
 	PublishTimeout time.Duration
+
+	// Labeler labels a device for the guest that opens it. Nil means the
+	// running kernel.
+	Labeler selinux.Labeler
+}
+
+func (p *Provider) labeler() selinux.Labeler {
+	if p.cfg.Labeler != nil {
+		return p.cfg.Labeler
+	}
+	return selinux.Host{}
 }
 
 // Provider is the ocibsd EBSProvider for one node.

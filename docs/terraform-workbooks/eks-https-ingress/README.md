@@ -60,7 +60,7 @@ The LBC is installed as a managed **addon** (`aws_eks_addon`). Spinifex wires th
 | IAM Roles | `eks-https-cluster-role`, `eks-https-node-role` | Control-plane and worker roles |
 | ECR Repository | `spinifex-demo` | Holds the demo image the workers pull |
 | EKS Cluster | `eks-https` | Public + private endpoints |
-| Node Group | `workers` | `node_desired_size` `t3.medium` worker(s) — 1 or 3 |
+| Node Group | `workers` | `node_desired_size` `t3.medium` worker(s) — 1 or 3. On an arm64 host, set `node_instance_type=t4g.medium` and `ami_type=AL2_ARM_64` |
 | Addon | `aws-load-balancer-controller` | Provisions the ALB from the Ingress |
 | ACM Certificate | `eks-https-ingress` | Self-signed, imported; attached to the HTTPS listener |
 | K8s Deployment + Service | `spinifex-demo` | Themed demo image, 2 replicas, NodePort |
@@ -109,6 +109,8 @@ tofu apply
 This brings up the cluster, the workers, the NAT gateway, the LBC addon, the ACM cert, and the `spinifex-demo` ECR repository. Give it a few minutes to reach `ACTIVE` and for the LBC addon to report healthy.
 
 ### Step 3. Build and Push the Demo Image
+
+Build the image on a host of the worker architecture. The arm64 workers (`t4g.medium`) cannot run an image built on an x86_64 workstation.
 
 ```bash
 cd ../demo-app

@@ -216,6 +216,10 @@ func (s *stubIAMService) ListInstanceProfileTags(_ string, _ *iam.ListInstancePr
 func (s *stubIAMService) TagOpenIDConnectProvider(_ string, _ *iam.TagOpenIDConnectProviderInput) (*iam.TagOpenIDConnectProviderOutput, error) {
 	return &iam.TagOpenIDConnectProviderOutput{}, nil
 }
+func (s *stubIAMService) UpdateOpenIDConnectProviderThumbprint(_ string, _ *iam.UpdateOpenIDConnectProviderThumbprintInput) (*iam.UpdateOpenIDConnectProviderThumbprintOutput, error) {
+	return &iam.UpdateOpenIDConnectProviderThumbprintOutput{}, nil
+}
+
 func (s *stubIAMService) UntagOpenIDConnectProvider(_ string, _ *iam.UntagOpenIDConnectProviderInput) (*iam.UntagOpenIDConnectProviderOutput, error) {
 	return &iam.UntagOpenIDConnectProviderOutput{}, nil
 }
@@ -355,12 +359,6 @@ func TestGetRootUser(t *testing.T) {
 
 	_, err = GetRootUser(testAccountID, &accountService{account: &iamdomain.Account{CreatedAt: "not-a-time"}})
 	require.EqualError(t, err, awserrors.ErrorInternalError)
-}
-
-func TestListUsers(t *testing.T) {
-	svc := &stubIAMService{}
-	_, err := ListUsers(testAccountID, &iam.ListUsersInput{}, svc)
-	require.NoError(t, err)
 }
 
 func TestDeleteUser(t *testing.T) {
@@ -671,12 +669,6 @@ func TestListPolicyVersions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestListPolicies(t *testing.T) {
-	svc := &stubIAMService{}
-	_, err := ListPolicies(testAccountID, &iam.ListPoliciesInput{}, svc)
-	require.NoError(t, err)
 }
 
 func TestDeletePolicy(t *testing.T) {

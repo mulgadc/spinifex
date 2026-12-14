@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
@@ -188,12 +189,11 @@ func (m *routeManager) AddSubnetEgress(ctx context.Context, vpcID string, spec S
 		}
 	}
 
-	nexthop := spec.Nexthop
 	row := &nbdb.LogicalRouterPolicy{
 		Priority: spec.Priority,
 		Match:    match,
 		Action:   "reroute",
-		Nexthop:  &nexthop,
+		Nexthops: []string{spec.Nexthop},
 		Options:  map[string]string{},
 		ExternalIDs: map[string]string{
 			"spinifex:subnet":      spec.SubnetID,
@@ -353,7 +353,8 @@ func policyMatches(existing *nbdb.LogicalRouterPolicy, want SubnetEgressSpec) bo
 	if existing.Action != "reroute" {
 		return false
 	}
-	if existing.Nexthop == nil || *existing.Nexthop != want.Nexthop {
+	// A row with the deprecated nexthop column set is drift: OVN 26.03 ignores it.
+	if existing.Nexthop != nil || !slices.Equal(existing.Nexthops, []string{want.Nexthop}) {
 		return false
 	}
 	if existing.ExternalIDs["spinifex:output_port"] != want.OutputPort {

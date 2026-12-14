@@ -17,6 +17,7 @@ import { InfoList, InfoTip } from "@/components/info-tip"
 import { InlineTags } from "@/components/inline-tags"
 import { PageHeading } from "@/components/page-heading"
 import { PickerNoticeText } from "@/components/picker-notice"
+import { SectionNav, SectionNavLink } from "@/components/section-nav"
 import { SelectionBar } from "@/components/selection-bar"
 import { StateBadge } from "@/components/state-badge"
 import {
@@ -158,6 +159,14 @@ export function PatternsSection() {
       </Specimen>
       <Specimen label="Back link">
         <BackLink to="/design">Back to the catalogue</BackLink>
+      </Specimen>
+      <Specimen label="Section tabs: sibling pages of one resource, each a route, so Back works">
+        <div className="w-full">
+          <SectionNav label="Example sections">
+            <SectionNavLink to="/design">Catalogue</SectionNavLink>
+            <SectionNavLink to="/s3/ls">Buckets</SectionNavLink>
+          </SectionNav>
+        </div>
       </Specimen>
       <Specimen label="Selection bar">
         <div className="w-full">

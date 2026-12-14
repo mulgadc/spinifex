@@ -82,7 +82,7 @@ func TestExecProcessAndKill(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Test PID file removed
-	err = WaitForPidFileRemoval("utilsunittest", 100*time.Millisecond)
+	err = WaitForGuestPidRemoval("utilsunittest", 100*time.Millisecond)
 	assert.Error(t, err) // Should timeout since file should still exist
 
 	time.Sleep(20 * time.Millisecond)
@@ -92,7 +92,7 @@ func TestExecProcessAndKill(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Test PID file removed
-	err = WaitForPidFileRemoval("utilsunittest", 1*time.Second)
+	err = WaitForGuestPidRemoval("utilsunittest", 1*time.Second)
 	assert.NoError(t, err) // Should timeout since file should still exist
 
 	// Verify process is killed
@@ -100,7 +100,7 @@ func TestExecProcessAndKill(t *testing.T) {
 	assert.Error(t, err) // Should return an error since process is killed
 }
 
-func TestWaitForPidFile(t *testing.T) {
+func TestWaitForGuestPid(t *testing.T) {
 	t.Parallel()
 	t.Run("returns pid when file appears within timeout", func(t *testing.T) {
 		t.Parallel()
@@ -113,7 +113,7 @@ func TestWaitForPidFile(t *testing.T) {
 			_ = WritePidFile(name, 4242)
 		}()
 
-		pid, err := WaitForPidFile(name, time.Second)
+		pid, err := WaitForGuestPid(name, time.Second)
 		require.NoError(t, err)
 		assert.Equal(t, 4242, pid)
 	})
@@ -123,7 +123,7 @@ func TestWaitForPidFile(t *testing.T) {
 		const name = "wait-pidfile-missing"
 		_ = RemovePidFile(name)
 
-		_, err := WaitForPidFile(name, 100*time.Millisecond)
+		_, err := WaitForGuestPid(name, 100*time.Millisecond)
 		assert.Error(t, err)
 	})
 
@@ -134,20 +134,20 @@ func TestWaitForPidFile(t *testing.T) {
 		t.Cleanup(func() { _ = RemovePidFile(name) })
 
 		start := time.Now()
-		pid, err := WaitForPidFile(name, time.Second)
+		pid, err := WaitForGuestPid(name, time.Second)
 		require.NoError(t, err)
 		assert.Equal(t, 7777, pid)
 		assert.Less(t, time.Since(start), 50*time.Millisecond)
 	})
 }
 
-func TestWaitForPidFileRemoval_AlreadyGoneReturnsBeforeFirstPoll(t *testing.T) {
+func TestWaitForGuestPidRemoval_AlreadyGoneReturnsBeforeFirstPoll(t *testing.T) {
 	t.Parallel()
 	const name = "wait-pidfile-removal-absent"
 	_ = RemovePidFile(name)
 
 	// The poll ticks every 100ms, so this timeout fails unless absence is seen up front.
-	require.NoError(t, WaitForPidFileRemoval(name, 20*time.Millisecond))
+	require.NoError(t, WaitForGuestPidRemoval(name, 20*time.Millisecond))
 }
 
 func TestWaitForUnixSocket(t *testing.T) {

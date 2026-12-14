@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	lambdav1 "github.com/mulgadc/spinifex/contracts/lambda/v1"
 	"github.com/mulgadc/spinifex/spinifex/agents/lambda/hostlink"
 	"github.com/mulgadc/spinifex/spinifex/foundation/pki"
@@ -115,11 +116,12 @@ func (g *Generation) GuestEntries(hostAddr string) map[string][]byte {
 // certificate and accepts only this generation's guest certificate.
 func (g *Generation) ServerConfig() *tls.Config {
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		MaxVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{g.host},
-		NextProtos:   []string{hostlink.Protocol},
-		ClientAuth:   tls.RequireAnyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: tlsconfig.Curves,
+		Certificates:     []tls.Certificate{g.host},
+		NextProtos:       []string{hostlink.Protocol},
+		ClientAuth:       tls.RequireAnyClientCert,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if cs.NegotiatedProtocol != hostlink.Protocol {
 				return fmt.Errorf("guestconn: application protocol %q, want %q", cs.NegotiatedProtocol, hostlink.Protocol)

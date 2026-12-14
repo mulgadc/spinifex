@@ -40,9 +40,14 @@ func GetPasswordData(ctx context.Context, input *ec2.GetPasswordDataInput, natsC
 	topic := fmt.Sprintf("ec2.%s.GetPasswordData", *input.InstanceId)
 	output, err := natsmsg.NATSRequest[ec2.GetPasswordDataOutput](ctx, natsConn, topic, input, getPasswordDataTimeout, accountID)
 	if err != nil {
-		// No daemon subscription or timeout: stopped/terminated/non-existent instances all surface as NotFound.
-		if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, nats.ErrTimeout) {
+		// No daemon subscription: stopped/terminated/non-existent instances all
+		// surface as NotFound. A timeout says nothing about the instance.
+		if errors.Is(err, nats.ErrNoResponders) {
 			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", *input.InstanceId)
+		}
+		if errors.Is(err, nats.ErrTimeout) {
+			slog.ErrorContext(ctx, "GetPasswordData: request timed out", "instance_id", *input.InstanceId, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		slog.ErrorContext(ctx, "GetPasswordData: request failed", "instance_id", *input.InstanceId, "err", err)
 		return nil, err

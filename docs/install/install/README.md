@@ -66,6 +66,10 @@ This guide installs Spinifex on a single server using the binary installer. For 
 >
 > **Setup references:** [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for the topology.
 
+### Disk
+
+Install Spinifex on an SSD or NVMe drive. Spinifex does not support an HDD as its install drive.
+
 ## Instructions
 
 ## Step 1. Install Spinifex

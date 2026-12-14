@@ -75,6 +75,38 @@ test.describe("VPCs", () => {
     await expect(panel.getByLabel("IPv4 CIDR block")).toBeVisible()
     await expect(page.getByRole("table", { name: "VPCs" })).toBeVisible()
   })
+
+  test("refuses a link-local CIDR before it sends CreateVpc", async ({
+    api,
+    page,
+  }) => {
+    const created: string[] = []
+    api.handle("CreateVpc", (params) => {
+      created.push(params.get("CidrBlock") ?? "")
+
+      return ec2(
+        "CreateVpc",
+        `<vpc><vpcId>${FREE_VPC_ID}</vpcId></vpc>`,
+      )(params)
+    })
+
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto("/ec2/describe-vpcs")
+    await page.getByRole("link", { name: "Create VPC" }).click()
+
+    const panel = page.getByRole("region", { name: "Create VPC" })
+    await panel.getByLabel("IPv4 CIDR block").fill("169.254.10.0/24")
+    await panel.getByRole("button", { name: "Create VPC" }).click()
+
+    await expect(
+      panel.getByText(
+        "CIDR must not overlap the link-local block 169.254.0.0/16",
+      ),
+    ).toBeVisible()
+    expect(created).toStrictEqual([])
+    await page.evaluate(async () => await document.fonts.ready)
+    await expect(panel).toHaveScreenshot("vpc-create-link-local.png")
+  })
 })
 
 test.describe("internet gateways", () => {

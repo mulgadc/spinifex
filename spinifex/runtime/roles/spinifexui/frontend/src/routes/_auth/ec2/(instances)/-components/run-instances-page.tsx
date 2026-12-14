@@ -1,4 +1,4 @@
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQueries } from "@tanstack/react-query"
 import { useState } from "react"
 import { useForm, useWatch } from "react-hook-form"
 
@@ -67,13 +67,6 @@ interface RunInstancesPageProps {
 }
 
 function useRunInstancesData() {
-  const { data: imagesData } = useSuspenseQuery(ec2ImagesQueryOptions)
-  const { data: keyPairsData } = useSuspenseQuery(ec2KeyPairsQueryOptions)
-
-  const { data: instanceTypesData } = useSuspenseQuery(
-    ec2InstanceTypesQueryOptions,
-  )
-
   // Not a suspense query: the figure is a refinement of the form, so a session
   // whose policy does not grant the action still gets a usable launch panel.
   const { data: capacityData } = useQuery(instanceTypeCapacityQueryOptions)
@@ -81,11 +74,28 @@ function useRunInstancesData() {
   // cannot describe them still gets the flat list.
   const { data: routeTablesData } = useQuery(ec2RouteTablesQueryOptions)
 
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
-  const { data: pgData } = useSuspenseQuery(ec2PlacementGroupsQueryOptions)
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
-  const { data: sgData } = useSuspenseQuery(ec2SecurityGroupsQueryOptions)
-  const { data: ltData } = useSuspenseQuery(ec2LaunchTemplatesQueryOptions)
+  const [
+    { data: imagesData },
+    { data: keyPairsData },
+    { data: instanceTypesData },
+    { data: subnetsData },
+    { data: pgData },
+    { data: vpcsData },
+    { data: sgData },
+    { data: ltData },
+  ] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [
+      ec2ImagesQueryOptions,
+      ec2KeyPairsQueryOptions,
+      ec2InstanceTypesQueryOptions,
+      ec2SubnetsQueryOptions,
+      ec2PlacementGroupsQueryOptions,
+      ec2VpcsQueryOptions,
+      ec2SecurityGroupsQueryOptions,
+      ec2LaunchTemplatesQueryOptions,
+    ],
+  })
 
   const images = (imagesData.Images ?? []).filter(
     (image) => !isSystemManagedImage(image),

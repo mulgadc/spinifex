@@ -2,7 +2,7 @@
 # Runs as root on the Oracle Linux build system, one stage per call, driven by
 # build-oracle-appliance.sh from the payload directory it copied over.
 #   prepare.sh check      refuse anything but OL 10.2+ on UEK R8, x86_64
-#   prepare.sh update     dnf update, SELinux permissive; prints PREPARE_REBOOT=1 if
+#   prepare.sh update     dnf update; prints PREPARE_REBOOT=1 if
 #                         the newest kernel is not the running one
 #   prepare.sh install    install Spinifex, uninitialised and not enabled
 #   prepare.sh appliance  spinifex login, first-boot service, console placeholder
@@ -46,9 +46,6 @@ stage_check() {
 }
 
 stage_update() {
-    setenforce 0 2>/dev/null || true
-    sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
-    [ "$(getenforce)" != Enforcing ] || die "SELinux is still enforcing"
     dnf update -y
     stage_check strict >/dev/null
     local newest

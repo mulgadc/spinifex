@@ -26,6 +26,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/runtime/formation"
 	"github.com/mulgadc/spinifex/spinifex/runtime/host/hostos"
@@ -311,6 +312,16 @@ func GenerateServerCert(configDir, bindIP, awsRegion, servicesDomain string, ext
 	dnsNames := append(AWSGWServiceDNSNames(awsRegion, servicesDomain), extraDNS...)
 	return GenerateSignedCert(filepath.Join(configDir, "server.pem"), filepath.Join(configDir, "server.key"),
 		caCertPath, caKeyPath, ips, dnsNames)
+}
+
+// NATSCurvePreferences renders tlsconfig.Curves as a nats.conf list, so the
+// NATS server pins the same key exchanges as the Go TLS endpoints.
+func (ConfigSettings) NATSCurvePreferences() string {
+	names := make([]string, len(tlsconfig.Curves))
+	for i, c := range tlsconfig.Curves {
+		names[i] = strconv.Quote(c.String())
+	}
+	return "[" + strings.Join(names, ", ") + "]"
 }
 
 // PredastoreDataDir is the root a Predastore host keeps its per-node state

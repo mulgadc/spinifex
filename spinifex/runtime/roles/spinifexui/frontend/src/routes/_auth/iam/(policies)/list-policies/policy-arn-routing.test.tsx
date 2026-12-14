@@ -33,15 +33,6 @@ vi.mock("@/lib/signed-fetch", () => ({
   signedAdminFetch: vi.fn().mockRejectedValue(new Error("not authorized")),
 }))
 
-vi.mock("@/lib/sts", () => ({
-  getStsClient: () => ({
-    send: vi.fn().mockResolvedValue({
-      Account: "000000000001",
-      Arn: "arn:aws:iam::000000000001:user/test",
-    }),
-  }),
-}))
-
 vi.mock("@/lib/auth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth")>()
 
@@ -58,6 +49,8 @@ vi.mock("@/lib/auth", async (importOriginal) => {
 
 import { ThemeProvider } from "@/components/theme-provider"
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { adminVersionQueryOptions } from "@/queries/admin"
+import { callerIdentityQueryOptions } from "@/queries/sts"
 import { createTestQueryClient } from "@/test/render"
 
 import { routeTree } from "../../../../../routeTree.gen"
@@ -78,6 +71,21 @@ function policyArnsRequested(): (string | undefined)[] {
 
 function renderAppAt(path: string) {
   const queryClient = createTestQueryClient()
+
+  // The shell reads the caller's identity and version. Seeded, they are final
+  // at first render, so no update lands after the test outside act.
+  queryClient.setQueryData(callerIdentityQueryOptions.queryKey, {
+    $metadata: {},
+    Account: "000000000001",
+    Arn: "arn:aws:iam::000000000001:user/test",
+  })
+  queryClient.setQueryData(adminVersionQueryOptions.queryKey, {
+    version: "test",
+    commit: "test",
+    os: "linux",
+    arch: "amd64",
+    license: "test",
+  })
 
   const router = createRouter({
     routeTree,

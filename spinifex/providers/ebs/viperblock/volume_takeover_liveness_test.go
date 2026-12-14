@@ -25,7 +25,7 @@ type fakeLiveness struct {
 	asked int
 }
 
-func (f *fakeLiveness) LastSeen(context.Context, string) (time.Time, bool, error) {
+func (f *fakeLiveness) LastSeen(context.Context, string, time.Time) (time.Time, bool, error) {
 	f.asked++
 	return f.seen, f.found, f.err
 }
@@ -160,7 +160,7 @@ func TestHeartbeatLiveness_ReadsWhatTheDaemonWrites(t *testing.T) {
 	t.Cleanup(nc.Close)
 
 	live := newHeartbeatLiveness(nc)
-	_, _, err = live.LastSeen(t.Context(), "node-a")
+	_, _, err = live.LastSeen(t.Context(), "node-a", time.Now())
 	require.Error(t, err, "a missing bucket is unknown, never a reason to call a node gone")
 
 	js, err := jetstream.New(nc)
@@ -168,7 +168,7 @@ func TestHeartbeatLiveness_ReadsWhatTheDaemonWrites(t *testing.T) {
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket})
 	require.NoError(t, err)
 
-	_, found, err := live.LastSeen(t.Context(), "node-a")
+	_, found, err := live.LastSeen(t.Context(), "node-a", time.Now())
 	require.NoError(t, err)
 	assert.False(t, found, "no heartbeat record means the node has not been seen")
 
@@ -180,14 +180,14 @@ func TestHeartbeatLiveness_ReadsWhatTheDaemonWrites(t *testing.T) {
 	_, err = kv.Put(t.Context(), clusterv1.HeartbeatKey("node-a"), beat)
 	require.NoError(t, err)
 
-	seen, found, err := live.LastSeen(t.Context(), "node-a")
+	seen, found, err := live.LastSeen(t.Context(), "node-a", time.Now())
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.WithinDuration(t, time.Now(), seen, nodeLivenessWindow)
 
 	_, err = kv.Put(t.Context(), clusterv1.HeartbeatKey("node-b"), []byte("{"))
 	require.NoError(t, err)
-	_, found, err = live.LastSeen(t.Context(), "node-b")
+	_, found, err = live.LastSeen(t.Context(), "node-b", time.Now())
 	require.NoError(t, err)
 	assert.False(t, found, "a record that cannot be dated vouches for nothing")
 }

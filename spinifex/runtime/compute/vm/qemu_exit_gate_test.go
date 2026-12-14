@@ -236,7 +236,7 @@ func corruptPidFileSurvivesTheOrphanReaper(t *testing.T, content string) {
 	reaped, err := m.NewOrphanQEMUReaper().Sweep(context.Background())
 	require.NoError(t, err)
 	assert.Zero(t, reaped)
-	_, perr := hostprocess.ReadPidFile(id)
+	_, perr := hostprocess.ReadGuestPid(id)
 	assert.NotErrorIs(t, perr, fs.ErrNotExist, "the unreadable PID file must not be removed")
 	assert.NotContains(t, store.terminated, id, "unknown QEMU state must not finalize the instance")
 
@@ -273,7 +273,7 @@ func TestTeardownReaperRemovesTheLocalUEFIStoreOnceQEMUIsGone(t *testing.T) {
 
 func pidFileExists(t *testing.T, id string) bool {
 	t.Helper()
-	_, err := hostprocess.ReadPidFile(id)
+	_, err := hostprocess.ReadGuestPid(id)
 	return !errors.Is(err, fs.ErrNotExist)
 }
 

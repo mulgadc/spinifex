@@ -7,7 +7,7 @@ import {
   type PanelSearch,
   panelSearchFields,
 } from "@/lib/panel-search"
-import { iamGroupsQueryOptions } from "@/queries/iam"
+import { iamGroupsQueryOptions, loadIamGroupDetail } from "@/queries/iam"
 
 import { GroupsPage } from "../-components/groups-page"
 
@@ -15,7 +15,16 @@ export const Route = createFileRoute("/_auth/iam/(groups)/list-groups/")({
   validateSearch: z.object(panelSearchFields),
   // Defaults stay out of the URL, so the plain list keeps its plain address.
   search: { middlewares: [stripSearchParams(CLOSED_PANEL)] },
-  loader: async ({ context }) => {
+  loaderDeps: ({ search }) => ({ selected: search.selected }),
+  loader: async ({ context, deps }) => {
+    // The open panel's queries start beside the list's, so none waits for
+    // another. The panel shows their errors, so this start ignores them.
+    if (deps.selected !== "") {
+      void loadIamGroupDetail(context.queryClient, deps.selected).catch(
+        () => null,
+      )
+    }
+
     await context.queryClient.query({
       ...iamGroupsQueryOptions,
       staleTime: "static",

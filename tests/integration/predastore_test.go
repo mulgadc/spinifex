@@ -82,6 +82,63 @@ func TestPredastoreObjectLifecycle(t *testing.T) {
 	require.NoError(t, err, "get %s after delete", key2)
 }
 
+// TestPredastoreBucketCORSRoundTrip checks that the rules PutBucketCors stores
+// come back unchanged from GetBucketCors, and that DeleteBucketCors removes them.
+func TestPredastoreBucketCORSRoundTrip(t *testing.T) {
+	fixture := testpredastore.Start(t)
+	cli := predastoreS3Client(t, fixture)
+
+	bucket := fmt.Sprintf("predastore-cors-%d", time.Now().UnixNano())
+	_, err := cli.CreateBucket(&s3.CreateBucketInput{Bucket: aws.String(bucket)})
+	require.NoError(t, err, "create bucket %s", bucket)
+	t.Cleanup(func() {
+		_, _ = cli.DeleteBucket(&s3.DeleteBucketInput{Bucket: aws.String(bucket)})
+	})
+
+	_, err = cli.GetBucketCors(&s3.GetBucketCorsInput{Bucket: aws.String(bucket)})
+	require.Equal(t, "NoSuchCORSConfiguration", predastoreErrorCode(err), "get before put")
+
+	rules := []*s3.CORSRule{
+		{
+			ID:             aws.String("uploads"),
+			AllowedOrigins: aws.StringSlice([]string{"https://app.example.com"}),
+			AllowedMethods: aws.StringSlice([]string{"GET", "PUT"}),
+			AllowedHeaders: aws.StringSlice([]string{"*"}),
+			ExposeHeaders:  aws.StringSlice([]string{"ETag"}),
+			MaxAgeSeconds:  aws.Int64(3000),
+		},
+		{
+			// A zero max age is a value, not an absent field.
+			AllowedOrigins: aws.StringSlice([]string{"*"}),
+			AllowedMethods: aws.StringSlice([]string{"HEAD"}),
+			MaxAgeSeconds:  aws.Int64(0),
+		},
+	}
+	_, err = cli.PutBucketCors(&s3.PutBucketCorsInput{
+		Bucket:            aws.String(bucket),
+		CORSConfiguration: &s3.CORSConfiguration{CORSRules: rules},
+	})
+	require.NoError(t, err, "put bucket cors")
+
+	got, err := cli.GetBucketCors(&s3.GetBucketCorsInput{Bucket: aws.String(bucket)})
+	require.NoError(t, err, "get bucket cors")
+	require.Equal(t, rules, got.CORSRules)
+
+	_, err = cli.DeleteBucketCors(&s3.DeleteBucketCorsInput{Bucket: aws.String(bucket)})
+	require.NoError(t, err, "delete bucket cors")
+	_, err = cli.GetBucketCors(&s3.GetBucketCorsInput{Bucket: aws.String(bucket)})
+	require.Equal(t, "NoSuchCORSConfiguration", predastoreErrorCode(err), "get after delete")
+}
+
+// predastoreErrorCode returns the S3 error code of err, or "" when err has none.
+func predastoreErrorCode(err error) string {
+	var aerr awserr.Error
+	if errors.As(err, &aerr) {
+		return aerr.Code()
+	}
+	return ""
+}
+
 // predastoreS3Client builds an aws-sdk-go v1 S3 client against the shared
 // predastore fixture daemon. TLS verification is skipped: the fixture serves
 // the S3 API under a self-signed certificate it generates for itself (see

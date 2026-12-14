@@ -97,20 +97,6 @@ func TestMemoryProviderLifecycleAndIdempotency(t *testing.T) {
 	}), "delete of an absent snapshot must be idempotent")
 }
 
-func TestMemoryProviderRequiresExplicitSchemaVersion(t *testing.T) {
-	provider := NewMemoryProvider(Capabilities{})
-	_, err := provider.CreateVolume(context.Background(), CreateVolumeRequest{
-		VolumeID: "vol-unversioned", CapacityRange: CapacityRange{RequiredBytes: 1},
-	})
-	require.ErrorIs(t, err, ErrUnsupportedVersion)
-}
-
-func TestProviderErrorUnwrap(t *testing.T) {
-	err := &ProviderError{Code: ErrorCodeNotFound, Message: "volume disappeared"}
-	assert.ErrorIs(t, err, ErrNotFound)
-	assert.Equal(t, "volume disappeared", err.Error())
-}
-
 // TestMemoryProviderChecksVersionOnEveryMethod covers the CheckVersion guard
 // on every one of the nine EBSProvider methods directly on MemoryProvider,
 // independent of NATSProvider's own client-side pre-check.

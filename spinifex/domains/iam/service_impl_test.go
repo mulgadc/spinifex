@@ -2968,18 +2968,6 @@ func TestValidatePolicyDocument_ResourceARNFormat(t *testing.T) {
 // Helper Function Tests (Policy)
 // ============================================================================
 
-func TestGeneratePolicyID(t *testing.T) {
-	t.Parallel()
-	id, err := generateIAMID("ANPA")
-	assert.NoError(t, err)
-	assert.Equal(t, "ANPA", id[:4])
-	assert.Len(t, id, 21) // ANPA + 17 hex chars
-
-	id2, err := generateIAMID("ANPA")
-	assert.NoError(t, err)
-	assert.NotEqual(t, id, id2)
-}
-
 // ============================================================================
 // Validator Tests
 // ============================================================================

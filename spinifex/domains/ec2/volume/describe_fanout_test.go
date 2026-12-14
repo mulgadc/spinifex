@@ -60,9 +60,6 @@ type describeByIDs func(ctx context.Context, svc *VolumeServiceImpl, ids []*stri
 var describeFamily = []struct {
 	name string
 	call describeByIDs
-	// storeFailure is the error code a store failure that is not NoSuchKey
-	// gives today. The modifications path maps every failure to not-found.
-	storeFailure string
 }{
 	{"DescribeVolumes", func(ctx context.Context, svc *VolumeServiceImpl, ids []*string) ([]string, error) {
 		out, err := svc.DescribeVolumes(ctx, &ec2.DescribeVolumesInput{VolumeIds: ids}, testVolAccountID)
@@ -74,7 +71,7 @@ var describeFamily = []struct {
 			got = append(got, aws.StringValue(v.VolumeId))
 		}
 		return got, nil
-	}, awserrors.ErrorServerInternal},
+	}},
 	{"DescribeVolumeStatus", func(ctx context.Context, svc *VolumeServiceImpl, ids []*string) ([]string, error) {
 		out, err := svc.DescribeVolumeStatus(ctx, &ec2.DescribeVolumeStatusInput{VolumeIds: ids}, testVolAccountID)
 		if err != nil {
@@ -85,7 +82,7 @@ var describeFamily = []struct {
 			got = append(got, aws.StringValue(v.VolumeId))
 		}
 		return got, nil
-	}, awserrors.ErrorServerInternal},
+	}},
 	{"DescribeVolumesModifications", func(ctx context.Context, svc *VolumeServiceImpl, ids []*string) ([]string, error) {
 		out, err := svc.DescribeVolumesModifications(ctx, &ec2.DescribeVolumesModificationsInput{VolumeIds: ids}, testVolAccountID)
 		if err != nil {
@@ -96,7 +93,7 @@ var describeFamily = []struct {
 			got = append(got, aws.StringValue(v.VolumeId))
 		}
 		return got, nil
-	}, awserrors.ErrorInvalidVolumeNotFound},
+	}},
 }
 
 // seedFanoutVolumes writes n volume documents, each with a modification record
@@ -189,7 +186,7 @@ func TestDescribeVolumesFamily_KeepsPerIDResults(t *testing.T) {
 
 			_, err = m.call(context.Background(), svc, []*string{aws.String(ids[0]), aws.String(ids[2])})
 			require.Error(t, err)
-			assert.Equal(t, m.storeFailure, err.Error(), "a store failure that is not NoSuchKey")
+			assert.Equal(t, awserrors.ErrorServerInternal, err.Error(), "a store failure that is not NoSuchKey")
 		})
 	}
 }

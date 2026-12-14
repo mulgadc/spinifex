@@ -1,0 +1,12 @@
+# A gb10 instance gets eth0 as a veth, which has no permanent MAC, so the
+# cloud-init netplan match on the MAC never applies. Kind=veth limits this to
+# gb10 instances; a VM's NIC is not a veth.
+[Match]
+Name=eth0
+Kind=veth
+
+[Network]
+DHCP=ipv4
+
+[DHCP]
+UseMTU=true

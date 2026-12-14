@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/private/protocol/json/jsonutil"
 	"github.com/aws/aws-sdk-go/service/ecs"
+	"github.com/aws/aws-sdk-go/service/elbv2"
 	ecsv1 "github.com/mulgadc/spinifex/contracts/ecs/v1"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/nats-io/nats.go/jetstream"
@@ -22,6 +23,7 @@ import (
 type stubRegistrar struct {
 	registered   []string
 	deregistered []string
+	targetType   string // "" answers ip
 }
 
 func key(tg, ip string, port int) string { return fmt.Sprintf("%s|%s|%d", tg, ip, port) }
@@ -34,6 +36,110 @@ func (r *stubRegistrar) Register(_ context.Context, _, tg, ip string, port int) 
 func (r *stubRegistrar) Deregister(_ context.Context, _, tg, ip string, port int) error {
 	r.deregistered = append(r.deregistered, key(tg, ip, port))
 	return nil
+}
+
+func (r *stubRegistrar) TargetType(_ context.Context, _, tg string) (string, error) {
+	if tg == missingTGARN {
+		return "", awserrors.Errorf(awserrors.ErrorELBv2TargetGroupNotFound, "One or more target groups not found")
+	}
+	if r.targetType == "" {
+		return elbv2.TargetTypeEnumIp, nil
+	}
+	return r.targetType, nil
+}
+
+const (
+	lbTGARN      = "arn:aws:elasticloadbalancing:ap-southeast-2:123456789012:targetgroup/web/abc"
+	missingTGARN = "arn:aws:elasticloadbalancing:ap-southeast-2:123456789012:targetgroup/gone/def"
+)
+
+// registerLBTaskDef registers a family whose app container maps port 80 in
+// the given network mode.
+func registerLBTaskDef(t *testing.T, svc *Service, family, mode string) {
+	t.Helper()
+	_, err := svc.RegisterTaskDefinition(t.Context(), &ecs.RegisterTaskDefinitionInput{
+		Family: aws.String(family), NetworkMode: aws.String(mode),
+		ContainerDefinitions: []*ecs.ContainerDefinition{{
+			Name: aws.String("app"), Image: aws.String("registry/app:1"),
+			Cpu: aws.Int64(128), Memory: aws.Int64(256), Essential: aws.Bool(true),
+			PortMappings: []*ecs.PortMapping{{ContainerPort: aws.Int64(80)}},
+		}},
+	}, testAccountID)
+	require.NoError(t, err)
+}
+
+func lbInput(family, container string, port int64, tg string) *ecs.CreateServiceInput {
+	return &ecs.CreateServiceInput{
+		Cluster: aws.String("web"), ServiceName: aws.String("web"), TaskDefinition: aws.String(family),
+		DesiredCount: aws.Int64(0),
+		LoadBalancers: []*ecs.LoadBalancer{{
+			TargetGroupArn: aws.String(tg), ContainerName: aws.String(container), ContainerPort: aws.Int64(port),
+		}},
+	}
+}
+
+// CreateService refuses a load balancer whose tasks could never be registered,
+// instead of running tasks the target group never sees.
+func TestService_CreateService_RefusesUnregistrableLoadBalancer(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		mode, container string
+		port            int64
+		tg, targetType  string
+		want            string
+	}{
+		"bridge":               {mode: NetworkModeBridge, container: "app", port: 80, tg: lbTGARN, want: "uses bridge"},
+		"host":                 {mode: NetworkModeHost, container: "app", port: 80, tg: lbTGARN, want: "uses host"},
+		"instance target":      {mode: NetworkModeAwsvpc, container: "app", port: 80, tg: lbTGARN, targetType: "instance", want: "has target type instance"},
+		"unknown port":         {mode: NetworkModeAwsvpc, container: "app", port: 8080, tg: lbTGARN, want: "container port 8080"},
+		"unknown container":    {mode: NetworkModeAwsvpc, container: "web", port: 80, tg: lbTGARN, want: "container web"},
+		"missing target group": {mode: NetworkModeAwsvpc, container: "app", port: 80, tg: missingTGARN, want: "was not found"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			svc, reg, kv := serviceTestRig(t)
+			reg.targetType = tc.targetType
+			registerLBTaskDef(t, svc, "lb", tc.mode)
+
+			_, err := svc.CreateService(t.Context(), lbInput("lb", tc.container, tc.port, tc.tg), testAccountID)
+			require.Error(t, err)
+			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorECSInvalidParameter), err.Error())
+			assert.Contains(t, err.Error(), tc.want)
+			found, gerr := taskdefinition.GetJSON(t.Context(), kv, ServiceKey("web", "web"), &ServiceRecord{})
+			require.NoError(t, gerr)
+			assert.False(t, found, "a refused service must not be persisted")
+		})
+	}
+}
+
+// UpdateService refuses a task definition that would stop the service's
+// existing load balancer from registering, and keeps the current deployment.
+func TestService_UpdateService_RefusesTaskDefThatBreaksLoadBalancer(t *testing.T) {
+	t.Parallel()
+	svc, reg, kv := serviceTestRig(t)
+	registerLBTaskDef(t, svc, "lb", NetworkModeAwsvpc)
+	registerLBTaskDef(t, svc, "lb-bridge", NetworkModeBridge)
+	_, err := svc.CreateService(t.Context(), lbInput("lb", "app", 80, lbTGARN), testAccountID)
+	require.NoError(t, err)
+
+	_, err = svc.UpdateService(t.Context(), &ecs.UpdateServiceInput{
+		Cluster: aws.String("web"), Service: aws.String("web"), TaskDefinition: aws.String("lb-bridge"),
+	}, testAccountID)
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorECSInvalidParameter), err.Error())
+
+	// Re-applying the current task definition starts no deployment, so it is not checked.
+	reg.targetType = elbv2.TargetTypeEnumInstance
+	_, err = svc.UpdateService(t.Context(), &ecs.UpdateServiceInput{
+		Cluster: aws.String("web"), Service: aws.String("web"), TaskDefinition: aws.String("lb"),
+	}, testAccountID)
+	require.NoError(t, err)
+
+	var rec ServiceRecord
+	_, err = taskdefinition.GetJSON(t.Context(), kv, ServiceKey("web", "web"), &rec)
+	require.NoError(t, err)
+	assert.Equal(t, "lb", rec.primaryDeployment().TaskDefFamily)
 }
 
 // serviceTestRig wires a Service with a stub registrar and a seeded cluster +
@@ -565,13 +671,8 @@ func TestService_StopTask_StopsAndDeregisters(t *testing.T) {
 	svc, reg, kv := serviceTestRig(t)
 	const tgARN = "arn:aws:elasticloadbalancing:ap-southeast-2:123456789012:targetgroup/web/abc"
 
-	_, err := svc.CreateService(context.Background(), &ecs.CreateServiceInput{
-		Cluster: aws.String("web"), ServiceName: aws.String("web"), TaskDefinition: aws.String("app"),
-		DesiredCount: aws.Int64(0),
-		LoadBalancers: []*ecs.LoadBalancer{{
-			TargetGroupArn: aws.String(tgARN), ContainerName: aws.String("app"), ContainerPort: aws.Int64(80),
-		}},
-	}, testAccountID)
+	registerLBTaskDef(t, svc, "lb", NetworkModeAwsvpc)
+	_, err := svc.CreateService(context.Background(), lbInput("lb", "app", 80, tgARN), testAccountID)
 	require.NoError(t, err)
 
 	task := &TaskRecord{
@@ -703,13 +804,8 @@ func TestService_TargetGroup_RegisterOnRunningDeregisterOnStopped(t *testing.T) 
 	svc, reg, kv := serviceTestRig(t)
 	const tgARN = "arn:aws:elasticloadbalancing:ap-southeast-2:123456789012:targetgroup/web/abc"
 
-	_, err := svc.CreateService(context.Background(), &ecs.CreateServiceInput{
-		Cluster: aws.String("web"), ServiceName: aws.String("web"), TaskDefinition: aws.String("app"),
-		DesiredCount: aws.Int64(0),
-		LoadBalancers: []*ecs.LoadBalancer{{
-			TargetGroupArn: aws.String(tgARN), ContainerName: aws.String("app"), ContainerPort: aws.Int64(80),
-		}},
-	}, testAccountID)
+	registerLBTaskDef(t, svc, "lb", NetworkModeAwsvpc)
+	_, err := svc.CreateService(context.Background(), lbInput("lb", "app", 80, tgARN), testAccountID)
 	require.NoError(t, err)
 
 	// Seed an awsvpc service task with an ENI IP (bypasses live ENI provisioning).

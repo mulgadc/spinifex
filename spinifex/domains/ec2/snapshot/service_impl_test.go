@@ -244,6 +244,24 @@ func TestCreateSnapshot_VolumeNotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), awserrors.ErrorInvalidVolumeNotFound)
 }
 
+// Only a volume document that is not there is InvalidVolume.NotFound. A read
+// that fails says nothing about the volume.
+func TestCreateSnapshot_FailedVolumeReadIsNotNotFound(t *testing.T) {
+	t.Parallel()
+
+	svc, store := setupTestSnapshotService(t)
+	seedVolumeDocument(t, store, ebsmetadata.Volume{VolumeID: "vol-unreadable", CapacityGiB: 10, State: "available"})
+	failing := &faultStore{ObjectStore: store, putsBefore: -1, failVolumeGet: true}
+	svc.metadata = ebsmetadata.NewStore(failing, "test-bucket")
+
+	_, err := svc.CreateSnapshot(context.Background(), &ec2.CreateSnapshotInput{VolumeId: aws.String("vol-unreadable")}, testAccountID)
+	assert.EqualError(t, err, awserrors.ErrorServerInternal)
+
+	svc.metadata = ebsmetadata.NewStore(store, "test-bucket")
+	_, err = svc.CreateSnapshot(context.Background(), &ec2.CreateSnapshotInput{VolumeId: aws.String("vol-absent")}, testAccountID)
+	assert.EqualError(t, err, awserrors.ErrorInvalidVolumeNotFound)
+}
+
 // TestDescribeSnapshots tests listing all snapshots.
 func TestDescribeSnapshots(t *testing.T) {
 	t.Parallel()

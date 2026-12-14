@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQueries } from "@tanstack/react-query"
 import {
   type DeepPartialSkipArrayKey,
   useForm,
@@ -48,9 +48,16 @@ interface CreateTransitGatewayVpcAttachmentPageProps {
 export function CreateTransitGatewayVpcAttachmentPage({
   onClose,
 }: CreateTransitGatewayVpcAttachmentPageProps) {
-  const { data: tgwData } = useSuspenseQuery(ec2TransitGatewaysQueryOptions)
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
-  const { data: subnetsData } = useSuspenseQuery(ec2SubnetsQueryOptions)
+  const [{ data: tgwData }, { data: vpcsData }, { data: subnetsData }] =
+    useSuspenseQueries({
+      // Independent of each other, so they are fetched together.
+      queries: [
+        ec2TransitGatewaysQueryOptions,
+        ec2VpcsQueryOptions,
+        ec2SubnetsQueryOptions,
+      ],
+    })
+
   const createMutation = useCreateTransitGatewayVpcAttachment()
 
   // A pending gateway refuses attachments until it is available.

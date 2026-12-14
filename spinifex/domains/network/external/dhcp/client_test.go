@@ -90,20 +90,6 @@ func TestFakeReleaseClearsTrackedLease(t *testing.T) {
 	}
 }
 
-func TestFakeRenewNilLease(t *testing.T) {
-	f := dhcp.NewFake()
-	if _, err := f.Renew(context.Background(), nil); err == nil {
-		t.Fatal("expected error for nil lease")
-	}
-}
-
-func TestFakeReleaseNilIsNoop(t *testing.T) {
-	f := dhcp.NewFake()
-	if err := f.Release(context.Background(), nil); err != nil {
-		t.Fatalf("expected nil, got %v", err)
-	}
-}
-
 func TestNClient4ValidatesInputs(t *testing.T) {
 	c := dhcp.NewNClient4(0)
 	if _, err := c.Acquire(context.Background(), dhcp.AcquireRequest{}); err == nil {

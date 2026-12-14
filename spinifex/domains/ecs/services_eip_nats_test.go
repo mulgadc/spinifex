@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/mulgadc/spinifex/internal/testkit"
+	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -121,4 +124,36 @@ func TestNATSEIPManager_ReleaseDisassociatesThenReleases(t *testing.T) {
 	defer backend.mu.Unlock()
 	assert.Equal(t, fakeAssocID, backend.disassociated)
 	assert.Equal(t, fakeAllocID, backend.releasedAlloc)
+}
+
+// The registrar reads targetType with the ELBv2 point lookup, never the
+// DescribeTargetGroups list, and passes TargetGroupNotFound through with its code.
+func TestNATSTargetRegistrar_TargetType(t *testing.T) {
+	t.Parallel()
+	_, nc := testutil.StartTestNATS(t)
+	sub, err := nc.Subscribe(elbv2domain.TargetGroupTypeSubject, func(msg *nats.Msg) {
+		var in elbv2domain.TargetGroupTypeInput
+		_ = json.Unmarshal(msg.Data, &in)
+		if in.TargetGroupArn == missingTGARN {
+			_ = msg.Respond(awserrors.GenerateErrorPayload(awserrors.ErrorELBv2TargetGroupNotFound))
+			return
+		}
+		data, _ := json.Marshal(&elbv2domain.TargetGroupTypeOutput{TargetType: elbv2.TargetTypeEnumInstance})
+		_ = msg.Respond(data)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	var listed atomic.Bool
+	listSub, err := nc.Subscribe("elbv2.DescribeTargetGroups", func(*nats.Msg) { listed.Store(true) })
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listSub.Unsubscribe() })
+
+	reg := newNATSTargetRegistrar(nc)
+	tt, err := reg.TargetType(t.Context(), testAccountID, lbTGARN)
+	require.NoError(t, err)
+	assert.Equal(t, elbv2.TargetTypeEnumInstance, tt)
+
+	_, err = reg.TargetType(t.Context(), testAccountID, missingTGARN)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorELBv2TargetGroupNotFound), "err = %v", err)
+	assert.False(t, listed.Load(), "TargetType must not list every target group")
 }

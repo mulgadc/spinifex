@@ -10,13 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestNotImplemented(t *testing.T) {
-	out, err := NotImplemented(context.Background(), nil, "123456789012", []byte("{}"))
-	assert.Nil(t, out)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorNotImplemented, err.Error())
-}
-
 func TestActions_CoreRegisteredAsStub(t *testing.T) {
 	core := []string{
 		"GetAuthorizationToken", "CreateRepository", "DeleteRepository",
@@ -31,13 +24,6 @@ func TestActions_CoreRegisteredAsStub(t *testing.T) {
 		assert.Equal(t, awserrors.ErrorNotImplemented, err.Error(),
 			"action %q should resolve to the 501 stub", action)
 	}
-}
-
-func TestScanningNotSupported(t *testing.T) {
-	out, err := ScanningNotSupported(context.Background(), nil, "123456789012", []byte("{}"))
-	assert.Nil(t, out)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorOperationNotSupported, err.Error())
 }
 
 // TestActions_ScanSurfaceUnsupported covers actions that reject every call

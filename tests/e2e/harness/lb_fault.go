@@ -12,11 +12,14 @@ import (
 	"time"
 )
 
-// qmpSetLinkScript sends set_link to a guest's telemetry QMP socket. The daemon
-// holds the main QMP socket for the life of the guest; the telemetry socket is a
-// separate QMP server that accepts a second client between collector polls.
+// qmpSetLinkScript sends set_link to a guest's telemetry QMP socket, which takes
+// a second client between collector polls. It tries the guest directory, then
+// the flat path that an older daemon used.
 const qmpSetLinkScript = `import json, socket, sys
-path = "/run/spinifex/qmp-telemetry-%s.sock" % sys.argv[1]
+import os
+path = "/run/spinifex/vm/%s/qmp-telemetry-%s.sock" % (sys.argv[1], sys.argv[1])
+if not os.path.exists(path):
+    path = "/run/spinifex/qmp-telemetry-%s.sock" % sys.argv[1]
 s = socket.socket(socket.AF_UNIX)
 s.settimeout(5)
 s.connect(path)
@@ -38,7 +41,10 @@ sys.exit(0 if "return" in r else 1)
 // qmpRxFilterScript prints query-rx-filter for every NIC frontend of a guest, so
 // a caller can map an ENI's MAC to the device name set_link needs.
 const qmpRxFilterScript = `import json, socket, sys
-path = "/run/spinifex/qmp-telemetry-%s.sock" % sys.argv[1]
+import os
+path = "/run/spinifex/vm/%s/qmp-telemetry-%s.sock" % (sys.argv[1], sys.argv[1])
+if not os.path.exists(path):
+    path = "/run/spinifex/qmp-telemetry-%s.sock" % sys.argv[1]
 s = socket.socket(socket.AF_UNIX)
 s.settimeout(5)
 s.connect(path)

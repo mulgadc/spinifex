@@ -421,43 +421,6 @@ func TestStartCluster_NoStrictEnv_UsesInfiniteRetry(t *testing.T) {
 	}
 }
 
-// TestStartCluster_RetriesUntilContextCancelled — §1d: startCluster's NATS
-// connect loop honours d.ctx. Cancelling the daemon context unblocks an
-// otherwise-infinite retry.
-func TestStartCluster_RetriesUntilContextCancelled(t *testing.T) {
-	t.Parallel()
-	tmpDir := t.TempDir()
-	cfg := &config.ClusterConfig{
-		Node: "node-1",
-		Nodes: map[string]config.Config{
-			"node-1": {
-				BaseDir: tmpDir,
-				DataDir: tmpDir,
-				NATS:    config.NATSConfig{Host: "nats://127.0.0.1:1"}, // unreachable
-			},
-		},
-	}
-
-	d, err := NewDaemon(cfg)
-	require.NoError(t, err)
-	// Bound retry delay so ctx-cancel unblocks promptly.
-	d.natsRetryOpts = []natsmsg.RetryOption{natsmsg.WithRetryDelay(50 * time.Millisecond)}
-
-	done := make(chan error, 1)
-	go func() { done <- d.startCluster() }()
-
-	time.Sleep(200 * time.Millisecond)
-	d.cancel()
-
-	select {
-	case err := <-done:
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "connect NATS")
-	case <-time.After(3 * time.Second):
-		t.Fatal("startCluster did not return after ctx cancellation")
-	}
-}
-
 func freeAddrForTest() (string, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

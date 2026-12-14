@@ -199,22 +199,6 @@ func processAlive(pid int) bool {
 	return err == nil && proc.Signal(syscall.Signal(0)) == nil
 }
 
-// WaitForPidFile polls until QEMU writes its pidfile or the timeout expires.
-// A short poll avoids premature failure cascades under recovery load while keeping fast-start latency.
-func WaitForPidFile(instanceID string, timeout time.Duration) (int, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		pid, err := ReadPidFile(instanceID)
-		if err == nil {
-			return pid, nil
-		}
-		if time.Now().After(deadline) {
-			return 0, err
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
 // WaitForUnixSocket polls until a Unix socket exists at path or timeout expires.
 // Uses os.Stat rather than a dial probe to avoid consuming the accept queue before the real client.
 func WaitForUnixSocket(path string, timeout time.Duration) error {
@@ -229,29 +213,6 @@ func WaitForUnixSocket(path string, timeout time.Duration) error {
 			return fmt.Errorf("timeout waiting for unix socket %s", path)
 		}
 		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// WaitForPidFileRemoval polls every 100ms until <instanceID>.pid in RuntimeDir
-// can no longer be read, erroring after timeout. An absent file returns at once.
-func WaitForPidFileRemoval(instanceID string, timeout time.Duration) error {
-	if _, err := ReadPidFile(instanceID); err != nil {
-		return nil
-	}
-	timeoutCh := time.After(timeout)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-timeoutCh:
-			return fmt.Errorf("timeout waiting for PID file to be removed for instance %s", instanceID)
-		case <-ticker.C:
-			_, err := ReadPidFile(instanceID)
-			if err != nil {
-				return nil
-			}
-		}
 	}
 }
 

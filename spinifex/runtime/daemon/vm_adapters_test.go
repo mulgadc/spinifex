@@ -488,10 +488,8 @@ func TestInstanceCleanerAdapter_DetachAndDeleteENI_PrimaryENIReleased(t *testing
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorInvalidNetworkInterfaceIDNotFound))
 }
 
-// TestInstanceCleanerAdapter_DetachAndDeleteENI_PrimaryENIDetachFailureContinues
-// proves a failed detach on the primary ENI does not abort the delete: DetachENI
-// on an ENI ID absent from the KV (e.g. already reaped) fails, but
-// ForceDeleteInstanceENI tolerates NotFound, so terminate still converges.
+// An absent primary ENI does not fail terminate: the delete answers NotFound,
+// which terminate reads as already done.
 func TestInstanceCleanerAdapter_DetachAndDeleteENI_PrimaryENIDetachFailureContinues(t *testing.T) {
 	f := newENIHotPlugFixture(t)
 	f.vmInst.AccountID = testAccountID
@@ -536,11 +534,7 @@ func TestInstanceCleanerAdapter_DetachAndDeleteENI_MultipleAttachedENIsReleased(
 	assert.Equal(t, "available", rec2.Status)
 }
 
-// TestInstanceCleanerAdapter_DetachAndDeleteENI_AbsentPrimaryDoesNotLogFalseSuccess
-// proves the false-success log is gone: a primary ENI that DetachAndDeleteENI
-// finds already absent must be logged as absent, never as "Deleted ENI on
-// termination" — that log used to fire unconditionally on a nil error, even
-// when the force path's stale-NotFound tolerance meant nothing was deleted.
+// A primary ENI found already absent is logged as absent, never as deleted.
 func TestInstanceCleanerAdapter_DetachAndDeleteENI_AbsentPrimaryDoesNotLogFalseSuccess(t *testing.T) {
 	f := newENIHotPlugFixture(t)
 	f.vmInst.AccountID = testAccountID

@@ -34,6 +34,7 @@ func claimedRelaunchService(t *testing.T, hook func(*vm.VM) error) (*InstanceSer
 	mgr.SetDeps(vm.Deps{
 		NodeID:        "node-b",
 		VolumeMounter: raceVolumeMounter{},
+		Resources:     sharedLedger{resources},
 		Hooks:         vm.ManagerHooks{BeforeInstanceRelaunch: hook},
 	})
 
@@ -116,4 +117,35 @@ func TestLaunchClaimedInstance_NeverAFirstLaunch(t *testing.T) {
 
 	assert.Equal(t, []bool{false}, firstLaunch,
 		"ADR-0003:S7: a claimed relaunch reached launch still marked as a first launch, so its failure could terminate it")
+}
+
+// sharedLedger is the VM manager's view of the same capacity the service
+// allocates from, as the daemon wires one resource manager into both.
+type sharedLedger struct{ prov *fakeResourceCapacityProvider }
+
+func (l sharedLedger) Allocate(t string) error        { return l.prov.Allocate(l.prov.instanceTypes[t]) }
+func (l sharedLedger) AllocateAdopted(t string) error { return l.Allocate(t) }
+func (l sharedLedger) Deallocate(t string)            { l.prov.Deallocate(l.prov.instanceTypes[t]) }
+func (l sharedLedger) ReleaseToReservation(cr, t string) {
+	l.prov.ReleaseToReservation(cr, l.prov.instanceTypes[t])
+}
+func (l sharedLedger) BindExport(id string)            { l.prov.BindExport(id) }
+func (l sharedLedger) ExportOpened(string)             {}
+func (l sharedLedger) CanAllocate(_ string, n int) int { return n }
+
+var _ vm.ResourceController = sharedLedger{}
+
+// TestLaunchClaimedInstance_AFenceDuringTheLaunchReturnsTheChargeOnce: a fence
+// that returns the charge while the launch runs leaves nothing for the rollback.
+func TestLaunchClaimedInstance_AFenceDuringTheLaunchReturnsTheChargeOnce(t *testing.T) {
+	var svc *InstanceServiceImpl
+	svc, resources := claimedRelaunchService(t, func(v *vm.VM) error {
+		svc.vmMgr.ReleaseCharge(v) // the fence's return, through the same point
+		return assert.AnError
+	})
+
+	instance := &vm.VM{ID: "i-fencedmidlaunch", AccountID: "acc", InstanceType: "t3.micro"}
+	require.Error(t, svc.launchClaimedInstance(t.Context(), instance, func() {}))
+
+	assert.Len(t, resources.deallocated, 1, "ADR-0015: one charge is returned once")
 }

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 )
 
 // ManagerHooks are callbacks the manager fires synchronously on running/terminated
@@ -81,6 +83,10 @@ type Deps struct {
 	// behavior); production uses 15s.
 	DeviceDeletedTimeout time.Duration
 
+	// ContainerPollInterval is how often a container guest's unit is read to
+	// see that it stopped. Zero means 2s.
+	ContainerPollInterval time.Duration
+
 	// ConsumeCleanShutdownMarker reports whether the previous run wrote a clean
 	// shutdown marker, consuming it. Nil is treated as "no marker" (cautious recovery).
 	ConsumeCleanShutdownMarker func() bool
@@ -96,6 +102,10 @@ type Deps struct {
 
 	// UEFIVarStore is where UEFI variable stores are read from and kept.
 	UEFIVarStore UEFIVarStoreDeps
+
+	// GuestLabels gives each guest its SELinux category pair. Nil runs every
+	// guest with no label, as on a host where sVirt is inactive.
+	GuestLabels *selinux.Allocator
 }
 
 // Manager owns the in-memory map of running VMs on this node and every

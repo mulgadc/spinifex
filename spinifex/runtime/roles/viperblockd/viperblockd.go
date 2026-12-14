@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
@@ -52,12 +53,18 @@ func (svc *Service) Start() (int, error) {
 	return os.Getpid(), nil
 }
 
+// natsWriteTimeout bounds one write to the NATS server. Lease renewals share
+// the connection, so a server that stops reading must not hold it past the
+// point where a renewal could still be sent to another server.
+const natsWriteTimeout = 5 * time.Second
+
 // launchService connects to NATS, hands the connection to the adapter to run
 // its startup sequence (encryption key, lease store, mount recovery, subject
 // registration), then blocks until SIGINT/SIGTERM before shutting the
 // adapter down.
 func launchService(cfg *viperblock.Config) error {
-	nc, err := natsmsg.ConnectNATSWithRetry(netaddr.DialTarget(cfg.NatsHost), cfg.NatsToken, cfg.NatsCACert)
+	nc, err := natsmsg.ConnectNATSWithRetry(netaddr.DialTarget(cfg.NatsHost), cfg.NatsToken, cfg.NatsCACert,
+		natsmsg.WithWriteTimeout(natsWriteTimeout), natsmsg.WithPeers(cfg.NatsPeers...))
 	if err != nil {
 		slog.Error("Failed to connect to NATS", "err", err)
 		return err

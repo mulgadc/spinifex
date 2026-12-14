@@ -130,6 +130,9 @@ var iamScopes = map[string]resourceScope{
 	"UntagOpenIDConnectProvider":    {source: sourceOIDCARN, nameField: "OpenIDConnectProviderArn"},
 	"ListOpenIDConnectProviderTags": {source: sourceOIDCARN, nameField: "OpenIDConnectProviderArn"},
 
+	// A thumbprint update replaces the trust list of an existing provider.
+	"UpdateOpenIDConnectProviderThumbprint": {source: sourceOIDCARN, nameField: "OpenIDConnectProviderArn"},
+
 	// Account-wide actions are explicit entries, not omissions.
 	"ListUsers":                  {source: sourceAccount},
 	"ListPolicies":               {source: sourceAccount},

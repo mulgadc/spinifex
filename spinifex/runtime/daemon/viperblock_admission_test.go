@@ -28,8 +28,8 @@ func TestRunInstancesRefusedWhenViperblockMemoryIsFull(t *testing.T) {
 	seedTestAMI(t, memStore, daemon.config.Predastore.Bucket, "ami-vbfull")
 
 	rm := daemon.resourceMgr
-	micro := rm.InstanceTypes()["t3.micro"]
-	require.NotNil(t, micro, "t3.micro must be a known type")
+	micro := rm.InstanceTypes()[hostType("micro")]
+	require.NotNil(t, micro, "a micro type must be known on this host")
 
 	// The shape of a dev-prod host: 256 CPUs, 251 GiB, plenty of CPU and host RAM left.
 	rm.mu.Lock()
@@ -50,7 +50,7 @@ func TestRunInstancesRefusedWhenViperblockMemoryIsFull(t *testing.T) {
 
 	input := &ec2.RunInstancesInput{
 		ImageId:      aws.String("ami-vbfull"),
-		InstanceType: aws.String("t3.micro"),
+		InstanceType: aws.String(hostType("micro")),
 		MinCount:     aws.Int64(1),
 		MaxCount:     aws.Int64(1),
 	}

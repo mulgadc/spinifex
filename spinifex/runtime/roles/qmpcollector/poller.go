@@ -41,6 +41,8 @@ type sample struct {
 	wrOps      int64
 	rxBytes    uint64 // tap rx = guest egress (NetworkOut)
 	txBytes    uint64 // tap tx = guest ingress (NetworkIn)
+	rxPackets  uint64 // tap rx = guest egress (NetworkPacketsOut)
+	txPackets  uint64 // tap tx = guest ingress (NetworkPacketsIn)
 	balloonOK  bool
 	balloon    int64 // current guest memory bytes (gauge)
 }
@@ -89,11 +91,12 @@ func (p *poller) snapshotMeta() telemetryv1.GuestTelemetryMeta {
 }
 
 func (p *poller) period() time.Duration {
-	secs := p.snapshotMeta().PeriodSeconds
-	if secs != 60 {
-		secs = 300 // basic tier; also the safe default for absent/garbage values
+	// Both tiers sample at 60s so detailed monitoring has history when it is
+	// turned on; 300s stays the safe default for absent/garbage values.
+	if secs := p.snapshotMeta().PeriodSeconds; secs != 60 && secs != 300 {
+		return 300 * time.Second
 	}
-	return time.Duration(secs) * time.Second
+	return 60 * time.Second
 }
 
 func (p *poller) start(ctx context.Context) {
@@ -255,22 +258,34 @@ func (p *poller) collect(meta telemetryv1.GuestTelemetryMeta) (*sample, error) {
 		s.wrOps += bs.Stats.WrOperations
 	}
 
-	// A tap that disappeared mid-interval (hot-unplug race) is skipped; the
-	// next metadata refresh drops it for good.
-	for _, tap := range meta.Taps {
-		rx, err := readSysfsCounter(p.cfg.SysRoot, tap, "rx_bytes")
-		if err != nil {
-			continue
-		}
-		tx, err := readSysfsCounter(p.cfg.SysRoot, tap, "tx_bytes")
-		if err != nil {
-			continue
-		}
-		s.rxBytes += rx
-		s.txBytes += tx
-	}
+	addTapCounters(p.cfg.SysRoot, meta.Taps, s)
 
 	return s, nil
+}
+
+// addTapCounters sums each tap's byte and packet counters into s. A tap that
+// disappeared mid-interval (hot-unplug race) is skipped; the next metadata
+// refresh drops it for good.
+func addTapCounters(sysRoot string, taps []string, s *sample) {
+	for _, tap := range taps {
+		var values [4]uint64
+		ok := true
+		for i, name := range []string{"rx_bytes", "tx_bytes", "rx_packets", "tx_packets"} {
+			v, err := readSysfsCounter(sysRoot, tap, name)
+			if err != nil {
+				ok = false
+				break
+			}
+			values[i] = v
+		}
+		if !ok {
+			continue
+		}
+		s.rxBytes += values[0]
+		s.txBytes += values[1]
+		s.rxPackets += values[2]
+		s.txPackets += values[3]
+	}
 }
 
 // threadJiffies returns utime+stime for a host thread from /proc/<tid>/stat.
@@ -321,7 +336,8 @@ func buildBatch(meta telemetryv1.GuestTelemetryMeta, node string, prev, cur *sam
 	if cur.cpuJiffies < prev.cpuJiffies ||
 		cur.rdBytes < prev.rdBytes || cur.wrBytes < prev.wrBytes ||
 		cur.rdOps < prev.rdOps || cur.wrOps < prev.wrOps ||
-		cur.rxBytes < prev.rxBytes || cur.txBytes < prev.txBytes {
+		cur.rxBytes < prev.rxBytes || cur.txBytes < prev.txBytes ||
+		cur.rxPackets < prev.rxPackets || cur.txPackets < prev.txPackets {
 		return TelemetryBatch{}, false
 	}
 
@@ -343,6 +359,8 @@ func buildBatch(meta telemetryv1.GuestTelemetryMeta, node string, prev, cur *sam
 		{Name: "goanna_ec2_cpu_utilization", Labels: labels, Value: cpuPct, Unit: "Percent"},
 		{Name: "goanna_ec2_network_in_bytes", Labels: labels, Value: float64(cur.txBytes - prev.txBytes), Unit: "Bytes"},
 		{Name: "goanna_ec2_network_out_bytes", Labels: labels, Value: float64(cur.rxBytes - prev.rxBytes), Unit: "Bytes"},
+		{Name: "goanna_ec2_network_packets_in", Labels: labels, Value: float64(cur.txPackets - prev.txPackets), Unit: "Count"},
+		{Name: "goanna_ec2_network_packets_out", Labels: labels, Value: float64(cur.rxPackets - prev.rxPackets), Unit: "Count"},
 		{Name: "goanna_ec2_disk_read_bytes", Labels: labels, Value: float64(cur.rdBytes - prev.rdBytes), Unit: "Bytes"},
 		{Name: "goanna_ec2_disk_write_bytes", Labels: labels, Value: float64(cur.wrBytes - prev.wrBytes), Unit: "Bytes"},
 		{Name: "goanna_ec2_disk_read_ops", Labels: labels, Value: float64(cur.rdOps - prev.rdOps), Unit: "Count"},

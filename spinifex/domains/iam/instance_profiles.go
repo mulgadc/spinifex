@@ -389,7 +389,7 @@ func (s *IAMServiceImpl) instanceProfileCASConfig(accountID, profileName string)
 		Exhausted: func(string, int) error {
 			slog.Warn("IAM instance profile CAS exhausted retries",
 				"accountID", accountID, "instanceProfileName", profileName, "attempts", instanceProfileCASMaxRetries)
-			return errors.New(awserrors.ErrorServerInternal)
+			return errors.New(awserrors.ErrorIAMConcurrentModification)
 		},
 	}
 }

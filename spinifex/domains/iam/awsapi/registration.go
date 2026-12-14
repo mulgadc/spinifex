@@ -286,6 +286,9 @@ var actions = map[string]action{
 	"DeleteOpenIDConnectProvider": handler(func(accountID string, input *iam.DeleteOpenIDConnectProviderInput, d Deps) (any, error) {
 		return DeleteOpenIDConnectProvider(accountID, input, d.IAM)
 	}),
+	"UpdateOpenIDConnectProviderThumbprint": handler(func(accountID string, input *iam.UpdateOpenIDConnectProviderThumbprintInput, d Deps) (any, error) {
+		return UpdateOpenIDConnectProviderThumbprint(accountID, input, d.IAM)
+	}),
 
 	// Resource tagging
 	"TagUser": handler(func(accountID string, input *iam.TagUserInput, d Deps) (any, error) {

@@ -65,7 +65,7 @@ func (s *IAMServiceImpl) CreateRole(accountID string, input *iam.CreateRoleInput
 	// Carry the reason: a bare code cannot tell a caller which statement or key
 	// was refused, and the gateway logs the returned error, so one message
 	// serves both the client and the operator.
-	if _, err := ValidateTrustPolicyDocument(*input.AssumeRolePolicyDocument); err != nil {
+	if err := validateRoleTrustPolicy(*input.AssumeRolePolicyDocument); err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorIAMMalformedPolicyDocument,
 			"trust policy for role %q: %w", roleName, err)
 	}
@@ -298,7 +298,7 @@ func (s *IAMServiceImpl) UpdateAssumeRolePolicy(accountID string, input *iam.Upd
 	ctx := context.Background()
 	roleName := *input.RoleName
 
-	if _, err := ValidateTrustPolicyDocument(*input.PolicyDocument); err != nil {
+	if err := validateRoleTrustPolicy(*input.PolicyDocument); err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorIAMMalformedPolicyDocument,
 			"trust policy for role %q: %w", roleName, err)
 	}
@@ -582,7 +582,7 @@ func (s *IAMServiceImpl) updateRoleCAS(ctx context.Context, accountID, roleName 
 			// broken; say so, or the caller's InternalError has no cause anywhere.
 			slog.Error("IAM role CAS retries exhausted under contention",
 				"accountID", accountID, "roleName", roleName, "attempts", roleCASMaxRetries)
-			return errors.New(awserrors.ErrorServerInternal)
+			return errors.New(awserrors.ErrorIAMConcurrentModification)
 		},
 	}, mutate)
 	return err
@@ -693,6 +693,15 @@ const stsActionAssumeRole = "sts:AssumeRole"
 // accept exactly this key for this action — the two lists must never drift apart, or
 // a stored condition becomes a security control nothing enforces.
 const conditionKeySourceAccount = "aws:SourceAccount"
+
+// validateRoleTrustPolicy checks a trust policy that a caller writes to a role.
+func validateRoleTrustPolicy(docJSON string) error {
+	doc, err := ValidateTrustPolicyDocument(docJSON)
+	if err != nil {
+		return err
+	}
+	return CheckTrustPolicySharedIssuers(doc)
+}
 
 // ValidateTrustPolicyDocument parses and validates an AssumeRolePolicyDocument JSON string.
 // Rejects NotPrincipal and NotAction at write time. Condition blocks are accepted only on the

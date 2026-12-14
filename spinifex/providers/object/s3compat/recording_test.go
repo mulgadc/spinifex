@@ -254,6 +254,7 @@ func TestSlowGetThatMakesProgressSucceeds(t *testing.T) {
 		for i := range chunks {
 			reader.chunks = append(reader.chunks, want[i*chunkSize:(i+1)*chunkSize])
 		}
+		w.Header().Set("ETag", `"e"`)
 		w.Header().Set("Content-Length", strconv.Itoa(len(want)))
 		w.WriteHeader(http.StatusOK)
 		flusher, ok := w.(http.Flusher)
@@ -288,6 +289,7 @@ func TestSlowGetThatMakesProgressSucceeds(t *testing.T) {
 // client gives up.
 func TestStalledGetFailsUnavailable(t *testing.T) {
 	_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"e"`)
 		w.Header().Set("Content-Length", "1024")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("first"))
@@ -371,6 +373,7 @@ func TestPutObjectIsNeverRetried(t *testing.T) {
 func TestSlowConsumerDoesNotTimeOut(t *testing.T) {
 	const idleLimit = 30 * time.Millisecond
 	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"e"`)
 		w.Header().Set("Content-Length", "10")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("first"))
@@ -423,6 +426,37 @@ func TestGetStatusStalledBodyIsUnavailable(t *testing.T) {
 	assert.Less(t, time.Since(start), 5*time.Second, "the status probe must end at its own deadline")
 }
 
+// A proxy that answers an unserved route with an empty 200 is not a healthy
+// store, and a valid listing of no buckets is.
+func TestGetStatusNeedsABucketListing(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want objectprovider.Health
+	}{
+		{"empty 200", "", objectprovider.HealthDegraded},
+		{"html 200", "<html><body>welcome</body></html>", objectprovider.HealthDegraded},
+		{"listing name in a comment", "<!-- <ListAllMyBucketsResult> --><html></html>", objectprovider.HealthDegraded},
+		{"listing over 1 MiB", `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>o</ID></Owner><Buckets>` +
+			strings.Repeat("<Bucket><Name>bucket-with-a-long-name</Name><CreationDate>2026-01-01T00:00:00.000Z</CreationDate></Bucket>", 12000) +
+			`</Buckets></ListAllMyBucketsResult>`, objectprovider.HealthHealthy},
+		{"no buckets", `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>o</ID></Owner><Buckets></Buckets></ListAllMyBucketsResult>`, objectprovider.HealthHealthy},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+			status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, status.Health, "%+v", status.Details)
+		})
+	}
+}
+
 func TestGetStatusErrorShowsNoErrorText(t *testing.T) {
 	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
@@ -454,4 +488,48 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, objectprovider.HealthHealthy, status.Health)
 	assert.Empty(t, other.all(), "signed headers must not reach another origin")
+}
+
+func TestListingsNeedTheirRootElement(t *testing.T) {
+	const objectsPage = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><Contents><Key>a</Key><Size>1</Size></Contents></ListBucketResult>`
+	for _, body := range []string{"", "<html><body>welcome</body></html>"} {
+		_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if r.URL.Query().Get("continuation-token") == "" && r.URL.Query().Has("list-type") {
+				_, _ = io.WriteString(w, objectsPage)
+				return
+			}
+			_, _ = io.WriteString(w, body)
+		})
+		store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+		first, err := store.ListObjects(t.Context(), objectprovider.ListObjectsRequest{Bucket: "b"})
+		require.NoError(t, err)
+		require.Len(t, first.Objects, 1)
+		_, err = store.ListObjects(t.Context(), objectprovider.ListObjectsRequest{Bucket: "b", ContinuationToken: first.NextContinuationToken})
+		require.Error(t, err, "a continuation page with no listing is not an empty final page: %q", body)
+		_, err = store.ListBuckets(t.Context(), objectprovider.ListBucketsRequest{})
+		require.Error(t, err, "a bucket listing with no listing is not an empty account: %q", body)
+		assert.NotContains(t, err.Error(), strings.TrimPrefix(endpoint, "http://"))
+	}
+}
+
+func TestPutObjectWithNoETagIsNotWritten(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+	_, err := store.PutObject(t.Context(), objectprovider.PutObjectRequest{Bucket: "b", Key: "k", Body: strings.NewReader("x"), Size: 1})
+	require.Error(t, err)
+	for _, refusal := range []error{objectprovider.ErrAccessDenied, objectprovider.ErrInvalidArgument, objectprovider.ErrNoSuchBucket, objectprovider.ErrUnsupportedOperation, objectprovider.ErrPreconditionFailed} {
+		assert.NotErrorIs(t, err, refusal, "the write may have landed, so it is not a refusal")
+	}
+}
+
+func TestGetObjectWithNoETagIsNotTheObject(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+
+	_, err := store.GetObject(t.Context(), objectprovider.GetObjectRequest{Bucket: "b", Key: "k"})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, objectprovider.ErrNoSuchKey, "dump must stop, not skip the key")
 }

@@ -1,0 +1,1 @@
+import{n as e,u as t}from"./queryOptions-CQGuFRed.js";function n(n,r){return e(n,t,r)}export{n as t};

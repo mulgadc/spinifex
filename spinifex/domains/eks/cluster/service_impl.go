@@ -62,6 +62,10 @@ type EKSServiceDeps struct {
 	// used to compose the worker's ECR registry host.
 	InternalSuffix string
 
+	// HostArchitecture is this node's ("arm64" or "x86_64"). It picks the
+	// default node group type and a new cluster's control-plane architecture.
+	HostArchitecture string
+
 	// RegistryHosts returns every gateway's ECR registry host:port as it appears
 	// in a repositoryUri, local node first. Nil means only the parity name.
 	RegistryHosts func() []string
@@ -1037,7 +1041,7 @@ func (s *EKSServiceImpl) launchClusterInfra(ctx context.Context, lc clusterLaunc
 	// scheme (internet-facing external-pool IP vs internal VPC IP); the CP VPC IGW
 	// (attached by EnsureClusterCPVPC) makes an internet-facing front-end IP
 	// answerable on the wire.
-	nlb, err := EnsureClusterNLB(ctx, s.deps.NLB, sysAcct, name, []string{cpRefs.PublicSubnetID}, publicAccess, publicCidrs, crossAccountENIs)
+	nlb, err := EnsureClusterNLB(ctx, s.deps.NLB, sysAcct, accountID, name, []string{cpRefs.PublicSubnetID}, publicAccess, publicCidrs, crossAccountENIs)
 	if err != nil {
 		s.failClusterLaunch(ctx, acctKV, name, accountID, meta, "ensure cluster NLB", err)
 		return
@@ -1134,6 +1138,7 @@ func (s *EKSServiceImpl) launchClusterInfra(ctx context.Context, lc clusterLaunc
 		PredastoreEndpoint:  s.deps.SystemPredastoreURL,
 		PredastoreAccessKey: s.deps.SystemAccessKey,
 		PredastoreSecretKey: s.deps.SystemSecretKey,
+		Architecture:        controlPlaneArchitecture(K3sServerInput{Architecture: s.deps.HostArchitecture}),
 	}
 
 	// Prefer IMDS instance-role creds: attach a system instance profile so the
@@ -1507,7 +1512,8 @@ func (s *EKSServiceImpl) teardownClusterInfra(ctx context.Context, accountID, na
 				slog.WarnContext(ctx, "purgeClusterInfra: deregister NLB target failed", "cluster", name, "err", err)
 			}
 		}
-		if err := DeleteClusterNLB(ctx, s.deps.NLB, infraAcct, name); err != nil {
+		recorded := ClusterNLB{LoadBalancerArn: meta.NLBArn, TargetGroupArn: meta.NLBTargetGroupArn, KonnTargetGroupArn: meta.KonnTargetGroupArn}
+		if err := DeleteClusterNLB(ctx, s.deps.NLB, infraAcct, recorded); err != nil {
 			fail(stepEndpointLB, fmt.Errorf("delete NLB: %w", err))
 		}
 	}

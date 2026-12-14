@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/lifecycle/reconciler"
@@ -381,6 +382,8 @@ func NewClusterReconciler(lease *kvsync.Lease, acctKV jetstream.KeyValue, accoun
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{
 					InsecureSkipVerify: true, //nolint:gosec // K3s NLB is self-signed; CA pinning is a v2 hardening item
+					MinVersion:         tls.VersionTLS13,
+					CurvePreferences:   tlsconfig.Curves,
 				},
 			},
 		},

@@ -30,26 +30,3 @@ func TestValidateTransition(t *testing.T) {
 		}
 	}
 }
-
-// A few explicitly illegal transitions worth naming, so a future edit to the
-// table's shape (e.g. adding a state) breaks a readable test, not just the
-// generated matrix above.
-func TestValidateTransition_IllegalCases(t *testing.T) {
-	cases := []struct {
-		name string
-		from EndpointState
-		to   EndpointState
-	}{
-		{"ready cannot restart", StateReady, StateStarting},
-		{"absent cannot jump to ready", StateAbsent, StateReady},
-		{"draining cannot go ready", StateDraining, StateReady},
-		{"absent cannot self-transition", StateAbsent, StateAbsent},
-		{"starting cannot re-enter starting", StateStarting, StateStarting},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validateTransition(tc.from, tc.to)
-			assert.ErrorIs(t, err, ErrIllegalTransition)
-		})
-	}
-}

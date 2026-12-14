@@ -180,7 +180,7 @@ func TestVolumeLease_AReReadOfAnOlderRevisionConfirmsNothing(t *testing.T) {
 	before := lease.lastConfirmed()
 	lease.mu.Lock()
 	lease.revision = 200
-	lease.unackedSince = before.Add(time.Second)
+	lease.condSince = before.Add(time.Second)
 	lease.mu.Unlock()
 
 	leases.kv = &conflictKV{
@@ -236,7 +236,7 @@ func TestVolumeLease_StaleReadsCannotStretchValidity(t *testing.T) {
 	lease.mu.Lock()
 	lease.revision = 20
 	lease.confirmed = start
-	lease.unackedSince = start.Add(20 * time.Second)
+	lease.condSince = start.Add(20 * time.Second) // R3's write was conditioned on R2
 	lease.mu.Unlock()
 	leases.kv = &scriptedReadKV{KeyValue: leases.kv, value: leaseEntry(t, "node-a", lease.generation), revisions: []uint64{10, 20, 30}}
 
@@ -267,7 +267,7 @@ func TestVolumeLease_AReReadAfterTheLeaseIsLostChangesNothing(t *testing.T) {
 
 	lease.mu.Lock()
 	lease.lost = true
-	lease.unackedSince = lease.confirmed.Add(time.Second)
+	lease.condSince = lease.confirmed.Add(time.Second)
 	before, revision := lease.confirmed, lease.revision
 	lease.mu.Unlock()
 	leases.kv = &scriptedReadKV{KeyValue: leases.kv, value: leaseEntry(t, "node-a", lease.generation), revisions: []uint64{revision + 5}}

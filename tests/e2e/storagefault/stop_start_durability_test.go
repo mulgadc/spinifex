@@ -463,9 +463,9 @@ func startInstance(t *testing.T, fix *Fixture, instanceID string) error {
 var isolatedUnits = []string{"spinifex-daemon", "spinifex-viperblock"}
 
 // leaseExpiryBudget is how long to wait for an unrenewed volume lease to age
-// out of JetStream once its holder is gone. Comfortably past the 45s TTL, since
-// the entry only disappears on the bucket's own schedule.
-const leaseExpiryBudget = 75 * time.Second
+// out of JetStream once its holder is gone: the 125 s bucket TTL plus 30 s,
+// since the entry only disappears on the bucket's own schedule.
+const leaseExpiryBudget = 155 * time.Second
 
 // isolateNode stops the control-plane services on node and restores them on
 // cleanup, then waits for the volume lease the node held to expire.

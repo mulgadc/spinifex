@@ -109,7 +109,7 @@ func vmToLocalInstance(v *vm.VM) LocalInstance {
 	// PID is read from the QEMU pidfile each request; missing file or unreadable
 	// value just omits the field (json:"omitempty"). Read failures are not
 	// surfaced — /local/instances must keep working even when QEMU is gone.
-	if pid, err := hostprocess.ReadPidFile(v.ID); err == nil {
+	if pid, err := hostprocess.ReadGuestPid(v.ID); err == nil {
 		li.PID = pid
 	}
 	return li

@@ -53,3 +53,19 @@ func TestErrorLookup_ELBv2TargetLimitsMatchModel(t *testing.T) {
 	documented := strings.Join(strings.Fields(htmlTag.ReplaceAllString(shape.Documentation, "")), " ")
 	assert.Equal(t, documented, ErrorLookup[ErrorELBv2TooManyTargetsAggregate].Message)
 }
+
+// An IAM write that loses every revision race answers with the model's
+// contention error, so its code, status and message must match the model.
+func TestErrorLookup_IAMConcurrentModificationMatchesModel(t *testing.T) {
+	model, err := awsmodel.Load(awsmodel.IAM)
+	require.NoError(t, err)
+	shape, ok := model.Shape("ConcurrentModificationException")
+	require.True(t, ok)
+	require.NotNil(t, shape.Error)
+	documented := strings.Join(strings.Fields(htmlTag.ReplaceAllString(shape.Documentation, "")), " ")
+
+	entry := ErrorLookup[ErrorIAMConcurrentModification]
+	assert.Equal(t, shape.Error.Code, ErrorIAMConcurrentModification)
+	assert.Equal(t, shape.Error.HTTPStatusCode, entry.HTTPCode)
+	assert.Equal(t, documented, entry.Message)
+}

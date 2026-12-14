@@ -206,7 +206,7 @@ describe("createInstanceSchema", () => {
     },
   )
 
-  it.each(["203.0.113.5/33", "203.0.113.5", "300.0.0.0/8"])(
+  it.each(["203.0.113.5/33", "203.0.113.5", "300.0.0.0/8", "010.0.0.0/8"])(
     "rejects custom SSH source %s",
     (customCidr) => {
       const result = createInstanceSchema.safeParse({
@@ -451,8 +451,8 @@ describe("createSubnetSchema", () => {
     expect(result.success).toBeFalsy()
   })
 
-  it.each(["999.0.0.0/24", "10.0.0.0/15", "10.0.0.0/29"])(
-    "rejects %s, outside the octet or /16-/28 prefix range",
+  it.each(["999.0.0.0/24", "10.0.0.0/15", "10.0.0.0/29", "010.0.1.0/24"])(
+    "rejects %s, outside the octet or /16-/28 prefix range or with a leading zero",
     (cidrBlock) => {
       const result = createSubnetSchema.safeParse({
         vpcId: "vpc-123",
@@ -486,7 +486,7 @@ describe("createRouteSchema", () => {
     expect(result.success).toBeTruthy()
   })
 
-  it.each(["999.0.0.0/8", "10.0.0.0/33", "not-a-cidr"])(
+  it.each(["999.0.0.0/8", "10.0.0.0/33", "not-a-cidr", "10.0.0.010/32"])(
     "rejects %s",
     (cidr) => {
       const result = createRouteSchema.safeParse({
@@ -735,6 +735,17 @@ describe("securityGroupRuleSchema", () => {
     expect(result.success).toBeFalsy()
   })
 
+  it("rejects a CIDR with a leading zero in an octet", () => {
+    const result = securityGroupRuleSchema.safeParse({
+      ipProtocol: "tcp",
+      fromPort: 22,
+      toPort: 22,
+      cidrIp: "010.0.0.0/24",
+    })
+
+    expect(result.success).toBeFalsy()
+  })
+
   it("rejects empty CIDR", () => {
     const result = securityGroupRuleSchema.safeParse({
       ipProtocol: "tcp",
@@ -821,6 +832,44 @@ describe("createVpcWizardSchema", () => {
     expect(result.success).toBeFalsy()
   })
 
+  // CreateVpc refuses a block that overlaps 169.254.0.0/16, as AWS does.
+  it.each([
+    { mode: "vpc-only", cidrBlock: "169.254.0.0/16" },
+    { mode: "vpc-only", cidrBlock: "169.254.10.0/24" },
+    { mode: "vpc-and-more", cidrBlock: "169.254.0.0/16" },
+    { mode: "vpc-and-more", cidrBlock: "169.254.10.0/24" },
+  ] as const)(
+    "rejects $cidrBlock in $mode mode, which overlaps the link-local block",
+    ({ mode, cidrBlock }) => {
+      const result = createVpcWizardSchema.safeParse({
+        ...validBase,
+        mode,
+        publicSubnetCount: 1,
+        privateSubnetCount: 1,
+        cidrBlock,
+      })
+
+      expect(result.error?.issues).toStrictEqual([
+        expect.objectContaining({
+          path: ["cidrBlock"],
+          message: "CIDR must not overlap the link-local block 169.254.0.0/16",
+        }),
+      ])
+    },
+  )
+
+  it.each(["169.253.0.0/16", "169.255.0.0/16"])(
+    "accepts %s, next to the link-local block",
+    (cidrBlock) => {
+      const result = createVpcWizardSchema.safeParse({
+        ...validBase,
+        cidrBlock,
+      })
+
+      expect(result.success).toBeTruthy()
+    },
+  )
+
   it("rejects invalid CIDR format", () => {
     const result = createVpcWizardSchema.safeParse({
       ...validBase,
@@ -893,6 +942,20 @@ describe("createVpcWizardSchema", () => {
     })
 
     expect(result.success).toBeFalsy()
+  })
+
+  // The wizard creates the VPC first, so a subnet the backend refuses must fail here.
+  it("rejects a custom subnet CIDR with a leading zero", () => {
+    const result = createVpcWizardSchema.safeParse({
+      ...validBase,
+      mode: "vpc-and-more",
+      publicSubnetCount: 1,
+      publicSubnetCidrs: ["010.0.0.0/20"],
+    })
+
+    expect(result.error?.issues).toStrictEqual([
+      expect.objectContaining({ path: ["publicSubnetCidrs", 0] }),
+    ])
   })
 
   it("rejects subnet CIDR outside VPC range", () => {

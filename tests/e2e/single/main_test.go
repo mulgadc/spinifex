@@ -34,6 +34,10 @@ var (
 // singleton itself is built lazily by requireSingleNodeFixture so a test
 // run with SPINIFEX_E2E unset stays cheap (no AWS dial, no temp dir).
 func TestMain(m *testing.M) {
+	// The sVirt isolation check runs a copy of this binary as its probe.
+	if os.Getenv(svirtProbeEnv) != "" {
+		os.Exit(svirtProbeMain(os.Args[1:]))
+	}
 	code := m.Run()
 	if pkgFix != nil {
 		if pkgFix.Harness != nil {

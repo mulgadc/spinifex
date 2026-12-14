@@ -62,12 +62,6 @@ func TestGetRole(t *testing.T) {
 	}
 }
 
-func TestListRoles(t *testing.T) {
-	svc := &stubIAMService{}
-	_, err := ListRoles(testAccountID, &iam.ListRolesInput{}, svc)
-	require.NoError(t, err)
-}
-
 func TestDeleteRole(t *testing.T) {
 	svc := &stubIAMService{}
 	tests := []struct {

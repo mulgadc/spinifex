@@ -79,10 +79,11 @@ func TestHandleQEMUExit_GuestPoweroffStopsInstance(t *testing.T) {
 		Instance:     &ec2.Instance{},
 	}
 	instance.guestPoweroff.Store(true)
+	instance.qemuPID.Store(100)
 	m.Insert(instance)
 
 	started := time.Now()
-	m.HandleQEMUExit(instance, nil)
+	m.HandleQEMUExit(instance, 100, nil)
 
 	assert.Less(t, time.Since(started), qmpHeartbeatInterval,
 		"the stop must not wait for the next heartbeat")
@@ -96,14 +97,45 @@ func TestHandleQEMUExit_GuestPoweroffStopsInstance(t *testing.T) {
 	assert.Equal(t, StateStopped, stored.Status)
 }
 
+// The old process's waiter can pass its own pid check and then pause while a
+// reboot starts a replacement. Its late clean exit, with the poweroff mark
+// still set, must not stop or crash-handle the new launch.
+func TestHandleQEMUExit_StaleExitLeavesReplacementLaunchAlone(t *testing.T) {
+	for name, waitErr := range map[string]error{
+		"clean exit after guest poweroff": nil,
+		"crash":                           errors.New("signal: killed"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _, rt, down := guestPoweroffManager(t)
+			scheduled := countScheduledRestarts(t)
+
+			instance := &VM{ID: "i-relaunched", Status: StateRunning, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+			instance.guestPoweroff.Store(true)
+			instance.qemuPID.Store(200)
+			m.Insert(instance)
+
+			m.HandleQEMUExit(instance, 100, waitErr)
+
+			assert.Empty(t, rt.targets(instance.ID), "the replacement launch must keep its state")
+			assert.Equal(t, StateRunning, m.Status(instance))
+			assert.Empty(t, *down)
+			assert.Zero(t, scheduled.Load())
+			got, ok := m.Get(instance.ID)
+			require.True(t, ok)
+			assert.Same(t, instance, got)
+		})
+	}
+}
+
 // Without the guest-poweroff mark a clean exit is not ours to call a stop.
 func TestHandleQEMUExit_CleanExitWithoutMarkIsLeftToCrashRecovery(t *testing.T) {
 	m, _, rt, _ := guestPoweroffManager(t)
 
 	instance := &VM{ID: "i-clean", Status: StateRunning, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
+	instance.qemuPID.Store(100)
 	m.Insert(instance)
 
-	m.HandleQEMUExit(instance, nil)
+	m.HandleQEMUExit(instance, 100, nil)
 
 	assert.Empty(t, rt.targets(instance.ID), "no stop without the mark")
 	assert.Equal(t, StateRunning, m.Status(instance))
@@ -117,9 +149,10 @@ func TestHandleQEMUExit_WaitErrorIsACrashEvenWithMark(t *testing.T) {
 
 	instance := &VM{ID: "i-killed", Status: StateRunning, InstanceType: "t3.micro", Instance: &ec2.Instance{}}
 	instance.guestPoweroff.Store(true)
+	instance.qemuPID.Store(100)
 	m.Insert(instance)
 
-	m.HandleQEMUExit(instance, errors.New("signal: killed"))
+	m.HandleQEMUExit(instance, 100, errors.New("signal: killed"))
 
 	assert.Contains(t, rt.targets(instance.ID), StateError)
 	assert.NotContains(t, rt.targets(instance.ID), StateStopped)
@@ -144,10 +177,11 @@ func TestGuestPoweroff_ReachesStoppedFromOnePollWithoutCrashCounting(t *testing.
 		ID: "i-one-poll", Status: StateRunning, InstanceType: "t3.micro",
 		Instance: &ec2.Instance{}, QMPClient: qmpClient,
 	}
+	instance.qemuPID.Store(100)
 	m.Insert(instance)
 
 	require.True(t, m.qmpHeartbeatPoll(instance), "the poll keeps running until QEMU exits")
-	m.HandleQEMUExit(instance, nil)
+	m.HandleQEMUExit(instance, 100, nil)
 
 	assert.Equal(t, []InstanceState{StateStopping, StateStopped}, rt.targets(instance.ID))
 	assert.Zero(t, instance.Health.QMPConsecutiveFailures, "a powered-off guest is not a failed heartbeat")

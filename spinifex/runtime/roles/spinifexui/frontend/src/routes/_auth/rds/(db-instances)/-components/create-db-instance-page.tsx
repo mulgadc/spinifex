@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useSuspenseQuery, useQuery } from "@tanstack/react-query"
+import { useSuspenseQueries, useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import { type FieldErrors, useForm, useWatch } from "react-hook-form"
 
@@ -92,24 +92,24 @@ export function CreateDBInstancePage({ onClose }: CreateDBInstancePageProps) {
   // remounts the section open; react-hook-form keeps the values across it.
   const [advancedReveals, setAdvancedReveals] = useState(0)
 
-  const { data: engineVersionsData } = useSuspenseQuery(
-    rdsEngineVersionsQueryOptions,
-  )
-
-  const { data: subnetGroupsData } = useSuspenseQuery(
-    rdsSubnetGroupsQueryOptions,
-  )
-
-  const { data: parameterGroupsData } = useSuspenseQuery(
-    rdsParameterGroupsQueryOptions,
-  )
-
-  const { data: securityGroupsData } = useSuspenseQuery(
-    ec2SecurityGroupsQueryOptions,
-  )
-
-  const { data: vpcsData } = useSuspenseQuery(ec2VpcsQueryOptions)
-  const { data: imagesData } = useSuspenseQuery(ec2ImagesQueryOptions)
+  const [
+    { data: engineVersionsData },
+    { data: subnetGroupsData },
+    { data: parameterGroupsData },
+    { data: securityGroupsData },
+    { data: vpcsData },
+    { data: imagesData },
+  ] = useSuspenseQueries({
+    // Independent of each other, so they are fetched together.
+    queries: [
+      rdsEngineVersionsQueryOptions,
+      rdsSubnetGroupsQueryOptions,
+      rdsParameterGroupsQueryOptions,
+      ec2SecurityGroupsQueryOptions,
+      ec2VpcsQueryOptions,
+      ec2ImagesQueryOptions,
+    ],
+  })
 
   const images = imagesData.Images ?? []
   const engineVersions = engineVersionsData.DBEngineVersions ?? []

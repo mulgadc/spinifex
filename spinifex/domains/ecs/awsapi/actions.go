@@ -83,6 +83,9 @@ func DescribeClusters(ctx context.Context, nc *nats.Conn, accountID string, body
 	if err := envelope.UnmarshalJSONBody(body, input); err != nil {
 		return nil, err
 	}
+	if err := checkDescribeClustersItems(input.Clusters); err != nil {
+		return nil, err
+	}
 	if err := checkClustersInclude(input.Include); err != nil {
 		return nil, err
 	}
@@ -346,6 +349,9 @@ func DescribeTasks(ctx context.Context, nc *nats.Conn, accountID string, body []
 	if err := envelope.UnmarshalJSONBody(body, input); err != nil {
 		return nil, err
 	}
+	if err := checkDescribeTasksItems(input.Tasks); err != nil {
+		return nil, err
+	}
 	if err := checkTasksInclude(input.Include); err != nil {
 		return nil, err
 	}
@@ -431,6 +437,9 @@ func DeleteService(ctx context.Context, nc *nats.Conn, accountID string, body []
 func DescribeServices(ctx context.Context, nc *nats.Conn, accountID string, body []byte, passRoleCheck PassRoleChecker) (any, error) {
 	input := new(ecs.DescribeServicesInput)
 	if err := envelope.UnmarshalJSONBody(body, input); err != nil {
+		return nil, err
+	}
+	if err := checkDescribeServicesItems(input.Services); err != nil {
 		return nil, err
 	}
 	if err := checkServicesInclude(input.Include); err != nil {

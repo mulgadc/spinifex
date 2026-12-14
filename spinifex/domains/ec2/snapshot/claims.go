@@ -31,7 +31,7 @@ func NewClaimGroup(store kvsync.KVStore, node string) *kvsync.ClaimGroup {
 // NodeLiveness reports when a node last heartbeated. found is false only for a
 // node with no heartbeat; a read that fails is an error, never a dead node.
 type NodeLiveness interface {
-	LastSeen(ctx context.Context, node string) (seen time.Time, found bool, err error)
+	LastSeen(ctx context.Context, node string, now time.Time) (seen time.Time, found bool, err error)
 }
 
 // errClaimHeld is a snapshot claim another holder has: a request of this
@@ -134,11 +134,13 @@ func (c *Claims) acquireReserved(ctx context.Context, snapshotID string, takeOve
 	if c.liveness == nil {
 		return nil, fmt.Errorf("%w: %s by %s, and no liveness is wired to judge it", errClaimHeld, snapshotID, holder.Holder)
 	}
-	seen, found, err := c.liveness.LastSeen(ctx, holder.Holder)
+	// One clock for the read and the decision, so a pause between them
+	// cannot age a beat the reader did not confirm.
+	now := c.now()
+	seen, found, err := c.liveness.LastSeen(ctx, holder.Holder, now)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s by %s, whose heartbeat cannot be read: %w", errClaimHeld, snapshotID, holder.Holder, err)
 	}
-	now := c.now()
 	if found && clusterv1.LiveAt(seen, now) {
 		return nil, fmt.Errorf("%w: %s by %s, which is still heartbeating", errClaimHeld, snapshotID, holder.Holder)
 	}

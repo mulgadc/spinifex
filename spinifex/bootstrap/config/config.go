@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1227,4 +1228,49 @@ func validateClusterConfig(cc *ClusterConfig) error {
 		ranges = append(ranges, poolRange{name: p.Name, start: start, end: end})
 	}
 	return nil
+}
+
+// NATSPeers is the NATS client address of every node but self, in node name
+// order. A peer without a NATS address, as the cluster template writes it, is
+// dialled on its node address and the client port self uses.
+func (c *ClusterConfig) NATSPeers(self string) []string {
+	port := natsClientPort
+	if _, p, err := net.SplitHostPort(c.Nodes[self].NATS.Host); err == nil && p != "" {
+		port = p
+	}
+	var peers []string
+	for _, name := range slices.Sorted(maps.Keys(c.Nodes)) {
+		if name == self {
+			continue
+		}
+		if host := natsPeerAddr(c.Nodes[name], port); host != "" {
+			peers = append(peers, host)
+		}
+	}
+	return peers
+}
+
+// natsClientPort is the port a node's NATS server takes clients on by default.
+const natsClientPort = "4222"
+
+// natsPeerAddr is where another node's NATS server takes clients, or "" when
+// the node names nothing another node can dial.
+func natsPeerAddr(node Config, port string) string {
+	if host := node.NATS.Host; host != "" {
+		if ip, _, err := net.SplitHostPort(host); err == nil && (ip == "" || ip == "0.0.0.0" || ip == "::") {
+			return ""
+		}
+		return host
+	}
+	addr := node.AdvertiseIP
+	if addr == "" {
+		addr = node.Host
+	}
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		addr = h
+	}
+	if addr == "" || addr == "0.0.0.0" || addr == "::" {
+		return ""
+	}
+	return net.JoinHostPort(addr, port)
 }

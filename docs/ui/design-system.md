@@ -226,6 +226,9 @@ The app shell's `<main>` is `min-w-0`, so a wide table scrolls inside its card i
 The page gutter is 16px on a phone, 24px from `md` and 32px from `xl`.
 `PageHeading` wraps its actions below the title when they do not fit beside it.
 Every page must fit at 390px with `document.documentElement.scrollWidth` equal to the window width.
+`SectionNav` and `SectionNavLink` (`src/components/section-nav.tsx`) are a strip of links to sibling pages of one resource or service, below the `PageHeading`: ECS has Clusters and Task definitions, and a bucket has Objects and Properties.
+Each tab is a route, so it has its own address and Back works, and a link is active on its route and every route below it.
+Use the panel's tabs, not this strip, for views inside a side panel.
 
 ## Data tables
 
@@ -287,7 +290,20 @@ Folders and objects share one table, folders first as S3 lists them; a folder ro
 - **The find box is S3's prefix.** It sends `Prefix` = folder + typed text to `ListObjectsV2` after a 250ms pause, so it finds keys the current page has not loaded, and it matches from the start of the name only.
 - **Pages are S3's.** 100 entries a page with `MaxKeys`, and Next follows `NextContinuationToken`. Tokens only run forward, so the browser keeps the stack of tokens that opened each page, and Previous pops it; sorting a column sorts the page on screen.
 - **Selecting a folder selects everything under it.** Delete lists every key under the folder, then sends `DeleteObjects` in batches of 1000, and a folder that was only partly deleted says how much was left.
+- **Show versions is S3's `ListObjectVersions`.** The switch beside the find box sets `versions=true` in the address, closes the object panel and starts again at page 1. Each version and delete marker is a row with its version ID, and "current" marks the entry that `IsLatest` names. Rows are in S3 key order (UTF-8 bytes), the current entry first, then newest first. Pages follow `NextKeyMarker` and `NextVersionIdMarker` on a stack of marker pairs. Folders come from `CommonPrefixes`; predastore ignores `Delimiter`, so on predastore the rows of sub-folders show flat under the folder. Download fetches the selected version with `VersionId`. Delete is permanent: it needs the phrase "permanently delete" and sends `DeleteObjects` with each `VersionId` and `Quiet` false, and a row is done only when a `Deleted` entry names its key and version. Folders and `null` versions have no checkbox, because a write can replace a `null` version.
+- **Copy object is in the object panel's Settings tab.** It opens a `FormPanel` with the destination bucket and key, and sends `CopyObject` with the source `ETag` from `HeadObject` as `x-amz-copy-source-if-match`, so a source that changed after the panel read it is not copied (`412`). It is disabled when `HeadObject` gave no `ETag`, and for objects over 1 GiB: the UI proxy waits 30 seconds for `CopyObject` to answer, and predastore answers only when the copy is done. The form keeps the `ETag` it opened with, so a refresh of `HeadObject` does not change the source. A destination key cannot end in `/`, because the S3 client drops a trailing `/` from the path. It cannot have a `.` or `..` part between slashes, because the browser removes those parts from the URL after the request is signed. When versioning on the destination bucket is not `Enabled`, or a read of it is pending or failed, the form warns that an object at the key is replaced. The form reads versioning again when it opens and when the bucket changes, so a cached `Enabled` does not hide the warning. The copy is sent once, with no SDK retry, because after a `502` from the proxy it can already be done; the form then says that the result is unknown.
 - The bucket list deletes only empty buckets; S3 refuses the rest with `BucketNotEmpty`, and the dialog says so before anything is sent.
+
+#### Bucket properties
+
+A bucket's settings are at `/s3/buckets/$bucket/properties` (`s3/-components/bucket-properties-page.tsx`), the Properties tab beside Objects.
+They cannot be under `/s3/ls/$bucket/`, because every path there is a folder, and `tab` is the object panel's.
+Each section reads on its own query, so a refused read shows in that section only.
+
+- **Region** is `GetBucketLocation`'s constraint: none is `us-east-1`, and `EU` is `eu-west-1`.
+- **Versioning** is Disabled, Enabled or Suspended; a bucket that was never versioned has no `Status`. Edit opens a form with Enable and Suspend. Enabling a disabled bucket warns that it cannot be turned off, and suspending warns that a later write or delete replaces the key's null version.
+- **Tags** use `InlineTags`. `PutBucketTagging` replaces the whole set, so each change reads the set, edits one key and writes the set back, and removing the last tag is `DeleteBucketTagging`. Changes to one bucket run one at a time from read to write, on a queue that outlives the page, so two saves cannot drop each other's change. A new or renamed key that another save took since the editor read is refused, not overwritten.
+- **CORS** shows `GetBucketCors`'s rules as JSON in the S3 console's form, an array of rules with the `CORSRule` field names, or says none are set (`NoSuchCORSConfiguration`). Edit reads the rules afresh and opens a code `Textarea` with them; the form then stays mounted, so a refresh, or a failed one, does not drop the draft. It is not `JsonEditor`, whose reformat on blur grows the field and moves Save between mousedown and mouseup. The editor checks only the shape the SDK can send, because the SDK drops an unknown key without an error: an array of objects with the six keys, lists of strings, and a safe integer for `MaxAgeSeconds`. The rule count, methods and wildcards are left to predastore, and its message shows beside Save. Save is `PutBucketCors`, which replaces every rule, and Delete is `DeleteBucketCors` after a confirmation without a typed phrase, as the rules hold no data.
 
 #### Uploads
 

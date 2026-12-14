@@ -248,7 +248,7 @@ func TestLBHealth_DeleteLoadBalancerSuspendsBeforeTerminatingTheVM(t *testing.T)
 
 	// The reconciler reads and writes past the gate, as another node would.
 	raw := e.svc.store.kv
-	e.rec.svc = &ELBv2ServiceImpl{store: &Store{kv: raw}}
+	e.rec.svc = &ELBv2ServiceImpl{store: &Store{kv: raw, pointGet: e.svc.store.pointGet}}
 	gate := &terminateGateKV{
 		KeyValue: raw,
 		keys:     []string{KeyPrefixLB + lb.LoadBalancerID, KeyPrefixLBHealth + lb.LoadBalancerID},
@@ -436,4 +436,25 @@ func TestLBHealth_DeleteLoadBalancerListenerCascadeFailureResumes(t *testing.T) 
 	require.NotNil(t, rec)
 	assert.False(t, rec.Suspended, "a delete that failed before touching the VM must not leave repair excluded")
 	assert.Empty(t, mock.terminateCalls)
+}
+
+func TestLBHealth_HeartbeatRacingDeleteLoadBalancerLeavesNoKey(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	ctx := context.Background()
+	lb := seedHealthLB(t, svc)
+
+	// The heartbeat read lb, then the delete ran before the evidence write.
+	_, err := svc.DeleteLoadBalancer(ctx, &elbv2.DeleteLoadBalancerInput{
+		LoadBalancerArn: aws.String(lb.LoadBalancerArn),
+	}, testAccountID)
+	require.NoError(t, err)
+	svc.recordDataPathEvidence(ctx, lb, &LBAgentHeartbeatInput{
+		LBID:       aws.String(healthLBID),
+		InstanceID: aws.String(healthInst),
+		NICs:       []*LBAgentNICStatus{nicStatus(healthMACData, false, 3, 1)},
+	})
+
+	_, err = svc.store.kv.Get(ctx, KeyPrefixLBHealth+healthLBID)
+	assert.ErrorIs(t, err, jetstream.ErrKeyNotFound, "evidence written after the delete must not outlive the LB")
 }

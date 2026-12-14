@@ -16,16 +16,14 @@ import (
 )
 
 const (
-	// How long the partitioned node is given to notice and stop its own guest.
-	// Its lease validity is 30s and the check runs every 5s, so this is several
-	// times what it should take; the value is generous because failing it means
-	// a node kept writing to a volume it could not prove it owned, and that is
-	// worth waiting for rather than guessing at.
+	// How long the partitioned node is given to stop its own guest: lease
+	// validity (40 s, and 120 s once it rises) plus a 5 s check. 4 min leaves
+	// about 2 min over the longer validity.
 	partitionFenceBudget = 4 * time.Minute
 
-	// How long a survivor is given to claim and relaunch afterwards. The
-	// server-side lease TTL has to expire on top of everything the ordinary
-	// recovery waits for, so this is longer than recoveryBudget.
+	// How long a survivor is given to claim and relaunch after the fence. The
+	// 125 s lease TTL has to expire first, so the claim is near 155 s to 245 s
+	// after the cut; this is longer than recoveryBudget.
 	partitionRecoveryBudget = 10 * time.Minute
 
 	// How often the split-brain watch samples every node. Fast enough that a
@@ -52,8 +50,8 @@ const (
 //
 // So the assertion that matters is not that the guest comes back. It is that at
 // no moment is it running in two places. The ordering the safety argument rests
-// on — local validity (30s) lapses strictly before the server-side TTL (45s)
-// lets anyone else in — is observable, and this is what observes it.
+// on — local validity (40s, later 120s) lapses strictly before the server-side
+// TTL (125s) lets anyone else in — is observable, and this is what observes it.
 func runInstancePartitionRecovery(t *testing.T, fix *Fixture) {
 	harness.Phase(t, "Recovery From a Network Partition")
 	recoveryWaitActive(t, fix)

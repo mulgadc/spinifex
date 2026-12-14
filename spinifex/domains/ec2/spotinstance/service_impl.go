@@ -268,9 +268,12 @@ func (s *SpotInstanceServiceImpl) listRequests(ctx context.Context, kv jetstream
 			continue
 		}
 		record, err := s.readRecord(ctx, kv, key)
-		if err != nil {
-			slog.Warn("Failed to read spot request record", "key", key, "err", err)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
+		}
+		if err != nil {
+			slog.ErrorContext(ctx, "Failed to read spot request record", "key", key, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		requests = append(requests, record.Request)
 	}

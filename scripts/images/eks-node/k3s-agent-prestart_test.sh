@@ -47,13 +47,18 @@ reset_env() {
     STDERR="${CASE}/stderr"
     CURL_FAIL=0
     unset CURL_TOK CURL_IID CURL_AZ
-    export ENV_FILE DROPIN CURL_FAIL
+    UID_MAP="${CASE}/uid_map"
+    printf '         0          0 4294967295\n' > "${UID_MAP}"
+    export ENV_FILE DROPIN CURL_FAIL UID_MAP
     printf 'K3S_URL=https://nlb.invalid:443\nK3S_TOKEN=tok123\n' > "${ENV_FILE}"
 }
 
 # Run the helper with the stubbed curl on PATH, capturing its exit code
 # (without tripping set -e) + stderr.
 invoke() { rc=0; PATH="${STUBBIN}:${PATH}" sh "${SCRIPT}" >"${CASE}/stdout" 2>"${STDERR}" || rc=$?; }
+# k3s_args: the arguments k3s gets when the unit sources the dropin, one a line.
+# Same expansion as ExecStart in k3s-agent.service.
+k3s_args() { sh -c '. "$1" || exit 9; set -- ${K3S_AGENT_EXTRA_ARGS:-}; for a in "$@"; do echo "$a"; done' sh "${DROPIN}" 2>&1; }
 
 # --- Case 1: K3S_URL/K3S_TOKEN missing -> nonzero exit, no dropin written ---
 reset_env missing_creds
@@ -69,7 +74,7 @@ reset_env imds_unreachable
 export CURL_FAIL=1
 invoke
 [ "${rc}" -eq 0 ] && pass "imds-unreachable: exit 0 (must not block agent start)" || fail "imds-unreachable: expected exit 0 (rc=${rc}): $(cat "${STDERR}")"
-grep -q '^K3S_AGENT_EXTRA_ARGS=$' "${DROPIN}" \
+[ -z "$(k3s_args)" ] \
     && pass "imds-unreachable: K3S_AGENT_EXTRA_ARGS empty" || fail "imds-unreachable: dropin wrong: $(cat "${DROPIN}" 2>/dev/null)"
 grep -q 'IMDS token request failed' "${STDERR}" \
     && pass "imds-unreachable: warning emitted" || fail "imds-unreachable: warning missing: $(cat "${STDERR}")"
@@ -80,7 +85,7 @@ reset_env imds_partial
 export CURL_TOK=TOKENVAL
 invoke
 [ "${rc}" -eq 0 ] && pass "imds-partial: exit 0" || fail "imds-partial: expected exit 0 (rc=${rc})"
-grep -q '^K3S_AGENT_EXTRA_ARGS=$' "${DROPIN}" \
+[ -z "$(k3s_args)" ] \
     && pass "imds-partial: K3S_AGENT_EXTRA_ARGS empty" || fail "imds-partial: dropin wrong: $(cat "${DROPIN}" 2>/dev/null)"
 grep -q 'IMDS instance-id/az empty' "${STDERR}" \
     && pass "imds-partial: warning emitted" || fail "imds-partial: warning missing: $(cat "${STDERR}")"
@@ -91,8 +96,28 @@ reset_env imds_ok
 export CURL_TOK=TOKENVAL CURL_IID=i-abc123 CURL_AZ=au-mel-1a
 invoke
 [ "${rc}" -eq 0 ] && pass "imds-ok: exit 0" || fail "imds-ok: expected exit 0 (rc=${rc}): $(cat "${STDERR}")"
-grep -q '^K3S_AGENT_EXTRA_ARGS=--kubelet-arg=provider-id=aws:///au-mel-1a/i-abc123$' "${DROPIN}" \
+[ "$(k3s_args)" = "--kubelet-arg=provider-id=aws:///au-mel-1a/i-abc123" ] \
     && pass "imds-ok: provider-id kubelet arg written" || fail "imds-ok: dropin wrong: $(cat "${DROPIN}" 2>/dev/null)"
+unset CURL_TOK CURL_IID CURL_AZ
+
+# --- Case 5: user namespace (gb10 instance) -> the two k3s arguments added ---
+reset_env userns
+printf '         0     100000      65536\n' > "${UID_MAP}"
+export CURL_FAIL=1
+invoke
+[ "${rc}" -eq 0 ] && pass "userns: exit 0" || fail "userns: expected exit 0 (rc=${rc})"
+[ "$(k3s_args)" = "$(printf '%s\n' --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0)" ] \
+    && pass "userns: user-namespace arguments reach k3s" || fail "userns: k3s gets: $(k3s_args)"
+unset CURL_FAIL
+
+# --- Case 6: gb10 with IMDS -> provider-id and both user-namespace arguments ---
+reset_env userns_imds
+printf '         0     100000      65536\n' > "${UID_MAP}"
+export CURL_TOK=TOKENVAL CURL_IID=i-abc123 CURL_AZ=au-mel-1a
+invoke
+[ "${rc}" -eq 0 ] && pass "userns-imds: exit 0" || fail "userns-imds: expected exit 0 (rc=${rc})"
+[ "$(k3s_args)" = "$(printf '%s\n' --kubelet-arg=provider-id=aws:///au-mel-1a/i-abc123 --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0)" ] \
+    && pass "userns-imds: all three arguments reach k3s" || fail "userns-imds: k3s gets: $(k3s_args)"
 unset CURL_TOK CURL_IID CURL_AZ
 
 if [ "${FAILS}" -eq 0 ]; then

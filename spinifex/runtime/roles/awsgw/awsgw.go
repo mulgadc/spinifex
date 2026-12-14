@@ -58,6 +58,7 @@ import (
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/foundation/lifecycle/reconciler"
+	"github.com/mulgadc/spinifex/spinifex/foundation/oidcdiscovery"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
@@ -102,6 +103,8 @@ var serviceName = "awsgw"
 var _ accountlifecycle.IAMBackend = (*iamdomain.IAMServiceImpl)(nil)
 
 var _ stsdomain.ClusterJWKSResolver = (*ekscluster.OIDCJWKSReader)(nil)
+
+var _ rdsawsapi.InstanceTypes = (*ec2instanceapi.InstanceTypeAvailability)(nil)
 
 // AccountStatusReader also serves as the quota override seal's TERMINATING
 // precondition, wired here because domains/iam must not import
@@ -296,6 +299,14 @@ func launchService(config *config.ClusterConfig) error {
 
 	// DeleteUser and DeleteRole revoke the deleted principal's sessions through STS.
 	iamService.SetSessionRevoker(stsService)
+
+	// External OIDC issuers share one verified resolver; EKS issuers stay offline.
+	controlHosts := externalOIDCControlHosts(config)
+	localOIDC := iamdomain.LocalOIDC{Clusters: jwksResolver, Hosts: controlHosts}
+	externalOIDC := oidcdiscovery.New(externalOIDCConfig(controlHosts, externalOIDCHostAddrs(config)))
+	startExternalOIDCHostRefresh(janitorCtx, externalOIDC)
+	iamService.SetOIDCIssuers(localOIDC, externalOIDC)
+	stsService.SetExternalOIDC(localOIDC, externalOIDC, 0)
 
 	// Janitor sweeps expired session credentials.
 	go stsService.RunJanitor(janitorCtx)
@@ -701,9 +712,12 @@ func launchService(config *config.ClusterConfig) error {
 	// load balancer cap through it.
 	elbv2ControlPlane := elbv2awsapi.NewRegistration(elbv2awsapi.Deps{NATS: natsConn, Quota: quotaSvc})
 	rdsControlPlane := rdsawsapi.NewRegistration(rdsawsapi.Deps{
-		NATS:          natsConn,
-		ExpectedNodes: len(config.Nodes),
-		Quota:         quotaSvc,
+		NATS: natsConn,
+		InstanceTypes: ec2instanceapi.InstanceTypeAvailability{
+			NATS:    natsConn,
+			NodeIDs: func() []string { return nodeIDs },
+		},
+		Quota: quotaSvc,
 	})
 	iamControlPlane := iamawsapi.NewRegistration(iamawsapi.Deps{
 		IAM: iamService,

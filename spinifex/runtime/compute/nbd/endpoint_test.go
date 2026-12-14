@@ -219,8 +219,3 @@ func TestDirExists(t *testing.T) {
 	tmpFile.Close()
 	assert.False(t, dirExists(tmpFile.Name()))
 }
-
-func TestGenerateSocketFile_EmptyName(t *testing.T) {
-	_, err := GenerateSocketFile("")
-	assert.Error(t, err)
-}

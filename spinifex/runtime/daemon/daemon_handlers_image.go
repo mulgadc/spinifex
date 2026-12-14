@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"log/slog"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -89,7 +91,9 @@ func (d *Daemon) handleEC2CreateImage(msg *nats.Msg) string {
 			var err error
 			stopped, err = d.stateStore.LoadStoppedInstance(instanceID)
 			if err != nil {
-				slog.Warn("CreateImage: error loading stopped instance", "instanceId", instanceID, "err", err)
+				slog.Error("CreateImage: error loading stopped instance", "instanceId", instanceID, "err", err)
+				respondWithError(d.node, msg, awserrors.ErrorServerInternal)
+				return outcomeError
 			}
 		}
 		if stopped == nil {
@@ -117,6 +121,11 @@ func (d *Daemon) handleEC2CreateImage(msg *nats.Msg) string {
 					v.LastNode = d.node
 				}
 			})
+			if uerr != nil && !errors.Is(uerr, kvstore.ErrNotFound) {
+				slog.Error("CreateImage: failed to elect owner for legacy stopped instance", "instanceId", instanceID, "err", uerr)
+				respondWithError(d.node, msg, awserrors.ErrorServerInternal)
+				return outcomeError
+			}
 			if uerr != nil || elected == nil || elected.LastNode == "" {
 				slog.Warn("CreateImage: failed to elect owner for legacy stopped instance", "instanceId", instanceID, "err", uerr)
 				respondWithError(d.node, msg, awserrors.ErrorInvalidInstanceIDNotFound)

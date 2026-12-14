@@ -183,7 +183,7 @@ func displayEndpoint(endpoint string) string {
 	return u.String()
 }
 
-// clusterSections formats cells as the storage status command prints them:
+// clusterSections formats cells in the format that scripts parse:
 // "-" for an empty value, and Healthy or Unreachable for a meta node.
 func clusterSections(cluster *ClusterStatus, health string) []objectprovider.StatusSection {
 	encoding := "-"

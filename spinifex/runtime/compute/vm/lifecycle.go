@@ -3,6 +3,7 @@ package vm
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/host/selinux"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -148,6 +151,9 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	if !m.launchStillValid(instance) {
 		return nil
 	}
+	if isContainer(instance) {
+		return m.launchContainer(ctx, instance)
+	}
 
 	// Before the reason below is cleared, so a refused start changes nothing.
 	if pre == nil {
@@ -174,7 +180,7 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 		}
 	})
 
-	pid, _ := hostprocess.ReadPidFile(instance.ID)
+	pid, _ := hostprocess.ReadGuestPid(instance.ID)
 	if pid > 0 {
 		process, err := os.FindProcess(pid)
 		if err != nil {
@@ -197,11 +203,15 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 		switch {
 		case !guestMayHaveRun:
 			m.dropUEFIWriter(instance.ID, "rollback", false)
+			m.retireGuest(instance.ID)
 			if err != nil {
 				m.releaseUEFIClaim(ctx, instance.ID, uefiHeld)
 			}
 		case err != nil:
 			m.settleFailedUEFILaunch(instance)
+			if pid, pidErr := hostprocess.ReadGuestPid(instance.ID); pidErr != nil || !hostprocess.ProcessAlive(pid) {
+				m.retireGuest(instance.ID)
+			}
 		}
 	}()
 	if uefiErr != nil {
@@ -212,6 +222,11 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 	// A detach that unplugged a disk but failed its write left the mapping
 	// marked; a fresh guest must not get that disk back.
 	m.dropDetachingVolumes(instance)
+	// Before the mount, so each export owner labels its export for this guest.
+	if pairErr := m.assignGuestPair(instance); pairErr != nil {
+		slog.ErrorContext(ctx, "Failed to give the guest an SELinux pair", "instanceId", instance.ID, "err", pairErr)
+		return pairErr
+	}
 
 	_, mountSpan := otel.Tracer(vmTracerName).Start(ctx, "vm.launch.mount_volumes")
 	mountErr := m.deps.VolumeMounter.Mount(ctx, instance)
@@ -264,7 +279,7 @@ func (m *Manager) launch(ctx context.Context, instance *VM, pre *uefiPrecheck) (
 		// VFIO device is released before the caller frees the GPU pool entry;
 		// otherwise the next Claim gets the same PCI address while QEMU still
 		// holds /dev/vfio/<group>, causing "device or resource busy".
-		if pid, pidErr := hostprocess.ReadPidFile(instance.ID); pidErr == nil && pid > 0 {
+		if pid, pidErr := hostprocess.ReadGuestPid(instance.ID); pidErr == nil && pid > 0 {
 			if proc, procErr := os.FindProcess(pid); procErr == nil {
 				_ = proc.Signal(syscall.SIGKILL)
 			}
@@ -387,10 +402,22 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			err = fmt.Errorf("%w: %w", errQEMUNotStarted, err)
 		}
 	}()
-	pidFile, err := hostprocess.GeneratePidFile(instance.ID)
+	pidFile, err := hostprocess.GuestPidFile(instance.ID)
 	if err != nil {
 		slog.Error("Failed to generate PID file", "err", err)
 		return err
+	}
+	pair, labelled := m.guestPair(instance.ID)
+	if m.deps.GuestLabels.Active() && !labelled {
+		return errors.New("guest has no SELinux pair; it does not start unconfined")
+	}
+	if err := m.prepareGuestDir(instance.ID, pair, labelled); err != nil {
+		return err
+	}
+	// A pidfile left at the flat path by an older daemon would otherwise name
+	// a dead process to every lookup that falls back to it.
+	if err := hostprocess.RemoveGuestPid(instance.ID); err != nil {
+		return fmt.Errorf("remove stale pidfile: %w", err)
 	}
 
 	if m.deps.InstanceTypes == nil {
@@ -403,7 +430,10 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 
 	runtimeDir := hostprocess.RuntimeDir()
 	consoleLogPath := filepath.Join(runtimeDir, fmt.Sprintf("console-%s.log", instance.ID))
-	serialSocket := filepath.Join(runtimeDir, fmt.Sprintf("serial-%s.sock", instance.ID))
+	serialSocket, err := hostprocess.GuestSocket(instance.ID, "serial-")
+	if err != nil {
+		return err
+	}
 
 	// Writes to the VM record below are under the manager lock, because the
 	// daemon persists the record under it.
@@ -584,29 +614,20 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		m.Inspect(instance, func(v *VM) { v.Config.Devices = append(v.Config.Devices, Device{Value: devSpec}) })
 	}
 
-	qmpSocket, err := nbd.GenerateSocketFile(fmt.Sprintf("qmp-%s", instance.ID))
+	// The guest directory is new, so no socket of a killed predecessor is
+	// left for the startup probe and the QMP dial to race.
+	qmpSocket, err := hostprocess.GuestSocket(instance.ID, "qmp-")
 	if err != nil {
 		slog.Error("Failed to generate QMP socket", "err", err)
 		return err
 	}
 	m.Inspect(instance, func(v *VM) { v.Config.QMPSocket = qmpSocket })
 
-	// A predecessor QEMU killed with SIGKILL (crash/etcd-reset restart) leaves its
-	// qmp-<id>.sock inode behind. QEMU rebinds the socket, but the stale inode
-	// makes the startup os.Stat probe and the QMP dial race a dead listener
-	// (connection refused). Unlink it so the socket that appears is the fresh
-	// QEMU's. The launch pid-check above already ruled out a live owner.
-	if err := removeStaleQMPSocket(qmpSocket); err != nil {
-		slog.Warn("Failed to remove stale QMP socket", "path", qmpSocket, "err", err)
-	}
-
-	// Second QMP monitor for the metrics collector; a stale socket from a
-	// SIGKILLed QEMU is unlinked so the fresh process can bind. Telemetry
-	// never blocks a launch — failures degrade to no metrics for this VM.
-	if telemetrySocket, terr := nbd.GenerateSocketFile(telemetryv1.QMPTelemetryPrefix + instance.ID); terr != nil {
+	// Second QMP monitor for the metrics collector. Telemetry never blocks a
+	// launch — failures degrade to no metrics for this VM.
+	if telemetrySocket, terr := hostprocess.GuestSocket(instance.ID, telemetryv1.QMPTelemetryPrefix); terr != nil {
 		slog.Warn("Failed to generate telemetry QMP socket", "instanceId", instance.ID, "err", terr)
 	} else {
-		_ = os.Remove(telemetrySocket)
 		m.Inspect(instance, func(v *VM) { v.Config.TelemetryQMPSocket = telemetrySocket })
 		refreshTelemetryMeta(instance)
 	}
@@ -654,6 +675,14 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 		}
 	}
 
+	processLabel := ""
+	if labelled {
+		if err := m.labelGuestFiles(launchCfg, requests, pair); err != nil {
+			return fmt.Errorf("label guest files: %w", err)
+		}
+		processLabel = selinux.ProcessLabel(pair)
+	}
+
 	processChan := make(chan int, 1)
 	exitChan := make(chan int, 1)
 	startupConfirmed := make(chan bool, 1)
@@ -679,7 +708,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			return
 		}
 
-		if err := cmd.Start(); err != nil {
+		if err := m.startCommand(cmd, processLabel); err != nil {
 			slog.Error("Failed to start VM", "err", err)
 			processChan <- 0
 			return
@@ -725,13 +754,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 			return
 		}
 
-		// A reboot ends this process on purpose and starts its replacement, so
-		// the exit belongs to the reboot rather than to crash recovery.
-		if instance.qemuPID.Load() != int64(cmd.Process.Pid) {
-			slog.Info("Replaced VM process exited", "instance", instance.ID, "pid", cmd.Process.Pid, "err", waitErr)
-			return
-		}
-		m.HandleQEMUExit(instance, waitErr)
+		m.HandleQEMUExit(instance, int64(cmd.Process.Pid), waitErr)
 	}()
 
 	pid := <-processChan
@@ -772,7 +795,7 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 
 	// Wait for the pidfile so we don't tear down the tap before QEMU finishes
 	// attaching to it (can lag under post-reboot recovery load).
-	if _, err := hostprocess.WaitForPidFile(instance.ID, 3*time.Second); err != nil {
+	if _, err := hostprocess.WaitForGuestPid(instance.ID, 3*time.Second); err != nil {
 		slog.Error("Failed to read PID file", "err", err)
 		return err
 	}
@@ -945,16 +968,6 @@ func hasNetworkBackedDrive(v *VM) bool {
 		kind, _ := classifyVolumeExport(req)
 		return kind == volumeExportNBD
 	})
-}
-
-// removeStaleQMPSocket unlinks a leftover QMP socket inode from a prior QEMU so
-// the startup probe and QMP dial cannot race a dead listener. A missing file is
-// not an error.
-func removeStaleQMPSocket(path string) error {
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
 }
 
 // dialQMPWithRetry redials the QMP socket until the connect+greeting succeeds or
@@ -1261,6 +1274,9 @@ func sendQMPCommandWithTimeout(ctx context.Context, q *qmp.QMPClient, cmd qmp.QM
 	}
 	defer func() { _ = q.Conn.SetReadDeadline(time.Time{}) }()
 
+	if cmd.ID == "" {
+		cmd.ID = nextQMPCommandID()
+	}
 	if err := q.Encoder.Encode(cmd); err != nil {
 		q.Dead = true
 		return nil, fmt.Errorf("encode error: %w", err)
@@ -1280,6 +1296,9 @@ func sendQMPCommandWithTimeout(ctx context.Context, q *qmp.QMPClient, cmd qmp.QM
 			}
 			continue
 		}
+		if !isQMPReplyTo(msg, cmd.ID, instanceID) {
+			continue
+		}
 		if errObj, ok := msg["error"].(map[string]any); ok {
 			return nil, fmt.Errorf("QMP error: %s: %s", errObj["class"], errObj["desc"])
 		}
@@ -1295,6 +1314,35 @@ func sendQMPCommandWithTimeout(ctx context.Context, q *qmp.QMPClient, cmd qmp.QM
 			return &resp, nil
 		}
 	}
+}
+
+// qmpCommandSeq numbers the commands this process sends, so each reply can be
+// matched to its command by the id QEMU echoes. The random prefix keeps a late
+// reply to the previous daemon process from matching a reused number.
+var (
+	qmpCommandSeq    atomic.Uint64
+	qmpCommandPrefix = newQMPCommandPrefix()
+)
+
+func newQMPCommandPrefix() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "spx-" + hex.EncodeToString(b[:]) + "-"
+}
+
+func nextQMPCommandID() string {
+	return qmpCommandPrefix + strconv.FormatUint(qmpCommandSeq.Add(1), 10)
+}
+
+// isQMPReplyTo reports whether msg is the reply to the command sent with id.
+// QEMU answers a command whose client has gone to the next client, so a reply
+// with another id, or none, belongs to an earlier command and is dropped.
+func isQMPReplyTo(msg map[string]any, id, instanceID string) bool {
+	if got, _ := msg["id"].(string); got == id {
+		return true
+	}
+	slog.Debug("Dropping QMP reply to an earlier command", "instance", instanceID, "want", id, "got", msg["id"])
+	return false
 }
 
 // reconnectQMP redials a wedged QMP client's socket and re-runs the
@@ -1327,7 +1375,8 @@ func reconnectQMP(q *qmp.QMPClient, instanceID string) error {
 		_ = fresh.Conn.Close()
 		return fmt.Errorf("set capabilities deadline: %w", err)
 	}
-	if err := fresh.Encoder.Encode(qmp.QMPCommand{Execute: "qmp_capabilities"}); err != nil {
+	capsID := nextQMPCommandID()
+	if err := fresh.Encoder.Encode(qmp.QMPCommand{Execute: "qmp_capabilities", ID: capsID}); err != nil {
 		_ = fresh.Conn.Close()
 		return fmt.Errorf("encode qmp_capabilities: %w", err)
 	}
@@ -1338,6 +1387,9 @@ func reconnectQMP(q *qmp.QMPClient, instanceID string) error {
 			return fmt.Errorf("decode qmp_capabilities: %w", err)
 		}
 		if _, ok := msg["event"]; ok {
+			continue
+		}
+		if !isQMPReplyTo(msg, capsID, instanceID) {
 			continue
 		}
 		if errObj, ok := msg["error"].(map[string]any); ok {
@@ -1482,8 +1534,8 @@ func (m *Manager) initENIRequests(instance *VM) {
 		slots = append(slots, i)
 	}
 	m.Inspect(instance, func(v *VM) {
-		v.ENIRequests.Mu.Lock()
-		defer v.ENIRequests.Mu.Unlock()
+		v.ENIRequests.Lock()
+		defer v.ENIRequests.Unlock()
 		v.ENIRequests.AvailableSlots = slots
 		if v.ENIRequests.AttachedByENIID == nil {
 			v.ENIRequests.AttachedByENIID = make(map[string]int)
@@ -1504,8 +1556,8 @@ type driveConfig struct {
 // with the mounted data volumes appended after its devices. Neither input is
 // modified, so composing again from the same base never accumulates entries.
 func directBootLaunchConfig(base Config, requests []EBSRequest, cpuCount int) (Config, error) {
-	if !IsMicrovm(base.MachineType) {
-		return Config{}, fmt.Errorf("direct-boot launch config needs a microvm base, got machine type %q", base.MachineType)
+	if !IsDirectBoot(base.MachineType) {
+		return Config{}, fmt.Errorf("direct-boot launch config needs a direct-boot base, got machine type %q", base.MachineType)
 	}
 	for _, r := range requests {
 		if r.Boot || r.EFI {
@@ -1594,8 +1646,9 @@ func buildDrives(requests []EBSRequest, cpuCount int, machineType string) (drive
 			cfg.Devices = append(cfg.Devices, dev)
 
 		default:
-			// microvm has no PCIe root ports, so its data volumes take none.
-			microvm := IsMicrovm(machineType)
+			// A direct-boot machine has no PCIe root ports, so its data
+			// volumes take none.
+			microvm := IsDirectBoot(machineType)
 			// A data (non-boot) volume. Allocate a stable hot-plug
 			// port when the persisted state predates port accounting, or the
 			// volume was attached at RunInstances time without one;

@@ -270,6 +270,7 @@ func TestGeneratedScriptIsValidShell(t *testing.T) {
 		{"dhcp wan resolves at boot", Config{Hostname: "hydrogen", LANIP: "10.0.0.3"}},
 		{"static wan is inlined", Config{Hostname: "hydrogen", LANIP: "10.0.0.3", WANIP: "216.218.163.99"}},
 		{"single nic, nothing pinned", Config{Hostname: "node1"}},
+		{"formation skipped", Config{Hostname: "node1", SkipFormation: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -304,5 +305,46 @@ func TestBuildClusterCmdNeverJoins(t *testing.T) {
 		if !strings.Contains(cmd, "--nodes 1") {
 			t.Errorf("want a single-node init, got:\n%s", cmd)
 		}
+	}
+}
+
+// A marker written before a step that can fail stops the next boot from
+// retrying it, so the start of spinifex.target must come before the marker.
+func TestWriteScriptMarksDoneAfterServiceStart(t *testing.T) {
+	root := t.TempDir()
+	makeRootDirs(t, root)
+	if err := Write(root, Config{Hostname: "node1"}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	content := readScript(t, root)
+
+	start := strings.Index(content, "\nsystemctl start spinifex.target")
+	done := strings.Index(content, `touch "$DONE_MARKER"`)
+	if start < 0 || done < 0 {
+		t.Fatalf("want both the target start and the marker, got start=%d marker=%d", start, done)
+	}
+	if done < start {
+		t.Error("done marker is written before spinifex.target starts; a failed start is never retried")
+	}
+}
+
+// Without formation there is no spinifex.toml, so starting spinifex.target only
+// hangs until systemd times it out.
+func TestWriteScriptSkipFormationDoesNotStartTarget(t *testing.T) {
+	root := t.TempDir()
+	makeRootDirs(t, root)
+	if err := Write(root, Config{Hostname: "node1", SkipFormation: true}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	content := readScript(t, root)
+
+	if strings.Contains(content, "\nsystemctl start spinifex.target") {
+		t.Error("firstboot must not start spinifex.target before the cluster is formed")
+	}
+	if !strings.Contains(content, "awaits cluster formation") {
+		t.Error("firstboot must log that the node awaits formation")
+	}
+	if !strings.Contains(content, `touch "$DONE_MARKER"`) {
+		t.Error("firstboot must still mark itself done when formation is skipped")
 	}
 }

@@ -62,6 +62,7 @@ var knownModels = map[string]modelInfo{
 	"10de:26b2": {name: "NVIDIA RTX 5000 Ada Generation", memoryMiB: 32768},
 	"10de:27b2": {name: "NVIDIA RTX 4000 Ada Generation", memoryMiB: 20480},
 	// NVIDIA consumer
+	"10de:2b85": {name: "NVIDIA GeForce RTX 5090", memoryMiB: 32607},
 	"10de:2684": {name: "NVIDIA GeForce RTX 4090", memoryMiB: 24576},
 	"10de:2782": {name: "NVIDIA GeForce RTX 4070 Ti", memoryMiB: 12288},
 	"10de:2204": {name: "NVIDIA GeForce RTX 3090", memoryMiB: 24576},

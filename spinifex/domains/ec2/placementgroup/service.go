@@ -63,6 +63,14 @@ type RemoveInstanceInput struct {
 // RemoveInstanceOutput is empty on success.
 type RemoveInstanceOutput struct{}
 
+// MoveInstanceInput moves an instance in its group record from one node to another.
+type MoveInstanceInput struct {
+	GroupName  string
+	FromNode   string
+	ToNode     string
+	InstanceID string
+}
+
 // ReserveClusterNodeInput requests target node determination for a cluster placement group.
 type ReserveClusterNodeInput struct {
 	GroupName     string   `json:"group_name"`

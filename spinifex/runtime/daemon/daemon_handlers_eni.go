@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"log/slog"
 	"time"
@@ -54,42 +55,53 @@ func (d *Daemon) handleAttachNetworkInterface(ctx context.Context, msg *nats.Msg
 	if err != nil {
 		return respondServiceErrorOutcome(d.node, msg, err)
 	}
-	if err := d.vpcService.UpdateENI(accountID, eniID, func(r *ec2vpc.ENIRecord) {
-		r.AttachmentStatus = "attaching"
-		r.AttachmentStateAt = time.Now()
-		r.LastAttachError = ""
-	}); err != nil {
-		slog.WarnContext(ctx, "AttachNetworkInterface: failed to mark attaching state",
-			"eniId", eniID, "err", err)
-	}
+	holds := ec2vpc.HoldsAttachment(attachmentID)
 
-	res, hotPlugErr := d.vmMgr.HotPlugENI(ctx, instance, eniID, record.MacAddress)
+	want := int(deviceIndex)
+	if command.AttachENIData.AssignFreeIndex {
+		want = 0
+	}
+	res, hotPlugErr := d.vmMgr.HotPlugENIAt(ctx, instance, eniID, record.MacAddress, want)
+	if hotPlugErr == nil {
+		// The slot map is on disk before the record says attached, so a crash
+		// cannot leave an attached ENI whose slot a later launch treats as free.
+		if saveErr := d.WriteState(); saveErr != nil {
+			if unplugErr := d.vmMgr.HotUnplugENI(ctx, instance, eniID, true); unplugErr != nil {
+				slog.ErrorContext(ctx, "AttachNetworkInterface: unplug after a failed state save failed",
+					"eniId", eniID, "instanceId", instance.ID, "err", unplugErr)
+			}
+			hotPlugErr = fmt.Errorf("persist slot map: %w", saveErr)
+		}
+	}
 	if hotPlugErr != nil {
 		slog.ErrorContext(ctx, "AttachNetworkInterface: hot-plug pipeline failed, rolling back KV",
 			"eniId", eniID, "instanceId", instance.ID, "err", hotPlugErr)
-		if rollbackErr := d.vpcService.DetachENI(ctx, accountID, eniID); rollbackErr != nil {
+		if _, rollbackErr := d.vpcService.UpdateENIIf(ctx, accountID, eniID, holds, func(r *ec2vpc.ENIRecord) {
+			r.ClearAttachment()
+			r.LastAttachError = hotPlugErr.Error()
+		}); rollbackErr != nil {
 			slog.ErrorContext(ctx, "AttachNetworkInterface: KV rollback failed",
 				"eniId", eniID, "err", rollbackErr)
 		}
-		_ = d.vpcService.UpdateENI(accountID, eniID, func(r *ec2vpc.ENIRecord) {
-			r.AttachmentStatus = ""
-			r.HotPlugSlot = 0
-			r.LastAttachError = hotPlugErr.Error()
-		})
 		return respondErrorOutcome(d.node, msg, eniHotplugErrorCode(hotPlugErr))
 	}
 
-	if err := d.vpcService.UpdateENI(accountID, eniID, func(r *ec2vpc.ENIRecord) {
+	applied, err := d.vpcService.UpdateENIIf(ctx, accountID, eniID, holds, func(r *ec2vpc.ENIRecord) {
 		r.AttachmentStatus = "attached"
 		r.HotPlugSlot = res.Slot
-		// The requested device index is a request; the free list decides where the
-		// device lands. Reporting the request would give every ENI on an instance
-		// the same index, which cannot happen on AWS.
+		// A container guest takes the requested index; a VM takes the first free
+		// slot, so the slot is the index the record reports.
 		r.DeviceIndex = int64(res.Slot)
 		r.AttachmentStateAt = time.Now()
-	}); err != nil {
+	})
+	if err != nil {
 		slog.WarnContext(ctx, "AttachNetworkInterface: failed to mark attached state",
 			"eniId", eniID, "err", err)
+	} else if !applied {
+		// The reconciler rolled the attach back; it also removes the unclaimed device.
+		slog.WarnContext(ctx, "AttachNetworkInterface: attachment ended before the hot-plug finished",
+			"eniId", eniID, "instanceId", instance.ID, "attachmentId", attachmentID)
+		return respondErrorOutcome(d.node, msg, awserrors.ErrorServerInternal)
 	}
 
 	publishENIHotplugEvent(d.natsConn, "vpc.eni-hotplug.attached", instance.ID, map[string]any{
@@ -133,36 +145,37 @@ func (d *Daemon) handleDetachNetworkInterface(ctx context.Context, msg *nats.Msg
 		return respondErrorOutcome(d.node, msg, awserrors.ErrorIncorrectInstanceState)
 	}
 
-	if err := d.vpcService.UpdateENI(accountID, record.NetworkInterfaceId, func(r *ec2vpc.ENIRecord) {
+	holds := ec2vpc.HoldsAttachment(attachmentID)
+	applied, err := d.vpcService.UpdateENIIf(ctx, accountID, record.NetworkInterfaceId, holds, func(r *ec2vpc.ENIRecord) {
 		r.AttachmentStatus = "detaching"
 		r.AttachmentStateAt = time.Now()
-		r.DetachInFlight = true
 		r.DetachForce = force
-	}); err != nil {
-		slog.WarnContext(ctx, "DetachNetworkInterface: failed to mark detaching state",
+	})
+	if err != nil {
+		// Without the guard the unplug could remove a later attachment's device.
+		slog.ErrorContext(ctx, "DetachNetworkInterface: failed to mark detaching state",
 			"eniId", record.NetworkInterfaceId, "err", err)
+		return respondServiceErrorOutcome(d.node, msg, err)
+	}
+	if !applied {
+		return respondServiceErrorOutcome(d.node, msg, ec2vpc.AttachmentNotFoundError(attachmentID))
 	}
 
+	// A failure leaves the record detaching; the reconciler finishes the detach once it is stale.
 	if err := d.vmMgr.HotUnplugENI(ctx, instance, record.NetworkInterfaceId, force); err != nil {
 		slog.ErrorContext(ctx, "DetachNetworkInterface: hot-unplug pipeline failed",
 			"eniId", record.NetworkInterfaceId, "instanceId", instance.ID, "err", err)
-		_ = d.vpcService.UpdateENI(accountID, record.NetworkInterfaceId, func(r *ec2vpc.ENIRecord) {
-			r.DetachInFlight = false
-		})
 		return respondErrorOutcome(d.node, msg, eniHotplugErrorCode(err))
 	}
 
-	if err := d.vpcService.DetachENI(ctx, accountID, record.NetworkInterfaceId); err != nil {
+	applied, err = d.vpcService.DetachENIIf(ctx, accountID, record.NetworkInterfaceId, holds)
+	if err != nil {
 		slog.WarnContext(ctx, "DetachNetworkInterface: KV detach failed after QMP success",
 			"eniId", record.NetworkInterfaceId, "err", err)
+	} else if !applied {
+		slog.InfoContext(ctx, "DetachNetworkInterface: the reconciler already ended the attachment",
+			"eniId", record.NetworkInterfaceId, "attachmentId", attachmentID)
 	}
-	_ = d.vpcService.UpdateENI(accountID, record.NetworkInterfaceId, func(r *ec2vpc.ENIRecord) {
-		r.AttachmentStatus = ""
-		r.HotPlugSlot = 0
-		r.DetachInFlight = false
-		r.DetachForce = false
-		r.AttachmentStateAt = time.Now()
-	})
 
 	publishENIHotplugEvent(d.natsConn, "vpc.eni-hotplug.detached", instance.ID, map[string]any{
 		"eniId":        record.NetworkInterfaceId,

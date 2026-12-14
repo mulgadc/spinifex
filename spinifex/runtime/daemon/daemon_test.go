@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -1283,6 +1284,10 @@ func TestInstanceTypeSubscriptions(t *testing.T) {
 		require.NoError(t, err)
 		defer nc.Close()
 
+		// Drop the live viperblock reader. Fills that end at the export gate leave
+		// pending charges that outlive deallocate, so subscriptions stay off.
+		rm.readViperblockMem = nil
+
 		handler := func(msg *nats.Msg) string { return outcomeSuccess }
 		rm.initSubscriptions(nc, handler, nil, "test-node")
 
@@ -2284,6 +2289,13 @@ func newMockQMPClient(t *testing.T, responseFunc func(cmd qmp.QMPCommand) map[st
 			} else {
 				resp = map[string]any{"return": map[string]any{}}
 			}
+			// QEMU echoes the command's id, and the client matches on it.
+			_, isReturn := resp["return"]
+			_, isError := resp["error"]
+			if cmd.ID != "" && (isReturn || isError) {
+				resp = maps.Clone(resp)
+				resp["id"] = cmd.ID
+			}
 			if err := enc.Encode(resp); err != nil {
 				return
 			}
@@ -2743,114 +2755,6 @@ func TestDetachVolume_SuccessWithDeviceMatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "detaching", *attachment.State)
 	assert.Equal(t, "/dev/sdh", *attachment.Device)
-}
-
-// TestAttachVolume_ReplacesStaleEBSRequest verifies that attaching a volume
-// that already has a stale EBSRequest entry (e.g. from a stop/start cycle)
-// replaces it rather than creating a duplicate.
-func TestAttachVolume_ReplacesStaleEBSRequest(t *testing.T) {
-	t.Parallel()
-	natsURL := sharedNATSURL
-
-	daemon := createTestDaemon(t, natsURL)
-
-	instanceID := "i-test-stale-replace"
-	volumeID := "vol-stale-replace"
-	instanceType := getTestInstanceType(t)
-
-	qmpClient, cancelQMP := newMockQMPClient(t, nil)
-	defer cancelQMP()
-
-	// Start with a stale EBSRequest (simulates leftover from stop/start cycle)
-	instance := &vm.VM{
-		ID:           instanceID,
-		InstanceType: instanceType,
-		Status:       vm.StateRunning,
-		AccountID:    testAccountID,
-		Instance:     &ec2.Instance{},
-		QMPClient:    qmpClient,
-		EBSRequests: vm.EBSRequests{
-			Requests: []vm.EBSRequest{
-				{
-					Name:       volumeID,
-					DeviceName: "/dev/sdf", // stale entry from before stop
-					NBDURI:     "nbd://old:1111",
-				},
-			},
-		},
-	}
-	daemon.vmMgr.Insert(instance)
-
-	// The provider publishes the volume with a new NBD URI.
-	fake := serveFakeNodeProvider(t, daemon.natsConn, daemon.node)
-	fake.setPublish(func(string) ebsprovider.PublishVolumeResponse { return publishedNBD("nbd://new:2222") })
-
-	sub, err := daemon.natsConn.Subscribe(
-		fmt.Sprintf("ec2.cmd.%s", instanceID),
-		daemon.handleEC2Events,
-	)
-	require.NoError(t, err)
-	defer sub.Unsubscribe()
-
-	command := ec2v1.EC2InstanceCommand{
-		ID: instanceID,
-		Attributes: ec2v1.EC2CommandAttributes{
-			AttachVolume: true,
-		},
-		AttachVolumeData: &ec2v1.AttachVolumeData{
-			VolumeID: volumeID,
-			Device:   "/dev/sdg", // new device
-		},
-	}
-	data, _ := json.Marshal(command)
-
-	resp, err := natsRequest(daemon.natsConn,
-		fmt.Sprintf("ec2.cmd.%s", instanceID),
-		data,
-		10*time.Second,
-	)
-	require.NoError(t, err)
-
-	// The attach may fail at volume config lookup (no S3 backend), but we
-	// can also test just the EBSRequest dedup logic directly.
-	// If it got past validation and reached the EBSRequest update, check it.
-	// Since there's no S3 backend, the handler returns InvalidVolume.NotFound.
-	// That's fine — the key test is that the EBSRequest list isn't corrupted.
-	// Let's verify via a direct unit test of the dedup logic instead.
-	_ = resp
-
-	// Direct unit test: simulate what the fixed attach handler does
-	instance.EBSRequests.Mu.Lock()
-	newReq := vm.EBSRequest{
-		Name:       volumeID,
-		DeviceName: "/dev/sdg",
-		NBDURI:     "nbd://new:2222",
-	}
-	replaced := false
-	for i, req := range instance.EBSRequests.Requests {
-		if req.Name == volumeID {
-			instance.EBSRequests.Requests[i] = newReq
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		instance.EBSRequests.Requests = append(instance.EBSRequests.Requests, newReq)
-	}
-	instance.EBSRequests.Mu.Unlock()
-
-	// Verify: only ONE entry for this volume, with the NEW device
-	instance.EBSRequests.Mu.Lock()
-	count := 0
-	for _, req := range instance.EBSRequests.Requests {
-		if req.Name == volumeID {
-			count++
-			assert.Equal(t, "/dev/sdg", req.DeviceName, "EBSRequest should have the new device name")
-			assert.Equal(t, "nbd://new:2222", req.NBDURI, "EBSRequest should have the new NBDURI")
-		}
-	}
-	instance.EBSRequests.Mu.Unlock()
-	assert.Equal(t, 1, count, "Should have exactly one EBSRequest for the volume, not a duplicate")
 }
 
 // --- computeConfigHash ---
@@ -4097,7 +4001,7 @@ func stubInitRetrySleep(t *testing.T) *[]time.Duration {
 	t.Helper()
 	var sleeps []time.Duration
 	prev := initRetrySleep
-	initRetrySleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+	initRetrySleep = func(_ context.Context, d time.Duration) bool { sleeps = append(sleeps, d); return true }
 	t.Cleanup(func() { initRetrySleep = prev })
 	return &sleeps
 }
@@ -4105,7 +4009,7 @@ func stubInitRetrySleep(t *testing.T) *[]time.Duration {
 func TestInitServiceWithRetry_SuccessFirstAttempt(t *testing.T) {
 	sleeps := stubInitRetrySleep(t)
 	calls := 0
-	got, err := initServiceWithRetry("svc", func() (int, error) {
+	got, err := initServiceWithRetry(context.Background(), "svc", func() (int, error) {
 		calls++
 		return 42, nil
 	})
@@ -4118,7 +4022,7 @@ func TestInitServiceWithRetry_SuccessFirstAttempt(t *testing.T) {
 func TestInitServiceWithRetry_SuccessAfterRetries(t *testing.T) {
 	sleeps := stubInitRetrySleep(t)
 	calls := 0
-	got, err := initServiceWithRetry("svc", func() (string, error) {
+	got, err := initServiceWithRetry(context.Background(), "svc", func() (string, error) {
 		calls++
 		if calls < 3 {
 			return "", errors.New("not ready")
@@ -4138,7 +4042,7 @@ func TestInitServiceWithRetry_DelayCappedAt10s(t *testing.T) {
 	// must be 10s (capped), not 16s.
 	sleeps := stubInitRetrySleep(t)
 	calls := 0
-	_, err := initServiceWithRetry("svc", func() (int, error) {
+	_, err := initServiceWithRetry(context.Background(), "svc", func() (int, error) {
 		calls++
 		if calls >= 7 {
 			return 1, nil

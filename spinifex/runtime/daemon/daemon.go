@@ -2326,7 +2326,11 @@ func (d *Daemon) startCluster() error {
 	d.tgwService.SetActivation(tgwAdmission(d.featureGate), tgwOffered(d.featureGate))
 	d.tgwService.SetCentralTagStore(d.tagsService)
 	d.routeTableService.SetTransitGatewayLookup(d.tgwService.Store, tgwAdmission(d.featureGate))
-	d.routeTableService.SetInterfaceRoutes(routeInstanceStates{jsm: d.jsManager}, interfaceRouteAdmission(d.featureGate))
+	routeStates := routeInstanceStates{}
+	if d.jsManager != nil {
+		routeStates.states = d.jsManager
+	}
+	d.routeTableService.SetInterfaceRoutes(routeStates, interfaceRouteAdmission(d.featureGate))
 	d.vpcService.SetDependencyCheck("transit-gateway-attachment", d.tgwService.VpcBlocksDeletion)
 	d.vpcService.SetSubnetDependencyCheck("transit-gateway-attachment", d.tgwService.SubnetBlocksDeletion)
 	d.vpcService.SetDeletionMarkAdmission(tgwAdmission(d.featureGate))

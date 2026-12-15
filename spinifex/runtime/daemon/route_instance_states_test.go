@@ -17,7 +17,8 @@ func TestRouteInstanceStates(t *testing.T) {
 	jsm, err := NewJetStreamManager(nc)
 	require.NoError(t, err)
 	require.NoError(t, jsm.InitKVBucket())
-	r := routeInstanceStates{jsm: jsm}
+	require.NoError(t, jsm.InitTerminatedInstanceBucket())
+	r := routeInstanceStates{states: jsm}
 
 	for state, want := range map[vm.InstanceState]bool{
 		vm.StateRunning: false, vm.StatePending: false,

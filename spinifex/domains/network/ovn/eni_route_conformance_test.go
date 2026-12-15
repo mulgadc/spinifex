@@ -14,11 +14,13 @@ func eniEntryRows(owner, nexthop string) ([]nbdb.LogicalRouterPolicy, []nbdb.Log
 	port := "rtr-subnet-appl"
 	ids := map[string]string{ovn.ExternalIDENIRouteVPC: owner, ovn.ExternalIDRole: "eni-entry"}
 	noRoute := map[string]string{ovn.ExternalIDENIRouteVPC: owner, ovn.ExternalIDRole: "eni-no-route"}
-	return []nbdb.LogicalRouterPolicy{{
-			Priority: 1250, Match: `outport == "rtr-subnet-appl" && ip4.dst != 10.0.1.0/24`, Action: "drop", ExternalIDs: noRoute,
-		}}, []nbdb.LogicalRouterStaticRoute{{
-			IPPrefix: "0.0.0.0/0", Nexthop: nexthop, OutputPort: &port, ExternalIDs: ids,
-		}}
+	policies := []nbdb.LogicalRouterPolicy{{
+		Priority: 1250, Match: `outport == "rtr-subnet-appl" && ip4.dst != 10.0.1.0/24`, Action: "drop", ExternalIDs: noRoute,
+	}}
+	routes := []nbdb.LogicalRouterStaticRoute{{
+		IPPrefix: "0.0.0.0/0", Nexthop: nexthop, OutputPort: &port, ExternalIDs: ids,
+	}}
+	return policies, routes
 }
 
 func routesWithPrefix(t *testing.T, cli ovn.Client, ctx context.Context, router, prefix string) []nbdb.LogicalRouterStaticRoute {

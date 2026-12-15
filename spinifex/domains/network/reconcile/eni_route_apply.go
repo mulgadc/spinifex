@@ -95,4 +95,3 @@ func interfaceEntries(intent IntentState, vpcID string, givers map[netip.Prefix]
 	}
 	return policies, routes
 }
-

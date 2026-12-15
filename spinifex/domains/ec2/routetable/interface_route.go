@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -123,10 +124,8 @@ func (s *RouteTableServiceImpl) checkInterfaceDestination(ctx context.Context, a
 		slog.ErrorContext(ctx, "Interface route subnet lookup failed", "vpcId", record.VpcId, "err", err)
 		return errors.New(awserrors.ErrorServerInternal)
 	}
-	for _, c := range cidrs {
-		if c == dest {
-			return nil
-		}
+	if slices.Contains(cidrs, dest) {
+		return nil
 	}
 	return awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Route destination doesn't match any subnet CIDR blocks.")
 }

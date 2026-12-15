@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/aws/aws-sdk-go/service/sqs/sqsiface"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
@@ -130,25 +131,36 @@ func TestESM_InvalidPartialBatchReportDeletesNothing(t *testing.T) {
 
 // A report naming a message of a sibling split event is invalid for its own
 // event; the sibling still finishes on its own valid report.
+//
+// Verifies: ADR-0009:S16
 func TestESM_PartialBatchReportIsScopedToItsSplitEvent(t *testing.T) {
-	big := strings.Repeat(`"`, 2816*1024) // each byte encodes as two
-	small := strings.Repeat(`"`, 512*1024)
-	msgs := []*sqs.Message{msg("a", big), msg("b", small), msg("c", small)}
-	events, _ := splitEvents(partialMapping(), msgs)
+	body := strings.Repeat(`"`, 1024*1024) // each byte encodes as two
+	m := partialMapping()
+	m.BatchSize = 4
+	msgs := []*sqs.Message{msg("a", body), msg("b", body), msg("c", body), msg("d", body)}
+	events, oversized := splitEvents(m, msgs)
+	require.Empty(t, oversized)
 	require.Len(t, events, 2)
-	require.Len(t, events[0].Messages, 1, "the first event carries only message a")
-	require.Len(t, events[1].Messages, 2, "the second event carries messages b and c")
+	ids := func(ev esmEvent) []string {
+		var out []string
+		for _, rec := range ev.Messages {
+			out = append(out, aws.StringValue(rec.MessageId))
+		}
+		return out
+	}
+	require.Equal(t, []string{"a", "b"}, ids(events[0]))
+	require.Equal(t, []string{"c", "d"}, ids(events[1]))
 
 	inv := &esmInvokes{respond: func(payload string) awsapi.SyncResult {
-		report := `{"batchItemFailures":[{"itemIdentifier":"b"}]}` // b is in the second event
-		if strings.Contains(payload, `"messageId":"b"`) {
-			report = `{"batchItemFailures":[{"itemIdentifier":"c"}]}`
+		report := `{"batchItemFailures":[{"itemIdentifier":"d"}]}`
+		if strings.Contains(payload, `"messageId":"a"`) {
+			report = `{"batchItemFailures":[{"itemIdentifier":"c"}]}` // c is in the second event
 		}
 		return awsapi.SyncResult{ExecutedVersion: "$LATEST", Payload: []byte(report)}
 	}}
-	deleted, calls, err := processOnce(t, partialMapping(), inv, msgs)
+	deleted, calls, err := processOnce(t, m, inv, msgs)
 	require.NoError(t, err)
 	require.Equal(t, 2, inv.count(), "the invalid first report does not stop the second event")
-	require.Equal(t, []string{"rh-b"}, deleted)
+	require.Equal(t, []string{"rh-c"}, deleted)
 	require.Equal(t, 1, calls)
 }

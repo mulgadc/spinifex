@@ -461,6 +461,9 @@ echo "2001:db8:99::/48 via 2001:db8::1 proto static metric 100 pref medium" > "$
 echo "2001:db8:99::/48 via 2001:db8::1 proto static metric 100 pref medium" > "$FIX/routes6-br-wan.after"
 out=$(lib wan_bridge_run)
 case "$out" in *"OK"*) pass "a static IPv6 route that comes back on br-wan passes" ;; *) fail "ipv6 route kept but failed: [$out]" ;; esac
+new_case; nm_owner; good_after; echo internal > "$FIX/nmcon-connection.zone"
+lib wan_bridge_run > /dev/null
+grep "type bridge" "$FIX/calls" | grep -q "connection.zone internal" && pass "NetworkManager: the bridge takes the firewalld zone of the NIC" || fail "nm zone not copied"
 new_case; nm_owner; good_after; touch "$FIX/reject-apply"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac

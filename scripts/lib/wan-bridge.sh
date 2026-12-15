@@ -371,6 +371,8 @@ wb_write_scripts() {
                 agm=$(wb_nm_get "$old_uuid" ipv6.addr-gen-mode); tok=$(wb_nm_get "$old_uuid" ipv6.token)
                 local r6 g6
                 r6=$(wb_nm_get "$old_uuid" ipv6.routes); g6=$(wb_nm_get "$old_uuid" ipv6.gateway)
+                local zone
+                zone=$(wb_nm_get "$old_uuid" connection.zone)
                 printf 'nmcli connection add type bridge ifname %s con-name %s bridge.stp no bridge.mac-address %s ipv4.method %s' \
                     "$WB_BRIDGE" "$WB_BRIDGE" "$mac" "${ipv4m:-auto}"
                 [ -n "$ipv4a" ] && printf " ipv4.addresses '%s'" "$ipv4a"
@@ -381,6 +383,7 @@ wb_write_scripts() {
                 [ -n "$metric" ] && printf " ipv4.route-metric %s" "$metric"
                 [ -n "$agm" ] && printf " ipv6.addr-gen-mode '%s'" "$agm"
                 [ -n "$tok" ] && printf " ipv6.token '%s'" "$tok"
+                [ -n "$zone" ] && printf " connection.zone '%s'" "$zone"
                 [ -n "$r6" ] && printf " ipv6.routes '%s'" "$r6"
                 [ -n "$g6" ] && printf " ipv6.gateway '%s'" "$g6"
                 printf " ipv6.method %s || exit 1\n" "${ipv6m:-auto}"

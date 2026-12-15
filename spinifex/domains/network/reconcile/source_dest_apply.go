@@ -15,7 +15,8 @@ import (
 
 // applySourceDestGuards gives each local VPC router the source/destination
 // guard while one of its interfaces has the check disabled, and removes it
-// otherwise. It returns the VPCs whose guard is in place after this pass.
+// otherwise. An incomplete intent can hide such an interface, so it never
+// removes a guard. It returns the VPCs whose guard is in place after this pass.
 func (r *reconciler) applySourceDestGuards(ctx context.Context, intent IntentState, actual ActualState, res *passResult) map[string]bool {
 	disabled := map[string]bool{}
 	for _, p := range intent.Ports {
@@ -26,6 +27,9 @@ func (r *reconciler) applySourceDestGuards(ctx context.Context, intent IntentSta
 	guarded := map[string]bool{}
 	for _, vpcID := range slices.Sorted(maps.Keys(intent.VPCs)) {
 		if _, ok := actual.Routers[topology.VPCRouter(vpcID)]; !ok {
+			continue
+		}
+		if !disabled[vpcID] && intent.TopologyIncomplete != nil {
 			continue
 		}
 		var want []nbdb.LogicalRouterPolicy

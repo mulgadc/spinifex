@@ -52,6 +52,31 @@ func TestApplySourceDestGuards_FollowsDisabledInterfaces(t *testing.T) {
 	}
 }
 
+// An incomplete intent can hide the disabled interface, so the guard stays.
+func TestApplySourceDestGuards_IncompleteIntentKeepsGuard(t *testing.T) {
+	t.Parallel()
+	rec, m := newTestReconciler(t)
+	ctx := context.Background()
+	router := topology.VPCRouter("vpc-a")
+	intent := freshIntent(t)
+	port := intent.Ports["eni-a"]
+	port.SourceDestCheckDisabled = true
+	intent.Ports["eni-a"] = port
+	if err := rec.Reconcile(ctx, intent); err != nil {
+		t.Fatalf("Reconcile disabled: %v", err)
+	}
+	delete(intent.Ports, "eni-a")
+	intent.TopologyIncomplete = errors.New("1 topology record(s) unusable")
+	actual, err := scanActual(ctx, rec.ovn)
+	if err != nil {
+		t.Fatalf("scanActual: %v", err)
+	}
+	rec.applySourceDestGuards(ctx, intent, actual, &passResult{})
+	if got := policiesWith(t, m, router, policy.SourceDestGuardRole); len(got) != 1 {
+		t.Errorf("guards after an incomplete read = %d, want 1", len(got))
+	}
+}
+
 // A failed guard sync fails the pass and leaves the VPC out of the guarded set.
 func TestApplySourceDestGuards_SyncFailureIsNotGuarded(t *testing.T) {
 	t.Parallel()

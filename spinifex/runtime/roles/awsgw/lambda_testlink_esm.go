@@ -332,20 +332,29 @@ func pausing(ctx context.Context) bool {
 	}
 }
 
-// awaitSettled holds the next SQS call until the worker's earlier relayed
-// calls have settled. It reports false if ctx ends first, or if the worker
-// is paused and stopOnPause is set.
-func awaitSettled(ctx context.Context, stopOnPause bool) bool {
+// awaitSettled holds the next SQS call or invocation until the worker's
+// earlier relayed calls have settled. For an admission, a cancel or pause
+// wins over settlement; otherwise only a cancel ends the wait.
+func awaitSettled(ctx context.Context, admission bool) bool {
 	c := controlOf(ctx)
 	if c == nil {
-		return true
+		return !admission || ctx.Err() == nil
 	}
-	pause := c.pause
-	if !stopOnPause {
-		pause = nil
+	var pause <-chan struct{}
+	if admission {
+		pause = c.pause
 	}
 	for {
 		changed := c.track.Changed()
+		if admission {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-pause:
+				return false
+			default:
+			}
+		}
 		if c.track.Settled() {
 			return true
 		}
@@ -717,13 +726,16 @@ func (r *esmRuntime) process(ctx context.Context, m eventsource.Mapping, client 
 		r.setReason(ctx, m.UUID, fmt.Sprintf("%d message(s) exceed the %d-byte event limit and are not delivered", len(oversized), esmMaxEvent))
 	}
 	for _, ev := range events {
-		// A stopped or paused worker invokes nothing further.
-		if ctx.Err() != nil || pausing(ctx) {
+		// A stopped worker invokes nothing further; delete waits for it.
+		if ctx.Err() != nil {
 			return nil
 		}
 		q, err := client()
 		if err != nil {
 			return fmt.Errorf("execution role session: %w", err)
+		}
+		if !awaitSettled(ctx, true) {
+			return nil
 		}
 		res, err := r.invoke.InvokeEventSource(ctx, m.AccountID, m.Region, m.FunctionName, ev.Payload)
 		if err != nil {

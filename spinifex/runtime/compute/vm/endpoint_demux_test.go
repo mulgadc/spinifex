@@ -149,6 +149,28 @@ func TestReconcileEndpointDemux_LeavesMatchingDemux(t *testing.T) {
 	}
 }
 
+// A hot-plugged ENI in an endpoint subnet gets no demux, and one left on its
+// tap is removed, while the primary interface keeps its demux.
+func TestReconcileEndpointDemux_HotENINotCaptured(t *testing.T) {
+	d := &fakeDemuxer{flows: map[string][]netip.AddrPort{"eni-hot-left": sortedEntries()}}
+	m := demuxManager(d, routed("subnet-0abc"))
+	m.Insert(imdsTestVM("i-a", "eni-a", StateRunning))
+	m.hotENIs.set("eni-hot", hotENIFact{instanceID: "i-a", mac: "02:00:00:00:00:01", subnetID: "subnet-0abc"})
+	m.hotENIs.set("eni-hot-left", hotENIFact{instanceID: "i-a", mac: "02:00:00:00:00:02", subnetID: "subnet-0abc"})
+
+	if err := m.ReconcileEndpointDemux(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.of("eni-a"); !slices.Equal(got, sortedEntries()) {
+		t.Fatalf("primary flows = %v, want %v", got, sortedEntries())
+	}
+	for _, eni := range []string{"eni-hot", "eni-hot-left"} {
+		if got := d.of(eni); len(got) != 0 {
+			t.Errorf("hot-plugged %s captured: %v", eni, got)
+		}
+	}
+}
+
 // A guest that starts in a subnet with an existing endpoint gets its demux on
 // the next pass.
 func TestReconcileEndpointDemux_StartingGuestGetsDemux(t *testing.T) {

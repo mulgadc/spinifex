@@ -2,6 +2,7 @@ package function_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -121,4 +122,52 @@ func TestActivation_CodeStoredWakesTheLoop(t *testing.T) {
 
 	require.Eventually(t, func() bool { return get(t, svc, "hello").Record.State == function.StateActive },
 		10*time.Second, 20*time.Millisecond, "after the start pass, only the code-stored wake can activate within the hour")
+}
+
+func TestActivation_FailureFailsTheFunction(t *testing.T) {
+	t.Parallel()
+	svc := newOwner(t)
+	storeCode(t, svc, "hello", create(t, svc, "hello"))
+	before := get(t, svc, "hello").Revision
+	calls := 0
+	svc.SetReadiness(func(context.Context, function.Record) error {
+		calls++
+		return &function.ActivationFailedError{ReasonCode: function.ReasonCodeInsufficientRolePermissions, Reason: function.ReasonRoleCannotBeAssumed}
+	})
+
+	require.NoError(t, svc.ActivatePending(t.Context()))
+	got := get(t, svc, "hello")
+	assert.Equal(t, function.StateFailed, got.Record.State)
+	assert.Equal(t, function.ReasonCodeInsufficientRolePermissions, got.Record.StateReasonCode)
+	assert.Equal(t, function.ReasonRoleCannotBeAssumed, got.Record.StateReason)
+	assert.Greater(t, got.Revision, before)
+
+	require.NoError(t, svc.ActivatePending(t.Context()))
+	assert.Equal(t, 1, calls, "a Failed function is not checked again")
+	assert.Equal(t, got.Revision, get(t, svc, "hello").Revision)
+}
+
+// A change committed while readiness runs wins over the readiness outcome.
+func TestActivation_ConcurrentChangeWinsOverFailure(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	js := testutil.NewJetStream(t, nc)
+	svc := function.NewMetaService(js)
+	storeCode(t, svc, "hello", create(t, svc, "hello"))
+	svc.SetReadiness(func(ctx context.Context, rec function.Record) error {
+		kv, err := js.KeyValue(ctx, function.KVAccountBucket(actAccount))
+		require.NoError(t, err)
+		rec.Description = "changed meanwhile"
+		data, err := json.Marshal(rec)
+		require.NoError(t, err)
+		_, err = kv.Put(ctx, function.KVFunctionKey(actRegion, rec.FunctionName), data)
+		require.NoError(t, err)
+		return &function.ActivationFailedError{ReasonCode: function.ReasonCodeInsufficientRolePermissions, Reason: function.ReasonRoleCannotBeAssumed}
+	})
+
+	require.NoError(t, svc.ActivatePending(t.Context()))
+	got := get(t, svc, "hello").Record
+	assert.Equal(t, "changed meanwhile", got.Description)
+	assert.Equal(t, function.StatePending, got.State, "the stale readiness outcome is not written")
+	assert.Equal(t, function.ReasonCodeCreating, got.StateReasonCode)
 }

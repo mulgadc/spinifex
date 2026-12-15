@@ -149,6 +149,11 @@ func configuration(rec function.Record, revision uint64, env map[string]string) 
 		cfg.StateReason = aws.String(rec.StateReason)
 		cfg.StateReasonCode = aws.String(rec.StateReasonCode)
 	}
+	if rec.State == function.StateFailed {
+		cfg.LastUpdateStatus = aws.String(lambda.LastUpdateStatusFailed)
+		cfg.LastUpdateStatusReason = aws.String(rec.StateReason)
+		cfg.LastUpdateStatusReasonCode = aws.String(rec.StateReasonCode)
+	}
 	if rec.Code.State == function.CodeStored {
 		raw, err := hex.DecodeString(rec.Code.SHA256)
 		if err != nil {

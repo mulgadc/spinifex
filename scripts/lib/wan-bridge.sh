@@ -552,6 +552,10 @@ wb_write_scripts() {
             [ -n "$p6" ] || continue
             echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$p6\" {f=1} END{exit !f}' || return 1"
         done < "$dir/ipv6-prefixes"
+        while read -r p6; do
+            [ -n "$p6" ] || continue
+            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global to $p6 | grep -vE 'temporary|tentative|dadfailed' | grep -q inet6 || return 1"
+        done < "$dir/ipv6-addr-prefixes"
         if [ "$probe" = yes ]; then
             echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
         fi
@@ -660,10 +664,15 @@ wan_bridge_run() {
     wb_routes6 "$nic" > "$dir/routes6"
     # Static IPv6 hosts are skipped, so each address here is SLAAC or DHCPv6. Its value
     # can change on the bridge (stable-privacy hashes the interface name); its prefix must not.
-    : > "$dir/ipv6-prefixes"; : > "$dir/ipv6-stable"
+    : > "$dir/ipv6-prefixes"; : > "$dir/ipv6-stable"; : > "$dir/ipv6-addr-prefixes"
     if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv temporary; then
         ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-stable"
         ip -6 route show dev "$nic" 2>/dev/null | awk '$1 ~ /\// && $1 !~ /^fe80/ && / proto (ra|kernel) / {print $1}' | sort -u > "$dir/ipv6-prefixes"
+        # Each prefix that held a stable address on the NIC must hold one on the bridge.
+        local p6
+        while read -r p6; do
+            ip -6 -o addr show dev "$nic" scope global to "$p6" 2>/dev/null | grep -v temporary | grep -q inet6 && echo "$p6"
+        done < "$dir/ipv6-prefixes" > "$dir/ipv6-addr-prefixes"
     fi
     wb_ssh_peers "$nic" > "$dir/ssh-peers"
     wb_write_scripts "$nic" "$owner" "$mac" "$dir" "$cidr" "$gw" "$probe" "$metric"

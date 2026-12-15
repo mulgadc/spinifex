@@ -33,6 +33,7 @@ case "$args" in
     "-6 route show dev "*) f "routes6-${args##* }" ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
     "-6 -o addr show dev "*" scope global") d=${args#-6 -o addr show dev }; f "addr6-${d%% *}" ;;
+    "-6 -o addr show dev "*" scope global to "*) d=${args#-6 -o addr show dev }; p=${args##* to }; f "addr6-${d%% *}" | grep -F " ${p%%::*}:" ;;
     "-4 rule show") f rules ;;
     "-6 rule show") f rules6 ;;
     "-4 route show table "*) f "table-${args##* }" ;;
@@ -542,6 +543,13 @@ echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global tentative dynamic mngtmp
 printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
 out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
 case "$out" in *"old config is back"*) pass "a tentative IPv6 address on br-wan does not pass the check" ;; *) fail "tentative address passed: [$out]" ;; esac
+new_case; nm_owner; good_after
+printf '%s\n' "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" "2: eno1    inet6 2001:db8:1::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n2001:db8:1::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n2001:db8:1::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a prefix whose stable address did not come back on br-wan restores the old config" ;; *) fail "missing address on second prefix passed: [$out]" ;; esac
 new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/128 scope global dynamic noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
 out=$(lib wan_bridge_run)

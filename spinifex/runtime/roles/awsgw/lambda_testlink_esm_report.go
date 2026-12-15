@@ -18,8 +18,7 @@ var errBatchReport = errors.New("invalid partial batch response")
 // repeated field, or identifier outside the event makes the report invalid.
 func batchItemFailures(payload []byte, msgs []*sqs.Message) (map[string]bool, error) {
 	failed := map[string]bool{}
-	payload = bytes.TrimSpace(payload)
-	if len(payload) == 0 || bytes.Equal(payload, []byte("null")) {
+	if len(payload) == 0 || bytes.Equal(bytes.Trim(payload, " \t\r\n"), []byte("null")) {
 		return failed, nil
 	}
 	top, err := objectFields(payload)

@@ -362,7 +362,7 @@ wb_write_scripts() {
                 [ -n "$ipv4r" ] && printf " ipv4.routes '%s'" "$ipv4r"
                 [ -n "$metric" ] && printf " ipv4.route-metric %s" "$metric"
                 printf " ipv6.method %s || exit 1\n" "${ipv6m:-auto}"
-                echo "nmcli connection add type ethernet ifname $nic con-name $WB_BRIDGE-port-$nic master $WB_BRIDGE slave-type bridge || { sh '$dir/restore.sh'; exit 1; }"
+                echo "nmcli connection add type ethernet ifname $nic con-name $WB_BRIDGE-port-$nic master $WB_BRIDGE slave-type bridge || { sh '$dir/restore.sh' && touch '$dir/restored'; exit 1; }"
                 printf "printf '[main]\\\\nno-auto-default=%s\\\\n' > %s/NetworkManager/conf.d/90-spinifex-br-wan.conf\n" "$mac" "$WB_ETC"
                 echo "nmcli general reload conf"
                 echo "nmcli connection up $WB_BRIDGE-port-$nic"
@@ -422,7 +422,7 @@ fi
 log "$WB_BRIDGE check failed; restoring the old config"
 ip -4 -o addr show dev $WB_BRIDGE; ip -4 route get 1.1.1.1
 systemctl stop spx-wan-bridge-revert.timer
-sh '$dir/restore.sh'
+sh '$dir/restore.sh' && touch '$dir/restored'
 exit 1
 EOF
     } > "$dir/apply.sh"
@@ -512,9 +512,12 @@ wan_bridge_run() {
         /bin/sh "$dir/apply.sh" || rc=$?
     if [ "$rc" -eq 0 ]; then
         wb_say "WAN bridge: $WB_BRIDGE ($nic) OK, $cidr via $gw"
-    else
+    elif [ -e "$dir/restored" ]; then
         wb_say "$WB_BRIDGE did not pass its checks, so the old config is back. Log: $dir/apply.log"
         wb_say "Create it by hand: $WB_DOCS"
+    else
+        wb_say "$WB_BRIDGE was not applied and the old config is not confirmed back. If the revert timer is still active, it restores it within $WB_REVERT_SECS s; otherwise run: sudo sh $dir/restore.sh"
+        wb_say "Log: $dir/apply.log. Create it by hand: $WB_DOCS"
     fi
     return 0
 }

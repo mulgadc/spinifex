@@ -74,7 +74,7 @@ EOF
 cat > "$STUB/systemd-run" <<'EOF'
 #!/usr/bin/env bash
 echo "systemd-run $*" >> "$FIX/calls"
-case " $* " in *" --wait "*) exec sh "${@: -1}" >> "$FIX/apply.out" 2>&1 ;; esac
+case " $* " in *" --wait "*) [ -e "$FIX/reject-apply" ] && exit 1; exec sh "${@: -1}" >> "$FIX/apply.out" 2>&1 ;; esac
 EOF
 
 cat > "$STUB/ss" <<'EOF'
@@ -430,6 +430,9 @@ case "$(why)" in *"static IPv6 address"*) pass "a static IPv6 address on the NIC
 new_case; nm_owner
 echo "2: eno1    inet6 2001:db8::99/64 scope global dynamic mngtmpaddr noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
 [ -z "$(why)" ] && pass "a SLAAC IPv6 address is not a reason to skip" || fail "slaac skipped: [$(why)]"
+new_case; nm_owner; good_after; touch "$FIX/reject-apply"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac
 new_case; nm_owner; good_after; rm -f "$FIX/online"
 lib wan_bridge_run > /dev/null
 dir=$(ls -d "$FIX"/backup/*)

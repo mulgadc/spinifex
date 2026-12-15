@@ -72,6 +72,10 @@ const ExternalIDTGWID = "spinifex:tgw_id"
 // owns: its link ports, guards, entry and propagated routes, and reroutes.
 const ExternalIDTGWAttachmentID = "spinifex:tgw_attachment_id"
 
+// ExternalIDENIRouteVPC stamps the entry routes and no-route drops the
+// interface routes of one VPC own on its router. The value is the VPC ID.
+const ExternalIDENIRouteVPC = "spinifex:eni_route_vpc"
+
 // TransitGatewayRerouteRole is the role of an attachment's reroutes. Route
 // sync owns them, so a link write leaves them alone.
 const TransitGatewayRerouteRole = "tgw-reroute"
@@ -206,6 +210,11 @@ type Client interface {
 	// DeleteTransitGatewayLink removes every row stamped attachmentID on the
 	// named routers in one transaction. A router absent from NB is skipped.
 	DeleteTransitGatewayLink(ctx context.Context, attachmentID string, routers []string) error
+
+	// SyncInterfaceRouteEntries makes the policies and static routes stamped
+	// vpcID under ExternalIDENIRouteVPC on the VPC's router exactly the given
+	// rows, in one transaction. A converged router writes nothing.
+	SyncInterfaceRouteEntries(ctx context.Context, router, vpcID string, policies []nbdb.LogicalRouterPolicy, routes []nbdb.LogicalRouterStaticRoute) error
 
 	// Port Groups (security group enforcement)
 	CreatePortGroup(ctx context.Context, name string, ports []string) error

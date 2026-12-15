@@ -56,6 +56,7 @@ func TestClientConformance(t *testing.T) {
 		{"DHCPOptions", conformDHCPOptions},
 		{"PeeringLink", conformPeeringLink},
 		{"RouterPolicyUpdate", conformRouterPolicyUpdate},
+		{"InterfaceRouteEntries", conformInterfaceRouteEntries},
 	}
 
 	for _, impl := range impls {

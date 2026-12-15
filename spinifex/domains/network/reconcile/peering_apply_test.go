@@ -464,6 +464,10 @@ func (f failingPeeringRoutes) SyncSourceDestGuard(context.Context, string, []nbd
 	return f.err
 }
 
+func (f failingPeeringRoutes) SyncInterfaceRoutes(context.Context, string, []nbdb.LogicalRouterPolicy) error {
+	return f.err
+}
+
 // A router deleted after the pass snapshot is skipped without failing the
 // pass; the surviving VPC still syncs.
 func TestApplyPeeringRoutes_RouterGoneMidPassIsSkipped(t *testing.T) {

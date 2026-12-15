@@ -355,6 +355,7 @@ const (
 	classTGWLink      = "tgw_link"
 	classTGWRoute     = "tgw_route"
 	classSDGuard      = "source_dest_guard"
+	classENIRoute     = "eni_route"
 )
 
 // Reconcile diffs intent vs. actual OVN state and applies in topological order.
@@ -423,6 +424,7 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 		"intent_peering_routes", len(intent.PeeringRoutes),
 		"intent_tgw_links", len(intent.TGWLinks),
 		"intent_tgw_routes", len(intent.TGWRoutes),
+		"intent_eni_routes", len(intent.ENIRoutes),
 	)
 
 	res := &passResult{}
@@ -466,6 +468,7 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	tgwDeliver, tgwPending := r.applyTransitGateways(ctx, intent, actual, res)
 	unsynced := r.applyTGWRoutes(ctx, intent, actual, tgwDeliver, res)
 	r.confirmTGWLinks(ctx, intent, tgwPending, unsynced, res)
+	r.applyInterfaceRoutes(ctx, intent, actual, res)
 	if pruneTopology {
 		r.prunePeeringOrphans(ctx, intent, res)
 		r.pruneTGWOrphans(ctx, intent, res)

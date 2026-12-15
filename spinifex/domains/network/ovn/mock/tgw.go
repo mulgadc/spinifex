@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 )
 
@@ -38,8 +39,8 @@ func (m *Client) EnsureTransitGatewayLink(_ context.Context, attachmentID string
 			m.RouterPorts[port.Name] = &port
 			changed = true
 		}
-		changed = syncOwned(m.LRPolicies, &lr.Policies, end.Policies, policyStamp, ovn.PolicyKey, attachmentID, "lrp") || changed
-		changed = syncOwned(m.StaticRoutes, &lr.StaticRoutes, end.Routes, routeStamp, ovn.StaticRouteKey, attachmentID, "route") || changed
+		changed = syncOwned(m.LRPolicies, &lr.Policies, end.Policies, policyStamp, ovn.PolicyKey, ovn.ExternalIDTGWAttachmentID, attachmentID, "lrp") || changed
+		changed = syncOwned(m.StaticRoutes, &lr.StaticRoutes, end.Routes, routeStamp, ovn.StaticRouteKey, ovn.ExternalIDTGWAttachmentID, attachmentID, "route") || changed
 	}
 	if changed {
 		m.EnsureTransitGatewayLinkWrites++
@@ -47,9 +48,10 @@ func (m *Client) EnsureTransitGatewayLink(_ context.Context, attachmentID string
 	return nil
 }
 
-// syncOwned makes the rows attached through *attached and stamped owner
-// exactly want, matched by key, and reports a change. The caller holds m.Mu.
-func syncOwned[T any](rows map[string]*T, attached *[]string, want []T, at func(*T) (*string, map[string]string), key func(*T) string, owner, prefix string) bool {
+// syncOwned makes the rows attached through *attached whose external ID
+// ownerKey holds owner exactly want, matched by key, and reports a change.
+// The caller holds m.Mu.
+func syncOwned[T any](rows map[string]*T, attached *[]string, want []T, at func(*T) (*string, map[string]string), key func(*T) string, ownerKey, owner, prefix string) bool {
 	wanted := map[string]*T{}
 	for i := range want {
 		wanted[key(&want[i])] = &want[i]
@@ -61,7 +63,7 @@ func syncOwned[T any](rows map[string]*T, attached *[]string, want []T, at func(
 		if !ok {
 			return false
 		}
-		if _, ext := at(r); ext[ovn.ExternalIDTGWAttachmentID] != owner || ext[ovn.ExternalIDRole] == ovn.TransitGatewayRerouteRole {
+		if _, ext := at(r); ext[ownerKey] != owner || ext[ovn.ExternalIDRole] == ovn.TransitGatewayRerouteRole {
 			return false
 		}
 		k := key(r)
@@ -93,6 +95,24 @@ func syncOwned[T any](rows map[string]*T, attached *[]string, want []T, at func(
 		changed = true
 	}
 	return changed
+}
+
+func (m *Client) SyncInterfaceRouteEntries(_ context.Context, router, vpcID string, policies []nbdb.LogicalRouterPolicy, routes []nbdb.LogicalRouterStaticRoute) error {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	if m.SyncInterfaceRouteEntriesErr != nil {
+		return m.SyncInterfaceRouteEntriesErr
+	}
+	lr, ok := m.Routers[router]
+	if !ok {
+		return fmt.Errorf("interface route entries: %w: %q", ovn.ErrLogicalRouterNotFound, router)
+	}
+	changed := syncOwned(m.LRPolicies, &lr.Policies, policies, policyStamp, ovn.PolicyKey, ovn.ExternalIDENIRouteVPC, vpcID, "lrp")
+	changed = syncOwned(m.StaticRoutes, &lr.StaticRoutes, routes, routeStamp, ovn.StaticRouteKey, ovn.ExternalIDENIRouteVPC, vpcID, "route") || changed
+	if changed {
+		m.SyncInterfaceRouteEntriesWrites++
+	}
+	return nil
 }
 
 func (m *Client) DeleteTransitGatewayLink(_ context.Context, attachmentID string, routers []string) error {

@@ -203,8 +203,8 @@ func e2eClient(h http.Handler, endpoint string, cred *credentials.Credentials) *
 }
 
 // The poller signs as the execution role through the composed gateway to the
-// relay and SQS worker. A handled message is deleted and stays gone after its
-// visibility timeout; a failed one is delivered again and never deleted.
+// relay and SQS worker. A handled message is deleted and stays gone; a failed
+// one is delivered again and never deleted. The queue is then deleted.
 func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
 	ctx := t.Context()
 	_, nc, js := testutil.StartTestJetStream(t)
@@ -379,6 +379,18 @@ func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
 	}
 	t.Logf("receives answered ServiceUnavailable after the stop: %d", unavailable)
 	require.Zero(t, seen[okID], "the handled message came back")
+
+	// The owner deletes its queue: the name is gone, and is held while recently deleted.
+	_, err = producer.DeleteQueueWithContext(ctx, &sqs.DeleteQueueInput{QueueUrl: aws.String(url)})
+	require.NoError(t, err)
+	_, err = producer.GetQueueUrlWithContext(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String("in")})
+	aerr, ok := errors.AsType[awserr.Error](err)
+	require.True(t, ok, "GetQueueUrl after DeleteQueue: %v", err)
+	require.Equal(t, sqs.ErrCodeQueueDoesNotExist, aerr.Code())
+	_, err = producer.CreateQueueWithContext(ctx, &sqs.CreateQueueInput{QueueName: aws.String("in")})
+	aerr, ok = errors.AsType[awserr.Error](err)
+	require.True(t, ok, "CreateQueue after DeleteQueue: %v", err)
+	require.Equal(t, sqs.ErrCodeQueueDeletedRecently, aerr.Code())
 }
 
 // startE2EWorker runs the real worker loop and owners on js, a store apart

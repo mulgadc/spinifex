@@ -1,0 +1,129 @@
+//go:build e2e
+
+package single
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"regexp"
+	"sort"
+	"strconv"
+	"testing"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/mulgadc/spinifex/tests/e2e/harness"
+	"github.com/stretchr/testify/require"
+)
+
+// ebsBucket is the reserved bucket that holds every Viperblock volume prefix.
+const ebsBucket = "predastore"
+
+// restoredEpochGap puts the restored head far above any lease revision this
+// cluster has issued, as a backup from an older cluster's longer history is.
+const restoredEpochGap = 1_000_000_000
+
+var mapHeadKey = regexp.MustCompile(`/map/head\.(\d{20})\.(\d{20})$`)
+
+// runRestoredVolumeAttach restores a volume whose map heads carry epochs that
+// this cluster's lease stream has not reached, which is what a backup from a
+// destroyed cluster is to a rebuilt one, then attaches it and starts the
+// instance. The restored volume must open.
+func runRestoredVolumeAttach(t *testing.T, fix *Fixture) {
+	harness.Phase(t, "Single — Restored Volume With Epochs Above the Lease Revision")
+
+	inst, _ := needInstance(t, fix)
+	instanceID := aws.StringValue(inst.InstanceId)
+	az := needAZ(t, fix)
+
+	harness.Step(t, "stop-instances %s (precondition)", instanceID)
+	_, err := fix.AWS.EC2.StopInstances(&ec2.StopInstancesInput{InstanceIds: []*string{aws.String(instanceID)}})
+	require.NoError(t, err, "stop-instances")
+	harness.WaitForInstanceState(t, fix.AWS, instanceID, "stopped")
+	t.Cleanup(func() {
+		_, _ = fix.AWS.EC2.StartInstances(&ec2.StartInstancesInput{InstanceIds: []*string{aws.String(instanceID)}})
+		harness.WaitForInstanceState(t, fix.AWS, instanceID, "running")
+	})
+
+	harness.Step(t, "create-volume size=1 az=%s", az)
+	create, err := fix.AWS.EC2.CreateVolume(&ec2.CreateVolumeInput{Size: aws.Int64(1), AvailabilityZone: aws.String(az)})
+	require.NoError(t, err, "create-volume")
+	volID := aws.StringValue(create.VolumeId)
+	harness.Detail(t, "restored_volume", volID)
+	harness.RegisterVolumeTeardown(t, fix.AWS, volID)
+	harness.WaitForVolumeState(t, fix.AWS, volID, "available")
+
+	accessKey, secretKey := harness.SystemCredentials(t, fix.Env)
+	cli, err := harness.PredastoreS3WithCreds(fix.Env.NodeIPs[0], accessKey, secretKey)
+	require.NoError(t, err)
+
+	harness.Step(t, "restore %s with a map head %d epochs above its newest", volID, restoredEpochGap)
+	epoch, id, head := newestMapHead(t, cli, volID)
+	restored := epoch + restoredEpochGap
+	body := reframeMapHead(t, head, epoch, restored)
+	key := fmt.Sprintf("%s/map/head.%020d.%020d", volID, restored, id)
+	_, err = cli.PutObject(&s3.PutObjectInput{Bucket: aws.String(ebsBucket), Key: aws.String(key), Body: bytes.NewReader(body)})
+	require.NoError(t, err, "put restored head %s", key)
+	harness.Detail(t, "restored_head_epoch", strconv.FormatUint(restored, 10))
+
+	harness.Step(t, "attach-volume %s -> %s (stopped)", volID, instanceID)
+	harness.AttachVolumeWait(t, fix.AWS, volID, instanceID, "/dev/sdh")
+
+	harness.Step(t, "start-instances %s with the restored volume attached", instanceID)
+	_, err = fix.AWS.EC2.StartInstances(&ec2.StartInstancesInput{InstanceIds: []*string{aws.String(instanceID)}})
+	require.NoError(t, err, "start-instances with restored volume %s (head epoch %d)", volID, restored)
+	harness.WaitForInstanceState(t, fix.AWS, instanceID, "running")
+
+	harness.Step(t, "stop-instances %s and detach %s", instanceID, volID)
+	_, err = fix.AWS.EC2.StopInstances(&ec2.StopInstancesInput{InstanceIds: []*string{aws.String(instanceID)}})
+	require.NoError(t, err, "stop-instances")
+	harness.WaitForInstanceState(t, fix.AWS, instanceID, "stopped")
+	harness.DetachVolumeWait(t, fix.AWS, volID)
+}
+
+// newestMapHead returns the epoch, id and body of the volume's newest map head.
+func newestMapHead(t *testing.T, cli *s3.S3, volID string) (uint64, uint64, []byte) {
+	t.Helper()
+	out, err := cli.ListObjectsV2(&s3.ListObjectsV2Input{Bucket: aws.String(ebsBucket), Prefix: aws.String(volID + "/map/head.")})
+	require.NoError(t, err, "list map heads of %s", volID)
+	var keys []string
+	for _, o := range out.Contents {
+		if mapHeadKey.MatchString(aws.StringValue(o.Key)) {
+			keys = append(keys, aws.StringValue(o.Key))
+		}
+	}
+	require.NotEmpty(t, keys, "%s has no map head; is it a format-2 volume?", volID)
+	sort.Strings(keys)
+	newest := keys[len(keys)-1]
+	m := mapHeadKey.FindStringSubmatch(newest)
+	epoch, err := strconv.ParseUint(m[1], 10, 64)
+	require.NoError(t, err)
+	id, err := strconv.ParseUint(m[2], 10, 64)
+	require.NoError(t, err)
+
+	obj, err := cli.GetObject(&s3.GetObjectInput{Bucket: aws.String(ebsBucket), Key: aws.String(newest)})
+	require.NoError(t, err, "get %s", newest)
+	defer func() { _ = obj.Body.Close() }()
+	body, err := io.ReadAll(obj.Body)
+	require.NoError(t, err, "read %s", newest)
+	return epoch, id, body
+}
+
+// reframeMapHead rewrites a map head's frame epoch and CRC32C, so the head is
+// valid under a key at the new epoch. The frame layout is RFC3-2 "The frame".
+func reframeMapHead(t *testing.T, frame []byte, from, to uint64) []byte {
+	t.Helper()
+	require.Greater(t, len(frame), 6+1+16+1+4, "map head too short")
+	require.Equal(t, []byte("VBM2"), frame[:4], "map head magic")
+	out := bytes.Clone(frame[:len(frame)-4])
+	vlen, n := binary.Uvarint(out[6:])
+	require.Positive(t, n, "map head volume name length")
+	at := 6 + n + int(vlen)
+	require.Equal(t, from, binary.BigEndian.Uint64(out[at:]), "map head frame epoch")
+	binary.BigEndian.PutUint64(out[at:], to)
+	return binary.BigEndian.AppendUint32(out, crc32.Checksum(out, crc32.MakeTable(crc32.Castagnoli)))
+}

@@ -179,6 +179,13 @@ func TestAttachToStopped(t *testing.T) {
 	runAttachToStopped(t, requireSingleNodeFixture(t))
 }
 
+// TestRestoredVolumeAttach attaches a volume whose map heads are above every
+// lease revision the cluster has issued, as a volume restored into a rebuilt
+// cluster is, and requires the instance to start.
+func TestRestoredVolumeAttach(t *testing.T) {
+	runRestoredVolumeAttach(t, requireSingleNodeFixture(t))
+}
+
 // TestAttachedENISurvivesTerminate terminates a test-owned guest with an
 // attached interface and requires the interface to survive. Sequential: it
 // consumes node capacity for its own guest.

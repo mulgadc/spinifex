@@ -362,3 +362,27 @@ func TestEventSourceMapping_GetAndDeleteAuthorizeAgainstTheMappingARN(t *testing
 	require.NoError(t, err)
 	assert.Equal(t, eventsource.StateEnabled, m.State)
 }
+
+func TestEventSourceMapping_CreateWithReportBatchItemFailures(t *testing.T) {
+	t.Parallel()
+	e, _, _ := newMappingEnv(t)
+
+	rec, err := e.do(http.MethodPost, mappingsPath, mappingBody(nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	assert.NotContains(t, decodeMapping(t, rec.Body.Bytes()), "FunctionResponseTypes", "a mapping without the setting reports none")
+
+	rec, err = e.do(http.MethodPost, mappingsPath, mappingBody(func(b map[string]any) {
+		b["EventSourceArn"] = queueARN + "-partial"
+		b["FunctionResponseTypes"] = []any{"ReportBatchItemFailures"}
+	}))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	created := decodeMapping(t, rec.Body.Bytes())
+	assert.Equal(t, []any{"ReportBatchItemFailures"}, created["FunctionResponseTypes"])
+	uuid, _ := created["UUID"].(string)
+
+	rec, err = e.do(http.MethodGet, mappingsPath+uuid, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []any{"ReportBatchItemFailures"}, decodeMapping(t, rec.Body.Bytes())["FunctionResponseTypes"])
+}

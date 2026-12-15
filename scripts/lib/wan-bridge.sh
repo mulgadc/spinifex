@@ -214,6 +214,10 @@ wb_why_not() {
     if [ "$n" -ne 1 ]; then
         echo "$nic has $n IPv4 addresses (this installer copies exactly one)"; return 1
     fi
+    # A global IPv6 address that is not from SLAAC or DHCPv6 is static, and the checks are IPv4 only.
+    if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv dynamic; then
+        echo "$nic has a static IPv6 address, which this installer does not move"; return 1
+    fi
     if [ "$(ip rule show 2>/dev/null | grep -cvE '^(0|32766|32767):')" -ne 0 ]; then
         echo "the host has policy routing rules"; return 1
     fi

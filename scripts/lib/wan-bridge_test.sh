@@ -30,6 +30,7 @@ case "$args" in
     "-4 route show default dev "*) f "routes-${args##* }" | grep '^default' ;;
     "-6 route get "*) f "route6-get" ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
+    "-6 -o addr show dev "*" scope global") d=${args#-6 -o addr show dev }; f "addr6-${d%% *}" ;;
     "rule show") f rules ;;
     "route replace "*|"link del "*) echo "ip $args" >> "$FIX/calls" ;;
     *) echo "unexpected ip $args" >&2; exit 2 ;;
@@ -414,6 +415,12 @@ printf '0 0 [fe80::14%%eno2]:22 [fe80::50%%eno2]:51234\n' > "$FIX/ss6"
 case "$(why)" in *"IPv6 SSH session is open"*) pass "an IPv6 SSH session on another NIC also gives a skip" ;; *) fail "other-link session not detected" ;; esac
 new_case; nm_owner
 case "$(SSH_CONNECTION="fe80::50 51234 fe80::14 22" why)" in *"IPv6 SSH session is open"*) pass "an unscoped link-local installing session gives a skip" ;; *) fail "unscoped link-local not detected" ;; esac
+new_case; nm_owner
+echo "2: eno1    inet6 2001:db8::14/64 scope global \\       valid_lft forever preferred_lft forever" > "$FIX/addr6-eno1"
+case "$(why)" in *"static IPv6 address"*) pass "a static IPv6 address on the NIC gives a skip" ;; *) fail "static ipv6 not detected: [$(why)]" ;; esac
+new_case; nm_owner
+echo "2: eno1    inet6 2001:db8::99/64 scope global dynamic mngtmpaddr noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+[ -z "$(why)" ] && pass "a SLAAC IPv6 address is not a reason to skip" || fail "slaac skipped: [$(why)]"
 new_case; nm_owner; good_after; rm -f "$FIX/online"
 lib wan_bridge_run > /dev/null
 dir=$(ls -d "$FIX"/backup/*)

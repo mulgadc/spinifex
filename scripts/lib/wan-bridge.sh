@@ -71,6 +71,11 @@ wb_ipv6_ssh_on() {
       case "${SSH_CONNECTION%% *}" in *:*) echo "${SSH_CONNECTION%% *}" ;; esac
     } | grep -v '^::ffff:' | sort -u |
     while read -r peer; do
+        # A link-local peer is scoped to one link; with no scope it cannot be ruled out.
+        case "$peer" in
+            *%*) [ "${peer##*%}" = "$nic" ] && { echo hit; break; }; continue ;;
+            [Ff][Ee]80:*) echo hit; break ;;
+        esac
         dev=$(ip -6 route get "$peer" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
         [ "$dev" = "$nic" ] && { echo hit; break; }
     done | grep -q hit

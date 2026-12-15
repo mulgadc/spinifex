@@ -800,5 +800,34 @@ func (l *loader) writeSnapshotRecords(ctx context.Context) error {
 			return err
 		}
 	}
+	return l.indexRestoredSources(ctx)
+}
+
+// indexRestoredSources indexes each snapshot record on the target whose
+// source is a selected volume, also a snapshot that an earlier load wrote.
+func (l *loader) indexRestoredSources(ctx context.Context) error {
+	restored := map[string]bool{}
+	var accounts []string
+	for _, t := range l.targets {
+		restored[t.VolumeID] = true
+		if !slices.Contains(accounts, t.AccountID) {
+			accounts = append(accounts, t.AccountID)
+		}
+	}
+	store := ebsmetadata.NewStore(l.c.Objects, l.c.Bucket)
+	for _, account := range accounts {
+		snaps, err := store.ListSnapshotsStrict(ctx, account)
+		if err != nil {
+			return fmt.Errorf("list the snapshot records of account %s: %w", account, err)
+		}
+		for _, s := range snaps {
+			if !restored[s.VolumeID] {
+				continue
+			}
+			if err := snapshot.EnsureSnapshotRef(ctx, l.index, s.VolumeID, s.SnapshotID); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }

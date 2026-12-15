@@ -329,6 +329,33 @@ func TestLoad_ReportsADependencyVolumeWithNoRecord(t *testing.T) {
 	assert.ErrorIs(t, err, jetstream.ErrKeyNotFound, "a snapshot whose source has no record needs no index entry")
 }
 
+// A source volume restored after its clone must still protect the snapshot
+// that the clone reads, so DeleteVolume refuses it.
+func TestLoad_SourceRestoredInALaterLoadIsIndexed(t *testing.T) {
+	lf := newLoadFixture(t)
+	lf.seedClone(t)
+	lf.mustDump(t)
+	lf.onEmptyTarget()
+	only := func(id string) func(*LoadOptions) {
+		return func(o *LoadOptions) {
+			o.Filters = []s3dump.FilterRule{{Action: s3dump.FilterExclude, Pattern: "*"}, {Action: s3dump.FilterInclude, Pattern: testAccount + "/" + id}}
+		}
+	}
+
+	_, err := lf.load(t, only("vol-b"))
+	require.NoError(t, err)
+	_, err = lf.index.Get(context.Background(), "vol-a")
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+	_, err = lf.load(t, only("vol-a"))
+	require.NoError(t, err)
+
+	entry, err := lf.index.Get(context.Background(), "vol-a")
+	require.NoError(t, err, "the restored source volume must be in the snapshot index")
+	var list []string
+	require.NoError(t, json.Unmarshal(entry.Value(), &list))
+	assert.Equal(t, []string{"snap-a"}, list)
+}
+
 func TestLoad_ClobberMakesThePrefixEqualToTheBackup(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")

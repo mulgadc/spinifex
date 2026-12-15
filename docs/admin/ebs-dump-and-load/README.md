@@ -58,7 +58,8 @@ Run both commands on a node of the cluster. They read `spinifex.toml` on that no
 - **The `viperblockd` provider on every node.** Dump and load read `spinifex.toml` before they connect to the cluster. If any node uses another EBS provider, for example `ocibsd` or `qemunbd`, the command stops. Other providers do not keep volumes in Predastore, so a backup cannot hold them. Load also refuses a backup whose manifest names another provider.
 - **The same master key.** The Viperblock master key encrypts each encrypted volume. The encryption uses the volume ID. A volume restores only under its own ID, and only on a cluster that has the same master key. The key is the file at `encryption_key_file` in the `[nodes.<name>.viperblock]` table of `spinifex.toml`. The default path is `/etc/spinifex/viperblock/encryption.key`. Dump records the key fingerprint when a selected volume is encrypted. Load compares it with the local key.
 - **The same accounts.** The backup records the ID and name of each account that owns a selected volume. On the target cluster, each of these accounts must exist, be `ACTIVE`, and have the same ID and the same name. Load refuses a volume when its account does not agree.
-- **Closed volumes.** Each selected volume must be `available`, with no attachment, no lease and no dirty marker. See [Close a Volume](#close-a-volume).
+- **Closed volumes.** Each selected volume must be `available`, with no attachment, no lease and no dirty marker. For a load, this applies only to each selected volume that exists on the target. See [Close a Volume](#close-a-volume).
+- **The lease and snapshot index buckets.** Load uses the JetStream buckets `VIPERBLOCK_VOLUME_LEASES` and `spinifex-volume-snapshots`. A running cluster has both.
 - **Space for the backup.** The backup directory is a local directory, a mounted network filesystem or a removable disk. It must have free space for all the selected volume data.
 
 ## What a Backup Does Not Hold
@@ -204,8 +205,6 @@ A dry run does steps 1 to 5. It checks that each selected volume is closed, and 
 
 ## Load
 
-<!-- TODO(load): confirm the synopsis, the positional argument and the flag set. -->
-
 ```bash
 spx admin ebs load /mnt/backup/ebs
 ```
@@ -214,11 +213,13 @@ spx admin ebs load /mnt/backup/ebs
 spx admin ebs load <dir> [--include P]... [--exclude P]... [--dry-run]
 ```
 
+`<dir>` is the backup directory. It must hold a `manifest.json`.
+
 | Flag | Function |
 | --- | --- |
-| `--include` <!-- TODO(load): confirm --> | Keep the volumes whose `<account-id>/<volume-id>` matches the pattern. Repeatable, in order. |
-| `--exclude` <!-- TODO(load): confirm --> | Leave out the volumes whose `<account-id>/<volume-id>` matches the pattern. Repeatable, in order. |
-| `--dry-run` <!-- TODO(load): confirm --> | Do all the checks, report the changes, and write nothing. |
+| `--include` | Keep the volumes whose `<account-id>/<volume-id>` matches the pattern. Repeatable, in order. |
+| `--exclude` | Leave out the volumes whose `<account-id>/<volume-id>` matches the pattern. Repeatable, in order. |
+| `--dry-run` | Do the pass 1 checks, report the writes, and write nothing. |
 
 The filters select volumes from the backup. With no filter, load selects every volume in the backup. Load always copies the dependencies of each selected volume.
 
@@ -228,44 +229,71 @@ Load runs in two passes.
 
 Pass 1 writes no object and no record. Load does these checks:
 
-1. It locks `<dir>/.lock`. It checks that every node uses `viperblockd`, and that the manifest names `viperblockd`.
-2. It reads each blob of the selected volumes and their dependencies, and compares its SHA-256 with the manifest.
+1. It checks that every node uses `viperblockd`. It locks `<dir>/.lock`, and it checks that the manifest names `viperblockd`.
+2. It reads each blob of the selected volumes and their dependencies, and compares its size and SHA-256 with the manifest.
 3. When a selected volume is encrypted, it compares the local master-key fingerprint with the fingerprint in the manifest.
 4. It checks that the account of each selected volume exists on the target, is `ACTIVE`, and has the name in the manifest.
 5. It reads the lease stream. When the stream is below the highest epoch in the backup, it checks that no lease exists on the cluster.
-6. For each selected volume that exists on the target, it checks that the volume is closed. It also checks that each snapshot of the volume on the target is in the backup.
+6. For each selected volume that exists on the target, it checks that the volume is closed. It also reads the snapshot index of the target. Each snapshot of the volume in the index must be in the `snapshots` list of that volume in the manifest.
 
 If a check fails, load stops and writes nothing.
 
-Use `--dry-run` to stop after pass 1. Load reports the lease stream change, and the uploads and deletes for each volume. <!-- TODO(load): confirm the dry-run report -->
+Use `--dry-run` to stop after pass 1. Load reads the target prefixes and reports the writes of pass 2:
+
+```text
+Advance the lease revisions to 9001.
+000000000002/vol-0123456789abcdef0: to be replaced; 37 objects (100663296 bytes) to upload, 4 objects to delete.
+000000000002/vol-0fedcba9876543210: to be created; 120 objects (503316480 bytes) to upload, 0 objects to delete.
+Dependencies: 12 absent objects (50331648 bytes) to upload.
+Dry run: nothing was written.
+```
+
+The first line shows only when load must advance the lease stream. A dry run also shows each dependency prefix that has no volume record. See [Report items](#report-items).
 
 ### Pass 2: writes
 
 1. **Advance the lease stream.** Viperblock writes an epoch into the name of each map and chunk object. A new cluster starts its lease stream again at a low number, so a restored volume with higher epochs does not open. When the lease stream is below the highest epoch in the backup, load moves the stream past that epoch. After this step, each new open of a volume receives an epoch above all the epochs in the backup. Load does this step only when no lease exists.
-2. **Hold the leases.** Load holds the lease of each selected volume that exists on the target. While load holds a lease, no node can open the volume. Load then checks again that the volume did not change and that no new snapshot of it exists. If a check fails, load releases the leases and stops before it writes an object.
+2. **Hold the leases.** Load holds the lease of each selected volume that exists on the target. It does not hold a lease for a new volume. While load holds a lease, no node can open the volume. Load then checks again that the record did not change and that the volume has no dirty marker. It also checks the snapshot index again. If a hold or a check fails, load releases the leases and stops before it writes an object.
 3. **Copy the dependencies.** Under each dependency prefix, load uploads only the objects that are not on the target. It never replaces or deletes an object under a dependency prefix.
 4. **Replace the selected volumes.** Under each selected volume prefix, load uploads each object that is different on the target. Then it deletes each object under the prefix that the backup does not name. Then it uploads `config.json`. For an encrypted volume that exists on the target, load keeps the higher of the two write counters. Then the volume does not use an encryption nonce again.
-5. **Write the records.** Load writes the record of each new volume. It writes the record of each replaced volume as `available`, with no attachment. It writes each snapshot record that is not on the target, and it does not change a snapshot record that is on the target.
+5. **Write the records.** Load writes the record of each selected volume byte for byte from the backup. Dump copied the record of a closed volume, so the record is `available`, with no attachment. Load writes a new record only when no record exists, and replaces a record only when it is the record that pass 1 read. It writes each snapshot record that is not on the target, and it does not change a snapshot record that is on the target.
 6. **Write the snapshot index.** Load adds each restored snapshot to the index when its source volume has a record. Then `DeleteVolume` refuses to delete a source volume that a snapshot reads.
-7. **Release the leases.** Load releases each lease that it holds. It reports each volume as created or replaced, with object counts and bytes.
+7. **Release the leases.** Load releases each lease that it holds, also when a step fails. Then it prints the report.
 
 Step 4 deletes data. It deletes only objects under the prefixes of the volumes that you selected. Run `--dry-run` first to see the deletes.
 
 ### What load refuses
 
-Load refuses to replace a volume when the snapshot index of the target names a snapshot of the volume that is not in the backup. That snapshot can read data that only the current volume holds. A clobber destroys that data. Load also refuses when it cannot read the snapshot index.
+Load refuses to replace a volume when the snapshot index of the target names a snapshot of the volume outside the backup. The backup must have that snapshot in the `snapshots` list of the volume. That snapshot can read data that only the current volume holds. A clobber destroys that data. Load also refuses when it cannot read the snapshot index.
+
+The backup holds a snapshot of a volume only when another selected volume reads that snapshot. So on the same cluster, load also refuses because of a snapshot from before the dump. Delete the snapshot, or leave the volume out of the load.
 
 ### When load loses a lease
 
-Load renews each lease that it holds. If a renewal fails, load stops all writes to that volume before the lease expires. Then it reports the volume. <!-- TODO(load): confirm the report text and the operator action --> Do not use the volume. Find the cause, for example a NATS or JetStream failure, then run the load again.
+Load renews each lease that it holds. Each write to a held volume must end before the lease can expire. If a renewal fails, load does not start a new write to that volume, and a write in progress stops before the lease expires.
+
+One failed write or one lost lease stops the whole load. Load does not start a new write to any volume. It releases all the leases that it holds, prints the report, and exits with an error. The report names each volume whose lease load lost:
+
+```text
+000000000002/vol-0123456789abcdef0: the lease hold was lost: lease for vol-0123456789abcdef0 was lost during the hold: volume lease store unavailable
+```
+
+When load lost a lease but all the writes were complete, the error is `the lease hold was lost for <volume-id>, ...; load these volumes again`.
+
+Do not use the volumes of a failed load. Find the cause, for example a NATS or JetStream failure. Then run the same load again. A second load is safe. It uploads each object that is different and deletes each object that the backup does not name. Then it writes the records again.
 
 ### Report items
 
-Load reports these items with the result: <!-- TODO(load): confirm each report item -->
+Load prints these lines. When load fails in pass 2, it prints the lines for the work that it did before the failure.
 
-- Each volume, as created or replaced, with object counts and bytes.
-- Each dependency prefix that has no record on the target. Its objects stay in Predastore, and no command deletes them.
-- Each volume whose record changed during the load. Load restored its data, but did not write its record. See [Operator Rules](#operator-rules).
+| Line | Meaning |
+| --- | --- |
+| `Advanced the lease revisions to <n>.` | Load advanced the lease stream. |
+| `<account-id>/<volume-id>: created; <n> objects (<bytes> bytes) uploaded, <n> objects deleted.` | The target had no record of the volume. `replaced` shows when it had a record. |
+| `<account-id>/<volume-id>: the data is restored, but the record changed during the load, so the load did not write the record.` | The record changed or was deleted during the load. See [Operator Rules](#operator-rules). |
+| `<account-id>/<volume-id>: the lease hold was lost: <error>` | Load lost the lease of the volume. See [When load loses a lease](#when-load-loses-a-lease). |
+| `Dependencies: <n> absent objects (<bytes> bytes) uploaded.` | The objects that load added under the dependency prefixes. |
+| `Dependency prefix <volume-id> has no volume record on this cluster. Nothing deletes it.` | A source volume is only a dependency. Its objects stay in Predastore, and no command deletes them. |
 
 ## Operator Rules
 
@@ -364,7 +392,7 @@ Load can replace the data of a volume with the data of an earlier dump on the sa
 
 4. Attach the volume and start the instance.
 
-If you took a snapshot of the volume after the dump, load refuses. Delete the snapshot first if you do not need it, or keep the volume.
+If the volume has a snapshot on the cluster, load refuses. This applies to a snapshot from before or after the dump. It does not apply when another selected volume of the backup reads the snapshot. Delete the snapshot if you do not need it, or leave the volume out of the load. See [What load refuses](#what-load-refuses).
 
 ## The Backup Directory
 
@@ -403,44 +431,42 @@ Dump does not encrypt the backup. The volume data of an encrypted volume stays e
 
 The full message is `EBS dump and load need provider viperblockd on every node; these nodes use another: <node> (<provider>)`. One or more nodes in `spinifex.toml` use another EBS provider. Dump and load support only `viperblockd`. You cannot back up volumes of another provider with these commands.
 
-### Dump Stops with "the config names no nodes"
+### Dump or Load Stops with "the config names no nodes"
 
 The `spinifex.toml` of this node has no `[nodes]` table, so the command cannot find the EBS provider. Run the command on a node of the cluster.
 
-### Dump Stops with "this node's config sets no Predastore bucket"
+### Dump or Load Stops with "this node's config sets no Predastore bucket"
 
 The node config has no Predastore bucket. Run the command on a node whose `spinifex.toml` has a Predastore table with a bucket.
 
 ### Dump or Load Stops with "another dump or load uses the backup directory"
 
-<!-- TODO(load): confirm that load uses the same lock message -->
+The full message is `another dump or load uses the backup directory: <dir>`. Another dump or load holds `<dir>/.lock`. Wait until it is complete, then run the command again. Do not remove `.lock`.
 
-Another dump or load holds `<dir>/.lock`. Wait until it is complete, then run the command again. Do not remove `.lock`.
+### Dump or Load Stops with "selected volumes are not closed"
 
-### Dump Stops with "selected volumes are not closed"
-
-Dump names each volume with one or more reasons:
+The message starts with `<n> selected volumes are not closed:`. It names each volume with one or more reasons. Load checks only the selected volumes that exist on the target.
 
 | Reason | Action |
 | --- | --- |
 | `state is <state>` | Wait until the volume is `available`. |
 | `attached to <instance-id>` | Stop the instance and detach the volume. |
 | `a node holds its lease` | A node has the volume open. Stop the instance and detach the volume, then wait until the volume is `available`. |
-| `it has a dirty marker` | A node holds writes to the volume that it did not seal to Predastore. Run `spx admin volumes unsealed` to find the node. Bring the node back into service so that it seals the writes, then dump again. |
+| `it has a dirty marker` | A node holds writes to the volume that it did not seal to Predastore. Run `spx admin volumes unsealed` to find the node. Bring the node back into service so that it seals the writes, then run the command again. |
 
-To dump the other volumes, leave the named volumes out with `--exclude "<account-id>/<volume-id>"`.
+To dump or load the other volumes, leave the named volumes out with `--exclude "<account-id>/<volume-id>"`.
 
 ### Dump Stops with "no volume matches the filters"
 
 The filters select no volume. Examine the order of the filters: the last filter that matches decides. Use `--dry-run` to test the filters.
 
-### Dump Stops with "is encrypted and this node has no master key"
+### Dump or Load Stops with "is encrypted and this node has no master key"
 
-A selected volume is encrypted, and `spinifex.toml` on this node sets no `encryption_key_file` for Viperblock. Run the dump on a node that has the master key.
+The full message is `volume <volume-id> is encrypted and this node has no master key`. A selected volume is encrypted, and `spinifex.toml` on this node sets no `encryption_key_file` for Viperblock. Run the command on a node that has the master key.
 
-### Dump Stops with "load the Viperblock master key"
+### Dump or Load Stops with "load the Viperblock master key"
 
-Dump cannot read the file at `encryption_key_file`. Make sure that the file exists and that your user can read it.
+The command cannot read the file at `encryption_key_file`. Make sure that the file exists and that your user can read it.
 
 ### Dump Stops with "changed during the dump"
 
@@ -448,43 +474,82 @@ A selected volume or one of its objects changed while dump copied it. For exampl
 
 ### Dump or Load Stops with "this spx reads version 1"
 
-The manifest has another format version. Use an `spx` version that reads the format of the backup.
+The full message is `the manifest has format version <n>; this spx reads version 1`. Use an `spx` version that reads the format of the backup.
 
-<!-- TODO(load): confirm each load message below and replace each heading with the real message text. -->
+### Load Stops with "load restores only viperblockd"
 
-### Load Stops: the Manifest Names Another Provider
+The full message is `the backup is from provider "<provider>"; load restores only viperblockd`. The backup is not from a `viperblockd` cluster. Load cannot restore it.
 
-The backup is not from a `viperblockd` cluster. Load cannot restore it.
+### Load Stops with "no volume in the backup matches the filters"
 
-### Load Stops: a Blob Does Not Agree with the Manifest
+The filters select no volume of the backup. Examine the order of the filters: the last filter that matches decides. Use `--dry-run` to test the filters.
 
-A blob has a different size or SHA-256 from the manifest. The backup is damaged. Load wrote nothing. Restore the backup directory from another copy, or dump again from the source cluster when it exists.
+### Load Stops with "the manifest names"
 
-### Load Stops: the Master-Key Fingerprint Is Different
+The message is one of these:
 
-The local master key is not the key of the volumes in the backup. Install the master key of the source cluster. On a new cluster, put the key at `/etc/spinifex/viperblock/encryption.key` before `spx admin init`. Do not replace the key on a cluster that holds encrypted volumes. Those volumes do not open with another key.
+- `object <key>: blob has <n> bytes, the manifest names <n>`
+- `object <key>: blob sha256 is <sha256>, the manifest names <sha256>`
 
-### Load Stops: an Account Does Not Agree
+A blob has a different size or SHA-256 from the manifest. When a blob is not in the backup, the message starts with `object <key>:` and names the file that load cannot open. The message `the backup holds no record of volume <volume-id>` also shows a damaged backup. In each case, the backup is damaged and load wrote nothing. Restore the backup directory from another copy, or dump again from the source cluster when it exists.
 
-The account of a selected volume does not exist on the target, is not `ACTIVE`, or has another name. Create the account with the same name, in the same ID order, or activate it. Run `spx admin account list` to compare the IDs and names with the source cluster. To load the other volumes, leave out the volumes of that account with `--exclude "<account-id>/*"`.
+### Load Stops with "is encrypted with master key"
 
-### Load Stops: a Lease Exists on the Cluster
+The full message is `volume <volume-id> is encrypted with master key <fingerprint>; this node has key <fingerprint>`. The local master key is not the key of the volumes in the backup. Install the master key of the source cluster. On a new cluster, put the key at `/etc/spinifex/viperblock/encryption.key` before `spx admin init`. Do not replace the key on a cluster that holds encrypted volumes. Those volumes do not open with another key.
+
+### Load Stops with an Account Message
+
+The message is one of these:
+
+- `account <account-id> (<name>) is not on this cluster; create it before the load: <error>`
+- `account <account-id> has status <status>; load needs ACTIVE`
+- `account <account-id> has the name "<name>" on this cluster and "<name>" in the backup`
+- `the backup records no account <account-id>`
+
+The account of a selected volume does not exist on the target, is not `ACTIVE`, or has another name. Create the account with the same name, in the same ID order, or activate it. Run `spx admin account list` to compare the IDs and names with the source cluster. To load the other volumes, leave out the volumes of that account with `--exclude "<account-id>/*"`. The last message shows a damaged backup.
+
+### Load Stops with "load advances the revisions only on a cluster with no open volume"
+
+The full message is `the lease revisions (<n>) are below the backup's highest epoch (<n>), and <n> volumes are open; load advances the revisions only on a cluster with no open volume`. In pass 2, the message is `VIPERBLOCK_VOLUME_LEASES holds <n> lease entries, so its revisions cannot advance to <n>`.
 
 The lease stream must move past the epochs of the backup, and a node has a volume open. Stop each instance and detach each volume on the target cluster. Wait until no volume is open, then run the load again.
 
-### Load Stops: a Target Volume Is Not Closed
+### Load Stops with "open the lease bucket" or "open the snapshot index"
 
-A selected volume that exists on the target is attached, has a lease or has a dirty marker. Close the volume. See [Close a Volume](#close-a-volume).
+The message starts with `open the lease bucket VIPERBLOCK_VOLUME_LEASES:` or `open the snapshot index spinifex-volume-snapshots:`. Load cannot open a JetStream bucket that it needs. A running cluster has both buckets. Make sure that the cluster runs and that NATS and JetStream are healthy, then run the load again.
 
-### Load Stops: a Snapshot outside the Backup Reads the Volume
+### Load Stops with "which the backup does not hold"
 
-The target has a snapshot of a selected volume that the backup does not hold. A clobber destroys data that the snapshot reads. Load refuses, and writes nothing. Do one of these steps:
+The full message is `volume <volume-id> has snapshot <snapshot-id>, which the backup does not hold; a replace would delete the data that it reads`. The snapshot index of the target names a snapshot of a selected volume that is not in the `snapshots` list of that volume in the backup. On the same cluster, this can be a snapshot from before the dump. A clobber destroys data that the snapshot reads. Load refuses, and writes nothing. Do one of these steps:
 
 - Delete the snapshot if you do not need it, then run the load again.
-- Leave the volume out of the load with `--exclude`.
+- Leave the volume out of the load with `--exclude "<account-id>/<volume-id>"`.
 
-Load also refuses when it cannot read the snapshot index. Make sure that NATS and JetStream are healthy, then run the load again.
+When load cannot read the snapshot index, the message is `volume <volume-id>: read the snapshot index: <error>` or `volume <volume-id>: the snapshot index entry cannot be read: <error>`. Make sure that NATS and JetStream are healthy, then run the load again.
 
-### Load Reports that a Record Changed during the Load
+### Load Stops with "hold the lease"
 
-Someone attached the volume, or changed its record, while load ran. Load restored the data but did not write the record. Detach the volume, then run the load again for that volume.
+The message starts with `volume <volume-id>: hold the lease:`. Load cannot hold the lease of a volume that exists on the target. For example, a node opened the volume after pass 1. Load released the other leases and wrote no object. Close the volume, then run the load again.
+
+### Load Stops with "after the checks"
+
+The message is one of these:
+
+- `volume <volume-id>: the record changed after the checks: changed during the dump`
+- `volume <volume-id>: a dirty marker was written after the checks: changed during the dump`
+
+The volume changed between pass 1 and the lease hold of pass 2. Load released the leases and wrote no object. Close the volume, then run the load again.
+
+### Load Stops with "lost during the hold" or "the lease hold was lost"
+
+The message is one of these:
+
+- `volume <volume-id>: stopped before the write: lease for <volume-id> was lost during the hold: volume lease store unavailable`
+- `volume <volume-id>: put <key>: <error>`, when a write in progress stops at the lease deadline
+- `the lease hold was lost for <volume-id>, ...; load these volumes again`
+
+Load lost the lease of a volume, or a write failed. Load stopped the whole load and released all the leases. See [When load loses a lease](#when-load-loses-a-lease).
+
+### Load Reports that the Record Changed during the Load
+
+The report line is `<account-id>/<volume-id>: the data is restored, but the record changed during the load, so the load did not write the record.` Someone attached the volume, or changed or deleted its record, while load ran. Load restored the data but did not write the record. Detach the volume, then run the load again for that volume.

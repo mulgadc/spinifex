@@ -48,8 +48,6 @@ type AccountReader interface {
 	GetAccount(accountID string) (*iamdomain.Account, error)
 }
 
-var _ AccountReader = (*iamdomain.IAMServiceImpl)(nil)
-
 // Cluster is what a dump reads and a load reads and writes. Objects uses the
 // bucket as the system account. Only a load uses JS and Hold.
 type Cluster struct {

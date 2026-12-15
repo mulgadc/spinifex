@@ -2,6 +2,7 @@ package ebsdump
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock/dirty"
 )
 
@@ -79,6 +81,39 @@ func keyPresent(ctx context.Context, kv jetstream.KeyValue, key string) (bool, e
 		return false, err
 	}
 	return true, nil
+}
+
+// KVAccounts reads account records from the existing IAM accounts bucket. It
+// never writes, so it creates no bucket and runs no migration.
+type KVAccounts struct {
+	kv jetstream.KeyValue
+}
+
+var _ AccountReader = (*KVAccounts)(nil)
+
+// NewKVAccounts binds the IAM accounts bucket, and fails when it is absent.
+func NewKVAccounts(ctx context.Context, js jetstream.JetStream) (*KVAccounts, error) {
+	kv, err := js.KeyValue(ctx, iamdomain.KVBucketAccounts)
+	if err != nil {
+		return nil, fmt.Errorf("open the IAM accounts bucket %s: %w", iamdomain.KVBucketAccounts, err)
+	}
+	return &KVAccounts{kv: kv}, nil
+}
+
+// GetAccount reads the record of accountID.
+func (a *KVAccounts) GetAccount(accountID string) (*iamdomain.Account, error) {
+	entry, err := a.kv.Get(context.Background(), accountID)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, fmt.Errorf("%s has no record of account %s", iamdomain.KVBucketAccounts, accountID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read account %s: %w", accountID, err)
+	}
+	var account iamdomain.Account
+	if err := json.Unmarshal(entry.Value(), &account); err != nil {
+		return nil, fmt.Errorf("the record of account %s cannot be read: %w", accountID, err)
+	}
+	return &account, nil
 }
 
 // BackendFunc returns the Viperblock backend type and config for an object

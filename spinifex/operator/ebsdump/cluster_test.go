@@ -3,6 +3,7 @@ package ebsdump
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock/dirty"
 )
 
@@ -60,6 +62,39 @@ func TestKVMarkers_ReadsLeaseAndDirtyEntries(t *testing.T) {
 	}
 	_, err = m.Leased(ctx, "vol.a")
 	assert.ErrorContains(t, err, "cannot be a KV key")
+}
+
+func TestKVAccounts_ReadsTheExistingBucketOnly(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	ctx := context.Background()
+
+	_, err := NewKVAccounts(ctx, js)
+	require.ErrorContains(t, err, iamdomain.KVBucketAccounts)
+	_, err = js.KeyValue(ctx, iamdomain.KVBucketAccounts)
+	require.ErrorIs(t, err, jetstream.ErrBucketNotFound, "the reader created the accounts bucket")
+
+	kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: iamdomain.KVBucketAccounts})
+	require.NoError(t, err)
+	data, err := json.Marshal(iamdomain.Account{AccountID: "000000000002", AccountName: "tenant-a", Status: iamdomain.AccountStatusActive})
+	require.NoError(t, err)
+	_, err = kv.Put(ctx, "000000000002", data)
+	require.NoError(t, err)
+	_, err = kv.Put(ctx, "000000000003", []byte("{not json"))
+	require.NoError(t, err)
+
+	a, err := NewKVAccounts(ctx, js)
+	require.NoError(t, err)
+	got, err := a.GetAccount("000000000002")
+	require.NoError(t, err)
+	assert.Equal(t, "tenant-a", got.AccountName)
+	assert.Equal(t, iamdomain.AccountStatusActive, got.Status)
+	_, err = a.GetAccount("000000000004")
+	assert.ErrorContains(t, err, "has no record of account 000000000004")
+	_, err = a.GetAccount("000000000003")
+	assert.ErrorContains(t, err, "cannot be read")
+	keys, err := kv.Keys(ctx)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"000000000002", "000000000003"}, keys, "the reader wrote to the accounts bucket")
 }
 
 // newFileVolume creates a volume on the file backend rooted at root,

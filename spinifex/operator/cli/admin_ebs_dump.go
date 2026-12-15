@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/operator/ebsdump"
 	"github.com/mulgadc/spinifex/spinifex/operator/s3dump"
@@ -131,6 +132,7 @@ type ebsCluster struct {
 
 // openEBSCluster loads the local config, checks the provider before any
 // connection, and connects to NATS and Predastore with the system account.
+// It only binds existing JetStream buckets.
 func openEBSCluster(ctx context.Context) (*ebsCluster, error) {
 	cfg, err := loadLocalConfig()
 	if err != nil {
@@ -150,10 +152,11 @@ func openEBSCluster(ctx context.Context) (*ebsCluster, error) {
 		}
 	}
 
-	accounts, _, nc, cleanup, err := initIAMServiceFromConfig()
+	nc, err := natsmsg.ConnectNATS(netaddr.DialTarget(node.NATS.Host), node.NATS.ACL.Token, node.NATS.CACert)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
+	cleanup := nc.Close
 	markers, err := ebsdump.NewKVMarkers(ctx, nc)
 	if err != nil {
 		cleanup()
@@ -163,6 +166,11 @@ func openEBSCluster(ctx context.Context) (*ebsCluster, error) {
 	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("jetstream: %w", err)
+	}
+	accounts, err := ebsdump.NewKVAccounts(ctx, js)
+	if err != nil {
+		cleanup()
+		return nil, err
 	}
 	owner := fmt.Sprintf("spx-admin-ebs-load@%s/%d", cfg.Node, os.Getpid())
 	p := node.Predastore

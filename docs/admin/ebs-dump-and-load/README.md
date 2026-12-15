@@ -60,6 +60,7 @@ Run both commands on a node of the cluster. They read `spinifex.toml` on that no
 - **The same accounts.** The backup records the ID and name of each account that owns a selected volume. On the target cluster, each of these accounts must exist, be `ACTIVE`, and have the same ID and the same name. Load refuses a volume when its account does not agree.
 - **Closed volumes.** Each selected volume must be `available`, with no attachment, no lease and no dirty marker. For a load, this applies only to each selected volume that exists on the target. See [Close a Volume](#close-a-volume).
 - **The lease and snapshot index buckets.** Load uses the JetStream buckets `VIPERBLOCK_VOLUME_LEASES` and `spinifex-volume-snapshots`. A running cluster has both.
+- **The IAM accounts bucket.** Dump and load read the accounts from the JetStream bucket `spinifex-accounts`. They do not write to IAM, and they do not create a bucket. A running cluster has this bucket.
 - **Space for the backup.** The backup directory is a local directory, a mounted network filesystem or a removable disk. It must have free space for all the selected volume data.
 
 ## What a Backup Does Not Hold
@@ -518,6 +519,10 @@ The account of a selected volume does not exist on the target, is not `ACTIVE`, 
 The full message is `the lease revisions (<n>) are below the backup's highest epoch (<n>), and <n> volumes are open; load advances the revisions only on a cluster with no open volume`. In pass 2, the message is `VIPERBLOCK_VOLUME_LEASES holds <n> lease entries, so its revisions cannot advance to <n>`.
 
 The lease stream must move past the epochs of the backup, and a node has a volume open. Stop each instance and detach each volume on the target cluster. Wait until no volume is open, then run the load again.
+
+### Dump or Load Stops with "open the IAM accounts bucket"
+
+The message starts with `open the IAM accounts bucket spinifex-accounts:`. The command cannot open the accounts bucket, and it does not create it. Make sure that the cluster runs, that IAM started, and that NATS and JetStream are healthy. Then run the command again.
 
 ### Load Stops with "open the lease bucket" or "open the snapshot index"
 

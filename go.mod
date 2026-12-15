@@ -69,6 +69,7 @@ require (
 	golang.org/x/tools v0.54.0
 	google.golang.org/grpc v1.85.1
 	gopkg.in/ini.v1 v1.68.0
+	pgregory.net/rapid v1.3.0
 )
 
 require (

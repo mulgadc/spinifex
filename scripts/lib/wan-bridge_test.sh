@@ -397,23 +397,23 @@ new_case; nm_owner; echo '    iifname "ime-*" accept' > "$FIX/nft"
 new_case; nm_owner
 printf '0 0 [2001:db8::14]:22 [2001:db8::50]:51234\n' > "$FIX/ss6"
 echo "2001:db8::50 from :: dev eno1 proto kernel src 2001:db8::14 metric 100 pref medium" > "$FIX/route6-get"
-case "$(why)" in *"IPv6 SSH session uses eno1"*) pass "an IPv6 SSH session on the uplink gives a skip" ;; *) fail "ipv6 ssh not detected: [$(why)]" ;; esac
+case "$(why)" in *"IPv6 SSH session is open"*) pass "an IPv6 SSH session on the uplink gives a skip" ;; *) fail "ipv6 ssh not detected: [$(why)]" ;; esac
 new_case; nm_owner
 printf 'LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=1,fd=3))\n' > "$FIX/ss-listen"
 printf '0 0 [2001:db8::14]:2222 [2001:db8::50]:51234\n' > "$FIX/ss6"
 echo "2001:db8::50 from :: dev eno1 proto kernel src 2001:db8::14 metric 100 pref medium" > "$FIX/route6-get"
-case "$(why)" in *"IPv6 SSH session uses eno1"*) pass "an IPv6 SSH session on a custom sshd port gives a skip" ;; *) fail "ipv6 custom port not detected: [$(why)]" ;; esac
+case "$(why)" in *"IPv6 SSH session is open"*) pass "an IPv6 SSH session on a custom sshd port gives a skip" ;; *) fail "ipv6 custom port not detected: [$(why)]" ;; esac
 new_case; nm_owner
 echo "2001:db8::50 from :: dev eno1 proto kernel src 2001:db8::14 metric 100 pref medium" > "$FIX/route6-get"
-case "$(SSH_CONNECTION="2001:db8::50 51234 2001:db8::14 22" why)" in *"IPv6 SSH session uses eno1"*) pass "the installing IPv6 session gives a skip" ;; *) fail "installing ipv6 session not detected" ;; esac
+case "$(SSH_CONNECTION="2001:db8::50 51234 2001:db8::14 22" why)" in *"IPv6 SSH session is open"*) pass "the installing IPv6 session gives a skip" ;; *) fail "installing ipv6 session not detected" ;; esac
 new_case; nm_owner
 printf '0 0 [fe80::14%%eno1]:22 [fe80::50%%eno1]:51234\n' > "$FIX/ss6"
-case "$(why)" in *"IPv6 SSH session uses eno1"*) pass "a link-local IPv6 SSH session on the NIC gives a skip" ;; *) fail "link-local session not detected: [$(why)]" ;; esac
+case "$(why)" in *"IPv6 SSH session is open"*) pass "a link-local IPv6 SSH session on the NIC gives a skip" ;; *) fail "link-local session not detected: [$(why)]" ;; esac
 new_case; nm_owner
 printf '0 0 [fe80::14%%eno2]:22 [fe80::50%%eno2]:51234\n' > "$FIX/ss6"
-[ -z "$(why)" ] && pass "a link-local IPv6 SSH session on another NIC is not a reason to skip" || fail "other-link session skipped: [$(why)]"
+case "$(why)" in *"IPv6 SSH session is open"*) pass "an IPv6 SSH session on another NIC also gives a skip" ;; *) fail "other-link session not detected" ;; esac
 new_case; nm_owner
-case "$(SSH_CONNECTION="fe80::50 51234 fe80::14 22" why)" in *"IPv6 SSH session uses eno1"*) pass "an unscoped link-local installing session gives a skip" ;; *) fail "unscoped link-local not detected" ;; esac
+case "$(SSH_CONNECTION="fe80::50 51234 fe80::14 22" why)" in *"IPv6 SSH session is open"*) pass "an unscoped link-local installing session gives a skip" ;; *) fail "unscoped link-local not detected" ;; esac
 new_case; nm_owner; good_after; rm -f "$FIX/online"
 lib wan_bridge_run > /dev/null
 dir=$(ls -d "$FIX"/backup/*)

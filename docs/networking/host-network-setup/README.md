@@ -53,7 +53,7 @@ On a new install, the installer checks the uplink (the device of the route to th
 | A wired NIC, and the case is not clear | Changes nothing, and gives the reason and a link to this section. |
 | Wi-Fi or cellular | Changes nothing, and points to `nat` mode. If a wired NIC has no cable, it names that NIC. |
 
-The case is clear when one tool (NetworkManager, netplan or ifupdown) manages the NIC, the NIC has one IPv4 address, the host has no policy routing, no firewall rule names the NIC, and the host is not a cloud VM. A netplan NIC must use DHCP; a static netplan config is copied by hand.
+The case is clear when one tool (NetworkManager, netplan or ifupdown) manages the NIC, the NIC has one IPv4 address, the host has no policy routing, no firewall rule names the NIC or `br-wan` or matches on interface groups, no IPv6 SSH session is open, and the host is not a cloud VM. A netplan NIC must use DHCP; a static netplan config is copied by hand.
 
 The installer copies each file that it changes to `/var/lib/spinifex/hostnet-backup/<time>/`, with a `restore.sh`. It starts a 90-second revert timer, then applies the change in its own systemd unit, so a lost SSH session cannot stop the change halfway. The change is kept only when `br-wan` has the same address, every route that the NIC had, the same route to each SSH session, and internet access if the host had it before. Otherwise the installer runs `restore.sh` at once.
 

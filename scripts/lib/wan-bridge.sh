@@ -63,22 +63,12 @@ wb_ssh_peers() {
     done
 }
 
-# True when an IPv6 SSH session reaches the host through the NIC. The stage
-# checks IPv4 only, so it does not move a NIC that carries one.
+# True when any IPv6 SSH session is open: the checks are IPv4 only, and the
+# route to a peer does not show which link carries its socket.
 wb_ipv6_ssh_on() {
-    local nic="$1" peer dev
     { ss -Htn6 state established "$(wb_ssh_filter)" 2>/dev/null | awk '{print $4}' | sed -n 's/^\[\(.*\)\]:[0-9]*$/\1/p'
       case "${SSH_CONNECTION%% *}" in *:*) echo "${SSH_CONNECTION%% *}" ;; esac
-    } | grep -v '^::ffff:' | sort -u |
-    while read -r peer; do
-        # A link-local peer is scoped to one link; with no scope it cannot be ruled out.
-        case "$peer" in
-            *%*) [ "${peer##*%}" = "$nic" ] && { echo hit; break; }; continue ;;
-            [Ff][Ee]80:*) echo hit; break ;;
-        esac
-        dev=$(ip -6 route get "$peer" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
-        [ "$dev" = "$nic" ] && { echo hit; break; }
-    done | grep -q hit
+    } | grep -v '^::ffff:' | grep -q .
 }
 
 wb_is_bridge() {
@@ -227,8 +217,8 @@ wb_why_not() {
     if [ "$(ip rule show 2>/dev/null | grep -cvE '^(0|32766|32767):')" -ne 0 ]; then
         echo "the host has policy routing rules"; return 1
     fi
-    if wb_ipv6_ssh_on "$nic"; then
-        echo "an IPv6 SSH session uses $nic, and this installer checks IPv4 only"; return 1
+    if wb_ipv6_ssh_on; then
+        echo "an IPv6 SSH session is open, and this installer checks IPv4 only"; return 1
     fi
     local f
     for f in "$WB_ETC/NetworkManager/conf.d/90-spinifex-br-wan.conf" "$WB_ETC/netplan/60-spinifex-br-wan.yaml"; do

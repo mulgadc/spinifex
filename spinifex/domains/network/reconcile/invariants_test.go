@@ -16,8 +16,8 @@ import (
 // here so neither can drift from the contract the IMDS handler trusts.
 
 // TestI1_GuestLSPMustHavePortSecurity asserts every guest LSP carries
-// port_security == "<MAC> <IP>". Without it a compromised guest can forge a
-// peer's source IP, breaking the IMDS (VPC-ID, source-IP) → ENI mapping.
+// port_security "<MAC> <IP>", or "<MAC>" only once its source/destination
+// check is disabled and the VPC guard drops foreign sources at the gateway.
 func TestI1_GuestLSPMustHavePortSecurity(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -47,7 +47,7 @@ func TestI1_GuestLSPMustHavePortSecurity(t *testing.T) {
 		if err := mgr.EnsurePort(ctx, port); err != nil {
 			t.Fatalf("EnsurePort: %v", err)
 		}
-		assertPortSecurity(t, m, topology.Port(port.PortID), "02:00:00:00:00:01 10.0.1.5")
+		assertPortSecurity(t, m, topology.Port(port.PortID), "02:00:00:00:00:01 10.0.1.5", "02:00:00:00:00:01 10.0.1.5")
 	})
 
 	// Reconciler path: applyPorts.
@@ -60,7 +60,22 @@ func TestI1_GuestLSPMustHavePortSecurity(t *testing.T) {
 		}
 		port := intent.Ports["eni-a"]
 		want := port.MAC.String() + " " + port.PrivateIP.String()
-		assertPortSecurity(t, m, topology.Port(port.PortID), want)
+		assertPortSecurity(t, m, topology.Port(port.PortID), want, want)
+	})
+
+	// A disabled check relaxes the lock to the MAC; the address stays advertised.
+	t.Run("reconciler source/dest check disabled", func(t *testing.T) {
+		t.Parallel()
+		rec, m := newTestReconciler(t)
+		intent := freshIntent(t)
+		port := intent.Ports["eni-a"]
+		port.SourceDestCheckDisabled = true
+		intent.Ports["eni-a"] = port
+		if err := rec.Reconcile(ctx, intent); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		addr := port.MAC.String() + " " + port.PrivateIP.String()
+		assertPortSecurity(t, m, topology.Port(port.PortID), addr, port.MAC.String())
 	})
 }
 
@@ -109,8 +124,8 @@ func TestRLC5_OrphanLSPPrunedAfterReconcile(t *testing.T) {
 	}
 }
 
-// assertPortSecurity fails when the LSP's port_security doesn't match its addresses.
-func assertPortSecurity(t *testing.T, m *mock.Client, portName, want string) {
+// assertPortSecurity fails when the LSP's addresses or port_security differ from want.
+func assertPortSecurity(t *testing.T, m *mock.Client, portName, wantAddr, want string) {
 	t.Helper()
 	lsp, err := m.GetLogicalSwitchPort(context.Background(), portName)
 	if err != nil {
@@ -121,9 +136,8 @@ func assertPortSecurity(t *testing.T, m *mock.Client, portName, want string) {
 			"port_security allow source-IP spoofing, breaking the IMDS "+
 			"(VPC-ID, source-IP) → ENI mapping", portName, lsp.PortSecurity, want)
 	}
-	// port_security must mirror addresses exactly.
-	if len(lsp.Addresses) != 1 || lsp.Addresses[0] != lsp.PortSecurity[0] {
-		t.Errorf("guest LSP %s Addresses %v != PortSecurity %v: enforced and advertised "+
-			"identity must match", portName, lsp.Addresses, lsp.PortSecurity)
+	if len(lsp.Addresses) != 1 || lsp.Addresses[0] != wantAddr {
+		t.Errorf("guest LSP %s Addresses = %v, want [%q]: the advertised identity "+
+			"must not change with the lock", portName, lsp.Addresses, wantAddr)
 	}
 }

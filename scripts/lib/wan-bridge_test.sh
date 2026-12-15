@@ -82,7 +82,7 @@ cat > "$STUB/ss" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in *-Htlnp*) cat "$FIX/ss-listen" 2>/dev/null ;; *-Htn6*) cat "$FIX/ss6" 2>/dev/null ;; *) cat "$FIX/ss" 2>/dev/null ;; esac
 EOF
-for c in nft iptables-save ip6tables-save; do
+for c in nft iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
     printf '#!/usr/bin/env bash\ncat "$FIX/%s" 2>/dev/null\n' "$c" > "$STUB/$c"
 done
 # ifup/ifdown keep state as classic ifupdown does: ifup on a configured
@@ -464,6 +464,8 @@ case "$out" in *"OK"*) pass "a static IPv6 route that comes back on br-wan passe
 new_case; nm_owner; good_after; echo internal > "$FIX/nmcon-connection.zone"
 lib wan_bridge_run > /dev/null
 grep "type bridge" "$FIX/calls" | grep -q "connection.zone internal" && pass "NetworkManager: the bridge takes the firewalld zone of the NIC" || fail "nm zone not copied"
+new_case; nm_owner; echo '-A INPUT -i eno1 -p tcp --dport 8443 -j DROP' > "$FIX/iptables-legacy-save"
+case "$(why)" in *"firewall rule names eno1"*) pass "a legacy iptables rule that names the NIC gives a skip" ;; *) fail "legacy iptables rule not detected: [$(why)]" ;; esac
 new_case; nm_owner; good_after; touch "$FIX/reject-apply"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac

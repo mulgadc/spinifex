@@ -121,13 +121,19 @@ wb_cloud_vendor() {
 
 # True when a firewall rule could match the NIC by name, a wildcard included
 # (nft "eno*", iptables eno+). Any token that matches counts: a skip is safe.
+# Every active ruleset: nftables, and iptables through both the nft and the legacy backend.
+wb_firewall_rules() {
+    local c
+    command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null
+    for c in iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
+        command -v "$c" >/dev/null 2>&1 && "$c" 2>/dev/null
+    done
+    return 0
+}
+
 wb_firewall_names() {
     local nic="$1" tok
-    {
-        command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null
-        command -v iptables-save >/dev/null 2>&1 && iptables-save 2>/dev/null
-        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save 2>/dev/null
-    } | tr -s ' \t{},"!' '\n' | sort -u |
+    wb_firewall_rules | tr -s ' \t{},"!' '\n' | sort -u |
     while read -r tok; do
         case "$tok" in
             "$nic") echo hit; break ;;
@@ -139,11 +145,7 @@ wb_firewall_names() {
 
 # True when a firewall rule matches on interface groups, which a move can change.
 wb_firewall_groups() {
-    {
-        command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null
-        command -v iptables-save >/dev/null 2>&1 && iptables-save 2>/dev/null
-        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save 2>/dev/null
-    } | grep -qE 'iifgroup|oifgroup|devgroup|--(src|dst)-group'
+    wb_firewall_rules | grep -qE 'iifgroup|oifgroup|devgroup|--(src|dst)-group'
 }
 
 wb_nm_manages() {

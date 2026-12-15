@@ -1,6 +1,7 @@
 package viperblock
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -136,15 +137,16 @@ func TestHoldVolumeLease_RefusesAnotherOwnerUntilReleased(t *testing.T) {
 	t.Cleanup(nc.Close)
 
 	const volume = "vol-adminhold00001"
-	release, err := HoldVolumeLease(t.Context(), nc, testAdminOwner, volume)
+	hold, err := HoldVolumeLease(t.Context(), nc, testAdminOwner, volume)
 	require.NoError(t, err)
 
 	_, err = provider.acquire(t.Context(), volume)
 	require.ErrorIs(t, err, errVolumeLeaseHeld, "a node must not open a volume that load holds")
 	assert.Contains(t, err.Error(), testAdminOwner)
 
-	require.NoError(t, release(t.Context()))
-	require.NoError(t, release(t.Context()), "a second release must be harmless")
+	require.NoError(t, hold.Release(t.Context()))
+	require.NoError(t, hold.Release(t.Context()), "a second release must be harmless")
+	require.ErrorIs(t, hold.Context().Err(), context.Canceled, "a released hold must stop its writes")
 	lease, err := provider.acquire(t.Context(), volume)
 	require.NoError(t, err, "a released hold must let the node open the volume")
 	provider.release(t.Context(), lease)
@@ -187,7 +189,7 @@ func TestHoldVolumeLease_RenewsPastTheTTL(t *testing.T) {
 	provider := newTestLeases(t, natsURL, "node-b")
 
 	const volume = "vol-adminhold00003"
-	release, err := holder.hold(t.Context(), volume)
+	hold, err := holder.hold(t.Context(), volume)
 	require.NoError(t, err)
 	lease := heldLease(t, holder, volume)
 
@@ -202,7 +204,7 @@ func TestHoldVolumeLease_RenewsPastTheTTL(t *testing.T) {
 
 	_, err = provider.acquire(t.Context(), volume)
 	require.ErrorIs(t, err, errVolumeLeaseHeld, "the hold must still exclude a node after the TTL")
-	require.NoError(t, release(t.Context()))
+	require.NoError(t, hold.Release(t.Context()))
 }
 
 func TestHoldVolumeLease_ReleaseReportsALostHold(t *testing.T) {
@@ -215,7 +217,7 @@ func TestHoldVolumeLease_ReleaseReportsALostHold(t *testing.T) {
 	_, kv := leaseBucket(t, natsURL)
 
 	const volume = "vol-adminhold00004"
-	release, err := holder.hold(t.Context(), volume)
+	hold, err := holder.hold(t.Context(), volume)
 	require.NoError(t, err)
 	lease := heldLease(t, holder, volume)
 
@@ -228,5 +230,49 @@ func TestHoldVolumeLease_ReleaseReportsALostHold(t *testing.T) {
 		return lease.lost
 	}, 5*time.Second, 5*time.Millisecond)
 
-	require.ErrorIs(t, release(t.Context()), ErrLeaseStoreUnavailable, "load must learn that its hold did not last")
+	select {
+	case <-hold.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a lost hold must cancel its context")
+	}
+	require.ErrorIs(t, context.Cause(hold.Context()), ErrLeaseStoreUnavailable)
+	writeCtx, cancel := hold.WriteContext()
+	defer cancel()
+	require.Error(t, writeCtx.Err(), "no write may start after the hold is lost")
+
+	require.ErrorIs(t, hold.Release(t.Context()), ErrLeaseStoreUnavailable, "load must learn that its hold did not last")
+}
+
+func TestHoldVolumeLease_WriteDeadlineEndsBeforeTheLease(t *testing.T) {
+	t.Parallel()
+	_, natsURL := setupEmbeddedNATS(t)
+	holder := newTestLeases(t, natsURL, testAdminOwner)
+	clock := &testClock{}
+	holder.now = clock.now
+	// No tick in the test, so the renew loop neither renews nor fences.
+	holder.checkEvery = time.Hour
+
+	const volume = "vol-adminhold00005"
+	hold, err := holder.hold(t.Context(), volume)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = hold.Release(t.Context()) })
+	lease := heldLease(t, holder, volume)
+	revision, confirmed := lease.currentRevision(), lease.lastConfirmed()
+	require.Equal(t, volumeLeaseTTL, time.Duration(holder.ttl.Load()))
+
+	const elapsed = 30 * time.Second
+	clock.advance(elapsed)
+	writeCtx, cancel := hold.WriteContext()
+	defer cancel()
+	deadline, ok := writeCtx.Deadline()
+	require.True(t, ok)
+	assert.WithinDuration(t, time.Now().Add(volumeLeaseTTL-10*time.Second-elapsed), deadline, time.Second)
+
+	clock.advance(volumeLeaseTTL - 10*time.Second - elapsed)
+	lateCtx, lateCancel := hold.WriteContext()
+	defer lateCancel()
+	require.ErrorIs(t, lateCtx.Err(), context.DeadlineExceeded, "a write at last renewal + TTL - 10s must be cancelled")
+	assert.NoError(t, hold.Context().Err(), "the deadline alone must stop the write")
+	assert.Equal(t, revision, lease.currentRevision(), "a renewal ran")
+	assert.Equal(t, confirmed, lease.lastConfirmed(), "a renewal ran")
 }

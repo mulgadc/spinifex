@@ -5,15 +5,29 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+// writeDeadlineMargin is how long before the server TTL a hold's writes stop.
+const writeDeadlineMargin = 10 * time.Second
+
+// VolumeHold is a lease that HoldVolumeLease took and renews until Release.
+type VolumeHold struct {
+	leases *volumeLeases
+	lease  *volumeLease
+	volume string
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	once   sync.Once
+	err    error
+}
+
 // HoldVolumeLease takes the lease on volume for owner, as a provider open does,
-// and renews it until release. It fails while another owner holds the lease.
-// release returns an error if the hold could not prove the lease to its end.
-func HoldVolumeLease(ctx context.Context, nc *nats.Conn, owner, volume string) (release func(context.Context) error, err error) {
+// and renews it until Release. It fails while another owner holds the lease.
+func HoldVolumeLease(ctx context.Context, nc *nats.Conn, owner, volume string) (*VolumeHold, error) {
 	leases, err := newVolumeLeases(ctx, nc, owner)
 	if err != nil {
 		return nil, err
@@ -21,27 +35,54 @@ func HoldVolumeLease(ctx context.Context, nc *nats.Conn, owner, volume string) (
 	return leases.hold(ctx, volume)
 }
 
-// hold is HoldVolumeLease on a lease store the caller has bound.
-func (l *volumeLeases) hold(ctx context.Context, volume string) (func(context.Context) error, error) {
+// hold is HoldVolumeLease on a lease store that the hold alone uses: it sets
+// the store's onLost to cancel the hold context.
+func (l *volumeLeases) hold(ctx context.Context, volume string) (*VolumeHold, error) {
+	hctx, cancel := context.WithCancelCause(ctx)
+	h := &VolumeHold{leases: l, volume: volume, ctx: hctx, cancel: cancel}
+	l.onLost = func(context.Context, string, leaseLossKind) { cancel(h.lostErr()) }
 	lease, err := l.acquire(ctx, volume)
 	if err != nil {
+		cancel(err)
 		return nil, err
 	}
-	var once sync.Once
-	var result error
-	return func(ctx context.Context) error {
-		once.Do(func() {
-			l.release(ctx, lease)
-			// release has stopped the renew loop, so these values are final.
-			lease.mu.Lock()
-			lost := lease.lost
-			lease.mu.Unlock()
-			if lost || lease.expiredLocally() {
-				result = fmt.Errorf("lease for %s was lost during the hold: %w", volume, ErrLeaseStoreUnavailable)
-			}
-		})
-		return result
-	}, nil
+	h.lease = lease
+	return h, nil
+}
+
+func (h *VolumeHold) lostErr() error {
+	return fmt.Errorf("lease for %s was lost during the hold: %w", h.volume, ErrLeaseStoreUnavailable)
+}
+
+// Context is cancelled when the hold is lost or released.
+func (h *VolumeHold) Context() context.Context { return h.ctx }
+
+// WriteContext is Context with a deadline of the last confirmed renewal plus
+// the bucket TTL less writeDeadlineMargin, so a write ends before the lease can.
+func (h *VolumeHold) WriteContext() (context.Context, context.CancelFunc) {
+	ttl := time.Duration(h.leases.ttl.Load())
+	if ttl <= 0 {
+		ttl = volumeLeaseTTL
+	}
+	deadline := h.lease.lastConfirmed().Add(ttl - writeDeadlineMargin)
+	return context.WithTimeout(h.ctx, deadline.Sub(h.leases.clock()))
+}
+
+// Release gives the lease up. It returns an error if the hold could not prove
+// the lease to its end. A second call returns the first result.
+func (h *VolumeHold) Release(ctx context.Context) error {
+	h.once.Do(func() {
+		h.leases.release(ctx, h.lease)
+		// release has stopped the renew loop, so these values are final.
+		h.lease.mu.Lock()
+		lost := h.lease.lost
+		h.lease.mu.Unlock()
+		if lost || h.lease.expiredLocally() {
+			h.err = h.lostErr()
+		}
+		h.cancel(context.Canceled)
+	})
+	return h.err
 }
 
 // AdvanceLeaseRevisions makes the next write to the lease bucket get revision

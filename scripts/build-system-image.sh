@@ -293,9 +293,12 @@ else
         # set the clock and resize the file system in one guestfish appliance.
         virt-resize --expand "$ROOT_PART" --no-expand-content "$OUTPUT_IMAGE" "$RESIZED"
         mv -f "$RESIZED" "$OUTPUT_IMAGE"
+        # virt-resize can renumber the partitions, so find the root again.
+        NEW_ROOT=$(guestfish --ro -a "$OUTPUT_IMAGE" run : inspect-os)
+        [[ "$NEW_ROOT" == /dev/* && "$NEW_ROOT" != *$'\n'* ]] || { echo "ERROR: no single root file system after the resize: '${NEW_ROOT}'"; exit 1; }
         guestfish --rw -a "$OUTPUT_IMAGE" run \
-            : mount "$ROOT_PART" / : sh "$(appliance_clock_cmd)" : umount-all \
-            : e2fsck "$ROOT_PART" forceall:true : resize2fs "$ROOT_PART"
+            : mount "$NEW_ROOT" / : sh "$(appliance_clock_cmd)" : umount-all \
+            : e2fsck "$NEW_ROOT" forceall:true : resize2fs "$NEW_ROOT"
     else
         virt-resize --expand "$ROOT_PART" "$OUTPUT_IMAGE" "$RESIZED"
         mv -f "$RESIZED" "$OUTPUT_IMAGE"

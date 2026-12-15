@@ -262,6 +262,13 @@ cp "${BUILD_DIR}/${SOURCE_IMAGE}" "$OUTPUT_IMAGE"
 
 # Step 3: Resize to provide room for packages. Both paths grow the root
 # filesystem entirely inside the libguestfs appliance — no host loop/nbd device.
+# Without KVM the libguestfs appliance runs under TCG with its clock at 1970:
+# e2fsck then skips the check time that resize2fs needs, and TLS fails.
+# The clock is set 2 minutes ahead so that the appliance boot keeps it current.
+NO_KVM=""
+[[ -w /dev/kvm ]] || NO_KVM=1
+appliance_clock_cmd() { echo "date -u -s '$(date -u -d '+2 minutes' '+%Y-%m-%d %H:%M:%S')'"; }
+
 echo "Resizing image to ${IMAGE_SIZE}..."
 if [[ "$DISTRO" == "alpine" && "$BOOT_MODE" == "bios" ]]; then
     # Alpine cloud images have ext4 directly on the whole disk (no partition
@@ -281,14 +288,25 @@ else
     RESIZED="${OUTPUT_IMAGE}.resized"
     rm -f "$RESIZED"
     qemu-img create -f qcow2 "$RESIZED" "$IMAGE_SIZE"
-    virt-resize --expand "$ROOT_PART" "$OUTPUT_IMAGE" "$RESIZED"
-    mv -f "$RESIZED" "$OUTPUT_IMAGE"
+    if [[ -n "$NO_KVM" ]]; then
+        # virt-resize cannot set its appliance clock: grow the partition, then
+        # set the clock and resize the file system in one guestfish appliance.
+        virt-resize --expand "$ROOT_PART" --no-expand-content "$OUTPUT_IMAGE" "$RESIZED"
+        mv -f "$RESIZED" "$OUTPUT_IMAGE"
+        guestfish --rw -a "$OUTPUT_IMAGE" run \
+            : mount "$ROOT_PART" / : sh "$(appliance_clock_cmd)" : umount-all \
+            : e2fsck "$ROOT_PART" forceall:true : resize2fs "$ROOT_PART"
+    else
+        virt-resize --expand "$ROOT_PART" "$OUTPUT_IMAGE" "$RESIZED"
+        mv -f "$RESIZED" "$OUTPUT_IMAGE"
+    fi
 fi
 
 # Step 4: Assemble the virt-customize operation list. virt-customize runs the
 # operations in the order they appear on the command line, so this mirrors the
 # old chroot sequence: packages → binaries → files → setup → services → clean.
 CUST=(virt-customize -a "$OUTPUT_IMAGE" --network)
+[[ -z "$NO_KVM" ]] || CUST+=(--run-command "$(appliance_clock_cmd)")
 if [[ "$DISTRO" == "ubuntu" ]]; then
     # DKMS driver bakes (GPU images) need real resources in the appliance.
     CUST+=(--memsize 6144 --smp 4)

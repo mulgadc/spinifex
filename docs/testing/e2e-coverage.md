@@ -29,7 +29,7 @@ A whole suite is the pair of cells, so a dispatch selecting one suite names both
 
 ### `single` — the broad single-node EC2/EBS/VPC surface
 
-The largest suite, 33 top-level tests. Notable entry points:
+The largest suite, 34 top-level tests. Notable entry points:
 
 - **`TestVPCEgressPaths`** — **the authority on subnet egress semantics.** One VPC with a public and a private subnet, sharing two guests across four stages: `PublicSubnetEgress` (IGW egress works), `RouteBeforeSubnet` (a regression guard for an IGW route installed on the main route table before the subnet exists), the NAT Gateway rounds, and `EIPFlip` (associating an Elastic IP onto a running instance).
   - **`NATBaseline` hard-fails if a private-subnet guest reaches the internet with no NAT Gateway.** `NATGatewayUp` then proves egress appears and `NATGatewayDown` that it disappears. `SPINIFEX_VPCEGRESS_NAT_ROUNDS` repeats the up/down cycle for a soak run.
@@ -47,6 +47,9 @@ The largest suite, 33 top-level tests. Notable entry points:
   - **Two recorded divergences are asserted as they are:** a secondary interface in a subnet whose table holds the endpoint still has no path (while it reaches the bastion), and a customer `/32` route to the gate address does not override the endpoint.
   - **The tofu-examples cell also applies an S3 gateway endpoint through Terraform.** The `bastion-private-subnet` workbook puts the endpoint on its private route table, its private instance must get S3's `AccessDenied` for an unsigned request through it, and the second plan must be clean.
   - **`DeleteVpcFence`** proves `DeleteVpc` answers `DependencyViolation` when an endpoint is its only dependency and succeeds once it is gone, and that `DeleteRouteTable` of a table the endpoint lists succeeds and drops it from the endpoint.
+- **`TestENIRoute`** — a route to a network interface on the datapath. An appliance instance in a public subnet gets a second interface in its own subnet, with `SourceDestCheck` set to false, and does its own NAT. A private subnet routes `0.0.0.0/0` to that interface.
+  - **`RouteReachesAppliance`** captures the private instance's packets to an internet address on the appliance's inside interface, and the route describes `active` with the appliance's instance ID. **`InternetThroughAppliance`** proves the private instance reaches the internet through the appliance; it skips when the appliance itself has no internet egress on the host network.
+  - **`ForgedSourceDropped`** proves that a packet from an address the sender does not hold never leaves a port with the check enabled, against a control packet from the sender's own address. **`DeleteRoute`** proves the packets stop reaching the appliance and the private instance has no egress.
 - `TestSGPolicyDatapath`, `TestSGReachabilityPolicy` — security groups as an actual datapath, not just API state.
 - `TestWANEgressSMTPBlock` — egress port blocking.
 - `TestInstanceMetadata` — IMDS from inside a guest.

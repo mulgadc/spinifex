@@ -41,6 +41,7 @@ type esmQueue struct {
 	mu         sync.Mutex
 	pending    []*sqs.Message
 	deleted    []string
+	deletes    int
 	receives   int
 	receiveErr error
 	urls       []string
@@ -77,6 +78,7 @@ func (q *esmQueue) ReceiveMessageWithContext(ctx aws.Context, in *sqs.ReceiveMes
 func (q *esmQueue) DeleteMessageBatchWithContext(_ aws.Context, in *sqs.DeleteMessageBatchInput, _ ...request.Option) (*sqs.DeleteMessageBatchOutput, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.deletes++
 	for _, e := range in.Entries {
 		q.deleted = append(q.deleted, aws.StringValue(e.ReceiptHandle))
 	}
@@ -100,14 +102,19 @@ type esmInvokes struct {
 	started, release chan struct{}
 	// during, when set, runs inside every invocation.
 	during func()
+	// respond, when set, chooses the result from the event payload.
+	respond func(payload string) awsapi.SyncResult
 }
 
 func (f *esmInvokes) InvokeEventSource(_ context.Context, _, _, _ string, payload []byte) (awsapi.SyncResult, error) {
 	f.mu.Lock()
 	f.payloads = append(f.payloads, string(payload))
-	started, release, during := f.started, f.release, f.during
+	started, release, during, respond := f.started, f.release, f.during, f.respond
 	f.started = nil
 	f.mu.Unlock()
+	if respond != nil {
+		return respond(string(payload)), f.err
+	}
 	if during != nil {
 		during()
 	}

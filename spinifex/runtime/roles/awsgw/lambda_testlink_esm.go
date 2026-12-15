@@ -551,10 +551,9 @@ func splitEvents(m eventsource.Mapping, msgs []*sqs.Message) (events []esmEvent,
 	return events, oversized
 }
 
-// process invokes each event and deletes its messages only on a classified
-// success with no function error; anything else leaves them to reappear.
-// process invokes and acknowledges each event in turn. It returns the first
-// failure, so the worker backs off before receiving again.
+// process deletes an event's messages only on a classified success, less any
+// its partial batch report names failed; an invalid report deletes none. It
+// returns the first invocation or function failure, so the worker backs off.
 func (r *esmRuntime) process(ctx context.Context, m eventsource.Mapping, client func() (sqsiface.SQSAPI, error), url string, msgs []*sqs.Message) error {
 	events, oversized := splitEvents(m, msgs)
 	if len(oversized) > 0 {
@@ -576,9 +575,21 @@ func (r *esmRuntime) process(ctx context.Context, m eventsource.Mapping, client 
 		if res.FunctionError != "" {
 			return fmt.Errorf("function error %s", res.FunctionError)
 		}
-		entries := make([]*sqs.DeleteMessageBatchRequestEntry, len(ev.Messages))
+		failed := map[string]bool{}
+		if m.ReportsBatchItemFailures() {
+			if failed, err = batchItemFailures(res.Payload, ev.Messages); err != nil {
+				slog.Warn("Lambda event source: invalid partial batch response; no message of the event is deleted", "uuid", m.UUID)
+				continue
+			}
+		}
+		var entries []*sqs.DeleteMessageBatchRequestEntry
 		for i, msg := range ev.Messages {
-			entries[i] = &sqs.DeleteMessageBatchRequestEntry{Id: aws.String(fmt.Sprint(i)), ReceiptHandle: msg.ReceiptHandle}
+			if !failed[aws.StringValue(msg.MessageId)] {
+				entries = append(entries, &sqs.DeleteMessageBatchRequestEntry{Id: aws.String(fmt.Sprint(i)), ReceiptHandle: msg.ReceiptHandle})
+			}
+		}
+		if len(entries) == 0 {
+			continue
 		}
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), esmDeleteTimeout)
 		out, err := q.DeleteMessageBatchWithContext(dctx, &sqs.DeleteMessageBatchInput{QueueUrl: aws.String(url), Entries: entries})

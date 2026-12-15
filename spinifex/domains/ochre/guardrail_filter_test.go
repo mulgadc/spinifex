@@ -544,9 +544,55 @@ func TestApplyGuardrail_OutputAnonymize(t *testing.T) {
 
 	out, err := ApplyGuardrail(ctx, grCallerAccount, store, nil, applyGuardrailInput(createOut.GuardrailId, guardrailDraftVersion, bedrockruntime.GuardrailContentSourceOutput, "contact jane@example.com for support"))
 	require.NoError(t, err)
-	assert.Equal(t, bedrockruntime.GuardrailActionNone, aws.StringValue(out.Action))
+	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, aws.StringValue(out.Action), "a mask is an intervention")
 	require.Len(t, out.Outputs, 1)
 	assert.Equal(t, "contact {EMAIL} for support", aws.StringValue(out.Outputs[0].Text))
+}
+
+// applyWithRegex creates a guardrail with one ANONYMIZE regex and applies it to text.
+func applyWithRegex(t *testing.T, name, pattern, text string) *bedrockruntime.ApplyGuardrailOutput {
+	t.Helper()
+	store := newGuardrailTestStore(t)
+	ctx := context.Background()
+	in := createGuardrailInput("apply-guardrail-regex")
+	in.SensitiveInformationPolicyConfig = &bedrock.GuardrailSensitiveInformationPolicyConfig{
+		RegexesConfig: []*bedrock.GuardrailRegexConfig{anonymizeRegex(name, pattern)},
+	}
+	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, in)
+	require.NoError(t, err)
+	out, err := ApplyGuardrail(ctx, grCallerAccount, store, nil, applyGuardrailInput(createOut.GuardrailId, guardrailDraftVersion, bedrockruntime.GuardrailContentSourceInput, text))
+	require.NoError(t, err)
+	return out
+}
+
+// A clean pass returns NONE and an empty, present outputs list.
+func TestApplyGuardrail_CleanReturnsNoOutputs(t *testing.T) {
+	store := newGuardrailTestStore(t)
+	ctx := context.Background()
+	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("apply-guardrail-clean"))
+	require.NoError(t, err)
+
+	out, err := ApplyGuardrail(ctx, grCallerAccount, store, nil, applyGuardrailInput(createOut.GuardrailId, guardrailDraftVersion, bedrockruntime.GuardrailContentSourceInput, "a plain request"))
+	require.NoError(t, err)
+	assert.Equal(t, bedrockruntime.GuardrailActionNone, aws.StringValue(out.Action))
+	require.NotNil(t, out.Outputs)
+	assert.Empty(t, out.Outputs)
+}
+
+// A mask whose placeholder equals the matched text still intervenes.
+func TestApplyGuardrail_MaskIdenticalToInputIntervenes(t *testing.T) {
+	out := applyWithRegex(t, "x", `\{x\}`, "keep {x} here")
+	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, aws.StringValue(out.Action))
+	require.Len(t, out.Outputs, 1)
+	assert.Equal(t, "keep {x} here", aws.StringValue(out.Outputs[0].Text))
+}
+
+// A rule that only matches empty text masks nothing, so the pass is clean.
+func TestApplyGuardrail_EmptyMatchOnlyIsClean(t *testing.T) {
+	out := applyWithRegex(t, "empty", `q*`, "abc")
+	assert.Equal(t, bedrockruntime.GuardrailActionNone, aws.StringValue(out.Action))
+	require.NotNil(t, out.Outputs)
+	assert.Empty(t, out.Outputs)
 }
 
 // TestApplyGuardrail_UnknownOrForeignGuardrail covers both a guardrail id

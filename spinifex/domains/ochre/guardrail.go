@@ -586,6 +586,27 @@ func CreateGuardrailVersion(ctx context.Context, accountID string, store *Guardr
 	return &bedrock.CreateGuardrailVersionOutput{GuardrailId: aws.String(id), Version: aws.String(version)}, nil
 }
 
+// guardrailMasked reports whether assessments record an ANONYMIZED match that
+// masked text. An empty match masks nothing, so it does not count.
+func guardrailMasked(assessments []*bedrockruntime.GuardrailAssessment) bool {
+	for _, a := range assessments {
+		if a == nil || a.SensitiveInformationPolicy == nil {
+			continue
+		}
+		for _, e := range a.SensitiveInformationPolicy.PiiEntities {
+			if aws.StringValue(e.Action) == bedrockruntime.GuardrailSensitiveInformationPolicyActionAnonymized && aws.StringValue(e.Match) != "" {
+				return true
+			}
+		}
+		for _, r := range a.SensitiveInformationPolicy.Regexes {
+			if aws.StringValue(r.Action) == bedrockruntime.GuardrailSensitiveInformationPolicyActionAnonymized && aws.StringValue(r.Match) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ApplyGuardrail runs the guardrail engine over input.Content for
 // input.Source, honouring input.GuardrailVersion (DRAFT or a numbered
 // snapshot), and returns the aws-sdk-go bedrockruntime shape the runtime op
@@ -635,13 +656,15 @@ func ApplyGuardrail(ctx context.Context, accountID string, store *GuardrailStore
 	}
 
 	outputs := make([]*bedrockruntime.GuardrailOutputContent, 0, len(outputTexts))
-	if action == bedrockruntime.GuardrailActionGuardrailIntervened {
+	switch {
+	case action == bedrockruntime.GuardrailActionGuardrailIntervened:
 		message := view.BlockedInputMessaging
 		if aws.StringValue(input.Source) == bedrockruntime.GuardrailContentSourceOutput {
 			message = view.BlockedOutputsMessaging
 		}
 		outputs = append(outputs, &bedrockruntime.GuardrailOutputContent{Text: aws.String(message)})
-	} else {
+	case guardrailMasked(assessments):
+		action = bedrockruntime.GuardrailActionGuardrailIntervened
 		for _, t := range outputTexts {
 			outputs = append(outputs, &bedrockruntime.GuardrailOutputContent{Text: aws.String(t)})
 		}

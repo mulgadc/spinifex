@@ -263,3 +263,44 @@ func TestBedrockGuardrail_RejectsNullEntriesAndTrailingData(t *testing.T) {
 	trailingSpace, _ := createGuardrailVia(t, app, valid+" \n")
 	assert.Equal(t, http.StatusOK, trailingSpace.Status, trailingSpace.Body)
 }
+
+// ApplyGuardrail reports a mask and a block as interventions, and a clean pass as NONE with an empty outputs list.
+func TestBedrockGuardrail_ApplyGuardrailReportsEachOutcome(t *testing.T) {
+	app := bedrockPipelineApp(t, nil, allowBedrock())
+	created, id := createGuardrailVia(t, app, `{"name":"apply",`+guardrailMessaging+`,`+
+		`"wordPolicyConfig":{"wordsConfig":[{"text":"forbiddenword"}]},`+
+		`"sensitiveInformationPolicyConfig":{"piiEntitiesConfig":[{"type":"EMAIL","action":"ANONYMIZE"}]}}`)
+	require.Equal(t, http.StatusOK, created.Status, created.Body)
+
+	cases := []struct {
+		name, source, text, action string
+		outputs                    []string
+	}{
+		{"masked", "INPUT", "Write to alice@example.com today.", "GUARDRAIL_INTERVENED", []string{"Write to {EMAIL} today."}},
+		{"blocked input", "INPUT", "please say forbiddenword", "GUARDRAIL_INTERVENED", []string{"Blocked input."}},
+		{"blocked output", "OUTPUT", "please say forbiddenword", "GUARDRAIL_INTERVENED", []string{"Blocked output."}},
+		{"clean", "INPUT", "a plain request", "NONE", []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"source":"` + tc.source + `","content":[{"text":{"text":` + mustJSONString(t, tc.text) + `}}]}`
+			got := probeBedrock(t, app, signBedrockRequest(t, "bedrock", "POST", "/guardrail/"+id+"/version/DRAFT/apply", []byte(body)))
+			require.Equal(t, http.StatusOK, got.Status, got.Body)
+
+			var out struct {
+				Action  string `json:"action"`
+				Outputs *[]struct {
+					Text string `json:"text"`
+				} `json:"outputs"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(got.Body), &out), got.Body)
+			assert.Equal(t, tc.action, out.Action, got.Body)
+			require.NotNil(t, out.Outputs, "outputs must be present: %s", got.Body)
+			texts := []string{}
+			for _, o := range *out.Outputs {
+				texts = append(texts, o.Text)
+			}
+			assert.Equal(t, tc.outputs, texts, got.Body)
+		})
+	}
+}

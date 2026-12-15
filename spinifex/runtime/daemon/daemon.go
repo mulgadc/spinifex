@@ -2339,6 +2339,7 @@ func (d *Daemon) startCluster() error {
 	d.prefixListService = ec2prefixlist.NewServiceImpl(d.config.Region, d.mgmtBridgeIP, func() *config.ClusterConfig { return d.clusterConfig })
 	d.prefixListService.SetGossiped(prefixListGossiped(d.featureGate))
 	d.vpcService.SetPrefixListAdmission(prefixListAdmission(d.featureGate))
+	d.vpcService.SetInterfaceRouteAdmission(interfaceRouteAdmission(d.featureGate))
 
 	// A node declaring public pools must serve EIPs or refuse to start: EIP
 	// subjects are a queue group, so one node silently on the disabled stub

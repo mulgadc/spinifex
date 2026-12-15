@@ -3,7 +3,7 @@ package message_test
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // MD5OfMessageBody is an AWS wire checksum, not a security control.
+	"crypto/md5"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -27,9 +27,10 @@ const (
 	// propMaxSends keeps a run's stream well inside one receive's scan budget,
 	// so a short receive is a fault and not the documented scan cut.
 	propMaxSends = 200
+	// propCapMs is the 12-hour cap from the issuing receive, set here and not
+	// read from the package, so a change to the package constant fails the test.
+	propCapMs = 12 * 60 * 60 * 1000
 )
-
-var propCapMs = message.MaxVisibilityTimeout.Milliseconds()
 
 // propClock is the run's clock. Only the test moves it, and only forward.
 type propClock struct{ now time.Time }
@@ -113,6 +114,18 @@ func (m *lifecycleModel) visible(p *propMsg, now int64) bool {
 	}
 }
 
+// visibleAt counts the messages the model holds visible at a time, with no
+// receive before it.
+func (m *lifecycleModel) visibleAt(at int64) int {
+	n := 0
+	for _, p := range m.msgs {
+		if m.visible(p, at) {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *lifecycleModel) describe(p *propMsg) string {
 	return fmt.Sprintf("%s: enqueued %s, delay end %s, %d receives, deadline %s, deleted %t",
 		p.token, m.rel(p.enq), m.rel(p.delayEnd), p.gen, m.rel(p.deadline), p.deleted)
@@ -167,7 +180,7 @@ func (m *lifecycleModel) sendOne(t *rapid.T, delay *int) {
 		t.Fatalf("send of %s with delay %s at %s: enqueued %s, visible after %s, want visible after %s",
 			token, secs(delay), m.rel(now), m.rel(res.EnqueuedAt.UnixMilli()), m.rel(got), m.rel(want))
 	}
-	sum := md5.Sum([]byte(token)) //nolint:gosec // AWS wire checksum.
+	sum := md5.Sum([]byte(token))
 	m.msgs[token] = &propMsg{token: token, id: res.MessageID, enq: now, delayEnd: now + int64(d)*1000, md5Body: hex.EncodeToString(sum[:])}
 	m.order = append(m.order, token)
 }
@@ -336,13 +349,15 @@ func (m *lifecycleModel) ChangeVisibility(t *rapid.T) {
 }
 
 // CrossDeadline receives 1 ms before an in-flight message's deadline and again
-// at it, so a wrongly stored deadline shows on one side or the other.
+// at it, so a wrongly stored deadline shows on one side or the other. A target
+// qualifies only when one receive can hold every message visible at its deadline.
 func (m *lifecycleModel) CrossDeadline(t *rapid.T) {
 	now := m.now()
 	var held []string
 	for _, token := range m.order {
 		p := m.msgs[token]
-		if p.gen > 0 && !p.deleted && p.deadline > now && !m.expired(p, p.deadline) {
+		if p.gen > 0 && !p.deleted && p.deadline > now && !m.expired(p, p.deadline) &&
+			m.visibleAt(p.deadline) <= message.MaxReceiveMessages {
 			held = append(held, token)
 		}
 	}
@@ -399,7 +414,7 @@ func (m *lifecycleModel) Advance(t *rapid.T) {
 // TestMessageLifecycle_Prop drives the four message owners with random sends,
 // receives, deletes, visibility changes and clock steps, and checks every
 // receive against the model.
-// Verifies: ADR-0012:S4
+// Verifies: ADR-0012:S4.
 func TestMessageLifecycle_Prop(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	ctx := t.Context()

@@ -55,7 +55,7 @@ This guide installs Spinifex on a single server using the binary installer. For 
 > [!NOTE]
 > **The installer sets up the WAN bridge.**
 >
-> Guests on a public subnet reach the network through a Linux bridge named `br-wan` on the host's wired uplink. On a new install, the installer moves the uplink's address to `br-wan`, with the same MAC address and routes, and checks the result. If a check fails, it puts back the old network config on its own. If it cannot make the change safely (Wi-Fi, a cloud VM, a firewall rule that names the NIC, or an unusual config), it changes nothing and tells you why.
+> Guests on a public subnet reach the network through a Linux bridge named `br-wan` on the host's wired uplink. On a new install, the installer moves the uplink's address to `br-wan`, with the same MAC address and routes, and checks the result. If a check fails, it puts back the old network config on its own. If it cannot make the change safely (Wi-Fi, a public cloud VM such as EC2, a firewall rule that names the NIC, or an unusual config), it changes nothing and tells you why.
 >
 > To leave the host network as it is, set `INSTALL_SPINIFEX_BRIDGE=0`. See [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for what the installer does and how to make the bridge by hand.
 

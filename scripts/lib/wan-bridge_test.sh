@@ -197,6 +197,12 @@ case "$(why)" in *"firewall rule names eno1"*) pass "an iptables rule that names
 
 new_case; nm_owner; echo "Amazon EC2" > "$SYS/class/dmi/id/sys_vendor"
 case "$(why)" in *"cloud VM (Amazon EC2)"*"nat mode"*) pass "a cloud VM is skipped and pointed at nat mode" ;; *) fail "cloud VM not skipped" ;; esac
+new_case; nm_owner; echo "Microsoft Corporation" > "$SYS/class/dmi/id/sys_vendor"; echo "Virtual Machine" > "$SYS/class/dmi/id/product_name"
+[ -z "$(why)" ] && pass "an on-premises Hyper-V VM gets the bridge" || fail "hyper-v skipped: [$(why)]"
+new_case; nm_owner; echo "Microsoft Corporation" > "$SYS/class/dmi/id/sys_vendor"; echo "7783-7084-3265-9085-8269-3286-77" > "$SYS/class/dmi/id/chassis_asset_tag"
+case "$(why)" in *"public cloud VM (Microsoft Azure)"*) pass "an Azure VM is skipped" ;; *) fail "azure not skipped: [$(why)]" ;; esac
+new_case; nm_owner; echo "QEMU" > "$SYS/class/dmi/id/sys_vendor"; echo "Standard PC (i440FX + PIIX, 1996)" > "$SYS/class/dmi/id/product_name"
+[ -z "$(why)" ] && pass "a KVM/QEMU VM gets the bridge" || fail "kvm skipped: [$(why)]"
 
 new_case; nm_owner; mkdir -p "$SYS/class/net/br-wan"
 case "$(why)" in *"br-wan exists"*) pass "an existing br-wan that is not the uplink gives a skip" ;; *) fail "existing br-wan not skipped" ;; esac

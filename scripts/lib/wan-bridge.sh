@@ -116,16 +116,18 @@ wb_unplugged_wired() {
 wb_cloud_vendor() {
     local v
     v="$(cat "$WB_SYS/class/dmi/id/sys_vendor" "$WB_SYS/class/dmi/id/product_name" 2>/dev/null | tr '\n' ' ')"
+    # Azure by its chassis tag: "Microsoft Corporation" alone is also an on-premises Hyper-V VM.
+    if [ "$(cat "$WB_SYS/class/dmi/id/chassis_asset_tag" 2>/dev/null)" = "7783-7084-3265-9085-8269-3286-77" ]; then
+        echo "Microsoft Azure"; return 0
+    fi
     case "$v" in
-        *"Amazon EC2"*|*Google*|*"Microsoft Corporation"*|*OracleCloud*|*DigitalOcean*|*Hetzner*|*Exoscale*|*Vultr*|*Linode*|*Akamai*|*Scaleway*)
+        *"Amazon EC2"*|*Google*|*OracleCloud*|*DigitalOcean*|*Hetzner*|*Exoscale*|*Vultr*|*Linode*|*Akamai*|*Scaleway*)
             echo "$v" | sed 's/ *$//'
             return 0 ;;
     esac
     return 1
 }
 
-# True when a firewall rule could match the NIC by name, a wildcard included
-# (nft "eno*", iptables eno+). Any token that matches counts: a skip is safe.
 # Every active ruleset: nftables, and iptables through both the nft and the legacy backend.
 wb_firewall_rules() {
     local c
@@ -149,6 +151,8 @@ wb_firewall_unverified() {
     return 1
 }
 
+# True when a firewall rule could match the NIC by name, a wildcard included
+# (nft "eno*", iptables eno+). Any token that matches counts: a skip is safe.
 wb_firewall_names() {
     local nic="$1" tok
     wb_firewall_rules | tr -s ' \t{},"!' '\n' | sort -u |
@@ -275,7 +279,7 @@ wb_why_not() {
     fi
     local cloud
     if cloud=$(wb_cloud_vendor); then
-        echo "this host is a cloud VM ($cloud); a cloud network drops guest MAC addresses, so use nat mode: $WB_NAT_DOCS"; return 1
+        echo "this host is a public cloud VM ($cloud); a cloud network drops guest MAC addresses, so use nat mode: $WB_NAT_DOCS"; return 1
     fi
     local owner
     owner=$(wb_owner "$nic" 2>&1) || { echo "$owner"; return 1; }

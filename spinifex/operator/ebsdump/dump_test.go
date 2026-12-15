@@ -251,6 +251,7 @@ func objectKeys(b *Backup) map[string]Role {
 	return out
 }
 
+// Verifies: Q-65.
 func TestDump_RefusesAnotherProviderBeforeAnyReadOrWrite(t *testing.T) {
 	for _, other := range []string{config.EBSProviderOCIBSD, config.EBSProviderQEMUNBD} {
 		t.Run(other, func(t *testing.T) {
@@ -268,6 +269,7 @@ func TestDump_RefusesAnotherProviderBeforeAnyReadOrWrite(t *testing.T) {
 	}
 }
 
+// Verifies: Q-65.
 func TestDump_RefusesEachVolumeThatIsNotClosed(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-closed")
@@ -294,6 +296,7 @@ func TestDump_RefusesEachVolumeThatIsNotClosed(t *testing.T) {
 	assert.NoDirExists(t, filepath.Join(f.dir, BlobsDir))
 }
 
+// Verifies: Q-66.
 func TestDump_CopiesTheDependencyChain(t *testing.T) {
 	f := newFixture(t)
 	// vol-b is a clone of snap-a (taken from vol-a). vol-c is a clone of
@@ -347,6 +350,7 @@ func TestDump_CopiesTheDependencyChain(t *testing.T) {
 	assert.Equal(t, len(want), res.Objects)
 }
 
+// Verifies: Q-41.
 func TestDump_RecordsKeyFingerprintOnlyForEncryptedVolumes(t *testing.T) {
 	f := newFixture(t)
 	f.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-enc", Encrypted: true})
@@ -362,6 +366,7 @@ func TestDump_RecordsKeyFingerprintOnlyForEncryptedVolumes(t *testing.T) {
 	assert.True(t, b.Manifest.Volumes[0].Encrypted)
 }
 
+// Verifies: Q-41.
 func TestDump_SecondRunReadsOnlyChangedObjects(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -385,6 +390,7 @@ func TestDump_SecondRunReadsOnlyChangedObjects(t *testing.T) {
 	assert.Len(t, second.Manifest.Objects, len(first.Manifest.Objects)+1)
 }
 
+// Verifies: Q-41.
 func TestDump_FailureLeavesThePreviousManifestLoadable(t *testing.T) {
 	errStore := errors.New("store unavailable")
 	cases := []struct {
@@ -451,6 +457,7 @@ func TestDump_FailureLeavesThePreviousManifestLoadable(t *testing.T) {
 	}
 }
 
+// Verifies: Q-41.
 func TestDump_ChangeDuringTheFirstCopyWritesNoManifest(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -468,6 +475,7 @@ func TestDump_ChangeDuringTheFirstCopyWritesNoManifest(t *testing.T) {
 
 // An attach after the dump reads the volume as available, and before it reads
 // the record, must stop the dump: the closed check uses the copied record.
+// Verifies: Q-65.
 func TestDump_AttachBeforeTheRecordCopyWritesNoManifest(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -484,6 +492,7 @@ func TestDump_AttachBeforeTheRecordCopyWritesNoManifest(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(f.dir, ManifestName))
 }
 
+// Verifies: Q-41.
 func TestDump_PrunesOnlyWithPruneAndOnlyUnnamedBlobs(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -514,6 +523,7 @@ func TestDump_PrunesOnlyWithPruneAndOnlyUnnamedBlobs(t *testing.T) {
 	assert.Len(t, entries, len(b.Manifest.Objects), "prune left a blob or removed a named one")
 }
 
+// Verifies: Q-41.
 func TestDump_DryRunWritesNothing(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -529,6 +539,7 @@ func TestDump_DryRunWritesNothing(t *testing.T) {
 	assert.NoDirExists(t, filepath.Join(f.dir, BlobsDir))
 }
 
+// Verifies: Q-41.
 func TestDump_SecondRunOnTheDirectoryIsBlocked(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -547,6 +558,7 @@ func TestDump_SecondRunOnTheDirectoryIsBlocked(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Verifies: Q-41.
 func TestDump_NoMatchingVolume(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -556,6 +568,7 @@ func TestDump_NoMatchingVolume(t *testing.T) {
 	require.ErrorContains(t, err, "no volume matches")
 }
 
+// Verifies: ADR-0006:S4.
 func TestReadBackup_RefusesOtherFormatAndBadSums(t *testing.T) {
 	dir := t.TempDir()
 	_, err := ReadBackup(dir)
@@ -570,6 +583,7 @@ func TestReadBackup_RefusesOtherFormatAndBadSums(t *testing.T) {
 	require.ErrorContains(t, err, "invalid sha256")
 }
 
+// Verifies: Q-41.
 func TestVerifyBlob_FindsAChangedByte(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
@@ -585,6 +599,7 @@ func TestVerifyBlob_FindsAChangedByte(t *testing.T) {
 	assert.ErrorContains(t, b.VerifyBlob(o), "sha256")
 }
 
+// Verifies: Q-65.
 func TestKeyEpoch(t *testing.T) {
 	cases := []struct {
 		key   string

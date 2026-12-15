@@ -54,6 +54,7 @@ func addLeaseHistory(t *testing.T, kv jetstream.KeyValue) {
 	}
 }
 
+// Verifies: Q-65.
 func TestAdvanceLeaseRevisions_EmptyBucketGivesTheNextCreateThatRevision(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -69,6 +70,7 @@ func TestAdvanceLeaseRevisions_EmptyBucketGivesTheNextCreateThatRevision(t *test
 	assert.Equal(t, uint64(next), rev, "the first write after the purge must get the purge sequence")
 }
 
+// Verifies: Q-65.
 func TestAdvanceLeaseRevisions_RefusesWhileALeaseEntryExists(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -91,6 +93,7 @@ func TestAdvanceLeaseRevisions_RefusesWhileALeaseEntryExists(t *testing.T) {
 	assert.Equal(t, before.FirstSeq, leaseStreamState(t, js).FirstSeq, "the stream was purged")
 }
 
+// Verifies: Q-65.
 func TestAdvanceLeaseRevisions_DoesNothingWhenRevisionsAreHighEnough(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -118,6 +121,7 @@ func TestAdvanceLeaseRevisions_DoesNothingWhenRevisionsAreHighEnough(t *testing.
 	assert.Equal(t, before.LastSeq+1, rev)
 }
 
+// Verifies: Q-65.
 func TestAdvanceLeaseRevisions_RefusesWithoutTheBucket(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -128,6 +132,7 @@ func TestAdvanceLeaseRevisions_RefusesWithoutTheBucket(t *testing.T) {
 	require.ErrorIs(t, err, jetstream.ErrBucketNotFound, "the bucket must not be created")
 }
 
+// Verifies: Q-65.
 func TestHoldVolumeLease_RefusesAnotherOwnerUntilReleased(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -152,6 +157,7 @@ func TestHoldVolumeLease_RefusesAnotherOwnerUntilReleased(t *testing.T) {
 	provider.release(t.Context(), lease)
 }
 
+// Verifies: Q-65.
 func TestHoldVolumeLease_FailsWhileANodeHoldsTheLease(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -179,6 +185,7 @@ func heldLease(t *testing.T, leases *volumeLeases, volume string) *volumeLease {
 	return lease
 }
 
+// Verifies: Q-65.
 func TestHoldVolumeLease_RenewsPastTheTTL(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -207,6 +214,7 @@ func TestHoldVolumeLease_RenewsPastTheTTL(t *testing.T) {
 	require.NoError(t, hold.Release(t.Context()))
 }
 
+// Verifies: Q-65.
 func TestHoldVolumeLease_ReleaseReportsALostHold(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -243,6 +251,7 @@ func TestHoldVolumeLease_ReleaseReportsALostHold(t *testing.T) {
 	require.ErrorIs(t, hold.Release(t.Context()), ErrLeaseStoreUnavailable, "load must learn that its hold did not last")
 }
 
+// Verifies: Q-65.
 func TestHoldVolumeLease_WriteDeadlineEndsBeforeTheLease(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)

@@ -15,6 +15,7 @@ import (
 
 // A qemunbd node stops the dump before it connects to the cluster: the
 // config names an unreachable NATS host, and no backup directory appears.
+// Verifies: Q-65.
 func TestRunEBSDump_RefusesAnotherProviderBeforeConnecting(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "spinifex.toml")
 	body := `
@@ -54,6 +55,7 @@ provider = "qemunbd"
 	assert.NoFileExists(t, filepath.Join(dir, ebsdump.LockName), "load took the directory lock before the provider check")
 }
 
+// Verifies: Q-41.
 func TestPrintEBSDump(t *testing.T) {
 	res := &ebsdump.DumpResult{Volumes: 2, Objects: 10, Bytes: 1000, Copied: 3, CopiedBytes: 300, Unnamed: 1, UnnamedBytes: 50}
 	for _, tc := range []struct {
@@ -76,6 +78,7 @@ func TestPrintEBSDump(t *testing.T) {
 	assert.Equal(t, "Dumped 1 volumes, 0 objects (0 bytes); copied 0 objects (0 bytes).\n", out.String())
 }
 
+// Verifies: Q-41.
 func TestPrintEBSLoad(t *testing.T) {
 	res := &ebsdump.LoadResult{
 		AdvanceTo: 127,

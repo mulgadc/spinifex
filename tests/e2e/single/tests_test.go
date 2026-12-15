@@ -179,16 +179,16 @@ func TestAttachToStopped(t *testing.T) {
 	runAttachToStopped(t, requireSingleNodeFixture(t))
 }
 
-// TestRestoredVolumeAttach attaches a volume whose map heads are above every
-// lease revision the cluster has issued, as a volume restored into a rebuilt
-// cluster is, and requires the instance to start.
+// TestRestoredVolumeAttach attaches a volume with map heads above every lease
+// revision issued, as after a restore into a rebuilt cluster, and requires the
+// instance to start. Verifies: Q-41.
 func TestRestoredVolumeAttach(t *testing.T) {
 	runRestoredVolumeAttach(t, requireSingleNodeFixture(t))
 }
 
 // TestEBSLoadRestoresClobberedVolume dumps a volume, overwrites its data from
 // the guest, loads the dump back on the same node, and requires the guest to
-// read the dumped data.
+// read the dumped data. Verifies: Q-41.
 func TestEBSLoadRestoresClobberedVolume(t *testing.T) {
 	runEBSLoadRestoresClobberedVolume(t, requireSingleNodeFixture(t))
 }

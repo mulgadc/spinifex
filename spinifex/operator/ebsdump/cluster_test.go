@@ -20,6 +20,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock/dirty"
 )
 
+// Verifies: Q-65.
 func TestKVMarkers_ReadsLeaseAndDirtyEntries(t *testing.T) {
 	_, nc, js := testutil.StartTestJetStream(t)
 	ctx := context.Background()
@@ -64,6 +65,7 @@ func TestKVMarkers_ReadsLeaseAndDirtyEntries(t *testing.T) {
 	assert.ErrorContains(t, err, "cannot be a KV key")
 }
 
+// Verifies: Q-41.
 func TestKVAccounts_ReadsTheExistingBucketOnly(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	ctx := context.Background()
@@ -128,6 +130,7 @@ func newFileVolume(t *testing.T, root, name, snapshotID string, key *masterkey.K
 	return vb
 }
 
+// Verifies: Q-66.
 func TestViperblockChain_FollowsSnapshotsAndInheritedLayers(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("encrypted=%v", encrypted), func(t *testing.T) {

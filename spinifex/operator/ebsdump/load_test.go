@@ -264,6 +264,7 @@ func (lf *loadFixture) nextLeaseRevision(t *testing.T) uint64 {
 	return rev
 }
 
+// Verifies: Q-41.
 func TestLoad_RoundTripIntoAnEmptyCluster(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedClone(t)
@@ -289,6 +290,7 @@ func TestLoad_RoundTripIntoAnEmptyCluster(t *testing.T) {
 	assert.Equal(t, []string{"snap-a"}, list)
 }
 
+// Verifies: ADR-0003:S7.
 func TestLoad_DependencyPrefixIsAddOnly(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedClone(t)
@@ -314,6 +316,7 @@ func TestLoad_DependencyPrefixIsAddOnly(t *testing.T) {
 	}
 }
 
+// Verifies: Q-66.
 func TestLoad_ReportsADependencyVolumeWithNoRecord(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedClone(t)
@@ -331,6 +334,7 @@ func TestLoad_ReportsADependencyVolumeWithNoRecord(t *testing.T) {
 
 // A source volume restored after its clone must still protect the snapshot
 // that the clone reads, so DeleteVolume refuses it.
+// Verifies: Q-66.
 func TestLoad_SourceRestoredInALaterLoadIsIndexed(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedClone(t)
@@ -356,6 +360,7 @@ func TestLoad_SourceRestoredInALaterLoadIsIndexed(t *testing.T) {
 	assert.Equal(t, []string{"snap-a"}, list)
 }
 
+// Verifies: Q-41.
 func TestLoad_ClobberMakesThePrefixEqualToTheBackup(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -385,6 +390,7 @@ func TestLoad_ClobberMakesThePrefixEqualToTheBackup(t *testing.T) {
 	assert.True(t, lf.heldVolume("vol-a").released)
 }
 
+// Verifies: Q-65.
 func TestLoad_RefusesAnotherProviderBeforeAnyReadOrWrite(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -407,6 +413,7 @@ func TestLoad_RefusesAnotherProviderBeforeAnyReadOrWrite(t *testing.T) {
 	assert.Empty(t, lf.dst.written())
 }
 
+// Verifies: Q-65.
 func TestLoad_RefusesEachExistingVolumeThatIsNotClosed(t *testing.T) {
 	lf := newLoadFixture(t)
 	for _, id := range []string{"vol-attached", "vol-leased", "vol-dirty", "vol-closed"} {
@@ -433,6 +440,7 @@ func TestLoad_RefusesEachExistingVolumeThatIsNotClosed(t *testing.T) {
 	assert.Equal(t, uint64(1), lf.nextLeaseRevision(t), "pass 1 must not advance the lease stream")
 }
 
+// Verifies: Q-65.
 func TestLoad_RefusesAnAccountThatDoesNotMatch(t *testing.T) {
 	cases := map[string]statusAccounts{
 		"absent":     {},
@@ -454,6 +462,7 @@ func TestLoad_RefusesAnAccountThatDoesNotMatch(t *testing.T) {
 	}
 }
 
+// Verifies: Q-41.
 func TestLoad_RefusesAChangedBlob(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -471,6 +480,7 @@ func TestLoad_RefusesAChangedBlob(t *testing.T) {
 	assert.Empty(t, lf.dst.written())
 }
 
+// Verifies: Q-65.
 func TestLoad_RefusesABackedUpRecordThatIsNotClosed(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -499,6 +509,7 @@ func TestLoad_RefusesABackedUpRecordThatIsNotClosed(t *testing.T) {
 
 // A damaged snapshot record outside the selected dependencies does not stop
 // a filtered load.
+// Verifies: Q-41.
 func TestLoad_FilteredLoadSkipsAnUnrelatedSnapshotRecord(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedClone(t)
@@ -523,6 +534,7 @@ func TestLoad_FilteredLoadSkipsAnUnrelatedSnapshotRecord(t *testing.T) {
 	require.ErrorContains(t, err, key, "a load that needs the snapshot record must refuse its damaged blob")
 }
 
+// Verifies: Q-65.
 func TestLoad_RefusesAnEncryptedVolumeWithAnotherKey(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.key = newMasterKey(t)
@@ -540,6 +552,7 @@ func TestLoad_RefusesAnEncryptedVolumeWithAnotherKey(t *testing.T) {
 	assert.Empty(t, lf.dst.written())
 }
 
+// Verifies: Q-66, ADR-0003:S7.
 func TestLoad_RefusesAReplaceThatWouldDeleteSnapshotData(t *testing.T) {
 	cases := map[string]func(lf *loadFixture){
 		"snapshot taken after the dump": func(lf *loadFixture) {
@@ -579,6 +592,7 @@ func TestLoad_RefusesAReplaceThatWouldDeleteSnapshotData(t *testing.T) {
 	}
 }
 
+// Verifies: Q-66.
 func TestLoad_SnapshotInTheBackupAllowsTheReplace(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedClone(t)
@@ -590,6 +604,7 @@ func TestLoad_SnapshotInTheBackupAllowsTheReplace(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Verifies: Q-65.
 func TestLoad_AttachBeforeTheHoldStopsBeforeAnyWrite(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -606,6 +621,7 @@ func TestLoad_AttachBeforeTheHoldStopsBeforeAnyWrite(t *testing.T) {
 	assert.Equal(t, "i-1", volumeRecord(t, lf.dst, "vol-a").AttachedInstance)
 }
 
+// Verifies: Q-65.
 func TestLoad_AttachAfterTheHoldKeepsTheRecord(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -627,6 +643,7 @@ func TestLoad_AttachAfterTheHoldKeepsTheRecord(t *testing.T) {
 	assert.Equal(t, "chunk of vol-a", body(t, lf.dst, "vol-a/"+chunkA1))
 }
 
+// Verifies: Q-65.
 func TestLoad_LostHoldStopsTheWrites(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -645,6 +662,7 @@ func TestLoad_LostHoldStopsTheWrites(t *testing.T) {
 	assert.Equal(t, "config written after the dump", body(t, lf.dst, "vol-a/config.json"))
 }
 
+// Verifies: Q-65.
 func TestLoad_AdvancesTheLeaseStreamBeforeItHoldsALease(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.realHold = true
@@ -665,6 +683,7 @@ func TestLoad_AdvancesTheLeaseStreamBeforeItHoldsALease(t *testing.T) {
 	assert.Equal(t, "chunk of vol-a", body(t, lf.dst, "vol-a/"+chunkA1))
 }
 
+// Verifies: Q-65.
 func TestLoad_RefusesToAdvanceWhileAVolumeIsOpen(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -683,6 +702,7 @@ func TestLoad_RefusesToAdvanceWhileAVolumeIsOpen(t *testing.T) {
 	assert.NoError(t, err, "the open volume must keep its lease")
 }
 
+// Verifies: ADR-0003:S7.
 func TestLoad_DryRunWritesNothing(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -701,6 +721,7 @@ func TestLoad_DryRunWritesNothing(t *testing.T) {
 	assert.Equal(t, uint64(1), lf.nextLeaseRevision(t))
 }
 
+// Verifies: Q-41.
 func TestLoad_IsBlockedWhileTheDirectoryIsLocked(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedVolume(t, "vol-a")
@@ -731,6 +752,7 @@ func stateOf(t *testing.T, blob string) viperblock.VBState {
 	return s
 }
 
+// Verifies: Q-65.
 func TestLoad_ClobberOfAnEncryptedVolumeKeepsTheCounters(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.key = newMasterKey(t)
@@ -762,6 +784,7 @@ func TestLoad_ClobberOfAnEncryptedVolumeKeepsTheCounters(t *testing.T) {
 
 // A target config.json that does not authenticate stops the load before it
 // writes any object, also under the dependency prefixes.
+// Verifies: Q-65.
 func TestLoad_TamperedTargetConfigStopsBeforeAnyWrite(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.key = newMasterKey(t)
@@ -791,6 +814,7 @@ func TestLoad_TamperedTargetConfigStopsBeforeAnyWrite(t *testing.T) {
 
 // A failed snapshot index write stops the load before it publishes any
 // volume or snapshot record.
+// Verifies: Q-66.
 func TestLoad_FailedIndexWriteStopsBeforeAnyRecord(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.seedClone(t)

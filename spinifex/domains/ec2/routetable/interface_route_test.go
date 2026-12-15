@@ -234,6 +234,33 @@ func TestReplaceRoute_ToAndFromInterface(t *testing.T) {
 	assert.Equal(t, "igw-test1", r.GatewayId)
 }
 
+// An interface route at a subnet CIDR keeps its target: a gateway or Transit
+// Gateway target there is refused as CreateRoute refuses it.
+func TestReplaceRoute_SubnetCIDRInterfaceRouteKeepsItsTarget(t *testing.T) {
+	t.Parallel()
+	f := eniService(t)
+	svc, rtbID := f.svc, f.rtbID
+	svc.SetTransitGatewayLookup(&fakeTGWs{routable: map[string]bool{testTGW + "/vpc-test1": true}}, (&fakeAdmission{ok: true}).admit)
+	require.NoError(t, createENIRoute(svc, rtbID, "10.0.11.0/24", testENI))
+
+	const inside = "The destination CIDR block 10.0.11.0/24 is equal to or more specific than one of this VPC's CIDR blocks. This route can target only an interface or an instance."
+	for _, in := range []*ec2.ReplaceRouteInput{{GatewayId: aws.String("igw-test1")}, {TransitGatewayId: aws.String(testTGW)}} {
+		in.RouteTableId, in.DestinationCidrBlock = aws.String(rtbID), aws.String("10.0.11.0/24")
+		_, err := svc.ReplaceRoute(t.Context(), in, testAccountID)
+		testutil.RequireAWSError(t, err, awserrors.ErrorInvalidParameterValue, inside)
+	}
+	r := storedRoute(t, svc, rtbID, "10.0.11.0/24")
+	assert.Equal(t, testENI, r.NetworkInterfaceId)
+	assert.Empty(t, r.GatewayId)
+	assert.Empty(t, r.TransitGatewayId)
+
+	_, err := svc.ReplaceRoute(t.Context(), &ec2.ReplaceRouteInput{
+		RouteTableId: aws.String(rtbID), DestinationCidrBlock: aws.String("10.0.11.0/24"), NetworkInterfaceId: aws.String(otherENI),
+	}, testAccountID)
+	require.NoError(t, err)
+	assert.Equal(t, otherENI, storedRoute(t, svc, rtbID, "10.0.11.0/24").NetworkInterfaceId)
+}
+
 // The state follows the appliance: blackhole while the interface is detached,
 // active while its instance runs, blackhole while it is stopped or once the
 // interface is gone. The instance shows while attached, also when stopped.

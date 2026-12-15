@@ -1154,6 +1154,12 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
+	// An interface route at a subnet CIDR cannot take another target.
+	if replacement.NetworkInterfaceId == "" {
+		if err := checkRouteOutsideVPC(record, destCidr); err != nil {
+			return nil, err
+		}
+	}
 	canonical, err := canonicalDestination(destCidr)
 	if err != nil {
 		return nil, err

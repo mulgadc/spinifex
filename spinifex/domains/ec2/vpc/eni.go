@@ -604,7 +604,7 @@ func (s *VPCServiceImpl) admitSourceDestCheckDisable(ctx context.Context) (func(
 // isRequesterManaged reports an interface a Spinifex service manages for the
 // customer, which the customer may not change the check of.
 func isRequesterManaged(record *ENIRecord) bool {
-	return record.Tags["spinifex:managed-by"] != ""
+	return record.Tags[tags.ManagedByKey] != ""
 }
 
 var describeNetworkInterfacesPaging = paging.EC2{

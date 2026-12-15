@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/service/s3"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 )
 
@@ -159,11 +162,39 @@ type BackupService struct {
 	// Now stands in for time.Now in tests, so a backup's object key is
 	// deterministic.
 	Now func() time.Time
+
+	// bucketOwner is the account that must own backupBucket. Any account can
+	// create a bucket with that name, and the platform key writes any bucket.
+	bucketOwner string
 }
 
 // NewBackupService constructs a BackupService over its dependencies.
 func NewBackupService(appliance applianceDSNResolver, backend AccountGranter, store objectstore.ObjectStore, dumper PgDumper) *BackupService {
-	return &BackupService{Appliance: appliance, Backend: backend, Store: store, Dumper: dumper, Now: time.Now}
+	return &BackupService{
+		Appliance:   appliance,
+		Backend:     backend,
+		Store:       store,
+		Dumper:      dumper,
+		Now:         time.Now,
+		bucketOwner: awsidentifiers.GlobalAccountID,
+	}
+}
+
+// requireBackupBucket proves that bucketOwner owns backupBucket. Predastore
+// enforces the expected owner on a listing, not yet on object reads and writes.
+func (s *BackupService) requireBackupBucket(ctx context.Context) error {
+	_, err := s.Store.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:              aws.String(backupBucket),
+		MaxKeys:             aws.Int64(1),
+		ExpectedBucketOwner: aws.String(s.bucketOwner),
+	})
+	if err == nil {
+		return nil
+	}
+	if aerr, ok := errors.AsType[awserr.Error](err); ok && aerr.Code() == awserrors.ErrorAccessDenied {
+		return awserrors.Errorf(awserrors.ErrorAccessDenied, "ochrevector: backup bucket %s is not owned by account %s", backupBucket, s.bucketOwner)
+	}
+	return awserrors.Errorf(awserrors.ErrorServerInternal, "ochrevector: cannot confirm the owner of backup bucket %s: %v", backupBucket, err)
 }
 
 // backupObjectKey scopes a backup object under accountID's own key prefix,
@@ -180,6 +211,16 @@ func (s *BackupService) Backup(ctx context.Context, req *BackupAccountRequest, _
 	if err := validateAccountID(accountID); err != nil {
 		return nil, err
 	}
+	if s.bucketOwner == "" {
+		return nil, errors.New("ochrevector: backup bucket owner is not set")
+	}
+	if err := s.Store.EnsureBucket(ctx, backupBucket); err != nil {
+		return nil, fmt.Errorf("ochrevector: ensure backup bucket: %w", err)
+	}
+	if err := s.requireBackupBucket(ctx); err != nil {
+		return nil, err
+	}
+
 	dsn, err := s.Appliance.dsn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("ochrevector: resolve appliance dsn for backup: %w", err)
@@ -210,17 +251,14 @@ func (s *BackupService) Backup(ctx context.Context, req *BackupAccountRequest, _
 		return nil, fmt.Errorf("ochrevector: rewind backup temp file: %w", err)
 	}
 
-	if err := s.Store.EnsureBucket(ctx, backupBucket); err != nil {
-		return nil, fmt.Errorf("ochrevector: ensure backup bucket: %w", err)
-	}
-
 	key := backupObjectKey(accountID, s.Now())
 	if _, err := s.Store.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(backupBucket),
-		Key:           aws.String(key),
-		Body:          tmp,
-		ContentLength: aws.Int64(size),
-		ContentType:   aws.String("application/gzip"),
+		Bucket:              aws.String(backupBucket),
+		Key:                 aws.String(key),
+		Body:                tmp,
+		ContentLength:       aws.Int64(size),
+		ContentType:         aws.String("application/gzip"),
+		ExpectedBucketOwner: aws.String(s.bucketOwner),
 	}); err != nil {
 		return nil, fmt.Errorf("ochrevector: upload backup object %s: %w", key, err)
 	}
@@ -248,12 +286,23 @@ func (s *BackupService) Restore(ctx context.Context, req *RestoreAccountRequest,
 		return nil, fmt.Errorf("ochrevector: object key %s does not belong to account %s", req.ObjectKey, accountID)
 	}
 
+	if s.bucketOwner == "" {
+		return nil, errors.New("ochrevector: backup bucket owner is not set")
+	}
+	if err := s.requireBackupBucket(ctx); err != nil {
+		return nil, err
+	}
+
 	dsn, err := s.Appliance.dsn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("ochrevector: resolve appliance dsn for restore: %w", err)
 	}
 
-	out, err := s.Store.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(backupBucket), Key: aws.String(req.ObjectKey)})
+	out, err := s.Store.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:              aws.String(backupBucket),
+		Key:                 aws.String(req.ObjectKey),
+		ExpectedBucketOwner: aws.String(s.bucketOwner),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("ochrevector: fetch backup object %s: %w", req.ObjectKey, err)
 	}

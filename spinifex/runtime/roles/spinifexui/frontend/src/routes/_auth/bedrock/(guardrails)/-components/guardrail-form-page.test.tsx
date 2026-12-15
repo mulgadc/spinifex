@@ -1,4 +1,5 @@
-import { screen } from "@testing-library/react"
+import { CreateGuardrailCommand } from "@aws-sdk/client-bedrock"
+import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
 
@@ -51,6 +52,16 @@ async function fillRequired(user: ReturnType<typeof userEvent.setup>) {
     screen.getByLabelText("Blocked output message"),
     "Blocked output.",
   )
+}
+
+// Paste keeps the input to one event, so the test stays fast on a loaded host.
+async function pasteInto(
+  user: ReturnType<typeof userEvent.setup>,
+  element: HTMLElement,
+  value: string,
+) {
+  await user.click(element)
+  await user.paste(value)
 }
 
 const EDIT_DEFAULTS: GuardrailFormData = {
@@ -150,11 +161,18 @@ describe("GuardrailFormPage create mode", () => {
 
   it("sends only supported settings for a word and an anonymized PII entity", async () => {
     const user = userEvent.setup()
-    renderCreate()
+    const onClose = renderCreate()
 
-    await fillRequired(user)
+    await pasteInto(user, screen.getByLabelText("Name"), "gr")
+    await pasteInto(user, screen.getByLabelText("Blocked input message"), "in")
+    await pasteInto(
+      user,
+      screen.getByLabelText("Blocked output message"),
+      "out",
+    )
     await user.click(screen.getByRole("button", { name: "Add word" }))
-    await user.type(
+    await pasteInto(
+      user,
       screen.getByPlaceholderText("Blocked word or phrase"),
       "forbiddenword",
     )
@@ -163,13 +181,22 @@ describe("GuardrailFormPage create mode", () => {
     await user.click(await screen.findByRole("option", { name: "ANONYMIZE" }))
     await user.click(screen.getByRole("button", { name: "Create Guardrail" }))
 
-    await screen.findByRole("button", { name: "Create Guardrail" })
-    const input = mockSend.mock.calls.at(-1)?.[0].input
-    expect(input.wordPolicyConfig).toStrictEqual({
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledWith("gr-new")
+    })
+    const command = mockSend.mock.calls
+      .map((call): unknown => call[0])
+      .findLast(
+        (sent): sent is CreateGuardrailCommand =>
+          sent instanceof CreateGuardrailCommand,
+      )
+    expect(command).toBeDefined()
+    const input = command?.input
+    expect(input?.wordPolicyConfig).toStrictEqual({
       wordsConfig: [{ text: "forbiddenword" }],
     })
     expect(
-      input.sensitiveInformationPolicyConfig.piiEntitiesConfig,
+      input?.sensitiveInformationPolicyConfig?.piiEntitiesConfig,
     ).toStrictEqual([{ type: "EMAIL", action: "ANONYMIZE" }])
     expectOnlySupportedSettingsSent()
   })

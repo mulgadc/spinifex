@@ -26,10 +26,13 @@ const (
 const KVBucket = "lambda-event-source-mappings"
 
 // Mapping states this build records. A mapping is Enabled from creation and
-// Deleting from the delete request until its poller has stopped.
+// Deleting from the delete request until its poller has stopped. A paused
+// mapping is Disabling until its poller and SQS calls have ended, then Disabled.
 const (
-	StateEnabled  = "Enabled"
-	StateDeleting = "Deleting"
+	StateEnabled   = "Enabled"
+	StateDisabling = "Disabling"
+	StateDisabled  = "Disabled"
+	StateDeleting  = "Deleting"
 )
 
 // ReasonUserInitiated is the transition reason of a state the caller asked for.

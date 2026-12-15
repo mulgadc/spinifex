@@ -1,0 +1,436 @@
+//go:build lambdatestlink
+
+// test-link internals.
+//
+//test:in-package — the poller's reconcile pass and worker set are unexported
+package awsgw
+
+import (
+	"context"
+	"crypto/md5" //nolint:gosec // SQS defines MD5OfBody.
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/request"
+	"github.com/aws/aws-sdk-go/service/sqs"
+	"github.com/aws/aws-sdk-go/service/sqs/sqsiface"
+	"github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/lambda/eventsource"
+	"github.com/mulgadc/spinifex/spinifex/domains/sqs/message"
+	"github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
+	"github.com/stretchr/testify/require"
+)
+
+// relayQueue sends the poller's receive and delete calls through a real
+// relay, one delete per batch entry as the gateway's DeleteMessageBatch does.
+// The test plays the SQS worker with Take and Complete.
+type relayQueue struct {
+	sqsiface.SQSAPI
+	r *relay.Relay
+}
+
+func (q relayQueue) ReceiveMessageWithContext(ctx aws.Context, in *sqs.ReceiveMessageInput, _ ...request.Option) (*sqs.ReceiveMessageOutput, error) {
+	n := int(aws.Int64Value(in.MaxNumberOfMessages))
+	got, err := q.r.Receive(ctx, message.ReceiveInput{Account: "123456789012", Region: "ap-southeast-2", Queue: "in", MaxNumberOfMessages: &n})
+	if err != nil {
+		return nil, err
+	}
+	out := &sqs.ReceiveMessageOutput{}
+	for _, m := range got {
+		out.Messages = append(out.Messages, &sqs.Message{
+			MessageId: aws.String(m.MessageID), ReceiptHandle: aws.String(m.ReceiptHandle), Body: aws.String(string(m.Body)),
+		})
+	}
+	return out, nil
+}
+
+func (q relayQueue) DeleteMessageBatchWithContext(ctx aws.Context, in *sqs.DeleteMessageBatchInput, _ ...request.Option) (*sqs.DeleteMessageBatchOutput, error) {
+	out := &sqs.DeleteMessageBatchOutput{}
+	for _, e := range in.Entries {
+		err := q.r.Delete(ctx, message.DeleteInput{Account: "123456789012", Region: "ap-southeast-2", Queue: "in", ReceiptHandle: aws.StringValue(e.ReceiptHandle)})
+		if err != nil {
+			out.Failed = append(out.Failed, &sqs.BatchResultErrorEntry{Id: e.Id, Code: aws.String("ServiceUnavailable"), SenderFault: aws.Bool(false)})
+			continue
+		}
+		out.Successful = append(out.Successful, &sqs.DeleteMessageBatchResultEntry{Id: e.Id})
+	}
+	return out, nil
+}
+
+var sqsWorker = relay.Taker{InstanceID: "i-0abc12345def67890", Generation: 1, ClaimID: "claim-0001"}
+
+// newRelayESM is a poller whose SQS calls go through a relay with a present worker.
+func newRelayESM(t *testing.T, rl *relay.Relay, inv *esmInvokes) (*esmRuntime, *eventsource.Store) {
+	t.Helper()
+	r, store, _ := newTestESM(t, &esmQueue{}, inv)
+	r.queue = func(*credentials.Credentials) sqsiface.SQSAPI { return relayQueue{r: rl} }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rl.Take(ctx, sqsWorker, 1, 1)
+	return r, store
+}
+
+// takeWork waits for the poller's next relayed call and takes it.
+func takeWork(t *testing.T, rl *relay.Relay) relay.Work {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got := rl.Take(ctx, sqsWorker, 1, 1<<20)
+	require.Len(t, got, 1, "the poller made no relayed call")
+	return got[0]
+}
+
+func complete(t *testing.T, rl *relay.Relay, w relay.Work, output string) relay.Outcome {
+	t.Helper()
+	out, err := rl.Complete(sqsWorker, w.ID, relay.Result{Output: json.RawMessage(output)})
+	require.NoError(t, err)
+	return out
+}
+
+// receivedOutput is the worker's answer to a receive that returns ids.
+func receivedOutput(t *testing.T, ids ...string) string {
+	t.Helper()
+	now := time.Now().UTC()
+	var out []map[string]any
+	for _, id := range ids {
+		body := "body-" + id
+		sum := md5.Sum([]byte(body)) //nolint:gosec // SQS defines MD5OfBody.
+		out = append(out, map[string]any{
+			"MessageID": id, "ReceiptHandle": "rh-" + id, "Body": []byte(body), "MD5OfBody": hex.EncodeToString(sum[:]),
+			"SenderID": "AIDAEXAMPLE", "SentAt": now, "ReceiveCount": 1, "FirstReceive": now, "Deadline": now.Add(time.Minute),
+		})
+	}
+	b, err := json.Marshal(out)
+	require.NoError(t, err)
+	return string(b)
+}
+
+func setState(t *testing.T, store *eventsource.Store, id, state string) {
+	t.Helper()
+	m, rev, err := store.Get(t.Context(), id)
+	require.NoError(t, err)
+	m.State = state
+	_, err = store.Update(t.Context(), m, rev)
+	require.NoError(t, err)
+}
+
+func mappingState(t *testing.T, store *eventsource.Store, id string) eventsource.Mapping {
+	t.Helper()
+	m, _, err := store.Get(t.Context(), id)
+	require.NoError(t, err)
+	return m
+}
+
+func formatMapping(id string, format int) eventsource.Mapping {
+	m := esmMapping(id)
+	m.FormatVersion = format
+	return m
+}
+
+func joinWorker(t *testing.T, w *esmWorker) {
+	t.Helper()
+	select {
+	case <-w.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker did not stop")
+	}
+}
+
+func formats(t *testing.T, run func(t *testing.T, format int)) {
+	for _, format := range []int{eventsource.FormatVersion, eventsource.FormatPartialBatch} {
+		t.Run(fmt.Sprintf("format %d", format), func(t *testing.T) { run(t, format) })
+	}
+}
+
+// A pause lets the receive the SQS worker had taken finish with its result.
+// The returned batch is not invoked, and Disabled follows the result.
+func TestESM_DisableWaitsForTheTakenReceive(t *testing.T) {
+	formats(t, func(t *testing.T, format int) {
+		rl := &relay.Relay{PollerStale: time.Hour}
+		inv := &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"}}
+		r, store := newRelayESM(t, rl, inv)
+		ctx := t.Context()
+		workers := map[string]*esmWorker{}
+		r.reconcile(ctx, workers)
+
+		require.NoError(t, store.Create(ctx, formatMapping("u1", format)))
+		r.reconcile(ctx, workers)
+		w := workers["u1"]
+		require.NotNil(t, w)
+		receive := takeWork(t, rl)
+		require.Equal(t, relay.OpReceiveMessage, receive.Op)
+
+		setState(t, store, "u1", eventsource.StateDisabling)
+		r.reconcile(ctx, workers)
+		require.False(t, w.joined(), "the paused worker still waits for its accepted receive")
+		r.reconcile(ctx, workers)
+		m := mappingState(t, store, "u1")
+		require.Equal(t, eventsource.StateDisabling, m.State)
+		require.Equal(t, eventsource.ReasonUserInitiated, m.StateTransitionReason)
+
+		require.Equal(t, relay.Delivered, complete(t, rl, receive, receivedOutput(t, "m1", "m2")))
+		joinWorker(t, w)
+		require.Zero(t, inv.count(), "a batch returned after the pause is not invoked")
+		r.reconcile(ctx, workers)
+		m = mappingState(t, store, "u1")
+		require.Equal(t, eventsource.StateDisabled, m.State)
+		require.Equal(t, eventsource.ReasonUserInitiated, m.StateTransitionReason)
+		require.Equal(t, format, m.FormatVersion)
+		require.Equal(t, int64(10), m.BatchSize)
+		require.Empty(t, workers)
+
+		r.reconcile(ctx, workers)
+		require.Empty(t, workers, "a Disabled mapping starts no worker")
+		poll, stop := context.WithCancel(context.Background())
+		stop()
+		require.Empty(t, rl.Take(poll, sqsWorker, 1, 1<<20), "no SQS call follows Disabled")
+	})
+}
+
+// When the relay deadline ends the paused worker's wait for a taken receive,
+// the mapping stays Disabling until the SQS worker posts that receive's result.
+func TestESM_ReceiveTimeoutHoldsDisablingUntilItsResult(t *testing.T) {
+	rl := &relay.Relay{PollerStale: time.Hour, CallLimit: 200 * time.Millisecond}
+	r, store := newRelayESM(t, rl, &esmInvokes{})
+	ctx := t.Context()
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.NoError(t, store.Create(ctx, formatMapping("u6", eventsource.FormatPartialBatch)))
+	r.reconcile(ctx, workers)
+	w := workers["u6"]
+	receive := takeWork(t, rl)
+	setState(t, store, "u6", eventsource.StateDisabling)
+	r.reconcile(ctx, workers)
+	joinWorker(t, w)
+	r.reconcile(ctx, workers)
+	m := mappingState(t, store, "u6")
+	require.Equal(t, eventsource.StateDisabling, m.State, "the taken receive has no result yet")
+	require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
+
+	require.Equal(t, relay.CallerGone, complete(t, rl, receive, "[]"))
+	r.reconcile(ctx, workers)
+	m = mappingState(t, store, "u6")
+	require.Equal(t, eventsource.StateDisabled, m.State)
+	require.Equal(t, eventsource.ReasonUserInitiated, m.StateTransitionReason)
+}
+
+// A worker does not start its next SQS call while an earlier relayed call
+// has no result, here a receipt delete whose caller timed out.
+func TestESM_NextReceiveWaitsForEarlierWork(t *testing.T) {
+	rl := &relay.Relay{PollerStale: time.Hour, CallLimit: 200 * time.Millisecond}
+	r, store := newRelayESM(t, rl, &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"}})
+	ctx := t.Context()
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.NoError(t, store.Create(ctx, formatMapping("u7", eventsource.FormatVersion)))
+	r.reconcile(ctx, workers)
+	w := workers["u7"]
+	require.Equal(t, relay.Delivered, complete(t, rl, takeWork(t, rl), receivedOutput(t, "m1")))
+	del := takeWork(t, rl)
+	require.Equal(t, relay.OpDeleteMessage, del.Op)
+
+	idle, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	require.Empty(t, rl.Take(idle, sqsWorker, 1, 1<<20), "no call starts while the delete has no result")
+	require.False(t, w.ctl.track.Settled())
+
+	require.Equal(t, relay.CallerGone, complete(t, rl, del, "{}"))
+	require.Equal(t, relay.OpReceiveMessage, takeWork(t, rl).Op, "the next receive follows the delete's result")
+}
+
+// A batch invoked before the disable finishes, and its receipt deletes, one
+// per entry, settle before Disabled. No later event is invoked.
+func TestESM_DisableWaitsForTheBatchDeletes(t *testing.T) {
+	formats(t, func(t *testing.T, format int) {
+		rl := &relay.Relay{PollerStale: time.Hour}
+		inv := &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST", Payload: []byte(`{}`)},
+			started: make(chan struct{}), release: make(chan struct{})}
+		started := inv.started
+		r, store := newRelayESM(t, rl, inv)
+		ctx := t.Context()
+		workers := map[string]*esmWorker{}
+		r.reconcile(ctx, workers)
+		require.NoError(t, store.Create(ctx, formatMapping("u2", format)))
+		r.reconcile(ctx, workers)
+		w := workers["u2"]
+
+		require.Equal(t, relay.Delivered, complete(t, rl, takeWork(t, rl), receivedOutput(t, "m1", "m2")))
+		<-started
+		setState(t, store, "u2", eventsource.StateDisabling)
+		r.reconcile(ctx, workers)
+		close(inv.release)
+
+		for _, handle := range []string{"rh-m1", "rh-m2"} {
+			del := takeWork(t, rl)
+			require.Equal(t, relay.OpDeleteMessage, del.Op)
+			require.Contains(t, string(del.Input), handle)
+			r.reconcile(ctx, workers)
+			require.Equal(t, eventsource.StateDisabling, mappingState(t, store, "u2").State, "a receipt delete is outstanding")
+			require.Equal(t, relay.Delivered, complete(t, rl, del, "{}"))
+		}
+		joinWorker(t, w)
+		r.reconcile(ctx, workers)
+		require.Equal(t, eventsource.StateDisabled, mappingState(t, store, "u2").State)
+		require.Equal(t, 1, inv.count())
+	})
+}
+
+// An invocation whose outcome is unknown deletes nothing, and the stop still
+// completes once the worker joins.
+func TestESM_DisableAfterAmbiguousInvocationDeletesNothing(t *testing.T) {
+	rl := &relay.Relay{PollerStale: time.Hour}
+	inv := &esmInvokes{err: errors.New("the invocation outcome is unknown"),
+		started: make(chan struct{}), release: make(chan struct{})}
+	started := inv.started
+	r, store := newRelayESM(t, rl, inv)
+	ctx := t.Context()
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.NoError(t, store.Create(ctx, formatMapping("u3", eventsource.FormatPartialBatch)))
+	r.reconcile(ctx, workers)
+	w := workers["u3"]
+	require.Equal(t, relay.Delivered, complete(t, rl, takeWork(t, rl), receivedOutput(t, "m1")))
+	<-started
+	setState(t, store, "u3", eventsource.StateDisabling)
+	r.reconcile(ctx, workers)
+	close(inv.release)
+	joinWorker(t, w)
+	r.reconcile(ctx, workers)
+	require.Equal(t, eventsource.StateDisabled, mappingState(t, store, "u3").State)
+	poll, stop := context.WithCancel(context.Background())
+	stop()
+	require.Empty(t, rl.Take(poll, sqsWorker, 1, 1<<20), "no receipt was deleted")
+}
+
+// Taken work the relay forgets without a result never proves the stop.
+func TestESM_LostRelayCompletionKeepsDisabling(t *testing.T) {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	rl := &relay.Relay{PollerStale: time.Hour, Now: clock, CallLimit: 200 * time.Millisecond}
+	r, store := newRelayESM(t, rl, &esmInvokes{})
+	ctx := t.Context()
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.NoError(t, store.Create(ctx, formatMapping("u4", eventsource.FormatVersion)))
+	r.reconcile(ctx, workers)
+	w := workers["u4"]
+	receive := takeWork(t, rl)
+	setState(t, store, "u4", eventsource.StateDisabling)
+	r.reconcile(ctx, workers)
+	joinWorker(t, w)
+
+	now = receive.Deadline.Add(3 * time.Minute)
+	expire, stopExpire := context.WithCancel(context.Background())
+	stopExpire()
+	_, _ = rl.Send(expire, message.SendInput{})
+	out, err := rl.Complete(sqsWorker, receive.ID, relay.Result{Output: json.RawMessage("[]")})
+	require.NoError(t, err)
+	require.Equal(t, relay.Unknown, out)
+	for range 2 {
+		r.reconcile(ctx, workers)
+	}
+	m := mappingState(t, store, "u4")
+	require.Equal(t, eventsource.StateDisabling, m.State)
+	require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
+}
+
+// A receipt delete whose outcome is unknown keeps the mapping Disabling.
+func TestESM_UncertainReceiptDeleteKeepsDisabling(t *testing.T) {
+	deleted := make(chan struct{})
+	q := &esmQueue{pending: []*sqs.Message{msg("1", "hello")}, deleteErr: errors.New("connection reset")}
+	q.onDelete = func() { close(deleted) }
+	r, store, _ := newTestESM(t, q, &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"}})
+	ctx := t.Context()
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.NoError(t, store.Create(ctx, formatMapping("u5", eventsource.FormatVersion)))
+	r.reconcile(ctx, workers)
+	w := workers["u5"]
+	<-deleted
+	setState(t, store, "u5", eventsource.StateDisabling)
+	r.reconcile(ctx, workers)
+	joinWorker(t, w)
+	r.reconcile(ctx, workers)
+	m := mappingState(t, store, "u5")
+	require.Equal(t, eventsource.StateDisabling, m.State)
+	require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
+}
+
+// Mappings that were Enabled or Disabling when the gateway started may have
+// work from the earlier process, so their stop is never confirmed. A mapping
+// created later and disabled before any worker ran is Disabled at once.
+func TestESM_InheritedMappingsStayDisabling(t *testing.T) {
+	q := &esmQueue{}
+	r, store, _ := newTestESM(t, q, &esmInvokes{})
+	ctx := t.Context()
+	stopping := formatMapping("old-disabling", eventsource.FormatPartialBatch)
+	stopping.State = eventsource.StateDisabling
+	require.NoError(t, store.Create(ctx, stopping))
+	require.NoError(t, store.Create(ctx, formatMapping("old-enabled", eventsource.FormatVersion)))
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.Nil(t, workers["old-disabling"], "a Disabling mapping starts no worker")
+	require.NotNil(t, workers["old-enabled"])
+
+	setState(t, store, "old-enabled", eventsource.StateDisabling)
+	r.reconcile(ctx, workers)
+	joinWorker(t, workers["old-enabled"])
+	require.NoError(t, store.Create(ctx, func() eventsource.Mapping {
+		m := formatMapping("new", eventsource.FormatVersion)
+		m.State = eventsource.StateDisabling
+		return m
+	}()))
+	r.reconcile(ctx, workers)
+	for _, id := range []string{"old-disabling", "old-enabled"} {
+		m := mappingState(t, store, id)
+		require.Equal(t, eventsource.StateDisabling, m.State, id)
+		require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason, id)
+	}
+	require.Equal(t, eventsource.StateDisabled, mappingState(t, store, "new").State)
+
+	setState(t, store, "old-disabling", eventsource.StateDeleting)
+	r.reconcile(ctx, workers)
+	_, _, err := store.Get(ctx, "old-disabling")
+	require.ErrorIs(t, err, eventsource.ErrNotFound, "delete still removes a mapping held Disabling")
+}
+
+// The tracker set on the worker's context reaches the relay through the
+// signed in-process transport and the gateway handler's request context.
+func TestESM_HandlerTransportCarriesTheTracker(t *testing.T) {
+	rl := &relay.Relay{PollerStale: time.Hour}
+	present, stop := context.WithCancel(context.Background())
+	stop()
+	rl.Take(present, sqsWorker, 1, 1)
+	r, _, _ := newTestESM(t, &esmQueue{}, &esmInvokes{})
+	r.queue = nil
+	r.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = rl.Receive(req.Context(), receiveOrdersInput)
+		w.WriteHeader(http.StatusOK)
+	})
+	tr := relay.NewTracker()
+	admitted := tr.Changed()
+	ctx, cancel := context.WithCancel(relay.WithTracker(t.Context(), tr))
+	defer cancel()
+	go func() {
+		_, _ = r.handlerQueue(credentials.NewStaticCredentials("ASIAEXAMPLE", "s", "t")).ReceiveMessageWithContext(ctx,
+			&sqs.ReceiveMessageInput{QueueUrl: aws.String("https://gw.example:9999/123456789012/in")})
+	}()
+	select {
+	case <-admitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the relay never saw the tracker")
+	}
+	require.False(t, tr.Settled())
+	w := takeWork(t, rl)
+	require.Equal(t, relay.Delivered, complete(t, rl, w, "[]"))
+	require.True(t, tr.Settled())
+}
+
+var receiveOrdersInput = message.ReceiveInput{Account: "123456789012", Region: "ap-southeast-2", Queue: "in"}

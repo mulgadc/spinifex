@@ -50,6 +50,8 @@ type esmQueue struct {
 	redeliver bool
 	// onDelete, when set, runs as each delete request arrives.
 	onDelete func()
+	// deleteErr, when set, fails every delete request with an unknown outcome.
+	deleteErr error
 }
 
 func (q *esmQueue) ReceiveMessageWithContext(ctx aws.Context, in *sqs.ReceiveMessageInput, _ ...request.Option) (*sqs.ReceiveMessageOutput, error) {
@@ -84,6 +86,9 @@ func (q *esmQueue) DeleteMessageBatchWithContext(_ aws.Context, in *sqs.DeleteMe
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.deleteErr != nil {
+		return nil, q.deleteErr
+	}
 	q.deletes++
 	for _, e := range in.Entries {
 		q.deleted = append(q.deleted, aws.StringValue(e.ReceiptHandle))

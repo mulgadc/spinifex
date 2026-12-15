@@ -137,6 +137,15 @@ wb_firewall_names() {
     done | grep -q hit
 }
 
+# True when a firewall rule matches on interface groups, which a move can change.
+wb_firewall_groups() {
+    {
+        command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null
+        command -v iptables-save >/dev/null 2>&1 && iptables-save 2>/dev/null
+        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save 2>/dev/null
+    } | grep -qE 'iifgroup|oifgroup|devgroup|--(src|dst)-group'
+}
+
 wb_nm_manages() {
     command -v nmcli >/dev/null 2>&1 || return 1
     systemctl is-active --quiet NetworkManager 2>/dev/null || return 1
@@ -228,6 +237,9 @@ wb_why_not() {
     fi
     if wb_firewall_names "$WB_BRIDGE"; then
         echo "a firewall rule names $WB_BRIDGE, and it would start to match the uplink traffic"; return 1
+    fi
+    if wb_firewall_groups; then
+        echo "a firewall rule matches on interface groups, and $WB_BRIDGE may be in a different group from $nic"; return 1
     fi
     local cloud
     if cloud=$(wb_cloud_vendor); then

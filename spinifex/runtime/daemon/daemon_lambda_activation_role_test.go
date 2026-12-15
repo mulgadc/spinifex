@@ -61,10 +61,9 @@ func storeFunction(t *testing.T, client lambdafunction.Client, name, role string
 	require.NoError(t, err)
 }
 
-// The tagged daemon's serving start admits Pending functions through the
-// execution role check and runs the activation loop itself: while IAM cannot
-// be read a function stays Pending, a lost role fails the function, and a
-// trusted role activates, all as the Lambda API reports them.
+// The tagged serving start runs the activation loop with the role check: the
+// Lambda API shows Pending while IAM is unreadable, Failed for a lost role,
+// and Active for a trusted role.
 func TestLambdaTestLinkActivation_ExecutionRoleThroughTheTaggedComposition(t *testing.T) {
 	if runtime.GOARCH != "amd64" {
 		t.Skip("the test link supports only amd64")

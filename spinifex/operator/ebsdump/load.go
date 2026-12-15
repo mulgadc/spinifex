@@ -87,9 +87,12 @@ type loadTarget struct {
 	recordKey string
 	record    Object
 	// etag is the target record's ETag in pass 1, or "" when it had none.
-	etag   string
-	hold   Hold
-	result *LoadedVolume
+	etag string
+	hold Hold
+	// mergedConfig is the restored config.json with the target's counters
+	// merged in, or nil when the load writes the backup's config.json.
+	mergedConfig []byte
+	result       *LoadedVolume
 }
 
 // snapshotRecord is a snapshot record in the backup that a load writes.
@@ -498,8 +501,6 @@ type prefixChange struct {
 	uploads []Object
 	deletes []string
 	bytes   int64
-	// targetConfig is true when the target has a config.json.
-	targetConfig bool
 }
 
 // diff lists prefix on the target. With addOnly it uploads only absent
@@ -514,7 +515,6 @@ func (l *loader) diff(ctx context.Context, prefix string, addOnly bool) (prefixC
 		have[aws.StringValue(o.Key)] = o
 	}
 	var ch prefixChange
-	_, ch.targetConfig = have[prefix+"/config.json"]
 	named := map[string]bool{}
 	for _, o := range l.prefixes[prefix] {
 		named[o.Key] = true
@@ -570,6 +570,9 @@ func (l *loader) pass2(ctx context.Context) (err error) {
 	if err := l.holdTargets(ctx); err != nil {
 		return err
 	}
+	if err := l.mergeConfigs(ctx); err != nil {
+		return err
+	}
 	for _, d := range l.deps {
 		if err := l.loadDependency(ctx, d); err != nil {
 			return err
@@ -586,6 +589,44 @@ func (l *loader) pass2(ctx context.Context) (err error) {
 		}
 	}
 	return l.writeSnapshotRecords(ctx)
+}
+
+// mergeConfigs merges the counters of each encrypted volume whose target
+// has a config.json, before any object write. A state that does not
+// authenticate stops the load.
+func (l *loader) mergeConfigs(ctx context.Context) error {
+	for _, t := range l.targets {
+		if !t.Encrypted {
+			continue
+		}
+		configKey := t.VolumeID + "/config.json"
+		i := slices.IndexFunc(l.prefixes[t.VolumeID], func(o Object) bool { return o.Key == configKey })
+		if i < 0 {
+			continue
+		}
+		resp, err := l.c.Objects.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(l.c.Bucket), Key: aws.String(configKey)})
+		if objectstore.IsNoSuchKeyError(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("get %s: %w", configKey, err)
+		}
+		existing, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return fmt.Errorf("get %s: %w", configKey, err)
+		}
+		restored, err := os.ReadFile(l.b.BlobPath(l.prefixes[t.VolumeID][i].SHA256))
+		if err != nil {
+			return fmt.Errorf("object %s: %w", configKey, err)
+		}
+		merged, err := viperblock.MergeRestoredState(t.VolumeID, l.key, restored, existing)
+		if err != nil {
+			return fmt.Errorf("volume %s: merge config.json: %w", t.VolumeID, err)
+		}
+		t.mergedConfig = merged
+	}
+	return nil
 }
 
 // holdTargets holds each existing target and checks again that its record,
@@ -742,7 +783,7 @@ func (l *loader) loadPrefix(ctx context.Context, t *loadTarget) error {
 	if config == nil {
 		return nil
 	}
-	if err := l.write(ctx, t, func(ctx context.Context) error { return l.putConfig(ctx, t, *config, ch.targetConfig) }); err != nil {
+	if err := l.write(ctx, t, func(ctx context.Context) error { return l.putConfig(ctx, t, *config) }); err != nil {
 		return fmt.Errorf("volume %s: %w", t.VolumeID, err)
 	}
 	t.result.Uploaded++
@@ -750,30 +791,12 @@ func (l *loader) loadPrefix(ctx context.Context, t *loadTarget) error {
 	return nil
 }
 
-// putConfig writes config.json. For an encrypted volume over an existing
-// config.json it first raises the counters above the existing ones.
-func (l *loader) putConfig(ctx context.Context, t *loadTarget, o Object, targetHas bool) error {
-	if !t.Encrypted || !targetHas {
+// putConfig writes config.json, or the merged state when there is one.
+func (l *loader) putConfig(ctx context.Context, t *loadTarget, o Object) error {
+	if t.mergedConfig == nil {
 		return l.putBlob(ctx, o, nil)
 	}
-	restored, err := os.ReadFile(l.b.BlobPath(o.SHA256))
-	if err != nil {
-		return fmt.Errorf("object %s: %w", o.Key, err)
-	}
-	resp, err := l.c.Objects.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(l.c.Bucket), Key: aws.String(o.Key)})
-	if err != nil {
-		return fmt.Errorf("get %s: %w", o.Key, err)
-	}
-	existing, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		return fmt.Errorf("get %s: %w", o.Key, err)
-	}
-	merged, err := viperblock.MergeRestoredState(t.VolumeID, l.key, restored, existing)
-	if err != nil {
-		return err
-	}
-	return l.put(ctx, o.Key, bytes.NewReader(merged), int64(len(merged)), nil)
+	return l.put(ctx, o.Key, bytes.NewReader(t.mergedConfig), int64(len(t.mergedConfig)), nil)
 }
 
 // writeVolumeRecord writes a new record only when none exists, and an

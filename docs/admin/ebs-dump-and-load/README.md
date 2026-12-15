@@ -255,9 +255,9 @@ The first line shows only when load must advance the lease stream. A dry run als
 ### Pass 2: writes
 
 1. **Advance the lease stream.** Viperblock writes an epoch into the name of each map and chunk object. A new cluster starts its lease stream again at a low number, so a restored volume with higher epochs does not open. When the lease stream is below the highest epoch in the backup, load moves the stream past that epoch. After this step, each new open of a volume receives an epoch above all the epochs in the backup. Load does this step only when no lease exists.
-2. **Hold the leases.** Load holds the lease of each selected volume that exists on the target. It does not hold a lease for a new volume. While load holds a lease, no node can open the volume. Load then checks again that the record did not change and that the volume has no dirty marker. It also checks the snapshot index again. If a hold or a check fails, load releases the leases and stops before it writes an object.
+2. **Hold the leases.** Load holds the lease of each selected volume that exists on the target. It does not hold a lease for a new volume. While load holds a lease, no node can open the volume. Load then checks again that the record did not change and that the volume has no dirty marker. It also checks the snapshot index again. Then, for each encrypted volume whose `config.json` is on the target, load reads that `config.json` and merges the write counters into the restored `config.json`. The merged state keeps the higher of the two counters, so the volume does not use an encryption nonce again. The merge also authenticates the two states. If a hold, a check or a merge fails, load releases the leases and stops before it writes an object.
 3. **Copy the dependencies.** Under each dependency prefix, load uploads only the objects that are not on the target. It never replaces or deletes an object under a dependency prefix.
-4. **Replace the selected volumes.** Under each selected volume prefix, load uploads each object that is different on the target. Then it deletes each object under the prefix that the backup does not name. Then it uploads `config.json`. For an encrypted volume that exists on the target, load keeps the higher of the two write counters. Then the volume does not use an encryption nonce again.
+4. **Replace the selected volumes.** Under each selected volume prefix, load uploads each object that is different on the target. Then it deletes each object under the prefix that the backup does not name. Then it uploads `config.json`. For an encrypted volume whose `config.json` was on the target, load uploads the merged state from step 2.
 5. **Write the records.** Load writes the record of each selected volume byte for byte from the backup. Pass 1 checked that this record is `available`, with no attachment. Load writes a new record only when no record exists, and replaces a record only when it is the record that pass 1 read. It writes each snapshot record that is not on the target, and it does not change a snapshot record that is on the target.
 6. **Write the snapshot index.** Load adds each restored snapshot to the index when its source volume has a record. Then `DeleteVolume` refuses to delete a source volume that a snapshot reads.
 7. **Release the leases.** Load releases each lease that it holds, also when a step fails. Then it prints the report.
@@ -549,6 +549,10 @@ The message is one of these:
 - `volume <volume-id>: a dirty marker was written after the checks: changed during the dump`
 
 The volume changed between pass 1 and the lease hold of pass 2. Load released the leases and wrote no object. Close the volume, then run the load again.
+
+### Load Stops with "merge config.json"
+
+The message starts with `volume <volume-id>: merge config.json: merge state:`. The `config.json` of an encrypted volume on the target, or in the backup, does not authenticate with the master key of this node. Load released the leases and wrote no object. Make sure that the node has the correct master key. If the `config.json` on the target is damaged, examine the volume before you run the load again.
 
 ### Load Stops with "lost during the hold" or "the lease hold was lost"
 

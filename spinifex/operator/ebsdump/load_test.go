@@ -759,3 +759,32 @@ func TestLoad_ClobberOfAnEncryptedVolumeKeepsTheCounters(t *testing.T) {
 	assert.Greater(t, got.StateSeqNum, n.StateSeqNum)
 	assert.Equal(t, stateOf(t, string(older)).VolumeUUID, got.VolumeUUID)
 }
+
+// A target config.json that does not authenticate stops the load before it
+// writes any object, also under the dependency prefixes.
+func TestLoad_TamperedTargetConfigStopsBeforeAnyWrite(t *testing.T) {
+	lf := newLoadFixture(t)
+	lf.key = newMasterKey(t)
+	lf.seedClone(t)
+	vb := newFileVolume(t, filepath.Join(t.TempDir(), "vb"), "vol-b", "", lf.key)
+	sealed, err := vb.Backend.Read(types.FileTypeConfig, 0, 0, 0)
+	require.NoError(t, err)
+	lf.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-b", Encrypted: true})
+	lf.store.put(t, "vol-b/config.json", string(sealed))
+	lf.mustDump(t)
+	// Each of these changes needs a write that load must not do.
+	_, err = lf.store.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String(testBucket), Key: aws.String("snap-a/config.json")})
+	require.NoError(t, err)
+	lf.store.put(t, "vol-b/"+chunkA1, "chunk written after the dump")
+	tampered := append([]byte(nil), sealed...)
+	tampered[len(tampered)-1] ^= 1
+	lf.store.put(t, "vol-b/config.json", string(tampered))
+	before := allObjects(t, lf.dst)
+
+	_, err = lf.load(t, nil)
+
+	require.ErrorContains(t, err, "vol-b: merge config.json")
+	assert.Empty(t, lf.dst.written(), "load wrote an object")
+	assert.Equal(t, before, allObjects(t, lf.dst))
+	assert.True(t, lf.heldVolume("vol-b").released)
+}

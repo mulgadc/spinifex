@@ -169,6 +169,9 @@ func (l *loader) pass1(ctx context.Context, filter *s3dump.Filter) error {
 	if err := l.verifyBlobs(); err != nil {
 		return err
 	}
+	if err := l.checkRecords(); err != nil {
+		return err
+	}
 	if err := l.checkKey(); err != nil {
 		return err
 	}
@@ -290,6 +293,25 @@ func (l *loader) verifyBlobs() error {
 	for _, t := range l.targets {
 		if err := l.b.VerifyBlob(t.record); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkRecords refuses a backed-up volume record that does not show a
+// closed volume, so a load never publishes an attachment.
+func (l *loader) checkRecords() error {
+	for _, t := range l.targets {
+		v, err := readVolumeBlob(l.b.Dir, t.record)
+		if err != nil {
+			return err
+		}
+		if v.VolumeID != t.VolumeID {
+			return fmt.Errorf("the backup record of volume %s names volume %s", t.VolumeID, v.VolumeID)
+		}
+		if reasons := recordReasons(v); len(reasons) > 0 {
+			return fmt.Errorf("the backup record of volume %s does not show a closed volume: %s; load restores only an available volume with no attachment",
+				t.VolumeID, strings.Join(reasons, "; "))
 		}
 	}
 	return nil

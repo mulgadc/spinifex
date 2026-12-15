@@ -471,6 +471,32 @@ func TestLoad_RefusesAChangedBlob(t *testing.T) {
 	assert.Empty(t, lf.dst.written())
 }
 
+func TestLoad_RefusesABackedUpRecordThatIsNotClosed(t *testing.T) {
+	lf := newLoadFixture(t)
+	lf.seedVolume(t, "vol-a")
+	lf.mustDump(t)
+	lf.onEmptyTarget()
+	b := requireLoadable(t, lf.dir)
+	key, err := ebsmetadata.VolumeKey(testAccount, "vol-a")
+	require.NoError(t, err)
+	data, err := ebsmetadata.MarshalVolume(ebsmetadata.Volume{VolumeID: "vol-a", TenantID: testAccount, State: "in-use", AttachedInstance: "i-1"})
+	require.NoError(t, err)
+	sum, size, err := writeBlob(lf.dir, strings.NewReader(string(data)))
+	require.NoError(t, err)
+	for i, o := range b.Manifest.Objects {
+		if o.Key == key {
+			b.Manifest.Objects[i].SHA256, b.Manifest.Objects[i].Size = sum, size
+		}
+	}
+	require.NoError(t, writeManifest(lf.dir, &b.Manifest))
+
+	_, err = lf.load(t, nil)
+
+	require.ErrorContains(t, err, "vol-a")
+	assert.ErrorContains(t, err, "attached to i-1")
+	assert.Empty(t, lf.dst.written())
+}
+
 func TestLoad_RefusesAnEncryptedVolumeWithAnotherKey(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.key = newMasterKey(t)

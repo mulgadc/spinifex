@@ -39,6 +39,7 @@ type countingStore struct {
 	failGet  func(key string) error
 	failList error
 	onGet    func(key string)
+	onList   func(prefix string)
 }
 
 func newStore() *countingStore {
@@ -64,6 +65,9 @@ func (s *countingStore) GetObject(ctx context.Context, in *s3.GetObjectInput) (*
 func (s *countingStore) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) {
 	if s.failList != nil && !strings.HasPrefix(aws.StringValue(in.Prefix), "spinifex/") {
 		return nil, s.failList
+	}
+	if s.onList != nil {
+		s.onList(aws.StringValue(in.Prefix))
 	}
 	return s.MemoryObjectStore.ListObjectsV2(ctx, in)
 }
@@ -459,6 +463,24 @@ func TestDump_ChangeDuringTheFirstCopyWritesNoManifest(t *testing.T) {
 	_, err := f.dump(t, nil)
 
 	require.ErrorIs(t, err, ErrChanged)
+	assert.NoFileExists(t, filepath.Join(f.dir, ManifestName))
+}
+
+// An attach after the dump reads the volume as available, and before it reads
+// the record, must stop the dump: the closed check uses the copied record.
+func TestDump_AttachBeforeTheRecordCopyWritesNoManifest(t *testing.T) {
+	f := newFixture(t)
+	f.seedVolume(t, "vol-a")
+	f.store.onList = func(prefix string) {
+		if prefix == "vol-a/" {
+			f.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-a", VolumeType: "gp3", CapacityGiB: 1, State: "in-use", AttachedInstance: "i-1"})
+		}
+	}
+
+	_, err := f.dump(t, nil)
+
+	require.ErrorIs(t, err, ErrChanged)
+	assert.ErrorContains(t, err, "attached to i-1")
 	assert.NoFileExists(t, filepath.Join(f.dir, ManifestName))
 }
 

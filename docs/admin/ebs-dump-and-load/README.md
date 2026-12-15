@@ -143,7 +143,7 @@ Dump creates `<dir>` when it does not exist. Then it does these steps:
 4. It records the ID and name of each owning account, and the master-key fingerprint when a selected volume is encrypted.
 5. It finds the objects of each selected volume and of each prefix that the volume reads.
 6. It copies each object that is new or changed since the previous dump into `blobs/`.
-7. It reads each selected volume's record, lease, dirty marker and `config.json` again. If one of them changed during the copy, dump stops and writes no manifest.
+7. It checks that the record copy of each selected volume is `available`, with no attachment. It reads the lease, the dirty marker, the record and `config.json` again. If one of them changed during the copy, dump stops and writes no manifest.
 8. It writes the new `manifest.json`.
 
 When the dump is complete, it prints the counts:
@@ -231,10 +231,11 @@ Pass 1 writes no object and no record. Load does these checks:
 
 1. It checks that every node uses `viperblockd`. It locks `<dir>/.lock`, and it checks that the manifest names `viperblockd`.
 2. It reads each blob of the selected volumes and their dependencies, and compares its size and SHA-256 with the manifest.
-3. When a selected volume is encrypted, it compares the local master-key fingerprint with the fingerprint in the manifest.
-4. It checks that the account of each selected volume exists on the target, is `ACTIVE`, and has the name in the manifest.
-5. It reads the lease stream. When the stream is below the highest epoch in the backup, it checks that no lease exists on the cluster.
-6. For each selected volume that exists on the target, it checks that the volume is closed. It also reads the snapshot index of the target. Each snapshot of the volume in the index must be in the `snapshots` list of that volume in the manifest.
+3. It checks that the record of each selected volume in the backup is `available`, with no attachment.
+4. When a selected volume is encrypted, it compares the local master-key fingerprint with the fingerprint in the manifest.
+5. It checks that the account of each selected volume exists on the target, is `ACTIVE`, and has the name in the manifest.
+6. It reads the lease stream. When the stream is below the highest epoch in the backup, it checks that no lease exists on the cluster.
+7. For each selected volume that exists on the target, it checks that the volume is closed. It also reads the snapshot index of the target. Each snapshot of the volume in the index must be in the `snapshots` list of that volume in the manifest.
 
 If a check fails, load stops and writes nothing.
 
@@ -256,7 +257,7 @@ The first line shows only when load must advance the lease stream. A dry run als
 2. **Hold the leases.** Load holds the lease of each selected volume that exists on the target. It does not hold a lease for a new volume. While load holds a lease, no node can open the volume. Load then checks again that the record did not change and that the volume has no dirty marker. It also checks the snapshot index again. If a hold or a check fails, load releases the leases and stops before it writes an object.
 3. **Copy the dependencies.** Under each dependency prefix, load uploads only the objects that are not on the target. It never replaces or deletes an object under a dependency prefix.
 4. **Replace the selected volumes.** Under each selected volume prefix, load uploads each object that is different on the target. Then it deletes each object under the prefix that the backup does not name. Then it uploads `config.json`. For an encrypted volume that exists on the target, load keeps the higher of the two write counters. Then the volume does not use an encryption nonce again.
-5. **Write the records.** Load writes the record of each selected volume byte for byte from the backup. Dump copied the record of a closed volume, so the record is `available`, with no attachment. Load writes a new record only when no record exists, and replaces a record only when it is the record that pass 1 read. It writes each snapshot record that is not on the target, and it does not change a snapshot record that is on the target.
+5. **Write the records.** Load writes the record of each selected volume byte for byte from the backup. Pass 1 checked that this record is `available`, with no attachment. Load writes a new record only when no record exists, and replaces a record only when it is the record that pass 1 read. It writes each snapshot record that is not on the target, and it does not change a snapshot record that is on the target.
 6. **Write the snapshot index.** Load adds each restored snapshot to the index when its source volume has a record. Then `DeleteVolume` refuses to delete a source volume that a snapshot reads.
 7. **Release the leases.** Load releases each lease that it holds, also when a step fails. Then it prints the report.
 
@@ -470,7 +471,7 @@ The command cannot read the file at `encryption_key_file`. Make sure that the fi
 
 ### Dump Stops with "changed during the dump"
 
-A selected volume or one of its objects changed while dump copied it. For example, a node opened the volume, or a record changed. Dump wrote no manifest, and the previous backup is unchanged. Close the volume again and run the dump again.
+A selected volume or one of its objects changed while dump copied it. For example, a node opened the volume, someone attached the volume, or a record changed. Dump wrote no manifest, and the previous backup is unchanged. Close the volume again and run the dump again.
 
 ### Dump or Load Stops with "this spx reads version 1"
 
@@ -492,6 +493,10 @@ The message is one of these:
 - `object <key>: blob sha256 is <sha256>, the manifest names <sha256>`
 
 A blob has a different size or SHA-256 from the manifest. When a blob is not in the backup, the message starts with `object <key>:` and names the file that load cannot open. The message `the backup holds no record of volume <volume-id>` also shows a damaged backup. In each case, the backup is damaged and load wrote nothing. Restore the backup directory from another copy, or dump again from the source cluster when it exists.
+
+### Load Stops with "does not show a closed volume"
+
+The full message is `the backup record of volume <volume-id> does not show a closed volume: <reasons>; load restores only an available volume with no attachment`. The record of the volume in the backup is not `available`, or it has an attachment. Load wrote nothing. Leave the volume out with `--exclude "<account-id>/<volume-id>"`, or dump the volume again when it is closed. The message `the backup record of volume <volume-id> names volume <volume-id>` shows a damaged backup.
 
 ### Load Stops with "is encrypted with master key"
 

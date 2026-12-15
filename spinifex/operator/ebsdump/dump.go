@@ -227,7 +227,7 @@ func Dump(ctx context.Context, c Cluster, opts DumpOptions) (*DumpResult, error)
 	if err := syncDir(filepath.Join(opts.Dir, BlobsDir)); err != nil {
 		return nil, err
 	}
-	if err := recheck(ctx, c, records, selected, objects); err != nil {
+	if err := recheck(ctx, c, opts.Dir, selected, m.Objects); err != nil {
 		return nil, err
 	}
 
@@ -265,7 +265,8 @@ func checkClosed(ctx context.Context, markers OpenMarkers, selected []ebsmetadat
 	return nil
 }
 
-func openReasons(ctx context.Context, markers OpenMarkers, v ebsmetadata.Volume) ([]string, error) {
+// recordReasons is why the volume record v does not show a closed volume.
+func recordReasons(v ebsmetadata.Volume) []string {
 	var reasons []string
 	if v.State != ebsmetadata.VolumeStateAvailable {
 		reasons = append(reasons, "state is "+v.State)
@@ -273,6 +274,11 @@ func openReasons(ctx context.Context, markers OpenMarkers, v ebsmetadata.Volume)
 	if v.AttachedInstance != "" {
 		reasons = append(reasons, "attached to "+v.AttachedInstance)
 	}
+	return reasons
+}
+
+func openReasons(ctx context.Context, markers OpenMarkers, v ebsmetadata.Volume) ([]string, error) {
+	reasons := recordReasons(v)
 	leased, err := markers.Leased(ctx, v.VolumeID)
 	if err != nil {
 		return nil, fmt.Errorf("read the lease of %s: %w", v.VolumeID, err)
@@ -506,36 +512,57 @@ func copyObject(ctx context.Context, c Cluster, dir string, o listed) (string, e
 	return sum, nil
 }
 
-// recheck reads each selected volume's record, lease entry, dirty marker and
-// config.json again, and fails when any changed since the listing.
-func recheck(ctx context.Context, c Cluster, records *ebsmetadata.Store, selected []ebsmetadata.Volume, objects []listed) error {
-	etags := map[string]string{}
+// recheck checks the closed state on each selected volume's copied record,
+// reads its lease entry and dirty marker again, and fails when its record or
+// config.json changed since the copy.
+func recheck(ctx context.Context, c Cluster, dir string, selected []ebsmetadata.Volume, objects []Object) error {
+	copied := map[string]Object{}
 	for _, o := range objects {
-		etags[o.key] = o.etag
+		copied[o.Key] = o
 	}
 	for _, v := range selected {
-		reasons, err := openReasons(ctx, c.Markers, v)
+		recordKey, err := ebsmetadata.VolumeKey(v.TenantID, v.VolumeID)
+		if err != nil {
+			return err
+		}
+		record, err := readVolumeBlob(dir, copied[recordKey])
+		if err != nil {
+			return err
+		}
+		if record.VolumeID != v.VolumeID {
+			return fmt.Errorf("record %s names volume %s: %w", recordKey, record.VolumeID, ErrChanged)
+		}
+		reasons, err := openReasons(ctx, c.Markers, record)
 		if err != nil {
 			return err
 		}
 		if len(reasons) > 0 {
 			return fmt.Errorf("volume %s: %s: %w", v.VolumeID, strings.Join(reasons, "; "), ErrChanged)
 		}
-		recordKey, err := ebsmetadata.VolumeKey(v.TenantID, v.VolumeID)
-		if err != nil {
-			return err
-		}
 		for _, key := range []string{recordKey, v.VolumeID + "/config.json"} {
 			etag, err := headETag(ctx, c, key)
 			if err != nil {
 				return err
 			}
-			if etag != etags[key] {
+			if etag != copied[key].ETag {
 				return fmt.Errorf("volume %s: %s: %w", v.VolumeID, key, ErrChanged)
 			}
 		}
 	}
 	return nil
+}
+
+// readVolumeBlob decodes the volume record that the blob of o holds.
+func readVolumeBlob(dir string, o Object) (ebsmetadata.Volume, error) {
+	data, err := os.ReadFile(blobPath(dir, o.SHA256))
+	if err != nil {
+		return ebsmetadata.Volume{}, fmt.Errorf("record %s: %w", o.Key, err)
+	}
+	v, err := ebsmetadata.UnmarshalVolume(data)
+	if err != nil {
+		return ebsmetadata.Volume{}, fmt.Errorf("record %s: %w", o.Key, err)
+	}
+	return v, nil
 }
 
 // headETag returns "" for an absent object.

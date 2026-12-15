@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -133,4 +134,62 @@ func reframeMapHead(t *testing.T, frame []byte, from, to uint64) []byte {
 	require.Equal(t, from, binary.BigEndian.Uint64(out[at:]), "map head frame epoch")
 	binary.BigEndian.PutUint64(out[at:], to)
 	return binary.BigEndian.AppendUint32(out, crc32.Checksum(out, crc32.MakeTable(crc32.Castagnoli)))
+}
+
+// ebsClobberLabel names the filesystem the clobber test writes its sentinel to.
+const ebsClobberLabel = "e2eebsload"
+
+// runEBSLoadRestoresClobberedVolume dumps a volume that carries a guest-written
+// sentinel, overwrites the sentinel from the guest, loads the dump back over
+// the same volume, and requires the guest to read the original sentinel again.
+func runEBSLoadRestoresClobberedVolume(t *testing.T, fix *Fixture) {
+	harness.Phase(t, "Single — EBS Load Restores a Clobbered Volume")
+
+	inst, _ := needInstance(t, fix)
+	instanceID := aws.StringValue(inst.InstanceId)
+	az := needAZ(t, fix)
+	_, keyPath := harness.EnsureKeyPair(t, fix.Harness)
+
+	harness.Step(t, "create-volume size=1 az=%s", az)
+	create, err := fix.AWS.EC2.CreateVolume(&ec2.CreateVolumeInput{Size: aws.Int64(1), AvailabilityZone: aws.String(az)})
+	require.NoError(t, err, "create-volume")
+	volID := aws.StringValue(create.VolumeId)
+	harness.Detail(t, "volume", volID)
+	harness.RegisterVolumeTeardown(t, fix.AWS, volID)
+	harness.WaitForVolumeState(t, fix.AWS, volID, "available")
+
+	tgt := resolveGuestSSHTarget(t, fix, instanceID, keyPath)
+	attach := func() string {
+		before := harness.GuestDiskSet(t, tgt)
+		harness.AttachVolumeWait(t, fix.AWS, volID, instanceID, "/dev/sdh")
+		return harness.WaitForNewGuestDisk(t, tgt, before, 60*time.Second)
+	}
+
+	harness.Step(t, "attach %s and write the original sentinel", volID)
+	dev := attach()
+	wantSha := harness.GuestFormatWriteSentinel(t, tgt, dev, ebsClobberLabel, 4)
+	harness.Detail(t, "guest_dev", dev, "original_sha256", wantSha)
+	harness.DetachVolumeWait(t, fix.AWS, volID)
+
+	dir := t.TempDir()
+	filters := []string{"--exclude", "*", "--include", "*/" + volID}
+	harness.Step(t, "spx admin ebs dump %s", volID)
+	t.Logf("dump:\n%s", harness.SpxRun(t, false, append([]string{"admin", "ebs", "dump", dir}, filters...)...))
+
+	harness.Step(t, "attach %s and clobber the sentinel", volID)
+	dev = attach()
+	clobberSha := harness.GuestFormatWriteSentinel(t, tgt, dev, ebsClobberLabel, 4)
+	harness.Detail(t, "guest_dev", dev, "clobber_sha256", clobberSha)
+	require.NotEqual(t, wantSha, clobberSha, "clobber wrote the same bytes as the original")
+	harness.DetachVolumeWait(t, fix.AWS, volID)
+
+	harness.Step(t, "spx admin ebs load %s", volID)
+	t.Logf("load:\n%s", harness.SpxRun(t, false, append([]string{"admin", "ebs", "load", dir}, filters...)...))
+
+	harness.Step(t, "attach %s and read the sentinel back", volID)
+	dev = attach()
+	gotSha := harness.GuestReadSentinelSha(t, tgt, "/dev/"+dev, ebsClobberLabel)
+	harness.Detail(t, "guest_dev", dev, "restored_sha256", gotSha)
+	require.Equal(t, wantSha, gotSha, "load did not restore the dumped sentinel of %s", volID)
+	harness.DetachVolumeWait(t, fix.AWS, volID)
 }

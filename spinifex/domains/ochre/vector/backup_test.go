@@ -263,7 +263,7 @@ func TestBackupService_Backup_ApplianceNotAvailablePropagates(t *testing.T) {
 
 // seedBackupObject uploads a gzipped SQL script under accountID's own
 // object-key prefix, standing in for a prior Backup call.
-func seedBackupObject(t *testing.T, store *objectstore.MemoryObjectStore, accountID, sql string) string {
+func seedBackupObject(t *testing.T, store objectstore.ObjectStore, accountID, sql string) string {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)

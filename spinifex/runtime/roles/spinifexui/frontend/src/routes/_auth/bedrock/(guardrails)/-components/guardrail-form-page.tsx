@@ -387,8 +387,8 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
   }
 
   const mutation = mode === "create" ? createGuardrail : updateGuardrail
-  // The form cannot show unsupported settings, and an update replaces the
-  // whole draft, so saving a FAILED draft drops them.
+  // The form may omit some settings of a FAILED draft, and an update
+  // replaces the whole draft, so saving removes any omitted settings.
   const replacesFailedDraft = mode === "edit" && props.status === "FAILED"
   let submitLabel = "Save Changes"
   if (mode === "create") {
@@ -537,14 +537,10 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
             className="mb-6 rounded-md border border-warning-border bg-warning-subtle p-3 text-sm"
             role="alert"
           >
-            <p className="font-medium">
-              This draft has settings that the console cannot show
-            </p>
+            <p className="font-medium">Ochre cannot apply this draft</p>
             <p className="mt-1 text-xs text-muted-foreground">
-              The draft status is FAILED because it has settings that guardrails
-              do not support. The form shows only the supported settings. When
-              you save, the settings on this page replace the full draft
-              configuration, and the other settings are removed.
+              When you save, the settings on this page replace the full draft
+              configuration. Any settings omitted from the form are removed.
             </p>
           </div>
         )}

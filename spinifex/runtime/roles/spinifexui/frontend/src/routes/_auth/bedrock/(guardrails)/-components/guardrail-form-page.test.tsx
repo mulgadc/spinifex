@@ -306,7 +306,9 @@ describe("GuardrailFormPage edit mode", () => {
     const user = userEvent.setup()
     renderEdit("FAILED")
 
-    expect(screen.getByRole("alert")).toHaveTextContent(
+    const notice = screen.getByRole("alert")
+    expect(notice).toHaveTextContent("Ochre cannot apply this draft")
+    expect(notice).toHaveTextContent(
       /the settings on this page replace the full draft configuration/,
     )
     expect(screen.queryByRole("button", { name: "Save Changes" })).toBeNull()

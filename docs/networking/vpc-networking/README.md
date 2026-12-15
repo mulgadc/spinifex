@@ -196,8 +196,6 @@ When you associate an Elastic IP with an instance that already has an auto-assig
 ## Routing Through an Appliance
 
 A route table can send traffic to a network interface, so that an instance you run (a firewall, a proxy or a NAT instance) forwards it.
-This is available once every node reports feature level 4 in `spx admin cluster status`.
-Below level 4, a route to a network interface answers `InvalidParameterValue`, and `SourceDestCheck=false` answers `Unsupported`.
 
 1. Put the appliance in its own subnet. Give it a second interface with `create-network-interface` and `attach-network-interface` if it must also reach an outside subnet.
 2. Turn off the source/destination check on each appliance interface that forwards traffic. An interface with the check on drops every packet that is not to or from its own address.
@@ -220,8 +218,6 @@ Limits:
 - With the check off, the appliance can answer ARP for other addresses in its own subnet. Keep only appliances in that subnet.
 - After `modify-network-interface-attribute`, `DescribeInstances` can still show the old `SourceDestCheck`. `DescribeNetworkInterfaces` and `DescribeInstanceAttribute` show the value that applies.
 - You cannot change the check of an interface that a Spinifex service manages, such as a load balancer interface.
-- Before an operator rolls the cluster back below level 4, delete every route to an interface and turn the check back on for each interface. The rollback is blocked until they are gone.
-
 ## Quick Start
 
 ## 1. Set Up OVN Bridges

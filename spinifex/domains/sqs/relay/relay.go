@@ -74,6 +74,8 @@ type item struct {
 	// gone is set, under the lock, once the caller stops waiting.
 	gone   bool
 	result chan Result
+	// track is the caller's Tracker until the item settles or is lost.
+	track *Tracker
 }
 
 // Relay is the ingress end: it queues owner calls and hands them to the
@@ -137,7 +139,7 @@ func (r *Relay) call(ctx context.Context, op string, in any, unavailable error) 
 	if err != nil {
 		return nil, unavailable
 	}
-	it := &item{work: Work{ID: id, Op: op, Deadline: deadline, Input: input}, result: make(chan Result, 1)}
+	it := &item{work: Work{ID: id, Op: op, Deadline: deadline, Input: input}, result: make(chan Result, 1), track: trackerFor(ctx, op)}
 	if err := r.enqueue(it); err != nil {
 		return nil, errors.Join(unavailable, err)
 	}
@@ -164,6 +166,7 @@ func (r *Relay) call(ctx context.Context, op string, in any, unavailable error) 
 	if it.taken == nil {
 		r.drop(id)
 		r.removeQueued(id)
+		it.release(true)
 	}
 	return nil, unavailable
 }
@@ -187,6 +190,9 @@ func (r *Relay) enqueue(it *item) error {
 	}
 	r.bytes += len(it.work.Input)
 	r.items[it.work.ID] = it
+	if it.track != nil {
+		it.track.admit()
+	}
 	r.queue = append(r.queue, it.work.ID)
 	close(r.wake)
 	r.wake = make(chan struct{})
@@ -236,6 +242,7 @@ func (r *Relay) expire() {
 	for id, it := range r.items {
 		if it.taken != nil && now.After(it.work.Deadline.Add(takenRetention)) {
 			r.drop(id)
+			it.release(false)
 		}
 	}
 }
@@ -302,6 +309,7 @@ func (r *Relay) Complete(taker Taker, id string, res Result) (Outcome, error) {
 		return 0, ErrNotTaker
 	}
 	r.drop(id)
+	it.release(true)
 	if it.gone {
 		return CallerGone, nil
 	}

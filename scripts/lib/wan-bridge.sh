@@ -574,6 +574,10 @@ wb_write_scripts() {
             [ -n "$p6" ] || continue
             echo "    ip -6 -o addr show dev $WB_BRIDGE scope global to $p6 | grep -vE 'temporary|tentative|dadfailed' | grep -q inet6 || return 1"
         done < "$dir/ipv6-addr-prefixes"
+        while read -r a6; do
+            [ -n "$a6" ] || continue
+            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -vE 'tentative|dadfailed' | grep -qF ' $a6 ' || return 1"
+        done < "$dir/ipv6-exact"
         if [ "$probe" = yes ]; then
             echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
         fi
@@ -663,7 +667,10 @@ wan_bridge_run() {
     chmod 0700 "$dir"
     case "$owner" in
         netplan)
-            cp -a "$WB_ETC/netplan" "$dir/netplan"
+            if ! cp -a "$WB_ETC/netplan" "$dir/netplan"; then
+                wb_say "$WB_BRIDGE not created: cannot back up $WB_ETC/netplan. Create it by hand: $WB_DOCS"
+                return 0
+            fi
             wb_render_netplan "$nic" "$mac" "$metric" > "$dir/60-spinifex-br-wan.yaml"
             ;;
         ifupdown)
@@ -682,7 +689,7 @@ wan_bridge_run() {
     wb_routes6 "$nic" > "$dir/routes6"
     # Static IPv6 hosts are skipped, so each address here is SLAAC or DHCPv6. Its value
     # can change on the bridge (stable-privacy hashes the interface name); its prefix must not.
-    : > "$dir/ipv6-prefixes"; : > "$dir/ipv6-stable"; : > "$dir/ipv6-addr-prefixes"
+    : > "$dir/ipv6-prefixes"; : > "$dir/ipv6-stable"; : > "$dir/ipv6-addr-prefixes"; : > "$dir/ipv6-exact"
     if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv temporary; then
         ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-stable"
         ip -6 route show dev "$nic" 2>/dev/null | awk '$1 ~ /\// && $1 !~ /^fe80/ && / proto (ra|kernel) / {print $1}' | sort -u > "$dir/ipv6-prefixes"
@@ -691,6 +698,15 @@ wan_bridge_run() {
         while read -r p6; do
             ip -6 -o addr show dev "$nic" scope global to "$p6" 2>/dev/null | grep -v temporary | grep -q inet6 && echo "$p6"
         done < "$dir/ipv6-prefixes" > "$dir/ipv6-addr-prefixes"
+        # A stable address in no recorded prefix (a DHCPv6 /128) must come back as it is.
+        local a6 covered
+        while read -r a6; do
+            covered=no
+            while read -r p6; do
+                ip -6 -o addr show dev "$nic" scope global to "$p6" 2>/dev/null | grep -qF " $a6 " && covered=yes
+            done < "$dir/ipv6-addr-prefixes"
+            [ "$covered" = no ] && echo "$a6"
+        done < "$dir/ipv6-stable" > "$dir/ipv6-exact"
     fi
     wb_ssh_peers "$nic" > "$dir/ssh-peers"
     wb_write_scripts "$nic" "$owner" "$mac" "$dir" "$cidr" "$gw" "$probe" "$metric"

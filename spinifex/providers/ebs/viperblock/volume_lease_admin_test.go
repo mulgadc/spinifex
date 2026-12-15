@@ -54,7 +54,7 @@ func addLeaseHistory(t *testing.T, kv jetstream.KeyValue) {
 	}
 }
 
-// Verifies: Q-65.
+// Verifies: Q-41, RFC3-2 Open and claim (a restore advances the lease revision).
 func TestAdvanceLeaseRevisions_EmptyBucketGivesTheNextCreateThatRevision(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -93,7 +93,7 @@ func TestAdvanceLeaseRevisions_RefusesWhileALeaseEntryExists(t *testing.T) {
 	assert.Equal(t, before.FirstSeq, leaseStreamState(t, js).FirstSeq, "the stream was purged")
 }
 
-// Verifies: Q-65.
+// Verifies: Q-41, RFC3-2 Open and claim (a restore advances the lease revision).
 func TestAdvanceLeaseRevisions_DoesNothingWhenRevisionsAreHighEnough(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)
@@ -121,7 +121,7 @@ func TestAdvanceLeaseRevisions_DoesNothingWhenRevisionsAreHighEnough(t *testing.
 	assert.Equal(t, before.LastSeq+1, rev)
 }
 
-// Verifies: Q-65.
+// Verifies: Q-41.
 func TestAdvanceLeaseRevisions_RefusesWithoutTheBucket(t *testing.T) {
 	t.Parallel()
 	_, natsURL := setupEmbeddedNATS(t)

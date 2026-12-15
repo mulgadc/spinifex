@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -37,6 +36,8 @@ type poolModel struct {
 	lrpLo, lrpHi uint32
 	gateway      string
 	held         map[string]ExternalIPAllocation
+	// pastOwners lists the ENIs that held each address and released it, in order.
+	pastOwners map[string][]string
 }
 
 func (m *poolModel) inLrp(v uint32) bool { return m.lrp && v >= m.lrpLo && v <= m.lrpHi }
@@ -85,7 +86,7 @@ func (m *poolModel) allocate(t *rapid.T, req AllocateRequest) {
 	addr, err := m.alloc.Allocate(m.ctx, req)
 	t.Logf("Allocate(%s) = %v, %v", req.Purpose, addr, err)
 	if len(free) == 0 {
-		if err == nil || !strings.Contains(err.Error(), awserrors.ErrorInsufficientAddressCapacity) {
+		if code, ok := awserrors.ResolveErrorCode(err); !ok || code != awserrors.ErrorInsufficientAddressCapacity {
 			t.Fatalf("Allocate(%s) on a full pool did not return %s", req.Purpose, awserrors.ErrorInsufficientAddressCapacity)
 		}
 		return
@@ -120,6 +121,7 @@ func (m *poolModel) AllocateMany(t *rapid.T) {
 		} else {
 			m.allocate(t, eniRequest(t))
 		}
+		m.Check(t)
 	}
 }
 
@@ -174,10 +176,20 @@ func (m *poolModel) ReleaseScoped(t *rapid.T) {
 	}
 	ip := rapid.SampledFrom(held).Draw(t, "ip")
 	e := m.held[ip]
+	owners := []string{"random"}
+	if e.ENIId != "" {
+		owners = append(owners, "holder")
+	}
+	if len(m.pastOwners[ip]) > 0 {
+		owners = append(owners, "past")
+	}
 	var owner string
-	if e.ENIId != "" && rapid.Bool().Draw(t, "holder") {
+	switch rapid.SampledFrom(owners).Draw(t, "ownerKind") {
+	case "holder":
 		owner = e.ENIId
-	} else {
+	case "past":
+		owner = rapid.SampledFrom(m.pastOwners[ip]).Draw(t, "pastOwner")
+	default:
 		owner = drawENI(t, "owner")
 	}
 	err := m.release(t, ip, owner)
@@ -191,6 +203,7 @@ func (m *poolModel) ReleaseScoped(t *rapid.T) {
 			t.Fatalf("scoped Release of %s by its holder %s returned an error", ip, owner)
 		}
 		delete(m.held, ip)
+		m.pastOwners[ip] = append(m.pastOwners[ip], owner)
 	default:
 		if err != nil {
 			t.Fatalf("scoped Release of %s (%s held by %q) by %s returned an error", ip, e.Purpose, e.ENIId, owner)
@@ -269,7 +282,7 @@ func TestStaticPool_PropLedger(t *testing.T) {
 			gateway = cfg.RangeStart
 		}
 		m := &poolModel{ctx: t.Context(), alloc: a, pool: cfg.Name, gateway: gateway,
-			held: map[string]ExternalIPAllocation{gateway: {Purpose: purposeIGWLRP}}}
+			held: map[string]ExternalIPAllocation{gateway: {Purpose: purposeIGWLRP}}, pastOwners: map[string][]string{}}
 		m.start, _ = m.indexOf(cfg.RangeStart)
 		m.end, _ = m.indexOf(cfg.RangeEnd)
 		if cfg.GwLrpRangeStart != "" {

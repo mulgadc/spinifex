@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/bedrock"
@@ -185,42 +186,90 @@ func assessSensitiveInformationPolicy(cfg *bedrock.GuardrailSensitiveInformation
 	return &bedrockruntime.GuardrailSensitiveInformationPolicyAssessment{PiiEntities: piiEntities, Regexes: regexes}, blocked
 }
 
-// redactSensitiveInformation replaces every ANONYMIZE-configured entity or
-// custom-regex match with a sentinel ({ENTITY_TYPE} for a PII entity, or
-// {NAME} for a custom regex). Only called once nothing in the guardrail's
-// policies blocked the request outright.
-func redactSensitiveInformation(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig, texts []string) []string {
-	out := make([]string, len(texts))
-	copy(out, texts)
+// maskRule is one ANONYMIZE-configured detector and the placeholder that
+// replaces its matches.
+type maskRule struct {
+	pattern     *regexp.Regexp
+	placeholder string
+}
 
+// maskSpan is a byte range of the original text to mask. rule is the index of
+// the first configured rule that matched inside it.
+type maskSpan struct {
+	start, end, rule int
+}
+
+// anonymizeRules lists cfg's ANONYMIZE entities, then its ANONYMIZE regexes,
+// in configuration order: {ENTITY_TYPE} for an entity, {NAME} for a regex.
+func anonymizeRules(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig) []maskRule {
+	var rules []maskRule
 	for _, e := range cfg.PiiEntitiesConfig {
 		if e == nil || aws.StringValue(e.Action) != bedrock.GuardrailSensitiveInformationActionAnonymize {
 			continue
 		}
-		pattern := builtinPIIPattern(aws.StringValue(e.Type))
-		if pattern == nil {
-			continue
-		}
-		sentinel := fmt.Sprintf("{%s}", aws.StringValue(e.Type))
-		for i, t := range out {
-			out[i] = pattern.ReplaceAllString(t, sentinel)
+		if pattern := builtinPIIPattern(aws.StringValue(e.Type)); pattern != nil {
+			rules = append(rules, maskRule{pattern, fmt.Sprintf("{%s}", aws.StringValue(e.Type))})
 		}
 	}
-
 	for _, r := range cfg.RegexesConfig {
 		if r == nil || aws.StringValue(r.Action) != bedrock.GuardrailSensitiveInformationActionAnonymize {
 			continue
 		}
-		re, err := regexp.Compile(aws.StringValue(r.Pattern))
-		if err != nil {
-			continue
-		}
-		sentinel := fmt.Sprintf("{%s}", aws.StringValue(r.Name))
-		for i, t := range out {
-			out[i] = re.ReplaceAllString(t, sentinel)
+		if re, err := regexp.Compile(aws.StringValue(r.Pattern)); err == nil {
+			rules = append(rules, maskRule{re, fmt.Sprintf("{%s}", aws.StringValue(r.Name))})
 		}
 	}
+	return rules
+}
 
+// maskText finds every rule's matches in the original text, merges the ranges
+// that overlap, and writes one literal placeholder per merged range: the
+// placeholder of the earliest configured rule in it. Empty matches mask nothing.
+func maskText(rules []maskRule, text string) string {
+	var spans []maskSpan
+	for i, rule := range rules {
+		for _, loc := range rule.pattern.FindAllStringIndex(text, -1) {
+			if loc[1] > loc[0] {
+				spans = append(spans, maskSpan{loc[0], loc[1], i})
+			}
+		}
+	}
+	if len(spans) == 0 {
+		return text
+	}
+	slices.SortFunc(spans, func(a, b maskSpan) int { return a.start - b.start })
+
+	merged := []maskSpan{spans[0]}
+	for _, s := range spans[1:] {
+		last := &merged[len(merged)-1]
+		if s.start >= last.end {
+			merged = append(merged, s)
+			continue
+		}
+		last.end = max(last.end, s.end)
+		last.rule = min(last.rule, s.rule)
+	}
+
+	var b strings.Builder
+	prev := 0
+	for _, s := range merged {
+		b.WriteString(text[prev:s.start])
+		b.WriteString(rules[s.rule].placeholder)
+		prev = s.end
+	}
+	b.WriteString(text[prev:])
+	return b.String()
+}
+
+// redactSensitiveInformation masks every ANONYMIZE-configured entity or
+// custom-regex match in texts. Only called once nothing in the guardrail's
+// policies blocked the request outright.
+func redactSensitiveInformation(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig, texts []string) []string {
+	rules := anonymizeRules(cfg)
+	out := make([]string, len(texts))
+	for i, t := range texts {
+		out[i] = maskText(rules, t)
+	}
 	return out
 }
 

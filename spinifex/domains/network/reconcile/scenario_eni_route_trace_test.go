@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"errors"
 	"context"
 	"net"
 	"net/netip"
@@ -199,9 +200,13 @@ func TestScenario_SourceDestGuardTrace(t *testing.T) {
 		}
 	}
 
+	// The pass that restores the port lock keeps the guard; the next removes it.
 	n.ports[0].SourceDestCheckDisabled = false
+	if err := rec.ReconcileApplyOnly(ctx, n.intent()); !errors.Is(err, ErrPassIncomplete) {
+		t.Fatalf("Reconcile enabled = %v, want ErrPassIncomplete while the guard is held", err)
+	}
 	if err := rec.ReconcileApplyOnly(ctx, n.intent()); err != nil {
-		t.Fatalf("Reconcile enabled: %v", err)
+		t.Fatalf("Reconcile after the lock returned: %v", err)
 	}
 	if got := lab.trace("subnet-g2", foreignSrc, internetDst); got != ext {
 		t.Errorf("with every check enabled the guard is gone; a foreign source left on %s, want %s", got, ext)
@@ -272,11 +277,15 @@ func TestScenario_InterfaceRouteTrace(t *testing.T) {
 		t.Errorf("the security group address set lost the appliance address: %q", got)
 	}
 
-	// The port stays in NB on an apply-only pass, and the table's gateway route
-	// would take the packet, so only the drop row stops it.
+	// The port stays in NB on an apply-only pass with its MAC lock only, so
+	// the guard is held. The table's gateway route would take the packet, so
+	// only the drop row stops it.
 	n.ports = nil
-	if err := rec.ReconcileApplyOnly(ctx, n.intent()); err != nil {
-		t.Fatalf("Reconcile without the appliance: %v", err)
+	if err := rec.ReconcileApplyOnly(ctx, n.intent()); !errors.Is(err, ErrPassIncomplete) {
+		t.Fatalf("Reconcile without the appliance = %v, want ErrPassIncomplete while the guard is held", err)
+	}
+	if got := lab.traceFrom("subnet-r1", applPort, applMAC, foreignSrc, "8.8.8.8"); got != "dropped" {
+		t.Errorf("with the relaxed port still in NB a foreign source left on %s, want dropped", got)
 	}
 	if got := lab.trace("subnet-r2", "10.7.2.10", "8.8.8.8"); got != "dropped" {
 		t.Errorf("with the appliance gone the route's traffic left on %s, want dropped", got)
@@ -284,8 +293,8 @@ func TestScenario_InterfaceRouteTrace(t *testing.T) {
 
 	appl.SourceDestCheckDisabled = false
 	n.ports = []topology.PortSpec{appl}
-	if err := rec.ReconcileApplyOnly(ctx, n.intent()); err != nil {
-		t.Fatalf("Reconcile with the check enabled: %v", err)
+	if err := rec.ReconcileApplyOnly(ctx, n.intent()); !errors.Is(err, ErrPassIncomplete) {
+		t.Fatalf("Reconcile with the check enabled = %v, want ErrPassIncomplete while the guard is held", err)
 	}
 	if got := lab.trace("subnet-r2", "10.7.2.10", "8.8.8.8"); got != "dropped" {
 		t.Errorf("an appliance with the check enabled took a forwarded packet: left on %s, want dropped", got)

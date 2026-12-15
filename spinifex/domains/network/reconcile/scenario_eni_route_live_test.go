@@ -90,6 +90,10 @@ func TestScenario_InterfaceRoute_Live(t *testing.T) {
 		t.Fatalf("a deleted no-route drop is not rewritten:\n%s", got)
 	}
 
+	// The ENI delete path removes the port, then the record.
+	if err := rec.topology.DeletePort(ctx, intent.Ports["eni-a"]); err != nil {
+		t.Fatalf("DeletePort: %v", err)
+	}
 	delete(intent.Ports, "eni-a")
 	if err := rec.Reconcile(ctx, intent); err != nil {
 		t.Fatalf("Reconcile without the appliance: %v", err)

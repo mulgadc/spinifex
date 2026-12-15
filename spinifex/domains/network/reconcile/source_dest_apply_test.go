@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
@@ -42,13 +43,70 @@ func TestApplySourceDestGuards_FollowsDisabledInterfaces(t *testing.T) {
 		t.Errorf("guard = %d %s %q", g.Priority, g.Action, g.Match)
 	}
 
+	// The pass that restores the port lock keeps the guard, and the next
+	// pass removes it.
 	port.SourceDestCheckDisabled = false
 	intent.Ports["eni-a"] = port
+	if err := rec.Reconcile(ctx, intent); !errors.Is(err, ErrPassIncomplete) {
+		t.Fatalf("Reconcile re-enabled = %v, want ErrPassIncomplete", err)
+	}
+	if got := policiesWith(t, m, router, policy.SourceDestGuardRole); len(got) != 1 {
+		t.Errorf("guards while the port lock is restored = %d, want 1", len(got))
+	}
 	if err := rec.Reconcile(ctx, intent); err != nil {
-		t.Fatalf("Reconcile re-enabled: %v", err)
+		t.Fatalf("Reconcile after the lock returned: %v", err)
 	}
 	if got := policiesWith(t, m, router, policy.SourceDestGuardRole); len(got) != 0 {
 		t.Errorf("guard after the check is enabled again = %v, want none", got)
+	}
+}
+
+// failingPortUpdates fails every port update, as a lost OVN write would.
+type failingPortUpdates struct {
+	ovn.Client
+}
+
+func (failingPortUpdates) UpdateLogicalSwitchPort(context.Context, *nbdb.LogicalSwitchPort) error {
+	return errors.New("ovsdb transact failed")
+}
+
+// While the address lock of a port cannot be restored, its VPC keeps the guard.
+func TestApplySourceDestGuards_HeldWhileLockRestoreFails(t *testing.T) {
+	t.Parallel()
+	rec, m := newTestReconciler(t)
+	ctx := context.Background()
+	router := topology.VPCRouter("vpc-a")
+	intent := freshIntent(t)
+	port := intent.Ports["eni-a"]
+	port.SourceDestCheckDisabled = true
+	intent.Ports["eni-a"] = port
+	if err := rec.Reconcile(ctx, intent); err != nil {
+		t.Fatalf("Reconcile disabled: %v", err)
+	}
+
+	port.SourceDestCheckDisabled = false
+	intent.Ports["eni-a"] = port
+	live := rec.ovn
+	rec.ovn = failingPortUpdates{Client: live}
+	for range 2 {
+		if err := rec.Reconcile(ctx, intent); !errors.Is(err, ErrPassIncomplete) {
+			t.Fatalf("Reconcile with a failing port update = %v, want ErrPassIncomplete", err)
+		}
+	}
+	if got := portLSP(t, m, "eni-a").PortSecurity; !slices.Equal(got, []string{"02:00:00:00:00:01"}) {
+		t.Fatalf("port_security = %v, want the MAC only", got)
+	}
+	if got := policiesWith(t, m, router, policy.SourceDestGuardRole); len(got) != 1 {
+		t.Errorf("guards while the lock cannot return = %d, want 1", len(got))
+	}
+
+	rec.ovn = live
+	_ = rec.Reconcile(ctx, intent)
+	if err := rec.Reconcile(ctx, intent); err != nil {
+		t.Fatalf("Reconcile after the lock returned: %v", err)
+	}
+	if got := policiesWith(t, m, router, policy.SourceDestGuardRole); len(got) != 0 {
+		t.Errorf("guard after the lock returned = %v, want none", got)
 	}
 }
 
@@ -143,8 +201,8 @@ func TestApplyPorts_PortSecurityConvergesBothWays(t *testing.T) {
 
 	port.SourceDestCheckDisabled = false
 	intent.Ports["eni-a"] = port
-	if err := rec.Reconcile(ctx, intent); err != nil {
-		t.Fatalf("Reconcile enabled: %v", err)
+	if err := rec.Reconcile(ctx, intent); !errors.Is(err, ErrPassIncomplete) {
+		t.Fatalf("Reconcile enabled = %v, want ErrPassIncomplete while the guard is held", err)
 	}
 	if got := portLSP(t, m, "eni-a").PortSecurity; !slices.Equal(got, full) {
 		t.Errorf("re-enabled port_security = %v, want %v", got, full)

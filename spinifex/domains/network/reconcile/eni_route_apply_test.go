@@ -97,6 +97,10 @@ func TestApplyInterfaceRoutes_FollowsTheInterface(t *testing.T) {
 		t.Errorf("steady pass rewrote the entry rows: %d writes, want %d", m.SyncInterfaceRouteEntriesWrites, writes)
 	}
 
+	// The ENI delete path removes the port, then the record.
+	if err := rec.topology.DeletePort(ctx, intent.Ports["eni-a"]); err != nil {
+		t.Fatalf("DeletePort: %v", err)
+	}
 	delete(intent.Ports, "eni-a")
 	if err := rec.Reconcile(ctx, intent); err != nil {
 		t.Fatalf("Reconcile without the interface: %v", err)

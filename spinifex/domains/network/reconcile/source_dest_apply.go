@@ -6,12 +6,17 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 )
+
+// errGuardHeld keeps a guard that intent no longer needs while a port of its
+// VPC still has only its MAC lock; the port stage restores the lock first.
+var errGuardHeld = errors.New("a port still has only its MAC lock; the guard stays until its address lock returns")
 
 // applySourceDestGuards gives each local VPC router the source/destination
 // guard while one of its interfaces has the check disabled, and removes it
@@ -25,12 +30,29 @@ func (r *reconciler) applySourceDestGuards(ctx context.Context, intent IntentSta
 		}
 	}
 	guarded := map[string]bool{}
+	var relaxed map[string]bool
+	var relaxedErr error
 	for _, vpcID := range slices.Sorted(maps.Keys(intent.VPCs)) {
 		if _, ok := actual.Routers[topology.VPCRouter(vpcID)]; !ok {
 			continue
 		}
 		if !disabled[vpcID] && intent.TopologyIncomplete != nil {
 			continue
+		}
+		if !disabled[vpcID] {
+			if relaxed == nil && relaxedErr == nil {
+				relaxed, relaxedErr = r.relaxedPortVPCs(ctx)
+			}
+			if relaxedErr != nil {
+				slog.Error("reconcile/apply: port list failed; source/destination guard kept", "vpc_id", vpcID, "err", relaxedErr)
+				res.fail(classSDGuard, vpcID, relaxedErr)
+				continue
+			}
+			if relaxed[vpcID] {
+				slog.Info("reconcile/apply: source/destination guard kept until port locks return", "vpc_id", vpcID)
+				res.fail(classSDGuard, vpcID, errGuardHeld)
+				continue
+			}
 		}
 		var want []nbdb.LogicalRouterPolicy
 		if disabled[vpcID] {
@@ -49,4 +71,24 @@ func (r *reconciler) applySourceDestGuards(ctx context.Context, intent IntentSta
 		guarded[vpcID] = disabled[vpcID]
 	}
 	return guarded
+}
+
+// relaxedPortVPCs returns the VPCs that have an interface port whose
+// port_security is its MAC only, read live from OVN.
+func (r *reconciler) relaxedPortVPCs(ctx context.Context) (map[string]bool, error) {
+	lsps, err := r.ovn.ListLogicalSwitchPorts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	relaxed := map[string]bool{}
+	for _, lsp := range lsps {
+		vpcID := lsp.ExternalIDs["spinifex:vpc_id"]
+		if vpcID == "" || lsp.ExternalIDs["spinifex:eni_id"] == "" {
+			continue
+		}
+		if len(lsp.PortSecurity) == 1 && len(strings.Fields(lsp.PortSecurity[0])) == 1 {
+			relaxed[vpcID] = true
+		}
+	}
+	return relaxed, nil
 }

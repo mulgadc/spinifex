@@ -1,3 +1,4 @@
+//test:in-package — the model drives the package's setupTestIPAM fixture and its shared JetStream.
 package vpc
 
 import (

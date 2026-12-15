@@ -33,7 +33,10 @@ case "$args" in
     "-6 route show dev "*) f "routes6-${args##* }" ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
     "-6 -o addr show dev "*" scope global") d=${args#-6 -o addr show dev }; f "addr6-${d%% *}" ;;
-    "rule show") f rules ;;
+    "-4 rule show") f rules ;;
+    "-6 rule show") f rules6 ;;
+    "-4 route show table "*) f "table-${args##* }" ;;
+    "-6 route show table "*) f "table6-${args##* }" ;;
     "route replace "*) echo "ip $args" >> "$FIX/calls" ;;
     "link del "*) echo "ip $args" >> "$FIX/calls"; [ -e "$FIX/sticky" ] || rm -f "$FIX/applied" ;;
     *) echo "unexpected ip $args" >&2; exit 2 ;;
@@ -186,8 +189,19 @@ case "$(why)" in *"already a port of bond0"*) pass "a bond member is skipped" ;;
 new_case; nm_owner; echo "2: eno1    inet 10.0.0.2/24 scope global eno1" >> "$FIX/addr-eno1"
 case "$(why)" in *"2 IPv4 addresses"*) pass "a NIC with two IPv4 addresses is skipped" ;; *) fail "two addresses not skipped" ;; esac
 
+new_case; nm_owner; printf '220:\tfrom all lookup 220\n100:\tfrom 10.0.0.0/8 lookup 100\n' >> "$FIX/rules"
+printf '10.9.0.0/16 dev wg0 scope link\n' > "$FIX/table-100"
+[ -z "$(why)" ] && pass "policy rules whose tables have no route on the NIC are not a reason to skip" || fail "unrelated policy rules skipped: [$(why)]"
 new_case; nm_owner; printf '100:\tfrom 10.0.0.0/8 lookup 100\n' >> "$FIX/rules"
-case "$(why)" in *"policy routing"*) pass "a host with policy routing is skipped" ;; *) fail "policy routing not skipped" ;; esac
+printf 'default via 192.0.2.1 dev eno1\n' > "$FIX/table-100"
+case "$(why)" in *"policy routing rule uses eno1 (table 100 has a route on eno1)"*) pass "a rule table with a route on the NIC gives a skip" ;; *) fail "table route on NIC not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '100:\tfrom all lookup 100\n' > "$FIX/rules6"
+printf '2001:db8::/32 dev eno1 metric 1024\n' > "$FIX/table6-100"
+case "$(why)" in *"table 100 has a route on eno1"*) pass "an IPv6 rule table with a route on the NIC gives a skip" ;; *) fail "IPv6 table route on NIC not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '50:\tfrom all iif eno1 lookup main\n' >> "$FIX/rules"
+case "$(why)" in *"policy routing rule uses eno1"*"iif eno1"*) pass "a rule that names the NIC gives a skip" ;; *) fail "iif rule not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '50:\tfrom all iif eno10 lookup main\n' >> "$FIX/rules"
+[ -z "$(why)" ] && pass "a rule that names another NIC with the same prefix is not a reason to skip" || fail "eno10 rule skipped: [$(why)]"
 
 new_case; nm_owner; echo '    iifname "eno1" tcp dport 22 accept' > "$FIX/nft"
 case "$(why)" in *"firewall rule names eno1"*) pass "an nft rule that names the NIC gives a skip" ;; *) fail "nft rule not detected" ;; esac

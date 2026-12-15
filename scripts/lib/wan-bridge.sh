@@ -226,8 +226,25 @@ wb_owner() {
 }
 
 # Prints nothing and returns 0 when the case is clear; else prints the reason.
+# A policy rule is safe to keep unless it names the NIC or looks up a table with a
+# route on the NIC: after the move that route points at a port with no address.
+# Rules that match by source address follow the address to the bridge.
+wb_rule_blocker() {
+    local nic="$1" rules r t
+    rules=$( { ip -4 rule show; ip -6 rule show; } 2>/dev/null)
+    r=$(printf '%s\n' "$rules" | grep -E "(iif|oif) $nic( |\$)" | head -1)
+    if [ -n "$r" ]; then echo "$r"; return 0; fi
+    for t in $(printf '%s\n' "$rules" | awk '{for(i=1;i<NF;i++) if($i=="lookup"||$i=="table") print $(i+1)}' | sort -u); do
+        case "$t" in local|main|default|253|254|255) continue ;; esac
+        if { ip -4 route show table "$t"; ip -6 route show table "$t"; } 2>/dev/null | grep -qE "dev $nic( |\$)"; then
+            echo "table $t has a route on $nic"; return 0
+        fi
+    done
+    return 1
+}
+
 wb_why_not() {
-    local nic="$1" n
+    local nic="$1" n why
     if [ ! -e "$WB_SYS/class/net/$nic/device" ]; then
         echo "$nic is not a physical NIC"; return 1
     fi
@@ -248,8 +265,8 @@ wb_why_not() {
     if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv dynamic; then
         echo "$nic has a static IPv6 address, which this installer does not move"; return 1
     fi
-    if [ "$(ip rule show 2>/dev/null | grep -cvE '^(0|32766|32767):')" -ne 0 ]; then
-        echo "the host has policy routing rules"; return 1
+    if why=$(wb_rule_blocker "$nic"); then
+        echo "a policy routing rule uses $nic ($why)"; return 1
     fi
     if wb_ipv6_ssh_on; then
         echo "an IPv6 SSH session is open, and this installer checks IPv4 only"; return 1

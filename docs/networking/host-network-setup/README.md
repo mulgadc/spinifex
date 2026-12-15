@@ -55,7 +55,7 @@ On a new install, the installer checks the uplink (the device of the route to th
 
 The case is clear when one tool (NetworkManager, netplan or ifupdown) manages the NIC, the NIC has one IPv4 address and no static IPv6 address, the host has no policy routing, no firewall rule names the NIC or `br-wan` or matches on interface groups, no IPv6 SSH session is open, and the host is not a cloud VM. A netplan NIC must use DHCP; a static netplan config is copied by hand.
 
-The installer copies each file that it changes to `/var/lib/spinifex/hostnet-backup/<time>/`, with a `restore.sh`. It starts a 90-second revert timer, then applies the change in its own systemd unit, so a lost SSH session cannot stop the change halfway. The change is kept only when `br-wan` has the same address, every route that the NIC had, the same route to each SSH session, and internet access if the host had it before. Otherwise the installer runs `restore.sh` at once.
+The installer copies each file that it changes to `/var/lib/spinifex/hostnet-backup/<time>/`, with a `restore.sh`. It starts a 90-second revert timer, then applies the change in its own systemd unit, so a lost SSH session cannot stop the change halfway. The change is kept only when `br-wan` has the same IPv4 address and each stable IPv6 address of the NIC, every route that the NIC had, the same route to each SSH session, and internet access if the host had it before. Otherwise the installer runs `restore.sh` at once.
 
 To leave the host network as it is:
 

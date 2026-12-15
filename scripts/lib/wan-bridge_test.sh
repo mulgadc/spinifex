@@ -436,6 +436,17 @@ got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 | tail -2)
 new_case
 printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet dhcp\niface eno1 inet6 auto\n' > "$ETC/network/interfaces"
 case "$(why)" in *"inet6 config"*) pass "ifupdown: an inet6 stanza on the NIC gives a skip" ;; *) fail "ifupdown inet6 not detected: [$(why)]" ;; esac
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+echo ::aa > "$FIX/nmcon-ipv6.token"; echo eui64 > "$FIX/nmcon-ipv6.addr-gen-mode"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "an IPv6 address missing from br-wan restores the old config" ;; *) fail "ipv6 address loss not caught: [$out]" ;; esac
+grep -q "ipv6.token ::aa" "$FIX/calls" && grep -q "ipv6.addr-gen-mode eui64" "$FIX/calls" && pass "NetworkManager: the bridge takes the IPv6 token and addr-gen-mode" || fail "nm ipv6 token not copied"
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+echo "9: br-wan    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+out=$(lib wan_bridge_run)
+case "$out" in *"OK"*) pass "an IPv6 address that comes back on br-wan passes" ;; *) fail "ipv6 kept but failed: [$out]" ;; esac
 new_case; nm_owner; good_after; touch "$FIX/reject-apply"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac

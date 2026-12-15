@@ -93,6 +93,22 @@ func (s *RouteTableServiceImpl) deriveTransitGatewayStates(ctx context.Context, 
 // An older daemon drops the field when it rewrites a table, so rollback waits
 // for this to reach zero. It never creates the bucket.
 func CountTransitGatewayRoutes(ctx context.Context, js jetstream.JetStream) (int, error) {
+	return countStoredRoutes(ctx, js, func(r storedRouteTarget) bool { return r.TransitGatewayId != "" })
+}
+
+// CountInterfaceRoutes counts stored routes that name a network interface, on
+// the same terms as CountTransitGatewayRoutes.
+func CountInterfaceRoutes(ctx context.Context, js jetstream.JetStream) (int, error) {
+	return countStoredRoutes(ctx, js, func(r storedRouteTarget) bool { return r.NetworkInterfaceId != "" })
+}
+
+// storedRouteTarget is the part of a stored route a rollback drain reads.
+type storedRouteTarget struct {
+	TransitGatewayId   string `json:"transit_gateway_id"`
+	NetworkInterfaceId string `json:"network_interface_id"`
+}
+
+func countStoredRoutes(ctx context.Context, js jetstream.JetStream, counts func(storedRouteTarget) bool) (int, error) {
 	kv, err := js.KeyValue(ctx, KVBucketRouteTables)
 	if errors.Is(err, jetstream.ErrBucketNotFound) {
 		return 0, nil
@@ -117,15 +133,13 @@ func CountTransitGatewayRoutes(ctx context.Context, js jetstream.JetStream) (int
 			return 0, fmt.Errorf("read route table %s: %w", key, err)
 		}
 		var rec struct {
-			Routes []struct {
-				TransitGatewayId string `json:"transit_gateway_id"`
-			} `json:"routes"`
+			Routes []storedRouteTarget `json:"routes"`
 		}
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			return 0, fmt.Errorf("decode route table %s: %w", key, err)
 		}
 		for _, r := range rec.Routes {
-			if r.TransitGatewayId != "" {
+			if counts(r) {
 				n++
 			}
 		}

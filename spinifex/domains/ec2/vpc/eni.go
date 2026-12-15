@@ -95,6 +95,14 @@ type ENIRecord struct {
 	// address at lease expiry. Set from the internal dhcp-disabled tag at
 	// create; threaded straight through to the port layer.
 	SuppressDHCP bool `json:"suppress_dhcp,omitempty"`
+	// SourceDestCheck is nil for the default, true. Only false is stored, so a
+	// record from before this field reads as enabled.
+	SourceDestCheck *bool `json:"source_dest_check,omitempty"`
+}
+
+// SourceDestCheckEnabled reports the interface's source/destination check.
+func (r *ENIRecord) SourceDestCheckEnabled() bool {
+	return r.SourceDestCheck == nil || *r.SourceDestCheck
 }
 
 // eniIsLiveAttachment reports whether the ENI record is a live attachment to

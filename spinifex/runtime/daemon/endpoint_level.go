@@ -126,3 +126,14 @@ func tgwOffered(gate *featurelevel.Gate) func(context.Context) (bool, error) {
 		return gate.Recorded(ctx, featurelevel.TransitGateways)
 	}
 }
+
+// interfaceRouteAdmission admits routes naming a network interface, and a
+// disabled source/destination check, at the feature level.
+func interfaceRouteAdmission(gate *featurelevel.Gate) func(context.Context) (func(), bool, error) {
+	return func(ctx context.Context) (func(), bool, error) {
+		if gate == nil {
+			return func() {}, false, errors.New("feature level gate not ready")
+		}
+		return gate.Admit(ctx, featurelevel.InterfaceRoutes)
+	}
+}

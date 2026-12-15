@@ -14,9 +14,10 @@ fail() { echo "  FAIL - $1"; fails=$((fails + 1)); }
 
 echo "-- setup.sh kernel preflight"
 
-mkdir -p "$TMP/bin" "$TMP/extract"
-# modinfo knows the modules listed in $TMP/modules.
-cat > "$TMP/bin/modinfo" <<'EOF'
+mkdir -p "$TMP/bin" "$TMP/sbin" "$TMP/nosbin" "$TMP/extract"
+# modinfo knows the modules listed in $TMP/modules. It is in $TMP/sbin, which
+# is off PATH, as /usr/sbin is for a non-root user on Debian.
+cat > "$TMP/sbin/modinfo" <<'EOF'
 #!/bin/sh
 mod=$(eval echo "\${$#}")
 grep -qx "$mod" "$STUBDIR/modules" && { echo "/lib/modules/x/$mod.ko"; exit 0; }
@@ -26,20 +27,22 @@ cat > "$TMP/bin/uname" <<'EOF'
 #!/bin/sh
 cat "$STUBDIR/release"
 EOF
-chmod +x "$TMP/bin/modinfo" "$TMP/bin/uname"
+chmod +x "$TMP/sbin/modinfo" "$TMP/bin/uname"
 touch "$TMP/kvm"
 
-# run <modules> <release> <kvm path>: runs main; sets OUT and RC.
+# run <modules> <release> <kvm path> [os id] [sbin path]: runs main; sets OUT and RC.
+# PATH holds no modinfo, so the stub is found only through the sbin path.
 run() {
     printf '%s\n' $1 > "$TMP/modules"
     echo "$2" > "$TMP/release"
     RC=0
-    OUT=$(STUBDIR="$TMP" PATH="$TMP/bin:$PATH" SPINIFEX_KVM_DEV="$3" INSTALL_SPINIFEX_LIB_ONLY=1 TMPROOT="$TMP" bash -c '
+    OUT=$(STUBDIR="$TMP" PATH="$TMP/bin:/usr/bin:/bin" SPINIFEX_SBIN_PATH="${5:-$TMP/sbin}" \
+        SPINIFEX_KVM_DEV="$3" OS_ID="${4:-ubuntu}" INSTALL_SPINIFEX_LIB_ONLY=1 TMPROOT="$TMP" bash -c '
         . "$1"; shift
         info() { :; }
         setup_sudo() { :; }
         resolve_firewall_mode() { :; }
-        detect_os() { ID=ubuntu; }
+        detect_os() { ID=$OS_ID; }
         detect_arch() { :; }
         download_spinifex() { EXTRACT_DIR="$TMPROOT/extract"; }
         handle_upgrade() { :; }
@@ -51,8 +54,27 @@ run() {
 
 ALL="openvswitch geneve vhost_net tun"
 
+if PATH="$TMP/bin:/usr/bin:/bin" command -v modinfo > /dev/null; then
+    echo "setup_preflight_test.sh: modinfo is on /usr/bin or /bin, so PATH cannot hide it"
+    exit 1
+fi
+
 run "$ALL" "6.8.0-generic" "$TMP/kvm"
-[ "$RC" = 0 ] && [ "$OUT" = INSTALL_DEPS ] && pass "with every module and /dev/kvm, the install goes on to the deps stage" || fail "all present: rc=$RC [$OUT]"
+[ "$RC" = 0 ] && [ "$OUT" = INSTALL_DEPS ] && pass "with every module and /dev/kvm, the install goes on to the deps stage, with modinfo only in sbin" || fail "all present: rc=$RC [$OUT]"
+
+run "$ALL" "6.8.0-generic" "$TMP/kvm" ubuntu "$TMP/nosbin"
+case "$OUT" in
+    *INSTALL_DEPS*) fail "a host with no modinfo still reached the deps stage" ;;
+    *"modinfo is not installed"*) [ "$RC" != 0 ] && pass "a host with no modinfo stops, and does not report the modules as missing" || fail "no modinfo: rc=0" ;;
+    *) fail "no modinfo: rc=$RC [$OUT]" ;;
+esac
+
+run "geneve vhost_net tun" "6.12.63+deb13-amd64" "$TMP/kvm" debian
+case "$OUT" in
+    *INSTALL_DEPS*) fail "a missing module on Debian still reached the deps stage" ;;
+    *"has no: openvswitch"*"linux-image-6.12.63+deb13-amd64"*) pass "a missing module on Debian names the Debian kernel package" ;;
+    *) fail "debian missing module: rc=$RC [$OUT]" ;;
+esac
 
 run "geneve vhost_net tun" "6.8.0-generic" "$TMP/kvm"
 case "$OUT" in

@@ -2284,9 +2284,12 @@ EOF
 # Stops before any package install when the running kernel cannot run the
 # datapath, so the operator learns it in seconds, not after the deps stage.
 preflight_kernel() {
-    local mod missing=""
+    local mod missing="" modinfo pkg
+    # modinfo is in sbin, which a non-root shell on Debian has no PATH entry for.
+    modinfo=$(PATH="$PATH:${SPINIFEX_SBIN_PATH:-/usr/local/sbin:/usr/sbin:/sbin}" command -v modinfo) \
+        || fatal "modinfo is not installed, so the installer cannot check the kernel modules. Install kmod, then run this installer again"
     for mod in $SPINIFEX_KERNEL_MODULES; do
-        modinfo -F filename "$mod" > /dev/null 2>&1 || missing="${missing:+$missing }$mod"
+        "$modinfo" -F filename "$mod" > /dev/null 2>&1 || missing="${missing:+$missing }$mod"
     done
     [ -e "${SPINIFEX_KVM_DEV:-/dev/kvm}" ] || missing="${missing:+$missing }/dev/kvm"
     [ -z "$missing" ] && return 0
@@ -2294,7 +2297,11 @@ preflight_kernel() {
         *-tegra)
             fatal "The running kernel $(uname -r) is an NVIDIA L4T kernel, and it has no: $missing. NVIDIA builds L4T with Open vSwitch, Geneve and vhost-net turned off. Boot a kernel that has them, then run this installer again: https://docs.mulgadc.com/docs/install#nvidia-jetson" ;;
     esac
-    fatal "The running kernel $(uname -r) has no: $missing. Install the modules for this kernel (Ubuntu: sudo apt-get install linux-modules-extra-$(uname -r)). For /dev/kvm, turn on virtualisation in the firmware, or nested virtualisation on a VM. Then run this installer again"
+    case "$ID" in
+        debian) pkg="linux-image-$(uname -r)" ;;
+        *) pkg="linux-modules-extra-$(uname -r)" ;;
+    esac
+    fatal "The running kernel $(uname -r) has no: $missing. Install the modules for this kernel (sudo apt-get install $pkg). For /dev/kvm, turn on virtualisation in the firmware, or nested virtualisation on a VM. Then run this installer again"
 }
 
 # Puts the wired uplink on br-wan (scripts/lib/wan-bridge.sh). Never fails the install.

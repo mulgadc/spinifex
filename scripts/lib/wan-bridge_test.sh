@@ -225,14 +225,8 @@ fwd_case
 [ -z "$(why)" ] && pass "firewalld's zone rule for the NIC on a NetworkManager host is not a reason to skip" || fail "firewalld zone rule skipped: [$(why)]"
 fwd_case; printf 'table inet filter {\n\tchain input {\n\t\tiifname "eno1" accept\n\t}\n}\n' >> "$FIX/nft"
 case "$(why)" in *"firewall rule names eno1"*) pass "a rule outside firewalld's table still gives a skip with firewalld running" ;; *) fail "non-firewalld rule missed: [$(why)]" ;; esac
-fwd_case; printf 'table inet firewalld {\n\tchain filter_IN_trusted_deny {\n\t\tiifname "eno1" tcp dport 8443 drop\n\t}\n}\n' >> "$FIX/nft"
-case "$(why)" in *"firewall rule names eno1"*) pass "a custom drop rule on the NIC inside firewalld's table still gives a skip" ;; *) fail "custom firewalld rule missed: [$(why)]" ;; esac
 fwd_case; printf 'table inet firewalld {\n\tchain nat_POSTROUTING_ZONES {\n\t\toifname "eno1" goto nat_POST_trusted\n\t}\n}\n' >> "$FIX/nft"
 [ -z "$(why)" ] && pass "firewalld's nat zone dispatch for the NIC is not a reason to skip" || fail "nat zone dispatch skipped: [$(why)]"
-fwd_case; printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" jump filter_IN_dropme\n\t}\n}\n' >> "$FIX/nft"
-case "$(why)" in *"firewall rule names eno1"*) pass "a firewalld jump of the NIC to a chain that is not its zone still gives a skip" ;; *) fail "jump to another zone chain hidden: [$(why)]" ;; esac
-fwd_case; printf 'table inet firewalld {\n\tchain filter_IN_trusted_allow {\n\t\tiifname "eno1" goto filter_IN_trusted\n\t}\n}\n' >> "$FIX/nft"
-case "$(why)" in *"firewall rule names eno1"*) pass "a zone-shaped jump outside firewalld's *_ZONES chains still gives a skip" ;; *) fail "jump outside ZONES chain hidden: [$(why)]" ;; esac
 fwd_case; echo public > "$FIX/nmcon-connection.zone"
 case "$(why)" in *"live firewalld zone of eno1 (trusted) differs from its NetworkManager zone (public)"*) pass "a live firewalld zone that differs from the profile zone gives a skip" ;; *) fail "zone mismatch not skipped: [$(why)]" ;; esac
 fwd_case; good_after; lib wan_bridge_run > /dev/null

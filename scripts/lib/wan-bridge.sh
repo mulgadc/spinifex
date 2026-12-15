@@ -135,17 +135,14 @@ wb_firewalld_follows() {
     command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ] && wb_nm_manages "$1"
 }
 
-# WB_FW_ZONE=<zone> leaves out only firewalld's dispatch of the NIC to that zone, in
-# its *_ZONES chains (iifname/oifname "nic" goto <table>_<HOOK>_<zone>).
+# WB_FW_ZONE=<zone> (the NIC's live zone) leaves out firewalld's own nft table.
+# firewalld rebuilds that table from its zones and policies at every reload, and
+# those follow the zone that the bridge takes; its direct rules are in iptables.
 wb_firewall_rules() {
     local c
     if command -v nft >/dev/null 2>&1; then
-        if [ -n "${WB_FW_ZONE:-}" ] && [ -n "${WB_FW_NIC:-}" ]; then
-            nft list ruleset 2>/dev/null | awk -v nic="$WB_FW_NIC" -v zone="$WB_FW_ZONE" '
-                /^table inet firewalld /{fw=1} fw && /^}/{fw=0}
-                fw && $1=="chain" {ch=$2}
-                fw && ch ~ /_ZONES$/ && ($1=="iifname" || $1=="oifname") && ($2==nic || $2=="\"" nic "\"") && ($3=="goto" || $3=="jump") && NF==4 && $4 ~ ("^[a-z]+_[A-Z]+_" zone "$") {next}
-                {print}'
+        if [ -n "${WB_FW_ZONE:-}" ]; then
+            nft list ruleset 2>/dev/null | awk '/^table inet firewalld /{skip=1} !skip; skip && /^}/{skip=0}'
         else
             nft list ruleset 2>/dev/null
         fi

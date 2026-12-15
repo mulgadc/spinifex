@@ -148,9 +148,10 @@ wb_firewall_names() {
     done | grep -q hit
 }
 
-# True when a firewall rule matches on interface groups, which a move can change.
-wb_firewall_groups() {
-    wb_firewall_rules | grep -qE 'iifgroup|oifgroup|devgroup|--(src|dst)-group'
+# True when a firewall rule matches an interface by something other than its name
+# (group, kind, type, bridge name or port), which moving the uplink can change.
+wb_firewall_iface_attrs() {
+    wb_firewall_rules | grep -qE '(i|o)if(group|kind|type)|(i|o)br(name|iport|vproto|pvid)|devgroup|physdev|--(src|dst)-group'
 }
 
 wb_nm_manages() {
@@ -252,8 +253,8 @@ wb_why_not() {
     if wb_firewall_names "$WB_BRIDGE"; then
         echo "a firewall rule names $WB_BRIDGE, and it would start to match the uplink traffic"; return 1
     fi
-    if wb_firewall_groups; then
-        echo "a firewall rule matches on interface groups, and $WB_BRIDGE may be in a different group from $nic"; return 1
+    if wb_firewall_iface_attrs; then
+        echo "a firewall rule matches interfaces by group, kind, type or bridge, and $WB_BRIDGE differs from $nic in those"; return 1
     fi
     local cloud
     if cloud=$(wb_cloud_vendor); then

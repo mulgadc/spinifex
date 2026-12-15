@@ -403,9 +403,13 @@ case "$(why)" in *"firewall rule names eno1"*) pass "an iptables wildcard that m
 new_case; nm_owner; echo '    iifname "br-wan" tcp dport 8443 accept' > "$FIX/nft"
 case "$(why)" in *"firewall rule names br-wan"*) pass "an nft rule that names br-wan gives a skip" ;; *) fail "br-wan rule not detected: [$(why)]" ;; esac
 new_case; nm_owner; echo '    iifgroup 5 tcp dport 8443 drop' > "$FIX/nft"
-case "$(why)" in *"interface groups"*) pass "an nft interface-group rule gives a skip" ;; *) fail "iifgroup rule not detected: [$(why)]" ;; esac
+case "$(why)" in *"by group, kind, type or bridge"*) pass "an nft interface-group rule gives a skip" ;; *) fail "iifgroup rule not detected: [$(why)]" ;; esac
 new_case; nm_owner; printf -- '-A INPUT -m devgroup --src-group 0x5 -j DROP\n' > "$FIX/iptables-save"
-case "$(why)" in *"interface groups"*) pass "an iptables devgroup rule gives a skip" ;; *) fail "devgroup rule not detected: [$(why)]" ;; esac
+case "$(why)" in *"by group, kind, type or bridge"*) pass "an iptables devgroup rule gives a skip" ;; *) fail "devgroup rule not detected: [$(why)]" ;; esac
+new_case; nm_owner; echo '    iifkind "bridge" tcp dport 8443 accept' > "$FIX/nft"
+case "$(why)" in *"by group, kind, type or bridge"*) pass "an nft interface-kind rule gives a skip" ;; *) fail "iifkind rule not detected: [$(why)]" ;; esac
+new_case; nm_owner; echo '-A FORWARD -m physdev --physdev-in eno1 -j ACCEPT' > "$FIX/iptables-save"
+case "$(why)" in *"names eno1"*|*"by group, kind, type or bridge"*) pass "an iptables physdev rule gives a skip" ;; *) fail "physdev rule not detected: [$(why)]" ;; esac
 new_case; nm_owner; echo '    iifname "ime-*" accept' > "$FIX/nft"
 [ -z "$(why)" ] && pass "a wildcard that does not match the NIC is not a reason to skip" || fail "ime-* wildcard skipped: [$(why)]"
 new_case; nm_owner

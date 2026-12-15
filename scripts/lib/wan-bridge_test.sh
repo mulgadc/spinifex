@@ -29,6 +29,7 @@ case "$args" in
     "-4 route show dev "*) f "routes-${args##* }" ;;
     "-4 route show default dev "*) f "routes-${args##* }" | grep '^default' ;;
     "-6 route get "*) f "route6-get" ;;
+    "-6 route show dev "*) f "routes6-${args##* }" ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
     "-6 -o addr show dev "*" scope global") d=${args#-6 -o addr show dev }; f "addr6-${d%% *}" ;;
     "rule show") f rules ;;
@@ -447,6 +448,19 @@ echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       
 echo "9: br-wan    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
 out=$(lib wan_bridge_run)
 case "$out" in *"OK"*) pass "an IPv6 address that comes back on br-wan passes" ;; *) fail "ipv6 kept but failed: [$out]" ;; esac
+new_case; nm_owner; good_after
+printf 'fe80::/64 proto kernel metric 256 pref medium\n2001:db8:99::/48 via 2001:db8::1 proto static metric 100 pref medium\ndefault via fe80::1 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "2001:db8:99::/48 via 2001:db8::1" > "$FIX/nmcon-ipv6.routes"
+out=$(lib wan_bridge_run)
+dir=$(ls -d "$FIX"/backup/*)
+[ "$(cat "$dir/routes6")" = "2001:db8:99::/48 2001:db8::1" ] && pass "only the static IPv6 route of the NIC is recorded" || fail "routes6: [$(cat "$dir/routes6")]"
+case "$out" in *"old config is back"*) pass "a static IPv6 route missing from br-wan restores the old config" ;; *) fail "ipv6 route loss not caught: [$out]" ;; esac
+grep -q "ipv6.routes 2001:db8:99::/48 via 2001:db8::1" "$FIX/calls" && pass "NetworkManager: the bridge takes the IPv6 routes" || fail "nm ipv6 routes not copied"
+new_case; nm_owner; good_after
+echo "2001:db8:99::/48 via 2001:db8::1 proto static metric 100 pref medium" > "$FIX/routes6-eno1"
+echo "2001:db8:99::/48 via 2001:db8::1 proto static metric 100 pref medium" > "$FIX/routes6-br-wan.after"
+out=$(lib wan_bridge_run)
+case "$out" in *"OK"*) pass "a static IPv6 route that comes back on br-wan passes" ;; *) fail "ipv6 route kept but failed: [$out]" ;; esac
 new_case; nm_owner; good_after; touch "$FIX/reject-apply"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac

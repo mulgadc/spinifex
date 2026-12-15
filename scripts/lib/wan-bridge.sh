@@ -38,6 +38,11 @@ wb_routes() {
     ip -4 route show dev "$1" 2>/dev/null | awk '$0 !~ /proto kernel/ {via="-"; for(i=2;i<NF;i++) if($i=="via") via=$(i+1); print $1, via}'
 }
 
+# Static IPv6 routes of the NIC; kernel and RA routes come back on their own.
+wb_routes6() {
+    ip -6 route show dev "$1" 2>/dev/null | awk '$0 !~ /proto (kernel|ra)/ {via="-"; for(i=2;i<NF;i++) if($i=="via") via=$(i+1); print $1, via}'
+}
+
 # The ports sshd listens on (22 when none are found), as an ss filter.
 wb_ssh_filter() {
     local ports p f=""
@@ -364,6 +369,8 @@ wb_write_scripts() {
                 ipv4r=$(wb_nm_get "$old_uuid" ipv4.routes)
                 local agm tok
                 agm=$(wb_nm_get "$old_uuid" ipv6.addr-gen-mode); tok=$(wb_nm_get "$old_uuid" ipv6.token)
+                local r6 g6
+                r6=$(wb_nm_get "$old_uuid" ipv6.routes); g6=$(wb_nm_get "$old_uuid" ipv6.gateway)
                 printf 'nmcli connection add type bridge ifname %s con-name %s bridge.stp no bridge.mac-address %s ipv4.method %s' \
                     "$WB_BRIDGE" "$WB_BRIDGE" "$mac" "${ipv4m:-auto}"
                 [ -n "$ipv4a" ] && printf " ipv4.addresses '%s'" "$ipv4a"
@@ -374,6 +381,8 @@ wb_write_scripts() {
                 [ -n "$metric" ] && printf " ipv4.route-metric %s" "$metric"
                 [ -n "$agm" ] && printf " ipv6.addr-gen-mode '%s'" "$agm"
                 [ -n "$tok" ] && printf " ipv6.token '%s'" "$tok"
+                [ -n "$r6" ] && printf " ipv6.routes '%s'" "$r6"
+                [ -n "$g6" ] && printf " ipv6.gateway '%s'" "$g6"
                 printf " ipv6.method %s || exit 1\n" "${ipv6m:-auto}"
                 echo "nmcli connection add type ethernet ifname $nic con-name $WB_BRIDGE-port-$nic master $WB_BRIDGE slave-type bridge || { sh '$dir/restore.sh' && touch '$dir/restored'; exit 1; }"
                 printf "printf '[main]\\\\nno-auto-default=%s\\\\n' > %s/NetworkManager/conf.d/90-spinifex-br-wan.conf\n" "$mac" "$WB_ETC"
@@ -413,6 +422,10 @@ wb_write_scripts() {
             [ -n "$dest" ] || continue
             echo "    [ \"\$(ip -4 route get $dest | awk 'NR==1 {d=\"\";v=\"-\"; for(i=1;i<NF;i++){if(\$i==\"dev\")d=\$(i+1); if(\$i==\"via\")v=\$(i+1)}; print d, v}')\" = \"$WB_BRIDGE $via\" ] || return 1"
         done < "$dir/ssh-peers"
+        while read -r dest via; do
+            [ -n "$dest" ] || continue
+            echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$dest\" {v=\"-\"; for(i=2;i<NF;i++) if(\$i==\"via\") v=\$(i+1); if(v==\"$via\") f=1} END{exit !f}' || return 1"
+        done < "$dir/routes6"
         while read -r a6; do
             [ -n "$a6" ] || continue
             echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -qF ' $a6 ' || return 1"
@@ -512,6 +525,7 @@ wan_bridge_run() {
             ;;
     esac
     wb_routes "$nic" > "$dir/routes"
+    wb_routes6 "$nic" > "$dir/routes6"
     # Each stable IPv6 address must come back on the bridge; temporary ones rotate anyway.
     ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-addrs"
     wb_ssh_peers "$nic" > "$dir/ssh-peers"

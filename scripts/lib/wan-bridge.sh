@@ -129,9 +129,22 @@ wb_cloud_vendor() {
 }
 
 # Every active ruleset: nftables, and iptables through both the nft and the legacy backend.
+# firewalld binds each interface to a zone; on a NetworkManager host the bridge
+# takes the zone of the NIC, so firewalld's own table follows the move.
+wb_firewalld_follows() {
+    command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ] && wb_nm_manages "$1"
+}
+
+# WB_FW_SKIP_FIREWALLD=1 leaves out firewalld's nft table.
 wb_firewall_rules() {
     local c
-    command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null
+    if command -v nft >/dev/null 2>&1; then
+        if [ "${WB_FW_SKIP_FIREWALLD:-0}" = 1 ]; then
+            nft list ruleset 2>/dev/null | awk '/^table inet firewalld /{skip=1} !skip; skip && /^}/{skip=0}'
+        else
+            nft list ruleset 2>/dev/null
+        fi
+    fi
     for c in iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
         command -v "$c" >/dev/null 2>&1 && "$c" 2>/dev/null
     done
@@ -317,13 +330,15 @@ wb_why_not() {
     if fwr=$(wb_firewall_unverified); then
         echo "the firewall rules cannot be checked ($fwr)"; return 1
     fi
-    if wb_firewall_names "$nic"; then
+    local fwd=0
+    wb_firewalld_follows "$nic" && fwd=1
+    if WB_FW_SKIP_FIREWALLD=$fwd wb_firewall_names "$nic"; then
         echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1
     fi
-    if wb_firewall_names "$WB_BRIDGE"; then
+    if WB_FW_SKIP_FIREWALLD=$fwd wb_firewall_names "$WB_BRIDGE"; then
         echo "a firewall rule names $WB_BRIDGE, and it would start to match the uplink traffic"; return 1
     fi
-    if wb_firewall_iface_attrs; then
+    if WB_FW_SKIP_FIREWALLD=$fwd wb_firewall_iface_attrs; then
         echo "a firewall rule matches interfaces by group, kind, type or bridge, and $WB_BRIDGE differs from $nic in those"; return 1
     fi
     local cloud
@@ -485,6 +500,9 @@ wb_write_scripts() {
                 r6=$(wb_nm_get "$old_uuid" ipv6.routes); g6=$(wb_nm_get "$old_uuid" ipv6.gateway)
                 local zone
                 zone=$(wb_nm_get "$old_uuid" connection.zone)
+                if [ -z "$zone" ] && wb_firewalld_follows "$nic"; then
+                    zone=$(firewall-cmd --get-zone-of-interface="$nic" 2>/dev/null)
+                fi
                 printf 'nmcli connection add type bridge ifname %s con-name %s bridge.stp no bridge.mac-address %s ipv4.method %s' \
                     "$WB_BRIDGE" "$WB_BRIDGE" "$mac" "${ipv4m:-auto}"
                 [ -n "$ipv4a" ] && printf " ipv4.addresses '%s'" "$ipv4a"

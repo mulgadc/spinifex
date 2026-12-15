@@ -214,6 +214,21 @@ new_case; nm_owner; printf '50:\tfrom all iif eno10 lookup main\n' >> "$FIX/rule
 
 new_case; nm_owner; echo '    iifname "eno1" tcp dport 22 accept' > "$FIX/nft"
 case "$(why)" in *"firewall rule names eno1"*) pass "an nft rule that names the NIC gives a skip" ;; *) fail "nft rule not detected" ;; esac
+# firewalld: its zone table names the NIC, and the bridge takes the NIC's zone.
+fwd_case() {
+    new_case; nm_owner
+    printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" goto filter_IN_public\n\t}\n}\n' > "$FIX/nft"
+    printf '#!/bin/sh\ncase "$1" in --state) echo running ;; --get-zone-of-interface=*) echo trusted ;; esac\n' > "$STUB/firewall-cmd"; chmod +x "$STUB/firewall-cmd"
+}
+fwd_case
+[ -z "$(why)" ] && pass "firewalld's zone rule for the NIC on a NetworkManager host is not a reason to skip" || fail "firewalld zone rule skipped: [$(why)]"
+fwd_case; printf 'table inet filter {\n\tchain input {\n\t\tiifname "eno1" accept\n\t}\n}\n' >> "$FIX/nft"
+case "$(why)" in *"firewall rule names eno1"*) pass "a rule outside firewalld's table still gives a skip with firewalld running" ;; *) fail "non-firewalld rule missed: [$(why)]" ;; esac
+fwd_case; good_after; lib wan_bridge_run > /dev/null
+grep -q "connection.zone trusted" "$FIX/calls" && pass "NetworkManager: the bridge takes the NIC's firewalld zone" || fail "firewalld zone not copied: [$(grep 'type bridge' "$FIX/calls")]"
+rm -f "$STUB/firewall-cmd"
+new_case; printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" goto filter_IN_public\n\t}\n}\n' > "$FIX/nft"
+case "$(why)" in *"firewall rule names eno1"*) pass "a firewalld zone rule without firewalld running still gives a skip" ;; *) fail "firewalld table skipped with no firewalld: [$(why)]" ;; esac
 
 new_case; nm_owner; echo '-A INPUT -i eno1 -j ACCEPT' > "$FIX/iptables-save"
 case "$(why)" in *"firewall rule names eno1"*) pass "an iptables rule that names the NIC gives a skip" ;; *) fail "iptables rule not detected" ;; esac

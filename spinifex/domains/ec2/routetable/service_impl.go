@@ -742,6 +742,47 @@ func validDestination(destCidr string) (netip.Prefix, error) {
 	return dest, nil
 }
 
+// canonicalDestination is a route destination masked to its prefix, as AWS
+// stores it, so 192.0.2.1/24 and 192.0.2.0/24 name one route.
+func canonicalDestination(destCidr string) (string, error) {
+	dest, err := validDestination(destCidr)
+	if err != nil {
+		return "", err
+	}
+	return dest.Masked().String(), nil
+}
+
+// sameDestination reports whether a stored destination names canonical. A
+// stored destination that does not parse matches only its own text.
+func sameDestination(stored, canonical string) bool {
+	if p, err := netip.ParsePrefix(stored); err == nil {
+		return p.Masked().String() == canonical
+	}
+	return stored == canonical
+}
+
+const (
+	createRouteTargets  = "The request must contain exactly one of gatewayId, localGatewayId, carrierGatewayId, natGatewayId, networkInterfaceId, vpcPeeringConnectionId, egressOnlyInternetGatewayId, transitGatewayId, vpcEndpointId, coreNetworkArn or instanceId"
+	replaceRouteTargets = createRouteTargets + ", or must have localTarget set to true"
+)
+
+// checkOneTarget refuses a request that names more than one route target.
+func checkOneTarget(msg string, local bool, targets ...*string) error {
+	n := 0
+	if local {
+		n++
+	}
+	for _, t := range targets {
+		if aws.StringValue(t) != "" {
+			n++
+		}
+	}
+	if n > 1 {
+		return awserrors.Errorf(awserrors.ErrorInvalidParameterCombination, "%s", msg)
+	}
+	return nil
+}
+
 func rtbNotFoundError(id string) error {
 	return awserrors.IDNotFound(awserrors.ErrorInvalidRouteTableIDNotFound, "routeTable", id)
 }
@@ -757,6 +798,11 @@ func gatewayNotFoundError(id string) error {
 func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.CreateRouteInput, accountID string) (*ec2.CreateRouteOutput, error) {
 	if input.RouteTableId == nil || *input.RouteTableId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	if err := checkOneTarget(createRouteTargets, false, input.GatewayId, input.LocalGatewayId, input.CarrierGatewayId,
+		input.NatGatewayId, input.NetworkInterfaceId, input.VpcPeeringConnectionId, input.EgressOnlyInternetGatewayId,
+		input.TransitGatewayId, input.VpcEndpointId, input.CoreNetworkArn, input.InstanceId); err != nil {
+		return nil, err
 	}
 	if err := s.endpointRouteWrite(input.DestinationPrefixListId, input.GatewayId, input.VpcEndpointId); err != nil {
 		return nil, err
@@ -866,13 +912,19 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 	if err := checkRouteOutsideVPC(record, destCidr); err != nil {
 		return nil, err
 	}
+	canonical, err := canonicalDestination(destCidr)
+	if err != nil {
+		return nil, err
+	}
+	destCidr = canonical
+	route.DestinationCidrBlock = canonical
 
 	published, exists := false, false
 	err = s.mutateRouteTableCAS(ctx, accountID, rtbID, func(rec *RouteTableRecord) (bool, error) {
 		// AWS answers a repeated gateway route with success; a repeated NAT
 		// gateway route, or any other target, is a conflict.
 		for _, r := range rec.Routes {
-			if r.DestinationCidrBlock != destCidr {
+			if !sameDestination(r.DestinationCidrBlock, destCidr) {
 				continue
 			}
 			if route.GatewayId != "" && r.GatewayId == route.GatewayId && r.NatGatewayId == "" {
@@ -927,13 +979,17 @@ func (s *RouteTableServiceImpl) DeleteRoute(ctx context.Context, input *ec2.Dele
 
 	rtbID := *input.RouteTableId
 	destCidr := *input.DestinationCidrBlock
+	match := destCidr
+	if canonical, err := canonicalDestination(destCidr); err == nil {
+		match = canonical
+	}
 
 	var record *RouteTableRecord
 	var departing RouteRecord
 	err := s.mutateRouteTableCAS(ctx, accountID, rtbID, func(rec *RouteTableRecord) (bool, error) {
 		idx := -1
 		for i, r := range rec.Routes {
-			if r.DestinationCidrBlock == destCidr {
+			if sameDestination(r.DestinationCidrBlock, match) {
 				idx = i
 				break
 			}
@@ -978,6 +1034,11 @@ func (s *RouteTableServiceImpl) DeleteRoute(ctx context.Context, input *ec2.Dele
 func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.ReplaceRouteInput, accountID string) (*ec2.ReplaceRouteOutput, error) {
 	if input.RouteTableId == nil || *input.RouteTableId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	if err := checkOneTarget(replaceRouteTargets, aws.BoolValue(input.LocalTarget), input.GatewayId, input.LocalGatewayId,
+		input.CarrierGatewayId, input.NatGatewayId, input.NetworkInterfaceId, input.VpcPeeringConnectionId,
+		input.EgressOnlyInternetGatewayId, input.TransitGatewayId, input.VpcEndpointId, input.CoreNetworkArn, input.InstanceId); err != nil {
+		return nil, err
 	}
 	if err := s.endpointRouteWrite(input.DestinationPrefixListId, input.GatewayId, input.VpcEndpointId); err != nil {
 		return nil, err
@@ -1027,14 +1088,15 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
-	if _, err := validDestination(destCidr); err != nil {
+	canonical, err := canonicalDestination(destCidr)
+	if err != nil {
 		return nil, err
 	}
 
 	err = s.mutateRouteTableCAS(ctx, accountID, rtbID, func(rec *RouteTableRecord) (bool, error) {
 		idx := -1
 		for i, r := range rec.Routes {
-			if r.DestinationCidrBlock == destCidr {
+			if sameDestination(r.DestinationCidrBlock, canonical) {
 				idx = i
 				break
 			}

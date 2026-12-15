@@ -82,3 +82,15 @@ export function regionLocation(
 ): RegionLocation | undefined {
   return region ? AWS_REGIONS.get(region.toLowerCase()) : undefined
 }
+
+// Commercial AWS regions for a picker, ordered by name. China and GovCloud
+// need separate AWS accounts, so they are left out.
+export const COMMERCIAL_REGIONS: { region: string; label: string }[] = [
+  ...AWS_REGIONS,
+]
+  .flatMap(([region, { city }]) =>
+    region.startsWith("cn-") || region.includes("-gov-")
+      ? []
+      : [{ region, label: `${city} (${region})` }],
+  )
+  .toSorted((a, b) => a.region.localeCompare(b.region))

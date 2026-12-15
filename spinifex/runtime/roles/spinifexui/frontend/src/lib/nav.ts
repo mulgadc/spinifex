@@ -2,6 +2,7 @@ import type { LinkProps } from "@tanstack/react-router"
 import {
   Activity,
   ArrowLeftRight,
+  CloudUpload,
   Brain,
   Cable,
   Camera,
@@ -68,6 +69,23 @@ export interface NavGroup {
 }
 
 export const NAV: readonly NavGroup[] = [
+  // The literal comparison lets the bundler drop this group from a default
+  // build; the migration routes are not in the generated route types.
+  ...(import.meta.env.VITE_FEATURE_AWS_MIGRATION === "true"
+    ? [
+        {
+          label: "Migration",
+          items: [
+            {
+              label: "Migrate from AWS",
+              icon: CloudUpload,
+              // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: the flag-on build adds /migrate under _auth before the router starts
+              to: "/migrate" as LinkProps["to"] & string,
+            },
+          ],
+        },
+      ]
+    : []),
   {
     label: "General",
     items: [

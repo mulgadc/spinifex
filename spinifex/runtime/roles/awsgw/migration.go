@@ -1,0 +1,170 @@
+package awsgw
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// migrationHTTPTimeout bounds one outbound call to AWS.
+const migrationHTTPTimeout = 15 * time.Second
+
+// migrationJobHTTPTimeout bounds one call of a copy, which can move a block
+// or an object part.
+const migrationJobHTTPTimeout = 5 * time.Minute
+
+// migrationEnv is where the jobs reach this cluster. Empty fields disable
+// the jobs; the connection actions still work.
+type migrationEnv struct {
+	NATS       *nats.Conn
+	STS        run.LocalSessions
+	NodeID     string
+	Region     string
+	GatewayURL string
+	S3URL      string
+	CAPath     string
+	WorkDir    string
+	// ConnectTemplateURL is the hosted connection template; empty means no
+	// quick-create link.
+	ConnectTemplateURL string
+	// Objects and Bucket are the platform object store and bucket.
+	Objects run.Objects
+	Bucket  string
+}
+
+// migrationSetup serves the migration API only on a node that enables it. A
+// disabled node registers no spinifex-migration service and opens no CA.
+func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byte, enabled bool, env migrationEnv) (migrationawsapi.Deps, []dispatch.Registration) {
+	if !enabled {
+		return migrationawsapi.Deps{}, nil
+	}
+	deps := migrationRegistration(ctx, js, masterKey, env)
+	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
+}
+
+// migrationRegistration serves the connection actions. A gateway that cannot
+// open the migration CA still starts; the actions then answer unavailable.
+func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKey []byte, env migrationEnv) migrationawsapi.Deps {
+	svc, kv, err := migrationConnections(ctx, js, masterKey)
+	if err != nil {
+		slog.WarnContext(ctx, "AWS migration connections unavailable", "err", err)
+		return migrationawsapi.Deps{}
+	}
+	deps := migrationawsapi.Deps{Connections: svc, ConnectTemplateURL: env.ConnectTemplateURL}
+	jobs, err := migrationJobs(ctx, svc, kv, env)
+	if err != nil {
+		slog.WarnContext(ctx, "AWS migration jobs unavailable", "err", err)
+		return deps
+	}
+	deps.Jobs = jobs
+	go jobs.RunApplyWatcher(ctx)
+	return deps
+}
+
+func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey []byte) (*connect.Service, jetstream.KeyValue, error) {
+	kv, err := connect.OpenBucket(ctx, js)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open migration bucket: %w", err)
+	}
+	ca, err := connect.LoadOrCreateCA(ctx, kv, masterKey, time.Now())
+	if err != nil {
+		return nil, nil, err
+	}
+	iss, err := issuer.New(ca.Cert, ca.Key(), ca.ClusterID, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	httpc := &http.Client{Timeout: migrationHTTPTimeout}
+	return &connect.Service{
+		Store:    &connect.KVStore{KV: kv},
+		CA:       ca,
+		Issuer:   iss,
+		Sessions: &issuer.Client{HTTP: httpc},
+		Identity: &connect.STSReader{HTTP: httpc},
+	}, kv, nil
+}
+
+func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyValue, env migrationEnv) (*run.Service, error) {
+	if env.NATS == nil || env.STS == nil || env.GatewayURL == "" || env.S3URL == "" || env.WorkDir == "" {
+		return nil, fmt.Errorf("gateway or S3 endpoint unknown")
+	}
+	if env.Objects == nil || env.Bucket == "" {
+		return nil, fmt.Errorf("the platform bucket is not configured")
+	}
+	caPEM, err := os.ReadFile(env.CAPath)
+	if err != nil {
+		return nil, fmt.Errorf("read cluster CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("cluster CA %s holds no certificate", env.CAPath)
+	}
+	local := &http.Client{Timeout: migrationJobHTTPTimeout, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}, MaxIdleConnsPerHost: 32}}
+	remote := &http.Client{Timeout: migrationJobHTTPTimeout, Transport: &http.Transport{MaxIdleConnsPerHost: 32}}
+	cache := issuer.NewCache(svc.Issuer, svc.Sessions, svc, nil)
+	return &run.Service{
+		Store:       &run.Store{KV: kv, Objects: env.Objects, Bucket: env.Bucket},
+		Connections: svc,
+		AWS:         cache,
+		Local:       env.STS,
+		NodeID:      env.NodeID,
+		Tofu:        &run.ExecRunner{},
+		Background:  ctx,
+		Config: run.Config{
+			Region: env.Region,
+			Endpoints: generate.Endpoints{EC2: env.GatewayURL, ELBv2: env.GatewayURL, IAM: env.GatewayURL,
+				STS: env.GatewayURL, S3: env.S3URL},
+			GuestS3Endpoint: env.S3URL,
+			CAPath:          env.CAPath,
+			CAPEM:           caPEM,
+			WorkDir:         env.WorkDir,
+			HTTP:            local,
+			AWSHTTP:         remote,
+		},
+	}, nil
+}
+
+// migrationWorkDir is where the generated projects are applied.
+func migrationWorkDir(baseDir string) string {
+	if d := os.Getenv("SPINIFEX_BASE_DIR"); d != "" {
+		return filepath.Join(d, "migration")
+	}
+	if baseDir != "" {
+		return filepath.Join(baseDir, "migration")
+	}
+	return ""
+}
+
+// migrationDrainTimeout is how long a stopping gateway waits for the applies to stop OpenTofu.
+// It is shorter than TimeoutStopSec of the unit.
+const migrationDrainTimeout = 110 * time.Second
+
+// drainMigrations stops the applies and waits for OpenTofu to write its state.
+func drainMigrations(deps migrationawsapi.Deps, limit time.Duration) {
+	d, ok := deps.Jobs.(interface{ Drain(context.Context) error })
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	if err := d.Drain(ctx); err != nil {
+		slog.Warn("AWS migration applies did not stop in time", "err", err)
+	}
+}

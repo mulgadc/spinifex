@@ -2,10 +2,18 @@ package ochre
 
 import (
 	"regexp"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/bedrock"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+)
+
+// AWS limits a sensitive information policy to 30 regex filters and each
+// regex pattern to 500 characters.
+const (
+	maxGuardrailRegexes            = 30
+	maxGuardrailRegexPatternLength = 500
 )
 
 // errUnsupportedGuardrail reports a guardrail setting the filter engine cannot
@@ -52,9 +60,15 @@ func validateGuardrailView(view guardrailView) error {
 				return errUnsupportedGuardrail("PII action %q is not supported", aws.StringValue(e.Action))
 			}
 		}
+		if len(s.RegexesConfig) > maxGuardrailRegexes {
+			return errUnsupportedGuardrail("a guardrail allows at most %d regex filters", maxGuardrailRegexes)
+		}
 		for _, r := range s.RegexesConfig {
 			if r == nil || aws.StringValue(r.Name) == "" || aws.StringValue(r.Pattern) == "" {
 				return errUnsupportedGuardrail("a regex filter must have a name and a pattern")
+			}
+			if utf8.RuneCountInString(aws.StringValue(r.Pattern)) > maxGuardrailRegexPatternLength {
+				return errUnsupportedGuardrail("regex filter %q has a pattern longer than %d characters", aws.StringValue(r.Name), maxGuardrailRegexPatternLength)
 			}
 			if _, err := regexp.Compile(aws.StringValue(r.Pattern)); err != nil {
 				return errUnsupportedGuardrail("regex filter %q has an invalid pattern", aws.StringValue(r.Name))

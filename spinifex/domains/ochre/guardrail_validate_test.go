@@ -3,7 +3,9 @@ package ochre
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -45,6 +47,12 @@ func unsupportedGuardrailMutations() map[string]func(*bedrock.CreateGuardrailInp
 		},
 		"invalid regex": func(in *bedrock.CreateGuardrailInput) {
 			in.SensitiveInformationPolicyConfig.RegexesConfig[0].Pattern = aws.String(`(\d{12}`)
+		},
+		"31 regex filters": func(in *bedrock.CreateGuardrailInput) {
+			in.SensitiveInformationPolicyConfig.RegexesConfig = regexFilters(maxGuardrailRegexes + 1)
+		},
+		"501-character regex pattern": func(in *bedrock.CreateGuardrailInput) {
+			in.SensitiveInformationPolicyConfig.RegexesConfig[0].Pattern = aws.String(strings.Repeat("a", maxGuardrailRegexPatternLength+1))
 		},
 		"regex action NONE": func(in *bedrock.CreateGuardrailInput) {
 			in.SensitiveInformationPolicyConfig.RegexesConfig[0].Action = aws.String("NONE")
@@ -122,8 +130,18 @@ func TestUpdateGuardrail_RejectedUpdateLeavesDraftUnchanged(t *testing.T) {
 // before validation existed would hold.
 func storeUnsupportedGuardrail(t *testing.T, store *GuardrailStore) string {
 	t.Helper()
+	content := &bedrock.GuardrailContentPolicyConfig{FiltersConfig: []*bedrock.GuardrailContentFilterConfig{
+		{Type: aws.String(bedrock.GuardrailContentFilterTypeViolence), InputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh), OutputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh)},
+	}}
+	return storeGuardrailWithView(t, store, "stored", func(v *guardrailView) { v.ContentPolicy = content })
+}
+
+// storeGuardrailWithView writes a READY guardrail with version 1, then applies
+// mutate to the draft and the version directly in the store.
+func storeGuardrailWithView(t *testing.T, store *GuardrailStore, name string, mutate func(*guardrailView)) string {
+	t.Helper()
 	ctx := context.Background()
-	created, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("stored"))
+	created, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput(name))
 	require.NoError(t, err)
 	_, err = CreateGuardrailVersion(ctx, grCallerAccount, store, &bedrock.CreateGuardrailVersionInput{GuardrailIdentifier: created.GuardrailId})
 	require.NoError(t, err)
@@ -133,12 +151,9 @@ func storeUnsupportedGuardrail(t *testing.T, store *GuardrailStore) string {
 	rec, rev, found, err := store.getRevision(ctx, key)
 	require.NoError(t, err)
 	require.True(t, found)
-	content := &bedrock.GuardrailContentPolicyConfig{FiltersConfig: []*bedrock.GuardrailContentFilterConfig{
-		{Type: aws.String(bedrock.GuardrailContentFilterTypeViolence), InputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh), OutputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh)},
-	}}
-	rec.ContentPolicy = content
+	mutate(&rec.guardrailView)
 	snap := rec.Versions["1"]
-	snap.ContentPolicy = content
+	mutate(&snap.guardrailView)
 	rec.Versions["1"] = snap
 	require.NoError(t, store.update(ctx, key, rec, rev))
 	return id
@@ -280,4 +295,126 @@ func TestStoredUnsupportedGuardrail_ApplyAndInferenceFail(t *testing.T) {
 	assert.Zero(t, chatHits.Load(), "a refused guardrail must keep the chat model uncalled")
 	assert.Zero(t, completionHits.Load(), "a refused guardrail must keep the completions model uncalled")
 	assert.Equal(t, before, storedGuardrailJSON(t, store, id), "a refused apply must not change the record")
+}
+
+// regexFilters returns n valid, distinct BLOCK regex filters.
+func regexFilters(n int) []*bedrock.GuardrailRegexConfig {
+	out := make([]*bedrock.GuardrailRegexConfig, n)
+	for i := range out {
+		out[i] = &bedrock.GuardrailRegexConfig{
+			Name:    aws.String(fmt.Sprintf("rx-%d", i)),
+			Pattern: aws.String(fmt.Sprintf(`id-%d-\d+`, i)),
+			Action:  aws.String(bedrock.GuardrailSensitiveInformationActionBlock),
+		}
+	}
+	return out
+}
+
+func TestValidateGuardrailView_RegexBounds(t *testing.T) {
+	withRegexes := func(rs []*bedrock.GuardrailRegexConfig) guardrailView {
+		return guardrailView{SensitiveInformationPolicy: &bedrock.GuardrailSensitiveInformationPolicyConfig{RegexesConfig: rs}}
+	}
+	withPattern := func(p string) guardrailView {
+		rs := regexFilters(1)
+		rs[0].Pattern = aws.String(p)
+		return withRegexes(rs)
+	}
+	overCount := regexFilters(maxGuardrailRegexes + 1)
+	overCount[0] = nil
+
+	cases := []struct {
+		name    string
+		view    guardrailView
+		wantErr string
+	}{
+		{name: "30 regex filters", view: withRegexes(regexFilters(maxGuardrailRegexes))},
+		{name: "31 regex filters", view: withRegexes(regexFilters(maxGuardrailRegexes + 1)), wantErr: "at most 30 regex filters"},
+		{name: "count checked before entries", view: withRegexes(overCount), wantErr: "at most 30 regex filters"},
+		{name: "500-character pattern", view: withPattern(strings.Repeat("a", maxGuardrailRegexPatternLength))},
+		{name: "500 multibyte characters", view: withPattern(strings.Repeat("é", maxGuardrailRegexPatternLength))},
+		{name: "501-character pattern", view: withPattern(strings.Repeat("a", maxGuardrailRegexPatternLength+1)), wantErr: "longer than 500 characters"},
+		{name: "length checked before compile", view: withPattern("(" + strings.Repeat("a", maxGuardrailRegexPatternLength)), wantErr: "longer than 500 characters"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateGuardrailView(tc.view)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			requireValidationError(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestCreateGuardrail_AcceptsRegexBounds(t *testing.T) {
+	store := newGuardrailTestStore(t)
+	ctx := context.Background()
+	in := createGuardrailInput("bounds")
+	in.SensitiveInformationPolicyConfig.RegexesConfig = regexFilters(maxGuardrailRegexes)
+	in.SensitiveInformationPolicyConfig.RegexesConfig[0].Pattern = aws.String(strings.Repeat("a", maxGuardrailRegexPatternLength))
+	created, err := CreateGuardrail(ctx, grCallerAccount, store, in)
+	require.NoError(t, err)
+	_, err = CreateGuardrailVersion(ctx, grCallerAccount, store, &bedrock.CreateGuardrailVersionInput{GuardrailIdentifier: created.GuardrailId})
+	require.NoError(t, err)
+	got, err := GetGuardrail(ctx, grCallerAccount, store, &bedrock.GetGuardrailInput{GuardrailIdentifier: created.GuardrailId})
+	require.NoError(t, err)
+	assert.Equal(t, bedrock.GuardrailStatusReady, aws.StringValue(got.Status))
+	assert.Len(t, got.SensitiveInformationPolicy.Regexes, maxGuardrailRegexes)
+}
+
+func TestStoredOversizedRegexGuardrail_FailedAndUnchanged(t *testing.T) {
+	cases := map[string]func(*guardrailView){
+		"31 regex filters": func(v *guardrailView) {
+			v.SensitiveInformationPolicy.RegexesConfig = regexFilters(maxGuardrailRegexes + 1)
+		},
+		"501-character pattern": func(v *guardrailView) {
+			v.SensitiveInformationPolicy.RegexesConfig[0].Pattern = aws.String(strings.Repeat("a", maxGuardrailRegexPatternLength+1))
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := newGuardrailTestStore(t)
+			ctx := context.Background()
+			supported, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("supported"))
+			require.NoError(t, err)
+			id := storeGuardrailWithView(t, store, "oversized", mutate)
+			before := storedGuardrailJSON(t, store, id)
+
+			for _, version := range []string{guardrailDraftVersion, "1"} {
+				got, err := GetGuardrail(ctx, grCallerAccount, store, &bedrock.GetGuardrailInput{GuardrailIdentifier: aws.String(id), GuardrailVersion: aws.String(version)})
+				require.NoError(t, err)
+				assert.Equal(t, bedrock.GuardrailStatusFailed, aws.StringValue(got.Status), "get version %s", version)
+			}
+
+			statuses := map[string]string{}
+			for _, row := range listAllGuardrails(t, store, nil) {
+				statuses[aws.StringValue(row.Id)] = aws.StringValue(row.Status)
+			}
+			assert.Equal(t, map[string]string{
+				aws.StringValue(supported.GuardrailId): bedrock.GuardrailStatusReady,
+				id:                                     bedrock.GuardrailStatusFailed,
+			}, statuses, "account list")
+
+			rows := listAllGuardrails(t, store, aws.String(id))
+			require.Len(t, rows, 2)
+			assert.Equal(t, guardrailDraftVersion, aws.StringValue(rows[0].Version))
+			assert.Equal(t, "1", aws.StringValue(rows[1].Version))
+			for _, row := range rows {
+				assert.Equal(t, bedrock.GuardrailStatusFailed, aws.StringValue(row.Status), "version list, version %s", aws.StringValue(row.Version))
+			}
+
+			_, err = CreateGuardrailVersion(ctx, grCallerAccount, store, &bedrock.CreateGuardrailVersionInput{GuardrailIdentifier: aws.String(id)})
+			requireValidationError(t, err)
+			_, err = ApplyGuardrail(ctx, grCallerAccount, store, nil, &bedrockruntime.ApplyGuardrailInput{
+				GuardrailIdentifier: aws.String(id),
+				GuardrailVersion:    aws.String("1"),
+				Source:              aws.String(bedrockruntime.GuardrailContentSourceInput),
+				Content:             []*bedrockruntime.GuardrailContentBlock{{Text: &bedrockruntime.GuardrailTextBlock{Text: aws.String("hello")}}},
+			})
+			requireValidationError(t, err)
+			assert.Equal(t, before, storedGuardrailJSON(t, store, id), "reads and refusals must not change the record")
+		})
+	}
 }

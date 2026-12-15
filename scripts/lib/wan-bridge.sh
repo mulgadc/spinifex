@@ -135,15 +135,16 @@ wb_firewalld_follows() {
     command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ] && wb_nm_manages "$1"
 }
 
-# WB_FW_ZONE=<zone> leaves out only firewalld's dispatch of the NIC to that zone
-# (iifname/oifname "nic" goto <table>_<HOOK>_<zone>); every other rule stays.
+# WB_FW_ZONE=<zone> leaves out only firewalld's dispatch of the NIC to that zone, in
+# its *_ZONES chains (iifname/oifname "nic" goto <table>_<HOOK>_<zone>).
 wb_firewall_rules() {
     local c
     if command -v nft >/dev/null 2>&1; then
         if [ -n "${WB_FW_ZONE:-}" ] && [ -n "${WB_FW_NIC:-}" ]; then
             nft list ruleset 2>/dev/null | awk -v nic="$WB_FW_NIC" -v zone="$WB_FW_ZONE" '
                 /^table inet firewalld /{fw=1} fw && /^}/{fw=0}
-                fw && ($1=="iifname" || $1=="oifname") && ($2==nic || $2=="\"" nic "\"") && ($3=="goto" || $3=="jump") && NF==4 && $4 ~ ("^[a-z]+_[A-Z]+_" zone "$") {next}
+                fw && $1=="chain" {ch=$2}
+                fw && ch ~ /_ZONES$/ && ($1=="iifname" || $1=="oifname") && ($2==nic || $2=="\"" nic "\"") && ($3=="goto" || $3=="jump") && NF==4 && $4 ~ ("^[a-z]+_[A-Z]+_" zone "$") {next}
                 {print}'
         else
             nft list ruleset 2>/dev/null
@@ -334,8 +335,14 @@ wb_why_not() {
     if fwr=$(wb_firewall_unverified); then
         echo "the firewall rules cannot be checked ($fwr)"; return 1
     fi
-    local fwz=""
-    wb_firewalld_follows "$nic" && fwz=$(firewall-cmd --get-zone-of-interface="$nic" 2>/dev/null)
+    local fwz="" pz
+    if wb_firewalld_follows "$nic"; then
+        fwz=$(firewall-cmd --get-zone-of-interface="$nic" 2>/dev/null)
+        pz=$(wb_nm_get "$(wb_nm_active_uuid "$nic")" connection.zone)
+        if [ -n "$pz" ] && [ "$pz" != "$fwz" ]; then
+            echo "the live firewalld zone of $nic ($fwz) differs from its NetworkManager zone ($pz)"; return 1
+        fi
+    fi
     if WB_FW_ZONE=$fwz WB_FW_NIC=$nic wb_firewall_names "$nic"; then
         echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1
     fi
@@ -728,10 +735,16 @@ wan_bridge_run() {
         wb_say "$WB_BRIDGE not created: cannot start the revert timer. Create it by hand: $WB_DOCS"
         return 0
     fi
-    rc=0
+    # Output goes to the journal, then to apply.log: under SELinux, ip runs as ifconfig_t,
+    # which may not write a file in /var/lib that systemd opened for the unit.
+    local since
+    rc=0; since=$(date +%s)
     systemd-run --quiet --wait --collect --unit=spx-wan-bridge-apply \
-        -p StandardOutput="append:$dir/apply.log" -p StandardError="append:$dir/apply.log" \
+        -p StandardOutput=journal -p StandardError=journal \
         /bin/sh "$dir/apply.sh" || rc=$?
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -q --unit=spx-wan-bridge-apply --since="@$since" -o cat >> "$dir/apply.log" 2>/dev/null || true
+    fi
     if [ "$rc" -eq 0 ]; then
         wb_say "WAN bridge: $WB_BRIDGE ($nic) OK, $cidr via $gw"
         local a6 new6

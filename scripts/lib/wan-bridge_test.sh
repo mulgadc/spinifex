@@ -31,6 +31,7 @@ case "$args" in
     "-4 route show default") for r in "$FIX"/routes-*; do d=${r##*/routes-}; d=${d%.after}; [ "$r" = "$FIX/routes-$d" ] || [ ! -e "$FIX/routes-$d" ] || continue; f "routes-$d" | awk -v d="$d" '$1=="default" {$1="default dev " d; print}'; done | sort -t' ' -k3,3 -u ;;
     "-6 route get "*) f "route6-get" ;;
     "-6 route show dev "*) f "routes6-${args##* }" ;;
+    "-6 route show default dev "*) f "routes6-${args##* }" | grep '^default' ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
     "-6 -o addr show dev "*" scope global") d=${args#-6 -o addr show dev }; f "addr6-${d%% *}" ;;
     "-6 -o addr show dev "*" scope global to "*) d=${args#-6 -o addr show dev }; p=${args##* to }; f "addr6-${d%% *}" | grep -F " ${p%%::*}::" ;;
@@ -217,7 +218,7 @@ case "$(why)" in *"firewall rule names eno1"*) pass "an nft rule that names the 
 # firewalld: its zone table names the NIC, and the bridge takes the NIC's zone.
 fwd_case() {
     new_case; nm_owner
-    printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" goto filter_IN_public\n\t}\n}\n' > "$FIX/nft"
+    printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" goto filter_IN_trusted\n\t}\n}\n' > "$FIX/nft"
     printf '#!/bin/sh\ncase "$1" in --state) echo running ;; --get-zone-of-interface=*) echo trusted ;; esac\n' > "$STUB/firewall-cmd"; chmod +x "$STUB/firewall-cmd"
 }
 fwd_case
@@ -226,10 +227,10 @@ fwd_case; printf 'table inet filter {\n\tchain input {\n\t\tiifname "eno1" accep
 case "$(why)" in *"firewall rule names eno1"*) pass "a rule outside firewalld's table still gives a skip with firewalld running" ;; *) fail "non-firewalld rule missed: [$(why)]" ;; esac
 fwd_case; printf 'table inet firewalld {\n\tchain filter_IN_public_deny {\n\t\tiifname "eno1" tcp dport 8443 drop\n\t}\n}\n' >> "$FIX/nft"
 case "$(why)" in *"firewall rule names eno1"*) pass "a custom drop rule on the NIC inside firewalld's table still gives a skip" ;; *) fail "custom firewalld rule missed: [$(why)]" ;; esac
-fwd_case; printf 'table inet firewalld {\n\tchain nat_POSTROUTING_ZONES {\n\t\toifname "eno1" goto nat_POST_public\n\t}\n}\n' >> "$FIX/nft"
+fwd_case; printf 'table inet firewalld {\n\tchain nat_POSTROUTING_ZONES {\n\t\toifname "eno1" goto nat_POST_trusted\n\t}\n}\n' >> "$FIX/nft"
 [ -z "$(why)" ] && pass "firewalld's nat zone dispatch for the NIC is not a reason to skip" || fail "nat zone dispatch skipped: [$(why)]"
-fwd_case; printf 'table inet firewalld {\n\tchain filter_FORWARD_POLICIES {\n\t\tiifname "eno1" oifname "eno1" jump filter_FWD_policy_allow-host-ipv6\n\t}\n}\n' >> "$FIX/nft"
-[ -z "$(why)" ] && pass "firewalld's policy dispatch with both interface names is not a reason to skip" || fail "policy dispatch skipped: [$(why)]"
+fwd_case; printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" jump filter_IN_dropme\n\t}\n}\n' >> "$FIX/nft"
+case "$(why)" in *"firewall rule names eno1"*) pass "a firewalld jump of the NIC to a chain that is not its zone still gives a skip" ;; *) fail "jump to another zone chain hidden: [$(why)]" ;; esac
 fwd_case; good_after; lib wan_bridge_run > /dev/null
 grep -q "connection.zone trusted" "$FIX/calls" && pass "NetworkManager: the bridge takes the NIC's firewalld zone" || fail "firewalld zone not copied: [$(grep 'type bridge' "$FIX/calls")]"
 rm -f "$STUB/firewall-cmd"
@@ -578,6 +579,13 @@ echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr \\   
 printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
 out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
 case "$out" in *"old config is back"*) pass "a lost DHCPv6 address outside the SLAAC prefix restores the old config" ;; *) fail "lost dhcpv6 address masked by slaac: [$out]" ;; esac
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\ndefault via fe80::1 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a lost IPv6 default route on br-wan restores the old config" ;; *) fail "lost ipv6 default passed: [$out]" ;; esac
 # root reads a mode-000 directory, so the failed-backup case runs as a user only.
 [ "$(id -u)" -ne 0 ] && new_case && static_netplan && good_after && chmod 000 "$ETC/netplan" && {
 out=$(lib wan_bridge_run 2>/dev/null); chmod 755 "$ETC/netplan"

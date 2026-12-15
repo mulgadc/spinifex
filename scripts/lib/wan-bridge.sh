@@ -135,14 +135,16 @@ wb_firewalld_follows() {
     command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ] && wb_nm_manages "$1"
 }
 
-# WB_FW_SKIP_FIREWALLD=1 leaves out only the zone-dispatch lines of firewalld's nft
-# table (iifname/oifname "nic" goto <table>_<HOOK>_<zone>); every other rule stays.
+# WB_FW_ZONE=<zone> leaves out only firewalld's dispatch of the NIC to that zone
+# (iifname/oifname "nic" goto <table>_<HOOK>_<zone>); every other rule stays.
 wb_firewall_rules() {
     local c
     if command -v nft >/dev/null 2>&1; then
-        if [ "${WB_FW_SKIP_FIREWALLD:-0}" = 1 ]; then
-            nft list ruleset 2>/dev/null | awk '/^table inet firewalld /{fw=1} fw && /^}/{fw=0}
-                fw && /^[[:space:]]*(iifname|oifname) "?[^ "]+"? ((iifname|oifname) "?[^ "]+"? )?(goto|jump) [a-z]+_[A-Z]+_[A-Za-z0-9_-]+[[:space:]]*$/ {next} {print}'
+        if [ -n "${WB_FW_ZONE:-}" ] && [ -n "${WB_FW_NIC:-}" ]; then
+            nft list ruleset 2>/dev/null | awk -v nic="$WB_FW_NIC" -v zone="$WB_FW_ZONE" '
+                /^table inet firewalld /{fw=1} fw && /^}/{fw=0}
+                fw && ($1=="iifname" || $1=="oifname") && ($2==nic || $2=="\"" nic "\"") && ($3=="goto" || $3=="jump") && NF==4 && $4 ~ ("^[a-z]+_[A-Z]+_" zone "$") {next}
+                {print}'
         else
             nft list ruleset 2>/dev/null
         fi
@@ -332,15 +334,15 @@ wb_why_not() {
     if fwr=$(wb_firewall_unverified); then
         echo "the firewall rules cannot be checked ($fwr)"; return 1
     fi
-    local fwd=0
-    wb_firewalld_follows "$nic" && fwd=1
-    if WB_FW_SKIP_FIREWALLD=$fwd wb_firewall_names "$nic"; then
+    local fwz=""
+    wb_firewalld_follows "$nic" && fwz=$(firewall-cmd --get-zone-of-interface="$nic" 2>/dev/null)
+    if WB_FW_ZONE=$fwz WB_FW_NIC=$nic wb_firewall_names "$nic"; then
         echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1
     fi
-    if WB_FW_SKIP_FIREWALLD=$fwd wb_firewall_names "$WB_BRIDGE"; then
+    if WB_FW_ZONE=$fwz WB_FW_NIC=$nic wb_firewall_names "$WB_BRIDGE"; then
         echo "a firewall rule names $WB_BRIDGE, and it would start to match the uplink traffic"; return 1
     fi
-    if WB_FW_SKIP_FIREWALLD=$fwd wb_firewall_iface_attrs; then
+    if WB_FW_ZONE=$fwz WB_FW_NIC=$nic wb_firewall_iface_attrs; then
         echo "a firewall rule matches interfaces by group, kind, type or bridge, and $WB_BRIDGE differs from $nic in those"; return 1
     fi
     local cloud
@@ -580,6 +582,9 @@ wb_write_scripts() {
             [ -n "$a6" ] || continue
             echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -vE 'tentative|dadfailed' | grep -qF ' $a6 ' || return 1"
         done < "$dir/ipv6-exact"
+        if [ -s "$dir/ipv6-default" ]; then
+            echo "    ip -6 route show default dev $WB_BRIDGE | grep -q . || return 1"
+        fi
         if [ "$probe" = yes ]; then
             echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
         fi
@@ -692,6 +697,8 @@ wan_bridge_run() {
     # Static IPv6 hosts are skipped, so each address here is SLAAC or DHCPv6. Its value
     # can change on the bridge (stable-privacy hashes the interface name); its prefix must not.
     : > "$dir/ipv6-prefixes"; : > "$dir/ipv6-stable"; : > "$dir/ipv6-addr-prefixes"; : > "$dir/ipv6-exact"
+    # An IPv6 default route on the NIC, static or from RA, must come back on the bridge.
+    ip -6 route show default dev "$nic" 2>/dev/null | grep -q . && echo yes > "$dir/ipv6-default"
     if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv temporary; then
         ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-stable"
         ip -6 route show dev "$nic" 2>/dev/null | awk '$1 ~ /\// && $1 !~ /^fe80/ && / proto (ra|kernel) / {print $1}' | sort -u > "$dir/ipv6-prefixes"

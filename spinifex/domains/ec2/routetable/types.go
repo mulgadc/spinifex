@@ -34,6 +34,9 @@ type RouteRecord struct {
 	DestinationPrefixListId string `json:"destination_prefix_list_id,omitempty"`
 	State                   string `json:"state"`  // "active", "blackhole"
 	Origin                  string `json:"origin"` // "CreateRouteTable", "CreateRoute"
+
+	// The attached instance of an interface route, set when described.
+	instanceID, instanceOwnerID string
 }
 
 // AssociationRecord represents a route table ↔ subnet association.

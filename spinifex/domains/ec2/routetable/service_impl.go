@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/tagmirror"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -47,6 +48,9 @@ type RouteTableServiceImpl struct {
 	endpoints EndpointLookup
 	tgws      TransitGatewayLookup
 	tgwAdmit  Admission
+	enis      InterfaceLookup
+	instances InstanceStateLookup
+	eniAdmit  Admission
 }
 
 // NewRouteTableServiceImplWithNATS creates a Route Table service with NATS JetStream for persistence.
@@ -84,6 +88,11 @@ func NewRouteTableServiceImplWithNATS(ctx context.Context, cfg *config.Config, n
 		return nil, fmt.Errorf("failed to get NAT Gateway KV bucket: %w", err)
 	}
 
+	eniKV, err := kvstore.GetOrCreateBucket(ctx, js, ec2vpc.KVBucketENIs, 10)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get ENI KV bucket: %w", err)
+	}
+
 	slog.Info("RouteTable service initialized with JetStream KV", "bucket", KVBucketRouteTables)
 
 	return &RouteTableServiceImpl{
@@ -94,6 +103,7 @@ func NewRouteTableServiceImplWithNATS(ctx context.Context, cfg *config.Config, n
 		subnetKV: subnetKV,
 		natgwKV:  natgwKV,
 		natsConn: natsConn,
+		enis:     NewENIStore(eniKV),
 	}, nil
 }
 
@@ -679,24 +689,43 @@ func (s *RouteTableServiceImpl) DescribeRouteTables(ctx context.Context, input *
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
-	var routeTables []*ec2.RouteTable
-	foundIDs := make(map[string]bool)
-	for _, record := range records {
-		if !rtbMatchesFilters(record, parsedFilters) {
-			continue
+	// Interface route states are read only for the tables a reply can hold:
+	// after the other filters, and after paging unless route.state needs them.
+	stateFilter, byState := parsedFilters["route.state"]
+	others := maps.Clone(parsedFilters)
+	delete(others, "route.state")
+	kept := slices.DeleteFunc(records, func(r *RouteTableRecord) bool { return !rtbMatchesFilters(r, others) })
+	if byState {
+		if err := s.deriveInterfaceStates(ctx, accountID, kept); err != nil {
+			slog.ErrorContext(ctx, "DescribeRouteTables: interface route state lookup failed", "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
-		routeTables = append(routeTables, recordToEC2(record))
-		foundIDs[record.RouteTableId] = true
+		state := map[string][]string{"route.state": stateFilter}
+		kept = slices.DeleteFunc(kept, func(r *RouteTableRecord) bool { return !rtbMatchesFilters(r, state) })
 	}
 
 	// Return error if specific IDs were requested but not found
+	foundIDs := make(map[string]bool, len(kept))
+	for _, record := range kept {
+		foundIDs[record.RouteTableId] = true
+	}
 	for _, id := range input.RouteTableIds {
 		if id != nil && !foundIDs[*id] {
 			return nil, rtbNotFoundError(*id)
 		}
 	}
 
-	routeTables, nextToken := paging.EC2Page(routeTables, func(r *ec2.RouteTable) string { return *r.RouteTableId }, pageReq)
+	page, nextToken := paging.EC2Page(kept, func(r *RouteTableRecord) string { return r.RouteTableId }, pageReq)
+	if !byState {
+		if err := s.deriveInterfaceStates(ctx, accountID, page); err != nil {
+			slog.ErrorContext(ctx, "DescribeRouteTables: interface route state lookup failed", "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+	var routeTables []*ec2.RouteTable
+	for _, record := range page {
+		routeTables = append(routeTables, recordToEC2(record))
+	}
 
 	return &ec2.DescribeRouteTablesOutput{
 		RouteTables: routeTables,
@@ -905,12 +934,24 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 		}
 		publish = func(*RouteTableRecord) {}
 
+	case input.NetworkInterfaceId != nil && *input.NetworkInterfaceId != "":
+		var done func()
+		route, done, err = s.interfaceRoute(ctx, accountID, record, *input.NetworkInterfaceId)
+		defer done()
+		if err != nil {
+			return nil, err
+		}
+		publish = func(*RouteTableRecord) {}
+
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 
-	if err := checkRouteOutsideVPC(record, destCidr); err != nil {
-		return nil, err
+	// Only an interface route may be as specific as a subnet of the VPC.
+	if route.NetworkInterfaceId == "" {
+		if err := checkRouteOutsideVPC(record, destCidr); err != nil {
+			return nil, err
+		}
 	}
 	canonical, err := canonicalDestination(destCidr)
 	if err != nil {
@@ -918,6 +959,11 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 	}
 	destCidr = canonical
 	route.DestinationCidrBlock = canonical
+	if route.NetworkInterfaceId != "" {
+		if err := s.checkInterfaceDestination(ctx, accountID, record, netip.MustParsePrefix(canonical)); err != nil {
+			return nil, err
+		}
+	}
 
 	published, exists := false, false
 	err = s.mutateRouteTableCAS(ctx, accountID, rtbID, func(rec *RouteTableRecord) (bool, error) {
@@ -928,6 +974,10 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 				continue
 			}
 			if route.GatewayId != "" && r.GatewayId == route.GatewayId && r.NatGatewayId == "" {
+				exists = true
+				return false, nil
+			}
+			if route.NetworkInterfaceId != "" && r.NetworkInterfaceId == route.NetworkInterfaceId {
 				exists = true
 				return false, nil
 			}
@@ -950,8 +1000,8 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 	}
 
 	// Re-evaluate per-subnet gate decision now that the new route is in KV.
-	// publishSubnetEgressGateDecisionForRT skips when natsConn is nil.
-	if destCidr == "0.0.0.0/0" && !strings.HasPrefix(route.GatewayId, "igw-") {
+	// An interface route outranks the gate, so reconcile alone writes it.
+	if destCidr == "0.0.0.0/0" && !strings.HasPrefix(route.GatewayId, "igw-") && route.NetworkInterfaceId == "" {
 		s.publishSubnetEgressGateDecisionForRT(ctx, accountID, record, destCidr)
 	}
 
@@ -1021,7 +1071,7 @@ func (s *RouteTableServiceImpl) DeleteRoute(ctx context.Context, input *ec2.Dele
 	// Re-evaluate gate decision: if the deleted route was 0.0.0.0/0 and no
 	// other egress target remains in the effective RT, subnets that were
 	// allowed now need a drop policy installed.
-	if departing.DestinationCidrBlock == "0.0.0.0/0" {
+	if departing.DestinationCidrBlock == "0.0.0.0/0" && departing.NetworkInterfaceId == "" {
 		s.publishSubnetEgressGateDecisionForRT(ctx, accountID, record, departing.DestinationCidrBlock)
 	}
 
@@ -1055,7 +1105,8 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		return nil, err
 	}
 
-	// Targets: GatewayId (internet gateway), VpcPeeringConnectionId or TransitGatewayId.
+	// Targets: GatewayId (internet gateway), VpcPeeringConnectionId,
+	// TransitGatewayId or NetworkInterfaceId.
 	var replacement RouteRecord
 	var igwRecord ec2igw.IGWRecord
 	switch {
@@ -1081,6 +1132,13 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 	case input.TransitGatewayId != nil && *input.TransitGatewayId != "":
 		var done func()
 		replacement, done, err = s.transitGatewayRoute(ctx, accountID, record, destCidr, *input.TransitGatewayId)
+		defer done()
+		if err != nil {
+			return nil, err
+		}
+	case input.NetworkInterfaceId != nil && *input.NetworkInterfaceId != "":
+		var done func()
+		replacement, done, err = s.interfaceRoute(ctx, accountID, record, *input.NetworkInterfaceId)
 		defer done()
 		if err != nil {
 			return nil, err
@@ -1115,6 +1173,7 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		rec.Routes[idx].NatGatewayId = ""
 		rec.Routes[idx].VpcPeeringConnectionId = replacement.VpcPeeringConnectionId
 		rec.Routes[idx].TransitGatewayId = replacement.TransitGatewayId
+		rec.Routes[idx].NetworkInterfaceId = replacement.NetworkInterfaceId
 		rec.Routes[idx].State = replacement.State
 		return true, nil
 	})
@@ -1124,7 +1183,7 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 
 	slog.InfoContext(ctx, "ReplaceRoute completed", "routeTableId", rtbID, "destination", destCidr,
 		"gatewayId", replacement.GatewayId, "vpcPeeringConnectionId", replacement.VpcPeeringConnectionId,
-		"transitGatewayId", replacement.TransitGatewayId, "accountID", accountID)
+		"transitGatewayId", replacement.TransitGatewayId, "networkInterfaceId", replacement.NetworkInterfaceId, "accountID", accountID)
 
 	return &ec2.ReplaceRouteOutput{}, nil
 }
@@ -1719,6 +1778,13 @@ func recordToEC2(record *RouteTableRecord) *ec2.RouteTable {
 		}
 		if r.TransitGatewayId != "" {
 			route.TransitGatewayId = aws.String(r.TransitGatewayId)
+		}
+		if r.NetworkInterfaceId != "" {
+			route.NetworkInterfaceId = aws.String(r.NetworkInterfaceId)
+		}
+		if r.instanceID != "" {
+			route.InstanceId = aws.String(r.instanceID)
+			route.InstanceOwnerId = aws.String(r.instanceOwnerID)
 		}
 		rtb.Routes = append(rtb.Routes, route)
 	}

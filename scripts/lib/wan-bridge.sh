@@ -230,15 +230,17 @@ wb_owner() {
 # route on the NIC: after the move that route points at a port with no address.
 # Rules that match by source address follow the address to the bridge.
 wb_rule_blocker() {
-    local nic="$1" rules r t
-    rules=$( { ip -4 rule show; ip -6 rule show; } 2>/dev/null)
-    r=$(printf '%s\n' "$rules" | grep -E "(iif|oif) $nic( |\$)" | head -1)
-    if [ -n "$r" ]; then echo "$r"; return 0; fi
-    for t in $(printf '%s\n' "$rules" | awk '{for(i=1;i<NF;i++) if($i=="lookup"||$i=="table") print $(i+1)}' | sort -u); do
-        case "$t" in local|main|default|253|254|255) continue ;; esac
-        if { ip -4 route show table "$t"; ip -6 route show table "$t"; } 2>/dev/null | grep -qE "dev $nic( |\$)"; then
-            echo "table $t has a route on $nic"; return 0
-        fi
+    local nic="$1" fam rules r t
+    for fam in 4 6; do
+        rules=$(ip -$fam rule show 2>/dev/null)
+        r=$(printf '%s\n' "$rules" | grep -E "(iif|oif) $nic( |\$)|suppress_ifgroup" | head -1)
+        if [ -n "$r" ]; then echo "$r"; return 0; fi
+        for t in $(printf '%s\n' "$rules" | awk '{for(i=1;i<NF;i++) if($i=="lookup"||$i=="table") print $(i+1)}' | sort -u); do
+            case "$t" in local|main|default|253|254|255) continue ;; esac
+            if ip -$fam route show table "$t" 2>/dev/null | grep -qE "dev $nic( |\$)"; then
+                echo "IPv$fam table $t has a route on $nic"; return 0
+            fi
+        done
     done
     return 1
 }
@@ -300,6 +302,13 @@ wb_why_not() {
     fi
     local owner
     owner=$(wb_owner "$nic" 2>&1) || { echo "$owner"; return 1; }
+    if [ "$owner" = nm ]; then
+        local uuid
+        uuid=$(wb_nm_active_uuid "$nic")
+        if [ -n "$(wb_nm_get "$uuid" ipv4.routing-rules)$(wb_nm_get "$uuid" ipv6.routing-rules)" ]; then
+            echo "the NetworkManager profile of $nic has routing rules, which the bridge does not copy"; return 1
+        fi
+    fi
     if [ "$owner" = nm ] && [ -n "$(wb_nm_get "$(wb_nm_active_uuid "$nic")" 802-1x.eap)" ]; then
         echo "$nic uses 802.1X, which this installer does not move"; return 1
     fi
@@ -489,7 +498,7 @@ wb_write_scripts() {
             [ -n "$dest" ] || continue
             echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$dest\" {v=\"-\"; for(i=2;i<NF;i++) if(\$i==\"via\") v=\$(i+1); if(v==\"$via\") f=1} END{exit !f}' || return 1"
         done < "$dir/routes6"
-        if [ -e "$dir/ipv6-stable" ]; then
+        if [ -s "$dir/ipv6-stable" ]; then
             echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -v temporary | grep -q inet6 || return 1"
         fi
         while read -r p6; do
@@ -604,9 +613,9 @@ wan_bridge_run() {
     wb_routes6 "$nic" > "$dir/routes6"
     # Static IPv6 hosts are skipped, so each address here is SLAAC or DHCPv6. Its value
     # can change on the bridge (stable-privacy hashes the interface name); its prefix must not.
-    : > "$dir/ipv6-prefixes"; rm -f "$dir/ipv6-stable"
+    : > "$dir/ipv6-prefixes"; : > "$dir/ipv6-stable"
     if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv temporary; then
-        touch "$dir/ipv6-stable"
+        ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-stable"
         ip -6 route show dev "$nic" 2>/dev/null | awk '$1 ~ /\// && $1 !~ /^fe80/ && / proto (ra|kernel) / {print $1}' | sort -u > "$dir/ipv6-prefixes"
     fi
     wb_ssh_peers "$nic" > "$dir/ssh-peers"
@@ -626,6 +635,12 @@ wan_bridge_run() {
         /bin/sh "$dir/apply.sh" || rc=$?
     if [ "$rc" -eq 0 ]; then
         wb_say "WAN bridge: $WB_BRIDGE ($nic) OK, $cidr via $gw"
+        local a6 new6
+        new6=$(ip -6 -o addr show dev "$WB_BRIDGE" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' | paste -sd' ')
+        while read -r a6; do
+            [ -n "$a6" ] || continue
+            case " $new6 " in *" $a6 "*) ;; *) wb_say "the IPv6 address $a6 is now $new6 (SLAAC on the bridge). Update any DNS record that names it." ;; esac
+        done < "$dir/ipv6-stable"
     elif [ -e "$dir/restored" ]; then
         wb_say "$WB_BRIDGE did not pass its checks, so the old config is back. Log: $dir/apply.log"
         wb_say "Create it by hand: $WB_DOCS"

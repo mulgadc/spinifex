@@ -194,10 +194,17 @@ printf '10.9.0.0/16 dev wg0 scope link\n' > "$FIX/table-100"
 [ -z "$(why)" ] && pass "policy rules whose tables have no route on the NIC are not a reason to skip" || fail "unrelated policy rules skipped: [$(why)]"
 new_case; nm_owner; printf '100:\tfrom 10.0.0.0/8 lookup 100\n' >> "$FIX/rules"
 printf 'default via 192.0.2.1 dev eno1\n' > "$FIX/table-100"
-case "$(why)" in *"policy routing rule uses eno1 (table 100 has a route on eno1)"*) pass "a rule table with a route on the NIC gives a skip" ;; *) fail "table route on NIC not skipped: [$(why)]" ;; esac
+case "$(why)" in *"policy routing rule uses eno1 (IPv4 table 100 has a route on eno1)"*) pass "a rule table with a route on the NIC gives a skip" ;; *) fail "table route on NIC not skipped: [$(why)]" ;; esac
 new_case; nm_owner; printf '100:\tfrom all lookup 100\n' > "$FIX/rules6"
 printf '2001:db8::/32 dev eno1 metric 1024\n' > "$FIX/table6-100"
 case "$(why)" in *"table 100 has a route on eno1"*) pass "an IPv6 rule table with a route on the NIC gives a skip" ;; *) fail "IPv6 table route on NIC not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '220:\tfrom all lookup 220\n' >> "$FIX/rules"
+printf '2001:db8::/32 dev eno1 metric 1024\n' > "$FIX/table6-220"
+[ -z "$(why)" ] && pass "an IPv6 table that no IPv6 rule looks up is not a reason to skip" || fail "other-family table skipped: [$(why)]"
+new_case; nm_owner; printf '90:\tfrom all fwmark 0x1 lookup main suppress_ifgroup 5\n' >> "$FIX/rules"
+case "$(why)" in *"suppress_ifgroup"*) pass "a rule with suppress_ifgroup gives a skip" ;; *) fail "suppress_ifgroup not skipped: [$(why)]" ;; esac
+new_case; nm_owner; echo "10.9.0.0/16 table 100" > "$FIX/nmcon-ipv4.routing-rules"
+case "$(why)" in *"profile of eno1 has routing rules"*) pass "a NetworkManager profile with routing rules gives a skip" ;; *) fail "nm routing rules not skipped: [$(why)]" ;; esac
 new_case; nm_owner; printf '50:\tfrom all iif eno1 lookup main\n' >> "$FIX/rules"
 case "$(why)" in *"policy routing rule uses eno1"*"iif eno1"*) pass "a rule that names the NIC gives a skip" ;; *) fail "iif rule not skipped: [$(why)]" ;; esac
 new_case; nm_owner; printf '50:\tfrom all iif eno10 lookup main\n' >> "$FIX/rules"
@@ -466,7 +473,9 @@ printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet d
 case "$(why)" in *"inet6 config"*) pass "ifupdown: an inet6 stanza on the NIC gives a skip" ;; *) fail "ifupdown inet6 not detected: [$(why)]" ;; esac
 new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
-printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n2001:db8:1::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
 echo ::aa > "$FIX/nmcon-ipv6.token"; echo eui64 > "$FIX/nmcon-ipv6.addr-gen-mode"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) pass "an IPv6 prefix missing from br-wan restores the old config" ;; *) fail "ipv6 prefix loss not caught: [$out]" ;; esac
@@ -477,7 +486,7 @@ printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
 echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
 printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
 out=$(lib wan_bridge_run)
-case "$out" in *"OK"*) pass "a new stable-privacy IPv6 address on the same prefix passes" ;; *) fail "same prefix, new address failed: [$out]" ;; esac
+case "$out" in *"OK"*"2001:db8::aa/64 is now 2001:db8::5e1f/64"*"DNS"*) pass "a new stable-privacy IPv6 address on the same prefix passes and names both addresses" ;; *) fail "same prefix, new address failed: [$out]" ;; esac
 new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
 printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"

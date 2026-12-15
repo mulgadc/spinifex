@@ -356,6 +356,7 @@ func (m *MemoryObjectStore) ListObjectsV2(_ context.Context, input *s3.ListObjec
 		out.Contents = append(out.Contents, &s3.Object{
 			Key:          aws.String(objectKey),
 			Size:         aws.Int64(int64(len(m.objects[full]))),
+			ETag:         aws.String(etagOf(m.objects[full])),
 			LastModified: aws.Time(m.modified[full]),
 		})
 	}

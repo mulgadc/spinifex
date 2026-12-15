@@ -53,11 +53,13 @@ A restored volume is `available`. It has its original volume ID, size, type, tag
 
 Run both commands on a node of the cluster. They read `spinifex.toml` on that node, and they connect to NATS and Predastore with the node's configuration.
 
+Run `spx admin ebs ...` as a member of the `spinifex` group. You can also use the spx wrapper script of the node, `/usr/local/share/spinifex/spx-as-spinifex.sh`. Dump creates `<dir>` with mode `0700`, and the user that runs dump owns it. When you move the backup to another host or user, copy the directory or change its owner with `chown`.
+
 ## Requirements
 
 - **The `viperblockd` provider on every node.** Dump and load read `spinifex.toml` before they connect to the cluster. If any node uses another EBS provider, for example `ocibsd` or `qemunbd`, the command stops. Other providers do not keep volumes in Predastore, so a backup cannot hold them. Load also refuses a backup whose manifest names another provider.
 - **The same master key.** The Viperblock master key encrypts each encrypted volume. The encryption uses the volume ID. A volume restores only under its own ID, and only on a cluster that has the same master key. The key is the file at `encryption_key_file` in the `[nodes.<name>.viperblock]` table of `spinifex.toml`. The default path is `/etc/spinifex/viperblock/encryption.key`. Dump records the key fingerprint when a selected volume is encrypted. Load compares it with the local key.
-- **The same accounts.** The backup records the ID and name of each account that owns a selected volume. On the target cluster, each of these accounts must exist, be `ACTIVE`, and have the same ID and the same name. Load refuses a volume when its account does not agree.
+- **The same accounts.** The backup records the ID and name of each account that owns a selected volume. On the target cluster, each of these accounts must exist, be `ACTIVE`, and have the same ID and the same name. Load refuses a volume when its account does not agree. The account check applies only to the accounts that own selected volumes. Load writes the AMI snapshot record of the system account without this check. See [Volumes from an AMI](#volumes-from-an-ami).
 - **Closed volumes.** Each selected volume must be `available`, with no attachment, no lease and no dirty marker. For a load, this applies only to each selected volume that exists on the target. See [Close a Volume](#close-a-volume).
 - **The lease and snapshot index buckets.** Load uses the JetStream buckets `VIPERBLOCK_VOLUME_LEASES` and `spinifex-volume-snapshots`. A running cluster has both.
 - **The IAM accounts bucket.** Dump and load read the accounts from the JetStream bucket `spinifex-accounts`. They do not write to IAM, and they do not create a bucket. A running cluster has this bucket.
@@ -76,6 +78,12 @@ A backup holds EBS volumes only. It does not hold:
 So a backup is not a disaster-recovery plan, and it gives no recovery point or recovery time. On a rebuilt cluster, you create the accounts again before the load.
 
 A backup also does not hold the record of a volume that is only a dependency. See [What dump copies](#what-dump-copies).
+
+### Volumes from an AMI
+
+A volume that you create from an AMI has the snapshot prefix of the AMI as a dependency. An instance root volume is an example. So the backup holds the AMI data. The AMI data can be much larger than the data of the volume. The backup also holds the AMI snapshot record of the system account, and load writes this record. The backup does not hold the AMI record.
+
+On a rebuilt cluster, no AMI record names the old AMI prefix. No process deletes this prefix.
 
 ## Close a Volume
 
@@ -250,7 +258,7 @@ Dependencies: 12 absent objects (50331648 bytes) to upload.
 Dry run: nothing was written.
 ```
 
-The first line shows only when load must advance the lease stream. A dry run also shows each dependency prefix that has no volume record. See [Report items](#report-items).
+The first line shows only when load must advance the lease stream. A dry run also shows each dependency volume prefix (`vol-...`) that has no volume record. This line does not show an AMI prefix or other prefixes. See [Report items](#report-items).
 
 ### Pass 2: writes
 
@@ -295,7 +303,7 @@ Load prints these lines. When load fails in pass 2, it prints the lines for the 
 | `<account-id>/<volume-id>: the data is restored, but the record changed during the load, so the load did not write the record.` | The record changed or was deleted during the load. See [Operator Rules](#operator-rules). |
 | `<account-id>/<volume-id>: the lease hold was lost: <error>` | Load lost the lease of the volume. See [When load loses a lease](#when-load-loses-a-lease). |
 | `Dependencies: <n> absent objects (<bytes> bytes) uploaded.` | The objects that load added under the dependency prefixes. |
-| `Dependency prefix <volume-id> has no volume record on this cluster. Nothing deletes it.` | A source volume is only a dependency. Its objects stay in Predastore, and no command deletes them. |
+| `Dependency prefix <volume-id> has no volume record on this cluster. Nothing deletes it.` | A source volume is only a dependency. Its objects stay in Predastore, and no command deletes them. Load shows this line only for a volume-ID prefix. |
 
 ## Operator Rules
 
@@ -339,7 +347,16 @@ Use this procedure to move volumes from a cluster that you will destroy into a n
 
 ### On the target cluster
 
-1. Put the master key on the first node before you install the cluster. Copy the file to `/etc/spinifex/viperblock/encryption.key`. Set its mode to `0600`. `spx admin init` uses a key that exists at this path, and gives it to each node that joins.
+1. Put the master key on the first node before you run `spx admin init`. With a cluster bootstrap playbook, do this step after provisioning and before bootstrap:
+   1. On a new node, the directory does not exist. Create it:
+
+      ```bash
+      sudo mkdir -p /etc/spinifex/viperblock
+      ```
+
+   2. Copy the key file to `/etc/spinifex/viperblock/encryption.key`. Set its mode to `0600`.
+
+   `spx admin init` uses a key that exists at this path, and gives it to each node that joins. After init, the key has owner `root:spinifex` and mode `0640`. This is correct.
 2. Install the cluster. Use the `viperblockd` EBS provider on every node.
 3. Create the accounts again, in the same ID order and with the same names:
 
@@ -356,11 +373,13 @@ Use this procedure to move volumes from a cluster that you will destroy into a n
    Each account that owns a volume in the backup must have the same ID and name as on the source cluster.
 4. Do not launch or start an instance. Make sure that no volume is attached.
 5. Mount the backup directory on a node of the cluster.
-6. Do a dry run of the load, and examine the volumes, uploads and deletes:
+6. Do a dry run of the load before the load. Examine the volumes, uploads and deletes:
 
    ```bash
    spx admin ebs load /mnt/backup/ebs --dry-run
    ```
+
+   The line `Advance the lease revisions to N.` shows that load will advance the lease stream. Load does this only when no volume on the cluster is open. So run the load before you start an instance.
 
 7. Load the backup:
 
@@ -369,6 +388,8 @@ Use this procedure to move volumes from a cluster that you will destroy into a n
    ```
 
 8. Make sure that load reports each volume as created.
+
+   When a volume is from an AMI, load also writes the AMI snapshot record of the system account. The new cluster has no AMI record for the old AMI prefix, and no process deletes that prefix. See [Volumes from an AMI](#volumes-from-an-ami).
 9. Launch or start the instances, and attach the restored volumes.
 
 A restored volume record can name a snapshot that has no record on the new cluster. For example, the backup did not hold the snapshot. AWS also shows the `SnapshotId` of a deleted snapshot.

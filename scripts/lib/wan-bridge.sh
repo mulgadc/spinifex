@@ -226,6 +226,9 @@ wb_why_not() {
     if wb_firewall_names "$nic"; then
         echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1
     fi
+    if wb_firewall_names "$WB_BRIDGE"; then
+        echo "a firewall rule names $WB_BRIDGE, and it would start to match the uplink traffic"; return 1
+    fi
     local cloud
     if cloud=$(wb_cloud_vendor); then
         echo "this host is a cloud VM ($cloud); a cloud network drops guest MAC addresses, so use nat mode: $WB_NAT_DOCS"; return 1
@@ -293,11 +296,11 @@ wb_render_ifupdown() {
     ' "$file"
 }
 
-wb_nm_get() { nmcli -g "$2" connection show "$1" 2>/dev/null; }
+wb_nm_get() { [ -n "$1" ] && nmcli -g "$2" connection show uuid "$1" 2>/dev/null; }
 
 wb_write_scripts() {
     local nic="$1" owner="$2" mac="$3" dir="$4" cidr="$5" gw="$6" probe="$7" metric="${8:-}"
-    local old="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via
+    local old_uuid="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via
 
     {
         echo "#!/bin/sh"
@@ -331,15 +334,14 @@ wb_write_scripts() {
         echo "log() { echo \"\$(date -u +%H:%M:%S) \$*\"; }"
         case "$owner" in
             nm)
-                old=$(nmcli -g GENERAL.CONNECTION device show "$nic" 2>/dev/null)
-                local old_uuid old_auto
-                old_uuid=$(wb_nm_get "$old" connection.uuid)
-                old_auto=$(wb_nm_get "$old" connection.autoconnect)
+                local old_auto
+                old_uuid=$(nmcli -g UUID,DEVICE connection show --active 2>/dev/null | awk -F: -v d="$nic" '$2==d {print $1; exit}')
+                old_auto=$(wb_nm_get "$old_uuid" connection.autoconnect)
                 old_file=$(nmcli -g DEVICE,FILENAME connection show --active 2>/dev/null | awk -F: -v d="$nic" '$1==d {print $2; exit}')
-                ipv4m=$(wb_nm_get "$old" ipv4.method); ipv4a=$(wb_nm_get "$old" ipv4.addresses)
-                ipv4g=$(wb_nm_get "$old" ipv4.gateway); ipv4d=$(wb_nm_get "$old" ipv4.dns)
-                ipv6m=$(wb_nm_get "$old" ipv6.method); cid=$(wb_nm_get "$old" ipv4.dhcp-client-id)
-                ipv4r=$(wb_nm_get "$old" ipv4.routes)
+                ipv4m=$(wb_nm_get "$old_uuid" ipv4.method); ipv4a=$(wb_nm_get "$old_uuid" ipv4.addresses)
+                ipv4g=$(wb_nm_get "$old_uuid" ipv4.gateway); ipv4d=$(wb_nm_get "$old_uuid" ipv4.dns)
+                ipv6m=$(wb_nm_get "$old_uuid" ipv6.method); cid=$(wb_nm_get "$old_uuid" ipv4.dhcp-client-id)
+                ipv4r=$(wb_nm_get "$old_uuid" ipv4.routes)
                 printf 'nmcli connection add type bridge ifname %s con-name %s bridge.stp no bridge.mac-address %s ipv4.method %s' \
                     "$WB_BRIDGE" "$WB_BRIDGE" "$mac" "${ipv4m:-auto}"
                 [ -n "$ipv4a" ] && printf " ipv4.addresses '%s'" "$ipv4a"

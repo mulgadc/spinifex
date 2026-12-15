@@ -44,7 +44,9 @@ case "$*" in
     "-g GENERAL.CONNECTION device show "*) echo "Wired connection 1" ;;
     "-g NAME connection show") cat "$FIX/nm-names" 2>/dev/null ;;
     "-g DEVICE,FILENAME connection show --active") cat "$FIX/nm-active-files" 2>/dev/null ;;
-    "-g "*" connection show "*) f=$(echo "$*" | awk '{print $2}'); cat "$FIX/nmcon-$f" 2>/dev/null ;;
+    "-g UUID,DEVICE connection show --active") echo "u-0:lo"; echo "u-1:eno1" ;;
+    "-g "*" connection show uuid u-1") f=$(echo "$*" | awk '{print $2}'); cat "$FIX/nmcon-$f" 2>/dev/null ;;
+    "-g "*" connection show "*) echo "lookup by name: $*" >> "$FIX/name-lookups" ;;
     "connection up "*) touch "$FIX/applied" ;;
 esac
 exit 0
@@ -320,12 +322,13 @@ grep -q "^default 192.168.1.1$" "$dir/routes" && ! grep -q "192.168.0.0/21" "$di
 grep -q "connection.autoconnect no" "$dir/apply.sh" && fail "a /run profile got autoconnect no" || pass "a profile under /run is not changed"
 new_case; nm_owner; good_after
 echo "eno1:/etc/NetworkManager/system-connections/eno1.nmconnection" > "$FIX/nm-active-files"
-echo u-1 > "$FIX/nmcon-connection.uuid"; echo no > "$FIX/nmcon-connection.autoconnect"
+echo no > "$FIX/nmcon-connection.autoconnect"
 lib wan_bridge_run > /dev/null
 dir=$(ls -d "$FIX"/backup/*)
 grep -q "nmcli connection modify uuid u-1 connection.autoconnect no" "$dir/apply.sh" \
     && grep -q "nmcli connection modify uuid u-1 connection.autoconnect no$" "$dir/restore.sh" \
     && grep -q "nmcli connection up uuid u-1 ifname eno1" "$dir/restore.sh" \
+    && [ ! -e "$FIX/name-lookups" ] \
     && pass "restore.sh reactivates the original profile by UUID with its saved autoconnect" || fail "on-disk profile restore: $(cat "$dir/restore.sh")"
 
 # A change that loses a route: the checks fail and the old config comes back.
@@ -383,6 +386,8 @@ new_case; nm_owner; echo '    iifname "eno*" tcp dport 8443 drop' > "$FIX/nft"
 case "$(why)" in *"firewall rule names eno1"*) pass "an nft wildcard that matches the NIC gives a skip" ;; *) fail "nft wildcard not detected" ;; esac
 new_case; nm_owner; echo '-A INPUT -i eno+ -p tcp --dport 8443 -j DROP' > "$FIX/iptables-save"
 case "$(why)" in *"firewall rule names eno1"*) pass "an iptables wildcard that matches the NIC gives a skip" ;; *) fail "iptables wildcard not detected" ;; esac
+new_case; nm_owner; echo '    iifname "br-wan" tcp dport 8443 accept' > "$FIX/nft"
+case "$(why)" in *"firewall rule names br-wan"*) pass "an nft rule that names br-wan gives a skip" ;; *) fail "br-wan rule not detected: [$(why)]" ;; esac
 new_case; nm_owner; echo '    iifname "ime-*" accept' > "$FIX/nft"
 [ -z "$(why)" ] && pass "a wildcard that does not match the NIC is not a reason to skip" || fail "ime-* wildcard skipped: [$(why)]"
 new_case; nm_owner

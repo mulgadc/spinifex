@@ -105,7 +105,9 @@ func (m *Manager) ReconcileEndpointDemux(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for _, t := range targets {
 		var tw []netip.AddrPort
-		if intent.Subnets[t.subnetID] {
+		// Only the primary interface is captured; a hot-plugged ENI stays a
+		// target so a flow left on its tap is removed.
+		if intent.Subnets[t.subnetID] && !t.hot {
 			tw = want
 		}
 		have := slices.Clone(states.ByENI[t.eniID])

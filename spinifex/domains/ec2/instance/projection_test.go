@@ -233,10 +233,8 @@ func TestProjectInstance_DoesNotMutateSource(t *testing.T) {
 		"the interfaces are shared with the stored instance, so the new Association must not be written back onto it")
 }
 
-// The check is always on and cannot be turned off, but the describe never said
-// so — and the Terraform provider reads it off the primary interface against a
-// schema that defaults it to true, so an absent value left every aws_instance
-// with a diff no apply could clear.
+// An unset check reads as true: the Terraform provider reads it off the
+// primary interface against a schema that defaults it to true.
 func TestProjectInstance_ReportsSourceDestCheckEnabled(t *testing.T) {
 	v := fullVM(vm.StateRunning)
 	v.Instance.NetworkInterfaces = []*ec2.InstanceNetworkInterface{
@@ -253,6 +251,24 @@ func TestProjectInstance_ReportsSourceDestCheckEnabled(t *testing.T) {
 	for _, nic := range got.NetworkInterfaces {
 		assert.True(t, aws.BoolValue(nic.SourceDestCheck), aws.StringValue(nic.NetworkInterfaceId))
 	}
+}
+
+// A disabled check stored on the instance record is reported, per interface.
+func TestProjectInstance_ReportsStoredSourceDestCheck(t *testing.T) {
+	v := fullVM(vm.StateRunning)
+	v.Instance.SourceDestCheck = aws.Bool(false)
+	v.Instance.NetworkInterfaces = []*ec2.InstanceNetworkInterface{
+		{NetworkInterfaceId: aws.String("eni-1"), SourceDestCheck: aws.Bool(false)},
+		{NetworkInterfaceId: aws.String("eni-2")},
+	}
+
+	got, _ := ProjectInstance(v, runningCfg())
+
+	assert.False(t, aws.BoolValue(got.SourceDestCheck))
+	assert.False(t, aws.BoolValue(got.NetworkInterfaces[0].SourceDestCheck))
+	assert.True(t, aws.BoolValue(got.NetworkInterfaces[1].SourceDestCheck))
+	got.NetworkInterfaces[0].SourceDestCheck = aws.Bool(true)
+	assert.False(t, aws.BoolValue(v.Instance.NetworkInterfaces[0].SourceDestCheck), "the stored interface is not shared")
 }
 
 // TestProjectInstance_PathsAgreeOnRetainedFields is the regression guard that

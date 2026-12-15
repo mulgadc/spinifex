@@ -174,14 +174,10 @@ func ProjectInstance(v *vm.VM, cfg InstanceProjection) (inst *ec2.Instance, stat
 		instanceCopy.SpotInstanceRequestId = aws.String(v.SpotInstanceRequestId)
 	}
 
-	// The check is always on: OVN port security enforces it and
-	// ModifyInstanceAttribute refuses to turn it off. DescribeInstanceAttribute
-	// and DescribeNetworkInterfaces already report that; the describe did not,
-	// and the Terraform provider reads the value off the primary interface — so
-	// it read as false against a schema whose default is true, and no plan on an
-	// aws_instance ever settled. Interfaces are copied rather than mutated
-	// because instanceCopy shares their pointers with the stored instance.
-	instanceCopy.SourceDestCheck = aws.Bool(true)
+	// An absent check reads as its default, true: the Terraform provider reads
+	// the value off the primary interface against a schema whose default is
+	// true. Interfaces are copied because instanceCopy shares their pointers.
+	instanceCopy.SourceDestCheck = defaultTrue(instanceCopy.SourceDestCheck)
 	instanceCopy.EnaSupport = aws.Bool(instanceEnaSupport)
 	if len(instanceCopy.NetworkInterfaces) > 0 {
 		nics := make([]*ec2.InstanceNetworkInterface, 0, len(instanceCopy.NetworkInterfaces))
@@ -190,7 +186,7 @@ func ProjectInstance(v *vm.VM, cfg InstanceProjection) (inst *ec2.Instance, stat
 				continue
 			}
 			nicCopy := *nic
-			nicCopy.SourceDestCheck = aws.Bool(true)
+			nicCopy.SourceDestCheck = defaultTrue(nic.SourceDestCheck)
 
 			// associate_public_ip_address is read off the primary interface and is
 			// force-new, so leaving Association unset reports false for an instance
@@ -229,6 +225,14 @@ func ProjectInstance(v *vm.VM, cfg InstanceProjection) (inst *ec2.Instance, stat
 	}
 
 	return &instanceCopy, stateMapped
+}
+
+// defaultTrue returns a fresh copy of v, or true when v is unset.
+func defaultTrue(v *bool) *bool {
+	if v == nil {
+		return aws.Bool(true)
+	}
+	return aws.Bool(*v)
 }
 
 // projectLaunchConstants stamps the fields AWS reports on every instance whose

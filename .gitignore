@@ -56,3 +56,6 @@ Thumbs.db
 
 # Docs diagram icons, written by scripts/render-diagrams.sh
 .github/assets/diagrams/src/icons/
+
+# Python bytecode
+__pycache__/

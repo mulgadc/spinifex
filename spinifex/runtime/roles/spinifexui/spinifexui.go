@@ -45,13 +45,17 @@ type Config struct {
 	// OchreEnabled gates the Ochre console (nav group and /bedrock/* routes)
 	// until it is ready to ship. Absent from the node config → false → hidden.
 	OchreEnabled bool `json:"ochre_enabled"`
+	// MigrationEnabled is the node's [migration] enabled setting, so the
+	// console shows the Migrate from AWS area only where the API runs.
+	MigrationEnabled bool `json:"migration_enabled"`
 }
 
 // clusterConfig is the body of GET /api/config. It carries only non-secret
 // facts, matching the unauthenticated posture of /api/ca.pem.
 type clusterConfig struct {
-	Region       string `json:"region"`
-	OchreEnabled bool   `json:"ochreEnabled"`
+	Region           string `json:"region"`
+	OchreEnabled     bool   `json:"ochreEnabled"`
+	MigrationEnabled bool   `json:"migrationEnabled"`
 }
 
 // namedRoute labels a route's request metrics with a fixed action, so
@@ -66,16 +70,16 @@ func namedRoute(action string, next http.Handler) http.Handler {
 // clusterConfigHandler serves the facts the SPA needs before it can sign
 // anything. no-store keeps a caching proxy in front of several clusters from
 // serving one the other's region.
-func clusterConfigHandler(region string, ochreEnabled bool) http.HandlerFunc {
+func clusterConfigHandler(body clusterConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if region == "" {
+		if body.Region == "" {
 			slog.Error("Cluster region is not configured; the console cannot sign requests")
 			http.Error(w, "Cluster region is not configured", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		if err := json.NewEncoder(w).Encode(clusterConfig{Region: region, OchreEnabled: ochreEnabled}); err != nil {
+		if err := json.NewEncoder(w).Encode(body); err != nil {
 			slog.Error("Failed to write cluster config", "error", err)
 		}
 	}
@@ -219,7 +223,11 @@ func (svc *Service) newHandler(contentFS fs.FS, caCertPath string, proxyTranspor
 		http.ServeFile(w, r, caCertPath)
 	})
 
-	mux.Handle("/api/config", namedRoute("ui.api.config", clusterConfigHandler(svc.Config.Region, svc.Config.OchreEnabled)))
+	mux.Handle("/api/config", namedRoute("ui.api.config", clusterConfigHandler(clusterConfig{
+		Region:           svc.Config.Region,
+		OchreEnabled:     svc.Config.OchreEnabled,
+		MigrationEnabled: svc.Config.MigrationEnabled,
+	})))
 
 	// SPA catch-all.
 	mux.Handle("/", spaHandler)

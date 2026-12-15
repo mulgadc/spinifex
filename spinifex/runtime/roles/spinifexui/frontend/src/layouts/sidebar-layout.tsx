@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router"
 import { BookOpen, ChevronRight, LogOut } from "lucide-react"
 import { useState } from "react"
 
+import { BetaBadge } from "@/components/beta-badge"
 import { BrandLogo } from "@/components/brand-logo"
 import {
   Collapsible,
@@ -17,6 +18,7 @@ import {
   SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
+  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
@@ -26,7 +28,7 @@ import {
 import { useAdmin } from "@/hooks/use-admin"
 import { clearCredentials } from "@/lib/auth"
 import { docsUrl, productName } from "@/lib/branding"
-import { isOchreEnabled } from "@/lib/cluster-config"
+import { isMigrationEnabled, isOchreEnabled } from "@/lib/cluster-config"
 import { activeNavItem, type NavGroup, visibleNav } from "@/lib/nav"
 import { signOut } from "@/lib/query-client"
 
@@ -112,6 +114,11 @@ function NavSection({
                   <item.icon className="size-4" />
                   <span>{item.label}</span>
                 </SidebarMenuButton>
+                {item.beta && (
+                  <SidebarMenuBadge>
+                    <BetaBadge />
+                  </SidebarMenuBadge>
+                )}
               </SidebarMenuItem>
             ))}
           </SidebarMenu>
@@ -129,7 +136,11 @@ export function SidebarLayout() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { isAdmin } = useAdmin()
-  const groups = visibleNav({ isAdmin, ochreEnabled: isOchreEnabled() })
+  const groups = visibleNav({
+    isAdmin,
+    ochreEnabled: isOchreEnabled(),
+    migrationEnabled: isMigrationEnabled(),
+  })
 
   const docs = docsUrl()
   const active = activeNavItem(groups, pathname)

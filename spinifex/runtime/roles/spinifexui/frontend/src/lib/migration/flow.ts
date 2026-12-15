@@ -1,9 +1,5 @@
 import type { Assessment, Connection, MigrationRun } from "./types"
 
-// Marks the migration area in the DOM. scripts/check-ui-preview.sh looks for it
-// in a built dist/, where it appears only when the build flag is on.
-export const MIGRATION_BUNDLE_MARKER = "spinifex-migration-area"
-
 export const STEPS = [
   { id: "connect", label: "Connect", path: "/migrate/connect" },
   { id: "discover", label: "Discover", path: "/migrate/discover" },

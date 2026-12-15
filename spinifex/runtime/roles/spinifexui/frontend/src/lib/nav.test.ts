@@ -19,13 +19,17 @@ const fullPaths = new Set(
 
 const items = NAV.flatMap((group) => group.items)
 
+// Code-based routes that addMigrationRoutes adds before the router starts;
+// area.test.ts proves they exist with migration on and off.
+const RUNTIME_ROUTES = new Set(["/migrate"])
+
 describe("NAV", () => {
   it("links only to routes that exist", () => {
     const missing = items
       .flatMap((item): string[] =>
         item.create ? [item.to, item.create.to] : [item.to],
       )
-      .filter((to) => !fullPaths.has(to))
+      .filter((to) => !fullPaths.has(to) && !RUNTIME_ROUTES.has(to))
 
     expect(missing).toStrictEqual([])
   })
@@ -70,9 +74,11 @@ describe("activeNavItem", () => {
 
 describe("visibleNav", () => {
   it("hides admin items from a tenant", () => {
-    const labels = visibleNav({ isAdmin: false, ochreEnabled: true }).flatMap(
-      (group) => group.items.map((item) => item.label),
-    )
+    const labels = visibleNav({
+      isAdmin: false,
+      ochreEnabled: true,
+      migrationEnabled: true,
+    }).flatMap((group) => group.items.map((item) => item.label))
 
     expect(labels).not.toContain("Nodes")
     expect(labels).not.toContain("Model Catalog")
@@ -80,22 +86,42 @@ describe("visibleNav", () => {
   })
 
   it("hides the Ochre group while the flag is off", () => {
-    const groups = visibleNav({ isAdmin: true, ochreEnabled: false }).map(
-      (group) => group.label,
-    )
+    const groups = visibleNav({
+      isAdmin: true,
+      ochreEnabled: false,
+      migrationEnabled: true,
+    }).map((group) => group.label)
 
     expect(groups).not.toContain("Ochre")
     expect(groups).toContain("Compute")
   })
 
-  it("has no migration entry while the build flag is off", () => {
-    const nav = visibleNav({ isAdmin: true, ochreEnabled: true })
+  it("hides the migration entry while the node has migration off", () => {
+    const nav = visibleNav({
+      isAdmin: true,
+      ochreEnabled: true,
+      migrationEnabled: false,
+    })
 
-    expect(import.meta.env.VITE_FEATURE_AWS_MIGRATION).toBeUndefined()
     expect(nav.map((group) => group.label)).not.toContain("Migration")
     expect(
       nav.flatMap((group) => group.items.map((item) => item.to)),
     ).not.toContain("/migrate")
+  })
+
+  it("shows the migration entry as beta when the node has migration on", () => {
+    const nav = visibleNav({
+      isAdmin: false,
+      ochreEnabled: false,
+      migrationEnabled: true,
+    })
+
+    const migrate = nav
+      .flatMap((group) => group.items)
+      .find((item) => item.label === "Migrate from AWS")
+
+    expect(migrate?.to).toBe("/migrate")
+    expect(migrate?.beta).toBeTruthy()
   })
 })
 

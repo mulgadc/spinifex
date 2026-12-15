@@ -163,7 +163,7 @@ func TestHandler_GzipsJSONWithSecurityHeaders(t *testing.T) {
 	defer reader.Close()
 	body, err := io.ReadAll(reader)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":false}`, string(body))
+	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":false,"migrationEnabled":false}`, string(body))
 }
 
 func TestHandler_ServesIdentityWithoutAcceptEncoding(t *testing.T) {
@@ -173,7 +173,7 @@ func TestHandler_ServesIdentityWithoutAcceptEncoding(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Empty(t, rec.Header().Get("Content-Encoding"))
-	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":false}`, rec.Body.String())
+	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":false,"migrationEnabled":false}`, rec.Body.String())
 }
 
 func TestCSP_NoExternalPorts(t *testing.T) {
@@ -466,18 +466,18 @@ func TestStart_GracefulShutdownIsNotAnError(t *testing.T) {
 
 func TestClusterConfigHandler_ServesRegion(t *testing.T) {
 	rec := httptest.NewRecorder()
-	clusterConfigHandler("us-west-1", false)(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	clusterConfigHandler(clusterConfig{Region: "us-west-1"})(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
-	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":false}`, rec.Body.String())
+	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":false,"migrationEnabled":false}`, rec.Body.String())
 }
 
 // A proxy fronting several clusters must not be able to serve one cluster's
 // region to another.
 func TestClusterConfigHandler_IsNotCacheable(t *testing.T) {
 	rec := httptest.NewRecorder()
-	clusterConfigHandler("us-west-1", false)(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	clusterConfigHandler(clusterConfig{Region: "us-west-1"})(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
 
 	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 }
@@ -486,10 +486,25 @@ func TestClusterConfigHandler_IsNotCacheable(t *testing.T) {
 // browser never has to treat an absent field as ambiguous.
 func TestClusterConfigHandler_ServesOchreEnabledTrue(t *testing.T) {
 	rec := httptest.NewRecorder()
-	clusterConfigHandler("us-west-1", true)(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	clusterConfigHandler(clusterConfig{Region: "us-west-1", OchreEnabled: true})(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":true}`, rec.Body.String())
+	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":true,"migrationEnabled":false}`, rec.Body.String())
+}
+
+// The console shows the migration area only when the serving node runs the
+// migration API, so the node setting reaches the body unchanged.
+func TestHandler_ServesMigrationEnabledFromConfig(t *testing.T) {
+	contentFS, err := fs.Sub(distFS, "frontend/dist")
+	require.NoError(t, err)
+	svc := &Service{Config: &Config{Region: "us-west-1", MigrationEnabled: true}}
+	rec := httptest.NewRecorder()
+
+	svc.newHandler(contentFS, filepath.Join(t.TempDir(), "ca.pem"), http.DefaultTransport).
+		ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"region":"us-west-1","ochreEnabled":false,"migrationEnabled":true}`, rec.Body.String())
 }
 
 // A build's chunks only agree with each other. Caching index.html would let a
@@ -571,7 +586,7 @@ func TestSPAHandler_FallsBackForClientRoutes(t *testing.T) {
 // an opaque credential error.
 func TestClusterConfigHandler_FailsWhenRegionUnset(t *testing.T) {
 	rec := httptest.NewRecorder()
-	clusterConfigHandler("", false)(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	clusterConfigHandler(clusterConfig{})(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
 
 	require.Equal(t, http.StatusInternalServerError, rec.Code)
 	assert.NotContains(t, rec.Body.String(), "region\":")

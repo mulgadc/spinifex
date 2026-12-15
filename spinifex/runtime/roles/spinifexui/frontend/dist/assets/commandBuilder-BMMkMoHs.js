@@ -1,1 +1,0 @@
-import{N as e,st as t}from"./fetch-http-handler-BuhQEn-7.js";import{in as n}from"./aws-client-B4Tb678K.js";var r=e(n,`AWSIdentityManagementV20100508`,`IAMClient`,t),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

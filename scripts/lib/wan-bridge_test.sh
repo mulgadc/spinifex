@@ -381,6 +381,15 @@ tail -1 "$FIX/ifstate" | grep -qx eno1 && grep -q "ifup eno1 inet dhcp" "$FIX/ca
     && [ "$(grep -n "ifup eno1" "$FIX/calls" | tail -1 | grep -c "inet dhcp")" = 1 ] \
     && pass "ifupdown: the restore brings eno1 up again with DHCP" || fail "ifupdown: eno1 not back on DHCP: $(grep -E 'ifup|ifdown' "$FIX/calls" | tr '\n' ';')"
 cmp -s "$ETC/network/interfaces" "$(ls -d "$FIX"/backup/*)/interfaces" && pass "ifupdown: the original interfaces file is back" || fail "ifupdown: interfaces not restored"
+new_case
+printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet dhcp\n' > "$ETC/network/interfaces.real"
+cp "$ETC/network/interfaces.real" "$FIX/interfaces.orig"
+ln -sf "$ETC/network/interfaces.real" "$ETC/network/interfaces"
+echo eno1 > "$FIX/ifstate"
+lib wan_bridge_run > /dev/null
+bk="$(ls -d "$FIX"/backup/*)/interfaces"
+[ ! -L "$bk" ] && cmp -s "$bk" "$FIX/interfaces.orig" && cmp -s "$ETC/network/interfaces.real" "$FIX/interfaces.orig" \
+    && pass "ifupdown: a symlinked interfaces file is backed up by content and restored" || fail "ifupdown symlink backup"
 
 # More conditions.
 new_case; nm_owner; echo '    iifname "eno*" tcp dport 8443 drop' > "$FIX/nft"

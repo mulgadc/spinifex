@@ -483,7 +483,11 @@ wan_bridge_run() {
             wb_render_netplan "$nic" "$mac" "$metric" > "$dir/60-spinifex-br-wan.yaml"
             ;;
         ifupdown)
-            cp -a "$WB_ETC/network/interfaces" "$dir/interfaces"
+            # -L copies the contents when interfaces is a symlink, so restore has the real file.
+            if ! cp -L "$WB_ETC/network/interfaces" "$dir/interfaces" || [ -L "$dir/interfaces" ] || [ ! -s "$dir/interfaces" ]; then
+                wb_say "$WB_BRIDGE not created: cannot back up $WB_ETC/network/interfaces. Create it by hand: $WB_DOCS"
+                return 0
+            fi
             wb_render_ifupdown "$nic" "$mac" "$WB_ETC/network/interfaces" > "$dir/interfaces.new"
             ;;
         nm)

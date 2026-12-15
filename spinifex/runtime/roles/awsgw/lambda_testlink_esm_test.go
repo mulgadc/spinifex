@@ -7,6 +7,7 @@ package awsgw
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -47,6 +48,8 @@ type esmQueue struct {
 	urls       []string
 	// redeliver keeps received messages pending, as an expired visibility would.
 	redeliver bool
+	// onDelete, when set, runs as each delete request arrives.
+	onDelete func()
 }
 
 func (q *esmQueue) ReceiveMessageWithContext(ctx aws.Context, in *sqs.ReceiveMessageInput, _ ...request.Option) (*sqs.ReceiveMessageOutput, error) {
@@ -76,6 +79,9 @@ func (q *esmQueue) ReceiveMessageWithContext(ctx aws.Context, in *sqs.ReceiveMes
 }
 
 func (q *esmQueue) DeleteMessageBatchWithContext(_ aws.Context, in *sqs.DeleteMessageBatchInput, _ ...request.Option) (*sqs.DeleteMessageBatchOutput, error) {
+	if q.onDelete != nil {
+		q.onDelete()
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.deletes++
@@ -305,33 +311,51 @@ func TestESM_RestartReloadAndDeleteStopsWorker(t *testing.T) {
 // A delete requested while a batch is running completes only after that batch
 // finished, so its message delete precedes the record's removal.
 func TestESM_DeleteWaitsForInFlightBatch(t *testing.T) {
-	q := &esmQueue{pending: []*sqs.Message{msg("1", "hello")}}
-	inv := &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"},
-		started: make(chan struct{}), release: make(chan struct{})}
-	started := inv.started
-	r, store, _ := newTestESM(t, q, inv)
-	ctx := t.Context()
-	require.NoError(t, store.Create(ctx, esmMapping("u4")))
-	go r.run(ctx)
-	<-started
+	for _, format := range []int{eventsource.FormatVersion, eventsource.FormatPartialBatch} {
+		t.Run(fmt.Sprintf("format %d", format), func(t *testing.T) {
+			q := &esmQueue{pending: []*sqs.Message{msg("1", "hello")}}
+			inv := &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"},
+				started: make(chan struct{}), release: make(chan struct{})}
+			started := inv.started
+			r, store, _ := newTestESM(t, q, inv)
+			ctx := t.Context()
+			deleting := func() bool {
+				m, _, err := store.Get(ctx, "u4")
+				return err == nil && m.State == eventsource.StateDeleting && m.FormatVersion == format
+			}
+			var mu sync.Mutex
+			var atDelete []bool
+			q.onDelete = func() {
+				mu.Lock()
+				defer mu.Unlock()
+				atDelete = append(atDelete, deleting())
+			}
+			m := esmMapping("u4")
+			m.FormatVersion = format
+			require.NoError(t, store.Create(ctx, m))
+			go r.run(ctx)
+			<-started
 
-	m, rev, err := store.Get(ctx, "u4")
-	require.NoError(t, err)
-	m.State = eventsource.StateDeleting
-	_, err = store.Update(ctx, m, rev)
-	require.NoError(t, err)
-	require.Never(t, func() bool {
-		_, _, err := store.Get(ctx, "u4")
-		return errors.Is(err, eventsource.ErrNotFound)
-	}, 300*time.Millisecond, 10*time.Millisecond, "the delete must wait for the running batch")
+			m, rev, err := store.Get(ctx, "u4")
+			require.NoError(t, err)
+			m.State = eventsource.StateDeleting
+			_, err = store.Update(ctx, m, rev)
+			require.NoError(t, err)
+			require.Never(t, func() bool { return !deleting() }, 300*time.Millisecond, 10*time.Millisecond,
+				"the record stays Deleting in its format while the batch runs")
 
-	close(inv.release)
-	require.Eventually(t, func() bool {
-		_, _, err := store.Get(ctx, "u4")
-		return errors.Is(err, eventsource.ErrNotFound)
-	}, 5*time.Second, 10*time.Millisecond)
-	deleted, _ := q.state()
-	require.Equal(t, []string{"rh-1"}, deleted, "the finished batch's message was deleted before removal")
+			close(inv.release)
+			require.Eventually(t, func() bool {
+				_, _, err := store.Get(ctx, "u4")
+				return errors.Is(err, eventsource.ErrNotFound)
+			}, 5*time.Second, 10*time.Millisecond)
+			deleted, _ := q.state()
+			require.Equal(t, []string{"rh-1"}, deleted)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, []bool{true}, atDelete, "the message delete ran while the Deleting record still existed")
+		})
+	}
 }
 
 // A Deleting record left by a crash before the gateway restarted is removed.

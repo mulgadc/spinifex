@@ -52,6 +52,8 @@ func TestESM_PartialBatchDeletesOnlyUnreportedMessages(t *testing.T) {
 		{"repeated id is one failure", `{"batchItemFailures":[{"itemIdentifier":"m2"},{"itemIdentifier":"m2"}]}`, []string{"rh-m1", "rh-m3"}},
 		{"empty payload", ``, []string{"rh-m1", "rh-m2", "rh-m3"}},
 		{"null payload", `null`, []string{"rh-m1", "rh-m2", "rh-m3"}},
+		{"padded null payload", " \t\r\nnull \t\r\n", []string{"rh-m1", "rh-m2", "rh-m3"}},
+		{"padded mixed", " \t\r\n" + mixed + " \t\r\n", []string{"rh-m1", "rh-m3"}},
 		{"empty object", `{}`, []string{"rh-m1", "rh-m2", "rh-m3"}},
 		{"empty list", `{"batchItemFailures":[]}`, []string{"rh-m1", "rh-m2", "rh-m3"}},
 		{"null list", `{"batchItemFailures":null}`, []string{"rh-m1", "rh-m2", "rh-m3"}},
@@ -94,6 +96,10 @@ func TestESM_InvalidPartialBatchReportDeletesNothing(t *testing.T) {
 	two := func() []*sqs.Message { return []*sqs.Message{msg("Ab", "a"), msg("m2", "b")} }
 	cases := map[string]string{
 		"malformed json":            `{"batchItemFailures":[`,
+		"whitespace only":           " \t\r\n",
+		"form feed alone":           "\f",
+		"form feed before null":     "\fnull",
+		"nbsp before null":          "\u00a0null",
 		"not an object":             `[]`,
 		"string":                    `"ok"`,
 		"list not an array":         `{"batchItemFailures":{}}`,

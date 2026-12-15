@@ -112,11 +112,10 @@ func decodeMappingCreate(body []byte) (*mappingCreate, error) {
 	m := &mappingCreate{FunctionName: *in.FunctionName, QueueARN: *in.EventSourceArn, BatchSize: defaultBatchSize}
 	switch {
 	case len(in.FunctionResponseTypes) > 1:
-		return nil, invalid("1 validation error detected: Value at 'functionResponseTypes' failed to satisfy constraint: Member must have length less than or equal to 1")
+		return nil, invalid("FunctionResponseTypes must have at most one value.")
 	case len(in.FunctionResponseTypes) == 1:
 		if aws.StringValue(in.FunctionResponseTypes[0]) != lambda.FunctionResponseTypeReportBatchItemFailures {
-			return nil, invalid("1 validation error detected: Value at 'functionResponseTypes' failed to satisfy constraint: Member must satisfy enum value set: [%s]",
-				lambda.FunctionResponseTypeReportBatchItemFailures)
+			return nil, invalid("FunctionResponseTypes must be %s.", lambda.FunctionResponseTypeReportBatchItemFailures)
 		}
 		m.ReportBatchItemFailures = true
 	}

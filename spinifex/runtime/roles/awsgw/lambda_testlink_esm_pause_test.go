@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/sqs/sqsiface"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/eventsource"
+	"github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/message"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
 	"github.com/stretchr/testify/require"
@@ -434,3 +437,99 @@ func TestESM_HandlerTransportCarriesTheTracker(t *testing.T) {
 }
 
 var receiveOrdersInput = message.ReceiveInput{Account: "123456789012", Region: "ap-southeast-2", Queue: "in"}
+
+// blockingMeta holds the worker's first function lookup until release closes.
+type blockingMeta struct {
+	esmMeta
+	once             *sync.Once
+	started, release chan struct{}
+}
+
+func (b blockingMeta) Get(ctx context.Context, accountID, region, name string) (function.Record, uint64, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.esmMeta.Get(ctx, accountID, region, name)
+}
+
+// A pause while the worker looks up its function and role admits no receive.
+func TestESM_PauseBeforeReceiveAdmitsNoReceive(t *testing.T) {
+	formats(t, func(t *testing.T, format int) {
+		rl := &relay.Relay{PollerStale: time.Hour}
+		r, store := newRelayESM(t, rl, &esmInvokes{})
+		meta := blockingMeta{once: &sync.Once{}, started: make(chan struct{}), release: make(chan struct{})}
+		r.meta = meta
+		ctx := t.Context()
+		workers := map[string]*esmWorker{}
+		r.reconcile(ctx, workers)
+		require.NoError(t, store.Create(ctx, formatMapping("u8", format)))
+		r.reconcile(ctx, workers)
+		w := workers["u8"]
+		<-meta.started
+
+		setState(t, store, "u8", eventsource.StateDisabling)
+		r.reconcile(ctx, workers)
+		close(meta.release)
+		joinWorker(t, w)
+		require.True(t, w.ctl.track.Settled(), "no receive was admitted")
+		r.reconcile(ctx, workers)
+		require.Equal(t, eventsource.StateDisabled, mappingState(t, store, "u8").State)
+	})
+}
+
+// receivedBodies is the worker's answer to a receive that returns one message
+// per body, with ids m1, m2 and so on.
+func receivedBodies(t *testing.T, bodies ...string) string {
+	t.Helper()
+	now := time.Now().UTC()
+	var out []map[string]any
+	for i, body := range bodies {
+		id := fmt.Sprintf("m%d", i+1)
+		sum := md5.Sum([]byte(body)) //nolint:gosec // SQS defines MD5OfBody.
+		out = append(out, map[string]any{
+			"MessageID": id, "ReceiptHandle": "rh-" + id, "Body": []byte(body), "MD5OfBody": hex.EncodeToString(sum[:]),
+			"SenderID": "AIDAEXAMPLE", "SentAt": now, "ReceiveCount": 1, "FirstReceive": now, "Deadline": now.Add(time.Minute),
+		})
+	}
+	b, err := json.Marshal(out)
+	require.NoError(t, err)
+	return string(b)
+}
+
+// When the first split event's delete has no result, the next event is not
+// invoked. A pause then stops the worker, and the mapping stays Disabling.
+func TestESM_PauseSkipsSplitEventBehindAnUnsettledDelete(t *testing.T) {
+	formats(t, func(t *testing.T, format int) {
+		big := strings.Repeat("a", 3*1024*1024+512*1024)
+		output := receivedBodies(t, big, big)
+		rl := &relay.Relay{PollerStale: time.Hour, CallLimit: 500 * time.Millisecond}
+		inv := &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"}}
+		r, store := newRelayESM(t, rl, inv)
+		ctx := t.Context()
+		workers := map[string]*esmWorker{}
+		r.reconcile(ctx, workers)
+		require.NoError(t, store.Create(ctx, formatMapping("u9", format)))
+		r.reconcile(ctx, workers)
+		w := workers["u9"]
+
+		require.Equal(t, relay.Delivered, complete(t, rl, takeWork(t, rl), output))
+		del := takeWork(t, rl)
+		require.Equal(t, relay.OpDeleteMessage, del.Op)
+		require.Contains(t, string(del.Input), "rh-m1")
+		require.Never(t, func() bool { return inv.count() > 1 }, 1500*time.Millisecond, 10*time.Millisecond,
+			"the second event waits for the first event's delete")
+
+		setState(t, store, "u9", eventsource.StateDisabling)
+		r.reconcile(ctx, workers)
+		joinWorker(t, w)
+		require.Equal(t, 1, inv.count(), "the second event is never invoked")
+		poll, stop := context.WithCancel(context.Background())
+		stop()
+		require.Empty(t, rl.Take(poll, sqsWorker, 1, 1<<20), "the second event's message is not deleted")
+		r.reconcile(ctx, workers)
+		m := mappingState(t, store, "u9")
+		require.Equal(t, eventsource.StateDisabling, m.State)
+		require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
+	})
+}

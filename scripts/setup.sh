@@ -1550,6 +1550,10 @@ install_apt_deps() {
         # shellcheck disable=SC2086
         DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq $GB10_APT_PACKAGES > /dev/null
     fi
+    # ifupdown needs brctl for the br-wan stanza that the wanbridge stage writes.
+    if [ -f /etc/network/interfaces ] && command -v ifup >/dev/null 2>&1 && ! command -v brctl >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq bridge-utils > /dev/null
+    fi
 
     info "System dependencies installed"
 

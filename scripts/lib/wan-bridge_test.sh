@@ -28,12 +28,14 @@ case "$args" in
     "-4 route get "*) f "route-get-${args##* }" ;;
     "-4 route show dev "*) f "routes-${args##* }" ;;
     "-4 route show default dev "*) f "routes-${args##* }" | grep '^default' ;;
+    "-4 route show default") for r in "$FIX"/routes-*; do d=${r##*/routes-}; d=${d%.after}; [ "$r" = "$FIX/routes-$d" ] || [ ! -e "$FIX/routes-$d" ] || continue; f "routes-$d" | awk -v d="$d" '$1=="default" {$1="default dev " d; print}'; done | sort -t' ' -k3,3 -u ;;
     "-6 route get "*) f "route6-get" ;;
     "-6 route show dev "*) f "routes6-${args##* }" ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
     "-6 -o addr show dev "*" scope global") d=${args#-6 -o addr show dev }; f "addr6-${d%% *}" ;;
     "rule show") f rules ;;
-    "route replace "*|"link del "*) echo "ip $args" >> "$FIX/calls" ;;
+    "route replace "*) echo "ip $args" >> "$FIX/calls" ;;
+    "link del "*) echo "ip $args" >> "$FIX/calls"; [ -e "$FIX/sticky" ] || rm -f "$FIX/applied" ;;
     *) echo "unexpected ip $args" >&2; exit 2 ;;
 esac
 EOF
@@ -49,7 +51,8 @@ case "$*" in
     "-g UUID,DEVICE connection show --active") echo "u-0:lo"; echo "u-1:eno1" ;;
     "-g "*" connection show uuid u-1") f=$(echo "$*" | awk '{print $2}'); cat "$FIX/nmcon-$f" 2>/dev/null ;;
     "-g "*" connection show "*) echo "lookup by name: $*" >> "$FIX/name-lookups" ;;
-    "connection up "*) touch "$FIX/applied" ;;
+    "connection up br-wan"*) touch "$FIX/applied" ;;
+    "connection delete "*) [ -e "$FIX/sticky" ] || rm -f "$FIX/applied" ;;
 esac
 exit 0
 EOF
@@ -466,6 +469,24 @@ lib wan_bridge_run > /dev/null
 grep "type bridge" "$FIX/calls" | grep -q "connection.zone internal" && pass "NetworkManager: the bridge takes the firewalld zone of the NIC" || fail "nm zone not copied"
 new_case; nm_owner; echo '-A INPUT -i eno1 -p tcp --dport 8443 -j DROP' > "$FIX/iptables-legacy-save"
 case "$(why)" in *"firewall rule names eno1"*) pass "a legacy iptables rule that names the NIC gives a skip" ;; *) fail "legacy iptables rule not detected: [$(why)]" ;; esac
+new_case; nm_owner; echo peap > "$FIX/nmcon-802-1x.eap"
+case "$(why)" in *"uses 802.1X"*) pass "an 802.1X NetworkManager profile gives a skip" ;; *) fail "802.1X not detected: [$(why)]" ;; esac
+new_case
+printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet dhcp\n    wpa-driver wired\n    wpa-conf /etc/wpa_supplicant/wired.conf\n' > "$ETC/network/interfaces"
+case "$(why)" in *"802.1X"*) pass "ifupdown wpa- options give a skip" ;; *) fail "ifupdown 802.1X not detected: [$(why)]" ;; esac
+new_case; nm_owner; echo "default via 10.9.0.1 proto static metric 50" > "$FIX/routes-eno0"
+case "$(why)" in *"first default route does not use eno1"*) pass "a first default route on another NIC gives a skip" ;; *) fail "first default mismatch not detected: [$(why)]" ;; esac
+new_case; nm_owner; mkdir -p "$ETC/netplan"; ln -s /nonexistent "$ETC/netplan/60-spinifex-br-wan.yaml"
+case "$(why)" in *"exists already"*) pass "a dangling symlink at the netplan path gives a skip" ;; *) fail "dangling symlink not detected: [$(why)]" ;; esac
+new_case; nm_owner; good_after; touch "$FIX/sticky"; rm -f "$FIX/route-get-1.1.1.1.after"; : > "$FIX/addr-eno1.after"
+out=$(lib wan_bridge_run)
+case "$out" in *"not confirmed back"*) ! grep -qx "systemctl stop spx-wan-bridge-revert.timer" "$FIX/calls" && pass "a restore that does not bring the old address back keeps the revert timer" || fail "timer stopped before the restore was confirmed" ;; *) fail "unconfirmed restore: [$out]" ;; esac
+new_case
+printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet dhcp\n' > "$ETC/network/interfaces"
+mv "$STUB/brctl" "$STUB/brctl.off"
+out=$(PATH="$STUB:/usr/bin:/bin" lib wan_bridge_run)
+mv "$STUB/brctl.off" "$STUB/brctl"
+case "$out" in *"needs bridge-utils"*) ! grep -q "apt-get" "$FIX/calls" 2>/dev/null && pass "ifupdown with no brctl skips and installs nothing" || fail "apt ran" ;; *) fail "missing brctl: [$out]" ;; esac
 new_case; nm_owner; good_after; touch "$FIX/reject-apply"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac

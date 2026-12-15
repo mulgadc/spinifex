@@ -53,7 +53,7 @@ On a new install, the installer checks the uplink (the device of the route to th
 | A wired NIC, and the case is not clear | Changes nothing, and gives the reason and a link to this section. |
 | Wi-Fi or cellular | Changes nothing, and points to `nat` mode. If a wired NIC has no cable, it names that NIC. |
 
-The case is clear when one tool (NetworkManager, netplan or ifupdown) manages the NIC, the NIC has one IPv4 address and no static IPv6 address, the host has no policy routing, no firewall rule names the NIC or `br-wan` or matches on interface groups, no IPv6 SSH session is open, and the host is not a cloud VM. A netplan NIC must use DHCP; a static netplan config is copied by hand.
+The case is clear when one tool (NetworkManager, netplan or ifupdown) manages the NIC, the NIC has one IPv4 address and no static IPv6 address, the host has no policy routing, no 802.1X is set on the NIC, the first default route uses the NIC, no firewall rule names the NIC or `br-wan` or matches on interface groups, no IPv6 SSH session is open, and the host is not a cloud VM. A netplan NIC must use DHCP; a static netplan config is copied by hand.
 
 The installer copies each file that it changes to `/var/lib/spinifex/hostnet-backup/<time>/`, with a `restore.sh`. It starts a 90-second revert timer, then applies the change in its own systemd unit, so a lost SSH session cannot stop the change halfway. The change is kept only when `br-wan` has the same IPv4 address and each stable IPv6 address of the NIC, every route that the NIC had, the same route to each SSH session, and internet access if the host had it before. Otherwise the installer runs `restore.sh` at once.
 
@@ -232,6 +232,12 @@ Restore command for the revert timer: `ifdown br-wan; ifdown eno1; ip link del b
 
 A Spinifex ISO install writes a bridge like this at first boot. On an existing host, `MACAddress=none` keeps the MAC address of the NIC, so the DHCP lease does not change.
 
+Back up the current config before you change it:
+
+```bash
+sudo cp -a /etc/systemd/network /root/network.bak
+```
+
 `/etc/systemd/network/20-br-wan.netdev`:
 
 ```ini
@@ -265,7 +271,9 @@ Name=br-wan
 DHCP=ipv4
 ```
 
-For a static address, replace `DHCP=ipv4` with `Address=192.168.1.14/21`, `Gateway=192.168.1.1` and `DNS=192.168.1.1`. Remove any other `.network` file that matches `eno1`, then apply with `sudo systemd-run --wait --unit=br-wan-apply networkctl reload`.
+For a static address, replace `DHCP=ipv4` with `Address=192.168.1.14/21`, `Gateway=192.168.1.1` and `DNS=192.168.1.1`. Move any other `.network` file that matches `eno1` out of `/etc/systemd/network` (it is in the backup), then apply with `sudo systemd-run --wait --unit=br-wan-apply networkctl reload`.
+
+Restore command for the revert timer: `rm -f /etc/systemd/network/05-eno1.network /etc/systemd/network/20-br-wan.network /etc/systemd/network/20-br-wan.netdev; cp -a /root/network.bak/. /etc/systemd/network/; ip link del br-wan; networkctl reload; networkctl reconfigure eno1`.
 
 ### Example: Required `br-wan` State
 

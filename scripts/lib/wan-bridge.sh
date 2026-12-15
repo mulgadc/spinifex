@@ -25,6 +25,11 @@ wb_uplink() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
 }
 
+# The NIC of the first default route, which setup-ovn.sh takes as the uplink.
+wb_first_default() {
+    ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
 wb_default_metric() {
     ip -4 route show default dev "$1" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="metric"){print $(i+1); exit}}'
 }
@@ -233,8 +238,11 @@ wb_why_not() {
     fi
     local f
     for f in "$WB_ETC/NetworkManager/conf.d/90-spinifex-br-wan.conf" "$WB_ETC/netplan/60-spinifex-br-wan.yaml"; do
-        if [ -e "$f" ]; then echo "$f exists already"; return 1; fi
+        if [ -e "$f" ] || [ -L "$f" ]; then echo "$f exists already"; return 1; fi
     done
+    if [ "$(wb_first_default)" != "$nic" ]; then
+        echo "the first default route does not use $nic, the NIC of the route to the internet"; return 1
+    fi
     if command -v nmcli >/dev/null 2>&1 && nmcli -g NAME connection show 2>/dev/null | grep -qx -e "$WB_BRIDGE" -e "$WB_BRIDGE-port-$nic"; then
         echo "a NetworkManager connection named $WB_BRIDGE exists already"; return 1
     fi
@@ -253,6 +261,12 @@ wb_why_not() {
     fi
     local owner
     owner=$(wb_owner "$nic" 2>&1) || { echo "$owner"; return 1; }
+    if [ "$owner" = nm ] && [ -n "$(wb_nm_get "$(wb_nm_active_uuid "$nic")" 802-1x.eap)" ]; then
+        echo "$nic uses 802.1X, which this installer does not move"; return 1
+    fi
+    if [ "$owner" = ifupdown ] && grep -qE '^[[:space:]]*wpa-' "$WB_ETC/network/interfaces" 2>/dev/null; then
+        echo "ifupdown uses 802.1X (wpa- options), which this installer does not move"; return 1
+    fi
     if [ "$owner" = netplan ] && ! wb_netplan_dhcp_only "$nic"; then
         echo "netplan gives $nic a static config, which this installer does not move"; return 1
     fi
@@ -323,6 +337,10 @@ wb_render_ifupdown() {
     ' "$file"
 }
 
+wb_nm_active_uuid() {
+    nmcli -g UUID,DEVICE connection show --active 2>/dev/null | awk -F: -v d="$1" '$2==d {print $1; exit}'
+}
+
 wb_nm_get() { [ -n "$1" ] && nmcli -g "$2" connection show uuid "$1" 2>/dev/null; }
 
 wb_write_scripts() {
@@ -362,7 +380,7 @@ wb_write_scripts() {
         case "$owner" in
             nm)
                 local old_auto
-                old_uuid=$(nmcli -g UUID,DEVICE connection show --active 2>/dev/null | awk -F: -v d="$nic" '$2==d {print $1; exit}')
+                old_uuid=$(wb_nm_active_uuid "$nic")
                 old_auto=$(wb_nm_get "$old_uuid" connection.autoconnect)
                 old_file=$(nmcli -g DEVICE,FILENAME connection show --active 2>/dev/null | awk -F: -v d="$nic" '$1==d {print $2; exit}')
                 ipv4m=$(wb_nm_get "$old_uuid" ipv4.method); ipv4a=$(wb_nm_get "$old_uuid" ipv4.addresses)
@@ -418,6 +436,7 @@ wb_write_scripts() {
         esac
         echo "checks_pass() {"
         echo "    ip -4 -o addr show dev $WB_BRIDGE | grep -qF ' $cidr ' || return 1"
+        echo "    [ \"\$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if(\$i==\"dev\"){print \$(i+1); exit}}')\" = $WB_BRIDGE ] || return 1"
         echo "    [ \"\$(ip -4 route get 1.1.1.1 | awk 'NR==1 {d=\"\";v=\"-\"; for(i=1;i<NF;i++){if(\$i==\"dev\")d=\$(i+1); if(\$i==\"via\")v=\$(i+1)}; print d, v}')\" = \"$WB_BRIDGE ${gw:--}\" ] || return 1"
         while read -r dest via; do
             [ -n "$dest" ] || continue
@@ -456,8 +475,19 @@ if [ \$ok = 1 ]; then
 fi
 log "$WB_BRIDGE check failed; restoring the old config"
 ip -4 -o addr show dev $WB_BRIDGE; ip -4 route get 1.1.1.1
-systemctl stop spx-wan-bridge-revert.timer
-sh '$dir/restore.sh' && touch '$dir/restored'
+sh '$dir/restore.sh'
+# The revert timer stays armed until the old address and gateway are back.
+i=0
+while [ \$i -lt ${WB_CHECK_SECS:-30} ]; do
+    i=\$((i+1))
+    if ip -4 -o addr show dev $nic | grep -qF ' $cidr ' && [ "\$(ip -4 route get 1.1.1.1 | awk 'NR==1 {d="";v="-"; for(i=1;i<NF;i++){if(\$i=="dev")d=\$(i+1); if(\$i=="via")v=\$(i+1)}; print d, v}')" = "$nic ${gw:--}" ]; then
+        systemctl stop spx-wan-bridge-revert.timer
+        touch '$dir/restored'
+        log "the old config is back; revert timer stopped"
+        break
+    fi
+    sleep 1
+done
 exit 1
 EOF
     } > "$dir/apply.sh"
@@ -502,10 +532,8 @@ wan_bridge_run() {
     mac=$(cat "$WB_SYS/class/net/$nic/address")
     metric=$(wb_default_metric "$nic")
     if [ "$owner" = ifupdown ] && ! command -v brctl >/dev/null 2>&1; then
-        apt-get install -y -q bridge-utils >/dev/null 2>&1 || {
-            wb_say "$WB_BRIDGE not created: cannot install bridge-utils. Create it by hand: $WB_DOCS"
-            return 0
-        }
+        wb_say "$WB_BRIDGE not created: ifupdown needs bridge-utils, which is not installed. Create it by hand: $WB_DOCS"
+        return 0
     fi
     curl -fsS -o /dev/null --max-time 5 "$WB_PROBE_URL" 2>/dev/null && probe=yes
 

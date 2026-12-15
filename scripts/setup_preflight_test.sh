@@ -75,6 +75,24 @@ case "$OUT" in
     *) fail "tegra: rc=$RC [$OUT]" ;;
 esac
 
+echo "-- setup.sh WAN bridge stage opt-out"
+mkdir -p "$TMP/extract/lib"
+echo 'wan_bridge_run() { echo WAN_RUN; }' > "$TMP/extract/lib/wan-bridge.sh"
+# wan <INSTALL_SPINIFEX_BRIDGE>: runs the real setup_wan_bridge; sets OUT.
+wan() {
+    OUT=$(INSTALL_SPINIFEX_BRIDGE="$1" INSTALL_SPINIFEX_LIB_ONLY=1 TMPROOT="$TMP" bash -c '
+        . "$1"
+        stage() { :; }; info() { :; }; warn() { :; }
+        SUDO="" EXTRACT_DIR="$TMPROOT/extract" setup_wan_bridge
+    ' _ "$SETUP" 2>&1)
+}
+wan 0
+case "$OUT" in *WAN_RUN*) fail "INSTALL_SPINIFEX_BRIDGE=0 still ran the bridge stage" ;; *) pass "INSTALL_SPINIFEX_BRIDGE=0 never runs the bridge helper" ;; esac
+if [ ! -f /etc/spinifex/spinifex.toml ]; then
+    wan 1
+    case "$OUT" in *WAN_RUN*) pass "by default the stage runs the bridge helper" ;; *) fail "default did not run the helper: [$OUT]" ;; esac
+fi
+
 if [ "$fails" -gt 0 ]; then
     echo "setup_preflight_test.sh: $fails failure(s)"
     exit 1

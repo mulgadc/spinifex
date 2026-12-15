@@ -24,6 +24,13 @@ const (
 	ReasonCreating     = "The function is waiting for its runtime image."
 )
 
+// Reasons for the execution-role check before activation.
+const (
+	ReasonCodeInsufficientRolePermissions = "InsufficientRolePermissions"
+	ReasonRoleCannotBeAssumed             = "The role defined for the function cannot be assumed by Lambda."
+	ReasonRoleUnchecked                   = "The function is waiting for its execution role to be checked."
+)
+
 // Code describes the stored copy of a function's code.
 type Code struct {
 	RevisionID string `json:"revisionId"`

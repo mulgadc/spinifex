@@ -10,6 +10,7 @@
 #   INSTALL_SPINIFEX_SKIP_APT  Set to 1 to skip the system package install (apt or dnf)
 #   INSTALL_SPINIFEX_SKIP_AWS  Set to 1 to skip AWS CLI install
 #   INSTALL_SPINIFEX_SKIP_NEWGRP  Set to 1 to skip newgrp exec at end (for callers like dev-install.sh)
+#   INSTALL_SPINIFEX_BRIDGE    Set to 0 to leave the host network as it is (no br-wan on the uplink)
 #   ISO_BUILD                  Set to 1 when running inside a debootstrap chroot from the ISO
 #                              builder: skip handle_upgrade/restart/migrations/newgrp/print_summary,
 #                              skip systemctl daemon-reload + enable, short-circuit setup_sudo.
@@ -23,6 +24,7 @@
 set -e
 
 INSTALL_SPINIFEX_CHANNEL="${INSTALL_SPINIFEX_CHANNEL:-latest}"
+INSTALL_SPINIFEX_BRIDGE="${INSTALL_SPINIFEX_BRIDGE:-1}"
 INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.mulgadc.com}"
 
 # Referenced by both the sudoers grant and the daemon, so the paths are fixed here.
@@ -1548,6 +1550,10 @@ install_apt_deps() {
         # shellcheck disable=SC2086
         DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq $GB10_APT_PACKAGES > /dev/null
     fi
+    # ifupdown needs brctl for the br-wan stanza that the wanbridge stage writes.
+    if [ -f /etc/network/interfaces ] && command -v ifup >/dev/null 2>&1 && ! command -v brctl >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq bridge-utils > /dev/null
+    fi
 
     info "System dependencies installed"
 
@@ -1873,6 +1879,10 @@ install_files() {
     if [ -f "$EXTRACT_DIR/lib/distro.sh" ]; then
         $SUDO install -D -m 0644 "$EXTRACT_DIR/lib/distro.sh" /usr/local/share/spinifex/lib/distro.sh
         info "  /usr/local/share/spinifex/lib/distro.sh"
+    fi
+    if [ -f "$EXTRACT_DIR/lib/wan-bridge.sh" ]; then
+        $SUDO install -D -m 0644 "$EXTRACT_DIR/lib/wan-bridge.sh" /usr/local/share/spinifex/lib/wan-bridge.sh
+        info "  /usr/local/share/spinifex/lib/wan-bridge.sh"
     fi
 
     # Install setup.sh itself so firstboot and future re-runs can find it at a
@@ -2271,6 +2281,55 @@ EOF
 
 # --- Install kernel module list ---
 # The file covers later boots; modprobe covers this one.
+# Stops before any package install when the running kernel cannot run the
+# datapath, so the operator learns it in seconds, not after the deps stage.
+preflight_kernel() {
+    local mod missing="" modinfo pkg
+    # modinfo is in sbin, which a non-root shell on Debian has no PATH entry for.
+    modinfo=$(PATH="$PATH:${SPINIFEX_SBIN_PATH:-/usr/local/sbin:/usr/sbin:/sbin}" command -v modinfo) \
+        || fatal "modinfo is not installed, so the installer cannot check the kernel modules. Install kmod, then run this installer again"
+    for mod in $SPINIFEX_KERNEL_MODULES; do
+        "$modinfo" -F filename "$mod" > /dev/null 2>&1 || missing="${missing:+$missing }$mod"
+    done
+    [ -e "${SPINIFEX_KVM_DEV:-/dev/kvm}" ] || missing="${missing:+$missing }/dev/kvm"
+    [ -z "$missing" ] && return 0
+    case "$(uname -r)" in
+        *-tegra)
+            fatal "The running kernel $(uname -r) is an NVIDIA L4T kernel, and it has no: $missing. NVIDIA builds L4T with Open vSwitch, Geneve and vhost-net turned off. Boot a kernel that has them, then run this installer again: https://docs.mulgadc.com/docs/install#nvidia-jetson" ;;
+    esac
+    case "$ID" in
+        debian) pkg="linux-image-$(uname -r)" ;;
+        *) pkg="linux-modules-extra-$(uname -r)" ;;
+    esac
+    fatal "The running kernel $(uname -r) has no: $missing. Install the modules for this kernel (sudo apt-get install $pkg). For /dev/kvm, turn on virtualisation in the firmware, or nested virtualisation on a VM. Then run this installer again"
+}
+
+# Puts the wired uplink on br-wan (scripts/lib/wan-bridge.sh). Never fails the install.
+setup_wan_bridge() {
+    stage "checking the WAN bridge"
+    [ "${ISO_BUILD:-0}" = "1" ] && return 0
+    if [ "$INSTALL_SPINIFEX_BRIDGE" = "0" ]; then
+        info "WAN bridge: not checked (INSTALL_SPINIFEX_BRIDGE=0)"
+        return 0
+    fi
+    if [ -f /etc/spinifex/spinifex.toml ]; then
+        return 0
+    fi
+    local lib=""
+    if [ -n "${EXTRACT_DIR:-}" ] && [ -f "$EXTRACT_DIR/lib/wan-bridge.sh" ]; then
+        lib="$EXTRACT_DIR/lib/wan-bridge.sh"
+    elif [ -f /usr/local/share/spinifex/lib/wan-bridge.sh ]; then
+        lib=/usr/local/share/spinifex/lib/wan-bridge.sh
+    fi
+    if [ -z "$lib" ]; then
+        warn "WAN bridge: not checked (this release has no lib/wan-bridge.sh)"
+        return 0
+    fi
+    info "Checking the WAN bridge..."
+    $SUDO env SSH_CONNECTION="${SSH_CONNECTION:-}" \
+        bash -c '. "$1"; wan_bridge_run' _ "$lib" || true
+}
+
 install_kernel_modules() {
     stage "installing kernel module list"
     $SUDO install -d /etc/modules-load.d
@@ -2441,12 +2500,11 @@ print_summary() {
     echo "  Next steps:"
     echo ""
     echo "  1. Setup OVN networking:"
-    echo "     If your WAN interface is already a bridge (e.g. br-wan):"
     echo "       sudo /usr/local/share/spinifex/setup-ovn.sh --management"
-    echo ""
-    echo "     If your WAN is a physical NIC:"
-    echo "       # Dedicated WAN NIC (not your SSH connection):"
-    echo "       sudo /usr/local/share/spinifex/setup-ovn.sh --management --wan-bridge=br-wan --wan-iface=eth1"
+    if [ ! -d /sys/class/net/br-wan ]; then
+        echo "     The uplink is not on br-wan, so guests get no public address. See:"
+        echo "       https://docs.mulgadc.com/docs/host-network-setup#bridge-setup-physical-network-wiring"
+    fi
     echo ""
     echo "  2. Initialize:"
     echo "     sudo spx admin init --node node1 --nodes 1"
@@ -2548,6 +2606,12 @@ main() {
         hand_off_to_packaged_setup "${args[@]}"
     fi
 
+    # After the hand-off, so the check is the release's own. Oracle Linux installs
+    # the modules for the running kernel in the deps stage, so it is checked there.
+    if [ "${ISO_BUILD:-0}" != "1" ] && stage_enabled modules && [ "$ID" != "ol" ]; then
+        preflight_kernel
+    fi
+
     # Orchestration (stop running services, fix stale /run/spinifex/nbd perms)
     # only applies in full-install mode on a live host.
     if [ "${ISO_BUILD:-0}" != "1" ] && [ -z "${SETUP_STAGES:-}" ]; then
@@ -2555,6 +2619,7 @@ main() {
     fi
 
     stage_enabled deps       && install_deps
+    stage_enabled wanbridge  && setup_wan_bridge
     stage_enabled aws        && install_aws_cli
     stage_enabled dns        && hand_dns_to_resolved
     stage_enabled users      && create_service_users

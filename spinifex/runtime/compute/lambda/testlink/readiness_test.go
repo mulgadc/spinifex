@@ -65,7 +65,7 @@ func TestReadiness_ActivatesOnlyOnceTheDaemonServesThePinnedImage(t *testing.T) 
 	im, err := PrepareImage(writeImage(t), testImageDigest)
 	require.NoError(t, err)
 	t.Cleanup(im.Close)
-	d := &Daemon{Node: "node1", Image: im}
+	d := &Daemon{Node: "node1", Image: im, ExecutionRole: trustAllRoles}
 	svc.SetReadiness(d.Readiness(testImageDigest, 1))
 	storedFunction(t, svc, "hello")
 
@@ -93,7 +93,7 @@ func TestReadiness_RefusesAnotherPinOrAnotherNode(t *testing.T) {
 	im, err := PrepareImage(writeImage(t), testImageDigest)
 	require.NoError(t, err)
 	t.Cleanup(im.Close)
-	d := &Daemon{Node: "node1", Image: im}
+	d := &Daemon{Node: "node1", Image: im, ExecutionRole: trustAllRoles}
 	require.NoError(t, d.ServeControl(t.Context(), controlName(t), os.Getuid()))
 
 	for _, tc := range []struct {
@@ -121,7 +121,7 @@ func TestReadiness_RefusesFunctionsTheTestLinkCannotRun(t *testing.T) {
 	im, err := PrepareImage(writeImage(t), testImageDigest)
 	require.NoError(t, err)
 	t.Cleanup(im.Close)
-	d := &Daemon{Node: "node1", Image: im}
+	d := &Daemon{Node: "node1", Image: im, ExecutionRole: trustAllRoles}
 	require.NoError(t, d.ServeControl(t.Context(), controlName(t), os.Getuid()))
 	svc := readyOwner(t)
 	svc.SetReadiness(d.Readiness(testImageDigest, 1))

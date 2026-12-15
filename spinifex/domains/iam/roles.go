@@ -551,7 +551,12 @@ func managedPolicyNameFromARN(arn string) string {
 }
 
 func (s *IAMServiceImpl) getRole(ctx context.Context, accountID, roleName string) (*Role, error) {
-	entry, err := s.rolesBucket.Get(ctx, accountID+"."+roleName)
+	return readRole(ctx, s.rolesBucket, accountID, roleName)
+}
+
+// readRole reads and decodes one stored role; a missing role is NoSuchEntity.
+func readRole(ctx context.Context, roles jetstream.KeyValue, accountID, roleName string) (*Role, error) {
+	entry, err := roles.Get(ctx, accountID+"."+roleName)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, noSuchEntity("role", roleName)

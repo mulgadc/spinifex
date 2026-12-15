@@ -224,6 +224,12 @@ fwd_case
 [ -z "$(why)" ] && pass "firewalld's zone rule for the NIC on a NetworkManager host is not a reason to skip" || fail "firewalld zone rule skipped: [$(why)]"
 fwd_case; printf 'table inet filter {\n\tchain input {\n\t\tiifname "eno1" accept\n\t}\n}\n' >> "$FIX/nft"
 case "$(why)" in *"firewall rule names eno1"*) pass "a rule outside firewalld's table still gives a skip with firewalld running" ;; *) fail "non-firewalld rule missed: [$(why)]" ;; esac
+fwd_case; printf 'table inet firewalld {\n\tchain filter_IN_public_deny {\n\t\tiifname "eno1" tcp dport 8443 drop\n\t}\n}\n' >> "$FIX/nft"
+case "$(why)" in *"firewall rule names eno1"*) pass "a custom drop rule on the NIC inside firewalld's table still gives a skip" ;; *) fail "custom firewalld rule missed: [$(why)]" ;; esac
+fwd_case; printf 'table inet firewalld {\n\tchain nat_POSTROUTING_ZONES {\n\t\toifname "eno1" goto nat_POST_public\n\t}\n}\n' >> "$FIX/nft"
+[ -z "$(why)" ] && pass "firewalld's nat zone dispatch for the NIC is not a reason to skip" || fail "nat zone dispatch skipped: [$(why)]"
+fwd_case; printf 'table inet firewalld {\n\tchain filter_FORWARD_POLICIES {\n\t\tiifname "eno1" oifname "eno1" jump filter_FWD_policy_allow-host-ipv6\n\t}\n}\n' >> "$FIX/nft"
+[ -z "$(why)" ] && pass "firewalld's policy dispatch with both interface names is not a reason to skip" || fail "policy dispatch skipped: [$(why)]"
 fwd_case; good_after; lib wan_bridge_run > /dev/null
 grep -q "connection.zone trusted" "$FIX/calls" && pass "NetworkManager: the bridge takes the NIC's firewalld zone" || fail "firewalld zone not copied: [$(grep 'type bridge' "$FIX/calls")]"
 rm -f "$STUB/firewall-cmd"

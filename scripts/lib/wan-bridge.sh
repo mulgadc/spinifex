@@ -135,12 +135,14 @@ wb_firewalld_follows() {
     command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ] && wb_nm_manages "$1"
 }
 
-# WB_FW_SKIP_FIREWALLD=1 leaves out firewalld's nft table.
+# WB_FW_SKIP_FIREWALLD=1 leaves out only the zone-dispatch lines of firewalld's nft
+# table (iifname/oifname "nic" goto <table>_<HOOK>_<zone>); every other rule stays.
 wb_firewall_rules() {
     local c
     if command -v nft >/dev/null 2>&1; then
         if [ "${WB_FW_SKIP_FIREWALLD:-0}" = 1 ]; then
-            nft list ruleset 2>/dev/null | awk '/^table inet firewalld /{skip=1} !skip; skip && /^}/{skip=0}'
+            nft list ruleset 2>/dev/null | awk '/^table inet firewalld /{fw=1} fw && /^}/{fw=0}
+                fw && /^[[:space:]]*(iifname|oifname) "?[^ "]+"? ((iifname|oifname) "?[^ "]+"? )?(goto|jump) [a-z]+_[A-Z]+_[A-Za-z0-9_-]+[[:space:]]*$/ {next} {print}'
         else
             nft list ruleset 2>/dev/null
         fi

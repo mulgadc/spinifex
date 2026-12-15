@@ -32,7 +32,7 @@ require (
 	github.com/mulgadc/bluebottle v1.27.0
 	github.com/mulgadc/northstar v1.27.0
 	github.com/mulgadc/predastore v1.27.1-0.20261208235507-6c42d2bc9a6f
-	github.com/mulgadc/viperblock v1.27.1-0.20261202141613-8a53e5b454c6
+	github.com/mulgadc/viperblock v1.27.1-0.20261215023230-8bb69ab91397
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.4.18
@@ -234,5 +234,3 @@ tool (
 	go.uber.org/nilaway/cmd/nilaway
 	golang.org/x/vuln/cmd/govulncheck
 )
-
-replace github.com/mulgadc/viperblock => ../viperblock-restore-merge

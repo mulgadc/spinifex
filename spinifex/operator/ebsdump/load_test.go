@@ -788,3 +788,32 @@ func TestLoad_TamperedTargetConfigStopsBeforeAnyWrite(t *testing.T) {
 	assert.Equal(t, before, allObjects(t, lf.dst))
 	assert.True(t, lf.heldVolume("vol-b").released)
 }
+
+// A failed snapshot index write stops the load before it publishes any
+// volume or snapshot record.
+func TestLoad_FailedIndexWriteStopsBeforeAnyRecord(t *testing.T) {
+	lf := newLoadFixture(t)
+	lf.seedClone(t)
+	lf.mustDump(t)
+	lf.onEmptyTarget()
+	var once sync.Once
+	lf.dst.onWrite = func(string) {
+		once.Do(func() {
+			require.NoError(t, lf.js.DeleteKeyValue(context.Background(), snapshot.KVBucketVolumeSnapshots))
+		})
+	}
+
+	_, err := lf.load(t, nil)
+
+	require.ErrorContains(t, err, "snapshot index")
+	written := lf.dst.written()
+	require.NotEmpty(t, written)
+	for _, id := range []string{"vol-a", "vol-b"} {
+		key, err := ebsmetadata.VolumeKey(testAccount, id)
+		require.NoError(t, err)
+		assert.NotContains(t, written, key)
+	}
+	snapKey, err := ebsmetadata.SnapshotKey(testAccount, "snap-a")
+	require.NoError(t, err)
+	assert.NotContains(t, written, snapKey)
+}

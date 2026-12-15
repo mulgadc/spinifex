@@ -583,6 +583,9 @@ func (l *loader) pass2(ctx context.Context) (err error) {
 			return err
 		}
 	}
+	if err := l.indexSnapshots(ctx); err != nil {
+		return err
+	}
 	for _, t := range l.targets {
 		if err := l.writeVolumeRecord(ctx, t); err != nil {
 			return err
@@ -821,30 +824,45 @@ func (l *loader) writeVolumeRecord(ctx context.Context, t *loadTarget) error {
 	return nil
 }
 
-// writeSnapshotRecords writes each absent snapshot record, and indexes each
-// snapshot whose source volume has a record on the target.
+// indexSnapshots adds the index entry of each backup snapshot whose source
+// volume is a selected volume or has a record on the target, and of each
+// target snapshot of a selected volume. It runs before any record write.
+func (l *loader) indexSnapshots(ctx context.Context) error {
+	selected := map[string]bool{}
+	for _, t := range l.targets {
+		selected[t.AccountID+"/"+t.VolumeID] = true
+	}
+	for _, s := range l.snapshots {
+		if !selected[s.ownerID+"/"+s.volumeID] {
+			key, err := ebsmetadata.VolumeKey(s.ownerID, s.volumeID)
+			if err != nil {
+				return err
+			}
+			_, err = l.c.Objects.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(l.c.Bucket), Key: aws.String(key)})
+			if objectstore.IsNoSuchKeyError(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("read %s: %w", key, err)
+			}
+		}
+		if err := snapshot.EnsureSnapshotRef(ctx, l.index, s.volumeID, s.id); err != nil {
+			return fmt.Errorf("volume %s: add snapshot %s to the snapshot index: %w", s.volumeID, s.id, err)
+		}
+	}
+	return l.indexRestoredSources(ctx)
+}
+
+// writeSnapshotRecords writes each snapshot record that is absent on the
+// target.
 func (l *loader) writeSnapshotRecords(ctx context.Context) error {
 	for _, s := range l.snapshots {
 		err := l.putBlob(ctx, s.object, &objectstore.WriteCondition{IfNoneMatch: true})
 		if err != nil && !errors.Is(err, objectstore.ErrPreconditionFailed) {
 			return err
 		}
-		key, err := ebsmetadata.VolumeKey(s.ownerID, s.volumeID)
-		if err != nil {
-			return err
-		}
-		_, err = l.c.Objects.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(l.c.Bucket), Key: aws.String(key)})
-		if objectstore.IsNoSuchKeyError(err) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("read %s: %w", key, err)
-		}
-		if err := snapshot.EnsureSnapshotRef(ctx, l.index, s.volumeID, s.id); err != nil {
-			return err
-		}
 	}
-	return l.indexRestoredSources(ctx)
+	return nil
 }
 
 // indexRestoredSources indexes each snapshot record on the target whose

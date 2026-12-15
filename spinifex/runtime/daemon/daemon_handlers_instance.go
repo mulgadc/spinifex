@@ -451,3 +451,31 @@ func (d *Daemon) handleSetSecurityGroups(ctx context.Context, msg *nats.Msg, com
 	}
 	return respondHandledJSON(d.node, msg, out)
 }
+
+// handleSetSourceDestCheck sets or resets the source/destination check of an
+// instance on the node that runs it. Absent data is a validation error.
+func (d *Daemon) handleSetSourceDestCheck(ctx context.Context, msg *nats.Msg, command ec2v1.EC2InstanceCommand, instance *vm.VM) string {
+	data := command.SourceDestCheckData
+	if data == nil {
+		return respondHandledError(d.node, msg, errors.New(awserrors.ErrorMissingParameter))
+	}
+	accountID := natsmsg.AccountIDFromMsg(msg)
+	if data.Reset {
+		out, err := d.instanceService.ResetInstanceAttribute(ctx, &ec2.ResetInstanceAttributeInput{
+			InstanceId: aws.String(instance.ID),
+			Attribute:  aws.String(ec2.InstanceAttributeNameSourceDestCheck),
+		}, accountID)
+		if err != nil {
+			return respondHandledError(d.node, msg, err)
+		}
+		return respondHandledJSON(d.node, msg, out)
+	}
+	out, err := d.instanceService.ModifyInstanceAttribute(ctx, &ec2.ModifyInstanceAttributeInput{
+		InstanceId:      aws.String(instance.ID),
+		SourceDestCheck: &ec2.AttributeBooleanValue{Value: aws.Bool(data.Value)},
+	}, accountID)
+	if err != nil {
+		return respondHandledError(d.node, msg, err)
+	}
+	return respondHandledJSON(d.node, msg, out)
+}

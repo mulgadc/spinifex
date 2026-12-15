@@ -1,3 +1,4 @@
+import { BetaBadge } from "@/components/beta-badge"
 import { StateBadge, StatusBadge } from "@/components/state-badge"
 
 import { CatalogueSection, Specimen } from "./catalogue-section"
@@ -124,6 +125,9 @@ export function TokensSection() {
         <StatusBadge tone="success">Healthy</StatusBadge>
         <StatusBadge tone="caution">Degraded</StatusBadge>
         <StatusBadge tone="muted">no</StatusBadge>
+      </Specimen>
+      <Specimen label="BetaBadge: a feature in beta, beside its nav entry and page title">
+        <BetaBadge />
       </Specimen>
       <Specimen label="Chart palette">
         {CHARTS.map((chart) => (

@@ -10,7 +10,7 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb"
 import { useAdmin } from "@/hooks/use-admin"
-import { isOchreEnabled } from "@/lib/cluster-config"
+import { isMigrationEnabled, isOchreEnabled } from "@/lib/cluster-config"
 import { breadcrumbTrail, visibleNav } from "@/lib/nav"
 
 // AWS resource IDs (i-0a1b…, vpc-82…) read as identifiers, so they are mono.
@@ -23,7 +23,11 @@ export function AppBreadcrumbs() {
   const { isAdmin } = useAdmin()
 
   const trail = breadcrumbTrail(
-    visibleNav({ isAdmin, ochreEnabled: isOchreEnabled() }),
+    visibleNav({
+      isAdmin,
+      ochreEnabled: isOchreEnabled(),
+      migrationEnabled: isMigrationEnabled(),
+    }),
     pathname,
   )
 

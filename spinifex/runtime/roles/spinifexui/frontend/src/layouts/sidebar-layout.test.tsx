@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
 
@@ -23,6 +23,7 @@ vi.mock("@/hooks/use-admin", () => ({
 }))
 
 const mockIsOchreEnabled = vi.fn()
+const mockIsMigrationEnabled = vi.fn()
 
 vi.mock("@/lib/cluster-config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/cluster-config")>()
@@ -30,6 +31,7 @@ vi.mock("@/lib/cluster-config", async (importOriginal) => {
   return {
     ...actual,
     isOchreEnabled: (): unknown => mockIsOchreEnabled(),
+    isMigrationEnabled: (): unknown => mockIsMigrationEnabled(),
   }
 })
 
@@ -42,6 +44,34 @@ function renderSidebar() {
 }
 
 describe("SidebarLayout", () => {
+  beforeEach(() => {
+    mockIsMigrationEnabled.mockReturnValue(false)
+  })
+
+  it("has no migration entry when the node has migration off", () => {
+    mockUseAdmin.mockReturnValue({ isAdmin: true })
+    mockIsOchreEnabled.mockReturnValue(false)
+
+    renderSidebar()
+
+    expect(screen.queryByText("Migrate from AWS")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("beta-badge")).not.toBeInTheDocument()
+  })
+
+  it("shows the migration entry with a Beta badge when the node has migration on", () => {
+    mockUseAdmin.mockReturnValue({ isAdmin: false })
+    mockIsOchreEnabled.mockReturnValue(false)
+    mockIsMigrationEnabled.mockReturnValue(true)
+
+    renderSidebar()
+
+    const item = screen.getByText("Migrate from AWS").closest("li")
+
+    expect(item).not.toBeNull()
+    expect(item).toHaveTextContent("Beta")
+    expect(screen.getAllByTestId("beta-badge")).toHaveLength(1)
+  })
+
   it("hides the Ochre nav group when the flag is off", () => {
     mockUseAdmin.mockReturnValue({ isAdmin: true })
     mockIsOchreEnabled.mockReturnValue(false)

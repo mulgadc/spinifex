@@ -48,7 +48,6 @@ const FOOTPRINT = 1.3
 const TARGET_FREE_GIB = 129
 const MAX_RESULTS = 100
 
-// scripts/check-ui-preview.sh finds a preview bundle by this string.
 export const MOCK_STORAGE_KEY = "spinifex-migration-mock"
 
 const INSTANCE_SIZES = new Map([

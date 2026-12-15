@@ -6,7 +6,7 @@ import type { MigratePath } from "@/lib/migration/flow"
 // The migration routes are added at run time, so the generated route types do
 // not hold their paths. These two wrappers are the only place that casts one.
 function routeTo(path: MigratePath): LinkProps["to"] {
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: registerMigrationRoutes adds every MigratePath before the router starts
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: addMigrationRoutes adds every MigratePath before the router starts
   return path as LinkProps["to"]
 }
 

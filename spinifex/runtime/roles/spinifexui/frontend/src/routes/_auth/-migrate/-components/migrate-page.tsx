@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
 
+import { BetaBadge } from "@/components/beta-badge"
 import { PanelSpinner } from "@/components/detail-panel"
 import { ErrorBanner } from "@/components/error-banner"
 import { Button } from "@/components/ui/button"
@@ -31,6 +32,7 @@ export function MigratePage({
           <h1 className="text-2xl font-semibold tracking-tight">
             Migrate from AWS
           </h1>
+          <BetaBadge />
           {step !== "result" && <LiveBadge />}
           <Button
             data-testid="start-over"

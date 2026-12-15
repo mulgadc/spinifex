@@ -9,6 +9,8 @@ const clusterConfigSchema = z.object({
   // Absent on an older node's response, which safe-defaults to hidden rather
   // than exposing the console before it is meant to ship.
   ochreEnabled: z.boolean().default(false),
+  // The serving node's [migration] enabled setting; an older node omits it.
+  migrationEnabled: z.boolean().default(false),
 })
 
 type ClusterConfig = z.infer<typeof clusterConfigSchema>
@@ -57,4 +59,13 @@ export function isOchreEnabled(): boolean {
   }
 
   return config.ochreEnabled
+}
+
+// Shows the Migrate from AWS area only where the node serves the migration API.
+export function isMigrationEnabled(): boolean {
+  if (!config) {
+    throw new Error("cluster config has not been loaded")
+  }
+
+  return config.migrationEnabled
 }

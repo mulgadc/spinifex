@@ -78,6 +78,18 @@ describe("migration pages", () => {
     vi.spyOn(window, "open").mockReturnValue(null)
   })
 
+  it("marks the area as beta beside the page title", async () => {
+    renderPage(<ConnectPage />)
+
+    const title = await screen.findByRole("heading", {
+      name: "Migrate from AWS",
+    })
+
+    expect(
+      within(title.parentElement ?? title).getByTestId("beta-badge"),
+    ).toHaveTextContent("Beta")
+  })
+
   describe("ConnectPage", () => {
     it("makes the connection and opens quick create only after a region is chosen", async () => {
       const user = userEvent.setup()

@@ -55,6 +55,7 @@ It shows every state lowercase with hyphens, as EC2 writes them, so EKS's `ACTIV
 A good or settled state is always green, never grey, and a status that is not an API state, such as a cluster's health, uses `StatusBadge` with a tone rather than a `Badge`.
 The orange of `caution` is kept clear of the primary accent's hue, which marks actions and never a status.
 `Badge`'s default variant is the brand primary and is never used for a status; a label that is not a status, such as `default v3` or `Leader`, uses a `secondary` or `outline` `Badge`.
+A feature in beta carries `BetaBadge` (`src/components/beta-badge.tsx`), a `caution` `StatusBadge` that reads `Beta`, beside its nav entry and its page title.
 Every status badge measures above 4.8:1 against its tinted background in both themes.
 
 **Danger is separated from the primary accent by hue alone in dark mode**: the two have the same lightness.

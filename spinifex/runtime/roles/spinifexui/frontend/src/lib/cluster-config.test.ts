@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { getRegion, isOchreEnabled, loadClusterConfig } from "./cluster-config"
+import {
+  getRegion,
+  isMigrationEnabled,
+  isOchreEnabled,
+  loadClusterConfig,
+} from "./cluster-config"
 
 function mockFetch(response: Partial<Response>) {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response))
@@ -86,5 +91,41 @@ describe("isOchreEnabled", () => {
     const fresh = await import("./cluster-config")
 
     expect(() => fresh.isOchreEnabled()).toThrow("has not been loaded")
+  })
+})
+
+describe("isMigrationEnabled", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it("is off when an older node omits the field", async () => {
+    mockFetch({
+      ok: true,
+      json: async () => ({ region: "us-west-1", ochreEnabled: true }),
+    })
+
+    await loadClusterConfig()
+
+    expect(isMigrationEnabled()).toBeFalsy()
+  })
+
+  it("is on when the node reports migration enabled", async () => {
+    mockFetch({
+      ok: true,
+      json: async () => ({ region: "us-west-1", migrationEnabled: true }),
+    })
+
+    await loadClusterConfig()
+
+    expect(isMigrationEnabled()).toBeTruthy()
+    expect(isOchreEnabled()).toBeFalsy()
+  })
+
+  it("throws before the config has been loaded", async () => {
+    vi.resetModules()
+    const fresh = await import("./cluster-config")
+
+    expect(() => fresh.isMigrationEnabled()).toThrow("has not been loaded")
   })
 })

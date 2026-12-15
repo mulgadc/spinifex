@@ -13,6 +13,7 @@ import {
   followSessionChangesInOtherTabs,
 } from "@/lib/query-client"
 
+import { addMigrationRoutes } from "./routes/_auth/-migrate/area"
 import { routeTree } from "./routeTree.gen"
 
 import "./styles.css"
@@ -21,14 +22,9 @@ const queryClient = createQueryClient()
 
 followSessionChangesInOtherTabs(queryClient)
 
-// A literal comparison, so a default build drops the branch and every module
-// that only this import reaches.
-if (import.meta.env.VITE_FEATURE_AWS_MIGRATION === "true") {
-  const { registerMigrationRoutes } =
-    await import("./routes/_auth/-migrate/register")
-
-  registerMigrationRoutes(routeTree)
-}
+// The routes are always present; their guard reads the node's config when a
+// migration route loads, after bootstrap has loaded it.
+addMigrationRoutes(routeTree)
 
 const router = createRouter({
   routeTree,

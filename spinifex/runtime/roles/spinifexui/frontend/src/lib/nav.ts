@@ -46,6 +46,8 @@ import type { LucideIcon } from "lucide-react"
 
 // One typed source for the sidebar, breadcrumbs and command palette.
 export interface NavItem {
+  // Shows the Beta badge beside the item in the sidebar.
+  beta?: boolean
   admin?: boolean
   // Highlighted when the path equals `to`, rather than starting with a prefix.
   exact?: boolean
@@ -66,26 +68,24 @@ export interface NavGroup {
   label: string
   service?: string
   ochre?: boolean
+  // Shown only when the serving node reports migration enabled.
+  migration?: boolean
 }
 
 export const NAV: readonly NavGroup[] = [
-  // The literal comparison lets the bundler drop this group from a default
-  // build; the migration routes are not in the generated route types.
-  ...(import.meta.env.VITE_FEATURE_AWS_MIGRATION === "true"
-    ? [
-        {
-          label: "Migration",
-          items: [
-            {
-              label: "Migrate from AWS",
-              icon: CloudUpload,
-              // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: the flag-on build adds /migrate under _auth before the router starts
-              to: "/migrate" as LinkProps["to"] & string,
-            },
-          ],
-        },
-      ]
-    : []),
+  {
+    label: "Migration",
+    migration: true,
+    items: [
+      {
+        label: "Migrate from AWS",
+        icon: CloudUpload,
+        beta: true,
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: addMigrationRoutes adds /migrate under _auth before the router starts
+        to: "/migrate" as LinkProps["to"] & string,
+      },
+    ],
+  },
   {
     label: "General",
     items: [
@@ -549,12 +549,17 @@ function isPathPrefix(prefix: string, pathname: string): boolean {
 export function visibleNav({
   isAdmin,
   ochreEnabled,
+  migrationEnabled,
 }: {
   isAdmin: boolean
   ochreEnabled: boolean
+  migrationEnabled: boolean
 }): NavGroup[] {
   return NAV.flatMap((group) => {
-    if (group.ochre && !ochreEnabled) {
+    if (
+      (group.ochre && !ochreEnabled) ||
+      (group.migration && !migrationEnabled)
+    ) {
       return []
     }
 

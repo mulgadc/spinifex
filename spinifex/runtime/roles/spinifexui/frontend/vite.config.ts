@@ -1,6 +1,5 @@
 /// <reference types="vitest/config" />
 import { readFileSync } from "node:fs"
-import path from "node:path"
 import { fileURLToPath, URL } from "node:url"
 
 import tailwindcss from "@tailwindcss/vite"
@@ -8,14 +7,7 @@ import { tanstackRouter } from "@tanstack/router-plugin/vite"
 import basicSsl from "@vitejs/plugin-basic-ssl"
 import react from "@vitejs/plugin-react"
 import { cn as cnTables } from "cn/vite"
-import { createLogger, defineConfig, type Plugin } from "vite"
-
-import {
-  buildOutDir,
-  checkOutDir,
-  migrationFlagOn,
-  recordBuild,
-} from "./build-flags.ts"
+import { createLogger, defineConfig } from "vite"
 
 // React Compiler emits a Todo diagnostic per function it cannot compile. Those
 // are its own unimplemented syntax, not defects here, and they bury the build
@@ -55,72 +47,46 @@ const consoleProxy = {
 
 const envDir = "../"
 
-// Refuses a preview into dist/ without the opt-in, and records which flag
-// value built dist/ for the cluster build's rebuild check.
-function buildFlagsStamp(flagOn: boolean): Plugin {
-  const root = fileURLToPath(new URL(".", import.meta.url))
-  let outDir = "dist"
-
-  return {
-    name: "spinifex-build-flags",
-    apply: "build",
-    configResolved(config) {
-      outDir = path.resolve(config.root, config.build.outDir)
-      checkOutDir(root, outDir, flagOn, process.env)
+export default defineConfig(({ mode }) => ({
+  customLogger: logger,
+  envDir,
+  server: {
+    proxy: { "^/(?:api|proxy|branding)/": consoleProxy },
+  },
+  build: {
+    target: "es2023",
+    chunkSizeWarningLimit: 1500,
+  },
+  plugins: [
+    basicSsl(),
+    tanstackRouter({
+      target: "react",
+      autoCodeSplitting: true,
+      routeFileIgnorePattern: "\\.test\\.(ts|tsx)$",
+    }),
+    react({ compiler: mode !== "test" }),
+    tailwindcss(),
+    // Compiles merge tables for only the classes we use, into src/lib.
+    cnTables({
+      content: ["src/**/*.{ts,tsx}"],
+      out: "src/lib/cn-tables.gen.ts",
+    }),
+  ],
+  resolve: {
+    alias: {
+      "@": fileURLToPath(new URL("src", import.meta.url)),
+      // class-variance-authority imports clsx; cn exports a drop-in clsx.
+      clsx: "cn",
     },
-    closeBundle() {
-      recordBuild(root, outDir, flagOn)
+  },
+  test: {
+    globals: true,
+    environment: "happy-dom",
+    environmentOptions: {
+      happyDOM: { settings: { handleDisabledFileLoadingAsSuccess: true } },
     },
-  }
-}
-
-export default defineConfig(({ mode }) => {
-  const flagOn = migrationFlagOn(mode, envDir)
-  const outDir = buildOutDir(flagOn, process.env)
-
-  return {
-    customLogger: logger,
-    envDir,
-    server: {
-      proxy: { "^/(?:api|proxy|branding)/": consoleProxy },
-    },
-    build: {
-      target: "es2023",
-      chunkSizeWarningLimit: 1500,
-      outDir,
-    },
-    plugins: [
-      basicSsl(),
-      buildFlagsStamp(flagOn),
-      tanstackRouter({
-        target: "react",
-        autoCodeSplitting: true,
-        routeFileIgnorePattern: "\\.test\\.(ts|tsx)$",
-      }),
-      react({ compiler: mode !== "test" }),
-      tailwindcss(),
-      // Compiles merge tables for only the classes we use, into src/lib.
-      cnTables({
-        content: ["src/**/*.{ts,tsx}"],
-        out: "src/lib/cn-tables.gen.ts",
-      }),
-    ],
-    resolve: {
-      alias: {
-        "@": fileURLToPath(new URL("src", import.meta.url)),
-        // class-variance-authority imports clsx; cn exports a drop-in clsx.
-        clsx: "cn",
-      },
-    },
-    test: {
-      globals: true,
-      environment: "happy-dom",
-      environmentOptions: {
-        happyDOM: { settings: { handleDisabledFileLoadingAsSuccess: true } },
-      },
-      setupFiles: ["./vitest.vm-globals.ts", "./src/test/setup.ts"],
-      clearMocks: true,
-      pool: "vmThreads",
-    },
-  }
-})
+    setupFiles: ["./vitest.vm-globals.ts", "./src/test/setup.ts"],
+    clearMocks: true,
+    pool: "vmThreads",
+  },
+}))

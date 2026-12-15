@@ -1,6 +1,8 @@
 package ochre
 
 import (
+	"context"
+	"errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"net/http"
 	"sync"
@@ -156,10 +158,12 @@ func TestEnsure_ReachesReady(t *testing.T) {
 	assert.Equal(t, StateReady, desc.Endpoint.State)
 	assert.NotEmpty(t, desc.Endpoint.BaseURL)
 	assert.False(t, desc.Endpoint.ReadyAt.IsZero())
-	assert.EqualValues(t, 2, desc.Endpoint.Generation)
+	assert.EqualValues(t, 3, desc.Endpoint.Generation, "claim, started-VM identities, READY")
 }
 
-func TestEnsure_ReadinessTimeoutAbortsToAbsent(t *testing.T) {
+// A VM the launch reported started has run, so a later readiness failure
+// keeps it, its ENI, its weights volumes and the record naming them.
+func TestEnsure_ReadinessFailureAfterStartedVMRetainsVMAndDependents(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 	s, _ := newTestService(t, h, http.StatusServiceUnavailable, sufficientGPU())
@@ -168,13 +172,198 @@ func TestEnsure_ReadinessTimeoutAbortsToAbsent(t *testing.T) {
 	require.NoError(t, err)
 	s.WaitLaunches()
 
+	require.Len(t, h.launcher.launches(), 1, "the fake launch must have started exactly one VM")
+	assert.Empty(t, h.launcher.terminations(), "a started VM must not be terminated after readiness fails")
+	assert.Empty(t, h.vpc.detached, "the started VM's ENI must not be detached")
+	assert.Empty(t, h.vpc.deleted, "the started VM's ENI must not be deleted")
+	assert.Empty(t, h.volumes.deleted, "the started VM's weights volumes must not be deleted")
+
 	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
-	assert.Equal(t, StateAbsent, desc.Endpoint.State, "a launch that never becomes ready must revert, not stick STARTING")
+	got := desc.Endpoint
+	assert.Equal(t, StateStarting, got.State, "the record stays STARTING, naming what it owns")
+	assert.Equal(t, "i-1", got.InstanceID)
+	assert.Equal(t, "eni-2", got.ENIID)
+	assert.NotEmpty(t, got.PrivateIP)
+	assert.Empty(t, got.BaseURL, "an endpoint that never became ready publishes no address")
+	volumes := make([]string, 0, len(got.Members))
+	for _, m := range got.Members {
+		volumes = append(volumes, m.WeightsVolumeID)
+	}
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes)
+	assert.Contains(t, volumes, got.WeightsVolumeID)
+	assert.EqualValues(t, 2, got.Generation)
+}
 
-	assert.NotEmpty(t, h.launcher.terminated, "the VM that never became ready must be unwound")
-	assert.NotEmpty(t, h.vpc.deleted)
-	assert.NotEmpty(t, h.volumes.deleted)
+// TestEnsure_LaunchErrorRevertsToAbsent keeps the pre-start path: a launch that
+// returned an error started no VM, so the claim reverts for a clean retry.
+func TestEnsure_LaunchErrorRevertsToAbsent(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.launcher.failLaunch = errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	assert.Equal(t, StateAbsent, desc.Endpoint.State)
+	assert.Empty(t, h.launcher.terminations(), "no VM started, so none is terminated")
+}
+
+// afterLaunchLauncher runs after once a fake launch has started its VM.
+type afterLaunchLauncher struct {
+	*fakeInstanceLauncher
+
+	after func()
+}
+
+func (l *afterLaunchLauncher) LaunchSystemInstance(in *systeminstance.SystemInstanceInput) (*systeminstance.SystemInstanceOutput, error) {
+	out, err := l.fakeInstanceLauncher.LaunchSystemInstance(in)
+	if err == nil {
+		l.after()
+	}
+	return out, err
+}
+
+// newServiceWithTransport is newTestService with an explicit probe transport
+// and an optional hook that runs once the fake VM has started.
+func newServiceWithTransport(t *testing.T, h *launchHarness, rt http.RoundTripper, afterStart func(*Service, *nats.Conn)) (*Service, *nats.Conn) {
+	t.Helper()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	launch := h.deps()
+	var s *Service
+	if afterStart != nil {
+		launch.Instance = &afterLaunchLauncher{fakeInstanceLauncher: h.launcher, after: func() { afterStart(s, nc) }}
+	}
+	s = NewService(nc, ServiceDeps{
+		Config:         &config.Config{Region: "us-east-1", AZ: "us-east-1a"},
+		Launch:         launch,
+		GPU:            sufficientGPU(),
+		NodeID:         "node-1",
+		StartupTimeout: 200 * time.Millisecond,
+		HTTPClient:     &http.Client{Transport: rt},
+		PollInterval:   5 * time.Millisecond,
+		Replicas:       1,
+	})
+	return s, nc
+}
+
+// supersede replaces key's record with a new incarnation, as a purge and a
+// fresh claim by another replica would, and returns the replacement.
+func supersede(ctx context.Context, s *Service, key string) (EndpointRecord, error) {
+	if err := s.store.Purge(ctx, key); err != nil {
+		return EndpointRecord{}, err
+	}
+	replacement := EndpointRecord{
+		AccountID:  awsidentifiers.GlobalAccountID,
+		ModelID:    testModelID,
+		State:      StateStarting,
+		NodeID:     "node-2",
+		CreatedAt:  time.Now().UTC().Add(time.Hour),
+		Generation: 1,
+	}
+	_, err := s.store.Create(ctx, key, &replacement)
+	return replacement, err
+}
+
+func assertNothingTornDown(t *testing.T, h *launchHarness) {
+	t.Helper()
+	assert.Empty(t, h.launcher.terminations(), "the started VM must be kept")
+	assert.Empty(t, h.vpc.detached, "its ENI must stay attached")
+	assert.Empty(t, h.vpc.deleted, "its ENI must be kept")
+	assert.Empty(t, h.volumes.deleted, "its weights volumes must be kept")
+}
+
+func TestEnsure_SupersededClaimBeforeIdentityWriteKeepsVMAndReplacement(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var replacement EndpointRecord
+	var supersedeErr error
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, func(s *Service, _ *nats.Conn) {
+		replacement, supersedeErr = supersede(t.Context(), s, key)
+	})
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	require.NoError(t, supersedeErr)
+
+	assertNothingTornDown(t, h)
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, replacement, got, "the replacement incarnation must not be overwritten")
+}
+
+func TestEnsure_FailedIdentityWriteKeepsVMAndDependents(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, func(_ *Service, nc *nats.Conn) {
+		nc.Close()
+	})
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	require.Len(t, h.launcher.launches(), 1)
+	assertNothingTornDown(t, h)
+}
+
+// A panic before the launch returns keeps the pre-start recovery: the claim
+// reverts so a retry gets a clean record.
+func TestEnsure_PanicBeforeLaunchReturnsRevertsToAbsent(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, func(*Service, *nats.Conn) {
+		panic("launch interrupted")
+	})
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	assert.Equal(t, StateAbsent, desc.Endpoint.State)
+}
+
+// supersedingTransport replaces the record on the first readiness probe and
+// then reports every member ready.
+type supersedingTransport struct {
+	once        sync.Once
+	onFirstCall func()
+}
+
+func (rt *supersedingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	rt.once.Do(rt.onFirstCall)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+}
+
+func TestEnsure_SupersededClaimBeforeReadyWriteKeepsVMAndReplacement(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var replacement EndpointRecord
+	var supersedeErr error
+	rt := &supersedingTransport{}
+	s, _ := newServiceWithTransport(t, h, rt, nil)
+	rt.onFirstCall = func() { replacement, supersedeErr = supersede(t.Context(), s, key) }
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	require.NoError(t, supersedeErr)
+
+	assertNothingTornDown(t, h)
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, replacement, got, "a READY write must not land on a replacement incarnation")
 }
 
 func TestDelete_ReadyToAbsent(t *testing.T) {

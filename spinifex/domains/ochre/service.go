@@ -222,7 +222,8 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 
 		OperatorReserved: in.Pinned && in.OperatorReserved,
 	}
-	if _, err := s.store.Create(ctx, key, &rec); err != nil {
+	claimRev, err := s.store.Create(ctx, key, &rec)
+	if err != nil {
 		if errors.Is(err, kvstore.ErrExists) {
 			// Lost the cross-replica race after the read above: some other
 			// replica's Ensure claimed the key in between. Its record is the
@@ -240,13 +241,17 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 	// written.
 	launchCtx := context.Background()
 	s.launchWG.Go(func() {
+		started := false
 		defer func() {
 			if r := recover(); r != nil {
-				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "panic", r)
-				s.abortLaunch(launchCtx, key, in.ModelID)
+				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "started", started, "panic", r)
+				// A started VM keeps the record that names it.
+				if !started {
+					s.abortLaunch(launchCtx, key, in.ModelID)
+				}
 			}
 		}()
-		s.runLaunch(launchCtx, key, rec, spec)
+		s.runLaunch(launchCtx, key, rec, claimRev, spec, &started)
 	})
 
 	return &EnsureEndpointOutput{Endpoint: rec}, nil
@@ -309,12 +314,10 @@ func (s *Service) evictForCapacity(ctx context.Context, wantModelID string, minV
 	return true
 }
 
-// runLaunch performs the slow launch + readiness probe and writes the
-// terminal state. Only this goroutine writes key while the record is
-// STARTING (guaranteed by Ensure returning early for any concurrent caller
-// that observes STARTING), so no CAS-conflict retry loop is needed here. It
-// launches the VM exactly once for the whole group, never one per member.
-func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, spec CoServeGroupSpec) {
+// runLaunch launches the group's VM once, records it, and probes readiness.
+// Each write is a CAS on the previous write's revision, from claimRev, so a
+// superseded claim is never overwritten. started is set once the VM exists.
+func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, claimRev uint64, spec CoServeGroupSpec, started *bool) {
 	members := make([]LaunchMemberInput, 0, len(spec.Members))
 	for _, m := range spec.Members {
 		members = append(members, LaunchMemberInput{ModelID: m.ModelID, Family: m.Family, VLLMArgs: m.VLLMArgs})
@@ -329,6 +332,7 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		s.abortLaunch(ctx, key, rec.ModelID)
 		return
 	}
+	*started = true
 
 	rec.InstanceID = out.InstanceID
 	rec.ENIID = out.ENIID
@@ -339,19 +343,27 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 	}
 	// BaseURL/WeightsVolumeID mirror the generative member, for callers (the
 	// reaper's Prometheus scrape, the CLI summary) that only ever care about
-	// the bundle's primary model.
+	// the bundle's primary model. BaseURL is published only at READY.
+	var baseURL string
 	if primary, ok := out.Members[out.PrimaryModelID]; ok {
-		rec.BaseURL = "http://" + net.JoinHostPort(out.PrivateIP, strconv.Itoa(primary.Port))
+		baseURL = "http://" + net.JoinHostPort(out.PrivateIP, strconv.Itoa(primary.Port))
 		rec.WeightsVolumeID = primary.WeightsVolumeID
+	}
+
+	// The VM has started: no later failure removes it, its children or its record.
+	rec.Generation++
+	identityRev, err := s.store.CompareAndSet(ctx, key, &rec, claimRev)
+	if err != nil {
+		slog.ErrorContext(ctx, "bedrock: recording the started serving VM failed; keeping the VM and its resources",
+			"group", spec.GroupID, "instanceId", rec.InstanceID, "eni", rec.ENIID, "err", err)
+		return
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, s.startupTimeout())
 	defer cancel()
 	if err := waitReadyAll(timeoutCtx, s.httpClient(), out.MemberReadinessTargets(), s.pollInterval()); err != nil {
-		slog.ErrorContext(ctx, "bedrock: readiness probe timed out; unwinding launch",
+		slog.ErrorContext(ctx, "bedrock: readiness probe failed; keeping the started serving VM and its resources",
 			"group", spec.GroupID, "instanceId", rec.InstanceID, "err", err)
-		out.Unwind(ctx)
-		s.abortLaunch(ctx, key, rec.ModelID)
 		return
 	}
 
@@ -360,16 +372,13 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		return
 	}
 	rec.State = StateReady
+	rec.BaseURL = baseURL
 	rec.ReadyAt = time.Now().UTC()
 	rec.Generation++
 
-	_, rev, gerr := s.readCurrent(ctx, key)
-	if gerr != nil {
-		slog.ErrorContext(ctx, "bedrock: re-read endpoint before READY write failed", "group", spec.GroupID, "err", gerr)
-		return
-	}
-	if _, err := s.store.CompareAndSet(ctx, key, &rec, rev); err != nil {
-		slog.ErrorContext(ctx, "bedrock: CAS write of READY state failed", "group", spec.GroupID, "err", err)
+	if _, err := s.store.CompareAndSet(ctx, key, &rec, identityRev); err != nil {
+		slog.ErrorContext(ctx, "bedrock: CAS write of READY state failed; keeping the started serving VM",
+			"group", spec.GroupID, "instanceId", rec.InstanceID, "err", err)
 	}
 }
 
@@ -400,18 +409,6 @@ func (s *Service) abortLaunch(ctx context.Context, key, modelID string) {
 		slog.ErrorContext(ctx, "bedrock: revert of failed launch failed; record may be stuck STARTING",
 			"model", modelID, "err", err)
 	}
-}
-
-// readCurrent re-reads key's current record and revision.
-func (s *Service) readCurrent(ctx context.Context, key string) (EndpointRecord, uint64, error) {
-	rec, rev, found, err := s.store.getRevision(ctx, key)
-	if err != nil {
-		return EndpointRecord{}, 0, err
-	}
-	if !found {
-		return EndpointRecord{}, 0, fmt.Errorf("bedrock: endpoint key %s vanished mid-launch", key)
-	}
-	return rec, rev, nil
 }
 
 // Describe returns modelID's current endpoint record, or a synthetic ABSENT

@@ -103,3 +103,26 @@ func TestRouteWrites_FindAStoredUnmaskedDestination(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, storedRoutes(t, svc, rtbID), 1)
 }
+
+// An IPv6 destination beside the IPv4 one is refused, not ignored.
+func TestRouteWrites_RefuseTwoDestinations(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	rtbID := createTestRtb(t, svc)
+
+	_, err := svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
+		RouteTableId: aws.String(rtbID), DestinationCidrBlock: aws.String("0.0.0.0/0"),
+		DestinationIpv6CidrBlock: aws.String("::/0"), GatewayId: aws.String("igw-test1"),
+	}, testAccountID)
+	testutil.RequireAWSError(t, err, awserrors.ErrorInvalidParameterCombination, routeDestinations)
+	assert.Len(t, storedRoutes(t, svc, rtbID), 1, "only the local route")
+
+	require.NoError(t, createIGWRoute(svc, rtbID, "0.0.0.0/0"))
+	before := storedRoutes(t, svc, rtbID)
+	_, err = svc.ReplaceRoute(t.Context(), &ec2.ReplaceRouteInput{
+		RouteTableId: aws.String(rtbID), DestinationCidrBlock: aws.String("0.0.0.0/0"),
+		DestinationIpv6CidrBlock: aws.String("::/0"), NetworkInterfaceId: aws.String("eni-0123456789abcdef0"),
+	}, testAccountID)
+	testutil.RequireAWSError(t, err, awserrors.ErrorInvalidParameterCombination, routeDestinations)
+	assert.Equal(t, before, storedRoutes(t, svc, rtbID))
+}

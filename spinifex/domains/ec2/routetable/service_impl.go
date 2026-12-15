@@ -793,9 +793,11 @@ func sameDestination(stored, canonical string) bool {
 const (
 	createRouteTargets  = "The request must contain exactly one of gatewayId, localGatewayId, carrierGatewayId, natGatewayId, networkInterfaceId, vpcPeeringConnectionId, egressOnlyInternetGatewayId, transitGatewayId, vpcEndpointId, coreNetworkArn or instanceId"
 	replaceRouteTargets = createRouteTargets + ", or must have localTarget set to true"
+	routeDestinations   = "The request must contain exactly one of destinationCidrBlock, destinationIpv6CidrBlock or destinationPrefixListId"
 )
 
-// checkOneTarget refuses a request that names more than one route target.
+// checkOneTarget refuses a request that names more than one route target, or
+// more than one destination.
 func checkOneTarget(msg string, local bool, targets ...*string) error {
 	n := 0
 	if local {
@@ -834,6 +836,9 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 		return nil, err
 	}
 	if err := s.endpointRouteWrite(input.DestinationPrefixListId, input.GatewayId, input.VpcEndpointId); err != nil {
+		return nil, err
+	}
+	if err := checkOneTarget(routeDestinations, false, input.DestinationCidrBlock, input.DestinationIpv6CidrBlock, input.DestinationPrefixListId); err != nil {
 		return nil, err
 	}
 	if input.DestinationCidrBlock == nil || *input.DestinationCidrBlock == "" {
@@ -1091,6 +1096,9 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		return nil, err
 	}
 	if err := s.endpointRouteWrite(input.DestinationPrefixListId, input.GatewayId, input.VpcEndpointId); err != nil {
+		return nil, err
+	}
+	if err := checkOneTarget(routeDestinations, false, input.DestinationCidrBlock, input.DestinationIpv6CidrBlock, input.DestinationPrefixListId); err != nil {
 		return nil, err
 	}
 	if input.DestinationCidrBlock == nil || *input.DestinationCidrBlock == "" {

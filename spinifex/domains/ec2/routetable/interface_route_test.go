@@ -183,6 +183,15 @@ func TestCreateRoute_InterfaceDestinationInsideTheVPC(t *testing.T) {
 	f := eniService(t)
 	svc, rtbID := f.svc, f.rtbID
 
+	// A corrupt subnet record is no subnet, and another account's subnet with
+	// this VPC's ID and CIDR does not count.
+	_, err := svc.subnetKV.Put(t.Context(), testAccountID+".subnet-corrupt", []byte("{"))
+	require.NoError(t, err)
+	foreign, err := json.Marshal(ec2vpc.SubnetRecord{SubnetId: "subnet-foreign", VpcId: "vpc-test1", CidrBlock: "10.0.200.0/24"})
+	require.NoError(t, err)
+	_, err = svc.subnetKV.Put(t.Context(), "000000000099.subnet-foreign", foreign)
+	require.NoError(t, err)
+
 	require.NoError(t, createENIRoute(svc, rtbID, "10.0.11.0/24", testENI))
 	assert.Equal(t, testENI, storedRoute(t, svc, rtbID, "10.0.11.0/24").NetworkInterfaceId)
 
@@ -195,7 +204,7 @@ func TestCreateRoute_InterfaceDestinationInsideTheVPC(t *testing.T) {
 		"The destination CIDR block 10.0.1.0/24 is equal to or more specific than one of this VPC's CIDR blocks. This route can target only an interface or an instance.")
 	assert.Len(t, storedRoutes(t, svc, rtbID), 2)
 
-	_, err := svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
+	_, err = svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
 		RouteTableId: aws.String(rtbID), DestinationCidrBlock: aws.String("0.0.0.0/0"), InstanceId: aws.String(testInst),
 	}, testAccountID)
 	testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValue)

@@ -130,21 +130,27 @@ func (s *RouteTableServiceImpl) checkInterfaceDestination(ctx context.Context, a
 	return awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Route destination doesn't match any subnet CIDR blocks.")
 }
 
-// subnetCIDRsForVPC returns the masked CIDR of every subnet in vpcID.
+// subnetCIDRsForVPC returns the masked CIDR of every subnet in vpcID. The
+// server filters the keys to the caller's account, so the work follows the
+// account's subnet quota, not the cluster. A corrupt record is not a subnet.
 func (s *RouteTableServiceImpl) subnetCIDRsForVPC(ctx context.Context, accountID, vpcID string) ([]netip.Prefix, error) {
-	prefix := accountID + "."
-	keys, err := s.subnetKV.Keys(ctx)
+	lister, err := s.subnetKV.ListKeysFiltered(ctx, accountID+".*")
 	if errors.Is(err, jetstream.ErrNoKeysFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list subnet keys: %w", err)
 	}
+	var keys []string
+	for key := range lister.Keys() {
+		keys = append(keys, key)
+	}
+	// Cancellation closes the lister early, and a short list must not read as complete.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var out []netip.Prefix
 	for _, key := range keys {
-		if key == kvstore.VersionKey || !strings.HasPrefix(key, prefix) {
-			continue
-		}
 		entry, err := s.subnetKV.Get(ctx, key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
@@ -154,7 +160,8 @@ func (s *RouteTableServiceImpl) subnetCIDRsForVPC(ctx context.Context, accountID
 		}
 		var subnet ec2vpc.SubnetRecord
 		if err := json.Unmarshal(entry.Value(), &subnet); err != nil {
-			return nil, fmt.Errorf("decode subnet %s: %w", key, err)
+			slog.WarnContext(ctx, "Interface route subnet lookup skipped a corrupt subnet record", "key", key, "err", err)
+			continue
 		}
 		if subnet.VpcId != vpcID {
 			continue

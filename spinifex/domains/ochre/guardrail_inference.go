@@ -69,9 +69,40 @@ func enforceGuardrail(ctx context.Context, store *GuardrailStore, embedder Embed
 	return false, "", outputs, gassessments, nil
 }
 
-// converseGuardrailTexts collects the INPUT-checkable text from a Converse
-// request: every system prompt block plus every user-role message's text,
-// matching AWS's default of assessing the whole message.
+// guardedConverseMessage reports whether m's plain text is guardrail input:
+// user and assistant messages both are, so history is masked like a prompt.
+func guardedConverseMessage(m *bedrockruntime.Message) bool {
+	if m == nil {
+		return false
+	}
+	role := aws.StringValue(m.Role)
+	return role == bedrockruntime.ConversationRoleUser || role == bedrockruntime.ConversationRoleAssistant
+}
+
+// refuseGuardContentSelectors fails a guarded Converse request that marks
+// content with guardContent: v1 cannot evaluate only the selected content.
+func refuseGuardContentSelectors(system []*bedrockruntime.SystemContentBlock, messages []*bedrockruntime.Message) error {
+	for _, s := range system {
+		if s != nil && s.GuardContent != nil {
+			return errUnsupportedGuardrail("guardContent in a system block is not supported")
+		}
+	}
+	for _, m := range messages {
+		if m == nil {
+			continue
+		}
+		for _, c := range m.Content {
+			if c != nil && c.GuardContent != nil {
+				return errUnsupportedGuardrail("guardContent in a message is not supported")
+			}
+		}
+	}
+	return nil
+}
+
+// converseGuardrailTexts collects the text Ochre checks on Converse INPUT:
+// each plain system text block, then each plain text block of every user
+// and assistant message, in request order.
 func converseGuardrailTexts(input *bedrockruntime.ConverseInput) []string {
 	var texts []string
 	for _, s := range input.System {
@@ -80,7 +111,7 @@ func converseGuardrailTexts(input *bedrockruntime.ConverseInput) []string {
 		}
 	}
 	for _, m := range input.Messages {
-		if m == nil || aws.StringValue(m.Role) != bedrockruntime.ConversationRoleUser {
+		if !guardedConverseMessage(m) {
 			continue
 		}
 		for _, c := range m.Content {
@@ -124,7 +155,7 @@ func maskedConverseContent(system []*bedrockruntime.SystemContentBlock, messages
 	maskedMessages := make([]*bedrockruntime.Message, len(messages))
 	for i, m := range messages {
 		maskedMessages[i] = m
-		if m == nil || aws.StringValue(m.Role) != bedrockruntime.ConversationRoleUser {
+		if !guardedConverseMessage(m) {
 			continue
 		}
 		content := make([]*bedrockruntime.ContentBlock, len(m.Content))

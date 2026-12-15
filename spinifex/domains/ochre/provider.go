@@ -156,6 +156,11 @@ func (rt *Router) Converse(ctx context.Context, accountID, modelID string, input
 	if err = refuseEmbeddingOperation(entry); err != nil {
 		return nil, err
 	}
+	if input.GuardrailConfig != nil {
+		if err = refuseGuardContentSelectors(input.System, input.Messages); err != nil {
+			return nil, err
+		}
+	}
 
 	var p Provider
 	if entry.Provider == tierSelfHost {

@@ -86,26 +86,46 @@ func TestSetInvokePromptTexts_RejectsUnsafeRewrite(t *testing.T) {
 }
 
 func TestMaskedConverseInput_MasksCopyAndKeepsOriginal(t *testing.T) {
+	image := &bedrockruntime.ContentBlock{Image: &bedrockruntime.ImageBlock{Format: aws.String("png")}}
 	input := &bedrockruntime.ConverseInput{
 		System: []*bedrockruntime.SystemContentBlock{{Text: aws.String("sys bob@example.com")}},
 		Messages: []*bedrockruntime.Message{
-			{Role: aws.String("user"), Content: []*bedrockruntime.ContentBlock{{Text: aws.String("hi alice@example.com")}}},
+			{Role: aws.String("user"), Content: []*bedrockruntime.ContentBlock{{Text: aws.String("hi alice@example.com")}, image}},
 			{Role: aws.String("assistant"), Content: []*bedrockruntime.ContentBlock{{Text: aws.String("reply carol@example.com")}}},
+			{Role: aws.String("user"), Content: []*bedrockruntime.ContentBlock{{Text: aws.String("thanks")}}},
 		},
 		InferenceConfig: &bedrockruntime.InferenceConfiguration{MaxTokens: aws.Int64(16)},
 	}
-	masked := []string{"sys {EMAIL}", "hi {EMAIL}"}
+	original := []string{"sys bob@example.com", "hi alice@example.com", "reply carol@example.com", "thanks"}
+	require.Equal(t, original, converseGuardrailTexts(input), "system, then user and assistant text in message order")
+	masked := []string{"sys {EMAIL}", "hi {EMAIL}", "reply {EMAIL}", "thanks"}
 
 	got, err := maskedConverseInput(input, masked)
 	require.NoError(t, err)
 	assert.Equal(t, masked, converseGuardrailTexts(got))
-	assert.Equal(t, "reply carol@example.com", aws.StringValue(got.Messages[1].Content[0].Text))
+	assert.Equal(t, "reply {EMAIL}", aws.StringValue(got.Messages[1].Content[0].Text), "assistant history is masked")
+	assert.Same(t, image, got.Messages[0].Content[1], "a non-text block is passed through")
 	assert.Equal(t, int64(16), aws.Int64Value(got.InferenceConfig.MaxTokens))
-	assert.Equal(t, []string{"sys bob@example.com", "hi alice@example.com"}, converseGuardrailTexts(input))
+	assert.Equal(t, original, converseGuardrailTexts(input), "the caller's request is unchanged")
 
-	_, err = maskedConverseInput(input, masked[:1])
+	_, err = maskedConverseInput(input, masked[:3])
 	require.Error(t, err)
 	streamInput := &bedrockruntime.ConverseStreamInput{System: input.System, Messages: input.Messages}
 	_, err = maskedConverseStreamInput(streamInput, append(masked, "extra"))
 	require.Error(t, err)
+}
+
+func TestRefuseGuardContentSelectors(t *testing.T) {
+	selector := &bedrockruntime.GuardrailConverseContentBlock{Text: &bedrockruntime.GuardrailConverseTextBlock{Text: aws.String("x")}}
+	plain := []*bedrockruntime.Message{{Role: aws.String("user"), Content: []*bedrockruntime.ContentBlock{{Text: aws.String("hi")}}}}
+	require.NoError(t, refuseGuardContentSelectors([]*bedrockruntime.SystemContentBlock{{Text: aws.String("sys")}}, plain))
+
+	err := refuseGuardContentSelectors([]*bedrockruntime.SystemContentBlock{{GuardContent: selector}}, plain)
+	requireValidationError(t, err)
+	assert.Contains(t, err.Error(), "guardContent")
+
+	inMessage := []*bedrockruntime.Message{{Role: aws.String("assistant"), Content: []*bedrockruntime.ContentBlock{{GuardContent: selector}}}}
+	err = refuseGuardContentSelectors(nil, inMessage)
+	requireValidationError(t, err)
+	assert.Contains(t, err.Error(), "guardContent")
 }

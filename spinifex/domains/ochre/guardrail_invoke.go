@@ -70,10 +70,8 @@ func setLlamaCompletionText(body []byte, text string) ([]byte, error) {
 	return json.Marshal(lr)
 }
 
-// extractAnthropicPromptTexts parses a Bedrock-native Anthropic InvokeModel
-// request body -- the wire shape anthropicRequest already models -- into its
-// INPUT-checkable text: the system prompt plus every user message's text
-// blocks, mirroring converseGuardrailTexts.
+// extractAnthropicPromptTexts parses a Bedrock-native Anthropic InvokeModel body
+// into its INPUT-checkable text: the system prompt plus each user message's text.
 func extractAnthropicPromptTexts(body []byte) ([]string, bool) {
 	var req anthropicRequest
 	if json.Unmarshal(body, &req) != nil {

@@ -304,3 +304,50 @@ func TestBedrockGuardrail_ApplyGuardrailReportsEachOutcome(t *testing.T) {
 		})
 	}
 }
+
+// Guarded Converse and ConverseStream mask assistant history before the model sees it,
+// and refuse guardContent selectors without calling the model.
+func TestBedrockGuardrail_ConverseGuardsHistoryAndRefusesSelectors(t *testing.T) {
+	const history = `{"role":"user","content":[{"text":"hello"}]},` +
+		`{"role":"assistant","content":[{"text":"mail carol@example.com"}]},` +
+		`{"role":"user","content":[{"text":"thanks"}]}`
+	const selector = `{"role":"user","content":[{"guardContent":{"text":{"text":"check this"}}}]}`
+
+	for _, op := range []string{"/converse", "/converse-stream"} {
+		t.Run(op, func(t *testing.T) {
+			backend := &recordingBackend{}
+			app := bedrockPipelineApp(t, backend.serve(t), allowBedrock())
+			created, id := createGuardrailVia(t, app, `{"name":"history",`+guardrailMessaging+`,`+
+				`"sensitiveInformationPolicyConfig":{"piiEntitiesConfig":[{"type":"EMAIL","action":"ANONYMIZE"}]}}`)
+			require.Equal(t, http.StatusOK, created.Status, created.Body)
+			guard := `,"guardrailConfig":{"guardrailIdentifier":"` + id + `","guardrailVersion":"DRAFT"}`
+			send := func(messages, extra string) bedrockOutcome {
+				body := `{"messages":[` + messages + `],"inferenceConfig":{"maxTokens":17}` + extra + `}`
+				return probeBedrock(t, app, signBedrockRequest(t, "bedrock", "POST", bedrockPipelineModelPath+op, []byte(body)))
+			}
+
+			refused := send(selector, guard)
+			assert.Equal(t, http.StatusBadRequest, refused.Status, refused.Body)
+			assert.Equal(t, "ValidationException", refused.Type, refused.Body)
+			assert.Contains(t, refused.Body, "guardContent", "the error names the unsupported setting")
+			refused = send(`{"role":"user","content":[{"text":"hi"}]}`, `,"system":[{"guardContent":{"text":{"text":"sys"}}}]`+guard)
+			assert.Equal(t, http.StatusBadRequest, refused.Status, refused.Body)
+			require.Empty(t, backend.received(), "a refused selector must not reach the model")
+
+			got := send(history, guard)
+			require.Equal(t, http.StatusOK, got.Status, got.Body)
+			sent := backend.received()
+			require.Len(t, sent, 1)
+			assert.NotContains(t, sent[0], "carol@example.com", "the model received unmasked assistant history")
+			assert.Contains(t, sent[0], "{EMAIL}")
+			assert.Contains(t, sent[0], "thanks")
+			assert.Contains(t, sent[0], `"max_tokens":17`, "fields outside the checked text are kept")
+
+			got = send(history, "")
+			require.Equal(t, http.StatusOK, got.Status, got.Body)
+			sent = backend.received()
+			require.Len(t, sent, 2)
+			assert.Contains(t, sent[1], "carol@example.com", "an unguarded request is unchanged")
+		})
+	}
+}

@@ -86,6 +86,9 @@ func RetryableAdminError(err error) bool {
 // ConsoleRegion exposes consoleRegion for testing.
 var ConsoleRegion = consoleRegion
 
+// ConsoleMigrationEnabled exposes consoleMigrationEnabled for testing.
+var ConsoleMigrationEnabled = consoleMigrationEnabled
+
 // DeleteAccountRemote exposes deleteAccountRemote for testing.
 var DeleteAccountRemote = deleteAccountRemote
 

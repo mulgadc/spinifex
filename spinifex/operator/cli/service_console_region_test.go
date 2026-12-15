@@ -42,3 +42,29 @@ func TestConsoleRegion_FailsWhenNodeIsAbsent(t *testing.T) {
 
 	require.Error(t, err)
 }
+
+// The console follows the node switch that starts the migration API, so the
+// two cannot disagree on one node.
+func TestConsoleMigrationEnabled_ReadsTheServingNode(t *testing.T) {
+	cfg := &config.ClusterConfig{
+		Node: "node2",
+		Nodes: map[string]config.Config{
+			"node1": {Migration: config.MigrationConfig{Enabled: false}},
+			"node2": {Migration: config.MigrationConfig{Enabled: true}},
+		},
+	}
+
+	assert.True(t, cli.ConsoleMigrationEnabled(cfg))
+
+	cfg.Node = "node1"
+	assert.False(t, cli.ConsoleMigrationEnabled(cfg))
+}
+
+func TestConsoleMigrationEnabled_OffWithoutTheSection(t *testing.T) {
+	cfg := &config.ClusterConfig{
+		Node:  "node1",
+		Nodes: map[string]config.Config{"node1": {Region: "us-west-1"}},
+	}
+
+	assert.False(t, cli.ConsoleMigrationEnabled(cfg))
+}

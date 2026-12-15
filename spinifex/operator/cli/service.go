@@ -723,6 +723,12 @@ func consoleRegion(clusterConfig *config.ClusterConfig) (string, error) {
 	return region, nil
 }
 
+// consoleMigrationEnabled is the serving node's [migration] enabled setting,
+// the same switch that starts the migration API in awsgw and the daemon.
+func consoleMigrationEnabled(clusterConfig *config.ClusterConfig) bool {
+	return clusterConfig.Nodes[clusterConfig.Node].Migration.Enabled
+}
+
 var spinifexUIStartCmd = &cobra.Command{
 	Use:           "start",
 	Short:         "Start the spinifex-ui service",
@@ -750,13 +756,14 @@ var spinifexUIStartCmd = &cobra.Command{
 		defer initTelemetry("spinifex-ui", false)()
 
 		svc, err := service.New("spinifex-ui", &spinifexui.Config{
-			Port:         port,
-			Host:         host,
-			TLSCert:      tlsCert,
-			TLSKey:       tlsKey,
-			BaseDir:      baseDir,
-			Region:       region,
-			OchreEnabled: ochreEnabled,
+			Port:             port,
+			Host:             host,
+			TLSCert:          tlsCert,
+			TLSKey:           tlsKey,
+			BaseDir:          baseDir,
+			Region:           region,
+			OchreEnabled:     ochreEnabled,
+			MigrationEnabled: consoleMigrationEnabled(cfg),
 		})
 
 		if err != nil {

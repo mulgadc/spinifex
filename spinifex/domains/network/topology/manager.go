@@ -66,4 +66,7 @@ type PortSpec struct {
 	// this port's LSP. Set for statically-addressed ENIs whose guest must
 	// never take an OVN DHCP lease.
 	SuppressDHCP bool
+	// SourceDestCheckDisabled is set when the customer disabled the
+	// interface's source/destination check. The zero value keeps the check.
+	SourceDestCheckDisabled bool
 }

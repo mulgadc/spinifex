@@ -157,6 +157,8 @@ type PeeringRouteManager interface {
 	SyncPeeringRoutes(ctx context.Context, vpcID string, want []nbdb.LogicalRouterPolicy) error
 	// SyncTransitGatewayRoutes is SyncPeeringRoutes for Transit Gateway route rows.
 	SyncTransitGatewayRoutes(ctx context.Context, vpcID string, want []nbdb.LogicalRouterPolicy) error
+	// SyncSourceDestGuard is SyncPeeringRoutes for the source/destination guard.
+	SyncSourceDestGuard(ctx context.Context, vpcID string, want []nbdb.LogicalRouterPolicy) error
 }
 
 type peeringRouteManager struct {
@@ -239,7 +241,7 @@ func routeRowMatches(cur, want *nbdb.LogicalRouterPolicy, isRow func(*nbdb.Logic
 	if !slices.Equal(cur.Nexthops, want.Nexthops) {
 		return false
 	}
-	for _, k := range []string{ovn.ExternalIDPcxID, ovn.ExternalIDTGWAttachmentID, "spinifex:output_port", "spinifex:rtb_id", ovn.ExternalIDRole} {
+	for _, k := range []string{ovn.ExternalIDPcxID, ovn.ExternalIDTGWAttachmentID, "spinifex:output_port", "spinifex:rtb_id", "spinifex:vpc_id", ovn.ExternalIDRole} {
 		if cur.ExternalIDs[k] != want.ExternalIDs[k] {
 			return false
 		}

@@ -354,6 +354,7 @@ const (
 	classTGW          = "transit_gateway"
 	classTGWLink      = "tgw_link"
 	classTGWRoute     = "tgw_route"
+	classSDGuard      = "source_dest_guard"
 )
 
 // Reconcile diffs intent vs. actual OVN state and applies in topological order.
@@ -448,6 +449,7 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	if r.applySGs(ctx, intent, actual, pruneTopology, res); res.halted {
 		return
 	}
+	r.applySourceDestGuards(ctx, intent, actual, res)
 	if r.applyPorts(ctx, intent, actual, pruneTopology, res); res.halted {
 		return
 	}

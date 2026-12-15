@@ -521,6 +521,8 @@ func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs ma
 			SGIDs:        append([]string(nil), rec.SecurityGroupIds...),
 			PublicIP:     publicIP,
 			SuppressDHCP: rec.SuppressDHCP,
+
+			SourceDestCheckDisabled: !rec.SourceDestCheckEnabled(),
 		}
 		if rec.InstanceId != "" {
 			instances[rec.NetworkInterfaceId] = rec.InstanceId

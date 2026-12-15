@@ -84,6 +84,8 @@ type endpointLoop struct {
 	levelRevision func(ctx context.Context) (uint64, error)
 	// grant is the prefix-list grant; nil on a vpcd that serves none.
 	grant *prefixListGrant
+	// interfaceRows counts the interface-route rows under the reconcile lease.
+	interfaceRows func(ctx context.Context) (reconcile.InterfaceRouteRows, error)
 
 	probePassed    atomic.Bool
 	revision       atomic.Uint64 // the level revision read before the last published view
@@ -224,7 +226,7 @@ func localServiceAddr(cc *config.ClusterConfig, mgmt string) (netip.Addr, bool) 
 const statusWait = 2 * time.Second
 
 // status is the reply on this node's endpoint proxy status subject.
-func (l *endpointLoop) status(ctx context.Context, node string, countACLs bool) (projection.EndpointProxyStatus, error) {
+func (l *endpointLoop) status(ctx context.Context, node string, req projection.EndpointProxyStatusRequest) (projection.EndpointProxyStatus, error) {
 	st := projection.EndpointProxyStatus{
 		Node:         node,
 		Revision:     l.revision.Load(),
@@ -235,6 +237,16 @@ func (l *endpointLoop) status(ctx context.Context, node string, countACLs bool) 
 		Build:        featurelevel.Build,
 		GateContract: int(l.gateContract.Load()),
 	}
+	if req.CountInterfaceRoutes {
+		if l.interfaceRows == nil {
+			return st, errors.New("interface-route rows are not counted on this vpcd")
+		}
+		rows, err := l.interfaceRows(ctx)
+		if err != nil {
+			return st, fmt.Errorf("count interface-route rows: %w", err)
+		}
+		st.InterfaceRouteRows, st.SourceDestGuards, st.RelaxedPorts = rows.Routes, rows.Guards, rows.Relaxed
+	}
 	if l.grant == nil {
 		return st, nil
 	}
@@ -242,7 +254,7 @@ func (l *endpointLoop) status(ctx context.Context, node string, countACLs bool) 
 	// predate the grant it reports.
 	st.LevelRevision = l.grant.level.Revision()
 	st.PrefixListApplies = l.grant.applies()
-	if !countACLs {
+	if !req.CountPrefixListACLs {
 		return st, nil
 	}
 	acls, err := l.grant.acls(ctx)
@@ -274,7 +286,7 @@ func (l *endpointLoop) serveStatus(node string) nats.MsgHandler {
 			reply = statusRefusal{Error: fmt.Sprintf("endpoint proxy status for node %q answered by node %q", req.Node, node)}
 		default:
 			ctx, cancel := context.WithTimeout(context.Background(), statusWait)
-			st, err := l.status(ctx, node, req.CountPrefixListACLs)
+			st, err := l.status(ctx, node, req)
 			cancel()
 			if err != nil {
 				reply = statusRefusal{Error: "endpoint proxy status unavailable: " + err.Error()}

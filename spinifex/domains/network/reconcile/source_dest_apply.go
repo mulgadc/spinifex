@@ -82,13 +82,15 @@ func (r *reconciler) relaxedPortVPCs(ctx context.Context) (map[string]bool, erro
 	}
 	relaxed := map[string]bool{}
 	for _, lsp := range lsps {
-		vpcID := lsp.ExternalIDs["spinifex:vpc_id"]
-		if vpcID == "" || lsp.ExternalIDs["spinifex:eni_id"] == "" {
-			continue
-		}
-		if len(lsp.PortSecurity) == 1 && len(strings.Fields(lsp.PortSecurity[0])) == 1 {
+		if vpcID := lsp.ExternalIDs["spinifex:vpc_id"]; vpcID != "" && macLockOnly(lsp) {
 			relaxed[vpcID] = true
 		}
 	}
 	return relaxed, nil
+}
+
+// macLockOnly reports an interface port whose port_security is its MAC only.
+func macLockOnly(lsp nbdb.LogicalSwitchPort) bool {
+	return lsp.ExternalIDs["spinifex:eni_id"] != "" &&
+		len(lsp.PortSecurity) == 1 && len(strings.Fields(lsp.PortSecurity[0])) == 1
 }

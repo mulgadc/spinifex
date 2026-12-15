@@ -33,7 +33,9 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/daemon"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -383,6 +385,48 @@ func TestEndpointLoop_OnlyTheDrainsRequestReadsACLs(t *testing.T) {
 	require.ErrorContains(t, err, "nb gone")
 }
 
+// Only the drain's request counts interface-route rows. The count runs under
+// the reconcile lease, so a running pass refuses it, and the reply carries it.
+func TestEndpointLoop_DrainsRequestCountsInterfaceRoutesUnderTheLease(t *testing.T) {
+	_, nc, js := testutil.StartTestJetStream(t)
+	h := newLoopHarness(false)
+	nb := mock.New()
+	require.NoError(t, nb.CreateLogicalRouter(t.Context(), &nbdb.LogicalRouter{Name: "vpc-a"}))
+	require.NoError(t, nb.AddLogicalRouterPolicy(t.Context(), "vpc-a", &nbdb.LogicalRouterPolicy{
+		Priority: 1260, Match: "1", Action: "drop",
+		ExternalIDs: map[string]string{ovn.ExternalIDRole: policy.SourceDestGuardRole},
+	}))
+	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), reconcile.KeyVPCDReconcile, "n1")
+	counted := 0
+	h.loop.interfaceRows = func(ctx context.Context) (reconcile.InterfaceRouteRows, error) {
+		counted++
+		return reconcile.CountInterfaceRouteRows(ctx, lease, nb)
+	}
+	sub, err := nc.Subscribe(projection.EndpointProxyStatusSubject("n1"), h.loop.serveStatus("n1"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+
+	st, err := projection.RequestEndpointProxyStatus(t.Context(), nc, "n1")
+	require.NoError(t, err)
+	assert.Zero(t, counted)
+	assert.Zero(t, st.SourceDestGuards)
+
+	release, _, ok := reconcile.ElectPass(t.Context(), lease)
+	require.True(t, ok)
+	_, err = projection.RequestInterfaceRouteStatus(t.Context(), nc, "n1")
+	require.ErrorContains(t, err, reconcile.ErrPassRunning.Error())
+	release()
+
+	st, err = projection.RequestInterfaceRouteStatus(t.Context(), nc, "n1")
+	require.NoError(t, err)
+	assert.Equal(t, 1, st.SourceDestGuards)
+	assert.Zero(t, st.InterfaceRouteRows)
+
+	h.loop.interfaceRows = nil
+	_, err = projection.RequestInterfaceRouteStatus(t.Context(), nc, "n1")
+	require.ErrorContains(t, err, "not counted")
+}
+
 // The revision read is the feature-level record's latest version, and 0 before
 // one is written.
 func TestFeatureLevelRevision_ReadsTheLatestVersion(t *testing.T) {
@@ -456,7 +500,7 @@ func TestSecurityGroupEgress_UsesTheStoredGroups(t *testing.T) {
 
 func mustStatus(t *testing.T, l *endpointLoop) projection.EndpointProxyStatus {
 	t.Helper()
-	st, err := l.status(t.Context(), "n1", true)
+	st, err := l.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountPrefixListACLs: true})
 	require.NoError(t, err)
 	return st
 }
@@ -569,9 +613,9 @@ func TestEndpointLoop_StatusReportsThePrefixListGrant(t *testing.T) {
 	assert.Equal(t, 1, st.PrefixListACLs)
 
 	h.loop.grant.acls = func(context.Context) ([]nbdb.ACL, error) { return nil, errors.New("nb gone") }
-	_, err = h.loop.status(t.Context(), "n1", true)
+	_, err = h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountPrefixListACLs: true})
 	require.Error(t, err, "an unreadable NB view is no answer, never a zero count")
-	st, err = h.loop.status(t.Context(), "n1", false)
+	st, err = h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{})
 	require.NoError(t, err, "a status that does not ask for ACLs never reads them")
 	assert.Equal(t, 2, st.PrefixListApplies)
 	assert.Zero(t, st.PrefixListACLs)

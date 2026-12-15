@@ -114,7 +114,7 @@ func runClusterRollback(cmd *cobra.Command, _ []string) {
 	}
 	endpointDrain.connect(store, nodes, probe.Probe, nc, js, os.Stdout)
 	tgwDrain.connect(js, os.Stdout)
-	eniRouteDrain.connect(js, os.Stdout)
+	eniRouteDrain.connect(js, nodes, nc, os.Stdout)
 	rec, err := featurelevel.RunRollback(ctx, rollbackTo, featurelevel.RollbackDeps{
 		Store:      store,
 		Probe:      probe.Probe,

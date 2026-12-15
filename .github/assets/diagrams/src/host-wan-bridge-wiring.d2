@@ -1,0 +1,38 @@
+...@style
+direction: right
+
+router: "Upstream router\ngateway · DHCP" {class: box}
+
+before: "Before: the NIC owns the address" {
+  class: server
+
+  stack: "Host network stack\nSSH · DNS · default route" {class: box}
+  nic: "eno1 · physical NIC\n192.168.1.14/21 · MAC aa:bb:cc:dd:ee:01" {class: box}
+
+  stack -> nic: {class: flow}
+}
+
+after: "After: br-wan owns the address" {
+  class: server
+
+  stack: "Host network stack\nSSH · DNS · default route" {class: box}
+  br-wan: "br-wan · Linux bridge\n192.168.1.14/21 · MAC aa:bb:cc:dd:ee:01\nSTP off" {class: box}
+  nic: "eno1 · physical NIC\nbridge port · no address" {class: box}
+  br-ext: "br-ext · OVS bridge\nOVN external uplink" {class: box}
+  br-int: "br-int · OVS bridge\nGeneve overlay" {class: box}
+  vm: "EC2 instance\nguest on a public subnet" {class: instance}
+
+  stack -> br-wan: {class: flow}
+  br-wan -> nic: {class: flow}
+  br-ext -> br-wan: "veth pair" {class: flow}
+  br-int -> br-ext: "localnet" {class: flow}
+  vm -> br-int: "TAP" {class: flow}
+}
+
+before.nic -> router: {class: flow}
+after.nic -> router: {class: flow}
+
+note: "The address and the MAC do not change, so the DHCP lease and open SSH sessions stay up.\nYou or the installer create br-wan; setup-ovn.sh creates br-ext and br-int." {
+  class: note
+  near: bottom-center
+}

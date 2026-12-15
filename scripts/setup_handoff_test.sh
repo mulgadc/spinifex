@@ -20,7 +20,7 @@ echo "-- setup.sh hand-off to the packaged setup.sh"
 
 mkdir -p "$TMP/extract"
 cat > "$TMP/packaged-setup.sh" <<'EOF'
-echo "PACKAGED args=[$*] tarball=${INSTALL_SPINIFEX_TARBALL:-} handoff=${SPINIFEX_HANDOFF_TMPDIR:-}"
+echo "PACKAGED args=[$*] tarball=${INSTALL_SPINIFEX_TARBALL:-} handoff=${SPINIFEX_HANDOFF_TMPDIR:-} bridge=${INSTALL_SPINIFEX_BRIDGE:-unset}"
 EOF
 
 # run <packaged: yes|no> [main args...] — runs main with every step that would
@@ -42,6 +42,7 @@ run() {
             TARBALL="$SPINIFEX_TMPDIR/spinifex.tar.gz"
             EXTRACT_DIR="$SPINIFEX_TMPDIR"
         }
+        preflight_kernel() { echo PREFLIGHT; }
         handle_upgrade() { echo HANDLE_UPGRADE; exit 0; }
         main "$@"
     ' _ "$SETUP" "$@" 2>&1) || true
@@ -49,16 +50,28 @@ run() {
 }
 
 run yes --channel dev --firewall off
-want="PACKAGED args=[--channel dev --firewall off] tarball=$TMP/extract/spinifex.tar.gz handoff=$TMP/extract"
+want="PACKAGED args=[--channel dev --firewall off] tarball=$TMP/extract/spinifex.tar.gz handoff=$TMP/extract bridge=unset"
 if [ "$OUT" = "$want" ]; then
     pass "a downloaded tarball's setup.sh runs with the same arguments, before services are stopped"
 else
     fail "downloaded tarball: got [$OUT], want [$want]"
 fi
 
+# The opt-out is a variable, not an argument: an older bootstrap rejects an
+# argument it does not know before the hand-off, but passes the environment on.
+INSTALL_SPINIFEX_BRIDGE=0
+export INSTALL_SPINIFEX_BRIDGE
+run yes --channel dev
+unset INSTALL_SPINIFEX_BRIDGE
+case "$OUT" in
+    *" bridge=0") pass "INSTALL_SPINIFEX_BRIDGE=0 reaches the packaged setup.sh" ;;
+    *) fail "INSTALL_SPINIFEX_BRIDGE=0 through the hand-off: got [$OUT]" ;;
+esac
+
 run no --channel dev
-if [ "$OUT" = HANDLE_UPGRADE ]; then
-    pass "a tarball without setup.sh is installed by the running script"
+want=$(printf 'PREFLIGHT\nHANDLE_UPGRADE')
+if [ "$OUT" = "$want" ]; then
+    pass "a tarball without setup.sh is installed by the running script, after the kernel preflight"
 else
     fail "no packaged setup.sh: got [$OUT]"
 fi

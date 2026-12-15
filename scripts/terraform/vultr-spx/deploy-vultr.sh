@@ -211,16 +211,17 @@ wait_host() {
 
 install_spinifex() {
     log "installing Spinifex"
+    # This path uses --nat-uplink, which needs no br-wan, so the installer leaves the NIC alone.
     if [ -n "$DISTRO" ]; then
         scp -q -i "$SSH_KEY" -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" \
             "$DISTRO" "$SPINIFEX_SRC/scripts/setup.sh" "root@$IP:/tmp/" || die "copy to $IP failed"
-        on "INSTALL_SPINIFEX_TARBALL=/tmp/$(basename "$DISTRO") bash /tmp/setup.sh >/root/setup.log 2>&1" ||
+        on "INSTALL_SPINIFEX_BRIDGE=0 INSTALL_SPINIFEX_TARBALL=/tmp/$(basename "$DISTRO") bash /tmp/setup.sh >/root/setup.log 2>&1" ||
             die "setup.sh failed; see /root/setup.log on $IP"
         # A tarball built by build-install-artifacts.sh ships setup.sh beside it
         # rather than in it, and the later steps run the installed copy.
         on 'test -x /usr/local/share/spinifex/setup.sh || install -D -m 0755 /tmp/setup.sh /usr/local/share/spinifex/setup.sh'
     else
-        on "curl -fsSL -o /root/install.sh https://install.mulgadc.com && bash /root/install.sh --channel $CHANNEL >/root/setup.log 2>&1" ||
+        on "curl -fsSL -o /root/install.sh https://install.mulgadc.com && INSTALL_SPINIFEX_BRIDGE=0 bash /root/install.sh --channel $CHANNEL >/root/setup.log 2>&1" ||
             die "install failed; see /root/setup.log on $IP"
     fi
 }

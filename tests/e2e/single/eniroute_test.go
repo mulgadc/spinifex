@@ -19,9 +19,6 @@ const (
 	eniRoutePubCIDR    = "10.98.1.0/24"
 	eniRoutePrivCIDR   = "10.98.2.0/24"
 	eniRouteInsideCIDR = "10.98.3.0/24"
-	// eniRouteForgedSrc is an address in the appliance subnet that no
-	// interface holds; the private guest sends from it.
-	eniRouteForgedSrc = "10.98.1.250"
 	eniRouteProbeDst  = "8.8.8.8"
 	// eniRouteConverge bounds how long a route or attribute change takes to
 	// reach the datapath.
@@ -219,18 +216,25 @@ func runENIRoute(t *testing.T, fix *Fixture) {
 		}, eniRouteConverge, 5*time.Second)
 	})
 
+	// The private guest forges the inside interface's address, which the default
+	// group admits by its self-reference and the VPC CIDR rule. No ACL refuses it,
+	// so only the address lock on the sender's port can drop it.
 	t.Run("ForgedSourceDropped", func(t *testing.T) {
-		add := fmt.Sprintf("sudo ip addr replace %s/32 dev $(ip -4 route show default | awk '{print $5; exit}') && echo forged-ok", eniRouteForgedSrc)
+		dev := "$(ip -4 route show default | awk '{print $5; exit}')"
+		add := fmt.Sprintf("sudo ip addr replace %s/32 dev %s && echo forged-ok", insideIP, dev)
 		out, err := harness.GuestExecViaBastion(bastion, privIP, add, 30*time.Second)
 		require.NoErrorf(t, err, "add the forged address on the private instance: %s", out)
 		require.Contains(t, out, "forged-ok")
+		t.Cleanup(func() {
+			_, _ = harness.GuestExecViaBastion(bastion, privIP, fmt.Sprintf("sudo ip addr del %s/32 dev %s", insideIP, dev), 30*time.Second)
+		})
 		send := func(src string) func() {
 			return func() { _, _ = vpceTCPProbe(bastion, privIP, src, appliancePriv, 22) }
 		}
 		filter := func(src string) string { return fmt.Sprintf("tcp dst port 22 and src %s", src) }
 		require.True(t, capture(primaryIF, filter(privIP), send(privIP)), "control: a packet from the private instance's own address must reach the appliance")
-		require.False(t, capture(primaryIF, filter(eniRouteForgedSrc), send(eniRouteForgedSrc)),
-			"a packet from %s, an address the sender does not hold, must not leave a port with the check enabled", eniRouteForgedSrc)
+		require.False(t, capture(primaryIF, filter(insideIP), send(insideIP)),
+			"a packet from %s, a member of the default group that the sender does not hold, must not leave a port with the check enabled", insideIP)
 	})
 
 	t.Run("DeleteRoute", func(t *testing.T) {

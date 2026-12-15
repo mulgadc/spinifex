@@ -48,7 +48,9 @@ func TestInterfaceRouteDrainReturnsEachCountError(t *testing.T) {
 	t.Parallel()
 	boom := errors.New("boom")
 	failed := func(context.Context) (int, error) { return 0, boom }
-	failedRows := func(context.Context) (projection.EndpointProxyStatus, error) { return projection.EndpointProxyStatus{}, boom }
+	failedRows := func(context.Context) (projection.EndpointProxyStatus, error) {
+		return projection.EndpointProxyStatus{}, boom
+	}
 	for name, d := range map[string]*interfaceRouteDrain{
 		"count interface routes":                   {routes: failed, disabled: counted(0), rows: nbRows(0, 0, 0)},
 		"count disabled source/destination checks": {routes: counted(0), disabled: failed, rows: nbRows(0, 0, 0)},

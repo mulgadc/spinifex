@@ -13,6 +13,7 @@ import (
 // the pass with that intent once resume closes.
 type pausedPass struct {
 	Reconciler
+
 	loaded chan IntentState
 	resume chan struct{}
 }

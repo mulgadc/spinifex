@@ -1,3 +1,4 @@
+import type { GuardrailStatus } from "@aws-sdk/client-bedrock"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useNavigate } from "@tanstack/react-router"
 import { Plus, Trash2 } from "lucide-react"
@@ -57,7 +58,12 @@ type GuardrailFormPageProps =
       defaultValues: GuardrailFormData
       onClose: (guardrailId?: string) => void
     }
-  | { mode: "edit"; guardrailId: string; defaultValues: GuardrailFormData }
+  | {
+      mode: "edit"
+      guardrailId: string
+      defaultValues: GuardrailFormData
+      status?: GuardrailStatus
+    }
 
 interface SectionProps {
   control: Control<GuardrailFormData>
@@ -381,6 +387,15 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
   }
 
   const mutation = mode === "create" ? createGuardrail : updateGuardrail
+  // The form cannot show unsupported settings, and an update replaces the
+  // whole draft, so saving a FAILED draft drops them.
+  const replacesFailedDraft = mode === "edit" && props.status === "FAILED"
+  let submitLabel = "Save Changes"
+  if (mode === "create") {
+    submitLabel = "Create Guardrail"
+  } else if (replacesFailedDraft) {
+    submitLabel = "Replace Draft Configuration"
+  }
   const sectionProps: SectionProps = { control, errors, register }
 
   const form = (
@@ -497,7 +512,7 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
             void handleCancel()
           }}
           pendingLabel={mode === "create" ? "Creating…" : "Saving…"}
-          submitLabel={mode === "create" ? "Create Guardrail" : "Save Changes"}
+          submitLabel={submitLabel}
         />
       </FormLock>
     </form>
@@ -516,7 +531,25 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
         Back to guardrail
       </BackLink>
       <PageHeading title="Edit Guardrail" />
-      <div className="max-w-4xl">{form}</div>
+      <div className="max-w-4xl">
+        {replacesFailedDraft && (
+          <div
+            className="mb-6 rounded-md border border-warning-border bg-warning-subtle p-3 text-sm"
+            role="alert"
+          >
+            <p className="font-medium">
+              This draft has settings that the console cannot show
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              The draft status is FAILED because it has settings that guardrails
+              do not support. The form shows only the supported settings. When
+              you save, the settings on this page replace the full draft
+              configuration, and the other settings are removed.
+            </p>
+          </div>
+        )}
+        {form}
+      </div>
     </>
   )
 }

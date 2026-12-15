@@ -1,4 +1,8 @@
-import { CreateGuardrailCommand } from "@aws-sdk/client-bedrock"
+import {
+  CreateGuardrailCommand,
+  type GuardrailStatus,
+  UpdateGuardrailCommand,
+} from "@aws-sdk/client-bedrock"
 import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
@@ -71,12 +75,13 @@ const EDIT_DEFAULTS: GuardrailFormData = {
   blockedOutputsMessaging: "Blocked output.",
 }
 
-function renderEdit() {
+function renderEdit(status?: GuardrailStatus) {
   return renderWithClient(
     <GuardrailFormPage
       defaultValues={EDIT_DEFAULTS}
       guardrailId="gr-1"
       mode="edit"
+      status={status}
     />,
     createTestQueryClient(),
   )
@@ -121,6 +126,7 @@ describe("GuardrailFormPage create mode", () => {
     expect(
       screen.getByRole("button", { name: "Create Guardrail" }),
     ).toBeInTheDocument()
+    expect(screen.queryByRole("alert")).toBeNull()
   })
 
   it("shows the supported filters and hides the unsupported ones", () => {
@@ -282,6 +288,50 @@ describe("GuardrailFormPage edit mode", () => {
     expect(input.wordPolicyConfig).toStrictEqual({
       wordsConfig: [{ text: "otherword" }],
     })
+    expectOnlySupportedSettingsSent()
+  })
+
+  it("keeps the Save Changes action without a notice for a ready draft", () => {
+    renderEdit("READY")
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(
+      screen.getByRole("button", { name: "Save Changes" }),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: "Replace Draft Configuration" }),
+    ).toBeNull()
+  })
+
+  it("explains that saving a failed draft replaces it, and sends the displayed settings only on save", async () => {
+    const user = userEvent.setup()
+    renderEdit("FAILED")
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /the settings on this page replace the full draft configuration/,
+    )
+    expect(screen.queryByRole("button", { name: "Save Changes" })).toBeNull()
+    expectNoUnsupportedControls()
+    expect(mockSend).not.toHaveBeenCalled()
+
+    await user.click(
+      screen.getByRole("button", { name: "Replace Draft Configuration" }),
+    )
+
+    await waitFor(() => {
+      expect(mockNavigate).toHaveBeenCalledWith({
+        params: { guardrailId: "gr-1" },
+        to: "/bedrock/list-guardrails/$guardrailId",
+      })
+    })
+    const command = mockSend.mock.calls
+      .map((call): unknown => call[0])
+      .findLast(
+        (sent): sent is UpdateGuardrailCommand =>
+          sent instanceof UpdateGuardrailCommand,
+      )
+    expect(command?.input.guardrailIdentifier).toBe("gr-1")
+    expect(command?.input.name).toBe("content-safety")
+    expect(command?.input.blockedInputMessaging).toBe("Blocked input.")
     expectOnlySupportedSettingsSent()
   })
 

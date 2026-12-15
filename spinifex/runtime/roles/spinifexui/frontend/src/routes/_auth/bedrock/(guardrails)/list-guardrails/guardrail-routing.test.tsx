@@ -81,12 +81,12 @@ const GUARDRAIL = {
   updatedAt: new Date("2026-01-02T00:00:00Z"),
 } satisfies GetGuardrailCommandOutput
 
-function seedSend() {
+function seedSend(guardrail: GetGuardrailCommandOutput = GUARDRAIL) {
   mockBedrockSend.mockImplementation(
     async (command: { constructor: { name: string } }) => {
       switch (command.constructor.name) {
         case "GetGuardrailCommand": {
-          return GUARDRAIL
+          return guardrail
         }
 
         case "ListGuardrailsCommand": {
@@ -162,5 +162,18 @@ describe("guardrail detail/edit route nesting", () => {
     await expect(
       screen.findByRole("button", { name: "Save Changes" }),
     ).resolves.toBeInTheDocument()
+    expect(screen.queryByRole("alert")).toBeNull()
+  })
+
+  it("passes a FAILED draft's status to the edit form", async () => {
+    seedSend({ ...GUARDRAIL, status: "FAILED" })
+    renderAppAt(`/bedrock/list-guardrails/${GUARDRAIL_ID}/edit`)
+
+    await expect(
+      screen.findByRole("button", { name: "Replace Draft Configuration" }),
+    ).resolves.toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /replace the full draft configuration/,
+    )
   })
 })

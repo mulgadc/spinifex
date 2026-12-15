@@ -70,6 +70,13 @@ func runRestoredVolumeAttach(t *testing.T, fix *Fixture) {
 	require.NoError(t, err, "put restored head %s", key)
 	harness.Detail(t, "restored_head_epoch", strconv.FormatUint(restored, 10))
 
+	// Load advances the lease stream above the restored epoch, so the volume opens.
+	dir := t.TempDir()
+	filters := []string{"--exclude", "*", "--include", "*/" + volID}
+	harness.Step(t, "spx admin ebs dump and load %s", volID)
+	t.Logf("dump:\n%s", harness.SpxRun(t, false, append([]string{"admin", "ebs", "dump", dir}, filters...)...))
+	t.Logf("load:\n%s", harness.SpxRun(t, false, append([]string{"admin", "ebs", "load", dir}, filters...)...))
+
 	harness.Step(t, "attach-volume %s -> %s (stopped)", volID, instanceID)
 	harness.AttachVolumeWait(t, fix.AWS, volID, instanceID, "/dev/sdh")
 

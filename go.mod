@@ -234,3 +234,5 @@ tool (
 	go.uber.org/nilaway/cmd/nilaway
 	golang.org/x/vuln/cmd/govulncheck
 )
+
+replace github.com/mulgadc/viperblock => ../viperblock-restore-merge

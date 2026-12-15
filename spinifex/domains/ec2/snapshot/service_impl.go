@@ -1359,6 +1359,13 @@ func (s *SnapshotServiceImpl) ensureSnapshotRef(ctx context.Context, volumeID, s
 	return nil
 }
 
+// EnsureSnapshotRef is ensureSnapshotRef on the index bucket kv, for a tool
+// that restores snapshot records without a snapshot service.
+func EnsureSnapshotRef(ctx context.Context, kv jetstream.KeyValue, volumeID, snapshotID string) error {
+	s := &SnapshotServiceImpl{snapRefs: kvstore.Over[[]string](nil, kv, snapshotRefsConfig())}
+	return s.ensureSnapshotRef(ctx, volumeID, snapshotID)
+}
+
 // removeSnapshotRefForCleanup removes a reference with a bounded context that
 // survives request cancellation after the snapshot operation has committed.
 func (s *SnapshotServiceImpl) removeSnapshotRefForCleanup(ctx context.Context, volumeID, snapshotID string) error {

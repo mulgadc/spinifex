@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ebsmetadata "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
@@ -49,14 +50,17 @@ type AccountReader interface {
 
 var _ AccountReader = (*iamdomain.IAMServiceImpl)(nil)
 
-// Cluster is what a dump reads. Objects reads the bucket as the system
-// account.
+// Cluster is what a dump reads and a load reads and writes. Objects uses the
+// bucket as the system account. Only a load uses JS and Hold.
 type Cluster struct {
 	Objects  objectstore.ObjectStore
 	Bucket   string
 	Chain    ChainReader
 	Markers  OpenMarkers
 	Accounts AccountReader
+	JS       jetstream.JetStream
+	// Hold takes a volume's lease, as HoldVolumeLease does.
+	Hold func(ctx context.Context, volumeID string) (Hold, error)
 }
 
 // DumpOptions controls a dump.

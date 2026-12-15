@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -249,16 +250,14 @@ func (l *loader) selectVolumes(filter *s3dump.Filter) error {
 		t.record = o
 	}
 	for key, o := range records {
-		if volumeRecords[key] {
+		if volumeRecords[key] || !depSet[strings.TrimSuffix(path.Base(key), ".json")] {
 			continue
 		}
 		s, err := l.readSnapshotRecord(o)
 		if err != nil {
 			return err
 		}
-		if depSet[s.id] {
-			l.snapshots = append(l.snapshots, s)
-		}
+		l.snapshots = append(l.snapshots, s)
 	}
 	slices.SortFunc(l.snapshots, func(a, b snapshotRecord) int { return strings.Compare(a.id, b.id) })
 	return nil

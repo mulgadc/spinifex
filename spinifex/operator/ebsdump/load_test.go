@@ -497,6 +497,32 @@ func TestLoad_RefusesABackedUpRecordThatIsNotClosed(t *testing.T) {
 	assert.Empty(t, lf.dst.written())
 }
 
+// A damaged snapshot record outside the selected dependencies does not stop
+// a filtered load.
+func TestLoad_FilteredLoadSkipsAnUnrelatedSnapshotRecord(t *testing.T) {
+	lf := newLoadFixture(t)
+	lf.seedClone(t)
+	lf.mustDump(t)
+	lf.onEmptyTarget()
+	b := requireLoadable(t, lf.dir)
+	key, err := ebsmetadata.SnapshotKey(testAccount, "snap-a")
+	require.NoError(t, err)
+	for _, o := range b.Manifest.Objects {
+		if o.Key == key {
+			require.NoError(t, os.Remove(b.BlobPath(o.SHA256)))
+		}
+	}
+
+	_, err = lf.load(t, func(o *LoadOptions) {
+		o.Filters = []s3dump.FilterRule{{Action: s3dump.FilterExclude, Pattern: "*"}, {Action: s3dump.FilterInclude, Pattern: testAccount + "/vol-a"}}
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "chunk of vol-a", body(t, lf.dst, "vol-a/"+chunkA1))
+
+	_, err = lf.load(t, nil)
+	require.ErrorContains(t, err, key, "a load that needs the snapshot record must refuse its damaged blob")
+}
+
 func TestLoad_RefusesAnEncryptedVolumeWithAnotherKey(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.key = newMasterKey(t)

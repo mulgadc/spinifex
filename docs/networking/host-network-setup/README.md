@@ -226,7 +226,7 @@ sudo systemd-run --wait --unit=br-wan-apply /bin/sh -c \
   'ifdown eno1; mv /etc/network/interfaces.new /etc/network/interfaces; ifup eno1; ifup br-wan'
 ```
 
-Restore command for the revert timer: `ifdown br-wan; cp /root/interfaces.bak /etc/network/interfaces; ifup eno1`.
+Restore command for the revert timer: `ifdown br-wan; ifdown eno1; ip link del br-wan; cp /root/interfaces.bak /etc/network/interfaces; ifup eno1`. Take `eno1` down before the old file comes back: if ifupdown still records `eno1` as configured, `ifup eno1` does nothing and the NIC stays without an address.
 
 #### systemd-networkd
 

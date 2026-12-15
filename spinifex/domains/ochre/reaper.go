@@ -21,7 +21,7 @@ const (
 	reaperLeaseTTL        = 60 * time.Second
 	defaultReaperInterval = 30 * time.Second
 	defaultIdleTTL        = 15 * time.Minute // How long an endpoint must have been idle before its GPU is taken back.
-	maxScrapeFailures     = 5                // How many consecutive failed scrapes mean the serving process is wedged rather than briefly busy.
+	maxScrapeFailures     = 5                // Consecutive failed observations after which an unreachable endpoint is logged for owner action.
 	defaultScrapeTimeout  = 5 * time.Second  // Per-scrape budget.
 )
 
@@ -176,12 +176,12 @@ func (r *Reaper) sweepEndpoint(ctx context.Context, rec EndpointRecord, lost <-c
 	// A bundle with no vLLM member exposes no load metrics to reclaim on, so
 	// it is kept warm and only liveness-probed rather than idle-scraped.
 	if !reaperScrapesMetrics(rec) {
-		return r.sweepLiveness(scrapeCtx, rec, lost)
+		return r.sweepLiveness(scrapeCtx, rec)
 	}
 
 	sample, err := scrapeMetrics(scrapeCtx, r.svc.httpClient(), rec.BaseURL)
 	if err != nil {
-		return r.recordScrapeFailure(ctx, rec, err, lost)
+		return r.recordScrapeFailure(ctx, rec, err)
 	}
 
 	now := time.Now().UTC()
@@ -205,14 +205,12 @@ func (r *Reaper) sweepEndpoint(ctx context.Context, rec EndpointRecord, lost <-c
 	return r.persistObservation(ctx, rec, updated)
 }
 
-// sweepLiveness keeps a service-only bundle (embed/rerank, no generative
-// member) up without idle-reclaim: it probes /health and only escalates a
-// persistently unreachable, unpinned endpoint. A healthy probe refreshes the
-// warm clock; there is deliberately no scale-to-zero for a bundle whose whole
-// purpose is to stay warm on the retrieval hot path.
-func (r *Reaper) sweepLiveness(ctx context.Context, rec EndpointRecord, lost <-chan struct{}) error {
+// sweepLiveness probes a service-only bundle's /health and records the result.
+// A healthy probe refreshes the warm clock; such a bundle stays warm on the
+// retrieval hot path, so it is never idle-reclaimed.
+func (r *Reaper) sweepLiveness(ctx context.Context, rec EndpointRecord) error {
 	if !probeOnce(ctx, r.svc.httpClient(), rec.BaseURL+"/health") {
-		return r.recordScrapeFailure(ctx, rec, fmt.Errorf("liveness probe of %s/health failed", rec.BaseURL), lost)
+		return r.recordScrapeFailure(ctx, rec, fmt.Errorf("liveness probe of %s/health failed", rec.BaseURL))
 	}
 	updated := rec
 	updated.ScrapeFailures = 0
@@ -233,48 +231,23 @@ func (r *Reaper) shouldReap(rec EndpointRecord, now time.Time) bool {
 	return now.Sub(rec.LastActive()) >= ttl && now.Sub(rec.ReadyAt) >= ttl
 }
 
-// recordScrapeFailure counts an unknown sample and escalates a persistently
-// unreachable endpoint to terminate-and-relaunch. Never treats the failure as
-// idleness: a wedged VM must not be mistaken for a quiet one.
-func (r *Reaper) recordScrapeFailure(ctx context.Context, rec EndpointRecord, cause error, lost <-chan struct{}) error {
+// recordScrapeFailure counts an unknown sample and keeps the endpoint. A VM
+// that has run is never torn down for being unreachable, and a failure is
+// never treated as idleness: a wedged VM must not be mistaken for a quiet one.
+func (r *Reaper) recordScrapeFailure(ctx context.Context, rec EndpointRecord, cause error) error {
 	updated := rec
 	updated.ScrapeFailures = rec.ScrapeFailures + 1
 
-	// A pinned endpoint is operator- or commitment-managed: the reaper never
-	// tears it down, exactly as shouldReap never idle-reclaims one. Keep
-	// counting and logging so the failure stays visible, but never escalate.
-	if rec.Pinned {
-		slog.WarnContext(ctx, "bedrock reaper: scrape failed for a pinned endpoint; not reaping",
-			"model", rec.ModelID, "instanceId", rec.InstanceID,
+	if updated.ScrapeFailures == maxScrapeFailures {
+		slog.ErrorContext(ctx, "bedrock reaper: endpoint unreachable; keeping its VM for owner action",
+			"model", rec.ModelID, "instanceId", rec.InstanceID, "pinned", rec.Pinned,
 			"consecutiveFailures", updated.ScrapeFailures, "err", cause)
-		return r.persistObservation(ctx, rec, updated)
-	}
-
-	if updated.ScrapeFailures < maxScrapeFailures {
-		slog.WarnContext(ctx, "bedrock reaper: metrics scrape failed",
-			"model", rec.ModelID, "instanceId", rec.InstanceID,
+	} else {
+		slog.WarnContext(ctx, "bedrock reaper: endpoint observation failed",
+			"model", rec.ModelID, "instanceId", rec.InstanceID, "pinned", rec.Pinned,
 			"consecutiveFailures", updated.ScrapeFailures, "err", cause)
-		return r.persistObservation(ctx, rec, updated)
 	}
-
-	slog.ErrorContext(ctx, "bedrock reaper: endpoint unreachable; terminating and relaunching",
-		"model", rec.ModelID, "instanceId", rec.InstanceID,
-		"consecutiveFailures", updated.ScrapeFailures, "err", cause)
-	reclaimed, err := r.reclaim(ctx, rec, lost)
-	if err != nil {
-		return fmt.Errorf("terminate unreachable endpoint: %w", err)
-	}
-	if !reclaimed || !leading(lost) {
-		return nil
-	}
-	// A relaunch that cannot be admitted (the device did not come back, or
-	// another model took it) is not a sweep failure: the endpoint is gone, which
-	// was the point, and the next invoke will ask for it again.
-	if _, err := r.svc.Ensure(ctx, &EnsureEndpointInput{ModelID: rec.ModelID}, awsidentifiers.GlobalAccountID); err != nil {
-		slog.WarnContext(ctx, "bedrock reaper: relaunch of an unreachable endpoint was refused",
-			"model", rec.ModelID, "err", err)
-	}
-	return nil
+	return r.persistObservation(ctx, rec, updated)
 }
 
 // reclaim tears rec down if it is still the record this sweep read and lost

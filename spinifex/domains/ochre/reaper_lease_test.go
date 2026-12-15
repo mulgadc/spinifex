@@ -94,26 +94,6 @@ func TestReaper_ADR0003S7_IdleReclaimStopsWhenTheLeaseIsLostMidSweep(t *testing.
 	assert.NotContains(t, f.harness.launcher.terminations(), rec.InstanceID)
 }
 
-// ADR-0003:S7 invariant for the unreachable path: the escalating scrape
-// failure of a sweep that lost the lease neither terminates nor relaunches.
-func TestReaper_ADR0003S7_UnreachableEscalationStopsWhenTheLeaseIsLostMidSweep(t *testing.T) {
-	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
-	rec := f.ready(t)
-	f.transport.breakScrapes()
-	for range maxScrapeFailures - 1 {
-		require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
-	}
-
-	f.sweepAcrossALeaseLoss(t)
-	f.svc.WaitLaunches()
-
-	_, found := f.current(t)
-	assert.True(t, found, "a sweep that lost the lease must not terminate an unreachable endpoint")
-	assert.NotContains(t, f.harness.launcher.terminations(), rec.InstanceID)
-	assert.EqualValues(t, 1, f.harness.launcher.launchCount.Load(), "a sweep that lost the lease must not relaunch")
-}
-
 // replace deletes the endpoint and launches it again, returning the old and
 // new records, which a launch numbers with the same generation.
 func (f *reaperFixture) replace(t *testing.T) (old, replacement EndpointRecord) {

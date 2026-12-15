@@ -25,10 +25,11 @@ import (
 // readiness probe on /v1/models and the reaper's scrape on /metrics. One
 // transport serves both because the Service uses one HTTP client for both.
 type vllmTransport struct {
-	mu      sync.Mutex
-	body    string
-	fail    bool
-	scrapes int
+	mu         sync.Mutex
+	body       string
+	fail       bool
+	failHealth bool
+	scrapes    int
 }
 
 func (v *vllmTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -44,6 +45,9 @@ func (v *vllmTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			Body:       io.NopCloser(strings.NewReader(v.body)),
 			Header:     make(http.Header),
 		}, nil
+	}
+	if v.failHealth && strings.HasSuffix(req.URL.Path, "/health") {
+		return nil, errors.New("connection refused")
 	}
 	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
 }
@@ -61,6 +65,12 @@ func (v *vllmTransport) breakScrapes() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.fail = true
+}
+
+func (v *vllmTransport) setHealthFailing(failing bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.failHealth = failing
 }
 
 func (v *vllmTransport) scrapeCount() int {
@@ -285,28 +295,84 @@ func TestReaper_AdvancedCounterCountsAsActivity(t *testing.T) {
 	assert.False(t, found)
 }
 
-func TestReaper_ScrapeFailuresEscalateToRelaunch(t *testing.T) {
+// repeatedFailedSweeps is past the count at which the reaper once escalated.
+const repeatedFailedSweeps = maxScrapeFailures + 2
+
+// TestReaper_ADR0003S7_RepeatedFailedScrapesRetainGenerativeEndpoint: a VM
+// that has run is kept through any number of failed scrapes while the reaper
+// leads. The count is persisted and nothing is terminated or replaced.
+func TestReaper_ADR0003S7_RepeatedFailedScrapesRetainGenerativeEndpoint(t *testing.T) {
 	t.Parallel()
 	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
 	rec := f.ready(t)
+	lead(t, f.reaper)
 	f.transport.breakScrapes()
 
-	for range maxScrapeFailures - 1 {
-		require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
+	for i := 1; i <= repeatedFailedSweeps; i++ {
+		f.reaper.tick(t.Context())
+		f.svc.WaitLaunches()
 		got, found := f.current(t)
-		require.True(t, found, "an unreachable endpoint is unknown, never idle")
-		assert.Empty(t, f.harness.launcher.terminated)
-		assert.Positive(t, got.ScrapeFailures)
+		require.True(t, found, "sweep %d removed the endpoint", i)
+		assert.Equal(t, StateReady, got.State)
+		assert.Equal(t, rec.InstanceID, got.InstanceID)
+		assert.Equal(t, i, got.ScrapeFailures, "sweep %d must persist the failure count", i)
 	}
+	assertNothingTornDown(t, f.harness)
+	assert.EqualValues(t, 1, f.harness.launcher.launchCount.Load(), "no replacement launch")
 
-	// The escalating sweep tears the wedged VM down and asks for it back.
 	f.transport.serve(0, 0, 0)
-	f.transport.breakScrapes()
-	require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
-	f.svc.WaitLaunches()
+	f.reaper.tick(t.Context())
+	got, found := f.current(t)
+	require.True(t, found)
+	assert.Zero(t, got.ScrapeFailures, "a healthy sample clears the count")
+	assert.Equal(t, rec.InstanceID, got.InstanceID)
+	assert.Empty(t, f.harness.launcher.terminations())
+}
 
-	assert.Contains(t, f.harness.launcher.terminated, rec.InstanceID)
-	assert.EqualValues(t, 2, f.harness.launcher.launchCount.Load(), "the endpoint must be relaunched, not just removed")
+// TestReaper_ADR0003S7_RepeatedFailedHealthProbesRetainServiceOnlyEndpoint is
+// the same invariant for a service-only group, which is health-probed.
+func TestReaper_ADR0003S7_RepeatedFailedHealthProbesRetainServiceOnlyEndpoint(t *testing.T) {
+	t.Parallel()
+	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
+	const embedModelID = "embed-only-bundle"
+	key := resolveKey(awsidentifiers.GlobalAccountID, embedModelID)
+	rec := EndpointRecord{
+		AccountID:  awsidentifiers.GlobalAccountID,
+		ModelID:    embedModelID,
+		State:      StateReady,
+		InstanceID: "i-embed",
+		ENIID:      "eni-embed",
+		BaseURL:    "http://10.0.0.1:8001",
+		PrivateIP:  "10.0.0.1",
+		Members:    map[string]MemberEndpoint{embedModelID: {Port: 8001, Family: FamilyTEI, WeightsVolumeID: "vol-embed"}},
+		ReadyAt:    time.Now().Add(-time.Hour),
+		Generation: 1,
+	}
+	_, err := f.store.Create(t.Context(), key, &rec)
+	require.NoError(t, err)
+	lead(t, f.reaper)
+	f.transport.setHealthFailing(true)
+
+	for i := 1; i <= repeatedFailedSweeps; i++ {
+		f.reaper.tick(t.Context())
+		f.svc.WaitLaunches()
+		got, found, err := f.store.get(t.Context(), key)
+		require.NoError(t, err)
+		require.True(t, found, "sweep %d removed the endpoint", i)
+		assert.Equal(t, StateReady, got.State)
+		assert.Equal(t, "i-embed", got.InstanceID)
+		assert.Equal(t, i, got.ScrapeFailures, "sweep %d must persist the failure count", i)
+	}
+	assertNothingTornDown(t, f.harness)
+	assert.Zero(t, f.harness.launcher.launchCount.Load(), "no replacement launch")
+
+	f.transport.setHealthFailing(false)
+	f.reaper.tick(t.Context())
+	got, found, err := f.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Zero(t, got.ScrapeFailures, "a healthy probe clears the count")
+	assert.Empty(t, f.harness.launcher.terminations())
 }
 
 // A pinned endpoint is operator/commitment-managed: a persistent scrape

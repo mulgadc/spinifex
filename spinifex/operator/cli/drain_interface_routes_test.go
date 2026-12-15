@@ -16,12 +16,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Verifies: ADR-0006:S5.
 func TestInterfaceRouteDrainFailsBeforeConnect(t *testing.T) {
 	t.Parallel()
 	_, err := (&interfaceRouteDrain{}).check(t.Context())
 	require.Error(t, err)
 }
 
+// Verifies: ADR-0006:S5.
 func TestInterfaceRouteDrainSumsAndNamesEachCount(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
@@ -44,6 +46,7 @@ func TestInterfaceRouteDrainSumsAndNamesEachCount(t *testing.T) {
 }
 
 // A count that cannot be read must fail the drain, never read as zero.
+// Verifies: ADR-0006:S5.
 func TestInterfaceRouteDrainReturnsEachCountError(t *testing.T) {
 	t.Parallel()
 	boom := errors.New("boom")
@@ -63,9 +66,9 @@ func TestInterfaceRouteDrainReturnsEachCountError(t *testing.T) {
 	}
 }
 
-// Against the stored records: a route naming an interface and an interface
-// with the check false each count; other routes, an explicit true and an
-// absent field do not.
+// A stored route naming an interface and an interface with the check false
+// each count; other routes, an explicit true and an absent field do not.
+// Verifies: ADR-0006:S5.
 func TestInterfaceRouteDrainCountsStoredRecords(t *testing.T) {
 	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
@@ -87,7 +90,7 @@ func TestInterfaceRouteDrainCountsStoredRecords(t *testing.T) {
 }
 
 // A formation that never created the buckets has nothing to drain, and the
-// drain must not create them.
+// drain must not create them. Verifies: ADR-0006:S5.
 func TestInterfaceRouteDrainMissingBucketsAreEmpty(t *testing.T) {
 	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
@@ -108,7 +111,7 @@ func nbRows(routes, guards, relaxed int) func(context.Context) (projection.Endpo
 }
 
 // Rows that outlive their records still block the rollback, and the operator
-// is told to run it again rather than to delete anything.
+// is told to run it again rather than to delete anything. Verifies: ADR-0006:S5.
 func TestInterfaceRouteDrainBlocksOnRowsWithoutRecords(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
@@ -122,6 +125,7 @@ func TestInterfaceRouteDrainBlocksOnRowsWithoutRecords(t *testing.T) {
 
 // The first vpcd at the level answers for the cluster; a node that does not
 // answer or runs an older build is passed over, and no answer at all fails.
+// Verifies: ADR-0006:S5.
 func TestFirstVpcdCountPassesOverUnreadNodes(t *testing.T) {
 	t.Parallel()
 	replies := map[string]projection.EndpointProxyStatus{

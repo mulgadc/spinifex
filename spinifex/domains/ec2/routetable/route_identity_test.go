@@ -14,6 +14,7 @@ import (
 
 // A request that names two targets is refused before anything else is read,
 // with the message AWS gives for each operation, and nothing is stored.
+// Verifies: Q-96.
 func TestRouteWrites_RefuseTwoTargets(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
@@ -56,6 +57,7 @@ func createIGWRoute(svc *RouteTableServiceImpl, rtbID, dest string) error {
 
 // A destination with host bits set names the same route as its masked form,
 // on create, replace and delete, and the stored form is the masked one.
+// Verifies: Q-96.
 func TestRouteWrites_CanonicalDestination(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
@@ -86,7 +88,7 @@ func TestRouteWrites_CanonicalDestination(t *testing.T) {
 }
 
 // A route stored before destinations were masked is still found by its
-// masked form.
+// masked form. Verifies: Q-96.
 func TestRouteWrites_FindAStoredUnmaskedDestination(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
@@ -105,6 +107,7 @@ func TestRouteWrites_FindAStoredUnmaskedDestination(t *testing.T) {
 }
 
 // An IPv6 destination beside the IPv4 one is refused, not ignored.
+// Verifies: Q-96.
 func TestRouteWrites_RefuseTwoDestinations(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)

@@ -24,9 +24,9 @@ func (p *pausedPass) Reconcile(ctx context.Context, intent IntentState) error {
 	return p.Reconciler.Reconcile(ctx, intent)
 }
 
-// A pass that loaded an interface route before its record was deleted writes
-// the route's rows from that stale intent. The count is refused while that pass
-// runs and sees its rows after it, so no rollback finishes in between.
+// A pass that loaded a since-deleted interface route writes its rows; the count
+// is refused while that pass runs and sees the rows after it.
+// Verifies: ADR-0006:S5.
 func TestCountInterfaceRouteRows_FencesAPausedPass(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -77,6 +77,7 @@ func TestCountInterfaceRouteRows_FencesAPausedPass(t *testing.T) {
 }
 
 // Each kind of row is counted, and rows of other features are not.
+// Verifies: ADR-0006:S5.
 func TestCountInterfaceRouteRows_CountsEachKind(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

@@ -387,6 +387,7 @@ func TestEndpointLoop_OnlyTheDrainsRequestReadsACLs(t *testing.T) {
 
 // Only the drain's request counts interface-route rows. The count runs under
 // the reconcile lease, so a running pass refuses it, and the reply carries it.
+// Verifies: ADR-0006:S5.
 func TestEndpointLoop_DrainsRequestCountsInterfaceRoutesUnderTheLease(t *testing.T) {
 	_, nc, js := testutil.StartTestJetStream(t)
 	h := newLoopHarness(false)

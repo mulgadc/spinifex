@@ -494,6 +494,13 @@ printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) pass "a prefix route on br-wan with no stable IPv6 address restores the old config" ;; *) fail "no ipv6 address not caught: [$out]" ;; esac
 new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global tentative dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a tentative IPv6 address on br-wan does not pass the check" ;; *) fail "tentative address passed: [$out]" ;; esac
+new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/128 scope global dynamic noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) pass "a DHCPv6 address with no prefix route that is missing from br-wan restores the old config" ;; *) fail "dhcpv6 address loss not caught: [$out]" ;; esac

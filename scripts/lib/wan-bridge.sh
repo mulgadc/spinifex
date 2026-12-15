@@ -499,7 +499,7 @@ wb_write_scripts() {
             echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$dest\" {v=\"-\"; for(i=2;i<NF;i++) if(\$i==\"via\") v=\$(i+1); if(v==\"$via\") f=1} END{exit !f}' || return 1"
         done < "$dir/routes6"
         if [ -s "$dir/ipv6-stable" ]; then
-            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -v temporary | grep -q inet6 || return 1"
+            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -vE 'temporary|tentative|dadfailed' | grep -q inet6 || return 1"
         fi
         while read -r p6; do
             [ -n "$p6" ] || continue

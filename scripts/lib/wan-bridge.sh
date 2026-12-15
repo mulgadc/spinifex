@@ -249,6 +249,9 @@ wb_why_not() {
     if [ "$owner" = netplan ] && ! wb_netplan_dhcp_only "$nic"; then
         echo "netplan gives $nic a static config, which this installer does not move"; return 1
     fi
+    if [ "$owner" = ifupdown ] && awk -v nic="$nic" '$1=="iface" && $2==nic && $3=="inet6" {f=1} END {exit !f}' "$WB_ETC/network/interfaces" 2>/dev/null; then
+        echo "ifupdown gives $nic an inet6 config, which this installer does not move"; return 1
+    fi
     if [ "$owner" = ifupdown ]; then
         case "$(wb_ifupdown_method "$nic")" in
             dhcp|static) ;;
@@ -280,6 +283,12 @@ EOF
     if [ -n "$metric" ]; then
         printf '      dhcp4-overrides:\n        route-metric: %s\n' "$metric"
     fi
+    # The bridge takes over the IPv6 settings of the NIC, so DHCPv6 and RA still work.
+    local k v
+    for k in dhcp6 accept-ra; do
+        v=$(netplan get "ethernets.$nic.$k" 2>/dev/null)
+        case "$v" in true|false) printf '      %s: %s\n' "$k" "$v" ;; esac
+    done
 }
 
 # Rewrites an interfaces file: the NIC stanza becomes inet manual and its

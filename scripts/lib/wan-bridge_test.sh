@@ -430,6 +430,12 @@ case "$(why)" in *"static IPv6 address"*) pass "a static IPv6 address on the NIC
 new_case; nm_owner
 echo "2: eno1    inet6 2001:db8::99/64 scope global dynamic mngtmpaddr noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
 [ -z "$(why)" ] && pass "a SLAAC IPv6 address is not a reason to skip" || fail "slaac skipped: [$(why)]"
+new_case; echo true > "$FIX/netplan-eno1.dhcp6"; echo true > "$FIX/netplan-eno1.accept-ra"
+got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 | tail -2)
+[ "$got" = "$(printf '      dhcp6: true\n      accept-ra: true')" ] && pass "netplan: the bridge takes the NIC's dhcp6 and accept-ra" || fail "netplan ipv6 copy: [$got]"
+new_case
+printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet dhcp\niface eno1 inet6 auto\n' > "$ETC/network/interfaces"
+case "$(why)" in *"inet6 config"*) pass "ifupdown: an inet6 stanza on the NIC gives a skip" ;; *) fail "ifupdown inet6 not detected: [$(why)]" ;; esac
 new_case; nm_owner; good_after; touch "$FIX/reject-apply"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac

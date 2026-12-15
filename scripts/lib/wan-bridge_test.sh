@@ -466,15 +466,24 @@ printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet d
 case "$(why)" in *"inet6 config"*) pass "ifupdown: an inet6 stanza on the NIC gives a skip" ;; *) fail "ifupdown inet6 not detected: [$(why)]" ;; esac
 new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
 echo ::aa > "$FIX/nmcon-ipv6.token"; echo eui64 > "$FIX/nmcon-ipv6.addr-gen-mode"
 out=$(lib wan_bridge_run)
-case "$out" in *"old config is back"*) pass "an IPv6 address missing from br-wan restores the old config" ;; *) fail "ipv6 address loss not caught: [$out]" ;; esac
+case "$out" in *"old config is back"*) pass "an IPv6 prefix missing from br-wan restores the old config" ;; *) fail "ipv6 prefix loss not caught: [$out]" ;; esac
 grep -q "ipv6.token ::aa" "$FIX/calls" && grep -q "ipv6.addr-gen-mode eui64" "$FIX/calls" && pass "NetworkManager: the bridge takes the IPv6 token and addr-gen-mode" || fail "nm ipv6 token not copied"
 new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
-echo "9: br-wan    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
 out=$(lib wan_bridge_run)
-case "$out" in *"OK"*) pass "an IPv6 address that comes back on br-wan passes" ;; *) fail "ipv6 kept but failed: [$out]" ;; esac
+case "$out" in *"OK"*) pass "a new stable-privacy IPv6 address on the same prefix passes" ;; *) fail "same prefix, new address failed: [$out]" ;; esac
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a prefix route on br-wan with no stable IPv6 address restores the old config" ;; *) fail "no ipv6 address not caught: [$out]" ;; esac
 new_case; nm_owner; good_after
 printf 'fe80::/64 proto kernel metric 256 pref medium\n2001:db8:99::/48 via 2001:db8::1 proto static metric 100 pref medium\ndefault via fe80::1 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
 echo "2001:db8:99::/48 via 2001:db8::1" > "$FIX/nmcon-ipv6.routes"

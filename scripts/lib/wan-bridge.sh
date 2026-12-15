@@ -489,10 +489,13 @@ wb_write_scripts() {
             [ -n "$dest" ] || continue
             echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$dest\" {v=\"-\"; for(i=2;i<NF;i++) if(\$i==\"via\") v=\$(i+1); if(v==\"$via\") f=1} END{exit !f}' || return 1"
         done < "$dir/routes6"
-        while read -r a6; do
-            [ -n "$a6" ] || continue
-            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -qF ' $a6 ' || return 1"
-        done < "$dir/ipv6-addrs"
+        if [ -s "$dir/ipv6-prefixes" ]; then
+            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -v temporary | grep -q inet6 || return 1"
+        fi
+        while read -r p6; do
+            [ -n "$p6" ] || continue
+            echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$p6\" {f=1} END{exit !f}' || return 1"
+        done < "$dir/ipv6-prefixes"
         if [ "$probe" = yes ]; then
             echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
         fi
@@ -513,7 +516,8 @@ if [ \$ok = 1 ]; then
     exit 0
 fi
 log "$WB_BRIDGE check failed; restoring the old config"
-ip -4 -o addr show dev $WB_BRIDGE; ip -4 route get 1.1.1.1
+ip -4 -o addr show dev $WB_BRIDGE; ip -4 route get 1.1.1.1; ip -4 route show default
+ip -6 -o addr show dev $WB_BRIDGE scope global; ip -6 route show dev $WB_BRIDGE
 sh '$dir/restore.sh'
 # The revert timer stays armed until the old address and gateway are back.
 i=0
@@ -598,8 +602,13 @@ wan_bridge_run() {
     esac
     wb_routes "$nic" > "$dir/routes"
     wb_routes6 "$nic" > "$dir/routes6"
-    # Each stable IPv6 address must come back on the bridge; temporary ones rotate anyway.
-    ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-addrs"
+    # Static IPv6 hosts are skipped, so each address here is SLAAC or DHCPv6. Its value
+    # can change on the bridge (stable-privacy hashes the interface name); its prefix must not.
+    if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv temporary; then
+        ip -6 route show dev "$nic" 2>/dev/null | awk '$1 ~ /\// && $1 !~ /^fe80/ && / proto (ra|kernel) / {print $1}' | sort -u > "$dir/ipv6-prefixes"
+    else
+        : > "$dir/ipv6-prefixes"
+    fi
     wb_ssh_peers "$nic" > "$dir/ssh-peers"
     wb_write_scripts "$nic" "$owner" "$mac" "$dir" "$cidr" "$gw" "$probe" "$metric"
 

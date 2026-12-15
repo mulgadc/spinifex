@@ -77,7 +77,8 @@ func (m *ipamModel) allocate(t *rapid.T) {
 		return
 	}
 	if err != nil {
-		t.Fatalf("AllocateIP with %d free addresses: %v", len(m.free()), err)
+		t.Logf("AllocateIP error: %v", err)
+		t.Fatalf("AllocateIP with %d free addresses returned an error", len(m.free()))
 	}
 	if !slices.Contains(m.free(), ip) {
 		t.Fatalf("AllocateIP returned %s, which is not a free usable address of %s", ip, m.cidr)
@@ -116,18 +117,20 @@ func (m *ipamModel) Claim(t *rapid.T) {
 		ip, wantErr = u32Addr(m.network+m.size()-1), ErrIPOutOfRange
 	case "outside":
 		bit := rapid.IntRange(32-propPrefixBits, 31).Draw(t, "bit")
-		ip, wantErr = u32Addr(m.network^(1<<bit)), ErrIPOutOfRange
+		host := rapid.Uint32Range(4, m.size()-2).Draw(t, "host")
+		ip, wantErr = u32Addr(m.network^(1<<bit)+host), ErrIPOutOfRange
 	}
 
 	got, err := m.ipam.ClaimIP(m.ctx, m.subnet, m.cidr, purpose, owner, ip)
+	t.Logf("ClaimIP(%s) = %q, %v", ip, got, err)
 	if wantErr != nil {
 		if !errors.Is(err, wantErr) {
-			t.Fatalf("ClaimIP(%s) = %q, %v; want %v", ip, got, err, wantErr)
+			t.Fatalf("ClaimIP(%s) did not return %v", ip, wantErr)
 		}
 		return
 	}
 	if err != nil || got != ip {
-		t.Fatalf("ClaimIP(%s) of a free address = %q, %v; want %s, nil", ip, got, err, ip)
+		t.Fatalf("ClaimIP(%s) of a free address did not return it with a nil error", ip)
 	}
 	m.entries[ip] = IPEntry{IP: ip, Purpose: purpose, OwnerID: owner}
 }
@@ -142,8 +145,9 @@ func (m *ipamModel) Release(t *rapid.T) {
 
 	_, held := m.entries[ip]
 	err := m.ipam.ReleaseIP(m.ctx, m.subnet, ip)
+	t.Logf("ReleaseIP(%s) = %v", ip, err)
 	if held && err != nil {
-		t.Fatalf("ReleaseIP(%s) of an allocated address: %v", ip, err)
+		t.Fatalf("ReleaseIP(%s) of an allocated address returned an error", ip)
 	}
 	if !held && err == nil {
 		t.Fatalf("ReleaseIP(%s) of an address that is not allocated returned nil", ip)
@@ -156,19 +160,22 @@ func (m *ipamModel) RefuseLBVIP(t *rapid.T) {
 	if rapid.Bool().Draw(t, "claim") {
 		ip := rapid.SampledFrom(m.usable()).Draw(t, "ip")
 		if _, err := m.ipam.ClaimIP(m.ctx, m.subnet, m.cidr, PurposeLBVIP, owner, ip); !errors.Is(err, ErrPurposeReserved) {
-			t.Fatalf("ClaimIP with purpose %s: %v, want %v", PurposeLBVIP, err, ErrPurposeReserved)
+			t.Logf("ClaimIP error: %v", err)
+			t.Fatalf("ClaimIP with purpose %s did not return %v", PurposeLBVIP, ErrPurposeReserved)
 		}
 		return
 	}
 	if _, err := m.ipam.AllocateIP(m.ctx, m.subnet, m.cidr, PurposeLBVIP, owner); !errors.Is(err, ErrPurposeReserved) {
-		t.Fatalf("AllocateIP with purpose %s: %v, want %v", PurposeLBVIP, err, ErrPurposeReserved)
+		t.Logf("AllocateIP error: %v", err)
+		t.Fatalf("AllocateIP with purpose %s did not return %v", PurposeLBVIP, ErrPurposeReserved)
 	}
 }
 
 func (m *ipamModel) Check(t *rapid.T) {
 	got, err := m.ipam.AllocatedIPs(m.ctx, m.subnet)
 	if err != nil {
-		t.Fatalf("AllocatedIPs: %v", err)
+		t.Logf("AllocatedIPs error: %v", err)
+		t.Fatalf("AllocatedIPs returned an error")
 	}
 	usable := m.usable()
 	seen := make(map[string]bool, len(got))

@@ -186,6 +186,13 @@ func TestRestoredVolumeAttach(t *testing.T) {
 	runRestoredVolumeAttach(t, requireSingleNodeFixture(t))
 }
 
+// TestEBSLoadRestoresClobberedVolume dumps a volume, overwrites its data from
+// the guest, loads the dump back on the same node, and requires the guest to
+// read the dumped data.
+func TestEBSLoadRestoresClobberedVolume(t *testing.T) {
+	runEBSLoadRestoresClobberedVolume(t, requireSingleNodeFixture(t))
+}
+
 // TestAttachedENISurvivesTerminate terminates a test-owned guest with an
 // attached interface and requires the interface to survive. Sequential: it
 // consumes node capacity for its own guest.

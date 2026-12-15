@@ -151,7 +151,7 @@ func TestReconcileEndpointDemux_LeavesMatchingDemux(t *testing.T) {
 
 // A hot-plugged ENI in an endpoint subnet gets no demux, and one left on its
 // tap is removed, while the primary interface keeps its demux.
-// Verifies: Q-416
+// Verifies: Q-416.
 func TestReconcileEndpointDemux_HotENINotCaptured(t *testing.T) {
 	d := &fakeDemuxer{flows: map[string][]netip.AddrPort{"eni-hot-left": sortedEntries()}}
 	m := demuxManager(d, routed("subnet-0abc"))

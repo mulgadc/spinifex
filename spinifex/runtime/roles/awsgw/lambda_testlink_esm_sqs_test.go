@@ -380,7 +380,7 @@ func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
 	t.Logf("receives answered ServiceUnavailable after the stop: %d", unavailable)
 	require.Zero(t, seen[okID], "the handled message came back")
 
-	// The owner deletes its queue: the name is gone, and is held while recently deleted.
+	// The queue becomes absent from lookup immediately. Its name stays reserved.
 	_, err = producer.DeleteQueueWithContext(ctx, &sqs.DeleteQueueInput{QueueUrl: aws.String(url)})
 	require.NoError(t, err)
 	_, err = producer.GetQueueUrlWithContext(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String("in")})

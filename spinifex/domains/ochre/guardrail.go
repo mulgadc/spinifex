@@ -292,17 +292,18 @@ func guardrailViewToGetOutput(arn, id, status, version string, view guardrailVie
 	}
 }
 
-// CreateGuardrail validates the required messaging/name fields, mints a
-// GuardrailID + ARN, and writes the DRAFT with Status READY: v1's policies
-// (word/PII deterministic, content/topic/contextual-grounding scaffolded) all
-// compile synchronously, so there is no Creating->InService async transition
-// the way provisioned throughput has.
+// CreateGuardrail validates the required fields and refuses any setting the
+// filter engine cannot enforce, then writes the DRAFT with Status READY. It
+// does not check the embedder that topic evaluation uses at apply time.
 func CreateGuardrail(ctx context.Context, accountID string, store *GuardrailStore, input *bedrock.CreateGuardrailInput) (*bedrock.CreateGuardrailOutput, error) {
 	if input == nil || aws.StringValue(input.Name) == "" ||
 		aws.StringValue(input.BlockedInputMessaging) == "" || aws.StringValue(input.BlockedOutputsMessaging) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
 
+	if err := validateGuardrailExtras(input.KmsKeyId, input.Tags); err != nil {
+		return nil, err
+	}
 	id := uuid.NewV4().String()
 	arn := FormatGuardrailARN(store.region, accountID, id)
 	now := time.Now().UTC()
@@ -327,6 +328,9 @@ func CreateGuardrail(ctx context.Context, accountID string, store *GuardrailStor
 		},
 	}
 
+	if err := validateGuardrailView(rec.guardrailView); err != nil {
+		return nil, err
+	}
 	if err := store.put(ctx, rec); err != nil {
 		return nil, err
 	}
@@ -362,14 +366,14 @@ func GetGuardrail(ctx context.Context, accountID string, store *GuardrailStore, 
 
 	version := aws.StringValue(input.GuardrailVersion)
 	if version == "" || version == guardrailDraftVersion {
-		return guardrailViewToGetOutput(rec.ARN, id, rec.Status, guardrailDraftVersion, rec.guardrailView), nil
+		return guardrailViewToGetOutput(rec.ARN, id, guardrailViewStatus(rec.Status, rec.guardrailView), guardrailDraftVersion, rec.guardrailView), nil
 	}
 
 	snap, ok := rec.Versions[version]
 	if !ok {
 		return nil, errGuardrailNotFound(id, version)
 	}
-	return guardrailViewToGetOutput(rec.ARN, id, bedrock.GuardrailStatusReady, snap.Version, snap.guardrailView), nil
+	return guardrailViewToGetOutput(rec.ARN, id, guardrailViewStatus(bedrock.GuardrailStatusReady, snap.guardrailView), snap.Version, snap.guardrailView), nil
 }
 
 // ListGuardrails returns the DRAFT of each of the caller account's own
@@ -385,8 +389,11 @@ func ListGuardrails(ctx context.Context, accountID string, store *GuardrailStore
 	}
 
 	type entry struct {
-		key string
-		sum *bedrock.GuardrailSummary
+		key     string
+		rec     GuardrailRecord
+		status  string
+		version string
+		view    guardrailView
 	}
 	var entries []entry
 	if ident := aws.StringValue(input.GuardrailIdentifier); ident != "" {
@@ -401,13 +408,13 @@ func ListGuardrails(ctx context.Context, accountID string, store *GuardrailStore
 		if !found {
 			return nil, errGuardrailNotFound(id, "")
 		}
-		entries = append(entries, entry{key: guardrailVersionSortKey(0), sum: guardrailSummary(rec, rec.Status, guardrailDraftVersion, rec.guardrailView)})
+		entries = append(entries, entry{key: guardrailVersionSortKey(0), rec: rec, status: rec.Status, version: guardrailDraftVersion, view: rec.guardrailView})
 		for _, snap := range rec.Versions {
 			n, err := strconv.Atoi(snap.Version)
 			if err != nil {
 				return nil, err
 			}
-			entries = append(entries, entry{key: guardrailVersionSortKey(n), sum: guardrailSummary(rec, bedrock.GuardrailStatusReady, snap.Version, snap.guardrailView)})
+			entries = append(entries, entry{key: guardrailVersionSortKey(n), rec: rec, status: bedrock.GuardrailStatusReady, version: snap.Version, view: snap.guardrailView})
 		}
 	} else {
 		recs, err := store.store.List(ctx, accountID+"/")
@@ -415,14 +422,14 @@ func ListGuardrails(ctx context.Context, accountID string, store *GuardrailStore
 			return nil, err
 		}
 		for _, rec := range recs {
-			entries = append(entries, entry{key: timeSortKey(rec.CreatedAt, rec.GuardrailID, false), sum: guardrailSummary(rec, rec.Status, guardrailDraftVersion, rec.guardrailView)})
+			entries = append(entries, entry{key: timeSortKey(rec.CreatedAt, rec.GuardrailID, false), rec: rec, status: rec.Status, version: guardrailDraftVersion, view: rec.guardrailView})
 		}
 	}
 
 	page, next := paging.Page(entries, func(e entry) string { return e.key }, req)
 	summaries := make([]*bedrock.GuardrailSummary, 0, len(page))
 	for _, e := range page {
-		summaries = append(summaries, e.sum)
+		summaries = append(summaries, guardrailSummary(e.rec, guardrailViewStatus(e.status, e.view), e.version, e.view))
 	}
 	return &bedrock.ListGuardrailsOutput{Guardrails: summaries, NextToken: pageToken(next)}, nil
 }
@@ -455,6 +462,9 @@ func UpdateGuardrail(ctx context.Context, accountID string, store *GuardrailStor
 		aws.StringValue(input.BlockedInputMessaging) == "" || aws.StringValue(input.BlockedOutputsMessaging) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
+	if err := validateGuardrailExtras(input.KmsKeyId, nil); err != nil {
+		return nil, err
+	}
 	id, err := ResolveGuardrailID(aws.StringValue(input.GuardrailIdentifier), store.region, accountID)
 	if err != nil {
 		return nil, err
@@ -479,6 +489,9 @@ func UpdateGuardrail(ctx context.Context, accountID string, store *GuardrailStor
 	rec.TopicPolicy = input.TopicPolicyConfig
 	rec.ContextualGroundingPolicy = input.ContextualGroundingPolicyConfig
 	rec.UpdatedAt = time.Now().UTC()
+	if err := validateGuardrailView(rec.guardrailView); err != nil {
+		return nil, err
+	}
 
 	if err := store.update(ctx, key, rec, rev); err != nil {
 		return nil, err
@@ -556,6 +569,9 @@ func CreateGuardrailVersion(ctx context.Context, accountID string, store *Guardr
 		return nil, errGuardrailNotFound(id, "")
 	}
 
+	if err := validateGuardrailView(rec.guardrailView); err != nil {
+		return nil, err
+	}
 	rec.NextVersion++
 	version := strconv.Itoa(rec.NextVersion)
 	if rec.Versions == nil {

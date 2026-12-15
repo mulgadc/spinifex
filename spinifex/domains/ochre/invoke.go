@@ -167,6 +167,7 @@ func (rt *Router) InvokeModel(ctx context.Context, accountID, modelID string, bo
 	// INPUT guardrail check happens after the adapter is resolved (matching
 	// Router.Converse), before the backend is ever called. Text extraction is
 	// per-family, since the body is opaque/family-native at this layer.
+	modelBody := body
 	if guardrailIdent != "" {
 		var texts []string
 		var extractOK bool
@@ -177,7 +178,8 @@ func (rt *Router) InvokeModel(ctx context.Context, accountID, modelID string, bo
 		}
 		var blocked bool
 		var message string
-		blocked, message, _, _, err = enforceGuardrail(ctx, rt.guardrails, rt.embedder, accountID, guardrailIdent, guardrailVersion,
+		var masked []string
+		blocked, message, masked, _, err = enforceGuardrail(ctx, rt.guardrails, rt.embedder, accountID, guardrailIdent, guardrailVersion,
 			bedrockruntime.GuardrailContentSourceInput, texts)
 		if err != nil {
 			return nil, "", err
@@ -189,9 +191,13 @@ func (rt *Router) InvokeModel(ctx context.Context, accountID, modelID string, bo
 			}
 			return respBody, "application/json", nil
 		}
+		// The model gets the masked body; the recorded request stays the caller's original.
+		if modelBody, err = setInvokePromptTexts(backend, body, masked); err != nil {
+			return nil, "", err
+		}
 	}
 
-	respBody, contentType, err = a.InvokeModel(ctx, modelID, body)
+	respBody, contentType, err = a.InvokeModel(ctx, modelID, modelBody)
 	if err != nil || guardrailIdent == "" {
 		return respBody, contentType, err
 	}
@@ -312,6 +318,7 @@ func (rt *Router) InvokeModelWithResponseStream(ctx context.Context, accountID, 
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
 
+	modelBody := body
 	if guardrailIdent != "" {
 		texts, extractOK := extractInvokePromptTexts(entry.Provider, body)
 		if !extractOK {
@@ -320,7 +327,7 @@ func (rt *Router) InvokeModelWithResponseStream(ctx context.Context, accountID, 
 			}
 			return nil, errors.New(awserrors.ErrorValidationException)
 		}
-		blocked, message, _, _, gerr := enforceGuardrail(ctx, rt.guardrails, rt.embedder, accountID, guardrailIdent, guardrailVersion,
+		blocked, message, masked, _, gerr := enforceGuardrail(ctx, rt.guardrails, rt.embedder, accountID, guardrailIdent, guardrailVersion,
 			bedrockruntime.GuardrailContentSourceInput, texts)
 		if gerr != nil {
 			if selfHostRelease != nil {
@@ -343,9 +350,16 @@ func (rt *Router) InvokeModelWithResponseStream(ctx context.Context, accountID, 
 			}
 			return &blockedInvokeStreamSource{chunks: chunks}, nil
 		}
+		var rerr error
+		if modelBody, rerr = setInvokePromptTexts(entry.Provider, body, masked); rerr != nil {
+			if selfHostRelease != nil {
+				selfHostRelease()
+			}
+			return nil, rerr
+		}
 	}
 
-	src, err := sa.InvokeModelWithResponseStream(ctx, modelID, body)
+	src, err := sa.InvokeModelWithResponseStream(ctx, modelID, modelBody)
 	if err != nil {
 		if selfHostRelease != nil {
 			selfHostRelease()

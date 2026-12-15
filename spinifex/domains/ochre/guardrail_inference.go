@@ -2,6 +2,7 @@ package ochre
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/bedrockruntime"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // loadGuardrailView resolves ident to the stored record's configured view for
@@ -88,6 +90,89 @@ func converseGuardrailTexts(input *bedrockruntime.ConverseInput) []string {
 		}
 	}
 	return texts
+}
+
+// maskedConverseContent copies system and messages with texts written into the
+// blocks converseGuardrailTexts reads, in its order. The originals are unchanged,
+// and a texts count that does not fit those blocks is an error.
+func maskedConverseContent(system []*bedrockruntime.SystemContentBlock, messages []*bedrockruntime.Message, texts []string) ([]*bedrockruntime.SystemContentBlock, []*bedrockruntime.Message, error) {
+	errMismatch := errors.New(awserrors.ErrorInternalError)
+	next := 0
+	take := func() (*string, bool) {
+		if next >= len(texts) {
+			return nil, false
+		}
+		next++
+		return aws.String(texts[next-1]), true
+	}
+
+	maskedSystem := make([]*bedrockruntime.SystemContentBlock, len(system))
+	for i, s := range system {
+		maskedSystem[i] = s
+		if s == nil || s.Text == nil {
+			continue
+		}
+		text, ok := take()
+		if !ok {
+			return nil, nil, errMismatch
+		}
+		block := *s
+		block.Text = text
+		maskedSystem[i] = &block
+	}
+
+	maskedMessages := make([]*bedrockruntime.Message, len(messages))
+	for i, m := range messages {
+		maskedMessages[i] = m
+		if m == nil || aws.StringValue(m.Role) != bedrockruntime.ConversationRoleUser {
+			continue
+		}
+		content := make([]*bedrockruntime.ContentBlock, len(m.Content))
+		for j, c := range m.Content {
+			content[j] = c
+			if c == nil || c.Text == nil {
+				continue
+			}
+			text, ok := take()
+			if !ok {
+				return nil, nil, errMismatch
+			}
+			block := *c
+			block.Text = text
+			content[j] = &block
+		}
+		message := *m
+		message.Content = content
+		maskedMessages[i] = &message
+	}
+
+	if next != len(texts) {
+		return nil, nil, errMismatch
+	}
+	return maskedSystem, maskedMessages, nil
+}
+
+// maskedConverseInput is the Converse request the model receives after INPUT
+// anonymization; every field other than the checked text is shared with input.
+func maskedConverseInput(input *bedrockruntime.ConverseInput, texts []string) (*bedrockruntime.ConverseInput, error) {
+	system, messages, err := maskedConverseContent(input.System, input.Messages, texts)
+	if err != nil {
+		return nil, err
+	}
+	masked := *input
+	masked.System, masked.Messages = system, messages
+	return &masked, nil
+}
+
+// maskedConverseStreamInput is maskedConverseInput for ConverseStream.
+func maskedConverseStreamInput(input *bedrockruntime.ConverseStreamInput, texts []string) (*bedrockruntime.ConverseStreamInput, error) {
+	system, messages, err := maskedConverseContent(input.System, input.Messages, texts)
+	if err != nil {
+		return nil, err
+	}
+	masked := *input
+	masked.System, masked.Messages = system, messages
+	return &masked, nil
 }
 
 // converseOutputTexts collects the OUTPUT-checkable text from a completed

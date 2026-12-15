@@ -24,13 +24,6 @@ func TestApplyGuardrailPolicies_WordAndPII(t *testing.T) {
 			WordsConfig: []*bedrock.GuardrailWordConfig{{Text: aws.String("badword")}},
 		},
 	}
-	managedProfanity := guardrailView{
-		WordPolicy: &bedrock.GuardrailWordPolicyConfig{
-			ManagedWordListsConfig: []*bedrock.GuardrailManagedWordsConfig{
-				{Type: aws.String(bedrock.GuardrailManagedWordsTypeProfanity)},
-			},
-		},
-	}
 	blockPII := func(entityType string) guardrailView {
 		return guardrailView{
 			SensitiveInformationPolicy: &bedrock.GuardrailSensitiveInformationPolicyConfig{
@@ -74,14 +67,6 @@ func TestApplyGuardrailPolicies_WordAndPII(t *testing.T) {
 			view:        blockWord,
 			texts:       []string{"this contains a badword right here"},
 			source:      bedrockruntime.GuardrailContentSourceInput,
-			wantAction:  bedrockruntime.GuardrailActionGuardrailIntervened,
-			wantBlocked: true,
-		},
-		{
-			name:        "managed profanity list intervenes",
-			view:        managedProfanity,
-			texts:       []string{"that is such bullshit honestly"},
-			source:      bedrockruntime.GuardrailContentSourceOutput,
 			wantAction:  bedrockruntime.GuardrailActionGuardrailIntervened,
 			wantBlocked: true,
 		},
@@ -219,40 +204,33 @@ func TestApplyGuardrailPolicies_CustomRegex(t *testing.T) {
 	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, action)
 }
 
-// TestApplyGuardrailPolicies_ScaffoldPolicies covers the classifier-backed
-// policies: configuring content/topic/contextualGrounding records an
-// assessment (so the caller can see the policy was evaluated) but never
-// intervenes, since v1 has no classifier to score them.
-func TestApplyGuardrailPolicies_ScaffoldPolicies(t *testing.T) {
-	view := guardrailView{
-		ContentPolicy: &bedrock.GuardrailContentPolicyConfig{
+// TestApplyGuardrailPolicies_RefusesUnsupportedStoredPolicy covers a stored
+// view holding a setting the engine cannot enforce: it fails with
+// ValidationException instead of reporting a clean NONE assessment.
+func TestApplyGuardrailPolicies_RefusesUnsupportedStoredPolicy(t *testing.T) {
+	cases := map[string]guardrailView{
+		"content filter": {ContentPolicy: &bedrock.GuardrailContentPolicyConfig{
 			FiltersConfig: []*bedrock.GuardrailContentFilterConfig{
 				{Type: aws.String(bedrock.GuardrailContentFilterTypeHate), InputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh), OutputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh)},
 			},
-		},
-		TopicPolicy: &bedrock.GuardrailTopicPolicyConfig{
-			TopicsConfig: []*bedrock.GuardrailTopicConfig{
-				{Name: aws.String("competitors"), Definition: aws.String("mentions of competitors"), Type: aws.String(bedrock.GuardrailTopicTypeDeny)},
-			},
-		},
-		ContextualGroundingPolicy: &bedrock.GuardrailContextualGroundingPolicyConfig{
+		}},
+		"grounding filter": {ContextualGroundingPolicy: &bedrock.GuardrailContextualGroundingPolicyConfig{
 			FiltersConfig: []*bedrock.GuardrailContextualGroundingFilterConfig{
 				{Type: aws.String(bedrock.GuardrailContextualGroundingFilterTypeGrounding), Threshold: aws.Float64(0.5)},
 			},
-		},
+		}},
+		"managed profanity list": {WordPolicy: &bedrock.GuardrailWordPolicyConfig{
+			ManagedWordListsConfig: []*bedrock.GuardrailManagedWordsConfig{{Type: aws.String(bedrock.GuardrailManagedWordsTypeProfanity)}},
+		}},
 	}
-
-	action, assessments, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{"our competitor's product is inferior"}, bedrockruntime.GuardrailContentSourceInput)
-	require.NoError(t, err)
-	assert.Equal(t, bedrockruntime.GuardrailActionNone, action)
-	assert.Equal(t, []string{"our competitor's product is inferior"}, outputs)
-
-	require.NotNil(t, assessments[0].ContentPolicy)
-	assert.Empty(t, assessments[0].ContentPolicy.Filters)
-	require.NotNil(t, assessments[0].TopicPolicy)
-	assert.Empty(t, assessments[0].TopicPolicy.Topics)
-	require.NotNil(t, assessments[0].ContextualGroundingPolicy)
-	assert.Empty(t, assessments[0].ContextualGroundingPolicy.Filters)
+	for name, view := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, assessments, _, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{"that is such bullshit"}, bedrockruntime.GuardrailContentSourceInput)
+			require.Error(t, err)
+			assert.Equal(t, awserrors.ErrorValidationException, awserrors.ValidErrorCodeFromError(err))
+			assert.Nil(t, assessments)
+		})
+	}
 }
 
 // TestApplyGuardrailPolicies_UnconfiguredPoliciesAreOmitted covers that a

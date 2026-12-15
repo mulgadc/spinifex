@@ -3,7 +3,6 @@ import { useNavigate } from "@tanstack/react-router"
 import { Plus, Trash2 } from "lucide-react"
 import {
   type Control,
-  Controller,
   type FieldErrors,
   type Path,
   type UseFormRegister,
@@ -22,7 +21,6 @@ import { FormActions } from "@/components/form-actions"
 import { SelectField, selectOptions, TextField } from "@/components/form-fields"
 import { FormLock } from "@/components/form-lock"
 import { PageHeading } from "@/components/page-heading"
-import { TagsFieldArray } from "@/components/tags-field-array"
 import { Button } from "@/components/ui/button"
 import {
   Field,
@@ -33,18 +31,15 @@ import {
   FieldTitle,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { useCreateGuardrail, useUpdateGuardrail } from "@/mutations/bedrock"
 import {
-  CONTENT_FILTER_TYPES,
   EMPTY_GUARDRAIL_FORM_DEFAULTS,
   formToCreateInput,
-  CONTEXTUAL_GROUNDING_FILTER_TYPES,
-  FILTER_STRENGTHS,
   type GuardrailFormData,
   guardrailFormSchema,
+  isSupportedPiiEntityType,
+  PII_ENTITY_PATTERNS,
   PII_ENTITY_TYPES,
   SENSITIVE_INFORMATION_ACTIONS,
 } from "@/types/bedrock"
@@ -139,99 +134,6 @@ function TopicsFieldArray({ control, register, errors }: SectionProps) {
   )
 }
 
-function ContentFiltersFieldArray({ control }: SectionProps) {
-  const { fields, append, remove } = useFieldArray({
-    control,
-    name: "contentFilters",
-  })
-
-  return (
-    <div className="space-y-3">
-      {fields.map((field, index) => (
-        <div
-          className="grid grid-cols-1 gap-2 rounded-md border p-3 sm:grid-cols-3"
-          key={field.id}
-        >
-          <SelectField
-            control={control}
-            id={`filter-type-${field.id}`}
-            label="Category"
-            name={path(`contentFilters.${index}.type`)}
-            options={selectOptions(CONTENT_FILTER_TYPES)}
-          />
-          <SelectField
-            control={control}
-            id={`filter-input-${field.id}`}
-            label="Input strength"
-            name={path(`contentFilters.${index}.inputStrength`)}
-            options={selectOptions(FILTER_STRENGTHS)}
-          />
-          <SelectField
-            control={control}
-            id={`filter-output-${field.id}`}
-            label="Output strength"
-            name={path(`contentFilters.${index}.outputStrength`)}
-            options={selectOptions(FILTER_STRENGTHS)}
-          />
-          <div className="sm:col-span-3">
-            <Button
-              onClick={() => {
-                remove(index)
-              }}
-              size="sm"
-              type="button"
-              variant="ghost"
-            >
-              <Trash2 className="size-3.5" />
-              Remove content filter
-            </Button>
-          </div>
-        </div>
-      ))}
-      <Button
-        onClick={() => {
-          append({
-            type: "SEXUAL",
-            inputStrength: "NONE",
-            outputStrength: "NONE",
-          })
-        }}
-        size="sm"
-        type="button"
-        variant="outline"
-      >
-        <Plus className="size-3.5" />
-        Add content filter
-      </Button>
-    </div>
-  )
-}
-
-function ProfanityFilterField({ control }: SectionProps) {
-  return (
-    <Controller
-      control={control}
-      name="profanityFilter"
-      render={({ field }) => (
-        <Field>
-          <FieldTitle>Managed word list</FieldTitle>
-          <div className="flex items-center gap-2 text-xs">
-            <Switch
-              aria-label="Block profanity"
-              checked={field.value}
-              id="profanityFilter"
-              onCheckedChange={field.onChange}
-            />
-            <Label htmlFor="profanityFilter">
-              Block profanity using Bedrock&apos;s managed word list
-            </Label>
-          </div>
-        </Field>
-      )}
-    />
-  )
-}
-
 function WordsFieldArray({ control, register, errors }: SectionProps) {
   const { fields, append, remove } = useFieldArray({ control, name: "words" })
 
@@ -275,6 +177,26 @@ function WordsFieldArray({ control, register, errors }: SectionProps) {
   )
 }
 
+function PiiPatternHint({
+  control,
+  index,
+}: {
+  control: Control<GuardrailFormData>
+  index: number
+}) {
+  const type = useWatch({ control, name: path(`piiEntities.${index}.type`) })
+
+  if (!isSupportedPiiEntityType(type)) {
+    return null
+  }
+
+  return (
+    <FieldDescription className="sm:col-span-2">
+      Matches: {PII_ENTITY_PATTERNS[type]}
+    </FieldDescription>
+  )
+}
+
 function PiiEntitiesFieldArray({ control }: SectionProps) {
   const { fields, append, remove } = useFieldArray({
     control,
@@ -302,6 +224,7 @@ function PiiEntitiesFieldArray({ control }: SectionProps) {
             name={path(`piiEntities.${index}.action`)}
             options={selectOptions(SENSITIVE_INFORMATION_ACTIONS)}
           />
+          <PiiPatternHint control={control} index={index} />
           <div className="sm:col-span-2">
             <Button
               onClick={() => {
@@ -349,6 +272,7 @@ function RegexesFieldArray({ control, register, errors }: SectionProps) {
             {...register(path(`regexes.${index}.name`))}
           />
           <TextField
+            description="Go RE2 syntax. Lookarounds and backreferences are not supported."
             error={errors.regexes?.[index]?.pattern}
             id={`regex-pattern-${field.id}`}
             label="Pattern"
@@ -395,75 +319,6 @@ function RegexesFieldArray({ control, register, errors }: SectionProps) {
   )
 }
 
-const DEFAULT_GROUNDING_THRESHOLD = 0.5
-
-function ContextualGroundingFiltersFieldArray({
-  control,
-  register,
-  errors,
-}: SectionProps) {
-  const { fields, append, remove } = useFieldArray({
-    control,
-    name: "contextualGroundingFilters",
-  })
-
-  return (
-    <div className="space-y-3">
-      {fields.map((field, index) => (
-        <div
-          className="grid grid-cols-1 gap-2 rounded-md border p-3 sm:grid-cols-2"
-          key={field.id}
-        >
-          <SelectField
-            control={control}
-            id={`grounding-type-${field.id}`}
-            label="Filter type"
-            name={path(`contextualGroundingFilters.${index}.type`)}
-            options={selectOptions(CONTEXTUAL_GROUNDING_FILTER_TYPES)}
-          />
-          <TextField
-            error={errors.contextualGroundingFilters?.[index]?.threshold}
-            id={`grounding-threshold-${field.id}`}
-            label="Threshold"
-            max={1}
-            min={0}
-            step={0.01}
-            type="number"
-            {...register(
-              path(`contextualGroundingFilters.${index}.threshold`),
-              { valueAsNumber: true },
-            )}
-          />
-          <div className="sm:col-span-2">
-            <Button
-              onClick={() => {
-                remove(index)
-              }}
-              size="sm"
-              type="button"
-              variant="ghost"
-            >
-              <Trash2 className="size-3.5" />
-              Remove filter
-            </Button>
-          </div>
-        </div>
-      ))}
-      <Button
-        onClick={() => {
-          append({ type: "GROUNDING", threshold: DEFAULT_GROUNDING_THRESHOLD })
-        }}
-        size="sm"
-        type="button"
-        variant="outline"
-      >
-        <Plus className="size-3.5" />
-        Add contextual grounding filter
-      </Button>
-    </div>
-  )
-}
-
 export function GuardrailFormPage(props: GuardrailFormPageProps) {
   const { mode, defaultValues } = props
   const navigate = useNavigate()
@@ -485,15 +340,7 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
   // Watched by name, the rows keep their full types rather than partial ones.
   const rows = useWatch({
     control,
-    name: [
-      "topics",
-      "contentFilters",
-      "words",
-      "piiEntities",
-      "regexes",
-      "contextualGroundingFilters",
-      "tags",
-    ],
+    name: ["topics", "words", "piiEntities", "regexes"],
   })
 
   const onSubmit = async (data: GuardrailFormData) => {
@@ -600,42 +447,33 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
           <FieldError errors={[errors.blockedOutputsMessaging]} />
         </Field>
 
-        <TextField
-          description="Leave blank to use the account default."
-          id="guardrail-kms-key"
-          label="KMS key ARN"
-          placeholder="Optional"
-          {...register("kmsKeyId")}
-        />
-
         <FieldSet>
           <FieldLegend>Denied topics</FieldLegend>
           <TopicsFieldArray {...sectionProps} />
         </FieldSet>
 
         <FieldSet>
-          <FieldLegend>Content filters</FieldLegend>
-          <ContentFiltersFieldArray {...sectionProps} />
-        </FieldSet>
-
-        <FieldSet>
           <FieldLegend>Word filters</FieldLegend>
-          <ProfanityFilterField {...sectionProps} />
+          <FieldDescription>
+            Blocks a prompt or response that contains a listed word or phrase as
+            a whole word, in any letter case.
+          </FieldDescription>
           <WordsFieldArray {...sectionProps} />
         </FieldSet>
 
         <FieldSet>
           <FieldLegend>Sensitive information</FieldLegend>
+          <FieldDescription>
+            Each PII type uses a fixed pattern. A pattern can miss values that
+            are written in a different form, and it can match text that is not
+            PII. BLOCK replaces the whole prompt or response with the blocked
+            message. ANONYMIZE replaces each match with a placeholder, for
+            example {"{EMAIL}"}, before the model gets the prompt and before the
+            response is returned.
+          </FieldDescription>
           <PiiEntitiesFieldArray {...sectionProps} />
           <RegexesFieldArray {...sectionProps} />
         </FieldSet>
-
-        <FieldSet>
-          <FieldLegend>Contextual grounding</FieldLegend>
-          <ContextualGroundingFiltersFieldArray {...sectionProps} />
-        </FieldSet>
-
-        {mode === "create" && <TagsFieldArray control={control} name="tags" />}
 
         {mode === "create" && (
           <CliCommandPanel
@@ -643,12 +481,9 @@ export function GuardrailFormPage(props: GuardrailFormPageProps) {
               ...EMPTY_GUARDRAIL_FORM_DEFAULTS,
               ...values,
               topics: rows[0],
-              contentFilters: rows[1],
-              words: rows[2],
-              piiEntities: rows[3],
-              regexes: rows[4],
-              contextualGroundingFilters: rows[5],
-              tags: rows[6],
+              words: rows[1],
+              piiEntities: rows[2],
+              regexes: rows[3],
             })}
           />
         )}

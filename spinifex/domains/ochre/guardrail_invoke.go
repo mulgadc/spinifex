@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/service/bedrockruntime"
@@ -203,6 +204,118 @@ func extractInvokePromptTexts(backend string, body []byte) (texts []string, ok b
 		}
 	}
 	return nil, false
+}
+
+// setInvokePromptTexts writes texts into body's INPUT-checkable fields in
+// extractInvokePromptTexts' order and keeps every other field. An unchanged text
+// set returns body as is; a body the texts cannot fit is an error.
+func setInvokePromptTexts(backend string, body []byte, texts []string) ([]byte, error) {
+	current, ok := extractInvokePromptTexts(backend, body)
+	if !ok || len(current) != len(texts) {
+		return nil, errors.New(awserrors.ErrorInternalError)
+	}
+	if slices.Equal(current, texts) {
+		return body, nil
+	}
+	vendor, isVendor := strings.CutPrefix(backend, providerPrefix)
+	switch {
+	case backend == tierSelfHost:
+		return setLlamaPromptText(body, texts)
+	case isVendor && vendor == vendorAnthropic:
+		return setAnthropicPromptTexts(body, texts)
+	}
+	return nil, errors.New(awserrors.ErrorInternalError)
+}
+
+// setLlamaPromptText replaces a Llama request's prompt and keeps its other fields verbatim.
+func setLlamaPromptText(body []byte, texts []string) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	if len(texts) != 1 {
+		return nil, errors.New(awserrors.ErrorInternalError)
+	}
+	prompt, err := json.Marshal(texts[0])
+	if err != nil {
+		return nil, err
+	}
+	fields["prompt"] = prompt
+	return json.Marshal(fields)
+}
+
+// setAnthropicPromptTexts replaces the system prompt and the user text blocks
+// extractAnthropicPromptTexts reads, keeping unmodelled request and block fields.
+func setAnthropicPromptTexts(body []byte, texts []string) ([]byte, error) {
+	errMismatch := errors.New(awserrors.ErrorInternalError)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	next := 0
+	put := func(dst map[string]json.RawMessage, key string) error {
+		if next >= len(texts) {
+			return errMismatch
+		}
+		raw, err := json.Marshal(texts[next])
+		if err != nil {
+			return err
+		}
+		dst[key] = raw
+		next++
+		return nil
+	}
+
+	var system string
+	if raw, ok := fields["system"]; ok && json.Unmarshal(raw, &system) == nil && system != "" {
+		if err := put(fields, "system"); err != nil {
+			return nil, err
+		}
+	}
+
+	var messages []map[string]json.RawMessage
+	if raw, ok := fields["messages"]; ok {
+		if err := json.Unmarshal(raw, &messages); err != nil {
+			return nil, err
+		}
+	}
+	for _, m := range messages {
+		var role string
+		if json.Unmarshal(m["role"], &role) != nil || role != "user" {
+			continue
+		}
+		var blocks []map[string]json.RawMessage
+		if err := json.Unmarshal(m["content"], &blocks); err != nil {
+			return nil, err
+		}
+		for _, b := range blocks {
+			var kind, text string
+			_ = json.Unmarshal(b["type"], &kind)
+			_ = json.Unmarshal(b["text"], &text)
+			if kind != "text" || text == "" {
+				continue
+			}
+			if err := put(b, "text"); err != nil {
+				return nil, err
+			}
+		}
+		content, err := json.Marshal(blocks)
+		if err != nil {
+			return nil, err
+		}
+		m["content"] = content
+	}
+	if next != len(texts) {
+		return nil, errMismatch
+	}
+	if messages != nil {
+		raw, err := json.Marshal(messages)
+		if err != nil {
+			return nil, err
+		}
+		fields["messages"] = raw
+	}
+	return json.Marshal(fields)
 }
 
 // extractInvokeCompletionTexts is extractInvokePromptTexts' OUTPUT sibling.

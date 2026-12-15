@@ -71,6 +71,36 @@ function renderEdit() {
   )
 }
 
+// The settings the backend refuses must never reach CreateGuardrail or UpdateGuardrail.
+function expectOnlySupportedSettingsSent() {
+  const input = mockSend.mock.calls.at(-1)?.[0].input
+  expect(input.contentPolicyConfig).toBeUndefined()
+  expect(input.contextualGroundingPolicyConfig).toBeUndefined()
+  expect(input.kmsKeyId).toBeUndefined()
+  expect(input.tags).toBeUndefined()
+  expect(input.wordPolicyConfig?.managedWordListsConfig).toBeUndefined()
+}
+
+async function optionsOf(
+  user: ReturnType<typeof userEvent.setup>,
+  label: string,
+): Promise<(string | null)[]> {
+  await user.click(screen.getByLabelText(label))
+  const options = await screen.findAllByRole("option")
+  const texts = options.map((option) => option.textContent)
+  await user.keyboard("{Escape}")
+
+  return texts
+}
+
+function expectNoUnsupportedControls() {
+  expect(screen.queryByText("Tags")).toBeNull()
+  expect(screen.queryByLabelText("KMS key ARN")).toBeNull()
+  expect(screen.queryByText("Content filters")).toBeNull()
+  expect(screen.queryByText("Contextual grounding")).toBeNull()
+  expect(screen.queryByRole("switch", { name: "Block profanity" })).toBeNull()
+}
+
 describe("GuardrailFormPage create mode", () => {
   it("renders the required fields and the create submit label", () => {
     renderCreate()
@@ -82,9 +112,66 @@ describe("GuardrailFormPage create mode", () => {
     ).toBeInTheDocument()
   })
 
-  it("shows the tags field array only in create mode", () => {
+  it("shows the supported filters and hides the unsupported ones", () => {
     renderCreate()
-    expect(screen.getByText("Tags")).toBeInTheDocument()
+    expect(screen.getByText("Denied topics")).toBeInTheDocument()
+    expect(screen.getByText("Word filters")).toBeInTheDocument()
+    expect(screen.getByText("Sensitive information")).toBeInTheDocument()
+    expect(
+      screen.getByText(/can miss values that are written in a different form/),
+    ).toBeInTheDocument()
+    expectNoUnsupportedControls()
+  })
+
+  it("offers only supported PII types and actions and states each pattern", async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await user.click(screen.getByRole("button", { name: "Add PII entity" }))
+
+    await expect(optionsOf(user, "PII type")).resolves.toStrictEqual([
+      "AWS_ACCESS_KEY",
+      "AWS_SECRET_KEY",
+      "CREDIT_DEBIT_CARD_NUMBER",
+      "EMAIL",
+      "IP_ADDRESS",
+      "PHONE",
+      "URL",
+      "US_SOCIAL_SECURITY_NUMBER",
+    ])
+    await expect(optionsOf(user, "Action")).resolves.toStrictEqual([
+      "BLOCK",
+      "ANONYMIZE",
+    ])
+    expect(
+      screen.getByText(/^Matches: name@domain addresses/),
+    ).toBeInTheDocument()
+  })
+
+  it("sends only supported settings for a word and an anonymized PII entity", async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await fillRequired(user)
+    await user.click(screen.getByRole("button", { name: "Add word" }))
+    await user.type(
+      screen.getByPlaceholderText("Blocked word or phrase"),
+      "forbiddenword",
+    )
+    await user.click(screen.getByRole("button", { name: "Add PII entity" }))
+    await user.click(screen.getByLabelText("Action"))
+    await user.click(await screen.findByRole("option", { name: "ANONYMIZE" }))
+    await user.click(screen.getByRole("button", { name: "Create Guardrail" }))
+
+    await screen.findByRole("button", { name: "Create Guardrail" })
+    const input = mockSend.mock.calls.at(-1)?.[0].input
+    expect(input.wordPolicyConfig).toStrictEqual({
+      wordsConfig: [{ text: "forbiddenword" }],
+    })
+    expect(
+      input.sensitiveInformationPolicyConfig.piiEntitiesConfig,
+    ).toStrictEqual([{ type: "EMAIL", action: "ANONYMIZE" }])
+    expectOnlySupportedSettingsSent()
   })
 
   it("submits CreateGuardrailCommand and opens the new guardrail", async () => {
@@ -127,10 +214,10 @@ describe("GuardrailFormPage create mode", () => {
 })
 
 describe("GuardrailFormPage edit mode", () => {
-  it("prefills the form from defaultValues and hides tags", () => {
+  it("prefills the form from defaultValues and hides unsupported settings", () => {
     renderEdit()
     expect(screen.getByLabelText("Name")).toHaveValue("content-safety")
-    expect(screen.queryByText("Tags")).toBeNull()
+    expectNoUnsupportedControls()
     expect(
       screen.getByRole("button", { name: "Save Changes" }),
     ).toBeInTheDocument()
@@ -152,20 +239,23 @@ describe("GuardrailFormPage edit mode", () => {
     })
   })
 
-  it("sends the managed profanity list when its switch is turned on", async () => {
+  it("saves an edit without any unsupported setting", async () => {
     const user = userEvent.setup()
     renderEdit()
 
-    const profanity = screen.getByRole("switch", { name: "Block profanity" })
-    expect(profanity).not.toBeChecked()
-    await user.click(profanity)
+    await user.click(screen.getByRole("button", { name: "Add word" }))
+    await user.type(
+      screen.getByPlaceholderText("Blocked word or phrase"),
+      "otherword",
+    )
     await user.click(screen.getByRole("button", { name: "Save Changes" }))
 
     await screen.findByRole("button", { name: "Save Changes" })
     const input = mockSend.mock.calls.at(-1)?.[0].input
-    expect(input.wordPolicyConfig.managedWordListsConfig).toStrictEqual([
-      { type: "PROFANITY" },
-    ])
+    expect(input.wordPolicyConfig).toStrictEqual({
+      wordsConfig: [{ text: "otherword" }],
+    })
+    expectOnlySupportedSettingsSent()
   })
 
   it("cancels back to the guardrail detail route", async () => {

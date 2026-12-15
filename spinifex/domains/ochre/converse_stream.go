@@ -157,7 +157,7 @@ func ConverseStream(ctx context.Context, w http.ResponseWriter, accountID, model
 	traceEnabled := gc != nil && aws.StringValue(gc.Trace) == bedrockruntime.GuardrailTraceEnabled
 	if gc != nil {
 		ident, version := aws.StringValue(gc.GuardrailIdentifier), aws.StringValue(gc.GuardrailVersion)
-		blocked, message, _, assessments, err := enforceGuardrail(ctx, guardrails, embedder, accountID, ident, version,
+		blocked, message, masked, assessments, err := enforceGuardrail(ctx, guardrails, embedder, accountID, ident, version,
 			bedrockruntime.GuardrailContentSourceInput, converseGuardrailTexts(converseStreamToConverseInput(input)))
 		if err != nil {
 			return err
@@ -165,6 +165,9 @@ func ConverseStream(ctx context.Context, w http.ResponseWriter, accountID, model
 		inputAssessments = assessments
 		if blocked {
 			return writeBlockedConverseStream(ctx, w, modelID, rc, message, traceEnabled, ident, assessments)
+		}
+		if input, err = maskedConverseStreamInput(input, masked); err != nil {
+			return err
 		}
 	}
 

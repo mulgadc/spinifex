@@ -372,24 +372,14 @@ func guardrailUsage(view guardrailView, texts []string) *bedrockruntime.Guardrai
 	return usage
 }
 
-// applyGuardrailPolicies is the filter engine: it evaluates view's policies
-// over texts for source (INPUT or OUTPUT) and returns the aws-sdk-go
-// bedrockruntime shape's pieces. wordPolicy and sensitiveInformationPolicy
-// are enforced deterministically; topicPolicy adds embedding-similarity
-// scoring over the literal match (assessTopicPolicy, using embedder);
-// content/contextualGrounding evaluate to NONE (see the scaffold* helpers,
-// which need a classifier). A BLOCK anywhere makes the overall action
-// GUARDRAIL_INTERVENED and short-circuits redaction, since the caller
-// substitutes the guardrail's blocked messaging instead of the text. A
-// non-nil error means assessTopicPolicy could not semantically verify texts
-// and nothing else blocked outright: the caller must fail the request
-// rather than use the zero-value action/assessments returned alongside it.
-// source is accepted (not yet branched on) for parity with AWS's per-source
-// assessment shape; the deterministic policies apply identically to INPUT
-// and OUTPUT text until a content-policy classifier needs to tell them apart
-// via InputStrength/OutputStrength.
+// applyGuardrailPolicies refuses a view validateGuardrailView rejects, then
+// evaluates the word, PII and topic policies over texts. Any BLOCK makes the
+// action GUARDRAIL_INTERVENED; an error means the caller must fail the request.
 func applyGuardrailPolicies(ctx context.Context, embedder Embedder, view guardrailView, texts []string, source string) (string, []*bedrockruntime.GuardrailAssessment, []string, *bedrockruntime.GuardrailUsage, error) {
 	_ = source
+	if err := validateGuardrailView(view); err != nil {
+		return "", nil, nil, nil, err
+	}
 
 	wordAssessment, wordBlocked := assessWordPolicy(view.WordPolicy, texts)
 	piiAssessment, piiBlocked := assessSensitiveInformationPolicy(view.SensitiveInformationPolicy, texts)

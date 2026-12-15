@@ -183,12 +183,14 @@ func (rt *Router) Converse(ctx context.Context, accountID, modelID string, input
 	// reaching p.Converse; inputAssessments survives past the INPUT branch
 	// so a Trace at the end can report both INPUT and OUTPUT halves.
 	var inputAssessments []*bedrockruntime.GuardrailAssessment
+	modelInput := input
 	gc := input.GuardrailConfig
 	if gc != nil {
 		ident, version := aws.StringValue(gc.GuardrailIdentifier), aws.StringValue(gc.GuardrailVersion)
 		var blockedIn bool
 		var messageIn string
-		blockedIn, messageIn, _, inputAssessments, err = enforceGuardrail(ctx, rt.guardrails, rt.embedder, accountID, ident, version,
+		var maskedIn []string
+		blockedIn, messageIn, maskedIn, inputAssessments, err = enforceGuardrail(ctx, rt.guardrails, rt.embedder, accountID, ident, version,
 			bedrockruntime.GuardrailContentSourceInput, converseGuardrailTexts(input))
 		if err != nil {
 			return nil, err
@@ -200,9 +202,14 @@ func (rt *Router) Converse(ctx context.Context, accountID, modelID string, input
 			}
 			return out, nil
 		}
+		// The model gets a masked copy; the recorded request stays the caller's original.
+		modelInput, err = maskedConverseInput(input, maskedIn)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	out, err = p.Converse(ctx, modelID, input)
+	out, err = p.Converse(ctx, modelID, modelInput)
 	if err != nil || gc == nil {
 		return out, err
 	}

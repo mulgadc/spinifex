@@ -24,7 +24,7 @@ func newGuardrailTestStore(t *testing.T) *GuardrailStore {
 }
 
 // createGuardrailInput builds a minimal valid CreateGuardrailInput carrying
-// one policy of each of the five kinds, so tests can prove the full config
+// one policy of each supported kind, so tests can prove the full config
 // round-trips through Create/Get untouched.
 func createGuardrailInput(name string) *bedrock.CreateGuardrailInput {
 	return &bedrock.CreateGuardrailInput{
@@ -36,9 +36,6 @@ func createGuardrailInput(name string) *bedrock.CreateGuardrailInput {
 			WordsConfig: []*bedrock.GuardrailWordConfig{
 				{Text: aws.String("badword")},
 			},
-			ManagedWordListsConfig: []*bedrock.GuardrailManagedWordsConfig{
-				{Type: aws.String(bedrock.GuardrailManagedWordsTypeProfanity)},
-			},
 		},
 		SensitiveInformationPolicyConfig: &bedrock.GuardrailSensitiveInformationPolicyConfig{
 			PiiEntitiesConfig: []*bedrock.GuardrailPiiEntityConfig{
@@ -48,19 +45,9 @@ func createGuardrailInput(name string) *bedrock.CreateGuardrailInput {
 				{Name: aws.String("account-id"), Pattern: aws.String(`\d{12}`), Action: aws.String(bedrock.GuardrailSensitiveInformationActionBlock)},
 			},
 		},
-		ContentPolicyConfig: &bedrock.GuardrailContentPolicyConfig{
-			FiltersConfig: []*bedrock.GuardrailContentFilterConfig{
-				{Type: aws.String(bedrock.GuardrailContentFilterTypeHate), InputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh), OutputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh)},
-			},
-		},
 		TopicPolicyConfig: &bedrock.GuardrailTopicPolicyConfig{
 			TopicsConfig: []*bedrock.GuardrailTopicConfig{
 				{Name: aws.String("competitors"), Definition: aws.String("mentions of competitor products"), Type: aws.String(bedrock.GuardrailTopicTypeDeny)},
-			},
-		},
-		ContextualGroundingPolicyConfig: &bedrock.GuardrailContextualGroundingPolicyConfig{
-			FiltersConfig: []*bedrock.GuardrailContextualGroundingFilterConfig{
-				{Type: aws.String(bedrock.GuardrailContextualGroundingFilterTypeGrounding), Threshold: aws.Float64(0.5)},
 			},
 		},
 	}
@@ -93,7 +80,7 @@ func TestCreateGuardrail_MintsARNAndDraft(t *testing.T) {
 	require.NotNil(t, getOut.WordPolicy)
 	require.Len(t, getOut.WordPolicy.Words, 1)
 	assert.Equal(t, "badword", aws.StringValue(getOut.WordPolicy.Words[0].Text))
-	require.Len(t, getOut.WordPolicy.ManagedWordLists, 1)
+	assert.Empty(t, getOut.WordPolicy.ManagedWordLists)
 
 	require.NotNil(t, getOut.SensitiveInformationPolicy)
 	require.Len(t, getOut.SensitiveInformationPolicy.PiiEntities, 1)
@@ -101,17 +88,13 @@ func TestCreateGuardrail_MintsARNAndDraft(t *testing.T) {
 	require.Len(t, getOut.SensitiveInformationPolicy.Regexes, 1)
 	assert.Equal(t, `\d{12}`, aws.StringValue(getOut.SensitiveInformationPolicy.Regexes[0].Pattern))
 
-	require.NotNil(t, getOut.ContentPolicy)
-	require.Len(t, getOut.ContentPolicy.Filters, 1)
-	assert.Equal(t, bedrock.GuardrailContentFilterTypeHate, aws.StringValue(getOut.ContentPolicy.Filters[0].Type))
+	assert.Nil(t, getOut.ContentPolicy)
 
 	require.NotNil(t, getOut.TopicPolicy)
 	require.Len(t, getOut.TopicPolicy.Topics, 1)
 	assert.Equal(t, "competitors", aws.StringValue(getOut.TopicPolicy.Topics[0].Name))
 
-	require.NotNil(t, getOut.ContextualGroundingPolicy)
-	require.Len(t, getOut.ContextualGroundingPolicy.Filters, 1)
-	assert.InDelta(t, 0.5, aws.Float64Value(getOut.ContextualGroundingPolicy.Filters[0].Threshold), 0.0001)
+	assert.Nil(t, getOut.ContextualGroundingPolicy)
 }
 
 // TestCreateGuardrail_RejectsMissingRequiredFields covers the required-field

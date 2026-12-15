@@ -183,25 +183,55 @@ wb_nm_manages() {
     return 1
 }
 
-# netplan owns the NIC when netplan lists it under ethernets by name. Only a
-# DHCP stanza is moved; a static stanza is copied by hand.
+# netplan owns the NIC when netplan lists it under ethernets by name. A DHCP or
+# static stanza is moved when it has only the keys below.
 wb_netplan_names() {
     command -v netplan >/dev/null 2>&1 || return 1
     netplan get ethernets 2>/dev/null | grep -q "^$1:"
 }
 
-wb_netplan_dhcp_only() {
+# Keys that move from the NIC to the bridge; netplan cannot clear a list from a
+# later file, so the apply step removes them from the NIC's own file.
+WB_NETPLAN_MOVED="addresses routes nameservers gateway4 gateway6"
+WB_NETPLAN_OTHER="${WB_NETPLAN_OTHER:-/run/netplan /lib/netplan /usr/lib/netplan}"
+
+wb_netplan_has() {
+    local v
+    v=$(netplan get "ethernets.$1.$2" 2>/dev/null)
+    [ -n "$v" ] && [ "$v" != null ]
+}
+
+# Prints the first thing that stops the move, or nothing when the stanza can move.
+wb_netplan_blocker() {
     local key keys
-    command -v netplan >/dev/null 2>&1 || return 1
+    command -v netplan >/dev/null 2>&1 || { echo "no netplan command"; return; }
     keys=$(netplan get "ethernets.$1" 2>/dev/null | awk -F: '/^[a-z]/{print $1}')
-    [ -n "$keys" ] || return 1
+    [ -n "$keys" ] || { echo "empty stanza"; return; }
     for key in $keys; do
         case "$key" in
-            dhcp4|dhcp6|match|set-name|optional|dhcp-identifier|wakeonlan|mtu|accept-ra|renderer) ;;
-            *) return 1 ;;
+            dhcp4|dhcp6|match|set-name|optional|dhcp-identifier|wakeonlan|mtu|accept-ra|renderer|link-local|ipv6-privacy|dhcp4-overrides|dhcp6-overrides|addresses|routes|nameservers|gateway4|gateway6) ;;
+            *) echo "$key"; return ;;
         esac
     done
-    [ "$(netplan get "ethernets.$1.dhcp4" 2>/dev/null)" = "true" ]
+    if netplan get "ethernets.$1.routes" 2>/dev/null | grep -qE '^[[:space:]-]*table:'; then
+        echo "routes with a table"; return
+    fi
+    if [ "$(netplan get "ethernets.$1.dhcp4" 2>/dev/null)" != "true" ] && ! wb_netplan_has "$1" addresses; then
+        echo "no dhcp4 and no addresses"; return
+    fi
+    # netplan set rewrites the file that defines a key, so every netplan file must be
+    # a regular file in the backed-up directory.
+    local k f d moves=no
+    for k in $WB_NETPLAN_MOVED; do wb_netplan_has "$1" "$k" && moves=yes; done
+    [ "$moves" = yes ] || return 0
+    for f in "$WB_ETC"/netplan/*.yaml; do
+        if [ -L "$f" ]; then echo "$f is a symlink"; return; fi
+    done
+    for d in $WB_NETPLAN_OTHER; do
+        for f in "$d"/*.yaml; do
+            if [ -e "$f" ] || [ -L "$f" ]; then echo "$f is a netplan file outside $WB_ETC/netplan"; return; fi
+        done
+    done
 }
 
 wb_ifupdown_method() {
@@ -315,8 +345,8 @@ wb_why_not() {
     if [ "$owner" = ifupdown ] && grep -qE '^[[:space:]]*wpa-' "$WB_ETC/network/interfaces" 2>/dev/null; then
         echo "ifupdown uses 802.1X (wpa- options), which this installer does not move"; return 1
     fi
-    if [ "$owner" = netplan ] && ! wb_netplan_dhcp_only "$nic"; then
-        echo "netplan gives $nic a static config, which this installer does not move"; return 1
+    if [ "$owner" = netplan ] && n=$(wb_netplan_blocker "$nic") && [ -n "$n" ]; then
+        echo "netplan gives $nic a config that this installer does not move ($n)"; return 1
     fi
     if [ "$owner" = ifupdown ] && awk -v nic="$nic" '$1=="iface" && $2==nic && $3=="inet6" {f=1} END {exit !f}' "$WB_ETC/network/interfaces" 2>/dev/null; then
         echo "ifupdown gives $nic an inet6 config, which this installer does not move"; return 1
@@ -334,7 +364,7 @@ wb_render_netplan() {
     local nic="$1" mac="$2" metric="${3:-}"
     cat <<EOF
 # Written by the Spinifex installer: $nic is a port of $WB_BRIDGE, which keeps
-# the MAC address and DHCP lease of $nic. Overrides the dhcp4 setting of $nic.
+# the MAC address and the address config of $nic.
 network:
   version: 2
   ethernets:
@@ -345,13 +375,26 @@ network:
     $WB_BRIDGE:
       interfaces: [$nic]
       macaddress: "$mac"
-      dhcp4: true
       parameters:
         stp: false
 EOF
-    if [ -n "$metric" ]; then
+    local dhcp=false key val
+    [ "$(netplan get "ethernets.$nic.dhcp4" 2>/dev/null)" = "true" ] && dhcp=true
+    printf '      dhcp4: %s\n' "$dhcp"
+    if [ "$dhcp" = true ] && [ -n "$metric" ]; then
         printf '      dhcp4-overrides:\n        route-metric: %s\n' "$metric"
     fi
+    # A static stanza: its address keys move to the bridge as they are.
+    for key in $WB_NETPLAN_MOVED; do
+        wb_netplan_has "$nic" "$key" || continue
+        val=$(netplan get "ethernets.$nic.$key" 2>/dev/null)
+        if [ "$(printf '%s\n' "$val" | wc -l)" -gt 1 ] || [ "${val#- }" != "$val" ]; then
+            printf '      %s:\n' "$key"
+            printf '%s\n' "$val" | sed 's/^/        /'
+        else
+            printf '      %s: %s\n' "$key" "$val"
+        fi
+    done
     # The bridge takes over the IPv6 settings of the NIC, so DHCPv6 and RA still work.
     local k v
     for k in dhcp6 accept-ra; do
@@ -393,7 +436,7 @@ wb_nm_get() { [ -n "$1" ] && nmcli -g "$2" connection show uuid "$1" 2>/dev/null
 
 wb_write_scripts() {
     local nic="$1" owner="$2" mac="$3" dir="$4" cidr="$5" gw="$6" probe="$7" metric="${8:-}"
-    local old_uuid="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via
+    local old_uuid="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via k
 
     {
         echo "#!/bin/sh"
@@ -407,6 +450,7 @@ wb_write_scripts() {
                 ;;
             netplan)
                 echo "rm -f $WB_ETC/netplan/60-spinifex-br-wan.yaml"
+                echo "cp -a '$dir/netplan/.' $WB_ETC/netplan/"
                 echo "ip link del $WB_BRIDGE"
                 echo "netplan apply"
                 ;;
@@ -472,6 +516,9 @@ wb_write_scripts() {
                 fi
                 ;;
             netplan)
+                for k in $WB_NETPLAN_MOVED; do
+                    wb_netplan_has "$nic" "$k" && echo "netplan set 'ethernets.$nic.$k=null' || { sh '$dir/restore.sh' && touch '$dir/restored'; exit 1; }"
+                done
                 echo "cp '$dir/60-spinifex-br-wan.yaml' $WB_ETC/netplan/60-spinifex-br-wan.yaml"
                 echo "chmod 600 $WB_ETC/netplan/60-spinifex-br-wan.yaml"
                 echo "netplan apply"

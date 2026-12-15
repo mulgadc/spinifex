@@ -21,7 +21,8 @@
     "runner": "ci-single-nightly",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 75
+    "timeout_minutes": 75,
+    "wan": "plain"
   },
   {
     "cell": 2,
@@ -45,7 +46,8 @@
     "runner": "ci-single-nightly",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 75
+    "timeout_minutes": 75,
+    "wan": "plain"
   },
   {
     "cell": 34,
@@ -57,7 +59,8 @@
     "runner": "ci-single-nightly",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 90
+    "timeout_minutes": 90,
+    "wan": "plain"
   },
   {
     "cell": 10,
@@ -68,7 +71,8 @@
     "arch": "x86_64",
     "runner": "ci-multi",
     "extra": "",
-    "suite": ""
+    "suite": "",
+    "wan": "plain"
   },
   {
     "cell": 9,
@@ -130,7 +134,8 @@
     "runner": "ci-multi",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 75
+    "timeout_minutes": 75,
+    "wan": "plain"
   },
   {
     "cell": 31,
@@ -250,7 +255,8 @@
     "arch": "x86_64",
     "runner": "ci-single-nightly",
     "extra": "nat-single",
-    "suite": ""
+    "suite": "",
+    "wan": "plain"
   },
   {
     "cell": 30,

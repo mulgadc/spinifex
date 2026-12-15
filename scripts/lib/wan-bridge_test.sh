@@ -66,6 +66,7 @@ case "$*" in
     "get ethernets") cat "$FIX/netplan-ethernets" 2>/dev/null ;;
     "get ethernets."*) k=${2#ethernets.}; cat "$FIX/netplan-$k" 2>/dev/null ;;
     apply) echo "netplan apply" >> "$FIX/calls"; touch "$FIX/applied" ;;
+    "set "*) echo "netplan $*" >> "$FIX/calls" ;;
 esac
 EOF
 
@@ -138,7 +139,7 @@ new_case() {
 CASE=0
 
 lib() {
-    PATH="$STUB:$PATH" WB_SYS="$SYS" WB_ETC="$ETC" WB_BACKUP_ROOT="$FIX/backup" WB_CHECK_TRIES=2 \
+    PATH="$STUB:$PATH" WB_SYS="$SYS" WB_ETC="$ETC" WB_BACKUP_ROOT="$FIX/backup" WB_CHECK_TRIES=2 WB_NETPLAN_OTHER="${WB_NETPLAN_OTHER:-$FIX/none}" \
         bash -c '. "$1"; shift; "$@"' _ "$LIB" "$@"
 }
 
@@ -234,9 +235,49 @@ case "$(why)" in *"no network tool"*) pass "a NIC with no supported owner is ski
 new_case; nm_owner; printf 'auto eno1\niface eno1 inet dhcp\n' > "$ETC/network/interfaces"
 case "$(why)" in *"more than one network tool"*"nm ifupdown"*) pass "a NIC with two owners is skipped" ;; *) fail "two owners not skipped: [$(why)]" ;; esac
 
-new_case; printf 'eno1:\n  addresses:\n  - 192.168.1.14/21\n' > "$FIX/netplan-ethernets"
-printf 'addresses:\n- 192.168.1.14/21\nroutes:\n- to: default\n' > "$FIX/netplan-eno1"
-case "$(why)" in *"netplan gives eno1 a static config"*) pass "a static netplan stanza (with routes) is skipped" ;; *) fail "static netplan not skipped: [$(why)]" ;; esac
+# static_netplan: eno1 has a static netplan stanza, as cloud-init writes it.
+static_netplan() {
+    printf 'eno1:\n  addresses:\n  - 192.168.1.14/21\n' > "$FIX/netplan-ethernets"
+    printf 'match:\n  macaddress: aa:bb:cc:dd:ee:01\nset-name: eno1\naddresses:\n- 192.168.1.14/21\nroutes:\n- to: default\n  via: 192.168.1.1\nnameservers:\n  addresses:\n  - 1.1.1.1\n' > "$FIX/netplan-eno1"
+    printf -- '- "192.168.1.14/21"\n' > "$FIX/netplan-eno1.addresses"
+    printf -- '- to: "default"\n  via: "192.168.1.1"\n' > "$FIX/netplan-eno1.routes"
+    printf 'addresses:\n- 1.1.1.1\n' > "$FIX/netplan-eno1.nameservers"
+}
+new_case; static_netplan
+[ -z "$(why)" ] && pass "a static netplan stanza with addresses, routes and DNS is not a reason to skip" || fail "static netplan skipped: [$(why)]"
+new_case; static_netplan; printf 'routing-policy:\n- from: 10.0.0.0/8\n' >> "$FIX/netplan-eno1"
+case "$(why)" in *"does not move (routing-policy)"*) pass "a netplan stanza with routing-policy gives a skip" ;; *) fail "routing-policy not skipped: [$(why)]" ;; esac
+new_case; static_netplan; printf 'network: {}\n' > "$FIX/real.yaml"; ln -s "$FIX/real.yaml" "$ETC/netplan/50-cloud-init.yaml"
+case "$(why)" in *"50-cloud-init.yaml is a symlink"*) pass "a static netplan NIC with a symlinked netplan file gives a skip" ;; *) fail "netplan symlink not skipped: [$(why)]" ;; esac
+new_case; static_netplan; mkdir -p "$FIX/run-netplan"; printf 'network: {}\n' > "$FIX/run-netplan/90-x.yaml"
+case "$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)" in *"90-x.yaml is a netplan file outside"*) pass "a static netplan move with a netplan file outside /etc/netplan gives a skip" ;; *) fail "outside source not skipped: [$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)]" ;; esac
+new_case; printf 'eno1:\n  dhcp4: true\n' > "$FIX/netplan-ethernets"; printf 'dhcp4: true\n' > "$FIX/netplan-eno1"; echo true > "$FIX/netplan-eno1.dhcp4"
+mkdir -p "$FIX/run-netplan"; printf 'network: {}\n' > "$FIX/run-netplan/90-x.yaml"
+[ -z "$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)" ] && pass "a DHCP netplan NIC moves nothing with netplan set, so outside files are not a reason to skip" || fail "dhcp skipped on outside file: [$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)]"
+new_case; static_netplan; printf -- '- to: 10.9.0.0/16\n  via: 192.168.1.2\n  table: 100\n' > "$FIX/netplan-eno1.routes"
+case "$(why)" in *"routes with a table"*) pass "a netplan route with a table gives a skip" ;; *) fail "route table not skipped: [$(why)]" ;; esac
+new_case; static_netplan
+got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 100 | sed -n '/br-wan:/,$p')
+want='    br-wan:
+      interfaces: [eno1]
+      macaddress: "aa:bb:cc:dd:ee:01"
+      parameters:
+        stp: false
+      dhcp4: false
+      addresses:
+        - "192.168.1.14/21"
+      routes:
+        - to: "default"
+          via: "192.168.1.1"
+      nameservers:
+        addresses:
+        - 1.1.1.1'
+[ "$got" = "$want" ] && pass "netplan: a static stanza moves its addresses, routes and DNS to the bridge, with no DHCP metric" || fail "static render: got [$got]"
+new_case; static_netplan; good_after
+out=$(lib wan_bridge_run)
+case "$out" in *"WAN bridge: br-wan (eno1) OK"*) pass "a static netplan NIC is moved to br-wan" ;; *) fail "static netplan run: [$out]" ;; esac
+grep -c "^netplan set ethernets.eno1.\(addresses\|routes\|nameservers\)=null" "$FIX/calls" | grep -qx 3 && pass "netplan: the static keys are removed from the NIC's own file" || fail "netplan set calls: [$(grep 'netplan set' "$FIX/calls")]"
+grep -q "cp -a '.*/netplan/.' .*/netplan/" "$(ls -d "$FIX"/backup/*)/restore.sh" && pass "netplan: restore.sh puts back every netplan file" || fail "netplan restore does not copy the files back"
 
 # --------------------------------------------------------------------------
 # Owner detection.
@@ -251,7 +292,7 @@ new_case; printf 'auto eno1\niface eno1 inet static\n    address 192.168.1.14/21
 # --------------------------------------------------------------------------
 # Rendered config.
 # --------------------------------------------------------------------------
-new_case
+new_case; echo true > "$FIX/netplan-eno1.dhcp4"
 got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 | grep -v '^#')
 want='network:
   version: 2
@@ -263,9 +304,9 @@ want='network:
     br-wan:
       interfaces: [eno1]
       macaddress: "aa:bb:cc:dd:ee:01"
-      dhcp4: true
       parameters:
-        stp: false'
+        stp: false
+      dhcp4: true'
 [ "$got" = "$want" ] && pass "netplan: the bridge keeps the NIC MAC, takes DHCP and has STP off" || fail "netplan render: got [$got]"
 
 new_case
@@ -398,6 +439,7 @@ case "$out" in *"old config is back"*) pass "a change that moves the uplink to a
 new_case; nm_owner; good_after
 lib wan_bridge_run > /dev/null
 grep -q "ipv4.route-metric 100" "$FIX/calls" && pass "NetworkManager: the bridge keeps the NIC's default-route metric" || fail "nm metric: $(grep 'type bridge' "$FIX/calls")"
+echo true > "$FIX/netplan-eno1.dhcp4"
 got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 100 | tail -2)
 [ "$got" = "$(printf '      dhcp4-overrides:\n        route-metric: 100')" ] && pass "netplan: the bridge keeps the NIC's default-route metric" || fail "netplan metric: [$got]"
 

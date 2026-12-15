@@ -136,6 +136,19 @@ wb_firewall_rules() {
     return 0
 }
 
+# Prints why the active rules cannot be read: a loaded netfilter module with no tool
+# to list it, or a tool that fails. An unread ruleset is never taken as empty.
+wb_firewall_unverified() {
+    if [ -d "$WB_SYS/module/nf_tables" ]; then
+        command -v nft >/dev/null 2>&1 || { echo "nf_tables is loaded but nft is not installed"; return 0; }
+        nft list ruleset >/dev/null 2>&1 || { echo "nft cannot list the ruleset"; return 0; }
+    fi
+    if [ -d "$WB_SYS/module/ip_tables" ] && ! command -v iptables-legacy-save >/dev/null 2>&1 && ! command -v iptables-save >/dev/null 2>&1; then
+        echo "ip_tables is loaded but iptables-save is not installed"; return 0
+    fi
+    return 1
+}
+
 wb_firewall_names() {
     local nic="$1" tok
     wb_firewall_rules | tr -s ' \t{},"!' '\n' | sort -u |
@@ -246,6 +259,10 @@ wb_why_not() {
     fi
     if command -v nmcli >/dev/null 2>&1 && nmcli -g NAME connection show 2>/dev/null | grep -qx -e "$WB_BRIDGE" -e "$WB_BRIDGE-port-$nic"; then
         echo "a NetworkManager connection named $WB_BRIDGE exists already"; return 1
+    fi
+    local fwr
+    if fwr=$(wb_firewall_unverified); then
+        echo "the firewall rules cannot be checked ($fwr)"; return 1
     fi
     if wb_firewall_names "$nic"; then
         echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1

@@ -86,7 +86,7 @@ cat > "$STUB/ss" <<'EOF'
 case "$*" in *-Htlnp*) cat "$FIX/ss-listen" 2>/dev/null ;; *-Htn6*) cat "$FIX/ss6" 2>/dev/null ;; *) cat "$FIX/ss" 2>/dev/null ;; esac
 EOF
 for c in nft iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
-    printf '#!/usr/bin/env bash\ncat "$FIX/%s" 2>/dev/null\n' "$c" > "$STUB/$c"
+    printf '#!/usr/bin/env bash\ncat "$FIX/%s" 2>/dev/null\nexit 0\n' "$c" > "$STUB/$c"
 done
 # ifup/ifdown keep state as classic ifupdown does: ifup on a configured
 # interface does nothing, so a restore must take the NIC down first.
@@ -491,6 +491,11 @@ mv "$STUB/brctl" "$STUB/brctl.off"
 out=$(PATH="$STUB:/usr/bin:/bin" lib wan_bridge_run)
 mv "$STUB/brctl.off" "$STUB/brctl"
 case "$out" in *"needs bridge-utils"*) ! grep -q "apt-get" "$FIX/calls" 2>/dev/null && pass "ifupdown with no brctl skips and installs nothing" || fail "apt ran" ;; *) fail "missing brctl: [$out]" ;; esac
+new_case; nm_owner; mkdir -p "$SYS/module/nf_tables"; mv "$STUB/nft" "$STUB/nft.off"
+got=$(PATH="$STUB:/usr/bin:/bin" why); mv "$STUB/nft.off" "$STUB/nft"
+case "$got" in *"nf_tables is loaded but nft is not installed"*) pass "a loaded nf_tables with no nft gives a skip" ;; *) fail "unverifiable nft not detected: [$got]" ;; esac
+new_case; nm_owner; mkdir -p "$SYS/module/nf_tables"
+[ -z "$(why)" ] && pass "a loaded nf_tables with nft that lists the rules is not a reason to skip" || fail "nft present skipped: [$(why)]"
 new_case; nm_owner; good_after; touch "$FIX/reject-apply"
 out=$(lib wan_bridge_run)
 case "$out" in *"old config is back"*) fail "a rejected apply unit reported a restore" ;; *"not confirmed back"*"restore.sh"*) pass "a rejected apply unit reports the restore as pending" ;; *) fail "rejected apply: [$out]" ;; esac

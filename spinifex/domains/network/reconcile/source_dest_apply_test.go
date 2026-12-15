@@ -3,8 +3,11 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 )
@@ -72,5 +75,95 @@ func TestApplySourceDestGuards_SyncFailureIsNotGuarded(t *testing.T) {
 	}
 	if len(res.failures) == 0 {
 		t.Error("a failed guard sync recorded no failure")
+	}
+}
+
+func portLSP(t *testing.T, m *mock.Client, portID string) *nbdb.LogicalSwitchPort {
+	t.Helper()
+	lsp, err := m.GetLogicalSwitchPort(context.Background(), topology.Port(portID))
+	if err != nil {
+		t.Fatalf("GetLogicalSwitchPort %s: %v", portID, err)
+	}
+	return lsp
+}
+
+// An existing port drops its address lock when the check is disabled, keeps
+// its MAC lock and its addresses, and gets the full lock back when enabled.
+func TestApplyPorts_PortSecurityConvergesBothWays(t *testing.T) {
+	t.Parallel()
+	rec, m := newTestReconciler(t)
+	ctx := context.Background()
+	intent := freshIntent(t)
+	if err := rec.Reconcile(ctx, intent); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	full := []string{"02:00:00:00:00:01 10.0.1.10"}
+	if got := portLSP(t, m, "eni-a").PortSecurity; !slices.Equal(got, full) {
+		t.Fatalf("port_security = %v, want %v", got, full)
+	}
+
+	port := intent.Ports["eni-a"]
+	port.SourceDestCheckDisabled = true
+	intent.Ports["eni-a"] = port
+	if err := rec.Reconcile(ctx, intent); err != nil {
+		t.Fatalf("Reconcile disabled: %v", err)
+	}
+	lsp := portLSP(t, m, "eni-a")
+	if !slices.Equal(lsp.PortSecurity, []string{"02:00:00:00:00:01"}) {
+		t.Errorf("disabled port_security = %v, want the MAC only", lsp.PortSecurity)
+	}
+	if !slices.Equal(lsp.Addresses, full) {
+		t.Errorf("disabled addresses = %v, want %v", lsp.Addresses, full)
+	}
+
+	port.SourceDestCheckDisabled = false
+	intent.Ports["eni-a"] = port
+	if err := rec.Reconcile(ctx, intent); err != nil {
+		t.Fatalf("Reconcile enabled: %v", err)
+	}
+	if got := portLSP(t, m, "eni-a").PortSecurity; !slices.Equal(got, full) {
+		t.Errorf("re-enabled port_security = %v, want %v", got, full)
+	}
+}
+
+// A port created with the check disabled gets the MAC lock in the same pass,
+// because the guard stage runs first.
+func TestApplyPorts_CreateDisabledPortAfterGuard(t *testing.T) {
+	t.Parallel()
+	rec, m := newTestReconciler(t)
+	intent := freshIntent(t)
+	port := intent.Ports["eni-a"]
+	port.SourceDestCheckDisabled = true
+	intent.Ports["eni-a"] = port
+	if err := rec.Reconcile(context.Background(), intent); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if got := portLSP(t, m, "eni-a").PortSecurity; !slices.Equal(got, []string{"02:00:00:00:00:01"}) {
+		t.Errorf("port_security = %v, want the MAC only", got)
+	}
+	if got := policiesWith(t, m, topology.VPCRouter("vpc-a"), policy.SourceDestGuardRole); len(got) != 1 {
+		t.Errorf("guards = %d, want 1", len(got))
+	}
+}
+
+// Without the guard a disabled port keeps the full lock, and the pass fails
+// so that it is retried.
+func TestApplyPorts_NoGuardKeepsAddressLock(t *testing.T) {
+	t.Parallel()
+	rec, m := newTestReconciler(t)
+	ctx := context.Background()
+	intent := freshIntent(t)
+	if err := rec.Reconcile(ctx, intent); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	port := intent.Ports["eni-a"]
+	port.SourceDestCheckDisabled = true
+	intent.Ports["eni-a"] = port
+	rec.peeringRoutes = failingPeeringRoutes{err: errors.New("ovsdb transact failed")}
+	if err := rec.Reconcile(ctx, intent); !errors.Is(err, ErrPassIncomplete) {
+		t.Fatalf("Reconcile = %v, want ErrPassIncomplete", err)
+	}
+	if got := portLSP(t, m, "eni-a").PortSecurity; !slices.Equal(got, []string{"02:00:00:00:00:01 10.0.1.10"}) {
+		t.Errorf("port_security without the guard = %v, want the full lock", got)
 	}
 }

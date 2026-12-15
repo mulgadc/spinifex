@@ -449,8 +449,8 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	if r.applySGs(ctx, intent, actual, pruneTopology, res); res.halted {
 		return
 	}
-	r.applySourceDestGuards(ctx, intent, actual, res)
-	if r.applyPorts(ctx, intent, actual, pruneTopology, res); res.halted {
+	guarded := r.applySourceDestGuards(ctx, intent, actual, res)
+	if r.applyPorts(ctx, intent, actual, guarded, pruneTopology, res); res.halted {
 		return
 	}
 	r.applyIGWs(ctx, intent, actual, res)

@@ -28,12 +28,12 @@ type lostCloneReply struct {
 	lostModel string
 }
 
-func (v *lostCloneReply) CreateVolume(ctx context.Context, in *ec2.CreateVolumeInput, accountID string) (*ec2.Volume, error) {
+func (v *lostCloneReply) CreateWeightsCloneAcknowledged(ctx context.Context, in *ec2.CreateVolumeInput, accountID, parent string, ack func(ctx context.Context, volumeID string) error) (*ec2.Volume, error) {
 	v.mu.Lock()
 	v.calls++
 	call := v.calls
 	v.mu.Unlock()
-	out, err := v.fakeVolume.CreateVolume(ctx, in, accountID)
+	out, err := v.fakeVolume.CreateWeightsCloneAcknowledged(ctx, in, accountID, parent, ack)
 	if err != nil || call != v.loseOn {
 		return out, err
 	}

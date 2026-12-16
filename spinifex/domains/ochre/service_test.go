@@ -5,6 +5,7 @@ import (
 	"errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -160,7 +161,13 @@ func TestEnsure_ReachesReady(t *testing.T) {
 	assert.Equal(t, StateReady, desc.Endpoint.State)
 	assert.NotEmpty(t, desc.Endpoint.BaseURL)
 	assert.False(t, desc.Endpoint.ReadyAt.IsZero())
-	assert.EqualValues(t, 5, desc.Endpoint.Generation, "claim, pending ENI, staged inventory, started-VM identities, READY")
+	assert.EqualValues(t, 8, desc.Endpoint.Generation,
+		"claim, pending ENI, one weights acknowledgment per member, staged inventory, started-VM identities, READY")
+	require.NotEmpty(t, h.volumes.parents)
+	for _, parent := range h.volumes.parents {
+		assert.True(t, strings.HasPrefix(parent, "bedrock-endpoint/"+resolveKey(awsidentifiers.GlobalAccountID, testModelID)+"@"),
+			"each clone names the acknowledging claim: %s", parent)
+	}
 }
 
 // A VM the launch reported started has run, so a later readiness failure
@@ -195,7 +202,7 @@ func TestEnsure_ReadinessFailureAfterStartedVMRetainsVMAndDependents(t *testing.
 	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes)
 	assert.Contains(t, volumes, got.WeightsVolumeID)
 	assert.Nil(t, got.PendingENI, "the staged inventory replaced the pending ENI")
-	assert.EqualValues(t, 4, got.Generation)
+	assert.EqualValues(t, 7, got.Generation, "three member acknowledgments precede the staged inventory")
 }
 
 // definiteRefusal is a launcher refusal marked as made before any guest started.
@@ -871,15 +878,50 @@ type hookVolumes struct {
 	onCreate func()
 }
 
-func (v *hookVolumes) CreateVolume(ctx context.Context, in *ec2.CreateVolumeInput, accountID string) (*ec2.Volume, error) {
+func (v *hookVolumes) CreateWeightsCloneAcknowledged(ctx context.Context, in *ec2.CreateVolumeInput, accountID, parent string, ack func(ctx context.Context, volumeID string) error) (*ec2.Volume, error) {
 	v.onCreate()
-	return v.fakeVolume.CreateVolume(ctx, in, accountID)
+	return v.fakeVolume.CreateWeightsCloneAcknowledged(ctx, in, accountID, parent, ack)
 }
 
 func withVolumeHook(h *launchHarness, onCreate func()) func(*LaunchDeps) {
 	var once sync.Once
 	return func(d *LaunchDeps) {
 		d.Volume = &hookVolumes{fakeVolume: h.volumes, onCreate: func() { once.Do(onCreate) }}
+	}
+}
+
+// testMemberCount is the number of bundle members testModelID launches.
+const testMemberCount = 3
+
+// confirmedCloneHook runs onDone once, after clone number n succeeds and
+// before the launch writes its staged inventory.
+type confirmedCloneHook struct {
+	*fakeVolume
+
+	mu     sync.Mutex
+	n      int
+	done   int
+	onDone func()
+}
+
+func (v *confirmedCloneHook) CreateWeightsCloneAcknowledged(ctx context.Context, in *ec2.CreateVolumeInput, accountID, parent string, ack func(ctx context.Context, volumeID string) error) (*ec2.Volume, error) {
+	out, err := v.fakeVolume.CreateWeightsCloneAcknowledged(ctx, in, accountID, parent, ack)
+	if err != nil {
+		return out, err
+	}
+	v.mu.Lock()
+	v.done++
+	fire := v.done == v.n
+	v.mu.Unlock()
+	if fire {
+		v.onDone()
+	}
+	return out, nil
+}
+
+func withClonesConfirmed(h *launchHarness, n int, onDone func()) func(*LaunchDeps) {
+	return func(d *LaunchDeps) {
+		d.Volume = &confirmedCloneHook{fakeVolume: h.volumes, n: n, onDone: onDone}
 	}
 }
 
@@ -986,8 +1028,9 @@ func TestEnsure_InvalidLaunchResultRetainsClaimAndInventory(t *testing.T) {
 	}
 }
 
-// A superseded claim refuses the staging write, so nothing is dispatched.
-func TestEnsure_StagingConflictPreventsDispatch(t *testing.T) {
+// A superseded claim refuses the first weights acknowledgment, so no clone
+// request is sent and nothing is dispatched.
+func TestEnsure_WeightsAckConflictPreventsClone(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
@@ -1004,13 +1047,15 @@ func TestEnsure_StagingConflictPreventsDispatch(t *testing.T) {
 	require.NoError(t, supersedeErr)
 
 	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher must not be called")
+	assert.Empty(t, h.volumes.created, "a refused weights acknowledgment sends no clone request")
 	got, found, err := s.store.get(t.Context(), key)
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, replacement, got, "the replacement claim is untouched")
 }
 
-func TestEnsure_StagingWriteErrorPreventsDispatch(t *testing.T) {
+// An unconfirmed weights acknowledgment sends no clone request.
+func TestEnsure_WeightsAckWriteErrorPreventsClone(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 	var nc *nats.Conn
@@ -1023,6 +1068,50 @@ func TestEnsure_StagingWriteErrorPreventsDispatch(t *testing.T) {
 	require.NoError(t, err)
 	s.WaitLaunches()
 
+	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher must not be called")
+	assert.Empty(t, h.volumes.created, "an unconfirmed weights acknowledgment sends no clone request")
+}
+
+// A superseded claim refuses the staging write after every clone is
+// confirmed, so nothing is dispatched.
+func TestEnsure_StagingConflictPreventsDispatch(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var s *Service
+	var replacement EndpointRecord
+	var supersedeErr error
+	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withClonesConfirmed(h, testMemberCount, func() {
+		replacement, supersedeErr = supersede(t.Context(), s, key)
+	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	require.NoError(t, supersedeErr)
+
+	assert.Len(t, h.volumes.created, testMemberCount, "fixture: every clone was confirmed before the staging write")
+	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher must not be called")
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, replacement, got, "the replacement claim is untouched")
+}
+
+func TestEnsure_StagingWriteErrorPreventsDispatch(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	var nc *nats.Conn
+	var s *Service
+	s, nc = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withClonesConfirmed(h, testMemberCount, func() {
+		nc.Close()
+	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	assert.Len(t, h.volumes.created, testMemberCount, "fixture: every clone was confirmed before the staging write")
 	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher must not be called")
 }
 

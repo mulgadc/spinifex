@@ -285,23 +285,30 @@ type fakeVolume struct {
 	mu      sync.Mutex
 	nextID  int
 	created []*ec2.CreateVolumeInput
+	parents []string
 	deleted []string
-	// failCreate, when set, makes CreateVolume return this error instead.
+	// failCreate, when set, makes an acknowledged clone return this error
+	// after its provider work.
 	failCreate error
 }
 
-func (f *fakeVolume) CreateVolume(_ context.Context, in *ec2.CreateVolumeInput, _ string) (*ec2.Volume, error) {
-	f.mu.Lock()
-	f.created = append(f.created, in)
-	f.mu.Unlock()
-	if f.failCreate != nil {
-		return nil, f.failCreate
-	}
+func (f *fakeVolume) CreateWeightsCloneAcknowledged(ctx context.Context, in *ec2.CreateVolumeInput, _, parent string, ack func(ctx context.Context, volumeID string) error) (*ec2.Volume, error) {
 	f.mu.Lock()
 	f.nextID++
-	id := f.nextID
+	id := fmt.Sprintf("vol-%d", f.nextID)
 	f.mu.Unlock()
-	return &ec2.Volume{VolumeId: aws.String(fmt.Sprintf("vol-%d", id))}, nil
+	if err := ack(ctx, id); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.created = append(f.created, in)
+	f.parents = append(f.parents, parent)
+	fail := f.failCreate
+	f.mu.Unlock()
+	if fail != nil {
+		return nil, fail
+	}
+	return &ec2.Volume{VolumeId: aws.String(id)}, nil
 }
 
 func (f *fakeVolume) DeleteVolume(_ context.Context, in *ec2.DeleteVolumeInput, _ string) (*ec2.DeleteVolumeOutput, error) {
@@ -508,10 +515,15 @@ func (h *launchHarness) deps() LaunchDeps {
 	}
 }
 
+// acceptWeights is an AcknowledgeWeights that records nothing.
+func acceptWeights(context.Context, LaunchMemberOutput, string) error { return nil }
+
 func testLaunchInput() LaunchInput {
 	return LaunchInput{
-		GroupID:      testModelID,
-		InstanceType: "g5.xlarge",
+		GroupID:            testModelID,
+		InstanceType:       "g5.xlarge",
+		AcknowledgeWeights: acceptWeights,
+		WeightsParent:      "test-parent",
 		Members: []LaunchMemberInput{
 			{ModelID: testModelID, Family: FamilyMeta, VLLMArgs: []string{"--dtype=bfloat16"}},
 		},

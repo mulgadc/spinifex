@@ -19,8 +19,10 @@ import (
 // Service.runLaunch actually builds from LookupCoServeGroup.
 func bundleLaunchInput() LaunchInput {
 	return LaunchInput{
-		GroupID:      "ochre-demo-bundle",
-		InstanceType: "g5.xlarge",
+		GroupID:            "ochre-demo-bundle",
+		InstanceType:       "g5.xlarge",
+		AcknowledgeWeights: acceptWeights,
+		WeightsParent:      "test-parent",
 		Members: []LaunchMemberInput{
 			{ModelID: "nomic-embed-text-v1.5", Family: FamilyTEI},
 			{ModelID: testModelID, Family: FamilyMeta, VLLMArgs: []string{"--dtype=bfloat16", "--gpu-memory-utilization=0.45"}},

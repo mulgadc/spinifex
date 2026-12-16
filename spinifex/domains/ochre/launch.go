@@ -55,6 +55,10 @@ var errRollbackIncomplete = errors.New("rollback incomplete")
 // because nothing yet proves its port is withdrawn.
 var errENIFencePending = errors.New("serving ENI kept until its port withdrawal is proved")
 
+// errWeightsUncertain marks a launch that stopped with an acknowledged weights
+// clone whose allocation is not confirmed. The claim keeps that clone's ID.
+var errWeightsUncertain = errors.New("weights clone outcome unknown")
+
 // ErrNoWeightsStaged is returned when no weights snapshot has been staged for
 // a model that otherwise has a serving spec — an operator must PutWeights
 // before the model is servable.
@@ -70,7 +74,9 @@ type launchVPCProvisioner interface {
 }
 
 type launchVolumeProvisioner interface {
-	CreateVolume(ctx context.Context, input *ec2.CreateVolumeInput, accountID string) (*ec2.Volume, error)
+	// CreateWeightsCloneAcknowledged calls ack with the chosen ID before any
+	// provider work; an ack error stops the clone with no allocation.
+	CreateWeightsCloneAcknowledged(ctx context.Context, input *ec2.CreateVolumeInput, accountID, parent string, ack func(ctx context.Context, volumeID string) error) (*ec2.Volume, error)
 	DeleteVolume(ctx context.Context, input *ec2.DeleteVolumeInput, accountID string) (*ec2.DeleteVolumeOutput, error)
 }
 
@@ -122,6 +128,10 @@ type LaunchInput struct {
 	// AcknowledgeENI, when set, records the serving interface ID before the
 	// VPC owner makes any effect. Its error stops the create with no VPC effects.
 	AcknowledgeENI eniAcknowledger
+	// AcknowledgeWeights records a member's weights clone ID before the volume
+	// owner sends any provider request. WeightsParent names the record it writes.
+	AcknowledgeWeights func(ctx context.Context, member LaunchMemberOutput, modelID string) error
+	WeightsParent      string
 	// Stage, when set, records the primary ENI and weights volumes before the
 	// launcher is called. An error from it stops the launch before dispatch.
 	Stage func(ctx context.Context, staged *LaunchOutput) error
@@ -253,7 +263,8 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	// Undo in reverse creation order. Each step appends its own undo as soon
 	// as the resource exists.
 	var rollback []func(context.Context) error
-	// unreleased holds each member whose weights volume undo did not complete.
+	// unreleased holds each member whose weights volume undo did not complete,
+	// and each member whose acknowledged clone is not confirmed.
 	unreleased := map[string]LaunchMemberOutput{}
 	// retained is what the claim names. Its serving ENI is never undone here;
 	// once a callee may have acted beyond it (unknown), only a marked refusal
@@ -283,6 +294,9 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 				out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP, Members: unreleased}
 			}
 			err = fmt.Errorf("%w; %w: %w; %w", err, errRollbackIncomplete, rbErr, errENIFencePending)
+		case retained != nil && len(unreleased) > 0:
+			out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP, Members: unreleased}
+			err = fmt.Errorf("%w; %w", err, errENIFencePending)
 		case retained != nil:
 			out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP}
 			err = fmt.Errorf("%w; %w", err, errENIFencePending)
@@ -308,8 +322,27 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		device := nthWeightsDevice(i)
 		devices[m.ModelID] = device
 
-		weightsVolumeID, err := createWeightsVolume(ctx, deps.Volume, az, snapshotIDs[m.ModelID], m.ModelID)
+		member := LaunchMemberOutput{Port: ports[m.ModelID], Family: m.Family}
+		acked := ""
+		ack := func(ctx context.Context, volumeID string) error {
+			member.WeightsVolumeID = volumeID
+			if err := in.AcknowledgeWeights(ctx, member, m.ModelID); err != nil {
+				return err
+			}
+			acked = volumeID
+			return nil
+		}
+		weightsVolumeID, err := createWeightsVolume(ctx, deps.Volume, az, snapshotIDs[m.ModelID], m.ModelID, in.WeightsParent, ack)
+		if err == nil && weightsVolumeID != acked {
+			err = fmt.Errorf("bedrock: clone weights volume for %s returned %q, not the acknowledged %q", m.ModelID, weightsVolumeID, acked)
+		}
 		if err != nil {
+			if acked != "" {
+				// The clone may exist under its acknowledged ID: keep it, never undo it.
+				member.WeightsVolumeID = acked
+				unreleased[m.ModelID] = member
+				return nil, fmt.Errorf("%w: %w", errWeightsUncertain, err)
+			}
 			return nil, err
 		}
 		volumeIDs[m.ModelID] = weightsVolumeID
@@ -444,6 +477,8 @@ func validateLaunchInput(in LaunchInput) error {
 		return errors.New("bedrock: LaunchServingVM empty group id")
 	case in.InstanceType == "":
 		return errors.New("bedrock: LaunchServingVM empty instance type")
+	case in.AcknowledgeWeights == nil || in.WeightsParent == "":
+		return errors.New("bedrock: LaunchServingVM needs a weights acknowledgment and its parent")
 	case len(in.Members) == 0:
 		return errors.New("bedrock: LaunchServingVM no members")
 	}
@@ -530,8 +565,8 @@ func deleteLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, eniID str
 // createWeightsVolume COW-clones modelID's staged weights snapshot into a
 // fresh volume this endpoint's VM attaches — Phase-0's bake-into-a-volume,
 // CreateSnapshot, COW-clone-per-endpoint resolution.
-func createWeightsVolume(ctx context.Context, volSvc launchVolumeProvisioner, az, snapshotID, modelID string) (string, error) {
-	volume, err := volSvc.CreateVolume(ctx, &ec2.CreateVolumeInput{
+func createWeightsVolume(ctx context.Context, volSvc launchVolumeProvisioner, az, snapshotID, modelID, parent string, ack func(ctx context.Context, volumeID string) error) (string, error) {
+	volume, err := volSvc.CreateWeightsCloneAcknowledged(ctx, &ec2.CreateVolumeInput{
 		AvailabilityZone: aws.String(az),
 		SnapshotId:       aws.String(snapshotID),
 		VolumeType:       aws.String("gp3"),
@@ -542,7 +577,7 @@ func createWeightsVolume(ctx context.Context, volSvc launchVolumeProvisioner, az
 				{Key: aws.String(bedrockInstanceTagKey), Value: aws.String(modelID)},
 			},
 		}},
-	}, awsidentifiers.GlobalAccountID)
+	}, awsidentifiers.GlobalAccountID, parent+"#"+modelID, ack)
 	if err != nil {
 		return "", fmt.Errorf("bedrock: clone weights volume for %s from snapshot %s: %w", modelID, snapshotID, err)
 	}

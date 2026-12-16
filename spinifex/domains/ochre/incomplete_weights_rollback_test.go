@@ -30,7 +30,7 @@ type secondCloneFails struct {
 	onDelete func()
 }
 
-func (v *secondCloneFails) CreateVolume(ctx context.Context, in *ec2.CreateVolumeInput, accountID string) (*ec2.Volume, error) {
+func (v *secondCloneFails) CreateWeightsCloneAcknowledged(ctx context.Context, in *ec2.CreateVolumeInput, accountID, parent string, ack func(ctx context.Context, volumeID string) error) (*ec2.Volume, error) {
 	v.mu.Lock()
 	v.calls++
 	call := v.calls
@@ -45,7 +45,7 @@ func (v *secondCloneFails) CreateVolume(ctx context.Context, in *ec2.CreateVolum
 	if call == 2 {
 		return nil, errors.New("synthetic clone failure before any volume")
 	}
-	return v.fakeVolume.CreateVolume(ctx, in, accountID)
+	return v.fakeVolume.CreateWeightsCloneAcknowledged(ctx, in, accountID, parent, ack)
 }
 
 func (v *secondCloneFails) DeleteVolume(ctx context.Context, in *ec2.DeleteVolumeInput, accountID string) (*ec2.DeleteVolumeOutput, error) {

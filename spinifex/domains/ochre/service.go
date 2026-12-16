@@ -6,6 +6,7 @@ import (
 	"fmt"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -341,6 +342,23 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 			*staged = true
 			return nil
 		},
+		AcknowledgeWeights: func(ctx context.Context, member LaunchMemberOutput, modelID string) error {
+			ackRec := rec
+			ackRec.Members = maps.Clone(rec.Members)
+			if ackRec.Members == nil {
+				ackRec.Members = map[string]MemberEndpoint{}
+			}
+			ackRec.Members[modelID] = MemberEndpoint(member)
+			ackRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &ackRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = ackRec, next
+			*staged = true
+			return nil
+		},
+		WeightsParent: "bedrock-endpoint/" + key + "@" + rec.CreatedAt.Format(time.RFC3339Nano),
 		Stage: func(ctx context.Context, known *LaunchOutput) error {
 			stagedRec := rec
 			applyLaunchOutput(&stagedRec, known)
@@ -367,7 +385,8 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		notLaunched := errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched)
 		var msg string
 		switch {
-		case errors.Is(err, errRollbackIncomplete) && rec.PendingENI != nil && rec.PendingENI.ID == out.ENIID && len(out.Members) > 0:
+		case rec.PendingENI != nil && rec.PendingENI.ID == out.ENIID && (len(out.Members) > 0 || len(rec.Members) > 0) &&
+			(errors.Is(err, errRollbackIncomplete) || errors.Is(err, errWeightsUncertain) || errors.Is(err, errENIFencePending)):
 			s.recordUnreleasedVolumes(ctx, key, rec, rev, spec.GroupID, out, err)
 			return
 		case errors.Is(err, errRollbackIncomplete):
@@ -428,8 +447,8 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 	}
 }
 
-// recordUnreleasedVolumes names the members whose volume undo failed on the
-// pending claim, at its acknowledged revision, so a leftover clone stays named.
+// recordUnreleasedVolumes sets the pending claim's members to exactly those
+// whose clone is unconfirmed or whose undo failed, at its acknowledged revision.
 func (s *Service) recordUnreleasedVolumes(ctx context.Context, key string, rec EndpointRecord, rev uint64, groupID string, out *LaunchOutput, launchErr error) {
 	pending := rec
 	pending.Members = make(map[string]MemberEndpoint, len(out.Members))
@@ -439,12 +458,19 @@ func (s *Service) recordUnreleasedVolumes(ctx context.Context, key string, rec E
 	pending.Generation++
 	volumes := memberVolumeIDs(pending.Members)
 	if _, err := s.store.CompareAndSet(ctx, key, &pending, rev); err != nil {
-		slog.ErrorContext(ctx, "bedrock: weights rollback is incomplete and the claim write naming the unreleased volumes could not be confirmed",
-			"group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", err, "launchErr", launchErr)
+		slog.ErrorContext(ctx, "bedrock: launch stopped before any guest started and the claim write naming the unreleased weights volumes could not be confirmed",
+			"group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "acknowledgedVolumes", memberVolumeIDs(rec.Members),
+			"err", err, "launchErr", launchErr)
 		return
 	}
-	slog.ErrorContext(ctx, "bedrock: launch stopped before any guest started but weights rollback is incomplete; the claim keeps its pending ENI and names the unreleased volumes",
-		"group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", launchErr)
+	msg := "bedrock: launch stopped before any guest started; the claim keeps its pending ENI and no weights volume"
+	switch {
+	case errors.Is(launchErr, errWeightsUncertain):
+		msg = "bedrock: launch stopped with an unconfirmed weights clone; the claim keeps its pending ENI and names the unresolved volumes"
+	case errors.Is(launchErr, errRollbackIncomplete):
+		msg = "bedrock: launch stopped before any guest started but weights rollback is incomplete; the claim keeps its pending ENI and names the unreleased volumes"
+	}
+	slog.ErrorContext(ctx, msg, "group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", launchErr)
 }
 
 // applyLaunchOutput copies out's resources onto rec and returns the primary

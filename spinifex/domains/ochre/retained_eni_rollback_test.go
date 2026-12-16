@@ -104,7 +104,7 @@ func TestEnsure_MarkedAMIRefusalAfterStageRetainsClaim(t *testing.T) {
 		assertServingENIUntouched(t, h)
 		assert.Len(t, h.vpc.acked, 1, "pass %d: no further acknowledgment", pass)
 		assert.Len(t, servingCreates(h), 1, "pass %d: no further serving ENI", pass)
-		assert.Equal(t, volumes, len(h.volumes.created), "pass %d: no further weights volume", pass)
+		assert.Len(t, h.volumes.created, volumes, "pass %d: no further weights volume", pass)
 		assert.EqualValues(t, 1, h.launcher.launchCount.Load(), "pass %d: no further launch", pass)
 		if pass == 0 {
 			ensureAndWait(t, s)

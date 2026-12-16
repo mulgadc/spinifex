@@ -6,6 +6,7 @@ import (
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -202,9 +203,9 @@ func definiteRefusal() error {
 	return systeminstance.NotLaunched(errors.New(awserrors.ErrorInsufficientInstanceCapacity))
 }
 
-// A marked refusal started no VM: its resources are released and the claim
-// reverts for a clean retry.
-func TestEnsure_DefiniteRefusalRevertsToAbsent(t *testing.T) {
+// A marked refusal started no VM: its weights volumes are released, but the
+// claim keeps its confirmed serving ENI.
+func TestEnsure_DefiniteRefusalKeepsServingENI(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 	h.launcher.failLaunch = definiteRefusal()
@@ -214,11 +215,11 @@ func TestEnsure_DefiniteRefusalRevertsToAbsent(t *testing.T) {
 	require.NoError(t, err)
 	s.WaitLaunches()
 
-	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
-	require.NoError(t, err)
-	assert.Equal(t, StateAbsent, desc.Endpoint.State)
+	got := endpointRecord(t, s)
+	assert.Equal(t, StateStarting, got.State)
+	assert.Equal(t, "eni-2", got.ENIID)
 	assert.Empty(t, h.launcher.terminations(), "no VM started, so none is terminated")
-	assert.Equal(t, []string{"eni-2"}, h.vpc.deleted, "the unused ENI is released")
+	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
 	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, h.volumes.deleted, "the unused volumes are released")
 }
 
@@ -383,35 +384,42 @@ func TestEnsure_PanicBeforeENIAcknowledgedRevertsToAbsent(t *testing.T) {
 	assert.Equal(t, StateAbsent, desc.Endpoint.State)
 }
 
-// duringLaunchLauncher calls a test hook before the fake launcher returns.
-type duringLaunchLauncher struct {
-	*fakeInstanceLauncher
+// gatedWeights runs during, then refuses resolution while refuse is set, so a
+// launch fails before anything is created and reaches the abort.
+type gatedWeights struct {
+	WeightsResolver
 
+	refuse atomic.Bool
 	during func()
 }
 
-func (l *duringLaunchLauncher) LaunchSystemInstance(in *systeminstance.SystemInstanceInput) (*systeminstance.SystemInstanceOutput, error) {
-	l.during()
-	return l.fakeInstanceLauncher.LaunchSystemInstance(in)
+func (w *gatedWeights) Resolve(ctx context.Context, modelID string) (string, bool, error) {
+	if w.during != nil {
+		w.during()
+	}
+	if w.refuse.Load() {
+		return "", false, nil
+	}
+	return w.WeightsResolver.Resolve(ctx, modelID)
 }
 
-func withDuringLaunch(h *launchHarness, during func()) func(*LaunchDeps) {
-	return func(d *LaunchDeps) {
-		d.Instance = &duringLaunchLauncher{fakeInstanceLauncher: h.launcher, during: during}
-	}
+func withWeights(w *gatedWeights) func(*LaunchDeps) {
+	return func(d *LaunchDeps) { d.Weights = w }
 }
 
 func TestEnsure_LaunchErrorWithSupersededClaimKeepsReplacement(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
-	h.launcher.failLaunch = definiteRefusal()
 	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
 	var s *Service
 	var replacement EndpointRecord
 	var supersedeErr error
-	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withDuringLaunch(h, func() {
-		replacement, supersedeErr = supersede(t.Context(), s, key)
-	}))
+	var once sync.Once
+	weights := &gatedWeights{WeightsResolver: h.weights, during: func() {
+		once.Do(func() { replacement, supersedeErr = supersede(t.Context(), s, key) })
+	}}
+	weights.refuse.Store(true)
+	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withWeights(weights))
 
 	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
@@ -422,6 +430,7 @@ func TestEnsure_LaunchErrorWithSupersededClaimKeepsReplacement(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found, "the abort must not delete a later claim")
 	assert.Equal(t, replacement, got)
+	assert.Zero(t, h.vpc.nextID, "the launch failed before any ENI")
 }
 
 func TestEnsure_PanicWithSupersededClaimKeepsReplacement(t *testing.T) {
@@ -450,19 +459,21 @@ func TestEnsure_PanicWithSupersededClaimKeepsReplacement(t *testing.T) {
 func TestEnsure_RetryClaimsAfterAbortedLaunch(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
-	h.launcher.failLaunch = definiteRefusal()
-	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
+	weights := &gatedWeights{WeightsResolver: h.weights}
+	weights.refuse.Store(true)
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withWeights(weights))
 
 	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
 	s.WaitLaunches()
+	assert.Zero(t, h.vpc.nextID, "the aborted launch created nothing")
 
-	h.launcher.failLaunch = nil
+	weights.refuse.Store(false)
 	_, err = s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
 	s.WaitLaunches()
 
-	assert.EqualValues(t, 2, h.launcher.launchCount.Load(), "the retry must claim and launch again")
+	assert.EqualValues(t, 1, h.launcher.launchCount.Load(), "the retry must claim and launch")
 	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
 	assert.Equal(t, StateReady, desc.Endpoint.State)

@@ -369,6 +369,11 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		switch {
 		case errors.Is(err, errRollbackIncomplete):
 			msg = "bedrock: launch stopped before any guest started but rollback is incomplete; keeping the claim and its resources"
+		case errors.Is(err, errENIFencePending):
+			// Any weights volumes were released, so only the ENI is logged.
+			slog.ErrorContext(ctx, "bedrock: launch stopped before any guest started; keeping the claim and its confirmed serving ENI until its port withdrawal is proved",
+				"group", spec.GroupID, "eni", out.ENIID, "eniIp", out.PrivateIP, "notLaunched", notLaunched, "err", err)
+			return
 		case rec.PendingENI != nil:
 			msg = "bedrock: serving ENI create outcome unknown; keeping the claim and its acknowledged interface"
 		default:

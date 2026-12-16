@@ -51,6 +51,10 @@ func isENINotAllocated(err error) bool {
 // but could not confirm every undo.
 var errRollbackIncomplete = errors.New("rollback incomplete")
 
+// errENIFencePending marks a launch that kept its confirmed serving ENI
+// because nothing yet proves its port is withdrawn.
+var errENIFencePending = errors.New("serving ENI kept until its port withdrawal is proved")
+
 // ErrNoWeightsStaged is returned when no weights snapshot has been staged for
 // a model that otherwise has a serving spec — an operator must PutWeights
 // before the model is servable.
@@ -206,8 +210,8 @@ func nthWeightsDevice(n int) string {
 }
 
 // LaunchServingVM boots one shared serving VM for every member in in.Members.
-// Only a failure before dispatch or a marked refusal removes what it created.
-// Any other failure keeps everything and returns the known inventory with it.
+// Only a failure before dispatch or a marked refusal removes weights volumes;
+// a confirmed serving ENI is always kept and returned with the inventory.
 func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out *LaunchOutput, err error) {
 	if err := validateLaunchInput(in); err != nil {
 		return nil, err
@@ -249,8 +253,9 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	// Undo in reverse creation order. Each step appends its own undo as soon
 	// as the resource exists.
 	var rollback []func(context.Context) error
-	// retained is what the claim names. Once a callee may have acted beyond
-	// it (unknown), only a marked refusal whose undo completes releases it.
+	// retained is what the claim names. Its serving ENI is never undone here;
+	// once a callee may have acted beyond it (unknown), only a marked refusal
+	// still undoes the weights volumes.
 	var retained *LaunchOutput
 	unknown, vmStarted := false, false
 	defer func() {
@@ -268,9 +273,14 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		for _, v := range slices.Backward(rollback) {
 			rbErrs = append(rbErrs, v(rbCtx))
 		}
-		if rbErr := errors.Join(rbErrs...); rbErr != nil && retained != nil {
+		rbErr := errors.Join(rbErrs...)
+		switch {
+		case rbErr != nil && retained != nil:
 			out = retained
-			err = fmt.Errorf("%w; %w: %w", err, errRollbackIncomplete, rbErr)
+			err = fmt.Errorf("%w; %w: %w; %w", err, errRollbackIncomplete, rbErr, errENIFencePending)
+		case retained != nil:
+			out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP}
+			err = fmt.Errorf("%w; %w", err, errENIFencePending)
 		}
 	}()
 
@@ -284,9 +294,6 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		return nil, err
 	}
 	retained = &LaunchOutput{ENIID: eni.id, PrivateIP: eni.ip}
-	rollback = append(rollback, func(ctx context.Context) error {
-		return deleteLaunchENI(ctx, deps.VPC, eni.id)
-	})
 
 	ports := assignMemberPorts(in.Members)
 	devices := make(map[string]string, len(in.Members))

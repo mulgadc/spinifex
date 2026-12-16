@@ -265,21 +265,3 @@ func TestEnsure_FullSubnetRefusalAllowsRetry(t *testing.T) {
 	assert.Equal(t, enis[0], got.ENIID)
 	assert.Nil(t, got.PendingENI)
 }
-
-// A failure after the ENI is confirmed keeps the existing rollback, which
-// releases the claim.
-func TestEnsure_RollbackAfterConfirmedENIReleasesClaim(t *testing.T) {
-	t.Parallel()
-	h := newLaunchHarness()
-	h.volumes.failCreate = errors.New("clone failed")
-	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
-
-	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
-	require.NoError(t, err)
-	s.WaitLaunches()
-
-	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
-	require.NoError(t, err)
-	assert.Equal(t, StateAbsent, desc.Endpoint.State)
-	assert.Equal(t, []string{"eni-2"}, h.vpc.deleted)
-}

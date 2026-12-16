@@ -108,17 +108,20 @@ func TestLaunchServingVM_RejectsIncompleteInput(t *testing.T) {
 	}
 }
 
-func TestLaunchServingVM_RollsBackOnVMLaunchFailure(t *testing.T) {
+// A marked refusal releases the weights volume but keeps the confirmed serving
+// ENI, which it returns alone with the pending-fence error.
+func TestLaunchServingVM_MarkedRefusalKeepsServingENI(t *testing.T) {
 	h := newLaunchHarness()
 	h.launcher.failLaunch = systeminstance.NotLaunched(errors.New("no capacity"))
 
 	out, err := LaunchServingVM(t.Context(), h.deps(), testLaunchInput())
-	require.Error(t, err)
-	assert.Nil(t, out, "a released launch reports no inventory")
-
-	// The ENI and the cloned weights volume must not outlive the failed launch.
-	assert.NotEmpty(t, h.vpc.deleted)
-	assert.NotEmpty(t, h.volumes.deleted)
+	require.ErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched)
+	require.ErrorIs(t, err, errENIFencePending)
+	require.NotNil(t, out)
+	assert.Equal(t, LaunchOutput{ENIID: "eni-2", PrivateIP: "10.244.1.3"}, *out)
+	assert.Empty(t, h.vpc.detached)
+	assert.Empty(t, h.vpc.deleted)
+	assert.Len(t, h.volumes.deleted, 1)
 }
 
 // An unmarked launcher error leaves the outcome unknown: nothing is removed
@@ -165,10 +168,13 @@ func TestLaunchServingVM_StageErrorPreventsDispatch(t *testing.T) {
 
 	out, err := LaunchServingVM(t.Context(), h.deps(), in)
 	require.ErrorContains(t, err, "revision conflict")
-	assert.Nil(t, out)
+	require.ErrorIs(t, err, errENIFencePending)
+	require.NotNil(t, out)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Empty(t, out.Members, "released volumes are not returned")
 	assert.Zero(t, h.launcher.launchCount.Load())
-	assert.Equal(t, []string{"eni-2"}, h.vpc.deleted, "undispatched resources are released")
-	assert.Len(t, h.volumes.deleted, 3)
+	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
+	assert.Len(t, h.volumes.deleted, 3, "undispatched volumes are released")
 }
 
 // A marked refusal whose undo fails returns the inventory it could not release.

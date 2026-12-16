@@ -429,6 +429,9 @@ var (
 	// errorLookupByService instead, so an ACM call site is not stuck with EKS's
 	// "cluster already exists" text.
 	ErrorACMResourceInUse = ErrorEKSResourceInUse
+	// ErrorLambdaResourceInUse aliases the same wire code for Lambda, which
+	// answers it with HTTP 400; errorLookupByService carries that status.
+	ErrorLambdaResourceInUse = ErrorEKSResourceInUse
 	// ErrorACMRequestInProgress is what GetCertificate returns for a certificate
 	// that exists but has not been issued yet (still PENDING_VALIDATION), so a
 	// client polling for the body can tell "not ready" apart from "not mine".
@@ -817,6 +820,9 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 	// or bedrockResourceNotFoundMessage.
 	"bedrock-agent-runtime": {
 		ErrorResourceNotFoundException: {HTTPCode: 404, Message: bedrockAgentResourceNotFoundMessage},
+	},
+	"lambda": {
+		ErrorLambdaResourceInUse: {HTTPCode: 400, Message: "The operation cannot be performed because the resource is in use."},
 	},
 	"rds": {
 		ErrorOperationNotSupported: {HTTPCode: 400, Message: "The specified RDS action is not supported in the RDS v1 API."},

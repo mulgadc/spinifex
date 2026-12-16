@@ -145,6 +145,8 @@ type mappingPage struct {
 		FunctionArn           string   `json:"FunctionArn"`
 		EventSourceArn        string   `json:"EventSourceArn"`
 		FunctionResponseTypes []string `json:"FunctionResponseTypes"`
+		State                 string   `json:"State"`
+		BatchSize             int64    `json:"BatchSize"`
 	} `json:"EventSourceMappings"`
 	NextMarker string `json:"NextMarker"`
 }

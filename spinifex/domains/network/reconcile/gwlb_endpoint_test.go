@@ -255,3 +255,30 @@ func TestLoadGWLBEndpoints_Refuses(t *testing.T) {
 		})
 	}
 }
+
+// A route of the table associated with the internet gateway matches traffic
+// that enters at the gateway port, for the subnet CIDR it names.
+func TestApplyEndpointRoutes_EdgeTableMatchesTheGatewayPort(t *testing.T) {
+	t.Parallel()
+	rec, m := newTestReconciler(t)
+	intent := gwlbIntent(t, true)
+	intent.ENIRoutes = loadInterfaceRoutes(intent.VPCs, intent.Subnets, []ec2routetable.RouteTableRecord{
+		{RouteTableId: "rtb-main", VpcId: "vpc-a", IsMain: true},
+		{RouteTableId: "rtb-edge", VpcId: "vpc-a",
+			Associations: []ec2routetable.AssociationRecord{{AssociationId: "rtbassoc-1", GatewayId: "igw-a"}},
+			Routes:       []ec2routetable.RouteRecord{{DestinationCidrBlock: "10.0.1.0/24", VpcEndpointId: "vpce-1"}}},
+	})
+	if err := rec.Reconcile(context.Background(), intent); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	router := topology.VPCRouter("vpc-a")
+	drops := policiesWith(t, m, router, policy.EndpointRouteDropRole)
+	if len(drops) != 1 || drops[0].Match != `inport == "gw-vpc-a" && ip4.dst == 10.0.1.0/24` {
+		t.Errorf("drops = %+v", drops)
+	}
+	reroutes := policiesWith(t, m, router, policy.EndpointRerouteRole)
+	if len(reroutes) != 1 || reroutes[0].Match != `inport == "gw-vpc-a" && ip4.dst == 10.0.1.0/24` ||
+		!slices.Equal(reroutes[0].Nexthops, []string{"10.0.2.20"}) {
+		t.Errorf("reroutes = %+v", reroutes)
+	}
+}

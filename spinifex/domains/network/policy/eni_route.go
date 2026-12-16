@@ -38,6 +38,9 @@ type InterfaceRouteSpec struct {
 	Exclude      []netip.Prefix
 	Reroute      *InterfaceReroute
 	EndpointID   string
+	// EdgeVPC is set, and SubnetID empty, for a route of a table associated
+	// with the VPC's internet gateway: it matches traffic entering there.
+	EdgeVPC string
 }
 
 // InterfaceRouteRows compiles one route to its drop and, while the interface
@@ -47,7 +50,12 @@ func InterfaceRouteRows(spec InterfaceRouteSpec) []nbdb.LogicalRouterPolicy {
 	if spec.EndpointID != "" {
 		dropRole, rerouteRole = EndpointRouteDropRole, EndpointRerouteRole
 	}
-	rows := routeRows(spec.RouteTableID, spec.SubnetID, spec.Dest, spec.Exclude, dropRole)
+	inport, label := topology.SubnetRouterPort(spec.SubnetID), spec.SubnetID
+	if spec.EdgeVPC != "" {
+		inport = topology.GatewayRouterPort(spec.EdgeVPC)
+		label = inport
+	}
+	rows := routeRowsAt(inport, spec.RouteTableID, label, spec.Dest, spec.Exclude, dropRole)
 	r := spec.Reroute
 	if r == nil {
 		return rows
@@ -61,7 +69,7 @@ func InterfaceRouteRows(spec InterfaceRouteSpec) []nbdb.LogicalRouterPolicy {
 	if spec.EndpointID != "" {
 		ids["spinifex:vpce_id"] = spec.EndpointID
 	}
-	return append(rows, rerouteRow(spec.SubnetID, spec.Dest, spec.Dest, spec.Exclude, r.Nexthop, ids))
+	return append(rows, rerouteRowAt(inport, label, spec.Dest, spec.Dest, spec.Exclude, r.Nexthop, ids))
 }
 
 func isInterfaceRouteRow(p *nbdb.LogicalRouterPolicy) bool {

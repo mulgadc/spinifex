@@ -592,7 +592,7 @@ func (s *RouteTableServiceImpl) DeleteRouteTable(ctx context.Context, input *ec2
 
 	// Check for non-main associations (subnets still using this table)
 	for _, assoc := range record.Associations {
-		if !assoc.Main && assoc.SubnetId != "" {
+		if !assoc.Main && (assoc.SubnetId != "" || assoc.GatewayId != "") {
 			return nil, awserrors.HasDependencies("routeTable", rtbID)
 		}
 	}
@@ -618,6 +618,7 @@ var describeRouteTablesValidFilters = map[string]bool{
 	"association.main":                       true,
 	"association.route-table-association-id": true,
 	"association.subnet-id":                  true,
+	"association.gateway-id":                 true,
 	"route.destination-cidr-block":           true,
 	"route.destination-prefix-list-id":       true,
 	"route.gateway-id":                       true,
@@ -964,6 +965,9 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 
+	if err := s.checkEdgeRoute(ctx, accountID, record, EdgeGateway(record), route, destCidr); err != nil {
+		return nil, err
+	}
 	// Only a route to an interface or an endpoint may be as specific as a
 	// subnet of the VPC.
 	toInterface := route.NetworkInterfaceId != "" || route.VpcEndpointId != ""
@@ -1179,6 +1183,9 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
+	if err := s.checkEdgeRoute(ctx, accountID, record, EdgeGateway(record), replacement, destCidr); err != nil {
+		return nil, err
+	}
 	// An interface route at a subnet CIDR cannot take another target.
 	if replacement.NetworkInterfaceId == "" && replacement.VpcEndpointId == "" {
 		if err := checkRouteOutsideVPC(record, destCidr); err != nil {
@@ -1232,6 +1239,9 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 func (s *RouteTableServiceImpl) AssociateRouteTable(ctx context.Context, input *ec2.AssociateRouteTableInput, accountID string) (*ec2.AssociateRouteTableOutput, error) {
 	if input.RouteTableId == nil || *input.RouteTableId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
+	}
+	if aws.StringValue(input.SubnetId) == "" && aws.StringValue(input.GatewayId) != "" && s.vpceAdmit != nil {
+		return s.associateGateway(ctx, accountID, *input.RouteTableId, *input.GatewayId)
 	}
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
@@ -1367,6 +1377,9 @@ func (s *RouteTableServiceImpl) DisassociateRouteTable(ctx context.Context, inpu
 				if assoc.Main {
 					return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 				}
+				if assoc.GatewayId != "" {
+					return s.disassociateGateway(ctx, accountID, record.RouteTableId, assocID)
+				}
 				departingSubnetID := assoc.SubnetId
 				if err := s.mutateRouteTableCAS(ctx, accountID, record.RouteTableId, func(rec *RouteTableRecord) (bool, error) {
 					for j, a := range rec.Associations {
@@ -1456,6 +1469,10 @@ func (s *RouteTableServiceImpl) ReplaceRouteTableAssociation(ctx context.Context
 		for i, assoc := range oldRecord.Associations {
 			if assoc.AssociationId != assocID {
 				continue
+			}
+			// Moving an internet gateway association is not supported.
+			if assoc.GatewayId != "" {
+				return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 			}
 
 			// If replacing a main association, swap main table for the VPC
@@ -1554,6 +1571,12 @@ func rtbMatchesFilters(record *RouteTableRecord, filters map[string][]string) bo
 		case "association.subnet-id":
 			if !slices.ContainsFunc(record.Associations, func(a AssociationRecord) bool {
 				return awsfilters.MatchesAny(values, a.SubnetId)
+			}) {
+				return false
+			}
+		case "association.gateway-id":
+			if !slices.ContainsFunc(record.Associations, func(a AssociationRecord) bool {
+				return a.GatewayId != "" && awsfilters.MatchesAny(values, a.GatewayId)
 			}) {
 				return false
 			}
@@ -1841,6 +1864,9 @@ func recordToEC2(record *RouteTableRecord) *ec2.RouteTable {
 		}
 		if a.SubnetId != "" {
 			assoc.SubnetId = aws.String(a.SubnetId)
+		}
+		if a.GatewayId != "" {
+			assoc.GatewayId = aws.String(a.GatewayId)
 		}
 		rtb.Associations = append(rtb.Associations, assoc)
 	}

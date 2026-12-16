@@ -110,8 +110,13 @@ func PeeringRouteRows(spec PeeringRouteSpec) []nbdb.LogicalRouterPolicy {
 
 // routeRows is the drop of a route to dest on one subnet.
 func routeRows(rtbID, subnetID string, dest netip.Prefix, exclude []netip.Prefix, role string) []nbdb.LogicalRouterPolicy {
+	return routeRowsAt(topology.SubnetRouterPort(subnetID), rtbID, subnetID, dest, exclude, role)
+}
+
+// routeRowsAt is routeRows for traffic that enters the router on inport.
+func routeRowsAt(inport, rtbID, subnetID string, dest netip.Prefix, exclude []netip.Prefix, role string) []nbdb.LogicalRouterPolicy {
 	return []nbdb.LogicalRouterPolicy{{
-		Priority: routePriority(dest), Match: peeringRouteMatch(subnetID, dest, exclude),
+		Priority: routePriority(dest), Match: routeMatch(inport, dest, exclude),
 		Action: "drop", Options: map[string]string{},
 		ExternalIDs: map[string]string{
 			"spinifex:rtb_id":    rtbID,
@@ -125,12 +130,17 @@ func routeRows(rtbID, subnetID string, dest netip.Prefix, exclude []netip.Prefix
 // rerouteRow delivers deliver, the part of a route to dest that leaves over a
 // link, one above the route's drop. ids carry the owner, port and role.
 func rerouteRow(subnetID string, dest, deliver netip.Prefix, exclude []netip.Prefix, nexthop netip.Addr, ids map[string]string) nbdb.LogicalRouterPolicy {
+	return rerouteRowAt(topology.SubnetRouterPort(subnetID), subnetID, dest, deliver, exclude, nexthop, ids)
+}
+
+// rerouteRowAt is rerouteRow for traffic that enters the router on inport.
+func rerouteRowAt(inport, subnetID string, dest, deliver netip.Prefix, exclude []netip.Prefix, nexthop netip.Addr, ids map[string]string) nbdb.LogicalRouterPolicy {
 	ids["spinifex:subnet"] = subnetID
 	ids["spinifex:route_dst"] = dest.String()
 	// nexthops, not nexthop: OVN 26.03 ignores the deprecated column, which
 	// would leave only the drop below.
 	return nbdb.LogicalRouterPolicy{
-		Priority: routePriority(dest) + 1, Match: peeringRouteMatch(subnetID, deliver, exclude),
+		Priority: routePriority(dest) + 1, Match: routeMatch(inport, deliver, exclude),
 		Action: "reroute", Nexthops: []string{nexthop.String()}, Options: map[string]string{},
 		ExternalIDs: ids,
 	}
@@ -139,7 +149,11 @@ func rerouteRow(subnetID string, dest, deliver netip.Prefix, exclude []netip.Pre
 func routePriority(dest netip.Prefix) int { return peeringRouteBase + 2*dest.Bits() }
 
 func peeringRouteMatch(subnetID string, dst netip.Prefix, exclude []netip.Prefix) string {
-	match := fmt.Sprintf(`inport == %q && ip4.dst == %s`, topology.SubnetRouterPort(subnetID), dst)
+	return routeMatch(topology.SubnetRouterPort(subnetID), dst, exclude)
+}
+
+func routeMatch(inport string, dst netip.Prefix, exclude []netip.Prefix) string {
+	match := fmt.Sprintf(`inport == %q && ip4.dst == %s`, inport, dst)
 	for _, ex := range exclude {
 		if ex.IsValid() && dst.Overlaps(ex) {
 			match += fmt.Sprintf(` && ip4.dst != %s`, ex)

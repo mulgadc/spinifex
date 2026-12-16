@@ -33,6 +33,9 @@ func (r *reconciler) applyInterfaceRoutes(ctx context.Context, intent IntentStat
 			RouteTableID: route.RouteTableID, SubnetID: route.SubnetID, Dest: route.Dest, Exclude: route.Exclude,
 			EndpointID: route.EndpointID,
 		}
+		if route.Edge {
+			spec.EdgeVPC = route.VPCID
+		}
 		if appliance, ok := applianceOf(intent, route); ok {
 			spec.Reroute = &appliance
 			if !route.Inside && !igw[route.VPCID] {

@@ -46,4 +46,6 @@ type AssociationRecord struct {
 	AssociationId string `json:"association_id"`
 	SubnetId      string `json:"subnet_id,omitempty"` // empty for main table VPC association
 	Main          bool   `json:"main"`
+	// GatewayId is set, and SubnetId empty, for an internet gateway (edge) association.
+	GatewayId string `json:"gateway_id,omitempty"`
 }

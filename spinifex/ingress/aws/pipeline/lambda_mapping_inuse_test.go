@@ -59,7 +59,7 @@ func TestLambdaMappingInUseIsHTTP400(t *testing.T) {
 			resp := doRequest(app, r)
 			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 			assert.Equal(t, "ResourceInUseException", resp.Header.Get("X-Amzn-Errortype"))
-			assert.Contains(t, decodeJSONError(t, resp).Message, "event source mapping")
+			assert.Contains(t, decodeJSONError(t, resp).Message, "because it is in use. Its state is Disabling.")
 		})
 	}
 	m, after, err := store.Get(t.Context(), uuid)

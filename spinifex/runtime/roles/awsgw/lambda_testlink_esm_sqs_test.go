@@ -34,6 +34,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/eventsource"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/execution"
+	"github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
 	sqsrelay "github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/workerserve"
@@ -202,10 +203,23 @@ func e2eClient(h http.Handler, endpoint string, cred *credentials.Credentials) *
 	})))
 }
 
-// The poller signs as the execution role through the composed gateway to the
-// relay and SQS worker. A handled message is deleted and stays gone; a failed
-// one is delivered again and never deleted. The queue is then deleted.
-func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
+// e2eStack is the composed gateway serving SQS and Lambda over the relay, the
+// test-link guest, and the mapping poller, which start runs.
+type e2eStack struct {
+	relay    *sqsrelay.Relay
+	tap      *e2eTap
+	endpoint string
+	store    *eventsource.Store
+	runtime  *esmRuntime
+	guest    *e2eGuest
+	deps     awsapi.Deps
+	rec      function.Record
+	// cred signs as the producer, which may call every SQS and Lambda action.
+	cred *credentials.Credentials
+}
+
+func newE2EStack(t *testing.T) *e2eStack {
+	t.Helper()
 	ctx := t.Context()
 	_, nc, js := testutil.StartTestJetStream(t)
 	masterKey, err := iamdomain.GenerateMasterKey()
@@ -236,50 +250,12 @@ func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
 	_, err = iamSvc.CreateUser(e2eAccount, &iam.CreateUserInput{UserName: aws.String("producer")})
 	require.NoError(t, err)
 	_, err = iamSvc.PutUserPolicy(e2eAccount, &iam.PutUserPolicyInput{
-		UserName: aws.String("producer"), PolicyName: aws.String("sqs"),
-		PolicyDocument: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"}]}`),
+		UserName: aws.String("producer"), PolicyName: aws.String("sqs-lambda"),
+		PolicyDocument: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:*","lambda:*"],"Resource":"*"}]}`),
 	})
 	require.NoError(t, err)
 	key, err := iamSvc.CreateAccessKey(e2eAccount, &iam.CreateAccessKeyInput{UserName: aws.String("producer")})
 	require.NoError(t, err)
-
-	relay := &sqsrelay.Relay{}
-	const host, port = "localhost", "9999"
-	endpoint := sqsEndpoint(host, port)
-	gw, err := composeGateway(gatewayInputs{
-		Region:       "ap-southeast-2",
-		NATS:         nc,
-		IAM:          iamSvc,
-		Credentials:  credverify.New(iamSvc, stsSvc),
-		Admission:    accountadmission.New(iamSvc),
-		PublicRoutes: PublicRoutes(nil, nil, nil),
-		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsawsapi.Deps{STS: stsSvc, IAM: iamSvc})},
-	}, sqsRegistrations(relay, host, port)...)
-	require.NoError(t, err)
-	gw.DisableLogging = true
-	tap := &e2eTap{h: gw.SetupRoutes()}
-
-	_, _, workerJS := testutil.StartTestJetStream(t)
-	startE2EWorker(t, relay, workerJS)
-
-	producer := e2eClient(tap, endpoint, credentials.NewStaticCredentials(
-		aws.StringValue(key.AccessKey.AccessKeyId), aws.StringValue(key.AccessKey.SecretAccessKey), ""))
-	var url string
-	require.Eventually(t, func() bool {
-		out, err := producer.CreateQueueWithContext(ctx, &sqs.CreateQueueInput{QueueName: aws.String("in"),
-			Attributes: map[string]*string{sqs.QueueAttributeNameVisibilityTimeout: aws.String(fmt.Sprint(rec.Timeout))}})
-		if err != nil {
-			return false
-		}
-		url = aws.StringValue(out.QueueUrl)
-		return true
-	}, 10*time.Second, 20*time.Millisecond)
-	require.Equal(t, endpoint+"/"+e2eAccount+"/in", url)
-	okSent, err := producer.SendMessageWithContext(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(url), MessageBody: aws.String("ok-7c1d")})
-	require.NoError(t, err)
-	failSent, err := producer.SendMessageWithContext(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(url), MessageBody: aws.String("fail-2e9b")})
-	require.NoError(t, err)
-	okID, failID := aws.StringValue(okSent.MessageId), aws.StringValue(failSent.MessageId)
 
 	store, err := eventsource.Open(ctx, js)
 	require.NoError(t, err)
@@ -292,9 +268,72 @@ func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
 	r := newESMRuntime(func(context.Context) (*eventsource.Store, error) { return store, nil }, stsSvc, "ap-southeast-2")
 	r.interval = 20 * time.Millisecond
 	r.backoff = 10 * time.Millisecond
+	deps := awsapi.Deps{Meta: fn, Exec: exec, Sources: r.sources(),
+		Mappings: func(context.Context) (awsapi.MappingStore, error) { return store, nil }}
+
+	relay := &sqsrelay.Relay{}
+	const host, port = "localhost", "9999"
+	gw, err := composeGateway(gatewayInputs{
+		Region:       "ap-southeast-2",
+		NATS:         nc,
+		IAM:          iamSvc,
+		Credentials:  credverify.New(iamSvc, stsSvc),
+		Admission:    accountadmission.New(iamSvc),
+		PublicRoutes: PublicRoutes(nil, nil, nil),
+		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsawsapi.Deps{STS: stsSvc, IAM: iamSvc})},
+	}, append(sqsRegistrations(relay, host, port), lambdaTestRoutes(awsapi.NewRegistration(deps))...)...)
+	require.NoError(t, err)
+	gw.DisableLogging = true
+	return &e2eStack{relay: relay, tap: &e2eTap{h: gw.SetupRoutes()}, endpoint: sqsEndpoint(host, port),
+		store: store, runtime: r, guest: guest, deps: deps, rec: rec,
+		cred: credentials.NewStaticCredentials(aws.StringValue(key.AccessKey.AccessKeyId), aws.StringValue(key.AccessKey.SecretAccessKey), "")}
+}
+
+// start runs the poller against the composed gateway until the test ends.
+func (s *e2eStack) start(t *testing.T) {
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
-	r.start(runCtx, tap, awsapi.Deps{Meta: fn, Exec: exec}, endpoint)
+	s.runtime.start(runCtx, s.tap, s.deps, s.endpoint)
+}
+
+// createQueue creates name with a visibility timeout of the function timeout,
+// retrying until the worker serves the first call.
+func (s *e2eStack) createQueue(t *testing.T, producer *sqs.SQS, name string) string {
+	t.Helper()
+	var url string
+	require.Eventually(t, func() bool {
+		out, err := producer.CreateQueueWithContext(t.Context(), &sqs.CreateQueueInput{QueueName: aws.String(name),
+			Attributes: map[string]*string{sqs.QueueAttributeNameVisibilityTimeout: aws.String(fmt.Sprint(s.rec.Timeout))}})
+		if err != nil {
+			return false
+		}
+		url = aws.StringValue(out.QueueUrl)
+		return true
+	}, 10*time.Second, 20*time.Millisecond)
+	require.Equal(t, s.endpoint+"/"+e2eAccount+"/"+name, url)
+	return url
+}
+
+// The poller signs as the execution role through the composed gateway to the
+// relay and SQS worker. A handled message is deleted and stays gone; a failed
+// one is delivered again and never deleted. The queue is then deleted.
+func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
+	ctx := t.Context()
+	s := newE2EStack(t)
+	relay, tap, guest, store, rec := s.relay, s.tap, s.guest, s.store, s.rec
+
+	_, _, workerJS := testutil.StartTestJetStream(t)
+	startE2EWorker(t, relay, workerJS)
+
+	producer := e2eClient(tap, s.endpoint, s.cred)
+	url := s.createQueue(t, producer, "in")
+	okSent, err := producer.SendMessageWithContext(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(url), MessageBody: aws.String("ok-7c1d")})
+	require.NoError(t, err)
+	failSent, err := producer.SendMessageWithContext(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(url), MessageBody: aws.String("fail-2e9b")})
+	require.NoError(t, err)
+	okID, failID := aws.StringValue(okSent.MessageId), aws.StringValue(failSent.MessageId)
+
+	s.start(t)
 
 	m := esmMapping("u-e2e")
 	m.BatchSize = 1
@@ -397,6 +436,15 @@ func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
 // from the gateway's platform JetStream.
 func startE2EWorker(t *testing.T, r *sqsrelay.Relay, js jetstream.JetStream) {
 	t.Helper()
+	startE2EGateway(t, e2eRelayWorker{r: r, taker: e2eTaker}, js)
+}
+
+// e2eTaker is the identity of the test-owned SQS worker.
+var e2eTaker = sqsrelay.Taker{InstanceID: "i-0123456789abcdef0", Generation: 1, ClaimID: "claim-0001"}
+
+// startE2EGateway runs the real worker loop against gw.
+func startE2EGateway(t *testing.T, gw workerserve.Gateway, js jetstream.JetStream) {
+	t.Helper()
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
@@ -404,8 +452,7 @@ func startE2EWorker(t *testing.T, r *sqsrelay.Relay, js jetstream.JetStream) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		taker := sqsrelay.Taker{InstanceID: "i-0123456789abcdef0", Generation: 1, ClaimID: "claim-0001"}
-		_ = workerserve.Run(ctx, e2eRelayWorker{r: r, taker: taker}, js, key, nil)
+		_ = workerserve.Run(ctx, gw, js, key, nil)
 	}()
 	t.Cleanup(func() { cancel(); <-done })
 }

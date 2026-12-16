@@ -112,8 +112,9 @@ func TestADrainChangesNothingWithoutTheProvenSeal(t *testing.T) {
 	assert.False(t, h.marked(testAccount, testMigID))
 }
 
-// The drain marks every record of the account, reports the copies that may
-// still write, and is done once the executors stop and close them.
+// The drain marks every record of the account and reports the copies that
+// may still write. A stop close ends a copy whose holder is gone; an open
+// export stays open, as no close of it can be proven.
 func TestADrainMarksEveryRecordAndWaitsForTheCopies(t *testing.T) {
 	h := newHarness(t)
 	h.migration(testAccount, "mig-req", nil)
@@ -143,18 +144,20 @@ func TestADrainMarksEveryRecordAndWaitsForTheCopies(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CopyRequested, req.CopyState, "a marked request is never claimed")
 	assert.Equal(t, 0, h.vols.createdCount())
-	r = h.drain()
-	assert.Equal(t, map[string]string{migrationKey(testAccount, "mig-live"): BlockCopyRunning}, reasons(r),
-		"the terminal copy's export closed on confirmation")
 
 	h.expire()
+	r = h.drain()
+	assert.Equal(t, BlockStopPending, reasons(r)[migrationKey(testAccount, "mig-live")], "a stale copy is not done until a stop close ends it")
 	ex.Scan(t.Context())
 	r = h.drain()
-	assert.True(t, r.Done, "blocked: %v", r.Blocked)
+	assert.False(t, r.Done)
 	assert.Zero(t, r.Marked)
+	assert.Equal(t, map[string]string{migrationKey(testAccount, "mig-open"): BlockExportUnclosed}, reasons(r))
+	assert.Empty(t, h.unpublished(), "no close is sent for an export that the record cannot prove closed")
 	live, err := h.store.GetMigration(t.Context(), testAccount, "mig-live")
 	require.NoError(t, err)
 	assert.Equal(t, CopyFailed, live.CopyState)
+	assert.Empty(t, live.ClaimNode)
 }
 
 // The drain tells live work, a failed release and a lost process apart by

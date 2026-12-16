@@ -17,6 +17,7 @@ const (
 	BlockSessionHeld    = "session-held"
 	BlockUnreadable     = "record-unreadable"
 	BlockCopyRunning    = "copy-running"
+	BlockStopPending    = "stop-unfinished"
 	BlockExportUnclosed = "unpublish-unconfirmed"
 	BlockPublishUnknown = "publish-unanswered"
 	BlockRecordShape    = "record-unsupported"
@@ -113,6 +114,9 @@ func (d *AccountDrain) Drain(ctx context.Context, accountID, operationID string,
 			block(BlockPublishUnknown, key)
 		case m.exportOpen():
 			block(BlockExportUnclosed, key)
+		case m.CopyState == CopyClaimed || m.CopyState == CopyCopying:
+			// The holder is gone, but a stop close still has to end the record.
+			block(BlockStopPending, key)
 		}
 	}
 

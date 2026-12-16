@@ -33,17 +33,17 @@ type VolumeService interface {
 // Exports publishes a Spinifex volume for the copy to write.
 type Exports interface {
 	// Publish exports the volume on this node and returns its NBD URI. An
-	// error wraps ErrPublishAnswered only when the node answered the request,
-	// so it can no longer open the export.
+	// error wraps ErrPublishUnusable only when the node published an export
+	// that the copy cannot use; any other error leaves the export unknown.
 	Publish(ctx context.Context, accountID, volumeID string) (nbdURI string, err error)
-	// Unpublish closes the export on nodeID and returns when that node says
-	// that it is closed.
+	// Unpublish closes the export on nodeID and returns nil only when that
+	// node says that it closed an export of the volume.
 	Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error
 }
 
-// ErrPublishAnswered marks a publish error that the node gave in its answer.
-// Any other publish error leaves a request that may still open the export.
-var ErrPublishAnswered = errors.New("the node answered the publish")
+// ErrPublishUnusable marks a publish that the node completed with an export
+// that the copy cannot use, so the export is open and can be closed.
+var ErrPublishUnusable = errors.New("the node published an export that cannot be used")
 
 // VolumeQuota is the volume quota check of the EC2 CreateVolume action.
 type VolumeQuota interface {

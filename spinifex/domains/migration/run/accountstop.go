@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 )
 
@@ -90,13 +91,14 @@ func stoppedMessage(ctx context.Context, err error) string {
 var errMarked = errors.New("delete already requested")
 
 // ErrRecordShape means a record does not name its own key's account and
-// migration, or has no copy obligation, so no drain writes it.
+// migration, or has no copy state that this build knows, so no drain writes it.
 var ErrRecordShape = errors.New("the record does not match its key or is not a supported record")
 
 // checkShape refuses a record whose payload names another account or
-// migration than its key, or that predates the copy obligation.
+// migration than its key, or whose copy state this build does not know.
 func (m *Migration) checkShape(accountID, id string) error {
-	if m.AccountID != accountID || m.MigrationID != id || m.CopyState == "" {
+	known := slices.Contains([]string{CopyRequested, CopyClaimed, CopyCopying, CopyCopied, CopyFailed}, m.CopyState)
+	if m.AccountID != accountID || m.MigrationID != id || !known {
 		return fmt.Errorf("%w: migration %s of account %s", ErrRecordShape, id, accountID)
 	}
 	return nil
@@ -150,108 +152,35 @@ func (m *Migration) claimLive(now time.Time) bool {
 	return m.ClaimNode != "" && ms(now) <= m.LeaseExpiresAt+takeoverGrace.Milliseconds()
 }
 
-// stopCloseDue is true for a delete-requested record whose holder is gone and
-// that has an export to close or a copy state to end. A record with a publish
-// that has no answer is not taken: the record stays as it is, for the drain.
+// stopCloseDue is true for a delete-requested copy whose holder is gone and
+// that has no open export. A record with an open export stays as it is, as no
+// close of it can be proven.
 func (m *Migration) stopCloseDue(now time.Time) bool {
-	if !m.DeleteRequested || m.claimLive(now) || m.publishPending() {
+	if !m.DeleteRequested || m.claimLive(now) || m.exportOpen() {
 		return false
 	}
-	return m.exportOpen() || m.CopyState == CopyClaimed || m.CopyState == CopyCopying
+	return m.CopyState == CopyClaimed || m.CopyState == CopyCopying
 }
 
-// stopClose closes the exports of a delete-requested record whose copy ended
-// without a confirmed close, terminal records included. It claims the record
-// with a new epoch, so each of its writes is fenced like a copy write, and no
-// writer can start a publish after it. An export stays open on the record
-// until its node confirms the close.
+// stopClose ends a delete-requested copy whose holder is gone. One write moves
+// the epoch, so the old holder can write nothing more, and ends the copy.
 func (e *Executor) stopClose(ctx context.Context, accountID, id string) {
-	start := e.now()
-	claimed, err := e.Store.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
+	_, err := e.Store.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
 		if err := cur.checkShape(accountID, id); err != nil {
 			return err
 		}
-		if !cur.stopCloseDue(start) {
+		now := e.now()
+		if !cur.stopCloseDue(now) {
 			return errNotClaimable
 		}
-		cur.ClaimNode = e.NodeID
-		cur.ClaimEpoch++
-		cur.renew(start)
-		return nil
-	})
-	if err != nil {
-		if !errors.Is(err, errNotClaimable) && !errors.Is(err, ErrNotFound) && ctx.Err() == nil {
-			slog.WarnContext(ctx, "migration copy: stop claim failed", "migrationId", id, "err", err)
-		}
-		return
-	}
-	epoch := claimed.ClaimEpoch
-	held := func(cur *Migration) error {
-		if err := cur.checkShape(accountID, id); err != nil {
+		if err := cur.finishFailed(msgDeleteStopped, now); err != nil {
 			return err
-		}
-		if cur.ClaimNode != e.NodeID || cur.ClaimEpoch != epoch {
-			return errLostClaim
-		}
-		return nil
-	}
-	for _, v := range claimed.Volumes {
-		if !v.ExportOpen || !v.PublishDone {
-			continue
-		}
-		if err := e.unpublish(ctx, accountID, v); err != nil {
-			slog.WarnContext(ctx, "migration copy: export not confirmed closed", "migrationId", id, "volumeId", v.TargetVolumeID, "err", err)
-			continue
-		}
-		src := v.SourceVolumeID
-		_, err := e.Store.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
-			if err := held(cur); err != nil {
-				return err
-			}
-			for k := range cur.Volumes {
-				if cur.Volumes[k].SourceVolumeID == src {
-					cur.Volumes[k].ExportOpen, cur.Volumes[k].PublishDone = false, false
-				}
-			}
-			cur.renew(e.now())
-			return nil
-		})
-		if err != nil {
-			slog.WarnContext(ctx, "migration copy: store export close", "migrationId", id, "err", err)
-			return
-		}
-	}
-	now := e.now()
-	_, err = e.Store.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
-		if err := held(cur); err != nil {
-			return err
-		}
-		for _, v := range cur.Volumes {
-			if v.ExportOpen {
-				// The record keeps the claim until its lease ends; a later scan tries again.
-				cur.StatusMessage = msgDeleteStopped + "; the export of volume " + v.SourceVolumeID + " is not confirmed closed"
-				return nil
-			}
-		}
-		if cur.CopyState == CopyClaimed || cur.CopyState == CopyCopying {
-			if err := cur.finishFailed(msgDeleteStopped, now); err != nil {
-				return err
-			}
 		}
 		cur.ClaimNode = ""
+		cur.ClaimEpoch++
 		return nil
 	})
-	if err != nil && !errors.Is(err, errLostClaim) {
-		slog.WarnContext(ctx, "migration copy: write stop close", "migrationId", id, "err", err)
+	if err != nil && !errors.Is(err, errNotClaimable) && !errors.Is(err, ErrNotFound) && ctx.Err() == nil {
+		slog.WarnContext(ctx, "migration copy: stop close failed", "migrationId", id, "err", err)
 	}
-}
-
-// unpublish asks the node that published the volume to close its export.
-func (e *Executor) unpublish(ctx context.Context, accountID string, v VolumeCopy) error {
-	if v.ExportNode == "" || v.TargetVolumeID == "" {
-		return fmt.Errorf("the record names no export node for volume %s", v.SourceVolumeID)
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-	defer cancel()
-	return e.Exports.Unpublish(ctx, accountID, v.TargetVolumeID, v.ExportNode)
 }

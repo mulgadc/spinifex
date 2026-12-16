@@ -140,23 +140,15 @@ func (e *migrationExports) Publish(ctx context.Context, accountID, volumeID stri
 	pub, err := e.provider.PublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.PublishVolumeRequest{
 		Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: e.nodeID})
 	if err != nil {
-		if publishAnswered(err) {
-			return "", fmt.Errorf("%w: %w", run.ErrPublishAnswered, err)
-		}
 		return "", err
 	}
-	if pub == nil || pub.Export.Kind != ebsprovider.ExportKindNBD || pub.Export.NBD == nil {
-		return "", fmt.Errorf("%w: volume %s is not served over NBD", run.ErrPublishAnswered, volumeID)
+	if pub == nil {
+		return "", fmt.Errorf("publish volume %s: the provider returned no export", volumeID)
+	}
+	if pub.Export.Kind != ebsprovider.ExportKindNBD || pub.Export.NBD == nil {
+		return "", fmt.Errorf("%w: volume %s is not served over NBD", run.ErrPublishUnusable, volumeID)
 	}
 	return pub.Export.NBD.NBDURI, nil
-}
-
-// publishAnswered is true for an error that the node's reply carried. A
-// transport error, a timeout or a cancel can leave the request pending.
-func publishAnswered(err error) bool {
-	_, refused := errors.AsType[*ebsprovider.ProviderError](err)
-	return refused || errors.Is(err, ebsprovider.ErrUnreadableReply) ||
-		errors.Is(err, ebsprovider.ErrNoPublishedVolume) || errors.Is(err, ebsprovider.ErrInvalidExport)
 }
 
 func (e *migrationExports) Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error {

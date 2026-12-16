@@ -86,25 +86,34 @@ func (t *task) retain(i int, format string, args ...any) error {
 	return fmt.Errorf("volume %s is retained: %s", t.vol(i).SourceVolumeID, reason)
 }
 
-// clearExportOpen records a confirmed close. It changes only the flag of the volume, under the
-// claim, and a delete request does not stop it.
+// clearExportOpen records the confirmed close of the holder's own export. A
+// delete request that came during the close does not stop it; a record that
+// names another export node keeps its export open.
 func (t *task) clearExportOpen(i int) {
-	t.setVol(i, func(v *VolumeCopy) { v.ExportOpen, v.PublishDone = false, false })
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	src := t.vol(i).SourceVolumeID
 	_, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
 		if !cur.holds(t.node, t.epoch) {
 			return errLostClaim
 		}
 		for k := range cur.Volumes {
-			if cur.Volumes[k].SourceVolumeID == src {
-				cur.Volumes[k].ExportOpen, cur.Volumes[k].PublishDone = false, false
+			if v := &cur.Volumes[k]; v.SourceVolumeID == src {
+				if v.ExportNode != t.node {
+					return fmt.Errorf("the record names export node %q for volume %s", v.ExportNode, src)
+				}
+				v.ExportOpen, v.PublishDone = false, false
 			}
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, errLostClaim) {
-		slog.WarnContext(t.base, "migration copy: store export close", "migrationId", t.id, "err", err)
+	if err != nil {
+		if !errors.Is(err, errLostClaim) {
+			slog.WarnContext(t.base, "migration copy: store export close", "migrationId", t.id, "err", err)
+		}
+		return
 	}
+	t.setVol(i, func(v *VolumeCopy) { v.ExportOpen, v.PublishDone = false, false })
 }
 
 // retainOpen retains a volume whose export a node did not confirm closed.
@@ -372,9 +381,9 @@ func (t *task) targetState(v VolumeCopy) (state string, tagged bool, err error) 
 func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 	uri, err := t.e.Exports.Publish(t.ctx, t.accountID, v.TargetVolumeID)
 	if err != nil {
-		if !errors.Is(err, ErrPublishAnswered) {
-			// A close now could come before the pending publish opens the export.
-			return t.retainOpen(i, "node %s gave no answer to the publish, so the export may still open: %v", t.node, err)
+		if !errors.Is(err, ErrPublishUnusable) {
+			// A failed or pending publish can still leave an export that opens after any close.
+			return t.retainOpen(i, "node %s did not complete the publish, so the export may still open: %v", t.node, err)
 		}
 		t.setVol(i, func(v *VolumeCopy) { v.PublishDone = true })
 		if uerr := t.closeExport(v, t.node); uerr != nil {

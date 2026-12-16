@@ -228,16 +228,13 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 }
 
 // prepareApply loads the assessment and makes the project, off the request,
-// and applies. It holds the request's admission until its last write, and
-// past it while a process that OpenTofu started may still run.
+// and applies. The apply takes over the request's admission.
 func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc localCredentials, release accounttermination.Release) {
-	joined := true
+	handed := false
 	defer func() {
-		if joined {
+		if !handed {
 			release()
-			return
 		}
-		slog.Error("migration apply left a process running; its admission stays held", "migrationId", m.MigrationID)
 	}()
 	ctx, untrack := s.track(s.background(), m.AccountID)
 	defer untrack()
@@ -256,7 +253,8 @@ func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc lo
 		s.failMigration(context.WithoutCancel(ctx), m.AccountID, m.MigrationID, stoppedMessage(ctx, err))
 		return
 	}
-	joined = s.runApply(m, a, proj, results, lc)
+	handed = true
+	s.runApply(m, a, proj, results, lc, release)
 }
 
 // applyHere refuses a retry on a gateway that does not hold the OpenTofu
@@ -338,15 +336,25 @@ func (r *applyRun) flush(ctx context.Context, final func(cur *Migration)) error 
 	return err
 }
 
-// runApply applies a project and writes its end. joined is false when a
-// process that OpenTofu started may still run.
-func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials) (joined bool) {
+// runApply applies a project, writes its end and then releases the admission,
+// before a drain sees the apply end. The admission stays held while a process
+// that OpenTofu started may still run.
+func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials, release accounttermination.Release) {
 	base, ok := s.beginApply()
 	if !ok {
 		s.failMigration(s.background(), m.AccountID, m.MigrationID, "The gateway is stopping. Retry the migration.")
-		return true
+		release()
+		return
 	}
 	defer s.applies.Done()
+	joined := true
+	defer func() {
+		if joined {
+			release()
+			return
+		}
+		slog.Error("migration apply left a process running; its admission stays held", "migrationId", m.MigrationID)
+	}()
 	tracked, untrack := s.track(base, m.AccountID)
 	defer untrack()
 	ctx, cancel := context.WithTimeout(tracked, 12*time.Hour)
@@ -387,7 +395,7 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 	if werr != nil {
 		slog.ErrorContext(ctx, "store migration end", "migrationId", m.MigrationID, "err", werr)
 	}
-	return !errors.Is(err, ErrWorkersRemain)
+	joined = !errors.Is(err, ErrWorkersRemain)
 }
 
 // failMigration ends a record in failed with a message.
@@ -532,13 +540,7 @@ func (s *Service) startApply(ctx context.Context, m Migration) {
 		return
 	}
 	running = true
-	go func() {
-		if !s.runApply(cur, a, proj, *cur.CopyResults, lc) {
-			slog.Error("migration apply left a process running; its admission stays held", "migrationId", cur.MigrationID)
-			return
-		}
-		release()
-	}()
+	go s.runApply(cur, a, proj, *cur.CopyResults, lc, release)
 }
 
 // apply writes the project with the copy results and runs OpenTofu as the

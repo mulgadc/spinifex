@@ -156,8 +156,8 @@ func TestAStoppedAccountRunsNoLaterJob(t *testing.T) {
 	})
 }
 
-// stopped records a delete-requested copy that a node left with an export
-// that it did not confirm closed.
+// stoppedCopy records a delete-requested copy that a node left with an open
+// export.
 func stoppedCopy(h *harness, state string) {
 	h.request(func(m *Migration) {
 		m.CopyState, m.ClaimNode, m.ClaimEpoch, m.PlanStored, m.DeleteRequested = state, "node-old", 4, true, true
@@ -181,50 +181,36 @@ func (h *harness) unpublished() []string {
 	return out
 }
 
-// A terminal copy with an open export stays blocked until the export's node
-// confirms the close. A sealed account does not stop this close.
-func TestATerminalCopyExportIsClosedOnlyOnConfirmation(t *testing.T) {
-	h := newHarness(t)
-	stoppedCopy(h, CopyFailed)
-	require.NoError(t, h.seal("op-1", 3))
-	h.exp.failNode["node-old"] = errors.New("node unreachable")
-	ex := h.executor("node-b")
-
-	ex.Scan(t.Context())
-	assert.Empty(t, h.unpublished(), "the old holder's lease is live")
-	assert.Equal(t, "node-old", h.record().ClaimNode)
-
-	h.expire()
-	ex.Scan(t.Context())
-	m := h.record()
-	assert.Equal(t, []string{"unpublish:vol-t1@node-old"}, h.unpublished())
-	assert.True(t, m.Volumes[0].ExportOpen, "an unconfirmed close keeps the export open")
-	assert.Contains(t, m.StatusMessage, "vol-src1 is not confirmed closed")
-	assert.Equal(t, "node-b", m.ClaimNode)
-	assert.Equal(t, int64(5), m.ClaimEpoch)
-	assert.Equal(t, CopyFailed, m.CopyState)
-
-	ex.Scan(t.Context())
-	assert.Len(t, h.unpublished(), 1, "no retry inside the new lease")
-
-	delete(h.exp.failNode, "node-old")
-	h.expire()
-	h.executor("node-c").Scan(t.Context())
-	m = h.record()
-	assert.False(t, m.Volumes[0].ExportOpen)
-	assert.Empty(t, m.ClaimNode)
-	assert.Equal(t, CopyFailed, m.CopyState)
-	assert.Equal(t, []string{"unpublish:vol-t1@node-old", "unpublish:vol-t1@node-old"}, h.unpublished())
-
-	h.expire()
-	ex.Scan(t.Context())
-	assert.Len(t, h.unpublished(), 2, "a closed record needs nothing more")
+// An export that was open at the delete request is not closed by a stop
+// close, as no reply of the node proves that its writer stopped. The record
+// stays as it is, and the drain reports it.
+func TestAnExportOpenAtTheDeleteStaysOpen(t *testing.T) {
+	for _, state := range []string{CopyFailed, CopyCopying} {
+		t.Run(state, func(t *testing.T) {
+			h := newHarness(t)
+			stoppedCopy(h, state)
+			before := h.record()
+			h.expire()
+			h.executor("node-b").Scan(t.Context())
+			m := h.record()
+			assert.Empty(t, h.unpublished())
+			assert.True(t, m.Volumes[0].ExportOpen)
+			assert.Equal(t, state, m.CopyState)
+			assert.Equal(t, before.ClaimEpoch, m.ClaimEpoch, "no node claims the record")
+		})
+	}
 }
 
-// A running copy whose holder died is ended as stopped once its export closes.
+// A running copy whose holder died and that has no open export is ended as
+// stopped, and the old holder's epoch can write nothing more.
 func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
 	h := newHarness(t)
 	stoppedCopy(h, CopyCopying)
+	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.Volumes[0].ExportOpen, m.Volumes[0].PublishDone = false, false
+		return nil
+	})
+	require.NoError(t, err)
 	h.expire()
 	h.executor("node-b").Scan(t.Context())
 	m := h.record()
@@ -232,39 +218,112 @@ func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
 	assert.Equal(t, StatusFailed, m.Status)
 	assert.Equal(t, msgDeleteStopped, m.StatusMessage)
 	assert.Empty(t, m.ClaimNode)
-	assert.False(t, m.Volumes[0].ExportOpen)
+	assert.Equal(t, int64(5), m.ClaimEpoch)
+	assert.Empty(t, h.unpublished())
 	assert.Equal(t, 0, h.vols.createdCount(), "nothing is copied after the delete request")
 }
 
-// takeoverExports moves the claim to another node while the close is in flight.
-type takeoverExports struct {
+// pauseExports holds the first close until release is closed.
+type pauseExports struct {
 	nodeExports
-	h    *harness
-	once sync.Once
+	entered chan struct{}
+	release chan struct{}
+	once    *sync.Once
 }
 
-func (x *takeoverExports) Unpublish(ctx context.Context, acct, volumeID, node string) error {
+func (x pauseExports) Unpublish(ctx context.Context, acct, volumeID, node string) error {
 	x.once.Do(func() {
-		_, err := x.h.store.UpdateMigration(ctx, acct, testMigID, func(m *Migration) error {
-			m.ClaimNode, m.ClaimEpoch = "node-c", m.ClaimEpoch+1
-			return nil
-		})
-		require.NoError(x.h.t, err)
+		close(x.entered)
+		<-x.release
 	})
 	return x.nodeExports.Unpublish(ctx, acct, volumeID, node)
 }
 
-// A closer that lost its claim during the close writes nothing.
-func TestAStopCloseThatLostItsClaimWritesNothing(t *testing.T) {
-	h := newHarness(t)
-	stoppedCopy(h, CopyFailed)
-	h.expire()
-	ex := h.executor("node-b")
-	ex.Exports = &takeoverExports{nodeExports: nodeExports{f: h.exp, node: "node-b"}, h: h}
-	ex.Scan(t.Context())
-	m := h.record()
-	assert.True(t, m.Volumes[0].ExportOpen, "only the holder records the close")
-	assert.Equal(t, "node-c", m.ClaimNode)
+// recordAtRelease keeps the record as it was when the copy released its
+// admission.
+type recordAtRelease struct {
+	accounttermination.Admitter
+	h  *harness
+	at chan *Migration
+}
+
+func (r recordAtRelease) Admit(ctx context.Context, acct, action string) (accounttermination.Release, error) {
+	release, err := r.Admitter.Admit(ctx, acct, action)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		m, gerr := r.h.store.GetMigration(context.Background(), acct, testMigID)
+		require.NoError(r.h.t, gerr)
+		r.at <- m
+		release()
+	}, nil
+}
+
+// A close that the copy holder started before the delete request and that
+// its node confirms after it ends the copy as stopped. The copy keeps its
+// admission until that last write. A close with no confirmation keeps the
+// export open.
+func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
+	for name, tc := range map[string]struct {
+		closeErr error
+		closed   bool
+	}{
+		"the node confirms": {nil, true},
+		"the reply is lost": {context.DeadlineExceeded, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.request()
+			if tc.closeErr != nil {
+				h.exp.failNode["node-a"] = tc.closeErr
+			}
+			ex := h.executor("node-a")
+			at := make(chan *Migration, 1)
+			ex.Admissions = recordAtRelease{Admitter: ex.Admissions, h: h, at: at}
+			px := pauseExports{nodeExports: nodeExports{f: h.exp, node: "node-a"}, entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+			ex.Exports = px
+			done := make(chan struct{})
+			go func() { defer close(done); ex.Scan(context.Background()) }()
+			select {
+			case <-px.entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the copy did not reach the close")
+			}
+			_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+				m.DeleteRequested = true
+				return nil
+			})
+			require.NoError(t, err)
+			assert.Len(t, h.keys(accounttermination.AdmissionFilter(testAccount)), 1, "the copy holds its admission during the close")
+			close(px.release)
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the copy did not stop after the delete request")
+			}
+
+			m := h.record()
+			if !tc.closed {
+				assert.True(t, m.exportOpen(), "an unconfirmed close keeps the export open")
+				assert.Contains(t, []string{CopyClaimed, CopyCopying}, m.CopyState)
+				assert.Equal(t, "node-a", m.ClaimNode)
+				return
+			}
+			assert.False(t, m.exportOpen())
+			assert.Equal(t, CopyFailed, m.CopyState)
+			assert.Equal(t, msgDeleteStopped, m.StatusMessage)
+			assert.Empty(t, m.ClaimNode)
+			select {
+			case got := <-at:
+				assert.Equal(t, CopyFailed, got.CopyState, "the admission is released after the last write")
+				assert.Empty(t, got.ClaimNode)
+			default:
+				t.Fatal("the copy did not release its admission")
+			}
+			assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
+		})
+	}
 }
 
 func TestStopCloseDue(t *testing.T) {
@@ -278,9 +337,11 @@ func TestStopCloseDue(t *testing.T) {
 		"no delete request":     {Migration{CopyState: CopyFailed, Volumes: open}, false},
 		"live holder":           {Migration{DeleteRequested: true, CopyState: CopyCopying, ClaimNode: "a", LeaseExpiresAt: ms(now), Volumes: open}, false},
 		"stale copying":         {Migration{DeleteRequested: true, CopyState: CopyCopying, ClaimNode: "a", LeaseExpiresAt: stale}, true},
-		"terminal open export":  {Migration{DeleteRequested: true, CopyState: CopyFailed, ClaimNode: "a", LeaseExpiresAt: stale, Volumes: open}, true},
+		"terminal open export":  {Migration{DeleteRequested: true, CopyState: CopyFailed, ClaimNode: "a", LeaseExpiresAt: stale, Volumes: open}, false},
+		"stale open export":     {Migration{DeleteRequested: true, CopyState: CopyCopying, ClaimNode: "a", LeaseExpiresAt: stale, Volumes: open}, false},
 		"terminal closed":       {Migration{DeleteRequested: true, CopyState: CopyFailed, LeaseExpiresAt: stale}, false},
-		"copied open, no claim": {Migration{DeleteRequested: true, CopyState: CopyCopied, Volumes: open}, true},
+		"copied open, no claim": {Migration{DeleteRequested: true, CopyState: CopyCopied, Volumes: open}, false},
+		"stale claimed":         {Migration{DeleteRequested: true, CopyState: CopyClaimed, ClaimNode: "a", LeaseExpiresAt: stale}, true},
 		"requested":             {Migration{DeleteRequested: true, CopyState: CopyRequested}, false},
 		"publish unanswered":    {Migration{DeleteRequested: true, CopyState: CopyFailed, LeaseExpiresAt: stale, Volumes: []VolumeCopy{{ExportOpen: true}}}, false},
 	} {
@@ -347,7 +408,7 @@ func TestAnUnansweredPublishIsNotClosedEarly(t *testing.T) {
 	}
 	require.NotNil(t, v, "the export stays open on the record")
 	assert.False(t, v.PublishDone)
-	assert.Contains(t, v.Reason, "gave no answer to the publish")
+	assert.Contains(t, v.Reason, "did not complete the publish")
 	assert.Empty(t, h.unpublished())
 
 	h.expire()
@@ -356,24 +417,40 @@ func TestAnUnansweredPublishIsNotClosedEarly(t *testing.T) {
 	assert.True(t, h.record().publishPending())
 }
 
-// answerExports fails each publish with an answer from the node.
-type answerExports struct{ nodeExports }
+// failExports fails each publish with err.
+type failExports struct {
+	nodeExports
+	err error
+}
 
-func (x answerExports) Publish(_ context.Context, _, volumeID string) (string, error) {
+func (x failExports) Publish(_ context.Context, _, volumeID string) (string, error) {
 	x.f.mu.Lock()
 	defer x.f.mu.Unlock()
 	x.f.log = append(x.f.log, "publish:"+volumeID+"@"+x.node)
-	return "", fmt.Errorf("%w: volume busy", ErrPublishAnswered)
+	return "", x.err
 }
 
-// A refused publish whose close also fails keeps the export open and visible,
-// and a later stop close may close it.
-func TestARefusedPublishWithAFailedCloseStaysVisible(t *testing.T) {
+// A publish that the node refused can still leave an export that starts
+// later, so the export stays open and is not closed.
+func TestARefusedPublishStaysOpen(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	ex := h.executor("node-a")
+	ex.Exports = failExports{nodeExports{f: h.exp, node: "node-a"}, errors.New("provider: volume busy")}
+	ex.Scan(t.Context())
+
+	m := h.record()
+	require.True(t, m.publishPending(), "the export stays open with no completed publish")
+	assert.Empty(t, h.unpublished(), "no close can come before the export starts")
+}
+
+// An unusable published export whose close fails stays open and visible.
+func TestAnUnusableExportWithAFailedCloseStaysVisible(t *testing.T) {
 	h := newHarness(t)
 	h.request()
 	h.exp.failNode["node-a"] = errors.New("node unreachable")
 	ex := h.executor("node-a")
-	ex.Exports = answerExports{nodeExports{f: h.exp, node: "node-a"}}
+	ex.Exports = failExports{nodeExports{f: h.exp, node: "node-a"}, fmt.Errorf("%w: not NBD", ErrPublishUnusable)}
 	ex.Scan(t.Context())
 
 	m := h.record()
@@ -384,7 +461,7 @@ func TestARefusedPublishWithAFailedCloseStaysVisible(t *testing.T) {
 		}
 	}
 	require.NotNil(t, v, "the export stays open on the record")
-	assert.True(t, v.PublishDone, "the node answered")
+	assert.True(t, v.PublishDone, "the node published the export")
 	assert.Contains(t, v.Reason, "not confirmed closed")
-	assert.False(t, m.publishPending())
+	assert.NotEmpty(t, h.unpublished(), "the copy tried to close it")
 }

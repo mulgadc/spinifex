@@ -327,6 +327,10 @@ type Daemon struct {
 	// migrationCopyRunning is set once the migration copy executor is built.
 	migrationCopyRunning atomic.Bool
 
+	// migrationCopyAdmits is set while the running executor admits each copy
+	// against the account seal.
+	migrationCopyAdmits atomic.Bool
+
 	// ready: set once NATS, JetStream, and all services are initialized.
 	// /health reports "starting" until true.
 	ready atomic.Bool

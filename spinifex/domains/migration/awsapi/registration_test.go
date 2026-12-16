@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -191,6 +192,16 @@ func TestDispatch_Errors(t *testing.T) {
 			deps:     awsapi.Deps{Connections: &fakeConnections{verifyErr: fmt.Errorf("%w: STS: dial tcp: timeout", connect.ErrUnreachable)}},
 			wantCode: awserrors.ErrorServiceUnavailable, wantInMsg: "dial tcp",
 		},
+		{
+			name: "account sealed", action: "VerifyConnection", body: `{"ConnectionId":"conn-1","ConnectionCode":"x"}`,
+			deps:     awsapi.Deps{Connections: &fakeConnections{verifyErr: accounttermination.ErrSealed}},
+			wantCode: awserrors.ErrorValidationException, wantInMsg: "The account is being closed.",
+		},
+		{
+			name: "account seal unknown", action: "VerifyConnection", body: `{"ConnectionId":"conn-1","ConnectionCode":"x"}`,
+			deps:     awsapi.Deps{Connections: &fakeConnections{verifyErr: fmt.Errorf("%w: nats: timeout", accounttermination.ErrUnknown)}},
+			wantCode: awserrors.ErrorServiceUnavailable, wantInMsg: "could not be confirmed",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -199,6 +210,7 @@ func TestDispatch_Errors(t *testing.T) {
 			require.True(t, ok, "unresolved error %v", err)
 			assert.Equal(t, tc.wantCode, code)
 			assert.Contains(t, msg, tc.wantInMsg)
+			assert.NotContains(t, msg, "nats", "the refusal names no internal cause")
 		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
 	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
@@ -69,6 +70,8 @@ func (d *Daemon) startMigrationCopy() bool {
 			slog.WarnContext(d.ctx, "migration copy executor not started", "err", err)
 			return
 		}
+		d.migrationCopyAdmits.Store(ex.Admissions != nil)
+		defer d.migrationCopyAdmits.Store(false)
 		d.migrationCopyRunning.Store(true)
 		defer d.migrationCopyRunning.Store(false)
 		ex.Run(d.ctx)
@@ -210,6 +213,8 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		Generate: func(a *run.Assessment, accountID, id string) (*generate.Project, error) {
 			return run.GenerateProject(cfg, a, accountID, id)
 		},
+		Admissions: &accounttermination.Gate{NC: d.natsConn, JS: js, KV: kv, Bucket: connect.Bucket,
+			Node: d.node, Instance: accounttermination.NewInstance()},
 		NodeID: d.node,
 		Region: d.config.Region,
 		Zone:   d.config.AZ,

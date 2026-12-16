@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
 
@@ -58,6 +59,18 @@ type Service struct {
 	Sessions issuer.SessionCreator
 	Identity IdentityReader
 	Now      func() time.Time
+
+	// Admissions admits each write for the account; nil admits nothing.
+	Admissions accounttermination.Admitter
+}
+
+// admit takes the account's admission for one write. The caller releases it
+// after its last write.
+func (s *Service) admit(ctx context.Context, accountID, action string) (accounttermination.Release, error) {
+	if s.Admissions == nil {
+		return nil, fmt.Errorf("%w: no admission gate", accounttermination.ErrUnknown)
+	}
+	return s.Admissions.Admit(ctx, accountID, action)
 }
 
 func (s *Service) now() time.Time {
@@ -90,6 +103,11 @@ func (s *Service) Create(ctx context.Context, accountID, name, clientToken strin
 	if name == "" || len(name) > maxNameLen {
 		return Record{}, refused("Name must be 1 to %d characters", maxNameLen)
 	}
+	release, err := s.admit(ctx, accountID, "create-connection")
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	id, err := newConnectionID()
 	if err != nil {
 		return Record{}, err
@@ -166,6 +184,11 @@ func (s *Service) Page(ctx context.Context, accountID, token string, limit int) 
 // Delete marks the connection deleted. Access in AWS ends when the customer
 // deletes the stack; Spinifex stops using the connection at once.
 func (s *Service) Delete(ctx context.Context, accountID, connectionID string) (Record, error) {
+	release, err := s.admit(ctx, accountID, "delete-connection")
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	for {
 		r, rev, err := s.Store.Get(ctx, accountID, connectionID)
 		if err != nil {
@@ -187,6 +210,11 @@ func (s *Service) Delete(ctx context.Context, accountID, connectionID string) (R
 // discovery role and the data role and checks sts:GetCallerIdentity for each.
 // The first success binds the AWS account and roles; later codes must match.
 func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted string) (Record, error) {
+	release, err := s.admit(ctx, accountID, "verify-connection")
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	r, _, err := s.Store.Get(ctx, accountID, connectionID)
 	if err != nil {
 		return Record{}, err

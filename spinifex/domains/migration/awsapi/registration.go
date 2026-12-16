@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -136,6 +138,12 @@ func toAWSError(ctx context.Context, action string, err error) error {
 		return awserrors.Errorf(awserrors.ErrorValidationException, "%s", awsErr.Error())
 	}
 	switch {
+	case errors.Is(err, accounttermination.ErrSealed):
+		return awserrors.Errorf(awserrors.ErrorValidationException, "The account is being closed.")
+	case errors.Is(err, accounttermination.ErrUnknown):
+		slog.WarnContext(ctx, "spinifex-migration action refused: account seal state unknown", "action", action, "err", err)
+		return awserrors.WithRetryAfter(awserrors.Errorf(awserrors.ErrorServiceUnavailable,
+			"The account state could not be confirmed. Try again later."), 5*time.Second)
 	case errors.Is(err, run.ErrNotFound):
 		return awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The job does not exist.")
 	case errors.Is(err, run.ErrRefused):

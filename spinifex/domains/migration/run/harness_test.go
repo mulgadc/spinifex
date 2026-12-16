@@ -29,11 +29,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/datacopy"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -486,6 +488,9 @@ func (fakeConnections) Get(context.Context, string, string) (connect.Record, err
 // harness is one cluster of fakes with the migration bucket.
 type harness struct {
 	t     *testing.T
+	nc    *nats.Conn
+	js    jetstream.JetStream
+	kv    jetstream.KeyValue
 	store *Store
 	clock *clock
 	vols  *fakeVolumes
@@ -502,10 +507,10 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	_, _, js := testutil.StartTestJetStream(t)
+	_, nc, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
-	h := &harness{t: t, store: testStore(kv), clock: &clock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+	h := &harness{t: t, nc: nc, js: js, kv: kv, store: testStore(kv), clock: &clock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
 		vols: &fakeVolumes{vols: map[string]*fakeVol{}},
 		exp:  &fakeExports{failNode: map[string]error{}, targets: map[string]*memTarget{}},
 		aws:  &fakeAWS{snaps: map[string]bool{}, blocks: map[int32][]byte{}, buckets: map[string]map[string][]byte{}},
@@ -521,6 +526,11 @@ func newHarness(t *testing.T) *harness {
 	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, ConnectionID: "conn-1",
 		Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{}}))
 	return h
+}
+
+// gate is the real admission gate of one process of node on the harness bus.
+func (h *harness) gate(node string) *accounttermination.Gate {
+	return &accounttermination.Gate{NC: h.nc, JS: h.js, KV: h.kv, Bucket: connect.Bucket, Node: node, Instance: "inst-" + node}
 }
 
 // executor builds the executor of one node.
@@ -545,7 +555,8 @@ func (h *harness) executor(node string) *Executor {
 			}
 			return zones
 		},
-		NodeID: node, Region: "ap-southeast-2", Zone: testZone, Now: h.clock.Now, FlushEvery: 20 * time.Millisecond}
+		NodeID: node, Region: "ap-southeast-2", Zone: testZone, Now: h.clock.Now, FlushEvery: 20 * time.Millisecond,
+		Admissions: h.gate(node)}
 }
 
 // request records a migration that waits for an executor.

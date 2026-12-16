@@ -20,12 +20,12 @@ import (
 )
 
 func TestMigrationRegistration(t *testing.T) {
-	_, _, js := testutil.StartTestJetStream(t)
+	_, nc, js := testutil.StartTestJetStream(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
 
-	deps := migrationRegistration(t.Context(), js, key, migrationEnv{})
+	deps := migrationRegistration(t.Context(), js, key, migrationEnv{NATS: nc, NodeID: "node-1"})
 	require.NotNil(t, deps.Connections)
 	// Without the cluster endpoints the jobs stay off.
 	assert.Nil(t, deps.Jobs)

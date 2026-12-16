@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
@@ -127,14 +128,18 @@ func (f *fakeIdentity) GetCallerIdentity(_ context.Context, _ string, s issuer.S
 
 func newTestService(t *testing.T) (*connect.Service, *fakeSessions, *fakeIdentity) {
 	t.Helper()
-	kv := testBucket(t)
+	_, nc, js := testutil.StartTestJetStream(t)
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
 	ca, err := connect.LoadOrCreateCA(t.Context(), kv, testMasterKey(t), time.Now())
 	require.NoError(t, err)
 	iss, err := issuer.New(ca.Cert, ca.Key(), ca.ClusterID, nil)
 	require.NoError(t, err)
 	sessions := &fakeSessions{}
 	ident := &fakeIdentity{}
-	return &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss, Sessions: sessions, Identity: ident}, sessions, ident
+	gate := &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: "gw-1", Instance: "inst-1"}
+	return &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss, Sessions: sessions, Identity: ident,
+		Admissions: gate}, sessions, ident
 }
 
 func codeStruct(account, connectionID string) connect.Code {

@@ -53,7 +53,8 @@ func newService(t *testing.T, h *harness, node string) (*Service, *recordingTofu
 	t.Helper()
 	tofu := &recordingTofu{}
 	return &Service{Store: h.store, Connections: connectionStore{}, Local: fakeSessions{}, Tofu: tofu, NodeID: node,
-		Background: t.Context(), Now: h.clock.Now, Config: Config{Region: "ap-southeast-2", WorkDir: t.TempDir()}}, tofu
+		Background: t.Context(), Now: h.clock.Now, Config: Config{Region: "ap-southeast-2", WorkDir: t.TempDir()},
+		Admissions: h.gate(node)}, tofu
 }
 
 var principal = Principal{AccountID: testAccount, PrincipalType: "user", UserName: "u"}

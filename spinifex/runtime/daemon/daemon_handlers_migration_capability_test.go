@@ -47,11 +47,11 @@ func migrationTestDaemon(t *testing.T, nc *nats.Conn, node string, enabled bool)
 }
 
 // Every daemon answers, migration enabled or not, and names the wiring it
-// lacks. This build installs no seal, routes or cleanup loop, so no daemon
-// reads as ready; an enabled one also needs its running copy executor.
+// lacks. This build installs no routes or cleanup loop, so no daemon reads as
+// ready; an enabled one also needs its running, admitting copy executor.
 func TestMigrationCapabilityNamesWhatThisDaemonLacks(t *testing.T) {
 	t.Parallel()
-	base := []string{migrationv1.MissingAdmissionSeal, migrationv1.MissingParticipantRoutes, migrationv1.MissingCleanupLoop}
+	base := []string{migrationv1.MissingParticipantRoutes, migrationv1.MissingCleanupLoop}
 
 	nc := migrationBus(t)
 	migrationTestDaemon(t, nc, "node-1", false)
@@ -63,11 +63,17 @@ func TestMigrationCapabilityNamesWhatThisDaemonLacks(t *testing.T) {
 	d := migrationTestDaemon(t, nc, "node-2", true)
 	got = probeDaemon(t, nc, "node-2")
 	assert.Equal(t, capability.ReasonNotReady, got.Reason)
-	assert.Equal(t, append(base, migrationv1.MissingOwnerWiring), got.Missing)
+	assert.Equal(t, []string{migrationv1.MissingAdmissionSeal, migrationv1.MissingParticipantRoutes,
+		migrationv1.MissingCleanupLoop, migrationv1.MissingOwnerWiring}, got.Missing)
 
 	d.migrationCopyRunning.Store(true)
 	got = probeDaemon(t, nc, "node-2")
-	assert.Equal(t, base, got.Missing, "a running executor satisfies the owner wiring")
+	assert.Equal(t, []string{migrationv1.MissingAdmissionSeal, migrationv1.MissingParticipantRoutes,
+		migrationv1.MissingCleanupLoop}, got.Missing, "a running executor satisfies the owner wiring")
+
+	d.migrationCopyAdmits.Store(true)
+	got = probeDaemon(t, nc, "node-2")
+	assert.Equal(t, base, got.Missing, "an admitting executor satisfies the admission seal")
 }
 
 // Two daemons configured with one node ID both answer, so the probe refuses.

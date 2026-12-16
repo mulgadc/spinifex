@@ -11,9 +11,14 @@ import (
 // that disables migration owns no copy work; an enabled one needs its executor.
 // Without a config the setting is unknown, so the owner wiring is not proven.
 func (d *Daemon) migrationWiring() capability.Wiring {
-	return capability.Wiring{Owner: func() bool {
-		return d.config != nil && (!d.config.Migration.Enabled || d.migrationCopyRunning.Load())
-	}}
+	return capability.Wiring{
+		AdmissionSeal: func() bool {
+			return d.config != nil && (!d.config.Migration.Enabled || d.migrationCopyAdmits.Load())
+		},
+		Owner: func() bool {
+			return d.config != nil && (!d.config.Migration.Enabled || d.migrationCopyRunning.Load())
+		},
+	}
 }
 
 // migrationCapability answers the gateway's readiness probe for this daemon.

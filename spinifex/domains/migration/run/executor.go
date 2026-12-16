@@ -16,6 +16,7 @@ import (
 	ec2v1 "github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/datacopy"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -132,6 +133,10 @@ type Executor struct {
 	// ScanEvery is how often the executor looks for work that a watch missed.
 	ScanEvery time.Duration
 
+	// Admissions admits each claim for an account that is not sealed. Nil
+	// admits nothing, so nothing is claimed.
+	Admissions accounttermination.Admitter
+
 	slotsOnce sync.Once
 	slots     chan struct{}
 	// elsewhere remembers requests whose volumes are in another zone, so a scan does not make their plan again.
@@ -225,6 +230,19 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 			}
 		}
 	}
+	if e.Admissions == nil {
+		slog.WarnContext(ctx, "migration copy: no admission gate, nothing claimed", "migrationId", id)
+		return
+	}
+	// The admission covers the claim and the whole copy.
+	release, err := e.Admissions.Admit(ctx, accountID, "copy")
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.WarnContext(ctx, "migration copy: not claimed, no admission", "migrationId", id, "err", err)
+		}
+		return
+	}
+	defer release()
 	claimed, err := e.Store.UpdateMigration(ctx, accountID, id, func(m *Migration) error {
 		if err := m.canClaim(start, e.Zone); err != nil {
 			return err

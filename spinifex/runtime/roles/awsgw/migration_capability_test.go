@@ -21,6 +21,7 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 )
 
@@ -200,21 +201,29 @@ func TestMigrationLiveGatewayResponderKeepsTheGateClosed(t *testing.T) {
 }
 
 // An enabled gateway proves owner wiring only with both the connection and
-// the job service; a disabled one owns no migration state.
+// the job service, and the admission seal only when both admit each write. A
+// disabled one owns no migration state and writes none.
 func TestMigrationGatewayOwnerWiringNeedsBothServices(t *testing.T) {
 	gw := []string{migrationv1.MissingAdmissionSeal, migrationv1.MissingParticipantComposition}
 	owner := append(slices.Clone(gw), migrationv1.MissingOwnerWiring)
+	sealed := []string{migrationv1.MissingParticipantComposition}
 	conns := newMigrationCluster(t).deps.Connections
+	gate := conns.(*connect.Service).Admissions
+	require.NotNil(t, gate, "an enabled gateway on the bus installs the admission gate")
+	unsealed := &connect.Service{Store: conns.(*connect.Service).Store}
 	for name, tc := range map[string]struct {
 		enabled bool
 		deps    migrationawsapi.Deps
 		want    []string
 	}{
-		"disabled":                    {false, migrationawsapi.Deps{}, gw},
-		"enabled without services":    {true, migrationawsapi.Deps{}, owner},
-		"enabled with connections only": {true, migrationawsapi.Deps{Connections: conns}, owner},
-		"enabled with jobs only":      {true, migrationawsapi.Deps{Jobs: &countingJobs{}}, owner},
-		"enabled with both":           {true, migrationawsapi.Deps{Connections: conns, Jobs: &countingJobs{}}, gw},
+		"disabled":                         {false, migrationawsapi.Deps{}, sealed},
+		"enabled without services":         {true, migrationawsapi.Deps{}, owner},
+		"enabled with connections only":    {true, migrationawsapi.Deps{Connections: conns}, owner},
+		"enabled with jobs only":           {true, migrationawsapi.Deps{Jobs: &countingJobs{}}, owner},
+		"enabled with unadmitted jobs":     {true, migrationawsapi.Deps{Connections: conns, Jobs: &countingJobs{}}, gw},
+		"enabled jobs without gate":        {true, migrationawsapi.Deps{Connections: conns, Jobs: &run.Service{}}, gw},
+		"enabled connections without gate": {true, migrationawsapi.Deps{Connections: unsealed, Jobs: &run.Service{Admissions: gate}}, gw},
+		"enabled with both admitting":      {true, migrationawsapi.Deps{Connections: conns, Jobs: &run.Service{Admissions: gate}}, sealed},
 	} {
 		assert.Equal(t, tc.want, migrationGatewayWiring(tc.enabled, tc.deps).Missing(migrationv1.RoleGateway), name)
 	}

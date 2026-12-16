@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
@@ -66,13 +67,27 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 // migrationGatewayWiring is what this gateway has installed for migration. A
 // disabled gateway owns no migration state; an enabled one needs both services.
 func migrationGatewayWiring(enabled bool, deps migrationawsapi.Deps) capability.Wiring {
-	return capability.Wiring{Owner: func() bool { return !enabled || (deps.Connections != nil && deps.Jobs != nil) }}
+	return capability.Wiring{
+		AdmissionSeal: func() bool { return !enabled || admissionsInstalled(deps) },
+		Owner:         func() bool { return !enabled || (deps.Connections != nil && deps.Jobs != nil) },
+	}
+}
+
+// admissionsInstalled is true when both migration services admit each write
+// against the account seal.
+func admissionsInstalled(deps migrationawsapi.Deps) bool {
+	conns, ok := deps.Connections.(*connect.Service)
+	if !ok || conns.Admissions == nil {
+		return false
+	}
+	jobs, ok := deps.Jobs.(*run.Service)
+	return ok && jobs.Admissions != nil
 }
 
 // migrationRegistration serves the connection actions. A gateway that cannot
 // open the migration CA still starts; the actions then answer unavailable.
 func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKey []byte, env migrationEnv) migrationawsapi.Deps {
-	svc, kv, err := migrationConnections(ctx, js, masterKey)
+	svc, kv, err := migrationConnections(ctx, js, masterKey, env)
 	if err != nil {
 		slog.WarnContext(ctx, "AWS migration connections unavailable", "err", err)
 		return migrationawsapi.Deps{}
@@ -88,7 +103,7 @@ func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKe
 	return deps
 }
 
-func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey []byte) (*connect.Service, jetstream.KeyValue, error) {
+func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey []byte, env migrationEnv) (*connect.Service, jetstream.KeyValue, error) {
 	kv, err := connect.OpenBucket(ctx, js)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open migration bucket: %w", err)
@@ -102,13 +117,18 @@ func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey
 		return nil, nil, err
 	}
 	httpc := &http.Client{Timeout: migrationHTTPTimeout}
-	return &connect.Service{
+	svc := &connect.Service{
 		Store:    &connect.KVStore{KV: kv},
 		CA:       ca,
 		Issuer:   iss,
 		Sessions: &issuer.Client{HTTP: httpc},
 		Identity: &connect.STSReader{HTTP: httpc},
-	}, kv, nil
+	}
+	if env.NATS != nil && env.NodeID != "" {
+		svc.Admissions = &accounttermination.Gate{NC: env.NATS, JS: js, KV: kv, Bucket: connect.Bucket,
+			Node: env.NodeID, Instance: accounttermination.NewInstance()}
+	}
+	return svc, kv, nil
 }
 
 func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyValue, env migrationEnv) (*run.Service, error) {
@@ -132,6 +152,7 @@ func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyVa
 	cache := issuer.NewCache(svc.Issuer, svc.Sessions, svc, nil)
 	return &run.Service{
 		Store:       &run.Store{KV: kv, Objects: env.Objects, Bucket: env.Bucket},
+		Admissions:  svc.Admissions,
 		Connections: svc,
 		AWS:         cache,
 		Local:       env.STS,

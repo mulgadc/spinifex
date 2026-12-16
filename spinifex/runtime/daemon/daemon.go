@@ -2338,10 +2338,14 @@ func (d *Daemon) startCluster() error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize VPC endpoint service configurations: %w", err)
 	}
-	d.endpointSvcService.SetActivation(vpcendpointservice.Admission(gatewayLBAdmission(d.featureGate)), gatewayLBOffered(d.featureGate))
-	d.vpcEndpointService.SetGatewayLoadBalancerEndpoints(ec2vpcendpoint.Admission(gatewayLBAdmission(d.featureGate)),
+	gwlbOffered := d.gatewayLBUnderlayFits()
+	if !gwlbOffered {
+		slog.Info("Gateway load balancers are not offered: the underlay MTU is below 1626 bytes, or 1660 with IPsec")
+	}
+	d.endpointSvcService.SetActivation(vpcendpointservice.Admission(gatewayLBAdmission(d.featureGate, gwlbOffered)), gatewayLBOffered(d.featureGate))
+	d.vpcEndpointService.SetGatewayLoadBalancerEndpoints(ec2vpcendpoint.Admission(gatewayLBAdmission(d.featureGate, gwlbOffered)),
 		d.endpointSvcService, d.vpcService, d.routeTableService)
-	d.routeTableService.SetEndpointRoutes(d.vpcEndpointService, ec2routetable.Admission(gatewayLBAdmission(d.featureGate)))
+	d.routeTableService.SetEndpointRoutes(d.vpcEndpointService, ec2routetable.Admission(gatewayLBAdmission(d.featureGate, gwlbOffered)))
 
 	d.tgwService, err = initServiceWithRetry(d.runCtx(), "Transit Gateway service", func() (*ec2tgw.ServiceImpl, error) {
 		return ec2tgw.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)
@@ -2514,7 +2518,7 @@ func (d *Daemon) startCluster() error {
 	if d.vpcService != nil {
 		d.elbv2Service.VPCService = d.vpcService
 	}
-	d.elbv2Service.SetGatewayActivation(gatewayLBAdmission(d.featureGate))
+	d.elbv2Service.SetGatewayActivation(gatewayLBAdmission(d.featureGate, d.gatewayLBUnderlayFits()))
 	d.elbv2Service.SetEndpointServiceLookup(d.endpointSvcService.ServiceExists)
 	d.endpointSvcService.SetGatewayLoadBalancers(d.elbv2Service)
 	d.elbv2Service.SetGatewayEndpoints(d.vpcEndpointService)

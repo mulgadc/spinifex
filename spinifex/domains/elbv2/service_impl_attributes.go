@@ -34,13 +34,15 @@ type attrResource[R any] struct {
 	accountIDOf func(*R) string
 	defaults    func(*R) map[string]string
 	// accepts overrides the known-key check, which otherwise uses defaults.
-	accepts func(key string) bool
+	accepts func(rec *R, key string) bool
 	// unknownKey builds the error for a rejected key; nil means a bare ValidationError.
 	unknownKey func(key string) error
 	attrsOf    func(*R) map[string]string
 	setAttrs   func(*R, map[string]string)
 	// validate rejects a bad value for a known key before anything is stored.
-	validate func(key, value string) error
+	validate func(rec *R, key, value string) error
+	// validateAll rejects a request whose keys conflict with each other.
+	validateAll func(rec *R, pairs []attrPair) error
 	// afterChange runs once the changed keys are persisted; its error fails the call.
 	afterChange func(rec *R, changedKeys []string) error
 }
@@ -72,10 +74,9 @@ func modifyResourceAttributes[R any](res attrResource[R], pairs []attrPair, rawC
 		return nil, nil, err
 	}
 
-	accepts := res.accepts
-	if accepts == nil {
-		known := res.defaults(rec)
-		accepts = func(k string) bool { _, ok := known[k]; return ok }
+	accepts := func(k string) bool { _, ok := res.defaults(rec)[k]; return ok }
+	if res.accepts != nil {
+		accepts = func(k string) bool { return res.accepts(rec, k) }
 	}
 	attrs := res.attrsOf(rec)
 	submitted = make([]attrPair, 0, len(pairs))
@@ -89,10 +90,15 @@ func modifyResourceAttributes[R any](res attrResource[R], pairs []attrPair, rawC
 			return nil, nil, errors.New(awserrors.ErrorValidationError)
 		}
 		if res.validate != nil {
-			if err := res.validate(p.Key, p.Value); err != nil {
+			if err := res.validate(rec, p.Key, p.Value); err != nil {
 				slog.Warn(res.opName+": rejecting attribute value", "arn", res.arn, "key", p.Key)
 				return nil, nil, err
 			}
+		}
+	}
+	if res.validateAll != nil {
+		if err := res.validateAll(rec, pairs); err != nil {
+			return nil, nil, err
 		}
 	}
 	// The merge below mutates the record's own map, so it starts only once every
@@ -216,7 +222,24 @@ func (s *ELBv2ServiceImpl) tgAttrResource(ctx context.Context, arn, accountID, o
 		defaults: func(r *TargetGroupRecord) map[string]string {
 			return DefaultTargetGroupAttributes(r.Protocol, r.TargetType)
 		},
-		accepts: func(key string) bool { return targetGroupAttributeKeys[key] },
+		accepts: func(r *TargetGroupRecord, key string) bool {
+			if r.Protocol == ProtocolGENEVE {
+				return geneveTargetGroupAttributeDefaults[key] != ""
+			}
+			return targetGroupAttributeKeys[key]
+		},
+		validate: func(r *TargetGroupRecord, key, value string) error {
+			if r.Protocol != ProtocolGENEVE {
+				return nil
+			}
+			return validateGENEVEAttribute(key, value)
+		},
+		validateAll: func(r *TargetGroupRecord, pairs []attrPair) error {
+			if r.Protocol != ProtocolGENEVE {
+				return nil
+			}
+			return validateFailoverPair(pairs)
+		},
 		unknownKey: func(key string) error {
 			return awserrors.Errorf(awserrors.ErrorValidationError, "Target group attribute key '%s' is not recognized", key)
 		},
@@ -248,7 +271,7 @@ func (s *ELBv2ServiceImpl) lbAttrResource(ctx context.Context, arn, accountID, o
 		},
 		attrsOf:  func(r *LoadBalancerRecord) map[string]string { return r.Attributes },
 		setAttrs: func(r *LoadBalancerRecord, m map[string]string) { r.Attributes = m },
-		validate: validateLBAttribute,
+		validate:    func(_ *LoadBalancerRecord, key, value string) error { return validateLBAttribute(key, value) },
 		afterChange: func(rec *LoadBalancerRecord, changed []string) error {
 			return s.reRenderForAttributes(ctx, rec.LoadBalancerID, changed)
 		},

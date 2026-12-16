@@ -1338,6 +1338,8 @@ func elbv2ResourceTypeFromArn(arn string) (resourcearn.ELBv2ResourceType, error)
 // isCompatibleProtocol reports whether a listener protocol is compatible with a target group protocol.
 func isCompatibleProtocol(listenerProto, tgProto string) bool {
 	switch listenerProto {
+	case "":
+		return tgProto == ProtocolGENEVE
 	case ProtocolHTTP, ProtocolHTTPS:
 		return tgProto == ProtocolHTTP || tgProto == ProtocolHTTPS
 	case ProtocolTCP:
@@ -2188,9 +2190,16 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	}
 
 	// Validate protocol.
+	geneve := protocol == ProtocolGENEVE
 	switch protocol {
 	case ProtocolHTTP, ProtocolHTTPS, ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
 		// valid
+	case ProtocolGENEVE:
+		done, err := s.admitGateway(ctx, "CreateTargetGroup")
+		if err != nil {
+			return nil, err
+		}
+		defer done()
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
@@ -2216,6 +2225,11 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	if input.Port != nil {
 		port = *input.Port
 	}
+	if geneve {
+		if err := checkGENEVEPort(input.Port, "Port must be 6081 for GENEVE target groups."); err != nil {
+			return nil, err
+		}
+	}
 
 	vpcID := ""
 	if input.VpcId != nil {
@@ -2237,6 +2251,9 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	if input.TargetType != nil && *input.TargetType != "" {
 		targetType = *input.TargetType
 	}
+	if geneve && targetType != TargetTypeInstance && targetType != TargetTypeIP {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Target type '%s' is not valid", targetType)
+	}
 	if targetType != TargetTypeInstance && targetType != TargetTypeIP {
 		slog.WarnContext(ctx, "CreateTargetGroup: unsupported target type", "targetType", targetType)
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
@@ -2256,6 +2273,8 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	switch protocol {
 	case ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
 		hc = DefaultNLBHealthCheck()
+	case ProtocolGENEVE:
+		hc = DefaultGENEVEHealthCheck()
 	default:
 		hc = DefaultHealthCheck()
 	}
@@ -2291,6 +2310,11 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 			return nil, err
 		}
 		hc.Matcher = *input.Matcher.HttpCode
+	}
+	if geneve {
+		if err := checkGENEVEHealthCheckProtocol(hc.Protocol); err != nil {
+			return nil, err
+		}
 	}
 
 	// A repeated create with the same settings, after defaults, returns the existing group.
@@ -2404,6 +2428,11 @@ func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.M
 				return false, err
 			}
 			hc.Matcher = *input.Matcher.HttpCode
+		}
+		if rec.Protocol == ProtocolGENEVE {
+			if err := checkGENEVEHealthCheckProtocol(hc.Protocol); err != nil {
+				return false, err
+			}
 		}
 		if hc == rec.HealthCheck {
 			return false, nil
@@ -2672,12 +2701,22 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 		if td.Port != nil {
 			port = *td.Port
 		}
+		if tg.Protocol == ProtocolGENEVE {
+			if err := checkGENEVEPort(&port, "Port must be 6081 for targets on a GENEVE target group."); err != nil {
+				return nil, err
+			}
+		}
 		if registered[targetKey(*td.Id, port)] {
 			continue // Already registered
 		}
 		privateIP, found, err := s.resolveRegisteredTargetIP(ctx, tg.TargetType, *td.Id, accountID)
 		if err != nil {
 			return nil, err
+		}
+		if tg.Protocol == ProtocolGENEVE && tg.TargetType == TargetTypeIP {
+			if err := s.checkGENEVETargetAddress(ctx, tg, privateIP); err != nil {
+				return nil, err
+			}
 		}
 		if !found {
 			invalid = append(invalid, "'"+*td.Id+"'")
@@ -2718,10 +2757,13 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 		return nil, err
 	}
 
-	// Reload HAProxy for any LBs that reference this target group
-	if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
-		slog.ErrorContext(ctx, "RegisterTargets: failed to update config", "arn", tgArn, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
+	// A gateway node converges on the recorded targets from its heartbeat, so
+	// the request does not wait for its configuration.
+	if tg.Protocol != ProtocolGENEVE {
+		if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
+			slog.ErrorContext(ctx, "RegisterTargets: failed to update config", "arn", tgArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 	}
 
 	slog.InfoContext(ctx, "RegisterTargets completed", "tgArn", tgArn, "targetsAdded", len(input.Targets), "accountID", accountID)
@@ -2786,10 +2828,12 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		s.hc.removeTarget(updated.TargetGroupID, t.Id, t.Port)
 	}
 
-	// Reload HAProxy for any LBs that reference this target group
-	if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
-		slog.ErrorContext(ctx, "DeregisterTargets: failed to update config", "arn", tgArn, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
+	// A gateway node converges from its heartbeat, as in RegisterTargets.
+	if tg.Protocol != ProtocolGENEVE {
+		if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
+			slog.ErrorContext(ctx, "DeregisterTargets: failed to update config", "arn", tgArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 	}
 
 	slog.InfoContext(ctx, "DeregisterTargets completed", "tgArn", tgArn, "targetsRemoved", len(input.Targets), "accountID", accountID)
@@ -3063,9 +3107,23 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 	if input.Protocol != nil && *input.Protocol != "" {
 		protocol = *input.Protocol
 	}
+	port := int64(80)
+	if input.Port != nil {
+		port = *input.Port
+	}
 
 	// Validate protocol is appropriate for the LB type.
 	switch lb.Type {
+	case LoadBalancerTypeGateway:
+		done, err := s.admitGateway(ctx, "CreateListener")
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		if input.Protocol != nil || input.Port != nil {
+			return nil, errGatewayListenerPort()
+		}
+		protocol, port = "", 0
 	case LoadBalancerTypeNetwork:
 		switch protocol {
 		case ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
@@ -3080,11 +3138,6 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		default:
 			return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Listener protocol '%s' must be one of 'HTTPS, HTTP'", protocol)
 		}
-	}
-
-	port := int64(80)
-	if input.Port != nil {
-		port = *input.Port
 	}
 
 	// Check for duplicate listener on same port
@@ -3112,7 +3165,7 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 				return nil, errors.New(awserrors.ErrorELBv2TargetGroupNotFound)
 			}
 			if !isCompatibleProtocol(protocol, tg.Protocol) {
-				return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+				return nil, incompatibleGroupError(protocol, tg.TargetGroupArn)
 			}
 		}
 	}
@@ -3330,6 +3383,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 
 	updated := *listener
 
+	if lb.Type == LoadBalancerTypeGateway && (input.Protocol != nil || input.Port != nil) {
+		return nil, errGatewayListenerPort()
+	}
 	if input.Protocol != nil && *input.Protocol != "" {
 		proto := *input.Protocol
 		switch lb.Type {
@@ -3387,7 +3443,7 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 					return nil, errors.New(awserrors.ErrorELBv2TargetGroupNotFound)
 				}
 				if !isCompatibleProtocol(updated.Protocol, tg.Protocol) {
-					return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+					return nil, incompatibleGroupError(updated.Protocol, tg.TargetGroupArn)
 				}
 			}
 			actions = append(actions, action)
@@ -3817,8 +3873,11 @@ func (s *ELBv2ServiceImpl) listenerRecordToSDK(r *ListenerRecord) *elbv2.Listene
 	listener := &elbv2.Listener{
 		ListenerArn:     aws.String(r.ListenerArn),
 		LoadBalancerArn: aws.String(r.LoadBalancerArn),
-		Protocol:        aws.String(r.Protocol),
-		Port:            aws.Int64(r.Port),
+	}
+	// A gateway listener has no protocol and no port.
+	if r.Protocol != "" {
+		listener.Protocol = aws.String(r.Protocol)
+		listener.Port = aws.Int64(r.Port)
 	}
 
 	for _, a := range r.DefaultActions {

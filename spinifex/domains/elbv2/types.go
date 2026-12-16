@@ -110,6 +110,9 @@ const (
 
 	// IP address type.
 	IPAddressTypeIPv4 = "ipv4"
+
+	// GENEVEPort is the only port of a GENEVE target group and its targets.
+	GENEVEPort = 6081
 )
 
 // LoadBalancerRecord represents a stored load balancer (ALB or NLB).
@@ -243,6 +246,20 @@ func DefaultNLBHealthCheck() HealthCheckConfig {
 	}
 }
 
+// DefaultGENEVEHealthCheck returns the values AWS gives a GENEVE target group:
+// TCP to port 80, because the traffic port carries GENEVE over UDP.
+func DefaultGENEVEHealthCheck() HealthCheckConfig {
+	return HealthCheckConfig{
+		Enabled:            true,
+		Protocol:           ProtocolTCP,
+		Port:               "80",
+		IntervalSeconds:    10,
+		TimeoutSeconds:     5,
+		HealthyThreshold:   5,
+		UnhealthyThreshold: 2,
+	}
+}
+
 // Target represents a registered target in a target group.
 type Target struct {
 	Id          string `json:"id"`           // Instance ID (i-xxxxx) or IP for ip-type TGs
@@ -359,6 +376,9 @@ func DefaultLoadBalancerAttributes(lbType string) map[string]string {
 // target group of this protocol and target type. HTTPS uses the HTTP set and
 // every other protocol the TCP set.
 func DefaultTargetGroupAttributes(protocol, targetType string) map[string]string {
+	if protocol == ProtocolGENEVE {
+		return maps.Clone(geneveTargetGroupAttributeDefaults)
+	}
 	if protocol == ProtocolHTTP || protocol == ProtocolHTTPS {
 		return maps.Clone(httpTargetGroupAttributeDefaults)
 	}
@@ -448,6 +468,18 @@ var (
 		"target_group_health.unhealthy_state_routing.minimum_healthy_targets.percentage": "off",
 		"target_health_state.unhealthy.connection_termination.enabled":                   "true",
 		"target_health_state.unhealthy.draining_interval_seconds":                        "0",
+	}
+
+	// GENEVE target groups, as AWS reports them. ModifyTargetGroupAttributes
+	// accepts only these keys on such a group.
+	geneveTargetGroupAttributeDefaults = map[string]string{
+		"deregistration_delay.timeout_seconds": "300",
+		AttrStickinessEnabled:                  "false",
+		AttrStickinessType:                     StickinessSourceIPDestIPProto,
+		AttrFailoverOnDeregistration:           FailoverNoRebalance,
+		AttrFailoverOnUnhealthy:                FailoverNoRebalance,
+		AttrResetOnDeregistration:              "false",
+		AttrResetOnUnhealthy:                   "false",
 	}
 
 	// Keys ModifyTargetGroupAttributes accepts on any target group. The load

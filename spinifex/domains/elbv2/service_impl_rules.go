@@ -55,6 +55,10 @@ func (s *ELBv2ServiceImpl) CreateRule(ctx context.Context, input *elbv2.CreateRu
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	// Spinifex NLBs are IPv4 only, so every NLB listener is non-dualstack.
+	if lb != nil && lb.Type == LoadBalancerTypeGateway {
+		// AWS answers InternalFailure with no message here.
+		return nil, errors.New(awserrors.ErrorInternalFailure)
+	}
 	if lb != nil && lb.Type == LoadBalancerTypeNetwork {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Rules are unsupported for non-dualstack network load balancer listeners")
 	}

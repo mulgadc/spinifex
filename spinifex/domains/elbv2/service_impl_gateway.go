@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"strconv"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -158,4 +160,136 @@ func (s *ELBv2ServiceImpl) refuseGatewaySetSubnets(ctx context.Context, lb *Load
 		}
 	}
 	return s.checkGatewayMappings(ctx, desired, accountID)
+}
+
+// checkGENEVEPort requires port 6081, with the AWS text for a missing port and
+// for a wrong one.
+func checkGENEVEPort(port *int64, wrong string) error {
+	if port == nil {
+		return awserrors.Errorf(awserrors.ErrorValidationError, "A port must be specified")
+	}
+	if *port != GENEVEPort {
+		return awserrors.Errorf(awserrors.ErrorValidationError, "%s", wrong)
+	}
+	return nil
+}
+
+// checkGENEVEHealthCheckProtocol allows the probes a GENEVE group can run.
+func checkGENEVEHealthCheckProtocol(protocol string) error {
+	switch protocol {
+	case ProtocolTCP, ProtocolHTTP, ProtocolHTTPS:
+		return nil
+	}
+	return awserrors.Errorf(awserrors.ErrorValidationError, "Health check protocol '%s' must be one of 'TCP, HTTP, HTTPS'", protocol)
+}
+
+// privateTargetRanges are the ranges AWS allows for an IP target outside the
+// group's VPC: RFC 1918 and RFC 6598.
+var privateTargetRanges = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+}
+
+// checkGENEVETargetAddress refuses an IP target that is not in the group's VPC
+// and not in a private range, with the AWS text.
+func (s *ELBv2ServiceImpl) checkGENEVETargetAddress(ctx context.Context, tg *TargetGroupRecord, ip string) error {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+	for _, p := range privateTargetRanges {
+		if p.Contains(addr) {
+			return nil
+		}
+	}
+	if cidr, err := s.vpcCIDR(ctx, tg.VpcId, tg.AccountID); err == nil {
+		if p, err := netip.ParsePrefix(cidr); err == nil && p.Contains(addr) {
+			return nil
+		}
+	}
+	return awserrors.Errorf(awserrors.ErrorValidationError,
+		"The IP address '%s' is not allowed, as it must be an address from a VPC subnet, RFC1918, or RFC6598", ip)
+}
+
+// GENEVE target group attribute keys and values, as AWS names them.
+const (
+	AttrStickinessEnabled         = "stickiness.enabled"
+	AttrStickinessType            = "stickiness.type"
+	AttrFailoverOnDeregistration  = "target_failover.on_deregistration"
+	AttrFailoverOnUnhealthy       = "target_failover.on_unhealthy"
+	AttrResetOnDeregistration     = "send_tcp_reset.on_deregistration.enabled"
+	AttrResetOnUnhealthy          = "send_tcp_reset.on_unhealthy.enabled"
+	StickinessSourceIPDestIPProto = "source_ip_dest_ip_proto"
+	StickinessSourceIPDestIP      = "source_ip_dest_ip"
+	FailoverNoRebalance           = "no_rebalance"
+	FailoverRebalance             = "rebalance"
+)
+
+// validateGENEVEAttribute checks one GENEVE group value. A reset is refused
+// until the node can send one.
+func validateGENEVEAttribute(key, value string) error {
+	switch key {
+	case AttrStickinessType:
+		if value != StickinessSourceIPDestIPProto && value != StickinessSourceIPDestIP {
+			return awserrors.Errorf(awserrors.ErrorValidationError, "'%s' must be one of [%s, %s]", value, StickinessSourceIPDestIPProto, StickinessSourceIPDestIP)
+		}
+	case AttrFailoverOnDeregistration, AttrFailoverOnUnhealthy:
+		if value != FailoverNoRebalance && value != FailoverRebalance {
+			return awserrors.Errorf(awserrors.ErrorValidationError, "'%s' must be one of [%s, %s]", value, FailoverNoRebalance, FailoverRebalance)
+		}
+	case AttrStickinessEnabled:
+		if value != "true" && value != "false" {
+			return awserrors.Errorf(awserrors.ErrorValidationError, "'%s' must be one of [true, false]", value)
+		}
+	case AttrResetOnDeregistration, AttrResetOnUnhealthy:
+		switch value {
+		case "false":
+		case "true":
+			return awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest, "Target group attribute key '%s' cannot be enabled in this release", key)
+		default:
+			return awserrors.Errorf(awserrors.ErrorValidationError, "'%s' must be one of [true, false]", value)
+		}
+	case "deregistration_delay.timeout_seconds":
+		if n, err := strconv.Atoi(value); err != nil || n < 0 || n > 3600 {
+			return awserrors.Errorf(awserrors.ErrorValidationError, "'%s' value '%s' must be between '0-3600' inclusive", key, value)
+		}
+	}
+	return nil
+}
+
+// validateFailoverPair requires the two failover keys together and equal.
+func validateFailoverPair(pairs []attrPair) error {
+	var dereg, unhealthy *string
+	for i := range pairs {
+		switch pairs[i].Key {
+		case AttrFailoverOnDeregistration:
+			dereg = &pairs[i].Value
+		case AttrFailoverOnUnhealthy:
+			unhealthy = &pairs[i].Value
+		}
+	}
+	if dereg == nil && unhealthy == nil {
+		return nil
+	}
+	if dereg == nil || unhealthy == nil || *dereg != *unhealthy {
+		return awserrors.Errorf(awserrors.ErrorValidationError,
+			"Target group attribute keys '%s' and '%s' must both be set to the same value for this target group", AttrFailoverOnUnhealthy, AttrFailoverOnDeregistration)
+	}
+	return nil
+}
+
+// errGatewayListenerPort is the AWS refusal of a protocol or port on a gateway listener.
+func errGatewayListenerPort() error {
+	return awserrors.Errorf(awserrors.ErrorValidationError, "A port cannot be specified for gateway listeners")
+}
+
+// incompatibleGroupError refuses a group the listener cannot forward to. AWS
+// answers a gateway listener as if a non-GENEVE group did not exist.
+func incompatibleGroupError(listenerProtocol, tgArn string) error {
+	if listenerProtocol == "" {
+		return awserrors.Errorf(awserrors.ErrorELBv2TargetGroupNotFound, "Target groups '[%s]' not found", tgArn)
+	}
+	return errors.New(awserrors.ErrorInvalidParameterValue)
 }

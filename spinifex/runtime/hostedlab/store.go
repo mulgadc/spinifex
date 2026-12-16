@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/nats-io/nats.go"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/spinifexui"
@@ -125,7 +126,7 @@ func (s *StoreProfile) open() (*spinifexui.HostedKVStore, error) {
 // endpoint; servers that the store announces are ignored.
 func (s *StoreProfile) connectOptions(roots *x509.CertPool, password string) []nats.Option {
 	return append(spinifexui.HostedKVConnectOptions(s.InboxPrefix),
-		nats.Secure(&tls.Config{RootCAs: roots, ServerName: s.ServerName, MinVersion: tls.VersionTLS13}),
+		nats.Secure(&tls.Config{RootCAs: roots, ServerName: s.ServerName, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}),
 		nats.UserInfo(s.User, password),
 		nats.Name("spinifex-ui-session-store"),
 		nats.Timeout(5*time.Second),

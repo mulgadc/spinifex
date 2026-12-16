@@ -319,6 +319,7 @@ func (s *MetaService) floor(ctx context.Context, hkv jetstream.KeyValue, account
 	}
 	var f struct {
 		versionFloor
+
 		Floor *uint64 `json:"floor"`
 	}
 	if json.Unmarshal(entry.Value(), &f) != nil || f.Floor == nil || f.FormatVersion != VersionFormat ||

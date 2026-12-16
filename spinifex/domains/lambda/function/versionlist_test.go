@@ -4,6 +4,7 @@ package function
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"testing"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
@@ -207,4 +208,32 @@ func putHistory(t *testing.T, svc *MetaService, key string, v any) {
 	require.NoError(t, err)
 	_, err = hkv.Put(t.Context(), key, data)
 	require.NoError(t, err)
+}
+
+// A walk that reaches the largest version number ends without a marker
+// instead of wrapping to version 0.
+func TestListVersions_EndsAtTheLargestVersionNumber(t *testing.T) {
+	t.Parallel()
+	svc, _ := newVersionService(t)
+	publishN(t, svc, 2)
+	rec := mustGet(t, svc, "hello").Record
+	older, ok := archived(t, svc, "f1", 1)
+	require.True(t, ok)
+	older.Version = math.MaxUint64 - 1
+	putHistory(t, svc, KVVersionKey(testRegion, "f1", math.MaxUint64-1), older)
+	rec.VersionStart, rec.Published.Version = math.MaxUint64-1, math.MaxUint64
+	putRaw(t, svc, "hello", rec)
+
+	page := versionPage(t, svc, "hello", "", 10)
+	assert.Equal(t, []uint64{math.MaxUint64 - 1, math.MaxUint64}, numbers(page.Versions))
+	assert.Empty(t, page.NextMarker)
+
+	var walked []uint64
+	page = versionPage(t, svc, "hello", "", 1)
+	for steps := 0; page.NextMarker != ""; steps++ {
+		require.Less(t, steps, 3, "the walk does not end")
+		page = versionPage(t, svc, "hello", page.NextMarker, 1)
+		walked = append(walked, numbers(page.Versions)...)
+	}
+	assert.Equal(t, []uint64{math.MaxUint64 - 1, math.MaxUint64}, walked)
 }

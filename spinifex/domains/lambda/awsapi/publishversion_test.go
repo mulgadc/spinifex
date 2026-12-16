@@ -135,12 +135,38 @@ func TestPublishVersion_FirstPublicationIsVersion1(t *testing.T) {
 	listed := e.listVersions(t, "")
 	require.Len(t, listed.Versions, 1)
 	require.Equal(t, "$LATEST", *listed.Versions[0].Version)
-	require.Equal(t, lambda.StateActive, *listed.Versions[0].State)
 
 	out, err := e.publish(t, map[string]any{})
 	require.NoError(t, err)
 	assert.Equal(t, "1", *out.Version)
 	assert.Equal(t, helloARN+":1", *out.FunctionArn)
+	assert.Equal(t, lambda.StateActive, *out.State)
+	assert.Equal(t, lambda.LastUpdateStatusSuccessful, *out.LastUpdateStatus)
+
+	listed = e.listVersions(t, "")
+	require.Len(t, listed.Versions, 2)
+	for _, v := range listed.Versions {
+		assert.Nil(t, v.State, "a list entry carries no state")
+		assert.Nil(t, v.LastUpdateStatus, "a list entry carries no update status")
+	}
+}
+
+// A PublishVersion body with data after the JSON object is refused before
+// the owner runs.
+func TestPublishVersion_RefusesTrailingData(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	owner := e.withVersions(t)
+	e.served(t)
+	for _, body := range []string{`{}{}`, `{} x`, `{"Description":"a"}]`} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, versionsPath, strings.NewReader(body))
+		err := e.h.Dispatch(awsapi.NewRegistration(e.deps), awsapi.ServiceName, rec, req)
+		testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
+	}
+	assert.Empty(t, owner.recorded())
+	_, err := e.publish(t, map[string]any{"Description": "a"})
+	require.NoError(t, err, "whitespace after the object is accepted")
 }
 
 func TestPublishVersion_UnroutedWithoutAVersionOwner(t *testing.T) {
@@ -301,7 +327,7 @@ func TestPublishVersion_DoesNotRetryOtherwise(t *testing.T) {
 					e.served(t)
 				}
 			},
-			code: awserrors.ErrorResourceConflictException, calls: 2,
+			code: awserrors.ErrorResourceConflictException, calls: 1,
 		},
 	}
 	for name, tc := range cases {
@@ -353,6 +379,8 @@ func TestPublishVersion_LostAcknowledgementLeavesTheVersionVisible(t *testing.T)
 	require.Len(t, listed.Versions, 2)
 	again, err := e.publish(t, nil)
 	require.NoError(t, err)
+	again.State, again.StateReason, again.StateReasonCode = nil, nil, nil
+	again.LastUpdateStatus, again.LastUpdateStatusReason, again.LastUpdateStatusReasonCode = nil, nil, nil
 	assert.Equal(t, *listed.Versions[1], *again, "an unchanged retry returns the accepted version")
 }
 
@@ -396,7 +424,10 @@ func TestListVersionsByFunction_NumberedPages(t *testing.T) {
 	var latestOnly lambda.ListVersionsByFunctionOutput
 	require.NoError(t, json.Unmarshal(qualified.Body.Bytes(), &latestOnly))
 	require.Len(t, latestOnly.Versions, 1, "an explicit $LATEST keeps its $LATEST-only result")
-	assert.Equal(t, *all.Versions[0], *latestOnly.Versions[0])
+	kept := *latestOnly.Versions[0]
+	assert.Equal(t, lambda.StateActive, *kept.State, "the qualified response is unchanged")
+	kept.State, kept.LastUpdateStatus = nil, nil
+	assert.Equal(t, *all.Versions[0], kept)
 }
 
 func TestListVersionsByFunction_QualifiedPolicyCannotListNumbered(t *testing.T) {

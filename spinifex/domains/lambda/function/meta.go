@@ -80,12 +80,12 @@ func conflict(format string, args ...any) error {
 // or a failed compare-and-swap, never by a state check.
 var ErrRevisionConflict = errors.New("lambda: function revision changed")
 
-type revisionConflict struct{ error }
+type revisionConflictError struct{ error }
 
-func (e revisionConflict) Unwrap() []error { return []error{e.error, ErrRevisionConflict} }
+func (e revisionConflictError) Unwrap() []error { return []error{e.error, ErrRevisionConflict} }
 
 func revisionConflictf(format string, args ...any) error {
-	return revisionConflict{conflict(format, args...)}
+	return revisionConflictError{conflict(format, args...)}
 }
 
 func decode(data []byte) (Record, error) {

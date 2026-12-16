@@ -130,7 +130,8 @@ func (s *MetaService) ListVersions(ctx context.Context, req *ListVersionsRequest
 		return nil, err
 	}
 	var hkv jetstream.KeyValue
-	for ; budget > 0 && m.Next <= m.Upper; budget-- {
+	more := true
+	for ; more && budget > 0; budget-- {
 		if m.Next == rec.Published.Version {
 			out.Versions = append(out.Versions, *rec.Published)
 		} else {
@@ -145,9 +146,13 @@ func (s *MetaService) ListVersions(ctx context.Context, req *ListVersionsRequest
 			}
 			out.Versions = append(out.Versions, v)
 		}
-		m.Next++
+		if m.Next == m.Upper {
+			more = false
+		} else {
+			m.Next++
+		}
 	}
-	if m.Next <= m.Upper && rec.Published != nil {
+	if more {
 		if out.NextMarker, err = m.encode(); err != nil {
 			return nil, err
 		}

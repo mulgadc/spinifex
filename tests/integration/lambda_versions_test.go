@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/lambda"
@@ -197,6 +198,7 @@ func TestLambdaVersions_SignedPublication(t *testing.T) {
 	assert.Equal(t, aws.StringValue(latest.CodeSha256), aws.StringValue(v1.CodeSha256))
 	assert.Equal(t, "versions", aws.StringValue(v1.Environment.Variables["MODE"]))
 	assert.Equal(t, lambda.StateActive, aws.StringValue(v1.State))
+	assert.Equal(t, lambda.LastUpdateStatusSuccessful, aws.StringValue(v1.LastUpdateStatus))
 	require.NotEmpty(t, aws.StringValue(v1.RevisionId))
 
 	again := h.publish(t, &lambda.PublishVersionInput{FunctionName: aws.String("versions-fn")})
@@ -217,8 +219,14 @@ func TestLambdaVersions_SignedPublication(t *testing.T) {
 	listed, err := h.cli.ListVersionsByFunction(&lambda.ListVersionsByFunctionInput{FunctionName: aws.String("versions-fn")})
 	require.NoError(t, err)
 	require.Len(t, listed.Versions, 3)
-	assert.Equal(t, v1.String(), listed.Versions[1].String(), "version 1 is unchanged by the later update")
-	assert.Equal(t, v2.String(), listed.Versions[2].String())
+	for _, v := range listed.Versions {
+		assert.Nil(t, v.State, "a list entry carries no state")
+		assert.Nil(t, v.StateReasonCode)
+		assert.Nil(t, v.LastUpdateStatus, "a list entry carries no update status")
+		assert.Nil(t, v.LastUpdateStatusReasonCode)
+	}
+	assert.Equal(t, listEntry(v1), listed.Versions[1].String(), "version 1 is unchanged by the later update")
+	assert.Equal(t, listEntry(v2), listed.Versions[2].String())
 
 	wrong := sha256.Sum256([]byte("other code"))
 	wrongSHA := base64.StdEncoding.EncodeToString(wrong[:])
@@ -235,9 +243,29 @@ func TestLambdaVersions_SignedPublication(t *testing.T) {
 	requireLambdaError(t, err, "ValidationException", "1 validation error detected: Value '"+long+
 		"' at 'description' failed to satisfy constraint: Member must have length less than or equal to 256")
 
+	before, err := h.cli.GetFunctionConfiguration(&lambda.GetFunctionConfigurationInput{FunctionName: aws.String("versions-fn")})
+	require.NoError(t, err)
+	for _, body := range []string{`{}{}`, `{"Description":"x"} x`} {
+		req, _ := h.cli.PublishVersionRequest(&lambda.PublishVersionInput{FunctionName: aws.String("versions-fn")})
+		req.Handlers.Build.PushBack(func(r *request.Request) { r.SetStringBody(body) })
+		requireLambdaError(t, req.Send(), lambda.ErrCodeInvalidParameterValueException, "")
+	}
+	unchanged, err := h.cli.GetFunctionConfiguration(&lambda.GetFunctionConfigurationInput{FunctionName: aws.String("versions-fn")})
+	require.NoError(t, err)
+	assert.Equal(t, aws.StringValue(before.RevisionId), aws.StringValue(unchanged.RevisionId), "a refused body changes no revision")
+
 	after, err := h.cli.ListVersionsByFunction(&lambda.ListVersionsByFunctionInput{FunctionName: aws.String("versions-fn")})
 	require.NoError(t, err)
 	require.Len(t, after.Versions, 3, "no refused request published")
+}
+
+// listEntry renders cfg as a ListVersionsByFunction entry, which omits the
+// state and last-update members.
+func listEntry(cfg *lambda.FunctionConfiguration) string {
+	c := *cfg
+	c.State, c.StateReason, c.StateReasonCode = nil, nil, nil
+	c.LastUpdateStatus, c.LastUpdateStatusReason, c.LastUpdateStatusReasonCode = nil, nil, nil
+	return c.String()
 }
 
 func TestLambdaVersions_SignedListing(t *testing.T) {

@@ -66,11 +66,7 @@ func (d Deps) listFunctions(ctx context.Context, c *call) (reply, error) {
 		if err != nil {
 			return reply{}, err
 		}
-		// ListFunctions returns a subset of the configuration: AWS leaves the
-		// state and last-update members to GetFunction.
-		cfg.State, cfg.StateReason, cfg.StateReasonCode = nil, nil, nil
-		cfg.LastUpdateStatus, cfg.LastUpdateStatusReason, cfg.LastUpdateStatusReasonCode = nil, nil, nil
-		out.Functions = append(out.Functions, cfg)
+		out.Functions = append(out.Functions, listEntry(cfg))
 	}
 	if next != "" {
 		out.NextMarker = aws.String(next)

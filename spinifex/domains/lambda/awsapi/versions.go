@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -43,9 +44,9 @@ var versionRouter = rest.NewRouter("lambda", append(slices.Clone(routes), versio
 
 // publishVersionBody is the PublishVersion request body.
 type publishVersionBody struct {
-	CodeSha256  *string
-	Description *string
-	RevisionId  *string //nolint:revive // AWS member name
+	CodeSha256  *string `json:"CodeSha256"`
+	Description *string `json:"Description"`
+	RevisionId  *string `json:"RevisionId"` //nolint:revive // AWS member name
 }
 
 func decodePublishVersion(body []byte) (publishVersionBody, error) {
@@ -58,6 +59,9 @@ func decodePublishVersion(body []byte) (publishVersionBody, error) {
 	if err := dec.Decode(&in); err != nil {
 		return in, invalid("the request body is not a valid PublishVersion document: %v", err)
 	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return in, invalid("the request body is not a valid PublishVersion document: data follows the object")
+	}
 	return in, nil
 }
 
@@ -68,7 +72,7 @@ func preconditionFailed() error {
 
 // publishVersion implements PublishVersion for the unqualified function. One
 // retry follows a confirmed revision conflict when the caller did not pin
-// RevisionId; it rereads the record of the same function ID.
+// RevisionId and the reread record keeps the same function ID.
 func (d Deps) publishVersion(ctx context.Context, c *call) (reply, error) {
 	in, err := decodePublishVersion(c.Body)
 	if err != nil {
@@ -124,8 +128,12 @@ func (d Deps) publishVersion(ctx context.Context, c *call) (reply, error) {
 		if in.RevisionId != nil {
 			return reply{}, preconditionFailed()
 		}
+		conflict := err
 		if rec, revision, err = d.lookupTarget(ctx, c, name, ""); err != nil {
 			return reply{}, err
+		}
+		if rec.FunctionID != functionID {
+			return reply{}, conflict
 		}
 	}
 }
@@ -235,17 +243,25 @@ func (d Deps) listNumberedVersions(ctx context.Context, c *call, name string, ma
 			return reply{}, err
 		}
 		cfg.FunctionArn = aws.String(arn.FormatLambdaFunction(rec.Region, rec.AccountID, rec.FunctionName) + ":$LATEST")
-		out.Versions = append(out.Versions, cfg)
+		out.Versions = append(out.Versions, listEntry(cfg))
 	}
 	for _, v := range resp.Versions {
 		cfg, err := d.renderVersion(ctx, rec, v)
 		if err != nil {
 			return reply{}, err
 		}
-		out.Versions = append(out.Versions, cfg)
+		out.Versions = append(out.Versions, listEntry(cfg))
 	}
 	if resp.NextMarker != "" {
 		out.NextMarker = aws.String(resp.NextMarker)
 	}
 	return reply{Status: http.StatusOK, Body: out}, nil
+}
+
+// listEntry drops the state and last-update members: AWS list entries
+// leave them to GetFunction.
+func listEntry(cfg *lambda.FunctionConfiguration) *lambda.FunctionConfiguration {
+	cfg.State, cfg.StateReason, cfg.StateReasonCode = nil, nil, nil
+	cfg.LastUpdateStatus, cfg.LastUpdateStatusReason, cfg.LastUpdateStatusReasonCode = nil, nil, nil
+	return cfg
 }

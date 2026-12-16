@@ -69,7 +69,7 @@ func TestLambdaGateway_VersionsNeedAComposedOwner(t *testing.T) {
 	resp := signedLambdaAt(t, deployed, http.MethodPost, versions)
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "the deployed gateway published a version")
 	if len(routed) > 0 {
-		require.Equal(t, "InvalidAction", resp.Header.Get("X-Amzn-ErrorType"), "the test-link gateway has no PublishVersion route")
+		require.Equal(t, "InvalidAction", resp.Header.Get("X-Amzn-Errortype"), "the test-link gateway has no PublishVersion route")
 		resp = signedLambdaAt(t, deployed, http.MethodGet, versions)
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		var listed lambda.ListVersionsByFunctionOutput

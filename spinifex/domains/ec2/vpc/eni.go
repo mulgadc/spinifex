@@ -120,6 +120,22 @@ func (r *ENIRecord) hidesGroups() bool {
 type ManagedInterface struct {
 	InterfaceType           string
 	SourceDestCheckDisabled bool
+	// ID pins the interface ID, so a repeated create returns the first one.
+	ID string
+	// ChildPort marks an interface whose port the network reconciler builds as
+	// a child of a load balancer node's trunk: it has no security group and no
+	// port of its own here.
+	ChildPort bool
+	// Attachment, when set, is written with the interface.
+	Attachment *ManagedAttachment
+}
+
+// ManagedAttachment is the attachment of an interface that a service holds
+// with no instance.
+type ManagedAttachment struct {
+	ID              string
+	DeviceIndex     int64
+	InstanceOwnerID string
 }
 
 // SourceDestCheckEnabled reports the interface's source/destination check.
@@ -177,7 +193,14 @@ func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.
 			sgIdsIn = append(sgIdsIn, *id)
 		}
 	}
-	if len(sgIdsIn) == 0 {
+	if m.ID != "" {
+		if existing, err := s.getENIRecord(ctx, accountID, m.ID); err == nil {
+			return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: s.eniRecordToEC2(&existing, accountID, map[string]string{}, false)}, nil
+		} else if !awserrors.IsNotFound(err) {
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+	if len(sgIdsIn) == 0 && !m.ChildPort {
 		// AWS attaches the per-VPC default SG when the caller omits Groups.
 		defaultSGId, err := s.findDefaultSGForVPC(ctx, accountID, subnet.VpcId)
 		if err != nil || defaultSGId == "" {
@@ -185,11 +208,13 @@ func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.
 		}
 		sgIdsIn = []string{defaultSGId}
 	}
-	if err := s.validateSGAttachment(ctx, accountID, sgIdsIn, subnet.VpcId); err != nil {
-		return nil, err
+	if !m.ChildPort {
+		if err := s.validateSGAttachment(ctx, accountID, sgIdsIn, subnet.VpcId); err != nil {
+			return nil, err
+		}
 	}
 
-	eniId := awsidentifiers.GenerateResourceID("eni")
+	eniId := cmp.Or(m.ID, awsidentifiers.GenerateResourceID("eni"))
 
 	// Allocate IP from subnet, or claim the caller's requested address.
 	var privateIP string
@@ -247,6 +272,14 @@ func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.
 	if m.SourceDestCheckDisabled {
 		record.SourceDestCheck = aws.Bool(false)
 	}
+	if a := m.Attachment; a != nil {
+		record.Status = "in-use"
+		record.AttachmentId = a.ID
+		record.DeviceIndex = a.DeviceIndex
+		record.InstanceOwnerId = a.InstanceOwnerID
+		record.AttachTime = record.CreatedAt.UTC()
+		record.DeleteOnTermination = aws.Bool(false)
+	}
 
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -264,6 +297,9 @@ func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.
 	// caller. Fire-and-forget would let CreateNetworkInterface return success
 	// while the LSP joins zero port groups (NATS hiccup or vpcd OVSDB error),
 	// leaving the port unrestricted until the 30s reconciler heals it.
+	if m.ChildPort {
+		return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: s.eniRecordToEC2(&record, accountID, map[string]string{}, false)}, nil
+	}
 	if err := s.requestPortEvent(eniId, subnetId, subnet.VpcId, privateIP, macAddr, sgIdsIn, record.SuppressDHCP); err != nil {
 		slog.ErrorContext(ctx, "CreateNetworkInterface: vpcd create-port failed", "eniId", eniId, "err", err)
 		return nil, err
@@ -1392,7 +1428,6 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		}
 		eni.Attachment = &ec2.NetworkInterfaceAttachment{
 			AttachmentId:        aws.String(record.AttachmentId),
-			InstanceId:          aws.String(record.InstanceId),
 			InstanceOwnerId:     aws.String(instanceOwner),
 			DeviceIndex:         aws.Int64(record.DeviceIndex),
 			NetworkCardIndex:    aws.Int64(0),
@@ -1401,6 +1436,10 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		}
 		if !record.AttachTime.IsZero() {
 			eni.Attachment.AttachTime = aws.Time(record.AttachTime)
+		}
+		// A service attachment names no instance, as on AWS.
+		if record.InstanceId != "" {
+			eni.Attachment.InstanceId = aws.String(record.InstanceId)
 		}
 	}
 

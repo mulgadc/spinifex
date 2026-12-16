@@ -253,7 +253,7 @@ func (s *Store) remove(ctx context.Context, accountID, id string) (bool, error) 
 	key := recordKey(accountID, id)
 	for range moveAttempts {
 		rec, rev, err := s.load(ctx, accountID, id)
-		if err != nil || rec == nil || rec.State != StateAvailable {
+		if err != nil || rec == nil || rec.State != StateAvailable || rec.isGWLB() {
 			return false, err
 		}
 		rec.State = StateDeleting

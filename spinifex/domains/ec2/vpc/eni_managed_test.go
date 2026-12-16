@@ -56,3 +56,42 @@ func TestCreateNetworkInterface_DefaultTypeAndCheck(t *testing.T) {
 	assert.True(t, aws.BoolValue(eni.SourceDestCheck))
 	assert.Len(t, eni.Groups, 1)
 }
+
+// An endpoint interface shows the endpoint's attachment with no instance and no
+// group, and a second create with the same ID returns the same interface.
+func TestCreateEndpointInterface_PinnedAndAttached(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	vpcId := createTestVPC(t, svc, "10.0.0.0/16")
+	subnetId := createTestSubnet(t, svc, vpcId, "10.0.1.0/24")
+	const eniID, attachID = "eni-0e0000000000000a1", "ela-attach-0123456789abcdef0"
+
+	gotVPC, _, err := svc.SubnetPlacement(context.Background(), testAccountID, subnetId)
+	require.NoError(t, err)
+	assert.Equal(t, vpcId, gotVPC)
+	gotVPC, _, err = svc.SubnetPlacement(context.Background(), testAccountID, "subnet-0000000000000dead")
+	require.NoError(t, err)
+	assert.Empty(t, gotVPC)
+
+	for range 2 {
+		require.NoError(t, svc.CreateEndpointInterface(context.Background(), testAccountID, subnetId, eniID, "vpce-01", attachID))
+	}
+	out, err := svc.DescribeNetworkInterfaces(context.Background(), &ec2.DescribeNetworkInterfacesInput{
+		Filters: []*ec2.Filter{{Name: aws.String("subnet-id"), Values: []*string{aws.String(subnetId)}}},
+	}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.NetworkInterfaces, 1, "the pinned ID creates one interface")
+
+	eni := out.NetworkInterfaces[0]
+	assert.Equal(t, eniID, aws.StringValue(eni.NetworkInterfaceId))
+	assert.Equal(t, "gateway_load_balancer_endpoint", aws.StringValue(eni.InterfaceType))
+	assert.Equal(t, "VPC Endpoint Interface vpce-01", aws.StringValue(eni.Description))
+	assert.False(t, aws.BoolValue(eni.SourceDestCheck))
+	assert.Empty(t, eni.Groups)
+	require.NotNil(t, eni.Attachment)
+	assert.Equal(t, attachID, aws.StringValue(eni.Attachment.AttachmentId))
+	assert.Nil(t, eni.Attachment.InstanceId)
+	assert.Equal(t, "amazon-aws", aws.StringValue(eni.Attachment.InstanceOwnerId))
+	assert.Equal(t, int64(1), aws.Int64Value(eni.Attachment.DeviceIndex))
+	assert.False(t, aws.BoolValue(eni.Attachment.DeleteOnTermination))
+}

@@ -13,6 +13,9 @@ import (
 // errNotFound is what an update reports for an absent record.
 var errNotFound = errors.New("vpcendpointservice: not found")
 
+// errExists is what a create reports for a key already written.
+var errExists = errors.New("vpcendpointservice: exists")
+
 // Store holds the endpoint service bucket.
 type Store struct{ kv jetstream.KeyValue }
 
@@ -108,6 +111,19 @@ func (s *Store) PutConnection(ctx context.Context, c *ConnectionRecord) error {
 		return err
 	}
 	_, err = s.kv.Put(ctx, connectionKey(c.ServiceID, c.EndpointID), data)
+	return err
+}
+
+// CreateConnection writes c only if its key is absent.
+func (s *Store) CreateConnection(ctx context.Context, c *ConnectionRecord) error {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.kv.Create(ctx, connectionKey(c.ServiceID, c.EndpointID), data)
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		return errExists
+	}
 	return err
 }
 

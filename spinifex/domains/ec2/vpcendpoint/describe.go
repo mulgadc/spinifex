@@ -82,7 +82,7 @@ func (s *ServiceImpl) DescribeVpcEndpoints(ctx context.Context, input *ec2.Descr
 			if err != nil {
 				return nil, internalError(ctx, "DescribeVpcEndpoints", err)
 			}
-			if rec == nil || rec.State != StateAvailable {
+			if rec == nil || !rec.shown() {
 				return nil, endpointNotFound(id)
 			}
 			recs = append(recs, rec)
@@ -91,7 +91,17 @@ func (s *ServiceImpl) DescribeVpcEndpoints(ctx context.Context, input *ec2.Descr
 
 	out := []*ec2.VpcEndpoint{}
 	for _, rec := range recs {
-		if rec.State != StateAvailable {
+		if !rec.shown() {
+			continue
+		}
+		if rec.isGWLB() {
+			conn, err := s.gwlbConnection(ctx, rec)
+			if err != nil {
+				return nil, internalError(ctx, "DescribeVpcEndpoints", err)
+			}
+			if e := gwlbRecordToEC2(rec, conn); s.matchesFilters(e, rec.Tags, filters) {
+				out = append(out, e)
+			}
 			continue
 		}
 		tables, err := s.effectiveTables(ctx, rec)
@@ -189,10 +199,11 @@ func ServiceID(region string) string {
 }
 
 // DescribeVpcEndpointServices lists the S3 gateway service once it is
-// offered on this formation.
+// offered on this formation, and the gateway load balancer services the
+// caller owns or is allowed to connect to.
 // MaxResults has no range in the AWS model; a value above 1000 returns 1000.
-func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec2.DescribeVpcEndpointServicesInput, _ string) (*ec2.DescribeVpcEndpointServicesOutput, error) {
-	// One service fits any page, so a valid token needs no resume.
+func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec2.DescribeVpcEndpointServicesInput, accountID string) (*ec2.DescribeVpcEndpointServicesOutput, error) {
+	// All services fit any page, so a valid token needs no resume.
 	if _, err := paging.DecodeToken("DescribeVpcEndpointServices", aws.StringValue(input.NextToken)); err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", aws.StringValue(input.NextToken))
@@ -201,35 +212,53 @@ func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec
 	if err != nil {
 		return nil, err
 	}
-	active := s.serviceActive(ctx)
-	name := s.serviceName()
+	var details []*ec2.ServiceDetail
+	if s.serviceActive(ctx) {
+		details = append(details, s.serviceDetail())
+	}
+	if s.gwlbServices != nil {
+		visible, err := s.gwlbServices.VisibleServices(ctx, accountID)
+		if err != nil {
+			return nil, internalError(ctx, "DescribeVpcEndpointServices", err)
+		}
+		details = append(details, visible...)
+	}
 	for _, n := range aws.StringValueSlice(input.ServiceNames) {
-		if !active || n != name {
+		if !slices.ContainsFunc(details, func(d *ec2.ServiceDetail) bool { return aws.StringValue(d.ServiceName) == n }) {
 			return nil, unknownService(n)
 		}
 	}
 	out := &ec2.DescribeVpcEndpointServicesOutput{ServiceDetails: []*ec2.ServiceDetail{}, ServiceNames: []*string{}}
-	if !active {
-		return out, nil
+	for _, d := range details {
+		if names := aws.StringValueSlice(input.ServiceNames); len(names) > 0 && !slices.Contains(names, aws.StringValue(d.ServiceName)) {
+			continue
+		}
+		if !s.serviceMatches(d, filters) {
+			continue
+		}
+		out.ServiceDetails = append(out.ServiceDetails, d)
+		out.ServiceNames = append(out.ServiceNames, d.ServiceName)
 	}
+	return out, nil
+}
+
+func (s *ServiceImpl) serviceMatches(d *ec2.ServiceDetail, filters map[string][]string) bool {
 	values := map[string]string{
-		"owner":          "amazon",
-		"service-name":   name,
+		"owner":          aws.StringValue(d.Owner),
+		"service-name":   aws.StringValue(d.ServiceName),
 		"service-region": s.settings.Region,
-		"service-type":   TypeGateway,
+		"service-type":   aws.StringValue(d.ServiceType[0].ServiceType),
 	}
 	for f, want := range filters {
 		if v, ok := values[f]; ok && !awsfilters.MatchesAny(want, v) {
-			return out, nil
+			return false
 		}
 	}
-	// A tag filter matches nothing: the service carries no tags.
-	if !awsfilters.MatchesTags(filters, nil) {
-		return out, nil
+	tags := map[string]string{}
+	for _, t := range d.Tags {
+		tags[aws.StringValue(t.Key)] = aws.StringValue(t.Value)
 	}
-	out.ServiceDetails = append(out.ServiceDetails, s.serviceDetail())
-	out.ServiceNames = append(out.ServiceNames, aws.String(name))
-	return out, nil
+	return awsfilters.MatchesTags(filters, tags)
 }
 
 func (s *ServiceImpl) serviceDetail() *ec2.ServiceDetail {

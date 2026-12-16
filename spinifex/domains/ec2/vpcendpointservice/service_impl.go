@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -155,6 +156,7 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 	// the load balancer, because DeleteLoadBalancer checks the service exists.
 	var azs []string
 	var claimed []string
+	lbZones := map[string][]string{}
 	for _, arn := range arns {
 		zones, err := s.lbs.ClaimGateway(ctx, accountID, arn, id)
 		if err != nil {
@@ -163,10 +165,11 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 		}
 		claimed = append(claimed, arn)
 		azs = append(azs, zones...)
+		lbZones[arn] = zones
 	}
 	rec := &ServiceRecord{
 		ServiceID: id, ServiceName: fmt.Sprintf("com.amazonaws.vpce.%s.%s", s.region, id), AccountID: accountID,
-		GatewayLoadBalancerArns: arns, AvailabilityZones: slices.Compact(slices.Sorted(slices.Values(azs))),
+		GatewayLoadBalancerArns: arns, AvailabilityZones: slices.Compact(slices.Sorted(slices.Values(azs))), LoadBalancerZones: lbZones,
 		AcceptanceRequired: aws.BoolValue(in.AcceptanceRequired), State: ServiceStateAvailable, Tags: tags, CreatedAt: s.now().UTC(),
 	}
 	if err := s.store.CreateService(ctx, rec); err != nil {
@@ -300,8 +303,8 @@ func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context,
 	}
 	add := aws.StringValueSlice(in.AddGatewayLoadBalancerArns)
 	remove := aws.StringValueSlice(in.RemoveGatewayLoadBalancerArns)
-	var azs []string
 	var claimed []string
+	lbZones := map[string][]string{}
 	for _, arn := range add {
 		if slices.Contains(rec.GatewayLoadBalancerArns, arn) {
 			continue
@@ -312,7 +315,7 @@ func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context,
 			return nil, err
 		}
 		claimed = append(claimed, arn)
-		azs = append(azs, zones...)
+		lbZones[arn] = zones
 	}
 	updated, err := s.store.UpdateService(ctx, id, func(r *ServiceRecord) (bool, error) {
 		next := slices.Concat(r.GatewayLoadBalancerArns, claimed)
@@ -321,7 +324,19 @@ func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context,
 			return false, awserrors.Errorf(awserrors.ErrorInvalidParameter, "A service must keep at least one load balancer.")
 		}
 		r.GatewayLoadBalancerArns = slices.Compact(slices.Sorted(slices.Values(next)))
-		r.AvailabilityZones = slices.Compact(slices.Sorted(slices.Values(slices.Concat(r.AvailabilityZones, azs))))
+		if r.LoadBalancerZones == nil {
+			r.LoadBalancerZones = map[string][]string{}
+		}
+		maps.Copy(r.LoadBalancerZones, lbZones)
+		var azs []string
+		for arn := range r.LoadBalancerZones {
+			if !slices.Contains(r.GatewayLoadBalancerArns, arn) {
+				delete(r.LoadBalancerZones, arn)
+				continue
+			}
+			azs = append(azs, r.LoadBalancerZones[arn]...)
+		}
+		r.AvailabilityZones = slices.Compact(slices.Sorted(slices.Values(azs)))
 		if in.AcceptanceRequired != nil {
 			r.AcceptanceRequired = *in.AcceptanceRequired
 		}

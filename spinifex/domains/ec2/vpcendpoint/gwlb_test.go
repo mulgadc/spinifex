@@ -1,0 +1,277 @@
+package vpcendpoint
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
+	svc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	gwlbArnA  = "arn:aws:elasticloadbalancing:ap-southeast-2:210987654321:loadbalancer/gwy/a/1"
+	subnetA   = "subnet-0a000000000000001"
+	subnetA2  = "subnet-0a000000000000002"
+	subnetB   = "subnet-0b000000000000001"
+	zoneA     = "ap-southeast-2a"
+	zoneB     = "ap-southeast-2b"
+	gwlbAdmin = otherAccount
+)
+
+type fakeLBs struct{}
+
+func (fakeLBs) ClaimGateway(context.Context, string, string, string) ([]string, error) {
+	return []string{zoneA}, nil
+}
+func (fakeLBs) ReleaseGateway(context.Context, string, string, string) error { return nil }
+
+// fakeInterfaces places subnets and creates each interface once, as the VPC
+// service does for a pinned ID.
+type fakeInterfaces struct {
+	mu      sync.Mutex
+	subnets map[string][2]string
+	created map[string]string // eni ID to attachment ID
+	calls   int
+	fail    error
+}
+
+func (f *fakeInterfaces) SubnetPlacement(_ context.Context, accountID, subnetID string) (string, string, error) {
+	p := f.subnets[accountID+"/"+subnetID]
+	return p[0], p[1], nil
+}
+
+func (f *fakeInterfaces) CreateEndpointInterface(_ context.Context, _, _, eniID, _, attachmentID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.fail != nil {
+		return f.fail
+	}
+	if _, ok := f.created[eniID]; !ok {
+		f.created[eniID] = attachmentID
+	}
+	return nil
+}
+
+type fakeRoutes struct{ routed map[string]bool }
+
+func (f *fakeRoutes) EndpointRouted(_ context.Context, _, _, id string) (bool, error) {
+	return f.routed[id], nil
+}
+
+type gwlbFixture struct {
+	*fixture
+	services *svc.ServiceImpl
+	enis     *fakeInterfaces
+	routes   *fakeRoutes
+	gwlbGate *fakeGate
+	name     string
+	svcID    string
+}
+
+func newGWLBFixture(t *testing.T, acceptance bool) *gwlbFixture {
+	t.Helper()
+	f := newFixture(t)
+	store, err := svc.OpenStore(t.Context(), f.js)
+	require.NoError(t, err)
+	services := svc.NewServiceImpl(store, testRegion)
+	gate := &fakeGate{}
+	services.SetActivation(gate.admit, gate.offered)
+	services.SetGatewayLoadBalancers(fakeLBs{})
+	out, err := services.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{
+		GatewayLoadBalancerArns: aws.StringSlice([]string{gwlbArnA}), AcceptanceRequired: aws.Bool(acceptance)}, gwlbAdmin)
+	require.NoError(t, err)
+	_, err = services.ModifyVpcEndpointServicePermissions(t.Context(), &ec2.ModifyVpcEndpointServicePermissionsInput{
+		ServiceId: out.ServiceConfiguration.ServiceId, AddAllowedPrincipals: aws.StringSlice([]string{"arn:aws:iam::" + testAccount + ":root"})}, gwlbAdmin)
+	require.NoError(t, err)
+	enis := &fakeInterfaces{created: map[string]string{}, subnets: map[string][2]string{
+		testAccount + "/" + subnetA: {vpcA, zoneA}, testAccount + "/" + subnetA2: {vpcA, zoneA}, testAccount + "/" + subnetB: {vpcA, zoneB},
+	}}
+	routes := &fakeRoutes{routed: map[string]bool{}}
+	f.svc.SetGatewayLoadBalancerEndpoints(gate.admit, services, enis, routes)
+	return &gwlbFixture{fixture: f, services: services, enis: enis, routes: routes, gwlbGate: gate,
+		name: aws.StringValue(out.ServiceConfiguration.ServiceName), svcID: aws.StringValue(out.ServiceConfiguration.ServiceId)}
+}
+
+func (g *gwlbFixture) input(subnets ...string) *ec2.CreateVpcEndpointInput {
+	return &ec2.CreateVpcEndpointInput{VpcId: aws.String(vpcA), ServiceName: aws.String(g.name),
+		VpcEndpointType: aws.String(TypeGatewayLoadBalancer), SubnetIds: aws.StringSlice(subnets)}
+}
+
+func (g *gwlbFixture) createGWLB(t *testing.T, in *ec2.CreateVpcEndpointInput) *ec2.VpcEndpoint {
+	t.Helper()
+	out, err := g.svc.CreateVpcEndpoint(t.Context(), in, testAccount)
+	require.NoError(t, err)
+	return out.VpcEndpoint
+}
+
+func (g *gwlbFixture) connection(t *testing.T, id string) *svc.ConnectionRecord {
+	t.Helper()
+	c, err := g.services.Connection(t.Context(), g.svcID, id)
+	require.NoError(t, err)
+	return c
+}
+
+func TestGWLBEndpoint_BelowFeatureLevelServiceDoesNotExist(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	g.gwlbGate.closed = true
+	_, err := g.svc.CreateVpcEndpoint(t.Context(), g.input(subnetA), testAccount)
+	requireCode(t, err, awserrors.ErrorInvalidServiceName, "The Vpc Endpoint Service '"+g.name+"' does not exist")
+}
+
+func TestGWLBEndpoint_CreateWaitsForAcceptance(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	e := g.createGWLB(t, g.input(subnetA))
+	id := aws.StringValue(e.VpcEndpointId)
+	_, ok := awsidentifiers.ResourceID64(id, "vpce")
+	assert.True(t, ok, "the endpoint ID fits a GENEVE option: %s", id)
+	assert.Equal(t, "pendingAcceptance", aws.StringValue(e.State))
+	assert.Equal(t, TypeGatewayLoadBalancer, aws.StringValue(e.VpcEndpointType))
+	assert.Equal(t, []string{subnetA}, aws.StringValueSlice(e.SubnetIds))
+	require.Len(t, e.NetworkInterfaceIds, 1)
+	assert.Empty(t, e.Groups)
+	assert.Nil(t, e.PolicyDocument)
+
+	conn := g.connection(t, id)
+	require.NotNil(t, conn)
+	eni := aws.StringValue(e.NetworkInterfaceIds[0])
+	assert.Equal(t, AttachmentID(conn.ConnectionID), g.enis.created[eni], "the interface's attachment names the connection")
+	assert.Equal(t, []string{gwlbArnA}, conn.GatewayLoadBalancerArns)
+	assert.Equal(t, eni, conn.NetworkInterfaceID)
+	assert.Equal(t, testAccount, conn.EndpointOwner)
+
+	acc, err := g.services.AcceptVpcEndpointConnections(t.Context(), &ec2.AcceptVpcEndpointConnectionsInput{
+		ServiceId: aws.String(g.svcID), VpcEndpointIds: aws.StringSlice([]string{id})}, gwlbAdmin)
+	require.NoError(t, err)
+	assert.Empty(t, acc.Unsuccessful)
+	assert.Equal(t, "pending", aws.StringValue(g.describe(t, id).State))
+}
+
+func TestGWLBEndpoint_NoAcceptanceStartsPending(t *testing.T) {
+	g := newGWLBFixture(t, false)
+	e := g.createGWLB(t, g.input(subnetA))
+	assert.Equal(t, "pending", aws.StringValue(e.State))
+}
+
+// AWS accepts an endpoint with no subnet and a second one in the same subnet.
+func TestGWLBEndpoint_NoSubnetAndSameSubnetTwice(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	bare := g.createGWLB(t, g.input())
+	assert.Empty(t, bare.NetworkInterfaceIds)
+	assert.Empty(t, g.connection(t, aws.StringValue(bare.VpcEndpointId)).GatewayLoadBalancerArns)
+
+	first := g.createGWLB(t, g.input(subnetA))
+	second := g.createGWLB(t, g.input(subnetA))
+	assert.NotEqual(t, first.NetworkInterfaceIds[0], second.NetworkInterfaceIds[0])
+}
+
+func TestGWLBEndpoint_Refusals(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ec2.CreateVpcEndpointInput)
+		msg    string
+	}{
+		{"two subnets", func(in *ec2.CreateVpcEndpointInput) { in.SubnetIds = aws.StringSlice([]string{subnetA, subnetA2}) },
+			"Only one subnet can be specified for GatewayLoadBalancer type VPC Endpoint."},
+		{"security group", func(in *ec2.CreateVpcEndpointInput) { in.SecurityGroupIds = aws.StringSlice([]string{"sg-1"}) },
+			"Security Group IDs are only supported for Interface type VPC Endpoint."},
+		{"private dns", func(in *ec2.CreateVpcEndpointInput) { in.PrivateDnsEnabled = aws.Bool(true) },
+			"Private DNS is only supported for Interface type VPC Endpoint."},
+		{"policy", func(in *ec2.CreateVpcEndpointInput) { in.PolicyDocument = aws.String("{}") },
+			"Endpoint Policy is only supported for Interface and Gateway VPC Endpoint types."},
+		{"zone", func(in *ec2.CreateVpcEndpointInput) { in.SubnetIds = aws.StringSlice([]string{subnetB}) },
+			"The VPC endpoint service " + g.name + " does not support the availability zone of the subnet: " + subnetB + "."},
+		{"interface type", func(in *ec2.CreateVpcEndpointInput) { in.VpcEndpointType = aws.String("Interface") },
+			"Endpoint type (Interface) does not match available service types ([GatewayLoadBalancer])."},
+	} {
+		in := g.input(subnetA)
+		tc.mutate(in)
+		_, err := g.svc.CreateVpcEndpoint(t.Context(), in, testAccount)
+		requireCode(t, err, awserrors.ErrorInvalidParameter, tc.msg)
+	}
+	assert.Zero(t, g.enis.calls, "no refusal creates an interface")
+}
+
+// A service the caller is not allowed to see does not exist for it.
+func TestGWLBEndpoint_UnallowedAccountSeesNoService(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	g.putVPC(t, "333333333333", vpcA)
+	_, err := g.svc.CreateVpcEndpoint(t.Context(), g.input(), "333333333333")
+	requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
+
+	out, err := g.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{}, testAccount)
+	require.NoError(t, err)
+	assert.Contains(t, aws.StringValueSlice(out.ServiceNames), g.name)
+	out, err = g.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{}, "333333333333")
+	require.NoError(t, err)
+	assert.NotContains(t, aws.StringValueSlice(out.ServiceNames), g.name)
+}
+
+// A retry with the same ClientToken returns the same endpoint, also after a
+// failure between the record and the interface and connection writes.
+func TestGWLBEndpoint_ClientTokenReplay(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	in := g.input(subnetA)
+	in.ClientToken = aws.String("tok-1")
+
+	g.enis.fail = errors.New("node lost")
+	_, err := g.svc.CreateVpcEndpoint(t.Context(), in, testAccount)
+	require.Error(t, err)
+
+	g.enis.fail = nil
+	first := g.createGWLB(t, in)
+	again := g.createGWLB(t, in)
+	id := aws.StringValue(first.VpcEndpointId)
+	assert.Equal(t, id, aws.StringValue(again.VpcEndpointId))
+	assert.Equal(t, first.NetworkInterfaceIds, again.NetworkInterfaceIds)
+	assert.Len(t, g.enis.created, 1)
+	require.NotNil(t, g.connection(t, id))
+
+	out, err := g.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{}, testAccount)
+	require.NoError(t, err)
+	assert.Len(t, out.VpcEndpoints, 1)
+
+	g.clock.advance(25 * time.Hour)
+	g.sweep(t)
+	fresh := g.createGWLB(t, in)
+	assert.NotEqual(t, id, aws.StringValue(fresh.VpcEndpointId), "a token past its lifetime creates a new endpoint")
+}
+
+func TestGWLBEndpoint_DeleteWaitsForRoutesAndIsNeverSwept(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	id := aws.StringValue(g.createGWLB(t, g.input(subnetA)).VpcEndpointId)
+	g.routes.routed[id] = true
+	out := g.del(t, id)
+	require.Len(t, out.Unsuccessful, 1)
+	assert.Equal(t, awserrors.ErrorInvalidParameter, aws.StringValue(out.Unsuccessful[0].Error.Code))
+	assert.Equal(t, "Endpoint must be removed from route table before deletion", aws.StringValue(out.Unsuccessful[0].Error.Message))
+
+	g.routes.routed[id] = false
+	assert.Empty(t, g.del(t, id).Unsuccessful)
+	assert.Equal(t, "deleting", aws.StringValue(g.describe(t, id).State))
+	assert.Empty(t, g.del(t, id).Unsuccessful, "a delete in progress is accepted again")
+
+	g.clock.advance(time.Hour)
+	g.sweep(t)
+	assert.Equal(t, "deleting", aws.StringValue(g.describe(t, id).State), "the sweep leaves the endpoint to its reconciler")
+	blocks, err := g.svc.VpcBlocksDeletion(t.Context(), testAccount, vpcA)
+	require.NoError(t, err)
+	assert.True(t, blocks)
+}
+
+func TestGWLBEndpoint_ModifyRefusesWhatItCannotHave(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	id := g.createGWLB(t, g.input(subnetA)).VpcEndpointId
+	require.NoError(t, g.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: id}))
+	err := g.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: id, AddRouteTableIds: aws.StringSlice([]string{rtbA1})})
+	requireCode(t, err, awserrors.ErrorInvalidParameter, "")
+}

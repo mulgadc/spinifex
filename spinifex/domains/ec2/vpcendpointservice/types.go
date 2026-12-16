@@ -31,6 +31,9 @@ type ServiceRecord struct {
 	AccountID               string            `json:"account_id"`
 	GatewayLoadBalancerArns []string          `json:"gateway_load_balancer_arns"`
 	AvailabilityZones       []string          `json:"availability_zones"`
+	// LoadBalancerZones holds each load balancer's zones, which pick the one
+	// that serves an endpoint.
+	LoadBalancerZones  map[string][]string `json:"load_balancer_zones,omitempty"`
 	AcceptanceRequired      bool              `json:"acceptance_required"`
 	State                   string            `json:"state"`
 	Principals              []Principal       `json:"principals,omitempty"`
@@ -54,6 +57,11 @@ type ConnectionRecord struct {
 	State                   string    `json:"state"`
 	GatewayLoadBalancerArns []string  `json:"gateway_load_balancer_arns,omitempty"`
 	CreatedAt               time.Time `json:"created_at"`
+	// The delegation the endpoint owner gives: the provider's node may bind
+	// this interface, in this subnet, for this connection only.
+	NetworkInterfaceID string `json:"network_interface_id,omitempty"`
+	SubnetID           string `json:"subnet_id,omitempty"`
+	AvailabilityZone   string `json:"availability_zone,omitempty"`
 }
 
 // blocksDelete reports a connection that keeps its service from deletion.

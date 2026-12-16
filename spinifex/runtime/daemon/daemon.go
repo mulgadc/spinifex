@@ -2339,6 +2339,8 @@ func (d *Daemon) startCluster() error {
 		return fmt.Errorf("failed to initialize VPC endpoint service configurations: %w", err)
 	}
 	d.endpointSvcService.SetActivation(vpcendpointservice.Admission(gatewayLBAdmission(d.featureGate)), gatewayLBOffered(d.featureGate))
+	d.vpcEndpointService.SetGatewayLoadBalancerEndpoints(ec2vpcendpoint.Admission(gatewayLBAdmission(d.featureGate)),
+		d.endpointSvcService, d.vpcService, nil)
 
 	d.tgwService, err = initServiceWithRetry(d.runCtx(), "Transit Gateway service", func() (*ec2tgw.ServiceImpl, error) {
 		return ec2tgw.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)

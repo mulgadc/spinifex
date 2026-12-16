@@ -111,6 +111,7 @@ func TestResumeRewritesWritingVolumeFromBlockZero(t *testing.T) {
 	}
 	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
 		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+		v.ExportOpen, v.PublishDone = true, true
 	}))
 	h.executor("node-b").Scan(t.Context())
 
@@ -120,6 +121,26 @@ func TestResumeRewritesWritingVolumeFromBlockZero(t *testing.T) {
 	assert.False(t, h.record().Volumes[0].ExportOpen, "the flag clears after the close is confirmed")
 	assert.Equal(t, 0, h.aws.snapshotCalls(), "the first source snapshot is reused")
 	assert.Equal(t, 0, h.vols.createdCount(), "the partial volume is reused")
+	h.wantSourceContent("vol-old")
+}
+
+// A restart after the close was recorded and before the volume was completed
+// does not ask the old node to close the export again: the old node has none.
+func TestResumeAfterARecordedCloseDoesNotCloseAgain(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
+	h.aws.snaps["snap-old"] = true
+	h.exp.failNode["node-old"] = errors.New("node node-old reported no export of volume vol-old to close")
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
+	assert.False(t, h.exp.logged("unpublish:vol-old@node-old"), "a recorded close is not asked for again")
+	assert.False(t, m.Volumes[0].ExportOpen)
+	assert.Equal(t, "available", h.vols.state("vol-old"))
 	h.wantSourceContent("vol-old")
 }
 
@@ -146,6 +167,7 @@ func TestResumeRetainsVolumeWhenOldNodeDoesNotConfirmClose(t *testing.T) {
 	h.exp.failNode["node-old"] = errors.New("node unreachable")
 	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
 		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+		v.ExportOpen, v.PublishDone = true, true
 	}))
 	h.executor("node-b").Scan(t.Context())
 

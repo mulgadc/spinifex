@@ -128,10 +128,17 @@ func TestADrainMarksEveryRecordAndWaitsForTheCopies(t *testing.T) {
 	})
 	h.migration(otherAccount, "mig-other", nil)
 	require.NoError(t, h.seal("op-1", 3))
+	statusRev := func() uint64 {
+		e, err := h.kv.Get(t.Context(), migrationStatusKey(testAccount, "mig-req"))
+		require.NoError(t, err)
+		return e.Revision()
+	}
+	before := statusRev()
 
 	r := h.drain()
 	assert.False(t, r.Done)
 	assert.Equal(t, 3, r.Marked)
+	assert.Equal(t, before, statusRev(), "the mark writes no status")
 	assert.Equal(t, map[string]string{
 		migrationKey(testAccount, "mig-live"): BlockCopyRunning,
 		migrationKey(testAccount, "mig-open"): BlockExportUnclosed,

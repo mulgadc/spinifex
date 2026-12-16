@@ -109,7 +109,7 @@ func (m *Migration) checkShape(accountID, id string) error {
 // changed is false when the record already carried it. A record of another
 // shape is refused with ErrRecordShape and nothing is written.
 func (s *Store) MarkDeleteRequested(ctx context.Context, accountID, id string) (m *Migration, changed bool, err error) {
-	m, err = s.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
+	m, err = s.updateRecord(ctx, accountID, id, func(cur *Migration) error {
 		if err := cur.checkShape(accountID, id); err != nil {
 			return err
 		}

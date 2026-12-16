@@ -89,7 +89,7 @@ func (t *task) retain(i int, format string, args ...any) error {
 // delete request that came during the close does not stop it. A close that is
 // not recorded retains the volume with its export open.
 func (t *task) clearExportOpen(i int) error {
-	src := t.vol(i).SourceVolumeID
+	src, target := t.vol(i).SourceVolumeID, t.vol(i).TargetVolumeID
 	err := func() error {
 		t.wmu.Lock()
 		defer t.wmu.Unlock()
@@ -99,13 +99,14 @@ func (t *task) clearExportOpen(i int) error {
 			}
 			for k := range cur.Volumes {
 				if v := &cur.Volumes[k]; v.SourceVolumeID == src {
-					if v.ExportNode != t.node {
-						return fmt.Errorf("the record names export node %q for volume %s", v.ExportNode, src)
+					if v.ExportNode != t.node || v.TargetVolumeID != target {
+						return fmt.Errorf("the record names export node %q and target %q for volume %s", v.ExportNode, v.TargetVolumeID, src)
 					}
 					v.ExportOpen, v.PublishDone = false, false
+					return nil
 				}
 			}
-			return nil
+			return fmt.Errorf("the record has no volume %s", src)
 		})
 		if err == nil {
 			t.setVol(i, func(v *VolumeCopy) { v.ExportOpen, v.PublishDone = false, false })
@@ -326,7 +327,9 @@ func (t *task) writeVolume(i int) error {
 	if v.ExportOpen && !v.PublishDone {
 		return t.retainOpen(i, "node %s gave no answer to the publish of volume %s, so the export cannot be closed safely", v.ExportNode, v.TargetVolumeID)
 	}
-	if v.ExportNode != "" {
+	// A close that the record shows is not asked for again: a node with no
+	// export of the volume gives no proof of a close.
+	if v.ExportOpen {
 		if err := t.closeExport(v, v.ExportNode); err != nil {
 			return t.retainOpen(i, "node %s did not confirm that it closed the export: %v", v.ExportNode, err)
 		}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
@@ -46,6 +47,9 @@ type migrationEnv struct {
 	// Objects and Bucket are the platform object store and bucket.
 	Objects run.Objects
 	Bucket  string
+	// Roster is every configured gateway and daemon. Each must prove the
+	// migration capability before this gateway admits a request.
+	Roster capability.Roster
 }
 
 // migrationSetup serves the migration API only on a node that enables it. A
@@ -55,7 +59,14 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 		return migrationawsapi.Deps{}, nil
 	}
 	deps := migrationRegistration(ctx, js, masterKey, env)
+	deps.Ready = capability.NewProbe(env.NATS, env.Roster).Gate
 	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
+}
+
+// migrationGatewayWiring is what this gateway has installed for migration. A
+// disabled gateway owns no migration state; an enabled one needs its store.
+func migrationGatewayWiring(enabled bool, deps migrationawsapi.Deps) capability.Wiring {
+	return capability.Wiring{Owner: func() bool { return !enabled || deps.Connections != nil }}
 }
 
 // migrationRegistration serves the connection actions. A gateway that cannot

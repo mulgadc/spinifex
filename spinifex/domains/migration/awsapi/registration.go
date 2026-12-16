@@ -46,6 +46,9 @@ type Deps struct {
 	// ConnectTemplateURL is the https URL of the hosted template. Empty means
 	// no quick-create link.
 	ConnectTemplateURL string
+	// Ready refuses unless every configured gateway and daemon proves it can
+	// take migration work now. Nil refuses every request.
+	Ready func(ctx context.Context) error
 }
 
 type handler func(ctx context.Context, d Deps, accountID string, body []byte) (any, error)
@@ -108,6 +111,12 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 	}
 	resource := "arn:aws:" + ServiceName + ":" + inv.Region + ":" + inv.AccountID + ":connection/*"
 	if err := inv.Authorize(ServiceName, action, []string{resource}, nil); err != nil {
+		return err
+	}
+	if d.Ready == nil {
+		return awserrors.Errorf(awserrors.ErrorServiceUnavailable, "AWS migration is not available on this gateway")
+	}
+	if err := d.Ready(r.Context()); err != nil {
 		return err
 	}
 	out, err := h(withActor(r.Context(), inv.Actor), d, inv.AccountID, body)

@@ -69,6 +69,8 @@ func (d *Daemon) startMigrationCopy() bool {
 			slog.WarnContext(d.ctx, "migration copy executor not started", "err", err)
 			return
 		}
+		d.migrationCopyRunning.Store(true)
+		defer d.migrationCopyRunning.Store(false)
 		ex.Run(d.ctx)
 	}()
 	return true

@@ -40,6 +40,7 @@ import (
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	operatorv1 "github.com/mulgadc/spinifex/contracts/operator/v1"
 	telemetryv1 "github.com/mulgadc/spinifex/contracts/telemetry/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
@@ -322,6 +323,9 @@ type Daemon struct {
 	// shuttingDown: set during GATE or SIGTERM; daemon rejects new work and
 	// crash handlers bail out.
 	shuttingDown atomic.Bool
+
+	// migrationCopyRunning is set once the migration copy executor is built.
+	migrationCopyRunning atomic.Bool
 
 	// ready: set once NATS, JetStream, and all services are initialized.
 	// /health reports "starting" until true.
@@ -1465,6 +1469,13 @@ func (d *Daemon) subscribeAll() error {
 		subs = append(subs, natsSub{ec2v1.AccountSettingsSealCapabilitySubject(d.node), handleNATSRequest(d.node, d.accountSettingsSealCapability), ""})
 	} else {
 		slog.Error("Not serving account-settings seal capability: node ID is not a single NATS subject token", "node", d.node)
+	}
+	// Per-node, no queue group, served whether or not this node enables
+	// migration: an enabled gateway needs every daemon's answer.
+	if migrationv1.ValidCapabilityNode(d.node) {
+		subs = append(subs, natsSub{migrationv1.CapabilitySubject(migrationv1.RoleDaemon, d.node), handleNATSRequest(d.node, d.migrationCapability), ""})
+	} else {
+		slog.Error("Not serving migration capability: node ID is not a single NATS subject token", "node", d.node)
 	}
 	subs = append(subs, d.featureLevelStatusSubs()...)
 

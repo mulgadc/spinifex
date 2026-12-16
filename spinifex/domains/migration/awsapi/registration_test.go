@@ -64,8 +64,14 @@ func (f *fakeConnections) Verify(context.Context, string, string, string) (conne
 	return connect.Record{}, f.verifyErr
 }
 
+func readyNow(context.Context) error { return nil }
+
+// invoke dispatches with a ready cluster unless d names its own readiness.
 func invoke(t *testing.T, d awsapi.Deps, action, body string, deny bool) (*httptest.ResponseRecorder, error) {
 	t.Helper()
+	if d.Ready == nil {
+		d.Ready = readyNow
+	}
 	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 	r.Header.Set("X-Amz-Target", "SpinifexMigration."+action)
 	w := httptest.NewRecorder()

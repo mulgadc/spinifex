@@ -14,3 +14,7 @@ The shared bucket, its CA and keys of other accounts are not owned by any one ac
 Publishing this declaration does not compose the participant. An engine composes it only when its caller passes it.
 
 Compatibility invariant: each change to the classes has a higher `DeclarationVersion`.
+
+## Capability
+
+Before the gateway admits migration work, it asks every configured gateway and daemon for its migration capability. Each process answers on `migration.v1.Capability.<role>.<node>`, with no queue group, where the role is `awsgw` or `daemon`. The reply carries the node, the role, the capability contract version and the wiring categories the process cannot prove. The gate opens only when every configured process of both roles replies once, with its own node and role, the current contract version and no missing category. A node that disables migration still answers, because it can serve later and must honour the seal.

@@ -31,6 +31,7 @@ import (
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/bluebottle/pkg/ratelimit"
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	acmawsapi "github.com/mulgadc/spinifex/spinifex/domains/acm/awsapi"
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
@@ -48,6 +49,7 @@ import (
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	lambdaawsapi "github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
@@ -751,7 +753,22 @@ func launchService(config *config.ClusterConfig) error {
 		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
+		Roster:             capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
 	})
+	// Served whatever the gateway's [migration] setting, so a disabled gateway
+	// still answers the probe of an enabled one.
+	migrationCapSub, err := capability.Serve(natsConn, migrationv1.RoleGateway, config.Node,
+		migrationGatewayWiring(nodeConfig.Migration.Enabled, migrationDeps).For(migrationv1.RoleGateway))
+	if err != nil {
+		return fmt.Errorf("subscribe migration capability: %w", err)
+	}
+	if migrationCapSub != nil {
+		defer func() {
+			if err := migrationCapSub.Unsubscribe(); err != nil {
+				slog.Warn("Migration capability: unsubscribe failed", "err", err)
+			}
+		}()
+	}
 	stsDeps := stsawsapi.Deps{STS: stsService, IAM: iamService}
 	stsControlPlane := stsawsapi.NewRegistration(stsDeps)
 	// The relay hands queued SQS work to the worker polling this gateway; the

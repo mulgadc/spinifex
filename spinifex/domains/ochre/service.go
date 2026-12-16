@@ -248,7 +248,7 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "started", started, "panic", r)
 				// A started VM keeps the record that names it.
 				if !started {
-					s.abortLaunch(launchCtx, key, in.ModelID)
+					s.abortLaunch(launchCtx, key, in.ModelID, claimRev)
 				}
 			}
 		}()
@@ -333,7 +333,7 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 			err = errors.New("launcher returned no output")
 		}
 		slog.ErrorContext(ctx, "bedrock: launch serving VM failed", "group", spec.GroupID, "err", err)
-		s.abortLaunch(ctx, key, rec.ModelID)
+		s.abortLaunch(ctx, key, rec.ModelID, claimRev)
 		return
 	}
 	*started = true
@@ -417,16 +417,18 @@ func resolveKey(accountID, modelID string) string {
 	return EndpointKey(accountID, spec.GroupID)
 }
 
-// abortLaunch reverts a STARTING record to ABSENT (deletes the key) so a
-// retried Ensure gets a clean claim instead of a dead record. Runs on the
-// launch's own background context: the reader that triggered this failure
-// may already be gone, but the revert must still happen.
-func (s *Service) abortLaunch(ctx context.Context, key, modelID string) {
+// abortLaunch releases the failed launch claim if its revision still matches.
+// A retry can then claim the endpoint.
+func (s *Service) abortLaunch(ctx context.Context, key, modelID string, claimRev uint64) {
 	if err := validateTransition(StateStarting, StateAbsent); err != nil {
 		slog.ErrorContext(ctx, "bedrock: illegal abort transition", "model", modelID, "err", err)
 		return
 	}
-	if err := s.store.Purge(ctx, key); err != nil {
+	err := s.store.CompareAndDelete(ctx, key, claimRev)
+	switch {
+	case errors.Is(err, kvstore.ErrConflict):
+		slog.InfoContext(ctx, "bedrock: failed launch claim is no longer current", "model", modelID)
+	case err != nil:
 		slog.ErrorContext(ctx, "bedrock: revert of failed launch failed; record may be stuck STARTING",
 			"model", modelID, "err", err)
 	}

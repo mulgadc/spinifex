@@ -335,6 +335,91 @@ func TestEnsure_PanicBeforeLaunchReturnsRevertsToAbsent(t *testing.T) {
 	assert.Equal(t, StateAbsent, desc.Endpoint.State)
 }
 
+// duringLaunchLauncher calls a test hook before the fake launcher returns.
+type duringLaunchLauncher struct {
+	*fakeInstanceLauncher
+
+	during func()
+}
+
+func (l *duringLaunchLauncher) LaunchSystemInstance(in *systeminstance.SystemInstanceInput) (*systeminstance.SystemInstanceOutput, error) {
+	l.during()
+	return l.fakeInstanceLauncher.LaunchSystemInstance(in)
+}
+
+func withDuringLaunch(h *launchHarness, during func()) func(*LaunchDeps) {
+	return func(d *LaunchDeps) {
+		d.Instance = &duringLaunchLauncher{fakeInstanceLauncher: h.launcher, during: during}
+	}
+}
+
+func TestEnsure_LaunchErrorWithSupersededClaimKeepsReplacement(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.launcher.failLaunch = errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var s *Service
+	var replacement EndpointRecord
+	var supersedeErr error
+	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withDuringLaunch(h, func() {
+		replacement, supersedeErr = supersede(t.Context(), s, key)
+	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	require.NoError(t, supersedeErr)
+
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found, "the abort must not delete a later claim")
+	assert.Equal(t, replacement, got)
+}
+
+func TestEnsure_PanicWithSupersededClaimKeepsReplacement(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var s *Service
+	var replacement EndpointRecord
+	var supersedeErr error
+	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withDuringLaunch(h, func() {
+		replacement, supersedeErr = supersede(t.Context(), s, key)
+		panic("launch interrupted")
+	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	require.NoError(t, supersedeErr)
+
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found, "the abort must not delete a later claim")
+	assert.Equal(t, replacement, got)
+}
+
+func TestEnsure_RetryClaimsAfterAbortedLaunch(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.launcher.failLaunch = errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	h.launcher.failLaunch = nil
+	_, err = s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	assert.EqualValues(t, 2, h.launcher.launchCount.Load(), "the retry must claim and launch again")
+	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	assert.Equal(t, StateReady, desc.Endpoint.State)
+}
+
 func withAttacher(a volumeAttacher) func(*LaunchDeps) {
 	return func(d *LaunchDeps) { d.Attacher = a }
 }

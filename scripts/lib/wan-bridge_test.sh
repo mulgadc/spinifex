@@ -31,9 +31,14 @@ case "$args" in
     "-4 route show default") for r in "$FIX"/routes-*; do d=${r##*/routes-}; d=${d%.after}; [ "$r" = "$FIX/routes-$d" ] || [ ! -e "$FIX/routes-$d" ] || continue; f "routes-$d" | awk -v d="$d" '$1=="default" {$1="default dev " d; print}'; done | sort -t' ' -k3,3 -u ;;
     "-6 route get "*) f "route6-get" ;;
     "-6 route show dev "*) f "routes6-${args##* }" ;;
+    "-6 route show default dev "*) f "routes6-${args##* }" | grep '^default' ;;
     "-4 -o addr show dev "*) f "addr-${args##* }" ;;
     "-6 -o addr show dev "*" scope global") d=${args#-6 -o addr show dev }; f "addr6-${d%% *}" ;;
-    "rule show") f rules ;;
+    "-6 -o addr show dev "*" scope global to "*) d=${args#-6 -o addr show dev }; p=${args##* to }; f "addr6-${d%% *}" | grep -F " ${p%%::*}::" ;;
+    "-4 rule show") f rules ;;
+    "-6 rule show") f rules6 ;;
+    "-4 route show table "*) f "table-${args##* }" ;;
+    "-6 route show table "*) f "table6-${args##* }" ;;
     "route replace "*) echo "ip $args" >> "$FIX/calls" ;;
     "link del "*) echo "ip $args" >> "$FIX/calls"; [ -e "$FIX/sticky" ] || rm -f "$FIX/applied" ;;
     *) echo "unexpected ip $args" >&2; exit 2 ;;
@@ -63,6 +68,7 @@ case "$*" in
     "get ethernets") cat "$FIX/netplan-ethernets" 2>/dev/null ;;
     "get ethernets."*) k=${2#ethernets.}; cat "$FIX/netplan-$k" 2>/dev/null ;;
     apply) echo "netplan apply" >> "$FIX/calls"; touch "$FIX/applied" ;;
+    "set "*) echo "netplan $*" >> "$FIX/calls" ;;
 esac
 EOF
 
@@ -135,7 +141,7 @@ new_case() {
 CASE=0
 
 lib() {
-    PATH="$STUB:$PATH" WB_SYS="$SYS" WB_ETC="$ETC" WB_BACKUP_ROOT="$FIX/backup" WB_CHECK_TRIES=2 \
+    PATH="$STUB:$PATH" WB_SYS="$SYS" WB_ETC="$ETC" WB_BACKUP_ROOT="$FIX/backup" WB_CHECK_TRIES=2 WB_NETPLAN_OTHER="${WB_NETPLAN_OTHER:-$FIX/none}" \
         bash -c '. "$1"; shift; "$@"' _ "$LIB" "$@"
 }
 
@@ -186,11 +192,48 @@ case "$(why)" in *"already a port of bond0"*) pass "a bond member is skipped" ;;
 new_case; nm_owner; echo "2: eno1    inet 10.0.0.2/24 scope global eno1" >> "$FIX/addr-eno1"
 case "$(why)" in *"2 IPv4 addresses"*) pass "a NIC with two IPv4 addresses is skipped" ;; *) fail "two addresses not skipped" ;; esac
 
+new_case; nm_owner; printf '220:\tfrom all lookup 220\n100:\tfrom 10.0.0.0/8 lookup 100\n' >> "$FIX/rules"
+printf '10.9.0.0/16 dev wg0 scope link\n' > "$FIX/table-100"
+[ -z "$(why)" ] && pass "policy rules whose tables have no route on the NIC are not a reason to skip" || fail "unrelated policy rules skipped: [$(why)]"
 new_case; nm_owner; printf '100:\tfrom 10.0.0.0/8 lookup 100\n' >> "$FIX/rules"
-case "$(why)" in *"policy routing"*) pass "a host with policy routing is skipped" ;; *) fail "policy routing not skipped" ;; esac
+printf 'default via 192.0.2.1 dev eno1\n' > "$FIX/table-100"
+case "$(why)" in *"policy routing rule uses eno1 (IPv4 table 100 has a route on eno1)"*) pass "a rule table with a route on the NIC gives a skip" ;; *) fail "table route on NIC not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '100:\tfrom all lookup 100\n' > "$FIX/rules6"
+printf '2001:db8::/32 dev eno1 metric 1024\n' > "$FIX/table6-100"
+case "$(why)" in *"table 100 has a route on eno1"*) pass "an IPv6 rule table with a route on the NIC gives a skip" ;; *) fail "IPv6 table route on NIC not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '220:\tfrom all lookup 220\n' >> "$FIX/rules"
+printf '2001:db8::/32 dev eno1 metric 1024\n' > "$FIX/table6-220"
+[ -z "$(why)" ] && pass "an IPv6 table that no IPv6 rule looks up is not a reason to skip" || fail "other-family table skipped: [$(why)]"
+new_case; nm_owner; printf '90:\tfrom all fwmark 0x1 lookup main suppress_ifgroup 5\n' >> "$FIX/rules"
+case "$(why)" in *"suppress_ifgroup"*) pass "a rule with suppress_ifgroup gives a skip" ;; *) fail "suppress_ifgroup not skipped: [$(why)]" ;; esac
+new_case; nm_owner; echo "10.9.0.0/16 table 100" > "$FIX/nmcon-ipv4.routing-rules"
+case "$(why)" in *"profile of eno1 has routing rules"*) pass "a NetworkManager profile with routing rules gives a skip" ;; *) fail "nm routing rules not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '50:\tfrom all iif eno1 lookup main\n' >> "$FIX/rules"
+case "$(why)" in *"policy routing rule uses eno1"*"iif eno1"*) pass "a rule that names the NIC gives a skip" ;; *) fail "iif rule not skipped: [$(why)]" ;; esac
+new_case; nm_owner; printf '50:\tfrom all iif eno10 lookup main\n' >> "$FIX/rules"
+[ -z "$(why)" ] && pass "a rule that names another NIC with the same prefix is not a reason to skip" || fail "eno10 rule skipped: [$(why)]"
 
 new_case; nm_owner; echo '    iifname "eno1" tcp dport 22 accept' > "$FIX/nft"
 case "$(why)" in *"firewall rule names eno1"*) pass "an nft rule that names the NIC gives a skip" ;; *) fail "nft rule not detected" ;; esac
+# firewalld: its zone table names the NIC, and the bridge takes the NIC's zone.
+fwd_case() {
+    new_case; nm_owner
+    printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" goto filter_IN_trusted\n\t}\n}\n' > "$FIX/nft"
+    printf '#!/bin/sh\ncase "$1" in --state) echo running ;; --get-zone-of-interface=*) echo trusted ;; esac\n' > "$STUB/firewall-cmd"; chmod +x "$STUB/firewall-cmd"
+}
+fwd_case
+[ -z "$(why)" ] && pass "firewalld's zone rule for the NIC on a NetworkManager host is not a reason to skip" || fail "firewalld zone rule skipped: [$(why)]"
+fwd_case; printf 'table inet filter {\n\tchain input {\n\t\tiifname "eno1" accept\n\t}\n}\n' >> "$FIX/nft"
+case "$(why)" in *"firewall rule names eno1"*) pass "a rule outside firewalld's table still gives a skip with firewalld running" ;; *) fail "non-firewalld rule missed: [$(why)]" ;; esac
+fwd_case; printf 'table inet firewalld {\n\tchain nat_POSTROUTING_ZONES {\n\t\toifname "eno1" goto nat_POST_trusted\n\t}\n}\n' >> "$FIX/nft"
+[ -z "$(why)" ] && pass "firewalld's nat zone dispatch for the NIC is not a reason to skip" || fail "nat zone dispatch skipped: [$(why)]"
+fwd_case; echo public > "$FIX/nmcon-connection.zone"
+case "$(why)" in *"live firewalld zone of eno1 (trusted) differs from its NetworkManager zone (public)"*) pass "a live firewalld zone that differs from the profile zone gives a skip" ;; *) fail "zone mismatch not skipped: [$(why)]" ;; esac
+fwd_case; good_after; lib wan_bridge_run > /dev/null
+grep -q "connection.zone trusted" "$FIX/calls" && pass "NetworkManager: the bridge takes the NIC's firewalld zone" || fail "firewalld zone not copied: [$(grep 'type bridge' "$FIX/calls")]"
+rm -f "$STUB/firewall-cmd"
+new_case; printf 'table inet firewalld {\n\tchain filter_INPUT_ZONES {\n\t\tiifname "eno1" goto filter_IN_public\n\t}\n}\n' > "$FIX/nft"
+case "$(why)" in *"firewall rule names eno1"*) pass "a firewalld zone rule without firewalld running still gives a skip" ;; *) fail "firewalld table skipped with no firewalld: [$(why)]" ;; esac
 
 new_case; nm_owner; echo '-A INPUT -i eno1 -j ACCEPT' > "$FIX/iptables-save"
 case "$(why)" in *"firewall rule names eno1"*) pass "an iptables rule that names the NIC gives a skip" ;; *) fail "iptables rule not detected" ;; esac
@@ -213,9 +256,49 @@ case "$(why)" in *"no network tool"*) pass "a NIC with no supported owner is ski
 new_case; nm_owner; printf 'auto eno1\niface eno1 inet dhcp\n' > "$ETC/network/interfaces"
 case "$(why)" in *"more than one network tool"*"nm ifupdown"*) pass "a NIC with two owners is skipped" ;; *) fail "two owners not skipped: [$(why)]" ;; esac
 
-new_case; printf 'eno1:\n  addresses:\n  - 192.168.1.14/21\n' > "$FIX/netplan-ethernets"
-printf 'addresses:\n- 192.168.1.14/21\nroutes:\n- to: default\n' > "$FIX/netplan-eno1"
-case "$(why)" in *"netplan gives eno1 a static config"*) pass "a static netplan stanza (with routes) is skipped" ;; *) fail "static netplan not skipped: [$(why)]" ;; esac
+# static_netplan: eno1 has a static netplan stanza, as cloud-init writes it.
+static_netplan() {
+    printf 'eno1:\n  addresses:\n  - 192.168.1.14/21\n' > "$FIX/netplan-ethernets"
+    printf 'match:\n  macaddress: aa:bb:cc:dd:ee:01\nset-name: eno1\naddresses:\n- 192.168.1.14/21\nroutes:\n- to: default\n  via: 192.168.1.1\nnameservers:\n  addresses:\n  - 1.1.1.1\n' > "$FIX/netplan-eno1"
+    printf -- '- "192.168.1.14/21"\n' > "$FIX/netplan-eno1.addresses"
+    printf -- '- to: "default"\n  via: "192.168.1.1"\n' > "$FIX/netplan-eno1.routes"
+    printf 'addresses:\n- 1.1.1.1\n' > "$FIX/netplan-eno1.nameservers"
+}
+new_case; static_netplan
+[ -z "$(why)" ] && pass "a static netplan stanza with addresses, routes and DNS is not a reason to skip" || fail "static netplan skipped: [$(why)]"
+new_case; static_netplan; printf 'routing-policy:\n- from: 10.0.0.0/8\n' >> "$FIX/netplan-eno1"
+case "$(why)" in *"does not move (routing-policy)"*) pass "a netplan stanza with routing-policy gives a skip" ;; *) fail "routing-policy not skipped: [$(why)]" ;; esac
+new_case; static_netplan; printf 'network: {}\n' > "$FIX/real.yaml"; ln -s "$FIX/real.yaml" "$ETC/netplan/50-cloud-init.yaml"
+case "$(why)" in *"50-cloud-init.yaml is a symlink"*) pass "a static netplan NIC with a symlinked netplan file gives a skip" ;; *) fail "netplan symlink not skipped: [$(why)]" ;; esac
+new_case; static_netplan; mkdir -p "$FIX/run-netplan"; printf 'network: {}\n' > "$FIX/run-netplan/90-x.yaml"
+case "$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)" in *"90-x.yaml is a netplan file outside"*) pass "a static netplan move with a netplan file outside /etc/netplan gives a skip" ;; *) fail "outside source not skipped: [$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)]" ;; esac
+new_case; printf 'eno1:\n  dhcp4: true\n' > "$FIX/netplan-ethernets"; printf 'dhcp4: true\n' > "$FIX/netplan-eno1"; echo true > "$FIX/netplan-eno1.dhcp4"
+mkdir -p "$FIX/run-netplan"; printf 'network: {}\n' > "$FIX/run-netplan/90-x.yaml"
+[ -z "$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)" ] && pass "a DHCP netplan NIC moves nothing with netplan set, so outside files are not a reason to skip" || fail "dhcp skipped on outside file: [$(WB_NETPLAN_OTHER="$FIX/run-netplan" why)]"
+new_case; static_netplan; printf -- '- to: 10.9.0.0/16\n  via: 192.168.1.2\n  table: 100\n' > "$FIX/netplan-eno1.routes"
+case "$(why)" in *"routes with a table"*) pass "a netplan route with a table gives a skip" ;; *) fail "route table not skipped: [$(why)]" ;; esac
+new_case; static_netplan
+got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 100 | sed -n '/br-wan:/,$p')
+want='    br-wan:
+      interfaces: [eno1]
+      macaddress: "aa:bb:cc:dd:ee:01"
+      parameters:
+        stp: false
+      dhcp4: false
+      addresses:
+        - "192.168.1.14/21"
+      routes:
+        - to: "default"
+          via: "192.168.1.1"
+      nameservers:
+        addresses:
+        - 1.1.1.1'
+[ "$got" = "$want" ] && pass "netplan: a static stanza moves its addresses, routes and DNS to the bridge, with no DHCP metric" || fail "static render: got [$got]"
+new_case; static_netplan; good_after
+out=$(lib wan_bridge_run)
+case "$out" in *"WAN bridge: br-wan (eno1) OK"*) pass "a static netplan NIC is moved to br-wan" ;; *) fail "static netplan run: [$out]" ;; esac
+grep -c "^netplan set ethernets.eno1.\(addresses\|routes\|nameservers\)=null" "$FIX/calls" | grep -qx 3 && pass "netplan: the static keys are removed from the NIC's own file" || fail "netplan set calls: [$(grep 'netplan set' "$FIX/calls")]"
+grep -q "cp -a '.*/netplan/.' .*/netplan/" "$(ls -d "$FIX"/backup/*)/restore.sh" && pass "netplan: restore.sh puts back every netplan file" || fail "netplan restore does not copy the files back"
 
 # --------------------------------------------------------------------------
 # Owner detection.
@@ -230,7 +313,7 @@ new_case; printf 'auto eno1\niface eno1 inet static\n    address 192.168.1.14/21
 # --------------------------------------------------------------------------
 # Rendered config.
 # --------------------------------------------------------------------------
-new_case
+new_case; echo true > "$FIX/netplan-eno1.dhcp4"
 got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 | grep -v '^#')
 want='network:
   version: 2
@@ -242,9 +325,9 @@ want='network:
     br-wan:
       interfaces: [eno1]
       macaddress: "aa:bb:cc:dd:ee:01"
-      dhcp4: true
       parameters:
-        stp: false'
+        stp: false
+      dhcp4: true'
 [ "$got" = "$want" ] && pass "netplan: the bridge keeps the NIC MAC, takes DHCP and has STP off" || fail "netplan render: got [$got]"
 
 new_case
@@ -377,6 +460,7 @@ case "$out" in *"old config is back"*) pass "a change that moves the uplink to a
 new_case; nm_owner; good_after
 lib wan_bridge_run > /dev/null
 grep -q "ipv4.route-metric 100" "$FIX/calls" && pass "NetworkManager: the bridge keeps the NIC's default-route metric" || fail "nm metric: $(grep 'type bridge' "$FIX/calls")"
+echo true > "$FIX/netplan-eno1.dhcp4"
 got=$(lib wb_render_netplan eno1 aa:bb:cc:dd:ee:01 100 | tail -2)
 [ "$got" = "$(printf '      dhcp4-overrides:\n        route-metric: 100')" ] && pass "netplan: the bridge keeps the NIC's default-route metric" || fail "netplan metric: [$got]"
 
@@ -452,15 +536,63 @@ printf 'auto lo\niface lo inet loopback\n\nallow-hotplug eno1\niface eno1 inet d
 case "$(why)" in *"inet6 config"*) pass "ifupdown: an inet6 stanza on the NIC gives a skip" ;; *) fail "ifupdown inet6 not detected: [$(why)]" ;; esac
 new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n2001:db8:1::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
 echo ::aa > "$FIX/nmcon-ipv6.token"; echo eui64 > "$FIX/nmcon-ipv6.addr-gen-mode"
 out=$(lib wan_bridge_run)
-case "$out" in *"old config is back"*) pass "an IPv6 address missing from br-wan restores the old config" ;; *) fail "ipv6 address loss not caught: [$out]" ;; esac
+case "$out" in *"old config is back"*) pass "an IPv6 prefix missing from br-wan restores the old config" ;; *) fail "ipv6 prefix loss not caught: [$out]" ;; esac
 grep -q "ipv6.token ::aa" "$FIX/calls" && grep -q "ipv6.addr-gen-mode eui64" "$FIX/calls" && pass "NetworkManager: the bridge takes the IPv6 token and addr-gen-mode" || fail "nm ipv6 token not copied"
 new_case; nm_owner; good_after
 echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
-echo "9: br-wan    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
 out=$(lib wan_bridge_run)
-case "$out" in *"OK"*) pass "an IPv6 address that comes back on br-wan passes" ;; *) fail "ipv6 kept but failed: [$out]" ;; esac
+case "$out" in *"OK"*"2001:db8::aa/64 is now 2001:db8::5e1f/64"*"DNS"*) pass "a new stable-privacy IPv6 address on the same prefix passes and names both addresses" ;; *) fail "same prefix, new address failed: [$out]" ;; esac
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a prefix route on br-wan with no stable IPv6 address restores the old config" ;; *) fail "no ipv6 address not caught: [$out]" ;; esac
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global tentative dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a tentative IPv6 address on br-wan does not pass the check" ;; *) fail "tentative address passed: [$out]" ;; esac
+new_case; nm_owner; good_after
+printf '%s\n' "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" "2: eno1    inet6 2001:db8:1::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n2001:db8:1::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n2001:db8:1::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a prefix whose stable address did not come back on br-wan restores the old config" ;; *) fail "missing address on second prefix passed: [$out]" ;; esac
+new_case; nm_owner; good_after
+printf '%s\n' "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" "2: eno1    inet6 2001:db8:9::5/128 scope global dynamic noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a lost DHCPv6 address outside the SLAAC prefix restores the old config" ;; *) fail "lost dhcpv6 address masked by slaac: [$out]" ;; esac
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+printf '2001:db8::/64 proto ra metric 100 pref medium\ndefault via fe80::1 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
+echo "9: br-wan    inet6 2001:db8::5e1f/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-br-wan.after"
+printf '2001:db8::/64 proto ra metric 100 pref medium\n' > "$FIX/routes6-br-wan.after"
+out=$(WB_CHECK_SECS=2 lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a lost IPv6 default route on br-wan restores the old config" ;; *) fail "lost ipv6 default passed: [$out]" ;; esac
+# root reads a mode-000 directory, so the failed-backup case runs as a user only.
+[ "$(id -u)" -ne 0 ] && new_case && static_netplan && good_after && chmod 000 "$ETC/netplan" && {
+out=$(lib wan_bridge_run 2>/dev/null); chmod 755 "$ETC/netplan"
+case "$out" in *"cannot back up"*) [ -z "$(grep 'netplan set' "$FIX/calls" 2>/dev/null)" ] && pass "netplan: a failed backup stops the move before netplan is changed" || fail "netplan changed after failed backup" ;; *) fail "failed netplan backup not caught: [$out]" ;; esac
+}
+new_case; nm_owner; good_after
+echo "2: eno1    inet6 2001:db8::aa/128 scope global dynamic noprefixroute \\       valid_lft 86000sec preferred_lft 14000sec" > "$FIX/addr6-eno1"
+out=$(lib wan_bridge_run)
+case "$out" in *"old config is back"*) pass "a DHCPv6 address with no prefix route that is missing from br-wan restores the old config" ;; *) fail "dhcpv6 address loss not caught: [$out]" ;; esac
 new_case; nm_owner; good_after
 printf 'fe80::/64 proto kernel metric 256 pref medium\n2001:db8:99::/48 via 2001:db8::1 proto static metric 100 pref medium\ndefault via fe80::1 proto ra metric 100 pref medium\n' > "$FIX/routes6-eno1"
 echo "2001:db8:99::/48 via 2001:db8::1" > "$FIX/nmcon-ipv6.routes"

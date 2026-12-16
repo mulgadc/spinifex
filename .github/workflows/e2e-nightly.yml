@@ -229,6 +229,7 @@ jobs:
         working-directory: mulga/scripts/tofu-cluster
         env:
           MATRIX_HOST: ${{ matrix.host }}
+          MATRIX_WAN: ${{ matrix.wan }}
         run: |
           export TF_VAR_git_branch="${GIT_BRANCH}"
 
@@ -240,6 +241,8 @@ jobs:
             ubuntu-*) TOFU_VAR_ARGS="-var=host_image_override=${UBUNTU_GOLD_IMAGE} -var=host_os=ubuntu" ;;
             oracle-*) TOFU_VAR_ARGS="-var=host_image_override=${ORACLE_GOLD_IMAGE} -var=host_os=oracle" ;;
           esac
+          # A plain cell boots with no guest br-wan, so the installer must create it.
+          [ "$MATRIX_WAN" = "plain" ] && TOFU_VAR_ARGS="${TOFU_VAR_ARGS} -var=guest_wan_bridge=false"
 
           source "${GITHUB_WORKSPACE}/spinifex/.github/scripts/ci-fmt.sh"
           source "${GITHUB_WORKSPACE}/spinifex/.github/scripts/hv-lock.sh"
@@ -278,6 +281,33 @@ jobs:
             "${RUNNER_TEMP}/setup.sh" \
             "${RUNNER_TEMP}/spinifex-distro.tar.gz" \
             --test-tar "${RUNNER_TEMP}/spinifex-tests.tar"
+
+      # A plain cell proves the installer moved the WAN NIC onto br-wan on every node.
+      - name: Assert the installer created br-wan
+        if: matrix.wan == 'plain'
+        working-directory: mulga/scripts/tofu-cluster
+        run: |
+          set -euo pipefail
+          INVENTORY=$(tofu output -json inventory)
+          SSH_KEY=$(echo "$INVENTORY" | jq -r '.ssh_key_path'); SSH_KEY="${SSH_KEY/#\~/$HOME}"
+          NODE_COUNT=$(echo "$INVENTORY" | jq -e '.nodes | length')
+          [ "$NODE_COUNT" -gt 0 ] || { echo "::error::inventory lists no nodes"; exit 1; }
+          FAIL=0
+          for i in $(seq 0 $((NODE_COUNT - 1))); do
+            IP=$(echo "$INVENTORY" | jq -r ".nodes[$i].wan_ip")
+            if ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i "$SSH_KEY" "tf-user@${IP}" \
+                "ip -4 -o addr show dev br-wan | grep -qF ' ${IP}/' &&
+                 [ \"\$(basename \"\$(readlink /sys/class/net/wan/master)\")\" = br-wan ] &&
+                 [ \"\$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<NF;i++) if(\$i==\"dev\"){print \$(i+1); exit}}')\" = br-wan ]"; then
+              echo "node ${IP}: br-wan holds ${IP}, wan is its port, and the uplink is br-wan"
+            else
+              echo "::error::node ${IP}: the installer did not put wan on br-wan"
+              ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i "$SSH_KEY" "tf-user@${IP}" \
+                'ip -br addr; ip route; sudo cat /var/lib/spinifex/hostnet-backup/*/apply.log 2>/dev/null' || true
+              FAIL=1
+            fi
+          done
+          exit "$FAIL"
 
       # The Oracle Linux gold image boots enforcing. Each node records the cell
       # start and samples the label of each guest QEMU for the gate below.
@@ -1020,6 +1050,7 @@ jobs:
         working-directory: mulga/scripts/tofu-cluster
         env:
           MATRIX_HOST: ${{ matrix.host }}
+          MATRIX_WAN: ${{ matrix.wan }}
         run: |
           # Must mirror the Provision step's override, or destroy runs against a
           # different image path than apply did.
@@ -1028,6 +1059,8 @@ jobs:
             ubuntu-*) TOFU_VAR_ARGS="-var=host_image_override=${UBUNTU_GOLD_IMAGE} -var=host_os=ubuntu" ;;
             oracle-*) TOFU_VAR_ARGS="-var=host_image_override=${ORACLE_GOLD_IMAGE} -var=host_os=oracle" ;;
           esac
+          # A plain cell boots with no guest br-wan, so the installer must create it.
+          [ "$MATRIX_WAN" = "plain" ] && TOFU_VAR_ARGS="${TOFU_VAR_ARGS} -var=guest_wan_bridge=false"
           source "${GITHUB_WORKSPACE}/spinifex/.github/scripts/ci-fmt.sh"
           source "${GITHUB_WORKSPACE}/spinifex/.github/scripts/hv-lock.sh"
           hv_lock_acquire "envs/${SPINIFEX_CI_ENV}.tfvars" || {

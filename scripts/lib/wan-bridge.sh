@@ -129,9 +129,24 @@ wb_cloud_vendor() {
 }
 
 # Every active ruleset: nftables, and iptables through both the nft and the legacy backend.
+# firewalld binds each interface to a zone; on a NetworkManager host the bridge
+# takes the zone of the NIC, so firewalld's own table follows the move.
+wb_firewalld_follows() {
+    command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ] && wb_nm_manages "$1"
+}
+
+# WB_FW_ZONE=<zone> (the NIC's live zone) leaves out firewalld's own nft table.
+# firewalld rebuilds that table from its zones and policies at every reload, and
+# those follow the zone that the bridge takes; its direct rules are in iptables.
 wb_firewall_rules() {
     local c
-    command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null
+    if command -v nft >/dev/null 2>&1; then
+        if [ -n "${WB_FW_ZONE:-}" ]; then
+            nft list ruleset 2>/dev/null | awk '/^table inet firewalld /{skip=1} !skip; skip && /^}/{skip=0}'
+        else
+            nft list ruleset 2>/dev/null
+        fi
+    fi
     for c in iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
         command -v "$c" >/dev/null 2>&1 && "$c" 2>/dev/null
     done
@@ -183,25 +198,55 @@ wb_nm_manages() {
     return 1
 }
 
-# netplan owns the NIC when netplan lists it under ethernets by name. Only a
-# DHCP stanza is moved; a static stanza is copied by hand.
+# netplan owns the NIC when netplan lists it under ethernets by name. A DHCP or
+# static stanza is moved when it has only the keys below.
 wb_netplan_names() {
     command -v netplan >/dev/null 2>&1 || return 1
     netplan get ethernets 2>/dev/null | grep -q "^$1:"
 }
 
-wb_netplan_dhcp_only() {
+# Keys that move from the NIC to the bridge; netplan cannot clear a list from a
+# later file, so the apply step removes them from the NIC's own file.
+WB_NETPLAN_MOVED="addresses routes nameservers gateway4 gateway6"
+WB_NETPLAN_OTHER="${WB_NETPLAN_OTHER:-/run/netplan /lib/netplan /usr/lib/netplan}"
+
+wb_netplan_has() {
+    local v
+    v=$(netplan get "ethernets.$1.$2" 2>/dev/null)
+    [ -n "$v" ] && [ "$v" != null ]
+}
+
+# Prints the first thing that stops the move, or nothing when the stanza can move.
+wb_netplan_blocker() {
     local key keys
-    command -v netplan >/dev/null 2>&1 || return 1
+    command -v netplan >/dev/null 2>&1 || { echo "no netplan command"; return; }
     keys=$(netplan get "ethernets.$1" 2>/dev/null | awk -F: '/^[a-z]/{print $1}')
-    [ -n "$keys" ] || return 1
+    [ -n "$keys" ] || { echo "empty stanza"; return; }
     for key in $keys; do
         case "$key" in
-            dhcp4|dhcp6|match|set-name|optional|dhcp-identifier|wakeonlan|mtu|accept-ra|renderer) ;;
-            *) return 1 ;;
+            dhcp4|dhcp6|match|set-name|optional|dhcp-identifier|wakeonlan|mtu|accept-ra|renderer|link-local|ipv6-privacy|dhcp4-overrides|dhcp6-overrides|addresses|routes|nameservers|gateway4|gateway6) ;;
+            *) echo "$key"; return ;;
         esac
     done
-    [ "$(netplan get "ethernets.$1.dhcp4" 2>/dev/null)" = "true" ]
+    if netplan get "ethernets.$1.routes" 2>/dev/null | grep -qE '^[[:space:]-]*table:'; then
+        echo "routes with a table"; return
+    fi
+    if [ "$(netplan get "ethernets.$1.dhcp4" 2>/dev/null)" != "true" ] && ! wb_netplan_has "$1" addresses; then
+        echo "no dhcp4 and no addresses"; return
+    fi
+    # netplan set rewrites the file that defines a key, so every netplan file must be
+    # a regular file in the backed-up directory.
+    local k f d moves=no
+    for k in $WB_NETPLAN_MOVED; do wb_netplan_has "$1" "$k" && moves=yes; done
+    [ "$moves" = yes ] || return 0
+    for f in "$WB_ETC"/netplan/*.yaml; do
+        if [ -L "$f" ]; then echo "$f is a symlink"; return; fi
+    done
+    for d in $WB_NETPLAN_OTHER; do
+        for f in "$d"/*.yaml; do
+            if [ -e "$f" ] || [ -L "$f" ]; then echo "$f is a netplan file outside $WB_ETC/netplan"; return; fi
+        done
+    done
 }
 
 wb_ifupdown_method() {
@@ -226,8 +271,27 @@ wb_owner() {
 }
 
 # Prints nothing and returns 0 when the case is clear; else prints the reason.
+# A policy rule is safe to keep unless it names the NIC or looks up a table with a
+# route on the NIC: after the move that route points at a port with no address.
+# Rules that match by source address follow the address to the bridge.
+wb_rule_blocker() {
+    local nic="$1" fam rules r t
+    for fam in 4 6; do
+        rules=$(ip -$fam rule show 2>/dev/null)
+        r=$(printf '%s\n' "$rules" | grep -E "(iif|oif) $nic( |\$)|suppress_ifgroup" | head -1)
+        if [ -n "$r" ]; then echo "$r"; return 0; fi
+        for t in $(printf '%s\n' "$rules" | awk '{for(i=1;i<NF;i++) if($i=="lookup"||$i=="table") print $(i+1)}' | sort -u); do
+            case "$t" in local|main|default|253|254|255) continue ;; esac
+            if ip -$fam route show table "$t" 2>/dev/null | grep -qE "dev $nic( |\$)"; then
+                echo "IPv$fam table $t has a route on $nic"; return 0
+            fi
+        done
+    done
+    return 1
+}
+
 wb_why_not() {
-    local nic="$1" n
+    local nic="$1" n why
     if [ ! -e "$WB_SYS/class/net/$nic/device" ]; then
         echo "$nic is not a physical NIC"; return 1
     fi
@@ -248,8 +312,8 @@ wb_why_not() {
     if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv dynamic; then
         echo "$nic has a static IPv6 address, which this installer does not move"; return 1
     fi
-    if [ "$(ip rule show 2>/dev/null | grep -cvE '^(0|32766|32767):')" -ne 0 ]; then
-        echo "the host has policy routing rules"; return 1
+    if why=$(wb_rule_blocker "$nic"); then
+        echo "a policy routing rule uses $nic ($why)"; return 1
     fi
     if wb_ipv6_ssh_on; then
         echo "an IPv6 SSH session is open, and this installer checks IPv4 only"; return 1
@@ -268,13 +332,21 @@ wb_why_not() {
     if fwr=$(wb_firewall_unverified); then
         echo "the firewall rules cannot be checked ($fwr)"; return 1
     fi
-    if wb_firewall_names "$nic"; then
+    local fwz="" pz
+    if wb_firewalld_follows "$nic"; then
+        fwz=$(firewall-cmd --get-zone-of-interface="$nic" 2>/dev/null)
+        pz=$(wb_nm_get "$(wb_nm_active_uuid "$nic")" connection.zone)
+        if [ -n "$pz" ] && [ "$pz" != "$fwz" ]; then
+            echo "the live firewalld zone of $nic ($fwz) differs from its NetworkManager zone ($pz)"; return 1
+        fi
+    fi
+    if WB_FW_ZONE=$fwz WB_FW_NIC=$nic wb_firewall_names "$nic"; then
         echo "a firewall rule names $nic, and it would stop matching on $WB_BRIDGE"; return 1
     fi
-    if wb_firewall_names "$WB_BRIDGE"; then
+    if WB_FW_ZONE=$fwz WB_FW_NIC=$nic wb_firewall_names "$WB_BRIDGE"; then
         echo "a firewall rule names $WB_BRIDGE, and it would start to match the uplink traffic"; return 1
     fi
-    if wb_firewall_iface_attrs; then
+    if WB_FW_ZONE=$fwz WB_FW_NIC=$nic wb_firewall_iface_attrs; then
         echo "a firewall rule matches interfaces by group, kind, type or bridge, and $WB_BRIDGE differs from $nic in those"; return 1
     fi
     local cloud
@@ -283,14 +355,21 @@ wb_why_not() {
     fi
     local owner
     owner=$(wb_owner "$nic" 2>&1) || { echo "$owner"; return 1; }
+    if [ "$owner" = nm ]; then
+        local uuid
+        uuid=$(wb_nm_active_uuid "$nic")
+        if [ -n "$(wb_nm_get "$uuid" ipv4.routing-rules)$(wb_nm_get "$uuid" ipv6.routing-rules)" ]; then
+            echo "the NetworkManager profile of $nic has routing rules, which the bridge does not copy"; return 1
+        fi
+    fi
     if [ "$owner" = nm ] && [ -n "$(wb_nm_get "$(wb_nm_active_uuid "$nic")" 802-1x.eap)" ]; then
         echo "$nic uses 802.1X, which this installer does not move"; return 1
     fi
     if [ "$owner" = ifupdown ] && grep -qE '^[[:space:]]*wpa-' "$WB_ETC/network/interfaces" 2>/dev/null; then
         echo "ifupdown uses 802.1X (wpa- options), which this installer does not move"; return 1
     fi
-    if [ "$owner" = netplan ] && ! wb_netplan_dhcp_only "$nic"; then
-        echo "netplan gives $nic a static config, which this installer does not move"; return 1
+    if [ "$owner" = netplan ] && n=$(wb_netplan_blocker "$nic") && [ -n "$n" ]; then
+        echo "netplan gives $nic a config that this installer does not move ($n)"; return 1
     fi
     if [ "$owner" = ifupdown ] && awk -v nic="$nic" '$1=="iface" && $2==nic && $3=="inet6" {f=1} END {exit !f}' "$WB_ETC/network/interfaces" 2>/dev/null; then
         echo "ifupdown gives $nic an inet6 config, which this installer does not move"; return 1
@@ -308,7 +387,7 @@ wb_render_netplan() {
     local nic="$1" mac="$2" metric="${3:-}"
     cat <<EOF
 # Written by the Spinifex installer: $nic is a port of $WB_BRIDGE, which keeps
-# the MAC address and DHCP lease of $nic. Overrides the dhcp4 setting of $nic.
+# the MAC address and the address config of $nic.
 network:
   version: 2
   ethernets:
@@ -319,13 +398,26 @@ network:
     $WB_BRIDGE:
       interfaces: [$nic]
       macaddress: "$mac"
-      dhcp4: true
       parameters:
         stp: false
 EOF
-    if [ -n "$metric" ]; then
+    local dhcp=false key val
+    [ "$(netplan get "ethernets.$nic.dhcp4" 2>/dev/null)" = "true" ] && dhcp=true
+    printf '      dhcp4: %s\n' "$dhcp"
+    if [ "$dhcp" = true ] && [ -n "$metric" ]; then
         printf '      dhcp4-overrides:\n        route-metric: %s\n' "$metric"
     fi
+    # A static stanza: its address keys move to the bridge as they are.
+    for key in $WB_NETPLAN_MOVED; do
+        wb_netplan_has "$nic" "$key" || continue
+        val=$(netplan get "ethernets.$nic.$key" 2>/dev/null)
+        if [ "$(printf '%s\n' "$val" | wc -l)" -gt 1 ] || [ "${val#- }" != "$val" ]; then
+            printf '      %s:\n' "$key"
+            printf '%s\n' "$val" | sed 's/^/        /'
+        else
+            printf '      %s: %s\n' "$key" "$val"
+        fi
+    done
     # The bridge takes over the IPv6 settings of the NIC, so DHCPv6 and RA still work.
     local k v
     for k in dhcp6 accept-ra; do
@@ -367,7 +459,7 @@ wb_nm_get() { [ -n "$1" ] && nmcli -g "$2" connection show uuid "$1" 2>/dev/null
 
 wb_write_scripts() {
     local nic="$1" owner="$2" mac="$3" dir="$4" cidr="$5" gw="$6" probe="$7" metric="${8:-}"
-    local old_uuid="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via
+    local old_uuid="" old_file="" ipv4m ipv4a ipv4g ipv4d ipv6m cid ipv4r dest via k
 
     {
         echo "#!/bin/sh"
@@ -381,6 +473,7 @@ wb_write_scripts() {
                 ;;
             netplan)
                 echo "rm -f $WB_ETC/netplan/60-spinifex-br-wan.yaml"
+                echo "cp -a '$dir/netplan/.' $WB_ETC/netplan/"
                 echo "ip link del $WB_BRIDGE"
                 echo "netplan apply"
                 ;;
@@ -415,6 +508,9 @@ wb_write_scripts() {
                 r6=$(wb_nm_get "$old_uuid" ipv6.routes); g6=$(wb_nm_get "$old_uuid" ipv6.gateway)
                 local zone
                 zone=$(wb_nm_get "$old_uuid" connection.zone)
+                if [ -z "$zone" ] && wb_firewalld_follows "$nic"; then
+                    zone=$(firewall-cmd --get-zone-of-interface="$nic" 2>/dev/null)
+                fi
                 printf 'nmcli connection add type bridge ifname %s con-name %s bridge.stp no bridge.mac-address %s ipv4.method %s' \
                     "$WB_BRIDGE" "$WB_BRIDGE" "$mac" "${ipv4m:-auto}"
                 [ -n "$ipv4a" ] && printf " ipv4.addresses '%s'" "$ipv4a"
@@ -446,6 +542,9 @@ wb_write_scripts() {
                 fi
                 ;;
             netplan)
+                for k in $WB_NETPLAN_MOVED; do
+                    wb_netplan_has "$nic" "$k" && echo "netplan set 'ethernets.$nic.$k=null' || { sh '$dir/restore.sh' && touch '$dir/restored'; exit 1; }"
+                done
                 echo "cp '$dir/60-spinifex-br-wan.yaml' $WB_ETC/netplan/60-spinifex-br-wan.yaml"
                 echo "chmod 600 $WB_ETC/netplan/60-spinifex-br-wan.yaml"
                 echo "netplan apply"
@@ -472,10 +571,24 @@ wb_write_scripts() {
             [ -n "$dest" ] || continue
             echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$dest\" {v=\"-\"; for(i=2;i<NF;i++) if(\$i==\"via\") v=\$(i+1); if(v==\"$via\") f=1} END{exit !f}' || return 1"
         done < "$dir/routes6"
+        if [ -s "$dir/ipv6-stable" ]; then
+            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -vE 'temporary|tentative|dadfailed' | grep -q inet6 || return 1"
+        fi
+        while read -r p6; do
+            [ -n "$p6" ] || continue
+            echo "    ip -6 route show dev $WB_BRIDGE | awk '\$1==\"$p6\" {f=1} END{exit !f}' || return 1"
+        done < "$dir/ipv6-prefixes"
+        while read -r p6; do
+            [ -n "$p6" ] || continue
+            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global to $p6 | grep -vE 'temporary|tentative|dadfailed' | grep -q inet6 || return 1"
+        done < "$dir/ipv6-addr-prefixes"
         while read -r a6; do
             [ -n "$a6" ] || continue
-            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -qF ' $a6 ' || return 1"
-        done < "$dir/ipv6-addrs"
+            echo "    ip -6 -o addr show dev $WB_BRIDGE scope global | grep -vE 'tentative|dadfailed' | grep -qF ' $a6 ' || return 1"
+        done < "$dir/ipv6-exact"
+        if [ -s "$dir/ipv6-default" ]; then
+            echo "    ip -6 route show default dev $WB_BRIDGE | grep -q . || return 1"
+        fi
         if [ "$probe" = yes ]; then
             echo "    curl -fsS -o /dev/null --max-time 3 '$WB_PROBE_URL' || return 1"
         fi
@@ -496,7 +609,8 @@ if [ \$ok = 1 ]; then
     exit 0
 fi
 log "$WB_BRIDGE check failed; restoring the old config"
-ip -4 -o addr show dev $WB_BRIDGE; ip -4 route get 1.1.1.1
+ip -4 -o addr show dev $WB_BRIDGE; ip -4 route get 1.1.1.1; ip -4 route show default
+ip -6 -o addr show dev $WB_BRIDGE scope global; ip -6 route show dev $WB_BRIDGE
 sh '$dir/restore.sh'
 # The revert timer stays armed until the old address and gateway are back.
 i=0
@@ -564,7 +678,10 @@ wan_bridge_run() {
     chmod 0700 "$dir"
     case "$owner" in
         netplan)
-            cp -a "$WB_ETC/netplan" "$dir/netplan"
+            if ! cp -a "$WB_ETC/netplan" "$dir/netplan"; then
+                wb_say "$WB_BRIDGE not created: cannot back up $WB_ETC/netplan. Create it by hand: $WB_DOCS"
+                return 0
+            fi
             wb_render_netplan "$nic" "$mac" "$metric" > "$dir/60-spinifex-br-wan.yaml"
             ;;
         ifupdown)
@@ -581,8 +698,29 @@ wan_bridge_run() {
     esac
     wb_routes "$nic" > "$dir/routes"
     wb_routes6 "$nic" > "$dir/routes6"
-    # Each stable IPv6 address must come back on the bridge; temporary ones rotate anyway.
-    ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-addrs"
+    # Static IPv6 hosts are skipped, so each address here is SLAAC or DHCPv6. Its value
+    # can change on the bridge (stable-privacy hashes the interface name); its prefix must not.
+    : > "$dir/ipv6-prefixes"; : > "$dir/ipv6-stable"; : > "$dir/ipv6-addr-prefixes"; : > "$dir/ipv6-exact"
+    # An IPv6 default route on the NIC, static or from RA, must come back on the bridge.
+    ip -6 route show default dev "$nic" 2>/dev/null | grep -q . && echo yes > "$dir/ipv6-default"
+    if ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -qv temporary; then
+        ip -6 -o addr show dev "$nic" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' > "$dir/ipv6-stable"
+        ip -6 route show dev "$nic" 2>/dev/null | awk '$1 ~ /\// && $1 !~ /^fe80/ && / proto (ra|kernel) / {print $1}' | sort -u > "$dir/ipv6-prefixes"
+        # Each prefix that held a stable address on the NIC must hold one on the bridge.
+        local p6
+        while read -r p6; do
+            ip -6 -o addr show dev "$nic" scope global to "$p6" 2>/dev/null | grep -v temporary | grep -q inet6 && echo "$p6"
+        done < "$dir/ipv6-prefixes" > "$dir/ipv6-addr-prefixes"
+        # A stable address in no recorded prefix (a DHCPv6 /128) must come back as it is.
+        local a6 covered
+        while read -r a6; do
+            covered=no
+            while read -r p6; do
+                ip -6 -o addr show dev "$nic" scope global to "$p6" 2>/dev/null | grep -qF " $a6 " && covered=yes
+            done < "$dir/ipv6-addr-prefixes"
+            [ "$covered" = no ] && echo "$a6"
+        done < "$dir/ipv6-stable" > "$dir/ipv6-exact"
+    fi
     wb_ssh_peers "$nic" > "$dir/ssh-peers"
     wb_write_scripts "$nic" "$owner" "$mac" "$dir" "$cidr" "$gw" "$probe" "$metric"
 
@@ -594,12 +732,24 @@ wan_bridge_run() {
         wb_say "$WB_BRIDGE not created: cannot start the revert timer. Create it by hand: $WB_DOCS"
         return 0
     fi
-    rc=0
+    # Output goes to the journal, then to apply.log: under SELinux, ip runs as ifconfig_t,
+    # which may not write a file in /var/lib that systemd opened for the unit.
+    local since
+    rc=0; since=$(date +%s)
     systemd-run --quiet --wait --collect --unit=spx-wan-bridge-apply \
-        -p StandardOutput="append:$dir/apply.log" -p StandardError="append:$dir/apply.log" \
+        -p StandardOutput=journal -p StandardError=journal \
         /bin/sh "$dir/apply.sh" || rc=$?
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -q --unit=spx-wan-bridge-apply --since="@$since" -o cat >> "$dir/apply.log" 2>/dev/null || true
+    fi
     if [ "$rc" -eq 0 ]; then
         wb_say "WAN bridge: $WB_BRIDGE ($nic) OK, $cidr via $gw"
+        local a6 new6
+        new6=$(ip -6 -o addr show dev "$WB_BRIDGE" scope global 2>/dev/null | grep -v temporary | awk '{print $4}' | paste -sd' ')
+        while read -r a6; do
+            [ -n "$a6" ] || continue
+            case " $new6 " in *" $a6 "*) ;; *) wb_say "the IPv6 address $a6 is now $new6 (SLAAC on the bridge). Update any DNS record that names it." ;; esac
+        done < "$dir/ipv6-stable"
     elif [ -e "$dir/restored" ]; then
         wb_say "$WB_BRIDGE did not pass its checks, so the old config is back. Log: $dir/apply.log"
         wb_say "Create it by hand: $WB_DOCS"

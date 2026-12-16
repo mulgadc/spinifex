@@ -87,7 +87,13 @@ done
 | `spinifex-ecs-node`     | ECS container instances          | Alpine 3.24.1 + containerd + ecs-agent          |
 | `spinifex-eks-node`     | EKS control plane and nodegroups | Alpine 3.24.1 + K3s v1.32.5 + eks-token-webhook + eks-etcd-member |
 
-For GPU workloads on an x86_64 host, also import `spinifex-ecs-node-gpu` and `spinifex-eks-node-gpu`. For the GB10, see [NVIDIA Spark (GB10)](https://docs.mulgadc.com/hardware/nvidia/spark).
+For GPU workloads on an x86_64 host, also import `spinifex-ecs-node-gpu` and `spinifex-eks-node-gpu`.
+
+**After an upgrade.** A release can publish new system images, for example with a kernel security fix, and the catalogue then shows the new version. The release page appears before its images finish uploading to `iso.mulgadc.com`, and until then an import by name gets the previous image. So import again only after the upload is complete:
+
+1. Import with `--force`, so that a cached copy of the previous image is not used: `sudo spx admin images import --name <image> --force`.
+2. Compare the digest that `sudo spx admin images describe --image-id <ami-id>` prints with `https://iso.mulgadc.com/system-ami/<image>-<arch>.qcow2.sha256` (for example `spinifex-eks-node-x86_64.qcow2.sha256`). If they differ, wait and import again with `--force`.
+3. Replace the running instances. See [ECS](https://docs.mulgadc.com/containers/ecs) and [EKS](https://docs.mulgadc.com/containers/eks) for the steps. For the GB10, see [NVIDIA Spark (GB10)](https://docs.mulgadc.com/hardware/nvidia/spark).
 
 ## 2. Create an SSH Key
 

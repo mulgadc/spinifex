@@ -279,8 +279,9 @@ A running container instance keeps the kernel and packages it booted with. When 
 
 1. Import the new image when every publish job for it has succeeded: `spx admin images import --name spinifex-ecs-node --force` (use `spinifex-ecs-node-arm64` on arm64 hosts).
 2. Launch new container instances from the new AMI, the same way as in [Add capacity](#3-add-capacity), and wait until they appear in `aws ecs list-container-instances`.
-3. Drain each old instance: `aws ecs update-container-instances-state --cluster <cluster> --container-instances <arn> --status DRAINING`. Service tasks move to the new instances. Standalone tasks keep running until they stop.
-4. Terminate the old instances when they run no tasks.
+3. Drain one old instance at a time: `aws ecs update-container-instances-state --cluster <cluster> --container-instances <arn> --status DRAINING`. Spinifex stops the service tasks on the instance first and then starts their replacements on other instances. Amazon ECS starts the replacements first when `minimumHealthyPercent` is 100. So a service has fewer running tasks for a short time. Standalone tasks keep running until they stop.
+4. Before you drain the next instance, wait until `aws ecs describe-services` shows `runningCount` equal to `desiredCount` for each service.
+5. Terminate an old instance when it runs no tasks.
 
 ## Troubleshooting
 

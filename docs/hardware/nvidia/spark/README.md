@@ -128,7 +128,7 @@ The [demo workbook](#next-steps-deploy-the-demo-with-terraform) shows a budget f
 
 Follow the [Single-Node Install](/docs/install) guide. There are no extra steps for the Spark.
 
-This guide uses `pool` mode. If your network cannot give instances addresses in `pool` mode, use `nat` mode and reach instances through the host, as [Host access to instances](/docs/external-connectivity-modes#host-access-to-instances-jumpbox-pattern) describes.
+This guide uses `pool` mode. If your network cannot give instances addresses in `pool` mode, use `nat` mode. In `nat` mode, skip the public IP step of the cluster guide, and reach instances by their private IP through the host, as [Host access to instances](/docs/external-connectivity-modes#host-access-to-instances-jumpbox-pattern) describes.
 
 ### 2. Verify the `gb10` family
 
@@ -181,6 +181,8 @@ Log in as `debian`:
 ssh -i ~/.ssh/spinifex-key debian@$PUBLIC_IP
 ```
 
+The instance needs some seconds to start SSH. If SSH is refused, wait and try again.
+
 In the instance, check the size and the GPU:
 
 ```bash
@@ -219,23 +221,22 @@ EOF
 NVIDIA GB10, compute capability 12.1
 ```
 
-Congratulations: Spinifex now runs an EC2 instance that uses the shared GPU of the Spark.
+Congratulations: Spinifex now runs an EC2 instance that uses the shared GPU of the Spark. Type `exit` to go back to the Spark shell.
 
 ### 5. Import the ECS and EKS worker images
 
-ECS container instances and EKS managed node groups can use the `gb10` family. Import the arm64 worker images once:
+ECS container instances and EKS managed node groups can use the `gb10` family. Import the arm64 GPU worker images once, in the Spark shell. The cluster guide already imported the CPU EKS image:
 
 ```bash
 sudo spx admin images import --name spinifex-ecs-node-gpu-arm64
 sudo spx admin images import --name spinifex-eks-node-gpu-arm64
-sudo spx admin images import --name spinifex-eks-node-arm64
 ```
 
-To run GPU tasks and pods, see [ECS](/docs/ecs) and [EKS](/docs/eks).
+To run GPU tasks and pods, see [ECS](/docs/ecs) and [EKS](/docs/eks). Each GPU node of an EKS node group has the taint `nvidia.com/gpu=present:NoSchedule`, so a GPU pod needs a toleration for it.
 
 ## Next steps: deploy the demo with Terraform
 
-The [nvidia-spark-spinifex-demo](https://github.com/mulgadc/nvidia-spark-spinifex-demo) workbook uses OpenTofu to deploy an AI image pipeline on EC2 instances on one Spark, with the same Terraform that you use on AWS. It runs a YOLO detection model on a `gb10.small` and a small quantized LLM, served by Ollama, on a `gb10.large`. The LLM describes each scene. RDS PostgreSQL (`db.t4g.micro`) stores the results, an S3 bucket holds the images, and a web app runs on a `t4g.small`.
+The [nvidia-spark-spinifex-demo](https://github.com/mulgadc/nvidia-spark-spinifex-demo) workbook uses OpenTofu to deploy an AI image pipeline on EC2 instances on one Spark, with the OpenTofu AWS provider. It runs a YOLO detection model on a `gb10.small` and a small quantized LLM, served by Ollama, on a `gb10.large`. The LLM describes each scene. RDS PostgreSQL (`db.t4g.micro`) stores the results, an S3 bucket holds the images, and a web app runs on a `t4g.small`.
 
 <p align="center">
   <img src="../../../../.github/assets/diagrams/tf-nvidia-spark-demo.svg" alt="Spark demo: a feeder and the web app's Upload page put images in S3; the vision worker on a gb10.small ingests them, asks the LLM on a gb10.large to describe the scene, and stores the result in RDS; both gb10 instances use the GB10 GPU" width="900">

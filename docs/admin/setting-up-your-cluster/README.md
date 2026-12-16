@@ -22,7 +22,7 @@ resources:
 ## Table of Contents
 
 - [1. Import an AMI](#1-import-an-ami)
-  - [Option C: Import the system base images](#option-c-import-the-system-base-images)
+  - [Import the system base images](#import-the-system-base-images)
 - [2. Create an SSH Key](#2-create-an-ssh-key)
 - [3. Create a VPC and Public Subnet](#3-create-a-vpc-and-public-subnet)
 - [4. Launch an Instance](#4-launch-an-instance)
@@ -58,7 +58,7 @@ echo "$ARCH $INSTANCE_TYPE"
 
 ## 1. Import an AMI
 
-### Option A: Import a bundled image
+### Import Ubuntu
 
 Import Ubuntu 26.04 for your architecture. The import prints the AMI ID, and the block keeps it in `AMI_ID`:
 
@@ -67,16 +67,9 @@ AMI_ID=$(sudo spx admin images import --name ubuntu-26.04-$ARCH | tee /dev/stder
 echo "$AMI_ID"
 ```
 
-`spx admin images list` shows the other bundled images.
+`spx admin images list` shows the other bundled images. To import a local image file, see `spx admin images import --help`.
 
-### Option B: Import a local image file
-
-```bash
-AMI_ID=$(sudo spx admin images import --file ~/images/ubuntu-26.04-server-cloudimg-amd64.img --checksum ~/images/SHA256SUMS --distro ubuntu --version 26.04 --arch x86_64 --boot-mode uefi | tee /dev/stderr | awk '/Image-ID/ {print $NF}')
-echo "$AMI_ID"
-```
-
-### Option C: Import the system base images
+### Import the system base images
 
 RDS, ECS and EKS each launch from an image of their own, and the install does not import them. Until you import them, `CreateDBInstance`, `CreateCluster` and `CreateNodegroup` fail. Import them one at a time:
 
@@ -102,6 +95,7 @@ The block makes the private key `~/.ssh/spinifex-key` only if it does not exist,
 
 ```bash
 [ -f ~/.ssh/spinifex-key ] || ssh-keygen -t ed25519 -N "" -f ~/.ssh/spinifex-key
+ssh-keygen -y -f ~/.ssh/spinifex-key > ~/.ssh/spinifex-key.pub
 aws ec2 describe-key-pairs --key-names spinifex-key >/dev/null 2>&1 || \
   aws ec2 import-key-pair --key-name spinifex-key --public-key-material fileb://$HOME/.ssh/spinifex-key.pub
 ```
@@ -162,7 +156,7 @@ aws ec2 associate-route-table \
 
 ### Enable Auto-Assign Public IP
 
-Give every instance launched into the subnet a routable public IP, making it directly reachable from your network.
+Give every instance launched into the subnet a routable public IP, making it directly reachable from your network. In `nat` mode with no public pool, skip this step and reach instances by their private IP through the host, as [Host access to instances](/docs/external-connectivity-modes#host-access-to-instances-jumpbox-pattern) describes.
 
 ```bash
 aws ec2 modify-subnet-attribute \

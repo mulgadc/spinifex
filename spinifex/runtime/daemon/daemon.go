@@ -2488,6 +2488,7 @@ func (d *Daemon) startCluster() error {
 	if d.vpcService != nil {
 		d.elbv2Service.VPCService = d.vpcService
 	}
+	d.elbv2Service.SetGatewayActivation(gatewayLBAdmission(d.featureGate))
 
 	// Route system VM launches through NATS so they fan out across the cluster.
 	d.elbv2Service.InstanceLauncher = elbv2domain.NewNATSSystemInstanceLauncher(d.natsConn, 0)

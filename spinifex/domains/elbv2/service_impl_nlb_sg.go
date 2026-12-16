@@ -23,7 +23,7 @@ func nlbManagedSGName(lbID string) string {
 // for an NLB created without SGs. Shared by the create-time ENI loop and SetSubnets
 // relaunch so both paths attach the same SG.
 func lbENIGroups(lb *LoadBalancerRecord) []string {
-	if lb.Type == LoadBalancerTypeNetwork {
+	if lb.Type == LoadBalancerTypeNetwork || lb.Type == LoadBalancerTypeGateway {
 		if len(lb.SecurityGroups) > 0 {
 			return lb.SecurityGroups
 		}

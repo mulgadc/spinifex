@@ -85,6 +85,11 @@ func (s *ELBv2ServiceImpl) SetSecurityGroups(ctx context.Context, input *elbv2.S
 			"SetSecurityGroups is not supported for load balancer %s with realization %q.", lb.LoadBalancerID, lb.Realization)
 	}
 
+	if lb.Type == LoadBalancerTypeGateway {
+		return nil, awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
+			"SetSecurityGroups is not supported for load balancers of type 'gateway'")
+	}
+
 	// SGs are fixed at create time on NLBs: they can be replaced on an NLB created
 	// with SGs, but not added to one created without (it carries the managed SG
 	// instead). ALBs always allow SetSecurityGroups. The empty-input case is
@@ -156,6 +161,12 @@ func (s *ELBv2ServiceImpl) SetSubnets(ctx context.Context, input *elbv2.SetSubne
 	if lb.Realization != "" {
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
 			"SetSubnets is not supported for load balancer %s with realization %q.", lb.LoadBalancerID, lb.Realization)
+	}
+
+	if lb.Type == LoadBalancerTypeGateway {
+		if err := s.refuseGatewaySetSubnets(ctx, lb, desired, accountID); err != nil {
+			return nil, err
+		}
 	}
 
 	current := subnetENIMap(lb)
@@ -374,7 +385,7 @@ func (s *ELBv2ServiceImpl) createLBENI(ctx context.Context, subnetID string, lb 
 	if groups := lbENIGroups(lb); len(groups) > 0 {
 		eniIn.Groups = aws.StringSlice(groups)
 	}
-	out, err := s.VPCService.CreateNetworkInterface(ctx, eniIn, accountID)
+	out, err := s.createLBInterface(ctx, eniIn, lb.Type, accountID)
 	if err != nil {
 		return "", "", err
 	}

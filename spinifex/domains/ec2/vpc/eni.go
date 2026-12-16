@@ -98,6 +98,28 @@ type ENIRecord struct {
 	// SourceDestCheck is nil for the default, true. Only false is stored, so a
 	// record from before this field reads as enabled.
 	SourceDestCheck *bool `json:"source_dest_check,omitempty"`
+	// InterfaceType is empty for "interface". A service sets another AWS type,
+	// such as gateway_load_balancer, through CreateManagedNetworkInterface.
+	InterfaceType string `json:"interface_type,omitempty"`
+}
+
+// Interface types a service can create and a customer cannot.
+const (
+	InterfaceTypeGatewayLoadBalancer         = "gateway_load_balancer"
+	InterfaceTypeGatewayLoadBalancerEndpoint = "gateway_load_balancer_endpoint"
+)
+
+// hidesGroups reports an interface type that AWS shows with no security groups.
+// The port keeps its managed group, because a port in no group is unrestricted.
+func (r *ENIRecord) hidesGroups() bool {
+	return r.InterfaceType == InterfaceTypeGatewayLoadBalancer || r.InterfaceType == InterfaceTypeGatewayLoadBalancerEndpoint
+}
+
+// ManagedInterface sets the create-time attributes of a service-managed
+// interface that CreateNetworkInterface does not accept.
+type ManagedInterface struct {
+	InterfaceType           string
+	SourceDestCheckDisabled bool
 }
 
 // SourceDestCheckEnabled reports the interface's source/destination check.
@@ -122,6 +144,16 @@ func (r *ENIRecord) LiveAttachment() bool {
 
 // CreateNetworkInterface creates a new ENI in the specified subnet.
 func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string) (*ec2.CreateNetworkInterfaceOutput, error) {
+	return s.createNetworkInterface(ctx, input, accountID, ManagedInterface{})
+}
+
+// CreateManagedNetworkInterface creates an ENI for a service with the type and
+// check that m sets. The caller holds the feature level that admits them.
+func (s *VPCServiceImpl) CreateManagedNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface) (*ec2.CreateNetworkInterfaceOutput, error) {
+	return s.createNetworkInterface(ctx, input, accountID, m)
+}
+
+func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface) (*ec2.CreateNetworkInterfaceOutput, error) {
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -210,6 +242,10 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 		Tags:               eniTags,
 		CreatedAt:          time.Now(),
 		SuppressDHCP:       suppressDHCP,
+		InterfaceType:      m.InterfaceType,
+	}
+	if m.SourceDestCheckDisabled {
+		record.SourceDestCheck = aws.Bool(false)
 	}
 
 	data, err := json.Marshal(record)
@@ -762,7 +798,7 @@ func eniMatchesFilters(record *ENIRecord, filters map[string][]string) bool {
 				return false
 			}
 		case "group-id":
-			if !slices.ContainsFunc(record.SecurityGroupIds, func(sgId string) bool {
+			if record.hidesGroups() || !slices.ContainsFunc(record.SecurityGroupIds, func(sgId string) bool {
 				return awsfilters.MatchesAny(values, sgId)
 			}) {
 				return false
@@ -1311,7 +1347,7 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		Status:             aws.String(record.Status),
 		OwnerId:            aws.String(accountID),
 		RequesterManaged:   aws.Bool(requesterManaged),
-		InterfaceType:      aws.String("interface"),
+		InterfaceType:      aws.String(cmp.Or(record.InterfaceType, "interface")),
 		SourceDestCheck:    aws.Bool(record.SourceDestCheckEnabled()),
 		PrivateIpAddresses: []*ec2.NetworkInterfacePrivateIpAddress{
 			{
@@ -1322,7 +1358,7 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		Groups: []*ec2.GroupIdentifier{},
 	}
 
-	if len(record.SecurityGroupIds) > 0 {
+	if len(record.SecurityGroupIds) > 0 && !record.hidesGroups() {
 		groups := make([]*ec2.GroupIdentifier, 0, len(record.SecurityGroupIds))
 		for _, sgId := range record.SecurityGroupIds {
 			group := &ec2.GroupIdentifier{GroupId: aws.String(sgId)}

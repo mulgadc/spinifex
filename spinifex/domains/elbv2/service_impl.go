@@ -147,6 +147,9 @@ type ELBv2ServiceImpl struct {
 
 	// ovn selects the OVN create path; nil keeps the appliance path.
 	ovn *ovnFixture
+
+	// gatewayAdmit holds the feature level for gateway load balancer writes.
+	gatewayAdmit GatewayAdmission
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -1402,8 +1405,19 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	lbType := LoadBalancerTypeApplication
 	if input.Type != nil && *input.Type != "" {
 		lbType = *input.Type
-		if lbType != LoadBalancerTypeApplication && lbType != LoadBalancerTypeNetwork {
+		if lbType != LoadBalancerTypeApplication && lbType != LoadBalancerTypeNetwork && lbType != LoadBalancerTypeGateway {
 			return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+		}
+	}
+	gateway := lbType == LoadBalancerTypeGateway
+	if gateway {
+		done, err := s.admitGateway(ctx, "CreateLoadBalancer")
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		if err := s.validateGatewayCreate(ctx, input, flattenSubnetIDs(input.Subnets, input.SubnetMappings), accountID); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1414,7 +1428,12 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		return nil, errors.New(awserrors.ErrorELBv2InvalidConfigurationRequest)
 	}
 
+	// A gateway has no scheme in AWS. Its node is built as an internal one:
+	// no public address, and the management route of an internal node.
 	scheme := SchemeInternetFacing
+	if gateway {
+		scheme = SchemeInternal
+	}
 	if input.Scheme != nil && *input.Scheme != "" {
 		scheme = *input.Scheme
 		if scheme != SchemeInternetFacing && scheme != SchemeInternal {
@@ -1459,6 +1478,9 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		elbZone = "spinifex.local"
 	}
 	dnsName := dns.ELBName(dnsPrefix, name, lbID, s.region, elbZone)
+	if gateway {
+		dnsName = ""
+	}
 
 	// Atomically claim the name before ENI/VM work. SDK retries lose the claim;
 	// orphaned claims from crashed creates are reclaimed. Every failure releases it.
@@ -1492,8 +1514,12 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		// back to the VPC default SG and inbound listener traffic is dropped. When
 		// the caller supplies SGs they replace the managed SG and own the rules.
 		eniGroups := securityGroups
-		if lbType == LoadBalancerTypeNetwork && len(securityGroups) == 0 {
-			sgID, sgErr := s.createNLBManagedSG(ctx, lbID, lbArn, subnets[0], accountID)
+		managedSG := s.createNLBManagedSG
+		if gateway {
+			managedSG = s.createGatewayManagedSG
+		}
+		if (lbType == LoadBalancerTypeNetwork || gateway) && len(securityGroups) == 0 {
+			sgID, sgErr := managedSG(ctx, lbID, lbArn, subnets[0], accountID)
 			if sgErr != nil {
 				slog.ErrorContext(ctx, "CreateLoadBalancer: failed to create managed NLB SG", "lbId", lbID, "err", sgErr)
 				s.releaseLBNameClaim(ctx, name, accountID, lbID)
@@ -1522,7 +1548,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 			if len(eniGroups) > 0 {
 				eniIn.Groups = aws.StringSlice(eniGroups)
 			}
-			eniOut, eniErr := s.VPCService.CreateNetworkInterface(ctx, eniIn, accountID)
+			eniOut, eniErr := s.createLBInterface(ctx, eniIn, lbType, accountID)
 			if eniErr != nil {
 				// Rollback so a partial ENI creation doesn't leak resources.
 				s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID, lbID)
@@ -3640,6 +3666,9 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 		State: &elbv2.LoadBalancerState{
 			Code: aws.String(r.State),
 		},
+	}
+	if r.Type == LoadBalancerTypeGateway {
+		lb.DNSName, lb.Scheme = nil, nil
 	}
 	if r.StateReason != "" {
 		lb.State.Reason = aws.String(r.StateReason)

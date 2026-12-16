@@ -1,0 +1,49 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/elbv2"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// gatewayLBDrain is level 5's rollback drain: gateway load balancers and
+// GENEVE target groups, which an older release can neither run nor remove.
+type gatewayLBDrain struct {
+	mu     sync.Mutex
+	counts func(ctx context.Context) (elbv2.GatewayCounts, error)
+	out    io.Writer
+}
+
+var gwlbDrain = &gatewayLBDrain{}
+
+func (d *gatewayLBDrain) connect(js jetstream.JetStream, out io.Writer) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.out = out
+	d.counts = func(ctx context.Context) (elbv2.GatewayCounts, error) { return elbv2.CountGatewayResources(ctx, js) }
+}
+
+func (d *gatewayLBDrain) check(ctx context.Context) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.counts == nil {
+		return 0, errors.New("gateway load balancer drain is not connected")
+	}
+	c, err := d.counts(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("count gateway load balancers: %w", err)
+	}
+	total := c.LoadBalancers + c.TargetGroups
+	if d.out != nil {
+		fmt.Fprintf(d.out, "Gateway load balancers: %d load balancer(s), %d GENEVE target group(s).\n", c.LoadBalancers, c.TargetGroups)
+		if total > 0 {
+			fmt.Fprintln(d.out, "Delete every gateway load balancer and GENEVE target group before rolling back: rollback never deletes one.")
+		}
+	}
+	return total, nil
+}

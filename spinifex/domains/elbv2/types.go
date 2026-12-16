@@ -9,6 +9,7 @@ const (
 	// LoadBalancer types.
 	LoadBalancerTypeApplication = "application"
 	LoadBalancerTypeNetwork     = "network"
+	LoadBalancerTypeGateway     = "gateway"
 
 	// maxLBSecurityGroups is the AWS cap on security groups per load balancer.
 	maxLBSecurityGroups = 5
@@ -42,6 +43,9 @@ const (
 	ProtocolUDP    = "UDP"
 	ProtocolTLS    = "TLS"
 	ProtocolTCPUDP = "TCP_UDP"
+
+	// ProtocolGENEVE is the target-group protocol of a gateway load balancer.
+	ProtocolGENEVE = "GENEVE"
 
 	// Target-group application protocol versions (HTTP/HTTPS target groups only).
 	// AWS defaults to HTTP1; the load balancer controller always sends a value
@@ -127,6 +131,7 @@ type LoadBalancerRecord struct {
 	SecurityGroups []string `json:"security_groups"`
 	// NLBManagedSGID is the managed SG minted for an NLB created without customer
 	// SGs; attached to every LB ENI with listener-port ingress authorized on it.
+	// A gateway load balancer holds its open managed SG here too.
 	// Empty when the NLB was created with customer SGs (which replace it). Not
 	// surfaced by DescribeLoadBalancers.
 	NLBManagedSGID string `json:"nlb_managed_sg_id,omitempty"`

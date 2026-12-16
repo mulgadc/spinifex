@@ -17,3 +17,6 @@ func HashMAC(id string) string {
 	copy(b[1:], sum[:5])
 	return net.HardwareAddr(b).String()
 }
+
+// TrunkMAC is the MAC of a gateway load balancer node's trunk NIC.
+func TrunkMAC(lbID string) string { return HashMAC("trunk:" + lbID) }

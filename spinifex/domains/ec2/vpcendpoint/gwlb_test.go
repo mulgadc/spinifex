@@ -28,8 +28,8 @@ const (
 
 type fakeLBs struct{}
 
-func (fakeLBs) ClaimGateway(context.Context, string, string, string) ([]string, error) {
-	return []string{zoneA}, nil
+func (fakeLBs) ClaimGateway(context.Context, string, string, string) (map[string]string, error) {
+	return map[string]string{zoneA: "subnet-0000000000000a0b0"}, nil
 }
 func (fakeLBs) ReleaseGateway(context.Context, string, string, string) error { return nil }
 

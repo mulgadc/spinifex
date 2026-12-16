@@ -36,7 +36,7 @@ func TestClaimGateway_OneServicePerGateway(t *testing.T) {
 
 	zones, err := svc.ClaimGateway(context.Background(), testAccountID, arn, "vpce-svc-1")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"us-east-1a"}, zones)
+	assert.Equal(t, map[string]string{"us-east-1a": subA1}, zones)
 	_, err = svc.ClaimGateway(context.Background(), testAccountID, arn, "vpce-svc-1")
 	require.NoError(t, err, "a repeated claim by the holder is accepted")
 

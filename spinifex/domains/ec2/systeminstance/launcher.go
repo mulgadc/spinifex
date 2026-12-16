@@ -105,8 +105,11 @@ type SystemInstanceInput struct {
 	HostfwdPorts []int `json:"hostfwd_ports,omitempty"`
 
 	// NICs defines the network interfaces for a BootDirect microVM. Index 0 is
-	// the primary VPC ENI, index 1 the mgmt NIC, index 2+ extra ENIs.
+	// the primary VPC ENI, index 1 the mgmt NIC, index 2+ extra ENIs, then the trunk.
 	NICs []NICConfig `json:"nics,omitempty"`
+
+	// Trunk is a NIC with no address after the extra ENIs; nil for no trunk.
+	Trunk *TrunkInput `json:"trunk,omitempty"`
 
 	// LBAgentEnv is a KEY=value blob written to /etc/conf.d/lb-agent inside a
 	// BootDirect guest via fw_cfg.
@@ -156,6 +159,13 @@ type ExtraENIInput struct {
 	// being renewed). Zero/empty keeps the DHCP path.
 	ENICIDRPrefix int    `json:"eni_cidr_prefix,omitempty"`
 	Gateway       string `json:"gateway,omitempty"`
+}
+
+// TrunkInput is a NIC with no address whose tap binds the OVN port Port.
+// OVN delivers the port's child ports to it with their VLAN tags.
+type TrunkInput struct {
+	Port string `json:"port"`
+	MAC  string `json:"mac"`
 }
 
 // NICConfig describes a single network interface for a BootDirect microVM.

@@ -22,12 +22,12 @@ const (
 
 // fakeLBs holds claims the way the ELBv2 record does: one service per ARN.
 type fakeLBs struct {
-	zones  map[string][]string
+	zones  map[string]map[string]string
 	claims map[string]string
 	fail   map[string]error
 }
 
-func (f *fakeLBs) ClaimGateway(_ context.Context, _, arn, serviceID string) ([]string, error) {
+func (f *fakeLBs) ClaimGateway(_ context.Context, _, arn, serviceID string) (map[string]string, error) {
 	if err := f.fail[arn]; err != nil {
 		return nil, err
 	}
@@ -57,7 +57,7 @@ func newTestService(t *testing.T) (*ServiceImpl, *fakeLBs, *gate) {
 	require.NoError(t, err)
 	s := NewServiceImpl(store, "ap-southeast-2")
 	s.now = func() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }
-	lbs := &fakeLBs{zones: map[string][]string{lbA: {"ap-southeast-2a"}, lbB: {"ap-southeast-2b", "ap-southeast-2a"}},
+	lbs := &fakeLBs{zones: map[string]map[string]string{lbA: {"ap-southeast-2a": "subnet-a"}, lbB: {"ap-southeast-2b": "subnet-b", "ap-southeast-2a": "subnet-c"}},
 		claims: map[string]string{}, fail: map[string]error{}}
 	g := &gate{}
 	s.SetGatewayLoadBalancers(lbs)

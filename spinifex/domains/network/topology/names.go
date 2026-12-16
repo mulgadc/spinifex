@@ -25,6 +25,10 @@ func SubnetSwitchRouterPort(subnetID string) string { return "rtr-port-" + subne
 // Port is the OVN logical switch port name for an ENI.
 func Port(portID string) string { return "port-" + portID }
 
+// TrunkPort is the OVN logical switch port of a gateway load balancer node's
+// trunk NIC. Each endpoint is a child port of it with its own VLAN tag.
+func TrunkPort(lbID string) string { return "trunk-" + lbID }
+
 // GatewayRouterPort is the OVN LRP name for the VPC's uplink/gateway port.
 func GatewayRouterPort(vpcID string) string { return "gw-" + vpcID }
 

@@ -484,7 +484,7 @@ type lbVMLaunch struct {
 // launchLBVM boots the system VM for a load balancer. The first ENI is the
 // primary NIC; extras give multi-subnet data-plane presence. No-op when no
 // launcher is configured. Shared by CreateLoadBalancer and SetSubnets.
-func (s *ELBv2ServiceImpl) launchLBVM(ctx context.Context, lbID, scheme string, eniIDs, subnets []string, accountID string, crossAccountENIs []ExtraENIInput) lbVMLaunch {
+func (s *ELBv2ServiceImpl) launchLBVM(ctx context.Context, lbID, scheme string, eniIDs, subnets []string, accountID string, crossAccountENIs []ExtraENIInput, trunk *TrunkInput) lbVMLaunch {
 	var res lbVMLaunch
 	if s.InstanceLauncher == nil || len(eniIDs) == 0 || len(subnets) == 0 {
 		return res
@@ -519,8 +519,9 @@ func (s *ELBv2ServiceImpl) launchLBVM(ctx context.Context, lbID, scheme string, 
 	// there — IMDS resolves the profile under the instance's account.
 	profileARN := s.ensureLBInstanceProfile(awsidentifiers.GlobalAccountID)
 
-	nics := s.buildMicrovmNICs(primaryIP, primaryMAC, subnets[0], eniIDs[0], scheme, extraENIInputs, accountID)
+	nics := withTrunk(s.buildMicrovmNICs(primaryIP, primaryMAC, subnets[0], eniIDs[0], scheme, extraENIInputs, accountID), trunk)
 	launchInput := &SystemInstanceInput{
+		Trunk:                 trunk,
 		InstanceType:          s.getSystemInstanceType(),
 		SubnetID:              subnets[0],
 		ENIID:                 eniIDs[0],
@@ -627,7 +628,8 @@ func (s *ELBv2ServiceImpl) RebuildSystemInstanceInput(rc RecoveryContext) (*Syst
 	// they were persisted fully populated, so re-attach them as-is.
 	extraENIs = append(extraENIs, lb.CrossAccountENIs...)
 
-	nics := s.buildMicrovmNICs(lb.VPCIP, primaryMAC, lb.Subnets[0], lb.ENIs[0], lb.Scheme, extraENIs, lb.AccountID)
+	trunk := gatewayTrunk(lb.Type, lb.LoadBalancerID)
+	nics := withTrunk(s.buildMicrovmNICs(lb.VPCIP, primaryMAC, lb.Subnets[0], lb.ENIs[0], lb.Scheme, extraENIs, lb.AccountID), trunk)
 	// Re-inject mgmt NIC MAC/CIDR — buildMicrovmNICs leaves them blank.
 	if len(nics) > 1 && rc.MgmtMAC != "" {
 		nics[1].MAC = rc.MgmtMAC
@@ -642,6 +644,7 @@ func (s *ELBv2ServiceImpl) RebuildSystemInstanceInput(rc RecoveryContext) (*Syst
 	profileARN := s.ensureLBInstanceProfile(awsidentifiers.GlobalAccountID)
 
 	return &SystemInstanceInput{
+		Trunk:                 trunk,
 		InstanceType:          rc.InstanceType,
 		SubnetID:              lb.Subnets[0],
 		ENIID:                 lb.ENIs[0],
@@ -1644,7 +1647,8 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	if willLaunch {
 		// Snapshot the launch inputs; the async goroutine must not read the record
 		// the caller is about to return.
-		lc := lbLaunchCtx{lbID: lbID, lbArn: lbArn, scheme: scheme, eniIDs: eniIDs, subnets: subnets, accountID: accountID, crossAccountENIs: crossAccountENIs}
+		lc := lbLaunchCtx{lbID: lbID, lbArn: lbArn, scheme: scheme, eniIDs: eniIDs, subnets: subnets, accountID: accountID, crossAccountENIs: crossAccountENIs,
+			trunk: gatewayTrunk(lbType, lbID)}
 		if syncLaunch {
 			// Drive the data-plane launch inline so the returned record carries the
 			// allocated front-end IP. The caller is off the gateway responder, so
@@ -1742,6 +1746,8 @@ type lbLaunchCtx struct {
 	// crossAccountENIs are extra ENIs owned by a different account than eniIDs
 	// (each carries its own AccountID), threaded onto the LB VM at launch.
 	crossAccountENIs []ExtraENIInput
+	// trunk is a gateway node's endpoint trunk; nil for other types.
+	trunk *TrunkInput
 }
 
 // provisionLBDataPlane boots the LB-VM and folds the result into the persisted
@@ -1754,7 +1760,7 @@ type lbLaunchCtx struct {
 // whether to run it inline (CreateLoadBalancerSync) or on a background goroutine
 // (launchLBVMAsync).
 func (s *ELBv2ServiceImpl) provisionLBDataPlane(ctx context.Context, lc lbLaunchCtx) (*LoadBalancerRecord, error) {
-	launch := s.launchLBVM(ctx, lc.lbID, lc.scheme, lc.eniIDs, lc.subnets, lc.accountID, lc.crossAccountENIs)
+	launch := s.launchLBVM(ctx, lc.lbID, lc.scheme, lc.eniIDs, lc.subnets, lc.accountID, lc.crossAccountENIs, lc.trunk)
 
 	record, err := s.store.GetLoadBalancerByArn(ctx, lc.lbArn)
 	if err != nil || record == nil {

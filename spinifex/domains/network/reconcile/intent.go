@@ -41,6 +41,10 @@ type IntentState struct {
 	NATGWRoutes map[string]SubnetEgressIntent // per (subnet, dest) NATGW egress reroute
 	DropGates   map[string]SubnetEgressIntent // per (subnet, dest=0.0.0.0/0) drop policy
 	ENIRoutes   []ENIRouteIntent              // per (subnet, dest) interface route
+	// GWLBEndpoints are bound endpoint interfaces by endpoint ID, and Trunks
+	// the node trunks they bind to, by load balancer ID.
+	GWLBEndpoints map[string]GWLBEndpointIntent
+	Trunks        map[string]TrunkIntent
 	// IdlePorts maps a public-IP guest LSP to its instance when that instance is
 	// stopped or terminated. Its port has no tap, so the datapath probe skips it.
 	IdlePorts map[string]string
@@ -115,6 +119,8 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 		NATGWRoutes: make(map[string]SubnetEgressIntent),
 		DropGates:   make(map[string]SubnetEgressIntent),
 		IdlePorts:   make(map[string]string),
+		GWLBEndpoints: make(map[string]GWLBEndpointIntent),
+		Trunks:        make(map[string]TrunkIntent),
 	}
 
 	skips := &skipLog{}
@@ -140,6 +146,9 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 		return IntentState{}, err
 	}
 	loadIdlePorts(ctx, js, intent, portInstances)
+	if err := loadGWLBEndpoints(ctx, js, localVPCs, intent.Subnets, intent.Trunks, intent.GWLBEndpoints, skips); err != nil {
+		return IntentState{}, err
+	}
 	routeTables, err := loadRouteTables(ctx, js, localVPCs, skips)
 	if err != nil {
 		return IntentState{}, err
@@ -495,6 +504,11 @@ func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs ma
 				slog.Debug("reconcile/intent: record names a VPC with no record", "key", key)
 				skips.add(key)
 			}
+			continue
+		}
+		// A gateway load balancer endpoint's interface is a child port, which
+		// its own pass builds.
+		if rec.InterfaceType == ec2vpc.InterfaceTypeGatewayLoadBalancerEndpoint {
 			continue
 		}
 		// An unusable record would read as another VPC's; it makes intent

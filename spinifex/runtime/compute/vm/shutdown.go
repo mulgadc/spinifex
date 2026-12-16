@@ -852,10 +852,15 @@ func (m *Manager) cleanupVPCTaps(instance *VM) {
 }
 
 // cleanupExtraENITaps removes tap devices for every extra ENI attached
-// to a system VM (multi-subnet ALB instances span multiple ENIs).
+// to a system VM (multi-subnet ALB instances span multiple ENIs), and its trunk.
 func (m *Manager) cleanupExtraENITaps(instance *VM) {
 	if m.deps.NetworkPlumber == nil {
 		return
+	}
+	if instance.Trunk != nil {
+		if err := m.deps.NetworkPlumber.CleanupTap(TrunkTapName(instance.ID)); err != nil {
+			slog.Warn("Failed to clean up trunk tap device", "instanceId", instance.ID, "err", err)
+		}
 	}
 	for _, extra := range instance.ExtraENIs {
 		if err := m.deps.NetworkPlumber.CleanupTap(TapDeviceName(extra.ENIID)); err != nil {

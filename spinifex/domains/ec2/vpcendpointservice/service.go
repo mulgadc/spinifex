@@ -22,8 +22,9 @@ type EndpointServiceService interface {
 // GatewayLoadBalancers is the narrow ELBv2 capability a service needs: it
 // claims an active gateway load balancer of the caller for one service.
 type GatewayLoadBalancers interface {
-	// ClaimGateway returns the load balancer's zones once serviceID holds it.
-	ClaimGateway(ctx context.Context, accountID, lbArn, serviceID string) ([]string, error)
+	// ClaimGateway returns the subnet of the load balancer's node in each of
+	// its zones once serviceID holds it.
+	ClaimGateway(ctx context.Context, accountID, lbArn, serviceID string) (map[string]string, error)
 	// ReleaseGateway drops serviceID's claim; a claim of another service stays.
 	ReleaseGateway(ctx context.Context, accountID, lbArn, serviceID string) error
 }

@@ -157,7 +157,7 @@ func (s *ServiceImpl) createGWLB(ctx context.Context, in *ec2.CreateVpcEndpointI
 		if subnetVpc != vpcID {
 			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameter, "%s is not in %s", subnet, vpcID)
 		}
-		if svc.LoadBalancerFor(service, z) == "" {
+		if arn, _ := svc.LoadBalancerFor(service, z); arn == "" {
 			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameter,
 				"The VPC endpoint service %s does not support the availability zone of the subnet: %s.", name, subnet)
 		}
@@ -252,7 +252,8 @@ func (s *ServiceImpl) finishGWLB(ctx context.Context, rec *EndpointRecord, servi
 		NetworkInterfaceID: rec.NetworkInterfaceID, SubnetID: rec.SubnetID, AvailabilityZone: rec.AvailabilityZone,
 	}
 	if rec.AvailabilityZone != "" {
-		c.GatewayLoadBalancerArns = []string{svc.LoadBalancerFor(service, rec.AvailabilityZone)}
+		arn, subnet := svc.LoadBalancerFor(service, rec.AvailabilityZone)
+		c.GatewayLoadBalancerArns, c.LoadBalancerSubnet = []string{arn}, subnet
 	}
 	return s.gwlbServices.Connect(ctx, c)
 }

@@ -12,6 +12,8 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
@@ -292,4 +294,21 @@ func incompatibleGroupError(listenerProtocol, tgArn string) error {
 		return awserrors.Errorf(awserrors.ErrorELBv2TargetGroupNotFound, "Target groups '[%s]' not found", tgArn)
 	}
 	return errors.New(awserrors.ErrorInvalidParameterValue)
+}
+
+// gatewayTrunk is a gateway node's endpoint trunk: a NIC with no address
+// whose port carries each endpoint as a VLAN. Other types have none.
+func gatewayTrunk(lbType, lbID string) *TrunkInput {
+	if lbType != LoadBalancerTypeGateway {
+		return nil
+	}
+	return &TrunkInput{Port: topology.TrunkPort(lbID), MAC: networkids.TrunkMAC(lbID)}
+}
+
+// withTrunk adds the trunk's NIC, which has no address, after the extra ENIs.
+func withTrunk(nics []NICConfig, trunk *TrunkInput) []NICConfig {
+	if trunk == nil {
+		return nics
+	}
+	return append(nics, NICConfig{MAC: trunk.MAC})
 }

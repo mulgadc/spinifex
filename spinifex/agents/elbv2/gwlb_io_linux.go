@@ -37,6 +37,9 @@ func openTrunk(mac string) (*packetTrunk, error) {
 	if ifi == nil {
 		return nil, fmt.Errorf("no interface has MAC %s", mac)
 	}
+	if err := linkUp(ifi.Name); err != nil {
+		return nil, err
+	}
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_ALL)))
 	if err != nil {
 		return nil, fmt.Errorf("packet socket: %w", err)
@@ -44,6 +47,12 @@ func openTrunk(mac string) (*packetTrunk, error) {
 	if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_ALL), Ifindex: ifi.Index}); err != nil {
 		unix.Close(fd)
 		return nil, fmt.Errorf("bind %s: %w", ifi.Name, err)
+	}
+	// Endpoint frames carry the endpoint's MAC, not the trunk's.
+	if err := unix.SetsockoptPacketMreq(fd, unix.SOL_PACKET, unix.PACKET_ADD_MEMBERSHIP,
+		&unix.PacketMreq{Ifindex: int32(ifi.Index), Type: unix.PACKET_MR_PROMISC}); err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("promiscuous %s: %w", ifi.Name, err)
 	}
 	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_AUXDATA, 1); err != nil {
 		unix.Close(fd)
@@ -54,6 +63,31 @@ func openTrunk(mac string) (*packetTrunk, error) {
 		return nil, fmt.Errorf("receive buffer: %w", err)
 	}
 	return &packetTrunk{fd: fd, ifindex: ifi.Index}, nil
+}
+
+// linkUp sets the trunk up: it has no address, so the guest init leaves it down.
+func linkUp(name string) error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("control socket: %w", err)
+	}
+	defer unix.Close(fd)
+	ifr, err := unix.NewIfreq(name)
+	if err != nil {
+		return fmt.Errorf("trunk %s: %w", name, err)
+	}
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFFLAGS, ifr); err != nil {
+		return fmt.Errorf("read %s flags: %w", name, err)
+	}
+	flags := ifr.Uint16()
+	if flags&unix.IFF_UP != 0 {
+		return nil
+	}
+	ifr.SetUint16(flags | unix.IFF_UP)
+	if err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {
+		return fmt.Errorf("set %s up: %w", name, err)
+	}
+	return nil
 }
 
 func (p *packetTrunk) ReadFrame(buf []byte) (int, uint16, error) {

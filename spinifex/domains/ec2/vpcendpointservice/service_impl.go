@@ -156,7 +156,7 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 	// the load balancer, because DeleteLoadBalancer checks the service exists.
 	var azs []string
 	var claimed []string
-	lbZones := map[string][]string{}
+	lbZones := map[string]map[string]string{}
 	for _, arn := range arns {
 		zones, err := s.lbs.ClaimGateway(ctx, accountID, arn, id)
 		if err != nil {
@@ -164,12 +164,12 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 			return nil, err
 		}
 		claimed = append(claimed, arn)
-		azs = append(azs, zones...)
+		azs = slices.AppendSeq(azs, maps.Keys(zones))
 		lbZones[arn] = zones
 	}
 	rec := &ServiceRecord{
 		ServiceID: id, ServiceName: fmt.Sprintf("com.amazonaws.vpce.%s.%s", s.region, id), AccountID: accountID,
-		GatewayLoadBalancerArns: arns, AvailabilityZones: slices.Compact(slices.Sorted(slices.Values(azs))), LoadBalancerZones: lbZones,
+		GatewayLoadBalancerArns: arns, AvailabilityZones: slices.Compact(slices.Sorted(slices.Values(azs))), LoadBalancerSubnets: lbZones,
 		AcceptanceRequired: aws.BoolValue(in.AcceptanceRequired), State: ServiceStateAvailable, Tags: tags, CreatedAt: s.now().UTC(),
 	}
 	if err := s.store.CreateService(ctx, rec); err != nil {
@@ -304,7 +304,7 @@ func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context,
 	add := aws.StringValueSlice(in.AddGatewayLoadBalancerArns)
 	remove := aws.StringValueSlice(in.RemoveGatewayLoadBalancerArns)
 	var claimed []string
-	lbZones := map[string][]string{}
+	lbZones := map[string]map[string]string{}
 	for _, arn := range add {
 		if slices.Contains(rec.GatewayLoadBalancerArns, arn) {
 			continue
@@ -324,17 +324,17 @@ func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context,
 			return false, awserrors.Errorf(awserrors.ErrorInvalidParameter, "A service must keep at least one load balancer.")
 		}
 		r.GatewayLoadBalancerArns = slices.Compact(slices.Sorted(slices.Values(next)))
-		if r.LoadBalancerZones == nil {
-			r.LoadBalancerZones = map[string][]string{}
+		if r.LoadBalancerSubnets == nil {
+			r.LoadBalancerSubnets = map[string]map[string]string{}
 		}
-		maps.Copy(r.LoadBalancerZones, lbZones)
+		maps.Copy(r.LoadBalancerSubnets, lbZones)
 		var azs []string
-		for arn := range r.LoadBalancerZones {
+		for arn, zones := range r.LoadBalancerSubnets {
 			if !slices.Contains(r.GatewayLoadBalancerArns, arn) {
-				delete(r.LoadBalancerZones, arn)
+				delete(r.LoadBalancerSubnets, arn)
 				continue
 			}
-			azs = append(azs, r.LoadBalancerZones[arn]...)
+			azs = slices.AppendSeq(azs, maps.Keys(zones))
 		}
 		r.AvailabilityZones = slices.Compact(slices.Sorted(slices.Values(azs)))
 		if in.AcceptanceRequired != nil {

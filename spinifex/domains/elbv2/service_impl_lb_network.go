@@ -288,7 +288,7 @@ func (s *ELBv2ServiceImpl) SetSubnets(ctx context.Context, input *elbv2.SetSubne
 		}
 	}
 
-	launch := s.launchLBVM(ctx, lb.LoadBalancerID, lb.Scheme, newENIs, desired, accountID, lb.CrossAccountENIs)
+	launch := s.launchLBVM(ctx, lb.LoadBalancerID, lb.Scheme, newENIs, desired, accountID, lb.CrossAccountENIs, gatewayTrunk(lb.Type, lb.LoadBalancerID))
 	availZones := rebuildAvailZones(desired, lb.AvailZones, newAZBySubnet)
 	if launch.publicIP != "" && len(availZones) > 0 {
 		availZones[0].PublicIP = launch.publicIP

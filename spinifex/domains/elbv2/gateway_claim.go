@@ -29,7 +29,7 @@ var errGatewayClaimed = errors.New("elbv2: gateway load balancer held by another
 
 // ClaimGateway lets serviceID hold accountID's active gateway load balancer
 // lbArn, and returns the zones of the load balancer.
-func (s *ELBv2ServiceImpl) ClaimGateway(ctx context.Context, accountID, lbArn, serviceID string) ([]string, error) {
+func (s *ELBv2ServiceImpl) ClaimGateway(ctx context.Context, accountID, lbArn, serviceID string) (map[string]string, error) {
 	lb, err := s.store.GetLoadBalancerByArn(ctx, lbArn)
 	if err != nil {
 		slog.ErrorContext(ctx, "ClaimGateway: failed to get LB", "arn", lbArn, "err", err)
@@ -68,9 +68,9 @@ func (s *ELBv2ServiceImpl) ClaimGateway(ctx context.Context, accountID, lbArn, s
 		slog.ErrorContext(ctx, "ClaimGateway: failed to store the claim", "arn", lbArn, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	zones := make([]string, 0, len(updated.AvailZones))
+	zones := make(map[string]string, len(updated.AvailZones))
 	for _, az := range updated.AvailZones {
-		zones = append(zones, az.ZoneName)
+		zones[az.ZoneName] = az.SubnetId
 	}
 	return zones, nil
 }

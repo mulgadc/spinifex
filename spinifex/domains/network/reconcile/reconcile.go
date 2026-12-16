@@ -356,6 +356,7 @@ const (
 	classTGWRoute     = "tgw_route"
 	classSDGuard      = "source_dest_guard"
 	classENIRoute     = "eni_route"
+	classGWLBPort     = "gwlb_port"
 )
 
 // Reconcile diffs intent vs. actual OVN state and applies in topological order.
@@ -455,6 +456,7 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	if r.applyPorts(ctx, intent, actual, guarded, pruneTopology, res); res.halted {
 		return
 	}
+	r.applyGWLBPorts(ctx, intent, actual, res)
 	r.applyIGWs(ctx, intent, actual, res)
 	r.applyEIPs(ctx, intent, actual, res)
 	if r.pruneOrphanEIPs(ctx, intent, res); res.halted {

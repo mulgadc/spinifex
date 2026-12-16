@@ -11,6 +11,7 @@ const KVBucketEndpointServices = "spinifex-vpc-endpoint-services"
 const (
 	keyPrefixService    = "svc."
 	keyPrefixConnection = "conn."
+	keyPrefixVLAN       = "vlan."
 
 	// ServiceTypeGatewayLoadBalancer is the only service type offered.
 	ServiceTypeGatewayLoadBalancer = "GatewayLoadBalancer"
@@ -31,9 +32,9 @@ type ServiceRecord struct {
 	AccountID               string            `json:"account_id"`
 	GatewayLoadBalancerArns []string          `json:"gateway_load_balancer_arns"`
 	AvailabilityZones       []string          `json:"availability_zones"`
-	// LoadBalancerZones holds each load balancer's zones, which pick the one
-	// that serves an endpoint.
-	LoadBalancerZones  map[string][]string `json:"load_balancer_zones,omitempty"`
+	// LoadBalancerSubnets holds, per load balancer and zone, its node's subnet.
+	// The zone picks the load balancer that serves an endpoint.
+	LoadBalancerSubnets map[string]map[string]string `json:"load_balancer_subnets,omitempty"`
 	AcceptanceRequired      bool              `json:"acceptance_required"`
 	State                   string            `json:"state"`
 	Principals              []Principal       `json:"principals,omitempty"`
@@ -62,6 +63,10 @@ type ConnectionRecord struct {
 	NetworkInterfaceID string `json:"network_interface_id,omitempty"`
 	SubnetID           string `json:"subnet_id,omitempty"`
 	AvailabilityZone   string `json:"availability_zone,omitempty"`
+	// LoadBalancerSubnet is the serving node's subnet, which holds its trunk,
+	// and VLAN the endpoint's tag on that trunk. Both are unset with no node.
+	LoadBalancerSubnet string `json:"load_balancer_subnet,omitempty"`
+	VLAN               int    `json:"vlan,omitempty"`
 }
 
 // blocksDelete reports a connection that keeps its service from deletion.

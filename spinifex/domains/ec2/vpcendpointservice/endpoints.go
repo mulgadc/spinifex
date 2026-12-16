@@ -3,6 +3,7 @@ package vpcendpointservice
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 )
 
@@ -25,23 +26,50 @@ func (s *ServiceImpl) ServiceForEndpoint(ctx context.Context, consumer, name str
 	return nil, nil
 }
 
-// LoadBalancerFor returns the load balancer of svc that serves zone, or "".
-func LoadBalancerFor(svc *ServiceRecord, zone string) string {
+// LoadBalancerFor returns the load balancer of svc that serves zone and its
+// node's subnet, or "".
+func LoadBalancerFor(svc *ServiceRecord, zone string) (arn, subnet string) {
 	for _, arn := range svc.GatewayLoadBalancerArns {
-		if slices.Contains(svc.LoadBalancerZones[arn], zone) {
-			return arn
+		if subnet, ok := svc.LoadBalancerSubnets[arn][zone]; ok {
+			return arn, subnet
 		}
 	}
-	return ""
+	return "", ""
 }
 
-// Connect records c unless a connection of its endpoint exists, and returns
-// the stored one, so a redelivered create writes nothing new.
+// Connect records c, with a VLAN on its node's trunk, unless a connection of
+// its endpoint exists, and returns the stored one, so a redelivered create
+// writes nothing new.
 func (s *ServiceImpl) Connect(ctx context.Context, c *ConnectionRecord) (*ConnectionRecord, error) {
-	if err := s.store.CreateConnection(ctx, c); err != nil && !errors.Is(err, errExists) {
+	stored, err := s.store.GetConnection(ctx, c.ServiceID, c.EndpointID)
+	if err != nil || stored != nil {
+		return stored, err
+	}
+	if len(c.GatewayLoadBalancerArns) == 1 && c.VLAN == 0 {
+		if c.VLAN, err = s.store.claimVLAN(ctx, c.GatewayLoadBalancerArns[0], c.ConnectionID); err != nil {
+			return nil, err
+		}
+	}
+	err = s.store.CreateConnection(ctx, c)
+	if errors.Is(err, errExists) {
+		s.dropVLAN(ctx, c)
+		return s.store.GetConnection(ctx, c.ServiceID, c.EndpointID)
+	}
+	if err != nil {
+		s.dropVLAN(ctx, c)
 		return nil, err
 	}
-	return s.store.GetConnection(ctx, c.ServiceID, c.EndpointID)
+	return c, nil
+}
+
+// dropVLAN releases c's tag; a failure leaves a tag that names no connection.
+func (s *ServiceImpl) dropVLAN(ctx context.Context, c *ConnectionRecord) {
+	if c.VLAN == 0 || len(c.GatewayLoadBalancerArns) != 1 {
+		return
+	}
+	if err := s.store.releaseVLAN(ctx, c.GatewayLoadBalancerArns[0], c.VLAN, c.ConnectionID); err != nil {
+		slog.WarnContext(ctx, "VPC endpoint connection VLAN release failed", "vpcEndpointId", c.EndpointID, "vlan", c.VLAN, "err", err)
+	}
 }
 
 // Connection returns the connection of endpointID to serviceID, or nil.
@@ -65,7 +93,15 @@ func (s *ServiceImpl) MarkConnectionAvailable(ctx context.Context, serviceID, en
 	return err
 }
 
-// Disconnect removes the connection of a deleted endpoint.
+// Disconnect removes the connection of a deleted endpoint, then its VLAN.
 func (s *ServiceImpl) Disconnect(ctx context.Context, serviceID, endpointID string) error {
-	return s.store.DeleteConnection(ctx, serviceID, endpointID)
+	c, err := s.store.GetConnection(ctx, serviceID, endpointID)
+	if err != nil || c == nil {
+		return err
+	}
+	if err := s.store.DeleteConnection(ctx, serviceID, endpointID); err != nil {
+		return err
+	}
+	s.dropVLAN(ctx, c)
+	return nil
 }

@@ -12,9 +12,12 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/lambda"
+	"github.com/mulgadc/bluebottle/pkg/masterkey"
+	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	lambdaawsapi "github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,14 +61,32 @@ func signedLambdaAt(t *testing.T, app http.Handler, method, target string) *http
 	return w.Result()
 }
 
-// The deployed composition has no version owner, with or without the test
-// link: a signed PublishVersion runs no version handler, and a list stays on
-// the $LATEST path. The same requests reach a composed version owner.
+// gatewayLambdaDeps composes the gateway's own Lambda dependencies over a
+// test NATS server, with a fake function owner; nothing else is opened.
+func gatewayLambdaDeps(t *testing.T) lambdaawsapi.Deps {
+	t.Helper()
+	_, nc := testutil.StartTestNATS(t)
+	key, err := masterkey.New(make([]byte, 32))
+	require.NoError(t, err)
+	deps := composeLambdaDeps(lambdaWiring{NATS: nc, Node: "node-1", AEAD: key.AEAD, Mappings: lambdaMappingStore(nc)})
+	deps.Meta = publishableMeta{}
+	return deps
+}
+
+// The gateway's own Lambda composition has no version owner, with or without
+// the test link: its registration has no PublishVersion route, a signed
+// PublishVersion runs no version handler, and a list stays on the $LATEST
+// path. The same requests reach a version owner added to those Deps.
 func TestLambdaGateway_VersionsNeedAComposedOwner(t *testing.T) {
 	const versions = "/2015-03-31/functions/f/versions"
-	routed := lambdaTestRoutes(lambdaawsapi.NewRegistration(lambdaawsapi.Deps{Meta: publishableMeta{}}))
-	deployed := defaultGateway(t, routed...)
+	deps := gatewayLambdaDeps(t)
+	require.Nil(t, deps.Versions, "the gateway composes a version owner")
+	reg := lambdaawsapi.NewRegistration(deps)
+	assert.NotContains(t, reg.Inventory.Registered, "PublishVersion")
+	assert.Empty(t, reg.ResolveAction(httptest.NewRequest(http.MethodPost, versions, nil)), "the gateway registration routes PublishVersion")
 
+	routed := lambdaTestRoutes(reg)
+	deployed := defaultGateway(t, routed...)
 	resp := signedLambdaAt(t, deployed, http.MethodPost, versions)
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "the deployed gateway published a version")
 	if len(routed) > 0 {
@@ -78,7 +99,8 @@ func TestLambdaGateway_VersionsNeedAComposedOwner(t *testing.T) {
 	}
 
 	owner := &countingVersions{}
-	harness := defaultGateway(t, lambdaawsapi.NewRegistration(lambdaawsapi.Deps{Meta: publishableMeta{}, Versions: owner}))
+	deps.Versions = owner
+	harness := defaultGateway(t, lambdaawsapi.NewRegistration(deps))
 	resp = signedLambdaAt(t, harness, http.MethodPost, versions)
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	require.Equal(t, int32(1), owner.publishes.Load())

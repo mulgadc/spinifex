@@ -47,7 +47,6 @@ import (
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	lambdaawsapi "github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
-	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
@@ -413,24 +412,10 @@ func launchService(config *config.ClusterConfig) error {
 	// router until its runtime image exists.
 	lambdaMappings := lambdaMappingStore(natsConn)
 	lambdaEventSources := newESMRuntime(lambdaMappings, stsService, nodeConfig.Region)
-	lambdaDeps := lambdaawsapi.Deps{
-		Meta: lambdafunction.NewNATSClient(natsConn),
-		Codes: func(ctx context.Context) (lambdaawsapi.CodeStore, error) {
-			store, err := lambdaCodeStore.Store(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return store, nil
-		},
-		Roles:  iamdomain.NewRoleResolver(iamService),
-		Trusts: lambdaRoleTrusts(iamService),
-		AEAD:   lambdaKey.AEAD,
-		Exec:   lambdaTestExecutor(natsConn, config.Node, lambdaCodeStore, stsService, lambdaKey.AEAD),
-		Mappings: func(ctx context.Context) (lambdaawsapi.MappingStore, error) {
-			return lambdaMappings(ctx)
-		},
-		Sources: lambdaEventSources.sources(),
-	}
+	lambdaDeps := composeLambdaDeps(lambdaWiring{
+		NATS: natsConn, Node: config.Node, Codes: lambdaCodeStore, IAM: iamService, Sessions: stsService,
+		AEAD: lambdaKey.AEAD, Mappings: lambdaMappings, Sources: lambdaEventSources.sources(),
+	})
 	lambdaControlPlane := lambdaawsapi.NewRegistration(lambdaDeps)
 
 	// ECR auth bridge: load (or first-run create) the ES256 signing key from the

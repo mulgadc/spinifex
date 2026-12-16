@@ -301,9 +301,9 @@ func (d Deps) getEventSourceMapping(ctx context.Context, c *call) (reply, error)
 	return reply{Status: http.StatusOK, Body: mappingShape(m, m.State)}, nil
 }
 
-func mappingInUse(op string) error {
+func mappingInUse(op, state string) error {
 	return awserrors.Errorf(awserrors.ErrorLambdaResourceInUse,
-		"Cannot %s the event source mapping because it is in use. Wait until the mapping is Disabled.", op)
+		"Cannot %s the event source mapping because it is in use. Its state is %s.", op, state)
 }
 
 // mappingTransition returns the state an update to enabled records and the
@@ -318,7 +318,7 @@ func mappingTransition(state string, enabled bool) (next, shown string, err erro
 		state == eventsource.StateDisabling && !enabled:
 		return state, state, nil
 	case state == eventsource.StateDisabling, state == eventsource.StateDeleting:
-		return "", "", mappingInUse("update")
+		return "", "", mappingInUse("update", state)
 	}
 	return "", "", serviceError("the mapping is in an unknown state")
 }
@@ -369,7 +369,7 @@ func (d Deps) deleteEventSourceMapping(ctx context.Context, c *call) (reply, err
 		case eventsource.StateDeleting:
 			return reply{Status: http.StatusAccepted, Body: mappingShape(m, m.State)}, nil
 		case eventsource.StateDisabling:
-			return reply{}, mappingInUse("delete")
+			return reply{}, mappingInUse("delete", m.State)
 		}
 		m.State = eventsource.StateDeleting
 		m.StateTransitionReason = eventsource.ReasonUserInitiated

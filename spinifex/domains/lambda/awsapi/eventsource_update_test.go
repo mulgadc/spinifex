@@ -61,6 +61,15 @@ func (f *fakeSources) checks() int {
 	return len(f.asRole)
 }
 
+// requireInUse asserts ResourceInUseException naming the operation and the
+// state the mapping is in, with no advice about a later state.
+func requireInUse(t *testing.T, err error, op, state string) {
+	t.Helper()
+	testutil.RequireAWSCode(t, err, awserrors.ErrorLambdaResourceInUse)
+	assert.Contains(t, err.Error(), "Cannot "+op+" the event source mapping because it is in use. Its state is "+state+".")
+	assert.NotContains(t, err.Error(), "Disabled")
+}
+
 // accepted asserts a 202 whose shape reports state for uuid.
 func accepted(t *testing.T, rec *httptest.ResponseRecorder, err error, uuid, state string) map[string]any {
 	t.Helper()
@@ -113,9 +122,9 @@ func TestEventSourceMapping_PauseAndResumeKeepTheMapping(t *testing.T) {
 			assert.Equal(t, rev, kept(t, eventsource.StateDisabling), "a repeated disable writes nothing")
 
 			_, err = putEnabled(e, uuid, true)
-			testutil.RequireAWSCode(t, err, awserrors.ErrorLambdaResourceInUse)
+			requireInUse(t, err, "update", "Disabling")
 			_, err = e.do(http.MethodDelete, mappingsPath+uuid, nil)
-			testutil.RequireAWSCode(t, err, awserrors.ErrorLambdaResourceInUse)
+			requireInUse(t, err, "delete", "Disabling")
 			assert.Equal(t, rev, kept(t, eventsource.StateDisabling), "a refused request keeps the stop intent")
 
 			finishStop(t, store, uuid)
@@ -165,7 +174,7 @@ func TestEventSourceMapping_DeleteFromDisabledAndUpdateWhileDeleting(t *testing.
 	require.NoError(t, err)
 	for _, enabled := range []bool{true, false} {
 		_, err = putEnabled(e, uuid, enabled)
-		testutil.RequireAWSCode(t, err, awserrors.ErrorLambdaResourceInUse)
+		requireInUse(t, err, "update", "Deleting")
 	}
 	m, after, err := store.Get(t.Context(), uuid)
 	require.NoError(t, err)

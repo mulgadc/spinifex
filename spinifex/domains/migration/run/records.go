@@ -642,6 +642,16 @@ func (s *Store) CreateMigration(ctx context.Context, m *Migration) error {
 // sees the newest record. If fn returns an error, nothing is written and the
 // error comes back. A lost race reads the record again and calls fn again.
 func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
+	return s.updateMigration(ctx, accountID, id, fn, true)
+}
+
+// updateRecord is UpdateMigration with no status write. A writer that holds
+// no admission uses it, so a drain that sees the record sees its last write.
+func (s *Store) updateRecord(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
+	return s.updateMigration(ctx, accountID, id, fn, false)
+}
+
+func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error, status bool) (*Migration, error) {
 	key := migrationKey(accountID, id)
 	for range casAttempts {
 		e, err := s.KV.Get(ctx, key)
@@ -670,7 +680,9 @@ func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn fu
 			}
 			return nil, fmt.Errorf("write %s: %w", key, err)
 		}
-		s.writeStatus(ctx, &m, rev)
+		if status {
+			s.writeStatus(ctx, &m, rev)
+		}
 		return &m, nil
 	}
 	return nil, fmt.Errorf("write %s: %w", key, ErrConflict)

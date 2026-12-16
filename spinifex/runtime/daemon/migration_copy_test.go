@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,4 +67,37 @@ func TestMigrationQuotaServiceReadsTheQuotaSectionOfAWSGWConfig(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotNil(t, svc)
 	})
+}
+
+// The migration close succeeds only on a node reply that tore an export
+// down. A reply that the node had no export of the volume is no close.
+func TestMigrationUnpublishNeedsATornDownExport(t *testing.T) {
+	for name, tornDown := range map[string]bool{"torn down": true, "no export": false} {
+		t.Run(name, func(t *testing.T) {
+			_, nc, _ := testutil.StartTestJetStream(t)
+			subject, err := ebsprovider.UnpublishSubject("node-a")
+			require.NoError(t, err)
+			versions := make(chan uint16, 1)
+			sub, err := nc.Subscribe(subject, func(m *nats.Msg) {
+				var req ebsprovider.UnpublishVolumeRequest
+				require.NoError(t, json.Unmarshal(m.Data, &req))
+				versions <- req.SchemaVersion
+				raw, _ := json.Marshal(ebsprovider.UnpublishVolumeResponse{Versioned: ebsprovider.ReplyVersioned(req.SchemaVersion), TornDown: tornDown})
+				_ = m.Respond(raw)
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sub.Unsubscribe() })
+			e := &migrationExports{provider: ebsprovider.NewNATSProvider(nc, time.Second), nodeID: "node-a"}
+
+			err = e.Unpublish(t.Context(), "000000000001", "vol-1", "node-a")
+
+			assert.Equal(t, ebsprovider.SchemaVersion, <-versions, "the request asks for the tear-down report")
+			if tornDown {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "no export")
+		})
+	}
 }

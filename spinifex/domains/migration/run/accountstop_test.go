@@ -2,12 +2,14 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -211,6 +213,8 @@ func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+	statusBefore, err := h.kv.Get(t.Context(), migrationStatusKey(testAccount, testMigID))
+	require.NoError(t, err)
 	h.expire()
 	h.executor("node-b").Scan(t.Context())
 	m := h.record()
@@ -219,6 +223,9 @@ func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
 	assert.Equal(t, msgDeleteStopped, m.StatusMessage)
 	assert.Empty(t, m.ClaimNode)
 	assert.Equal(t, int64(5), m.ClaimEpoch)
+	statusAfter, err := h.kv.Get(t.Context(), migrationStatusKey(testAccount, testMigID))
+	require.NoError(t, err)
+	assert.Equal(t, statusBefore.Revision(), statusAfter.Revision(), "the stop close, which holds no admission, writes no status")
 	assert.Empty(t, h.unpublished())
 	assert.Equal(t, 0, h.vols.createdCount(), "nothing is copied after the delete request")
 }
@@ -324,6 +331,67 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 			assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
 		})
 	}
+}
+
+// refuseClose fails each record write that clears the export of src.
+type refuseClose struct {
+	jetstream.KeyValue
+	src string
+}
+
+func (r refuseClose) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
+	if r.open(ctx, key, nil) && !r.open(ctx, key, value) {
+		return 0, errors.New("the store is unavailable")
+	}
+	return r.KeyValue.Update(ctx, key, value, last)
+}
+
+// open reads whether the export of src is open in value, or in the stored
+// record when value is nil.
+func (r refuseClose) open(ctx context.Context, key string, value []byte) bool {
+	if value == nil {
+		e, err := r.KeyValue.Get(ctx, key)
+		if err != nil {
+			return false
+		}
+		value = e.Value()
+	}
+	var m Migration
+	if json.Unmarshal(value, &m) != nil {
+		return false
+	}
+	for _, v := range m.Volumes {
+		if v.SourceVolumeID == r.src {
+			return v.ExportOpen
+		}
+	}
+	return false
+}
+
+// A confirmed close that the record cannot store keeps the export open and
+// fails the volume, so the copy does not go on to complete the volume.
+func TestACloseThatIsNotRecordedRetainsTheVolume(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	ex := h.executor("node-a")
+	ex.Store = &Store{KV: refuseClose{KeyValue: h.kv, src: "vol-src1"}, Objects: h.store.Objects, Bucket: h.store.Bucket}
+	ex.Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	var found bool
+	for _, v := range m.Volumes {
+		if v.SourceVolumeID != "vol-src1" {
+			continue
+		}
+		found = true
+		assert.True(t, v.ExportOpen)
+		assert.Equal(t, StepRetained, v.Step)
+		assert.Contains(t, v.Reason, "not recorded")
+		assert.Equal(t, "creating", h.vols.state(v.TargetVolumeID), "the volume is not completed")
+		assert.True(t, h.exp.logged("unpublish:"+v.TargetVolumeID+"@node-a"), "the node closed the export")
+	}
+	require.True(t, found)
 }
 
 func TestStopCloseDue(t *testing.T) {

@@ -163,9 +163,10 @@ func (m *Migration) stopCloseDue(now time.Time) bool {
 }
 
 // stopClose ends a delete-requested copy whose holder is gone. One write moves
-// the epoch, so the old holder can write nothing more, and ends the copy.
+// the epoch, so the old holder can write nothing more, and ends the copy. It
+// holds no admission, so it writes no status after the record.
 func (e *Executor) stopClose(ctx context.Context, accountID, id string) {
-	_, err := e.Store.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
+	_, err := e.Store.updateRecord(ctx, accountID, id, func(cur *Migration) error {
 		if err := cur.checkShape(accountID, id); err != nil {
 			return err
 		}

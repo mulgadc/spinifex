@@ -151,12 +151,20 @@ func (e *migrationExports) Publish(ctx context.Context, accountID, volumeID stri
 	return pub.Export.NBD.NBDURI, nil
 }
 
+// Unpublish succeeds only when the node says that it tore an export down.
+// A node with no export of the volume gives no proof of a close.
 func (e *migrationExports) Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error {
 	ctx, cancel := context.WithTimeout(ctx, migrationExportTimeout)
 	defer cancel()
-	_, err := e.provider.UnpublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.UnpublishVolumeRequest{
-		Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, NodeID: nodeID})
-	return err
+	out, err := e.provider.UnpublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.UnpublishVolumeRequest{
+		Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: nodeID})
+	if err != nil {
+		return err
+	}
+	if out == nil || !out.TornDown {
+		return fmt.Errorf("node %s reported no export of volume %s to close", nodeID, volumeID)
+	}
+	return nil
 }
 
 // migrationQuota applies the CreateVolume quota of the EC2 action.

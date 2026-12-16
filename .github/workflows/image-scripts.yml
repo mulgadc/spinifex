@@ -45,6 +45,12 @@ jobs:
       cancel-in-progress: true
 
     steps:
+      # Other ci-single jobs check out into subdirectories of this workspace,
+      # so a stale root .git can make checkout keep an empty tree. Remove all
+      # entries, also dotfiles, before checkout.
+      - name: Clean Workspace
+        run: sudo find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system {} +
+
       - name: Checkout Code
         uses: actions/checkout@v7.0.1
 

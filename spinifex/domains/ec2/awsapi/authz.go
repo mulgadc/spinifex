@@ -101,6 +101,9 @@ var (
 	vpcEndpointScope     = &resourceScope{paths: []string{"VpcEndpointId"}, kind: arn.EC2VPCEndpoint}
 	vpcEndpointListScope = &resourceScope{paths: []string{"VpcEndpointIds"}, kind: arn.EC2VPCEndpoint}
 	vpcEndpointNewScope  = &resourceScope{kind: arn.EC2VPCEndpoint}
+	endpointServiceScope    = &resourceScope{paths: []string{"ServiceId"}, kind: arn.EC2VPCEndpointService}
+	endpointServiceListScope = &resourceScope{paths: []string{"ServiceIds"}, kind: arn.EC2VPCEndpointService}
+	endpointServiceNewScope = &resourceScope{kind: arn.EC2VPCEndpointService}
 	routeTableListOpt    = &resourceScope{paths: []string{"RouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
 	routeTableAddOpt     = &resourceScope{paths: []string{"AddRouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
 	routeTableRemoveOpt  = &resourceScope{paths: []string{"RemoveRouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
@@ -245,6 +248,14 @@ var ec2Scopes = map[string][]*resourceScope{
 	"DeleteVpcEndpoints":          {vpcEndpointListScope},
 	"GetManagedPrefixListEntries": {prefixListScope},
 
+	// Endpoint services a provider offers through its gateway load balancers.
+	"CreateVpcEndpointServiceConfiguration":  {endpointServiceNewScope},
+	"ModifyVpcEndpointServiceConfiguration":  {endpointServiceScope},
+	"DeleteVpcEndpointServiceConfigurations": {endpointServiceListScope},
+	"ModifyVpcEndpointServicePermissions":    {endpointServiceScope},
+	"AcceptVpcEndpointConnections":           {endpointServiceScope},
+	"RejectVpcEndpointConnections":           {endpointServiceScope},
+
 	// Network interfaces.
 	"CreateNetworkInterface":          {eniNewScope, subnetScope, securityGroupsOptList},
 	"DeleteNetworkInterface":          {eniScope},
@@ -354,6 +365,9 @@ var ec2Scopes = map[string][]*resourceScope{
 	"DescribeVpcAttribute":                   unscoped,
 	"DescribeVpcEndpoints":                   unscoped,
 	"DescribeVpcEndpointServices":            unscoped,
+	"DescribeVpcEndpointServiceConfigurations": unscoped,
+	"DescribeVpcEndpointServicePermissions":  {endpointServiceScope},
+	"DescribeVpcEndpointConnections":         unscoped,
 	"DescribeManagedPrefixLists":             unscoped,
 	"DescribePrefixLists":                    unscoped,
 	"DescribeVpcs":                           unscoped,

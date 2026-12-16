@@ -168,6 +168,9 @@ type LoadBalancerRecord struct {
 	AccountID        string             `json:"account_id"`
 	CreatedAt        time.Time          `json:"created_at"`
 	ActiveSince      time.Time          `json:"active_since,omitzero"` // First heartbeat of the current VM generation
+	// EndpointServiceID names the endpoint service that holds a gateway load
+	// balancer. A service that no longer exists holds nothing.
+	EndpointServiceID string `json:"endpoint_service_id,omitempty"`
 }
 
 // HealthTargetSpec is a backend the nginx agent actively health-checks, computed

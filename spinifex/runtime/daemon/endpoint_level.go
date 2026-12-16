@@ -148,3 +148,14 @@ func gatewayLBAdmission(gate *featurelevel.Gate) elbv2domain.GatewayAdmission {
 		return gate.Admit(ctx, featurelevel.GatewayLoadBalancers)
 	}
 }
+
+// gatewayLBOffered answers whether endpoint service reads are served: while
+// the level is recorded, so a rollback blocked on a live service still lists it.
+func gatewayLBOffered(gate *featurelevel.Gate) func(context.Context) (bool, error) {
+	return func(ctx context.Context) (bool, error) {
+		if gate == nil {
+			return false, errors.New("feature level gate not ready")
+		}
+		return gate.Recorded(ctx, featurelevel.GatewayLoadBalancers)
+	}
+}

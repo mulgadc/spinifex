@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
 	"github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -65,4 +66,24 @@ func TestGatewayLBDrainMissingBucketIsEmpty(t *testing.T) {
 	assert.Zero(t, n)
 	_, err = js.KeyValue(t.Context(), elbv2.KVBucketELBv2)
 	assert.ErrorIs(t, err, jetstream.ErrBucketNotFound)
+	_, err = js.KeyValue(t.Context(), vpcendpointservice.KVBucketEndpointServices)
+	assert.ErrorIs(t, err, jetstream.ErrBucketNotFound)
+}
+
+// An endpoint service and each of its connections hold the rollback, also
+// after every load balancer is gone. Verifies: ADR-0006:S5.
+func TestGatewayLBDrainCountsEndpointServices(t *testing.T) {
+	t.Parallel()
+	_, _, js := testutil.StartTestJetStream(t)
+	putRaw(t, js, vpcendpointservice.KVBucketEndpointServices, "svc.vpce-svc-1", `{"service_id":"vpce-svc-1"}`)
+	putRaw(t, js, vpcendpointservice.KVBucketEndpointServices, "conn.vpce-svc-1.vpce-1", `{"endpoint_id":"vpce-1"}`)
+	putRaw(t, js, vpcendpointservice.KVBucketEndpointServices, "conn.vpce-svc-1.vpce-2", `{"endpoint_id":"vpce-2"}`)
+
+	var out bytes.Buffer
+	d := &gatewayLBDrain{}
+	d.connect(js, &out)
+	n, err := d.check(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 3, n)
+	assert.Contains(t, out.String(), "1 endpoint service(s), 2 endpoint connection(s)")
 }

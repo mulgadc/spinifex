@@ -589,6 +589,7 @@ var (
 	ErrorELBv2TooManyTargetsAggregate      = "TooManyTargets" // the limit on all targets together
 	ErrorELBv2InvalidTarget                = "InvalidTarget"
 	ErrorELBv2TargetGroupInUse             = "ResourceInUse"
+	ErrorELBv2ResourceInUse                = ErrorELBv2TargetGroupInUse // any resource another holds
 	ErrorELBv2InvalidSecurityGroup         = "InvalidSecurityGroup"
 	ErrorELBv2InvalidScheme                = "InvalidScheme"
 	ErrorELBv2SubnetNotFound               = "SubnetNotFound"

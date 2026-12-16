@@ -51,6 +51,7 @@ var ec2TaggableTypes = map[string]taggableTypes{
 	"CreateTransitGateway":              taggable("transit-gateway"),
 	"CreateTransitGatewayVpcAttachment": taggable("transit-gateway-attachment"),
 	"CreateVpcEndpoint":                 taggable("vpc-endpoint"),
+	"CreateVpcEndpointServiceConfiguration": taggable("vpc-endpoint-service"),
 	"ImportKeyPair":                     taggable("key-pair"),
 	"RegisterImage":                     taggable("image"),
 	"RequestSpotInstances":              taggable("spot-instances-request"),

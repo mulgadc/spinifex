@@ -136,6 +136,7 @@ type ELBv2ServiceImpl struct {
 	cancel                     context.CancelFunc
 	hc                         *healthChecker
 	reaperInterval             time.Duration // lifecycle reaper tick; 0 falls back to lbReaperInterval
+	endpointServiceExists      func(ctx context.Context, serviceID string) (bool, error)
 
 	recoveryLBIndexMu sync.Mutex
 	recoveryLBIndex   map[string]*LoadBalancerRecord
@@ -1984,6 +1985,15 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	if deletionProtected(lb) {
 		return nil, awserrors.Errorf(awserrors.ErrorOperationNotPermitted,
 			"Load balancer '%s' cannot be deleted because deletion protection is enabled", lb.LoadBalancerArn)
+	}
+	held, err := s.claimHeld(ctx, lb)
+	if err != nil {
+		slog.ErrorContext(ctx, "DeleteLoadBalancer: failed to read the claiming service", "lbId", lb.LoadBalancerID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	if held {
+		return nil, awserrors.Errorf(awserrors.ErrorELBv2ResourceInUse,
+			"Load balancer '%s' cannot be deleted because it is currently associated with another service", lb.LoadBalancerArn)
 	}
 
 	// Exclude data-path repair before anything touches the VM or its ENIs.

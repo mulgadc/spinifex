@@ -228,12 +228,15 @@ func (l *afterLaunchLauncher) LaunchSystemInstance(in *systeminstance.SystemInst
 	return out, err
 }
 
-// newServiceWithTransport is newTestService with an explicit probe transport
-// and an optional hook that runs once the fake VM has started.
-func newServiceWithTransport(t *testing.T, h *launchHarness, rt http.RoundTripper, afterStart func(*Service, *nats.Conn)) (*Service, *nats.Conn) {
+// newServiceWithTransport is newTestService with an explicit probe transport,
+// an optional hook that runs once the fake VM has started, and deps overrides.
+func newServiceWithTransport(t *testing.T, h *launchHarness, rt http.RoundTripper, afterStart func(*Service, *nats.Conn), opts ...func(*LaunchDeps)) (*Service, *nats.Conn) {
 	t.Helper()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	launch := h.deps()
+	for _, opt := range opts {
+		opt(&launch)
+	}
 	var s *Service
 	if afterStart != nil {
 		launch.Instance = &afterLaunchLauncher{fakeInstanceLauncher: h.launcher, after: func() { afterStart(s, nc) }}
@@ -330,6 +333,63 @@ func TestEnsure_PanicBeforeLaunchReturnsRevertsToAbsent(t *testing.T) {
 	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
 	assert.Equal(t, StateAbsent, desc.Endpoint.State)
+}
+
+func withAttacher(a volumeAttacher) func(*LaunchDeps) {
+	return func(d *LaunchDeps) { d.Attacher = a }
+}
+
+// A later weights attachment failure after a started VM keeps the VM, ENI and
+// every assigned volume, and records them on the STARTING claim.
+func TestEnsure_AttachFailureAfterStartRetainsVMAndRecordsIdentities(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	attacher := &nthFailAttacher{failOn: 2}
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withAttacher(attacher))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	require.Len(t, attacher.attached, 1, "the first member attached before the failure")
+	assertNothingTornDown(t, h)
+	assert.EqualValues(t, 1, h.launcher.launchCount.Load())
+
+	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	got := desc.Endpoint
+	assert.Equal(t, StateStarting, got.State, "no readiness after a failed attachment")
+	assert.Equal(t, "i-1", got.InstanceID)
+	assert.Equal(t, "eni-2", got.ENIID)
+	assert.Empty(t, got.BaseURL)
+	volumes := make([]string, 0, len(got.Members))
+	for _, m := range got.Members {
+		volumes = append(volumes, m.WeightsVolumeID)
+	}
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes, "attached and unattached volumes are recorded")
+}
+
+// A refused identity write after a failed attachment still keeps everything.
+func TestEnsure_AttachFailureWithSupersededClaimKeepsVMAndReplacement(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var replacement EndpointRecord
+	var supersedeErr error
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, func(s *Service, _ *nats.Conn) {
+		replacement, supersedeErr = supersede(t.Context(), s, key)
+	}, withAttacher(&nthFailAttacher{failOn: 2}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	require.NoError(t, supersedeErr)
+
+	assertNothingTornDown(t, h)
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, replacement, got, "the replacement incarnation must not be overwritten")
 }
 
 // supersedingTransport replaces the record on the first readiness probe and

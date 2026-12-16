@@ -108,8 +108,8 @@ type LaunchMemberOutput struct {
 	Family          string
 }
 
-// LaunchOutput reports the serving VM a launch produced: its instance, ENI and private IP, each
-// member's port and weights volume, and an Unwind for a caller that fails after it returned.
+// LaunchOutput reports the serving VM a launch produced: its instance, ENI and private IP, and
+// each member's port and weights volume.
 type LaunchOutput struct {
 	InstanceID string
 	ENIID      string
@@ -122,10 +122,6 @@ type LaunchOutput struct {
 	// WeightsVolumeID mirror for callers that only care about the generative
 	// model (the reaper's Prometheus scrape, the CLI's summary view).
 	PrimaryModelID string
-	// Tears down everything this launch created, for a caller whose readiness
-	// probe times out after it returned. The launch runs it itself on its own
-	// failures, so it is only ever invoked once.
-	Unwind func(context.Context)
 }
 
 // MemberBaseURLs returns every member's own "http://ip:port" base address,
@@ -184,10 +180,9 @@ func nthWeightsDevice(n int) string {
 	return fmt.Sprintf("/dev/sd%c", 'f'+n)
 }
 
-// LaunchServingVM boots one shared self-hosted serving VM for every member in
-// in.Members — a bundle of one is a standalone model launched exactly as
-// before. On any failure every resource this call created is torn down, so a
-// retried Ensure does not accumulate orphan ENIs, volumes and VMs.
+// LaunchServingVM boots one shared serving VM for every member in in.Members.
+// A failure before a successful launch reply removes what this call created. A
+// later failure keeps everything and returns the known inventory with the error.
 func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out *LaunchOutput, err error) {
 	if err := validateLaunchInput(in); err != nil {
 		return nil, err
@@ -226,31 +221,19 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		return nil, err
 	}
 
-	// Unwind in reverse creation order on any failure below. Each step appends
-	// its own undo as soon as the resource exists.
+	// Undo in reverse creation order on a failure before a successful launch
+	// reply. Each step appends its own undo as soon as the resource exists.
 	var rollback []func(context.Context)
-
-	// The VM is torn down first regardless of creation order: the ENI and
-	// weights volume are attached while it runs, and deleting those is
-	// rejected as InUse.
-	var terminateVM func(context.Context) (proceed bool)
-
-	// A context detached from the caller's, so a failure caused by the
-	// caller's own deadline expiring can still clean up.
-	unwind := func(ctx context.Context) {
-		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
-		defer cancel()
-		// Leave the ENIs and volumes alone while the VM may still be running.
-		if terminateVM != nil && !terminateVM(rbCtx) {
+	vmStarted := false
+	defer func() {
+		if err == nil || vmStarted {
 			return
 		}
+		// Detached, so a failure caused by the caller's own deadline can still clean up.
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancel()
 		for _, v := range slices.Backward(rollback) {
 			v(rbCtx)
-		}
-	}
-	defer func() {
-		if err != nil {
-			unwind(ctx)
 		}
 	}()
 
@@ -318,27 +301,30 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		return nil, fmt.Errorf("bedrock: launch serving VM for %s: launcher returned no instance", in.GroupID)
 	}
 	instanceID := sysOut.InstanceID
-	terminateVM = func(ctx context.Context) bool {
-		termErr := deps.Instance.TerminateSystemInstance(instanceID)
-		if termErr != nil && !errors.Is(termErr, systeminstance.ErrSystemInstanceNotFound) {
-			slog.WarnContext(ctx, "bedrock: rollback terminate of failed serving VM failed",
-				"group", in.GroupID, "instanceId", instanceID, "err", termErr)
-		}
-		return !errors.Is(termErr, systeminstance.ErrSystemInstanceOwnershipUnknown) &&
-			!errors.Is(termErr, systeminstance.ErrSystemInstanceNotSystem)
-	}
+	vmStarted = true
 
 	memberOut := make(map[string]LaunchMemberOutput, len(in.Members))
 	primaryModelID := in.Members[0].ModelID
 	for _, m := range in.Members {
+		memberOut[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: volumeIDs[m.ModelID], Family: m.Family}
+		if m.Family == FamilyMeta {
+			primaryModelID = m.ModelID
+		}
+	}
+
+	out = &LaunchOutput{
+		InstanceID:     instanceID,
+		ENIID:          eni.id,
+		PrivateIP:      eni.ip,
+		Members:        memberOut,
+		PrimaryModelID: primaryModelID,
+	}
+
+	for _, m := range in.Members {
 		weightsVolumeID := volumeIDs[m.ModelID]
 		attachedDevice, err := deps.Attacher.AttachVolume(ctx, awsidentifiers.GlobalAccountID, instanceID, weightsVolumeID, devices[m.ModelID])
 		if err != nil {
-			return nil, fmt.Errorf("bedrock: attach weights volume %s to %s: %w", weightsVolumeID, instanceID, err)
-		}
-		memberOut[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: weightsVolumeID, Family: m.Family}
-		if m.Family == FamilyMeta {
-			primaryModelID = m.ModelID
+			return out, fmt.Errorf("bedrock: attach weights volume %s to %s: %w", weightsVolumeID, instanceID, err)
 		}
 		slog.InfoContext(ctx, "bedrock: member weights volume attached",
 			"model", m.ModelID, "instanceId", instanceID, "device", attachedDevice)
@@ -348,14 +334,7 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		"group", in.GroupID, "instanceId", instanceID, "ami", amiID,
 		"eni", eni.id, "eniIp", eni.ip, "members", len(in.Members))
 
-	return &LaunchOutput{
-		InstanceID:     instanceID,
-		ENIID:          eni.id,
-		PrivateIP:      eni.ip,
-		Members:        memberOut,
-		PrimaryModelID: primaryModelID,
-		Unwind:         unwind,
-	}, nil
+	return out, nil
 }
 
 // TerminateServingVM tears down a DRAINING endpoint's VM, ENI and weights

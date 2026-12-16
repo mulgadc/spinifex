@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -327,7 +328,10 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		InstanceType: spec.InstanceType,
 		Members:      members,
 	})
-	if err != nil {
+	if out == nil {
+		if err == nil {
+			err = errors.New("launcher returned no output")
+		}
 		slog.ErrorContext(ctx, "bedrock: launch serving VM failed", "group", spec.GroupID, "err", err)
 		s.abortLaunch(ctx, key, rec.ModelID)
 		return
@@ -351,11 +355,18 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 	}
 
 	// The VM has started: no later failure removes it, its children or its record.
+	launchErr := err
 	rec.Generation++
-	identityRev, err := s.store.CompareAndSet(ctx, key, &rec, claimRev)
-	if err != nil {
+	identityRev, writeErr := s.store.CompareAndSet(ctx, key, &rec, claimRev)
+	if launchErr != nil {
+		slog.ErrorContext(ctx, "bedrock: serving VM launch failed after the VM started; keeping the VM and its resources",
+			"group", spec.GroupID, "instanceId", rec.InstanceID, "eni", rec.ENIID,
+			"weightsVolumes", memberVolumeIDs(rec.Members), "err", launchErr, "identityWriteErr", writeErr)
+		return
+	}
+	if writeErr != nil {
 		slog.ErrorContext(ctx, "bedrock: recording the started serving VM failed; keeping the VM and its resources",
-			"group", spec.GroupID, "instanceId", rec.InstanceID, "eni", rec.ENIID, "err", err)
+			"group", spec.GroupID, "instanceId", rec.InstanceID, "eni", rec.ENIID, "err", writeErr)
 		return
 	}
 
@@ -380,6 +391,16 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		slog.ErrorContext(ctx, "bedrock: CAS write of READY state failed; keeping the started serving VM",
 			"group", spec.GroupID, "instanceId", rec.InstanceID, "err", err)
 	}
+}
+
+// memberVolumeIDs lists the members' weights volumes in a stable order.
+func memberVolumeIDs(members map[string]MemberEndpoint) []string {
+	ids := make([]string, 0, len(members))
+	for _, m := range members {
+		ids = append(ids, m.WeightsVolumeID)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // resolveKey derives the bundle's KV storage key for modelID: the shared

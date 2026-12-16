@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -119,16 +120,49 @@ func TestLaunchServingVM_RollsBackOnVMLaunchFailure(t *testing.T) {
 	assert.NotEmpty(t, h.volumes.deleted)
 }
 
-func TestLaunchServingVM_RollsBackOnAttachFailure(t *testing.T) {
+// nthFailAttacher attaches until its failOn'th call, which fails.
+type nthFailAttacher struct {
+	mu       sync.Mutex
+	failOn   int
+	calls    int
+	attached []string
+}
+
+func (a *nthFailAttacher) AttachVolume(_ context.Context, _, _, volumeID, device string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls++
+	if a.calls == a.failOn {
+		return "", errors.New("no free hot-plug port")
+	}
+	a.attached = append(a.attached, volumeID)
+	return device, nil
+}
+
+// A VM the launcher reported running has run, so a later attachment failure
+// keeps it, its ENI and every weights volume, attached or not yet attached.
+func TestLaunchServingVM_AttachFailureAfterStartRetainsVMAndVolumes(t *testing.T) {
 	h := newLaunchHarness()
-	h.attacher = &fakeAttacher{failErr: errors.New("no free hot-plug port")}
+	attacher := &nthFailAttacher{failOn: 2}
+	deps := h.deps()
+	deps.Attacher = attacher
 
-	_, err := LaunchServingVM(t.Context(), h.deps(), testLaunchInput())
-	require.Error(t, err)
+	out, err := LaunchServingVM(t.Context(), deps, bundleLaunchInput())
+	require.ErrorContains(t, err, "no free hot-plug port")
+	require.NotNil(t, out, "a started VM is reported with its known resources")
+	assert.Equal(t, "i-1", out.InstanceID)
+	assert.Equal(t, "eni-2", out.ENIID)
+	var volumes []string
+	for _, m := range out.Members {
+		volumes = append(volumes, m.WeightsVolumeID)
+	}
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes, "unattached volumes are reported too")
 
-	assert.NotEmpty(t, h.launcher.terminated, "a VM with nothing to serve must not be left running")
-	assert.NotEmpty(t, h.vpc.deleted)
-	assert.NotEmpty(t, h.volumes.deleted)
+	require.Len(t, attacher.attached, 1, "the first member attached before the failure")
+	assert.Empty(t, h.launcher.terminations(), "a started VM must not be terminated")
+	assert.Empty(t, h.vpc.detached)
+	assert.Empty(t, h.vpc.deleted, "its ENI must be kept")
+	assert.Empty(t, h.volumes.deleted, "every weights volume must be kept")
 }
 
 // TestLaunchServingVM_BundleAssignsDeterministicPortsAndDistinctDevices covers

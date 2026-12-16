@@ -327,6 +327,22 @@ func (c *Census) Take(ctx context.Context, accountID string) (Snapshot, error) {
 	return snap, nil
 }
 
+// Sealed reads the account's seal at the stream leader, as Gate.Sealed does.
+func (c *Census) Sealed(ctx context.Context, accountID string) (bool, error) {
+	if c == nil || c.JS == nil || c.Bucket == "" || !validToken(accountID) {
+		return false, fmt.Errorf("%w: no census store", ErrUnknown)
+	}
+	_, err := c.leader(ctx, SealKey(accountID))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, jetstream.ErrMsgNotFound):
+		return false, nil
+	default:
+		return false, fmt.Errorf("%w: %w", ErrUnknown, err)
+	}
+}
+
 // Clear deletes a released admission at its census revision, so a newer
 // write to the key is never removed.
 func (c *Census) Clear(ctx context.Context, a Admission) error {

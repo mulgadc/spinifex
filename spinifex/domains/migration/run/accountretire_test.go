@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
@@ -387,11 +388,19 @@ func TestTheInventoryReportsEachClassAndWritesNothing(t *testing.T) {
 	require.Len(t, c, 4)
 	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassConnection, Remaining: 4, Status: accountlifecyclev1.StatusPresent}, c[migrationv1.ClassConnection])
 	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassAssessment, Remaining: 8, Status: accountlifecyclev1.StatusPresent}, c[migrationv1.ClassAssessment])
-	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 3, Status: accountlifecyclev1.StatusIncomplete,
-		Reasons: []string{accountlifecyclev1.ReasonUnreadableRecord}}, c[migrationv1.ClassMigration], "the migration record is not marked yet")
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 3, Status: accountlifecyclev1.StatusPresent},
+		c[migrationv1.ClassMigration], "a record that is not marked yet is present")
 	assert.Equal(t, 8, c[migrationv1.ClassArtifact].Remaining, "two map pages, three project objects, two results pages and the work directory")
 	assert.True(t, inv.WorkDirPresent)
 	f.untouched(kv, objects)
+
+	// An active account has no seal and no session proof to give.
+	other, err := f.retire.Inventory(t.Context(), otherAccount)
+	require.NoError(t, err)
+	for _, c := range other.Classes {
+		assert.Equal(t, accountlifecyclev1.StatusPresent, c.Status, c.Class)
+	}
+	assert.Empty(t, other.Residue)
 
 	require.True(t, f.run().Clean)
 	assert.True(t, f.inventory().Clean())
@@ -679,4 +688,71 @@ func TestRetireWorkDirRemovesOnlyTheAccountsDirectory(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, otherAccount), filepath.Join(root, testAccount)))
 	require.Error(t, retire(testAccount))
 	assert.True(t, exists(t, filepath.Join(root, otherAccount, "mig-2")))
+}
+
+// Work that appears after the drain reports done holds the whole pass: an
+// admission, a session holder of the seal, or a record without a delete
+// request. Only the drain clears or marks them.
+func TestResidueAfterTheDrainHoldsTheRetirement(t *testing.T) {
+	cases := map[string]struct {
+		add    func(f *retireFixture) string
+		reason string
+	}{
+		"admission": {func(f *retireFixture) string {
+			k := accounttermination.AdmissionKey(testAccount, "node-c", "inst-c", "copy-01")
+			f.put(k, "{}")
+			return k
+		}, BlockDraining},
+		"session holder": {func(f *retireFixture) string {
+			require.NoError(f.h.t, f.h.process("node-c", "inst-c", migrationv1.RoleGateway).Beat(f.h.t.Context()))
+			return accounttermination.PresenceKey("node-c", "inst-c")
+		}, BlockDraining},
+		"unmarked record": {func(f *retireFixture) string {
+			f.h.migration(testAccount, "mig-5", func(m *Migration) { m.CopyState, m.Status = CopyCopied, StatusSucceeded })
+			return migrationKey(testAccount, "mig-5")
+		}, BlockNotMarked},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newRetireFixture(t)
+			f.h.drain()
+			var key string
+			var kv map[string]uint64
+			var objects []string
+			drainDone = func() {
+				key = c.add(f)
+				kv, objects = f.kvState(), f.objectKeys("")
+			}
+			t.Cleanup(func() { drainDone = func() {} })
+			r := f.run()
+			drainDone = func() {}
+			assert.True(t, r.Drain.Done)
+			assert.False(t, r.Clean)
+			assert.Equal(t, c.reason, blocked(r)[key])
+			assert.Zero(t, r.Removed)
+			f.untouched(kv, objects)
+		})
+	}
+}
+
+// With no resource key left, a sealed account is clean only when every
+// present process has dropped its sessions at the current seal.
+func TestASessionHolderKeepsASealedAccountFromClean(t *testing.T) {
+	f := newRetireFixture(t)
+	require.True(t, f.run().Clean)
+
+	g := f.h.process("node-c", "inst-c", migrationv1.RoleGateway)
+	require.NoError(t, g.Beat(t.Context()))
+	c := classes(f.inventory())[migrationv1.ClassMigration]
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 1, Status: accountlifecyclev1.StatusPresent,
+		Reasons: []string{accountlifecyclev1.ReasonDraining}}, c)
+
+	f.h.clock.Advance(2 * time.Minute)
+	c = classes(f.inventory())[migrationv1.ClassMigration]
+	assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status, "a stale process gives no proof")
+	assert.Contains(t, c.Reasons, accountlifecyclev1.ReasonOwnerNotStopped)
+
+	require.NoError(t, g.Beat(t.Context()))
+	f.h.evicted(g)
+	assert.True(t, f.inventory().Clean(), "the process dropped the sessions at the current seal")
 }

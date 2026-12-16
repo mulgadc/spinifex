@@ -64,6 +64,9 @@ type InventoryItem struct {
 	Object bool
 	Record bool
 	Reason string
+	// Unmarked is a valid migration record without a delete request. The
+	// inventory counts it; a retirement does not remove it.
+	Unmarked bool
 }
 
 // AccountInventory is a read-only, validated enumeration of the account's
@@ -73,6 +76,8 @@ type AccountInventory struct {
 	Classes []accountlifecyclev1.ClassReport
 	// WorkDirPresent is true when an owner node holds the work directory.
 	WorkDirPresent bool
+	// Residue names the admissions and session holders that may still write.
+	Residue []string
 }
 
 // Clean is true when every declared class is clean.
@@ -85,14 +90,20 @@ func (inv AccountInventory) Clean() bool {
 	return len(inv.Classes) > 0
 }
 
-// Held is true when an item is invalid or a class could not be read whole.
+// Held is true when an item is invalid or unmarked, a class could not be
+// read whole, or a worker or session may still write.
 func (inv AccountInventory) Held() bool {
 	for _, c := range inv.Classes {
 		if c.Status == accountlifecyclev1.StatusIncomplete {
 			return true
 		}
 	}
-	return false
+	for _, it := range inv.Items {
+		if it.Unmarked {
+			return true
+		}
+	}
+	return len(inv.Residue) > 0
 }
 
 // RetireReport is the result of one retirement pass. Clean is true only when
@@ -138,7 +149,41 @@ func (r *AccountRetire) Inventory(ctx context.Context, accountID string) (Accoun
 		}
 	}
 	r.keys(ctx, accountID, b)
+	r.sessions(ctx, accountID, b)
 	return b.done(), nil
+}
+
+// sessions reads, for a sealed account, the processes that have not shown
+// that they dropped its sessions at the current seal. An active account
+// has no such proof to give.
+func (r *AccountRetire) sessions(ctx context.Context, accountID string, b *inventory) {
+	m := migrationv1.ClassMigration
+	census := r.Drain.Census
+	if census == nil {
+		b.fail(m, accountlifecyclev1.ReasonStoreError)
+		return
+	}
+	sealed, err := census.Sealed(ctx, accountID)
+	if err != nil {
+		b.fail(m, accountlifecyclev1.ReasonStoreError)
+		return
+	}
+	if !sealed {
+		return
+	}
+	snap, err := census.Take(ctx, accountID)
+	if err != nil {
+		b.fail(m, accountlifecyclev1.ReasonStoreError)
+		return
+	}
+	for _, h := range snap.SessionHolders {
+		b.inv.Residue = append(b.inv.Residue, h.Process)
+		b.count(m)
+		b.reason(m, accountlifecyclev1.ReasonDraining)
+		if h.State != accounttermination.AdmissionLive {
+			b.fail(m, accountlifecyclev1.ReasonOwnerNotStopped)
+		}
+	}
 }
 
 // Retire runs one pass. It deletes nothing unless the seal and IAM name the
@@ -160,6 +205,7 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 		rep.Blocked = dr.Blocked
 		return rep, nil
 	}
+	drainDone()
 	inv, err := r.Inventory(ctx, accountID)
 	if err != nil {
 		return RetireReport{}, err
@@ -167,9 +213,15 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 	rep.Inventory = inv
 	if inv.Held() {
 		for _, it := range inv.Items {
-			if it.Reason != "" {
+			switch {
+			case it.Reason != "":
 				rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: it.Reason, Key: it.Key})
+			case it.Unmarked:
+				rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: BlockNotMarked, Key: it.Key})
 			}
+		}
+		for _, k := range inv.Residue {
+			rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: BlockDraining, Key: k})
 		}
 		rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireIncomplete, Key: accountID})
 		return rep, nil
@@ -343,6 +395,7 @@ func (r *AccountRetire) keys(ctx context.Context, accountID string, b *inventory
 		}
 		for _, key := range keys {
 			if f.residue {
+				b.inv.Residue = append(b.inv.Residue, key)
 				b.count(f.class)
 				b.reason(f.class, accountlifecyclev1.ReasonDraining)
 				continue
@@ -359,7 +412,7 @@ func (r *AccountRetire) keys(ctx context.Context, accountID string, b *inventory
 			class, record, err := checkAccountKey(accountID, key, e.Value())
 			switch {
 			case errors.Is(err, errUnmarked):
-				it.Reason = BlockNotMarked
+				it.Class, it.Record, it.Unmarked = migrationv1.ClassMigration, true, true
 			case err != nil:
 				it.Reason = BlockRecordShape
 			default:
@@ -525,6 +578,9 @@ func ownedObject(accountID, key string) bool {
 	}
 	return false
 }
+
+// drainDone runs between a done drain and the inventory. Tests add work there.
+var drainDone = func() {}
 
 // workDirOpened runs between the read of the account directory and its
 // open. Tests replace the directory there.

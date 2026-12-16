@@ -1,3 +1,6 @@
+//test:in-package — the cases drive the package launch harness and fakes and read
+//the private claim store and the eniAcknowledger hook.
+
 package ochre
 
 import (

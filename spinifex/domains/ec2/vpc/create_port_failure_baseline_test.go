@@ -1,3 +1,6 @@
+//test:in-package — the cases read the unexported svc.ipam allocations and the in-package
+//VPC and NATS fixtures beside the create-port path they exercise.
+
 package vpc
 
 import (

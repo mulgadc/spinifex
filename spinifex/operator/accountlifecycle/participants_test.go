@@ -599,6 +599,7 @@ func TestParticipantCleanReplyAfterTheBudgetBlocks(t *testing.T) {
 	assert.False(t, accounts.deleted)
 	assert.Zero(t, reaper.deletesAttempted)
 	assert.Equal(t, 1, p.commands)
+	assert.Zero(t, p.inventories, "no read starts once the budget is spent")
 	assert.False(t, result.Participants[0].Clean)
 	assert.Equal(t, "drain-budget-exhausted", result.Participants[0].Reason)
 }
@@ -609,12 +610,14 @@ type slowAccounts struct {
 	*fakeAccounts
 
 	armed bool
+	reads int
 	clock *fakeTime
 	cost  time.Duration
 }
 
 func (s *slowAccounts) GetAccount(id string) (*Account, error) {
 	if s.armed {
+		s.reads++
 		s.clock.now = s.clock.now.Add(s.cost)
 	}
 	return s.fakeAccounts.GetAccount(id)
@@ -649,7 +652,7 @@ func TestParticipantCancelledDuringAPass(t *testing.T) {
 	result, err := e.Teardown(ctx, request())
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, 1, p.commands)
-	assert.Equal(t, 1, p.inventories, "the read in the cancelled pass, and no final read")
+	assert.Zero(t, p.inventories, "no read starts after the cancellation")
 	assert.Zero(t, reaper.deletesAttempted)
 	assert.False(t, accounts.deleted)
 	assert.False(t, result.Participants[0].Clean)
@@ -697,4 +700,30 @@ func TestParticipantMissingClientOrReplyBlocks(t *testing.T) {
 			assert.False(t, inv.Participants[0].Clean)
 		})
 	}
+}
+
+// A wait that ends on the budget starts no further fence lookup or call.
+func TestParticipantWaitThatSpendsTheBudgetStartsNoFenceLookup(t *testing.T) {
+	slow := &slowAccounts{fakeAccounts: newFakeAccounts()}
+	p := &fakeParticipant{}
+	e, clock := participantEngine(t, slow, p)
+	slow.clock = clock
+	e.Timeouts.DrainPoll = 60 * time.Second
+	e.OnQuiesced = func(context.Context, operatorv1.IAMQuiescence) { slow.armed = true }
+
+	_, err := e.Teardown(t.Context(), request())
+	require.ErrorIs(t, err, ErrParticipantBlocked)
+	assert.Equal(t, 2, p.commands, "passes at 0s and 60s; the second wait ends on the budget")
+	assert.Equal(t, 2, slow.reads, "one fence lookup per pass and none after the budget")
+}
+
+// The final read and the inventory start no call on a cancelled context.
+func TestParticipantReadStartsNoCallWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	p := &fakeParticipant{cleanAfter: -1}
+	res := readParticipant(ctx, Participant{Declaration: testDeclaration(), Client: p}, testAccountID, "op-1")
+	assert.False(t, res.Clean)
+	assert.Equal(t, "cancelled", res.Reason)
+	assert.Zero(t, p.inventories)
 }

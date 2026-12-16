@@ -173,6 +173,10 @@ func readParticipant(ctx context.Context, p Participant, accountID, correlationR
 		res.Reason = "participant-uncomposed"
 		return res
 	}
+	if ctx.Err() != nil {
+		res.Reason = "cancelled"
+		return res
+	}
 	reply, err := p.Client.Inventory(ctx, accountlifecyclev1.InventoryRequest{AccountID: accountID, CorrelationRef: correlationRef})
 	if err != nil {
 		res.Reason = "inventory-unanswered"
@@ -233,6 +237,12 @@ func (e *Engine) runParticipant(ctx context.Context, p Participant, req Request)
 		return res, nil
 	}
 	for pass := 1; ; pass++ {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		if !now().Before(deadline) {
+			return exhausted()
+		}
 		if err := e.holdsFence(ctx, req); err != nil {
 			return res, err
 		}
@@ -244,7 +254,7 @@ func (e *Engine) runParticipant(ctx context.Context, p Participant, req Request)
 			return exhausted()
 		}
 		passCtx, cancel := context.WithTimeout(ctx, remaining)
-		res = e.participantPass(passCtx, p, req)
+		res = e.participantPass(passCtx, p, req, func() bool { return now().Before(deadline) })
 		cancel()
 		res.Passes = pass
 		if err := ctx.Err(); err != nil {
@@ -265,11 +275,15 @@ func (e *Engine) runParticipant(ctx context.Context, p Participant, req Request)
 
 // participantPass sends the command once and then reads the inventory. A
 // command reply with an incomplete class or a blocked item is never clean,
-// whatever the inventory then reads.
-func (e *Engine) participantPass(ctx context.Context, p Participant, req Request) ParticipantResult {
+// whatever the inventory then reads. inBudget gates each call of the pass.
+func (e *Engine) participantPass(ctx context.Context, p Participant, req Request, inBudget func() bool) ParticipantResult {
 	res := ParticipantResult{Participant: p.Declaration.Name}
 	if p.Client == nil {
 		res.Reason = "participant-uncomposed"
+		return res
+	}
+	if reason := callBlocked(ctx, inBudget); reason != "" {
+		res.Reason = reason
 		return res
 	}
 	reply, err := p.Client.Terminate(ctx, accountlifecyclev1.TerminateRequest{
@@ -290,6 +304,10 @@ func (e *Engine) participantPass(ctx context.Context, p Participant, req Request
 	}
 	if reason != "" {
 		res.Reason = reason
+		return res
+	}
+	if reason := callBlocked(ctx, inBudget); reason != "" {
+		res.Reason, res.Blocked = reason, reply.Blocked
 		return res
 	}
 	read := readParticipant(ctx, p, req.AccountID, req.OperationID)
@@ -348,6 +366,17 @@ func (e *Engine) inventoryParticipants(ctx context.Context, accountID string) []
 		out = append(out, readParticipant(ctx, p, accountID, ""))
 	}
 	return out
+}
+
+// callBlocked names why no further call of a pass may start, or is empty.
+func callBlocked(ctx context.Context, inBudget func() bool) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || !inBudget() {
+		return "drain-budget-exhausted"
+	}
+	if ctx.Err() != nil {
+		return "cancelled"
+	}
+	return ""
 }
 
 func describeBlocked(res ParticipantResult) string {

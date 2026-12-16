@@ -42,6 +42,8 @@ func setupNATSELBv2Test(t *testing.T) (ELBv2Service, *ELBv2ServiceImpl) {
 		"elbv2.CreateListener":        func(msg *nats.Msg) { handleNATSMsg(msg, backend.CreateListener) },
 		"elbv2.DeleteListener":        func(msg *nats.Msg) { handleNATSMsg(msg, backend.DeleteListener) },
 		"elbv2.ModifyListener":        func(msg *nats.Msg) { handleNATSMsg(msg, backend.ModifyListener) },
+		"elbv2.ModifyListenerAttributes":   func(msg *nats.Msg) { handleNATSMsg(msg, backend.ModifyListenerAttributes) },
+		"elbv2.DescribeListenerAttributes": func(msg *nats.Msg) { handleNATSMsg(msg, backend.DescribeListenerAttributes) },
 		"elbv2.DescribeListeners":     func(msg *nats.Msg) { handleNATSMsg(msg, backend.DescribeListeners) },
 		"elbv2.CreateRule":            func(msg *nats.Msg) { handleNATSMsg(msg, backend.CreateRule) },
 		"elbv2.DescribeRules":         func(msg *nats.Msg) { handleNATSMsg(msg, backend.DescribeRules) },

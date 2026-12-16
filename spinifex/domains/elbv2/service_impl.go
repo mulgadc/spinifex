@@ -683,6 +683,9 @@ func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalan
 	if lb.InstanceID == "" {
 		return nil
 	}
+	if lb.Type == LoadBalancerTypeGateway {
+		return s.storeGatewayConfig(ctx, lb)
+	}
 
 	listeners, err := s.store.ListListenersByLB(ctx, lb.LoadBalancerArn)
 	if err != nil {
@@ -1207,6 +1210,14 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 		}); err != nil {
 			slog.ErrorContext(ctx, "LBAgentHeartbeat: failed to persist LB", "lbId", lbID, "err", err)
 			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+
+	// A gateway node converges here: GENEVE target changes do not render on
+	// the request path, so each heartbeat renders and stores only on change.
+	if lb.Type == LoadBalancerTypeGateway && lb.State == StateActive && !activationLost {
+		if err := s.storeGatewayConfig(ctx, lb); err != nil {
+			slog.ErrorContext(ctx, "LBAgentHeartbeat: failed to converge gateway config", "lbId", lbID, "err", err)
 		}
 	}
 

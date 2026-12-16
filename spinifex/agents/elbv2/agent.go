@@ -70,6 +70,7 @@ const (
 const (
 	EngineHAProxy = "haproxy"
 	EngineNginx   = "nginx"
+	EngineGWLB    = "gwlb"
 )
 
 // Agent manages HAProxy configuration inside an LB VM by polling the gateway.

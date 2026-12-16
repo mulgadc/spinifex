@@ -1202,6 +1202,8 @@ func (d *Daemon) subscribeAll() error {
 			natsSub{"elbv2.DescribeTargetGroupAttributes", handleNATSRequest(d.node, d.elbv2Service.DescribeTargetGroupAttributes), "spinifex-workers"},
 			natsSub{"elbv2.ModifyLoadBalancerAttributes", handleNATSRequest(d.node, d.elbv2Service.ModifyLoadBalancerAttributes), "spinifex-workers"},
 			natsSub{"elbv2.DescribeLoadBalancerAttributes", handleNATSRequest(d.node, d.elbv2Service.DescribeLoadBalancerAttributes), "spinifex-workers"},
+			natsSub{"elbv2.ModifyListenerAttributes", handleNATSRequest(d.node, d.elbv2Service.ModifyListenerAttributes), "spinifex-workers"},
+			natsSub{"elbv2.DescribeListenerAttributes", handleNATSRequest(d.node, d.elbv2Service.DescribeListenerAttributes), "spinifex-workers"},
 			natsSub{"elbv2.SetSecurityGroups", handleNATSRequest(d.node, d.elbv2Service.SetSecurityGroups), "spinifex-workers"},
 			natsSub{"elbv2.SetIpAddressType", handleNATSRequest(d.node, d.elbv2Service.SetIpAddressType), "spinifex-workers"},
 			natsSub{"elbv2.SetSubnets", handleNATSRequest(d.node, d.elbv2Service.SetSubnets), "spinifex-workers"},

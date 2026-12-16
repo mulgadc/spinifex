@@ -59,6 +59,7 @@ const (
 	// run from the GetLBConfig response.
 	EngineHAProxy = "haproxy"
 	EngineNginx   = "nginx"
+	EngineGWLB    = "gwlb"
 
 	// DefaultSslPolicy is applied to a secure listener when the caller does
 	// not specify an SslPolicy.
@@ -285,6 +286,9 @@ type ListenerRecord struct {
 	// listeners. SslPolicy is the negotiated policy name.
 	Certificates []ListenerCertificate `json:"certificates,omitempty"`
 	SslPolicy    string                `json:"ssl_policy,omitempty"`
+
+	// Attributes holds the listener attributes set by ModifyListenerAttributes.
+	Attributes map[string]string `json:"attributes,omitempty"`
 
 	Tags map[string]string `json:"tags,omitempty"`
 }

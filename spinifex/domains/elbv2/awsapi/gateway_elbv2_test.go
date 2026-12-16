@@ -255,21 +255,21 @@ func TestDescribeListenerAttributes_EmptyArn(t *testing.T) {
 }
 
 func TestModifyListenerAttributes_NilInput(t *testing.T) {
-	_, err := ModifyListenerAttributes(nil, "123456789012")
+	_, err := ModifyListenerAttributes(context.Background(), nil, nil, "123456789012")
 	assert.EqualError(t, err, awserrors.ErrorInvalidParameterValue)
 }
 
 func TestModifyListenerAttributes_MissingArn(t *testing.T) {
-	_, err := ModifyListenerAttributes(&ModifyListenerAttributesInput{}, "123456789012")
+	_, err := ModifyListenerAttributes(context.Background(), &ModifyListenerAttributesInput{}, nil, "123456789012")
 	assert.EqualError(t, err, awserrors.ErrorMissingParameter)
 }
 
 func TestModifyListenerAttributes_EchoesAttributes(t *testing.T) {
 	attrs := []ListenerAttribute{{Key: aws.String("k"), Value: aws.String("v")}}
-	out, err := ModifyListenerAttributes(&ModifyListenerAttributesInput{
+	out, err := ModifyListenerAttributes(context.Background(), &ModifyListenerAttributesInput{
 		ListenerArn: aws.String("arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/lb/abc/def"),
 		Attributes:  attrs,
-	}, "123456789012")
+	}, nil, "123456789012")
 	assert.NoError(t, err)
 	assert.Equal(t, attrs, out.Attributes)
 }

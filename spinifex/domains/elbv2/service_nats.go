@@ -129,6 +129,14 @@ func (s *NATSELBv2Service) ModifyLoadBalancerAttributes(ctx context.Context, inp
 	return natsmsg.NATSRequest[elbv2.ModifyLoadBalancerAttributesOutput](ctx, s.natsConn, "elbv2.ModifyLoadBalancerAttributes", input, defaultTimeout, accountID)
 }
 
+func (s *NATSELBv2Service) ModifyListenerAttributes(ctx context.Context, input *ModifyListenerAttributesInput, accountID string) (*ModifyListenerAttributesOutput, error) {
+	return natsmsg.NATSRequest[ModifyListenerAttributesOutput](ctx, s.natsConn, "elbv2.ModifyListenerAttributes", input, defaultTimeout, accountID)
+}
+
+func (s *NATSELBv2Service) DescribeListenerAttributes(ctx context.Context, input *DescribeListenerAttributesInput, accountID string) (*DescribeListenerAttributesOutput, error) {
+	return natsmsg.NATSRequest[DescribeListenerAttributesOutput](ctx, s.natsConn, "elbv2.DescribeListenerAttributes", input, defaultTimeout, accountID)
+}
+
 func (s *NATSELBv2Service) DescribeLoadBalancerAttributes(ctx context.Context, input *elbv2.DescribeLoadBalancerAttributesInput, accountID string) (*elbv2.DescribeLoadBalancerAttributesOutput, error) {
 	return natsmsg.NATSRequest[elbv2.DescribeLoadBalancerAttributesOutput](ctx, s.natsConn, "elbv2.DescribeLoadBalancerAttributes", input, defaultTimeout, accountID)
 }

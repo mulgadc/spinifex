@@ -157,6 +157,9 @@ func (d Deps) serve(w http.ResponseWriter, inv dispatch.Invocation) error {
 		}
 	case "GetEventSourceMapping", "DeleteEventSourceMapping":
 		resource = mappingARN(inv.Region, inv.AccountID, params[0])
+	case "UpdateEventSourceMapping":
+		c.MappingEnabled, decodeErr = decodeMappingUpdate(body)
+		resource = mappingARN(inv.Region, inv.AccountID, params[0])
 	case "ListFunctions":
 		if c.Query, err = url.ParseQuery(r.URL.RawQuery); err != nil {
 			return invalid("The request query string could not be parsed.")

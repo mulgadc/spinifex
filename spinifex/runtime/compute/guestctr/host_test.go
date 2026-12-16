@@ -744,8 +744,10 @@ func TestDelegateCgroup_RootWithoutAControllerFailsBeforeTheGuestCgroup(t *testi
 	dir := filepath.Join(f.env.cgroupParent, "i-test")
 
 	err := f.env.delegateCgroup(dir, 100000)
-	if !errors.Is(err, unix.ENOENT) || !strings.Contains(err.Error(), f.cgroupRoot()) {
-		t.Fatalf("err = %v, want ENOENT naming the root %s", err, f.cgroupRoot())
+	rootFile := filepath.Join(f.cgroupRoot(), "cgroup.subtree_control")
+	var pe *os.PathError
+	if !errors.As(err, &pe) || pe.Path != rootFile || !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("err = %v, want ENOENT from %s", err, rootFile)
 	}
 	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
 		t.Errorf("guest cgroup exists after a failed root write: %v", statErr)

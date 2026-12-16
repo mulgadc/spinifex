@@ -1,6 +1,7 @@
 package capability
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -103,6 +104,19 @@ func TestAProcessThatCannotProveCapabilityKeepsTheGateClosed(t *testing.T) {
 			r.Node = "node-9"
 			rawResponder(t, nc, migrationv1.RoleDaemon, "node-2", "node-2", r)
 		}, ReasonWrongIdentity},
+		"valid reply then a second claiming another node": {func(t *testing.T, nc *nats.Conn) {
+			sub, err := nc.Subscribe(migrationv1.CapabilitySubject(migrationv1.RoleDaemon, "node-2"), func(msg *nats.Msg) {
+				data, _ := json.Marshal(good)
+				for _, node := range []string{"node-2", "node-9"} {
+					out := nats.NewMsg(msg.Reply)
+					out.Data = data
+					out.Header.Set(natsmsg.NodeIDHeader, node)
+					_ = nc.PublishMsg(out)
+				}
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sub.Unsubscribe() })
+		}, ReasonDuplicate},
 		"no identity header": {func(t *testing.T, nc *nats.Conn) {
 			rawResponder(t, nc, migrationv1.RoleDaemon, "node-2", "", good)
 		}, ReasonWrongIdentity},
@@ -215,4 +229,53 @@ func TestWiringNamesEveryCheckTheRoleLacks(t *testing.T) {
 	assert.Equal(t, []string{migrationv1.MissingParticipantComposition},
 		Wiring{AdmissionSeal: yes, ParticipantRoutes: yes, CleanupLoop: yes, Owner: yes}.Missing(migrationv1.RoleGateway),
 		"a daemon's checks do not satisfy a gateway")
+}
+
+// A probe cancelled while it waits fails closed even when the reply arrives.
+func TestACancelledProbeIsNeverReady(t *testing.T) {
+	_, nc := testutil.StartTestNATS(t)
+	serve(t, nc, migrationv1.RoleGateway, "node-1", ready)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	sub, err := Serve(nc, migrationv1.RoleDaemon, "node-1", func() []string {
+		cancel()
+		return nil
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+
+	p := testProbe(nc, Roster{Gateways: []string{"node-1"}, Daemons: []string{"node-1"}})
+	report := p.Check(ctx, "")
+	assert.False(t, report.Ready)
+	assert.Equal(t, ReasonCancelled, reasons(report)["daemon/node-1"])
+
+	report = p.Check(ctx, "")
+	assert.Equal(t, map[string]string{"awsgw/node-1": ReasonCancelled, "daemon/node-1": ReasonCancelled}, reasons(report))
+}
+
+// A reply carrying another probe's correlation is not this probe's answer.
+func TestAReplyForAnotherProbeIsNeverReady(t *testing.T) {
+	_, nc := testutil.StartTestNATS(t)
+	serve(t, nc, migrationv1.RoleGateway, "node-1", ready)
+	rawResponder(t, nc, migrationv1.RoleDaemon, "node-1", "node-1", migrationv1.CapabilityReply{
+		Node: "node-1", Role: migrationv1.RoleDaemon, ContractVersion: migrationv1.CapabilityContractVersion, CorrelationRef: "other",
+	})
+	p := testProbe(nc, Roster{Gateways: []string{"node-1"}, Daemons: []string{"node-1"}})
+	report := p.Check(t.Context(), "r-1")
+	assert.False(t, report.Ready)
+	assert.Equal(t, map[string]string{"awsgw/node-1": "", "daemon/node-1": ReasonCorrelation}, reasons(report))
+	require.ErrorContains(t, p.Gate(t.Context()), ErrNotReady.Error(), "the gate asks with its own correlation")
+}
+
+// A grace window that cannot settle inside the deadline leaves a late
+// duplicate unseen, so the probe fails closed.
+func TestAnUnsettledGraceWindowIsNeverReady(t *testing.T) {
+	_, nc := testutil.StartTestNATS(t)
+	serve(t, nc, migrationv1.RoleGateway, "node-1", ready)
+	serve(t, nc, migrationv1.RoleDaemon, "node-1", ready)
+	p := &Probe{NC: nc, Roster: Roster{Gateways: []string{"node-1"}, Daemons: []string{"node-1"}},
+		Wait: 200 * time.Millisecond, Grace: time.Second}
+	report := p.Check(t.Context(), "")
+	assert.False(t, report.Ready)
+	assert.Equal(t, map[string]string{"awsgw/node-1": ReasonUnsettled, "daemon/node-1": ReasonUnsettled}, reasons(report))
 }

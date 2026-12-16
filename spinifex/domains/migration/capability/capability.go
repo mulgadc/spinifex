@@ -5,6 +5,8 @@ package capability
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -39,6 +41,9 @@ const (
 	ReasonTransport     = "transport"
 	ReasonInvalidNodeID = "invalid-node-id"
 	ReasonRosterUnknown = "configured-node-set-unknown"
+	ReasonCancelled     = "cancelled"
+	ReasonUnsettled     = "unsettled"
+	ReasonCorrelation   = "wrong-correlation"
 )
 
 // Roster is the configured process set: the nodes that run awsgw and the
@@ -94,8 +99,12 @@ func (p *Probe) Check(ctx context.Context, correlationRef string) Report {
 		wait = min(wait, time.Until(deadline))
 	}
 	if ctx.Err() != nil || wait <= 0 || p.NC == nil {
+		reason := ReasonNoReply
+		if ctx.Err() != nil {
+			reason = ReasonCancelled
+		}
 		for i := range targets {
-			targets[i].Reason = ReasonNoReply
+			targets[i].Reason = reason
 		}
 		return Report{Processes: targets}
 	}
@@ -114,7 +123,8 @@ func (p *Probe) Check(ctx context.Context, correlationRef string) Report {
 }
 
 // checkOne is ready only when exactly one identified, decodable reply of the
-// current version arrived from the node and role asked, with nothing missing.
+// current version arrived from the node and role asked, the grace window for
+// a duplicate settled inside the deadline, and nothing is missing.
 func (p *Probe) checkOne(ctx context.Context, t Process, correlationRef string, wait time.Duration) Process {
 	if !migrationv1.ValidCapabilityNode(t.Node) {
 		t.Reason = ReasonInvalidNodeID
@@ -131,7 +141,9 @@ func (p *Probe) checkOne(ctx context.Context, t Process, correlationRef string, 
 	switch {
 	case err != nil:
 		t.Reason = ReasonTransport
-	case sum.CapHit, len(sum.ConflictNodes) > 0, sum.DuplicateFrames > 0:
+	case ctx.Err() != nil:
+		t.Reason = ReasonCancelled
+	case sum.CapHit, len(sum.ConflictNodes) > 0, sum.DuplicateFrames > 0, sum.Received > 1, len(sum.Responders) > 1, len(frames) > 1:
 		t.Reason = ReasonDuplicate
 	case sum.Unidentified > 0:
 		t.Reason = ReasonWrongIdentity
@@ -141,6 +153,8 @@ func (p *Probe) checkOne(ctx context.Context, t Process, correlationRef string, 
 		t.Reason = ReasonNoReply
 	case frames[0].NodeID != t.Node:
 		t.Reason = ReasonWrongIdentity
+	case !sum.SettledEarly:
+		t.Reason = ReasonUnsettled
 	}
 	if t.Reason != "" {
 		return t
@@ -155,6 +169,8 @@ func (p *Probe) checkOne(ctx context.Context, t Process, correlationRef string, 
 		t.Reason = ReasonWrongRole
 	case reply.ContractVersion < migrationv1.CapabilityContractVersion:
 		t.Reason = ReasonOldVersion
+	case correlationRef != "" && reply.CorrelationRef != correlationRef:
+		t.Reason = ReasonCorrelation
 	case len(reply.Missing) > 0:
 		for _, m := range reply.Missing {
 			if !migrationv1.ValidMissing(m) {
@@ -173,13 +189,21 @@ var ErrNotReady = errors.New("AWS migration is not ready on this cluster")
 // Gate refuses with a retryable ServiceUnavailable unless every configured
 // process is ready now. The refusal names no node; the log names each.
 func (p *Probe) Gate(ctx context.Context) error {
-	report := p.Check(ctx, "")
+	report := p.Check(ctx, correlationRef())
 	if report.Ready {
 		return nil
 	}
 	slog.WarnContext(ctx, "AWS migration refused: cluster capability incomplete", "processes", Describe(report))
 	return awserrors.WithRetryAfter(
 		awserrors.Errorf(awserrors.ErrorServiceUnavailable, "%s", ErrNotReady.Error()), 5*time.Second)
+}
+
+// correlationRef ties each reply to this probe, so a reply to another probe
+// is never read as this one's.
+func correlationRef() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // Describe names each process that is not ready as role/node=reason.

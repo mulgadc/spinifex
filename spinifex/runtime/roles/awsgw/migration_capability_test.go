@@ -2,10 +2,13 @@ package awsgw
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 )
 
 const migrationTestAccount = "123456789012"
@@ -30,6 +34,7 @@ type migrationCluster struct {
 	nc   *nats.Conn
 	deps migrationawsapi.Deps
 	app  http.Handler
+	jobs *countingJobs
 }
 
 func newMigrationCluster(t *testing.T) *migrationCluster {
@@ -55,11 +60,17 @@ func (c *migrationCluster) serve(t *testing.T, role, node string, missing ...str
 
 func (c *migrationCluster) createConnection(t *testing.T) (int, string) {
 	t.Helper()
-	body := []byte(`{"Name":"aws-account"}`)
+	return c.call(t, "CreateConnection", `{"Name":"aws-account"}`)
+}
+
+// call sends one signed migration action through the composed gateway.
+func (c *migrationCluster) call(t *testing.T, action, payload string) (int, string) {
+	t.Helper()
+	body := []byte(payload)
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
 	req.Host = "localhost:9999"
 	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-	req.Header.Set("X-Amz-Target", "SpinifexMigration.CreateConnection")
+	req.Header.Set("X-Amz-Target", "SpinifexMigration."+action)
 	gwfix.SignRequestAs(t, req, body, gwfix.AccessKey, gwfix.SecretKey, migrationawsapi.ServiceName, time.Now().UTC())
 	w := httptest.NewRecorder()
 	c.app.ServeHTTP(w, req)
@@ -174,9 +185,10 @@ func TestMigrationSignedDispatchFollowsADaemonThatStopsAndRestarts(t *testing.T)
 
 // The live gateway responder claims only what this build installs: no seal
 // and no participant composition yet, so the real gate stays closed even with
-// every daemon ready.
+// every daemon ready and both migration services installed.
 func TestMigrationLiveGatewayResponderKeepsTheGateClosed(t *testing.T) {
 	c := newMigrationCluster(t)
+	c.installJobs(t)
 	sub, err := capability.Serve(c.nc, migrationv1.RoleGateway, "node-1",
 		migrationGatewayWiring(true, c.deps).For(migrationv1.RoleGateway))
 	require.NoError(t, err)
@@ -184,12 +196,111 @@ func TestMigrationLiveGatewayResponderKeepsTheGateClosed(t *testing.T) {
 	c.serve(t, migrationv1.RoleDaemon, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-2")
 	c.assertRefusedAtGate(t, 0)
+	assert.Zero(t, c.jobs.starts())
+}
 
+// An enabled gateway proves owner wiring only with both the connection and
+// the job service; a disabled one owns no migration state.
+func TestMigrationGatewayOwnerWiringNeedsBothServices(t *testing.T) {
 	gw := []string{migrationv1.MissingAdmissionSeal, migrationv1.MissingParticipantComposition}
-	assert.Equal(t, gw, migrationGatewayWiring(true, c.deps).Missing(migrationv1.RoleGateway))
-	assert.Equal(t, gw, migrationGatewayWiring(false, migrationawsapi.Deps{}).Missing(migrationv1.RoleGateway),
-		"a disabled gateway owns no migration state")
-	assert.Equal(t, append(gw, migrationv1.MissingOwnerWiring),
-		migrationGatewayWiring(true, migrationawsapi.Deps{}).Missing(migrationv1.RoleGateway),
-		"an enabled gateway without its store lacks owner wiring")
+	owner := append(slices.Clone(gw), migrationv1.MissingOwnerWiring)
+	conns := newMigrationCluster(t).deps.Connections
+	for name, tc := range map[string]struct {
+		enabled bool
+		deps    migrationawsapi.Deps
+		want    []string
+	}{
+		"disabled":                    {false, migrationawsapi.Deps{}, gw},
+		"enabled without services":    {true, migrationawsapi.Deps{}, owner},
+		"enabled with connections only": {true, migrationawsapi.Deps{Connections: conns}, owner},
+		"enabled with jobs only":      {true, migrationawsapi.Deps{Jobs: &countingJobs{}}, owner},
+		"enabled with both":           {true, migrationawsapi.Deps{Connections: conns, Jobs: &countingJobs{}}, gw},
+	} {
+		assert.Equal(t, tc.want, migrationGatewayWiring(tc.enabled, tc.deps).Missing(migrationv1.RoleGateway), name)
+	}
+}
+
+// countingJobs is a job service that counts each admitted start.
+type countingJobs struct {
+	migrationawsapi.Jobs
+	mu          sync.Mutex
+	assessments int
+	migrations  int
+}
+
+func (j *countingJobs) StartAssessment(context.Context, run.Principal, string, string, string) (string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.assessments++
+	return "asmt-1", nil
+}
+
+func (j *countingJobs) StartMigration(context.Context, run.Principal, string, string) (string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.migrations++
+	return "mig-1", nil
+}
+
+func (j *countingJobs) starts() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.assessments + j.migrations
+}
+
+// installJobs gives the gateway a job service, keeping the readiness check
+// migrationSetup installed.
+func (c *migrationCluster) installJobs(t *testing.T) {
+	t.Helper()
+	c.jobs = &countingJobs{}
+	c.deps.Jobs = c.jobs
+	c.app = defaultGateway(t, migrationawsapi.NewRegistration(c.deps))
+}
+
+var migrationJobStarts = map[string]string{
+	"StartAssessment": `{"ConnectionId":"conn-1"}`,
+	"StartMigration":  `{"AssessmentId":"asmt-1"}`,
+}
+
+// With jobs installed and every process ready, each job start is admitted.
+func TestMigrationSignedDispatchAdmitsJobStartsWhenEveryProcessIsReady(t *testing.T) {
+	c := newMigrationCluster(t)
+	c.installJobs(t)
+	c.serve(t, migrationv1.RoleGateway, "node-1")
+	c.serve(t, migrationv1.RoleDaemon, "node-1")
+	c.serve(t, migrationv1.RoleDaemon, "node-2")
+	for action, body := range migrationJobStarts {
+		code, out := c.call(t, action, body)
+		require.Equal(t, http.StatusOK, code, action+": "+out)
+	}
+	assert.Equal(t, 1, c.jobs.assessments)
+	assert.Equal(t, 1, c.jobs.migrations)
+}
+
+// With jobs installed, so no missing job service can refuse first, one
+// process that is not ready refuses each job start at the readiness gate.
+func TestMigrationSignedDispatchRefusesJobStartsAtTheGate(t *testing.T) {
+	for name, setup := range map[string]func(t *testing.T, c *migrationCluster){
+		"gateway lacks the seal": func(t *testing.T, c *migrationCluster) {
+			c.serve(t, migrationv1.RoleGateway, "node-1", migrationv1.MissingAdmissionSeal)
+			c.serve(t, migrationv1.RoleDaemon, "node-1")
+			c.serve(t, migrationv1.RoleDaemon, "node-2")
+		},
+		"daemon does not answer": func(t *testing.T, c *migrationCluster) {
+			c.serve(t, migrationv1.RoleGateway, "node-1")
+			c.serve(t, migrationv1.RoleDaemon, "node-1")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newMigrationCluster(t)
+			c.installJobs(t)
+			setup(t, c)
+			for action, body := range migrationJobStarts {
+				code, out := c.call(t, action, body)
+				assert.Equal(t, http.StatusServiceUnavailable, code, action+": "+out)
+				assert.Contains(t, out, capability.ErrNotReady.Error(), action)
+			}
+			assert.Zero(t, c.jobs.starts(), "a refused job start reached the job service")
+		})
+	}
 }

@@ -1,11 +1,13 @@
 package daemon
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
@@ -84,4 +86,23 @@ func TestMigrationCopyDisabledLeavesExecutorUnmarked(t *testing.T) {
 	d := migrationTestDaemon(t, nc, "node-1", false)
 	assert.False(t, d.startMigrationCopy())
 	assert.False(t, d.migrationCopyRunning.Load())
+}
+
+// A daemon whose migration setting is unknown never proves owner wiring.
+func TestMigrationCapabilityUnknownConfigLacksOwnerWiring(t *testing.T) {
+	t.Parallel()
+	owner := func(d *Daemon) bool {
+		return slices.Contains(d.migrationWiring().Missing(migrationv1.RoleDaemon), migrationv1.MissingOwnerWiring)
+	}
+	d := &Daemon{node: "node-1"}
+	assert.True(t, owner(d), "nil config")
+	d.migrationCopyRunning.Store(true)
+	assert.True(t, owner(d), "nil config with a running executor")
+
+	d = &Daemon{node: "node-1", config: &config.Config{}}
+	assert.False(t, owner(d), "disabled")
+	d.config.Migration.Enabled = true
+	assert.True(t, owner(d), "enabled, executor not running")
+	d.migrationCopyRunning.Store(true)
+	assert.False(t, owner(d), "enabled, executor running")
 }

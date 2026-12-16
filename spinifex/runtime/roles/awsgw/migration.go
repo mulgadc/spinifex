@@ -64,9 +64,9 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 }
 
 // migrationGatewayWiring is what this gateway has installed for migration. A
-// disabled gateway owns no migration state; an enabled one needs its store.
+// disabled gateway owns no migration state; an enabled one needs both services.
 func migrationGatewayWiring(enabled bool, deps migrationawsapi.Deps) capability.Wiring {
-	return capability.Wiring{Owner: func() bool { return !enabled || deps.Connections != nil }}
+	return capability.Wiring{Owner: func() bool { return !enabled || (deps.Connections != nil && deps.Jobs != nil) }}
 }
 
 // migrationRegistration serves the connection actions. A gateway that cannot

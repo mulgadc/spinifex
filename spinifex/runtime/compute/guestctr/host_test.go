@@ -50,6 +50,13 @@ func newFakeHost(t *testing.T) *fakeHost {
 	if err := os.WriteFile(filepath.Join(cgroup, "cgroup.subtree_control"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The cgroup root as on a freshly booted host: systemd enables only cpu,
+	// memory and pids for its children.
+	for name, v := range map[string]string{"cgroup.controllers": allControllers, "cgroup.subtree_control": "cpu memory pids"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	nbdDir := t.TempDir()
 
 	f.env = hostEnv{
@@ -69,6 +76,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 			f.calls = append(f.calls, fmt.Sprintf("chown %s %d:%d", path, uid, gid))
 			return nil
 		},
+		writeCgroup: f.writeCgroup,
 		spawnNSHolder: func(uint32) (int, func(), error) {
 			return 4242, func() { f.holderOff = true }, nil
 		},
@@ -78,6 +86,40 @@ func newFakeHost(t *testing.T) *fakeHost {
 	}
 	f.writeMountInfo()
 	return f
+}
+
+const allControllers = "cpuset cpu io memory hugetlb pids rdma misc"
+
+// writeCgroup applies the kernel rule for cgroup.subtree_control: a write of
+// +X fails with ENOENT unless the cgroup itself has X available.
+func (f *fakeHost) writeCgroup(path, value string) error {
+	dir := filepath.Dir(path)
+	available := readFields(f.t, filepath.Join(filepath.Dir(dir), "cgroup.subtree_control"))
+	if dir == f.cgroupRoot() {
+		available = readFields(f.t, filepath.Join(dir, "cgroup.controllers"))
+	}
+	enabled := readFields(f.t, path)
+	for c := range strings.FieldsSeq(value) {
+		name := strings.TrimPrefix(c, "+")
+		if !slices.Contains(available, name) {
+			return &os.PathError{Op: "write", Path: path, Err: unix.ENOENT}
+		}
+		if !slices.Contains(enabled, name) {
+			enabled = append(enabled, name)
+		}
+	}
+	return os.WriteFile(path, []byte(strings.Join(enabled, " ")), 0o644)
+}
+
+func (f *fakeHost) cgroupRoot() string { return filepath.Dir(f.env.cgroupParent) }
+
+func readFields(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Fields(string(b))
 }
 
 func (f *fakeHost) addMount(mp string) {
@@ -670,5 +712,44 @@ func TestCharDeviceRefusesANonDeviceNode(t *testing.T) {
 	}
 	if major, minor, err := charDevice("/dev/null"); err != nil || major != 1 || minor != 3 {
 		t.Fatalf("/dev/null = %d:%d, %v; want 1:3", major, minor, err)
+	}
+}
+
+func TestDelegateCgroup_FreshBootRootGetsTheGuestControllers(t *testing.T) {
+	f := newFakeHost(t)
+	dir := filepath.Join(f.env.cgroupParent, "i-test")
+
+	if err := f.env.delegateCgroup(dir, 100000); err != nil {
+		t.Fatalf("delegateCgroup on a fresh-boot root: %v", err)
+	}
+	want := []string{"cpuset", "cpu", "memory", "pids", "io"}
+	for _, file := range []string{filepath.Join(f.cgroupRoot(), "cgroup.subtree_control"), filepath.Join(f.env.cgroupParent, "cgroup.subtree_control")} {
+		got := readFields(t, file)
+		for _, c := range want {
+			if !slices.Contains(got, c) {
+				t.Errorf("%s = %v, missing %s", file, got, c)
+			}
+		}
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("guest cgroup not created: %v", err)
+	}
+}
+
+func TestDelegateCgroup_RootWithoutAControllerFailsBeforeTheGuestCgroup(t *testing.T) {
+	f := newFakeHost(t)
+	if err := os.WriteFile(filepath.Join(f.cgroupRoot(), "cgroup.controllers"), []byte("cpuset cpu memory pids"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.env.cgroupParent, "i-test")
+
+	err := f.env.delegateCgroup(dir, 100000)
+	rootFile := filepath.Join(f.cgroupRoot(), "cgroup.subtree_control")
+	var pe *os.PathError
+	if !errors.As(err, &pe) || pe.Path != rootFile || !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("err = %v, want ENOENT from %s", err, rootFile)
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Errorf("guest cgroup exists after a failed root write: %v", statErr)
 	}
 }

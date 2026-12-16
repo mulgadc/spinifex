@@ -151,6 +151,8 @@ type ELBv2ServiceImpl struct {
 
 	// gatewayAdmit holds the feature level for gateway load balancer writes.
 	gatewayAdmit GatewayAdmission
+	// gatewayEndpoints lists the endpoints a gateway node serves; nil serves none.
+	gatewayEndpoints GatewayEndpoints
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -688,7 +690,8 @@ func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalan
 		return nil
 	}
 	if lb.Type == LoadBalancerTypeGateway {
-		return s.storeGatewayConfig(ctx, lb)
+		_, err := s.storeGatewayConfig(ctx, lb)
+		return err
 	}
 
 	listeners, err := s.store.ListListenersByLB(ctx, lb.LoadBalancerArn)
@@ -1220,9 +1223,11 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 	// A gateway node converges here: GENEVE target changes do not render on
 	// the request path, so each heartbeat renders and stores only on change.
 	if lb.Type == LoadBalancerTypeGateway && lb.State == StateActive && !activationLost {
-		if err := s.storeGatewayConfig(ctx, lb); err != nil {
+		served, err := s.storeGatewayConfig(ctx, lb)
+		if err != nil {
 			slog.ErrorContext(ctx, "LBAgentHeartbeat: failed to converge gateway config", "lbId", lbID, "err", err)
 		}
+		s.markServedEndpoints(ctx, lb, input, served)
 	}
 
 	s.recordDataPathEvidence(ctx, lb, input)

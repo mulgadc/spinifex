@@ -47,7 +47,11 @@ func (e dataPathEvidence) addTo(params url.Values) {
 // dataPathEvidence gathers the probe results and instance ID for one heartbeat.
 // Neither step can fail the heartbeat: missing evidence is simply omitted.
 func (a *Agent) dataPathEvidence() dataPathEvidence {
+	endpoints := make(chan []NICReport, 1)
+	engine := a.engine
+	go func() { endpoints <- a.probeEndpoints(engine) }()
 	nics := a.probeNICs()
+	nics = append(nics, <-endpoints...)
 	if len(nics) == 0 {
 		return dataPathEvidence{}
 	}

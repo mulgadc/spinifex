@@ -94,4 +94,12 @@ func TestCreateEndpointInterface_PinnedAndAttached(t *testing.T) {
 	assert.Equal(t, "amazon-aws", aws.StringValue(eni.Attachment.InstanceOwnerId))
 	assert.Equal(t, int64(1), aws.Int64Value(eni.Attachment.DeviceIndex))
 	assert.False(t, aws.BoolValue(eni.Attachment.DeleteOnTermination))
+
+	info, err := svc.EndpointInterface(context.Background(), testAccountID, eniID)
+	require.NoError(t, err)
+	assert.Equal(t, &EndpointInterfaceInfo{MAC: aws.StringValue(eni.MacAddress), IP: aws.StringValue(eni.PrivateIpAddress),
+		AttachmentID: attachID, SubnetID: subnetId, SubnetCIDR: "10.0.1.0/24"}, info)
+	info, err = svc.EndpointInterface(context.Background(), testAccountID, "eni-0e0000000000000a2")
+	require.NoError(t, err)
+	assert.Nil(t, info)
 }

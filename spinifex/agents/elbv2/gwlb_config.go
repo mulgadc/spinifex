@@ -48,4 +48,7 @@ type GWLBEndpoint struct {
 	IP        string `json:"ip"`
 	RouterMAC string `json:"router_mac"`
 	RouterIP  string `json:"router_ip"`
+	// Available is set once a probe has shown the path; only then does a
+	// failing probe count against the node.
+	Available bool `json:"available,omitempty"`
 }

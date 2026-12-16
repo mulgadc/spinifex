@@ -105,3 +105,29 @@ func (s *ServiceImpl) Disconnect(ctx context.Context, serviceID, endpointID stri
 	s.dropVLAN(ctx, c)
 	return nil
 }
+
+// LoadBalancerConnections returns the connections bound to a node of lbArn:
+// accepted, not yet removed, with a VLAN on its trunk.
+func (s *ServiceImpl) LoadBalancerConnections(ctx context.Context, lbArn string) ([]*ConnectionRecord, error) {
+	services, err := s.store.ListServices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []*ConnectionRecord
+	for _, svc := range services {
+		if _, ok := svc.LoadBalancerSubnets[lbArn]; !ok {
+			continue
+		}
+		conns, err := s.store.ListConnections(ctx, svc.ServiceID)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range conns {
+			if (c.State == ConnectionPending || c.State == ConnectionAvailable) && c.VLAN > 0 &&
+				len(c.GatewayLoadBalancerArns) == 1 && c.GatewayLoadBalancerArns[0] == lbArn {
+				out = append(out, c)
+			}
+		}
+	}
+	return out, nil
+}

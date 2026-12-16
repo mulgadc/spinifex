@@ -53,3 +53,45 @@ func (s *VPCServiceImpl) CreateEndpointInterface(ctx context.Context, accountID,
 	})
 	return err
 }
+
+// EndpointInterfaceInfo is what a gateway load balancer node needs to answer
+// as an endpoint interface on its trunk.
+type EndpointInterfaceInfo struct {
+	MAC          string
+	IP           string
+	AttachmentID string
+	SubnetID     string
+	SubnetCIDR   string
+}
+
+// EndpointInterface returns accountID's interface eniID and its subnet's CIDR,
+// or nil when either is absent.
+func (s *VPCServiceImpl) EndpointInterface(ctx context.Context, accountID, eniID string) (*EndpointInterfaceInfo, error) {
+	var eni ENIRecord
+	if ok, err := readRecord(ctx, s.eniKV, kvstore.AccountKey(accountID, eniID), &eni); !ok || err != nil {
+		return nil, err
+	}
+	var subnet SubnetRecord
+	if ok, err := readRecord(ctx, s.subnetKV, kvstore.AccountKey(accountID, eni.SubnetId), &subnet); !ok || err != nil {
+		return nil, err
+	}
+	return &EndpointInterfaceInfo{
+		MAC: eni.MacAddress, IP: eni.PrivateIpAddress, AttachmentID: eni.AttachmentId,
+		SubnetID: eni.SubnetId, SubnetCIDR: subnet.CidrBlock,
+	}, nil
+}
+
+// readRecord decodes key into v; an absent key is (false, nil).
+func readRecord(ctx context.Context, kv jetstream.KeyValue, key string, v any) (bool, error) {
+	entry, err := kv.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", key, err)
+	}
+	if err := json.Unmarshal(entry.Value(), v); err != nil {
+		return false, fmt.Errorf("decode %s: %w", key, err)
+	}
+	return true, nil
+}

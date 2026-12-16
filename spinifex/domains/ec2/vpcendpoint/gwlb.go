@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	svc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
@@ -34,6 +35,8 @@ type GatewayServices interface {
 	Connect(ctx context.Context, c *svc.ConnectionRecord) (*svc.ConnectionRecord, error)
 	Connection(ctx context.Context, serviceID, endpointID string) (*svc.ConnectionRecord, error)
 	VisibleServices(ctx context.Context, accountID string) ([]*ec2.ServiceDetail, error)
+	LoadBalancerConnections(ctx context.Context, lbArn string) ([]*svc.ConnectionRecord, error)
+	MarkConnectionAvailable(ctx context.Context, serviceID, endpointID string) error
 }
 
 // EndpointInterfaces places and creates the interface of an endpoint.
@@ -42,6 +45,8 @@ type EndpointInterfaces interface {
 	SubnetPlacement(ctx context.Context, accountID, subnetID string) (vpcID, zone string, err error)
 	// CreateEndpointInterface creates the interface eniID once; a repeat returns it.
 	CreateEndpointInterface(ctx context.Context, accountID, subnetID, eniID, endpointID, attachmentID string) error
+	// EndpointInterface returns the interface and its subnet's CIDR, or nil when absent.
+	EndpointInterface(ctx context.Context, accountID, eniID string) (*ec2vpc.EndpointInterfaceInfo, error)
 }
 
 // EndpointRoutes reports whether a route names an endpoint.

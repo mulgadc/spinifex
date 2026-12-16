@@ -126,6 +126,7 @@ type Agent struct {
 	sysNetDir    string
 	probeWait    time.Duration
 	arpProbeFn   arpProbeFn
+	trunkProbeFn trunkProbeFn
 	instanceIDFn func() (string, error)
 	instanceID   string
 	idSkip       int
@@ -196,6 +197,7 @@ func New(lbID, gatewayURL, accessKey, secretKey, region string) (*Agent, error) 
 		sysNetDir:     sysClassNet,
 		probeWait:     probeWait,
 		arpProbeFn:    arpProbe,
+		trunkProbeFn:  trunkARPProbe,
 		instanceIDFn:  fetchInstanceID,
 		probeStates:   map[string]*nicProbeState{},
 	}, nil

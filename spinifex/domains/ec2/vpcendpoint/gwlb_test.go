@@ -9,6 +9,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	svc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
@@ -39,6 +41,7 @@ type fakeInterfaces struct {
 	mu      sync.Mutex
 	subnets map[string][2]string
 	created map[string]string // eni ID to attachment ID
+	subnet  map[string]string // eni ID to subnet ID
 	calls   int
 	fail    error
 }
@@ -48,7 +51,7 @@ func (f *fakeInterfaces) SubnetPlacement(_ context.Context, accountID, subnetID 
 	return p[0], p[1], nil
 }
 
-func (f *fakeInterfaces) CreateEndpointInterface(_ context.Context, _, _, eniID, _, attachmentID string) error {
+func (f *fakeInterfaces) CreateEndpointInterface(_ context.Context, _, subnetID, eniID, _, attachmentID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -57,8 +60,20 @@ func (f *fakeInterfaces) CreateEndpointInterface(_ context.Context, _, _, eniID,
 	}
 	if _, ok := f.created[eniID]; !ok {
 		f.created[eniID] = attachmentID
+		f.subnet[eniID] = subnetID
 	}
 	return nil
+}
+
+func (f *fakeInterfaces) EndpointInterface(_ context.Context, _, eniID string) (*ec2vpc.EndpointInterfaceInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	att, ok := f.created[eniID]
+	if !ok {
+		return nil, nil
+	}
+	return &ec2vpc.EndpointInterfaceInfo{MAC: "02:00:00:00:00:0e", IP: "10.0.1.20", AttachmentID: att,
+		SubnetID: f.subnet[eniID], SubnetCIDR: "10.0.1.0/24"}, nil
 }
 
 type fakeRoutes struct{ routed map[string]bool }
@@ -92,7 +107,7 @@ func newGWLBFixture(t *testing.T, acceptance bool) *gwlbFixture {
 	_, err = services.ModifyVpcEndpointServicePermissions(t.Context(), &ec2.ModifyVpcEndpointServicePermissionsInput{
 		ServiceId: out.ServiceConfiguration.ServiceId, AddAllowedPrincipals: aws.StringSlice([]string{"arn:aws:iam::" + testAccount + ":root"})}, gwlbAdmin)
 	require.NoError(t, err)
-	enis := &fakeInterfaces{created: map[string]string{}, subnets: map[string][2]string{
+	enis := &fakeInterfaces{created: map[string]string{}, subnet: map[string]string{}, subnets: map[string][2]string{
 		testAccount + "/" + subnetA: {vpcA, zoneA}, testAccount + "/" + subnetA2: {vpcA, zoneA}, testAccount + "/" + subnetB: {vpcA, zoneB},
 	}}
 	routes := &fakeRoutes{routed: map[string]bool{}}
@@ -274,4 +289,47 @@ func TestGWLBEndpoint_ModifyRefusesWhatItCannotHave(t *testing.T) {
 	require.NoError(t, g.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: id}))
 	err := g.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: id, AddRouteTableIds: aws.StringSlice([]string{rtbA1})})
 	requireCode(t, err, awserrors.ErrorInvalidParameter, "")
+}
+
+// The node serves an accepted endpoint whose interface carries the connection,
+// until it is deleted; a probe from the node makes it available.
+func TestGWLBEndpoint_ServedToTheNode(t *testing.T) {
+	g := newGWLBFixture(t, false)
+	e := g.createGWLB(t, g.input(subnetA))
+	id := aws.StringValue(e.VpcEndpointId)
+	eni := aws.StringValue(e.NetworkInterfaceIds[0])
+	num, _ := awsidentifiers.ResourceID64(id, "vpce")
+
+	served, err := g.svc.ServedEndpoints(t.Context(), gwlbArnA)
+	require.NoError(t, err)
+	require.Len(t, served, 1)
+	assert.Equal(t, ServedEndpoint{EndpointID: id, ServiceID: g.svcID, ID: num, VLAN: g.connection(t, id).VLAN,
+		MAC: "02:00:00:00:00:0e", IP: "10.0.1.20", RouterMAC: networkids.HashMAC(subnetA), RouterIP: "10.0.1.1"}, served[0])
+	assert.Positive(t, served[0].VLAN)
+	other, err := g.svc.ServedEndpoints(t.Context(), "arn:aws:elasticloadbalancing:"+testRegion+":"+gwlbAdmin+":loadbalancer/gwy/other/1")
+	require.NoError(t, err)
+	assert.Empty(t, other)
+
+	require.NoError(t, g.svc.MarkServed(t.Context(), g.svcID, id))
+	served, err = g.svc.ServedEndpoints(t.Context(), gwlbArnA)
+	require.NoError(t, err)
+	require.Len(t, served, 1)
+	assert.True(t, served[0].Available)
+
+	g.enis.mu.Lock()
+	att := g.enis.created[eni]
+	g.enis.created[eni] = AttachmentID("vpce-con-other")
+	g.enis.mu.Unlock()
+	served, err = g.svc.ServedEndpoints(t.Context(), gwlbArnA)
+	require.NoError(t, err)
+	assert.Empty(t, served, "an interface that does not carry the connection is not served")
+	g.enis.mu.Lock()
+	g.enis.created[eni] = att
+	g.enis.mu.Unlock()
+
+	_, err = g.svc.DeleteVpcEndpoints(t.Context(), &ec2.DeleteVpcEndpointsInput{VpcEndpointIds: aws.StringSlice([]string{id})}, testAccount)
+	require.NoError(t, err)
+	served, err = g.svc.ServedEndpoints(t.Context(), gwlbArnA)
+	require.NoError(t, err)
+	assert.Empty(t, served, "a deleting endpoint is not served")
 }

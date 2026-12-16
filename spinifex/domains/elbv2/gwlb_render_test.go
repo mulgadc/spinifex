@@ -8,6 +8,8 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	lbagent "github.com/mulgadc/spinifex/spinifex/agents/elbv2"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -191,4 +193,88 @@ func TestLoadBalancerAttributes_Gateway(t *testing.T) {
 		LoadBalancerArn: g.lbArn, Attributes: []*elbv2.LoadBalancerAttribute{mkLBAttr(attrIdleTimeout, "60")},
 	}, testAccountID)
 	requireAWSError(t, err, awserrors.ErrorValidationError, "Load balancer attribute key 'idle_timeout.timeout_seconds' is not recognized")
+}
+
+type fakeGatewayEndpoints struct {
+	served []vpcendpoint.ServedEndpoint
+	marked []string
+}
+
+func (f *fakeGatewayEndpoints) ServedEndpoints(context.Context, string) ([]vpcendpoint.ServedEndpoint, error) {
+	return f.served, nil
+}
+
+func (f *fakeGatewayEndpoints) MarkServed(_ context.Context, _, endpointID string) error {
+	f.marked = append(f.marked, endpointID)
+	for i := range f.served {
+		if f.served[i].EndpointID == endpointID {
+			f.served[i].Available = true
+		}
+	}
+	return nil
+}
+
+func (g activeGateway) beat(t *testing.T, instanceID string, nics ...*LBAgentNICStatus) {
+	t.Helper()
+	_, err := g.svc.LBAgentHeartbeat(context.Background(), &LBAgentHeartbeatInput{
+		LBID: aws.String(g.lbID), InstanceID: aws.String(instanceID), NICs: nics,
+	}, testAccountID)
+	require.NoError(t, err)
+}
+
+func endpointProbe(mac string, ok bool, failures int64) *LBAgentNICStatus {
+	return &LBAgentNICStatus{MAC: aws.String(mac), ProbeOK: aws.Bool(ok), ConsecutiveFailures: aws.Int64(failures)}
+}
+
+func (g activeGateway) stateCode(t *testing.T) string {
+	t.Helper()
+	out, err := g.svc.DescribeLoadBalancers(context.Background(), &elbv2.DescribeLoadBalancersInput{LoadBalancerArns: []*string{g.lbArn}}, testAccountID)
+	require.NoError(t, err)
+	return aws.StringValue(out.LoadBalancers[0].State.Code)
+}
+
+// The node is told its endpoints by VLAN; a pending connection becomes
+// available only on a clean probe from the current VM, and a failing path of
+// an available endpoint, with the node otherwise healthy, impairs the load
+// balancer until the path recovers.
+func TestGatewayConfig_EndpointsAndTheirPath(t *testing.T) {
+	t.Parallel()
+	g := setupActiveGateway(t)
+	eps := &fakeGatewayEndpoints{served: []vpcendpoint.ServedEndpoint{
+		{EndpointID: "vpce-b", ServiceID: "vpce-svc-1", ID: 2, VLAN: 9, MAC: "02:00:00:00:00:0b", IP: "10.0.3.20", RouterMAC: "0a:00:00:00:00:03", RouterIP: "10.0.3.1"},
+		{EndpointID: "vpce-a", ServiceID: "vpce-svc-1", ID: 1, VLAN: 3, MAC: "02:00:00:00:00:0a", IP: "10.0.2.20", RouterMAC: "0a:00:00:00:00:02", RouterIP: "10.0.2.1"},
+	}}
+	g.svc.SetGatewayEndpoints(eps)
+
+	g.beat(t, "i-oldvm", endpointProbe("02:00:00:00:00:0a", true, 0))
+	cfg := g.config(t)
+	assert.Equal(t, networkids.TrunkMAC(g.lbID), cfg.TrunkMAC)
+	require.Len(t, cfg.Endpoints, 2)
+	assert.Equal(t, []int{3, 9}, []int{cfg.Endpoints[0].VLAN, cfg.Endpoints[1].VLAN})
+	assert.Equal(t, lbagent.GWLBEndpoint{ID: 1, VLAN: 3, MAC: "02:00:00:00:00:0a", IP: "10.0.2.20", RouterMAC: "0a:00:00:00:00:02", RouterIP: "10.0.2.1"}, cfg.Endpoints[0])
+	assert.Empty(t, eps.marked, "a probe from a VM the LB does not name marks nothing")
+
+	g.beat(t, "i-gwnode", endpointProbe("02:00:00:00:00:0a", true, 0), endpointProbe("02:00:00:00:00:0b", true, 1))
+	assert.Equal(t, []string{"vpce-a"}, eps.marked)
+	g.beat(t, "i-gwnode", endpointProbe("02:00:00:00:00:0a", true, 0))
+	assert.Equal(t, []string{"vpce-a"}, eps.marked, "an available connection is not marked again")
+	assert.True(t, g.config(t).Endpoints[0].Available)
+
+	assert.Equal(t, StateActive, g.stateCode(t))
+	g.beat(t, "i-gwnode", endpointProbe("02:00:00:00:00:0a", false, 3))
+	assert.Equal(t, StateActiveImpaired, g.stateCode(t))
+	g.beat(t, "i-gwnode", endpointProbe("02:00:00:00:00:0a", true, 0))
+	assert.Equal(t, StateActive, g.stateCode(t))
+}
+
+// With no endpoint bound the node gets no trunk, so an older node without
+// the trunk NIC does not look for one.
+func TestGatewayConfig_NoEndpointsNoTrunk(t *testing.T) {
+	t.Parallel()
+	g := setupActiveGateway(t)
+	g.svc.SetGatewayEndpoints(&fakeGatewayEndpoints{})
+	g.heartbeat(t)
+	cfg := g.config(t)
+	assert.Empty(t, cfg.TrunkMAC)
+	assert.Empty(t, cfg.Endpoints)
 }

@@ -4,8 +4,11 @@ package elbv2
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -136,3 +139,53 @@ func (p *packetTrunk) WriteFrame(vlan uint16, frame []byte) error {
 }
 
 func (p *packetTrunk) Close() error { return unix.Close(p.fd) }
+
+// trunkARPProbe opens its own socket on the trunk, so the forwarder's reads
+// are not disturbed, and waits for every endpoint's router to reply.
+func trunkARPProbe(trunkMAC string, eps []GWLBEndpoint, wait time.Duration) map[int]bool {
+	reached := map[int]bool{}
+	t, err := openTrunk(trunkMAC)
+	if err != nil {
+		return reached
+	}
+	defer t.Close()
+	type probe struct {
+		mac    net.HardwareAddr
+		router netip.Addr
+	}
+	byVLAN := map[uint16]probe{}
+	for _, e := range eps {
+		mac, err1 := net.ParseMAC(e.MAC)
+		src, err2 := netip.ParseAddr(e.IP)
+		router, err3 := netip.ParseAddr(e.RouterIP)
+		if err1 != nil || err2 != nil || err3 != nil || !src.Is4() || !router.Is4() || e.VLAN <= 0 || e.VLAN > 4094 {
+			continue
+		}
+		if t.WriteFrame(uint16(e.VLAN), buildARPRequest(mac, src, router)) == nil {
+			byVLAN[uint16(e.VLAN)] = probe{mac: mac, router: router}
+		}
+	}
+	deadline := time.Now().Add(wait)
+	buf := make([]byte, 2048)
+	for len(reached) < len(byVLAN) {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		tv := unix.NsecToTimeval(int64(left))
+		if err := unix.SetsockoptTimeval(t.fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+			break
+		}
+		n, vlan, err := t.ReadFrame(buf)
+		if errors.Is(err, unix.EAGAIN) {
+			continue
+		}
+		if err != nil {
+			break
+		}
+		if p, ok := byVLAN[vlan]; ok && isARPReplyFrom(buf[:n], p.mac, p.router) {
+			reached[int(vlan)] = true
+		}
+	}
+	return reached
+}

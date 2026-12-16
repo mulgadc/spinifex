@@ -238,6 +238,12 @@ func TestHostedProxy_SignsTheClassifiedOperation(t *testing.T) {
 		{"iam point read", "ap-southeast-2/iam", "GetUser", func(sid string) *http.Request {
 			return hostedQuery("Action=GetUser&UserName=u&Version=2010-05-08", sid)
 		}, "/", ""},
+		{"iam role point read", "ap-southeast-2/iam", "GetRole", func(sid string) *http.Request {
+			return hostedQuery("Action=GetRole&RoleName=r&Version=2010-05-08", sid)
+		}, "/", ""},
+		{"iam profile point read", "ap-southeast-2/iam", "GetInstanceProfile", func(sid string) *http.Request {
+			return hostedQuery("Action=GetInstanceProfile&InstanceProfileName=p&Version=2010-05-08", sid)
+		}, "/", ""},
 		{"elbv2", "ap-southeast-2/elasticloadbalancing", "DescribeLoadBalancers", func(sid string) *http.Request {
 			return hostedQuery("Action=DescribeLoadBalancers&Version=2015-12-01", sid)
 		}, "/", ""},
@@ -330,23 +336,38 @@ func TestHostedProxy_RefusesRequestsOutsideTheTable(t *testing.T) {
 		req  func(string) *http.Request
 		want int
 	}{
-		"CLI-only operator action":    {query("Action=EnableSQS"), http.StatusForbidden},
-		"ochre action with Ochre off": {query("Action=ListModelAccess"), http.StatusForbidden},
-		"unlisted ec2 action":         {query("Action=ImportImage&Version=2016-11-15"), http.StatusForbidden},
-		"iam action on ec2 version":   {query("Action=GetRole&RoleName=r&Version=2016-11-15"), http.StatusForbidden},
-		"unknown version":             {query("Action=GetRole&RoleName=r&Version=2099-01-01"), http.StatusForbidden},
-		"two versions":                {query("Action=GetRole&RoleName=r&Version=2010-05-08&Version=2016-11-15"), http.StatusForbidden},
-		"two actions":                 {query("Action=GetRole&RoleName=r&Action=DeleteUser&Version=2010-05-08"), http.StatusForbidden},
-		"no action":                   {query("Version=2010-05-08"), http.StatusForbidden},
-		"user-only session token":     {query("Action=GetSessionToken&Version=2011-06-15"), http.StatusForbidden},
-		"network test history":        {query("Action=DescribeNetworkTests"), http.StatusForbidden},
-		"user listing":                {query("Action=ListUsers&Version=2010-05-08"), http.StatusForbidden},
-		"user listing with a limit":   {query("Action=ListUsers&MaxItems=1&Version=2010-05-08"), http.StatusForbidden},
-		"role listing":                {query("Action=ListRoles&Version=2010-05-08"), http.StatusForbidden},
-		"role listing with a limit":   {query("Action=ListRoles&MaxItems=1&Version=2010-05-08"), http.StatusForbidden},
-		"unnamed instance read":       {query("Action=DescribeDBInstances&Version=2014-10-31"), http.StatusForbidden},
-		"instance read with a limit":  {query("Action=DescribeDBInstances&MaxRecords=20&Version=2014-10-31"), http.StatusForbidden},
-		"empty instance identifier":   {query("Action=DescribeDBInstances&DBInstanceIdentifier=&Version=2014-10-31"), http.StatusForbidden},
+		"CLI-only operator action":     {query("Action=EnableSQS"), http.StatusForbidden},
+		"ochre action with Ochre off":  {query("Action=ListModelAccess"), http.StatusForbidden},
+		"unlisted ec2 action":          {query("Action=ImportImage&Version=2016-11-15"), http.StatusForbidden},
+		"iam action on ec2 version":    {query("Action=GetRole&RoleName=r&Version=2016-11-15"), http.StatusForbidden},
+		"unknown version":              {query("Action=GetRole&RoleName=r&Version=2099-01-01"), http.StatusForbidden},
+		"two versions":                 {query("Action=GetRole&RoleName=r&Version=2010-05-08&Version=2016-11-15"), http.StatusForbidden},
+		"two actions":                  {query("Action=GetRole&RoleName=r&Action=DeleteUser&Version=2010-05-08"), http.StatusForbidden},
+		"no action":                    {query("Version=2010-05-08"), http.StatusForbidden},
+		"user-only session token":      {query("Action=GetSessionToken&Version=2011-06-15"), http.StatusForbidden},
+		"network test history":         {query("Action=DescribeNetworkTests"), http.StatusForbidden},
+		"user listing":                 {query("Action=ListUsers&Version=2010-05-08"), http.StatusForbidden},
+		"user listing with a limit":    {query("Action=ListUsers&MaxItems=1&Version=2010-05-08"), http.StatusForbidden},
+		"role listing":                 {query("Action=ListRoles&Version=2010-05-08"), http.StatusForbidden},
+		"role listing with a limit":    {query("Action=ListRoles&MaxItems=1&Version=2010-05-08"), http.StatusForbidden},
+		"group listing":                {query("Action=ListGroups&Version=2010-05-08"), http.StatusForbidden},
+		"group listing with a limit":   {query("Action=ListGroups&MaxItems=1&Version=2010-05-08"), http.StatusForbidden},
+		"policy listing":               {query("Action=ListPolicies&Version=2010-05-08"), http.StatusForbidden},
+		"policy listing with a limit":  {query("Action=ListPolicies&MaxItems=1&Scope=Local&Version=2010-05-08"), http.StatusForbidden},
+		"group read":                   {query("Action=GetGroup&GroupName=g&Version=2010-05-08"), http.StatusForbidden},
+		"group read with a limit":      {query("Action=GetGroup&GroupName=g&MaxItems=1&Version=2010-05-08"), http.StatusForbidden},
+		"group delete":                 {query("Action=DeleteGroup&GroupName=g&Version=2010-05-08"), http.StatusForbidden},
+		"policy read":                  {query("Action=GetPolicy&PolicyArn=arn%3Aaws%3Aiam%3A%3A000000000001%3Apolicy%2Fp&Version=2010-05-08"), http.StatusForbidden},
+		"policy delete":                {query("Action=DeletePolicy&PolicyArn=arn%3Aaws%3Aiam%3A%3A000000000001%3Apolicy%2Fp&Version=2010-05-08"), http.StatusForbidden},
+		"profile listing":              {query("Action=ListInstanceProfiles&Version=2010-05-08"), http.StatusForbidden},
+		"profile listing with a limit": {query("Action=ListInstanceProfiles&MaxItems=1&Version=2010-05-08"), http.StatusForbidden},
+		"profiles for a role":          {query("Action=ListInstanceProfilesForRole&RoleName=r&Version=2010-05-08"), http.StatusForbidden},
+		"profiles for a role with a limit": {query("Action=ListInstanceProfilesForRole&RoleName=r&MaxItems=1&Version=2010-05-08"),
+			http.StatusForbidden},
+		"role delete":                {query("Action=DeleteRole&RoleName=r&Version=2010-05-08"), http.StatusForbidden},
+		"unnamed instance read":      {query("Action=DescribeDBInstances&Version=2014-10-31"), http.StatusForbidden},
+		"instance read with a limit": {query("Action=DescribeDBInstances&MaxRecords=20&Version=2014-10-31"), http.StatusForbidden},
+		"empty instance identifier":  {query("Action=DescribeDBInstances&DBInstanceIdentifier=&Version=2014-10-31"), http.StatusForbidden},
 		"two instance identifiers": {query("Action=DescribeDBInstances&DBInstanceIdentifier=a&DBInstanceIdentifier=b&Version=2014-10-31"),
 			http.StatusForbidden},
 		"network test empty ID": {query("Action=DescribeNetworkTests&TestId="), http.StatusForbidden},

@@ -81,9 +81,16 @@ func TestHostedTable_CoversTheConsoleOperations(t *testing.T) {
 		"route-53": "route53", "sts": "sts",
 	}
 	// Bedrock is outside the hosted console; S3 has its own operation list.
-	// GetSessionToken is for IAM users only, as in AWS. ListUsers and ListRoles
-	// are withheld until their listings page without reading every record.
-	withheld := map[string]bool{"sts GetSessionToken": true, "iam ListUsers": true, "iam ListRoles": true}
+	// GetSessionToken is for IAM users only, as in AWS. The IAM reads and
+	// deletes below are withheld while their handlers scan every user, role,
+	// group, policy attachment or instance profile in the account.
+	withheld := map[string]bool{"sts GetSessionToken": true}
+	for _, op := range []string{
+		"ListUsers", "ListRoles", "ListGroups", "ListPolicies", "GetGroup", "DeleteGroup", "GetPolicy",
+		"DeletePolicy", "ListInstanceProfiles", "ListInstanceProfilesForRole", "DeleteRole",
+	} {
+		withheld["iam "+op] = true
+	}
 	skip := map[string]bool{
 		"bedrock": true, "bedrock-agent": true, "bedrock-agent-runtime": true, "bedrock-runtime": true, "s3": true,
 	}

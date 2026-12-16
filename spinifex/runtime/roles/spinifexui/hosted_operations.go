@@ -54,21 +54,19 @@ var hostedQueryActions = map[string][]string{
 		"ReleaseAddress", "RevokeSecurityGroupEgress", "RevokeSecurityGroupIngress", "RunInstances",
 		"StartInstances", "StopInstances", "TerminateInstances",
 	},
-	// ListUsers and ListRoles are absent: the installed handlers read every
-	// user or role before they page.
+	// Absent IAM reads and deletes scan every user, role, group, policy
+	// attachment or instance profile in the account before they answer.
 	"iam": {
 		"AddRoleToInstanceProfile", "AddUserToGroup", "AttachGroupPolicy", "AttachRolePolicy", "AttachUserPolicy",
 		"CreateAccessKey", "CreateGroup", "CreateInstanceProfile", "CreatePolicy", "CreateRole", "CreateUser",
-		"DeleteAccessKey", "DeleteGroup", "DeleteGroupPolicy", "DeleteInstanceProfile", "DeletePolicy",
-		"DeleteRole", "DeleteRolePolicy", "DeleteUser", "DeleteUserPolicy", "DetachGroupPolicy",
-		"DetachRolePolicy", "DetachUserPolicy", "GetGroup", "GetGroupPolicy", "GetInstanceProfile", "GetPolicy",
-		"GetPolicyVersion", "GetRole", "GetRolePolicy", "GetUser", "GetUserPolicy", "ListAccessKeys",
-		"ListAttachedGroupPolicies", "ListAttachedRolePolicies", "ListAttachedUserPolicies", "ListGroupPolicies",
-		"ListGroups", "ListGroupsForUser", "ListInstanceProfiles", "ListInstanceProfilesForRole", "ListPolicies",
-		"ListRolePolicies", "ListUserPolicies", "PutGroupPolicy", "PutRolePolicy",
-		"PutUserPolicy", "RemoveRoleFromInstanceProfile", "RemoveUserFromGroup", "TagInstanceProfile",
-		"TagPolicy", "TagRole", "TagUser", "UntagInstanceProfile", "UntagPolicy", "UntagRole", "UntagUser",
-		"UpdateAccessKey",
+		"DeleteAccessKey", "DeleteGroupPolicy", "DeleteInstanceProfile", "DeleteRolePolicy", "DeleteUser",
+		"DeleteUserPolicy", "DetachGroupPolicy", "DetachRolePolicy", "DetachUserPolicy", "GetGroupPolicy",
+		"GetInstanceProfile", "GetPolicyVersion", "GetRole", "GetRolePolicy", "GetUser", "GetUserPolicy",
+		"ListAccessKeys", "ListAttachedGroupPolicies", "ListAttachedRolePolicies", "ListAttachedUserPolicies",
+		"ListGroupPolicies", "ListGroupsForUser", "ListRolePolicies", "ListUserPolicies", "PutGroupPolicy",
+		"PutRolePolicy", "PutUserPolicy", "RemoveRoleFromInstanceProfile", "RemoveUserFromGroup",
+		"TagInstanceProfile", "TagPolicy", "TagRole", "TagUser", "UntagInstanceProfile", "UntagPolicy", "UntagRole",
+		"UntagUser", "UpdateAccessKey",
 	},
 	"elasticloadbalancing": {
 		"AddTags", "CreateListener", "CreateLoadBalancer", "CreateRule", "CreateTargetGroup", "DeleteListener",

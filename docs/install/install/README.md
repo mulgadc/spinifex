@@ -37,17 +37,20 @@ This guide installs Spinifex on a single server using the binary installer. For 
 
 **Supported Operating Systems:**
 
-- Ubuntu 26.04
-- Debian 13
-- Oracle Linux 10.2, on UEK R8, x86_64 only. Prepare the host with [Oracle Linux Hosts](/docs/install-oracle-linux) first.
+| Operating system | Architecture |
+|---|---|
+| Ubuntu 26.04 | x86_64, arm64 |
+| Ubuntu 24.04 | x86_64, arm64 |
+| Debian 13 | x86_64 |
+| Oracle Linux 10.2, on UEK R8 | x86_64. Prepare the host with [Oracle Linux Hosts](/docs/install-oracle-linux) first. |
 
 **What Gets Installed:**
 
 - Spinifex daemon and CLI
 - QEMU/KVM for virtual machine management
 - OVN/Open vSwitch for VPC networking
-- Predastore (S3-compatible object storage)
-- Viperblock (EBS-compatible block storage)
+- [Predastore](https://github.com/mulgadc/predastore) (S3-compatible object storage)
+- [Viperblock](https://github.com/mulgadc/viperblock) (EBS-compatible block storage)
 - AWS CLI v2
 
 ## Prerequisites
@@ -55,13 +58,13 @@ This guide installs Spinifex on a single server using the binary installer. For 
 > [!NOTE]
 > **The installer sets up the WAN bridge.**
 >
-> Guests on a public subnet reach the network through a Linux bridge named `br-wan` on the host's wired uplink. On a new install, the installer moves the uplink's address to `br-wan`, with the same MAC address and routes, and checks the result. If a check fails, it puts back the old network config on its own. If it cannot make the change safely (Wi-Fi, a public cloud VM such as EC2, a firewall rule that names the NIC, or an unusual config), it changes nothing and tells you why.
+> Guests on a public subnet reach the network through a Linux bridge named `br-wan` on the host's wired uplink. On a new install, the installer moves the uplink's address to `br-wan`, with the same MAC address and routes, and checks the result. If a check fails, it puts back the old network config on its own. If it cannot make the change safely, it changes nothing and tells you why.
 >
 > To leave the host network as it is, set `INSTALL_SPINIFEX_BRIDGE=0`. See [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for what the installer does and how to make the bridge by hand.
 
 ### Disk
 
-Install Spinifex on an SSD or NVMe drive. Spinifex does not support an HDD as its install drive.
+Use an SSD, or best an NVMe drive. An HDD works, but writes are slower.
 
 ## Instructions
 

@@ -126,11 +126,9 @@ The [demo workbook](#next-steps-deploy-the-demo-with-terraform) shows a budget f
 
 ### 1. Install Spinifex
 
-Follow the [Single-Node Install](/docs/install) guide. There are no extra steps for the Spark:
+Follow the [Single-Node Install](/docs/install) guide. There are no extra steps for the Spark.
 
-- `setup.sh` detects the GB10 by its PCI ID. It installs `runc` and `nbd-client` and the `gb10` instance unit, loads the `nbd` module, and writes the CDI specification `/etc/cdi/nvidia.yaml` with the NVIDIA Container Toolkit that comes with DGX OS.
-- Choose `pool` mode, with a static range or with DHCP from your router. The demo workbook needs `pool` mode.
-- `nat` mode also works, but then an instance has no address on your LAN. You reach it from the host through the route in [Host access to instances](/docs/external-connectivity-modes#host-access-to-instances-jumpbox-pattern).
+This guide uses `pool` mode. If your network cannot give instances addresses in `pool` mode, use `nat` mode and reach instances through the host, as [Host access to instances](/docs/external-connectivity-modes#host-access-to-instances-jumpbox-pattern) describes.
 
 ### 2. Verify the `gb10` family
 
@@ -151,35 +149,53 @@ gb10.2xlarge    8       32768
 gb10.4xlarge    16      65536
 ```
 
-If the list is empty, the node did not detect the GB10, or `/etc/cdi/nvidia.yaml` is missing. Run `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` and restart `spinifex.target`.
+If the list is empty, see [Troubleshooting](#troubleshooting).
 
 ### 3. Set up the cluster
 
-Create a VPC, a subnet, a key pair and a security group that allows SSH, as [Setting up your cluster](/docs/setting-up-your-cluster) describes. Then import the Debian 13 arm64 image:
+Follow [Setting up your cluster](/docs/setting-up-your-cluster) to the end of step 3. It sets `SUBNET_ID`, `SG_ID` and the key `spinifex-key`. Then, in the same shell, import the Debian 13 arm64 image and keep its AMI ID:
 
 ```bash
-sudo spx admin images import --name debian-13-arm64
+AMI_ID=$(sudo spx admin images import --name debian-13-arm64 | tee /dev/stderr | awk '/Image-ID/ {print $NF}')
+echo "$AMI_ID"
 ```
 
-### 4. Launch `gb10` instances and a `t4g` instance
+### 4. Launch a `gb10.large` instance
 
 ```bash
-for TYPE in gb10.small gb10.large t4g.small; do
-  aws ec2 run-instances \
-    --image-id "$AMI" --instance-type "$TYPE" \
-    --subnet-id "$SUBNET" --security-group-ids "$SECURITY_GROUP" \
-    --key-name "$KEY_NAME" \
-    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TYPE}]"
-done
+INSTANCE_ID=$(aws ec2 run-instances \
+  --image-id $AMI_ID --instance-type gb10.large \
+  --subnet-id $SUBNET_ID --security-group-ids $SG_ID \
+  --key-name spinifex-key \
+  --query 'Instances[0].InstanceId' --output text)
+
+aws ec2 wait instance-running --instance-ids $INSTANCE_ID
+PUBLIC_IP=$(aws ec2 describe-instances --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+echo "$INSTANCE_ID $PUBLIC_IP"
 ```
 
-Log in as `debian` and check the size and the GPU:
+Log in as `debian`:
+
+```bash
+ssh -i ~/.ssh/spinifex-key debian@$PUBLIC_IP
+```
+
+In the instance, check the size and the GPU:
 
 ```bash
 nproc
 cat /sys/fs/cgroup/memory.max
 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
 ```
+
+```text
+2
+8589934592
+NVIDIA GB10, 580.159.03
+```
+
+In a `gb10` instance, `free` shows the host memory, not the limit of the instance. Use `memory.max` instead.
 
 This short CUDA check uses only the driver library that Spinifex mounts in:
 
@@ -196,42 +212,18 @@ cuda.cuDeviceGetAttribute(ctypes.byref(major), 75, dev)
 cuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev)
 print(f"{name.value.decode()}, compute capability {major.value}.{minor.value}")
 EOF
+
 ```
 
-Results on our Spark:
+```text
+NVIDIA GB10, compute capability 12.1
+```
 
-| | `gb10.small` | `gb10.large` | `t4g.small` |
-|---|---|---|---|
-| `nproc` | 2 | 2 | 2 |
-| `memory.max` | 2147483648 (2 GiB) | 8589934592 (8 GiB) | not set (QEMU guest) |
-| `nvidia-smi` | `NVIDIA GB10, 580.159.03` | `NVIDIA GB10, 580.159.03` | not installed |
-| CUDA check | `NVIDIA GB10, compute capability 12.1` | `NVIDIA GB10, compute capability 12.1` | no `libcuda` |
+Congratulations: Spinifex now runs an EC2 instance that uses the shared GPU of the Spark.
 
-In a `gb10` instance, `free` shows the host memory, not the limit of the instance. Use `memory.max` instead.
+### 5. Import the ECS and EKS worker images
 
-### 5. Limits of a `gb10` instance
-
-- One network interface at launch. You can attach more network interfaces with `AttachNetworkInterface`. Each one shows in the instance as `eth<n>`, where n is the device index.
-- The root volume only. You cannot attach another EBS volume.
-- `CreateImage` works only when the instance is stopped.
-- No GPU memory limit for each instance. See [Shared memory](#shared-memory-the-operators-responsibility).
-- Docker, containerd and k3s run in the instance. But `ip netns exec`, `ip -n`, `docker run --privileged` and a nested `systemd-nspawn` fail, because they remount `/sys`. To run a command in another network namespace, use `nsenter --net` instead.
-
-#### Kernel modules
-
-A `gb10` instance uses the host kernel. Docker, k3s and flannel in an instance need kernel modules such as `overlay`, `br_netfilter` and `vxlan`. `setup.sh` writes a fixed list of these modules to `/etc/modules-load.d/spinifex-gb10.conf` and loads them on the host.
-
-An instance cannot load a module with `modprobe`. But an instance can make the host kernel load a network-device module that is not in the list, for example with `ip link add type dummy` or `ip link add type ipip`. Each module that the host loads adds to the attack surface of the host kernel. This is one more reason that a Spark with Spinifex is a box for one operator.
-
-### 6. Run ECS and EKS on `gb10`
-
-ECS container instances and EKS managed node groups can use the `gb10` family. Tasks and pods that ask for a GPU get the GB10 GPU.
-
-Use `gb10.large` or a larger type for real GPU workloads. A model server and the CUDA Python libraries do not fit in the 2 GiB of a `gb10.small`.
-
-#### Import the arm64 worker images
-
-Spinifex publishes arm64 ECS and EKS worker images. Import the GPU images for `gb10` instances, and the CPU EKS image for the control plane of an EKS cluster:
+ECS container instances and EKS managed node groups can use the `gb10` family. Import the arm64 worker images once:
 
 ```bash
 sudo spx admin images import --name spinifex-ecs-node-gpu-arm64
@@ -239,51 +231,11 @@ sudo spx admin images import --name spinifex-eks-node-gpu-arm64
 sudo spx admin images import --name spinifex-eks-node-arm64
 ```
 
-Each import prints the AMI ID of the image. The GPU images are 16 GiB. The arm64 GPU images do not install an NVIDIA kernel driver, because a `gb10` instance uses the host driver.
-
-#### ECS
-
-Add `gb10` capacity to a cluster as for any other GPU instance type: use **Provision capacity** in the console, or launch instances from the AMI ID that the `spinifex-ecs-node-gpu-arm64` import printed, with the `ecsInstanceRole` instance profile. See [ECS](/docs/ecs).
-
-- Each `gb10` container instance reports one GPU. A task asks for it with a `resourceRequirements` entry of type `GPU` and value `1`.
-- An `awsvpc` task gets its own network interface in the subnet of its network configuration, public or private, with its own security groups. A load balancer can target the task address (`targetType: ip`).
-
-#### EKS
-
-Create a managed node group with a `gb10` instance type. Set the disk size to 40 GiB for CUDA workloads. The GPU worker image uses 16 GiB, and the CUDA libraries of a workload need more space.
-
-```bash
-aws eks create-nodegroup \
-  --cluster-name "$CLUSTER" --nodegroup-name gpu \
-  --node-role "$NODE_ROLE_ARN" --subnets "$SUBNET" \
-  --instance-types gb10.large --disk-size 40 \
-  --scaling-config minSize=1,maxSize=1,desiredSize=1
-```
-
-The node group reports the AMI type `AL2023_ARM_64_NVIDIA`, because Spinifex has one GPU worker image for arm64. Spinifex installs the NVIDIA device plugin on the node group.
-
-Each GPU node has the taint `nvidia.com/gpu=present:NoSchedule`. A pod that runs on a GPU node needs a toleration for this taint:
-
-```yaml
-spec:
-  tolerations:
-    - key: nvidia.com/gpu
-      operator: Exists
-      effect: NoSchedule
-  containers:
-    - name: cuda
-      image: nvidia/cuda:13.0.0-base-ubuntu24.04
-      command: ["nvidia-smi"]
-      resources:
-        limits:
-          nvidia.com/gpu: 1
-```
-
-The device plugin offers one `nvidia.com/gpu` on each node. Only one pod on a node can ask for it. To share the GPU with more pods on the same node, do not ask for `nvidia.com/gpu` in those pods. Set `runtimeClassName: nvidia` and the environment variable `NVIDIA_VISIBLE_DEVICES=all`, and keep the toleration. The [shared memory rules](#shared-memory-the-operators-responsibility) apply to these pods too.
+To run GPU tasks and pods, see [ECS](/docs/ecs) and [EKS](/docs/eks).
 
 ## Next steps: deploy the demo with Terraform
 
-The [nvidia-spark-spinifex-demo](https://github.com/mulgadc/nvidia-spark-spinifex-demo) workbook uses OpenTofu to deploy an image pipeline on one Spark. It runs a YOLO detection model on a `gb10.small` and a small quantized LLM, served by Ollama, on a `gb10.large`. The LLM describes each scene. RDS PostgreSQL (`db.t4g.micro`) stores the results, an S3 bucket holds the images, and a web app runs on a `t4g.small`.
+The [nvidia-spark-spinifex-demo](https://github.com/mulgadc/nvidia-spark-spinifex-demo) workbook uses OpenTofu to deploy an AI image pipeline on EC2 instances on one Spark, with the same Terraform that you use on AWS. It runs a YOLO detection model on a `gb10.small` and a small quantized LLM, served by Ollama, on a `gb10.large`. The LLM describes each scene. RDS PostgreSQL (`db.t4g.micro`) stores the results, an S3 bucket holds the images, and a web app runs on a `t4g.small`.
 
 <p align="center">
   <img src="../../../../.github/assets/diagrams/tf-nvidia-spark-demo.svg" alt="Spark demo: a feeder and the web app's Upload page put images in S3; the vision worker on a gb10.small ingests them, asks the LLM on a gb10.large to describe the scene, and stores the result in RDS; both gb10 instances use the GB10 GPU" width="900">
@@ -304,3 +256,19 @@ The managed services sit next to the model. S3 holds the inputs, RDS holds the r
 Each model runs in its own instance, with its own CPU and memory limits, its own root volume and its own security group.
 
 The API surface is the same at the edge and on AWS. The profile that points your tools at the Spark is the one that points them back at AWS, so a workload can move between the two.
+
+## Troubleshooting
+
+### The `gb10` list is empty
+
+The node did not detect the GB10, or `/etc/cdi/nvidia.yaml` is missing. Run `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` and restart `spinifex.target`.
+
+### `nvidia-smi` is not found in the instance
+
+The instance did not start from the Debian 13 arm64 AMI, or it is not a `gb10` type. Check that `AMI_ID` is the ID that the `debian-13-arm64` import printed, and launch again.
+
+## Known limits
+
+- All `gb10` instances share the GPU memory, with no limit for each instance. See [Shared memory](#shared-memory-the-operators-responsibility).
+- A `gb10` instance has its root volume only. You cannot attach another EBS volume.
+- A `gb10` instance uses the host kernel. It can make the host load a network-device kernel module, for example with `ip link add type dummy`. Each module adds to the attack surface of the host kernel, so a Spark with Spinifex is a box for one operator.

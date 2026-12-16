@@ -533,3 +533,207 @@ func TestESM_PauseSkipsSplitEventBehindAnUnsettledDelete(t *testing.T) {
 		require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
 	})
 }
+
+// faultStore is a mapping store whose List can omit a key, whose Get can fail,
+// and whose Disabled write or Remove can commit and still return an error.
+type faultStore struct {
+	*eventsource.Store
+	mu         sync.Mutex
+	omit       string
+	getErr     error
+	lostUpdate bool
+	lostRemove bool
+}
+
+var errLostReply = errors.New("nats: timeout")
+
+func (f *faultStore) fault(set func(f *faultStore)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	set(f)
+}
+
+func (f *faultStore) List(ctx context.Context) ([]eventsource.Entry, error) {
+	entries, err := f.Store.List(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kept := entries[:0]
+	for _, e := range entries {
+		if e.Mapping.UUID != f.omit {
+			kept = append(kept, e)
+		}
+	}
+	return kept, err
+}
+
+func (f *faultStore) Get(ctx context.Context, uuid string) (eventsource.Mapping, uint64, error) {
+	f.mu.Lock()
+	err := f.getErr
+	f.mu.Unlock()
+	if err != nil {
+		return eventsource.Mapping{}, 0, err
+	}
+	return f.Store.Get(ctx, uuid)
+}
+
+func (f *faultStore) Update(ctx context.Context, m eventsource.Mapping, revision uint64) (uint64, error) {
+	rev, err := f.Store.Update(ctx, m, revision)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil && f.lostUpdate && m.State == eventsource.StateDisabled {
+		f.lostUpdate = false
+		return 0, errLostReply
+	}
+	return rev, err
+}
+
+func (f *faultStore) Remove(ctx context.Context, uuid string, revision uint64) error {
+	err := f.Store.Remove(ctx, uuid, revision)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil && f.lostRemove {
+		f.lostRemove = false
+		return errLostReply
+	}
+	return err
+}
+
+func withFaults(r *esmRuntime, store *eventsource.Store) *faultStore {
+	f := &faultStore{Store: store}
+	r.store = func(context.Context) (esmStore, error) { return f, nil }
+	return f
+}
+
+// A listing that omits a paused mapping, or a keyed read that cannot confirm
+// its absence, keeps the worker and its tracker. Disabled follows the result
+// of the receive the SQS worker had taken.
+func TestESM_ListingMissKeepsTheTakenReceive(t *testing.T) {
+	rl := &relay.Relay{PollerStale: time.Hour}
+	inv := &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"}}
+	r, store := newRelayESM(t, rl, inv)
+	faults := withFaults(r, store)
+	ctx := t.Context()
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.NoError(t, store.Create(ctx, esmMapping("u1")))
+	r.reconcile(ctx, workers)
+	w := workers["u1"]
+	require.NotNil(t, w)
+	receive := takeWork(t, rl)
+	require.Equal(t, relay.OpReceiveMessage, receive.Op)
+	setState(t, store, "u1", eventsource.StateDisabling)
+
+	faults.fault(func(f *faultStore) { f.omit = "u1" })
+	r.reconcile(ctx, workers)
+	require.Same(t, w, workers["u1"], "a listing miss of a mapping that exists keeps its worker")
+	faults.fault(func(f *faultStore) { f.getErr = errLostReply })
+	r.reconcile(ctx, workers)
+	require.Same(t, w, workers["u1"], "an inconclusive read keeps the worker")
+	require.False(t, w.joined())
+	faults.fault(func(f *faultStore) { f.omit, f.getErr = "", nil })
+
+	r.reconcile(ctx, workers)
+	r.reconcile(ctx, workers)
+	require.Equal(t, eventsource.StateDisabling, mappingState(t, store, "u1").State)
+	require.Equal(t, relay.Delivered, complete(t, rl, receive, receivedOutput(t, "m1")))
+	joinWorker(t, w)
+	r.reconcile(ctx, workers)
+	require.Equal(t, eventsource.StateDisabled, mappingState(t, store, "u1").State)
+	require.Zero(t, inv.count(), "a batch returned after the pause is not invoked")
+	require.Empty(t, workers)
+}
+
+// A confirmed removal retires the startup hold. The mapping recreated under
+// the same UUID becomes Disabled once its own worker has stopped.
+func TestESM_RecreatedMappingDropsTheStartupHold(t *testing.T) {
+	for name, lost := range map[string]bool{"removed": false, "remove reply lost": true} {
+		t.Run(name, func(t *testing.T) {
+			r, store, _ := newTestESM(t, &esmQueue{}, &esmInvokes{})
+			faults := withFaults(r, store)
+			ctx := t.Context()
+			require.NoError(t, store.Create(ctx, esmMapping("u1")))
+			workers := map[string]*esmWorker{}
+			r.reconcile(ctx, workers)
+			require.NotNil(t, workers["u1"])
+
+			faults.fault(func(f *faultStore) { f.lostRemove = lost })
+			setState(t, store, "u1", eventsource.StateDeleting)
+			r.reconcile(ctx, workers)
+			_, _, err := store.Get(ctx, "u1")
+			require.ErrorIs(t, err, eventsource.ErrNotFound)
+			if lost {
+				r.reconcile(ctx, workers)
+			}
+
+			require.NoError(t, store.Create(ctx, esmMapping("u1")))
+			r.reconcile(ctx, workers)
+			w := workers["u1"]
+			require.NotNil(t, w)
+			setState(t, store, "u1", eventsource.StateDisabling)
+			r.reconcile(ctx, workers)
+			joinWorker(t, w)
+			r.reconcile(ctx, workers)
+			m := mappingState(t, store, "u1")
+			require.Equal(t, eventsource.StateDisabled, m.State)
+			require.Equal(t, eventsource.ReasonUserInitiated, m.StateTransitionReason)
+		})
+	}
+}
+
+// A Disabled write that commits but loses its reply still frees the worker
+// slot, so a resume before the next pass starts exactly one worker.
+func TestESM_LostDisabledReplyResumesOneWorker(t *testing.T) {
+	q := &esmQueue{}
+	r, store, _ := newTestESM(t, q, &esmInvokes{})
+	faults := withFaults(r, store)
+	ctx := t.Context()
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	require.NoError(t, store.Create(ctx, esmMapping("u1")))
+	r.reconcile(ctx, workers)
+	w := workers["u1"]
+	require.NotNil(t, w)
+	setState(t, store, "u1", eventsource.StateDisabling)
+	r.reconcile(ctx, workers)
+	joinWorker(t, w)
+
+	faults.fault(func(f *faultStore) { f.lostUpdate = true })
+	r.reconcile(ctx, workers)
+	require.Equal(t, eventsource.StateDisabled, mappingState(t, store, "u1").State)
+	require.Empty(t, workers)
+
+	setState(t, store, "u1", eventsource.StateEnabled)
+	r.reconcile(ctx, workers)
+	require.Len(t, workers, 1)
+	resumed := workers["u1"]
+	require.NotNil(t, resumed)
+	require.NotSame(t, w, resumed)
+	_, before := q.state()
+	require.Eventually(t, func() bool { _, n := q.state(); return n > before }, 5*time.Second, 10*time.Millisecond,
+		"the resumed worker polls the queue")
+}
+
+// The write that records Disabled stamps LastModified with the stop time.
+func TestESM_DisabledStampsLastModified(t *testing.T) {
+	r, store, _ := newTestESM(t, &esmQueue{}, &esmInvokes{})
+	ctx := t.Context()
+	paused := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	workers := map[string]*esmWorker{}
+	r.reconcile(ctx, workers)
+	m := esmMapping("u1")
+	m.LastModified = paused
+	require.NoError(t, store.Create(ctx, m))
+	r.reconcile(ctx, workers)
+	w := workers["u1"]
+	require.NotNil(t, w)
+	setState(t, store, "u1", eventsource.StateDisabling)
+	r.reconcile(ctx, workers)
+	joinWorker(t, w)
+
+	stopped := paused.Add(90*time.Second + 1234567*time.Nanosecond)
+	r.now = func() time.Time { return stopped }
+	r.reconcile(ctx, workers)
+	got := mappingState(t, store, "u1")
+	require.Equal(t, eventsource.StateDisabled, got.State)
+	require.True(t, got.LastModified.Equal(stopped.Truncate(time.Millisecond)), "LastModified %v", got.LastModified)
+}

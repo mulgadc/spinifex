@@ -134,12 +134,17 @@ type e2ePasses struct {
 	change e2eChange
 	mu     sync.Mutex
 	n      int
+	// listed counts the Lists that returned, the first being the startup inventory.
+	listed int
 }
 
 func (p *e2ePasses) List(ctx context.Context) ([]eventsource.Entry, error) {
 	entries, err := p.esmStore.List(ctx)
 	p.mu.Lock()
 	p.n++
+	if err == nil {
+		p.listed++
+	}
 	p.mu.Unlock()
 	p.change.fire()
 	return entries, err
@@ -149,6 +154,12 @@ func (p *e2ePasses) count() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.n
+}
+
+func (p *e2ePasses) inventoried() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.listed > 0
 }
 
 // awaitPasses waits until n more reconcile passes have started.
@@ -231,6 +242,7 @@ func TestESM_SignedPauseAndResumeThroughTheGateway(t *testing.T) {
 	fns := e2eLambda(s.tap, s.endpoint, s.cred)
 	url := s.createQueue(t, producer, "in")
 	s.start(t)
+	awaitEvent(t, "the startup inventory", &passes.change, passes.inventoried)
 
 	created, err := fns.CreateEventSourceMappingWithContext(ctx, &lambda.CreateEventSourceMappingInput{
 		FunctionName: aws.String("f"), EventSourceArn: aws.String(esmQueueARN), BatchSize: aws.Int64(1),

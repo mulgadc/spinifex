@@ -52,6 +52,12 @@ func validateTransition(from, to EndpointState) error {
 	return fmt.Errorf("%w: %s -> %s", ErrIllegalTransition, from, to)
 }
 
+// PendingENI is an acknowledged interface ID and its system subnet.
+type PendingENI struct {
+	ID       string `json:"id"`
+	SubnetID string `json:"subnet_id"`
+}
+
 // EndpointRecord is the KV-persisted state of one model's serving endpoint.
 // JSON tags are explicit as this struct crosses NATS subjects (DescribeEndpoint).
 type EndpointRecord struct {
@@ -74,6 +80,10 @@ type EndpointRecord struct {
 	// volume — see Members for every member's.
 	ENIID           string `json:"eni_id,omitempty"`
 	WeightsVolumeID string `json:"weights_volume_id,omitempty"`
+
+	// PendingENI names a serving interface the VPC owner acknowledged before it
+	// allocated anything. The full inventory write replaces it with ENIID.
+	PendingENI *PendingENI `json:"pending_eni,omitempty"`
 
 	// PrivateIP is the bundle's shared serving VM's own system-VPC address.
 	// Every member listens here, at its own Members[modelID].Port.

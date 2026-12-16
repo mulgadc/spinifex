@@ -34,6 +34,23 @@ const bedrockInstanceTagKey = "spinifex:bedrock-endpoint"
 // triggered by that deadline expiring, and a dead context deletes nothing.
 const rollbackTimeout = 60 * time.Second
 
+// eniAcknowledger records a new interface ID and its subnet before the VPC
+// owner makes any effect. Its error stops the create with no VPC effects.
+type eniAcknowledger = func(ctx context.Context, eniID, subnetID string) error
+
+// eniNotAllocated is the mark the VPC owner puts on an acknowledged create
+// that made no VPC effects.
+type eniNotAllocated interface{ ENINotAllocated() bool }
+
+func isENINotAllocated(err error) bool {
+	var marked eniNotAllocated
+	return errors.As(err, &marked) && marked.ENINotAllocated()
+}
+
+// errRollbackIncomplete marks a launch that stopped before any guest started
+// but could not confirm every undo.
+var errRollbackIncomplete = errors.New("rollback incomplete")
+
 // ErrNoWeightsStaged is returned when no weights snapshot has been staged for
 // a model that otherwise has a serving spec — an operator must PutWeights
 // before the model is servable.
@@ -41,6 +58,8 @@ var ErrNoWeightsStaged = errors.New("bedrock: no weights snapshot staged for thi
 
 type launchVPCProvisioner interface {
 	CreateNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string) (*ec2.CreateNetworkInterfaceOutput, error)
+	// CreateNetworkInterfaceAcknowledged calls ack before any VPC effect.
+	CreateNetworkInterfaceAcknowledged(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, ack eniAcknowledger) (*ec2.CreateNetworkInterfaceOutput, error)
 	DescribeNetworkInterfaces(ctx context.Context, input *ec2.DescribeNetworkInterfacesInput, accountID string) (*ec2.DescribeNetworkInterfacesOutput, error)
 	DeleteNetworkInterface(ctx context.Context, input *ec2.DeleteNetworkInterfaceInput, accountID string) (*ec2.DeleteNetworkInterfaceOutput, error)
 	DetachENI(ctx context.Context, accountID, eniID string) error
@@ -96,6 +115,9 @@ type LaunchInput struct {
 	GroupID      string
 	InstanceType string
 	Members      []LaunchMemberInput
+	// AcknowledgeENI, when set, records the serving interface ID before the
+	// VPC owner makes any effect. Its error stops the create with no VPC effects.
+	AcknowledgeENI eniAcknowledger
 	// Stage, when set, records the primary ENI and weights volumes before the
 	// launcher is called. An error from it stops the launch before dispatch.
 	Stage func(ctx context.Context, staged *LaunchOutput) error
@@ -227,16 +249,16 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	// Undo in reverse creation order. Each step appends its own undo as soon
 	// as the resource exists.
 	var rollback []func(context.Context) error
-	// inventory is set once the launcher may act. From then on only a marked
-	// refusal whose undo completes releases it; any other outcome returns it.
-	var inventory *LaunchOutput
-	vmStarted := false
+	// retained is what the claim names. Once a callee may have acted beyond
+	// it (unknown), only a marked refusal whose undo completes releases it.
+	var retained *LaunchOutput
+	unknown, vmStarted := false, false
 	defer func() {
 		if err == nil || vmStarted {
 			return
 		}
-		if inventory != nil && !errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched) {
-			out = inventory
+		if unknown && !errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched) {
+			out = retained
 			return
 		}
 		// Detached, so a failure caused by the caller's own deadline can still clean up.
@@ -246,16 +268,22 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		for _, v := range slices.Backward(rollback) {
 			rbErrs = append(rbErrs, v(rbCtx))
 		}
-		if rbErr := errors.Join(rbErrs...); rbErr != nil && inventory != nil {
-			out = inventory
-			err = fmt.Errorf("%w; rollback incomplete: %w", err, rbErr)
+		if rbErr := errors.Join(rbErrs...); rbErr != nil && retained != nil {
+			out = retained
+			err = fmt.Errorf("%w; %w: %w", err, errRollbackIncomplete, rbErr)
 		}
 	}()
 
-	eni, err := createLaunchENI(ctx, deps.VPC, systemSubnetID, in.GroupID)
+	eni, err := createLaunchENI(ctx, deps.VPC, systemSubnetID, in.GroupID, in.AcknowledgeENI)
 	if err != nil {
+		if eni != nil {
+			// The interface may exist under its acknowledged ID.
+			unknown = true
+			retained = &LaunchOutput{ENIID: eni.id}
+		}
 		return nil, err
 	}
+	retained = &LaunchOutput{ENIID: eni.id, PrivateIP: eni.ip}
 	rollback = append(rollback, func(ctx context.Context) error {
 		return deleteLaunchENI(ctx, deps.VPC, eni.id)
 	})
@@ -316,7 +344,8 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 			return nil, fmt.Errorf("bedrock: record launch inventory for %s: %w", in.GroupID, err)
 		}
 	}
-	inventory = known
+	retained = known
+	unknown = true
 
 	sysOut, err := deps.Instance.LaunchSystemInstance(&systeminstance.SystemInstanceInput{
 		BootMode:     systeminstance.BootAMI,
@@ -420,9 +449,11 @@ type launchENI struct {
 }
 
 // The system NIC is unreachable from any customer VPC — a serving VM has no
-// customer-facing surface — so it needs no security group of its own.
-func createLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, subnetID, modelID string) (*launchENI, error) {
-	out, err := vpcSvc.CreateNetworkInterface(ctx, &ec2.CreateNetworkInterfaceInput{
+// customer-facing surface — so it needs no security group of its own. On
+// error, a non-nil result carries only the acknowledged ID the NIC may hold.
+func createLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, subnetID, modelID string, ack eniAcknowledger) (*launchENI, error) {
+	var ackedID string
+	out, err := vpcSvc.CreateNetworkInterfaceAcknowledged(ctx, &ec2.CreateNetworkInterfaceInput{
 		SubnetId:    aws.String(subnetID),
 		Description: aws.String("Bedrock serving NIC for " + modelID),
 		TagSpecifications: []*ec2.TagSpecification{{
@@ -432,18 +463,37 @@ func createLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, subnetID,
 				{Key: aws.String(bedrockInstanceTagKey), Value: aws.String(modelID)},
 			},
 		}},
-	}, awsidentifiers.GlobalAccountID)
-	if err != nil {
+	}, awsidentifiers.GlobalAccountID, func(ctx context.Context, eniID, ackSubnetID string) error {
+		if eniID == "" {
+			return errors.New("acknowledged empty interface ID")
+		}
+		if ackSubnetID != subnetID {
+			return fmt.Errorf("acknowledged subnet %s, want %s", ackSubnetID, subnetID)
+		}
+		if ack != nil {
+			if err := ack(ctx, eniID, ackSubnetID); err != nil {
+				return err
+			}
+		}
+		ackedID = eniID
+		return nil
+	})
+	if ackedID == "" && err != nil || isENINotAllocated(err) {
 		return nil, fmt.Errorf("bedrock: create ENI in subnet %s: %w", subnetID, err)
 	}
-	if out == nil || out.NetworkInterface == nil ||
-		aws.StringValue(out.NetworkInterface.NetworkInterfaceId) == "" ||
-		aws.StringValue(out.NetworkInterface.PrivateIpAddress) == "" {
-		return nil, fmt.Errorf("bedrock: create ENI in subnet %s: incomplete interface returned", subnetID)
+	if err != nil {
+		return &launchENI{id: ackedID}, fmt.Errorf("bedrock: create ENI %s in subnet %s: outcome unknown: %w", ackedID, subnetID, err)
 	}
-	ni := out.NetworkInterface
+	var ni *ec2.NetworkInterface
+	if out != nil {
+		ni = out.NetworkInterface
+	}
+	if ni == nil || ackedID == "" || aws.StringValue(ni.NetworkInterfaceId) != ackedID ||
+		aws.StringValue(ni.SubnetId) != subnetID || aws.StringValue(ni.PrivateIpAddress) == "" {
+		return &launchENI{id: ackedID}, fmt.Errorf("bedrock: create ENI in subnet %s: reply does not confirm acknowledged interface %q", subnetID, ackedID)
+	}
 	return &launchENI{
-		id:  aws.StringValue(ni.NetworkInterfaceId),
+		id:  ackedID,
 		ip:  aws.StringValue(ni.PrivateIpAddress),
 		mac: aws.StringValue(ni.MacAddress),
 	}, nil

@@ -165,13 +165,43 @@ type fakeVPC struct {
 	deleted  []string
 	detached []string
 	records  map[string]*ec2.NetworkInterface
+	// acked lists every acknowledged ID; refuseAllocation, when set, makes an
+	// acknowledged create refuse with no effects.
+	acked            []string
+	refuseAllocation error
 }
 
 func (f *fakeVPC) CreateNetworkInterface(_ context.Context, in *ec2.CreateNetworkInterfaceInput, _ string) (*ec2.CreateNetworkInterfaceOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextID++
+	return f.recordLocked(f.nextID, in), nil
+}
+
+// notAllocatedError carries the VPC owner's no-effects mark.
+type notAllocatedError struct{ error }
+
+func (notAllocatedError) ENINotAllocated() bool { return true }
+
+func (f *fakeVPC) CreateNetworkInterfaceAcknowledged(ctx context.Context, in *ec2.CreateNetworkInterfaceInput, _ string, ack eniAcknowledger) (*ec2.CreateNetworkInterfaceOutput, error) {
+	f.mu.Lock()
+	f.nextID++
 	id := f.nextID
+	f.mu.Unlock()
+	eniID := fmt.Sprintf("eni-%d", id)
+	if err := ack(ctx, eniID, aws.StringValue(in.SubnetId)); err != nil {
+		return nil, notAllocatedError{fmt.Errorf("acknowledge %s: %w", eniID, err)}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acked = append(f.acked, eniID)
+	if f.refuseAllocation != nil {
+		return nil, notAllocatedError{f.refuseAllocation}
+	}
+	return f.recordLocked(id, in), nil
+}
+
+func (f *fakeVPC) recordLocked(id int, in *ec2.CreateNetworkInterfaceInput) *ec2.CreateNetworkInterfaceOutput {
 	eniID := fmt.Sprintf("eni-%d", id)
 	f.created = append(f.created, eniID)
 	ni := &ec2.NetworkInterface{
@@ -185,7 +215,7 @@ func (f *fakeVPC) CreateNetworkInterface(_ context.Context, in *ec2.CreateNetwor
 		f.records = map[string]*ec2.NetworkInterface{}
 	}
 	f.records[eniID] = ni
-	return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: ni}, nil
+	return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: ni}
 }
 
 // putRecord seeds an ENI the fake did not mint, so a test can present the

@@ -120,8 +120,35 @@ func (r *ENIRecord) LiveAttachment() bool {
 	return r.Status == "in-use" || r.InstanceId != "" || r.AttachmentId != ""
 }
 
+// ErrENINotAllocated marks an acknowledged create that made no VPC effects:
+// no IP allocation, ENI record or port.
+var ErrENINotAllocated = errors.New("network interface not allocated")
+
+type eniNotAllocatedError struct{ err error }
+
+func (e *eniNotAllocatedError) Error() string        { return e.err.Error() }
+func (e *eniNotAllocatedError) Unwrap() error        { return e.err }
+func (e *eniNotAllocatedError) Is(target error) bool { return target == ErrENINotAllocated }
+
+// ENINotAllocated lets a consumer detect the mark without importing vpc.
+func (e *eniNotAllocatedError) ENINotAllocated() bool { return true }
+
 // CreateNetworkInterface creates a new ENI in the specified subnet.
 func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string) (*ec2.CreateNetworkInterfaceOutput, error) {
+	return s.createNetworkInterface(ctx, input, accountID, nil)
+}
+
+// CreateNetworkInterfaceAcknowledged calls ack with the new ID and validated
+// subnet before any VPC effect; an ack error stops the create. Only an
+// ErrENINotAllocated error proves the create made no VPC effects.
+func (s *VPCServiceImpl) CreateNetworkInterfaceAcknowledged(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, ack func(ctx context.Context, eniID, subnetID string) error) (*ec2.CreateNetworkInterfaceOutput, error) {
+	if ack == nil {
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	return s.createNetworkInterface(ctx, input, accountID, ack)
+}
+
+func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, ack func(ctx context.Context, eniID, subnetID string) error) (*ec2.CreateNetworkInterfaceOutput, error) {
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -158,6 +185,11 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 	}
 
 	eniId := awsidentifiers.GenerateResourceID("eni")
+	if ack != nil {
+		if err := ack(ctx, eniId, subnetId); err != nil {
+			return nil, &eniNotAllocatedError{fmt.Errorf("acknowledge network interface %s: %w", eniId, err)}
+		}
+	}
 
 	// Allocate IP from subnet, or claim the caller's requested address.
 	var privateIP string
@@ -175,8 +207,16 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 		}
 		privateIP = ip
 	} else {
-		ip, err := s.ipam.AllocateIP(ctx, subnetId, subnet.CidrBlock, PurposeENIPrimary, eniId)
+		allocate := s.ipam.AllocateIP
+		if ack != nil {
+			allocate = s.ipam.allocateIPOnce
+		}
+		ip, err := allocate(ctx, subnetId, subnet.CidrBlock, PurposeENIPrimary, eniId)
 		if err != nil {
+			if ack != nil && errors.Is(err, ErrSubnetExhausted) {
+				slog.WarnContext(ctx, "CreateNetworkInterface: subnet exhausted", "eniId", eniId, "subnetId", subnetId, "err", err)
+				return nil, &eniNotAllocatedError{errors.New(awserrors.ErrorServerInternal)}
+			}
 			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		privateIP = ip

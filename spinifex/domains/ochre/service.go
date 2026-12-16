@@ -247,7 +247,7 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 		defer func() {
 			if r := recover(); r != nil {
 				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "staged", staged, "panic", r)
-				// A staged launch keeps the record that names its resources.
+				// A claim that names any resource keeps it.
 				if !staged {
 					s.abortLaunch(launchCtx, key, in.ModelID, claimRev)
 				}
@@ -318,7 +318,7 @@ func (s *Service) evictForCapacity(ctx context.Context, wantModelID string, minV
 
 // runLaunch launches the group's VM once, records it, and probes readiness.
 // Each write is a CAS on the previous write's revision, from claimRev, so a
-// superseded claim is never overwritten. staged is set once the inventory is recorded.
+// superseded claim is never overwritten. staged is set once the claim names any resource.
 func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, claimRev uint64, spec CoServeGroupSpec, staged *bool) {
 	members := make([]LaunchMemberInput, 0, len(spec.Members))
 	for _, m := range spec.Members {
@@ -329,9 +329,22 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		GroupID:      spec.GroupID,
 		InstanceType: spec.InstanceType,
 		Members:      members,
+		AcknowledgeENI: func(ctx context.Context, eniID, subnetID string) error {
+			pendingRec := rec
+			pendingRec.PendingENI = &PendingENI{ID: eniID, SubnetID: subnetID}
+			pendingRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &pendingRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = pendingRec, next
+			*staged = true
+			return nil
+		},
 		Stage: func(ctx context.Context, known *LaunchOutput) error {
 			stagedRec := rec
 			applyLaunchOutput(&stagedRec, known)
+			stagedRec.PendingENI = nil
 			stagedRec.Generation++
 			next, err := s.store.CompareAndSet(ctx, key, &stagedRec, rev)
 			if err != nil {
@@ -352,11 +365,16 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 	}
 	if out.InstanceID == "" {
 		notLaunched := errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched)
-		msg := "bedrock: serving VM launch outcome unknown; keeping the claim and its resources"
-		if notLaunched {
-			msg = "bedrock: launch refused before any guest started but rollback is incomplete; keeping the claim and its resources"
+		var msg string
+		switch {
+		case errors.Is(err, errRollbackIncomplete):
+			msg = "bedrock: launch stopped before any guest started but rollback is incomplete; keeping the claim and its resources"
+		case rec.PendingENI != nil:
+			msg = "bedrock: serving ENI create outcome unknown; keeping the claim and its acknowledged interface"
+		default:
+			msg = "bedrock: serving VM launch outcome unknown; keeping the claim and its resources"
 		}
-		slog.ErrorContext(ctx, msg, "group", spec.GroupID, "eni", rec.ENIID,
+		slog.ErrorContext(ctx, msg, "group", spec.GroupID, "eni", rec.ENIID, "pendingEni", rec.PendingENI,
 			"weightsVolumes", memberVolumeIDs(rec.Members), "notLaunched", notLaunched, "err", err)
 		return
 	}

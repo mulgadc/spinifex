@@ -159,7 +159,7 @@ func TestEnsure_ReachesReady(t *testing.T) {
 	assert.Equal(t, StateReady, desc.Endpoint.State)
 	assert.NotEmpty(t, desc.Endpoint.BaseURL)
 	assert.False(t, desc.Endpoint.ReadyAt.IsZero())
-	assert.EqualValues(t, 4, desc.Endpoint.Generation, "claim, staged inventory, started-VM identities, READY")
+	assert.EqualValues(t, 5, desc.Endpoint.Generation, "claim, pending ENI, staged inventory, started-VM identities, READY")
 }
 
 // A VM the launch reported started has run, so a later readiness failure
@@ -193,7 +193,8 @@ func TestEnsure_ReadinessFailureAfterStartedVMRetainsVMAndDependents(t *testing.
 	}
 	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes)
 	assert.Contains(t, volumes, got.WeightsVolumeID)
-	assert.EqualValues(t, 3, got.Generation)
+	assert.Nil(t, got.PendingENI, "the staged inventory replaced the pending ENI")
+	assert.EqualValues(t, 4, got.Generation)
 }
 
 // definiteRefusal is a launcher refusal marked as made before any guest started.
@@ -341,14 +342,36 @@ func TestEnsure_PanicAfterDispatchRetainsInventory(t *testing.T) {
 	assertStagedClaimRetained(t, s, h)
 }
 
-// A panic before the inventory is staged keeps the pre-dispatch recovery: the
-// claim reverts so a retry gets a clean record.
-func TestEnsure_PanicBeforeDispatchRevertsToAbsent(t *testing.T) {
+// A panic after the ENI is acknowledged keeps the claim that names it.
+func TestEnsure_PanicAfterENIAcknowledgedRetainsClaim(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withVolumeHook(h, func() {
 		panic("staging interrupted")
 	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher was never called")
+	assert.Empty(t, h.vpc.deleted, "the acknowledged ENI is kept")
+	got, found, err := s.store.get(t.Context(), resolveKey(awsidentifiers.GlobalAccountID, testModelID))
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, StateStarting, got.State)
+	require.NotNil(t, got.PendingENI)
+	assert.Equal(t, "eni-2", got.PendingENI.ID)
+}
+
+// A panic before the ENI is acknowledged keeps the pre-dispatch recovery: the
+// claim reverts so a retry gets a clean record.
+func TestEnsure_PanicBeforeENIAcknowledgedRevertsToAbsent(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	vpc := &ackHookVPC{fakeVPC: h.vpc, beforeAck: func(context.Context, string) { panic("create interrupted") }}
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil,
+		func(d *LaunchDeps) { d.VPC = vpc })
 
 	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)

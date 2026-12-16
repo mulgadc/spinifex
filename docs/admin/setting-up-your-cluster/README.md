@@ -52,7 +52,7 @@ INSTANCE_TYPE=t3.micro; [ "$ARCH" = arm64 ] && INSTANCE_TYPE=t4g.micro
 echo "$ARCH $INSTANCE_TYPE"
 ```
 
-`ARCH` is `x86_64` or `arm64`. On an arm64 host such as the NVIDIA GB10, see also [NVIDIA Spark (GB10)](../../hardware/nvidia/spark/README.md).
+`ARCH` is `x86_64` or `arm64`. On an arm64 host such as the NVIDIA GB10, see also [NVIDIA Spark (GB10)](/hardware/nvidia/spark).
 
 ## Instructions
 
@@ -87,7 +87,7 @@ done
 | `spinifex-ecs-node`     | ECS container instances          | Alpine 3.21.7 + containerd + ecs-agent          |
 | `spinifex-eks-node`     | EKS control plane and nodegroups | Alpine 3.21.7 + K3s v1.32.5 + eks-token-webhook + eks-etcd-member |
 
-For GPU workloads on an x86_64 host, also import `spinifex-ecs-node-gpu` and `spinifex-eks-node-gpu`. For the GB10, see [NVIDIA Spark (GB10)](../../hardware/nvidia/spark/README.md).
+For GPU workloads on an x86_64 host, also import `spinifex-ecs-node-gpu` and `spinifex-eks-node-gpu`. For the GB10, see [NVIDIA Spark (GB10)](/hardware/nvidia/spark).
 
 ## 2. Create an SSH Key
 

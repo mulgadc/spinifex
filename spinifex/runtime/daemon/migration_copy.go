@@ -15,6 +15,7 @@ import (
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
 	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
@@ -70,6 +71,7 @@ func (d *Daemon) startMigrationCopy() bool {
 			slog.WarnContext(d.ctx, "migration copy executor not started", "err", err)
 			return
 		}
+		followCopySeals(d.ctx, ex)
 		d.migrationCopyAdmits.Store(ex.Admissions != nil)
 		defer d.migrationCopyAdmits.Store(false)
 		d.migrationCopyRunning.Store(true)
@@ -77,6 +79,23 @@ func (d *Daemon) startMigrationCopy() bool {
 		ex.Run(d.ctx)
 	}()
 	return true
+}
+
+// followCopySeals writes this daemon's migration presence and drops the
+// cached AWS sessions of each sealed account. A copy stops at its record's
+// delete request.
+func followCopySeals(ctx context.Context, ex *run.Executor) {
+	gate, ok := ex.Admissions.(*accounttermination.Gate)
+	if !ok {
+		return
+	}
+	clients, _ := ex.Clients.(run.Clients)
+	cache, _ := clients.Sessions.(*issuer.Cache)
+	gate.Follow(ctx, func(accountID string) {
+		if cache != nil {
+			cache.DropAccount(accountID)
+		}
+	})
 }
 
 // errMigrationCopyUnavailable marks a missing input that a retry does not supply.
@@ -173,8 +192,12 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		return nil, fmt.Errorf("migration issuer: %w", err)
 	}
 	awsHTTP := &http.Client{Timeout: migrationCopyAWSTimeout}
+	gate := &accounttermination.Gate{NC: d.natsConn, JS: js, KV: kv, Bucket: connect.Bucket,
+		Node: d.node, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleDaemon}
 	conns := &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss,
-		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}}
+		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}, Seals: gate}
+	cache := issuer.NewCache(iss, conns.Sessions, conns, nil)
+	gate.Sessions = cache.Accounts
 
 	iamSvc, err := iamdomain.NewIAMServiceWithRetry(ctx, d.natsConn, masterKey)
 	if err != nil {
@@ -205,7 +228,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 			netaddr.DialTarget(d.config.Predastore.Host), d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey)},
 		Connections: conns,
 		Local:       sts,
-		Clients:     run.Clients{Config: cfg, Sessions: issuer.NewCache(iss, conns.Sessions, conns, nil)},
+		Clients:     run.Clients{Config: cfg, Sessions: cache},
 		Volumes:     migrationVolumes{d.volumeService},
 		Exports:     &migrationExports{provider: d.ebsProvider, nodeID: d.node},
 		Quota:       migrationQuota{svc: quota, d: d},
@@ -213,8 +236,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		Generate: func(a *run.Assessment, accountID, id string) (*generate.Project, error) {
 			return run.GenerateProject(cfg, a, accountID, id)
 		},
-		Admissions: &accounttermination.Gate{NC: d.natsConn, JS: js, KV: kv, Bucket: connect.Bucket,
-			Node: d.node, Instance: accounttermination.NewInstance()},
+		Admissions: gate,
 		NodeID: d.node,
 		Region: d.config.Region,
 		Zone:   d.config.AZ,

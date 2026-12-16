@@ -94,7 +94,9 @@ type Admitter interface {
 
 // Gate admits work only while the account is unsealed. The admission record
 // is stored by the stream leader only if the seal key has no message, so an
-// admission is either ordered before the seal or refused.
+// admission is either ordered before the seal or refused. The gate's presence
+// record lists the admissions it holds, so a drain can tell a released one
+// from one still running.
 type Gate struct {
 	NC       *nats.Conn
 	JS       jetstream.JetStream
@@ -102,6 +104,18 @@ type Gate struct {
 	Bucket   string
 	Node     string
 	Instance string
+	// Role is the process role, gateway or daemon, in the presence record.
+	Role string
+	// Sessions lists the accounts whose AWS sessions this process caches.
+	Sessions func() []string
+	// Every is the presence interval; zero means the default.
+	Every time.Duration
+	// Now is the presence clock.
+	Now func() time.Time
+
+	mu    sync.Mutex
+	held  map[string]struct{}
+	first uint64
 }
 
 var _ Admitter = (*Gate)(nil)
@@ -113,8 +127,8 @@ func (g *Gate) Admit(ctx context.Context, accountID, action string) (Release, er
 	if g == nil || g.NC == nil || g.JS == nil || g.KV == nil || g.Bucket == "" {
 		return nil, fmt.Errorf("%w: no admission store", ErrUnknown)
 	}
-	if !validToken(accountID) || !validToken(g.Node) || !validToken(g.Instance) || !validToken(action) {
-		return nil, fmt.Errorf("%w: invalid account, node, instance or action", ErrUnknown)
+	if !validToken(accountID) || !validToken(g.Node) || !validToken(g.Instance) || !validToken(action) || !validRole(g.Role) {
+		return nil, fmt.Errorf("%w: invalid account, node, instance, role or action", ErrUnknown)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnknown, err)
@@ -122,6 +136,7 @@ func (g *Gate) Admit(ctx context.Context, accountID, action string) (Release, er
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	key := AdmissionKey(accountID, g.Node, g.Instance, action+"-"+hex.EncodeToString(b))
+	g.hold(key)
 	err := kvstore.ConfirmUnchanged(ctx, g.NC, g.Bucket, key, SealKey(accountID), 0)
 	if err == nil {
 		err = g.stored(ctx, key)
@@ -150,10 +165,24 @@ func (g *Gate) stored(ctx context.Context, key string) error {
 	return nil
 }
 
+// hold lists the key before it is written, so each presence record stored
+// after the admission names it until its release.
+func (g *Gate) hold(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held == nil {
+		g.held = map[string]struct{}{}
+	}
+	g.held[key] = struct{}{}
+}
+
 func (g *Gate) release(key string) Release {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			g.mu.Lock()
+			delete(g.held, key)
+			g.mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 			defer cancel()
 			if err := g.KV.Delete(ctx, key); err != nil {
@@ -230,6 +259,28 @@ func (s *Sealer) Seal(ctx context.Context, accountID, operationID string, fence 
 		return SealResult{}, fmt.Errorf("authority lost after the seal: %w", err)
 	}
 	return res, nil
+}
+
+// Proven reads the stored obligation and seal and IAM. Both marks must name
+// exactly this operation and fence, and IAM must still give it the account.
+func (s *Sealer) Proven(ctx context.Context, accountID, operationID string, fence uint64) error {
+	if !validToken(accountID) || s.KV == nil || s.Accounts == nil {
+		return fmt.Errorf("%w: seal proof not wired", ErrNotReady)
+	}
+	for _, key := range []string{ObligationKey(accountID), SealKey(accountID)} {
+		entry, err := s.KV.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("%w: read %s: %w", ErrUnknown, key, err)
+		}
+		var m Mark
+		if err := json.Unmarshal(entry.Value(), &m); err != nil || m.AccountID != accountID {
+			return fmt.Errorf("%w: unreadable mark %s", ErrUnknown, key)
+		}
+		if m.OperationID != operationID || m.Fence != fence {
+			return fmt.Errorf("%w: %s holds %s at fence %d", ErrOperationMismatch, key, m.OperationID, m.Fence)
+		}
+	}
+	return s.authorized(ctx, accountID, operationID, fence)
 }
 
 // authorized reads IAM at the leader: the account must be TERMINATING and

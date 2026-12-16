@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
@@ -96,11 +97,37 @@ func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKe
 	jobs, err := migrationJobs(ctx, svc, kv, env)
 	if err != nil {
 		slog.WarnContext(ctx, "AWS migration jobs unavailable", "err", err)
+		followSeals(ctx, svc, nil)
 		return deps
 	}
 	deps.Jobs = jobs
+	followSeals(ctx, svc, jobs)
 	go jobs.RunApplyWatcher(ctx)
 	return deps
+}
+
+// followSeals writes this gateway's migration presence and, for each sealed
+// account, stops its jobs and drops its cached AWS sessions.
+func followSeals(ctx context.Context, svc *connect.Service, jobs *run.Service) {
+	gate, ok := svc.Admissions.(*accounttermination.Gate)
+	if !ok {
+		return
+	}
+	var cache *issuer.Cache
+	if jobs != nil {
+		cache, _ = jobs.AWS.(*issuer.Cache)
+	}
+	if cache != nil {
+		gate.Sessions = cache.Accounts
+	}
+	gate.Follow(ctx, func(accountID string) {
+		if jobs != nil {
+			jobs.StopAccount(accountID)
+		}
+		if cache != nil {
+			cache.DropAccount(accountID)
+		}
+	})
 }
 
 func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey []byte, env migrationEnv) (*connect.Service, jetstream.KeyValue, error) {
@@ -125,8 +152,9 @@ func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey
 		Identity: &connect.STSReader{HTTP: httpc},
 	}
 	if env.NATS != nil && env.NodeID != "" {
-		svc.Admissions = &accounttermination.Gate{NC: env.NATS, JS: js, KV: kv, Bucket: connect.Bucket,
-			Node: env.NodeID, Instance: accounttermination.NewInstance()}
+		gate := &accounttermination.Gate{NC: env.NATS, JS: js, KV: kv, Bucket: connect.Bucket,
+			Node: env.NodeID, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleGateway}
+		svc.Admissions, svc.Seals = gate, gate
 	}
 	return svc, kv, nil
 }

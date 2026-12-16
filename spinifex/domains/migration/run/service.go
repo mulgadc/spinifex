@@ -86,6 +86,8 @@ type Service struct {
 	applyCancel context.CancelCauseFunc
 	draining    bool
 	applies     sync.WaitGroup
+	// accounts are the running jobs of each account, so a seal stops them.
+	accounts map[string]*accountJobs
 	// dirs are the project directories with a run in this process.
 	dirs map[string]struct{}
 	// results writes the results snapshots of the migrations that this gateway applies.
@@ -269,12 +271,16 @@ func (s *Service) StartAssessment(ctx context.Context, p Principal, connectionID
 // runAssessment holds the request's admission until its last write.
 func (s *Service) runAssessment(a *Assessment, rec connect.Record, sel discover.Selector, lc localCredentials, release accounttermination.Release) {
 	defer release()
-	ctx, cancel := context.WithTimeout(s.background(), 30*time.Minute)
+	base, cancel := context.WithTimeout(s.background(), 30*time.Minute)
 	defer cancel()
+	ctx, untrack := s.track(base, a.AccountID)
+	defer untrack()
 	fail := func(err error) {
 		slog.WarnContext(ctx, "migration assessment failed", "assessmentId", a.AssessmentID, "err", err)
-		a.Status, a.StatusMessage = StatusFailed, err.Error()
-		_ = s.Store.PutAssessment(ctx, a)
+		a.Status, a.StatusMessage = StatusFailed, stoppedMessage(ctx, err)
+		wctx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer done()
+		_ = s.Store.PutAssessment(wctx, a)
 	}
 	var mu sync.Mutex
 	last := time.Time{}

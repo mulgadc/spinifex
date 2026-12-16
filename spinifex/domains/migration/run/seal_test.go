@@ -187,7 +187,7 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 	require.Len(t, held, 1, "the stalled copy is accounted after the seal")
 	assert.Regexp(t, `^sadm\.000000000001\.node-a\.inst-node-a\.copy-[0-9a-f]{16}$`, held[0])
 
-	release, err := h.gate("node-b").Admit(t.Context(), testAccount, "copy")
+	release, err := h.daemonGate("node-b").Admit(t.Context(), testAccount, "copy")
 	require.ErrorIs(t, err, accounttermination.ErrSealed)
 	assert.Nil(t, release)
 

@@ -28,6 +28,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/require"
 
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
@@ -528,9 +529,16 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-// gate is the real admission gate of one process of node on the harness bus.
+// gate is the real admission gate of one gateway process of node on the
+// harness bus; daemonGate is the same for a daemon process.
 func (h *harness) gate(node string) *accounttermination.Gate {
-	return &accounttermination.Gate{NC: h.nc, JS: h.js, KV: h.kv, Bucket: connect.Bucket, Node: node, Instance: "inst-" + node}
+	return &accounttermination.Gate{NC: h.nc, JS: h.js, KV: h.kv, Bucket: connect.Bucket, Node: node, Instance: "inst-" + node,
+		Role: migrationv1.RoleGateway, Now: h.clock.Now}
+}
+
+func (h *harness) daemonGate(node string) *accounttermination.Gate {
+	return &accounttermination.Gate{NC: h.nc, JS: h.js, KV: h.kv, Bucket: connect.Bucket, Node: node, Instance: "inst-" + node,
+		Role: migrationv1.RoleDaemon, Now: h.clock.Now}
 }
 
 // executor builds the executor of one node.
@@ -556,7 +564,7 @@ func (h *harness) executor(node string) *Executor {
 			return zones
 		},
 		NodeID: node, Region: "ap-southeast-2", Zone: testZone, Now: h.clock.Now, FlushEvery: 20 * time.Millisecond,
-		Admissions: h.gate(node)}
+		Admissions: h.daemonGate(node)}
 }
 
 // request records a migration that waits for an executor.

@@ -62,6 +62,8 @@ type Service struct {
 
 	// Admissions admits each write for the account; nil admits nothing.
 	Admissions accounttermination.Admitter
+	// Seals reads the account seal; nil lets no connection reach AWS.
+	Seals accounttermination.SealReader
 }
 
 // admit takes the account's admission for one write. The caller releases it
@@ -162,8 +164,19 @@ func (s *Service) Get(ctx context.Context, accountID, connectionID string) (Reco
 	return r, err
 }
 
-// CheckActive refuses a connection that may no longer reach AWS.
+// CheckActive refuses a connection that may no longer reach AWS. A sealed
+// account's connections are not active; an unread seal refuses this use only.
 func (s *Service) CheckActive(ctx context.Context, accountID, connectionID string) error {
+	if s.Seals == nil {
+		return fmt.Errorf("%w: no seal reader", accounttermination.ErrUnknown)
+	}
+	sealed, err := s.Seals.Sealed(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if sealed {
+		return fmt.Errorf("%w: %w", issuer.ErrConnectionNotActive, accounttermination.ErrSealed)
+	}
 	r, err := s.Get(ctx, accountID, connectionID)
 	if err != nil {
 		return err

@@ -192,7 +192,8 @@ func (e *Executor) Run(ctx context.Context) {
 	}
 }
 
-// Scan copies each migration that this executor can claim, one at a time.
+// Scan copies each migration that this executor can claim, one at a time,
+// and closes the exports of each stopped copy whose holder is gone.
 func (e *Executor) Scan(ctx context.Context) {
 	e.init()
 	all, err := e.Store.ListAllMigrations(ctx)
@@ -204,7 +205,10 @@ func (e *Executor) Scan(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if all[i].canClaim(e.now(), e.Zone) == nil {
+		switch {
+		case all[i].stopCloseDue(e.now()):
+			e.stopClose(ctx, all[i].AccountID, all[i].MigrationID)
+		case all[i].canClaim(e.now(), e.Zone) == nil:
 			e.process(ctx, all[i].AccountID, all[i].MigrationID)
 		}
 	}
@@ -619,7 +623,7 @@ func (t *task) finishFailed(cause error) {
 // target volume stays creating and a target bucket keeps its objects.
 func (t *task) finishStopped() {
 	_, err := t.write(true, false, func(cur, _ *Migration) error {
-		msg := "Stopped: delete requested"
+		msg := msgDeleteStopped
 		for _, v := range cur.Volumes {
 			if v.ExportOpen {
 				// A closed export is the proof of a drained stop. Until a node confirms it, the record stays

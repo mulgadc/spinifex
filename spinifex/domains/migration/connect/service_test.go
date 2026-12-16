@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
@@ -137,9 +138,10 @@ func newTestService(t *testing.T) (*connect.Service, *fakeSessions, *fakeIdentit
 	require.NoError(t, err)
 	sessions := &fakeSessions{}
 	ident := &fakeIdentity{}
-	gate := &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: "gw-1", Instance: "inst-1"}
+	gate := &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: "gw-1", Instance: "inst-1",
+		Role: migrationv1.RoleGateway}
 	return &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss, Sessions: sessions, Identity: ident,
-		Admissions: gate}, sessions, ident
+		Admissions: gate, Seals: gate}, sessions, ident
 }
 
 func codeStruct(account, connectionID string) connect.Code {

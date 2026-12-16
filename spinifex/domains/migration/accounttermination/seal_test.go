@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/nats-io/nats.go"
@@ -36,7 +37,7 @@ func newBus(t *testing.T) bus {
 }
 
 func (b bus) gate(node string) *Gate {
-	return &Gate{NC: b.nc, JS: b.js, KV: b.kv, Bucket: testBucket, Node: node, Instance: "inst-" + node}
+	return &Gate{NC: b.nc, JS: b.js, KV: b.kv, Bucket: testBucket, Node: node, Instance: "inst-" + node, Role: migrationv1.RoleGateway}
 }
 
 func (b bus) keys(t *testing.T, filter string) []string {
@@ -126,7 +127,7 @@ func TestAnUnprovenSealAdmitsNothing(t *testing.T) {
 	_, err := b.gate("node-1").Admit(ctx, testAccount, "create-connection")
 	require.ErrorIs(t, err, ErrUnknown)
 
-	_, err = (&Gate{NC: b.nc, JS: b.js, KV: b.kv, Bucket: "no-such-bucket", Node: "node-1", Instance: "i"}).Admit(t.Context(), testAccount, "create-connection")
+	_, err = (&Gate{NC: b.nc, JS: b.js, KV: b.kv, Bucket: "no-such-bucket", Node: "node-1", Instance: "i", Role: migrationv1.RoleGateway}).Admit(t.Context(), testAccount, "create-connection")
 	require.ErrorIs(t, err, ErrUnknown)
 
 	for _, g := range []*Gate{nil, {}, {NC: b.nc, KV: b.kv, Bucket: testBucket, Node: "node-1", Instance: "i"},
@@ -336,7 +337,7 @@ func TestAnAckWithoutASequenceAdmitsNothing(t *testing.T) {
 	sub, err := b.nc.Subscribe("$KV.lying-bucket.>", func(msg *nats.Msg) { _ = msg.Respond([]byte(`{}`)) })
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
-	g := &Gate{NC: b.nc, JS: b.js, KV: b.kv, Bucket: "lying-bucket", Node: "node-1", Instance: "i"}
+	g := &Gate{NC: b.nc, JS: b.js, KV: b.kv, Bucket: "lying-bucket", Node: "node-1", Instance: "i", Role: migrationv1.RoleGateway}
 	_, err = g.Admit(t.Context(), testAccount, "create-connection")
 	require.ErrorIs(t, err, ErrUnknown)
 }

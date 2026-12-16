@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
@@ -85,7 +86,8 @@ func statusStoreGate(t *testing.T) (*Store, *keyReadKV, *pageWrites, *accountter
 	require.NoError(t, err)
 	reads := &keyReadKV{KeyValue: kv}
 	objs := &pageWrites{MemoryObjectStore: objectstore.NewMemoryObjectStore(), revs: map[string]bool{}}
-	gate := &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: "gw-1", Instance: "inst-1"}
+	gate := &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: "gw-1", Instance: "inst-1",
+		Role: migrationv1.RoleGateway}
 	return &Store{KV: reads, Objects: objs, Bucket: "spinifex-platform"}, reads, objs, gate
 }
 

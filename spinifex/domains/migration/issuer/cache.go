@@ -122,6 +122,40 @@ func (c *Cache) Drop(accountID, connectionID string) {
 	}
 }
 
+// DropAccount forgets the certificates and sessions of every connection of
+// the account.
+func (c *Cache) DropAccount(accountID string) {
+	c.mu.Lock()
+	var entries []*connEntry
+	for key, e := range c.conns {
+		if key.account == accountID {
+			entries = append(entries, e)
+			delete(c.conns, key)
+		}
+	}
+	c.mu.Unlock()
+	for _, e := range entries {
+		e.mu.Lock()
+		e.clear()
+		e.mu.Unlock()
+	}
+}
+
+// Accounts lists the accounts that have a cache entry, an issue in progress
+// included. It does not wait for an entry that is being refreshed.
+func (c *Cache) Accounts() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for key := range c.conns {
+		if !slices.Contains(out, key.account) {
+			out = append(out, key.account)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Sweep drops sessions and certificates that have expired, so an idle
 // connection holds no credential past its lifetime.
 func (c *Cache) Sweep() {

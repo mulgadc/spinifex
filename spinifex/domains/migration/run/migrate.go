@@ -231,7 +231,8 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 // and applies. It holds the request's admission until its last write.
 func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc localCredentials, release accounttermination.Release) {
 	defer release()
-	ctx := s.background()
+	ctx, untrack := s.track(s.background(), m.AccountID)
+	defer untrack()
 	a, err := s.Store.GetAssessment(ctx, m.AccountID, m.AssessmentID)
 	if err == nil && (a.Map == nil || a.Summary == nil) {
 		err = fmt.Errorf("assessment %s is not complete", m.AssessmentID)
@@ -240,8 +241,11 @@ func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc lo
 	if err == nil {
 		proj, err = s.generate(a, m.AccountID, m.MigrationID)
 	}
+	if err == nil {
+		err = context.Cause(ctx)
+	}
 	if err != nil {
-		s.failMigration(ctx, m.AccountID, m.MigrationID, err.Error())
+		s.failMigration(context.WithoutCancel(ctx), m.AccountID, m.MigrationID, stoppedMessage(ctx, err))
 		return
 	}
 	s.runApply(m, a, proj, results, lc)
@@ -334,7 +338,9 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 		return
 	}
 	defer s.applies.Done()
-	ctx, cancel := context.WithTimeout(base, 12*time.Hour)
+	tracked, untrack := s.track(base, m.AccountID)
+	defer untrack()
+	ctx, cancel := context.WithTimeout(tracked, 12*time.Hour)
 	defer cancel()
 	r := &applyRun{s: s, m: m.clone()}
 	stop := make(chan struct{})
@@ -364,10 +370,7 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 	werr := r.flush(context.WithoutCancel(ctx), func(cur *Migration) {
 		cur.FinishedAt = now
 		if err != nil {
-			cur.Status, cur.StatusMessage = StatusFailed, err.Error()
-			if errors.Is(context.Cause(ctx), errGatewayStop) {
-				cur.StatusMessage = "The gateway stopped during apply. Retry the migration."
-			}
+			cur.Status, cur.StatusMessage = StatusFailed, stoppedMessage(ctx, err)
 			return
 		}
 		cur.Status, cur.Phase, cur.Progress, cur.StatusMessage = StatusSucceeded, PhaseComplete, 100, "Migration complete"

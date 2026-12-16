@@ -78,8 +78,9 @@ func TestAnUnreadableSealLeavesTheConnection(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, connect.StatusActive, r.Status)
 
-	gate := *svc.Admissions.(*accounttermination.Gate)
-	gate.Bucket = "no-such-bucket"
+	orig := svc.Admissions.(*accounttermination.Gate)
+	gate := accounttermination.Gate{NC: orig.NC, JS: orig.JS, KV: orig.KV, Bucket: "no-such-bucket",
+		Node: orig.Node, Instance: orig.Instance, Role: orig.Role}
 	svc.Admissions = &gate
 	_, err = svc.Delete(ctx, testSpinifexAccount, r.ConnectionID)
 	require.ErrorIs(t, err, accounttermination.ErrUnknown)
@@ -150,4 +151,39 @@ func TestAVerifyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, connect.StatusActive, got.Status)
 	assert.Empty(t, listKeys(t, svc, accounttermination.AdmissionFilter(testSpinifexAccount)))
+}
+
+// A sealed account's connections reach AWS no more: the cache drops what it
+// holds and issues nothing. An unread seal refuses the use but keeps the entry.
+func TestASealedAccountGetsNoAWSSession(t *testing.T) {
+	svc, sessions, ident := newTestService(t)
+	ctx := t.Context()
+	ident.account = testAWSAccount
+	r, err := svc.Create(ctx, testSpinifexAccount, "aws-account", "")
+	require.NoError(t, err)
+	r, err = svc.Verify(ctx, testSpinifexAccount, r.ConnectionID, codeFor(testAWSAccount, r.ConnectionID))
+	require.NoError(t, err)
+	require.NoError(t, svc.CheckActive(ctx, testSpinifexAccount, r.ConnectionID))
+
+	cache := issuer.NewCache(svc.Issuer, svc.Sessions, svc, nil)
+	conn := issuer.Connection{AccountID: testSpinifexAccount, ConnectionID: r.ConnectionID,
+		TrustAnchorARN: r.TrustAnchorARN, ProfileARN: r.ProfileARN, Roles: []string{r.DiscoveryRoleARN}}
+	_, err = cache.Credentials(ctx, conn, r.DiscoveryRoleARN)
+	require.NoError(t, err)
+	assert.Equal(t, []string{testSpinifexAccount}, cache.Accounts())
+	before := len(sessions.reqs)
+
+	sealAccount(t, svc, testSpinifexAccount)
+	err = svc.CheckActive(ctx, testSpinifexAccount, r.ConnectionID)
+	require.ErrorIs(t, err, issuer.ErrConnectionNotActive)
+	require.ErrorIs(t, err, accounttermination.ErrSealed)
+	_, err = cache.Credentials(ctx, conn, r.DiscoveryRoleARN)
+	require.ErrorIs(t, err, issuer.ErrConnectionNotActive, "a cached session is not served after the seal")
+	assert.Empty(t, cache.Accounts(), "the refused entry is dropped")
+	assert.Len(t, sessions.reqs, before, "no new issue")
+
+	seals := svc.Seals
+	svc.Seals = nil
+	require.ErrorIs(t, svc.CheckActive(ctx, testSpinifexAccount, r.ConnectionID), accounttermination.ErrUnknown, "no seal reader refuses")
+	svc.Seals = seals
 }

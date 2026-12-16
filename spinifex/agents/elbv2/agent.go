@@ -100,6 +100,10 @@ type Agent struct {
 	// For testing: override the reload functions (HAProxy / nginx).
 	reloadFn      reloadFunc
 	reloadNginxFn reloadFunc
+	reloadGWLBFn  reloadFunc
+	// gwlbConfigPath and gwlbPIDPath are the forwarder's files (overridable in tests).
+	gwlbConfigPath string
+	gwlbPIDPath    string
 	// For testing: override the stats query function.
 	statsFn func(socketPath string) ([]ServerStatus, error)
 	// For testing: override the active health prober (nginx/NLB).
@@ -181,6 +185,9 @@ func New(lbID, gatewayURL, accessKey, secretKey, region string) (*Agent, error) 
 		startedAt:     time.Now(),
 		reloadFn:      reloadHAProxy,
 		reloadNginxFn: reloadNginx,
+		reloadGWLBFn:  reloadGWLB,
+		gwlbConfigPath: GWLBConfigPath,
+		gwlbPIDPath:    GWLBPIDPath,
 		statsFn:       queryHAProxyStats,
 		probeFn:       probeHealthTargets,
 		nowFn:         time.Now,
@@ -243,7 +250,7 @@ func (a *Agent) tick() {
 	// nginx (NLB) has no per-server stats socket — the agent actively probes
 	// the delivered health targets instead of reading HAProxy stats.
 	var servers []ServerStatus
-	if a.engine == EngineNginx {
+	if a.engine == EngineNginx || a.engine == EngineGWLB {
 		servers = a.probeFn(a.healthTargets)
 	} else {
 		var statsErr error
@@ -409,8 +416,11 @@ var errEngineNotRunning = errors.New("engine is not running")
 // enginePaths returns the data-plane file paths and reload function for the
 // given engine, defaulting to HAProxy when the gateway omits Engine.
 func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string, reload reloadFunc) {
-	if engine == EngineNginx {
+	switch engine {
+	case EngineNginx:
 		return NginxConfigPath, NginxPIDPath, NginxCertDir, a.reloadNginxFn
+	case EngineGWLB:
+		return a.gwlbConfigPath, a.gwlbPIDPath, gwlbCertDir, a.reloadGWLBFn
 	}
 	return a.configPath, a.pidPath, a.certDir, a.reloadFn
 }

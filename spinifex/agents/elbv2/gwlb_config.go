@@ -18,6 +18,8 @@ type GWLBConfig struct {
 	DeregistrationDelaySeconds int `json:"deregistration_delay_seconds"`
 	// Targets are the appliances, sorted by ServerName.
 	Targets []GWLBTarget `json:"targets"`
+	// TrunkMAC names the NIC that carries the endpoints; empty until one exists.
+	TrunkMAC string `json:"trunk_mac,omitempty"`
 	// Endpoints are the GWLB endpoints this node serves, sorted by VLAN.
 	Endpoints []GWLBEndpoint `json:"endpoints"`
 }

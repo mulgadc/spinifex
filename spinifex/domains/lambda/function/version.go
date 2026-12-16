@@ -62,7 +62,8 @@ func sourceOf(rec Record) Source {
 }
 
 // Version is one immutable published version of a function. RevisionID is
-// its response revision; Description is the version description.
+// its response revision; Description is the version description, and
+// LastModified is that of the $LATEST record it was published from.
 type Version struct {
 	FormatVersion int       `json:"formatVersion"`
 	AccountID     string    `json:"accountId"`
@@ -75,12 +76,14 @@ type Version struct {
 	Source        Source    `json:"source"`
 	Code          Code      `json:"code"`
 	ImagePin      string    `json:"imagePin"`
-	PublishedAt   time.Time `json:"publishedAt"`
+	LastModified  time.Time `json:"lastModified"`
 }
 
 // belongsTo reports whether v is a complete version of rec's function ID.
 func (v *Version) belongsTo(rec Record) bool {
-	return v.FormatVersion == VersionFormat && v.Version > 0 && v.RevisionID != "" &&
+	src := v.Source
+	return v.FormatVersion == VersionFormat && v.Version > 0 && v.RevisionID != "" && !v.LastModified.IsZero() &&
+		src.Role != "" && src.Runtime != "" && src.Handler != "" && src.Timeout > 0 && src.MemorySize > 0 &&
 		v.AccountID == rec.AccountID && v.Region == rec.Region && v.FunctionName == rec.FunctionName &&
 		v.FunctionID == rec.FunctionID && v.Code.State == CodeStored && idRE.MatchString(v.Code.RevisionID) &&
 		digestRE.MatchString(v.Code.SHA256) && digestRE.MatchString(v.ImagePin)
@@ -226,10 +229,13 @@ func (s *MetaService) PublishVersion(ctx context.Context, req *PublishVersionReq
 	v := Version{
 		FormatVersion: VersionFormat, AccountID: accountID, Region: req.Region, FunctionName: rec.FunctionName,
 		FunctionID: rec.FunctionID, Version: next, RevisionID: revisionID, Description: req.Description,
-		Source: sourceOf(rec), Code: rec.Code, ImagePin: pin, PublishedAt: s.now().UTC(),
+		Source: sourceOf(rec), Code: rec.Code, ImagePin: pin, LastModified: rec.LastModified,
 	}
 	accepted := rec
 	accepted.FormatVersion, accepted.Published, accepted.VersionStart = FormatPublished, &v, start
+	if !v.belongsTo(accepted) {
+		return nil, historyFault("function version is incomplete")
+	}
 	data, err := json.Marshal(accepted)
 	if err != nil {
 		return nil, err
@@ -256,7 +262,7 @@ func unchanged(rec Record, head *Version, envEqual bool) bool {
 }
 
 // archive stores v by its exact key. A copy already there, from an earlier
-// attempt whose outcome was unknown, must be identical; anything else refuses.
+// attempt whose outcome was unknown, must hold the same bytes; anything else refuses.
 func archive(ctx context.Context, hkv jetstream.KeyValue, v Version) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -274,11 +280,7 @@ func archive(ctx context.Context, hkv jetstream.KeyValue, v Version) error {
 	if err != nil {
 		return fmt.Errorf("lambda: read archived function version: %w", err)
 	}
-	var have Version
-	if json.Unmarshal(entry.Value(), &have) != nil {
-		return historyFault("archived function version is unreadable")
-	}
-	if again, err := json.Marshal(have); err != nil || !bytes.Equal(again, data) {
+	if !bytes.Equal(entry.Value(), data) {
 		return historyFault("archived function version does not match the published version")
 	}
 	return nil
@@ -307,12 +309,16 @@ func (s *MetaService) floor(ctx context.Context, hkv jetstream.KeyValue, account
 	if err != nil {
 		return versionFloor{}, 0, fmt.Errorf("lambda: read function version floor: %w", err)
 	}
-	var f versionFloor
-	if json.Unmarshal(entry.Value(), &f) != nil || f.FormatVersion != VersionFormat ||
+	var f struct {
+		versionFloor
+		Floor *uint64 `json:"floor"`
+	}
+	if json.Unmarshal(entry.Value(), &f) != nil || f.Floor == nil || f.FormatVersion != VersionFormat ||
 		f.AccountID != accountID || f.Region != region || f.FunctionName != name {
 		return versionFloor{}, 0, historyFault("function version floor is unreadable")
 	}
-	return f, entry.Revision(), nil
+	f.versionFloor.Floor = *f.Floor
+	return f.versionFloor, entry.Revision(), nil
 }
 
 // raiseFloor makes the name's floor at least version by compare-and-swap.

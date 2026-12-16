@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -178,7 +179,6 @@ func getErr(t *testing.T, svc *MetaService, name string) error {
 }
 
 func TestVersionFormat_ReadersCheckThePublishedSnapshot(t *testing.T) {
-	t.Parallel()
 	svc, _ := newVersionService(t)
 	legacy := mustServe(t, svc).Record
 	assert.Equal(t, FormatVersion, legacy.FormatVersion)
@@ -198,6 +198,8 @@ func TestVersionFormat_ReadersCheckThePublishedSnapshot(t *testing.T) {
 		"version without a pin":      func(r *Record) { v := *r.Published; v.ImagePin = ""; r.Published = &v },
 		"unknown version format":     func(r *Record) { v := *r.Published; v.FormatVersion = 2; r.Published = &v },
 		"unknown record format":      func(r *Record) { r.FormatVersion = 3 },
+		"version without a source":   func(r *Record) { v := *r.Published; v.Source = Source{}; r.Published = &v },
+		"version without a time":     func(r *Record) { v := *r.Published; v.LastModified = time.Time{}; r.Published = &v },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -273,6 +275,7 @@ func TestPublish_FirstUnchangedAndChangedConfiguration(t *testing.T) {
 	t.Parallel()
 	svc, c := newVersionService(t)
 	got := mustServe(t, svc)
+	c.t = c.t.Add(time.Hour)
 
 	req := publishReq(got)
 	req.Description = "first"
@@ -285,7 +288,8 @@ func TestPublish_FirstUnchangedAndChangedConfiguration(t *testing.T) {
 	assert.Equal(t, sourceOf(got.Record), v1.Source)
 	assert.Equal(t, got.Record.Code, v1.Code)
 	assert.Equal(t, pinA, v1.ImagePin)
-	assert.Equal(t, c.t, v1.PublishedAt)
+	assert.Equal(t, got.Record.LastModified, v1.LastModified, "a version shows its source's time")
+	assert.NotEqual(t, c.t, v1.LastModified)
 	assert.NotEmpty(t, v1.RevisionID)
 
 	head := mustGet(t, svc, "hello")
@@ -307,8 +311,12 @@ func TestPublish_FirstUnchangedAndChangedConfiguration(t *testing.T) {
 	_, ok = archived(t, svc, "f1", 1)
 	assert.False(t, ok)
 
+	c.t = c.t.Add(time.Hour)
 	changed := reconfigure(t, svc, head, func(c *Configuration) { c.MemorySize, c.Description = 256, "bigger" })
+	c.t = c.t.Add(time.Hour)
 	second := mustPublish(t, svc, publishReq(changed))
+	assert.Equal(t, changed.Record.LastModified, second.Version.LastModified)
+	assert.NotEqual(t, v1.LastModified, second.Version.LastModified)
 	require.True(t, second.Created)
 	assert.Equal(t, uint64(2), second.Version.Version)
 	assert.Equal(t, int64(256), second.Version.Source.MemorySize)
@@ -316,7 +324,7 @@ func TestPublish_FirstUnchangedAndChangedConfiguration(t *testing.T) {
 	assert.NotEqual(t, v1.RevisionID, second.Version.RevisionID)
 	kept, ok := archived(t, svc, "f1", 1)
 	require.True(t, ok)
-	assert.Equal(t, v1, kept)
+	assert.Equal(t, v1, kept, "a later update leaves the archived time intact")
 	_, ok = archived(t, svc, "f1", 2)
 	assert.False(t, ok, "the newest version lives on the function record")
 	assert.Equal(t, uint64(1), mustGet(t, svc, "hello").Record.VersionStart)
@@ -454,6 +462,15 @@ func TestPublish_ArchiveMustMatchThePublishedVersion(t *testing.T) {
 	testutil.RequireAWSCode(t, err, awserrors.ErrorServiceException)
 	assert.Equal(t, changed.Revision, mustGet(t, svc, "hello").Revision)
 
+	exact, err := json.Marshal(v1)
+	require.NoError(t, err)
+	extra := append(exact[:len(exact)-1:len(exact)-1], []byte(`,"extra":1}`)...)
+	_, err = hkv.Put(t.Context(), key, extra)
+	require.NoError(t, err)
+	_, err = svc.PublishVersion(t.Context(), publishReq(changed), testAccount)
+	testutil.RequireAWSCode(t, err, awserrors.ErrorServiceException)
+	assert.Equal(t, changed.Revision, mustGet(t, svc, "hello").Revision, "an added field is a conflict")
+
 	_, err = hkv.Put(t.Context(), key, []byte("{"))
 	require.NoError(t, err)
 	_, err = svc.PublishVersion(t.Context(), publishReq(changed), testAccount)
@@ -581,4 +598,38 @@ func TestDelete_RecreatedNamePublishesAboveTheDeletedHistory(t *testing.T) {
 	assert.False(t, ok, "the new function ID has no history of the old one")
 	_, ok = archived(t, svc, "f1", 1)
 	assert.True(t, ok)
+}
+
+func TestPublish_RecreatedNameRefusesAMalformedFloor(t *testing.T) {
+	t.Parallel()
+	for name, floor := range map[string]string{
+		"omitted": `{"formatVersion":1,"accountId":"` + testAccount + `","region":"` + testRegion + `","functionName":"hello"}`,
+		"null":    `{"formatVersion":1,"accountId":"` + testAccount + `","region":"` + testRegion + `","functionName":"hello","floor":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			svc, _ := newVersionService(t)
+			mustPublish(t, svc, publishReq(mustServe(t, svc)))
+			_, err := svc.Delete(t.Context(), deleteReq(mustGet(t, svc, "hello")), testAccount)
+			require.NoError(t, err)
+			hkv, err := svc.history(t.Context(), testAccount)
+			require.NoError(t, err)
+			_, err = hkv.Put(t.Context(), KVFloorKey(testRegion, "hello"), []byte(floor))
+			require.NoError(t, err)
+
+			recreated := serveAs(t, svc, "hello", "f2")
+			_, err = svc.PublishVersion(t.Context(), publishReq(recreated), testAccount)
+			testutil.RequireAWSCode(t, err, awserrors.ErrorServiceException)
+			after := mustGet(t, svc, "hello")
+			assert.Equal(t, recreated.Revision, after.Revision, "nothing is published")
+			assert.Nil(t, after.Record.Published)
+		})
+	}
+	svc, _ := newVersionService(t)
+	hkv, err := svc.history(t.Context(), testAccount)
+	require.NoError(t, err)
+	_, err = hkv.Put(t.Context(), KVFloorKey(testRegion, "hello"),
+		[]byte(`{"formatVersion":1,"accountId":"`+testAccount+`","region":"`+testRegion+`","functionName":"hello","floor":0}`))
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), mustPublish(t, svc, publishReq(mustServe(t, svc))).Version.Version, "an explicit zero floor is valid")
 }

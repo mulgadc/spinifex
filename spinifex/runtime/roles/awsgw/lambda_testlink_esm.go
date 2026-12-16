@@ -472,10 +472,22 @@ func (r *esmRuntime) reconcile(ctx context.Context, workers map[string]*esmWorke
 			}
 		}
 	}
+	// A listing can omit a key that is being rewritten, so only a keyed read
+	// that finds no record retires a worker or a startup hold.
+	gone := func(id string) bool {
+		_, _, err := store.Get(ctx, id)
+		return errors.Is(err, eventsource.ErrNotFound)
+	}
 	for id, w := range workers {
-		if !seen[id] {
+		if !seen[id] && gone(id) {
 			w.stop()
 			delete(workers, id)
+			delete(r.inherited, id)
+		}
+	}
+	for id := range r.inherited {
+		if !seen[id] && gone(id) {
+			delete(r.inherited, id)
 		}
 	}
 }
@@ -495,19 +507,18 @@ func (r *esmRuntime) finishDisable(ctx context.Context, store esmStore, m events
 		r.holdDisabling(ctx, store, m.UUID)
 		return
 	}
+	// The stop is proven, so a resume after a lost write reply starts a worker.
+	delete(workers, m.UUID)
 	cur, rev, err := store.Get(ctx, m.UUID)
 	if err != nil || cur.State != eventsource.StateDisabling {
 		return
 	}
 	cur.State = eventsource.StateDisabled
 	cur.StateTransitionReason = eventsource.ReasonUserInitiated
-	if _, err := store.Update(ctx, cur, rev); err != nil {
-		if !errors.Is(err, eventsource.ErrConflict) {
-			slog.Warn("Lambda event source: mapping not recorded Disabled; retrying", "uuid", m.UUID, "err", err)
-		}
-		return
+	cur.LastModified = r.now().UTC().Truncate(time.Millisecond)
+	if _, err := store.Update(ctx, cur, rev); err != nil && !errors.Is(err, eventsource.ErrConflict) {
+		slog.Warn("Lambda event source: mapping not recorded Disabled; retrying", "uuid", m.UUID, "err", err)
 	}
-	delete(workers, m.UUID)
 }
 
 // holdDisabling records why a Disabling mapping cannot become Disabled.
@@ -522,9 +533,12 @@ func (r *esmRuntime) holdDisabling(ctx context.Context, store esmStore, id strin
 	}
 }
 
+// finishDelete removes a Deleting mapping. A confirmed removal also retires
+// the startup hold, because a recreated mapping reuses the UUID.
 func (r *esmRuntime) finishDelete(ctx context.Context, store esmStore, id string) error {
 	m, rev, err := store.Get(ctx, id)
 	if errors.Is(err, eventsource.ErrNotFound) {
+		delete(r.inherited, id)
 		return nil
 	}
 	if err != nil {
@@ -533,7 +547,11 @@ func (r *esmRuntime) finishDelete(ctx context.Context, store esmStore, id string
 	if m.State != eventsource.StateDeleting {
 		return nil
 	}
-	return store.Remove(ctx, id, rev)
+	if err := store.Remove(ctx, id, rev); err != nil {
+		return err
+	}
+	delete(r.inherited, id)
+	return nil
 }
 
 // setReason records a receive failure on an enabled mapping, or clears it

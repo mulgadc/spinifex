@@ -573,7 +573,7 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	if err := s.Store.PutProject(ctx, m.AccountID, m.MigrationID, proj.Files); err != nil {
 		return err
 	}
-	plugins := filepath.Join(s.Config.WorkDir, "plugins")
+	plugins := filepath.Join(s.Config.WorkDir, pluginDir)
 	if err := os.MkdirAll(plugins, 0o700); err != nil {
 		return fmt.Errorf("plugin cache: %w", err)
 	}

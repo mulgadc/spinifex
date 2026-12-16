@@ -42,12 +42,13 @@ func TestModifyNetworkInterfaceAttribute_SourceDestCheckTrue_PassesValidation(t 
 	assert.NoError(t, err)
 }
 
-func TestModifyNetworkInterfaceAttribute_SourceDestCheckFalse_Unsupported(t *testing.T) {
+// The gateway passes false on: the daemon decides it at the feature level.
+func TestModifyNetworkInterfaceAttribute_SourceDestCheckFalse_PassesValidation(t *testing.T) {
 	err := ValidateModifyNetworkInterfaceAttributeInput(&ec2.ModifyNetworkInterfaceAttributeInput{
 		NetworkInterfaceId: aws.String("eni-abc123"),
 		SourceDestCheck:    &ec2.AttributeBooleanValue{Value: aws.Bool(false)},
 	})
-	assert.EqualError(t, err, awserrors.ErrorUnsupported)
+	assert.NoError(t, err)
 }
 
 func TestModifyNetworkInterfaceAttribute_NilNATS(t *testing.T) {

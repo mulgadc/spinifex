@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -373,7 +374,9 @@ func desiredPortGroups(spec topology.PortSpec, actual ActualState) ([]string, er
 // SGIDs. Existing ports use diff-based UpdatePortGroupMemberships to avoid gaps.
 // When pruneOrphans is true, ENI LSPs with no matching intent ENI are torn down;
 // startup passes false so in-flight ports survive until subscribers converge.
-func (r *reconciler) applyPorts(ctx context.Context, intent IntentState, actual ActualState, pruneOrphans bool, res *passResult) {
+// guarded names the VPCs whose external guard is in place; only their ports
+// may drop the address lock.
+func (r *reconciler) applyPorts(ctx context.Context, intent IntentState, actual ActualState, guarded map[string]bool, pruneOrphans bool, res *passResult) {
 	for portID, spec := range intent.Ports {
 		portName := topology.Port(portID)
 		switchName := topology.SubnetSwitch(spec.SubnetID)
@@ -386,13 +389,18 @@ func (r *reconciler) applyPorts(ctx context.Context, intent IntentState, actual 
 			continue
 		}
 
+		lock := topology.PortLock(spec, guarded[spec.VPCID])
+		if spec.SourceDestCheckDisabled && !guarded[spec.VPCID] {
+			res.fail(classPort, portName, fmt.Errorf("external guard of %s not in place; port keeps its address lock", spec.VPCID))
+		}
+
 		existing, err := r.ovn.GetLogicalSwitchPort(ctx, portName)
 		if err != nil {
-			addrStr := spec.MAC.String() + " " + spec.PrivateIP.String()
+			addrStr := topology.PortAddress(spec)
 			lsp := &nbdb.LogicalSwitchPort{
 				Name:         portName,
 				Addresses:    []string{addrStr},
-				PortSecurity: []string{addrStr},
+				PortSecurity: lock,
 				ExternalIDs: map[string]string{
 					"spinifex:eni_id":    portID,
 					"spinifex:subnet_id": spec.SubnetID,
@@ -414,6 +422,7 @@ func (r *reconciler) applyPorts(ctx context.Context, intent IntentState, actual 
 		if !spec.SuppressDHCP {
 			r.convergePortDHCP(ctx, existing, spec.SubnetID, res)
 		}
+		r.convergePortSecurity(ctx, existing, lock, res)
 
 		currentPGs, err := r.ovn.ListPortGroupsForPort(ctx, portName)
 		if err != nil {
@@ -455,6 +464,21 @@ func (r *reconciler) convergePortDHCP(ctx context.Context, lsp *nbdb.LogicalSwit
 		return
 	}
 	slog.Info("reconcile/apply: re-linked port DHCP options", "port", lsp.Name, "subnet_id", subnetID)
+}
+
+// convergePortSecurity sets an existing LSP's port_security to lock. It is
+// written only at create, so a later change of the check reaches OVN here.
+func (r *reconciler) convergePortSecurity(ctx context.Context, lsp *nbdb.LogicalSwitchPort, lock []string, res *passResult) {
+	if slices.Equal(lsp.PortSecurity, lock) {
+		return
+	}
+	lsp.PortSecurity = lock
+	if err := r.ovn.UpdateLogicalSwitchPort(ctx, lsp); err != nil {
+		slog.Warn("reconcile/apply: port security update failed", "port", lsp.Name, "err", err)
+		res.fail(classPort, lsp.Name, err)
+		return
+	}
+	slog.Info("reconcile/apply: converged port security", "port", lsp.Name, "port_security", lock)
 }
 
 // pruneOrphanPorts deletes guest LSPs whose spinifex:eni_id has no matching

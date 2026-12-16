@@ -387,7 +387,7 @@ func snapshotOVN(t *testing.T, m *mock.Client) ovnState {
 		"SetGatewayChassis": m.SetGatewayChassisCalls, "SetGatewayChassisPriorities": m.SetGatewayChassisPrioritiesCalls, "DeleteGatewayChassis": m.DeleteGatewayChassisCalls,
 		"UpdateGatewayChassisPriority": m.UpdateGatewayChassisPriorityCalls, "AddACL": m.AddACLCalls,
 		"ClearACL": m.ClearACLCalls, "ReplaceACL": m.ReplaceACLCalls, "EnsurePeeringLink": m.EnsurePeeringLinkCalls,
-		"EnsureTransitGatewayLink": m.EnsureTransitGatewayLinkWrites,
+		"EnsureTransitGatewayLink": m.EnsureTransitGatewayLinkWrites, "SyncInterfaceRouteEntries": m.SyncInterfaceRouteEntriesWrites,
 	}}
 }
 

@@ -252,6 +252,8 @@ type ENIInfo struct {
 	// DeleteOnTermination mirrors the stored ENIRecord field, defaulted true
 	// when unset. Read by the terminate sweep to decide detach-only vs delete.
 	DeleteOnTermination bool
+	// SourceDestCheck is the interface's source/destination check.
+	SourceDestCheck bool
 }
 
 // ENICreator covers the VPC/ENI operations RunInstances uses to auto-attach a
@@ -282,6 +284,9 @@ type ENICreator interface {
 	// SetENISecurityGroups replaces the ENI's security groups after checking
 	// each exists in the ENI's VPC, and returns the new set with group names.
 	SetENISecurityGroups(ctx context.Context, accountID, eniID string, groupIDs []string) ([]*ec2.GroupIdentifier, error)
+	// SetENISourceDestCheck sets the ENI's source/destination check through
+	// the ENI's own attribute write, with its admission and refusals.
+	SetENISourceDestCheck(ctx context.Context, accountID, eniID string, enabled bool) error
 }
 
 // PublicIPAllocator allocates a public IP to an instance/ENI from a pool.

@@ -511,3 +511,51 @@ func TestSubnetGatewayCIDR_IPv6Rejected(t *testing.T) {
 		t.Fatal("expected error for IPv6 prefix")
 	}
 }
+
+// EnsurePort cannot see the external guard, so it sets the full lock even for
+// a port with the check disabled.
+func TestLiveManager_EnsurePort_DisabledCheckKeepsFullLock(t *testing.T) {
+	mgr, mockClient := newLiveManagerForTest(t)
+	ctx := context.Background()
+	vpc := VPCSpec{VPCID: "vpc-sdc", CIDR: netip.MustParsePrefix("10.2.0.0/16")}
+	sub := SubnetSpec{SubnetID: "subnet-sdc", VPCID: vpc.VPCID, CIDR: netip.MustParsePrefix("10.2.1.0/24")}
+	if err := mgr.EnsureVPC(ctx, vpc); err != nil {
+		t.Fatalf("EnsureVPC: %v", err)
+	}
+	if err := mgr.EnsureSubnet(ctx, sub); err != nil {
+		t.Fatalf("EnsureSubnet: %v", err)
+	}
+	mac, _ := net.ParseMAC("02:00:00:00:00:07")
+	port := PortSpec{
+		PortID: "eni-sdc", SubnetID: sub.SubnetID, VPCID: vpc.VPCID, PrivateIP: netip.MustParseAddr("10.2.1.7"),
+		MAC: mac, SGIDs: seedSG(ctx, t, mgr, "sg-sdc"), SourceDestCheckDisabled: true,
+	}
+	if err := mgr.EnsurePort(ctx, port); err != nil {
+		t.Fatalf("EnsurePort: %v", err)
+	}
+	got, err := mockClient.GetLogicalSwitchPort(ctx, Port(port.PortID))
+	if err != nil {
+		t.Fatalf("port LSP missing: %v", err)
+	}
+	if len(got.PortSecurity) != 1 || got.PortSecurity[0] != "02:00:00:00:00:07 10.2.1.7" {
+		t.Errorf("port_security = %v, want the full lock", got.PortSecurity)
+	}
+}
+
+func TestPortLock(t *testing.T) {
+	t.Parallel()
+	mac, _ := net.ParseMAC("02:00:00:00:00:08")
+	spec := PortSpec{MAC: mac, PrivateIP: netip.MustParseAddr("10.2.1.8")}
+	full, macOnly := "02:00:00:00:00:08 10.2.1.8", "02:00:00:00:00:08"
+	for _, tc := range []struct {
+		disabled, guarded bool
+		want              string
+	}{
+		{false, false, full}, {false, true, full}, {true, false, full}, {true, true, macOnly},
+	} {
+		spec.SourceDestCheckDisabled = tc.disabled
+		if got := PortLock(spec, tc.guarded); len(got) != 1 || got[0] != tc.want {
+			t.Errorf("PortLock(disabled=%v, guarded=%v) = %v, want [%s]", tc.disabled, tc.guarded, got, tc.want)
+		}
+	}
+}

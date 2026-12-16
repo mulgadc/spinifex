@@ -909,6 +909,9 @@ func launchService(cfg *Config) error {
 	// Gateway endpoint capture, proxy view and status, on every node: the
 	// capture rules and the proxy serve this host's own guests.
 	if endpoints != nil {
+		endpoints.interfaceRows = func(ctx context.Context) (reconcile.InterfaceRouteRows, error) {
+			return reconcile.CountInterfaceRouteRows(ctx, leader, liveClient)
+		}
 		statusSub, err := endpoints.run(loopCtx, nc, js)
 		if err != nil {
 			return err

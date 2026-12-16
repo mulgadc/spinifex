@@ -325,11 +325,13 @@ func (m *liveManager) EnsurePort(ctx context.Context, spec PortSpec) error {
 		return nil
 	}
 
-	addrStr := fmt.Sprintf("%s %s", spec.MAC.String(), spec.PrivateIP.String())
+	// This path cannot see the external guard, so it always sets the full
+	// lock; the reconciler relaxes it once the guard is in place.
+	addrStr := PortAddress(spec)
 	lsp := &nbdb.LogicalSwitchPort{
 		Name:         portName,
 		Addresses:    []string{addrStr},
-		PortSecurity: []string{addrStr},
+		PortSecurity: PortLock(spec, false),
 		ExternalIDs: map[string]string{
 			"spinifex:eni_id":    spec.PortID,
 			"spinifex:subnet_id": spec.SubnetID,

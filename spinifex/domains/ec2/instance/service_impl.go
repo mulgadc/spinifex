@@ -2549,9 +2549,8 @@ func loadInstancesByID(ids map[string]bool, loadFn func(string) (*vm.VM, error))
 	return instances, nil
 }
 
-// ModifyInstanceAttribute applies a single attribute change. SourceDestCheck=true
-// is a no-op; false is unsupported because OVN port security enforces the check.
-// InstanceType/UserData require a stopped instance.
+// ModifyInstanceAttribute applies a single attribute change. SourceDestCheck
+// goes to the only interface. InstanceType/UserData require a stopped instance.
 func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input *ec2.ModifyInstanceAttributeInput, accountID string) (*ec2.ModifyInstanceAttributeOutput, error) {
 	if input.InstanceId == nil || *input.InstanceId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
@@ -2577,10 +2576,10 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 	}
 
 	if input.SourceDestCheck != nil {
-		if input.SourceDestCheck.Value != nil && !*input.SourceDestCheck.Value {
-			return nil, errors.New(awserrors.ErrorUnsupported)
+		enabled := input.SourceDestCheck.Value == nil || *input.SourceDestCheck.Value
+		if err := s.modifyInstanceSourceDestCheck(ctx, instanceID, accountID, enabled); err != nil {
+			return nil, err
 		}
-		slog.InfoContext(ctx, "ModifyInstanceAttribute: accepting SourceDestCheck=true (no-op)", "instanceId", instanceID)
 		return &ec2.ModifyInstanceAttributeOutput{}, nil
 	}
 
@@ -2703,6 +2702,80 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 // interface, then records the new set on the instance. A running instance is
 // changed by its owner; a stopped one through the shared record.
 func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instanceID, accountID string, groupIDs []string) (*ec2.ModifyInstanceAttributeOutput, error) {
+	eniID, running, err := s.soleInstanceENI(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if s.eniCreator == nil {
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+
+	groups, err := s.eniCreator.SetENISecurityGroups(ctx, accountID, eniID, groupIDs)
+	if err != nil {
+		slog.WarnContext(ctx, "ModifyInstanceAttribute: security group change refused", "instanceId", instanceID, "eniId", eniID, "err", err)
+		return nil, err
+	}
+
+	err = s.updateInstanceRecord(ctx, instanceID, running, func(v *vm.VM) {
+		if v.Instance == nil {
+			return
+		}
+		v.Instance.SecurityGroups = groups
+		for _, nic := range v.Instance.NetworkInterfaces {
+			if nic != nil && aws.StringValue(nic.NetworkInterfaceId) == eniID {
+				nic.Groups = groups
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	slog.InfoContext(ctx, "ModifyInstanceAttribute: replaced security groups", "instanceId", instanceID, "eniId", eniID, "groups", groupIDs)
+	return &ec2.ModifyInstanceAttributeOutput{}, nil
+}
+
+// modifyInstanceSourceDestCheck sets the check of the instance's only
+// interface, then records it on the instance so DescribeInstances reads it
+// without an ENI read.
+func (s *InstanceServiceImpl) modifyInstanceSourceDestCheck(ctx context.Context, instanceID, accountID string, enabled bool) error {
+	eniID, running, err := s.soleInstanceENI(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	if s.eniCreator == nil {
+		return errors.New(awserrors.ErrorServerInternal)
+	}
+	if err := s.eniCreator.SetENISourceDestCheck(ctx, accountID, eniID, enabled); err != nil {
+		slog.WarnContext(ctx, "ModifyInstanceAttribute: source/destination check change refused", "instanceId", instanceID, "eniId", eniID, "err", err)
+		return err
+	}
+	var stored *bool
+	if !enabled {
+		stored = aws.Bool(false)
+	}
+	err = s.updateInstanceRecord(ctx, instanceID, running, func(v *vm.VM) {
+		if v.Instance == nil {
+			return
+		}
+		v.Instance.SourceDestCheck = stored
+		for _, nic := range v.Instance.NetworkInterfaces {
+			if nic != nil && aws.StringValue(nic.NetworkInterfaceId) == eniID {
+				nic.SourceDestCheck = stored
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	slog.InfoContext(ctx, "ModifyInstanceAttribute: set source/destination check", "instanceId", instanceID, "eniId", eniID, "enabled", enabled)
+	return nil
+}
+
+// soleInstanceENI returns the instance's only interface, read from the
+// instance record, and whether the instance runs on this node. More than one
+// interface, or none, answers InvalidInstanceID as AWS does.
+func (s *InstanceServiceImpl) soleInstanceENI(ctx context.Context, instanceID string) (string, bool, error) {
 	var eniIDs []string
 	var running bool
 	if s.vmMgr != nil {
@@ -2715,70 +2788,55 @@ func (s *InstanceServiceImpl) modifyInstanceGroups(ctx context.Context, instance
 		}
 	}
 	if !running {
+		if s.stoppedStore == nil {
+			return "", false, errors.New(awserrors.ErrorServerInternal)
+		}
 		v, err := s.stoppedStore.LoadStoppedInstance(instanceID)
 		if err != nil {
 			slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to load stopped instance", "instanceId", instanceID, "err", err)
-			return nil, errors.New(awserrors.ErrorServerInternal)
+			return "", false, errors.New(awserrors.ErrorServerInternal)
 		}
 		if v == nil || v.Status != vm.StateStopped {
-			return nil, notStoppedError(instanceID)
+			return "", false, notStoppedError(instanceID)
 		}
 		eniIDs = instanceENIIDs(v.ENIId, slices.Collect(maps.Keys(v.ENIRequests.AttachedByENIID)), v.ExtraENIs)
 	}
 
 	switch {
 	case len(eniIDs) > 1:
-		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+		return "", false, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
 			"There are multiple interfaces attached to instance '%s'. Please specify an interface ID for the operation instead.", instanceID)
 	case len(eniIDs) == 0:
-		return nil, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
+		return "", false, awserrors.Errorf(awserrors.ErrorInvalidInstanceID,
 			"The instance '%s' has no network interface.", instanceID)
 	}
-	eniID := eniIDs[0]
+	return eniIDs[0], running, nil
+}
 
-	if s.eniCreator == nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	groups, err := s.eniCreator.SetENISecurityGroups(ctx, accountID, eniID, groupIDs)
-	if err != nil {
-		slog.WarnContext(ctx, "ModifyInstanceAttribute: security group change refused", "instanceId", instanceID, "eniId", eniID, "err", err)
-		return nil, err
-	}
-
-	setGroups := func(v *vm.VM) {
-		if v.Instance == nil {
-			return
-		}
-		v.Instance.SecurityGroups = groups
-		for _, nic := range v.Instance.NetworkInterfaces {
-			if nic != nil && aws.StringValue(nic.NetworkInterfaceId) == eniID {
-				nic.Groups = groups
-			}
-		}
-	}
+// updateInstanceRecord applies edit to the running or stopped instance record.
+func (s *InstanceServiceImpl) updateInstanceRecord(ctx context.Context, instanceID string, running bool, edit func(*vm.VM)) error {
 	if running {
 		found, err := s.vmMgr.UpdateAndPersist(instanceID, func(v *vm.VM) bool {
-			setGroups(v)
+			edit(v)
 			return true
 		})
 		if err != nil {
 			slog.ErrorContext(ctx, "ModifyInstanceAttribute: persist failed", "instanceId", instanceID, "err", err)
-			return nil, errors.New(awserrors.ErrorServerInternal)
+			return errors.New(awserrors.ErrorServerInternal)
 		}
 		if !found {
-			return nil, notStoppedError(instanceID)
+			return notStoppedError(instanceID)
 		}
-	} else if _, err := s.stoppedStore.UpdateStoppedInstance(instanceID, setGroups); err != nil {
+		return nil
+	}
+	if _, err := s.stoppedStore.UpdateStoppedInstance(instanceID, edit); err != nil {
 		if errors.Is(err, kvstore.ErrNotFound) {
-			return nil, notStoppedError(instanceID)
+			return notStoppedError(instanceID)
 		}
 		slog.ErrorContext(ctx, "ModifyInstanceAttribute: failed to write modified instance to KV", "instanceId", instanceID, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
+		return errors.New(awserrors.ErrorServerInternal)
 	}
-
-	slog.InfoContext(ctx, "ModifyInstanceAttribute: replaced security groups", "instanceId", instanceID, "eniId", eniID, "groups", groupIDs)
-	return &ec2.ModifyInstanceAttributeOutput{}, nil
+	return nil
 }
 
 // instanceENIIDs lists the interfaces an instance record holds: the launch
@@ -2819,9 +2877,9 @@ func (s *InstanceServiceImpl) modifiableInstanceState(instanceID, accountID stri
 	return state, IsInstanceVisible(accountID, owner), nil
 }
 
-// ResetInstanceAttribute checks that the instance can take the reset and
-// returns. sourceDestCheck is always at its default and kernel and ramdisk are
-// never set, so there is nothing to change.
+// ResetInstanceAttribute checks that the instance can take the reset.
+// sourceDestCheck goes back to true on the only interface; kernel and ramdisk
+// are never set, so there is nothing to change.
 func (s *InstanceServiceImpl) ResetInstanceAttribute(ctx context.Context, input *ec2.ResetInstanceAttributeInput, accountID string) (*ec2.ResetInstanceAttributeOutput, error) {
 	if input.InstanceId == nil || *input.InstanceId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
@@ -2843,9 +2901,39 @@ func (s *InstanceServiceImpl) ResetInstanceAttribute(ctx context.Context, input 
 			"The instance '%s' must be in a 'running', 'pending', 'stopping' or 'stopped' state for this operation.", instanceID)
 	case attribute != ec2.InstanceAttributeNameSourceDestCheck && state != vm.StateStopped:
 		return nil, notStoppedError(instanceID)
+	case attribute == ec2.InstanceAttributeNameSourceDestCheck:
+		if err := s.modifyInstanceSourceDestCheck(ctx, instanceID, accountID, true); err != nil {
+			return nil, err
+		}
+		return &ec2.ResetInstanceAttributeOutput{}, nil
 	}
 	slog.InfoContext(ctx, "ResetInstanceAttribute: attribute already at its default", "instanceId", instanceID, "attribute", attribute)
 	return &ec2.ResetInstanceAttributeOutput{}, nil
+}
+
+// instanceSourceDestCheck reads the check of the instance's primary interface
+// from its ENI record. With no record, the value on the instance record holds.
+func (s *InstanceServiceImpl) instanceSourceDestCheck(ctx context.Context, instance *vm.VM) (bool, error) {
+	var eniID string
+	stored := true
+	s.vmMgr.Inspect(instance, func(v *vm.VM) {
+		eniID = v.ENIId
+		if v.Instance != nil && v.Instance.SourceDestCheck != nil {
+			stored = *v.Instance.SourceDestCheck
+		}
+	})
+	if eniID == "" || s.eniCreator == nil {
+		return stored, nil
+	}
+	info, err := s.eniCreator.GetENI(ctx, instance.AccountID, eniID)
+	if err != nil {
+		if code, ok := awserrors.ResolveErrorCode(err); ok && code == awserrors.ErrorInvalidNetworkInterfaceIDNotFound {
+			return stored, nil
+		}
+		slog.ErrorContext(ctx, "DescribeInstanceAttribute: ENI read failed", "instanceId", instance.ID, "eniId", eniID, "err", err)
+		return false, errors.New(awserrors.ErrorServerInternal)
+	}
+	return info.SourceDestCheck, nil
 }
 
 // notStoppedError is AWS's answer to a stopped-only attribute change on an
@@ -4074,7 +4162,10 @@ func (s *InstanceServiceImpl) DescribeInstanceAttribute(ctx context.Context, inp
 		output.EnclaveOptions = &ec2.EnclaveOptions{Enabled: aws.Bool(enabled)}
 
 	case ec2.InstanceAttributeNameSourceDestCheck:
-		val := true
+		val, err := s.instanceSourceDestCheck(ctx, instance)
+		if err != nil {
+			return nil, err
+		}
 		output.SourceDestCheck = &ec2.AttributeBooleanValue{Value: &val}
 
 	case ec2.InstanceAttributeNameGroupSet:

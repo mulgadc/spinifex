@@ -61,6 +61,11 @@ type Client struct {
 	// DeleteTransitGatewayLinkErr, when set, fails DeleteTransitGatewayLink with no change.
 	DeleteTransitGatewayLinkErr error
 
+	// SyncInterfaceRouteEntriesErr, when set, fails SyncInterfaceRouteEntries
+	// with no change; the writes count only syncs that changed a row.
+	SyncInterfaceRouteEntriesErr    error
+	SyncInterfaceRouteEntriesWrites int
+
 	// UpdateLogicalRouterPolicyErr, when set, fails UpdateLogicalRouterPolicy with no change.
 	UpdateLogicalRouterPolicyErr error
 }

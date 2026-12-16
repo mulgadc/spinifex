@@ -61,6 +61,7 @@ func (a *daemonENICreator) GetENI(_ context.Context, accountID, eniID string) (*
 		PublicIpAddress:     rec.PublicIpAddress,
 		PublicIpPool:        rec.PublicIpPool,
 		DeleteOnTermination: rec.DeletesOnTermination(),
+		SourceDestCheck:     rec.SourceDestCheckEnabled(),
 	}, nil
 }
 
@@ -104,6 +105,7 @@ func (a *daemonENICreator) ListInstanceENIs(_ context.Context, accountID, instan
 			Status:              rec.Status,
 			SecurityGroupIDs:    rec.SecurityGroupIds,
 			DeleteOnTermination: rec.DeletesOnTermination(),
+			SourceDestCheck:     rec.SourceDestCheckEnabled(),
 		})
 	}
 	return out, nil
@@ -126,4 +128,12 @@ func (a *daemonENICreator) SetENISecurityGroups(ctx context.Context, accountID, 
 		return nil, errors.New(awserrors.ErrorInvalidNetworkInterfaceIDNotFound)
 	}
 	return out.NetworkInterfaces[0].Groups, nil
+}
+
+func (a *daemonENICreator) SetENISourceDestCheck(ctx context.Context, accountID, eniID string, enabled bool) error {
+	_, err := a.d.vpcService.ModifyNetworkInterfaceAttribute(ctx, &ec2.ModifyNetworkInterfaceAttributeInput{
+		NetworkInterfaceId: aws.String(eniID),
+		SourceDestCheck:    &ec2.AttributeBooleanValue{Value: aws.Bool(enabled)},
+	}, accountID)
+	return err
 }

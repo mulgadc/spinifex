@@ -49,8 +49,8 @@ type SubnetSpec struct {
 	CIDR     netip.Prefix
 }
 
-// PortSpec describes an ENI port at L2. PrivateIP+MAC bind to LSP Addresses/
-// PortSecurity at create; SG membership changes go through SetPortSecurityGroups.
+// PortSpec describes an ENI port at L2. PrivateIP+MAC bind to LSP Addresses
+// and PortSecurity; SG membership changes go through SetPortSecurityGroups.
 type PortSpec struct {
 	PortID    string
 	SubnetID  string
@@ -66,4 +66,22 @@ type PortSpec struct {
 	// this port's LSP. Set for statically-addressed ENIs whose guest must
 	// never take an OVN DHCP lease.
 	SuppressDHCP bool
+	// SourceDestCheckDisabled is set when the customer disabled the
+	// interface's source/destination check. The zero value keeps the check.
+	SourceDestCheckDisabled bool
+}
+
+// PortAddress is the port's "<mac> <ip>" address, also its full port lock.
+func PortAddress(spec PortSpec) string {
+	return spec.MAC.String() + " " + spec.PrivateIP.String()
+}
+
+// PortLock is the port_security of spec's port. Only a port with the check
+// disabled, in a VPC whose external guard is in place, drops the address and
+// keeps the MAC lock.
+func PortLock(spec PortSpec, guarded bool) []string {
+	if spec.SourceDestCheckDisabled && guarded {
+		return []string{spec.MAC.String()}
+	}
+	return []string{PortAddress(spec)}
 }

@@ -95,6 +95,14 @@ type ENIRecord struct {
 	// address at lease expiry. Set from the internal dhcp-disabled tag at
 	// create; threaded straight through to the port layer.
 	SuppressDHCP bool `json:"suppress_dhcp,omitempty"`
+	// SourceDestCheck is nil for the default, true. Only false is stored, so a
+	// record from before this field reads as enabled.
+	SourceDestCheck *bool `json:"source_dest_check,omitempty"`
+}
+
+// SourceDestCheckEnabled reports the interface's source/destination check.
+func (r *ENIRecord) SourceDestCheckEnabled() bool {
+	return r.SourceDestCheck == nil || *r.SourceDestCheck
 }
 
 // eniIsLiveAttachment reports whether the ENI record is a live attachment to
@@ -461,10 +469,6 @@ func ValidateModifyNetworkInterfaceAttributeAttributes(input *ec2.ModifyNetworkI
 	if len(set) > 1 {
 		return multipleAttributesError(set)
 	}
-	// Disabling source/dest check is unsupported: OVN port security enforces it.
-	if input.SourceDestCheck != nil && input.SourceDestCheck.Value != nil && !*input.SourceDestCheck.Value {
-		return errors.New(awserrors.ErrorUnsupported)
-	}
 	if input.Attachment != nil && (input.Attachment.AttachmentId == nil || *input.Attachment.AttachmentId == "") {
 		return errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -478,15 +482,26 @@ func multipleAttributesError(names []string) error {
 		"Fields for multiple attribute types specified: %s", strings.Join(names, ", "))
 }
 
-// ModifyNetworkInterfaceAttribute modifies one ENI attribute (security groups,
-// description or the attachment's DeleteOnTermination). SourceDestCheck=true
-// is accepted as a no-op.
+// ModifyNetworkInterfaceAttribute modifies one ENI attribute: security groups,
+// description, the attachment's DeleteOnTermination or the source/destination
+// check. The reconciler applies a changed check to the port.
 func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, input *ec2.ModifyNetworkInterfaceAttributeInput, accountID string) (*ec2.ModifyNetworkInterfaceAttributeOutput, error) {
 	if input.NetworkInterfaceId == nil || *input.NetworkInterfaceId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 	if err := ValidateModifyNetworkInterfaceAttributeAttributes(input); err != nil {
 		return nil, err
+	}
+	var sdc *bool
+	if input.SourceDestCheck != nil && input.SourceDestCheck.Value != nil {
+		sdc = input.SourceDestCheck.Value
+	}
+	if sdc != nil && !*sdc {
+		done, err := s.admitSourceDestCheckDisable(ctx)
+		defer done()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	eniId := *input.NetworkInterfaceId
@@ -502,10 +517,13 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: corrupted ENI record", "eniId", eniId, "accountID", accountID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	if input.SourceDestCheck != nil && isRequesterManaged(&record) {
+		return nil, awserrors.Errorf(awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
+	}
 
-	sgsChanged := false
+	var sgIds []string
 	if len(input.Groups) > 0 {
-		sgIds := make([]string, 0, len(input.Groups))
+		sgIds = make([]string, 0, len(input.Groups))
 		for _, id := range input.Groups {
 			if id != nil {
 				sgIds = append(sgIds, *id)
@@ -514,43 +532,79 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 		if err := s.validateSGAttachment(ctx, accountID, sgIds, record.VpcId); err != nil {
 			return nil, err
 		}
-		record.SecurityGroupIds = sgIds
-		sgsChanged = true
 	}
 
-	if input.Description != nil && input.Description.Value != nil {
-		record.Description = *input.Description.Value
-	}
-
-	if input.Attachment != nil {
-		if record.AttachmentId == "" || record.AttachmentId != *input.Attachment.AttachmentId {
-			return nil, errors.New(awserrors.ErrorInvalidAttachmentIDNotFound)
+	notFound := eniNotFoundError(eniId)
+	noAttachment := errors.New(awserrors.ErrorInvalidAttachmentIDNotFound)
+	updated, err := kvstore.Update(ctx, s.eniKV, key, kvstore.CASConfig{NotFound: notFound}, func(rec *ENIRecord) (bool, error) {
+		if sgIds != nil {
+			rec.SecurityGroupIds = sgIds
 		}
-		if input.Attachment.DeleteOnTermination != nil {
-			record.DeleteOnTermination = aws.Bool(*input.Attachment.DeleteOnTermination)
+		if input.Description != nil && input.Description.Value != nil {
+			rec.Description = *input.Description.Value
 		}
-	}
-
-	data, err := json.Marshal(record)
+		if input.Attachment != nil {
+			if rec.AttachmentId == "" || rec.AttachmentId != *input.Attachment.AttachmentId {
+				return false, noAttachment
+			}
+			if input.Attachment.DeleteOnTermination != nil {
+				rec.DeleteOnTermination = aws.Bool(*input.Attachment.DeleteOnTermination)
+			}
+		}
+		if sdc != nil {
+			// Only false is stored: an absent field reads as the default, true.
+			rec.SourceDestCheck = nil
+			if !*sdc {
+				rec.SourceDestCheck = aws.Bool(false)
+			}
+		}
+		return true, nil
+	})
 	if err != nil {
-		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: failed to marshal ENI record", "eniId", eniId, "accountID", accountID, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if _, err := s.eniKV.Update(ctx, key, data, entry.Revision()); err != nil {
+		if errors.Is(err, notFound) {
+			return nil, notFound
+		}
+		if errors.Is(err, noAttachment) {
+			return nil, noAttachment
+		}
 		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: KV update failed", "eniId", eniId, "accountID", accountID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	slog.InfoContext(ctx, "ModifyNetworkInterfaceAttribute completed", "eniId", eniId, "accountID", accountID)
 
-	if sgsChanged {
-		if err := s.requestUpdatePortSGsEvent(eniId, record.PrivateIpAddress, record.SecurityGroupIds); err != nil {
+	if sgIds != nil {
+		if err := s.requestUpdatePortSGsEvent(eniId, updated.PrivateIpAddress, updated.SecurityGroupIds); err != nil {
 			slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: vpcd request failed", "eniId", eniId, "err", err)
 			return nil, err
 		}
 	}
 
 	return &ec2.ModifyNetworkInterfaceAttributeOutput{}, nil
+}
+
+// admitSourceDestCheckDisable admits a disabled check at the feature level.
+// The caller holds done until the record is written. Below the level the
+// value stays unsupported, as on a build that does not know it.
+func (s *VPCServiceImpl) admitSourceDestCheckDisable(ctx context.Context) (func(), error) {
+	if s.interfaceRouteAdmit == nil {
+		return func() {}, errors.New(awserrors.ErrorUnsupported)
+	}
+	done, ok, err := s.interfaceRouteAdmit(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "source/destination check admission unreadable", "err", err)
+		return done, errors.New(awserrors.ErrorServerInternal)
+	}
+	if !ok {
+		return done, errors.New(awserrors.ErrorUnsupported)
+	}
+	return done, nil
+}
+
+// isRequesterManaged reports an interface a Spinifex service manages for the
+// customer, which the customer may not change the check of.
+func isRequesterManaged(record *ENIRecord) bool {
+	return record.Tags[tags.ManagedByKey] != ""
 }
 
 var describeNetworkInterfacesPaging = paging.EC2{
@@ -1244,7 +1298,7 @@ func (s *VPCServiceImpl) vpcDNSHostnames(ctx context.Context, accountID, vpcID s
 // VPC has enableDnsHostnames on.
 func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, groupNames map[string]string, dnsHostnames bool) *ec2.NetworkInterface {
 	// ENIs with spinifex:managed-by tag are system-managed (e.g. by ELBv2)
-	requesterManaged := record.Tags["spinifex:managed-by"] != ""
+	requesterManaged := isRequesterManaged(record)
 
 	eni := &ec2.NetworkInterface{
 		NetworkInterfaceId: aws.String(record.NetworkInterfaceId),
@@ -1258,7 +1312,7 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		OwnerId:            aws.String(accountID),
 		RequesterManaged:   aws.Bool(requesterManaged),
 		InterfaceType:      aws.String("interface"),
-		SourceDestCheck:    aws.Bool(true),
+		SourceDestCheck:    aws.Bool(record.SourceDestCheckEnabled()),
 		PrivateIpAddresses: []*ec2.NetworkInterfacePrivateIpAddress{
 			{
 				Primary:          aws.Bool(true),

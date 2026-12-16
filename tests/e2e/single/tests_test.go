@@ -100,6 +100,12 @@ func TestTransitGateway(t *testing.T) {
 	runTransitGateway(t, requireSingleNodeFixture(t))
 }
 
+// TestENIRoute covers a private subnet routed through an appliance's network
+// interface on the datapath (see runENIRoute for the stages).
+func TestENIRoute(t *testing.T) {
+	runENIRoute(t, requireSingleNodeFixture(t))
+}
+
 // TestVPCGatewayEndpoint covers an S3 gateway endpoint on a private subnet's
 // datapath: create, modify, delete, security groups and the DeleteVpc fence.
 func TestVPCGatewayEndpoint(t *testing.T) {

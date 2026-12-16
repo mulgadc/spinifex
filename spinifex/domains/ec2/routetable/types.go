@@ -28,10 +28,15 @@ type RouteRecord struct {
 	VpcPeeringConnectionId string `json:"vpc_peering_connection_id,omitempty"`
 	// State is not stored for a Transit Gateway route either.
 	TransitGatewayId string `json:"transit_gateway_id,omitempty"`
+	// Nor for a route to a network interface.
+	NetworkInterfaceId string `json:"network_interface_id,omitempty"`
 	// Set only on a derived VPC endpoint route, which is never stored.
 	DestinationPrefixListId string `json:"destination_prefix_list_id,omitempty"`
 	State                   string `json:"state"`  // "active", "blackhole"
 	Origin                  string `json:"origin"` // "CreateRouteTable", "CreateRoute"
+
+	// The attached instance of an interface route, set when described.
+	instanceID, instanceOwnerID string
 }
 
 // AssociationRecord represents a route table ↔ subnet association.

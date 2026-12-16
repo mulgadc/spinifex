@@ -752,3 +752,38 @@ func TestLoadIntentFromKV_ENIsFollowTheirVPC(t *testing.T) {
 		t.Errorf("ENI in an unknown VPC admitted to intent")
 	}
 }
+
+// loadPorts carries a disabled source/destination check into the PortSpec;
+// a record without the field, or with true, keeps the check.
+func TestLoadIntentFromKV_PortSourceDestCheck(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
+		"acct.vpc-a": mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a", CreatedAt: time.Now()}),
+	})
+	off, on := false, true
+	eni := func(id, ip, mac string, check *bool) []byte {
+		return mustJSON(t, ec2vpc.ENIRecord{
+			SecurityGroupIds: []string{"sg-a"}, NetworkInterfaceId: id, SubnetId: "subnet-a", VpcId: "vpc-a",
+			PrivateIpAddress: ip, MacAddress: mac, SourceDestCheck: check, CreatedAt: time.Now(),
+		})
+	}
+	testutil.SeedKV(t, js, ec2vpc.KVBucketENIs, map[string][]byte{
+		"acct.eni-off":    eni("eni-off", "10.0.1.10", "02:00:00:00:00:01", &off),
+		"acct.eni-on":     eni("eni-on", "10.0.1.11", "02:00:00:00:00:02", &on),
+		"acct.eni-absent": eni("eni-absent", "10.0.1.12", "02:00:00:00:00:03", nil),
+	})
+	intent, err := LoadIntentFromKV(context.Background(), js, "us-east-1a")
+	if err != nil {
+		t.Fatalf("LoadIntentFromKV: %v", err)
+	}
+	for id, want := range map[string]bool{"eni-off": true, "eni-on": false, "eni-absent": false} {
+		p, ok := intent.Ports[id]
+		if !ok {
+			t.Fatalf("%s missing from intent", id)
+		}
+		if p.SourceDestCheckDisabled != want {
+			t.Errorf("%s SourceDestCheckDisabled = %v, want %v", id, p.SourceDestCheckDisabled, want)
+		}
+	}
+}

@@ -123,7 +123,7 @@ func usableRouteTable(r *ec2routetable.RouteTableRecord) error {
 		}
 	}
 	for _, route := range r.Routes {
-		if route.GatewayId == "" && route.NatGatewayId == "" && route.VpcPeeringConnectionId == "" && route.TransitGatewayId == "" {
+		if route.GatewayId == "" && route.NatGatewayId == "" && route.VpcPeeringConnectionId == "" && route.TransitGatewayId == "" && route.NetworkInterfaceId == "" {
 			return errors.New("a route names no target")
 		}
 	}

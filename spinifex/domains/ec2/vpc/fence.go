@@ -202,3 +202,36 @@ func CountDeletionMarks(ctx context.Context, js jetstream.JetStream) (int, error
 	}
 	return n, nil
 }
+
+// CountSourceDestCheckDisabled counts interface records with the source/
+// destination check disabled. An older daemon drops the field when it rewrites
+// a record, so rollback waits for this to reach zero. It never creates the bucket.
+func CountSourceDestCheckDisabled(ctx context.Context, js jetstream.JetStream) (int, error) {
+	kv, err := js.KeyValue(ctx, KVBucketENIs)
+	if errors.Is(err, jetstream.ErrBucketNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", KVBucketENIs, err)
+	}
+	keys, err := kvstore.Keys(ctx, kv)
+	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
+		return 0, fmt.Errorf("list %s: %w", KVBucketENIs, err)
+	}
+	n := 0
+	for _, key := range keys {
+		if key == kvstore.VersionKey {
+			continue
+		}
+		rec, _, err := readParent[struct {
+			SourceDestCheck *bool `json:"source_dest_check"`
+		}](ctx, kv, key)
+		if err != nil {
+			return 0, err
+		}
+		if rec != nil && rec.SourceDestCheck != nil && !*rec.SourceDestCheck {
+			n++
+		}
+	}
+	return n, nil
+}

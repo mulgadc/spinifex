@@ -117,6 +117,10 @@ type VPCServiceImpl struct {
 	// Nil refuses every such write as an unknown list.
 	prefixListAdmit func(ctx context.Context) (done func(), ok bool, err error)
 
+	// Optional: admits a disabled source/destination check at the feature
+	// level. Nil refuses every such write as unsupported.
+	interfaceRouteAdmit func(ctx context.Context) (done func(), ok bool, err error)
+
 	// disableDefaultPublicIP seeds default subnets with MapPublicIpOnLaunch=false
 	// (non-pool external modes have no public IPs to assign). Zero value keeps
 	// the AWS-faithful default of true.
@@ -181,6 +185,12 @@ func (s *VPCServiceImpl) admitMark(ctx context.Context, op, id string) (func(), 
 // prefix-list peer holds until its record is written.
 func (s *VPCServiceImpl) SetPrefixListAdmission(admit func(ctx context.Context) (done func(), ok bool, err error)) {
 	s.prefixListAdmit = admit
+}
+
+// SetInterfaceRouteAdmission installs the feature-level admission a write
+// disabling an interface's source/destination check holds until it is written.
+func (s *VPCServiceImpl) SetInterfaceRouteAdmission(admit func(ctx context.Context) (done func(), ok bool, err error)) {
+	s.interfaceRouteAdmit = admit
 }
 
 // SetDefaultPublicIPMapping controls whether default subnets are seeded with

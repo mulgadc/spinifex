@@ -237,6 +237,7 @@ func n1CommandType() reflect.Type {
 		"ModifyInstanceMetadataOptions": true, "SetDisableApiTermination": true,
 		"InstanceMetadataOptionsData": true, "DisableApiTerminationData": true,
 		"SetSecurityGroups": true, "SecurityGroupsData": true,
+		"SetSourceDestCheck": true, "SourceDestCheckData": true,
 	}
 	strip := func(t reflect.Type, swap map[string]reflect.Type) reflect.Type {
 		var fields []reflect.StructField
@@ -273,6 +274,12 @@ func TestS9_N1DispatchRejectsNewVariantsWithoutWriting(t *testing.T) {
 		"security groups": func(id string) ec2v1.EC2InstanceCommand {
 			return securityGroupsCommand(id, &ec2v1.SecurityGroupsData{GroupIDs: []string{"sg-a"}})
 		},
+		"source dest check": func(id string) ec2v1.EC2InstanceCommand {
+			return ec2v1.EC2InstanceCommand{
+				ID: id, Attributes: ec2v1.EC2CommandAttributes{SetSourceDestCheck: true},
+				SourceDestCheckData: &ec2v1.SourceDestCheckData{Value: false},
+			}
+		},
 	}
 	for name, build := range variants {
 		t.Run(name, func(t *testing.T) {
@@ -290,6 +297,7 @@ func TestS9_N1DispatchRejectsNewVariantsWithoutWriting(t *testing.T) {
 			assert.NotContains(t, string(payload), "modify_instance_metadata_options")
 			assert.NotContains(t, string(payload), "set_disable_api_termination")
 			assert.NotContains(t, string(payload), "set_security_groups")
+			assert.NotContains(t, string(payload), "set_source_dest_check")
 
 			reply := requestHandler(t, d.natsConn, "ec2.cmd."+id, d.handleEC2Events, testAccountID, payload)
 			assert.Equal(t, awserrors.ErrorServerInternal, decodeError(t, reply.Data)["Code"])

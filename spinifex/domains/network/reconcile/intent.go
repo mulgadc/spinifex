@@ -40,6 +40,7 @@ type IntentState struct {
 	IGWRoutes   map[string]SubnetEgressIntent // per (subnet, dest) IGW egress reroute
 	NATGWRoutes map[string]SubnetEgressIntent // per (subnet, dest) NATGW egress reroute
 	DropGates   map[string]SubnetEgressIntent // per (subnet, dest=0.0.0.0/0) drop policy
+	ENIRoutes   []ENIRouteIntent              // per (subnet, dest) interface route
 	// IdlePorts maps a public-IP guest LSP to its instance when that instance is
 	// stopped or terminated. Its port has no tap, so the datapath probe skips it.
 	IdlePorts map[string]string
@@ -151,6 +152,7 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 	intent.PeeringRoutes = loadPeeringRoutes(intent.VPCs, intent.Subnets, routeTables)
 	intent.TransitGatewayIntent = loadTransitGateways(ctx, js, intent.VPCs, vpcIDs, subnetAZs)
 	intent.TGWRoutes = loadTGWRoutes(intent.VPCs, intent.Subnets, routeTables)
+	intent.ENIRoutes = loadInterfaceRoutes(intent.VPCs, intent.Subnets, routeTables)
 	loadSubnetDropGates(localVPCs, intent.Subnets, intent.IGWs, intent.IGWRoutes, intent.NATGWRoutes, intent.DropGates)
 	// A failed peering or Transit Gateway read leaves the same gap: their
 	// sweeps would remove live routers, links and routes it did not name.
@@ -521,6 +523,8 @@ func loadPorts(ctx context.Context, js jetstream.JetStream, localVPCs, vpcIDs ma
 			SGIDs:        append([]string(nil), rec.SecurityGroupIds...),
 			PublicIP:     publicIP,
 			SuppressDHCP: rec.SuppressDHCP,
+
+			SourceDestCheckDisabled: !rec.SourceDestCheckEnabled(),
 		}
 		if rec.InstanceId != "" {
 			instances[rec.NetworkInterfaceId] = rec.InstanceId

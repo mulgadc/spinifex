@@ -13,7 +13,7 @@ import (
 
 // Build is the highest level this binary supports. Any change that adds an
 // N-only semantic raises it and declares the level below.
-const Build = 3
+const Build = 4
 
 // Level names one N-only semantic.
 type Level struct {
@@ -33,10 +33,16 @@ const GatewayEndpoints = 2
 // naming one. An older route-table writer drops a route's gateway field.
 const TransitGateways = 3
 
+// InterfaceRoutes is level 4: routes naming a network interface, and an
+// interface with its source/destination check disabled. An older writer drops
+// both fields when it rewrites the record.
+const InterfaceRoutes = 4
+
 var declared = []Level{
 	{N: Baseline, Name: "baseline"},
 	{N: GatewayEndpoints, Name: "vpc-gateway-endpoints"},
 	{N: TransitGateways, Name: "transit-gateways"},
+	{N: InterfaceRoutes, Name: "interface-routes"},
 }
 
 // Levels returns every declared level in ascending order.

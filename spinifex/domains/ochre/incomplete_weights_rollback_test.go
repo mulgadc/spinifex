@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,6 +26,8 @@ type secondCloneFails struct {
 	mu         sync.Mutex
 	calls      int
 	firstModel string
+	// onDelete, when set, runs before each refused delete.
+	onDelete func()
 }
 
 func (v *secondCloneFails) CreateVolume(ctx context.Context, in *ec2.CreateVolumeInput, accountID string) (*ec2.Volume, error) {
@@ -46,6 +49,9 @@ func (v *secondCloneFails) CreateVolume(ctx context.Context, in *ec2.CreateVolum
 }
 
 func (v *secondCloneFails) DeleteVolume(ctx context.Context, in *ec2.DeleteVolumeInput, accountID string) (*ec2.DeleteVolumeOutput, error) {
+	if v.onDelete != nil {
+		v.onDelete()
+	}
 	_, _ = v.fakeVolume.DeleteVolume(ctx, in, accountID)
 	return nil, errors.New(awserrors.ErrorVolumeInUse)
 }
@@ -85,4 +91,31 @@ func TestEnsure_FailedWeightsUndoRecordsVolumeOnClaim(t *testing.T) {
 			ensureAndWait(t, reopened)
 		}
 	}
+}
+
+// A claim superseded before the unreleased volumes are recorded is left as the
+// replacement wrote it.
+func TestEnsure_FailedWeightsUndoLeavesSupersedingClaim(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var s *Service
+	var replacement EndpointRecord
+	var supersedeErr error
+	var once sync.Once
+	vols := &secondCloneFails{fakeVolume: h.volumes, onDelete: func() {
+		once.Do(func() { replacement, supersedeErr = supersede(t.Context(), s, key) })
+	}}
+	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil,
+		func(d *LaunchDeps) { d.Volume = vols })
+
+	ensureAndWait(t, s)
+	require.NoError(t, supersedeErr)
+	assert.Equal(t, []string{"vol-1"}, h.volumes.deleted, "the undo attempted the exact volume")
+
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found, "the failed record write must not delete a later claim")
+	assert.Equal(t, replacement, got)
+	assert.Zero(t, h.launcher.launchCount.Load(), "no VM is dispatched")
 }

@@ -253,6 +253,8 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	// Undo in reverse creation order. Each step appends its own undo as soon
 	// as the resource exists.
 	var rollback []func(context.Context) error
+	// unreleased holds each member whose weights volume undo did not complete.
+	unreleased := map[string]LaunchMemberOutput{}
 	// retained is what the claim names. Its serving ENI is never undone here;
 	// once a callee may have acted beyond it (unknown), only a marked refusal
 	// still undoes the weights volumes.
@@ -277,6 +279,9 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		switch {
 		case rbErr != nil && retained != nil:
 			out = retained
+			if retained.Members == nil {
+				out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP, Members: unreleased}
+			}
 			err = fmt.Errorf("%w; %w: %w; %w", err, errRollbackIncomplete, rbErr, errENIFencePending)
 		case retained != nil:
 			out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP}
@@ -313,6 +318,7 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 			if delErr != nil && !awserrors.IsNotFound(delErr) {
 				slog.WarnContext(ctx, "bedrock: rollback delete of orphaned weights volume failed",
 					"model", m.ModelID, "volumeId", weightsVolumeID, "err", delErr)
+				unreleased[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: weightsVolumeID, Family: m.Family}
 				return fmt.Errorf("delete weights volume %s: %w", weightsVolumeID, delErr)
 			}
 			return nil

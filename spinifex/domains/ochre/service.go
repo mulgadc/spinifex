@@ -367,6 +367,9 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		notLaunched := errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched)
 		var msg string
 		switch {
+		case errors.Is(err, errRollbackIncomplete) && rec.PendingENI != nil && rec.PendingENI.ID == out.ENIID && len(out.Members) > 0:
+			s.recordUnreleasedVolumes(ctx, key, rec, rev, spec.GroupID, out, err)
+			return
 		case errors.Is(err, errRollbackIncomplete):
 			msg = "bedrock: launch stopped before any guest started but rollback is incomplete; keeping the claim and its resources"
 		case errors.Is(err, errENIFencePending):
@@ -423,6 +426,25 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		slog.ErrorContext(ctx, "bedrock: CAS write of READY state failed; keeping the started serving VM",
 			"group", spec.GroupID, "instanceId", rec.InstanceID, "err", err)
 	}
+}
+
+// recordUnreleasedVolumes names the members whose volume undo failed on the
+// pending claim, at its acknowledged revision, so a leftover clone stays named.
+func (s *Service) recordUnreleasedVolumes(ctx context.Context, key string, rec EndpointRecord, rev uint64, groupID string, out *LaunchOutput, launchErr error) {
+	pending := rec
+	pending.Members = make(map[string]MemberEndpoint, len(out.Members))
+	for modelID, m := range out.Members {
+		pending.Members[modelID] = MemberEndpoint(m)
+	}
+	pending.Generation++
+	volumes := memberVolumeIDs(pending.Members)
+	if _, err := s.store.CompareAndSet(ctx, key, &pending, rev); err != nil {
+		slog.ErrorContext(ctx, "bedrock: weights rollback is incomplete and the claim write naming the unreleased volumes could not be confirmed",
+			"group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", err, "launchErr", launchErr)
+		return
+	}
+	slog.ErrorContext(ctx, "bedrock: launch stopped before any guest started but weights rollback is incomplete; the claim keeps its pending ENI and names the unreleased volumes",
+		"group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", launchErr)
 }
 
 // applyLaunchOutput copies out's resources onto rec and returns the primary

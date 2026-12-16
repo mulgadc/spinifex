@@ -4,8 +4,13 @@ package function
 
 import "time"
 
-// FormatVersion is the only record layout this build reads or writes.
+// FormatVersion is the layout of upload and deletion records, and of a
+// function record that has no published version.
 const FormatVersion = 1
+
+// FormatPublished is the layout of a function record that carries its newest
+// published version and the first version number of its function ID.
+const FormatPublished = 2
 
 // Function states and the code copy states.
 const (
@@ -62,6 +67,10 @@ type Record struct {
 	ClaimExpiresAt time.Time `json:"claimExpiresAt"`
 	CreatedAt      time.Time `json:"createdAt"`
 	LastModified   time.Time `json:"lastModified"`
+	// Published is the newest published version; VersionStart is the first
+	// version number of this function ID. Both are set only in FormatPublished.
+	Published    *Version `json:"published,omitempty"`
+	VersionStart uint64   `json:"versionStart,omitempty"`
 }
 
 // KV bucket and key layout. The bucket is per account and owned by the daemon.

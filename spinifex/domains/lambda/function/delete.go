@@ -10,9 +10,9 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// Delete records the function's cleanup obligation, then unbinds its name by
-// compare-and-swap at the revision the caller read. Code copies and upload
-// records are retained; nothing here removes them.
+// Delete keeps a versioned function's history, records its cleanup obligation,
+// then unbinds its name by compare-and-swap at the revision the caller read.
+// Code copies, upload records and archived versions are retained.
 func (s *MetaService) Delete(ctx context.Context, req *DeleteRequest, accountID string) (*DeleteResponse, error) {
 	if !regionRE.MatchString(req.Region) {
 		return nil, badRegion()
@@ -38,6 +38,11 @@ func (s *MetaService) Delete(ctx context.Context, req *DeleteRequest, accountID 
 	}
 	if entry.Revision() != req.Revision || rec.FunctionID != req.FunctionID {
 		return nil, conflict("Function was modified by another request: %s", req.FunctionName)
+	}
+	if rec.Published != nil {
+		if err := s.retireVersions(ctx, accountID, rec); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.recordDeletion(ctx, kv, accountID, rec); err != nil {
 		return nil, err

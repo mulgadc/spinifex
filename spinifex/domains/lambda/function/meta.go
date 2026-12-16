@@ -42,15 +42,19 @@ type MetaService struct {
 	js  jetstream.JetStream
 	now func() time.Time
 
-	mu      sync.Mutex
-	buckets map[string]jetstream.KeyValue
-	ready   Readiness
-	nudge   chan struct{}
+	mu        sync.Mutex
+	buckets   map[string]jetstream.KeyValue
+	histories map[string]jetstream.KeyValue
+	ready     Readiness
+	nudge     chan struct{}
+	// imagePin enables publication; it is empty unless EnableVersions set it.
+	imagePin string
 }
 
 // NewMetaService builds the service over a JetStream handle.
 func NewMetaService(js jetstream.JetStream) *MetaService {
-	return &MetaService{js: js, now: time.Now, buckets: make(map[string]jetstream.KeyValue)}
+	return &MetaService{js: js, now: time.Now, buckets: make(map[string]jetstream.KeyValue),
+		histories: make(map[string]jetstream.KeyValue)}
 }
 
 func (s *MetaService) bucket(ctx context.Context, accountID string) (jetstream.KeyValue, error) {
@@ -77,7 +81,17 @@ func decode(data []byte) (Record, error) {
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return Record{}, awserrors.Errorf(awserrors.ErrorServiceException, "function record is unreadable")
 	}
-	if rec.FormatVersion != FormatVersion {
+	switch rec.FormatVersion {
+	case FormatVersion:
+		if rec.Published != nil || rec.VersionStart != 0 {
+			return Record{}, awserrors.Errorf(awserrors.ErrorServiceException, "function record is unreadable")
+		}
+	case FormatPublished:
+		if rec.Published == nil || rec.VersionStart == 0 || rec.Published.Version < rec.VersionStart ||
+			!rec.Published.belongsTo(rec) {
+			return Record{}, awserrors.Errorf(awserrors.ErrorServiceException, "function record is unreadable")
+		}
+	default:
 		return Record{}, awserrors.Errorf(awserrors.ErrorServiceException,
 			"function record has unsupported format version %d", rec.FormatVersion)
 	}
@@ -107,6 +121,7 @@ func (s *MetaService) Create(ctx context.Context, req *CreateRequest, accountID 
 	rec.Code = Code{RevisionID: rec.Code.RevisionID, State: CodeStoring}
 	rec.ClaimExpiresAt = now.Add(ClaimTTL)
 	rec.CreatedAt, rec.LastModified = now, now
+	rec.Published, rec.VersionStart = nil, 0
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return nil, err

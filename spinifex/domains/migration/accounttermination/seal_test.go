@@ -67,7 +67,7 @@ func (b bus) account(t *testing.T, id, status, op string, fence uint64) {
 }
 
 func (b bus) sealer(ready bool) *Sealer {
-	return &Sealer{KV: b.kv, Ready: func(context.Context) bool { return ready },
+	return &Sealer{KV: b.kv, JS: b.js, Bucket: testBucket, Ready: func(context.Context) bool { return ready },
 		Accounts: IAMAccounts{Reader: iamdomain.NewAccountStatusReader(b.js)}}
 }
 

@@ -77,6 +77,7 @@ func (d *Daemon) startMigrationCopy() bool {
 		d.migrationCopyRunning.Store(true)
 		defer d.migrationCopyRunning.Store(false)
 		ex.Run(d.ctx)
+		exitCopy(ex)
 	}()
 	return true
 }
@@ -89,13 +90,37 @@ func followCopySeals(ctx context.Context, ex *run.Executor) {
 	if !ok {
 		return
 	}
-	clients, _ := ex.Clients.(run.Clients)
-	cache, _ := clients.Sessions.(*issuer.Cache)
+	cache := copyCache(ex)
 	gate.Follow(ctx, func(accountID string) {
 		if cache != nil {
-			cache.DropAccount(accountID)
+			cache.Seal(accountID)
 		}
 	})
+}
+
+// exitCopy records that the executor ended its migration work after its
+// last copy returned. A held admission keeps the drain blocked.
+func exitCopy(ex *run.Executor) {
+	gate, ok := ex.Admissions.(*accounttermination.Gate)
+	if !ok {
+		return
+	}
+	cache := copyCache(ex)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := gate.Exit(ctx, func() {
+		if cache != nil {
+			cache.Close()
+		}
+	}); err != nil {
+		slog.Warn("migration copy exit not recorded", "err", err)
+	}
+}
+
+func copyCache(ex *run.Executor) *issuer.Cache {
+	clients, _ := ex.Clients.(run.Clients)
+	cache, _ := clients.Sessions.(*issuer.Cache)
+	return cache
 }
 
 // errMigrationCopyUnavailable marks a missing input that a retry does not supply.
@@ -115,12 +140,23 @@ func (e *migrationExports) Publish(ctx context.Context, accountID, volumeID stri
 	pub, err := e.provider.PublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.PublishVolumeRequest{
 		Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: e.nodeID})
 	if err != nil {
+		if publishAnswered(err) {
+			return "", fmt.Errorf("%w: %w", run.ErrPublishAnswered, err)
+		}
 		return "", err
 	}
 	if pub == nil || pub.Export.Kind != ebsprovider.ExportKindNBD || pub.Export.NBD == nil {
-		return "", fmt.Errorf("volume %s is not served over NBD", volumeID)
+		return "", fmt.Errorf("%w: volume %s is not served over NBD", run.ErrPublishAnswered, volumeID)
 	}
 	return pub.Export.NBD.NBDURI, nil
+}
+
+// publishAnswered is true for an error that the node's reply carried. A
+// transport error, a timeout or a cancel can leave the request pending.
+func publishAnswered(err error) bool {
+	_, refused := errors.AsType[*ebsprovider.ProviderError](err)
+	return refused || errors.Is(err, ebsprovider.ErrUnreadableReply) ||
+		errors.Is(err, ebsprovider.ErrNoPublishedVolume) || errors.Is(err, ebsprovider.ErrInvalidExport)
 }
 
 func (e *migrationExports) Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error {
@@ -197,7 +233,6 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 	conns := &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss,
 		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}, Seals: gate}
 	cache := issuer.NewCache(iss, conns.Sessions, conns, nil)
-	gate.Sessions = cache.Accounts
 
 	iamSvc, err := iamdomain.NewIAMServiceWithRetry(ctx, d.natsConn, masterKey)
 	if err != nil {

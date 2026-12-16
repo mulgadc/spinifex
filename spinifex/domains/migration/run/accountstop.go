@@ -89,11 +89,28 @@ func stoppedMessage(ctx context.Context, err error) string {
 // errMarked means the record already carries the delete request.
 var errMarked = errors.New("delete already requested")
 
+// ErrRecordShape means a record does not name its own key's account and
+// migration, or has no copy obligation, so no drain writes it.
+var ErrRecordShape = errors.New("the record does not match its key or is not a supported record")
+
+// checkShape refuses a record whose payload names another account or
+// migration than its key, or that predates the copy obligation.
+func (m *Migration) checkShape(accountID, id string) error {
+	if m.AccountID != accountID || m.MigrationID != id || m.CopyState == "" {
+		return fmt.Errorf("%w: migration %s of account %s", ErrRecordShape, id, accountID)
+	}
+	return nil
+}
+
 // MarkDeleteRequested sets the delete request on one record by compare-and-swap.
 // Each copy writer stops at it and no executor claims the record after it.
-// changed is false when the record already carried it.
+// changed is false when the record already carried it. A record of another
+// shape is refused with ErrRecordShape and nothing is written.
 func (s *Store) MarkDeleteRequested(ctx context.Context, accountID, id string) (m *Migration, changed bool, err error) {
 	m, err = s.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
+		if err := cur.checkShape(accountID, id); err != nil {
+			return err
+		}
 		if cur.DeleteRequested {
 			return errMarked
 		}
@@ -117,15 +134,27 @@ func (m *Migration) exportOpen() bool {
 	return false
 }
 
+// publishPending is true while an open export has no answered publish, so a
+// publish request may still open it after any close.
+func (m *Migration) publishPending() bool {
+	for _, v := range m.Volumes {
+		if v.ExportOpen && !v.PublishDone {
+			return true
+		}
+	}
+	return false
+}
+
 // claimLive is true while a holder may still write under the claim at now.
 func (m *Migration) claimLive(now time.Time) bool {
 	return m.ClaimNode != "" && ms(now) <= m.LeaseExpiresAt+takeoverGrace.Milliseconds()
 }
 
 // stopCloseDue is true for a delete-requested record whose holder is gone and
-// that has an export to close or a copy state to end.
+// that has an export to close or a copy state to end. A record with a publish
+// that has no answer is not taken: the record stays as it is, for the drain.
 func (m *Migration) stopCloseDue(now time.Time) bool {
-	if !m.DeleteRequested || m.claimLive(now) {
+	if !m.DeleteRequested || m.claimLive(now) || m.publishPending() {
 		return false
 	}
 	return m.exportOpen() || m.CopyState == CopyClaimed || m.CopyState == CopyCopying
@@ -133,11 +162,15 @@ func (m *Migration) stopCloseDue(now time.Time) bool {
 
 // stopClose closes the exports of a delete-requested record whose copy ended
 // without a confirmed close, terminal records included. It claims the record
-// with a new epoch, so each of its writes is fenced like a copy write. An
-// export stays open on the record until its node confirms the close.
+// with a new epoch, so each of its writes is fenced like a copy write, and no
+// writer can start a publish after it. An export stays open on the record
+// until its node confirms the close.
 func (e *Executor) stopClose(ctx context.Context, accountID, id string) {
 	start := e.now()
 	claimed, err := e.Store.UpdateMigration(ctx, accountID, id, func(cur *Migration) error {
+		if err := cur.checkShape(accountID, id); err != nil {
+			return err
+		}
 		if !cur.stopCloseDue(start) {
 			return errNotClaimable
 		}
@@ -154,13 +187,16 @@ func (e *Executor) stopClose(ctx context.Context, accountID, id string) {
 	}
 	epoch := claimed.ClaimEpoch
 	held := func(cur *Migration) error {
+		if err := cur.checkShape(accountID, id); err != nil {
+			return err
+		}
 		if cur.ClaimNode != e.NodeID || cur.ClaimEpoch != epoch {
 			return errLostClaim
 		}
 		return nil
 	}
 	for _, v := range claimed.Volumes {
-		if !v.ExportOpen {
+		if !v.ExportOpen || !v.PublishDone {
 			continue
 		}
 		if err := e.unpublish(ctx, accountID, v); err != nil {
@@ -174,7 +210,7 @@ func (e *Executor) stopClose(ctx context.Context, accountID, id string) {
 			}
 			for k := range cur.Volumes {
 				if cur.Volumes[k].SourceVolumeID == src {
-					cur.Volumes[k].ExportOpen = false
+					cur.Volumes[k].ExportOpen, cur.Volumes[k].PublishDone = false, false
 				}
 			}
 			cur.renew(e.now())

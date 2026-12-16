@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,8 +39,20 @@ func (h *harness) iam(op string, fence uint64) {
 
 func (h *harness) drainer() *AccountDrain {
 	return &AccountDrain{Store: h.store, Now: h.clock.Now,
-		Sealer: &accounttermination.Sealer{KV: h.kv, Accounts: accounttermination.IAMAccounts{Reader: iamdomain.NewAccountStatusReader(h.js)}},
+		Sealer: &accounttermination.Sealer{KV: h.kv, JS: h.js, Bucket: connect.Bucket,
+			Accounts: accounttermination.IAMAccounts{Reader: iamdomain.NewAccountStatusReader(h.js)}},
 		Census: &accounttermination.Census{JS: h.js, KV: h.kv, Bucket: connect.Bucket, Window: 30 * time.Second, Now: h.clock.Now}}
+}
+
+// evicted records that each process dropped the account's sessions at the
+// current seal.
+func (h *harness) evicted(gates ...*accounttermination.Gate) {
+	h.t.Helper()
+	e, err := h.kv.Get(h.t.Context(), accounttermination.SealKey(testAccount))
+	require.NoError(h.t, err)
+	for _, g := range gates {
+		require.NoError(h.t, g.Evicted(h.t.Context(), testAccount, e.Revision()))
+	}
 }
 
 func (h *harness) drain() DrainReport {
@@ -110,7 +123,7 @@ func TestADrainMarksEveryRecordAndWaitsForTheCopies(t *testing.T) {
 	})
 	h.migration(testAccount, "mig-open", func(m *Migration) {
 		m.CopyState, m.Status = CopyFailed, StatusFailed
-		m.Volumes = []VolumeCopy{{SourceVolumeID: "vol-src1", TargetVolumeID: "vol-t1", ExportNode: "node-a", ExportOpen: true}}
+		m.Volumes = []VolumeCopy{{SourceVolumeID: "vol-src1", TargetVolumeID: "vol-t1", ExportNode: "node-a", ExportOpen: true, PublishDone: true}}
 	})
 	h.migration(otherAccount, "mig-other", nil)
 	require.NoError(t, h.seal("op-1", 3))
@@ -144,45 +157,43 @@ func TestADrainMarksEveryRecordAndWaitsForTheCopies(t *testing.T) {
 	assert.Equal(t, CopyFailed, live.CopyState)
 }
 
-// The drain tells live work, a failed release and a same-node restart apart
-// by the process records, and keeps what it cannot prove.
+// The drain tells live work, a failed release and a lost process apart by
+// each process's own records, and keeps what it cannot prove. A later run
+// on the same node proves nothing about an earlier one.
 func TestADrainClassifiesAdmissionsByTheirProcess(t *testing.T) {
 	h := newHarness(t)
 	old := h.process("node-a", "inst-old", migrationv1.RoleDaemon)
 	old.KV = stuckKV{h.kv}
-	_, err := old.Admit(t.Context(), testAccount, "copy")
+	releaseOld, err := old.Admit(t.Context(), testAccount, "copy")
 	require.NoError(t, err)
-	require.NoError(t, old.Beat(t.Context(), false))
-	h.clock.Advance(time.Minute)
-
+	lost := h.process("gw-3", "inst-gw-3", migrationv1.RoleGateway)
+	lost.KV = stuckKV{h.kv}
+	releaseLost, err := lost.Admit(t.Context(), testAccount, "start-migration")
+	require.NoError(t, err)
 	live := h.process("gw-1", "inst-gw-1", migrationv1.RoleGateway)
-	live.Sessions = func() []string { return []string{testAccount} }
 	releaseLive, err := live.Admit(t.Context(), testAccount, "apply")
 	require.NoError(t, err)
-	require.NoError(t, live.Beat(t.Context(), false))
-
 	released := h.process("gw-2", "inst-gw-2", migrationv1.RoleGateway)
 	released.KV = stuckKV{h.kv}
 	release, err := released.Admit(t.Context(), testAccount, "write-results")
 	require.NoError(t, err)
 	release()
-	require.NoError(t, released.Beat(t.Context(), false))
-
-	lost := h.process("gw-3", "inst-gw-3", migrationv1.RoleGateway)
-	lost.KV = stuckKV{h.kv}
-	_, err = lost.Admit(t.Context(), testAccount, "start-migration")
-	require.NoError(t, err)
-
-	require.NoError(t, h.process("node-a", "inst-new", migrationv1.RoleDaemon).Beat(t.Context(), false))
 	require.NoError(t, h.seal("op-1", 3))
+	h.evicted(old, lost)
+	h.clock.Advance(time.Minute)
+
+	require.NoError(t, live.Beat(t.Context()))
+	h.evicted(released)
+	next := h.process("node-a", "inst-new", migrationv1.RoleDaemon)
+	require.NoError(t, next.Beat(t.Context()))
+	h.evicted(next)
 
 	r := h.drain()
 	assert.False(t, r.Done)
-	assert.Equal(t, 2, r.Cleared, "the released and the replaced admission")
+	assert.Equal(t, 1, r.Cleared, "only the released admission")
 	got := reasons(r)
-	assert.Len(t, got, 3)
-	assert.Contains(t, got, accounttermination.PresenceKey("gw-1", "inst-gw-1"))
-	assert.Equal(t, BlockSessionHeld, got[accounttermination.PresenceKey("gw-1", "inst-gw-1")])
+	assert.Len(t, got, 4)
+	assert.Equal(t, BlockSessionHeld, got[accounttermination.PresenceKey("gw-1", "inst-gw-1")], "no eviction shown yet")
 	var draining, unknown int
 	for k, why := range got {
 		switch why {
@@ -190,26 +201,126 @@ func TestADrainClassifiesAdmissionsByTheirProcess(t *testing.T) {
 			assert.Contains(t, k, ".gw-1.inst-gw-1.apply-")
 			draining++
 		case BlockOwnerUnknown:
-			assert.Contains(t, k, ".gw-3.inst-gw-3.start-migration-")
+			assert.Regexp(t, `\.(node-a\.inst-old\.copy|gw-3\.inst-gw-3\.start-migration)-`, k)
 			unknown++
 		}
 	}
 	assert.Equal(t, 1, draining)
-	assert.Equal(t, 1, unknown)
-	assert.Len(t, h.keys(accounttermination.AdmissionFilter(testAccount)), 2)
+	assert.Equal(t, 2, unknown, "a later run on node-a does not retire the old run")
+	assert.Len(t, h.keys(accounttermination.AdmissionFilter(testAccount)), 3)
 
 	releaseLive()
-	live.Sessions = func() []string { return nil }
-	require.NoError(t, live.Beat(t.Context(), false))
+	h.evicted(live)
 	r = h.drain()
-	assert.Len(t, r.Blocked, 1)
-	assert.Equal(t, BlockOwnerUnknown, r.Blocked[0].Reason, "an owner that may still write is kept")
+	assert.Len(t, r.Blocked, 2)
+	for _, b := range r.Blocked {
+		assert.Equal(t, BlockOwnerUnknown, b.Reason, "an owner that may still write is kept")
+	}
 
-	require.NoError(t, h.process("gw-3", "inst-gw-3b", migrationv1.RoleGateway).Beat(t.Context(), false))
+	releaseOld()
+	releaseLost()
+	require.NoError(t, old.Beat(t.Context()))
+	require.NoError(t, lost.Beat(t.Context()))
 	r = h.drain()
 	assert.True(t, r.Done, "blocked: %v", r.Blocked)
-	assert.Equal(t, 1, r.Cleared)
+	assert.Equal(t, 2, r.Cleared)
 	assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
+}
+
+// A record whose payload names another account or migration, or that has no
+// copy obligation, is reported and never written.
+func TestADrainWritesNoRecordOfAnotherShape(t *testing.T) {
+	h := newHarness(t)
+	h.migration(testAccount, "mig-legacy", func(m *Migration) { m.CopyState = "" })
+	raw, err := json.Marshal(Migration{MigrationID: "mig-wrong", AccountID: otherAccount, CopyState: CopyRequested, Status: StatusRunning})
+	require.NoError(t, err)
+	_, err = h.kv.Put(t.Context(), migrationKey(testAccount, "mig-wrong"), raw)
+	require.NoError(t, err)
+	revs := map[string]uint64{}
+	for _, id := range []string{"mig-legacy", "mig-wrong"} {
+		e, err := h.kv.Get(t.Context(), migrationKey(testAccount, id))
+		require.NoError(t, err)
+		revs[id] = e.Revision()
+	}
+	require.NoError(t, h.seal("op-1", 3))
+
+	r := h.drain()
+	assert.Equal(t, map[string]string{
+		migrationKey(testAccount, "mig-legacy"): BlockRecordShape,
+		migrationKey(testAccount, "mig-wrong"):  BlockRecordShape,
+	}, reasons(r))
+	for id, rev := range revs {
+		e, err := h.kv.Get(t.Context(), migrationKey(testAccount, id))
+		require.NoError(t, err)
+		assert.Equal(t, rev, e.Revision(), "%s is not written", id)
+	}
+	_, err = h.store.GetMigrationStatus(t.Context(), otherAccount, "mig-wrong")
+	require.ErrorIs(t, err, ErrNotFound, "no status is written for the payload's account")
+}
+
+// fenceMove reports the owner at fence 3 for its first calls, then at 4,
+// like a takeover by a later fence of the same operation during a pass.
+type fenceMove struct {
+	calls atomic.Int32
+	after int32
+}
+
+func (f *fenceMove) AccountTermination(context.Context, string) (string, string, uint64, error) {
+	if f.calls.Add(1) > f.after {
+		return "TERMINATING", "op-1", 4, nil
+	}
+	return "TERMINATING", "op-1", 3, nil
+}
+
+// A fence that moves during a pass stops it before its next write, and the
+// pass is never Done.
+func TestADrainStopsWhenTheFenceMovesDuringAPass(t *testing.T) {
+	h := newHarness(t)
+	h.migration(testAccount, "mig-a", nil)
+	h.migration(testAccount, "mig-b", nil)
+	g := h.gate("gw-1")
+	g.KV = stuckKV{h.kv}
+	release, err := g.Admit(t.Context(), testAccount, "apply")
+	require.NoError(t, err)
+	release()
+	require.NoError(t, h.seal("op-1", 3))
+	h.evicted(g)
+
+	d := h.drainer()
+	d.Sealer.Accounts = &fenceMove{after: 2}
+	_, err = d.Drain(t.Context(), testAccount, "op-1", 3)
+	require.ErrorIs(t, err, accounttermination.ErrOperationMismatch)
+	assert.True(t, h.marked(testAccount, "mig-a"))
+	assert.False(t, h.marked(testAccount, "mig-b"), "no write after the fence moved")
+	assert.Len(t, h.keys(accounttermination.AdmissionFilter(testAccount)), 1, "nothing is cleared")
+
+	d.Sealer.Accounts = &fenceMove{after: 4}
+	_, err = d.Drain(t.Context(), testAccount, "op-1", 3)
+	require.ErrorIs(t, err, accounttermination.ErrOperationMismatch, "a move before the result is not Done")
+	assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)), "the clear came before the move")
+}
+
+// An open export whose publish has no answer, a legacy one included, holds
+// the drain, and no stop-close takes the record.
+func TestAnUnansweredPublishHoldsTheDrain(t *testing.T) {
+	h := newHarness(t)
+	h.migration(testAccount, testMigID, func(m *Migration) {
+		m.CopyState, m.ClaimNode, m.ClaimEpoch, m.PlanStored = CopyCopying, "node-old", 4, true
+		m.LeaseExpiresAt = h.clock.Now().Add(-time.Hour).UnixMilli()
+		m.Volumes = []VolumeCopy{{SourceVolumeID: "vol-src1", TargetVolumeID: "vol-t1", ExportNode: "node-old", ExportOpen: true}}
+	})
+	require.NoError(t, h.seal("op-1", 3))
+	r := h.drain()
+	assert.Equal(t, map[string]string{migrationKey(testAccount, testMigID): BlockPublishUnknown}, reasons(r))
+
+	h.expire()
+	h.executor("node-b").Scan(t.Context())
+	m := h.record()
+	assert.Empty(t, h.unpublished())
+	assert.Equal(t, int64(4), m.ClaimEpoch, "the record is not claimed")
+	assert.True(t, m.Volumes[0].ExportOpen)
+	assert.Equal(t, CopyCopying, m.CopyState)
+	assert.False(t, h.drain().Done)
 }
 
 // A copy that stalled across the seal holds the drain until it sees the
@@ -224,8 +335,8 @@ func TestADrainWaitsForAStalledCopy(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); ex.Scan(t.Context()) }()
 	<-stall.entered
-	require.NoError(t, gate.Beat(t.Context(), false))
 	require.NoError(t, h.seal("op-1", 3))
+	h.evicted(gate)
 
 	r := h.drain()
 	assert.False(t, r.Done)
@@ -239,7 +350,7 @@ func TestADrainWaitsForAStalledCopy(t *testing.T) {
 	m := h.record()
 	assert.Equal(t, CopyFailed, m.CopyState)
 	assert.Equal(t, msgDeleteStopped, m.StatusMessage)
-	require.NoError(t, gate.Beat(t.Context(), false))
+	require.NoError(t, gate.Beat(t.Context()))
 	r = h.drain()
 	assert.True(t, r.Done, "blocked: %v", r.Blocked)
 }
@@ -263,8 +374,8 @@ func TestADrainWaitsForAStoppedApply(t *testing.T) {
 	gate := svc.Admissions.(*accounttermination.Gate)
 	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
 	<-applying
-	require.NoError(t, gate.Beat(t.Context(), false))
 	require.NoError(t, h.seal("op-1", 3))
+	h.evicted(gate)
 
 	r := h.drain()
 	require.Len(t, r.Blocked, 1)
@@ -276,7 +387,7 @@ func TestADrainWaitsForAStoppedApply(t *testing.T) {
 	assert.True(t, m.DeleteRequested, "the apply's end keeps the delete request")
 	require.Eventually(t, func() bool { return len(h.keys(accounttermination.AdmissionFilter(testAccount))) == 0 },
 		10*time.Second, 10*time.Millisecond)
-	require.NoError(t, gate.Beat(t.Context(), false))
+	require.NoError(t, gate.Beat(t.Context()))
 	r = h.drain()
 	assert.True(t, r.Done, "blocked: %v", r.Blocked)
 }

@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -162,7 +163,7 @@ func stoppedCopy(h *harness, state string) {
 		m.CopyState, m.ClaimNode, m.ClaimEpoch, m.PlanStored, m.DeleteRequested = state, "node-old", 4, true, true
 		m.LeaseExpiresAt = h.clock.Now().Add(leaseDuration).UnixMilli()
 		m.Volumes = []VolumeCopy{
-			{SourceVolumeID: "vol-src1", TargetVolumeID: "vol-t1", ExportNode: "node-old", ExportOpen: true, Step: StepRetained},
+			{SourceVolumeID: "vol-src1", TargetVolumeID: "vol-t1", ExportNode: "node-old", ExportOpen: true, PublishDone: true, Step: StepRetained},
 			{SourceVolumeID: "vol-src2", TargetVolumeID: "vol-t2", Step: StepDone},
 		}
 	})
@@ -269,7 +270,7 @@ func TestAStopCloseThatLostItsClaimWritesNothing(t *testing.T) {
 func TestStopCloseDue(t *testing.T) {
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	stale := ms(now) - (takeoverGrace + time.Second).Milliseconds()
-	open := []VolumeCopy{{ExportOpen: true}}
+	open := []VolumeCopy{{ExportOpen: true, PublishDone: true}}
 	for name, tc := range map[string]struct {
 		m    Migration
 		want bool
@@ -281,7 +282,109 @@ func TestStopCloseDue(t *testing.T) {
 		"terminal closed":       {Migration{DeleteRequested: true, CopyState: CopyFailed, LeaseExpiresAt: stale}, false},
 		"copied open, no claim": {Migration{DeleteRequested: true, CopyState: CopyCopied, Volumes: open}, true},
 		"requested":             {Migration{DeleteRequested: true, CopyState: CopyRequested}, false},
+		"publish unanswered":    {Migration{DeleteRequested: true, CopyState: CopyFailed, LeaseExpiresAt: stale, Volumes: []VolumeCopy{{ExportOpen: true}}}, false},
 	} {
 		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, tc.m.stopCloseDue(now)) })
 	}
+}
+
+// stallExports holds each publish until its context ends, like a provider
+// that never answers.
+type stallExports struct {
+	nodeExports
+	entered chan struct{}
+}
+
+func (x stallExports) Publish(ctx context.Context, _, volumeID string) (string, error) {
+	x.f.mu.Lock()
+	x.f.log = append(x.f.log, "publish:"+volumeID+"@"+x.node)
+	x.f.mu.Unlock()
+	select {
+	case x.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return "", context.Cause(ctx)
+}
+
+// A publish with no answer can still open its export, so no node closes it
+// early, and the record keeps it open with a visible reason.
+func TestAnUnansweredPublishIsNotClosedEarly(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	ex := h.executor("node-a")
+	entered := make(chan struct{}, 1)
+	ex.Exports = stallExports{nodeExports: nodeExports{f: h.exp, node: "node-a"}, entered: entered}
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Scan(context.Background()) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not reach the publish")
+	}
+	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.DeleteRequested = true
+		return nil
+	})
+	require.NoError(t, err)
+	h.expire()
+	before := h.record()
+	h.executor("node-b").Scan(t.Context())
+	assert.Empty(t, h.unpublished(), "a pending publish is not closed")
+	assert.Equal(t, before.ClaimEpoch, h.record().ClaimEpoch, "no node claims past a pending publish")
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not stop after the delete request")
+	}
+	m := h.record()
+	var v *VolumeCopy
+	for k := range m.Volumes {
+		if m.Volumes[k].ExportOpen {
+			v = &m.Volumes[k]
+		}
+	}
+	require.NotNil(t, v, "the export stays open on the record")
+	assert.False(t, v.PublishDone)
+	assert.Contains(t, v.Reason, "gave no answer to the publish")
+	assert.Empty(t, h.unpublished())
+
+	h.expire()
+	h.executor("node-b").Scan(t.Context())
+	assert.Empty(t, h.unpublished(), "a later scan does not close it either")
+	assert.True(t, h.record().publishPending())
+}
+
+// answerExports fails each publish with an answer from the node.
+type answerExports struct{ nodeExports }
+
+func (x answerExports) Publish(_ context.Context, _, volumeID string) (string, error) {
+	x.f.mu.Lock()
+	defer x.f.mu.Unlock()
+	x.f.log = append(x.f.log, "publish:"+volumeID+"@"+x.node)
+	return "", fmt.Errorf("%w: volume busy", ErrPublishAnswered)
+}
+
+// A refused publish whose close also fails keeps the export open and visible,
+// and a later stop close may close it.
+func TestARefusedPublishWithAFailedCloseStaysVisible(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	h.exp.failNode["node-a"] = errors.New("node unreachable")
+	ex := h.executor("node-a")
+	ex.Exports = answerExports{nodeExports{f: h.exp, node: "node-a"}}
+	ex.Scan(t.Context())
+
+	m := h.record()
+	var v *VolumeCopy
+	for k := range m.Volumes {
+		if m.Volumes[k].ExportOpen {
+			v = &m.Volumes[k]
+		}
+	}
+	require.NotNil(t, v, "the export stays open on the record")
+	assert.True(t, v.PublishDone, "the node answered")
+	assert.Contains(t, v.Reason, "not confirmed closed")
+	assert.False(t, m.publishPending())
 }

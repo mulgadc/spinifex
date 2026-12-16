@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +10,7 @@ import (
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,4 +68,24 @@ func TestMigrationQuotaServiceReadsTheQuotaSectionOfAWSGWConfig(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotNil(t, svc)
 	})
+}
+
+// Only an error that the node sent back is an answered publish. A timeout,
+// a cancel or a lost connection leaves the publish unknown.
+func TestPublishAnswered(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"provider error":    {fmt.Errorf("publish: %w", &ebsprovider.ProviderError{Code: ebsprovider.ErrorCodeVolumeInUse, Message: "in use"}), true},
+		"unreadable reply":  {fmt.Errorf("decode: %w", ebsprovider.ErrUnreadableReply), true},
+		"no volume":         {ebsprovider.ErrNoPublishedVolume, true},
+		"invalid export":    {ebsprovider.ErrInvalidExport, true},
+		"timeout":           {fmt.Errorf("request: %w", nats.ErrTimeout), false},
+		"cancelled":         {fmt.Errorf("request: %w", context.Canceled), false},
+		"deadline":          {fmt.Errorf("request: %w", context.DeadlineExceeded), false},
+		"connection closed": {nats.ErrConnectionClosed, false},
+	} {
+		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, publishAnswered(tc.err)) })
+	}
 }

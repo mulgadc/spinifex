@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -27,41 +28,52 @@ func PresenceKey(node, instance string) string { return presencePrefix + "." + n
 func PresenceFilter() string { return presencePrefix + ".>" }
 
 // Presence is what one process run reports about its migration work. Held
-// lists the admissions it has not released when the record was written;
-// Sessions lists the accounts whose AWS sessions it caches. At is the
+// lists the admissions it has not released when the record was written.
+// Evicted maps each sealed account to the seal revision whose AWS sessions
+// it dropped. Exited is written once, after its work joined. At is the
 // writer's clock, which a census compares like a copy lease.
 type Presence struct {
-	At       int64    `json:"at"`
-	Role     string   `json:"role"`
-	Node     string   `json:"node"`
-	Instance string   `json:"instance"`
-	First    uint64   `json:"first,omitempty"`
-	Held     []string `json:"held"`
-	Sessions []string `json:"sessions"`
-	Stopped  bool     `json:"stopped,omitempty"`
+	At       int64             `json:"at"`
+	Role     string            `json:"role"`
+	Node     string            `json:"node"`
+	Instance string            `json:"instance"`
+	Held     []string          `json:"held"`
+	Evicted  map[string]uint64 `json:"evicted,omitempty"`
+	Exited   bool              `json:"exited,omitempty"`
 }
+
+// ErrExited means the gate's process has ended its migration work.
+var ErrExited = errors.New("the process has stopped its migration work")
 
 // Beat writes this process's presence. The held set cannot change while the
 // record is written, so a record written after an admission lists it until
 // its release.
-func (g *Gate) Beat(ctx context.Context, stopped bool) error {
-	if g == nil || g.KV == nil || !validToken(g.Node) || !validToken(g.Instance) || !validRole(g.Role) {
-		return fmt.Errorf("%w: no presence store", ErrUnknown)
-	}
+func (g *Gate) Beat(ctx context.Context) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.write(ctx, false)
+}
+
+// write stores the presence record with g.mu held. After the exit record no
+// other record is written.
+func (g *Gate) write(ctx context.Context, exited bool) error {
+	if g.KV == nil || !validToken(g.Node) || !validToken(g.Instance) || !validRole(g.Role) {
+		return fmt.Errorf("%w: no presence store", ErrUnknown)
+	}
+	if g.exited {
+		return ErrExited
+	}
 	now := time.Now
 	if g.Now != nil {
 		now = g.Now
 	}
-	p := Presence{At: now().UnixMilli(), Role: g.Role, Node: g.Node, Instance: g.Instance, First: g.first, Held: []string{}, Sessions: []string{}, Stopped: stopped}
+	p := Presence{At: now().UnixMilli(), Role: g.Role, Node: g.Node, Instance: g.Instance, Held: []string{}, Exited: exited}
 	for k := range g.held {
 		p.Held = append(p.Held, k)
 	}
 	slices.Sort(p.Held)
-	if g.Sessions != nil {
-		p.Sessions = append(p.Sessions, g.Sessions()...)
-		slices.Sort(p.Sessions)
+	if len(g.evicted) > 0 {
+		p.Evicted = maps.Clone(g.evicted)
 	}
 	raw, err := json.Marshal(p)
 	if err != nil {
@@ -69,18 +81,16 @@ func (g *Gate) Beat(ctx context.Context, stopped bool) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, releaseTimeout)
 	defer cancel()
-	rev, err := g.KV.Put(ctx, PresenceKey(g.Node, g.Instance), raw)
-	if err != nil {
+	if _, err := g.KV.Put(ctx, PresenceKey(g.Node, g.Instance), raw); err != nil {
 		return err
 	}
-	if g.first == 0 {
-		g.first = rev
-	}
+	g.present = true
+	g.exited = exited
 	return nil
 }
 
-// Run writes the presence every Every until ctx ends, then once more as
-// stopped.
+// Run writes the presence every Every until ctx ends. An end of ctx writes
+// nothing: only Exit, after the work joined, records that the process ended.
 func (g *Gate) Run(ctx context.Context) {
 	every := g.Every
 	if every <= 0 {
@@ -89,25 +99,61 @@ func (g *Gate) Run(ctx context.Context) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		if err := g.Beat(ctx, false); err != nil && ctx.Err() == nil {
+		if err := g.Beat(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, ErrExited) {
 			slog.WarnContext(ctx, "Migration presence not written", "err", err)
 		}
 		select {
 		case <-ctx.Done():
-			if err := g.Beat(context.WithoutCancel(ctx), true); err != nil {
-				slog.Warn("Migration presence not written at stop", "err", err)
-			}
 			return
 		case <-tick.C:
 		}
 	}
 }
 
-// Follow writes the gate's presence and calls onSeal for each sealed account
-// until ctx ends. Set Sessions before it starts.
-func (g *Gate) Follow(ctx context.Context, onSeal func(accountID string)) {
+// Exit records that this process ended its migration work. It refuses every
+// later admission, and it writes the exit record only when no admission is
+// held. drop must forget every cached AWS session before it returns.
+func (g *Gate) Exit(ctx context.Context, drop func()) error {
+	g.mu.Lock()
+	g.closed = true
+	held := len(g.held)
+	g.mu.Unlock()
+	if held > 0 {
+		return fmt.Errorf("%d migration admissions are still held; the exit is not recorded", held)
+	}
+	if drop != nil {
+		drop()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.write(ctx, true)
+}
+
+// Evicted records that this process dropped the account's AWS sessions at
+// the seal revision, and writes the presence that shows it.
+func (g *Gate) Evicted(ctx context.Context, accountID string, sealRevision uint64) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.evicted == nil {
+		g.evicted = map[string]uint64{}
+	}
+	if sealRevision > g.evicted[accountID] {
+		g.evicted[accountID] = sealRevision
+	}
+	return g.write(ctx, false)
+}
+
+// Follow writes the gate's presence and calls evict for each account seal
+// until ctx ends. The eviction is recorded only after evict returns, when the
+// process holds no AWS session of the account and refuses new ones.
+func (g *Gate) Follow(ctx context.Context, evict func(accountID string)) {
 	go g.Run(ctx)
-	go WatchSeals(ctx, g.KV, onSeal)
+	go WatchSeals(ctx, g.KV, func(accountID string, rev uint64) {
+		evict(accountID)
+		if err := g.Evicted(ctx, accountID, rev); err != nil && ctx.Err() == nil && !errors.Is(err, ErrExited) {
+			slog.WarnContext(ctx, "Migration session eviction not recorded", "accountId", accountID, "err", err)
+		}
+	})
 }
 
 // Sealed reads the account's seal at the stream leader. Any message on the
@@ -136,17 +182,10 @@ var _ SealReader = (*Gate)(nil)
 
 func validRole(r string) bool { return r == migrationv1.RoleGateway || r == migrationv1.RoleDaemon }
 
-// roleOf is the process role that takes an admission for action.
-func roleOf(action string) string {
-	if action == "copy" {
-		return migrationv1.RoleDaemon
-	}
-	return migrationv1.RoleGateway
-}
-
-// WatchSeals calls onSeal for each sealed account: every seal present when
-// the watch starts and each one written later. It runs until ctx ends.
-func WatchSeals(ctx context.Context, kv jetstream.KeyValue, onSeal func(accountID string)) {
+// WatchSeals calls onSeal with each sealed account and its seal revision:
+// every seal present when the watch starts and each one written later. It
+// runs until ctx ends.
+func WatchSeals(ctx context.Context, kv jetstream.KeyValue, onSeal func(accountID string, rev uint64)) {
 	for ctx.Err() == nil {
 		w, err := kv.Watch(ctx, sealPrefix+".*")
 		if err != nil {
@@ -157,7 +196,7 @@ func WatchSeals(ctx context.Context, kv jetstream.KeyValue, onSeal func(accountI
 					continue
 				}
 				if acct := strings.TrimPrefix(e.Key(), sealPrefix+"."); validToken(acct) {
-					onSeal(acct)
+					onSeal(acct, e.Revision())
 				}
 			}
 			_ = w.Stop()
@@ -173,13 +212,11 @@ func WatchSeals(ctx context.Context, kv jetstream.KeyValue, onSeal func(accountI
 const (
 	// AdmissionLive is held by a process that is still present.
 	AdmissionLive = "live"
-	// AdmissionReleased was released by its process; only its delete failed.
+	// AdmissionReleased was released by its own process; only its delete
+	// failed. A later record of that process omits it.
 	AdmissionReleased = "released"
-	// AdmissionReplaced belongs to a process run that a later run of the same
-	// role on the same node has replaced.
-	AdmissionReplaced = "replaced"
-	// AdmissionUnknown belongs to a process that is not present and not
-	// replaced, so its work may still commit.
+	// AdmissionUnknown belongs to a process that is not present and did not
+	// show its release, so its work may still commit.
 	AdmissionUnknown = "unknown"
 )
 
@@ -209,14 +246,17 @@ type Census struct {
 
 // Snapshot is one census of an account.
 type Snapshot struct {
-	Admissions []Admission
-	// SessionHolders are the processes that may still hold AWS sessions of
-	// the account.
+	// SealRevision is the account's seal that the evictions are checked against.
+	SealRevision uint64
+	Admissions   []Admission
+	// SessionHolders are the processes that have not shown that they dropped
+	// the account's AWS sessions at the seal revision.
 	SessionHolders []SessionHolder
 }
 
-// SessionHolder is one process that listed the account's sessions. State is
-// AdmissionLive for a present process and AdmissionUnknown for a lost one.
+// SessionHolder is one process that may still hold AWS sessions of the
+// account. State is AdmissionLive for a present process and AdmissionUnknown
+// for a lost one.
 type SessionHolder struct {
 	Process string
 	State   string
@@ -236,21 +276,26 @@ func (c *Census) window() time.Duration {
 	return 3 * defaultBeat
 }
 
-// Take reads every admission of the account and every presence record. An
-// unreadable record fails the census, so nothing is cleared on a guess.
+// Take reads the account's seal, every admission of the account and every
+// presence record. An unreadable record or a truncated list fails the
+// census, so nothing is cleared on a guess.
 func (c *Census) Take(ctx context.Context, accountID string) (Snapshot, error) {
 	if c == nil || c.JS == nil || c.KV == nil || c.Bucket == "" || !validToken(accountID) {
 		return Snapshot{}, fmt.Errorf("%w: no census store", ErrUnknown)
+	}
+	seal, err := c.leader(ctx, SealKey(accountID))
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("%w: read seal: %w", ErrUnknown, err)
 	}
 	procs, err := c.presence(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	keys, err := c.keys(ctx, AdmissionFilter(accountID))
+	keys, err := ListKeys(ctx, c.KV, AdmissionFilter(accountID))
 	if err != nil {
 		return Snapshot{}, err
 	}
-	var snap Snapshot
+	snap := Snapshot{SealRevision: seal.Sequence}
 	for _, key := range keys {
 		msg, err := c.leader(ctx, key)
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
@@ -262,41 +307,38 @@ func (c *Census) Take(ctx context.Context, accountID string) (Snapshot, error) {
 		if deleted(msg) {
 			continue
 		}
-		node, instance, action, ok := parseAdmission(accountID, key)
+		node, instance, _, ok := parseAdmission(accountID, key)
 		if !ok {
 			return Snapshot{}, fmt.Errorf("admission key %s is not valid", key)
 		}
 		snap.Admissions = append(snap.Admissions, Admission{Key: key, Revision: msg.Sequence,
-			State: c.classify(procs, key, msg.Sequence, node, instance, roleOf(action))})
+			State: c.classify(procs, key, msg.Sequence, node, instance)})
 	}
 	for _, p := range procs {
-		// A stopped process wrote its last record on exit; its memory is gone.
-		if !slices.Contains(p.Sessions, accountID) || p.Stopped {
+		if p.Exited || p.Evicted[accountID] >= seal.Sequence {
 			continue
 		}
 		state := AdmissionLive
 		if !c.fresh(p) {
 			state = AdmissionUnknown
-			if c.replaced(procs, p.Node, p.Role, p.Instance, p.Revision) {
-				continue
-			}
 		}
 		snap.SessionHolders = append(snap.SessionHolders, SessionHolder{Process: PresenceKey(p.Node, p.Instance), State: state})
 	}
 	return snap, nil
 }
 
-// Clear deletes an admission at its census revision, so a newer write to the
-// key is never removed.
+// Clear deletes a released admission at its census revision, so a newer
+// write to the key is never removed.
 func (c *Census) Clear(ctx context.Context, a Admission) error {
-	if a.State != AdmissionReleased && a.State != AdmissionReplaced {
+	if a.State != AdmissionReleased {
 		return fmt.Errorf("admission %s is %s and is kept", a.Key, a.State)
 	}
 	return c.KV.Delete(ctx, a.Key, jetstream.LastRevision(a.Revision))
 }
 
-func (c *Census) classify(procs []presenceEntry, key string, rev uint64, node, instance, role string) string {
-	after := rev
+// classify reads only the admission's own process. A record stored after the
+// admission that omits it shows the release; nothing else retires it.
+func (c *Census) classify(procs []presenceEntry, key string, rev uint64, node, instance string) string {
 	for _, p := range procs {
 		if p.Node != node || p.Instance != instance {
 			continue
@@ -304,33 +346,11 @@ func (c *Census) classify(procs []presenceEntry, key string, rev uint64, node, i
 		if p.Revision > rev && !slices.Contains(p.Held, key) {
 			return AdmissionReleased
 		}
-		if c.fresh(p) && !p.Stopped {
+		if c.fresh(p) && !p.Exited {
 			return AdmissionLive
 		}
-		after = max(after, p.Revision)
-	}
-	if c.replaced(procs, node, role, instance, after) {
-		return AdmissionReplaced
 	}
 	return AdmissionUnknown
-}
-
-// replaced is true when a present run of role on node started after the
-// stream position after, so the run named by instance has ended.
-func (c *Census) replaced(procs []presenceEntry, node, role, instance string, after uint64) bool {
-	for _, q := range procs {
-		if q.Node == node && q.Role == role && q.Instance != instance && c.fresh(q) && !q.Stopped && q.first() > after {
-			return true
-		}
-	}
-	return false
-}
-
-func (p presenceEntry) first() uint64 {
-	if p.First != 0 {
-		return p.First
-	}
-	return p.Revision
 }
 
 func (c *Census) fresh(p presenceEntry) bool {
@@ -338,7 +358,7 @@ func (c *Census) fresh(p presenceEntry) bool {
 }
 
 func (c *Census) presence(ctx context.Context) ([]presenceEntry, error) {
-	keys, err := c.keys(ctx, PresenceFilter())
+	keys, err := ListKeys(ctx, c.KV, PresenceFilter())
 	if err != nil {
 		return nil, err
 	}
@@ -361,21 +381,6 @@ func (c *Census) presence(ctx context.Context) ([]presenceEntry, error) {
 		out = append(out, presenceEntry{Presence: p, Revision: msg.Sequence})
 	}
 	return out, nil
-}
-
-func (c *Census) keys(ctx context.Context, filter string) ([]string, error) {
-	lister, err := c.KV.ListKeysFiltered(ctx, filter)
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("list %s: %w", filter, err)
-	}
-	var keys []string
-	for k := range lister.Keys() {
-		keys = append(keys, k)
-	}
-	return keys, nil
 }
 
 func (c *Census) leader(ctx context.Context, key string) (*jetstream.RawStreamMsg, error) {

@@ -877,6 +877,7 @@ func launchService(config *config.ClusterConfig) error {
 		slog.Info("AWS Gateway stopping", "signal", sig.String())
 		drainMigrations(migrationDeps, migrationDrainTimeout)
 		_ = server.Close()
+		exitMigrations(migrationDeps)
 	}()
 
 	slog.Info("AWS Gateway listening", "addr", nodeConfig.AWSGW.Host)

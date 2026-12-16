@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,9 +118,16 @@ func (f *fakeSessions) roles() []string {
 type fakeIdentity struct {
 	account string
 	fail    map[string]error
+	calls   atomic.Int32
 }
 
-func (f *fakeIdentity) GetCallerIdentity(_ context.Context, _ string, s issuer.Session) (connect.CallerIdentity, error) {
+func (f *fakeIdentity) GetCallerIdentity(ctx context.Context, _ string, s issuer.Session, guard func(context.Context) error) (connect.CallerIdentity, error) {
+	if guard != nil {
+		if err := guard(ctx); err != nil {
+			return connect.CallerIdentity{}, err
+		}
+	}
+	f.calls.Add(1)
 	role := connect.RoleName(s.SessionToken)
 	if err := f.fail[role]; err != nil {
 		return connect.CallerIdentity{}, err

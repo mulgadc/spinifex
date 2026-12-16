@@ -43,8 +43,10 @@ type Cache struct {
 	state   StateChecker
 	now     func() time.Time
 
-	mu    sync.Mutex
-	conns map[connKey]*connEntry
+	mu     sync.Mutex
+	conns  map[connKey]*connEntry
+	sealed map[string]bool
+	closed bool
 }
 
 type connKey struct{ account, connection string }
@@ -77,10 +79,17 @@ func (c *Cache) Credentials(ctx context.Context, conn Connection, roleARN string
 		return Session{}, ErrRoleNotAllowed
 	}
 	key := connKey{conn.AccountID, conn.ConnectionID}
-	e := c.entry(key)
+	e, err := c.entry(key)
+	if err != nil {
+		return Session{}, err
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := c.refused(key.account); err != nil {
+		e.clear()
+		return Session{}, err
+	}
 	if err := c.checkActive(ctx, key, e); err != nil {
 		return Session{}, err
 	}
@@ -104,33 +113,48 @@ func (c *Cache) Credentials(ctx context.Context, conn Connection, roleARN string
 	if err := c.checkActive(ctx, key, e); err != nil {
 		return Session{}, err
 	}
+	if err := c.refused(key.account); err != nil {
+		e.clear()
+		return Session{}, err
+	}
 	e.sessions[roleARN] = s
 	return s, nil
 }
 
 // Drop forgets the certificate and every session of a connection.
 func (c *Cache) Drop(accountID, connectionID string) {
-	key := connKey{accountID, connectionID}
-	c.mu.Lock()
-	e := c.conns[key]
-	delete(c.conns, key)
-	c.mu.Unlock()
-	if e != nil {
-		e.mu.Lock()
-		e.clear()
-		e.mu.Unlock()
-	}
+	c.forget(func(key connKey) bool { return key == connKey{accountID, connectionID} })
 }
 
-// DropAccount forgets the certificates and sessions of every connection of
-// the account.
-func (c *Cache) DropAccount(accountID string) {
+// Seal forgets every certificate and session of the account and refuses new
+// ones. When it returns, a refresh that was in progress has ended and left
+// nothing cached.
+func (c *Cache) Seal(accountID string) {
 	c.mu.Lock()
-	var entries []*connEntry
+	if c.sealed == nil {
+		c.sealed = map[string]bool{}
+	}
+	c.sealed[accountID] = true
+	c.mu.Unlock()
+	c.forget(func(key connKey) bool { return key.account == accountID })
+}
+
+// Close forgets every certificate and session and refuses new ones.
+func (c *Cache) Close() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.forget(func(connKey) bool { return true })
+}
+
+// forget clears each matching entry under its own lock before it removes the
+// entry from the cache, so no cleared entry is still being filled.
+func (c *Cache) forget(match func(connKey) bool) {
+	c.mu.Lock()
+	entries := map[connKey]*connEntry{}
 	for key, e := range c.conns {
-		if key.account == accountID {
-			entries = append(entries, e)
-			delete(c.conns, key)
+		if match(key) {
+			entries[key] = e
 		}
 	}
 	c.mu.Unlock()
@@ -139,21 +163,23 @@ func (c *Cache) DropAccount(accountID string) {
 		e.clear()
 		e.mu.Unlock()
 	}
-}
-
-// Accounts lists the accounts that have a cache entry, an issue in progress
-// included. It does not wait for an entry that is being refreshed.
-func (c *Cache) Accounts() []string {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []string
-	for key := range c.conns {
-		if !slices.Contains(out, key.account) {
-			out = append(out, key.account)
+	for key, e := range entries {
+		if c.conns[key] == e {
+			delete(c.conns, key)
 		}
 	}
-	slices.Sort(out)
-	return out
+	c.mu.Unlock()
+}
+
+// refused is ErrConnectionNotActive for an account that Seal or Close ended.
+func (c *Cache) refused(accountID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.sealed[accountID] {
+		return fmt.Errorf("%w: the account's sessions are closed", ErrConnectionNotActive)
+	}
+	return nil
 }
 
 // Sweep drops sessions and certificates that have expired, so an idle
@@ -199,13 +225,16 @@ func (c *Cache) checkActive(ctx context.Context, key connKey, e *connEntry) erro
 	return fmt.Errorf("connection state check: %w", err)
 }
 
-func (c *Cache) entry(key connKey) *connEntry {
+func (c *Cache) entry(key connKey) (*connEntry, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed || c.sealed[key.account] {
+		return nil, fmt.Errorf("%w: the account's sessions are closed", ErrConnectionNotActive)
+	}
 	e := c.conns[key]
 	if e == nil {
 		e = &connEntry{sessions: map[string]Session{}}
 		c.conns[key] = e
 	}
-	return e
+	return e, nil
 }

@@ -228,9 +228,17 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 }
 
 // prepareApply loads the assessment and makes the project, off the request,
-// and applies. It holds the request's admission until its last write.
+// and applies. It holds the request's admission until its last write, and
+// past it while a process that OpenTofu started may still run.
 func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc localCredentials, release accounttermination.Release) {
-	defer release()
+	joined := true
+	defer func() {
+		if joined {
+			release()
+			return
+		}
+		slog.Error("migration apply left a process running; its admission stays held", "migrationId", m.MigrationID)
+	}()
 	ctx, untrack := s.track(s.background(), m.AccountID)
 	defer untrack()
 	a, err := s.Store.GetAssessment(ctx, m.AccountID, m.AssessmentID)
@@ -248,7 +256,7 @@ func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc lo
 		s.failMigration(context.WithoutCancel(ctx), m.AccountID, m.MigrationID, stoppedMessage(ctx, err))
 		return
 	}
-	s.runApply(m, a, proj, results, lc)
+	joined = s.runApply(m, a, proj, results, lc)
 }
 
 // applyHere refuses a retry on a gateway that does not hold the OpenTofu
@@ -330,12 +338,13 @@ func (r *applyRun) flush(ctx context.Context, final func(cur *Migration)) error 
 	return err
 }
 
-// runApply applies a project and writes its end.
-func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials) {
+// runApply applies a project and writes its end. joined is false when a
+// process that OpenTofu started may still run.
+func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials) (joined bool) {
 	base, ok := s.beginApply()
 	if !ok {
 		s.failMigration(s.background(), m.AccountID, m.MigrationID, "The gateway is stopping. Retry the migration.")
-		return
+		return true
 	}
 	defer s.applies.Done()
 	tracked, untrack := s.track(base, m.AccountID)
@@ -378,6 +387,7 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 	if werr != nil {
 		slog.ErrorContext(ctx, "store migration end", "migrationId", m.MigrationID, "err", werr)
 	}
+	return !errors.Is(err, ErrWorkersRemain)
 }
 
 // failMigration ends a record in failed with a message.
@@ -523,8 +533,11 @@ func (s *Service) startApply(ctx context.Context, m Migration) {
 	}
 	running = true
 	go func() {
-		defer release()
-		s.runApply(cur, a, proj, *cur.CopyResults, lc)
+		if !s.runApply(cur, a, proj, *cur.CopyResults, lc) {
+			slog.Error("migration apply left a process running; its admission stays held", "migrationId", cur.MigrationID)
+			return
+		}
+		release()
 	}()
 }
 

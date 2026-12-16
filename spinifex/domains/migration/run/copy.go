@@ -89,7 +89,7 @@ func (t *task) retain(i int, format string, args ...any) error {
 // clearExportOpen records a confirmed close. It changes only the flag of the volume, under the
 // claim, and a delete request does not stop it.
 func (t *task) clearExportOpen(i int) {
-	t.setVol(i, func(v *VolumeCopy) { v.ExportOpen = false })
+	t.setVol(i, func(v *VolumeCopy) { v.ExportOpen, v.PublishDone = false, false })
 	src := t.vol(i).SourceVolumeID
 	_, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
 		if !cur.holds(t.node, t.epoch) {
@@ -97,7 +97,7 @@ func (t *task) clearExportOpen(i int) {
 		}
 		for k := range cur.Volumes {
 			if cur.Volumes[k].SourceVolumeID == src {
-				cur.Volumes[k].ExportOpen = false
+				cur.Volumes[k].ExportOpen, cur.Volumes[k].PublishDone = false, false
 			}
 		}
 		return nil
@@ -312,15 +312,18 @@ func (t *task) writeVolume(i int) error {
 	if !ok {
 		return t.retain(i, "source snapshot %s is gone from AWS; the volume cannot be rewritten", v.SourceSnapshotID)
 	}
+	if v.ExportOpen && !v.PublishDone {
+		return t.retainOpen(i, "node %s gave no answer to the publish of volume %s, so the export cannot be closed safely", v.ExportNode, v.TargetVolumeID)
+	}
 	if v.ExportNode != "" {
 		if err := t.closeExport(v, v.ExportNode); err != nil {
 			return t.retainOpen(i, "node %s did not confirm that it closed the export: %v", v.ExportNode, err)
 		}
 	}
 	// The flag is durable before the publish, and clears only when a node confirms the close.
-	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen = t.node, true }); err != nil {
+	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen, v.PublishDone = t.node, true, false }); err != nil {
 		// Nothing was published, so no export is open.
-		t.setVol(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen = "", false })
+		t.setVol(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen, v.PublishDone = "", false, false })
 		return err
 	}
 	if err := t.writeBlocks(i, v); err != nil {
@@ -369,8 +372,13 @@ func (t *task) targetState(v VolumeCopy) (state string, tagged bool, err error) 
 func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 	uri, err := t.e.Exports.Publish(t.ctx, t.accountID, v.TargetVolumeID)
 	if err != nil {
+		if !errors.Is(err, ErrPublishAnswered) {
+			// A close now could come before the pending publish opens the export.
+			return t.retainOpen(i, "node %s gave no answer to the publish, so the export may still open: %v", t.node, err)
+		}
+		t.setVol(i, func(v *VolumeCopy) { v.PublishDone = true })
 		if uerr := t.closeExport(v, t.node); uerr != nil {
-			return t.retainOpen(i, "publish outcome unknown and the export is not confirmed closed: %v", err)
+			return t.retainOpen(i, "the publish failed and the export is not confirmed closed: %v", err)
 		}
 		t.clearExportOpen(i)
 		return fmt.Errorf("publish Spinifex volume %s: %w", v.TargetVolumeID, err)
@@ -386,6 +394,9 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 		}
 		t.clearExportOpen(i)
 	}()
+	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.PublishDone = true }); err != nil {
+		return fmt.Errorf("record the publish of volume %s: %w", v.TargetVolumeID, err)
+	}
 	conn, err := t.e.Dial(t.ctx, uri)
 	if err != nil {
 		return fmt.Errorf("open Spinifex volume %s: %w", v.TargetVolumeID, err)

@@ -113,21 +113,47 @@ func followSeals(ctx context.Context, svc *connect.Service, jobs *run.Service) {
 	if !ok {
 		return
 	}
-	var cache *issuer.Cache
-	if jobs != nil {
-		cache, _ = jobs.AWS.(*issuer.Cache)
-	}
-	if cache != nil {
-		gate.Sessions = cache.Accounts
-	}
+	cache := migrationCache(jobs)
 	gate.Follow(ctx, func(accountID string) {
 		if jobs != nil {
 			jobs.StopAccount(accountID)
 		}
 		if cache != nil {
-			cache.DropAccount(accountID)
+			cache.Seal(accountID)
 		}
 	})
+}
+
+func migrationCache(jobs *run.Service) *issuer.Cache {
+	if jobs == nil {
+		return nil
+	}
+	cache, _ := jobs.AWS.(*issuer.Cache)
+	return cache
+}
+
+// exitMigrations records that this gateway ended its migration work, once
+// every admission is released. A held admission keeps the drain blocked.
+func exitMigrations(deps migrationawsapi.Deps) {
+	svc, ok := deps.Connections.(*connect.Service)
+	if !ok {
+		return
+	}
+	gate, ok := svc.Admissions.(*accounttermination.Gate)
+	if !ok {
+		return
+	}
+	jobs, _ := deps.Jobs.(*run.Service)
+	cache := migrationCache(jobs)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := gate.Exit(ctx, func() {
+		if cache != nil {
+			cache.Close()
+		}
+	}); err != nil {
+		slog.Warn("AWS migration exit not recorded", "err", err)
+	}
 }
 
 func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey []byte, env migrationEnv) (*connect.Service, jetstream.KeyValue, error) {

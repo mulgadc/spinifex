@@ -26,6 +26,6 @@ func TestTheGatewayReportsItsMigrationPresence(t *testing.T) {
 			return false
 		}
 		var p accounttermination.Presence
-		return json.Unmarshal(e.Value(), &p) == nil && p.Role == migrationv1.RoleGateway && !p.Stopped
+		return json.Unmarshal(e.Value(), &p) == nil && p.Role == migrationv1.RoleGateway && !p.Exited
 	}, 10*time.Second, 20*time.Millisecond)
 }

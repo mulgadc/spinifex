@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
-	"github.com/nats-io/nats.go/jetstream"
 )
 
 // Reasons that hold an account drain.
@@ -19,6 +18,8 @@ const (
 	BlockUnreadable     = "record-unreadable"
 	BlockCopyRunning    = "copy-running"
 	BlockExportUnclosed = "unpublish-unconfirmed"
+	BlockPublishUnknown = "publish-unanswered"
+	BlockRecordShape    = "record-unsupported"
 )
 
 // DrainBlocker is one item that holds the drain, and the key that shows it.
@@ -53,9 +54,9 @@ func (d *AccountDrain) now() time.Time {
 	return time.Now()
 }
 
-// Drain runs one pass: it clears the admissions of ended processes, marks
-// each record delete-requested, and reports the work that still holds the
-// account. Run it again until Done.
+// Drain runs one pass: it marks each record delete-requested, clears released
+// admissions and reports the work that still holds the account. It proves its
+// authority before each write and before Done. Run it again until Done.
 func (d *AccountDrain) Drain(ctx context.Context, accountID, operationID string, fence uint64) (DrainReport, error) {
 	if d.Store == nil || d.Sealer == nil || d.Census == nil {
 		return DrainReport{}, errors.New("account drain is not wired")
@@ -63,12 +64,18 @@ func (d *AccountDrain) Drain(ctx context.Context, accountID, operationID string,
 	if err := d.Sealer.Proven(ctx, accountID, operationID, fence); err != nil {
 		return DrainReport{}, err
 	}
+	proven := func(before string) error {
+		if err := d.Sealer.Proven(ctx, accountID, operationID, fence); err != nil {
+			return fmt.Errorf("authority lost before %s: %w", before, err)
+		}
+		return nil
+	}
 	var r DrainReport
 	block := func(reason, key string) { r.Blocked = append(r.Blocked, DrainBlocker{Reason: reason, Key: key}) }
 
-	keys, err := d.recordKeys(ctx, accountID)
+	keys, err := accounttermination.ListKeys(ctx, d.Store.KV, migrationKey(accountID, "*"))
 	if err != nil {
-		return DrainReport{}, err
+		return DrainReport{}, fmt.Errorf("list the account's migrations: %w", err)
 	}
 	for _, key := range keys {
 		id, ok := recordID(accountID, key)
@@ -83,11 +90,17 @@ func (d *AccountDrain) Drain(ctx context.Context, accountID, operationID string,
 			block(BlockUnreadable, key)
 			continue
 		}
-		m, changed, err := d.Store.MarkDeleteRequested(ctx, accountID, id)
-		if errors.Is(err, ErrNotFound) {
-			continue
+		if err := proven("the mark of " + key); err != nil {
+			return DrainReport{}, err
 		}
-		if err != nil {
+		m, changed, err := d.Store.MarkDeleteRequested(ctx, accountID, id)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			continue
+		case errors.Is(err, ErrRecordShape):
+			block(BlockRecordShape, key)
+			continue
+		case err != nil:
 			return DrainReport{}, fmt.Errorf("mark %s: %w", key, err)
 		}
 		if changed {
@@ -96,6 +109,8 @@ func (d *AccountDrain) Drain(ctx context.Context, accountID, operationID string,
 		switch {
 		case (m.CopyState == CopyClaimed || m.CopyState == CopyCopying) && m.claimLive(d.now()):
 			block(BlockCopyRunning, key)
+		case m.publishPending():
+			block(BlockPublishUnknown, key)
 		case m.exportOpen():
 			block(BlockExportUnclosed, key)
 		}
@@ -107,7 +122,10 @@ func (d *AccountDrain) Drain(ctx context.Context, accountID, operationID string,
 	}
 	for _, a := range snap.Admissions {
 		switch a.State {
-		case accounttermination.AdmissionReleased, accounttermination.AdmissionReplaced:
+		case accounttermination.AdmissionReleased:
+			if err := proven("the clear of " + a.Key); err != nil {
+				return DrainReport{}, err
+			}
 			if err := d.Census.Clear(ctx, a); err != nil {
 				block(BlockNotCleared, a.Key)
 				continue
@@ -126,28 +144,11 @@ func (d *AccountDrain) Drain(ctx context.Context, accountID, operationID string,
 			block(BlockOwnerUnknown, h.Process)
 		}
 	}
-	if err := d.Sealer.Proven(ctx, accountID, operationID, fence); err != nil {
-		return DrainReport{}, fmt.Errorf("authority lost during the drain: %w", err)
+	if err := proven("the drain result"); err != nil {
+		return DrainReport{}, err
 	}
 	r.Done = len(r.Blocked) == 0
 	return r, nil
-}
-
-// recordKeys lists the account's record keys, unreadable ones included.
-func (d *AccountDrain) recordKeys(ctx context.Context, accountID string) ([]string, error) {
-	lister, err := d.Store.KV.ListKeysFiltered(ctx, migrationKey(accountID, "*"))
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("list the account's migrations: %w", err)
-	}
-	defer func() { _ = lister.Stop() }()
-	var keys []string
-	for k := range lister.Keys() {
-		keys = append(keys, k)
-	}
-	return keys, nil
 }
 
 func recordID(accountID, key string) (string, bool) {

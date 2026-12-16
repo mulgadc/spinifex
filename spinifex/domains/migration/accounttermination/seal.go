@@ -106,16 +106,17 @@ type Gate struct {
 	Instance string
 	// Role is the process role, gateway or daemon, in the presence record.
 	Role string
-	// Sessions lists the accounts whose AWS sessions this process caches.
-	Sessions func() []string
 	// Every is the presence interval; zero means the default.
 	Every time.Duration
 	// Now is the presence clock.
 	Now func() time.Time
 
-	mu    sync.Mutex
-	held  map[string]struct{}
-	first uint64
+	mu      sync.Mutex
+	held    map[string]struct{}
+	evicted map[string]uint64
+	present bool
+	closed  bool
+	exited  bool
 }
 
 var _ Admitter = (*Gate)(nil)
@@ -136,7 +137,9 @@ func (g *Gate) Admit(ctx context.Context, accountID, action string) (Release, er
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	key := AdmissionKey(accountID, g.Node, g.Instance, action+"-"+hex.EncodeToString(b))
-	g.hold(key)
+	if err := g.hold(ctx, key); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnknown, err)
+	}
 	err := kvstore.ConfirmUnchanged(ctx, g.NC, g.Bucket, key, SealKey(accountID), 0)
 	if err == nil {
 		err = g.stored(ctx, key)
@@ -166,14 +169,24 @@ func (g *Gate) stored(ctx context.Context, key string) error {
 }
 
 // hold lists the key before it is written, so each presence record stored
-// after the admission names it until its release.
-func (g *Gate) hold(key string) {
+// after the admission names it until its release. The process's presence is
+// stored first, so a drain can see every process that holds work.
+func (g *Gate) hold(ctx context.Context, key string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.closed {
+		return ErrExited
+	}
+	if !g.present {
+		if err := g.write(ctx, false); err != nil {
+			return fmt.Errorf("write presence: %w", err)
+		}
+	}
 	if g.held == nil {
 		g.held = map[string]struct{}{}
 	}
 	g.held[key] = struct{}{}
+	return nil
 }
 
 func (g *Gate) release(key string) Release {
@@ -205,9 +218,12 @@ type AccountReader interface {
 	AccountTermination(ctx context.Context, accountID string) (status string, operationID string, fence uint64, err error)
 }
 
-// Sealer seals an account for migration. It reads no migration record.
+// Sealer seals an account for migration. It reads no migration record. JS
+// and Bucket give the stream leader reads that prove a seal.
 type Sealer struct {
 	KV       jetstream.KeyValue
+	JS       jetstream.JetStream
+	Bucket   string
 	Ready    func(ctx context.Context) bool
 	Accounts AccountReader
 	Now      func() time.Time
@@ -261,19 +277,20 @@ func (s *Sealer) Seal(ctx context.Context, accountID, operationID string, fence 
 	return res, nil
 }
 
-// Proven reads the stored obligation and seal and IAM. Both marks must name
-// exactly this operation and fence, and IAM must still give it the account.
+// Proven reads the stored obligation and seal at the stream leader, then
+// IAM. Both marks must name exactly this operation and fence, and IAM must
+// still give it the account.
 func (s *Sealer) Proven(ctx context.Context, accountID, operationID string, fence uint64) error {
-	if !validToken(accountID) || s.KV == nil || s.Accounts == nil {
+	if !validToken(accountID) || s.JS == nil || s.Bucket == "" || s.Accounts == nil {
 		return fmt.Errorf("%w: seal proof not wired", ErrNotReady)
 	}
 	for _, key := range []string{ObligationKey(accountID), SealKey(accountID)} {
-		entry, err := s.KV.Get(ctx, key)
+		msg, err := kvstore.LeaderMsgGet(ctx, s.JS, "KV_"+s.Bucket, kvstore.MsgGetRequest{LastFor: "$KV." + s.Bucket + "." + key})
 		if err != nil {
 			return fmt.Errorf("%w: read %s: %w", ErrUnknown, key, err)
 		}
 		var m Mark
-		if err := json.Unmarshal(entry.Value(), &m); err != nil || m.AccountID != accountID {
+		if op := msg.Header.Get("KV-Operation"); op == "DEL" || op == "PURGE" || json.Unmarshal(msg.Data, &m) != nil || m.AccountID != accountID {
 			return fmt.Errorf("%w: unreadable mark %s", ErrUnknown, key)
 		}
 		if m.OperationID != operationID || m.Fence != fence {

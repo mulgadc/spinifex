@@ -105,6 +105,23 @@ func TestAnUnreadableSealLeavesTheConnection(t *testing.T) {
 	assert.Len(t, list, 1)
 }
 
+// stallSessions holds the first CreateSession until released, like a
+// Roles Anywhere call that is slow to answer.
+type stallSessions struct {
+	*fakeSessions
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *stallSessions) CreateSession(ctx context.Context, cert *issuer.ClientCertificate, req issuer.SessionRequest) (issuer.Session, error) {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.fakeSessions.CreateSession(ctx, cert, req)
+}
+
 // stallIdentity holds the first identity check until released.
 type stallIdentity struct {
 	*fakeIdentity
@@ -113,44 +130,83 @@ type stallIdentity struct {
 	release chan struct{}
 }
 
-func (s *stallIdentity) GetCallerIdentity(ctx context.Context, region string, sess issuer.Session) (connect.CallerIdentity, error) {
+func (s *stallIdentity) GetCallerIdentity(ctx context.Context, region string, sess issuer.Session, guard func(context.Context) error) (connect.CallerIdentity, error) {
+	if err := guard(ctx); err != nil {
+		return connect.CallerIdentity{}, err
+	}
 	s.once.Do(func() {
 		close(s.entered)
 		<-s.release
 	})
-	return s.fakeIdentity.GetCallerIdentity(ctx, region, sess)
+	return s.fakeIdentity.GetCallerIdentity(ctx, region, sess, nil)
 }
 
-// A verify admitted before the seal stays enumerable while it stalls across
-// the seal, and its final write is the one it was admitted for.
-func TestAVerifyStalledAcrossTheSealStaysAccounted(t *testing.T) {
-	svc, _, ident := newTestService(t)
+// A verify admitted before the seal stays enumerable while its first AWS
+// call stalls across the seal. That call ends, but no later AWS call starts
+// and the connection is not activated.
+func TestAVerifyStalledAcrossTheSealMakesNoLaterAWSCall(t *testing.T) {
+	for name, stallSTS := range map[string]bool{"in CreateSession": false, "in GetCallerIdentity": true} {
+		t.Run(name, func(t *testing.T) {
+			svc, sessions, ident := newTestService(t)
+			ctx := t.Context()
+			ident.account = testAWSAccount
+			r, err := svc.Create(ctx, testSpinifexAccount, "aws-account", "")
+			require.NoError(t, err)
+			entered, release := make(chan struct{}), make(chan struct{})
+			if stallSTS {
+				svc.Identity = &stallIdentity{fakeIdentity: ident, entered: entered, release: release}
+			} else {
+				svc.Sessions = &stallSessions{fakeSessions: sessions, entered: entered, release: release}
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := svc.Verify(ctx, testSpinifexAccount, r.ConnectionID, codeFor(testAWSAccount, r.ConnectionID))
+				done <- err
+			}()
+			<-entered
+			sealAccount(t, svc, testSpinifexAccount)
+			held := listKeys(t, svc, accounttermination.AdmissionFilter(testSpinifexAccount))
+			require.Len(t, held, 1)
+			assert.Regexp(t, `\.verify-connection-[0-9a-f]{16}$`, held[0])
+
+			close(release)
+			require.ErrorIs(t, <-done, accounttermination.ErrSealed)
+			assert.Equal(t, []string{connect.DiscoveryRolePrefix + r.ConnectionID}, sessions.roles(), "no session for the data role")
+			if stallSTS {
+				assert.Equal(t, int32(1), ident.calls.Load())
+			} else {
+				assert.Zero(t, ident.calls.Load(), "no identity check after the seal")
+			}
+			got, err := svc.Get(ctx, testSpinifexAccount, r.ConnectionID)
+			require.NoError(t, err)
+			assert.Equal(t, connect.StatusPending, got.Status)
+			assert.Empty(t, listKeys(t, svc, accounttermination.AdmissionFilter(testSpinifexAccount)))
+		})
+	}
+}
+
+// A connection deleted during a verify gets no later AWS call.
+func TestAVerifyStopsWhenItsConnectionIsDeleted(t *testing.T) {
+	svc, sessions, ident := newTestService(t)
 	ctx := t.Context()
 	ident.account = testAWSAccount
 	r, err := svc.Create(ctx, testSpinifexAccount, "aws-account", "")
 	require.NoError(t, err)
-	stall := &stallIdentity{fakeIdentity: ident, entered: make(chan struct{}), release: make(chan struct{})}
-	svc.Identity = stall
-
+	entered, release := make(chan struct{}), make(chan struct{})
+	svc.Sessions = &stallSessions{fakeSessions: sessions, entered: entered, release: release}
 	done := make(chan error, 1)
 	go func() {
 		_, err := svc.Verify(ctx, testSpinifexAccount, r.ConnectionID, codeFor(testAWSAccount, r.ConnectionID))
 		done <- err
 	}()
-	<-stall.entered
-	sealAccount(t, svc, testSpinifexAccount)
-	held := listKeys(t, svc, accounttermination.AdmissionFilter(testSpinifexAccount))
-	require.Len(t, held, 1)
-	assert.Regexp(t, `\.verify-connection-[0-9a-f]{16}$`, held[0])
-	_, err = svc.Create(ctx, testSpinifexAccount, "aws-account", "")
-	require.ErrorIs(t, err, accounttermination.ErrSealed)
-
-	close(stall.release)
-	require.NoError(t, <-done)
-	got, err := svc.Get(ctx, testSpinifexAccount, r.ConnectionID)
+	<-entered
+	_, err = svc.Delete(ctx, testSpinifexAccount, r.ConnectionID)
 	require.NoError(t, err)
-	assert.Equal(t, connect.StatusActive, got.Status)
-	assert.Empty(t, listKeys(t, svc, accounttermination.AdmissionFilter(testSpinifexAccount)))
+	close(release)
+	require.Error(t, <-done)
+	assert.Len(t, sessions.roles(), 1)
+	assert.Zero(t, ident.calls.Load())
 }
 
 // A sealed account's connections reach AWS no more: the cache drops what it
@@ -170,7 +226,6 @@ func TestASealedAccountGetsNoAWSSession(t *testing.T) {
 		TrustAnchorARN: r.TrustAnchorARN, ProfileARN: r.ProfileARN, Roles: []string{r.DiscoveryRoleARN}}
 	_, err = cache.Credentials(ctx, conn, r.DiscoveryRoleARN)
 	require.NoError(t, err)
-	assert.Equal(t, []string{testSpinifexAccount}, cache.Accounts())
 	before := len(sessions.reqs)
 
 	sealAccount(t, svc, testSpinifexAccount)
@@ -179,7 +234,6 @@ func TestASealedAccountGetsNoAWSSession(t *testing.T) {
 	require.ErrorIs(t, err, accounttermination.ErrSealed)
 	_, err = cache.Credentials(ctx, conn, r.DiscoveryRoleARN)
 	require.ErrorIs(t, err, issuer.ErrConnectionNotActive, "a cached session is not served after the seal")
-	assert.Empty(t, cache.Accounts(), "the refused entry is dropped")
 	assert.Len(t, sessions.reqs, before, "no new issue")
 
 	seals := svc.Seals

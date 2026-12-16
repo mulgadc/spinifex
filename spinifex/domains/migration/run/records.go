@@ -131,6 +131,10 @@ type VolumeCopy struct {
 	Reason string `json:"reason,omitempty"`
 	// ExportOpen is true from before the publish until a node confirms that it closed the export.
 	ExportOpen bool `json:"exportOpen,omitempty"`
+	// PublishDone is true when the node answered the publish of the open
+	// export, so no publish request of it is still pending. It is reset in
+	// the write that sets ExportOpen, before each publish.
+	PublishDone bool `json:"publishDone,omitempty"`
 }
 
 // BucketCopy is the progress of one bucket.

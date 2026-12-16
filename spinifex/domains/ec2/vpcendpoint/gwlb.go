@@ -371,3 +371,29 @@ func modifyGWLB(in *ec2.ModifyVpcEndpointInput) (*ec2.ModifyVpcEndpointOutput, e
 	}
 	return &ec2.ModifyVpcEndpointOutput{Return: aws.Bool(true)}, nil
 }
+
+// RouteTarget is what a route reads of an endpoint it names.
+type RouteTarget struct {
+	GatewayLoadBalancer bool
+	VpcID               string
+	NetworkInterfaceID  string
+	// State is the state AWS shows for the endpoint.
+	State string
+}
+
+// RouteTarget returns accountID's endpoint id as a route target, or nil when
+// it does not exist.
+func (s *ServiceImpl) RouteTarget(ctx context.Context, accountID, id string) (*RouteTarget, error) {
+	rec, _, err := s.load(ctx, accountID, id)
+	if err != nil || rec == nil {
+		return nil, err
+	}
+	if !rec.isGWLB() {
+		return &RouteTarget{VpcID: rec.VpcID, State: rec.State}, nil
+	}
+	conn, err := s.gwlbConnection(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	return &RouteTarget{GatewayLoadBalancer: true, VpcID: rec.VpcID, NetworkInterfaceID: rec.NetworkInterfaceID, State: gwlbState(rec, conn)}, nil
+}

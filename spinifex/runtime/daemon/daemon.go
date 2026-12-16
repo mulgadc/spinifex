@@ -2340,7 +2340,8 @@ func (d *Daemon) startCluster() error {
 	}
 	d.endpointSvcService.SetActivation(vpcendpointservice.Admission(gatewayLBAdmission(d.featureGate)), gatewayLBOffered(d.featureGate))
 	d.vpcEndpointService.SetGatewayLoadBalancerEndpoints(ec2vpcendpoint.Admission(gatewayLBAdmission(d.featureGate)),
-		d.endpointSvcService, d.vpcService, nil)
+		d.endpointSvcService, d.vpcService, d.routeTableService)
+	d.routeTableService.SetEndpointRoutes(d.vpcEndpointService, ec2routetable.Admission(gatewayLBAdmission(d.featureGate)))
 
 	d.tgwService, err = initServiceWithRetry(d.runCtx(), "Transit Gateway service", func() (*ec2tgw.ServiceImpl, error) {
 		return ec2tgw.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)

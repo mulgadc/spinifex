@@ -30,6 +30,8 @@ type RouteRecord struct {
 	TransitGatewayId string `json:"transit_gateway_id,omitempty"`
 	// Nor for a route to a network interface.
 	NetworkInterfaceId string `json:"network_interface_id,omitempty"`
+	// Nor for a route to a gateway load balancer endpoint.
+	VpcEndpointId string `json:"vpc_endpoint_id,omitempty"`
 	// Set only on a derived VPC endpoint route, which is never stored.
 	DestinationPrefixListId string `json:"destination_prefix_list_id,omitempty"`
 	State                   string `json:"state"`  // "active", "blackhole"

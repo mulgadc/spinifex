@@ -1,6 +1,7 @@
 package routetable
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,8 @@ type RouteTableServiceImpl struct {
 	enis      InterfaceLookup
 	instances InstanceStateLookup
 	eniAdmit  Admission
+	vpceTargets EndpointTargets
+	vpceAdmit   Admission
 }
 
 // NewRouteTableServiceImplWithNATS creates a Route Table service with NATS JetStream for persistence.
@@ -948,12 +951,23 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 		}
 		publish = func(*RouteTableRecord) {}
 
+	case input.VpcEndpointId != nil && *input.VpcEndpointId != "":
+		var done func()
+		route, done, err = s.endpointRoute(ctx, accountID, record, *input.VpcEndpointId)
+		defer done()
+		if err != nil {
+			return nil, err
+		}
+		publish = func(*RouteTableRecord) {}
+
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 
-	// Only an interface route may be as specific as a subnet of the VPC.
-	if route.NetworkInterfaceId == "" {
+	// Only a route to an interface or an endpoint may be as specific as a
+	// subnet of the VPC.
+	toInterface := route.NetworkInterfaceId != "" || route.VpcEndpointId != ""
+	if !toInterface {
 		if err := checkRouteOutsideVPC(record, destCidr); err != nil {
 			return nil, err
 		}
@@ -964,7 +978,7 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 	}
 	destCidr = canonical
 	route.DestinationCidrBlock = canonical
-	if route.NetworkInterfaceId != "" {
+	if toInterface {
 		if err := s.checkInterfaceDestination(ctx, accountID, record, netip.MustParsePrefix(canonical)); err != nil {
 			return nil, err
 		}
@@ -983,6 +997,10 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 				return false, nil
 			}
 			if route.NetworkInterfaceId != "" && r.NetworkInterfaceId == route.NetworkInterfaceId {
+				exists = true
+				return false, nil
+			}
+			if route.VpcEndpointId != "" && r.VpcEndpointId == route.VpcEndpointId {
 				exists = true
 				return false, nil
 			}
@@ -1006,7 +1024,7 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 
 	// Re-evaluate per-subnet gate decision now that the new route is in KV.
 	// An interface route outranks the gate, so reconcile alone writes it.
-	if destCidr == "0.0.0.0/0" && !strings.HasPrefix(route.GatewayId, "igw-") && route.NetworkInterfaceId == "" {
+	if destCidr == "0.0.0.0/0" && !strings.HasPrefix(route.GatewayId, "igw-") && !toInterface {
 		s.publishSubnetEgressGateDecisionForRT(ctx, accountID, record, destCidr)
 	}
 
@@ -1076,7 +1094,7 @@ func (s *RouteTableServiceImpl) DeleteRoute(ctx context.Context, input *ec2.Dele
 	// Re-evaluate gate decision: if the deleted route was 0.0.0.0/0 and no
 	// other egress target remains in the effective RT, subnets that were
 	// allowed now need a drop policy installed.
-	if departing.DestinationCidrBlock == "0.0.0.0/0" && departing.NetworkInterfaceId == "" {
+	if departing.DestinationCidrBlock == "0.0.0.0/0" && departing.NetworkInterfaceId == "" && departing.VpcEndpointId == "" {
 		s.publishSubnetEgressGateDecisionForRT(ctx, accountID, record, departing.DestinationCidrBlock)
 	}
 
@@ -1151,11 +1169,18 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		if err != nil {
 			return nil, err
 		}
+	case input.VpcEndpointId != nil && *input.VpcEndpointId != "":
+		var done func()
+		replacement, done, err = s.endpointRoute(ctx, accountID, record, *input.VpcEndpointId)
+		defer done()
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 	// An interface route at a subnet CIDR cannot take another target.
-	if replacement.NetworkInterfaceId == "" {
+	if replacement.NetworkInterfaceId == "" && replacement.VpcEndpointId == "" {
 		if err := checkRouteOutsideVPC(record, destCidr); err != nil {
 			return nil, err
 		}
@@ -1188,6 +1213,7 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 		rec.Routes[idx].VpcPeeringConnectionId = replacement.VpcPeeringConnectionId
 		rec.Routes[idx].TransitGatewayId = replacement.TransitGatewayId
 		rec.Routes[idx].NetworkInterfaceId = replacement.NetworkInterfaceId
+		rec.Routes[idx].VpcEndpointId = replacement.VpcEndpointId
 		rec.Routes[idx].State = replacement.State
 		return true, nil
 	})
@@ -1552,7 +1578,7 @@ func rtbMatchesFilters(record *RouteTableRecord, filters map[string][]string) bo
 var routeFilterFields = map[string]func(RouteRecord) string{
 	"route.destination-cidr-block":     func(r RouteRecord) string { return r.DestinationCidrBlock },
 	"route.destination-prefix-list-id": func(r RouteRecord) string { return r.DestinationPrefixListId },
-	"route.gateway-id":                 func(r RouteRecord) string { return r.GatewayId },
+	"route.gateway-id":                 func(r RouteRecord) string { return cmp.Or(r.GatewayId, r.VpcEndpointId) },
 	"route.nat-gateway-id":             func(r RouteRecord) string { return r.NatGatewayId },
 	"route.vpc-peering-connection-id":  func(r RouteRecord) string { return r.VpcPeeringConnectionId },
 	"route.transit-gateway-id":         func(r RouteRecord) string { return r.TransitGatewayId },
@@ -1781,8 +1807,9 @@ func recordToEC2(record *RouteTableRecord) *ec2.RouteTable {
 		if r.DestinationPrefixListId != "" {
 			route.DestinationPrefixListId = aws.String(r.DestinationPrefixListId)
 		}
-		if r.GatewayId != "" {
-			route.GatewayId = aws.String(r.GatewayId)
+		// AWS shows a gateway load balancer endpoint as the route's gateway.
+		if gw := cmp.Or(r.GatewayId, r.VpcEndpointId); gw != "" {
+			route.GatewayId = aws.String(gw)
 		}
 		if r.NatGatewayId != "" {
 			route.NatGatewayId = aws.String(r.NatGatewayId)

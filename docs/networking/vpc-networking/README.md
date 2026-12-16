@@ -29,6 +29,7 @@ The other VPC networking pages give the details:
 | [Host Network Setup](/docs/host-network-setup) | Wire the WAN bridge, run `setup-ovn.sh` and set up the OVN control plane |
 | [Network Configuration Reference](/docs/network-configuration-reference) | Look up every `spinifex.toml` network setting and copy a deployment example |
 | [Security Groups and Egress](/docs/security-groups) | Write security group rules, and control outbound SMTP and the instance-to-host plane |
+| [Gateway Load Balancer](/docs/gateway-load-balancer) | Send VPC traffic through firewall or inspection appliances in another account |
 | [Overlay Encryption (IPsec)](/docs/overlay-encryption) | Turn IPsec on the Geneve overlay on or off, and see what it costs |
 | [OVN Reference](/docs/ovn-reference) | See the OVN objects Spinifex creates, and the commands to inspect each layer |
 | [VPC Network Troubleshooting](/docs/vpc-troubleshooting) | Find the cause of a symptom and fix it |

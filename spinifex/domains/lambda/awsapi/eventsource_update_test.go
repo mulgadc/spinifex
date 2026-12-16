@@ -183,7 +183,6 @@ func TestEventSourceMapping_DeleteFromDisabledAndUpdateWhileDeleting(t *testing.
 }
 
 func TestEventSourceMapping_UpdateRefusesBodiesThisBuildDoesNotImplement(t *testing.T) {
-	t.Parallel()
 	e, store, src := newMappingEnv(t)
 	uuid := createMapping(t, e, queueARN, false)
 	_, rev, err := store.Get(t.Context(), uuid)
@@ -310,6 +309,7 @@ func TestEventSourceMapping_UpdateChecksTheQueueVisibility(t *testing.T) {
 // meets a revision conflict.
 type racingStore struct {
 	*eventsource.Store
+
 	once    sync.Once
 	race    func(m eventsource.Mapping) eventsource.Mapping
 	raceRev uint64
@@ -317,7 +317,7 @@ type racingStore struct {
 
 func (s *racingStore) Update(ctx context.Context, m eventsource.Mapping, rev uint64) (uint64, error) {
 	s.once.Do(func() {
-		cur, curRev, err := s.Store.Get(ctx, m.UUID)
+		cur, curRev, err := s.Get(ctx, m.UUID)
 		if err == nil {
 			s.raceRev, _ = s.Store.Update(ctx, s.race(cur), curRev)
 		}

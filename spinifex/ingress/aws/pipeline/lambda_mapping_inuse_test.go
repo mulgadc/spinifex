@@ -28,7 +28,6 @@ type noFunctions struct{ function.Client }
 // A resume or delete of a mapping that is still Disabling reaches the signed
 // caller as Lambda's HTTP 400 ResourceInUseException, and the stop intent stays.
 func TestLambdaMappingInUseIsHTTP400(t *testing.T) {
-	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	store, err := eventsource.Open(t.Context(), js)
 	require.NoError(t, err)

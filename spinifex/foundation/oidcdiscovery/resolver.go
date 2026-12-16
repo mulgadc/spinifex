@@ -41,6 +41,8 @@ const (
 // Config sets the resolver's trust and network dependencies. Zero values
 // select the production defaults.
 type Config struct {
+	labConfig
+
 	// Roots is the platform trust store; nil uses the system roots.
 	Roots *x509.CertPool
 	// Denied adds platform control prefixes to the built-in non-public ranges.
@@ -70,6 +72,7 @@ type Config struct {
 // Resolver fetches and verifies provider metadata. It holds no cache: each
 // Resolve reads the current documents.
 type Resolver struct {
+	lab         labRoute
 	roots       *x509.CertPool
 	denied      []netip.Prefix
 	deniedHosts []string
@@ -98,6 +101,7 @@ func New(cfg Config) *Resolver {
 		maxDiscover: cfg.MaxDiscoveryBytes,
 		maxKeySet:   cfg.MaxKeySetBytes,
 		now:         cfg.Now,
+		lab:         newLabRoute(cfg.labConfig),
 	}
 	if r.lookupHost == nil {
 		r.lookupHost = net.DefaultResolver.LookupNetIP

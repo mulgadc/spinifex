@@ -5,6 +5,7 @@ import { z } from "zod"
 
 import { getCredentials } from "./auth"
 import { getRegion } from "./cluster-config"
+import { getHostedSession } from "./hosted-session"
 
 const GATEWAY_PORT = 9999
 
@@ -110,9 +111,9 @@ function errorFromBody(
   )
 }
 
-// sendSigned SigV4-signs a request with the stored session against the gateway
-// and sends it through the same-origin proxy, throwing parseError's result for
-// a non-ok status. Callers differ only in how they read the body.
+// sendSigned SigV4-signs a request with the stored session, or sends it
+// unsigned for a hosted session, through the same-origin proxy. It throws
+// parseError's result for a non-ok status.
 async function sendSigned({
   label,
   service,
@@ -126,8 +127,29 @@ async function sendSigned({
 }: SignedProxyFetchOptions): Promise<Response> {
   const credentials = getCredentials()
 
-  if (!credentials) {
+  if (!credentials && !getHostedSession()) {
     throw new Error("Not authenticated")
+  }
+
+  // Send through the same-origin reverse proxy instead of directly to the
+  // gateway, eliminating cross-origin requests.
+  const proxyUrl = `${window.location.protocol}//${window.location.host}/proxy/awsgw${path}`
+
+  if (!credentials) {
+    // A hosted session sends the same request unsigned; the console server
+    // signs it and picks the service.
+    const response = await fetch(proxyUrl, {
+      method,
+      headers: {
+        ...(contentType && { "content-type": contentType }),
+        ...(target && { "x-amz-target": target }),
+      },
+      body,
+      credentials: "same-origin",
+      signal,
+    })
+
+    return await checkedResponse(response, label, parseError)
   }
 
   const protocol = window.location.protocol.replace(":", "")
@@ -168,10 +190,6 @@ async function sendSigned({
 
   const headers = { ...signed.headers }
 
-  // Send the request through the same-origin reverse proxy instead of
-  // directly to the gateway, eliminating cross-origin requests.
-  const proxyUrl = `${window.location.protocol}//${window.location.host}/proxy/awsgw${path}`
-
   const response = await fetch(proxyUrl, {
     method,
     headers,
@@ -179,6 +197,14 @@ async function sendSigned({
     signal,
   })
 
+  return await checkedResponse(response, label, parseError)
+}
+
+async function checkedResponse(
+  response: Response,
+  label: string,
+  parseError: ErrorParser,
+): Promise<Response> {
   if (!response.ok) {
     const detail = await response.text().catch(() => "")
     throw parseError(label, response.status, detail)

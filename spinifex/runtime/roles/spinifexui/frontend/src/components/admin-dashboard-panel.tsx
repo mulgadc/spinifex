@@ -23,9 +23,15 @@ import {
 } from "@/components/ui/card"
 import { Progress } from "@/components/ui/progress"
 import { useAdmin } from "@/hooks/use-admin"
+import { isAuthorizationDenied, retryUnlessDenied } from "@/lib/auth-error"
 import { CLOSED_PANEL } from "@/lib/panel-search"
-import { adminNodesQueryOptions, adminVMsQueryOptions } from "@/queries/admin"
-import { nodeFactsQueryOptions } from "@/queries/nodes"
+import {
+  adminNodesQueryOptions,
+  adminVMsQueryOptions,
+  type GetNodesOutput,
+  type VersionInfo,
+} from "@/queries/admin"
+import { type NodeFacts, nodeFactsQueryOptions } from "@/queries/nodes"
 
 const ADDONS = [
   { name: "Air-gap Support", key: "airgap" },
@@ -55,6 +61,17 @@ function Stat({
   )
 }
 
+// Unavailable says why a card has no data: a policy denial or another failure.
+function Unavailable({ error, what }: { error: Error; what: string }) {
+  return (
+    <p className="text-xs text-muted-foreground">
+      {isAuthorizationDenied(error)
+        ? `${what} is not available to this role`
+        : `${what} could not be loaded`}
+    </p>
+  )
+}
+
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-4">
@@ -64,38 +81,24 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-// The operator's view of the cluster: capacity at a glance, the nodes in the
-// same table as the Nodes page, then the build and its licence.
-export function AdminDashboardPanel() {
-  const { isAdmin, version, license } = useAdmin()
+// The cluster summary and node table, from the node reads alone.
+function ClusterCard({
+  nodesData,
+  nodesError,
+  vms,
+  facts,
+}: {
+  nodesData: GetNodesOutput | undefined
+  nodesError: Error | null
+  vms: number
+  facts: readonly NodeFacts[] | undefined
+}) {
   const navigate = useNavigate()
   const [nodesExpanded, setNodesExpanded] = useState(true)
   const [sort, setSort] = useState<SortState>({ column: "name", desc: false })
 
-  const { data: nodesData } = useQuery({
-    ...adminNodesQueryOptions,
-    enabled: isAdmin,
-  })
-
-  const { data: vmsData } = useQuery({
-    ...adminVMsQueryOptions,
-    enabled: isAdmin,
-  })
-
-  const { data: factsData } = useQuery({
-    ...nodeFactsQueryOptions,
-    enabled: isAdmin,
-  })
-
-  if (!isAdmin || !version) {
-    return null
-  }
-
   const nodes = nodesData?.nodes ?? []
-  const vms = vmsData?.vms ?? []
   const clusterMode = nodesData?.cluster_mode ?? "single-node"
-  const isOpenSource = license === "open-source"
-  const region = nodes[0]?.region ?? null
   const ready = nodes.filter((n) => n.status === "Ready").length
 
   const totalVCPU = nodes.reduce((sum, n) => sum + n.total_vcpu, 0)
@@ -104,29 +107,31 @@ export function AdminDashboardPanel() {
   const allocMem = nodes.reduce((sum, n) => sum + n.alloc_mem_gb, 0)
 
   return (
-    <div className="mb-6 space-y-4">
-      <Card>
-        <CardHeader>
-          <CardTitle variant="icon">
-            <ServerCog className="size-3.5" />
-            Cluster
-            <Badge variant="outline">{clusterMode}</Badge>
-          </CardTitle>
-          <CardAction>
-            <Link
-              className={buttonVariants({ variant: "outline", size: "sm" })}
-              to="/nodes/topology"
-            >
-              <Network data-icon="inline-start" />
-              Topology
-            </Link>
-          </CardAction>
-        </CardHeader>
-        <CardContent>
+    <Card>
+      <CardHeader>
+        <CardTitle variant="icon">
+          <ServerCog className="size-3.5" />
+          Cluster
+          <Badge variant="outline">{clusterMode}</Badge>
+        </CardTitle>
+        <CardAction>
+          <Link
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+            to="/nodes/topology"
+          >
+            <Network data-icon="inline-start" />
+            Topology
+          </Link>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        {nodesError ? (
+          <Unavailable error={nodesError} what="Cluster status" />
+        ) : (
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <Stat label="Nodes ready" value={`${ready} / ${nodes.length}`} />
-              <Stat label="Instances" value={vms.length} />
+              <Stat label="Instances" value={vms} />
               <Stat
                 label="vCPU allocated"
                 total={totalVCPU}
@@ -160,7 +165,7 @@ export function AdminDashboardPanel() {
                 </button>
                 {nodesExpanded && (
                   <NodesTable
-                    facts={factsData?.nodes}
+                    facts={facts}
                     nodes={nodes}
                     onRowClick={(selected) => {
                       void navigate({
@@ -175,16 +180,30 @@ export function AdminDashboardPanel() {
               </div>
             )}
           </div>
-        </CardContent>
-      </Card>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Spinifex</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-1.5">
+function BuildCard({
+  version,
+  versionError,
+  region,
+}: {
+  version: VersionInfo | null
+  versionError: Error | null
+  region: string | null
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Spinifex</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="space-y-1.5">
+          {version && (
+            <>
               <Row label="Version">
                 <span className="font-mono">{version.version}</span>
               </Row>
@@ -194,50 +213,125 @@ export function AdminDashboardPanel() {
               <Row label="Platform">
                 {version.os}/{version.arch}
               </Row>
-              {region && <Row label="Region">{region}</Row>}
-            </div>
-          </CardContent>
-        </Card>
+            </>
+          )}
+          {versionError && (
+            <Unavailable error={versionError} what="Build information" />
+          )}
+          {region && <Row label="Region">{region}</Row>}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
 
-        <Card>
-          <CardHeader>
-            <CardTitle>License &amp; Support</CardTitle>
-            <CardAction>
-              <Badge variant={isOpenSource ? "secondary" : "outline"}>
-                {isOpenSource ? "Open Source (AGPLv3)" : "Commercial"}
-              </Badge>
-            </CardAction>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-1.5">
-              <Row label="Support">
-                {isOpenSource ? "Community" : "Standard"}
+function LicenseCard({
+  license,
+  versionError,
+}: {
+  license: string | null
+  versionError: Error | null
+}) {
+  const isOpenSource = license === "open-source"
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>License &amp; Support</CardTitle>
+        {license && (
+          <CardAction>
+            <Badge variant={isOpenSource ? "secondary" : "outline"}>
+              {isOpenSource ? "Open Source (AGPLv3)" : "Commercial"}
+            </Badge>
+          </CardAction>
+        )}
+      </CardHeader>
+      <CardContent>
+        {versionError && (
+          <Unavailable error={versionError} what="License information" />
+        )}
+        {license && (
+          <div className="space-y-1.5">
+            <Row label="Support">{isOpenSource ? "Community" : "Standard"}</Row>
+            {ADDONS.map((addon) => (
+              <Row key={addon.key} label={addon.name}>
+                {isOpenSource ? (
+                  <Lock
+                    aria-label="Commercial only"
+                    className="size-3 text-muted-foreground"
+                  />
+                ) : (
+                  <StatusBadge tone="success">active</StatusBadge>
+                )}
               </Row>
-              {ADDONS.map((addon) => (
-                <Row key={addon.key} label={addon.name}>
-                  {isOpenSource ? (
-                    <Lock
-                      aria-label="Commercial only"
-                      className="size-3 text-muted-foreground"
-                    />
-                  ) : (
-                    <StatusBadge tone="success">active</StatusBadge>
-                  )}
-                </Row>
-              ))}
-              {isOpenSource && (
-                <a
-                  className="block pt-1 text-xs font-medium text-primary hover:underline"
-                  href="https://mulgadc.com/purchase"
-                  rel="noopener noreferrer"
-                  target="_blank"
-                >
-                  Upgrade to Commercial &rarr;
-                </a>
-              )}
-            </div>
-          </CardContent>
-        </Card>
+            ))}
+            {isOpenSource && (
+              <a
+                className="block pt-1 text-xs font-medium text-primary hover:underline"
+                href="https://mulgadc.com/purchase"
+                rel="noopener noreferrer"
+                target="_blank"
+              >
+                Upgrade to Commercial &rarr;
+              </a>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+// The operator's view of the cluster: capacity at a glance, the nodes in the
+// same table as the Nodes page, then the build and its licence. Each card
+// shows its own failure, so a denied read leaves the others usable.
+export function AdminDashboardPanel() {
+  const { isAdmin, hostedOperator, version, versionError, license } = useAdmin()
+  const admitted = isAdmin || hostedOperator
+
+  const { data: nodesData, error: nodesError } = useQuery({
+    ...adminNodesQueryOptions,
+    enabled: admitted,
+    retry: retryUnlessDenied,
+  })
+
+  const { data: vmsData } = useQuery({
+    ...adminVMsQueryOptions,
+    enabled: admitted,
+    retry: retryUnlessDenied,
+  })
+
+  const { data: factsData } = useQuery({
+    ...nodeFactsQueryOptions,
+    enabled: admitted,
+    retry: retryUnlessDenied,
+  })
+
+  // Wait for the first answer, so the panel does not open on empty figures.
+  const settled = [nodesData, nodesError, version, versionError].some(
+    (x) => x !== undefined && x !== null,
+  )
+
+  if (!admitted || !settled) {
+    return null
+  }
+
+  return (
+    <div className="mb-6 space-y-4">
+      <ClusterCard
+        facts={factsData?.nodes}
+        nodesData={nodesData}
+        nodesError={nodesError}
+        vms={vmsData?.vms.length ?? 0}
+      />
+
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <BuildCard
+          region={nodesData?.nodes[0]?.region ?? null}
+          version={version}
+          versionError={versionError}
+        />
+        <LicenseCard license={license} versionError={versionError} />
       </div>
     </div>
   )

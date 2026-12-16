@@ -74,6 +74,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/mulgadc/spinifex/spinifex/runtime/daemon"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/hostedlab"
 	"github.com/nats-io/nats.go/jetstream"
 	toml "github.com/pelletier/go-toml/v2"
 )
@@ -306,7 +307,19 @@ func launchService(config *config.ClusterConfig) error {
 	// External OIDC issuers share one verified resolver; EKS issuers stay offline.
 	controlHosts := externalOIDCControlHosts(config)
 	localOIDC := iamdomain.LocalOIDC{Clusters: jwksResolver, Hosts: controlHosts}
-	externalOIDC := oidcdiscovery.New(externalOIDCConfig(controlHosts, externalOIDCHostAddrs(config)))
+	externalOIDCCfg := externalOIDCConfig(controlHosts, externalOIDCHostAddrs(config))
+	if err := hostedlab.ExternalOIDC(&externalOIDCCfg); err != nil {
+		return fmt.Errorf("external OIDC: %w", err)
+	}
+	brandingRole, err := hostedlab.BrandingRole()
+	if err != nil {
+		return fmt.Errorf("hosted lab branding role: %w", err)
+	}
+	boundedNetworkHistory, err := hostedlab.BoundedNetworkHistory()
+	if err != nil {
+		return fmt.Errorf("hosted lab network history: %w", err)
+	}
+	externalOIDC := oidcdiscovery.New(externalOIDCCfg)
 	startExternalOIDCHostRefresh(janitorCtx, externalOIDC)
 	iamService.SetOIDCIssuers(localOIDC, externalOIDC)
 	stsService.SetExternalOIDC(localOIDC, externalOIDC, 0)
@@ -761,6 +774,12 @@ func launchService(config *config.ClusterConfig) error {
 	sqsControlPlane := sqsRegistrations(sqsRelay, registryHost, registryPort)
 	// Set once the gateway is composed, so status reports the registry it serves.
 	var composedServices *dispatch.Registry
+	// The bounded history is seeded from retained tests at start, so its reads
+	// never list them.
+	networkTests := operatoradmin.NewKVNetworkTests(js)
+	if boundedNetworkHistory {
+		defer networkTests.WithBoundedHistory().StartIndexSeed(janitorCtx)()
+	}
 	operatorAdminDeps := operatorDeps(iamService, config, operatoradmin.Deps{
 		Version:     version,
 		Commit:      commit,
@@ -771,9 +790,10 @@ func launchService(config *config.ClusterConfig) error {
 		Credentials: bedrockCredentials,
 		Access:      bedrockAccess,
 
-		NetworkTests:           operatoradmin.NewKVNetworkTests(js),
+		NetworkTests:           networkTests,
 		Quota:                  quotaSvc,
 		Branding:               branding,
+		BrandingRoleARN:        brandingRole,
 		BucketStore:            objStore,
 		SignupMaxAccounts:      signupMaxAccounts,
 		Region:                 nodeConfig.Region,

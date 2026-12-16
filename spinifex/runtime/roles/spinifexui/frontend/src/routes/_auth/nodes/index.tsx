@@ -13,6 +13,7 @@ import {
   DataTable,
   type SortState,
 } from "@/components/data-table"
+import { ErrorBanner } from "@/components/error-banner"
 import { GPUInventoryCard } from "@/components/gpu-inventory-card"
 import { NodesTable } from "@/components/nodes-table"
 import { PageHeading } from "@/components/page-heading"
@@ -25,7 +26,7 @@ import {
   type PanelSearch,
   panelSearchFields,
 } from "@/lib/panel-search"
-import { requireAdmin } from "@/lib/require-admin"
+import { requireNodeViews } from "@/lib/require-admin"
 import { formatVRAMMiB } from "@/lib/utils"
 import {
   adminNodesQueryOptions,
@@ -37,12 +38,13 @@ import {
 import { nodeFactsQueryOptions } from "@/queries/nodes"
 
 import { NodeDetails } from "./-components/node-details"
+import { tableEmpty } from "./-components/table-empty"
 
 export const Route = createFileRoute("/_auth/nodes/")({
   validateSearch: z.object(panelSearchFields),
   search: { middlewares: [stripSearchParams(CLOSED_PANEL)] },
   // Defaults stay out of the URL, so the plain list keeps its plain address.
-  beforeLoad: requireAdmin,
+  beforeLoad: requireNodeViews,
   head: () => ({
     meta: [{ title: "Nodes" }],
   }),
@@ -86,17 +88,23 @@ function NodesPage() {
   const navigate = Route.useNavigate()
   const [sort, setSort] = useState<SortState>({ column: "name", desc: false })
 
-  const { data: nodesData } = useQuery({
+  const nodesQuery = useQuery({
     ...adminNodesQueryOptions,
     refetchInterval: 5000,
   })
 
-  const { data: vmsData } = useQuery({
+  const vmsQuery = useQuery({
     ...adminVMsQueryOptions,
     refetchInterval: 5000,
   })
 
-  const { data: factsData } = useQuery(nodeFactsQueryOptions)
+  const { data: nodesData, error: nodesError } = nodesQuery
+  const { data: vmsData, error: vmsError } = vmsQuery
+  const nodesEmpty = tableEmpty(nodesQuery, "No nodes responding.")
+
+  const { data: factsData, error: factsError } = useQuery(nodeFactsQueryOptions)
+
+  const error = nodesError ?? vmsError ?? factsError
 
   const nodes = nodesData?.nodes ?? []
   const vms = (vmsData?.vms ?? []).filter((vm) => !vm.managed_by)
@@ -175,6 +183,7 @@ function NodesPage() {
         }
         title="Nodes"
       />
+      {error && <ErrorBanner error={error} msg="Node data did not load." />}
       <div className="space-y-6">
         <Card>
           <CardHeader>
@@ -183,6 +192,7 @@ function NodesPage() {
           <CardContent>
             <NodesTable
               activeId={open?.node}
+              empty={nodesEmpty}
               facts={facts}
               nodes={nodes}
               onRowClick={(selected) => {
@@ -200,7 +210,10 @@ function NodesPage() {
             <CardTitle>Elastic Compute Cloud (EC2)</CardTitle>
           </CardHeader>
           <CardContent>
-            <VMsTable vms={vms} />
+            <VMsTable
+              empty={tableEmpty(vmsQuery, "No instances running.")}
+              vms={vms}
+            />
           </CardContent>
         </Card>
 
@@ -211,7 +224,7 @@ function NodesPage() {
           </CardHeader>
           <CardContent>
             <div className="space-y-4">
-              <ResourceTable nodes={nodes} />
+              <ResourceTable empty={nodesEmpty} nodes={nodes} />
               {instanceTypes.length > 0 && (
                 <>
                   <h4 className="mt-4 text-xs font-medium text-muted-foreground">
@@ -320,14 +333,14 @@ const VM_COLUMNS: DataColumn<VMInfo>[] = [
   },
 ]
 
-function VMsTable({ vms }: { vms: VMInfo[] }) {
+function VMsTable({ vms, empty }: { vms: VMInfo[]; empty: string }) {
   const [sort, setSort] = useState<SortState>()
 
   return (
     <DataTable
       caption="EC2 instances"
       columns={VM_COLUMNS}
-      empty="No instances running."
+      empty={empty}
       getRowId={(vm) => vm.instance_id}
       onSortChange={setSort}
       rows={vms}
@@ -399,14 +412,14 @@ const RESOURCE_COLUMNS: DataColumn<NodeInfo>[] = [
   },
 ]
 
-function ResourceTable({ nodes }: { nodes: NodeInfo[] }) {
+function ResourceTable({ nodes, empty }: { nodes: NodeInfo[]; empty: string }) {
   const [sort, setSort] = useState<SortState>()
 
   return (
     <DataTable
       caption="Resource usage by node"
       columns={RESOURCE_COLUMNS}
-      empty="No nodes responding."
+      empty={empty}
       getRowId={(node) => node.node}
       onSortChange={setSort}
       rows={nodes}

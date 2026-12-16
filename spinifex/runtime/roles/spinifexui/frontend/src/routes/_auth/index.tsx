@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query"
 import { Link, createFileRoute } from "@tanstack/react-router"
 import type { LinkProps } from "@tanstack/react-router"
 import {
+  Earth,
   FolderOpen,
   Globe,
   HardDrive,
@@ -28,61 +29,33 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { isAuthorizationDenied } from "@/lib/auth-error"
 import { getNameTag } from "@/lib/utils"
 import {
   ec2AddressesQueryOptions,
-  ec2InstancesQueryOptions,
   ec2InternetGatewaysQueryOptions,
   ec2KeyPairsQueryOptions,
   ec2NatGatewaysQueryOptions,
+  ec2RegionsQueryOptions,
   ec2SecurityGroupsQueryOptions,
   ec2VolumesQueryOptions,
   ec2VpcsQueryOptions,
 } from "@/queries/ec2"
 import { s3BucketsQueryOptions } from "@/queries/s3"
 
+import {
+  dashboardInstancesQueryOptions,
+  isHostedOnly,
+  isHostedReader,
+  loadDashboard,
+  tolerant,
+} from "./-components/dashboard-reads"
+
 const MAX_ITEMS = 5
 
 export const Route = createFileRoute("/_auth/")({
   loader: async ({ context }) => {
-    await Promise.all([
-      context.queryClient.query({
-        ...ec2InstancesQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...ec2VolumesQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...ec2VpcsQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...ec2KeyPairsQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...s3BucketsQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...ec2SecurityGroupsQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...ec2NatGatewaysQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...ec2AddressesQueryOptions,
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...ec2InternetGatewaysQueryOptions,
-        staleTime: "static",
-      }),
-    ])
+    await loadDashboard(context.queryClient)
   },
   head: () => ({
     meta: [{ title: "Dashboard" }],
@@ -91,13 +64,47 @@ export const Route = createFileRoute("/_auth/")({
 })
 
 function Dashboard() {
-  const vpcs = useQuery(ec2VpcsQueryOptions).data?.Vpcs
-  const keyPairs = useQuery(ec2KeyPairsQueryOptions).data?.KeyPairs
-  const buckets = useQuery(s3BucketsQueryOptions).data?.Buckets
-  const groups = useQuery(ec2SecurityGroupsQueryOptions).data?.SecurityGroups
-  const natGateways = useQuery(ec2NatGatewaysQueryOptions).data?.NatGateways
-  const addresses = useQuery(ec2AddressesQueryOptions).data?.Addresses
-  const igws = useQuery(ec2InternetGatewaysQueryOptions).data?.InternetGateways
+  return isHostedReader() ? <HostedDashboard /> : <SharedDashboard />
+}
+
+function HostedDashboard() {
+  const regions = useQuery(ec2RegionsQueryOptions).data?.Regions
+
+  return (
+    <>
+      <PageHeading title="Dashboard" />
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <ResourceCard
+          emptyText="No regions"
+          getKey={(region) => region.RegionName}
+          icon={Earth}
+          items={regions}
+          primary={(region) => region.RegionName}
+          title="Regions"
+        />
+        <InstancesCard />
+      </div>
+    </>
+  )
+}
+
+// The access-key dashboard, also shown to a hosted session in the admin
+// account. The hosted preview leaves out the bucket card.
+function SharedDashboard() {
+  const hosted = isHostedOnly()
+  const vpcs = useQuery({ ...ec2VpcsQueryOptions, ...tolerant })
+  const keyPairs = useQuery({ ...ec2KeyPairsQueryOptions, ...tolerant })
+
+  const buckets = useQuery({
+    ...s3BucketsQueryOptions,
+    ...tolerant,
+    enabled: !hosted,
+  })
+
+  const groups = useQuery({ ...ec2SecurityGroupsQueryOptions, ...tolerant })
+  const natGateways = useQuery({ ...ec2NatGatewaysQueryOptions, ...tolerant })
+  const addresses = useQuery({ ...ec2AddressesQueryOptions, ...tolerant })
+  const igws = useQuery({ ...ec2InternetGatewaysQueryOptions, ...tolerant })
 
   return (
     <>
@@ -109,9 +116,10 @@ function Dashboard() {
         <VolumesCard />
         <ResourceCard
           emptyText="No VPCs"
+          error={vpcs.error}
           getKey={(vpc) => vpc.VpcId}
           icon={Network}
-          items={vpcs}
+          items={vpcs.data?.Vpcs}
           primary={vpcIdWithName}
           secondary={(vpc) => vpc.CidrBlock}
           title="VPCs"
@@ -119,27 +127,32 @@ function Dashboard() {
         />
         <ResourceCard
           emptyText="No key pairs"
+          error={keyPairs.error}
           getKey={(kp) => kp.KeyPairId}
           icon={Key}
-          items={keyPairs}
+          items={keyPairs.data?.KeyPairs}
           primary={(kp) => kp.KeyName}
           title="Key Pairs"
           to="/ec2/describe-key-pairs"
         />
-        <ResourceCard
-          emptyText="No buckets"
-          getKey={(b) => b.Name}
-          icon={FolderOpen}
-          items={buckets}
-          primary={(b) => b.Name}
-          title="S3 Buckets"
-          to="/s3/ls"
-        />
+        {!hosted && (
+          <ResourceCard
+            emptyText="No buckets"
+            error={buckets.error}
+            getKey={(b) => b.Name}
+            icon={FolderOpen}
+            items={buckets.data?.Buckets}
+            primary={(b) => b.Name}
+            title="S3 Buckets"
+            to="/s3/ls"
+          />
+        )}
         <ResourceCard
           emptyText="No security groups"
+          error={groups.error}
           getKey={(sg) => sg.GroupId}
           icon={ShieldCheck}
-          items={groups}
+          items={groups.data?.SecurityGroups}
           primary={(sg) => sg.GroupName}
           secondary={(sg) => sg.VpcId}
           title="Security Groups"
@@ -147,9 +160,10 @@ function Dashboard() {
         />
         <ResourceCard
           emptyText="No NAT gateways"
+          error={natGateways.error}
           getKey={(nat) => nat.NatGatewayId}
           icon={Router}
-          items={natGateways}
+          items={natGateways.data?.NatGateways}
           primary={(nat) => nat.NatGatewayId}
           secondary={(nat) => nat.State}
           title="NAT Gateways"
@@ -157,9 +171,10 @@ function Dashboard() {
         />
         <ResourceCard
           emptyText="No Elastic IPs"
+          error={addresses.error}
           getKey={(addr) => addr.AllocationId}
           icon={MapPin}
-          items={addresses}
+          items={addresses.data?.Addresses}
           primary={(addr) => addr.PublicIp}
           secondary={(addr) =>
             addr.AssociationId ? "associated" : "available"
@@ -169,9 +184,10 @@ function Dashboard() {
         />
         <ResourceCard
           emptyText="No internet gateways"
+          error={igws.error}
           getKey={(igw) => igw.InternetGatewayId}
           icon={Globe}
-          items={igws}
+          items={igws.data?.InternetGateways}
           primary={(igw) => igw.InternetGatewayId}
           secondary={(igw) =>
             igw.Attachments?.[0]?.VpcId ? "attached" : "detached"
@@ -201,7 +217,7 @@ interface DashboardCardProps {
   title: string
   icon: ReactNode
   count: number
-  to: LinkProps["to"]
+  to?: LinkProps["to"]
   children: ReactNode
 }
 
@@ -226,32 +242,36 @@ function DashboardCard({
         </CardAction>
       </CardHeader>
       <CardContent>{children}</CardContent>
-      <CardFooter>
-        <Link
-          to={to}
-          className="text-xs font-medium text-primary hover:underline"
-        >
-          View all &rarr;
-        </Link>
-      </CardFooter>
+      {to && (
+        <CardFooter>
+          <Link
+            to={to}
+            className="text-xs font-medium text-primary hover:underline"
+          >
+            View all &rarr;
+          </Link>
+        </CardFooter>
+      )}
     </Card>
   )
 }
 
 interface ResourceCardProps<T> {
   emptyText: string
+  error?: Error | null
   getKey: (item: T) => string | undefined
   icon: LucideIcon
   items: T[] | undefined
   primary: (item: T) => ReactNode
   secondary?: (item: T) => ReactNode
   title: string
-  to: LinkProps["to"]
+  to?: LinkProps["to"]
 }
 
 // A count, the first few items as id/detail rows, and a link to the list page.
 function ResourceCard<T>({
   emptyText,
+  error,
   getKey,
   icon: Icon,
   items,
@@ -269,9 +289,11 @@ function ResourceCard<T>({
       count={list.length}
       to={to}
     >
-      {list.length === 0 ? (
+      {error && <Unavailable error={error} what={title} />}
+      {!error && list.length === 0 && (
         <p className="text-xs text-muted-foreground">{emptyText}</p>
-      ) : (
+      )}
+      {!error && list.length > 0 && (
         <div className="space-y-0.5">
           {list.slice(0, MAX_ITEMS).map((item) => (
             <ItemRow key={getKey(item)}>
@@ -285,6 +307,17 @@ function ResourceCard<T>({
         </div>
       )}
     </DashboardCard>
+  )
+}
+
+// Unavailable says why a card has no list: a policy denial or another failure.
+function Unavailable({ error, what }: { error: Error; what: string }) {
+  return (
+    <p className="text-xs text-muted-foreground">
+      {isAuthorizationDenied(error)
+        ? `${what} are not available to this role`
+        : `${what} could not be loaded`}
+    </p>
   )
 }
 
@@ -309,7 +342,21 @@ function ItemRow({ children }: { children: ReactNode }) {
 }
 
 function InstancesCard() {
-  const { data } = useQuery(ec2InstancesQueryOptions)
+  const { data, error } = useQuery(dashboardInstancesQueryOptions)
+
+  if (error) {
+    return (
+      <DashboardCard
+        title="Instances"
+        icon={<Server className="size-3.5" />}
+        count={0}
+        to="/ec2/describe-instances"
+      >
+        <Unavailable error={error} what="Instances" />
+      </DashboardCard>
+    )
+  }
+
   const instances = data?.Reservations?.flatMap((r) => r.Instances ?? []) ?? []
   const active = instances.filter((i) => i.State?.Name !== "terminated")
   const running = instances.filter((i) => i.State?.Name === "running")
@@ -348,7 +395,21 @@ function InstancesCard() {
 }
 
 function VolumesCard() {
-  const { data } = useQuery(ec2VolumesQueryOptions)
+  const { data, error } = useQuery({ ...ec2VolumesQueryOptions, ...tolerant })
+
+  if (error) {
+    return (
+      <DashboardCard
+        title="Volumes"
+        icon={<HardDrive className="size-3.5" />}
+        count={0}
+        to="/ec2/describe-volumes"
+      >
+        <Unavailable error={error} what="Volumes" />
+      </DashboardCard>
+    )
+  }
+
   const volumes = data?.Volumes ?? []
   const totalGiB = volumes.reduce((sum, v) => sum + (v.Size ?? 0), 0)
   const inUse = volumes.filter((v) => v.State === "in-use")

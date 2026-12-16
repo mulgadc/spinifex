@@ -159,6 +159,18 @@ func (d Deps) dispatchREST(w http.ResponseWriter, inv dispatch.Invocation) error
 	return nil
 }
 
+// brandingRole reports whether caller is a session of the configured branding
+// role calling a branding method.
+func (d Deps) brandingRole(method string, caller dispatch.Actor) bool {
+	if d.BrandingRoleARN == "" || caller.PrincipalType != dispatch.PrincipalTypeAssumedRole {
+		return false
+	}
+	if method != "GetConsoleBranding" && method != "PutConsoleBranding" {
+		return false
+	}
+	return caller.PrincipalARN == d.BrandingRoleARN && caller.RoleName() != ""
+}
+
 // authorizeREST runs the fail-closed gates. Each returns the same AccessDenied;
 // the log line names the gate for operators.
 func (d Deps) authorizeREST(inv dispatch.Invocation, method string, caller dispatch.Actor) error {
@@ -178,8 +190,9 @@ func (d Deps) authorizeREST(inv dispatch.Invocation, method string, caller dispa
 	if caller.AccountID != awsidentifiers.DefaultAccountID() {
 		return deny("not the super-admin account")
 	}
-	// Long-lived IAM users only, which excludes assumed-role sessions outright.
-	if caller.PrincipalType != "user" {
+	// Long-lived IAM users only, except the configured branding role for the
+	// branding methods.
+	if caller.PrincipalType != "user" && !d.brandingRole(method, caller) {
 		return deny("principal is not an IAM user")
 	}
 	if actorName(caller) == "" {

@@ -1,5 +1,7 @@
 import { z } from "zod"
 
+import { getHostedSession } from "./hosted-session"
+
 // The SPA is embedded in the spx binary, so anything baked in at build time
 // would pin one binary to one region. The serving node reports its own region
 // instead, which is the value awsgw verifies signatures against.
@@ -11,6 +13,8 @@ const clusterConfigSchema = z.object({
   ochreEnabled: z.boolean().default(false),
   // The serving node's [migration] enabled setting; an older node omits it.
   migrationEnabled: z.boolean().default(false),
+  // Only a console with an active hosted sign-in profile sets this.
+  hostedSignIn: z.boolean().default(false),
 })
 
 type ClusterConfig = z.infer<typeof clusterConfigSchema>
@@ -53,19 +57,30 @@ export function getRegion(): string {
 }
 
 // Gates the Ochre console nav group and its routes until the flag ships on.
+// A hosted session cannot send Bedrock requests, so it never sees Ochre.
 export function isOchreEnabled(): boolean {
   if (!config) {
     throw new Error("cluster config has not been loaded")
   }
 
-  return config.ochreEnabled
+  return config.ochreEnabled && getHostedSession() === null
+}
+
+// Shows the SSO choice on the login page.
+export function isHostedSignInEnabled(): boolean {
+  if (!config) {
+    throw new Error("cluster config has not been loaded")
+  }
+
+  return config.hostedSignIn
 }
 
 // Shows the Migrate from AWS area only where the node serves the migration API.
+// A hosted session cannot send migration requests, so it never sees the area.
 export function isMigrationEnabled(): boolean {
   if (!config) {
     throw new Error("cluster config has not been loaded")
   }
 
-  return config.migrationEnabled
+  return config.migrationEnabled && getHostedSession() === null
 }

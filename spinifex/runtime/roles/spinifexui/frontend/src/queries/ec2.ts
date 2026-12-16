@@ -40,6 +40,8 @@ export const ec2AvailabilityZonesQueryOptions = queryOptions({
   staleTime: 300_000,
 })
 
+export const INSTANCES_REFETCH_MS = 5000
+
 export const ec2InstancesQueryOptions = queryOptions({
   queryKey: ["ec2", "instances"],
   queryFn: async () => {
@@ -47,7 +49,7 @@ export const ec2InstancesQueryOptions = queryOptions({
 
     return await getEc2Client().send(command)
   },
-  refetchInterval: 5000,
+  refetchInterval: INSTANCES_REFETCH_MS,
 })
 
 // Fetched on request, not on mount: the log can be large and is read rarely.

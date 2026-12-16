@@ -394,7 +394,9 @@ func (s *ServiceImpl) DeleteVpcEndpointServiceConfigurations(ctx context.Context
 		for _, c := range conns {
 			if err := s.store.DeleteConnection(ctx, id, c.EndpointID); err != nil {
 				slog.WarnContext(ctx, op+": connection not removed", "serviceId", id, "endpointId", c.EndpointID, "err", err)
+				continue
 			}
+			s.dropVLAN(ctx, c)
 		}
 		s.release(ctx, accountID, rec.GatewayLoadBalancerArns, id)
 	}

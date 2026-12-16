@@ -51,7 +51,7 @@ func (s *Store) Sweep(ctx context.Context) (SweepResult, error) {
 // pending record past the grace with the claims it took.
 func (s *Store) sweepRecord(ctx context.Context, key string, res *SweepResult) error {
 	rec, rev, err := getJSON[EndpointRecord](ctx, s.kv, key)
-	// The endpoint reconciler owns a gateway load balancer endpoint's delete.
+	// The gateway load balancer endpoint reaper owns that type's delete.
 	if err != nil || rec == nil || rec.ID == "" || rec.isGWLB() {
 		return err
 	}

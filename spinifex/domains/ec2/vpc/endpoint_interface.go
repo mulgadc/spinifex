@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
@@ -94,4 +95,14 @@ func readRecord(ctx context.Context, kv jetstream.KeyValue, key string, v any) (
 		return false, fmt.Errorf("decode %s: %w", key, err)
 	}
 	return true, nil
+}
+
+// DeleteEndpointInterface deletes an endpoint's interface while it still
+// carries attachmentID, so a reused ID is never removed. An absent one is done.
+func (s *VPCServiceImpl) DeleteEndpointInterface(ctx context.Context, accountID, eniID, attachmentID string) error {
+	_, err := s.DeleteENIIf(ctx, accountID, eniID, func(r *ENIRecord) bool { return r.AttachmentId == attachmentID })
+	if err != nil && !awserrors.IsErrorCode(err, awserrors.ErrorInvalidNetworkInterfaceIDNotFound) {
+		return err
+	}
+	return nil
 }

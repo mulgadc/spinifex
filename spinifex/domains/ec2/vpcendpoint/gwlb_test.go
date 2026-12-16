@@ -65,6 +65,15 @@ func (f *fakeInterfaces) CreateEndpointInterface(_ context.Context, _, subnetID,
 	return nil
 }
 
+func (f *fakeInterfaces) DeleteEndpointInterface(_ context.Context, _, eniID, attachmentID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.created[eniID] == attachmentID {
+		delete(f.created, eniID)
+	}
+	return nil
+}
+
 func (f *fakeInterfaces) EndpointInterface(_ context.Context, _, eniID string) (*ec2vpc.EndpointInterfaceInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -332,4 +341,83 @@ func TestGWLBEndpoint_ServedToTheNode(t *testing.T) {
 	served, err = g.svc.ServedEndpoints(t.Context(), gwlbArnA)
 	require.NoError(t, err)
 	assert.Empty(t, served, "a deleting endpoint is not served")
+}
+
+func (g *gwlbFixture) reap(t *testing.T) int {
+	t.Helper()
+	n, err := g.svc.ReapGatewayLoadBalancerEndpoints(t.Context())
+	require.NoError(t, err)
+	return n
+}
+
+func (g *gwlbFixture) hasInterface(eni string) bool {
+	g.enis.mu.Lock()
+	defer g.enis.mu.Unlock()
+	_, ok := g.enis.created[eni]
+	return ok
+}
+
+// A deleted endpoint keeps its interface for the grace, so the reconciler
+// removes the child port first; then the interface, the connection with its
+// VLAN, and the record go.
+func TestGWLBEndpoint_ReaperFinishesDelete(t *testing.T) {
+	g := newGWLBFixture(t, false)
+	e := g.createGWLB(t, g.input(subnetA))
+	id, eni := aws.StringValue(e.VpcEndpointId), aws.StringValue(e.NetworkInterfaceIds[0])
+	vlan := g.connection(t, id).VLAN
+	assert.Empty(t, g.del(t, id).Unsuccessful)
+
+	g.clock.advance(gwlbDeleteGrace - time.Second)
+	assert.Zero(t, g.reap(t))
+	assert.True(t, g.hasInterface(eni), "the interface outlives the delete for the grace")
+	assert.Equal(t, "deleting", aws.StringValue(g.describe(t, id).State))
+
+	g.clock.advance(time.Second)
+	assert.Equal(t, 1, g.reap(t))
+	assert.False(t, g.hasInterface(eni))
+	assert.Nil(t, g.connection(t, id))
+	_, err := g.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{VpcEndpointIds: aws.StringSlice([]string{id})}, testAccount)
+	requireCode(t, err, awserrors.ErrorInvalidVpcEndpointIdNotFound, "")
+
+	next := aws.StringValue(g.createGWLB(t, g.input(subnetA)).VpcEndpointId)
+	assert.Equal(t, vlan, g.connection(t, next).VLAN, "the deleted endpoint's VLAN is free again")
+}
+
+// An interface that no longer carries the endpoint's connection is not the
+// reaper's to delete.
+func TestGWLBEndpoint_ReaperKeepsAReusedInterface(t *testing.T) {
+	g := newGWLBFixture(t, false)
+	e := g.createGWLB(t, g.input(subnetA))
+	id, eni := aws.StringValue(e.VpcEndpointId), aws.StringValue(e.NetworkInterfaceIds[0])
+	g.enis.mu.Lock()
+	g.enis.created[eni] = "ela-attach-other"
+	g.enis.mu.Unlock()
+	assert.Empty(t, g.del(t, id).Unsuccessful)
+	g.clock.advance(gwlbDeleteGrace)
+	g.reap(t)
+	assert.True(t, g.hasInterface(eni))
+}
+
+// A create that failed after its record is finished by the reaper, with the
+// same interface and connection a retry would write.
+func TestGWLBEndpoint_ReaperFinishesAnInterruptedCreate(t *testing.T) {
+	g := newGWLBFixture(t, false)
+	g.enis.fail = errors.New("injected interface failure")
+	_, err := g.svc.CreateVpcEndpoint(t.Context(), g.input(subnetA), testAccount)
+	require.Error(t, err)
+	g.enis.fail = nil
+	out, err := g.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{}, testAccount)
+	require.NoError(t, err)
+	require.Len(t, out.VpcEndpoints, 1)
+	id, eni := aws.StringValue(out.VpcEndpoints[0].VpcEndpointId), aws.StringValue(out.VpcEndpoints[0].NetworkInterfaceIds[0])
+	assert.Nil(t, g.connection(t, id))
+
+	assert.Zero(t, g.reap(t), "a create may still be in flight inside the grace")
+	g.clock.advance(claimGrace)
+	assert.Equal(t, 1, g.reap(t))
+	assert.True(t, g.hasInterface(eni))
+	c := g.connection(t, id)
+	require.NotNil(t, c)
+	assert.Equal(t, svc.ConnectionPending, c.State)
+	assert.Zero(t, g.reap(t), "a finished create is left alone")
 }

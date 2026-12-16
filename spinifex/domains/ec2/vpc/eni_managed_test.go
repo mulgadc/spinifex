@@ -102,4 +102,16 @@ func TestCreateEndpointInterface_PinnedAndAttached(t *testing.T) {
 	info, err = svc.EndpointInterface(context.Background(), testAccountID, "eni-0e0000000000000a2")
 	require.NoError(t, err)
 	assert.Nil(t, info)
+
+	// The delete holds only while the interface carries the attachment.
+	require.NoError(t, svc.DeleteEndpointInterface(context.Background(), testAccountID, eniID, "ela-attach-0000000000000000f"))
+	info, err = svc.EndpointInterface(context.Background(), testAccountID, eniID)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	for range 2 {
+		require.NoError(t, svc.DeleteEndpointInterface(context.Background(), testAccountID, eniID, attachID))
+	}
+	info, err = svc.EndpointInterface(context.Background(), testAccountID, eniID)
+	require.NoError(t, err)
+	assert.Nil(t, info)
 }

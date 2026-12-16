@@ -2867,6 +2867,7 @@ func (d *Daemon) startCluster() error {
 		}
 		if d.vpcEndpointService != nil {
 			reapers = append(reapers, clusterWideReaper{d.vpcEndpointService.NewSweepReaper()})
+			reapers = append(reapers, clusterWideReaper{d.vpcEndpointService.NewGWLBReaper()})
 		}
 		if d.tgwService != nil {
 			reapers = append(reapers, clusterWideReaper{d.tgwService.NewSweepReaper()})

@@ -37,6 +37,7 @@ type GatewayServices interface {
 	VisibleServices(ctx context.Context, accountID string) ([]*ec2.ServiceDetail, error)
 	LoadBalancerConnections(ctx context.Context, lbArn string) ([]*svc.ConnectionRecord, error)
 	MarkConnectionAvailable(ctx context.Context, serviceID, endpointID string) error
+	Disconnect(ctx context.Context, serviceID, endpointID string) error
 }
 
 // EndpointInterfaces places and creates the interface of an endpoint.
@@ -47,6 +48,8 @@ type EndpointInterfaces interface {
 	CreateEndpointInterface(ctx context.Context, accountID, subnetID, eniID, endpointID, attachmentID string) error
 	// EndpointInterface returns the interface and its subnet's CIDR, or nil when absent.
 	EndpointInterface(ctx context.Context, accountID, eniID string) (*ec2vpc.EndpointInterfaceInfo, error)
+	// DeleteEndpointInterface deletes the interface while it carries attachmentID.
+	DeleteEndpointInterface(ctx context.Context, accountID, eniID, attachmentID string) error
 }
 
 // EndpointRoutes reports whether a route names an endpoint.
@@ -327,7 +330,7 @@ func (s *ServiceImpl) deleteOne(ctx context.Context, accountID, id string) (bool
 }
 
 // removeGWLB records the delete of a gateway load balancer endpoint. The
-// endpoint reconciler removes its port, interface and connection.
+// reaper removes its interface and connection once its port is gone.
 func (s *ServiceImpl) removeGWLB(ctx context.Context, accountID, id string) (bool, error) {
 	for range moveAttempts {
 		rec, rev, err := s.load(ctx, accountID, id)

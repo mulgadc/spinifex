@@ -49,6 +49,7 @@ type hostEnv struct {
 	mount         func(source, target, fstype string, flags uintptr, data string) error
 	unmount       func(target string, flags int) error
 	chown         func(path string, uid, gid int) error
+	writeCgroup   func(path, value string) error
 	spawnNSHolder func(base uint32) (pid int, stop func(), err error)
 	charDevice    func(path string) (major, minor int64, err error)
 }
@@ -71,6 +72,7 @@ func hostOS() hostEnv {
 		mount:            unix.Mount,
 		unmount:          unix.Unmount,
 		chown:            os.Chown,
+		writeCgroup:      func(path, value string) error { return os.WriteFile(path, []byte(value), 0) },
 		spawnNSHolder:    spawnNSHolder,
 		charDevice:       charDevice,
 	}
@@ -430,13 +432,22 @@ func (h hostEnv) probePartition(dev string, sectors int64) partition {
 	return p
 }
 
+// guestControllers are the cgroup controllers a guest needs for its limits.
+const guestControllers = "+cpuset +cpu +memory +pids +io"
+
 // delegateCgroup creates the guest's cgroup and gives it to the guest root,
 // so systemd in the guest can manage its own subtree.
 func (h hostEnv) delegateCgroup(dir string, base uint32) error {
 	if err := os.MkdirAll(h.cgroupParent, 0o755); err != nil { //nolint:gosec // cgroupfs directory mode
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(h.cgroupParent, "cgroup.subtree_control"), []byte("+cpuset +cpu +memory +pids +io"), 0); err != nil {
+	// A cgroup can enable only the controllers its parent enables, and systemd
+	// enables cpuset and io at the root only when a unit needs them.
+	root := filepath.Dir(h.cgroupParent)
+	if err := h.writeCgroup(filepath.Join(root, "cgroup.subtree_control"), guestControllers); err != nil {
+		return fmt.Errorf("enable guest cgroup controllers at %s: %w", root, err)
+	}
+	if err := h.writeCgroup(filepath.Join(h.cgroupParent, "cgroup.subtree_control"), guestControllers); err != nil {
 		return fmt.Errorf("enable guest cgroup controllers: %w", err)
 	}
 	if err := os.Mkdir(dir, 0o755); err != nil { //nolint:gosec // cgroupfs directory mode

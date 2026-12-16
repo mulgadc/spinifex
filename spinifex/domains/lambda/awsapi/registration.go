@@ -22,6 +22,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/rest"
 )
 
 // ServiceName is the SigV4 credential-scope service Lambda clients sign for.
@@ -60,21 +61,33 @@ type Deps struct {
 	// Sources reads a queue as a function's execution role; nil refuses
 	// CreateEventSourceMapping.
 	Sources SourceChecker
+	// Versions publishes and lists numbered versions; nil leaves PublishVersion
+	// unrouted and lists only $LATEST.
+	Versions VersionOwner
 }
 
 // NewRegistration returns the Lambda REST-JSON registration.
 func NewRegistration(deps Deps) dispatch.Registration {
 	return dispatch.Registration{
 		Service:       ServiceName,
-		ResolveAction: resolveAction,
+		ResolveAction: deps.resolveAction,
 		Dispatch:      deps.dispatch,
 		Errors:        dispatch.ErrorEnvelopeRESTJSON,
-		Inventory:     dispatch.Inventory{Registered: router.Actions()},
+		Inventory:     dispatch.Inventory{Registered: deps.router().Actions()},
 	}
 }
 
-func resolveAction(r *http.Request) string {
-	action, _, _, _ := router.Lookup(r.Method, r.URL.EscapedPath())
+// router is the route table for the composed capabilities; ingress and serve
+// both resolve through it.
+func (d Deps) router() *rest.Router[routeHandler] {
+	if d.Versions != nil {
+		return versionRouter
+	}
+	return router
+}
+
+func (d Deps) resolveAction(r *http.Request) string {
+	action, _, _, _ := d.router().Lookup(r.Method, r.URL.EscapedPath())
 	return action
 }
 
@@ -113,7 +126,7 @@ func qualifiedFunctionARN(region, accountID, name, qualifier string) string {
 // serve resolves the route, authorizes the request, then runs the action.
 func (d Deps) serve(w http.ResponseWriter, inv dispatch.Invocation) error {
 	r := inv.Request
-	action, params, handler, ok := router.Lookup(r.Method, r.URL.EscapedPath())
+	action, params, handler, ok := d.router().Lookup(r.Method, r.URL.EscapedPath())
 	if !ok {
 		return errors.New(awserrors.ErrorInvalidAction)
 	}
@@ -146,7 +159,7 @@ func (d Deps) serve(w http.ResponseWriter, inv dispatch.Invocation) error {
 		if name, q, err := resolveTarget(c, ""); err == nil {
 			resource = qualifiedFunctionARN(inv.Region, inv.AccountID, name, q)
 		}
-	case "UpdateFunctionCode":
+	case "UpdateFunctionCode", "PublishVersion":
 		if name, _, err := resolveFunctionName(inv.Region, inv.AccountID, params[0]); err == nil {
 			resource = functionARN(inv.Region, inv.AccountID, name)
 		}

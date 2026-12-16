@@ -32,6 +32,7 @@ type lossyKV struct {
 	mu           sync.Mutex
 	lose         map[string]bool
 	beforeDelete func(key string)
+	beforeUpdate func(key string)
 }
 
 func (f *lossyKV) lost(key string) bool {
@@ -62,6 +63,13 @@ func (f *lossyKV) Create(ctx context.Context, key string, value []byte, opts ...
 }
 
 func (f *lossyKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
+	f.mu.Lock()
+	hook := f.beforeUpdate
+	f.beforeUpdate = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
 	rev, err := f.KeyValue.Update(ctx, key, value, last)
 	if err == nil && f.lost(key) {
 		return 0, errLostReply
@@ -378,6 +386,7 @@ func TestPublish_ConcurrentPublishersAcceptOneVersion(t *testing.T) {
 			continue
 		}
 		testutil.RequireAWSCode(t, errs[i], awserrors.ErrorResourceConflictException)
+		assert.ErrorIs(t, errs[i], ErrRevisionConflict)
 	}
 	assert.Equal(t, 1, won)
 	head := mustGet(t, svc, "hello").Record
@@ -416,6 +425,7 @@ func TestPublish_RefusesStalePreconditions(t *testing.T) {
 	for name, tc := range cases {
 		_, err := svc.PublishVersion(t.Context(), tc.req(), testAccount)
 		testutil.RequireAWSCode(t, err, tc.code)
+		assert.Equal(t, name == "revision", errors.Is(err, ErrRevisionConflict), "%s: only a revision check marks the cause", name)
 		assert.Equal(t, got.Revision, mustGet(t, svc, "hello").Revision, name)
 	}
 	ok := publishReq(got)
@@ -632,4 +642,41 @@ func TestPublish_RecreatedNameRefusesAMalformedFloor(t *testing.T) {
 		[]byte(`{"formatVersion":1,"accountId":"`+testAccount+`","region":"`+testRegion+`","functionName":"hello","floor":0}`))
 	require.NoError(t, err)
 	assert.Equal(t, uint64(1), mustPublish(t, svc, publishReq(mustServe(t, svc))).Version.Version, "an explicit zero floor is valid")
+}
+
+func TestPublish_FailedSwapMarksARevisionConflict(t *testing.T) {
+	t.Parallel()
+	svc, _ := newVersionService(t)
+	got := mustServe(t, svc)
+	records, _ := faults(t, svc)
+	records.beforeUpdate = func(string) {
+		reconfigure(t, svc, got, func(c *Configuration) { c.Timeout = 9 })
+	}
+
+	_, err := svc.PublishVersion(t.Context(), publishReq(got), testAccount)
+	testutil.RequireAWSCode(t, err, awserrors.ErrorResourceConflictException)
+	require.ErrorIs(t, err, ErrRevisionConflict)
+	assert.Nil(t, mustGet(t, svc, "hello").Record.Published)
+}
+
+func TestPublish_RefusesARecordStoredUnderAnotherKey(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(r *Record){
+		"account": func(r *Record) { r.AccountID = "000000000009" },
+		"region":  func(r *Record) { r.Region = "us-west-2" },
+		"name":    func(r *Record) { r.FunctionName = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			svc, _ := newVersionService(t)
+			rec := mustServe(t, svc).Record
+			change(&rec)
+			putRaw(t, svc, "hello", rec)
+			req := publishReq(mustGet(t, svc, "hello"))
+			req.FunctionName = "hello"
+			_, err := svc.PublishVersion(t.Context(), req, testAccount)
+			testutil.RequireAWSCode(t, err, awserrors.ErrorServiceException)
+			assert.Nil(t, mustGet(t, svc, "hello").Record.Published)
+		})
+	}
 }

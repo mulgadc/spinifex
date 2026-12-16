@@ -124,13 +124,25 @@ func (d Deps) getFunctionCodeSigningConfig(ctx context.Context, c *call) (reply,
 	return reply{Status: http.StatusOK, Body: noCodeSigning}, nil
 }
 
-// listVersionsByFunction implements ListVersionsByFunction while $LATEST is
-// the only version. Paging is refused rather than guessed at.
+// listVersionsByFunction implements ListVersionsByFunction. Without a version
+// owner, or for an explicit $LATEST, $LATEST is the only version and paging is
+// refused rather than guessed at.
 func (d Deps) listVersionsByFunction(ctx context.Context, c *call) (reply, error) {
+	maxItems := function.MaxVersionPage
 	if raw, ok := c.Query["MaxItems"]; ok {
 		n, err := strconv.Atoi(raw[0])
 		if err != nil || n < 1 || n > maxListItems {
 			return reply{}, invalid("MaxItems must be between 1 and %d", maxListItems)
+		}
+		maxItems = n
+	}
+	if d.Versions != nil {
+		name, q, err := resolveTarget(c, "")
+		if err != nil {
+			return reply{}, err
+		}
+		if q == "" {
+			return d.listNumberedVersions(ctx, c, name, maxItems)
 		}
 	}
 	if c.Query.Has("Marker") {

@@ -76,6 +76,18 @@ func conflict(format string, args ...any) error {
 	return awserrors.Errorf(awserrors.ErrorResourceConflictException, format, args...)
 }
 
+// ErrRevisionConflict marks a ResourceConflict confirmed by a revision check
+// or a failed compare-and-swap, never by a state check.
+var ErrRevisionConflict = errors.New("lambda: function revision changed")
+
+type revisionConflict struct{ error }
+
+func (e revisionConflict) Unwrap() []error { return []error{e.error, ErrRevisionConflict} }
+
+func revisionConflictf(format string, args ...any) error {
+	return revisionConflict{conflict(format, args...)}
+}
+
 func decode(data []byte) (Record, error) {
 	var rec Record
 	if err := json.Unmarshal(data, &rec); err != nil {

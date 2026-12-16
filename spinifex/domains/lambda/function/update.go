@@ -21,7 +21,7 @@ func readServing(ctx context.Context, kv jetstream.KeyValue, region, name, funct
 		return Record{}, fmt.Errorf("lambda: get function record: %w", err)
 	}
 	if entry.Revision() != revision {
-		return Record{}, conflict("Function was modified by another request: %s", name)
+		return Record{}, revisionConflictf("Function was modified by another request: %s", name)
 	}
 	rec, err := decode(entry.Value())
 	if err != nil {

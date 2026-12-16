@@ -188,6 +188,9 @@ func (s *MetaService) PublishVersion(ctx context.Context, req *PublishVersionReq
 	if err != nil {
 		return nil, err
 	}
+	if !rec.identifies(accountID, req.Region, req.FunctionName) {
+		return nil, historyFault("function record does not match its key")
+	}
 	if req.CodeSHA256 != "" && req.CodeSHA256 != rec.Code.SHA256 {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValueException,
 			"CodeSHA256 (%s) is different from current CodeSHA256 in $LATEST. Please try again with the CodeSHA256 in $LATEST.", req.CodeSHA256)
@@ -243,11 +246,16 @@ func (s *MetaService) PublishVersion(ctx context.Context, req *PublishVersionReq
 	rev, err := kv.Update(ctx, KVFunctionKey(req.Region, req.FunctionName), data, req.Revision)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyExists) {
-			return nil, conflict("Function was modified by another request: %s", req.FunctionName)
+			return nil, revisionConflictf("Function was modified by another request: %s", req.FunctionName)
 		}
 		return nil, fmt.Errorf("lambda: publish function version: %w", err)
 	}
 	return &PublishVersionResponse{Version: v, Revision: rev, Created: true}, nil
+}
+
+// identifies reports whether rec is the record of this account, Region and name.
+func (rec *Record) identifies(accountID, region, name string) bool {
+	return rec.AccountID == accountID && rec.Region == region && rec.FunctionName == name
 }
 
 // unchanged reports whether $LATEST still holds head's configuration and

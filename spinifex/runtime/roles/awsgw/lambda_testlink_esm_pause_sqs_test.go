@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
+	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/lambda"
 	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/aws/aws-sdk-go/service/sts"
@@ -358,4 +359,75 @@ func TestESM_SignedPauseAndResumeThroughTheGateway(t *testing.T) {
 	deletes, _ = s.tap.deletes()
 	require.Len(t, ds, 1)
 	require.Len(t, deletes, 1)
+}
+
+// The execution role may not delete messages. SQS refuses each receipt
+// delete before the relay admits it, so the handled message is delivered
+// again, and a signed pause still completes.
+func TestESM_DeniedReceiptDeleteRedeliversAndPauses(t *testing.T) {
+	ctx := t.Context()
+	s := newE2EStack(t)
+	_, err := s.iam.PutRolePolicy(e2eAccount, &iam.PutRolePolicyInput{
+		RoleName: aws.String("fn-exec"), PolicyName: aws.String("no-delete"),
+		PolicyDocument: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"sqs:DeleteMessage","Resource":"*"}]}`),
+	})
+	require.NoError(t, err)
+	inner, err := s.runtime.store(ctx)
+	require.NoError(t, err)
+	passes := &e2ePasses{esmStore: inner}
+	s.runtime.store = func(context.Context) (esmStore, error) { return passes, nil }
+	_, _, workerJS := testutil.StartTestJetStream(t)
+	startE2EWorker(t, s.relay, workerJS)
+
+	producer := e2eClient(s.tap, s.endpoint, s.cred)
+	fns := e2eLambda(s.tap, s.endpoint, s.cred)
+	url := s.createQueue(t, producer, "in")
+	sent, err := producer.SendMessageWithContext(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(url), MessageBody: aws.String("denied-3b8e")})
+	require.NoError(t, err)
+	sentID := aws.StringValue(sent.MessageId)
+	s.start(t)
+	awaitEvent(t, "the startup inventory", &passes.change, passes.inventoried)
+
+	created, err := fns.CreateEventSourceMappingWithContext(ctx, &lambda.CreateEventSourceMappingInput{
+		FunctionName: aws.String("f"), EventSourceArn: aws.String(esmQueueARN), BatchSize: aws.Int64(1),
+	})
+	require.NoError(t, err)
+	uuid := aws.StringValue(created.UUID)
+	awaitEvent(t, "a delivery after the refused delete", &passes.change, func() bool {
+		ds, _ := s.guest.deliveries()
+		return len(ds) >= 2
+	})
+
+	ds, bad := s.guest.deliveries()
+	require.NoError(t, bad)
+	require.Equal(t, sentID, ds[0].MessageID)
+	require.Equal(t, sentID, ds[1].MessageID)
+	require.NotEqual(t, ds[0].ReceiptHandle, ds[1].ReceiptHandle, "a redelivery carries a fresh receipt")
+	deletes, bad := s.tap.deletes()
+	require.NoError(t, bad)
+	require.NotEmpty(t, deletes)
+	for _, del := range deletes {
+		require.NotEqual(t, http.StatusOK, del.status, "SQS refuses the receipt delete")
+		require.Empty(t, del.out.Successful)
+	}
+
+	paused, err := fns.UpdateEventSourceMappingWithContext(ctx, &lambda.UpdateEventSourceMappingInput{
+		UUID: aws.String(uuid), Enabled: aws.Bool(false),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "Disabling", aws.StringValue(paused.State))
+	awaitEvent(t, "Disabled", &passes.change, func() bool {
+		got, err := fns.GetEventSourceMappingWithContext(ctx, &lambda.GetEventSourceMappingInput{UUID: aws.String(uuid)})
+		return err == nil && aws.StringValue(got.State) == "Disabled"
+	})
+
+	_, err = fns.DeleteEventSourceMappingWithContext(ctx, &lambda.DeleteEventSourceMappingInput{UUID: aws.String(uuid)})
+	require.NoError(t, err)
+	awaitEvent(t, "the mapping removed", &passes.change, func() bool {
+		_, err := fns.GetEventSourceMappingWithContext(ctx, &lambda.GetEventSourceMappingInput{UUID: aws.String(uuid)})
+		aerr, ok := errors.AsType[awserr.Error](err)
+		return ok && aerr.Code() == lambda.ErrCodeResourceNotFoundException
+	})
+	_, err = producer.DeleteQueueWithContext(ctx, &sqs.DeleteQueueInput{QueueUrl: aws.String(url)})
+	require.NoError(t, err)
 }

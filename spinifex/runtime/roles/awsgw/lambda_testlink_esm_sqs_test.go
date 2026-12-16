@@ -214,6 +214,7 @@ type e2eStack struct {
 	guest    *e2eGuest
 	deps     awsapi.Deps
 	rec      function.Record
+	iam      *iamdomain.IAMServiceImpl
 	// cred signs as the producer, which may call every SQS and Lambda action.
 	cred *credentials.Credentials
 }
@@ -285,7 +286,7 @@ func newE2EStack(t *testing.T) *e2eStack {
 	require.NoError(t, err)
 	gw.DisableLogging = true
 	return &e2eStack{relay: relay, tap: &e2eTap{h: gw.SetupRoutes()}, endpoint: sqsEndpoint(host, port),
-		store: store, runtime: r, guest: guest, deps: deps, rec: rec,
+		store: store, runtime: r, guest: guest, deps: deps, rec: rec, iam: iamSvc,
 		cred: credentials.NewStaticCredentials(aws.StringValue(key.AccessKey.AccessKeyId), aws.StringValue(key.AccessKey.SecretAccessKey), "")}
 }
 

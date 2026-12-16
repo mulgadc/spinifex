@@ -28,6 +28,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/message"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -344,26 +345,113 @@ func TestESM_LostRelayCompletionKeepsDisabling(t *testing.T) {
 	require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
 }
 
-// A receipt delete whose outcome is unknown keeps the mapping Disabling.
-func TestESM_UncertainReceiptDeleteKeepsDisabling(t *testing.T) {
-	deleted := make(chan struct{})
-	q := &esmQueue{pending: []*sqs.Message{msg("1", "hello")}, deleteErr: errors.New("connection reset")}
-	q.onDelete = func() { close(deleted) }
-	r, store, _ := newTestESM(t, q, &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"}})
+// pauseAtDelete runs one received message to its receipt delete, which the
+// test takes, and pauses the mapping while that delete is outstanding.
+func pauseAtDelete(t *testing.T, rl *relay.Relay, id string) (*esmRuntime, *eventsource.Store, map[string]*esmWorker, relay.Work) {
+	t.Helper()
+	r, store := newRelayESM(t, rl, &esmInvokes{result: awsapi.SyncResult{ExecutedVersion: "$LATEST"}})
 	ctx := t.Context()
 	workers := map[string]*esmWorker{}
 	r.reconcile(ctx, workers)
-	require.NoError(t, store.Create(ctx, formatMapping("u5", eventsource.FormatVersion)))
+	require.NoError(t, store.Create(ctx, formatMapping(id, eventsource.FormatVersion)))
 	r.reconcile(ctx, workers)
-	w := workers["u5"]
-	<-deleted
-	setState(t, store, "u5", eventsource.StateDisabling)
+	require.Equal(t, relay.Delivered, complete(t, rl, takeWork(t, rl), receivedOutput(t, "m1")))
+	del := takeWork(t, rl)
+	require.Equal(t, relay.OpDeleteMessage, del.Op)
+	setState(t, store, id, eventsource.StateDisabling)
 	r.reconcile(ctx, workers)
+	return r, store, workers, del
+}
+
+// A receipt delete result from the SQS worker settles the work. A result
+// that leaves the receipt's state unknown keeps the mapping Disabling; an
+// acknowledgement or an owner refusal lets it become Disabled.
+func TestESM_DeleteResultDecidesTheStop(t *testing.T) {
+	cases := []struct {
+		name string
+		res  relay.Result
+		want string
+	}{
+		{name: "acknowledged", res: relay.Result{Output: json.RawMessage("{}")}, want: eventsource.StateDisabled},
+		{name: "receipt refused", res: relay.Result{Error: &relay.WireError{Kind: "message.ReceiptInvalid"}}, want: eventsource.StateDisabled},
+		{name: "owner unavailable", res: relay.Result{Error: &relay.WireError{Kind: "message.Unavailable"}}, want: eventsource.StateDisabling},
+		{name: "worker fault", res: relay.Result{Error: &relay.WireError{Kind: "fault"}}, want: eventsource.StateDisabling},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rl := &relay.Relay{PollerStale: time.Hour}
+			r, store, workers, del := pauseAtDelete(t, rl, "u5")
+			w := workers["u5"]
+			out, err := rl.Complete(sqsWorker, del.ID, tc.res)
+			require.NoError(t, err)
+			require.Equal(t, relay.Delivered, out)
+			joinWorker(t, w)
+			for range 2 {
+				r.reconcile(t.Context(), workers)
+			}
+			m := mappingState(t, store, "u5")
+			require.Equal(t, tc.want, m.State)
+			if tc.want == eventsource.StateDisabling {
+				require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
+			} else {
+				require.Equal(t, eventsource.ReasonUserInitiated, m.StateTransitionReason)
+			}
+		})
+	}
+}
+
+// A receipt delete whose caller timed out holds the stop until the SQS
+// worker posts its result. A late acknowledgement completes the stop.
+func TestESM_LateDeleteSuccessCompletesThePause(t *testing.T) {
+	rl := &relay.Relay{PollerStale: time.Hour, CallLimit: 200 * time.Millisecond}
+	r, store, workers, del := pauseAtDelete(t, rl, "u8")
+	ctx := t.Context()
+	w := workers["u8"]
 	joinWorker(t, w)
 	r.reconcile(ctx, workers)
-	m := mappingState(t, store, "u5")
-	require.Equal(t, eventsource.StateDisabling, m.State)
+	m := mappingState(t, store, "u8")
+	require.Equal(t, eventsource.StateDisabling, m.State, "the timed-out delete has no result yet")
 	require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason)
+
+	require.Equal(t, relay.CallerGone, complete(t, rl, del, "{}"))
+	r.reconcile(ctx, workers)
+	m = mappingState(t, store, "u8")
+	require.Equal(t, eventsource.StateDisabled, m.State)
+	require.Equal(t, eventsource.ReasonUserInitiated, m.StateTransitionReason)
+}
+
+// visibleQueue answers the source check's queue read.
+type visibleQueue struct{ *esmQueue }
+
+func (visibleQueue) GetQueueAttributesWithContext(aws.Context, *sqs.GetQueueAttributesInput, ...request.Option) (*sqs.GetQueueAttributesOutput, error) {
+	return &sqs.GetQueueAttributesOutput{Attributes: map[string]*string{sqs.QueueAttributeNameVisibilityTimeout: aws.String("30")}}, nil
+}
+
+// The source check of a create or update is unavailable until the first
+// inventory is captured, and it does not wait for that inventory.
+func TestESM_SourceCheckWaitsForTheStartupInventory(t *testing.T) {
+	r, store, sessions := newTestESM(t, &esmQueue{}, &esmInvokes{})
+	r.queue = func(*credentials.Credentials) sqsiface.SQSAPI { return visibleQueue{&esmQueue{}} }
+	faults := withFaults(r, store)
+	faults.fault(func(f *faultStore) { f.listErr = errLostReply })
+	rec, _, err := esmMeta{}.Get(t.Context(), "123456789012", "ap-southeast-2", "f")
+	require.NoError(t, err)
+	workers := map[string]*esmWorker{}
+	r.reconcile(t.Context(), workers)
+
+	_, err = r.QueueVisibilityTimeout(t.Context(), rec, esmQueueARN)
+	code, ok := awserrors.ResolveErrorCode(err)
+	require.True(t, ok, "err %v", err)
+	require.Equal(t, awserrors.ErrorServiceException, code)
+	sessions.mu.Lock()
+	require.Zero(t, sessions.issued, "no session is issued before the inventory")
+	sessions.mu.Unlock()
+
+	faults.fault(func(f *faultStore) { f.listErr = nil })
+	r.reconcile(t.Context(), workers)
+	v, err := r.QueueVisibilityTimeout(t.Context(), rec, esmQueueARN)
+	require.NoError(t, err)
+	require.Equal(t, int64(30), v)
 }
 
 // Mappings that were Enabled or Disabling when the gateway started may have
@@ -540,6 +628,7 @@ type faultStore struct {
 	*eventsource.Store
 	mu         sync.Mutex
 	omit       string
+	listErr    error
 	getErr     error
 	lostUpdate bool
 	lostRemove bool
@@ -557,6 +646,9 @@ func (f *faultStore) List(ctx context.Context) ([]eventsource.Entry, error) {
 	entries, err := f.Store.List(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	kept := entries[:0]
 	for _, e := range entries {
 		if e.Mapping.UUID != f.omit {

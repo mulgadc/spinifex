@@ -202,3 +202,69 @@ func TestTracker_TakenExpiryIsLost(t *testing.T) {
 		t.Fatal("expired taken work is settled")
 	}
 }
+
+// A taker's delete result settles the work in every case. Only a result that
+// does not prove the receipt's state, including a late one, marks it uncertain.
+func TestTracker_DeleteResultUncertainty(t *testing.T) {
+	cases := []struct {
+		name      string
+		res       Result
+		late      bool
+		uncertain bool
+	}{
+		{name: "acknowledged", res: Result{Output: []byte("{}")}},
+		{name: "acknowledged after the caller left", res: Result{Output: []byte("{}")}, late: true},
+		{name: "receipt refused", res: Result{Error: &WireError{Kind: "message.ReceiptInvalid"}}},
+		{name: "queue gone", res: Result{Error: &WireError{Kind: "message.QueueDoesNotExist"}}},
+		{name: "owner unavailable", res: Result{Error: &WireError{Kind: "message.Unavailable"}}, uncertain: true},
+		{name: "owner unavailable after the caller left", res: Result{Error: &WireError{Kind: "message.Unavailable"}}, late: true, uncertain: true},
+		{name: "worker fault", res: Result{Error: &WireError{Kind: "fault"}}, uncertain: true},
+		{name: "unexpected output", res: Result{Output: []byte("[]")}, uncertain: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Relay{}
+			present(r)
+			tr := NewTracker()
+			ctx, cancel := context.WithCancel(WithTracker(context.Background(), tr))
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- r.Delete(ctx, message.DeleteInput{Account: "123456789012", Region: "ap-southeast-2", Queue: "orders", ReceiptHandle: "rh-1"})
+			}()
+			w := takeOne(t, r, worker)
+			if tc.late {
+				cancel()
+				<-done
+			}
+			if _, err := r.Complete(worker, w.ID, tc.res); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.late {
+				<-done
+			}
+			if !tr.Settled() {
+				t.Fatal("the taker's result did not settle the delete")
+			}
+			if tr.Uncertain() != tc.uncertain {
+				t.Fatalf("uncertain = %v, want %v", tr.Uncertain(), tc.uncertain)
+			}
+		})
+	}
+}
+
+// A receive error from its taker never marks the tracker uncertain.
+func TestTracker_ReceiveErrorIsNotUncertain(t *testing.T) {
+	r := &Relay{}
+	present(r)
+	tr := NewTracker()
+	done := receive(context.Background(), r, tr)
+	w := takeOne(t, r, worker)
+	if _, err := r.Complete(worker, w.ID, Result{Error: &WireError{Kind: "message.Unavailable"}}); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if !tr.Settled() || tr.Uncertain() {
+		t.Fatalf("settled = %v, uncertain = %v", tr.Settled(), tr.Uncertain())
+	}
+}

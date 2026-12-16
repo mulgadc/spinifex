@@ -91,6 +91,8 @@ type esmRuntime struct {
 	// inherited holds the mappings that were Enabled or Disabling at the first
 	// reconcile; an earlier process may still have work for them.
 	inherited map[string]bool
+	// ready is set once that first inventory is captured.
+	ready atomic.Bool
 }
 
 func newESMRuntime(open func(ctx context.Context) (*eventsource.Store, error), sessions lambdaEnvironmentRoleIssuer, region string) *esmRuntime {
@@ -245,6 +247,10 @@ func (r *esmRuntime) queueURL(queueARN string) (string, error) {
 // QueueVisibilityTimeout reads the queue as the function's execution role
 // with a short-lived session it revokes before returning.
 func (r *esmRuntime) QueueVisibilityTimeout(ctx context.Context, rec function.Record, queueARN string) (int64, error) {
+	// A write before the startup inventory could hide earlier work from it.
+	if !r.ready.Load() {
+		return 0, awserrors.Errorf(awserrors.ErrorServiceException, "Event source mappings are starting. Try the request again.")
+	}
 	s, err := r.issue(ctx, rec)
 	if err != nil {
 		if code, ok := awserrors.ResolveErrorCode(err); ok && code == awserrors.ErrorAccessDenied {
@@ -300,8 +306,6 @@ type esmWorker struct {
 type esmControl struct {
 	// track follows the worker's relayed receive and delete calls.
 	track *relay.Tracker
-	// doubt is set when a receipt delete may or may not have taken effect.
-	doubt atomic.Bool
 	pause chan struct{}
 	once  sync.Once
 }
@@ -382,13 +386,6 @@ func (w *esmWorker) joined() bool {
 	}
 }
 
-// markDoubt records an uncertain receipt delete on the worker running ctx.
-func markDoubt(ctx context.Context) {
-	if c := controlOf(ctx); c != nil {
-		c.doubt.Store(true)
-	}
-}
-
 func (r *esmRuntime) startWorker(ctx context.Context, m eventsource.Mapping) *esmWorker {
 	ctl := &esmControl{track: relay.NewTracker(), pause: make(chan struct{})}
 	w := &esmWorker{done: make(chan struct{}), ctl: ctl}
@@ -445,6 +442,7 @@ func (r *esmRuntime) reconcile(ctx context.Context, workers map[string]*esmWorke
 				r.inherited[e.Mapping.UUID] = true
 			}
 		}
+		r.ready.Store(true)
 	}
 	seen := map[string]bool{}
 	for _, e := range entries {
@@ -503,7 +501,7 @@ func (r *esmRuntime) finishDisable(ctx context.Context, store esmStore, m events
 			return
 		}
 	}
-	if r.inherited[m.UUID] || w != nil && (!w.ctl.track.Settled() || w.ctl.doubt.Load()) {
+	if r.inherited[m.UUID] || w != nil && (!w.ctl.track.Settled() || w.ctl.track.Uncertain()) {
 		r.holdDisabling(ctx, store, m.UUID)
 		return
 	}
@@ -782,14 +780,8 @@ func (r *esmRuntime) process(ctx context.Context, m eventsource.Mapping, client 
 		out, err := q.DeleteMessageBatchWithContext(dctx, &sqs.DeleteMessageBatchInput{QueueUrl: aws.String(url), Entries: entries})
 		cancel()
 		if err != nil {
-			markDoubt(ctx)
 			slog.Warn("Lambda event source: processed messages not deleted; they will be delivered again", "uuid", m.UUID, "err", err)
 		} else if len(out.Failed) > 0 {
-			for _, f := range out.Failed {
-				if !aws.BoolValue(f.SenderFault) {
-					markDoubt(ctx)
-				}
-			}
 			slog.Warn("Lambda event source: some processed messages not deleted", "uuid", m.UUID, "failed", len(out.Failed))
 		}
 	}

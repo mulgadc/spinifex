@@ -309,7 +309,7 @@ func (r *Relay) Complete(taker Taker, id string, res Result) (Outcome, error) {
 		return 0, ErrNotTaker
 	}
 	r.drop(id)
-	it.release(true)
+	it.finish(res)
 	if it.gone {
 		return CallerGone, nil
 	}

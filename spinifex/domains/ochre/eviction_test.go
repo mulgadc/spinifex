@@ -246,3 +246,45 @@ func pinEndpoint(t *testing.T, s *Service, modelID string) {
 	_, casErr := s.store.CompareAndSet(t.Context(), key, &rec, rev)
 	require.NoError(t, casErr)
 }
+
+// A capacity Ensure for another model, with no headroom and an aged READY
+// candidate, returns its refusal and keeps the candidate and every child.
+func TestEnsure_CapacityWithoutDecisionKeepsServingBundle(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	s, _ := newTestService(t, h, 200, exhaustedGPU())
+	const other = "other.model-v1:0"
+	readyAt := time.Now().UTC().Add(-time.Hour)
+	victim := EndpointRecord{
+		AccountID: awsidentifiers.GlobalAccountID, ModelID: other, State: StateReady, NodeID: s.deps.NodeID,
+		InstanceID: "i-other", ENIID: "eni-other", PrivateIP: "10.244.1.9", BaseURL: "http://10.244.1.9:8000",
+		WeightsVolumeID: "vol-other",
+		Members:         map[string]MemberEndpoint{other: {Port: 8000, WeightsVolumeID: "vol-other"}},
+		CreatedAt:       readyAt.Add(-time.Minute), ReadyAt: readyAt, LastActiveAt: readyAt, Generation: 2,
+	}
+	key := EndpointKey(awsidentifiers.GlobalAccountID, other)
+	_, err := s.store.Create(t.Context(), key, &victim)
+	require.NoError(t, err)
+
+	_, err = s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	s.WaitLaunches()
+	t.Logf("ensure err: %v (code %s)", err, awserrors.ValidErrorCodeFromError(err))
+	if assert.Error(t, err, "no headroom means a refusal") {
+		assert.Equal(t, awserrors.ErrorModelNotReadyException, awserrors.ValidErrorCodeFromError(err))
+	}
+
+	got, found, gerr := s.store.get(t.Context(), key)
+	require.NoError(t, gerr)
+	t.Logf("victim after: found=%v state=%s instance=%s eni=%s weights=%v", found, got.State, got.InstanceID, got.ENIID, weightsIDs(got))
+	if assert.True(t, found, "the candidate record is kept") {
+		assert.Equal(t, StateReady, got.State)
+		assert.Equal(t, victim.InstanceID, got.InstanceID)
+		assert.Equal(t, victim.ENIID, got.ENIID)
+		assert.Equal(t, "vol-other", got.Members[other].WeightsVolumeID)
+	}
+	assertNoChildEffects(t, h, "i-other", "eni-other", []string{"vol-other"})
+	_, claimed, cerr := s.store.get(t.Context(), resolveKey(awsidentifiers.GlobalAccountID, testModelID))
+	require.NoError(t, cerr)
+	assert.False(t, claimed, "the refused model holds no claim")
+	assert.Zero(t, h.launcher.launchCount.Load(), "no replacement launch")
+}

@@ -7,6 +7,7 @@ import (
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -595,4 +596,66 @@ func TestReaper_LosingTheLeaseStopsReclaimUntilReElection(t *testing.T) {
 	require.NoError(t, syncKV.Delete(t.Context(), KeyReaper))
 	require.Eventually(t, func() bool { _, found := f.current(t); return !found }, 5*time.Second, 5*time.Millisecond,
 		"re-elected, the reaper reclaims the idle endpoint")
+}
+
+// childEffects snapshots every destructive call the fakes saw.
+func childEffects(h *launchHarness) (terminated, eniDetached, eniDeleted, volDeleted []string) {
+	h.vpc.mu.Lock()
+	eniDetached, eniDeleted = slices.Clone(h.vpc.detached), slices.Clone(h.vpc.deleted)
+	h.vpc.mu.Unlock()
+	h.volumes.mu.Lock()
+	volDeleted = slices.Clone(h.volumes.deleted)
+	h.volumes.mu.Unlock()
+	return h.launcher.terminations(), eniDetached, eniDeleted, volDeleted
+}
+
+func assertNoChildEffects(t *testing.T, h *launchHarness, inst, eni string, vols []string) {
+	t.Helper()
+	terminated, detached, deleted, volDeleted := childEffects(h)
+	t.Logf("effects: terminated=%v eniDetached=%v eniDeleted=%v volumesDeleted=%v", terminated, detached, deleted, volDeleted)
+	assert.NotContains(t, terminated, inst, "the existing VM is kept")
+	assert.NotContains(t, detached, eni, "the existing ENI stays attached")
+	assert.NotContains(t, deleted, eni, "the existing ENI is kept")
+	for _, v := range vols {
+		assert.NotContains(t, volDeleted, v, "weights volume %s is kept", v)
+	}
+}
+
+func weightsIDs(rec EndpointRecord) []string {
+	var ids []string
+	for _, m := range rec.Members {
+		if m.WeightsVolumeID != "" {
+			ids = append(ids, m.WeightsVolumeID)
+		}
+	}
+	return ids
+}
+
+// The leading idle sweep, with quiet metrics and no teardown decision, keeps
+// the aged READY bundle and every child.
+func TestReaper_IdleSweepWithoutDecisionKeepsServingBundle(t *testing.T) {
+	t.Parallel()
+	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Minute})
+	rec := f.ready(t)
+	vols := weightsIDs(rec)
+	require.NotEmpty(t, rec.InstanceID, "fixture: a VM")
+	require.NotEmpty(t, rec.ENIID, "fixture: an ENI")
+	require.NotEmpty(t, vols, "fixture: at least one weights volume")
+	t.Logf("before: instance=%s eni=%s weights=%v", rec.InstanceID, rec.ENIID, vols)
+	f.age(t, 10*time.Minute, 10*time.Minute)
+	lead(t, f.reaper)
+	launches := f.harness.launcher.launchCount.Load()
+
+	require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
+
+	got, found := f.current(t)
+	t.Logf("after: found=%v state=%s instance=%s eni=%s weights=%v", found, got.State, got.InstanceID, got.ENIID, weightsIDs(got))
+	if assert.True(t, found, "the record is kept") {
+		assert.Equal(t, StateReady, got.State)
+		assert.Equal(t, rec.InstanceID, got.InstanceID)
+		assert.Equal(t, rec.ENIID, got.ENIID)
+		assert.ElementsMatch(t, vols, weightsIDs(got))
+	}
+	assertNoChildEffects(t, f.harness, rec.InstanceID, rec.ENIID, vols)
+	assert.Equal(t, launches, f.harness.launcher.launchCount.Load(), "no replacement launch")
 }

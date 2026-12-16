@@ -20,6 +20,26 @@ var ErrSystemInstanceNotSystem = errors.New("sysinstance: not a system instance"
 // stop and retry, never treat it as the VM being gone.
 var ErrSystemInstanceOwnershipUnknown = errors.New("sysinstance: instance ownership unknown")
 
+// ErrSystemInstanceNotLaunched matches a launch that this call refused before it
+// could start a guest. Only the in-process launcher sets it; a launch error
+// without it may still have started a VM.
+var ErrSystemInstanceNotLaunched = errors.New("sysinstance: instance not launched")
+
+// NotLaunched marks err as ErrSystemInstanceNotLaunched. The text and the cause
+// stay those of err, so callers that read the error code see no change.
+func NotLaunched(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &notLaunchedError{err: err}
+}
+
+type notLaunchedError struct{ err error }
+
+func (e *notLaunchedError) Error() string        { return e.err.Error() }
+func (e *notLaunchedError) Unwrap() error        { return e.err }
+func (e *notLaunchedError) Is(target error) bool { return target == ErrSystemInstanceNotLaunched }
+
 // Ownership says who an instance ID belongs to.
 type Ownership string
 

@@ -720,6 +720,7 @@ func TestLaunchAMISystemInstance_Guards(t *testing.T) {
 			_, err := d.LaunchSystemInstance(&in)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.ErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched, "refused before any guest entered the manager")
 		})
 	}
 }
@@ -757,11 +758,32 @@ func TestLaunchAMISystemInstance(t *testing.T) {
 		}
 	}
 
+	t.Run("capacity refusal before the manager is marked not launched", func(t *testing.T) {
+		d.resourceMgr.mu.Lock()
+		saved := d.resourceMgr.allocatedVCPU
+		d.resourceMgr.allocatedVCPU = d.resourceMgr.hostVCPU - d.resourceMgr.reservedVCPU
+		d.resourceMgr.mu.Unlock()
+		t.Cleanup(func() {
+			d.resourceMgr.mu.Lock()
+			d.resourceMgr.allocatedVCPU = saved
+			d.resourceMgr.mu.Unlock()
+		})
+		before := d.vmMgr.Count()
+
+		_, err := d.LaunchSystemInstance(input(t))
+		require.Error(t, err)
+		assert.ErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched)
+		assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error(), "the text is unchanged")
+		assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, awserrors.ValidErrorCodeFromError(err), "the AWS code is unchanged")
+		assert.Equal(t, before, d.vmMgr.Count(), "no guest entered the manager")
+	})
+
 	t.Run("no management bridge", func(t *testing.T) {
 		d.mgmtIPAllocator = nil
 		_, err := d.LaunchSystemInstance(input(t))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "management bridge unavailable")
+		assert.NotErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched, "the guest entered the manager")
 	})
 
 	d.mgmtBridgeIP = "10.95.8.1"
@@ -775,12 +797,14 @@ func TestLaunchAMISystemInstance(t *testing.T) {
 		_, err := d.LaunchSystemInstance(in)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "attach extra ENI eni-missing")
+		assert.NotErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched)
 	})
 
 	t.Run("launch that never reaches running", func(t *testing.T) {
 		_, err := d.LaunchSystemInstance(input(t))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "did not reach running state")
+		assert.NotErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched, "a failed running check may hide a started guest")
 	})
 
 	t.Run("success", func(t *testing.T) {

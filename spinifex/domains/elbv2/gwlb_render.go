@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -17,7 +16,6 @@ import (
 	lbagent "github.com/mulgadc/spinifex/spinifex/agents/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
 	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
-	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 const (
@@ -150,20 +148,6 @@ func (s *ELBv2ServiceImpl) storeGatewayConfig(ctx context.Context, lb *LoadBalan
 		slog.InfoContext(ctx, "storeGatewayConfig: config stored", "lbId", lb.LoadBalancerID, "hash", hash[:12], "targets", len(cfg.Targets), "endpoints", len(cfg.Endpoints))
 	}
 	return served, nil
-}
-
-// reRenderGateway re-reads a gateway load balancer and stores its node configuration.
-func (s *ELBv2ServiceImpl) reRenderGateway(ctx context.Context, lbID string) error {
-	lb, err := s.store.GetLoadBalancer(ctx, lbID)
-	if err != nil || lb == nil {
-		slog.ErrorContext(ctx, "reRenderGateway: failed to re-read load balancer", "lbId", lbID, "err", err)
-		return errors.New(awserrors.ErrorServerInternal)
-	}
-	if err := s.updateStoredConfig(ctx, lb); err != nil {
-		slog.ErrorContext(ctx, "reRenderGateway: failed to update config", "lbId", lbID, "err", err)
-		return errors.New(awserrors.ErrorServerInternal)
-	}
-	return nil
 }
 
 // GatewayEndpoints is the endpoint capability a gateway node needs: the

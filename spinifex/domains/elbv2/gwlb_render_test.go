@@ -118,10 +118,12 @@ func TestGatewayConfig_Attributes(t *testing.T) {
 		},
 	}, testAccountID)
 	require.NoError(t, err)
+	before := g.record(t).ConfigHash
 	_, err = g.svc.ModifyListenerAttributes(context.Background(), &ModifyListenerAttributesInput{
 		ListenerArn: g.listener, Attributes: []ListenerAttribute{mkListenerAttr(AttrListenerIdleTimeout, "60")},
 	}, testAccountID)
 	require.NoError(t, err)
+	assert.Equal(t, before, g.record(t).ConfigHash, "attribute writes must not render the node configuration")
 	g.heartbeat(t)
 	cfg := g.config(t)
 	assert.Equal(t, lbagent.StickinessTwoTuple, cfg.Stickiness)

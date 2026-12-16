@@ -690,8 +690,9 @@ func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalan
 		return nil
 	}
 	if lb.Type == LoadBalancerTypeGateway {
-		_, err := s.storeGatewayConfig(ctx, lb)
-		return err
+		// The node's heartbeat renders its configuration, so a request never
+		// waits for the fan-out over the load balancer's endpoints.
+		return nil
 	}
 
 	listeners, err := s.store.ListListenersByLB(ctx, lb.LoadBalancerArn)

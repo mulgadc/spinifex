@@ -134,13 +134,6 @@ func (s *ELBv2ServiceImpl) listenerAttrResource(ctx context.Context, arn, accoun
 		},
 		attrsOf:  func(l *ListenerRecord) map[string]string { return l.Attributes },
 		setAttrs: func(l *ListenerRecord, m map[string]string) { l.Attributes = m },
-		afterChange: func(l *ListenerRecord, _ []string) error {
-			lb := lbOf(l)
-			if lb == nil || lb.Type != LoadBalancerTypeGateway {
-				return nil
-			}
-			return s.reRenderGateway(ctx, lb.LoadBalancerID)
-		},
 	}
 }
 

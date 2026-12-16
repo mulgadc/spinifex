@@ -1,8 +1,13 @@
 package awsgw
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // SetDiscoverActiveNodesTimeoutForTest shortens the discovery fan-out for one
@@ -21,4 +26,17 @@ func SetActiveNodesTTLForTest(tb testing.TB, d time.Duration) {
 	prev := activeNodesTTL
 	activeNodesTTL = d
 	tb.Cleanup(func() { activeNodesTTL = prev })
+}
+
+// MigrationEnv is where the migration jobs of a gateway reach the cluster.
+type MigrationEnv = migrationEnv
+
+// MigrationSetupForTest composes the migration wiring of a node that enables it.
+func MigrationSetupForTest(ctx context.Context, js jetstream.JetStream, masterKey []byte, env MigrationEnv) (migrationawsapi.Deps, []dispatch.Registration) {
+	return migrationSetup(ctx, js, masterKey, true, env)
+}
+
+// DrainMigrationsForTest runs the migration part of the gateway stop path.
+func DrainMigrationsForTest(deps migrationawsapi.Deps, limit time.Duration) {
+	drainMigrations(deps, limit)
 }

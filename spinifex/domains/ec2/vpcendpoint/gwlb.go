@@ -31,7 +31,7 @@ const tokenTTL = 24 * time.Hour
 // GatewayServices is the endpoint service capability a gateway load balancer
 // endpoint needs.
 type GatewayServices interface {
-	ServiceForEndpoint(ctx context.Context, consumer, name string) (*svc.ServiceRecord, error)
+	ServiceForEndpoint(ctx context.Context, consumer, principal, name string) (*svc.ServiceRecord, error)
 	Connect(ctx context.Context, c *svc.ConnectionRecord) (*svc.ConnectionRecord, error)
 	Connection(ctx context.Context, serviceID, endpointID string) (*svc.ConnectionRecord, error)
 	VisibleServices(ctx context.Context, accountID string) ([]*ec2.ServiceDetail, error)
@@ -135,7 +135,7 @@ func (s *ServiceImpl) createGWLB(ctx context.Context, in *ec2.CreateVpcEndpointI
 	if vpc == nil {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidVpcIdNotFound, "The Vpc Id %s does not exist", vpcID)
 	}
-	service, err := s.gwlbServices.ServiceForEndpoint(ctx, accountID, name)
+	service, err := s.gwlbServices.ServiceForEndpoint(ctx, accountID, Caller(ctx), name)
 	if err != nil {
 		return nil, internalError(ctx, op, err)
 	}
@@ -187,7 +187,7 @@ func (s *ServiceImpl) createGWLB(ctx context.Context, in *ec2.CreateVpcEndpointI
 			RouteTableIds: []string{}, State: StateAvailable, Generation: 1,
 			Tags:      awstags.Extract(in.TagSpecifications, ec2.ResourceTypeVpcEndpoint),
 			CreatedAt: s.now().UTC(),
-			ServiceID: service.ServiceID, ServiceOwner: service.AccountID,
+			ServiceID: service.ServiceID, ServiceOwner: service.AccountID, PrincipalARN: Caller(ctx),
 			ConnectionID: awsidentifiers.GenerateResourceID("vpce-con"),
 			SubnetID:     subnet, AvailabilityZone: zone,
 		}

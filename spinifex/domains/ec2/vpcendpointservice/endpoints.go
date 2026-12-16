@@ -7,9 +7,9 @@ import (
 	"slices"
 )
 
-// ServiceForEndpoint returns the service named name if consumer may connect
-// to it: its owner, or an account an allowed principal names. Else nil.
-func (s *ServiceImpl) ServiceForEndpoint(ctx context.Context, consumer, name string) (*ServiceRecord, error) {
+// ServiceForEndpoint returns the service named name if principal, in account
+// consumer, may connect to it: its owner, or an allowed principal. Else nil.
+func (s *ServiceImpl) ServiceForEndpoint(ctx context.Context, consumer, principal, name string) (*ServiceRecord, error) {
 	all, err := s.store.ListServices(ctx)
 	if err != nil {
 		return nil, err
@@ -18,7 +18,7 @@ func (s *ServiceImpl) ServiceForEndpoint(ctx context.Context, consumer, name str
 		if r.ServiceName != name {
 			continue
 		}
-		if r.AccountID == consumer || slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, consumer) }) {
+		if r.AccountID == consumer || slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, consumer, principal) }) {
 			return r, nil
 		}
 		return nil, nil

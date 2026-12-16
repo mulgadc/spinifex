@@ -68,6 +68,8 @@ type EndpointRecord struct {
 	ServiceID          string    `json:"service_id,omitempty"`
 	ServiceOwner       string    `json:"service_owner,omitempty"`
 	ConnectionID       string    `json:"connection_id,omitempty"`
+	// PrincipalARN is the IAM principal that made the endpoint.
+	PrincipalARN string    `json:"principal_arn,omitempty"`
 	DeletingAt         time.Time `json:"deleting_at,omitzero"`
 }
 

@@ -86,7 +86,7 @@ func (s *ServiceImpl) finishGWLBCreate(ctx context.Context, rec *EndpointRecord)
 	if err != nil || conn != nil {
 		return false, err
 	}
-	service, err := s.gwlbServices.ServiceForEndpoint(ctx, rec.AccountID, rec.ServiceName)
+	service, err := s.gwlbServices.ServiceForEndpoint(ctx, rec.AccountID, rec.PrincipalARN, rec.ServiceName)
 	if err != nil || service == nil || service.ServiceID != rec.ServiceID {
 		return false, err
 	}

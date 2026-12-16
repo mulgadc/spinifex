@@ -1059,7 +1059,7 @@ func (d *Daemon) subscribeAll() error {
 		{"ec2.DeleteVpcPeeringConnection", handleNATSRequest(d.node, d.vpcPeeringService.DeleteVpcPeeringConnection), "spinifex-workers"},
 		{"ec2.DescribeVpcPeeringConnections", handleNATSRequest(d.node, d.vpcPeeringService.DescribeVpcPeeringConnections), "spinifex-workers"},
 		{"ec2.ModifyVpcPeeringConnectionOptions", handleNATSRequest(d.node, d.vpcPeeringService.ModifyVpcPeeringConnectionOptions), "spinifex-workers"},
-		{"ec2.CreateVpcEndpoint", handleNATSRequest(d.node, d.vpcEndpointService.CreateVpcEndpoint), "spinifex-workers"},
+		{"ec2.CreateVpcEndpoint", handleNATSRequestWithPrincipal(d.node, ec2vpcendpoint.WithCallerHeader(d.vpcEndpointService.CreateVpcEndpoint)), "spinifex-workers"},
 		{"ec2.ModifyVpcEndpoint", handleNATSRequest(d.node, d.vpcEndpointService.ModifyVpcEndpoint), "spinifex-workers"},
 		{"ec2.DeleteVpcEndpoints", handleNATSRequest(d.node, d.vpcEndpointService.DeleteVpcEndpoints), "spinifex-workers"},
 		{"ec2.DescribeVpcEndpoints", handleNATSRequest(d.node, d.vpcEndpointService.DescribeVpcEndpoints), "spinifex-workers"},

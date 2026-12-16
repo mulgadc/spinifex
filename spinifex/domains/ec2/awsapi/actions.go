@@ -30,6 +30,7 @@ import (
 	ec2tgwapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/tgw"
 	ec2volumeapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/volume"
 	ec2vpcapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/vpc"
+	ec2vpcendpoint "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
 	ec2vpcendpointapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/vpcendpoint"
 	ec2vpcpeeringapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/vpcpeering"
 	ec2zoneapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/zone"
@@ -690,7 +691,7 @@ var ec2Actions = map[string]ec2Action{
 		return ec2tgwapi.DescribeTransitGatewayVpcAttachments(ctx, input, c.NATS, accountID)
 	}),
 	"CreateVpcEndpoint": ec2IdempotentHandler(func(ctx context.Context, input *ec2.CreateVpcEndpointInput, c *call, accountID string) (ec2.CreateVpcEndpointOutput, error) {
-		return ec2vpcendpointapi.CreateVpcEndpoint(ctx, input, c.NATS, accountID)
+		return ec2vpcendpointapi.CreateVpcEndpoint(ec2vpcendpoint.WithCaller(ctx, c.principalARN()), input, c.NATS, accountID)
 	}),
 	"ModifyVpcEndpoint": ec2Handler(func(ctx context.Context, input *ec2.ModifyVpcEndpointInput, c *call, accountID string) (any, error) {
 		return ec2vpcendpointapi.ModifyVpcEndpoint(ctx, input, c.NATS, accountID)

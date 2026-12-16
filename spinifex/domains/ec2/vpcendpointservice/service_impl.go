@@ -604,7 +604,7 @@ func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID string) ([]
 	}
 	var out []*ec2.ServiceDetail
 	for _, r := range all {
-		if r.AccountID != accountID && !slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, accountID) }) {
+		if r.AccountID != accountID && !slices.ContainsFunc(r.Principals, func(p Principal) bool { return namesAccount(p.ARN, accountID) }) {
 			continue
 		}
 		out = append(out, &ec2.ServiceDetail{
@@ -621,11 +621,23 @@ func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID string) ([]
 	return out, nil
 }
 
-// allows reports whether a principal ARN admits accountID.
-func allows(principal, accountID string) bool {
-	if principal == "*" {
+// namesAccount reports whether a grant names any principal in accountID.
+func namesAccount(grant, accountID string) bool {
+	if grant == "*" {
 		return true
 	}
-	parts := strings.Split(principal, ":")
+	parts := strings.Split(grant, ":")
 	return len(parts) >= 5 && parts[4] == accountID
+}
+
+// allows reports whether the grant admits caller in accountID. "*" and an
+// account root admit the whole account; a user or role admits only itself.
+func allows(grant, accountID, caller string) bool {
+	if grant == "*" {
+		return true
+	}
+	if grant == "arn:aws:iam::"+accountID+":root" {
+		return true
+	}
+	return caller != "" && grant == caller
 }

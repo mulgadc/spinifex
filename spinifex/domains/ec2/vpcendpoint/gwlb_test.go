@@ -240,6 +240,29 @@ func TestGWLBEndpoint_UnallowedAccountSeesNoService(t *testing.T) {
 	assert.NotContains(t, aws.StringValueSlice(out.ServiceNames), g.name)
 }
 
+// A role grant admits that role only; another principal of the same account
+// does not see the service as one it may connect to.
+func TestGWLBEndpoint_RoleGrantAdmitsOnlyThatRole(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	role := "arn:aws:iam::" + testAccount + ":role/inspect"
+	_, err := g.services.ModifyVpcEndpointServicePermissions(t.Context(), &ec2.ModifyVpcEndpointServicePermissionsInput{
+		ServiceId:               aws.String(g.svcID),
+		RemoveAllowedPrincipals: aws.StringSlice([]string{"arn:aws:iam::" + testAccount + ":root"}),
+		AddAllowedPrincipals:    aws.StringSlice([]string{role}),
+	}, gwlbAdmin)
+	require.NoError(t, err)
+
+	other := WithCaller(t.Context(), "arn:aws:iam::"+testAccount+":user/dev")
+	_, err = g.svc.CreateVpcEndpoint(other, g.input(subnetA), testAccount)
+	requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
+	_, err = g.svc.CreateVpcEndpoint(t.Context(), g.input(subnetA), testAccount)
+	requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
+
+	out, err := g.svc.CreateVpcEndpoint(WithCaller(t.Context(), role), g.input(subnetA), testAccount)
+	require.NoError(t, err)
+	assert.Equal(t, "pendingAcceptance", aws.StringValue(out.VpcEndpoint.State))
+}
+
 // A retry with the same ClientToken returns the same endpoint, also after a
 // failure between the record and the interface and connection writes.
 func TestGWLBEndpoint_ClientTokenReplay(t *testing.T) {

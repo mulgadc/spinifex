@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,7 +39,7 @@ func CheckAccountKey(accountID, key string, value []byte) (record bool, err erro
 	case strings.HasPrefix(key, head+"."):
 		base, n, ok := strings.Cut(strings.TrimPrefix(key, head+"."), ".")
 		i, err := strconv.Atoi(n)
-		if !ok || err != nil || indexChunkKey(accountID, base, i) != key {
+		if !ok || err != nil || i < 0 || indexChunkKey(accountID, base, i) != key {
 			return false, bad("not an index chunk")
 		}
 		var ids indexIDs
@@ -69,15 +70,16 @@ func CheckAccountKey(accountID, key string, value []byte) (record bool, err erro
 	return false, bad("unknown kind")
 }
 
-// strict decodes one JSON value and refuses fields this build does not know.
+// strict decodes exactly one JSON value and refuses fields this build does
+// not know and anything after the value.
 func strict(raw []byte, v any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
 		return err
 	}
-	if d.More() {
-		return errors.New("trailing data")
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("data after the value")
 	}
 	return nil
 }

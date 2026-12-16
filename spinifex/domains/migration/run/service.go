@@ -70,6 +70,8 @@ type Service struct {
 	Now         func() time.Time
 	// NodeID names this gateway. A migration records it as the node that applies.
 	NodeID string
+	// Seals proves an account deletion before this node removes its work directory.
+	Seals SealProver
 
 	// Background bounds every job; the gateway cancels it on exit.
 	Background context.Context

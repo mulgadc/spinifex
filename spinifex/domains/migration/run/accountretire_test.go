@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
@@ -26,44 +27,61 @@ import (
 const platformBucket = "spinifex-platform"
 
 // pagedObjects lists in pages of two keys, so a listing spans pages. It can
-// fail a later page or the delete of chosen keys, like a failing store.
+// fail a later page, add a common prefix to a listing, and fail the delete
+// of chosen keys before or after the object is gone.
 type pagedObjects struct {
 	objectstore.ObjectStore
 	mu         sync.Mutex
 	failLater  bool
+	addPrefix  bool
 	failDelete map[string]bool
+	lostReply  map[string]bool
 }
 
 func (p *pagedObjects) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) {
 	p.mu.Lock()
-	fail := p.failLater && in.ContinuationToken != nil
+	fail, add := p.failLater && in.ContinuationToken != nil, p.addPrefix
 	p.mu.Unlock()
 	if fail {
 		return nil, errors.New("the store went away")
 	}
 	page := *in
 	page.MaxKeys = aws.Int64(2)
-	return p.ObjectStore.ListObjectsV2(ctx, &page)
+	out, err := p.ObjectStore.ListObjectsV2(ctx, &page)
+	if err == nil && add {
+		out.CommonPrefixes = append(out.CommonPrefixes, &s3.CommonPrefix{Prefix: aws.String(aws.StringValue(in.Prefix) + "x/")})
+	}
+	return out, err
 }
 
 func (p *pagedObjects) DeleteObject(ctx context.Context, in *s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) {
 	p.mu.Lock()
-	fail := p.failDelete[aws.StringValue(in.Key)]
+	fail, lost := p.failDelete[aws.StringValue(in.Key)], p.lostReply[aws.StringValue(in.Key)]
 	p.mu.Unlock()
 	if fail {
 		return nil, errors.New("disk full")
 	}
-	return p.ObjectStore.DeleteObject(ctx, in)
+	out, err := p.ObjectStore.DeleteObject(ctx, in)
+	if lost {
+		return nil, errors.New("the reply was lost")
+	}
+	return out, err
 }
 
-func (p *pagedObjects) set(failLater bool, failDelete ...string) {
+func (p *pagedObjects) reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.failLater, p.failDelete = failLater, map[string]bool{}
-	for _, k := range failDelete {
-		p.failDelete[k] = true
-	}
+	p.failLater, p.addPrefix, p.failDelete, p.lostReply = false, false, map[string]bool{}, map[string]bool{}
 }
+
+func (p *pagedObjects) change(fn func(p *pagedObjects)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fn(p)
+}
+
+// narrowObjects is an object client that cannot list.
+type narrowObjects struct{ Objects }
 
 // faultKV fails the purge of keys with a chosen prefix, and ends the watch
 // of a chosen filter before its last key, like a lost subscription.
@@ -107,14 +125,37 @@ type closedWatcher chan jetstream.KeyValueEntry
 func (c closedWatcher) Updates() <-chan jetstream.KeyValueEntry { return c }
 func (closedWatcher) Stop() error                               { return nil }
 
+// owners are the work directory owners of several gateway nodes.
+type owners []*Service
+
+func (o owners) WorkDirPresent(ctx context.Context, accountID string) (bool, error) {
+	present := false
+	for _, s := range o {
+		p, err := s.WorkDirPresent(ctx, accountID)
+		if err != nil {
+			return false, err
+		}
+		present = present || p
+	}
+	return present, nil
+}
+
+func (o owners) RetireWorkDir(ctx context.Context, accountID, operationID string, fence uint64) error {
+	for _, s := range o {
+		if err := s.RetireWorkDir(ctx, accountID, operationID, fence); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // retireFixture is two accounts with every kind of migration data, a shared
 // CA, a shared plugin cache, an unrelated object and two owner nodes.
 type retireFixture struct {
 	h       *harness
 	kv      *faultKV
 	objects *pagedObjects
-	nodes   []*Service
-	root    string
+	nodes   owners
 	retire  *AccountRetire
 }
 
@@ -122,22 +163,16 @@ func newRetireFixture(t *testing.T) *retireFixture {
 	t.Helper()
 	h := newHarness(t)
 	mem := h.store.Objects.(*objectstore.MemoryObjectStore)
-	f := &retireFixture{h: h, kv: &faultKV{KeyValue: h.kv}, objects: &pagedObjects{ObjectStore: mem}, root: t.TempDir()}
-	f.objects.set(false)
+	f := &retireFixture{h: h, kv: &faultKV{KeyValue: h.kv}, objects: &pagedObjects{ObjectStore: mem}}
+	f.objects.reset()
 	store := &Store{KV: f.kv, Objects: f.objects, Bucket: platformBucket}
 	h.store = store
 	drain := h.drainer()
-	drain.Store = store
+	root := t.TempDir()
 	for _, node := range []string{"gw-a", "gw-b"} {
-		f.nodes = append(f.nodes, &Service{Store: store, NodeID: node, Config: Config{WorkDir: filepath.Join(f.root, node)}})
+		f.nodes = append(f.nodes, &Service{Store: store, NodeID: node, Seals: drain.Sealer, Config: Config{WorkDir: filepath.Join(root, node)}})
 	}
-	f.retire = &AccountRetire{Drain: drain, Objects: f.objects, WorkDirs: func(ctx context.Context, accountID string) error {
-		var errs []error
-		for _, s := range f.nodes {
-			errs = append(errs, s.RetireWorkDir(ctx, accountID))
-		}
-		return errors.Join(errs...)
-	}}
+	f.retire = &AccountRetire{Drain: drain, WorkDirs: f.nodes}
 
 	ctx := t.Context()
 	_, err := h.kv.Put(ctx, "ca", []byte(`{"shared":true}`))
@@ -172,9 +207,7 @@ func (f *retireFixture) populate(acct string) {
 	require.NoError(t, err)
 	require.NoError(t, h.store.PutResults(ctx, m, 7))
 	// A results page whose revision no record or status names any more.
-	_, err = f.objects.ObjectStore.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(platformBucket),
-		Key: aws.String(resultsPageKey(acct, "mig-2", 3, 0)), Body: strings.NewReader("{}")})
-	require.NoError(t, err)
+	f.putObject(resultsPageKey(acct, "mig-2", 3, 0))
 	for _, s := range f.nodes {
 		dir := filepath.Join(s.Config.WorkDir, acct, "mig-2", ".terraform")
 		require.NoError(t, os.MkdirAll(dir, 0o700))
@@ -182,11 +215,30 @@ func (f *retireFixture) populate(acct string) {
 	}
 }
 
+func (f *retireFixture) putObject(key string) {
+	f.h.t.Helper()
+	_, err := f.objects.ObjectStore.PutObject(f.h.t.Context(), &s3.PutObjectInput{Bucket: aws.String(platformBucket), Key: aws.String(key), Body: strings.NewReader("{}")})
+	require.NoError(f.h.t, err)
+}
+
+func (f *retireFixture) put(key, value string) {
+	f.h.t.Helper()
+	_, err := f.h.kv.Put(f.h.t.Context(), key, []byte(value))
+	require.NoError(f.h.t, err)
+}
+
 func (f *retireFixture) run() RetireReport {
 	f.h.t.Helper()
 	r, err := f.retire.Retire(f.h.t.Context(), testAccount, "op-1", 3)
 	require.NoError(f.h.t, err)
 	return r
+}
+
+func (f *retireFixture) inventory() AccountInventory {
+	f.h.t.Helper()
+	inv, err := f.retire.Inventory(f.h.t.Context(), testAccount)
+	require.NoError(f.h.t, err)
+	return inv
 }
 
 // kvState is every key of the bucket and its revision.
@@ -216,6 +268,17 @@ func (f *retireFixture) objectKeys(prefix string) []string {
 
 func (f *retireFixture) workDir(node int, acct string) string {
 	return filepath.Join(f.nodes[node].Config.WorkDir, acct)
+}
+
+// untouched asserts that the account's data is all still in place.
+func (f *retireFixture) untouched(kv map[string]uint64, objects []string) {
+	t := f.h.t
+	t.Helper()
+	assert.Equal(t, kv, f.kvState())
+	assert.Equal(t, objects, f.objectKeys(""))
+	for n := range f.nodes {
+		assert.True(t, exists(t, filepath.Join(f.workDir(n, testAccount), "mig-2", ".terraform", "terraform.tfstate")))
+	}
 }
 
 func exists(t *testing.T, path string) bool {
@@ -249,6 +312,24 @@ func without(state map[string]uint64, acct string) map[string]uint64 {
 	return out
 }
 
+func keysOf(m map[string]uint64) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func blocked(r RetireReport) map[string]string { return reasons(DrainReport{Blocked: r.Blocked}) }
+
+func classes(inv AccountInventory) map[string]accountlifecyclev1.ClassReport {
+	out := map[string]accountlifecyclev1.ClassReport{}
+	for _, c := range inv.Classes {
+		out[c.Class] = c
+	}
+	return out
+}
+
 // Each automatic deletion of a retirement is limited to the migration data
 // of the sealed account. The other account, the shared CA and plugin cache,
 // the account's seal and cleanup obligation and other objects stay as they were.
@@ -260,7 +341,7 @@ func TestS7_ARetireRemovesOnlyTheAccountsMigrationData(t *testing.T) {
 		"assess." + acct + ".asmt-2", "mig." + acct + ".mig-2", "msum." + acct + ".mig-2", "jobidx.assess." + acct + ".0", "jobidx.mig." + acct + ".0"} {
 		require.Contains(t, before, k)
 	}
-	require.Len(t, mentions(before, acct), 17, "connection 4, two assessments 7, migration 4, seal and obligation")
+	require.Len(t, mentions(before, acct), 17, "connection 4, two assessments 8, migration 3, seal and obligation")
 	ownPrefix := "migration/" + acct + "/"
 	require.Contains(t, f.objectKeys(ownPrefix), resultsPageKey(acct, "mig-2", 3, 0))
 	require.Greater(t, len(f.objectKeys(ownPrefix)), 4, "the listing has later pages")
@@ -295,12 +376,39 @@ func TestS7_ARetireRemovesOnlyTheAccountsMigrationData(t *testing.T) {
 	assert.Zero(t, r.Removed, "a fresh pass finds nothing")
 }
 
-func keysOf(m map[string]uint64) []string {
-	var out []string
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
+// The inventory reads every declared class and writes nothing. After a
+// clean retirement it still sees new residue of the account.
+func TestTheInventoryReportsEachClassAndWritesNothing(t *testing.T) {
+	f := newRetireFixture(t)
+	kv, objects := f.kvState(), f.objectKeys("")
+
+	inv := f.inventory()
+	c := classes(inv)
+	require.Len(t, c, 4)
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassConnection, Remaining: 4, Status: accountlifecyclev1.StatusPresent}, c[migrationv1.ClassConnection])
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassAssessment, Remaining: 8, Status: accountlifecyclev1.StatusPresent}, c[migrationv1.ClassAssessment])
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 3, Status: accountlifecyclev1.StatusIncomplete,
+		Reasons: []string{accountlifecyclev1.ReasonUnreadableRecord}}, c[migrationv1.ClassMigration], "the migration record is not marked yet")
+	assert.Equal(t, 8, c[migrationv1.ClassArtifact].Remaining, "two map pages, three project objects, two results pages and the work directory")
+	assert.True(t, inv.WorkDirPresent)
+	f.untouched(kv, objects)
+
+	require.True(t, f.run().Clean)
+	assert.True(t, f.inventory().Clean())
+
+	f.put(accounttermination.AdmissionKey(testAccount, "node-c", "inst-c", "copy-01"), "{}")
+	f.putObject(mapPageKey(testAccount, "asmt-2", 0))
+	c = classes(f.inventory())
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 1, Status: accountlifecyclev1.StatusPresent,
+		Reasons: []string{accountlifecyclev1.ReasonDraining}}, c[migrationv1.ClassMigration])
+	assert.Equal(t, 1, c[migrationv1.ClassArtifact].Remaining)
+
+	// An owner or a store that cannot answer leaves its class incomplete.
+	f.retire.WorkDirs = nil
+	assert.Equal(t, accountlifecyclev1.StatusIncomplete, classes(f.inventory())[migrationv1.ClassArtifact].Status)
+	f.retire.WorkDirs = f.nodes
+	f.retire.Drain.Store = &Store{KV: f.kv, Objects: narrowObjects{f.objects}, Bucket: platformBucket}
+	assert.Equal(t, accountlifecyclev1.StatusIncomplete, classes(f.inventory())[migrationv1.ClassArtifact].Status, "a client that cannot list")
 }
 
 // Without the proven seal of the caller's operation and fence, or while the
@@ -326,8 +434,7 @@ func TestARetireDeletesNothingWithoutTheSealOrTheDrain(t *testing.T) {
 	// A live writer of the account.
 	g := f.h.process("node-c", "inst-c", migrationv1.RoleGateway)
 	require.NoError(t, g.Beat(t.Context()))
-	_, err = f.h.kv.Put(t.Context(), accounttermination.AdmissionKey(testAccount, "node-c", "inst-c", "op-x"), []byte("{}"))
-	require.NoError(t, err)
+	f.put(accounttermination.AdmissionKey(testAccount, "node-c", "inst-c", "op-x"), "{}")
 	keys = append(keys, accounttermination.AdmissionKey(testAccount, "node-c", "inst-c", "op-x"), accounttermination.PresenceKey("node-c", "inst-c"))
 
 	r := f.run()
@@ -342,6 +449,38 @@ func TestARetireDeletesNothingWithoutTheSealOrTheDrain(t *testing.T) {
 	}
 }
 
+// A record that this build cannot read whole stays byte for byte, and no
+// artifact or record of its account is removed while it is there.
+func TestARecordThisBuildCannotReadHoldsEverything(t *testing.T) {
+	f := newRetireFixture(t)
+	newer := `{"migrationId":"mig-4","accountId":"` + testAccount + `","copyState":"copied","volumes":[],"buckets":[],"applied":[],"planned":0,` +
+		`"status":"succeeded","phase":"complete","progress":100,"statusMessage":"","createdAt":0,"assessmentId":"asmt-2","connectionId":"conn-1","laterField":{"x":1}}`
+	f.put(migrationKey(testAccount, "mig-4"), newer)
+	before, err := f.h.kv.Get(t.Context(), migrationKey(testAccount, "mig-4"))
+	require.NoError(t, err)
+	objects := f.objectKeys("")
+	r := f.run()
+	assert.False(t, r.Drain.Done)
+	assert.Equal(t, BlockRecordShape, reasons(r.Drain)[migrationKey(testAccount, "mig-4")])
+	e, err := f.h.kv.Get(t.Context(), migrationKey(testAccount, "mig-4"))
+	require.NoError(t, err)
+	assert.Equal(t, newer, string(e.Value()), "the mark does not rewrite a newer record")
+	assert.Equal(t, before.Revision(), e.Revision())
+	assert.Equal(t, objects, f.objectKeys(""))
+	require.NoError(t, f.h.kv.Purge(t.Context(), migrationKey(testAccount, "mig-4")))
+
+	// An assessment record that is not valid holds the objects and work
+	// directories that it may still name.
+	f.put(assessmentKey(testAccount, "asmt-8"), `{"assessmentId":"asmt-8","accountId":"`+otherAccount+`","status":"succeeded"}`)
+	f.h.drain()
+	kv := f.kvState()
+	r = f.run()
+	assert.False(t, r.Clean)
+	assert.Equal(t, BlockRecordShape, blocked(r)[assessmentKey(testAccount, "asmt-8")])
+	assert.Zero(t, r.Removed)
+	f.untouched(kv, objects)
+}
+
 // A retirement interrupted at each stage keeps the cleanup obligation and
 // the records, and a later pass resumes it to clean.
 func TestARetireResumesAfterEachInterruptedStage(t *testing.T) {
@@ -350,24 +489,32 @@ func TestARetireResumesAfterEachInterruptedStage(t *testing.T) {
 	obligation := accounttermination.ObligationKey(acct)
 	archive := projectFileKey(acct, "mig-2", archiveName)
 
-	f.objects.set(false, archive)
+	f.objects.change(func(p *pagedObjects) { p.failDelete[archive] = true })
 	r := f.run()
 	assert.False(t, r.Clean)
-	assert.False(t, r.ObjectsClean)
-	assert.Equal(t, map[string]string{archive: RetireDeleteFailed}, reasons(DrainReport{Blocked: r.Blocked}))
+	assert.Equal(t, map[string]string{archive: RetireDeleteFailed}, blocked(r))
 	assert.Equal(t, []string{archive}, f.objectKeys("migration/"+acct+"/"))
 	assert.True(t, exists(t, f.workDir(0, acct)), "the work directories wait for the objects")
 	assert.Contains(t, f.kvState(), migrationKey(acct, "mig-2"))
 
+	// A delete whose reply is lost after the object went: the read-back is
+	// empty, but the pass is not clean.
+	f.objects.reset()
+	f.objects.change(func(p *pagedObjects) { p.lostReply[archive] = true })
+	r = f.run()
+	assert.False(t, r.Clean)
+	assert.Equal(t, map[string]string{archive: RetireDeleteFailed}, blocked(r))
+	assert.Empty(t, f.objectKeys("migration/"+acct+"/"))
+	assert.True(t, exists(t, f.workDir(0, acct)))
+	assert.Contains(t, f.kvState(), obligation)
+
 	// A failing disk on one owner node.
-	f.objects.set(false)
+	f.objects.reset()
 	require.NoError(t, os.Chmod(f.workDir(1, acct), 0o500))
 	t.Cleanup(func() { _ = os.Chmod(f.workDir(1, acct), 0o700) })
 	r = f.run()
-	assert.True(t, r.ObjectsClean)
-	assert.False(t, r.WorkDirsClean)
 	assert.False(t, r.Clean)
-	assert.Empty(t, f.objectKeys("migration/"+acct+"/"))
+	assert.False(t, exists(t, f.workDir(0, acct)))
 	assert.True(t, exists(t, f.workDir(1, acct)))
 	state := f.kvState()
 	assert.Contains(t, state, migrationKey(acct, "mig-2"), "the records wait for the work directories")
@@ -377,8 +524,6 @@ func TestARetireResumesAfterEachInterruptedStage(t *testing.T) {
 	require.NoError(t, os.Chmod(f.workDir(1, acct), 0o700))
 	f.kv.set("mig.", "")
 	r = f.run()
-	assert.True(t, r.WorkDirsClean)
-	assert.False(t, r.RecordsClean)
 	assert.False(t, r.Clean)
 	assert.False(t, exists(t, f.workDir(1, acct)))
 	state = f.kvState()
@@ -403,129 +548,135 @@ func TestAnObjectLeftAfterTheRecordsHoldsTheRetirement(t *testing.T) {
 		}
 	}
 	page := resultsPageKey(acct, "mig-2", 3, 0)
-	f.objects.set(false, page)
+	f.objects.change(func(p *pagedObjects) { p.failDelete[page] = true })
 	r := f.run()
 	assert.False(t, r.Clean)
 	assert.Equal(t, []string{page}, f.objectKeys("migration/"+acct+"/"))
 	assert.Contains(t, f.kvState(), accounttermination.ObligationKey(acct))
 
-	f.objects.set(false)
+	f.objects.reset()
 	assert.True(t, f.run().Clean)
 }
 
-// A listing that fails on a later page or ends early deletes nothing of its
-// class and holds the retirement.
+// A listing that fails on a later page, carries a common prefix or ends
+// early deletes nothing of the account and holds the retirement.
 func TestAnIncompleteListingHoldsTheRetirement(t *testing.T) {
 	f := newRetireFixture(t)
 	acct := testAccount
-	objects := f.objectKeys("")
+	f.h.drain()
+	kv, objects := f.kvState(), f.objectKeys("")
 
-	f.objects.set(true)
-	r := f.run()
-	assert.False(t, r.Clean)
-	assert.Equal(t, RetireListIncomplete, reasons(DrainReport{Blocked: r.Blocked})["migration/"+acct+"/"])
-	assert.Equal(t, objects, f.objectKeys(""))
-
-	f.objects.set(false)
-	keys := keysOf(f.kvState())
-	f.kv.set("", "asum."+acct)
-	r = f.run()
-	assert.True(t, r.ObjectsClean)
-	assert.False(t, r.RecordsClean)
-	assert.Equal(t, RetireListIncomplete, reasons(DrainReport{Blocked: r.Blocked})["asum."+acct+".>"])
-	assert.ElementsMatch(t, keys, keysOf(f.kvState()), "no key is purged from an incomplete list")
-
-	f.kv.set("", "")
+	for name, fault := range map[string]func(){
+		"a later page fails":  func() { f.objects.change(func(p *pagedObjects) { p.failLater = true }) },
+		"a common prefix":     func() { f.objects.change(func(p *pagedObjects) { p.addPrefix = true }) },
+		"a watch ends early":  func() { f.kv.set("", "asum."+acct) },
+		"an index watch ends": func() { f.kv.set("", "jobidx.*."+acct) },
+	} {
+		fault()
+		r := f.run()
+		assert.False(t, r.Clean, name)
+		assert.Equal(t, RetireIncomplete, blocked(r)[acct], name)
+		assert.Zero(t, r.Removed, name)
+		f.untouched(kv, objects)
+		f.objects.reset()
+		f.kv.set("", "")
+	}
 	assert.True(t, f.run().Clean)
 }
 
-// An object that no key builder makes and a record that is corrupt or of an
-// unknown shape stay, with the records of the account, and hold the
-// retirement. Validated data around them goes.
+// An object that no key builder makes and a key that is corrupt or of an
+// unknown shape hold the whole retirement.
 func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
-	f := newRetireFixture(t)
 	acct := testAccount
-	stray := []string{"migration/" + acct + "/stray.txt", "migration/" + acct + "/migrations/mig-2/results/x/0.json",
-		"migration/" + acct + "/assessments/asmt-2/map/01.json"}
-	for _, k := range stray {
-		_, err := f.objects.ObjectStore.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String(platformBucket), Key: aws.String(k), Body: strings.NewReader("?")})
-		require.NoError(t, err)
+	object := func(k string) func(f *retireFixture) string {
+		return func(f *retireFixture) string { f.putObject(k); return k }
 	}
-	r := f.run()
-	assert.False(t, r.ObjectsClean)
-	assert.ElementsMatch(t, stray, f.objectKeys("migration/"+acct+"/"))
-	for _, k := range stray {
-		assert.Equal(t, RetireUnsupported, reasons(DrainReport{Blocked: r.Blocked})[k])
+	key := func(k, v string) func(f *retireFixture) string {
+		return func(f *retireFixture) string { f.put(k, v); return k }
 	}
-	assert.True(t, exists(t, f.workDir(0, acct)))
-	for _, k := range stray {
-		_, err := f.objects.ObjectStore.DeleteObject(t.Context(), &s3.DeleteObjectInput{Bucket: aws.String(platformBucket), Key: aws.String(k)})
-		require.NoError(t, err)
+	cases := map[string]func(f *retireFixture) string{
+		"stray object":       object("migration/" + acct + "/stray.txt"),
+		"results revision":   object("migration/" + acct + "/migrations/mig-2/results/x/0.json"),
+		"leading zero page":  object("migration/" + acct + "/assessments/asmt-2/map/01.json"),
+		"negative page":      object("migration/" + acct + "/assessments/asmt-2/map/-1.json"),
+		"truncated summary":  key(statusKey(acct, "asmt-9"), "{"),
+		"extra segment":      key(migrationStatusKey(acct, "mig-2")+".x", "{}"),
+		"bad client token":   key("token."+acct+".zz", "conn-1"),
+		"unknown index kind": key("jobidx.copy."+acct, `{"last":0}`),
+		"negative chunk":     key("jobidx.mig."+acct+".-1", `{"ids":[]}`),
+		"connection chunk":   key("connidx."+acct+".abc.-1", `{"ids":[]}`),
+		"trailing data": func(f *retireFixture) string {
+			k := statusKey(acct, "asmt-2")
+			e, err := f.h.kv.Get(f.h.t.Context(), k)
+			require.NoError(f.h.t, err)
+			f.put(k, string(e.Value())+" {}")
+			return k
+		},
 	}
-
-	corrupt := map[string]string{
-		statusKey(acct, "asmt-9"):                "{",
-		migrationStatusKey(acct, "mig-2") + ".x": "{}",
-		"token." + acct + ".zz":                  "conn-1",
-		assessmentKey(acct, "asmt-8"):            `{"assessmentId":"asmt-8","accountId":"` + otherAccount + `","status":"succeeded"}`,
+	for name, add := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newRetireFixture(t)
+			f.h.drain()
+			k := add(f)
+			kv, objects := f.kvState(), f.objectKeys("")
+			r := f.run()
+			assert.False(t, r.Clean)
+			assert.Equal(t, BlockRecordShape, blocked(r)[k])
+			assert.Zero(t, r.Removed)
+			f.untouched(kv, objects)
+		})
 	}
-	for k, v := range corrupt {
-		_, err := f.h.kv.Put(t.Context(), k, []byte(v))
-		require.NoError(t, err)
-	}
-	r = f.run()
-	assert.True(t, r.WorkDirsClean)
-	assert.False(t, r.RecordsClean)
-	got := reasons(DrainReport{Blocked: r.Blocked})
-	for k := range corrupt {
-		assert.Equal(t, RetireUnsupported, got[k], k)
-	}
-	state := f.kvState()
-	for k := range corrupt {
-		assert.Contains(t, state, k)
-	}
-	for _, k := range []string{migrationKey(acct, "mig-2"), assessmentKey(acct, "asmt-2"), "conn." + acct + ".conn-1"} {
-		assert.Contains(t, state, k, "the records stay while anything of the account is held")
-	}
-	assert.NotContains(t, state, statusKey(acct, "asmt-2"))
 }
 
 // The work directory removal of one node removes only the account's
-// migration directories and refuses anything else whole.
+// migration directories, needs the operation and fence, and refuses
+// anything else whole.
 func TestRetireWorkDirRemovesOnlyTheAccountsDirectory(t *testing.T) {
-	root := t.TempDir()
-	s := &Service{Config: Config{WorkDir: root}}
-	mk := func(parts ...string) string {
-		p := filepath.Join(append([]string{root}, parts...)...)
-		require.NoError(t, os.MkdirAll(p, 0o700))
-		return p
-	}
-	own := mk(testAccount, "mig-2")
-	mk(otherAccount, "mig-2")
-	mk(pluginDir, "registry")
+	f := newRetireFixture(t)
+	s := f.nodes[0]
+	root := s.Config.WorkDir
+	own := filepath.Join(root, testAccount, "mig-2")
+	retire := func(acct string) error { return s.RetireWorkDir(t.Context(), acct, "op-1", 3) }
 
-	require.Error(t, s.RetireWorkDir(t.Context(), pluginDir))
-	require.Error(t, s.RetireWorkDir(t.Context(), "../"+otherAccount))
-	require.Error(t, s.RetireWorkDir(t.Context(), ""))
+	require.Error(t, retire(pluginDir))
+	require.Error(t, retire("../"+otherAccount))
+	require.Error(t, retire(""))
+
+	require.ErrorIs(t, s.RetireWorkDir(t.Context(), testAccount, "op-1", 2), accounttermination.ErrOperationMismatch)
+	assert.True(t, exists(t, own), "nothing is removed without the operation and fence")
 
 	require.True(t, s.enterDir(own))
-	require.Error(t, s.RetireWorkDir(t.Context(), testAccount), "a run of this process uses the directory")
+	require.Error(t, retire(testAccount), "a run of this process uses the directory")
 	s.leaveDir(own)
 	assert.True(t, exists(t, own))
 
-	stray := mk(testAccount, "keep")
-	require.Error(t, s.RetireWorkDir(t.Context(), testAccount))
+	stray := filepath.Join(root, testAccount, "keep")
+	require.NoError(t, os.Mkdir(stray, 0o700))
+	require.Error(t, retire(testAccount))
 	assert.True(t, exists(t, own), "nothing is removed beside an unknown entry")
 	require.NoError(t, os.Remove(stray))
 
-	require.NoError(t, s.RetireWorkDir(t.Context(), testAccount))
+	// The account directory is replaced by a link to another account after it was read.
+	moved := filepath.Join(root, "moved")
+	workDirOpened = func() {
+		require.NoError(t, os.Rename(filepath.Join(root, testAccount), moved))
+		require.NoError(t, os.Symlink(filepath.Join(root, otherAccount), filepath.Join(root, testAccount)))
+	}
+	t.Cleanup(func() { workDirOpened = func() {} })
+	require.Error(t, retire(testAccount))
+	workDirOpened = func() {}
+	assert.True(t, exists(t, filepath.Join(root, otherAccount, "mig-2", ".terraform", "terraform.tfstate")))
+	require.NoError(t, os.Remove(filepath.Join(root, testAccount)))
+	require.NoError(t, os.Rename(moved, filepath.Join(root, testAccount)))
+
+	require.NoError(t, retire(testAccount))
 	assert.False(t, exists(t, filepath.Join(root, testAccount)))
 	assert.True(t, exists(t, filepath.Join(root, otherAccount, "mig-2")))
 	assert.True(t, exists(t, filepath.Join(root, pluginDir, "registry")))
-	require.NoError(t, s.RetireWorkDir(t.Context(), testAccount), "an absent directory reads back as retired")
+	require.NoError(t, retire(testAccount), "an absent directory reads back as retired")
 
 	// A link in place of the account directory is not followed.
 	require.NoError(t, os.Symlink(filepath.Join(root, otherAccount), filepath.Join(root, testAccount)))
-	require.Error(t, s.RetireWorkDir(t.Context(), testAccount))
+	require.Error(t, retire(testAccount))
 	assert.True(t, exists(t, filepath.Join(root, otherAccount, "mig-2")))
 }

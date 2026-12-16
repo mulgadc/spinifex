@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,8 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/nats-io/nats.go/jetstream"
 
+	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
@@ -28,44 +31,121 @@ const pluginDir = "plugins"
 
 // Reasons that hold an account retirement, in addition to the drain reasons.
 const (
-	RetireListIncomplete  = "listing-incomplete"
-	RetireUnsupported     = "key-unsupported"
-	RetireUnmarked        = "record-unmarked"
-	RetireDeleteFailed    = "delete-failed"
-	RetireRemains         = "remains-after-delete"
-	RetireWorkDirUnproven = "work-directory-unproven"
+	RetireIncomplete   = "inventory-incomplete"
+	RetireDeleteFailed = "delete-failed"
+	RetireRemains      = "remains-after-delete"
 )
 
+// SealProver proves that the account's seal and IAM name the operation and fence.
+type SealProver interface {
+	Proven(ctx context.Context, accountID, operationID string, fence uint64) error
+}
+
+var _ SealProver = (*accounttermination.Sealer)(nil)
+
+// WorkDirOwners are the owner nodes of the OpenTofu work directories.
+type WorkDirOwners interface {
+	// WorkDirPresent reads whether any owner node holds the account's work
+	// directory. An owner that cannot answer is an error.
+	WorkDirPresent(ctx context.Context, accountID string) (bool, error)
+	// RetireWorkDir removes the directory on every owner node, each owner
+	// proving the operation and fence first, and reads it back as absent.
+	RetireWorkDir(ctx context.Context, accountID, operationID string, fence uint64) error
+}
+
+var _ WorkDirOwners = (*Service)(nil)
+
+// InventoryItem is one owned thing of the account. Reason is empty for an
+// item that this build wrote and can remove.
+type InventoryItem struct {
+	Class  string
+	Key    string
+	Rev    uint64
+	Object bool
+	Record bool
+	Reason string
+}
+
+// AccountInventory is a read-only, validated enumeration of the account's
+// migration data, with one report for each declared class.
+type AccountInventory struct {
+	Items   []InventoryItem
+	Classes []accountlifecyclev1.ClassReport
+	// WorkDirPresent is true when an owner node holds the work directory.
+	WorkDirPresent bool
+}
+
+// Clean is true when every declared class is clean.
+func (inv AccountInventory) Clean() bool {
+	for _, c := range inv.Classes {
+		if c.Status != accountlifecyclev1.StatusClean {
+			return false
+		}
+	}
+	return len(inv.Classes) > 0
+}
+
+// Held is true when an item is invalid or a class could not be read whole.
+func (inv AccountInventory) Held() bool {
+	for _, c := range inv.Classes {
+		if c.Status == accountlifecyclev1.StatusIncomplete {
+			return true
+		}
+	}
+	return false
+}
+
 // RetireReport is the result of one retirement pass. Clean is true only when
-// fresh, complete reads after the deletes found nothing of the account.
+// no step of the pass failed and a fresh inventory after it is clean.
 type RetireReport struct {
-	Clean         bool
-	Drain         DrainReport
-	ObjectsClean  bool
-	WorkDirsClean bool
-	RecordsClean  bool
-	Blocked       []DrainBlocker
-	Removed       int
+	Clean     bool
+	Drain     DrainReport
+	Inventory AccountInventory
+	Blocked   []DrainBlocker
+	Removed   int
 }
 
 // AccountRetire removes the migration data of a sealed account after its
-// drain: the objects under its prefix, the OpenTofu work directory of each
-// owner node, and last its keys in the migration bucket. It keeps the seal,
-// the cleanup obligation, the CA, the plugin cache and other accounts.
+// drain: the objects under its prefix in the store's own bucket, the work
+// directory of each owner node, and last its keys in the migration bucket.
 type AccountRetire struct {
-	Drain *AccountDrain
-	// Objects is the platform object store that holds Drain.Store.Bucket.
-	Objects objectstore.ObjectStore
-	// WorkDirs returns nil only when every owner node has removed the
-	// account's work directory and read it back as absent.
-	WorkDirs func(ctx context.Context, accountID string) error
+	Drain    *AccountDrain
+	WorkDirs WorkDirOwners
+}
+
+// Inventory reads the account's data and validates each item. It writes
+// nothing. A store, owner or listing that cannot be read whole leaves its
+// class incomplete.
+func (r *AccountRetire) Inventory(ctx context.Context, accountID string) (AccountInventory, error) {
+	if r.Drain == nil || r.Drain.Store == nil || r.Drain.Store.KV == nil {
+		return AccountInventory{}, errors.New("account inventory is not wired")
+	}
+	if !validName(accountID) || accountID == pluginDir {
+		return AccountInventory{}, fmt.Errorf("invalid account ID %q", accountID)
+	}
+	b := newInventory()
+	r.objects(ctx, accountID, b)
+	switch {
+	case r.WorkDirs == nil:
+		b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonOwnerNotStopped)
+	default:
+		present, err := r.WorkDirs.WorkDirPresent(ctx, accountID)
+		if err != nil {
+			b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonStoreError)
+		} else if present {
+			b.inv.WorkDirPresent = true
+			b.count(migrationv1.ClassArtifact)
+		}
+	}
+	r.keys(ctx, accountID, b)
+	return b.done(), nil
 }
 
 // Retire runs one pass. It deletes nothing unless the seal and IAM name the
-// caller's operation and fence and the drain is done, and it proves that
-// authority again before each delete. Run it again until Clean.
+// caller's operation and fence, the drain is done and the inventory holds no
+// invalid or unread item. Run it again until Clean.
 func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID string, fence uint64) (RetireReport, error) {
-	if r.Drain == nil || r.Drain.Store == nil || r.Drain.Sealer == nil || r.Objects == nil {
+	if r.Drain == nil || r.Drain.Store == nil || r.Drain.Sealer == nil {
 		return RetireReport{}, errors.New("account retirement is not wired")
 	}
 	if !validName(accountID) || accountID == pluginDir {
@@ -80,292 +160,335 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 		rep.Blocked = dr.Blocked
 		return rep, nil
 	}
-	p := retirePass{r: r, ctx: ctx, account: accountID, rep: &rep, proven: func(before string) error {
+	inv, err := r.Inventory(ctx, accountID)
+	if err != nil {
+		return RetireReport{}, err
+	}
+	rep.Inventory = inv
+	if inv.Held() {
+		for _, it := range inv.Items {
+			if it.Reason != "" {
+				rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: it.Reason, Key: it.Key})
+			}
+		}
+		rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireIncomplete, Key: accountID})
+		return rep, nil
+	}
+	proven := func(before string) error {
 		if err := r.Drain.Sealer.Proven(ctx, accountID, operationID, fence); err != nil {
 			return fmt.Errorf("authority lost before %s: %w", before, err)
 		}
 		return nil
-	}}
-	if rep.ObjectsClean, err = p.objects(); err != nil || !rep.ObjectsClean {
-		return rep, err
 	}
-	if rep.WorkDirsClean, err = p.workDirs(); err != nil || !rep.WorkDirsClean {
-		return rep, err
+	failed := false
+	remove := func(it InventoryItem) error {
+		if err := proven("the delete of " + it.Key); err != nil {
+			return err
+		}
+		var err error
+		if it.Object {
+			st := r.Drain.Store
+			_, err = st.Objects.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(st.Bucket), Key: aws.String(it.Key)})
+		} else {
+			err = r.Drain.Store.KV.Purge(ctx, it.Key, jetstream.LastRevision(it.Rev))
+		}
+		if err != nil {
+			rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireDeleteFailed, Key: it.Key})
+			failed = true
+			return nil
+		}
+		rep.Removed++
+		return nil
 	}
-	if rep.RecordsClean, err = p.records(); err != nil || !rep.RecordsClean {
-		return rep, err
+	// Objects, then the work directories, then the keys, with the records
+	// last. A failed step ends the pass, so a later step never runs past it.
+	stages := []func(InventoryItem) bool{
+		func(it InventoryItem) bool { return it.Object },
+		nil,
+		func(it InventoryItem) bool { return !it.Object && !it.Record },
+		func(it InventoryItem) bool { return it.Record },
 	}
-	if err := p.proven("the retirement result"); err != nil {
+	for _, in := range stages {
+		if in == nil {
+			if inv.WorkDirPresent {
+				if err := r.WorkDirs.RetireWorkDir(ctx, accountID, operationID, fence); err != nil {
+					if errors.Is(err, accounttermination.ErrOperationMismatch) || errors.Is(err, accounttermination.ErrUnknown) {
+						return RetireReport{}, err
+					}
+					rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireDeleteFailed, Key: err.Error()})
+					failed = true
+				}
+			}
+		} else {
+			for _, it := range inv.Items {
+				if !in(it) {
+					continue
+				}
+				if err := remove(it); err != nil {
+					return RetireReport{}, err
+				}
+			}
+		}
+		if failed {
+			return rep, nil
+		}
+	}
+	after, err := r.Inventory(ctx, accountID)
+	if err != nil {
+		return RetireReport{}, err
+	}
+	rep.Inventory = after
+	if !after.Clean() {
+		for _, it := range after.Items {
+			rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireRemains, Key: it.Key})
+		}
+		if len(after.Items) == 0 {
+			rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireRemains, Key: accountID})
+		}
+		return rep, nil
+	}
+	if err := proven("the retirement result"); err != nil {
 		return RetireReport{}, err
 	}
 	rep.Clean = true
 	return rep, nil
 }
 
-type retirePass struct {
-	r       *AccountRetire
-	ctx     context.Context
-	account string
-	rep     *RetireReport
-	proven  func(before string) error
+// inventory builds the class reports while the items are read.
+type inventory struct {
+	inv     AccountInventory
+	classes map[string]*accountlifecyclev1.ClassReport
 }
 
-func (p *retirePass) block(reason, key string) {
-	p.rep.Blocked = append(p.rep.Blocked, DrainBlocker{Reason: reason, Key: key})
+func newInventory() *inventory {
+	b := &inventory{classes: map[string]*accountlifecyclev1.ClassReport{}}
+	for _, c := range migrationv1.Declaration().Classes {
+		b.classes[c] = &accountlifecyclev1.ClassReport{Class: c, Status: accountlifecyclev1.StatusClean}
+	}
+	return b
 }
 
-// objects deletes each owned object under the account prefix, then lists the
-// prefix again. A key that no builder makes is kept and holds the class.
-func (p *retirePass) objects() (bool, error) {
-	prefix := "migration/" + p.account + "/"
-	keys, err := p.listObjects(prefix)
-	if err != nil {
-		p.block(RetireListIncomplete, prefix)
-		return false, nil
+func (b *inventory) reason(class, reason string) {
+	c := b.classes[class]
+	if !slices.Contains(c.Reasons, reason) {
+		c.Reasons = append(c.Reasons, reason)
 	}
-	held := map[string]bool{}
-	for _, key := range keys {
-		if !ownedObject(p.account, key) {
-			p.block(RetireUnsupported, key)
-			held[key] = true
-			continue
-		}
-		if err := p.proven("the delete of " + key); err != nil {
-			return false, err
-		}
-		if _, err := p.r.Objects.DeleteObject(p.ctx, &s3.DeleteObjectInput{Bucket: aws.String(p.r.Drain.Store.Bucket), Key: aws.String(key)}); err != nil {
-			p.block(RetireDeleteFailed, key)
-			held[key] = true
-			continue
-		}
-		p.rep.Removed++
-	}
-	left, err := p.listObjects(prefix)
-	if err != nil {
-		p.block(RetireListIncomplete, prefix)
-		return false, nil
-	}
-	for _, key := range left {
-		if !held[key] {
-			p.block(RetireRemains, key)
-		}
-	}
-	return len(left) == 0, nil
 }
 
-func (p *retirePass) listObjects(prefix string) ([]string, error) {
-	objs, _, err := objectstore.ListAll(p.ctx, p.r.Objects, &s3.ListObjectsV2Input{Bucket: aws.String(p.r.Drain.Store.Bucket), Prefix: aws.String(prefix)})
-	if err != nil {
-		return nil, err
+func (b *inventory) fail(class, reason string) {
+	b.reason(class, reason)
+	b.classes[class].Status = accountlifecyclev1.StatusIncomplete
+}
+
+func (b *inventory) count(class string) {
+	c := b.classes[class]
+	c.Remaining++
+	if c.Status == accountlifecyclev1.StatusClean {
+		c.Status = accountlifecyclev1.StatusPresent
 	}
-	keys := make([]string, 0, len(objs))
+}
+
+func (b *inventory) add(it InventoryItem) {
+	b.inv.Items = append(b.inv.Items, it)
+	b.count(it.Class)
+	if it.Reason != "" {
+		b.fail(it.Class, accountlifecyclev1.ReasonUnreadableRecord)
+	}
+}
+
+func (b *inventory) done() AccountInventory {
+	for _, c := range migrationv1.Declaration().Classes {
+		b.inv.Classes = append(b.inv.Classes, *b.classes[c])
+	}
+	return b.inv
+}
+
+// objects lists the account prefix of the store's own bucket to exhaustion.
+func (r *AccountRetire) objects(ctx context.Context, accountID string, b *inventory) {
+	st := r.Drain.Store
+	lister, ok := st.Objects.(objectstore.ObjectStore)
+	if !ok || st.Bucket == "" {
+		b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonStoreError)
+		return
+	}
+	prefix := "migration/" + accountID + "/"
+	objs, prefixes, err := objectstore.ListAll(ctx, lister, &s3.ListObjectsV2Input{Bucket: aws.String(st.Bucket), Prefix: aws.String(prefix)})
+	if err != nil || len(prefixes) > 0 {
+		b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonStoreError)
+		return
+	}
 	for _, o := range objs {
 		if o == nil || o.Key == nil {
-			return nil, errors.New("the listing holds an object with no key")
-		}
-		keys = append(keys, *o.Key)
-	}
-	return keys, nil
-}
-
-func (p *retirePass) workDirs() (bool, error) {
-	if p.r.WorkDirs == nil {
-		p.block(RetireWorkDirUnproven, p.account)
-		return false, nil
-	}
-	if err := p.proven("the work directory removal"); err != nil {
-		return false, err
-	}
-	if err := p.r.WorkDirs(p.ctx, p.account); err != nil {
-		p.block(RetireWorkDirUnproven, err.Error())
-		return false, nil
-	}
-	return true, nil
-}
-
-// retireKey is one validated key and the revision that was read.
-type retireKey struct {
-	key    string
-	rev    uint64
-	record bool
-}
-
-// records purges the account's validated keys: summaries, admissions, client
-// tokens and index entries first, then the records, but only when nothing
-// else of the account is held. It lists every family again at the end.
-func (p *retirePass) records() (bool, error) {
-	kv := p.r.Drain.Store.KV
-	keys, complete := p.listRecords(kv)
-	if !complete {
-		return false, nil
-	}
-	var valid []retireKey
-	for _, key := range keys {
-		e, err := kv.Get(p.ctx, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonStoreError)
 			continue
 		}
+		it := InventoryItem{Class: migrationv1.ClassArtifact, Key: *o.Key, Object: true}
+		if !ownedObject(accountID, it.Key) {
+			it.Reason = BlockRecordShape
+		}
+		b.add(it)
+	}
+}
+
+// keys lists every key family of the account completely and validates each
+// key and value. Admissions are worker residue: they count, and the drain
+// alone clears them.
+func (r *AccountRetire) keys(ctx context.Context, accountID string, b *inventory) {
+	kv := r.Drain.Store.KV
+	for _, f := range accountFilters(accountID) {
+		keys, err := accounttermination.ListKeys(ctx, kv, f.filter)
 		if err != nil {
-			p.block(BlockUnreadable, key)
+			b.fail(f.class, accountlifecyclev1.ReasonStoreError)
 			continue
 		}
-		record, err := checkAccountKey(p.account, key, e.Value())
-		switch {
-		case errors.Is(err, errUnmarked):
-			p.block(RetireUnmarked, key)
-		case err != nil:
-			p.block(RetireUnsupported, key)
-		default:
-			valid = append(valid, retireKey{key: key, rev: e.Revision(), record: record})
+		for _, key := range keys {
+			if f.residue {
+				b.count(f.class)
+				b.reason(f.class, accountlifecyclev1.ReasonDraining)
+				continue
+			}
+			e, err := kv.Get(ctx, key)
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				b.fail(f.class, accountlifecyclev1.ReasonStoreError)
+				continue
+			}
+			it := InventoryItem{Class: f.class, Key: key, Rev: e.Revision()}
+			class, record, err := checkAccountKey(accountID, key, e.Value())
+			switch {
+			case errors.Is(err, errUnmarked):
+				it.Reason = BlockNotMarked
+			case err != nil:
+				it.Reason = BlockRecordShape
+			default:
+				it.Class, it.Record = class, record
+			}
+			b.add(it)
 		}
 	}
-	slices.SortStableFunc(valid, func(a, b retireKey) int {
-		switch {
-		case a.record == b.record:
-			return 0
-		case a.record:
-			return 1
-		}
-		return -1
-	})
-	for _, k := range valid {
-		if k.record && len(p.rep.Blocked) > 0 {
-			break
-		}
-		if err := p.proven("the purge of " + k.key); err != nil {
-			return false, err
-		}
-		if err := kv.Purge(p.ctx, k.key, jetstream.LastRevision(k.rev)); err != nil {
-			p.block(RetireDeleteFailed, k.key)
-			continue
-		}
-		p.rep.Removed++
-	}
-	held := len(p.rep.Blocked)
-	left, complete := p.listRecords(kv)
-	if !complete {
-		return false, nil
-	}
-	if held == 0 {
-		for _, key := range left {
-			p.block(RetireRemains, key)
-		}
-	}
-	return len(left) == 0, nil
 }
 
-// listRecords lists every key family of the account completely. A family
-// that ends early holds the class.
-func (p *retirePass) listRecords(kv jetstream.KeyValue) ([]string, bool) {
-	var keys []string
-	complete := true
-	for _, f := range accountFilters(p.account) {
-		got, err := accounttermination.ListKeys(p.ctx, kv, f)
-		if err != nil {
-			p.block(RetireListIncomplete, f)
-			complete = false
-			continue
-		}
-		keys = append(keys, got...)
-	}
-	return keys, complete
+// BlockNotMarked is a migration record that carries no delete request.
+const BlockNotMarked = "record-unmarked"
+
+type keyFamily struct {
+	filter  string
+	class   string
+	residue bool
 }
 
 // accountFilters match every migration key of the account in the shared
-// bucket except its seal, its cleanup obligation and its admissions.
-func accountFilters(accountID string) []string {
-	f := []string{}
-	for _, prefix := range []string{"asum", "msum", "admit", "jobtoken", "assess", "mig"} {
-		f = append(f, prefix+"."+accountID+".>")
+// bucket except its seal and its cleanup obligation.
+func accountFilters(accountID string) []keyFamily {
+	a := migrationv1.ClassAssessment
+	m := migrationv1.ClassMigration
+	f := []keyFamily{
+		{filter: "asum." + accountID + ".>", class: a}, {filter: "admit." + accountID + ".>", class: a},
+		{filter: "assess." + accountID + ".>", class: a}, {filter: "msum." + accountID + ".>", class: m},
+		{filter: "mig." + accountID + ".>", class: m}, {filter: "jobtoken." + accountID + ".>", class: m},
+		{filter: "jobidx.*." + accountID, class: m}, {filter: "jobidx.*." + accountID + ".>", class: m},
+		{filter: accounttermination.AdmissionFilter(accountID), class: m, residue: true},
 	}
-	for _, kind := range []string{"assess", "mig"} {
-		f = append(f, indexHeadKey(kind, accountID), indexHeadKey(kind, accountID)+".>")
+	for _, c := range connect.AccountFilters(accountID) {
+		f = append(f, keyFamily{filter: c, class: migrationv1.ClassConnection})
 	}
-	return append(f, connect.AccountFilters(accountID)...)
+	return f
 }
 
 var errUnmarked = errors.New("the record is not marked for deletion")
 
 // checkAccountKey validates one key of the account and its value: the
-// account, the kind, the record identity and the schema. record is true for
-// an assessment, migration or connection record.
-func checkAccountKey(accountID, key string, raw []byte) (record bool, err error) {
+// account, the kind, the record identity and the schema. It returns the
+// declared class and whether the key is a record.
+func checkAccountKey(accountID, key string, raw []byte) (class string, record bool, err error) {
 	bad := fmt.Errorf("%w: %s", ErrRecordShape, key)
 	kind, rest, _ := strings.Cut(key, ".")
 	switch kind {
 	case "jobidx":
-		return false, checkIndexKey(accountID, key, raw)
+		return checkIndexKey(accountID, key, raw)
 	case "token", "connidx", "conn":
-		return connect.CheckAccountKey(accountID, key, raw)
+		record, err := connect.CheckAccountKey(accountID, key, raw)
+		return migrationv1.ClassConnection, record, err
 	}
 	id, ok := strings.CutPrefix(rest, accountID+".")
 	if !ok {
-		return false, bad
+		return "", false, bad
 	}
+	a, m := migrationv1.ClassAssessment, migrationv1.ClassMigration
 	switch kind {
 	case "asum":
 		var st AssessmentStatus
 		if !validJobID("asmt", id) || strict(raw, &st) != nil || st.AccountID != accountID || st.AssessmentID != id {
-			return false, bad
+			return "", false, bad
 		}
+		return a, false, nil
 	case "msum":
 		var st MigrationStatus
 		if !validJobID("mig", id) || strict(raw, &st) != nil || st.AccountID != accountID || st.MigrationID != id {
-			return false, bad
+			return "", false, bad
 		}
+		return m, false, nil
 	case "admit":
 		var adm Admission
 		if !validJobID("asmt", id) || strict(raw, &adm) != nil || adm.AssessmentID != id {
-			return false, bad
+			return "", false, bad
 		}
+		return a, false, nil
 	case "jobtoken":
-		if h, err := hex.DecodeString(id); err != nil || len(h) != 16 || hex.EncodeToString(h) != id ||
-			!(validJobID("asmt", string(raw)) || validJobID("mig", string(raw))) {
-			return false, bad
+		h, err := hex.DecodeString(id)
+		if err != nil || len(h) != 16 || hex.EncodeToString(h) != id {
+			return "", false, bad
 		}
+		switch {
+		case validJobID("asmt", string(raw)):
+			return a, false, nil
+		case validJobID("mig", string(raw)):
+			return m, false, nil
+		}
+		return "", false, bad
 	case "assess":
-		var a Assessment
-		if !validJobID("asmt", id) || strict(raw, &a) != nil || a.AccountID != accountID || a.AssessmentID != id ||
-			!slices.Contains([]string{StatusRunning, StatusSucceeded, StatusFailed}, a.Status) {
-			return false, bad
+		var as Assessment
+		if !validJobID("asmt", id) || strict(raw, &as) != nil || as.AccountID != accountID || as.AssessmentID != id ||
+			!slices.Contains([]string{StatusRunning, StatusSucceeded, StatusFailed}, as.Status) {
+			return "", false, bad
 		}
-		return true, nil
+		return a, true, nil
 	case "mig":
-		var m Migration
-		if !validJobID("mig", id) || strict(raw, &m) != nil || m.checkShape(accountID, id) != nil {
-			return false, bad
+		var mg Migration
+		if !validJobID("mig", id) || strict(raw, &mg) != nil || mg.checkShape(accountID, id) != nil {
+			return "", false, bad
 		}
-		if !m.DeleteRequested {
-			return false, fmt.Errorf("%w: %s", errUnmarked, key)
+		if !mg.DeleteRequested {
+			return "", false, fmt.Errorf("%w: %s", errUnmarked, key)
 		}
-		return true, nil
-	default:
-		return false, bad
+		return m, true, nil
 	}
-	return false, nil
+	return "", false, bad
 }
 
-func checkIndexKey(accountID, key string, raw []byte) error {
+func checkIndexKey(accountID, key string, raw []byte) (string, bool, error) {
 	bad := fmt.Errorf("%w: %s", ErrRecordShape, key)
-	for _, kind := range []string{"assess", "mig"} {
+	for kind, class := range map[string]string{"assess": migrationv1.ClassAssessment, "mig": migrationv1.ClassMigration} {
 		head := indexHeadKey(kind, accountID)
 		if key == head {
 			var h indexHead
 			if strict(raw, &h) != nil || h.Last < 0 {
-				return bad
+				return "", false, bad
 			}
-			return nil
+			return class, false, nil
 		}
 		if n, ok := strings.CutPrefix(key, head+"."); ok {
 			i, err := strconv.Atoi(n)
 			var ids indexIDs
-			if err != nil || indexChunkKey(kind, accountID, i) != key || strict(raw, &ids) != nil {
-				return bad
+			if err != nil || i < 0 || indexChunkKey(kind, accountID, i) != key || strict(raw, &ids) != nil {
+				return "", false, bad
 			}
-			return nil
+			return class, false, nil
 		}
 	}
-	return bad
+	return "", false, bad
 }
 
 // ownedObject is true only for a key that a key builder makes for the
@@ -380,18 +503,22 @@ func ownedObject(accountID, key string) bool {
 		return false
 	}
 	id := parts[1]
+	page := func(s string) (int, bool) {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, ".json"))
+		return n, err == nil && n >= 0
+	}
 	switch {
 	case parts[0] == "assessments" && len(parts) == 4 && parts[2] == "map" && validJobID("asmt", id):
-		n, err := strconv.Atoi(strings.TrimSuffix(parts[3], ".json"))
-		return err == nil && mapPageKey(accountID, id, n) == key
+		n, ok := page(parts[3])
+		return ok && mapPageKey(accountID, id, n) == key
 	case parts[0] != "migrations" || !validJobID("mig", id):
 		return false
 	case len(parts) == 3:
 		return projectFileKey(accountID, id, archiveName) == key
 	case parts[2] == "results" && len(parts) == 5:
-		rev, err1 := strconv.ParseUint(parts[3], 10, 64)
-		n, err2 := strconv.Atoi(strings.TrimSuffix(parts[4], ".json"))
-		return err1 == nil && err2 == nil && resultsPageKey(accountID, id, rev, n) == key
+		rev, err := strconv.ParseUint(parts[3], 10, 64)
+		n, ok := page(parts[4])
+		return err == nil && ok && resultsPageKey(accountID, id, rev, n) == key
 	case parts[2] == "files":
 		name := strings.Join(parts[3:], "/")
 		return validFileName(name) == nil && projectFileKey(accountID, id, name) == key
@@ -399,74 +526,125 @@ func ownedObject(accountID, key string) bool {
 	return false
 }
 
+// workDirOpened runs between the read of the account directory and its
+// open. Tests replace the directory there.
+var workDirOpened = func() {}
+
+// WorkDirPresent reads whether this node holds the account's work directory.
+func (s *Service) WorkDirPresent(ctx context.Context, accountID string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if s.Config.WorkDir == "" || !validName(accountID) || accountID == pluginDir {
+		return false, fmt.Errorf("no work directory of account %q", accountID)
+	}
+	_, err := os.Lstat(filepath.Join(s.Config.WorkDir, accountID))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // RetireWorkDir removes the account's OpenTofu work directory on this node
-// and reads it back as absent. It removes nothing if an entry is not a
-// migration directory or a run of this process still uses one.
-func (s *Service) RetireWorkDir(ctx context.Context, accountID string) error {
+// and reads it back as absent. It proves the operation and fence first, and
+// removes nothing beside an entry that is not a migration directory.
+func (s *Service) RetireWorkDir(ctx context.Context, accountID, operationID string, fence uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.Config.WorkDir == "" || !validName(accountID) || accountID == pluginDir {
+	if s.Config.WorkDir == "" || !validName(accountID) || accountID == pluginDir || s.Seals == nil {
 		return fmt.Errorf("no work directory of account %q to retire", accountID)
 	}
-	root := filepath.Join(s.Config.WorkDir, accountID)
-	fi, err := os.Lstat(root)
+	base, err := os.OpenRoot(s.Config.WorkDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read %s: %w", root, err)
+		return fmt.Errorf("open the work directory: %w", err)
+	}
+	defer func() { _ = base.Close() }()
+	fi, err := base.Lstat(accountID)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", accountID, err)
 	}
 	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory; nothing is removed", root)
+		return fmt.Errorf("the work directory of %s is not a directory; nothing is removed", accountID)
 	}
-	entries, err := os.ReadDir(root)
+	workDirOpened()
+	dir, err := base.OpenRoot(accountID)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", root, err)
+		return fmt.Errorf("open %s: %w", accountID, err)
 	}
-	var dirs []string
-	for _, e := range entries {
-		if !e.IsDir() || !validJobID("mig", e.Name()) {
-			return fmt.Errorf("%s holds %s, which is not a migration directory; nothing is removed", root, e.Name())
-		}
-		dirs = append(dirs, filepath.Join(root, e.Name()))
+	defer func() { _ = dir.Close() }()
+	if opened, err := dir.Stat("."); err != nil || !os.SameFile(fi, opened) {
+		return fmt.Errorf("the work directory of %s changed while it was opened; nothing is removed", accountID)
 	}
-	for i, dir := range dirs {
-		if !s.enterDir(dir) {
-			for _, d := range dirs[:i] {
-				s.leaveDir(d)
-			}
-			return fmt.Errorf("a run of this process uses %s; nothing is removed", dir)
-		}
+	names, err := readNames(dir)
+	if err != nil {
+		return err
 	}
+	var held []string
 	defer func() {
-		for _, d := range dirs {
+		for _, d := range held {
 			s.leaveDir(d)
 		}
 	}()
-	for _, dir := range dirs {
-		if err := os.RemoveAll(dir); err != nil {
-			return fmt.Errorf("remove %s: %w", dir, err)
+	for _, n := range names {
+		e, err := dir.Lstat(n)
+		if err != nil || !e.IsDir() || !validJobID("mig", n) {
+			return fmt.Errorf("the work directory of %s holds %s, which is not a migration directory; nothing is removed", accountID, n)
+		}
+		path := filepath.Join(s.Config.WorkDir, accountID, n)
+		if !s.enterDir(path) {
+			return fmt.Errorf("a run of this process uses %s; nothing is removed", path)
+		}
+		held = append(held, path)
+	}
+	for _, n := range names {
+		if err := s.Seals.Proven(ctx, accountID, operationID, fence); err != nil {
+			return fmt.Errorf("authority lost before the removal of %s: %w", n, err)
+		}
+		if err := dir.RemoveAll(n); err != nil {
+			return fmt.Errorf("remove %s: %w", n, err)
 		}
 	}
-	if err := os.Remove(root); err != nil {
-		return fmt.Errorf("remove %s: %w", root, err)
+	if err := s.Seals.Proven(ctx, accountID, operationID, fence); err != nil {
+		return fmt.Errorf("authority lost before the removal of %s: %w", accountID, err)
 	}
-	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%s is still present after the removal", root)
+	if now, err := base.Lstat(accountID); err != nil || !os.SameFile(fi, now) {
+		return fmt.Errorf("the work directory of %s changed during the removal", accountID)
+	}
+	if err := base.Remove(accountID); err != nil {
+		return fmt.Errorf("remove %s: %w", accountID, err)
+	}
+	if _, err := base.Lstat(accountID); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("the work directory of %s is still present after the removal", accountID)
 	}
 	return nil
 }
 
-// strict decodes one JSON value and refuses fields this build does not know.
+func readNames(dir *os.Root) ([]string, error) {
+	f, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Readdirnames(-1)
+}
+
+// strict decodes exactly one JSON value and refuses fields this build does
+// not know and anything after the value.
 func strict(raw []byte, v any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
 		return err
 	}
-	if d.More() {
-		return errors.New("trailing data")
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("data after the value")
 	}
 	return nil
 }

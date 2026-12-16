@@ -647,6 +647,7 @@ func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn fu
 
 // updateRecord is UpdateMigration with no status write. A writer that holds
 // no admission uses it, so a drain that sees the record sees its last write.
+// It refuses a record with a field this build does not know, and keeps it.
 func (s *Store) updateRecord(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
 	return s.updateMigration(ctx, accountID, id, fn, false)
 }
@@ -662,7 +663,12 @@ func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn fu
 			return nil, fmt.Errorf("read %s: %w", key, err)
 		}
 		var m Migration
-		if err := json.Unmarshal(e.Value(), &m); err != nil {
+		if status {
+			err = json.Unmarshal(e.Value(), &m)
+		} else if err = strict(e.Value(), &m); err != nil {
+			err = fmt.Errorf("%w: %w", ErrRecordShape, err)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("decode %s: %w", key, err)
 		}
 		if err := fn(&m); err != nil {

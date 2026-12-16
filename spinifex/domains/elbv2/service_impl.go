@@ -1505,7 +1505,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		for _, subnetID := range subnets {
 			eniIn := &ec2.CreateNetworkInterfaceInput{
 				SubnetId:    aws.String(subnetID),
-				Description: aws.String(fmt.Sprintf("ELB %s/%s/%s", arnPathSegment, name, lbID)),
+				Description: aws.String(lbENIDescription(arnPathSegment, name, lbID)),
 				TagSpecifications: []*ec2.TagSpecification{
 					{
 						ResourceType: aws.String("network-interface"),
@@ -2811,7 +2811,7 @@ func (s *ELBv2ServiceImpl) DescribeTargetHealth(ctx context.Context, input *elbv
 		var reason string
 		if !inUse && t.HealthState != TargetHealthDraining {
 			state = TargetHealthUnused
-			healthDesc = "Target group is not configured to receive traffic from a load balancer"
+			healthDesc = "Target group is not configured to receive traffic from the load balancer"
 			reason = "Target.NotInUse"
 		}
 

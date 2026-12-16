@@ -500,6 +500,15 @@ func TestSetSubnets_AddSubnet(t *testing.T) {
 
 	lb := describeLB(t, svc, arn)
 	assert.ElementsMatch(t, []string{sub1, sub2}, subnetIDsOfLB(lb))
+
+	// AWS describes every ELB interface as "ELB app/<name>/<id>", also one added later.
+	enis, err := vpcSvc.DescribeNetworkInterfaces(context.Background(), &ec2.DescribeNetworkInterfacesInput{
+		Filters: []*ec2.Filter{{Name: aws.String("subnet-id"), Values: []*string{aws.String(sub2)}}},
+	}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, enis.NetworkInterfaces, 1)
+	lbID := arn[strings.LastIndex(arn, "/")+1:]
+	assert.Equal(t, "ELB app/add-lb/"+lbID, aws.StringValue(enis.NetworkInterfaces[0].Description))
 }
 
 func TestSetSubnets_RemoveSubnet(t *testing.T) {

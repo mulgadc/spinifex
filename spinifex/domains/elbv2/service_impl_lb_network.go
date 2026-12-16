@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
@@ -350,11 +351,16 @@ func subnetENIMap(lb *LoadBalancerRecord) map[string]string {
 	return m
 }
 
+// lbENIDescription is the AWS description of a load balancer's interface.
+func lbENIDescription(arnPathSegment, name, lbID string) string {
+	return fmt.Sprintf("ELB %s/%s/%s", arnPathSegment, name, lbID)
+}
+
 // createLBENI creates a managed ENI in the given subnet, returning the ENI ID and AZ.
 func (s *ELBv2ServiceImpl) createLBENI(ctx context.Context, subnetID string, lb *LoadBalancerRecord, accountID string) (eniID, az string, err error) {
 	eniIn := &ec2.CreateNetworkInterfaceInput{
 		SubnetId:    aws.String(subnetID),
-		Description: aws.String(fmt.Sprintf("ELB %s/%s", lb.Name, lb.LoadBalancerID)),
+		Description: aws.String(lbENIDescription(resourcearn.ELBv2LBPathSegment(lb.Type), lb.Name, lb.LoadBalancerID)),
 		TagSpecifications: []*ec2.TagSpecification{
 			{
 				ResourceType: aws.String("network-interface"),

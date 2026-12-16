@@ -1061,6 +1061,9 @@ func TestRegisterTargets(t *testing.T) {
 	assert.Equal(t, "i-aaa111", *health.TargetHealthDescriptions[0].Target.Id)
 	assert.Equal(t, int64(80), *health.TargetHealthDescriptions[0].Target.Port)
 	assert.Equal(t, "unused", *health.TargetHealthDescriptions[0].TargetHealth.State)
+	assert.Equal(t, "Target.NotInUse", aws.StringValue(health.TargetHealthDescriptions[0].TargetHealth.Reason))
+	assert.Equal(t, "Target group is not configured to receive traffic from the load balancer",
+		aws.StringValue(health.TargetHealthDescriptions[0].TargetHealth.Description))
 
 	// Second target should use override port
 	assert.Equal(t, "i-bbb222", *health.TargetHealthDescriptions[1].Target.Id)

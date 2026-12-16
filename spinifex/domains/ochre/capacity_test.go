@@ -106,12 +106,9 @@ func TestCheckCapacity(t *testing.T) {
 	}
 }
 
-// TestCheckCapacity_ClaimedDeviceIsNotFree pins the defect that kept Ochre's
-// LRU eviction dormant: Claim records InstanceID and deliberately leaves
-// Available set, because Available tracks device health and Release clears it
-// only when a vfio rebind fails. Reading Available alone let a GPU held by a
-// running serving VM admit, so Ensure never took its capacity refusal and
-// evictForCapacity was never reached.
+// Claim records InstanceID and leaves Available set, since Available tracks
+// device health. A GPU held by a running serving VM must still refuse
+// admission, or Ensure never takes its capacity refusal.
 func TestCheckCapacity_ClaimedDeviceIsNotFree(t *testing.T) {
 	pool := []gpu.PoolEntry{
 		{Device: gpu.GPUDevice{PCIAddress: "0000:5e:00.0", MemoryMiB: 8188}, Available: true, InstanceID: "i-abc"},

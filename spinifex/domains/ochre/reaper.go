@@ -10,7 +10,6 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
-	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 )
 
 // KeyReaper is the reaper's leader lease in the sync bucket.
@@ -20,22 +19,20 @@ const KeyReaper = "ochre.reaper"
 const (
 	reaperLeaseTTL        = 60 * time.Second
 	defaultReaperInterval = 30 * time.Second
-	defaultIdleTTL        = 15 * time.Minute // How long an endpoint must have been idle before its GPU is taken back.
-	maxScrapeFailures     = 5                // Consecutive failed observations after which an unreachable endpoint is logged for owner action.
-	defaultScrapeTimeout  = 5 * time.Second  // Per-scrape budget.
+	maxScrapeFailures     = 5               // Consecutive failed observations after which an unreachable endpoint is logged for owner action.
+	defaultScrapeTimeout  = 5 * time.Second // Per-scrape budget.
 )
 
 // ReaperDeps are the reaper's overridable knobs. Every zero value takes the
 // constant above; they exist so a test does not wait out production cadence.
 type ReaperDeps struct {
 	Interval      time.Duration
-	IdleTTL       time.Duration
 	ScrapeTimeout time.Duration
 }
 
-// Reaper is the leader-elected idle-reclaim loop. One node holds the lease and
-// does the scraping and reaping; every node keeps serving the API, so a
-// leaderless gap delays a reclaim rather than failing a request.
+// Reaper is the leader-elected observation loop. One node holds the lease and
+// records each READY endpoint's load and liveness; it never tears one down.
+// Every node keeps serving the API, so a leaderless gap only delays a sample.
 type Reaper struct {
 	svc   *Service
 	deps  ReaperDeps
@@ -57,13 +54,6 @@ func (r *Reaper) interval() time.Duration {
 		return r.deps.Interval
 	}
 	return defaultReaperInterval
-}
-
-func (r *Reaper) idleTTL() time.Duration {
-	if r.deps.IdleTTL > 0 {
-		return r.deps.IdleTTL
-	}
-	return defaultIdleTTL
 }
 
 func (r *Reaper) scrapeTimeout() time.Duration {
@@ -125,9 +115,9 @@ func (r *Reaper) IsLeader() bool {
 	return r.lease.Held()
 }
 
-// sweepOnce scrapes every READY endpoint once and acts on what it saw, while
-// the acquisition lost belongs to holds. One endpoint's failure does not stop
-// the pass: the others still need deciding.
+// sweepOnce observes every READY endpoint once, while the acquisition lost
+// belongs to holds. One endpoint's failure does not stop the pass: the others
+// still need observing.
 func (r *Reaper) sweepOnce(ctx context.Context, lost <-chan struct{}) error {
 	recs, err := r.svc.store.list(ctx, awsidentifiers.GlobalAccountID)
 	if err != nil {
@@ -144,18 +134,16 @@ func (r *Reaper) sweepOnce(ctx context.Context, lost <-chan struct{}) error {
 			slog.InfoContext(ctx, "bedrock reaper: lease lost; ending the sweep", "key", r.lease.Key())
 			break
 		}
-		if err := r.sweepEndpoint(ctx, rec, lost); err != nil {
+		if err := r.sweepEndpoint(ctx, rec); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", rec.ModelID, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-// reaperScrapesMetrics reports whether rec exposes the vLLM Prometheus series
-// idle-reclaim reads. Only a bundle with a generative (vLLM) member does; a
-// service-only bundle (embed/rerank) has no such load metrics and is
-// liveness-probed instead. A record with no members recorded (one predating
-// the Members field) is treated as vLLM, preserving the original behaviour.
+// reaperScrapesMetrics reports whether rec has a generative (vLLM) member whose
+// load metrics the reaper scrapes; a service-only bundle is liveness-probed.
+// A record with no members (one predating the Members field) counts as vLLM.
 func reaperScrapesMetrics(rec EndpointRecord) bool {
 	if len(rec.Members) == 0 {
 		return true
@@ -168,13 +156,13 @@ func reaperScrapesMetrics(rec EndpointRecord) bool {
 	return false
 }
 
-// sweepEndpoint decides one endpoint's fate from a single probe.
-func (r *Reaper) sweepEndpoint(ctx context.Context, rec EndpointRecord, lost <-chan struct{}) error {
+// sweepEndpoint records one endpoint's observation from a single probe.
+func (r *Reaper) sweepEndpoint(ctx context.Context, rec EndpointRecord) error {
 	scrapeCtx, cancel := context.WithTimeout(ctx, r.scrapeTimeout())
 	defer cancel()
 
-	// A bundle with no vLLM member exposes no load metrics to reclaim on, so
-	// it is kept warm and only liveness-probed rather than idle-scraped.
+	// A bundle with no vLLM member exposes no load metrics, so it is only
+	// liveness-probed.
 	if !reaperScrapesMetrics(rec) {
 		return r.sweepLiveness(scrapeCtx, rec)
 	}
@@ -192,22 +180,11 @@ func (r *Reaper) sweepEndpoint(ctx context.Context, rec EndpointRecord, lost <-c
 	if !sample.idle(rec.SuccessTotal) {
 		updated.LastActiveAt = now
 	}
-
-	if r.shouldReap(updated, now) {
-		slog.InfoContext(ctx, "bedrock reaper: reclaiming an idle endpoint",
-			"model", rec.ModelID, "instanceId", rec.InstanceID,
-			"idle_ms", otelsetup.Millis(now.Sub(updated.LastActive())))
-		if _, err := r.reclaim(ctx, rec, lost); err != nil {
-			return fmt.Errorf("reap idle endpoint: %w", err)
-		}
-		return nil
-	}
 	return r.persistObservation(ctx, rec, updated)
 }
 
 // sweepLiveness probes a service-only bundle's /health and records the result.
-// A healthy probe refreshes the warm clock; such a bundle stays warm on the
-// retrieval hot path, so it is never idle-reclaimed.
+// A healthy probe refreshes the warm clock.
 func (r *Reaper) sweepLiveness(ctx context.Context, rec EndpointRecord) error {
 	if !probeOnce(ctx, r.svc.httpClient(), rec.BaseURL+"/health") {
 		return r.recordScrapeFailure(ctx, rec, fmt.Errorf("liveness probe of %s/health failed", rec.BaseURL))
@@ -216,19 +193,6 @@ func (r *Reaper) sweepLiveness(ctx context.Context, rec EndpointRecord) error {
 	updated.ScrapeFailures = 0
 	updated.LastActiveAt = time.Now().UTC()
 	return r.persistObservation(ctx, rec, updated)
-}
-
-// shouldReap applies the two rules an idle endpoint must clear before its GPU
-// is taken back: it must be idle for a full idleTTL, and it must have been
-// READY for one. The second is not implied by the first — without it an
-// endpoint could be reclaimed in the window between reaching READY and its
-// first request landing, which is exactly the request that launched it.
-func (r *Reaper) shouldReap(rec EndpointRecord, now time.Time) bool {
-	if rec.Pinned || rec.InFlight > 0 {
-		return false
-	}
-	ttl := r.idleTTL()
-	return now.Sub(rec.LastActive()) >= ttl && now.Sub(rec.ReadyAt) >= ttl
 }
 
 // recordScrapeFailure counts an unknown sample and keeps the endpoint. A VM
@@ -248,19 +212,6 @@ func (r *Reaper) recordScrapeFailure(ctx context.Context, rec EndpointRecord, ca
 			"consecutiveFailures", updated.ScrapeFailures, "err", cause)
 	}
 	return r.persistObservation(ctx, rec, updated)
-}
-
-// reclaim tears rec down if it is still the record this sweep read and lost
-// has not closed, reporting whether it did. A refusal leaves the endpoint to
-// whoever changed it or now leads, so it is not a failed sweep.
-func (r *Reaper) reclaim(ctx context.Context, rec EndpointRecord, lost <-chan struct{}) (bool, error) {
-	err := r.svc.reclaim(ctx, rec, func() bool { return leading(lost) })
-	if errors.Is(err, errReclaimSuperseded) {
-		slog.InfoContext(ctx, "bedrock reaper: endpoint changed or lease lost; not reclaiming",
-			"model", rec.ModelID, "instanceId", rec.InstanceID)
-		return false, nil
-	}
-	return err == nil, err
 }
 
 // persistObservation CAS-writes the sweep's findings, and only when they

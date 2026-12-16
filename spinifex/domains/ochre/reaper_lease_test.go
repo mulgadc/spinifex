@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 	"github.com/nats-io/nats.go/jetstream"
@@ -34,7 +33,11 @@ func (f *reaperFixture) gateNextScrape() *gatedTransport {
 func (g *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if strings.HasSuffix(req.URL.Path, "/metrics") && g.armed.CompareAndSwap(true, false) {
 		close(g.entered)
-		<-g.release
+		select {
+		case <-g.release:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
 	}
 	return g.inner.RoundTrip(req)
 }
@@ -61,37 +64,47 @@ func (f *reaperFixture) stealLease(t *testing.T, syncKV jetstream.KeyValue) {
 	require.Eventually(t, func() bool { return !f.reaper.IsLeader() }, 5*time.Second, time.Millisecond)
 }
 
-// sweepAcrossALeaseLoss runs one leader's tick whose scrape is held until
-// another holder has taken the lease, then lets the scrape answer and waits
+// sweepAcrossALeaseLoss runs one leader's tick whose scrape is held while the
+// lease is released and taken by node-b, then lets the scrape answer and waits
 // for the tick to finish.
 func (f *reaperFixture) sweepAcrossALeaseLoss(t *testing.T) {
 	t.Helper()
-	syncKV := f.shortLease(t)
-	lead(t, f.reaper)
+	tok := lead(t, f.reaper)
 	gate := f.gateNextScrape()
-
 	swept := make(chan struct{})
 	go func() { defer close(swept); f.reaper.tick(t.Context()) }()
-	<-gate.entered
-	f.stealLease(t, syncKV)
+	awaitClosed(t, gate.entered, "the leader's tick to reach its scrape")
+
+	f.reaper.lease.Unlock(t.Context(), tok)
+	lead(t, testReaper(t, f.svc, "node-b", ReaperDeps{}))
+	require.False(t, f.reaper.IsLeader(), "fixture: node-b leads")
 	close(gate.release)
-	<-swept
+	awaitClosed(t, swept, "the gated tick to finish")
 }
 
-// ADR-0003:S7 invariant for the idle-reclaim path: a sweep that read an idle
-// endpoint as leader and lost the lease before acting leaves it to the new
-// leader, so two nodes never tear down the same serving VM.
-func TestReaper_ADR0003S7_IdleReclaimStopsWhenTheLeaseIsLostMidSweep(t *testing.T) {
+func awaitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// ADR-0003:S7 invariant: a sweep that read an idle endpoint as leader and
+// lost the lease mid-scrape tears nothing down.
+func TestReaper_ADR0003S7_LeaseLostMidSweepKeepsEndpoint(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Minute})
+	f := newReaperFixture(t, ReaperDeps{})
 	rec := f.ready(t)
-	f.age(t, 10*time.Minute, 10*time.Minute)
+	f.age(t, 2*time.Hour, 2*time.Hour)
 
 	f.sweepAcrossALeaseLoss(t)
 
-	_, found := f.current(t)
-	assert.True(t, found, "a sweep that lost the lease must not reclaim")
-	assert.NotContains(t, f.harness.launcher.terminations(), rec.InstanceID)
+	got, found := f.current(t)
+	require.True(t, found, "a sweep that lost the lease must keep the endpoint")
+	assert.Equal(t, rec.InstanceID, got.InstanceID)
+	assertNothingTornDown(t, f.harness)
 }
 
 // replace deletes the endpoint and launches it again, returning the old and
@@ -108,97 +121,21 @@ func (f *reaperFixture) replace(t *testing.T) (old, replacement EndpointRecord) 
 	return old, replacement
 }
 
-// ADR-0003:S7 invariant: a reclaim that reaches the record after the endpoint
-// was relaunched must not tear the replacement down.
-func TestService_ADR0003S7_ReclaimRefusesAReplacedEndpoint(t *testing.T) {
-	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{})
-	f.ready(t)
-	old, replacement := f.replace(t)
-
-	err := f.svc.reclaim(t.Context(), old, func() bool { return true })
-	require.ErrorIs(t, err, errReclaimSuperseded)
-
-	cur, found := f.current(t)
-	require.True(t, found)
-	assert.Equal(t, StateReady, cur.State)
-	assert.Equal(t, replacement.InstanceID, cur.InstanceID)
-	assert.NotContains(t, f.harness.launcher.terminations(), replacement.InstanceID)
-}
-
-// ADR-0003:S7 invariant: leadership is judged once the key is locked, so a
-// reclaim that waited out another operation and lost the lease meanwhile
-// terminates nothing.
-func TestService_ADR0003S7_ReclaimRefusesOnceTheLeaseIsLost(t *testing.T) {
-	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{})
-	rec := f.ready(t)
-	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
-
-	var askedUnderLock bool
-	stillLeads := func() bool {
-		f.svc.ensureMu.mu.Lock()
-		m := f.svc.ensureMu.locks[key]
-		f.svc.ensureMu.mu.Unlock()
-		if m.TryLock() {
-			m.Unlock()
-		} else {
-			askedUnderLock = true
-		}
-		return false
-	}
-	require.ErrorIs(t, f.svc.reclaim(t.Context(), rec, stillLeads), errReclaimSuperseded)
-
-	assert.True(t, askedUnderLock, "leadership must be judged under the key's mutex")
-	cur, found := f.current(t)
-	require.True(t, found)
-	assert.Equal(t, StateReady, cur.State)
-	assert.Empty(t, f.harness.launcher.terminations())
-}
-
-// ADR-0003:S7 invariant: a reclaim admitted while leading that commits after a
-// lease loss yields to anything the new leader wrote, since that moves the
-// revision the draining CAS is fenced on.
-func TestService_ADR0003S7_ReclaimAdmittedBeforeALeaseLossYieldsToTheNewLeader(t *testing.T) {
-	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{})
-	rec := f.ready(t)
-	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
-
-	observedAt := time.Now().UTC().Truncate(time.Second)
-	stillLeads := func() bool {
-		cur, rev, found, err := f.store.getRevision(t.Context(), key)
-		require.NoError(t, err)
-		require.True(t, found)
-		cur.LastActiveAt = observedAt
-		_, err = f.store.CompareAndSet(t.Context(), key, &cur, rev)
-		require.NoError(t, err)
-		return true
-	}
-	require.ErrorIs(t, f.svc.reclaim(t.Context(), rec, stillLeads), errReclaimSuperseded)
-
-	cur, found := f.current(t)
-	require.True(t, found)
-	assert.Equal(t, StateReady, cur.State)
-	assert.True(t, cur.LastActiveAt.Equal(observedAt), "the new leader's observation must survive")
-	assert.Empty(t, f.harness.launcher.terminations())
-}
-
 // An observation read before the endpoint was relaunched must not land on the
 // replacement, which would restore the old VM's identity over the new one.
 func TestReaper_StaleObservationDoesNotOverwriteAReplacement(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 	f.transport.serve(1, 0, 0)
 	gate := f.gateNextScrape()
 
 	swept := make(chan struct{})
 	go func() { defer close(swept); assert.NoError(t, f.reaper.sweepOnce(t.Context(), nil)) }()
-	<-gate.entered
+	awaitClosed(t, gate.entered, "the sweep to reach its scrape")
 	_, replacement := f.replace(t)
 	close(gate.release)
-	<-swept
+	awaitClosed(t, swept, "the sweep to finish")
 
 	cur, found := f.current(t)
 	require.True(t, found)

@@ -40,9 +40,8 @@ func (m endpointMetrics) idle(prevSuccessTotal float64) bool {
 	return m.running == 0 && m.waiting == 0 && m.successTotal == prevSuccessTotal
 }
 
-// inFlight is the queue depth the scheduler reported, published so an
-// eviction decision on another replica can tell a quiet endpoint from a busy
-// one without scraping it itself.
+// inFlight is the queue depth the scheduler reported, published so another
+// replica can tell a quiet endpoint from a busy one without scraping it.
 func (m endpointMetrics) inFlight() int {
 	return int(m.running + m.waiting)
 }

@@ -11,9 +11,8 @@ import (
 )
 
 // defaultEndpointCacheTTL bounds how long a READY base URL is reused without
-// re-describing. Short, because the record can go away underneath the cache
-// (a delete, or idle reclaim later), and the cost of being wrong is calls to
-// an address that no longer answers.
+// re-describing. Short, because a delete can remove the record underneath the
+// cache and a stale address no longer answers.
 const defaultEndpointCacheTTL = 5 * time.Second
 
 // coldStartPollInterval spaces the describes a non-zero coldStartWait makes.

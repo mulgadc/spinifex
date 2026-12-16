@@ -52,9 +52,6 @@ type ServiceDeps struct {
 	PollInterval time.Duration
 	// Replicas sizes the bedrock-endpoints KV bucket on first create.
 	Replicas int
-	// MinResidency protects a freshly READY endpoint from eviction; zero takes
-	// defaultMinResidency.
-	MinResidency time.Duration
 }
 
 // Service is the daemon-side, KV-backed handler set for the serving-endpoint
@@ -77,10 +74,6 @@ type Service struct {
 
 	// launchWG tracks in-flight async launches for test determinism (WaitLaunches).
 	launchWG sync.WaitGroup
-
-	// afterEvictionSelect, nil outside tests, runs between choosing an
-	// eviction victim and its guarded teardown.
-	afterEvictionSelect func(EndpointRecord)
 }
 
 var _ EndpointService = (*Service)(nil)
@@ -127,13 +120,6 @@ func (s *Service) pollInterval() time.Duration {
 		return s.deps.PollInterval
 	}
 	return readinessPollInterval
-}
-
-func (s *Service) minResidency() time.Duration {
-	if s.deps.MinResidency > 0 {
-		return s.deps.MinResidency
-	}
-	return defaultMinResidency
 }
 
 func (s *Service) httpClient() *http.Client {
@@ -199,16 +185,9 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 		}
 	}
 
+	// No free device is a refusal: another endpoint's device is never taken.
 	if err := admitBundleCapacity(s.deps.GPU, in.ModelID); err != nil {
-		// No free device. A GPU held by a model nobody is calling is not a
-		// reason to refuse this one, so make room and re-check — but return the
-		// original refusal, unchanged, when nothing can be given up.
-		if !s.evictForCapacity(ctx, in.ModelID, spec.TotalMinVRAMMiB) {
-			return nil, err
-		}
-		if retryErr := admitBundleCapacity(s.deps.GPU, in.ModelID); retryErr != nil {
-			return nil, retryErr
-		}
+		return nil, err
 	}
 	if err := validateTransition(StateAbsent, StateStarting); err != nil {
 		return nil, err
@@ -258,63 +237,6 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 	})
 
 	return &EnsureEndpointOutput{Endpoint: rec}, nil
-}
-
-// evictForCapacity stops the least recently used evictable endpoint so a
-// pending launch can have its device, reporting whether one was stopped. The
-// eviction goes through Delete, so the device is released by the same
-// DRAINING -> terminate -> release path an operator delete takes rather than
-// being taken from underneath a running process.
-//
-// wantModelID is excluded defensively: a caller that reached the capacity
-// check has no endpoint of its own to evict, and stopping one to launch it
-// again would be a no-op at best.
-//
-// Delete takes the per-key mutex for the victim while Ensure holds it for
-// wantModelID. The two can never be the same key, so the locks are disjoint.
-func (s *Service) evictForCapacity(ctx context.Context, wantModelID string, minVRAMMiB int) bool {
-	recs, err := s.store.list(ctx, awsidentifiers.GlobalAccountID)
-	if err != nil {
-		slog.ErrorContext(ctx, "bedrock: list endpoints for eviction failed", "model", wantModelID, "err", err)
-		return false
-	}
-	candidates := make([]EndpointRecord, 0, len(recs))
-	for _, rec := range recs {
-		if rec.ModelID != wantModelID {
-			candidates = append(candidates, rec)
-		}
-	}
-
-	victim, found := selectEvictable(candidates, s.deps.NodeID, s.minResidency(), time.Now().UTC())
-	if !found {
-		slog.InfoContext(ctx, "bedrock: no free GPU and nothing evictable",
-			"model", wantModelID, "minVRAMMiB", minVRAMMiB, "endpoints", len(recs))
-		return false
-	}
-
-	slog.InfoContext(ctx, "bedrock: evicting an idle endpoint to make room",
-		"evicting", victim.ModelID, "instanceId", victim.InstanceID, "for", wantModelID,
-		"idleSince", victim.LastActive())
-	if s.afterEvictionSelect != nil {
-		s.afterEvictionSelect(victim)
-	}
-	// Re-checked under the key's lock: a selection gone stale (replaced,
-	// pinned, or otherwise moved on) is not torn down.
-	admit := func(current EndpointRecord) bool {
-		return current.State == StateReady && !current.Pinned && sameIncarnation(current, victim) &&
-			current.Generation == victim.Generation
-	}
-	key := resolveKey(resolveAccountID(victim.AccountID), victim.ModelID)
-	if _, err := s.deleteEndpoint(ctx, key, victim.ModelID, admit); errors.Is(err, errReclaimSuperseded) {
-		slog.InfoContext(ctx, "bedrock: eviction victim changed since selection; not evicting",
-			"evicting", victim.ModelID, "for", wantModelID)
-		return false
-	} else if err != nil {
-		slog.ErrorContext(ctx, "bedrock: eviction failed; the pending launch keeps its capacity refusal",
-			"evicting", victim.ModelID, "for", wantModelID, "err", err)
-		return false
-	}
-	return true
 }
 
 // runLaunch launches the group's VM once, records it, and probes readiness.
@@ -575,38 +497,17 @@ func (s *Service) Delete(ctx context.Context, in *DeleteEndpointInput, _ string)
 	if in == nil || in.ModelID == "" {
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
-	return s.deleteEndpoint(ctx, resolveKey(resolveAccountID(in.AccountID), in.ModelID), in.ModelID, nil)
+	return s.deleteEndpoint(ctx, resolveKey(resolveAccountID(in.AccountID), in.ModelID), in.ModelID)
 }
 
-// errReclaimSuperseded reports a reclaim refused because the endpoint is no
-// longer the one its caller observed, or the caller no longer leads.
-var errReclaimSuperseded = errors.New("bedrock: reclaim superseded")
-
-// reclaim is the reaper's Delete. It tears the endpoint down only if, once the
-// key is locked, the record is still the READY one observed and stillLeads
-// holds; the READY-to-DRAINING CAS then makes the teardown this caller's alone.
-func (s *Service) reclaim(ctx context.Context, observed EndpointRecord, stillLeads func() bool) error {
-	admit := func(current EndpointRecord) bool {
-		return current.State == StateReady && sameIncarnation(current, observed) &&
-			current.Generation == observed.Generation && stillLeads()
-	}
-	_, err := s.deleteEndpoint(ctx, resolveKey(resolveAccountID(observed.AccountID), observed.ModelID), observed.ModelID, admit)
-	return err
-}
-
-// deleteEndpoint is Delete for key. A non-nil admit is asked about the record
-// read under the key's mutex; a false answer, no record, or a record moved
-// before the draining CAS returns errReclaimSuperseded and changes nothing.
-func (s *Service) deleteEndpoint(ctx context.Context, key, modelID string, admit func(EndpointRecord) bool) (*DeleteEndpointOutput, error) {
+// deleteEndpoint is Delete for key.
+func (s *Service) deleteEndpoint(ctx context.Context, key, modelID string) (*DeleteEndpointOutput, error) {
 	unlock := s.ensureMu.lock(key)
 	defer unlock()
 
 	rec, rev, found, err := s.store.getRevision(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("bedrock: read endpoint %s: %w", modelID, err)
-	}
-	if admit != nil && (!found || !admit(rec)) {
-		return nil, errReclaimSuperseded
 	}
 	if !found {
 		return &DeleteEndpointOutput{Removed: false}, nil
@@ -623,10 +524,6 @@ func (s *Service) deleteEndpoint(ctx context.Context, key, modelID string, admit
 		rec.Generation++
 		next, err := s.store.CompareAndSet(ctx, key, &rec, rev)
 		if err != nil {
-			// A record moved since admission belongs to whoever moved it.
-			if admit != nil && errors.Is(err, kvstore.ErrConflict) {
-				return nil, errReclaimSuperseded
-			}
 			return nil, fmt.Errorf("bedrock: mark endpoint %s draining: %w", modelID, err)
 		}
 		rev = next

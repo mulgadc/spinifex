@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
@@ -172,14 +173,117 @@ func TestSealIsIdempotentAndTakenOverOnlyByALaterFence(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, first, again)
 
-	b.account(t, testAccount, iamdomain.AccountStatusTerminating, "op-2", 4)
-	taken, err := b.sealer(true).Seal(t.Context(), testAccount, "op-2", 4)
+	b.account(t, testAccount, iamdomain.AccountStatusTerminating, "op-1", 4)
+	taken, err := b.sealer(true).Seal(t.Context(), testAccount, "op-1", 4)
 	require.NoError(t, err)
 	assert.Greater(t, taken.SealRevision, first.SealRevision)
+	assert.Equal(t, Mark{AccountID: testAccount, OperationID: "op-1", Fence: 4}, b.mark(t, SealKey(testAccount)))
 
 	b.account(t, testAccount, iamdomain.AccountStatusTerminating, "op-1", 3)
 	_, err = b.sealer(true).Seal(t.Context(), testAccount, "op-1", 3)
 	require.ErrorIs(t, err, ErrSuperseded)
+}
+
+// mark reads a stored mark without its timestamp.
+func (b bus) mark(t *testing.T, key string) Mark {
+	t.Helper()
+	entry, err := b.kv.Get(t.Context(), key)
+	require.NoError(t, err)
+	var m Mark
+	require.NoError(t, json.Unmarshal(entry.Value(), &m))
+	m.CreatedAt = 0
+	return m
+}
+
+// A stored mark of another operation, or a bound mark when IAM reports no
+// owner, is refused and kept, even for a higher fence.
+func TestAMarkOfAnotherOwnerIsNeverTakenOver(t *testing.T) {
+	sealed := Mark{AccountID: testAccount, OperationID: "op-1", Fence: 3}
+	for name, tc := range map[string]struct {
+		op    string
+		fence uint64
+	}{
+		"another operation at a higher fence": {"op-2", 4},
+		"no operation":                        {"", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBus(t)
+			b.account(t, testAccount, iamdomain.AccountStatusTerminating, "op-1", 3)
+			_, err := b.sealer(true).Seal(t.Context(), testAccount, "op-1", 3)
+			require.NoError(t, err)
+
+			b.account(t, testAccount, iamdomain.AccountStatusTerminating, tc.op, tc.fence)
+			_, err = b.sealer(true).Seal(t.Context(), testAccount, tc.op, tc.fence)
+			require.ErrorIs(t, err, ErrInconsistentMark)
+			assert.Equal(t, sealed, b.mark(t, ObligationKey(testAccount)))
+			assert.Equal(t, sealed, b.mark(t, SealKey(testAccount)))
+		})
+	}
+}
+
+// A mark written while the account had no owner is adopted by the operation
+// that later owns it.
+func TestALegacyUnboundMarkIsAdoptedByItsOwner(t *testing.T) {
+	b := newBus(t)
+	b.account(t, testAccount, iamdomain.AccountStatusTerminating, "", 0)
+	_, err := b.sealer(true).Seal(t.Context(), testAccount, "", 0)
+	require.NoError(t, err)
+
+	b.account(t, testAccount, iamdomain.AccountStatusTerminating, "op-1", 3)
+	_, err = b.sealer(true).Seal(t.Context(), testAccount, "op-1", 3)
+	require.NoError(t, err)
+	want := Mark{AccountID: testAccount, OperationID: "op-1", Fence: 3}
+	assert.Equal(t, want, b.mark(t, ObligationKey(testAccount)))
+	assert.Equal(t, want, b.mark(t, SealKey(testAccount)))
+}
+
+// fenceBumpKV moves the IAM owner to a higher fence of the same operation
+// once the write of key lands, as a takeover between the seal steps would.
+type fenceBumpKV struct {
+	jetstream.KeyValue
+	key  string
+	bump func()
+	once sync.Once
+}
+
+func (f *fenceBumpKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	rev, err := f.KeyValue.Create(ctx, key, value, opts...)
+	if err == nil && key == f.key {
+		f.once.Do(f.bump)
+	}
+	return rev, err
+}
+
+// A holder superseded during the seal writes never returns a seal receipt;
+// what it wrote stays, and the new owner completes the seal over it.
+func TestASealSupersededDuringItsWritesIsNotAuthoritative(t *testing.T) {
+	for name, tc := range map[string]struct {
+		key      string
+		wantSeal bool
+	}{
+		"after the obligation": {ObligationKey(testAccount), false},
+		"after the seal":       {SealKey(testAccount), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBus(t)
+			b.account(t, testAccount, iamdomain.AccountStatusTerminating, "op-1", 3)
+			s := b.sealer(true)
+			s.KV = &fenceBumpKV{KeyValue: b.kv, key: tc.key, bump: func() {
+				b.account(t, testAccount, iamdomain.AccountStatusTerminating, "op-1", 4)
+			}}
+			res, err := s.Seal(t.Context(), testAccount, "op-1", 3)
+			require.ErrorIs(t, err, ErrOperationMismatch)
+			assert.Zero(t, res)
+			assert.Equal(t, tc.wantSeal, len(b.keys(t, "seal.>")) == 1, "a written seal stays")
+			assert.Len(t, b.keys(t, ObligationFilter()), 1, "the obligation stays pending")
+
+			_, err = b.sealer(true).Seal(t.Context(), testAccount, "op-1", 4)
+			require.NoError(t, err)
+			want := Mark{AccountID: testAccount, OperationID: "op-1", Fence: 4}
+			assert.Equal(t, want, b.mark(t, ObligationKey(testAccount)))
+			assert.Equal(t, want, b.mark(t, SealKey(testAccount)))
+		})
+	}
 }
 
 // failSealKV fails the seal write after the obligation write.

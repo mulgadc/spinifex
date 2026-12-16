@@ -49,6 +49,9 @@ var (
 	ErrOperationMismatch = errors.New("another deletion owns the account")
 	// ErrSuperseded means a seal of a later deletion already exists.
 	ErrSuperseded = errors.New("a later deletion already sealed the account")
+	// ErrInconsistentMark means a stored mark names another owner than IAM
+	// permits. The mark is kept for an operator to inspect.
+	ErrInconsistentMark = errors.New("a stored seal names another owner")
 )
 
 // SealKey is the account's seal. Any message on it, a delete marker included,
@@ -189,7 +192,8 @@ type SealResult struct {
 
 // Seal records the cleanup obligation and then the seal. It needs a fresh
 // cluster proof and a TERMINATING account owned by the operation, if given.
-// A repeat by the same operation returns the stored revisions.
+// Authority is read again before the seal and after it; a caller that lost it
+// gets an error, and a seal already written stays in place.
 func (s *Sealer) Seal(ctx context.Context, accountID, operationID string, fence uint64) (SealResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SealResult{}, err
@@ -203,16 +207,8 @@ func (s *Sealer) Seal(ctx context.Context, accountID, operationID string, fence 
 	if !s.Ready(ctx) {
 		return SealResult{}, ErrNotReady
 	}
-	status, owner, ownerFence, err := s.Accounts.AccountTermination(ctx, accountID)
-	if err != nil {
-		return SealResult{}, fmt.Errorf("read account status: %w", err)
-	}
-	if status != accountStatusTerminating {
-		return SealResult{}, ErrNotTerminating
-	}
-	// A bound account needs its exact owner; an unbound one takes no operation.
-	if owner != operationID || ownerFence != fence {
-		return SealResult{}, ErrOperationMismatch
+	if err := s.authorized(ctx, accountID, operationID, fence); err != nil {
+		return SealResult{}, err
 	}
 	now := time.Now
 	if s.Now != nil {
@@ -220,17 +216,41 @@ func (s *Sealer) Seal(ctx context.Context, accountID, operationID string, fence 
 	}
 	m := Mark{AccountID: accountID, OperationID: operationID, Fence: fence, CreatedAt: now().UnixMilli()}
 	var res SealResult
+	var err error
 	if res.ObligationRevision, err = s.put(ctx, ObligationKey(accountID), m); err != nil {
 		return SealResult{}, fmt.Errorf("record cleanup obligation: %w", err)
+	}
+	if err := s.authorized(ctx, accountID, operationID, fence); err != nil {
+		return SealResult{}, fmt.Errorf("authority lost before the seal: %w", err)
 	}
 	if res.SealRevision, err = s.put(ctx, SealKey(accountID), m); err != nil {
 		return SealResult{}, fmt.Errorf("record seal: %w", err)
 	}
+	if err := s.authorized(ctx, accountID, operationID, fence); err != nil {
+		return SealResult{}, fmt.Errorf("authority lost after the seal: %w", err)
+	}
 	return res, nil
 }
 
-// put creates the mark, keeps one of the same operation, or replaces one of an
-// earlier fence. A mark without an operation accepts whatever is stored.
+// authorized reads IAM at the leader: the account must be TERMINATING and
+// owned by exactly this operation and fence, or unbound for no operation.
+func (s *Sealer) authorized(ctx context.Context, accountID, operationID string, fence uint64) error {
+	status, owner, ownerFence, err := s.Accounts.AccountTermination(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("read account status: %w", err)
+	}
+	if status != accountStatusTerminating {
+		return ErrNotTerminating
+	}
+	if owner != operationID || ownerFence != fence {
+		return ErrOperationMismatch
+	}
+	return nil
+}
+
+// put creates the mark or keeps an equal one. Like the IAM owner, a stored
+// mark moves only to a higher fence of the same operation, or from no
+// operation to one. Any other stored owner is refused and kept.
 func (s *Sealer) put(ctx context.Context, key string, m Mark) (uint64, error) {
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -252,13 +272,18 @@ func (s *Sealer) put(ctx context.Context, key string, m Mark) (uint64, error) {
 			return 0, err
 		}
 		var cur Mark
-		if err := json.Unmarshal(entry.Value(), &cur); err != nil || cur.AccountID != m.AccountID {
+		if err := json.Unmarshal(entry.Value(), &cur); err != nil || cur.AccountID != m.AccountID ||
+			(cur.OperationID == "") != (cur.Fence == 0) {
 			return 0, fmt.Errorf("unreadable mark %s", key)
 		}
 		switch {
-		case m.OperationID == "" || (cur.OperationID == m.OperationID && cur.Fence == m.Fence):
+		case cur.OperationID == m.OperationID && cur.Fence == m.Fence:
 			return entry.Revision(), nil
-		case m.Fence <= cur.Fence:
+		case cur.OperationID == "":
+			// A legacy mark of an unbound account is adopted by its owner.
+		case cur.OperationID != m.OperationID:
+			return 0, fmt.Errorf("%w: %s holds %s at fence %d", ErrInconsistentMark, key, cur.OperationID, cur.Fence)
+		case m.Fence < cur.Fence:
 			return 0, ErrSuperseded
 		}
 		rev, err := s.KV.Update(ctx, key, raw, entry.Revision())

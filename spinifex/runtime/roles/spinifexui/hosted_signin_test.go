@@ -108,6 +108,86 @@ func TestHostedProxy_NoCookieKeepsKeyPath(t *testing.T) {
 	assert.Empty(t, *sent)
 }
 
+// The key path has no session and keeps the unnamed volume listing.
+func TestHostedProxy_NoCookieKeepsVolumeListing(t *testing.T) {
+	b, _, sent := testBroker(t)
+	keyProxyUsed := false
+	h := b.proxy(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { keyProxyUsed = true }))
+	r := sameOriginRequest(http.MethodPost, "/proxy/awsgw/", "Action=DescribeVolumes&Version=2016-11-15", "")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+
+	h.ServeHTTP(httptest.NewRecorder(), r)
+
+	assert.True(t, keyProxyUsed)
+	assert.Empty(t, *sent)
+}
+
+// A hosted volume read must name at least one volume at VolumeId.n. Other
+// options pass on to the gateway with the IDs. A shape that the decoder does
+// not read as explicit IDs could reach the account-wide listing and is refused.
+func TestHostedProxy_VolumeReadsNeedExplicitIDs(t *testing.T) {
+	const id = "vol-0123456789abcdef0"
+	admitted := map[string]string{
+		"one ID":              "&VolumeId.1=" + id,
+		"several IDs":         "&VolumeId.1=" + id + "&VolumeId.2=vol-11111111",
+		"filter with an ID":   "&VolumeId.1=" + id + "&Filter.1.Name=status&Filter.1.Value.1=available",
+		"limit with an ID":    "&VolumeId.1=" + id + "&MaxResults=5",
+		"dry run with an ID":  "&VolumeId.1=" + id + "&DryRun=true",
+		"gap after the first": "&VolumeId.1=" + id + "&VolumeId.3=vol-11111111",
+	}
+	for name, extra := range admitted {
+		t.Run("admitted/"+name, func(t *testing.T) {
+			b, sid, sent := testBroker(t)
+			body := "Action=DescribeVolumes&Version=2016-11-15" + extra
+			rec := httptest.NewRecorder()
+			b.proxy(http.NotFoundHandler()).ServeHTTP(rec, hostedQuery(body, sid))
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Len(t, *sent, 1)
+			got, err := io.ReadAll((*sent)[0].Body)
+			require.NoError(t, err)
+			assert.Equal(t, body, string(got))
+		})
+	}
+	refused := map[string]string{
+		"no ID":                "",
+		"limit alone":          "&MaxResults=5",
+		"limit and page token": "&MaxResults=5&NextToken=t",
+		"filter alone":         "&Filter.1.Name=status&Filter.1.Value.1=available",
+		"dry run alone":        "&DryRun=true",
+		"plural spelling":      "&VolumeIds.1=" + id,
+		"member spelling":      "&VolumeId.member.1=" + id,
+		"list name spelling":   "&VolumeId.VolumeId.1=" + id,
+		"plural beside an ID":  "&VolumeId.1=" + id + "&VolumeIds.1=vol-11111111",
+		"lower case spelling":  "&volumeId.1=" + id,
+		"bare key":             "&VolumeId=" + id,
+		"bare empty list":      "&VolumeId=",
+		"empty value":          "&VolumeId.1=",
+		"blank value":          "&VolumeId.1=%20",
+		"one empty of two":     "&VolumeId.1=" + id + "&VolumeId.2=",
+		"zero index":           "&VolumeId.0=" + id,
+		"leading zero index":   "&VolumeId.01=" + id,
+		"signed index":         "&VolumeId.%2B1=" + id,
+		"negative index":       "&VolumeId.-1=" + id,
+		"empty index":          "&VolumeId.=" + id,
+		"letter index":         "&VolumeId.a=" + id,
+		"nested index":         "&VolumeId.1.x=" + id,
+		"gap before the first": "&VolumeId.2=" + id,
+		"repeated index":       "&VolumeId.1=" + id + "&VolumeId.1=vol-11111111",
+		"index past the limit": "&VolumeId.1025=" + id,
+	}
+	for name, extra := range refused {
+		t.Run("refused/"+name, func(t *testing.T) {
+			b, sid, sent := testBroker(t)
+			rec := httptest.NewRecorder()
+			b.proxy(http.NotFoundHandler()).ServeHTTP(rec, hostedQuery("Action=DescribeVolumes&Version=2016-11-15"+extra, sid))
+
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Empty(t, *sent)
+		})
+	}
+}
+
 func TestHostedSignout_DeletesSessionAndExpiresCookie(t *testing.T) {
 	b, sid, _ := testBroker(t)
 	rec := httptest.NewRecorder()
@@ -243,6 +323,13 @@ func TestHostedProxy_SignsTheClassifiedOperation(t *testing.T) {
 		}, "/", ""},
 		{"iam profile point read", "ap-southeast-2/iam", "GetInstanceProfile", func(sid string) *http.Request {
 			return hostedQuery("Action=GetInstanceProfile&InstanceProfileName=p&Version=2010-05-08", sid)
+		}, "/", ""},
+		{"one named volume", "ap-southeast-2/ec2", "DescribeVolumes", func(sid string) *http.Request {
+			return hostedQuery("Action=DescribeVolumes&Version=2016-11-15&VolumeId.1=vol-0123456789abcdef0", sid)
+		}, "/", ""},
+		{"several named volumes", "ap-southeast-2/ec2", "DescribeVolumes", func(sid string) *http.Request {
+			return hostedQuery("Action=DescribeVolumes&Version=2016-11-15&VolumeId.1=vol-0123456789abcdef0"+
+				"&VolumeId.2=vol-11111111&VolumeId.3=vol-0123456789abcdef1", sid)
 		}, "/", ""},
 		{"elbv2", "ap-southeast-2/elasticloadbalancing", "DescribeLoadBalancers", func(sid string) *http.Request {
 			return hostedQuery("Action=DescribeLoadBalancers&Version=2015-12-01", sid)

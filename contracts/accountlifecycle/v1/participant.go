@@ -31,6 +31,15 @@ const (
 	ReasonSealFailed       = "seal-failed"
 )
 
+// ValidReason reports whether reason is one of the fixed categories above.
+func ValidReason(reason string) bool {
+	switch reason {
+	case ReasonStoreError, ReasonUnreadableRecord, ReasonDraining, ReasonOwnerNotStopped, ReasonNotTerminating, ReasonSealFailed:
+		return true
+	}
+	return false
+}
+
 // InventorySubject is the read-only inventory route of participant name.
 func InventorySubject(name string) string {
 	return "accountlifecycle.v1.participant." + name + ".inventory"

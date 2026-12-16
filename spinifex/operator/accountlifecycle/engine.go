@@ -258,7 +258,7 @@ func (e *Engine) Teardown(ctx context.Context, req Request) (*Result, error) {
 		return result, fmt.Errorf("%d resources left: %w", stuck, ErrResourcesStuck)
 	}
 
-	if err := e.rereadParticipants(ctx, req); err != nil {
+	if err := e.rereadParticipants(ctx, req, result); err != nil {
 		e.logger().ErrorContext(ctx, "Account teardown: participant not clean on final read, account record kept",
 			"accountID", account.AccountID, "err", err)
 		return result, err

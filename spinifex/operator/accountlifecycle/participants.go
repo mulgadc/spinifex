@@ -147,13 +147,18 @@ func participantReplyError(d accountlifecyclev1.Declaration, accountID, gotAccou
 		default:
 			return "reply-unknown-status"
 		}
+		for _, r := range c.Reasons {
+			if !accountlifecyclev1.ValidReason(r) {
+				return "reply-unknown-reason"
+			}
+		}
 	}
 	return ""
 }
 
 func blockedReplyError(d accountlifecyclev1.Declaration, blocked []accountlifecyclev1.BlockedItem) string {
 	for _, b := range blocked {
-		if !slices.Contains(d.Classes, b.Class) || b.Count < 0 || b.Reason == "" {
+		if !slices.Contains(d.Classes, b.Class) || b.Count < 0 || !accountlifecyclev1.ValidReason(b.Reason) {
 			return "reply-blocked-item"
 		}
 	}
@@ -164,9 +169,17 @@ func blockedReplyError(d accountlifecyclev1.Declaration, blocked []accountlifecy
 // class is clean. A reply that breaks the contract is never clean.
 func readParticipant(ctx context.Context, p Participant, accountID, correlationRef string) ParticipantResult {
 	res := ParticipantResult{Participant: p.Declaration.Name}
+	if p.Client == nil {
+		res.Reason = "participant-uncomposed"
+		return res
+	}
 	reply, err := p.Client.Inventory(ctx, accountlifecyclev1.InventoryRequest{AccountID: accountID, CorrelationRef: correlationRef})
 	if err != nil {
 		res.Reason = "inventory-unanswered"
+		return res
+	}
+	if reply == nil {
+		res.Reason = "reply-missing"
 		return res
 	}
 	if reason := participantReplyError(p.Declaration, accountID, reply.AccountID, reply.Participant,
@@ -204,36 +217,48 @@ func commandNotClean(reply *accountlifecyclev1.TerminateReply) string {
 
 // runParticipant repeats the command and the inventory until every class is
 // clean or the drain budget ends. A lost fence or a cancelled context is an
-// error; the budget bounds each pass and each wait.
+// error. No call starts, and no clean result counts, once the budget is spent.
 func (e *Engine) runParticipant(ctx context.Context, p Participant, req Request) (ParticipantResult, error) {
 	now, wait := e.clock(), e.wait
 	if wait == nil {
 		wait = waitContext
 	}
 	deadline := now().Add(p.Declaration.DrainBudget)
-	var res ParticipantResult
+	res := ParticipantResult{Participant: p.Declaration.Name}
+	exhausted := func() (ParticipantResult, error) {
+		res.Clean = false
+		if res.Reason == "" {
+			res.Reason = "drain-budget-exhausted"
+		}
+		return res, nil
+	}
 	for pass := 1; ; pass++ {
 		if err := e.holdsFence(ctx, req); err != nil {
-			res.Participant, res.Passes = p.Declaration.Name, pass-1
 			return res, err
 		}
-		passCtx, cancel := context.WithTimeout(ctx, deadline.Sub(now()))
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		remaining := deadline.Sub(now())
+		if remaining <= 0 {
+			return exhausted()
+		}
+		passCtx, cancel := context.WithTimeout(ctx, remaining)
 		res = e.participantPass(passCtx, p, req)
 		cancel()
 		res.Passes = pass
+		if err := ctx.Err(); err != nil {
+			res.Clean = false
+			return res, err
+		}
+		if !now().Before(deadline) {
+			return exhausted()
+		}
 		if res.Clean {
 			return res, nil
 		}
-		if remaining := deadline.Sub(now()); remaining > 0 {
-			if err := wait(ctx, min(e.drainPoll(), remaining)); err != nil {
-				return res, err
-			}
-		}
-		if !now().Before(deadline) {
-			if res.Reason == "" {
-				res.Reason = "drain-budget-exhausted"
-			}
-			return res, nil
+		if err := wait(ctx, min(e.drainPoll(), deadline.Sub(now()))); err != nil {
+			return res, err
 		}
 	}
 }
@@ -243,11 +268,19 @@ func (e *Engine) runParticipant(ctx context.Context, p Participant, req Request)
 // whatever the inventory then reads.
 func (e *Engine) participantPass(ctx context.Context, p Participant, req Request) ParticipantResult {
 	res := ParticipantResult{Participant: p.Declaration.Name}
+	if p.Client == nil {
+		res.Reason = "participant-uncomposed"
+		return res
+	}
 	reply, err := p.Client.Terminate(ctx, accountlifecyclev1.TerminateRequest{
 		AccountID: req.AccountID, CorrelationRef: req.OperationID, OperationID: req.OperationID, Fence: req.Fence,
 	})
 	if err != nil {
 		res.Reason = "command-unanswered"
+		return res
+	}
+	if reply == nil {
+		res.Reason = "reply-missing"
 		return res
 	}
 	reason := participantReplyError(p.Declaration, req.AccountID, reply.AccountID, reply.Participant,
@@ -287,12 +320,23 @@ func (e *Engine) runParticipants(ctx context.Context, req Request, result *Resul
 }
 
 // rereadParticipants is the final inventory read before the account record is
-// deleted. Any class that is not clean keeps the account.
-func (e *Engine) rereadParticipants(ctx context.Context, req Request) error {
-	for _, p := range e.Participants {
-		if res := readParticipant(ctx, p, req.AccountID, req.OperationID); !res.Clean {
-			return fmt.Errorf("participant %s on final read: %s: %w", res.Participant, describeBlocked(res), ErrParticipantBlocked)
+// deleted. Any class that is not clean keeps the account, and the result then
+// shows that read in place of the participant's phase report.
+func (e *Engine) rereadParticipants(ctx context.Context, req Request, result *Result) error {
+	for i, p := range e.Participants {
+		res := readParticipant(ctx, p, req.AccountID, req.OperationID)
+		if res.Clean {
+			continue
 		}
+		if res.Reason == "" {
+			res.Reason = "final-read-not-clean"
+		}
+		if i < len(result.Participants) {
+			result.Participants[i] = res
+		} else {
+			result.Participants = append(result.Participants, res)
+		}
+		return fmt.Errorf("participant %s on final read: %s: %w", res.Participant, describeBlocked(res), ErrParticipantBlocked)
 	}
 	return nil
 }

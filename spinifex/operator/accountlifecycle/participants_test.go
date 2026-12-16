@@ -332,6 +332,12 @@ func TestParticipantReplyThatBreaksTheContractIsNeverClean(t *testing.T) {
 		"blocked undeclared": {command: func(_ int, r *accountlifecyclev1.TerminateReply) {
 			r.Blocked = []accountlifecyclev1.BlockedItem{{Class: "gamma", Reason: "draining", Count: 1}}
 		}, reason: "reply-blocked-item"},
+		"class raw reason": {inventory: func(r *accountlifecyclev1.InventoryReply) {
+			r.Classes[0].Reasons = []string{"open spinifex-migration-connect: timeout"}
+		}, reason: "reply-unknown-reason"},
+		"blocked raw reason": {command: func(_ int, r *accountlifecyclev1.TerminateReply) {
+			r.Blocked = []accountlifecyclev1.BlockedItem{{Class: "beta", Reason: "worker node-3 busy", Count: 1}}
+		}, reason: "reply-blocked-item"},
 		"blocked no reason": {command: func(_ int, r *accountlifecyclev1.TerminateReply) {
 			r.Blocked = []accountlifecyclev1.BlockedItem{{Class: "beta", Count: 1}}
 		}, reason: "reply-blocked-item"},
@@ -393,6 +399,11 @@ func TestFinalInventoryReadKeepsTheAccount(t *testing.T) {
 			assert.Equal(t, []string{"vpc/vpc-1"}, order, "the legacy stages ran before the final read")
 			assert.False(t, accounts.deleted)
 			assert.False(t, result.AccountDeleted)
+			require.Len(t, result.Participants, 1)
+			final := result.Participants[0]
+			assert.False(t, final.Clean, "the result shows the final read, not the clean phase report")
+			assert.NotEmpty(t, final.Reason)
+			assert.Contains(t, err.Error(), final.Reason)
 		})
 	}
 }
@@ -551,4 +562,139 @@ func TestComposedParticipantOverNATS(t *testing.T) {
 		assert.False(t, accounts.deleted)
 		assert.Equal(t, "command-unanswered", result.Participants[0].Reason)
 	})
+}
+
+func TestFinalReadResultNamesTheResidue(t *testing.T) {
+	p := &flipParticipant{final: func(r *accountlifecyclev1.InventoryReply) {
+		r.Classes[1] = accountlifecyclev1.ClassReport{Class: "beta", Remaining: 2, Status: accountlifecyclev1.StatusPresent}
+	}}
+	p.cleanAfter = 1
+	accounts := newFakeAccounts()
+	e, _ := participantEngine(t, accounts, p)
+
+	result, err := e.Teardown(t.Context(), request())
+	require.ErrorIs(t, err, ErrParticipantBlocked)
+	require.Len(t, result.Participants, 1)
+	assert.Equal(t, ParticipantResult{
+		Participant: "fixture", Reason: "final-read-not-clean",
+		Classes: []accountlifecyclev1.ClassReport{
+			{Class: "alpha", Status: accountlifecyclev1.StatusClean},
+			{Class: "beta", Remaining: 2, Status: accountlifecyclev1.StatusPresent},
+		},
+	}, result.Participants[0])
+	assert.Contains(t, err.Error(), "beta=present(2)")
+}
+
+// A clean reply that arrives after the budget ended does not count, so the
+// legacy stages never run on it.
+func TestParticipantCleanReplyAfterTheBudgetBlocks(t *testing.T) {
+	accounts := newFakeAccounts()
+	p := &fakeParticipant{cleanAfter: 1}
+	reaper := &fakeReaper{kind: "vpc", stage: StageNetwork, resources: []Resource{{Kind: "vpc", ID: "vpc-1"}}}
+	e, clock := participantEngine(t, accounts, p, reaper)
+	p.onCommand = func(accountlifecyclev1.TerminateRequest) { clock.now = clock.now.Add(testDeclaration().DrainBudget) }
+
+	result, err := e.Teardown(t.Context(), request())
+	require.ErrorIs(t, err, ErrParticipantBlocked)
+	assert.False(t, accounts.deleted)
+	assert.Zero(t, reaper.deletesAttempted)
+	assert.Equal(t, 1, p.commands)
+	assert.False(t, result.Participants[0].Clean)
+	assert.Equal(t, "drain-budget-exhausted", result.Participants[0].Reason)
+}
+
+// slowAccounts spends the clock on each account read once armed, as a slow
+// fence lookup does.
+type slowAccounts struct {
+	*fakeAccounts
+
+	armed bool
+	clock *fakeTime
+	cost  time.Duration
+}
+
+func (s *slowAccounts) GetAccount(id string) (*Account, error) {
+	if s.armed {
+		s.clock.now = s.clock.now.Add(s.cost)
+	}
+	return s.fakeAccounts.GetAccount(id)
+}
+
+// A fence lookup that outlasts the budget starts no command.
+func TestParticipantSlowFenceLookupStartsNoPass(t *testing.T) {
+	slow := &slowAccounts{fakeAccounts: newFakeAccounts(), cost: 3 * time.Minute}
+	p := &fakeParticipant{cleanAfter: 1}
+	e, clock := participantEngine(t, slow, p)
+	slow.clock = clock
+	e.OnQuiesced = func(context.Context, operatorv1.IAMQuiescence) { slow.armed = true }
+
+	result, err := e.Teardown(t.Context(), request())
+	require.ErrorIs(t, err, ErrParticipantBlocked)
+	assert.Zero(t, p.commands)
+	assert.False(t, slow.deleted)
+	assert.Equal(t, "drain-budget-exhausted", result.Participants[0].Reason)
+}
+
+// Cancellation during a pass ends the phase with the context error, discards
+// a clean reply and starts no further call.
+func TestParticipantCancelledDuringAPass(t *testing.T) {
+	accounts := newFakeAccounts()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &fakeParticipant{cleanAfter: 1}
+	p.onCommand = func(accountlifecyclev1.TerminateRequest) { cancel() }
+	reaper := &fakeReaper{kind: "vpc", stage: StageNetwork, resources: []Resource{{Kind: "vpc", ID: "vpc-1"}}}
+	e, _ := participantEngine(t, accounts, p, reaper)
+
+	result, err := e.Teardown(ctx, request())
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, p.commands)
+	assert.Equal(t, 1, p.inventories, "the read in the cancelled pass, and no final read")
+	assert.Zero(t, reaper.deletesAttempted)
+	assert.False(t, accounts.deleted)
+	assert.False(t, result.Participants[0].Clean)
+}
+
+// nilReplies answers without an error and without a reply.
+type nilReplies struct{ inventory, command bool }
+
+func (n nilReplies) Inventory(ctx context.Context, req accountlifecyclev1.InventoryRequest) (*accountlifecyclev1.InventoryReply, error) {
+	if n.inventory {
+		return nil, nil
+	}
+	return (&fakeParticipant{}).Inventory(ctx, req)
+}
+
+func (n nilReplies) Terminate(ctx context.Context, req accountlifecyclev1.TerminateRequest) (*accountlifecyclev1.TerminateReply, error) {
+	if n.command {
+		return nil, nil
+	}
+	return (&fakeParticipant{}).Terminate(ctx, req)
+}
+
+// A participant with no client or with an empty successful reply blocks the
+// teardown and reports why; neither panics.
+func TestParticipantMissingClientOrReplyBlocks(t *testing.T) {
+	for name, tc := range map[string]struct {
+		client ParticipantClient
+		reason string
+	}{
+		"no client":        {nil, "participant-uncomposed"},
+		"no command reply": {nilReplies{command: true}, "reply-missing"},
+		"no inventory":     {nilReplies{inventory: true}, "reply-missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			accounts := newFakeAccounts()
+			e, _ := participantEngine(t, accounts, nil)
+			e.Participants[0].Client = tc.client
+			result, err := e.Teardown(t.Context(), request())
+			require.ErrorIs(t, err, ErrParticipantBlocked)
+			assert.False(t, accounts.deleted)
+			assert.Equal(t, tc.reason, result.Participants[0].Reason)
+
+			inv, err := e.Inventory(t.Context(), testAccountID)
+			require.NoError(t, err)
+			assert.False(t, inv.Participants[0].Clean)
+		})
+	}
 }

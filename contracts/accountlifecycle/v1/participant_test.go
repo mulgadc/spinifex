@@ -21,6 +21,15 @@ func TestValidParticipantName(t *testing.T) {
 	}
 }
 
+func TestValidReason(t *testing.T) {
+	for _, ok := range []string{ReasonStoreError, ReasonUnreadableRecord, ReasonDraining, ReasonOwnerNotStopped, ReasonNotTerminating, ReasonSealFailed} {
+		require.True(t, ValidReason(ok), ok)
+	}
+	for _, bad := range []string{"", "Store-Error", "bucket spinifex-migration-connect unreadable"} {
+		require.False(t, ValidReason(bad), bad)
+	}
+}
+
 func TestInventoryJSONContract(t *testing.T) {
 	data, err := json.Marshal(InventoryRequest{AccountID: "111122223333", CorrelationRef: "op-1"})
 	require.NoError(t, err)

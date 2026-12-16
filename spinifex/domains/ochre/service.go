@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
@@ -242,17 +243,17 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 	// written.
 	launchCtx := context.Background()
 	s.launchWG.Go(func() {
-		started := false
+		staged := false
 		defer func() {
 			if r := recover(); r != nil {
-				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "started", started, "panic", r)
-				// A started VM keeps the record that names it.
-				if !started {
+				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "staged", staged, "panic", r)
+				// A staged launch keeps the record that names its resources.
+				if !staged {
 					s.abortLaunch(launchCtx, key, in.ModelID, claimRev)
 				}
 			}
 		}()
-		s.runLaunch(launchCtx, key, rec, claimRev, spec, &started)
+		s.runLaunch(launchCtx, key, rec, claimRev, spec, &staged)
 	})
 
 	return &EnsureEndpointOutput{Endpoint: rec}, nil
@@ -317,47 +318,55 @@ func (s *Service) evictForCapacity(ctx context.Context, wantModelID string, minV
 
 // runLaunch launches the group's VM once, records it, and probes readiness.
 // Each write is a CAS on the previous write's revision, from claimRev, so a
-// superseded claim is never overwritten. started is set once the VM exists.
-func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, claimRev uint64, spec CoServeGroupSpec, started *bool) {
+// superseded claim is never overwritten. staged is set once the inventory is recorded.
+func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, claimRev uint64, spec CoServeGroupSpec, staged *bool) {
 	members := make([]LaunchMemberInput, 0, len(spec.Members))
 	for _, m := range spec.Members {
 		members = append(members, LaunchMemberInput{ModelID: m.ModelID, Family: m.Family, VLLMArgs: m.VLLMArgs})
 	}
+	rev := claimRev
 	out, err := LaunchServingVM(ctx, s.deps.Launch, LaunchInput{
 		GroupID:      spec.GroupID,
 		InstanceType: spec.InstanceType,
 		Members:      members,
+		Stage: func(ctx context.Context, known *LaunchOutput) error {
+			stagedRec := rec
+			applyLaunchOutput(&stagedRec, known)
+			stagedRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &stagedRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = stagedRec, next
+			*staged = true
+			return nil
+		},
 	})
 	if out == nil {
 		if err == nil {
 			err = errors.New("launcher returned no output")
 		}
 		slog.ErrorContext(ctx, "bedrock: launch serving VM failed", "group", spec.GroupID, "err", err)
-		s.abortLaunch(ctx, key, rec.ModelID, claimRev)
+		s.abortLaunch(ctx, key, rec.ModelID, rev)
 		return
 	}
-	*started = true
+	if out.InstanceID == "" {
+		notLaunched := errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched)
+		msg := "bedrock: serving VM launch outcome unknown; keeping the claim and its resources"
+		if notLaunched {
+			msg = "bedrock: launch refused before any guest started but rollback is incomplete; keeping the claim and its resources"
+		}
+		slog.ErrorContext(ctx, msg, "group", spec.GroupID, "eni", rec.ENIID,
+			"weightsVolumes", memberVolumeIDs(rec.Members), "notLaunched", notLaunched, "err", err)
+		return
+	}
 
-	rec.InstanceID = out.InstanceID
-	rec.ENIID = out.ENIID
-	rec.PrivateIP = out.PrivateIP
-	rec.Members = make(map[string]MemberEndpoint, len(out.Members))
-	for modelID, m := range out.Members {
-		rec.Members[modelID] = MemberEndpoint(m)
-	}
-	// BaseURL/WeightsVolumeID mirror the generative member, for callers (the
-	// reaper's Prometheus scrape, the CLI summary) that only ever care about
-	// the bundle's primary model. BaseURL is published only at READY.
-	var baseURL string
-	if primary, ok := out.Members[out.PrimaryModelID]; ok {
-		baseURL = "http://" + net.JoinHostPort(out.PrivateIP, strconv.Itoa(primary.Port))
-		rec.WeightsVolumeID = primary.WeightsVolumeID
-	}
+	baseURL := applyLaunchOutput(&rec, out)
 
 	// The VM has started: no later failure removes it, its children or its record.
 	launchErr := err
 	rec.Generation++
-	identityRev, writeErr := s.store.CompareAndSet(ctx, key, &rec, claimRev)
+	identityRev, writeErr := s.store.CompareAndSet(ctx, key, &rec, rev)
 	if launchErr != nil {
 		slog.ErrorContext(ctx, "bedrock: serving VM launch failed after the VM started; keeping the VM and its resources",
 			"group", spec.GroupID, "instanceId", rec.InstanceID, "eni", rec.ENIID,
@@ -391,6 +400,26 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		slog.ErrorContext(ctx, "bedrock: CAS write of READY state failed; keeping the started serving VM",
 			"group", spec.GroupID, "instanceId", rec.InstanceID, "err", err)
 	}
+}
+
+// applyLaunchOutput copies out's resources onto rec and returns the primary
+// member's URL. BaseURL itself is published only at READY.
+func applyLaunchOutput(rec *EndpointRecord, out *LaunchOutput) string {
+	rec.InstanceID = out.InstanceID
+	rec.ENIID = out.ENIID
+	rec.PrivateIP = out.PrivateIP
+	rec.Members = make(map[string]MemberEndpoint, len(out.Members))
+	for modelID, m := range out.Members {
+		rec.Members[modelID] = MemberEndpoint(m)
+	}
+	// WeightsVolumeID mirrors the generative member for callers that only use
+	// the primary model (the reaper's scrape, the CLI summary).
+	primary, ok := out.Members[out.PrimaryModelID]
+	if !ok {
+		return ""
+	}
+	rec.WeightsVolumeID = primary.WeightsVolumeID
+	return "http://" + net.JoinHostPort(out.PrivateIP, strconv.Itoa(primary.Port))
 }
 
 // memberVolumeIDs lists the members' weights volumes in a stable order.

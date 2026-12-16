@@ -110,14 +110,81 @@ func TestLaunchServingVM_RejectsIncompleteInput(t *testing.T) {
 
 func TestLaunchServingVM_RollsBackOnVMLaunchFailure(t *testing.T) {
 	h := newLaunchHarness()
-	h.launcher.failLaunch = errors.New("no capacity")
+	h.launcher.failLaunch = systeminstance.NotLaunched(errors.New("no capacity"))
 
-	_, err := LaunchServingVM(t.Context(), h.deps(), testLaunchInput())
+	out, err := LaunchServingVM(t.Context(), h.deps(), testLaunchInput())
 	require.Error(t, err)
+	assert.Nil(t, out, "a released launch reports no inventory")
 
 	// The ENI and the cloned weights volume must not outlive the failed launch.
 	assert.NotEmpty(t, h.vpc.deleted)
 	assert.NotEmpty(t, h.volumes.deleted)
+}
+
+// An unmarked launcher error leaves the outcome unknown: nothing is removed
+// and the known inventory is returned.
+func TestLaunchServingVM_UnmarkedLaunchErrorRetainsInventory(t *testing.T) {
+	h := newLaunchHarness()
+	h.launcher.failLaunch = errors.New("did not reach running state")
+
+	out, err := LaunchServingVM(t.Context(), h.deps(), bundleLaunchInput())
+	require.ErrorContains(t, err, "did not reach running state")
+	require.NotNil(t, out)
+	assert.Empty(t, out.InstanceID)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Len(t, out.Members, 3)
+	assert.Empty(t, h.vpc.deleted)
+	assert.Empty(t, h.volumes.deleted)
+}
+
+// Stage sees the inventory before the launcher is called, and its error stops
+// the launch before dispatch.
+func TestLaunchServingVM_StageRunsBeforeDispatch(t *testing.T) {
+	h := newLaunchHarness()
+	in := bundleLaunchInput()
+	var staged LaunchOutput
+	var launchesAtStage int32
+	in.Stage = func(_ context.Context, known *LaunchOutput) error {
+		staged = *known
+		launchesAtStage = h.launcher.launchCount.Load()
+		return nil
+	}
+
+	_, err := LaunchServingVM(t.Context(), h.deps(), in)
+	require.NoError(t, err)
+	assert.Zero(t, launchesAtStage, "staging comes before dispatch")
+	assert.Equal(t, "eni-2", staged.ENIID)
+	assert.Empty(t, staged.InstanceID)
+	assert.Len(t, staged.Members, 3)
+}
+
+func TestLaunchServingVM_StageErrorPreventsDispatch(t *testing.T) {
+	h := newLaunchHarness()
+	in := bundleLaunchInput()
+	in.Stage = func(context.Context, *LaunchOutput) error { return errors.New("revision conflict") }
+
+	out, err := LaunchServingVM(t.Context(), h.deps(), in)
+	require.ErrorContains(t, err, "revision conflict")
+	assert.Nil(t, out)
+	assert.Zero(t, h.launcher.launchCount.Load())
+	assert.Equal(t, []string{"eni-2"}, h.vpc.deleted, "undispatched resources are released")
+	assert.Len(t, h.volumes.deleted, 3)
+}
+
+// A marked refusal whose undo fails returns the inventory it could not release.
+func TestLaunchServingVM_DefiniteRefusalWithFailedRollbackReturnsInventory(t *testing.T) {
+	h := newLaunchHarness()
+	h.launcher.failLaunch = systeminstance.NotLaunched(errors.New("no capacity"))
+	deps := h.deps()
+	deps.Volume = &failingVolumeDeletes{fakeVolume: h.volumes}
+
+	out, err := LaunchServingVM(t.Context(), deps, bundleLaunchInput())
+	require.ErrorContains(t, err, "rollback incomplete")
+	require.ErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched)
+	require.NotNil(t, out)
+	assert.Empty(t, out.InstanceID)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Len(t, out.Members, 3)
 }
 
 // nthFailAttacher attaches until its failOn'th call, which fails.

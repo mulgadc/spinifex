@@ -96,6 +96,9 @@ type LaunchInput struct {
 	GroupID      string
 	InstanceType string
 	Members      []LaunchMemberInput
+	// Stage, when set, records the primary ENI and weights volumes before the
+	// launcher is called. An error from it stops the launch before dispatch.
+	Stage func(ctx context.Context, staged *LaunchOutput) error
 }
 
 // LaunchMemberOutput is one member's own address within the bundle's shared
@@ -181,8 +184,8 @@ func nthWeightsDevice(n int) string {
 }
 
 // LaunchServingVM boots one shared serving VM for every member in in.Members.
-// A failure before a successful launch reply removes what this call created. A
-// later failure keeps everything and returns the known inventory with the error.
+// Only a failure before dispatch or a marked refusal removes what it created.
+// Any other failure keeps everything and returns the known inventory with it.
 func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out *LaunchOutput, err error) {
 	if err := validateLaunchInput(in); err != nil {
 		return nil, err
@@ -221,19 +224,31 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		return nil, err
 	}
 
-	// Undo in reverse creation order on a failure before a successful launch
-	// reply. Each step appends its own undo as soon as the resource exists.
-	var rollback []func(context.Context)
+	// Undo in reverse creation order. Each step appends its own undo as soon
+	// as the resource exists.
+	var rollback []func(context.Context) error
+	// inventory is set once the launcher may act. From then on only a marked
+	// refusal whose undo completes releases it; any other outcome returns it.
+	var inventory *LaunchOutput
 	vmStarted := false
 	defer func() {
 		if err == nil || vmStarted {
 			return
 		}
+		if inventory != nil && !errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched) {
+			out = inventory
+			return
+		}
 		// Detached, so a failure caused by the caller's own deadline can still clean up.
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 		defer cancel()
+		var rbErrs []error
 		for _, v := range slices.Backward(rollback) {
-			v(rbCtx)
+			rbErrs = append(rbErrs, v(rbCtx))
+		}
+		if rbErr := errors.Join(rbErrs...); rbErr != nil && inventory != nil {
+			out = inventory
+			err = fmt.Errorf("%w; rollback incomplete: %w", err, rbErr)
 		}
 	}()
 
@@ -241,8 +256,8 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	if err != nil {
 		return nil, err
 	}
-	rollback = append(rollback, func(ctx context.Context) {
-		deleteLaunchENI(ctx, deps.VPC, eni.id)
+	rollback = append(rollback, func(ctx context.Context) error {
+		return deleteLaunchENI(ctx, deps.VPC, eni.id)
 	})
 
 	ports := assignMemberPorts(in.Members)
@@ -258,11 +273,14 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 			return nil, err
 		}
 		volumeIDs[m.ModelID] = weightsVolumeID
-		rollback = append(rollback, func(ctx context.Context) {
-			if _, delErr := deps.Volume.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(weightsVolumeID)}, awsidentifiers.GlobalAccountID); delErr != nil {
+		rollback = append(rollback, func(ctx context.Context) error {
+			_, delErr := deps.Volume.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(weightsVolumeID)}, awsidentifiers.GlobalAccountID)
+			if delErr != nil && !awserrors.IsNotFound(delErr) {
 				slog.WarnContext(ctx, "bedrock: rollback delete of orphaned weights volume failed",
 					"model", m.ModelID, "volumeId", weightsVolumeID, "err", delErr)
+				return fmt.Errorf("delete weights volume %s: %w", weightsVolumeID, delErr)
 			}
+			return nil
 		})
 
 		userDataMembers = append(userDataMembers, bundleMemberUserData{
@@ -278,6 +296,27 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		GroupID: in.GroupID,
 		Members: userDataMembers,
 	})
+
+	memberOut := make(map[string]LaunchMemberOutput, len(in.Members))
+	primaryModelID := in.Members[0].ModelID
+	for _, m := range in.Members {
+		memberOut[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: volumeIDs[m.ModelID], Family: m.Family}
+		if m.Family == FamilyMeta {
+			primaryModelID = m.ModelID
+		}
+	}
+	known := &LaunchOutput{
+		ENIID:          eni.id,
+		PrivateIP:      eni.ip,
+		Members:        memberOut,
+		PrimaryModelID: primaryModelID,
+	}
+	if in.Stage != nil {
+		if err := in.Stage(ctx, known); err != nil {
+			return nil, fmt.Errorf("bedrock: record launch inventory for %s: %w", in.GroupID, err)
+		}
+	}
+	inventory = known
 
 	sysOut, err := deps.Instance.LaunchSystemInstance(&systeminstance.SystemInstanceInput{
 		BootMode:     systeminstance.BootAMI,
@@ -302,23 +341,8 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	}
 	instanceID := sysOut.InstanceID
 	vmStarted = true
-
-	memberOut := make(map[string]LaunchMemberOutput, len(in.Members))
-	primaryModelID := in.Members[0].ModelID
-	for _, m := range in.Members {
-		memberOut[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: volumeIDs[m.ModelID], Family: m.Family}
-		if m.Family == FamilyMeta {
-			primaryModelID = m.ModelID
-		}
-	}
-
-	out = &LaunchOutput{
-		InstanceID:     instanceID,
-		ENIID:          eni.id,
-		PrivateIP:      eni.ip,
-		Members:        memberOut,
-		PrimaryModelID: primaryModelID,
-	}
+	known.InstanceID = instanceID
+	out = known
 
 	for _, m := range in.Members {
 		weightsVolumeID := volumeIDs[m.ModelID]
@@ -358,7 +382,7 @@ func TerminateServingVM(ctx context.Context, deps LaunchDeps, rec EndpointRecord
 		}
 	}
 	if rec.ENIID != "" {
-		deleteLaunchENI(ctx, deps.VPC, rec.ENIID)
+		_ = deleteLaunchENI(ctx, deps.VPC, rec.ENIID)
 	}
 	for modelID, member := range rec.Members {
 		if member.WeightsVolumeID == "" {
@@ -427,7 +451,7 @@ func createLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, subnetID,
 
 // Detach comes first because a terminated VM can leave the attachment record
 // behind, which a plain delete rejects as InUse.
-func deleteLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, eniID string) {
+func deleteLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, eniID string) error {
 	if err := vpcSvc.DetachENI(ctx, awsidentifiers.GlobalAccountID, eniID); err != nil && !awserrors.IsNotFound(err) {
 		slog.DebugContext(ctx, "bedrock: rollback ENI detach failed", "eniId", eniID, "err", err)
 	}
@@ -435,7 +459,9 @@ func deleteLaunchENI(ctx context.Context, vpcSvc launchVPCProvisioner, eniID str
 		NetworkInterfaceId: aws.String(eniID),
 	}, awsidentifiers.GlobalAccountID); err != nil && !awserrors.IsNotFound(err) {
 		slog.WarnContext(ctx, "bedrock: rollback delete of orphaned ENI failed", "eniId", eniID, "err", err)
+		return fmt.Errorf("delete ENI %s: %w", eniID, err)
 	}
+	return nil
 }
 
 // createWeightsVolume COW-clones modelID's staged weights snapshot into a

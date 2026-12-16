@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
@@ -158,7 +159,7 @@ func TestEnsure_ReachesReady(t *testing.T) {
 	assert.Equal(t, StateReady, desc.Endpoint.State)
 	assert.NotEmpty(t, desc.Endpoint.BaseURL)
 	assert.False(t, desc.Endpoint.ReadyAt.IsZero())
-	assert.EqualValues(t, 3, desc.Endpoint.Generation, "claim, started-VM identities, READY")
+	assert.EqualValues(t, 4, desc.Endpoint.Generation, "claim, staged inventory, started-VM identities, READY")
 }
 
 // A VM the launch reported started has run, so a later readiness failure
@@ -192,15 +193,20 @@ func TestEnsure_ReadinessFailureAfterStartedVMRetainsVMAndDependents(t *testing.
 	}
 	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes)
 	assert.Contains(t, volumes, got.WeightsVolumeID)
-	assert.EqualValues(t, 2, got.Generation)
+	assert.EqualValues(t, 3, got.Generation)
 }
 
-// TestEnsure_LaunchErrorRevertsToAbsent keeps the pre-start path: a launch that
-// returned an error started no VM, so the claim reverts for a clean retry.
-func TestEnsure_LaunchErrorRevertsToAbsent(t *testing.T) {
+// definiteRefusal is a launcher refusal marked as made before any guest started.
+func definiteRefusal() error {
+	return systeminstance.NotLaunched(errors.New(awserrors.ErrorInsufficientInstanceCapacity))
+}
+
+// A marked refusal started no VM: its resources are released and the claim
+// reverts for a clean retry.
+func TestEnsure_DefiniteRefusalRevertsToAbsent(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
-	h.launcher.failLaunch = errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	h.launcher.failLaunch = definiteRefusal()
 	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
 
 	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
@@ -211,6 +217,8 @@ func TestEnsure_LaunchErrorRevertsToAbsent(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, StateAbsent, desc.Endpoint.State)
 	assert.Empty(t, h.launcher.terminations(), "no VM started, so none is terminated")
+	assert.Equal(t, []string{"eni-2"}, h.vpc.deleted, "the unused ENI is released")
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, h.volumes.deleted, "the unused volumes are released")
 }
 
 // afterLaunchLauncher runs after once a fake launch has started its VM.
@@ -317,9 +325,9 @@ func TestEnsure_FailedIdentityWriteKeepsVMAndDependents(t *testing.T) {
 	assertNothingTornDown(t, h)
 }
 
-// A panic before the launch returns keeps the pre-start recovery: the claim
-// reverts so a retry gets a clean record.
-func TestEnsure_PanicBeforeLaunchReturnsRevertsToAbsent(t *testing.T) {
+// A panic inside the launcher leaves the outcome unknown: the staged claim and
+// every resource it names are kept, and a second Ensure does not dispatch.
+func TestEnsure_PanicAfterDispatchRetainsInventory(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, func(*Service, *nats.Conn) {
@@ -330,6 +338,23 @@ func TestEnsure_PanicBeforeLaunchReturnsRevertsToAbsent(t *testing.T) {
 	require.NoError(t, err)
 	s.WaitLaunches()
 
+	assertStagedClaimRetained(t, s, h)
+}
+
+// A panic before the inventory is staged keeps the pre-dispatch recovery: the
+// claim reverts so a retry gets a clean record.
+func TestEnsure_PanicBeforeDispatchRevertsToAbsent(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withVolumeHook(h, func() {
+		panic("staging interrupted")
+	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher was never called")
 	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
 	assert.Equal(t, StateAbsent, desc.Endpoint.State)
@@ -356,7 +381,7 @@ func withDuringLaunch(h *launchHarness, during func()) func(*LaunchDeps) {
 func TestEnsure_LaunchErrorWithSupersededClaimKeepsReplacement(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
-	h.launcher.failLaunch = errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	h.launcher.failLaunch = definiteRefusal()
 	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
 	var s *Service
 	var replacement EndpointRecord
@@ -383,9 +408,9 @@ func TestEnsure_PanicWithSupersededClaimKeepsReplacement(t *testing.T) {
 	var s *Service
 	var replacement EndpointRecord
 	var supersedeErr error
-	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withDuringLaunch(h, func() {
+	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withVolumeHook(h, func() {
 		replacement, supersedeErr = supersede(t.Context(), s, key)
-		panic("launch interrupted")
+		panic("staging interrupted")
 	}))
 
 	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
@@ -402,7 +427,7 @@ func TestEnsure_PanicWithSupersededClaimKeepsReplacement(t *testing.T) {
 func TestEnsure_RetryClaimsAfterAbortedLaunch(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
-	h.launcher.failLaunch = errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	h.launcher.failLaunch = definiteRefusal()
 	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
 
 	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
@@ -802,4 +827,209 @@ func TestEnsure_GroupMemberConvergesOnOneBundle(t *testing.T) {
 	assert.NotEqual(t, llmURL, embURL, "each member resolves to its own port on the shared VM")
 	assert.Contains(t, llmURL, ":8000", "the vLLM primary keeps the well-known port")
 	assert.Contains(t, embURL, ":8001", "a TEI member takes a port above the vLLM one")
+}
+
+// hookVolumes runs onCreate before each weights volume is created, which is
+// before the launch inventory is staged.
+type hookVolumes struct {
+	*fakeVolume
+
+	onCreate func()
+}
+
+func (v *hookVolumes) CreateVolume(ctx context.Context, in *ec2.CreateVolumeInput, accountID string) (*ec2.Volume, error) {
+	v.onCreate()
+	return v.fakeVolume.CreateVolume(ctx, in, accountID)
+}
+
+func withVolumeHook(h *launchHarness, onCreate func()) func(*LaunchDeps) {
+	var once sync.Once
+	return func(d *LaunchDeps) {
+		d.Volume = &hookVolumes{fakeVolume: h.volumes, onCreate: func() { once.Do(onCreate) }}
+	}
+}
+
+// failingVolumeDeletes records each delete and then refuses it.
+type failingVolumeDeletes struct {
+	*fakeVolume
+}
+
+func (v *failingVolumeDeletes) DeleteVolume(ctx context.Context, in *ec2.DeleteVolumeInput, accountID string) (*ec2.DeleteVolumeOutput, error) {
+	_, _ = v.fakeVolume.DeleteVolume(ctx, in, accountID)
+	return nil, errors.New(awserrors.ErrorVolumeInUse)
+}
+
+// resultLauncher counts each call and then returns a fixed result.
+type resultLauncher struct {
+	*fakeInstanceLauncher
+
+	out *systeminstance.SystemInstanceOutput
+	err error
+}
+
+func (l *resultLauncher) LaunchSystemInstance(in *systeminstance.SystemInstanceInput) (*systeminstance.SystemInstanceOutput, error) {
+	_, _ = l.fakeInstanceLauncher.LaunchSystemInstance(in)
+	return l.out, l.err
+}
+
+// newServiceOn opens a second service over nc's existing store, as a restart would.
+func newServiceOn(nc *nats.Conn, h *launchHarness) *Service {
+	return NewService(nc, ServiceDeps{
+		Config:         &config.Config{Region: "us-east-1", AZ: "us-east-1a"},
+		Launch:         h.deps(),
+		GPU:            sufficientGPU(),
+		NodeID:         "node-1",
+		StartupTimeout: 200 * time.Millisecond,
+		HTTPClient:     &http.Client{Transport: &stubRoundTripper{statusCode: http.StatusOK}},
+		PollInterval:   5 * time.Millisecond,
+		Replicas:       1,
+	})
+}
+
+// assertStagedClaimRetained checks that the STARTING claim still names the
+// staged ENI and weights, nothing was removed, and Ensure does not dispatch.
+func assertStagedClaimRetained(t *testing.T, s *Service, h *launchHarness) {
+	t.Helper()
+	launches := h.launcher.launchCount.Load()
+	assert.Empty(t, h.launcher.terminations())
+	assert.Empty(t, h.vpc.detached, "the ENI must stay attached")
+	assert.Empty(t, h.vpc.deleted, "the ENI must be kept")
+	assert.Empty(t, h.volumes.deleted, "every weights volume must be kept")
+
+	got, found, err := s.store.get(t.Context(), resolveKey(awsidentifiers.GlobalAccountID, testModelID))
+	require.NoError(t, err)
+	require.True(t, found, "the STARTING claim must be kept")
+	assert.Equal(t, StateStarting, got.State)
+	assert.Equal(t, "eni-2", got.ENIID)
+	assert.NotEmpty(t, got.PrivateIP)
+	assert.Empty(t, got.InstanceID)
+	assert.Empty(t, got.BaseURL, "no address is published")
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, memberVolumeIDs(got.Members))
+
+	out, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	assert.Equal(t, StateStarting, out.Endpoint.State)
+	assert.Equal(t, launches, h.launcher.launchCount.Load(), "a second Ensure must not dispatch")
+}
+
+// An entered launch that returns an unclassified error may hide a started VM.
+func TestEnsure_UnknownLaunchOutcomeRetainsClaimAndInventory(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.launcher.failLaunch = errors.New("sysinstance: instance i-1 did not reach running state (status \"pending\")")
+	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	require.EqualValues(t, 1, h.launcher.launchCount.Load())
+	assertStagedClaimRetained(t, s, h)
+}
+
+func TestEnsure_InvalidLaunchResultRetainsClaimAndInventory(t *testing.T) {
+	t.Parallel()
+	cases := map[string]*systeminstance.SystemInstanceOutput{
+		"no output":   nil,
+		"no instance": {InstanceID: ""},
+	}
+	for name, result := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newLaunchHarness()
+			launcher := &resultLauncher{fakeInstanceLauncher: h.launcher, out: result}
+			s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil,
+				func(d *LaunchDeps) { d.Instance = launcher })
+
+			_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+			require.NoError(t, err)
+			s.WaitLaunches()
+
+			require.EqualValues(t, 1, h.launcher.launchCount.Load())
+			assertStagedClaimRetained(t, s, h)
+		})
+	}
+}
+
+// A superseded claim refuses the staging write, so nothing is dispatched.
+func TestEnsure_StagingConflictPreventsDispatch(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	var s *Service
+	var replacement EndpointRecord
+	var supersedeErr error
+	s, _ = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withVolumeHook(h, func() {
+		replacement, supersedeErr = supersede(t.Context(), s, key)
+	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	require.NoError(t, supersedeErr)
+
+	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher must not be called")
+	got, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, replacement, got, "the replacement claim is untouched")
+}
+
+func TestEnsure_StagingWriteErrorPreventsDispatch(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	var nc *nats.Conn
+	var s *Service
+	s, nc = newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil, withVolumeHook(h, func() {
+		nc.Close()
+	}))
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	assert.Zero(t, h.launcher.launchCount.Load(), "the launcher must not be called")
+}
+
+// A marked refusal whose resources cannot all be released keeps the claim
+// that names them, so nothing is lost and no duplicate launch starts.
+func TestEnsure_DefiniteRefusalWithFailedRollbackRetainsInventory(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.launcher.failLaunch = definiteRefusal()
+	s, _ := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil,
+		func(d *LaunchDeps) { d.Volume = &failingVolumeDeletes{fakeVolume: h.volumes} })
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	got, found, err := s.store.get(t.Context(), resolveKey(awsidentifiers.GlobalAccountID, testModelID))
+	require.NoError(t, err)
+	require.True(t, found, "the claim must be kept while resources remain")
+	assert.Equal(t, StateStarting, got.State)
+	assert.Equal(t, "eni-2", got.ENIID)
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, memberVolumeIDs(got.Members))
+
+	_, err = s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	assert.EqualValues(t, 1, h.launcher.launchCount.Load(), "a second Ensure must not dispatch")
+}
+
+// A restarted service on the same store still sees the retained claim.
+func TestEnsure_RestartedServiceKeepsUnknownLaunchClaim(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	h.launcher.failLaunch = errors.New("sysinstance: instance i-1 did not reach running state")
+	s, nc := newTestService(t, h, http.StatusOK, sufficientGPU())
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	h.launcher.failLaunch = nil
+	assertStagedClaimRetained(t, newServiceOn(nc, h), h)
+	assert.EqualValues(t, 1, h.launcher.launchCount.Load())
 }

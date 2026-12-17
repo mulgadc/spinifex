@@ -43,6 +43,12 @@ func TestS3DumpLoad(t *testing.T) {
 	runS3DumpLoad(t, requireSingleNodeFixture(t))
 }
 
+// Owns its two buckets. Skipped unless SPINIFEX_E2E_LARGE_OBJECT=1.
+func TestS3LoadAboveSinglePutLimit(t *testing.T) {
+	t.Parallel()
+	runS3LoadAboveSinglePutLimit(t, requireSingleNodeFixture(t))
+}
+
 // Reaches the public internet rather than the cluster: it asks whether the
 // upstreams our image catalog names are still publishing what it claims.
 func TestImageCatalogReachable(t *testing.T) {

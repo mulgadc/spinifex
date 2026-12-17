@@ -118,6 +118,8 @@ type Gate struct {
 	present bool
 	closed  bool
 	exited  bool
+	// idle is closed when the last held admission is released after Exit.
+	idle chan struct{}
 }
 
 var _ Admitter = (*Gate)(nil)
@@ -215,6 +217,12 @@ func (g *Gate) release(key string) Release {
 			if err := g.KV.Delete(ctx, key); err != nil {
 				slog.Warn("Migration admission not released; the drain sees it as in flight", "key", key, "err", err)
 			}
+			g.mu.Lock()
+			if g.idle != nil && len(g.held) == 0 {
+				close(g.idle)
+				g.idle = nil
+			}
+			g.mu.Unlock()
 		})
 	}
 }

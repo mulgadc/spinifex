@@ -259,7 +259,9 @@ func TestExitNeedsEveryAdmissionReleased(t *testing.T) {
 	dropped := 0
 	drop := func() { dropped++ }
 
-	require.Error(t, g.Exit(t.Context(), drop))
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, g.Exit(ended, drop), "the exit waits only until its context ends")
 	assert.Zero(t, dropped)
 	assert.False(t, b.presenceOf(t, g).Exited)
 	_, err = g.Admit(t.Context(), testAccount, "apply")
@@ -275,6 +277,40 @@ func TestExitNeedsEveryAdmissionReleased(t *testing.T) {
 	c.advance(time.Hour)
 	assert.Equal(t, AdmissionReleased, only(t, b.census(c)).State)
 	assert.Empty(t, holders(t, b.census(c)), "an exited process holds no session")
+}
+
+// An exit that starts while an admission is held waits for its release, then
+// records the exit.
+func TestExitWaitsForAHeldAdmission(t *testing.T) {
+	b := newBus(t)
+	g := b.timedGate(&clock{}, "node-1")
+	release, err := g.Admit(t.Context(), testAccount, "verify-connection")
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- g.Exit(t.Context(), func() {}) }()
+	require.Eventually(t, func() bool {
+		r, err := g.Admit(t.Context(), testAccount, "verify-connection")
+		if err == nil {
+			r()
+		}
+		return errors.Is(err, ErrUnknown)
+	}, 5*time.Second, 5*time.Millisecond, "the exit closes the gate to new admissions")
+	select {
+	case err := <-done:
+		t.Fatalf("the exit returned while an admission was held: %v", err)
+	default:
+	}
+	assert.False(t, b.presenceOf(t, g).Exited)
+
+	release()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the exit did not end after the release")
+	}
+	assert.True(t, b.presenceOf(t, g).Exited)
 }
 
 // A refused admission holds nothing: the same process can still exit, and a

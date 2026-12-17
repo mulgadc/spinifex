@@ -111,15 +111,28 @@ func (g *Gate) Run(ctx context.Context) {
 }
 
 // Exit records that this process ended its migration work. It refuses every
-// later admission, and it writes the exit record only when no admission is
-// held. drop must forget every cached AWS session before it returns.
+// later admission, waits until ctx ends for the held ones to be released, and
+// writes the exit record only then. drop must forget every cached AWS session.
 func (g *Gate) Exit(ctx context.Context, drop func()) error {
 	g.mu.Lock()
 	g.closed = true
-	held := len(g.held)
+	var idle chan struct{}
+	if len(g.held) > 0 {
+		if g.idle == nil {
+			g.idle = make(chan struct{})
+		}
+		idle = g.idle
+	}
 	g.mu.Unlock()
-	if held > 0 {
-		return fmt.Errorf("%d migration admissions are still held; the exit is not recorded", held)
+	if idle != nil {
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			g.mu.Lock()
+			held := len(g.held)
+			g.mu.Unlock()
+			return fmt.Errorf("%d migration admissions are still held; the exit is not recorded", held)
+		}
 	}
 	if drop != nil {
 		drop()

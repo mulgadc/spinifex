@@ -3,11 +3,11 @@
 package multinode
 
 import (
-	"os"
 	"context"
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -99,9 +99,9 @@ func runIPSec(t *testing.T, fix *Fixture) {
 // nodeConfigPath is the daemon config the cluster is provisioned with.
 const nodeConfigPath = "/etc/spinifex/spinifex.toml"
 
-// ipsecRequested reports whether the node was configured to run IPsec.
-// A config with no ipsec_enabled key reads as true, so an absent or unreadable
-// key means requested; only an explicit false opts out.
+// ipsecRequested reports whether the node was configured to run IPsec. An
+// absent or unreadable ipsec_enabled key means requested; only false opts out.
+// Keep the same as ipsecRequested in tests/e2e/harness/ipsec_sawait.go.
 func ipsecRequested(t *testing.T, ssh *harness.PeerSSH, n harness.Node) bool {
 	t.Helper()
 
@@ -279,8 +279,8 @@ func assertGuestTrafficEncrypted(t *testing.T, fix *Fixture, ssh *harness.PeerSS
 	}
 }
 
-// readEncapIP returns the node's Geneve tunnel endpoint, which is also the
-// address its IPsec SAs are keyed on.
+// readEncapIP returns the node's Geneve tunnel endpoint, the address its IPsec
+// SAs are keyed on. Keep the same as readEncapIP in tests/e2e/harness.
 func readEncapIP(t *testing.T, ssh *harness.PeerSSH, n harness.Node) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -268,6 +268,11 @@ func (s *Sealer) Seal(ctx context.Context, accountID, operationID string, fence 
 	if err := s.authorized(ctx, accountID, operationID, fence); err != nil {
 		return SealResult{}, err
 	}
+	// The seal is written after the obligation, so this state means the
+	// cleanup for this operation is done; do not record it again.
+	if done, err := s.Resolved(ctx, accountID, operationID, fence); err != nil || done {
+		return SealResult{}, err
+	}
 	now := time.Now
 	if s.Now != nil {
 		now = s.Now

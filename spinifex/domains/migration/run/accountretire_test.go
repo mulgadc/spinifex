@@ -239,11 +239,17 @@ func (f *retireFixture) run() RetireReport {
 	return r
 }
 
+// resolve deletes the account's cleanup obligation and keeps its seal.
+func (f *retireFixture) resolve() {
+	f.h.t.Helper()
+	require.NoError(f.h.t, f.h.kv.Delete(f.h.t.Context(), accounttermination.ObligationKey(testAccount)))
+}
+
+// inventory is the full scan that the sweeper's retire reads; the route's
+// inventory answers from the obligation while it exists.
 func (f *retireFixture) inventory() AccountInventory {
 	f.h.t.Helper()
-	inv, err := f.retire.Inventory(f.h.t.Context(), testAccount)
-	require.NoError(f.h.t, err)
-	return inv
+	return f.retire.scan(f.h.t.Context(), testAccount)
 }
 
 // kvState is every key of the bucket and its revision.
@@ -862,6 +868,7 @@ func TestAPreviewCountsTheRecordsAndStartsNoFullScan(t *testing.T) {
 // A sealed account's migration class is incomplete: the preview takes no census.
 func TestAPreviewOfJobTokensOrASealIsIncomplete(t *testing.T) {
 	f := newRetireFixture(t)
+	f.resolve()
 	full := classes(f.inventory())
 	tokens, err := accounttermination.ListKeys(t.Context(), f.h.kv, "jobtoken."+testAccount+".>")
 	require.NoError(t, err)
@@ -946,6 +953,7 @@ func TestAPreviewPastItsBoundIsIncomplete(t *testing.T) {
 // A key listing that the store ends early is a store error, not a bound.
 func TestAPreviewWhoseListingEndsEarlyIsAStoreError(t *testing.T) {
 	f := newRetireFixture(t)
+	f.resolve()
 	f.kv.set("", "mig.")
 	inv, err := f.retire.Preview(t.Context(), testAccount)
 	require.NoError(t, err)

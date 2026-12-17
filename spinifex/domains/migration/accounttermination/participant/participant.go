@@ -35,11 +35,13 @@ type Owner interface {
 	Inventory(ctx context.Context, accountID string) (run.AccountInventory, error)
 	// Preview counts what it can within a fixed bound and starts no full scan.
 	Preview(ctx context.Context, accountID string) (run.AccountInventory, error)
-	Retire(ctx context.Context, accountID, operationID string, fence uint64) (run.RetireReport, error)
+	// Resolved is true when the seal names this operation and fence and the
+	// cleanup obligation is gone.
+	Resolved(ctx context.Context, accountID, operationID string, fence uint64) (bool, error)
 }
 
-// Retire is the Owner over the migration bucket: the seal, then the drain
-// and retirement of the account's data.
+// Retire is the Owner over the migration bucket. It seals the account; the
+// daemons' sweeper then drains and retires its data.
 type Retire struct {
 	*run.AccountRetire
 }
@@ -53,6 +55,14 @@ func (r Retire) Seal(ctx context.Context, accountID, operationID string, fence u
 	}
 	_, err := r.Drain.Sealer.Seal(ctx, accountID, operationID, fence)
 	return err
+}
+
+// Resolved reads the seal and the obligation at the stream leader.
+func (r Retire) Resolved(ctx context.Context, accountID, operationID string, fence uint64) (bool, error) {
+	if r.AccountRetire == nil || r.Drain == nil || r.Drain.Sealer == nil {
+		return false, errors.New("account seal is not wired")
+	}
+	return r.Drain.Sealer.Resolved(ctx, accountID, operationID, fence)
 }
 
 // Server answers the migration participant routes.
@@ -141,8 +151,9 @@ func (s *Server) Inventory(ctx context.Context, req accountlifecyclev1.Inventory
 	return reply
 }
 
-// Terminate seals the account and runs one retirement pass. A class it could
-// not read whole is incomplete, and each item that holds the pass is blocked.
+// Terminate seals the account and returns. The daemons' sweeper retires the
+// data; until it resolves the obligation, every class is incomplete and the
+// reply blocks the pass.
 func (s *Server) Terminate(ctx context.Context, req accountlifecyclev1.TerminateRequest) accountlifecyclev1.TerminateReply {
 	reply := accountlifecyclev1.TerminateReply{
 		AccountID: req.AccountID, Participant: migrationv1.ParticipantName,
@@ -158,17 +169,17 @@ func (s *Server) Terminate(ctx context.Context, req accountlifecyclev1.Terminate
 		reply.Classes = classes(accountlifecyclev1.StatusIncomplete, authorityReason(err, accountlifecyclev1.ReasonSealFailed))
 		return reply
 	}
-	rep, err := owner.Retire(ctx, req.AccountID, req.OperationID, req.Fence)
-	if err != nil {
-		slog.WarnContext(ctx, "migration participant: retire failed", "account", req.AccountID, "err", err)
+	done, err := owner.Resolved(ctx, req.AccountID, req.OperationID, req.Fence)
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, "migration participant: cleanup state unreadable", "account", req.AccountID, "err", err)
 		reply.Classes = classes(accountlifecyclev1.StatusIncomplete, authorityReason(err, accountlifecyclev1.ReasonStoreError))
-		return reply
+	case done:
+		reply.Classes = classes(accountlifecyclev1.StatusClean, "")
+	default:
+		reply.Classes = classes(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonDraining)
+		reply.Blocked = []accountlifecyclev1.BlockedItem{{Class: migrationv1.ClassMigration, Reason: accountlifecyclev1.ReasonDraining, Count: 1}}
 	}
-	reply.Classes = rep.Inventory.Classes
-	if len(reply.Classes) == 0 {
-		reply.Classes = s.read(ctx, owner, req.AccountID)
-	}
-	reply.Blocked = blocked(rep)
 	return reply
 }
 
@@ -221,51 +232,4 @@ func authorityReason(err error, def string) string {
 		return accountlifecyclev1.ReasonSealFailed
 	}
 	return def
-}
-
-// blocked groups the pass's blockers by class and reason. A blocker that
-// names an inventory item takes its class; any other holds migration work.
-func blocked(rep run.RetireReport) []accountlifecyclev1.BlockedItem {
-	if rep.Clean {
-		return nil
-	}
-	itemClass := map[string]string{}
-	for _, it := range rep.Inventory.Items {
-		itemClass[it.Key] = it.Class
-	}
-	type group struct{ class, reason string }
-	counts := map[group]int{}
-	var order []group
-	for _, b := range rep.Blocked {
-		g := group{class: migrationv1.ClassMigration, reason: blockReason(b.Reason)}
-		if c, ok := itemClass[b.Key]; ok {
-			g.class = c
-		}
-		if counts[g] == 0 {
-			order = append(order, g)
-		}
-		counts[g]++
-	}
-	if len(order) == 0 {
-		return []accountlifecyclev1.BlockedItem{{Class: migrationv1.ClassMigration, Reason: accountlifecyclev1.ReasonStoreError, Count: 1}}
-	}
-	out := make([]accountlifecyclev1.BlockedItem, 0, len(order))
-	for _, g := range order {
-		out = append(out, accountlifecyclev1.BlockedItem{Class: g.class, Reason: g.reason, Count: counts[g]})
-	}
-	return out
-}
-
-// blockReason maps a drain or retirement blocker to a contract reason.
-func blockReason(reason string) string {
-	switch reason {
-	case run.BlockOwnerUnknown:
-		return accountlifecyclev1.ReasonOwnerNotStopped
-	case run.BlockUnreadable, run.BlockRecordShape:
-		return accountlifecyclev1.ReasonUnreadableRecord
-	case run.RetireIncomplete, run.RetireDeleteFailed, run.RetireRemains:
-		return accountlifecyclev1.ReasonStoreError
-	default:
-		return accountlifecyclev1.ReasonDraining
-	}
 }

@@ -126,18 +126,57 @@ type AccountRetire struct {
 	WorkDirs WorkDirOwners
 	// PreviewKeys bounds the key entries of one preview; zero is PreviewKeyLimit.
 	PreviewKeys int
+	// Page is how many items one seal proof covers; zero is RetirePage.
+	Page int
 }
+
+// RetirePage is how many deletes of a retirement one seal proof covers.
+const RetirePage = 100
 
 // Inventory reads the account's data and validates each item. It writes
 // nothing. A store, owner or listing that cannot be read whole leaves its
-// class incomplete.
+// class incomplete. While the cleanup obligation exists, every class is
+// incomplete and nothing is listed.
 func (r *AccountRetire) Inventory(ctx context.Context, accountID string) (AccountInventory, error) {
+	if err := r.check(accountID); err != nil {
+		return AccountInventory{}, err
+	}
+	if inv, ok := r.pending(ctx, accountID); ok {
+		return inv, nil
+	}
+	return r.scan(ctx, accountID), nil
+}
+
+func (r *AccountRetire) check(accountID string) error {
 	if r.Drain == nil || r.Drain.Store == nil || r.Drain.Store.KV == nil {
-		return AccountInventory{}, errors.New("account inventory is not wired")
+		return errors.New("account inventory is not wired")
 	}
 	if !validName(accountID) || accountID == pluginDir {
-		return AccountInventory{}, fmt.Errorf("invalid account ID %q", accountID)
+		return fmt.Errorf("invalid account ID %q", accountID)
 	}
+	return nil
+}
+
+// pending reports an account whose cleanup obligation exists, or cannot be
+// read, with every class incomplete. ok is false when it has none.
+func (r *AccountRetire) pending(ctx context.Context, accountID string) (AccountInventory, bool) {
+	_, err := r.Drain.Store.KV.Get(ctx, accounttermination.ObligationKey(accountID))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return AccountInventory{}, false
+	}
+	reason := accountlifecyclev1.ReasonDraining
+	if err != nil {
+		reason = accountlifecyclev1.ReasonStoreError
+	}
+	b := newInventory()
+	for _, c := range migrationv1.Declaration().Classes {
+		b.fail(c, reason)
+	}
+	return b.done(), true
+}
+
+// scan lists and validates every item of the account.
+func (r *AccountRetire) scan(ctx context.Context, accountID string) AccountInventory {
 	b := newInventory()
 	r.objects(ctx, accountID, b)
 	if r.WorkDirs == nil {
@@ -150,7 +189,7 @@ func (r *AccountRetire) Inventory(ctx context.Context, accountID string) (Accoun
 	}
 	r.keys(ctx, accountID, b)
 	r.sessions(ctx, accountID, b)
-	return b.done(), nil
+	return b.done()
 }
 
 // sessions reads, for a sealed account, the processes that have not shown
@@ -188,13 +227,14 @@ func (r *AccountRetire) sessions(ctx context.Context, accountID string, b *inven
 
 // Retire runs one pass. It deletes nothing unless the seal and IAM name the
 // caller's operation and fence, the drain is done and the inventory holds no
-// invalid or unread item. Run it again until Clean.
+// invalid or unread item. It proves the seal again before each page of
+// deletes. Run it again until Clean.
 func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID string, fence uint64) (RetireReport, error) {
-	if r.Drain == nil || r.Drain.Store == nil || r.Drain.Sealer == nil {
-		return RetireReport{}, errors.New("account retirement is not wired")
+	if err := r.check(accountID); err != nil {
+		return RetireReport{}, err
 	}
-	if !validName(accountID) || accountID == pluginDir {
-		return RetireReport{}, fmt.Errorf("invalid account ID %q", accountID)
+	if r.Drain.Sealer == nil {
+		return RetireReport{}, errors.New("account retirement is not wired")
 	}
 	dr, err := r.Drain.Drain(ctx, accountID, operationID, fence)
 	if err != nil {
@@ -206,10 +246,7 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 		return rep, nil
 	}
 	drainDone()
-	inv, err := r.Inventory(ctx, accountID)
-	if err != nil {
-		return RetireReport{}, err
-	}
+	inv := r.scan(ctx, accountID)
 	rep.Inventory = inv
 	if inv.Held() {
 		for _, it := range inv.Items {
@@ -233,20 +270,17 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 		return nil
 	}
 	failed := false
-	remove := func(it InventoryItem) error {
-		if err := proven("the delete of " + it.Key); err != nil {
-			return err
-		}
+	remove := func(it InventoryItem) {
 		err := r.deleteItem(ctx, it)
 		if err == nil {
 			rep.Removed++
-			return nil
+			return
 		}
 		slog.WarnContext(ctx, "migration retire: delete failed; the pass is blocked", "key", it.Key, "object", it.Object, "err", err)
 		rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireDeleteFailed, Key: it.Key})
 		failed = true
-		return nil
 	}
+	page := cmp.Or(max(r.Page, 0), RetirePage)
 	// Objects, then the work directories, then the keys, with the records
 	// last. A failed step ends the pass, so a later step never runs past it.
 	stages := []func(InventoryItem) bool{
@@ -267,12 +301,18 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 				}
 			}
 		} else {
+			var items []InventoryItem
 			for _, it := range inv.Items {
-				if !in(it) {
-					continue
+				if in(it) {
+					items = append(items, it)
 				}
-				if err := remove(it); err != nil {
+			}
+			for batch := range slices.Chunk(items, page) {
+				if err := proven("the delete of " + batch[0].Key); err != nil {
 					return RetireReport{}, err
+				}
+				for _, it := range batch {
+					remove(it)
 				}
 			}
 		}
@@ -280,10 +320,7 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 			return rep, nil
 		}
 	}
-	after, err := r.Inventory(ctx, accountID)
-	if err != nil {
-		return RetireReport{}, err
-	}
+	after := r.scan(ctx, accountID)
 	rep.Inventory = after
 	if !after.Clean() {
 		for _, it := range after.Items {
@@ -369,11 +406,11 @@ const PreviewKeyLimit = 1000
 // objects, asks the gateways or takes the session census, so the artifact
 // class is always incomplete, and so is the migration class of a sealed account.
 func (r *AccountRetire) Preview(ctx context.Context, accountID string) (AccountInventory, error) {
-	if r.Drain == nil || r.Drain.Store == nil || r.Drain.Store.KV == nil {
-		return AccountInventory{}, errors.New("account preview is not wired")
+	if err := r.check(accountID); err != nil {
+		return AccountInventory{}, err
 	}
-	if !validName(accountID) || accountID == pluginDir {
-		return AccountInventory{}, fmt.Errorf("invalid account ID %q", accountID)
+	if inv, ok := r.pending(ctx, accountID); ok {
+		return inv, nil
 	}
 	a, m := migrationv1.ClassAssessment, migrationv1.ClassMigration
 	b := newInventory()

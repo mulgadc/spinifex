@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -30,13 +32,13 @@ const account = "000000000001"
 
 // fakeOwner records the calls and answers with the configured results.
 type fakeOwner struct {
-	sealErr   error
-	inv       run.AccountInventory
-	invErr    error
-	rep       run.RetireReport
-	retireErr error
-	mu        sync.Mutex
-	calls     []string
+	sealErr     error
+	inv         run.AccountInventory
+	invErr      error
+	resolved    bool
+	resolvedErr error
+	mu          sync.Mutex
+	calls       []string
 }
 
 func (f *fakeOwner) record(call string) {
@@ -68,9 +70,9 @@ func (f *fakeOwner) Preview(_ context.Context, acct string) (run.AccountInventor
 	return f.inv, f.invErr
 }
 
-func (f *fakeOwner) Retire(_ context.Context, acct, op string, fence uint64) (run.RetireReport, error) {
-	f.record(fmt.Sprintf("retire %s %s %d", acct, op, fence))
-	return f.rep, f.retireErr
+func (f *fakeOwner) Resolved(_ context.Context, acct, op string, fence uint64) (bool, error) {
+	f.record(fmt.Sprintf("resolved %s %s %d", acct, op, fence))
+	return f.resolved, f.resolvedErr
 }
 
 func serverFor(o Owner, openErr error) *Server {
@@ -155,10 +157,22 @@ func TestInventoryReportsTheOwnersClassesAndWritesNothing(t *testing.T) {
 	assert.Equal(t, accountlifecyclev1.ContractVersion, reply.ContractVersion)
 }
 
-func TestTerminateSealsBeforeItRetires(t *testing.T) {
-	o := &fakeOwner{rep: run.RetireReport{Clean: true, Inventory: run.AccountInventory{Classes: report(nil)}}}
-	reply := serverFor(o, nil).Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
-	assert.Equal(t, []string{"seal " + account + " op-1 2", "retire " + account + " op-1 2"}, o.calls)
+// The command seals the account and returns. Until the sweeper resolves the
+// obligation every class is incomplete and the pass is blocked; after it,
+// every class is clean.
+func TestTerminateSealsAndReturnsWithoutARetire(t *testing.T) {
+	req := accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2}
+	o := &fakeOwner{}
+	reply := serverFor(o, nil).Terminate(t.Context(), req)
+	assert.Equal(t, []string{"seal " + account + " op-1 2", "resolved " + account + " op-1 2"}, o.calls)
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(reply.Classes))
+	for _, c := range reply.Classes {
+		assert.Equal(t, []string{accountlifecyclev1.ReasonDraining}, c.Reasons)
+	}
+	assert.Equal(t, []accountlifecyclev1.BlockedItem{{Class: migrationv1.ClassMigration, Reason: accountlifecyclev1.ReasonDraining, Count: 1}}, reply.Blocked)
+
+	o.resolved = true
+	reply = serverFor(o, nil).Terminate(t.Context(), req)
 	assert.Equal(t, every(accountlifecyclev1.StatusClean), statuses(reply.Classes))
 	assert.Empty(t, reply.Blocked)
 }
@@ -186,61 +200,28 @@ func TestARefusedSealRetiresNothing(t *testing.T) {
 	}
 }
 
-func TestARetireErrorAnswersIncomplete(t *testing.T) {
-	o := &fakeOwner{retireErr: fmt.Errorf("authority lost: %w", accounttermination.ErrOperationMismatch)}
-	reply := serverFor(o, nil).Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
-	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(reply.Classes))
-	assert.Equal(t, []string{accountlifecyclev1.ReasonSealFailed}, reply.Classes[0].Reasons)
-}
-
-// An open export whose unpublish is unconfirmed holds the drain. The reply
-// blocks the pass; the classes come from a fresh read.
-func TestAHeldDrainIsBlocked(t *testing.T) {
-	o := &fakeOwner{
-		inv: run.AccountInventory{Classes: report(map[string]string{migrationv1.ClassMigration: accountlifecyclev1.StatusPresent})},
-		rep: run.RetireReport{Blocked: []run.DrainBlocker{
-			{Reason: run.BlockExportUnclosed, Key: "mig." + account + ".mig-1"},
-			{Reason: run.BlockCopyRunning, Key: "mig." + account + ".mig-2"},
-			{Reason: run.BlockOwnerUnknown, Key: "admit.x"},
-		}},
+// A cleanup state that cannot be read is not clean.
+func TestAnUnreadableCleanupStateAnswersIncomplete(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		reason string
+	}{
+		"leader read": {fmt.Errorf("%w: read seal: timeout", accounttermination.ErrUnknown), accountlifecyclev1.ReasonSealFailed},
+		"store":       {errors.New("nats: timeout"), accountlifecyclev1.ReasonStoreError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := &fakeOwner{resolved: true, resolvedErr: tc.err}
+			reply := serverFor(o, nil).Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
+			assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(reply.Classes))
+			assert.Equal(t, []string{tc.reason}, reply.Classes[0].Reasons)
+		})
 	}
-	reply := serverFor(o, nil).Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
-	assert.Equal(t, accountlifecyclev1.StatusPresent, statuses(reply.Classes)[migrationv1.ClassMigration])
-	assert.Equal(t, []accountlifecyclev1.BlockedItem{
-		{Class: migrationv1.ClassMigration, Reason: accountlifecyclev1.ReasonDraining, Count: 2},
-		{Class: migrationv1.ClassMigration, Reason: accountlifecyclev1.ReasonOwnerNotStopped, Count: 1},
-	}, reply.Blocked)
-}
-
-func TestARetireBlockerTakesItsItemsClass(t *testing.T) {
-	key := "conn." + account + ".conn-1"
-	o := &fakeOwner{rep: run.RetireReport{
-		Inventory: run.AccountInventory{
-			Items:   []run.InventoryItem{{Class: migrationv1.ClassConnection, Key: key, Reason: run.BlockUnreadable}},
-			Classes: report(map[string]string{migrationv1.ClassConnection: accountlifecyclev1.StatusIncomplete}),
-		},
-		Blocked: []run.DrainBlocker{{Reason: run.BlockUnreadable, Key: key}, {Reason: run.RetireIncomplete, Key: account}},
-	}}
-	reply := serverFor(o, nil).Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
-	assert.Equal(t, accountlifecyclev1.StatusIncomplete, statuses(reply.Classes)[migrationv1.ClassConnection])
-	assert.Equal(t, []accountlifecyclev1.BlockedItem{
-		{Class: migrationv1.ClassConnection, Reason: accountlifecyclev1.ReasonUnreadableRecord, Count: 1},
-		{Class: migrationv1.ClassMigration, Reason: accountlifecyclev1.ReasonStoreError, Count: 1},
-	}, reply.Blocked)
-}
-
-// A pass that is not clean always blocks, even when it names no blocker.
-func TestAnUncleanPassWithoutABlockerStillBlocks(t *testing.T) {
-	o := &fakeOwner{rep: run.RetireReport{Inventory: run.AccountInventory{Classes: report(nil)}}}
-	reply := serverFor(o, nil).Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
-	require.Len(t, reply.Blocked, 1)
-	assert.Equal(t, accountlifecyclev1.ReasonStoreError, reply.Blocked[0].Reason)
 }
 
 func TestServeAnswersBothRoutesInTheQueueGroup(t *testing.T) {
 	_, nc, _ := testutil.StartTestJetStream(t)
-	first := &fakeOwner{inv: run.AccountInventory{Classes: report(nil)}, rep: run.RetireReport{Clean: true, Inventory: run.AccountInventory{Classes: report(nil)}}}
-	second := &fakeOwner{inv: first.inv, rep: first.rep}
+	first := &fakeOwner{inv: run.AccountInventory{Classes: report(nil)}, resolved: true}
+	second := &fakeOwner{inv: first.inv, resolved: true}
 	for _, o := range []*fakeOwner{first, second} {
 		stop, err := serverFor(o, nil).Serve(nc)
 		require.NoError(t, err)
@@ -274,65 +255,134 @@ func (a terminating) AccountTermination(context.Context, string) (string, string
 	return "TERMINATING", a.op, a.fence, nil
 }
 
+// liveServer is the routes over a real migration bucket, and the sweeper
+// that a daemon runs over the same owner.
+type liveServer struct {
+	nc      *nats.Conn
+	kv      jetstream.KeyValue
+	workDir string
+	sweeper *run.Sweeper
+}
+
 // realServer serves the routes over a real migration bucket for an account
 // that IAM holds TERMINATING for op-1 at fence 2.
-func realServer(t *testing.T) (*nats.Conn, jetstream.KeyValue, string) {
+func realServer(t *testing.T, objects run.Objects) *liveServer {
 	t.Helper()
 	_, nc, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
 	sealer := &accounttermination.Sealer{KV: kv, JS: js, Bucket: connect.Bucket,
 		Ready: func(context.Context) bool { return true }, Accounts: terminating{op: "op-1", fence: 2}}
-	store := &run.Store{KV: kv, Objects: objectstore.NewMemoryObjectStore(), Bucket: "platform"}
+	store := &run.Store{KV: kv, Objects: objects, Bucket: "platform"}
 	workDir := t.TempDir()
-	owner := Retire{&run.AccountRetire{
+	retire := &run.AccountRetire{
 		Drain: &run.AccountDrain{Store: store, Sealer: sealer,
 			Census: &accounttermination.Census{JS: js, KV: kv, Bucket: connect.Bucket, Window: 30 * time.Second}},
 		WorkDirs: &run.Service{Store: store, Seals: sealer, Config: run.Config{WorkDir: workDir}},
-	}}
+	}
+	owner := Retire{retire}
 	stop, err := (&Server{Open: func(context.Context) (Owner, error) { return owner, nil }}).Serve(nc)
 	require.NoError(t, err)
 	t.Cleanup(stop)
-	return nc, kv, workDir
+	return &liveServer{nc: nc, kv: kv, workDir: workDir, sweeper: &run.Sweeper{Retire: retire}}
 }
 
-// The engine's migration binding reaches the owner: it seals the account,
-// retires its work directory and records, and refuses another operation.
+func (l *liveServer) has(t *testing.T, key string) bool {
+	t.Helper()
+	_, err := l.kv.Get(t.Context(), key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return false
+	}
+	require.NoError(t, err)
+	return true
+}
+
+// The engine's migration binding reaches the owner: the command seals the
+// account and returns, the sweeper retires its work directory and resolves
+// the obligation, and a repeated command then reports clean without a new
+// obligation. Another operation is refused.
 func TestTheEngineBindingReachesTheOwner(t *testing.T) {
-	nc, kv, workDir := realServer(t)
-	ps, err := accountlifecycle.ComposeParticipants(nc, []accountlifecyclev1.Declaration{migrationv1.Declaration()})
+	l := realServer(t, objectstore.NewMemoryObjectStore())
+	ps, err := accountlifecycle.ComposeParticipants(l.nc, []accountlifecyclev1.Declaration{migrationv1.Declaration()})
 	require.NoError(t, err)
 	client := ps[0].Client
 	req := accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2}
-
-	require.NoError(t, os.MkdirAll(filepath.Join(workDir, account, "mig-1"), 0o700))
-	reply, err := client.Terminate(t.Context(), req)
-	require.NoError(t, err)
-	assert.Empty(t, reply.Blocked)
-	assert.Equal(t, every(accountlifecyclev1.StatusClean), statuses(reply.Classes))
-	_, err = kv.Get(t.Context(), accounttermination.SealKey(account))
-	require.NoError(t, err, "the command seals the account")
-	_, err = os.Stat(filepath.Join(workDir, account))
-	require.ErrorIs(t, err, os.ErrNotExist)
-
-	conns := &connect.KVStore{KV: kv}
-	require.NoError(t, conns.Create(t.Context(), connect.Record{ConnectionID: "conn-1", AccountID: account, Name: "c", Status: connect.StatusActive}))
-	present := func() string {
+	inventory := func() map[string]string {
 		inv, err := client.Inventory(t.Context(), accountlifecyclev1.InventoryRequest{AccountID: account})
 		require.NoError(t, err)
-		return statuses(inv.Classes)[migrationv1.ClassConnection]
+		return statuses(inv.Classes)
 	}
-	require.Equal(t, accountlifecyclev1.StatusPresent, present())
 
-	other, err := client.Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-2", Fence: 3})
+	require.NoError(t, os.MkdirAll(filepath.Join(l.workDir, account, "mig-1"), 0o700))
+	reply, err := client.Terminate(t.Context(), req)
 	require.NoError(t, err)
-	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(other.Classes))
-	assert.Equal(t, accountlifecyclev1.StatusPresent, present(), "another operation removes nothing")
+	assert.NotEmpty(t, reply.Blocked)
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(reply.Classes))
+	assert.True(t, l.has(t, accounttermination.SealKey(account)), "the command seals the account")
+	assert.True(t, l.has(t, accounttermination.ObligationKey(account)))
+	assert.DirExists(t, filepath.Join(l.workDir, account), "the command retires nothing")
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), inventory())
+
+	resolved, err := l.sweeper.Pass(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, resolved)
+	assert.NoDirExists(t, filepath.Join(l.workDir, account))
+	assert.False(t, l.has(t, accounttermination.ObligationKey(account)))
+	assert.True(t, l.has(t, accounttermination.SealKey(account)), "the seal stays")
 
 	reply, err = client.Terminate(t.Context(), req)
 	require.NoError(t, err)
 	assert.Empty(t, reply.Blocked)
-	assert.Equal(t, accountlifecyclev1.StatusClean, present())
+	assert.Equal(t, every(accountlifecyclev1.StatusClean), statuses(reply.Classes))
+	assert.False(t, l.has(t, accounttermination.ObligationKey(account)), "a repeated command records no new obligation")
+	assert.Equal(t, every(accountlifecyclev1.StatusClean), inventory())
+
+	other, err := client.Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-2", Fence: 3})
+	require.NoError(t, err)
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(other.Classes))
+	assert.False(t, l.has(t, accounttermination.ObligationKey(account)))
+}
+
+// blockingObjects is a store whose listing never returns while ctx lives.
+type blockingObjects struct {
+	*objectstore.MemoryObjectStore
+
+	listed atomic.Bool
+}
+
+func (b *blockingObjects) ListObjectsV2(ctx context.Context, _ *s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) {
+	b.listed.Store(true)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// The command records the obligation and returns while the account's data
+// cannot be listed, and the engine's following inventory answers from the
+// obligation without a listing.
+func TestS8_MigrationTerminateReturnsBeforeTheRetire(t *testing.T) {
+	objects := &blockingObjects{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	l := realServer(t, objects)
+	ps, err := accountlifecycle.ComposeParticipants(l.nc, []accountlifecyclev1.Declaration{migrationv1.Declaration()})
+	require.NoError(t, err)
+	client := ps[0].Client
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reply, err := client.Terminate(ctx, accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
+	require.NoError(t, err)
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(reply.Classes))
+	assert.NotEmpty(t, reply.Blocked)
+	assert.True(t, l.has(t, accounttermination.ObligationKey(account)), "the reply follows the recorded obligation")
+
+	for _, bounded := range []bool{false, true} {
+		inv, err := client.Inventory(ctx, accountlifecyclev1.InventoryRequest{AccountID: account, Bounded: bounded})
+		require.NoError(t, err)
+		assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(inv.Classes))
+		for _, c := range inv.Classes {
+			assert.Equal(t, []string{accountlifecyclev1.ReasonDraining}, c.Reasons)
+		}
+	}
+	assert.False(t, objects.listed.Load(), "no request lists the account's data")
 }
 
 // A bounded request gets the owner's preview and echoes the bound; any other

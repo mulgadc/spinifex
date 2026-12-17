@@ -14,6 +14,7 @@ import (
 
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 )
 
 // keys lists the harness bucket keys that match filter.
@@ -39,7 +40,7 @@ func (h *harness) seal(op string, fence uint64) error {
 	require.NoError(h.t, err)
 	_, err = accounts.Put(h.t.Context(), testAccount, raw)
 	require.NoError(h.t, err)
-	s := &accounttermination.Sealer{KV: h.kv, Ready: func(context.Context) bool { return true },
+	s := &accounttermination.Sealer{KV: h.kv, JS: h.js, Bucket: connect.Bucket, Ready: func(context.Context) bool { return true },
 		Accounts: iamAccounts{Reader: iamdomain.NewAccountStatusReader(h.js)}}
 	_, err = s.Seal(h.t.Context(), testAccount, op, fence)
 	return err

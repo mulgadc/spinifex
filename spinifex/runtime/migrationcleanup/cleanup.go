@@ -1,6 +1,7 @@
 // Package migrationcleanup runs the migration cleanup on every gateway and
 // daemon, whatever its migration setting: the seal, the participant and
-// work-directory routes, and a cleanup-only executor. It never loads the CA.
+// work-directory routes, and on a daemon the cleanup-only executor and the
+// obligation sweeper. It never loads the CA.
 package migrationcleanup
 
 import (
@@ -39,6 +40,9 @@ type Config struct {
 	// own Seals, so an apply and a retire share one directory lock.
 	WorkDir      string
 	WorkDirOwner *run.Service
+	// SweepInterval is the time between a daemon's obligation sweeps; zero is
+	// run.SweepInterval.
+	SweepInterval time.Duration
 }
 
 // Cleanup is the started cleanup of one process.
@@ -62,7 +66,8 @@ func NewSealer(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue, ros
 }
 
 // Start opens the migration bucket, creating it if needed, and serves the
-// cleanup of cfg.Role. A daemon runs the cleanup-only executor until ctx ends.
+// cleanup of cfg.Role. A daemon runs the cleanup-only executor and the
+// obligation sweeper until ctx ends.
 func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 	if cfg.NC == nil || cfg.JS == nil || !migrationv1.ValidCapabilityRole(cfg.Role) || !migrationv1.ValidCapabilityNode(cfg.Node) {
 		return nil, errors.New("migration cleanup is not wired")
@@ -76,10 +81,11 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 	}
 	c := &Cleanup{KV: kv, Store: &run.Store{KV: kv, Objects: cfg.Objects, Bucket: cfg.Bucket},
 		Sealer: NewSealer(cfg.NC, cfg.JS, kv, cfg.Roster)}
-	owner := participant.Retire{AccountRetire: &run.AccountRetire{
+	retire := &run.AccountRetire{
 		Drain:    &run.AccountDrain{Store: c.Store, Sealer: c.Sealer, Census: &accounttermination.Census{JS: cfg.JS, KV: kv, Bucket: connect.Bucket}},
 		WorkDirs: &participant.WorkDirs{NC: cfg.NC, Gateways: cfg.Roster.Gateways},
-	}}
+	}
+	owner := participant.Retire{AccountRetire: retire}
 	server := &participant.Server{Open: func(context.Context) (participant.Owner, error) { return owner, nil }}
 	stop, err := server.Serve(cfg.NC)
 	if err != nil {
@@ -101,11 +107,13 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 	c.routes.Store(true)
 	if cfg.Role == migrationv1.RoleDaemon {
 		ex := &run.Executor{Store: c.Store, NodeID: cfg.Node, CleanupOnly: true}
+		sweep := &run.Sweeper{Retire: retire, Interval: cfg.SweepInterval}
 		c.loop.Store(true)
 		go func() {
 			defer c.loop.Store(false)
 			ex.Run(ctx)
 		}()
+		go sweep.Run(ctx)
 	}
 	slog.InfoContext(ctx, "Migration cleanup started", "role", cfg.Role, "node", cfg.Node)
 	return c, nil

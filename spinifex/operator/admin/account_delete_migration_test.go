@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/s3"
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	operatorv1 "github.com/mulgadc/spinifex/contracts/operator/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
@@ -101,7 +103,7 @@ func (m *migrationCluster) start(t *testing.T, role, node string) *migrationProc
 	p := &migrationProcess{nc: nc, cancel: cancel}
 	t.Cleanup(func() { cancel(); nc.Close() })
 	p.cleanup, err = migrationcleanup.Start(ctx, migrationcleanup.Config{NC: nc, JS: js, Role: role, Node: node,
-		Roster: m.roster, Objects: m.objects, Bucket: "platform", WorkDir: m.workDir[node]})
+		Roster: m.roster, Objects: m.objects, Bucket: "platform", WorkDir: m.workDir[node], SweepInterval: 50 * time.Millisecond})
 	require.NoError(t, err)
 	enabled := m.enabledFor(role, node)
 	if enabled {
@@ -255,6 +257,41 @@ func TestADisabledGatewaysWorkDirectoryIsRetiredBeforeTheDeletionCompletes(t *te
 	assertBaseResult(t, gw, base, deleteOn(t, gw, account.AccountID), account.AccountID)
 	assert.NoDirExists(t, filepath.Join(m.workDir["node-2"], account.AccountID))
 	assert.Empty(t, m.presence(t))
+}
+
+// An account with migration data deletes as the base does: the command seals
+// it and returns, a daemon's sweeper retires the data and resolves the
+// obligation, and the engine's final read is clean. Only the seal stays.
+func TestAnAccountWithMigrationDataDeletesThroughTheSweep(t *testing.T) {
+	base := baseDeletion(t)
+	m := newMigrationCluster([]string{"node-1"}, true)
+	gw := newDeleteAccountCluster(t, m.serve)
+	account := newTenantAccount(t, gw, "tenant@example.com")
+	kv, err := m.js.KeyValue(t.Context(), connect.Bucket)
+	require.NoError(t, err)
+	require.NoError(t, (&connect.KVStore{KV: kv}).Create(t.Context(), connect.Record{ConnectionID: "conn-1",
+		AccountID: account.AccountID, Name: "c", Status: connect.StatusActive}))
+	store := &run.Store{KV: kv, Objects: m.objects, Bucket: "platform"}
+	require.NoError(t, store.PutProject(t.Context(), account.AccountID, "mig-1", map[string][]byte{"main.tf": []byte("x")}))
+	artifacts := func() int {
+		out, err := m.objects.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{Bucket: aws.String("platform"), Prefix: aws.String("migration/" + account.AccountID + "/")})
+		require.NoError(t, err)
+		return len(out.Contents)
+	}
+	require.Positive(t, artifacts())
+	dir := filepath.Join(m.workDir["node-1"], account.AccountID, "mig-1")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+
+	assertBaseResult(t, gw, base, deleteOn(t, gw, account.AccountID), account.AccountID)
+	keys, err := kv.ListKeysFiltered(t.Context(), "*."+account.AccountID+".>", "*."+account.AccountID)
+	require.NoError(t, err)
+	var left []string
+	for k := range keys.Keys() {
+		left = append(left, k)
+	}
+	assert.Equal(t, []string{accounttermination.SealKey(account.AccountID)}, left, "only the seal stays")
+	assert.Zero(t, artifacts(), "the artifacts are gone")
+	assert.NoDirExists(t, filepath.Join(m.workDir["node-1"], account.AccountID))
 }
 
 // With no migration terminate responder the participant blocks: the account

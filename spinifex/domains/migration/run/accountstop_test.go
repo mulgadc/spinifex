@@ -265,10 +265,15 @@ type pauseExports struct {
 	entered chan struct{}
 	release chan struct{}
 	once    *sync.Once
+	// paused, when set, receives the volume whose close was paused.
+	paused *string
 }
 
 func (x pauseExports) Unpublish(ctx context.Context, acct, volumeID, node string) error {
 	x.once.Do(func() {
+		if x.paused != nil {
+			*x.paused = volumeID
+		}
 		close(x.entered)
 		<-x.release
 	})
@@ -568,12 +573,15 @@ func TestAnUnusableExportWithAFailedCloseStaysVisible(t *testing.T) {
 }
 
 // A daemon stop cancels the copy during the close of its export. The node
-// confirms the close, so the record shows the export closed.
+// confirms the close, so the record shows that export closed. A volume whose
+// publish the stop cut off can stay open.
 func TestACloseConfirmedAfterTheStopIsRecorded(t *testing.T) {
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
-	px := pauseExports{nodeExports: nodeExports{f: h.exp, node: "node-a"}, entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+	var paused string
+	px := pauseExports{nodeExports: nodeExports{f: h.exp, node: "node-a"}, entered: make(chan struct{}), release: make(chan struct{}),
+		once: &sync.Once{}, paused: &paused}
 	ex.Exports = px
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -592,5 +600,12 @@ func TestACloseConfirmedAfterTheStopIsRecorded(t *testing.T) {
 		t.Fatal("the copy did not end after the stop")
 	}
 
-	assert.False(t, h.record().exportOpen(), "a confirmed close is recorded after the stop")
+	var found bool
+	for _, v := range h.record().Volumes {
+		if v.TargetVolumeID == paused {
+			found = true
+			assert.False(t, v.ExportOpen, "a confirmed close is recorded after the stop")
+		}
+	}
+	require.True(t, found, "the record has the paused volume %s", paused)
 }

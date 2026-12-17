@@ -142,16 +142,21 @@ func TestProvisionCapacity_LeavesCustomerRoleUnchanged(t *testing.T) {
 	iam.Roles[ecsInstanceRoleName] = &awsiam.Role{RoleName: aws.String(ecsInstanceRoleName)}
 	var captured *ec2.RunInstancesInput
 	svc := NewService(nil, testRegion, "internal").WithDeps(Deps{
-		IAM:    iam,
-		Images: &stubImages{images: ecsNodeImage()},
+		GatewayBaseURL: "https://10.0.0.1:9999",
+		GatewayCACert:  "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----",
+		IAM:            iam,
+		Images:         &stubImages{images: ecsNodeImage()},
 		RunInstances: func(_ context.Context, in *ec2.RunInstancesInput, _ string) (*ec2.Reservation, error) {
 			captured = in
 			return &ec2.Reservation{Instances: []*ec2.Instance{{InstanceId: aws.String("i-123")}}}, nil
 		},
 	})
 
-	_, err := svc.ProvisionCapacity(context.Background(), &ProvisionCapacityInput{Cluster: "web"}, testAccountID)
+	out, err := svc.ProvisionCapacity(context.Background(), &ProvisionCapacityInput{
+		Cluster: "web", InstanceType: "t3.medium", SubnetID: "subnet-1", SecurityGroupID: "sg-1",
+	}, testAccountID)
 	require.NoError(t, err)
+	assert.Equal(t, []string{"i-123"}, out.InstanceIDs)
 	assert.Empty(t, iam.PolicyCalls)
 	assert.NotContains(t, iam.RolePolicies, ecsInstanceRoleName)
 	require.NotNil(t, captured)

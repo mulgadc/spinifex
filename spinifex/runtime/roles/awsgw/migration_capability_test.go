@@ -25,6 +25,7 @@ import (
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
@@ -41,6 +42,7 @@ var migrationTestRoster = capability.Roster{Gateways: []string{"node-1"}, Daemon
 // roster of one gateway and two daemons on its bus.
 type migrationCluster struct {
 	nc   *nats.Conn
+	js   jetstream.JetStream
 	deps migrationawsapi.Deps
 	app  http.Handler
 	jobs *countingJobs
@@ -65,7 +67,7 @@ func newMigrationClusterWith(t *testing.T, record func() error) *migrationCluste
 	deps, regs := migrationSetup(t.Context(), js, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster,
 		RecordReady: record})
 	require.NotNil(t, deps.Connections)
-	return &migrationCluster{nc: nc, deps: deps, app: defaultGateway(t, regs...)}
+	return &migrationCluster{nc: nc, js: js, deps: deps, app: defaultGateway(t, regs...)}
 }
 
 // serve answers the probe for one process with the missing categories given.
@@ -391,13 +393,46 @@ func TestMigrationReadyChecksTheRecordFirst(t *testing.T) {
 		assert.Contains(t, err.Error(), capability.ErrNotReady.Error())
 	}
 	assert.Zero(t, probed)
-	for _, action := range []string{"DeleteConnection", "DescribeConnections", "VerifyConnection", "DescribeMigrations"} {
+	for _, action := range []string{"DescribeConnections", "VerifyConnection", "DescribeMigrations"} {
 		require.NoError(t, gap(t.Context(), action), action)
 	}
-	assert.Equal(t, 4, probed)
+	assert.Equal(t, 3, probed)
+	require.NoError(t, gap(t.Context(), "DeleteConnection"))
+	assert.Equal(t, 3, probed, "a connection delete runs without the cluster probe")
 
 	require.NoError(t, migrationReady(completeRecord, probe)(t.Context(), "CreateConnection"))
-	assert.Equal(t, 5, probed)
+	assert.Equal(t, 4, probed)
+}
+
+// With a daemon that does not answer, a customer can still delete a
+// connection and still cannot create one. A sealed account cannot delete.
+func TestMigrationDeleteConnectionRunsWithAProcessDown(t *testing.T) {
+	c := newMigrationCluster(t)
+	c.serve(t, migrationv1.RoleGateway, "node-1")
+	c.serve(t, migrationv1.RoleDaemon, "node-1")
+	svc := c.deps.Connections.(*connect.Service)
+	for _, id := range []string{"conn-0123456789ab", "conn-0123456789cd"} {
+		require.NoError(t, svc.Store.Create(t.Context(), connect.Record{ConnectionID: id, AccountID: migrationTestAccount,
+			Name: "aws-account", Status: connect.StatusPending, CreatedAt: time.Now().UnixMilli()}))
+	}
+
+	code, body := c.call(t, "DeleteConnection", `{"ConnectionId":"conn-0123456789ab"}`)
+	require.Equal(t, http.StatusOK, code, body)
+	rec, _, err := svc.Store.Get(t.Context(), migrationTestAccount, "conn-0123456789ab")
+	require.NoError(t, err)
+	assert.Equal(t, connect.StatusDeleted, rec.Status)
+	c.assertRefusedAtGate(t, c.connections(t))
+
+	kv, err := connect.OpenBucket(t.Context(), c.js)
+	require.NoError(t, err)
+	_, err = kv.Put(t.Context(), accounttermination.SealKey(migrationTestAccount),
+		[]byte(`{"account_id":"`+migrationTestAccount+`","operation_id":"op-1","fence":1}`))
+	require.NoError(t, err)
+	code, body = c.call(t, "DeleteConnection", `{"ConnectionId":"conn-0123456789cd"}`)
+	assert.NotEqual(t, http.StatusOK, code, body)
+	rec, _, err = svc.Store.Get(t.Context(), migrationTestAccount, "conn-0123456789cd")
+	require.NoError(t, err)
+	assert.Equal(t, connect.StatusPending, rec.Status, "the seal refuses the delete")
 }
 
 // While the checked-in record fails, a customer can still delete a

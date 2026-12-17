@@ -82,10 +82,17 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 // account-lifecycle record, so a customer can still read and delete.
 var newWorkActions = map[string]bool{"CreateConnection": true, "StartAssessment": true, "StartMigration": true, "RetryMigration": true}
 
+// localActions need no cluster probe: the handler's admission still checks
+// the account's seal, so a customer can disconnect while a process is down.
+var localActions = map[string]bool{"DeleteConnection": true}
+
 // migrationReady admits a request only while every configured process is
 // ready, and new work only while the account-lifecycle record is complete.
 func migrationReady(record func() error, probe func(context.Context) error) func(context.Context, string) error {
 	return func(ctx context.Context, action string) error {
+		if localActions[action] {
+			return nil
+		}
 		if newWorkActions[action] {
 			if err := record(); err != nil {
 				slog.WarnContext(ctx, "AWS migration refused: account teardown composition incomplete", "action", action, "err", err)

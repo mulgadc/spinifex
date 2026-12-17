@@ -112,7 +112,8 @@ func (s *ELBv2ServiceImpl) checkOVNSecurityGroups(ctx context.Context, vpcID str
 	if err != nil {
 		switch awserrors.ValidErrorCodeFromError(err) {
 		case awserrors.ErrorInvalidGroupNotFound, awserrors.ErrorInvalidGroupIdMalformed:
-			return awserrors.Errorf(awserrors.ErrorELBv2InvalidSecurityGroup, "One or more security groups do not exist: %v", err)
+			slog.InfoContext(ctx, "load balancer security group lookup refused", "err", err)
+			return awserrors.Errorf(awserrors.ErrorELBv2InvalidSecurityGroup, "One or more security groups do not exist in VPC %s", vpcID)
 		}
 		slog.ErrorContext(ctx, "failed to read the security groups of a load balancer", "err", err)
 		return errors.New(awserrors.ErrorServerInternal)

@@ -455,6 +455,7 @@ func TestSetSecurityGroups_OVNMissingGroupIsInvalidSecurityGroup(t *testing.T) {
 		code, status := awsErrCode(t, err)
 		assert.Equal(t, awserrors.ErrorELBv2InvalidSecurityGroup, code, bad)
 		assert.Equal(t, 400, status)
+		assert.NotContains(t, err.Error(), "InvalidGroup", "the EC2 error does not reach the caller")
 		assert.Equal(t, []string{sgA}, e.record(t, lb).SecurityGroups, "stored groups stay as they were")
 	}
 }

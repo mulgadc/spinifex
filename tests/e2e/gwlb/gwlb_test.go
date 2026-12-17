@@ -31,7 +31,6 @@ const (
 	endpointSubnet    = "10.231.1.0/24"
 	appSubnet         = "10.231.2.0/24"
 	clientSubnet      = "10.231.3.0/24"
-	gwlbHeaderBytes   = 68
 	failoverWindow    = 3 * time.Minute
 	clientLoopSeconds = 1500
 )
@@ -81,7 +80,7 @@ func TestGatewayLoadBalancer(t *testing.T) {
 	})
 
 	t.Run("EastWestThroughTheAppliance", w.eastWest)
-	t.Run("MTUBoundary", w.mtuBoundary)
+	t.Run("MTUPath", w.mtuPath)
 	t.Run("EdgeAssociationRules", w.edgeAssociation)
 	t.Run("HealthFailover", w.failover)
 	t.Run("DeleteOrder", w.deleteOrder)
@@ -111,7 +110,6 @@ func (w *world) setupProvider(t *testing.T) {
 		Name: aws.String("gwlb-e2e-tg"), Protocol: aws.String("GENEVE"), Port: aws.Int64(6081),
 		VpcId: aws.String(w.providerVPC), HealthCheckProtocol: aws.String("TCP"), HealthCheckPort: aws.String("80"),
 	})
-	skipIfNotOffered(t, err)
 	require.NoError(t, err)
 	w.tgArn = aws.StringValue(tg.TargetGroups[0].TargetGroupArn)
 	t.Cleanup(func() {
@@ -127,7 +125,6 @@ func (w *world) setupProvider(t *testing.T) {
 	lb, err := c.ELBv2.CreateLoadBalancer(&elbv2.CreateLoadBalancerInput{
 		Name: aws.String("gwlb-e2e"), Type: aws.String("gateway"), Subnets: []*string{aws.String(w.applianceSubnetID)},
 	})
-	skipIfNotOffered(t, err)
 	require.NoError(t, err)
 	w.lbArn = aws.StringValue(lb.LoadBalancers[0].LoadBalancerArn)
 	t.Cleanup(func() {
@@ -217,14 +214,14 @@ func (w *world) eastWest(t *testing.T) {
 	assert.True(t, seen[w.appIP+">"+clientIP], "the reply crossed an appliance")
 }
 
-// mtuBoundary checks that the largest packet a node can encapsulate passes,
-// and one byte more is dropped with no fragmentation.
-func (w *world) mtuBoundary(t *testing.T) {
+// mtuPath checks that a guest packet of the full guest MTU, with DF set,
+// passes through the gateway load balancer and back. Below a 1626-byte
+// underlay the node sends it to the appliance as two fragments.
+func (w *world) mtuPath(t *testing.T) {
 	waitConsole(t, w.consumer, w.client, "GWLBMTU done", 5*time.Minute)
 	out, err := harness.InstanceConsole(w.consumer, w.client)
 	require.NoError(t, err)
-	assert.Contains(t, out, "GWLBMTU fit pass", "a packet of the guest MTU minus %d bytes passes", gwlbHeaderBytes)
-	assert.Contains(t, out, "GWLBMTU over fail", "one byte more is dropped")
+	assert.Contains(t, out, "GWLBMTU full pass", "a packet of the full guest MTU passes")
 }
 
 // edgeAssociation checks the internet gateway association rules on a table
@@ -405,17 +402,15 @@ done
 echo "GWLBPROBE done" > /dev/console
 DEV=$(ip -o route get $APP | sed -n 's/.* dev \([^ ]*\).*/\1/p')
 MTU=$(cat /sys/class/net/$DEV/mtu)
-FIT=$((MTU - %[2]d - 28))
-if ping -M do -c 3 -W 2 -s $FIT $APP > /dev/null; then echo "GWLBMTU fit pass" > /dev/console; else echo "GWLBMTU fit fail" > /dev/console; fi
-if ping -M do -c 3 -W 2 -s $((FIT + 1)) $APP > /dev/null; then echo "GWLBMTU over pass" > /dev/console; else echo "GWLBMTU over fail" > /dev/console; fi
+if ping -M do -c 3 -W 2 -s $((MTU - 28)) $APP > /dev/null; then echo "GWLBMTU full pass" > /dev/console; else echo "GWLBMTU full fail" > /dev/console; fi
 echo "GWLBMTU done mtu=$MTU" > /dev/console
-END=$(( $(date +%%s) + %[3]d ))
+END=$(( $(date +%%s) + %[2]d ))
 while [ $(date +%%s) -lt $END ]; do
   if curl -sf --max-time 3 http://$APP/index.html > /dev/null; then R=ok; else R=fail; fi
   echo "GWLBLOOP $R $(date +%%s)" > /dev/console
   sleep 5
 done
-`, appIP, gwlbHeaderBytes, clientLoopSeconds)
+`, appIP, clientLoopSeconds)
 }
 
 func createVPC(t *testing.T, c *harness.AWSClient, cidr string) string {
@@ -506,13 +501,4 @@ func waitConsole(t *testing.T, c *harness.AWSClient, id, marker string, timeout 
 func isCode(err error, code string) bool {
 	ae, ok := err.(awserr.Error)
 	return ok && ae.Code() == code
-}
-
-// skipIfNotOffered skips when the cluster refuses the gateway type or the
-// GENEVE protocol, which it does below the feature level or the underlay size.
-func skipIfNotOffered(t *testing.T, err error) {
-	t.Helper()
-	if isCode(err, "InvalidParameterValue") {
-		t.Skip("gateway load balancers are not offered: the underlay is below 1626 bytes (1660 with IPsec) or the feature level is below 5")
-	}
 }

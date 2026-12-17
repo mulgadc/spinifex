@@ -12,7 +12,6 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/prefixlist"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/projection"
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
-	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 )
 
@@ -140,14 +139,10 @@ func interfaceRouteAdmission(gate *featurelevel.Gate) func(context.Context) (fun
 	}
 }
 
-// gatewayLBAdmission admits gateway load balancer writes at the feature level,
-// and only on an underlay that can carry them; otherwise each write answers as
-// a release without gateway load balancers does.
-func gatewayLBAdmission(gate *featurelevel.Gate, offered bool) elbv2domain.GatewayAdmission {
+// gatewayLBAdmission admits gateway load balancer writes at the feature level;
+// below it each write answers as a release without gateway load balancers does.
+func gatewayLBAdmission(gate *featurelevel.Gate) elbv2domain.GatewayAdmission {
 	return func(ctx context.Context) (func(), bool, error) {
-		if !offered {
-			return func() {}, false, nil
-		}
 		if gate == nil {
 			return func() {}, false, errors.New("feature level gate not ready")
 		}
@@ -164,14 +159,4 @@ func gatewayLBOffered(gate *featurelevel.Gate) func(context.Context) (bool, erro
 		}
 		return gate.Recorded(ctx, featurelevel.GatewayLoadBalancers)
 	}
-}
-
-// gatewayLBUnderlayFits reports whether the cluster underlay can carry gateway
-// load balancer traffic. A daemon with no cluster config assumes the default.
-func (d *Daemon) gatewayLBUnderlayFits() bool {
-	mtu, ipsec := 0, false
-	if d.clusterConfig != nil {
-		mtu, ipsec = d.clusterConfig.Network.UnderlayMTU, d.clusterConfig.Network.IPSecEnabled
-	}
-	return topology.GatewayLoadBalancerOffered(mtu, ipsec)
 }

@@ -57,17 +57,6 @@ func GatewayMTU(underlayMTU int, ipsecEnabled bool) int {
 	return min(SubnetMTU(underlayMTU, ipsecEnabled), internetPathMTU)
 }
 
-// gatewayLBOverhead is the outer IPv4, UDP, GENEVE base and GWLB options a
-// gateway load balancer node adds to a guest packet.
-const gatewayLBOverhead = 68
-
-// GatewayLoadBalancerOffered reports whether a gateway load balancer node can
-// encapsulate an internet-sized packet from a guest: an underlay of at least
-// 1626 bytes, or 1660 with IPsec. The node does not clamp the TCP MSS.
-func GatewayLoadBalancerOffered(underlayMTU int, ipsecEnabled bool) bool {
-	return SubnetMTU(underlayMTU, ipsecEnabled)-gatewayLBOverhead >= internetPathMTU
-}
-
 // BuildSubnetDHCPOptions returns the OVN DHCPOptions map for a subnet. Shared
 // by the live manager and reconciler to prevent dns_server drift. IMDS is not
 // steered via option 121: a guest either routes to it via the gateway, where the

@@ -115,6 +115,22 @@ func TestForwarder_Drops(t *testing.T) {
 	assert.Equal(t, uint64(4), fwd.Stats.Dropped.Load())
 }
 
+// An inner packet of 8500 bytes reaches the appliance; one byte more is
+// dropped, as AWS drops it at the GWLB interface.
+func TestForwarder_DropsAboveTheAWSMTU(t *testing.T) {
+	fwd, _, gnv := newTestForwarder(t)
+	sized := func(sport uint16, n int) []byte {
+		p := append(ipv4TCP("10.1.0.5", "203.0.113.7", sport, 443, tcpFlagSYN), make([]byte, n-40)...)
+		binary.BigEndian.PutUint16(p[2:], uint16(n))
+		return p
+	}
+	fwd.handleFrame(101, ethFrame(epMAC, routerMAC, sized(40001, 8500)))
+	require.Len(t, gnv.sent, 1)
+	fwd.handleFrame(101, ethFrame(epMAC, routerMAC, sized(40002, 8501)))
+	assert.Len(t, gnv.sent, 1)
+	assert.Equal(t, uint64(1), fwd.Stats.Dropped.Load())
+}
+
 // The agent applies a gwlb config to the forwarder's file and probes its
 // health targets like an NLB.
 func TestAgent_AppliesGWLBEngine(t *testing.T) {

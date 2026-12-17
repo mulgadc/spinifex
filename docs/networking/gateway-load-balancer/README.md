@@ -33,7 +33,7 @@ The API is the AWS API. The AWS CLI, the SDKs and OpenTofu work with no change.
 ### Requirements
 
 - The cluster must be at feature level 5 (`gateway-load-balancers`).
-- The underlay MTU (`network.underlay_mtu`) must be 1626 bytes or more, or 1660 bytes or more with IPsec. On a smaller underlay, `CreateLoadBalancer` with `--type gateway` gets `InvalidParameterValue`, as on a release without gateway load balancers. Spinifex does not clamp the TCP MSS, because AWS does not.
+- No network change is needed. On a standard 1500-byte underlay, a large packet reaches the appliance as two IPv4 fragments (see below), so the appliance must reassemble IPv4 fragments. A Linux appliance, including one that runs `gwlbtun`, does.
 - Each appliance must answer the health check of the target group and accept UDP 6081 from the GWLB subnet.
 
 ### 1. Make the GWLB (provider)
@@ -96,7 +96,8 @@ Delete the routes and the endpoint first, then the endpoint service, then the GW
 - Each GWLB has one node, a hidden instance in its subnet. Each node holds the flow table for its endpoints.
 - The GENEVE header carries the AWS options of class `0x0108`: the endpoint ID (type 1), attachment ID 0 (type 2) and a flow cookie (type 3). An appliance that works with an AWS GWLB, such as one that uses `gwlbtun`, reads the same options.
 - A flow stays on its appliance while that appliance is healthy. When an appliance becomes unhealthy, new flows go to the healthy appliances.
-- GENEVE adds 68 bytes. A guest packet larger than the guest MTU minus 68 bytes is dropped, with no ICMP "fragmentation needed", as AWS drops packets larger than 8500 bytes.
+- GENEVE adds 68 bytes. On an underlay below 1626 bytes (1660 with IPsec), a guest packet larger than the guest MTU minus 68 bytes goes to the appliance as two fragments of one GENEVE datagram. AWS never fragments, because its network carries jumbo frames. To remove the fragments, raise `network.underlay_mtu` on a network that carries 1626 bytes or more.
+- A packet larger than 8500 bytes is dropped, as AWS drops it. Only a jumbo underlay gives a guest MTU that large.
 - The endpoint state comes from the connection: `pendingAcceptance`, then `pending`, then `available` when the node has checked its path to the endpoint. `rejected` stays until the endpoint is deleted.
 
 ## Limits and differences from AWS
@@ -110,7 +111,7 @@ Delete the routes and the endpoint first, then the endpoint service, then the GW
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `create-load-balancer --type gateway` gets `InvalidParameterValue` | The underlay MTU is too small or the cluster is below feature level 5 | Raise `network.underlay_mtu` to 1626 (1660 with IPsec) on every node, restart, and check the feature level |
+| `create-load-balancer --type gateway` gets `InvalidParameterValue` | The cluster is below feature level 5 | Check the feature level |
 | The endpoint stays `pending` | The GWLB node has not yet checked its path to the endpoint | Check that the GWLB is `active` and its node is running |
-| Small packets pass and large packets are lost | The packet is larger than the guest MTU minus 68 bytes | Lower the MTU or the TCP MSS on the client |
+| Small packets pass and large packets are lost | The appliance drops IPv4 fragments | Let the appliance reassemble fragments, or raise the underlay MTU to 1626 bytes (1660 with IPsec) |
 | `DescribeLoadBalancers` shows `active_impaired` | The node cannot reach a gateway or an endpoint on its path | The node repairs the path itself. If the state stays, check the node in the daemon log |

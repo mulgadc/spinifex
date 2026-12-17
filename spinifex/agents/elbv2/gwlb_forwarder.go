@@ -77,6 +77,9 @@ func (f *Forwarder) Apply(cfg GWLBConfig) {
 	f.flows.Apply(cfg)
 }
 
+// gwlbMaxInner is the largest inner IP packet a GWLB carries, as AWS sets it.
+const gwlbMaxInner = 8500
+
 // handleFrame forwards one frame from an endpoint VLAN to its appliance.
 func (f *Forwarder) handleFrame(vlan uint16, frame []byte) {
 	ep := f.endpoints.Load().byVLAN[vlan]
@@ -90,6 +93,10 @@ func (f *Forwarder) handleFrame(vlan uint16, frame []byte) {
 		return
 	}
 	inner := frame[14:]
+	if len(inner) > gwlbMaxInner {
+		f.Stats.Dropped.Add(1)
+		return
+	}
 	t, err := parseInner(inner)
 	if err != nil {
 		f.Stats.Dropped.Add(1)

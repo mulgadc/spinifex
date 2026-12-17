@@ -66,7 +66,7 @@ E2E_SUITES_SINGLE="single iam cert eks ecs storagegrowth partialblock rds quota 
 # that, not report a recovery failing.
 #
 # gwlb is multi-only: its appliances, node and consumer client spread across
-# nodes. It skips itself when the underlay is too small for GENEVE.
+# nodes, and the CI underlay makes its large packets fragment on the way.
 E2E_SUITES_MULTI="multinode lb gwlb cert quota route53 kvquorum lbrecovery instancerecovery storagefault"
 
 # grep -xE alternation form, for narrowing a requested set to the eligible one.

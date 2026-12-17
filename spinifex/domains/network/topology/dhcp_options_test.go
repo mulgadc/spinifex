@@ -82,23 +82,3 @@ func TestBuildSubnetDHCPOptions_MTUFollowsIPSec(t *testing.T) {
 		t.Errorf("mtu with IPsec off = %q, want \"1442\"", got)
 	}
 }
-
-func TestGatewayLoadBalancerOffered_UnderlayFloor(t *testing.T) {
-	cases := []struct {
-		underlay int
-		ipsec    bool
-		want     bool
-	}{
-		{1500, false, false},
-		{1625, false, false},
-		{1626, false, true},
-		{1659, true, false},
-		{1660, true, true},
-		{9000, true, true},
-	}
-	for _, c := range cases {
-		if got := GatewayLoadBalancerOffered(c.underlay, c.ipsec); got != c.want {
-			t.Errorf("GatewayLoadBalancerOffered(%d, %v) = %v, want %v", c.underlay, c.ipsec, got, c.want)
-		}
-	}
-}

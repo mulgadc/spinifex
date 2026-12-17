@@ -294,6 +294,17 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 			*staged = true
 			return nil
 		},
+		RecordInstance: func(ctx context.Context, instanceID string) error {
+			idRec := rec
+			idRec.InstanceID = instanceID
+			idRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &idRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = idRec, next
+			return nil
+		},
 	})
 	if out == nil {
 		if err == nil {

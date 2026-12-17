@@ -161,8 +161,8 @@ func TestEnsure_ReachesReady(t *testing.T) {
 	assert.Equal(t, StateReady, desc.Endpoint.State)
 	assert.NotEmpty(t, desc.Endpoint.BaseURL)
 	assert.False(t, desc.Endpoint.ReadyAt.IsZero())
-	assert.EqualValues(t, 8, desc.Endpoint.Generation,
-		"claim, pending ENI, one weights acknowledgment per member, staged inventory, started-VM identities, READY")
+	assert.EqualValues(t, 9, desc.Endpoint.Generation,
+		"claim, pending ENI, one weights acknowledgment per member, staged inventory, instance ID, started-VM identities, READY")
 	require.NotEmpty(t, h.volumes.parents)
 	for _, parent := range h.volumes.parents {
 		assert.True(t, strings.HasPrefix(parent, "bedrock-endpoint/"+resolveKey(awsidentifiers.GlobalAccountID, testModelID)+"@"),
@@ -202,7 +202,7 @@ func TestEnsure_ReadinessFailureAfterStartedVMRetainsVMAndDependents(t *testing.
 	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes)
 	assert.Contains(t, volumes, got.WeightsVolumeID)
 	assert.Nil(t, got.PendingENI, "the staged inventory replaced the pending ENI")
-	assert.EqualValues(t, 7, got.Generation, "three member acknowledgments precede the staged inventory")
+	assert.EqualValues(t, 8, got.Generation, "three member acknowledgments precede the staged inventory and instance ID")
 }
 
 // definiteRefusal is a launcher refusal marked as made before any guest started.

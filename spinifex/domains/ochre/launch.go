@@ -140,6 +140,9 @@ type LaunchInput struct {
 	// Stage, when set, records the primary ENI and weights volumes before the
 	// launcher is called. An error from it stops the launch before dispatch.
 	Stage func(ctx context.Context, staged *LaunchOutput) error
+	// RecordInstance, when set, records a started VM's ID before any weights
+	// attach. An error from it stops the launch; the VM is kept.
+	RecordInstance func(ctx context.Context, instanceID string) error
 }
 
 // LaunchMemberOutput is one member's own address within the bundle's shared
@@ -425,6 +428,11 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	vmStarted = true
 	known.InstanceID = instanceID
 	out = known
+	if in.RecordInstance != nil {
+		if err := in.RecordInstance(ctx, instanceID); err != nil {
+			return out, fmt.Errorf("bedrock: record serving VM %s for %s: %w", instanceID, in.GroupID, err)
+		}
+	}
 
 	for _, m := range in.Members {
 		weightsVolumeID := volumeIDs[m.ModelID]

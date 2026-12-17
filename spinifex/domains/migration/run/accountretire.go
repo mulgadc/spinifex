@@ -640,8 +640,6 @@ func checkAccountKey(accountID, key string, raw []byte) (class string, record bo
 		switch {
 		case err != nil:
 			return "", false, bad
-		case t.Start != nil:
-			return m, false, nil
 		case validJobID("asmt", t.ID):
 			return a, false, nil
 		case validJobID("mig", t.ID):

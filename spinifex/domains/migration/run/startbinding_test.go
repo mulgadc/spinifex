@@ -50,7 +50,7 @@ func (closedConnections) Get(context.Context, string, string) (connect.Record, e
 func roleWithARNBytes(n int) RoleBinding {
 	prefix := "arn:aws:iam::" + testAccount + ":role/"
 	r := testRole
-	r.RoleARN = prefix + strings.Repeat("p/", (n-len(prefix))/2)
+	r.RoleARN = prefix + strings.Repeat("p/", (n-len(prefix)-1)/2)
 	r.RoleARN += strings.Repeat("r", n-len(r.RoleARN))
 	return r
 }
@@ -167,6 +167,12 @@ func TestAStartBoundBeforeAStopIsMadeUnderItsOriginalID(t *testing.T) {
 
 	changed := testRole
 	changed.RoleARN = "arn:aws:iam::" + testAccount + ":role/other"
+	rebind := b
+	rebind.Role.RoleARN = changed.RoleARN
+	cur, err := h.store.bindStart(t.Context(), "tok", rebind)
+	require.NoError(t, err)
+	assert.Equal(t, &b, cur.Start, "a second binding reads the first")
+	assert.Equal(t, bound, h.tokenValue("tok"))
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for range 4 {
@@ -202,6 +208,41 @@ func TestAStartBoundBeforeAStopIsMadeUnderItsOriginalID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, b.MigrationID, id)
 	assert.Equal(t, before, h.jobKeys(), "a second materialise and a matching replay write nothing")
+}
+
+// Concurrent first starts under one token with different roles accept one
+// start and make one job; the others get a mismatch.
+func TestConcurrentFirstStartsBindOneRole(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	svc, _ := newService(t, h, "gw-1")
+	const n = 8
+	ids := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			role := testRole
+			role.RoleARN += strings.Repeat("x", i)
+			ids[i], errs[i] = svc.acceptStart(t.Context(), principal, "asmt-1", "tok", role)
+		})
+	}
+	wg.Wait()
+	var won []int
+	for i, err := range errs {
+		if err == nil {
+			won = append(won, i)
+		} else {
+			require.ErrorIs(t, err, ErrStartMismatch)
+		}
+	}
+	require.Len(t, won, 1)
+	require.Len(t, h.keys("mig.>"), 1)
+	m, err := h.store.GetMigration(t.Context(), testAccount, ids[won[0]])
+	require.NoError(t, err)
+	cur, err := h.store.readToken(t.Context(), testAccount, "tok")
+	require.NoError(t, err)
+	assert.Equal(t, m.Role.RoleARN, cur.Start.Role.RoleARN, "the job has the role that the token binds")
 }
 
 // Materialise takes the account admission, so a sealed account gets no job.

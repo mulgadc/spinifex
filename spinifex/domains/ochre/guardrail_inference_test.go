@@ -920,23 +920,27 @@ func TestGuardrailInvokeStreamSource_EmptyCompletion_PassesThroughUnblocked_Regr
 	}
 }
 
-// TestInvokeRouter_GuardrailInputRewriteFailure_SkipsBackend sends an Anthropic
-// body whose "Messages" key the typed extractor reads but the rewrite cannot
-// place; a clean body of the same shape skips the rewrite and reaches the model.
-func TestInvokeRouter_GuardrailInputRewriteFailure_SkipsBackend(t *testing.T) {
+// TestInvokeRouter_GuardrailInputKeyCaseVariant_SkipsBackend sends Anthropic
+// bodies with a checked key in another letter case, which a case-insensitive
+// decoder reads but the provider does not. They are refused before the model.
+func TestInvokeRouter_GuardrailInputKeyCaseVariant_SkipsBackend(t *testing.T) {
 	store := newGuardrailTestStore(t)
 	ctx := context.Background()
-	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("invoke-rewrite-failure"))
+	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("invoke-key-case-variant"))
 	require.NoError(t, err)
 	guardrailID := aws.StringValue(createOut.GuardrailId)
 
-	var hits atomic.Int32
+	var mu sync.Mutex
+	var received []string
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = append(received, string(raw))
+		mu.Unlock()
 		var req struct {
 			Stream bool `json:"stream"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.Unmarshal(raw, &req)
 		if req.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
@@ -954,13 +958,21 @@ func TestInvokeRouter_GuardrailInputRewriteFailure_SkipsBackend(t *testing.T) {
 	entry := withProviderCatalogEntry(t, modelID)
 	rt := NewRouter(stubCredentialResolver{key: "sk-test", ok: true}, nil, nil, grantAll{}, nil, store, nil)
 
-	body := func(text string) []byte {
-		return []byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":100,"Messages":[{"role":"user","content":[{"type":"text","text":"` + text + `"}]}]}`)
+	body := func(top string) []byte {
+		return []byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":100,` + top + `}`)
 	}
-	sensitive := body("mail alice@example.com")
-	texts, ok := extractInvokePromptTexts(entry.Provider, sensitive)
-	require.True(t, ok, "extraction must accept the body so the failure comes from the rewrite")
-	require.Equal(t, []string{"mail alice@example.com"}, texts)
+	variants := map[string][]byte{
+		"text":     body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com","Text":"clean"}]}]`),
+		"type":     body(`"messages":[{"role":"user","content":[{"type":"image","Type":"text","text":"mail alice@example.com"}]}]`),
+		"content":  body(`"messages":[{"role":"user","content":"clean","Content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"role":     body(`"messages":[{"role":"user","Role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"messages": body(`"Messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"system":   body(`"system":"clean","SYSTEM":"mail alice@example.com","messages":[]`),
+	}
+	for name, b := range variants {
+		_, ok := extractInvokePromptTexts(entry.Provider, b)
+		assert.False(t, ok, "%s: a case variant of a checked key must not be read", name)
+	}
 
 	modes := map[string]func([]byte) error{
 		"invoke": func(b []byte) error {
@@ -977,16 +989,31 @@ func TestInvokeRouter_GuardrailInputRewriteFailure_SkipsBackend(t *testing.T) {
 	}
 	for name, call := range modes {
 		t.Run(name, func(t *testing.T) {
-			hits.Store(0)
+			hits := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(received)
+			}
+			mu.Lock()
+			received = nil
+			mu.Unlock()
 			dials.Store(0)
-			err := call(sensitive)
-			require.Error(t, err)
-			assert.Equal(t, awserrors.ErrorInternalError, awserrors.ValidErrorCodeFromError(err), err.Error())
-			assert.Zero(t, dials.Load(), "a failed rewrite must not dial the model")
-			assert.Zero(t, hits.Load(), "a failed rewrite must not call the model")
+			for variant, b := range variants {
+				err := call(b)
+				if assert.Error(t, err, variant) {
+					assert.Equal(t, awserrors.ErrorValidationException, awserrors.ValidErrorCodeFromError(err), variant)
+				}
+			}
+			mu.Lock()
+			for _, got := range received {
+				assert.NotContains(t, got, "alice@example.com")
+			}
+			mu.Unlock()
+			assert.Zero(t, dials.Load(), "a refused body must not dial the model")
+			assert.Zero(t, hits(), "a refused body must not call the model")
 
-			require.NoError(t, call(body("hello there")))
-			assert.EqualValues(t, 1, hits.Load(), "a clean body of the same shape must reach the model")
+			require.NoError(t, call(body(`"messages":[{"role":"user","content":[{"type":"text","text":"hello there"}]}]`)))
+			assert.Equal(t, 1, hits(), "the same shape with exact keys must reach the model")
 		})
 	}
 }

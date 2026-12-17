@@ -70,24 +70,105 @@ func setLlamaCompletionText(body []byte, text string) ([]byte, error) {
 	return json.Marshal(lr)
 }
 
+// anthropicPromptSlot is one INPUT-checkable text and the JSON object key that holds it.
+type anthropicPromptSlot struct {
+	dst  map[string]json.RawMessage
+	key  string
+	text string
+}
+
+// anthropicPromptBody is a native Anthropic request read by exact key, as the
+// provider reads it. A rewrite edits the slots and marshals fields again.
+type anthropicPromptBody struct {
+	fields   map[string]json.RawMessage
+	messages []map[string]json.RawMessage
+	blocks   [][]map[string]json.RawMessage
+	slots    []anthropicPromptSlot
+}
+
+// hasKeyCaseVariant reports a key that matches one of names only when letter
+// case is ignored, which a case-insensitive decoder reads and the provider does not.
+func hasKeyCaseVariant(obj map[string]json.RawMessage, names ...string) bool {
+	for key := range obj {
+		for _, name := range names {
+			if key != name && strings.EqualFold(key, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rawString decodes obj[key] as a string; an absent key or JSON null is "".
+func rawString(obj map[string]json.RawMessage, key string) (string, bool) {
+	raw, ok := obj[key]
+	if !ok {
+		return "", true
+	}
+	var s string
+	return s, json.Unmarshal(raw, &s) == nil
+}
+
+// parseAnthropicPrompt reads the system prompt and every message's text blocks,
+// assistant history included. ok is false for a body of another shape or one
+// with a letter-case variant of a checked key.
+func parseAnthropicPrompt(body []byte) (*anthropicPromptBody, bool) {
+	p := &anthropicPromptBody{}
+	if json.Unmarshal(body, &p.fields) != nil || p.fields == nil {
+		return nil, false
+	}
+	if hasKeyCaseVariant(p.fields, "system", "messages") {
+		return nil, false
+	}
+	system, ok := rawString(p.fields, "system")
+	if !ok {
+		return nil, false
+	}
+	if system != "" {
+		p.slots = append(p.slots, anthropicPromptSlot{dst: p.fields, key: "system", text: system})
+	}
+	if raw, ok := p.fields["messages"]; ok && json.Unmarshal(raw, &p.messages) != nil {
+		return nil, false
+	}
+	p.blocks = make([][]map[string]json.RawMessage, len(p.messages))
+	for mi, m := range p.messages {
+		if hasKeyCaseVariant(m, "role", "content") {
+			return nil, false
+		}
+		if _, ok := rawString(m, "role"); !ok {
+			return nil, false
+		}
+		if raw, ok := m["content"]; ok && json.Unmarshal(raw, &p.blocks[mi]) != nil {
+			return nil, false
+		}
+		for _, b := range p.blocks[mi] {
+			if hasKeyCaseVariant(b, "type", "text") {
+				return nil, false
+			}
+			kind, kindOK := rawString(b, "type")
+			text, textOK := rawString(b, "text")
+			if !kindOK || !textOK {
+				return nil, false
+			}
+			if kind == "text" && text != "" {
+				p.slots = append(p.slots, anthropicPromptSlot{dst: b, key: "text", text: text})
+			}
+		}
+	}
+	return p, true
+}
+
 // extractAnthropicPromptTexts parses a Bedrock-native Anthropic InvokeModel body
 // into its INPUT-checkable text: the system prompt plus each message's text,
 // assistant history included.
 func extractAnthropicPromptTexts(body []byte) ([]string, bool) {
-	var req anthropicRequest
-	if json.Unmarshal(body, &req) != nil {
+	p, ok := parseAnthropicPrompt(body)
+	if !ok {
 		return nil, false
 	}
 	var texts []string
-	if req.System != "" {
-		texts = append(texts, req.System)
-	}
-	for _, m := range req.Messages {
-		for _, c := range m.Content {
-			if c.Type == "text" && c.Text != "" {
-				texts = append(texts, c.Text)
-			}
-		}
+	for _, slot := range p.slots {
+		texts = append(texts, slot.text)
 	}
 	return texts, true
 }
@@ -243,71 +324,35 @@ func setLlamaPromptText(body []byte, texts []string) ([]byte, error) {
 // setAnthropicPromptTexts replaces the system prompt and the message text blocks
 // extractAnthropicPromptTexts reads, keeping unmodelled request and block fields.
 func setAnthropicPromptTexts(body []byte, texts []string) ([]byte, error) {
-	errMismatch := errors.New(awserrors.ErrorInternalError)
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, err
+	p, ok := parseAnthropicPrompt(body)
+	if !ok || len(p.slots) != len(texts) {
+		return nil, errors.New(awserrors.ErrorInternalError)
 	}
-	next := 0
-	put := func(dst map[string]json.RawMessage, key string) error {
-		if next >= len(texts) {
-			return errMismatch
-		}
-		raw, err := json.Marshal(texts[next])
+	for i, slot := range p.slots {
+		raw, err := json.Marshal(texts[i])
 		if err != nil {
-			return err
-		}
-		dst[key] = raw
-		next++
-		return nil
-	}
-
-	var system string
-	if raw, ok := fields["system"]; ok && json.Unmarshal(raw, &system) == nil && system != "" {
-		if err := put(fields, "system"); err != nil {
 			return nil, err
 		}
+		slot.dst[slot.key] = raw
 	}
-
-	var messages []map[string]json.RawMessage
-	if raw, ok := fields["messages"]; ok {
-		if err := json.Unmarshal(raw, &messages); err != nil {
-			return nil, err
+	for mi, m := range p.messages {
+		if p.blocks[mi] == nil {
+			continue
 		}
-	}
-	for _, m := range messages {
-		var blocks []map[string]json.RawMessage
-		if err := json.Unmarshal(m["content"], &blocks); err != nil {
-			return nil, err
-		}
-		for _, b := range blocks {
-			var kind, text string
-			_ = json.Unmarshal(b["type"], &kind)
-			_ = json.Unmarshal(b["text"], &text)
-			if kind != "text" || text == "" {
-				continue
-			}
-			if err := put(b, "text"); err != nil {
-				return nil, err
-			}
-		}
-		content, err := json.Marshal(blocks)
+		content, err := json.Marshal(p.blocks[mi])
 		if err != nil {
 			return nil, err
 		}
 		m["content"] = content
 	}
-	if next != len(texts) {
-		return nil, errMismatch
-	}
-	if messages != nil {
-		raw, err := json.Marshal(messages)
+	if p.messages != nil {
+		raw, err := json.Marshal(p.messages)
 		if err != nil {
 			return nil, err
 		}
-		fields["messages"] = raw
+		p.fields["messages"] = raw
 	}
-	return json.Marshal(fields)
+	return json.Marshal(p.fields)
 }
 
 // extractInvokeCompletionTexts is extractInvokePromptTexts' OUTPUT sibling.

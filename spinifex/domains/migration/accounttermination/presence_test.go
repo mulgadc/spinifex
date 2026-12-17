@@ -277,6 +277,25 @@ func TestExitNeedsEveryAdmissionReleased(t *testing.T) {
 	assert.Empty(t, holders(t, b.census(c)), "an exited process holds no session")
 }
 
+// A refused admission holds nothing: the same process can still exit, and a
+// census of another sealed account finds no session holder in it.
+func TestARefusedAdmissionDoesNotHoldTheExit(t *testing.T) {
+	b := newBus(t)
+	c := &clock{}
+	g := b.timedGate(c, "node-1")
+	b.seal(t, testAccount, "op-1", 3)
+	_, err := g.Admit(t.Context(), testAccount, "start-migration")
+	require.ErrorIs(t, err, ErrSealed)
+	assert.Empty(t, b.keys(t, AdmissionFilter(testAccount)))
+
+	require.NoError(t, g.Exit(t.Context(), func() {}))
+	assert.True(t, b.presenceOf(t, g).Exited)
+	b.seal(t, otherAcct, "op-2", 4)
+	snap, err := b.census(c).Take(t.Context(), otherAcct)
+	require.NoError(t, err)
+	assert.Empty(t, snap.SessionHolders)
+}
+
 // Each process must show that it dropped the account's sessions at the
 // current seal. Absence from a list is not enough, and a later seal needs a
 // new acknowledgement.

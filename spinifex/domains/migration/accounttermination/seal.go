@@ -160,6 +160,8 @@ func (g *Gate) Admit(ctx context.Context, accountID, action string) (Release, er
 	case err == nil:
 		return g.release(key), nil
 	case errors.Is(err, kvstore.ErrChanged):
+		// The seal refused the admission and no work ran, so drop its hold.
+		g.release(key)()
 		return nil, ErrSealed
 	default:
 		// The admission may have been stored; no work ran, so removing it is safe.

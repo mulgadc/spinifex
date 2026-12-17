@@ -31,12 +31,21 @@ const (
 
 var platform = awsidentifiers.GlobalAccountID
 
-// faultyStore fails conditional writes whose key contains failKey.
+// faultyStore fails conditional writes whose key contains failKey and deletes
+// whose key contains failDeleteKey.
 type faultyStore struct {
 	*objectstore.MemoryObjectStore
 
-	failKey string
-	err     error
+	failKey       string
+	failDeleteKey string
+	err           error
+}
+
+func (f *faultyStore) DeleteObject(ctx context.Context, in *s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) {
+	if f.failDeleteKey != "" && strings.Contains(aws.StringValue(in.Key), f.failDeleteKey) {
+		return nil, f.err
+	}
+	return f.MemoryObjectStore.DeleteObject(ctx, in)
 }
 
 func (f *faultyStore) PutObjectIf(ctx context.Context, in *s3.PutObjectInput, cond objectstore.WriteCondition) (*s3.PutObjectOutput, error) {
@@ -210,12 +219,31 @@ func TestCreateWeightsClone_ConfirmsAndPublishesAvailable(t *testing.T) {
 	assert.Equal(t, cloneParent, entry.intent.Parent)
 	assert.Equal(t, "snap-weights", entry.intent.SnapshotID)
 	assert.Equal(t, []string{id}, f.providerIDs(t))
-	assertIntent(t, f, id)
 	doc, err := f.meta().GetVolume(t.Context(), platform, id)
 	require.NoError(t, err)
 	assert.Equal(t, "available", doc.State)
 	assert.Equal(t, "snap-weights", doc.SnapshotID)
 	assert.NotEmpty(t, doc.ProviderHandle)
+	_, err = f.meta().GetCloneIntent(t.Context(), platform, id)
+	assert.True(t, ebsmetadata.IsAbsent(err), "the confirmed clone's intent is removed: %v", err)
+}
+
+// A confirmed clone whose intent removal fails still succeeds. The intent is
+// kept, so its source snapshot stays in use until reclaim removes it.
+func TestCreateWeightsClone_FailedIntentRemovalKeepsIntent(t *testing.T) {
+	t.Parallel()
+	f := newCloneFixture(t)
+	f.store.failDeleteKey = "/clone-intents/"
+	f.store.err = errors.New("intent delete outcome unknown")
+
+	got, err := f.clone(t, platform)
+	require.NoError(t, err)
+	id := aws.StringValue(got.VolumeId)
+	assert.Equal(t, "available", aws.StringValue(got.State))
+	doc, err := f.meta().GetVolume(t.Context(), platform, id)
+	require.NoError(t, err)
+	assert.Equal(t, "available", doc.State)
+	assertIntent(t, f, id)
 }
 
 // The provider allocates and then fails. A reopened owner reads the exact

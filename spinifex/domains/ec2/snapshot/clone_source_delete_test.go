@@ -50,7 +50,7 @@ func (d *deleteCounter) deleted() []string {
 
 type sourceFixture struct {
 	cfg      *config.Config
-	store    *objectstore.MemoryObjectStore
+	store    *faultStore
 	inner    *ebsprovider.MemoryProvider
 	provider *deleteCounter
 }
@@ -59,7 +59,7 @@ func newSourceFixture() *sourceFixture {
 	inner := ebsprovider.NewMemoryProvider(ebsprovider.Capabilities{VolumeEnumeration: true})
 	return &sourceFixture{
 		cfg:      &config.Config{AZ: cloneSourceAZ, Predastore: config.PredastoreConfig{Bucket: cloneSourceBucket}},
-		store:    objectstore.NewMemoryObjectStore(),
+		store:    &faultStore{MemoryObjectStore: objectstore.NewMemoryObjectStore()},
 		inner:    inner,
 		provider: &deleteCounter{EBSProvider: inner},
 	}

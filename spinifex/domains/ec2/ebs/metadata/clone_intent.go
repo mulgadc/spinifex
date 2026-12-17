@@ -3,9 +3,12 @@ package ebsmetadata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 )
 
@@ -31,6 +34,8 @@ type CloneIntent struct {
 	Parent     string    `json:"parent"`
 	AcceptedAt time.Time `json:"accepted_at"`
 }
+
+const cloneIntentPrefix = "spinifex/ebsmetadata/v2/clone-intents/"
 
 // CloneIntentKey keys an intent under its own account, apart from volumes.
 func CloneIntentKey(accountID, volumeID string) (string, error) {
@@ -73,6 +78,65 @@ func (s *Store) GetCloneIntent(ctx context.Context, accountID, volumeID string) 
 	}
 	if intent.SchemaVersion != SchemaVersion || intent.AccountID != accountID || intent.VolumeID != volumeID {
 		return CloneIntent{}, fmt.Errorf("%w: clone intent %s does not match its key", ErrCorruptDocument, volumeID)
+	}
+	return intent, nil
+}
+
+// ListCloneIntentsPartial returns one account's clone intents and the ones it
+// could not read, like ListVolumesPartial. An intent filed under another
+// account is reported as unreadable.
+func (s *Store) ListCloneIntentsPartial(ctx context.Context, accountID string) ([]CloneIntent, []UnreadableDocument, error) {
+	if s == nil || s.objects == nil {
+		return nil, nil, errors.New("metadata store is not configured")
+	}
+	prefix, err := accountPrefix(cloneIntentPrefix, accountID)
+	if err != nil {
+		return nil, nil, err
+	}
+	decoded, unreadable, err := collectDocuments(ctx, s, prefix, unmarshalCloneIntent, listPartial)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range unreadable {
+		unreadable[i].AccountID = accountID
+	}
+	intents := make([]CloneIntent, 0, len(decoded))
+	for _, intent := range decoded {
+		if intent.AccountID != accountID {
+			key, _ := CloneIntentKey(accountID, intent.VolumeID)
+			unreadable = append(unreadable, UnreadableDocument{Key: key, AccountID: accountID, ID: intent.VolumeID,
+				Err: fmt.Errorf("%w: clone intent %s names account %s", ErrCorruptDocument, intent.VolumeID, intent.AccountID)})
+			continue
+		}
+		intents = append(intents, intent)
+	}
+	return intents, unreadable, nil
+}
+
+// DeleteCloneIntent removes the intent for volumeID under accountID. An
+// absent intent counts as removed.
+func (s *Store) DeleteCloneIntent(ctx context.Context, accountID, volumeID string) error {
+	if s == nil || s.objects == nil {
+		return errors.New("metadata store is not configured")
+	}
+	key, err := CloneIntentKey(accountID, volumeID)
+	if err != nil {
+		return err
+	}
+	_, err = s.objects.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	if err != nil && !objectstore.IsNoSuchKeyError(err) {
+		return err
+	}
+	return nil
+}
+
+func unmarshalCloneIntent(data []byte) (CloneIntent, error) {
+	var intent CloneIntent
+	if err := json.Unmarshal(data, &intent); err != nil {
+		return CloneIntent{}, fmt.Errorf("%w: clone intent: %w", ErrCorruptDocument, err)
+	}
+	if intent.SchemaVersion != SchemaVersion || intent.VolumeID == "" {
+		return CloneIntent{}, fmt.Errorf("%w: clone intent schema version %d or volume ID %q", ErrCorruptDocument, intent.SchemaVersion, intent.VolumeID)
 	}
 	return intent, nil
 }

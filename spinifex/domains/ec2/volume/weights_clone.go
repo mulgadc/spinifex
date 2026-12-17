@@ -83,6 +83,11 @@ func (s *VolumeServiceImpl) CreateWeightsCloneAcknowledged(ctx context.Context, 
 	if err := s.metadata.CreateVolume(ctx, p.document(accountID, ebsprovider.VolumeStateAvailable, now, created.Handle, encrypted)); err != nil {
 		return nil, s.uncertainClone(ctx, p, parent, "available document write not confirmed", err)
 	}
+	// A left intent only keeps the source snapshot in use; reclaim removes it.
+	if err := s.metadata.DeleteCloneIntent(ctx, accountID, p.volumeID); err != nil {
+		slog.WarnContext(ctx, "CreateWeightsClone: clone intent not removed; its source snapshot stays in use",
+			"volumeId", p.volumeID, "snapshotId", p.snapshotID, "parent", parent, "err", err)
+	}
 	slog.InfoContext(ctx, "CreateWeightsClone completed", "volumeId", p.volumeID, "snapshotId", p.snapshotID, "parent", parent)
 	return p.output(ebsprovider.VolumeStateAvailable, now, encrypted), nil
 }

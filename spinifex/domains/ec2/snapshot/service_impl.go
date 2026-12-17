@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -885,6 +886,36 @@ func (s *SnapshotServiceImpl) snapshotInUseByVolumes(ctx context.Context, snapsh
 	return false, "", nil
 }
 
+// snapshotInUseByCloneIntents reports whether an unresolved platform weights
+// clone names the snapshot: an intent whose volume has no document may still
+// read the snapshot's chunks. Anything it cannot read refuses the delete.
+func (s *SnapshotServiceImpl) snapshotInUseByCloneIntents(ctx context.Context, snapshotID, accountID string) (bool, error) {
+	if accountID != awsidentifiers.GlobalAccountID {
+		return false, nil
+	}
+	intents, unreadable, err := s.metadata.ListCloneIntentsPartial(ctx, accountID)
+	if err != nil {
+		return false, awserrors.Errorf(awserrors.ErrorServerInternal, "check whether snapshot %s is in use: list clone intents: %v", snapshotID, err)
+	}
+	for _, intent := range intents {
+		if intent.SnapshotID != snapshotID {
+			continue
+		}
+		_, err := s.metadata.GetVolume(ctx, accountID, intent.VolumeID)
+		switch {
+		case ebsmetadata.IsAbsent(err):
+			slog.InfoContext(ctx, "DeleteSnapshot: an unresolved weights clone names the snapshot", "snapshotId", snapshotID, "volumeId", intent.VolumeID)
+			return true, nil
+		case err != nil:
+			unreadable = append(unreadable, ebsmetadata.UnreadableDocument{AccountID: accountID, ID: intent.VolumeID, Err: err})
+		}
+	}
+	if len(unreadable) > 0 {
+		return false, unreadableRecordError(ctx, snapshotID, accountID, "clone intent", unreadable)
+	}
+	return false, nil
+}
+
 // cloneMayLiveOutsideAccount reports whether a volume in another account can
 // have been created from this snapshot, which decides how wide the volume scan
 // has to be.
@@ -1009,6 +1040,11 @@ func (s *SnapshotServiceImpl) DeleteSnapshot(ctx context.Context, input *ec2.Del
 	// A scan's failure is held until both have run, so a readable reference
 	// found by either answers InvalidSnapshot.InUse.
 	inUse, volumeID, volumeErr := s.snapshotInUseByVolumes(ctx, snapshotID, accountID)
+	if !inUse {
+		var intentErr error
+		inUse, intentErr = s.snapshotInUseByCloneIntents(ctx, snapshotID, accountID)
+		volumeErr = cmp.Or(volumeErr, intentErr)
+	}
 	if inUse {
 		slog.InfoContext(ctx, "DeleteSnapshot blocked: snapshot in use by volume", "snapshotId", snapshotID, "volumeId", volumeID)
 		// The registered message blames AMIs. Name the volume only when the

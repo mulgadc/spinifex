@@ -2,8 +2,6 @@ package accountlifecycle
 
 import (
 	"context"
-	"errors"
-	"fmt"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -215,13 +213,5 @@ func (r *vpcEndpointReaper) Delete(ctx context.Context, accountID string, resour
 	if err != nil {
 		return ignoreAlreadyGone(err)
 	}
-	var errs []error
-	for _, item := range out.Unsuccessful {
-		if item == nil || item.Error == nil {
-			continue
-		}
-		code := aws.StringValue(item.Error.Code)
-		errs = append(errs, ignoreAlreadyGone(fmt.Errorf("%s: %s", code, aws.StringValue(item.Error.Message))))
-	}
-	return errors.Join(errs...)
+	return unsuccessful(out.Unsuccessful)
 }

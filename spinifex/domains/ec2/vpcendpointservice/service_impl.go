@@ -440,6 +440,11 @@ func (s *ServiceImpl) DeleteVpcEndpointServiceConfigurations(ctx context.Context
 			return nil, internal(ctx, op, err)
 		}
 		for _, c := range conns {
+			// A rejected connection stays, so its consumer still sees rejected;
+			// it goes, with its VLAN, when the consumer deletes the endpoint.
+			if c.State == ConnectionRejected {
+				continue
+			}
 			if err := s.store.DeleteConnection(ctx, id, c.EndpointID); err != nil {
 				slog.WarnContext(ctx, op+": connection not removed", "serviceId", id, "endpointId", c.EndpointID, "err", err)
 				continue

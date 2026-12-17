@@ -188,10 +188,36 @@ func TestDeleteRemovesServiceThenReleasesClaims(t *testing.T) {
 	exists, err := s.ServiceExists(t.Context(), id)
 	require.NoError(t, err)
 	assert.False(t, exists)
+	assert.Empty(t, lbs.claims)
+}
+
+// A provider that rejects its consumers and deletes the service leaves each
+// consumer endpoint rejected until the consumer deletes it.
+func TestDeleteKeepsRejectedConnectionUntilConsumerDeletes(t *testing.T) {
+	s, _, _ := newTestService(t)
+	id := aws.StringValue(create(t, s, lbA).ServiceId)
+	connect(t, s, id, "vpce-1", ConnectionAvailable)
+	connect(t, s, id, "vpce-2", ConnectionDeleting)
+	rej, err := s.RejectVpcEndpointConnections(t.Context(), &ec2.RejectVpcEndpointConnectionsInput{ServiceId: aws.String(id),
+		VpcEndpointIds: aws.StringSlice([]string{"vpce-1"})}, owner)
+	require.NoError(t, err)
+	require.Empty(t, rej.Unsuccessful)
+
+	out, err := s.DeleteVpcEndpointServiceConfigurations(t.Context(), &ec2.DeleteVpcEndpointServiceConfigurationsInput{ServiceIds: aws.StringSlice([]string{id})}, owner)
+	require.NoError(t, err)
+	require.Empty(t, out.Unsuccessful)
+	c, err := s.Connection(t.Context(), id, "vpce-1")
+	require.NoError(t, err)
+	require.NotNil(t, c)
+	assert.Equal(t, ConnectionRejected, c.State)
+	gone, err := s.Connection(t.Context(), id, "vpce-2")
+	require.NoError(t, err)
+	assert.Nil(t, gone)
+
+	require.NoError(t, s.Disconnect(t.Context(), id, "vpce-1"))
 	conns, err := s.store.ListConnections(t.Context(), id)
 	require.NoError(t, err)
 	assert.Empty(t, conns)
-	assert.Empty(t, lbs.claims)
 }
 
 func TestModifyMovesGatewaysAndKeepsOne(t *testing.T) {

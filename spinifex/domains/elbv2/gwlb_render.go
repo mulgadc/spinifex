@@ -8,8 +8,8 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 
@@ -28,7 +28,7 @@ const (
 func renderGWLBConfig(lb *LoadBalancerRecord, listener *ListenerRecord, tg *TargetGroupRecord, served []ServedEndpoint) lbagent.GWLBConfig {
 	cfg := lbagent.GWLBConfig{
 		SourceIP:                   lb.VPCIP,
-		TCPIdleTimeoutSeconds:      gatewayIdleTimeout(&ListenerRecord{}),
+		TCPIdleTimeoutSeconds:      gatewayIdleTimeout(listener),
 		OtherIdleTimeoutSeconds:    gwlbOtherIdleTimeoutSeconds,
 		Stickiness:                 lbagent.StickinessFiveTuple,
 		FailoverOnDeregistration:   FailoverNoRebalance,
@@ -36,9 +36,6 @@ func renderGWLBConfig(lb *LoadBalancerRecord, listener *ListenerRecord, tg *Targ
 		DeregistrationDelaySeconds: gwlbDefaultDeregistrationDelay,
 		Targets:                    []lbagent.GWLBTarget{},
 		Endpoints:                  []lbagent.GWLBEndpoint{},
-	}
-	if listener != nil {
-		cfg.TCPIdleTimeoutSeconds = gatewayIdleTimeout(listener)
 	}
 	// An older node has no trunk NIC; it gets one when an endpoint first binds.
 	if len(served) > 0 {
@@ -63,9 +60,7 @@ func renderGWLBConfig(lb *LoadBalancerRecord, listener *ListenerRecord, tg *Targ
 	}
 	cfg.FailoverOnDeregistration = cmp.Or(attrs[AttrFailoverOnDeregistration], FailoverNoRebalance)
 	cfg.FailoverOnUnhealthy = cmp.Or(attrs[AttrFailoverOnUnhealthy], FailoverNoRebalance)
-	if n, err := strconv.Atoi(attrs[attrDeregistrationDelay]); err == nil {
-		cfg.DeregistrationDelaySeconds = n
-	}
+	cfg.DeregistrationDelaySeconds = int(deregistrationDelay(tg) / time.Second)
 	for _, t := range tg.Targets {
 		if t.PrivateIP == "" {
 			continue

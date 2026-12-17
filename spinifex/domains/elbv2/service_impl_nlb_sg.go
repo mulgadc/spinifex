@@ -35,10 +35,14 @@ func lbENIGroups(lb *LoadBalancerRecord) []string {
 	return lb.SecurityGroups
 }
 
-// createNLBManagedSG mints the managed front-end SG for an NLB; the VPC is resolved
-// from the first subnet. The SG is tagged like other managed resources so the
-// ownership sweep can find it.
+// createNLBManagedSG mints the managed front-end SG for an NLB.
 func (s *ELBv2ServiceImpl) createNLBManagedSG(ctx context.Context, lbID, lbArn, subnetID, accountID string) (string, error) {
+	return s.createManagedSG(ctx, nlbManagedSGName(lbID), fmt.Sprintf("Managed front-end SG for NLB %s", lbID), lbArn, subnetID, accountID)
+}
+
+// createManagedSG makes a group in the VPC of subnetID, tagged like other
+// managed resources so the ownership sweep can find it.
+func (s *ELBv2ServiceImpl) createManagedSG(ctx context.Context, name, description, lbArn, subnetID, accountID string) (string, error) {
 	subnet, err := s.VPCService.GetSubnet(accountID, subnetID)
 	if err != nil {
 		return "", fmt.Errorf("resolve subnet %s vpc: %w", subnetID, err)
@@ -48,8 +52,8 @@ func (s *ELBv2ServiceImpl) createNLBManagedSG(ctx context.Context, lbID, lbArn, 
 	}
 
 	out, err := s.VPCService.CreateSecurityGroup(ctx, &ec2.CreateSecurityGroupInput{
-		GroupName:   aws.String(nlbManagedSGName(lbID)),
-		Description: aws.String(fmt.Sprintf("Managed front-end SG for NLB %s", lbID)),
+		GroupName:   aws.String(name),
+		Description: aws.String(description),
 		VpcId:       aws.String(subnet.VpcId),
 		TagSpecifications: []*ec2.TagSpecification{{
 			ResourceType: aws.String("security-group"),
@@ -60,12 +64,12 @@ func (s *ELBv2ServiceImpl) createNLBManagedSG(ctx context.Context, lbID, lbArn, 
 		}},
 	}, accountID)
 	if err != nil {
-		return "", fmt.Errorf("create NLB SG: %w", err)
+		return "", fmt.Errorf("create managed SG %s: %w", name, err)
 	}
-	if out == nil || out.GroupId == nil || *out.GroupId == "" {
+	if out == nil || aws.StringValue(out.GroupId) == "" {
 		return "", errors.New("CreateSecurityGroup returned empty GroupId")
 	}
-	return *out.GroupId, nil
+	return aws.StringValue(out.GroupId), nil
 }
 
 // deleteNLBManagedSG best-effort deletes an NLB's managed SG; nil VPC service or

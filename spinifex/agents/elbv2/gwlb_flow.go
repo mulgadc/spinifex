@@ -225,9 +225,9 @@ func (ft *FlowTable) keeps(addr netip.Addr) bool {
 	t, ok := ft.byAddr[addr]
 	switch {
 	case !ok:
-		return ft.cfg.FailoverOnDeregistration != "rebalance"
-	case t.health == "unhealthy":
-		return ft.cfg.FailoverOnUnhealthy != "rebalance"
+		return ft.cfg.FailoverOnDeregistration != FailoverRebalance
+	case t.health == HealthUnhealthy:
+		return ft.cfg.FailoverOnUnhealthy != FailoverRebalance
 	}
 	return true
 }
@@ -237,7 +237,7 @@ func (ft *FlowTable) keeps(addr netip.Addr) bool {
 func (ft *FlowTable) pick(t innerTuple) (netip.Addr, bool) {
 	var healthy []netip.Addr
 	for _, c := range ft.targets {
-		if c.health == "healthy" {
+		if c.health == HealthHealthy {
 			healthy = append(healthy, c.addr)
 		}
 	}
@@ -246,7 +246,7 @@ func (ft *FlowTable) pick(t innerTuple) (netip.Addr, bool) {
 	}
 	var open []netip.Addr
 	for _, c := range ft.targets {
-		if c.health != "draining" {
+		if c.health != HealthDraining {
 			open = append(open, c.addr)
 		}
 	}

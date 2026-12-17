@@ -45,7 +45,7 @@ type ModifyListenerAttributesOutput struct {
 const (
 	AttrListenerIdleTimeout      = "tcp.idle_timeout.seconds"
 	AttrListenerResetOnIdle      = "send_tcp_reset.on_idle_timeout.enabled"
-	listenerIdleTimeoutDefault   = "350"
+	ListenerIdleTimeoutDefault   = "350"
 	gatewayListenerIdleTimeoutLo = 60
 	gatewayListenerIdleTimeoutHi = 6000
 )
@@ -55,9 +55,9 @@ const (
 func listenerAttributeDefaults(lb *LoadBalancerRecord, l *ListenerRecord) map[string]string {
 	switch {
 	case lb != nil && lb.Type == LoadBalancerTypeGateway:
-		return map[string]string{AttrListenerIdleTimeout: listenerIdleTimeoutDefault, AttrListenerResetOnIdle: "false"}
+		return map[string]string{AttrListenerIdleTimeout: ListenerIdleTimeoutDefault, AttrListenerResetOnIdle: "false"}
 	case l.Protocol == ProtocolTCP:
-		return map[string]string{AttrListenerIdleTimeout: listenerIdleTimeoutDefault}
+		return map[string]string{AttrListenerIdleTimeout: ListenerIdleTimeoutDefault}
 	}
 	return map[string]string{}
 }
@@ -83,15 +83,24 @@ func validateGatewayListenerAttribute(key, value string) error {
 	return nil
 }
 
-// gatewayIdleTimeout is the flow idle timeout in seconds a gateway listener sets.
+func (l *ListenerRecord) attribute(key string) (string, bool) {
+	if l == nil {
+		return "", false
+	}
+	v, ok := l.Attributes[key]
+	return v, ok
+}
+
+// gatewayIdleTimeout is the flow idle timeout in seconds a gateway listener
+// sets; a nil listener has the default.
 func gatewayIdleTimeout(l *ListenerRecord) int {
-	v := listenerIdleTimeoutDefault
-	if s, ok := l.Attributes[AttrListenerIdleTimeout]; ok {
+	v := ListenerIdleTimeoutDefault
+	if s, ok := l.attribute(AttrListenerIdleTimeout); ok {
 		v = s
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
-		n, _ = strconv.Atoi(listenerIdleTimeoutDefault)
+		n, _ = strconv.Atoi(ListenerIdleTimeoutDefault)
 	}
 	return n
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	lbagent "github.com/mulgadc/spinifex/spinifex/agents/elbv2"
 	"log/slog"
 	"net/netip"
 	"strconv"
@@ -96,32 +97,10 @@ func gatewayManagedSGName(lbID string) string {
 // createGatewayManagedSG makes the gateway's group and opens it to all
 // traffic, because AWS applies no group to a gateway load balancer.
 func (s *ELBv2ServiceImpl) createGatewayManagedSG(ctx context.Context, lbID, lbArn, subnetID, accountID string) (string, error) {
-	subnet, err := s.VPCService.GetSubnet(accountID, subnetID)
+	sgID, err := s.createManagedSG(ctx, gatewayManagedSGName(lbID), "Managed group for Gateway Load Balancer "+lbID, lbArn, subnetID, accountID)
 	if err != nil {
-		return "", fmt.Errorf("resolve subnet %s vpc: %w", subnetID, err)
+		return "", err
 	}
-	if subnet == nil || subnet.VpcId == "" {
-		return "", fmt.Errorf("subnet %s has no vpc", subnetID)
-	}
-	out, err := s.VPCService.CreateSecurityGroup(ctx, &ec2.CreateSecurityGroupInput{
-		GroupName:   aws.String(gatewayManagedSGName(lbID)),
-		Description: aws.String("Managed group for Gateway Load Balancer " + lbID),
-		VpcId:       aws.String(subnet.VpcId),
-		TagSpecifications: []*ec2.TagSpecification{{
-			ResourceType: aws.String("security-group"),
-			Tags: []*ec2.Tag{
-				{Key: aws.String(elbv2ManagedByTag), Value: aws.String(elbv2ManagedByValue)},
-				{Key: aws.String(elbv2LBTag), Value: aws.String(lbArn)},
-			},
-		}},
-	}, accountID)
-	if err != nil {
-		return "", fmt.Errorf("create gateway SG: %w", err)
-	}
-	if out == nil || aws.StringValue(out.GroupId) == "" {
-		return "", errors.New("CreateSecurityGroup returned empty GroupId")
-	}
-	sgID := aws.StringValue(out.GroupId)
 	if _, err := s.VPCService.AuthorizeSecurityGroupIngress(ctx, &ec2.AuthorizeSecurityGroupIngressInput{
 		GroupId: aws.String(sgID),
 		IpPermissions: []*ec2.IpPermission{{
@@ -224,8 +203,8 @@ const (
 	AttrResetOnUnhealthy          = "send_tcp_reset.on_unhealthy.enabled"
 	StickinessSourceIPDestIPProto = "source_ip_dest_ip_proto"
 	StickinessSourceIPDestIP      = "source_ip_dest_ip"
-	FailoverNoRebalance           = "no_rebalance"
-	FailoverRebalance             = "rebalance"
+	FailoverNoRebalance           = lbagent.FailoverNoRebalance
+	FailoverRebalance             = lbagent.FailoverRebalance
 )
 
 // validateGENEVEAttribute checks one GENEVE group value. A reset is refused
@@ -252,7 +231,7 @@ func validateGENEVEAttribute(key, value string) error {
 		default:
 			return awserrors.Errorf(awserrors.ErrorValidationError, "'%s' must be one of [true, false]", value)
 		}
-	case "deregistration_delay.timeout_seconds":
+	case attrDeregistrationDelay:
 		if n, err := strconv.Atoi(value); err != nil || n < 0 || n > 3600 {
 			return awserrors.Errorf(awserrors.ErrorValidationError, "'%s' value '%s' must be between '0-3600' inclusive", key, value)
 		}

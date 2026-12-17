@@ -276,6 +276,7 @@ func TestVPCEndpointReaper_DeletesMainTableRoutesToTheEndpoint(t *testing.T) {
 // routedVpcEndpoints refuses DeleteVpcEndpoints while a route names the endpoint, as EC2 does.
 type routedVpcEndpoints struct {
 	fakeVpcEndpoints
+
 	routes  *fakeEndpointRoutes
 	deleted bool
 }

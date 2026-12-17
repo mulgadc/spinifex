@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -13,7 +12,6 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
-	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -127,7 +125,7 @@ func (s *RouteTableServiceImpl) checkEdgeRoute(ctx context.Context, accountID st
 		return awserrors.Errorf(awserrors.ErrorRouteNotSupported,
 			"Routes which are less specific to the VPC CIDR block are not supported in a Route Table associated with an Internet Gateway.")
 	}
-	subnets, err := s.subnetCIDRs(ctx, accountID, record.VpcId)
+	subnets, err := s.subnetCIDRsForVPC(ctx, accountID, record.VpcId)
 	if err != nil {
 		return err
 	}
@@ -135,32 +133,6 @@ func (s *RouteTableServiceImpl) checkEdgeRoute(ctx context.Context, accountID st
 		return nil
 	}
 	return awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Route destination doesn't match any subnet CIDR blocks.")
-}
-
-// subnetCIDRs lists the CIDRs of accountID's subnets in vpcID.
-func (s *RouteTableServiceImpl) subnetCIDRs(ctx context.Context, accountID, vpcID string) ([]netip.Prefix, error) {
-	ids, err := s.allSubnetsForVPC(ctx, accountID, vpcID)
-	if err != nil {
-		return nil, fmt.Errorf("list subnets: %w", err)
-	}
-	var out []netip.Prefix
-	for _, id := range ids {
-		entry, err := s.subnetKV.Get(ctx, kvstore.AccountKey(accountID, id))
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read subnet %s: %w", id, err)
-		}
-		var rec ec2vpc.SubnetRecord
-		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			continue
-		}
-		if p, err := netip.ParsePrefix(rec.CidrBlock); err == nil {
-			out = append(out, p.Masked())
-		}
-	}
-	return out, nil
 }
 
 // disassociateGateway removes an internet gateway association by its ID.

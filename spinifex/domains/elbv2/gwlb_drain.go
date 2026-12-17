@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"maps"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -19,9 +20,9 @@ func deregistrationDelay(tg *TargetGroupRecord) time.Duration {
 	return time.Duration(n) * time.Second
 }
 
-// drained reports whether a draining gateway target is past its delay.
-func drained(tg *TargetGroupRecord, t Target, now time.Time) bool {
-	return t.HealthState == TargetHealthDraining && now.Sub(t.DeregisteredAt) >= deregistrationDelay(tg)
+// drained reports whether a draining gateway target is past delay.
+func drained(t Target, delay time.Duration, now time.Time) bool {
+	return t.HealthState == TargetHealthDraining && now.Sub(t.DeregisteredAt) >= delay
 }
 
 // expireDrainedTargets removes each draining gateway target whose
@@ -33,13 +34,17 @@ func (s *ELBv2ServiceImpl) expireDrainedTargets(ctx context.Context, now time.Ti
 		return
 	}
 	for _, tg := range tgs {
-		if tg == nil || tg.Protocol != ProtocolGENEVE || !hasDrained(tg, now) {
+		if tg == nil || tg.Protocol != ProtocolGENEVE {
+			continue
+		}
+		delay := deregistrationDelay(tg)
+		if !slices.ContainsFunc(tg.Targets, func(t Target) bool { return drained(t, delay, now) }) {
 			continue
 		}
 		_, err := s.updateTargetGroupCAS(ctx, tg.TargetGroupArn, tg.AccountID, "expireDrainedTargets", func(rec *TargetGroupRecord) (bool, error) {
 			kept := rec.Targets[:0:0]
 			for _, t := range rec.Targets {
-				if !drained(rec, t, now) {
+				if !drained(t, deregistrationDelay(rec), now) {
 					kept = append(kept, t)
 				}
 			}
@@ -51,13 +56,4 @@ func (s *ELBv2ServiceImpl) expireDrainedTargets(ctx context.Context, now time.Ti
 			slog.ErrorContext(ctx, "ELBv2 lifecycle reaper: failed to remove drained targets", "arn", tg.TargetGroupArn, "err", err)
 		}
 	}
-}
-
-func hasDrained(tg *TargetGroupRecord, now time.Time) bool {
-	for _, t := range tg.Targets {
-		if drained(tg, t, now) {
-			return true
-		}
-	}
-	return false
 }

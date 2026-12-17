@@ -33,9 +33,6 @@ func ValidateDescribeListenerAttributesInput(input *DescribeListenerAttributesIn
 	return nil
 }
 
-// tcpIdleTimeoutDefault is the AWS default tcp.idle_timeout.seconds of a TCP listener.
-const tcpIdleTimeoutDefault = "350"
-
 // isGatewayListenerArn reports a gateway listener. Only those exist at the
 // level where every daemon serves the listener attribute subjects.
 func isGatewayListenerArn(arn string) bool {
@@ -65,7 +62,7 @@ func DescribeListenerAttributes(ctx context.Context, input *DescribeListenerAttr
 	}
 	attrs := []ListenerAttribute{}
 	if aws.StringValue(result.Listeners[0].Protocol) == elbv2.ProtocolEnumTcp {
-		attrs = append(attrs, ListenerAttribute{Key: aws.String("tcp.idle_timeout.seconds"), Value: aws.String(tcpIdleTimeoutDefault)})
+		attrs = append(attrs, ListenerAttribute{Key: aws.String("tcp.idle_timeout.seconds"), Value: aws.String(elbv2domain.ListenerIdleTimeoutDefault)})
 	}
 	return DescribeListenerAttributesOutput{Attributes: attrs}, nil
 }

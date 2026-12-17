@@ -160,16 +160,12 @@ func (r *ENIRecord) LiveAttachment() bool {
 
 // CreateNetworkInterface creates a new ENI in the specified subnet.
 func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string) (*ec2.CreateNetworkInterfaceOutput, error) {
-	return s.createNetworkInterface(ctx, input, accountID, ManagedInterface{})
+	return s.CreateManagedNetworkInterface(ctx, input, accountID, ManagedInterface{})
 }
 
 // CreateManagedNetworkInterface creates an ENI for a service with the type and
 // check that m sets. The caller holds the feature level that admits them.
 func (s *VPCServiceImpl) CreateManagedNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface) (*ec2.CreateNetworkInterfaceOutput, error) {
-	return s.createNetworkInterface(ctx, input, accountID, m)
-}
-
-func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface) (*ec2.CreateNetworkInterfaceOutput, error) {
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}

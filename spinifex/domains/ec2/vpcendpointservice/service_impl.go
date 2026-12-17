@@ -253,13 +253,7 @@ func tagsFor(specs []*ec2.TagSpecification) map[string]string {
 
 func sdkTags(m map[string]string) []*ec2.Tag {
 	var out []*ec2.Tag
-	for _, k := range slices.Sorted(func(yield func(string) bool) {
-		for k := range m {
-			if !yield(k) {
-				return
-			}
-		}
-	}) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
 		out = append(out, &ec2.Tag{Key: aws.String(k), Value: aws.String(m[k])})
 	}
 	return out

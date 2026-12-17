@@ -3,8 +3,19 @@ package daemon
 import (
 	"context"
 
+	ec2routetable "github.com/mulgadc/spinifex/spinifex/domains/ec2/routetable"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	ec2vpcendpoint "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
+)
+
+// The gateway load balancer capabilities the daemon installs.
+var (
+	_ ec2vpcendpoint.GatewayServices          = (*vpcendpointservice.ServiceImpl)(nil)
+	_ ec2vpcendpoint.EndpointInterfaces       = (*ec2vpc.VPCServiceImpl)(nil)
+	_ ec2vpcendpoint.EndpointRoutes           = (*ec2routetable.RouteTableServiceImpl)(nil)
+	_ vpcendpointservice.GatewayLoadBalancers = (*elbv2domain.ELBv2ServiceImpl)(nil)
 )
 
 // gatewayEndpoints gives ELBv2 the endpoints its gateway nodes serve, from

@@ -31,6 +31,15 @@ const (
 	StickinessTwoTuple   = "2-tuple"
 )
 
+// Failover policies and target health decisions of a GWLBConfig.
+const (
+	FailoverNoRebalance = "no_rebalance"
+	FailoverRebalance   = "rebalance"
+	HealthHealthy       = "healthy"
+	HealthUnhealthy     = "unhealthy"
+	HealthDraining      = "draining"
+)
+
 // GWLBTarget is one appliance. Health is the daemon's health decision:
 // initial, healthy, unhealthy or draining.
 type GWLBTarget struct {

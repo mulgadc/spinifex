@@ -41,7 +41,7 @@ func (s *VPCServiceImpl) SubnetPlacement(ctx context.Context, accountID, subnetI
 // with the ID eniID, once. Its attachment names the connection, and its port
 // is the child port that the network reconciler builds.
 func (s *VPCServiceImpl) CreateEndpointInterface(ctx context.Context, accountID, subnetID, eniID, endpointID, attachmentID string) error {
-	_, err := s.createNetworkInterface(ctx, &ec2.CreateNetworkInterfaceInput{
+	_, err := s.CreateManagedNetworkInterface(ctx, &ec2.CreateNetworkInterfaceInput{
 		SubnetId:    aws.String(subnetID),
 		Description: aws.String("VPC Endpoint Interface " + endpointID),
 		TagSpecifications: []*ec2.TagSpecification{{

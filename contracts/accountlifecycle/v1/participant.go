@@ -29,12 +29,15 @@ const (
 	ReasonOwnerNotStopped  = "owner-not-stopped"
 	ReasonNotTerminating   = "account-not-terminating"
 	ReasonSealFailed       = "seal-failed"
+	// ReasonScanRequired is a class whose current count needs a full scan
+	// that a bounded preview does not start.
+	ReasonScanRequired = "scan-required"
 )
 
 // ValidReason reports whether reason is one of the fixed categories above.
 func ValidReason(reason string) bool {
 	switch reason {
-	case ReasonStoreError, ReasonUnreadableRecord, ReasonDraining, ReasonOwnerNotStopped, ReasonNotTerminating, ReasonSealFailed:
+	case ReasonStoreError, ReasonUnreadableRecord, ReasonDraining, ReasonOwnerNotStopped, ReasonNotTerminating, ReasonSealFailed, ReasonScanRequired:
 		return true
 	}
 	return false
@@ -76,10 +79,13 @@ type Declaration struct {
 }
 
 // InventoryRequest asks for one account's remaining owned inventory.
-// CorrelationRef is opaque and grants nothing.
+// CorrelationRef is opaque and grants nothing. Bounded asks for a preview
+// that does only a fixed amount of work: a class it cannot count whole in
+// that bound is incomplete.
 type InventoryRequest struct {
 	AccountID      string `json:"account_id"`
 	CorrelationRef string `json:"correlation_ref,omitempty"`
+	Bounded        bool   `json:"bounded,omitempty"`
 }
 
 // ClassReport is one declared class's remaining count and status.
@@ -93,11 +99,13 @@ type ClassReport struct {
 // InventoryReply reports every declared class, read from the owner's
 // authoritative stores.
 type InventoryReply struct {
-	AccountID          string        `json:"account_id"`
-	Participant        string        `json:"participant"`
-	DeclarationVersion int           `json:"declaration_version"`
-	ContractVersion    int           `json:"contract_version"`
-	Classes            []ClassReport `json:"classes"`
+	AccountID          string `json:"account_id"`
+	Participant        string `json:"participant"`
+	DeclarationVersion int    `json:"declaration_version"`
+	ContractVersion    int    `json:"contract_version"`
+	// Bounded echoes the request, so a preview is never read as a full count.
+	Bounded bool          `json:"bounded,omitempty"`
+	Classes []ClassReport `json:"classes"`
 }
 
 // TerminateRequest runs one pass of the participant's termination command.

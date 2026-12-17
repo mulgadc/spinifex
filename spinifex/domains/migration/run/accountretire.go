@@ -2,6 +2,7 @@ package run
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -123,6 +124,8 @@ type RetireReport struct {
 type AccountRetire struct {
 	Drain    *AccountDrain
 	WorkDirs WorkDirOwners
+	// PreviewKeys bounds the key entries of one preview; zero is PreviewKeyLimit.
+	PreviewKeys int
 }
 
 // Inventory reads the account's data and validates each item. It writes
@@ -355,6 +358,79 @@ func (b *inventory) done() AccountInventory {
 		b.inv.Classes = append(b.inv.Classes, *b.classes[c])
 	}
 	return b.inv
+}
+
+// PreviewKeyLimit is how many key entries one preview reads over all the
+// account's key families before it reports their classes incomplete.
+const PreviewKeyLimit = 1000
+
+// Preview counts the account's data within a fixed bound and writes nothing.
+// A class it cannot count whole in the bound is incomplete. It never lists
+// objects, asks the gateways or takes the session census, so the artifact
+// class is always incomplete, and so is the migration class of a sealed account.
+func (r *AccountRetire) Preview(ctx context.Context, accountID string) (AccountInventory, error) {
+	if r.Drain == nil || r.Drain.Store == nil || r.Drain.Store.KV == nil {
+		return AccountInventory{}, errors.New("account preview is not wired")
+	}
+	if !validName(accountID) || accountID == pluginDir {
+		return AccountInventory{}, fmt.Errorf("invalid account ID %q", accountID)
+	}
+	a, m := migrationv1.ClassAssessment, migrationv1.ClassMigration
+	b := newInventory()
+	b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonScanRequired)
+	left := cmp.Or(max(r.PreviewKeys, 0), PreviewKeyLimit)
+	for _, f := range previewFilters(accountID) {
+		n, read, complete, err := accounttermination.CountKeys(ctx, r.Drain.Store.KV, f.filter, left)
+		left -= read
+		classes := []string{f.class}
+		if f.class == "" {
+			// A job token's value, not its key, names its job, so either class may hold it.
+			classes = []string{a, m}
+		}
+		for _, class := range classes {
+			switch {
+			case err != nil && ctx.Err() == nil:
+				b.fail(class, accountlifecyclev1.ReasonStoreError)
+			case err != nil || !complete || (f.class == "" && n > 0):
+				b.fail(class, accountlifecyclev1.ReasonScanRequired)
+			}
+		}
+		if f.class == "" {
+			continue
+		}
+		for range n {
+			b.count(f.class)
+		}
+		if n > 0 && f.residue {
+			b.reason(f.class, accountlifecyclev1.ReasonDraining)
+		}
+	}
+	if r.Drain.Census == nil {
+		b.fail(m, accountlifecyclev1.ReasonStoreError)
+	} else if sealed, err := r.Drain.Census.Sealed(ctx, accountID); err != nil {
+		b.fail(m, accountlifecyclev1.ReasonStoreError)
+	} else if sealed {
+		b.fail(m, accountlifecyclev1.ReasonScanRequired)
+	}
+	return b.done(), nil
+}
+
+// previewFilters are accountFilters with each class read from the key
+// alone. A job token's class is empty: only its value names its job.
+func previewFilters(accountID string) []keyFamily {
+	a, m := migrationv1.ClassAssessment, migrationv1.ClassMigration
+	f := []keyFamily{
+		{filter: "asum." + accountID + ".>", class: a}, {filter: "admit." + accountID + ".>", class: a},
+		{filter: "assess." + accountID + ".>", class: a}, {filter: "msum." + accountID + ".>", class: m},
+		{filter: "mig." + accountID + ".>", class: m}, {filter: "jobtoken." + accountID + ".>"},
+		{filter: indexHeadKey("assess", accountID), class: a}, {filter: indexHeadKey("assess", accountID) + ".>", class: a},
+		{filter: indexHeadKey("mig", accountID), class: m}, {filter: indexHeadKey("mig", accountID) + ".>", class: m},
+		{filter: accounttermination.AdmissionFilter(accountID), class: m, residue: true},
+	}
+	for _, c := range connect.AccountFilters(accountID) {
+		f = append(f, keyFamily{filter: c, class: migrationv1.ClassConnection})
+	}
+	return f
 }
 
 // objects lists the account prefix of the store's own bucket to exhaustion.

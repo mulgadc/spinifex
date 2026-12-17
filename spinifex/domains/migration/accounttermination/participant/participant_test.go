@@ -63,6 +63,11 @@ func (f *fakeOwner) Inventory(_ context.Context, acct string) (run.AccountInvent
 	return f.inv, f.invErr
 }
 
+func (f *fakeOwner) Preview(_ context.Context, acct string) (run.AccountInventory, error) {
+	f.record("preview " + acct)
+	return f.inv, f.invErr
+}
+
 func (f *fakeOwner) Retire(_ context.Context, acct, op string, fence uint64) (run.RetireReport, error) {
 	f.record(fmt.Sprintf("retire %s %s %d", acct, op, fence))
 	return f.rep, f.retireErr
@@ -327,4 +332,21 @@ func TestTheEngineBindingReachesTheOwner(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, reply.Blocked)
 	assert.Equal(t, accountlifecyclev1.StatusClean, present())
+}
+
+// A bounded request gets the owner's preview and echoes the bound; any other
+// request gets the full inventory. The bound also holds when the owner fails.
+func TestABoundedRequestGetsThePreview(t *testing.T) {
+	o := &fakeOwner{inv: run.AccountInventory{Classes: report(nil)}}
+	s := serverFor(o, nil)
+	bounded := s.Inventory(t.Context(), accountlifecyclev1.InventoryRequest{AccountID: account, Bounded: true})
+	assert.True(t, bounded.Bounded)
+	full := s.Inventory(t.Context(), accountlifecyclev1.InventoryRequest{AccountID: account})
+	assert.False(t, full.Bounded)
+	assert.Equal(t, []string{"preview " + account, "inventory " + account}, o.calls)
+
+	o.invErr = errors.New("store gone")
+	failed := s.Inventory(t.Context(), accountlifecyclev1.InventoryRequest{AccountID: account, Bounded: true})
+	assert.True(t, failed.Bounded)
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(failed.Classes))
 }

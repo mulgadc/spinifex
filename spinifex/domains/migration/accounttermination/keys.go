@@ -46,3 +46,37 @@ func ListKeys(ctx context.Context, kv jetstream.KeyValue, filter string) ([]stri
 		}
 	}
 }
+
+// CountKeys counts the live keys that match filter. It reads at most limit
+// entries and returns how many it read: complete is false when more may
+// match. A watch that ends before the end marker is ErrTruncated.
+func CountKeys(ctx context.Context, kv jetstream.KeyValue, filter string, limit int) (live, read int, complete bool, err error) {
+	if limit <= 0 {
+		return 0, 0, false, nil
+	}
+	w, err := kv.Watch(ctx, filter, jetstream.MetaOnly())
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("count %s: %w", filter, err)
+	}
+	defer func() { _ = w.Stop() }()
+	for {
+		select {
+		case <-ctx.Done():
+			return live, read, false, fmt.Errorf("count %s: %w: %w", filter, ErrTruncated, ctx.Err())
+		case e, ok := <-w.Updates():
+			if !ok {
+				return live, read, false, fmt.Errorf("count %s: %w", filter, ErrTruncated)
+			}
+			if e == nil {
+				return live, read, true, nil
+			}
+			if read == limit {
+				return live, read, false, nil
+			}
+			read++
+			if e.Operation() == jetstream.KeyValuePut {
+				live++
+			}
+		}
+	}
+}

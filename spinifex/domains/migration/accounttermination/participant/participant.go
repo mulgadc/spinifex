@@ -27,10 +27,15 @@ const QueueGroup = "migration-participant"
 // the engine reads a reply and not a timeout.
 const requestTimeout = 25 * time.Second
 
+// previewTimeout bounds the work of one bounded inventory.
+const previewTimeout = 5 * time.Second
+
 // Owner is the migration owner logic of one account.
 type Owner interface {
 	Seal(ctx context.Context, accountID, operationID string, fence uint64) error
 	Inventory(ctx context.Context, accountID string) (run.AccountInventory, error)
+	// Preview counts what it can within a fixed bound and starts no full scan.
+	Preview(ctx context.Context, accountID string) (run.AccountInventory, error)
 	Retire(ctx context.Context, accountID, operationID string, fence uint64) (run.RetireReport, error)
 }
 
@@ -111,10 +116,17 @@ func respond(msg *nats.Msg, v any) {
 }
 
 // Inventory reads the account's remaining migration data. It writes nothing.
+// A bounded request gets the owner's preview, done within previewTimeout.
 func (s *Server) Inventory(ctx context.Context, req accountlifecyclev1.InventoryRequest) accountlifecyclev1.InventoryReply {
 	reply := accountlifecyclev1.InventoryReply{
 		AccountID: req.AccountID, Participant: migrationv1.ParticipantName,
 		DeclarationVersion: migrationv1.DeclarationVersion, ContractVersion: accountlifecyclev1.ContractVersion,
+		Bounded: req.Bounded,
+	}
+	if req.Bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, previewTimeout)
+		defer cancel()
 	}
 	owner, absent, err := s.open(ctx)
 	switch {
@@ -122,6 +134,8 @@ func (s *Server) Inventory(ctx context.Context, req accountlifecyclev1.Inventory
 		reply.Classes = classes(accountlifecyclev1.StatusClean, "")
 	case err != nil:
 		reply.Classes = classes(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
+	case req.Bounded:
+		reply.Classes = s.preview(ctx, owner, req.AccountID)
 	default:
 		reply.Classes = s.read(ctx, owner, req.AccountID)
 	}
@@ -177,6 +191,14 @@ func (s *Server) open(ctx context.Context) (owner Owner, absent bool, err error)
 
 func (s *Server) read(ctx context.Context, owner Owner, accountID string) []accountlifecyclev1.ClassReport {
 	inv, err := owner.Inventory(ctx, accountID)
+	if err != nil || len(inv.Classes) == 0 {
+		return classes(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
+	}
+	return inv.Classes
+}
+
+func (s *Server) preview(ctx context.Context, owner Owner, accountID string) []accountlifecyclev1.ClassReport {
+	inv, err := owner.Preview(ctx, accountID)
 	if err != nil || len(inv.Classes) == 0 {
 		return classes(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
 	}

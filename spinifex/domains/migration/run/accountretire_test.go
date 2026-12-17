@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -788,4 +789,140 @@ func captureLog(t *testing.T) *logBuffer {
 	slog.SetDefault(slog.New(slog.NewTextHandler(b, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	return b
+}
+
+// blockedObjects holds every listing until the test releases it, and counts
+// the listings that started.
+type blockedObjects struct {
+	objectstore.ObjectStore
+
+	release chan struct{}
+	lists   atomic.Int32
+}
+
+func (b *blockedObjects) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) {
+	b.lists.Add(1)
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return b.ObjectStore.ListObjectsV2(ctx, in)
+}
+
+// silentOwners fail the test if a preview asks a gateway for its directory.
+type silentOwners struct{ t *testing.T }
+
+func (o silentOwners) WorkDirPresent(context.Context, string) (bool, error) {
+	o.t.Error("a preview asked the gateways for the work directory")
+	return false, errors.New("not asked")
+}
+
+func (o silentOwners) RetireWorkDir(context.Context, string, string, uint64) error {
+	o.t.Error("a preview retired a work directory")
+	return errors.New("not asked")
+}
+
+// A preview of an account with only migration records counts them, writes
+// nothing and starts no object listing or gateway request: the artifact
+// class needs a full scan, so it is incomplete although the preview saw nothing.
+func TestAPreviewCountsTheRecordsAndStartsNoFullScan(t *testing.T) {
+	const acct = "777788889999"
+	f := newRetireFixture(t)
+	f.h.migration(acct, "mig-3", nil)
+	kv, objects := f.kvState(), f.objectKeys("")
+	store := &blockedObjects{ObjectStore: f.objects, release: make(chan struct{})}
+	t.Cleanup(func() { close(store.release) })
+	f.retire.Drain.Store = &Store{KV: f.kv, Objects: store, Bucket: platformBucket}
+	f.retire.WorkDirs = silentOwners{t}
+
+	inv, err := f.retire.Preview(t.Context(), acct)
+	require.NoError(t, err)
+	c := classes(inv)
+	require.Len(t, c, 4)
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassConnection, Status: accountlifecyclev1.StatusClean}, c[migrationv1.ClassConnection])
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassAssessment, Status: accountlifecyclev1.StatusClean}, c[migrationv1.ClassAssessment])
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 3, Status: accountlifecyclev1.StatusPresent},
+		c[migrationv1.ClassMigration], "the record, its status and its index")
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassArtifact, Status: accountlifecyclev1.StatusIncomplete,
+		Reasons: []string{accountlifecyclev1.ReasonScanRequired}}, c[migrationv1.ClassArtifact])
+	assert.Zero(t, store.lists.Load(), "no object listing started")
+	f.untouched(kv, objects)
+
+	// An admission that may still write shows as draining.
+	f.put(accounttermination.AdmissionKey(acct, "node-c", "inst-c", "copy-01"), "{}")
+	inv, err = f.retire.Preview(t.Context(), acct)
+	require.NoError(t, err)
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 4, Status: accountlifecyclev1.StatusPresent,
+		Reasons: []string{accountlifecyclev1.ReasonDraining}}, classes(inv)[migrationv1.ClassMigration])
+}
+
+// Only a job token's value names its job, so a preview that finds one leaves
+// both job classes incomplete and counts the keys whose class the key shows.
+// A sealed account's migration class is incomplete: the preview takes no census.
+func TestAPreviewOfJobTokensOrASealIsIncomplete(t *testing.T) {
+	f := newRetireFixture(t)
+	full := classes(f.inventory())
+	tokens, err := accounttermination.ListKeys(t.Context(), f.h.kv, "jobtoken."+testAccount+".>")
+	require.NoError(t, err)
+	require.NotEmpty(t, tokens)
+
+	inv, err := f.retire.Preview(t.Context(), testAccount)
+	require.NoError(t, err)
+	c := classes(inv)
+	assert.Equal(t, full[migrationv1.ClassConnection], c[migrationv1.ClassConnection])
+	for _, class := range []string{migrationv1.ClassAssessment, migrationv1.ClassMigration} {
+		assert.Equal(t, accountlifecyclev1.StatusIncomplete, c[class].Status, class)
+		assert.Equal(t, []string{accountlifecyclev1.ReasonScanRequired}, c[class].Reasons, class)
+	}
+	assert.Equal(t, full[migrationv1.ClassAssessment].Remaining+full[migrationv1.ClassMigration].Remaining,
+		c[migrationv1.ClassAssessment].Remaining+c[migrationv1.ClassMigration].Remaining+len(tokens),
+		"every key but the tokens is counted once")
+
+	const acct = "777788889999"
+	f.h.migration(acct, "mig-3", nil)
+	_, err = f.h.kv.Put(t.Context(), accounttermination.SealKey(acct), []byte("{}"))
+	require.NoError(t, err)
+	inv, err = f.retire.Preview(t.Context(), acct)
+	require.NoError(t, err)
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 3, Status: accountlifecyclev1.StatusIncomplete,
+		Reasons: []string{accountlifecyclev1.ReasonScanRequired}}, classes(inv)[migrationv1.ClassMigration])
+}
+
+// Past its key bound a preview reports the class it could not count whole as
+// incomplete with the count it saw, and reads no further entry.
+func TestAPreviewPastItsBoundIsIncomplete(t *testing.T) {
+	const acct = "777788889999"
+	f := newRetireFixture(t)
+	f.h.migration(acct, "mig-3", nil)
+	f.retire.PreviewKeys = 2
+	inv, err := f.retire.Preview(t.Context(), acct)
+	require.NoError(t, err)
+	c := classes(inv)[migrationv1.ClassMigration]
+	assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status)
+	assert.Equal(t, []string{accountlifecyclev1.ReasonScanRequired}, c.Reasons)
+	assert.Equal(t, 2, c.Remaining)
+	assert.Equal(t, accountlifecyclev1.StatusIncomplete, classes(inv)[migrationv1.ClassConnection].Status,
+		"a class the bound left unread is not known to be clean")
+}
+
+// A key listing that the store ends early is a store error, not a bound.
+func TestAPreviewWhoseListingEndsEarlyIsAStoreError(t *testing.T) {
+	f := newRetireFixture(t)
+	f.kv.set("", "mig.")
+	inv, err := f.retire.Preview(t.Context(), testAccount)
+	require.NoError(t, err)
+	c := classes(inv)[migrationv1.ClassMigration]
+	assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status)
+	assert.Contains(t, c.Reasons, accountlifecyclev1.ReasonStoreError)
+}
+
+// The final read still lists the whole artifact prefix.
+func TestTheFullInventoryStillListsTheObjects(t *testing.T) {
+	f := newRetireFixture(t)
+	store := &blockedObjects{ObjectStore: f.objects, release: make(chan struct{})}
+	close(store.release)
+	f.retire.Drain.Store = &Store{KV: f.kv, Objects: store, Bucket: platformBucket}
+	assert.Equal(t, 8, classes(f.inventory())[migrationv1.ClassArtifact].Remaining)
+	assert.Positive(t, store.lists.Load())
 }

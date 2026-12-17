@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -166,7 +167,7 @@ func TestLaunchServingVM_StageRunsBeforeDispatch(t *testing.T) {
 func TestLaunchServingVM_StageErrorPreventsDispatch(t *testing.T) {
 	h := newLaunchHarness()
 	in := bundleLaunchInput()
-	in.Stage = func(context.Context, *LaunchOutput) error { return errors.New("revision conflict") }
+	in.Stage = func(context.Context, *LaunchOutput) error { return fmt.Errorf("revision conflict: %w", kvstore.ErrConflict) }
 
 	out, err := LaunchServingVM(t.Context(), h.deps(), in)
 	require.ErrorContains(t, err, "revision conflict")
@@ -177,6 +178,23 @@ func TestLaunchServingVM_StageErrorPreventsDispatch(t *testing.T) {
 	assert.Zero(t, h.launcher.launchCount.Load())
 	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
 	assert.Len(t, h.volumes.deleted, 3, "undispatched volumes are released")
+}
+
+// A Stage error other than a refused revision may have written the inventory,
+// so the weights volumes it names are kept and returned, never undone.
+func TestLaunchServingVM_UnknownStageOutcomeKeepsWeights(t *testing.T) {
+	h := newLaunchHarness()
+	in := bundleLaunchInput()
+	in.Stage = func(context.Context, *LaunchOutput) error { return errors.New("kv write timed out") }
+
+	out, err := LaunchServingVM(t.Context(), h.deps(), in)
+	require.ErrorContains(t, err, "kv write timed out")
+	require.NotNil(t, out)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Len(t, out.Members, 3, "the possibly staged volumes are returned")
+	assert.Zero(t, h.launcher.launchCount.Load())
+	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
+	assert.Empty(t, h.volumes.deleted, "possibly staged volumes are kept")
 }
 
 // A marked refusal whose undo fails returns the inventory it could not release.

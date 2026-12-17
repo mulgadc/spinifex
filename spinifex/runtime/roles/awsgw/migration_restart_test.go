@@ -28,10 +28,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -122,7 +124,16 @@ func newRestartFixture(t *testing.T) *restartFixture {
 		store: &run.Store{KV: kv, Objects: objs, Bucket: "spinifex-platform"},
 		env: awsgw.MigrationEnv{NATS: nc, STS: staticSessions{}, NodeID: restartNode, Region: gwfix.Region,
 			GatewayURL: "https://127.0.0.1:1", S3URL: "https://127.0.0.1:2", CAPath: writeTestCA(t),
-			WorkDir: t.TempDir(), Objects: objs, Bucket: "spinifex-platform"}}
+			WorkDir: t.TempDir(), Objects: objs, Bucket: "spinifex-platform",
+			Roster:      capability.Roster{Gateways: []string{restartNode}, Daemons: []string{restartNode}},
+			RecordReady: func() error { return nil }}}
+	// Every roster process stays ready across the gateway restart.
+	for _, role := range []string{migrationv1.RoleGateway, migrationv1.RoleDaemon} {
+		sub, err := capability.Serve(nc, role, restartNode, func() []string { return nil })
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sub.Unsubscribe() })
+	}
+	require.NoError(t, nc.Flush())
 	require.NoError(t, (&connect.KVStore{KV: kv}).Create(t.Context(), connect.Record{ConnectionID: restartConnection,
 		AccountID: restartAccount, Name: "restart", Status: connect.StatusActive, Region: gwfix.Region,
 		DiscoveryRoleARN: "arn:aws:iam::111122223333:role/discovery", DataRoleARN: "arn:aws:iam::111122223333:role/data"}))

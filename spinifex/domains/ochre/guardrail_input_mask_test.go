@@ -37,9 +37,9 @@ func TestSetInvokePromptTexts_AnthropicMasksOnlyCheckedText(t *testing.T) {
 
 	before, ok := extractInvokePromptTexts(backend, body)
 	require.True(t, ok)
-	require.Len(t, before, 3)
+	require.Len(t, before, 4)
 
-	masked := []string{"sys {EMAIL}", "hi {EMAIL}", "again {EMAIL}"}
+	masked := []string{"sys {EMAIL}", "hi {EMAIL}", "reply {EMAIL}", "again {EMAIL}"}
 	got, err := setInvokePromptTexts(backend, body, masked)
 	require.NoError(t, err)
 
@@ -48,10 +48,10 @@ func TestSetInvokePromptTexts_AnthropicMasksOnlyCheckedText(t *testing.T) {
 	assert.Equal(t, masked, after)
 	s := string(got)
 	for _, kept := range []string{`"top_k":5`, `"user_id":"u1"`, `"anthropic_version":"bedrock-2023-05-31"`,
-		`"cache_control":{"type":"ephemeral"}`, `"data":"AA=="`, `"reply carol@example.com"`} {
+		`"cache_control":{"type":"ephemeral"}`, `"data":"AA=="`} {
 		assert.Contains(t, s, kept)
 	}
-	for _, gone := range []string{"bob@example.com", "alice@example.com", "dave@example.com"} {
+	for _, gone := range []string{"bob@example.com", "alice@example.com", "carol@example.com", "dave@example.com"} {
 		assert.NotContains(t, s, gone)
 	}
 }

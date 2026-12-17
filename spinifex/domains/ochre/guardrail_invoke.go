@@ -71,7 +71,8 @@ func setLlamaCompletionText(body []byte, text string) ([]byte, error) {
 }
 
 // extractAnthropicPromptTexts parses a Bedrock-native Anthropic InvokeModel body
-// into its INPUT-checkable text: the system prompt plus each user message's text.
+// into its INPUT-checkable text: the system prompt plus each message's text,
+// assistant history included.
 func extractAnthropicPromptTexts(body []byte) ([]string, bool) {
 	var req anthropicRequest
 	if json.Unmarshal(body, &req) != nil {
@@ -82,9 +83,6 @@ func extractAnthropicPromptTexts(body []byte) ([]string, bool) {
 		texts = append(texts, req.System)
 	}
 	for _, m := range req.Messages {
-		if m.Role != "user" {
-			continue
-		}
 		for _, c := range m.Content {
 			if c.Type == "text" && c.Text != "" {
 				texts = append(texts, c.Text)
@@ -242,7 +240,7 @@ func setLlamaPromptText(body []byte, texts []string) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-// setAnthropicPromptTexts replaces the system prompt and the user text blocks
+// setAnthropicPromptTexts replaces the system prompt and the message text blocks
 // extractAnthropicPromptTexts reads, keeping unmodelled request and block fields.
 func setAnthropicPromptTexts(body []byte, texts []string) ([]byte, error) {
 	errMismatch := errors.New(awserrors.ErrorInternalError)
@@ -278,10 +276,6 @@ func setAnthropicPromptTexts(body []byte, texts []string) ([]byte, error) {
 		}
 	}
 	for _, m := range messages {
-		var role string
-		if json.Unmarshal(m["role"], &role) != nil || role != "user" {
-			continue
-		}
 		var blocks []map[string]json.RawMessage
 		if err := json.Unmarshal(m["content"], &blocks); err != nil {
 			return nil, err

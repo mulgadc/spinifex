@@ -34,7 +34,26 @@ var builtinPIIPatterns = []piiPattern{
 	{bedrock.GuardrailPiiEntityTypeIpAddress, regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b|\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b`)},
 	{bedrock.GuardrailPiiEntityTypeUrl, regexp.MustCompile(`\bhttps?://[^\s<>"]+`)},
 	{bedrock.GuardrailPiiEntityTypeAwsAccessKey, regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
-	{bedrock.GuardrailPiiEntityTypeAwsSecretKey, regexp.MustCompile(`\b[A-Za-z0-9+/]{40}\b`)},
+	{bedrock.GuardrailPiiEntityTypeAwsSecretKey, regexp.MustCompile(`(?:^|[^A-Za-z0-9+/])([A-Za-z0-9+/]{40})(?:$|[^A-Za-z0-9+/])`)},
+}
+
+// findPII returns the byte ranges a builtin detector matches in text. A
+// detector with a capture group matches only the group; the next search
+// starts at the group's end, so a trailing edge can lead the next match.
+func findPII(re *regexp.Regexp, text string) [][]int {
+	if re.NumSubexp() == 0 {
+		return re.FindAllStringIndex(text, -1)
+	}
+	var locs [][]int
+	for pos := 0; pos < len(text); {
+		m := re.FindStringSubmatchIndex(text[pos:])
+		if m == nil {
+			break
+		}
+		locs = append(locs, []int{pos + m[2], pos + m[3]})
+		pos += m[3]
+	}
+	return locs
 }
 
 // builtinPIIPattern looks up the detector regex for an AWS PII entity type,
@@ -142,13 +161,13 @@ func assessSensitiveInformationPolicy(cfg *bedrock.GuardrailSensitiveInformation
 			respAction = bedrockruntime.GuardrailSensitiveInformationPolicyActionBlocked
 		}
 		for _, t := range texts {
-			for _, match := range pattern.FindAllString(t, -1) {
+			for _, loc := range findPII(pattern, t) {
 				if respAction == bedrockruntime.GuardrailSensitiveInformationPolicyActionBlocked {
 					blocked = true
 				}
 				piiEntities = append(piiEntities, &bedrockruntime.GuardrailPiiEntityFilter{
 					Action: aws.String(respAction),
-					Match:  aws.String(match),
+					Match:  aws.String(t[loc[0]:loc[1]]),
 					Type:   aws.String(entityType),
 				})
 			}
@@ -189,7 +208,7 @@ func assessSensitiveInformationPolicy(cfg *bedrock.GuardrailSensitiveInformation
 // maskRule is one ANONYMIZE-configured detector and the placeholder that
 // replaces its matches.
 type maskRule struct {
-	pattern     *regexp.Regexp
+	find        func(text string) [][]int
 	placeholder string
 }
 
@@ -208,7 +227,8 @@ func anonymizeRules(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig) []ma
 			continue
 		}
 		if pattern := builtinPIIPattern(aws.StringValue(e.Type)); pattern != nil {
-			rules = append(rules, maskRule{pattern, fmt.Sprintf("{%s}", aws.StringValue(e.Type))})
+			find := func(text string) [][]int { return findPII(pattern, text) }
+			rules = append(rules, maskRule{find, fmt.Sprintf("{%s}", aws.StringValue(e.Type))})
 		}
 	}
 	for _, r := range cfg.RegexesConfig {
@@ -216,7 +236,8 @@ func anonymizeRules(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig) []ma
 			continue
 		}
 		if re, err := regexp.Compile(aws.StringValue(r.Pattern)); err == nil {
-			rules = append(rules, maskRule{re, fmt.Sprintf("{%s}", aws.StringValue(r.Name))})
+			find := func(text string) [][]int { return re.FindAllStringIndex(text, -1) }
+			rules = append(rules, maskRule{find, fmt.Sprintf("{%s}", aws.StringValue(r.Name))})
 		}
 	}
 	return rules
@@ -228,7 +249,7 @@ func anonymizeRules(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig) []ma
 func maskText(rules []maskRule, text string) string {
 	var spans []maskSpan
 	for i, rule := range rules {
-		for _, loc := range rule.pattern.FindAllStringIndex(text, -1) {
+		for _, loc := range rule.find(text) {
 			if loc[1] > loc[0] {
 				spans = append(spans, maskSpan{loc[0], loc[1], i})
 			}

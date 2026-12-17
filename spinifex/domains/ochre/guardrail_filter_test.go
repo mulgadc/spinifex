@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -240,6 +241,37 @@ func TestApplyGuardrailPolicies_AnonymizeMasksUnionOfOverlappingMatches(t *testi
 			assert.Equal(t, bedrockruntime.GuardrailActionNone, action)
 			assert.Equal(t, []string{tc.want, "nothing here"}, outputs)
 			require.NotNil(t, assessments[0].SensitiveInformationPolicy)
+		})
+	}
+}
+
+// A secret key may start or end with "/" or "+". The edge characters around
+// it stay in the text, and keys separated by one character both match.
+func TestApplyGuardrailPolicies_AwsSecretKeyEdges(t *testing.T) {
+	secret := &bedrock.GuardrailPiiEntityConfig{Type: aws.String(bedrock.GuardrailPiiEntityTypeAwsSecretKey), Action: aws.String(bedrock.GuardrailSensitiveInformationActionAnonymize)}
+	view := sensitiveView([]*bedrock.GuardrailPiiEntityConfig{secret})
+	body := strings.Repeat("a", 38)
+
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"ends with slash", "key " + body + "b/ end", "key {AWS_SECRET_KEY} end"},
+		{"ends with plus", "key " + body + "b+", "key {AWS_SECRET_KEY}"},
+		{"starts with slash", "(/" + body + "b)", "({AWS_SECRET_KEY})"},
+		{"starts with plus", "+" + body + "b.", "{AWS_SECRET_KEY}."},
+		{"two keys one separator", "/" + body + "b," + body + "b+", "{AWS_SECRET_KEY},{AWS_SECRET_KEY}"},
+		{"part of a longer run", "x" + body + "b/", "x" + body + "b/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, assessments, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{tc.text}, bedrockruntime.GuardrailContentSourceInput)
+			require.NoError(t, err)
+			assert.Equal(t, []string{tc.want}, outputs)
+			for _, e := range assessments[0].SensitiveInformationPolicy.PiiEntities {
+				assert.Len(t, aws.StringValue(e.Match), 40, "the assessment names the key, not its edges")
+			}
 		})
 	}
 }

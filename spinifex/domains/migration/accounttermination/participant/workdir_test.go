@@ -162,3 +162,28 @@ func TestARetireRemovesNothingOutsideTheMigrationDirectories(t *testing.T) {
 	assert.DirExists(t, dir)
 	assert.DirExists(t, stray)
 }
+
+// stuckDir never finishes a read until its context ends.
+type stuckDir struct{}
+
+func (stuckDir) WorkDirPresent(ctx context.Context, _ string) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+func (stuckDir) RetireWorkDir(ctx context.Context, _, _ string, _ uint64) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A gateway whose read hangs answers failed inside the requester's wait, so
+// the requester reads a failure and not silence.
+func TestAHungGatewayAnswersBeforeTheRequesterGivesUp(t *testing.T) {
+	_, nc, _ := testutil.StartTestJetStream(t)
+	stop, err := ServeWorkDir(nc, migrationv1.RoleGateway, "gw-a", stuckDir{})
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	_, err = (&WorkDirs{NC: nc, Gateways: []string{"gw-a"}}).WorkDirPresent(t.Context(), account)
+	require.ErrorIs(t, err, ErrWorkDirUnanswered)
+	assert.Contains(t, err.Error(), "cannot read its work directory")
+}

@@ -29,6 +29,13 @@ const (
 	workDirGrace       = 150 * time.Millisecond
 )
 
+// A gateway's answer bounds stay below the requester's waits, so a slow
+// answer arrives as a failure and not as silence.
+const (
+	workDirPresentAnswer = 2 * time.Second
+	workDirRetireAnswer  = 8 * time.Second
+)
+
 // ErrWorkDirUnanswered is a work-directory fan-out without exactly one valid
 // answer from each owner.
 var ErrWorkDirUnanswered = errors.New("a work-directory owner did not answer")
@@ -188,7 +195,11 @@ func ServeWorkDir(nc *nats.Conn, role, node string, local run.WorkDirOwners) (fu
 			if json.Unmarshal(msg.Data, &req) != nil || req.Node != node || req.Role != role {
 				return
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), workDirRetireWait)
+			bound := workDirPresentAnswer
+			if action == migrationv1.WorkDirActionRetire {
+				bound = workDirRetireAnswer
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), bound)
 			defer cancel()
 			reply := answerWorkDir(ctx, local, action, req)
 			reply.Node, reply.Role, reply.AccountID, reply.CorrelationRef = node, role, req.AccountID, req.CorrelationRef

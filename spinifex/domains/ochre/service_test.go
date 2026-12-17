@@ -228,6 +228,9 @@ func TestEnsure_DefiniteRefusalKeepsServingENI(t *testing.T) {
 	assert.Empty(t, h.launcher.terminations(), "no VM started, so none is terminated")
 	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
 	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, h.volumes.deleted, "the unused volumes are released")
+	assert.Nil(t, got.PendingENI, "fixture: the refusal came after the inventory was staged")
+	assert.Empty(t, got.Members, "the claim no longer names the released volumes")
+	assert.Empty(t, got.WeightsVolumeID, "the claim no longer names the released primary volume")
 }
 
 // afterLaunchLauncher runs after once a fake launch has started its VM.

@@ -19,13 +19,46 @@ var ErrInvalidVIPRequest = errors.New("invalid load balancer address request")
 // itself, so no single reservation can be chosen from it.
 var ErrIPAMInconsistent = errors.New("IPAM row inconsistent")
 
+// ErrVIPInUse means the requested load balancer address is already allocated
+// to another owner in the subnet.
+var ErrVIPInUse = errors.New("load balancer address already in use")
+
+// ErrVIPTokenHoldsOther means the mapping token already holds a different
+// address than the one requested.
+var ErrVIPTokenHoldsOther = errors.New("mapping already holds a different address")
+
+// ErrVIPNotUsable means the requested address is not a valid, usable address
+// of the subnet.
+var ErrVIPNotUsable = errors.New("requested load balancer address is not usable")
+
 // ReserveVIP returns the private load balancer address held by token in the
 // subnet, reserving the next free one if it holds none. The leader's row
 // decides; an unknown write result is an error the next call recovers from.
 func (m *IPAM) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.reserveVIP(ctx, subnetId, cidrBlock, token, "")
+}
+
+// ReserveVIPAt reserves the named address for token. It returns the address
+// when token already holds it, and ErrVIPTokenHoldsOther when token holds
+// another. An address that is not usable in the subnet is ErrVIPNotUsable and
+// one held by another owner is ErrVIPInUse.
+func (m *IPAM) ReserveVIPAt(ctx context.Context, subnetId, cidrBlock, token, requested string) (string, error) {
+	if requested == "" {
+		return "", fmt.Errorf("%w: empty address", ErrVIPNotUsable)
+	}
+	return m.reserveVIP(ctx, subnetId, cidrBlock, token, requested)
+}
+
+func (m *IPAM) reserveVIP(ctx context.Context, subnetId, cidrBlock, token, requested string) (string, error) {
 	prefix, err := vipRequestPrefix(subnetId, cidrBlock, token)
 	if err != nil {
 		return "", err
+	}
+	if requested != "" {
+		addr, perr := netip.ParseAddr(requested)
+		if perr != nil || !addr.Is4() || addr.String() != requested || !isClaimableAddr(prefix, addr) {
+			return "", fmt.Errorf("%w: %q in subnet %s", ErrVIPNotUsable, requested, prefix)
+		}
 	}
 	for range ipamCASAttempts {
 		record, rev, err := m.leaderGet(ctx, subnetId)
@@ -39,13 +72,23 @@ func (m *IPAM) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string
 			return "", err
 		}
 		held, err := vipHeldBy(record, prefix, token)
-		if err != nil || held != "" {
-			return held, err
-		}
-
-		next, err := m.nextAvailableIP(record)
 		if err != nil {
 			return "", err
+		}
+		if held != "" && (requested == "" || held == requested) {
+			return held, nil
+		}
+		if held != "" {
+			return "", fmt.Errorf("%w: mapping %s holds %s, not %s", ErrVIPTokenHoldsOther, token, held, requested)
+		}
+
+		next := requested
+		if requested == "" {
+			if next, err = m.nextAvailableIP(record); err != nil {
+				return "", err
+			}
+		} else if slices.ContainsFunc(record.Allocated, func(e IPEntry) bool { return e.IP == requested }) {
+			return "", fmt.Errorf("%w: %s in subnet %s", ErrVIPInUse, requested, record.SubnetId)
 		}
 		record.Allocated = append(record.Allocated, IPEntry{IP: next, Purpose: PurposeLBVIP, OwnerID: token})
 		if rev == 0 {
@@ -212,4 +255,10 @@ func (m *IPAM) LookupVIP(ctx context.Context, subnetId, cidrBlock, token string)
 		return "", err
 	}
 	return vipHeldBy(record, prefix, token)
+}
+
+// ReserveVIP reserves, or recovers, the private load balancer address of token
+// in the subnet.
+func (s *VPCServiceImpl) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.ReserveVIP(ctx, subnetId, cidrBlock, token)
 }

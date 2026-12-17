@@ -73,6 +73,11 @@ func newNLBEnv(t *testing.T) *nlbEnv {
 			ExternalIDs: map[string]string{ovn.ExternalIDVPCID: sw.vpc, ovn.ExternalIDSubnetID: sw.name},
 		})
 		require.NoError(t, err)
+		require.NoError(t, cli.CreateLogicalSwitchPort(t.Context(), sw.name, &nbdb.LogicalSwitchPort{
+			Name: "rtr-port-" + sw.name, Type: "router", Addresses: []string{"router"},
+			Options:     map[string]string{"router-port": "rtr-" + sw.name},
+			ExternalIDs: map[string]string{ovn.ExternalIDSubnetID: sw.name},
+		}))
 	}
 	_, _, js := testutil.StartTestJetStream(t)
 	e := &nlbEnv{cli: cli, count: &countingOVN{nlbOVN: cli, applied: map[string]int{}}, js: js}

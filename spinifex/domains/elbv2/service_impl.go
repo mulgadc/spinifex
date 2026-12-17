@@ -3812,6 +3812,7 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 		}
 	}
 
+	vipBySubnet := s.ovnVIPsBySubnet(ctx, r)
 	for _, az := range r.AvailZones {
 		sdkAZ := &elbv2.AvailabilityZone{
 			ZoneName: aws.String(az.ZoneName),
@@ -3820,6 +3821,11 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 		if privateIP, ok := privateIPBySubnet[az.SubnetId]; ok && privateIP != "" {
 			sdkAZ.LoadBalancerAddresses = append(sdkAZ.LoadBalancerAddresses, &elbv2.LoadBalancerAddress{
 				PrivateIPv4Address: aws.String(privateIP),
+			})
+		}
+		if vip := vipBySubnet[az.SubnetId]; vip != "" {
+			sdkAZ.LoadBalancerAddresses = append(sdkAZ.LoadBalancerAddresses, &elbv2.LoadBalancerAddress{
+				PrivateIPv4Address: aws.String(vip),
 			})
 		}
 		if az.PublicIP != "" {
@@ -3831,6 +3837,34 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 	}
 
 	return lb
+}
+
+// ovnVIPsBySubnet returns the private address of each mapping of an OVN load
+// balancer, from its stored intent. It is empty for any other load balancer and
+// while no intent or address exists.
+func (s *ELBv2ServiceImpl) ovnVIPsBySubnet(ctx context.Context, r *LoadBalancerRecord) map[string]string {
+	if r.Realization != RealizationOVN || r.Type != LoadBalancerTypeNetwork || s.store == nil || s.store.intentKV == nil {
+		return nil
+	}
+	entry, err := s.store.intentGet(ctx, r.LoadBalancerID)
+	if err != nil {
+		if !errors.Is(err, jetstream.ErrKeyNotFound) {
+			slog.DebugContext(ctx, "lbRecordToSDK: failed to read NLB intent; addresses omitted", "lbArn", r.LoadBalancerArn, "err", err)
+		}
+		return nil
+	}
+	intent, err := networkv1.DecodeNLBIntent(entry.Value())
+	if err != nil {
+		slog.DebugContext(ctx, "lbRecordToSDK: stored NLB intent unreadable; addresses omitted", "lbArn", r.LoadBalancerArn, "err", err)
+		return nil
+	}
+	out := make(map[string]string, len(intent.Mappings))
+	for _, m := range intent.Mappings {
+		if m.PrivateVIP != "" {
+			out[m.SubnetID] = m.PrivateVIP
+		}
+	}
+	return out
 }
 
 // targetGroupLoadBalancers maps each target group ARN to the live load

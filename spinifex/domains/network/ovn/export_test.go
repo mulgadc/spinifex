@@ -120,3 +120,28 @@ func ReplaceLoadBalancer(ctx context.Context, t interface{ Fatalf(string, ...any
 		t.Fatalf("replace load balancer %s: %v", lb.Name, err)
 	}
 }
+
+// PortOptions returns the options of the named switch port.
+func PortOptions(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, name string) map[string]string {
+	lsp, err := c.GetLogicalSwitchPort(ctx, name)
+	if err != nil {
+		t.Fatalf("get port %s: %v", name, err)
+	}
+	return lsp.Options
+}
+
+// SetPortOptions replaces the whole options of the named switch port.
+func SetPortOptions(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, name string, options map[string]string) {
+	lsp, err := c.GetLogicalSwitchPort(ctx, name)
+	if err != nil {
+		t.Fatalf("get port %s: %v", name, err)
+	}
+	lsp.Options = options
+	ops, err := c.client.Where(lsp).Update(lsp, &lsp.Options)
+	if err == nil {
+		err = c.transactOps(ctx, ops)
+	}
+	if err != nil {
+		t.Fatalf("set options of %s: %v", name, err)
+	}
+}

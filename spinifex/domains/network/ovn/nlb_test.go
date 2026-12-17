@@ -49,6 +49,28 @@ func nlbMapping(vip string, ls ...networkv1.NLBListener) networkv1.NLBMapping {
 	return networkv1.NLBMapping{SubnetID: "subnet-1", PrivateVIP: vip, Listeners: ls}
 }
 
+// nlbRouterPort adds the router-type port that topology gives a subnet switch.
+func nlbRouterPort(t *testing.T, cli *ovn.LiveClient, switchName, subnetID string) {
+	t.Helper()
+	lsp := &nbdb.LogicalSwitchPort{
+		Name: topology.SubnetSwitchRouterPort(subnetID), Type: "router", Addresses: []string{"router"},
+		Options:     map[string]string{"router-port": "rtr-" + subnetID},
+		ExternalIDs: map[string]string{ovn.ExternalIDSubnetID: subnetID},
+	}
+	require.NoError(t, cli.CreateLogicalSwitchPort(t.Context(), switchName, lsp))
+}
+
+// nlbExtPort adds a router-type port on the shared external switch.
+func nlbExtPort(t *testing.T, cli *ovn.LiveClient) {
+	t.Helper()
+	lsp := &nbdb.LogicalSwitchPort{Name: "ext-rtr-port", Type: "router", Addresses: []string{"router"}, Options: map[string]string{"router-port": "ext-rtr"}}
+	require.NoError(t, cli.CreateLogicalSwitchPort(t.Context(), "ext-shared", lsp))
+}
+
+func nlbMappingIn(subnet, vip string, ls ...networkv1.NLBListener) networkv1.NLBMapping {
+	return networkv1.NLBMapping{SubnetID: subnet, PrivateVIP: vip, Listeners: ls}
+}
+
 // nlbVPCSetup makes two subnet switches of the VPC, a switch of another VPC,
 // the shared external switch and a router.
 func nlbVPCSetup(t *testing.T) *ovn.LiveClient {
@@ -57,6 +79,10 @@ func nlbVPCSetup(t *testing.T) *ovn.LiveClient {
 	nlbSwitch(t, cli, "subnet-2", nlbVPC, "subnet-2")
 	nlbSwitch(t, cli, "subnet-other", "vpc-bbbb", "subnet-other")
 	nlbSwitch(t, cli, "ext-shared", "", "")
+	for _, sn := range []string{"subnet-1", "subnet-2", "subnet-other"} {
+		nlbRouterPort(t, cli, sn, sn)
+	}
+	nlbExtPort(t, cli)
 	_, _, err := cli.EnsureLogicalRouter(ctx, &nbdb.LogicalRouter{Name: "vpc-" + nlbVPC})
 	require.NoError(t, err)
 	return cli
@@ -71,7 +97,7 @@ func TestADR0020S7_InternalRowsJoinTheVPCGroupOnEverySwitchAndNotTheRouter(t *te
 
 	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
 	require.NoError(t, err)
-	assert.Equal(t, ovn.NLBApplyResult{Created: 1, Switches: 2}, res)
+	assert.Equal(t, ovn.NLBApplyResult{Created: 1, Switches: 2, ARPPorts: 1}, res)
 
 	st := ovn.ReadNLBState(ctx, t, cli)
 	g := ovn.NLBGroupName(nlbVPC)
@@ -330,4 +356,157 @@ func TestReadNLBApplied_ReportsOnlyIntentsWhoseRowsMatch(t *testing.T) {
 	owners, err := cli.NLBOwnersByVPC(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, map[string][]string{nlbVPC: {"nlb-1"}}, owners)
+}
+
+func arpOf(t *testing.T, cli *ovn.LiveClient, subnet string) (string, bool) {
+	t.Helper()
+	v, ok := ovn.PortOptions(t.Context(), t, cli, topology.SubnetSwitchRouterPort(subnet))["arp_proxy"]
+	return v, ok
+}
+
+// Verifies: ADR-0020:S7
+// OVN answers ARP for the sorted VIPs of each subnet, on that subnet's router port only.
+func TestADR0020S7_VIPsAreARPAnsweredOnTheirSubnetRouterPort(t *testing.T) {
+	cli := nlbVPCSetup(t)
+	ctx := t.Context()
+	intents := []networkv1.NLBIntent{
+		nlbIntent("nlb-1", 1,
+			nlbMappingIn("subnet-1", "10.0.1.20", nlbListener("tcp", 80, false, "10.0.1.5")),
+			nlbMappingIn("subnet-2", "10.0.2.9", nlbListener("tcp", 80, false, "10.0.2.5"))),
+		nlbIntent("nlb-2", 1, nlbMappingIn("subnet-1", "10.0.1.10", nlbListener("udp", 53, false, "10.0.1.6"))),
+	}
+	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.ARPPorts)
+
+	v, ok := arpOf(t, cli, "subnet-1")
+	assert.True(t, ok)
+	assert.Equal(t, "10.0.1.10 10.0.1.20", v)
+	v, _ = arpOf(t, cli, "subnet-2")
+	assert.Equal(t, "10.0.2.9", v)
+	_, ok = arpOf(t, cli, "subnet-other")
+	assert.False(t, ok, "another VPC is untouched")
+	assert.Equal(t, map[string]string{"router-port": "ext-rtr"}, ovn.PortOptions(ctx, t, cli, "ext-rtr-port"))
+	assert.Equal(t, "rtr-subnet-1", ovn.PortOptions(ctx, t, cli, topology.SubnetSwitchRouterPort("subnet-1"))["router-port"], "the router-port option survives")
+
+	again, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+	assert.Equal(t, ovn.NLBApplyResult{}, again, "a second apply changes nothing")
+}
+
+// Verifies: ADR-0020:S7
+// The answer key goes when the last VIP of a subnet goes, and other options stay.
+func TestADR0020S7_ARPAnswerIsRemovedWithTheLastVIP(t *testing.T) {
+	cli := nlbVPCSetup(t)
+	ctx := t.Context()
+	in := nlbIntent("nlb-1", 1,
+		nlbMappingIn("subnet-1", "10.0.1.20", nlbListener("tcp", 80, false, "10.0.1.5")),
+		nlbMappingIn("subnet-2", "10.0.2.9", nlbListener("tcp", 80, false, "10.0.2.5")))
+	_, err := cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+
+	in.Generation = 2
+	in.Mappings = in.Mappings[:1]
+	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ARPPorts)
+	_, ok := arpOf(t, cli, "subnet-2")
+	assert.False(t, ok)
+	assert.Equal(t, map[string]string{"router-port": "rtr-subnet-2"}, ovn.PortOptions(ctx, t, cli, topology.SubnetSwitchRouterPort("subnet-2")))
+
+	_, err = cli.ApplyNLBIntents(ctx, nlbVPC, nil)
+	require.NoError(t, err)
+	_, ok = arpOf(t, cli, "subnet-1")
+	assert.False(t, ok, "no NLB left in the VPC")
+	assert.Equal(t, map[string]string{"router-port": "rtr-subnet-1"}, ovn.PortOptions(ctx, t, cli, topology.SubnetSwitchRouterPort("subnet-1")))
+}
+
+// Verifies: ADR-0020:S7
+// A topology re-apply keeps the VIP ARP answer.
+func TestADR0020S7_TopologyReapplyKeepsTheVIPARPAnswer(t *testing.T) {
+	cli, ctx := liveClient(t)
+	mgr := topology.NewLiveManager(cli)
+	spec := topology.SubnetSpec{SubnetID: "subnet-1", VPCID: nlbVPC, CIDR: netipPrefix("10.0.1.0/24")}
+	vpc := topology.VPCSpec{VPCID: nlbVPC, CIDR: netipPrefix("10.0.0.0/16")}
+	require.NoError(t, mgr.EnsureVPC(ctx, vpc))
+	require.NoError(t, mgr.EnsureSubnet(ctx, spec))
+	intents := []networkv1.NLBIntent{nlbIntent("nlb-1", 1, nlbMapping("10.0.1.10", nlbListener("tcp", 80, false, "10.0.1.5")))}
+	_, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+	v, _ := arpOf(t, cli, "subnet-1")
+	require.Equal(t, "10.0.1.10", v)
+
+	require.NoError(t, mgr.EnsureVPC(ctx, vpc))
+	require.NoError(t, mgr.EnsureSubnet(ctx, spec))
+	v, ok := arpOf(t, cli, "subnet-1")
+	assert.True(t, ok)
+	assert.Equal(t, "10.0.1.10", v)
+	assert.Equal(t, "rtr-subnet-1", ovn.PortOptions(ctx, t, cli, topology.SubnetSwitchRouterPort("subnet-1"))["router-port"])
+}
+
+// Verifies: ADR-0020:S7
+// A subnet that is deleted and made again gets its ARP answer back at the next apply.
+func TestADR0020S7_RecreatedSubnetRouterPortGetsTheARPAnswerBack(t *testing.T) {
+	cli, ctx := liveClient(t)
+	mgr := topology.NewLiveManager(cli)
+	spec := topology.SubnetSpec{SubnetID: "subnet-1", VPCID: nlbVPC, CIDR: netipPrefix("10.0.1.0/24")}
+	require.NoError(t, mgr.EnsureVPC(ctx, topology.VPCSpec{VPCID: nlbVPC, CIDR: netipPrefix("10.0.0.0/16")}))
+	require.NoError(t, mgr.EnsureSubnet(ctx, spec))
+	intents := []networkv1.NLBIntent{nlbIntent("nlb-1", 1, nlbMapping("10.0.1.10", nlbListener("tcp", 80, false, "10.0.1.5")))}
+	_, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+
+	require.NoError(t, mgr.DeleteSubnet(ctx, spec))
+	require.NoError(t, mgr.EnsureSubnet(ctx, spec))
+	_, ok := arpOf(t, cli, "subnet-1")
+	require.False(t, ok, "a new port starts without the key")
+	applied, err := cli.ReadNLBApplied(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+	assert.Empty(t, applied, "not applied until the answer is back")
+
+	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ARPPorts)
+	v, _ := arpOf(t, cli, "subnet-1")
+	assert.Equal(t, "10.0.1.10", v)
+}
+
+// Verifies: ADR-0020:S7
+// An NLB counts as applied only while its VIP is in the ARP answer.
+func TestADR0020S7_ReadBackNeedsTheVIPInTheARPAnswer(t *testing.T) {
+	cli := nlbVPCSetup(t)
+	ctx := t.Context()
+	in := nlbIntent("nlb-1", 3, nlbMapping("10.0.1.10", nlbListener("tcp", 80, false, "10.0.1.5")))
+	intents := []networkv1.NLBIntent{in}
+	_, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+	port := topology.SubnetSwitchRouterPort("subnet-1")
+
+	read := func() map[string]uint64 {
+		got, err := cli.ReadNLBApplied(ctx, nlbVPC, intents)
+		require.NoError(t, err)
+		return got
+	}
+	require.Eventually(t, func() bool { return read()["nlb-1"] == 3 }, 5*time.Second, 10*time.Millisecond)
+
+	ovn.SetPortOptions(ctx, t, cli, port, map[string]string{"router-port": "rtr-subnet-1", "arp_proxy": "10.0.1.99"})
+	require.Eventually(t, func() bool { return len(read()) == 0 }, 5*time.Second, 10*time.Millisecond)
+
+	ovn.SetPortOptions(ctx, t, cli, port, map[string]string{"router-port": "rtr-subnet-1"})
+	require.Eventually(t, func() bool { return len(read()) == 0 }, 5*time.Second, 10*time.Millisecond)
+	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ARPPorts)
+	require.Eventually(t, func() bool { return read()["nlb-1"] == 3 }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestApplyNLBIntents_ARPAnswerLeavesForeignOptionsAndDriftedKeyIsFixed(t *testing.T) {
+	cli := nlbVPCSetup(t)
+	ctx := t.Context()
+	port := topology.SubnetSwitchRouterPort("subnet-1")
+	ovn.SetPortOptions(ctx, t, cli, port, map[string]string{"router-port": "rtr-subnet-1", "arp_proxy": "10.0.1.99", "nat-addresses": "router"})
+	intents := []networkv1.NLBIntent{nlbIntent("nlb-1", 1, nlbMapping("10.0.1.10", nlbListener("tcp", 80, false, "10.0.1.5")))}
+	_, err := cli.ApplyNLBIntents(t.Context(), nlbVPC, intents)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"router-port": "rtr-subnet-1", "arp_proxy": "10.0.1.10", "nat-addresses": "router"}, ovn.PortOptions(ctx, t, cli, port))
 }

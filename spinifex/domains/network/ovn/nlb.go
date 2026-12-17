@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"slices"
@@ -22,6 +23,7 @@ type NLBApplyResult struct {
 	Updated  int
 	Pruned   int
 	Switches int // switches that gained or lost the group
+	ARPPorts int // router ports whose arp_proxy answer changed
 }
 
 // NLBGroupName is the name of the load balancer group of one VPC.
@@ -66,6 +68,10 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 	var switches []nbdb.LogicalSwitch
 	if err := c.client.List(ctx, &switches); err != nil {
 		return res, fmt.Errorf("list logical switches: %w", err)
+	}
+	subnetPorts, err := c.subnetRouterPorts(ctx, vpcID, switches)
+	if err != nil {
+		return res, err
 	}
 
 	byName := make(map[string][]*nbdb.LoadBalancer)
@@ -217,7 +223,13 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 		}
 	}
 
-	ops = slices.Concat(inserts, updates, groupOps, switchOps, pruneOps, groupDeleteOps)
+	arpOps, arpChanged, err := arpProxyOps(c, subnetPorts, nlbARPAnswers(vpcID, intents))
+	if err != nil {
+		return res, err
+	}
+	res.ARPPorts = arpChanged
+
+	ops = slices.Concat(inserts, updates, groupOps, switchOps, arpOps, pruneOps, groupDeleteOps)
 	if len(ops) == 0 {
 		return res, nil
 	}
@@ -225,6 +237,116 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 		return NLBApplyResult{}, fmt.Errorf("apply NLB intents of %s transact: %w", vpcID, err)
 	}
 	return res, nil
+}
+
+// arpProxyKey is the option of a router-type switch port that makes OVN answer
+// ARP for addresses behind the router port. The NLB writer owns the whole key.
+const arpProxyKey = "arp_proxy"
+
+// subnetRouterPorts returns the router-type switch port of each subnet switch
+// of the VPC, by subnet ID. It is the one router port of the switch that carries
+// the subnet ID. A subnet without exactly one such port is left out.
+func (c *LiveClient) subnetRouterPorts(ctx context.Context, vpcID string, switches []nbdb.LogicalSwitch) (map[string]*nbdb.LogicalSwitchPort, error) {
+	var ports []nbdb.LogicalSwitchPort
+	if err := c.client.List(ctx, &ports); err != nil {
+		return nil, fmt.Errorf("list logical switch ports: %w", err)
+	}
+	byUUID := make(map[string]*nbdb.LogicalSwitchPort, len(ports))
+	for i := range ports {
+		byUUID[ports[i].UUID] = &ports[i]
+	}
+	out := make(map[string]*nbdb.LogicalSwitchPort)
+	for i := range switches {
+		ls := &switches[i]
+		if !isVPCSubnetSwitch(ls, vpcID) {
+			continue
+		}
+		subnetID := ls.ExternalIDs[ExternalIDSubnetID]
+		var found []*nbdb.LogicalSwitchPort
+		for _, u := range ls.Ports {
+			if p := byUUID[u]; p != nil && p.Type == "router" && p.ExternalIDs[ExternalIDSubnetID] == subnetID {
+				found = append(found, p)
+			}
+		}
+		if len(found) != 1 {
+			slog.Debug("NLB ARP answer skipped: no single subnet router port", "subnet", subnetID, "ports", len(found))
+			continue
+		}
+		out[subnetID] = found[0]
+	}
+	return out, nil
+}
+
+// servesVIP reports whether the mapping produces an OVN row for its VIP.
+func servesVIP(m networkv1.NLBMapping) bool {
+	return m.PrivateVIP != "" && slices.ContainsFunc(m.Listeners, func(l networkv1.NLBListener) bool { return len(l.Backends) > 0 })
+}
+
+// nlbARPAnswers lists the VIPs of each subnet that OVN must answer ARP for,
+// sorted and without repeats.
+func nlbARPAnswers(vpcID string, intents []networkv1.NLBIntent) map[string][]string {
+	out := make(map[string][]string)
+	for _, in := range intents {
+		if in.VpcID != vpcID {
+			continue
+		}
+		for _, m := range in.Mappings {
+			if servesVIP(m) {
+				out[m.SubnetID] = append(out[m.SubnetID], m.PrivateVIP)
+			}
+		}
+	}
+	for k, v := range out {
+		slices.Sort(v)
+		out[k] = slices.Compact(v)
+	}
+	return out
+}
+
+// arpProxyOps changes only the arp_proxy key of each subnet router port, and
+// only when it differs. Each change waits on the options it read, so a writer
+// that changed them meanwhile fails the transaction instead of losing a key.
+func arpProxyOps(c *LiveClient, ports map[string]*nbdb.LogicalSwitchPort, answers map[string][]string) (ops []ovsdb.Operation, changed int, err error) {
+	for _, subnetID := range slices.Sorted(maps.Keys(ports)) {
+		p := ports[subnetID]
+		want := strings.Join(answers[subnetID], " ")
+		cur, has := p.Options[arpProxyKey]
+		if (!has && want == "") || (has && cur == want) {
+			continue
+		}
+		options := p.Options
+		if options == nil {
+			options = map[string]string{}
+		}
+		current, err := ovsdb.NewOvsMap(options)
+		if err != nil {
+			return nil, 0, fmt.Errorf("encode options of %s: %w", p.Name, err)
+		}
+		wait := ensureWaitTimeoutMS
+		ops = append(ops, ovsdb.Operation{
+			Op:      ovsdb.OperationWait,
+			Table:   "Logical_Switch_Port",
+			Timeout: &wait,
+			Where:   []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: ovsdb.UUID{GoUUID: p.UUID}}},
+			Columns: []string{"options"},
+			Until:   string(ovsdb.WaitConditionEqual),
+			Rows:    []ovsdb.Row{{"options": current}},
+		})
+		var muts []model.Mutation
+		if has {
+			muts = append(muts, model.Mutation{Field: &p.Options, Mutator: ovsdb.MutateOperationDelete, Value: map[string]string{arpProxyKey: cur}})
+		}
+		if want != "" {
+			muts = append(muts, model.Mutation{Field: &p.Options, Mutator: ovsdb.MutateOperationInsert, Value: map[string]string{arpProxyKey: want}})
+		}
+		mut, err := c.client.Where(p).Mutate(p, muts...)
+		if err != nil {
+			return nil, 0, fmt.Errorf("mutate options of %s ops: %w", p.Name, err)
+		}
+		ops = append(ops, mut...)
+		changed++
+	}
+	return ops, changed, nil
 }
 
 func (c *LiveClient) groupMutation(ls *nbdb.LogicalSwitch, groupUUID string, mutator ovsdb.Mutator) ([]ovsdb.Operation, error) {
@@ -367,11 +489,22 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 			owned[id] = append(owned[id], rows[i].Name)
 		}
 	}
+	var switches []nbdb.LogicalSwitch
+	if err := c.client.List(ctx, &switches); err != nil {
+		return nil, fmt.Errorf("list logical switches: %w", err)
+	}
+	subnetPorts, err := c.subnetRouterPorts(ctx, vpcID, switches)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[string]uint64, len(intents))
 	for _, in := range intents {
-		ok := true
+		ok := arpAnswersVIPs(subnetPorts, in)
 		expected := 0
 		for name, w := range want {
+			if !ok {
+				break
+			}
 			if w.lbID != in.LoadBalancerID {
 				continue
 			}
@@ -386,4 +519,19 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 		}
 	}
 	return out, nil
+}
+
+// arpAnswersVIPs reports whether each served VIP of the intent is in the
+// arp_proxy option of its subnet router port.
+func arpAnswersVIPs(ports map[string]*nbdb.LogicalSwitchPort, in networkv1.NLBIntent) bool {
+	for _, m := range in.Mappings {
+		if !servesVIP(m) {
+			continue
+		}
+		p := ports[m.SubnetID]
+		if p == nil || !slices.Contains(strings.Fields(p.Options[arpProxyKey]), m.PrivateVIP) {
+			return false
+		}
+	}
+	return true
 }

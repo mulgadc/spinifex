@@ -47,6 +47,14 @@ type nlbSubnetLister interface {
 
 var _ nlbSubnetLister = (*ec2vpc.VPCServiceImpl)(nil)
 
+// vipReserver reserves the private address of one load balancer mapping. A
+// repeated call with the same token returns the same address.
+type vipReserver interface {
+	ReserveVIP(ctx context.Context, subnetID, cidrBlock, token string) (string, error)
+}
+
+var _ vipReserver = (*ec2vpc.VPCServiceImpl)(nil)
+
 // nlbSubnet is the part of a VPC subnet the compile needs.
 type nlbSubnet struct {
 	ID   string
@@ -202,6 +210,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 type nlbIntentReconciler struct {
 	svc     *ELBv2ServiceImpl
 	subnets nlbSubnetLister
+	vips    vipReserver
 	// confirm returns nil only while this node still holds the leader lease.
 	confirm func(ctx context.Context) error
 }
@@ -223,6 +232,7 @@ func (s *ELBv2ServiceImpl) startNLBIntentLoop(ctx context.Context, lease *kvsync
 	rec := &nlbIntentReconciler{svc: s, confirm: confirmLease(lease)}
 	if s.VPCService != nil {
 		rec.subnets = s.VPCService
+		rec.vips = s.VPCService
 	}
 	go func() {
 		ticker := time.NewTicker(nlbIntentPassInterval)
@@ -342,11 +352,35 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err != nil {
 		return err
 	}
+	if err := r.reserveVIPs(ctx, &intent, subnets); err != nil {
+		return err
+	}
 	gen, err := r.store(ctx, intent)
 	if err != nil || gen == 0 {
 		return err
 	}
 	return r.activate(ctx, lb, gen)
+}
+
+// reserveVIPs gives each mapping its private address, one per load balancer and
+// subnet. When any mapping fails, the caller keeps the stored intent.
+func (r *nlbIntentReconciler) reserveVIPs(ctx context.Context, intent *networkv1.NLBIntent, subnets []nlbSubnet) error {
+	if r.vips == nil {
+		return nil
+	}
+	for i := range intent.Mappings {
+		m := &intent.Mappings[i]
+		idx := slices.IndexFunc(subnets, func(sn nlbSubnet) bool { return sn.ID == m.SubnetID })
+		if idx < 0 {
+			return fmt.Errorf("subnet %s of the load balancer is not in VPC %s", m.SubnetID, intent.VpcID)
+		}
+		vip, err := r.vips.ReserveVIP(ctx, m.SubnetID, subnets[idx].CIDR, intent.LoadBalancerID+"/"+m.SubnetID)
+		if err != nil {
+			return fmt.Errorf("reserve address in %s: %w", m.SubnetID, err)
+		}
+		m.PrivateVIP = vip
+	}
+	return nil
 }
 
 // activate sets a provisioning load balancer active once vpcd has applied the

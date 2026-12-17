@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
 
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
@@ -449,4 +450,97 @@ func TestADR0020S10_DNSNameResolvesOnlyWhileActive(t *testing.T) {
 	_, err = e.svc.store.intentKV.Put(ctx, "lb1", data)
 	require.NoError(t, err)
 	assert.Equal(t, map[string][]string{vm.DNSName: {"10.0.0.12"}}, names(), "active with no VIP: no record")
+}
+
+type fakeVIPs struct {
+	byToken map[string]string
+	next    int
+	err     error
+	calls   []string
+}
+
+func (f *fakeVIPs) ReserveVIP(_ context.Context, subnetID, cidr, token string) (string, error) {
+	f.calls = append(f.calls, token+"@"+subnetID+" "+cidr)
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.byToken == nil {
+		f.byToken = map[string]string{}
+	}
+	if ip, ok := f.byToken[token]; ok {
+		return ip, nil
+	}
+	f.next++
+	prefix := cidr[:len(cidr)-len("0/24")]
+	f.byToken[token] = prefix + strconv.Itoa(3+f.next)
+	return f.byToken[token], nil
+}
+
+// Verifies: ADR-0020:S7
+// The intent pass gives each mapping one private address, and a second pass keeps it.
+func TestADR0020S7_IntentPassReservesOneVIPPerMapping(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	vips := &fakeVIPs{}
+	e.rec.vips = vips
+
+	e.rec.pass(ctx)
+	first, rev1, _ := e.stored(t)
+	require.Len(t, first.Mappings, 2)
+	assert.Equal(t, "10.0.1.4", first.Mappings[0].PrivateVIP)
+	assert.Equal(t, "10.0.2.5", first.Mappings[1].PrivateVIP)
+	assert.Equal(t, []string{"lb1/subnet-a@subnet-a 10.0.1.0/24", "lb1/subnet-b@subnet-b 10.0.2.0/24"}, vips.calls)
+
+	e.rec.pass(ctx)
+	second, rev2, _ := e.stored(t)
+	assert.Equal(t, first.Mappings[0].PrivateVIP, second.Mappings[0].PrivateVIP)
+	assert.Equal(t, uint64(1), second.Generation)
+	assert.Equal(t, rev1, rev2, "same addresses write no new generation")
+}
+
+func TestNLBIntentPass_VIPReserveFailureKeepsStoredIntent(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	vips := &fakeVIPs{}
+	e.rec.vips = vips
+	e.rec.pass(ctx)
+	_, rev1, _ := e.stored(t)
+
+	_, err := e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
+		tg.Targets = append(tg.Targets, intentTarget("10.0.1.8", 80))
+		return true, nil
+	})
+	require.NoError(t, err)
+	vips.err = errors.New("ipam down")
+	e.rec.pass(ctx)
+	kept, rev2, _ := e.stored(t)
+	assert.Equal(t, rev1, rev2)
+	assert.Equal(t, uint64(1), kept.Generation)
+	assert.NotEmpty(t, kept.Mappings[0].PrivateVIP, "the stored address stays")
+}
+
+func TestDescribeLoadBalancers_OVNReportsVIPAndDNSName(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	e.rec.vips = &fakeVIPs{}
+	e.rec.pass(ctx)
+
+	rec, err := e.svc.store.GetLoadBalancer(ctx, "lb1")
+	require.NoError(t, err)
+	rec.DNSName = "nlb-lb1.us-east-1.elb.spx3.net"
+	got := e.svc.lbRecordToSDK(ctx, rec)
+	assert.Equal(t, rec.DNSName, *got.DNSName)
+	addrs := map[string][]string{}
+	for _, az := range got.AvailabilityZones {
+		for _, a := range az.LoadBalancerAddresses {
+			addrs[*az.SubnetId] = append(addrs[*az.SubnetId], *a.PrivateIPv4Address)
+		}
+	}
+	assert.Equal(t, map[string][]string{"subnet-a": {"10.0.1.4"}, "subnet-b": {"10.0.2.5"}}, addrs)
+
+	vm := newTestLB("vmlb12345678", "vmlb")
+	vm.AvailZones = rec.AvailZones
+	for _, az := range e.svc.lbRecordToSDK(ctx, vm).AvailabilityZones {
+		assert.Empty(t, az.LoadBalancerAddresses, "a VM load balancer reports nothing from an intent")
+	}
 }

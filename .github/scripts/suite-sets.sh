@@ -64,7 +64,10 @@ E2E_SUITES_SINGLE="single iam cert eks ecs storagegrowth partialblock rds quota 
 # replicated rather than sitting on one node, so it runs before the pair that
 # take a node away — a cluster whose buckets are already wrong should report
 # that, not report a recovery failing.
-E2E_SUITES_MULTI="multinode lb cert quota route53 kvquorum lbrecovery instancerecovery storagefault"
+#
+# gwlb is multi-only: its appliances, node and consumer client spread across
+# nodes. It skips itself when the underlay is too small for GENEVE.
+E2E_SUITES_MULTI="multinode lb gwlb cert quota route53 kvquorum lbrecovery instancerecovery storagefault"
 
 # grep -xE alternation form, for narrowing a requested set to the eligible one.
 E2E_SUITES_SINGLE_RE="$(printf '%s' "${E2E_SUITES_SINGLE}" | tr ' ' '|')"

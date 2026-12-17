@@ -263,7 +263,7 @@ func TestCreateLoadBalancer_OVNPartialReserveLeavesNothingVisibleAndFreesTheName
 	assert.Len(t, desc.LoadBalancers, 1)
 }
 
-func TestCreateLoadBalancer_OVNDeletingLoadBalancerIsNotPassedToTheIntentPass(t *testing.T) {
+func TestCreateLoadBalancer_OVNDeletingLoadBalancerIsNotReservedAgain(t *testing.T) {
 	t.Parallel()
 	e := newOVNCreateEnv(t)
 	lb := e.create(t, ovnInput("pass-skip", e.subnetA))
@@ -278,9 +278,12 @@ func TestCreateLoadBalancer_OVNDeletingLoadBalancerIsNotPassedToTheIntentPass(t 
 	subnets := &fakeSubnets{subnets: []*ec2vpc.SubnetRecord{{SubnetId: e.subnetA, VpcId: e.vpcID, CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a"}}}
 	rc := &nlbIntentReconciler{svc: e.svc, subnets: subnets, vips: reserver, confirm: func(context.Context) error { return nil }}
 	rc.pass(t.Context())
-	assert.Empty(t, reserver.calls)
-	_, err = e.svc.store.intentGet(t.Context(), rec.LoadBalancerID)
-	assert.Error(t, err)
+	assert.Empty(t, reserver.calls, "a deleting load balancer reserves nothing")
+	in, err := e.svc.store.intentGet(t.Context(), rec.LoadBalancerID)
+	require.NoError(t, err)
+	stored, err := networkv1.DecodeNLBIntent(in.Value())
+	require.NoError(t, err)
+	assert.True(t, stored.Deleting, "the pass stores a deleting intent so vpcd can prove absence")
 }
 
 func TestCreateLoadBalancer_OVNRepeatCreateReturnsTheSameLoadBalancer(t *testing.T) {
@@ -342,6 +345,14 @@ func (f failingVIPs) ReserveVIP(context.Context, string, string, string) (string
 
 func (f failingVIPs) ReserveVIPAt(context.Context, string, string, string, string) (string, error) {
 	return "", f.err
+}
+
+func (f failingVIPs) LookupVIP(context.Context, string, string, string) (string, error) {
+	return "", f.err
+}
+
+func (f failingVIPs) ReleaseVIP(context.Context, string, string, string) error {
+	return f.err
 }
 
 var _ nlbVIPAllocator = failingVIPs{}

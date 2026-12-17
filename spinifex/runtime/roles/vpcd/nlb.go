@@ -35,6 +35,7 @@ type nlbOVN interface {
 	ApplyNLBIntents(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (ovn.NLBApplyResult, error)
 	NLBOwnersByVPC(ctx context.Context) (map[string][]string, error)
 	ReadNLBApplied(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]uint64, error)
+	ReadNLBAbsent(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]bool, error)
 }
 
 var _ nlbOVN = (*ovn.LiveClient)(nil)
@@ -270,10 +271,20 @@ func (r *nlbRunner) readNLBIntent(ctx context.Context, key string) (networkv1.NL
 }
 
 // realize writes the rows of one VPC, reads them back and records the applied
-// generation of each load balancer whose rows match.
+// generation of each load balancer whose rows match. A deleting intent gets no
+// rows, so the same write removes what it left. Its absence is recorded only
+// after a read-back finds nothing of it.
 func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) error {
 	start := time.Now()
-	res, err := r.ovn.ApplyNLBIntents(ctx, vpcID, intents)
+	var live, deleting []networkv1.NLBIntent
+	for _, in := range intents {
+		if in.Deleting {
+			deleting = append(deleting, in)
+		} else {
+			live = append(live, in)
+		}
+	}
+	res, err := r.ovn.ApplyNLBIntents(ctx, vpcID, live)
 	if err != nil {
 		return fmt.Errorf("apply: %w", err)
 	}
@@ -285,51 +296,73 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 	if len(intents) == 0 {
 		return nil
 	}
-	applied, err := r.ovn.ReadNLBApplied(ctx, vpcID, intents)
-	if err != nil {
-		return fmt.Errorf("read back: %w", err)
+	var entries []appliedEntry
+	if len(live) > 0 {
+		applied, err := r.ovn.ReadNLBApplied(ctx, vpcID, live)
+		if err != nil {
+			return fmt.Errorf("read back: %w", err)
+		}
+		for _, in := range live {
+			if gen, ok := applied[in.LoadBalancerID]; ok {
+				entries = append(entries, appliedEntry{id: in.LoadBalancerID, generation: gen})
+			}
+		}
 	}
-	return r.record(ctx, vpcID, intents, applied)
+	if len(deleting) > 0 {
+		absent, err := r.ovn.ReadNLBAbsent(ctx, vpcID, deleting)
+		if err != nil {
+			return fmt.Errorf("read back absence: %w", err)
+		}
+		for _, in := range deleting {
+			if absent[in.LoadBalancerID] {
+				entries = append(entries, appliedEntry{id: in.LoadBalancerID, generation: in.Generation, absent: true})
+			}
+		}
+	}
+	return r.record(ctx, vpcID, entries)
 }
 
-// record stores the applied generations that differ from the stored ones.
-func (r *nlbRunner) record(ctx context.Context, vpcID string, intents []networkv1.NLBIntent, applied map[string]uint64) error {
+// appliedEntry is one applied record to store.
+type appliedEntry struct {
+	id         string
+	generation uint64
+	absent     bool
+}
+
+// record stores the applied records that differ from the stored ones.
+func (r *nlbRunner) record(ctx context.Context, vpcID string, entries []appliedEntry) error {
 	var kv jetstream.KeyValue
 	var errs []error
-	for _, in := range intents {
-		gen, ok := applied[in.LoadBalancerID]
-		if !ok {
-			continue
-		}
+	for _, e := range entries {
 		if kv == nil {
 			var err error
 			if kv, err = kvstore.GetOrCreateBucket(ctx, r.js, networkv1.NLBAppliedBucket, nlbAppliedHistory); err != nil {
 				return fmt.Errorf("open applied bucket: %w", err)
 			}
 		}
-		if entry, err := kv.Get(ctx, in.LoadBalancerID); err == nil {
-			if cur, derr := networkv1.DecodeNLBApplied(entry.Value()); derr == nil && cur.Generation == gen && cur.VpcID == vpcID {
+		if entry, err := kv.Get(ctx, e.id); err == nil {
+			if cur, derr := networkv1.DecodeNLBApplied(entry.Value()); derr == nil && cur.Generation == e.generation && cur.VpcID == vpcID && cur.Absent == e.absent {
 				continue
 			}
 		} else if !errors.Is(err, jetstream.ErrKeyNotFound) {
-			errs = append(errs, fmt.Errorf("read applied %s: %w", in.LoadBalancerID, err))
+			errs = append(errs, fmt.Errorf("read applied %s: %w", e.id, err))
 			continue
 		}
 		if err := r.confirm(ctx); err != nil {
 			return errors.Join(append(errs, fmt.Errorf("lease not confirmed: %w", err))...)
 		}
 		data, err := json.Marshal(networkv1.NLBApplied{
-			FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: in.LoadBalancerID, VpcID: vpcID, Generation: gen,
+			FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: e.id, VpcID: vpcID, Generation: e.generation, Absent: e.absent,
 		})
 		if err != nil {
-			errs = append(errs, fmt.Errorf("encode applied %s: %w", in.LoadBalancerID, err))
+			errs = append(errs, fmt.Errorf("encode applied %s: %w", e.id, err))
 			continue
 		}
-		if _, err := kv.Put(ctx, in.LoadBalancerID, data); err != nil {
-			errs = append(errs, fmt.Errorf("write applied %s: %w", in.LoadBalancerID, err))
+		if _, err := kv.Put(ctx, e.id, data); err != nil {
+			errs = append(errs, fmt.Errorf("write applied %s: %w", e.id, err))
 			continue
 		}
-		slog.InfoContext(ctx, "vpcd NLB: generation applied", "lbId", in.LoadBalancerID, "generation", gen)
+		slog.InfoContext(ctx, "vpcd NLB: generation applied", "lbId", e.id, "generation", e.generation, "absent", e.absent)
 	}
 	return errors.Join(errs...)
 }

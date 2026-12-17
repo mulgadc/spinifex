@@ -18,6 +18,10 @@ import (
 type nlbVIPAllocator interface {
 	vipReserver
 	ReserveVIPAt(ctx context.Context, subnetID, cidrBlock, token, requested string) (string, error)
+	// LookupVIP returns the address token holds, or "" when it holds none.
+	LookupVIP(ctx context.Context, subnetID, cidrBlock, token string) (string, error)
+	// ReleaseVIP frees ip only while token holds it.
+	ReleaseVIP(ctx context.Context, subnetID, ip, token string) error
 }
 
 var _ nlbVIPAllocator = (*ec2vpc.VPCServiceImpl)(nil)

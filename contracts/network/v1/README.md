@@ -65,6 +65,10 @@ bump: a record without it reads as a list with no rule. An intent that has
 security groups and no rule that admits a listener port drops traffic to that
 port, so an old record fails closed until ELBv2 writes the field.
 
+`deleting` was added to version 1 without a version bump. A record without it
+reads as false, a live intent. A deleting intent asks for no OVN state and keeps
+its mappings, so `vpcd` knows which addresses to check for absence.
+
 ## NLB applied record
 
 `NLBApplied` is the generation of an intent that `vpcd` has written to OVN and
@@ -72,6 +76,10 @@ read back. `vpcd` writes one record for each load balancer to the KV bucket
 `spinifex-vpc-nlb-applied`, keyed by the load balancer ID, and ELBv2 reads it.
 `format_version` is the first field. A reader refuses a version it does not
 know (`DecodeNLBApplied`).
+
+`absent` was added to version 1 without a version bump. A record without it
+reads as false. When it is true, `vpcd` has read back that no OVN state of the
+load balancer remains at `generation`. ELBv2 frees the addresses only after it.
 
 ## Compatibility rules
 

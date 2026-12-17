@@ -276,11 +276,24 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 		return
 	}
 	var ovn []string
+	var deleting []*LoadBalancerRecord
 	for _, lb := range lbs {
-		if lb.Realization == RealizationOVN && lb.Type == LoadBalancerTypeNetwork && lb.State != StateDeleting {
+		if !isOVNNetworkLB(lb) {
+			continue
+		}
+		if lb.State == StateDeleting {
+			deleting = append(deleting, lb)
+		} else {
 			ovn = append(ovn, lb.LoadBalancerID)
 		}
 	}
+	vpcSubnets := map[string]vpcSubnetsResult{}
+	for _, lb := range deleting {
+		if err := r.reapDeleting(ctx, lb, vpcSubnets); err != nil {
+			slog.WarnContext(ctx, "ELBv2 NLB delete not finished", "lbId", lb.LoadBalancerID, "err", err)
+		}
+	}
+	r.sweepOrphanApplied(ctx)
 	if len(ovn) == 0 {
 		return
 	}
@@ -289,7 +302,6 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list listeners", "err", err)
 		return
 	}
-	vpcSubnets := map[string]vpcSubnetsResult{}
 	for _, id := range ovn {
 		if err := r.reconcileOne(ctx, id, listeners, vpcSubnets); err != nil {
 			slog.WarnContext(ctx, "ELBv2 NLB intent not written", "lbId", id, "err", err)

@@ -268,3 +268,15 @@ func (s *VPCServiceImpl) ReserveVIP(ctx context.Context, subnetId, cidrBlock, to
 func (s *VPCServiceImpl) ReserveVIPAt(ctx context.Context, subnetId, cidrBlock, token, requested string) (string, error) {
 	return s.ipam.ReserveVIPAt(ctx, subnetId, cidrBlock, token, requested)
 }
+
+// LookupVIP returns the private load balancer address token holds in the
+// subnet, or "" when it holds none. It never writes.
+func (s *VPCServiceImpl) LookupVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.LookupVIP(ctx, subnetId, cidrBlock, token)
+}
+
+// ReleaseVIP frees the load balancer address ip in the subnet only while token
+// holds it.
+func (s *VPCServiceImpl) ReleaseVIP(ctx context.Context, subnetId, ip, token string) error {
+	return s.ipam.ReleaseVIP(ctx, subnetId, ip, token)
+}

@@ -23,13 +23,16 @@ const (
 
 // NLBIntent is what ELBv2 wants realized in OVN for one network load balancer.
 // ELBv2 writes it and vpcd reads it. Generation rises at each content change.
-// Every slice is sorted, so equal content gives equal bytes.
+// Every slice is sorted, so equal content gives equal bytes. A deleting intent
+// asks for no OVN state; it keeps the mappings so vpcd knows which addresses to
+// check for absence.
 type NLBIntent struct {
 	FormatVersion    int          `json:"format_version"`
 	AccountID        string       `json:"account_id"`
 	VpcID            string       `json:"vpc_id"`
 	LoadBalancerID   string       `json:"load_balancer_id"`
 	Generation       uint64       `json:"generation"`
+	Deleting         bool         `json:"deleting,omitempty"`
 	SecurityGroupIDs []string     `json:"security_group_ids"`
 	InboundRules     []NLBRule    `json:"inbound_rules"`
 	Mappings         []NLBMapping `json:"mappings"`
@@ -119,6 +122,9 @@ type NLBApplied struct {
 	LoadBalancerID string `json:"load_balancer_id"`
 	VpcID          string `json:"vpc_id"`
 	Generation     uint64 `json:"generation"`
+	// Absent means vpcd read back that no OVN state of the load balancer
+	// remains at this generation.
+	Absent bool `json:"absent,omitempty"`
 }
 
 // DecodeNLBApplied parses a stored applied record. It refuses a format version

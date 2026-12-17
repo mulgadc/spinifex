@@ -457,6 +457,7 @@ type fakeVIPs struct {
 	next    int
 	err     error
 	calls   []string
+	others  []string // lookups and releases
 }
 
 func (f *fakeVIPs) ReserveVIP(_ context.Context, subnetID, cidr, token string) (string, error) {
@@ -474,6 +475,19 @@ func (f *fakeVIPs) ReserveVIP(_ context.Context, subnetID, cidr, token string) (
 	prefix := cidr[:len(cidr)-len("0/24")]
 	f.byToken[token] = prefix + strconv.Itoa(3+f.next)
 	return f.byToken[token], nil
+}
+
+func (f *fakeVIPs) LookupVIP(_ context.Context, subnetID, cidr, token string) (string, error) {
+	f.others = append(f.others, "LookupVIP "+token+"@"+subnetID)
+	return f.byToken[token], f.err
+}
+
+func (f *fakeVIPs) ReleaseVIP(_ context.Context, subnetID, ip, token string) error {
+	f.others = append(f.others, "ReleaseVIP "+token+"@"+subnetID+" "+ip)
+	if f.err == nil && f.byToken[token] == ip {
+		delete(f.byToken, token)
+	}
+	return f.err
 }
 
 func (f *fakeVIPs) ReserveVIPAt(_ context.Context, subnetID, cidr, token, requested string) (string, error) {

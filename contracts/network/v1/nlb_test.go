@@ -91,3 +91,35 @@ func TestDecodeNLBApplied_RefusesUnknownVersion(t *testing.T) {
 	_, err = networkv1.DecodeNLBApplied([]byte(`{"load_balancer_id":"abc123"}`))
 	require.Error(t, err)
 }
+
+func TestNLBApplied_AbsentJSON(t *testing.T) {
+	golden := `{"format_version":1,"load_balancer_id":"abc123","vpc_id":"vpc-1","generation":8,"absent":true}`
+	in := networkv1.NLBApplied{FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: "abc123", VpcID: "vpc-1", Generation: 8, Absent: true}
+
+	marshaled, err := json.Marshal(in)
+	require.NoError(t, err)
+	assert.JSONEq(t, golden, string(marshaled))
+
+	decoded, err := networkv1.DecodeNLBApplied([]byte(golden))
+	require.NoError(t, err)
+	assert.True(t, decoded.Absent)
+
+	old, err := networkv1.DecodeNLBApplied([]byte(`{"format_version":1,"load_balancer_id":"abc123","vpc_id":"vpc-1","generation":7}`))
+	require.NoError(t, err)
+	assert.False(t, old.Absent, "a record without the field reads as present")
+}
+
+func TestNLBIntent_DeletingJSON(t *testing.T) {
+	in := networkv1.NLBIntent{FormatVersion: networkv1.NLBIntentFormatVersion, LoadBalancerID: "abc123", VpcID: "vpc-1", Generation: 2, Deleting: true}
+	marshaled, err := json.Marshal(in)
+	require.NoError(t, err)
+	assert.Contains(t, string(marshaled), `"deleting":true`)
+
+	live, err := json.Marshal(networkv1.NLBIntent{FormatVersion: 1, LoadBalancerID: "abc123"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(live), "deleting", "a live intent keeps its stored form")
+
+	decoded, err := networkv1.DecodeNLBIntent([]byte(`{"format_version":1,"load_balancer_id":"abc123","vpc_id":"vpc-1"}`))
+	require.NoError(t, err)
+	assert.False(t, decoded.Deleting)
+}

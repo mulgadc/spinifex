@@ -27,6 +27,8 @@ type countingOVN struct {
 	mu      sync.Mutex
 	applied map[string]int
 	lag     int
+	// stale makes the absence read-back answer "still present".
+	stale bool
 }
 
 func (c *countingOVN) ApplyNLBIntents(ctx context.Context, vpcID string, in []networkv1.NLBIntent) (ovn.NLBApplyResult, error) {
@@ -45,6 +47,16 @@ func (c *countingOVN) ReadNLBApplied(ctx context.Context, vpcID string, in []net
 	}
 	c.mu.Unlock()
 	return c.nlbOVN.ReadNLBApplied(ctx, vpcID, in)
+}
+
+func (c *countingOVN) ReadNLBAbsent(ctx context.Context, vpcID string, in []networkv1.NLBIntent) (map[string]bool, error) {
+	c.mu.Lock()
+	stale := c.stale
+	c.mu.Unlock()
+	if stale {
+		return map[string]bool{}, nil
+	}
+	return c.nlbOVN.ReadNLBAbsent(ctx, vpcID, in)
 }
 
 func (c *countingOVN) count(vpcID string) int {
@@ -140,6 +152,30 @@ func (e *nlbEnv) appliedGeneration(t *testing.T, id string) (uint64, bool) {
 	a, err := networkv1.DecodeNLBApplied(entry.Value())
 	require.NoError(t, err)
 	return a.Generation, true
+}
+
+func (e *nlbEnv) appliedAbsent(t *testing.T, id string) (gen uint64, absent, ok bool) {
+	t.Helper()
+	kv, err := e.js.KeyValue(t.Context(), networkv1.NLBAppliedBucket)
+	if err != nil {
+		return 0, false, false
+	}
+	entry, err := kv.Get(t.Context(), id)
+	if err != nil {
+		return 0, false, false
+	}
+	a, err := networkv1.DecodeNLBApplied(entry.Value())
+	require.NoError(t, err)
+	return a.Generation, a.Absent, true
+}
+
+// deletingIntent is the deleting form of nlbIntentFor: the mappings and
+// addresses stay and the listeners go.
+func deletingIntent(id, vpc, subnet, vip string, gen uint64) networkv1.NLBIntent {
+	in := nlbIntentFor(id, vpc, subnet, vip, gen)
+	in.Deleting = true
+	in.Mappings[0].Listeners = []networkv1.NLBListener{}
+	return in
 }
 
 // passUntilApplied runs passes until the applied record shows gen.
@@ -353,4 +389,66 @@ func TestADR0020S10_LeaderNotFoundAllowsPrune(t *testing.T) {
 	e.runner.pass(t.Context())
 
 	assert.Empty(t, e.owners(t))
+}
+
+// Verifies: ADR-0020:S10
+// A deleting intent removes its rows, filters and ARP answers, and absence is recorded only after the read-back.
+func TestADR0020S10_DeletingIntentPrunesStateAndRecordsAbsenceAfterReadBack(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	gone := nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1)
+	gone.SecurityGroupIDs = []string{"sg-1"}
+	gone.InboundRules = []networkv1.NLBRule{{Protocol: "tcp", FromPort: 80, ToPort: 80, CIDR: "10.9.0.0/16"}}
+	putIntent(t, kv, gone)
+	putIntent(t, kv, nlbIntentFor("nlb-a2", "vpc-a", "subnet-a", "10.0.0.11", 1))
+	e.passUntilApplied(t, "nlb-a1", 1)
+	e.passUntilApplied(t, "nlb-a2", 1)
+	absent, err := e.cli.ReadNLBAbsent(t.Context(), "vpc-a", []networkv1.NLBIntent{gone})
+	require.NoError(t, err)
+	require.False(t, absent["nlb-a1"], "rows, filter and ARP answer exist before the delete")
+
+	e.count.stale = true
+	del := deletingIntent("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 2)
+	del.SecurityGroupIDs = []string{}
+	putIntent(t, kv, del)
+	e.runner.pass(t.Context())
+	assert.Equal(t, map[string][]string{"vpc-a": {"nlb-a2"}}, e.owners(t), "the rows of the deleting load balancer are pruned")
+	gen, isAbsent, ok := e.appliedAbsent(t, "nlb-a1")
+	require.True(t, ok)
+	assert.Equal(t, uint64(1), gen, "no absence record while the read-back still sees state")
+	assert.False(t, isAbsent)
+
+	e.count.stale = false
+	e.runner.pass(t.Context())
+	gen, isAbsent, ok = e.appliedAbsent(t, "nlb-a1")
+	require.True(t, ok)
+	assert.Equal(t, uint64(2), gen)
+	assert.True(t, isAbsent)
+	absent, err = e.cli.ReadNLBAbsent(t.Context(), "vpc-a", []networkv1.NLBIntent{del})
+	require.NoError(t, err)
+	assert.True(t, absent["nlb-a1"])
+	other, err := e.cli.ReadNLBAbsent(t.Context(), "vpc-a", []networkv1.NLBIntent{nlbIntentFor("nlb-a2", "vpc-a", "subnet-a", "10.0.0.11", 1)})
+	require.NoError(t, err)
+	assert.False(t, other["nlb-a2"], "the other load balancer keeps its state")
+	g2, _, ok := e.appliedAbsent(t, "nlb-a2")
+	require.True(t, ok)
+	assert.Equal(t, uint64(1), g2)
+}
+
+// Verifies: ADR-0020:S10
+// A runner that lost its lease records no absence for a deleting intent.
+func TestADR0020S10_DeletingIntentWithLostLeaseRecordsNothing(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	e.passUntilApplied(t, "nlb-a1", 1)
+
+	putIntent(t, kv, deletingIntent("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 2))
+	e.lease = errors.New("lease lost")
+	e.runner.pass(t.Context())
+
+	assert.Equal(t, map[string][]string{"vpc-a": {"nlb-a1"}}, e.owners(t), "the rows stay")
+	gen, isAbsent, _ := e.appliedAbsent(t, "nlb-a1")
+	assert.Equal(t, uint64(1), gen)
+	assert.False(t, isAbsent)
 }

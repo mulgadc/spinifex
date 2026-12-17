@@ -563,3 +563,56 @@ func arpAnswersVIPs(ports map[string]*nbdb.LogicalSwitchPort, in networkv1.NLBIn
 	}
 	return true
 }
+
+// ReadNLBAbsent reads the client cache and reports, for each deleting intent,
+// whether no OVN state of its load balancer remains in the VPC: no load
+// balancer row, no VIP filter ACL on a subnet switch, and no VIP of the intent
+// in the arp_proxy option of a subnet router port.
+func (c *LiveClient) ReadNLBAbsent(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]bool, error) {
+	var rows []nbdb.LoadBalancer
+	if err := c.client.List(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("list load balancers: %w", err)
+	}
+	var switches []nbdb.LogicalSwitch
+	if err := c.client.List(ctx, &switches); err != nil {
+		return nil, fmt.Errorf("list logical switches: %w", err)
+	}
+	subnetPorts, err := c.subnetRouterPorts(ctx, vpcID, switches)
+	if err != nil {
+		return nil, err
+	}
+	byUUID, err := c.listACLs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(intents))
+	for _, in := range intents {
+		out[in.LoadBalancerID] = in.VpcID == vpcID && nlbStateAbsent(in, rows, switches, subnetPorts, byUUID)
+	}
+	return out, nil
+}
+
+func nlbStateAbsent(in networkv1.NLBIntent, rows []nbdb.LoadBalancer, switches []nbdb.LogicalSwitch, ports map[string]*nbdb.LogicalSwitchPort, acls map[string]*nbdb.ACL) bool {
+	if slices.ContainsFunc(rows, func(r nbdb.LoadBalancer) bool { return r.ExternalIDs[ExternalIDNLBID] == in.LoadBalancerID }) {
+		return false
+	}
+	for i := range switches {
+		if !isVPCSubnetSwitch(&switches[i], in.VpcID) {
+			continue
+		}
+		for k := range ownedFilterACLs(&switches[i], acls, in.VpcID) {
+			if k.lbID == in.LoadBalancerID {
+				return false
+			}
+		}
+	}
+	for _, p := range ports {
+		held := strings.Fields(p.Options[arpProxyKey])
+		for _, m := range in.Mappings {
+			if m.PrivateVIP != "" && slices.Contains(held, m.PrivateVIP) {
+				return false
+			}
+		}
+	}
+	return true
+}

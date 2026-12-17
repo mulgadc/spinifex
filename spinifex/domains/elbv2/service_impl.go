@@ -2078,6 +2078,10 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 		// Idempotent: return success for absent/unowned LBs.
 		return &elbv2.DeleteLoadBalancerOutput{}, nil
 	}
+	if isOVNNetworkLB(lb) && lb.State == StateDeleting {
+		// A repeat delete: the first one already marked it.
+		return &elbv2.DeleteLoadBalancerOutput{}, nil
+	}
 	// Refuse before any cascade so a protected balancer loses nothing.
 	if deletionProtected(lb) {
 		return nil, awserrors.Errorf(awserrors.ErrorOperationNotPermitted,
@@ -2091,6 +2095,10 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	if held {
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2ResourceInUse,
 			"Load balancer '%s' cannot be deleted because it is currently associated with another service", lb.LoadBalancerArn)
+	}
+
+	if isOVNNetworkLB(lb) {
+		return s.deleteOVNLoadBalancer(ctx, lb)
 	}
 
 	// Exclude data-path repair before anything touches the VM or its ENIs.

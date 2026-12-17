@@ -332,6 +332,10 @@ type Daemon struct {
 	// against the account seal.
 	migrationCopyAdmits atomic.Bool
 
+	// migrationCopyDone is closed when the copy executor has recorded its
+	// exit, or has stopped without one. Nil when the copy never started.
+	migrationCopyDone atomic.Pointer[chan struct{}]
+
 	// migrationCleanup is the started account cleanup of migration state. It
 	// runs whatever the node's migration setting is.
 	migrationCleanup atomic.Pointer[migrationcleanup.Cleanup]
@@ -3730,10 +3734,7 @@ func (d *Daemon) setupShutdown() {
 			slog.Error("Failed to write state", "err", err)
 		}
 
-		// natsConn is nil when NATS was unreachable at startup (DDIL Scenario B).
-		if d.natsConn != nil {
-			d.natsConn.Close()
-		}
+		d.closeNATS()
 
 		if d.clusterServer != nil {
 			slog.Info("Shutting down cluster manager...")

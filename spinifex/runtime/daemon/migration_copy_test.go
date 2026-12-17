@@ -16,6 +16,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -83,6 +84,49 @@ func TestMigrationCopyStartStopsWhenTheCopyIsUnavailable(t *testing.T) {
 	}, time.Millisecond)
 	assert.Equal(t, int32(1), builds.Load())
 	assert.False(t, d.migrationCopyAdmits.Load())
+}
+
+// A graceful stop records the copy's exit before NATS closes, so a later
+// account deletion does not wait for this process.
+func TestMigrationCopyShutdownRecordsTheExitBeforeNATSCloses(t *testing.T) {
+	_, nc, js := testutil.StartTestJetStream(t)
+	d := createTestDaemon(t, nc.ConnectedUrl())
+	ctx, cancel := context.WithCancel(t.Context())
+	d.ctx = ctx
+	djs, err := jetstream.New(d.natsConn)
+	require.NoError(t, err)
+	dkv, err := connect.OpenBucket(ctx, djs)
+	require.NoError(t, err)
+	gate := &accounttermination.Gate{NC: d.natsConn, JS: djs, KV: dkv, Bucket: connect.Bucket,
+		Node: "node-1", Instance: accounttermination.NewInstance(), Role: "daemon"}
+	d.goMigrationCopy(func(context.Context) (*run.Executor, error) {
+		return &run.Executor{Store: &run.Store{KV: dkv, Bucket: "platform"}, Admissions: gate, CleanupOnly: true}, nil
+	}, time.Millisecond)
+
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
+	key := accounttermination.PresenceKey(gate.Node, gate.Instance)
+	presence := func() (accounttermination.Presence, bool) {
+		var p accounttermination.Presence
+		entry, err := kv.Get(t.Context(), key)
+		return p, err == nil && json.Unmarshal(entry.Value(), &p) == nil
+	}
+	require.Eventually(t, func() bool { _, ok := presence(); return ok && d.migrationCopyRunning.Load() },
+		10*time.Second, time.Millisecond)
+
+	cancel()
+	d.closeNATS()
+	assert.True(t, d.natsConn.IsClosed())
+	p, ok := presence()
+	require.True(t, ok)
+	assert.True(t, p.Exited, "the presence reads exited after the stop")
+
+	const account = "123456789012"
+	_, err = kv.Put(t.Context(), accounttermination.SealKey(account), []byte(`{"account_id":"`+account+`","operation_id":"op-1","fence":1}`))
+	require.NoError(t, err)
+	snap, err := (&accounttermination.Census{JS: js, KV: kv, Bucket: connect.Bucket}).Take(t.Context(), account)
+	require.NoError(t, err)
+	assert.Empty(t, snap.SessionHolders, "the stopped daemon holds no session of the account")
 }
 
 func TestMigrationCopyIsOffUnlessTheNodeEnablesIt(t *testing.T) {

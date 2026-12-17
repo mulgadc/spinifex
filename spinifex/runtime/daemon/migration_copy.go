@@ -41,6 +41,9 @@ const (
 	// migrationCopyStartBackoff is how long the start-up waits before it builds the executor again.
 	migrationCopyStartBackoff = 10 * time.Second
 	migrationExportTimeout    = 30 * time.Second
+	// migrationCopyExitWait bounds how long shutdown waits for the copy
+	// executor to record its exit before the NATS connection closes.
+	migrationCopyExitWait = 20 * time.Second
 )
 
 // startMigrationCopy runs the migration copy executor in the background when
@@ -50,8 +53,34 @@ func (d *Daemon) startMigrationCopy() bool {
 	if d.config == nil || !d.config.Migration.Enabled {
 		return false
 	}
-	go d.runMigrationCopy(d.buildMigrationExecutor, migrationCopyStartBackoff)
+	d.goMigrationCopy(d.buildMigrationExecutor, migrationCopyStartBackoff)
 	return true
+}
+
+// goMigrationCopy runs the copy in the background and marks when it ends.
+func (d *Daemon) goMigrationCopy(build func(context.Context) (*run.Executor, error), backoff time.Duration) {
+	done := make(chan struct{})
+	d.migrationCopyDone.Store(&done)
+	go func() {
+		defer close(done)
+		d.runMigrationCopy(build, backoff)
+	}()
+}
+
+// closeNATS closes the NATS connection after the copy executor recorded its
+// exit, so a graceful stop leaves no presence that holds account deletions.
+func (d *Daemon) closeNATS() {
+	if done := d.migrationCopyDone.Load(); done != nil {
+		select {
+		case <-*done:
+		case <-time.After(migrationCopyExitWait):
+			slog.Warn("migration copy did not record its exit before shutdown")
+		}
+	}
+	// natsConn is nil when NATS was unreachable at startup (DDIL Scenario B).
+	if d.natsConn != nil {
+		d.natsConn.Close()
+	}
 }
 
 // runMigrationCopy builds the executor until it succeeds, the daemon stops,

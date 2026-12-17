@@ -305,6 +305,28 @@ func TestBedrockGuardrail_ApplyGuardrailReportsEachOutcome(t *testing.T) {
 	}
 }
 
+// ApplyGuardrail refuses a content block it cannot check, such as an image, instead of reporting it as clean.
+func TestBedrockGuardrail_ApplyGuardrailRefusesUncheckedBlocks(t *testing.T) {
+	app := bedrockPipelineApp(t, nil, allowBedrock())
+	created, id := createGuardrailVia(t, app, `{"name":"apply-image",`+guardrailMessaging+`,`+
+		`"sensitiveInformationPolicyConfig":{"piiEntitiesConfig":[{"type":"EMAIL","action":"ANONYMIZE"}]}}`)
+	require.Equal(t, http.StatusOK, created.Status, created.Body)
+
+	image := `{"image":{"format":"png","source":{"bytes":"AA=="}}}`
+	cases := map[string]string{
+		"image only":     `{"source":"INPUT","content":[` + image + `]}`,
+		"text and image": `{"source":"INPUT","content":[{"text":{"text":"a plain request"}},` + image + `]}`,
+		"empty block":    `{"source":"INPUT","content":[{}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := probeBedrock(t, app, signBedrockRequest(t, "bedrock", "POST", "/guardrail/"+id+"/version/DRAFT/apply", []byte(body)))
+			assert.Equal(t, http.StatusBadRequest, got.Status, got.Body)
+			assert.Equal(t, "ValidationException", got.Type, got.Body)
+		})
+	}
+}
+
 // Guarded Converse and ConverseStream mask assistant history before the model sees it,
 // and refuse guardContent selectors without calling the model.
 func TestBedrockGuardrail_ConverseGuardsHistoryAndRefusesSelectors(t *testing.T) {

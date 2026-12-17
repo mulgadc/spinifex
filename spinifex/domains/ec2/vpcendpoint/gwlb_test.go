@@ -10,8 +10,8 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
-	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	svc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/stretchr/testify/assert"
@@ -82,7 +82,7 @@ func (f *fakeInterfaces) EndpointInterface(_ context.Context, _, eniID string) (
 		return nil, nil
 	}
 	return &ec2vpc.EndpointInterfaceInfo{MAC: "02:00:00:00:00:0e", IP: "10.0.1.20", AttachmentID: att,
-		SubnetID: f.subnet[eniID], SubnetCIDR: "10.0.1.0/24"}, nil
+		SubnetID: f.subnet[eniID], SubnetCIDR: "10.0.1.0/24", RouterMAC: networkids.HashMAC(f.subnet[eniID]), RouterIP: "10.0.1.1"}, nil
 }
 
 type fakeRoutes struct{ routed map[string]bool }
@@ -93,6 +93,7 @@ func (f *fakeRoutes) EndpointRouted(_ context.Context, _, _, id string) (bool, e
 
 type gwlbFixture struct {
 	*fixture
+
 	services *svc.ServiceImpl
 	enis     *fakeInterfaces
 	routes   *fakeRoutes

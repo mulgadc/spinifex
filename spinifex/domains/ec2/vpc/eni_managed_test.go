@@ -6,6 +6,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,7 +99,7 @@ func TestCreateEndpointInterface_PinnedAndAttached(t *testing.T) {
 	info, err := svc.EndpointInterface(context.Background(), testAccountID, eniID)
 	require.NoError(t, err)
 	assert.Equal(t, &EndpointInterfaceInfo{MAC: aws.StringValue(eni.MacAddress), IP: aws.StringValue(eni.PrivateIpAddress),
-		AttachmentID: attachID, SubnetID: subnetId, SubnetCIDR: "10.0.1.0/24"}, info)
+		AttachmentID: attachID, SubnetID: subnetId, SubnetCIDR: "10.0.1.0/24", RouterMAC: networkids.HashMAC(subnetId), RouterIP: "10.0.1.1"}, info)
 	info, err = svc.EndpointInterface(context.Background(), testAccountID, "eni-0e0000000000000a2")
 	require.NoError(t, err)
 	assert.Nil(t, info)

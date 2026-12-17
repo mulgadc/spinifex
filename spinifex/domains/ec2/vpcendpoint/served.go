@@ -3,12 +3,8 @@ package vpcendpoint
 import (
 	"context"
 	"log/slog"
-	"net/netip"
 
 	svc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
-
-	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
-	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 )
 
@@ -56,18 +52,13 @@ func (s *ServiceImpl) ServedEndpoints(ctx context.Context, lbArn string) ([]Serv
 			continue
 		}
 		id, ok := awsidentifiers.ResourceID64(rec.ID, "vpce")
-		prefix, perr := netip.ParsePrefix(eni.SubnetCIDR)
-		if !ok || perr != nil {
+		if !ok || eni.RouterIP == "" {
 			slog.WarnContext(ctx, "gateway load balancer endpoint not served: bad ID or subnet", "vpcEndpointId", rec.ID)
-			continue
-		}
-		gw, _, err := topology.SubnetGatewayCIDR(prefix)
-		if err != nil {
 			continue
 		}
 		out = append(out, ServedEndpoint{
 			EndpointID: rec.ID, ServiceID: c.ServiceID, ID: id, VLAN: c.VLAN, MAC: eni.MAC, IP: eni.IP,
-			RouterMAC: networkids.HashMAC(eni.SubnetID), RouterIP: gw, Available: c.State == svc.ConnectionAvailable,
+			RouterMAC: eni.RouterMAC, RouterIP: eni.RouterIP, Available: c.State == svc.ConnectionAvailable,
 		})
 	}
 	return out, nil

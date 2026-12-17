@@ -13,7 +13,6 @@ import (
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	ec2vpcendpoint "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
 	svc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
-	"github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
@@ -27,7 +26,7 @@ func gwlbIntent(t *testing.T, available bool) IntentState {
 	t.Helper()
 	intent := freshIntent(t)
 	intent.Subnets["subnet-b"] = topology.SubnetSpec{SubnetID: "subnet-b", VPCID: "vpc-a", CIDR: netip.MustParsePrefix("10.0.2.0/24")}
-	intent.Trunks = map[string]TrunkIntent{"lb1": {LBID: "lb1", SubnetID: "subnet-a", MAC: identifiers.TrunkMAC("lb1")}}
+	intent.Trunks = map[string]TrunkIntent{"lb1": {LBID: "lb1", SubnetID: "subnet-a", MAC: topology.TrunkMAC("lb1")}}
 	intent.GWLBEndpoints = map[string]GWLBEndpointIntent{"vpce-1": {
 		EndpointID: "vpce-1", ConnectionID: "vpce-con-1", ENIID: "eni-e", VPCID: "vpc-a", SubnetID: "subnet-b",
 		MAC: "02:00:00:00:00:0e", IP: netip.MustParseAddr("10.0.2.20"), LBID: "lb1", VLAN: 7, Available: available,
@@ -62,7 +61,7 @@ func TestApplyGWLBPorts_ChildOfTheTrunk(t *testing.T) {
 	}
 	ports := gwlbLSPs(t, m)
 	trunk, ok := ports["trunk-lb1"]
-	if !ok || !slices.Equal(trunk.Addresses, []string{identifiers.TrunkMAC("lb1")}) || trunk.ParentName != nil {
+	if !ok || !slices.Equal(trunk.Addresses, []string{topology.TrunkMAC("lb1")}) || trunk.ParentName != nil {
 		t.Fatalf("trunk = %+v (present %v)", trunk, ok)
 	}
 	child, ok := ports["port-eni-e"]
@@ -206,7 +205,7 @@ func TestLoadGWLBEndpoints_Binds(t *testing.T) {
 	if !ok || e.LBID != "lb1" || e.VLAN != 7 || !e.Available || e.ENIID != "eni-e" || e.IP.String() != "10.0.2.20" {
 		t.Fatalf("endpoint = %+v (bound %v)", e, ok)
 	}
-	if tr := intent.Trunks["lb1"]; tr.SubnetID != "subnet-a" || tr.MAC != identifiers.TrunkMAC("lb1") {
+	if tr := intent.Trunks["lb1"]; tr.SubnetID != "subnet-a" || tr.MAC != topology.TrunkMAC("lb1") {
 		t.Fatalf("trunk = %+v", tr)
 	}
 }

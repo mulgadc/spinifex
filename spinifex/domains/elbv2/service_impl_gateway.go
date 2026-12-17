@@ -12,7 +12,6 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
-	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
@@ -302,7 +301,7 @@ func gatewayTrunk(lbType, lbID string) *TrunkInput {
 	if lbType != LoadBalancerTypeGateway {
 		return nil
 	}
-	return &TrunkInput{Port: topology.TrunkPort(lbID), MAC: networkids.TrunkMAC(lbID)}
+	return &TrunkInput{Port: topology.TrunkPort(lbID), MAC: topology.TrunkMAC(lbID)}
 }
 
 // withTrunk adds the trunk's NIC, which has no address, after the extra ENIs.

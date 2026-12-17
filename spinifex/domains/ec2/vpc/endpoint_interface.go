@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -63,6 +66,10 @@ type EndpointInterfaceInfo struct {
 	AttachmentID string
 	SubnetID     string
 	SubnetCIDR   string
+	// RouterMAC and RouterIP are the subnet router; RouterIP is empty when
+	// the subnet CIDR does not parse.
+	RouterMAC string
+	RouterIP  string
 }
 
 // EndpointInterface returns accountID's interface eniID and its subnet's CIDR,
@@ -76,10 +83,16 @@ func (s *VPCServiceImpl) EndpointInterface(ctx context.Context, accountID, eniID
 	if ok, err := readRecord(ctx, s.subnetKV, kvstore.AccountKey(accountID, eni.SubnetId), &subnet); !ok || err != nil {
 		return nil, err
 	}
-	return &EndpointInterfaceInfo{
+	info := &EndpointInterfaceInfo{
 		MAC: eni.MacAddress, IP: eni.PrivateIpAddress, AttachmentID: eni.AttachmentId,
-		SubnetID: eni.SubnetId, SubnetCIDR: subnet.CidrBlock,
-	}, nil
+		SubnetID: eni.SubnetId, SubnetCIDR: subnet.CidrBlock, RouterMAC: networkids.HashMAC(eni.SubnetId),
+	}
+	if prefix, err := netip.ParsePrefix(subnet.CidrBlock); err == nil {
+		if gw, _, err := topology.SubnetGatewayCIDR(prefix); err == nil {
+			info.RouterIP = gw
+		}
+	}
+	return info, nil
 }
 
 // readRecord decodes key into v; an absent key is (false, nil).

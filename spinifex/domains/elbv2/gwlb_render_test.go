@@ -8,8 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	lbagent "github.com/mulgadc/spinifex/spinifex/agents/elbv2"
-	"github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
-	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -198,11 +197,11 @@ func TestLoadBalancerAttributes_Gateway(t *testing.T) {
 }
 
 type fakeGatewayEndpoints struct {
-	served []vpcendpoint.ServedEndpoint
+	served []ServedEndpoint
 	marked []string
 }
 
-func (f *fakeGatewayEndpoints) ServedEndpoints(context.Context, string) ([]vpcendpoint.ServedEndpoint, error) {
+func (f *fakeGatewayEndpoints) ServedEndpoints(context.Context, string) ([]ServedEndpoint, error) {
 	return f.served, nil
 }
 
@@ -242,7 +241,7 @@ func (g activeGateway) stateCode(t *testing.T) string {
 func TestGatewayConfig_EndpointsAndTheirPath(t *testing.T) {
 	t.Parallel()
 	g := setupActiveGateway(t)
-	eps := &fakeGatewayEndpoints{served: []vpcendpoint.ServedEndpoint{
+	eps := &fakeGatewayEndpoints{served: []ServedEndpoint{
 		{EndpointID: "vpce-b", ServiceID: "vpce-svc-1", ID: 2, VLAN: 9, MAC: "02:00:00:00:00:0b", IP: "10.0.3.20", RouterMAC: "0a:00:00:00:00:03", RouterIP: "10.0.3.1"},
 		{EndpointID: "vpce-a", ServiceID: "vpce-svc-1", ID: 1, VLAN: 3, MAC: "02:00:00:00:00:0a", IP: "10.0.2.20", RouterMAC: "0a:00:00:00:00:02", RouterIP: "10.0.2.1"},
 	}}
@@ -250,7 +249,7 @@ func TestGatewayConfig_EndpointsAndTheirPath(t *testing.T) {
 
 	g.beat(t, "i-oldvm", endpointProbe("02:00:00:00:00:0a", true, 0))
 	cfg := g.config(t)
-	assert.Equal(t, networkids.TrunkMAC(g.lbID), cfg.TrunkMAC)
+	assert.Equal(t, topology.TrunkMAC(g.lbID), cfg.TrunkMAC)
 	require.Len(t, cfg.Endpoints, 2)
 	assert.Equal(t, []int{3, 9}, []int{cfg.Endpoints[0].VLAN, cfg.Endpoints[1].VLAN})
 	assert.Equal(t, lbagent.GWLBEndpoint{ID: 1, VLAN: 3, MAC: "02:00:00:00:00:0a", IP: "10.0.2.20", RouterMAC: "0a:00:00:00:00:02", RouterIP: "10.0.2.1"}, cfg.Endpoints[0])

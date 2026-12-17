@@ -149,8 +149,8 @@ type ELBv2ServiceImpl struct {
 	// ovn selects the OVN create path; nil keeps the appliance path.
 	ovn *ovnFixture
 
-	// claimClock is the clock the endpoint service claim grace reads; nil is time.Now.
-	claimClock func() time.Time
+	// clock is read by the gateway claim grace and target drain; nil is time.Now.
+	clock func() time.Time
 	// gatewayAdmit holds the feature level for gateway load balancer writes.
 	gatewayAdmit GatewayAdmission
 	// gatewayEndpoints lists the endpoints a gateway node serves; nil serves none.
@@ -1969,6 +1969,7 @@ func (s *ELBv2ServiceImpl) StartLifecycleReaper(ctx context.Context) {
 				return
 			case <-ticker.C:
 				s.reapStuckProvisioningLBs(ctx, time.Now().UTC())
+				s.expireDrainedTargets(ctx, s.clockNow().UTC())
 			}
 		}
 	}()
@@ -2724,7 +2725,7 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 	// without one, so re-registering never depends on the instance still existing.
 	registered := make(map[string]bool, len(tg.Targets))
 	for _, t := range tg.Targets {
-		registered[targetKey(t.Id, t.Port)] = true
+		registered[targetKey(t.Id, t.Port)] = t.HealthState != TargetHealthDraining
 	}
 	pending := make([]Target, 0, len(input.Targets))
 	var invalid []string
@@ -2773,17 +2774,22 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 	// The append runs against the record as committed, not the copy read above,
 	// so two concurrent registrations on one group both land.
 	if _, err := s.updateTargetGroupCAS(ctx, tgArn, accountID, "RegisterTargets", func(rec *TargetGroupRecord) (bool, error) {
-		present := make(map[string]bool, len(rec.Targets))
-		for _, t := range rec.Targets {
-			present[targetKey(t.Id, t.Port)] = true
+		present := make(map[string]int, len(rec.Targets))
+		for i, t := range rec.Targets {
+			present[targetKey(t.Id, t.Port)] = i
 		}
 		changed := false
 		for _, t := range pending {
 			key := targetKey(t.Id, t.Port)
-			if present[key] {
+			// Registering a draining target again ends its deregistration.
+			if i, ok := present[key]; ok {
+				if rec.Targets[i].HealthState == TargetHealthDraining {
+					rec.Targets[i] = t
+					changed = true
+				}
 				continue
 			}
-			present[key] = true
+			present[key] = len(rec.Targets)
 			rec.Targets = append(rec.Targets, t)
 			changed = true
 		}
@@ -2840,12 +2846,22 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 	// removed is rebuilt on every attempt, so a lost CAS race cannot leave a
 	// target from an abandoned attempt in the health-checker eviction list.
 	var removed []Target
+	now := s.clockNow().UTC()
 	updated, err := s.updateTargetGroupCAS(ctx, tgArn, accountID, "DeregisterTargets", func(rec *TargetGroupRecord) (bool, error) {
 		removed = nil
+		drains := rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0
 		remaining := make([]Target, 0, len(rec.Targets))
 		for _, t := range rec.Targets {
 			if removeSet[targetKey(t.Id, t.Port)] {
+				if drains && t.HealthState == TargetHealthDraining {
+					remaining = append(remaining, t)
+					continue
+				}
 				removed = append(removed, t)
+				if drains {
+					t.HealthState, t.HealthDesc, t.DeregisteredAt = TargetHealthDraining, "Target deregistration is in progress", now
+					remaining = append(remaining, t)
+				}
 				continue
 			}
 			remaining = append(remaining, t)
@@ -2918,6 +2934,9 @@ func (s *ELBv2ServiceImpl) DescribeTargetHealth(ctx context.Context, input *elbv
 			state = TargetHealthUnused
 			healthDesc = "Target group is not configured to receive traffic from the load balancer"
 			reason = "Target.NotInUse"
+		}
+		if t.HealthState == TargetHealthDraining {
+			reason = "Target.DeregistrationInProgress"
 		}
 
 		health := &elbv2.TargetHealth{

@@ -19,9 +19,9 @@ func (s *ELBv2ServiceImpl) SetEndpointServiceLookup(exists func(ctx context.Cont
 // A create that cannot publish its service within half of it gives up.
 const GatewayClaimGrace = 2 * time.Minute
 
-func (s *ELBv2ServiceImpl) claimNow() time.Time {
-	if s.claimClock != nil {
-		return s.claimClock()
+func (s *ELBv2ServiceImpl) clockNow() time.Time {
+	if s.clock != nil {
+		return s.clock()
 	}
 	return time.Now()
 }
@@ -39,7 +39,7 @@ func (s *ELBv2ServiceImpl) claimHeld(ctx context.Context, lb *LoadBalancerRecord
 	if err != nil || exists {
 		return exists, err
 	}
-	return s.claimNow().Sub(lb.EndpointServiceClaimedAt) < GatewayClaimGrace, nil
+	return s.clockNow().Sub(lb.EndpointServiceClaimedAt) < GatewayClaimGrace, nil
 }
 
 var errGatewayClaimed = errors.New("elbv2: gateway load balancer held by another endpoint service")
@@ -73,7 +73,7 @@ func (s *ELBv2ServiceImpl) ClaimGateway(ctx context.Context, accountID, lbArn, s
 			return false, errGatewayClaimed
 		}
 		r.EndpointServiceID = serviceID
-		r.EndpointServiceClaimedAt = s.claimNow().UTC()
+		r.EndpointServiceClaimedAt = s.clockNow().UTC()
 		return true, nil
 	})
 	switch {

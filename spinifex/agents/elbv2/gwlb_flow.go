@@ -218,17 +218,16 @@ func (ft *FlowTable) remove(f *flow) {
 	delete(ft.byCookie, cookieKey{f.key.Endpoint, f.cookie})
 }
 
-// keeps reports whether an existing flow stays on its target. A target that
-// is gone always loses its flows.
+// keeps reports whether an existing flow stays on its target. A draining
+// target keeps its flows through the delay; once it is gone, only rebalance
+// moves them.
 func (ft *FlowTable) keeps(addr netip.Addr) bool {
 	t, ok := ft.byAddr[addr]
 	switch {
 	case !ok:
-		return false
+		return ft.cfg.FailoverOnDeregistration != "rebalance"
 	case t.health == "unhealthy":
 		return ft.cfg.FailoverOnUnhealthy != "rebalance"
-	case t.health == "draining":
-		return ft.cfg.FailoverOnDeregistration != "rebalance"
 	}
 	return true
 }

@@ -172,6 +172,46 @@ func TestFlowTable_FailoverOnUnhealthy(t *testing.T) {
 	}
 }
 
+// A deregistered appliance keeps its flows while it drains and takes no new
+// ones; once it is removed, only rebalance moves its flows.
+func TestFlowTable_FailoverOnDeregistration(t *testing.T) {
+	for _, mode := range []string{"no_rebalance", "rebalance"} {
+		cfg := gwlbCfg(StickinessFiveTuple, tgt("10.0.9.1", "healthy"), tgt("10.0.9.2", "healthy"))
+		cfg.FailoverOnDeregistration = mode
+		ft, _ := newTable(t, cfg)
+		syn := tcp("10.1.0.5", 40001, "203.0.113.7", 443, tcpFlagSYN)
+		first, _, ok := ft.FromEndpoint(7, syn)
+		require.True(t, ok)
+		other := "10.0.9.1"
+		if first.String() == other {
+			other = "10.0.9.2"
+		}
+
+		draining := cfg
+		draining.Targets = []GWLBTarget{tgt(first.String(), "draining"), tgt(other, "healthy")}
+		ft.Apply(draining)
+		now, _, ok := ft.FromEndpoint(7, reverse(syn, tcpFlagACK))
+		require.True(t, ok)
+		assert.Equal(t, first, now, "%s: a draining appliance keeps its flow", mode)
+		for port := uint16(41000); port < 41032; port++ {
+			a, _, ok := ft.FromEndpoint(7, tcp("10.1.0.5", port, "203.0.113.7", 443, tcpFlagSYN))
+			require.True(t, ok)
+			assert.NotEqual(t, first, a, "a new flow avoids the draining appliance")
+		}
+
+		gone := cfg
+		gone.Targets = []GWLBTarget{tgt(other, "healthy")}
+		ft.Apply(gone)
+		now, _, ok = ft.FromEndpoint(7, reverse(syn, tcpFlagACK))
+		require.True(t, ok)
+		if mode == "no_rebalance" {
+			assert.Equal(t, first, now)
+		} else {
+			assert.Equal(t, other, now.String())
+		}
+	}
+}
+
 // When no appliance is healthy a new flow goes to a random one that is not
 // draining; with none left the packet is dropped.
 func TestFlowTable_FailOpen(t *testing.T) {

@@ -273,6 +273,9 @@ type Target struct {
 	HealthState string `json:"health_state"` // "initial", "healthy", "unhealthy", "draining"
 	HealthDesc  string `json:"health_desc"`  // Reason for current state
 	PrivateIP   string `json:"private_ip"`   // Instance ENI IP, or the target IP for ip-type TGs
+
+	// DeregisteredAt is when a draining gateway target was deregistered.
+	DeregisteredAt time.Time `json:"deregistered_at,omitzero"`
 }
 
 // ListenerRecord represents a stored Listener.

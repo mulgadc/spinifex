@@ -32,7 +32,7 @@ func TestClaimGateway_OneServicePerGateway(t *testing.T) {
 	t.Parallel()
 	svc, _, _, subA1, _, _ := setupGatewayService(t)
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
-	svc.claimClock = func() time.Time { return now }
+	svc.clock = func() time.Time { return now }
 	live := map[string]bool{"vpce-svc-1": true}
 	svc.SetEndpointServiceLookup(func(_ context.Context, id string) (bool, error) { return live[id], nil })
 	arn := claimableGateway(t, svc, "gw", subA1)
@@ -78,7 +78,7 @@ func TestDeleteLoadBalancer_GatewayHeldByEndpointService(t *testing.T) {
 	t.Parallel()
 	svc, _, _, subA1, _, _ := setupGatewayService(t)
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
-	svc.claimClock = func() time.Time { return now }
+	svc.clock = func() time.Time { return now }
 	live := map[string]bool{"vpce-svc-1": true}
 	svc.SetEndpointServiceLookup(func(_ context.Context, id string) (bool, error) { return live[id], nil })
 	arn := claimableGateway(t, svc, "gw", subA1)
@@ -102,7 +102,7 @@ func TestClaimGateway_UnpublishedClaimHoldsThroughTheGrace(t *testing.T) {
 	t.Parallel()
 	svc, _, _, subA1, _, _ := setupGatewayService(t)
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
-	svc.claimClock = func() time.Time { return now }
+	svc.clock = func() time.Time { return now }
 	svc.SetEndpointServiceLookup(func(context.Context, string) (bool, error) { return false, nil })
 	arn := claimableGateway(t, svc, "gw", subA1)
 

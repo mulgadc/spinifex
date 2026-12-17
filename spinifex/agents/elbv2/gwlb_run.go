@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -37,14 +38,16 @@ func (u udpGENEVE) WriteTo(b []byte, dst netip.AddrPort) error {
 }
 
 // trunkHolder lets the trunk open after start, when the first config names it.
-type trunkHolder struct{ t *packetTrunk }
+// trunkHolder is set once, while the GENEVE side already writes through it.
+type trunkHolder struct{ t atomic.Pointer[packetTrunk] }
 
-func (h *trunkHolder) ReadFrame(buf []byte) (int, uint16, error) { return h.t.ReadFrame(buf) }
+func (h *trunkHolder) ReadFrame(buf []byte) (int, uint16, error) { return h.t.Load().ReadFrame(buf) }
 func (h *trunkHolder) WriteFrame(vlan uint16, frame []byte) error {
-	if h.t == nil {
+	t := h.t.Load()
+	if t == nil {
 		return errors.New("no trunk")
 	}
-	return h.t.WriteFrame(vlan, frame)
+	return t.WriteFrame(vlan, frame)
 }
 
 func loadGWLBConfig(path string) (GWLBConfig, error) {
@@ -81,16 +84,22 @@ func RunGWLBForwarder(configPath string) error {
 	trunk := &trunkHolder{}
 	fwd := NewForwarder(NewFlowTable(time.Now, rand.Uint32), trunk, udpGENEVE{conn})
 	errCh := make(chan error, 2)
-	apply := func(cfg GWLBConfig) {
-		if trunk.t == nil && cfg.TrunkMAC != "" {
-			t, err := openTrunk(cfg.TrunkMAC)
-			if err != nil {
-				slog.Error("GWLB trunk unavailable", "err", err)
-			} else {
-				trunk.t = t
-				go func() { errCh <- fwd.serveFrames() }()
-			}
+	// A trunk that is not up yet is opened again on each sweep.
+	openTrunkOnce := func(mac string) {
+		if trunk.t.Load() != nil || mac == "" {
+			return
 		}
+		t, err := openTrunk(mac)
+		if err != nil {
+			slog.Error("GWLB trunk unavailable", "err", err)
+			return
+		}
+		trunk.t.Store(t)
+		go func() { errCh <- fwd.serveFrames() }()
+	}
+	apply := func(next GWLBConfig) {
+		cfg = next
+		openTrunkOnce(cfg.TrunkMAC)
 		fwd.Apply(cfg)
 		slog.Info("GWLB config applied", "targets", len(cfg.Targets), "endpoints", len(cfg.Endpoints))
 	}
@@ -118,6 +127,7 @@ func RunGWLBForwarder(configPath string) error {
 		case err := <-errCh:
 			return fmt.Errorf("GWLB forwarder: %w", err)
 		case <-sweep.C:
+			openTrunkOnce(cfg.TrunkMAC)
 			fwd.flows.Sweep()
 		case <-stats.C:
 			slog.Info("GWLB forwarder", "flows", fwd.flows.Len(), "toAppliance", fwd.Stats.ToAppliance.Load(),

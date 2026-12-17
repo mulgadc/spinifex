@@ -725,6 +725,8 @@ var drainDone = func() {}
 var workDirOpened = func() {}
 
 // WorkDirPresent reads whether this node holds the account's work directory.
+// A directory that the retirement would refuse is an error, so the account's
+// other data is not deleted before it.
 func (s *Service) WorkDirPresent(ctx context.Context, accountID string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -732,11 +734,27 @@ func (s *Service) WorkDirPresent(ctx context.Context, accountID string) (bool, e
 	if s.Config.WorkDir == "" || !validName(accountID) || accountID == pluginDir {
 		return false, fmt.Errorf("no work directory of account %q", accountID)
 	}
-	_, err := os.Lstat(filepath.Join(s.Config.WorkDir, accountID))
+	path := filepath.Join(s.Config.WorkDir, accountID)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("the work directory of %s is not a directory", accountID)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !validJobID("mig", e.Name()) {
+			return false, fmt.Errorf("the work directory of %s holds %s, which is not a migration directory", accountID, e.Name())
+		}
+	}
+	return true, nil
 }
 
 // RetireWorkDir removes the account's OpenTofu work directory on this node

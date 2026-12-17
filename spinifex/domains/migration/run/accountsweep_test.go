@@ -3,6 +3,8 @@ package run
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -162,4 +164,28 @@ func TestAPendingObligationKeepsTheAccountFromClean(t *testing.T) {
 	inv, err := f.retire.Inventory(t.Context(), testAccount)
 	require.NoError(t, err)
 	assert.True(t, inv.Clean(), "%+v", inv.Classes)
+}
+
+// A work directory that the retirement would refuse holds the whole sweep
+// before any delete: the account's objects and records stay, and so does the
+// obligation.
+func TestAnInvalidWorkDirectoryHoldsTheSweepBeforeAnyDelete(t *testing.T) {
+	for name, add := range map[string]func(t *testing.T, dir string){
+		"a file":                func(t *testing.T, dir string) { require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("x"), 0o600)) },
+		"an unknown directory":  func(t *testing.T, dir string) { require.NoError(t, os.Mkdir(filepath.Join(dir, "keep"), 0o700)) },
+		"a link to a directory": func(t *testing.T, dir string) { require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(dir, "mig-9"))) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRetireFixture(t)
+			keys, objects := keysOf(f.kvState()), f.objectKeys("")
+			add(t, filepath.Join(f.nodes[1].Config.WorkDir, testAccount))
+
+			resolved, err := f.sweeper().Pass(t.Context())
+			require.NoError(t, err)
+			assert.Zero(t, resolved)
+			assert.Equal(t, objects, f.objectKeys(""), "no object is deleted")
+			assert.Subset(t, keysOf(f.kvState()), keys, "no key is deleted")
+			assert.True(t, f.pending(), "the obligation stays")
+		})
+	}
 }

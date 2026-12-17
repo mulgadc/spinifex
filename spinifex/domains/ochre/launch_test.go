@@ -167,7 +167,9 @@ func TestLaunchServingVM_StageRunsBeforeDispatch(t *testing.T) {
 func TestLaunchServingVM_StageErrorPreventsDispatch(t *testing.T) {
 	h := newLaunchHarness()
 	in := bundleLaunchInput()
-	in.Stage = func(context.Context, *LaunchOutput) error { return fmt.Errorf("revision conflict: %w", kvstore.ErrConflict) }
+	in.Stage = func(context.Context, *LaunchOutput) error {
+		return fmt.Errorf("revision conflict: %w", kvstore.ErrConflict)
+	}
 
 	out, err := LaunchServingVM(t.Context(), h.deps(), in)
 	require.ErrorContains(t, err, "revision conflict")

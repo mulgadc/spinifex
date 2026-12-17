@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -156,10 +157,19 @@ func (s *Service) startable(ctx context.Context, accountID, assessmentID string)
 // ErrStartMismatch means the client token is bound to another start.
 var ErrStartMismatch = fmt.Errorf("%w: the client token is bound to another start", ErrRefused)
 
-// acceptStart binds the client token to the exact assessment and role of a
-// start, then makes its job. A replay of the same start returns the bound
-// job and writes nothing; any other start under the token is a mismatch.
-func (s *Service) acceptStart(ctx context.Context, p Principal, assessmentID, clientToken string, role RoleBinding) (string, error) {
+// RoleDelegate checks that the caller may pass roleARN to the migration
+// service and that the role trusts it, and returns the role it checked. It is
+// the only IAM read of a start or a retry.
+type RoleDelegate func(ctx context.Context, roleARN string) (RoleBinding, error)
+
+// StartMigrationWithRole binds the client token to the exact assessment and
+// role of a start, then makes its job. A replay of the same start returns the
+// bound job, reads no role and writes nothing; any other start under the
+// token is a mismatch. Only a new start calls delegate.
+func (s *Service) StartMigrationWithRole(ctx context.Context, p Principal, assessmentID, clientToken, roleARN string, delegate RoleDelegate) (string, error) {
+	if s.RoleStarts == nil || !s.RoleStarts() {
+		return "", capability.Refusal()
+	}
 	release, err := s.admit(ctx, p.AccountID, "start-migration")
 	if err != nil {
 		return "", err
@@ -168,11 +178,15 @@ func (s *Service) acceptStart(ctx context.Context, p Principal, assessmentID, cl
 	if clientToken != "" {
 		cur, err := s.Store.readToken(ctx, p.AccountID, clientToken)
 		if err == nil {
-			return replayedStart(cur, assessmentID, role.RoleARN)
+			return replayedStart(cur, assessmentID, roleARN)
 		}
 		if !errors.Is(err, ErrNotFound) {
 			return "", err
 		}
+	}
+	role, err := delegate(ctx, roleARN)
+	if err != nil {
+		return "", err
 	}
 	if _, err := s.startable(ctx, p.AccountID, assessmentID); err != nil {
 		return "", err
@@ -188,7 +202,7 @@ func (s *Service) acceptStart(ctx context.Context, p Principal, assessmentID, cl
 		return "", err
 	}
 	if cur.ID != id {
-		return replayedStart(cur, assessmentID, role.RoleARN)
+		return replayedStart(cur, assessmentID, roleARN)
 	}
 	return id, s.materialise(ctx, b)
 }
@@ -265,9 +279,14 @@ func (s *Service) take(accountID, id, token string) (localCredentials, bool) {
 	return lc, ok
 }
 
+// ErrRoleReplaced means the role of a job was deleted and made again under
+// the same ARN, so the job cannot act as the role that it started with.
+var ErrRoleReplaced = fmt.Errorf("%w: the role of the migration was replaced", ErrRefused)
+
 // RetryMigration runs the plan and the apply of a failed migration again in its
-// project directory and state, with the data it already copied.
-func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID string) error {
+// project directory and state, with the data it already copied. A job with a
+// role checks the role again through delegate before it writes.
+func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID string, delegate RoleDelegate) error {
 	release, err := s.admit(ctx, p.AccountID, "retry-migration")
 	if err != nil {
 		return err
@@ -279,6 +298,10 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 		}
 	}()
 	m, err := s.Store.GetMigration(ctx, p.AccountID, migrationID)
+	if err != nil {
+		return err
+	}
+	authorized, err := retryRole(ctx, m, delegate)
 	if err != nil {
 		return err
 	}
@@ -300,6 +323,9 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 		if cur.Status != StatusFailed {
 			return refused("migration %s is running", migrationID)
 		}
+		if authorized != nil && (cur.Role == nil || *cur.Role != *authorized || cur.FinishedAt != m.FinishedAt) {
+			return refused("migration %s changed while its role was checked; try again", migrationID)
+		}
 		if err := s.applyHere(cur); err != nil {
 			return err
 		}
@@ -315,6 +341,26 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 	running = true
 	go s.prepareApply(cur, results, lc, release)
 	return nil
+}
+
+// retryRole checks the role of a job through delegate and returns the binding
+// that it authorized. A job without a role needs no check.
+func retryRole(ctx context.Context, m *Migration, delegate RoleDelegate) (*RoleBinding, error) {
+	if m.Role == nil {
+		return nil, nil
+	}
+	if delegate == nil {
+		return nil, capability.Refusal()
+	}
+	role, err := delegate(ctx, m.Role.RoleARN)
+	if err != nil {
+		return nil, err
+	}
+	if role.RoleID != m.Role.RoleID {
+		return nil, fmt.Errorf("%w: migration %s", ErrRoleReplaced, m.MigrationID)
+	}
+	authorized := *m.Role
+	return &authorized, nil
 }
 
 // prepareApply loads the assessment and makes the project, off the request,

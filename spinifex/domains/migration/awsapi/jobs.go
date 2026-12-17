@@ -25,7 +25,8 @@ type Jobs interface {
 	GetAssessmentStatus(ctx context.Context, accountID, id string) (*run.AssessmentStatus, error)
 	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.AssessmentStatus, string, error)
 	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
-	RetryMigration(ctx context.Context, p run.Principal, migrationID string) error
+	StartMigrationWithRole(ctx context.Context, p run.Principal, assessmentID, clientToken, roleARN string, delegate run.RoleDelegate) (string, error)
+	RetryMigration(ctx context.Context, p run.Principal, migrationID string, delegate run.RoleDelegate) error
 	GetMigrations(ctx context.Context, accountID string, ids []string) ([]run.MigrationStatus, error)
 	PageMigrations(ctx context.Context, accountID, after string, limit int) ([]run.MigrationStatus, string, error)
 	GetResultsPage(ctx context.Context, accountID, id, token string) (*run.ResultsPage, error)
@@ -350,8 +351,9 @@ func getAssessmentResults(ctx context.Context, d Deps, accountID string, body []
 
 func startMigration(ctx context.Context, d Deps, accountID string, body []byte) (any, error) {
 	var in struct {
-		AssessmentId string
-		ClientToken  string
+		AssessmentId   string
+		ClientToken    string
+		ServiceRoleArn string
 	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
@@ -359,11 +361,21 @@ func startMigration(ctx context.Context, d Deps, accountID string, body []byte) 
 	if err := required("AssessmentId", in.AssessmentId); err != nil {
 		return nil, err
 	}
+	if in.ServiceRoleArn != "" {
+		if err := validServiceRole(accountID, in.ServiceRoleArn); err != nil {
+			return nil, err
+		}
+	}
 	p, err := principal(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
-	id, err := d.Jobs.StartMigration(ctx, p, in.AssessmentId, in.ClientToken)
+	var id string
+	if in.ServiceRoleArn == "" {
+		id, err = d.Jobs.StartMigration(ctx, p, in.AssessmentId, in.ClientToken)
+	} else {
+		id, err = d.Jobs.StartMigrationWithRole(ctx, p, in.AssessmentId, in.ClientToken, in.ServiceRoleArn, d.roleDelegate(ctx, accountID))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +394,12 @@ func retryMigration(ctx context.Context, d Deps, accountID string, body []byte) 
 	if err != nil {
 		return nil, err
 	}
-	if err := d.Jobs.RetryMigration(ctx, p, in.MigrationId); err != nil {
+	err = d.Jobs.RetryMigration(ctx, p, in.MigrationId, d.roleDelegate(ctx, accountID))
+	if errors.Is(err, run.ErrRoleReplaced) {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
+			"The role of migration %s was replaced; start a new migration with the role.", in.MigrationId)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return map[string]string{"MigrationId": in.MigrationId}, nil

@@ -756,6 +756,8 @@ func launchService(config *config.ClusterConfig) error {
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
 		Roster: capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
+		Roles:  iamdomain.NewRoleResolver(iamService),
+		Trust:  stsdomain.ServiceRoleTrust(iamService, migrationv1.ServicePrincipal),
 	}
 	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnvironment)
 	migrationCleanup := startMigrationCleanup(janitorCtx, js, migrationDeps, migrationEnvironment)

@@ -100,7 +100,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		copiedRecord(h, func(m *Migration) { m.Status, m.Phase = StatusFailed, PhaseApply })
 		rev := h.revision()
 		require.NoError(t, h.seal("op-1", 3))
-		err := svc.RetryMigration(t.Context(), principal, testMigID)
+		err := svc.RetryMigration(t.Context(), principal, testMigID, nil)
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
 		assert.Equal(t, rev, h.revision())
 		assert.Equal(t, 0, tofu.count())

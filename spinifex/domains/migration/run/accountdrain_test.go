@@ -382,7 +382,7 @@ func TestADrainWaitsForAStoppedApply(t *testing.T) {
 	}}
 	h, svc, _ := partialApplyFixture(t, nil, false, tf)
 	gate := svc.Admissions.(*accounttermination.Gate)
-	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 	<-applying
 	require.NoError(t, h.seal("op-1", 3))
 	h.evicted(gate)

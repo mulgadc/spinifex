@@ -74,7 +74,7 @@ func partialApplyFixture(t *testing.T, applied []AppliedResource, stateFile bool
 
 func retryEnds(t *testing.T, h *harness, svc *Service) *Migration {
 	t.Helper()
-	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 	return waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status != StatusRunning })
 }
 
@@ -174,7 +174,7 @@ func TestDrainStopsARunningApplyAndSaysSo(t *testing.T) {
 		return nil
 	}}
 	h, svc, _ := partialApplyFixture(t, nil, false, tf)
-	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 	select {
 	case <-applying:
 	case <-time.After(10 * time.Second):

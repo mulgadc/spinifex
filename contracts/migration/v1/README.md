@@ -18,3 +18,7 @@ Compatibility invariant: each change to the classes has a higher `DeclarationVer
 ## Capability
 
 Before the gateway admits migration work, it asks every configured gateway and daemon for its migration capability. Each process answers on `migration.v1.Capability.<role>.<node>`, with no queue group, where the role is `awsgw` or `daemon`. The reply carries the node, the role, the capability contract version and the wiring categories the process cannot prove. The gate opens only when every configured process of both roles replies once, with its own node and role, the current contract version and no missing category. A node that disables migration still answers, because it can serve later and must honour the seal.
+
+## Service principal
+
+`ServicePrincipal` is `migration.spinifex.com`. A role that a migration uses must trust it, and the caller who passes the role must be allowed `iam:PassRole` with `iam:PassedToService` equal to it.

@@ -79,6 +79,9 @@ type Service struct {
 	// Admissions admits each write and job for an account that is not sealed.
 	// Nil admits nothing.
 	Admissions accounttermination.Admitter
+	// RoleStarts opens starts that pass a role. Nil or false refuses each one
+	// before any read, so every process keeps the current token and record shapes.
+	RoleStarts func() bool
 
 	mu sync.Mutex
 	// held are the caller sessions that this process opened for its applies.

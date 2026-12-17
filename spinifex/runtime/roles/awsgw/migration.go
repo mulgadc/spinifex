@@ -21,6 +21,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
@@ -58,6 +59,9 @@ type migrationEnv struct {
 	// RecordReady checks the account-lifecycle record that new migration
 	// work needs. Nil checks the checked-in record.
 	RecordReady func() error
+	// Roles and Trust check a role that a start passes. Nil refuses each one.
+	Roles passrole.Resolver
+	Trust func(accountID, roleARN string) (string, error)
 }
 
 func (env migrationEnv) recordReady() error {
@@ -74,6 +78,7 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 		return migrationawsapi.Deps{}, nil
 	}
 	deps := migrationRegistration(ctx, js, masterKey, env)
+	deps.Roles, deps.Trust = env.Roles, env.Trust
 	deps.Ready = migrationReady(env.recordReady, capability.NewProbe(env.NATS, env.Roster).Gate)
 	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
 }

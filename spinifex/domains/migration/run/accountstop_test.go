@@ -113,7 +113,7 @@ func TestStopAccountEndsARunningApply(t *testing.T) {
 		return nil
 	}}
 	h, svc, _ := partialApplyFixture(t, nil, false, tf)
-	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 	select {
 	case <-applying:
 	case <-time.After(10 * time.Second):
@@ -138,7 +138,7 @@ func TestAStoppedAccountRunsNoLaterJob(t *testing.T) {
 	t.Run("stopped", func(t *testing.T) {
 		h, svc, _ := partialApplyFixture(t, nil, false, &fnTofu{fn: func(context.Context, string, func(string), []string) error { return nil }})
 		svc.StopAccount(testAccount)
-		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 		m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status != StatusRunning })
 		assert.Equal(t, msgAccountClosed, m.StatusMessage)
 		assert.Empty(t, svc.Tofu.(*fnTofu).runs)
@@ -152,7 +152,7 @@ func TestAStoppedAccountRunsNoLaterJob(t *testing.T) {
 		}}
 		h, svc, _ := partialApplyFixture(t, nil, false, tf)
 		svc.StopAccount(otherAccount)
-		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 		m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status != StatusRunning })
 		assert.Equal(t, StatusSucceeded, m.Status)
 	})

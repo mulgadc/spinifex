@@ -47,6 +47,14 @@ func (closedConnections) Get(context.Context, string, string) (connect.Record, e
 	return connect.Record{ConnectionID: "conn-1", AccountID: testAccount, Status: connect.StatusDeleted}, nil
 }
 
+// startWithRole starts with role.RoleARN, and the delegate returns role as
+// the role that it checked.
+func startWithRole(t *testing.T, svc *Service, assessmentID, token string, role RoleBinding) (string, error) {
+	return svc.StartMigrationWithRole(t.Context(), principal, assessmentID, token, role.RoleARN, func(context.Context, string) (RoleBinding, error) {
+		return role, nil
+	})
+}
+
 func roleWithARNBytes(n int) RoleBinding {
 	prefix := "arn:aws:iam::" + testAccount + ":role/"
 	r := testRole
@@ -70,16 +78,16 @@ func TestAStartBindingDoesNotGrowWithTheAssessment(t *testing.T) {
 	svc, _ := newService(t, h, "gw-1")
 	role := roleWithARNBytes(maxRoleARNBytes)
 
-	_, err := svc.acceptStart(t.Context(), principal, "asmt-1", "tok-small", role)
+	_, err := startWithRole(t, svc, "asmt-1", "tok-small", role)
 	require.NoError(t, err)
-	_, err = svc.acceptStart(t.Context(), principal, "asmt-2", "tok-large", role)
+	_, err = startWithRole(t, svc, "asmt-2", "tok-large", role)
 	require.NoError(t, err)
 	small, large := h.tokenValue("tok-small"), h.tokenValue("tok-large")
 	assert.Len(t, large, len(small))
 	assert.LessOrEqual(t, len(large), maxStartBindingBytes)
 
 	before := h.jobKeys()
-	_, err = svc.acceptStart(t.Context(), principal, "asmt-1", "tok-over", roleWithARNBytes(maxRoleARNBytes+1))
+	_, err = startWithRole(t, svc, "asmt-1", "tok-over", roleWithARNBytes(maxRoleARNBytes+1))
 	require.ErrorIs(t, err, ErrRecordShape)
 	assert.Equal(t, before, h.jobKeys(), "a role over the bound binds nothing")
 }
@@ -91,7 +99,7 @@ func TestAnUnchangedStartReplayReturnsTheSameJob(t *testing.T) {
 	completeAssessment(t, h)
 	svc, _ := newService(t, h, "gw-1")
 
-	id, err := svc.acceptStart(t.Context(), principal, "asmt-1", "tok", testRole)
+	id, err := startWithRole(t, svc, "asmt-1", "tok", testRole)
 	require.NoError(t, err)
 	m, err := h.store.GetMigration(t.Context(), testAccount, id)
 	require.NoError(t, err)
@@ -102,7 +110,7 @@ func TestAnUnchangedStartReplayReturnsTheSameJob(t *testing.T) {
 
 	before := h.jobKeys()
 	svc.Connections = closedConnections{}
-	again, err := svc.acceptStart(t.Context(), principal, "asmt-1", "tok", testRole)
+	again, err := startWithRole(t, svc, "asmt-1", "tok", testRole)
 	require.NoError(t, err)
 	assert.Equal(t, id, again)
 	assert.Equal(t, before, h.jobKeys())
@@ -127,11 +135,11 @@ func TestAChangedStartReplayIsAMismatch(t *testing.T) {
 				Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady},
 				Sizes: &JobSizes{RecordBytes: recordFixed, ProjectBytes: 1}}))
 			svc, _ := newService(t, h, "gw-1")
-			_, err := svc.acceptStart(t.Context(), principal, "asmt-1", "tok", testRole)
+			_, err := startWithRole(t, svc, "asmt-1", "tok", testRole)
 			require.NoError(t, err)
 			before := h.jobKeys()
 
-			_, err = svc.acceptStart(t.Context(), principal, replay.assessment, "tok", replay.role)
+			_, err = startWithRole(t, svc, replay.assessment, "tok", replay.role)
 			require.ErrorIs(t, err, ErrStartMismatch)
 			assert.Equal(t, before, h.jobKeys())
 		})
@@ -144,7 +152,7 @@ func TestAChangedStartReplayIsAMismatch(t *testing.T) {
 		require.NoError(t, err)
 		before := h.jobKeys()
 
-		_, err = svc.acceptStart(t.Context(), principal, "asmt-1", "tok", testRole)
+		_, err = startWithRole(t, svc, "asmt-1", "tok", testRole)
 		require.ErrorIs(t, err, ErrStartMismatch)
 		assert.Equal(t, before, h.jobKeys())
 	})
@@ -177,7 +185,7 @@ func TestAStartBoundBeforeAStopIsMadeUnderItsOriginalID(t *testing.T) {
 	errs := make(chan error, 8)
 	for range 4 {
 		wg.Go(func() {
-			_, err := svc.acceptStart(t.Context(), principal, "asmt-1", "tok", changed)
+			_, err := startWithRole(t, svc, "asmt-1", "tok", changed)
 			errs <- err
 		})
 		wg.Go(func() { errs <- svc.MaterialiseStart(t.Context(), b) })
@@ -204,7 +212,7 @@ func TestAStartBoundBeforeAStopIsMadeUnderItsOriginalID(t *testing.T) {
 
 	before := h.jobKeys()
 	require.NoError(t, svc.MaterialiseStart(t.Context(), b))
-	id, err := svc.acceptStart(t.Context(), principal, "asmt-1", "tok", testRole)
+	id, err := startWithRole(t, svc, "asmt-1", "tok", testRole)
 	require.NoError(t, err)
 	assert.Equal(t, b.MigrationID, id)
 	assert.Equal(t, before, h.jobKeys(), "a second materialise and a matching replay write nothing")
@@ -224,7 +232,7 @@ func TestConcurrentFirstStartsBindOneRole(t *testing.T) {
 		wg.Go(func() {
 			role := testRole
 			role.RoleARN += strings.Repeat("x", i)
-			ids[i], errs[i] = svc.acceptStart(t.Context(), principal, "asmt-1", "tok", role)
+			ids[i], errs[i] = startWithRole(t, svc, "asmt-1", "tok", role)
 		})
 	}
 	wg.Wait()

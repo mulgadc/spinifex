@@ -54,7 +54,7 @@ func newService(t *testing.T, h *harness, node string) (*Service, *recordingTofu
 	tofu := &recordingTofu{}
 	return &Service{Store: h.store, Connections: connectionStore{}, Local: fakeSessions{}, Tofu: tofu, NodeID: node,
 		Background: t.Context(), Now: h.clock.Now, Config: Config{Region: "ap-southeast-2", WorkDir: t.TempDir()},
-		Admissions: h.gate(node)}, tofu
+		Admissions: h.gate(node), RoleStarts: func() bool { return true }}, tofu
 }
 
 var principal = Principal{AccountID: testAccount, PrincipalType: "user", UserName: "u"}
@@ -211,7 +211,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 		svc, tofu := newService(t, h, "gw-2")
 		copiedRecord(h, failedApply)
 
-		err := svc.RetryMigration(t.Context(), principal, testMigID)
+		err := svc.RetryMigration(t.Context(), principal, testMigID, nil)
 
 		require.ErrorIs(t, err, ErrRefused)
 		assert.Contains(t, err.Error(), "gateway on node gw-1")
@@ -224,7 +224,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 		svc, tofu := newService(t, h, "gw-1")
 		copiedRecord(h, failedApply)
 
-		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 		waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status == StatusSucceeded })
 		assert.Equal(t, 3, tofu.count())
 	})
@@ -234,7 +234,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 		svc, _ := newService(t, h, "gw-2")
 		copiedRecord(h, failedApply, func(m *Migration) { m.ApplyStarted = false })
 
-		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 		m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status == StatusSucceeded })
 		assert.Equal(t, "gw-2", m.ApplyNode)
 	})
@@ -243,7 +243,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 		svc, _ := newService(t, h, "gw-1")
 		copiedRecord(h)
 
-		require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID), ErrRefused)
+		require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID, nil), ErrRefused)
 	})
 }
 
@@ -334,7 +334,7 @@ func TestRetryRefusesAFailedRecordWhoseCopyNeverFinished(t *testing.T) {
 		m.Status, m.CopyState, m.StatusMessage = StatusFailed, CopyFailed, "read the assessment: gone"
 	})
 
-	require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID), ErrRefused)
+	require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID, nil), ErrRefused)
 	assert.Equal(t, 0, tofu.count())
 	assert.Equal(t, StatusFailed, h.record().Status)
 }
@@ -349,7 +349,7 @@ func TestADR0003S8_RetryGeneratesTheProjectAfterItReturns(t *testing.T) {
 		m.Volumes = []VolumeCopy{{Status: StatusSucceeded, TargetVolumeID: "vol-1", CopyItem: generate.CopyItem{Address: "aws_ebs_volume.d"}}}
 	})
 
-	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID), "an assessment that cannot generate is found after the request")
+	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil), "an assessment that cannot generate is found after the request")
 	m := waitFor(t, h, "the retry fails", func(m *Migration) bool { return m.Status == StatusFailed && m.Phase == PhasePlan })
 	assert.Contains(t, m.StatusMessage, "not complete")
 	assert.Equal(t, 0, tofu.count())
@@ -399,7 +399,7 @@ func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T)
 				m.Applied = []AppliedResource{{Address: "aws_instance.web", Kind: "instance", Action: "create", State: "running", ID: "i-1"}}
 			})
 
-			require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
+			require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
 			m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status == StatusFailed && m.Phase == PhasePlan })
 
 			tofu.mu.Lock()

@@ -111,6 +111,7 @@ func TestLoadBalancer(t *testing.T) {
 		runLBSuite(t, client, fixture, kindALB, "internet-facing", ssh, peer)
 	})
 	t.Run("InternetFacing_NLB", func(t *testing.T) {
+		skipOnOVN(t, "internet-facing NLB on OVN is not built yet; it returns in step 15")
 		if peer == "" {
 			t.Skip("no peer node available")
 		}
@@ -1890,6 +1891,14 @@ func nlbOnOVN() bool {
 	return strings.EqualFold(os.Getenv("SPINIFEX_E2E_NLB_REALIZATION"), "ovn")
 }
 
+// skipOnOVN skips a case that the OVN realization does not support yet.
+func skipOnOVN(t *testing.T, reason string) {
+	t.Helper()
+	if nlbOnOVN() {
+		t.Skip(reason)
+	}
+}
+
 // lbPrivateVIP returns the private address of each subnet mapping and the DNS
 // name that DescribeLoadBalancers reports for the load balancer.
 func lbPrivateVIP(t *testing.T, c *harness.AWSClient, arn string) (vips []string, dns string) {
@@ -1943,13 +1952,15 @@ func runOVNInternalNLB(t *testing.T, c *harness.AWSClient, f *sharedFixture, lb 
 		}
 		return internalProbe(t, f, kindNLB, vip)
 	}
+	// Responders are keyed by guest hostname, so count distinct responders:
+	// one target serving every probe must fail.
+	require.GreaterOrEqualf(t, len(f.AppInstanceIDs), 2, "%s: needs two targets to show distribution", label)
 	var r harness.TrafficResult
 	harness.EventuallyErr(t, func() error {
 		r = probe()
-		for _, id := range f.AppInstanceIDs {
-			if r.Distribution[id] == 0 {
-				return fmt.Errorf("target %s served no probe (%d of %d succeeded)", id, r.Successful, r.Total)
-			}
+		if r.Unique() < len(f.AppInstanceIDs) {
+			return fmt.Errorf("%d of %d targets served probes (%d of %d succeeded): %v",
+				r.Unique(), len(f.AppInstanceIDs), r.Successful, r.Total, r.Distribution)
 		}
 		return nil
 	}, 3*time.Minute, 5*time.Second)

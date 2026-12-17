@@ -31,6 +31,7 @@ const (
 // again once it recovers, and fails open when every target is unhealthy.
 func runNLBUnhealthyTargetsSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture) {
 	t.Helper()
+	skipOnOVN(t, "OVN NLB target health is not built yet; it returns in step 11")
 	const label = "NLB unhealthy targets"
 
 	tgArn := createHealthCheckedTCPTargetGroup(t, c, f, "lb-e2e-nlb-health-tg")

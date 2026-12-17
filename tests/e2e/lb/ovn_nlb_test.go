@@ -575,20 +575,26 @@ func TestOVNNLB_RequestedAddressErrors(t *testing.T) {
 		refused(t, "ovn-addr-outside", mapping(v.subnets[0], "10.224.9.9"), "InvalidConfigurationRequest")
 	})
 	t.Run("FullSubnet", func(t *testing.T) {
+		// A /28 has fewer usable addresses than maxFill, so the fill stops at
+		// the first refused interface whatever code the refusal carries.
 		const maxFill = 20
-		full := false
+		created, full := 0, false
 		for i := 0; i < maxFill; i++ {
 			out, err := c.EC2.CreateNetworkInterface(&ec2.CreateNetworkInterfaceInput{
 				SubnetId:    aws.String(v.subnets[1]),
 				Description: aws.String("ovn nlb e2e fill"),
 			})
 			if err != nil {
-				if strings.Contains(err.Error(), "InsufficientFreeAddresses") {
-					full = true
-					break
+				code := ""
+				var aerr awserr.Error
+				if errors.As(err, &aerr) {
+					code = aerr.Code()
 				}
-				t.Skipf("cannot fill the small subnet with network interfaces: %v", err)
+				t.Logf("OBSERVATION ovn-fill: network interface %d refused with code %q (%v)", i+1, code, err)
+				full = true
+				break
 			}
+			created++
 			eniID := aws.StringValue(out.NetworkInterface.NetworkInterfaceId)
 			t.Cleanup(func() {
 				if _, err := c.EC2.DeleteNetworkInterface(&ec2.DeleteNetworkInterfaceInput{NetworkInterfaceId: aws.String(eniID)}); err != nil {
@@ -596,6 +602,7 @@ func TestOVNNLB_RequestedAddressErrors(t *testing.T) {
 				}
 			})
 		}
+		require.Positive(t, created, "no network interface fit in the small subnet")
 		if !full {
 			t.Skipf("the small subnet still had free addresses after %d network interfaces", maxFill)
 		}

@@ -181,7 +181,7 @@ A multipart upload is in `open_uploads` when load could not close it. The upload
 aws s3api abort-multipart-upload --bucket my-bucket-copy --key big.bin --upload-id <upload_id>
 ```
 
-An entry with no `upload_id` is a start whose reply did not come. Find the upload with `list-multipart-uploads`, then abort it:
+An entry with no `upload_id` is a start whose reply did not come. Find the upload with `list-multipart-uploads`. Another client can have an upload open for the same key, so abort an upload only when its `Initiated` time and initiator match the failed load and no other client uses the key:
 
 ```bash
 aws s3api list-multipart-uploads --bucket my-bucket-copy --prefix big.bin

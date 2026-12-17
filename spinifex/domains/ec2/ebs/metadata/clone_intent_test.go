@@ -42,7 +42,7 @@ func TestListCloneIntentsPartial(t *testing.T) {
 	putRaw(t, objects, corruptKey, []byte("{not json"))
 	require.NoError(t, store.CreateCloneIntent(ctx, ebsmetadata.CloneIntent{AccountID: "000000000000", VolumeID: "vol-blank"}))
 	misfiled, err := json.Marshal(ebsmetadata.CloneIntent{
-		SchemaVersion: ebsmetadata.SchemaVersion, AccountID: "000000000001", VolumeID: "vol-misfiled",
+		SchemaVersion: ebsmetadata.SchemaVersion, AccountID: "000000000001", VolumeID: "vol-misfiled", SnapshotID: "snap-1",
 	})
 	require.NoError(t, err)
 	misfiledKey, err := ebsmetadata.CloneIntentKey("000000000000", "vol-misfiled")

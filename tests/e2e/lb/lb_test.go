@@ -557,6 +557,11 @@ func runLBSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture, kind lbKin
 		assert.Contains(t, lb.ARN, "/net/", label+" ARN must contain /net/")
 	}
 
+	ovn := kind == kindNLB && scheme == "internal" && nlbOnOVN()
+	if ovn {
+		runOVNInternalNLB(t, c, f, lb, label, false)
+		return
+	}
 	if kind == kindNLB {
 		captureLBConsoleOnFailure(t, c, eniDescPrefix, lb)
 	}
@@ -776,6 +781,10 @@ func runUDPNLBSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture) {
 	assert.Equal(t, "network", lb.Type, label+" type")
 	assert.Contains(t, lb.ARN, "/net/", label+" ARN must contain /net/")
 
+	if nlbOnOVN() {
+		runOVNInternalNLB(t, c, f, lb, label, true)
+		return
+	}
 	captureLBConsoleOnFailure(t, c, "net", lb)
 	// The key assertion: NLB targets reach healthy via the agent's active
 	// prober. Pre-feature this timed out (nginx reported empty server lists).
@@ -795,6 +804,13 @@ func runUDPNLBSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture) {
 // runInternalUDPViaClient drives the shared client to send UDP datagrams at the
 // NLB VIP and asserts the echoed hostnames round-robin across both backends.
 func runInternalUDPViaClient(t *testing.T, f *sharedFixture, lbIP, label string) {
+	t.Helper()
+	harness.AssertRoundRobin(t, internalUDPProbe(t, f, lbIP, label), 1, probesPerRun/2, label)
+}
+
+// internalUDPProbe drives probesPerRun UDP datagrams from the shared client to lbIP
+// and returns the parsed distribution.
+func internalUDPProbe(t *testing.T, f *sharedFixture, lbIP, label string) harness.TrafficResult {
 	t.Helper()
 	resultsFile := fmt.Sprintf("nlb-udp-%d.txt", time.Now().UnixNano())
 	order := map[string]any{
@@ -818,9 +834,7 @@ func runInternalUDPViaClient(t *testing.T, f *sharedFixture, lbIP, label string)
 		fmt.Sprintf("http://%s:%d/%s", f.ClientPublicIP, httpPort, resultsFile),
 		10*time.Second)
 	require.NoErrorf(t, err, "fetch %s", resultsFile)
-	harness.AssertRoundRobin(t,
-		harness.VerifyResultsLines(results, "udp"),
-		1, probesPerRun/2, label)
+	return harness.VerifyResultsLines(results, "udp")
 }
 
 // --- LB CRUD helpers -----------------------------------------------------
@@ -1756,6 +1770,13 @@ func launchSharedProbeClient(t *testing.T, c *harness.AWSClient, f *sharedFixtur
 // trigger server, then fetches the results file it wrote and parses it.
 func runInternalTrafficViaClient(t *testing.T, _ *harness.AWSClient, f *sharedFixture, kind lbKind, lbIP string) {
 	t.Helper()
+	harness.AssertRoundRobin(t, internalProbe(t, f, kind, lbIP), 1, probesPerRun/2, string(kind)+" internal")
+}
+
+// internalProbe drives probesPerRun probes from the shared client to lbIP and
+// returns the parsed distribution.
+func internalProbe(t *testing.T, f *sharedFixture, kind lbKind, lbIP string) harness.TrafficResult {
+	t.Helper()
 	var proto, resultsFile string
 	if kind == kindALB {
 		proto, resultsFile = "http", fmt.Sprintf("alb-%d.txt", time.Now().UnixNano())
@@ -1785,9 +1806,7 @@ func runInternalTrafficViaClient(t *testing.T, _ *harness.AWSClient, f *sharedFi
 		fmt.Sprintf("http://%s:%d/%s", f.ClientPublicIP, httpPort, resultsFile),
 		10*time.Second)
 	require.NoErrorf(t, err, "fetch %s", resultsFile)
-	harness.AssertRoundRobin(t,
-		harness.VerifyResultsLines(results, proto),
-		1, probesPerRun/2, string(kind)+" internal")
+	return harness.VerifyResultsLines(results, proto)
 }
 
 // plainHTTPGet fetches a plain-HTTP URL (no TLS). The probe client serves
@@ -1863,4 +1882,86 @@ func assertLBAgentAuthViaIMDS(t *testing.T) {
 
 func base64Encode(s string) string {
 	return base64.StdEncoding.EncodeToString([]byte(s))
+}
+
+// nlbOnOVN reports whether the cluster realizes internal NLBs on OVN. The runner
+// sets SPINIFEX_E2E_NLB_REALIZATION=ovn to match the operator setting.
+func nlbOnOVN() bool {
+	return strings.EqualFold(os.Getenv("SPINIFEX_E2E_NLB_REALIZATION"), "ovn")
+}
+
+// lbPrivateVIP returns the private address of each subnet mapping and the DNS
+// name that DescribeLoadBalancers reports for the load balancer.
+func lbPrivateVIP(t *testing.T, c *harness.AWSClient, arn string) (vips []string, dns string) {
+	t.Helper()
+	out, err := c.ELBv2.DescribeLoadBalancers(&elbv2.DescribeLoadBalancersInput{
+		LoadBalancerArns: []*string{aws.String(arn)},
+	})
+	require.NoError(t, err)
+	require.Len(t, out.LoadBalancers, 1)
+	for _, az := range out.LoadBalancers[0].AvailabilityZones {
+		for _, a := range az.LoadBalancerAddresses {
+			assert.Empty(t, aws.StringValue(a.IpAddress), "an internal NLB must not report a public address")
+			if v := aws.StringValue(a.PrivateIPv4Address); v != "" {
+				vips = append(vips, v)
+			}
+		}
+	}
+	return vips, aws.StringValue(out.LoadBalancers[0].DNSName)
+}
+
+// assertNoLBSystemVM checks that the load balancer has no ENI in the customer
+// account, which is where a system VM would plug in. The VM itself is hidden from
+// DescribeInstances, so its ENI is the visible mark of one.
+func assertNoLBSystemVM(t *testing.T, c *harness.AWSClient, lb lbInfo, label string) {
+	t.Helper()
+	parts := strings.Split(lb.ARN, "/")
+	require.GreaterOrEqualf(t, len(parts), 3, "malformed LB ARN %q", lb.ARN)
+	desc := fmt.Sprintf("ELB net/%s/%s", parts[len(parts)-2], lb.ID)
+	out, err := c.EC2.DescribeNetworkInterfaces(&ec2.DescribeNetworkInterfacesInput{
+		Filters: []*ec2.Filter{{Name: aws.String("description"), Values: []*string{aws.String(desc)}}},
+	})
+	require.NoError(t, err)
+	assert.Emptyf(t, out.NetworkInterfaces, "%s: the OVN realization must launch no system VM (found ENI %q)", label, desc)
+}
+
+// runOVNInternalNLB checks an internal NLB on the OVN realization: no system VM,
+// the DNS name resolves to the VIP, both targets serve through the VIP, and a
+// delete removes the load balancer and silences the VIP.
+func runOVNInternalNLB(t *testing.T, c *harness.AWSClient, f *sharedFixture, lb lbInfo, label string, udp bool) {
+	t.Helper()
+	vips, dns := lbPrivateVIP(t, c, lb.ARN)
+	require.Lenf(t, vips, 1, "%s: DescribeLoadBalancers must report one private VIP", label)
+	vip := vips[0]
+	assertNoLBSystemVM(t, c, lb, label)
+	assertInternalDNS(t, c, lb.ARN, label)
+	assertLBDNSResolves(t, dns, vip, label)
+
+	probe := func() harness.TrafficResult {
+		if udp {
+			return internalUDPProbe(t, f, vip, label)
+		}
+		return internalProbe(t, f, kindNLB, vip)
+	}
+	var r harness.TrafficResult
+	harness.EventuallyErr(t, func() error {
+		r = probe()
+		for _, id := range f.AppInstanceIDs {
+			if r.Distribution[id] == 0 {
+				return fmt.Errorf("target %s served no probe (%d of %d succeeded)", id, r.Successful, r.Total)
+			}
+		}
+		return nil
+	}, 3*time.Minute, 5*time.Second)
+	harness.AssertRoundRobin(t, r, len(f.AppInstanceIDs), probesPerRun/2, label)
+
+	_, err := c.ELBv2.DeleteLoadBalancer(&elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(lb.ARN)})
+	require.NoErrorf(t, err, "%s: delete-load-balancer", label)
+	waitForLBGone(t, c, lb.ARN, 2*time.Minute)
+	harness.EventuallyErr(t, func() error {
+		if got := probe(); got.Successful != 0 {
+			return fmt.Errorf("VIP %s still answers: %d of %d probes succeeded", vip, got.Successful, got.Total)
+		}
+		return nil
+	}, 2*time.Minute, 5*time.Second)
 }

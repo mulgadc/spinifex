@@ -4,6 +4,7 @@
 #             and /__headers echoes the request headers
 #   TCP:9000  echoes <hostname> for NLB TCP suites (also UDP-TG TCP health check)
 #   UDP:9001  echoes <hostname> for NLB UDP suites
+#   TCP:9002  answers each line with "<hostname> <peer-ip> <line>" and keeps the connection open
 INSTANCE_ID=$(hostname)
 
 mkdir -p /tmp/httpd/alpha /tmp/httpd/beta && cd /tmp/httpd
@@ -54,6 +55,18 @@ socketserver.UDPServer.allow_reuse_address = True
 socketserver.UDPServer(("0.0.0.0", 9001), Handler).serve_forever()
 PYEOF
 nohup python3 /tmp/udp_echo.py > /dev/null 2>&1 &
+
+cat > /tmp/line_echo.py << 'PYEOF'
+import socketserver, os
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            msg = "%s %s %s\n" % (os.uname()[1], self.client_address[0], line.decode(errors="replace").strip())
+            self.wfile.write(msg.encode())
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("0.0.0.0", 9002), Handler).serve_forever()
+PYEOF
+nohup python3 /tmp/line_echo.py > /dev/null 2>&1 &
 
 # TCP:8081 health switch the e2e driver flips: /health is 200 until /fail is
 # requested, then 500 until /ok, and /fail also removes :80/hc.html (404) until

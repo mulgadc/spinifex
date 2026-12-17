@@ -92,7 +92,11 @@ const CloseRecordTimeout = 10 * time.Second
 // clearExportOpen records the confirmed close of the holder's own export. A
 // delete request that came during the close does not stop it. A close that is
 // not recorded retains the volume with its export open.
-func (t *task) clearExportOpen(i int) error {
+func (t *task) clearExportOpen(i int) error { return t.recordClose(i, t.node) }
+
+// recordClose records that node confirmed the close of the volume's export,
+// while this task holds the claim and the record names that node and target.
+func (t *task) recordClose(i int, node string) error {
 	src, target := t.vol(i).SourceVolumeID, t.vol(i).TargetVolumeID
 	err := func() error {
 		// A daemon stop must not lose a close the node confirmed.
@@ -106,7 +110,7 @@ func (t *task) clearExportOpen(i int) error {
 			}
 			for k := range cur.Volumes {
 				if v := &cur.Volumes[k]; v.SourceVolumeID == src {
-					if v.ExportNode != t.node || v.TargetVolumeID != target {
+					if v.ExportNode != node || v.TargetVolumeID != target {
 						return fmt.Errorf("the record names export node %q and target %q for volume %s", v.ExportNode, v.TargetVolumeID, src)
 					}
 					v.ExportOpen, v.PublishDone = false, false
@@ -339,6 +343,9 @@ func (t *task) writeVolume(i int) error {
 	if v.ExportOpen {
 		if err := t.closeExport(v, v.ExportNode); err != nil {
 			return t.retainOpen(i, "node %s did not confirm that it closed the export: %v", v.ExportNode, err)
+		}
+		if err := t.recordClose(i, v.ExportNode); err != nil {
+			return err
 		}
 	}
 	// The flag is durable before the publish, and clears only when a node confirms the close.

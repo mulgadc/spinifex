@@ -144,6 +144,43 @@ func TestResumeAfterARecordedCloseDoesNotCloseAgain(t *testing.T) {
 	h.wantSourceContent("vol-old")
 }
 
+// A daemon stop during the close of the previous holder's export does not
+// lose the close: the record shows it, so a later resume does not ask again.
+func TestResumeRecordsThePreviousHoldersCloseAfterAStop(t *testing.T) {
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
+	h.aws.snaps["snap-old"] = true
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+		v.ExportOpen, v.PublishDone = true, true
+	}))
+	ex := h.executor("node-b")
+	px := pauseExports{nodeExports: nodeExports{f: h.exp, node: "node-b"}, entered: make(chan struct{}), release: make(chan struct{}),
+		once: &sync.Once{}}
+	ex.Exports = px
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Scan(ctx) }()
+	select {
+	case <-px.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the resume did not reach the close")
+	}
+	stop()
+	close(px.release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the resume did not end after the stop")
+	}
+
+	require.True(t, h.exp.logged("unpublish:vol-old@node-old"))
+	v := h.record().Volumes[0]
+	assert.False(t, v.ExportOpen, "the close that node-old confirmed is recorded")
+	assert.Equal(t, 0, h.exp.publishes(), "nothing is published after the stop")
+}
+
 func TestResumeRetainsWritingVolumeWhenSourceSnapshotIsGone(t *testing.T) {
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))

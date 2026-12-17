@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"slices"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -63,7 +65,7 @@ type ovnCreatePlan struct {
 
 // planOVNCreate checks the request of an OVN network load balancer against its
 // subnets. It changes nothing.
-func (s *ELBv2ServiceImpl) planOVNCreate(ctx context.Context, subnets []string, requested map[string]string, accountID string) (ovnCreatePlan, error) {
+func (s *ELBv2ServiceImpl) planOVNCreate(ctx context.Context, subnets, groups []string, requested map[string]string, accountID string) (ovnCreatePlan, error) {
 	plan := ovnCreatePlan{cidrs: map[string]string{}}
 	if s.VPCService == nil || s.vipSource() == nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: the OVN realization needs the VPC service")
@@ -90,7 +92,43 @@ func (s *ELBv2ServiceImpl) planOVNCreate(ctx context.Context, subnets []string, 
 			return plan, errors.New(awserrors.ErrorELBv2SubnetNotFound)
 		}
 	}
+	if err := s.checkOVNSecurityGroups(ctx, plan.vpcID, groups, accountID); err != nil {
+		return plan, err
+	}
 	return plan, nil
+}
+
+// checkOVNSecurityGroups refuses a group that is not in the account and the
+// VPC of the load balancer. An OVN load balancer has no ENI whose update would
+// prove it, so the groups are read here.
+func (s *ELBv2ServiceImpl) checkOVNSecurityGroups(ctx context.Context, vpcID string, groups []string, accountID string) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	if s.VPCService == nil {
+		return errors.New(awserrors.ErrorServerInternal)
+	}
+	out, err := s.VPCService.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{GroupIds: aws.StringSlice(groups)}, accountID)
+	if err != nil {
+		switch awserrors.ValidErrorCodeFromError(err) {
+		case awserrors.ErrorInvalidGroupNotFound, awserrors.ErrorInvalidGroupIdMalformed:
+			return awserrors.Errorf(awserrors.ErrorELBv2InvalidSecurityGroup, "One or more security groups do not exist: %v", err)
+		}
+		slog.ErrorContext(ctx, "failed to read the security groups of a load balancer", "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
+	}
+	found := map[string]bool{}
+	for _, g := range out.SecurityGroups {
+		if aws.StringValue(g.VpcId) == vpcID {
+			found[aws.StringValue(g.GroupId)] = true
+		}
+	}
+	for _, id := range groups {
+		if !found[id] {
+			return awserrors.Errorf(awserrors.ErrorELBv2InvalidSecurityGroup, "The security group '%s' does not exist in VPC %s", id, vpcID)
+		}
+	}
+	return nil
 }
 
 // createOVNLoadBalancer stores the record of an OVN network load balancer, then

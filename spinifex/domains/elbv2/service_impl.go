@@ -1513,7 +1513,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	var ovnPlan ovnCreatePlan
 	if ovn {
 		var err error
-		if ovnPlan, err = s.planOVNCreate(ctx, subnets, want.RequestedAddresses, accountID); err != nil {
+		if ovnPlan, err = s.planOVNCreate(ctx, subnets, securityGroups, want.RequestedAddresses, accountID); err != nil {
 			return nil, err
 		}
 	}

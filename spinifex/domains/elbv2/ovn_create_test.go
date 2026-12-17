@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
@@ -374,4 +376,123 @@ func TestOVNLoadBalancerOperationsNeverCallTheVMFleet(t *testing.T) {
 	assert.Empty(t, e.launcher.terminateCalls)
 	assert.Empty(t, e.launcher.rebootCalls)
 	assert.Equal(t, 0, countManagedENIs(t, e.vpcSvc))
+}
+
+func (e *ovnCreateEnv) securityGroup(t *testing.T, name string) string {
+	t.Helper()
+	out, err := e.vpcSvc.CreateSecurityGroup(t.Context(), &ec2.CreateSecurityGroupInput{
+		GroupName:   aws.String(name),
+		Description: aws.String(name),
+		VpcId:       aws.String(e.vpcID),
+	}, testAccountID)
+	require.NoError(t, err)
+	return aws.StringValue(out.GroupId)
+}
+
+func (e *ovnCreateEnv) setGroups(lb *elbv2.LoadBalancer, groups ...string) error {
+	_, err := e.svc.SetSecurityGroups(context.Background(), &elbv2.SetSecurityGroupsInput{
+		LoadBalancerArn: lb.LoadBalancerArn,
+		SecurityGroups:  aws.StringSlice(groups),
+	}, testAccountID)
+	return err
+}
+
+// intentGroups runs the real intent pass and returns the stored groups and generation.
+func (e *ovnCreateEnv) intentGroups(t *testing.T, lb *elbv2.LoadBalancer) ([]string, uint64) {
+	t.Helper()
+	rec := &nlbIntentReconciler{svc: e.svc, subnets: e.vpcSvc, vips: e.vpcSvc, confirm: func(context.Context) error { return nil }}
+	rec.pass(context.Background())
+	entry, err := e.svc.store.intentGet(context.Background(), e.record(t, lb).LoadBalancerID)
+	require.NoError(t, err)
+	in, err := networkv1.DecodeNLBIntent(entry.Value())
+	require.NoError(t, err)
+	return in.SecurityGroupIDs, in.Generation
+}
+
+func TestSetSecurityGroups_OVNReplacesGroupsAndTheNextIntentCarriesThem(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	sgA := e.securityGroup(t, "ovn-sg-a")
+	sgB := e.securityGroup(t, "ovn-sg-b")
+	in := ovnInput("ovn-sg-nlb", e.subnetA)
+	in.SecurityGroups = aws.StringSlice([]string{sgA})
+	lb := e.create(t, in)
+
+	groups, gen := e.intentGroups(t, lb)
+	assert.Equal(t, []string{sgA}, groups)
+
+	require.NoError(t, e.setGroups(lb, sgB))
+	assert.Equal(t, []string{sgB}, e.record(t, lb).SecurityGroups)
+	groups, gen2 := e.intentGroups(t, lb)
+	assert.Equal(t, []string{sgB}, groups)
+	assert.Greater(t, gen2, gen)
+	assert.Empty(t, e.launcher.launchCalls)
+}
+
+func TestSetSecurityGroups_OVNCreatedWithoutGroupsIsRefused(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	sgA := e.securityGroup(t, "ovn-sg-late")
+	lb := e.create(t, ovnInput("ovn-no-sg", e.subnetA))
+
+	err := e.setGroups(lb, sgA)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	assert.Equal(t, 400, status)
+	assert.Empty(t, e.record(t, lb).SecurityGroups)
+}
+
+func TestSetSecurityGroups_OVNMissingGroupIsInvalidSecurityGroup(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	sgA := e.securityGroup(t, "ovn-sg-keep")
+	in := ovnInput("ovn-sg-missing", e.subnetA)
+	in.SecurityGroups = aws.StringSlice([]string{sgA})
+	lb := e.create(t, in)
+
+	for _, bad := range []string{"sg-0123456789abcdef0", "not-a-group"} {
+		err := e.setGroups(lb, sgA, bad)
+		code, status := awsErrCode(t, err)
+		assert.Equal(t, awserrors.ErrorELBv2InvalidSecurityGroup, code, bad)
+		assert.Equal(t, 400, status)
+		assert.Equal(t, []string{sgA}, e.record(t, lb).SecurityGroups, "stored groups stay as they were")
+	}
+}
+
+func TestSetSecurityGroups_OVNGroupOfAnotherVPCIsInvalidSecurityGroup(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	sgA := e.securityGroup(t, "ovn-sg-home")
+	other, err := e.vpcSvc.CreateVpc(t.Context(), &ec2.CreateVpcInput{CidrBlock: aws.String("10.77.0.0/16")}, testAccountID)
+	require.NoError(t, err)
+	foreign, err := e.vpcSvc.CreateSecurityGroup(t.Context(), &ec2.CreateSecurityGroupInput{
+		GroupName: aws.String("foreign"), Description: aws.String("foreign"), VpcId: other.Vpc.VpcId,
+	}, testAccountID)
+	require.NoError(t, err)
+	in := ovnInput("ovn-sg-vpc", e.subnetA)
+	in.SecurityGroups = aws.StringSlice([]string{sgA})
+	lb := e.create(t, in)
+
+	err = e.setGroups(lb, aws.StringValue(foreign.GroupId))
+	code, _ := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidSecurityGroup, code)
+	assert.Equal(t, []string{sgA}, e.record(t, lb).SecurityGroups)
+}
+
+func TestCreateLoadBalancer_OVNMissingGroupIsInvalidSecurityGroupAndStoresNothing(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	in := ovnInput("ovn-bad-sg", e.subnetA)
+	in.SecurityGroups = aws.StringSlice([]string{"sg-0123456789abcdef0"})
+
+	_, err := e.svc.CreateLoadBalancer(context.Background(), in, testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidSecurityGroup, code)
+	assert.Equal(t, 400, status)
+
+	all, err := e.svc.store.ListLoadBalancers(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, all)
+	in.SecurityGroups = nil
+	e.create(t, in)
 }

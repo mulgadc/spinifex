@@ -79,8 +79,11 @@ func (s *ELBv2ServiceImpl) SetSecurityGroups(ctx context.Context, input *elbv2.S
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
 	// Group changes re-attach appliance ENIs, which only the appliance
-	// realization owns.
-	if lb.Realization != "" {
+	// realization owns. An OVN load balancer stores the groups for its intent.
+	if lb.State == StateDeleting {
+		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
+	}
+	if lb.Realization != "" && lb.Realization != RealizationOVN {
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
 			"SetSecurityGroups is not supported for load balancer %s with realization %q.", lb.LoadBalancerID, lb.Realization)
 	}
@@ -109,8 +112,12 @@ func (s *ELBv2ServiceImpl) SetSecurityGroups(ctx context.Context, input *elbv2.S
 		return nil, errors.New(awserrors.ErrorELBv2InvalidConfigurationRequest)
 	}
 
-	// Re-attach to each ENI; failure aborts before the record is persisted.
-	if s.VPCService != nil {
+	if lb.Realization == RealizationOVN {
+		if err := s.checkOVNSecurityGroups(ctx, lb.VpcId, sgs, accountID); err != nil {
+			return nil, err
+		}
+	} else if s.VPCService != nil {
+		// Re-attach to each ENI; failure aborts before the record is persisted.
 		for _, eniID := range lb.ENIs {
 			if _, err := s.VPCService.ModifyNetworkInterfaceAttribute(ctx, &ec2.ModifyNetworkInterfaceAttributeInput{
 				NetworkInterfaceId: aws.String(eniID),

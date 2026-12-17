@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -191,4 +192,32 @@ func createTestSG(t *testing.T, vpcSvc *ec2vpc.VPCServiceImpl, vpcID string) str
 	}, testAccountID)
 	require.NoError(t, err)
 	return aws.StringValue(out.GroupId)
+}
+
+// A recovered gateway node keeps its trunk, so its endpoints keep their VLANs;
+// a network load balancer node gets no trunk.
+func TestRebuildSystemInstanceInput_GatewayKeepsTheTrunk(t *testing.T) {
+	t.Parallel()
+	svc, _, mock, subA1, _, _ := setupGatewayService(t)
+	mock.launchResult = &SystemInstanceOutput{InstanceID: "i-gw", PrivateIP: "10.0.30.5"}
+	out, err := svc.CreateLoadBalancer(context.Background(), gatewayInput("gw", subA1), testAccountID)
+	require.NoError(t, err)
+	svc.WaitLaunches()
+	lb, err := svc.store.GetLoadBalancerByArn(t.Context(), aws.StringValue(out.LoadBalancers[0].LoadBalancerArn))
+	require.NoError(t, err)
+
+	rebuilt, err := svc.RebuildSystemInstanceInput(RecoveryContext{InstanceID: "i-gw", InstanceType: "sys.micro"})
+	require.NoError(t, err)
+	require.NotNil(t, rebuilt.Trunk)
+	assert.Equal(t, topology.TrunkPort(lb.LoadBalancerID), rebuilt.Trunk.Port)
+	assert.Equal(t, topology.TrunkMAC(lb.LoadBalancerID), rebuilt.NICs[len(rebuilt.NICs)-1].MAC)
+
+	mock.launchResult = &SystemInstanceOutput{InstanceID: "i-nlb", PrivateIP: "10.0.30.6"}
+	_, err = svc.CreateLoadBalancer(context.Background(), &elbv2.CreateLoadBalancerInput{Name: aws.String("nlb"), Type: aws.String("network"),
+		Subnets: aws.StringSlice([]string{subA1})}, testAccountID)
+	require.NoError(t, err)
+	svc.WaitLaunches()
+	plain, err := svc.RebuildSystemInstanceInput(RecoveryContext{InstanceID: "i-nlb", InstanceType: "sys.micro"})
+	require.NoError(t, err)
+	assert.Nil(t, plain.Trunk)
 }

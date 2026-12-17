@@ -24,14 +24,14 @@ func validLiteralKVKey(key string) bool {
 	return literalKVKey.MatchString(key) && key[0] != '.' && key[len(key)-1] != '.' && !strings.Contains(key, "..")
 }
 
-// fixtureLeaderGet point-reads key as the stream leader holds it. An absent,
+// leaderGet point-reads key as the stream leader holds it. An absent,
 // deleted or purged key is jetstream.ErrKeyNotFound, a key that is not one
 // literal subject is jetstream.ErrInvalidKey, and any other failure is an error.
-type fixtureLeaderGet func(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
+type leaderGet func(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
 
 // leaderGetOf reads bucket's keys by one stream message get, which only the
 // stream leader answers, so a lagging replica's older value is never seen.
-func leaderGetOf(js jetstream.JetStream, bucket string) fixtureLeaderGet {
+func leaderGetOf(js jetstream.JetStream, bucket string) leaderGet {
 	return func(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
 		if !validLiteralKVKey(key) {
 			return nil, jetstream.ErrInvalidKey

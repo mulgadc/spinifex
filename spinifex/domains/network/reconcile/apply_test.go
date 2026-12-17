@@ -1027,7 +1027,7 @@ func TestReconcile_ApplySGs_SparesMidPassSecurityGroup(t *testing.T) {
 		return fresh, nil
 	}
 
-	if err := r.reconcile(ctx, freshIntent(t), true, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), true); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 
@@ -1072,7 +1072,7 @@ func TestReconcile_PruneOrphanPorts_SparesMidPassENI(t *testing.T) {
 	r, m := newTestReconciler(t)
 	ctx := context.Background()
 
-	if err := r.reconcile(ctx, freshIntent(t), false, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), false); err != nil {
 		t.Fatalf("reconcile (seed): %v", err)
 	}
 	for _, eniID := range []string{"eni-fresh", "eni-dead"} {
@@ -1115,7 +1115,7 @@ func TestReconcile_PruneOrphanPorts_SkipsOnReloadError(t *testing.T) {
 	r, m := newTestReconciler(t)
 	ctx := context.Background()
 
-	if err := r.reconcile(ctx, freshIntent(t), false, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), false); err != nil {
 		t.Fatalf("reconcile (seed): %v", err)
 	}
 	orphan := &nbdb.LogicalSwitchPort{
@@ -1178,7 +1178,7 @@ func TestReconcile_PruneOrphanPorts_ReloadsAfterListing(t *testing.T) {
 	r, m := newTestReconciler(t)
 	ctx := context.Background()
 
-	if err := r.reconcile(ctx, freshIntent(t), false, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), false); err != nil {
 		t.Fatalf("reconcile (seed): %v", err)
 	}
 	racing := &racingOVN{Client: m}

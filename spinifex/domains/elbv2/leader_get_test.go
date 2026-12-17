@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFixtureLeaderGet_ExactValueRevisionAndAbsence(t *testing.T) {
+func TestLeaderGet_ExactValueRevisionAndAbsence(t *testing.T) {
 	_, nc, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: KVBucketELBv2, History: 1})
 	require.NoError(t, err)

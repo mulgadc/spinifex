@@ -56,7 +56,7 @@ type Store struct {
 
 	// pointGet reads one load balancer, target group or listener record. It asks
 	// the stream leader, so a replica that is behind is never its source.
-	pointGet fixtureLeaderGet
+	pointGet leaderGet
 
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
@@ -157,6 +157,13 @@ func fixtureRetained(raw []byte) bool {
 	}
 	var sealed bool
 	return json.Unmarshal(row["sealed"], &sealed) == nil && sealed
+}
+
+// definiteKVConflict is true when the server refused a conditional write, so
+// the write did not happen. Any other error leaves the outcome unknown.
+func definiteKVConflict(err error) bool {
+	return errors.Is(err, jetstream.ErrKeyExists) || errors.Is(err, jetstream.ErrKeyRevisionMismatch) ||
+		kvstore.IsRevisionConflict(err)
 }
 
 // ClaimLBName atomically claims the LB name; ok=true means this caller owns it,

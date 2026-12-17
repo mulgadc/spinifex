@@ -233,6 +233,89 @@ func TestEnsure_DefiniteRefusalKeepsServingENI(t *testing.T) {
 	assert.Empty(t, got.WeightsVolumeID, "the claim no longer names the released primary volume")
 }
 
+// blockingAttacher holds every attach until release closes, and counts calls.
+type blockingAttacher struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	calls   atomic.Int32
+}
+
+func newBlockingAttacher() *blockingAttacher {
+	return &blockingAttacher{started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (a *blockingAttacher) AttachVolume(ctx context.Context, _, _, _, device string) (string, error) {
+	a.calls.Add(1)
+	a.once.Do(func() { close(a.started) })
+	select {
+	case <-a.release:
+		return device, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// A started VM's ID is durable before its first weights attachment, so a
+// restart during the attach still finds the VM through the claim.
+func TestEnsure_StartedInstanceIDRecordedBeforeAttach(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	att := newBlockingAttacher()
+	s, nc := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, nil,
+		func(d *LaunchDeps) { d.Attacher = att })
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	<-att.started
+
+	reopened := newEndpointStore(serviceJetStream(nc))
+	got, found, err := reopened.get(t.Context(), resolveKey(awsidentifiers.GlobalAccountID, testModelID))
+	close(att.release)
+	s.WaitLaunches()
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "i-1", got.InstanceID, "the started VM is named while its attach is pending")
+	assert.Equal(t, "eni-2", got.ENIID)
+}
+
+// A refused instance-ID write keeps the started VM and stops the launch; the
+// claim still names the staged ENI and weights.
+func TestEnsure_RefusedInstanceRecordKeepsVM(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	att := newBlockingAttacher()
+	close(att.release)
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	bump := func(s *Service, _ *nats.Conn) {
+		rec, rev, found, err := s.store.getRevision(context.Background(), key)
+		if assert.NoError(t, err) && assert.True(t, found) {
+			rec.Generation++
+			_, err = s.store.CompareAndSet(context.Background(), key, &rec, rev)
+			assert.NoError(t, err, "fixture: another writer moves the revision")
+		}
+	}
+	s, nc := newServiceWithTransport(t, h, &stubRoundTripper{statusCode: http.StatusOK}, bump,
+		func(d *LaunchDeps) { d.Attacher = att })
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+
+	assert.Empty(t, h.launcher.terminations(), "the started VM is kept")
+	assert.Zero(t, att.calls.Load(), "the launch stops before any attach")
+	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
+	assert.Empty(t, h.volumes.deleted, "the weights volumes are kept")
+	reopened := newEndpointStore(serviceJetStream(nc))
+	got, found, err := reopened.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found, "the claim is kept")
+	assert.Equal(t, StateStarting, got.State)
+	assert.Equal(t, "eni-2", got.ENIID, "the claim names the staged ENI")
+	assert.Nil(t, got.PendingENI)
+	assert.Len(t, got.Members, 3, "the claim names the staged weights")
+}
+
 // afterLaunchLauncher runs after once a fake launch has started its VM.
 type afterLaunchLauncher struct {
 	*fakeInstanceLauncher

@@ -1898,6 +1898,39 @@ func TestListPolicyCalls_EnumViolations(t *testing.T) {
 	}
 }
 
+func TestListEntitiesForPolicy_UnknownPolicyIsNoSuchEntity(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	policyARN := "arn:aws:iam::" + testAccountID + ":policy/Ghost"
+
+	_, err := svc.ListEntitiesForPolicy(testAccountID, &iam.ListEntitiesForPolicyInput{
+		PolicyArn: aws.String(policyARN),
+	})
+	requireIAMError(t, err, awserrors.ErrorIAMNoSuchEntity, "Policy "+policyARN+" does not exist or is not attachable.")
+}
+
+// A filter that would answer empty must not bypass policy lookup or validation
+// of the other members either.
+func TestListEntitiesForPolicy_ValidatesBeforeEmptyResults(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	missingARN := "arn:aws:iam::" + testAccountID + ":policy/Ghost"
+
+	_, err := svc.ListEntitiesForPolicy(testAccountID, &iam.ListEntitiesForPolicyInput{
+		PolicyArn:         aws.String(missingARN),
+		PolicyUsageFilter: aws.String(iam.PolicyUsageTypePermissionsBoundary),
+	})
+	requireIAMError(t, err, awserrors.ErrorIAMNoSuchEntity, "Policy "+missingARN+" does not exist or is not attachable.")
+
+	_, err = svc.ListEntitiesForPolicy(testAccountID, &iam.ListEntitiesForPolicyInput{
+		PolicyArn:         aws.String("arn:aws:iam::aws:policy/ReadOnlyAccess"),
+		PolicyUsageFilter: aws.String(iam.PolicyUsageTypePermissionsBoundary),
+		EntityFilter:      aws.String("Bogus"),
+	})
+	requireIAMError(t, err, awserrors.ErrorValidationError,
+		"1 validation error detected: Value at 'entityFilter' failed to satisfy constraint: Member must satisfy enum value set: ["+strings.Join(iam.EntityType_Values(), ", ")+"]")
+}
+
 func TestListEntitiesForPolicy_Empty(t *testing.T) {
 	t.Parallel()
 	svc := setupTestIAMService(t)

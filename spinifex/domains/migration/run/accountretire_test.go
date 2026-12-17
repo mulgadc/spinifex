@@ -629,23 +629,6 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 		"truncated summary":  key(statusKey(acct, "asmt-9"), "{"),
 		"extra segment":      key(migrationStatusKey(acct, "mig-2")+".x", "{}"),
 		"bad client token":   key("token."+acct+".zz", "conn-1"),
-		"foreign start":      key(tokenKey(acct, "tok-x"), startJSON(t, otherAccount, nil)),
-		"unknown start field": key(tokenKey(acct, "tok-x"), strings.Replace(startJSON(t, acct, nil), "{", `{"extra":1,`, 1)),
-		"start of a foreign role": key(tokenKey(acct, "tok-x"), startJSON(t, acct, func(b *StartBinding) {
-			b.Role.RoleARN = "arn:aws:iam::" + otherAccount + ":role/migration"
-		})),
-		"record of a foreign role": func(f *retireFixture) string {
-			k := migrationKey(acct, "mig-2")
-			e, err := f.h.kv.Get(f.h.t.Context(), k)
-			require.NoError(f.h.t, err)
-			var m Migration
-			require.NoError(f.h.t, json.Unmarshal(e.Value(), &m))
-			m.Role = &RoleBinding{RoleARN: "arn:aws:iam::" + otherAccount + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-2")}
-			raw, err := json.Marshal(m)
-			require.NoError(f.h.t, err)
-			f.put(k, string(raw))
-			return k
-		},
 		"unknown index kind": key("jobidx.copy."+acct, `{"last":0}`),
 		"negative chunk":     key("jobidx.mig."+acct+".-1", `{"ids":[]}`),
 		"connection chunk":   key("connidx."+acct+".abc.-1", `{"ids":[]}`),
@@ -656,6 +639,23 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 			f.put(k, string(e.Value())+" {}")
 			return k
 		},
+	}
+	cases["foreign start"] = key(tokenKey(acct, "tok-x"), startJSON(t, otherAccount, nil))
+	cases["unknown start field"] = key(tokenKey(acct, "tok-x"), strings.Replace(startJSON(t, acct, nil), "{", `{"extra":1,`, 1))
+	cases["start of a foreign role"] = key(tokenKey(acct, "tok-x"), startJSON(t, acct, func(b *StartBinding) {
+		b.Role.RoleARN = "arn:aws:iam::" + otherAccount + ":role/migration"
+	}))
+	cases["record of a foreign role"] = func(f *retireFixture) string {
+		k := migrationKey(acct, "mig-2")
+		e, err := f.h.kv.Get(f.h.t.Context(), k)
+		require.NoError(f.h.t, err)
+		var m Migration
+		require.NoError(f.h.t, json.Unmarshal(e.Value(), &m))
+		m.Role = &RoleBinding{RoleARN: "arn:aws:iam::" + otherAccount + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-2")}
+		raw, err := json.Marshal(m)
+		require.NoError(f.h.t, err)
+		f.put(k, string(raw))
+		return k
 	}
 	for name, add := range cases {
 		t.Run(name, func(t *testing.T) {

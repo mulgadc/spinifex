@@ -163,7 +163,7 @@ func TestARetireRemovesNothingOutsideTheMigrationDirectories(t *testing.T) {
 	assert.DirExists(t, stray)
 }
 
-// stuckDir never finishes a read until its context ends.
+// stuckDir blocks each read until its context ends, unlike a real os.Lstat.
 type stuckDir struct{}
 
 func (stuckDir) WorkDirPresent(ctx context.Context, _ string) (bool, error) {
@@ -176,8 +176,9 @@ func (stuckDir) RetireWorkDir(ctx context.Context, _, _ string, _ uint64) error 
 	return ctx.Err()
 }
 
-// A gateway whose read hangs answers failed inside the requester's wait, so
-// the requester reads a failure and not silence.
+// A read that stops at its context answers failed inside the requester's
+// wait. A real hung mount does not stop, so it gives no reply; the requester
+// reads that silence as incomplete too.
 func TestAHungGatewayAnswersBeforeTheRequesterGivesUp(t *testing.T) {
 	_, nc, _ := testutil.StartTestJetStream(t)
 	stop, err := ServeWorkDir(nc, migrationv1.RoleGateway, "gw-a", stuckDir{})

@@ -192,7 +192,11 @@ func ServeWorkDir(nc *nats.Conn, role, node string, local run.WorkDirOwners) (fu
 	for _, action := range []string{migrationv1.WorkDirActionPresent, migrationv1.WorkDirActionRetire} {
 		sub, err := nc.Subscribe(migrationv1.WorkDirSubject(role, node, action), func(msg *nats.Msg) {
 			var req migrationv1.WorkDirRequest
-			if json.Unmarshal(msg.Data, &req) != nil || req.Node != node || req.Role != role {
+			if err := json.Unmarshal(msg.Data, &req); err != nil {
+				slog.Warn("migration work directory: request not decoded", "subject", msg.Subject, "err", err)
+				return
+			}
+			if req.Node != node || req.Role != role {
 				return
 			}
 			bound := workDirPresentAnswer
@@ -206,6 +210,7 @@ func ServeWorkDir(nc *nats.Conn, role, node string, local run.WorkDirOwners) (fu
 			reply.ContractVersion = migrationv1.WorkDirContractVersion
 			data, err := json.Marshal(reply)
 			if err != nil {
+				slog.Warn("migration work directory: reply not encoded", "subject", msg.Subject, "err", err)
 				return
 			}
 			out := nats.NewMsg("")

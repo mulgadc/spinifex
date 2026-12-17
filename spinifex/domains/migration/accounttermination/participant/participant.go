@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 
 	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
@@ -58,9 +57,8 @@ func (r Retire) Seal(ctx context.Context, accountID, operationID string, fence u
 
 // Server answers the migration participant routes.
 type Server struct {
-	// Open returns the owner over the migration bucket. An error that wraps
-	// jetstream.ErrBucketNotFound means the bucket was never created, so the
-	// account has no migration data.
+	// Open returns the owner over the migration bucket. Any error leaves every
+	// class incomplete.
 	Open func(ctx context.Context) (Owner, error)
 	// Timeout bounds one answer. Zero uses the default.
 	Timeout time.Duration
@@ -74,7 +72,8 @@ func (s *Server) Serve(nc *nats.Conn) (func(), error) {
 	}
 	inv, err := nc.QueueSubscribe(accountlifecyclev1.InventorySubject(migrationv1.ParticipantName), QueueGroup, func(msg *nats.Msg) {
 		var req accountlifecyclev1.InventoryRequest
-		if json.Unmarshal(msg.Data, &req) != nil {
+		if err := json.Unmarshal(msg.Data, &req); err != nil {
+			slog.Warn("migration participant: request not decoded", "subject", msg.Subject, "err", err)
 			return
 		}
 		ctx, cancel := s.context()
@@ -86,7 +85,8 @@ func (s *Server) Serve(nc *nats.Conn) (func(), error) {
 	}
 	term, err := nc.QueueSubscribe(accountlifecyclev1.TerminateSubject(migrationv1.ParticipantName), QueueGroup, func(msg *nats.Msg) {
 		var req accountlifecyclev1.TerminateRequest
-		if json.Unmarshal(msg.Data, &req) != nil {
+		if err := json.Unmarshal(msg.Data, &req); err != nil {
+			slog.Warn("migration participant: request not decoded", "subject", msg.Subject, "err", err)
 			return
 		}
 		ctx, cancel := s.context()
@@ -110,6 +110,7 @@ func (s *Server) context() (context.Context, context.CancelFunc) {
 func respond(msg *nats.Msg, v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
+		slog.Warn("migration participant: reply not encoded", "subject", msg.Subject, "err", err)
 		return
 	}
 	_ = msg.Respond(data)
@@ -128,10 +129,8 @@ func (s *Server) Inventory(ctx context.Context, req accountlifecyclev1.Inventory
 		ctx, cancel = context.WithTimeout(ctx, previewTimeout)
 		defer cancel()
 	}
-	owner, absent, err := s.open(ctx)
+	owner, err := s.open(ctx)
 	switch {
-	case absent:
-		reply.Classes = classes(accountlifecyclev1.StatusClean, "")
 	case err != nil:
 		reply.Classes = classes(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
 	case req.Bounded:
@@ -149,11 +148,7 @@ func (s *Server) Terminate(ctx context.Context, req accountlifecyclev1.Terminate
 		AccountID: req.AccountID, Participant: migrationv1.ParticipantName,
 		DeclarationVersion: migrationv1.DeclarationVersion, ContractVersion: accountlifecyclev1.ContractVersion,
 	}
-	owner, absent, err := s.open(ctx)
-	if absent {
-		reply.Classes = classes(accountlifecyclev1.StatusClean, "")
-		return reply
-	}
+	owner, err := s.open(ctx)
 	if err != nil {
 		reply.Classes = classes(accountlifecyclev1.StatusIncomplete, accountlifecyclev1.ReasonStoreError)
 		return reply
@@ -177,16 +172,13 @@ func (s *Server) Terminate(ctx context.Context, req accountlifecyclev1.Terminate
 	return reply
 }
 
-func (s *Server) open(ctx context.Context) (owner Owner, absent bool, err error) {
-	owner, err = s.Open(ctx)
-	if errors.Is(err, jetstream.ErrBucketNotFound) {
-		return nil, true, nil
-	}
+func (s *Server) open(ctx context.Context) (Owner, error) {
+	owner, err := s.Open(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "migration participant: the migration store is unreadable", "err", err)
-		return nil, false, err
+		return nil, err
 	}
-	return owner, false, nil
+	return owner, nil
 }
 
 func (s *Server) read(ctx context.Context, owner Owner, accountID string) []accountlifecyclev1.ClassReport {

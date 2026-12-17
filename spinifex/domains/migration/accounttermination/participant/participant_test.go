@@ -108,7 +108,9 @@ func report(statusByClass map[string]string) []accountlifecyclev1.ClassReport {
 	return out
 }
 
-func TestAStoreNeverCreatedAnswersClean(t *testing.T) {
+// A missing bucket is not proof of no data: the cleanup creates the bucket at
+// start, so its absence leaves every class incomplete and creates nothing.
+func TestAMissingStoreAnswersIncomplete(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	s := &Server{Open: func(ctx context.Context) (Owner, error) {
 		if _, err := js.KeyValue(ctx, "spinifex-migration-absent"); err != nil {
@@ -117,12 +119,11 @@ func TestAStoreNeverCreatedAnswersClean(t *testing.T) {
 		return nil, errors.New("the bucket must not exist in this test")
 	}}
 	inv := s.Inventory(t.Context(), accountlifecyclev1.InventoryRequest{AccountID: account})
-	assert.Equal(t, every(accountlifecyclev1.StatusClean), statuses(inv.Classes))
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(inv.Classes))
 	term := s.Terminate(t.Context(), accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
-	assert.Equal(t, every(accountlifecyclev1.StatusClean), statuses(term.Classes))
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(term.Classes))
 	assert.Empty(t, term.Blocked)
 
-	// Answering clean creates no bucket.
 	_, err := js.KeyValue(t.Context(), "spinifex-migration-absent")
 	require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
 }

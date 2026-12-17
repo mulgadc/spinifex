@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/nats-io/nats.go/jetstream"
@@ -74,33 +75,9 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 		return "", err
 	}
 	defer release()
-	a, err := s.Store.GetAdmission(ctx, p.AccountID, assessmentID)
-	if errors.Is(err, ErrNotFound) {
-		return "", refused("assessment %s has no admission record, for example because it was made before this release; run a new assessment", assessmentID)
-	}
+	rec, err := s.startable(ctx, p.AccountID, assessmentID)
 	if err != nil {
 		return "", err
-	}
-	if a.Status != StatusSucceeded || !a.Complete {
-		return "", refused("assessment %s is not complete", assessmentID)
-	}
-	if a.Blocked {
-		return "", refused("assessment %s holds resources that Spinifex cannot create", assessmentID)
-	}
-	switch {
-	case a.RecordBytes == 0 || a.ProjectBytes == 0:
-		return "", refused("assessment %s has no size record, for example because it was made before this release; run a new assessment", assessmentID)
-	case a.RecordBytes > maxRecordBytes:
-		return "", refused("a migration of assessment %s needs a record of %d KiB, above the limit of %d KiB; split the workload with the selector", assessmentID, a.RecordBytes>>10, maxRecordBytes>>10)
-	case a.ProjectBytes > maxProjectBytes:
-		return "", refused("the project of assessment %s is %d KiB, above the limit of %d MiB; split the workload with the selector", assessmentID, a.ProjectBytes>>10, maxProjectBytes>>20)
-	}
-	rec, err := s.activeConnection(ctx, p.AccountID, a.ConnectionID)
-	if err != nil {
-		return "", err
-	}
-	if rec.DataRoleARN == "" {
-		return "", refused("the connection has no data-copy role; update the stack")
 	}
 	id, err := newID("mig")
 	if err != nil {
@@ -140,6 +117,119 @@ func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID,
 		return "", err
 	}
 	return id, nil
+}
+
+// startable checks that an assessment can start a migration and returns
+// its connection.
+func (s *Service) startable(ctx context.Context, accountID, assessmentID string) (connect.Record, error) {
+	a, err := s.Store.GetAdmission(ctx, accountID, assessmentID)
+	if errors.Is(err, ErrNotFound) {
+		return connect.Record{}, refused("assessment %s has no admission record, for example because it was made before this release; run a new assessment", assessmentID)
+	}
+	if err != nil {
+		return connect.Record{}, err
+	}
+	if a.Status != StatusSucceeded || !a.Complete {
+		return connect.Record{}, refused("assessment %s is not complete", assessmentID)
+	}
+	if a.Blocked {
+		return connect.Record{}, refused("assessment %s holds resources that Spinifex cannot create", assessmentID)
+	}
+	switch {
+	case a.RecordBytes == 0 || a.ProjectBytes == 0:
+		return connect.Record{}, refused("assessment %s has no size record, for example because it was made before this release; run a new assessment", assessmentID)
+	case a.RecordBytes > maxRecordBytes:
+		return connect.Record{}, refused("a migration of assessment %s needs a record of %d KiB, above the limit of %d KiB; split the workload with the selector", assessmentID, a.RecordBytes>>10, maxRecordBytes>>10)
+	case a.ProjectBytes > maxProjectBytes:
+		return connect.Record{}, refused("the project of assessment %s is %d KiB, above the limit of %d MiB; split the workload with the selector", assessmentID, a.ProjectBytes>>10, maxProjectBytes>>20)
+	}
+	rec, err := s.activeConnection(ctx, accountID, a.ConnectionID)
+	if err != nil {
+		return connect.Record{}, err
+	}
+	if rec.DataRoleARN == "" {
+		return connect.Record{}, refused("the connection has no data-copy role; update the stack")
+	}
+	return rec, nil
+}
+
+// ErrStartMismatch means the client token is bound to another start.
+var ErrStartMismatch = fmt.Errorf("%w: the client token is bound to another start", ErrRefused)
+
+// acceptStart binds the client token to the exact assessment and role of a
+// start, then makes its job. A replay of the same start returns the bound
+// job and writes nothing; any other start under the token is a mismatch.
+func (s *Service) acceptStart(ctx context.Context, p Principal, assessmentID, clientToken string, role RoleBinding) (string, error) {
+	release, err := s.admit(ctx, p.AccountID, "start-migration")
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if clientToken != "" {
+		cur, err := s.Store.readToken(ctx, p.AccountID, clientToken)
+		if err == nil {
+			return replayedStart(cur, assessmentID, role.RoleARN)
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return "", err
+		}
+	}
+	if _, err := s.startable(ctx, p.AccountID, assessmentID); err != nil {
+		return "", err
+	}
+	id, err := newID("mig")
+	if err != nil {
+		return "", err
+	}
+	role.SessionName = roleSessionName(id)
+	b := StartBinding{AccountID: p.AccountID, AssessmentID: assessmentID, MigrationID: id, Role: role}
+	cur, err := s.Store.bindStart(ctx, cmp.Or(clientToken, id), b)
+	if err != nil {
+		return "", err
+	}
+	if cur.ID != id {
+		return replayedStart(cur, assessmentID, role.RoleARN)
+	}
+	return id, s.materialise(ctx, b)
+}
+
+// replayedStart returns the job of a bound token when the replay names the
+// same assessment and role. A bare legacy token binds no role.
+func replayedStart(cur boundToken, assessmentID, roleARN string) (string, error) {
+	if cur.Start == nil || cur.Start.AssessmentID != assessmentID || cur.Start.Role.RoleARN != roleARN {
+		return "", ErrStartMismatch
+	}
+	return cur.ID, nil
+}
+
+// MaterialiseStart makes the job of an accepted start under its original ID
+// when the process that accepted it stopped first. A sealed account is
+// refused, and a job that is there already is left as it is.
+func (s *Service) MaterialiseStart(ctx context.Context, b StartBinding) error {
+	release, err := s.admit(ctx, b.AccountID, "materialise-start")
+	if err != nil {
+		return err
+	}
+	defer release()
+	return s.materialise(ctx, b)
+}
+
+func (s *Service) materialise(ctx context.Context, b StartBinding) error {
+	if err := b.check(b.AccountID); err != nil {
+		return err
+	}
+	a, err := s.Store.GetAdmission(ctx, b.AccountID, b.AssessmentID)
+	if err != nil {
+		return err
+	}
+	role := b.Role
+	m := &Migration{MigrationID: b.MigrationID, AccountID: b.AccountID, AssessmentID: b.AssessmentID, ConnectionID: a.ConnectionID,
+		Status: StatusRunning, Phase: PhaseCopy, StatusMessage: "Waiting for a node to copy the data", CreatedAt: s.now().UnixMilli(),
+		Applied: []AppliedResource{}, CopyState: CopyRequested, Role: &role}
+	if err := s.Store.CreateMigration(ctx, m); err != nil && !errors.Is(err, ErrExists) {
+		return err
+	}
+	return nil
 }
 
 // GenerateProject makes the project of an assessment. The executor and the

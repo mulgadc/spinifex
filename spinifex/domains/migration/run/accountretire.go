@@ -636,10 +636,15 @@ func checkAccountKey(accountID, key string, raw []byte) (class string, record bo
 		if err != nil || len(h) != 16 || hex.EncodeToString(h) != id {
 			return "", false, bad
 		}
+		t, err := decodeToken(accountID, raw)
 		switch {
-		case validJobID("asmt", string(raw)):
+		case err != nil:
+			return "", false, bad
+		case t.Start != nil:
+			return m, false, nil
+		case validJobID("asmt", t.ID):
 			return a, false, nil
-		case validJobID("mig", string(raw)):
+		case validJobID("mig", t.ID):
 			return m, false, nil
 		}
 		return "", false, bad

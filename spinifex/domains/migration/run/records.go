@@ -14,6 +14,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -207,6 +208,7 @@ type Migration struct {
 	DeleteRequested bool                  `json:"deleteRequested,omitempty"`
 	PlanStored      bool                  `json:"planStored,omitempty"`
 	CopyResults     *generate.CopyResults `json:"copyResults,omitempty"`
+	Role            *RoleBinding          `json:"role,omitempty"`
 }
 
 // maxLog bounds the tofu lines a record keeps.
@@ -266,6 +268,10 @@ func (m *Migration) clone() *Migration {
 	if m.Principal != nil {
 		p := *m.Principal
 		c.Principal = &p
+	}
+	if m.Role != nil {
+		r := *m.Role
+		c.Role = &r
 	}
 	if m.CopyResults != nil {
 		r := generate.CopyResults{RootAMI: maps.Clone(m.CopyResults.RootAMI), Volumes: maps.Clone(m.CopyResults.Volumes)}
@@ -787,9 +793,131 @@ func (s *Store) ClaimToken(ctx context.Context, accountID, token, id string) (st
 	} else if !errors.Is(err, jetstream.ErrKeyExists) {
 		return "", fmt.Errorf("claim client token: %w", err)
 	}
-	e, err := s.KV.Get(ctx, key)
-	if err != nil {
-		return "", fmt.Errorf("read client token: %w", err)
+	t, err := s.readToken(ctx, accountID, token)
+	return t.ID, err
+}
+
+// RoleBinding is the passed role that a migration acts as. It holds no
+// credential: each issuance resolves the role again and matches its ID.
+type RoleBinding struct {
+	RoleARN     string `json:"roleArn"`
+	RoleID      string `json:"roleId"`
+	SessionName string `json:"sessionName"`
+}
+
+// StartBinding is an accepted start. Its client token binds the exact
+// assessment and role to the job ID, so its size does not grow with the job.
+type StartBinding struct {
+	AccountID    string      `json:"accountId"`
+	AssessmentID string      `json:"assessmentId"`
+	MigrationID  string      `json:"migrationId"`
+	Role         RoleBinding `json:"role"`
+}
+
+const (
+	maxRoleARNBytes = 2048
+	maxJobIDBytes   = 64
+	// maxStartBindingBytes bounds the encoded value of a start binding.
+	maxStartBindingBytes = 4096
+)
+
+// roleSessionName names only the job, so the session name of its role stays
+// the same over copy, apply and retry.
+func roleSessionName(migrationID string) string { return "spinifex-" + migrationID }
+
+func (r *RoleBinding) check(accountID, migrationID string) error {
+	name, ok := strings.CutPrefix(r.RoleARN, "arn:aws:iam::"+accountID+":role/")
+	if !ok || len(r.RoleARN) > maxRoleARNBytes || !validRoleName(name) || !validRoleID(r.RoleID) ||
+		r.SessionName != roleSessionName(migrationID) {
+		return fmt.Errorf("%w: role of migration %s", ErrRecordShape, migrationID)
 	}
-	return string(e.Value()), nil
+	return nil
+}
+
+func (b *StartBinding) check(accountID string) error {
+	if b.AccountID != accountID || len(b.AssessmentID) > maxJobIDBytes || len(b.MigrationID) > maxJobIDBytes ||
+		!validJobID("asmt", b.AssessmentID) || !validJobID("mig", b.MigrationID) {
+		return fmt.Errorf("%w: start binding of account %s", ErrRecordShape, accountID)
+	}
+	return b.Role.check(accountID, b.MigrationID)
+}
+
+// validRoleName accepts an IAM role path and name.
+func validRoleName(s string) bool {
+	if s == "" || strings.HasSuffix(s, "/") {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("+=,.@_-/", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+// validRoleID accepts the immutable ID that IAM gives a role.
+func validRoleID(s string) bool {
+	rest, ok := strings.CutPrefix(s, "AROA")
+	if !ok || len(rest) != 17 {
+		return false
+	}
+	for _, c := range rest {
+		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// boundToken is what a client token binds: a bare job ID, or an accepted
+// start binding and its job ID.
+type boundToken struct {
+	ID    string
+	Start *StartBinding
+}
+
+// decodeToken reads a token value. A bare value is a job ID; an object must
+// be a valid start binding of the account.
+func decodeToken(accountID string, raw []byte) (boundToken, error) {
+	if len(raw) == 0 || raw[0] != '{' {
+		return boundToken{ID: string(raw)}, nil
+	}
+	var b StartBinding
+	if len(raw) > maxStartBindingBytes || strict(raw, &b) != nil || b.check(accountID) != nil {
+		return boundToken{}, fmt.Errorf("%w: client token of account %s", ErrRecordShape, accountID)
+	}
+	return boundToken{ID: b.MigrationID, Start: &b}, nil
+}
+
+// readToken reads what a client token binds, or ErrNotFound.
+func (s *Store) readToken(ctx context.Context, accountID, token string) (boundToken, error) {
+	e, err := s.KV.Get(ctx, tokenKey(accountID, token))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return boundToken{}, ErrNotFound
+	}
+	if err != nil {
+		return boundToken{}, fmt.Errorf("read client token: %w", err)
+	}
+	return decodeToken(accountID, e.Value())
+}
+
+// bindStart stores b under its client token unless the token is bound
+// already. It returns what the token binds after the write.
+func (s *Store) bindStart(ctx context.Context, token string, b StartBinding) (boundToken, error) {
+	if err := b.check(b.AccountID); err != nil {
+		return boundToken{}, err
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return boundToken{}, fmt.Errorf("encode start binding: %w", err)
+	}
+	if len(raw) > maxStartBindingBytes {
+		return boundToken{}, fmt.Errorf("%w: start binding of %d bytes", ErrRecordShape, len(raw))
+	}
+	if _, err := s.KV.Create(ctx, tokenKey(b.AccountID, token), raw); err == nil {
+		return boundToken{ID: b.MigrationID, Start: &b}, nil
+	} else if !errors.Is(err, jetstream.ErrKeyExists) {
+		return boundToken{}, fmt.Errorf("bind client token: %w", err)
+	}
+	return s.readToken(ctx, b.AccountID, token)
 }

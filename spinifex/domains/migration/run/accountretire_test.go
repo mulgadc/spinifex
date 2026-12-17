@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -628,6 +629,23 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 		"truncated summary":  key(statusKey(acct, "asmt-9"), "{"),
 		"extra segment":      key(migrationStatusKey(acct, "mig-2")+".x", "{}"),
 		"bad client token":   key("token."+acct+".zz", "conn-1"),
+		"foreign start":      key(tokenKey(acct, "tok-x"), startJSON(t, otherAccount, nil)),
+		"unknown start field": key(tokenKey(acct, "tok-x"), strings.Replace(startJSON(t, acct, nil), "{", `{"extra":1,`, 1)),
+		"start of a foreign role": key(tokenKey(acct, "tok-x"), startJSON(t, acct, func(b *StartBinding) {
+			b.Role.RoleARN = "arn:aws:iam::" + otherAccount + ":role/migration"
+		})),
+		"record of a foreign role": func(f *retireFixture) string {
+			k := migrationKey(acct, "mig-2")
+			e, err := f.h.kv.Get(f.h.t.Context(), k)
+			require.NoError(f.h.t, err)
+			var m Migration
+			require.NoError(f.h.t, json.Unmarshal(e.Value(), &m))
+			m.Role = &RoleBinding{RoleARN: "arn:aws:iam::" + otherAccount + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-2")}
+			raw, err := json.Marshal(m)
+			require.NoError(f.h.t, err)
+			f.put(k, string(raw))
+			return k
+		},
 		"unknown index kind": key("jobidx.copy."+acct, `{"last":0}`),
 		"negative chunk":     key("jobidx.mig."+acct+".-1", `{"ids":[]}`),
 		"connection chunk":   key("connidx."+acct+".abc.-1", `{"ids":[]}`),
@@ -652,6 +670,62 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 			f.untouched(kv, objects)
 		})
 	}
+}
+
+// startJSON is the encoded start binding of mig-3 in acct.
+func startJSON(t *testing.T, acct string, mutate func(*StartBinding)) string {
+	t.Helper()
+	b := StartBinding{AccountID: acct, AssessmentID: "asmt-2", MigrationID: "mig-3", Role: RoleBinding{
+		RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-3")}}
+	if mutate != nil {
+		mutate(&b)
+	}
+	raw, err := json.Marshal(b)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+// The inventory, the preview and the retirement read a start binding and a
+// record with a role the same as the bare token and the record without one.
+func TestAStartBindingAndARoleRecordRetireWithTheOldShapes(t *testing.T) {
+	f := newRetireFixture(t)
+	acct := testAccount
+	f.put(tokenKey(acct, "tok-role"), startJSON(t, acct, nil))
+	f.h.migration(acct, "mig-3", func(m *Migration) {
+		m.AssessmentID = "asmt-2"
+		m.Role = &RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-3")}
+	})
+	before := f.kvState()
+	require.Contains(t, before, tokenKey(acct, "client-token"), "the bare token of the fixture")
+	require.Contains(t, before, tokenKey(acct, "tok-role"))
+	f.h.drain()
+
+	inv := f.inventory()
+	for _, it := range inv.Items {
+		assert.Empty(t, it.Reason, it.Key)
+	}
+	keys := map[string]InventoryItem{}
+	for _, it := range inv.Items {
+		keys[it.Key] = it
+	}
+	assert.Equal(t, migrationv1.ClassAssessment, keys[tokenKey(acct, "client-token")].Class)
+	assert.Equal(t, migrationv1.ClassMigration, keys[tokenKey(acct, "tok-role")].Class)
+	assert.True(t, keys[migrationKey(acct, "mig-3")].Record)
+
+	// The preview answers from the obligation while it exists.
+	obligation, err := f.h.kv.Get(t.Context(), accounttermination.ObligationKey(acct))
+	require.NoError(t, err)
+	f.resolve()
+	preview, err := f.retire.Preview(t.Context(), acct)
+	require.NoError(t, err)
+	for _, c := range preview.Classes {
+		assert.NotContains(t, c.Reasons, accountlifecyclev1.ReasonStoreError, c.Class)
+	}
+	f.put(accounttermination.ObligationKey(acct), string(obligation.Value()))
+
+	r := f.run()
+	require.True(t, r.Clean, "%+v", r.Blocked)
+	assert.ElementsMatch(t, []string{accounttermination.SealKey(acct), accounttermination.ObligationKey(acct)}, keysOf(mentions(f.kvState(), acct)))
 }
 
 // The work directory removal of one node removes only the account's

@@ -101,6 +101,9 @@ func (m *Migration) checkShape(accountID, id string) error {
 	if m.AccountID != accountID || m.MigrationID != id || !known {
 		return fmt.Errorf("%w: migration %s of account %s", ErrRecordShape, id, accountID)
 	}
+	if m.Role != nil {
+		return m.Role.check(accountID, id)
+	}
 	return nil
 }
 

@@ -13,6 +13,7 @@ import (
 // release must accept it, and the client cache must show every row that the
 // reconcile writes, also when the server has columns that the model lacks.
 func TestReconcileOnSupportedNBSchemas(t *testing.T) {
+	t.Parallel()
 	want, err := os.ReadFile(filepath.Join("testdata", "kitchen_sink_nb.golden"))
 	if err != nil {
 		t.Fatalf("read golden: %v", err)

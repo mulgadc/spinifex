@@ -45,6 +45,8 @@ func RunSuite(t *testing.T, h Harness) {
 	t.Run("MissingObject", func(t *testing.T) { testMissingObject(t, h) })
 	t.Run("IfNoneMatch", func(t *testing.T) { testIfNoneMatch(t, h) })
 	t.Run("IfNoneMatchRace", func(t *testing.T) { testIfNoneMatchRace(t, h) })
+	t.Run("Multipart", func(t *testing.T) { testMultipart(t, h) })
+	t.Run("MultipartAbort", func(t *testing.T) { testMultipartAbort(t, h) })
 	t.Run("DeleteObject", func(t *testing.T) { testDeleteObject(t, h) })
 	t.Run("CreateBucketOwned", func(t *testing.T) { testCreateBucketOwned(t, h) })
 	t.Run("DeleteBucket", func(t *testing.T) { testDeleteBucket(t, h) })
@@ -410,4 +412,77 @@ func testGetStatus(t *testing.T, h Harness) {
 	require.NoError(t, err)
 	assert.Equal(t, objectprovider.HealthHealthy, status.Health, "details: %+v", status.Details)
 	assert.NotEmpty(t, status.Provider)
+}
+
+// minPart is the smallest part that S3 accepts before the last part.
+const minPart = 5 << 20
+
+// testMultipart writes two parts of the minimum size and a short last part,
+// in that order, with distinct bytes in each so that a wrong order shows.
+func testMultipart(t *testing.T, h Harness) {
+	ctx := t.Context()
+	bucket := newBucket(t, h)
+	const key = "dir/multipart.bin"
+	sizes := []int{minPart, minPart, 1000}
+	created, err := h.Store.CreateMultipartUpload(ctx, objectprovider.CreateMultipartUploadRequest{
+		Bucket: bucket, Key: key, ContentType: "application/x-test", Metadata: map[string]string{"origin": "conformance"},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, created.UploadID)
+
+	var body []byte
+	var parts []objectprovider.CompletedPart
+	for i, size := range sizes {
+		part := bytes.Repeat([]byte{byte('a' + i)}, size)
+		body = append(body, part...)
+		n := int32(i + 1)
+		up, err := h.Store.UploadPart(ctx, objectprovider.UploadPartRequest{
+			Bucket: bucket, Key: key, UploadID: created.UploadID, PartNumber: n, Body: bytes.NewReader(part), Size: int64(size),
+		})
+		require.NoError(t, err, "part %d", n)
+		require.NotEmpty(t, up.ETag)
+		parts = append(parts, objectprovider.CompletedPart{PartNumber: n, ETag: up.ETag})
+	}
+	_, err = h.Store.HeadObject(ctx, objectprovider.HeadObjectRequest{Bucket: bucket, Key: key})
+	require.ErrorIs(t, err, objectprovider.ErrNoSuchKey, "an upload is not an object before its complete")
+
+	done, err := h.Store.CompleteMultipartUpload(ctx, objectprovider.CompleteMultipartUploadRequest{
+		Bucket: bucket, Key: key, UploadID: created.UploadID, Parts: parts,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, done.ETag)
+
+	assert.True(t, bytes.Equal(body, read(t, h.Store, bucket, key)), "the body is the parts in order")
+	head, err := h.Store.HeadObject(ctx, objectprovider.HeadObjectRequest{Bucket: bucket, Key: key})
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(body)), head.Object.Size)
+	assert.Equal(t, done.ETag, head.Object.ETag, "the complete returns the ETag that a read gives")
+	assert.Equal(t, "application/x-test", head.Object.ContentType)
+	assert.Equal(t, map[string]string{"origin": "conformance"}, head.Object.Metadata)
+
+	// S3 answers ErrNoSuchUpload here, and not every store does. The rule is
+	// that a late abort never removes the object.
+	_ = h.Store.AbortMultipartUpload(ctx, objectprovider.AbortMultipartUploadRequest{Bucket: bucket, Key: key, UploadID: created.UploadID})
+	assert.True(t, bytes.Equal(body, read(t, h.Store, bucket, key)), "an abort after the complete leaves the object")
+}
+
+func testMultipartAbort(t *testing.T, h Harness) {
+	ctx := t.Context()
+	bucket := newBucket(t, h)
+	const key = "aborted"
+	created, err := h.Store.CreateMultipartUpload(ctx, objectprovider.CreateMultipartUploadRequest{Bucket: bucket, Key: key})
+	require.NoError(t, err)
+	part := []byte("part")
+	_, err = h.Store.UploadPart(ctx, objectprovider.UploadPartRequest{
+		Bucket: bucket, Key: key, UploadID: created.UploadID, PartNumber: 1, Body: bytes.NewReader(part), Size: int64(len(part)),
+	})
+	require.NoError(t, err)
+
+	req := objectprovider.AbortMultipartUploadRequest{Bucket: bucket, Key: key, UploadID: created.UploadID}
+	require.NoError(t, h.Store.AbortMultipartUpload(ctx, req))
+	_, err = h.Store.HeadObject(ctx, objectprovider.HeadObjectRequest{Bucket: bucket, Key: key})
+	require.ErrorIs(t, err, objectprovider.ErrNoSuchKey, "an aborted upload writes no object")
+
+	req.UploadID = "no-such-upload"
+	require.ErrorIs(t, h.Store.AbortMultipartUpload(ctx, req), objectprovider.ErrNoSuchUpload)
 }

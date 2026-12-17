@@ -41,7 +41,7 @@ resources:
 
 Dump and load copy objects only. They do not copy JetStream state, Predastore metadata, keys or configuration. An archive is therefore not a backup of the platform.
 
-Load never replaces an object and never deletes an object. If load stops, it writes a report of what it wrote, and you decide what to do with those objects.
+Load never deletes an object. It does not replace an object, with one exception for objects above 5 GiB (see [Objects above 5 GiB](#objects-above-5-gib)). If load stops, it writes a report of what it wrote, and you decide what to do with those objects.
 
 ## Selecting the Store
 
@@ -100,13 +100,30 @@ Load runs in two passes.
 
 Use `--dry-run` to stop after pass 1. Load prints the buckets to create, the objects to write and the objects to skip.
 
-**Pass 2 writes.** Load creates each missing bucket before it writes an object. Then it writes each object only when its body matches the size and SHA-256 in the archive, and its content type and user metadata match their SHA-256. Each write is conditional (`If-None-Match: *`), so load does not replace an object that another client writes after pass 1. If that occurs, load stops, or skips the key with `--skip-existing`.
+**Pass 2 writes.** Load creates each missing bucket before it writes an object. Then it writes each object only when its body matches the size and SHA-256 in the archive, and its content type and user metadata match their SHA-256. Each write of an object of 5 GiB or less is conditional (`If-None-Match: *`), so load does not replace an object that another client writes after pass 1. If that occurs, load stops, or skips the key with `--skip-existing`. A larger object has a short window (see [Objects above 5 GiB](#objects-above-5-gib)).
 
 When the archive is complete and every object is written or skipped, load prints the counts:
 
 ```text
 Loaded 5 objects, skipped 0, created 1 buckets.
 ```
+
+### Objects above 5 GiB
+
+AWS and Predastore accept at most 5 GiB in one `PutObject`. Load writes a larger object with a multipart upload:
+
+1. Load starts an upload with the content type and the metadata of the object.
+2. It sends the parts from the spool file, one at a time. A part is 64 MiB, or larger when the object needs more than 10,000 parts.
+3. It checks that the target key does not exist. If the key exists, load aborts the upload, then stops, or skips the key with `--skip-existing`.
+4. It completes the upload.
+
+`--dry-run` shows `(multipart)` after the size of each object that load writes in parts. The label uses the size in the archive listing. Load uses the size of the verified body to select the write path.
+
+**The replace window.** The complete of step 4 has no condition, because Predastore does not accept `If-None-Match` on `CompleteMultipartUpload`. If another client writes the target key after the check of step 3 and before the store publishes the completed object, load replaces the object of that client. The window starts at the `HeadObject` reply and ends when the complete finishes. Predastore writes the whole object again during the complete, so the window can be minutes long for a large object. It does not include the time to send the parts. Objects of 5 GiB or less do not have this window.
+
+**The complete can take minutes.** Predastore writes the whole object again before it replies to the complete. Load waits up to 2 minutes plus 1 minute for each GiB of the object. If the complete does not reply in that time, load stops and puts the key in `uncertain`.
+
+The largest object is the limit of the store: 5 TiB on Predastore, and 48.8 TiB on AWS.
 
 ### Spool space
 
@@ -139,7 +156,7 @@ Load stopped: 2 objects written, 0 skipped, 1 buckets created. Nothing was delet
 Report: /tmp/spx-s3-load-report-1234567890.json
 ```
 
-The report is in `TMPDIR`. It holds the error, the buckets that load created, each key that it wrote with its `etag` and `version_id`, each key that it skipped, and each key in `uncertain`. The error shows only the scheme and host of an endpoint URL and hides the message text of an S3 error reply, because they can hold a token. The S3 error code stays.
+The report is in `TMPDIR`. It holds the error, the buckets that load created, each key that it wrote with its `etag` and `version_id`, each key that it skipped, each key in `uncertain`, and each multipart upload in `open_uploads`. The error shows only the scheme and host of an endpoint URL and hides the message text of an S3 error reply, because they can hold a token. The S3 error code stays.
 
 A key is in `uncertain` when its write failed and the store did not refuse it, for example because the connection closed. The store can hold an object that load wrote, an object that another client wrote, or no object. Load prints the count to stderr. An `uncertain` entry has no ETag, so it does not show that load wrote the object.
 
@@ -153,8 +170,21 @@ A key is in `uncertain` when its write failed and the store did not refuse it, f
     {"bucket": "my-bucket-copy", "key": "a.txt", "etag": "\"5d41402abc4b2a76b9719d911017c592\""}
   ],
   "skipped": [],
-  "uncertain": []
+  "uncertain": [],
+  "open_uploads": []
 }
+```
+
+A multipart upload is in `open_uploads` when load could not close it. The upload can hold parts, and the store keeps them until you abort it. Load does not abort the upload of an `uncertain` complete, because the complete can have written the object. Check each entry, then abort the upload:
+
+```bash
+aws s3api abort-multipart-upload --bucket my-bucket-copy --key big.bin --upload-id <upload_id>
+```
+
+An entry with no `upload_id` is a start whose reply did not come. Find the upload with `list-multipart-uploads`. Another client can have an upload open for the same key, so abort an upload only when its `Initiated` time and initiator match the failed load and no other client uses the key:
+
+```bash
+aws s3api list-multipart-uploads --bucket my-bucket-copy --prefix big.bin
 ```
 
 Use the report to continue or to undo the load:
@@ -266,7 +296,7 @@ Load reports any other archive as incomplete or corrupt.
 
 - **One account.** `ListBuckets` returns the buckets of your credential's account only. Load creates buckets in the account of the loading credential. To copy more than one account, do one dump for each account.
 - **Current objects only.** An archive holds the current version of each object, its content type and its user metadata. It holds no earlier versions, versioning state, bucket policies, ACLs, tags, lifecycle rules or encryption settings.
-- **5 GiB for each object.** Load writes each object with one `PutObject`. AWS and Predastore each accept at most 5 GiB in one `PutObject`, so a larger object stops the load with the S3 error. Use `--exclude` to load the other objects.
+- **Object size.** Load writes an object above 5 GiB with a multipart upload (see [Objects above 5 GiB](#objects-above-5-gib)). The store refuses an object above its own limit: 5 TiB on Predastore.
 - **Keys that end in `/`.** Predastore writes the key `dir/` as `dir`. Load refuses an archive that selects a key that ends in `/`, before it writes anything. Add `--exclude "*/"` to load the other keys. With `--endpoint-url`, load cannot find the type of the store, so it also refuses these keys. If you know that the endpoint keeps the final `/`, for example AWS S3, add `--endpoint-keeps-trailing-slash` to load them. On this cluster's Predastore, load always refuses them.
 - **Memory.** Dump and load keep the object list in memory, about 200 bytes for each object.
 

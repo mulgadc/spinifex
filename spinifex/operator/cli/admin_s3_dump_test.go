@@ -271,3 +271,13 @@ func TestS3DumpLoadFlagErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDryRunMarksMultipartObjects(t *testing.T) {
+	var out bytes.Buffer
+	require.NoError(t, cli.PrintLoadPlan(&out, &s3dump.LoadPlan{Write: []s3dump.PlannedObject{
+		{Bucket: "b", Key: "at-limit", Size: s3dump.MaxSinglePut},
+		{Bucket: "b", Key: "above", Size: s3dump.MaxSinglePut + 1},
+	}}))
+	assert.Contains(t, out.String(), "Write: s3://b/at-limit (5368709120 bytes)\n")
+	assert.Contains(t, out.String(), "Write: s3://b/above (5368709121 bytes) (multipart)\n")
+}

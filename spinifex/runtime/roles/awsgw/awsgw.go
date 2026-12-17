@@ -49,6 +49,7 @@ import (
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	lambdaawsapi "github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
+	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
@@ -874,20 +875,49 @@ func launchService(config *config.ClusterConfig) error {
 	stopSignals := make(chan os.Signal, 1)
 	signal.Notify(stopSignals, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(stopSignals)
-	go func() {
-		sig := <-stopSignals
-		slog.Info("AWS Gateway stopping", "signal", sig.String())
-		drainMigrations(migrationDeps, migrationDrainTimeout)
-		_ = server.Close()
-		exitMigrations(migrationDeps)
-	}()
 
 	slog.Info("AWS Gateway listening", "addr", nodeConfig.AWSGW.Host)
-	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serveUntilStopped(server, stopSignals, migrationDeps, gatewayExitWait); err != nil {
 		slog.Error("Failed to start TLS listener", "err", err)
 		os.Exit(1)
 	}
 
+	return nil
+}
+
+// gatewayExitWait bounds the wait for the migration exit after the listener
+// closes. It is longer than the exit's own 10 s bound.
+const gatewayExitWait = 20 * time.Second
+
+// gatewayServer is the listener serveUntilStopped runs.
+type gatewayServer interface {
+	ListenAndServeTLS(certFile, keyFile string) error
+	Close() error
+}
+
+var _ gatewayServer = (*http.Server)(nil)
+
+// serveUntilStopped serves until a stop signal, then drains, closes the
+// listener and records the migration exit. It returns after that exit, bounded
+// by wait, so the caller's NATS connection is still open while it is written.
+func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrationawsapi.Deps, wait time.Duration) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sig := <-stop
+		slog.Info("AWS Gateway stopping", "signal", sig.String())
+		drainMigrations(deps, migrationDrainTimeout)
+		_ = server.Close()
+		exitMigrations(deps)
+	}()
+	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	select {
+	case <-done:
+	case <-time.After(wait):
+		slog.Warn("AWS migration exit not finished before the gateway stopped", "wait", wait)
+	}
 	return nil
 }
 

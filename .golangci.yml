@@ -180,7 +180,6 @@ linters:
       # modelgen splits its generated-code header over two lines, so the
       # linter does not detect the nbdb model files as generated.
       - path: 'domains/network/ovn/nbdb/'
-        path-except: '(doc|_test)\.go$'
         linters:
           - forbidigo
           - godot

@@ -326,14 +326,15 @@ func (s *Store) GetLoadBalancerByArn(ctx context.Context, arn string) (*LoadBala
 	return lb, nil
 }
 
-// GetLoadBalancerByName finds a load balancer by name within an account.
+// GetLoadBalancerByName finds a load balancer by name within an account. A
+// load balancer that is being deleted does not hold its name.
 func (s *Store) GetLoadBalancerByName(ctx context.Context, name, accountID string) (*LoadBalancerRecord, error) {
 	lbs, err := s.ListLoadBalancers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, lb := range lbs {
-		if lb.Name == name && lb.AccountID == accountID {
+		if lb.Name == name && lb.AccountID == accountID && lb.State != StateDeleting {
 			return lb, nil
 		}
 	}

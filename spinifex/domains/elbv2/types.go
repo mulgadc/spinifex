@@ -22,6 +22,9 @@ const (
 	StateProvisioning = "provisioning"
 	StateActive       = "active"
 	StateFailed       = "failed"
+	// StateDeleting marks a load balancer that is gone to its owner while its
+	// addresses and records are still cleaned up. It is never shown to a client.
+	StateDeleting = "deleting"
 
 	// Target group target types (v1 supports instance and ip).
 	TargetTypeInstance = "instance"
@@ -133,6 +136,9 @@ type LoadBalancerRecord struct {
 	StateReason    string   `json:"state_reason,omitempty"`
 	VpcId          string   `json:"vpc_id"`
 	SecurityGroups []string `json:"security_groups"`
+	// RequestedAddresses holds the private address a caller asked for in each
+	// subnet of an OVN network load balancer, by subnet ID.
+	RequestedAddresses map[string]string `json:"requested_addresses,omitempty"`
 	// NLBManagedSGID is the managed SG minted for an NLB created without customer
 	// SGs; attached to every LB ENI with listener-port ingress authorized on it.
 	// A gateway load balancer holds its open managed SG here too.

@@ -153,6 +153,12 @@ type ELBv2ServiceImpl struct {
 	gatewayAdmit GatewayAdmission
 	// gatewayEndpoints lists the endpoints a gateway node serves; nil serves none.
 	gatewayEndpoints GatewayEndpoints
+
+	// nlbRealization is RealizationOVN when new network load balancers are
+	// built from OVN rows; empty keeps the system VM realization.
+	nlbRealization string
+	// nlbVIPs reserves the private address of a mapping; nil uses VPCService.
+	nlbVIPs nlbVIPAllocator
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -210,6 +216,16 @@ func NewELBv2ServiceImplWithNATS(cfg *config.Config, nc *nats.Conn, masterKey []
 		reaperInterval: lbReaperInterval,
 	}
 	hc.onChanged = svc.reRenderForTargetGroups
+	if cfg != nil {
+		switch cfg.ELBv2.NLBRealization {
+		case "":
+		case RealizationOVN:
+			svc.nlbRealization = RealizationOVN
+		default:
+			slog.Warn("ELBv2 nlb_realization is not a known value; network load balancers keep the system VM realization",
+				"nlb_realization", cfg.ELBv2.NLBRealization)
+		}
+	}
 	return svc, nil
 }
 
@@ -686,7 +702,8 @@ func (s *ELBv2ServiceImpl) resolveENIBindAddr(ctx context.Context, lb *LoadBalan
 // updateStoredConfig generates the data-plane config, hashes it, and stores it
 // on the LB record. The agent fetches it on the next heartbeat when the hash changes.
 func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalancerRecord) error {
-	if lb.InstanceID == "" {
+	// An OVN load balancer has no data-path VM; the intent pass compiles it.
+	if lb.InstanceID == "" || lb.Realization == RealizationOVN {
 		return nil
 	}
 	if lb.Type == LoadBalancerTypeGateway {
@@ -1168,6 +1185,10 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 			"lbId", lbID, "accountId", accountID, "found", lb != nil)
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
+	// An OVN load balancer has no agent, and only the intent pass activates it.
+	if lb.Realization == RealizationOVN {
+		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
+	}
 
 	now := time.Now().UTC()
 	heartbeatStale := now.Sub(lb.LastHeartbeat) >= heartbeatPersistInterval
@@ -1256,7 +1277,7 @@ func (s *ELBv2ServiceImpl) GetLBConfig(ctx context.Context, input *GetLBConfigIn
 		slog.ErrorContext(ctx, "GetLBConfig: failed to get LB", "lbId", lbID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if lb == nil || (lb.AccountID != accountID && accountID != awsidentifiers.GlobalAccountID) {
+	if lb == nil || lb.Realization == RealizationOVN || (lb.AccountID != accountID && accountID != awsidentifiers.GlobalAccountID) {
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
 
@@ -1479,9 +1500,22 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		}
 	}
 
+	// Calls that wait for the data path (EKS) stay on the system VM realization.
+	ovn := s.nlbRealization == RealizationOVN && lbType == LoadBalancerTypeNetwork && !syncLaunch && len(crossAccountENIs) == 0
+
 	want := &LoadBalancerRecord{Type: lbType, Scheme: scheme, Subnets: subnets, SecurityGroups: securityGroups, Tags: tags}
+	if ovn {
+		want.RequestedAddresses = requestedMappingAddresses(input.SubnetMappings)
+	}
 	if out, err := s.repeatCreateLoadBalancer(ctx, want, name, accountID); out != nil || err != nil {
 		return out, err
+	}
+	var ovnPlan ovnCreatePlan
+	if ovn {
+		var err error
+		if ovnPlan, err = s.planOVNCreate(ctx, subnets, want.RequestedAddresses, accountID); err != nil {
+			return nil, err
+		}
 	}
 
 	lbID := awsidentifiers.GenerateResourceID("lb")
@@ -1518,6 +1552,30 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	}
 	if !claimOK {
 		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+
+	if ovn {
+		record := &LoadBalancerRecord{
+			LoadBalancerArn:    lbArn,
+			LoadBalancerID:     lbID,
+			DNSName:            dnsName,
+			Name:               name,
+			Scheme:             scheme,
+			Type:               lbType,
+			Realization:        RealizationOVN,
+			State:              StateProvisioning,
+			VpcId:              ovnPlan.vpcID,
+			SecurityGroups:     securityGroups,
+			Subnets:            subnets,
+			AvailZones:         ovnPlan.zones,
+			RequestedAddresses: want.RequestedAddresses,
+			IPAddressType:      IPAddressTypeIPv4,
+			NodeID:             s.nodeID,
+			Tags:               tags,
+			AccountID:          accountID,
+			CreatedAt:          time.Now().UTC(),
+		}
+		return s.createOVNLoadBalancer(ctx, record, ovnPlan)
 	}
 
 	// Create ENIs in each subnet (when VPC service is available)
@@ -1709,7 +1767,7 @@ func (s *ELBv2ServiceImpl) repeatCreateLoadBalancer(ctx context.Context, want *L
 	}
 	if existing.Type == want.Type && existing.Scheme == want.Scheme &&
 		sameStringSet(existing.Subnets, want.Subnets) && sameStringSet(existing.SecurityGroups, want.SecurityGroups) &&
-		maps.Equal(existing.Tags, want.Tags) {
+		maps.Equal(existing.Tags, want.Tags) && maps.Equal(existing.RequestedAddresses, want.RequestedAddresses) {
 		return &elbv2.CreateLoadBalancerOutput{
 			LoadBalancers: []*elbv2.LoadBalancer{s.lbRecordToSDK(ctx, existing)},
 		}, nil
@@ -2180,7 +2238,7 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 
 	result := make([]*elbv2.LoadBalancer, 0)
 	for _, lb := range allLBs {
-		if lb.AccountID != accountID {
+		if lb.AccountID != accountID || lb.State == StateDeleting {
 			continue
 		}
 		if len(arnFilter) > 0 && !arnFilter[lb.LoadBalancerArn] {

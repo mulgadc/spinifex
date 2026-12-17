@@ -219,7 +219,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 type nlbIntentReconciler struct {
 	svc     *ELBv2ServiceImpl
 	subnets nlbSubnetLister
-	vips    vipReserver
+	vips    nlbVIPAllocator
 	rules   nlbRuleReader
 	// confirm returns nil only while this node still holds the leader lease.
 	confirm func(ctx context.Context) error
@@ -277,7 +277,7 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 	}
 	var ovn []string
 	for _, lb := range lbs {
-		if lb.Realization == RealizationOVN && lb.Type == LoadBalancerTypeNetwork {
+		if lb.Realization == RealizationOVN && lb.Type == LoadBalancerTypeNetwork && lb.State != StateDeleting {
 			ovn = append(ovn, lb.LoadBalancerID)
 		}
 	}
@@ -328,7 +328,7 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err != nil {
 		return fmt.Errorf("read load balancer: %w", err)
 	}
-	if lb == nil || lb.Realization != RealizationOVN || lb.Type != LoadBalancerTypeNetwork {
+	if lb == nil || lb.Realization != RealizationOVN || lb.Type != LoadBalancerTypeNetwork || lb.State == StateDeleting {
 		return nil
 	}
 	var mine []*ListenerRecord
@@ -363,7 +363,7 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err != nil {
 		return err
 	}
-	if err := r.reserveVIPs(ctx, &intent, subnets); err != nil {
+	if err := r.reserveVIPs(ctx, &intent, subnets, lb.RequestedAddresses); err != nil {
 		return err
 	}
 	if intent.InboundRules, err = r.inboundRules(ctx, lb.AccountID, intent.SecurityGroupIDs); err != nil {
@@ -377,8 +377,9 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 }
 
 // reserveVIPs gives each mapping its private address, one per load balancer and
-// subnet. When any mapping fails, the caller keeps the stored intent.
-func (r *nlbIntentReconciler) reserveVIPs(ctx context.Context, intent *networkv1.NLBIntent, subnets []nlbSubnet) error {
+// subnet. A mapping with a requested address takes that one. When any mapping
+// fails, the caller keeps the stored intent.
+func (r *nlbIntentReconciler) reserveVIPs(ctx context.Context, intent *networkv1.NLBIntent, subnets []nlbSubnet, requested map[string]string) error {
 	if r.vips == nil {
 		return nil
 	}
@@ -388,7 +389,14 @@ func (r *nlbIntentReconciler) reserveVIPs(ctx context.Context, intent *networkv1
 		if idx < 0 {
 			return fmt.Errorf("subnet %s of the load balancer is not in VPC %s", m.SubnetID, intent.VpcID)
 		}
-		vip, err := r.vips.ReserveVIP(ctx, m.SubnetID, subnets[idx].CIDR, intent.LoadBalancerID+"/"+m.SubnetID)
+		token := nlbVIPToken(intent.LoadBalancerID, m.SubnetID)
+		var vip string
+		var err error
+		if want := requested[m.SubnetID]; want != "" {
+			vip, err = r.vips.ReserveVIPAt(ctx, m.SubnetID, subnets[idx].CIDR, token, want)
+		} else {
+			vip, err = r.vips.ReserveVIP(ctx, m.SubnetID, subnets[idx].CIDR, token)
+		}
 		if err != nil {
 			return fmt.Errorf("reserve address in %s: %w", m.SubnetID, err)
 		}

@@ -476,6 +476,18 @@ func (f *fakeVIPs) ReserveVIP(_ context.Context, subnetID, cidr, token string) (
 	return f.byToken[token], nil
 }
 
+func (f *fakeVIPs) ReserveVIPAt(_ context.Context, subnetID, cidr, token, requested string) (string, error) {
+	f.calls = append(f.calls, token+"@"+subnetID+" "+cidr+" at "+requested)
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.byToken == nil {
+		f.byToken = map[string]string{}
+	}
+	f.byToken[token] = requested
+	return requested, nil
+}
+
 // Verifies: ADR-0020:S7
 // The intent pass gives each mapping one private address, and a second pass keeps it.
 func TestADR0020S7_IntentPassReservesOneVIPPerMapping(t *testing.T) {

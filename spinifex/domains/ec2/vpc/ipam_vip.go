@@ -262,3 +262,9 @@ func (m *IPAM) LookupVIP(ctx context.Context, subnetId, cidrBlock, token string)
 func (s *VPCServiceImpl) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
 	return s.ipam.ReserveVIP(ctx, subnetId, cidrBlock, token)
 }
+
+// ReserveVIPAt reserves the named private load balancer address for token in
+// the subnet.
+func (s *VPCServiceImpl) ReserveVIPAt(ctx context.Context, subnetId, cidrBlock, token, requested string) (string, error) {
+	return s.ipam.ReserveVIPAt(ctx, subnetId, cidrBlock, token, requested)
+}

@@ -1,0 +1,377 @@
+package elbv2
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"testing"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/elbv2"
+	"github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// ovnCreateEnv is a service with the OVN realization on and a VM launcher that
+// records every call.
+type ovnCreateEnv struct {
+	svc      *ELBv2ServiceImpl
+	vpcSvc   *ec2vpc.VPCServiceImpl
+	launcher *mockSystemInstanceLauncher
+	subnetA  string
+	vpcID    string
+}
+
+func newOVNCreateEnv(t *testing.T) *ovnCreateEnv {
+	t.Helper()
+	svc, vpcSvc, mock := setupSubnetTestService(t)
+	svc.nlbRealization = RealizationOVN
+	subnetA, vpcID := firstSubnet(t, vpcSvc)
+	return &ovnCreateEnv{svc: svc, vpcSvc: vpcSvc, launcher: mock, subnetA: subnetA, vpcID: vpcID}
+}
+
+func (e *ovnCreateEnv) subnet(t *testing.T, cidr, az string) string {
+	t.Helper()
+	return getTestSubnetID(t, e.vpcSvc, e.vpcID, cidr, az)
+}
+
+func ovnInput(name string, subnets ...string) *elbv2.CreateLoadBalancerInput {
+	return &elbv2.CreateLoadBalancerInput{
+		Name:    aws.String(name),
+		Type:    aws.String("network"),
+		Scheme:  aws.String("internal"),
+		Subnets: aws.StringSlice(subnets),
+	}
+}
+
+func ovnMappingInput(name string, mappings ...*elbv2.SubnetMapping) *elbv2.CreateLoadBalancerInput {
+	in := ovnInput(name)
+	in.SubnetMappings = mappings
+	return in
+}
+
+func (e *ovnCreateEnv) create(t *testing.T, in *elbv2.CreateLoadBalancerInput) *elbv2.LoadBalancer {
+	t.Helper()
+	out, err := e.svc.CreateLoadBalancer(context.Background(), in, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.LoadBalancers, 1)
+	return out.LoadBalancers[0]
+}
+
+func (e *ovnCreateEnv) record(t *testing.T, lb *elbv2.LoadBalancer) *LoadBalancerRecord {
+	t.Helper()
+	rec, err := e.svc.store.GetLoadBalancerByArn(t.Context(), aws.StringValue(lb.LoadBalancerArn))
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	return rec
+}
+
+func awsErrCode(t *testing.T, err error) (code string, status int) {
+	t.Helper()
+	require.Error(t, err)
+	code = awserrors.ValidErrorCodeFromError(err)
+	return code, awserrors.LookupErrorMessage("elasticloadbalancing", code).HTTPCode
+}
+
+// fillSubnet takes every address that a /28 subnet can give a load balancer.
+func (e *ovnCreateEnv) fillSubnet(t *testing.T, subnetID, cidr string) {
+	t.Helper()
+	for i := range 11 {
+		_, err := e.vpcSvc.ReserveVIP(context.Background(), subnetID, cidr, "fill/"+strconv.Itoa(i))
+		require.NoError(t, err)
+	}
+	_, err := e.vpcSvc.ReserveVIP(context.Background(), subnetID, cidr, "fill/overflow")
+	require.ErrorIs(t, err, ec2vpc.ErrSubnetExhausted)
+}
+
+func TestCreateLoadBalancer_OVNLaunchesNoVMAndCreatesNoENI(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+
+	lb := e.create(t, ovnInput("ovn-nlb", e.subnetA))
+	e.svc.WaitLaunches()
+
+	rec := e.record(t, lb)
+	assert.Equal(t, RealizationOVN, rec.Realization)
+	assert.Equal(t, StateProvisioning, rec.State)
+	assert.Equal(t, e.vpcID, rec.VpcId)
+	assert.Empty(t, rec.ENIs)
+	assert.Empty(t, rec.NLBManagedSGID)
+	require.Len(t, rec.AvailZones, 1)
+	assert.Equal(t, "us-east-1a", rec.AvailZones[0].ZoneName)
+	assert.Empty(t, e.launcher.launchCalls, "an OVN load balancer launches no system VM")
+	assert.Equal(t, 0, countManagedENIs(t, e.vpcSvc))
+	assert.Equal(t, StateProvisioning, aws.StringValue(lb.State.Code))
+}
+
+func TestCreateLoadBalancer_SettingOffKeepsTheVMPath(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	e.svc.nlbRealization = ""
+
+	lb := e.create(t, ovnInput("vm-nlb", e.subnetA))
+	e.svc.WaitLaunches()
+
+	rec := e.record(t, lb)
+	assert.Empty(t, rec.Realization)
+	assert.Len(t, e.launcher.launchCalls, 1)
+	assert.Len(t, rec.ENIs, 1)
+}
+
+func TestCreateLoadBalancer_EKSCreateStaysOnTheVMPathWithTheSettingOn(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+
+	out, err := e.svc.CreateLoadBalancerSync(nlbSyncInput("eks-nlb", e.subnetA), testAccountID)
+	require.NoError(t, err)
+	rec := e.record(t, out.LoadBalancers[0])
+	assert.Empty(t, rec.Realization)
+	assert.Len(t, e.launcher.launchCalls, 1)
+	assert.Len(t, rec.ENIs, 1)
+
+	out, err = e.svc.CreateClusterNLBSync(nlbSyncInput("eks-cluster-nlb", e.subnetA), testAccountID, nil)
+	require.NoError(t, err)
+	assert.Empty(t, e.record(t, out.LoadBalancers[0]).Realization)
+	assert.Len(t, e.launcher.launchCalls, 2)
+}
+
+func TestCreateLoadBalancer_OVNApplicationBalancerStaysOnTheVMPath(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+
+	lb := e.create(t, &elbv2.CreateLoadBalancerInput{Name: aws.String("alb"), Subnets: aws.StringSlice([]string{e.subnetA})})
+	e.svc.WaitLaunches()
+	assert.Empty(t, e.record(t, lb).Realization)
+	assert.Len(t, e.launcher.launchCalls, 1)
+}
+
+func TestNewELBv2ServiceImpl_ReadsTheNLBRealizationSetting(t *testing.T) {
+	t.Parallel()
+	for value, want := range map[string]string{"": "", "ovn": RealizationOVN, "vm": ""} {
+		_, nc, _ := testutil.StartTestJetStream(t)
+		key, err := iamdomain.GenerateMasterKey()
+		require.NoError(t, err)
+		svc, err := NewELBv2ServiceImplWithNATS(&config.Config{ELBv2: config.ELBv2Config{NLBRealization: value}}, nc, key)
+		require.NoError(t, err)
+		assert.Equal(t, want, svc.nlbRealization, "setting %q", value)
+	}
+}
+
+func TestCreateLoadBalancer_OVNClaimsTheRequestedAddress(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+
+	lb := e.create(t, ovnMappingInput("want-ip", &elbv2.SubnetMapping{
+		SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("10.0.1.50"),
+	}))
+	rec := e.record(t, lb)
+	assert.Equal(t, map[string]string{e.subnetA: "10.0.1.50"}, rec.RequestedAddresses)
+
+	held, err := e.vpcSvc.ReserveVIPAt(ctx, e.subnetA, "10.0.1.0/24", nlbVIPToken(rec.LoadBalancerID, e.subnetA), "10.0.1.50")
+	require.NoError(t, err)
+	assert.Equal(t, "10.0.1.50", held, "the mapping holds the address it asked for")
+
+	_, err = e.svc.CreateLoadBalancer(ctx, ovnMappingInput("same-ip", &elbv2.SubnetMapping{
+		SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("10.0.1.50"),
+	}), testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	assert.Equal(t, 400, status)
+}
+
+func TestCreateLoadBalancer_OVNAddressErrors(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	tiny := e.subnet(t, "10.0.9.0/28", "us-east-1a")
+	e.fillSubnet(t, tiny, "10.0.9.0/28")
+
+	for name, tc := range map[string]struct {
+		in   *elbv2.CreateLoadBalancerInput
+		code string
+	}{
+		"outside the subnet": {ovnMappingInput("e-outside", &elbv2.SubnetMapping{SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("10.7.7.7")}), awserrors.ErrorELBv2InvalidConfigurationRequest},
+		"gateway address":    {ovnMappingInput("e-gateway", &elbv2.SubnetMapping{SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("10.0.1.1")}), awserrors.ErrorELBv2InvalidConfigurationRequest},
+		"not an address":     {ovnMappingInput("e-bad", &elbv2.SubnetMapping{SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("ten")}), awserrors.ErrorELBv2InvalidConfigurationRequest},
+		"subnet is full":     {ovnInput("e-full", tiny), awserrors.ErrorInvalidSubnet},
+	} {
+		_, err := e.svc.CreateLoadBalancer(ctx, tc.in, testAccountID)
+		code, status := awsErrCode(t, err)
+		assert.Equal(t, tc.code, code, name)
+		assert.Equal(t, 400, status, name)
+	}
+
+	_, err := e.vpcSvc.ReserveVIPAt(ctx, e.subnetA, "10.0.1.0/24", "other/owner", "10.0.1.60")
+	require.NoError(t, err)
+	_, err = e.svc.CreateLoadBalancer(ctx, ovnMappingInput("e-used", &elbv2.SubnetMapping{
+		SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("10.0.1.60"),
+	}), testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	assert.Equal(t, 400, status)
+	assert.Contains(t, err.Error(), "already in use")
+
+	_, err = e.svc.CreateLoadBalancer(ctx, ovnInput("e-nosubnet", "subnet-nope"), testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2SubnetNotFound, code)
+}
+
+func TestCreateLoadBalancer_OVNPartialReserveLeavesNothingVisibleAndFreesTheName(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	tiny := e.subnet(t, "10.0.9.0/28", "us-east-1b")
+	e.fillSubnet(t, tiny, "10.0.9.0/28")
+
+	_, err := e.svc.CreateLoadBalancer(ctx, ovnInput("retry-me", e.subnetA, tiny), testAccountID)
+	code, _ := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorInvalidSubnet, code)
+
+	all, err := e.svc.store.ListLoadBalancers(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 1, "the failed create leaves a record for the cleanup")
+	failed := all[0]
+	assert.Equal(t, StateDeleting, failed.State)
+	assert.Equal(t, RealizationOVN, failed.Realization)
+
+	desc, err := e.svc.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{}, testAccountID)
+	require.NoError(t, err)
+	assert.Empty(t, desc.LoadBalancers)
+	_, err = e.svc.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{Names: aws.StringSlice([]string{"retry-me"})}, testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2LoadBalancerNotFound, code)
+	_, err = e.svc.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{LoadBalancerArns: aws.StringSlice([]string{failed.LoadBalancerArn})}, testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2LoadBalancerNotFound, code)
+
+	held, err := e.vpcSvc.ReserveVIP(ctx, e.subnetA, "10.0.1.0/24", nlbVIPToken(failed.LoadBalancerID, e.subnetA))
+	require.NoError(t, err)
+	assert.NotEmpty(t, held, "the address of the first mapping stays under its token for the cleanup")
+
+	lb := e.create(t, ovnInput("retry-me", e.subnetA))
+	assert.NotEqual(t, failed.LoadBalancerArn, aws.StringValue(lb.LoadBalancerArn))
+	desc, err = e.svc.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{}, testAccountID)
+	require.NoError(t, err)
+	assert.Len(t, desc.LoadBalancers, 1)
+}
+
+func TestCreateLoadBalancer_OVNDeletingLoadBalancerIsNotPassedToTheIntentPass(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	lb := e.create(t, ovnInput("pass-skip", e.subnetA))
+	rec := e.record(t, lb)
+	_, err := e.svc.store.UpdateLoadBalancer(t.Context(), rec.LoadBalancerID, func(r *LoadBalancerRecord) (bool, error) {
+		r.State = StateDeleting
+		return true, nil
+	})
+	require.NoError(t, err)
+
+	reserver := &fakeVIPs{}
+	subnets := &fakeSubnets{subnets: []*ec2vpc.SubnetRecord{{SubnetId: e.subnetA, VpcId: e.vpcID, CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a"}}}
+	rc := &nlbIntentReconciler{svc: e.svc, subnets: subnets, vips: reserver, confirm: func(context.Context) error { return nil }}
+	rc.pass(t.Context())
+	assert.Empty(t, reserver.calls)
+	_, err = e.svc.store.intentGet(t.Context(), rec.LoadBalancerID)
+	assert.Error(t, err)
+}
+
+func TestCreateLoadBalancer_OVNRepeatCreateReturnsTheSameLoadBalancer(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	mapping := &elbv2.SubnetMapping{SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("10.0.1.70")}
+
+	first := e.create(t, ovnMappingInput("again", mapping))
+	second := e.create(t, ovnMappingInput("again", mapping))
+	assert.Equal(t, aws.StringValue(first.LoadBalancerArn), aws.StringValue(second.LoadBalancerArn))
+
+	all, err := e.svc.store.ListLoadBalancers(ctx)
+	require.NoError(t, err)
+	assert.Len(t, all, 1)
+
+	_, err = e.svc.CreateLoadBalancer(ctx, ovnMappingInput("again", &elbv2.SubnetMapping{
+		SubnetId: aws.String(e.subnetA), PrivateIPv4Address: aws.String("10.0.1.71"),
+	}), testAccountID)
+	code, _ := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2DuplicateLoadBalancer, code)
+}
+
+func TestCreateLoadBalancer_OVNNeedsTheVPCService(t *testing.T) {
+	t.Parallel()
+	svc := setupTestService(t)
+	svc.nlbRealization = RealizationOVN
+	_, err := svc.CreateLoadBalancer(context.Background(), ovnInput("no-vpc", "subnet-a"), testAccountID)
+	code, _ := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorServerInternal, code)
+	all, listErr := svc.store.ListLoadBalancers(t.Context())
+	require.NoError(t, listErr)
+	assert.Empty(t, all)
+}
+
+func TestCreateLoadBalancer_OVNReserveFailureOfAnUnmappedCauseIsInternal(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	e.svc.nlbVIPs = failingVIPs{err: errors.New("ipam down")}
+
+	_, err := e.svc.CreateLoadBalancer(context.Background(), ovnInput("flaky", e.subnetA), testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorServerInternal, code)
+	assert.Equal(t, 500, status)
+	all, listErr := e.svc.store.ListLoadBalancers(t.Context())
+	require.NoError(t, listErr)
+	require.Len(t, all, 1)
+	assert.Equal(t, StateDeleting, all[0].State)
+}
+
+// failingVIPs fails every reservation.
+type failingVIPs struct {
+	err error
+}
+
+func (f failingVIPs) ReserveVIP(context.Context, string, string, string) (string, error) {
+	return "", f.err
+}
+
+func (f failingVIPs) ReserveVIPAt(context.Context, string, string, string, string) (string, error) {
+	return "", f.err
+}
+
+var _ nlbVIPAllocator = failingVIPs{}
+
+// Operations on an OVN load balancer only change records and never touch a VM.
+func TestOVNLoadBalancerOperationsNeverCallTheVMFleet(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	lb := e.create(t, ovnInput("ovn-ops", e.subnetA))
+	rec := e.record(t, lb)
+
+	createTCPListener(t, e.svc, lb.LoadBalancerArn, 443)
+	_, err := e.svc.ModifyLoadBalancerAttributes(ctx, &elbv2.ModifyLoadBalancerAttributesInput{
+		LoadBalancerArn: lb.LoadBalancerArn,
+		Attributes:      []*elbv2.LoadBalancerAttribute{{Key: aws.String(AttrCrossZone), Value: aws.String("true")}},
+	}, testAccountID)
+	require.NoError(t, err)
+
+	_, err = e.svc.LBAgentHeartbeat(ctx, &LBAgentHeartbeatInput{LBID: aws.String(rec.LoadBalancerID)}, testAccountID)
+	code, _ := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2LoadBalancerNotFound, code, "an OVN load balancer has no agent to activate it")
+	_, err = e.svc.GetLBConfig(ctx, &GetLBConfigInput{LBID: aws.String(rec.LoadBalancerID)}, testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2LoadBalancerNotFound, code)
+
+	stored := e.record(t, lb)
+	assert.Empty(t, stored.ConfigText)
+	assert.Empty(t, stored.ConfigHash)
+	assert.Equal(t, StateProvisioning, stored.State)
+	assert.Empty(t, e.launcher.launchCalls)
+	assert.Empty(t, e.launcher.terminateCalls)
+	assert.Empty(t, e.launcher.rebootCalls)
+	assert.Equal(t, 0, countManagedENIs(t, e.vpcSvc))
+}

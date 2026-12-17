@@ -350,29 +350,29 @@ func TestAnUnboundAccountRefusesANamedOperation(t *testing.T) {
 	require.ErrorIs(t, err, ErrOperationMismatch)
 }
 
-// A gate that is not ready for new work refuses each action that starts it
-// and stores nothing, while actions that end or converge work still pass.
+// A gate that is not ready for new work refuses each request that starts it
+// and stores nothing, while claims and actions that end or converge work pass.
 func TestANotReadyGateRefusesOnlyNewWork(t *testing.T) {
 	b := newBus(t)
 	g := b.gate("node-1")
 	notReady := errors.New("record incomplete")
 	g.CreateReady = func(context.Context) error { return notReady }
 
-	for _, action := range []string{"create-connection", "start-assessment", "start-migration", "retry-migration", "copy", "apply"} {
+	for _, action := range []string{"create-connection", "start-assessment", "start-migration", "retry-migration"} {
 		_, err := g.Admit(t.Context(), testAccount, action)
 		require.ErrorIs(t, err, ErrUnknown, action)
 		require.ErrorIs(t, err, notReady, action)
 	}
 	assert.Empty(t, b.keys(t, AdmissionFilter(testAccount)), "a refused action stores no admission")
 
-	for _, action := range []string{"delete-connection", "verify-connection", "sync-status", "end-lost-apply", "write-results"} {
+	for _, action := range []string{"copy", "apply", "delete-connection", "verify-connection", "sync-status", "end-lost-apply", "write-results"} {
 		release, err := g.Admit(t.Context(), testAccount, action)
 		require.NoError(t, err, action)
 		release()
 	}
 
 	g.CreateReady = func(context.Context) error { return nil }
-	release, err := g.Admit(t.Context(), testAccount, "copy")
+	release, err := g.Admit(t.Context(), testAccount, "start-migration")
 	require.NoError(t, err)
 	release()
 }

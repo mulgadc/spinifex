@@ -124,11 +124,10 @@ type Gate struct {
 
 var _ Admitter = (*Gate)(nil)
 
-// creationActions start new migration work: a request that creates or
-// starts it, or a claim of a copy or apply.
+// creationActions are the requests that start new migration work. A claim
+// of a copy or apply continues work that a request already started.
 var creationActions = map[string]bool{
-	"create-connection": true, "start-assessment": true, "start-migration": true,
-	"retry-migration": true, "copy": true, "apply": true,
+	"create-connection": true, "start-assessment": true, "start-migration": true, "retry-migration": true,
 }
 
 // Admit stores this writer's admission conditioned on the seal being absent,

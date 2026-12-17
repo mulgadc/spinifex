@@ -65,11 +65,9 @@ func (h *heldFinalisation) await(t *testing.T, fence uint64) {
 	}
 }
 
-// A deletion paused at an old gateway just before finalisation keeps its hold
-// when the roster drops that gateway. The new holder takes over only after the
-// old one lost its fence, IAM refuses the old fence, and the new holder ends
-// the deletion. Every process uses the new roster by construction: the probe
-// asks only the roster it is given, so this fixture cannot prove agreement.
+// A deletion paused at a dropped gateway keeps its hold until a takeover
+// fences it and IAM refuses the old fence. All processes share the roster by
+// construction, so this fixture does not prove roster agreement.
 func TestARosterEditAloneDoesNotReleaseAPausedDeletion(t *testing.T) {
 	m := newMigrationCluster([]string{"node-1", "node-2"}, false)
 	gw := newDeleteAccountCluster(t, m.serve)
@@ -170,10 +168,9 @@ func TestAnOldReleaseProcessKeepsTheAccountTerminating(t *testing.T) {
 	}
 }
 
-// After a rollback to the base release, whose engine binds no migration
-// participant, an account deletion gives the base result although an earlier
-// deletion sealed the account in the migration bucket. The base never reads
-// that bucket, so the migration record stays behind as residue.
+// After a rollback, the base engine binds no migration participant and gives
+// the base result although an earlier deletion sealed the account. The base
+// never reads the migration bucket, so its records stay as residue.
 func TestARolledBackClusterDeletesAsTheBase(t *testing.T) {
 	base := baseDeletion(t)
 	m := newMigrationCluster([]string{"node-1"}, false)

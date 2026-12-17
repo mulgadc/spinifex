@@ -92,11 +92,9 @@ type Admitter interface {
 	Admit(ctx context.Context, accountID, action string) (Release, error)
 }
 
-// Gate admits work only while the account is unsealed. The admission record
-// is stored by the stream leader only if the seal key has no message, so an
-// admission is either ordered before the seal or refused. The gate's presence
-// record lists the admissions it holds, so a drain can tell a released one
-// from one still running.
+// Gate admits work only while the account is unsealed: the leader stores an
+// admission only while the seal key is empty. Its presence record lists held
+// admissions, so a drain can tell a released one from a running one.
 type Gate struct {
 	NC       *nats.Conn
 	JS       jetstream.JetStream
@@ -249,10 +247,9 @@ type SealResult struct {
 	SealRevision       uint64
 }
 
-// Seal records the cleanup obligation and then the seal. It needs a fresh
-// cluster proof and a TERMINATING account owned by the operation, if given.
-// Authority is read again before the seal and after it; a caller that lost it
-// gets an error, and a seal already written stays in place.
+// Seal records the obligation, then the seal. It needs a fresh cluster proof
+// and a TERMINATING account owned by the operation, if given. Authority is
+// read again around the seal; a caller that lost it gets an error.
 func (s *Sealer) Seal(ctx context.Context, accountID, operationID string, fence uint64) (SealResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SealResult{}, err

@@ -22,8 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// largeObjectSize is one byte above the 5 GiB limit of a single PutObject.
-const largeObjectSize = 6<<30 + 1
+// largeObjectSize is above the 5 GiB limit of a single PutObject by one 64
+// MiB part and one byte, so the last part is short.
+const largeObjectSize = 5<<30 + 64<<20 + 1
 
 // patternReader gives size bytes in which each 1 MiB block holds its own
 // index, so a part written at the wrong offset changes the SHA-256.
@@ -46,12 +47,12 @@ func (r *patternReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// runS3LoadAboveSinglePutLimit dumps and loads an object above 5 GiB. It
-// writes 6 GiB to Predastore and spools 6 GiB to TMPDIR, so it runs only
-// with SPINIFEX_E2E_LARGE_OBJECT=1; point TMPDIR at a disk, not a tmpfs.
+// runS3LoadAboveSinglePutLimit dumps and loads an object above 5 GiB. It needs
+// about 16 GiB free for Predastore and 5.1 GiB in TMPDIR for the spool, so it
+// runs only with SPINIFEX_E2E_LARGE_OBJECT=1.
 func runS3LoadAboveSinglePutLimit(t *testing.T, fix *Fixture) {
 	if os.Getenv("SPINIFEX_E2E_LARGE_OBJECT") != "1" {
-		t.Skip("set SPINIFEX_E2E_LARGE_OBJECT=1 to write a 6 GiB object")
+		t.Skip("set SPINIFEX_E2E_LARGE_OBJECT=1 to write an object above 5 GiB")
 	}
 	host := fix.Env.NodeIPs[0]
 	accessKey, secretKey := harness.SystemCredentials(t, fix.Env)
@@ -66,7 +67,7 @@ func runS3LoadAboveSinglePutLimit(t *testing.T, fix *Fixture) {
 	})
 	const key = "large/object.bin"
 
-	harness.Step(t, "1. write a 6 GiB object with a multipart upload")
+	harness.Step(t, "1. write an object above 5 GiB with a multipart upload")
 	_, err = cli.CreateBucket(&s3.CreateBucketInput{Bucket: aws.String(src)})
 	require.NoError(t, err)
 	up := s3manager.NewUploaderWithClient(cli, func(u *s3manager.Uploader) { u.PartSize = 64 << 20 })

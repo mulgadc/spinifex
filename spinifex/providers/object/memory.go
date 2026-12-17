@@ -22,10 +22,27 @@ const (
 
 // MemoryObjectStore is an unversioned ObjectStore in memory. It follows the
 // contract rules, is deterministic and is safe for concurrent use.
+// It does not enforce the 5 MiB minimum part size, so a test can use small
+// parts.
 type MemoryObjectStore struct {
-	region  string
-	mu      sync.RWMutex
-	buckets map[string]*memoryBucket
+	region     string
+	mu         sync.RWMutex
+	buckets    map[string]*memoryBucket
+	uploads    map[string]*memoryUpload
+	nextUpload int
+}
+
+// memoryUpload is one open multipart upload and its parts.
+type memoryUpload struct {
+	bucket, key string
+	contentType string
+	metadata    map[string]string
+	parts       map[int32]memoryPart
+}
+
+type memoryPart struct {
+	data []byte
+	etag string
 }
 
 type memoryBucket struct {
@@ -45,7 +62,7 @@ var _ ObjectStore = (*MemoryObjectStore)(nil)
 
 // NewMemoryObjectStore returns an empty store whose buckets report region.
 func NewMemoryObjectStore(region string) *MemoryObjectStore {
-	return &MemoryObjectStore{region: region, buckets: map[string]*memoryBucket{}}
+	return &MemoryObjectStore{region: region, buckets: map[string]*memoryBucket{}, uploads: map[string]*memoryUpload{}}
 }
 
 func (m *MemoryObjectStore) bucket(name string) (*memoryBucket, error) {
@@ -163,6 +180,137 @@ func (m *MemoryObjectStore) PutObject(ctx context.Context, req PutObjectRequest)
 	}
 	b.objects[req.Key] = obj
 	return &PutObjectResponse{ETag: obj.etag}, nil
+}
+
+func (m *MemoryObjectStore) CreateMultipartUpload(ctx context.Context, req CreateMultipartUploadRequest) (*CreateMultipartUploadResponse, error) {
+	if err := CheckObject(req.Bucket, req.Key); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	metadata := make(map[string]string, len(req.Metadata))
+	for k, v := range req.Metadata {
+		metadata[strings.ToLower(k)] = v
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := m.bucket(req.Bucket); err != nil {
+		return nil, err
+	}
+	m.nextUpload++
+	id := fmt.Sprintf("upload-%d", m.nextUpload)
+	m.uploads[id] = &memoryUpload{bucket: req.Bucket, key: req.Key, contentType: req.ContentType, metadata: metadata, parts: map[int32]memoryPart{}}
+	return &CreateMultipartUploadResponse{UploadID: id}, nil
+}
+
+// upload returns the open upload id of bucket/key. The caller holds m.mu.
+func (m *MemoryObjectStore) upload(bucket, key, id string) (*memoryUpload, error) {
+	u, ok := m.uploads[id]
+	if !ok || u.bucket != bucket || u.key != key {
+		return nil, fmt.Errorf("%w: %s for %s/%s", ErrNoSuchUpload, id, bucket, key)
+	}
+	return u, nil
+}
+
+func (m *MemoryObjectStore) UploadPart(ctx context.Context, req UploadPartRequest) (*UploadPartResponse, error) {
+	if err := CheckObject(req.Bucket, req.Key); err != nil {
+		return nil, err
+	}
+	if req.PartNumber < 1 || req.PartNumber > 10000 {
+		return nil, fmt.Errorf("%w: part number %d", ErrInvalidArgument, req.PartNumber)
+	}
+	data, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read part %d of %s/%s: %w", req.PartNumber, req.Bucket, req.Key, err)
+	}
+	if int64(len(data)) != req.Size {
+		return nil, fmt.Errorf("%w: part %d of %s/%s is %d bytes, size is %d", ErrInvalidArgument, req.PartNumber, req.Bucket, req.Key, len(data), req.Size)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sum := md5.Sum(data) //nolint:gosec // S3 defines a part ETag as the MD5 of the part.
+	part := memoryPart{data: data, etag: `"` + hex.EncodeToString(sum[:]) + `"`}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, err := m.upload(req.Bucket, req.Key, req.UploadID)
+	if err != nil {
+		return nil, err
+	}
+	u.parts[req.PartNumber] = part
+	return &UploadPartResponse{ETag: part.etag}, nil
+}
+
+// CompleteMultipartUpload gives the object the ETag form of S3: the MD5 of
+// the part MD5s, then "-" and the part count.
+func (m *MemoryObjectStore) CompleteMultipartUpload(ctx context.Context, req CompleteMultipartUploadRequest) (*PutObjectResponse, error) {
+	if err := CheckObject(req.Bucket, req.Key); err != nil {
+		return nil, err
+	}
+	if len(req.Parts) == 0 {
+		return nil, fmt.Errorf("%w: a complete needs at least one part", ErrInvalidArgument)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, err := m.upload(req.Bucket, req.Key, req.UploadID)
+	if err != nil {
+		return nil, err
+	}
+	b, err := m.bucket(req.Bucket)
+	if err != nil {
+		return nil, err
+	}
+	var data, sums []byte
+	for i, p := range req.Parts {
+		if i > 0 && p.PartNumber <= req.Parts[i-1].PartNumber {
+			return nil, fmt.Errorf("%w: parts are not in ascending order", ErrInvalidArgument)
+		}
+		part, ok := u.parts[p.PartNumber]
+		if !ok || part.etag != p.ETag {
+			return nil, fmt.Errorf("%w: part %d with ETag %s was not uploaded", ErrInvalidArgument, p.PartNumber, p.ETag)
+		}
+		data = append(data, part.data...)
+		raw, _ := hex.DecodeString(strings.Trim(part.etag, `"`))
+		sums = append(sums, raw...)
+	}
+	sum := md5.Sum(sums) //nolint:gosec // S3 defines a multipart ETag from the part MD5s.
+	obj := memoryObject{
+		data:        data,
+		etag:        fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(sum[:]), len(req.Parts)),
+		modified:    time.Now().UTC(),
+		contentType: u.contentType,
+		metadata:    u.metadata,
+	}
+	b.objects[req.Key] = obj
+	delete(m.uploads, req.UploadID)
+	return &PutObjectResponse{ETag: obj.etag}, nil
+}
+
+func (m *MemoryObjectStore) AbortMultipartUpload(ctx context.Context, req AbortMultipartUploadRequest) error {
+	if err := CheckObject(req.Bucket, req.Key); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := m.upload(req.Bucket, req.Key, req.UploadID); err != nil {
+		return err
+	}
+	delete(m.uploads, req.UploadID)
+	return nil
+}
+
+// OpenUploads returns the number of uploads that are not completed or aborted.
+func (m *MemoryObjectStore) OpenUploads() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.uploads)
 }
 
 func (m *MemoryObjectStore) DeleteObject(ctx context.Context, req DeleteObjectRequest) (*DeleteObjectResponse, error) {

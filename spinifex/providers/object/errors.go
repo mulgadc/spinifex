@@ -20,6 +20,10 @@ var (
 	// is a definite answer: the store wrote nothing.
 	ErrPreconditionFailed = errors.New("conditional write precondition failed")
 
+	// ErrNoSuchUpload is a multipart request for an upload that the store
+	// does not have, because it was never started, or was completed or aborted.
+	ErrNoSuchUpload = errors.New("multipart upload does not exist")
+
 	ErrInvalidArgument = errors.New("invalid argument")
 
 	// ErrUnsafeKey is an object key with a "." or ".." segment. An HTTP client

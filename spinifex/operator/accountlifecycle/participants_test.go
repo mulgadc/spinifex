@@ -462,9 +462,9 @@ func TestComposeRefusesADeclarationItCannotServe(t *testing.T) {
 	assert.Equal(t, []string{"fixture", migrationv1.ParticipantName}, []string{ps[0].Declaration.Name, ps[1].Declaration.Name})
 }
 
-// The cluster engine composes no participant until its caller passes one, so
-// an account deletion never waits on a responder no node serves yet.
-func TestClusterEngineComposesNoParticipantByDefault(t *testing.T) {
+// The cluster engine binds the record's participants by default, and a caller's
+// composition replaces them.
+func TestClusterEngineBindsTheRecordUnlessTheCallerComposes(t *testing.T) {
 	_, nc, _ := testutil.StartTestJetStream(t)
 	masterKey, err := iamdomain.GenerateMasterKey()
 	require.NoError(t, err)
@@ -473,7 +473,8 @@ func TestClusterEngineComposesNoParticipantByDefault(t *testing.T) {
 
 	engine, err := NewClusterEngine(t.Context(), nc, testClusterNodes(), svc, newFakeBuckets(), &stubCleaner{})
 	require.NoError(t, err)
-	assert.Empty(t, engine.Participants)
+	require.Len(t, engine.Participants, 1)
+	assert.Equal(t, migrationv1.ParticipantName, engine.Participants[0].Declaration.Name)
 
 	ps, err := ComposeParticipants(nc, []accountlifecyclev1.Declaration{testDeclaration()})
 	require.NoError(t, err)

@@ -21,6 +21,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
+	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -52,6 +53,16 @@ type migrationEnv struct {
 	// Roster is every configured gateway and daemon. Each must prove the
 	// migration capability before this gateway admits a request.
 	Roster capability.Roster
+	// RecordReady checks the account-lifecycle record that new migration
+	// work needs. Nil checks the checked-in record.
+	RecordReady func() error
+}
+
+func (env migrationEnv) recordReady() error {
+	if env.RecordReady != nil {
+		return env.RecordReady()
+	}
+	return accountlifecycle.RecordComplete()
 }
 
 // migrationSetup serves the migration API only on a node that enables it. A
@@ -61,8 +72,20 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 		return migrationawsapi.Deps{}, nil
 	}
 	deps := migrationRegistration(ctx, js, masterKey, env)
-	deps.Ready = capability.NewProbe(env.NATS, env.Roster).Gate
+	deps.Ready = migrationReady(env.recordReady, capability.NewProbe(env.NATS, env.Roster).Gate)
 	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
+}
+
+// migrationReady admits migration requests only while the account-lifecycle
+// record is complete and every configured process is ready.
+func migrationReady(record func() error, probe func(context.Context) error) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := record(); err != nil {
+			slog.WarnContext(ctx, "AWS migration refused: account teardown composition incomplete", "err", err)
+			return capability.Refusal()
+		}
+		return probe(ctx)
+	}
 }
 
 // migrationGatewayWiring is what this gateway has installed for migration. A
@@ -179,7 +202,8 @@ func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey
 	}
 	if env.NATS != nil && env.NodeID != "" {
 		gate := &accounttermination.Gate{NC: env.NATS, JS: js, KV: kv, Bucket: connect.Bucket,
-			Node: env.NodeID, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleGateway}
+			Node: env.NodeID, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleGateway,
+			CreateReady: func(context.Context) error { return env.recordReady() }}
 		svc.Admissions, svc.Seals = gate, gate
 	}
 	return svc, kv, nil

@@ -27,6 +27,7 @@ import (
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
@@ -229,7 +230,8 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 	}
 	awsHTTP := &http.Client{Timeout: migrationCopyAWSTimeout}
 	gate := &accounttermination.Gate{NC: d.natsConn, JS: js, KV: kv, Bucket: connect.Bucket,
-		Node: d.node, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleDaemon}
+		Node: d.node, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleDaemon,
+		CreateReady: func(context.Context) error { return accountlifecycle.RecordComplete() }}
 	conns := &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss,
 		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}, Seals: gate}
 	cache := issuer.NewCache(iss, conns.Sessions, conns, nil)

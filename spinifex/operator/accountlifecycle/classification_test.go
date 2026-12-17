@@ -12,6 +12,7 @@ import (
 
 	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/accountcleanup"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
@@ -37,9 +38,8 @@ func sourceDomains(t *testing.T) []string {
 	return out
 }
 
-// composedReaperKinds lists the kinds the production engine and its EC2
-// cleaner remove.
-func composedReaperKinds(t *testing.T) []string {
+// composedEngine is the production engine with test stores.
+func composedEngine(t *testing.T) *Engine {
 	t.Helper()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	masterKey, err := iamdomain.GenerateMasterKey()
@@ -48,7 +48,11 @@ func composedReaperKinds(t *testing.T) []string {
 	require.NoError(t, err)
 	engine, err := NewClusterEngine(t.Context(), nc, testClusterNodes(), svc, newFakeBuckets(), &stubCleaner{})
 	require.NoError(t, err)
+	return engine
+}
 
+// composedReaperKinds lists the kinds the engine and its EC2 cleaner remove.
+func composedReaperKinds(engine *Engine) []string {
 	kinds := []string{accountcleanup.KindInstance, accountcleanup.KindSpotRequest, accountcleanup.KindVolume, accountcleanup.KindTag}
 	kinds = append(kinds, ec2v1.PlatformKinds()...)
 	for _, r := range engine.Reapers {
@@ -74,10 +78,12 @@ var registeredServices = []string{
 }
 
 func productionInputs(t *testing.T) ClassificationInputs {
+	engine := composedEngine(t)
 	return ClassificationInputs{
 		Domains:     sourceDomains(t),
 		Services:    registeredServices,
-		ReaperKinds: composedReaperKinds(t),
+		ReaperKinds: composedReaperKinds(engine),
+		Bound:       engine.Participants,
 	}
 }
 
@@ -92,9 +98,7 @@ func TestProductionClassificationFailsWithItsKnownGaps(t *testing.T) {
 		"domain ecr: no inventory and command client is bound",
 		"domain lambda: no declaration contract",
 		"domain lambda: no inventory and command client is bound",
-		"domain migration: participant entry has no order position",
 		"domain migration: participant entry names no register row",
-		"domain migration: no inventory and command client is bound",
 		"domain network: not classified: " + recordOpen(t, "network"),
 		"domain route53: not classified: " + recordOpen(t, "route53"),
 		"domain sqs: no declaration contract",
@@ -372,4 +376,36 @@ func TestImportBoundaryViolationsReportsBothDirections(t *testing.T) {
 		lifecycle + " imports " + modulePath + "/spinifex/domains/beta/store",
 		modulePath + "/spinifex/domains/alpha/run imports " + lifecycle,
 	}, importBoundaryViolations(deps, lifecycle, []string{"alpha", "beta"}))
+}
+
+// The checked-in record holds migration creation; a complete record does not.
+func TestRecordCompleteHoldsCreationUntilTheRecordPasses(t *testing.T) {
+	require.ErrorIs(t, RecordComplete(), ErrRecordIncomplete)
+
+	record, _ := boundFixture()
+	assert.Empty(t, gapStrings(checkRecord(record)))
+	record[0].Declaration = nil
+	assert.Equal(t, []string{"domain alpha: no declaration contract", "domain alpha: no inventory and command client is bound"},
+		gapStrings(checkRecord(record)))
+}
+
+// The engine binds the record's declared participants in order position,
+// which is migration alone; an undeclared participant adds no phase.
+func TestNewClusterEngineBindsTheDeclaredParticipants(t *testing.T) {
+	engine := composedEngine(t)
+	require.Len(t, engine.Participants, 1)
+	assert.Equal(t, migrationv1.Declaration(), engine.Participants[0].Declaration)
+	assert.NotNil(t, engine.Participants[0].Client)
+
+	record := []ClassificationEntry{
+		{Class: ClassParticipant, Order: 3, Declaration: fixtureDeclaration("third")},
+		{Class: ClassParticipant, Order: 2},
+		{Class: ClassParticipant, Order: 1, Declaration: fixtureDeclaration("first")},
+		{Class: ClassLegacy, Declaration: fixtureDeclaration("legacy")},
+	}
+	var names []string
+	for _, d := range recordDeclarations(record) {
+		names = append(names, d.Name)
+	}
+	assert.Equal(t, []string{"first", "third"}, names)
 }

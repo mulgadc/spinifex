@@ -2,10 +2,12 @@ package accountlifecycle
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
@@ -85,9 +87,9 @@ var classificationRecord = []ClassificationEntry{
 		ReaperKinds: []string{"oidc-provider", "access-key", "iam-user", "iam-role", "iam-group", "iam-policy",
 			"instance-profile", "name-reservation"}},
 	{Domain: "lambda", Services: []string{"lambda"}, Class: ClassParticipant, RegisterRows: []string{"L26"},
-		Participant: "lambda", Order: 1},
+		Participant: "lambda", Order: 2},
 	{Domain: "migration", Services: []string{"spinifex-migration"}, Class: ClassParticipant,
-		Participant: migrationv1.ParticipantName, Declaration: declared(migrationv1.Declaration())},
+		Participant: migrationv1.ParticipantName, Order: 1, Declaration: declared(migrationv1.Declaration())},
 	{Domain: "network", RegisterRows: []string{"L08"},
 		Open: "The OVN and host-network realization has no reaper of its own, and the register records its ownership and inventory as unknown."},
 	{Domain: "ochre", Services: []string{"bedrock", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime"},
@@ -97,7 +99,7 @@ var classificationRecord = []ClassificationEntry{
 	{Domain: "route53", Services: []string{"route53"}, RegisterRows: []string{"L22"},
 		Open: "Hosted zones and record sets are account-owned, no reaper removes them, and the register has no row that decides their binding."},
 	{Domain: "sqs", Services: []string{"sqs", "spinifex-sqs"}, Class: ClassParticipant, RegisterRows: []string{"L27"},
-		Participant: "sqs", Order: 2},
+		Participant: "sqs", Order: 3},
 	{Domain: "sts", Services: []string{"sts"}, RegisterRows: []string{"L14"},
 		Open: "Session credentials are account-scoped records with no account enumeration and no reaper; principal deletion revokes only some of them."},
 	{Domain: "tagging", Services: []string{"tagging"}, Class: ClassNotAccountScoped,
@@ -119,6 +121,20 @@ func ClassificationRecord() []ClassificationEntry {
 			e.Declaration.Classes = slices.Clone(e.Declaration.Classes)
 		}
 		out[i] = e
+	}
+	return out
+}
+
+// recordDeclarations are the declarations of the record's participants that
+// have one, in order position.
+func recordDeclarations(record []ClassificationEntry) []accountlifecyclev1.Declaration {
+	entries := slices.DeleteFunc(slices.Clone(record), func(e ClassificationEntry) bool {
+		return e.Class != ClassParticipant || e.Declaration == nil
+	})
+	slices.SortStableFunc(entries, func(a, b ClassificationEntry) int { return cmp.Compare(a.Order, b.Order) })
+	out := make([]accountlifecyclev1.Declaration, len(entries))
+	for i, e := range entries {
+		out[i] = *e.Declaration
 	}
 	return out
 }
@@ -273,4 +289,37 @@ func entrySubject(e ClassificationEntry) string {
 		return "domain " + e.Domain
 	}
 	return "service " + strings.Join(e.Services, ",")
+}
+
+// ErrRecordIncomplete holds migration creation while the record has gaps.
+var ErrRecordIncomplete = errors.New("the account-lifecycle classification record is incomplete")
+
+var recordGaps = sync.OnceValue(func() []ClassificationGap { return checkRecord(ClassificationRecord()) })
+
+// checkRecord validates record against itself and the participants the
+// engine binds from it.
+func checkRecord(record []ClassificationEntry) []ClassificationGap {
+	// No request is sent; the clients only show what the engine binds.
+	bound, err := ComposeParticipants(nil, recordDeclarations(record))
+	if err != nil {
+		return []ClassificationGap{{Subject: "record", Problem: err.Error()}}
+	}
+	in := ClassificationInputs{Bound: bound}
+	for _, e := range record {
+		if e.Domain != "" {
+			in.Domains = append(in.Domains, e.Domain)
+		}
+		in.Services = append(in.Services, e.Services...)
+		in.ReaperKinds = append(in.ReaperKinds, e.ReaperKinds...)
+	}
+	return ValidateClassification(record, in)
+}
+
+// RecordComplete checks the checked-in record and the participants the
+// engine binds from it. Tests check the record against the source tree.
+func RecordComplete() error {
+	if gaps := recordGaps(); len(gaps) > 0 {
+		return fmt.Errorf("%w: %d gaps, first %s", ErrRecordIncomplete, len(gaps), gaps[0])
+	}
+	return nil
 }

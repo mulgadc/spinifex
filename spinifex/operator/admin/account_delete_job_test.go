@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	admissionv1 "github.com/mulgadc/spinifex/contracts/admission/v1"
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -129,6 +131,28 @@ func newDeleteAccountGateway(t *testing.T) Deps {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = quotaSealSub.Unsubscribe() })
+
+	// The tenant never used migration: the participant reports every class clean.
+	migration := migrationv1.Declaration()
+	for _, subject := range []string{accountlifecyclev1.InventorySubject(migration.Name), accountlifecyclev1.TerminateSubject(migration.Name)} {
+		sub, err := nc.Subscribe(subject, func(msg *nats.Msg) {
+			var req accountlifecyclev1.InventoryRequest
+			if json.Unmarshal(msg.Data, &req) != nil {
+				return
+			}
+			reply := accountlifecyclev1.TerminateReply{
+				AccountID: req.AccountID, Participant: migration.Name,
+				DeclarationVersion: migration.DeclarationVersion, ContractVersion: accountlifecyclev1.ContractVersion,
+			}
+			for _, class := range migration.Classes {
+				reply.Classes = append(reply.Classes, accountlifecyclev1.ClassReport{Class: class, Status: accountlifecyclev1.StatusClean})
+			}
+			data, _ := json.Marshal(reply)
+			_ = msg.Respond(data)
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sub.Unsubscribe() })
+	}
 
 	quotaCapSub, err := nc.Subscribe(admissionv1.AccountQuotaOverrideSealCapabilitySubject("node-1"), func(msg *nats.Msg) {
 		data, _ := json.Marshal(admissionv1.AccountQuotaOverrideSealCapabilityReply{Node: "node-1", CapabilityVersion: admissionv1.AccountQuotaOverrideSealCapabilityVersion})

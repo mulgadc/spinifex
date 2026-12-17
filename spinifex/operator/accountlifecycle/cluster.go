@@ -92,7 +92,15 @@ func NewClusterEngine(
 	reapers = append(reapers, QuotaOverrideSealReapers(nc, nodes.GatewayIDs)...)
 	reapers = append(reapers, AccountReapers(svc, names, usage)...)
 
+	// The record's participants that declare themselves run before every
+	// legacy stage. One that is not bound yet adds no phase and no refusal.
+	participants, err := ComposeParticipants(nc, recordDeclarations(ClassificationRecord()))
+	if err != nil {
+		return nil, fmt.Errorf("compose the record's participants: %w", err)
+	}
+
 	engine := NewEngine(NewIAMAccounts(svc), reapers...)
+	engine.Participants = participants
 	engine.ec2Inventory = newEC2PlatformInventoryClient(nc)
 	// May be nil: a dry run needs no cleanup, and Teardown and Exercise refuse
 	// to start without it.

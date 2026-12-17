@@ -23,6 +23,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 )
 
 const migrationTestAccount = "123456789012"
@@ -38,13 +39,24 @@ type migrationCluster struct {
 	jobs *countingJobs
 }
 
+// completeRecord stands in for a fully bound classification record.
+func completeRecord() error { return nil }
+
 func newMigrationCluster(t *testing.T) *migrationCluster {
+	t.Helper()
+	return newMigrationClusterWith(t, completeRecord)
+}
+
+// newMigrationClusterWith checks the account-lifecycle record with record;
+// nil checks the checked-in one.
+func newMigrationClusterWith(t *testing.T, record func() error) *migrationCluster {
 	t.Helper()
 	_, nc, js := testutil.StartTestJetStream(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
-	deps, regs := migrationSetup(t.Context(), js, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster})
+	deps, regs := migrationSetup(t.Context(), js, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster,
+		RecordReady: record})
 	require.NotNil(t, deps.Connections)
 	return &migrationCluster{nc: nc, deps: deps, app: defaultGateway(t, regs...)}
 }
@@ -313,4 +325,28 @@ func TestMigrationSignedDispatchRefusesJobStartsAtTheGate(t *testing.T) {
 			assert.Zero(t, c.jobs.starts(), "a refused job start reached the job service")
 		})
 	}
+}
+
+// The checked-in record is not complete, so a signed CreateConnection is
+// refused at the readiness gate even when every process is ready.
+func TestMigrationSignedDispatchRefusesWhileTheRecordIsIncomplete(t *testing.T) {
+	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
+	c := newMigrationClusterWith(t, nil)
+	c.serve(t, migrationv1.RoleGateway, "node-1")
+	c.serve(t, migrationv1.RoleDaemon, "node-1")
+	c.serve(t, migrationv1.RoleDaemon, "node-2")
+	c.assertRefusedAtGate(t, 0)
+}
+
+// A record gap refuses before the probe runs; a complete record defers to it.
+func TestMigrationReadyChecksTheRecordFirst(t *testing.T) {
+	probed := 0
+	probe := func(context.Context) error { probed++; return nil }
+	err := migrationReady(func() error { return accountlifecycle.ErrRecordIncomplete }, probe)(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), capability.ErrNotReady.Error())
+	assert.Zero(t, probed)
+
+	require.NoError(t, migrationReady(completeRecord, probe)(t.Context()))
+	assert.Equal(t, 1, probed)
 }

@@ -194,6 +194,12 @@ func (p *Probe) Gate(ctx context.Context) error {
 		return nil
 	}
 	slog.WarnContext(ctx, "AWS migration refused: cluster capability incomplete", "processes", Describe(report))
+	return Refusal()
+}
+
+// Refusal is the error a migration request gets while the cluster is not
+// ready for it.
+func Refusal() error {
 	return awserrors.WithRetryAfter(
 		awserrors.Errorf(awserrors.ErrorServiceUnavailable, "%s", ErrNotReady.Error()), 5*time.Second)
 }

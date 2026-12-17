@@ -111,6 +111,7 @@ func (w *world) setupProvider(t *testing.T) {
 		Name: aws.String("gwlb-e2e-tg"), Protocol: aws.String("GENEVE"), Port: aws.Int64(6081),
 		VpcId: aws.String(w.providerVPC), HealthCheckProtocol: aws.String("TCP"), HealthCheckPort: aws.String("80"),
 	})
+	skipIfNotOffered(t, err)
 	require.NoError(t, err)
 	w.tgArn = aws.StringValue(tg.TargetGroups[0].TargetGroupArn)
 	t.Cleanup(func() {
@@ -126,9 +127,7 @@ func (w *world) setupProvider(t *testing.T) {
 	lb, err := c.ELBv2.CreateLoadBalancer(&elbv2.CreateLoadBalancerInput{
 		Name: aws.String("gwlb-e2e"), Type: aws.String("gateway"), Subnets: []*string{aws.String(w.applianceSubnetID)},
 	})
-	if isCode(err, "InvalidParameterValue") {
-		t.Skip("gateway load balancers are not offered: the underlay is below 1626 bytes (1660 with IPsec) or the feature level is below 5")
-	}
+	skipIfNotOffered(t, err)
 	require.NoError(t, err)
 	w.lbArn = aws.StringValue(lb.LoadBalancers[0].LoadBalancerArn)
 	t.Cleanup(func() {
@@ -507,4 +506,13 @@ func waitConsole(t *testing.T, c *harness.AWSClient, id, marker string, timeout 
 func isCode(err error, code string) bool {
 	ae, ok := err.(awserr.Error)
 	return ok && ae.Code() == code
+}
+
+// skipIfNotOffered skips when the cluster refuses the gateway type or the
+// GENEVE protocol, which it does below the feature level or the underlay size.
+func skipIfNotOffered(t *testing.T, err error) {
+	t.Helper()
+	if isCode(err, "InvalidParameterValue") {
+		t.Skip("gateway load balancers are not offered: the underlay is below 1626 bytes (1660 with IPsec) or the feature level is below 5")
+	}
 }

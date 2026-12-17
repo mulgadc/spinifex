@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ecs"
+	awsiam "github.com/aws/aws-sdk-go/service/iam"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -117,6 +118,24 @@ func TestConvergeInstanceRoles_SkipsAccountsWithoutTheRole(t *testing.T) {
 	assert.Zero(t, iam.CreateRoleCalls)
 	assert.Zero(t, iam.CreateInstanceProfileCalls)
 	assert.Empty(t, iam.PolicyCalls)
+}
+
+// TestConvergeInstanceRoles_LeavesCustomerRoleUnchanged: an ecsInstanceRole the
+// customer created is theirs, and a policy written to it blocks their DeleteRole.
+func TestConvergeInstanceRoles_LeavesCustomerRoleUnchanged(t *testing.T) {
+	t.Parallel()
+	_, nc, _ := testutil.StartTestJetStream(t)
+	iam := newStubIAM()
+	svc := NewService(nc, testRegion, "").WithDeps(Deps{IAM: iam})
+	_, err := svc.CreateCluster(context.Background(), &ecs.CreateClusterInput{ClusterName: aws.String("web")}, testAccountID)
+	require.NoError(t, err)
+	iam.Roles[ecsInstanceRoleName] = &awsiam.Role{RoleName: aws.String(ecsInstanceRoleName)}
+
+	sc := testScheduler(t, nc, svc, "holder-a")
+	require.NoError(t, sc.convergeInstanceRoles(t.Context()))
+
+	assert.Empty(t, iam.PolicyCalls)
+	assert.NotContains(t, iam.RolePolicies, ecsInstanceRoleName)
 }
 
 // TestConvergeInstanceRoles_NilIAMIsAnError keeps the guard fail-closed for a

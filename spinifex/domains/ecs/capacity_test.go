@@ -7,6 +7,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	awsiam "github.com/aws/aws-sdk-go/service/iam"
 	iammock "github.com/mulgadc/spinifex/spinifex/domains/iam/mock"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
@@ -131,6 +132,31 @@ func TestProvisionCapacity_BuildsRunInstancesInput(t *testing.T) {
 	require.NotNil(t, captured.UserData)
 	assert.Contains(t, aws.StringValue(captured.UserData), "ECS_CLUSTER=web")
 	assert.NotContains(t, aws.StringValue(captured.UserData), "ECS_ACCESS_KEY")
+}
+
+// TestProvisionCapacity_LeavesCustomerRoleUnchanged: capacity launches with the
+// customer's own ecsInstanceRole as it is, as the AWS console does.
+func TestProvisionCapacity_LeavesCustomerRoleUnchanged(t *testing.T) {
+	t.Parallel()
+	iam := newStubIAM()
+	iam.Roles[ecsInstanceRoleName] = &awsiam.Role{RoleName: aws.String(ecsInstanceRoleName)}
+	var captured *ec2.RunInstancesInput
+	svc := NewService(nil, testRegion, "internal").WithDeps(Deps{
+		IAM:    iam,
+		Images: &stubImages{images: ecsNodeImage()},
+		RunInstances: func(_ context.Context, in *ec2.RunInstancesInput, _ string) (*ec2.Reservation, error) {
+			captured = in
+			return &ec2.Reservation{Instances: []*ec2.Instance{{InstanceId: aws.String("i-123")}}}, nil
+		},
+	})
+
+	_, err := svc.ProvisionCapacity(context.Background(), &ProvisionCapacityInput{Cluster: "web"}, testAccountID)
+	require.NoError(t, err)
+	assert.Empty(t, iam.PolicyCalls)
+	assert.NotContains(t, iam.RolePolicies, ecsInstanceRoleName)
+	require.NotNil(t, captured)
+	require.NotNil(t, captured.IamInstanceProfile)
+	assert.NotEmpty(t, aws.StringValue(captured.IamInstanceProfile.Arn))
 }
 
 func TestProvisionCapacity_DefaultsAndCount(t *testing.T) {

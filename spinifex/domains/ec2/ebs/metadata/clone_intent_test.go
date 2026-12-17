@@ -40,6 +40,7 @@ func TestListCloneIntentsPartial(t *testing.T) {
 	corruptKey, err := ebsmetadata.CloneIntentKey("000000000000", "vol-corrupt")
 	require.NoError(t, err)
 	putRaw(t, objects, corruptKey, []byte("{not json"))
+	require.NoError(t, store.CreateCloneIntent(ctx, ebsmetadata.CloneIntent{AccountID: "000000000000", VolumeID: "vol-blank"}))
 	misfiled, err := json.Marshal(ebsmetadata.CloneIntent{
 		SchemaVersion: ebsmetadata.SchemaVersion, AccountID: "000000000001", VolumeID: "vol-misfiled",
 	})
@@ -55,12 +56,12 @@ func TestListCloneIntentsPartial(t *testing.T) {
 		ids = append(ids, intent.VolumeID)
 	}
 	assert.ElementsMatch(t, []string{"vol-a", "vol-b"}, ids)
-	require.Len(t, unreadable, 2)
+	require.Len(t, unreadable, 3)
 	byID := map[string]ebsmetadata.UnreadableDocument{}
 	for _, doc := range unreadable {
 		byID[doc.ID] = doc
 	}
-	for _, id := range []string{"vol-corrupt", "vol-misfiled"} {
+	for _, id := range []string{"vol-corrupt", "vol-misfiled", "vol-blank"} {
 		assert.Equal(t, "000000000000", byID[id].AccountID, id)
 		assert.ErrorIs(t, byID[id].Err, ebsmetadata.ErrCorruptDocument, id)
 	}

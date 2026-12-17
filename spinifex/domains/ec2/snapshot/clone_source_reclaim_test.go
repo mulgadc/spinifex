@@ -181,6 +181,9 @@ func TestDeleteSnapshot_UnreadableCloneIntentRefuses(t *testing.T) {
 			})
 			require.NoError(t, err)
 		}},
+		{name: "intent without snapshot", fault: func(t *testing.T, f *sourceFixture) {
+			require.NoError(t, f.meta().CreateCloneIntent(t.Context(), ebsmetadata.CloneIntent{AccountID: platform, VolumeID: "vol-blank"}))
+		}},
 		{name: "listing fails", fault: func(_ *testing.T, f *sourceFixture) { f.store.set("", cloneIntentKeys) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

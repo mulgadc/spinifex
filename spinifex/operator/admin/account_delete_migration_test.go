@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,9 +55,11 @@ type migrationCluster struct {
 	js      jetstream.JetStream
 	roster  capability.Roster
 	enabled bool
-	workDir map[string]string
-	procs   map[string]*migrationProcess
-	objects objectstore.ObjectStore
+	// enabledOn, when set, names the processes that enable migration.
+	enabledOn map[string]bool
+	workDir   map[string]string
+	procs     map[string]*migrationProcess
+	objects   objectstore.ObjectStore
 }
 
 func newMigrationCluster(gateways []string, enabled bool) *migrationCluster {
@@ -73,7 +76,16 @@ func (m *migrationCluster) serve(t *testing.T, nc *nats.Conn, js jetstream.JetSt
 		m.workDir[node] = t.TempDir()
 		m.start(t, migrationv1.RoleGateway, node)
 	}
-	m.start(t, migrationv1.RoleDaemon, "node-1")
+	for _, node := range m.roster.Daemons {
+		m.start(t, migrationv1.RoleDaemon, node)
+	}
+}
+
+func (m *migrationCluster) enabledFor(role, node string) bool {
+	if m.enabledOn != nil {
+		return m.enabledOn[role+"/"+node]
+	}
+	return m.enabled
 }
 
 // start runs one process as its startup does: the cleanup and the capability
@@ -90,14 +102,15 @@ func (m *migrationCluster) start(t *testing.T, role, node string) *migrationProc
 	p.cleanup, err = migrationcleanup.Start(ctx, migrationcleanup.Config{NC: nc, JS: js, Role: role, Node: node,
 		Roster: m.roster, Objects: m.objects, Bucket: "platform", WorkDir: m.workDir[node]})
 	require.NoError(t, err)
-	if m.enabled {
+	enabled := m.enabledFor(role, node)
+	if enabled {
 		p.gate = &accounttermination.Gate{NC: nc, JS: js, KV: p.cleanup.KV, Bucket: connect.Bucket,
 			Node: node, Instance: accounttermination.NewInstance(), Role: role}
 		p.gate.Follow(ctx, func(string) {})
 	}
 	installed := func() bool { return true }
 	_, err = capability.Serve(nc, role, node,
-		migrationcleanup.Wiring(func() *migrationcleanup.Cleanup { return p.cleanup }, m.enabled, installed, installed).For(role))
+		migrationcleanup.Wiring(func() *migrationcleanup.Cleanup { return p.cleanup }, enabled, installed, installed).For(role))
 	require.NoError(t, err)
 	require.NoError(t, nc.Flush())
 	m.procs[role+"/"+node] = p
@@ -205,6 +218,23 @@ func TestAnEnabledClusterDeletesAProvedEmptyAccountAsTheBase(t *testing.T) {
 	account := newTenantAccount(t, gw, "tenant@example.com")
 	assertBaseResult(t, gw, base, deleteOn(t, gw, account.AccountID), account.AccountID)
 	assert.Len(t, m.presence(t), 2, "each enabled process writes its presence")
+}
+
+// A cluster with mixed settings deletes an account that never used migration
+// as the base does, and only the enabled processes write presence.
+func TestAMixedSettingsClusterDeletesAProvedEmptyAccountAsTheBase(t *testing.T) {
+	base := baseDeletion(t)
+	m := newMigrationCluster([]string{"node-1", "node-2"}, false)
+	m.roster.Daemons = []string{"node-1", "node-3"}
+	m.enabledOn = map[string]bool{migrationv1.RoleGateway + "/node-1": true, migrationv1.RoleDaemon + "/node-1": true}
+	gw := newDeleteAccountCluster(t, m.serve)
+	account := newTenantAccount(t, gw, "tenant@example.com")
+	assertBaseResult(t, gw, base, deleteOn(t, gw, account.AccountID), account.AccountID)
+	presence := m.presence(t)
+	assert.Len(t, presence, 2, "each enabled process writes its presence")
+	for _, key := range presence {
+		assert.True(t, strings.HasPrefix(key, "live.node-1."), "a disabled process wrote %s", key)
+	}
 }
 
 // A work directory on a gateway-only node with migration disabled is removed

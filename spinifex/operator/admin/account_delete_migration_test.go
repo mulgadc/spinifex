@@ -56,7 +56,7 @@ type migrationCluster struct {
 	enabled bool
 	workDir map[string]string
 	procs   map[string]*migrationProcess
-	objects *objectstore.MemoryObjectStore
+	objects objectstore.ObjectStore
 }
 
 func newMigrationCluster(gateways []string, enabled bool) *migrationCluster {

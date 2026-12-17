@@ -157,19 +157,22 @@ func TestAnEnabledGatewayServesItsJobDirectory(t *testing.T) {
 	c := newCluster(t)
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, testAccount, "mig-1"), 0o700))
-	jobs := &run.Service{NodeID: "node-1", Config: run.Config{WorkDir: dir}}
 	cfg := c.config(migrationv1.RoleGateway, "")
+	kv, err := connect.OpenBucket(t.Context(), cfg.JS)
+	require.NoError(t, err)
+	sealer := NewSealer(cfg.NC, cfg.JS, kv, cfg.Roster)
+	sealer.Accounts = terminating{operationID: "op-1"}
+	jobs := &run.Service{NodeID: "node-1", Seals: sealer, Config: run.Config{WorkDir: dir}}
 	cfg.WorkDirOwner = jobs
 	cl, err := Start(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(cl.Stop)
 
-	assert.Same(t, cl.Sealer, jobs.Seals)
+	assert.Same(t, sealer, jobs.Seals, "the start leaves the owner's seal proof")
 	present, err := (&participant.WorkDirs{NC: c.nc, Gateways: []string{"node-1"}}).WorkDirPresent(t.Context(), testAccount)
 	require.NoError(t, err)
 	assert.True(t, present)
 
-	cl.Sealer.Accounts = terminating{operationID: "op-1"}
 	mark, err := json.Marshal(accounttermination.Mark{AccountID: testAccount, OperationID: "op-1", Fence: 1})
 	require.NoError(t, err)
 	for _, key := range []string{accounttermination.ObligationKey(testAccount), accounttermination.SealKey(testAccount)} {

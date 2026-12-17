@@ -35,8 +35,8 @@ type Config struct {
 	Objects run.Objects
 	Bucket  string
 	// WorkDir is a gateway's OpenTofu work path; empty answers failed, as no
-	// earlier path is known. WorkDirOwner, when set, serves it instead, so an
-	// apply of this process and a retire share one directory lock.
+	// earlier path is known. WorkDirOwner, when set, serves it instead with its
+	// own Seals, so an apply and a retire share one directory lock.
 	WorkDir      string
 	WorkDirOwner *run.Service
 }
@@ -52,6 +52,15 @@ type Cleanup struct {
 	stops  []func()
 }
 
+// NewSealer proves account seals in the migration bucket kv against IAM and
+// the roster's capability probe.
+func NewSealer(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue, roster capability.Roster) *accounttermination.Sealer {
+	probe := capability.NewProbe(nc, roster)
+	return &accounttermination.Sealer{KV: kv, JS: js, Bucket: connect.Bucket,
+		Ready:    func(ctx context.Context) bool { return probe.Check(ctx, "").Ready },
+		Accounts: IAMAccounts{Reader: iamdomain.NewAccountStatusReader(js)}}
+}
+
 // Start opens the migration bucket, creating it if needed, and serves the
 // cleanup of cfg.Role. A daemon runs the cleanup-only executor until ctx ends.
 func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
@@ -65,11 +74,8 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open migration bucket: %w", err)
 	}
-	probe := capability.NewProbe(cfg.NC, cfg.Roster)
-	c := &Cleanup{KV: kv, Store: &run.Store{KV: kv, Objects: cfg.Objects, Bucket: cfg.Bucket}}
-	c.Sealer = &accounttermination.Sealer{KV: kv, JS: cfg.JS, Bucket: connect.Bucket,
-		Ready:    func(ctx context.Context) bool { return probe.Check(ctx, "").Ready },
-		Accounts: IAMAccounts{Reader: iamdomain.NewAccountStatusReader(cfg.JS)}}
+	c := &Cleanup{KV: kv, Store: &run.Store{KV: kv, Objects: cfg.Objects, Bucket: cfg.Bucket},
+		Sealer: NewSealer(cfg.NC, cfg.JS, kv, cfg.Roster)}
 	owner := participant.Retire{AccountRetire: &run.AccountRetire{
 		Drain:    &run.AccountDrain{Store: c.Store, Sealer: c.Sealer, Census: &accounttermination.Census{JS: cfg.JS, KV: kv, Bucket: connect.Bucket}},
 		WorkDirs: &participant.WorkDirs{NC: cfg.NC, Gateways: cfg.Roster.Gateways},
@@ -83,9 +89,8 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 	if cfg.Role == migrationv1.RoleGateway {
 		local := cfg.WorkDirOwner
 		if local == nil {
-			local = &run.Service{Store: c.Store, NodeID: cfg.Node, Config: run.Config{WorkDir: cfg.WorkDir}}
+			local = &run.Service{Store: c.Store, NodeID: cfg.Node, Seals: c.Sealer, Config: run.Config{WorkDir: cfg.WorkDir}}
 		}
-		local.Seals = c.Sealer
 		stop, err := participant.ServeWorkDir(cfg.NC, cfg.Role, cfg.Node, local)
 		if err != nil {
 			c.Stop()

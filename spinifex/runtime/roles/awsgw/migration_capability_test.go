@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	v1sts "github.com/aws/aws-sdk-go/service/sts"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -386,4 +390,36 @@ func TestMigrationReadyChecksTheRecordFirst(t *testing.T) {
 
 	require.NoError(t, migrationReady(completeRecord, probe)(t.Context()))
 	assert.Equal(t, 1, probed)
+}
+
+type noSessions struct{}
+
+func (noSessions) ContinueSession(string, string, string, string) (*v1sts.Credentials, error) {
+	return nil, io.EOF
+}
+
+// An enabled gateway's job service has its seal proof when it is built. The
+// cleanup that serves its work directory starts later and does not write it.
+func TestMigrationJobsHaveTheirSealProofBeforeTheCleanupStarts(t *testing.T) {
+	_, nc, js := testutil.StartTestJetStream(t)
+	key := make([]byte, 32)
+	_, err := rand.Read(key)
+	require.NoError(t, err)
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
+	env := migrationEnv{NATS: nc, STS: noSessions{}, NodeID: "node-1", GatewayURL: srv.URL, S3URL: srv.URL, CAPath: caPath,
+		WorkDir: t.TempDir(), Objects: objectstore.NewMemoryObjectStore(), Bucket: "platform", Roster: migrationTestRoster,
+		RecordReady: completeRecord}
+
+	deps := migrationRegistration(t.Context(), js, key, env)
+	jobs, ok := deps.Jobs.(*run.Service)
+	require.True(t, ok)
+	seals := jobs.Seals
+	require.NotNil(t, seals)
+
+	cleanup := startMigrationCleanup(t.Context(), js, deps, env)
+	require.Eventually(t, func() bool { return cleanup() != nil }, 10*time.Second, time.Millisecond)
+	assert.Same(t, seals, jobs.Seals)
 }

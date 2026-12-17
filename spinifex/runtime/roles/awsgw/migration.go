@@ -137,7 +137,7 @@ func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKe
 		return migrationawsapi.Deps{}
 	}
 	deps := migrationawsapi.Deps{Connections: svc, ConnectTemplateURL: env.ConnectTemplateURL}
-	jobs, err := migrationJobs(ctx, svc, kv, env)
+	jobs, err := migrationJobs(ctx, js, svc, kv, env)
 	if err != nil {
 		slog.WarnContext(ctx, "AWS migration jobs unavailable", "err", err)
 		followSeals(ctx, svc, nil)
@@ -229,7 +229,7 @@ func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey
 	return svc, kv, nil
 }
 
-func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyValue, env migrationEnv) (*run.Service, error) {
+func migrationJobs(ctx context.Context, js jetstream.JetStream, svc *connect.Service, kv jetstream.KeyValue, env migrationEnv) (*run.Service, error) {
 	if env.NATS == nil || env.STS == nil || env.GatewayURL == "" || env.S3URL == "" || env.WorkDir == "" {
 		return nil, fmt.Errorf("gateway or S3 endpoint unknown")
 	}
@@ -251,6 +251,7 @@ func migrationJobs(ctx context.Context, svc *connect.Service, kv jetstream.KeyVa
 	return &run.Service{
 		Store:       &run.Store{KV: kv, Objects: env.Objects, Bucket: env.Bucket},
 		Admissions:  svc.Admissions,
+		Seals:       migrationcleanup.NewSealer(env.NATS, js, kv, env.Roster),
 		Connections: svc,
 		AWS:         cache,
 		Local:       env.STS,

@@ -577,9 +577,9 @@ var AvailableImages = map[string]Images{
 	// EKS node system AMI. Resolved by spinifex:managed-by=eks tag — importing this entry is sufficient for CreateCluster/CreateNodegroup.
 	"spinifex-eks-node": {
 		Name:         "spinifex-eks-node",
-		Description:  "Mulga EKS node image — Alpine 3.21.7 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
+		Description:  "Mulga EKS node image — Alpine 3.24.1 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "x86_64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
@@ -614,9 +614,9 @@ var AvailableImages = map[string]Images{
 	// importing this entry lets ECS launch container instances that register and run tasks.
 	"spinifex-ecs-node": {
 		Name:         "spinifex-ecs-node",
-		Description:  "Mulga ECS node image — Alpine 3.21.7 + containerd + ecs-agent (registers as a container instance at first boot)",
+		Description:  "Mulga ECS node image — Alpine 3.24.1 + containerd + ecs-agent (registers as a container instance at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "x86_64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 6, 26, 0, 0, 0, 0, time.UTC),
@@ -728,9 +728,9 @@ var AvailableImages = map[string]Images{
 	// The EKS control plane on an arm64 host runs on this image, also for GPU node groups.
 	"spinifex-eks-node-arm64": {
 		Name:         "spinifex-eks-node-arm64",
-		Description:  "Mulga EKS node image for arm64 — Alpine 3.21.7 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
+		Description:  "Mulga EKS node image for arm64 — Alpine 3.24.1 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "arm64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
@@ -760,9 +760,9 @@ var AvailableImages = map[string]Images{
 	// ECS container instances on arm64 hosts.
 	"spinifex-ecs-node-arm64": {
 		Name:         "spinifex-ecs-node-arm64",
-		Description:  "Mulga ECS node image for arm64 — Alpine 3.21.7 + containerd + ecs-agent (registers as a container instance at first boot)",
+		Description:  "Mulga ECS node image for arm64 — Alpine 3.24.1 + containerd + ecs-agent (registers as a container instance at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "arm64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),

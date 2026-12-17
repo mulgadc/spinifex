@@ -921,8 +921,8 @@ func TestGuardrailInvokeStreamSource_EmptyCompletion_PassesThroughUnblocked_Regr
 }
 
 // TestInvokeRouter_GuardrailInputKeyCaseVariant_SkipsBackend sends Anthropic
-// bodies with a checked key in another letter case, which a case-insensitive
-// decoder reads but the provider does not. They are refused before the model.
+// bodies with a checked key repeated or in another letter case, which the
+// guardrail and the provider can read differently. They are refused before the model.
 func TestInvokeRouter_GuardrailInputKeyCaseVariant_SkipsBackend(t *testing.T) {
 	store := newGuardrailTestStore(t)
 	ctx := context.Background()
@@ -968,10 +968,17 @@ func TestInvokeRouter_GuardrailInputKeyCaseVariant_SkipsBackend(t *testing.T) {
 		"role":     body(`"messages":[{"role":"user","Role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
 		"messages": body(`"Messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
 		"system":   body(`"system":"clean","SYSTEM":"mail alice@example.com","messages":[]`),
+
+		"duplicate text":     body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com","text":"clean"}]}]`),
+		"duplicate type":     body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com","type":"image"}]}]`),
+		"duplicate content":  body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}],"content":"clean"}]`),
+		"duplicate role":     body(`"messages":[{"role":"user","role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"duplicate messages": body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}],"messages":[]`),
+		"duplicate system":   body(`"system":"mail alice@example.com","system":"clean","messages":[]`),
 	}
 	for name, b := range variants {
 		_, ok := extractInvokePromptTexts(entry.Provider, b)
-		assert.False(t, ok, "%s: a case variant of a checked key must not be read", name)
+		assert.False(t, ok, "%s: a repeated or case-variant checked key must not be read", name)
 	}
 
 	modes := map[string]func([]byte) error{

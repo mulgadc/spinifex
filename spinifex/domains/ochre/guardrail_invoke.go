@@ -1,6 +1,7 @@
 package ochre
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,17 +87,35 @@ type anthropicPromptBody struct {
 	slots    []anthropicPromptSlot
 }
 
-// hasKeyCaseVariant reports a key that matches one of names only when letter
-// case is ignored, which a case-insensitive decoder reads and the provider does not.
-func hasKeyCaseVariant(obj map[string]json.RawMessage, names ...string) bool {
-	for key := range obj {
+// checkedKeysUnique reads the JSON object raw key by key and reports false when
+// one of names repeats or appears in another letter case, which a decoder and
+// the provider can resolve to different values.
+func checkedKeysUnique(raw json.RawMessage, names ...string) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool, len(names))
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, _ := tok.(string)
 		for _, name := range names {
-			if key != name && strings.EqualFold(key, name) {
-				return true
+			if strings.EqualFold(key, name) {
+				if key != name || seen[name] {
+					return false
+				}
+				seen[name] = true
 			}
 		}
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return false
+		}
 	}
-	return false
+	return true
 }
 
 // rawString decodes obj[key] as a string; an absent key or JSON null is "".
@@ -111,13 +130,10 @@ func rawString(obj map[string]json.RawMessage, key string) (string, bool) {
 
 // parseAnthropicPrompt reads the system prompt and every message's text blocks,
 // assistant history included. ok is false for a body of another shape or one
-// with a letter-case variant of a checked key.
+// with a repeated or letter-case variant checked key.
 func parseAnthropicPrompt(body []byte) (*anthropicPromptBody, bool) {
 	p := &anthropicPromptBody{}
-	if json.Unmarshal(body, &p.fields) != nil || p.fields == nil {
-		return nil, false
-	}
-	if hasKeyCaseVariant(p.fields, "system", "messages") {
+	if !checkedKeysUnique(body, "system", "messages") || json.Unmarshal(body, &p.fields) != nil {
 		return nil, false
 	}
 	system, ok := rawString(p.fields, "system")
@@ -127,24 +143,34 @@ func parseAnthropicPrompt(body []byte) (*anthropicPromptBody, bool) {
 	if system != "" {
 		p.slots = append(p.slots, anthropicPromptSlot{dst: p.fields, key: "system", text: system})
 	}
-	if raw, ok := p.fields["messages"]; ok && json.Unmarshal(raw, &p.messages) != nil {
+	var rawMessages []json.RawMessage
+	if raw, ok := p.fields["messages"]; ok && json.Unmarshal(raw, &rawMessages) != nil {
 		return nil, false
 	}
-	p.blocks = make([][]map[string]json.RawMessage, len(p.messages))
-	for mi, m := range p.messages {
-		if hasKeyCaseVariant(m, "role", "content") {
+	if rawMessages != nil {
+		p.messages = make([]map[string]json.RawMessage, len(rawMessages))
+	}
+	p.blocks = make([][]map[string]json.RawMessage, len(rawMessages))
+	for mi, rawMessage := range rawMessages {
+		if !checkedKeysUnique(rawMessage, "role", "content") || json.Unmarshal(rawMessage, &p.messages[mi]) != nil {
 			return nil, false
 		}
+		m := p.messages[mi]
 		if _, ok := rawString(m, "role"); !ok {
 			return nil, false
 		}
-		if raw, ok := m["content"]; ok && json.Unmarshal(raw, &p.blocks[mi]) != nil {
+		var rawBlocks []json.RawMessage
+		if raw, ok := m["content"]; ok && json.Unmarshal(raw, &rawBlocks) != nil {
 			return nil, false
 		}
-		for _, b := range p.blocks[mi] {
-			if hasKeyCaseVariant(b, "type", "text") {
+		if rawBlocks != nil {
+			p.blocks[mi] = make([]map[string]json.RawMessage, len(rawBlocks))
+		}
+		for bi, rawBlock := range rawBlocks {
+			if !checkedKeysUnique(rawBlock, "type", "text") || json.Unmarshal(rawBlock, &p.blocks[mi][bi]) != nil {
 				return nil, false
 			}
+			b := p.blocks[mi][bi]
 			kind, kindOK := rawString(b, "type")
 			text, textOK := rawString(b, "text")
 			if !kindOK || !textOK {

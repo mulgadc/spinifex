@@ -83,7 +83,8 @@ func TestEnsure_WeightsFailureAfterConfirmedENIRetainsClaim(t *testing.T) {
 }
 
 // A marked AMI refusal after the full inventory is staged keeps the claim
-// naming the staged ENI, and a repeated Ensure launches nothing more.
+// naming the staged ENI but not the released volumes, and a repeated Ensure
+// launches nothing more.
 func TestEnsure_MarkedAMIRefusalAfterStageRetainsClaim(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
@@ -101,13 +102,14 @@ func TestEnsure_MarkedAMIRefusalAfterStageRetainsClaim(t *testing.T) {
 			assert.Equal(t, StateStarting, got.State, "pass %d", pass)
 			assert.Equal(t, enis[0], got.ENIID, "pass %d: the claim names the staged ENI", pass)
 			assert.Nil(t, got.PendingENI, "pass %d", pass)
-			assert.Len(t, got.Members, volumes, "pass %d: the staged members are kept", pass)
+			assert.Empty(t, got.Members, "pass %d: the released members are dropped", pass)
 			assert.Empty(t, got.InstanceID, "pass %d", pass)
 		}
 		assertServingENIUntouched(t, h)
 		assert.Len(t, h.vpc.acked, 1, "pass %d: no further acknowledgment", pass)
 		assert.Len(t, servingCreates(h), 1, "pass %d: no further serving ENI", pass)
 		assert.Len(t, h.volumes.created, volumes, "pass %d: no further weights volume", pass)
+		assert.Len(t, h.volumes.deleted, volumes, "pass %d: the refused launch released its volumes", pass)
 		assert.EqualValues(t, 1, h.launcher.launchCount.Load(), "pass %d: no further launch", pass)
 		if pass == 0 {
 			ensureAndWait(t, s)

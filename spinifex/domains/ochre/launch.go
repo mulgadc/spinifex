@@ -294,10 +294,7 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		rbErr := errors.Join(rbErrs...)
 		switch {
 		case rbErr != nil && retained != nil:
-			out = retained
-			if retained.Members == nil {
-				out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP, Members: unreleased}
-			}
+			out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP, Members: unreleased}
 			err = fmt.Errorf("%w; %w: %w; %w", err, errRollbackIncomplete, rbErr, errENIFencePending)
 		case retained != nil && len(unreleased) > 0:
 			out = &LaunchOutput{ENIID: retained.ENIID, PrivateIP: retained.PrivateIP, Members: unreleased}

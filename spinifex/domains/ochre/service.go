@@ -306,8 +306,10 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 	if out.InstanceID == "" {
 		notLaunched := errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched)
 		var msg string
+		pendingClaim := rec.PendingENI != nil && rec.PendingENI.ID == out.ENIID
+		stagedClaim := rec.PendingENI == nil && rec.ENIID != "" && rec.ENIID == out.ENIID
 		switch {
-		case rec.PendingENI != nil && rec.PendingENI.ID == out.ENIID && (len(out.Members) > 0 || len(rec.Members) > 0) &&
+		case (pendingClaim || stagedClaim) && (len(out.Members) > 0 || len(rec.Members) > 0) &&
 			(errors.Is(err, errRollbackIncomplete) || errors.Is(err, errWeightsUncertain) || errors.Is(err, errENIFencePending)):
 			s.recordUnreleasedVolumes(ctx, key, rec, rev, spec.GroupID, out, err)
 			return
@@ -371,13 +373,16 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 	}
 }
 
-// recordUnreleasedVolumes sets the pending claim's members to exactly those
-// whose clone is unconfirmed or whose undo failed, at its acknowledged revision.
+// recordUnreleasedVolumes sets the pending or staged claim's members to exactly
+// those whose clone is unconfirmed or whose undo failed, at its last revision.
 func (s *Service) recordUnreleasedVolumes(ctx context.Context, key string, rec EndpointRecord, rev uint64, groupID string, out *LaunchOutput, launchErr error) {
 	pending := rec
 	pending.Members = make(map[string]MemberEndpoint, len(out.Members))
 	for modelID, m := range out.Members {
 		pending.Members[modelID] = MemberEndpoint(m)
+	}
+	if !slices.Contains(memberVolumeIDs(pending.Members), pending.WeightsVolumeID) {
+		pending.WeightsVolumeID = ""
 	}
 	pending.Generation++
 	volumes := memberVolumeIDs(pending.Members)
@@ -387,14 +392,14 @@ func (s *Service) recordUnreleasedVolumes(ctx context.Context, key string, rec E
 			"err", err, "launchErr", launchErr)
 		return
 	}
-	msg := "bedrock: launch stopped before any guest started; the claim keeps its pending ENI and no weights volume"
+	msg := "bedrock: launch stopped before any guest started; the claim keeps its ENI and no weights volume"
 	switch {
 	case errors.Is(launchErr, errWeightsUncertain):
-		msg = "bedrock: launch stopped with an unconfirmed weights clone; the claim keeps its pending ENI and names the unresolved volumes"
+		msg = "bedrock: launch stopped with an unconfirmed weights clone; the claim keeps its ENI and names the unresolved volumes"
 	case errors.Is(launchErr, errRollbackIncomplete):
-		msg = "bedrock: launch stopped before any guest started but weights rollback is incomplete; the claim keeps its pending ENI and names the unreleased volumes"
+		msg = "bedrock: launch stopped before any guest started but weights rollback is incomplete; the claim keeps its ENI and names the unreleased volumes"
 	}
-	slog.ErrorContext(ctx, msg, "group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", launchErr)
+	slog.ErrorContext(ctx, msg, "group", groupID, "eni", out.ENIID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", launchErr)
 }
 
 // applyLaunchOutput copies out's resources onto rec and returns the primary

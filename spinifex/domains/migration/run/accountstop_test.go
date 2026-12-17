@@ -609,3 +609,29 @@ func TestACloseConfirmedAfterTheStopIsRecorded(t *testing.T) {
 	}
 	require.True(t, found, "the record has the paused volume %s", paused)
 }
+
+// A record that the scan cannot decode does not stop the scan. The stopped
+// copy of another account still ends, and that account deletes.
+func TestAnUnreadableRecordDoesNotStopTheCleanupOfAnotherAccount(t *testing.T) {
+	h := newHarness(t)
+	_, err := h.kv.Put(t.Context(), migrationKey(otherAccount, "mig-bad"), []byte("not json"))
+	require.NoError(t, err)
+	stoppedCopy(h, CopyCopying)
+	_, err = h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.Volumes[0].ExportOpen, m.Volumes[0].PublishDone = false, false
+		return nil
+	})
+	require.NoError(t, err)
+	h.expire()
+
+	h.executor("node-b").Scan(t.Context())
+	assert.Equal(t, CopyFailed, h.record().CopyState, "the other account's bad record did not stop the scan")
+	require.NoError(t, h.seal("op-1", 3))
+	drain := h.drainer()
+	gw := &Service{Store: h.store, NodeID: "gw-a", Seals: drain.Sealer, Config: Config{WorkDir: t.TempDir()}}
+	rep, err := (&AccountRetire{Drain: drain, WorkDirs: owners{gw}}).Retire(t.Context(), testAccount, "op-1", 3)
+	require.NoError(t, err)
+	assert.True(t, rep.Clean, "the account deletes: %+v", rep.Blocked)
+	_, err = h.store.GetMigration(t.Context(), testAccount, testMigID)
+	assert.ErrorIs(t, err, ErrNotFound)
+}

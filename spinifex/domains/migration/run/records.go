@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
@@ -322,12 +323,21 @@ func (s *Store) get(ctx context.Context, key string, v any) error {
 		return fmt.Errorf("read %s: %w", key, err)
 	}
 	if err := json.Unmarshal(e.Value(), v); err != nil {
-		return fmt.Errorf("decode %s: %w", key, err)
+		return fmt.Errorf("%w %s: %w", errUndecodable, key, err)
 	}
 	return nil
 }
 
+// errUndecodable marks a stored record that is not valid JSON for its type.
+var errUndecodable = errors.New("decode")
+
 func list[T any](ctx context.Context, s *Store, prefix string) ([]T, error) {
+	return listRecords[T](ctx, s, prefix, false)
+}
+
+// listRecords reads the records under prefix. With skip, a record that does
+// not decode is logged by key and left out; otherwise it fails the list.
+func listRecords[T any](ctx context.Context, s *Store, prefix string, skip bool) ([]T, error) {
 	filter := prefix + ".*"
 	if prefix == "mig" {
 		filter = "mig.>"
@@ -345,6 +355,10 @@ func list[T any](ctx context.Context, s *Store, prefix string) ([]T, error) {
 		var v T
 		if err := s.get(ctx, key, &v); err != nil {
 			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if skip && errors.Is(err, errUndecodable) {
+				slog.WarnContext(ctx, "migration record unreadable; skipped", "key", key)
 				continue
 			}
 			return nil, err
@@ -704,8 +718,10 @@ func isRevisionConflict(err error) bool {
 }
 
 // ListAllMigrations reads every migration record of every account.
+// A record that does not decode is skipped, so it does not stop the cleanup
+// of other accounts.
 func (s *Store) ListAllMigrations(ctx context.Context) ([]Migration, error) {
-	return list[Migration](ctx, s, "mig")
+	return listRecords[Migration](ctx, s, "mig", true)
 }
 
 // RevisedMigration is a migration record and its KV revision.

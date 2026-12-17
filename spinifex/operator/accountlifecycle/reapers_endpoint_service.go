@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	ec2vpcendpointservice "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
 	"github.com/nats-io/nats.go"
 )
@@ -39,11 +41,24 @@ type endpointServiceReaper struct {
 	svc endpointServices
 }
 
+var _ finalRereader = (*endpointServiceReaper)(nil)
+
+func (r *endpointServiceReaper) rereadBeforeDelete() {}
+
+// endpointServicesNotOffered is a formation below the gateway load balancer
+// level, which holds no endpoint service: its rollback waits until none is left.
+func endpointServicesNotOffered(err error) bool {
+	return err != nil && strings.Contains(err.Error(), awserrors.ErrorInvalidAction)
+}
+
 func (r *endpointServiceReaper) Kind() string { return "vpc-endpoint-service" }
 func (r *endpointServiceReaper) Stage() Stage { return StageNetwork }
 
 func (r *endpointServiceReaper) List(ctx context.Context, accountID string) ([]Resource, error) {
 	out, err := r.svc.DescribeVpcEndpointServiceConfigurations(ctx, &ec2.DescribeVpcEndpointServiceConfigurationsInput{}, accountID)
+	if endpointServicesNotOffered(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +75,12 @@ func (r *endpointServiceReaper) List(ctx context.Context, accountID string) ([]R
 // Delete rejects every endpoint still connected, so each consumer keeps its
 // endpoint as rejected, then deletes the service, which releases its load balancers.
 func (r *endpointServiceReaper) Delete(ctx context.Context, accountID string, resource Resource, _ bool) error {
-	conns, err := r.svc.DescribeVpcEndpointConnections(ctx, &ec2.DescribeVpcEndpointConnectionsInput{}, accountID)
+	conns, err := r.svc.DescribeVpcEndpointConnections(ctx, &ec2.DescribeVpcEndpointConnectionsInput{
+		Filters: []*ec2.Filter{{Name: aws.String("service-id"), Values: []*string{aws.String(resource.ID)}}},
+	}, accountID)
+	if endpointServicesNotOffered(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

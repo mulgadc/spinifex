@@ -318,6 +318,8 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 			slog.ErrorContext(ctx, "bedrock: launch stopped before any guest started; keeping the claim and its confirmed serving ENI until its port withdrawal is proved",
 				"group", spec.GroupID, "eni", out.ENIID, "eniIp", out.PrivateIP, "notLaunched", notLaunched, "err", err)
 			return
+		case errors.Is(err, errStageUncertain):
+			msg = "bedrock: launch inventory write outcome unknown; it may be recorded, so keeping the claim, its ENI and weights volumes"
 		case rec.PendingENI != nil:
 			msg = "bedrock: serving ENI create outcome unknown; keeping the claim and its acknowledged interface"
 		default:

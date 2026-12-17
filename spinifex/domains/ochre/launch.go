@@ -60,6 +60,10 @@ var errENIFencePending = errors.New("serving ENI kept until its port withdrawal 
 // clone whose allocation is not confirmed. The claim keeps that clone's ID.
 var errWeightsUncertain = errors.New("weights clone outcome unknown")
 
+// errStageUncertain marks a launch whose inventory write outcome is unknown.
+// The inventory may be recorded, so its ENI and weights volumes are kept.
+var errStageUncertain = errors.New("launch inventory write outcome unknown")
+
 // ErrNoWeightsStaged is returned when no weights snapshot has been staged for
 // a model that otherwise has a serving spec — an operator must PutWeights
 // before the model is servable.
@@ -391,6 +395,7 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 			if !errors.Is(err, kvstore.ErrConflict) {
 				// The inventory may be recorded: keep the volumes it names.
 				retained, unknown = known, true
+				return nil, fmt.Errorf("bedrock: record launch inventory for %s: %w: %w", in.GroupID, errStageUncertain, err)
 			}
 			return nil, fmt.Errorf("bedrock: record launch inventory for %s: %w", in.GroupID, err)
 		}

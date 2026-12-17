@@ -189,6 +189,7 @@ func TestLaunchServingVM_UnknownStageOutcomeKeepsWeights(t *testing.T) {
 
 	out, err := LaunchServingVM(t.Context(), h.deps(), in)
 	require.ErrorContains(t, err, "kv write timed out")
+	require.ErrorIs(t, err, errStageUncertain)
 	require.NotNil(t, out)
 	assert.Equal(t, "eni-2", out.ENIID)
 	assert.Len(t, out.Members, 3, "the possibly staged volumes are returned")

@@ -55,6 +55,14 @@ type vipReserver interface {
 
 var _ vipReserver = (*ec2vpc.VPCServiceImpl)(nil)
 
+// nlbRuleReader reads the inbound rules of one security group. A failure is an
+// error, never a short list.
+type nlbRuleReader interface {
+	SecurityGroupIngressRules(ctx context.Context, accountID, groupID string) ([]ec2vpc.SGRule, error)
+}
+
+var _ nlbRuleReader = (*ec2vpc.VPCServiceImpl)(nil)
+
 // nlbSubnet is the part of a VPC subnet the compile needs.
 type nlbSubnet struct {
 	ID   string
@@ -147,6 +155,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 		VpcID:            lb.VpcId,
 		LoadBalancerID:   lb.LoadBalancerID,
 		SecurityGroupIDs: sgs,
+		InboundRules:     []networkv1.NLBRule{},
 		Mappings:         []networkv1.NLBMapping{},
 	}
 
@@ -211,6 +220,7 @@ type nlbIntentReconciler struct {
 	svc     *ELBv2ServiceImpl
 	subnets nlbSubnetLister
 	vips    vipReserver
+	rules   nlbRuleReader
 	// confirm returns nil only while this node still holds the leader lease.
 	confirm func(ctx context.Context) error
 }
@@ -233,6 +243,7 @@ func (s *ELBv2ServiceImpl) startNLBIntentLoop(ctx context.Context, lease *kvsync
 	if s.VPCService != nil {
 		rec.subnets = s.VPCService
 		rec.vips = s.VPCService
+		rec.rules = s.VPCService
 	}
 	go func() {
 		ticker := time.NewTicker(nlbIntentPassInterval)
@@ -355,6 +366,9 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err := r.reserveVIPs(ctx, &intent, subnets); err != nil {
 		return err
 	}
+	if intent.InboundRules, err = r.inboundRules(ctx, lb.AccountID, intent.SecurityGroupIDs); err != nil {
+		return err
+	}
 	gen, err := r.store(ctx, intent)
 	if err != nil || gen == 0 {
 		return err
@@ -381,6 +395,74 @@ func (r *nlbIntentReconciler) reserveVIPs(ctx context.Context, intent *networkv1
 		m.PrivateVIP = vip
 	}
 	return nil
+}
+
+// nlbRuleProtocol maps the protocol of a stored rule to the intent form. It
+// returns false for a protocol that cannot admit TCP or UDP traffic.
+func nlbRuleProtocol(p string) (string, bool) {
+	switch p {
+	case "tcp", "6":
+		return "tcp", true
+	case "udp", "17":
+		return "udp", true
+	case "-1":
+		return "-1", true
+	case "icmp", "1":
+		return "icmp", true
+	}
+	return "", false
+}
+
+// inboundRules reads the inbound rules of the security groups and expands each
+// into one rule for each source. IPv6 sources are left out: the OVN path
+// carries IPv4 only. When any group fails, the caller keeps the stored intent.
+func (r *nlbIntentReconciler) inboundRules(ctx context.Context, accountID string, sgIDs []string) ([]networkv1.NLBRule, error) {
+	out := []networkv1.NLBRule{}
+	if r.rules == nil {
+		return out, nil
+	}
+	for _, id := range sgIDs {
+		stored, err := r.rules.SecurityGroupIngressRules(ctx, accountID, id)
+		if err != nil {
+			return nil, fmt.Errorf("read rules of %s: %w", id, err)
+		}
+		for _, sr := range stored {
+			proto, ok := nlbRuleProtocol(sr.IpProtocol)
+			if !ok {
+				continue
+			}
+			base := networkv1.NLBRule{Protocol: proto, FromPort: int(sr.FromPort), ToPort: int(sr.ToPort)}
+			var sources []networkv1.NLBRule
+			if sr.CidrIp != "" {
+				sources = append(sources, networkv1.NLBRule{CIDR: sr.CidrIp})
+			}
+			if sr.SourceSG != "" {
+				sources = append(sources, networkv1.NLBRule{SourceSecurityGroupID: sr.SourceSG})
+			}
+			if sr.PrefixListId != "" {
+				sources = append(sources, networkv1.NLBRule{PrefixListID: sr.PrefixListId})
+			}
+			if len(sources) == 0 && sr.CidrIpv6 != "" {
+				continue
+			}
+			if len(sources) == 0 {
+				sources = []networkv1.NLBRule{{CIDR: "0.0.0.0/0"}}
+			}
+			for _, src := range sources {
+				rule := base
+				rule.CIDR, rule.SourceSecurityGroupID, rule.PrefixListID = src.CIDR, src.SourceSecurityGroupID, src.PrefixListID
+				out = append(out, rule)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b networkv1.NLBRule) int {
+		return cmp.Or(
+			cmp.Compare(a.Protocol, b.Protocol), cmp.Compare(a.FromPort, b.FromPort), cmp.Compare(a.ToPort, b.ToPort),
+			cmp.Compare(a.CIDR, b.CIDR), cmp.Compare(a.SourceSecurityGroupID, b.SourceSecurityGroupID),
+			cmp.Compare(a.PrefixListID, b.PrefixListID),
+		)
+	})
+	return slices.Compact(out), nil
 }
 
 // activate sets a provisioning load balancer active once vpcd has applied the

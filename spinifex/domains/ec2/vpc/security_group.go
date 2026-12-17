@@ -1240,6 +1240,15 @@ func (s *VPCServiceImpl) loadSGRecord(ctx context.Context, accountID, groupId st
 	return key, entry, &record, nil
 }
 
+// SecurityGroupIngressRules returns the stored inbound rules of one group.
+func (s *VPCServiceImpl) SecurityGroupIngressRules(ctx context.Context, accountID, groupID string) ([]SGRule, error) {
+	_, _, record, err := s.loadSGRecord(ctx, accountID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Clone(record.IngressRules), nil
+}
+
 // authorizeSGRules adds req.permissions to one side of a security group and
 // returns the stored rules in their API shape.
 func (s *VPCServiceImpl) authorizeSGRules(ctx context.Context, accountID string, req sgRuleChangeRequest) ([]*ec2.SecurityGroupRule, error) {

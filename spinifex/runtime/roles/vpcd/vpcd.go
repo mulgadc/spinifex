@@ -458,6 +458,7 @@ func launchService(cfg *Config) error {
 	}
 
 	liveClient := ovn.NewLiveClient(cfg.OVNNBAddr)
+	liveClient.SetNLBSetNames(policy.NLBSetNames())
 	ctx := context.Background()
 	if err := liveClient.Connect(ctx); err != nil {
 		slog.Error("Failed to connect to OVN NB DB", "endpoint", cfg.OVNNBAddr, "err", err)

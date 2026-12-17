@@ -128,6 +128,8 @@ type LiveClient struct {
 	// setUUIDs remembers created sets by name, so the request path confirms
 	// one by UUID without reading its row.
 	setUUIDs sync.Map
+	// nlbNames names the sets that VIP filters refer to. It is set once, before use.
+	nlbNames NLBSetNames
 }
 
 var _ Client = (*LiveClient)(nil)

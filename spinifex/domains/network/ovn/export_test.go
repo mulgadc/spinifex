@@ -3,9 +3,65 @@ package ovn
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
+	"github.com/ovn-kubernetes/libovsdb/model"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 )
+
+// SetNLBOpsHook installs f to see the operations of each apply until the test ends.
+func SetNLBOpsHook(t interface{ Cleanup(func()) }, f func([]ovsdb.Operation)) {
+	nlbOpsHook = f
+	t.Cleanup(func() { nlbOpsHook = nil })
+}
+
+// SwitchACLs returns the ACL rows attached to each switch, by switch name.
+func SwitchACLs(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient) map[string][]nbdb.ACL {
+	var switches []nbdb.LogicalSwitch
+	var acls []nbdb.ACL
+	if err := c.client.List(ctx, &switches); err != nil {
+		t.Fatalf("list switches: %v", err)
+	}
+	if err := c.client.List(ctx, &acls); err != nil {
+		t.Fatalf("list ACLs: %v", err)
+	}
+	out := map[string][]nbdb.ACL{}
+	for _, ls := range switches {
+		out[ls.Name] = nil
+		for _, u := range ls.ACLs {
+			for _, a := range acls {
+				if a.UUID == u {
+					a.UUID = ""
+					out[ls.Name] = append(out[ls.Name], a)
+				}
+			}
+		}
+		slices.SortFunc(out[ls.Name], func(a, b nbdb.ACL) int { return strings.Compare(a.Match, b.Match) })
+	}
+	return out
+}
+
+// AddSwitchACL attaches a foreign ACL row to the named switch.
+func AddSwitchACL(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, switchName string, acl nbdb.ACL) {
+	acl.UUID = "acl_foreign"
+	ops, err := c.client.Create(&acl)
+	if err != nil {
+		t.Fatalf("create ACL: %v", err)
+	}
+	var cur []nbdb.LogicalSwitch
+	if err := c.client.WhereCache(func(r *nbdb.LogicalSwitch) bool { return r.Name == switchName }).List(ctx, &cur); err != nil || len(cur) != 1 {
+		t.Fatalf("find switch %s: %v", switchName, err)
+	}
+	ls := &cur[0]
+	mut, err := c.client.Where(ls).Mutate(ls, model.Mutation{Field: &ls.ACLs, Mutator: ovsdb.MutateOperationInsert, Value: []string{acl.UUID}})
+	if err == nil {
+		err = c.transactOps(ctx, append(ops, mut...))
+	}
+	if err != nil {
+		t.Fatalf("attach ACL to %s: %v", switchName, err)
+	}
+}
 
 // SetAddressSetInsertHook installs f between CreateAddressSetIfAbsent's cache
 // miss and its insert until the test ends.

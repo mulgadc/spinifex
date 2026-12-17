@@ -24,7 +24,11 @@ type NLBApplyResult struct {
 	Pruned   int
 	Switches int // switches that gained or lost the group
 	ARPPorts int // router ports whose arp_proxy answer changed
+	ACLs     int // VIP filter ACLs added or removed, summed over the switches
 }
+
+// nlbOpsHook lets a test see the operations of an apply before they run.
+var nlbOpsHook func([]ovsdb.Operation)
 
 // NLBGroupName is the name of the load balancer group of one VPC.
 func NLBGroupName(vpcID string) string { return "nlb-" + vpcID }
@@ -229,9 +233,24 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 	}
 	res.ARPPorts = arpChanged
 
-	ops = slices.Concat(inserts, updates, groupOps, switchOps, arpOps, pruneOps, groupDeleteOps)
+	pgs, sets, err := c.nlbFilterInputs(ctx)
+	if err != nil {
+		return res, err
+	}
+	filterAdd, filterRemove, filterChanged, err := c.nlbFilterOps(ctx, vpcID, switches, buildNLBFilters(vpcID, intents, c.nlbNames, pgs, sets))
+	if err != nil {
+		return res, err
+	}
+	res.ACLs = filterChanged
+
+	// A filter is written before the VIP row it guards and removed after the
+	// row that stops serving the VIP.
+	ops = slices.Concat(filterAdd, inserts, updates, groupOps, switchOps, arpOps, pruneOps, groupDeleteOps, filterRemove)
 	if len(ops) == 0 {
 		return res, nil
+	}
+	if nlbOpsHook != nil {
+		nlbOpsHook(ops)
 	}
 	if err := c.transactOps(ctx, ops); err != nil {
 		return NLBApplyResult{}, fmt.Errorf("apply NLB intents of %s transact: %w", vpcID, err)
@@ -497,9 +516,18 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 	if err != nil {
 		return nil, err
 	}
+	pgs, sets, err := c.nlbFilterInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byUUID, err := c.listACLs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	filters := buildNLBFilters(vpcID, intents, c.nlbNames, pgs, sets)
 	out := make(map[string]uint64, len(intents))
 	for _, in := range intents {
-		ok := arpAnswersVIPs(subnetPorts, in)
+		ok := arpAnswersVIPs(subnetPorts, in) && filtersApplied(in.LoadBalancerID, vpcID, switches, byUUID, filters)
 		expected := 0
 		for name, w := range want {
 			if !ok {

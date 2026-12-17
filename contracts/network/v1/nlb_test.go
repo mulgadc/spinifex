@@ -16,7 +16,9 @@ func TestNLBIntentBucket(t *testing.T) {
 
 func TestNLBIntent_JSON(t *testing.T) {
 	golden := `{"format_version":1,"account_id":"123456789012","vpc_id":"vpc-1","load_balancer_id":"abc123","generation":3,` +
-		`"security_group_ids":["sg-1"],"mappings":[{"subnet_id":"subnet-a","availability_zone":"ap-southeast-2a",` +
+		`"security_group_ids":["sg-1"],"inbound_rules":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr":"10.0.0.0/16"},` +
+		`{"protocol":"-1","from_port":0,"to_port":0,"source_security_group_id":"sg-2"},` +
+		`{"protocol":"udp","from_port":53,"to_port":53,"prefix_list_id":"pl-63a5400a"}],"mappings":[{"subnet_id":"subnet-a","availability_zone":"ap-southeast-2a",` +
 		`"private_vip":"10.0.1.10","public_vip":"","listeners":[{"protocol":"tcp","port":443,"target_group_id":"tg1",` +
 		`"stickiness":{"enabled":true,"type":"source_ip"},` +
 		`"health_check":{"enabled":true,"protocol":"TCP","port":"traffic-port","interval_seconds":30,"timeout_seconds":10,` +
@@ -28,6 +30,11 @@ func TestNLBIntent_JSON(t *testing.T) {
 		LoadBalancerID:   "abc123",
 		Generation:       3,
 		SecurityGroupIDs: []string{"sg-1"},
+		InboundRules: []networkv1.NLBRule{
+			{Protocol: "tcp", FromPort: 443, ToPort: 443, CIDR: "10.0.0.0/16"},
+			{Protocol: "-1", SourceSecurityGroupID: "sg-2"},
+			{Protocol: "udp", FromPort: 53, ToPort: 53, PrefixListID: "pl-63a5400a"},
+		},
 		Mappings: []networkv1.NLBMapping{{
 			SubnetID: "subnet-a", AvailabilityZone: "ap-southeast-2a", PrivateVIP: "10.0.1.10",
 			Listeners: []networkv1.NLBListener{{

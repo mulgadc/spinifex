@@ -59,6 +59,12 @@ balancer ID, and `vpcd` reads it. `format_version` is the first field. A reader
 refuses a version it does not know (`DecodeNLBIntent`). `generation` rises at
 each content change. Every slice in the record is sorted.
 
+`inbound_rules` lists the inbound rules of the load balancer security groups,
+one entry for each source. The field was added to version 1 without a version
+bump: a record without it reads as a list with no rule. An intent that has
+security groups and no rule that admits a listener port drops traffic to that
+port, so an old record fails closed until ELBv2 writes the field.
+
 ## NLB applied record
 
 `NLBApplied` is the generation of an intent that `vpcd` has written to OVN and

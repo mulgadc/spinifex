@@ -544,3 +544,84 @@ func TestDescribeLoadBalancers_OVNReportsVIPAndDNSName(t *testing.T) {
 		assert.Empty(t, az.LoadBalancerAddresses, "a VM load balancer reports nothing from an intent")
 	}
 }
+
+type fakeRules struct {
+	byGroup map[string][]ec2vpc.SGRule
+	err     error
+}
+
+func (f *fakeRules) SecurityGroupIngressRules(_ context.Context, _, groupID string) ([]ec2vpc.SGRule, error) {
+	return f.byGroup[groupID], f.err
+}
+
+func TestNLBIntentPass_CopiesGroupRulesExpandedAndSorted(t *testing.T) {
+	e := newIntentEnv(t)
+	e.rec.rules = &fakeRules{byGroup: map[string][]ec2vpc.SGRule{
+		"sg-1": {
+			{IpProtocol: "tcp", FromPort: 443, ToPort: 443, CidrIp: "10.9.0.0/16", SourceSG: "sg-3"},
+			{IpProtocol: "17", FromPort: 53, ToPort: 53, PrefixListId: "pl-63a5400a"},
+			{IpProtocol: "tcp", FromPort: 80, ToPort: 80, CidrIpv6: "::/0"},
+			{IpProtocol: "icmpv6", FromPort: -1, ToPort: -1, CidrIp: "0.0.0.0/0"},
+		},
+		"sg-2": {
+			{IpProtocol: "-1", CidrIp: "0.0.0.0/0"},
+			{IpProtocol: "tcp", FromPort: 443, ToPort: 443, CidrIp: "10.9.0.0/16"},
+		},
+	}}
+	e.rec.pass(context.Background())
+
+	got, _, _ := e.stored(t)
+	assert.Equal(t, []networkv1.NLBRule{
+		{Protocol: "-1", CIDR: "0.0.0.0/0"},
+		{Protocol: "tcp", FromPort: 443, ToPort: 443, SourceSecurityGroupID: "sg-3"},
+		{Protocol: "tcp", FromPort: 443, ToPort: 443, CIDR: "10.9.0.0/16"},
+		{Protocol: "udp", FromPort: 53, ToPort: 53, PrefixListID: "pl-63a5400a"},
+	}, got.InboundRules, "one rule for each source, sorted, duplicates joined, IPv6 and ICMPv6 left out")
+}
+
+func TestNLBIntentPass_RuleChangeRaisesTheGeneration(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	rules := &fakeRules{byGroup: map[string][]ec2vpc.SGRule{"sg-1": {{IpProtocol: "tcp", FromPort: 443, ToPort: 443, CidrIp: "10.9.0.0/16"}}}}
+	e.rec.rules = rules
+
+	e.rec.pass(ctx)
+	first, rev1, _ := e.stored(t)
+	e.rec.pass(ctx)
+	_, rev2, _ := e.stored(t)
+	assert.Equal(t, rev1, rev2, "the same rules write nothing")
+
+	rules.byGroup["sg-1"] = append(rules.byGroup["sg-1"], ec2vpc.SGRule{IpProtocol: "tcp", FromPort: 443, ToPort: 443, CidrIp: "10.8.0.0/16"})
+	e.rec.pass(ctx)
+	second, _, _ := e.stored(t)
+	assert.Equal(t, first.Generation+1, second.Generation)
+	assert.Len(t, second.InboundRules, 2)
+
+	rules.byGroup["sg-1"] = nil
+	e.rec.pass(ctx)
+	third, _, _ := e.stored(t)
+	assert.Equal(t, second.Generation+1, third.Generation)
+	assert.Empty(t, third.InboundRules)
+}
+
+func TestNLBIntentPass_RuleReadFailureKeepsStoredIntent(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	rules := &fakeRules{}
+	e.rec.rules = rules
+	e.rec.pass(ctx)
+	_, rev, raw := e.stored(t)
+
+	_, err := e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
+		tg.Targets = append(tg.Targets, intentTarget("10.0.1.8", 80))
+		return true, nil
+	})
+	require.NoError(t, err)
+	rules.err = errors.New("kv unavailable")
+	e.rec.pass(ctx)
+
+	got, gotRev, gotRaw := e.stored(t)
+	assert.Equal(t, uint64(1), got.Generation)
+	assert.Equal(t, rev, gotRev)
+	assert.Equal(t, raw, gotRaw)
+}

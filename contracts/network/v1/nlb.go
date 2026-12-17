@@ -31,7 +31,20 @@ type NLBIntent struct {
 	LoadBalancerID   string       `json:"load_balancer_id"`
 	Generation       uint64       `json:"generation"`
 	SecurityGroupIDs []string     `json:"security_group_ids"`
+	InboundRules     []NLBRule    `json:"inbound_rules"`
 	Mappings         []NLBMapping `json:"mappings"`
+}
+
+// NLBRule is one inbound rule of the security groups of the load balancer, with
+// one source. Protocol is "tcp", "udp", "icmp" or "-1" for all. A port range of
+// 0 to 0 or -1 to -1 covers every port. A rule with no source admits any address.
+type NLBRule struct {
+	Protocol              string `json:"protocol"`
+	FromPort              int    `json:"from_port"`
+	ToPort                int    `json:"to_port"`
+	CIDR                  string `json:"cidr,omitempty"`
+	SourceSecurityGroupID string `json:"source_security_group_id,omitempty"`
+	PrefixListID          string `json:"prefix_list_id,omitempty"`
 }
 
 // NLBMapping is one subnet of the load balancer, with the addresses and the

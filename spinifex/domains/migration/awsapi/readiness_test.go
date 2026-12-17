@@ -16,7 +16,7 @@ import (
 )
 
 // dispatchWith runs one CreateConnection with the readiness given, nil included.
-func dispatchWith(t *testing.T, f *fakeConnections, ready func(context.Context) error) (*httptest.ResponseRecorder, error) {
+func dispatchWith(t *testing.T, f *fakeConnections, ready func(context.Context, string) error) (*httptest.ResponseRecorder, error) {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"Name":"aws-account"}`))
 	r.Header.Set("X-Amz-Target", "SpinifexMigration.CreateConnection")
@@ -31,10 +31,10 @@ func dispatchWith(t *testing.T, f *fakeConnections, ready func(context.Context) 
 // A gateway with no readiness check, or a cluster that is not ready, refuses
 // before the handler runs, so nothing is written.
 func TestDispatchRefusesWorkUnlessTheClusterIsReady(t *testing.T) {
-	notReady := func(context.Context) error {
+	notReady := func(context.Context, string) error {
 		return awserrors.WithRetryAfter(awserrors.Errorf(awserrors.ErrorServiceUnavailable, "not ready"), 0)
 	}
-	for name, ready := range map[string]func(context.Context) error{"no readiness check": nil, "not ready": notReady} {
+	for name, ready := range map[string]func(context.Context, string) error{"no readiness check": nil, "not ready": notReady} {
 		t.Run(name, func(t *testing.T) {
 			f := &fakeConnections{}
 			w, err := dispatchWith(t, f, ready)
@@ -56,7 +56,7 @@ func TestDispatchRefusesWorkUnlessTheClusterIsReady(t *testing.T) {
 // refuses the next request.
 func TestDispatchAsksReadinessOnEveryRequest(t *testing.T) {
 	ready, calls := true, 0
-	check := func(context.Context) error {
+	check := func(context.Context, string) error {
 		calls++
 		if ready {
 			return nil

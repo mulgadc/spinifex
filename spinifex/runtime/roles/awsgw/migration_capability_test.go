@@ -379,17 +379,45 @@ func TestMigrationRecordGapRefusesWithEveryRealResponderReady(t *testing.T) {
 	c.assertRefusedAtGate(t, 0)
 }
 
-// A record gap refuses before the probe runs; a complete record defers to it.
+// A record gap refuses new work before the probe runs; a complete record
+// defers to it. Other actions need only the probe.
 func TestMigrationReadyChecksTheRecordFirst(t *testing.T) {
 	probed := 0
 	probe := func(context.Context) error { probed++; return nil }
-	err := migrationReady(func() error { return accountlifecycle.ErrRecordIncomplete }, probe)(t.Context())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), capability.ErrNotReady.Error())
+	gap := migrationReady(func() error { return accountlifecycle.ErrRecordIncomplete }, probe)
+	for _, action := range []string{"CreateConnection", "StartAssessment", "StartMigration", "RetryMigration"} {
+		err := gap(t.Context(), action)
+		require.Error(t, err, action)
+		assert.Contains(t, err.Error(), capability.ErrNotReady.Error())
+	}
 	assert.Zero(t, probed)
+	for _, action := range []string{"DeleteConnection", "DescribeConnections", "VerifyConnection", "DescribeMigrations"} {
+		require.NoError(t, gap(t.Context(), action), action)
+	}
+	assert.Equal(t, 4, probed)
 
-	require.NoError(t, migrationReady(completeRecord, probe)(t.Context()))
-	assert.Equal(t, 1, probed)
+	require.NoError(t, migrationReady(completeRecord, probe)(t.Context(), "CreateConnection"))
+	assert.Equal(t, 5, probed)
+}
+
+// While the checked-in record fails, a customer can still delete a
+// connection made before, and still cannot create one.
+func TestMigrationDeleteConnectionRunsWhileTheRecordIsIncomplete(t *testing.T) {
+	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
+	c := newMigrationClusterWith(t, nil)
+	c.serve(t, migrationv1.RoleGateway, "node-1")
+	c.serve(t, migrationv1.RoleDaemon, "node-1")
+	c.serve(t, migrationv1.RoleDaemon, "node-2")
+	svc := c.deps.Connections.(*connect.Service)
+	require.NoError(t, svc.Store.Create(t.Context(), connect.Record{ConnectionID: "conn-0123456789ab", AccountID: migrationTestAccount,
+		Name: "aws-account", Status: connect.StatusPending, CreatedAt: time.Now().UnixMilli()}))
+
+	code, body := c.call(t, "DeleteConnection", `{"ConnectionId":"conn-0123456789ab"}`)
+	require.Equal(t, http.StatusOK, code, body)
+	rec, _, err := svc.Store.Get(t.Context(), migrationTestAccount, "conn-0123456789ab")
+	require.NoError(t, err)
+	assert.Equal(t, connect.StatusDeleted, rec.Status)
+	c.assertRefusedAtGate(t, c.connections(t))
 }
 
 type noSessions struct{}

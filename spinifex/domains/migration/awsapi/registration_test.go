@@ -65,7 +65,7 @@ func (f *fakeConnections) Verify(context.Context, string, string, string) (conne
 	return connect.Record{}, f.verifyErr
 }
 
-func readyNow(context.Context) error { return nil }
+func readyNow(context.Context, string) error { return nil }
 
 // invoke dispatches with a ready cluster unless d names its own readiness.
 func invoke(t *testing.T, d awsapi.Deps, action, body string, deny bool) (*httptest.ResponseRecorder, error) {

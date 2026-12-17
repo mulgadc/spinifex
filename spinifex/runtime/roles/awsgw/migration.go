@@ -78,13 +78,19 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
 }
 
-// migrationReady admits migration requests only while the account-lifecycle
-// record is complete and every configured process is ready.
-func migrationReady(record func() error, probe func(context.Context) error) func(context.Context) error {
-	return func(ctx context.Context) error {
-		if err := record(); err != nil {
-			slog.WarnContext(ctx, "AWS migration refused: account teardown composition incomplete", "err", err)
-			return capability.Refusal()
+// newWorkActions start new migration work. Only they wait for a complete
+// account-lifecycle record, so a customer can still read and delete.
+var newWorkActions = map[string]bool{"CreateConnection": true, "StartAssessment": true, "StartMigration": true, "RetryMigration": true}
+
+// migrationReady admits a request only while every configured process is
+// ready, and new work only while the account-lifecycle record is complete.
+func migrationReady(record func() error, probe func(context.Context) error) func(context.Context, string) error {
+	return func(ctx context.Context, action string) error {
+		if newWorkActions[action] {
+			if err := record(); err != nil {
+				slog.WarnContext(ctx, "AWS migration refused: account teardown composition incomplete", "action", action, "err", err)
+				return capability.Refusal()
+			}
 		}
 		return probe(ctx)
 	}

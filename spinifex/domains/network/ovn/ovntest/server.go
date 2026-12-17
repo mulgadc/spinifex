@@ -8,10 +8,12 @@ package ovntest
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,13 +25,6 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 )
 
-// nbSchema is the OVN Northbound schema subset covering the tables nbdb models.
-// The client model (nbdb.FullDatabaseModel) is a subset of it and validates
-// against it at construction.
-//
-//go:embed ovn-nb.ovsschema
-var nbSchema []byte
-
 // NB is a running in-process OVN Northbound server. Endpoint is the libovsdb
 // dial string ("unix:/path/to/sock"). Shutdown is registered via t.Cleanup.
 type NB struct {
@@ -39,31 +34,45 @@ type NB struct {
 	sockdir string
 }
 
-// StartNB boots the in-memory NB server on a unix socket and returns once it is
-// ready to accept connections. It fails the test on any setup error and
-// registers cleanup. The socket lives under os.MkdirTemp (short path) to stay
-// under the ~108 byte sun_path limit; t.TempDir would overflow in worktrees.
+// StartNB boots the in-memory NB server with the schema of the nbdb model,
+// the oldest supported OVN release. See StartNBWithSchema.
 func StartNB(t testing.TB) *NB {
 	t.Helper()
+	return StartNBWithSchema(t, nbdb.Schema())
+}
 
-	clientModel, err := nbdb.FullDatabaseModel()
+// ReadSchema reads an OVN Northbound schema file. It fails the test on error.
+func ReadSchema(t testing.TB, path string) ovsdb.DatabaseSchema {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("nbdb.FullDatabaseModel: %v", err)
+		t.Fatalf("read schema %s: %v", path, err)
 	}
-
 	var schema ovsdb.DatabaseSchema
-	if err := json.Unmarshal(nbSchema, &schema); err != nil {
-		t.Fatalf("parse ovn-nb.ovsschema: %v", err)
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatalf("parse schema %s: %v", path, err)
 	}
+	return schema
+}
 
-	dbModel, errs := model.NewDatabaseModel(schema, clientModel)
+// StartNBWithSchema boots the in-memory NB server with schema on a unix socket
+// and registers cleanup. Like an ovsdb-server of that release, it stores every
+// column of schema, also the columns that nbdb does not model.
+func StartNBWithSchema(t testing.TB, schema ovsdb.DatabaseSchema) *NB {
+	t.Helper()
+
+	serverModel, err := schemaModel(schema)
+	if err != nil {
+		t.Fatalf("server model for schema %s: %v", schema.Version, err)
+	}
+	dbModel, errs := model.NewDatabaseModel(schema, serverModel)
 	if len(errs) > 0 {
 		t.Fatalf("model.NewDatabaseModel: %v", errs)
 	}
 
 	// nil logger: libovsdb falls back to logr.Discard internally, and dropping
 	// the explicit logr.Discard() keeps go-logr out of our direct imports.
-	db := inmemory.NewDatabase(map[string]model.ClientDBModel{"OVN_Northbound": clientModel}, nil)
+	db := inmemory.NewDatabase(map[string]model.ClientDBModel{"OVN_Northbound": serverModel}, nil)
 
 	srv, err := server.NewOvsdbServer(db, nil, dbModel)
 	if err != nil {
@@ -107,4 +116,28 @@ func (nb *NB) waitReady(timeout time.Duration) error {
 func (nb *NB) shutdown() {
 	nb.srv.Close()
 	_ = os.RemoveAll(nb.sockdir)
+}
+
+// schemaModel builds a model with one struct type for each table of schema
+// and one field for each column, so the server holds every column.
+func schemaModel(schema ovsdb.DatabaseSchema) (model.ClientDBModel, error) {
+	uuidField := reflect.StructField{Name: "UUID", Type: reflect.TypeFor[string](), Tag: `ovsdb:"_uuid"`}
+	tables := make(map[string]model.Model, len(schema.Tables))
+	for name, table := range schema.Tables {
+		columns := make([]string, 0, len(table.Columns))
+		for column := range table.Columns {
+			columns = append(columns, column)
+		}
+		slices.Sort(columns)
+		fields := []reflect.StructField{uuidField}
+		for i, column := range columns {
+			fields = append(fields, reflect.StructField{
+				Name: fmt.Sprintf("C%d", i),
+				Type: ovsdb.NativeType(table.Columns[column]),
+				Tag:  reflect.StructTag(fmt.Sprintf("ovsdb:%q", column)),
+			})
+		}
+		tables[name] = reflect.New(reflect.StructOf(fields)).Interface()
+	}
+	return model.NewClientDBModel(schema.Name, tables)
 }

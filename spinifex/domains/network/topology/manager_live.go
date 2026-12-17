@@ -241,7 +241,7 @@ func (m *liveManager) EnsureSubnet(ctx context.Context, spec SubnetSpec) error {
 	}
 
 	dhcpOpts := &nbdb.DHCPOptions{
-		CIDR:    cidr,
+		Cidr:    cidr,
 		Options: BuildSubnetDHCPOptions(gwIP, routerMAC, m.dnsServer(), m.underlayMTU, m.ipsecEnabled),
 		ExternalIDs: map[string]string{
 			"spinifex:subnet_id": spec.SubnetID,
@@ -340,7 +340,7 @@ func (m *liveManager) EnsurePort(ctx context.Context, spec PortSpec) error {
 	}
 	if !spec.SuppressDHCP {
 		if dhcpOpts, err := m.ovn.FindDHCPOptionsByExternalID(ctx, "spinifex:subnet_id", spec.SubnetID); err == nil {
-			lsp.DHCPv4Options = &dhcpOpts.UUID
+			lsp.Dhcpv4Options = &dhcpOpts.UUID
 		}
 	}
 

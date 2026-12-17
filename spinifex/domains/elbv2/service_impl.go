@@ -146,9 +146,6 @@ type ELBv2ServiceImpl struct {
 	// WaitLaunches so tests can join the background launch deterministically.
 	launchWG sync.WaitGroup
 
-	// ovn selects the OVN create path; nil keeps the appliance path.
-	ovn *ovnFixture
-
 	// clock is read by the gateway claim grace and target drain; nil is time.Now.
 	clock func() time.Time
 	// gatewayAdmit holds the feature level for gateway load balancer writes.
@@ -1387,9 +1384,6 @@ func isCompatibleProtocol(listenerProto, tgProto string) bool {
 // need the LB's front-end address before proceeding — e.g. EKS, which bakes the
 // IP into the control-plane apiserver cert SAN — must use CreateLoadBalancerSync.
 func (s *ELBv2ServiceImpl) CreateLoadBalancer(ctx context.Context, input *elbv2.CreateLoadBalancerInput, accountID string) (*elbv2.CreateLoadBalancerOutput, error) {
-	if s.ovn != nil {
-		return s.createOVNFixtureLoadBalancer(ctx, input, accountID)
-	}
 	return s.createLoadBalancer(ctx, input, accountID, false, nil)
 }
 
@@ -1510,9 +1504,6 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	// Atomically claim the name before ENI/VM work. SDK retries lose the claim;
 	// orphaned claims from crashed creates are reclaimed. Every failure releases it.
 	claimOK, claimDup, claimErr := s.store.ClaimLBName(ctx, name, accountID, lbID)
-	if errors.Is(claimErr, errLBNameRetained) {
-		return nil, errDuplicateLoadBalancerName(name)
-	}
 	if claimErr != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: name claim failed", "name", name, "err", claimErr)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -1979,13 +1970,6 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	if input.LoadBalancerArn == nil || *input.LoadBalancerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	if s.ovn != nil {
-		if handled, err := s.deleteOVNFixtureLoadBalancer(ctx, *input.LoadBalancerArn, accountID); err != nil {
-			return nil, err
-		} else if handled {
-			return &elbv2.DeleteLoadBalancerOutput{}, nil
-		}
-	}
 
 	lb, err := s.store.GetLoadBalancerByArn(ctx, *input.LoadBalancerArn)
 	if err != nil {
@@ -2132,9 +2116,6 @@ func (s *ELBv2ServiceImpl) reapFloatingIPNAT(lb *LoadBalancerRecord) {
 func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elbv2.DescribeLoadBalancersInput, accountID string) (*elbv2.DescribeLoadBalancersOutput, error) {
 	if (input.PageSize != nil || aws.StringValue(input.Marker) != "") && (len(input.Names) > 0 || len(input.LoadBalancerArns) > 0) {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Pagination is not supported when specifying load balancers")
-	}
-	if s.ovn != nil {
-		return s.describeOVNFixtureLoadBalancer(ctx, input, accountID)
 	}
 
 	allLBs, err := s.store.ListLoadBalancers(ctx)
@@ -2414,9 +2395,6 @@ func (s *ELBv2ServiceImpl) createdTGToSDK(r *TargetGroupRecord) *elbv2.TargetGro
 }
 
 func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.ModifyTargetGroupInput, accountID string) (*elbv2.ModifyTargetGroupOutput, error) {
-	if s.ovn != nil {
-		return nil, refuseOVNFixtureGroupChange("ModifyTargetGroup")
-	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2490,9 +2468,6 @@ func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.M
 }
 
 func (s *ELBv2ServiceImpl) DeleteTargetGroup(ctx context.Context, input *elbv2.DeleteTargetGroupInput, accountID string) (*elbv2.DeleteTargetGroupOutput, error) {
-	if s.ovn != nil {
-		return nil, refuseOVNFixtureGroupChange("DeleteTargetGroup")
-	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2703,9 +2678,6 @@ func (s *ELBv2ServiceImpl) updateTargetGroupCAS(ctx context.Context, arn, accoun
 }
 
 func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.RegisterTargetsInput, accountID string) (*elbv2.RegisterTargetsOutput, error) {
-	if s.ovn != nil {
-		return s.registerOVNFixtureTargets(ctx, input, accountID)
-	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -2813,9 +2785,6 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 }
 
 func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.DeregisterTargetsInput, accountID string) (*elbv2.DeregisterTargetsOutput, error) {
-	if s.ovn != nil {
-		return s.deregisterOVNFixtureTargets(ctx, input, accountID)
-	}
 	if input.TargetGroupArn == nil || *input.TargetGroupArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -3138,9 +3107,6 @@ func buildListenerCertificates(protocol string, in []*elbv2.Certificate, sslPoli
 }
 
 func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.CreateListenerInput, accountID string) (*elbv2.CreateListenerOutput, error) {
-	if s.ovn != nil {
-		return s.createOVNFixtureListener(ctx, input, accountID)
-	}
 	if input.LoadBalancerArn == nil || *input.LoadBalancerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -3356,13 +3322,6 @@ func (s *ELBv2ServiceImpl) deleteListenerCascade(ctx context.Context, listener *
 func (s *ELBv2ServiceImpl) DeleteListener(ctx context.Context, input *elbv2.DeleteListenerInput, accountID string) (*elbv2.DeleteListenerOutput, error) {
 	if input.ListenerArn == nil || *input.ListenerArn == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
-	}
-	if s.ovn != nil {
-		if handled, err := s.deleteOVNFixtureListener(ctx, *input.ListenerArn, accountID); err != nil {
-			return nil, err
-		} else if handled {
-			return &elbv2.DeleteListenerOutput{}, nil
-		}
 	}
 
 	listener, err := s.store.GetListenerByArn(ctx, *input.ListenerArn)

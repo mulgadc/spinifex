@@ -186,6 +186,10 @@ func serveCleanMigration(t *testing.T, nc *nats.Conn, _ jetstream.JetStream) {
 				reply.Classes = append(reply.Classes, accountlifecyclev1.ClassReport{Class: class, Status: accountlifecyclev1.StatusClean})
 			}
 			data, _ := json.Marshal(reply)
+			if req.Bounded {
+				data, _ = json.Marshal(accountlifecyclev1.InventoryReply{AccountID: reply.AccountID, Participant: reply.Participant,
+					DeclarationVersion: reply.DeclarationVersion, ContractVersion: reply.ContractVersion, Bounded: true, Classes: reply.Classes})
+			}
 			_ = msg.Respond(data)
 		})
 		require.NoError(t, err)

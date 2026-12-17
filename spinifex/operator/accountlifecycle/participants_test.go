@@ -64,7 +64,7 @@ func (f *fakeParticipant) Inventory(_ context.Context, req accountlifecyclev1.In
 	}
 	reply := &accountlifecyclev1.InventoryReply{
 		AccountID: req.AccountID, Participant: "fixture", DeclarationVersion: 1,
-		ContractVersion: accountlifecyclev1.ContractVersion, Classes: classes(status),
+		ContractVersion: accountlifecyclev1.ContractVersion, Classes: classes(status), Bounded: req.Bounded,
 	}
 	if f.mutate != nil {
 		f.mutate(reply)
@@ -428,11 +428,35 @@ func TestInventoryAndDryRunSendNoCommand(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, result.Participants, 1)
 			assert.False(t, result.Participants[0].Clean)
+			assert.Empty(t, result.Participants[0].Reason)
 			assert.Zero(t, p.commands)
 			assert.Equal(t, 1, p.inventories)
+			assert.True(t, p.reads[0].Bounded, "a preview asks for a bounded read")
 			assert.Empty(t, accounts.statuses, "the account is not quiesced")
 		})
 	}
+}
+
+// A preview reply that does not echo the bound is incomplete in every class,
+// and a final read never counts a bounded reply as clean.
+func TestABoundMismatchIsNeverAFullCount(t *testing.T) {
+	accounts := newFakeAccounts()
+	p := &fakeParticipant{mutate: func(r *accountlifecyclev1.InventoryReply) { r.Bounded = false }}
+	e, _ := participantEngine(t, accounts, p)
+	result, err := e.DryRun(t.Context(), testAccountID)
+	require.NoError(t, err)
+	res := result.Participants[0]
+	assert.Equal(t, "reply-bound-mismatch", res.Reason)
+	require.Len(t, res.Classes, len(testDeclaration().Classes))
+	for _, c := range res.Classes {
+		assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status, c.Class)
+	}
+
+	clean := &fakeParticipant{cleanAfter: 1, mutate: func(r *accountlifecyclev1.InventoryReply) { r.Bounded = true }}
+	final := readParticipant(t.Context(), Participant{Declaration: testDeclaration(), Client: clean}, testAccountID, "op-1")
+	assert.False(t, final.Clean)
+	assert.Equal(t, "reply-bound-mismatch", final.Reason)
+	assert.False(t, clean.reads[0].Bounded, "the final read is not bounded")
 }
 
 func TestComposeRefusesADeclarationItCannotServe(t *testing.T) {

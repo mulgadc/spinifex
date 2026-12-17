@@ -165,9 +165,19 @@ func blockedReplyError(d accountlifecyclev1.Declaration, blocked []accountlifecy
 	return ""
 }
 
-// readParticipant reads one participant's inventory and reports whether every
-// class is clean. A reply that breaks the contract is never clean.
+// readParticipant reads one participant's full inventory and reports whether
+// every class is clean. A reply that breaks the contract is never clean.
 func readParticipant(ctx context.Context, p Participant, accountID, correlationRef string) ParticipantResult {
+	return readInventory(ctx, p, accountID, correlationRef, false)
+}
+
+// previewParticipant reads one participant's bounded inventory. A reply that
+// does not echo the bound is incomplete in every class.
+func previewParticipant(ctx context.Context, p Participant, accountID string) ParticipantResult {
+	return readInventory(ctx, p, accountID, "", true)
+}
+
+func readInventory(ctx context.Context, p Participant, accountID, correlationRef string, bounded bool) ParticipantResult {
 	res := ParticipantResult{Participant: p.Declaration.Name}
 	if p.Client == nil {
 		res.Reason = "participant-uncomposed"
@@ -177,7 +187,7 @@ func readParticipant(ctx context.Context, p Participant, accountID, correlationR
 		res.Reason = "cancelled"
 		return res
 	}
-	reply, err := p.Client.Inventory(ctx, accountlifecyclev1.InventoryRequest{AccountID: accountID, CorrelationRef: correlationRef})
+	reply, err := p.Client.Inventory(ctx, accountlifecyclev1.InventoryRequest{AccountID: accountID, CorrelationRef: correlationRef, Bounded: bounded})
 	if err != nil {
 		res.Reason = "inventory-unanswered"
 		return res
@@ -189,6 +199,15 @@ func readParticipant(ctx context.Context, p Participant, accountID, correlationR
 	if reason := participantReplyError(p.Declaration, accountID, reply.AccountID, reply.Participant,
 		reply.DeclarationVersion, reply.ContractVersion, reply.Classes); reason != "" {
 		res.Reason = reason
+		return res
+	}
+	if reply.Bounded != bounded {
+		res.Reason = "reply-bound-mismatch"
+		if bounded {
+			for _, c := range p.Declaration.Classes {
+				res.Classes = append(res.Classes, accountlifecyclev1.ClassReport{Class: c, Status: accountlifecyclev1.StatusIncomplete})
+			}
+		}
 		return res
 	}
 	res.Classes = reply.Classes
@@ -363,7 +382,7 @@ func (e *Engine) rereadParticipants(ctx context.Context, req Request, result *Re
 func (e *Engine) inventoryParticipants(ctx context.Context, accountID string) []ParticipantResult {
 	out := make([]ParticipantResult, 0, len(e.Participants))
 	for _, p := range e.Participants {
-		out = append(out, readParticipant(ctx, p, accountID, ""))
+		out = append(out, previewParticipant(ctx, p, accountID))
 	}
 	return out
 }

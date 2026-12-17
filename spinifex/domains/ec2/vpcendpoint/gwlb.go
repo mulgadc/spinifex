@@ -204,8 +204,17 @@ func (s *ServiceImpl) createGWLB(ctx context.Context, in *ec2.CreateVpcEndpointI
 			}
 		}
 	}
-	conn, err := s.finishGWLB(ctx, rec, service)
-	if err != nil {
+	if rec.VpcID != vpcID || rec.ServiceName != name || rec.SubnetID != subnet {
+		return nil, awserrors.Errorf(awserrors.ErrorIdempotentParameterMismatch,
+			"The client token you have provided is associated with a resource that is already deleted or has different parameters.")
+	}
+	var conn *svc.ConnectionRecord
+	if rec.State == StateDeleting {
+		// A replay must not rebuild what the delete is taking down.
+		if conn, err = s.gwlbServices.Connection(ctx, rec.ServiceID, rec.ID); err != nil {
+			return nil, internalError(ctx, op, err)
+		}
+	} else if conn, err = s.finishGWLB(ctx, rec, service); err != nil {
 		return nil, internalError(ctx, op, err)
 	}
 	s.projectTags(ctx, accountID, rec.ID, rec.Tags)

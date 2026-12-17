@@ -324,6 +324,30 @@ func TestGWLBEndpoint_ClientTokenReplay(t *testing.T) {
 	assert.NotEqual(t, id, aws.StringValue(fresh.VpcEndpointId), "a token past its lifetime creates a new endpoint")
 }
 
+// A token replayed with other parameters is refused, and a replay while the
+// endpoint is deleting returns it without building its interface again.
+func TestGWLBEndpoint_ClientTokenReplayChecksParametersAndDelete(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	in := g.input(subnetA)
+	in.ClientToken = aws.String("tok-2")
+	id := aws.StringValue(g.createGWLB(t, in).VpcEndpointId)
+
+	other := g.input()
+	other.ClientToken = in.ClientToken
+	_, err := g.svc.CreateVpcEndpoint(t.Context(), other, testAccount)
+	requireCode(t, err, awserrors.ErrorIdempotentParameterMismatch, "")
+
+	del, err := g.svc.DeleteVpcEndpoints(t.Context(), &ec2.DeleteVpcEndpointsInput{VpcEndpointIds: aws.StringSlice([]string{id})}, testAccount)
+	require.NoError(t, err)
+	require.Empty(t, del.Unsuccessful)
+	calls := g.enis.calls
+	again, err := g.svc.CreateVpcEndpoint(t.Context(), in, testAccount)
+	require.NoError(t, err)
+	assert.Equal(t, id, aws.StringValue(again.VpcEndpoint.VpcEndpointId))
+	assert.Equal(t, "deleting", aws.StringValue(again.VpcEndpoint.State))
+	assert.Equal(t, calls, g.enis.calls, "a replay does not rebuild a deleting endpoint")
+}
+
 func TestGWLBEndpoint_DeleteWaitsForRoutesAndIsNeverSwept(t *testing.T) {
 	g := newGWLBFixture(t, true)
 	id := aws.StringValue(g.createGWLB(t, g.input(subnetA)).VpcEndpointId)

@@ -75,9 +75,17 @@ var managedProfanityWords = []string{
 }
 
 // wordBoundaryPattern compiles a case-insensitive, whole-word regex for word,
-// so a blocklist entry like "hell" never matches inside "hello".
+// so a blocklist entry like "hell" never matches inside "hello". Any run of
+// whitespace in word matches any run of whitespace in the text.
 func wordBoundaryPattern(word string) (*regexp.Regexp, error) {
-	return regexp.Compile(`(?i)\b` + regexp.QuoteMeta(word) + `\b`)
+	parts := strings.Fields(word)
+	if len(parts) == 0 {
+		parts = []string{word}
+	}
+	for i, p := range parts {
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.Compile(`(?i)\b` + strings.Join(parts, `\s+`) + `\b`)
 }
 
 // matchesWord reports whether word appears, whole-word and case-insensitive,

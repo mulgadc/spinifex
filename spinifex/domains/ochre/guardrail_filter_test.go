@@ -205,6 +205,32 @@ func TestApplyGuardrailPolicies_CustomRegex(t *testing.T) {
 	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, action)
 }
 
+// A custom phrase matches across repeated whitespace, still whole-word and case-insensitive.
+func TestApplyGuardrailPolicies_CustomPhraseIgnoresRepeatedWhitespace(t *testing.T) {
+	cases := []struct {
+		name, text, want string
+	}{
+		{"single space", "this is Internal only", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"two spaces", "this is internal  only", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"tab and space", "this is internal\t only", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"newline", "this is internal\nONLY.", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"inside a word", "this is internal onlyish", bedrockruntime.GuardrailActionNone},
+		{"words run on", "this is internalonly", bedrockruntime.GuardrailActionNone},
+	}
+	for _, phrase := range []string{"internal only", "internal  only", " internal only "} {
+		view := guardrailView{WordPolicy: &bedrock.GuardrailWordPolicyConfig{
+			WordsConfig: []*bedrock.GuardrailWordConfig{{Text: aws.String(phrase)}},
+		}}
+		for _, tc := range cases {
+			t.Run(phrase+"/"+tc.name, func(t *testing.T) {
+				action, _, _, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{tc.text}, bedrockruntime.GuardrailContentSourceInput)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, action)
+			})
+		}
+	}
+}
+
 func anonymizeRegex(name, pattern string) *bedrock.GuardrailRegexConfig {
 	return &bedrock.GuardrailRegexConfig{Name: aws.String(name), Pattern: aws.String(pattern), Action: aws.String(bedrock.GuardrailSensitiveInformationActionAnonymize)}
 }

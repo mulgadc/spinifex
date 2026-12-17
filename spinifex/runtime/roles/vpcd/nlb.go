@@ -1,0 +1,309 @@
+package vpcd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
+	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+const (
+	// keyVPCDNLB is the lease that picks the one vpcd that realizes NLB intents.
+	keyVPCDNLB = "vpcd.nlb"
+
+	// nlbPassInterval is how often the runner re-asserts every intent. It also
+	// recovers from a watch gap.
+	nlbPassInterval = 30 * time.Second
+
+	nlbAppliedHistory = 1
+)
+
+// nlbOVN is what the runner needs from the Northbound client.
+type nlbOVN interface {
+	ApplyNLBIntents(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (ovn.NLBApplyResult, error)
+	NLBOwnersByVPC(ctx context.Context) (map[string][]string, error)
+	ReadNLBApplied(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]uint64, error)
+}
+
+var _ nlbOVN = (*ovn.LiveClient)(nil)
+
+// nlbRunner keeps the Northbound NLB rows equal to the intents in KV. A pass
+// reads every intent and writes only under a confirmed lease.
+type nlbRunner struct {
+	ovn nlbOVN
+	js  jetstream.JetStream
+	// confirm returns nil only while this node still holds the lease.
+	confirm func(ctx context.Context) error
+	// openWatch starts a watch on the intent keys.
+	openWatch func(ctx context.Context) (jetstream.KeyWatcher, error)
+	// ticks fires a timed pass.
+	ticks <-chan time.Time
+	wake  chan struct{}
+
+	mu            sync.Mutex
+	watch         jetstream.KeyWatcher
+	missingLogged bool
+}
+
+func newNLBRunner(o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, ticks <-chan time.Time) *nlbRunner {
+	intents := kvstore.NewBucket(js, kvstore.Config{Name: networkv1.NLBIntentBucket, AttachOnly: true})
+	return &nlbRunner{
+		ovn:       o,
+		js:        js,
+		confirm:   confirmNLBLease(lease),
+		openWatch: func(ctx context.Context) (jetstream.KeyWatcher, error) { return intents.Watch(ctx, ">") },
+		ticks:     ticks,
+		wake:      make(chan struct{}, 1),
+	}
+}
+
+// confirmNLBLease confirms leadership at the stream leader for the current holding.
+func confirmNLBLease(lease *kvsync.Lease) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		tok, ok := lease.Current()
+		if !ok {
+			return errors.New("lease not held")
+		}
+		return lease.ConfirmHeld(ctx, tok)
+	}
+}
+
+// runNLBRealizer contends for the lease and runs the realizer until ctx ends.
+func runNLBRealizer(ctx context.Context, o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease) {
+	go kvsync.RunElection(ctx, lease, nil, nil)
+	ticker := time.NewTicker(nlbPassInterval)
+	defer ticker.Stop()
+	newNLBRunner(o, js, lease, ticker.C).run(ctx)
+}
+
+// run passes once, then at each watch update and each tick, until ctx ends.
+func (r *nlbRunner) run(ctx context.Context) {
+	defer r.stopWatch()
+	r.pass(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.wake:
+		case <-r.ticks:
+		}
+		r.pass(ctx)
+	}
+}
+
+// ensureWatch opens the watch when there is none. A failure is retried at the
+// next pass.
+func (r *nlbRunner) ensureWatch(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.watch != nil || r.openWatch == nil {
+		return
+	}
+	w, err := r.openWatch(ctx)
+	if err != nil {
+		slog.DebugContext(ctx, "vpcd NLB: intent watch not open, relying on timed passes", "err", err)
+		return
+	}
+	r.watch = w
+	go r.forward(ctx, w)
+}
+
+// forward turns each watch update into one pending wake.
+func (r *nlbRunner) forward(ctx context.Context, w jetstream.KeyWatcher) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case e, ok := <-w.Updates():
+			if !ok {
+				r.mu.Lock()
+				if r.watch == w {
+					r.watch = nil
+				}
+				r.mu.Unlock()
+				return
+			}
+			if e == nil {
+				continue
+			}
+			select {
+			case r.wake <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (r *nlbRunner) stopWatch() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.watch != nil {
+		_ = r.watch.Stop()
+		r.watch = nil
+	}
+}
+
+// pass makes the Northbound rows match every intent. A VPC whose intents are
+// not all known is left alone, so the prune never acts on a partial list.
+func (r *nlbRunner) pass(ctx context.Context) {
+	r.ensureWatch(ctx)
+
+	kv, err := r.js.KeyValue(ctx, networkv1.NLBIntentBucket)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrBucketNotFound) {
+			if !r.missingLogged {
+				r.missingLogged = true
+				slog.WarnContext(ctx, "vpcd NLB: intent bucket does not exist yet, nothing written", "bucket", networkv1.NLBIntentBucket)
+			}
+			return
+		}
+		slog.WarnContext(ctx, "vpcd NLB: open intent bucket failed, pass skipped", "err", err)
+		return
+	}
+	r.missingLogged = false
+
+	keys, err := kv.Keys(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
+		slog.WarnContext(ctx, "vpcd NLB: list intent keys failed, pass skipped", "err", err)
+		return
+	}
+	owners, err := r.ovn.NLBOwnersByVPC(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: read owned rows failed, pass skipped", "err", err)
+		return
+	}
+
+	byVPC := make(map[string][]networkv1.NLBIntent)
+	skip := make(map[string]bool)
+	slices.Sort(keys)
+	for _, key := range keys {
+		in, err := readNLBIntent(ctx, kv, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "vpcd NLB: intent unreadable, its VPC is skipped", "key", key, "err", err)
+			for vpc, ids := range owners {
+				if slices.Contains(ids, key) {
+					skip[vpc] = true
+				}
+			}
+			continue
+		}
+		byVPC[in.VpcID] = append(byVPC[in.VpcID], in)
+	}
+
+	vpcs := make(map[string]bool)
+	for vpc := range byVPC {
+		vpcs[vpc] = true
+	}
+	for vpc := range owners {
+		vpcs[vpc] = true
+	}
+	for _, vpc := range slices.Sorted(maps.Keys(vpcs)) {
+		if skip[vpc] {
+			continue
+		}
+		if err := r.confirm(ctx); err != nil {
+			slog.InfoContext(ctx, "vpcd NLB: lease not confirmed, pass stopped", "err", err)
+			return
+		}
+		if err := r.realize(ctx, vpc, byVPC[vpc]); err != nil {
+			slog.WarnContext(ctx, "vpcd NLB: realize VPC failed", "vpc", vpc, "err", err)
+		}
+	}
+}
+
+// readNLBIntent reads and decodes one intent. An intent without a VPC cannot be
+// placed, so it is an error as well.
+func readNLBIntent(ctx context.Context, kv jetstream.KeyValue, key string) (networkv1.NLBIntent, error) {
+	entry, err := kv.Get(ctx, key)
+	if err != nil {
+		return networkv1.NLBIntent{}, err
+	}
+	in, err := networkv1.DecodeNLBIntent(entry.Value())
+	if err != nil {
+		return networkv1.NLBIntent{}, err
+	}
+	if in.VpcID == "" || in.LoadBalancerID == "" {
+		return networkv1.NLBIntent{}, fmt.Errorf("intent %s has no VPC or load balancer ID", key)
+	}
+	return in, nil
+}
+
+// realize writes the rows of one VPC, reads them back and records the applied
+// generation of each load balancer whose rows match.
+func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) error {
+	start := time.Now()
+	res, err := r.ovn.ApplyNLBIntents(ctx, vpcID, intents)
+	if err != nil {
+		return fmt.Errorf("apply: %w", err)
+	}
+	if res.Created+res.Updated+res.Pruned > 0 {
+		slog.InfoContext(ctx, "vpcd NLB: rows written", "vpc", vpcID,
+			"created", res.Created, "updated", res.Updated, "pruned", res.Pruned,
+			"took_ms", otelsetup.Millis(time.Since(start)))
+	}
+	if len(intents) == 0 {
+		return nil
+	}
+	applied, err := r.ovn.ReadNLBApplied(ctx, vpcID, intents)
+	if err != nil {
+		return fmt.Errorf("read back: %w", err)
+	}
+	return r.record(ctx, vpcID, intents, applied)
+}
+
+// record stores the applied generations that differ from the stored ones.
+func (r *nlbRunner) record(ctx context.Context, vpcID string, intents []networkv1.NLBIntent, applied map[string]uint64) error {
+	var kv jetstream.KeyValue
+	var errs []error
+	for _, in := range intents {
+		gen, ok := applied[in.LoadBalancerID]
+		if !ok {
+			continue
+		}
+		if kv == nil {
+			var err error
+			if kv, err = kvstore.GetOrCreateBucket(ctx, r.js, networkv1.NLBAppliedBucket, nlbAppliedHistory); err != nil {
+				return fmt.Errorf("open applied bucket: %w", err)
+			}
+		}
+		if entry, err := kv.Get(ctx, in.LoadBalancerID); err == nil {
+			if cur, derr := networkv1.DecodeNLBApplied(entry.Value()); derr == nil && cur.Generation == gen && cur.VpcID == vpcID {
+				continue
+			}
+		} else if !errors.Is(err, jetstream.ErrKeyNotFound) {
+			errs = append(errs, fmt.Errorf("read applied %s: %w", in.LoadBalancerID, err))
+			continue
+		}
+		if err := r.confirm(ctx); err != nil {
+			return errors.Join(append(errs, fmt.Errorf("lease not confirmed: %w", err))...)
+		}
+		data, err := json.Marshal(networkv1.NLBApplied{
+			FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: in.LoadBalancerID, VpcID: vpcID, Generation: gen,
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("encode applied %s: %w", in.LoadBalancerID, err))
+			continue
+		}
+		if _, err := kv.Put(ctx, in.LoadBalancerID, data); err != nil {
+			errs = append(errs, fmt.Errorf("write applied %s: %w", in.LoadBalancerID, err))
+			continue
+		}
+		slog.InfoContext(ctx, "vpcd NLB: generation applied", "lbId", in.LoadBalancerID, "generation", gen)
+	}
+	return errors.Join(errs...)
+}

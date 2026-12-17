@@ -12,6 +12,13 @@ const (
 
 	// NLBIntentFormatVersion is the only intent format this package reads.
 	NLBIntentFormatVersion = 1
+
+	// NLBAppliedBucket is the KV bucket that holds one NLBApplied per network
+	// load balancer, keyed by the load balancer ID. vpcd writes it.
+	NLBAppliedBucket = "spinifex-vpc-nlb-applied"
+
+	// NLBAppliedFormatVersion is the only applied-record format this package reads.
+	NLBAppliedFormatVersion = 1
 )
 
 // NLBIntent is what ELBv2 wants realized in OVN for one network load balancer.
@@ -90,4 +97,26 @@ func DecodeNLBIntent(data []byte) (NLBIntent, error) {
 		return NLBIntent{}, fmt.Errorf("decode NLB intent: unknown format version %d", in.FormatVersion)
 	}
 	return in, nil
+}
+
+// NLBApplied is the intent generation that vpcd has written to OVN and read
+// back for one network load balancer. ELBv2 compares it with the intent.
+type NLBApplied struct {
+	FormatVersion  int    `json:"format_version"`
+	LoadBalancerID string `json:"load_balancer_id"`
+	VpcID          string `json:"vpc_id"`
+	Generation     uint64 `json:"generation"`
+}
+
+// DecodeNLBApplied parses a stored applied record. It refuses a format version
+// it does not know.
+func DecodeNLBApplied(data []byte) (NLBApplied, error) {
+	var a NLBApplied
+	if err := json.Unmarshal(data, &a); err != nil {
+		return NLBApplied{}, fmt.Errorf("decode NLB applied: %w", err)
+	}
+	if a.FormatVersion != NLBAppliedFormatVersion {
+		return NLBApplied{}, fmt.Errorf("decode NLB applied: unknown format version %d", a.FormatVersion)
+	}
+	return a, nil
 }

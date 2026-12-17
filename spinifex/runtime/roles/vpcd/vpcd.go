@@ -877,6 +877,9 @@ func launchService(cfg *Config) error {
 		close(loopDone)
 	}()
 
+	// One vpcd, under its own lease, keeps the NLB rows equal to the intents in KV.
+	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder))
+
 	// Per-host ovn-controller wedge watchdog. Not leader-gated: a stale-SB wedge is
 	// local to this chassis and usually strikes a non-leader placement host, so the
 	// recovery must run on every node. Backstops the bring-up settle pass for runtime

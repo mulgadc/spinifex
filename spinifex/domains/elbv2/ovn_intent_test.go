@@ -2,10 +2,12 @@ package elbv2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
+	"github.com/mulgadc/spinifex/spinifex/domains/dns"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -320,4 +322,131 @@ func TestCompileNLBIntent_CarriesTargetGroupAndStickiness(t *testing.T) {
 	assert.False(t, ls[0].Stickiness.SourceIP(), "a default group has type source_ip but is not sticky")
 	assert.Equal(t, sticky.TargetGroupID, ls[1].TargetGroupID)
 	assert.True(t, ls[1].Stickiness.SourceIP())
+}
+
+func (e *intentEnv) setState(t *testing.T, state string) {
+	t.Helper()
+	_, err := e.svc.store.UpdateLoadBalancer(context.Background(), "lb1", func(lb *LoadBalancerRecord) (bool, error) {
+		lb.State = state
+		lb.DNSName = "nlb-lb1.us-east-1.elb.spx3.net"
+		return true, nil
+	})
+	require.NoError(t, err)
+}
+
+func (e *intentEnv) putApplied(t *testing.T, gen uint64) {
+	t.Helper()
+	kv, err := e.svc.store.js.KeyValue(context.Background(), networkv1.NLBAppliedBucket)
+	require.NoError(t, err)
+	data, err := json.Marshal(networkv1.NLBApplied{
+		FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: "lb1", VpcID: "vpc-1", Generation: gen,
+	})
+	require.NoError(t, err)
+	_, err = kv.Put(context.Background(), "lb1", data)
+	require.NoError(t, err)
+}
+
+func (e *intentEnv) state(t *testing.T) string {
+	t.Helper()
+	lb, err := e.svc.store.GetLoadBalancer(context.Background(), "lb1")
+	require.NoError(t, err)
+	return lb.State
+}
+
+func TestNLBIntentPass_ActiveOnlyWhenAppliedEqualsCurrent(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	e.setState(t, StateProvisioning)
+
+	e.rec.pass(ctx)
+	assert.Equal(t, StateProvisioning, e.state(t), "nothing applied yet")
+
+	_, err := e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
+		tg.Targets = append(tg.Targets, intentTarget("10.0.1.8", 80))
+		return true, nil
+	})
+	require.NoError(t, err)
+	e.putApplied(t, 1)
+	e.rec.pass(ctx)
+	current, _, _ := e.stored(t)
+	require.Equal(t, uint64(2), current.Generation)
+	assert.Equal(t, StateProvisioning, e.state(t), "applied lags the current generation")
+
+	e.putApplied(t, 2)
+	e.rec.pass(ctx)
+	assert.Equal(t, StateActive, e.state(t))
+}
+
+func TestNLBIntentPass_LaterGenerationDoesNotDemoteActive(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	e.setState(t, StateProvisioning)
+	e.rec.pass(ctx)
+	e.putApplied(t, 1)
+	e.rec.pass(ctx)
+	require.Equal(t, StateActive, e.state(t))
+
+	_, err := e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
+		tg.Targets = append(tg.Targets, intentTarget("10.0.1.8", 80))
+		return true, nil
+	})
+	require.NoError(t, err)
+	e.rec.pass(ctx)
+
+	current, _, _ := e.stored(t)
+	assert.Equal(t, uint64(2), current.Generation)
+	assert.Equal(t, StateActive, e.state(t))
+}
+
+// Verifies: ADR-0020:S10
+// The name of an OVN load balancer resolves only while it is active and has a VIP.
+func TestADR0020S10_DNSNameResolvesOnlyWhileActive(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	e.svc.dnsBaseDomain = "spx3.net"
+	e.setState(t, StateProvisioning)
+	e.rec.pass(ctx)
+
+	// Stored intent with a VIP at generation 1, as the VIP step will write it.
+	in, _, _ := e.stored(t)
+	in.Mappings[0].PrivateVIP = "10.0.1.10"
+	data, err := json.Marshal(in)
+	require.NoError(t, err)
+	_, err = e.svc.store.intentKV.Put(ctx, "lb1", data)
+	require.NoError(t, err)
+
+	vm := newTestLB("vmlb12345678", "vmlb")
+	vm.VPCIP = "10.0.0.12"
+	require.NoError(t, e.svc.store.PutLoadBalancer(ctx, vm))
+
+	names := func() map[string][]string {
+		changes, ok := e.svc.DesiredDNSChanges()
+		require.True(t, ok)
+		got := map[string][]string{}
+		for _, c := range changes {
+			if c.Action == dns.ActionUpsertSet {
+				got[c.Name] = c.Values
+			} else {
+				got[c.Name] = []string{c.Value}
+			}
+		}
+		return got
+	}
+	ovnName := "nlb-lb1.us-east-1.elb.spx3.net"
+
+	assert.Equal(t, map[string][]string{vm.DNSName: {"10.0.0.12"}}, names(), "provisioning: no record")
+
+	e.putApplied(t, 1)
+	lb, err := e.svc.store.GetLoadBalancer(ctx, "lb1")
+	require.NoError(t, err)
+	require.NoError(t, e.rec.activate(ctx, lb, 1))
+	require.Equal(t, StateActive, e.state(t))
+	assert.Equal(t, map[string][]string{vm.DNSName: {"10.0.0.12"}, ovnName: {"10.0.1.10"}}, names(), "active: record with the VIP")
+
+	in.Mappings[0].PrivateVIP = ""
+	data, err = json.Marshal(in)
+	require.NoError(t, err)
+	_, err = e.svc.store.intentKV.Put(ctx, "lb1", data)
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{vm.DNSName: {"10.0.0.12"}}, names(), "active with no VIP: no record")
 }

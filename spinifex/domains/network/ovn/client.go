@@ -40,6 +40,9 @@ const ExternalIDPcxID = "spinifex:pcx_id"
 // ExternalIDVPCID stamps a row with the VPC it belongs to.
 const ExternalIDVPCID = "spinifex:vpc_id"
 
+// ExternalIDSubnetID stamps a subnet switch with its subnet.
+const ExternalIDSubnetID = "spinifex:subnet_id"
+
 // ExternalIDNLBID stamps every load balancer row a network load balancer owns
 // with that load balancer's ID.
 const ExternalIDNLBID = "spinifex:nlb_id"

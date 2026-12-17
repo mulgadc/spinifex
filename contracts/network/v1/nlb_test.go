@@ -63,3 +63,24 @@ func TestNLBStickiness_SourceIPNeedsEnabledAndType(t *testing.T) {
 	assert.False(t, networkv1.NLBStickiness{Enabled: false, Type: "source_ip"}.SourceIP())
 	assert.False(t, networkv1.NLBStickiness{Enabled: true, Type: "source_ip_dest_ip"}.SourceIP())
 }
+
+func TestNLBApplied_JSON(t *testing.T) {
+	golden := `{"format_version":1,"load_balancer_id":"abc123","vpc_id":"vpc-1","generation":7}`
+	in := networkv1.NLBApplied{FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: "abc123", VpcID: "vpc-1", Generation: 7}
+
+	marshaled, err := json.Marshal(in)
+	require.NoError(t, err)
+	assert.JSONEq(t, golden, string(marshaled))
+
+	decoded, err := networkv1.DecodeNLBApplied([]byte(golden))
+	require.NoError(t, err)
+	assert.Equal(t, in, decoded)
+	assert.Equal(t, "spinifex-vpc-nlb-applied", networkv1.NLBAppliedBucket)
+}
+
+func TestDecodeNLBApplied_RefusesUnknownVersion(t *testing.T) {
+	_, err := networkv1.DecodeNLBApplied([]byte(`{"format_version":2,"load_balancer_id":"abc123"}`))
+	require.Error(t, err)
+	_, err = networkv1.DecodeNLBApplied([]byte(`{"load_balancer_id":"abc123"}`))
+	require.Error(t, err)
+}

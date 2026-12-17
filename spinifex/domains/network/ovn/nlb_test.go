@@ -3,6 +3,7 @@ package ovn_test
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -304,3 +305,29 @@ func TestApplyNLBIntents_GroupSurvivesTopologyReapply(t *testing.T) {
 }
 
 func netipPrefix(s string) netip.Prefix { return netip.MustParsePrefix(s) }
+
+func TestReadNLBApplied_ReportsOnlyIntentsWhoseRowsMatch(t *testing.T) {
+	cli := nlbVPCSetup(t)
+	ctx := t.Context()
+	in := nlbIntent("nlb-1", 3, nlbMapping("10.0.1.10", nlbListener("tcp", 80, false, "10.0.1.5")))
+
+	got, err := cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+	assert.Empty(t, got, "no rows yet")
+
+	_, err = cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		got, err := cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{in})
+		return err == nil && got["nlb-1"] == 3
+	}, 5*time.Second, 10*time.Millisecond)
+
+	next := nlbIntent("nlb-1", 4, nlbMapping("10.0.1.10", nlbListener("tcp", 80, false, "10.0.1.5")))
+	got, err = cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{next})
+	require.NoError(t, err)
+	assert.Empty(t, got, "rows still carry the older generation")
+
+	owners, err := cli.NLBOwnersByVPC(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{nlbVPC: {"nlb-1"}}, owners)
+}

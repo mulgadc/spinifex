@@ -64,6 +64,9 @@ type Store struct {
 	intentKV  jetstream.KeyValue
 	intentGet leaderGet
 
+	// appliedGet reads the generation vpcd has applied for a load balancer.
+	appliedGet leaderGet
+
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
 	// needs a real sleep past the TTL.
@@ -113,11 +116,15 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 		return nil, fmt.Errorf("failed to create KV bucket %s: %w", networkv1.NLBIntentBucket, err)
 	}
 
+	if _, err := kvstore.GetOrCreateBucket(ctx, js, networkv1.NLBAppliedBucket, 1); err != nil {
+		return nil, fmt.Errorf("failed to create KV bucket %s: %w", networkv1.NLBAppliedBucket, err)
+	}
+
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
 	return &Store{
 		kv: kv, js: js, pointGet: leaderGetOf(js, KVBucketELBv2),
 		intentKV: intentKV, intentGet: leaderGetOf(js, networkv1.NLBIntentBucket),
-		now: time.Now, claimTTL: lbNameClaimTTL,
+		appliedGet: leaderGetOf(js, networkv1.NLBAppliedBucket), now: time.Now, claimTTL: lbNameClaimTTL,
 	}, nil
 }
 

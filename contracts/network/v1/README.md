@@ -59,6 +59,14 @@ balancer ID, and `vpcd` reads it. `format_version` is the first field. A reader
 refuses a version it does not know (`DecodeNLBIntent`). `generation` rises at
 each content change. Every slice in the record is sorted.
 
+## NLB applied record
+
+`NLBApplied` is the generation of an intent that `vpcd` has written to OVN and
+read back. `vpcd` writes one record for each load balancer to the KV bucket
+`spinifex-vpc-nlb-applied`, keyed by the load balancer ID, and ELBv2 reads it.
+`format_version` is the first field. A reader refuses a version it does not
+know (`DecodeNLBApplied`).
+
 ## Compatibility rules
 
 This is the deployed v1 contract. Changes follow N/N-1: a subject, JSON field

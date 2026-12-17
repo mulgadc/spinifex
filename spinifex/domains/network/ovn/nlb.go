@@ -242,7 +242,7 @@ func (c *LiveClient) groupMutation(ls *nbdb.LogicalSwitch, groupUUID string, mut
 // isVPCSubnetSwitch reports whether ls is a subnet switch of the VPC. The
 // shared external switch and the switches of other VPCs are not.
 func isVPCSubnetSwitch(ls *nbdb.LogicalSwitch, vpcID string) bool {
-	return ls.ExternalIDs[ExternalIDVPCID] == vpcID && ls.ExternalIDs["spinifex:subnet_id"] != ""
+	return ls.ExternalIDs[ExternalIDVPCID] == vpcID && ls.ExternalIDs[ExternalIDSubnetID] != ""
 }
 
 func sameNLBRow(cur *nbdb.LoadBalancer, w *nlbRow) bool {
@@ -323,4 +323,67 @@ func buildNLBRows(vpcID string, intents []networkv1.NLBIntent) (map[string]*nlbR
 		return nil, err
 	}
 	return want, nil
+}
+
+// NLBOwnersByVPC lists the network load balancers that own rows in OVN, as the
+// NLB IDs of each VPC.
+func (c *LiveClient) NLBOwnersByVPC(ctx context.Context) (map[string][]string, error) {
+	var rows []nbdb.LoadBalancer
+	if err := c.client.List(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("list load balancers: %w", err)
+	}
+	out := make(map[string][]string)
+	for i := range rows {
+		id, vpc := rows[i].ExternalIDs[ExternalIDNLBID], rows[i].ExternalIDs[ExternalIDVPCID]
+		if id == "" || vpc == "" || slices.Contains(out[vpc], id) {
+			continue
+		}
+		out[vpc] = append(out[vpc], id)
+	}
+	for _, ids := range out {
+		slices.Sort(ids)
+	}
+	return out, nil
+}
+
+// ReadNLBApplied reads the rows of one VPC back from the client cache and
+// returns the generation of each intent whose rows are all present exactly as
+// ApplyNLBIntents builds them, with no other row of that NLB left. An intent
+// that the cache does not yet show is absent from the result.
+func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]uint64, error) {
+	want, err := buildNLBRows(vpcID, intents)
+	if err != nil {
+		return nil, err
+	}
+	var rows []nbdb.LoadBalancer
+	if err := c.client.List(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("list load balancers: %w", err)
+	}
+	byName := make(map[string]*nbdb.LoadBalancer, len(rows))
+	owned := make(map[string][]string) // NLB ID to the names of its rows in this VPC
+	for i := range rows {
+		byName[rows[i].Name] = &rows[i]
+		if id := rows[i].ExternalIDs[ExternalIDNLBID]; id != "" && rows[i].ExternalIDs[ExternalIDVPCID] == vpcID {
+			owned[id] = append(owned[id], rows[i].Name)
+		}
+	}
+	out := make(map[string]uint64, len(intents))
+	for _, in := range intents {
+		ok := true
+		expected := 0
+		for name, w := range want {
+			if w.lbID != in.LoadBalancerID {
+				continue
+			}
+			expected++
+			if cur := byName[name]; cur == nil || !sameNLBRow(cur, w) {
+				ok = false
+				break
+			}
+		}
+		if ok && len(owned[in.LoadBalancerID]) == expected {
+			out[in.LoadBalancerID] = in.Generation
+		}
+	}
+	return out, nil
 }

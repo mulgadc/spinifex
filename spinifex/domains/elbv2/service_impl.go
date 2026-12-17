@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	acmdomain "github.com/mulgadc/spinifex/spinifex/domains/acm"
 	"github.com/mulgadc/spinifex/spinifex/domains/dns"
@@ -1823,6 +1824,14 @@ func (s *ELBv2ServiceImpl) DesiredDNSChanges() (changes []dns.Change, ok bool) {
 		return nil, false
 	}
 	for _, lb := range lbs {
+		if lb.Realization == RealizationOVN {
+			ch, ok := s.ovnDNSChanges(lb)
+			if !ok {
+				return nil, false
+			}
+			changes = append(changes, ch...)
+			continue
+		}
 		if (lb.State != StateProvisioning && lb.State != StateActive) ||
 			lb.DNSName == "" || lbFrontendIP(lb) == "" {
 			continue
@@ -1832,6 +1841,37 @@ func (s *ELBv2ServiceImpl) DesiredDNSChanges() (changes []dns.Change, ok bool) {
 		)...)
 	}
 	return changes, true
+}
+
+// ovnDNSChanges returns the record of an OVN-realized load balancer. The name
+// resolves only while the load balancer is active and then to the private VIP
+// of each mapping. ok is false when the stored intent cannot be read, so the
+// caller does not prune on a partial view.
+func (s *ELBv2ServiceImpl) ovnDNSChanges(lb *LoadBalancerRecord) (changes []dns.Change, ok bool) {
+	if lb.State != StateActive || lb.DNSName == "" {
+		return nil, true
+	}
+	entry, err := s.store.intentGet(s.ctx, lb.LoadBalancerID)
+	if err != nil {
+		return nil, errors.Is(err, jetstream.ErrKeyNotFound)
+	}
+	intent, err := networkv1.DecodeNLBIntent(entry.Value())
+	if err != nil {
+		return nil, false
+	}
+	var vips []string
+	for _, m := range intent.Mappings {
+		if m.PrivateVIP != "" {
+			vips = append(vips, m.PrivateVIP)
+		}
+	}
+	if len(vips) == 0 || s.dnsBaseDomain == "" {
+		return nil, true
+	}
+	slices.Sort(vips)
+	return []dns.Change{{
+		Action: dns.ActionUpsertSet, Zone: s.dnsBaseDomain, Name: lb.DNSName, Type: "A", Values: slices.Compact(vips),
+	}}, true
 }
 
 // launchLBVMAsync runs provisionLBDataPlane on the background goroutine spawned

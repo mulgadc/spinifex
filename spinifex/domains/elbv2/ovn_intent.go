@@ -341,16 +341,61 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err != nil {
 		return err
 	}
-	return r.store(ctx, intent)
+	gen, err := r.store(ctx, intent)
+	if err != nil || gen == 0 {
+		return err
+	}
+	return r.activate(ctx, lb, gen)
+}
+
+// activate sets a provisioning load balancer active once vpcd has applied the
+// current intent generation. An active load balancer stays active when a later
+// generation is still being applied.
+func (r *nlbIntentReconciler) activate(ctx context.Context, lb *LoadBalancerRecord, gen uint64) error {
+	if lb.State != StateProvisioning {
+		return nil
+	}
+	st := r.svc.store
+	entry, err := st.appliedGet(ctx, lb.LoadBalancerID)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read applied generation: %w", err)
+	}
+	applied, err := networkv1.DecodeNLBApplied(entry.Value())
+	if err != nil {
+		return fmt.Errorf("stored applied record: %w", err)
+	}
+	if applied.Generation != gen || applied.VpcID != lb.VpcId {
+		return nil
+	}
+	if err := r.confirm(ctx); err != nil {
+		return fmt.Errorf("leadership not confirmed: %w", err)
+	}
+	_, err = st.UpdateLoadBalancer(ctx, lb.LoadBalancerID, func(cur *LoadBalancerRecord) (bool, error) {
+		if cur.State != StateProvisioning || cur.Realization != RealizationOVN {
+			return false, nil
+		}
+		cur.State = StateActive
+		cur.StateReason = ""
+		return true, nil
+	})
+	if err != nil {
+		return fmt.Errorf("set load balancer active: %w", err)
+	}
+	slog.InfoContext(ctx, "ELBv2 NLB active", "lbId", lb.LoadBalancerID, "generation", gen)
+	return nil
 }
 
 // store writes intent when its content differs from the stored record, with the
-// generation one above it. A lost race is left to the next pass.
-func (r *nlbIntentReconciler) store(ctx context.Context, intent networkv1.NLBIntent) error {
+// generation one above it, and returns the stored generation. It returns zero
+// after a lost race, which the next pass settles.
+func (r *nlbIntentReconciler) store(ctx context.Context, intent networkv1.NLBIntent) (uint64, error) {
 	st := r.svc.store
 	key := intent.LoadBalancerID
 	if !validLiteralKVKey(key) {
-		return fmt.Errorf("load balancer ID %q is not a KV key", key)
+		return 0, fmt.Errorf("load balancer ID %q is not a KV key", key)
 	}
 	var rev uint64
 	var prev networkv1.NLBIntent
@@ -358,32 +403,32 @@ func (r *nlbIntentReconciler) store(ctx context.Context, intent networkv1.NLBInt
 	switch {
 	case err == nil:
 		if prev, err = networkv1.DecodeNLBIntent(entry.Value()); err != nil {
-			return fmt.Errorf("stored intent: %w", err)
+			return 0, fmt.Errorf("stored intent: %w", err)
 		}
 		rev = entry.Revision()
 	case !errors.Is(err, jetstream.ErrKeyNotFound):
-		return fmt.Errorf("read stored intent: %w", err)
+		return 0, fmt.Errorf("read stored intent: %w", err)
 	}
 
 	want, err := json.Marshal(intent)
 	if err != nil {
-		return fmt.Errorf("encode intent: %w", err)
+		return 0, fmt.Errorf("encode intent: %w", err)
 	}
 	had := prev.Generation
 	prev.Generation = 0
 	if rev != 0 {
 		if have, err := json.Marshal(prev); err == nil && bytes.Equal(have, want) {
-			return nil
+			return had, nil
 		}
 	}
 
 	intent.Generation = had + 1
 	if err := r.confirm(ctx); err != nil {
-		return fmt.Errorf("leadership not confirmed: %w", err)
+		return 0, fmt.Errorf("leadership not confirmed: %w", err)
 	}
 	data, err := json.Marshal(intent)
 	if err != nil {
-		return fmt.Errorf("encode intent: %w", err)
+		return 0, fmt.Errorf("encode intent: %w", err)
 	}
 	if rev == 0 {
 		_, err = st.intentKV.Create(ctx, key, data)
@@ -392,11 +437,11 @@ func (r *nlbIntentReconciler) store(ctx context.Context, intent networkv1.NLBInt
 	}
 	if definiteKVConflict(err) {
 		slog.DebugContext(ctx, "ELBv2 NLB intent write lost a race; retry next pass", "lbId", key)
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return fmt.Errorf("write intent: %w", err)
+		return 0, fmt.Errorf("write intent: %w", err)
 	}
 	slog.InfoContext(ctx, "ELBv2 NLB intent written", "lbId", key, "generation", intent.Generation)
-	return nil
+	return intent.Generation, nil
 }

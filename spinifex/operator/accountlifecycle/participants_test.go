@@ -502,7 +502,7 @@ func TestClusterEngineBindsTheRecordUnlessTheCallerComposes(t *testing.T) {
 
 	ps, err := ComposeParticipants(nc, []accountlifecyclev1.Declaration{testDeclaration()})
 	require.NoError(t, err)
-	engine, err = NewClusterEngine(t.Context(), nc, testClusterNodes(), svc, newFakeBuckets(), &stubCleaner{}, WithParticipants(ps))
+	engine, err = NewClusterEngine(t.Context(), nc, testClusterNodes(), svc, newFakeBuckets(), &stubCleaner{}, withParticipants(ps))
 	require.NoError(t, err)
 	require.Len(t, engine.Participants, 1)
 	assert.Equal(t, "fixture", engine.Participants[0].Declaration.Name)
@@ -751,4 +751,9 @@ func TestParticipantReadStartsNoCallWhenCancelled(t *testing.T) {
 	assert.False(t, res.Clean)
 	assert.Equal(t, "cancelled", res.Reason)
 	assert.Zero(t, p.inventories)
+}
+
+// withParticipants binds the given participants in place of the composed ones.
+func withParticipants(participants []Participant) ClusterOption {
+	return func(e *Engine) { e.Participants = participants }
 }

@@ -72,14 +72,6 @@ func ComposeParticipants(nc *nats.Conn, decls []accountlifecyclev1.Declaration) 
 	return out, nil
 }
 
-// WithParticipants binds composed participants to the engine. An engine
-// without this option runs no participant phase.
-func WithParticipants(participants []Participant) ClusterOption {
-	return func(e *Engine) {
-		e.Participants = participants
-	}
-}
-
 func checkDeclaration(d accountlifecyclev1.Declaration) error {
 	switch {
 	case !accountlifecyclev1.ValidParticipantName(d.Name):

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
+	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 )
 
@@ -338,6 +340,38 @@ func TestMigrationSignedDispatchRefusesWhileTheRecordIsIncomplete(t *testing.T) 
 	c.serve(t, migrationv1.RoleGateway, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-2")
+	c.assertRefusedAtGate(t, 0)
+}
+
+// With real cleanup processes on every roster node and an enabled gateway
+// whose owner wiring and seal are installed, every responder is ready, and a
+// signed CreateConnection is still refused while the checked-in record fails.
+func TestMigrationRecordGapRefusesWithEveryRealResponderReady(t *testing.T) {
+	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
+	c := newMigrationClusterWith(t, nil)
+	gate := c.deps.Connections.(*connect.Service).Admissions
+	c.deps.Jobs = &run.Service{Admissions: gate}
+	js, err := jetstream.New(c.nc)
+	require.NoError(t, err)
+	yes := func() bool { return true }
+	for _, p := range []struct{ role, node string }{
+		{migrationv1.RoleGateway, "node-1"}, {migrationv1.RoleDaemon, "node-1"}, {migrationv1.RoleDaemon, "node-2"},
+	} {
+		cl, err := migrationcleanup.Start(t.Context(), migrationcleanup.Config{NC: c.nc, JS: js, Role: p.role, Node: p.node,
+			Roster: migrationTestRoster, Objects: objectstore.NewMemoryObjectStore(), Bucket: "platform", WorkDir: t.TempDir()})
+		require.NoError(t, err)
+		t.Cleanup(cl.Stop)
+		started := func() *migrationcleanup.Cleanup { return cl }
+		wiring := migrationcleanup.Wiring(started, true, yes, yes)
+		if p.role == migrationv1.RoleGateway {
+			wiring = migrationGatewayWiring(true, c.deps, started)
+		}
+		sub, err := capability.Serve(c.nc, p.role, p.node, wiring.For(p.role))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sub.Unsubscribe() })
+	}
+	require.NoError(t, c.nc.Flush())
+	require.True(t, capability.NewProbe(c.nc, migrationTestRoster).Check(t.Context(), "").Ready, "every responder is ready")
 	c.assertRefusedAtGate(t, 0)
 }
 

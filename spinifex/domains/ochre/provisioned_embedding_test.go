@@ -100,7 +100,6 @@ func TestProvisionedModelThroughput_TenantEmbeddingGroupUnchanged(t *testing.T) 
 
 			stub.setState(ptCallerAccount, modelID, string(StateReady))
 			require.NoError(t, deleteCommitment(store, ptCallerAccount, *out.ProvisionedModelArn))
-			assert.Empty(t, stub.deleteCalls(), "a tenant commitment leaves its endpoint")
 		})
 	}
 }
@@ -121,7 +120,6 @@ func TestDeleteProvisionedModelThroughput_LegacySystemRemovesRecordOnly(t *testi
 
 				require.NoError(t, deleteCommitment(store, systemAccount, id))
 				assert.False(t, commitmentExists(t, store, systemAccount, id))
-				assert.Empty(t, stub.deleteCalls(), "the endpoint is never deleted from here")
 				assert.Equal(t, string(state), stub.stateOf(systemAccount, modelID))
 			})
 		}

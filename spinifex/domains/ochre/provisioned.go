@@ -19,7 +19,7 @@ import (
 
 // EndpointProvisioner is the narrow surface the provisioned-throughput ops
 // need from the daemon's endpoint lifecycle (ochre.EndpointService):
-// launch a pinned endpoint, read its state, and tear it down. It is declared
+// launch a pinned endpoint and read its state. It is declared
 // here with primitive-typed methods rather than that package's input/output
 // structs because domains/ochre already imports this package
 // (LookupServingSpec), so importing it back here would cycle. See
@@ -32,9 +32,6 @@ type EndpointProvisioner interface {
 	// one of the endpointState* constants below, mirroring
 	// ochre.EndpointState's string values.
 	EndpointState(ctx context.Context, accountID, modelID string) (state string, err error)
-	// DeletePinned tears down (accountID, modelID)'s pinned endpoint.
-	// Idempotent: an already-absent endpoint is a success.
-	DeletePinned(ctx context.Context, accountID, modelID string) error
 }
 
 // Endpoint state strings EndpointProvisioner.EndpointState returns, mirroring
@@ -163,7 +160,7 @@ func committedModelUnits(ctx context.Context, store *ProvisionedStore, servingAc
 
 // deriveStatus reports the AWS-shaped status for (accountID, modelID)'s
 // pinned endpoint. Anything other than STARTING/READY — including an absent
-// endpoint, DRAINING (only ever transient during this package's own Delete),
+// endpoint, DRAINING (only ever transient during an endpoint teardown),
 // or a launch that reverted to ABSENT on failure — reads as Failed: there is
 // no persisted FAILED state in the daemon's own state machine to distinguish
 // "never launched" from "launch failed", and both are equally not-serving.

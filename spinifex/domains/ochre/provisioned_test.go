@@ -21,7 +21,6 @@ type stubEndpointProvisioner struct {
 	mu sync.Mutex
 
 	ensured []provisionerCall
-	deleted []provisionerCall
 
 	// state maps "accountID/modelID" to the endpoint state EndpointState
 	// reports; an absent entry reports "" (ABSENT), matching
@@ -29,7 +28,6 @@ type stubEndpointProvisioner struct {
 	state map[string]string
 
 	ensureErr error
-	deleteErr error
 }
 
 type provisionerCall struct {
@@ -76,27 +74,10 @@ func (s *stubEndpointProvisioner) stateOf(accountID, modelID string) string {
 	return s.state[provisionerStateKey(accountID, modelID)]
 }
 
-func (s *stubEndpointProvisioner) DeletePinned(_ context.Context, accountID, modelID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.deleted = append(s.deleted, provisionerCall{accountID: accountID, modelID: modelID})
-	if s.deleteErr != nil {
-		return s.deleteErr
-	}
-	delete(s.state, provisionerStateKey(accountID, modelID))
-	return nil
-}
-
 func (s *stubEndpointProvisioner) ensureCalls() []provisionerCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]provisionerCall(nil), s.ensured...)
-}
-
-func (s *stubEndpointProvisioner) deleteCalls() []provisionerCall {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]provisionerCall(nil), s.deleted...)
 }
 
 var _ EndpointProvisioner = (*stubEndpointProvisioner)(nil)
@@ -333,7 +314,6 @@ func TestDeleteProvisionedModelThroughput_RemovesRecordOnly(t *testing.T) {
 		&bedrock.DeleteProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})
 	require.NoError(t, err)
 
-	assert.Empty(t, stub.deleteCalls(), "the endpoint is never deleted from here")
 
 	_, err = GetProvisionedModelThroughput(ctx, ptCallerAccount, store,
 		&bedrock.GetProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})
@@ -352,7 +332,6 @@ func TestDeleteProvisionedModelThroughput_AbsentIsNoop(t *testing.T) {
 	_, err := DeleteProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
 		&bedrock.DeleteProvisionedModelThroughputInput{ProvisionedModelId: aws.String("never-created")})
 	require.NoError(t, err)
-	assert.Empty(t, stub.deleteCalls(), "an absent record must never reach the endpoint lifecycle")
 }
 
 // TestCommittedModelUnits_RejectsAnUndecodableRecord asserts a corrupt record
@@ -422,7 +401,6 @@ func TestDeleteProvisionedModelThroughput_KeptStartingEndpointLeftInPlace(t *tes
 	parsed, err := ParseProvisionedModelARN(aws.StringValue(out.ProvisionedModelArn), ptTestRegion, ptCallerAccount)
 	require.NoError(t, err)
 	assert.False(t, commitmentExists(t, store, ptCallerAccount, parsed.ID), "the commitment record is gone")
-	assert.Empty(t, stub.deleteCalls(), "the endpoint is never deleted from here")
 	assert.Equal(t, endpointStateStarting, stub.stateOf(ptCallerAccount, selfHostTestModel), "the endpoint record stays")
 }
 
@@ -441,7 +419,6 @@ func TestDeleteProvisionedModelThroughput_SharedReadyEndpointKept(t *testing.T) 
 	stub.setState(ptCallerAccount, selfHostTestModel, string(StateReady))
 
 	require.NoError(t, deleteCommitment(store, ptCallerAccount, aws.StringValue(first.ProvisionedModelArn)))
-	assert.Empty(t, stub.deleteCalls(), "the shared endpoint is never deleted from here")
 	assert.Equal(t, string(StateReady), stub.stateOf(ptCallerAccount, selfHostTestModel))
 	parsed, err := ParseProvisionedModelARN(aws.StringValue(second.ProvisionedModelArn), ptTestRegion, ptCallerAccount)
 	require.NoError(t, err)

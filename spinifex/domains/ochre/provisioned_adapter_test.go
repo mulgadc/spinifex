@@ -111,14 +111,3 @@ func TestProvisionedEndpointAdapter_EndpointState_MapsRecordState(t *testing.T) 
 		})
 	}
 }
-
-func TestProvisionedEndpointAdapter_DeletePinned_ScopesAccount(t *testing.T) {
-	svc := &recordingEndpointService{}
-	adapter := NewProvisionedEndpointAdapter(svc)
-
-	require.NoError(t, adapter.DeletePinned(context.Background(), adapterTestAccount, adapterTestModel))
-
-	require.NotNil(t, svc.lastDelete)
-	assert.Equal(t, adapterTestModel, svc.lastDelete.ModelID)
-	assert.Equal(t, adapterTestAccount, svc.lastDelete.AccountID)
-}

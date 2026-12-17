@@ -85,6 +85,10 @@ func (t *task) retain(i int, format string, args ...any) error {
 	return fmt.Errorf("volume %s is retained: %s", t.vol(i).SourceVolumeID, reason)
 }
 
+// CloseRecordTimeout bounds the write that records a confirmed export close.
+// A daemon stop waits for it, so the daemon stop budget includes it.
+const CloseRecordTimeout = 10 * time.Second
+
 // clearExportOpen records the confirmed close of the holder's own export. A
 // delete request that came during the close does not stop it. A close that is
 // not recorded retains the volume with its export open.
@@ -92,7 +96,7 @@ func (t *task) clearExportOpen(i int) error {
 	src, target := t.vol(i).SourceVolumeID, t.vol(i).TargetVolumeID
 	err := func() error {
 		// A daemon stop must not lose a close the node confirmed.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.base), time.Minute)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.base), CloseRecordTimeout)
 		defer cancel()
 		t.wmu.Lock()
 		defer t.wmu.Unlock()

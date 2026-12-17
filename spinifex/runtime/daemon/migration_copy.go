@@ -41,9 +41,12 @@ const (
 	// migrationCopyStartBackoff is how long the start-up waits before it builds the executor again.
 	migrationCopyStartBackoff = 10 * time.Second
 	migrationExportTimeout    = 30 * time.Second
-	// migrationCopyExitWait bounds how long shutdown waits for the copy
-	// executor to record its exit before the NATS connection closes.
-	migrationCopyExitWait = 20 * time.Second
+	// migrationCopyExitRecord bounds the write of the copy executor's exit.
+	migrationCopyExitRecord = 10 * time.Second
+	// migrationCopyExitWait bounds how long shutdown waits for the copy executor
+	// to close its last export, record the close and record its exit. The
+	// daemon unit's TimeoutStopSec must be longer.
+	migrationCopyExitWait = migrationExportTimeout + run.CloseRecordTimeout + migrationCopyExitRecord + 5*time.Second
 )
 
 // startMigrationCopy runs the migration copy executor in the background when
@@ -136,7 +139,7 @@ func exitCopy(ex *run.Executor) {
 		return
 	}
 	cache := copyCache(ex)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationCopyExitRecord)
 	defer cancel()
 	if err := gate.Exit(ctx, func() {
 		if cache != nil {

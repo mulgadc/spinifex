@@ -4,6 +4,7 @@ import (
 	"context"
 	encodingxml "encoding/xml"
 	"errors"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
@@ -12,26 +13,13 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// DescribeListenerAttributesInput is the ELBv2 DescribeListenerAttributes request, defined
-// locally because aws-sdk-go v1's elbv2 package has no such shape.
-type DescribeListenerAttributesInput struct {
-	_           struct{} `type:"structure"`
-	ListenerArn *string  `type:"string"`
-}
-
-// ListenerAttribute is one Key/Value listener attribute in the ELBv2 Query wire format.
-type ListenerAttribute struct {
-	_     struct{} `type:"structure"`
-	Key   *string  `type:"string" xml:"Key"`
-	Value *string  `type:"string" xml:"Value"`
-}
-
-// DescribeListenerAttributesOutput is the ELBv2 DescribeListenerAttributes response, encoded as
-// an Attributes member list.
-type DescribeListenerAttributesOutput struct {
-	_          struct{}            `type:"structure"`
-	Attributes []ListenerAttribute `locationName:"Attributes" locationNameList:"member" type:"list"`
-}
+// The listener attribute shapes live in the domain, because aws-sdk-go v1's
+// elbv2 package has none.
+type (
+	DescribeListenerAttributesInput  = elbv2domain.DescribeListenerAttributesInput
+	DescribeListenerAttributesOutput = elbv2domain.DescribeListenerAttributesOutput
+	ListenerAttribute                = elbv2domain.ListenerAttribute
+)
 
 // ValidateDescribeListenerAttributesInput rejects a nil input with InvalidParameterValue and a
 // missing ListenerArn with MissingParameter.
@@ -45,16 +33,26 @@ func ValidateDescribeListenerAttributesInput(input *DescribeListenerAttributesIn
 	return nil
 }
 
-// tcpIdleTimeoutDefault is the AWS default tcp.idle_timeout.seconds of a TCP listener.
-const tcpIdleTimeoutDefault = "350"
+// isGatewayListenerArn reports a gateway listener. Only those exist at the
+// level where every daemon serves the listener attribute subjects.
+func isGatewayListenerArn(arn string) bool {
+	return strings.Contains(arn, ":listener/gwy/")
+}
 
-// DescribeListenerAttributes looks the listener up and returns its protocol's
-// defaults; listener attributes are not persisted, so no stored value overrides them.
+// DescribeListenerAttributes returns a gateway listener's stored attributes.
+// For other listeners it returns the protocol's defaults, which are not stored.
 func DescribeListenerAttributes(ctx context.Context, input *DescribeListenerAttributesInput, natsConn *nats.Conn, accountID string) (DescribeListenerAttributesOutput, error) {
 	if err := ValidateDescribeListenerAttributesInput(input); err != nil {
 		return DescribeListenerAttributesOutput{}, err
 	}
 	svc := elbv2domain.NewNATSELBv2Service(natsConn)
+	if isGatewayListenerArn(*input.ListenerArn) {
+		out, err := svc.DescribeListenerAttributes(ctx, input, accountID)
+		if err != nil {
+			return DescribeListenerAttributesOutput{}, err
+		}
+		return *out, nil
+	}
 	result, err := svc.DescribeListeners(ctx, &elbv2.DescribeListenersInput{ListenerArns: []*string{input.ListenerArn}}, accountID)
 	if err != nil {
 		return DescribeListenerAttributesOutput{}, err
@@ -64,7 +62,7 @@ func DescribeListenerAttributes(ctx context.Context, input *DescribeListenerAttr
 	}
 	attrs := []ListenerAttribute{}
 	if aws.StringValue(result.Listeners[0].Protocol) == elbv2.ProtocolEnumTcp {
-		attrs = append(attrs, ListenerAttribute{Key: aws.String("tcp.idle_timeout.seconds"), Value: aws.String(tcpIdleTimeoutDefault)})
+		attrs = append(attrs, ListenerAttribute{Key: aws.String("tcp.idle_timeout.seconds"), Value: aws.String(elbv2domain.ListenerIdleTimeoutDefault)})
 	}
 	return DescribeListenerAttributesOutput{Attributes: attrs}, nil
 }

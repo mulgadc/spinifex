@@ -172,6 +172,10 @@ var burstableSizes = []instanceSize{
 	{"2xlarge", 8, 32},
 }
 
+// currentBurstableSizes adds pico, a Spinifex-only 1 vCPU size, to the
+// burstable sizes for t3, t3a and t4g. t2 does not get it.
+var currentBurstableSizes = append([]instanceSize{{"pico", 1, 0.5}}, burstableSizes...)
+
 var gpSizes = []instanceSize{
 	{"large", 2, 8},
 	{"xlarge", 4, 16},
@@ -422,9 +426,9 @@ var systemSizes = []instanceSize{
 var instanceFamilyDefs = []instanceFamilyDef{
 	// Burstable
 	{name: "t2", sizes: burstableSizes, currentGen: false},
-	{name: "t3", sizes: burstableSizes, currentGen: true},
-	{name: "t3a", sizes: burstableSizes, currentGen: true},
-	{name: "t4g", sizes: burstableSizes, currentGen: true},
+	{name: "t3", sizes: currentBurstableSizes, currentGen: true},
+	{name: "t3a", sizes: currentBurstableSizes, currentGen: true},
+	{name: "t4g", sizes: currentBurstableSizes, currentGen: true},
 
 	// General Purpose (1:4 vCPU:memory)
 	{name: "m4", sizes: gpSizesSmall, currentGen: false},

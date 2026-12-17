@@ -83,3 +83,31 @@ func TestLoadIntentFromKV_InterfaceRoutes(t *testing.T) {
 		t.Errorf("interface routes = %+v, want one on subnet-a to eni-appl", intent.ENIRoutes)
 	}
 }
+
+// An internet gateway association is a usable record: its table's subnet-CIDR
+// routes load as edge routes, and intent stays complete.
+func TestLoadIntentFromKV_EdgeTable(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
+		testAcct + ".vpc-a": mustJSON(t, ec2vpc.VPCRecord{VpcId: "vpc-a", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a"}),
+	})
+	testutil.SeedKV(t, js, ec2vpc.KVBucketSubnets, map[string][]byte{
+		testAcct + ".subnet-a": mustJSON(t, ec2vpc.SubnetRecord{SubnetId: "subnet-a", VpcId: "vpc-a", CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a"}),
+	})
+	testutil.SeedKV(t, js, ec2routetable.KVBucketRouteTables, map[string][]byte{
+		testAcct + ".rtb-main": mustJSON(t, ec2routetable.RouteTableRecord{RouteTableId: "rtb-main", VpcId: "vpc-a", IsMain: true}),
+		testAcct + ".rtb-edge": mustJSON(t, ec2routetable.RouteTableRecord{
+			RouteTableId: "rtb-edge", VpcId: "vpc-a",
+			Associations: []ec2routetable.AssociationRecord{{AssociationId: "rtbassoc-1", GatewayId: "igw-a"}},
+			Routes:       []ec2routetable.RouteRecord{{DestinationCidrBlock: "10.0.1.0/24", VpcEndpointId: "vpce-1"}},
+		}),
+	})
+	intent, err := LoadIntentFromKV(context.Background(), js, "us-east-1a")
+	if err != nil || intent.TopologyIncomplete != nil {
+		t.Fatalf("LoadIntentFromKV = %v, incomplete %v", err, intent.TopologyIncomplete)
+	}
+	if len(intent.ENIRoutes) != 1 || !intent.ENIRoutes[0].Edge || intent.ENIRoutes[0].SubnetID != "" || intent.ENIRoutes[0].EndpointID != "vpce-1" {
+		t.Errorf("interface routes = %+v, want one edge route to vpce-1", intent.ENIRoutes)
+	}
+}

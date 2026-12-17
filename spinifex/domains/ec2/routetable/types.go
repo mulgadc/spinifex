@@ -30,6 +30,8 @@ type RouteRecord struct {
 	TransitGatewayId string `json:"transit_gateway_id,omitempty"`
 	// Nor for a route to a network interface.
 	NetworkInterfaceId string `json:"network_interface_id,omitempty"`
+	// Nor for a route to a gateway load balancer endpoint.
+	VpcEndpointId string `json:"vpc_endpoint_id,omitempty"`
 	// Set only on a derived VPC endpoint route, which is never stored.
 	DestinationPrefixListId string `json:"destination_prefix_list_id,omitempty"`
 	State                   string `json:"state"`  // "active", "blackhole"
@@ -44,4 +46,6 @@ type AssociationRecord struct {
 	AssociationId string `json:"association_id"`
 	SubnetId      string `json:"subnet_id,omitempty"` // empty for main table VPC association
 	Main          bool   `json:"main"`
+	// GatewayId is set, and SubnetId empty, for an internet gateway (edge) association.
+	GatewayId string `json:"gateway_id,omitempty"`
 }

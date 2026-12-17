@@ -68,6 +68,7 @@ import (
 	ec2volume "github.com/mulgadc/spinifex/spinifex/domains/ec2/volume"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	ec2vpcendpoint "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpointservice"
 	ec2vpcpeering "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcpeering"
 	"github.com/mulgadc/spinifex/spinifex/domains/ecr"
 	ecsdomain "github.com/mulgadc/spinifex/spinifex/domains/ecs"
@@ -228,6 +229,7 @@ type Daemon struct {
 	natGatewayService  *ec2natgw.NatGatewayServiceImpl
 	vpcPeeringService  *ec2vpcpeering.ServiceImpl
 	vpcEndpointService *ec2vpcendpoint.ServiceImpl
+	endpointSvcService *vpcendpointservice.ServiceImpl
 	tgwService         *ec2tgw.ServiceImpl
 	prefixListService  *ec2prefixlist.ServiceImpl
 	externalIPAM       *ec2vpc.ExternalIPAM
@@ -1057,11 +1059,20 @@ func (d *Daemon) subscribeAll() error {
 		{"ec2.DeleteVpcPeeringConnection", handleNATSRequest(d.node, d.vpcPeeringService.DeleteVpcPeeringConnection), "spinifex-workers"},
 		{"ec2.DescribeVpcPeeringConnections", handleNATSRequest(d.node, d.vpcPeeringService.DescribeVpcPeeringConnections), "spinifex-workers"},
 		{"ec2.ModifyVpcPeeringConnectionOptions", handleNATSRequest(d.node, d.vpcPeeringService.ModifyVpcPeeringConnectionOptions), "spinifex-workers"},
-		{"ec2.CreateVpcEndpoint", handleNATSRequest(d.node, d.vpcEndpointService.CreateVpcEndpoint), "spinifex-workers"},
+		{"ec2.CreateVpcEndpoint", handleNATSRequestWithPrincipal(d.node, ec2vpcendpoint.WithCallerHeader(d.vpcEndpointService.CreateVpcEndpoint)), "spinifex-workers"},
 		{"ec2.ModifyVpcEndpoint", handleNATSRequest(d.node, d.vpcEndpointService.ModifyVpcEndpoint), "spinifex-workers"},
 		{"ec2.DeleteVpcEndpoints", handleNATSRequest(d.node, d.vpcEndpointService.DeleteVpcEndpoints), "spinifex-workers"},
 		{"ec2.DescribeVpcEndpoints", handleNATSRequest(d.node, d.vpcEndpointService.DescribeVpcEndpoints), "spinifex-workers"},
-		{"ec2.DescribeVpcEndpointServices", handleNATSRequest(d.node, d.vpcEndpointService.DescribeVpcEndpointServices), "spinifex-workers"},
+		{"ec2.DescribeVpcEndpointServices", handleNATSRequestWithPrincipal(d.node, ec2vpcendpoint.WithCallerHeader(d.vpcEndpointService.DescribeVpcEndpointServices)), "spinifex-workers"},
+		{"ec2.CreateVpcEndpointServiceConfiguration", handleNATSRequest(d.node, d.endpointSvcService.CreateVpcEndpointServiceConfiguration), "spinifex-workers"},
+		{"ec2.DescribeVpcEndpointServiceConfigurations", handleNATSRequest(d.node, d.endpointSvcService.DescribeVpcEndpointServiceConfigurations), "spinifex-workers"},
+		{"ec2.ModifyVpcEndpointServiceConfiguration", handleNATSRequest(d.node, d.endpointSvcService.ModifyVpcEndpointServiceConfiguration), "spinifex-workers"},
+		{"ec2.DeleteVpcEndpointServiceConfigurations", handleNATSRequest(d.node, d.endpointSvcService.DeleteVpcEndpointServiceConfigurations), "spinifex-workers"},
+		{"ec2.DescribeVpcEndpointServicePermissions", handleNATSRequest(d.node, d.endpointSvcService.DescribeVpcEndpointServicePermissions), "spinifex-workers"},
+		{"ec2.ModifyVpcEndpointServicePermissions", handleNATSRequest(d.node, d.endpointSvcService.ModifyVpcEndpointServicePermissions), "spinifex-workers"},
+		{"ec2.AcceptVpcEndpointConnections", handleNATSRequest(d.node, d.endpointSvcService.AcceptVpcEndpointConnections), "spinifex-workers"},
+		{"ec2.RejectVpcEndpointConnections", handleNATSRequest(d.node, d.endpointSvcService.RejectVpcEndpointConnections), "spinifex-workers"},
+		{"ec2.DescribeVpcEndpointConnections", handleNATSRequest(d.node, d.endpointSvcService.DescribeVpcEndpointConnections), "spinifex-workers"},
 		{"ec2.CreateTransitGateway", handleNATSRequest(d.node, d.tgwService.CreateTransitGateway), "spinifex-workers"},
 		{"ec2.DeleteTransitGateway", handleNATSRequest(d.node, d.tgwService.DeleteTransitGateway), "spinifex-workers"},
 		{"ec2.DescribeTransitGateways", handleNATSRequest(d.node, d.tgwService.DescribeTransitGateways), "spinifex-workers"},
@@ -1202,6 +1213,8 @@ func (d *Daemon) subscribeAll() error {
 			natsSub{"elbv2.DescribeTargetGroupAttributes", handleNATSRequest(d.node, d.elbv2Service.DescribeTargetGroupAttributes), "spinifex-workers"},
 			natsSub{"elbv2.ModifyLoadBalancerAttributes", handleNATSRequest(d.node, d.elbv2Service.ModifyLoadBalancerAttributes), "spinifex-workers"},
 			natsSub{"elbv2.DescribeLoadBalancerAttributes", handleNATSRequest(d.node, d.elbv2Service.DescribeLoadBalancerAttributes), "spinifex-workers"},
+			natsSub{"elbv2.ModifyListenerAttributes", handleNATSRequest(d.node, d.elbv2Service.ModifyListenerAttributes), "spinifex-workers"},
+			natsSub{"elbv2.DescribeListenerAttributes", handleNATSRequest(d.node, d.elbv2Service.DescribeListenerAttributes), "spinifex-workers"},
 			natsSub{"elbv2.SetSecurityGroups", handleNATSRequest(d.node, d.elbv2Service.SetSecurityGroups), "spinifex-workers"},
 			natsSub{"elbv2.SetIpAddressType", handleNATSRequest(d.node, d.elbv2Service.SetIpAddressType), "spinifex-workers"},
 			natsSub{"elbv2.SetSubnets", handleNATSRequest(d.node, d.elbv2Service.SetSubnets), "spinifex-workers"},
@@ -2059,6 +2072,8 @@ func (d *Daemon) assertNoClusterServicesInitialised() error {
 		return errors.New("d.vpcPeeringService must be nil before startCluster")
 	case d.vpcEndpointService != nil:
 		return errors.New("d.vpcEndpointService must be nil before startCluster")
+	case d.endpointSvcService != nil:
+		return errors.New("d.endpointSvcService must be nil before startCluster")
 	case d.tgwService != nil:
 		return errors.New("d.tgwService must be nil before startCluster")
 	case d.prefixListService != nil:
@@ -2317,6 +2332,17 @@ func (d *Daemon) startCluster() error {
 	d.routeTableService.SetEndpointLookup(d.vpcEndpointService.Store)
 	d.vpcService.SetDependencyCheck("vpc-endpoint", d.vpcEndpointService.VpcBlocksDeletion)
 
+	d.endpointSvcService, err = initServiceWithRetry(d.runCtx(), "VPC endpoint service configurations", func() (*vpcendpointservice.ServiceImpl, error) {
+		return vpcendpointservice.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize VPC endpoint service configurations: %w", err)
+	}
+	d.endpointSvcService.SetActivation(vpcendpointservice.Admission(gatewayLBAdmission(d.featureGate)), gatewayLBOffered(d.featureGate))
+	d.vpcEndpointService.SetGatewayLoadBalancerEndpoints(ec2vpcendpoint.Admission(gatewayLBAdmission(d.featureGate)),
+		d.endpointSvcService, d.vpcService, d.routeTableService)
+	d.routeTableService.SetEndpointRoutes(d.vpcEndpointService, ec2routetable.Admission(gatewayLBAdmission(d.featureGate)))
+
 	d.tgwService, err = initServiceWithRetry(d.runCtx(), "Transit Gateway service", func() (*ec2tgw.ServiceImpl, error) {
 		return ec2tgw.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)
 	})
@@ -2488,6 +2514,10 @@ func (d *Daemon) startCluster() error {
 	if d.vpcService != nil {
 		d.elbv2Service.VPCService = d.vpcService
 	}
+	d.elbv2Service.SetGatewayActivation(gatewayLBAdmission(d.featureGate))
+	d.elbv2Service.SetEndpointServiceLookup(d.endpointSvcService.ServiceExists)
+	d.endpointSvcService.SetGatewayLoadBalancers(d.elbv2Service)
+	d.elbv2Service.SetGatewayEndpoints(gatewayEndpoints{d.vpcEndpointService})
 
 	// Route system VM launches through NATS so they fan out across the cluster.
 	d.elbv2Service.InstanceLauncher = elbv2domain.NewNATSSystemInstanceLauncher(d.natsConn, 0)
@@ -2837,6 +2867,7 @@ func (d *Daemon) startCluster() error {
 		}
 		if d.vpcEndpointService != nil {
 			reapers = append(reapers, clusterWideReaper{d.vpcEndpointService.NewSweepReaper()})
+			reapers = append(reapers, clusterWideReaper{d.vpcEndpointService.NewGWLBReaper()})
 		}
 		if d.tgwService != nil {
 			reapers = append(reapers, clusterWideReaper{d.tgwService.NewSweepReaper()})

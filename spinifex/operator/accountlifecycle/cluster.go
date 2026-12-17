@@ -72,9 +72,11 @@ func NewClusterEngine(
 	reapers = append(reapers, RDSReapers(nc)...)
 
 	// Before EC2, and the order matters within each stage because the sort that
-	// groups reapers by stage is stable. Load balancers and NAT gateways hold
+	// groups reapers by stage is stable. An endpoint service holds its gateway
+	// load balancer, and load balancers and NAT gateways hold
 	// the subnets, security groups and addresses EC2's reapers delete, and a
 	// live spot request launches a replacement for anything already terminated.
+	reapers = append(reapers, EndpointServiceReapers(nc)...)
 	reapers = append(reapers, ELBv2Reapers(nc)...)
 	reapers = append(reapers, EC2ExtraReapers(nc)...)
 	reapers = append(reapers, TransitGatewayReapers(nc)...)

@@ -523,6 +523,13 @@ func (m *Manager) startQEMU(instance *VM) (err error) {
 					return fmt.Errorf("setup tap device for extra ENI %s: %w", extra.ENIID, err)
 				}
 			}
+			if instance.Trunk != nil {
+				spec := TrunkTapSpec(instance.ID, instance.Trunk, m.deps.GuestMTU)
+				if err := m.deps.NetworkPlumber.SetupTap(spec); err != nil {
+					slog.Error("Failed to set up trunk tap (direct-boot)", "tap", spec.Name, "err", err)
+					return fmt.Errorf("setup trunk tap: %w", err)
+				}
+			}
 		}
 		if instance.MgmtMAC != "" && m.deps.NetworkPlumber != nil {
 			mgmtTap := MgmtTapName(instance.ID)

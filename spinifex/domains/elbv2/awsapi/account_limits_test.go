@@ -57,6 +57,11 @@ func TestDescribeAccountLimitsReportsEveryName(t *testing.T) {
 		"targets-per-availability-zone-per-network-load-balancer",
 		"certificates-per-application-load-balancer",
 		"certificates-per-network-load-balancer",
+		"gateway-load-balancers",
+		"gateway-load-balancers-per-vpc",
+		"geneve-target-groups",
+		"targets-per-availability-zone-per-gateway-load-balancer",
+		"gateway-load-balancer-capacity-units",
 	} {
 		limit, ok := byName[name]
 		require.True(t, ok, "limit %q is missing from the response", name)
@@ -66,15 +71,20 @@ func TestDescribeAccountLimitsReportsEveryName(t *testing.T) {
 }
 
 // The whole point of sourcing from the quota service: the reported cap is the
-// one CreateLoadBalancer enforces, for both load balancer types.
+// one CreateLoadBalancer enforces, for every load balancer type.
 func TestDescribeAccountLimitsReportsTheEnforcedCap(t *testing.T) {
 	byName := limitsByName(t, describeLimits(t, &elbv2.DescribeAccountLimitsInput{}, 7))
 
 	assert.Equal(t, "7", aws.StringValue(byName["application-load-balancers"].Max))
 	assert.Equal(t, "7", aws.StringValue(byName["network-load-balancers"].Max))
+	assert.Equal(t, "7", aws.StringValue(byName["gateway-load-balancers"].Max))
 
 	// A limit with no counterpart in the quota service keeps its AWS default.
 	assert.Equal(t, "3000", aws.StringValue(byName["target-groups"].Max))
+	// The gateway limits AWS reported; capacity units are 0 there as well.
+	assert.Equal(t, "100", aws.StringValue(byName["geneve-target-groups"].Max))
+	assert.Equal(t, "300", aws.StringValue(byName["targets-per-availability-zone-per-gateway-load-balancer"].Max))
+	assert.Equal(t, "0", aws.StringValue(byName["gateway-load-balancer-capacity-units"].Max))
 }
 
 // An uncapped account reports no maximum rather than a number that would cap a

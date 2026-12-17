@@ -461,8 +461,8 @@ func (c *LiveClient) UpdateLogicalSwitchPort(ctx context.Context, lsp *nbdb.Logi
 	// A whole-row update writes every set column back. Leave out the columns
 	// that this client never sets, as OVN daemons own some of them.
 	row := *lsp
-	row.Dhcpv6Options, row.DynamicAddresses, row.HaChassisGroup, row.ParentName = nil, nil, nil, nil
-	row.Tag, row.TagRequest, row.MirrorRules = nil, nil, nil
+	row.Dhcpv6Options, row.DynamicAddresses, row.HaChassisGroup = nil, nil, nil
+	row.Tag, row.MirrorRules = nil, nil
 	ops, err := c.client.Where(&row).Update(&row)
 	if err != nil {
 		return fmt.Errorf("update logical switch port ops: %w", err)

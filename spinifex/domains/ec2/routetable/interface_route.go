@@ -173,10 +173,13 @@ func (s *RouteTableServiceImpl) subnetCIDRsForVPC(ctx context.Context, accountID
 	return out, nil
 }
 
-// deriveInterfaceStates sets each interface route's state and attachment in
-// memory: active while the interface exists in the table's VPC, is attached,
-// and its instance is not stopped. Each ID is read once per call.
+// deriveInterfaceStates sets each interface and endpoint route's state in
+// memory. An interface route is active while the interface exists in the
+// table's VPC, is attached, and its instance is not stopped.
 func (s *RouteTableServiceImpl) deriveInterfaceStates(ctx context.Context, accountID string, records []*RouteTableRecord) error {
+	if err := s.deriveEndpointStates(ctx, accountID, records); err != nil {
+		return err
+	}
 	enis := map[string]*ec2vpc.ENIRecord{}
 	stopped := map[string]bool{}
 	for _, rec := range records {

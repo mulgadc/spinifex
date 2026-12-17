@@ -34,19 +34,24 @@ var staticLimits = []struct {
 	{"targets-per-availability-zone-per-network-load-balancer", 500},
 	{"certificates-per-application-load-balancer", 25},
 	{"certificates-per-network-load-balancer", 25},
+	{"gateway-load-balancers-per-vpc", 100},
+	{"geneve-target-groups", 100},
+	{"targets-per-availability-zone-per-gateway-load-balancer", 300},
+	{"gateway-load-balancer-capacity-units", 0},
 }
 
 // DescribeAccountLimits reports the ELBv2 limits in force for one account.
 // loadBalancerLimit is resolved from the account quota service by the dispatch
 // layer, which is where that dependency lives without an import cycle.
 func DescribeAccountLimits(input *elbv2.DescribeAccountLimitsInput, loadBalancerLimit int) (*elbv2.DescribeAccountLimitsOutput, error) {
-	limits := make([]*elbv2.Limit, 0, len(staticLimits)+2)
+	limits := make([]*elbv2.Limit, 0, len(staticLimits)+3)
 
-	// ALBs and NLBs draw on one enforced pool, so both report the same number
-	// rather than a split CreateLoadBalancer would not honour.
+	// All load balancer types draw on one enforced pool, so each reports the
+	// same number rather than a split CreateLoadBalancer would not honour.
 	limits = append(limits,
 		accountLimit("application-load-balancers", loadBalancerLimit),
 		accountLimit("network-load-balancers", loadBalancerLimit),
+		accountLimit("gateway-load-balancers", loadBalancerLimit),
 	)
 	for _, limit := range staticLimits {
 		limits = append(limits, accountLimit(limit.name, limit.maximum))

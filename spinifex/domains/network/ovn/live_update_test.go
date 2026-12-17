@@ -49,6 +49,8 @@ func TestPortUpdateKeepsDaemonOwnedColumns(t *testing.T) {
 	staleLRP.Options = map[string]string{"gateway_mtu": "1400"}
 	staleLSP.DynamicAddresses = &staleAddr
 	staleLSP.Options = map[string]string{"nat-addresses": "router"}
+	parent, tag := "lsp-parent", 7
+	staleLSP.ParentName, staleLSP.TagRequest = &parent, &tag
 	require.NoError(t, cli.UpdateLogicalRouterPort(ctx, staleLRP))
 	require.NoError(t, cli.UpdateLogicalSwitchPort(ctx, staleLSP))
 
@@ -67,4 +69,8 @@ func TestPortUpdateKeepsDaemonOwnedColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, lsp.DynamicAddresses)
 	require.Equal(t, daemonAddr, *lsp.DynamicAddresses)
+	require.NotNil(t, lsp.ParentName)
+	require.Equal(t, parent, *lsp.ParentName)
+	require.NotNil(t, lsp.TagRequest)
+	require.Equal(t, tag, *lsp.TagRequest)
 }

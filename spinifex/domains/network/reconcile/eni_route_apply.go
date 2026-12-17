@@ -31,6 +31,10 @@ func (r *reconciler) applyInterfaceRoutes(ctx context.Context, intent IntentStat
 	for _, route := range intent.ENIRoutes {
 		spec := policy.InterfaceRouteSpec{
 			RouteTableID: route.RouteTableID, SubnetID: route.SubnetID, Dest: route.Dest, Exclude: route.Exclude,
+			EndpointID: route.EndpointID,
+		}
+		if route.Edge {
+			spec.EdgeVPC = route.VPCID
 		}
 		if appliance, ok := applianceOf(intent, route); ok {
 			spec.Reroute = &appliance
@@ -67,8 +71,19 @@ func (r *reconciler) applyInterfaceRoutes(ctx context.Context, intent IntentStat
 }
 
 // applianceOf is the route's interface while its record exists in the
-// route's VPC and its subnet is known.
+// route's VPC and its subnet is known. An endpoint's interface counts only
+// while the endpoint is bound and available.
 func applianceOf(intent IntentState, route ENIRouteIntent) (policy.InterfaceReroute, bool) {
+	if route.EndpointID != "" {
+		e, ok := intent.GWLBEndpoints[route.EndpointID]
+		if !ok || !e.Available || e.VPCID != route.VPCID {
+			return policy.InterfaceReroute{}, false
+		}
+		if _, ok := intent.Subnets[e.SubnetID]; !ok {
+			return policy.InterfaceReroute{}, false
+		}
+		return policy.InterfaceReroute{ENIID: e.ENIID, Nexthop: e.IP, SubnetID: e.SubnetID}, true
+	}
 	port, ok := intent.Ports[route.ENIID]
 	if !ok || port.VPCID != route.VPCID {
 		return policy.InterfaceReroute{}, false

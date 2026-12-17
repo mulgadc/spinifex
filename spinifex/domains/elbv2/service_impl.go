@@ -136,6 +136,7 @@ type ELBv2ServiceImpl struct {
 	cancel                     context.CancelFunc
 	hc                         *healthChecker
 	reaperInterval             time.Duration // lifecycle reaper tick; 0 falls back to lbReaperInterval
+	endpointServiceExists      func(ctx context.Context, serviceID string) (bool, error)
 
 	recoveryLBIndexMu sync.Mutex
 	recoveryLBIndex   map[string]*LoadBalancerRecord
@@ -144,6 +145,13 @@ type ELBv2ServiceImpl struct {
 	// at shutdown to avoid blocking Close on a multi-minute boot. Exposed via
 	// WaitLaunches so tests can join the background launch deterministically.
 	launchWG sync.WaitGroup
+
+	// clock is read by the gateway claim grace and target drain; nil is time.Now.
+	clock func() time.Time
+	// gatewayAdmit holds the feature level for gateway load balancer writes.
+	gatewayAdmit GatewayAdmission
+	// gatewayEndpoints lists the endpoints a gateway node serves; nil serves none.
+	gatewayEndpoints GatewayEndpoints
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -477,7 +485,7 @@ type lbVMLaunch struct {
 // launchLBVM boots the system VM for a load balancer. The first ENI is the
 // primary NIC; extras give multi-subnet data-plane presence. No-op when no
 // launcher is configured. Shared by CreateLoadBalancer and SetSubnets.
-func (s *ELBv2ServiceImpl) launchLBVM(ctx context.Context, lbID, scheme string, eniIDs, subnets []string, accountID string, crossAccountENIs []ExtraENIInput) lbVMLaunch {
+func (s *ELBv2ServiceImpl) launchLBVM(ctx context.Context, lbID, scheme string, eniIDs, subnets []string, accountID string, crossAccountENIs []ExtraENIInput, trunk *TrunkInput) lbVMLaunch {
 	var res lbVMLaunch
 	if s.InstanceLauncher == nil || len(eniIDs) == 0 || len(subnets) == 0 {
 		return res
@@ -512,8 +520,9 @@ func (s *ELBv2ServiceImpl) launchLBVM(ctx context.Context, lbID, scheme string, 
 	// there — IMDS resolves the profile under the instance's account.
 	profileARN := s.ensureLBInstanceProfile(awsidentifiers.GlobalAccountID)
 
-	nics := s.buildMicrovmNICs(primaryIP, primaryMAC, subnets[0], eniIDs[0], scheme, extraENIInputs, accountID)
+	nics := withTrunk(s.buildMicrovmNICs(primaryIP, primaryMAC, subnets[0], eniIDs[0], scheme, extraENIInputs, accountID), trunk)
 	launchInput := &SystemInstanceInput{
+		Trunk:                 trunk,
 		InstanceType:          s.getSystemInstanceType(),
 		SubnetID:              subnets[0],
 		ENIID:                 eniIDs[0],
@@ -620,7 +629,8 @@ func (s *ELBv2ServiceImpl) RebuildSystemInstanceInput(rc RecoveryContext) (*Syst
 	// they were persisted fully populated, so re-attach them as-is.
 	extraENIs = append(extraENIs, lb.CrossAccountENIs...)
 
-	nics := s.buildMicrovmNICs(lb.VPCIP, primaryMAC, lb.Subnets[0], lb.ENIs[0], lb.Scheme, extraENIs, lb.AccountID)
+	trunk := gatewayTrunk(lb.Type, lb.LoadBalancerID)
+	nics := withTrunk(s.buildMicrovmNICs(lb.VPCIP, primaryMAC, lb.Subnets[0], lb.ENIs[0], lb.Scheme, extraENIs, lb.AccountID), trunk)
 	// Re-inject mgmt NIC MAC/CIDR — buildMicrovmNICs leaves them blank.
 	if len(nics) > 1 && rc.MgmtMAC != "" {
 		nics[1].MAC = rc.MgmtMAC
@@ -635,6 +645,7 @@ func (s *ELBv2ServiceImpl) RebuildSystemInstanceInput(rc RecoveryContext) (*Syst
 	profileARN := s.ensureLBInstanceProfile(awsidentifiers.GlobalAccountID)
 
 	return &SystemInstanceInput{
+		Trunk:                 trunk,
 		InstanceType:          rc.InstanceType,
 		SubnetID:              lb.Subnets[0],
 		ENIID:                 lb.ENIs[0],
@@ -675,6 +686,11 @@ func (s *ELBv2ServiceImpl) resolveENIBindAddr(ctx context.Context, lb *LoadBalan
 // on the LB record. The agent fetches it on the next heartbeat when the hash changes.
 func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalancerRecord) error {
 	if lb.InstanceID == "" {
+		return nil
+	}
+	if lb.Type == LoadBalancerTypeGateway {
+		// The node's heartbeat renders its configuration, so a request never
+		// waits for the fan-out over the load balancer's endpoints.
 		return nil
 	}
 
@@ -1204,6 +1220,16 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 		}
 	}
 
+	// A gateway node converges here: GENEVE target changes do not render on
+	// the request path, so each heartbeat renders and stores only on change.
+	if lb.Type == LoadBalancerTypeGateway && lb.State == StateActive && !activationLost {
+		served, err := s.storeGatewayConfig(ctx, lb)
+		if err != nil {
+			slog.ErrorContext(ctx, "LBAgentHeartbeat: failed to converge gateway config", "lbId", lbID, "err", err)
+		}
+		s.markServedEndpoints(ctx, lb, input, served)
+	}
+
 	s.recordDataPathEvidence(ctx, lb, input)
 
 	// Process health report directly — no JSON round-trip needed.
@@ -1332,6 +1358,8 @@ func elbv2ResourceTypeFromArn(arn string) (resourcearn.ELBv2ResourceType, error)
 // isCompatibleProtocol reports whether a listener protocol is compatible with a target group protocol.
 func isCompatibleProtocol(listenerProto, tgProto string) bool {
 	switch listenerProto {
+	case "":
+		return tgProto == ProtocolGENEVE
 	case ProtocolHTTP, ProtocolHTTPS:
 		return tgProto == ProtocolHTTP || tgProto == ProtocolHTTPS
 	case ProtocolTCP:
@@ -1396,8 +1424,19 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	lbType := LoadBalancerTypeApplication
 	if input.Type != nil && *input.Type != "" {
 		lbType = *input.Type
-		if lbType != LoadBalancerTypeApplication && lbType != LoadBalancerTypeNetwork {
+		if lbType != LoadBalancerTypeApplication && lbType != LoadBalancerTypeNetwork && lbType != LoadBalancerTypeGateway {
 			return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+		}
+	}
+	gateway := lbType == LoadBalancerTypeGateway
+	if gateway {
+		done, err := s.admitGateway(ctx, "CreateLoadBalancer")
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		if err := s.validateGatewayCreate(ctx, input, flattenSubnetIDs(input.Subnets, input.SubnetMappings), accountID); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1408,7 +1447,12 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		return nil, errors.New(awserrors.ErrorELBv2InvalidConfigurationRequest)
 	}
 
+	// A gateway has no scheme in AWS. Its node is built as an internal one:
+	// no public address, and the management route of an internal node.
 	scheme := SchemeInternetFacing
+	if gateway {
+		scheme = SchemeInternal
+	}
 	if input.Scheme != nil && *input.Scheme != "" {
 		scheme = *input.Scheme
 		if scheme != SchemeInternetFacing && scheme != SchemeInternal {
@@ -1453,6 +1497,9 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		elbZone = "spinifex.local"
 	}
 	dnsName := dns.ELBName(dnsPrefix, name, lbID, s.region, elbZone)
+	if gateway {
+		dnsName = ""
+	}
 
 	// Atomically claim the name before ENI/VM work. SDK retries lose the claim;
 	// orphaned claims from crashed creates are reclaimed. Every failure releases it.
@@ -1483,8 +1530,12 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		// back to the VPC default SG and inbound listener traffic is dropped. When
 		// the caller supplies SGs they replace the managed SG and own the rules.
 		eniGroups := securityGroups
-		if lbType == LoadBalancerTypeNetwork && len(securityGroups) == 0 {
-			sgID, sgErr := s.createNLBManagedSG(ctx, lbID, lbArn, subnets[0], accountID)
+		managedSG := s.createNLBManagedSG
+		if gateway {
+			managedSG = s.createGatewayManagedSG
+		}
+		if (lbType == LoadBalancerTypeNetwork || gateway) && len(securityGroups) == 0 {
+			sgID, sgErr := managedSG(ctx, lbID, lbArn, subnets[0], accountID)
 			if sgErr != nil {
 				slog.ErrorContext(ctx, "CreateLoadBalancer: failed to create managed NLB SG", "lbId", lbID, "err", sgErr)
 				s.releaseLBNameClaim(ctx, name, accountID, lbID)
@@ -1513,7 +1564,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 			if len(eniGroups) > 0 {
 				eniIn.Groups = aws.StringSlice(eniGroups)
 			}
-			eniOut, eniErr := s.VPCService.CreateNetworkInterface(ctx, eniIn, accountID)
+			eniOut, eniErr := s.createLBInterface(ctx, eniIn, lbType, accountID)
 			if eniErr != nil {
 				// Rollback so a partial ENI creation doesn't leak resources.
 				s.rollbackLBInfra(ctx, eniIDs, nlbManagedSGID, name, accountID, lbID)
@@ -1595,7 +1646,8 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	if willLaunch {
 		// Snapshot the launch inputs; the async goroutine must not read the record
 		// the caller is about to return.
-		lc := lbLaunchCtx{lbID: lbID, lbArn: lbArn, scheme: scheme, eniIDs: eniIDs, subnets: subnets, accountID: accountID, crossAccountENIs: crossAccountENIs}
+		lc := lbLaunchCtx{lbID: lbID, lbArn: lbArn, scheme: scheme, eniIDs: eniIDs, subnets: subnets, accountID: accountID, crossAccountENIs: crossAccountENIs,
+			trunk: gatewayTrunk(lbType, lbID)}
 		if syncLaunch {
 			// Drive the data-plane launch inline so the returned record carries the
 			// allocated front-end IP. The caller is off the gateway responder, so
@@ -1693,6 +1745,8 @@ type lbLaunchCtx struct {
 	// crossAccountENIs are extra ENIs owned by a different account than eniIDs
 	// (each carries its own AccountID), threaded onto the LB VM at launch.
 	crossAccountENIs []ExtraENIInput
+	// trunk is a gateway node's endpoint trunk; nil for other types.
+	trunk *TrunkInput
 }
 
 // provisionLBDataPlane boots the LB-VM and folds the result into the persisted
@@ -1705,7 +1759,7 @@ type lbLaunchCtx struct {
 // whether to run it inline (CreateLoadBalancerSync) or on a background goroutine
 // (launchLBVMAsync).
 func (s *ELBv2ServiceImpl) provisionLBDataPlane(ctx context.Context, lc lbLaunchCtx) (*LoadBalancerRecord, error) {
-	launch := s.launchLBVM(ctx, lc.lbID, lc.scheme, lc.eniIDs, lc.subnets, lc.accountID, lc.crossAccountENIs)
+	launch := s.launchLBVM(ctx, lc.lbID, lc.scheme, lc.eniIDs, lc.subnets, lc.accountID, lc.crossAccountENIs, lc.trunk)
 
 	record, err := s.store.GetLoadBalancerByArn(ctx, lc.lbArn)
 	if err != nil || record == nil {
@@ -1906,6 +1960,7 @@ func (s *ELBv2ServiceImpl) StartLifecycleReaper(ctx context.Context) {
 				return
 			case <-ticker.C:
 				s.reapStuckProvisioningLBs(ctx, time.Now().UTC())
+				s.expireDrainedTargets(ctx, s.clockNow().UTC())
 			}
 		}
 	}()
@@ -1929,6 +1984,15 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	if deletionProtected(lb) {
 		return nil, awserrors.Errorf(awserrors.ErrorOperationNotPermitted,
 			"Load balancer '%s' cannot be deleted because deletion protection is enabled", lb.LoadBalancerArn)
+	}
+	held, err := s.claimHeld(ctx, lb)
+	if err != nil {
+		slog.ErrorContext(ctx, "DeleteLoadBalancer: failed to read the claiming service", "lbId", lb.LoadBalancerID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	if held {
+		return nil, awserrors.Errorf(awserrors.ErrorELBv2ResourceInUse,
+			"Load balancer '%s' cannot be deleted because it is currently associated with another service", lb.LoadBalancerArn)
 	}
 
 	// Exclude data-path repair before anything touches the VM or its ENIs.
@@ -2143,9 +2207,16 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	}
 
 	// Validate protocol.
+	geneve := protocol == ProtocolGENEVE
 	switch protocol {
 	case ProtocolHTTP, ProtocolHTTPS, ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
 		// valid
+	case ProtocolGENEVE:
+		done, err := s.admitGateway(ctx, "CreateTargetGroup")
+		if err != nil {
+			return nil, err
+		}
+		defer done()
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
@@ -2171,6 +2242,11 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	if input.Port != nil {
 		port = *input.Port
 	}
+	if geneve {
+		if err := checkGENEVEPort(input.Port, "Port must be 6081 for GENEVE target groups."); err != nil {
+			return nil, err
+		}
+	}
 
 	vpcID := ""
 	if input.VpcId != nil {
@@ -2192,6 +2268,9 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	if input.TargetType != nil && *input.TargetType != "" {
 		targetType = *input.TargetType
 	}
+	if geneve && targetType != TargetTypeInstance && targetType != TargetTypeIP {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Target type '%s' is not valid", targetType)
+	}
 	if targetType != TargetTypeInstance && targetType != TargetTypeIP {
 		slog.WarnContext(ctx, "CreateTargetGroup: unsupported target type", "targetType", targetType)
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
@@ -2211,6 +2290,8 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	switch protocol {
 	case ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
 		hc = DefaultNLBHealthCheck()
+	case ProtocolGENEVE:
+		hc = DefaultGENEVEHealthCheck()
 	default:
 		hc = DefaultHealthCheck()
 	}
@@ -2246,6 +2327,11 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 			return nil, err
 		}
 		hc.Matcher = *input.Matcher.HttpCode
+	}
+	if geneve {
+		if err := checkGENEVEHealthCheckProtocol(hc.Protocol); err != nil {
+			return nil, err
+		}
 	}
 
 	// A repeated create with the same settings, after defaults, returns the existing group.
@@ -2356,6 +2442,11 @@ func (s *ELBv2ServiceImpl) ModifyTargetGroup(ctx context.Context, input *elbv2.M
 				return false, err
 			}
 			hc.Matcher = *input.Matcher.HttpCode
+		}
+		if rec.Protocol == ProtocolGENEVE {
+			if err := checkGENEVEHealthCheckProtocol(hc.Protocol); err != nil {
+				return false, err
+			}
 		}
 		if hc == rec.HealthCheck {
 			return false, nil
@@ -2606,7 +2697,7 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 	// without one, so re-registering never depends on the instance still existing.
 	registered := make(map[string]bool, len(tg.Targets))
 	for _, t := range tg.Targets {
-		registered[targetKey(t.Id, t.Port)] = true
+		registered[targetKey(t.Id, t.Port)] = t.HealthState != TargetHealthDraining
 	}
 	pending := make([]Target, 0, len(input.Targets))
 	var invalid []string
@@ -2618,12 +2709,22 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 		if td.Port != nil {
 			port = *td.Port
 		}
+		if tg.Protocol == ProtocolGENEVE {
+			if err := checkGENEVEPort(&port, "Port must be 6081 for targets on a GENEVE target group."); err != nil {
+				return nil, err
+			}
+		}
 		if registered[targetKey(*td.Id, port)] {
 			continue // Already registered
 		}
 		privateIP, found, err := s.resolveRegisteredTargetIP(ctx, tg.TargetType, *td.Id, accountID)
 		if err != nil {
 			return nil, err
+		}
+		if tg.Protocol == ProtocolGENEVE && tg.TargetType == TargetTypeIP {
+			if err := s.checkGENEVETargetAddress(ctx, tg, privateIP); err != nil {
+				return nil, err
+			}
 		}
 		if !found {
 			invalid = append(invalid, "'"+*td.Id+"'")
@@ -2645,17 +2746,22 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 	// The append runs against the record as committed, not the copy read above,
 	// so two concurrent registrations on one group both land.
 	if _, err := s.updateTargetGroupCAS(ctx, tgArn, accountID, "RegisterTargets", func(rec *TargetGroupRecord) (bool, error) {
-		present := make(map[string]bool, len(rec.Targets))
-		for _, t := range rec.Targets {
-			present[targetKey(t.Id, t.Port)] = true
+		present := make(map[string]int, len(rec.Targets))
+		for i, t := range rec.Targets {
+			present[targetKey(t.Id, t.Port)] = i
 		}
 		changed := false
 		for _, t := range pending {
 			key := targetKey(t.Id, t.Port)
-			if present[key] {
+			// Registering a draining target again ends its deregistration.
+			if i, ok := present[key]; ok {
+				if rec.Targets[i].HealthState == TargetHealthDraining {
+					rec.Targets[i] = t
+					changed = true
+				}
 				continue
 			}
-			present[key] = true
+			present[key] = len(rec.Targets)
 			rec.Targets = append(rec.Targets, t)
 			changed = true
 		}
@@ -2664,10 +2770,13 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 		return nil, err
 	}
 
-	// Reload HAProxy for any LBs that reference this target group
-	if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
-		slog.ErrorContext(ctx, "RegisterTargets: failed to update config", "arn", tgArn, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
+	// A gateway node converges on the recorded targets from its heartbeat, so
+	// the request does not wait for its configuration.
+	if tg.Protocol != ProtocolGENEVE {
+		if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
+			slog.ErrorContext(ctx, "RegisterTargets: failed to update config", "arn", tgArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 	}
 
 	slog.InfoContext(ctx, "RegisterTargets completed", "tgArn", tgArn, "targetsAdded", len(input.Targets), "accountID", accountID)
@@ -2706,12 +2815,22 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 	// removed is rebuilt on every attempt, so a lost CAS race cannot leave a
 	// target from an abandoned attempt in the health-checker eviction list.
 	var removed []Target
+	now := s.clockNow().UTC()
 	updated, err := s.updateTargetGroupCAS(ctx, tgArn, accountID, "DeregisterTargets", func(rec *TargetGroupRecord) (bool, error) {
 		removed = nil
+		drains := rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0
 		remaining := make([]Target, 0, len(rec.Targets))
 		for _, t := range rec.Targets {
 			if removeSet[targetKey(t.Id, t.Port)] {
+				if drains && t.HealthState == TargetHealthDraining {
+					remaining = append(remaining, t)
+					continue
+				}
 				removed = append(removed, t)
+				if drains {
+					t.HealthState, t.HealthDesc, t.DeregisteredAt = TargetHealthDraining, "Target deregistration is in progress", now
+					remaining = append(remaining, t)
+				}
 				continue
 			}
 			remaining = append(remaining, t)
@@ -2729,10 +2848,12 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		s.hc.removeTarget(updated.TargetGroupID, t.Id, t.Port)
 	}
 
-	// Reload HAProxy for any LBs that reference this target group
-	if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
-		slog.ErrorContext(ctx, "DeregisterTargets: failed to update config", "arn", tgArn, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
+	// A gateway node converges from its heartbeat, as in RegisterTargets.
+	if tg.Protocol != ProtocolGENEVE {
+		if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
+			slog.ErrorContext(ctx, "DeregisterTargets: failed to update config", "arn", tgArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 	}
 
 	slog.InfoContext(ctx, "DeregisterTargets completed", "tgArn", tgArn, "targetsRemoved", len(input.Targets), "accountID", accountID)
@@ -2782,6 +2903,9 @@ func (s *ELBv2ServiceImpl) DescribeTargetHealth(ctx context.Context, input *elbv
 			state = TargetHealthUnused
 			healthDesc = "Target group is not configured to receive traffic from the load balancer"
 			reason = "Target.NotInUse"
+		}
+		if t.HealthState == TargetHealthDraining {
+			reason = "Target.DeregistrationInProgress"
 		}
 
 		health := &elbv2.TargetHealth{
@@ -3003,9 +3127,23 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 	if input.Protocol != nil && *input.Protocol != "" {
 		protocol = *input.Protocol
 	}
+	port := int64(80)
+	if input.Port != nil {
+		port = *input.Port
+	}
 
 	// Validate protocol is appropriate for the LB type.
 	switch lb.Type {
+	case LoadBalancerTypeGateway:
+		done, err := s.admitGateway(ctx, "CreateListener")
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		if input.Protocol != nil || input.Port != nil {
+			return nil, errGatewayListenerPort()
+		}
+		protocol, port = "", 0
 	case LoadBalancerTypeNetwork:
 		switch protocol {
 		case ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
@@ -3020,11 +3158,6 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		default:
 			return nil, awserrors.Errorf(awserrors.ErrorValidationError, "Listener protocol '%s' must be one of 'HTTPS, HTTP'", protocol)
 		}
-	}
-
-	port := int64(80)
-	if input.Port != nil {
-		port = *input.Port
 	}
 
 	// Check for duplicate listener on same port
@@ -3052,7 +3185,7 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 				return nil, errors.New(awserrors.ErrorELBv2TargetGroupNotFound)
 			}
 			if !isCompatibleProtocol(protocol, tg.Protocol) {
-				return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+				return nil, incompatibleGroupError(protocol, tg.TargetGroupArn)
 			}
 		}
 	}
@@ -3263,6 +3396,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 
 	updated := *listener
 
+	if lb.Type == LoadBalancerTypeGateway && (input.Protocol != nil || input.Port != nil) {
+		return nil, errGatewayListenerPort()
+	}
 	if input.Protocol != nil && *input.Protocol != "" {
 		proto := *input.Protocol
 		switch lb.Type {
@@ -3320,7 +3456,7 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 					return nil, errors.New(awserrors.ErrorELBv2TargetGroupNotFound)
 				}
 				if !isCompatibleProtocol(updated.Protocol, tg.Protocol) {
-					return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+					return nil, incompatibleGroupError(updated.Protocol, tg.TargetGroupArn)
 				}
 			}
 			actions = append(actions, action)
@@ -3600,6 +3736,9 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 			Code: aws.String(r.State),
 		},
 	}
+	if r.Type == LoadBalancerTypeGateway {
+		lb.DNSName, lb.Scheme = nil, nil
+	}
 	if r.StateReason != "" {
 		lb.State.Reason = aws.String(r.StateReason)
 	}
@@ -3747,8 +3886,11 @@ func (s *ELBv2ServiceImpl) listenerRecordToSDK(r *ListenerRecord) *elbv2.Listene
 	listener := &elbv2.Listener{
 		ListenerArn:     aws.String(r.ListenerArn),
 		LoadBalancerArn: aws.String(r.LoadBalancerArn),
-		Protocol:        aws.String(r.Protocol),
-		Port:            aws.Int64(r.Port),
+	}
+	// A gateway listener has no protocol and no port.
+	if r.Protocol != "" {
+		listener.Protocol = aws.String(r.Protocol)
+		listener.Port = aws.Int64(r.Port)
 	}
 
 	for _, a := range r.DefaultActions {

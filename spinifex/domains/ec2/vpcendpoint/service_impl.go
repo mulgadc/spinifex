@@ -37,6 +37,11 @@ type ServiceImpl struct {
 	// nil never admits.
 	active  Admission
 	offered func(context.Context) (bool, error)
+
+	gwlbAdmit    Admission
+	gwlbServices GatewayServices
+	gwlbENIs     EndpointInterfaces
+	gwlbRoutes   EndpointRoutes
 }
 
 // Admission reports whether every node can carry endpoint traffic. The caller
@@ -244,6 +249,9 @@ func (s *ServiceImpl) CreateVpcEndpoint(ctx context.Context, input *ec2.CreateVp
 	if vpcID == "" {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameter, "vpc_id is a required member")
 	}
+	if isGWLBRequest(input) && aws.StringValue(input.ServiceName) != s.serviceName() {
+		return s.createGWLB(ctx, input, accountID)
+	}
 	// Until every node can carry endpoint traffic the service does not exist,
 	// as DescribeVpcEndpointServices shows. Admission is held to the last write.
 	done, ok, err := s.admit(ctx)
@@ -347,6 +355,9 @@ func (s *ServiceImpl) ModifyVpcEndpoint(ctx context.Context, input *ec2.ModifyVp
 	if rec == nil || rec.State != StateAvailable {
 		return nil, endpointNotFound(id)
 	}
+	if rec.isGWLB() {
+		return modifyGWLB(input)
+	}
 	subnets := len(input.AddSubnetIds) > 0 || len(input.RemoveSubnetIds) > 0
 	groups := len(input.AddSecurityGroupIds) > 0 || len(input.RemoveSecurityGroupIds) > 0
 	if err := interfaceOnlyFields(subnets, groups, aws.BoolValue(input.PrivateDnsEnabled), len(input.SubnetConfigurations) > 0); err != nil {
@@ -429,8 +440,10 @@ func (s *ServiceImpl) DeleteVpcEndpoints(ctx context.Context, input *ec2.DeleteV
 	}
 	out := &ec2.DeleteVpcEndpointsOutput{Unsuccessful: []*ec2.UnsuccessfulItem{}}
 	for _, id := range ids {
-		found, err := s.remove(ctx, accountID, id)
+		found, err := s.deleteOne(ctx, accountID, id)
 		switch {
+		case errors.Is(err, errRouted):
+			out.Unsuccessful = append(out.Unsuccessful, unsuccessful(id, awserrors.ErrorInvalidParameter, "Endpoint must be removed from route table before deletion"))
 		case err != nil:
 			slog.ErrorContext(ctx, "DeleteVpcEndpoints failed for one endpoint", "vpcEndpointId", id, "err", err)
 			out.Unsuccessful = append(out.Unsuccessful, unsuccessful(id, awserrors.ErrorInternalError, "An internal error has occurred."))

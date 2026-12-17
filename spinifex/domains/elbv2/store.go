@@ -539,6 +539,20 @@ func (s *Store) PutListener(ctx context.Context, l *ListenerRecord) error {
 	return err
 }
 
+// ErrListenerNotFound is what a listener CAS update reports when the record is absent.
+var ErrListenerNotFound = errors.New("elbv2: listener not found")
+
+// UpdateListener applies mutate to one listener under optimistic concurrency.
+func (s *Store) UpdateListener(ctx context.Context, listenerID string, mutate func(*ListenerRecord) (bool, error)) (*ListenerRecord, error) {
+	return kvstore.Update(ctx, s.kv, KeyPrefixListener+listenerID, kvstore.CASConfig{
+		Attempts: targetGroupCASAttempts,
+		NotFound: ErrListenerNotFound,
+		Exhausted: func(_ string, attempts int) error {
+			return fmt.Errorf("elbv2: listener %s contended, CAS exhausted after %d attempts", listenerID, attempts)
+		},
+	}, mutate)
+}
+
 // GetListener retrieves a listener by its short ID.
 func (s *Store) GetListener(ctx context.Context, listenerID string) (*ListenerRecord, error) {
 	entry, err := s.pointGet(ctx, KeyPrefixListener+listenerID)

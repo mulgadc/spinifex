@@ -69,6 +69,12 @@ type ExtraENI struct {
 	Gateway       string `json:"gateway,omitempty"`
 }
 
+// TrunkNIC is a NIC with no address whose tap binds the OVN port Port.
+type TrunkNIC struct {
+	Port string `json:"port"`
+	MAC  string `json:"mac"`
+}
+
 // DesiredState is the state an operator has asked an instance to be in. It is
 // deliberately narrower than InstanceState: only a settled state can be desired,
 // so "desired: stopping" cannot be expressed and the two enums cannot drift into
@@ -252,6 +258,10 @@ type VM struct {
 	// can still clean up.
 	MgmtMAC string `json:"mgmt_mac,omitempty"` // MAC address (02:a0:00 prefix)
 	MgmtIP  string `json:"mgmt_ip,omitempty"`  // Static IP on management subnet
+
+	// Trunk is a NIC with no address that binds an OVN port with child ports.
+	// Its tap name is derived via TrunkTapName(ID).
+	Trunk *TrunkNIC `json:"trunk,omitempty"`
 
 	// Placement group tracking (set during RunInstances when a placement group is specified)
 	PlacementGroupName string `json:"placement_group_name,omitempty"`

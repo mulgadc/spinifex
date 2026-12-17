@@ -33,6 +33,7 @@ import (
 	ec2vpcendpointapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/vpcendpoint"
 	ec2vpcpeeringapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/vpcpeering"
 	ec2zoneapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/zone"
+	ec2vpcendpoint "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	awsxml "github.com/mulgadc/spinifex/spinifex/foundation/aws/xml"
 	"github.com/mulgadc/spinifex/spinifex/foundation/lifecycle/idempotency"
@@ -690,7 +691,7 @@ var ec2Actions = map[string]ec2Action{
 		return ec2tgwapi.DescribeTransitGatewayVpcAttachments(ctx, input, c.NATS, accountID)
 	}),
 	"CreateVpcEndpoint": ec2IdempotentHandler(func(ctx context.Context, input *ec2.CreateVpcEndpointInput, c *call, accountID string) (ec2.CreateVpcEndpointOutput, error) {
-		return ec2vpcendpointapi.CreateVpcEndpoint(ctx, input, c.NATS, accountID)
+		return ec2vpcendpointapi.CreateVpcEndpoint(ec2vpcendpoint.WithCaller(ctx, c.principalARN()), input, c.NATS, accountID)
 	}),
 	"ModifyVpcEndpoint": ec2Handler(func(ctx context.Context, input *ec2.ModifyVpcEndpointInput, c *call, accountID string) (any, error) {
 		return ec2vpcendpointapi.ModifyVpcEndpoint(ctx, input, c.NATS, accountID)
@@ -704,7 +705,34 @@ var ec2Actions = map[string]ec2Action{
 		return ec2vpcendpointapi.DescribeVpcEndpoints(ctx, input, c.NATS, accountID)
 	}),
 	"DescribeVpcEndpointServices": ec2Handler(func(ctx context.Context, input *ec2.DescribeVpcEndpointServicesInput, c *call, accountID string) (any, error) {
-		return ec2vpcendpointapi.DescribeVpcEndpointServices(ctx, input, c.NATS, accountID)
+		return ec2vpcendpointapi.DescribeVpcEndpointServices(ec2vpcendpoint.WithCaller(ctx, c.principalARN()), input, c.NATS, accountID)
+	}),
+	"CreateVpcEndpointServiceConfiguration": ec2IdempotentHandler(func(ctx context.Context, input *ec2.CreateVpcEndpointServiceConfigurationInput, c *call, accountID string) (ec2.CreateVpcEndpointServiceConfigurationOutput, error) {
+		return ec2vpcendpointapi.CreateVpcEndpointServiceConfiguration(ctx, input, c.NATS, accountID)
+	}),
+	"DescribeVpcEndpointServiceConfigurations": ec2Handler(func(ctx context.Context, input *ec2.DescribeVpcEndpointServiceConfigurationsInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.DescribeVpcEndpointServiceConfigurations(ctx, input, c.NATS, accountID)
+	}),
+	"ModifyVpcEndpointServiceConfiguration": ec2Handler(func(ctx context.Context, input *ec2.ModifyVpcEndpointServiceConfigurationInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.ModifyVpcEndpointServiceConfiguration(ctx, input, c.NATS, accountID)
+	}),
+	"DeleteVpcEndpointServiceConfigurations": ec2Handler(func(ctx context.Context, input *ec2.DeleteVpcEndpointServiceConfigurationsInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.DeleteVpcEndpointServiceConfigurations(ctx, input, c.NATS, accountID)
+	}),
+	"DescribeVpcEndpointServicePermissions": ec2Handler(func(ctx context.Context, input *ec2.DescribeVpcEndpointServicePermissionsInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.DescribeVpcEndpointServicePermissions(ctx, input, c.NATS, accountID)
+	}),
+	"ModifyVpcEndpointServicePermissions": ec2Handler(func(ctx context.Context, input *ec2.ModifyVpcEndpointServicePermissionsInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.ModifyVpcEndpointServicePermissions(ctx, input, c.NATS, accountID)
+	}),
+	"AcceptVpcEndpointConnections": ec2Handler(func(ctx context.Context, input *ec2.AcceptVpcEndpointConnectionsInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.AcceptVpcEndpointConnections(ctx, input, c.NATS, accountID)
+	}),
+	"RejectVpcEndpointConnections": ec2Handler(func(ctx context.Context, input *ec2.RejectVpcEndpointConnectionsInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.RejectVpcEndpointConnections(ctx, input, c.NATS, accountID)
+	}),
+	"DescribeVpcEndpointConnections": ec2Handler(func(ctx context.Context, input *ec2.DescribeVpcEndpointConnectionsInput, c *call, accountID string) (any, error) {
+		return ec2vpcendpointapi.DescribeVpcEndpointConnections(ctx, input, c.NATS, accountID)
 	}),
 	"DescribePrefixLists": ec2Handler(func(ctx context.Context, input *ec2.DescribePrefixListsInput, c *call, accountID string) (any, error) {
 		return ec2vpcendpointapi.DescribePrefixLists(ctx, input, c.NATS, accountID)

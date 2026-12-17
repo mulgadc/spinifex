@@ -12,6 +12,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/zoneid"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
+	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/operator/consolebranding"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/accountadmission"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/credverify"
@@ -916,7 +917,7 @@ func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrati
 	select {
 	case <-done:
 	case <-time.After(wait):
-		slog.Warn("AWS migration exit not finished before the gateway stopped", "wait", wait)
+		slog.Warn("AWS migration exit not finished before the gateway stopped", "wait_ms", otelsetup.Millis(wait))
 	}
 	return nil
 }

@@ -142,6 +142,9 @@ type Executor struct {
 	// Admissions admits each claim for an account that is not sealed. Nil
 	// admits nothing, so nothing is claimed.
 	Admissions accounttermination.Admitter
+	// CleanupOnly runs only the stop close of delete-requested copies. The
+	// executor claims nothing, so it needs no admission, session or client.
+	CleanupOnly bool
 
 	slotsOnce sync.Once
 	slots     chan struct{}
@@ -199,7 +202,7 @@ func (e *Executor) Run(ctx context.Context) {
 }
 
 // Scan copies each migration that this executor can claim, one at a time,
-// and closes the exports of each stopped copy whose holder is gone.
+// and ends each delete-requested copy whose holder is gone.
 func (e *Executor) Scan(ctx context.Context) {
 	e.init()
 	all, err := e.Store.ListAllMigrations(ctx)
@@ -214,7 +217,7 @@ func (e *Executor) Scan(ctx context.Context) {
 		switch {
 		case all[i].stopCloseDue(e.now()):
 			e.stopClose(ctx, all[i].AccountID, all[i].MigrationID)
-		case all[i].canClaim(e.now(), e.Zone) == nil:
+		case !e.CleanupOnly && all[i].canClaim(e.now(), e.Zone) == nil:
 			e.process(ctx, all[i].AccountID, all[i].MigrationID)
 		}
 	}

@@ -230,6 +230,34 @@ func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
 	assert.Equal(t, 0, h.vols.createdCount(), "nothing is copied after the delete request")
 }
 
+// A cleanup-only executor has no admission, client or export. It claims no
+// requested copy and still ends a delete-requested copy whose holder is gone.
+func TestACleanupOnlyExecutorOnlyEndsStoppedCopies(t *testing.T) {
+	h := newHarness(t)
+	cleanup := &Executor{Store: h.store, Now: h.clock.Now, NodeID: "node-c", CleanupOnly: true}
+
+	h.request()
+	cleanup.Scan(t.Context())
+	m := h.record()
+	assert.Equal(t, CopyRequested, m.CopyState)
+	assert.Empty(t, m.ClaimNode, "a cleanup-only executor claims nothing")
+
+	require.NoError(t, h.store.KV.Delete(t.Context(), migrationKey(testAccount, testMigID)))
+	stoppedCopy(h, CopyCopying)
+	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
+		m.Volumes[0].ExportOpen, m.Volumes[0].PublishDone = false, false
+		return nil
+	})
+	require.NoError(t, err)
+	h.expire()
+	cleanup.Scan(t.Context())
+	m = h.record()
+	assert.Equal(t, CopyFailed, m.CopyState)
+	assert.Equal(t, msgDeleteStopped, m.StatusMessage)
+	assert.Empty(t, m.ClaimNode)
+	assert.Equal(t, int64(5), m.ClaimEpoch)
+}
+
 // pauseExports holds the first close until release is closed.
 type pauseExports struct {
 	nodeExports

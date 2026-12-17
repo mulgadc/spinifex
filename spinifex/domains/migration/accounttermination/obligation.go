@@ -41,6 +41,13 @@ func (s *Sealer) leaderMark(ctx context.Context, accountID, key string) (m Mark,
 	return m, true, nil
 }
 
+// Sealed reports, from a read at the stream leader, whether a seal names an
+// operation for the account.
+func (s *Sealer) Sealed(ctx context.Context, accountID string) (bool, error) {
+	_, found, err := s.leaderMark(ctx, accountID, SealKey(accountID))
+	return found, err
+}
+
 // Resolved reports, from reads at the stream leader, whether the seal names
 // this operation and fence while the cleanup obligation is gone.
 func (s *Sealer) Resolved(ctx context.Context, accountID, operationID string, fence uint64) (bool, error) {

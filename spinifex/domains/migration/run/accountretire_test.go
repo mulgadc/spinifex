@@ -404,13 +404,17 @@ func TestTheInventoryReportsEachClassAndWritesNothing(t *testing.T) {
 	assert.True(t, inv.WorkDirPresent)
 	f.untouched(kv, objects)
 
-	// An active account has no seal and no session proof to give.
+	// An active account has no seal: the inventory lists nothing for it.
 	other, err := f.retire.Inventory(t.Context(), otherAccount)
 	require.NoError(t, err)
 	for _, c := range other.Classes {
+		assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status, c.Class)
+		assert.Equal(t, []string{accountlifecyclev1.ReasonDraining}, c.Reasons, c.Class)
+	}
+	// Its data is still there and has no session proof to give.
+	for _, c := range f.retire.scan(t.Context(), otherAccount).Classes {
 		assert.Equal(t, accountlifecyclev1.StatusPresent, c.Status, c.Class)
 	}
-	assert.Empty(t, other.Residue)
 
 	require.True(t, f.run().Clean)
 	assert.True(t, f.inventory().Clean())

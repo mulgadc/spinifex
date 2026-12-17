@@ -262,6 +262,8 @@ type liveServer struct {
 	kv      jetstream.KeyValue
 	workDir string
 	sweeper *run.Sweeper
+	// refuse makes every capability proof fail, as a missing responder does.
+	refuse atomic.Bool
 }
 
 // realServer serves the routes over a real migration bucket for an account
@@ -271,8 +273,9 @@ func realServer(t *testing.T, objects run.Objects) *liveServer {
 	_, nc, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
+	l := &liveServer{nc: nc, kv: kv}
 	sealer := &accounttermination.Sealer{KV: kv, JS: js, Bucket: connect.Bucket,
-		Ready: func(context.Context) bool { return true }, Accounts: terminating{op: "op-1", fence: 2}}
+		Ready: func(context.Context) bool { return !l.refuse.Load() }, Accounts: terminating{op: "op-1", fence: 2}}
 	store := &run.Store{KV: kv, Objects: objects, Bucket: "platform"}
 	workDir := t.TempDir()
 	retire := &run.AccountRetire{
@@ -284,7 +287,8 @@ func realServer(t *testing.T, objects run.Objects) *liveServer {
 	stop, err := (&Server{Open: func(context.Context) (Owner, error) { return owner, nil }}).Serve(nc)
 	require.NoError(t, err)
 	t.Cleanup(stop)
-	return &liveServer{nc: nc, kv: kv, workDir: workDir, sweeper: &run.Sweeper{Retire: retire}}
+	l.workDir, l.sweeper = workDir, &run.Sweeper{Retire: retire}
+	return l
 }
 
 func (l *liveServer) has(t *testing.T, key string) bool {
@@ -382,6 +386,32 @@ func TestS8_MigrationTerminateReturnsBeforeTheRetire(t *testing.T) {
 			assert.Equal(t, []string{accountlifecyclev1.ReasonDraining}, c.Reasons)
 		}
 	}
+	assert.False(t, objects.listed.Load(), "no request lists the account's data")
+}
+
+// A seal refused for a missing capability answer records nothing, and the
+// engine's following inventory answers in bound without a listing.
+func TestS8_ARefusedSealAnswersWithoutAListing(t *testing.T) {
+	objects := &blockingObjects{MemoryObjectStore: objectstore.NewMemoryObjectStore()}
+	l := realServer(t, objects)
+	l.refuse.Store(true)
+	ps, err := accountlifecycle.ComposeParticipants(l.nc, []accountlifecyclev1.Declaration{migrationv1.Declaration()})
+	require.NoError(t, err)
+	client := ps[0].Client
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reply, err := client.Terminate(ctx, accountlifecyclev1.TerminateRequest{AccountID: account, OperationID: "op-1", Fence: 2})
+	require.NoError(t, err)
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(reply.Classes))
+	assert.False(t, l.has(t, accounttermination.SealKey(account)), "a refused seal writes no seal")
+	assert.False(t, l.has(t, accounttermination.ObligationKey(account)), "a refused seal writes no obligation")
+
+	inv, err := client.Inventory(ctx, accountlifecyclev1.InventoryRequest{AccountID: account})
+	require.NoError(t, err)
+	assert.Equal(t, every(accountlifecyclev1.StatusIncomplete), statuses(inv.Classes))
+	_, err = client.Inventory(ctx, accountlifecyclev1.InventoryRequest{AccountID: account, Bounded: true})
+	require.NoError(t, err)
 	assert.False(t, objects.listed.Load(), "no request lists the account's data")
 }
 

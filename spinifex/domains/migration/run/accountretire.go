@@ -135,11 +135,14 @@ const RetirePage = 100
 
 // Inventory reads the account's data and validates each item. It writes
 // nothing. A store, owner or listing that cannot be read whole leaves its
-// class incomplete. While the cleanup obligation exists, every class is
-// incomplete and nothing is listed.
+// class incomplete. Until a seal names an operation and while the cleanup
+// obligation exists, every class is incomplete and nothing is listed.
 func (r *AccountRetire) Inventory(ctx context.Context, accountID string) (AccountInventory, error) {
 	if err := r.check(accountID); err != nil {
 		return AccountInventory{}, err
+	}
+	if inv, ok := r.unsealed(ctx, accountID); ok {
+		return inv, nil
 	}
 	if inv, ok := r.pending(ctx, accountID); ok {
 		return inv, nil
@@ -157,6 +160,30 @@ func (r *AccountRetire) check(accountID string) error {
 	return nil
 }
 
+// unsealed reports an account that no seal names, or whose seal cannot be
+// read at the stream leader, with every class incomplete.
+func (r *AccountRetire) unsealed(ctx context.Context, accountID string) (AccountInventory, bool) {
+	reason := accountlifecyclev1.ReasonStoreError
+	if r.Drain.Sealer != nil {
+		sealed, err := r.Drain.Sealer.Sealed(ctx, accountID)
+		if err == nil && sealed {
+			return AccountInventory{}, false
+		}
+		if err == nil {
+			reason = accountlifecyclev1.ReasonDraining
+		}
+	}
+	return incompleteInventory(reason), true
+}
+
+func incompleteInventory(reason string) AccountInventory {
+	b := newInventory()
+	for _, c := range migrationv1.Declaration().Classes {
+		b.fail(c, reason)
+	}
+	return b.done()
+}
+
 // pending reports an account whose cleanup obligation exists, or cannot be
 // read, with every class incomplete. ok is false when it has none.
 func (r *AccountRetire) pending(ctx context.Context, accountID string) (AccountInventory, bool) {
@@ -168,11 +195,7 @@ func (r *AccountRetire) pending(ctx context.Context, accountID string) (AccountI
 	if err != nil {
 		reason = accountlifecyclev1.ReasonStoreError
 	}
-	b := newInventory()
-	for _, c := range migrationv1.Declaration().Classes {
-		b.fail(c, reason)
-	}
-	return b.done(), true
+	return incompleteInventory(reason), true
 }
 
 // scan lists and validates every item of the account.

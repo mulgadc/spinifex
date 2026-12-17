@@ -496,3 +496,104 @@ func TestCreateLoadBalancer_OVNMissingGroupIsInvalidSecurityGroupAndStoresNothin
 	in.SecurityGroups = nil
 	e.create(t, in)
 }
+
+func (e *ovnCreateEnv) targetGroup(t *testing.T, name, protocol, targetType string) *elbv2.TargetGroup {
+	t.Helper()
+	out, err := e.svc.CreateTargetGroup(context.Background(), &elbv2.CreateTargetGroupInput{
+		Name:       aws.String(name),
+		Protocol:   aws.String(protocol),
+		Port:       aws.Int64(80),
+		VpcId:      aws.String(e.vpcID),
+		TargetType: aws.String(targetType),
+	}, testAccountID)
+	require.NoError(t, err)
+	return out.TargetGroups[0]
+}
+
+func forwardToGroup(tg *elbv2.TargetGroup) []*elbv2.Action {
+	return []*elbv2.Action{{Type: aws.String("forward"), TargetGroupArn: tg.TargetGroupArn}}
+}
+
+func (e *ovnCreateEnv) setPreservation(tg *elbv2.TargetGroup, value string) error {
+	_, err := e.svc.ModifyTargetGroupAttributes(context.Background(), &elbv2.ModifyTargetGroupAttributesInput{
+		TargetGroupArn: tg.TargetGroupArn,
+		Attributes:     []*elbv2.TargetGroupAttribute{{Key: aws.String("preserve_client_ip.enabled"), Value: aws.String(value)}},
+	}, testAccountID)
+	return err
+}
+
+// Verifies: ADR-0020:S7
+// An OVN network load balancer never serves a target group with client IP preservation off.
+func TestADR0020S7_PreservationOffStaysOnLegacy(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	lb := e.create(t, ovnInput("ovn-preserve", e.subnetA))
+	off := e.targetGroup(t, "tcp-ip-off", "TCP", "ip")
+	on := e.targetGroup(t, "tcp-instance-on", "TCP", "instance")
+	udp := e.targetGroup(t, "udp-ip", "UDP", "ip")
+
+	_, err := e.svc.CreateListener(ctx, &elbv2.CreateListenerInput{
+		LoadBalancerArn: lb.LoadBalancerArn, Protocol: aws.String("TCP"), Port: aws.Int64(80), DefaultActions: forwardToGroup(off),
+	}, testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	assert.Equal(t, 400, status)
+	assert.Contains(t, err.Error(), "client IP preservation disabled")
+	listeners, err := e.svc.store.ListListeners(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, listeners)
+	_, gen := e.intentGroups(t, lb)
+	assert.Equal(t, uint64(1), gen)
+	entry, err := e.svc.store.intentGet(ctx, e.record(t, lb).LoadBalancerID)
+	require.NoError(t, err)
+	in, err := networkv1.DecodeNLBIntent(entry.Value())
+	require.NoError(t, err)
+	for _, m := range in.Mappings {
+		assert.Empty(t, m.Listeners, "no listener row serves the refused group")
+	}
+
+	// Groups that keep the client address are served.
+	okListener, err := e.svc.CreateListener(ctx, &elbv2.CreateListenerInput{
+		LoadBalancerArn: lb.LoadBalancerArn, Protocol: aws.String("TCP"), Port: aws.Int64(80), DefaultActions: forwardToGroup(on),
+	}, testAccountID)
+	require.NoError(t, err)
+	_, err = e.svc.CreateListener(ctx, &elbv2.CreateListenerInput{
+		LoadBalancerArn: lb.LoadBalancerArn, Protocol: aws.String("UDP"), Port: aws.Int64(53), DefaultActions: forwardToGroup(udp),
+	}, testAccountID)
+	require.NoError(t, err)
+
+	// ModifyListener refuses a group without preservation.
+	_, err = e.svc.ModifyListener(ctx, &elbv2.ModifyListenerInput{
+		ListenerArn: okListener.Listeners[0].ListenerArn, DefaultActions: forwardToGroup(off),
+	}, testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	got, err := e.svc.store.GetListenerByArn(ctx, aws.StringValue(okListener.Listeners[0].ListenerArn))
+	require.NoError(t, err)
+	assert.Equal(t, aws.StringValue(on.TargetGroupArn), got.DefaultActions[0].TargetGroupArn)
+
+	// ModifyTargetGroupAttributes refuses to turn it off on a group in use.
+	err = e.setPreservation(on, "false")
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	stored, err := e.svc.store.GetTargetGroupByArn(ctx, aws.StringValue(on.TargetGroupArn))
+	require.NoError(t, err)
+	assert.NotEqual(t, "false", stored.Attributes["preserve_client_ip.enabled"])
+
+	// A group that no OVN listener uses can still change, and turning it on is allowed.
+	require.NoError(t, e.setPreservation(off, "false"))
+	require.NoError(t, e.setPreservation(off, "true"))
+}
+
+func TestPreservationOffIsServedByTheVMRealization(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	e.svc.nlbRealization = ""
+	lb := e.create(t, ovnInput("vm-preserve", e.subnetA))
+	off := e.targetGroup(t, "vm-tcp-ip-off", "TCP", "ip")
+	_, err := e.svc.CreateListener(context.Background(), &elbv2.CreateListenerInput{
+		LoadBalancerArn: lb.LoadBalancerArn, Protocol: aws.String("TCP"), Port: aws.Int64(80), DefaultActions: forwardToGroup(off),
+	}, testAccountID)
+	require.NoError(t, err)
+}

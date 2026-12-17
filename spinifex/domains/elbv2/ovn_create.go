@@ -198,3 +198,66 @@ func reserveVIPError(err error, subnetID, requested string) error {
 	}
 	return errors.New(awserrors.ErrorServerInternal)
 }
+
+const preserveClientIPKey = "preserve_client_ip.enabled"
+
+// tgPreservesClientIP reports whether the group keeps the client address.
+// UDP and TCP_UDP groups always do.
+func tgPreservesClientIP(tg *TargetGroupRecord) bool {
+	if tgPreservesClientIPAlways(tg) {
+		return true
+	}
+	v, ok := tg.Attributes[preserveClientIPKey]
+	if !ok || v == "" {
+		v = DefaultTargetGroupAttributes(tg.Protocol, tg.TargetType)[preserveClientIPKey]
+	}
+	return v != "false"
+}
+
+func preservationOffError(tgArn string) error {
+	return awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
+		"Target group '%s' has client IP preservation disabled, which a network load balancer cannot serve here", tgArn)
+}
+
+// checkOVNListenerGroup refuses a group without client IP preservation for an
+// OVN load balancer. The OVN realization does not support preservation off.
+func checkOVNListenerGroup(lb *LoadBalancerRecord, tg *TargetGroupRecord) error {
+	if lb == nil || lb.Realization != RealizationOVN || tgPreservesClientIP(tg) {
+		return nil
+	}
+	return preservationOffError(tg.TargetGroupArn)
+}
+
+// checkOVNGroupInUse refuses to turn preservation off on a group that a
+// listener of an OVN load balancer forwards to.
+func (s *ELBv2ServiceImpl) checkOVNGroupInUse(ctx context.Context, tgArn string) error {
+	listeners, err := s.store.ListListeners(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to list listeners for a target group", "tgArn", tgArn, "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
+	}
+	for _, l := range listeners {
+		uses := false
+		for _, a := range l.DefaultActions {
+			if a.TargetGroupArn == tgArn {
+				uses = true
+			}
+		}
+		if !uses {
+			continue
+		}
+		lb, err := s.store.GetLoadBalancerByArn(ctx, l.LoadBalancerArn)
+		if err != nil {
+			slog.ErrorContext(ctx, "failed to get a load balancer for a target group", "tgArn", tgArn, "err", err)
+			return errors.New(awserrors.ErrorServerInternal)
+		}
+		if lb != nil && lb.Realization == RealizationOVN {
+			return preservationOffError(tgArn)
+		}
+	}
+	return nil
+}
+
+func tgPreservesClientIPAlways(tg *TargetGroupRecord) bool {
+	return tg.Protocol == ProtocolUDP || tg.Protocol == ProtocolTCPUDP
+}

@@ -3285,6 +3285,9 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 			if !isCompatibleProtocol(protocol, tg.Protocol) {
 				return nil, incompatibleGroupError(protocol, tg.TargetGroupArn)
 			}
+			if err := checkOVNListenerGroup(lb, tg); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -3556,6 +3559,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 				if !isCompatibleProtocol(updated.Protocol, tg.Protocol) {
 					return nil, incompatibleGroupError(updated.Protocol, tg.TargetGroupArn)
 				}
+				if err := checkOVNListenerGroup(lb, tg); err != nil {
+					return nil, err
+				}
 			}
 			actions = append(actions, action)
 		}
@@ -3575,6 +3581,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 			}
 			if !isCompatibleProtocol(updated.Protocol, tg.Protocol) {
 				return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+			}
+			if err := checkOVNListenerGroup(lb, tg); err != nil {
+				return nil, err
 			}
 		}
 	}

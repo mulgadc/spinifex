@@ -272,9 +272,9 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 			return run.GenerateProject(cfg, a, accountID, id)
 		},
 		Admissions: gate,
-		NodeID: d.node,
-		Region: d.config.Region,
-		Zone:   d.config.AZ,
+		NodeID:     d.node,
+		Region:     d.config.Region,
+		Zone:       d.config.AZ,
 	}, nil
 }
 

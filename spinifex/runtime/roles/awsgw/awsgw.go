@@ -753,7 +753,7 @@ func launchService(config *config.ClusterConfig) error {
 		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
-		Roster:             capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
+		Roster: capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
 	})
 	// Served whatever the gateway's [migration] setting, so a disabled gateway
 	// still answers the probe of an enabled one.

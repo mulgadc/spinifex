@@ -230,6 +230,7 @@ type Admission struct {
 // presenceEntry is one presence record as the stream leader stores it.
 type presenceEntry struct {
 	Presence
+
 	Revision uint64
 }
 

@@ -32,6 +32,7 @@ const platformBucket = "spinifex-platform"
 // of chosen keys before or after the object is gone.
 type pagedObjects struct {
 	objectstore.ObjectStore
+
 	mu         sync.Mutex
 	failLater  bool
 	addPrefix  bool
@@ -88,6 +89,7 @@ type narrowObjects struct{ Objects }
 // of a chosen filter before its last key, like a lost subscription.
 type faultKV struct {
 	jetstream.KeyValue
+
 	mu        sync.Mutex
 	failPurge string
 	cutWatch  string
@@ -218,7 +220,7 @@ func (f *retireFixture) populate(acct string) {
 
 func (f *retireFixture) putObject(key string) {
 	f.h.t.Helper()
-	_, err := f.objects.ObjectStore.PutObject(f.h.t.Context(), &s3.PutObjectInput{Bucket: aws.String(platformBucket), Key: aws.String(key), Body: strings.NewReader("{}")})
+	_, err := f.objects.PutObject(f.h.t.Context(), &s3.PutObjectInput{Bucket: aws.String(platformBucket), Key: aws.String(key), Body: strings.NewReader("{}")})
 	require.NoError(f.h.t, err)
 }
 

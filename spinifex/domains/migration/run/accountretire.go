@@ -136,17 +136,13 @@ func (r *AccountRetire) Inventory(ctx context.Context, accountID string) (Accoun
 	}
 	b := newInventory()
 	r.objects(ctx, accountID, b)
-	switch {
-	case r.WorkDirs == nil:
+	if r.WorkDirs == nil {
 		b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonOwnerNotStopped)
-	default:
-		present, err := r.WorkDirs.WorkDirPresent(ctx, accountID)
-		if err != nil {
-			b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonStoreError)
-		} else if present {
-			b.inv.WorkDirPresent = true
-			b.count(migrationv1.ClassArtifact)
-		}
+	} else if present, err := r.WorkDirs.WorkDirPresent(ctx, accountID); err != nil {
+		b.fail(migrationv1.ClassArtifact, accountlifecyclev1.ReasonStoreError)
+	} else if present {
+		b.inv.WorkDirPresent = true
+		b.count(migrationv1.ClassArtifact)
 	}
 	r.keys(ctx, accountID, b)
 	r.sessions(ctx, accountID, b)
@@ -237,14 +233,7 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 		if err := proven("the delete of " + it.Key); err != nil {
 			return err
 		}
-		var err error
-		if it.Object {
-			st := r.Drain.Store
-			_, err = st.Objects.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(st.Bucket), Key: aws.String(it.Key)})
-		} else {
-			err = r.Drain.Store.KV.Purge(ctx, it.Key, jetstream.LastRevision(it.Rev))
-		}
-		if err != nil {
+		if !r.deleteItem(ctx, it) {
 			rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireDeleteFailed, Key: it.Key})
 			failed = true
 			return nil
@@ -304,6 +293,17 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 	}
 	rep.Clean = true
 	return rep, nil
+}
+
+// deleteItem removes one item at its listed revision. A failure blocks the
+// pass as a delete-failed blocker; it does not end the retirement.
+func (r *AccountRetire) deleteItem(ctx context.Context, it InventoryItem) bool {
+	st := r.Drain.Store
+	if it.Object {
+		_, err := st.Objects.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(st.Bucket), Key: aws.String(it.Key)})
+		return err == nil
+	}
+	return st.KV.Purge(ctx, it.Key, jetstream.LastRevision(it.Rev)) == nil
 }
 
 // inventory builds the class reports while the items are read.

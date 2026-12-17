@@ -40,7 +40,7 @@ func (h *harness) seal(op string, fence uint64) error {
 	_, err = accounts.Put(h.t.Context(), testAccount, raw)
 	require.NoError(h.t, err)
 	s := &accounttermination.Sealer{KV: h.kv, Ready: func(context.Context) bool { return true },
-		Accounts: accounttermination.IAMAccounts{Reader: iamdomain.NewAccountStatusReader(h.js)}}
+		Accounts: iamAccounts{Reader: iamdomain.NewAccountStatusReader(h.js)}}
 	_, err = s.Seal(h.t.Context(), testAccount, op, fence)
 	return err
 }
@@ -157,6 +157,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 // stallVolumes holds the first volume create until released.
 type stallVolumes struct {
 	*fakeVolumes
+
 	once    sync.Once
 	entered chan struct{}
 	release chan struct{}

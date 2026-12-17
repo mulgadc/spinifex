@@ -40,7 +40,7 @@ func (h *harness) iam(op string, fence uint64) {
 func (h *harness) drainer() *AccountDrain {
 	return &AccountDrain{Store: h.store, Now: h.clock.Now,
 		Sealer: &accounttermination.Sealer{KV: h.kv, JS: h.js, Bucket: connect.Bucket,
-			Accounts: accounttermination.IAMAccounts{Reader: iamdomain.NewAccountStatusReader(h.js)}},
+			Accounts: iamAccounts{Reader: iamdomain.NewAccountStatusReader(h.js)}},
 		Census: &accounttermination.Census{JS: h.js, KV: h.kv, Bucket: connect.Bucket, Window: 30 * time.Second, Now: h.clock.Now}}
 }
 

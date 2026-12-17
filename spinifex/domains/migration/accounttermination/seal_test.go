@@ -68,7 +68,7 @@ func (b bus) account(t *testing.T, id, status, op string, fence uint64) {
 
 func (b bus) sealer(ready bool) *Sealer {
 	return &Sealer{KV: b.kv, JS: b.js, Bucket: testBucket, Ready: func(context.Context) bool { return ready },
-		Accounts: IAMAccounts{Reader: iamdomain.NewAccountStatusReader(b.js)}}
+		Accounts: iamAccounts{Reader: iamdomain.NewAccountStatusReader(b.js)}}
 }
 
 func TestAdmissionIsEnumerableUntilReleased(t *testing.T) {
@@ -242,6 +242,7 @@ func TestALegacyUnboundMarkIsAdoptedByItsOwner(t *testing.T) {
 // once the write of key lands, as a takeover between the seal steps would.
 type fenceBumpKV struct {
 	jetstream.KeyValue
+
 	key  string
 	bump func()
 	once sync.Once

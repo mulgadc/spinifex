@@ -1,10 +1,10 @@
 package run
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -316,7 +316,7 @@ func TestExecRunnerJoinsAChildThatOutlivesOpenTofu(t *testing.T) {
 	stat, serr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if serr == nil {
 		// Only its reaper can still hold it, and only as a zombie.
-		fields := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
+		fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
 		assert.Equal(t, "Z", fields[0], "the child is not running when the run returns")
 	}
 	require.Eventually(t, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }, 5*time.Second, 20*time.Millisecond)
@@ -325,8 +325,12 @@ func TestExecRunnerJoinsAChildThatOutlivesOpenTofu(t *testing.T) {
 // endLog sees the record that an apply logs when it keeps its admission.
 type endLog struct {
 	slog.Handler
+
 	kept chan struct{}
 }
+
+// Enabled lets every record through, since the inner handler discards them.
+func (endLog) Enabled(context.Context, slog.Level) bool { return true }
 
 func (l endLog) Handle(ctx context.Context, r slog.Record) error {
 	if strings.Contains(r.Message, "admission stays held") {
@@ -348,7 +352,7 @@ func TestAnApplyWithARemainingProcessKeepsItsAdmission(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			kept := make(chan struct{})
 			prev := slog.Default()
-			slog.SetDefault(slog.New(endLog{Handler: slog.NewTextHandler(io.Discard, nil), kept: kept}))
+			slog.SetDefault(slog.New(endLog{Handler: slog.DiscardHandler, kept: kept}))
 			t.Cleanup(func() { slog.SetDefault(prev) })
 			tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
 				switch args[0] {

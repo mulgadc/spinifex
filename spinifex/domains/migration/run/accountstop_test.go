@@ -233,6 +233,7 @@ func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
 // pauseExports holds the first close until release is closed.
 type pauseExports struct {
 	nodeExports
+
 	entered chan struct{}
 	release chan struct{}
 	once    *sync.Once
@@ -250,6 +251,7 @@ func (x pauseExports) Unpublish(ctx context.Context, acct, volumeID, node string
 // admission.
 type recordAtRelease struct {
 	accounttermination.Admitter
+
 	h  *harness
 	at chan *Migration
 }
@@ -336,6 +338,7 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 // refuseClose fails each record write that clears the export of src.
 type refuseClose struct {
 	jetstream.KeyValue
+
 	src string
 }
 
@@ -350,7 +353,7 @@ func (r refuseClose) Update(ctx context.Context, key string, value []byte, last 
 // record when value is nil.
 func (r refuseClose) open(ctx context.Context, key string, value []byte) bool {
 	if value == nil {
-		e, err := r.KeyValue.Get(ctx, key)
+		e, err := r.Get(ctx, key)
 		if err != nil {
 			return false
 		}
@@ -421,6 +424,7 @@ func TestStopCloseDue(t *testing.T) {
 // that never answers.
 type stallExports struct {
 	nodeExports
+
 	entered chan struct{}
 }
 
@@ -488,6 +492,7 @@ func TestAnUnansweredPublishIsNotClosedEarly(t *testing.T) {
 // failExports fails each publish with err.
 type failExports struct {
 	nodeExports
+
 	err error
 }
 

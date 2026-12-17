@@ -232,6 +232,7 @@ func TestMigrationGatewayOwnerWiringNeedsBothServices(t *testing.T) {
 // countingJobs is a job service that counts each admitted start.
 type countingJobs struct {
 	migrationawsapi.Jobs
+
 	mu          sync.Mutex
 	assessments int
 	migrations  int

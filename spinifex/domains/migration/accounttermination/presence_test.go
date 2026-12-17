@@ -26,11 +26,13 @@ func (stuckDelete) Delete(context.Context, string, ...jetstream.KVDeleteOpt) err
 // cancel or a lost subscription ends early.
 type cutWatch struct {
 	jetstream.KeyValue
+
 	n int
 }
 
 type cutWatcher struct {
 	jetstream.KeyWatcher
+
 	out chan jetstream.KeyValueEntry
 }
 

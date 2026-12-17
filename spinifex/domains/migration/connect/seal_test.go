@@ -109,6 +109,7 @@ func TestAnUnreadableSealLeavesTheConnection(t *testing.T) {
 // Roles Anywhere call that is slow to answer.
 type stallSessions struct {
 	*fakeSessions
+
 	once    sync.Once
 	entered chan struct{}
 	release chan struct{}
@@ -125,6 +126,7 @@ func (s *stallSessions) CreateSession(ctx context.Context, cert *issuer.ClientCe
 // stallIdentity holds the first identity check until released.
 type stallIdentity struct {
 	*fakeIdentity
+
 	once    sync.Once
 	entered chan struct{}
 	release chan struct{}

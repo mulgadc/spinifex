@@ -1,6 +1,7 @@
 package accountlifecycle
 
 import (
+	"cmp"
 	"fmt"
 	"reflect"
 	"slices"
@@ -195,7 +196,7 @@ func ValidateClassification(record []ClassificationEntry, in ClassificationInput
 				c.add(subject, "not-account-scoped entry needs a reason and its evidence")
 			}
 		case "":
-			c.add(subject, "not classified: "+cmpOr(e.Open, "no reason recorded"))
+			c.add(subject, "not classified: "+cmp.Or(e.Open, "no reason recorded"))
 		default:
 			c.add(subject, fmt.Sprintf("unknown classification %q", e.Class))
 		}
@@ -272,11 +273,4 @@ func entrySubject(e ClassificationEntry) string {
 		return "domain " + e.Domain
 	}
 	return "service " + strings.Join(e.Services, ",")
-}
-
-func cmpOr(s, def string) string {
-	if s == "" {
-		return def
-	}
-	return s
 }

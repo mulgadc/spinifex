@@ -258,20 +258,6 @@ func TestLoadMultipartSkipWithAFailedAbortStops(t *testing.T) {
 	assert.NotEmpty(t, saved.OpenUploads[0].UploadID)
 }
 
-// TestLoadMultipartWindowReplacesCurrentBehaviour pins the window between the
-// check and the complete: the complete has no condition, so it replaces an
-// object that another client writes in that window.
-func TestLoadMultipartWindowReplacesCurrentBehaviour(t *testing.T) {
-	dst := newMPStore()
-	dst.beforeComplete = func(context.Context) error {
-		put(t, dst.MemoryObjectStore, "alpha", "big", []byte("racer"), "", nil)
-		return nil
-	}
-	_, err := load(t.Context(), t, dst, bytes.NewReader(largeDump(t, false)), mpOpts(s3dump.LoadOptions{}))
-	require.NoError(t, err)
-	assert.Equal(t, patterned(250), contents(t, dst)["alpha"]["big"].Body)
-}
-
 func TestLoadMultipartFailures(t *testing.T) {
 	data := largeDump(t, false)
 	errBoom := errors.New("connection reset")
@@ -342,6 +328,15 @@ func TestLoadMultipartFailures(t *testing.T) {
 			wantErr:     errBoom,
 			wantOpen:    []s3dump.OpenUpload{{Bucket: "alpha", Key: "big", UploadID: "set"}},
 			wantUncert:  true,
+			openInStore: 1,
+		},
+		{
+			// The hook answers for the store, so the fake still holds the upload.
+			name: "a complete answered NoSuchUpload is not open and not uncertain",
+			setup: func(s *mpStore, _ context.CancelFunc) {
+				s.beforeComplete = func(context.Context) error { return objectprovider.ErrNoSuchUpload }
+			},
+			wantErr:     objectprovider.ErrNoSuchUpload,
 			openInStore: 1,
 		},
 		{

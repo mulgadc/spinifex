@@ -572,6 +572,9 @@ func loadMultipart(ctx context.Context, store objectprovider.ObjectStore, spool 
 	case err == nil:
 		rep.Written = append(rep.Written, WrittenObject{Bucket: p.Bucket, Key: p.Key, ETag: resp.ETag, VersionID: resp.VersionID})
 		return nil
+	case errors.Is(err, objectprovider.ErrNoSuchUpload):
+		// Another client closed the upload, so nothing is written and nothing is open.
+		return fmt.Errorf("complete %s/%s: %w", p.Bucket, p.Key, err)
 	case refused(err):
 		return abort(fmt.Errorf("complete %s/%s: %w", p.Bucket, p.Key, err))
 	default:

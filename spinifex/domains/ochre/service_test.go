@@ -656,6 +656,45 @@ func TestDelete_ResumesFromDraining(t *testing.T) {
 	assert.Contains(t, h.launcher.terminated, "i-stranded", "the resume must still tear the VM down")
 }
 
+// A failed ENI delete during an explicit Delete must keep the DRAINING record,
+// so a retry can finish the teardown instead of leaking the ENI.
+func TestDelete_FailedENIDeleteKeepsDrainingRecord(t *testing.T) {
+	t.Parallel()
+	h := newLaunchHarness()
+	s, _ := newTestService(t, h, http.StatusOK, sufficientGPU())
+
+	_, err := s.Ensure(t.Context(), &EnsureEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	s.WaitLaunches()
+	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
+	ready, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotEmpty(t, ready.ENIID, "fixture: the endpoint owns an ENI")
+
+	h.vpc.mu.Lock()
+	h.vpc.deleteErr = errors.New("eni delete unavailable")
+	h.vpc.mu.Unlock()
+	_, err = s.Delete(t.Context(), &DeleteEndpointInput{ModelID: testModelID}, "")
+	require.Error(t, err, "a failed ENI delete must fail the Delete")
+
+	kept, found, err := s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found, "the record that names the ENI must stay")
+	assert.Equal(t, StateDraining, kept.State)
+	assert.Equal(t, ready.ENIID, kept.ENIID)
+
+	h.vpc.mu.Lock()
+	h.vpc.deleteErr = nil
+	h.vpc.mu.Unlock()
+	_, err = s.Delete(t.Context(), &DeleteEndpointInput{ModelID: testModelID}, "")
+	require.NoError(t, err)
+	_, found, err = s.store.get(t.Context(), key)
+	require.NoError(t, err)
+	assert.False(t, found, "the retry finishes the teardown")
+	assert.Contains(t, h.vpc.deleted, ready.ENIID)
+}
+
 // testAccountID is a non-Global account, distinct from awsidentifiers.GlobalAccountID,
 // standing in for a real tenant across the account-scoping tests below.
 const testAccountID = "111111111111"

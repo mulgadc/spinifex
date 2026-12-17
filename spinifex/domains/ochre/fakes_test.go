@@ -169,6 +169,8 @@ type fakeVPC struct {
 	// acknowledged create refuse with no effects.
 	acked            []string
 	refuseAllocation error
+	// deleteErr, when set, fails every ENI delete with no effect.
+	deleteErr error
 }
 
 func (f *fakeVPC) CreateNetworkInterface(_ context.Context, in *ec2.CreateNetworkInterfaceInput, _ string) (*ec2.CreateNetworkInterfaceOutput, error) {
@@ -267,6 +269,10 @@ func (f *fakeVPC) DescribeNetworkInterfaces(_ context.Context, in *ec2.DescribeN
 
 func (f *fakeVPC) DeleteNetworkInterface(_ context.Context, in *ec2.DeleteNetworkInterfaceInput, _ string) (*ec2.DeleteNetworkInterfaceOutput, error) {
 	f.mu.Lock()
+	if f.deleteErr != nil {
+		f.mu.Unlock()
+		return nil, f.deleteErr
+	}
 	f.deleted = append(f.deleted, aws.StringValue(in.NetworkInterfaceId))
 	delete(f.records, aws.StringValue(in.NetworkInterfaceId))
 	f.mu.Unlock()

@@ -124,6 +124,26 @@ func TestCreateNetworkInterfaceAcknowledged_FailedAckMakesNoEffects(t *testing.T
 	assert.Equal(t, before, allocatedCount(t, svc, subnetID))
 }
 
+// An acknowledged create with managed attributes is refused before the
+// acknowledgment and before any record, address or port.
+func TestCreateNetworkInterfaceAcknowledged_ManagedAttributesRefused(t *testing.T) {
+	t.Parallel()
+	svc, nc := setupTestVPCServiceWithNC(t)
+	subnetID := createTestSubnet(t, svc, createTestVPC(t, svc, "10.0.0.0/16"), "10.0.1.0/24")
+	before := allocatedCount(t, svc, subnetID)
+	testutil.OverrideVpcdStubResponse(nc, "vpc.create-port", []byte(`{"success":false,"error":"create-port-must-not-run"}`))
+
+	var acked atomic.Bool
+	out, err := svc.createNetworkInterface(context.Background(), servingENIInput(subnetID), testAccountID,
+		ManagedInterface{InterfaceType: InterfaceTypeGatewayLoadBalancer},
+		func(context.Context, string, string) error { acked.Store(true); return nil })
+	require.EqualError(t, err, awserrors.ErrorServerInternal)
+	assert.Nil(t, out)
+	assert.False(t, acked.Load(), "the acknowledgment is not called")
+	assert.Empty(t, subnetENIs(t, svc, subnetID))
+	assert.Equal(t, before, allocatedCount(t, svc, subnetID))
+}
+
 // An exhausted subnet is a proven refusal for the acknowledged call only; the
 // public call keeps its unmarked InternalError.
 func TestCreateNetworkInterfaceAcknowledged_FullSubnetRefusal(t *testing.T) {

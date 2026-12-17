@@ -13,7 +13,7 @@ import {
 } from "@tanstack/react-router"
 import { render, screen, waitFor } from "@testing-library/react"
 import { act } from "react"
-import { describe, expect, it, vi } from "vitest"
+import { beforeAll, describe, expect, it, vi } from "vitest"
 
 const mockBedrockSend = vi.hoisted(() => vi.fn())
 
@@ -125,6 +125,26 @@ function renderAppAt(path: string) {
 }
 
 describe("guardrail detail/edit route nesting", () => {
+  // Code splitting loads each route component on its first visit. Load them
+  // once here, so a test's time budget covers rendering, not the cold import.
+  beforeAll(async () => {
+    const router = createRouter({
+      routeTree,
+      context: { queryClient: createTestQueryClient() },
+    })
+    const paths = [
+      `/bedrock/list-guardrails/${GUARDRAIL_ID}`,
+      `/bedrock/list-guardrails/${GUARDRAIL_ID}/edit`,
+    ]
+    await Promise.all(
+      paths
+        .flatMap((path) => router.matchRoutes(path))
+        .map(async (match) => {
+          await router.loadRouteChunk(router.routesById[match.routeId])
+        }),
+    )
+  })
+
   it("navigating to the edit URL mounts the edit form, not the detail page", async () => {
     seedSend()
     const { router } = renderAppAt(`/bedrock/list-guardrails/${GUARDRAIL_ID}`)

@@ -18,6 +18,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/systemvpc"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 )
 
 // vllmServePort is the vLLM OpenAI-compatible server's listen port, baked
@@ -387,6 +388,10 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	}
 	if in.Stage != nil {
 		if err := in.Stage(ctx, known); err != nil {
+			if !errors.Is(err, kvstore.ErrConflict) {
+				// The inventory may be recorded: keep the volumes it names.
+				retained, unknown = known, true
+			}
 			return nil, fmt.Errorf("bedrock: record launch inventory for %s: %w", in.GroupID, err)
 		}
 	}

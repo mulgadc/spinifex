@@ -100,6 +100,7 @@ func TestProductionClassificationFailsWithItsKnownGaps(t *testing.T) {
 		"domain lambda: no inventory and command client is bound",
 		"domain migration: participant entry names no register row",
 		"domain network: not classified: " + recordOpen(t, "network"),
+		"domain ochre: not classified: " + recordOpen(t, "ochre"),
 		"domain route53: not classified: " + recordOpen(t, "route53"),
 		"domain sqs: no declaration contract",
 		"domain sqs: no inventory and command client is bound",

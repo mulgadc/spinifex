@@ -498,7 +498,7 @@ func ceilDiv(a, b int64) int64 {
 
 // loadMultipart writes a verified spool file in parts. A key that exists
 // before the complete is left as it is; a write by another client between that
-// check and the complete is replaced, because the complete has no condition.
+// check and the end of the complete is replaced, because it has no condition.
 func loadMultipart(ctx context.Context, store objectprovider.ObjectStore, spool *os.File, rec *ObjectRecord, p PlannedObject, opts LoadOptions, rep *LoadReport) error {
 	size, err := partSize(rec.Size, opts.minPartSize())
 	if err != nil {
@@ -527,7 +527,8 @@ func loadMultipart(ctx context.Context, store objectprovider.ObjectStore, spool 
 		if cause == nil {
 			return fmt.Errorf("abort upload %s of %s/%s: %w", id, p.Bucket, p.Key, err)
 		}
-		return fmt.Errorf("%w (and the abort of upload %s failed: %w)", cause, id, err)
+		// RedactError rewrites only the first S3 error, so each one is redacted.
+		return fmt.Errorf("%w (and the abort of upload %s failed: %w)", RedactError(cause), id, RedactError(err))
 	}
 
 	parts := make([]objectprovider.CompletedPart, 0, ceilDiv(rec.Size, size))
@@ -559,6 +560,9 @@ func loadMultipart(ctx context.Context, store objectprovider.ObjectStore, spool 
 		return abort(fmt.Errorf("check %s/%s before the complete: %w", p.Bucket, p.Key, err))
 	}
 
+	if err := ctx.Err(); err != nil {
+		return abort(err)
+	}
 	cctx, cancel := context.WithTimeout(ctx, opts.completeDeadline(rec.Size))
 	defer cancel()
 	resp, err := store.CompleteMultipartUpload(cctx, objectprovider.CompleteMultipartUploadRequest{

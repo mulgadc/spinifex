@@ -119,7 +119,7 @@ AWS and Predastore accept at most 5 GiB in one `PutObject`. Load writes a larger
 
 `--dry-run` shows `(multipart)` after the size of each object that load writes in parts. The label uses the size in the archive listing. Load uses the size of the verified body to select the write path.
 
-**The replace window.** The complete of step 4 has no condition, because Predastore does not accept `If-None-Match` on `CompleteMultipartUpload`. If another client writes the target key after the check of step 3 and before the complete, load replaces the object of that client. The window is one `HeadObject` reply and the complete request. It does not include the time to send the parts. Objects of 5 GiB or less do not have this window.
+**The replace window.** The complete of step 4 has no condition, because Predastore does not accept `If-None-Match` on `CompleteMultipartUpload`. If another client writes the target key after the check of step 3 and before the store publishes the completed object, load replaces the object of that client. The window starts at the `HeadObject` reply and ends when the complete finishes. Predastore writes the whole object again during the complete, so the window can be minutes long for a large object. It does not include the time to send the parts. Objects of 5 GiB or less do not have this window.
 
 **The complete can take minutes.** Predastore writes the whole object again before it replies to the complete. Load waits up to 2 minutes plus 1 minute for each GiB of the object. If the complete does not reply in that time, load stops and puts the key in `uncertain`.
 

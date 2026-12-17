@@ -33,13 +33,14 @@ var s3LoadCmd = &cobra.Command{
 	Use:   "load [<file>|-]",
 	Short: "Write the objects of an archive into the object store",
 	Long: `Write the objects of an archive, from a file or stdin, into the object store.
-Load creates missing buckets and never replaces or deletes an object. It checks
-every target key before the first write. On failure it writes a JSON report of the
+Load creates missing buckets and never deletes an object. It replaces an object
+only in the multipart window below. It checks every target key before the first write. On failure it writes a JSON report of the
 buckets it created, the objects it wrote and the multipart uploads it left open.
 
 Load writes an object above 5 GiB with a multipart upload. It checks the target key
 again just before the complete. If another client writes that key after this check
-and before the complete, load replaces that client's object.`,
+and before the store publishes the completed object, load replaces that client's
+object. The store can take minutes to complete a large object.`,
 	Args:          cobra.MaximumNArgs(1),
 	RunE:          runS3Load,
 	SilenceUsage:  true,

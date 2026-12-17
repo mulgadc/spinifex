@@ -5,10 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -31,6 +35,7 @@ type mpStore struct {
 	onPart         func(n int32) error
 	// beforeCheck runs before a HeadObject that follows the last part.
 	beforeCheck    func()
+	afterCheck     func()
 	beforeComplete func(ctx context.Context) error
 	onAbort        func() error
 
@@ -72,7 +77,11 @@ func (s *mpStore) HeadObject(ctx context.Context, req objectprovider.HeadObjectR
 	if s.parts.Load() > 0 && s.beforeCheck != nil {
 		s.beforeCheck()
 	}
-	return s.MemoryObjectStore.HeadObject(ctx, req)
+	resp, err := s.MemoryObjectStore.HeadObject(ctx, req)
+	if s.parts.Load() > 0 && s.afterCheck != nil {
+		s.afterCheck()
+	}
+	return resp, err
 }
 
 func (s *mpStore) CompleteMultipartUpload(ctx context.Context, req objectprovider.CompleteMultipartUploadRequest) (*objectprovider.PutObjectResponse, error) {
@@ -295,6 +304,12 @@ func TestLoadMultipartFailures(t *testing.T) {
 			wantAborts: 1,
 		},
 		{
+			name:       "an interrupt after the check aborts",
+			setup:      func(s *mpStore, cancel context.CancelFunc) { s.afterCheck = cancel },
+			wantErr:    context.Canceled,
+			wantAborts: 1,
+		},
+		{
 			name: "an abort that fails is an open upload",
 			setup: func(s *mpStore, _ context.CancelFunc) {
 				s.onPart = failPart(2, objectprovider.ErrAccessDenied)
@@ -395,5 +410,29 @@ func failPart(n int32, err error) func(int32) error {
 			return err
 		}
 		return nil
+	}
+}
+
+// TestLoadAbortErrorKeepsNoPartOfEitherS3Reply fails a part and then the abort,
+// both with an S3 reply that holds a token.
+func TestLoadAbortErrorKeepsNoPartOfEitherS3Reply(t *testing.T) {
+	s3Err := func(op string) error {
+		return &smithy.OperationError{ServiceID: "S3", OperationName: op, Err: &awshttp.ResponseError{
+			ResponseError: &smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusForbidden}},
+				Err:      &smithy.GenericAPIError{Code: "AccessDenied", Message: "see https://proxy.example/tok3n/" + op},
+			},
+		}}
+	}
+	dst := newMPStore()
+	dst.onPart = failPart(2, s3Err("UploadPart"))
+	dst.onAbort = func() error { return s3Err("AbortMultipartUpload") }
+	rep, err := load(t.Context(), t, dst, bytes.NewReader(largeDump(t, false)), mpOpts(s3dump.LoadOptions{ReportDir: t.TempDir()}))
+	require.Error(t, err)
+	saved := readReport(t, rep)
+	for _, msg := range []string{err.Error(), saved.Error} {
+		assert.Contains(t, msg, "operation error S3: UploadPart, HTTP 403")
+		assert.Contains(t, msg, "operation error S3: AbortMultipartUpload, HTTP 403")
+		assert.NotContains(t, msg, "tok3n")
 	}
 }

@@ -121,44 +121,6 @@ func LBNameKey(name, accountID string) string {
 	return KeyPrefixLBName + accountID + "." + name
 }
 
-// errLBNameRetained is ClaimLBName's answer for a sealed or marked fixture
-// owner, which holds its name at any age.
-var errLBNameRetained = errors.New("elbv2: LB name retained by a fixture owner")
-
-// fixtureLifecycleKeys are the owner members that decide whether a name row
-// is live, sealed or marked for deletion.
-var fixtureLifecycleKeys = []string{"deleting", "sealed"}
-
-// fixtureLifecycle reads a name row's members. alias is true when a lifecycle
-// member has a key other than its exact name that Go still decodes into it.
-func fixtureLifecycle(raw []byte) (row map[string]json.RawMessage, alias bool, err error) {
-	if err := json.Unmarshal(raw, &row); err != nil {
-		return nil, false, err
-	}
-	for k := range row {
-		for _, name := range fixtureLifecycleKeys {
-			if k != name && strings.EqualFold(k, name) {
-				alias = true
-			}
-		}
-	}
-	return row, alias, nil
-}
-
-// fixtureRetained is true for a sealed fixture owner row, a row with a
-// deletion field whatever its value, or a row with a lifecycle key alias.
-func fixtureRetained(raw []byte) bool {
-	row, alias, err := fixtureLifecycle(raw)
-	if err != nil {
-		return false
-	}
-	if _, ok := row["deleting"]; ok || alias {
-		return true
-	}
-	var sealed bool
-	return json.Unmarshal(row["sealed"], &sealed) == nil && sealed
-}
-
 // definiteKVConflict is true when the server refused a conditional write, so
 // the write did not happen. Any other error leaves the outcome unknown.
 func definiteKVConflict(err error) bool {
@@ -189,9 +151,6 @@ func (s *Store) ClaimLBName(ctx context.Context, name, accountID, lbID string) (
 			}
 			return false, false, fmt.Errorf("kv get %s: %w", key, gerr)
 		}
-		if fixtureRetained(entry.Value()) {
-			return false, false, errLBNameRetained
-		}
 		claim := decodeLBNameClaim(entry.Value())
 		if claim.OwnerID != "" && claim.OwnerID != lbID {
 			rec, rerr := s.GetLoadBalancer(ctx, claim.OwnerID)
@@ -221,7 +180,7 @@ func (s *Store) ClaimLBName(ctx context.Context, name, accountID, lbID string) (
 }
 
 // ReleaseLBName deletes lbID's own name claim at the revision it read. A
-// missing key, a fixture row or another holder is success with no write, so a
+// missing key or another holder is success with no write, so a
 // late rollback or delete never removes a later owner's name.
 func (s *Store) ReleaseLBName(ctx context.Context, name, accountID, lbID string) error {
 	key := LBNameKey(name, accountID)
@@ -233,7 +192,7 @@ func (s *Store) ReleaseLBName(ctx context.Context, name, accountID, lbID string)
 		if err != nil {
 			return fmt.Errorf("kv get %s: %w", key, err)
 		}
-		if fixtureRetained(entry.Value()) || decodeLBNameClaim(entry.Value()).OwnerID != lbID {
+		if decodeLBNameClaim(entry.Value()).OwnerID != lbID {
 			return nil
 		}
 		derr := s.kv.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))

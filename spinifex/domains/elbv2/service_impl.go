@@ -1457,9 +1457,6 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	// Atomically claim the name before ENI/VM work. SDK retries lose the claim;
 	// orphaned claims from crashed creates are reclaimed. Every failure releases it.
 	claimOK, claimDup, claimErr := s.store.ClaimLBName(ctx, name, accountID, lbID)
-	if errors.Is(claimErr, errLBNameRetained) {
-		return nil, errDuplicateLoadBalancerName(name)
-	}
 	if claimErr != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: name claim failed", "name", name, "err", claimErr)
 		return nil, errors.New(awserrors.ErrorServerInternal)

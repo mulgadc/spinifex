@@ -70,7 +70,8 @@ func TestMigrationQuotaServiceReadsTheQuotaSectionOfAWSGWConfig(t *testing.T) {
 }
 
 // The migration close succeeds only on a node reply that tore an export
-// down. A reply that the node had no export of the volume is no close.
+// down. A reply that the node had no export of the volume is no close; a
+// restarted provider that reaped an unregistered nbdkit gives that reply.
 func TestMigrationUnpublishNeedsATornDownExport(t *testing.T) {
 	for name, tornDown := range map[string]bool{"torn down": true, "no export": false} {
 		t.Run(name, func(t *testing.T) {

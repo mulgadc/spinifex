@@ -589,7 +589,8 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: corrupted ENI record", "eniId", eniId, "accountID", accountID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if input.SourceDestCheck != nil && isRequesterManaged(&record) {
+	// A gateway interface carries no security group, so its groups stay as they are.
+	if (input.SourceDestCheck != nil && isRequesterManaged(&record)) || (len(input.Groups) > 0 && record.hidesGroups()) {
 		return nil, awserrors.Errorf(awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
 	}
 

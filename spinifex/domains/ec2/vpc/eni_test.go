@@ -1873,6 +1873,25 @@ func TestModifyNetworkInterfaceAttribute_SourceDestCheckRequesterManaged(t *test
 	assert.Equal(t, rev, storedENIRevision(t, svc, eniId), "nothing is written")
 }
 
+// A gateway load balancer interface carries no security group, so a customer
+// cannot set one on it.
+func TestModifyNetworkInterfaceAttribute_GroupsOnAGatewayInterface(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	vpcID := createTestVPC(t, svc, "10.0.0.0/16")
+	subnetId := createTestSubnet(t, svc, vpcID, "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+	require.NoError(t, svc.UpdateENI(testAccountID, eniId, func(r *ENIRecord) {
+		r.InterfaceType = InterfaceTypeGatewayLoadBalancerEndpoint
+	}))
+	rev := storedENIRevision(t, svc, eniId)
+
+	_, err := svc.ModifyNetworkInterfaceAttribute(t.Context(), &ec2.ModifyNetworkInterfaceAttributeInput{
+		NetworkInterfaceId: aws.String(eniId), Groups: aws.StringSlice([]string{"sg-00000000000000001"})}, testAccountID)
+	testutil.RequireAWSError(t, err, awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
+	assert.Equal(t, rev, storedENIRevision(t, svc, eniId), "nothing is written")
+}
+
 // olderENIRecord is the record as a daemon before the check field encodes it.
 type olderENIRecord struct {
 	NetworkInterfaceId string            `json:"network_interface_id"`

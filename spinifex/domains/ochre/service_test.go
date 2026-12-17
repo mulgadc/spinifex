@@ -172,7 +172,8 @@ func TestEnsure_ReachesReady(t *testing.T) {
 
 // A VM the launch reported started has run, so a later readiness failure
 // keeps it, its ENI, its weights volumes and the record naming them.
-func TestEnsure_ReadinessFailureAfterStartedVMRetainsVMAndDependents(t *testing.T) {
+// Verifies: ADR-0003:S7.
+func TestS7_ReadinessFailureKeepsStartedVMAndDependents(t *testing.T) {
 	t.Parallel()
 	h := newLaunchHarness()
 	s, _ := newTestService(t, h, http.StatusServiceUnavailable, sufficientGPU())
@@ -181,28 +182,28 @@ func TestEnsure_ReadinessFailureAfterStartedVMRetainsVMAndDependents(t *testing.
 	require.NoError(t, err)
 	s.WaitLaunches()
 
-	require.Len(t, h.launcher.launches(), 1, "the fake launch must have started exactly one VM")
-	assert.Empty(t, h.launcher.terminations(), "a started VM must not be terminated after readiness fails")
-	assert.Empty(t, h.vpc.detached, "the started VM's ENI must not be detached")
-	assert.Empty(t, h.vpc.deleted, "the started VM's ENI must not be deleted")
-	assert.Empty(t, h.volumes.deleted, "the started VM's weights volumes must not be deleted")
+	require.Len(t, h.launcher.launches(), 1, "ADR-0003:S7: the fake launch must have started exactly one VM")
+	assert.Empty(t, h.launcher.terminations(), "ADR-0003:S7: a started VM must not be terminated after readiness fails")
+	assert.Empty(t, h.vpc.detached, "ADR-0003:S7: the started VM's ENI must not be detached")
+	assert.Empty(t, h.vpc.deleted, "ADR-0003:S7: the started VM's ENI must not be deleted")
+	assert.Empty(t, h.volumes.deleted, "ADR-0003:S7: the started VM's weights volumes must not be deleted")
 
 	desc, err := s.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID}, "")
 	require.NoError(t, err)
 	got := desc.Endpoint
-	assert.Equal(t, StateStarting, got.State, "the record stays STARTING, naming what it owns")
-	assert.Equal(t, "i-1", got.InstanceID)
-	assert.Equal(t, "eni-2", got.ENIID)
-	assert.NotEmpty(t, got.PrivateIP)
-	assert.Empty(t, got.BaseURL, "an endpoint that never became ready publishes no address")
+	assert.Equal(t, StateStarting, got.State, "ADR-0003:S7: the record stays STARTING, naming what it owns")
+	assert.Equal(t, "i-1", got.InstanceID, "ADR-0003:S7: the record names the started VM")
+	assert.Equal(t, "eni-2", got.ENIID, "ADR-0003:S7: the record names the VM's ENI")
+	assert.NotEmpty(t, got.PrivateIP, "ADR-0003:S7: the record keeps the VM's address")
+	assert.Empty(t, got.BaseURL, "ADR-0003:S7: an endpoint that never became ready publishes no address")
 	volumes := make([]string, 0, len(got.Members))
 	for _, m := range got.Members {
 		volumes = append(volumes, m.WeightsVolumeID)
 	}
-	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes)
-	assert.Contains(t, volumes, got.WeightsVolumeID)
-	assert.Nil(t, got.PendingENI, "the staged inventory replaced the pending ENI")
-	assert.EqualValues(t, 8, got.Generation, "three member acknowledgments precede the staged inventory and instance ID")
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes, "ADR-0003:S7: the record names every weights volume")
+	assert.Contains(t, volumes, got.WeightsVolumeID, "ADR-0003:S7: the primary weights volume is one of them")
+	assert.Nil(t, got.PendingENI, "ADR-0003:S7: the staged inventory replaced the pending ENI")
+	assert.EqualValues(t, 8, got.Generation, "ADR-0003:S7: three member acknowledgments precede the staged inventory and instance ID")
 }
 
 // definiteRefusal is a launcher refusal marked as made before any guest started.

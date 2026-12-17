@@ -6,7 +6,8 @@
 # names its object after the host architecture.
 #
 # The scripts run in a fixture repo with every libguestfs, qemu, download and
-# spx tool replaced by a stub that logs its arguments.
+# spx tool replaced by a stub that logs its arguments. The KVM check reads
+# $FAKE_KVM, so both resize paths run the same way on every host.
 set -eu
 
 SCRIPTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -24,6 +25,11 @@ echo "-- build-system-image.sh / publish-system-image.sh"
 REPO="$TMP/repo"
 mkdir -p "$REPO/scripts" "$TMP/bin"
 cp "$SCRIPTS_DIR/build-system-image.sh" "$SCRIPTS_DIR/publish-system-image.sh" "$REPO/scripts/"
+sed -i 's|\[\[ -w /dev/kvm \]\]|[[ -w "$FAKE_KVM" ]]|' "$REPO/scripts/build-system-image.sh"
+grep -qF '[[ -w "$FAKE_KVM" ]]' "$REPO/scripts/build-system-image.sh" ||
+    { echo "FAIL - build-system-image.sh has no [[ -w /dev/kvm ]] check to replace"; exit 1; }
+KVM="$TMP/kvm" NOKVM="$TMP/no-kvm"
+: > "$KVM"
 
 # Stubs. uname reports FAKE_ARCH; the others log to CALLS and make any output
 # file the real tool would.
@@ -51,7 +57,13 @@ echo "virt-resize $*" >> "$CALLS"
 for last; do :; done
 : > "$last"
 EOF
-for tool in guestfish virt-customize virt-sparsify spx aws sha256sum; do
+# inspect-os names partition 3, as after a virt-resize that renumbers them.
+cat > "$TMP/bin/guestfish" <<'EOF'
+#!/bin/sh
+echo "guestfish $*" >> "$CALLS"
+case "$*" in *inspect-os*) echo /dev/sda3 ;; esac
+EOF
+for tool in virt-customize virt-sparsify spx aws sha256sum; do
     printf '#!/bin/sh\necho "%s $*" >> "$CALLS"\n' "$tool" > "$TMP/bin/$tool"
 done
 chmod +x "$TMP/bin/"*
@@ -70,7 +82,8 @@ write_manifest() {
     } > "$REPO/manifest.conf"
 }
 
-# run <arch> <out> [flags...] runs the build in a fresh build dir.
+# run <arch> <out> [flags...] runs the build in a fresh build dir, with KVM
+# unless FAKE_KVM is set.
 run() {
     arch=$1 out=$2
     shift 2
@@ -78,7 +91,7 @@ run() {
     mkdir -p "$TMP/build"
     : > "$TMP/calls"
     set +e
-    FAKE_ARCH=$arch CALLS="$TMP/calls" SYSTEM_IMAGE_BUILD_DIR="$TMP/build" PATH="$TMP/bin:$PATH" \
+    FAKE_KVM=${FAKE_KVM:-$KVM} FAKE_ARCH=$arch CALLS="$TMP/calls" SYSTEM_IMAGE_BUILD_DIR="$TMP/build" PATH="$TMP/bin:$PATH" \
         bash "$REPO/scripts/build-system-image.sh" "$REPO/manifest.conf" --no-cache "$@" > "$out" 2>&1
     rc=$?
     set -e
@@ -93,6 +106,13 @@ has "$TMP/arm" "generic_alpine-3.24.1-aarch64-uefi-cloudinit-r0.qcow2" "aarch64:
 has "$TMP/arm" "virt-resize --expand /dev/sda2" "aarch64: grows root partition 2 of the GPT image"
 lacks "$TMP/arm" "guestfish" "aarch64: no whole-disk resize2fs"
 has "$TMP/arm" "spx admin images import --file $TMP/build/rds-test-image-build/rds-test-alpine.raw --distro alpine --version 3.24.1 --arch arm64 --boot-mode uefi" "aarch64: imports as arm64 uefi"
+
+FAKE_KVM=$NOKVM run aarch64 "$TMP/arm-nokvm" --import || { fail "aarch64 build without KVM exits 0"; cat "$TMP/arm-nokvm"; }
+has "$TMP/arm-nokvm" "virt-resize --expand /dev/sda2 --no-expand-content" "aarch64 without KVM: grows partition 2 but not its file system"
+has "$TMP/arm-nokvm" "guestfish --ro -a $TMP/build/rds-test-image-build/rds-test-alpine.qcow2 run : inspect-os" "aarch64 without KVM: finds the root again after the resize"
+has "$TMP/arm-nokvm" ": umount-all : e2fsck /dev/sda3 forceall:true : resize2fs /dev/sda3" "aarch64 without KVM: resizes the root that inspect-os found"
+has "$TMP/arm-nokvm" "virt-customize -a $TMP/build/rds-test-image-build/rds-test-alpine.qcow2 --network --run-command date -u -s" "aarch64 without KVM: sets the appliance clock"
+has "$TMP/arm-nokvm" "--arch arm64 --boot-mode uefi" "aarch64 without KVM: imports as arm64 uefi"
 
 run aarch64 "$TMP/arm-hint" || { fail "aarch64 build without import exits 0"; cat "$TMP/arm-hint"; }
 has "$TMP/arm-hint" "--arch arm64 --boot-mode uefi" "aarch64: the printed import command says arm64 uefi"

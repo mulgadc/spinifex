@@ -45,8 +45,6 @@ func HostedSamples() ([]HostedSample, error) {
 			v.Set("TestId", "nt-sample")
 		case "DescribeDBInstances":
 			v.Set("DBInstanceIdentifier", "sample-db")
-		case "DescribeVolumes":
-			v.Set("VolumeId.1", "vol-0123456789abcdef0")
 		}
 		add(service, action, http.MethodPost, "/", strings.NewReader(v.Encode()),
 			"Content-Type", "application/x-www-form-urlencoded; charset=utf-8")

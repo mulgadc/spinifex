@@ -5,11 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	pathpkg "path"
-	"strconv"
 	"strings"
-
-	"github.com/aws/aws-sdk-go/service/ec2"
-	"github.com/mulgadc/spinifex/spinifex/ingress/aws/query"
 )
 
 // hostedOperation is one console request shape that the hosted proxy signs:
@@ -328,33 +324,5 @@ func (t *hostedTable) classifyQuery(method string, u *url.URL, h http.Header, bo
 	if action == "DescribeDBInstances" && (len(form["DBInstanceIdentifier"]) != 1 || form.Get("DBInstanceIdentifier") == "") {
 		return hostedOperation{}, hostedRefusedError("instance read without one instance identifier")
 	}
-	// An unnamed volume read lists every volume; named IDs are point reads.
-	if action == "DescribeVolumes" && service == "ec2" && !volumeIDsOnly(form) {
-		return hostedOperation{}, hostedRefusedError("volume read without explicit volume IDs")
-	}
 	return hostedOperation{Service: service, Action: action}, nil
-}
-
-// volumeIDsOnly reports whether the gateway decoder reads at least one volume
-// ID, each at its own VolumeId.n field and not blank. A read without one would
-// list every volume in the account. A repeated field is refused as ambiguous.
-func volumeIDsOnly(form url.Values) bool {
-	params := make(map[string]string, len(form))
-	for key, values := range form {
-		if len(values) != 1 {
-			return false
-		}
-		params[key] = values[0]
-	}
-	var in ec2.DescribeVolumesInput
-	if err := query.QueryParamsToStruct(params, &in); err != nil || len(in.VolumeIds) == 0 {
-		return false
-	}
-	for i, id := range in.VolumeIds {
-		v, ok := params["VolumeId."+strconv.Itoa(i+1)]
-		if id == nil || !ok || *id != v || strings.TrimSpace(v) == "" {
-			return false
-		}
-	}
-	return true
 }

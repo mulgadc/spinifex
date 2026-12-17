@@ -303,3 +303,21 @@ func TestNLBIntentPass_ReadsSubnetsOncePerVPC(t *testing.T) {
 	e.rec.pass(context.Background())
 	assert.Equal(t, 1, e.subnets.calls)
 }
+
+func TestCompileNLBIntent_CarriesTargetGroupAndStickiness(t *testing.T) {
+	const stickyArn = "arn:aws:elasticloadbalancing:ap-southeast-2:123456789012:targetgroup/sticky/f00"
+	plain := intentTG(intentTGArn, nil, intentTarget("10.0.1.5", 8080))
+	sticky := intentTG(stickyArn, map[string]string{AttrStickinessEnabled: "true"}, intentTarget("10.0.1.6", 8080))
+	in := compileFor(t, intentLB(map[string]string{AttrCrossZone: "true"}), []*ListenerRecord{
+		intentListener("l1", ProtocolTCP, 80, intentTGArn),
+		intentListener("l2", ProtocolTCP, 81, stickyArn),
+	}, plain, sticky)
+
+	ls := in.Mappings[0].Listeners
+	require.Len(t, ls, 2)
+	assert.Equal(t, plain.TargetGroupID, ls[0].TargetGroupID)
+	assert.Equal(t, networkv1.NLBStickiness{Enabled: false, Type: "source_ip"}, ls[0].Stickiness)
+	assert.False(t, ls[0].Stickiness.SourceIP(), "a default group has type source_ip but is not sticky")
+	assert.Equal(t, sticky.TargetGroupID, ls[1].TargetGroupID)
+	assert.True(t, ls[1].Stickiness.SourceIP())
+}

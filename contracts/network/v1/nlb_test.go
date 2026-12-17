@@ -17,7 +17,8 @@ func TestNLBIntentBucket(t *testing.T) {
 func TestNLBIntent_JSON(t *testing.T) {
 	golden := `{"format_version":1,"account_id":"123456789012","vpc_id":"vpc-1","load_balancer_id":"abc123","generation":3,` +
 		`"security_group_ids":["sg-1"],"mappings":[{"subnet_id":"subnet-a","availability_zone":"ap-southeast-2a",` +
-		`"private_vip":"10.0.1.10","public_vip":"","listeners":[{"protocol":"tcp","port":443,` +
+		`"private_vip":"10.0.1.10","public_vip":"","listeners":[{"protocol":"tcp","port":443,"target_group_id":"tg1",` +
+		`"stickiness":{"enabled":true,"type":"source_ip"},` +
 		`"health_check":{"enabled":true,"protocol":"TCP","port":"traffic-port","interval_seconds":30,"timeout_seconds":10,` +
 		`"healthy_threshold":5,"unhealthy_threshold":2},"backends":[{"ip":"10.0.1.5","port":8443}]}]}]}`
 	in := networkv1.NLBIntent{
@@ -30,7 +31,8 @@ func TestNLBIntent_JSON(t *testing.T) {
 		Mappings: []networkv1.NLBMapping{{
 			SubnetID: "subnet-a", AvailabilityZone: "ap-southeast-2a", PrivateVIP: "10.0.1.10",
 			Listeners: []networkv1.NLBListener{{
-				Protocol: "tcp", Port: 443,
+				Protocol: "tcp", Port: 443, TargetGroupID: "tg1",
+				Stickiness: networkv1.NLBStickiness{Enabled: true, Type: "source_ip"},
 				HealthCheck: networkv1.NLBHealthCheck{
 					Enabled: true, Protocol: "TCP", Port: "traffic-port",
 					IntervalSeconds: 30, TimeoutSeconds: 10, HealthyThreshold: 5, UnhealthyThreshold: 2,
@@ -54,4 +56,10 @@ func TestDecodeNLBIntent_RefusesUnknownVersion(t *testing.T) {
 	require.Error(t, err)
 	_, err = networkv1.DecodeNLBIntent([]byte(`{"load_balancer_id":"abc123"}`))
 	require.Error(t, err)
+}
+
+func TestNLBStickiness_SourceIPNeedsEnabledAndType(t *testing.T) {
+	assert.True(t, networkv1.NLBStickiness{Enabled: true, Type: "source_ip"}.SourceIP())
+	assert.False(t, networkv1.NLBStickiness{Enabled: false, Type: "source_ip"}.SourceIP())
+	assert.False(t, networkv1.NLBStickiness{Enabled: true, Type: "source_ip_dest_ip"}.SourceIP())
 }

@@ -66,6 +66,18 @@ func crossZoneEnabled(lb *LoadBalancerRecord, tg *TargetGroupRecord) bool {
 	return v == "true"
 }
 
+// targetGroupStickiness returns the stickiness attributes of tg, with the
+// protocol defaults for the ones it does not set.
+func targetGroupStickiness(tg *TargetGroupRecord) networkv1.NLBStickiness {
+	attr := func(key string) string {
+		if v, ok := tg.Attributes[key]; ok {
+			return v
+		}
+		return DefaultTargetGroupAttributes(tg.Protocol, tg.TargetType)[key]
+	}
+	return networkv1.NLBStickiness{Enabled: attr(AttrStickinessEnabled) == "true", Type: attr(AttrStickinessType)}
+}
+
 // nlbProtocols returns the intent protocols a listener protocol compiles to.
 // Others (TLS, HTTP) have none.
 func nlbProtocols(p string) []string {
@@ -160,10 +172,13 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 			})
 			backends = slices.Compact(backends)
 			hc := tg.HealthCheck
+			sticky := targetGroupStickiness(tg)
 			for _, proto := range protos {
 				m.Listeners = append(m.Listeners, networkv1.NLBListener{
-					Protocol: proto,
-					Port:     int(l.Port),
+					Protocol:      proto,
+					Port:          int(l.Port),
+					TargetGroupID: tg.TargetGroupID,
+					Stickiness:    sticky,
 					Backends: slices.Clone(backends),
 					HealthCheck: networkv1.NLBHealthCheck{
 						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path,

@@ -40,10 +40,24 @@ type NLBMapping struct {
 // NLBListener is one protocol and port with the targets eligible behind the
 // VIP of its mapping. Protocol is "tcp" or "udp".
 type NLBListener struct {
-	Protocol    string         `json:"protocol"`
-	Port        int            `json:"port"`
-	HealthCheck NLBHealthCheck `json:"health_check"`
-	Backends    []NLBBackend   `json:"backends"`
+	Protocol      string         `json:"protocol"`
+	Port          int            `json:"port"`
+	TargetGroupID string         `json:"target_group_id"`
+	Stickiness    NLBStickiness  `json:"stickiness"`
+	HealthCheck   NLBHealthCheck `json:"health_check"`
+	Backends      []NLBBackend   `json:"backends"`
+}
+
+// NLBStickiness holds the effective stickiness attributes of the target group.
+type NLBStickiness struct {
+	Enabled bool   `json:"enabled"`
+	Type    string `json:"type"`
+}
+
+// SourceIP reports whether the listener keeps each client on one target by
+// source address. The type alone does not count: stickiness must be enabled.
+func (s NLBStickiness) SourceIP() bool {
+	return s.Enabled && s.Type == "source_ip"
 }
 
 // NLBBackend is one eligible target address and port.

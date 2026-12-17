@@ -5,20 +5,19 @@ import (
 
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 )
 
-// migrationWiring is what this daemon has installed for migration. A daemon
-// that disables migration owns no copy work; an enabled one needs its executor.
-// Without a config the setting is unknown, so the owner wiring is not proven.
+// migrationWiring is what this daemon has installed for migration. Every
+// daemon serves the participant routes and runs the cleanup loop; an enabled
+// one also needs its executor. Without a config the setting is unknown.
 func (d *Daemon) migrationWiring() capability.Wiring {
-	return capability.Wiring{
-		AdmissionSeal: func() bool {
-			return d.config != nil && (!d.config.Migration.Enabled || d.migrationCopyAdmits.Load())
-		},
-		Owner: func() bool {
-			return d.config != nil && (!d.config.Migration.Enabled || d.migrationCopyRunning.Load())
-		},
+	if d.config == nil {
+		never := func() bool { return false }
+		return capability.Wiring{AdmissionSeal: never, ParticipantRoutes: never, CleanupLoop: never, Owner: never}
 	}
+	return migrationcleanup.Wiring(d.migrationCleanup.Load, d.config.Migration.Enabled,
+		d.migrationCopyAdmits.Load, d.migrationCopyRunning.Load)
 }
 
 // migrationCapability answers the gateway's readiness probe for this daemon.

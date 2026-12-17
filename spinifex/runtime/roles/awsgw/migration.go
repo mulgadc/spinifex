@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
@@ -22,6 +23,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -88,13 +90,31 @@ func migrationReady(record func() error, probe func(context.Context) error) func
 	}
 }
 
-// migrationGatewayWiring is what this gateway has installed for migration. A
-// disabled gateway owns no migration state; an enabled one needs both services.
-func migrationGatewayWiring(enabled bool, deps migrationawsapi.Deps) capability.Wiring {
-	return capability.Wiring{
-		AdmissionSeal: func() bool { return !enabled || admissionsInstalled(deps) },
-		Owner:         func() bool { return !enabled || (deps.Connections != nil && deps.Jobs != nil) },
-	}
+// migrationGatewayWiring is what this gateway has installed for migration.
+// Every gateway composes the participant; an enabled one also needs both
+// services.
+func migrationGatewayWiring(enabled bool, deps migrationawsapi.Deps, cleanup func() *migrationcleanup.Cleanup) capability.Wiring {
+	return migrationcleanup.Wiring(cleanup, enabled, func() bool { return admissionsInstalled(deps) },
+		func() bool { return deps.Connections != nil && deps.Jobs != nil })
+}
+
+// migrationCleanupRetry is how long the gateway waits before it starts the
+// migration cleanup again after a failed start.
+const migrationCleanupRetry = 10 * time.Second
+
+// startMigrationCleanup serves this gateway's part of an account deletion,
+// whatever its migration setting is, until ctx ends. An enabled gateway's
+// job service serves the work directory, so an apply and a retire share its lock.
+func startMigrationCleanup(ctx context.Context, js jetstream.JetStream, deps migrationawsapi.Deps, env migrationEnv) func() *migrationcleanup.Cleanup {
+	var started atomic.Pointer[migrationcleanup.Cleanup]
+	jobs, _ := deps.Jobs.(*run.Service)
+	cfg := migrationcleanup.Config{NC: env.NATS, JS: js, Role: migrationv1.RoleGateway, Node: env.NodeID,
+		Roster: env.Roster, Objects: env.Objects, Bucket: env.Bucket, WorkDir: env.WorkDir, WorkDirOwner: jobs}
+	go func() {
+		migrationcleanup.Run(ctx, cfg, migrationCleanupRetry, started.Store)
+		started.Store(nil)
+	}()
+	return started.Load
 }
 
 // admissionsInstalled is true when both migration services admit each write

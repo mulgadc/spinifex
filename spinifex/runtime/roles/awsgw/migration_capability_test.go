@@ -24,6 +24,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 )
 
 const migrationTestAccount = "123456789012"
@@ -196,14 +197,14 @@ func TestMigrationSignedDispatchFollowsADaemonThatStopsAndRestarts(t *testing.T)
 	assert.Equal(t, 2, c.connections(t))
 }
 
-// The live gateway responder claims only what this build installs: no seal
-// and no participant composition yet, so the real gate stays closed even with
-// every daemon ready and both migration services installed.
+// A gateway whose cleanup has not started composes no participant, so the
+// real gate stays closed even with every daemon ready and both migration
+// services installed.
 func TestMigrationLiveGatewayResponderKeepsTheGateClosed(t *testing.T) {
 	c := newMigrationCluster(t)
 	c.installJobs(t)
 	sub, err := capability.Serve(c.nc, migrationv1.RoleGateway, "node-1",
-		migrationGatewayWiring(true, c.deps).For(migrationv1.RoleGateway))
+		migrationGatewayWiring(true, c.deps, noCleanup).For(migrationv1.RoleGateway))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
 	c.serve(t, migrationv1.RoleDaemon, "node-1")
@@ -237,9 +238,11 @@ func TestMigrationGatewayOwnerWiringNeedsBothServices(t *testing.T) {
 		"enabled connections without gate": {true, migrationawsapi.Deps{Connections: unsealed, Jobs: &run.Service{Admissions: gate}}, gw},
 		"enabled with both admitting":      {true, migrationawsapi.Deps{Connections: conns, Jobs: &run.Service{Admissions: gate}}, sealed},
 	} {
-		assert.Equal(t, tc.want, migrationGatewayWiring(tc.enabled, tc.deps).Missing(migrationv1.RoleGateway), name)
+		assert.Equal(t, tc.want, migrationGatewayWiring(tc.enabled, tc.deps, noCleanup).Missing(migrationv1.RoleGateway), name)
 	}
 }
+
+func noCleanup() *migrationcleanup.Cleanup { return nil }
 
 // countingJobs is a job service that counts each admitted start.
 type countingJobs struct {

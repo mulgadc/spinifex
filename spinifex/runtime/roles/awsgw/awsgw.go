@@ -746,7 +746,7 @@ func launchService(config *config.ClusterConfig) error {
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
 	})
-	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnv{
+	migrationEnvironment := migrationEnv{
 		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,
 		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
 		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
@@ -754,11 +754,13 @@ func launchService(config *config.ClusterConfig) error {
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
 		Roster: capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
-	})
+	}
+	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnvironment)
+	migrationCleanup := startMigrationCleanup(janitorCtx, js, migrationDeps, migrationEnvironment)
 	// Served whatever the gateway's [migration] setting, so a disabled gateway
 	// still answers the probe of an enabled one.
 	migrationCapSub, err := capability.Serve(natsConn, migrationv1.RoleGateway, config.Node,
-		migrationGatewayWiring(nodeConfig.Migration.Enabled, migrationDeps).For(migrationv1.RoleGateway))
+		migrationGatewayWiring(nodeConfig.Migration.Enabled, migrationDeps, migrationCleanup).For(migrationv1.RoleGateway))
 	if err != nil {
 		return fmt.Errorf("subscribe migration capability: %w", err)
 	}

@@ -99,6 +99,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/mulgadc/spinifex/spinifex/runtime/host/hostos"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -330,6 +331,10 @@ type Daemon struct {
 	// migrationCopyAdmits is set while the running executor admits each copy
 	// against the account seal.
 	migrationCopyAdmits atomic.Bool
+
+	// migrationCleanup is the started account cleanup of migration state. It
+	// runs whatever the node's migration setting is.
+	migrationCleanup atomic.Pointer[migrationcleanup.Cleanup]
 
 	// ready: set once NATS, JetStream, and all services are initialized.
 	// /health reports "starting" until true.
@@ -2739,6 +2744,7 @@ func (d *Daemon) startCluster() error {
 		return fmt.Errorf("failed to subscribe to NATS topics: %w", err)
 	}
 	_ = d.startMigrationCopy()
+	d.startMigrationCleanup()
 	d.startLambdaTestLink()
 
 	// Ochre vector store platform appliance + VectorService, backgrounded:

@@ -100,16 +100,18 @@ func TestProvisionedModelThroughput_TenantEmbeddingGroupUnchanged(t *testing.T) 
 
 			stub.setState(ptCallerAccount, modelID, string(StateReady))
 			require.NoError(t, deleteCommitment(store, ptCallerAccount, *out.ProvisionedModelArn))
-			assert.Equal(t, []provisionerCall{{accountID: ptCallerAccount, modelID: modelID}}, stub.deleteCalls(),
-				"a tenant commitment still tears down its own endpoint")
+			assert.Empty(t, stub.deleteCalls(), "a tenant commitment leaves its endpoint")
 		})
 	}
 }
 
-func TestDeleteProvisionedModelThroughput_LegacySystemConflictsWhileSharedEndpointExists(t *testing.T) {
+// A legacy system-account commitment also removes only its record, whatever
+// the state of the endpoint or the catalog.
+func TestDeleteProvisionedModelThroughput_LegacySystemRemovesRecordOnly(t *testing.T) {
 	t.Parallel()
-	for _, modelID := range embeddingGroupMembers {
-		for _, state := range []EndpointState{StateStarting, StateReady, StateDraining} {
+	models := append([]string{selfHostTestModel3B, "retired.model-v1:0"}, embeddingGroupMembers...)
+	for _, modelID := range models {
+		for _, state := range []EndpointState{StateAbsent, StateStarting, StateReady, StateDraining} {
 			t.Run(modelID+"/"+string(state), func(t *testing.T) {
 				t.Parallel()
 				stub := newStubEndpointProvisioner()
@@ -117,62 +119,13 @@ func TestDeleteProvisionedModelThroughput_LegacySystemConflictsWhileSharedEndpoi
 				_, id := seedLegacySystemCommitment(t, store, modelID)
 				stub.setState(systemAccount, modelID, string(state))
 
-				err := deleteCommitment(store, systemAccount, id)
-				require.Error(t, err)
-				assert.Equal(t, awserrors.ErrorConflictException, awserrors.ValidErrorCodeFromError(err))
-				assert.Contains(t, err.Error(), "spx admin ochre endpoint delete")
-				assert.Empty(t, stub.deleteCalls(), "the shared endpoint is never torn down from here")
+				require.NoError(t, deleteCommitment(store, systemAccount, id))
+				assert.False(t, commitmentExists(t, store, systemAccount, id))
+				assert.Empty(t, stub.deleteCalls(), "the endpoint is never deleted from here")
 				assert.Equal(t, string(state), stub.stateOf(systemAccount, modelID))
-				assert.True(t, commitmentExists(t, store, systemAccount, id))
 			})
 		}
 	}
-}
-
-// With the shared endpoint absent only the record goes, and an endpoint an
-// operator starts between that check and the removal is left alone.
-func TestDeleteProvisionedModelThroughput_LegacySystemAbsentRemovesRecordOnly(t *testing.T) {
-	t.Parallel()
-	for _, modelID := range embeddingGroupMembers {
-		t.Run(modelID, func(t *testing.T) {
-			t.Parallel()
-			stub := newStubEndpointProvisioner()
-			store := newProvisionedTestStore(t, stub)
-			_, id := seedLegacySystemCommitment(t, store, modelID)
-			stub.setState(systemAccount, modelID, string(StateAbsent))
-			stub.afterEndpointState = func() { stub.setState(systemAccount, modelID, string(StateStarting)) }
-
-			require.NoError(t, deleteCommitment(store, systemAccount, id))
-			assert.False(t, commitmentExists(t, store, systemAccount, id))
-			assert.Empty(t, stub.deleteCalls())
-			assert.Equal(t, string(StateStarting), stub.stateOf(systemAccount, modelID), "the operator's new endpoint survives")
-		})
-	}
-}
-
-func TestDeleteProvisionedModelThroughput_LegacySystemUnknownGroupFailsClosed(t *testing.T) {
-	t.Parallel()
-	stub := newStubEndpointProvisioner()
-	store := newProvisionedTestStore(t, stub)
-	_, id := seedLegacySystemCommitment(t, store, "retired.model-v1:0")
-
-	err := deleteCommitment(store, systemAccount, id)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorConflictException, awserrors.ValidErrorCodeFromError(err))
-	assert.Empty(t, stub.deleteCalls())
-	assert.True(t, commitmentExists(t, store, systemAccount, id))
-}
-
-func TestDeleteProvisionedModelThroughput_LegacySystemUnrelatedGroupUnchanged(t *testing.T) {
-	t.Parallel()
-	stub := newStubEndpointProvisioner()
-	store := newProvisionedTestStore(t, stub)
-	_, id := seedLegacySystemCommitment(t, store, selfHostTestModel3B)
-	stub.setState(systemAccount, selfHostTestModel3B, string(StateReady))
-
-	require.NoError(t, deleteCommitment(store, systemAccount, id))
-	assert.Equal(t, []provisionerCall{{accountID: systemAccount, modelID: selfHostTestModel3B}}, stub.deleteCalls())
-	assert.False(t, commitmentExists(t, store, systemAccount, id))
 }
 
 // runtimeOps invokes each of the four runtime operations for modelID.
@@ -248,36 +201,4 @@ func TestRouter_LegacySystemCommitmentUnrelatedGroupStillServes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, spy.endpointForAccountCalls, 1)
 	assert.Equal(t, systemAccount, spy.endpointForAccountCalls[0].accountID)
-}
-
-// An invocation through the commitment while its absent-endpoint cleanup is
-// in progress is refused, so it cannot start a pinned shared endpoint that
-// outlives the record.
-func TestRouter_LegacySystemCommitmentInvokeRacingCleanupIsRefused(t *testing.T) {
-	stub := newStubEndpointProvisioner()
-	store := newProvisionedTestStore(t, stub)
-	arn, id := seedLegacySystemCommitment(t, store, selfHostTestModel)
-	stub.setState(systemAccount, selfHostTestModel, string(StateAbsent))
-
-	spy := &spyEndpointResolver{baseURL: "http://unused:1"}
-	rt := NewRouter(nil, spy, &fakeRecorder{}, grantAll{}, store, nil, nil)
-
-	var raced int
-	stub.afterEndpointState = func() {
-		for _, call := range runtimeOps(rt, systemAccount, arn) {
-			raced++
-			err := call()
-			require.Error(t, err)
-			assert.Equal(t, awserrors.ErrorValidationException, err.Error())
-		}
-	}
-
-	require.NoError(t, deleteCommitment(store, systemAccount, id))
-	assert.Equal(t, 4, raced)
-	assert.False(t, commitmentExists(t, store, systemAccount, id))
-	assert.Empty(t, spy.endpointCalls)
-	assert.Empty(t, spy.endpointForAccountCalls)
-	assert.Empty(t, stub.ensureCalls())
-	assert.Empty(t, stub.deleteCalls())
-	assert.Equal(t, string(StateAbsent), stub.stateOf(systemAccount, selfHostTestModel))
 }

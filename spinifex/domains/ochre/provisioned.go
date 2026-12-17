@@ -410,35 +410,9 @@ func UpdateProvisionedModelThroughput(ctx context.Context, accountID string, sto
 	return &bedrock.UpdateProvisionedModelThroughputOutput{}, nil
 }
 
-// deleteCommitmentEndpoint tears down rec's pinned endpoint. A system-account
-// commitment on an embedding group, or one whose group no longer resolves,
-// shares the operator's bundle: it is never torn down here, and the record may
-// go only once that endpoint is already absent.
-func deleteCommitmentEndpoint(ctx context.Context, store *ProvisionedStore, accountID string, rec ProvisionedModelRecord) error {
-	has, known := coServeGroupHasEmbedding(rec.ModelID)
-	if accountID != awsidentifiers.GlobalAccountID || (known && !has) {
-		return store.endpoint.DeletePinned(ctx, accountID, rec.ModelID)
-	}
-	if !known {
-		return awserrors.Errorf(awserrors.ErrorConflictException,
-			"bedrock: provisioned throughput %s serves %s, which is no longer in the catalog; its endpoint ownership is unknown", rec.ARN, rec.ModelID)
-	}
-	state, err := store.endpoint.EndpointState(ctx, accountID, rec.ModelID)
-	if err != nil {
-		return err
-	}
-	if state != string(StateAbsent) {
-		return awserrors.Errorf(awserrors.ErrorConflictException,
-			"bedrock: provisioned throughput %s shares the %s endpoint bundle for %s, which other clients may be using; "+
-				"only once it is confirmed safe to remove, delete it with 'spx admin ochre endpoint delete' and retry", rec.ARN, state, rec.ModelID)
-	}
-	return nil
-}
-
-// DeleteProvisionedModelThroughput tears down the pinned endpoint for
-// input.ProvisionedModelId's model, then removes the record. An already-absent
-// commitment is a no-op success, matching ochre.Service.Delete's
-// own idempotence.
+// DeleteProvisionedModelThroughput removes only the commitment record. The
+// endpoint is platform-owned and stays; an already-absent commitment is a
+// no-op success.
 func DeleteProvisionedModelThroughput(ctx context.Context, accountID string, store *ProvisionedStore, input *bedrock.DeleteProvisionedModelThroughputInput) (*bedrock.DeleteProvisionedModelThroughputOutput, error) {
 	if input == nil || aws.StringValue(input.ProvisionedModelId) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
@@ -448,7 +422,7 @@ func DeleteProvisionedModelThroughput(ctx context.Context, accountID string, sto
 		return nil, err
 	}
 
-	rec, found, err := store.get(ctx, accountID, id)
+	_, found, err := store.get(ctx, accountID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -456,9 +430,6 @@ func DeleteProvisionedModelThroughput(ctx context.Context, accountID string, sto
 		return &bedrock.DeleteProvisionedModelThroughputOutput{}, nil
 	}
 
-	if err := deleteCommitmentEndpoint(ctx, store, accountID, rec); err != nil {
-		return nil, err
-	}
 	if err := store.store.Delete(ctx, provisionedKey(accountID, id)); err != nil {
 		return nil, err
 	}

@@ -30,10 +30,6 @@ type stubEndpointProvisioner struct {
 
 	ensureErr error
 	deleteErr error
-
-	// afterEndpointState runs after EndpointState answers, so a test can land
-	// a concurrent writer between that read and the caller's next step.
-	afterEndpointState func()
 }
 
 type provisionerCall struct {
@@ -70,12 +66,8 @@ func (s *stubEndpointProvisioner) EnsurePinned(_ context.Context, accountID, mod
 
 func (s *stubEndpointProvisioner) EndpointState(_ context.Context, accountID, modelID string) (string, error) {
 	s.mu.Lock()
-	state, hook := s.state[provisionerStateKey(accountID, modelID)], s.afterEndpointState
-	s.mu.Unlock()
-	if hook != nil {
-		hook()
-	}
-	return state, nil
+	defer s.mu.Unlock()
+	return s.state[provisionerStateKey(accountID, modelID)], nil
 }
 
 func (s *stubEndpointProvisioner) stateOf(accountID, modelID string) string {
@@ -323,10 +315,9 @@ func TestUpdateProvisionedModelThroughput_AcceptsNameChange(t *testing.T) {
 	assert.Equal(t, "new-name", aws.StringValue(getOut.ProvisionedModelName))
 }
 
-// TestDeleteProvisionedModelThroughput_RemovesEndpointAndRecord covers both
-// halves of Delete: the daemon call for the right account+model, and the KV
-// record actually going away (a subsequent Get reads not-found).
-func TestDeleteProvisionedModelThroughput_RemovesEndpointAndRecord(t *testing.T) {
+// TestDeleteProvisionedModelThroughput_RemovesRecordOnly covers Delete: the
+// KV record goes away (a subsequent Get reads not-found) and the endpoint stays.
+func TestDeleteProvisionedModelThroughput_RemovesRecordOnly(t *testing.T) {
 	t.Parallel()
 	stub := newStubEndpointProvisioner()
 	store := newProvisionedTestStore(t, stub)
@@ -342,10 +333,7 @@ func TestDeleteProvisionedModelThroughput_RemovesEndpointAndRecord(t *testing.T)
 		&bedrock.DeleteProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})
 	require.NoError(t, err)
 
-	deletes := stub.deleteCalls()
-	require.Len(t, deletes, 1)
-	assert.Equal(t, ptCallerAccount, deletes[0].accountID)
-	assert.Equal(t, selfHostTestModel, deletes[0].modelID)
+	assert.Empty(t, stub.deleteCalls(), "the endpoint is never deleted from here")
 
 	_, err = GetProvisionedModelThroughput(ctx, ptCallerAccount, store,
 		&bedrock.GetProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})

@@ -72,7 +72,7 @@ var actions = map[string]handler{
 }
 
 var jobActions = map[string]bool{"StartAssessment": true, "DescribeAssessments": true, "GetAssessmentResults": true,
-	"StartMigration": true, "DescribeMigrations": true, "GetMigrationFile": true,
+	"StartMigration": true, "RetryMigration": true, "DescribeMigrations": true, "GetMigrationFile": true,
 	"GetMigrationResults": true}
 
 // NewRegistration returns the spinifex-migration registration.

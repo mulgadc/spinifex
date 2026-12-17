@@ -2,6 +2,8 @@ package vpcendpointservice
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -156,6 +158,13 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 	}
 	tags := tagsFor(in.TagSpecifications)
 	id := identifiers.GenerateResourceID("vpce-svc")
+	token := aws.StringValue(in.ClientToken)
+	if token != "" {
+		id = tokenServiceID(accountID, token)
+		if out, done, err := s.replay(ctx, op, in, accountID, id, arns); done {
+			return out, err
+		}
+	}
 	// Claims go first: a claim whose service was never written does not block
 	// the load balancer, because DeleteLoadBalancer checks the service exists.
 	start := s.now()
@@ -183,11 +192,40 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 		return nil, internal(ctx, op, errors.New("claims outlived their publish budget"))
 	}
 	if err := s.store.CreateService(ctx, rec); err != nil {
+		// A concurrent retry with the token published this ID and holds the claims.
+		if token != "" {
+			if out, done, rerr := s.replay(ctx, op, in, accountID, id, arns); done {
+				return out, rerr
+			}
+		}
 		s.release(ctx, accountID, claimed, id)
 		return nil, internal(ctx, op, err)
 	}
 	slog.InfoContext(ctx, op+" completed", "serviceId", id, "accountID", accountID)
 	return &ec2.CreateVpcEndpointServiceConfigurationOutput{ClientToken: in.ClientToken, ServiceConfiguration: configurationOf(rec)}, nil
+}
+
+// tokenServiceID is the service ID a ClientToken names in accountID, so a
+// retry after a lost reply finds the service the first request wrote.
+func tokenServiceID(accountID, token string) string {
+	sum := sha256.Sum256([]byte(accountID + "\x00" + token))
+	return "vpce-svc-" + hex.EncodeToString(sum[:9])[:17]
+}
+
+// replay answers a retried create from the service its token already wrote:
+// the same service when the request matches, else IdempotentParameterMismatch.
+func (s *ServiceImpl) replay(ctx context.Context, op string, in *ec2.CreateVpcEndpointServiceConfigurationInput, accountID, id string, arns []string) (*ec2.CreateVpcEndpointServiceConfigurationOutput, bool, error) {
+	rec, err := s.store.GetService(ctx, id)
+	if err != nil {
+		return nil, true, internal(ctx, op, err)
+	}
+	if rec == nil {
+		return nil, false, nil
+	}
+	if rec.AccountID != accountID || !slices.Equal(rec.GatewayLoadBalancerArns, arns) || rec.AcceptanceRequired != aws.BoolValue(in.AcceptanceRequired) {
+		return nil, true, errors.New(awserrors.ErrorIdempotentParameterMismatch)
+	}
+	return &ec2.CreateVpcEndpointServiceConfigurationOutput{ClientToken: in.ClientToken, ServiceConfiguration: configurationOf(rec)}, true, nil
 }
 
 func (s *ServiceImpl) release(ctx context.Context, accountID string, arns []string, serviceID string) {

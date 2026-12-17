@@ -329,3 +329,27 @@ func TestCreateService_SlowClaimsPublishNothing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, out.ServiceConfigurations)
 }
+
+// A create retried with its ClientToken after a lost reply returns the
+// service the first request wrote; a changed request with the token fails.
+func TestCreateService_ClientTokenReplay(t *testing.T) {
+	s, lbs, _ := newTestService(t)
+	in := &ec2.CreateVpcEndpointServiceConfigurationInput{GatewayLoadBalancerArns: aws.StringSlice([]string{lbA}), ClientToken: aws.String("tok-1")}
+	first, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), in, owner)
+	require.NoError(t, err)
+	again, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), in, owner)
+	require.NoError(t, err)
+	assert.Equal(t, first.ServiceConfiguration.ServiceId, again.ServiceConfiguration.ServiceId)
+	assert.Equal(t, "tok-1", aws.StringValue(again.ClientToken))
+	assert.Len(t, lbs.claims, 1)
+
+	changed := &ec2.CreateVpcEndpointServiceConfigurationInput{GatewayLoadBalancerArns: aws.StringSlice([]string{lbA}),
+		AcceptanceRequired: aws.Bool(true), ClientToken: aws.String("tok-1")}
+	_, err = s.CreateVpcEndpointServiceConfiguration(t.Context(), changed, owner)
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorIdempotentParameterMismatch, err.Error())
+
+	out, err := s.DescribeVpcEndpointServiceConfigurations(t.Context(), &ec2.DescribeVpcEndpointServiceConfigurationsInput{}, owner)
+	require.NoError(t, err)
+	assert.Len(t, out.ServiceConfigurations, 1)
+}

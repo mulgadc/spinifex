@@ -244,3 +244,16 @@ func TestCheckSAsReturnsMissingWhenNotFatal(t *testing.T) {
 	assert.Empty(t, tb.fatal)
 	assert.Equal(t, []string{"b"}, missing)
 }
+
+func TestIPsecEnabledValue(t *testing.T) {
+	for line, want := range map[string]string{
+		"ipsec_enabled = false":       "false",
+		"ipsec_enabled = false # lab": "false",
+		"ipsec_enabled = false# lab":  "false",
+		"  ipsec_enabled=true":        "true",
+		"ipsec_enabled = # unset":     "",
+		"":                            "",
+	} {
+		assert.Equal(t, want, ipsecEnabledValue(line), "line %q", line)
+	}
+}

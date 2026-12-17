@@ -121,6 +121,7 @@ func ipsecRequested(t *testing.T, ssh *harness.PeerSSH, n harness.Node) bool {
 	if _, after, ok := strings.Cut(value, "="); ok {
 		value = strings.TrimSpace(after)
 	}
+	value, _, _ = strings.Cut(value, "#")
 	if fields := strings.Fields(value); len(fields) > 0 {
 		value = fields[0]
 	}

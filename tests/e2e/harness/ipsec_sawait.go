@@ -216,17 +216,23 @@ func ipsecRequested(t *testing.T, ssh *PeerSSH, n Node) bool {
 		t.Logf("WARN: %s read ipsec_enabled from %s: %v — assuming requested (config default)", n.Name, ipsecNodeConfigPath, err)
 		return true
 	}
-	// Keep the first token after "=" so a trailing comment cannot be mistaken
-	// for the value. An absent key leaves this empty, which reads as requested.
-	value := strings.TrimSpace(string(raw))
-	if _, after, ok := strings.Cut(value, "="); ok {
-		value = strings.TrimSpace(after)
-	}
-	if fields := strings.Fields(value); len(fields) > 0 {
-		value = fields[0]
-	}
+	value := ipsecEnabledValue(string(raw))
 	Detail(t, "node", n.Name, "ipsec_enabled", value)
 	return value != "false"
+}
+
+// ipsecEnabledValue returns the value of an `ipsec_enabled = ...` line without
+// its TOML comment, so `false# lab` reads as false. An absent key gives "".
+func ipsecEnabledValue(line string) string {
+	value := strings.TrimSpace(line)
+	if _, after, ok := strings.Cut(value, "="); ok {
+		value = after
+	}
+	value, _, _ = strings.Cut(value, "#")
+	if fields := strings.Fields(value); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
 // readEncapIP returns the node's Geneve tunnel endpoint, the address its IPsec
@@ -263,7 +269,13 @@ func crossHostLegs(t *testing.T, ssh *PeerSSH, hub Node, peers []Node) ([]saLeg,
 			encap[n.Name] = readEncapIP(t, ssh, n)
 		}
 	}
-	return hubLegs(hub, peers, encap), true
+	legs := hubLegs(hub, peers, encap)
+	names := make([]string, len(legs))
+	for i, l := range legs {
+		names[i] = l.String()
+	}
+	Detail(t, "ipsec_sa_legs", strings.Join(names, "; "))
+	return legs, true
 }
 
 // checkSAs runs the wait and reports the result. When a leg is still missing,

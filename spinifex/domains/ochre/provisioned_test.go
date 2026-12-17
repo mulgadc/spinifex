@@ -314,7 +314,6 @@ func TestDeleteProvisionedModelThroughput_RemovesRecordOnly(t *testing.T) {
 		&bedrock.DeleteProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})
 	require.NoError(t, err)
 
-
 	_, err = GetProvisionedModelThroughput(ctx, ptCallerAccount, store,
 		&bedrock.GetProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})
 	require.Error(t, err)

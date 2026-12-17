@@ -411,3 +411,29 @@ func TestAnUnreadableRecordHoldsTheDrain(t *testing.T) {
 	r := h.drain()
 	assert.Equal(t, map[string]string{migrationKey(testAccount, "mig-bad"): BlockUnreadable}, reasons(r))
 }
+
+// A node that answers the copy's close with no export torn down does not
+// close it: the record keeps the export open and the drain stays blocked,
+// also after the claim expires and another executor scans.
+func TestACloseWithNoExportTornDownKeepsTheDrainBlocked(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	h.exp.failNode["node-a"] = errors.New("node node-a reported no export of volume vol-1 to close")
+	h.executor("node-a").Scan(t.Context())
+
+	m := h.record()
+	require.True(t, m.exportOpen(), m.StatusMessage)
+	assert.Contains(t, m.StatusMessage, "no export")
+
+	require.NoError(t, h.seal("op-1", 3))
+	r := h.drain()
+	assert.False(t, r.Done)
+	assert.Equal(t, BlockExportUnclosed, reasons(r)[migrationKey(testAccount, testMigID)])
+
+	h.expire()
+	h.executor("node-b").Scan(t.Context())
+	r = h.drain()
+	assert.False(t, r.Done)
+	assert.Equal(t, BlockExportUnclosed, reasons(r)[migrationKey(testAccount, testMigID)])
+	assert.True(t, h.record().exportOpen())
+}

@@ -883,10 +883,47 @@ func TestAPreviewOfJobTokensOrASealIsIncomplete(t *testing.T) {
 	f.h.migration(acct, "mig-3", nil)
 	_, err = f.h.kv.Put(t.Context(), accounttermination.SealKey(acct), []byte("{}"))
 	require.NoError(t, err)
-	inv, err = f.retire.Preview(t.Context(), acct)
+	census := &blockingCensusKV{KeyValue: f.h.kv, entered: make(chan struct{})}
+	f.retire.Drain.Census.KV = census
+	bounded, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	inv, err = f.retire.Preview(bounded, acct)
 	require.NoError(t, err)
 	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 3, Status: accountlifecyclev1.StatusIncomplete,
 		Reasons: []string{accountlifecyclev1.ReasonScanRequired}}, classes(inv)[migrationv1.ClassMigration])
+	assert.False(t, census.wasEntered(), "the preview reads no presence")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	_, err = f.retire.Drain.Census.Take(ctx, acct)
+	require.Error(t, err, "a census on this fixture blocks")
+	assert.True(t, census.wasEntered())
+}
+
+// blockingCensusKV holds every presence listing until its caller gives up.
+type blockingCensusKV struct {
+	jetstream.KeyValue
+
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (k *blockingCensusKV) Watch(ctx context.Context, filter string, opts ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	if filter == accounttermination.PresenceFilter() {
+		k.once.Do(func() { close(k.entered) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return k.KeyValue.Watch(ctx, filter, opts...)
+}
+
+func (k *blockingCensusKV) wasEntered() bool {
+	select {
+	case <-k.entered:
+		return true
+	default:
+		return false
+	}
 }
 
 // Past its key bound a preview reports the class it could not count whole as

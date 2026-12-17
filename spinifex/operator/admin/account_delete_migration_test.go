@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -141,16 +142,8 @@ func (m *migrationCluster) presence(t *testing.T) []string {
 	return out
 }
 
-func stageNames(job *accountDeletionJob) []accountteardown.Stage {
-	var out []accountteardown.Stage
-	for _, s := range job.Stages {
-		out = append(out, s.Stage)
-	}
-	return out
-}
-
-// baseDeletion is the result of a deletion on the fixture whose participant
-// always reports clean.
+// baseDeletion is the base result: a deletion whose migration participant is
+// a stub that always reports clean, so no migration process takes part.
 func baseDeletion(t *testing.T) *accountDeletionJob {
 	t.Helper()
 	gw := newDeleteAccountGateway(t)
@@ -174,9 +167,19 @@ func deleteOn(t *testing.T, gw Deps, account string) *accountDeletionJob {
 func assertBaseResult(t *testing.T, gw Deps, base, job *accountDeletionJob, account string) {
 	t.Helper()
 	require.Equal(t, operatorv1.DeletionStateCompleted, job.State, job.Error)
-	assert.Equal(t, stageNames(base), stageNames(job))
+	assert.Equal(t, base.Error, job.Error)
+	assert.Equal(t, timeless(base.Stages), timeless(job.Stages))
 	_, err := gw.IAM.GetAccount(account)
 	assert.Error(t, err, "the account record is gone")
+}
+
+// timeless is the stage results without their elapsed times.
+func timeless(stages []accountteardown.StageResult) []accountteardown.StageResult {
+	out := slices.Clone(stages)
+	for i := range out {
+		out[i].Elapsed = ""
+	}
+	return out
 }
 
 // drainBudget lets a blocked participant end its drain in a test.

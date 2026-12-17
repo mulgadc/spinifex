@@ -55,13 +55,13 @@ cat > "$TMP/bin/virt-resize" <<'EOF'
 #!/bin/sh
 echo "virt-resize $*" >> "$CALLS"
 for last; do :; done
-: > "$last"
+echo resized > "$last"
 EOF
-# inspect-os names partition 3, as after a virt-resize that renumbers them.
+# inspect-os names partition 3 only after virt-resize, which can renumber them.
 cat > "$TMP/bin/guestfish" <<'EOF'
 #!/bin/sh
 echo "guestfish $*" >> "$CALLS"
-case "$*" in *inspect-os*) echo /dev/sda3 ;; esac
+case "$*" in *inspect-os*) grep -qs resized "$3" && echo /dev/sda3 ;; esac
 EOF
 for tool in virt-customize virt-sparsify spx aws sha256sum; do
     printf '#!/bin/sh\necho "%s $*" >> "$CALLS"\n' "$tool" > "$TMP/bin/$tool"
@@ -110,9 +110,9 @@ has "$TMP/arm" "spx admin images import --file $TMP/build/rds-test-image-build/r
 FAKE_KVM=$NOKVM run aarch64 "$TMP/arm-nokvm" --import || { fail "aarch64 build without KVM exits 0"; cat "$TMP/arm-nokvm"; }
 has "$TMP/arm-nokvm" "virt-resize --expand /dev/sda2 --no-expand-content" "aarch64 without KVM: grows partition 2 but not its file system"
 has "$TMP/arm-nokvm" "guestfish --ro -a $TMP/build/rds-test-image-build/rds-test-alpine.qcow2 run : inspect-os" "aarch64 without KVM: finds the root again after the resize"
+has "$TMP/arm-nokvm" "run : mount /dev/sda3 / : sh date -u -s '" "aarch64 without KVM: sets the clock on the root that inspect-os found"
 has "$TMP/arm-nokvm" ": umount-all : e2fsck /dev/sda3 forceall:true : resize2fs /dev/sda3" "aarch64 without KVM: resizes the root that inspect-os found"
 has "$TMP/arm-nokvm" "virt-customize -a $TMP/build/rds-test-image-build/rds-test-alpine.qcow2 --network --run-command date -u -s" "aarch64 without KVM: sets the appliance clock"
-has "$TMP/arm-nokvm" "--arch arm64 --boot-mode uefi" "aarch64 without KVM: imports as arm64 uefi"
 
 run aarch64 "$TMP/arm-hint" || { fail "aarch64 build without import exits 0"; cat "$TMP/arm-hint"; }
 has "$TMP/arm-hint" "--arch arm64 --boot-mode uefi" "aarch64: the printed import command says arm64 uefi"

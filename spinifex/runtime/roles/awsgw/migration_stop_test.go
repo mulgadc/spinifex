@@ -82,7 +82,9 @@ func TestTheGatewayStopWaitsForAHeldAdmission(t *testing.T) {
 	stop := make(chan os.Signal, 1)
 	stop <- syscall.SIGTERM
 	done := make(chan error, 1)
-	go func() { done <- serveUntilStopped(&blockingServer{closed: make(chan struct{})}, stop, deps, gatewayExitWait) }()
+	go func() {
+		done <- serveUntilStopped(&blockingServer{closed: make(chan struct{})}, stop, deps, gatewayExitWait)
+	}()
 	require.Eventually(t, func() bool {
 		r, err := gate.Admit(t.Context(), "000000000001", "verify-connection")
 		if err == nil {

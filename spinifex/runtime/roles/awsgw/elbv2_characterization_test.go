@@ -212,6 +212,8 @@ func TestELBv2Pipeline_DescribeAccountLimits_GoldenXML(t *testing.T) {
 		"targets-per-application-load-balancer": 1000, "targets-per-network-load-balancer": 3000,
 		"targets-per-availability-zone-per-network-load-balancer": 500,
 		"certificates-per-application-load-balancer":              25, "certificates-per-network-load-balancer": 25,
+		"gateway-load-balancers": 50, "gateway-load-balancers-per-vpc": 100, "geneve-target-groups": 100,
+		"targets-per-availability-zone-per-gateway-load-balancer": 300, "gateway-load-balancer-capacity-units": 0,
 	}, got)
 }
 

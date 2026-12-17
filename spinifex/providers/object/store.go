@@ -18,6 +18,13 @@ type ObjectStore interface {
 	GetObject(context.Context, GetObjectRequest) (*GetObjectResponse, error)
 	HeadObject(context.Context, HeadObjectRequest) (*HeadObjectResponse, error)
 	PutObject(context.Context, PutObjectRequest) (*PutObjectResponse, error)
+	// The four multipart methods write one object in parts, as S3 does for an
+	// object above the single PutObject limit.
+	CreateMultipartUpload(context.Context, CreateMultipartUploadRequest) (*CreateMultipartUploadResponse, error)
+	UploadPart(context.Context, UploadPartRequest) (*UploadPartResponse, error)
+	CompleteMultipartUpload(context.Context, CompleteMultipartUploadRequest) (*PutObjectResponse, error)
+	// AbortMultipartUpload of an unknown upload fails with ErrNoSuchUpload.
+	AbortMultipartUpload(context.Context, AbortMultipartUploadRequest) error
 	// DeleteObject of an absent key succeeds, as on S3.
 	DeleteObject(context.Context, DeleteObjectRequest) (*DeleteObjectResponse, error)
 	ListObjects(context.Context, ListObjectsRequest) (*ListObjectsResponse, error)
@@ -83,6 +90,55 @@ type PutObjectRequest struct {
 type PutObjectResponse struct {
 	ETag      string
 	VersionID string
+}
+
+// CreateMultipartUploadRequest starts an upload. The content type and the
+// metadata are those of the object that the complete writes.
+type CreateMultipartUploadRequest struct {
+	Bucket      string
+	Key         string
+	ContentType string
+	Metadata    map[string]string
+}
+
+type CreateMultipartUploadResponse struct {
+	UploadID string
+}
+
+// UploadPartRequest sends one part. Size is the exact length of Body. A part
+// with the number of an earlier part replaces it.
+type UploadPartRequest struct {
+	Bucket     string
+	Key        string
+	UploadID   string
+	PartNumber int32
+	Body       io.Reader
+	Size       int64
+}
+
+type UploadPartResponse struct {
+	ETag string
+}
+
+// CompletedPart is one uploaded part, as the complete lists it.
+type CompletedPart struct {
+	PartNumber int32
+	ETag       string
+}
+
+// CompleteMultipartUploadRequest writes the object from Parts, in order. It
+// replaces an object at the key, because it carries no condition.
+type CompleteMultipartUploadRequest struct {
+	Bucket   string
+	Key      string
+	UploadID string
+	Parts    []CompletedPart
+}
+
+type AbortMultipartUploadRequest struct {
+	Bucket   string
+	Key      string
+	UploadID string
 }
 
 type DeleteObjectRequest struct {

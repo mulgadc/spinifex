@@ -30,6 +30,18 @@ func main() {
 	// else. No OTLP export: the agent's only egress is the gateway it is watching.
 	otelsetup.SetDefaultJSONLogger("lb-agent", slog.LevelInfo)
 
+	// `lb-agent gwlb` is the gateway load balancer forwarder the agent starts.
+	if len(os.Args) > 1 && os.Args[1] == "gwlb" {
+		fs := flag.NewFlagSet("gwlb", flag.ExitOnError)
+		configPath := fs.String("config", lbagent.GWLBConfigPath, "GWLB forwarder config")
+		_ = fs.Parse(os.Args[2:])
+		if err := lbagent.RunGWLBForwarder(*configPath); err != nil {
+			slog.Error("GWLB forwarder stopped", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	var (
 		lbID       string
 		gatewayURL string

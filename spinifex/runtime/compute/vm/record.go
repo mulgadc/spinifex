@@ -85,9 +85,10 @@ type InstanceStatus struct {
 	// so the start that picks this record up must take a new one.
 	AutoAssignPublicIP bool `json:"auto_assign_public_ip,omitempty"`
 
-	DevMAC  string `json:"dev_mac,omitempty"`
-	MgmtMAC string `json:"mgmt_mac,omitempty"`
-	MgmtIP  string `json:"mgmt_ip,omitempty"`
+	DevMAC  string    `json:"dev_mac,omitempty"`
+	MgmtMAC string    `json:"mgmt_mac,omitempty"`
+	MgmtIP  string    `json:"mgmt_ip,omitempty"`
+	Trunk   *TrunkNIC `json:"trunk,omitempty"`
 
 	PlacementGroupNode string      `json:"placement_group_node,omitempty"`
 	HostfwdPortMap     map[int]int `json:"hostfwd_port_map,omitempty"`
@@ -160,6 +161,7 @@ func (v *VM) Record() *InstanceRecord {
 			DevMAC:                          v.DevMAC,
 			MgmtMAC:                         v.MgmtMAC,
 			MgmtIP:                          v.MgmtIP,
+			Trunk:                           v.Trunk,
 			PlacementGroupNode:              v.PlacementGroupNode,
 			HostfwdPortMap:                  v.HostfwdPortMap,
 			GPUAttachments:                  v.GPUAttachments,
@@ -221,6 +223,7 @@ func VMFromRecord(r *InstanceRecord) *VM {
 		DevMAC:                          r.Status.DevMAC,
 		MgmtMAC:                         r.Status.MgmtMAC,
 		MgmtIP:                          r.Status.MgmtIP,
+		Trunk:                           r.Status.Trunk,
 		PlacementGroupNode:              r.Status.PlacementGroupNode,
 		HostfwdPortMap:                  r.Status.HostfwdPortMap,
 		GPUAttachments:                  r.Status.GPUAttachments,

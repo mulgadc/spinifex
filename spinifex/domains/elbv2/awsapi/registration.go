@@ -218,7 +218,7 @@ var actions = map[string]action{
 		},
 	},
 	"ModifyListenerAttributes": handler(func(ctx context.Context, input *ModifyListenerAttributesInput, d Deps, accountID string) (any, error) {
-		return ModifyListenerAttributes(input, accountID)
+		return ModifyListenerAttributes(ctx, input, d.NATS, accountID)
 	}),
 }
 
@@ -239,8 +239,8 @@ func ActionNames() []string {
 	return slices.Sorted(maps.Keys(actions))
 }
 
-// OperationInventory classifies the actions the registration serves. Listener
-// attributes are not persisted, so their Describe and Modify are Stubbed.
+// OperationInventory classifies the actions the registration serves. Only a
+// gateway listener stores attributes, so the listener attribute actions stay Stubbed.
 func OperationInventory() dispatch.Inventory {
 	return dispatch.Inventory{
 		Registered: ActionNames(),

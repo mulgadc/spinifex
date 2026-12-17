@@ -27,6 +27,10 @@ type LogicalSwitchPort struct {
 	Up            *bool             `ovsdb:"up"`
 	ExternalIDs   map[string]string `ovsdb:"external_ids"`
 	Options       map[string]string `ovsdb:"options"`
+	// ParentName and TagRequest make the port a child of a VIF: OVN delivers
+	// its traffic to the parent with the VLAN tag.
+	ParentName *string `ovsdb:"parent_name"`
+	TagRequest *int    `ovsdb:"tag_request"`
 }
 
 // LogicalRouter represents an OVN Logical_Router (VPC router).

@@ -142,6 +142,18 @@ Three entry points, in the order they run:
 
 **A dead data NIC is the other half, and there the state does change.** `LBSelfHealsADeadDataNIC` disables one data NIC of a running load balancer guest through a second QMP client and runs for an internet-facing NLB and an internal ALB. The backends and an unrelated customer instance share the subnet with the load balancer. A state watch samples `DescribeLoadBalancers` every two seconds and requires the sequence `active`, `active_impaired`, `active` with nothing in between, while the internet-facing run also watches the name continuously and serves traffic through it within five minutes. Afterwards the guest, its interfaces and its address are unchanged but its process is not, the backends and the bystander keep their instance ID, launch time and process (ADR-0003:S7), and the daemon journals exactly one `ELBv2 data-path repair started` line carrying the fields an operator needs. The internal ALB has no client inside the VPC, so it asserts the state sequence and target health rather than traffic through its name.
 
+### `gwlb` — gateway load balancers and their endpoints (multi-node)
+
+**Traffic between two subnets of a consumer VPC goes through appliances that a provider in another account runs.** The provider puts two appliance instances behind a gateway load balancer with a `GENEVE` target group and publishes it as an endpoint service. The consumer, a second account that the suite creates, makes a gateway load balancer endpoint, and the provider accepts it. Two route tables send each subnet's traffic for the other subnet to the endpoint.
+
+**The appliance is a small GENEVE reflector, not `gwlbtun`.** It sends each packet back with its options unchanged and writes one console line for each new inner flow, with the three GWLB options. The suite requires the endpoint ID in option 1, attachment 0 in option 2 and a cookie in option 3, for the request and for the reply.
+
+**The MTU path is measured from the guest.** The client reads its interface MTU and sends a ping with DF set of the full MTU, which must pass both ways. On the CI underlay of 1500 bytes with IPsec, that packet reaches the appliance as two fragments. The 8500-byte drop is a forwarder unit test, because CI has no jumbo underlay.
+
+**Failover, the edge association rules and the delete order follow.** The suite terminates one appliance. When the target is unhealthy, each new flow from the client must reach the app. On an internet gateway edge table, `0.0.0.0/0` gets `RouteNotSupported`, a prefix that is not a subnet gets `InvalidParameterValue`, and a second table for the same gateway gets `Resource.AlreadyAssociated`. An available endpoint keeps its service, and the service keeps the load balancer, until each is deleted in order.
+
+**In the multi-node set.** The suite fails, and does not skip, when `CreateLoadBalancer` refuses the `gateway` type. Ingress and egress through an internet gateway edge association with an Elastic IP, and `gwlbtun` interop, are not covered.
+
 ### `iam` — everything IAM and STS
 
 Policy evaluation against live requests rather than unit-level: a deny applying to the next request without a new credential, resource-scoped grants naming one key pair, a user rename needing `iam:UpdateUser` on both the old and the new name, `aws:SourceIp` seeing the real client address, assumed-role sessions carrying role policies, and revocation stopping one key alone.

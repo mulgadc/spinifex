@@ -2,8 +2,7 @@ package accountlifecycle
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	ec2routetableapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/routetable"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -24,7 +23,7 @@ func EC2ExtraReapers(nc *nats.Conn) []Reaper {
 		&natGatewayReaper{svc: ec2natgw.NewNATSNatGatewayService(nc)},
 		&egressOnlyIGWReaper{svc: ec2eigw.NewNATSEgressOnlyIGWService(nc)},
 		&vpcPeeringReaper{svc: ec2vpcpeering.NewNATSVpcPeeringService(nc)},
-		&vpcEndpointReaper{svc: ec2vpcendpoint.NewNATSVpcEndpointService(nc)},
+		&vpcEndpointReaper{svc: ec2vpcendpoint.NewNATSVpcEndpointService(nc), routes: natsEndpointRoutes{nc: nc}},
 	}
 }
 
@@ -185,7 +184,55 @@ func (r *vpcPeeringReaper) Delete(ctx context.Context, accountID string, resourc
 
 // vpcEndpointReaper deletes the account's endpoints, which block DeleteVpc.
 type vpcEndpointReaper struct {
-	svc ec2vpcendpoint.VpcEndpointService
+	svc    ec2vpcendpoint.VpcEndpointService
+	routes endpointRoutes
+}
+
+// endpointRoutes lists and deletes the routes of an account. A gateway load
+// balancer endpoint refuses deletion while a route names it, and a main table
+// is never reaped, so the reaper removes those routes first.
+type endpointRoutes interface {
+	DescribeRouteTables(ctx context.Context, accountID string) ([]*ec2.RouteTable, error)
+	DeleteRoute(ctx context.Context, input *ec2.DeleteRouteInput, accountID string) error
+}
+
+type natsEndpointRoutes struct{ nc *nats.Conn }
+
+var _ endpointRoutes = natsEndpointRoutes{}
+
+func (r natsEndpointRoutes) DescribeRouteTables(ctx context.Context, accountID string) ([]*ec2.RouteTable, error) {
+	out, err := ec2routetableapi.DescribeRouteTables(ctx, &ec2.DescribeRouteTablesInput{}, r.nc, accountID)
+	return out.RouteTables, err
+}
+
+func (r natsEndpointRoutes) DeleteRoute(ctx context.Context, input *ec2.DeleteRouteInput, accountID string) error {
+	_, err := ec2routetableapi.DeleteRoute(ctx, input, r.nc, accountID)
+	return err
+}
+
+// unroute deletes every route that targets endpointID.
+func (r *vpcEndpointReaper) unroute(ctx context.Context, accountID, endpointID string) error {
+	tables, err := r.routes.DescribeRouteTables(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	for _, table := range tables {
+		for _, route := range table.Routes {
+			if route == nil || aws.StringValue(route.GatewayId) != endpointID {
+				continue
+			}
+			err := r.routes.DeleteRoute(ctx, &ec2.DeleteRouteInput{
+				RouteTableId:             table.RouteTableId,
+				DestinationCidrBlock:     route.DestinationCidrBlock,
+				DestinationIpv6CidrBlock: route.DestinationIpv6CidrBlock,
+				DestinationPrefixListId:  route.DestinationPrefixListId,
+			}, accountID)
+			if err := ignoreAlreadyGone(err); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (r *vpcEndpointReaper) Kind() string { return "vpc-endpoint" }
@@ -209,19 +256,14 @@ func (r *vpcEndpointReaper) List(ctx context.Context, accountID string) ([]Resou
 // Delete answers an endpoint already gone as done; any other refusal of the
 // batch item is a failure the next pass retries.
 func (r *vpcEndpointReaper) Delete(ctx context.Context, accountID string, resource Resource, _ bool) error {
+	if err := r.unroute(ctx, accountID, resource.ID); err != nil {
+		return err
+	}
 	out, err := r.svc.DeleteVpcEndpoints(ctx, &ec2.DeleteVpcEndpointsInput{
 		VpcEndpointIds: []*string{aws.String(resource.ID)},
 	}, accountID)
 	if err != nil {
 		return ignoreAlreadyGone(err)
 	}
-	var errs []error
-	for _, item := range out.Unsuccessful {
-		if item == nil || item.Error == nil {
-			continue
-		}
-		code := aws.StringValue(item.Error.Code)
-		errs = append(errs, ignoreAlreadyGone(fmt.Errorf("%s: %s", code, aws.StringValue(item.Error.Message))))
-	}
-	return errors.Join(errs...)
+	return unsuccessful(out.Unsuccessful)
 }

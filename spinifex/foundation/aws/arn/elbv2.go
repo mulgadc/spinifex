@@ -16,21 +16,28 @@ const (
 	ELBv2ListenerRule ELBv2ResourceType = "listener-rule"
 )
 
-// elbv2NetworkType is the load balancer type ELBv2 spells "network". This
-// package is a leaf, so the value is repeated here rather than imported.
-const elbv2NetworkType = "network"
+// The load balancer types ELBv2 spells "network" and "gateway". This package
+// is a leaf, so the values are repeated here rather than imported.
+const (
+	elbv2NetworkType = "network"
+	elbv2GatewayType = "gateway"
+)
 
 // ELBv2LBPathSegment returns the path segment a load balancer type takes inside
-// an ARN: "net" for a network load balancer, "app" for everything else.
+// an ARN: "net" for a network, "gwy" for a gateway, and "app" for everything else.
 func ELBv2LBPathSegment(lbType string) string {
-	if lbType == elbv2NetworkType {
+	switch lbType {
+	case elbv2NetworkType:
 		return "net"
+	case elbv2GatewayType:
+		return "gwy"
+	default:
+		return "app"
 	}
-	return "app"
 }
 
 // FormatELBv2LoadBalancer builds
-// arn:aws:elasticloadbalancing:<region>:<account>:loadbalancer/<app|net>/<name>/<id>.
+// arn:aws:elasticloadbalancing:<region>:<account>:loadbalancer/<app|net|gwy>/<name>/<id>.
 func FormatELBv2LoadBalancer(region, accountID, name, lbID, lbType string) string {
 	return fmt.Sprintf("arn:aws:elasticloadbalancing:%s:%s:%s/%s/%s/%s",
 		region, accountID, ELBv2LoadBalancer, ELBv2LBPathSegment(lbType), name, lbID)
@@ -44,7 +51,7 @@ func FormatELBv2TargetGroup(region, accountID, name, tgID string) string {
 }
 
 // FormatELBv2Listener builds
-// arn:aws:elasticloadbalancing:<region>:<account>:listener/<app|net>/<lb>/<lbID>/<id>.
+// arn:aws:elasticloadbalancing:<region>:<account>:listener/<app|net|gwy>/<lb>/<lbID>/<id>.
 func FormatELBv2Listener(region, accountID, lbName, lbID, listenerID, lbType string) string {
 	return fmt.Sprintf("arn:aws:elasticloadbalancing:%s:%s:%s/%s/%s/%s/%s",
 		region, accountID, ELBv2Listener, ELBv2LBPathSegment(lbType), lbName, lbID, listenerID)

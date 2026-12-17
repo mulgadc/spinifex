@@ -21,6 +21,12 @@ type ENIRouteIntent struct {
 	Exclude      []netip.Prefix
 	Inside       bool
 	ENIID        string
+	// EndpointID is set, and ENIID empty, for a route to a gateway load
+	// balancer endpoint.
+	EndpointID string
+	// Edge is set, and SubnetID empty, for a route of the table associated
+	// with the VPC's internet gateway.
+	Edge bool
 }
 
 // loadInterfaceRoutes fans every interface route out over the subnets its
@@ -39,7 +45,7 @@ func loadInterfaceRoutes(
 			continue
 		}
 		for _, r := range rt.Routes {
-			if r.NetworkInterfaceId == "" {
+			if r.NetworkInterfaceId == "" && r.VpcEndpointId == "" {
 				continue
 			}
 			dest, err := netip.ParsePrefix(r.DestinationCidrBlock)
@@ -57,7 +63,13 @@ func loadInterfaceRoutes(
 			for _, subnetID := range slices.Sorted(maps.Keys(targets[rt.RouteTableId])) {
 				out = append(out, ENIRouteIntent{
 					VPCID: rt.VpcId, RouteTableID: rt.RouteTableId, SubnetID: subnetID,
-					Dest: dest, Exclude: exclude, Inside: inside, ENIID: r.NetworkInterfaceId,
+					Dest: dest, Exclude: exclude, Inside: inside, ENIID: r.NetworkInterfaceId, EndpointID: r.VpcEndpointId,
+				})
+			}
+			if ec2routetable.EdgeGateway(&rt) != "" && inside {
+				out = append(out, ENIRouteIntent{
+					VPCID: rt.VpcId, RouteTableID: rt.RouteTableId, Dest: dest, Inside: true,
+					ENIID: r.NetworkInterfaceId, EndpointID: r.VpcEndpointId, Edge: true,
 				})
 			}
 		}

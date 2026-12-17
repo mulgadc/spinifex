@@ -11,6 +11,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/prefixlist"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/projection"
+	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 )
 
@@ -135,5 +136,27 @@ func interfaceRouteAdmission(gate *featurelevel.Gate) func(context.Context) (fun
 			return func() {}, false, errors.New("feature level gate not ready")
 		}
 		return gate.Admit(ctx, featurelevel.InterfaceRoutes)
+	}
+}
+
+// gatewayLBAdmission admits gateway load balancer writes at the feature level;
+// below it each write answers as a release without gateway load balancers does.
+func gatewayLBAdmission(gate *featurelevel.Gate) elbv2domain.GatewayAdmission {
+	return func(ctx context.Context) (func(), bool, error) {
+		if gate == nil {
+			return func() {}, false, errors.New("feature level gate not ready")
+		}
+		return gate.Admit(ctx, featurelevel.GatewayLoadBalancers)
+	}
+}
+
+// gatewayLBOffered answers whether endpoint service reads are served: while
+// the level is recorded, so a rollback blocked on a live service still lists it.
+func gatewayLBOffered(gate *featurelevel.Gate) func(context.Context) (bool, error) {
+	return func(ctx context.Context) (bool, error) {
+		if gate == nil {
+			return false, errors.New("feature level gate not ready")
+		}
+		return gate.Recorded(ctx, featurelevel.GatewayLoadBalancers)
 	}
 }

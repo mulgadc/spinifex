@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/migrate"
 	"github.com/nats-io/nats.go"
@@ -58,6 +59,11 @@ type Store struct {
 	// the stream leader, so a replica that is behind is never its source.
 	pointGet leaderGet
 
+	// intentKV holds the network load balancer intents. intentGet reads one from
+	// the stream leader.
+	intentKV  jetstream.KeyValue
+	intentGet leaderGet
+
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
 	// needs a real sleep past the TTL.
@@ -102,8 +108,17 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 		return nil, fmt.Errorf("migrate %s: %w", KVBucketELBv2, err)
 	}
 
+	intentKV, err := kvstore.GetOrCreateBucket(ctx, js, networkv1.NLBIntentBucket, nlbIntentHistory)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create KV bucket %s: %w", networkv1.NLBIntentBucket, err)
+	}
+
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
-	return &Store{kv: kv, js: js, pointGet: leaderGetOf(js, KVBucketELBv2), now: time.Now, claimTTL: lbNameClaimTTL}, nil
+	return &Store{
+		kv: kv, js: js, pointGet: leaderGetOf(js, KVBucketELBv2),
+		intentKV: intentKV, intentGet: leaderGetOf(js, networkv1.NLBIntentBucket),
+		now: time.Now, claimTTL: lbNameClaimTTL,
+	}, nil
 }
 
 // replicaReads returns the store with point reads that any replica answers. It

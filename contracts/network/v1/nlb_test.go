@@ -1,0 +1,57 @@
+package networkv1_test
+
+import (
+	"encoding/json"
+	"testing"
+
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNLBIntentBucket(t *testing.T) {
+	assert.Equal(t, "spinifex-vpc-nlb-intents", networkv1.NLBIntentBucket)
+	assert.Equal(t, 1, networkv1.NLBIntentFormatVersion)
+}
+
+func TestNLBIntent_JSON(t *testing.T) {
+	golden := `{"format_version":1,"account_id":"123456789012","vpc_id":"vpc-1","load_balancer_id":"abc123","generation":3,` +
+		`"security_group_ids":["sg-1"],"mappings":[{"subnet_id":"subnet-a","availability_zone":"ap-southeast-2a",` +
+		`"private_vip":"10.0.1.10","public_vip":"","listeners":[{"protocol":"tcp","port":443,` +
+		`"health_check":{"enabled":true,"protocol":"TCP","port":"traffic-port","interval_seconds":30,"timeout_seconds":10,` +
+		`"healthy_threshold":5,"unhealthy_threshold":2},"backends":[{"ip":"10.0.1.5","port":8443}]}]}]}`
+	in := networkv1.NLBIntent{
+		FormatVersion:    networkv1.NLBIntentFormatVersion,
+		AccountID:        "123456789012",
+		VpcID:            "vpc-1",
+		LoadBalancerID:   "abc123",
+		Generation:       3,
+		SecurityGroupIDs: []string{"sg-1"},
+		Mappings: []networkv1.NLBMapping{{
+			SubnetID: "subnet-a", AvailabilityZone: "ap-southeast-2a", PrivateVIP: "10.0.1.10",
+			Listeners: []networkv1.NLBListener{{
+				Protocol: "tcp", Port: 443,
+				HealthCheck: networkv1.NLBHealthCheck{
+					Enabled: true, Protocol: "TCP", Port: "traffic-port",
+					IntervalSeconds: 30, TimeoutSeconds: 10, HealthyThreshold: 5, UnhealthyThreshold: 2,
+				},
+				Backends: []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 8443}},
+			}},
+		}},
+	}
+
+	marshaled, err := json.Marshal(in)
+	require.NoError(t, err)
+	assert.JSONEq(t, golden, string(marshaled))
+
+	decoded, err := networkv1.DecodeNLBIntent([]byte(golden))
+	require.NoError(t, err)
+	assert.Equal(t, in, decoded)
+}
+
+func TestDecodeNLBIntent_RefusesUnknownVersion(t *testing.T) {
+	_, err := networkv1.DecodeNLBIntent([]byte(`{"format_version":2,"load_balancer_id":"abc123"}`))
+	require.Error(t, err)
+	_, err = networkv1.DecodeNLBIntent([]byte(`{"load_balancer_id":"abc123"}`))
+	require.Error(t, err)
+}

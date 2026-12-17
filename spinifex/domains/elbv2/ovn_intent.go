@@ -1,0 +1,387 @@
+package elbv2
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"slices"
+	"time"
+
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
+	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+const (
+	// RealizationOVN names a network load balancer whose data path is OVN load
+	// balancer rows, not a VM.
+	RealizationOVN = "ovn"
+
+	// AttrCrossZone is the cross-zone attribute of a load balancer and of a
+	// target group.
+	AttrCrossZone = "load_balancing.cross_zone.enabled"
+
+	// crossZoneUseLB is the target group value that defers to the load balancer.
+	crossZoneUseLB = "use_load_balancer_configuration"
+
+	// targetAZAll is the zone AWS gives a target outside the VPC. Such a target
+	// is served in every zone.
+	targetAZAll = "all"
+
+	nlbIntentHistory      = 10
+	nlbIntentPassInterval = 30 * time.Second
+)
+
+// nlbSubnetLister lists the subnets of one VPC. A failure is an error, never a
+// short list.
+type nlbSubnetLister interface {
+	ListVPCSubnets(ctx context.Context, accountID, vpcID string) ([]*ec2vpc.SubnetRecord, error)
+}
+
+var _ nlbSubnetLister = (*ec2vpc.VPCServiceImpl)(nil)
+
+// nlbSubnet is the part of a VPC subnet the compile needs.
+type nlbSubnet struct {
+	ID   string
+	CIDR string
+	AZ   string
+}
+
+// crossZoneEnabled resolves cross-zone load balancing for one target group: a
+// "true" or "false" on the group wins, anything else defers to the load balancer.
+func crossZoneEnabled(lb *LoadBalancerRecord, tg *TargetGroupRecord) bool {
+	if v := tg.Attributes[AttrCrossZone]; v == "true" || v == "false" {
+		return v == "true"
+	}
+	v, ok := lb.Attributes[AttrCrossZone]
+	if !ok {
+		v = DefaultLoadBalancerAttributes(lb.Type)[AttrCrossZone]
+	}
+	return v == "true"
+}
+
+// nlbProtocols returns the intent protocols a listener protocol compiles to.
+// Others (TLS, HTTP) have none.
+func nlbProtocols(p string) []string {
+	switch p {
+	case ProtocolTCP:
+		return []string{"tcp"}
+	case ProtocolUDP:
+		return []string{"udp"}
+	case ProtocolTCPUDP:
+		return []string{"tcp", "udp"}
+	}
+	return nil
+}
+
+// listenerTargetGroupArn is the target group a listener forwards to by default.
+func listenerTargetGroupArn(l *ListenerRecord) string {
+	for _, a := range l.DefaultActions {
+		if a.TargetGroupArn != "" {
+			return a.TargetGroupArn
+		}
+	}
+	return ""
+}
+
+// compileNLBIntent builds the intent of one network load balancer. It is pure:
+// equal input gives equal output. Generation is left at zero. tgs holds the
+// target groups by ARN; a group that is absent contributes nothing.
+func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs map[string]*TargetGroupRecord, subnets []nlbSubnet) (networkv1.NLBIntent, error) {
+	type cidrAZ struct {
+		prefix netip.Prefix
+		az     string
+	}
+	var zones []cidrAZ
+	for _, sn := range subnets {
+		p, err := netip.ParsePrefix(sn.CIDR)
+		if err != nil {
+			return networkv1.NLBIntent{}, fmt.Errorf("subnet %s: bad CIDR %q: %w", sn.ID, sn.CIDR, err)
+		}
+		zones = append(zones, cidrAZ{prefix: p, az: sn.AZ})
+	}
+	targetAZ := func(ip netip.Addr) string {
+		for _, z := range zones {
+			if z.prefix.Contains(ip) {
+				return z.az
+			}
+		}
+		return targetAZAll
+	}
+
+	sgs := slices.Clone(lbENIGroups(lb))
+	slices.Sort(sgs)
+	if sgs == nil {
+		sgs = []string{}
+	}
+	out := networkv1.NLBIntent{
+		FormatVersion:    networkv1.NLBIntentFormatVersion,
+		AccountID:        lb.AccountID,
+		VpcID:            lb.VpcId,
+		LoadBalancerID:   lb.LoadBalancerID,
+		SecurityGroupIDs: sgs,
+		Mappings:         []networkv1.NLBMapping{},
+	}
+
+	azs := slices.Clone(lb.AvailZones)
+	slices.SortFunc(azs, func(a, b AvailZoneInfo) int { return cmp.Compare(a.SubnetId, b.SubnetId) })
+	for _, az := range azs {
+		m := networkv1.NLBMapping{SubnetID: az.SubnetId, AvailabilityZone: az.ZoneName, Listeners: []networkv1.NLBListener{}}
+		for _, l := range listeners {
+			protos := nlbProtocols(l.Protocol)
+			tg := tgs[listenerTargetGroupArn(l)]
+			if len(protos) == 0 || tg == nil {
+				continue
+			}
+			crossZone := crossZoneEnabled(lb, tg)
+			backends := []networkv1.NLBBackend{}
+			for _, t := range tg.Targets {
+				ip, err := netip.ParseAddr(t.PrivateIP)
+				if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
+					continue
+				}
+				if zone := targetAZ(ip); !crossZone && zone != targetAZAll && zone != az.ZoneName {
+					continue
+				}
+				port := t.Port
+				if port == 0 {
+					port = tg.Port
+				}
+				backends = append(backends, networkv1.NLBBackend{IP: ip.String(), Port: int(port)})
+			}
+			slices.SortFunc(backends, func(a, b networkv1.NLBBackend) int {
+				return cmp.Or(cmp.Compare(a.IP, b.IP), cmp.Compare(a.Port, b.Port))
+			})
+			backends = slices.Compact(backends)
+			hc := tg.HealthCheck
+			for _, proto := range protos {
+				m.Listeners = append(m.Listeners, networkv1.NLBListener{
+					Protocol: proto,
+					Port:     int(l.Port),
+					Backends: slices.Clone(backends),
+					HealthCheck: networkv1.NLBHealthCheck{
+						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path,
+						IntervalSeconds: int(hc.IntervalSeconds), TimeoutSeconds: int(hc.TimeoutSeconds),
+						HealthyThreshold: int(hc.HealthyThreshold), UnhealthyThreshold: int(hc.UnhealthyThreshold),
+					},
+				})
+			}
+		}
+		slices.SortFunc(m.Listeners, func(a, b networkv1.NLBListener) int {
+			return cmp.Or(cmp.Compare(a.Port, b.Port), cmp.Compare(a.Protocol, b.Protocol))
+		})
+		out.Mappings = append(out.Mappings, m)
+	}
+	return out, nil
+}
+
+// nlbIntentReconciler compiles the intent of every OVN load balancer and
+// stores it. Only the data-path leader runs it.
+type nlbIntentReconciler struct {
+	svc     *ELBv2ServiceImpl
+	subnets nlbSubnetLister
+	// confirm returns nil only while this node still holds the leader lease.
+	confirm func(ctx context.Context) error
+}
+
+// confirmLease confirms leadership at the stream leader for the current holding.
+func confirmLease(lease *kvsync.Lease) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		tok, ok := lease.Current()
+		if !ok {
+			return errors.New("lease not held")
+		}
+		return lease.ConfirmHeld(ctx, tok)
+	}
+}
+
+// startNLBIntentLoop runs the intent pass every nlbIntentPassInterval until ctx
+// ends. The caller runs the election on lease.
+func (s *ELBv2ServiceImpl) startNLBIntentLoop(ctx context.Context, lease *kvsync.Lease) {
+	rec := &nlbIntentReconciler{svc: s, confirm: confirmLease(lease)}
+	if s.VPCService != nil {
+		rec.subnets = s.VPCService
+	}
+	go func() {
+		ticker := time.NewTicker(nlbIntentPassInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				rec.pass(ctx)
+			}
+		}
+	}()
+}
+
+// pass compiles and stores the intent of each OVN network load balancer. A load
+// balancer that fails keeps its stored intent and is tried again next pass.
+func (r *nlbIntentReconciler) pass(ctx context.Context) {
+	st := r.svc.store
+	if st == nil || st.intentKV == nil {
+		return
+	}
+	if err := r.confirm(ctx); err != nil {
+		slog.DebugContext(ctx, "ELBv2 NLB intent pass skipped: leadership not confirmed", "err", err)
+		return
+	}
+	lbs, err := st.ListLoadBalancersStrict(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list load balancers", "err", err)
+		return
+	}
+	var ovn []string
+	for _, lb := range lbs {
+		if lb.Realization == RealizationOVN && lb.Type == LoadBalancerTypeNetwork {
+			ovn = append(ovn, lb.LoadBalancerID)
+		}
+	}
+	if len(ovn) == 0 {
+		return
+	}
+	listeners, err := st.ListListeners(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list listeners", "err", err)
+		return
+	}
+	vpcSubnets := map[string]vpcSubnetsResult{}
+	for _, id := range ovn {
+		if err := r.reconcileOne(ctx, id, listeners, vpcSubnets); err != nil {
+			slog.WarnContext(ctx, "ELBv2 NLB intent not written", "lbId", id, "err", err)
+		}
+	}
+}
+
+type vpcSubnetsResult struct {
+	subnets []nlbSubnet
+	err     error
+}
+
+// vpcSubnetList lists the subnets of a VPC once per pass.
+func (r *nlbIntentReconciler) vpcSubnetList(ctx context.Context, accountID, vpcID string, cache map[string]vpcSubnetsResult) ([]nlbSubnet, error) {
+	key := accountID + "/" + vpcID
+	if res, ok := cache[key]; ok {
+		return res.subnets, res.err
+	}
+	var res vpcSubnetsResult
+	if r.subnets == nil {
+		res.err = errors.New("no subnet source")
+	} else if recs, err := r.subnets.ListVPCSubnets(ctx, accountID, vpcID); err != nil {
+		res.err = fmt.Errorf("list subnets of %s: %w", vpcID, err)
+	} else {
+		for _, sn := range recs {
+			res.subnets = append(res.subnets, nlbSubnet{ID: sn.SubnetId, CIDR: sn.CidrBlock, AZ: sn.AvailabilityZone})
+		}
+	}
+	cache[key] = res
+	return res.subnets, res.err
+}
+
+func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, listeners []*ListenerRecord, cache map[string]vpcSubnetsResult) error {
+	st := r.svc.store
+	lb, err := st.GetLoadBalancer(ctx, lbID)
+	if err != nil {
+		return fmt.Errorf("read load balancer: %w", err)
+	}
+	if lb == nil || lb.Realization != RealizationOVN || lb.Type != LoadBalancerTypeNetwork {
+		return nil
+	}
+	var mine []*ListenerRecord
+	tgs := map[string]*TargetGroupRecord{}
+	for _, l := range listeners {
+		if l.LoadBalancerArn != lb.LoadBalancerArn {
+			continue
+		}
+		fresh, err := st.GetListener(ctx, l.ListenerID)
+		if err != nil {
+			return fmt.Errorf("read listener %s: %w", l.ListenerID, err)
+		}
+		if fresh == nil || fresh.LoadBalancerArn != lb.LoadBalancerArn {
+			continue
+		}
+		mine = append(mine, fresh)
+		arn := listenerTargetGroupArn(fresh)
+		if _, seen := tgs[arn]; arn == "" || seen || len(nlbProtocols(fresh.Protocol)) == 0 {
+			continue
+		}
+		tg, err := st.GetTargetGroupByArn(ctx, arn)
+		if err != nil {
+			return fmt.Errorf("read target group %s: %w", arn, err)
+		}
+		tgs[arn] = tg
+	}
+	subnets, err := r.vpcSubnetList(ctx, lb.AccountID, lb.VpcId, cache)
+	if err != nil {
+		return err
+	}
+	intent, err := compileNLBIntent(lb, mine, tgs, subnets)
+	if err != nil {
+		return err
+	}
+	return r.store(ctx, intent)
+}
+
+// store writes intent when its content differs from the stored record, with the
+// generation one above it. A lost race is left to the next pass.
+func (r *nlbIntentReconciler) store(ctx context.Context, intent networkv1.NLBIntent) error {
+	st := r.svc.store
+	key := intent.LoadBalancerID
+	if !validLiteralKVKey(key) {
+		return fmt.Errorf("load balancer ID %q is not a KV key", key)
+	}
+	var rev uint64
+	var prev networkv1.NLBIntent
+	entry, err := st.intentGet(ctx, key)
+	switch {
+	case err == nil:
+		if prev, err = networkv1.DecodeNLBIntent(entry.Value()); err != nil {
+			return fmt.Errorf("stored intent: %w", err)
+		}
+		rev = entry.Revision()
+	case !errors.Is(err, jetstream.ErrKeyNotFound):
+		return fmt.Errorf("read stored intent: %w", err)
+	}
+
+	want, err := json.Marshal(intent)
+	if err != nil {
+		return fmt.Errorf("encode intent: %w", err)
+	}
+	had := prev.Generation
+	prev.Generation = 0
+	if rev != 0 {
+		if have, err := json.Marshal(prev); err == nil && bytes.Equal(have, want) {
+			return nil
+		}
+	}
+
+	intent.Generation = had + 1
+	if err := r.confirm(ctx); err != nil {
+		return fmt.Errorf("leadership not confirmed: %w", err)
+	}
+	data, err := json.Marshal(intent)
+	if err != nil {
+		return fmt.Errorf("encode intent: %w", err)
+	}
+	if rev == 0 {
+		_, err = st.intentKV.Create(ctx, key, data)
+	} else {
+		_, err = st.intentKV.Update(ctx, key, data, rev)
+	}
+	if definiteKVConflict(err) {
+		slog.DebugContext(ctx, "ELBv2 NLB intent write lost a race; retry next pass", "lbId", key)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("write intent: %w", err)
+	}
+	slog.InfoContext(ctx, "ELBv2 NLB intent written", "lbId", key, "generation", intent.Generation)
+	return nil
+}

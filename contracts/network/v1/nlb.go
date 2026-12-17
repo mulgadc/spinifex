@@ -1,0 +1,79 @@
+package networkv1
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+const (
+	// NLBIntentBucket is the KV bucket that holds one NLBIntent per network
+	// load balancer, keyed by the load balancer ID.
+	NLBIntentBucket = "spinifex-vpc-nlb-intents"
+
+	// NLBIntentFormatVersion is the only intent format this package reads.
+	NLBIntentFormatVersion = 1
+)
+
+// NLBIntent is what ELBv2 wants realized in OVN for one network load balancer.
+// ELBv2 writes it and vpcd reads it. Generation rises at each content change.
+// Every slice is sorted, so equal content gives equal bytes.
+type NLBIntent struct {
+	FormatVersion    int          `json:"format_version"`
+	AccountID        string       `json:"account_id"`
+	VpcID            string       `json:"vpc_id"`
+	LoadBalancerID   string       `json:"load_balancer_id"`
+	Generation       uint64       `json:"generation"`
+	SecurityGroupIDs []string     `json:"security_group_ids"`
+	Mappings         []NLBMapping `json:"mappings"`
+}
+
+// NLBMapping is one subnet of the load balancer, with the addresses and the
+// listeners served there. A VIP is empty until one is assigned.
+type NLBMapping struct {
+	SubnetID         string        `json:"subnet_id"`
+	AvailabilityZone string        `json:"availability_zone"`
+	PrivateVIP       string        `json:"private_vip"`
+	PublicVIP        string        `json:"public_vip"`
+	Listeners        []NLBListener `json:"listeners"`
+}
+
+// NLBListener is one protocol and port with the targets eligible behind the
+// VIP of its mapping. Protocol is "tcp" or "udp".
+type NLBListener struct {
+	Protocol    string         `json:"protocol"`
+	Port        int            `json:"port"`
+	HealthCheck NLBHealthCheck `json:"health_check"`
+	Backends    []NLBBackend   `json:"backends"`
+}
+
+// NLBBackend is one eligible target address and port.
+type NLBBackend struct {
+	IP   string `json:"ip"`
+	Port int    `json:"port"`
+}
+
+// NLBHealthCheck holds the health check settings of the target group. Port is
+// a port number or "traffic-port".
+type NLBHealthCheck struct {
+	Enabled            bool   `json:"enabled"`
+	Protocol           string `json:"protocol"`
+	Port               string `json:"port"`
+	Path               string `json:"path,omitempty"`
+	IntervalSeconds    int    `json:"interval_seconds"`
+	TimeoutSeconds     int    `json:"timeout_seconds"`
+	HealthyThreshold   int    `json:"healthy_threshold"`
+	UnhealthyThreshold int    `json:"unhealthy_threshold"`
+}
+
+// DecodeNLBIntent parses a stored intent. It refuses a format version it does
+// not know, so a reader never acts on a record it cannot interpret.
+func DecodeNLBIntent(data []byte) (NLBIntent, error) {
+	var in NLBIntent
+	if err := json.Unmarshal(data, &in); err != nil {
+		return NLBIntent{}, fmt.Errorf("decode NLB intent: %w", err)
+	}
+	if in.FormatVersion != NLBIntentFormatVersion {
+		return NLBIntent{}, fmt.Errorf("decode NLB intent: unknown format version %d", in.FormatVersion)
+	}
+	return in, nil
+}

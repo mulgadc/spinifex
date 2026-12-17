@@ -51,6 +51,14 @@ This package is the sole declared owner of every subject and type above,
 including `vpc.igw-attach`/`vpc.igw-detach`, which were previously also
 declared in `contracts/ec2/v1`; that duplicate has been removed.
 
+## NLB intent record
+
+`NLBIntent` is not a NATS route. ELBv2 writes one record for each OVN network
+load balancer to the KV bucket `spinifex-vpc-nlb-intents`, keyed by the load
+balancer ID, and `vpcd` reads it. `format_version` is the first field. A reader
+refuses a version it does not know (`DecodeNLBIntent`). `generation` rises at
+each content change. Every slice in the record is sorted.
+
 ## Compatibility rules
 
 This is the deployed v1 contract. Changes follow N/N-1: a subject, JSON field

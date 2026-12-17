@@ -9,6 +9,7 @@ type (
 	SystemInstanceInput    = systeminstance.SystemInstanceInput
 	ExtraENIInput          = systeminstance.ExtraENIInput
 	NICConfig              = systeminstance.NICConfig
+	TrunkInput             = systeminstance.TrunkInput
 	RecoveryContext        = systeminstance.RecoveryContext
 	SystemInstanceOutput   = systeminstance.SystemInstanceOutput
 )

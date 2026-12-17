@@ -14,12 +14,16 @@ func TestFormatELBv2LoadBalancer(t *testing.T) {
 	assert.Equal(t,
 		"arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/net/my-nlb/50dc6c495c0c9188",
 		arn.FormatELBv2LoadBalancer("us-east-1", "123456789012", "my-nlb", "50dc6c495c0c9188", "network"))
+	assert.Equal(t,
+		"arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/gwy/my-gwlb/50dc6c495c0c9188",
+		arn.FormatELBv2LoadBalancer("us-east-1", "123456789012", "my-gwlb", "50dc6c495c0c9188", "gateway"))
 }
 
 // An unrecognised type takes the application segment, which is what the handler
-// does: only "network" is spelled "net".
+// does: only "network" and "gateway" have their own segments.
 func TestELBv2LBPathSegment(t *testing.T) {
 	assert.Equal(t, "net", arn.ELBv2LBPathSegment("network"))
+	assert.Equal(t, "gwy", arn.ELBv2LBPathSegment("gateway"))
 	assert.Equal(t, "app", arn.ELBv2LBPathSegment("application"))
 	assert.Equal(t, "app", arn.ELBv2LBPathSegment(""))
 }
@@ -37,6 +41,9 @@ func TestFormatELBv2Listener(t *testing.T) {
 	assert.Equal(t,
 		"arn:aws:elasticloadbalancing:eu-west-1:999888777666:listener/net/my-nlb/lbid123/listener456",
 		arn.FormatELBv2Listener("eu-west-1", "999888777666", "my-nlb", "lbid123", "listener456", "network"))
+	assert.Equal(t,
+		"arn:aws:elasticloadbalancing:eu-west-1:999888777666:listener/gwy/my-gwlb/lbid123/listener456",
+		arn.FormatELBv2Listener("eu-west-1", "999888777666", "my-gwlb", "lbid123", "listener456", "gateway"))
 }
 
 func TestFormatELBv2Resource(t *testing.T) {

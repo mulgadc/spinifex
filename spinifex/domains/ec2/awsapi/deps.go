@@ -7,6 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	ec2instanceapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/instance"
 	ec2zoneapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/zone"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -65,4 +66,18 @@ type call struct {
 
 	Region   string
 	passRole func(roleARN string) error
+	// actor resolves the verified caller; nil when the request has none.
+	actor dispatch.ActorFunc
+}
+
+// principalARN is the caller's IAM principal, or "" when it cannot be resolved.
+func (c *call) principalARN() string {
+	if c.actor == nil {
+		return ""
+	}
+	a, err := c.actor()
+	if err != nil {
+		return ""
+	}
+	return a.PrincipalARN
 }

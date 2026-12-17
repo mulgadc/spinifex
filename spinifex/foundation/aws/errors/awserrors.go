@@ -458,6 +458,8 @@ var (
 	ErrorECSServiceNotActive                            = "ServiceNotActiveException"
 	ErrorRetryableError                                 = "RetryableError"
 	ErrorRouteAlreadyExists                             = "RouteAlreadyExists"
+	ErrorRouteConflict                                  = "RouteConflict"
+	ErrorRouteNotSupported                              = "RouteNotSupported"
 	ErrorRouteLimitExceeded                             = "RouteLimitExceeded"
 	ErrorRouteTableLimitExceeded                        = "RouteTableLimitExceeded"
 	ErrorRulesPerSecurityGroupLimitExceeded             = "RulesPerSecurityGroupLimitExceeded"
@@ -589,6 +591,7 @@ var (
 	ErrorELBv2TooManyTargetsAggregate      = "TooManyTargets" // the limit on all targets together
 	ErrorELBv2InvalidTarget                = "InvalidTarget"
 	ErrorELBv2TargetGroupInUse             = "ResourceInUse"
+	ErrorELBv2ResourceInUse                = ErrorELBv2TargetGroupInUse // any resource another holds
 	ErrorELBv2InvalidSecurityGroup         = "InvalidSecurityGroup"
 	ErrorELBv2InvalidScheme                = "InvalidScheme"
 	ErrorELBv2SubnetNotFound               = "SubnetNotFound"
@@ -1292,6 +1295,8 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorECSServiceNotActive:                                   {HTTPCode: 400, Message: "Service was not ACTIVE."},
 	ErrorRetryableError:                                        {HTTPCode: 400, Message: "A request submitted by an AWS service on your behalf could not be completed. The requesting service might automatically retry the request."},
 	ErrorRouteAlreadyExists:                                    {HTTPCode: 409, Message: "A route for the specified CIDR block already exists in this route table."},
+	ErrorRouteConflict:                                         {HTTPCode: 400, Message: "The route conflicts with another route in the route table."},
+	ErrorRouteNotSupported:                                     {HTTPCode: 400, Message: "The route target is not supported in this route table."},
 	ErrorRouteLimitExceeded:                                    {HTTPCode: 400, Message: "You've reached the limit on the number of routes that you can add to a route table."},
 	ErrorRouteTableLimitExceeded:                               {HTTPCode: 400, Message: "You've reached the limit on the number of route tables that you can create for the specified VPC. For more information about route table limits, see Amazon VPC quotas."},
 	ErrorRulesPerSecurityGroupLimitExceeded:                    {HTTPCode: 400, Message: "You've reached the limit on the number of rules that you can add to a security group. For more information, see Amazon VPC quotas."},

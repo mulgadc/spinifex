@@ -230,7 +230,7 @@ func TestVPCEndpointReaper(t *testing.T) {
 		ids:    []string{"vpce-1", "vpce-2"},
 		refuse: map[string]string{"vpce-gone": "InvalidVpcEndpoint.NotFound", "vpce-stuck": "InternalError"},
 	}
-	r := &vpcEndpointReaper{svc: f}
+	r := &vpcEndpointReaper{svc: f, routes: &fakeEndpointRoutes{}}
 	found, err := r.List(t.Context(), "000000000001")
 	require.NoError(t, err)
 	for _, res := range found {
@@ -240,4 +240,55 @@ func TestVPCEndpointReaper(t *testing.T) {
 
 	require.NoError(t, r.Delete(t.Context(), "000000000001", Resource{Kind: r.Kind(), ID: "vpce-gone"}, false))
 	require.Error(t, r.Delete(t.Context(), "000000000001", Resource{Kind: r.Kind(), ID: "vpce-stuck"}, false))
+}
+
+// fakeEndpointRoutes holds one main table; routes maps destination to target.
+type fakeEndpointRoutes struct {
+	routes map[string]string
+}
+
+func (f *fakeEndpointRoutes) DescribeRouteTables(context.Context, string) ([]*ec2.RouteTable, error) {
+	table := &ec2.RouteTable{RouteTableId: aws.String("rtb-main"),
+		Associations: []*ec2.RouteTableAssociation{{Main: aws.Bool(true)}}}
+	for dest, target := range f.routes {
+		table.Routes = append(table.Routes, &ec2.Route{DestinationCidrBlock: aws.String(dest), GatewayId: aws.String(target)})
+	}
+	return []*ec2.RouteTable{table}, nil
+}
+
+func (f *fakeEndpointRoutes) DeleteRoute(_ context.Context, in *ec2.DeleteRouteInput, _ string) error {
+	delete(f.routes, aws.StringValue(in.DestinationCidrBlock))
+	return nil
+}
+
+// A gateway load balancer endpoint refuses deletion while a route names it,
+// and the main table that holds the route is never reaped, so the reaper
+// deletes the route first and leaves the other routes alone.
+func TestVPCEndpointReaper_DeletesMainTableRoutesToTheEndpoint(t *testing.T) {
+	routes := &fakeEndpointRoutes{routes: map[string]string{"0.0.0.0/0": "vpce-1", "10.1.0.0/16": "igw-1"}}
+	f := &routedVpcEndpoints{routes: routes}
+	r := &vpcEndpointReaper{svc: f, routes: routes}
+	require.NoError(t, r.Delete(t.Context(), "000000000001", Resource{Kind: r.Kind(), ID: "vpce-1"}, false))
+	assert.True(t, f.deleted)
+	assert.Equal(t, map[string]string{"10.1.0.0/16": "igw-1"}, routes.routes)
+}
+
+// routedVpcEndpoints refuses DeleteVpcEndpoints while a route names the endpoint, as EC2 does.
+type routedVpcEndpoints struct {
+	fakeVpcEndpoints
+
+	routes  *fakeEndpointRoutes
+	deleted bool
+}
+
+func (f *routedVpcEndpoints) DeleteVpcEndpoints(_ context.Context, in *ec2.DeleteVpcEndpointsInput, _ string) (*ec2.DeleteVpcEndpointsOutput, error) {
+	id := aws.StringValue(in.VpcEndpointIds[0])
+	for _, target := range f.routes.routes {
+		if target == id {
+			return &ec2.DeleteVpcEndpointsOutput{Unsuccessful: []*ec2.UnsuccessfulItem{{ResourceId: aws.String(id),
+				Error: &ec2.UnsuccessfulItemError{Code: aws.String("InvalidParameter"), Message: aws.String("Endpoint must be removed from route table before deletion")}}}}, nil
+		}
+	}
+	f.deleted = true
+	return &ec2.DeleteVpcEndpointsOutput{}, nil
 }

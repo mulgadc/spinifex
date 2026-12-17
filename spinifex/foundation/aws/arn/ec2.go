@@ -32,6 +32,7 @@ const (
 	EC2PlacementGroup            EC2ResourceType = "placement-group"
 	EC2VPCPeeringConnection      EC2ResourceType = "vpc-peering-connection"
 	EC2VPCEndpoint               EC2ResourceType = "vpc-endpoint"
+	EC2VPCEndpointService        EC2ResourceType = "vpc-endpoint-service"
 	EC2PrefixList                EC2ResourceType = "prefix-list"
 	EC2TransitGateway            EC2ResourceType = "transit-gateway"
 	EC2TransitGatewayAttachment  EC2ResourceType = "transit-gateway-attachment"
@@ -46,8 +47,8 @@ const (
 	EC2SpotInstancesRequest EC2ResourceType = "spot-instances-request"
 )
 
-// Matched in order. The tgw- forms are the only prefixes of one another, so
-// the longer ones come first; the rest keep the tag store's historical order.
+// Matched in order. Where one prefix starts another (tgw-, vpce-) the longer
+// comes first; the rest keep the tag store's historical order.
 var ec2IDPrefixes = []struct {
 	prefix string
 	kind   EC2ResourceType
@@ -69,6 +70,7 @@ var ec2IDPrefixes = []struct {
 	{"key-", EC2KeyPair},
 	{"pg-", EC2PlacementGroup},
 	{"pcx-", EC2VPCPeeringConnection},
+	{"vpce-svc-", EC2VPCEndpointService},
 	{"vpce-", EC2VPCEndpoint},
 	{"pl-", EC2PrefixList},
 	{"tgw-attach-", EC2TransitGatewayAttachment},

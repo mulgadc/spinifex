@@ -155,7 +155,10 @@ func newTestAgent(t *testing.T, gwURL string) *Agent {
 	dir := t.TempDir()
 	agent.configPath = filepath.Join(dir, "haproxy.cfg")
 	agent.pidPath = filepath.Join(dir, "haproxy.pid")
+	agent.gwlbConfigPath = filepath.Join(dir, "gwlb.json")
+	agent.gwlbPIDPath = filepath.Join(dir, "gwlb.pid")
 	agent.reloadFn = func(_, _ string, _ bool) error { return nil }
+	agent.reloadGWLBFn = func(_, _ string, _ bool) error { return nil }
 	agent.statsFn = func(_ string) ([]ServerStatus, error) { return nil, nil }
 	agent.instanceIDFn = func() (string, error) { return "i-test", nil }
 	return agent

@@ -53,7 +53,10 @@ var registerDrainsOnce = sync.OnceValue(func() error {
 	if err := featurelevel.RegisterDrain(featurelevel.TransitGateways, tgwDrain.check); err != nil {
 		return err
 	}
-	return featurelevel.RegisterDrain(featurelevel.InterfaceRoutes, eniRouteDrain.check)
+	if err := featurelevel.RegisterDrain(featurelevel.InterfaceRoutes, eniRouteDrain.check); err != nil {
+		return err
+	}
+	return featurelevel.RegisterDrain(featurelevel.GatewayLoadBalancers, gwlbDrain.check)
 })
 
 // registerDrainChecks is the composition root for drain checks: every declared
@@ -115,6 +118,7 @@ func runClusterRollback(cmd *cobra.Command, _ []string) {
 	endpointDrain.connect(store, nodes, probe.Probe, nc, js, os.Stdout)
 	tgwDrain.connect(js, os.Stdout)
 	eniRouteDrain.connect(js, nodes, nc, os.Stdout)
+	gwlbDrain.connect(js, os.Stdout)
 	rec, err := featurelevel.RunRollback(ctx, rollbackTo, featurelevel.RollbackDeps{
 		Store:      store,
 		Probe:      probe.Probe,

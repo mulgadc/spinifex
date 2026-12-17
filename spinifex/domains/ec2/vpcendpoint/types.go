@@ -60,6 +60,20 @@ type EndpointRecord struct {
 	Generation      int64             `json:"generation"`
 	Tags            map[string]string `json:"tags,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
+
+	// Gateway load balancer endpoints only.
+	SubnetID           string `json:"subnet_id,omitempty"`
+	AvailabilityZone   string `json:"availability_zone,omitempty"`
+	NetworkInterfaceID string `json:"network_interface_id,omitempty"`
+	ServiceID          string `json:"service_id,omitempty"`
+	ServiceOwner       string `json:"service_owner,omitempty"`
+	ConnectionID       string `json:"connection_id,omitempty"`
+	// PrincipalARN is the IAM principal that made the endpoint.
+	PrincipalARN string    `json:"principal_arn,omitempty"`
+	DeletingAt   time.Time `json:"deleting_at,omitzero"`
+	// PortReleased is set by network once the child port of a deleting
+	// gateway load balancer endpoint is gone; only then may its ENI and VLAN go.
+	PortReleased bool `json:"port_released,omitempty"`
 }
 
 // claim is the value of an rtb.<table>.<service> key: the one endpoint whose
@@ -86,3 +100,9 @@ func rtbFromClaimKey(key string) (string, bool) {
 
 // lists reports whether the record names table.
 func (r *EndpointRecord) lists(table string) bool { return slices.Contains(r.RouteTableIds, table) }
+
+// shown reports a record DescribeVpcEndpoints lists: an available one, or a
+// gateway load balancer endpoint whose delete is in progress.
+func (r *EndpointRecord) shown() bool {
+	return r.State == StateAvailable || (r.isGWLB() && r.State == StateDeleting)
+}

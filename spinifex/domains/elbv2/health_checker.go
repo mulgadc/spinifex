@@ -134,20 +134,7 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 		for _, t := range tg.Targets {
 			states[targetKey(t.Id, t.Port)] = t
 		}
-		_, err := hc.store.UpdateTargetGroup(ctx, tg.TargetGroupID, func(rec *TargetGroupRecord) (bool, error) {
-			changed := false
-			for i := range rec.Targets {
-				cur := &rec.Targets[i]
-				want, ok := states[targetKey(cur.Id, cur.Port)]
-				if !ok || cur.HealthState == want.HealthState {
-					continue
-				}
-				cur.HealthState = want.HealthState
-				cur.HealthDesc = want.HealthDesc
-				changed = true
-			}
-			return changed, nil
-		})
+		_, err := hc.store.UpdateTargetGroup(ctx, tg.TargetGroupID, applyHealthStates(states))
 		if err != nil && !errors.Is(err, ErrTargetGroupNotFound) {
 			slog.ErrorContext(ctx, "healthChecker: failed to persist target group", "tgId", tg.TargetGroupID, "err", err)
 			continue
@@ -158,6 +145,25 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 	}
 	if len(persisted) > 0 && hc.onChanged != nil {
 		hc.onChanged(ctx, persisted)
+	}
+}
+
+// applyHealthStates writes the scanned states onto the stored targets. A
+// target deregistered since the scan keeps draining.
+func applyHealthStates(states map[string]Target) func(*TargetGroupRecord) (bool, error) {
+	return func(rec *TargetGroupRecord) (bool, error) {
+		changed := false
+		for i := range rec.Targets {
+			cur := &rec.Targets[i]
+			want, ok := states[targetKey(cur.Id, cur.Port)]
+			if !ok || cur.HealthState == want.HealthState || cur.HealthState == TargetHealthDraining {
+				continue
+			}
+			cur.HealthState = want.HealthState
+			cur.HealthDesc = want.HealthDesc
+			changed = true
+		}
+		return changed, nil
 	}
 }
 

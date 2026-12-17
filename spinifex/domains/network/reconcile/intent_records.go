@@ -118,12 +118,12 @@ func usableRouteTable(r *ec2routetable.RouteTableRecord) error {
 		return errors.New("no route table or VPC ID")
 	}
 	for _, a := range r.Associations {
-		if a.SubnetId == "" && !a.Main {
-			return errors.New("an association names neither a subnet nor the main table")
+		if a.SubnetId == "" && !a.Main && a.GatewayId == "" {
+			return errors.New("an association names no subnet, gateway or main table")
 		}
 	}
 	for _, route := range r.Routes {
-		if route.GatewayId == "" && route.NatGatewayId == "" && route.VpcPeeringConnectionId == "" && route.TransitGatewayId == "" && route.NetworkInterfaceId == "" {
+		if route.GatewayId == "" && route.NatGatewayId == "" && route.VpcPeeringConnectionId == "" && route.TransitGatewayId == "" && route.NetworkInterfaceId == "" && route.VpcEndpointId == "" {
 			return errors.New("a route names no target")
 		}
 	}

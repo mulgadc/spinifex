@@ -70,6 +70,7 @@ const (
 const (
 	EngineHAProxy = "haproxy"
 	EngineNginx   = "nginx"
+	EngineGWLB    = "gwlb"
 )
 
 // Agent manages HAProxy configuration inside an LB VM by polling the gateway.
@@ -99,6 +100,10 @@ type Agent struct {
 	// For testing: override the reload functions (HAProxy / nginx).
 	reloadFn      reloadFunc
 	reloadNginxFn reloadFunc
+	reloadGWLBFn  reloadFunc
+	// gwlbConfigPath and gwlbPIDPath are the forwarder's files (overridable in tests).
+	gwlbConfigPath string
+	gwlbPIDPath    string
 	// For testing: override the stats query function.
 	statsFn func(socketPath string) ([]ServerStatus, error)
 	// For testing: override the active health prober (nginx/NLB).
@@ -121,6 +126,7 @@ type Agent struct {
 	sysNetDir    string
 	probeWait    time.Duration
 	arpProbeFn   arpProbeFn
+	trunkProbeFn trunkProbeFn
 	instanceIDFn func() (string, error)
 	instanceID   string
 	idSkip       int
@@ -167,29 +173,33 @@ func New(lbID, gatewayURL, accessKey, secretKey, region string) (*Agent, error) 
 	}
 
 	return &Agent{
-		lbID:          lbID,
-		gatewayURL:    strings.TrimRight(gatewayURL, "/"),
-		region:        region,
-		configPath:    DefaultConfigPath,
-		pidPath:       DefaultPIDPath,
-		certDir:       CertDir,
-		socketPath:    fmt.Sprintf("/tmp/spinifex-haproxy/%s.sock", lbID),
-		signer:        signer,
-		client:        client,
-		stopCh:        make(chan struct{}),
-		startedAt:     time.Now(),
-		reloadFn:      reloadHAProxy,
-		reloadNginxFn: reloadNginx,
-		statsFn:       queryHAProxyStats,
-		probeFn:       probeHealthTargets,
-		nowFn:         time.Now,
-		engineAliveFn: func(pidPath string) bool { return readPID(pidPath) > 0 },
-		netcfgPath:    netcfgPath,
-		sysNetDir:     sysClassNet,
-		probeWait:     probeWait,
-		arpProbeFn:    arpProbe,
-		instanceIDFn:  fetchInstanceID,
-		probeStates:   map[string]*nicProbeState{},
+		lbID:           lbID,
+		gatewayURL:     strings.TrimRight(gatewayURL, "/"),
+		region:         region,
+		configPath:     DefaultConfigPath,
+		pidPath:        DefaultPIDPath,
+		certDir:        CertDir,
+		socketPath:     fmt.Sprintf("/tmp/spinifex-haproxy/%s.sock", lbID),
+		signer:         signer,
+		client:         client,
+		stopCh:         make(chan struct{}),
+		startedAt:      time.Now(),
+		reloadFn:       reloadHAProxy,
+		reloadNginxFn:  reloadNginx,
+		reloadGWLBFn:   reloadGWLB,
+		gwlbConfigPath: GWLBConfigPath,
+		gwlbPIDPath:    GWLBPIDPath,
+		statsFn:        queryHAProxyStats,
+		probeFn:        probeHealthTargets,
+		nowFn:          time.Now,
+		engineAliveFn:  func(pidPath string) bool { return readPID(pidPath) > 0 },
+		netcfgPath:     netcfgPath,
+		sysNetDir:      sysClassNet,
+		probeWait:      probeWait,
+		arpProbeFn:     arpProbe,
+		trunkProbeFn:   trunkARPProbe,
+		instanceIDFn:   fetchInstanceID,
+		probeStates:    map[string]*nicProbeState{},
 	}, nil
 }
 
@@ -242,7 +252,7 @@ func (a *Agent) tick() {
 	// nginx (NLB) has no per-server stats socket — the agent actively probes
 	// the delivered health targets instead of reading HAProxy stats.
 	var servers []ServerStatus
-	if a.engine == EngineNginx {
+	if a.engine == EngineNginx || a.engine == EngineGWLB {
 		servers = a.probeFn(a.healthTargets)
 	} else {
 		var statsErr error
@@ -408,8 +418,11 @@ var errEngineNotRunning = errors.New("engine is not running")
 // enginePaths returns the data-plane file paths and reload function for the
 // given engine, defaulting to HAProxy when the gateway omits Engine.
 func (a *Agent) enginePaths(engine string) (configPath, pidPath, certDir string, reload reloadFunc) {
-	if engine == EngineNginx {
+	switch engine {
+	case EngineNginx:
 		return NginxConfigPath, NginxPIDPath, NginxCertDir, a.reloadNginxFn
+	case EngineGWLB:
+		return a.gwlbConfigPath, a.gwlbPIDPath, gwlbCertDir, a.reloadGWLBFn
 	}
 	return a.configPath, a.pidPath, a.certDir, a.reloadFn
 }

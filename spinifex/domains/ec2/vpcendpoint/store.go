@@ -146,6 +146,9 @@ func (s *Store) load(ctx context.Context, accountID, id string) (*EndpointRecord
 // live reports whether rec counts against limits and dependencies: available,
 // or pending young enough to be a create still in flight.
 func (s *Store) live(rec *EndpointRecord) bool {
+	if rec.isGWLB() {
+		return true
+	}
 	switch rec.State {
 	case StateAvailable:
 		return true

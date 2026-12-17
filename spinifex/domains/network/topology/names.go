@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"strings"
+
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 )
 
 // OVN object names form a stable contract; changes require a reconciliation migration.
@@ -24,6 +26,13 @@ func SubnetSwitchRouterPort(subnetID string) string { return "rtr-port-" + subne
 
 // Port is the OVN logical switch port name for an ENI.
 func Port(portID string) string { return "port-" + portID }
+
+// TrunkPort is the OVN logical switch port of a gateway load balancer node's
+// trunk NIC. Each endpoint is a child port of it with its own VLAN tag.
+func TrunkPort(lbID string) string { return "trunk-" + lbID }
+
+// TrunkMAC is the MAC of a gateway load balancer node's trunk NIC.
+func TrunkMAC(lbID string) string { return networkids.HashMAC("trunk:" + lbID) }
 
 // GatewayRouterPort is the OVN LRP name for the VPC's uplink/gateway port.
 func GatewayRouterPort(vpcID string) string { return "gw-" + vpcID }

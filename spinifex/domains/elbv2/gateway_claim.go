@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
@@ -14,7 +15,19 @@ func (s *ELBv2ServiceImpl) SetEndpointServiceLookup(exists func(ctx context.Cont
 	s.endpointServiceExists = exists
 }
 
-// claimHeld reports whether the claim on lb still blocks another holder.
+// GatewayClaimGrace is how long a claim holds before its service is written.
+// A create that cannot publish its service within half of it gives up.
+const GatewayClaimGrace = 2 * time.Minute
+
+func (s *ELBv2ServiceImpl) claimNow() time.Time {
+	if s.claimClock != nil {
+		return s.claimClock()
+	}
+	return time.Now()
+}
+
+// claimHeld reports whether the claim on lb still blocks another holder: its
+// service exists, or its create can still write the service.
 func (s *ELBv2ServiceImpl) claimHeld(ctx context.Context, lb *LoadBalancerRecord) (bool, error) {
 	if lb.EndpointServiceID == "" {
 		return false, nil
@@ -22,7 +35,11 @@ func (s *ELBv2ServiceImpl) claimHeld(ctx context.Context, lb *LoadBalancerRecord
 	if s.endpointServiceExists == nil {
 		return true, nil
 	}
-	return s.endpointServiceExists(ctx, lb.EndpointServiceID)
+	exists, err := s.endpointServiceExists(ctx, lb.EndpointServiceID)
+	if err != nil || exists {
+		return exists, err
+	}
+	return s.claimNow().Sub(lb.EndpointServiceClaimedAt) < GatewayClaimGrace, nil
 }
 
 var errGatewayClaimed = errors.New("elbv2: gateway load balancer held by another endpoint service")
@@ -56,6 +73,7 @@ func (s *ELBv2ServiceImpl) ClaimGateway(ctx context.Context, accountID, lbArn, s
 			return false, errGatewayClaimed
 		}
 		r.EndpointServiceID = serviceID
+		r.EndpointServiceClaimedAt = s.claimNow().UTC()
 		return true, nil
 	})
 	switch {
@@ -90,6 +108,7 @@ func (s *ELBv2ServiceImpl) ReleaseGateway(ctx context.Context, accountID, lbArn,
 			return false, nil
 		}
 		r.EndpointServiceID = ""
+		r.EndpointServiceClaimedAt = time.Time{}
 		return true, nil
 	})
 	if errors.Is(err, ErrLoadBalancerNotFound) {

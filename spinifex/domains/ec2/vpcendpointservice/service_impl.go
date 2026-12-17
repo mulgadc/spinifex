@@ -20,6 +20,10 @@ import (
 
 var _ EndpointServiceService = (*ServiceImpl)(nil)
 
+// claimPublishBudget is half of the ELBv2 gateway claim grace: a create past it
+// stops before its service is written.
+const claimPublishBudget = time.Minute
+
 // Admission admits a write at the feature level; done is called once.
 type Admission func(ctx context.Context) (done func(), ok bool, err error)
 
@@ -154,6 +158,7 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 	id := identifiers.GenerateResourceID("vpce-svc")
 	// Claims go first: a claim whose service was never written does not block
 	// the load balancer, because DeleteLoadBalancer checks the service exists.
+	start := s.now()
 	var azs []string
 	var claimed []string
 	lbZones := map[string]map[string]string{}
@@ -171,6 +176,11 @@ func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context,
 		ServiceID: id, ServiceName: fmt.Sprintf("com.amazonaws.vpce.%s.%s", s.region, id), AccountID: accountID,
 		GatewayLoadBalancerArns: arns, AvailabilityZones: slices.Compact(slices.Sorted(slices.Values(azs))), LoadBalancerSubnets: lbZones,
 		AcceptanceRequired: aws.BoolValue(in.AcceptanceRequired), State: ServiceStateAvailable, Tags: tags, CreatedAt: s.now().UTC(),
+	}
+	// Past half the grace another create may take a claim it sees as stale.
+	if s.now().Sub(start) > claimPublishBudget {
+		s.release(ctx, accountID, claimed, id)
+		return nil, internal(ctx, op, errors.New("claims outlived their publish budget"))
 	}
 	if err := s.store.CreateService(ctx, rec); err != nil {
 		s.release(ctx, accountID, claimed, id)

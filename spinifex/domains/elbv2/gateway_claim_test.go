@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
@@ -30,6 +31,8 @@ func claimableGateway(t *testing.T, svc *ELBv2ServiceImpl, name, subnet string) 
 func TestClaimGateway_OneServicePerGateway(t *testing.T) {
 	t.Parallel()
 	svc, _, _, subA1, _, _ := setupGatewayService(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	svc.claimClock = func() time.Time { return now }
 	live := map[string]bool{"vpce-svc-1": true}
 	svc.SetEndpointServiceLookup(func(_ context.Context, id string) (bool, error) { return live[id], nil })
 	arn := claimableGateway(t, svc, "gw", subA1)
@@ -47,8 +50,9 @@ func TestClaimGateway_OneServicePerGateway(t *testing.T) {
 	_, err = svc.ClaimGateway(context.Background(), testAccountID, arn, "vpce-svc-2")
 	require.Error(t, err, "a release by another service leaves the claim")
 
-	// A claim whose service no longer exists holds nothing.
+	// A claim whose service no longer exists holds nothing after the grace.
 	live["vpce-svc-1"] = false
+	now = now.Add(GatewayClaimGrace)
 	_, err = svc.ClaimGateway(context.Background(), testAccountID, arn, "vpce-svc-2")
 	require.NoError(t, err)
 }
@@ -73,6 +77,8 @@ func TestClaimGateway_Refusals(t *testing.T) {
 func TestDeleteLoadBalancer_GatewayHeldByEndpointService(t *testing.T) {
 	t.Parallel()
 	svc, _, _, subA1, _, _ := setupGatewayService(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	svc.claimClock = func() time.Time { return now }
 	live := map[string]bool{"vpce-svc-1": true}
 	svc.SetEndpointServiceLookup(func(_ context.Context, id string) (bool, error) { return live[id], nil })
 	arn := claimableGateway(t, svc, "gw", subA1)
@@ -85,6 +91,29 @@ func TestDeleteLoadBalancer_GatewayHeldByEndpointService(t *testing.T) {
 	assert.NotNil(t, describeLB(t, svc, arn))
 
 	live["vpce-svc-1"] = false
+	now = now.Add(GatewayClaimGrace)
 	_, err = svc.DeleteLoadBalancer(context.Background(), &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(arn)}, testAccountID)
+	require.NoError(t, err)
+}
+
+// A claim whose service is not written yet holds through the grace, so a
+// concurrent create cannot take the load balancer; after it, the claim is stale.
+func TestClaimGateway_UnpublishedClaimHoldsThroughTheGrace(t *testing.T) {
+	t.Parallel()
+	svc, _, _, subA1, _, _ := setupGatewayService(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	svc.claimClock = func() time.Time { return now }
+	svc.SetEndpointServiceLookup(func(context.Context, string) (bool, error) { return false, nil })
+	arn := claimableGateway(t, svc, "gw", subA1)
+
+	_, err := svc.ClaimGateway(context.Background(), testAccountID, arn, "vpce-svc-1")
+	require.NoError(t, err)
+	_, err = svc.ClaimGateway(context.Background(), testAccountID, arn, "vpce-svc-2")
+	requireAWSError(t, err, awserrors.ErrorInvalidParameter, "LBs are already associated with another VPC Endpoint Service Configuration: "+arn)
+	_, err = svc.DeleteLoadBalancer(context.Background(), &elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(arn)}, testAccountID)
+	require.Error(t, err, "a claim inside the grace also holds the load balancer")
+
+	now = now.Add(GatewayClaimGrace)
+	_, err = svc.ClaimGateway(context.Background(), testAccountID, arn, "vpce-svc-2")
 	require.NoError(t, err)
 }

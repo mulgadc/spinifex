@@ -149,6 +149,8 @@ type ELBv2ServiceImpl struct {
 	// ovn selects the OVN create path; nil keeps the appliance path.
 	ovn *ovnFixture
 
+	// claimClock is the clock the endpoint service claim grace reads; nil is time.Now.
+	claimClock func() time.Time
 	// gatewayAdmit holds the feature level for gateway load balancer writes.
 	gatewayAdmit GatewayAdmission
 	// gatewayEndpoints lists the endpoints a gateway node serves; nil serves none.

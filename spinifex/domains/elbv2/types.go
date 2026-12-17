@@ -171,6 +171,8 @@ type LoadBalancerRecord struct {
 	// EndpointServiceID names the endpoint service that holds a gateway load
 	// balancer. A service that no longer exists holds nothing.
 	EndpointServiceID string `json:"endpoint_service_id,omitempty"`
+	// EndpointServiceClaimedAt is when EndpointServiceID took the claim.
+	EndpointServiceClaimedAt time.Time `json:"endpoint_service_claimed_at,omitzero"`
 }
 
 // HealthTargetSpec is a backend the nginx agent actively health-checks, computed

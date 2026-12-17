@@ -312,3 +312,21 @@ func TestDescribeFiltersByTag(t *testing.T) {
 	assert.Equal(t, out.ServiceConfiguration.ServiceId, got.ServiceConfigurations[0].ServiceId)
 }
 
+
+// A create whose claims took past the publish budget writes no service and
+// releases its claims, because another create may now take them.
+func TestCreateService_SlowClaimsPublishNothing(t *testing.T) {
+	s, lbs, _ := newTestService(t)
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	s.now = func() time.Time {
+		at = at.Add(claimPublishBudget)
+		return at
+	}
+	_, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{
+		GatewayLoadBalancerArns: aws.StringSlice([]string{lbA})}, owner)
+	require.Error(t, err)
+	assert.Empty(t, lbs.claims)
+	out, err := s.DescribeVpcEndpointServiceConfigurations(t.Context(), &ec2.DescribeVpcEndpointServiceConfigurationsInput{}, owner)
+	require.NoError(t, err)
+	assert.Empty(t, out.ServiceConfigurations)
+}

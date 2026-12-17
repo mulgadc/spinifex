@@ -6,13 +6,16 @@ import (
 	"fmt"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
@@ -49,9 +52,6 @@ type ServiceDeps struct {
 	PollInterval time.Duration
 	// Replicas sizes the bedrock-endpoints KV bucket on first create.
 	Replicas int
-	// MinResidency protects a freshly READY endpoint from eviction; zero takes
-	// defaultMinResidency.
-	MinResidency time.Duration
 }
 
 // Service is the daemon-side, KV-backed handler set for the serving-endpoint
@@ -74,10 +74,6 @@ type Service struct {
 
 	// launchWG tracks in-flight async launches for test determinism (WaitLaunches).
 	launchWG sync.WaitGroup
-
-	// afterEvictionSelect, nil outside tests, runs between choosing an
-	// eviction victim and its guarded teardown.
-	afterEvictionSelect func(EndpointRecord)
 }
 
 var _ EndpointService = (*Service)(nil)
@@ -124,13 +120,6 @@ func (s *Service) pollInterval() time.Duration {
 		return s.deps.PollInterval
 	}
 	return readinessPollInterval
-}
-
-func (s *Service) minResidency() time.Duration {
-	if s.deps.MinResidency > 0 {
-		return s.deps.MinResidency
-	}
-	return defaultMinResidency
 }
 
 func (s *Service) httpClient() *http.Client {
@@ -196,16 +185,9 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 		}
 	}
 
+	// No free device is a refusal: another endpoint's device is never taken.
 	if err := admitBundleCapacity(s.deps.GPU, in.ModelID); err != nil {
-		// No free device. A GPU held by a model nobody is calling is not a
-		// reason to refuse this one, so make room and re-check — but return the
-		// original refusal, unchanged, when nothing can be given up.
-		if !s.evictForCapacity(ctx, in.ModelID, spec.TotalMinVRAMMiB) {
-			return nil, err
-		}
-		if retryErr := admitBundleCapacity(s.deps.GPU, in.ModelID); retryErr != nil {
-			return nil, retryErr
-		}
+		return nil, err
 	}
 	if err := validateTransition(StateAbsent, StateStarting); err != nil {
 		return nil, err
@@ -222,7 +204,8 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 
 		OperatorReserved: in.Pinned && in.OperatorReserved,
 	}
-	if _, err := s.store.Create(ctx, key, &rec); err != nil {
+	claimRev, err := s.store.Create(ctx, key, &rec)
+	if err != nil {
 		if errors.Is(err, kvstore.ErrExists) {
 			// Lost the cross-replica race after the read above: some other
 			// replica's Ensure claimed the key in between. Its record is the
@@ -240,118 +223,149 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 	// written.
 	launchCtx := context.Background()
 	s.launchWG.Go(func() {
+		staged := false
 		defer func() {
 			if r := recover(); r != nil {
-				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "panic", r)
-				s.abortLaunch(launchCtx, key, in.ModelID)
+				slog.ErrorContext(launchCtx, "bedrock: launch panic", "model", in.ModelID, "staged", staged, "panic", r)
+				// A claim that names any resource keeps it.
+				if !staged {
+					s.abortLaunch(launchCtx, key, in.ModelID, claimRev)
+				}
 			}
 		}()
-		s.runLaunch(launchCtx, key, rec, spec)
+		s.runLaunch(launchCtx, key, rec, claimRev, spec, &staged)
 	})
 
 	return &EnsureEndpointOutput{Endpoint: rec}, nil
 }
 
-// evictForCapacity stops the least recently used evictable endpoint so a
-// pending launch can have its device, reporting whether one was stopped. The
-// eviction goes through Delete, so the device is released by the same
-// DRAINING -> terminate -> release path an operator delete takes rather than
-// being taken from underneath a running process.
-//
-// wantModelID is excluded defensively: a caller that reached the capacity
-// check has no endpoint of its own to evict, and stopping one to launch it
-// again would be a no-op at best.
-//
-// Delete takes the per-key mutex for the victim while Ensure holds it for
-// wantModelID. The two can never be the same key, so the locks are disjoint.
-func (s *Service) evictForCapacity(ctx context.Context, wantModelID string, minVRAMMiB int) bool {
-	recs, err := s.store.list(ctx, awsidentifiers.GlobalAccountID)
-	if err != nil {
-		slog.ErrorContext(ctx, "bedrock: list endpoints for eviction failed", "model", wantModelID, "err", err)
-		return false
-	}
-	candidates := make([]EndpointRecord, 0, len(recs))
-	for _, rec := range recs {
-		if rec.ModelID != wantModelID {
-			candidates = append(candidates, rec)
-		}
-	}
-
-	victim, found := selectEvictable(candidates, s.deps.NodeID, s.minResidency(), time.Now().UTC())
-	if !found {
-		slog.InfoContext(ctx, "bedrock: no free GPU and nothing evictable",
-			"model", wantModelID, "minVRAMMiB", minVRAMMiB, "endpoints", len(recs))
-		return false
-	}
-
-	slog.InfoContext(ctx, "bedrock: evicting an idle endpoint to make room",
-		"evicting", victim.ModelID, "instanceId", victim.InstanceID, "for", wantModelID,
-		"idleSince", victim.LastActive())
-	if s.afterEvictionSelect != nil {
-		s.afterEvictionSelect(victim)
-	}
-	// Re-checked under the key's lock: a selection gone stale (replaced,
-	// pinned, or otherwise moved on) is not torn down.
-	admit := func(current EndpointRecord) bool {
-		return current.State == StateReady && !current.Pinned && sameIncarnation(current, victim) &&
-			current.Generation == victim.Generation
-	}
-	key := resolveKey(resolveAccountID(victim.AccountID), victim.ModelID)
-	if _, err := s.deleteEndpoint(ctx, key, victim.ModelID, admit); errors.Is(err, errReclaimSuperseded) {
-		slog.InfoContext(ctx, "bedrock: eviction victim changed since selection; not evicting",
-			"evicting", victim.ModelID, "for", wantModelID)
-		return false
-	} else if err != nil {
-		slog.ErrorContext(ctx, "bedrock: eviction failed; the pending launch keeps its capacity refusal",
-			"evicting", victim.ModelID, "for", wantModelID, "err", err)
-		return false
-	}
-	return true
-}
-
-// runLaunch performs the slow launch + readiness probe and writes the
-// terminal state. Only this goroutine writes key while the record is
-// STARTING (guaranteed by Ensure returning early for any concurrent caller
-// that observes STARTING), so no CAS-conflict retry loop is needed here. It
-// launches the VM exactly once for the whole group, never one per member.
-func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, spec CoServeGroupSpec) {
+// runLaunch launches the group's VM once, records it, and probes readiness.
+// Each write is a CAS on the previous write's revision, from claimRev, so a
+// superseded claim is never overwritten. staged is set once the claim names any resource.
+func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, claimRev uint64, spec CoServeGroupSpec, staged *bool) {
 	members := make([]LaunchMemberInput, 0, len(spec.Members))
 	for _, m := range spec.Members {
 		members = append(members, LaunchMemberInput{ModelID: m.ModelID, Family: m.Family, VLLMArgs: m.VLLMArgs})
 	}
+	rev := claimRev
 	out, err := LaunchServingVM(ctx, s.deps.Launch, LaunchInput{
 		GroupID:      spec.GroupID,
 		InstanceType: spec.InstanceType,
 		Members:      members,
+		AcknowledgeENI: func(ctx context.Context, eniID, subnetID string) error {
+			pendingRec := rec
+			pendingRec.PendingENI = &PendingENI{ID: eniID, SubnetID: subnetID}
+			pendingRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &pendingRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = pendingRec, next
+			*staged = true
+			return nil
+		},
+		AcknowledgeWeights: func(ctx context.Context, member LaunchMemberOutput, modelID string) error {
+			ackRec := rec
+			ackRec.Members = maps.Clone(rec.Members)
+			if ackRec.Members == nil {
+				ackRec.Members = map[string]MemberEndpoint{}
+			}
+			ackRec.Members[modelID] = MemberEndpoint(member)
+			ackRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &ackRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = ackRec, next
+			*staged = true
+			return nil
+		},
+		WeightsParent: "bedrock-endpoint/" + key + "@" + rec.CreatedAt.Format(time.RFC3339Nano),
+		Stage: func(ctx context.Context, known *LaunchOutput) error {
+			stagedRec := rec
+			applyLaunchOutput(&stagedRec, known)
+			stagedRec.PendingENI = nil
+			stagedRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &stagedRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = stagedRec, next
+			*staged = true
+			return nil
+		},
+		RecordInstance: func(ctx context.Context, instanceID string) error {
+			idRec := rec
+			idRec.InstanceID = instanceID
+			idRec.Generation++
+			next, err := s.store.CompareAndSet(ctx, key, &idRec, rev)
+			if err != nil {
+				return err
+			}
+			rec, rev = idRec, next
+			return nil
+		},
 	})
-	if err != nil {
+	if out == nil {
+		if err == nil {
+			err = errors.New("launcher returned no output")
+		}
 		slog.ErrorContext(ctx, "bedrock: launch serving VM failed", "group", spec.GroupID, "err", err)
-		s.abortLaunch(ctx, key, rec.ModelID)
+		s.abortLaunch(ctx, key, rec.ModelID, rev)
+		return
+	}
+	if out.InstanceID == "" {
+		notLaunched := errors.Is(err, systeminstance.ErrSystemInstanceNotLaunched)
+		var msg string
+		pendingClaim := rec.PendingENI != nil && rec.PendingENI.ID == out.ENIID
+		stagedClaim := rec.PendingENI == nil && rec.ENIID != "" && rec.ENIID == out.ENIID
+		switch {
+		case (pendingClaim || stagedClaim) && (len(out.Members) > 0 || len(rec.Members) > 0) &&
+			(errors.Is(err, errRollbackIncomplete) || errors.Is(err, errWeightsUncertain) || errors.Is(err, errENIFencePending)):
+			s.recordUnreleasedVolumes(ctx, key, rec, rev, spec.GroupID, out, err)
+			return
+		case errors.Is(err, errRollbackIncomplete):
+			msg = "bedrock: launch stopped before any guest started but rollback is incomplete; keeping the claim and its resources"
+		case errors.Is(err, errENIFencePending):
+			// Any weights volumes were released, so only the ENI is logged.
+			slog.ErrorContext(ctx, "bedrock: launch stopped before any guest started; keeping the claim and its confirmed serving ENI until its port withdrawal is proved",
+				"group", spec.GroupID, "eni", out.ENIID, "eniIp", out.PrivateIP, "notLaunched", notLaunched, "err", err)
+			return
+		case errors.Is(err, errStageUncertain):
+			msg = "bedrock: launch inventory write outcome unknown; it may be recorded, so keeping the claim, its ENI and weights volumes"
+		case rec.PendingENI != nil:
+			msg = "bedrock: serving ENI create outcome unknown; keeping the claim and its acknowledged interface"
+		default:
+			msg = "bedrock: serving VM launch outcome unknown; keeping the claim and its resources"
+		}
+		slog.ErrorContext(ctx, msg, "group", spec.GroupID, "eni", rec.ENIID, "pendingEni", rec.PendingENI,
+			"weightsVolumes", memberVolumeIDs(rec.Members), "notLaunched", notLaunched, "err", err)
 		return
 	}
 
-	rec.InstanceID = out.InstanceID
-	rec.ENIID = out.ENIID
-	rec.PrivateIP = out.PrivateIP
-	rec.Members = make(map[string]MemberEndpoint, len(out.Members))
-	for modelID, m := range out.Members {
-		rec.Members[modelID] = MemberEndpoint(m)
+	baseURL := applyLaunchOutput(&rec, out)
+
+	// The VM has started: no later failure removes it, its children or its record.
+	launchErr := err
+	rec.Generation++
+	identityRev, writeErr := s.store.CompareAndSet(ctx, key, &rec, rev)
+	if launchErr != nil {
+		slog.ErrorContext(ctx, "bedrock: serving VM launch failed after the VM started; keeping the VM and its resources",
+			"group", spec.GroupID, "instanceId", rec.InstanceID, "eni", rec.ENIID,
+			"weightsVolumes", memberVolumeIDs(rec.Members), "err", launchErr, "identityWriteErr", writeErr)
+		return
 	}
-	// BaseURL/WeightsVolumeID mirror the generative member, for callers (the
-	// reaper's Prometheus scrape, the CLI summary) that only ever care about
-	// the bundle's primary model.
-	if primary, ok := out.Members[out.PrimaryModelID]; ok {
-		rec.BaseURL = "http://" + net.JoinHostPort(out.PrivateIP, strconv.Itoa(primary.Port))
-		rec.WeightsVolumeID = primary.WeightsVolumeID
+	if writeErr != nil {
+		slog.ErrorContext(ctx, "bedrock: recording the started serving VM failed; keeping the VM and its resources",
+			"group", spec.GroupID, "instanceId", rec.InstanceID, "eni", rec.ENIID, "err", writeErr)
+		return
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, s.startupTimeout())
 	defer cancel()
 	if err := waitReadyAll(timeoutCtx, s.httpClient(), out.MemberReadinessTargets(), s.pollInterval()); err != nil {
-		slog.ErrorContext(ctx, "bedrock: readiness probe timed out; unwinding launch",
+		slog.ErrorContext(ctx, "bedrock: readiness probe failed; keeping the started serving VM and its resources",
 			"group", spec.GroupID, "instanceId", rec.InstanceID, "err", err)
-		out.Unwind(ctx)
-		s.abortLaunch(ctx, key, rec.ModelID)
 		return
 	}
 
@@ -360,17 +374,73 @@ func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord,
 		return
 	}
 	rec.State = StateReady
+	rec.BaseURL = baseURL
 	rec.ReadyAt = time.Now().UTC()
 	rec.Generation++
 
-	_, rev, gerr := s.readCurrent(ctx, key)
-	if gerr != nil {
-		slog.ErrorContext(ctx, "bedrock: re-read endpoint before READY write failed", "group", spec.GroupID, "err", gerr)
+	if _, err := s.store.CompareAndSet(ctx, key, &rec, identityRev); err != nil {
+		slog.ErrorContext(ctx, "bedrock: CAS write of READY state failed; keeping the started serving VM",
+			"group", spec.GroupID, "instanceId", rec.InstanceID, "err", err)
+	}
+}
+
+// recordUnreleasedVolumes sets the pending or staged claim's members to exactly
+// those whose clone is unconfirmed or whose undo failed, at its last revision.
+func (s *Service) recordUnreleasedVolumes(ctx context.Context, key string, rec EndpointRecord, rev uint64, groupID string, out *LaunchOutput, launchErr error) {
+	pending := rec
+	pending.Members = make(map[string]MemberEndpoint, len(out.Members))
+	for modelID, m := range out.Members {
+		pending.Members[modelID] = MemberEndpoint(m)
+	}
+	if !slices.Contains(memberVolumeIDs(pending.Members), pending.WeightsVolumeID) {
+		pending.WeightsVolumeID = ""
+	}
+	pending.Generation++
+	volumes := memberVolumeIDs(pending.Members)
+	if _, err := s.store.CompareAndSet(ctx, key, &pending, rev); err != nil {
+		slog.ErrorContext(ctx, "bedrock: launch stopped before any guest started and the claim write naming the unreleased weights volumes could not be confirmed",
+			"group", groupID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "acknowledgedVolumes", memberVolumeIDs(rec.Members),
+			"err", err, "launchErr", launchErr)
 		return
 	}
-	if _, err := s.store.CompareAndSet(ctx, key, &rec, rev); err != nil {
-		slog.ErrorContext(ctx, "bedrock: CAS write of READY state failed", "group", spec.GroupID, "err", err)
+	msg := "bedrock: launch stopped before any guest started; the claim keeps its ENI and no weights volume"
+	switch {
+	case errors.Is(launchErr, errWeightsUncertain):
+		msg = "bedrock: launch stopped with an unconfirmed weights clone; the claim keeps its ENI and names the unresolved volumes"
+	case errors.Is(launchErr, errRollbackIncomplete):
+		msg = "bedrock: launch stopped before any guest started but weights rollback is incomplete; the claim keeps its ENI and names the unreleased volumes"
 	}
+	slog.ErrorContext(ctx, msg, "group", groupID, "eni", out.ENIID, "pendingEni", rec.PendingENI, "weightsVolumes", volumes, "err", launchErr)
+}
+
+// applyLaunchOutput copies out's resources onto rec and returns the primary
+// member's URL. BaseURL itself is published only at READY.
+func applyLaunchOutput(rec *EndpointRecord, out *LaunchOutput) string {
+	rec.InstanceID = out.InstanceID
+	rec.ENIID = out.ENIID
+	rec.PrivateIP = out.PrivateIP
+	rec.Members = make(map[string]MemberEndpoint, len(out.Members))
+	for modelID, m := range out.Members {
+		rec.Members[modelID] = MemberEndpoint(m)
+	}
+	// WeightsVolumeID mirrors the generative member for callers that only use
+	// the primary model (the reaper's scrape, the CLI summary).
+	primary, ok := out.Members[out.PrimaryModelID]
+	if !ok {
+		return ""
+	}
+	rec.WeightsVolumeID = primary.WeightsVolumeID
+	return "http://" + net.JoinHostPort(out.PrivateIP, strconv.Itoa(primary.Port))
+}
+
+// memberVolumeIDs lists the members' weights volumes in a stable order.
+func memberVolumeIDs(members map[string]MemberEndpoint) []string {
+	ids := make([]string, 0, len(members))
+	for _, m := range members {
+		ids = append(ids, m.WeightsVolumeID)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // resolveKey derives the bundle's KV storage key for modelID: the shared
@@ -387,31 +457,21 @@ func resolveKey(accountID, modelID string) string {
 	return EndpointKey(accountID, spec.GroupID)
 }
 
-// abortLaunch reverts a STARTING record to ABSENT (deletes the key) so a
-// retried Ensure gets a clean claim instead of a dead record. Runs on the
-// launch's own background context: the reader that triggered this failure
-// may already be gone, but the revert must still happen.
-func (s *Service) abortLaunch(ctx context.Context, key, modelID string) {
+// abortLaunch releases the failed launch claim if its revision still matches.
+// A retry can then claim the endpoint.
+func (s *Service) abortLaunch(ctx context.Context, key, modelID string, claimRev uint64) {
 	if err := validateTransition(StateStarting, StateAbsent); err != nil {
 		slog.ErrorContext(ctx, "bedrock: illegal abort transition", "model", modelID, "err", err)
 		return
 	}
-	if err := s.store.Purge(ctx, key); err != nil {
+	err := s.store.CompareAndDelete(ctx, key, claimRev)
+	switch {
+	case errors.Is(err, kvstore.ErrConflict):
+		slog.InfoContext(ctx, "bedrock: failed launch claim is no longer current", "model", modelID)
+	case err != nil:
 		slog.ErrorContext(ctx, "bedrock: revert of failed launch failed; record may be stuck STARTING",
 			"model", modelID, "err", err)
 	}
-}
-
-// readCurrent re-reads key's current record and revision.
-func (s *Service) readCurrent(ctx context.Context, key string) (EndpointRecord, uint64, error) {
-	rec, rev, found, err := s.store.getRevision(ctx, key)
-	if err != nil {
-		return EndpointRecord{}, 0, err
-	}
-	if !found {
-		return EndpointRecord{}, 0, fmt.Errorf("bedrock: endpoint key %s vanished mid-launch", key)
-	}
-	return rec, rev, nil
 }
 
 // Describe returns modelID's current endpoint record, or a synthetic ABSENT
@@ -455,38 +515,17 @@ func (s *Service) Delete(ctx context.Context, in *DeleteEndpointInput, _ string)
 	if in == nil || in.ModelID == "" {
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
-	return s.deleteEndpoint(ctx, resolveKey(resolveAccountID(in.AccountID), in.ModelID), in.ModelID, nil)
+	return s.deleteEndpoint(ctx, resolveKey(resolveAccountID(in.AccountID), in.ModelID), in.ModelID)
 }
 
-// errReclaimSuperseded reports a reclaim refused because the endpoint is no
-// longer the one its caller observed, or the caller no longer leads.
-var errReclaimSuperseded = errors.New("bedrock: reclaim superseded")
-
-// reclaim is the reaper's Delete. It tears the endpoint down only if, once the
-// key is locked, the record is still the READY one observed and stillLeads
-// holds; the READY-to-DRAINING CAS then makes the teardown this caller's alone.
-func (s *Service) reclaim(ctx context.Context, observed EndpointRecord, stillLeads func() bool) error {
-	admit := func(current EndpointRecord) bool {
-		return current.State == StateReady && sameIncarnation(current, observed) &&
-			current.Generation == observed.Generation && stillLeads()
-	}
-	_, err := s.deleteEndpoint(ctx, resolveKey(resolveAccountID(observed.AccountID), observed.ModelID), observed.ModelID, admit)
-	return err
-}
-
-// deleteEndpoint is Delete for key. A non-nil admit is asked about the record
-// read under the key's mutex; a false answer, no record, or a record moved
-// before the draining CAS returns errReclaimSuperseded and changes nothing.
-func (s *Service) deleteEndpoint(ctx context.Context, key, modelID string, admit func(EndpointRecord) bool) (*DeleteEndpointOutput, error) {
+// deleteEndpoint is Delete for key.
+func (s *Service) deleteEndpoint(ctx context.Context, key, modelID string) (*DeleteEndpointOutput, error) {
 	unlock := s.ensureMu.lock(key)
 	defer unlock()
 
 	rec, rev, found, err := s.store.getRevision(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("bedrock: read endpoint %s: %w", modelID, err)
-	}
-	if admit != nil && (!found || !admit(rec)) {
-		return nil, errReclaimSuperseded
 	}
 	if !found {
 		return &DeleteEndpointOutput{Removed: false}, nil
@@ -503,10 +542,6 @@ func (s *Service) deleteEndpoint(ctx context.Context, key, modelID string, admit
 		rec.Generation++
 		next, err := s.store.CompareAndSet(ctx, key, &rec, rev)
 		if err != nil {
-			// A record moved since admission belongs to whoever moved it.
-			if admit != nil && errors.Is(err, kvstore.ErrConflict) {
-				return nil, errReclaimSuperseded
-			}
 			return nil, fmt.Errorf("bedrock: mark endpoint %s draining: %w", modelID, err)
 		}
 		rev = next

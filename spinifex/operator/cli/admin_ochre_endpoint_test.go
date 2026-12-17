@@ -627,3 +627,91 @@ func TestFormatEndpointRecord_NoReclaimRowsWhenNotReady(t *testing.T) {
 	require.NotContains(t, out, "In flight")
 	require.NotContains(t, out, "Idle for")
 }
+
+// memberRow returns the output line that names modelID, or "" if none does.
+func memberRow(out, modelID string) string {
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, "Member:") && strings.Contains(line, modelID) {
+			return line
+		}
+	}
+	return ""
+}
+
+// A later member acknowledged while the pending ENI is set is shown with its
+// volume ID, and so is the earlier member. The record cannot confirm either.
+func TestFormatEndpointRecord_PendingLaterMemberIsNotConfirmed(t *testing.T) {
+	out := formatEndpointRecord(ochre.EndpointRecord{
+		ModelID:    testModelID,
+		State:      ochre.StateStarting,
+		PendingENI: &ochre.PendingENI{ID: "eni-pending", SubnetID: "subnet-sys"},
+		Members: map[string]ochre.MemberEndpoint{
+			testModelID:      {Port: 8000, WeightsVolumeID: "vol-first", Family: ochre.FamilyMeta},
+			"embed-model-v1": {Port: 8001, WeightsVolumeID: "vol-later"},
+		},
+	})
+
+	for model, volume := range map[string]string{testModelID: "vol-first", "embed-model-v1": "vol-later"} {
+		row := memberRow(out, model)
+		require.NotEmpty(t, row, "member %s is shown:\n%s", model, out)
+		require.Contains(t, row, volume)
+		require.Contains(t, row, "acknowledged, allocation not confirmed")
+		require.NotContains(t, row, "(confirmed)")
+	}
+}
+
+// After a failed launch the claim keeps its pending ENI and names only the
+// unreleased volumes. None of them is shown as confirmed.
+func TestFormatEndpointRecord_UnreleasedAfterFailedLaunchIsNotConfirmed(t *testing.T) {
+	out := formatEndpointRecord(ochre.EndpointRecord{
+		ModelID:    testModelID,
+		State:      ochre.StateStarting,
+		PendingENI: &ochre.PendingENI{ID: "eni-pending", SubnetID: "subnet-sys"},
+		Members: map[string]ochre.MemberEndpoint{
+			"embed-model-v1": {Port: 8001, WeightsVolumeID: "vol-lost"},
+		},
+	})
+
+	row := memberRow(out, "embed-model-v1")
+	require.NotEmpty(t, row, out)
+	require.Contains(t, row, "vol-lost")
+	require.Contains(t, row, "acknowledged, allocation not confirmed")
+	require.Empty(t, memberRow(out, testModelID), "a released member is not shown")
+	require.NotContains(t, out, "(confirmed)")
+}
+
+func confirmedBundle() ochre.EndpointRecord {
+	return ochre.EndpointRecord{
+		ModelID:         testModelID,
+		State:           ochre.StateReady,
+		ReadyAt:         time.Now().UTC().Add(-time.Minute),
+		ENIID:           "eni-serving",
+		WeightsVolumeID: "vol-first",
+		Members: map[string]ochre.MemberEndpoint{
+			testModelID:      {Port: 8000, WeightsVolumeID: "vol-first", Family: ochre.FamilyMeta},
+			"embed-model-v1": {Port: 8001, WeightsVolumeID: "vol-second"},
+		},
+	}
+}
+
+// A bundle whose inventory was recorded keeps its primary weights volume row
+// and is never shown as unconfirmed.
+func TestFormatEndpointRecord_ConfirmedBundleKeepsWeightsVolume(t *testing.T) {
+	out := formatEndpointRecord(confirmedBundle())
+
+	require.Contains(t, out, "Weights volume:")
+	require.Contains(t, out, "vol-first")
+	require.NotContains(t, out, "not confirmed")
+}
+
+// A bundle whose inventory was recorded shows every member as confirmed.
+func TestFormatEndpointRecord_ConfirmedBundleMembers(t *testing.T) {
+	out := formatEndpointRecord(confirmedBundle())
+
+	for model, volume := range map[string]string{testModelID: "vol-first", "embed-model-v1": "vol-second"} {
+		row := memberRow(out, model)
+		require.NotEmpty(t, row, "member %s is shown:\n%s", model, out)
+		require.Contains(t, row, volume)
+		require.Contains(t, row, "(confirmed)")
+	}
+}

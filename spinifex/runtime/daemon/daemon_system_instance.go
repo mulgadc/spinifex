@@ -482,17 +482,19 @@ func (d *Daemon) launchDirectSystemInstance(input *elbv2domain.SystemInstanceInp
 // VM: PrepareRunInstances gates on a free GPU slot, LaunchRunInstances claims
 // the device, and vm.Manager's cleanup chain releases it.
 func (d *Daemon) launchAMISystemInstance(input *systeminstance.SystemInstanceInput) (*systeminstance.SystemInstanceOutput, error) {
+	// No guest from this call can start before Insert, so every refusal before
+	// it is marked not launched. Later failures stay unmarked.
 	if d.instanceService == nil {
-		return nil, errors.New("sysinstance: instance service not initialized")
+		return nil, systeminstance.NotLaunched(errors.New("sysinstance: instance service not initialized"))
 	}
 	if input.ImageID == "" {
-		return nil, errors.New("sysinstance: BootAMI requires ImageID")
+		return nil, systeminstance.NotLaunched(errors.New("sysinstance: BootAMI requires ImageID"))
 	}
 	if input.AccountID == "" {
-		return nil, errors.New("sysinstance: BootAMI requires AccountID")
+		return nil, systeminstance.NotLaunched(errors.New("sysinstance: BootAMI requires AccountID"))
 	}
 	if input.ENIID == "" {
-		return nil, errors.New("sysinstance: BootAMI requires a pre-created ENI")
+		return nil, systeminstance.NotLaunched(errors.New("sysinstance: BootAMI requires a pre-created ENI"))
 	}
 
 	runInput := &ec2.RunInstancesInput{
@@ -520,10 +522,10 @@ func (d *Daemon) launchAMISystemInstance(input *systeminstance.SystemInstanceInp
 
 	_, instances, instanceType, err := d.instanceService.PrepareRunInstances(context.Background(), runInput, input.AccountID, "")
 	if err != nil {
-		return nil, err
+		return nil, systeminstance.NotLaunched(err)
 	}
 	if len(instances) == 0 {
-		return nil, errors.New("sysinstance: PrepareRunInstances returned no instance")
+		return nil, systeminstance.NotLaunched(errors.New("sysinstance: PrepareRunInstances returned no instance"))
 	}
 	inst := instances[0]
 	inst.ManagedBy = input.ManagedBy

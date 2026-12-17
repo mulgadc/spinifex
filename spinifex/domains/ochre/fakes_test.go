@@ -165,13 +165,45 @@ type fakeVPC struct {
 	deleted  []string
 	detached []string
 	records  map[string]*ec2.NetworkInterface
+	// acked lists every acknowledged ID; refuseAllocation, when set, makes an
+	// acknowledged create refuse with no effects.
+	acked            []string
+	refuseAllocation error
+	// deleteErr, when set, fails every ENI delete with no effect.
+	deleteErr error
 }
 
 func (f *fakeVPC) CreateNetworkInterface(_ context.Context, in *ec2.CreateNetworkInterfaceInput, _ string) (*ec2.CreateNetworkInterfaceOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextID++
+	return f.recordLocked(f.nextID, in), nil
+}
+
+// notAllocatedError carries the VPC owner's no-effects mark.
+type notAllocatedError struct{ error }
+
+func (notAllocatedError) ENINotAllocated() bool { return true }
+
+func (f *fakeVPC) CreateNetworkInterfaceAcknowledged(ctx context.Context, in *ec2.CreateNetworkInterfaceInput, _ string, ack eniAcknowledger) (*ec2.CreateNetworkInterfaceOutput, error) {
+	f.mu.Lock()
+	f.nextID++
 	id := f.nextID
+	f.mu.Unlock()
+	eniID := fmt.Sprintf("eni-%d", id)
+	if err := ack(ctx, eniID, aws.StringValue(in.SubnetId)); err != nil {
+		return nil, notAllocatedError{fmt.Errorf("acknowledge %s: %w", eniID, err)}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acked = append(f.acked, eniID)
+	if f.refuseAllocation != nil {
+		return nil, notAllocatedError{f.refuseAllocation}
+	}
+	return f.recordLocked(id, in), nil
+}
+
+func (f *fakeVPC) recordLocked(id int, in *ec2.CreateNetworkInterfaceInput) *ec2.CreateNetworkInterfaceOutput {
 	eniID := fmt.Sprintf("eni-%d", id)
 	f.created = append(f.created, eniID)
 	ni := &ec2.NetworkInterface{
@@ -185,7 +217,7 @@ func (f *fakeVPC) CreateNetworkInterface(_ context.Context, in *ec2.CreateNetwor
 		f.records = map[string]*ec2.NetworkInterface{}
 	}
 	f.records[eniID] = ni
-	return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: ni}, nil
+	return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: ni}
 }
 
 // putRecord seeds an ENI the fake did not mint, so a test can present the
@@ -237,6 +269,10 @@ func (f *fakeVPC) DescribeNetworkInterfaces(_ context.Context, in *ec2.DescribeN
 
 func (f *fakeVPC) DeleteNetworkInterface(_ context.Context, in *ec2.DeleteNetworkInterfaceInput, _ string) (*ec2.DeleteNetworkInterfaceOutput, error) {
 	f.mu.Lock()
+	if f.deleteErr != nil {
+		f.mu.Unlock()
+		return nil, f.deleteErr
+	}
 	f.deleted = append(f.deleted, aws.StringValue(in.NetworkInterfaceId))
 	delete(f.records, aws.StringValue(in.NetworkInterfaceId))
 	f.mu.Unlock()
@@ -255,23 +291,30 @@ type fakeVolume struct {
 	mu      sync.Mutex
 	nextID  int
 	created []*ec2.CreateVolumeInput
+	parents []string
 	deleted []string
-	// failCreate, when set, makes CreateVolume return this error instead.
+	// failCreate, when set, makes an acknowledged clone return this error
+	// after its provider work.
 	failCreate error
 }
 
-func (f *fakeVolume) CreateVolume(_ context.Context, in *ec2.CreateVolumeInput, _ string) (*ec2.Volume, error) {
-	f.mu.Lock()
-	f.created = append(f.created, in)
-	f.mu.Unlock()
-	if f.failCreate != nil {
-		return nil, f.failCreate
-	}
+func (f *fakeVolume) CreateWeightsCloneAcknowledged(ctx context.Context, in *ec2.CreateVolumeInput, _, parent string, ack func(ctx context.Context, volumeID string) error) (*ec2.Volume, error) {
 	f.mu.Lock()
 	f.nextID++
-	id := f.nextID
+	id := fmt.Sprintf("vol-%d", f.nextID)
 	f.mu.Unlock()
-	return &ec2.Volume{VolumeId: aws.String(fmt.Sprintf("vol-%d", id))}, nil
+	if err := ack(ctx, id); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.created = append(f.created, in)
+	f.parents = append(f.parents, parent)
+	fail := f.failCreate
+	f.mu.Unlock()
+	if fail != nil {
+		return nil, fail
+	}
+	return &ec2.Volume{VolumeId: aws.String(id)}, nil
 }
 
 func (f *fakeVolume) DeleteVolume(_ context.Context, in *ec2.DeleteVolumeInput, _ string) (*ec2.DeleteVolumeOutput, error) {
@@ -478,10 +521,15 @@ func (h *launchHarness) deps() LaunchDeps {
 	}
 }
 
+// acceptWeights is an AcknowledgeWeights that records nothing.
+func acceptWeights(context.Context, LaunchMemberOutput, string) error { return nil }
+
 func testLaunchInput() LaunchInput {
 	return LaunchInput{
-		GroupID:      testModelID,
-		InstanceType: "g5.xlarge",
+		GroupID:            testModelID,
+		InstanceType:       "g5.xlarge",
+		AcknowledgeWeights: acceptWeights,
+		WeightsParent:      "test-parent",
 		Members: []LaunchMemberInput{
 			{ModelID: testModelID, Family: FamilyMeta, VLLMArgs: []string{"--dtype=bfloat16"}},
 		},

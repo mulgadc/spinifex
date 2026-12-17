@@ -1,15 +1,18 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/pterm/pterm"
 	"github.com/spf13/cobra"
 )
@@ -175,6 +178,7 @@ func formatEndpointRecord(rec ochre.EndpointRecord) string {
 	if rec.WeightsVolumeID != "" {
 		rows = append(rows, [2]string{"Weights volume", rec.WeightsVolumeID})
 	}
+	rows = append(rows, memberRows(rec)...)
 	if !rec.CreatedAt.IsZero() {
 		rows = append(rows, [2]string{"Created at", rec.CreatedAt.Format(time.RFC3339)})
 	}
@@ -191,6 +195,22 @@ func formatEndpointRecord(rec ochre.EndpointRecord) string {
 		out += fmt.Sprintf("%-15s %s\n", row[0]+":", row[1])
 	}
 	return out
+}
+
+// memberRows names each member's weights volume. Only the inventory write,
+// which clears the pending ENI and sets the serving ENI, confirms the clones;
+// before it, an acknowledged ID may name a clone that was never confirmed.
+func memberRows(rec ochre.EndpointRecord) [][2]string {
+	label := "(acknowledged, allocation not confirmed)"
+	if rec.PendingENI == nil && rec.ENIID != "" {
+		label = "(confirmed)"
+	}
+	rows := make([][2]string, 0, len(rec.Members))
+	for _, modelID := range slices.Sorted(maps.Keys(rec.Members)) {
+		volumeID := cmp.Or(rec.Members[modelID].WeightsVolumeID, "none")
+		rows = append(rows, [2]string{"Member", modelID + "  " + volumeID + "  " + label})
+	}
+	return rows
 }
 
 // reclaimRows renders what the daemon's idle sweep last observed, so an

@@ -34,6 +34,10 @@ var ErrIPOutOfRange = errors.New("ip address not usable in subnet")
 // ErrIPInUse means the requested address is already allocated in the subnet.
 var ErrIPInUse = errors.New("ip address already allocated")
 
+// ErrSubnetExhausted means the subnet has no free address. The allocation
+// wrote nothing.
+var ErrSubnetExhausted = errors.New("no IPs available")
+
 // ErrPurposeReserved means a legacy operation was asked to write or free a
 // purpose that only its owner's typed operation may change.
 var ErrPurposeReserved = errors.New("ip address purpose reserved")
@@ -129,7 +133,42 @@ func (m *IPAM) AllocateIP(ctx context.Context, subnetId, cidrBlock, purpose, own
 		return "", err
 	}
 	var ip string
-	err := m.store.Upsert(ctx, subnetId, func(record *IPAMRecord) (bool, error) {
+	err := m.store.Upsert(ctx, subnetId, m.allocateNext(subnetId, cidrBlock, purpose, ownerID, &ip))
+	if err != nil {
+		return "", err
+	}
+
+	slog.Info("IPAM allocated IP", "subnet", subnetId, "ip", ip, "purpose", purpose, "owner", ownerID)
+	return ip, nil
+}
+
+// allocateIPOnce is AllocateIP on one opened handle. A write with an unknown
+// outcome is returned, never reopened and replayed, so ErrSubnetExhausted is
+// the only error that proves nothing was written.
+func (m *IPAM) allocateIPOnce(ctx context.Context, subnetId, cidrBlock, purpose, ownerID string) (string, error) {
+	if err := refuseLegacyPurpose(purpose); err != nil {
+		return "", err
+	}
+	kv, err := m.store.KV(ctx)
+	if err != nil {
+		return "", err
+	}
+	cfg := ipamConfig(nil)
+	var ip string
+	if _, err := kvstore.Update(ctx, kv, subnetId, kvstore.CASConfig{
+		Attempts:       cfg.Attempts,
+		CreateIfAbsent: true,
+		Exhausted:      cfg.Exhausted,
+	}, m.allocateNext(subnetId, cidrBlock, purpose, ownerID, &ip)); err != nil {
+		return "", err
+	}
+
+	slog.Info("IPAM allocated IP", "subnet", subnetId, "ip", ip, "purpose", purpose, "owner", ownerID)
+	return ip, nil
+}
+
+func (m *IPAM) allocateNext(subnetId, cidrBlock, purpose, ownerID string, ip *string) func(*IPAMRecord) (bool, error) {
+	return func(record *IPAMRecord) (bool, error) {
 		// Only an absent record takes the caller's CIDR. A stored one keeps its
 		// own, so a caller passing a stale subnet CIDR cannot re-base a pool
 		// that already has addresses handed out of it.
@@ -144,15 +183,9 @@ func (m *IPAM) AllocateIP(ctx context.Context, subnetId, cidrBlock, purpose, own
 		}
 
 		record.Allocated = append(record.Allocated, IPEntry{IP: next, Purpose: purpose, OwnerID: ownerID})
-		ip = next
+		*ip = next
 		return true, nil
-	})
-	if err != nil {
-		return "", err
 	}
-
-	slog.Info("IPAM allocated IP", "subnet", subnetId, "ip", ip, "purpose", purpose, "owner", ownerID)
-	return ip, nil
 }
 
 // ClaimIP reserves a caller-specified IP in the subnet, for a pinned address
@@ -336,5 +369,5 @@ func (m *IPAM) nextAvailableIP(record *IPAMRecord) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("subnet %s exhausted, no IPs available", record.CidrBlock)
+	return "", fmt.Errorf("subnet %s exhausted, %w", record.CidrBlock, ErrSubnetExhausted)
 }

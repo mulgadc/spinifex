@@ -27,12 +27,15 @@ func TestRoleResolver_ResolveRole(t *testing.T) {
 	t.Parallel()
 	svc, res, _ := newResolverFixture(t)
 
+	ids := map[string]string{}
 	for _, in := range []*iam.CreateRoleInput{
 		{RoleName: aws.String("plain"), AssumeRolePolicyDocument: aws.String(validTrustPolicy())},
 		{RoleName: aws.String("pathed"), Path: aws.String("/svc/"), AssumeRolePolicyDocument: aws.String(validTrustPolicy())},
 	} {
-		_, err := svc.CreateRole(testAccountID, in)
+		out, err := svc.CreateRole(testAccountID, in)
 		require.NoError(t, err)
+		require.NotEmpty(t, aws.StringValue(out.Role.RoleId))
+		ids[aws.StringValue(in.RoleName)] = aws.StringValue(out.Role.RoleId)
 	}
 	acct := testAccountID
 
@@ -42,8 +45,8 @@ func TestRoleResolver_ResolveRole(t *testing.T) {
 		want    passrole.Role
 		wantErr error
 	}{
-		{"existing", "arn:aws:iam::" + acct + ":role/plain", passrole.Role{ARN: "arn:aws:iam::" + acct + ":role/plain", Name: "plain"}, nil},
-		{"existing with path", "arn:aws:iam::" + acct + ":role/svc/pathed", passrole.Role{ARN: "arn:aws:iam::" + acct + ":role/svc/pathed", Name: "pathed"}, nil},
+		{"existing", "arn:aws:iam::" + acct + ":role/plain", passrole.Role{ARN: "arn:aws:iam::" + acct + ":role/plain", Name: "plain", ID: ids["plain"]}, nil},
+		{"existing with path", "arn:aws:iam::" + acct + ":role/svc/pathed", passrole.Role{ARN: "arn:aws:iam::" + acct + ":role/svc/pathed", Name: "pathed", ID: ids["pathed"]}, nil},
 		{"path omitted is a different spelling", "arn:aws:iam::" + acct + ":role/pathed", passrole.Role{}, passrole.ErrNotFound},
 		{"nonexistent", "arn:aws:iam::" + acct + ":role/ghost", passrole.Role{}, passrole.ErrNotFound},
 		{"foreign account", "arn:aws:iam::999999999999:role/plain", passrole.Role{}, passrole.ErrForeignAccount},

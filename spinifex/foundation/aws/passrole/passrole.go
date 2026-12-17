@@ -16,6 +16,8 @@ var (
 	ErrMalformed      = errors.New("role reference is malformed")
 	ErrForeignAccount = errors.New("role is not in the caller's account")
 	ErrNotFound       = errors.New("role does not exist")
+	// ErrUntrusted means the role's trust policy does not admit the service.
+	ErrUntrusted = errors.New("role does not trust the service")
 )
 
 // Role is the canonical identity of a same-account role. It carries no
@@ -23,6 +25,8 @@ var (
 type Role struct {
 	ARN  string
 	Name string
+	// ID is the immutable ID of the role; a role made again under the same ARN gets a new one.
+	ID string
 }
 
 // Resolver turns a caller-supplied role ARN into a canonical same-account role.

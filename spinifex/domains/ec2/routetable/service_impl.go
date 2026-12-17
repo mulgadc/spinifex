@@ -1240,7 +1240,7 @@ func (s *RouteTableServiceImpl) AssociateRouteTable(ctx context.Context, input *
 	if input.RouteTableId == nil || *input.RouteTableId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
-	if aws.StringValue(input.SubnetId) == "" && aws.StringValue(input.GatewayId) != "" && s.vpceAdmit != nil {
+	if aws.StringValue(input.SubnetId) == "" && aws.StringValue(input.GatewayId) != "" {
 		return s.associateGateway(ctx, accountID, *input.RouteTableId, *input.GatewayId)
 	}
 	if input.SubnetId == nil || *input.SubnetId == "" {

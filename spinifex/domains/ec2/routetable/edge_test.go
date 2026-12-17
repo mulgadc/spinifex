@@ -29,12 +29,12 @@ func TestAssociateRouteTable_GatewayBelowLevel(t *testing.T) {
 	t.Parallel()
 	plain := setupTestService(t)
 	_, err := associateGateway(plain, createTestRtb(t, plain), "igw-test1")
-	testutil.RequireAWSCode(t, err, awserrors.ErrorMissingParameter)
+	testutil.RequireAWSCode(t, err, awserrors.ErrorUnsupported)
 
 	svc, _, admit, rtbID := vpceService(t)
 	admit.ok = false
 	_, err = associateGateway(svc, rtbID, "igw-test1")
-	testutil.RequireAWSCode(t, err, awserrors.ErrorMissingParameter)
+	testutil.RequireAWSCode(t, err, awserrors.ErrorUnsupported)
 	assert.Equal(t, admit.calls.Load(), admit.dones.Load())
 }
 

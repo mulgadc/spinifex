@@ -11,7 +11,7 @@ import (
 )
 
 // ValidateAssociateRouteTableInput requires RouteTableId and a SubnetId or GatewayId
-// (MissingParameter). Gateway edge associations are rejected with Unsupported.
+// (MissingParameter). The backend decides whether an edge association is offered.
 func ValidateAssociateRouteTableInput(input *ec2.AssociateRouteTableInput) error {
 	if input == nil {
 		return errors.New(awserrors.ErrorInvalidParameterValue)
@@ -23,10 +23,6 @@ func ValidateAssociateRouteTableInput(input *ec2.AssociateRouteTableInput) error
 	hasGateway := input.GatewayId != nil && *input.GatewayId != ""
 	if !hasSubnet && !hasGateway {
 		return errors.New(awserrors.ErrorMissingParameter)
-	}
-	// Edge associations (GatewayId) are not implemented by the backend.
-	if hasGateway {
-		return errors.New(awserrors.ErrorUnsupported)
 	}
 	return nil
 }

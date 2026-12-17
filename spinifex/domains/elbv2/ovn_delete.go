@@ -19,6 +19,22 @@ func isOVNNetworkLB(lb *LoadBalancerRecord) bool {
 	return lb != nil && lb.Realization == RealizationOVN && lb.Type == LoadBalancerTypeNetwork
 }
 
+// SubnetBlocksDeletion reports whether an OVN network load balancer maps the
+// subnet. One that is being deleted counts too, because its address and data
+// path in the subnet are not removed yet. The list must be complete to answer.
+func (s *ELBv2ServiceImpl) SubnetBlocksDeletion(ctx context.Context, _, subnetID string) (bool, error) {
+	lbs, err := s.store.ListLoadBalancersStrict(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, lb := range lbs {
+		if isOVNNetworkLB(lb) && slices.Contains(lb.Subnets, subnetID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // deleteOVNLoadBalancer ends the request side of a delete. It removes the
 // listeners, marks the record deleting and frees the name, then returns. It
 // never waits for OVN: the data path and the addresses are removed later by the

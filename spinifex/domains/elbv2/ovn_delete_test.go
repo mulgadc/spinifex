@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/dns"
@@ -473,4 +474,40 @@ func TestNLBDelete_DNSNameIsWithdrawn(t *testing.T) {
 	assert.False(t, published(), "the name is withdrawn when the delete is accepted")
 	e.pass(t)
 	assert.False(t, published())
+}
+
+func (e *deleteEnv) deleteSubnet(subnetID string) error {
+	_, err := e.vpcSvc.DeleteSubnet(context.Background(), &ec2.DeleteSubnetInput{SubnetId: aws.String(subnetID)}, testAccountID)
+	return err
+}
+
+func TestNLBDelete_SubnetIsInUseUntilTheLoadBalancerIsGone(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	e.vpcSvc.SetSubnetDependencyCheck("load-balancer", e.svc.SubnetBlocksDeletion)
+	rec, _ := e.createdWithVIP(t, "subnet-in-use")
+
+	code, _ := awsErrCode(t, e.deleteSubnet(e.subnetA))
+	assert.Equal(t, awserrors.ErrorDependencyViolation, code, "an active load balancer maps the subnet")
+
+	e.remove(t, &elbv2.LoadBalancer{LoadBalancerArn: aws.String(rec.LoadBalancerArn)})
+	e.pass(t)
+	code, _ = awsErrCode(t, e.deleteSubnet(e.subnetA))
+	assert.Equal(t, awserrors.ErrorDependencyViolation, code, "the delete has not removed the address yet")
+
+	del, _ := e.intent(t, rec.LoadBalancerID)
+	e.putApplied(t, rec.LoadBalancerID, del.Generation, true)
+	e.pass(t)
+	require.True(t, e.recordGone(t, rec.LoadBalancerID))
+	require.NoError(t, e.deleteSubnet(e.subnetA))
+}
+
+func TestNLBDelete_SubnetOfAnotherLoadBalancerIsNotBlocked(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	e.vpcSvc.SetSubnetDependencyCheck("load-balancer", e.svc.SubnetBlocksDeletion)
+	e.createdWithVIP(t, "other-subnet")
+	free := e.subnet(t, "10.0.9.0/24", "us-east-1a")
+
+	require.NoError(t, e.deleteSubnet(free))
 }

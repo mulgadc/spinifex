@@ -184,11 +184,15 @@ func incompleteInventory(reason string) AccountInventory {
 	return b.done()
 }
 
-// pending reports an account whose cleanup obligation exists, or cannot be
-// read, with every class incomplete. ok is false when it has none.
+// pending reports an account whose cleanup obligation exists at the stream
+// leader, or cannot be read there, with every class incomplete. ok is false
+// when it has none.
 func (r *AccountRetire) pending(ctx context.Context, accountID string) (AccountInventory, bool) {
-	_, err := r.Drain.Store.KV.Get(ctx, accounttermination.ObligationKey(accountID))
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
+	if r.Drain.Sealer == nil {
+		return incompleteInventory(accountlifecyclev1.ReasonStoreError), true
+	}
+	found, err := r.Drain.Sealer.Pending(ctx, accountID)
+	if err == nil && !found {
 		return AccountInventory{}, false
 	}
 	reason := accountlifecyclev1.ReasonDraining

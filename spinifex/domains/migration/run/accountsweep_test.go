@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -164,6 +165,37 @@ func TestAPendingObligationKeepsTheAccountFromClean(t *testing.T) {
 	inv, err := f.retire.Inventory(t.Context(), testAccount)
 	require.NoError(t, err)
 	assert.True(t, inv.Clean(), "%+v", inv.Classes)
+}
+
+// followerKV is a replica that has not seen the cleanup obligations yet.
+type followerKV struct{ jetstream.KeyValue }
+
+func (f followerKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if strings.HasPrefix(key, accounttermination.ObligationKey("")) {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	return f.KeyValue.Get(ctx, key)
+}
+
+// A replica that misses the obligation does not make the full inventory list
+// the account: the obligation is read where it was written.
+func TestAFollowerMissOfTheObligationStillAnswersDraining(t *testing.T) {
+	f := newRetireFixture(t)
+	require.True(t, f.run().Clean)
+	require.True(t, f.pending())
+	store := &blockedObjects{ObjectStore: f.objects, release: make(chan struct{})}
+	t.Cleanup(func() { close(store.release) })
+	f.retire.Drain.Store = &Store{KV: followerKV{f.kv}, Objects: store, Bucket: platformBucket}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	inv, err := f.retire.Inventory(ctx, testAccount)
+	require.NoError(t, err)
+	for _, c := range inv.Classes {
+		assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status, c.Class)
+		assert.Equal(t, []string{accountlifecyclev1.ReasonDraining}, c.Reasons, c.Class)
+	}
+	assert.Zero(t, store.lists.Load(), "the inventory lists no object")
 }
 
 // A work directory that the retirement would refuse holds the whole sweep

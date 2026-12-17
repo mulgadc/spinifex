@@ -48,6 +48,13 @@ func (s *Sealer) Sealed(ctx context.Context, accountID string) (bool, error) {
 	return found, err
 }
 
+// Pending reports, from a read at the stream leader, whether the account's
+// cleanup obligation exists.
+func (s *Sealer) Pending(ctx context.Context, accountID string) (bool, error) {
+	_, found, err := s.leaderMark(ctx, accountID, ObligationKey(accountID))
+	return found, err
+}
+
 // Resolved reports, from reads at the stream leader, whether the seal names
 // this operation and fence while the cleanup obligation is gone.
 func (s *Sealer) Resolved(ctx context.Context, accountID, operationID string, fence uint64) (bool, error) {

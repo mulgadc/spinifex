@@ -417,3 +417,45 @@ func TestProvisionedStore_UpdateRejectsAStaleRevision(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "first-writer", got.ProvisionedModelName, "the loser must not have clobbered the winner")
 }
+
+// A commitment is the customer's; its endpoint is the platform's. Deleting a
+// commitment whose launch left the endpoint STARTING removes only the record.
+func TestDeleteProvisionedModelThroughput_KeptStartingEndpointLeftInPlace(t *testing.T) {
+	t.Parallel()
+	stub := newStubEndpointProvisioner()
+	store := newProvisionedTestStore(t, stub)
+
+	out, err := CreateProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
+		createInput(selfHostTestModel, "kept-pt", 1))
+	require.NoError(t, err)
+	require.Equal(t, endpointStateStarting, stub.stateOf(ptCallerAccount, selfHostTestModel), "fixture: the endpoint is kept STARTING")
+
+	require.NoError(t, deleteCommitment(store, ptCallerAccount, aws.StringValue(out.ProvisionedModelArn)))
+	parsed, err := ParseProvisionedModelARN(aws.StringValue(out.ProvisionedModelArn), ptTestRegion, ptCallerAccount)
+	require.NoError(t, err)
+	assert.False(t, commitmentExists(t, store, ptCallerAccount, parsed.ID), "the commitment record is gone")
+	assert.Empty(t, stub.deleteCalls(), "the endpoint is never deleted from here")
+	assert.Equal(t, endpointStateStarting, stub.stateOf(ptCallerAccount, selfHostTestModel), "the endpoint record stays")
+}
+
+// Two commitments on one READY endpoint: deleting one keeps the endpoint.
+func TestDeleteProvisionedModelThroughput_SharedReadyEndpointKept(t *testing.T) {
+	t.Parallel()
+	stub := newStubEndpointProvisioner()
+	store := newProvisionedTestStore(t, stub)
+
+	first, err := CreateProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
+		createInput(selfHostTestModel, "pt-a", 1))
+	require.NoError(t, err)
+	second, err := CreateProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
+		createInput(selfHostTestModel, "pt-b", 1))
+	require.NoError(t, err)
+	stub.setState(ptCallerAccount, selfHostTestModel, string(StateReady))
+
+	require.NoError(t, deleteCommitment(store, ptCallerAccount, aws.StringValue(first.ProvisionedModelArn)))
+	assert.Empty(t, stub.deleteCalls(), "the shared endpoint is never deleted from here")
+	assert.Equal(t, string(StateReady), stub.stateOf(ptCallerAccount, selfHostTestModel))
+	parsed, err := ParseProvisionedModelARN(aws.StringValue(second.ProvisionedModelArn), ptTestRegion, ptCallerAccount)
+	require.NoError(t, err)
+	assert.True(t, commitmentExists(t, store, ptCallerAccount, parsed.ID), "the other commitment stays")
+}

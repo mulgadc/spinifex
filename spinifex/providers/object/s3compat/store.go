@@ -115,8 +115,9 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	return &Store{client: client, completeClient: completeClient, region: cfg.Region, endpoint: endpoint, idleTimeout: idle, statusTimeout: header + idle}, nil
 }
 
-// normaliseEndpoint adds https to an endpoint with no scheme. It refuses user
-// information, a query and a fragment, because Status shows the endpoint.
+// normaliseEndpoint adds https to an endpoint with no scheme. It refuses a
+// scheme other than http or https, user information, a query and a fragment,
+// because Status shows the endpoint.
 func normaliseEndpoint(endpoint string) (string, error) {
 	if endpoint == "" {
 		return "", nil
@@ -127,6 +128,11 @@ func normaliseEndpoint(endpoint string) (string, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" {
 		return "", fmt.Errorf("%w: the endpoint is not a URL", objectprovider.ErrInvalidArgument)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return "", fmt.Errorf("%w: the endpoint scheme must be http or https", objectprovider.ErrInvalidArgument)
 	}
 	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", fmt.Errorf("%w: the endpoint URL must not hold user information, a query or a fragment", objectprovider.ErrInvalidArgument)

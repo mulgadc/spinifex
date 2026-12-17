@@ -5,12 +5,14 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 )
 
@@ -127,4 +129,37 @@ func TestTheSweeperLeavesAnObligationWithoutAuthority(t *testing.T) {
 	delete(after, accounttermination.ObligationKey(acct))
 	assert.Equal(t, kv, after, "nothing is removed")
 	assert.Equal(t, objects, f.objectKeys(""))
+}
+
+// A pending cleanup obligation alone keeps every class from clean, also
+// after the account's data is gone, and both reads list nothing while it
+// exists. This is the state a rollback waits on.
+func TestAPendingObligationKeepsTheAccountFromClean(t *testing.T) {
+	f := newRetireFixture(t)
+	require.True(t, f.run().Clean)
+	require.True(t, f.pending())
+	store := &blockedObjects{ObjectStore: f.objects, release: make(chan struct{})}
+	t.Cleanup(func() { close(store.release) })
+	f.retire.Drain.Store = &Store{KV: f.kv, Objects: store, Bucket: platformBucket}
+
+	for name, read := range map[string]func(context.Context, string) (AccountInventory, error){
+		"inventory": f.retire.Inventory, "preview": f.retire.Preview,
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		inv, err := read(ctx, testAccount)
+		cancel()
+		require.NoError(t, err, name)
+		assert.False(t, inv.Clean(), name)
+		for _, c := range inv.Classes {
+			assert.Equal(t, accountlifecyclev1.StatusIncomplete, c.Status, "%s %s", name, c.Class)
+			assert.Equal(t, []string{accountlifecyclev1.ReasonDraining}, c.Reasons, "%s %s", name, c.Class)
+		}
+	}
+	assert.Zero(t, store.lists.Load(), "no read lists the objects")
+
+	f.retire.Drain.Store = &Store{KV: f.kv, Objects: f.objects, Bucket: platformBucket}
+	f.resolve()
+	inv, err := f.retire.Inventory(t.Context(), testAccount)
+	require.NoError(t, err)
+	assert.True(t, inv.Clean(), "%+v", inv.Classes)
 }

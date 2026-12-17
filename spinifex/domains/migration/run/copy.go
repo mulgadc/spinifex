@@ -91,9 +91,12 @@ func (t *task) retain(i int, format string, args ...any) error {
 func (t *task) clearExportOpen(i int) error {
 	src, target := t.vol(i).SourceVolumeID, t.vol(i).TargetVolumeID
 	err := func() error {
+		// A daemon stop must not lose a close the node confirmed.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.base), time.Minute)
+		defer cancel()
 		t.wmu.Lock()
 		defer t.wmu.Unlock()
-		_, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
+		_, err := t.e.Store.UpdateMigration(ctx, t.accountID, t.id, func(cur *Migration) error {
 			if !cur.holds(t.node, t.epoch) {
 				return errLostClaim
 			}

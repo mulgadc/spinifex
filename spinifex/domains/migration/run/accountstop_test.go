@@ -566,3 +566,31 @@ func TestAnUnusableExportWithAFailedCloseStaysVisible(t *testing.T) {
 	assert.Contains(t, v.Reason, "not confirmed closed")
 	assert.NotEmpty(t, h.unpublished(), "the copy tried to close it")
 }
+
+// A daemon stop cancels the copy during the close of its export. The node
+// confirms the close, so the record shows the export closed.
+func TestACloseConfirmedAfterTheStopIsRecorded(t *testing.T) {
+	h := newHarness(t)
+	h.request()
+	ex := h.executor("node-a")
+	px := pauseExports{nodeExports: nodeExports{f: h.exp, node: "node-a"}, entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+	ex.Exports = px
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Scan(ctx) }()
+	select {
+	case <-px.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not reach the close")
+	}
+	stop()
+	close(px.release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy did not end after the stop")
+	}
+
+	assert.False(t, h.record().exportOpen(), "a confirmed close is recorded after the stop")
+}

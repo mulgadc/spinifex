@@ -135,8 +135,9 @@ func unmarshalCloneIntent(data []byte) (CloneIntent, error) {
 	if err := json.Unmarshal(data, &intent); err != nil {
 		return CloneIntent{}, fmt.Errorf("%w: clone intent: %w", ErrCorruptDocument, err)
 	}
-	if intent.SchemaVersion != SchemaVersion || intent.VolumeID == "" {
-		return CloneIntent{}, fmt.Errorf("%w: clone intent schema version %d or volume ID %q", ErrCorruptDocument, intent.SchemaVersion, intent.VolumeID)
+	if intent.SchemaVersion != SchemaVersion || intent.VolumeID == "" || intent.SnapshotID == "" || intent.AccountID == "" {
+		return CloneIntent{}, fmt.Errorf("%w: clone intent schema version %d, volume ID %q, snapshot ID %q or account %q",
+			ErrCorruptDocument, intent.SchemaVersion, intent.VolumeID, intent.SnapshotID, intent.AccountID)
 	}
 	return intent, nil
 }

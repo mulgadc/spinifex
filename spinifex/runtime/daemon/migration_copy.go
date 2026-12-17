@@ -27,7 +27,6 @@ import (
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
-	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
@@ -39,48 +38,49 @@ const (
 	migrationCopyAWSTimeout = 15 * time.Second
 	// migrationCopyCallTimeout bounds one call of a copy, which can move a block or an object.
 	migrationCopyCallTimeout = 5 * time.Minute
-	// migrationCopyStartAttempts is how often the start-up waits for the cluster services.
-	migrationCopyStartAttempts = 6
-	migrationCopyStartBackoff  = 10 * time.Second
-	migrationExportTimeout     = 30 * time.Second
+	// migrationCopyStartBackoff is how long the start-up waits before it builds the executor again.
+	migrationCopyStartBackoff = 10 * time.Second
+	migrationExportTimeout    = 30 * time.Second
 )
 
 // startMigrationCopy runs the migration copy executor in the background when
 // the node enables migration, and reports whether it started. A node that
-// cannot build the executor still runs: it logs why and copies nothing.
+// cannot build the executor still runs: it tries again until it stops.
 func (d *Daemon) startMigrationCopy() bool {
 	if d.config == nil || !d.config.Migration.Enabled {
 		return false
 	}
-	go func() {
-		var ex *run.Executor
+	go d.runMigrationCopy(d.buildMigrationExecutor, migrationCopyStartBackoff)
+	return true
+}
+
+// runMigrationCopy builds the executor until it succeeds, the daemon stops,
+// or an input is missing that a retry does not supply, and then runs it.
+func (d *Daemon) runMigrationCopy(build func(context.Context) (*run.Executor, error), backoff time.Duration) {
+	var ex *run.Executor
+	for {
 		var err error
-		for attempt := range migrationCopyStartAttempts {
-			if ex, err = d.buildMigrationExecutor(d.ctx); err == nil {
-				break
-			}
-			if errors.Is(err, errMigrationCopyUnavailable) || attempt == migrationCopyStartAttempts-1 {
-				break
-			}
-			select {
-			case <-d.ctx.Done():
-				return
-			case <-time.After(migrationCopyStartBackoff):
-			}
+		if ex, err = build(d.ctx); err == nil {
+			break
 		}
-		if err != nil {
+		if errors.Is(err, errMigrationCopyUnavailable) {
 			slog.WarnContext(d.ctx, "migration copy executor not started", "err", err)
 			return
 		}
-		followCopySeals(d.ctx, ex)
-		d.migrationCopyAdmits.Store(ex.Admissions != nil)
-		defer d.migrationCopyAdmits.Store(false)
-		d.migrationCopyRunning.Store(true)
-		defer d.migrationCopyRunning.Store(false)
-		ex.Run(d.ctx)
-		exitCopy(ex)
-	}()
-	return true
+		slog.WarnContext(d.ctx, "migration copy executor not started; trying again", "err", err)
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+	}
+	followCopySeals(d.ctx, ex)
+	d.migrationCopyAdmits.Store(ex.Admissions != nil)
+	defer d.migrationCopyAdmits.Store(false)
+	d.migrationCopyRunning.Store(true)
+	defer d.migrationCopyRunning.Store(false)
+	ex.Run(d.ctx)
+	exitCopy(ex)
 }
 
 // followCopySeals writes this daemon's migration presence and drops the
@@ -230,8 +230,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 	}
 	awsHTTP := &http.Client{Timeout: migrationCopyAWSTimeout}
 	gate := &accounttermination.Gate{NC: d.natsConn, JS: js, KV: kv, Bucket: connect.Bucket,
-		Node: d.node, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleDaemon,
-		CreateReady: func(context.Context) error { return accountlifecycle.RecordComplete() }}
+		Node: d.node, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleDaemon}
 	conns := &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss,
 		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}, Seals: gate}
 	cache := issuer.NewCache(iss, conns.Sessions, conns, nil)

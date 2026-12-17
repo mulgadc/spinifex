@@ -1,13 +1,19 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
@@ -27,6 +33,56 @@ func TestMigrationCopyWithoutMasterKeyDoesNotStart(t *testing.T) {
 
 	d.config.Migration.Enabled = true
 	assert.NotPanics(t, func() { assert.True(t, d.startMigrationCopy()) }, "the daemon starts without the executor")
+}
+
+type openAdmitter struct{}
+
+func (openAdmitter) Admit(context.Context, string, string) (accounttermination.Release, error) {
+	return func() {}, nil
+}
+
+// A daemon whose executor build fails for longer than a fixed number of tries
+// keeps trying, so the copy admits again once the cluster services answer.
+func TestMigrationCopyStartTriesUntilTheExecutorBuilds(t *testing.T) {
+	_, nc, js := testutil.StartTestJetStream(t)
+	d := createTestDaemon(t, nc.ConnectedUrl())
+	ctx, cancel := context.WithCancel(t.Context())
+	d.ctx = ctx
+	kv, err := connect.OpenBucket(ctx, js)
+	require.NoError(t, err)
+
+	var builds atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.runMigrationCopy(func(context.Context) (*run.Executor, error) {
+			if builds.Add(1) <= 7 {
+				return nil, errors.New("cluster services not ready")
+			}
+			return &run.Executor{Store: &run.Store{KV: kv, Bucket: "platform"}, Admissions: openAdmitter{}, CleanupOnly: true}, nil
+		}, time.Millisecond)
+	}()
+	require.Eventually(t, d.migrationCopyAdmits.Load, 10*time.Second, time.Millisecond)
+	assert.Equal(t, int32(8), builds.Load())
+	assert.True(t, d.migrationCopyRunning.Load())
+
+	cancel()
+	<-done
+	assert.False(t, d.migrationCopyAdmits.Load())
+}
+
+// A missing input that a retry does not supply ends the start at once.
+func TestMigrationCopyStartStopsWhenTheCopyIsUnavailable(t *testing.T) {
+	_, nc, _ := testutil.StartTestJetStream(t)
+	d := createTestDaemon(t, nc.ConnectedUrl())
+	d.ctx = t.Context()
+	var builds atomic.Int32
+	d.runMigrationCopy(func(context.Context) (*run.Executor, error) {
+		builds.Add(1)
+		return nil, errMigrationCopyUnavailable
+	}, time.Millisecond)
+	assert.Equal(t, int32(1), builds.Load())
+	assert.False(t, d.migrationCopyAdmits.Load())
 }
 
 func TestMigrationCopyIsOffUnlessTheNodeEnablesIt(t *testing.T) {

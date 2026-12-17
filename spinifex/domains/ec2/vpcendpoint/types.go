@@ -62,15 +62,15 @@ type EndpointRecord struct {
 	CreatedAt       time.Time         `json:"created_at"`
 
 	// Gateway load balancer endpoints only.
-	SubnetID           string    `json:"subnet_id,omitempty"`
-	AvailabilityZone   string    `json:"availability_zone,omitempty"`
-	NetworkInterfaceID string    `json:"network_interface_id,omitempty"`
-	ServiceID          string    `json:"service_id,omitempty"`
-	ServiceOwner       string    `json:"service_owner,omitempty"`
-	ConnectionID       string    `json:"connection_id,omitempty"`
+	SubnetID           string `json:"subnet_id,omitempty"`
+	AvailabilityZone   string `json:"availability_zone,omitempty"`
+	NetworkInterfaceID string `json:"network_interface_id,omitempty"`
+	ServiceID          string `json:"service_id,omitempty"`
+	ServiceOwner       string `json:"service_owner,omitempty"`
+	ConnectionID       string `json:"connection_id,omitempty"`
 	// PrincipalARN is the IAM principal that made the endpoint.
 	PrincipalARN string    `json:"principal_arn,omitempty"`
-	DeletingAt         time.Time `json:"deleting_at,omitzero"`
+	DeletingAt   time.Time `json:"deleting_at,omitzero"`
 }
 
 // claim is the value of an rtb.<table>.<service> key: the one endpoint whose

@@ -606,7 +606,7 @@ func connectionMatches(c *ConnectionRecord, filters []*ec2.Filter) bool {
 // DescribeVpcEndpointServices: its own and those that allow it.
 func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID string) ([]*ec2.ServiceDetail, error) {
 	if s.checkRead(ctx) != nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // a closed feature has no services to show
 	}
 	all, err := s.store.ListServices(ctx)
 	if err != nil {

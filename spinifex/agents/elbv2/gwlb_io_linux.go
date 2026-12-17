@@ -53,7 +53,7 @@ func openTrunk(mac string) (*packetTrunk, error) {
 	}
 	// Endpoint frames carry the endpoint's MAC, not the trunk's.
 	if err := unix.SetsockoptPacketMreq(fd, unix.SOL_PACKET, unix.PACKET_ADD_MEMBERSHIP,
-		&unix.PacketMreq{Ifindex: int32(ifi.Index), Type: unix.PACKET_MR_PROMISC}); err != nil {
+		&unix.PacketMreq{Ifindex: int32(ifi.Index), Type: unix.PACKET_MR_PROMISC}); err != nil { //nolint:gosec // kernel ifindex is an int32
 		unix.Close(fd)
 		return nil, fmt.Errorf("promiscuous %s: %w", ifi.Name, err)
 	}

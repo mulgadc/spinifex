@@ -108,17 +108,17 @@ func subnetEgressKey(subnetID string, prefix netip.Prefix) string {
 // AZ filter: `vpc.AZ == "" || vpc.AZ == localAZ`; children inherit it transitively.
 func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ string) (IntentState, error) {
 	intent := IntentState{
-		VPCs:        make(map[string]topology.VPCSpec),
-		Subnets:     make(map[string]topology.SubnetSpec),
-		Ports:       make(map[string]topology.PortSpec),
-		SGs:         make(map[string]policy.SGSpec),
-		IGWs:        make(map[string]external.IGWSpec),
-		EIPs:        make(map[string]policy.EIPSpec),
-		NATGWs:      make(map[string]policy.NATGWSpec),
-		IGWRoutes:   make(map[string]SubnetEgressIntent),
-		NATGWRoutes: make(map[string]SubnetEgressIntent),
-		DropGates:   make(map[string]SubnetEgressIntent),
-		IdlePorts:   make(map[string]string),
+		VPCs:          make(map[string]topology.VPCSpec),
+		Subnets:       make(map[string]topology.SubnetSpec),
+		Ports:         make(map[string]topology.PortSpec),
+		SGs:           make(map[string]policy.SGSpec),
+		IGWs:          make(map[string]external.IGWSpec),
+		EIPs:          make(map[string]policy.EIPSpec),
+		NATGWs:        make(map[string]policy.NATGWSpec),
+		IGWRoutes:     make(map[string]SubnetEgressIntent),
+		NATGWRoutes:   make(map[string]SubnetEgressIntent),
+		DropGates:     make(map[string]SubnetEgressIntent),
+		IdlePorts:     make(map[string]string),
 		GWLBEndpoints: make(map[string]GWLBEndpointIntent),
 		Trunks:        make(map[string]TrunkIntent),
 	}

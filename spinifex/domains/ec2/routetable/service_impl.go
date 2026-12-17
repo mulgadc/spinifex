@@ -38,20 +38,20 @@ var _ RouteTableService = (*RouteTableServiceImpl)(nil)
 
 // RouteTableServiceImpl implements Route Table operations with NATS JetStream persistence.
 type RouteTableServiceImpl struct {
-	config    *config.Config
-	rtbKV     jetstream.KeyValue
-	vpcKV     jetstream.KeyValue
-	igwKV     jetstream.KeyValue
-	subnetKV  jetstream.KeyValue
-	natgwKV   jetstream.KeyValue
-	natsConn  *nats.Conn
-	peering   PeeringLookup
-	endpoints EndpointLookup
-	tgws      TransitGatewayLookup
-	tgwAdmit  Admission
-	enis      InterfaceLookup
-	instances InstanceStateLookup
-	eniAdmit  Admission
+	config      *config.Config
+	rtbKV       jetstream.KeyValue
+	vpcKV       jetstream.KeyValue
+	igwKV       jetstream.KeyValue
+	subnetKV    jetstream.KeyValue
+	natgwKV     jetstream.KeyValue
+	natsConn    *nats.Conn
+	peering     PeeringLookup
+	endpoints   EndpointLookup
+	tgws        TransitGatewayLookup
+	tgwAdmit    Admission
+	enis        InterfaceLookup
+	instances   InstanceStateLookup
+	eniAdmit    Admission
 	vpceTargets EndpointTargets
 	vpceAdmit   Admission
 }

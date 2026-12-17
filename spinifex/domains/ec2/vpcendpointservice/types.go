@@ -27,19 +27,19 @@ const (
 
 // ServiceRecord is one endpoint service configuration.
 type ServiceRecord struct {
-	ServiceID               string            `json:"service_id"`
-	ServiceName             string            `json:"service_name"`
-	AccountID               string            `json:"account_id"`
-	GatewayLoadBalancerArns []string          `json:"gateway_load_balancer_arns"`
-	AvailabilityZones       []string          `json:"availability_zones"`
+	ServiceID               string   `json:"service_id"`
+	ServiceName             string   `json:"service_name"`
+	AccountID               string   `json:"account_id"`
+	GatewayLoadBalancerArns []string `json:"gateway_load_balancer_arns"`
+	AvailabilityZones       []string `json:"availability_zones"`
 	// LoadBalancerSubnets holds, per load balancer and zone, its node's subnet.
 	// The zone picks the load balancer that serves an endpoint.
 	LoadBalancerSubnets map[string]map[string]string `json:"load_balancer_subnets,omitempty"`
-	AcceptanceRequired      bool              `json:"acceptance_required"`
-	State                   string            `json:"state"`
-	Principals              []Principal       `json:"principals,omitempty"`
-	Tags                    map[string]string `json:"tags,omitempty"`
-	CreatedAt               time.Time         `json:"created_at"`
+	AcceptanceRequired  bool                         `json:"acceptance_required"`
+	State               string                       `json:"state"`
+	Principals          []Principal                  `json:"principals,omitempty"`
+	Tags                map[string]string            `json:"tags,omitempty"`
+	CreatedAt           time.Time                    `json:"created_at"`
 }
 
 // Principal is one allowed principal of a service.

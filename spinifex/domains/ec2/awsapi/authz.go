@@ -98,15 +98,15 @@ var (
 	tgwAttachmentNewScope = &resourceScope{kind: arn.EC2TransitGatewayAttachment}
 	subnetListScope       = &resourceScope{paths: []string{"SubnetIds"}, kind: arn.EC2Subnet}
 
-	vpcEndpointScope     = &resourceScope{paths: []string{"VpcEndpointId"}, kind: arn.EC2VPCEndpoint}
-	vpcEndpointListScope = &resourceScope{paths: []string{"VpcEndpointIds"}, kind: arn.EC2VPCEndpoint}
-	vpcEndpointNewScope  = &resourceScope{kind: arn.EC2VPCEndpoint}
-	endpointServiceScope    = &resourceScope{paths: []string{"ServiceId"}, kind: arn.EC2VPCEndpointService}
+	vpcEndpointScope         = &resourceScope{paths: []string{"VpcEndpointId"}, kind: arn.EC2VPCEndpoint}
+	vpcEndpointListScope     = &resourceScope{paths: []string{"VpcEndpointIds"}, kind: arn.EC2VPCEndpoint}
+	vpcEndpointNewScope      = &resourceScope{kind: arn.EC2VPCEndpoint}
+	endpointServiceScope     = &resourceScope{paths: []string{"ServiceId"}, kind: arn.EC2VPCEndpointService}
 	endpointServiceListScope = &resourceScope{paths: []string{"ServiceIds"}, kind: arn.EC2VPCEndpointService}
-	endpointServiceNewScope = &resourceScope{kind: arn.EC2VPCEndpointService}
-	routeTableListOpt    = &resourceScope{paths: []string{"RouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
-	routeTableAddOpt     = &resourceScope{paths: []string{"AddRouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
-	routeTableRemoveOpt  = &resourceScope{paths: []string{"RemoveRouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
+	endpointServiceNewScope  = &resourceScope{kind: arn.EC2VPCEndpointService}
+	routeTableListOpt        = &resourceScope{paths: []string{"RouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
+	routeTableAddOpt         = &resourceScope{paths: []string{"AddRouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
+	routeTableRemoveOpt      = &resourceScope{paths: []string{"RemoveRouteTableIds"}, kind: arn.EC2RouteTable, optional: true}
 
 	prefixListScope = &resourceScope{paths: []string{"PrefixListId"}, kind: arn.EC2PrefixList, owner: "aws"}
 
@@ -325,52 +325,52 @@ var ec2Scopes = map[string][]*resourceScope{
 
 	// Describes. "*" is fidelity, not a stub: EC2 describe actions do not
 	// support resource-level permissions in AWS either.
-	"DescribeAccountAttributes":              unscoped,
-	"DescribeAddresses":                      unscoped,
-	"DescribeAddressesAttribute":             unscoped,
-	"DescribeAvailabilityZones":              unscoped,
-	"DescribeCapacityReservations":           unscoped,
-	"DescribeEgressOnlyInternetGateways":     unscoped,
-	"DescribeIamInstanceProfileAssociations": unscoped,
-	"DescribeImageAttribute":                 unscoped,
-	"DescribeImages":                         unscoped,
-	"DescribeInstanceAttribute":              unscoped,
-	"DescribeInstanceCreditSpecifications":   unscoped,
-	"DescribeInstanceStatus":                 unscoped,
-	"DescribeInstanceTypeOfferings":          unscoped,
-	"DescribeInstanceTypes":                  unscoped,
-	"DescribeInstances":                      unscoped,
-	"DescribeInternetGateways":               unscoped,
-	"DescribeKeyPairs":                       unscoped,
-	"DescribeLaunchTemplateVersions":         unscoped,
-	"DescribeLaunchTemplates":                unscoped,
-	"DescribeNatGateways":                    unscoped,
-	"DescribeVpcPeeringConnections":          unscoped,
-	"DescribeTransitGateways":                unscoped,
-	"DescribeTransitGatewayVpcAttachments":   unscoped,
-	"DescribeNetworkInterfaceAttribute":      unscoped,
-	"DescribeNetworkInterfaces":              unscoped,
-	"DescribePlacementGroups":                unscoped,
-	"DescribeRegions":                        unscoped,
-	"DescribeRouteTables":                    unscoped,
-	"DescribeSecurityGroupRules":             unscoped,
-	"DescribeSecurityGroups":                 unscoped,
-	"DescribeSnapshots":                      unscoped,
-	"DescribeSpotInstanceRequests":           unscoped,
-	"DescribeSubnets":                        unscoped,
-	"DescribeTags":                           unscoped,
-	"DescribeVolumeStatus":                   unscoped,
-	"DescribeVolumes":                        unscoped,
-	"DescribeVolumesModifications":           unscoped,
-	"DescribeVpcAttribute":                   unscoped,
-	"DescribeVpcEndpoints":                   unscoped,
-	"DescribeVpcEndpointServices":            unscoped,
+	"DescribeAccountAttributes":                unscoped,
+	"DescribeAddresses":                        unscoped,
+	"DescribeAddressesAttribute":               unscoped,
+	"DescribeAvailabilityZones":                unscoped,
+	"DescribeCapacityReservations":             unscoped,
+	"DescribeEgressOnlyInternetGateways":       unscoped,
+	"DescribeIamInstanceProfileAssociations":   unscoped,
+	"DescribeImageAttribute":                   unscoped,
+	"DescribeImages":                           unscoped,
+	"DescribeInstanceAttribute":                unscoped,
+	"DescribeInstanceCreditSpecifications":     unscoped,
+	"DescribeInstanceStatus":                   unscoped,
+	"DescribeInstanceTypeOfferings":            unscoped,
+	"DescribeInstanceTypes":                    unscoped,
+	"DescribeInstances":                        unscoped,
+	"DescribeInternetGateways":                 unscoped,
+	"DescribeKeyPairs":                         unscoped,
+	"DescribeLaunchTemplateVersions":           unscoped,
+	"DescribeLaunchTemplates":                  unscoped,
+	"DescribeNatGateways":                      unscoped,
+	"DescribeVpcPeeringConnections":            unscoped,
+	"DescribeTransitGateways":                  unscoped,
+	"DescribeTransitGatewayVpcAttachments":     unscoped,
+	"DescribeNetworkInterfaceAttribute":        unscoped,
+	"DescribeNetworkInterfaces":                unscoped,
+	"DescribePlacementGroups":                  unscoped,
+	"DescribeRegions":                          unscoped,
+	"DescribeRouteTables":                      unscoped,
+	"DescribeSecurityGroupRules":               unscoped,
+	"DescribeSecurityGroups":                   unscoped,
+	"DescribeSnapshots":                        unscoped,
+	"DescribeSpotInstanceRequests":             unscoped,
+	"DescribeSubnets":                          unscoped,
+	"DescribeTags":                             unscoped,
+	"DescribeVolumeStatus":                     unscoped,
+	"DescribeVolumes":                          unscoped,
+	"DescribeVolumesModifications":             unscoped,
+	"DescribeVpcAttribute":                     unscoped,
+	"DescribeVpcEndpoints":                     unscoped,
+	"DescribeVpcEndpointServices":              unscoped,
 	"DescribeVpcEndpointServiceConfigurations": unscoped,
-	"DescribeVpcEndpointServicePermissions":  {endpointServiceScope},
-	"DescribeVpcEndpointConnections":         unscoped,
-	"DescribeManagedPrefixLists":             unscoped,
-	"DescribePrefixLists":                    unscoped,
-	"DescribeVpcs":                           unscoped,
+	"DescribeVpcEndpointServicePermissions":    {endpointServiceScope},
+	"DescribeVpcEndpointConnections":           unscoped,
+	"DescribeManagedPrefixLists":               unscoped,
+	"DescribePrefixLists":                      unscoped,
+	"DescribeVpcs":                             unscoped,
 }
 
 // HasScope reports whether the action has a scope table entry. ec2Actions lives

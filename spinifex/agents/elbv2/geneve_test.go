@@ -12,11 +12,11 @@ import (
 // gwlbVector is a GWLB packet written out by hand from RFC 8926 and the option
 // rules gwlbtun applies: class 0x0108, endpoint ID, attachment ID, cookie.
 var gwlbVector = strings.Join([]string{
-	"08000800",                         // ver 0, 8 option words, IPv4
-	"00000000",                         // VNI 0
-	"01080102", "0fedcba987654321",     // endpoint ID
-	"01080202", "0000000000000000",     // attachment ID
-	"01080301", "a1b2c3d4",             // flow cookie
+	"08000800",                     // ver 0, 8 option words, IPv4
+	"00000000",                     // VNI 0
+	"01080102", "0fedcba987654321", // endpoint ID
+	"01080202", "0000000000000000", // attachment ID
+	"01080301", "a1b2c3d4", // flow cookie
 	"4500001c000000004011000000000000", // inner packet bytes
 }, "")
 

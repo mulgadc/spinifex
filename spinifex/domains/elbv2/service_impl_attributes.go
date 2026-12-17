@@ -271,7 +271,7 @@ func (s *ELBv2ServiceImpl) lbAttrResource(ctx context.Context, arn, accountID, o
 		},
 		attrsOf:  func(r *LoadBalancerRecord) map[string]string { return r.Attributes },
 		setAttrs: func(r *LoadBalancerRecord, m map[string]string) { r.Attributes = m },
-		validate:    func(_ *LoadBalancerRecord, key, value string) error { return validateLBAttribute(key, value) },
+		validate: func(_ *LoadBalancerRecord, key, value string) error { return validateLBAttribute(key, value) },
 		afterChange: func(rec *LoadBalancerRecord, changed []string) error {
 			return s.reRenderForAttributes(ctx, rec.LoadBalancerID, changed)
 		},

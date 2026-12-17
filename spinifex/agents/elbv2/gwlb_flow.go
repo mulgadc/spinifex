@@ -253,7 +253,7 @@ func (ft *FlowTable) pick(t innerTuple) (netip.Addr, bool) {
 	if len(open) == 0 {
 		return netip.Addr{}, false
 	}
-	return open[ft.rand()%uint32(len(open))], true
+	return open[int(ft.rand())%len(open)], true
 }
 
 // stickyHash hashes the stickiness tuple in a direction-free form, so both
@@ -274,7 +274,11 @@ func (ft *FlowTable) stickyHash(t innerTuple) uint64 {
 		writeAddr(h, a)
 		writeAddr(h, b)
 	default:
-		_, _ = h.Write([]byte{k.Proto, byte(k.AP >> 8), byte(k.AP), byte(k.BP >> 8), byte(k.BP)})
+		var ports [4]byte
+		binary.BigEndian.PutUint16(ports[0:], k.AP)
+		binary.BigEndian.PutUint16(ports[2:], k.BP)
+		_, _ = h.Write([]byte{k.Proto})
+		_, _ = h.Write(ports[:])
 		writeAddr(h, k.A)
 		writeAddr(h, k.B)
 	}

@@ -44,7 +44,7 @@ func AppendGENEVE(dst []byte, h GENEVEHeader, inner []byte) []byte {
 	putOpt := func(typ byte, n int) []byte {
 		binary.BigEndian.PutUint16(hdr[off:], geneveOptionClassGWLB)
 		hdr[off+2] = typ
-		hdr[off+3] = byte(n / 4)
+		hdr[off+3] = byte(n / 4) //nolint:gosec // n is a fixed option size
 		data := hdr[off+4 : off+4+n]
 		off += 4 + n
 		return data

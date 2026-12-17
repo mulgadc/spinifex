@@ -103,7 +103,7 @@ func TestForwarder_RoundTrip(t *testing.T) {
 func TestForwarder_Drops(t *testing.T) {
 	fwd, trunk, gnv := newTestForwarder(t)
 	syn := ipv4TCP("10.1.0.5", "203.0.113.7", 40001, 443, tcpFlagSYN)
-	fwd.handleFrame(102, ethFrame(epMAC, routerMAC, syn))                // unknown VLAN
+	fwd.handleFrame(102, ethFrame(epMAC, routerMAC, syn))               // unknown VLAN
 	fwd.handleFrame(101, ethFrame("02:00:00:00:00:99", routerMAC, syn)) // not the endpoint MAC
 	fwd.handleFrame(101, ethFrame(epMAC, routerMAC, ipv4TCP("10.1.0.5", "203.0.113.7", 40002, 443, tcpFlagACK)))
 	assert.Empty(t, gnv.sent)

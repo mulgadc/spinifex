@@ -29,7 +29,7 @@ func setupGatewayService(t *testing.T) (svc *ELBv2ServiceImpl, vpcSvc *ec2vpc.VP
 	subA1 = getTestSubnetID(t, vpcSvc, vid, "10.0.30.0/24", "us-east-1a")
 	subA2 = getTestSubnetID(t, vpcSvc, vid, "10.0.31.0/24", "us-east-1a")
 	subB = getTestSubnetID(t, vpcSvc, vid, "10.0.32.0/24", "us-east-1b")
-	return
+	return svc, vpcSvc, mock, subA1, subA2, subB
 }
 
 func gatewayInput(name string, subnets ...string) *elbv2.CreateLoadBalancerInput {

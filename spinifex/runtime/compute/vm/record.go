@@ -85,9 +85,9 @@ type InstanceStatus struct {
 	// so the start that picks this record up must take a new one.
 	AutoAssignPublicIP bool `json:"auto_assign_public_ip,omitempty"`
 
-	DevMAC  string `json:"dev_mac,omitempty"`
-	MgmtMAC string `json:"mgmt_mac,omitempty"`
-	MgmtIP  string `json:"mgmt_ip,omitempty"`
+	DevMAC  string    `json:"dev_mac,omitempty"`
+	MgmtMAC string    `json:"mgmt_mac,omitempty"`
+	MgmtIP  string    `json:"mgmt_ip,omitempty"`
 	Trunk   *TrunkNIC `json:"trunk,omitempty"`
 
 	PlacementGroupNode string      `json:"placement_group_node,omitempty"`

@@ -48,7 +48,7 @@ func (f *fakeLBs) ReleaseGateway(_ context.Context, _, arn, serviceID string) er
 type gate struct{ closed bool }
 
 func (g *gate) admit(context.Context) (func(), bool, error) { return func() {}, !g.closed, nil }
-func (g *gate) offered(context.Context) (bool, error)        { return !g.closed, nil }
+func (g *gate) offered(context.Context) (bool, error)       { return !g.closed, nil }
 
 func newTestService(t *testing.T) (*ServiceImpl, *fakeLBs, *gate) {
 	t.Helper()
@@ -311,7 +311,6 @@ func TestDescribeFiltersByTag(t *testing.T) {
 	require.Len(t, got.ServiceConfigurations, 1)
 	assert.Equal(t, out.ServiceConfiguration.ServiceId, got.ServiceConfigurations[0].ServiceId)
 }
-
 
 // A create whose claims took past the publish budget writes no service and
 // releases its claims, because another create may now take them.

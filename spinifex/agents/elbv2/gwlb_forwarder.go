@@ -100,7 +100,7 @@ func (f *Forwarder) handleFrame(vlan uint16, frame []byte) {
 		f.Stats.Dropped.Add(1)
 		return
 	}
-	bp := f.bufPool.Get().(*[]byte)
+	bp, _ := f.bufPool.Get().(*[]byte)
 	defer f.bufPool.Put(bp)
 	*bp = AppendGENEVE((*bp)[:0], GENEVEHeader{Protocol: etherType, EndpointID: ep.id, FlowCookie: cookie}, inner)
 	if err := f.geneve.WriteTo(*bp, netip.AddrPortFrom(target, GENEVEPort)); err != nil {
@@ -127,7 +127,7 @@ func (f *Forwarder) handleGENEVE(src netip.AddrPort, pkt []byte) {
 		f.Stats.Dropped.Add(1)
 		return
 	}
-	bp := f.bufPool.Get().(*[]byte)
+	bp, _ := f.bufPool.Get().(*[]byte)
 	defer f.bufPool.Put(bp)
 	b := append((*bp)[:0], ep.routerMAC...)
 	b = append(b, ep.mac...)

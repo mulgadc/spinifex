@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -115,7 +116,7 @@ func (s *RouteTableServiceImpl) checkEdgeRoute(ctx context.Context, accountID st
 	}
 	p, err := netip.ParsePrefix(dest)
 	if err != nil {
-		return nil // the destination check answers it
+		return nil //nolint:nilerr // the destination check answers it
 	}
 	p = p.Masked()
 	cidr, err := s.getVPCCidr(ctx, accountID, record.VpcId)
@@ -130,10 +131,8 @@ func (s *RouteTableServiceImpl) checkEdgeRoute(ctx context.Context, accountID st
 	if err != nil {
 		return err
 	}
-	for _, c := range subnets {
-		if c == p {
-			return nil
-		}
+	if slices.Contains(subnets, p) {
+		return nil
 	}
 	return awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "Route destination doesn't match any subnet CIDR blocks.")
 }

@@ -148,10 +148,6 @@ func rerouteRowAt(inport, subnetID string, dest, deliver netip.Prefix, exclude [
 
 func routePriority(dest netip.Prefix) int { return peeringRouteBase + 2*dest.Bits() }
 
-func peeringRouteMatch(subnetID string, dst netip.Prefix, exclude []netip.Prefix) string {
-	return routeMatch(topology.SubnetRouterPort(subnetID), dst, exclude)
-}
-
 func routeMatch(inport string, dst netip.Prefix, exclude []netip.Prefix) string {
 	match := fmt.Sprintf(`inport == %q && ip4.dst == %s`, inport, dst)
 	for _, ex := range exclude {

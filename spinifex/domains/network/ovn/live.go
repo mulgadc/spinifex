@@ -172,7 +172,9 @@ func (c *LiveClient) Connect(ctx context.Context) error {
 		return fmt.Errorf("failed to connect to OVN NB DB at %s: %w", c.endpoint, err)
 	}
 
-	_, err = ovn.MonitorAll(ctx)
+	monitor := ovn.NewMonitor()
+	monitor.Tables = modelledTableMonitors(dbModel)
+	_, err = ovn.Monitor(ctx, monitor)
 	if err != nil {
 		ovn.Close()
 		return fmt.Errorf("failed to monitor OVN NB DB: %w", err)
@@ -181,6 +183,24 @@ func (c *LiveClient) Connect(ctx context.Context) error {
 	c.client = ovn
 	slog.Info("Connected to OVN NB DB", "endpoint", c.endpoint)
 	return nil
+}
+
+// modelledTableMonitors names each model column in the monitor. A server
+// column outside the model fails the cache update of its row and of the
+// rows after it, so the server must never send one.
+func modelledTableMonitors(dbModel model.ClientDBModel) []client.TableMonitor {
+	tables := make([]client.TableMonitor, 0, len(dbModel.Types()))
+	for name, typ := range dbModel.Types() {
+		var columns []string
+		for f := range typ.Elem().Fields() {
+			if column := f.Tag.Get("ovsdb"); column != "" && column != "_uuid" {
+				columns = append(columns, column)
+			}
+		}
+		slices.Sort(columns)
+		tables = append(tables, client.TableMonitor{Table: name, Fields: columns})
+	}
+	return tables
 }
 
 func (c *LiveClient) Close() {

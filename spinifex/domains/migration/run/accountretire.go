@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -233,12 +234,14 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 		if err := proven("the delete of " + it.Key); err != nil {
 			return err
 		}
-		if !r.deleteItem(ctx, it) {
-			rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireDeleteFailed, Key: it.Key})
-			failed = true
+		err := r.deleteItem(ctx, it)
+		if err == nil {
+			rep.Removed++
 			return nil
 		}
-		rep.Removed++
+		slog.WarnContext(ctx, "migration retire: delete failed; the pass is blocked", "key", it.Key, "object", it.Object, "err", err)
+		rep.Blocked = append(rep.Blocked, DrainBlocker{Reason: RetireDeleteFailed, Key: it.Key})
+		failed = true
 		return nil
 	}
 	// Objects, then the work directories, then the keys, with the records
@@ -295,15 +298,14 @@ func (r *AccountRetire) Retire(ctx context.Context, accountID, operationID strin
 	return rep, nil
 }
 
-// deleteItem removes one item at its listed revision. A failure blocks the
-// pass as a delete-failed blocker; it does not end the retirement.
-func (r *AccountRetire) deleteItem(ctx context.Context, it InventoryItem) bool {
+// deleteItem removes one item at its listed revision.
+func (r *AccountRetire) deleteItem(ctx context.Context, it InventoryItem) error {
 	st := r.Drain.Store
 	if it.Object {
 		_, err := st.Objects.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(st.Bucket), Key: aws.String(it.Key)})
-		return err == nil
+		return err
 	}
-	return st.KV.Purge(ctx, it.Key, jetstream.LastRevision(it.Rev)) == nil
+	return st.KV.Purge(ctx, it.Key, jetstream.LastRevision(it.Rev))
 }
 
 // inventory builds the class reports while the items are read.

@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -501,9 +502,12 @@ func TestARetireResumesAfterEachInterruptedStage(t *testing.T) {
 	archive := projectFileKey(acct, "mig-2", archiveName)
 
 	f.objects.change(func(p *pagedObjects) { p.failDelete[archive] = true })
+	logs := captureLog(t)
 	r := f.run()
 	assert.False(t, r.Clean)
 	assert.Equal(t, map[string]string{archive: RetireDeleteFailed}, blocked(r))
+	assert.Contains(t, logs.String(), "key="+archive)
+	assert.Contains(t, logs.String(), `err="disk full"`, "the blocker's cause reaches the log")
 	assert.Equal(t, []string{archive}, f.objectKeys("migration/"+acct+"/"))
 	assert.True(t, exists(t, f.workDir(0, acct)), "the work directories wait for the objects")
 	assert.Contains(t, f.kvState(), migrationKey(acct, "mig-2"))
@@ -757,4 +761,31 @@ func TestASessionHolderKeepsASealedAccountFromClean(t *testing.T) {
 	require.NoError(t, g.Beat(t.Context()))
 	f.h.evicted(g)
 	assert.True(t, f.inventory().Clean(), "the process dropped the sessions at the current seal")
+}
+
+// logBuffer keeps what the default logger writes during a test.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLog(t *testing.T) *logBuffer {
+	t.Helper()
+	b := &logBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(b, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return b
 }

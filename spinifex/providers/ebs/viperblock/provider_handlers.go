@@ -2173,11 +2173,11 @@ func tearDownPublication(ctx context.Context, cfg *Config, req ebsprovider.Unpub
 	}
 	unmountResp, err := unmountVolume(ctx, cfg, req.VolumeID)
 	if err != nil {
-		// Nothing mounted here is already the state unpublish asks for, so a
-		// retry after a request that completed server-side converges rather
-		// than erroring.
+		// Nothing mounted here is already the state unpublish asks for. A reaped
+		// unregistered export was only signalled, never closed through the
+		// registry, so it is no proof of a close.
 		if unmountResp.NotFound {
-			return unmountResp.Reaped, nil
+			return false, nil
 		}
 		return false, err
 	}

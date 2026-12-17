@@ -341,3 +341,65 @@ func TestCache_SweepDropsExpiredMaterial(t *testing.T) {
 	assert.Nil(t, e.cert)
 	assert.Equal(t, 1, cr.callCount())
 }
+
+func TestCache_SealForgetsTheAccountAndRefusesNewSessions(t *testing.T) {
+	c, _, _, cr, _ := newCacheFixture(t)
+	ctx := context.Background()
+	second := testConn
+	second.ConnectionID = "conn-2"
+	other := testConn
+	other.AccountID = "000000000002"
+	for _, conn := range []Connection{testConn, second, other} {
+		_, err := c.Credentials(ctx, conn, discoveryRole)
+		require.NoError(t, err)
+	}
+
+	c.Seal(testConn.AccountID)
+	assert.NotContains(t, c.conns, connKey{testConn.AccountID, testConn.ConnectionID})
+	assert.NotContains(t, c.conns, connKey{second.AccountID, second.ConnectionID})
+	_, err := c.Credentials(ctx, other, discoveryRole)
+	require.NoError(t, err)
+	assert.Equal(t, 3, cr.callCount(), "another account keeps its session")
+	_, err = c.Credentials(ctx, second, discoveryRole)
+	require.ErrorIs(t, err, ErrConnectionNotActive)
+	assert.Equal(t, 3, cr.callCount(), "a sealed account gets no new session")
+}
+
+// Seal waits for a refresh that holds the entry, and the refresh leaves no
+// session in the cache.
+func TestCache_SealWaitsForAStalledRefreshAndKeepsNothing(t *testing.T) {
+	c, _, _, cr, _ := newCacheFixture(t)
+	cr.entered, cr.release = make(chan struct{}), make(chan struct{})
+	got := make(chan error, 1)
+	go func() {
+		_, err := c.Credentials(context.Background(), testConn, discoveryRole)
+		got <- err
+	}()
+	<-cr.entered
+
+	sealed := make(chan struct{})
+	go func() {
+		c.Seal(testConn.AccountID)
+		close(sealed)
+	}()
+	select {
+	case <-sealed:
+		t.Fatal("Seal returned while a refresh held the entry")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(cr.release)
+	require.ErrorIs(t, <-got, ErrConnectionNotActive)
+	<-sealed
+	assert.Empty(t, c.conns)
+}
+
+func TestCache_CloseRefusesEveryAccount(t *testing.T) {
+	c, _, _, cr, _ := newCacheFixture(t)
+	_, err := c.Credentials(context.Background(), testConn, discoveryRole)
+	require.NoError(t, err)
+	c.Close()
+	assert.Empty(t, c.conns)
+	_, err = c.Credentials(context.Background(), testConn, discoveryRole)
+	require.ErrorIs(t, err, ErrConnectionNotActive)
+	assert.Equal(t, 1, cr.callCount())
+}

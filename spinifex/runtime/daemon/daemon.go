@@ -40,6 +40,7 @@ import (
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/contracts/ec2/v1"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	operatorv1 "github.com/mulgadc/spinifex/contracts/operator/v1"
 	telemetryv1 "github.com/mulgadc/spinifex/contracts/telemetry/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
@@ -99,6 +100,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/mulgadc/spinifex/spinifex/runtime/host/hostos"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -324,6 +326,21 @@ type Daemon struct {
 	// shuttingDown: set during GATE or SIGTERM; daemon rejects new work and
 	// crash handlers bail out.
 	shuttingDown atomic.Bool
+
+	// migrationCopyRunning is set once the migration copy executor is built.
+	migrationCopyRunning atomic.Bool
+
+	// migrationCopyAdmits is set while the running executor admits each copy
+	// against the account seal.
+	migrationCopyAdmits atomic.Bool
+
+	// migrationCopyDone is closed when the copy executor has recorded its
+	// exit, or has stopped without one. Nil when the copy never started.
+	migrationCopyDone atomic.Pointer[chan struct{}]
+
+	// migrationCleanup is the started account cleanup of migration state. It
+	// runs whatever the node's migration setting is.
+	migrationCleanup atomic.Pointer[migrationcleanup.Cleanup]
 
 	// ready: set once NATS, JetStream, and all services are initialized.
 	// /health reports "starting" until true.
@@ -1478,6 +1495,13 @@ func (d *Daemon) subscribeAll() error {
 		subs = append(subs, natsSub{ec2v1.AccountSettingsSealCapabilitySubject(d.node), handleNATSRequest(d.node, d.accountSettingsSealCapability), ""})
 	} else {
 		slog.Error("Not serving account-settings seal capability: node ID is not a single NATS subject token", "node", d.node)
+	}
+	// Per-node, no queue group, served whether or not this node enables
+	// migration: an enabled gateway needs every daemon's answer.
+	if migrationv1.ValidCapabilityNode(d.node) {
+		subs = append(subs, natsSub{migrationv1.CapabilitySubject(migrationv1.RoleDaemon, d.node), handleNATSRequest(d.node, d.migrationCapability), ""})
+	} else {
+		slog.Error("Not serving migration capability: node ID is not a single NATS subject token", "node", d.node)
 	}
 	subs = append(subs, d.featureLevelStatusSubs()...)
 
@@ -2760,6 +2784,7 @@ func (d *Daemon) startCluster() error {
 		return fmt.Errorf("failed to subscribe to NATS topics: %w", err)
 	}
 	_ = d.startMigrationCopy()
+	d.startMigrationCleanup()
 	d.startLambdaTestLink()
 
 	// Ochre vector store platform appliance + VectorService, backgrounded:
@@ -3746,10 +3771,7 @@ func (d *Daemon) setupShutdown() {
 			slog.Error("Failed to write state", "err", err)
 		}
 
-		// natsConn is nil when NATS was unreachable at startup (DDIL Scenario B).
-		if d.natsConn != nil {
-			d.natsConn.Close()
-		}
+		d.closeNATS()
 
 		if d.clusterServer != nil {
 			slog.Info("Shutting down cluster manager...")

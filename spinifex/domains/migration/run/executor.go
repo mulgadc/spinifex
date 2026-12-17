@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	ec2v1 "github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/datacopy"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -31,12 +32,18 @@ type VolumeService interface {
 
 // Exports publishes a Spinifex volume for the copy to write.
 type Exports interface {
-	// Publish exports the volume on this node and returns its NBD URI.
+	// Publish exports the volume on this node and returns its NBD URI. An
+	// error wraps ErrPublishUnusable only when the node published an export
+	// that the copy cannot use; any other error leaves the export unknown.
 	Publish(ctx context.Context, accountID, volumeID string) (nbdURI string, err error)
-	// Unpublish closes the export on nodeID and returns when that node says
-	// that it is closed.
+	// Unpublish closes the export on nodeID and returns nil only when that
+	// node says that it closed an export of the volume.
 	Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error
 }
+
+// ErrPublishUnusable marks a publish that the node completed with an export
+// that the copy cannot use, so the export is open and can be closed.
+var ErrPublishUnusable = errors.New("the node published an export that cannot be used")
 
 // VolumeQuota is the volume quota check of the EC2 CreateVolume action.
 type VolumeQuota interface {
@@ -132,6 +139,13 @@ type Executor struct {
 	// ScanEvery is how often the executor looks for work that a watch missed.
 	ScanEvery time.Duration
 
+	// Admissions admits each claim for an account that is not sealed. Nil
+	// admits nothing, so nothing is claimed.
+	Admissions accounttermination.Admitter
+	// CleanupOnly runs only the stop close of delete-requested copies. The
+	// executor claims nothing, so it needs no admission, session or client.
+	CleanupOnly bool
+
 	slotsOnce sync.Once
 	slots     chan struct{}
 	// elsewhere remembers requests whose volumes are in another zone, so a scan does not make their plan again.
@@ -187,7 +201,8 @@ func (e *Executor) Run(ctx context.Context) {
 	}
 }
 
-// Scan copies each migration that this executor can claim, one at a time.
+// Scan copies each migration that this executor can claim, one at a time,
+// and ends each delete-requested copy whose holder is gone.
 func (e *Executor) Scan(ctx context.Context) {
 	e.init()
 	all, err := e.Store.ListAllMigrations(ctx)
@@ -199,7 +214,10 @@ func (e *Executor) Scan(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if all[i].canClaim(e.now(), e.Zone) == nil {
+		switch {
+		case all[i].stopCloseDue(e.now()):
+			e.stopClose(ctx, all[i].AccountID, all[i].MigrationID)
+		case !e.CleanupOnly && all[i].canClaim(e.now(), e.Zone) == nil:
 			e.process(ctx, all[i].AccountID, all[i].MigrationID)
 		}
 	}
@@ -225,6 +243,19 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 			}
 		}
 	}
+	if e.Admissions == nil {
+		slog.WarnContext(ctx, "migration copy: no admission gate, nothing claimed", "migrationId", id)
+		return
+	}
+	// The admission covers the claim and the whole copy.
+	release, err := e.Admissions.Admit(ctx, accountID, "copy")
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.WarnContext(ctx, "migration copy: not claimed, no admission", "migrationId", id, "err", err)
+		}
+		return
+	}
+	defer release()
 	claimed, err := e.Store.UpdateMigration(ctx, accountID, id, func(m *Migration) error {
 		if err := m.canClaim(start, e.Zone); err != nil {
 			return err
@@ -601,7 +632,7 @@ func (t *task) finishFailed(cause error) {
 // target volume stays creating and a target bucket keeps its objects.
 func (t *task) finishStopped() {
 	_, err := t.write(true, false, func(cur, _ *Migration) error {
-		msg := "Stopped: delete requested"
+		msg := msgDeleteStopped
 		for _, v := range cur.Volumes {
 			if v.ExportOpen {
 				// A closed export is the proof of a drained stop. Until a node confirms it, the record stays

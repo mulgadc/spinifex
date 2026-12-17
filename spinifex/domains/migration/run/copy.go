@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -86,25 +85,49 @@ func (t *task) retain(i int, format string, args ...any) error {
 	return fmt.Errorf("volume %s is retained: %s", t.vol(i).SourceVolumeID, reason)
 }
 
-// clearExportOpen records a confirmed close. It changes only the flag of the volume, under the
-// claim, and a delete request does not stop it.
-func (t *task) clearExportOpen(i int) {
-	t.setVol(i, func(v *VolumeCopy) { v.ExportOpen = false })
-	src := t.vol(i).SourceVolumeID
-	_, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
-		if !cur.holds(t.node, t.epoch) {
-			return errLostClaim
-		}
-		for k := range cur.Volumes {
-			if cur.Volumes[k].SourceVolumeID == src {
-				cur.Volumes[k].ExportOpen = false
+// CloseRecordTimeout bounds the write that records a confirmed export close.
+// A daemon stop waits for it, so the daemon stop budget includes it.
+const CloseRecordTimeout = 10 * time.Second
+
+// clearExportOpen records the confirmed close of the holder's own export. A
+// delete request that came during the close does not stop it. A close that is
+// not recorded retains the volume with its export open.
+func (t *task) clearExportOpen(i int) error { return t.recordClose(i, t.node) }
+
+// recordClose records that node confirmed the close of the volume's export,
+// while this task holds the claim and the record names that node and target.
+func (t *task) recordClose(i int, node string) error {
+	src, target := t.vol(i).SourceVolumeID, t.vol(i).TargetVolumeID
+	err := func() error {
+		// A daemon stop must not lose a close the node confirmed.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.base), CloseRecordTimeout)
+		defer cancel()
+		t.wmu.Lock()
+		defer t.wmu.Unlock()
+		_, err := t.e.Store.UpdateMigration(ctx, t.accountID, t.id, func(cur *Migration) error {
+			if !cur.holds(t.node, t.epoch) {
+				return errLostClaim
 			}
+			for k := range cur.Volumes {
+				if v := &cur.Volumes[k]; v.SourceVolumeID == src {
+					if v.ExportNode != node || v.TargetVolumeID != target {
+						return fmt.Errorf("the record names export node %q and target %q for volume %s", v.ExportNode, v.TargetVolumeID, src)
+					}
+					v.ExportOpen, v.PublishDone = false, false
+					return nil
+				}
+			}
+			return fmt.Errorf("the record has no volume %s", src)
+		})
+		if err == nil {
+			t.setVol(i, func(v *VolumeCopy) { v.ExportOpen, v.PublishDone = false, false })
 		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errLostClaim) {
-		slog.WarnContext(t.base, "migration copy: store export close", "migrationId", t.id, "err", err)
+		return err
+	}()
+	if err != nil {
+		return t.retainOpen(i, "the close of the export was not recorded: %v", err)
 	}
+	return nil
 }
 
 // retainOpen retains a volume whose export a node did not confirm closed.
@@ -312,15 +335,23 @@ func (t *task) writeVolume(i int) error {
 	if !ok {
 		return t.retain(i, "source snapshot %s is gone from AWS; the volume cannot be rewritten", v.SourceSnapshotID)
 	}
-	if v.ExportNode != "" {
+	if v.ExportOpen && !v.PublishDone {
+		return t.retainOpen(i, "node %s gave no answer to the publish of volume %s, so the export cannot be closed safely", v.ExportNode, v.TargetVolumeID)
+	}
+	// A close that the record shows is not asked for again: a node with no
+	// export of the volume gives no proof of a close.
+	if v.ExportOpen {
 		if err := t.closeExport(v, v.ExportNode); err != nil {
 			return t.retainOpen(i, "node %s did not confirm that it closed the export: %v", v.ExportNode, err)
 		}
+		if err := t.recordClose(i, v.ExportNode); err != nil {
+			return err
+		}
 	}
 	// The flag is durable before the publish, and clears only when a node confirms the close.
-	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen = t.node, true }); err != nil {
+	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen, v.PublishDone = t.node, true, false }); err != nil {
 		// Nothing was published, so no export is open.
-		t.setVol(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen = "", false })
+		t.setVol(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen, v.PublishDone = "", false, false })
 		return err
 	}
 	if err := t.writeBlocks(i, v); err != nil {
@@ -369,11 +400,15 @@ func (t *task) targetState(v VolumeCopy) (state string, tagged bool, err error) 
 func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 	uri, err := t.e.Exports.Publish(t.ctx, t.accountID, v.TargetVolumeID)
 	if err != nil {
-		if uerr := t.closeExport(v, t.node); uerr != nil {
-			return t.retainOpen(i, "publish outcome unknown and the export is not confirmed closed: %v", err)
+		if !errors.Is(err, ErrPublishUnusable) {
+			// A failed or pending publish can still leave an export that opens after any close.
+			return t.retainOpen(i, "node %s did not complete the publish, so the export may still open: %v", t.node, err)
 		}
-		t.clearExportOpen(i)
-		return fmt.Errorf("publish Spinifex volume %s: %w", v.TargetVolumeID, err)
+		t.setVol(i, func(v *VolumeCopy) { v.PublishDone = true })
+		if uerr := t.closeExport(v, t.node); uerr != nil {
+			return t.retainOpen(i, "the publish failed and the export is not confirmed closed: %v", err)
+		}
+		return errors.Join(fmt.Errorf("publish Spinifex volume %s: %w", v.TargetVolumeID, err), t.clearExportOpen(i))
 	}
 	closed := false
 	defer func() {
@@ -384,8 +419,11 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 			err = errors.Join(err, t.retainOpen(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
 			return
 		}
-		t.clearExportOpen(i)
+		err = errors.Join(err, t.clearExportOpen(i))
 	}()
+	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.PublishDone = true }); err != nil {
+		return fmt.Errorf("record the publish of volume %s: %w", v.TargetVolumeID, err)
+	}
 	conn, err := t.e.Dial(t.ctx, uri)
 	if err != nil {
 		return fmt.Errorf("open Spinifex volume %s: %w", v.TargetVolumeID, err)
@@ -423,8 +461,7 @@ func (t *task) writeBlocks(i int, v VolumeCopy) (err error) {
 		return errors.Join(err, t.retainOpen(i, "node %s did not confirm that it closed the export: %v", t.node, uerr))
 	}
 	closed = true
-	t.clearExportOpen(i)
-	return err
+	return errors.Join(err, t.clearExportOpen(i))
 }
 
 // guardedBlocks stops a block write that the guard refuses.

@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	accountteardown "github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	"github.com/mulgadc/spinifex/spinifex/operator/cli"
 	"github.com/stretchr/testify/assert"
@@ -98,6 +99,30 @@ func TestPrintTeardownPlanSaysWhenTheAccountIsEmpty(t *testing.T) {
 	})
 
 	assert.Contains(t, output, "holds no resources")
+}
+
+// The participants answer outside the stages, so their known counts and the
+// classes they could not count print even when every stage is empty.
+func TestPrintTeardownPlanShowsTheParticipantsWhenTheStagesAreEmpty(t *testing.T) {
+	output := captureOutput(t, func() {
+		cli.PrintTeardownPlan(&accountteardown.Result{
+			AccountID:   "000000000042",
+			AccountName: "tenant@example.com",
+			Stages:      []accountteardown.StageResult{{Stage: accountteardown.StageCompute, Elapsed: "0s"}},
+			Participants: []accountteardown.ParticipantResult{
+				{Participant: "migration", Classes: []accountlifecyclev1.ClassReport{
+					{Class: "connection", Status: accountlifecyclev1.StatusClean},
+					{Class: "migration", Status: accountlifecyclev1.StatusPresent, Remaining: 3},
+					{Class: "artifact", Status: accountlifecyclev1.StatusIncomplete, Reasons: []string{accountlifecyclev1.ReasonScanRequired}},
+				}},
+				{Participant: "other", Reason: "inventory-unanswered"},
+			},
+		})
+	})
+
+	assert.Contains(t, output, "holds no resources in any stage")
+	assert.Contains(t, output, "migration: connection 0, migration 3, artifact incomplete (scan-required, 0 known)")
+	assert.Contains(t, output, "other: unknown (inventory-unanswered)")
 }
 
 // A stuck resource is the most valuable thing a teardown reports: each one is a

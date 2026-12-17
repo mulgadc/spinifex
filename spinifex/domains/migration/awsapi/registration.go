@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -46,6 +48,9 @@ type Deps struct {
 	// ConnectTemplateURL is the https URL of the hosted template. Empty means
 	// no quick-create link.
 	ConnectTemplateURL string
+	// Ready refuses the action unless every configured gateway and daemon
+	// proves it can take migration work now. Nil refuses every request.
+	Ready func(ctx context.Context, action string) error
 }
 
 type handler func(ctx context.Context, d Deps, accountID string, body []byte) (any, error)
@@ -110,6 +115,12 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 	if err := inv.Authorize(ServiceName, action, []string{resource}, nil); err != nil {
 		return err
 	}
+	if d.Ready == nil {
+		return awserrors.Errorf(awserrors.ErrorServiceUnavailable, "AWS migration is not available on this gateway")
+	}
+	if err := d.Ready(r.Context(), action); err != nil {
+		return err
+	}
 	out, err := h(withActor(r.Context(), inv.Actor), d, inv.AccountID, body)
 	if err != nil {
 		return toAWSError(r.Context(), action, err)
@@ -127,6 +138,12 @@ func toAWSError(ctx context.Context, action string, err error) error {
 		return awserrors.Errorf(awserrors.ErrorValidationException, "%s", awsErr.Error())
 	}
 	switch {
+	case errors.Is(err, accounttermination.ErrSealed):
+		return awserrors.Errorf(awserrors.ErrorValidationException, "The account is being closed.")
+	case errors.Is(err, accounttermination.ErrUnknown):
+		slog.WarnContext(ctx, "spinifex-migration action refused: account seal state unknown", "action", action, "err", err)
+		return awserrors.WithRetryAfter(awserrors.Errorf(awserrors.ErrorServiceUnavailable,
+			"The account state could not be confirmed. Try again later."), 5*time.Second)
 	case errors.Is(err, run.ErrNotFound):
 		return awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The job does not exist.")
 	case errors.Is(err, run.ErrRefused):

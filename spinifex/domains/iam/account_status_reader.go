@@ -14,6 +14,7 @@ import (
 // override seal both use to check their TERMINATING precondition.
 type AccountStatusReader struct {
 	accounts *kvstore.Bucket // AttachOnly: never creates the bucket
+	js       jetstream.JetStream
 }
 
 // NewAccountStatusReader attaches to the existing spinifex-accounts bucket.
@@ -26,6 +27,7 @@ func NewAccountStatusReader(js jetstream.JetStream) *AccountStatusReader {
 			Missing:    "account status reader: nil jetstream client",
 			AttachOnly: true,
 		}),
+		js: js,
 	}
 }
 
@@ -74,4 +76,29 @@ func (r *AccountStatusReader) status(ctx context.Context, accountID string) (sta
 		return "", false, err
 	}
 	return record.Status, true, nil
+}
+
+// AccountTermination reads the account's status and the deletion that owns it
+// at the stream leader, so a caller matching an operation never acts on a
+// lagging replica. A missing record is an empty status with no operation.
+func (r *AccountStatusReader) AccountTermination(ctx context.Context, accountID string) (string, *TerminationOp, error) {
+	if _, err := r.accounts.KV(ctx); err != nil {
+		return "", nil, err
+	}
+	msg, err := kvstore.LeaderMsgGet(ctx, r.js, "KV_"+KVBucketAccounts,
+		kvstore.MsgGetRequest{LastFor: "$KV." + KVBucketAccounts + "." + accountID})
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if op := msg.Header.Get("KV-Operation"); op == "DEL" || op == "PURGE" {
+		return "", nil, nil
+	}
+	var record Account
+	if err := json.Unmarshal(msg.Data, &record); err != nil {
+		return "", nil, err
+	}
+	return record.Status, record.TerminationOp, nil
 }

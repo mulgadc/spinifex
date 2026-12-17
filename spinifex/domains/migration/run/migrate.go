@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/nats-io/nats.go/jetstream"
@@ -68,6 +69,11 @@ func (s *Service) localZones(ctx context.Context, lc localCredentials) ([]string
 // StartMigration records the copy obligation and returns. The daemon executor
 // copies the data, and the apply watcher then applies the project.
 func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID, clientToken string) (string, error) {
+	release, err := s.admit(ctx, p.AccountID, "start-migration")
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	a, err := s.Store.GetAdmission(ctx, p.AccountID, assessmentID)
 	if errors.Is(err, ErrNotFound) {
 		return "", refused("assessment %s has no admission record, for example because it was made before this release; run a new assessment", assessmentID)
@@ -172,6 +178,16 @@ func (s *Service) take(accountID, id, token string) (localCredentials, bool) {
 // RetryMigration runs the plan and the apply of a failed migration again in its
 // project directory and state, with the data it already copied.
 func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID string) error {
+	release, err := s.admit(ctx, p.AccountID, "retry-migration")
+	if err != nil {
+		return err
+	}
+	running := false
+	defer func() {
+		if !running {
+			release()
+		}
+	}()
 	m, err := s.Store.GetMigration(ctx, p.AccountID, migrationID)
 	if err != nil {
 		return err
@@ -206,13 +222,22 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 	if err != nil {
 		return err
 	}
-	go s.prepareApply(cur, results, lc)
+	running = true
+	go s.prepareApply(cur, results, lc, release)
 	return nil
 }
 
-// prepareApply loads the assessment and makes the project, off the request, and applies.
-func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc localCredentials) {
-	ctx := s.background()
+// prepareApply loads the assessment and makes the project, off the request,
+// and applies. The apply takes over the request's admission.
+func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc localCredentials, release accounttermination.Release) {
+	handed := false
+	defer func() {
+		if !handed {
+			release()
+		}
+	}()
+	ctx, untrack := s.track(s.background(), m.AccountID)
+	defer untrack()
 	a, err := s.Store.GetAssessment(ctx, m.AccountID, m.AssessmentID)
 	if err == nil && (a.Map == nil || a.Summary == nil) {
 		err = fmt.Errorf("assessment %s is not complete", m.AssessmentID)
@@ -221,11 +246,15 @@ func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc lo
 	if err == nil {
 		proj, err = s.generate(a, m.AccountID, m.MigrationID)
 	}
+	if err == nil {
+		err = context.Cause(ctx)
+	}
 	if err != nil {
-		s.failMigration(ctx, m.AccountID, m.MigrationID, err.Error())
+		s.failMigration(context.WithoutCancel(ctx), m.AccountID, m.MigrationID, stoppedMessage(ctx, err))
 		return
 	}
-	s.runApply(m, a, proj, results, lc)
+	handed = true
+	s.runApply(m, a, proj, results, lc, release)
 }
 
 // applyHere refuses a retry on a gateway that does not hold the OpenTofu
@@ -307,15 +336,28 @@ func (r *applyRun) flush(ctx context.Context, final func(cur *Migration)) error 
 	return err
 }
 
-// runApply applies a project and writes its end.
-func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials) {
+// runApply applies a project, writes its end and then releases the admission,
+// before a drain sees the apply end. The admission stays held while a process
+// that OpenTofu started may still run.
+func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, results generate.CopyResults, lc localCredentials, release accounttermination.Release) {
 	base, ok := s.beginApply()
 	if !ok {
 		s.failMigration(s.background(), m.AccountID, m.MigrationID, "The gateway is stopping. Retry the migration.")
+		release()
 		return
 	}
 	defer s.applies.Done()
-	ctx, cancel := context.WithTimeout(base, 12*time.Hour)
+	joined := true
+	defer func() {
+		if joined {
+			release()
+			return
+		}
+		slog.Error("migration apply left a process running; its admission stays held", "migrationId", m.MigrationID)
+	}()
+	tracked, untrack := s.track(base, m.AccountID)
+	defer untrack()
+	ctx, cancel := context.WithTimeout(tracked, 12*time.Hour)
 	defer cancel()
 	r := &applyRun{s: s, m: m.clone()}
 	stop := make(chan struct{})
@@ -345,10 +387,7 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 	werr := r.flush(context.WithoutCancel(ctx), func(cur *Migration) {
 		cur.FinishedAt = now
 		if err != nil {
-			cur.Status, cur.StatusMessage = StatusFailed, err.Error()
-			if errors.Is(context.Cause(ctx), errGatewayStop) {
-				cur.StatusMessage = "The gateway stopped during apply. Retry the migration."
-			}
+			cur.Status, cur.StatusMessage = StatusFailed, stoppedMessage(ctx, err)
 			return
 		}
 		cur.Status, cur.Phase, cur.Progress, cur.StatusMessage = StatusSucceeded, PhaseComplete, 100, "Migration complete"
@@ -356,6 +395,7 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 	if werr != nil {
 		slog.ErrorContext(ctx, "store migration end", "migrationId", m.MigrationID, "err", werr)
 	}
+	joined = !errors.Is(err, ErrWorkersRemain)
 }
 
 // failMigration ends a record in failed with a message.
@@ -380,7 +420,7 @@ func (s *Service) RunApplyWatcher(ctx context.Context) {
 	defer func() { _ = w.Stop() }()
 	s.mu.Lock()
 	if s.results == nil {
-		s.results = &resultsWriter{store: s.Store, now: s.now, interval: cmp.Or(s.resultsEvery, resultsEvery), ctx: ctx, jobs: map[string]*resultsJob{}}
+		s.results = &resultsWriter{store: s.Store, admit: s.admit, now: s.now, interval: cmp.Or(s.resultsEvery, resultsEvery), ctx: ctx, jobs: map[string]*resultsJob{}}
 	}
 	s.mu.Unlock()
 	s.scanApplies(ctx, true)
@@ -419,7 +459,13 @@ func (s *Service) scanApplies(ctx context.Context, atStart bool) {
 // followRecord writes the status of a record revision when the stored status
 // is older, and notes a results snapshot when this gateway applies the migration.
 func (s *Service) followRecord(ctx context.Context, m *Migration, rev uint64) {
+	release, err := s.admit(ctx, m.AccountID, "sync-status")
+	if err != nil {
+		slog.WarnContext(ctx, "migration status not synced: no admission", "migrationId", m.MigrationID, "err", err)
+		return
+	}
 	st, err := s.Store.syncStatus(ctx, m, rev)
+	release()
 	if err != nil {
 		slog.WarnContext(ctx, "store migration status", "migrationId", m.MigrationID, "err", err)
 		return
@@ -437,14 +483,32 @@ func (s *Service) dispatchApply(ctx context.Context, m Migration, atStart bool) 
 	}
 	switch {
 	case atStart && (m.Phase == PhasePlan || m.Phase == PhaseApply):
+		release, err := s.admit(ctx, m.AccountID, "end-lost-apply")
+		if err != nil {
+			slog.WarnContext(ctx, "lost migration apply not ended: no admission", "migrationId", m.MigrationID, "err", err)
+			return
+		}
+		defer release()
 		s.failMigration(ctx, m.AccountID, m.MigrationID, "The gateway restarted during apply. Retry the migration.")
 	case m.CopyState == CopyCopied && m.Phase == PhaseCopy:
 		s.startApply(ctx, m)
 	}
 }
 
-// startApply takes the copy to the apply once, with a compare-and-swap on the phase.
+// startApply takes the copy to the apply once, with a compare-and-swap on the
+// phase. Its admission covers the claim and the whole apply.
 func (s *Service) startApply(ctx context.Context, m Migration) {
+	release, err := s.admit(ctx, m.AccountID, "apply")
+	if err != nil {
+		slog.WarnContext(ctx, "migration apply not started: no admission", "migrationId", m.MigrationID, "err", err)
+		return
+	}
+	running := false
+	defer func() {
+		if !running {
+			release()
+		}
+	}()
 	cur, err := s.Store.UpdateMigration(ctx, m.AccountID, m.MigrationID, func(cur *Migration) error {
 		if cur.ApplyNode != s.NodeID || cur.Status != StatusRunning || cur.Phase != PhaseCopy || cur.CopyState != CopyCopied {
 			return errNotClaimable
@@ -475,7 +539,8 @@ func (s *Service) startApply(ctx context.Context, m Migration) {
 		s.failMigration(ctx, cur.AccountID, cur.MigrationID, err.Error())
 		return
 	}
-	go s.runApply(cur, a, proj, *cur.CopyResults, lc)
+	running = true
+	go s.runApply(cur, a, proj, *cur.CopyResults, lc, release)
 }
 
 // apply writes the project with the copy results and runs OpenTofu as the
@@ -508,7 +573,7 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	if err := s.Store.PutProject(ctx, m.AccountID, m.MigrationID, proj.Files); err != nil {
 		return err
 	}
-	plugins := filepath.Join(s.Config.WorkDir, "plugins")
+	plugins := filepath.Join(s.Config.WorkDir, pluginDir)
 	if err := os.MkdirAll(plugins, 0o700); err != nil {
 		return fmt.Errorf("plugin cache: %w", err)
 	}

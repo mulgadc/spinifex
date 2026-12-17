@@ -1,4 +1,4 @@
-# spinifex-unit-version: 6
+# spinifex-unit-version: 7
 [Unit]
 Description=Spinifex Daemon (VM Orchestration)
 PartOf=spinifex.target
@@ -21,7 +21,7 @@ Restart=on-failure
 RestartSec=5
 # KillMode=process: guest QEMU survives daemon restart; the new daemon reattaches (DDIL)
 KillMode=process
-TimeoutStopSec=15
+TimeoutStopSec=90
 # RG-4: infra tier — reaped only after every guest
 OOMScoreAdjust=-500
 # Guest QEMU shares this cgroup: the ceiling tracks the slice budget, not daemon overhead

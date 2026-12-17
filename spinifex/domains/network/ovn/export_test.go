@@ -2,6 +2,7 @@ package ovn
 
 import (
 	"context"
+	"slices"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 )
@@ -21,5 +22,101 @@ func DeleteAddressSet(ctx context.Context, t interface{ Fatalf(string, ...any) }
 	}
 	if err != nil {
 		t.Fatalf("delete address set %s: %v", name, err)
+	}
+}
+
+// NLBState is every load balancer row, group and switch attachment of a
+// Northbound database, for tests.
+type NLBState struct {
+	Rows     map[string]nbdb.LoadBalancer
+	Groups   map[string]nbdb.LoadBalancerGroup
+	Switches map[string][]string // switch name to the names of its groups
+	Routers  map[string][]string // router name to the names of its groups
+}
+
+// ReadNLBState reads the load balancer tables as named rows.
+func ReadNLBState(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient) NLBState {
+	var rows []nbdb.LoadBalancer
+	var groups []nbdb.LoadBalancerGroup
+	var switches []nbdb.LogicalSwitch
+	for _, list := range []any{&rows, &groups, &switches} {
+		if err := c.client.List(ctx, list); err != nil {
+			t.Fatalf("list: %v", err)
+		}
+	}
+	st := NLBState{
+		Rows:     map[string]nbdb.LoadBalancer{},
+		Groups:   map[string]nbdb.LoadBalancerGroup{},
+		Switches: map[string][]string{},
+		Routers:  map[string][]string{},
+	}
+	names := map[string]string{}
+	for _, g := range groups {
+		names[g.UUID] = g.Name
+	}
+	for _, g := range groups {
+		lbNames := make([]string, 0, len(g.LoadBalancer))
+		for _, u := range g.LoadBalancer {
+			for _, r := range rows {
+				if r.UUID == u {
+					lbNames = append(lbNames, r.Name)
+				}
+			}
+		}
+		slices.Sort(lbNames)
+		g.LoadBalancer = lbNames
+		st.Groups[g.Name] = g
+	}
+	for _, r := range rows {
+		r.UUID = ""
+		st.Rows[r.Name] = r
+	}
+	for _, s := range switches {
+		var gn []string
+		for _, u := range s.LoadBalancerGroup {
+			gn = append(gn, names[u])
+		}
+		slices.Sort(gn)
+		st.Switches[s.Name] = gn
+	}
+	var routers []nbdb.LogicalRouter
+	if err := c.client.List(ctx, &routers); err != nil {
+		t.Fatalf("list routers: %v", err)
+	}
+	for _, r := range routers {
+		var gn []string
+		for _, u := range r.LoadBalancerGroup {
+			gn = append(gn, names[u])
+		}
+		st.Routers[r.Name] = gn
+	}
+	return st
+}
+
+// InsertLoadBalancer writes a bare load balancer row, as another writer would.
+func InsertLoadBalancer(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, lb nbdb.LoadBalancer) {
+	lb.UUID = "lb_test"
+	ops, err := c.client.Create(&lb)
+	if err == nil {
+		err = c.transactOps(ctx, ops)
+	}
+	if err != nil {
+		t.Fatalf("insert load balancer %s: %v", lb.Name, err)
+	}
+}
+
+// ReplaceLoadBalancer rewrites the external IDs of the row of lb's name.
+func ReplaceLoadBalancer(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, lb nbdb.LoadBalancer) {
+	var cur []nbdb.LoadBalancer
+	if err := c.client.WhereCache(func(r *nbdb.LoadBalancer) bool { return r.Name == lb.Name }).List(ctx, &cur); err != nil || len(cur) != 1 {
+		t.Fatalf("find load balancer %s: %v", lb.Name, err)
+	}
+	lb.UUID = cur[0].UUID
+	ops, err := c.client.Where(&lb).Update(&lb, &lb.ExternalIDs)
+	if err == nil {
+		err = c.transactOps(ctx, ops)
+	}
+	if err != nil {
+		t.Fatalf("replace load balancer %s: %v", lb.Name, err)
 	}
 }

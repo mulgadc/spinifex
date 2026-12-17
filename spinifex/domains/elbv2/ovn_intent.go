@@ -179,7 +179,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 					Port:          int(l.Port),
 					TargetGroupID: tg.TargetGroupID,
 					Stickiness:    sticky,
-					Backends: slices.Clone(backends),
+					Backends:      slices.Clone(backends),
 					HealthCheck: networkv1.NLBHealthCheck{
 						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path,
 						IntervalSeconds: int(hc.IntervalSeconds), TimeoutSeconds: int(hc.TimeoutSeconds),

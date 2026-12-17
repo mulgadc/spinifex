@@ -36,15 +36,30 @@ type GWLBEndpointIntent struct {
 	Available bool
 }
 
+// GWLBRetiringIntent is a deleting endpoint whose child port this pass must
+// remove and then confirm gone, so its interface and VLAN can be released.
+type GWLBRetiringIntent struct {
+	EndpointID string
+	AccountID  string
+	VPCID      string
+	SubnetID   string
+	ENIID      string
+}
+
 // loadGWLBEndpoints binds each endpoint whose connection the provider has
 // accepted, through EC2's projection. The interface must carry the
 // connection's attachment, so a reused interface or tag cannot carry another
 // connection's traffic.
-func loadGWLBEndpoints(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, subnets map[string]topology.SubnetSpec,
-	trunks map[string]TrunkIntent, out map[string]GWLBEndpointIntent, skips *skipLog) error {
+func loadGWLBEndpoints(ctx context.Context, js jetstream.JetStream, localVPCs map[string]struct{}, intent *IntentState, skips *skipLog) error {
 	read, err := ec2projection.LoadGWLBEndpoints(ctx, js)
 	if err != nil {
 		return err
+	}
+	subnets, trunks, out := intent.Subnets, intent.Trunks, intent.GWLBEndpoints
+	for _, r := range read.Retiring {
+		if !foreign(localVPCs, r.VPCID) {
+			intent.GWLBRetiring = append(intent.GWLBRetiring, GWLBRetiringIntent(r))
+		}
 	}
 	for _, key := range read.Undecodable {
 		skips.add(key)
@@ -77,4 +92,3 @@ func loadGWLBEndpoints(ctx context.Context, js jetstream.JetStream, localVPCs ma
 	}
 	return nil
 }
-

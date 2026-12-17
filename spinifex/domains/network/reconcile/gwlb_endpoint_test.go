@@ -188,10 +188,9 @@ func gwlbKV(t *testing.T, edit func(*ec2vpcendpoint.EndpointRecord, *svc.Connect
 		kvstore.AccountKey(testAcct, "eni-e"): mustJSON(t, eni),
 	})
 	subnets := map[string]topology.SubnetSpec{"subnet-a": {SubnetID: "subnet-a"}, "subnet-b": {SubnetID: "subnet-b"}}
-	intent := IntentState{Trunks: map[string]TrunkIntent{}, GWLBEndpoints: map[string]GWLBEndpointIntent{}}
+	intent := IntentState{Subnets: subnets, Trunks: map[string]TrunkIntent{}, GWLBEndpoints: map[string]GWLBEndpointIntent{}}
 	var skips skipLog
-	if err := loadGWLBEndpoints(context.Background(), js, map[string]struct{}{"vpc-a": {}}, subnets,
-		intent.Trunks, intent.GWLBEndpoints, &skips); err != nil {
+	if err := loadGWLBEndpoints(context.Background(), js, map[string]struct{}{"vpc-a": {}}, &intent, &skips); err != nil {
 		t.Fatalf("loadGWLBEndpoints: %v", err)
 	}
 	intent.TopologyIncomplete = skips.err()
@@ -279,5 +278,61 @@ func TestApplyEndpointRoutes_EdgeTableMatchesTheGatewayPort(t *testing.T) {
 	if len(reroutes) != 1 || reroutes[0].Match != `inport == "gw-vpc-a" && ip4.dst == 10.0.1.0/24` ||
 		!slices.Equal(reroutes[0].Nexthops, []string{"10.0.2.20"}) {
 		t.Errorf("reroutes = %+v", reroutes)
+	}
+}
+
+// A deleting endpoint is retiring until network confirms its port is gone.
+func TestLoadGWLBEndpoints_Retiring(t *testing.T) {
+	t.Parallel()
+	intent := gwlbKV(t, func(r *ec2vpcendpoint.EndpointRecord, _ *svc.ConnectionRecord, _ *ec2vpc.ENIRecord) {
+		r.State = ec2vpcendpoint.StateDeleting
+	})
+	want := []GWLBRetiringIntent{{EndpointID: "vpce-1", AccountID: testAcct, VPCID: "vpc-a", SubnetID: "subnet-b", ENIID: "eni-e"}}
+	if !slices.Equal(intent.GWLBRetiring, want) {
+		t.Fatalf("retiring = %+v, want %+v", intent.GWLBRetiring, want)
+	}
+	released := gwlbKV(t, func(r *ec2vpcendpoint.EndpointRecord, _ *svc.ConnectionRecord, _ *ec2vpc.ENIRecord) {
+		r.State, r.PortReleased = ec2vpcendpoint.StateDeleting, true
+	})
+	if len(released.GWLBRetiring) != 0 {
+		t.Fatalf("a released endpoint is still retiring: %+v", released.GWLBRetiring)
+	}
+}
+
+// The reconciler confirms a deleting endpoint's port gone only after its
+// delete succeeds; a failed delete leaves the ENI and VLAN held.
+func TestApplyGWLBPorts_ConfirmsARetiredPortOnlyOnceGone(t *testing.T) {
+	t.Parallel()
+	rec, m := newTestReconciler(t)
+	ctx := context.Background()
+	if err := rec.Reconcile(ctx, gwlbIntent(t, true)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var marked []string
+	rec.markGWLBPortReleased = func(_ context.Context, acct, id string) error {
+		marked = append(marked, acct+"/"+id)
+		return nil
+	}
+	retiring := gwlbIntent(t, true)
+	retiring.GWLBEndpoints, retiring.Trunks = map[string]GWLBEndpointIntent{}, map[string]TrunkIntent{}
+	retiring.GWLBRetiring = []GWLBRetiringIntent{{EndpointID: "vpce-1", AccountID: testAcct, VPCID: "vpc-a", SubnetID: "subnet-b", ENIID: "eni-e"}}
+
+	m.DeleteLogicalSwitchPortErr = errors.New("injected delete failure")
+	if err := rec.Reconcile(ctx, retiring); err == nil {
+		t.Fatalf("Reconcile with a failing delete: no error")
+	}
+	if len(marked) != 0 {
+		t.Fatalf("marked %v while the child port remains", marked)
+	}
+
+	m.DeleteLogicalSwitchPortErr = nil
+	if err := rec.Reconcile(ctx, retiring); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if _, ok := gwlbLSPs(t, m)["port-eni-e"]; ok {
+		t.Fatalf("child port still present")
+	}
+	if !slices.Equal(marked, []string{testAcct + "/vpce-1"}) {
+		t.Fatalf("marked = %v", marked)
 	}
 }

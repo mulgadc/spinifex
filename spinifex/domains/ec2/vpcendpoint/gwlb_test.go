@@ -381,9 +381,16 @@ func (g *gwlbFixture) hasInterface(eni string) bool {
 	return ok
 }
 
-// A deleted endpoint keeps its interface for the grace, so the reconciler
-// removes the child port first; then the interface, the connection with its
-// VLAN, and the record go.
+func (g *gwlbFixture) releasePort(t *testing.T, id string) {
+	t.Helper()
+	kv, err := g.js.KeyValue(t.Context(), KVBucketVpcEndpoints)
+	require.NoError(t, err)
+	require.NoError(t, MarkPortReleased(t.Context(), kv, testAccount, id))
+}
+
+// A deleted endpoint keeps its interface and VLAN until the grace has passed
+// and network confirms its child port is gone, however long that takes; then
+// the interface, the connection with its VLAN, and the record go.
 func TestGWLBEndpoint_ReaperFinishesDelete(t *testing.T) {
 	g := newGWLBFixture(t, false)
 	e := g.createGWLB(t, g.input(subnetA))
@@ -396,7 +403,12 @@ func TestGWLBEndpoint_ReaperFinishesDelete(t *testing.T) {
 	assert.True(t, g.hasInterface(eni), "the interface outlives the delete for the grace")
 	assert.Equal(t, "deleting", aws.StringValue(g.describe(t, id).State))
 
-	g.clock.advance(time.Second)
+	g.clock.advance(time.Hour)
+	assert.Zero(t, g.reap(t), "the child port is not confirmed gone")
+	assert.True(t, g.hasInterface(eni))
+	require.NotNil(t, g.connection(t, id), "the connection holds the VLAN")
+
+	g.releasePort(t, id)
 	assert.Equal(t, 1, g.reap(t))
 	assert.False(t, g.hasInterface(eni))
 	assert.Nil(t, g.connection(t, id))
@@ -418,6 +430,7 @@ func TestGWLBEndpoint_ReaperKeepsAReusedInterface(t *testing.T) {
 	g.enis.mu.Unlock()
 	assert.Empty(t, g.del(t, id).Unsuccessful)
 	g.clock.advance(gwlbDeleteGrace)
+	g.releasePort(t, id)
 	g.reap(t)
 	assert.True(t, g.hasInterface(eni))
 }

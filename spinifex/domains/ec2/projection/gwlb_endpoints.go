@@ -47,6 +47,17 @@ type GWLBEndpoints struct {
 	Undecodable []string
 	// Unbound names endpoints whose interface does not carry the connection.
 	Unbound []string
+	// Retiring are deleting endpoints whose child port is not yet confirmed gone.
+	Retiring []GWLBRetiring
+}
+
+// GWLBRetiring is a deleting endpoint that still holds its interface.
+type GWLBRetiring struct {
+	EndpointID string
+	AccountID  string
+	VPCID      string
+	SubnetID   string
+	ENIID      string
 }
 
 // LoadGWLBEndpoints reads every gateway load balancer endpoint whose
@@ -91,7 +102,15 @@ func LoadGWLBEndpoints(ctx context.Context, js jetstream.JetStream) (GWLBEndpoin
 			}
 			continue
 		}
-		if rec.Type != ec2vpcendpoint.TypeGatewayLoadBalancer || rec.State != ec2vpcendpoint.StateAvailable || rec.NetworkInterfaceID == "" {
+		if rec.Type != ec2vpcendpoint.TypeGatewayLoadBalancer || rec.NetworkInterfaceID == "" {
+			continue
+		}
+		if rec.State == ec2vpcendpoint.StateDeleting && !rec.PortReleased {
+			out.Retiring = append(out.Retiring, GWLBRetiring{
+				EndpointID: rec.ID, AccountID: rec.AccountID, VPCID: rec.VpcID, SubnetID: rec.SubnetID, ENIID: rec.NetworkInterfaceID,
+			})
+		}
+		if rec.State != ec2vpcendpoint.StateAvailable {
 			continue
 		}
 		var conn svc.ConnectionRecord
@@ -141,9 +160,10 @@ func readRecord(ctx context.Context, kv jetstream.KeyValue, key string, v any, u
 	if err != nil {
 		return false, fmt.Errorf("read %s: %w", key, err)
 	}
-	if err := json.Unmarshal(entry.Value(), v); err != nil {
+	// A record that does not decode is reported, not failed.
+	if json.Unmarshal(entry.Value(), v) != nil {
 		*undecodable = append(*undecodable, key)
-		return false, nil
+		return false, nil //nolint:nilerr // reported in undecodable
 	}
 	return true, nil
 }

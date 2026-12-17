@@ -71,6 +71,9 @@ type EndpointRecord struct {
 	// PrincipalARN is the IAM principal that made the endpoint.
 	PrincipalARN string    `json:"principal_arn,omitempty"`
 	DeletingAt   time.Time `json:"deleting_at,omitzero"`
+	// PortReleased is set by network once the child port of a deleting
+	// gateway load balancer endpoint is gone; only then may its ENI and VLAN go.
+	PortReleased bool `json:"port_released,omitempty"`
 }
 
 // claim is the value of an rtb.<table>.<service> key: the one endpoint whose

@@ -45,6 +45,8 @@ type IntentState struct {
 	// the node trunks they bind to, by load balancer ID.
 	GWLBEndpoints map[string]GWLBEndpointIntent
 	Trunks        map[string]TrunkIntent
+	// GWLBRetiring are deleting endpoints whose child port must be confirmed gone.
+	GWLBRetiring []GWLBRetiringIntent
 	// IdlePorts maps a public-IP guest LSP to its instance when that instance is
 	// stopped or terminated. Its port has no tap, so the datapath probe skips it.
 	IdlePorts map[string]string
@@ -146,7 +148,7 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 		return IntentState{}, err
 	}
 	loadIdlePorts(ctx, js, intent, portInstances)
-	if err := loadGWLBEndpoints(ctx, js, localVPCs, intent.Subnets, intent.Trunks, intent.GWLBEndpoints, skips); err != nil {
+	if err := loadGWLBEndpoints(ctx, js, localVPCs, &intent, skips); err != nil {
 		return IntentState{}, err
 	}
 	routeTables, err := loadRouteTables(ctx, js, localVPCs, skips)

@@ -12,8 +12,8 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 )
 
-// gwlbDeleteGrace keeps a deleted endpoint's interface, and so its address,
-// until the reconciler has removed the child port that uses them.
+// gwlbDeleteGrace keeps a deleted endpoint's interface for the node to stop
+// serving it; the reaper also waits for network to confirm the child port is gone.
 const gwlbDeleteGrace = claimGrace
 
 // GWLBReapInterval is how often the cluster leader finishes endpoint work.
@@ -45,7 +45,7 @@ func (s *ServiceImpl) ReapGatewayLoadBalancerEndpoints(ctx context.Context) (int
 		}
 		var done bool
 		switch {
-		case rec.State == StateDeleting && s.now().Sub(rec.DeletingAt) >= gwlbDeleteGrace:
+		case rec.State == StateDeleting && s.now().Sub(rec.DeletingAt) >= gwlbDeleteGrace && (rec.NetworkInterfaceID == "" || rec.PortReleased):
 			done, err = s.finishGWLBDelete(ctx, rec, rev)
 		case rec.State == StateAvailable && s.now().Sub(rec.CreatedAt) >= claimGrace:
 			done, err = s.finishGWLBCreate(ctx, rec)

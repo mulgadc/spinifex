@@ -173,6 +173,9 @@ type Config struct {
 	// MarkPeeringCleaned reports that a deleted connection's rows are gone.
 	// Optional: nil leaves the cleanup obligation recorded.
 	MarkPeeringCleaned func(ctx context.Context, pcxID string) error
+	// MarkGWLBPortReleased reports that a deleting endpoint's child port is
+	// gone. Optional: nil leaves the endpoint's ENI and VLAN held.
+	MarkGWLBPortReleased func(ctx context.Context, accountID, endpointID string) error
 	// TransitGateways reports Transit Gateway realization. Optional: the zero
 	// value changes no record and lets every link deliver.
 	TransitGateways TransitGatewayHooks
@@ -201,12 +204,13 @@ type reconciler struct {
 	datapathIP   policy.DatapathResolver
 	bindGateway  func(ctx context.Context, externalIP, vpcID string) error
 
-	peeringRoutes      policy.PeeringRouteManager
-	flowsBarrier       func() error
-	markPeeringActive  func(ctx context.Context, pcxID string, generation int64) error
-	markPeeringCleaned func(ctx context.Context, pcxID string) error
-	tgwHooks           TransitGatewayHooks
-	nlb                *NLBStage
+	peeringRoutes        policy.PeeringRouteManager
+	flowsBarrier         func() error
+	markPeeringActive    func(ctx context.Context, pcxID string, generation int64) error
+	markPeeringCleaned   func(ctx context.Context, pcxID string) error
+	markGWLBPortReleased func(ctx context.Context, accountID, endpointID string) error
+	tgwHooks             TransitGatewayHooks
+	nlb                  *NLBStage
 
 	// Guest ports that burned their convergence deadline, so a port whose guest
 	// is gone stops paying the full nudge sequence every cycle.
@@ -285,12 +289,13 @@ func New(cfg Config) (Reconciler, error) {
 		datapathIP:   datapathIP,
 		bindGateway:  cfg.BindGatewayVPC,
 
-		peeringRoutes:      peeringRoutes,
-		flowsBarrier:       cfg.FlowsBarrier,
-		markPeeringActive:  cfg.MarkPeeringActive,
-		markPeeringCleaned: cfg.MarkPeeringCleaned,
-		tgwHooks:           cfg.TransitGateways,
-		nlb:                cfg.NLB,
+		peeringRoutes:        peeringRoutes,
+		flowsBarrier:         cfg.FlowsBarrier,
+		markPeeringActive:    cfg.MarkPeeringActive,
+		markPeeringCleaned:   cfg.MarkPeeringCleaned,
+		markGWLBPortReleased: cfg.MarkGWLBPortReleased,
+		tgwHooks:             cfg.TransitGateways,
+		nlb:                  cfg.NLB,
 	}, nil
 }
 

@@ -105,6 +105,7 @@ func (r *reconciler) applyGWLBPorts(ctx context.Context, intent IntentState, act
 	stale := slices.SortedFunc(maps.Keys(have), func(a, b string) int {
 		return -compareTrunkFirst(have[a], have[b], a, b)
 	})
+	removed := map[string]bool{}
 	for _, name := range stale {
 		if _, ok := want[name]; ok {
 			continue
@@ -117,6 +118,30 @@ func (r *reconciler) applyGWLBPorts(ctx context.Context, intent IntentState, act
 		if err := r.ovn.DeleteLogicalSwitchPort(ctx, topology.SubnetSwitch(subnet), name); err != nil {
 			slog.Warn("reconcile/apply: gateway load balancer port delete failed", "port", name, "err", err)
 			res.fail(classGWLBPort, name, err)
+			continue
+		}
+		removed[name] = true
+	}
+	r.confirmRetiredGWLBPorts(ctx, intent, have, removed, res)
+}
+
+// confirmRetiredGWLBPorts tells EC2 that each deleting endpoint in a local
+// subnet has no child port, so the reaper may release its ENI and VLAN.
+func (r *reconciler) confirmRetiredGWLBPorts(ctx context.Context, intent IntentState, have map[string]nbdb.LogicalSwitchPort, removed map[string]bool, res *passResult) {
+	if r.markGWLBPortReleased == nil {
+		return
+	}
+	for _, e := range intent.GWLBRetiring {
+		if _, ok := intent.Subnets[e.SubnetID]; !ok {
+			continue
+		}
+		name := topology.Port(e.ENIID)
+		if _, exists := have[name]; exists && !removed[name] {
+			continue
+		}
+		if err := r.markGWLBPortReleased(ctx, e.AccountID, e.EndpointID); err != nil {
+			slog.Warn("reconcile/apply: marking endpoint port released failed", "vpcEndpointId", e.EndpointID, "err", err)
+			res.fail(classGWLBPort, e.EndpointID, err)
 		}
 	}
 }

@@ -40,6 +40,10 @@ const (
 	// system account on a persistent data volume.
 	ManagedBySQS = "sqs"
 
+	// ManagedByVPCEndpoint identifies the interface of a gateway load
+	// balancer endpoint.
+	ManagedByVPCEndpoint = "vpc-endpoint"
+
 	// LBARNKey stores the parent LB ARN on ELBv2-managed ENIs.
 	LBARNKey = "spinifex:lb-arn"
 

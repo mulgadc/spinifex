@@ -93,18 +93,79 @@ func (s *RouteTableServiceImpl) deriveTransitGatewayStates(ctx context.Context, 
 // An older daemon drops the field when it rewrites a table, so rollback waits
 // for this to reach zero. It never creates the bucket.
 func CountTransitGatewayRoutes(ctx context.Context, js jetstream.JetStream) (int, error) {
+	return countStoredRoutes(ctx, js, func(r storedRouteTarget) bool { return r.TransitGatewayId != "" })
+}
+
+// CountGatewayLoadBalancerRouting counts stored routes that name a VPC
+// endpoint and internet gateway (edge) associations, which an older daemon
+// can neither render nor keep. It never creates the bucket.
+func CountGatewayLoadBalancerRouting(ctx context.Context, js jetstream.JetStream) (routes, edges int, err error) {
+	err = scanStoredTables(ctx, js, func(t storedTable) {
+		for _, r := range t.Routes {
+			if r.VpcEndpointId != "" {
+				routes++
+			}
+		}
+		for _, a := range t.Associations {
+			if a.GatewayId != "" {
+				edges++
+			}
+		}
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return routes, edges, nil
+}
+
+// CountInterfaceRoutes counts stored routes that name a network interface, on
+// the same terms as CountTransitGatewayRoutes.
+func CountInterfaceRoutes(ctx context.Context, js jetstream.JetStream) (int, error) {
+	return countStoredRoutes(ctx, js, func(r storedRouteTarget) bool { return r.NetworkInterfaceId != "" })
+}
+
+// storedRouteTarget is the part of a stored route a rollback drain reads.
+type storedRouteTarget struct {
+	TransitGatewayId   string `json:"transit_gateway_id"`
+	NetworkInterfaceId string `json:"network_interface_id"`
+	VpcEndpointId      string `json:"vpc_endpoint_id"`
+}
+
+// storedTable is the part of a stored route table a rollback drain reads.
+type storedTable struct {
+	Routes       []storedRouteTarget `json:"routes"`
+	Associations []struct {
+		GatewayId string `json:"gateway_id"`
+	} `json:"associations"`
+}
+
+func countStoredRoutes(ctx context.Context, js jetstream.JetStream, counts func(storedRouteTarget) bool) (int, error) {
+	n := 0
+	err := scanStoredTables(ctx, js, func(t storedTable) {
+		for _, r := range t.Routes {
+			if counts(r) {
+				n++
+			}
+		}
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func scanStoredTables(ctx context.Context, js jetstream.JetStream, visit func(storedTable)) error {
 	kv, err := js.KeyValue(ctx, KVBucketRouteTables)
 	if errors.Is(err, jetstream.ErrBucketNotFound) {
-		return 0, nil
+		return nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", KVBucketRouteTables, err)
+		return fmt.Errorf("open %s: %w", KVBucketRouteTables, err)
 	}
 	keys, err := kvstore.Keys(ctx, kv)
 	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
-		return 0, fmt.Errorf("list %s: %w", KVBucketRouteTables, err)
+		return fmt.Errorf("list %s: %w", KVBucketRouteTables, err)
 	}
-	n := 0
 	for _, key := range keys {
 		if key == kvstore.VersionKey {
 			continue
@@ -114,21 +175,13 @@ func CountTransitGatewayRoutes(ctx context.Context, js jetstream.JetStream) (int
 			continue
 		}
 		if err != nil {
-			return 0, fmt.Errorf("read route table %s: %w", key, err)
+			return fmt.Errorf("read route table %s: %w", key, err)
 		}
-		var rec struct {
-			Routes []struct {
-				TransitGatewayId string `json:"transit_gateway_id"`
-			} `json:"routes"`
-		}
+		var rec storedTable
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-			return 0, fmt.Errorf("decode route table %s: %w", key, err)
+			return fmt.Errorf("decode route table %s: %w", key, err)
 		}
-		for _, r := range rec.Routes {
-			if r.TransitGatewayId != "" {
-				n++
-			}
-		}
+		visit(rec)
 	}
-	return n, nil
+	return nil
 }

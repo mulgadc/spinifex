@@ -29,6 +29,7 @@ The other VPC networking pages give the details:
 | [Host Network Setup](/docs/host-network-setup) | Wire the WAN bridge, run `setup-ovn.sh` and set up the OVN control plane |
 | [Network Configuration Reference](/docs/network-configuration-reference) | Look up every `spinifex.toml` network setting and copy a deployment example |
 | [Security Groups and Egress](/docs/security-groups) | Write security group rules, and control outbound SMTP and the instance-to-host plane |
+| [Gateway Load Balancer](/docs/gateway-load-balancer) | Send VPC traffic through firewall or inspection appliances in another account |
 | [Overlay Encryption (IPsec)](/docs/overlay-encryption) | Turn IPsec on the Geneve overlay on or off, and see what it costs |
 | [OVN Reference](/docs/ovn-reference) | See the OVN objects Spinifex creates, and the commands to inspect each layer |
 | [VPC Network Troubleshooting](/docs/vpc-troubleshooting) | Find the cause of a symptom and fix it |
@@ -193,6 +194,31 @@ aws ec2 release-address --allocation-id $EIP
 
 When you associate an Elastic IP with an instance that already has an auto-assigned public IP, the auto-assigned IP is released and replaced.
 
+## Routing Through an Appliance
+
+A route table can send traffic to a network interface, so that an instance you run (a firewall, a proxy or a NAT instance) forwards it.
+
+1. Put the appliance in its own subnet. Give it a second interface with `create-network-interface` and `attach-network-interface` if it must also reach an outside subnet.
+2. Turn off the source/destination check on each appliance interface that forwards traffic. An interface with the check on drops every packet that is not to or from its own address.
+3. Add a route to the inside interface of the appliance in the route table of each subnet that must use it.
+
+```bash
+aws ec2 modify-network-interface-attribute --network-interface-id $INSIDE_ENI --no-source-dest-check
+aws ec2 create-route --route-table-id $PRIVATE_RTB --destination-cidr-block 0.0.0.0/0 --network-interface-id $INSIDE_ENI
+```
+
+For an instance with one interface, `modify-instance-attribute --no-source-dest-check` does the same. With more than one interface it answers `InvalidInstanceID`, so set the check on each interface.
+
+A route to an interface can be more specific than the VPC CIDR only when it is equal to the CIDR of a subnet in the VPC.
+`DescribeRouteTables` shows the route `active` while the interface is attached to a running instance, and `blackhole` while the instance is stopped or the interface is detached or deleted. A `blackhole` route drops the traffic.
+
+Limits:
+
+- The appliance must do its own NAT for traffic to the internet. A NAT gateway translates only the subnets whose route table sends their traffic to it. A packet with a source address outside the VPC is dropped at the internet gateway.
+- A security-group rule that names a group also accepts a packet that the appliance forwards with the address of a member of that group. On AWS, it does not. Do not let a security-group reference be the only control between the appliance and other instances in the VPC.
+- With the check off, the appliance can answer ARP for other addresses in its own subnet. Keep only appliances in that subnet.
+- After `modify-network-interface-attribute`, `DescribeInstances` can still show the old `SourceDestCheck`. `DescribeNetworkInterfaces` and `DescribeInstanceAttribute` show the value that applies.
+- You cannot change the check of an interface that a Spinifex service manages, such as a load balancer interface.
 ## Quick Start
 
 ## 1. Set Up OVN Bridges

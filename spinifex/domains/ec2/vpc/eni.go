@@ -95,6 +95,52 @@ type ENIRecord struct {
 	// address at lease expiry. Set from the internal dhcp-disabled tag at
 	// create; threaded straight through to the port layer.
 	SuppressDHCP bool `json:"suppress_dhcp,omitempty"`
+	// SourceDestCheck is nil for the default, true. Only false is stored, so a
+	// record from before this field reads as enabled.
+	SourceDestCheck *bool `json:"source_dest_check,omitempty"`
+	// InterfaceType is empty for "interface". A service sets another AWS type,
+	// such as gateway_load_balancer, through CreateManagedNetworkInterface.
+	InterfaceType string `json:"interface_type,omitempty"`
+}
+
+// Interface types a service can create and a customer cannot.
+const (
+	InterfaceTypeGatewayLoadBalancer         = "gateway_load_balancer"
+	InterfaceTypeGatewayLoadBalancerEndpoint = "gateway_load_balancer_endpoint"
+)
+
+// hidesGroups reports an interface type that AWS shows with no security groups.
+// The port keeps its managed group, because a port in no group is unrestricted.
+func (r *ENIRecord) hidesGroups() bool {
+	return r.InterfaceType == InterfaceTypeGatewayLoadBalancer || r.InterfaceType == InterfaceTypeGatewayLoadBalancerEndpoint
+}
+
+// ManagedInterface sets the create-time attributes of a service-managed
+// interface that CreateNetworkInterface does not accept.
+type ManagedInterface struct {
+	InterfaceType           string
+	SourceDestCheckDisabled bool
+	// ID pins the interface ID, so a repeated create returns the first one.
+	ID string
+	// ChildPort marks an interface whose port the network reconciler builds as
+	// a child of a load balancer node's trunk: it has no security group and no
+	// port of its own here.
+	ChildPort bool
+	// Attachment, when set, is written with the interface.
+	Attachment *ManagedAttachment
+}
+
+// ManagedAttachment is the attachment of an interface that a service holds
+// with no instance.
+type ManagedAttachment struct {
+	ID              string
+	DeviceIndex     int64
+	InstanceOwnerID string
+}
+
+// SourceDestCheckEnabled reports the interface's source/destination check.
+func (r *ENIRecord) SourceDestCheckEnabled() bool {
+	return r.SourceDestCheck == nil || *r.SourceDestCheck
 }
 
 // eniIsLiveAttachment reports whether the ENI record is a live attachment to
@@ -114,6 +160,12 @@ func (r *ENIRecord) LiveAttachment() bool {
 
 // CreateNetworkInterface creates a new ENI in the specified subnet.
 func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string) (*ec2.CreateNetworkInterfaceOutput, error) {
+	return s.CreateManagedNetworkInterface(ctx, input, accountID, ManagedInterface{})
+}
+
+// CreateManagedNetworkInterface creates an ENI for a service with the type and
+// check that m sets. The caller holds the feature level that admits them.
+func (s *VPCServiceImpl) CreateManagedNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface) (*ec2.CreateNetworkInterfaceOutput, error) {
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -137,7 +189,14 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 			sgIdsIn = append(sgIdsIn, *id)
 		}
 	}
-	if len(sgIdsIn) == 0 {
+	if m.ID != "" {
+		if existing, err := s.getENIRecord(ctx, accountID, m.ID); err == nil {
+			return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: s.eniRecordToEC2(&existing, accountID, map[string]string{}, false)}, nil
+		} else if !awserrors.IsNotFound(err) {
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+	if len(sgIdsIn) == 0 && !m.ChildPort {
 		// AWS attaches the per-VPC default SG when the caller omits Groups.
 		defaultSGId, err := s.findDefaultSGForVPC(ctx, accountID, subnet.VpcId)
 		if err != nil || defaultSGId == "" {
@@ -145,11 +204,13 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 		}
 		sgIdsIn = []string{defaultSGId}
 	}
-	if err := s.validateSGAttachment(ctx, accountID, sgIdsIn, subnet.VpcId); err != nil {
-		return nil, err
+	if !m.ChildPort {
+		if err := s.validateSGAttachment(ctx, accountID, sgIdsIn, subnet.VpcId); err != nil {
+			return nil, err
+		}
 	}
 
-	eniId := awsidentifiers.GenerateResourceID("eni")
+	eniId := cmp.Or(m.ID, awsidentifiers.GenerateResourceID("eni"))
 
 	// Allocate IP from subnet, or claim the caller's requested address.
 	var privateIP string
@@ -202,6 +263,18 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 		Tags:               eniTags,
 		CreatedAt:          time.Now(),
 		SuppressDHCP:       suppressDHCP,
+		InterfaceType:      m.InterfaceType,
+	}
+	if m.SourceDestCheckDisabled {
+		record.SourceDestCheck = aws.Bool(false)
+	}
+	if a := m.Attachment; a != nil {
+		record.Status = "in-use"
+		record.AttachmentId = a.ID
+		record.DeviceIndex = a.DeviceIndex
+		record.InstanceOwnerId = a.InstanceOwnerID
+		record.AttachTime = record.CreatedAt.UTC()
+		record.DeleteOnTermination = aws.Bool(false)
 	}
 
 	data, err := json.Marshal(record)
@@ -220,6 +293,9 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 	// caller. Fire-and-forget would let CreateNetworkInterface return success
 	// while the LSP joins zero port groups (NATS hiccup or vpcd OVSDB error),
 	// leaving the port unrestricted until the 30s reconciler heals it.
+	if m.ChildPort {
+		return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: s.eniRecordToEC2(&record, accountID, map[string]string{}, false)}, nil
+	}
 	if err := s.requestPortEvent(eniId, subnetId, subnet.VpcId, privateIP, macAddr, sgIdsIn, record.SuppressDHCP); err != nil {
 		slog.ErrorContext(ctx, "CreateNetworkInterface: vpcd create-port failed", "eniId", eniId, "err", err)
 		return nil, err
@@ -461,10 +537,6 @@ func ValidateModifyNetworkInterfaceAttributeAttributes(input *ec2.ModifyNetworkI
 	if len(set) > 1 {
 		return multipleAttributesError(set)
 	}
-	// Disabling source/dest check is unsupported: OVN port security enforces it.
-	if input.SourceDestCheck != nil && input.SourceDestCheck.Value != nil && !*input.SourceDestCheck.Value {
-		return errors.New(awserrors.ErrorUnsupported)
-	}
 	if input.Attachment != nil && (input.Attachment.AttachmentId == nil || *input.Attachment.AttachmentId == "") {
 		return errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -478,15 +550,26 @@ func multipleAttributesError(names []string) error {
 		"Fields for multiple attribute types specified: %s", strings.Join(names, ", "))
 }
 
-// ModifyNetworkInterfaceAttribute modifies one ENI attribute (security groups,
-// description or the attachment's DeleteOnTermination). SourceDestCheck=true
-// is accepted as a no-op.
+// ModifyNetworkInterfaceAttribute modifies one ENI attribute: security groups,
+// description, the attachment's DeleteOnTermination or the source/destination
+// check. The reconciler applies a changed check to the port.
 func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, input *ec2.ModifyNetworkInterfaceAttributeInput, accountID string) (*ec2.ModifyNetworkInterfaceAttributeOutput, error) {
 	if input.NetworkInterfaceId == nil || *input.NetworkInterfaceId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
 	if err := ValidateModifyNetworkInterfaceAttributeAttributes(input); err != nil {
 		return nil, err
+	}
+	var sdc *bool
+	if input.SourceDestCheck != nil && input.SourceDestCheck.Value != nil {
+		sdc = input.SourceDestCheck.Value
+	}
+	if sdc != nil && !*sdc {
+		done, err := s.admitSourceDestCheckDisable(ctx)
+		defer done()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	eniId := *input.NetworkInterfaceId
@@ -502,10 +585,14 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: corrupted ENI record", "eniId", eniId, "accountID", accountID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	// A gateway interface carries no security group, so its groups stay as they are.
+	if (input.SourceDestCheck != nil && isRequesterManaged(&record)) || (len(input.Groups) > 0 && record.hidesGroups()) {
+		return nil, awserrors.Errorf(awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
+	}
 
-	sgsChanged := false
+	var sgIds []string
 	if len(input.Groups) > 0 {
-		sgIds := make([]string, 0, len(input.Groups))
+		sgIds = make([]string, 0, len(input.Groups))
 		for _, id := range input.Groups {
 			if id != nil {
 				sgIds = append(sgIds, *id)
@@ -514,43 +601,79 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 		if err := s.validateSGAttachment(ctx, accountID, sgIds, record.VpcId); err != nil {
 			return nil, err
 		}
-		record.SecurityGroupIds = sgIds
-		sgsChanged = true
 	}
 
-	if input.Description != nil && input.Description.Value != nil {
-		record.Description = *input.Description.Value
-	}
-
-	if input.Attachment != nil {
-		if record.AttachmentId == "" || record.AttachmentId != *input.Attachment.AttachmentId {
-			return nil, errors.New(awserrors.ErrorInvalidAttachmentIDNotFound)
+	notFound := eniNotFoundError(eniId)
+	noAttachment := errors.New(awserrors.ErrorInvalidAttachmentIDNotFound)
+	updated, err := kvstore.Update(ctx, s.eniKV, key, kvstore.CASConfig{NotFound: notFound}, func(rec *ENIRecord) (bool, error) {
+		if sgIds != nil {
+			rec.SecurityGroupIds = sgIds
 		}
-		if input.Attachment.DeleteOnTermination != nil {
-			record.DeleteOnTermination = aws.Bool(*input.Attachment.DeleteOnTermination)
+		if input.Description != nil && input.Description.Value != nil {
+			rec.Description = *input.Description.Value
 		}
-	}
-
-	data, err := json.Marshal(record)
+		if input.Attachment != nil {
+			if rec.AttachmentId == "" || rec.AttachmentId != *input.Attachment.AttachmentId {
+				return false, noAttachment
+			}
+			if input.Attachment.DeleteOnTermination != nil {
+				rec.DeleteOnTermination = aws.Bool(*input.Attachment.DeleteOnTermination)
+			}
+		}
+		if sdc != nil {
+			// Only false is stored: an absent field reads as the default, true.
+			rec.SourceDestCheck = nil
+			if !*sdc {
+				rec.SourceDestCheck = aws.Bool(false)
+			}
+		}
+		return true, nil
+	})
 	if err != nil {
-		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: failed to marshal ENI record", "eniId", eniId, "accountID", accountID, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if _, err := s.eniKV.Update(ctx, key, data, entry.Revision()); err != nil {
+		if errors.Is(err, notFound) {
+			return nil, notFound
+		}
+		if errors.Is(err, noAttachment) {
+			return nil, noAttachment
+		}
 		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: KV update failed", "eniId", eniId, "accountID", accountID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
 	slog.InfoContext(ctx, "ModifyNetworkInterfaceAttribute completed", "eniId", eniId, "accountID", accountID)
 
-	if sgsChanged {
-		if err := s.requestUpdatePortSGsEvent(eniId, record.PrivateIpAddress, record.SecurityGroupIds); err != nil {
+	if sgIds != nil {
+		if err := s.requestUpdatePortSGsEvent(eniId, updated.PrivateIpAddress, updated.SecurityGroupIds); err != nil {
 			slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: vpcd request failed", "eniId", eniId, "err", err)
 			return nil, err
 		}
 	}
 
 	return &ec2.ModifyNetworkInterfaceAttributeOutput{}, nil
+}
+
+// admitSourceDestCheckDisable admits a disabled check at the feature level.
+// The caller holds done until the record is written. Below the level the
+// value stays unsupported, as on a build that does not know it.
+func (s *VPCServiceImpl) admitSourceDestCheckDisable(ctx context.Context) (func(), error) {
+	if s.interfaceRouteAdmit == nil {
+		return func() {}, errors.New(awserrors.ErrorUnsupported)
+	}
+	done, ok, err := s.interfaceRouteAdmit(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "source/destination check admission unreadable", "err", err)
+		return done, errors.New(awserrors.ErrorServerInternal)
+	}
+	if !ok {
+		return done, errors.New(awserrors.ErrorUnsupported)
+	}
+	return done, nil
+}
+
+// isRequesterManaged reports an interface a Spinifex service manages for the
+// customer, which the customer may not change the check of.
+func isRequesterManaged(record *ENIRecord) bool {
+	return record.Tags[tags.ManagedByKey] != ""
 }
 
 var describeNetworkInterfacesPaging = paging.EC2{
@@ -708,7 +831,7 @@ func eniMatchesFilters(record *ENIRecord, filters map[string][]string) bool {
 				return false
 			}
 		case "group-id":
-			if !slices.ContainsFunc(record.SecurityGroupIds, func(sgId string) bool {
+			if record.hidesGroups() || !slices.ContainsFunc(record.SecurityGroupIds, func(sgId string) bool {
 				return awsfilters.MatchesAny(values, sgId)
 			}) {
 				return false
@@ -1244,7 +1367,7 @@ func (s *VPCServiceImpl) vpcDNSHostnames(ctx context.Context, accountID, vpcID s
 // VPC has enableDnsHostnames on.
 func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, groupNames map[string]string, dnsHostnames bool) *ec2.NetworkInterface {
 	// ENIs with spinifex:managed-by tag are system-managed (e.g. by ELBv2)
-	requesterManaged := record.Tags["spinifex:managed-by"] != ""
+	requesterManaged := isRequesterManaged(record)
 
 	eni := &ec2.NetworkInterface{
 		NetworkInterfaceId: aws.String(record.NetworkInterfaceId),
@@ -1257,8 +1380,8 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		Status:             aws.String(record.Status),
 		OwnerId:            aws.String(accountID),
 		RequesterManaged:   aws.Bool(requesterManaged),
-		InterfaceType:      aws.String("interface"),
-		SourceDestCheck:    aws.Bool(true),
+		InterfaceType:      aws.String(cmp.Or(record.InterfaceType, "interface")),
+		SourceDestCheck:    aws.Bool(record.SourceDestCheckEnabled()),
 		PrivateIpAddresses: []*ec2.NetworkInterfacePrivateIpAddress{
 			{
 				Primary:          aws.Bool(true),
@@ -1268,7 +1391,7 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		Groups: []*ec2.GroupIdentifier{},
 	}
 
-	if len(record.SecurityGroupIds) > 0 {
+	if len(record.SecurityGroupIds) > 0 && !record.hidesGroups() {
 		groups := make([]*ec2.GroupIdentifier, 0, len(record.SecurityGroupIds))
 		for _, sgId := range record.SecurityGroupIds {
 			group := &ec2.GroupIdentifier{GroupId: aws.String(sgId)}
@@ -1302,7 +1425,6 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		}
 		eni.Attachment = &ec2.NetworkInterfaceAttachment{
 			AttachmentId:        aws.String(record.AttachmentId),
-			InstanceId:          aws.String(record.InstanceId),
 			InstanceOwnerId:     aws.String(instanceOwner),
 			DeviceIndex:         aws.Int64(record.DeviceIndex),
 			NetworkCardIndex:    aws.Int64(0),
@@ -1311,6 +1433,10 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		}
 		if !record.AttachTime.IsZero() {
 			eni.Attachment.AttachTime = aws.Time(record.AttachTime)
+		}
+		// A service attachment names no instance, as on AWS.
+		if record.InstanceId != "" {
+			eni.Attachment.InstanceId = aws.String(record.InstanceId)
 		}
 	}
 

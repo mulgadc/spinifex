@@ -171,3 +171,39 @@ func TestDaemonENICreator_SetENISecurityGroups(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{sgA2}, info.SecurityGroupIDs)
 }
+
+// --- daemonENICreator.SetENISourceDestCheck ---
+
+// The adapter sets the check through the VPC service's own write, so its
+// feature-level admission decides false, and GetENI reads the stored value.
+func TestDaemonENICreator_SetENISourceDestCheck(t *testing.T) {
+	t.Parallel()
+	d := createVPCTestDaemon(t)
+	ctx := t.Context()
+	vpcOut, err := d.vpcService.CreateVpc(ctx, &ec2.CreateVpcInput{CidrBlock: aws.String("10.0.0.0/16")}, testAccountID)
+	require.NoError(t, err)
+	subnetOut, err := d.vpcService.CreateSubnet(ctx, &ec2.CreateSubnetInput{
+		VpcId: vpcOut.Vpc.VpcId, CidrBlock: aws.String("10.0.1.0/24"),
+	}, testAccountID)
+	require.NoError(t, err)
+	eniOut, err := d.vpcService.CreateNetworkInterface(ctx, &ec2.CreateNetworkInterfaceInput{SubnetId: subnetOut.Subnet.SubnetId}, testAccountID)
+	require.NoError(t, err)
+	eniID := *eniOut.NetworkInterface.NetworkInterfaceId
+	creator := &daemonENICreator{d: d}
+
+	d.vpcService.SetInterfaceRouteAdmission(func(context.Context) (func(), bool, error) { return func() {}, false, nil })
+	err = creator.SetENISourceDestCheck(ctx, testAccountID, eniID, false)
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorUnsupported, err.Error())
+
+	d.vpcService.SetInterfaceRouteAdmission(func(context.Context) (func(), bool, error) { return func() {}, true, nil })
+	require.NoError(t, creator.SetENISourceDestCheck(ctx, testAccountID, eniID, false))
+	info, err := creator.GetENI(ctx, testAccountID, eniID)
+	require.NoError(t, err)
+	assert.False(t, info.SourceDestCheck)
+
+	require.NoError(t, creator.SetENISourceDestCheck(ctx, testAccountID, eniID, true))
+	info, err = creator.GetENI(ctx, testAccountID, eniID)
+	require.NoError(t, err)
+	assert.True(t, info.SourceDestCheck)
+}

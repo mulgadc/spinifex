@@ -110,6 +110,7 @@ func (h *Handler) Dispatch(w http.ResponseWriter, inv dispatch.Invocation) error
 	c := &call{
 		Handler: h,
 		Region:  inv.Region,
+		actor:   inv.Actor,
 		passRole: func(roleARN string) error {
 			return inv.Authorize("iam", "PassRole", []string{roleARN},
 				iampolicy.ConditionKeys{iampolicy.KeyPassedToService: ec2ServicePrincipal})

@@ -173,6 +173,9 @@ type Config struct {
 	// MarkPeeringCleaned reports that a deleted connection's rows are gone.
 	// Optional: nil leaves the cleanup obligation recorded.
 	MarkPeeringCleaned func(ctx context.Context, pcxID string) error
+	// MarkGWLBPortReleased reports that a deleting endpoint's child port is
+	// gone. Optional: nil leaves the endpoint's ENI and VLAN held.
+	MarkGWLBPortReleased func(ctx context.Context, accountID, endpointID string) error
 	// TransitGateways reports Transit Gateway realization. Optional: the zero
 	// value changes no record and lets every link deliver.
 	TransitGateways TransitGatewayHooks
@@ -201,12 +204,13 @@ type reconciler struct {
 	datapathIP   policy.DatapathResolver
 	bindGateway  func(ctx context.Context, externalIP, vpcID string) error
 
-	peeringRoutes      policy.PeeringRouteManager
-	flowsBarrier       func() error
-	markPeeringActive  func(ctx context.Context, pcxID string, generation int64) error
-	markPeeringCleaned func(ctx context.Context, pcxID string) error
-	tgwHooks           TransitGatewayHooks
-	nlb                *NLBStage
+	peeringRoutes        policy.PeeringRouteManager
+	flowsBarrier         func() error
+	markPeeringActive    func(ctx context.Context, pcxID string, generation int64) error
+	markPeeringCleaned   func(ctx context.Context, pcxID string) error
+	markGWLBPortReleased func(ctx context.Context, accountID, endpointID string) error
+	tgwHooks             TransitGatewayHooks
+	nlb                  *NLBStage
 
 	// Guest ports that burned their convergence deadline, so a port whose guest
 	// is gone stops paying the full nudge sequence every cycle.
@@ -285,12 +289,13 @@ func New(cfg Config) (Reconciler, error) {
 		datapathIP:   datapathIP,
 		bindGateway:  cfg.BindGatewayVPC,
 
-		peeringRoutes:      peeringRoutes,
-		flowsBarrier:       cfg.FlowsBarrier,
-		markPeeringActive:  cfg.MarkPeeringActive,
-		markPeeringCleaned: cfg.MarkPeeringCleaned,
-		tgwHooks:           cfg.TransitGateways,
-		nlb:                cfg.NLB,
+		peeringRoutes:        peeringRoutes,
+		flowsBarrier:         cfg.FlowsBarrier,
+		markPeeringActive:    cfg.MarkPeeringActive,
+		markPeeringCleaned:   cfg.MarkPeeringCleaned,
+		markGWLBPortReleased: cfg.MarkGWLBPortReleased,
+		tgwHooks:             cfg.TransitGateways,
+		nlb:                  cfg.NLB,
 	}, nil
 }
 
@@ -354,6 +359,9 @@ const (
 	classTGW          = "transit_gateway"
 	classTGWLink      = "tgw_link"
 	classTGWRoute     = "tgw_route"
+	classSDGuard      = "source_dest_guard"
+	classENIRoute     = "eni_route"
+	classGWLBPort     = "gwlb_port"
 )
 
 // Reconcile diffs intent vs. actual OVN state and applies in topological order.
@@ -422,6 +430,7 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 		"intent_peering_routes", len(intent.PeeringRoutes),
 		"intent_tgw_links", len(intent.TGWLinks),
 		"intent_tgw_routes", len(intent.TGWRoutes),
+		"intent_eni_routes", len(intent.ENIRoutes),
 	)
 
 	res := &passResult{}
@@ -448,9 +457,11 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	if r.applySGs(ctx, intent, actual, pruneTopology, res); res.halted {
 		return
 	}
-	if r.applyPorts(ctx, intent, actual, pruneTopology, res); res.halted {
+	guarded := r.applySourceDestGuards(ctx, intent, actual, res)
+	if r.applyPorts(ctx, intent, actual, guarded, pruneTopology, res); res.halted {
 		return
 	}
+	r.applyGWLBPorts(ctx, intent, actual, res)
 	r.applyIGWs(ctx, intent, actual, res)
 	r.applyEIPs(ctx, intent, actual, res)
 	if r.pruneOrphanEIPs(ctx, intent, res); res.halted {
@@ -464,6 +475,7 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	tgwDeliver, tgwPending := r.applyTransitGateways(ctx, intent, actual, res)
 	unsynced := r.applyTGWRoutes(ctx, intent, actual, tgwDeliver, res)
 	r.confirmTGWLinks(ctx, intent, tgwPending, unsynced, res)
+	r.applyInterfaceRoutes(ctx, intent, actual, res)
 	if pruneTopology {
 		r.prunePeeringOrphans(ctx, intent, res)
 		r.pruneTGWOrphans(ctx, intent, res)

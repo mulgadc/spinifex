@@ -682,7 +682,7 @@ func TestReconcile_UnprogrammablePolicyKeepsExistingMemberships(t *testing.T) {
 	// the LSP is still joined to it in OVN.
 	actual := newActualState()
 	var res passResult
-	rec.applyPorts(ctx, intent, actual, false, &res)
+	rec.applyPorts(ctx, intent, actual, nil, false, &res)
 	if len(res.failures) == 0 {
 		t.Error("applyPorts reported no failure for an unprogrammable policy")
 	}

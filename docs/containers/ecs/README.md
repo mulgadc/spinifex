@@ -273,6 +273,16 @@ tofu apply -var 'gateway_url=https://<host-lan-ip>:9999'
 
 :::
 
+## Replace container instances on a new node image
+
+A running container instance keeps the kernel and packages it booted with. When a new `spinifex-ecs-node` image is published, for example with a kernel security fix, import it and replace the instances:
+
+1. Import the new image when every publish job for it has succeeded: `spx admin images import --name spinifex-ecs-node --force` (use `spinifex-ecs-node-arm64` on arm64 hosts).
+2. Launch new container instances from the new AMI, the same way as in [Add capacity](#3-add-capacity), and wait until they appear in `aws ecs list-container-instances`.
+3. Drain one old instance at a time: `aws ecs update-container-instances-state --cluster <cluster> --container-instances <arn> --status DRAINING`. Spinifex stops the service tasks on the instance first and then starts their replacements on other instances. Amazon ECS starts the replacements first when `minimumHealthyPercent` is 100. So a service has fewer running tasks for a short time. Standalone tasks keep running until they stop.
+4. Before you drain the next instance, wait until `aws ecs describe-services` shows `runningCount` equal to `desiredCount` for each service.
+5. Terminate an old instance when it runs no tasks.
+
 ## Troubleshooting
 
 **No container instances appear after launching them.** The agent registers over the gateway, not a managed endpoint, so check its cloud-init injected a correct **LAN-reachable** gateway URL (not `127.0.0.1` — a guest VM cannot reach the host loopback) and the gateway CA. `cloud-init write_files` runs once per instance, so fixing the user-data needs an instance **replacement**, not an in-place modify. Confirm the instance carries the `ecsInstanceRole` instance profile.

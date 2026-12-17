@@ -43,6 +43,12 @@ func TestS3DumpLoad(t *testing.T) {
 	runS3DumpLoad(t, requireSingleNodeFixture(t))
 }
 
+// Owns its two buckets. Skipped unless SPINIFEX_E2E_LARGE_OBJECT=1.
+func TestS3LoadAboveSinglePutLimit(t *testing.T) {
+	t.Parallel()
+	runS3LoadAboveSinglePutLimit(t, requireSingleNodeFixture(t))
+}
+
 // Reaches the public internet rather than the cluster: it asks whether the
 // upstreams our image catalog names are still publishing what it claims.
 func TestImageCatalogReachable(t *testing.T) {
@@ -98,6 +104,12 @@ func TestVPCPeeringCrossAccount(t *testing.T) {
 // the datapath (see runTransitGateway for the stages).
 func TestTransitGateway(t *testing.T) {
 	runTransitGateway(t, requireSingleNodeFixture(t))
+}
+
+// TestENIRoute covers a private subnet routed through an appliance's network
+// interface on the datapath (see runENIRoute for the stages).
+func TestENIRoute(t *testing.T) {
+	runENIRoute(t, requireSingleNodeFixture(t))
 }
 
 // TestVPCGatewayEndpoint covers an S3 gateway endpoint on a private subnet's

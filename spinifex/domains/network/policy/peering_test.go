@@ -223,3 +223,20 @@ func TestSyncPeeringRoutes_RewritesDeprecatedNexthop(t *testing.T) {
 		t.Errorf("reroute next hop = %v / %v, want only nexthops [169.254.192.2]", got.Nexthop, got.Nexthops)
 	}
 }
+
+func TestSourceDestGuard(t *testing.T) {
+	t.Parallel()
+	g := SourceDestGuard(topology.VPCSpec{VPCID: "vpc-a", CIDR: netip.MustParsePrefix("10.0.0.0/16")})
+	if g.Priority != SourceDestGuardPriority || g.Action != "drop" {
+		t.Errorf("guard = %d %s, want %d drop", g.Priority, g.Action, SourceDestGuardPriority)
+	}
+	if want := `outport == "gw-vpc-a" && ip4.src != 10.0.0.0/16`; g.Match != want {
+		t.Errorf("match = %q, want %q", g.Match, want)
+	}
+	if !isSourceDestGuardRow(&g) || isPeeringRouteRow(&g) || isTransitGatewayRouteRow(&g) {
+		t.Error("the guard must sync only under its own predicate")
+	}
+	if SourceDestGuardPriority <= PeeringNoRoutePriority || SourceDestGuardPriority >= routePriority(netip.MustParsePrefix("0.0.0.0/0")) {
+		t.Error("the guard must sit above the no-route drops and below every route row")
+	}
+}

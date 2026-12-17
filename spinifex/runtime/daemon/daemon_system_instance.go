@@ -215,6 +215,9 @@ func (d *Daemon) launchDirectSystemInstance(input *elbv2domain.SystemInstanceInp
 				Gateway:       extra.Gateway,
 			})
 		}
+		if input.Trunk != nil {
+			instance.Trunk = &vm.TrunkNIC{Port: input.Trunk.Port, MAC: input.Trunk.MAC}
+		}
 	} else if input.SubnetID != "" && d.vpcService != nil {
 		// Auto-create ENI in subnet
 		eniOut, eniErr := d.vpcService.CreateNetworkInterface(context.Background(), &ec2.CreateNetworkInterfaceInput{
@@ -996,7 +999,8 @@ func nicProvisioned(i int, nic elbv2domain.NICConfig) bool {
 }
 
 // tapNameForNIC returns the Linux tap device name for a NIC at the given index.
-// Index 0 → primary ENI tap, index 1 → mgmt tap, index 2+ → extra ENI taps.
+// Index 0 → primary ENI tap, index 1 → mgmt tap, index 2+ → extra ENI taps,
+// then the trunk tap.
 func tapNameForNIC(idx int, _ elbv2domain.NICConfig, instanceID string, input *elbv2domain.SystemInstanceInput) string {
 	switch idx {
 	case 0:
@@ -1007,6 +1011,9 @@ func tapNameForNIC(idx int, _ elbv2domain.NICConfig, instanceID string, input *e
 		extraIdx := idx - 2
 		if extraIdx < len(input.ExtraENIs) {
 			return vm.TapDeviceName(input.ExtraENIs[extraIdx].ENIID)
+		}
+		if extraIdx == len(input.ExtraENIs) && input.Trunk != nil {
+			return vm.TrunkTapName(instanceID)
 		}
 		return fmt.Sprintf("tap-unknown-%d", idx)
 	}

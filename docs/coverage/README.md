@@ -17,12 +17,12 @@ tags:
 
 ## Overview
 
-The platform serves **444 operations** across the AWS APIs below. Every page names the operations its service implements from the pinned model, generated from the dispatch tables on each build rather than written by hand.
+The platform serves **453 operations** across the AWS APIs below. Every page names the operations its service implements from the pinned model, generated from the dispatch tables on each build rather than written by hand.
 
 | Service | Operations |
 |---|---:|
 | [ACM](/coverage/acm) | 9 |
-| [EC2](/coverage/ec2) | 161 |
+| [EC2](/coverage/ec2) | 170 |
 | [ECR](/coverage/ecr) | 23 |
 | [ECS](/coverage/ecs) | 32 |
 | [EKS](/coverage/eks) | 27 |
@@ -32,4 +32,4 @@ The platform serves **444 operations** across the AWS APIs below. Every page nam
 | [Route 53](/coverage/route53) | 13 |
 | [S3](/coverage/s3) | 29 |
 | [STS](/coverage/sts) | 5 |
-| **Total** | **444** |
+| **Total** | **453** |

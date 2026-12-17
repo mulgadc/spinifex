@@ -1670,26 +1670,99 @@ func TestModifyInstanceAttribute_MissingInstanceID(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorMissingParameter, err.Error())
 }
 
+// The check goes to the instance's only interface through the ENI write, and
+// the instance record keeps the value for DescribeInstances.
 func TestModifyInstanceAttribute_SourceDestCheck(t *testing.T) {
-	// true is a no-op on a live instance; disabling is unsupported because OVN
-	// port security always enforces the check.
-	id := "i-sdc-001"
-	mgr := mgrWith(map[string]*vm.VM{id: {ID: id, AccountID: "acc", Status: vm.StateRunning}})
-	svc := &InstanceServiceImpl{vmMgr: mgr}
+	const id = "i-sdc-001"
+	mgr := mgrWith(map[string]*vm.VM{id: groupsInstance(id, vm.StateRunning)})
+	eni := &fakeENICreator{listENIsErr: errors.New("ENI inventory scanned")}
+	svc := &InstanceServiceImpl{vmMgr: mgr, eniCreator: eni}
+	set := func(v bool) error {
+		_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+			InstanceId:      aws.String(id),
+			SourceDestCheck: &ec2.AttributeBooleanValue{Value: aws.Bool(v)},
+		}, "acc")
+		return err
+	}
 
-	out, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
-		InstanceId:      aws.String(id),
-		SourceDestCheck: &ec2.AttributeBooleanValue{Value: aws.Bool(true)},
-	}, "acc")
-	require.NoError(t, err)
-	require.NotNil(t, out)
+	require.NoError(t, set(false))
+	assert.Equal(t, map[string]bool{"eni-1": false}, eni.setSDC)
+	got, _ := mgr.Get(id)
+	projected, _ := ProjectInstance(got, runningCfg())
+	assert.False(t, aws.BoolValue(projected.SourceDestCheck))
+	assert.False(t, aws.BoolValue(projected.NetworkInterfaces[0].SourceDestCheck))
 
-	_, err = svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+	require.NoError(t, set(true))
+	assert.Equal(t, map[string]bool{"eni-1": true}, eni.setSDC)
+	got, _ = mgr.Get(id)
+	assert.Nil(t, got.Instance.SourceDestCheck, "true is stored as the absent default")
+	projected, _ = ProjectInstance(got, runningCfg())
+	assert.True(t, aws.BoolValue(projected.SourceDestCheck))
+
+	// The ENI write's refusal, such as below the feature level, reaches the
+	// caller and leaves the instance record unchanged.
+	eni.setSDCErr = errors.New(awserrors.ErrorUnsupported)
+	testutil.RequireAWSCode(t, set(false), awserrors.ErrorUnsupported)
+	got, _ = mgr.Get(id)
+	assert.Nil(t, got.Instance.SourceDestCheck)
+}
+
+func TestModifyInstanceAttribute_SourceDestCheckStopped(t *testing.T) {
+	const id = "i-sdc-stop"
+	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{id: groupsInstance(id, vm.StateStopped)}}
+	eni := &fakeENICreator{}
+	svc := &InstanceServiceImpl{vmMgr: mgrWith(map[string]*vm.VM{}), stoppedStore: store, eniCreator: eni}
+
+	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
 		InstanceId:      aws.String(id),
 		SourceDestCheck: &ec2.AttributeBooleanValue{Value: aws.Bool(false)},
 	}, "acc")
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorUnsupported, err.Error())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"eni-1": false}, eni.setSDC)
+	assert.False(t, aws.BoolValue(store.Stopped[id].Instance.NetworkInterfaces[0].SourceDestCheck))
+}
+
+func TestModifyInstanceAttribute_SourceDestCheckTwoInterfaces(t *testing.T) {
+	const id = "i-sdc-two"
+	inst := groupsInstance(id, vm.StateRunning)
+	inst.ENIRequests.AttachedByENIID = map[string]int{"eni-2": 1}
+	eni := &fakeENICreator{}
+	svc := &InstanceServiceImpl{vmMgr: mgrWith(map[string]*vm.VM{id: inst}), eniCreator: eni}
+
+	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId:      aws.String(id),
+		SourceDestCheck: &ec2.AttributeBooleanValue{Value: aws.Bool(false)},
+	}, "acc")
+	testutil.RequireAWSError(t, err, awserrors.ErrorInvalidInstanceID,
+		"There are multiple interfaces attached to instance '"+id+"'. Please specify an interface ID for the operation instead.")
+	assert.Empty(t, eni.setSDC, "no interface is changed")
+}
+
+// DescribeInstanceAttribute reads the primary interface's ENI record, so a
+// change made through the interface shows on the instance.
+func TestDescribeInstanceAttribute_SourceDestCheckFromENI(t *testing.T) {
+	const id = "i-sdc-desc"
+	inst := groupsInstance(id, vm.StateRunning)
+	eni := &fakeENICreator{getENIByID: map[string]*ENIInfo{"eni-1": {NetworkInterfaceID: "eni-1", SourceDestCheck: false}}}
+	svc := &InstanceServiceImpl{vmMgr: mgrWith(map[string]*vm.VM{id: inst}), eniCreator: eni}
+	describe := func() (*ec2.DescribeInstanceAttributeOutput, error) {
+		return svc.DescribeInstanceAttribute(context.Background(), &ec2.DescribeInstanceAttributeInput{
+			InstanceId: aws.String(id), Attribute: aws.String(ec2.InstanceAttributeNameSourceDestCheck),
+		}, "acc")
+	}
+
+	out, err := describe()
+	require.NoError(t, err)
+	assert.False(t, aws.BoolValue(out.SourceDestCheck.Value))
+
+	eni.getENIByID["eni-1"].SourceDestCheck = true
+	out, err = describe()
+	require.NoError(t, err)
+	assert.True(t, aws.BoolValue(out.SourceDestCheck.Value))
+
+	eni.getENIErr = errors.New("kv down")
+	_, err = describe()
+	testutil.RequireAWSCode(t, err, awserrors.ErrorServerInternal)
 }
 
 // TestModifyInstanceAttribute_InstanceStates pins AWS's answer for each state:
@@ -1766,7 +1839,7 @@ func TestResetInstanceAttribute_InstanceStates(t *testing.T) {
 	notStopped := "The instance 'i-x' is not in the 'stopped' state."
 	notLive := "The instance 'i-x' must be in a 'running', 'pending', 'stopping' or 'stopped' state for this operation."
 	stored := func(state vm.InstanceState, owner string) *vmmock.StateStore {
-		v := &vm.VM{ID: "i-x", AccountID: owner, Status: state}
+		v := &vm.VM{ID: "i-x", AccountID: owner, Status: state, ENIId: "eni-1"}
 		switch state {
 		case vm.StateStopped:
 			return &vmmock.StateStore{Stopped: map[string]*vm.VM{"i-x": v}}
@@ -1788,7 +1861,7 @@ func TestResetInstanceAttribute_InstanceStates(t *testing.T) {
 		{name: "kernel on stopped", store: stored(vm.StateStopped, acc), attribute: "kernel"},
 		{name: "ramdisk on stopped", store: stored(vm.StateStopped, acc), attribute: "ramdisk"},
 		{name: "sourceDestCheck on stopped", store: stored(vm.StateStopped, acc), attribute: "sourceDestCheck"},
-		{name: "sourceDestCheck on running", local: &vm.VM{ID: "i-x", AccountID: acc, Status: vm.StateRunning},
+		{name: "sourceDestCheck on running", local: &vm.VM{ID: "i-x", AccountID: acc, Status: vm.StateRunning, ENIId: "eni-1"},
 			store: vmmock.New(), attribute: "sourceDestCheck"},
 		{name: "kernel on running here", local: &vm.VM{ID: "i-x", AccountID: acc, Status: vm.StateRunning},
 			store: vmmock.New(), attribute: "kernel", wantCode: awserrors.ErrorIncorrectInstanceState, wantMsg: notStopped},
@@ -1811,7 +1884,8 @@ func TestResetInstanceAttribute_InstanceStates(t *testing.T) {
 			if tc.local != nil {
 				vms[tc.local.ID] = tc.local
 			}
-			svc := &InstanceServiceImpl{vmMgr: mgrWith(vms), stoppedStore: tc.store}
+			eni := &fakeENICreator{}
+			svc := &InstanceServiceImpl{vmMgr: mgrWith(vms), stoppedStore: tc.store, eniCreator: eni}
 
 			out, err := svc.ResetInstanceAttribute(context.Background(), &ec2.ResetInstanceAttributeInput{
 				InstanceId: aws.String("i-x"), Attribute: aws.String(tc.attribute),
@@ -1819,6 +1893,11 @@ func TestResetInstanceAttribute_InstanceStates(t *testing.T) {
 			if tc.wantCode == "" {
 				require.NoError(t, err)
 				assert.NotNil(t, out)
+				if tc.attribute == "sourceDestCheck" {
+					assert.Equal(t, map[string]bool{"eni-1": true}, eni.setSDC, "the reset writes the default")
+				} else {
+					assert.Empty(t, eni.setSDC)
+				}
 				return
 			}
 			code, msg, _ := awserrors.ResolveErrorDetail(err)
@@ -4180,6 +4259,19 @@ type fakeENICreator struct {
 	eniHasEIPCalls  int
 	setSGsErr       error // when set, SetENISecurityGroups fails instead
 	setSGsENIs      []string
+	setSDCErr       error // when set, SetENISourceDestCheck fails instead
+	setSDC          map[string]bool
+}
+
+func (f *fakeENICreator) SetENISourceDestCheck(_ context.Context, _, eniID string, enabled bool) error {
+	if f.setSDCErr != nil {
+		return f.setSDCErr
+	}
+	if f.setSDC == nil {
+		f.setSDC = map[string]bool{}
+	}
+	f.setSDC[eniID] = enabled
+	return nil
 }
 
 func (f *fakeENICreator) ENIHasEIP(_ context.Context, _, _ string) (bool, error) {

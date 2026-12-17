@@ -61,8 +61,15 @@ type Client struct {
 	// DeleteTransitGatewayLinkErr, when set, fails DeleteTransitGatewayLink with no change.
 	DeleteTransitGatewayLinkErr error
 
+	// SyncInterfaceRouteEntriesErr, when set, fails SyncInterfaceRouteEntries
+	// with no change; the writes count only syncs that changed a row.
+	SyncInterfaceRouteEntriesErr    error
+	SyncInterfaceRouteEntriesWrites int
+
 	// UpdateLogicalRouterPolicyErr, when set, fails UpdateLogicalRouterPolicy with no change.
 	UpdateLogicalRouterPolicyErr error
+	// DeleteLogicalSwitchPortErr, when set, fails DeleteLogicalSwitchPort with no change.
+	DeleteLogicalSwitchPortErr error
 }
 
 var _ ovn.Client = (*Client)(nil)
@@ -227,6 +234,9 @@ func (m *Client) CreateLogicalSwitchPortInGroups(_ context.Context, switchName s
 func (m *Client) DeleteLogicalSwitchPort(_ context.Context, switchName string, portName string) error {
 	m.Mu.Lock()
 	defer m.Mu.Unlock()
+	if m.DeleteLogicalSwitchPortErr != nil {
+		return m.DeleteLogicalSwitchPortErr
+	}
 	port, exists := m.Ports[portName]
 	if !exists {
 		return fmt.Errorf("logical switch port %q not found", portName)

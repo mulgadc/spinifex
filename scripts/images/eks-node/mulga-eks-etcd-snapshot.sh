@@ -64,7 +64,7 @@ fi
 # AWS PUT request signs cleanly. aws-cli is not in the image (kept small) — we
 # hand-roll the signed request with curl --aws-sigv4.
 #
-# Note: --aws-sigv4 requires curl >= 7.75 (Alpine 3.21 ships 8.x).
+# Note: --aws-sigv4 requires curl 7.75 or later.
 URL="${SPINIFEX_PREDASTORE_ENDPOINT%/}/${BUCKET}/${KEY}"
 # Capture curl's own exit: piping straight into logger masks it behind logger's
 # (near-always 0), so a failed upload would log "uploaded" and delete the only

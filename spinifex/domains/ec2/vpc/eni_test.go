@@ -3,6 +3,7 @@ package vpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -1083,34 +1085,15 @@ func TestModifyNetworkInterfaceAttribute_SourceDestCheckOnly(t *testing.T) {
 	eniId := createTestENI(t, svc, subnetId)
 
 	// New ENIs default to SourceDestCheck=true
-	desc, err := svc.DescribeNetworkInterfaces(context.Background(), &ec2.DescribeNetworkInterfacesInput{
-		NetworkInterfaceIds: []*string{aws.String(eniId)},
-	}, testAccountID)
-	require.NoError(t, err)
-	require.Len(t, desc.NetworkInterfaces, 1)
-	assert.True(t, *desc.NetworkInterfaces[0].SourceDestCheck)
+	assert.True(t, describedSourceDestCheck(t, svc, eniId))
 
-	// SourceDestCheck=true as the sole attribute is an accepted no-op
-	_, err = svc.ModifyNetworkInterfaceAttribute(context.Background(), &ec2.ModifyNetworkInterfaceAttributeInput{
+	// SourceDestCheck=true as the sole attribute is accepted
+	_, err := svc.ModifyNetworkInterfaceAttribute(context.Background(), &ec2.ModifyNetworkInterfaceAttributeInput{
 		NetworkInterfaceId: aws.String(eniId),
 		SourceDestCheck:    &ec2.AttributeBooleanValue{Value: aws.Bool(true)},
 	}, testAccountID)
 	require.NoError(t, err)
-
-	// Disabling is unsupported: OVN port security always enforces the check
-	_, err = svc.ModifyNetworkInterfaceAttribute(context.Background(), &ec2.ModifyNetworkInterfaceAttributeInput{
-		NetworkInterfaceId: aws.String(eniId),
-		SourceDestCheck:    &ec2.AttributeBooleanValue{Value: aws.Bool(false)},
-	}, testAccountID)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorUnsupported, err.Error())
-
-	desc, err = svc.DescribeNetworkInterfaces(context.Background(), &ec2.DescribeNetworkInterfacesInput{
-		NetworkInterfaceIds: []*string{aws.String(eniId)},
-	}, testAccountID)
-	require.NoError(t, err)
-	require.Len(t, desc.NetworkInterfaces, 1)
-	assert.True(t, *desc.NetworkInterfaces[0].SourceDestCheck)
+	assert.True(t, describedSourceDestCheck(t, svc, eniId))
 }
 
 func TestModifyNetworkInterfaceAttribute_SourceDestCheckOnly_NoSGEvent(t *testing.T) {
@@ -1784,4 +1767,171 @@ func TestModifyNetworkInterfaceAttribute_AttachmentDeleteOnTermination(t *testin
 	require.NoError(t, err)
 	require.NotNil(t, rec.DeleteOnTermination)
 	assert.False(t, *rec.DeleteOnTermination)
+}
+
+// sdcAdmission answers with ok and err, and counts calls to done.
+type sdcAdmission struct {
+	ok    bool
+	err   error
+	calls int
+	dones int
+}
+
+func (a *sdcAdmission) admit(context.Context) (func(), bool, error) {
+	a.calls++
+	return func() { a.dones++ }, a.ok, a.err
+}
+
+func setSourceDestCheck(svc *VPCServiceImpl, eniId string, v bool) error {
+	_, err := svc.ModifyNetworkInterfaceAttribute(context.Background(), &ec2.ModifyNetworkInterfaceAttributeInput{
+		NetworkInterfaceId: aws.String(eniId),
+		SourceDestCheck:    &ec2.AttributeBooleanValue{Value: aws.Bool(v)},
+	}, testAccountID)
+	return err
+}
+
+func describedSourceDestCheck(t *testing.T, svc *VPCServiceImpl, eniId string) bool {
+	t.Helper()
+	desc, err := svc.DescribeNetworkInterfaces(context.Background(), &ec2.DescribeNetworkInterfacesInput{
+		NetworkInterfaceIds: []*string{aws.String(eniId)},
+	}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, desc.NetworkInterfaces, 1)
+	return aws.BoolValue(desc.NetworkInterfaces[0].SourceDestCheck)
+}
+
+func storedENIRevision(t *testing.T, svc *VPCServiceImpl, eniId string) uint64 {
+	t.Helper()
+	entry, err := svc.eniKV.Get(t.Context(), kvstore.AccountKey(testAccountID, eniId))
+	require.NoError(t, err)
+	return entry.Revision()
+}
+
+func TestModifyNetworkInterfaceAttribute_SourceDestCheckFalsePersists(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	a := &sdcAdmission{ok: true}
+	svc.SetInterfaceRouteAdmission(a.admit)
+	subnetId := createTestSubnet(t, svc, createTestVPC(t, svc, "10.0.0.0/16"), "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+
+	require.NoError(t, setSourceDestCheck(svc, eniId, false))
+	assert.False(t, describedSourceDestCheck(t, svc, eniId))
+	rec, err := svc.GetENIRecord(testAccountID, eniId)
+	require.NoError(t, err)
+	require.NotNil(t, rec.SourceDestCheck)
+	assert.False(t, *rec.SourceDestCheck)
+	assert.Equal(t, 1, a.calls)
+	assert.Equal(t, 1, a.dones, "the admission is released once")
+
+	require.NoError(t, setSourceDestCheck(svc, eniId, true))
+	assert.True(t, describedSourceDestCheck(t, svc, eniId))
+	rec, err = svc.GetENIRecord(testAccountID, eniId)
+	require.NoError(t, err)
+	assert.Nil(t, rec.SourceDestCheck, "true is stored as the absent default")
+	assert.Equal(t, 1, a.calls, "true is never gated")
+}
+
+func TestModifyNetworkInterfaceAttribute_SourceDestCheckFalseBelowLevel(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	subnetId := createTestSubnet(t, svc, createTestVPC(t, svc, "10.0.0.0/16"), "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+	rev := storedENIRevision(t, svc, eniId)
+
+	testutil.RequireAWSCode(t, setSourceDestCheck(svc, eniId, false), awserrors.ErrorUnsupported)
+
+	a := &sdcAdmission{ok: false}
+	svc.SetInterfaceRouteAdmission(a.admit)
+	testutil.RequireAWSCode(t, setSourceDestCheck(svc, eniId, false), awserrors.ErrorUnsupported)
+	assert.Equal(t, 1, a.dones)
+
+	a.err = errors.New("level store unavailable")
+	testutil.RequireAWSCode(t, setSourceDestCheck(svc, eniId, false), awserrors.ErrorServerInternal)
+	assert.Equal(t, 2, a.dones)
+
+	assert.Equal(t, rev, storedENIRevision(t, svc, eniId), "nothing is written")
+	assert.True(t, describedSourceDestCheck(t, svc, eniId))
+}
+
+// A customer may not change the check of an interface a service manages.
+func TestModifyNetworkInterfaceAttribute_SourceDestCheckRequesterManaged(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	svc.SetInterfaceRouteAdmission((&sdcAdmission{ok: true}).admit)
+	subnetId := createTestSubnet(t, svc, createTestVPC(t, svc, "10.0.0.0/16"), "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+	require.NoError(t, svc.UpdateENI(testAccountID, eniId, func(r *ENIRecord) {
+		r.Tags = map[string]string{"spinifex:managed-by": "elbv2"}
+	}))
+	rev := storedENIRevision(t, svc, eniId)
+
+	for _, v := range []bool{false, true} {
+		testutil.RequireAWSError(t, setSourceDestCheck(svc, eniId, v),
+			awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
+	}
+	assert.Equal(t, rev, storedENIRevision(t, svc, eniId), "nothing is written")
+}
+
+// A gateway load balancer interface carries no security group, so a customer
+// cannot set one on it.
+func TestModifyNetworkInterfaceAttribute_GroupsOnAGatewayInterface(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	vpcID := createTestVPC(t, svc, "10.0.0.0/16")
+	subnetId := createTestSubnet(t, svc, vpcID, "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+	require.NoError(t, svc.UpdateENI(testAccountID, eniId, func(r *ENIRecord) {
+		r.InterfaceType = InterfaceTypeGatewayLoadBalancerEndpoint
+	}))
+	rev := storedENIRevision(t, svc, eniId)
+
+	_, err := svc.ModifyNetworkInterfaceAttribute(t.Context(), &ec2.ModifyNetworkInterfaceAttributeInput{
+		NetworkInterfaceId: aws.String(eniId), Groups: aws.StringSlice([]string{"sg-00000000000000001"})}, testAccountID)
+	testutil.RequireAWSError(t, err, awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
+	assert.Equal(t, rev, storedENIRevision(t, svc, eniId), "nothing is written")
+}
+
+// olderENIRecord is the record as a daemon before the check field encodes it.
+type olderENIRecord struct {
+	NetworkInterfaceId string            `json:"network_interface_id"`
+	SubnetId           string            `json:"subnet_id"`
+	VpcId              string            `json:"vpc_id"`
+	PrivateIpAddress   string            `json:"private_ip_address"`
+	MacAddress         string            `json:"mac_address"`
+	Description        string            `json:"description"`
+	Status             string            `json:"status"`
+	SecurityGroupIds   []string          `json:"security_group_ids,omitempty"`
+	Tags               map[string]string `json:"tags"`
+}
+
+// An older writer's rewrite drops the disabled check, so the drain must count
+// such interfaces before any older daemon returns.
+func TestSourceDestCheck_OlderWriterDropsIt(t *testing.T) {
+	t.Parallel()
+	svc := setupTestVPCService(t)
+	svc.SetInterfaceRouteAdmission((&sdcAdmission{ok: true}).admit)
+	js := testutil.NewJetStream(t, svc.natsConn)
+	subnetId := createTestSubnet(t, svc, createTestVPC(t, svc, "10.0.0.0/16"), "10.0.1.0/24")
+	eniId := createTestENI(t, svc, subnetId)
+	require.NoError(t, setSourceDestCheck(svc, eniId, false))
+	n, err := CountSourceDestCheckDisabled(t.Context(), js)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	key := kvstore.AccountKey(testAccountID, eniId)
+	entry, err := svc.eniKV.Get(t.Context(), key)
+	require.NoError(t, err)
+	var older olderENIRecord
+	require.NoError(t, json.Unmarshal(entry.Value(), &older))
+	older.Description = "changed by an older daemon"
+	data, err := json.Marshal(older)
+	require.NoError(t, err)
+	_, err = svc.eniKV.Update(t.Context(), key, data, entry.Revision())
+	require.NoError(t, err)
+
+	assert.True(t, describedSourceDestCheck(t, svc, eniId))
+	n, err = CountSourceDestCheckDisabled(t.Context(), js)
+	require.NoError(t, err)
+	assert.Zero(t, n)
 }

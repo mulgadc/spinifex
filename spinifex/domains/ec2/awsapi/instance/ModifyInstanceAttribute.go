@@ -97,6 +97,20 @@ func ModifyInstanceAttribute(ctx context.Context, input *ec2.ModifyInstanceAttri
 		return ec2.ModifyInstanceAttributeOutput{}, nil
 	}
 
+	// The check lives on the interface, but a running instance's record is
+	// held by its owner, so the owner writes both.
+	if input.SourceDestCheck != nil && input.SourceDestCheck.Value != nil {
+		cmd := ec2v1.EC2InstanceCommand{
+			ID:                  *input.InstanceId,
+			Attributes:          ec2v1.EC2CommandAttributes{SetSourceDestCheck: true},
+			SourceDestCheckData: &ec2v1.SourceDestCheckData{Value: *input.SourceDestCheck.Value},
+		}
+		if _, err := routeInstanceMutation[ec2.ModifyInstanceAttributeOutput](ctx, natsConn, *input.InstanceId, accountID, cmd, "ec2.ModifyInstanceAttribute", input); err != nil {
+			return ec2.ModifyInstanceAttributeOutput{}, err
+		}
+		return ec2.ModifyInstanceAttributeOutput{}, nil
+	}
+
 	if _, err := natsmsg.NATSRequest[ec2.ModifyInstanceAttributeOutput](ctx, natsConn, "ec2.ModifyInstanceAttribute", input, 30*time.Second, accountID); err != nil {
 		slog.ErrorContext(ctx, "ModifyInstanceAttribute: request failed", "instance_id", *input.InstanceId, "err", err)
 		return ec2.ModifyInstanceAttributeOutput{}, err

@@ -235,6 +235,7 @@ func populatedVM() *vm.VM {
 		ENIId:                           "eni-1",
 		ENIMac:                          "aa:bb:cc:dd:ee:01",
 		ExtraENIs:                       []vm.ExtraENI{{ENIID: "eni-2"}},
+		Trunk:                           &vm.TrunkNIC{Port: "trunk-lb1", MAC: "02:00:00:00:00:99"},
 		PublicIP:                        "203.0.113.10",
 		PublicIPPool:                    "pool-1",
 		PublicIPAllocID:                 "eipalloc-1",

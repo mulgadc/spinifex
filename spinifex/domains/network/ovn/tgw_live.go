@@ -31,7 +31,7 @@ func (c *LiveClient) EnsureTransitGatewayLink(ctx context.Context, attachmentID 
 		if err != nil {
 			return fmt.Errorf("list static routes on %s: %w", lr.Name, err)
 		}
-		owned := ownedSync{c: c, lr: lr, owner: attachmentID}
+		owned := ownedSync{c: c, lr: lr, key: ExternalIDTGWAttachmentID, owner: attachmentID}
 		policyOps, perr := syncOwnedOps(owned, &lr.Policies, policies, end.Policies, policyStamp, PolicyKey, samePolicy, "lrp_")
 		routeOps, rerr := syncOwnedOps(owned, &lr.StaticRoutes, routes, end.Routes, routeStamp, StaticRouteKey, sameStaticRoute, "route_")
 		if err := errors.Join(perr, rerr); err != nil {
@@ -44,6 +44,35 @@ func (c *LiveClient) EnsureTransitGatewayLink(ctx context.Context, attachmentID 
 	}
 	if err := c.transactOps(ctx, ops); err != nil {
 		return fmt.Errorf("transit gateway link %s transact: %w", attachmentID, err)
+	}
+	return nil
+}
+
+func (c *LiveClient) SyncInterfaceRouteEntries(ctx context.Context, router, vpcID string, policies []nbdb.LogicalRouterPolicy, routes []nbdb.LogicalRouterStaticRoute) error {
+	lr, err := c.GetLogicalRouter(ctx, router)
+	if err != nil {
+		return fmt.Errorf("interface route entries: %w", err)
+	}
+	havePolicies, err := rowsIn(ctx, c, lr.Policies, policyStamp)
+	if err != nil {
+		return fmt.Errorf("list policies on %s: %w", lr.Name, err)
+	}
+	haveRoutes, err := rowsIn(ctx, c, lr.StaticRoutes, routeStamp)
+	if err != nil {
+		return fmt.Errorf("list static routes on %s: %w", lr.Name, err)
+	}
+	owned := ownedSync{c: c, lr: lr, key: ExternalIDENIRouteVPC, owner: vpcID}
+	policyOps, perr := syncOwnedOps(owned, &lr.Policies, havePolicies, policies, policyStamp, PolicyKey, samePolicy, "lrp_")
+	routeOps, rerr := syncOwnedOps(owned, &lr.StaticRoutes, haveRoutes, routes, routeStamp, StaticRouteKey, sameStaticRoute, "route_")
+	if err := errors.Join(perr, rerr); err != nil {
+		return err
+	}
+	ops := slices.Concat(policyOps, routeOps)
+	if len(ops) == 0 {
+		return nil
+	}
+	if err := c.transactOps(ctx, ops); err != nil {
+		return fmt.Errorf("interface route entries of %s transact: %w", vpcID, err)
 	}
 	return nil
 }
@@ -94,17 +123,18 @@ func samePtr[T comparable](a, b *T) bool {
 	return *a == *b
 }
 
-// ownedSync is the router and owner one syncOwnedOps call works on.
+// ownedSync is the router and owner one syncOwnedOps call works on. A row is
+// the owner's when its external ID key holds owner.
 type ownedSync struct {
 	c     *LiveClient
 	lr    *nbdb.LogicalRouter
+	key   string
 	owner string
 }
 
-// syncOwnedOps makes the rows in rows stamped with o's owner, reroutes aside,
-// exactly want,
-// matched by key: equal rows are kept, drifted ones rewritten in place, and
-// the rest created or deleted with their attach on *field.
+// syncOwnedOps makes the rows in rows that o owns, reroutes aside, exactly
+// want, matched by key: equal rows are kept, drifted ones rewritten in place,
+// and the rest created or deleted with their attach on *field.
 func syncOwnedOps[T any](o ownedSync, field *[]string, rows, want []T, at stamp[T], key func(*T) string, same func(cur, want *T) bool, prefix string) ([]ovsdb.Operation, error) {
 	wanted := make(map[string]bool, len(want))
 	for i := range want {
@@ -115,7 +145,7 @@ func syncOwnedOps[T any](o ownedSync, field *[]string, rows, want []T, at stamp[
 	var stale []string
 	for i := range rows {
 		uuid, ext := at(&rows[i])
-		if ext[ExternalIDTGWAttachmentID] != o.owner || ext[ExternalIDRole] == TransitGatewayRerouteRole {
+		if ext[o.key] != o.owner || ext[ExternalIDRole] == TransitGatewayRerouteRole {
 			continue
 		}
 		k := key(&rows[i])

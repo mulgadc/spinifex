@@ -49,7 +49,7 @@ Pinned model source: `github.com/aws/api-models-aws@e10d6a1c5ac3, 2026-10-28`.
 
 ## ec2
 
-`2016-11-15` — 161 of 811 modelled operations implemented (19.9%), 0 stubbed, 186 require SDK v2, 35 not applicable, 0 registered outside the pinned model.
+`2016-11-15` — 170 of 811 modelled operations implemented (21.0%), 0 stubbed, 186 require SDK v2, 35 not applicable, 0 registered outside the pinned model.
 
 ### Not implemented
 
@@ -58,7 +58,6 @@ Pinned model source: `github.com/aws/api-models-aws@e10d6a1c5ac3, 2026-10-28`.
 - `AcceptTransitGatewayMulticastDomainAssociations`
 - `AcceptTransitGatewayPeeringAttachment`
 - `AcceptTransitGatewayVpcAttachment`
-- `AcceptVpcEndpointConnections`
 - `AdvertiseByoipCidr`
 - `AllocateHosts`
 - `AllocateIpamPoolCidr`
@@ -144,7 +143,6 @@ Pinned model source: `github.com/aws/api-models-aws@e10d6a1c5ac3, 2026-10-28`.
 - `CreateVerifiedAccessInstance`
 - `CreateVerifiedAccessTrustProvider`
 - `CreateVpcEndpointConnectionNotification`
-- `CreateVpcEndpointServiceConfiguration`
 - `CreateVpnConnection`
 - `CreateVpnConnectionRoute`
 - `CreateVpnGateway`
@@ -197,7 +195,6 @@ Pinned model source: `github.com/aws/api-models-aws@e10d6a1c5ac3, 2026-10-28`.
 - `DeleteVerifiedAccessInstance`
 - `DeleteVerifiedAccessTrustProvider`
 - `DeleteVpcEndpointConnectionNotifications`
-- `DeleteVpcEndpointServiceConfigurations`
 - `DeleteVpnConnection`
 - `DeleteVpnConnectionRoute`
 - `DeleteVpnGateway`
@@ -295,9 +292,6 @@ Pinned model source: `github.com/aws/api-models-aws@e10d6a1c5ac3, 2026-10-28`.
 - `DescribeVerifiedAccessInstances`
 - `DescribeVerifiedAccessTrustProviders`
 - `DescribeVpcEndpointConnectionNotifications`
-- `DescribeVpcEndpointConnections`
-- `DescribeVpcEndpointServiceConfigurations`
-- `DescribeVpcEndpointServicePermissions`
 - `DescribeVpnConnections`
 - `DescribeVpnGateways`
 - `DetachVerifiedAccessTrustProvider`
@@ -429,9 +423,7 @@ Pinned model source: `github.com/aws/api-models-aws@e10d6a1c5ac3, 2026-10-28`.
 - `ModifyVerifiedAccessTrustProvider`
 - `ModifyVolumeAttribute`
 - `ModifyVpcEndpointConnectionNotification`
-- `ModifyVpcEndpointServiceConfiguration`
 - `ModifyVpcEndpointServicePayerResponsibility`
-- `ModifyVpcEndpointServicePermissions`
 - `ModifyVpcTenancy`
 - `ModifyVpnConnection`
 - `ModifyVpnConnectionOptions`
@@ -452,7 +444,6 @@ Pinned model source: `github.com/aws/api-models-aws@e10d6a1c5ac3, 2026-10-28`.
 - `RejectTransitGatewayMulticastDomainAssociations`
 - `RejectTransitGatewayPeeringAttachment`
 - `RejectTransitGatewayVpcAttachment`
-- `RejectVpcEndpointConnections`
 - `ReleaseHosts`
 - `ReleaseIpamPoolAllocation`
 - `ReplaceNetworkAclAssociation`

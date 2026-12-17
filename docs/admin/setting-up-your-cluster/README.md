@@ -22,7 +22,7 @@ resources:
 ## Table of Contents
 
 - [1. Import an AMI](#1-import-an-ami)
-  - [Option C: Import the system base images](#option-c-import-the-system-base-images)
+  - [Import the system base images](#import-the-system-base-images)
 - [2. Create an SSH Key](#2-create-an-ssh-key)
 - [3. Create a VPC and Public Subnet](#3-create-a-vpc-and-public-subnet)
 - [4. Launch an Instance](#4-launch-an-instance)
@@ -40,64 +40,43 @@ This guide walks through the first steps on a freshly installed cluster: importi
 
 ## Prerequisites
 
-- Spinifex installed and running — see [Single-Node Install](/docs/install), [Multi-Node Install](/docs/install-multi-node), or [Source Install](/docs/install-source)
-- AWS CLI configured with the `spinifex` profile:
+- Spinifex installed and running. See [Single-Node Install](/docs/install), [Multi-Node Install](/docs/install-multi-node), or [Source Install](/docs/install-source).
+- A shell on a Spinifex node. Run every block in this guide in that shell, in order.
+
+Set these variables once. Every later block uses them:
 
 ```bash
-export AWS_PROFILE=spinifex
+export AWS_PROFILE=spinifex AWS_PAGER=""
+ARCH=$(uname -m | sed 's/aarch64/arm64/')
+INSTANCE_TYPE=t3.micro; [ "$ARCH" = arm64 ] && INSTANCE_TYPE=t4g.micro
+echo "$ARCH $INSTANCE_TYPE"
 ```
+
+`ARCH` is `x86_64` or `arm64`. On an arm64 host such as the NVIDIA GB10, see also [NVIDIA Spark (GB10)](https://docs.mulgadc.com/hardware/nvidia/spark).
 
 ## Instructions
 
 ## 1. Import an AMI
 
-### Option A: Import a bundled image
+### Import Ubuntu
 
-List the bundled images and import one matching your architecture:
-
-```bash
-spx admin images list
-```
-
-```
-NAME                    | DISTRO | VERSION | ARCH   | BOOT
-debian-13-arm64         | debian | 13      | arm64  | uefi
-debian-13-x86_64        | debian | 13      | x86_64 | uefi
-ubuntu-26.04-arm64      | ubuntu | 26.04   | arm64  | uefi
-ubuntu-26.04-x86_64     | ubuntu | 26.04   | x86_64 | uefi
-```
+Import Ubuntu 26.04 for your architecture. The import prints the AMI ID, and the block keeps it in `AMI_ID`:
 
 ```bash
-spx admin images import --name ubuntu-26.04-x86_64
+AMI_ID=$(sudo spx admin images import --name ubuntu-26.04-$ARCH | tee /dev/stderr | awk '/Image-ID/ {print $NF}')
+echo "$AMI_ID"
 ```
 
-Verify the import and note the AMI ID:
+`spx admin images list` shows the other bundled images. To import a local image file, see `spx admin images import --help`.
+
+### Import the system base images
+
+RDS, ECS and EKS each launch from an image of their own, and the install does not import them. Until you import them, `CreateDBInstance`, `CreateCluster` and `CreateNodegroup` fail. Import them one at a time:
 
 ```bash
-AMI_ID=$(aws ec2 describe-images --query 'Images[0].ImageId' --output text)
-```
-
-### Option B: Import a local image file
-
-```bash
-spx admin images import --file ~/images/ubuntu-26.04-server-cloudimg-amd64.img --checksum ~/images/SHA256SUMS --distro ubuntu --version 26.04 --arch x86_64 --boot-mode uefi
-```
-
-Verify the import and note the AMI ID:
-
-```bash
-AMI_ID=$(aws ec2 describe-images --query 'Images[0].ImageId' --output text)
-```
-
-### Option C: Import the system base images
-
-**RDS, ECS and EKS each launch from an image of their own, and none of them is imported for you.** Until these are in the catalog, `CreateDBInstance`, `CreateCluster` and `CreateNodegroup` all fail at the point they go looking for a node image — so a cluster without them has those three services present in the API and unusable in practice. Import them once, now, and the install is functional from the start.
-
-Run these one at a time rather than in parallel, so predastore is not taking four concurrent uploads:
-
-```bash
+SUFFIX=""; [ "$ARCH" = arm64 ] && SUFFIX=-arm64
 for img in spinifex-rds-postgres spinifex-rds-mariadb spinifex-ecs-node spinifex-eks-node; do
-    sudo spx admin images import --name "$img" --config /etc/spinifex/spinifex.toml
+    sudo spx admin images import --name "$img$SUFFIX"
 done
 ```
 
@@ -105,49 +84,26 @@ done
 | ----------------------- | -------------------------------- | ----------------------------------------------- |
 | `spinifex-rds-postgres` | RDS, `--engine postgres`         | Alpine 3.24.1 + PostgreSQL 18 + `rds-init`      |
 | `spinifex-rds-mariadb`  | RDS, `--engine mariadb`          | Alpine 3.24.1 + MariaDB 11.8 + `rds-init`       |
-| `spinifex-ecs-node`     | ECS container instances          | Alpine 3.21.7 + containerd + ecs-agent          |
-| `spinifex-eks-node`     | EKS control plane and nodegroups | Alpine 3.21.7 + K3s v1.32.5 + eks-token-webhook + eks-etcd-member |
+| `spinifex-ecs-node`     | ECS container instances          | Alpine 3.24.1 + containerd + ecs-agent          |
+| `spinifex-eks-node`     | EKS control plane and nodegroups | Alpine 3.24.1 + K3s v1.32.5 + eks-token-webhook + eks-etcd-member |
 
-All four boot **BIOS**, unlike the distro images, which boot UEFI. That is a property of how they are built and nothing you need to pass.
+For GPU workloads on an x86_64 host, also import `spinifex-ecs-node-gpu` and `spinifex-eks-node-gpu`.
 
-If you run GPU workloads, add `spinifex-ecs-node-gpu` and `spinifex-eks-node-gpu` as well — Ubuntu 26.04 with the NVIDIA driver, selected automatically for a GPU instance type. They boot UEFI and they are large, so import them only if you have GPUs.
+**After an upgrade.** A release can publish new system images, for example with a kernel security fix, and the catalogue then shows the new version. The release page appears before its images finish uploading to `iso.mulgadc.com`, and until then an import by name gets the previous image. So import again only after the upload is complete:
 
-> [!IMPORTANT]
-> **These register under generic names, and that is correct.** `describe-images` shows `spinifex-eks-node` and `spinifex-ecs-node` both as `ami-alpine-3.21.7-x86_64`, and the two RDS images both as `ami-alpine-3.24.1-x86_64`. Nothing resolves them by name: ECS and EKS find theirs by the `spinifex:managed-by=ecs|eks` tag, and RDS by `spinifex:managed-by=rds` plus the `engine` and `engine-version` tags. **Verify the tags, not the names** — four rows with duplicate-looking names is what success looks like:
->
-> ```bash
-> aws ec2 describe-images \
->   --filters 'Name=tag-key,Values=spinifex:managed-by' \
->   --query 'Images[].[ImageId,State,Tags[?Key==`spinifex:managed-by`].Value|[0],Tags[?Key==`engine`].Value|[0]]' \
->   --output text
-> ```
-
-`spx admin images list --config /etc/spinifex/spinifex.toml` on a node shows the whole catalog, including the images not imported here.
+1. Import with `--force`, so that a cached copy of the previous image is not used: `sudo spx admin images import --name <image> --force`.
+2. Compare the digest that `sudo spx admin images describe --image-id <ami-id>` prints with `https://iso.mulgadc.com/system-ami/<image>-<arch>.qcow2.sha256` (for example `spinifex-eks-node-x86_64.qcow2.sha256`). If they differ, wait and import again with `--force`.
+3. Replace the running instances. See [ECS](https://docs.mulgadc.com/containers/ecs) and [EKS](https://docs.mulgadc.com/containers/eks) for the steps. For the GB10, see [NVIDIA Spark (GB10)](https://docs.mulgadc.com/hardware/nvidia/spark).
 
 ## 2. Create an SSH Key
 
-### Option A: Import an existing key
+The block makes the private key `~/.ssh/spinifex-key` only if it does not exist, and registers its public key only if `spinifex-key` is not registered. You can run it again safely:
 
 ```bash
-aws ec2 import-key-pair \
-  --key-name "spinifex-key" \
-  --public-key-material fileb://~/.ssh/id_rsa.pub
-```
-
-### Option B: Create a new key pair
-
-```bash
-aws ec2 create-key-pair --key-name spinifex-key \
-  | jq -r '.KeyMaterial | rtrimstr("\n")' > ~/.ssh/spinifex-key
-
-chmod 600 ~/.ssh/spinifex-key
+[ -f ~/.ssh/spinifex-key ] || ssh-keygen -t ed25519 -N "" -f ~/.ssh/spinifex-key
 ssh-keygen -y -f ~/.ssh/spinifex-key > ~/.ssh/spinifex-key.pub
-```
-
-Verify:
-
-```bash
-aws ec2 describe-key-pairs
+aws ec2 describe-key-pairs --key-names spinifex-key >/dev/null 2>&1 || \
+  aws ec2 import-key-pair --key-name spinifex-key --public-key-material fileb://$HOME/.ssh/spinifex-key.pub
 ```
 
 ## 3. Create a VPC and Public Subnet
@@ -206,7 +162,7 @@ aws ec2 associate-route-table \
 
 ### Enable Auto-Assign Public IP
 
-Give every instance launched into the subnet a routable public IP, making it directly reachable from your network.
+Give every instance launched into the subnet a routable public IP, making it directly reachable from your network. In `nat` mode with no public pool, skip this step and reach instances by their private IP through the host, as [Host access to instances](/docs/external-connectivity-modes#host-access-to-instances-jumpbox-pattern) describes.
 
 ```bash
 aws ec2 modify-subnet-attribute \
@@ -247,44 +203,29 @@ aws ec2 describe-security-groups --group-ids $SG_ID
 
 ## 4. Launch an Instance
 
-Launch an instance in the public subnet on a `t3.micro` (2 vCPU / 1 GiB).
-
-> **Note:** On an **arm64** host, use `t4g.micro` instead of `t3.micro`.
+Launch an instance in the public subnet. `INSTANCE_TYPE` is `t3.micro` on x86_64 and `t4g.micro` on arm64:
 
 ```bash
 INSTANCE_ID=$(aws ec2 run-instances \
   --image-id $AMI_ID \
-  --instance-type t3.micro \
+  --instance-type $INSTANCE_TYPE \
   --key-name spinifex-key \
   --subnet-id $SUBNET_ID \
+  --security-group-ids $SG_ID \
   --count 1 \
   --query 'Instances[0].InstanceId' --output text)
+
+aws ec2 wait instance-running --instance-ids $INSTANCE_ID
+PUBLIC_IP=$(aws ec2 describe-instances --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+echo "$INSTANCE_ID $PUBLIC_IP"
 ```
 
-Wait for the instance to reach `running` state:
-
-```bash
-aws ec2 describe-instances --instance-ids $INSTANCE_ID \
-  --query 'Reservations[0].Instances[0].[State.Name, PrivateIpAddress, PublicIpAddress]' \
-  --output text
-```
-
-Expected output:
-
-```
-running    10.200.1.4    192.168.1.155
-```
-
-The instance has both a private IP (VPC overlay) and a public IP (from your external pool, routable on your network).
+The public IP comes from your external pool and is routable on your network.
 
 ## 5. Connect via SSH
 
-SSH directly to the instance's public IP:
-
 ```bash
-PUBLIC_IP=$(aws ec2 describe-instances --instance-ids $INSTANCE_ID \
-  --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
-
 ssh -i ~/.ssh/spinifex-key ubuntu@$PUBLIC_IP
 ```
 

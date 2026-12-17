@@ -29,7 +29,7 @@ A whole suite is the pair of cells, so a dispatch selecting one suite names both
 
 ### `single` — the broad single-node EC2/EBS/VPC surface
 
-The largest suite, 33 top-level tests. Notable entry points:
+The largest suite, 34 top-level tests. Notable entry points:
 
 - **`TestVPCEgressPaths`** — **the authority on subnet egress semantics.** One VPC with a public and a private subnet, sharing two guests across four stages: `PublicSubnetEgress` (IGW egress works), `RouteBeforeSubnet` (a regression guard for an IGW route installed on the main route table before the subnet exists), the NAT Gateway rounds, and `EIPFlip` (associating an Elastic IP onto a running instance).
   - **`NATBaseline` hard-fails if a private-subnet guest reaches the internet with no NAT Gateway.** `NATGatewayUp` then proves egress appears and `NATGatewayDown` that it disappears. `SPINIFEX_VPCEGRESS_NAT_ROUNDS` repeats the up/down cycle for a soak run.
@@ -47,6 +47,9 @@ The largest suite, 33 top-level tests. Notable entry points:
   - **Two recorded divergences are asserted as they are:** a secondary interface in a subnet whose table holds the endpoint still has no path (while it reaches the bastion), and a customer `/32` route to the gate address does not override the endpoint.
   - **The tofu-examples cell also applies an S3 gateway endpoint through Terraform.** The `bastion-private-subnet` workbook puts the endpoint on its private route table, its private instance must get S3's `AccessDenied` for an unsigned request through it, and the second plan must be clean.
   - **`DeleteVpcFence`** proves `DeleteVpc` answers `DependencyViolation` when an endpoint is its only dependency and succeeds once it is gone, and that `DeleteRouteTable` of a table the endpoint lists succeeds and drops it from the endpoint.
+- **`TestENIRoute`** — a route to a network interface on the datapath. An appliance instance in a public subnet gets a second interface in its own subnet, with `SourceDestCheck` set to false, and does its own NAT. A private subnet routes `0.0.0.0/0` to that interface.
+  - **`RouteReachesAppliance`** captures the private instance's packets to an internet address on the appliance's inside interface, and the route describes `active` with the appliance's instance ID. **`InternetThroughAppliance`** proves the private instance reaches the internet through the appliance; it skips when the appliance itself has no internet egress on the host network.
+  - **`ForgedSourceDropped`** proves that a packet from an address the sender does not hold never leaves a port with the check enabled, against a control packet from the sender's own address. The forged address is the appliance's inside interface, a member of the same security group, which the receiver admits, so only the sender's port lock can drop it. **`DeleteRoute`** proves the packets stop reaching the appliance and the private instance has no egress.
 - `TestSGPolicyDatapath`, `TestSGReachabilityPolicy` — security groups as an actual datapath, not just API state.
 - `TestWANEgressSMTPBlock` — egress port blocking.
 - `TestInstanceMetadata` — IMDS from inside a guest.
@@ -138,6 +141,18 @@ Three entry points, in the order they run:
 **Its own suite and its own cell, for instancerecovery's reasons plus one.** It takes a node away, so anything sharing the environment reports that outage as its own failure; it needs its own VPC, public subnet and a backend placement no shared fixture describes; and a failure here has to read as "the load balancer did not survive its host" rather than as one more red subtest in a suite about load balancer features.
 
 **A dead data NIC is the other half, and there the state does change.** `LBSelfHealsADeadDataNIC` disables one data NIC of a running load balancer guest through a second QMP client and runs for an internet-facing NLB and an internal ALB. The backends and an unrelated customer instance share the subnet with the load balancer. A state watch samples `DescribeLoadBalancers` every two seconds and requires the sequence `active`, `active_impaired`, `active` with nothing in between, while the internet-facing run also watches the name continuously and serves traffic through it within five minutes. Afterwards the guest, its interfaces and its address are unchanged but its process is not, the backends and the bystander keep their instance ID, launch time and process (ADR-0003:S7), and the daemon journals exactly one `ELBv2 data-path repair started` line carrying the fields an operator needs. The internal ALB has no client inside the VPC, so it asserts the state sequence and target health rather than traffic through its name.
+
+### `gwlb` — gateway load balancers and their endpoints (multi-node)
+
+**Traffic between two subnets of a consumer VPC goes through appliances that a provider in another account runs.** The provider puts two appliance instances behind a gateway load balancer with a `GENEVE` target group and publishes it as an endpoint service. The consumer, a second account that the suite creates, makes a gateway load balancer endpoint, and the provider accepts it. Two route tables send each subnet's traffic for the other subnet to the endpoint.
+
+**The appliance is a small GENEVE reflector, not `gwlbtun`.** It sends each packet back with its options unchanged and writes one console line for each new inner flow, with the three GWLB options. The suite requires the endpoint ID in option 1, attachment 0 in option 2 and a cookie in option 3, for the request and for the reply.
+
+**The MTU path is measured from the guest.** The client reads its interface MTU and sends a ping with DF set of the full MTU, which must pass both ways. On the CI underlay of 1500 bytes with IPsec, that packet reaches the appliance as two fragments. The 8500-byte drop is a forwarder unit test, because CI has no jumbo underlay.
+
+**Failover, the edge association rules and the delete order follow.** The suite terminates one appliance. When the target is unhealthy, each new flow from the client must reach the app. On an internet gateway edge table, `0.0.0.0/0` gets `RouteNotSupported`, a prefix that is not a subnet gets `InvalidParameterValue`, and a second table for the same gateway gets `Resource.AlreadyAssociated`. An available endpoint keeps its service, and the service keeps the load balancer, until each is deleted in order.
+
+**In the multi-node set.** The suite fails, and does not skip, when `CreateLoadBalancer` refuses the `gateway` type. Ingress and egress through an internet gateway edge association with an Elastic IP, and `gwlbtun` interop, are not covered.
 
 ### `iam` — everything IAM and STS
 

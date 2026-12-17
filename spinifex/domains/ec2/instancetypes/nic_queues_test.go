@@ -2,13 +2,13 @@ package instancetypes
 
 import "testing"
 
-// A guest NIC gets one queue pair per vCPU, so a customer type below 2 vCPUs
-// would expose fewer queues than ENA's smallest. MIG profiles, including the
-// fallback for an unknown one, count too. System types are exempt.
+// A guest NIC gets one queue pair per vCPU, so a type below 2 vCPUs exposes fewer
+// queues than ENA's smallest. MIG profiles and the unknown fallback count too.
+// System types and the 1 vCPU pico size, with its single queue pair, are exempt.
 func TestCustomerFamilies_HaveAtLeastTwoVCPUs(t *testing.T) {
 	for _, fam := range instanceFamilyDefs {
 		for _, size := range fam.sizes {
-			if IsSystemType(fam.name + "." + size.suffix) {
+			if IsSystemType(fam.name+"."+size.suffix) || size.suffix == "pico" {
 				continue
 			}
 			if size.vcpus < 2 {

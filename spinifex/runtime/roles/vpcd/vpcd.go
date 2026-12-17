@@ -25,6 +25,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
 	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
 	ec2tgw "github.com/mulgadc/spinifex/spinifex/domains/ec2/tgw"
+	ec2vpcendpoint "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcendpoint"
 	ec2vpcpeering "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpcpeering"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/dhcp"
@@ -820,6 +821,13 @@ func launchService(cfg *Config) error {
 		FlowsBarrier:       flowsBarrier,
 		MarkPeeringActive:  peeringStore.MarkActive,
 		MarkPeeringCleaned: peeringStore.MarkCleaned,
+		MarkGWLBPortReleased: func(ctx context.Context, accountID, endpointID string) error {
+			kv, err := js.KeyValue(ctx, ec2vpcendpoint.KVBucketVpcEndpoints)
+			if err != nil {
+				return fmt.Errorf("open %s: %w", ec2vpcendpoint.KVBucketVpcEndpoints, err)
+			}
+			return ec2vpcendpoint.MarkPortReleased(ctx, kv, accountID, endpointID)
+		},
 		TransitGateways: reconcile.TransitGatewayHooks{
 			PrepareAttachment: func(ctx context.Context, accountID, id string) error {
 				_, err := tgwStore.PrepareAttachment(ctx, accountID, id)
@@ -909,6 +917,9 @@ func launchService(cfg *Config) error {
 	// Gateway endpoint capture, proxy view and status, on every node: the
 	// capture rules and the proxy serve this host's own guests.
 	if endpoints != nil {
+		endpoints.interfaceRows = func(ctx context.Context) (reconcile.InterfaceRouteRows, error) {
+			return reconcile.CountInterfaceRouteRows(ctx, leader, liveClient)
+		}
 		statusSub, err := endpoints.run(loopCtx, nc, js)
 		if err != nil {
 			return err

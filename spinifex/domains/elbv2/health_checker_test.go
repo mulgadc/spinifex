@@ -468,3 +468,21 @@ func TestHandleHealthReportDirect_LegacyNameTriggersReRender(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, TargetHealthInitial, stored.Targets[0].HealthState)
 }
+
+// A target deregistered between the health scan and its write stays draining,
+// so it takes no new flows and leaves after its delay.
+func TestApplyHealthStates_KeepsATargetDeregisteredSinceTheScan(t *testing.T) {
+	scanned := map[string]Target{
+		targetKey("i-a", 6081): {Id: "i-a", Port: 6081, HealthState: TargetHealthHealthy},
+		targetKey("i-b", 6081): {Id: "i-b", Port: 6081, HealthState: TargetHealthHealthy},
+	}
+	rec := &TargetGroupRecord{Targets: []Target{
+		{Id: "i-a", Port: 6081, HealthState: TargetHealthDraining},
+		{Id: "i-b", Port: 6081, HealthState: TargetHealthInitial},
+	}}
+	changed, err := applyHealthStates(scanned)(rec)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, TargetHealthDraining, rec.Targets[0].HealthState)
+	assert.Equal(t, TargetHealthHealthy, rec.Targets[1].HealthState)
+}

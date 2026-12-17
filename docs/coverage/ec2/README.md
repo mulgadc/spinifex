@@ -18,7 +18,7 @@ tags:
 
 ## Overview
 
-Spinifex implements **161 operations** in the EC2 `2016-11-15` API model.
+Spinifex implements **170 operations** in the EC2 `2016-11-15` API model.
 
 ### Spot Instances Are a Mock
 
@@ -47,6 +47,7 @@ While it does, `DisableEbsEncryptionByDefault` is refused with `OperationNotPerm
 
 | Operation |
 |---|
+| `AcceptVpcEndpointConnections` |
 | `AcceptVpcPeeringConnection` |
 | `AllocateAddress` |
 | `AssociateAddress` |
@@ -82,6 +83,7 @@ While it does, `DisableEbsEncryptionByDefault` is refused with `OperationNotPerm
 | `CreateVolume` |
 | `CreateVpc` |
 | `CreateVpcEndpoint` |
+| `CreateVpcEndpointServiceConfiguration` |
 | `CreateVpcPeeringConnection` |
 | `DeleteEgressOnlyInternetGateway` |
 | `DeleteInternetGateway` |
@@ -101,6 +103,7 @@ While it does, `DisableEbsEncryptionByDefault` is refused with `OperationNotPerm
 | `DeleteTransitGatewayVpcAttachment` |
 | `DeleteVolume` |
 | `DeleteVpc` |
+| `DeleteVpcEndpointServiceConfigurations` |
 | `DeleteVpcEndpoints` |
 | `DeleteVpcPeeringConnection` |
 | `DeregisterImage` |
@@ -149,6 +152,9 @@ While it does, `DisableEbsEncryptionByDefault` is refused with `OperationNotPerm
 | `DescribeVolumes` |
 | `DescribeVolumesModifications` |
 | `DescribeVpcAttribute` |
+| `DescribeVpcEndpointConnections` |
+| `DescribeVpcEndpointServiceConfigurations` |
+| `DescribeVpcEndpointServicePermissions` |
 | `DescribeVpcEndpointServices` |
 | `DescribeVpcEndpoints` |
 | `DescribeVpcPeeringConnections` |
@@ -186,10 +192,13 @@ While it does, `DisableEbsEncryptionByDefault` is refused with `OperationNotPerm
 | `ModifyVolume` |
 | `ModifyVpcAttribute` |
 | `ModifyVpcEndpoint` |
+| `ModifyVpcEndpointServiceConfiguration` |
+| `ModifyVpcEndpointServicePermissions` |
 | `ModifyVpcPeeringConnectionOptions` |
 | `MonitorInstances` |
 | `RebootInstances` |
 | `RegisterImage` |
+| `RejectVpcEndpointConnections` |
 | `RejectVpcPeeringConnection` |
 | `ReleaseAddress` |
 | `ReplaceIamInstanceProfileAssociation` |

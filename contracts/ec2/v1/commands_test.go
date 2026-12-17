@@ -28,6 +28,7 @@ func TestEC2InstanceCommandJSONContract(t *testing.T) {
 			ModifyInstanceMetadataOptions: true,
 			SetDisableApiTermination:      true,
 			SetSecurityGroups:             true,
+			SetSourceDestCheck:            true,
 		},
 		AttachVolumeData:          &AttachVolumeData{VolumeID: "vol-1", Device: "/dev/sdf"},
 		DetachVolumeData:          &DetachVolumeData{VolumeID: "vol-2", Device: "/dev/sdg", Force: true},
@@ -47,6 +48,7 @@ func TestEC2InstanceCommandJSONContract(t *testing.T) {
 		},
 		DisableApiTerminationData: &DisableApiTerminationData{Value: false},
 		SecurityGroupsData:        &SecurityGroupsData{GroupIDs: []string{"sg-1", "sg-2"}},
+		SourceDestCheckData:       &SourceDestCheckData{Value: false, Reset: true},
 	}
 
 	data, err := json.Marshal(command)
@@ -69,7 +71,8 @@ func TestEC2InstanceCommandJSONContract(t *testing.T) {
 			"set_instance_monitoring": true,
 			"modify_instance_metadata_options": true,
 			"set_disable_api_termination": true,
-			"set_security_groups": true
+			"set_security_groups": true,
+			"set_source_dest_check": true
 		},
 		"attach_volume_data": {"volume_id": "vol-1", "device": "/dev/sdf"},
 		"detach_volume_data": {"volume_id": "vol-2", "device": "/dev/sdg", "force": true},
@@ -87,7 +90,8 @@ func TestEC2InstanceCommandJSONContract(t *testing.T) {
 			"http_put_response_hop_limit": 3
 		},
 		"disable_api_termination_data": {"value": false},
-		"security_groups_data": {"group_ids": ["sg-1", "sg-2"]}
+		"security_groups_data": {"group_ids": ["sg-1", "sg-2"]},
+		"source_dest_check_data": {"value": false, "reset": true}
 	}`, string(data))
 }
 
@@ -117,6 +121,8 @@ func TestEC2InstanceCommandNewFieldsAreOptionalOnTheWire(t *testing.T) {
 	require.NotContains(t, string(unset), "disable_api_termination_data")
 	require.NotContains(t, string(unset), "set_security_groups")
 	require.NotContains(t, string(unset), "security_groups_data")
+	require.NotContains(t, string(unset), "set_source_dest_check")
+	require.NotContains(t, string(unset), "source_dest_check_data")
 }
 
 func TestInstanceMetadataOptionsDataOmitsUnsetFields(t *testing.T) {

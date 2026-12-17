@@ -427,30 +427,30 @@ var AvailableImages = map[string]Images{
 		BootMode:     "uefi",
 	},
 
-	"alpine-3.24.3-x86_64": {
-		Name:         "alpine-3.24.3-x86_64",
-		Description:  "Alpine Linux 3.24.3 x86_64 cloud image",
+	"alpine-3.24.4-x86_64": {
+		Name:         "alpine-3.24.4-x86_64",
+		Description:  "Alpine Linux 3.24.4 x86_64 cloud image",
 		Distro:       "alpine",
-		Version:      "3.24.3",
+		Version:      "3.24.4",
 		Arch:         "x86_64",
 		Platform:     "Linux/UNIX",
-		CreatedAt:    time.Date(2026, 10, 22, 0, 0, 0, 0, time.UTC),
-		URL:          "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.3-x86_64-cloudinit-r0.qcow2",
-		Checksum:     "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.3-x86_64-cloudinit-r0.qcow2.sha512",
+		CreatedAt:    time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC),
+		URL:          "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-x86_64-cloudinit-r0.qcow2",
+		Checksum:     "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-x86_64-cloudinit-r0.qcow2.sha512",
 		ChecksumType: "sha512",
 		BootMode:     "uefi",
 	},
 
-	"alpine-3.24.3-arm64": {
-		Name:         "alpine-3.24.3-arm64",
-		Description:  "Alpine Linux 3.24.3 arm64 cloud image",
+	"alpine-3.24.4-arm64": {
+		Name:         "alpine-3.24.4-arm64",
+		Description:  "Alpine Linux 3.24.4 arm64 cloud image",
 		Distro:       "alpine",
-		Version:      "3.24.3",
+		Version:      "3.24.4",
 		Arch:         "arm64",
 		Platform:     "Linux/UNIX",
-		CreatedAt:    time.Date(2026, 10, 22, 0, 0, 0, 0, time.UTC),
-		URL:          "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.3-aarch64-cloudinit-r0.qcow2",
-		Checksum:     "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.3-aarch64-cloudinit-r0.qcow2.sha512",
+		CreatedAt:    time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC),
+		URL:          "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-aarch64-cloudinit-r0.qcow2",
+		Checksum:     "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-aarch64-cloudinit-r0.qcow2.sha512",
 		ChecksumType: "sha512",
 		BootMode:     "uefi",
 	},
@@ -577,9 +577,9 @@ var AvailableImages = map[string]Images{
 	// EKS node system AMI. Resolved by spinifex:managed-by=eks tag — importing this entry is sufficient for CreateCluster/CreateNodegroup.
 	"spinifex-eks-node": {
 		Name:         "spinifex-eks-node",
-		Description:  "Mulga EKS node image — Alpine 3.21.7 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
+		Description:  "Mulga EKS node image — Alpine 3.24.1 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "x86_64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
@@ -614,9 +614,9 @@ var AvailableImages = map[string]Images{
 	// importing this entry lets ECS launch container instances that register and run tasks.
 	"spinifex-ecs-node": {
 		Name:         "spinifex-ecs-node",
-		Description:  "Mulga ECS node image — Alpine 3.21.7 + containerd + ecs-agent (registers as a container instance at first boot)",
+		Description:  "Mulga ECS node image — Alpine 3.24.1 + containerd + ecs-agent (registers as a container instance at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "x86_64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 6, 26, 0, 0, 0, 0, time.UTC),
@@ -728,9 +728,9 @@ var AvailableImages = map[string]Images{
 	// The EKS control plane on an arm64 host runs on this image, also for GPU node groups.
 	"spinifex-eks-node-arm64": {
 		Name:         "spinifex-eks-node-arm64",
-		Description:  "Mulga EKS node image for arm64 — Alpine 3.21.7 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
+		Description:  "Mulga EKS node image for arm64 — Alpine 3.24.1 + K3s v1.32.5 + eks-token-webhook (server|agent role selected at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "arm64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
@@ -760,9 +760,9 @@ var AvailableImages = map[string]Images{
 	// ECS container instances on arm64 hosts.
 	"spinifex-ecs-node-arm64": {
 		Name:         "spinifex-ecs-node-arm64",
-		Description:  "Mulga ECS node image for arm64 — Alpine 3.21.7 + containerd + ecs-agent (registers as a container instance at first boot)",
+		Description:  "Mulga ECS node image for arm64 — Alpine 3.24.1 + containerd + ecs-agent (registers as a container instance at first boot)",
 		Distro:       "alpine",
-		Version:      "3.21.7",
+		Version:      "3.24.1",
 		Arch:         "arm64",
 		Platform:     "Linux/UNIX",
 		CreatedAt:    time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),

@@ -156,7 +156,7 @@ func TestLiveManager_EnsurePort_SuppressDHCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dhcp port LSP missing: %v", err)
 	}
-	if dhcpLSP.DHCPv4Options == nil {
+	if dhcpLSP.Dhcpv4Options == nil {
 		t.Errorf("ordinary ENI's LSP must carry dhcpv4_options")
 	}
 
@@ -173,8 +173,8 @@ func TestLiveManager_EnsurePort_SuppressDHCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("static port LSP missing: %v", err)
 	}
-	if staticLSP.DHCPv4Options != nil {
-		t.Errorf("SuppressDHCP ENI's LSP must not carry dhcpv4_options, got %q", *staticLSP.DHCPv4Options)
+	if staticLSP.Dhcpv4Options != nil {
+		t.Errorf("SuppressDHCP ENI's LSP must not carry dhcpv4_options, got %q", *staticLSP.Dhcpv4Options)
 	}
 }
 

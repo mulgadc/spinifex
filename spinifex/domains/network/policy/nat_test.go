@@ -969,10 +969,10 @@ func TestNATManager_AddSNAT_ExemptSetAndIdempotency(t *testing.T) {
 	require.NoError(t, nm.AddSNAT(ctx, "vpc-1", "10.0.0.0/16", "100.127.0.10"))
 	nat := findNAT(m, "snat", "10.0.0.0/16")
 	require.NotNil(t, nat)
-	require.NotNil(t, nat.ExemptedExtIps)
+	require.NotNil(t, nat.ExemptedExtIPs)
 	as, err := m.GetAddressSet(ctx, "spinifex_nat_exempt")
 	require.NoError(t, err)
-	assert.Equal(t, as.UUID, *nat.ExemptedExtIps)
+	assert.Equal(t, as.UUID, *nat.ExemptedExtIPs)
 	assert.Equal(t, []string{"100.127.0.0/24", "192.168.50.0/24"}, as.Addresses)
 
 	// Double add: idempotent skip, exactly one row, same UUID.
@@ -1003,10 +1003,10 @@ func TestNATManager_AddSNAT_PatchesLegacyRow(t *testing.T) {
 	require.NoError(t, nm.AddSNAT(ctx, "vpc-1", "10.0.0.0/16", "100.127.0.10"))
 
 	nat := findNAT(m, "snat", "10.0.0.0/16")
-	require.NotNil(t, nat.ExemptedExtIps, "legacy row must be patched in place")
+	require.NotNil(t, nat.ExemptedExtIPs, "legacy row must be patched in place")
 	as, err := m.GetAddressSet(ctx, "spinifex_nat_exempt")
 	require.NoError(t, err)
-	assert.Equal(t, as.UUID, *nat.ExemptedExtIps)
+	assert.Equal(t, as.UUID, *nat.ExemptedExtIPs)
 	assert.Equal(t, 1, countNAT(m, "snat", "10.0.0.0/16"), "patch must not mint a second row")
 }
 
@@ -1023,7 +1023,7 @@ func TestNATManager_AddSNAT_NoExemptOutsideRoutedMode(t *testing.T) {
 
 	nat := findNAT(m, "snat", "10.0.0.0/16")
 	require.NotNil(t, nat)
-	assert.Nil(t, nat.ExemptedExtIps)
+	assert.Nil(t, nat.ExemptedExtIPs)
 	assert.Empty(t, m.AddressSets)
 }
 
@@ -1040,10 +1040,10 @@ func TestNATManager_AddEIP_RoutedStampsExemptSet(t *testing.T) {
 
 	nat := findNAT(m, "dnat_and_snat", "10.0.0.5")
 	require.NotNil(t, nat)
-	require.NotNil(t, nat.ExemptedExtIps)
+	require.NotNil(t, nat.ExemptedExtIPs)
 	as, err := m.GetAddressSet(ctx, "spinifex_nat_exempt")
 	require.NoError(t, err)
-	assert.Equal(t, as.UUID, *nat.ExemptedExtIps)
+	assert.Equal(t, as.UUID, *nat.ExemptedExtIPs)
 }
 
 func TestNATManager_AddEIP_IdempotentSkipPatchesExempt(t *testing.T) {
@@ -1064,7 +1064,7 @@ func TestNATManager_AddEIP_IdempotentSkipPatchesExempt(t *testing.T) {
 	require.NoError(t, nm.AddEIP(ctx, spec))
 
 	nat := findNAT(m, "dnat_and_snat", "10.0.0.5")
-	require.NotNil(t, nat.ExemptedExtIps, "skip path must patch the exempt ref in place")
+	require.NotNil(t, nat.ExemptedExtIPs, "skip path must patch the exempt ref in place")
 	assert.Equal(t, 1, countNAT(m, "dnat_and_snat", "10.0.0.5"))
 }
 
@@ -1082,6 +1082,6 @@ func TestNATManager_AddEIP_NoExemptInDistributedMode(t *testing.T) {
 	}))
 	nat := findNAT(m, "dnat_and_snat", "10.0.0.5")
 	require.NotNil(t, nat)
-	assert.Nil(t, nat.ExemptedExtIps)
+	assert.Nil(t, nat.ExemptedExtIPs)
 	assert.Empty(t, m.AddressSets)
 }

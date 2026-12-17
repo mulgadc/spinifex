@@ -438,7 +438,12 @@ func (c *LiveClient) UpdateLogicalSwitchPort(ctx context.Context, lsp *nbdb.Logi
 		}
 		lsp.UUID = existing.UUID
 	}
-	ops, err := c.client.Where(lsp).Update(lsp)
+	// A whole-row update writes every set column back. Leave out the columns
+	// that this client never sets, as OVN daemons own some of them.
+	row := *lsp
+	row.Dhcpv6Options, row.DynamicAddresses, row.HaChassisGroup, row.ParentName = nil, nil, nil, nil
+	row.Tag, row.TagRequest, row.MirrorRules = nil, nil, nil
+	ops, err := c.client.Where(&row).Update(&row)
 	if err != nil {
 		return fmt.Errorf("update logical switch port ops: %w", err)
 	}
@@ -652,7 +657,11 @@ func (c *LiveClient) UpdateLogicalRouterPort(ctx context.Context, lrp *nbdb.Logi
 		}
 		lrp.UUID = existing.UUID
 	}
-	ops, err := c.client.Where(lrp).Update(lrp)
+	// A whole-row update writes every set column back. Leave out the columns
+	// that this client never sets, as OVN daemons own some of them.
+	row := *lrp
+	row.Enabled, row.HaChassisGroup, row.Ipv6Prefix, row.Ipv6RaConfigs, row.Status = nil, nil, nil, nil, nil
+	ops, err := c.client.Where(&row).Update(&row)
 	if err != nil {
 		return fmt.Errorf("update logical router port ops: %w", err)
 	}
@@ -936,7 +945,7 @@ func (c *LiveClient) AddNAT(ctx context.Context, routerName string, nat *nbdb.NA
 	}
 
 	mutateOps, err := c.client.Where(lr).Mutate(lr, model.Mutation{
-		Field:   &lr.NAT,
+		Field:   &lr.Nat,
 		Mutator: "insert",
 		Value:   []string{nat.UUID},
 	})
@@ -976,7 +985,7 @@ func (c *LiveClient) deleteRouterNATs(ctx context.Context, routerName string, pr
 	if err != nil {
 		return fmt.Errorf("get logical router for NAT delete: %w", err)
 	}
-	routerNATs := uuidSet(lr.NAT)
+	routerNATs := uuidSet(lr.Nat)
 
 	var nats []nbdb.NAT
 	err = c.client.WhereCache(func(n *nbdb.NAT) bool {
@@ -996,7 +1005,7 @@ func (c *LiveClient) deleteRouterNATs(ctx context.Context, routerName string, pr
 	for i := range nats {
 		nat := &nats[i]
 		mutateOps, mErr := c.client.Where(lr).Mutate(lr, model.Mutation{
-			Field:   &lr.NAT,
+			Field:   &lr.Nat,
 			Mutator: "delete",
 			Value:   []string{nat.UUID},
 		})
@@ -1043,12 +1052,12 @@ func (c *LiveClient) DeleteAllNATsByExternalIP(ctx context.Context, natType, ext
 	var allOps []ovsdb.Operation
 	for i := range routers {
 		lr := &routers[i]
-		for _, natUUID := range lr.NAT {
+		for _, natUUID := range lr.Nat {
 			if _, stale := staleUUIDs[natUUID]; !stale {
 				continue
 			}
 			ops, err := c.client.Where(lr).Mutate(lr, model.Mutation{
-				Field: &lr.NAT, Mutator: "delete", Value: []string{natUUID},
+				Field: &lr.Nat, Mutator: "delete", Value: []string{natUUID},
 			})
 			if err != nil {
 				return 0, fmt.Errorf("mutate router %s: %w", lr.Name, err)
@@ -1100,7 +1109,7 @@ func (c *LiveClient) FindNATByLogicalIP(ctx context.Context, routerName, natType
 	if err != nil {
 		return nil, fmt.Errorf("get logical router for NAT lookup: %w", err)
 	}
-	owned := uuidSet(lr.NAT)
+	owned := uuidSet(lr.Nat)
 	var nats []nbdb.NAT
 	if err := c.client.WhereCache(func(n *nbdb.NAT) bool {
 		if _, ok := owned[n.UUID]; !ok {
@@ -1126,8 +1135,8 @@ func (c *LiveClient) SetNATExemptedExtIPs(ctx context.Context, routerName, natTy
 	if nat == nil {
 		return fmt.Errorf("NAT %s %s on %s: %w", natType, logicalIP, routerName, ErrNATNotFound)
 	}
-	nat.ExemptedExtIps = addressSetUUID
-	ops, err := c.client.Where(nat).Update(nat, &nat.ExemptedExtIps)
+	nat.ExemptedExtIPs = addressSetUUID
+	ops, err := c.client.Where(nat).Update(nat, &nat.ExemptedExtIPs)
 	if err != nil {
 		return fmt.Errorf("set NAT exempted_ext_ips ops: %w", err)
 	}

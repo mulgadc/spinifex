@@ -151,8 +151,8 @@ func TestTransactOps_FailedResults(t *testing.T) {
 	// index — a real fault, and the path that must stay at ERROR.
 	t.Run("genuine constraint violation", func(t *testing.T) {
 		var ops []ovsdb.Operation
-		for _, uuid := range []string{"ls_a", "ls_b"} {
-			createOps, err := cli.client.Create(&nbdb.LogicalSwitch{UUID: uuid, Name: "ls-clash"})
+		for _, uuid := range []string{"pg_a", "pg_b"} {
+			createOps, err := cli.client.Create(&nbdb.PortGroup{UUID: uuid, Name: "pg_clash"})
 			if err != nil {
 				t.Fatalf("build create ops: %v", err)
 			}

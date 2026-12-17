@@ -177,7 +177,7 @@ func snapshotNB(t *testing.T, ctx context.Context, cli ovn.Client) string {
 		tokens[g.UUID] = "pg:" + g.Name
 	}
 	for _, d := range dhcp {
-		tokens[d.UUID] = "dhcp:" + d.CIDR
+		tokens[d.UUID] = "dhcp:" + d.Cidr
 	}
 
 	// OVN returns set columns (Ports) in an unstable order; sort by token so the

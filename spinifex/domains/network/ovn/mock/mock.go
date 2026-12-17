@@ -502,7 +502,7 @@ func (m *Client) AddNAT(_ context.Context, routerName string, nat *nbdb.NAT) err
 	}
 	stored := *nat
 	m.NATs[nat.UUID] = &stored
-	lr.NAT = append(lr.NAT, nat.UUID)
+	lr.Nat = append(lr.Nat, nat.UUID)
 	return nil
 }
 
@@ -514,7 +514,7 @@ func (m *Client) DeleteNAT(_ context.Context, routerName string, natType, logica
 		return fmt.Errorf("logical router %q not found", routerName)
 	}
 	var foundUUIDs []string
-	for _, uuid := range lr.NAT {
+	for _, uuid := range lr.Nat {
 		n, ok := m.NATs[uuid]
 		if !ok {
 			continue
@@ -530,14 +530,14 @@ func (m *Client) DeleteNAT(_ context.Context, routerName string, natType, logica
 	for _, u := range foundUUIDs {
 		stale[u] = struct{}{}
 	}
-	filtered := lr.NAT[:0]
-	for _, uuid := range lr.NAT {
+	filtered := lr.Nat[:0]
+	for _, uuid := range lr.Nat {
 		if _, drop := stale[uuid]; drop {
 			continue
 		}
 		filtered = append(filtered, uuid)
 	}
-	lr.NAT = filtered
+	lr.Nat = filtered
 	for _, u := range foundUUIDs {
 		delete(m.NATs, u)
 	}
@@ -552,7 +552,7 @@ func (m *Client) DeleteNATByExternalIP(_ context.Context, routerName string, nat
 		return fmt.Errorf("logical router %q not found", routerName)
 	}
 	var foundUUIDs []string
-	for _, uuid := range lr.NAT {
+	for _, uuid := range lr.Nat {
 		n, ok := m.NATs[uuid]
 		if !ok {
 			continue
@@ -568,14 +568,14 @@ func (m *Client) DeleteNATByExternalIP(_ context.Context, routerName string, nat
 	for _, u := range foundUUIDs {
 		stale[u] = struct{}{}
 	}
-	filtered := lr.NAT[:0]
-	for _, uuid := range lr.NAT {
+	filtered := lr.Nat[:0]
+	for _, uuid := range lr.Nat {
 		if _, drop := stale[uuid]; drop {
 			continue
 		}
 		filtered = append(filtered, uuid)
 	}
-	lr.NAT = filtered
+	lr.Nat = filtered
 	for _, u := range foundUUIDs {
 		delete(m.NATs, u)
 	}
@@ -601,13 +601,13 @@ func (m *Client) DeleteAllNATsByExternalIP(_ context.Context, natType, externalI
 		uuidSet[u] = struct{}{}
 	}
 	for _, lr := range m.Routers {
-		filtered := lr.NAT[:0]
-		for _, uuid := range lr.NAT {
+		filtered := lr.Nat[:0]
+		for _, uuid := range lr.Nat {
 			if _, stale := uuidSet[uuid]; !stale {
 				filtered = append(filtered, uuid)
 			}
 		}
-		lr.NAT = filtered
+		lr.Nat = filtered
 	}
 
 	for _, u := range foundUUIDs {
@@ -644,7 +644,7 @@ func (m *Client) FindNATByLogicalIP(_ context.Context, routerName, natType, logi
 	if !exists {
 		return nil, fmt.Errorf("logical router %q not found", routerName)
 	}
-	for _, uuid := range lr.NAT {
+	for _, uuid := range lr.Nat {
 		n, ok := m.NATs[uuid]
 		if !ok {
 			continue
@@ -664,13 +664,13 @@ func (m *Client) SetNATExemptedExtIPs(_ context.Context, routerName, natType, lo
 	if !exists {
 		return fmt.Errorf("logical router %q not found", routerName)
 	}
-	for _, uuid := range lr.NAT {
+	for _, uuid := range lr.Nat {
 		n, ok := m.NATs[uuid]
 		if !ok {
 			continue
 		}
 		if n.Type == natType && n.LogicalIP == logicalIP {
-			n.ExemptedExtIps = addressSetUUID
+			n.ExemptedExtIPs = addressSetUUID
 			return nil
 		}
 	}

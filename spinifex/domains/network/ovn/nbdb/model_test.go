@@ -1,42 +1,83 @@
 package nbdb
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/ovn-kubernetes/libovsdb/modelgen"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 )
 
-func TestFullDatabaseModel(t *testing.T) {
-	dbModel, err := FullDatabaseModel()
+const shippedSchema = "../testdata/ovn-nb-24.03.6.ovsschema"
+
+// generatedFiles lists the files of dir that modelgen writes.
+func generatedFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("FullDatabaseModel() returned error: %v", err)
+		t.Fatalf("read %s: %v", dir, err)
 	}
-
-	if dbModel.Name() != "OVN_Northbound" {
-		t.Errorf("database name = %q, want %q", dbModel.Name(), "OVN_Northbound")
-	}
-
-	expectedTables := []string{
-		"Logical_Switch",
-		"Logical_Switch_Port",
-		"Logical_Router",
-		"Logical_Router_Port",
-		"DHCP_Options",
-		"NAT",
-		"Logical_Router_Static_Route",
-		"Logical_Router_Policy",
-		"Gateway_Chassis",
-		"Port_Group",
-		"ACL",
-		"Address_Set",
-	}
-
-	types := dbModel.Types()
-	for _, table := range expectedTables {
-		if _, ok := types[table]; !ok {
-			t.Errorf("missing table %q in database model", table)
+	var names []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") && name != "doc.go" {
+			names = append(names, name)
 		}
 	}
+	slices.Sort(names)
+	return names
+}
 
-	if len(types) != len(expectedTables) {
-		t.Errorf("table count = %d, want %d", len(types), len(expectedTables))
+// The committed model must be the modelgen output for the oldest shipped
+// schema, so a hand edit or a stale regeneration fails here.
+func TestNBModelMatchesShippedSchema(t *testing.T) {
+	raw, err := os.ReadFile(shippedSchema)
+	if err != nil {
+		t.Fatalf("read schema: %v", err)
+	}
+	var schema ovsdb.DatabaseSchema
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatalf("parse schema: %v", err)
+	}
+	if schema.Version != "7.3.0" {
+		t.Fatalf("schema version = %q, want 7.3.0", schema.Version)
+	}
+
+	out := t.TempDir()
+	gen, err := modelgen.NewGenerator()
+	if err != nil {
+		t.Fatalf("new generator: %v", err)
+	}
+	for name, table := range schema.Tables {
+		args := modelgen.GetTableTemplateData("nbdb", name, &table)
+		if err := gen.Generate(filepath.Join(out, modelgen.FileName(name)), modelgen.NewTableTemplate(), args); err != nil {
+			t.Fatalf("generate %s: %v", name, err)
+		}
+	}
+	if err := gen.Generate(filepath.Join(out, "model.go"), modelgen.NewDBTemplate(), modelgen.GetDBTemplateData("nbdb", schema)); err != nil {
+		t.Fatalf("generate model.go: %v", err)
+	}
+
+	want := generatedFiles(t, out)
+	got := generatedFiles(t, ".")
+	if !slices.Equal(got, want) {
+		t.Fatalf("committed files = %v, want %v; run go generate", got, want)
+	}
+	for _, name := range want {
+		wantBytes, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatalf("read generated %s: %v", name, err)
+		}
+		gotBytes, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read committed %s: %v", name, err)
+		}
+		if string(gotBytes) != string(wantBytes) {
+			t.Errorf("%s differs from the modelgen output; run go generate", name)
+		}
 	}
 }

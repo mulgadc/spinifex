@@ -300,7 +300,7 @@ func (m *natManager) AddEIP(ctx context.Context, eip EIPSpec) error {
 	if eip.PortName != "" {
 		natRule.ExternalIDs["spinifex:logical_port"] = eip.PortName
 	}
-	natRule.ExemptedExtIps = exemptUUID
+	natRule.ExemptedExtIPs = exemptUUID
 	distributed := m.distributes(eip)
 	if distributed {
 		mac := eip.MAC
@@ -331,7 +331,7 @@ func (m *natManager) AddEIP(ctx context.Context, eip EIPSpec) error {
 				existing.LogicalPort != nil && *existing.LogicalPort == eip.PortName)) {
 		// Upgrade path: stamp the exempt ref in place on rows minted before the
 		// option existed (or after a set re-create).
-		if exemptUUID != nil && (existing.ExemptedExtIps == nil || *existing.ExemptedExtIps != *exemptUUID) {
+		if exemptUUID != nil && (existing.ExemptedExtIPs == nil || *existing.ExemptedExtIPs != *exemptUUID) {
 			if err := m.ovn.SetNATExemptedExtIPs(ctx, router, "dnat_and_snat", eip.LogicalIP, exemptUUID); err != nil {
 				return fmt.Errorf("patch exempt set on dnat_and_snat %s on %s: %w", eip.ExternalIP, router, err)
 			}
@@ -906,7 +906,7 @@ func (m *natManager) AddSNAT(ctx context.Context, vpcID, vpcCIDR, externalIP str
 	} else if existing != nil && existing.ExternalIP == externalIP {
 		// Upgrade path: stamp the exempt ref in place on rows minted before the
 		// option existed (or after a set re-create).
-		if exemptUUID != nil && (existing.ExemptedExtIps == nil || *existing.ExemptedExtIps != *exemptUUID) {
+		if exemptUUID != nil && (existing.ExemptedExtIPs == nil || *existing.ExemptedExtIPs != *exemptUUID) {
 			if err := m.ovn.SetNATExemptedExtIPs(ctx, router, "snat", vpcCIDR, exemptUUID); err != nil {
 				return fmt.Errorf("patch exempt set on IGW snat %s on %s: %w", vpcCIDR, router, err)
 			}
@@ -931,7 +931,7 @@ func (m *natManager) AddSNAT(ctx context.Context, vpcID, vpcCIDR, externalIP str
 		Type:           "snat",
 		ExternalIP:     externalIP,
 		LogicalIP:      vpcCIDR,
-		ExemptedExtIps: exemptUUID,
+		ExemptedExtIPs: exemptUUID,
 		ExternalIDs: map[string]string{
 			"spinifex:vpc_id": vpcID,
 			"spinifex:role":   "igw-default-snat",

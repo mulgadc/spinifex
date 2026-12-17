@@ -130,7 +130,7 @@ func TestAttachIGW_Routed_InstallsIngressRoute(t *testing.T) {
 
 	snat := findSNAT(m, "10.0.0.0/16")
 	require.NotNil(t, snat)
-	require.NotNil(t, snat.ExemptedExtIps, "routed SNAT must carry the exempt set ref")
+	require.NotNil(t, snat.ExemptedExtIPs, "routed SNAT must carry the exempt set ref")
 }
 
 func TestAttachIGW_Routed_AlreadyAttachedReEnsuresIngress(t *testing.T) {
@@ -151,7 +151,7 @@ func TestAttachIGW_Routed_AlreadyAttachedReEnsuresIngress(t *testing.T) {
 	}, rec.ensures, "already-attached path must re-invoke the ingress hook")
 
 	snat := findSNAT(m, "10.0.0.0/16")
-	require.NotNil(t, snat.ExemptedExtIps, "already-attached path must patch the legacy SNAT ref")
+	require.NotNil(t, snat.ExemptedExtIPs, "already-attached path must patch the legacy SNAT ref")
 }
 
 func TestDetachIGW_Routed_RemovesIngressRoute(t *testing.T) {

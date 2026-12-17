@@ -239,7 +239,7 @@ func (r *reconciler) applySubnets(ctx context.Context, intent IntentState, actua
 		switch {
 		case err != nil || existing == nil:
 			opts := &nbdb.DHCPOptions{
-				CIDR:    spec.CIDR.String(),
+				Cidr:    spec.CIDR.String(),
 				Options: want,
 				ExternalIDs: map[string]string{
 					"spinifex:subnet_id": subnetID,
@@ -409,7 +409,7 @@ func (r *reconciler) applyPorts(ctx context.Context, intent IntentState, actual 
 			}
 			if !spec.SuppressDHCP {
 				if dhcpOpts, derr := r.ovn.FindDHCPOptionsByExternalID(ctx, "spinifex:subnet_id", spec.SubnetID); derr == nil && dhcpOpts != nil {
-					lsp.DHCPv4Options = &dhcpOpts.UUID
+					lsp.Dhcpv4Options = &dhcpOpts.UUID
 				}
 			}
 			if err := r.ovn.CreateLogicalSwitchPortInGroups(ctx, switchName, lsp, desiredPGs); err != nil {
@@ -454,10 +454,10 @@ func (r *reconciler) convergePortDHCP(ctx context.Context, lsp *nbdb.LogicalSwit
 	if err != nil || dhcpOpts == nil {
 		return
 	}
-	if lsp.DHCPv4Options != nil && *lsp.DHCPv4Options == dhcpOpts.UUID {
+	if lsp.Dhcpv4Options != nil && *lsp.Dhcpv4Options == dhcpOpts.UUID {
 		return
 	}
-	lsp.DHCPv4Options = &dhcpOpts.UUID
+	lsp.Dhcpv4Options = &dhcpOpts.UUID
 	if err := r.ovn.UpdateLogicalSwitchPort(ctx, lsp); err != nil {
 		slog.Warn("reconcile/apply: re-link port DHCP options failed", "port", lsp.Name, "subnet_id", subnetID, "err", err)
 		res.fail(classPort, lsp.Name, err)

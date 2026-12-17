@@ -79,8 +79,8 @@ func TestLiveManager_DeleteSubnet_SameCIDRLeavesOtherSubnetDHCP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetLogicalSwitchPort: %v", err)
 		}
-		if lsp.DHCPv4Options == nil || *lsp.DHCPv4Options != victimRow.UUID {
-			t.Fatalf("cycle %d: victim LSP dhcpv4_options = %v, want %s", i, lsp.DHCPv4Options, victimRow.UUID)
+		if lsp.Dhcpv4Options == nil || *lsp.Dhcpv4Options != victimRow.UUID {
+			t.Fatalf("cycle %d: victim LSP dhcpv4_options = %v, want %s", i, lsp.Dhcpv4Options, victimRow.UUID)
 		}
 	}
 }

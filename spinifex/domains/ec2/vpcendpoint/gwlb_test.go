@@ -259,9 +259,39 @@ func TestGWLBEndpoint_RoleGrantAdmitsOnlyThatRole(t *testing.T) {
 	_, err = g.svc.CreateVpcEndpoint(t.Context(), g.input(subnetA), testAccount)
 	requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
 
+	seen, err := g.svc.DescribeVpcEndpointServices(other, &ec2.DescribeVpcEndpointServicesInput{}, testAccount)
+	require.NoError(t, err)
+	assert.NotContains(t, aws.StringValueSlice(seen.ServiceNames), g.name)
+	seen, err = g.svc.DescribeVpcEndpointServices(WithCaller(t.Context(), role), &ec2.DescribeVpcEndpointServicesInput{}, testAccount)
+	require.NoError(t, err)
+	assert.Contains(t, aws.StringValueSlice(seen.ServiceNames), g.name)
+
 	out, err := g.svc.CreateVpcEndpoint(WithCaller(t.Context(), role), g.input(subnetA), testAccount)
 	require.NoError(t, err)
 	assert.Equal(t, "pendingAcceptance", aws.StringValue(out.VpcEndpoint.State))
+}
+
+// MaxResults pages the services, and the token resumes at the next one.
+func TestGWLBEndpoint_DescribeServicesPages(t *testing.T) {
+	g := newGWLBFixture(t, true)
+	all, err := g.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{}, testAccount)
+	require.NoError(t, err)
+	require.Len(t, all.ServiceNames, 2)
+	assert.Nil(t, all.NextToken)
+
+	var names []string
+	in := &ec2.DescribeVpcEndpointServicesInput{MaxResults: aws.Int64(1)}
+	for range 3 {
+		page, err := g.svc.DescribeVpcEndpointServices(t.Context(), in, testAccount)
+		require.NoError(t, err)
+		require.Len(t, page.ServiceNames, 1)
+		names = append(names, aws.StringValueSlice(page.ServiceNames)...)
+		if page.NextToken == nil {
+			break
+		}
+		in.NextToken = page.NextToken
+	}
+	assert.ElementsMatch(t, aws.StringValueSlice(all.ServiceNames), names)
 }
 
 // A retry with the same ClientToken returns the same endpoint, also after a

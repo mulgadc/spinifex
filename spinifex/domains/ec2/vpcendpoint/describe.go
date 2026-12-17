@@ -203,8 +203,9 @@ func ServiceID(region string) string {
 // caller owns or is allowed to connect to.
 // MaxResults has no range in the AWS model; a value above 1000 returns 1000.
 func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec2.DescribeVpcEndpointServicesInput, accountID string) (*ec2.DescribeVpcEndpointServicesOutput, error) {
-	// All services fit any page, so a valid token needs no resume.
-	if _, err := paging.DecodeToken("DescribeVpcEndpointServices", aws.StringValue(input.NextToken)); err != nil {
+	limit := min(aws.Int64Value(input.MaxResults), 1000)
+	pageReq, err := paging.NewRequest("DescribeVpcEndpointServices", int(limit), aws.StringValue(input.NextToken))
+	if err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"Value ( %s ) for parameter NextToken is invalid. The token is invalid.", aws.StringValue(input.NextToken))
 	}
@@ -217,7 +218,7 @@ func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec
 		details = append(details, s.serviceDetail())
 	}
 	if s.gwlbServices != nil {
-		visible, err := s.gwlbServices.VisibleServices(ctx, accountID)
+		visible, err := s.gwlbServices.VisibleServices(ctx, accountID, Caller(ctx))
 		if err != nil {
 			return nil, internalError(ctx, "DescribeVpcEndpointServices", err)
 		}
@@ -228,7 +229,7 @@ func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec
 			return nil, unknownService(n)
 		}
 	}
-	out := &ec2.DescribeVpcEndpointServicesOutput{ServiceDetails: []*ec2.ServiceDetail{}, ServiceNames: []*string{}}
+	var matched []*ec2.ServiceDetail
 	for _, d := range details {
 		if names := aws.StringValueSlice(input.ServiceNames); len(names) > 0 && !slices.Contains(names, aws.StringValue(d.ServiceName)) {
 			continue
@@ -236,6 +237,11 @@ func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec
 		if !s.serviceMatches(d, filters) {
 			continue
 		}
+		matched = append(matched, d)
+	}
+	page, next := paging.EC2Page(matched, func(d *ec2.ServiceDetail) string { return aws.StringValue(d.ServiceName) }, pageReq)
+	out := &ec2.DescribeVpcEndpointServicesOutput{ServiceDetails: []*ec2.ServiceDetail{}, ServiceNames: []*string{}, NextToken: next}
+	for _, d := range page {
 		out.ServiceDetails = append(out.ServiceDetails, d)
 		out.ServiceNames = append(out.ServiceNames, d.ServiceName)
 	}

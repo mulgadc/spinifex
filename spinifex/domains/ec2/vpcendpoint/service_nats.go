@@ -42,5 +42,6 @@ func (s *NATSVpcEndpointService) DescribeVpcEndpoints(ctx context.Context, input
 }
 
 func (s *NATSVpcEndpointService) DescribeVpcEndpointServices(ctx context.Context, input *ec2.DescribeVpcEndpointServicesInput, accountID string) (*ec2.DescribeVpcEndpointServicesOutput, error) {
-	return natsmsg.NATSRequest[ec2.DescribeVpcEndpointServicesOutput](ctx, s.natsConn, "ec2.DescribeVpcEndpointServices", input, natsRequestTimeout, accountID)
+	return natsmsg.NATSRequest[ec2.DescribeVpcEndpointServicesOutput](ctx, s.natsConn, "ec2.DescribeVpcEndpointServices", input, natsRequestTimeout, accountID,
+		natsmsg.NATSHeader{Key: natsmsg.PrincipalARNHeader, Value: Caller(ctx)})
 }

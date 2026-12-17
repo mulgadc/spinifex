@@ -646,9 +646,9 @@ func connectionMatches(c *ConnectionRecord, filters []*ec2.Filter) bool {
 	return true
 }
 
-// VisibleServices lists the services accountID may see in
+// VisibleServices lists the services principal, in accountID, may see in
 // DescribeVpcEndpointServices: its own and those that allow it.
-func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID string) ([]*ec2.ServiceDetail, error) {
+func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID, principal string) ([]*ec2.ServiceDetail, error) {
 	if s.checkRead(ctx) != nil {
 		return nil, nil //nolint:nilerr // a closed feature has no services to show
 	}
@@ -658,7 +658,7 @@ func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID string) ([]
 	}
 	var out []*ec2.ServiceDetail
 	for _, r := range all {
-		if r.AccountID != accountID && !slices.ContainsFunc(r.Principals, func(p Principal) bool { return namesAccount(p.ARN, accountID) }) {
+		if r.AccountID != accountID && !slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, accountID, principal) }) {
 			continue
 		}
 		out = append(out, &ec2.ServiceDetail{
@@ -673,15 +673,6 @@ func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID string) ([]
 		})
 	}
 	return out, nil
-}
-
-// namesAccount reports whether a grant names any principal in accountID.
-func namesAccount(grant, accountID string) bool {
-	if grant == "*" {
-		return true
-	}
-	parts := strings.Split(grant, ":")
-	return len(parts) >= 5 && parts[4] == accountID
 }
 
 // allows reports whether the grant admits caller in accountID. "*" and an

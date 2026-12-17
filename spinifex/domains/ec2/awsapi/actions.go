@@ -705,7 +705,7 @@ var ec2Actions = map[string]ec2Action{
 		return ec2vpcendpointapi.DescribeVpcEndpoints(ctx, input, c.NATS, accountID)
 	}),
 	"DescribeVpcEndpointServices": ec2Handler(func(ctx context.Context, input *ec2.DescribeVpcEndpointServicesInput, c *call, accountID string) (any, error) {
-		return ec2vpcendpointapi.DescribeVpcEndpointServices(ctx, input, c.NATS, accountID)
+		return ec2vpcendpointapi.DescribeVpcEndpointServices(ec2vpcendpoint.WithCaller(ctx, c.principalARN()), input, c.NATS, accountID)
 	}),
 	"CreateVpcEndpointServiceConfiguration": ec2IdempotentHandler(func(ctx context.Context, input *ec2.CreateVpcEndpointServiceConfigurationInput, c *call, accountID string) (ec2.CreateVpcEndpointServiceConfigurationOutput, error) {
 		return ec2vpcendpointapi.CreateVpcEndpointServiceConfiguration(ctx, input, c.NATS, accountID)

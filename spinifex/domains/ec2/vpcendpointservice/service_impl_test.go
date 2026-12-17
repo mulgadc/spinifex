@@ -88,7 +88,7 @@ func TestBelowFeatureLevelActionsDoNotExist(t *testing.T) {
 	requireCode(t, err, awserrors.ErrorInvalidAction)
 	_, err = s.DescribeVpcEndpointServiceConfigurations(t.Context(), &ec2.DescribeVpcEndpointServiceConfigurationsInput{}, owner)
 	requireCode(t, err, awserrors.ErrorInvalidAction)
-	vis, err := s.VisibleServices(t.Context(), owner, "")
+	vis, err := s.VisibleServices(t.Context(), owner, "", nil)
 	require.NoError(t, err)
 	assert.Empty(t, vis)
 }
@@ -261,7 +261,7 @@ func TestModifyMovesGatewaysAndKeepsOne(t *testing.T) {
 func TestPermissionsAllowPrincipalsToSeeService(t *testing.T) {
 	s, _, _ := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA).ServiceId)
-	vis, err := s.VisibleServices(t.Context(), consumer, "")
+	vis, err := s.VisibleServices(t.Context(), consumer, "", nil)
 	require.NoError(t, err)
 	assert.Empty(t, vis)
 
@@ -283,19 +283,27 @@ func TestPermissionsAllowPrincipalsToSeeService(t *testing.T) {
 	require.Len(t, perms.AllowedPrincipals, 1)
 	assert.Equal(t, out.AddedPrincipals[0].ServicePermissionId, perms.AllowedPrincipals[0].ServicePermissionId)
 
-	vis, err = s.VisibleServices(t.Context(), consumer, "")
+	vis, err = s.VisibleServices(t.Context(), consumer, "", nil)
 	require.NoError(t, err)
 	require.Len(t, vis, 1)
 	assert.Equal(t, owner, aws.StringValue(vis[0].Owner))
 	assert.Equal(t, id, aws.StringValue(vis[0].ServiceId))
-	vis, err = s.VisibleServices(t.Context(), "333333333333", "")
+	vis, err = s.VisibleServices(t.Context(), "333333333333", "", nil)
+	require.NoError(t, err)
+	assert.Empty(t, vis)
+	name := aws.StringValue(serviceNameOf(t, s, id))
+	vis, err = s.VisibleServices(t.Context(), consumer, "", []string{name, name + "x"})
+	require.NoError(t, err)
+	require.Len(t, vis, 1)
+	assert.Equal(t, id, aws.StringValue(vis[0].ServiceId))
+	vis, err = s.VisibleServices(t.Context(), "333333333333", "", []string{name})
 	require.NoError(t, err)
 	assert.Empty(t, vis)
 
 	_, err = s.ModifyVpcEndpointServicePermissions(t.Context(), &ec2.ModifyVpcEndpointServicePermissionsInput{ServiceId: aws.String(id),
 		RemoveAllowedPrincipals: aws.StringSlice([]string{principal})}, owner)
 	require.NoError(t, err)
-	vis, err = s.VisibleServices(t.Context(), consumer, "")
+	vis, err = s.VisibleServices(t.Context(), consumer, "", nil)
 	require.NoError(t, err)
 	assert.Empty(t, vis)
 }
@@ -394,4 +402,11 @@ func TestCreateService_ClientTokenReplay(t *testing.T) {
 	out, err := s.DescribeVpcEndpointServiceConfigurations(t.Context(), &ec2.DescribeVpcEndpointServiceConfigurationsInput{}, owner)
 	require.NoError(t, err)
 	assert.Len(t, out.ServiceConfigurations, 1)
+}
+
+func serviceNameOf(t *testing.T, s *ServiceImpl, id string) *string {
+	t.Helper()
+	rec, err := s.store.GetService(t.Context(), id)
+	require.NoError(t, err)
+	return aws.String(rec.ServiceName)
 }

@@ -218,7 +218,7 @@ func (s *ServiceImpl) DescribeVpcEndpointServices(ctx context.Context, input *ec
 		details = append(details, s.serviceDetail())
 	}
 	if s.gwlbServices != nil {
-		visible, err := s.gwlbServices.VisibleServices(ctx, accountID, Caller(ctx))
+		visible, err := s.gwlbServices.VisibleServices(ctx, accountID, Caller(ctx), aws.StringValueSlice(input.ServiceNames))
 		if err != nil {
 			return nil, internalError(ctx, "DescribeVpcEndpointServices", err)
 		}

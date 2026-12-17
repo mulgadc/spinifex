@@ -34,7 +34,7 @@ type GatewayServices interface {
 	ServiceForEndpoint(ctx context.Context, consumer, principal, name string) (*svc.ServiceRecord, error)
 	Connect(ctx context.Context, c *svc.ConnectionRecord) (*svc.ConnectionRecord, error)
 	Connection(ctx context.Context, serviceID, endpointID string) (*svc.ConnectionRecord, error)
-	VisibleServices(ctx context.Context, accountID, principal string) ([]*ec2.ServiceDetail, error)
+	VisibleServices(ctx context.Context, accountID, principal string, names []string) ([]*ec2.ServiceDetail, error)
 	LoadBalancerConnections(ctx context.Context, lbArn string) ([]*svc.ConnectionRecord, error)
 	MarkConnectionAvailable(ctx context.Context, serviceID, endpointID string) error
 	Disconnect(ctx context.Context, serviceID, endpointID string) error

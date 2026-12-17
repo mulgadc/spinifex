@@ -641,18 +641,30 @@ func connectionMatches(c *ConnectionRecord, filters []*ec2.Filter) bool {
 }
 
 // VisibleServices lists the services principal, in accountID, may see in
-// DescribeVpcEndpointServices: its own and those that allow it.
-func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID, principal string) ([]*ec2.ServiceDetail, error) {
+// DescribeVpcEndpointServices: its own and those that allow it. Named
+// services are read by key; with no names, every service is read.
+func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID, principal string, names []string) ([]*ec2.ServiceDetail, error) {
 	if s.checkRead(ctx) != nil {
 		return nil, nil //nolint:nilerr // a closed feature has no services to show
 	}
-	all, err := s.store.ListServices(ctx)
-	if err != nil {
+	var all []*ServiceRecord
+	var err error
+	if len(names) > 0 {
+		for _, n := range names {
+			r, err := s.serviceNamed(ctx, n)
+			if err != nil {
+				return nil, err
+			}
+			if r != nil {
+				all = append(all, r)
+			}
+		}
+	} else if all, err = s.store.ListServices(ctx); err != nil {
 		return nil, err
 	}
 	var out []*ec2.ServiceDetail
 	for _, r := range all {
-		if r.AccountID != accountID && !slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, accountID, principal) }) {
+		if !visibleTo(r, accountID, principal) {
 			continue
 		}
 		out = append(out, &ec2.ServiceDetail{
@@ -667,6 +679,11 @@ func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID, principal 
 		})
 	}
 	return out, nil
+}
+
+// visibleTo reports whether principal, in accountID, owns r or is allowed by it.
+func visibleTo(r *ServiceRecord, accountID, principal string) bool {
+	return r.AccountID == accountID || slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, accountID, principal) })
 }
 
 // allows reports whether the grant admits caller in accountID. "*" and an

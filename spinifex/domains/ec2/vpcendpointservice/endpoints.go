@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -14,7 +13,16 @@ var serviceIDPattern = regexp.MustCompile(`^vpce-svc-[0-9a-f]{17}$`)
 // ServiceForEndpoint returns the service named name if principal, in account
 // consumer, may connect to it: its owner, or an allowed principal. Else nil.
 func (s *ServiceImpl) ServiceForEndpoint(ctx context.Context, consumer, principal, name string) (*ServiceRecord, error) {
-	// The name ends in the service ID, so one keyed read resolves it.
+	r, err := s.serviceNamed(ctx, name)
+	if err != nil || r == nil || !visibleTo(r, consumer, principal) {
+		return nil, err
+	}
+	return r, nil
+}
+
+// serviceNamed returns the service named name, or nil. The name ends in the
+// service ID, so one keyed read resolves it.
+func (s *ServiceImpl) serviceNamed(ctx context.Context, name string) (*ServiceRecord, error) {
 	id := name[strings.LastIndexByte(name, '.')+1:]
 	if !serviceIDPattern.MatchString(id) {
 		return nil, nil
@@ -23,10 +31,7 @@ func (s *ServiceImpl) ServiceForEndpoint(ctx context.Context, consumer, principa
 	if err != nil || r == nil || r.ServiceName != name {
 		return nil, err
 	}
-	if r.AccountID == consumer || slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, consumer, principal) }) {
-		return r, nil
-	}
-	return nil, nil
+	return r, nil
 }
 
 // LoadBalancerFor returns the load balancer of svc that serves zone and its

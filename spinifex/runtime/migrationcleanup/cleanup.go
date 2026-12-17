@@ -1,7 +1,6 @@
-// Package migrationcleanup composes the migration cleanup that every gateway
-// and daemon runs, whatever its migration setting: the account seal, the
-// participant routes, a gateway's work-directory routes and a daemon's
-// cleanup-only copy executor. It never loads or creates the migration CA.
+// Package migrationcleanup runs the migration cleanup on every gateway and
+// daemon, whatever its migration setting: the seal, the participant and
+// work-directory routes, and a cleanup-only executor. It never loads the CA.
 package migrationcleanup
 
 import (

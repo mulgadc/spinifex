@@ -10,6 +10,8 @@ import (
 
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination/participant"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
@@ -142,8 +144,15 @@ func TestAGatewayWithNoWorkPathAnswersFailed(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// An enabled gateway's job service answers for its own work path and proves
-// each removal against the cleanup's seal.
+// terminating is IAM for an account that one deletion owns.
+type terminating struct{ operationID string }
+
+func (a terminating) AccountTermination(context.Context, string) (string, string, uint64, error) {
+	return iamdomain.AccountStatusTerminating, a.operationID, 1, nil
+}
+
+// An enabled gateway's job service answers for its own work path and removes
+// it only with the cleanup's seal proof: a stale fence removes nothing.
 func TestAnEnabledGatewayServesItsJobDirectory(t *testing.T) {
 	c := newCluster(t)
 	dir := t.TempDir()
@@ -159,6 +168,24 @@ func TestAnEnabledGatewayServesItsJobDirectory(t *testing.T) {
 	present, err := (&participant.WorkDirs{NC: c.nc, Gateways: []string{"node-1"}}).WorkDirPresent(t.Context(), testAccount)
 	require.NoError(t, err)
 	assert.True(t, present)
+
+	cl.Sealer.Accounts = terminating{operationID: "op-1"}
+	mark, err := json.Marshal(accounttermination.Mark{AccountID: testAccount, OperationID: "op-1", Fence: 1})
+	require.NoError(t, err)
+	for _, key := range []string{accounttermination.ObligationKey(testAccount), accounttermination.SealKey(testAccount)} {
+		_, err = cl.KV.Put(t.Context(), key, mark)
+		require.NoError(t, err)
+	}
+	retire := func(fence uint64) migrationv1.WorkDirReply {
+		return c.askWorkDir(t, migrationv1.WorkDirActionRetire, migrationv1.WorkDirRequest{Node: "node-1", Role: migrationv1.RoleGateway,
+			AccountID: testAccount, OperationID: "op-1", Fence: fence, CorrelationRef: "ref-retire"})
+	}
+
+	assert.Equal(t, migrationv1.WorkDirFailed, retire(2).State, "a stale fence")
+	assert.DirExists(t, filepath.Join(dir, testAccount, "mig-1"), "a stale fence removes nothing")
+
+	assert.Equal(t, migrationv1.WorkDirAbsent, retire(1).State)
+	assert.NoDirExists(t, filepath.Join(dir, testAccount))
 }
 
 func TestStartRefusesAnIncompleteConfig(t *testing.T) {

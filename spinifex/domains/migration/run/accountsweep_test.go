@@ -171,9 +171,13 @@ func TestAPendingObligationKeepsTheAccountFromClean(t *testing.T) {
 // obligation.
 func TestAnInvalidWorkDirectoryHoldsTheSweepBeforeAnyDelete(t *testing.T) {
 	for name, add := range map[string]func(t *testing.T, dir string){
-		"a file":                func(t *testing.T, dir string) { require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("x"), 0o600)) },
-		"an unknown directory":  func(t *testing.T, dir string) { require.NoError(t, os.Mkdir(filepath.Join(dir, "keep"), 0o700)) },
-		"a link to a directory": func(t *testing.T, dir string) { require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(dir, "mig-9"))) },
+		"a file": func(t *testing.T, dir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("x"), 0o600))
+		},
+		"an unknown directory": func(t *testing.T, dir string) { require.NoError(t, os.Mkdir(filepath.Join(dir, "keep"), 0o700)) },
+		"a link to a directory": func(t *testing.T, dir string) {
+			require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(dir, "mig-9")))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRetireFixture(t)

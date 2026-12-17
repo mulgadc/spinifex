@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	accountteardown "github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	"github.com/spf13/cobra"
 )
@@ -93,8 +94,7 @@ func promptAccountName(accountID string) (string, error) {
 func printTeardownPlan(result *accountteardown.Result) {
 	fmt.Printf("Account %s (%s)\n\n", result.AccountID, result.AccountName)
 	if result.DeletedCount() == 0 {
-		fmt.Println("The account holds no resources.")
-		return
+		fmt.Println("The account holds no resources in any stage.")
 	}
 	for _, stage := range result.Stages {
 		if len(stage.Deleted) == 0 {
@@ -104,6 +104,34 @@ func printTeardownPlan(result *accountteardown.Result) {
 		for _, resource := range stage.Deleted {
 			fmt.Printf("    %s\n", resource)
 		}
+	}
+	printParticipantPreview(result.Participants)
+}
+
+// printParticipantPreview prints each participant's known counts and the
+// classes it could not count, even when no legacy stage holds anything.
+func printParticipantPreview(participants []accountteardown.ParticipantResult) {
+	if len(participants) == 0 {
+		return
+	}
+	fmt.Println("\n  participants")
+	for _, p := range participants {
+		if len(p.Classes) == 0 {
+			fmt.Printf("    %s: unknown (%s)\n", p.Participant, p.Reason)
+			continue
+		}
+		parts := make([]string, 0, len(p.Classes))
+		for _, c := range p.Classes {
+			switch {
+			case c.Status == accountlifecyclev1.StatusIncomplete && len(c.Reasons) > 0:
+				parts = append(parts, fmt.Sprintf("%s incomplete (%s, %d known)", c.Class, strings.Join(c.Reasons, ","), c.Remaining))
+			case c.Status == accountlifecyclev1.StatusIncomplete:
+				parts = append(parts, fmt.Sprintf("%s incomplete (%d known)", c.Class, c.Remaining))
+			default:
+				parts = append(parts, fmt.Sprintf("%s %d", c.Class, c.Remaining))
+			}
+		}
+		fmt.Printf("    %s: %s\n", p.Participant, strings.Join(parts, ", "))
 	}
 }
 

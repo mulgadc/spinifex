@@ -437,3 +437,43 @@ func TestACloseWithNoExportTornDownKeepsTheDrainBlocked(t *testing.T) {
 	assert.Equal(t, BlockExportUnclosed, reasons(r)[migrationKey(testAccount, testMigID)])
 	assert.True(t, h.record().exportOpen())
 }
+
+// A record that the base release wrote has an open export and no publish
+// answer field. The upgraded executors do not close or claim it: the volume
+// stays retained with its export open, and the account deletion stays blocked.
+func TestABaseFormatOpenExportStaysRetainedAfterTheUpgrade(t *testing.T) {
+	h := newHarness(t)
+	_, err := h.kv.Put(t.Context(), migrationKey(testAccount, testMigID), []byte(`{"migrationId":"`+testMigID+`","accountId":"`+testAccount+
+		`","assessmentId":"asmt-1","connectionId":"conn-1","status":"running","phase":"copy","copyState":"copying","claimNode":"node-old",`+
+		`"claimEpoch":4,"planStored":true,"leaseExpiresAt":1,"applied":[],`+
+		`"volumes":[{"sourceVolumeId":"vol-src1","targetVolumeId":"vol-t1","exportNode":"node-old","exportOpen":true,"step":"copying"}]}`))
+	require.NoError(t, err)
+	m := h.record()
+	require.True(t, m.Volumes[0].ExportOpen, "the base record decodes with its export open")
+	require.False(t, m.Volumes[0].PublishDone)
+	require.Equal(t, CopyCopying, m.CopyState)
+	require.Equal(t, "node-old", m.ClaimNode)
+	require.Equal(t, "vol-t1", m.Volumes[0].TargetVolumeID)
+
+	require.NoError(t, h.seal("op-1", 3))
+	assert.Equal(t, map[string]string{migrationKey(testAccount, testMigID): BlockPublishUnknown}, reasons(h.drain()))
+	h.expire()
+	h.executor("node-old").Scan(t.Context())
+	cleanup := h.executor("node-b")
+	cleanup.CleanupOnly = true
+	cleanup.Scan(t.Context())
+
+	m = h.record()
+	assert.True(t, m.DeleteRequested)
+	assert.True(t, m.Volumes[0].ExportOpen, "the export stays open on the record")
+	assert.Equal(t, int64(4), m.ClaimEpoch, "no executor claims or closes the record")
+	assert.Empty(t, h.unpublished(), "no executor unpublishes an export it cannot prove")
+	assert.False(t, h.drain().Done)
+	drain := h.drainer()
+	gw := &Service{Store: h.store, NodeID: "gw-a", Seals: drain.Sealer, Config: Config{WorkDir: t.TempDir()}}
+	rep, err := (&AccountRetire{Drain: drain, WorkDirs: owners{gw}}).Retire(t.Context(), testAccount, "op-1", 3)
+	require.NoError(t, err)
+	assert.False(t, rep.Clean, "the account deletion stays blocked")
+	_, err = h.store.GetMigration(t.Context(), testAccount, testMigID)
+	assert.NoError(t, err, "the record stays")
+}

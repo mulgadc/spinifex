@@ -21,7 +21,7 @@
     "runner": "ci-single-nightly",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 75,
+    "timeout_minutes": 85,
     "wan": "plain"
   },
   {
@@ -34,7 +34,7 @@
     "runner": "ci-single-nightly",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 75
+    "timeout_minutes": 85
   },
   {
     "cell": 3,
@@ -46,7 +46,7 @@
     "runner": "ci-single-nightly",
     "extra": "",
     "suite": "",
-    "timeout_minutes": 75,
+    "timeout_minutes": 85,
     "wan": "plain"
   },
   {

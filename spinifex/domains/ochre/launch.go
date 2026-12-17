@@ -457,7 +457,9 @@ func TerminateServingVM(ctx context.Context, deps LaunchDeps, rec EndpointRecord
 		}
 	}
 	if rec.ENIID != "" {
-		_ = deleteLaunchENI(ctx, deps.VPC, rec.ENIID)
+		if err := deleteLaunchENI(ctx, deps.VPC, rec.ENIID); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	for modelID, member := range rec.Members {
 		if member.WeightsVolumeID == "" {

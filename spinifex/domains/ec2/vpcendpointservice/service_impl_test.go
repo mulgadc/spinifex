@@ -192,7 +192,7 @@ func TestDeleteRemovesServiceThenReleasesClaims(t *testing.T) {
 }
 
 // A provider that rejects its consumers and deletes the service leaves each
-// consumer endpoint rejected until the consumer deletes it.
+// connection, so each consumer endpoint stays rejected until it is deleted.
 func TestDeleteKeepsRejectedConnectionUntilConsumerDeletes(t *testing.T) {
 	s, _, _ := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA).ServiceId)
@@ -210,14 +210,30 @@ func TestDeleteKeepsRejectedConnectionUntilConsumerDeletes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, c)
 	assert.Equal(t, ConnectionRejected, c.State)
-	gone, err := s.Connection(t.Context(), id, "vpce-2")
-	require.NoError(t, err)
-	assert.Nil(t, gone)
 
 	require.NoError(t, s.Disconnect(t.Context(), id, "vpce-1"))
+	require.NoError(t, s.Disconnect(t.Context(), id, "vpce-2"))
 	conns, err := s.store.ListConnections(t.Context(), id)
 	require.NoError(t, err)
 	assert.Empty(t, conns)
+}
+
+// A load balancer that carries a live connection cannot leave its service:
+// its node would stop serving an endpoint that still shows available.
+func TestModifyKeepsALoadBalancerWithLiveConnections(t *testing.T) {
+	s, lbs, _ := newTestService(t)
+	id := aws.StringValue(create(t, s, lbA, lbB).ServiceId)
+	require.NoError(t, s.store.PutConnection(t.Context(), &ConnectionRecord{ServiceID: id, EndpointID: "vpce-1",
+		EndpointOwner: consumer, State: ConnectionAvailable, ConnectionID: "vpce-con-1", GatewayLoadBalancerArns: []string{lbA}}))
+	_, err := s.ModifyVpcEndpointServiceConfiguration(t.Context(), &ec2.ModifyVpcEndpointServiceConfigurationInput{ServiceId: aws.String(id),
+		RemoveGatewayLoadBalancerArns: aws.StringSlice([]string{lbA})}, owner)
+	requireCode(t, err, awserrors.ErrorExistingVpcEndpointConnections)
+	assert.Equal(t, id, lbs.claims[lbA])
+
+	_, err = s.ModifyVpcEndpointServiceConfiguration(t.Context(), &ec2.ModifyVpcEndpointServiceConfigurationInput{ServiceId: aws.String(id),
+		RemoveGatewayLoadBalancerArns: aws.StringSlice([]string{lbB})}, owner)
+	require.NoError(t, err)
+	assert.NotContains(t, lbs.claims, lbB)
 }
 
 func TestModifyMovesGatewaysAndKeepsOne(t *testing.T) {

@@ -4,24 +4,27 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
 	"slices"
+	"strings"
 )
+
+var serviceIDPattern = regexp.MustCompile(`^vpce-svc-[0-9a-f]{17}$`)
 
 // ServiceForEndpoint returns the service named name if principal, in account
 // consumer, may connect to it: its owner, or an allowed principal. Else nil.
 func (s *ServiceImpl) ServiceForEndpoint(ctx context.Context, consumer, principal, name string) (*ServiceRecord, error) {
-	all, err := s.store.ListServices(ctx)
-	if err != nil {
+	// The name ends in the service ID, so one keyed read resolves it.
+	id := name[strings.LastIndexByte(name, '.')+1:]
+	if !serviceIDPattern.MatchString(id) {
+		return nil, nil
+	}
+	r, err := s.store.GetService(ctx, id)
+	if err != nil || r == nil || r.ServiceName != name {
 		return nil, err
 	}
-	for _, r := range all {
-		if r.ServiceName != name {
-			continue
-		}
-		if r.AccountID == consumer || slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, consumer, principal) }) {
-			return r, nil
-		}
-		return nil, nil
+	if r.AccountID == consumer || slices.ContainsFunc(r.Principals, func(p Principal) bool { return allows(p.ARN, consumer, principal) }) {
+		return r, nil
 	}
 	return nil, nil
 }

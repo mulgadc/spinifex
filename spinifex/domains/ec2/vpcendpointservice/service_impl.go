@@ -351,6 +351,18 @@ func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context,
 	}
 	add := aws.StringValueSlice(in.AddGatewayLoadBalancerArns)
 	remove := aws.StringValueSlice(in.RemoveGatewayLoadBalancerArns)
+	if len(remove) > 0 {
+		conns, err := s.store.ListConnections(ctx, id)
+		if err != nil {
+			return nil, internal(ctx, op, err)
+		}
+		// A live connection rides its load balancer, so that load balancer stays.
+		if slices.ContainsFunc(conns, func(c *ConnectionRecord) bool {
+			return c.blocksDelete() && slices.ContainsFunc(c.GatewayLoadBalancerArns, func(a string) bool { return slices.Contains(remove, a) })
+		}) {
+			return nil, awserrors.Errorf(awserrors.ErrorExistingVpcEndpointConnections, "Service has existing active VPC Endpoint connections!")
+		}
+	}
 	var claimed []string
 	lbZones := map[string]map[string]string{}
 	for _, arn := range add {
@@ -435,21 +447,10 @@ func (s *ServiceImpl) DeleteVpcEndpointServiceConfigurations(ctx context.Context
 			continue
 		}
 		// The record goes first: a claim left behind names a service that no
-		// longer exists, so it blocks nothing.
+		// longer exists, so it blocks nothing. Each connection left goes with
+		// its consumer's endpoint, so a rejected endpoint stays rejected.
 		if err := s.store.DeleteService(ctx, id); err != nil {
 			return nil, internal(ctx, op, err)
-		}
-		for _, c := range conns {
-			// A rejected connection stays, so its consumer still sees rejected;
-			// it goes, with its VLAN, when the consumer deletes the endpoint.
-			if c.State == ConnectionRejected {
-				continue
-			}
-			if err := s.store.DeleteConnection(ctx, id, c.EndpointID); err != nil {
-				slog.WarnContext(ctx, op+": connection not removed", "serviceId", id, "endpointId", c.EndpointID, "err", err)
-				continue
-			}
-			s.dropVLAN(ctx, c)
 		}
 		s.release(ctx, accountID, rec.GatewayLoadBalancerArns, id)
 	}

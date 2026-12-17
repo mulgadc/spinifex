@@ -41,7 +41,7 @@ Use the two commands for these tasks:
 - **Keep a copy of your buckets.** Write the objects of one bucket or all buckets to one archive file.
 - **Copy objects to a different location.** Restore the archive into a new bucket or into another cluster.
 
-A restore never deletes an object, and it does not replace an object that exists. If an object with the same name exists, the restore stops before it writes, or skips that object if you tell it to.
+A restore never deletes an object, and it does not replace an object that exists. If an object with the same name exists, the restore stops before it writes, or skips that object if you tell it to. Objects larger than 5 GiB have one exception. See [Large Objects](#large-objects).
 
 The archive holds the current version of each object, with its content type and metadata. It does not hold earlier versions, bucket policies, ACLs, tags, lifecycle rules or encryption settings.
 

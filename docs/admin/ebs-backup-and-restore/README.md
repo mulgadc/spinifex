@@ -189,7 +189,7 @@ spx admin ebs load /mnt/backup/ebs --exclude "*" --include "*/vol-0123456789abcd
 
 Then attach the volume and start the instance.
 
-If the volume has a snapshot, the restore stops, because the rollback can destroy data that the snapshot uses. Delete the snapshot if you do not need it.
+If the volume has a snapshot that the backup does not hold, the restore stops with `which the backup does not hold`. The rollback can destroy data that the snapshot uses. Delete only the snapshot that the message names, and only if you do not need it.
 
 ## Choose the Volumes
 
@@ -253,7 +253,7 @@ An instance runs on the new cluster. Stop all instances, detach all volumes, and
 
 ### Restore Stops with `which the backup does not hold`
 
-The volume has a snapshot. Delete the snapshot, or leave the volume out with `--exclude`.
+The volume has a snapshot that the backup does not hold. Delete the snapshot that the message names if you do not need it, or leave the volume out with `--exclude`.
 
 ### Restore Stops with `blob has` or `blob sha256 is`
 

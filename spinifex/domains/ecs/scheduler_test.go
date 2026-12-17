@@ -6,6 +6,7 @@ package ecs
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/ecs/taskdefinition"
+	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 	"github.com/nats-io/nats.go"
@@ -136,6 +138,39 @@ func TestConvergeInstanceRoles_LeavesCustomerRoleUnchanged(t *testing.T) {
 
 	assert.Empty(t, iam.PolicyCalls)
 	assert.NotContains(t, iam.RolePolicies, ecsInstanceRoleName)
+}
+
+// TestConvergeInstanceRoles_CustomerRoleStillDeletes drives real IAM: a scheduler
+// pass between a customer's CreateRole and DeleteRole must not make the delete
+// fail with DeleteConflict, as it did for a Terraform destroy.
+func TestConvergeInstanceRoles_CustomerRoleStillDeletes(t *testing.T) {
+	t.Parallel()
+	_, nc, js := testutil.StartTestJetStream(t)
+	key, err := iamdomain.GenerateMasterKey()
+	require.NoError(t, err)
+	iamSvc, err := iamdomain.NewIAMServiceImpl(t.Context(), nc, key)
+	require.NoError(t, err)
+	accounts, err := js.KeyValue(t.Context(), iamdomain.KVBucketAccounts)
+	require.NoError(t, err)
+	acct, err := json.Marshal(iamdomain.Account{AccountID: testAccountID, AccountName: "tenant", Status: iamdomain.AccountStatusActive})
+	require.NoError(t, err)
+	_, err = accounts.Put(t.Context(), testAccountID, acct)
+	require.NoError(t, err)
+
+	svc := NewService(nc, testRegion, "").WithDeps(Deps{IAM: iamSvc})
+	_, err = svc.CreateCluster(context.Background(), &ecs.CreateClusterInput{ClusterName: aws.String("web")}, testAccountID)
+	require.NoError(t, err)
+	_, err = iamSvc.CreateRole(testAccountID, &awsiam.CreateRoleInput{
+		RoleName:                 aws.String(ecsInstanceRoleName),
+		AssumeRolePolicyDocument: aws.String(iamdomain.EC2InstanceTrustPolicy),
+	})
+	require.NoError(t, err)
+
+	sc := testScheduler(t, nc, svc, "holder-a")
+	require.NoError(t, sc.convergeInstanceRoles(t.Context()))
+
+	_, err = iamSvc.DeleteRole(testAccountID, &awsiam.DeleteRoleInput{RoleName: aws.String(ecsInstanceRoleName)})
+	require.NoError(t, err)
 }
 
 // TestConvergeInstanceRoles_NilIAMIsAnError keeps the guard fail-closed for a

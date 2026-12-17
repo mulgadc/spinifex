@@ -14,6 +14,7 @@ import (
 
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -394,7 +395,7 @@ func (r *nlbIntentReconciler) activate(ctx context.Context, lb *LoadBalancerReco
 func (r *nlbIntentReconciler) store(ctx context.Context, intent networkv1.NLBIntent) (uint64, error) {
 	st := r.svc.store
 	key := intent.LoadBalancerID
-	if !validLiteralKVKey(key) {
+	if !kvstore.ValidLiteralKVKey(key) {
 		return 0, fmt.Errorf("load balancer ID %q is not a KV key", key)
 	}
 	var rev uint64

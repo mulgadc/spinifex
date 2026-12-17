@@ -57,15 +57,15 @@ type Store struct {
 
 	// pointGet reads one load balancer, target group or listener record. It asks
 	// the stream leader, so a replica that is behind is never its source.
-	pointGet leaderGet
+	pointGet kvstore.LeaderGet
 
 	// intentKV holds the network load balancer intents. intentGet reads one from
 	// the stream leader.
 	intentKV  jetstream.KeyValue
-	intentGet leaderGet
+	intentGet kvstore.LeaderGet
 
 	// appliedGet reads the generation vpcd has applied for a load balancer.
-	appliedGet leaderGet
+	appliedGet kvstore.LeaderGet
 
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
@@ -122,9 +122,9 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
 	return &Store{
-		kv: kv, js: js, pointGet: leaderGetOf(js, KVBucketELBv2),
-		intentKV: intentKV, intentGet: leaderGetOf(js, networkv1.NLBIntentBucket),
-		appliedGet: leaderGetOf(js, networkv1.NLBAppliedBucket), now: time.Now, claimTTL: lbNameClaimTTL,
+		kv: kv, js: js, pointGet: kvstore.LeaderGetOf(js, KVBucketELBv2),
+		intentKV: intentKV, intentGet: kvstore.LeaderGetOf(js, networkv1.NLBIntentBucket),
+		appliedGet: kvstore.LeaderGetOf(js, networkv1.NLBAppliedBucket), now: time.Now, claimTTL: lbNameClaimTTL,
 	}, nil
 }
 

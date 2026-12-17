@@ -1,20 +1,23 @@
-package elbv2
+package kvstore_test
 
 import (
 	"testing"
 	"time"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+const leaderTestBucket = "leader-get-test"
+
 func TestLeaderGet_ExactValueRevisionAndAbsence(t *testing.T) {
 	_, nc, js := testutil.StartTestJetStream(t)
-	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: KVBucketELBv2, History: 1})
+	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: leaderTestBucket, History: 1})
 	require.NoError(t, err)
-	get := leaderGetOf(js, KVBucketELBv2)
+	get := kvstore.LeaderGetOf(js, leaderTestBucket)
 	ctx := t.Context()
 
 	rev, err := kv.Put(ctx, "live", []byte(`{"a":1}`))
@@ -29,7 +32,7 @@ func TestLeaderGet_ExactValueRevisionAndAbsence(t *testing.T) {
 	require.NoError(t, nc.Flush())
 	msg, err := sub.NextMsg(time.Second)
 	require.NoError(t, err)
-	assert.Equal(t, "$JS.API.STREAM.MSG.GET.KV_"+KVBucketELBv2, msg.Subject, "a message get, which only the stream leader answers")
+	assert.Equal(t, "$JS.API.STREAM.MSG.GET.KV_"+leaderTestBucket, msg.Subject, "a message get, which only the stream leader answers")
 	require.NoError(t, sub.Unsubscribe())
 
 	for _, key := range []string{"deleted", "purged"} {
@@ -56,10 +59,10 @@ func TestLeaderGet_ExactValueRevisionAndAbsence(t *testing.T) {
 	assert.Zero(t, n, "an invalid key sends no stream read")
 	require.NoError(t, sub.Unsubscribe())
 	for _, key := range []string{"lbname.111122223333.ovn-nlb", "ovnslot.subnet.111122223333.subnet-0a", "a/b=c_d-e"} {
-		assert.True(t, validLiteralKVKey(key), key)
+		assert.True(t, kvstore.ValidLiteralKVKey(key), key)
 	}
 
-	_, err = leaderGetOf(js, "spinifex-missing")(ctx, "live")
+	_, err = kvstore.LeaderGetOf(js, "spinifex-missing")(ctx, "live")
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, jetstream.ErrKeyNotFound, "a missing stream is a read failure, not absence")
 }

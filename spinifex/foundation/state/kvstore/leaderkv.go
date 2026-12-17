@@ -1,4 +1,4 @@
-package elbv2
+package kvstore
 
 import (
 	"context"
@@ -8,36 +8,33 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
 )
-
-// kvOperationHeader marks a KV stream message that deletes or purges its key.
-const kvOperationHeader = "KV-Operation"
 
 // literalKVKey matches a KV key that names exactly one subject: the key
 // characters of the jetstream client, so no wildcard, space or empty token.
 var literalKVKey = regexp.MustCompile(`^[-/_=.a-zA-Z0-9]+$`)
 
-// validLiteralKVKey also refuses an empty token: a leading, trailing or double dot.
-func validLiteralKVKey(key string) bool {
+// ValidLiteralKVKey reports whether key names one literal subject. It also
+// refuses an empty token: a leading, trailing or double dot.
+func ValidLiteralKVKey(key string) bool {
 	return literalKVKey.MatchString(key) && key[0] != '.' && key[len(key)-1] != '.' && !strings.Contains(key, "..")
 }
 
-// leaderGet point-reads key as the stream leader holds it. An absent,
+// LeaderGet point-reads key as the stream leader holds it. An absent,
 // deleted or purged key is jetstream.ErrKeyNotFound, a key that is not one
 // literal subject is jetstream.ErrInvalidKey, and any other failure is an error.
-type leaderGet func(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
+type LeaderGet func(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
 
-// leaderGetOf reads bucket's keys by one stream message get, which only the
+// LeaderGetOf reads bucket's keys by one stream message get, which only the
 // stream leader answers, so a lagging replica's older value is never seen.
-func leaderGetOf(js jetstream.JetStream, bucket string) leaderGet {
+func LeaderGetOf(js jetstream.JetStream, bucket string) LeaderGet {
 	return func(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
-		if !validLiteralKVKey(key) {
+		if !ValidLiteralKVKey(key) {
 			return nil, jetstream.ErrInvalidKey
 		}
 		subject := "$KV." + bucket + "." + key
-		msg, err := kvstore.LeaderMsgGet(ctx, js, "KV_"+bucket, kvstore.MsgGetRequest{LastFor: subject})
+		msg, err := LeaderMsgGet(ctx, js, "KV_"+bucket, MsgGetRequest{LastFor: subject})
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
 			return nil, jetstream.ErrKeyNotFound
 		}

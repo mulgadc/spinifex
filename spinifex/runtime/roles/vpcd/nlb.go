@@ -48,6 +48,10 @@ type nlbRunner struct {
 	confirm func(ctx context.Context) error
 	// openWatch starts a watch on the intent keys.
 	openWatch func(ctx context.Context) (jetstream.KeyWatcher, error)
+	// listKeys lists the intent keys. It may answer from a lagging replica.
+	listKeys func(ctx context.Context, kv jetstream.KeyValue) ([]string, error)
+	// leaderGet reads one intent from the stream leader.
+	leaderGet kvstore.LeaderGet
 	// ticks fires a timed pass.
 	ticks <-chan time.Time
 	wake  chan struct{}
@@ -64,6 +68,8 @@ func newNLBRunner(o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, ticks <
 		js:        js,
 		confirm:   confirmNLBLease(lease),
 		openWatch: func(ctx context.Context) (jetstream.KeyWatcher, error) { return intents.Watch(ctx, ">") },
+		listKeys:  func(ctx context.Context, kv jetstream.KeyValue) ([]string, error) { return kv.Keys(ctx) },
+		leaderGet: kvstore.LeaderGetOf(js, networkv1.NLBIntentBucket),
 		ticks:     ticks,
 		wake:      make(chan struct{}, 1),
 	}
@@ -174,7 +180,7 @@ func (r *nlbRunner) pass(ctx context.Context) {
 	}
 	r.missingLogged = false
 
-	keys, err := kv.Keys(ctx)
+	keys, err := r.listKeys(ctx, kv)
 	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
 		slog.WarnContext(ctx, "vpcd NLB: list intent keys failed, pass skipped", "err", err)
 		return
@@ -187,9 +193,11 @@ func (r *nlbRunner) pass(ctx context.Context) {
 
 	byVPC := make(map[string][]networkv1.NLBIntent)
 	skip := make(map[string]bool)
+	listed := make(map[string]bool, len(keys))
 	slices.Sort(keys)
 	for _, key := range keys {
-		in, err := readNLBIntent(ctx, kv, key)
+		listed[key] = true
+		in, err := r.readNLBIntent(ctx, key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
 		}
@@ -203,6 +211,24 @@ func (r *nlbRunner) pass(ctx context.Context) {
 			continue
 		}
 		byVPC[in.VpcID] = append(byVPC[in.VpcID], in)
+	}
+	// A lagging replica may omit a key whose rows exist. Only the leader can
+	// say that the load balancer is gone, so ask it before its VPC is pruned.
+	for vpc, ids := range owners {
+		for _, id := range ids {
+			if listed[id] {
+				continue
+			}
+			in, err := r.readNLBIntent(ctx, id)
+			switch {
+			case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrInvalidKey):
+			case err != nil:
+				slog.WarnContext(ctx, "vpcd NLB: leader read of an owner failed, its VPC is skipped", "key", id, "err", err)
+				skip[vpc] = true
+			default:
+				byVPC[in.VpcID] = append(byVPC[in.VpcID], in)
+			}
+		}
 	}
 
 	vpcs := make(map[string]bool)
@@ -226,10 +252,10 @@ func (r *nlbRunner) pass(ctx context.Context) {
 	}
 }
 
-// readNLBIntent reads and decodes one intent. An intent without a VPC cannot be
-// placed, so it is an error as well.
-func readNLBIntent(ctx context.Context, kv jetstream.KeyValue, key string) (networkv1.NLBIntent, error) {
-	entry, err := kv.Get(ctx, key)
+// readNLBIntent reads and decodes one intent from the stream leader. An intent
+// without a VPC cannot be placed, so it is an error as well.
+func (r *nlbRunner) readNLBIntent(ctx context.Context, key string) (networkv1.NLBIntent, error) {
+	entry, err := r.leaderGet(ctx, key)
 	if err != nil {
 		return networkv1.NLBIntent{}, err
 	}

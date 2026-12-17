@@ -78,7 +78,9 @@ func newNLBEnv(t *testing.T) *nlbEnv {
 	e := &nlbEnv{cli: cli, count: &countingOVN{nlbOVN: cli, applied: map[string]int{}}, js: js}
 	e.runner = &nlbRunner{
 		ovn: e.count, js: js, confirm: func(context.Context) error { return e.lease },
-		wake: make(chan struct{}, 1),
+		wake:      make(chan struct{}, 1),
+		listKeys:  func(ctx context.Context, kv jetstream.KeyValue) ([]string, error) { return kv.Keys(ctx) },
+		leaderGet: kvstore.LeaderGetOf(js, networkv1.NLBIntentBucket),
 	}
 	return e
 }
@@ -305,6 +307,44 @@ func TestADR0020S10_RemovedIntentIsPrunedFromItsVPC(t *testing.T) {
 	e.passUntilApplied(t, "nlb-a1", 1)
 
 	require.NoError(t, kv.Delete(t.Context(), "nlb-a1"))
+	e.runner.pass(t.Context())
+
+	assert.Empty(t, e.owners(t))
+}
+
+// Verifies: ADR-0020:S10
+// A replica that lacks a key whose rows exist does not make the runner prune them.
+func TestADR0020S10_LaggingReplicaMissingKeyDoesNotPrune(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	e.passUntilApplied(t, "nlb-a1", 1)
+
+	e.runner.listKeys = func(context.Context, jetstream.KeyValue) ([]string, error) { return nil, nil }
+	e.runner.pass(t.Context())
+	assert.Equal(t, map[string][]string{"vpc-a": {"nlb-a1"}}, e.owners(t), "the leader still has the intent")
+
+	leader := e.runner.leaderGet
+	e.runner.leaderGet = func(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+		return nil, errors.New("no leader")
+	}
+	before := e.count.count("vpc-a")
+	e.runner.pass(t.Context())
+	assert.Equal(t, before, e.count.count("vpc-a"), "a failed leader read skips the VPC")
+	assert.Equal(t, map[string][]string{"vpc-a": {"nlb-a1"}}, e.owners(t))
+	e.runner.leaderGet = leader
+}
+
+// Verifies: ADR-0020:S10
+// A key that the leader no longer has is gone, so its rows are pruned.
+func TestADR0020S10_LeaderNotFoundAllowsPrune(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	e.passUntilApplied(t, "nlb-a1", 1)
+
+	require.NoError(t, kv.Delete(t.Context(), "nlb-a1"))
+	e.runner.listKeys = func(context.Context, jetstream.KeyValue) ([]string, error) { return []string{"nlb-a1"}, nil }
 	e.runner.pass(t.Context())
 
 	assert.Empty(t, e.owners(t))

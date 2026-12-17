@@ -53,8 +53,9 @@ func TestEnsureK3sServerInstanceProfile_ExistingRoleConverges(t *testing.T) {
 	t.Parallel()
 	f := newFakeEnsurer()
 	f.Roles[CPInstanceRoleName] = &iam.Role{
-		RoleName: aws.String(CPInstanceRoleName),
-		Arn:      aws.String("arn:aws:iam::" + testSysAcct + ":role/" + CPInstanceRoleName),
+		RoleName:    aws.String(CPInstanceRoleName),
+		Arn:         aws.String("arn:aws:iam::" + testSysAcct + ":role/" + CPInstanceRoleName),
+		Description: aws.String(iamdomain.SystemRoleDescription),
 	}
 	s := &EKSServiceImpl{deps: EKSServiceDeps{IAM: f}}
 

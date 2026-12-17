@@ -43,7 +43,7 @@ func TestECSConverge_CustomerInstanceRoleStillDeletes(t *testing.T) {
 	_, err = e.iam.CreateRole(sentinel.AccountID, &iam.CreateRoleInput{
 		RoleName:                 aws.String("ecsInstanceRole"),
 		AssumeRolePolicyDocument: aws.String(iamdomain.EC2InstanceTrustPolicy),
-		Description:              aws.String("Spinifex-managed system instance role"),
+		Description:              aws.String(iamdomain.SystemRoleDescription),
 	})
 	require.NoError(t, err)
 	_, err = e.iam.PutRolePolicy(sentinel.AccountID, &iam.PutRolePolicyInput{

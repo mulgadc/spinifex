@@ -53,7 +53,7 @@ func TestTheDaemonStopCoversTheApplyWorkerDrain(t *testing.T) {
 	assert.Equal(t, "spinifex-daemon.service", unitDirective(t, unit, "BindsTo"), "a worker never outlives its daemon")
 
 	drain := workerStop + migrationworker.HelperSlack + migrationworker.EmptyWait + migrationworker.RevokeTimeout
-	assert.Equal(t, drain, migrationworker.StopBound, "the stop bound counts every step")
+	assert.Equal(t, migrationworker.StopBound, drain, "the stop bound counts every step")
 	assert.LessOrEqual(t, migrationworker.StopBound+migrationCopyExitRecord, migrationCopyExitWait,
 		"the apply drain and its exit record fit in the shutdown wait")
 }

@@ -148,16 +148,16 @@ func (l *Launcher) prepare(dir string, job Job) error {
 	if err := os.MkdirAll(l.root(), 0o700); err != nil {
 		return fmt.Errorf("worker directory: %w", err)
 	}
-	if err := os.Chmod(l.root(), 0o700); err != nil {
+	if err := os.Chmod(l.root(), 0o700); err != nil { //nolint:gosec // a directory: 0700 keeps other host users out
 		return fmt.Errorf("worker directory: %w", err)
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("clear the run directory: %w", err)
 	}
-	if err := os.Mkdir(dir, 0o711); err != nil {
+	if err := os.Mkdir(dir, 0o711); err != nil { //nolint:gosec // the worker's dynamic UID must traverse the run directory
 		return fmt.Errorf("run directory: %w", err)
 	}
-	if err := os.Chmod(dir, 0o711); err != nil {
+	if err := os.Chmod(dir, 0o711); err != nil { //nolint:gosec // the worker's dynamic UID must traverse the run directory
 		return fmt.Errorf("run directory: %w", err)
 	}
 	write := func(rel string, body []byte) error {
@@ -165,10 +165,10 @@ func (l *Launcher) prepare(dir string, job Job) error {
 		if err := mkdirAll(dir, filepath.Dir(rel)); err != nil {
 			return err
 		}
-		if err := os.WriteFile(p, body, 0o644); err != nil {
+		if err := os.WriteFile(p, body, 0o644); err != nil { //nolint:gosec // the worker's dynamic UID reads the project and the CA
 			return err
 		}
-		return os.Chmod(p, 0o644)
+		return os.Chmod(p, 0o644) //nolint:gosec // the worker's dynamic UID reads the project and the CA
 	}
 	if err := mkdirAll(dir, ProjectDir); err != nil {
 		return fmt.Errorf("project directory: %w", err)
@@ -192,10 +192,10 @@ func mkdirAll(dir, rel string) error {
 			continue
 		}
 		p = filepath.Join(p, part)
-		if err := os.Mkdir(p, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		if err := os.Mkdir(p, 0o755); err != nil && !errors.Is(err, os.ErrExist) { //nolint:gosec // the worker's dynamic UID reads the project
 			return err
 		}
-		if err := os.Chmod(p, 0o755); err != nil {
+		if err := os.Chmod(p, 0o755); err != nil { //nolint:gosec // the worker's dynamic UID reads the project
 			return err
 		}
 	}
@@ -267,7 +267,7 @@ func (r *runState) listen() error {
 		}
 		r.lns = append(r.lns, ln)
 		// Any UID may connect; the peer check decides who is served.
-		if err := os.Chmod(p, 0o666); err != nil {
+		if err := os.Chmod(p, 0o666); err != nil { //nolint:gosec // the peer check, not the mode, decides who is served
 			return fmt.Errorf("socket mode of %s: %w", name, err)
 		}
 	}

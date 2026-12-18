@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -87,36 +86,37 @@ func (w *WorkerRunner) Run(ctx context.Context, dir string, env []string, line f
 // readWorkerProject reads the regular files under dir, without the provider
 // cache. A link or another special file is refused.
 func readWorkerProject(dir string) (map[string][]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read the project for the worker: %w", err)
+	}
+	defer func() { _ = root.Close() }()
 	files := map[string][]byte{}
 	total := 0
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
 			if d.Name() == ".terraform" {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
-		}
 		if !d.Type().IsRegular() {
-			return fmt.Errorf("project file %s is not a regular file", rel)
+			return fmt.Errorf("project file %s is not a regular file", p)
 		}
 		if len(files) >= WorkerMaxFiles {
 			return fmt.Errorf("the project has more than %d files", WorkerMaxFiles)
 		}
-		b, err := os.ReadFile(p)
+		b, err := root.ReadFile(p)
 		if err != nil {
 			return err
 		}
 		if total += len(b); total > WorkerMaxBytes {
 			return fmt.Errorf("the project has more than %d bytes", WorkerMaxBytes)
 		}
-		files[filepath.ToSlash(rel)] = b
+		files[p] = b
 		return nil
 	})
 	if err != nil {

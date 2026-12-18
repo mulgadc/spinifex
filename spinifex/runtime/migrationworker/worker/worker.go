@@ -28,7 +28,7 @@ const (
 	// ProxyAddr is the loopback CONNECT proxy inside the worker's network namespace.
 	ProxyAddr = "127.0.0.1:3128"
 	// CredentialCommand is the credential_process of the worker's AWS profile.
-	CredentialCommand = "/usr/local/bin/spx migration worker credentials"
+	CredentialCommand = "/usr/local/bin/spx migration worker credentials" //nolint:gosec // a command path, not a credential
 	// Profile is the AWS profile that the provider uses.
 	Profile = "spinifex-migration"
 	// StopWait is how long OpenTofu has after SIGTERM, inside the unit's stop timeout.
@@ -217,26 +217,30 @@ func copyProject(src, dst string) error {
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return err
 	}
-	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
+	from, err := os.OpenRoot(src)
+	if err != nil {
+		return fmt.Errorf("copy the project: %w", err)
+	}
+	defer func() { _ = from.Close() }()
+	to, err := os.OpenRoot(dst)
+	if err != nil {
+		return fmt.Errorf("copy the project: %w", err)
+	}
+	defer func() { _ = to.Close() }()
+	err = fs.WalkDir(from.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		switch {
+		case err != nil:
+			return err
 		case d.IsDir():
-			return os.MkdirAll(target, 0o700)
+			return to.MkdirAll(p, 0o700)
 		case !d.Type().IsRegular():
-			return fmt.Errorf("project file %s is not a regular file", rel)
+			return fmt.Errorf("project file %s is not a regular file", p)
 		}
-		b, err := os.ReadFile(p)
+		b, err := from.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(target, b, 0o600)
+		return to.WriteFile(p, b, 0o600)
 	})
 	if err != nil {
 		return fmt.Errorf("copy the project: %w", err)

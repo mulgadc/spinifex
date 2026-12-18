@@ -14,11 +14,11 @@ import (
 
 // processCredentials is the credential_process output that the AWS SDKs read.
 type processCredentials struct {
-	Version         int
+	Version         int    `json:"Version"`
 	AccessKeyID     string `json:"AccessKeyId"`
-	SecretAccessKey string
-	SessionToken    string
-	Expiration      string `json:",omitempty"`
+	SecretAccessKey string `json:"SecretAccessKey"`
+	SessionToken    string `json:"SessionToken"`
+	Expiration      string `json:"Expiration,omitempty"`
 }
 
 // Credentials asks the daemon for the run's session and writes it to w in

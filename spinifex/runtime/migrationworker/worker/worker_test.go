@@ -28,7 +28,7 @@ var initArgs = []string{"init", "-input=false", "-no-color", "-json"}
 
 // mountDir is a short directory for the sockets, with the project the daemon wrote.
 func mountDir(t *testing.T) string {
-	d, err := os.MkdirTemp("", "mww")
+	d, err := os.MkdirTemp("", "mww") //nolint:usetesting // t.TempDir can exceed the socket path limit
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(d) })
 	p := filepath.Join(d, mw.ProjectDir)
@@ -196,6 +196,7 @@ func TestRunReportsAFailure(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args    []string
 		noTofu  bool
+		link    bool
 		err     error
 		ran     bool
 		message string
@@ -203,9 +204,13 @@ func TestRunReportsAFailure(t *testing.T) {
 		"a destroy":        {args: []string{"destroy", "-auto-approve"}, message: "does not run"},
 		"no tofu":          {args: initArgs, noTofu: true, message: "OpenTofu is not installed"},
 		"a failed command": {args: initArgs, err: errors.New("tofu init: exit status 1: no provider"), ran: true, message: "no provider"},
+		"a project link":   {args: initArgs, link: true, message: "not a regular file"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := mountDir(t)
+			if tc.link {
+				require.NoError(t, os.Symlink("main.tf", filepath.Join(dir, mw.ProjectDir, "key.tf")))
+			}
 			d := serveCtl(t, dir, mw.Request{Version: mw.Version, Args: tc.args, Region: "r"}, false)
 			f := &fakeTofu{err: tc.err}
 			o, _ := options(t, dir, f)
@@ -294,11 +299,10 @@ func TestCredentialsPrintsTheProcessFormat(t *testing.T) {
 // A refusal or an incomplete reply prints no credential.
 func TestCredentialsPrintsNothingOnARefusal(t *testing.T) {
 	for name, reply := range map[string]mw.CredentialReply{
-		"a refusal":   {Version: 1, Error: "the migration run refused the credential request"},
-		"a refusal with a key": {Version: 1, AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "s",
-			Error: "the migration run refused the credential request"},
-		"no key":      {Version: 1, SecretAccessKey: "s"},
-		"old version": {Version: 2, AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "s"},
+		"a refusal":            {Version: 1, Error: "refused"},
+		"a refusal with a key": {Version: 1, AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "s", Error: "refused"},
+		"no key":               {Version: 1, SecretAccessKey: "s"},
+		"old version":          {Version: 2, AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "s"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := mountDir(t)

@@ -40,7 +40,7 @@ type fakeHost struct {
 	keepPopulated bool
 	// procs is the cgroup.procs of each start. Empty means this process.
 	procs string
-	dir           string
+	dir   string
 
 	mu      sync.Mutex
 	events  []string
@@ -115,7 +115,7 @@ func (h *fakeHost) Populated(cg string) (bool, error) {
 
 // shortRoot is a run root whose socket paths fit in sun_path.
 func shortRoot(t *testing.T) string {
-	d, err := os.MkdirTemp("", "mw")
+	d, err := os.MkdirTemp("", "mw") //nolint:usetesting // t.TempDir can exceed the socket path limit
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(d) })
 	return filepath.Join(d, "r")

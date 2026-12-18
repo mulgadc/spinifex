@@ -59,23 +59,23 @@ const (
 
 // Hello is the worker's first message on the control socket.
 type Hello struct {
-	Version int
-	RunID   string
+	Version int    `json:"Version"`
+	RunID   string `json:"RunID"`
 }
 
 // Request is the daemon's answer to Hello: the one command the worker runs.
 type Request struct {
-	Version int
-	Args    []string
-	Region  string
+	Version int      `json:"Version"`
+	Args    []string `json:"Args"`
+	Region  string   `json:"Region"`
 }
 
 // Event is one message from the worker after the request: an output line, or
 // the exit of OpenTofu with its error. A run ends with the exit.
 type Event struct {
-	Line  string `json:",omitempty"`
-	Exit  *int   `json:",omitempty"`
-	Error string `json:",omitempty"`
+	Line  string `json:"Line,omitempty"`
+	Exit  *int   `json:"Exit,omitempty"`
+	Error string `json:"Error,omitempty"`
 }
 
 // MaxErrorBytes bounds the error text that the worker reports at its exit.
@@ -83,7 +83,7 @@ const MaxErrorBytes = 8 << 10
 
 // CredentialRequest asks the credential socket for the run's session.
 type CredentialRequest struct {
-	Version int
+	Version int `json:"Version"`
 }
 
 // CredentialReply is the credential socket's answer. Error is set on a refusal.

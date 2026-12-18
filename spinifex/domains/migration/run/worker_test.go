@@ -72,6 +72,9 @@ func TestWorkerRunnerRefuses(t *testing.T) {
 			_ = os.WriteFile(secret, []byte("secret"), 0o600)
 			_ = os.Symlink(secret, filepath.Join(dir, "key.tf"))
 		}},
+		"a link inside the project": {prep: func(dir string) {
+			_ = os.Symlink("main.tf", filepath.Join(dir, "copy.tf"))
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "project")

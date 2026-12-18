@@ -126,7 +126,7 @@ func TestSystemHostReadsTheCgroup(t *testing.T) {
 
 // The kernel names the connecting process, with a pidfd that refers to it.
 func TestPeerOfReadsTheKernelRecord(t *testing.T) {
-	d, err := os.MkdirTemp("", "mwp")
+	d, err := os.MkdirTemp("", "mwp") //nolint:usetesting // t.TempDir can exceed the socket path limit
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(d) })
 	ln, err := net.Listen("unix", filepath.Join(d, "s"))

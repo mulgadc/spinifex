@@ -885,6 +885,216 @@ detect_instance_type() {
 INSTANCE_TYPE=""
 CLUSTER_REGION=$(aws configure get region --profile spinifex 2>/dev/null || true)
 
+# --- Backup round trip ---
+#
+# BACKUP_ROUNDTRIP=1 dumps the s3-webapp bucket and root volume, lets the
+# workbook teardown remove them, loads both and checks the restored state.
+
+RT_ENABLED=0
+[ "${BACKUP_ROUNDTRIP:-}" = "1" ] && RT_ENABLED=1
+RT_WORKBOOK="s3-webapp"
+RT_TNAME="TestTofuWorkbook_${RT_WORKBOOK//-/_}/backup_roundtrip"
+RT_BUCKET=""
+RT_DIR=""
+RT_VOL=""
+RT_SIZE=""
+RT_SNAP=""
+RT_RAN=0
+RT_RC=0
+RT_FAILED=0
+RT_LAST_OUT=""
+RT_START=0
+
+rt_active() { [ "$RT_ENABLED" = "1" ] && [ "$1" = "$RT_WORKBOOK" ]; }
+
+rt_fail() {
+    log "  backup round trip: FAIL: $*"
+    RT_FAILED=1
+    RT_RC=1
+    return 1
+}
+
+rt_s3api() { aws s3api --endpoint-url "https://${WAN_IP}:8443" "$@"; }
+
+rt_spx_s3() { spx admin s3 "$@" --endpoint-url "https://${WAN_IP}:8443" --profile spinifex; }
+
+# Runs spx and logs its output, so the RCA bundle shows what each step did.
+rt_spx() {
+    local out rc
+    out=$("$@" 2>&1)
+    rc=$?
+    sed 's|^|    |' <<<"$out"
+    RT_LAST_OUT="$out"
+    return "$rc"
+}
+
+# A bucket name per run, so the round trip never touches another client's bucket.
+rt_prepare() {
+    RT_BUCKET="bkrt-$(date +%s)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+    RT_DIR=$(mktemp -d "${HOME}/backup-roundtrip.XXXXXX")
+    RT_VOL="" RT_SIZE="" RT_SNAP="" RT_FAILED=0
+    RT_RAN=1
+    RT_RC=1
+    RT_START=$SECONDS
+    echo "=== RUN   ${RT_TNAME}"
+    log "  backup round trip: bucket ${RT_BUCKET}, work directory ${RT_DIR}"
+}
+
+# Writes <dir>/s3-copy/index.tsv: one "n<TAB>key" line per object, with the
+# body in <n>.body and its content type and metadata in <n>.head.
+rt_copy_bucket() {
+    local dest="$1" keys n=0 key
+    mkdir -p "$dest"
+    : > "$dest/index.tsv"
+    keys=$(rt_s3api list-objects-v2 --bucket "$RT_BUCKET" --query 'Contents[].Key' --output json) ||
+        return 1
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        n=$((n + 1))
+        rt_s3api get-object --bucket "$RT_BUCKET" --key "$key" "$dest/$n.body" >/dev/null || return 1
+        rt_s3api head-object --bucket "$RT_BUCKET" --key "$key" \
+            --query '{ContentType: ContentType, Metadata: Metadata}' --output json > "$dest/$n.head" || return 1
+        printf '%s\t%s\n' "$n" "$key" >> "$dest/index.tsv"
+    done < <(jq -r '.[]? // empty' <<<"$keys")
+    [ "$n" -gt 0 ] || { log "  backup round trip: bucket ${RT_BUCKET} holds no objects"; return 1; }
+}
+
+rt_capture() {
+    local iid seed
+    iid=$(tofu output -raw instance_id 2>/dev/null) && [ -n "$iid" ] ||
+        { rt_fail "the workbook gives no instance_id output"; return 1; }
+
+    log "  backup round trip: seed an object with a content type and metadata"
+    seed="$RT_DIR/seed.bin"
+    head -c 65536 /dev/urandom > "$seed"
+    rt_s3api put-object --bucket "$RT_BUCKET" --key roundtrip/seed.bin --body "$seed" \
+        --content-type application/x-roundtrip --metadata roundtrip=seed >/dev/null ||
+        { rt_fail "put-object of the seed object"; return 1; }
+
+    log "  backup round trip: copy the bucket before the dump"
+    rt_copy_bucket "$RT_DIR/s3-copy" || { rt_fail "copy of bucket ${RT_BUCKET}"; return 1; }
+
+    log "  backup round trip: stop ${iid} and detach its root volume"
+    RT_VOL=$(aws ec2 describe-instances --instance-ids "$iid" \
+        --query 'Reservations[0].Instances[0].[RootDeviceName, BlockDeviceMappings]' --output json |
+        jq -r '.[0] as $root | .[1][] | select(.DeviceName == $root) | .Ebs.VolumeId')
+    [ -n "$RT_VOL" ] || { rt_fail "cannot find the root volume of ${iid}"; return 1; }
+    aws ec2 stop-instances --instance-ids "$iid" >/dev/null &&
+        aws ec2 wait instance-stopped --instance-ids "$iid" ||
+        { rt_fail "stop of ${iid}"; return 1; }
+    aws ec2 detach-volume --volume-id "$RT_VOL" >/dev/null &&
+        aws ec2 wait volume-available --volume-ids "$RT_VOL" ||
+        { rt_fail "detach of root volume ${RT_VOL}"; return 1; }
+    read -r RT_SIZE RT_SNAP < <(aws ec2 describe-volumes --volume-ids "$RT_VOL" \
+        --query 'Volumes[0].[Size, SnapshotId]' --output text)
+    log "  backup round trip: root volume ${RT_VOL}, ${RT_SIZE} GiB, snapshot ${RT_SNAP}"
+
+    log "  backup round trip: spx admin ebs dump"
+    rt_spx spx admin ebs dump "$RT_DIR/ebs" --exclude '*' --include "*/${RT_VOL}" ||
+        { rt_fail "spx admin ebs dump"; return 1; }
+    cp "$RT_DIR/ebs/manifest.json" "$RT_DIR/ebs-manifest.json"
+
+    log "  backup round trip: spx admin s3 dump"
+    rt_spx rt_spx_s3 dump "s3://${RT_BUCKET}" -o "$RT_DIR/s3.tar.zst" ||
+        { rt_fail "spx admin s3 dump"; return 1; }
+}
+
+# Waits until the volume is gone: DeleteVolume returns while it is deleting.
+rt_wait_volume_gone() {
+    local deadline=$((SECONDS + 300)) out
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if out=$(aws ec2 describe-volumes --volume-ids "$1" --query 'Volumes[0].State' --output text 2>&1); then
+            log "  backup round trip: ${1} is ${out}"
+        elif grep -q 'InvalidVolume.NotFound' <<<"$out"; then
+            return 0
+        else
+            log "  backup round trip: describe-volumes ${1}: ${out}"
+            return 1
+        fi
+        sleep 5
+    done
+    log "  backup round trip: ${1} still exists after 300s"
+    return 1
+}
+
+# The (key, sha256) set of the selected and dependency objects of a manifest.
+rt_manifest_objects() {
+    jq -r '.objects[] | select(.role != "record") | [.key, .sha256] | @tsv' "$1" | sort
+}
+
+rt_restore() {
+    local out created state n key want got
+
+    log "  backup round trip: delete the detached root volume ${RT_VOL}"
+    aws ec2 delete-volume --volume-id "$RT_VOL" || { rt_fail "delete-volume ${RT_VOL}"; return 1; }
+    rt_wait_volume_gone "$RT_VOL" || { rt_fail "root volume ${RT_VOL} is not gone"; return 1; }
+    if out=$(rt_s3api head-bucket --bucket "$RT_BUCKET" 2>&1) || ! grep -qE '\(404\)|Not Found' <<<"$out"; then
+        rt_fail "bucket ${RT_BUCKET} is not gone after the teardown: ${out:-head-bucket succeeded}"
+        return 1
+    fi
+
+    log "  backup round trip: spx admin ebs load"
+    rt_spx spx admin ebs load "$RT_DIR/ebs" --exclude '*' --include "*/${RT_VOL}" ||
+        { rt_fail "spx admin ebs load"; return 1; }
+
+    log "  backup round trip: spx admin s3 load"
+    rt_spx rt_spx_s3 load "$RT_DIR/s3.tar.zst"
+    created=$(grep -oE 'created [0-9]+ buckets|[0-9]+ buckets created' <<<"$RT_LAST_OUT" | grep -oE '[0-9]+')
+    [ "$created" = "1" ] || { rt_fail "s3 load created ${created:-no} buckets, want 1 (${RT_BUCKET})"; return 1; }
+    grep -q '^Loaded ' <<<"$RT_LAST_OUT" || { rt_fail "spx admin s3 load"; return 1; }
+
+    log "  backup round trip: check 1, the restored volume record"
+    state=$(aws ec2 describe-volumes --volume-ids "$RT_VOL" \
+        --query 'Volumes[0].[State, Size, SnapshotId, length(Attachments)]' --output text 2>&1)
+    [ "$state" = "$(printf 'available\t%s\t%s\t0' "$RT_SIZE" "$RT_SNAP")" ] ||
+        { rt_fail "volume ${RT_VOL}: got '${state}', want available, ${RT_SIZE} GiB, ${RT_SNAP}, no attachment"; return 1; }
+
+    log "  backup round trip: check 2, a second dump of the restored volume"
+    rm -rf "$RT_DIR/ebs"
+    rt_spx spx admin ebs dump "$RT_DIR/ebs-check" --exclude '*' --include "*/${RT_VOL}" ||
+        { rt_fail "spx admin ebs dump of the restored volume"; return 1; }
+    if ! out=$(diff <(rt_manifest_objects "$RT_DIR/ebs-manifest.json") \
+        <(rt_manifest_objects "$RT_DIR/ebs-check/manifest.json")); then
+        sed 's|^|    |' <<<"$out" | head -40
+        rt_fail "the restored volume objects differ from the dump (key, sha256 above)"
+        return 1
+    fi
+    rm -rf "$RT_DIR/ebs-check"
+
+    log "  backup round trip: check 3, the restored objects"
+    rt_copy_bucket "$RT_DIR/s3-restored" || { rt_fail "copy of the restored bucket"; return 1; }
+    diff <(cut -f2 "$RT_DIR/s3-copy/index.tsv" | sort) <(cut -f2 "$RT_DIR/s3-restored/index.tsv" | sort) ||
+        { rt_fail "the restored bucket keys differ from the copy"; return 1; }
+    while IFS=$'\t' read -r n key; do
+        got=$(awk -F'\t' -v k="$key" '$2 == k {print $1}' "$RT_DIR/s3-restored/index.tsv")
+        want=$(sha256sum < "$RT_DIR/s3-copy/$n.body")
+        [ "$want" = "$(sha256sum < "$RT_DIR/s3-restored/$got.body")" ] ||
+            { rt_fail "object ${key}: the body differs"; return 1; }
+        cmp -s <(jq -S . "$RT_DIR/s3-copy/$n.head") <(jq -S . "$RT_DIR/s3-restored/$got.head") ||
+            { rt_fail "object ${key}: the content type or metadata differs"; return 1; }
+    done < "$RT_DIR/s3-copy/index.tsv"
+    log "  backup round trip: $(wc -l < "$RT_DIR/s3-copy/index.tsv") objects and volume ${RT_VOL} restored"
+}
+
+# Deletes only what this run made: the volume ID, and the restored keys before a
+# DeleteBucket with no --force, which fails on any object the run did not write.
+rt_cleanup() {
+    local n key
+    if [ -n "$RT_VOL" ]; then
+        aws ec2 delete-volume --volume-id "$RT_VOL" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$RT_BUCKET" ] && [ -f "$RT_DIR/s3-copy/index.tsv" ]; then
+        while IFS=$'\t' read -r n key; do
+            rt_s3api delete-object --bucket "$RT_BUCKET" --key "$key" >/dev/null 2>&1 || true
+        done < "$RT_DIR/s3-copy/index.tsv"
+    fi
+    if [ -n "$RT_BUCKET" ] && rt_s3api head-bucket --bucket "$RT_BUCKET" >/dev/null 2>&1; then
+        rt_s3api delete-bucket --bucket "$RT_BUCKET" >/dev/null 2>&1 ||
+            log "  backup round trip: bucket ${RT_BUCKET} left in place: it holds objects this run did not restore"
+    fi
+    [ -n "$RT_DIR" ] && rm -rf "$RT_DIR"
+}
+
 # --- Workbook driver ---
 
 run_workbook() {
@@ -908,6 +1118,7 @@ run_workbook() {
 
     cd "$path"
     rm -rf .terraform terraform.tfstate* .terraform.lock.hcl
+    rt_active "$example" && rt_prepare
 
     # EKS workers run a kubelet, a container runtime and the demo pods, so the
     # smallest type the cluster offers is not enough; the workbook's own default
@@ -961,6 +1172,7 @@ run_workbook() {
             "-var=s3_access_key=${access_key}"
             "-var=s3_secret_key=${secret_key}"
         )
+        [ -n "$RT_BUCKET" ] && apply_args+=("-var=bucket_name=${RT_BUCKET}")
     fi
 
     if ! tofu init -input=false -no-color; then
@@ -992,6 +1204,15 @@ run_workbook() {
         rc=1
     fi
 
+    local rt_captured=0
+    if rt_active "$example"; then
+        if [ "$rc" -ne 0 ]; then
+            rt_fail "not started, because the workbook assertion failed"
+        elif rt_capture; then
+            rt_captured=1
+        fi
+    fi
+
     # The teardown is part of what the workbook proves: a customer who cannot
     # remove what they created is as stuck as one who could not create it. It
     # was a WARN, and a bucket that could never be emptied passed for weeks.
@@ -1004,6 +1225,14 @@ run_workbook() {
         rc=1
     fi
     rm -f "$destroy_log"
+
+    if [ "$rt_captured" -eq 1 ]; then
+        if [ "$rc" -ne 0 ]; then
+            rt_fail "not loaded, because the workbook teardown failed"
+        elif rt_restore; then
+            RT_RC=0
+        fi
+    fi
 
     # After the teardown, not before it. The verdict now depends on it, so a
     # workbook that printed PASS and then failed to delete what it built would
@@ -1053,10 +1282,26 @@ for workbook in ${SELECTED_WORKBOOKS}; do
     tname="TestTofuWorkbook_${workbook//-/_}"
     wb_start=$SECONDS
     echo "=== RUN   ${tname}"
-    if run_workbook "$workbook"; then
+    RT_RAN=0
+    run_workbook "$workbook"
+    wb_rc=$?
+    if [ "$RT_RAN" -eq 1 ]; then
+        [ "$RT_RC" -eq 0 ] || [ "$RT_FAILED" -eq 1 ] ||
+            log "  backup round trip: FAIL: not reached, because the workbook stopped first"
+        rt_cleanup
+        [ "$RT_RC" -eq 0 ] || wb_rc=1
+    fi
+    if [ "$wb_rc" -eq 0 ]; then
         printf -- '--- PASS: %s (%d.00s)\n' "$tname" "$((SECONDS - wb_start))"
     else
         printf -- '--- FAIL: %s (%d.00s)\n' "$tname" "$((SECONDS - wb_start))"
+    fi
+    # A subtest result follows its parent's, as go test -v prints it.
+    if [ "$RT_RAN" -eq 1 ]; then
+        [ "$RT_RC" -eq 0 ] && rt_verdict=PASS || rt_verdict=FAIL
+        printf -- '    --- %s: %s (%d.00s)\n' "$rt_verdict" "$RT_TNAME" "$((SECONDS - RT_START))"
+    fi
+    if [ "$wb_rc" -ne 0 ]; then
         SUITE_RC=1
         if [ "${STOP_ON_FAIL:-0}" = "1" ]; then
             log "FAIL ${workbook} — aborting remaining workbooks (STOP_ON_FAIL=1)"

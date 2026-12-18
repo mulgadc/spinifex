@@ -28,8 +28,12 @@ func TestLambdaAliases_SignedCreate(t *testing.T) {
 		FunctionName: aws.String("alias-fn"), Name: aws.String("live"), FunctionVersion: aws.String("1"),
 	})
 	err = req.Send()
-	require.NoError(t, err, "CreateAlias returned HTTP %d", req.HTTPResponse.StatusCode)
-	require.Equal(t, http.StatusCreated, req.HTTPResponse.StatusCode)
+	status := 0
+	if req.HTTPResponse != nil {
+		status = req.HTTPResponse.StatusCode
+	}
+	require.NoError(t, err, "CreateAlias returned HTTP %d", status)
+	require.Equal(t, http.StatusCreated, status)
 	assert.Equal(t, aws.StringValue(created.FunctionArn)+":live", aws.StringValue(out.AliasArn))
 	assert.Equal(t, "live", aws.StringValue(out.Name))
 	assert.Equal(t, "1", aws.StringValue(out.FunctionVersion))

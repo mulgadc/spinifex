@@ -24,8 +24,8 @@ const (
 
 var errLostReply = errors.New("nats: timeout")
 
-// lossyKV commits a write, then loses its reply when lose names the key, and
-// runs beforeDelete once before the first delete of a key.
+// lossyKV commits a write, then loses its reply when lose names the key. Each
+// before hook runs once, ahead of the next call of its kind.
 type lossyKV struct {
 	jetstream.KeyValue
 
@@ -33,6 +33,7 @@ type lossyKV struct {
 	lose         map[string]bool
 	beforeDelete func(key string)
 	beforeUpdate func(key string)
+	beforeCreate func(key string)
 }
 
 func (f *lossyKV) lost(key string) bool {
@@ -55,6 +56,13 @@ func (f *lossyKV) loseNext(key string) {
 }
 
 func (f *lossyKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	f.mu.Lock()
+	hook := f.beforeCreate
+	f.beforeCreate = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
 	rev, err := f.KeyValue.Create(ctx, key, value, opts...)
 	if err == nil && f.lost(key) {
 		return 0, errLostReply
